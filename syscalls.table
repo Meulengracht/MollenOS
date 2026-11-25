@@ -138,3 +138,8 @@
 102    DmaRegionSessionOpen                 ScDmaRegionSessionOpen                 oserr_t   mapping, identity, capacity, result
 103    DmaRegionBeginUse                    ScDmaRegionBeginUse                    oserr_t   session, slot, generation, direction
 104    DmaRegionEndUse                      ScDmaRegionEndUse                      oserr_t   session, slot, generation
+
+# Asynchronous queues: wait records without forked threads (docs/async-wait-design.md).
+105    AsyncQueueCreate                     ScAsyncQueueCreate                     oserr_t   buffer, handleOut
+106    AsyncQueueWait                       ScAsyncQueueWait                       oserr_t   handle, sequence, deadline
+107    AsyncQueueCancel                     ScAsyncQueueCancel                     oserr_t   handle, context
