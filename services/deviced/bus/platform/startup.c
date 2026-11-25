@@ -14,6 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * The platform bus's part of deviced startup. This file holds the one platform
+ * bus of the system. PlatformEnumerate creates the bus from the firmware tree
+ * on its first call and publishes it. Later calls retry a publication that did
+ * not finish. A failure that no retry can fix is remembered, and later calls
+ * return it without touching the bus. The report of waiting devices (waiting.c)
+ * is queued once, after the bus has been published.
  */
 
 #include "private.h"

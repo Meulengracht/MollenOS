@@ -192,16 +192,16 @@ PlatformSupplyControl(
             status = __SupplyRecordManaged(entry, principal, index);
             break;
         case DeviceSupplyOperationSetState:
-            status = PlatformDependencySupplySwitch(entry, principal, index, (int)request->Value);
+            status = PlatformPreparedSupplySwitch(entry, principal, index, (int)request->Value);
             break;
         case DeviceSupplyOperationGetVoltage:
-            status = PlatformDependencySupplyVoltage(entry, principal, index, &microvolts);
+            status = PlatformPreparedSupplyVoltage(entry, principal, index, &microvolts);
             if (status == OS_EOK) {
                 request->Value = microvolts;
             }
             break;
         default:
-            status = PlatformDependencySetSupplyVoltage(entry, principal, index, request->Value, request->Value);
+            status = PlatformPreparedSupplySetVoltage(entry, principal, index, request->Value, request->Value);
             break;
     }
 

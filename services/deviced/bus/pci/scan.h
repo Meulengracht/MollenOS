@@ -18,8 +18,8 @@
  *
  */
 
-#ifndef __DEVICED_BUS_PCI_ENUMERATE_H__
-#define __DEVICED_BUS_PCI_ENUMERATE_H__
+#ifndef __DEVICED_BUS_PCI_SCAN_H__
+#define __DEVICED_BUS_PCI_SCAN_H__
 
 #include <bus/pci/host.h>
 
@@ -65,4 +65,4 @@ PciScanLegacyRoots(
 
 #endif // __OSCONFIG_HAS_LEGACY_PCI
 
-#endif // __DEVICED_BUS_PCI_ENUMERATE_H__
+#endif // __DEVICED_BUS_PCI_SCAN_H__

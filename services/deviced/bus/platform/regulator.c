@@ -92,10 +92,24 @@ enum PlatformRegulatorSelector {
 };
 
 /**
+ * @brief What deviced knows about when the enable line last went off. The
+ * "off-on-delay-us" property asks for a minimum time between that moment and
+ * the next switch-on.
+ */
+enum PlatformRegulatorOffTime {
+    // deviced has not driven the line off, so no delay applies.
+    PlatformRegulatorOffTimeNone,
+    // OffAt holds the time the line went off. The delay counts from there.
+    PlatformRegulatorOffTimeKnown,
+    // The line went off, but the clock could not be read at that moment.
+    // The next switch-on waits the whole delay.
+    PlatformRegulatorOffTimeUnknown
+};
+
+/**
  * @brief Owner state of one regulator. See the file description.
  * Microvolts is valid while SelectorState is PlatformRegulatorSelectorDriven.
- * OffAt is when the enable line last went off, valid when OffAtKnown is set,
- * and is used for "off-on-delay-us".
+ * OffAt is valid while OffTime is PlatformRegulatorOffTimeKnown.
  */
 struct PlatformRegulator {
     struct PlatformRegulator*      Next;
@@ -108,7 +122,7 @@ struct PlatformRegulator {
     enum PlatformRegulatorOutput   OutputState;
     enum PlatformRegulatorSelector SelectorState;
     uint32_t                       Microvolts;
-    int                            OffAtKnown;
+    enum PlatformRegulatorOffTime  OffTime;
     struct timespec                OffAt;
 };
 
@@ -222,21 +236,39 @@ __RegulatorOutputIsDriven(
            regulator->OutputState == PlatformRegulatorOutputDrivenOn;
 }
 
+// Waits out what is left of the minimum off time ("off-on-delay-us") before
+// the output may come back.
+static oserr_t
+__RegulatorWaitOffOnDelay(
+    _In_ struct PlatformRegulator* regulator)
+{
+    struct timespec ready;
+
+    switch (regulator->OffTime) {
+        case PlatformRegulatorOffTimeNone:
+            return OS_EOK;
+        case PlatformRegulatorOffTimeUnknown:
+            // Any part of the delay may have passed. Wait all of it.
+            return __RegulatorWaitUs(regulator, regulator->Description.OffOnDelayUs);
+        case PlatformRegulatorOffTimeKnown:
+            ready = regulator->OffAt;
+            PlatformTimeAddUs(&ready, regulator->Description.OffOnDelayUs);
+            return __RegulatorWaitUntil(regulator, &ready);
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __RegulatorSetOutput(
     _In_ struct PlatformRegulator* regulator,
     _In_ int                       on)
 {
     const struct FdtRegulator* description = &regulator->Description;
-    struct timespec            ready;
     int                        wasOn = __RegulatorOutputIsOn(regulator);
     oserr_t                    status;
 
-    // Respect the minimum off time before the output may come back.
-    if (on && regulator->OffAtKnown && description->OffOnDelayUs != 0) {
-        ready = regulator->OffAt;
-        PlatformTimeAddUs(&ready, description->OffOnDelayUs);
-        status = __RegulatorWaitUntil(regulator, &ready);
+    if (on && description->OffOnDelayUs != 0) {
+        status = __RegulatorWaitOffOnDelay(regulator);
         if (status != OS_EOK) {
             return status;
         }
@@ -255,13 +287,17 @@ __RegulatorSetOutput(
     }
 
     if (!on) {
+        // The line is off, so the switch has succeeded whatever the clock
+        // says. An error here would leave the caller's on-request counted
+        // for an output that is off.
         regulator->OutputState = PlatformRegulatorOutputDrivenOff;
         if (timespec_get(&regulator->OffAt, TIME_UTC) != TIME_UTC) {
-            ERROR("__RegulatorSetOutput: regulator %s could not read the clock", regulator->Name);
-            regulator->OffAtKnown = 0;
-            return OS_EUNKNOWN;
+            WARNING("__RegulatorSetOutput: regulator %s went off at an unknown time, the clock could not be read",
+                    regulator->Name);
+            regulator->OffTime = PlatformRegulatorOffTimeUnknown;
+            return OS_EOK;
         }
-        regulator->OffAtKnown = 1;
+        regulator->OffTime = PlatformRegulatorOffTimeKnown;
         return OS_EOK;
     }
 

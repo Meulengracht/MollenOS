@@ -14,20 +14,17 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- *
- * Device Manager
- * - Implementation of the device manager in the operating system.
- *   Keeps track of devices, their loaded drivers and bus management.
+ * Parser for driver manifests, the YAML files that say which devices a driver
+ * handles and what it needs (configparser.c). Used inside core only. The parsed
+ * form, struct DriverConfiguration, is declared in drivers.h.
  */
 
-#ifndef __RAMDISK_H__
-#define __RAMDISK_H__
+#ifndef __DEVICED_CORE_CONFIGPARSER_H__
+#define __DEVICED_CORE_CONFIGPARSER_H__
 
-/**
- * @brief Maps the ramdisk and discovers the drivers stored in it.
- */
-extern void
-DmRamdiskDiscover(void);
+#include <os/osdefs.h>
+
+struct DriverConfiguration;
 
 /**
  * @brief Parses YAML into caller-supplied driver configuration storage.
@@ -58,4 +55,4 @@ extern void
 DmDriverConfigDestroy(
     _In_ struct DriverConfiguration* driverConfig);
 
-#endif //!__RAMDISK_H__
+#endif //!__DEVICED_CORE_CONFIGPARSER_H__

@@ -14,12 +14,6 @@ set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
 
 add_service_target(netd ""
     ${ADDITONAL_SOURCES}
-    domains/bt.c
-    domains/domains.c
-    domains/internet.c
-    domains/local.c
-    domains/unspec.c
-
     adapters/adapter.c
     adapters/adapters.c
     adapters/buffers.c
@@ -31,8 +25,62 @@ add_service_target(netd ""
     adapters/requests.c
     adapters/scheduler.c
 
-    manager.c
-    socket.c
+    adapterqueue/adapterqueue.c
+    adapterqueue/egress.c
+    adapterqueue/lifecycle.c
+    adapterqueue/rx.c
+    adapterqueue/tx.c
+
+    ipv4/arp.c
+    ipv4/icmp.c
+    ipv4/ipv4.c
+
+    link/ethernet.c
+
+    net/address.c
+    net/interface.c
+    net/output.c
+    net/output-attempt.c
+    net/output-select.c
+    net/route.c
+
+    operations/endpoint.c
+    operations/operation.c
+    operations/worker.c
+
+    packet/builder.c
+    packet/checksum.c
+    packet/context.c
+    packet/cursor.c
+    packet/metadata.c
+    packet/packet.c
+    packet/storage.c
+
+    sockets/domains/bt.c
+    sockets/domains/domains.c
+    sockets/domains/internet.c
+    sockets/domains/local.c
+    sockets/domains/unspec.c
+    sockets/manager.c
+    sockets/socket.c
+
+    stack/command-handlers.c
+    stack/command-queue.c
+    stack/protocols.c
+    stack/reconcile.c
+    stack/runtime.c
+    stack/sources.c
+    stack/stack.c
+
+    types/netaddr.c
+
+    util/indexlist.c
+    util/nettime.c
+    util/ring.c
+    util/slot.c
+    util/timer.c
+    util/work.c
+
     main.c
 )
 add_dependencies(netd service_servers contract_clients)
@@ -80,6 +128,15 @@ if (VALI_NET_ADAPTER_TESTS)
 else ()
     file(REMOVE "${VALI_PATH_DEPLOY_SYSTEM_SRV}/netadapter_fake.dll"
                 "${VALI_PATH_DEPLOY_SYSTEM_SRV}/netadapter_fake.yaml")
+endif ()
+
+# netd has no DHCP client yet. The ping test needs an address, so trusted test
+# images can give the first interface a fixed one. See testing/net/static_ipv4.c.
+option(VALI_NET_STATIC_IPV4_TEST "Give the first network interface the address 10.0.2.15/24 (trusted test images only)" OFF)
+if (VALI_NET_STATIC_IPV4_TEST)
+    target_compile_definitions(netd PRIVATE VALI_NET_STATIC_IPV4_TEST)
+    target_include_directories(netd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_sources(netd PRIVATE ../../testing/net/static_ipv4.c)
 endif ()
 
 if (VALI_VIRTIO_NET_TESTS)

@@ -14,6 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * Loads the address windows of a PCI host. A window is a range of CPU addresses
+ * that the host passes on to the devices on its buses. PciHostLoadAcpiRoot
+ * takes the windows from the ACPI description of the host, and
+ * PciHostLoadDtWindows takes them from its device tree node. Both are declared
+ * in host-private.h.
  */
 
 #include <bus/pci/host-private.h>

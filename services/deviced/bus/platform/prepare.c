@@ -453,7 +453,7 @@ __PreparedDependencyFind(
 }
 
 oserr_t
-PlatformDependencyClockRate(
+PlatformPreparedClockRate(
     _In_  struct PlatformEntry* entry,
     _In_  uuid_t                principal,
     _In_  uint32_t              index,
@@ -474,7 +474,7 @@ PlatformDependencyClockRate(
 }
 
 oserr_t
-PlatformDependencySupplySwitch(
+PlatformPreparedSupplySwitch(
     _In_ struct PlatformEntry* entry,
     _In_ uuid_t                principal,
     _In_ uint32_t              index,
@@ -495,7 +495,7 @@ PlatformDependencySupplySwitch(
 }
 
 oserr_t
-PlatformDependencySupplyVoltage(
+PlatformPreparedSupplyVoltage(
     _In_  struct PlatformEntry* entry,
     _In_  uuid_t                principal,
     _In_  uint32_t              index,
@@ -516,7 +516,7 @@ PlatformDependencySupplyVoltage(
 }
 
 oserr_t
-PlatformDependencySetSupplyVoltage(
+PlatformPreparedSupplySetVoltage(
     _In_ struct PlatformEntry* entry,
     _In_ uuid_t                principal,
     _In_ uint32_t              index,

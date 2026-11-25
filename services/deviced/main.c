@@ -24,13 +24,13 @@
 
 #include <assert.h>
 #include <core/dma.h>
-#include <bus/pci/discovery.h>
+#include <bus/pci/host-discovery.h>
 #include <bus/pci/host.h>
 #include <bus/rp1/rp1.h>
 #include <bus/platform/platform.h>
 #include <firmware/tree/tree.h>
 #include "devices.h"
-#include "discover.h"
+#include "drivers.h"
 #include <ddk/service.h>
 #include <ddk/utils.h>
 #include <gracht/link/vali.h>
@@ -202,7 +202,7 @@ ServiceInitialize(
     if (status != OS_EOK) {
         ERROR("ServiceInitialize: DMA manager startup failed: %i", status);
     }
-    DmDiscoverInitialize();
+    DmDriversInitialize();
 
     TRACE("ServiceInitialize: enumerating buses");
     __RecoverDevices(&result);

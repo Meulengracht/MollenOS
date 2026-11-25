@@ -16,9 +16,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * The function handlers given to PciInitialize, and the lookup of the handler
+ * that matches a PCI function. A handler takes over a function that carries
+ * child devices of its own, such as the RP1. See function-handlers.h.
  */
 
-#include <bus/pci/function.h>
+#include <bus/pci/function-handlers.h>
 
 static const struct PciFunctionHandler* const* g_functionHandlers;
 static size_t                                  g_functionHandlerCount;

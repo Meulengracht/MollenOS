@@ -14,6 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * Assigns addresses to the BARs (base address registers) that firmware left
+ * without one, from the address windows of the host (PciAssignHostBars). It
+ * runs after the host has been scanned and before anything on it is published.
+ * Declared in bars.h.
  */
 
 #include <bus/pci/bars.h>

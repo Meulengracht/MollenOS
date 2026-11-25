@@ -14,24 +14,16 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Collection of the platform devices of a firmware tree. See enumerate.c.
+ * The device operations of a platform device. See device.c.
  */
 
-#ifndef __DEVICED_PLATFORM_ENUMERATE_H__
-#define __DEVICED_PLATFORM_ENUMERATE_H__
+#ifndef __DEVICED_PLATFORM_DEVICE_H__
+#define __DEVICED_PLATFORM_DEVICE_H__
 
-#include "private.h"
+#include <device-bus.h>
 
-/**
- * @brief Collect devices for publication from validated firmware descriptions.
- *
- * @param bus Empty inventory. On failure, bus keeps any entries already added.
- * @param tree Shared parsed firmware inventory.
- * @return OS_EOK or a description or allocation error.
- */
-__EXTERN oserr_t
-PlatformCollectDevices(
-    _InOut_ struct PlatformBus* bus,
-    _In_    struct FdtTree*     tree);
+// The device operations of every platform device. The context of a
+// registration that uses them is the device's struct PlatformEntry.
+extern const DmDeviceBusOperations_t g_platformDeviceOperations;
 
-#endif //!__DEVICED_PLATFORM_ENUMERATE_H__
+#endif //!__DEVICED_PLATFORM_DEVICE_H__

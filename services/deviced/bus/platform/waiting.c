@@ -32,7 +32,7 @@
 
 #include <ddk/utils.h>
 #include <devices.h>
-#include <discover.h>
+#include <drivers.h>
 #include <os/usched/job.h>
 #include <stdio.h>
 #include <string.h>
@@ -158,21 +158,26 @@ PlatformWaitingReleaseLocked(
             continue;
         }
 
-        entry->Binding = PlatformBindingAllowed;
-
         // A device that is still being published has no ID yet. Its publisher
         // sees the cleared flag and enables binding itself.
         if (entry->DeviceId == UUID_INVALID) {
+            entry->Binding = PlatformBindingAllowed;
             continue;
         }
 
-        NOTICE("Platform: %s has every dependency owner, binding its driver",
-               entry->Firmware.Base.Identification.Description);
+        // The job is the only thing that binds the device. Without it the
+        // device keeps waiting, so the next release tries again and
+        // PlatformWaitingReport still counts it.
         job = usched_job_queue(__PlatformBindWaiting, (void*)(uintptr_t)entry->DeviceId);
         if (job == UUID_INVALID) {
-            ERROR("PlatformWaitingReleaseLocked: device %u binding job could not be queued",
+            ERROR("PlatformWaitingReleaseLocked: device %u binding job could not be queued, the device keeps waiting",
                   entry->DeviceId);
+            continue;
         }
+
+        entry->Binding = PlatformBindingAllowed;
+        NOTICE("Platform: %s has every dependency owner, binding its driver",
+               entry->Firmware.Base.Identification.Description);
     }
 }
 
@@ -206,7 +211,7 @@ PlatformWaitingReport(
         identification.IsPlatform = 1;
         identification.Compatibles = compatibles;
         identification.CompatibleLength = entry->Firmware.CompatibleLength;
-        if (!DmDiscoverHasDriver(&identification)) {
+        if (!DmDriverAnyMatches(&identification)) {
             continue;
         }
 

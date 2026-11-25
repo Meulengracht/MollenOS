@@ -20,8 +20,8 @@
  *   Keeps track of devices, their loaded drivers and bus management.
  */
 
-#ifndef __DISCOVER_H__
-#define __DISCOVER_H__
+#ifndef __DEVICED_DRIVERS_H__
+#define __DEVICED_DRIVERS_H__
 
 #include <os/osdefs.h>
 #include <ds/mstring.h>
@@ -162,7 +162,7 @@ DmDriverMatchScore(
  * @return Nonzero when at least one known driver matches.
  */
 __EXTERN int
-DmDiscoverHasDriver(
+DmDriverAnyMatches(
     _In_ const struct DriverIdentification* identification);
 
 /**
@@ -181,7 +181,7 @@ DmDiscoverHasDriver(
  *         started driver has this endpoint.
  */
 __EXTERN oserr_t
-DmDiscoverControllerManifest(
+DmDriverControllerManifest(
     _In_  uuid_t                           driverHandle,
     _Out_ struct DriverControllerManifest* manifest);
 
@@ -193,7 +193,7 @@ DmDiscoverControllerManifest(
  * @param deviceId The ID of the device to remove from the driver lists.
  */
 __EXTERN void
-DmDiscoverForgetDevice(
+DmDriverForgetDevice(
     _In_ uuid_t deviceId);
 
 /**
@@ -201,7 +201,7 @@ DmDiscoverForgetDevice(
  * Call once before using the discovery list. Both jobs run asynchronously.
  */
 __EXTERN void
-DmDiscoverInitialize(void);
+DmDriversInitialize(void);
 
 /**
  * @brief Adds a driver to the list of drivers that can be matched with devices.
@@ -214,7 +214,7 @@ DmDiscoverInitialize(void);
  * @return OS_EOK if the driver was added, or an error code if it could not be added.
  */
 __EXTERN oserr_t
-DmDiscoverAddDriver(
+DmDriverAdd(
     _In_ mstring_t*                  driverPath,
     _In_ struct DriverConfiguration* driverConfig);
 
@@ -226,7 +226,7 @@ DmDiscoverAddDriver(
  * @return OS_EOK if the driver is known, or OS_ENOENT if no driver has this path.
  */
 __EXTERN oserr_t
-DmDiscoverRemoveDriver(
+DmDriverRemove(
     _In_ mstring_t* driverPath);
 
 /**
@@ -238,7 +238,7 @@ DmDiscoverRemoveDriver(
  *         if the device cannot be matched or the driver cannot be started or connected.
  */
 __EXTERN oserr_t
-DmDiscoverFindDriver(
+DmDriverFind(
     _In_ uuid_t                       deviceId,
     _In_ struct DriverIdentification* deviceIdentification);
 
@@ -257,4 +257,4 @@ DmHandleNotify(
     _In_ uuid_t   driverId,
     _In_ uuid_t   driverHandle);
 
-#endif //!__DISCOVER_H__
+#endif //!__DEVICED_DRIVERS_H__

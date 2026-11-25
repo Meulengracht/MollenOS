@@ -27,7 +27,7 @@
 #include <core/dma.h>
 #include <limits.h>
 #include <devices.h>
-#include <discover.h>
+#include <drivers.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/resources.h>
 #include <ddk/convert.h>
@@ -535,7 +535,7 @@ __TryLocateDriver(
     device->HasDriver = true;
     usched_mtx_unlock(&g_dmDevicesLock);
 
-    status = DmDiscoverFindDriver(deviceId, &identification);
+    status = DmDriverFind(deviceId, &identification);
     if (status != OS_EOK) {
         if (status == OS_ENOENT) {
             TRACE("__TryLocateDriver: no driver available for device %u", deviceId);
@@ -879,7 +879,7 @@ DmDeviceDestroy(
 
     // Do not hold the registry lock while cancelling discovery work. A driver
     // completing startup must see either the live device or ENOENT.
-    DmDiscoverForgetDevice(deviceId);
+    DmDriverForgetDevice(deviceId);
 
     while (device->Protocols.head != NULL) {
         protocol = device->Protocols.head->value;

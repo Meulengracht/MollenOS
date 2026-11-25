@@ -46,22 +46,4 @@ PciResolveInterruptLineAndPin(
     _In_ int               function,
     _In_ struct PciDevice* pciDevice);
 
-/**
- * @brief Reports whether ACPI interrupt routing is available.
- *
- * @return Nonzero if ACPI is available, or zero otherwise.
- */
-__EXTERN int
-PciIsAcpiAvailable(void);
-
-/**
- * @brief Reports whether MSI (Message Signaled Interrupts) are enabled globally.
- *
- * Device and host support must be checked separately.
- *
- * @return One if MSI is enabled, or zero if it is disabled.
- */
-__EXTERN int
-PciIsMsiAvailable(void);
-
 #endif // __DEVICED_BUS_PCI_INTERRUPTS_H__

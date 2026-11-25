@@ -133,12 +133,21 @@ PlatformControllerClocksRegister(
     _In_ const struct FdtControllerNodes* nodes);
 
 /**
- * @brief Unregister every clock owner of a controller. No device may hold
- * one of its clocks any more. The caller must hold Bus->Lock.
+ * @brief Unregister every clock owner of a controller. The caller must hold
+ * Bus->Lock.
+ *
+ * Each registration points into the controller record. A clock node that
+ * stays registered therefore stays in ClockNodes, and the record must not be
+ * freed while ClockNodeCount is not zero.
  *
  * @param controller Controller whose clock nodes are unregistered.
+ * @return OS_EOK when no clock node of the controller is registered any more.
+ *         OS_EBUSY when a device still holds one of its clocks. Nothing is
+ *         unregistered then.
+ *         Another error when a node could not be unregistered. The nodes
+ *         before it in ClockNodes stay registered.
  */
-void
+oserr_t
 PlatformControllerClocksUnregister(
     _In_ struct PlatformController* controller);
 

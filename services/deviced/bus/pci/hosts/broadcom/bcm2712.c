@@ -71,10 +71,14 @@ __Bcm2712AcquireResetMapping(
     TRACE("__Bcm2712AcquireResetMapping(base=0x%llx, id=%u)",
         (unsigned long long)dependencies->BridgeResetBase, dependencies->BridgeResetId);
 
+    // The list and the reference counts are only valid under the lock, so
+    // nothing is read or changed without it.
     lockStatus = mtx_lock(&g_bcm2712ResetLock);
     if (lockStatus != thrd_success) {
         ERROR("__Bcm2712AcquireResetMapping failed to lock mappings: %i", lockStatus);
+        return OS_EUNKNOWN;
     }
+
     foreach (element, &g_bcm2712ResetMappings) {
         resetMapping = element->value;
         
@@ -166,9 +170,12 @@ __Bcm2712ReleaseResetMapping(
 
     TRACE("__Bcm2712ReleaseResetMapping(mapping=%p)", mapping);
 
+    // Without the lock the reference stays as it is. The caller keeps the
+    // mapping and can release it again.
     lockStatus = mtx_lock(&g_bcm2712ResetLock);
     if (lockStatus != thrd_success) {
         ERROR("__Bcm2712ReleaseResetMapping failed to lock mappings: %i", lockStatus);
+        return OS_EUNKNOWN;
     }
 
     if (mapping->References == 1) {

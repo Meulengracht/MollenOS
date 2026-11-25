@@ -14,16 +14,20 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Device Manager
- * - Implementation of the device manager in the operating system.
- *   Keeps track of devices, their loaded drivers and bus management.
+ * The drivers deviced knows. Each driver manifest found in the ramdisk becomes
+ * one entry here (DmDriverAdd). DmDriverFind picks the best matching driver for
+ * a device, starts its process if it is not running yet, and hands the device
+ * over once the driver has reported ready (DmHandleNotify). The match rules are
+ * in match.c, the manifest parser is in configparser.c, and the ramdisk scan is
+ * in initrd.c.
  */
 
 //#define __TRACE
 
-#include <discover.h>
+#include <drivers.h>
 #include <devices.h>
-#include <configparser.h>
+#include <core/configparser.h>
+#include <core/initrd.h>
 #include <ddk/utils.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
@@ -45,7 +49,7 @@ enum DmDriverState {
  * StartedHeader links the driver into g_startedDrivers once its process has
  * reported its endpoint (DmDriverState_AVAILABLE). From then on Handle and
  * Configuration never change and the entry is never freed, so
- * DmDiscoverControllerManifest can read them under g_startedDriversLock alone.
+ * DmDriverControllerManifest can read them under g_startedDriversLock alone.
  */
 struct __DmDriver {
     element_t                   ListHeader;
@@ -77,10 +81,10 @@ static struct usched_mtx g_startedDriversLock;
 static list_t            g_startedDrivers = LIST_INIT;
 
 void
-DmDiscoverInitialize(void)
+DmDriversInitialize(void)
 {
     uuid_t jobId;
-    TRACE("DmDiscoverInitialize()");
+    TRACE("DmDriversInitialize()");
 
     // Initialize the driver list locks before scheduling discovery.
     usched_mtx_init(&g_driversLock, USCHED_MUTEX_PLAIN);
@@ -90,11 +94,11 @@ DmDiscoverInitialize(void)
     // refresh in usched context.
     jobId = usched_job_queue((usched_task_fn)DmRamdiskDiscover, NULL);
     if (jobId == UUID_INVALID) {
-        ERROR("DmDiscoverInitialize: failed to queue ramdisk discovery");
+        ERROR("DmDriversInitialize: failed to queue ramdisk discovery");
     }
     jobId = usched_job_queue((usched_task_fn)DmDeviceRefreshDrivers, NULL);
     if (jobId == UUID_INVALID) {
-        ERROR("DmDiscoverInitialize: failed to queue driver refresh");
+        ERROR("DmDriversInitialize: failed to queue driver refresh");
     }
 }
 
@@ -109,17 +113,17 @@ __DestroyDriver(
 }
 
 oserr_t
-DmDiscoverAddDriver(
+DmDriverAdd(
     _In_ mstring_t*                   driverPath,
     _In_ struct DriverConfiguration* driverConfig)
 {
     struct __DmDriver* driver;
-    TRACE("DmDiscoverAddDriver(path=%ms, class=%u, subclass=%u)",
+    TRACE("DmDriverAdd(path=%ms, class=%u, subclass=%u)",
           driverPath, driverConfig->Class, driverConfig->Subclass);
 
     driver = malloc(sizeof(struct __DmDriver));
     if (!driver) {
-        ERROR("DmDiscoverAddDriver: failed to allocate driver %ms", driverPath);
+        ERROR("DmDriverAdd: failed to allocate driver %ms", driverPath);
         return OS_EOOM;
     }
     memset(driver, 0, sizeof(struct __DmDriver));
@@ -137,25 +141,25 @@ DmDiscoverAddDriver(
 
     driver->Path = mstr_clone(driverPath);
     if (!driver->Path) {
-        ERROR("DmDiscoverAddDriver: failed to copy path %ms", driverPath);
+        ERROR("DmDriverAdd: failed to copy path %ms", driverPath);
         __DestroyDriver(driver);
         return OS_EOOM;
     }
 
     usched_mtx_lock(&g_driversLock);
     list_append(&g_drivers, &driver->ListHeader);
-    TRACE("DmDiscoverAddDriver: added driver %u at %ms", driver->Id, driver->Path);
+    TRACE("DmDriverAdd: added driver %u at %ms", driver->Id, driver->Path);
     usched_mtx_unlock(&g_driversLock);
     return OS_EOK;
 }
 
 oserr_t
-DmDiscoverRemoveDriver(
+DmDriverRemove(
     _In_ mstring_t* driverPath)
 {
     struct __DmDriver* driver;
     oserr_t            osStatus = OS_ENOENT;
-    TRACE("DmDiscoverRemoveDriver(path=%ms)", driverPath);
+    TRACE("DmDriverRemove(path=%ms)", driverPath);
 
     usched_mtx_lock(&g_driversLock);
     foreach (i, &g_drivers) {
@@ -163,11 +167,11 @@ DmDiscoverRemoveDriver(
         if (!mstr_cmp(driver->Path, driverPath)) {
             // Removal is allowed only before the driver process starts.
             if (driver->State == DmDriverState_NOTLOADED) {
-                TRACE("DmDiscoverRemoveDriver: removing unloaded driver %u", driver->Id);
+                TRACE("DmDriverRemove: removing unloaded driver %u", driver->Id);
                 list_remove(&g_drivers, &driver->ListHeader);
                 __DestroyDriver(driver);
             } else {
-                TRACE("DmDiscoverRemoveDriver: keeping driver %u in state %i", driver->Id, driver->State);
+                TRACE("DmDriverRemove: keeping driver %u in state %i", driver->Id, driver->State);
             }
 
             osStatus = OS_EOK;
@@ -285,10 +289,10 @@ __ForgetDriverDevice(
 }
 
 void
-DmDiscoverForgetDevice(
+DmDriverForgetDevice(
     _In_ uuid_t deviceId)
 {
-    TRACE("DmDiscoverForgetDevice(device=%u)", deviceId);
+    TRACE("DmDriverForgetDevice(device=%u)", deviceId);
     usched_mtx_lock(&g_driversLock);
     foreach (i, &g_drivers) {
         __ForgetDriverDevice(i->value, deviceId);
@@ -297,7 +301,7 @@ DmDiscoverForgetDevice(
 }
 
 oserr_t
-DmDiscoverFindDriver(
+DmDriverFind(
     _In_ uuid_t                       deviceId,
     _In_ struct DriverIdentification* identification)
 {
@@ -306,14 +310,14 @@ DmDiscoverFindDriver(
     unsigned int       best = 0;
     unsigned int       score;
     oserr_t            status;
-    TRACE("DmDiscoverFindDriver(device=%u)", deviceId);
+    TRACE("DmDriverFind(device=%u)", deviceId);
 
     usched_mtx_lock(&g_driversLock);
 
     // Pair this check with ForgetDevice's discovery lock. Removal cannot leave
     // a queued binding behind even if it races a driver search.
     if (!DmDeviceIsBindable(deviceId)) {
-        TRACE("DmDiscoverFindDriver: device %u is not bindable", deviceId);
+        TRACE("DmDriverFind: device %u is not bindable", deviceId);
         usched_mtx_unlock(&g_driversLock);
         return OS_ENOENT;
     }
@@ -327,16 +331,16 @@ DmDiscoverFindDriver(
         }
     }
     if (selected == NULL) {
-        TRACE("DmDiscoverFindDriver: no matching driver for device %u", deviceId);
+        TRACE("DmDriverFind: no matching driver for device %u", deviceId);
         usched_mtx_unlock(&g_driversLock);
         return OS_ENOENT;
     }
 
-    TRACE("DmDiscoverFindDriver: selected driver %u for device %u with score %u",
+    TRACE("DmDriverFind: selected driver %u for device %u with score %u",
           selected->Id, deviceId, best);
     status = __RegisterDeviceForDriver(selected, deviceId);
     if (status != OS_EOK && status != OS_EEXISTS) {
-        WARNING("DmDiscoverFindDriver: queueing device %u for driver %u failed: %u",
+        WARNING("DmDriverFind: queueing device %u for driver %u failed: %u",
                 deviceId, selected->Id, status);
         usched_mtx_unlock(&g_driversLock);
         return status;
@@ -345,14 +349,14 @@ DmDiscoverFindDriver(
     if (selected->State == DmDriverState_NOTLOADED) {
         status = __SpawnDriver(selected);
         if (status != OS_EOK) {
-            WARNING("DmDiscoverFindDriver: starting driver %u for device %u failed: %u",
+            WARNING("DmDriverFind: starting driver %u for device %u failed: %u",
                     selected->Id, deviceId, status);
             goto error;
         }
     } else if (selected->State == DmDriverState_AVAILABLE) {
         status = DmDevicesRegister(selected->Principal, selected->Handle, deviceId);
         if (status != OS_EOK && status != OS_EEXISTS) {
-            WARNING("DmDiscoverFindDriver: registering device %u with driver %u failed: %u",
+            WARNING("DmDriverFind: registering device %u with driver %u failed: %u",
                     deviceId, selected->Id, status);
             goto error;
         }
@@ -368,7 +372,7 @@ error:
 }
 
 oserr_t
-DmDiscoverControllerManifest(
+DmDriverControllerManifest(
     _In_  uuid_t                           driverHandle,
     _Out_ struct DriverControllerManifest* manifest)
 {
@@ -399,7 +403,7 @@ DmDiscoverControllerManifest(
 }
 
 int
-DmDiscoverHasDriver(
+DmDriverAnyMatches(
     _In_ const struct DriverIdentification* identification)
 {
     int found = 0;

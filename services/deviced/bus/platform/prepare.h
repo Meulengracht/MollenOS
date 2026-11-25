@@ -113,7 +113,7 @@ PlatformPreparationEndLocked(
  *         operation NULL, or the owner's error.
  */
 oserr_t
-PlatformDependencyClockRate(
+PlatformPreparedClockRate(
     _In_  struct PlatformEntry* entry,
     _In_  uuid_t                principal,
     _In_  uint32_t              index,
@@ -121,10 +121,10 @@ PlatformDependencyClockRate(
 
 /**
  * @brief Switch one prepared supply dependency of a device on or off.
- * Same rules as PlatformDependencyClockRate.
+ * Same rules as PlatformPreparedClockRate.
  */
 oserr_t
-PlatformDependencySupplySwitch(
+PlatformPreparedSupplySwitch(
     _In_ struct PlatformEntry* entry,
     _In_ uuid_t                principal,
     _In_ uint32_t              index,
@@ -132,10 +132,10 @@ PlatformDependencySupplySwitch(
 
 /**
  * @brief Read the voltage of one prepared supply dependency of a device.
- * Same rules as PlatformDependencyClockRate.
+ * Same rules as PlatformPreparedClockRate.
  */
 oserr_t
-PlatformDependencySupplyVoltage(
+PlatformPreparedSupplyVoltage(
     _In_  struct PlatformEntry* entry,
     _In_  uuid_t                principal,
     _In_  uint32_t              index,
@@ -143,10 +143,10 @@ PlatformDependencySupplyVoltage(
 
 /**
  * @brief Set the voltage range of one prepared supply dependency of a device.
- * Same rules as PlatformDependencyClockRate. OS_EINVALPARAMS for an empty range.
+ * Same rules as PlatformPreparedClockRate. OS_EINVALPARAMS for an empty range.
  */
 oserr_t
-PlatformDependencySetSupplyVoltage(
+PlatformPreparedSupplySetVoltage(
     _In_ struct PlatformEntry* entry,
     _In_ uuid_t                principal,
     _In_ uint32_t              index,

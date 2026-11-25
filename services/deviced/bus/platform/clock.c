@@ -115,7 +115,7 @@ PlatformClockRate(
         return OS_EOK;
     }
 
-    status = PlatformDependencyClockRate(entry, principal, index, &rate);
+    status = PlatformPreparedClockRate(entry, principal, index, &rate);
     if (status != OS_EOK) {
         WARNING("PlatformClockRate: node %u clock %u could not be read (%u)",
                 entry->Firmware.FirmwareNode, request->Index, status);

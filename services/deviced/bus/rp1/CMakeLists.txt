@@ -1,14 +1,15 @@
 add_library(deviced-rp1 STATIC
+    child-resources.c
+    child.c
     completion.c
-    ethernet.c
     dma.c
+    ethernet.c
     interrupt.c
-    resources.c
     publish.c
     rp1.c
-    runtime.c
-    runtime-source.c
     runtime-pci.c
+    runtime-source.c
+    runtime.c
 )
 
 target_link_libraries(deviced-rp1 PRIVATE

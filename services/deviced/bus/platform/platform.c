@@ -14,237 +14,25 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * The life of the platform bus: PlatformBusCreate collects its devices from the
+ * firmware tree, PlatformBusPublish registers them with the device manager, and
+ * PlatformBusDestroy removes them again. The requests for one device are in
+ * device.c.
  */
 
 #include <ddk/utils.h>
 #include <core/io.h>
-#include <firmware/bindings/ethernet.h>
-#include <firmware/tree/node.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/types/interrupt-pci.h>
 
 #include "private.h"
-#include "clock.h"
+#include "collect.h"
 #include "controller.h"
-#include "dma.h"
-#include "enumerate.h"
-#include "ethernet.h"
-#include "interrupts.h"
+#include "device.h"
 #include "plan.h"
 #include "prepare.h"
 #include "regulator.h"
-#include "supply.h"
 #include "waiting.h"
-
-static oserr_t
-__PlatformAddReference(
-    _In_ void* context)
-{
-    struct PlatformEntry* entry = context;
-    struct PlatformBus*   bus = entry->Bus;
-    oserr_t               status = OS_EOK;
-
-    // References keep the saved records and I/O handles available to drivers.
-    // Hold the lock while checking removal and updating the count, so removal
-    // cannot start between these two operations.
-    usched_mtx_lock(&bus->Lock);
-    if (bus->State == PlatformBusRemoving) {
-        // Reject new references once removal starts, since the saved records
-        // may be destroyed.
-        TRACE("__PlatformAddReference: node %u bus %u is being removed",
-              entry->Firmware.FirmwareNode, bus->DeviceId);
-        status = OS_EBUSY;
-    } else {
-        atomic_fetch_add(&bus->References, 1);
-    }
-    usched_mtx_unlock(&bus->Lock);
-    return status;
-}
-
-static void
-__PlatformRelease(
-    _In_ void* context)
-{
-    struct PlatformEntry* entry = context;
-
-    // The device is gone from the registry. If it worked as a GPIO or clock
-    // controller, end that now, so no more requests go to its driver. Then
-    // release what a driver that never called DeviceStop left prepared.
-    usched_mtx_lock(&entry->Bus->Lock);
-    PlatformControllerEndLocked(entry);
-    PlatformPreparationEndLocked(entry);
-    usched_mtx_unlock(&entry->Bus->Lock);
-
-    // Saved IDs and I/O handles stay with the bus until PlatformBusDestroy succeeds.
-    atomic_fetch_sub(&entry->Bus->References, 1);
-}
-
-static oserr_t
-__PlatformResources(
-    _InOut_ struct PlatformEntry*   entry,
-    _Out_   struct DeviceResources* resources)
-{
-    const struct PlatformRegister* range;
-    oserr_t                        status;
-
-    // A previous request may have created some or all of the memory handles.
-    // Skip those ranges so repeated requests use the same handles, including
-    // when an earlier request failed partway through.
-    for (unsigned int i = 0; i < entry->Firmware.RegisterCount; i++) {
-        if (entry->Resources.Registers[i].Id != UUID_INVALID) {
-            continue;
-        }
-
-        range = &entry->Firmware.Registers[i];
-        status = DmIoCreateMemory(
-            &entry->Resources.Registers[i],
-            range->Base,
-            range->Length
-        );
-        if (status != OS_EOK) {
-            ERROR("__PlatformResources: node %u register %u memory creation failed (%u)",
-                  entry->Firmware.FirmwareNode, i, status);
-            // Keep earlier handles in the inventory for retry or cleanup.
-            return status;
-        }
-    }
-
-    // All ranges must have handles before the resource list is returned.
-    entry->Resources.Count = entry->Firmware.RegisterCount;
-    *resources = entry->Resources;
-    return OS_EOK;
-}
-
-static oserr_t
-__PlatformFirmwareNode(
-    _In_    struct PlatformEntry* entry,
-    _InOut_ void*                 buffer,
-    _In_    size_t                length)
-{
-    struct DeviceFirmwareNodeRequest* request = buffer;
-    oserr_t                           status;
-
-    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {
-        ERROR("__PlatformFirmwareNode: node %u has invalid buffer %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    if (request->Reserved != 0) {
-        ERROR("__PlatformFirmwareNode: node %u request has reserved value 0x%x (%u)",
-              entry->Firmware.FirmwareNode, request->Reserved, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    // The answer goes back in the same buffer. Clear what the driver sent,
-    // so bytes past the copied window are zero.
-    memset(&request->Data[0], 0, sizeof(request->Data));
-    status = FdtNodeDescriptionRead(
-        entry->Bus->Tree,
-        entry->Firmware.FirmwareNode,
-        request->Offset,
-        &request->Data[0],
-        sizeof(request->Data),
-        &request->Length,
-        &request->Count
-    );
-    if (status != OS_EOK) {
-        ERROR("__PlatformFirmwareNode: node %u description at offset %u could not be read (%u)",
-              entry->Firmware.FirmwareNode, request->Offset, status);
-    }
-    return status;
-}
-
-static oserr_t
-__PlatformControl(
-    _In_    void*               context,
-    _In_    uuid_t              principal,
-    _In_    enum OSIOCtlRequest request,
-    _InOut_ void*               buffer,
-    _In_    size_t              length)
-{
-    struct PlatformEntry* entry = context;
-    struct PlatformBus*   bus = entry->Bus;
-    oserr_t               status;
-
-    // Hold the bus lock while reading or changing saved device state. Requests
-    // must be serialized with each other and with publication and removal.
-    // Check each request's buffer size before reading its contents.
-    usched_mtx_lock(&bus->Lock);
-    if (bus->State == PlatformBusRemoving) {
-        TRACE("__PlatformControl: node %u bus %u request %u rejected during removal",
-              entry->Firmware.FirmwareNode, bus->DeviceId, request);
-        status = OS_EBUSY;
-    } else if (request == OSIOCTLREQUEST_DEVICE_RESOURCES) {
-        if (buffer == NULL || length != sizeof(struct DeviceResources)) {
-            ERROR("__PlatformControl: node %u has invalid resources buffer %p length %zu (%u)",
-                  entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-            status = OS_EINVALPARAMS;
-        } else {
-            status = __PlatformResources(entry, buffer);
-        }
-    } else if (request == OSIOCTLREQUEST_ETHERNET_CONFIG) {
-        // Reading the firmware configuration does not change hardware.
-        // Drivers can query the wiring before preparing the device.
-        if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
-            status = OS_EINVALPARAMS;
-        } else {
-            status = FdtEthernetConfiguration(
-                bus->Tree,
-                entry->Firmware.FirmwareNode,
-                buffer
-            );
-        }
-    } else if (request == OSIOCTLREQUEST_FIRMWARE_NODE) {
-        // Like the Ethernet configuration, this reads firmware data only.
-        status = __PlatformFirmwareNode(entry, buffer, length);
-    } else if (request == OSIOCTLREQUEST_SUPPLY_CONTROL) {
-        status = PlatformSupplyControl(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_CLOCK_RATE) {
-        status = PlatformClockRate(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
-        status = PlatformEthernetReset(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
-        if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-            ERROR("__PlatformControl: node %u has invalid stage buffer %p length %zu (%u)",
-                  entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-            status = OS_EINVALPARAMS;
-        } else {
-            status = PlatformDeviceSetStage(
-                entry,
-                principal,
-                *(enum DeviceStage*)buffer
-            );
-        }
-    } else if (request == OSIOCTLREQUEST_INTERRUPT_QUERY) {
-        status = PlatformInterruptQuery(entry, buffer, length);
-    } else if (request == OSIOCTLREQUEST_INTERRUPT_CONTROL) {
-        status = PlatformInterruptControl(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE ||
-               request == OSIOCTLREQUEST_CONTROLLER_DISABLE) {
-        status = PlatformControllerControl(entry, principal, request, buffer, length);
-    } else {
-        TRACE("__PlatformControl: node %u request %u is not supported",
-              entry->Firmware.FirmwareNode, request);
-        status = OS_ENOTSUPPORTED;
-    }
-
-    // Preparing or stopping a device may have ended a controller whose driver
-    // stopped answering. Free such records once their last user is gone.
-    PlatformControllerCollectLocked(bus);
-    usched_mtx_unlock(&bus->Lock);
-    return status;
-}
-
-static const DmDeviceBusOperations_t g_platformOperations = {
-    .DescribeDma = PlatformDescribeDma,
-    .PrepareDma = PlatformPrepareDma,
-    .ReleaseDma = PlatformReleaseDma,
-    .AddReference = __PlatformAddReference,
-    .Release = __PlatformRelease,
-    .Control = __PlatformControl
-};
 
 oserr_t
 PlatformBusCreate(
@@ -383,7 +171,7 @@ __PublishEntry(
     
     registration.Description = &device->Base;
     if (!entry->IsBus) {
-        registration.Bus.Operations = &g_platformOperations;
+        registration.Bus.Operations = &g_platformDeviceOperations;
         registration.Bus.Context = entry;
 
         // A device whose dependencies lack an owner is published, but not given

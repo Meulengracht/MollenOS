@@ -1,6 +1,6 @@
 add_library(deviced-core STATIC
     configparser.c
-    discover.c
+    drivers.c
     match.c
     initrd.c
     io.c

@@ -55,10 +55,11 @@ PlatformWaitingCheckLocked(
 
 /**
  * @brief Hand waiting devices to their drivers once nothing is missing.
- * Sets Binding to PlatformBindingAllowed and queues a job that enables driver
- * binding. Binding cannot
- * run here, because the caller holds Bus->Lock and possibly the DMA lock, and
- * binding takes both. The caller must hold Bus->Lock.
+ * Queues a job that enables driver binding, then sets Binding to
+ * PlatformBindingAllowed. Binding cannot run here, because the caller holds
+ * Bus->Lock and possibly the DMA lock, and binding takes both. A device whose
+ * job could not be queued keeps waiting, and the next call tries again.
+ * The caller must hold Bus->Lock.
  *
  * @param bus Bus whose waiting devices are checked.
  */

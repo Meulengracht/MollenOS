@@ -13,6 +13,11 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * The resource requests of an RP1 child device: its register resources and
+ * Ethernet configuration, its preparation, and the reset of its PHY
+ * (Rp1ChildResourceControl). Rp1ChildResourcesDestroy releases the registered
+ * resources once every user of the child has stopped.
  */
 
 #include <bus/rp1/rp1.h>

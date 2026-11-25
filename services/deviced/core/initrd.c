@@ -23,9 +23,10 @@
 
 #include <ddk/initrd.h>
 #include <ddk/utils.h>
-#include <discover.h>
+#include <drivers.h>
 #include <ds/mstring.h>
-#include <configparser.h>
+#include <core/configparser.h>
+#include <core/initrd.h>
 #include <errno.h>
 #include <os/memory.h>
 #include <stdlib.h>
@@ -204,7 +205,7 @@ __ParseModuleConfiguration(
         return OS_EOOM;
     }
 
-    oserr = DmDiscoverAddDriver(path, driverConfig);
+    oserr = DmDriverAdd(path, driverConfig);
     if (oserr != OS_EOK) {
         WARNING("__ParseModuleConfiguration: registering driver %s failed: %u", name, oserr);
     }

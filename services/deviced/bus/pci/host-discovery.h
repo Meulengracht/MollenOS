@@ -18,8 +18,8 @@
  *
  */
 
-#ifndef __DEVICED_BUS_PCI_DISCOVERY_H__
-#define __DEVICED_BUS_PCI_DISCOVERY_H__
+#ifndef __DEVICED_BUS_PCI_HOST_DISCOVERY_H__
+#define __DEVICED_BUS_PCI_HOST_DISCOVERY_H__
 
 #include <startup.h>
 
@@ -41,4 +41,22 @@ __EXTERN void
 BusRecoverAndRepublish(
     _Out_ struct DmStartupResult* result);
 
-#endif // __DEVICED_BUS_PCI_DISCOVERY_H__
+/**
+ * @brief Reports whether ACPI interrupt routing is available.
+ *
+ * @return Nonzero if ACPI is available, or zero otherwise.
+ */
+__EXTERN int
+PciIsAcpiAvailable(void);
+
+/**
+ * @brief Reports whether MSI (Message Signaled Interrupts) are enabled globally.
+ *
+ * Device and host support must be checked separately.
+ *
+ * @return One if MSI is enabled, or zero if it is disabled.
+ */
+__EXTERN int
+PciIsMsiAvailable(void);
+
+#endif // __DEVICED_BUS_PCI_HOST_DISCOVERY_H__

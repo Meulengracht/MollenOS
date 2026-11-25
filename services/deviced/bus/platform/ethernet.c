@@ -39,6 +39,12 @@ PlatformEthernetCheckPrepare(
     struct DeviceEthernetConfiguration config;
     oserr_t                            status;
 
+    if (node == NULL) {
+        ERROR("PlatformEthernetCheckPrepare: node %u is not in the firmware tree (%u)",
+              entry->Firmware.FirmwareNode, OS_ENOENT);
+        return OS_ENOENT;
+    }
+
     if (!FdtCompatible(&node->View, PLATFORM_ETHERNET_GENET_COMPATIBLE)) {
         return OS_EOK;
     }

@@ -217,6 +217,7 @@ PlatformControllerClocksRegister(
 {
     struct PlatformBus* bus = controller->Entry->Bus;
     oserr_t             status;
+    oserr_t             undoStatus;
 
     // The clock node first, then one owner per manifest route. Every
     // node gets its own registration, because consumers name them separately.
@@ -248,29 +249,63 @@ PlatformControllerClocksRegister(
             ERROR("PlatformControllerClocksRegister: clock node %u could not be registered (%u)",
                   controller->ClockNodes[i].Node, status);
             // Undo the registrations made so far. They have no users yet.
+            // The caller gets the registration error either way. A node
+            // that stays registered stays in ClockNodes, see
+            // PlatformControllerClocksUnregister.
             controller->ClockNodeCount = i;
-            PlatformControllerClocksUnregister(controller);
+            undoStatus = PlatformControllerClocksUnregister(controller);
+            if (undoStatus != OS_EOK) {
+                ERROR("PlatformControllerClocksRegister: %u clock nodes could not be unregistered again (%u)",
+                      controller->ClockNodeCount, undoStatus);
+            }
             return status;
         }
     }
     return OS_EOK;
 }
 
-void
+oserr_t
 PlatformControllerClocksUnregister(
     _In_ struct PlatformController* controller)
 {
-    oserr_t status;
+    struct PlatformBus* bus = controller->Entry->Bus;
+    uint32_t            node;
+    uint32_t            users;
+    oserr_t             status;
 
-    // Callers check the users of the controller first, so every registration is idle.
-    // A failure here means the bookkeeping is wrong. Log it and drop the node,
-    // since the record that the registration points into goes away.
+    // Check every node before changing anything, so a refused call leaves
+    // every registration as it was. A registration points into the
+    // controller record, so a node that still has users must keep both.
+    // A driver that disables its clock controller too early ends up here,
+    // which is why this is a warning.
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        status = PlatformDependencyUnregisterLocked(controller->Entry->Bus, controller->ClockNodes[i].Node);
-        if (status != OS_EOK) {
-            ERROR("PlatformControllerClocksUnregister: clock node %u could not be unregistered (%u)",
-                  controller->ClockNodes[i].Node, status);
+        node = controller->ClockNodes[i].Node;
+        users = PlatformDependencyUsers(bus, node);
+        if (users != 0) {
+            WARNING("PlatformControllerClocksUnregister: clock node %u still has %u users (%u)",
+                    node, users, OS_EBUSY);
+            return OS_EBUSY;
         }
     }
-    controller->ClockNodeCount = 0;
+
+    // Unregister from the last node down and shorten the list with each
+    // one. ClockNodes then always names exactly the nodes that are still
+    // registered, also when a node fails.
+    while (controller->ClockNodeCount != 0) {
+        node = controller->ClockNodes[controller->ClockNodeCount - 1].Node;
+        status = PlatformDependencyUnregisterLocked(bus, node);
+        if (status != OS_EOK && status != OS_ENOENT) {
+            ERROR("PlatformControllerClocksUnregister: clock node %u could not be unregistered (%u)",
+                  node, status);
+            return status;
+        }
+
+        // OS_ENOENT means the node has no registration. Nothing points
+        // into the record for it, so it leaves the list as well.
+        if (status == OS_ENOENT) {
+            WARNING("PlatformControllerClocksUnregister: clock node %u was not registered", node);
+        }
+        controller->ClockNodeCount--;
+    }
+    return OS_EOK;
 }

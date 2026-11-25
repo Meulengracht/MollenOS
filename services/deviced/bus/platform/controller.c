@@ -34,7 +34,7 @@
 #include <ddk/devices/controller.h>
 #include <ddk/utils.h>
 #include <devices.h>
-#include <discover.h>
+#include <drivers.h>
 #include <firmware/bindings/controllers.h>
 #include <stdlib.h>
 
@@ -90,15 +90,30 @@ __ControllerUsers(
     return users;
 }
 
-static void
+// Frees a controller record once none of its clock nodes is registered.
+// A registration points into the record. When one stays registered, the
+// record is kept on its entry as an ended controller. No request is sent
+// for an ended controller, and PlatformControllerCollectLocked frees it
+// once its last user has left.
+static oserr_t
 __ControllerFree(
     _In_ struct PlatformController* controller)
 {
     struct PlatformEntry* entry = controller->Entry;
+    oserr_t               status;
 
-    PlatformControllerClocksUnregister(controller);
+    status = PlatformControllerClocksUnregister(controller);
+    if (status != OS_EOK) {
+        ERROR("__ControllerFree: node %u keeps its controller record, %u clock nodes are still registered (%u)",
+              entry->Firmware.FirmwareNode, controller->ClockNodeCount, status);
+        entry->Controller = controller;
+        __ControllerEnd(controller, "its clock nodes could not be unregistered");
+        return status;
+    }
+
     entry->Controller = NULL;
     free(controller);
+    return OS_EOK;
 }
 
 /**
@@ -125,7 +140,7 @@ __ControllerManifest(
     // The rules come from the manifest of the driver the device record
     // names, never from the request. The lookup takes a lock of its own that
     // is safe to take with the bus lock held.
-    status = DmDiscoverControllerManifest(driverHandle, keys);
+    status = DmDriverControllerManifest(driverHandle, keys);
     if (status != OS_EOK) {
         ERROR("__ControllerManifest: node %u driver %u manifest could not be read (%u)",
               entry->Firmware.FirmwareNode, driverHandle, status);
@@ -165,6 +180,7 @@ __ControllerEnable(
     uuid_t                      driverHandle;
     int                         created = 0;
     oserr_t                     status;
+    oserr_t                     freeStatus;
 
     // The controller's device must stay prepared while other devices use it.
     // Preparation also proves the caller is the process that drives it.
@@ -186,7 +202,11 @@ __ControllerEnable(
                     entry->Firmware.FirmwareNode, OS_EBUSY);
             return OS_EBUSY;
         }
-        __ControllerFree(controller);
+
+        status = __ControllerFree(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
         controller = NULL;
     }
 
@@ -253,8 +273,15 @@ __ControllerEnable(
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
         status = PlatformControllerClocksRegister(controller, &nodes);
         if (status != OS_EOK) {
+            // A record made for this call goes away again. The failed
+            // registration has undone itself, so nothing points into it.
+            // __ControllerFree checks that and keeps the record otherwise.
             if (created) {
-                free(controller);
+                freeStatus = __ControllerFree(controller);
+                if (freeStatus != OS_EOK) {
+                    ERROR("__ControllerEnable: node %u controller record could not be freed (%u)",
+                          entry->Firmware.FirmwareNode, freeStatus);
+                }
             }
             return status;
         }
@@ -282,7 +309,7 @@ __ControllerDisable(
     _In_    uint32_t              kinds)
 {
     struct PlatformController* controller = entry->Controller;
-    uint32_t                   clockUsers = 0;
+    oserr_t                    status;
 
     if (controller == NULL || (controller->Kinds & kinds) != kinds) {
         WARNING("__ControllerDisable: node %u does not have kinds 0x%x enabled (%u)",
@@ -296,21 +323,22 @@ __ControllerDisable(
         return OS_EPERMISSIONS;
     }
 
-    // Check every requested kind before changing anything, so a busy kind
-    // leaves the other kinds enabled as well.
-    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        clockUsers += PlatformDependencyUsers(entry->Bus, controller->ClockNodes[i].Node);
-    }
-
-    if (((kinds & DEVICE_CONTROLLER_GPIO) && controller->GpioUsers != 0) ||
-        ((kinds & DEVICE_CONTROLLER_CLOCK) && clockUsers != 0)) {
-        WARNING("__ControllerDisable: node %u is still used (%u GPIO users, %u clock users) (%u)",
-                entry->Firmware.FirmwareNode, controller->GpioUsers, clockUsers, OS_EBUSY);
+    // A busy kind must leave the other kind enabled as well, so both are
+    // checked before anything changes. The GPIO users are checked here. The
+    // clock users are checked by PlatformControllerClocksUnregister, which
+    // changes nothing when a clock is still held and is the only step below
+    // that can fail.
+    if ((kinds & DEVICE_CONTROLLER_GPIO) && controller->GpioUsers != 0) {
+        WARNING("__ControllerDisable: node %u still has %u GPIO users (%u)",
+                entry->Firmware.FirmwareNode, controller->GpioUsers, OS_EBUSY);
         return OS_EBUSY;
     }
 
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
-        PlatformControllerClocksUnregister(controller);
+        status = PlatformControllerClocksUnregister(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
     }
 
     if (kinds & DEVICE_CONTROLLER_GPIO) {
@@ -319,7 +347,10 @@ __ControllerDisable(
 
     controller->Kinds &= ~kinds;
     if (controller->Kinds == 0) {
-        __ControllerFree(controller);
+        status = __ControllerFree(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
     }
     return OS_EOK;
 }
@@ -375,11 +406,20 @@ PlatformControllerCollectLocked(
     _In_ struct PlatformBus* bus)
 {
     struct PlatformEntry* entry;
+    oserr_t               status;
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (entry->Controller != NULL && entry->Controller->State == PlatformControllerEnded &&
-            __ControllerUsers(entry->Controller) == 0) {
-            __ControllerFree(entry->Controller);
+        if (entry->Controller == NULL || entry->Controller->State != PlatformControllerEnded ||
+            __ControllerUsers(entry->Controller) != 0) {
+            continue;
+        }
+
+        // A record that could not be freed stays ended on its entry, and
+        // the next call tries again.
+        status = __ControllerFree(entry->Controller);
+        if (status != OS_EOK) {
+            WARNING("PlatformControllerCollectLocked: node %u ended controller could not be freed yet (%u)",
+                    entry->Firmware.FirmwareNode, status);
         }
     }
 }

@@ -18,8 +18,8 @@
  *
  */
 
-#ifndef __DEVICED_BUS_PCI_FUNCTION_H__
-#define __DEVICED_BUS_PCI_FUNCTION_H__
+#ifndef __DEVICED_BUS_PCI_FUNCTION_HANDLERS_H__
+#define __DEVICED_BUS_PCI_FUNCTION_HANDLERS_H__
 
 #include <bus/pci/bars.h>
 #include <startup.h>
@@ -140,4 +140,4 @@ __EXTERN const struct PciFunctionHandler*
 PciFunctionHandlerFind(
     _In_ const struct PciDevice* device);
 
-#endif // __DEVICED_BUS_PCI_FUNCTION_H__
+#endif // __DEVICED_BUS_PCI_FUNCTION_HANDLERS_H__

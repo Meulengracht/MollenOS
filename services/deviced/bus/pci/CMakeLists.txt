@@ -2,23 +2,22 @@
 add_subdirectory(hosts)
 
 add_library(deviced-pci STATIC
-    windows.c
-    assignment.c
+    bar-assignment.c
+    bar-resources.c
     bars.c
+    config.c
     device.c
-    discovery.c
     dma.c
-    enumerate.c
-    functionhandlers.c
-    helpers.c
+    function-handlers.c
+    host-discovery.c
+    host-windows.c
+    host.c
     interrupts.c
     msi.c
-    msix.c
     msix-device.c
-    host.c
-    io.c
+    msix.c
     publish.c
-    resources.c
+    scan.c
     strings.c
 )
 

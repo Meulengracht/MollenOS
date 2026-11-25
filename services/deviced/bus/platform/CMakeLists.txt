@@ -1,12 +1,12 @@
 add_library(deviced-platform STATIC
     clock.c
+    collect.c
     controller.c
     controller-calls.c
     controller-clock.c
     dependency.c
-    discovery.c
+    device.c
     dma.c
-    enumerate.c
     ethernet.c
     gpio.c
     interrupts.c
@@ -15,6 +15,7 @@ add_library(deviced-platform STATIC
     platform.c
     prepare.c
     regulator.c
+    startup.c
     supply.c
     waiting.c
 )

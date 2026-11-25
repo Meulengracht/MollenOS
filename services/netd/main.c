@@ -36,7 +36,8 @@
 #include <sys_device_service_client.h>
 
 #include "adapters/adapters.h"
-#include "manager.h"
+#include "sockets/manager.h"
+#include "stack/runtime.h"
 
 static void
 __SubscribeToDeviceService(void)
@@ -73,10 +74,18 @@ void ServiceInitialize(
 
     // Initialize the subsystems
     if (NetworkManagerInitialize() != OS_EOK) {
+        ERROR("[netd] failed to initialize network manager");
         exit(-1);
     }
 
     if (NetworkAdaptersInitialize() != OS_EOK) {
+        ERROR("[netd] failed to initialize network adapters");
+        exit(-1);
+    }
+
+    // The stack installs the adapter hooks, so it starts after the registry.
+    if (NetworkRuntimeStart() != OS_EOK) {
+        ERROR("[netd] failed to start the packet stack");
         exit(-1);
     }
 

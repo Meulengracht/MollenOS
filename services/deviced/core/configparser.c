@@ -21,7 +21,8 @@
 //#define __TRACE
 
 #include <errno.h>
-#include <discover.h>
+#include <drivers.h>
+#include "configparser.h"
 #include <ddk/utils.h>
 #include <ddk/capabilities.h>
 #include <ddk/devices/platform.h>

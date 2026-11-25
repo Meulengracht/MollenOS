@@ -26,7 +26,7 @@
 #include <ddk/utils.h>
 #include <gracht/client.h>
 #include <devices.h>
-#include <discover.h>
+#include <drivers.h>
 
 #include <sys_device_service_server.h>
 
@@ -131,10 +131,27 @@ sys_device_ioctl_invocation(
         principal = message->security.principal;
     }
 
+    // An input request is answered in a buffer of the size of its body, so an
+    // empty body leaves no room for an answer. It is refused here, because
+    // the copy below is an array of data_count bytes and C does not allow an
+    // array of no bytes.
+    if ((request & __IOCTL_IN) && data_count == 0) {
+        WARNING("sys_device_ioctl_invocation: device %u input request 0x%x has an empty body (%u)",
+                deviceId, request, OS_EINVALPARAMS);
+        status = sys_device_ioctl_response(message, NULL, 0, OS_EINVALPARAMS);
+        if (status != 0) {
+            WARNING("sys_device_ioctl_invocation: input response for device %u failed: %i",
+                    deviceId, status);
+        }
+        return;
+    }
+
     // Input requests return device data in the response buffer. The buffer
     // starts as a copy of the request body, so a request can carry selectors
     // such as an interrupt index or a supply name. Every handler validates the
-    // copied body before it uses it.
+    // copied body before it uses it. The copy lives on the stack. The IPC
+    // server takes no message larger than its message size (2048 bytes by
+    // default), and that also limits the size of the copy.
     if (request & __IOCTL_IN) {
         uint8_t out[data_count];
         memcpy(out, data, data_count);

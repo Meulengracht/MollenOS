@@ -23,7 +23,7 @@
 #include <bus/rp1/rp1.h>
 #include <bus/rp1/runtime.h>
 #include <bus/pci/device.h>
-#include <bus/pci/function.h>
+#include <bus/pci/function-handlers.h>
 #include <bus/pci/host.h>
 #include <bus/pci/host-private.h>
 #include <core/dma.h>

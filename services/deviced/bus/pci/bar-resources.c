@@ -14,6 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * Turns the BARs (base address registers) of a PCI function into the I/O
+ * resources its driver uses. PciRegisterBars creates one resource for each
+ * assigned BAR, and PciDiagnoseBars logs a warning for each BAR that cannot be
+ * used. Declared in bars.h, next to the BAR probing in bars.c and the address
+ * assignment in bar-assignment.c.
  */
 
 //#define __TRACE

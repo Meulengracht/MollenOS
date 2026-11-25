@@ -23,7 +23,8 @@
 #include <bus/pci/publish.h>
 #include <bus/pci/host-private.h>
 #include <bus/pci/device.h>
-#include <bus/pci/function.h>
+#include <bus/pci/function-handlers.h>
+#include <bus/pci/host-discovery.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/strings.h>
 #include <core/io.h>
@@ -100,6 +101,25 @@ __PciAddLegacyIdePorts(
 }
 #endif
 
+// Packs the PCI class and subclass into the class identifier of the device
+// manager: the class in bits 16 to 31 and the subclass in bits 0 to 15.
+static unsigned int
+__PciToDevClass(
+    _In_ uint32_t class,
+    _In_ uint32_t subClass)
+{
+    return ((class & 0xFFFF) << 16 | (subClass & 0xFFFF));
+}
+
+// Packs the PCI programming interface into the subclass identifier of the
+// device manager: the interface in bits 16 to 31, and bits 0 to 15 zero.
+static unsigned int
+__PciToDevSubClass(
+    _In_ uint32_t interface)
+{
+    return ((interface & 0xFFFF) << 16 | 0);
+}
+
 static oserr_t
 __PublishPciDevice(
     _In_ PciDevice_t* pciDevice)
@@ -133,8 +153,8 @@ __PublishPciDevice(
 
     device->Base.VendorId  = pciDevice->Header->VendorId;
     device->Base.ProductId = pciDevice->Header->DeviceId;
-    device->Base.Class     = PciToDevClass(pciDevice->Header->Class, pciDevice->Header->Subclass);
-    device->Base.Subclass  = PciToDevSubClass(pciDevice->Header->Interface);
+    device->Base.Class     = __PciToDevClass(pciDevice->Header->Class, pciDevice->Header->Subclass);
+    device->Base.Subclass  = __PciToDevSubClass(pciDevice->Header->Interface);
     device->Base.Identification.Description = strdup(
         PciToString(
             pciDevice->Header->Class,

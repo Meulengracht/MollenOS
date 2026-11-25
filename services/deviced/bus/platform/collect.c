@@ -14,6 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * Collects the platform devices of a firmware tree. The tree is walked once,
+ * parents before children, and each enabled node that describes a platform
+ * device gets a PlatformEntry on the bus. Nodes that other bus code handles
+ * (managed-nodes.c) are left out, and so are the nodes below a parent that this
+ * walk did not accept.
  */
 
 #include <firmware/tree/tree.h>
@@ -23,7 +28,7 @@
 #include <string.h>
 
 #include "private.h"
-#include "enumerate.h"
+#include "collect.h"
 #include "plan.h"
 #include "managed-nodes.h"
 
