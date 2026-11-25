@@ -15,7 +15,7 @@ add_module_target(genet "" ${GENERATED_SOURCES}
     mdio.c
     queues.c
     registers.c
-    service.c
+    process.c
     thresholds.c
     transfer.c
     wrapper.c

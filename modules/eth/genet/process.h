@@ -21,8 +21,8 @@
  * told.
  */
 
-#ifndef __GENET_SERVICE_H__
-#define __GENET_SERVICE_H__
+#ifndef __GENET_PROCESS_H__
+#define __GENET_PROCESS_H__
 
 #include <os/osdefs.h>
 
@@ -115,4 +115,4 @@ __EXTERN oserr_t
 GenetControllerShutdown(
     _InOut_ GenetController_t* controller);
 
-#endif //!__GENET_SERVICE_H__
+#endif //!__GENET_PROCESS_H__

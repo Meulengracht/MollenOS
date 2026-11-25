@@ -125,15 +125,8 @@ GenetControllerShutdown(
     return status;
 }
 
-/**
- * Run a pass for a controller that is being torn down. Makes a teardown
- * attempt if one is due.
- * @return Milliseconds until the next attempt is due. After a successful
- *         teardown the value no longer matters, since the caller frees the
- *         controller.
- */
 static uint32_t
-__TeardownPass(
+__ProcessTeardown(
     _InOut_ GenetController_t* controller,
     _In_    uint64_t           now)
 {
@@ -161,7 +154,7 @@ GenetControllerProcess(
 
     now = DDKGetTimeMs(OSTimeSource_MONOTONIC);
     if (controller->State != GENET_STATE_READY) {
-        return __TeardownPass(controller, now);
+        return __ProcessTeardown(controller, now);
     }
 
     // EthernetReadConfiguration faults the session and logs when the read
