@@ -66,6 +66,24 @@ DmDevicesRegister(
     _In_ uuid_t   deviceId);
 
 /**
+ * @brief Read the endpoint of the driver assigned to a device.
+ * Bus code uses this to send requests to a device's driver, for example when
+ * the device works as a GPIO or clock controller. Takes the registry lock, so
+ * it must not be called with that lock held.
+ *
+ * @param deviceId The device to look up.
+ * @param principal Verified process that must be the assigned driver.
+ * @param driverHandle Receives the driver's endpoint on success.
+ * @return OS_EOK, OS_ENOENT if the device is absent or being removed, or
+ *         OS_EPERMISSIONS if principal is not the assigned driver.
+ */
+extern oserr_t
+DmDeviceGetDriver(
+    _In_  uuid_t   deviceId,
+    _In_  uint64_t principal,
+    _Out_ uuid_t*  driverHandle);
+
+/**
  * @brief Adds a description without request callbacks, optionally finding a driver.
  * This compatibility entry point selects the kind from the description length.
  * A bus description alone does not grant access to bus operations.

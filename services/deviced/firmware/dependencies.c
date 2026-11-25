@@ -14,25 +14,71 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * Decoder of the dependency plan of a platform device. See
+ * firmware/dependencies.h.
  */
 
-#include <firmware/platform-runtime.h>
-#include <firmware/board-dma.h>
-#include <firmware/dma.h>
+#include <firmware/dependencies.h>
 #include <firmware/ethernet.h>
+#include <firmware/gpio.h>
+#include "decode-log.h"
 #include <ddk/utils.h>
 #include <string.h>
 #include <stdio.h>
 
-/**
- * @brief Collects physical RAM ranges and the first error from the tree walk.
- * The visitor cannot return an error. Status stops collection after a failure,
- * which FdtPlatformDma reports once the walk finishes.
- */
-struct __PlatformRam {
-    FdtDmaMap_t Map;
-    oserr_t     Status;
+// GPIO line properties that only report a state to the device's driver, such
+// as a switch the driver reads. Nothing must be set up for them before the
+// driver starts, so the plan accepts them on any node once every reference
+// decodes, and acquires nothing for them.
+static const char* const g_platformInputLines[] = {
+    "cd-gpios", // card detect switch of an SD slot (mmc-controller binding)
+    "wp-gpios"  // write protect switch of an SD slot (mmc-controller binding)
 };
+
+static int
+__PlatformIsInputLine(
+    _In_ const char* name)
+{
+    for (size_t i = 0; i < sizeof(g_platformInputLines) / sizeof(g_platformInputLines[0]); i++) {
+        if (!strcmp(name, g_platformInputLines[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static oserr_t
+__PlatformInputLine(
+    _In_ const struct FdtTree*      tree,
+    _In_ const struct FdtResources* node,
+    _In_ const char*                property)
+{
+    struct FdtGpioLine line;
+    uint32_t           index = 0;
+    oserr_t            status;
+
+    // Every entry must name a usable GPIO controller, so the driver can rely
+    // on the layout (handle, line, flags) when it reads the property itself.
+    // The entries are read until the first index that has none.
+    status = FdtGpioReference(tree, node->NodeOffset, property, index, &line);
+    while (status == OS_EOK) {
+        index++;
+        status = FdtGpioReference(tree, node->NodeOffset, property, index, &line);
+    }
+
+    if (status != OS_ENOENT) {
+        FDT_DECODE_ERROR("__PlatformInputLine: node %u property %s entry %u does not decode (%u)",
+                         node->NodeOffset, property, index, status);
+        return status;
+    }
+
+    // An empty property names no line at all.
+    if (index == 0) {
+        FDT_DECODE_ERROR("__PlatformInputLine: node %u property %s names no line", node->NodeOffset, property);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
 
 static int
 __PlatformHasManagedProperties(
@@ -69,8 +115,8 @@ __PlatformDependencyAppend(
     // Boards needing more entries exceed this build's limit. Report them as
     // unsupported, since their firmware description may still be valid.
     if (plan->Count == FDT_PLATFORM_MAX_DEPENDENCIES) {
-        ERROR("__PlatformDependencyAppend: dependency of kind %u exceeds the %u entry limit",
-              (uint32_t)dependency->Kind, (uint32_t)FDT_PLATFORM_MAX_DEPENDENCIES);
+        FDT_DECODE_ERROR("__PlatformDependencyAppend: dependency of kind %u exceeds the %u entry limit",
+                         (uint32_t)dependency->Kind, (uint32_t)FDT_PLATFORM_MAX_DEPENDENCIES);
         return OS_ENOTSUPPORTED;
     }
     plan->Entries[plan->Count++] = *dependency;
@@ -112,22 +158,22 @@ __PlatformReferences(
             &arguments
         );
         if (status != OS_EOK) {
-            ERROR("__PlatformReferences: node %u has an invalid %s entry at byte %u (%u)",
-                  node->NodeOffset, property, offset, status);
+            FDT_DECODE_ERROR("__PlatformReferences: node %u has an invalid %s entry at byte %u (%u)",
+                             node->NodeOffset, property, offset, status);
             return status;
         }
 
         status = FdtScalar(&resource.View, cells, &count);
         if (status != OS_EOK) {
-            ERROR("__PlatformReferences: node %u %s resource %u has no %s (%u)",
-                  node->NodeOffset, property, resource.NodeOffset, cells, status);
+            FDT_DECODE_ERROR("__PlatformReferences: node %u %s resource %u has no %s (%u)",
+                             node->NodeOffset, property, resource.NodeOffset, cells, status);
             return status;
         }
 
         if (count > FDT_PLATFORM_MAX_ARGUMENTS) {
-            ERROR("__PlatformReferences: node %u %s resource %u needs %u arguments, limit is %u",
-                  node->NodeOffset, property, resource.NodeOffset, count,
-                  (uint32_t)FDT_PLATFORM_MAX_ARGUMENTS);
+            FDT_DECODE_ERROR("__PlatformReferences: node %u %s resource %u needs %u arguments, limit is %u",
+                             node->NodeOffset, property, resource.NodeOffset, count,
+                             (uint32_t)FDT_PLATFORM_MAX_ARGUMENTS);
             return OS_ENOTSUPPORTED;
         }
 
@@ -135,7 +181,9 @@ __PlatformReferences(
         dependency.Kind = kind;
         dependency.NodeOffset = resource.NodeOffset;
         dependency.ArgumentCount = count;
-        
+        dependency.Consumer = node->NodeOffset;
+        dependency.Property = property;
+
         // Firmware stores cells in big-endian order. Copy decoded values into
         // the plan so runtime callbacks do not need to parse firmware bytes.
         for (uint32_t i = 0; i < count; i++) {
@@ -147,14 +195,14 @@ __PlatformReferences(
 
             status = FdtScalar(&resource.View, "clock-frequency", &rate);
             if (status != OS_EOK) {
-                ERROR("__PlatformReferences: fixed-clock %u has no clock-frequency (%u)",
-                      resource.NodeOffset, status);
+                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u has no clock-frequency (%u)",
+                                 resource.NodeOffset, status);
                 return OS_EINVALPARAMS;
             }
 
             if (!rate || count != 0) {
-                ERROR("__PlatformReferences: fixed-clock %u has rate %u and %u cells",
-                      resource.NodeOffset, rate, count);
+                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u has rate %u and %u cells",
+                                 resource.NodeOffset, rate, count);
                 return OS_EINVALPARAMS;
             }
             
@@ -167,8 +215,8 @@ __PlatformReferences(
 
         status = __PlatformDependencyAppend(plan, &dependency);
         if (status != OS_EOK) {
-            ERROR("__PlatformReferences: node %u could not record %s resource %u (%u)",
-                  node->NodeOffset, property, resource.NodeOffset, status);
+            FDT_DECODE_ERROR("__PlatformReferences: node %u could not record %s resource %u (%u)",
+                             node->NodeOffset, property, resource.NodeOffset, status);
             return status;
         }
     }
@@ -197,23 +245,26 @@ __PlatformSupplies(
         
         // A controller handle must occupy exactly four bytes.
         if (property->Length != 4) {
-            ERROR("__PlatformSupplies: node %u property %s has length %u, expected 4",
-                  node->NodeOffset, property->Name, property->Length);
+            FDT_DECODE_ERROR("__PlatformSupplies: node %u property %s has length %u, expected 4",
+                             node->NodeOffset, property->Name, property->Length);
             return OS_EINVALPARAMS;
         }
 
         status = FdtFindResources(tree, FdtReadBe32(property->Value), &resource);
         if (status != OS_EOK) {
-            ERROR("__PlatformSupplies: node %u property %s references an unknown node (%u)",
-                  node->NodeOffset, property->Name, status);
+            FDT_DECODE_ERROR("__PlatformSupplies: node %u property %s references an unknown node (%u)",
+                             node->NodeOffset, property->Name, status);
             return status;
         }
         
+        // Drivers name a supply by this property, so keep it with the entry.
         dependency.NodeOffset = resource.NodeOffset;
+        dependency.Consumer = node->NodeOffset;
+        dependency.Property = property->Name;
         status = __PlatformDependencyAppend(plan, &dependency);
         if (status != OS_EOK) {
-            ERROR("__PlatformSupplies: node %u could not record supply resource %u (%u)",
-                  node->NodeOffset, resource.NodeOffset, status);
+            FDT_DECODE_ERROR("__PlatformSupplies: node %u could not record supply resource %u (%u)",
+                             node->NodeOffset, resource.NodeOffset, status);
             return status;
         }
     }
@@ -242,15 +293,15 @@ __PlatformPins(
     while (offset < length) {
         const char* end = memchr(names + offset, 0, length - offset);
         if (end == NULL || end == (const char*)names + offset) {
-            ERROR("__PlatformPins: node %u has a malformed pinctrl-names entry at byte %u",
-                  node->NodeOffset, offset);
+            FDT_DECODE_ERROR("__PlatformPins: node %u has a malformed pinctrl-names entry at byte %u",
+                             node->NodeOffset, offset);
             return OS_EINVALPARAMS;
         }
 
         if (strcmp((const char*)names + offset, "default") == 0) {
             if (found) {
-                ERROR("__PlatformPins: node %u lists more than one default pinctrl state",
-                      node->NodeOffset);
+                FDT_DECODE_ERROR("__PlatformPins: node %u lists more than one default pinctrl state",
+                                 node->NodeOffset);
                 return OS_EINVALPARAMS;
             }
             defaultIndex = index;
@@ -261,7 +312,7 @@ __PlatformPins(
     }
     if (names != NULL && !found) {
         // A named state list must identify the default state before setup.
-        ERROR("__PlatformPins: node %u has no default pinctrl state", node->NodeOffset);
+        FDT_DECODE_ERROR("__PlatformPins: node %u has no default pinctrl state", node->NodeOffset);
         return OS_ENOTSUPPORTED;
     }
 
@@ -269,16 +320,16 @@ __PlatformPins(
     states = FdtProperty(&node->View, property, &length);
     if (states == NULL) {
         if (names != NULL) {
-            ERROR("__PlatformPins: node %u names a default state but has no %s",
-                  node->NodeOffset, property);
+            FDT_DECODE_ERROR("__PlatformPins: node %u names a default state but has no %s",
+                             node->NodeOffset, property);
             return OS_EINVALPARAMS;
         }
         return OS_EOK;
     }
 
     if (length & 3) {
-        ERROR("__PlatformPins: node %u property %s has length %u, expected a multiple of 4",
-              node->NodeOffset, property, length);
+        FDT_DECODE_ERROR("__PlatformPins: node %u property %s has length %u, expected a multiple of 4",
+                         node->NodeOffset, property, length);
         return OS_EINVALPARAMS;
     }
 
@@ -289,8 +340,8 @@ __PlatformPins(
         
         status = FdtFindResources(tree, FdtReadBe32(states + offset), &state);
         if (status != OS_EOK) {
-            ERROR("__PlatformPins: node %u property %s references an unknown node at byte %u (%u)",
-                  node->NodeOffset, property, offset, status);
+            FDT_DECODE_ERROR("__PlatformPins: node %u property %s references an unknown node at byte %u (%u)",
+                             node->NodeOffset, property, offset, status);
             return status;
         }
 
@@ -302,20 +353,24 @@ __PlatformPins(
         }
 
         if (parent == NULL) {
-            ERROR("__PlatformPins: node %u pin state %u has no controller",
-                  node->NodeOffset, state.NodeOffset);
+            FDT_DECODE_ERROR("__PlatformPins: node %u pin state %u has no controller",
+                             node->NodeOffset, state.NodeOffset);
             return OS_ENOTSUPPORTED;
         }
 
+        // The pinctrl-N name lives in a local buffer, so pin entries carry no
+        // property name. Drivers never select pin states by name.
+        memset(&dependency, 0, sizeof(struct FdtPlatformDependency));
         dependency.Kind = FdtPlatformPins;
         dependency.NodeOffset = parent->NodeOffset;
         dependency.Arguments[0] = state.NodeOffset;
         dependency.ArgumentCount = 1;
+        dependency.Consumer = node->NodeOffset;
         
         status = __PlatformDependencyAppend(plan, &dependency);
         if (status != OS_EOK) {
-            ERROR("__PlatformPins: node %u could not record pin controller %u (%u)",
-                  node->NodeOffset, parent->NodeOffset, status);
+            FDT_DECODE_ERROR("__PlatformPins: node %u could not record pin controller %u (%u)",
+                             node->NodeOffset, parent->NodeOffset, status);
             return status;
         }
     }
@@ -335,7 +390,7 @@ __PlatformNodeDependencies(
     int                                hasEthernet = 0;
 
     if (resource == NULL || resource->Malformed || resource->ParentMalformed) {
-        ERROR("__PlatformNodeDependencies: node is missing or malformed");
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node is missing or malformed");
         return OS_EINVALPARAMS;
     }
     
@@ -347,8 +402,8 @@ __PlatformNodeDependencies(
     if (FdtProperty(&resource->View, "assigned-clocks", &length) != NULL ||
         FdtProperty(&resource->View, "assigned-clock-parents", &length) != NULL ||
         FdtProperty(&resource->View, "assigned-clock-rates", &length) != NULL) {
-        ERROR("__PlatformNodeDependencies: node %u needs assigned-clock setup",
-              resource->NodeOffset);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u needs assigned-clock setup",
+                         resource->NodeOffset);
         return OS_ENOTSUPPORTED;
     }
 
@@ -367,26 +422,36 @@ __PlatformNodeDependencies(
     for (size_t i = 0; i < resource->View.PropertyCount; i++) {
         const char* name = resource->View.Properties[i].Name;
         size_t      nameLength = strlen(name);
-        
+
         // The Ethernet parser has checked these reset descriptions. Reject
         // other GPIO uses until their setup is supported.
         if (ethernetPhy && !strcmp(name, "reset-gpios")) {
             continue;
         }
-        
+
         if (hasEthernet && (!strcmp(name, "phy-handle") || !strcmp(name, "phy-reset-gpios"))) {
             continue;
         }
 
+        // A line the driver only reads needs no setup. Its references must
+        // still decode.
+        if (__PlatformIsInputLine(name)) {
+            status = __PlatformInputLine(tree, resource, name);
+            if (status != OS_EOK) {
+                return status;
+            }
+            continue;
+        }
+
         if (!strcmp(name, "gpios") || !strcmp(name, "phy-handle") || !strcmp(name, "usb-phy")) {
-            ERROR("__PlatformNodeDependencies: node %u property %s needs a driver",
-                  resource->NodeOffset, name);
+            FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u property %s needs a driver",
+                             resource->NodeOffset, name);
             return OS_ENOTSUPPORTED;
         }
         
         if (nameLength >= 6 && !strcmp(name + nameLength - 6, "-gpios")) {
-            ERROR("__PlatformNodeDependencies: node %u property %s needs a driver",
-                  resource->NodeOffset, name);
+            FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u property %s needs a driver",
+                             resource->NodeOffset, name);
             return OS_ENOTSUPPORTED;
         }
     }
@@ -402,15 +467,15 @@ __PlatformNodeDependencies(
         plan
     );
     if (status != OS_EOK) {
-        ERROR("__PlatformNodeDependencies: node %u power domains rejected (%u)",
-              resource->NodeOffset, status);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u power domains rejected (%u)",
+                         resource->NodeOffset, status);
         return status;
     }
 
     status = __PlatformSupplies(tree, resource, plan);
     if (status != OS_EOK) {
-        ERROR("__PlatformNodeDependencies: node %u supplies rejected (%u)",
-              resource->NodeOffset, status);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u supplies rejected (%u)",
+                         resource->NodeOffset, status);
         return status;
     }
 
@@ -423,8 +488,8 @@ __PlatformNodeDependencies(
         plan
     );
     if (status != OS_EOK) {
-        ERROR("__PlatformNodeDependencies: node %u clocks rejected (%u)",
-              resource->NodeOffset, status);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u clocks rejected (%u)",
+                         resource->NodeOffset, status);
         return status;
     }
 
@@ -437,15 +502,15 @@ __PlatformNodeDependencies(
         plan
     );
     if (status != OS_EOK) {
-        ERROR("__PlatformNodeDependencies: node %u resets rejected (%u)",
-              resource->NodeOffset, status);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u resets rejected (%u)",
+                         resource->NodeOffset, status);
         return status;
     }
 
     status = __PlatformPins(tree, resource, plan);
     if (status != OS_EOK) {
-        ERROR("__PlatformNodeDependencies: node %u pin control rejected (%u)",
-              resource->NodeOffset, status);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u pin control rejected (%u)",
+                         resource->NodeOffset, status);
         return status;
     }
 
@@ -458,8 +523,8 @@ __PlatformNodeDependencies(
         plan
     );
     if (status != OS_EOK) {
-        ERROR("__PlatformNodeDependencies: node %u phys rejected (%u)",
-              resource->NodeOffset, status);
+        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u phys rejected (%u)",
+                         resource->NodeOffset, status);
         return status;
     }
 
@@ -525,7 +590,7 @@ FdtPlatformDependencies(
     uint32_t                       count = 0;
 
     if (resource == NULL) {
-        ERROR("FdtPlatformDependencies: node %u does not exist", node);
+        FDT_DECODE_ERROR("FdtPlatformDependencies: node %u does not exist", node);
         return OS_ENOENT;
     }
 
@@ -533,8 +598,8 @@ FdtPlatformDependencies(
     // process the root first.
     while (resource != NULL) {
         if (count == FDT_MAX_DEPTH) {
-            ERROR("FdtPlatformDependencies: node %u is nested deeper than %u levels",
-                  node, (uint32_t)FDT_MAX_DEPTH);
+            FDT_DECODE_ERROR("FdtPlatformDependencies: node %u is nested deeper than %u levels",
+                             node, (uint32_t)FDT_MAX_DEPTH);
             return OS_EINVALPARAMS;
         }
         parentNodes[count++] = resource;
@@ -546,247 +611,13 @@ FdtPlatformDependencies(
     while (count) {
         oserr_t status = __PlatformNodeDependencies(tree, parentNodes[--count], &ldeps, 0);
         if (status != OS_EOK) {
-            ERROR("FdtPlatformDependencies: node %u rejected at tree depth %u (%u)",
-                  node, count, status);
+            FDT_DECODE_ERROR("FdtPlatformDependencies: node %u rejected at tree depth %u (%u)",
+                             node, count, status);
             return status;
         }
     }
 
     // Every level must succeed before the caller receives the dependency list.
     memcpy(dependencies, &ldeps, sizeof(struct FdtPlatformDependencies));
-    return OS_EOK;
-}
-
-static void
-__PlatformCollectRam(
-    _In_    const struct FdtResources* nodes,
-    _In_    int                        depth,
-    _InOut_ void*                      context)
-{
-    struct __PlatformRam*      ram = context;
-    const struct FdtResources* node = &nodes[depth];
-    uint32_t                   stride;
-
-    // The tree walk visits every node. Collect only enabled memory nodes.
-    if (!node->IsMemory || node->Disabled || node->ParentDisabled) {
-        return;
-    }
-    
-    // After the first error, skip remaining nodes. The walk itself cannot stop.
-    if (ram->Status != OS_EOK) {
-        return;
-    }
-    
-    // A memory node needs a parent to supply its address and size cell counts.
-    // Reject memory at the root.
-    if (!depth || node->Malformed || node->ParentMalformed) {
-        ERROR("__PlatformCollectRam: memory node %u is at the root or malformed",
-              node->NodeOffset);
-        ram->Status = OS_EINVALPARAMS;
-        return;
-    }
-    
-    // Each memory reg entry uses its parent's address and size cell counts.
-    // Require whole entries before walking the property in fixed-size steps.
-    stride = (node->ParentAddressCells + node->ParentSizeCells) * 4;
-    if (!stride || !node->RegLength || node->RegLength % stride) {
-        ERROR("__PlatformCollectRam: memory node %u has reg length %u for a stride of %u",
-              node->NodeOffset, node->RegLength, stride);
-        ram->Status = OS_EINVALPARAMS;
-        return;
-    }
-
-    for (uint32_t i = 0; i < node->RegLength / stride; i++) {
-        uint64_t base;
-        uint64_t length;
-
-        ram->Status = FdtRawRegister(node, i, &base, &length);
-        if (ram->Status != OS_EOK) {
-            ERROR("__PlatformCollectRam: memory node %u range %u cannot be read (%u)",
-                  node->NodeOffset, i, ram->Status);
-            return;
-        }
-        
-        // Resolve physical CPU addresses first. Bus-specific DMA addresses
-        // are derived later, when the device's parent path is known.
-        if (!length || length - 1 > UINT64_MAX - base ||
-            !FdtTranslateAddress(nodes, depth - 1, length, &base, 0)) {
-            ERROR("__PlatformCollectRam: memory node %u range %u cannot be translated",
-                  node->NodeOffset, i);
-            ram->Status = OS_EINVALPARAMS;
-            return;
-        }
-
-        if (ram->Map.Count == FDT_DMA_MAX_RANGES) {
-            ERROR("__PlatformCollectRam: memory node %u exceeds the %u range limit",
-                  node->NodeOffset, (uint32_t)FDT_DMA_MAX_RANGES);
-            ram->Status = OS_ENOTSUPPORTED;
-            return;
-        }
-
-        ram->Map.Ranges[ram->Map.Count++] = (FdtDmaRange_t) { 
-            base,
-            base,
-            length
-        };
-    }
-}
-
-oserr_t
-FdtPlatformDma(
-    _In_  const struct FdtTree* tree,
-    _In_  uint32_t              node,
-    _Out_ FdtDmaMap_t*          map)
-{
-    const struct FdtResources* parentNodes[FDT_MAX_DEPTH];
-    const struct FdtResources* resource = FdtTreeNode(tree, node);
-    FdtDmaMap_t                result;
-    uint32_t                   count = 0;
-    oserr_t                    status;
-    struct __PlatformRam       ram = { 0 };
-
-    FdtDmaBusWindows_t ranges = {
-        .State = FdtDmaPropertyIdentity,
-        .ChildLimit = UINT64_MAX
-    };
-
-    if (resource == NULL) {
-        ERROR("FdtPlatformDma: node %u does not exist", node);
-        return OS_ENOENT;
-    }
-
-    // Walk up from the device to the root first so every node on the path is
-    // checked before any RAM translation begins. PCI and IOMMU paths need
-    // separate setup that simple-bus dma-ranges cannot describe.
-    while (resource != NULL) {
-        const struct FdtResources* parent;
-        enum FdtDmaIndirectReason  reason;
-        FdtDmaNode_t               description;
-        bool                       direct;
-
-        if (count == FDT_MAX_DEPTH) {
-            ERROR("FdtPlatformDma: node %u is nested deeper than %u levels",
-                  node, (uint32_t)FDT_MAX_DEPTH);
-            return OS_EINVALPARAMS;
-        }
-
-        if (resource->Malformed || resource->ParentMalformed) {
-            ERROR("FdtPlatformDma: node %u has a malformed parent %u",
-                  node, resource->NodeOffset);
-            return OS_EINVALPARAMS;
-        }
-
-        // count == 0 is the leaf device itself, which is checked with
-        // FdtDmaDeviceIsDirect. Every node above it (count > 0) is a bus and
-        // must pass FdtDmaBusIsDirect (simple-bus below root, never PCI).
-        parent = FdtTreeParent(tree, resource->NodeOffset);
-        FdtDescribeDmaNode(resource, parent, &description);
-        direct = count == 0 ? FdtDmaDeviceIsDirect(&description, &reason) :
-                              FdtDmaBusIsDirect(&description, &reason);
-        if (!direct) {
-            switch (reason) {
-                case FdtDmaIndirectDisabled:
-                    TRACE("FdtPlatformDma: node %u or one of its parents is disabled (seen at node %u)",
-                          node, resource->NodeOffset);
-                    return OS_ENOENT;
-                case FdtDmaIndirectIommu:
-                    ERROR("FdtPlatformDma: node %u is translated by an IOMMU at node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectDmaParent:
-                    ERROR("FdtPlatformDma: node %u uses dma-parent at node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectMemoryRegion:
-                    ERROR("FdtPlatformDma: node %u uses memory-region at node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectFirmwareBus:
-                case FdtDmaIndirectNotSimpleBus:
-                    ERROR("FdtPlatformDma: node %u has a non simple-bus parent %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectPci:
-                    ERROR("FdtPlatformDma: node %u is or sits below PCI node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-            }
-        }
-
-        parentNodes[count++] = resource;
-        resource = parent;
-    }
-
-    // Start with physical RAM ranges from /memory nodes. Bus windows can also
-    // cover device registers or empty address space, which cannot hold DMA data.
-    status = FdtWalkResources(tree, __PlatformCollectRam, &ram);
-    if (status != OS_EOK) {
-        ERROR("FdtPlatformDma: node %u could not walk the tree for RAM (%u)", node, status);
-        return status;
-    }
-
-    if (ram.Status != OS_EOK) {
-        ERROR("FdtPlatformDma: node %u found unusable RAM ranges (%u)", node, ram.Status);
-        return ram.Status;
-    }
-    
-    if (!ram.Map.Count) {
-        ERROR("FdtPlatformDma: node %u found no RAM ranges", node);
-        return OS_ENOENT;
-    }
-
-    // Validate and sort the RAM ranges before stepping through bus windows.
-    status = FdtDmaCompose(&ranges, &ram.Map, &result);
-    if (status != OS_EOK) {
-        ERROR("FdtPlatformDma: node %u could not compose the RAM ranges (%u)", node, status);
-        return status;
-    }
-
-    // Apply bus dma-ranges from the outermost bus under the root down to the
-    // device's own parent bus. parentNodes[count - 1] is the root (no parent),
-    // and parentNodes[0] is the leaf device, so buses sit at indices
-    // count - 2 down to 1 (visited here as parentNodes[i - 1]).
-    for (uint32_t i = count - 1; i > 1; i--) {
-        resource = parentNodes[i - 1];
-
-        status = FdtDecodeDmaRanges(
-            resource,
-            FdtDmaAddressSimple,
-            FdtDmaAddressSimple,
-            &ranges
-        );
-        if (status != OS_EOK) {
-            ERROR("FdtPlatformDma: node %u could not decode dma-ranges of parent %u (%u)",
-                  node, resource->NodeOffset, status);
-            return status;
-        }
-
-        // When a bus has no dma-ranges property, only a three-node path
-        // (root -> bus -> device, so count == 3 and i == 2) can ask for a
-        // board fallback route.
-        if (ranges.State == FdtDmaPropertyAbsent) {
-            if (count != 3 || i != 2) {
-                ERROR("FdtPlatformDma: node %u has no DMA route through parent %u",
-                      node, resource->NodeOffset);
-                return OS_ENOTSUPPORTED;
-            }
-
-            status = FdtBoardDmaRanges(tree, node, &ranges);
-            if (status != OS_EOK) {
-                ERROR("FdtPlatformDma: node %u has no DMA route through parent %u (%u)",
-                      node, resource->NodeOffset, status);
-                return status;
-            }
-        }
-
-        status = FdtDmaCompose(&ranges, &result, &result);
-        if (status != OS_EOK) {
-            ERROR("FdtPlatformDma: node %u could not apply dma-ranges of parent %u (%u)",
-                  node, resource->NodeOffset, status);
-            return status;
-        }
-    }
-
-    *map = result;
     return OS_EOK;
 }

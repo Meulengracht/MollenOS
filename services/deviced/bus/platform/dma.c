@@ -18,8 +18,15 @@
 
 #include <dma-types.h>
 #include <ddk/utils.h>
+#include <firmware/dma.h>
 
 #include "private.h"
+#include "dma.h"
+#include "prepare.h"
+
+// Ranges of one device that PlatformPrepareDma lists in the log. The bundled
+// Raspberry Pi 4 tree gives the SD host one range.
+#define __DMA_LOG_RANGES 4U
 
 // Caller must hold Bus->Lock on a registered bus that is not being removed.
 // Reads static DMA ranges from the device tree without preparing hardware or
@@ -74,6 +81,33 @@ PlatformDescribeDma(
     return status;
 }
 
+// Lists the device address ranges a driver's DMA context gets, once per
+// prepared DMA context. The range can differ between board revisions,
+// because firmware edits "dma-ranges" (the Raspberry Pi 4 SD host reaches
+// only the first 1 GiB of RAM through the 0xc0000000 alias in the bundled
+// tree), so bring-up needs it in the log without tracing.
+static void
+__LogDmaRanges(
+    _In_ const struct PlatformEntry*   entry,
+    _In_ const struct DmDmaDescription* description)
+{
+    const DmDmaMap_t* map = &description->Map;
+    uint32_t          i;
+
+    if (map->Count == 0) {
+        NOTICE("Platform: device %u (node %u) has no DMA range", entry->DeviceId, entry->Firmware.FirmwareNode);
+        return;
+    }
+    for (i = 0; i < map->Count && i < __DMA_LOG_RANGES; i++) {
+        const FdtDmaRange_t* range = &map->Ranges[i];
+        NOTICE("Platform: device %u (node %u) DMA range %u of %u: device 0x%llx-0x%llx is CPU 0x%llx",
+               entry->DeviceId, entry->Firmware.FirmwareNode, i + 1, map->Count,
+               (unsigned long long)range->DeviceBase,
+               (unsigned long long)(range->DeviceBase + range->Length - 1),
+               (unsigned long long)range->PhysicalBase);
+    }
+}
+
 oserr_t
 PlatformPrepareDma(
     _In_  void*                    context,
@@ -122,6 +156,7 @@ PlatformPrepareDma(
     }
 
     entry->DmaReferences++;
+    __LogDmaRanges(entry, &result);
     *description = result;
     usched_mtx_unlock(&bus->Lock);
     return OS_EOK;

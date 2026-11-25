@@ -1,0 +1,121 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * The record of one controller's device, shared by the three files that work
+ * on it: controller.c (enabling, disabling and ending a controller),
+ * controller-clock.c (its clock owner) and gpio.c (its GPIO lines).
+ */
+
+#ifndef __DEVICED_PLATFORM_CONTROLLER_PRIVATE_H__
+#define __DEVICED_PLATFORM_CONTROLLER_PRIVATE_H__
+
+#include <firmware/controllers.h>
+
+#include "private.h"
+#include "controller-calls.h"
+
+// Clock controller nodes of one device: its clock node plus routes.
+#define PLATFORM_CONTROLLER_MAX_CLOCK_NODES (1 + FDT_CONTROLLER_MAX_ROUTES)
+
+// Distinct clocks of one clock controller that can be in use at the same time.
+#define PLATFORM_CONTROLLER_MAX_CLOCKS      16
+
+/**
+ * @brief Context of one clock dependency owner registration.
+ * Node is the clock controller node that consumers name. For a manifest route,
+ * only SourceClock of that node is handled, and it is sent to the driver as
+ * ControllerClock. Without a route, the consumer's clock cell is sent as is.
+ */
+struct PlatformControllerClockNode {
+    struct PlatformController* Controller;
+    uint32_t                   Node;
+    int                        Routed;
+    uint32_t                   SourceClock;
+    uint32_t                   ControllerClock;
+};
+
+/**
+ * @brief Use count of one driver clock, shared by every consumer token.
+ * A slot with zero Users is free. SwitchedOn is set when deviced started the
+ * clock for its first user, so the last user stops it again. A clock that
+ * was already running is left running.
+ */
+struct PlatformControllerClockState {
+    uint32_t Clock;
+    uint32_t Users;
+    int      SwitchedOn;
+};
+
+/**
+ * @brief Record of a device that works as a GPIO and or clock controller.
+ * Kinds holds the enabled DEVICE_CONTROLLER_* bits. Ended is set when the
+ * device is removed or its driver was found gone. An ended record sends no
+ * more requests, and is freed once no consumer uses it.
+ * The record stays at one address, because owner registrations point into it.
+ */
+struct PlatformController {
+    struct PlatformEntry*               Entry;
+    struct PlatformControllerTarget     Target;
+    uuid_t                              Principal;
+    uint32_t                            Kinds;
+    int                                 Ended;
+    uint32_t                            GpioNode;
+    uint32_t                            GpioUsers;
+    uint32_t                            ClockNodeCount;
+    struct PlatformControllerClockNode  ClockNodes[PLATFORM_CONTROLLER_MAX_CLOCK_NODES];
+    struct PlatformControllerClockState Clocks[PLATFORM_CONTROLLER_MAX_CLOCKS];
+};
+
+/**
+ * @brief Pass on the result of a request to the controller driver.
+ * OS_ECONNABORTED means the request could not reach the driver, so the
+ * driver is gone. The controller ends then, and later requests fail without
+ * being sent. The caller must hold Bus->Lock.
+ *
+ * @param controller Controller the request was sent for.
+ * @param status Result of a PlatformControllerGpio or PlatformControllerClock call.
+ * @return status, unchanged.
+ */
+oserr_t
+PlatformControllerCheckResult(
+    _In_ struct PlatformController* controller,
+    _In_ oserr_t                    status);
+
+/**
+ * @brief Register a clock owner for the clock node and for every clock route
+ * of a controller. Either all of them are registered or none.
+ * The caller must hold Bus->Lock.
+ *
+ * @param controller Controller without registered clock nodes.
+ * @param nodes Controller nodes found in the firmware tree.
+ * @return OS_EOK, or the error of the registration that failed.
+ */
+oserr_t
+PlatformControllerClocksRegister(
+    _In_ struct PlatformController*       controller,
+    _In_ const struct FdtControllerNodes* nodes);
+
+/**
+ * @brief Unregister every clock owner of a controller. No device may hold
+ * one of its clocks any more. The caller must hold Bus->Lock.
+ *
+ * @param controller Controller whose clock nodes are unregistered.
+ */
+void
+PlatformControllerClocksUnregister(
+    _In_ struct PlatformController* controller);
+
+#endif //!__DEVICED_PLATFORM_CONTROLLER_PRIVATE_H__

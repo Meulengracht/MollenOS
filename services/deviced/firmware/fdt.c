@@ -21,6 +21,34 @@
 #include <string.h>
 
 #include "tree-private.h"
+#include "decode-log.h"
+
+// Depth of nested quiet sections on this thread. See decode-log.h.
+static _Thread_local unsigned int g_decodeQuietDepth;
+
+void
+FdtDecodeQuietBegin(void)
+{
+    g_decodeQuietDepth++;
+}
+
+void
+FdtDecodeQuietEnd(void)
+{
+    // An unmatched end is a caller bug. Keep the count at zero, so logging
+    // stays on instead of wrapping around to a permanently quiet thread.
+    if (g_decodeQuietDepth == 0) {
+        ERROR("FdtDecodeQuietEnd: no quiet section is open");
+        return;
+    }
+    g_decodeQuietDepth--;
+}
+
+int
+FdtDecodeIsQuiet(void)
+{
+    return g_decodeQuietDepth != 0;
+}
 
 struct __FdtNodeVisitor {
     FdtNodeFn Visitor;
@@ -609,7 +637,7 @@ FdtFindResources(
     size_t                     high = tree->ProviderCount;
 
     if (!phandle) {
-        ERROR("FdtFindResources: phandle 0 is invalid (%u)", OS_EINVALPARAMS);
+        FDT_DECODE_ERROR("FdtFindResources: phandle 0 is invalid (%u)", OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
 
@@ -623,27 +651,27 @@ FdtFindResources(
     }
 
     if (low == tree->ProviderCount || tree->Providers[low]->Resources.Phandle != phandle) {
-        WARNING("FdtFindResources: phandle %u was not found (%u)", phandle, OS_ENOENT);
+        FDT_DECODE_WARNING("FdtFindResources: phandle %u was not found (%u)", phandle, OS_ENOENT);
         return OS_ENOENT;
     }
     
     if (low + 1 < tree->ProviderCount && tree->Providers[low + 1]->Resources.Phandle == phandle) {
-        ERROR("FdtFindResources: nodes %u and %u have duplicate phandle %u (%u)",
-              tree->Providers[low]->Resources.NodeOffset,
-              tree->Providers[low + 1]->Resources.NodeOffset, phandle, OS_EINVALPARAMS);
+        FDT_DECODE_ERROR("FdtFindResources: nodes %u and %u have duplicate phandle %u (%u)",
+                         tree->Providers[low]->Resources.NodeOffset,
+                         tree->Providers[low + 1]->Resources.NodeOffset, phandle, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
     
     result = &tree->Providers[low]->Resources;
     if (result->Malformed || result->ParentMalformed) {
-        ERROR("FdtFindResources: phandle %u node %u or its parent is malformed (%u)",
-              phandle, result->NodeOffset, OS_EINVALPARAMS);
+        FDT_DECODE_ERROR("FdtFindResources: phandle %u node %u or its parent is malformed (%u)",
+                         phandle, result->NodeOffset, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
     
     if (result->Disabled || result->ParentDisabled) {
         TRACE("FdtFindResources: phandle %u node %u or its parent is disabled (%u)",
-              phandle, result->NodeOffset, OS_ENOENT);
+                         phandle, result->NodeOffset, OS_ENOENT);
         return OS_ENOENT;
     }
     

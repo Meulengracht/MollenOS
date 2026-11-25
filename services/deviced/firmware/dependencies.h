@@ -14,13 +14,16 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * The dependency plan of a platform device: the power domains, supplies,
+ * clocks, resets, pin states and PHYs that its firmware node and its parent
+ * buses name. Everything here reads the device tree only. No hardware is
+ * touched.
  */
 
-#ifndef __FIRMWARE_PLATFORM_RUNTIME_H__
-#define __FIRMWARE_PLATFORM_RUNTIME_H__
+#ifndef __FIRMWARE_DEPENDENCIES_H__
+#define __FIRMWARE_DEPENDENCIES_H__
 
 #include <firmware/tree.h>
-#include <firmware/dma.h>
 
 #define FDT_PLATFORM_MAX_DEPENDENCIES 32
 #define FDT_PLATFORM_MAX_ARGUMENTS    4
@@ -39,6 +42,13 @@ enum FdtPlatformDependencyKind {
  * NodeOffset selects the controller driver. Arguments contains the decoded
  * binding cells, or the pin-state node for FdtPlatformPins. Fixed is set for
  * validated resources that need no runtime callback.
+ *
+ * Consumer is the node whose property named this requirement. It is the
+ * device itself, or a parent bus or linked node such as an Ethernet PHY.
+ * Property is that property's name, for example "vmmc-supply" or "clocks",
+ * or NULL for a pin state. It points into the tree or to a constant string,
+ * and stays valid while the caller holds a tree reference. Drivers select their own supplies by this name and their own
+ * clocks by their position in "clocks".
  */
 struct FdtPlatformDependency {
     enum FdtPlatformDependencyKind Kind;
@@ -46,6 +56,8 @@ struct FdtPlatformDependency {
     uint32_t                       ArgumentCount;
     uint32_t                       Arguments[FDT_PLATFORM_MAX_ARGUMENTS];
     int                            Fixed;
+    uint32_t                       Consumer;
+    const char*                    Property;
 };
 
 /**
@@ -92,30 +104,4 @@ FdtPlatformLocalDependencies(
     _In_  uint32_t                        node,
     _Out_ struct FdtPlatformDependencies* dependencies);
 
-/**
- * @brief Find all RAM ranges a platform device can reach over direct DMA.
- *
- * The caller must hold a tree reference during this call. Starts from enabled
- * physical RAM nodes in the Device Tree, then applies every parent bus's
- * dma-ranges from the root down toward the device. Every bus below the root
- * needs a dma-ranges property (an empty property passes addresses through
- * unchanged). One board exception exists: on Raspberry Pi 5, the SDIO1 bus
- * omits dma-ranges and gets a 4 GiB pass-through fallback. Other missing
- * routes, PCI buses, and IOMMU-translated devices are unsupported.
- *
- * Returns address intervals only. Buffer allocation, enabling device DMA,
- * and CPU cache flushes are handled separately by the caller.
- *
- * @param tree Parsed firmware tree with a reference held by the caller.
- * @param node Structure offset of the DMA-capable device.
- * @param map  Receives reachable RAM ranges on success. Unchanged on failure.
- * @return OS_EOK on success, OS_ENOENT if disabled or no RAM is reachable,
- *         or an error if the path is malformed or unsupported.
- */
-oserr_t
-FdtPlatformDma(
-    _In_  const struct FdtTree* tree,
-    _In_  uint32_t              node,
-    _Out_ FdtDmaMap_t*          map);
-
-#endif //!__FIRMWARE_PLATFORM_RUNTIME_H__
+#endif //!__FIRMWARE_DEPENDENCIES_H__

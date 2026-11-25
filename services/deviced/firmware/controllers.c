@@ -1,0 +1,479 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Firmware decoding for the GPIO and clock controllers behind a controller's device.
+ * Only standard bindings are used: "mboxes", "gpio-controller" and
+ * "#clock-cells". Board knowledge comes from the controller compatibles and
+ * clock routes of the driver manifest, which the caller passes in.
+ */
+
+#include <firmware/controllers.h>
+#include <firmware/gpio.h>
+#include <ddk/utils.h>
+#include "decode-log.h"
+#include <string.h>
+
+/**
+ * @brief Search state for the client nodes of one device and their children.
+ *
+ * A client node is an enabled node whose "mboxes" property names the device.
+ * The search visits every node of the tree. Clients collects the client
+ * nodes, so the second pass can look at their direct children.
+ * Status keeps the first decoding error, since the tree visitor cannot
+ * return one.
+ */
+struct __ControllerClients {
+    const struct FdtTree* Tree;
+    uint32_t              Device;
+    uint32_t              Count;
+    uint32_t              Clients[FDT_CONTROLLER_MAX_CLIENTS];
+    oserr_t               Status;
+};
+
+/**
+ * @brief Search state for the direct children of the client nodes that carry
+ * one property, such as "gpio-controller" or "#clock-cells".
+ * Rules may limit the children to some compatibles. Node is the last match
+ * and Count the number of matches.
+ */
+struct __ControllerChild {
+    const struct __ControllerClients* Clients;
+    const struct FdtControllerRules*  Rules;
+    const char*                       Property;
+    uint32_t                          Node;
+    uint32_t                          Count;
+};
+
+/**
+ * @brief Search state for the node that one clock route applies to.
+ * Node is the last enabled match with one clock cell, and Count the number of
+ * such matches.
+ */
+struct __ControllerRouteNode {
+    const char* Compatible;
+    uint32_t    Node;
+    uint32_t    Count;
+};
+
+static oserr_t
+__ControllerClockNode(
+    _In_ const struct FdtResources* node)
+{
+    uint32_t cells;
+    oserr_t  status;
+
+    if (node->Malformed || node->ParentMalformed) {
+        ERROR("__ControllerClockNode: node %u is malformed", node->NodeOffset);
+        return OS_EINVALPARAMS;
+    }
+
+    status = FdtScalar(&node->View, "#clock-cells", &cells);
+    if (status != OS_EOK) {
+        ERROR("__ControllerClockNode: node %u has a missing or malformed #clock-cells (%u)",
+              node->NodeOffset, status);
+        return OS_EINVALPARAMS;
+    }
+
+    // One cell selects a clock of the controller. That number goes to the
+    // driver unchanged.
+    if (cells != 1) {
+        ERROR("__ControllerClockNode: node %u uses %u clock cells, only 1 is supported",
+              node->NodeOffset, cells);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+static void
+__FindClients(
+    _In_    const struct FdtResources* nodes,
+    _In_    int                        depth,
+    _InOut_ void*                      context)
+{
+    struct __ControllerClients* search = context;
+    const struct FdtResources*  node = &nodes[depth];
+    struct FdtResources         mailbox;
+    const uint8_t*              mboxes;
+    const uint8_t*              arguments;
+    uint32_t                    length;
+    uint32_t                    offset = 0;
+    oserr_t                     status;
+
+    if (search->Status != OS_EOK || node->Disabled || node->ParentDisabled) {
+        return;
+    }
+
+    // "mboxes" lists mailbox handles, each followed by "#mbox-cells" cells.
+    // The node is a client of the device if any entry names it.
+    mboxes = FdtProperty(&node->View, "mboxes", &length);
+    while (mboxes != NULL && offset < length) {
+        status = FdtNextReference(
+            search->Tree,
+            mboxes,
+            length,
+            "#mbox-cells",
+            0,
+            &offset,
+            &mailbox,
+            &arguments
+        );
+        if (status != OS_EOK) {
+            ERROR("__FindClients: node %u has an invalid mboxes entry at byte %u (%u)",
+                  node->NodeOffset, offset, status);
+            search->Status = status;
+            return;
+        }
+
+        if (mailbox.NodeOffset != search->Device) {
+            continue;
+        }
+
+        if (search->Count == FDT_CONTROLLER_MAX_CLIENTS) {
+            ERROR("__FindClients: node %u has more than %u client nodes",
+                  search->Device, (uint32_t)FDT_CONTROLLER_MAX_CLIENTS);
+            search->Status = OS_ENOTSUPPORTED;
+            return;
+        }
+        search->Clients[search->Count++] = node->NodeOffset;
+        return;
+    }
+}
+
+static int
+__IsClient(
+    _In_ const struct __ControllerClients* clients,
+    _In_ uint32_t                          node)
+{
+    for (uint32_t i = 0; i < clients->Count; i++) {
+        if (clients->Clients[i] == node) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+__AllowedChild(
+    _In_ const struct FdtResources*       node,
+    _In_ const struct FdtControllerRules* rules)
+{
+    if (rules == NULL || rules->CompatibleCount == 0) {
+        return 1;
+    }
+
+    for (uint32_t i = 0; i < rules->CompatibleCount; i++) {
+        if (FdtCompatible(&node->View, rules->Compatibles[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void
+__FindChild(
+    _In_    const struct FdtResources* nodes,
+    _In_    int                        depth,
+    _InOut_ void*                      context)
+{
+    struct __ControllerChild*  search = context;
+    const struct FdtResources* node = &nodes[depth];
+    uint32_t                   length;
+
+    // The tree walk reaches every node. Only direct children of a client
+    // node count.
+    if (depth == 0 || !__IsClient(search->Clients, nodes[depth - 1].NodeOffset)) {
+        return;
+    }
+
+    if (node->Disabled || FdtProperty(&node->View, search->Property, &length) == NULL) {
+        return;
+    }
+
+    // A child that the manifest does not name belongs to another driver.
+    if (!__AllowedChild(node, search->Rules)) {
+        return;
+    }
+
+    search->Node = node->NodeOffset;
+    search->Count++;
+}
+
+static oserr_t
+__FindClientChild(
+    _In_     const struct FdtTree*             tree,
+    _In_     const struct __ControllerClients* clients,
+    _In_Opt_ const struct FdtControllerRules*  rules,
+    _In_     const char*                       property,
+    _Out_    uint32_t*                         child)
+{
+    struct __ControllerChild search = {
+        .Clients = clients,
+        .Rules = rules,
+        .Property = property,
+        .Node = FDT_CONTROLLER_NONE
+    };
+    oserr_t status;
+
+    *child = FDT_CONTROLLER_NONE;
+    if (clients->Count == 0) {
+        return OS_EOK;
+    }
+
+    status = FdtWalkResources(tree, __FindChild, &search);
+    if (status != OS_EOK) {
+        ERROR("__FindClientChild: the tree could not be walked for %s (%u)", property, status);
+        return status;
+    }
+
+    // Two enabled children of the same kind would control the same numbers
+    // twice, and nothing says which one the device stands for.
+    if (search.Count > 1) {
+        ERROR("__FindClientChild: %u enabled children of client nodes have %s",
+              search.Count, property);
+        return OS_ENOTSUPPORTED;
+    }
+
+    *child = search.Node;
+    return OS_EOK;
+}
+
+static void
+__FindRouteNode(
+    _In_    const struct FdtResources* nodes,
+    _In_    int                        depth,
+    _InOut_ void*                      context)
+{
+    struct __ControllerRouteNode* search = context;
+    const struct FdtResources*    node = &nodes[depth];
+    uint32_t                      cells;
+
+    if (node->Disabled || node->ParentDisabled || node->Malformed || node->ParentMalformed) {
+        return;
+    }
+
+    if (!FdtCompatible(&node->View, search->Compatible)) {
+        return;
+    }
+
+    // Consumers select a clock of the node with one cell. With any other
+    // count, the clock numbers of the route do not apply.
+    if (FdtScalar(&node->View, "#clock-cells", &cells) != OS_EOK || cells != 1) {
+        WARNING("__FindRouteNode: node %u (%s) has no single #clock-cells, its clock route is skipped",
+                node->NodeOffset, search->Compatible);
+        return;
+    }
+
+    search->Node = node->NodeOffset;
+    search->Count++;
+}
+
+static oserr_t
+__ResolveRoutes(
+    _In_    const struct FdtTree*           tree,
+    _In_    uint32_t                        device,
+    _In_    const struct FdtClockRouteRule* rules,
+    _In_    uint32_t                        ruleCount,
+    _InOut_ struct FdtControllerNodes*      nodes)
+{
+    oserr_t status;
+
+    for (uint32_t i = 0; i < ruleCount; i++) {
+        struct __ControllerRouteNode search = {
+            .Compatible = rules[i].Compatible,
+            .Node = FDT_CONTROLLER_NONE
+        };
+
+        status = FdtWalkResources(tree, __FindRouteNode, &search);
+        if (status != OS_EOK) {
+            ERROR("__ResolveRoutes: node %u could not walk the tree for %s (%u)",
+                  device, rules[i].Compatible, status);
+            return status;
+        }
+
+        // A route for hardware this board does not have is not an error. The
+        // same driver manifest serves several boards.
+        if (search.Count == 0) {
+            TRACE("__ResolveRoutes: node %u has no enabled %s node, route skipped",
+                  device, rules[i].Compatible);
+            continue;
+        }
+
+        // The route names a clock by compatible only. With two such nodes,
+        // nothing says which one the driver controls.
+        if (search.Count > 1) {
+            ERROR("__ResolveRoutes: node %u clock route matches %u enabled %s nodes",
+                  device, search.Count, rules[i].Compatible);
+            return OS_ENOTSUPPORTED;
+        }
+
+        nodes->Routes[nodes->RouteCount++] = (struct FdtClockRoute) {
+            .Node = search.Node,
+            .SourceClock = rules[i].SourceClock,
+            .ControllerClock = rules[i].ControllerClock
+        };
+    }
+    return OS_EOK;
+}
+
+static oserr_t
+__CheckRules(
+    _In_     uint32_t                         node,
+    _In_Opt_ const struct FdtControllerRules* rules)
+{
+    if (rules == NULL) {
+        return OS_EOK;
+    }
+
+    if ((rules->Compatibles == NULL && rules->CompatibleCount != 0) ||
+        (rules->Routes == NULL && rules->RouteCount != 0)) {
+        ERROR("__CheckRules: node %u has rule counts without lists", node);
+        return OS_EINVALPARAMS;
+    }
+
+    if (rules->CompatibleCount > FDT_CONTROLLER_MAX_COMPATIBLES || rules->RouteCount > FDT_CONTROLLER_MAX_ROUTES) {
+        ERROR("__CheckRules: node %u has %u compatibles and %u clock routes, the limits are %u and %u",
+              node, rules->CompatibleCount, rules->RouteCount,
+              (uint32_t)FDT_CONTROLLER_MAX_COMPATIBLES, (uint32_t)FDT_CONTROLLER_MAX_ROUTES);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+FdtFindControllerNodes(
+    _In_     const struct FdtTree*            tree,
+    _In_     uint32_t                         node,
+    _In_     uint32_t                         kinds,
+    _In_Opt_ const struct FdtControllerRules* rules,
+    _Out_    struct FdtControllerNodes*       nodes)
+{
+    const struct FdtResources* device = FdtTreeNode(tree, node);
+    struct FdtControllerNodes  result = {
+        .GpioNode = FDT_CONTROLLER_NONE,
+        .ClockNode = FDT_CONTROLLER_NONE
+    };
+    struct __ControllerClients clients = {
+        .Tree = tree,
+        .Device = node,
+        .Status = OS_EOK
+    };
+    uint32_t                   length;
+    uint32_t                   cells;
+    oserr_t                    status;
+
+    if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)) != 0) {
+        ERROR("FdtFindControllerNodes: node %u has an invalid kinds mask 0x%x", node, kinds);
+        return OS_EINVALPARAMS;
+    }
+
+    status = __CheckRules(node, rules);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (device == NULL || device->Malformed || device->ParentMalformed) {
+        ERROR("FdtFindControllerNodes: node %u is missing or malformed", node);
+        return OS_EINVALPARAMS;
+    }
+
+    if (device->Disabled || device->ParentDisabled) {
+        TRACE("FdtFindControllerNodes: node %u is disabled", node);
+        return OS_ENOENT;
+    }
+
+    // Find the client nodes first. A controller that is not the device
+    // itself is reached through one of them, and only through the device
+    // their "mboxes" names.
+    status = FdtWalkResources(tree, __FindClients, &clients);
+    if (status != OS_EOK) {
+        ERROR("FdtFindControllerNodes: node %u could not walk the tree (%u)", node, status);
+        return status;
+    }
+
+    if (clients.Status != OS_EOK) {
+        ERROR("FdtFindControllerNodes: node %u client nodes could not be decoded (%u)", node, clients.Status);
+        return clients.Status;
+    }
+
+    if (kinds & DEVICE_CONTROLLER_GPIO) {
+        // A device that is its own GPIO controller controls its own lines. A
+        // child of a client node is used only for a device without that property.
+        if (FdtProperty(&device->View, "gpio-controller", &length) != NULL) {
+            result.GpioNode = node;
+        } else {
+            status = __FindClientChild(tree, &clients, rules, "gpio-controller", &result.GpioNode);
+            if (status != OS_EOK) {
+                ERROR("FdtFindControllerNodes: node %u GPIO controller lookup failed (%u)", node, status);
+                return status;
+            }
+        }
+
+        if (result.GpioNode == FDT_CONTROLLER_NONE) {
+            WARNING("FdtFindControllerNodes: node %u has no GPIO controller behind it", node);
+            return OS_ENOENT;
+        }
+
+        status = FdtGpioControllerCheck(FdtTreeNode(tree, result.GpioNode), &cells);
+        if (status != OS_EOK) {
+            ERROR("FdtFindControllerNodes: node %u GPIO controller %u is unusable (%u)",
+                  node, result.GpioNode, status);
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_CLOCK) {
+        // The same rule as for GPIO: the device's own node first, then a
+        // child of a client node.
+        if (FdtProperty(&device->View, "#clock-cells", &length) != NULL) {
+            result.ClockNode = node;
+        } else {
+            status = __FindClientChild(tree, &clients, rules, "#clock-cells", &result.ClockNode);
+            if (status != OS_EOK) {
+                ERROR("FdtFindControllerNodes: node %u clock controller lookup failed (%u)", node, status);
+                return status;
+            }
+        }
+
+        if (result.ClockNode != FDT_CONTROLLER_NONE) {
+            status = __ControllerClockNode(FdtTreeNode(tree, result.ClockNode));
+            if (status != OS_EOK) {
+                ERROR("FdtFindControllerNodes: node %u clock controller %u is unusable (%u)",
+                      node, result.ClockNode, status);
+                return status;
+            }
+        }
+
+        status = __ResolveRoutes(
+            tree,
+            node,
+            rules != NULL ? rules->Routes : NULL,
+            rules != NULL ? rules->RouteCount : 0,
+            &result
+        );
+        if (status != OS_EOK) {
+            ERROR("FdtFindControllerNodes: node %u clock routes failed (%u)", node, status);
+            return status;
+        }
+
+        if (result.ClockNode == FDT_CONTROLLER_NONE && result.RouteCount == 0) {
+            WARNING("FdtFindControllerNodes: node %u has no clock controller behind it", node);
+            return OS_ENOENT;
+        }
+    }
+
+    *nodes = result;
+    return OS_EOK;
+}

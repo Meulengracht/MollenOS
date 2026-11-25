@@ -19,11 +19,22 @@
 #include <ddk/utils.h>
 #include <core/io.h>
 #include <firmware/ethernet.h>
+#include <firmware/node.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ddk/types/interrupt-pci.h>
 
 #include "private.h"
+#include "clock.h"
+#include "controller.h"
+#include "dma.h"
+#include "enumerate.h"
+#include "ethernet.h"
+#include "interrupts.h"
+#include "prepare.h"
+#include "regulator.h"
+#include "supply.h"
+#include "waiting.h"
 
 static oserr_t
 __PlatformAddReference(
@@ -55,6 +66,14 @@ __PlatformRelease(
     _In_ void* context)
 {
     struct PlatformEntry* entry = context;
+
+    // The device is gone from the registry. If it worked as a GPIO or clock
+    // controller, end that now, so no more requests go to its driver. Then
+    // release what a driver that never called DeviceStop left prepared.
+    usched_mtx_lock(&entry->Bus->Lock);
+    PlatformControllerEndLocked(entry);
+    PlatformActivationEndLocked(entry);
+    usched_mtx_unlock(&entry->Bus->Lock);
 
     // Saved IDs and I/O handles stay with the bus until PlatformBusDestroy succeeds.
     atomic_fetch_sub(&entry->Bus->References, 1);
@@ -97,6 +116,46 @@ __PlatformResources(
 }
 
 static oserr_t
+__PlatformFirmwareNode(
+    _In_    struct PlatformEntry* entry,
+    _InOut_ void*                 buffer,
+    _In_    size_t                length)
+{
+    struct DeviceFirmwareNodeRequest* request = buffer;
+    oserr_t                           status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {
+        ERROR("__PlatformFirmwareNode: node %u has invalid buffer %p length %zu (%u)",
+              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    if (request->Reserved != 0) {
+        ERROR("__PlatformFirmwareNode: node %u request has reserved value 0x%x (%u)",
+              entry->Firmware.FirmwareNode, request->Reserved, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    // The answer goes back in the same buffer. Clear what the driver sent,
+    // so bytes past the copied window are zero.
+    memset(&request->Data[0], 0, sizeof(request->Data));
+    status = FdtNodeDescriptionRead(
+        entry->Bus->Tree,
+        entry->Firmware.FirmwareNode,
+        request->Offset,
+        &request->Data[0],
+        sizeof(request->Data),
+        &request->Length,
+        &request->Count
+    );
+    if (status != OS_EOK) {
+        ERROR("__PlatformFirmwareNode: node %u description at offset %u could not be read (%u)",
+              entry->Firmware.FirmwareNode, request->Offset, status);
+    }
+    return status;
+}
+
+static oserr_t
 __PlatformControl(
     _In_    void*               context,
     _In_    uuid_t              principal,
@@ -136,10 +195,17 @@ __PlatformControl(
                 buffer
             );
         }
+    } else if (request == OSIOCTLREQUEST_FIRMWARE_NODE) {
+        // Like the Ethernet configuration, this reads firmware data only.
+        status = __PlatformFirmwareNode(entry, buffer, length);
+    } else if (request == OSIOCTLREQUEST_SUPPLY_CONTROL) {
+        status = PlatformSupplyControl(entry, principal, buffer, length);
+    } else if (request == OSIOCTLREQUEST_CLOCK_RATE) {
+        status = PlatformClockRate(entry, principal, buffer, length);
     } else if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
         status = PlatformEthernetReset(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_DEVICE_ACTIVATE) {
-        if (buffer == NULL || length != sizeof(enum DeviceActivation)) {
+    } else if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
+        if (buffer == NULL || length != sizeof(enum DeviceStage)) {
             ERROR("__PlatformControl: node %u has invalid activation buffer %p length %zu (%u)",
                   entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
             status = OS_EINVALPARAMS;
@@ -147,18 +213,25 @@ __PlatformControl(
             status = PlatformActivationControl(
                 entry,
                 principal,
-                *(enum DeviceActivation*)buffer
+                *(enum DeviceStage*)buffer
             );
         }
     } else if (request == OSIOCTLREQUEST_INTERRUPT_QUERY) {
         status = PlatformInterruptQuery(entry, buffer, length);
     } else if (request == OSIOCTLREQUEST_INTERRUPT_CONTROL) {
         status = PlatformInterruptControl(entry, principal, buffer, length);
+    } else if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE ||
+               request == OSIOCTLREQUEST_CONTROLLER_DISABLE) {
+        status = PlatformControllerControl(entry, principal, request, buffer, length);
     } else {
         TRACE("__PlatformControl: node %u request %u is not supported",
               entry->Firmware.FirmwareNode, request);
         status = OS_ENOTSUPPORTED;
     }
+
+    // Preparing or stopping a device may have ended a controller whose driver
+    // stopped answering. Free such records once their last user is gone.
+    PlatformControllerCollectLocked(bus);
     usched_mtx_unlock(&bus->Lock);
     return status;
 }
@@ -204,6 +277,16 @@ PlatformBusCreate(
         ERROR("PlatformBusCreate: tree %p device collection failed (%u)", tree, status);
         // Collection runs before publication or I/O handle creation, so the
         // partially built device list can be destroyed here.
+        PlatformBusDestroy(bus);
+        return status;
+    }
+
+    // Regulators must have owners before publication decides which devices
+    // wait. Unsupported regulators are logged and skipped. Only a failed
+    // allocation stops the bus.
+    status = PlatformRegulatorsRegister(bus);
+    if (status != OS_EOK) {
+        ERROR("PlatformBusCreate: tree %p regulator registration failed (%u)", tree, status);
         PlatformBusDestroy(bus);
         return status;
     }
@@ -256,6 +339,7 @@ __PublishEntry(
     struct PlatformEntry*  parent;
     PlatformDevice_t*      device;
     uuid_t                 parentId = bus->DeviceId;
+    int                    waiting = 0;
     oserr_t                status;
 
     // The parent must be published before its saved node offset can be resolved
@@ -300,12 +384,20 @@ __PublishEntry(
     if (!entry->IsBus) {
         registration.Bus.Operations = &g_platformOperations;
         registration.Bus.Context = entry;
+
+        // A device whose dependencies lack an owner is published, but not given
+        // to a driver yet. Decide and mark it under the lock, so an owner that
+        // registers from now on sees the mark and releases it.
+        usched_mtx_lock(&bus->Lock);
+        entry->Waiting = PlatformWaitingCheckLocked(entry, PLATFORM_WAITING_LOG_TRACE);
+        waiting = entry->Waiting;
+        usched_mtx_unlock(&bus->Lock);
     }
     
     status = DmPublicationAdd(
         &bus->Publication,
         &registration,
-        !entry->IsBus,
+        !entry->IsBus && !waiting,
         &entry->DeviceId
     );
     if (status != OS_EOK) {
@@ -314,6 +406,23 @@ __PublishEntry(
         free(device->Base.Identification.Description);
         free(device);
         return status;
+    }
+
+    // An owner registered between the check and the publication. Its release
+    // skipped this device, which had no ID yet, so enable binding here. The
+    // group enables it with the rest of the bus.
+    if (waiting) {
+        usched_mtx_lock(&bus->Lock);
+        waiting = entry->Waiting;
+        usched_mtx_unlock(&bus->Lock);
+        if (!waiting) {
+            status = DmPublicationAllowBinding(&bus->Publication, entry->DeviceId);
+            if (status != OS_EOK) {
+                ERROR("__PublishEntry: node %u could not be marked for binding (%u)",
+                      entry->Firmware.FirmwareNode, status);
+                return status;
+            }
+        }
     }
     return OS_EOK;
 }
@@ -401,17 +510,23 @@ PlatformBusDestroy(
     }
 
     usched_mtx_lock(&bus->Lock);
+
+    // Devices that work as GPIO or clock controllers registered owners of
+    // their own. End those first. A controller still in use keeps the bus.
+    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        PlatformControllerEndLocked(entry);
+        if (entry->Controller != NULL) {
+            TRACE("PlatformBusDestroy: bus %u node %u controller is still in use",
+                  bus->DeviceId, entry->Firmware.FirmwareNode);
+            usched_mtx_unlock(&bus->Lock);
+            return OS_EBUSY;
+        }
+    }
     
     // Registered dependencies and prepared devices can still use shared hardware
     // when no registry request is running. Clients must release interrupts and
     // stop their devices first. Keep requests available after OS_EBUSY so clients
     // can finish that cleanup.
-    if (bus->Dependencies != NULL) {
-        TRACE("PlatformBusDestroy: bus %u still has registered dependencies", bus->DeviceId);
-        usched_mtx_unlock(&bus->Lock);
-        return OS_EBUSY;
-    }
-
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         if (PlatformIsRuntimeBusy(entry)) {
             TRACE("PlatformBusDestroy: bus %u node %u still has active runtime state",
@@ -419,6 +534,21 @@ PlatformBusDestroy(
             usched_mtx_unlock(&bus->Lock);
             return OS_EBUSY;
         }
+    }
+
+    // The bus registered the regulator owners itself. Remove them once no
+    // device holds a regulator, then check for owners registered by others.
+    status = PlatformRegulatorsRemoveLocked(bus);
+    if (status != OS_EOK) {
+        TRACE("PlatformBusDestroy: bus %u regulators are still in use (%u)", bus->DeviceId, status);
+        usched_mtx_unlock(&bus->Lock);
+        return status;
+    }
+
+    if (bus->Dependencies != NULL) {
+        TRACE("PlatformBusDestroy: bus %u still has registered dependencies", bus->DeviceId);
+        usched_mtx_unlock(&bus->Lock);
+        return OS_EBUSY;
     }
     bus->Removing = 1;
     usched_mtx_unlock(&bus->Lock);

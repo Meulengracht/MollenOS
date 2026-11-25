@@ -39,6 +39,8 @@
 #include <string.h>
 
 #include "private.h"
+#include "dependency-private.h"
+#include "waiting.h"
 
 static const char*
 __KindName(

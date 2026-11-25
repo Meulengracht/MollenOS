@@ -23,7 +23,7 @@
 #include <bus/rp1/runtime-private.h>
 #include <bus/pci/device.h>
 #include <firmware/ethernet.h>
-#include <firmware/platform-runtime.h>
+#include <firmware/dependencies.h>
 #include <core/io.h>
 #include <stdlib.h>
 #include <string.h>

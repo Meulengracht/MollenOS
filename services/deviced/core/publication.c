@@ -87,6 +87,30 @@ DmPublicationAdd(
 }
 
 oserr_t
+DmPublicationAllowBinding(
+    _InOut_ struct DmPublicationGroup* group,
+    _In_    uuid_t                     deviceId)
+{
+    struct __DmPublicationEntry* entry;
+
+    // Only a collecting group can change its plan. Later, binding is enabled
+    // with DmDeviceEnableDriverBinding directly.
+    if (group->State != DmPublicationCollecting) {
+        WARNING("DmPublicationAllowBinding: group %p cannot change device %u in state %i",
+                group, deviceId, group->State);
+        return OS_EBUSY;
+    }
+
+    for (entry = group->First; entry != NULL; entry = entry->Next) {
+        if (*entry->DeviceId == deviceId) {
+            entry->BindingPending = 1;
+            return OS_EOK;
+        }
+    }
+    return OS_ENOENT;
+}
+
+oserr_t
 DmPublicationFinish(
     _InOut_ struct DmPublicationGroup* group)
 {

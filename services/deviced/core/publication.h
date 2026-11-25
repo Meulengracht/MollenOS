@@ -70,6 +70,19 @@ DmPublicationAdd(
     _InOut_ uuid_t*                       deviceId);
 
 /**
+ * @brief Lets an entry that was added without binding be matched with a driver
+ * when the group enables binding.
+ * @param group Group still accepting descriptions.
+ * @param deviceId ID saved by DmPublicationAdd.
+ * @return OS_EOK, OS_EBUSY when the group no longer collects, or OS_ENOENT
+ *         when the group has no entry with that ID.
+ */
+__EXTERN oserr_t
+DmPublicationAllowBinding(
+    _InOut_ struct DmPublicationGroup* group,
+    _In_    uuid_t                     deviceId);
+
+/**
  * @brief Marks the complete set of descriptions as ready for driver matching.
  *
  * @param group Group that has received every description.

@@ -17,10 +17,48 @@
  */
 
 #include "private.h"
+#include "waiting.h"
 #include <ddk/utils.h>
+#include <os/usched/job.h>
 
 static struct PlatformBus* g_platformBus;
 static oserr_t             g_platformStartupFailure;
+static bool                g_platformWaitingReportQueued;
+
+static void
+__ReportWaitingDevices(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+    PlatformReportWaiting();
+}
+
+/**
+ * Queue the report of waiting platform devices once, after the bus has been
+ * published. Publication decides which devices wait, so an earlier report sees
+ * none of them. Ramdisk discovery is queued before any bus is enumerated and
+ * jobs run in queue order, so the driver configurations are known by then.
+ * This matters on boards with a PCIe host: its setup sleeps, which lets
+ * earlier queued jobs run before the platform bus even exists.
+ */
+static void
+__QueueWaitingReport(void)
+{
+    uuid_t job;
+
+    if (g_platformWaitingReportQueued) {
+        return;
+    }
+
+    job = usched_job_queue(__ReportWaitingDevices, NULL);
+    if (job == UUID_INVALID) {
+        ERROR("PlatformEnumerate: failed to queue the waiting device report");
+        return;
+    }
+    g_platformWaitingReportQueued = true;
+}
 
 void
 PlatformEnumerate(
@@ -69,6 +107,8 @@ PlatformEnumerate(
                 ERROR("PlatformEnumerate: PlatformBusPublish failed for platform bus %u (%u)",
                       g_platformBus->DeviceId, status);
             }
+        } else {
+            __QueueWaitingReport();
         }
 
         __DmStartupFromStatus(status, result);
@@ -81,4 +121,14 @@ PlatformEnumerate(
     if (result->Outcome == DmStartupFailed) {
         g_platformStartupFailure = result->Status;
     }
+}
+
+void
+PlatformReportWaiting(void)
+{
+    if (g_platformBus == NULL) {
+        TRACE("PlatformReportWaiting: no platform bus");
+        return;
+    }
+    PlatformWaitingReport(g_platformBus);
 }

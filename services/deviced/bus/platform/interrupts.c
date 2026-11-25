@@ -23,6 +23,8 @@
 #include <string.h>
 
 #include "private.h"
+#include "interrupts.h"
+#include "prepare.h"
 
 static oserr_t
 __PlatformInterruptIdentity(

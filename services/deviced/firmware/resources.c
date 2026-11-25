@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "decode-log.h"
 #include "tree-private.h"
 
 static int
@@ -184,20 +185,20 @@ FdtNameIndex(
     const uint8_t* end;
 
     if (length && names == NULL) {
-        ERROR("FdtNameIndex: missing names data for %s (%u bytes)", name, length);
+        FDT_DECODE_ERROR("FdtNameIndex: missing names data for %s (%u bytes)", name, length);
         return OS_EINVALPARAMS;
     }
 
     while (offset < length) {
         end = memchr(names + offset, 0, length - offset);
         if (end == NULL || end == names + offset) {
-            ERROR("FdtNameIndex: malformed names entry at byte %u for %s", offset, name);
+            FDT_DECODE_ERROR("FdtNameIndex: malformed names entry at byte %u for %s", offset, name);
             return OS_EINVALPARAMS;
         }
 
         if (!strcmp((const char*)names + offset, name)) {
             if (selected != UINT32_MAX) {
-                ERROR("FdtNameIndex: duplicate resource name %s", name);
+                FDT_DECODE_ERROR("FdtNameIndex: duplicate resource name %s", name);
                 return OS_EINVALPARAMS;
             }
             selected = count;
@@ -500,13 +501,13 @@ FdtNextReference(
     oserr_t             status;
 
     if (cells == NULL || (length & 3)) {
-        ERROR("FdtNextReference: invalid %s reference at byte %u of %u",
+        FDT_DECODE_ERROR("FdtNextReference: invalid %s reference at byte %u of %u",
             cellsName, cursor, length);
         return OS_EINVALPARAMS;
     }
 
     if (cursor >= length || (cursor & 3)) {
-        ERROR("FdtNextReference: invalid %s reference at byte %u of %u",
+        FDT_DECODE_ERROR("FdtNextReference: invalid %s reference at byte %u of %u",
             cellsName, cursor, length);
         return OS_EINVALPARAMS;
     }
@@ -518,19 +519,19 @@ FdtNextReference(
 
     status = FdtFindResources(tree, phandle, &result);
     if (status != OS_EOK) {
-        WARNING("FdtNextReference: %s resource %u unavailable (%u)", cellsName, phandle, status);
+        FDT_DECODE_WARNING("FdtNextReference: %s resource %u unavailable (%u)", cellsName, phandle, status);
         return status;
     }
 
     status = FdtScalar(&result.View, cellsName, &count);
     if (status != OS_EOK) {
-        ERROR("FdtNextReference: resource %u lacks usable %s (%u)", phandle, cellsName, status);
+        FDT_DECODE_ERROR("FdtNextReference: resource %u lacks usable %s (%u)", phandle, cellsName, status);
         return OS_EINVALPARAMS;
     }
 
     if (count > 16 || count * 4 > length - cursor ||
         (inheritedPhandle && !count)) {
-        ERROR("FdtNextReference: resource %u has invalid %s argument count %u",
+        FDT_DECODE_ERROR("FdtNextReference: resource %u has invalid %s argument count %u",
             phandle, cellsName, count);
         return OS_EINVALPARAMS;
     }

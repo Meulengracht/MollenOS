@@ -1,0 +1,187 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Dependency owners of the platform bus. An owner is the code that switches
+ * the clocks, resets, power domains or supplies of one firmware node for the
+ * devices that need them. It registers a table of operations for that node.
+ */
+
+#ifndef __DEVICED_PLATFORM_DEPENDENCY_H__
+#define __DEVICED_PLATFORM_DEPENDENCY_H__
+
+#include <firmware/dependencies.h>
+
+struct PlatformBus;
+
+/**
+ * @brief Hardware operations for a clock, reset, power or supply dependency.
+ * Acquire returns a token only on success and undoes all changes on failure.
+ * Release consumes the token only on success. Errors leave it valid for retry.
+ * The callbacks handle resources shared between tokens. For example, a clock
+ * must stay enabled until its last user releases it.
+ * Callbacks run under the platform bus lock: they may block, but must not call
+ * platform APIs or acquire locks that call back into the bus. Context and the
+ * operations table must remain valid until registration ends. Firmware code
+ * interprets property bytes before passing validated selectors to callbacks.
+ *
+ * Acquire and Release are required. Every entry after them is optional. An
+ * owner that cannot do an operation leaves it NULL, and deviced answers
+ * OS_ENOTSUPPORTED for it. The optional entries that take a token are called
+ * only for a token that Acquire returned and Release has not consumed yet.
+ */
+struct PlatformDependencyOperations {
+    /**
+     * @brief Enable a dependency and create a token for this consumer.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param dependency Validated hardware node and resource selector.
+     * @param token Receives the token on success.
+     * @return OS_EOK on success, or a driver error with all changes undone.
+     */
+    oserr_t (*Acquire)(
+        _In_  void*                               context,
+        _In_  const struct FdtPlatformDependency* dependency,
+        _Out_ void**                              token);
+
+    /**
+     * @brief Release one consumer's dependency token.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param token Token from Acquire. Remains valid if release fails.
+     * @return OS_EOK when released, or a driver error that allows retry.
+     */
+    oserr_t (*Release)(
+        _In_ void* context,
+        _In_ void* token);
+
+    /**
+     * @brief Optional. Check whether this owner handles one selector of its node.
+     * An owner may handle only some selectors, for example one clock of a clock
+     * controller. A selector it does not handle counts as having no owner: the
+     * consumer is held back from its driver, and DevicePrepare fails with
+     * OS_ENOTSUPPORTED. NULL means every selector of the node is handled.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param dependency Validated hardware node and resource selector.
+     * @return Nonzero when Acquire may be called for this selector.
+     */
+    int (*Accepts)(
+        _In_ void*                               context,
+        _In_ const struct FdtPlatformDependency* dependency);
+
+    /**
+     * @brief Optional. Read the current rate of an acquired clock.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param token Token from Acquire for an FdtPlatformClock dependency.
+     * @param rate Receives the rate in Hz on success.
+     * @return OS_EOK, or a driver error.
+     */
+    oserr_t (*ClockRate)(
+        _In_  void*     context,
+        _In_  void*     token,
+        _Out_ uint64_t* rate);
+
+    /**
+     * @brief Optional. Switch an acquired supply on or off for one token.
+     * Acquire only reserves a supply and leaves its state alone. DevicePrepare
+     * then calls this with enable set, unless the driver runs the supply
+     * itself (DeviceSupplyManage). An owner that leaves this NULL has a supply
+     * that is always on. A consumer may switch it off and on again, for
+     * example to power cycle an SD card. Release takes back the token's
+     * switch-on and must keep the state the owner holds for its other users.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param token Token from Acquire for an FdtPlatformSupply dependency.
+     * @param enable Nonzero to switch the supply on, zero to switch it off.
+     * @return OS_EOK, OS_ENOTSUPPORTED when the supply cannot be switched
+     *         off, or a driver error with the supply state unchanged.
+     */
+    oserr_t (*SupplySwitch)(
+        _In_ void* context,
+        _In_ void* token,
+        _In_ int   enable);
+
+    /**
+     * @brief Optional. Read the present voltage of an acquired supply.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param token Token from Acquire for an FdtPlatformSupply dependency.
+     * @param microvolts Receives the voltage in microvolts on success.
+     * @return OS_EOK, or a driver error.
+     */
+    oserr_t (*SupplyVoltage)(
+        _In_  void*     context,
+        _In_  void*     token,
+        _Out_ uint32_t* microvolts);
+
+    /**
+     * @brief Optional. Set an acquired supply to a voltage inside a range.
+     * The owner picks the lowest voltage it can produce inside the range, and
+     * fails if the range has no such voltage. Firmware limits such as
+     * regulator-min-microvolt and regulator-max-microvolt are applied by the
+     * owner.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param token Token from Acquire for an FdtPlatformSupply dependency.
+     * @param minimum Lowest acceptable voltage in microvolts.
+     * @param maximum Highest acceptable voltage in microvolts.
+     * @return OS_EOK, OS_EINVALPARAMS for an empty range, OS_ENOTSUPPORTED when
+     *         no voltage in the range can be produced, or a driver error.
+     */
+    oserr_t (*SupplySetVoltage)(
+        _In_ void*    context,
+        _In_ void*    token,
+        _In_ uint32_t minimum,
+        _In_ uint32_t maximum);
+};
+
+/**
+ * @brief Register the runtime owner of one hardware dependency node.
+ * Registration does not acquire resources. Devices that were held back only
+ * because this node had no owner are handed to their drivers afterwards, from
+ * a separate job. A failed DevicePrepare can be retried after the required
+ * driver has registered.
+
+ * @param bus Native bus whose firmware tree contains hostNode.
+ * @param hostNode Exact firmware node offset, not a phandle or device ID.
+ * @param operations Table with Acquire and Release populated. Must remain valid until unregister.
+ * @param context Hardware state owned by the registered driver.
+ * @return OS_EOK, OS_EEXISTS for a duplicate owner, or validation/removal error.
+ */
+oserr_t
+PlatformDependencyRegister(
+    _In_ struct PlatformBus*                        bus,
+    _In_ uint32_t                                   hostNode,
+    _In_ const struct PlatformDependencyOperations* operations,
+    _In_ void*                                      context);
+
+/**
+ * @brief Remove a dependency owner only after all activation tokens are released.
+ * Callers must serialize this operation with final bus destruction. Free the
+ * hardware context only after successful removal.
+ *
+ * @param bus Native bus containing the registered node.
+ * @param hostNode Registered node offset.
+ * @return OS_EOK when removed, OS_EBUSY while consumers hold tokens, or OS_ENOENT
+ *         if no owner is registered.
+ */
+oserr_t
+PlatformDependencyUnregister(
+    _In_ struct PlatformBus* bus,
+    _In_ uint32_t            hostNode);
+
+#endif //!__DEVICED_PLATFORM_DEPENDENCY_H__

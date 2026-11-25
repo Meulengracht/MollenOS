@@ -16,6 +16,8 @@ add_subdirectory(firmware)
 set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/sys_device_service_server.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_driver_service_client.c
+    ${CMAKE_BINARY_DIR}/protocols/ctt_gpio_service_client.c
+    ${CMAKE_BINARY_DIR}/protocols/ctt_clock_service_client.c
 )
 set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
 

@@ -16,8 +16,8 @@
  *
  */
 
-#ifndef __DEVICED_PLATFORM_OWNERSHIP_H__
-#define __DEVICED_PLATFORM_OWNERSHIP_H__
+#ifndef __DEVICED_PLATFORM_MANAGED_NODES_H__
+#define __DEVICED_PLATFORM_MANAGED_NODES_H__
 
 #include <firmware/tree.h>
 

@@ -1,14 +1,18 @@
 add_library(deviced-firmware STATIC
     bcm.c
     board-dma.c
+    controllers.c
+    dependencies.c
     dma.c
     ethernet.c
     fdt.c
     gic.c
+    gpio.c
     mapping.c
+    node.c
     pci.c
     platform.c
-    platform-runtime.c
+    regulators.c
     resources.c
     rp1.c
 )

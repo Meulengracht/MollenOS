@@ -23,7 +23,8 @@
 #include <string.h>
 
 #include "private.h"
-#include "ownership.h"
+#include "enumerate.h"
+#include "managed-nodes.h"
 
 struct __PlatformWalk {
     struct PlatformBus*    Bus;

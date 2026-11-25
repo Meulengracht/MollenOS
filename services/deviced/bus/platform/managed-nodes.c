@@ -16,7 +16,7 @@
  *
  */
 
-#include "ownership.h"
+#include "managed-nodes.h"
 
 // Standard PCI hosts belong to PCI discovery, including hosts without device_type.
 static const char* const g_pciHostCompatibles[] = {
