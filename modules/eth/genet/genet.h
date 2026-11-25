@@ -26,7 +26,7 @@
  * - transfer.h   Frames through the running queues.
  * - thresholds.h How many frames the card gathers before it interrupts.
  * - interrupt.h  The packet interrupt and its fast handler.
- * - service.h    Regular work: link polling, ring service, teardown retries.
+ * - process.h    Regular work: link polling, ring service, teardown retries.
  * - registers.h  Register map and register access.
  */
 
@@ -44,7 +44,7 @@
 #include "mdio.h"
 #include "queues.h"
 #include "registers.h"
-#include "service.h"
+#include "process.h"
 #include "thresholds.h"
 #include "transfer.h"
 #include "wrapper.h"

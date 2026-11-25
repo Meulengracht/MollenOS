@@ -17,7 +17,7 @@
  * GENET packet interrupt. A small fast handler switches off (masks) the ring
  * 16 causes, writes them down and wakes the module loop. This file sets the
  * interrupt up, takes it down and hands the recorded causes to the service
- * code in service.h, which empties the rings and switches the causes back on.
+ * code in process.h, which empties the rings and switches the causes back on.
  */
 
 #ifndef __GENET_INTERRUPT_H__
