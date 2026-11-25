@@ -1,0 +1,33 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The VideoCore mailbox. The driver talks to the firmware through it and
+  # offers the firmware's GPIO expander and clocks to deviced.
+  compatibles:
+    - brcm,bcm2835-mbox
+
+  # Access the mailbox registers. The message page comes from the device's
+  # DMA context, which needs no capability of its own.
+  capabilities:
+    - deviceio-access
+
+  # The children of the firmware node that this driver serves. Others, such
+  # as the "brcm,bcm2835-virtgpio" GPIO controller of a Compute Module 4S,
+  # belong to other drivers and are not used by deviced for this device.
+  controller-compatibles:
+    - raspberrypi,firmware-gpio
+    - raspberrypi,firmware-clocks
+
+  # Clocks that consumers name through another node, while the firmware
+  # controls them under its own clock number. deviced registers an owner for
+  # each route when the driver enables its clock controller.
+  #
+  # BCM2711 (Raspberry Pi 4, Pi 400, Compute Module 4): the SD host names its
+  # clock as clock 51 of the cprman node (BCM2711_CLOCK_EMMC2 in Linux's
+  # include/dt-bindings/clock/bcm2835.h). The firmware controls the same clock
+  # as firmware clock 12 (RPI_FIRMWARE_EMMC2_CLK_ID in Linux's
+  # include/soc/bcm2835/raspberrypi-firmware.h). Vali has no cprman driver,
+  # and every other cprman clock stays without an owner.
+  clock-routes:
+    - compatible: brcm,bcm2711-cprman
+      clock: 51
+      controller-clock: 12

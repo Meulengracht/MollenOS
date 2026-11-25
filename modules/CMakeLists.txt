@@ -19,6 +19,7 @@ endmacro ()
 
 # build modules
 add_subdirectory(serial)
+add_subdirectory(platform)
 add_subdirectory(virtio)
 add_subdirectory(storage)
 add_subdirectory(filesystems)

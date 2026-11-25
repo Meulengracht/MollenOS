@@ -1,0 +1,157 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Clock service: the clocks the firmware controls, by firmware clock id.
+ * The clock numbers of the clock contract are these ids, passed through
+ * unchanged.
+ */
+
+#include <ddk/utils.h>
+
+#include "firmware.h"
+#include "property.h"
+
+// Positions of the values in the clock tag buffers. The value buffer has
+// three words as in Linux's clk-raspberrypi.c: {id, state or rate,
+// disable_turbo}. The answer carries the first two.
+#define __VALUE_CLOCK         0U
+#define __VALUE_STATE         1U
+#define __VALUE_RATE          1U
+#define __VALUE_DISABLE_TURBO 2U
+#define __CLOCK_WORDS         3U
+#define __ANSWER_WORDS        2U
+
+// Bits of the clock state word.
+#define __STATE_ON      0x1U
+#define __STATE_MISSING 0x2U
+
+static bool
+__ValidClock(
+    _In_ uint32_t clock)
+{
+    return clock >= RPI_CLOCK_FIRST_ID && clock <= RPI_CLOCK_LAST_ID;
+}
+
+// Runs one clock request and checks the parts every clock answer shares: the
+// clock id, and for the state tags the "does not exist" bit. CallLock must
+// be held.
+static oserr_t
+__Call(
+    _In_ RpiFirmware_t*        firmware,
+    _In_ RpiPropertyRequest_t* request,
+    _In_ const char*           action,
+    _In_ uint32_t              clock)
+{
+    RpiFailure_t failure = { RpiFailureNone, 0 };
+    bool         stateTag = request->Tag != RPI_TAG_GET_CLOCK_RATE;
+    oserr_t      oserr;
+
+    request->ValueWords = __CLOCK_WORDS;
+    request->AnswerWords = __ANSWER_WORDS;
+    request->Value[__VALUE_CLOCK] = clock;
+    request->Value[__VALUE_DISABLE_TURBO] = 0;
+
+    oserr = RpiPropertyCall(&firmware->Mailbox, &firmware->Notes, request, &failure);
+    if (oserr == OS_EOK && request->Value[__VALUE_CLOCK] != clock) {
+        failure = (RpiFailure_t) { RpiFailureClockMismatch, request->Value[__VALUE_CLOCK] };
+        oserr = OS_EPROTOCOL;
+    } else if (oserr == OS_EOK && stateTag && (request->Value[__VALUE_STATE] & __STATE_MISSING)) {
+        failure = (RpiFailure_t) { RpiFailureClockMissing, request->Value[__VALUE_STATE] };
+        oserr = OS_ENOENT;
+    }
+    if (oserr != OS_EOK) {
+        RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, clock, oserr, &failure);
+    }
+    return oserr;
+}
+
+oserr_t
+RpiClockGetEnabled(
+    _In_  RpiFirmware_t* firmware,
+    _In_  uint32_t       clock,
+    _Out_ bool*          enabledOut)
+{
+    RpiPropertyRequest_t request = { .Tag = RPI_TAG_GET_CLOCK_STATE };
+    oserr_t              oserr;
+
+    if (!__ValidClock(clock)) {
+        return OS_EINVALPARAMS;
+    }
+
+    usched_mtx_lock(&firmware->CallLock);
+    oserr = __Call(firmware, &request, "reading the state of clock", clock);
+    usched_mtx_unlock(&firmware->CallLock);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    
+    *enabledOut = (request.Value[__VALUE_STATE] & __STATE_ON) != 0;
+    return OS_EOK;
+}
+
+oserr_t
+RpiClockSetEnabled(
+    _In_ RpiFirmware_t* firmware,
+    _In_ uint32_t       clock,
+    _In_ bool           enabled)
+{
+    RpiPropertyRequest_t request = { .Tag = RPI_TAG_SET_CLOCK_STATE };
+    oserr_t              oserr;
+
+    if (!__ValidClock(clock)) {
+        return OS_EINVALPARAMS;
+    }
+
+    // The "does not exist" bit must be clear in a request.
+    request.Value[__VALUE_STATE] = enabled ? __STATE_ON : 0;
+
+    usched_mtx_lock(&firmware->CallLock);
+    oserr = __Call(firmware, &request, "switching clock", clock);
+
+    // Linux reads no state back here. Its clock driver notes that the
+    // firmware does not really stop a clock that is switched off, so an
+    // answer with the old state is shown once and is not an error.
+    if (oserr == OS_EOK && ((request.Value[__VALUE_STATE] & __STATE_ON) != 0) != enabled &&
+        RpiLogFirstTime(&firmware->Notes, request.Tag, RpiFailureClockUnchanged)) {
+        NOTICE("RPI-FW %u: clock %u answered state 0x%x after switching it %s", firmware->DeviceId, clock,
+            request.Value[__VALUE_STATE], enabled ? "on" : "off");
+    }
+    usched_mtx_unlock(&firmware->CallLock);
+    return oserr;
+}
+
+oserr_t
+RpiClockGetRate(
+    _In_  RpiFirmware_t* firmware,
+    _In_  uint32_t       clock,
+    _Out_ uint64_t*      rateOut)
+{
+    RpiPropertyRequest_t request = { .Tag = RPI_TAG_GET_CLOCK_RATE };
+    oserr_t              oserr;
+
+    if (!__ValidClock(clock)) {
+        return OS_EINVALPARAMS;
+    }
+
+    usched_mtx_lock(&firmware->CallLock);
+    oserr = __Call(firmware, &request, "reading the rate of clock", clock);
+    usched_mtx_unlock(&firmware->CallLock);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    *rateOut = request.Value[__VALUE_RATE];
+    return OS_EOK;
+}

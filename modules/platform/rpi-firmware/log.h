@@ -1,0 +1,210 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Failure reasons of a firmware call and the rate-limited error log.
+ *
+ * The mailbox and property layers return an oserr_t and fill in an
+ * RpiFailure_t that says what exactly went wrong. Only the layer that knows
+ * which request it served (the GPIO and clock services and the board
+ * information at setup) writes the error line, so each failed request gives
+ * one line. deviced may repeat a failing request often, for example while a
+ * clock stays unusable, so a line that repeats the previous one is held back
+ * for RPI_LOG_REPEAT_INTERVAL_US and counted.
+ */
+
+#ifndef __RPI_FIRMWARE_LOG_H__
+#define __RPI_FIRMWARE_LOG_H__
+
+#include <os/osdefs.h>
+
+// A failure line that repeats the previous one is written again at most once
+// in this time, in microseconds. The line then says how many were held back.
+#define RPI_LOG_REPEAT_INTERVAL_US 10000000ULL
+
+/**
+ * What went wrong in a firmware call, and the oserr_t each reason gives (also
+ * in README.md, under "Error mapping"):
+ *   RpiFailureNoSlot          OS_EBUSY
+ *   RpiFailureWriteDeadline   OS_ETIMEOUT
+ *   RpiFailureAnswerDeadline  OS_ETIMEOUT
+ *   RpiFailureWrongAnswer     OS_EPROTOCOL
+ *   RpiFailureParseError      OS_EDEVFAULT
+ *   RpiFailureBufferCode      OS_EPROTOCOL
+ *   RpiFailureNotAnswered     OS_EPROTOCOL for the clock and information
+ *                             tags. For the GPIO tags it is no error and is
+ *                             noted once per tag, the gpio field decides.
+ *   RpiFailureShortAnswer     no error, noted once per tag
+ *   RpiFailureLongAnswer      OS_EPROTOCOL
+ *   RpiFailureGpioStatus      OS_EDEVFAULT
+ *   RpiFailureClockMismatch   OS_EPROTOCOL
+ *   RpiFailureClockMissing    OS_ENOENT
+ *   RpiFailureClockUnchanged  no error, noted once per tag
+ */
+enum RpiFailureReason {
+    RpiFailureNone,
+    // Every message slot still waits for the answer to a call that timed out.
+    RpiFailureNoSlot,
+    // The write mailbox (MAIL1) stayed full until the deadline.
+    RpiFailureWriteDeadline,
+    // No answer came from the read mailbox (MAIL0) before the deadline.
+    RpiFailureAnswerDeadline,
+    // MAIL0 gave an answer for another channel or another buffer address.
+    RpiFailureWrongAnswer,
+    // The buffer code is 0x80000001: the firmware could not parse the request.
+    RpiFailureParseError,
+    // The buffer code is neither 0x80000000 nor 0x80000001.
+    RpiFailureBufferCode,
+    // Bit 31 of the tag code is clear: the firmware did not mark the tag as
+    // answered. It is OS_EPROTOCOL and not OS_ENOTSUPPORTED, because the
+    // layers above read OS_ENOTSUPPORTED as "this operation does not exist".
+    // The GPIO tags accept it (AcceptUnanswered in property.h), as Linux
+    // never reads the tag code: the real firmware leaves the tag code of set
+    // GPIO config at 0.
+    RpiFailureNotAnswered,
+    // The answer length is shorter than the fields the driver reads. This
+    // is only noted once per tag (RpiLogFirstTime), as Linux does not check
+    // the length. The fields decide whether the request worked.
+    RpiFailureShortAnswer,
+    // The answer is longer than the value buffer, so it was cut off.
+    RpiFailureLongAnswer,
+    // The gpio field of the answer is not 0: the firmware did not clear it.
+    // It still holds the line number when the firmware did not handle the
+    // tag, or an error value.
+    RpiFailureGpioStatus,
+    // The answer names another clock than the request.
+    RpiFailureClockMismatch,
+    // The firmware says the clock does not exist (bit 1 of the state).
+    RpiFailureClockMissing,
+    // A set clock state answer shows the old state. Only noted once per tag:
+    // Linux reads no state back, and its clock driver says the firmware
+    // does not really stop a clock that is switched off.
+    RpiFailureClockUnchanged
+};
+
+/**
+ * @brief What went wrong in a firmware call. Detail is the word that showed
+ * the problem: the MAIL0 value, the buffer code, the answer length, the gpio
+ * field or the clock state. It is 0 when no word applies.
+ */
+typedef struct RpiFailure {
+    enum RpiFailureReason Reason;
+    uint32_t              Detail;
+} RpiFailure_t;
+
+/**
+ * @brief State of the repeat check for one log line source. Zero it before
+ * first use. Calls must be serialized by the caller.
+ */
+typedef struct RpiLogLimit {
+    // A line was written before, so the key below is valid.
+    bool                  Used;
+    // Key of the last line written: the request tag, the line or clock
+    // number and the failure reason. Teardown lines put the error code in
+    // Tag and a step or kinds mask in Target.
+    uint32_t              Tag;
+    uint32_t              Target;
+    enum RpiFailureReason Reason;
+    // Monotonic time in microseconds (DDKGetTimeUs) the last line was written.
+    uint64_t              LastUs;
+    // Lines held back since the last line written.
+    uint32_t              HeldBack;
+} RpiLogLimit_t;
+
+// Number of different notes RpiLogFirstTime remembers.
+#define RPI_LOG_NOTE_COUNT 16U
+
+/**
+ * @brief The notes written so far, for things that are worth one line on
+ * hardware but are not failures. Zero it before first use. Calls must be
+ * serialized by the caller.
+ */
+typedef struct RpiLogNotes {
+    uint32_t              Count;
+    uint32_t              Tags[RPI_LOG_NOTE_COUNT];
+    enum RpiFailureReason Reasons[RPI_LOG_NOTE_COUNT];
+} RpiLogNotes_t;
+
+/**
+ * @brief Decide whether a note is written: only the first time for each pair
+ * of tag and reason. Once RPI_LOG_NOTE_COUNT pairs are known, no new note is
+ * written.
+ * @param notes Notes written so far.
+ * @param tag Property tag the note is about.
+ * @param reason What the note is about.
+ * @return true when the caller writes the note.
+ */
+__EXTERN bool
+RpiLogFirstTime(
+    _In_ RpiLogNotes_t*        notes,
+    _In_ uint32_t              tag,
+    _In_ enum RpiFailureReason reason);
+
+/**
+ * @brief Give the text for a failure reason, for log lines.
+ * @param reason Failure reason.
+ * @return A constant string. Never NULL.
+ */
+__EXTERN const char*
+RpiFailureText(
+    _In_ enum RpiFailureReason reason);
+
+/**
+ * @brief Decide whether a log line is written, by the repeat rule of this
+ * file. A line is written when no line was written before, when its key
+ * differs from the last line written, or when RPI_LOG_REPEAT_INTERVAL_US has
+ * passed since that line. Otherwise it is counted as held back.
+ *
+ * @param limit Repeat check state of the caller.
+ * @param tag Property tag, or 0 when the line is about no tag.
+ * @param target Line or clock number, or another number that tells lines apart.
+ * @param reason Failure reason.
+ * @param heldBackOut Receives the number of lines held back since the last
+ *        line written, when this returns true.
+ * @return true when the caller writes the line.
+ */
+__EXTERN bool
+RpiLogShouldWrite(
+    _In_  RpiLogLimit_t*        limit,
+    _In_  uint32_t              tag,
+    _In_  uint32_t              target,
+    _In_  enum RpiFailureReason reason,
+    _Out_ uint32_t*             heldBackOut);
+
+/**
+ * @brief Write one error line for a failed firmware request, unless it
+ * repeats the previous line of the same limit within
+ * RPI_LOG_REPEAT_INTERVAL_US. A held back line is only counted, and the next
+ * line written says how many were held back.
+ *
+ * @param limit Repeat check state of the caller.
+ * @param deviceId Device the request was for, for the log line.
+ * @param tag Property tag of the failed request.
+ * @param action What the request did, for example "reading GPIO line".
+ * @param target Line or clock number the request was for, as deviced gave it.
+ * @param status Result the request gives back.
+ * @param failure What went wrong.
+ */
+__EXTERN void
+RpiLogFailure(
+    _In_ RpiLogLimit_t*      limit,
+    _In_ uuid_t              deviceId,
+    _In_ uint32_t            tag,
+    _In_ const char*         action,
+    _In_ uint32_t            target,
+    _In_ oserr_t             status,
+    _In_ const RpiFailure_t* failure);
+
+#endif //!__RPI_FIRMWARE_LOG_H__
