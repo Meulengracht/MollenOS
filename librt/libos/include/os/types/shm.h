@@ -105,6 +105,8 @@ struct SHMAccessEndParameters {
  *                 for page faults.
  * SHM_TRAP        marks a trap region. Used only by OS services.
  * SHM_IPC         marks an IPC region, which needs a kernel-accessible copy.
+ * SHM_ASYNC       marks the completion ring of an asynchronous queue. The kernel
+ *                 maps it as well, but it is never a destination for IPC messages.
  * SHM_PRIVATE     makes the region private to the process memory space.
  * SHM_REGIONS     marks a fixed region that requires committed regular storage 
  *                 and excludes legacy access.
@@ -117,8 +119,7 @@ struct SHMAccessEndParameters {
 #define SHM_BIGPAGES_1GB 0x00000020U
 #define SHM_TRAP         0x00000100U
 #define SHM_IPC          0x00000200U
-// Kind 0x00000300U is reserved for the retired SHM_DEVICE mode. Use DMAAllocate
-// for controller storage, or SHM_COMMIT and DMAMapSHM for transfer buffers.
+#define SHM_ASYNC        0x00000300U
 #define SHM_KIND_MASK    0x00000F00U
 #define SHM_KIND(_flags) ((_flags) & SHM_KIND_MASK)
 

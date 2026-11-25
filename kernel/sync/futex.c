@@ -21,11 +21,13 @@
 #include <arch/interrupts.h>
 #include <arch/thread.h>
 #include <arch/utils.h>
+#include <async_queue.h>
 #include <component/cpu.h>
 #include <ds/list.h>
 #include <debug.h>
 #include <os/barrier.h>
 #include <futex.h>
+#include <handles/global.h>
 #include <heap.h>
 #include <spinlock.h>
 #include <memoryspace.h>
@@ -34,7 +36,18 @@
 
 #define FUTEX_HASHTABLE_CAPACITY 64
 
-// One per futex address and memory-space group.
+// Which waiters a wake may take from a futex queue.
+enum __FutexWakeMode {
+    // Blocked threads and asynchronous wait records, in queue order.
+    __FUTEX_WAKE_ALL_WAITERS,
+    // Blocked threads only. Records stay queued. Used where completing a record
+    // could lead back into another wake (see async_queue.h).
+    __FUTEX_WAKE_THREADS_ONLY
+};
+
+// One per futex address and memory-space group. BlockQueue holds the elements
+// of blocked threads' scheduler objects (key 0) and AsyncWait_t records (key
+// ASYNC_WAIT_ELEMENT_KEY). Waiters counts both.
 typedef struct FutexItem {
     element_t    Header;
     list_t       BlockQueue;
@@ -56,7 +69,7 @@ static FutexBucket_t FutexBuckets[FUTEX_HASHTABLE_CAPACITY] = { 0 };
 
 static size_t
 GetIntegerHash(
-        _In_ size_t x)
+    _In_ size_t x)
 {
 #if __BITS == 32
     x = ((x >> 16) ^ x) * 0x45d9f3b;
@@ -72,7 +85,7 @@ GetIntegerHash(
 
 static SchedulerObject_t*
 SchedulerGetCurrentObject(
-        _In_ uuid_t coreId)
+    _In_ uuid_t coreId)
 {
     Thread_t* currentThread = CpuCoreCurrentThread(GetProcessorCore(coreId));
     if (!currentThread) {
@@ -84,7 +97,7 @@ SchedulerGetCurrentObject(
 
 static FutexBucket_t*
 __GetBucket(
-        _In_ uintptr_t futexAddress)
+    _In_ uintptr_t futexAddress)
 {
     return &FutexBuckets[GetIntegerHash(futexAddress) & (FUTEX_HASHTABLE_CAPACITY - 1)];
 }
@@ -92,9 +105,9 @@ __GetBucket(
 // Must be called with the bucket lock held
 static FutexItem_t*
 FutexGetNode(
-        _In_ FutexBucket_t* bucket,
-        _In_ uintptr_t      futexAddress,
-        _In_ uuid_t         groupGlobalHandleID)
+    _In_ FutexBucket_t* bucket,
+    _In_ uintptr_t      futexAddress,
+    _In_ uuid_t         groupGlobalHandleID)
 {
     foreach(i, &bucket->Futexes) {
         FutexItem_t* Item = (FutexItem_t*)i->value;
@@ -108,9 +121,9 @@ FutexGetNode(
 
 static FutexItem_t*
 FutexGetNodeLocked(
-        _In_ FutexBucket_t* bucket,
-        _In_ uintptr_t      futexAddress,
-        _In_ uuid_t         groupGlobalHandleID)
+    _In_ FutexBucket_t* bucket,
+    _In_ uintptr_t      futexAddress,
+    _In_ uuid_t         groupGlobalHandleID)
 {
     FutexItem_t* item;
 
@@ -124,9 +137,9 @@ FutexGetNodeLocked(
 // Must be called with the bucket lock held
 static FutexItem_t*
 FutexCreateNode(
-        _In_ FutexBucket_t* bucket,
-        _In_ uintptr_t      futexAddress,
-        _In_ uuid_t         groupGlobalHandleID)
+    _In_ FutexBucket_t* bucket,
+    _In_ uintptr_t      futexAddress,
+    _In_ uuid_t         groupGlobalHandleID)
 {
     FutexItem_t* existing;
     FutexItem_t* item = (FutexItem_t*)kmalloc(sizeof(FutexItem_t));
@@ -240,18 +253,41 @@ FutexInitialize(void)
     }
 }
 
+// Finds the futex key for an address. A private futex is keyed by its virtual
+// address and the caller's memory group. A shared futex is keyed by its
+// physical address, so every mapping of the same page reaches the same futex.
+static oserr_t
+__GetFutexKey(
+    _In_  _Atomic(int)* futex,
+    _In_  int           flags,
+    _Out_ uintptr_t*    addressOut,
+    _Out_ uuid_t*       groupOut)
+{
+    if (flags & FUTEX_FLAG_PRIVATE) {
+        *groupOut   = GetCurrentMemorySpace()->GroupGlobalHandleID;
+        *addressOut = (uintptr_t)futex;
+        return OS_EOK;
+    }
+
+    *groupOut = UUID_INVALID;
+    if (GetMemorySpaceMapping(GetCurrentMemorySpace(), (uintptr_t)futex, 1, addressOut) != OS_EOK) {
+        return OS_ENOENT;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 FutexWait(
-        _In_ OSAsyncContext_t* asyncContext,
-        _In_ _Atomic(int)*     futex,
-        _In_ int               expectedValue,
-        _In_ int               flags,
-        _In_ _Atomic(int)*     futex2,
-        _In_ int               count,
-        _In_ int               operation,
-        _In_ OSTimestamp_t*    deadline)
+    _In_ OSAsyncContext_t* asyncContext,
+    _In_ _Atomic(int)*     futex,
+    _In_ int               expectedValue,
+    _In_ int               flags,
+    _In_ _Atomic(int)*     futex2,
+    _In_ int               count,
+    _In_ int               operation,
+    _In_ OSTimestamp_t*    deadline)
 {
-    uuid_t         groupGlobalHandleID = UUID_INVALID;
+    uuid_t         groupGlobalHandleID;
     FutexBucket_t* futexBucket;
     FutexItem_t*   futexItem;
     uintptr_t      futexAddress;
@@ -270,17 +306,9 @@ FutexWait(
         return OS_ENOTSUPPORTED;
     }
     
-    // Get the futex context, if the context is private
-    // we can stick to the virtual address for sleeping
-    // otherwise we need to look up the physical page
-    if (flags & FUTEX_FLAG_PRIVATE) {
-        groupGlobalHandleID = GetCurrentMemorySpace()->GroupGlobalHandleID;
-        futexAddress        = (uintptr_t)futex;
-    } else {
-        if (GetMemorySpaceMapping(GetCurrentMemorySpace(), (uintptr_t)futex,
-                1, &futexAddress) != OS_EOK) {
-            return OS_ENOENT;
-        }
+    oserr = __GetFutexKey(futex, flags, &futexAddress, &groupGlobalHandleID);
+    if (oserr != OS_EOK) {
+        return oserr;
     }
 
     futexBucket = __GetBucket(futexAddress);
@@ -355,75 +383,261 @@ CheckValue:
 }
 
 oserr_t
-FutexWake(
-    _In_ _Atomic(int)* Futex,
-    _In_ int           Count,
-    _In_ int           Flags)
+FutexWaitAsync(
+    _In_ OSAsyncContext_t* asyncContext,
+    _In_ _Atomic(int)*     futex,
+    _In_ int               expectedValue,
+    _In_ int               flags)
 {
-    uuid_t         groupGlobalHandleID = UUID_INVALID;
-    FutexBucket_t* Bucket;
-    FutexItem_t*   FutexItem;
-    oserr_t        Status = OS_ENOENT;
-    uintptr_t      FutexAddress;
-    int            WaiterCount;
-    int            i;
-    
-    // Get the futex context, if the context is private
-    // we can stick to the virtual address for sleeping
-    // otherwise we need to look up the physical page
-    if (Flags & FUTEX_FLAG_PRIVATE) {
-        groupGlobalHandleID = GetCurrentMemorySpace()->GroupGlobalHandleID;
-        FutexAddress = (uintptr_t)Futex;
+    uuid_t         groupGlobalHandleID;
+    FutexBucket_t* futexBucket;
+    FutexItem_t*   futexItem;
+    AsyncWait_t*   wait;
+    uintptr_t      futexAddress;
+    uuid_t         queueHandle;
+    oserr_t        oserr;
+    TRACE("FutexWaitAsync(futex=0x%" PRIxIN ", expected=%i)", futex, expectedValue);
+
+    if (asyncContext == NULL || futex == NULL) {
+        return OS_EINVALPARAMS;
     }
-    else {
-        if (GetMemorySpaceMapping(GetCurrentMemorySpace(), (uintptr_t)Futex, 
-                1, &FutexAddress) != OS_EOK) {
-            return OS_ENOENT;
+
+    // The scheduler's notification handle must be an asynchronous queue with
+    // room for one more result. Otherwise the caller waits in a forked thread.
+    oserr = AsyncQueueReserve(
+        asyncContext->NotificationHandle,
+        (uint64_t)(uintptr_t)asyncContext,
+        &wait
+    );
+    if (oserr != OS_EOK) {
+        TRACE("FutexWaitAsync: no record for handle %u: %u", asyncContext->NotificationHandle, oserr);
+        return OS_ENOTSUPPORTED;
+    }
+
+    oserr = __GetFutexKey(futex, flags, &futexAddress, &groupGlobalHandleID);
+    if (oserr != OS_EOK) {
+        AsyncQueueReservationCancel(wait);
+        return oserr;
+    }
+
+    futexBucket = __GetBucket(futexAddress);
+    futexItem = FutexGetNodeLocked(futexBucket, futexAddress, groupGlobalHandleID);
+    if (futexItem == NULL) {
+        futexItem = FutexCreateNode(futexBucket, futexAddress, groupGlobalHandleID);
+        if (futexItem == NULL) {
+            AsyncQueueReservationCancel(wait);
+            return OS_EOOM;
         }
     }
-    
-    Bucket = __GetBucket(FutexAddress);
 
-    FutexItem = FutexGetNodeLocked(Bucket, FutexAddress, groupGlobalHandleID);
-    if (!FutexItem) {
+    // Check the value and link the record under the futex lock, so a wake
+    // from another core cannot pass between the two.
+    SpinlockAcquireIrq(&futexItem->BlockQueueSyncObject);
+    if (atomic_load(futex) != expectedValue) {
+        SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+        AsyncQueueReservationCancel(wait);
+        return OS_EINTERRUPTED;
+    }
+
+    atomic_store(&wait->FutexItem, futexItem);
+    ELEMENT_INIT(&wait->Header, ASYNC_WAIT_ELEMENT_KEY, wait);
+    list_append(&futexItem->BlockQueue, &wait->Header);
+    (void)atomic_fetch_add(&futexItem->Waiters, 1);
+    queueHandle = AsyncQueueReservationLinked(wait);
+    SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+
+    // A wake may already have completed and reused the record. Only the handle
+    // value is used from here on.
+    ReleaseGlobalHandle(queueHandle);
+    return OS_EFORKED;
+}
+
+// Checks that a record is still queued on futexItem. Called with that futex's
+// lock held, where such a record cannot change. A record that was woken may
+// already be reused for another wait on another futex, so its Cookie may only
+// be read after this returns true.
+static bool
+__IsAsyncWaitQueued(
+    _In_ FutexItem_t* futexItem,
+    _In_ AsyncWait_t* wait)
+{
+    return atomic_load(&wait->State) == AsyncWaitState_QUEUED &&
+           atomic_load(&wait->FutexItem) == futexItem;
+}
+
+void
+FutexCancelAsyncWait(
+    _In_ AsyncWait_t* wait)
+{
+    FutexItem_t* futexItem = atomic_load(&wait->FutexItem);
+
+    if (futexItem == NULL) {
+        return;
+    }
+
+    // The queue destructor calls this, so no reservation can reuse the record
+    // meanwhile. A wake that already took the record has also freed it.
+    SpinlockAcquireIrq(&futexItem->BlockQueueSyncObject);
+    if (__IsAsyncWaitQueued(futexItem, wait)) {
+        (void)list_remove(&futexItem->BlockQueue, &wait->Header);
+        (void)atomic_fetch_sub(&futexItem->Waiters, 1);
+        AsyncQueueForget(wait);
+    }
+    SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+}
+
+oserr_t
+FutexCompleteAsyncWait(
+    _In_ AsyncWait_t* wait,
+    _In_ uint64_t     cookie,
+    _In_ oserr_t      status)
+{
+    FutexItem_t*       futexItem = atomic_load(&wait->FutexItem);
+    struct AsyncQueue* completedQueue = NULL;
+
+    if (futexItem == NULL) {
         return OS_ENOENT;
     }
-    
-    WaiterCount = atomic_load(&FutexItem->Waiters);
-    
-WakeWaiters:
-    for (i = 0; i < Count; i++) {
-        element_t* Front;
 
-        SpinlockAcquireIrq(&FutexItem->BlockQueueSyncObject);
-        Front = list_front(&FutexItem->BlockQueue);
-        if (Front) {
-            // This is only neccessary while the list itself is thread-safe
-            // otherwise we need a new list structure that can be shared including
-            // a lock.
-            if (list_remove(&FutexItem->BlockQueue, Front)) {
-                Front = NULL;
-            }
-        }
-        SpinlockReleaseIrq(&FutexItem->BlockQueueSyncObject);
-        
-        if (Front) {
-            Status = SchedulerQueueObject(Front->value);
-            if (Status != OS_EOK) {
+    // Complete under the futex lock, like a wake does, so the queue destructor
+    // can wait for it (see async_queue.c).
+    SpinlockAcquireIrq(&futexItem->BlockQueueSyncObject);
+    if (__IsAsyncWaitQueued(futexItem, wait) && wait->Cookie == cookie) {
+        (void)list_remove(&futexItem->BlockQueue, &wait->Header);
+        (void)atomic_fetch_sub(&futexItem->Waiters, 1);
+        completedQueue = AsyncQueueComplete(wait, status);
+    }
+    SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+
+    if (completedQueue == NULL) {
+        return OS_ENOENT;
+    }
+    AsyncQueueWakeWaiters(completedQueue);
+    return OS_EOK;
+}
+
+// Removes the first waiter the mode allows from the futex queue. Called with
+// the futex lock held. Returns NULL when there is no such waiter.
+static element_t*
+__TakeWaiter(
+    _In_ FutexItem_t*         futexItem,
+    _In_ enum __FutexWakeMode mode)
+{
+    element_t* waiter;
+
+FindWaiter:
+    waiter = NULL;
+    if (mode == __FUTEX_WAKE_ALL_WAITERS) {
+        waiter = list_front(&futexItem->BlockQueue);
+    } else {
+        foreach(i, &futexItem->BlockQueue) {
+            if (i->key != ASYNC_WAIT_ELEMENT_KEY) {
+                waiter = i;
                 break;
             }
         }
-        else {
+    }
+
+    if (waiter == NULL) {
+        return NULL;
+    }
+
+    // The removal fails when the waiter left the queue after it was found
+    // above. The scheduler's timeout path removes a blocked thread holding
+    // only the list's own lock, not the futex lock. Records are only removed
+    // under the futex lock, so only a thread can disappear like this. Look
+    // again for the next waiter. Nothing can be added to the queue while the
+    // futex lock is held, so each retry sees a shorter queue and this ends.
+    if (list_remove(&futexItem->BlockQueue, waiter)) {
+        TRACE("__TakeWaiter: waiter 0x%" PRIxIN " left the queue, looking again", waiter);
+        goto FindWaiter;
+    }
+    return waiter;
+}
+
+static oserr_t
+__FutexWake(
+    _In_ _Atomic(int)*        futex,
+    _In_ int                  count,
+    _In_ int                  flags,
+    _In_ enum __FutexWakeMode mode)
+{
+    uuid_t         groupGlobalHandleID;
+    FutexBucket_t* bucket;
+    FutexItem_t*   futexItem;
+    oserr_t        status = OS_ENOENT;
+    uintptr_t      futexAddress;
+    int            waiterCount;
+    int            i;
+
+    if (__GetFutexKey(futex, flags, &futexAddress, &groupGlobalHandleID) != OS_EOK) {
+        return OS_ENOENT;
+    }
+
+    bucket = __GetBucket(futexAddress);
+    futexItem = FutexGetNodeLocked(bucket, futexAddress, groupGlobalHandleID);
+    if (!futexItem) {
+        return OS_ENOENT;
+    }
+    
+    waiterCount = atomic_load(&futexItem->Waiters);
+    
+WakeWaiters:
+    for (i = 0; i < count; i++) {
+        element_t*         waiter;
+        struct AsyncQueue* completedQueue = NULL;
+
+        SpinlockAcquireIrq(&futexItem->BlockQueueSyncObject);
+        waiter = __TakeWaiter(futexItem, mode);
+
+        // A record is completed while the futex lock is still held. This is
+        // what lets the queue destructor wait for it (see async_queue.c).
+        if (waiter != NULL && waiter->key == ASYNC_WAIT_ELEMENT_KEY) {
+            (void)atomic_fetch_sub(&futexItem->Waiters, 1);
+            completedQueue = AsyncQueueComplete(waiter->value, OS_EOK);
+        }
+        SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+
+        if (waiter == NULL) {
+            break;
+        }
+
+        if (completedQueue != NULL) {
+            AsyncQueueWakeWaiters(completedQueue);
+            status = OS_EOK;
+            continue;
+        }
+
+        status = SchedulerQueueObject(waiter->value);
+        if (status != OS_EOK) {
             break;
         }
     }
     
     // Handle possible race-condition between wait/wake
-    if (!WaiterCount && atomic_load(&FutexItem->Waiters) != 0) {
-        WaiterCount = 1; // Only do this once!
+    if (!waiterCount && atomic_load(&futexItem->Waiters) != 0) {
+        waiterCount = 1; // Only do this once!
         goto WakeWaiters;
     }
-    return Status;
+    return status;
+}
+
+oserr_t
+FutexWake(
+    _In_ _Atomic(int)* Futex,
+    _In_ int           Count,
+    _In_ int           Flags)
+{
+    return __FutexWake(Futex, Count, Flags, __FUTEX_WAKE_ALL_WAITERS);
+}
+
+oserr_t
+FutexWakeThreads(
+    _In_ _Atomic(int)* futex,
+    _In_ int           count,
+    _In_ int           flags)
+{
+    return __FutexWake(futex, count, flags, __FUTEX_WAKE_THREADS_ONLY);
 }
 
 oserr_t

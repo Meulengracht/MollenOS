@@ -101,8 +101,29 @@ OSNotificationQueueWait(
         return OS_EINVALPARAMS;
     }
 
-    oserr = Syscall_ListenHandleSet(setHandle->ID, asyncContext, &parameters, numEventsOut);
-    return __SyscallAwaitFork(oserr, asyncContext);
+    for (;;) {
+        *numEventsOut = 0;
+        oserr = Syscall_ListenHandleSet(
+            setHandle->ID,
+            asyncContext,
+            &parameters,
+            numEventsOut
+        );
+        if (oserr != OS_EFORKED) {
+            return oserr;
+        }
+
+        // The set had no events, so the wait continued without blocking this
+        // thread. A forked kernel thread takes the events and stores them and
+        // their count before it reports OS_EOK. A wait record only reports that
+        // the set now has events and leaves the count at zero. Then call again
+        // to take them. Another waiter may take them first, and this repeats.
+        oserr = __SyscallAwaitForkUntil(oserr, asyncContext, deadline);
+        if (oserr != OS_EOK || *numEventsOut != 0) {
+            return oserr;
+        }
+        OSAsyncContextInitialize(asyncContext);
+    }
 }
 
 oserr_t

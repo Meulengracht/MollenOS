@@ -58,8 +58,9 @@ __ValidateNewBuffer(
         return OS_EINVALPARAMS;
     }
 
-    // TODO: This is a very coarse validation. We should refine this
-    if (SHM_KIND(shm->Flags) > SHM_IPC) {
+    // The retired device kind (0x300) and unknown kinds are refused.
+    if (SHM_KIND(shm->Flags) != 0 && SHM_KIND(shm->Flags) != SHM_TRAP &&
+        SHM_KIND(shm->Flags) != SHM_IPC && SHM_KIND(shm->Flags) != SHM_ASYNC) {
         return OS_ENOTSUPPORTED;
     }
 

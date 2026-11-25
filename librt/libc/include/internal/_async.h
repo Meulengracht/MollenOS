@@ -19,26 +19,54 @@
 #define __INTERNAL_ASYNC_H__
 
 #include <os/types/async.h>
+#include <os/types/time.h>
+#include <time.h>
 
 /**
- * @brief Wait for a forked syscall and return its completion status.
+ * @brief Wait for an asynchronous syscall and return its completion status.
+ *
+ * Pass the deadline the syscall was given. The kernel may finish the wait with
+ * a record that has no timer, and then the scheduler ends it at the deadline
+ * with OS_ETIMEOUT.
  *
  * @param status Result returned by the syscall.
  * @param async Syscall context. Must be valid when status is OS_EFORKED.
- * @return The completed syscall status, or status if the syscall did not fork.
+ * @param deadline Absolute UTC deadline of the wait, or NULL for none.
+ * @return The completed syscall status, or status if the syscall did not continue
+ *         asynchronously.
+ */
+static inline oserr_t
+__SyscallAwaitForkUntil(
+    _In_ oserr_t              status,
+    _In_ OSAsyncContext_t*    async,
+    _In_ const OSTimestamp_t* deadline)
+{
+    if (status != OS_EFORKED) {
+        return status;
+    }
+
+    // The result arrives through the cooperative scheduler.
+    if (deadline == NULL) {
+        usched_wait_async_until(NULL);
+    } else {
+        usched_wait_async_until(&(struct timespec) {
+            .tv_sec = (time_t)deadline->Seconds,
+            .tv_nsec = (long)deadline->Nanoseconds
+        });
+    }
+    return __atomic_load_n(&async->ErrorCode, __ATOMIC_ACQUIRE);
+}
+
+/**
+ * @brief Wait for an asynchronous syscall without a deadline. See
+ * __SyscallAwaitForkUntil.
  */
 static inline oserr_t
 __SyscallAwaitFork(
     _In_ oserr_t           status,
     _In_ OSAsyncContext_t* async)
 {
-    if (status != OS_EFORKED) {
-        return status;
-    }
-
-    // The kernel child completes through the cooperative scheduler.
-    usched_wait_async();
-    return __atomic_load_n(&async->ErrorCode, __ATOMIC_ACQUIRE);
+    return __SyscallAwaitForkUntil(status, async, NULL);
 }
 
 #endif //!__INTERNAL_ASYNC_H__

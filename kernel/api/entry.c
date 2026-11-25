@@ -202,9 +202,12 @@ extern oserr_t ScShmRegionEndCpu(uuid_t, unsigned int, unsigned int);
 extern oserr_t ScDmaRegionSessionOpen(uuid_t, const OSBufferIdentity_t*, unsigned int, OSDmaRegionSession_t*);
 extern oserr_t ScDmaRegionBeginUse(uuid_t, unsigned int, unsigned int, enum DMADirection);
 extern oserr_t ScDmaRegionEndUse(uuid_t, unsigned int, unsigned int);
+extern oserr_t ScAsyncQueueCreate(uuid_t, uuid_t*);
+extern oserr_t ScAsyncQueueWait(uuid_t, int, OSTimestamp_t*);
+extern oserr_t ScAsyncQueueCancel(uuid_t, OSAsyncContext_t*);
 
 // BEGIN GENERATED SYSCALL COUNT - tools/generate_syscalls.py
-#define SYSTEM_CALL_COUNT 105
+#define SYSTEM_CALL_COUNT 108
 // END GENERATED SYSCALL COUNT
 
 typedef size_t(*SystemCallHandlerFn)(void*,void*,void*,void*,void*);
@@ -323,6 +326,9 @@ static struct SystemCallDescriptor {
     DefineSyscall(102, ScDmaRegionSessionOpen),
     DefineSyscall(103, ScDmaRegionBeginUse),
     DefineSyscall(104, ScDmaRegionEndUse),
+    DefineSyscall(105, ScAsyncQueueCreate),
+    DefineSyscall(106, ScAsyncQueueWait),
+    DefineSyscall(107, ScAsyncQueueCancel),
 // END GENERATED SYSCALL TABLE
 };
 

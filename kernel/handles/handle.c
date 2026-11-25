@@ -609,6 +609,9 @@ __CanHandleBeGranted(
         case HandleTypeProvider:
         case HandleTypeDMAManager:
         case HandleTypeDMABinding:
+        // A queue reports results to the scheduler of the process that created
+        // it. Another process must not add waits to it.
+        case HandleTypeAsyncQueue:
             return false;
         default:
             return true;

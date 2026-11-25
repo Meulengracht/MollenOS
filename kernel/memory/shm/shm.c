@@ -153,8 +153,13 @@ __MapFlagsForIPC(
     return flags;
 }
 
+// Maps the buffer for both the creating process and the kernel. IPC buffers
+// and asynchronous completion rings use this. The kernel mapping lets the kernel
+// write into the buffer from any address space, also from interrupt handlers.
+// On failure the caller unmaps *userMappingOut if it was set, and the buffer
+// destructor removes a kernel mapping that was already recorded.
 static oserr_t
-__CreateIPCBuffer(
+__CreateKernelSharedBuffer(
     _In_  struct SHMBuffer* buffer,
     _In_  SHM_t*            shm,
     _Out_ void**            userMappingOut)
@@ -166,11 +171,8 @@ __CreateIPCBuffer(
     vaddr_t        userMapping;
     vaddr_t        kernelMapping;
 
-    TRACE("__CreateIPCBuffer(id=%u, size=%zu)", buffer->ID, shm->Size);
-    
-    // IPC buffers need userspace and kernel mappings. The kernel mapping lets
-    // another process send messages without mapping the buffer into its own
-    // address space.
+    TRACE("__CreateKernelSharedBuffer(id=%u, size=%zu)", buffer->ID, shm->Size);
+
     oserr = MemorySpaceMap(
         memorySpace,
         &(struct MemorySpaceMapOptions) {
@@ -184,7 +186,7 @@ __CreateIPCBuffer(
         &userMapping
     );
     if (oserr != OS_EOK) {
-        ERROR("__CreateIPCBuffer: MemorySpaceMap user mapping id %u, size %zu failed: %u",
+        ERROR("__CreateKernelSharedBuffer: MemorySpaceMap user mapping id %u, size %zu failed: %u",
               buffer->ID, shm->Size, oserr);
         return oserr;
     }
@@ -204,20 +206,38 @@ __CreateIPCBuffer(
         &kernelMapping
     );
     if (oserr != OS_EOK) {
-        ERROR("__CreateIPCBuffer: MemorySpaceMap kernel mapping id %u, size %zu failed: %u",
+        ERROR("__CreateKernelSharedBuffer: MemorySpaceMap kernel mapping id %u, size %zu failed: %u",
               buffer->ID, shm->Size, oserr);
+        return oserr;
+    }
+
+    buffer->KernelMapping = kernelMapping;
+    return OS_EOK;
+}
+
+static oserr_t
+__CreateIPCBuffer(
+    _In_  struct SHMBuffer* buffer,
+    _In_  SHM_t*            shm,
+    _Out_ void**            userMappingOut)
+{
+    oserr_t oserr;
+
+    // IPC buffers need userspace and kernel mappings. The kernel mapping lets
+    // another process send messages without mapping the buffer into its own
+    // address space.
+    oserr = __CreateKernelSharedBuffer(buffer, shm, userMappingOut);
+    if (oserr != OS_EOK) {
         return oserr;
     }
 
     // SHMCreate publishes the endpoint name after this function returns.
     // Initialize the stream first so another service can send immediately.
     streambuffer_construct(
-        (streambuffer_t*)kernelMapping,
+        (streambuffer_t*)buffer->KernelMapping,
         shm->Size - sizeof(streambuffer_t),
         STREAMBUFFER_GLOBAL | STREAMBUFFER_MULTIPLE_WRITERS
     );
-
-    buffer->KernelMapping = kernelMapping;
     TRACE("__CreateIPCBuffer: id %u stream initialized with capacity %zu",
           buffer->ID, shm->Size - sizeof(streambuffer_t));
     return OS_EOK;
@@ -386,9 +406,11 @@ SHMCreate(
         return OS_EINVALPARAMS;
     }
 
-    // Only regular, trap and IPC storage can be created through this API.
-    // The retired device kind must not fall through to ordinary allocation.
-    if (SHM_KIND(shm->Flags) > SHM_IPC) {
+    // Only regular, trap, IPC and asynchronous ring storage can be created
+    // through this API. The retired device kind (0x300) must not fall through
+    // to ordinary allocation.
+    if (SHM_KIND(shm->Flags) != 0 && SHM_KIND(shm->Flags) != SHM_TRAP &&
+        SHM_KIND(shm->Flags) != SHM_IPC && SHM_KIND(shm->Flags) != SHM_ASYNC) {
         return OS_ENOTSUPPORTED;
     }
 
@@ -415,6 +437,9 @@ SHMCreate(
     // Select the buffer type from the flags.
     if (SHM_KIND(shm->Flags) == SHM_IPC) {
         oserr = __CreateIPCBuffer(buffer, shm, &mapping);
+    } else if (SHM_KIND(shm->Flags) == SHM_ASYNC) {
+        // The asynchronous queue writes the ring header when it is created.
+        oserr = __CreateKernelSharedBuffer(buffer, shm, &mapping);
     } else if (SHM_KIND(shm->Flags) == SHM_TRAP) {
         oserr = __CreateTrapBuffer(buffer, shm, &mapping);
     } else {
@@ -1201,6 +1226,36 @@ SHMAcquireIPCBufferReference(
         return oserr;
     }
     return __GetIPCBufferMapping(shmBuffer, bufferOut);
+}
+
+oserr_t
+SHMAcquireAsyncBufferReference(
+    _In_  uuid_t  handleID,
+    _Out_ void**  bufferOut,
+    _Out_ size_t* lengthOut)
+{
+    struct SHMBuffer* shmBuffer;
+    oserr_t           oserr;
+
+    if (bufferOut == NULL || lengthOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    oserr = AcquireHandleReference(handleID, HandleTypeSHM, (void**)&shmBuffer);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    // Only an SHM_ASYNC buffer is accepted. It has a kernel mapping like an IPC
+    // buffer, but it can never be the destination of an IPC message.
+    if (SHM_KIND(shmBuffer->Flags) != SHM_ASYNC || shmBuffer->KernelMapping == 0) {
+        ReleaseGlobalHandle(shmBuffer->ID);
+        return OS_EINVALPARAMS;
+    }
+
+    *bufferOut = (void*)shmBuffer->KernelMapping;
+    *lengthOut = shmBuffer->Length;
+    return OS_EOK;
 }
 
 oserr_t

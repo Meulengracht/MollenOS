@@ -161,6 +161,22 @@ SHMAcquireIPCBufferReference(
     _Out_ void** bufferOut);
 
 /**
+ * @brief Validate a caller-granted SHM_ASYNC buffer and add one global reference.
+ * The buffer holds the completion ring of an asynchronous queue. Its kernel
+ * mapping stays valid until the reference is released with ReleaseGlobalHandle.
+ * @param handleID SHM_ASYNC buffer accessible through the caller's grant table.
+ * @param bufferOut Receives the kernel mapping on success.
+ * @param lengthOut Receives the buffer length in bytes on success.
+ * @return OS_EOK, OS_EINVALPARAMS for another kind of buffer, or an error from
+ *         the handle lookup. No reference is added and no output is changed on error.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMAcquireAsyncBufferReference(
+    _In_  uuid_t  handleID,
+    _Out_ void**  bufferOut,
+    _Out_ size_t* lengthOut);
+
+/**
  * @brief Find a globally addressed IPC buffer and add one global reference.
  * No caller grant is required or added. Release the reference with
  * ReleaseGlobalHandle after using the mapping.

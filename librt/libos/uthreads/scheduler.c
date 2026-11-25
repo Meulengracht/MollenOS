@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <os/syslog.h>
+#include <os/async_queue.h>
 #include <os/handle.h>
 #include <os/notification_queue.h>
 #include <os/mutex.h>
@@ -51,43 +52,17 @@ __scheduler_new(void)
     }
 
     MutexInitialize(&scheduler->lock, MUTEX_PLAIN);
-    if (OSHandleCreate(NULL, 0, &scheduler->notification_handle) != OS_EOK) {
+    if (OSAsyncQueueCreate(&scheduler->queue) != OS_EOK) {
         free(scheduler);
         return NULL;
     }
     return scheduler;
 }
 
-static oserr_t
-__init_notification_queue(
-    _InOut_ struct usched_execution_context* execution)
-{
-    oserr_t oserr;
-
-    oserr = OSNotificationQueueCreate(0, &execution->notification_queue);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    oserr = OSNotificationQueueCtrl(
-        &execution->notification_queue,
-        IOSET_ADD,
-        &execution->scheduler->notification_handle,
-        &(struct ioset_event) {
-            .events = IOSETSYN,
-            .data.handle = execution->scheduler->notification_handle.ID
-        }
-    );
-    if (oserr != OS_EOK) {
-        OSHandleDestroy(&execution->notification_queue);
-    }
-    return oserr;
-}
-
 void
 __usched_startup(void)
 {
-    if (OSHandleCreate(NULL, 0, &g_scheduler.notification_handle) != OS_EOK) {
+    if (OSAsyncQueueCreate(&g_scheduler.queue) != OS_EOK) {
         exit(-1);
     }
 }
@@ -113,10 +88,6 @@ __usched_init(
         params->detached_job->scheduler = execution->scheduler;
         __usched_add_job_ready(params->detached_job);
     }
-
-    if (__init_notification_queue(execution) != OS_EOK) {
-        exit(-1);
-    }
     execution->magic = SCHEDULER_MAGIC;
 }
 
@@ -128,11 +99,10 @@ __usched_destroy(
         return;
     }
 
-    OSHandleDestroy(&execution->notification_queue);
     if (execution->scheduler != &g_scheduler) {
         assert(execution->scheduler->timers == NULL);
         assert(execution->scheduler->syscalls_pending == NULL);
-        OSHandleDestroy(&execution->scheduler->notification_handle);
+        OSAsyncQueueDestroy(&execution->scheduler->queue);
         free(execution->scheduler);
     }
     execution->magic = 0;
@@ -142,10 +112,10 @@ void
 __usched_request_stop(
     _InOut_ struct usched_execution_context* execution)
 {
-    // Only pooled units are resized. The shared handle is valid even when the
-    // target unit has not initialized its notification queue yet.
+    // Only pooled units are resized. They all use the shared scheduler, whose
+    // queue exists from startup.
     atomic_store(&execution->stop_requested, true);
-    OSNotificationQueuePost(&g_scheduler.notification_handle, IOSETSYN);
+    OSNotificationQueuePost(&g_scheduler.queue.Handle, IOSETSYN);
 }
 
 static void
@@ -166,7 +136,7 @@ __queue_job_locked(
     assert(__JOB_STATE(job) == JobState_CREATED || __JOB_STATE(job) == JobState_READY);
 
     __usched_append_job(&job->scheduler->ready, job);
-    OSNotificationQueuePost(&job->scheduler->notification_handle, IOSETSYN);
+    OSNotificationQueuePost(&job->scheduler->queue.Handle, IOSETSYN);
 }
 
 void
@@ -398,7 +368,7 @@ __usched_wait_prepare(
 
         // Wake up idle units, as they may be sleeping until a later deadline
         // or without any deadline at all.
-        OSNotificationQueuePost(&scheduler->notification_handle, IOSETSYN);
+        OSNotificationQueuePost(&scheduler->queue.Handle, IOSETSYN);
     }
     MutexUnlock(&scheduler->lock);
 }
@@ -488,15 +458,28 @@ __get_next_deadline(
     _In_  struct usched_scheduler* scheduler,
     _Out_ struct timespec*         deadline)
 {
-    struct timespec     now;
-    struct timespec     earliest;
-    struct usched_wait* wait;
-    bool                found = false;
+    struct timespec        now;
+    struct timespec        earliest;
+    struct usched_wait*    wait;
+    struct usched_syscall* syscall;
+    bool                   found = false;
 
     MutexLock(&scheduler->lock);
     for (wait = scheduler->timers; wait != NULL; wait = wait->timer_next) {
         if (!found || __is_before_or_equal(&wait->deadline, &earliest)) {
             earliest = wait->deadline;
+            found = true;
+        }
+    }
+
+    // A pending syscall with a deadline needs a scheduling pass at that time,
+    // so __process_syscall_completions can end its wait.
+    for (syscall = scheduler->syscalls_pending; syscall != NULL; syscall = syscall->next) {
+        if (syscall->timer != UschedSyscallTimer_ARMED) {
+            continue;
+        }
+        if (!found || __is_before_or_equal(&syscall->deadline, &earliest)) {
+            earliest = syscall->deadline;
             found = true;
         }
     }
@@ -514,6 +497,48 @@ __get_next_deadline(
     return __is_before_or_equal(&earliest, &now) ? 0 : -1;
 }
 
+// Ends the waits of pending syscalls whose deadline has passed. Called with the
+// scheduler lock held. The syscall is still pending, so its job has not resumed
+// and its context cannot belong to a newer call. A wait record is ended with
+// OS_ETIMEOUT, which arrives through the ring. OS_ENOENT means the result is
+// already in the ring, or the wait runs in a forked kernel thread that keeps
+// the deadline itself. Either way nothing more is needed here.
+// The clock is read at most once per call, and only when a pending syscall
+// has an armed deadline, because this runs on every scheduling pass.
+static void
+__expire_syscalls_locked(
+    _InOut_ struct usched_scheduler* scheduler)
+{
+    struct usched_syscall* syscall;
+    struct timespec        now;
+    bool                   now_read = false;
+    oserr_t                oserr;
+
+    for (syscall = scheduler->syscalls_pending; syscall != NULL; syscall = syscall->next) {
+        if (syscall->timer != UschedSyscallTimer_ARMED) {
+            continue;
+        }
+
+        if (!now_read) {
+            if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+                ERROR("__expire_syscalls_locked: failed to read the clock");
+                return;
+            }
+            now_read = true;
+        }
+
+        if (!__is_before_or_equal(&syscall->deadline, &now)) {
+            continue;
+        }
+
+        syscall->timer = UschedSyscallTimer_EXPIRED;
+        oserr = OSAsyncQueueCancel(&scheduler->queue, syscall->async_context);
+        if (oserr != OS_EOK && oserr != OS_ENOENT) {
+            ERROR("__expire_syscalls_locked: failed to end a timed out wait: %u", oserr);
+        }
+    }
+}
+
 static void
 __process_syscall_completions(
     _InOut_ struct usched_scheduler* scheduler)
@@ -522,6 +547,17 @@ __process_syscall_completions(
     struct usched_syscall*  syscall;
 
     MutexLock(&scheduler->lock);
+
+    // End timed out waits first, so their OS_ETIMEOUT is delivered below.
+    __expire_syscalls_locked(scheduler);
+
+    // Results of waits that the kernel finished without a forked thread are
+    // in the queue's ring. Store them into their contexts first, so the scan
+    // below sees them the same way as results from a forked thread. A result
+    // can arrive before its job is added to syscalls_pending. Its context then
+    // already holds the result when the job is added, and a later scan finds it.
+    (void)OSAsyncQueueDeliver(&scheduler->queue);
+
     link = &scheduler->syscalls_pending;
     while (*link != NULL) {
         syscall = *link;
@@ -565,6 +601,11 @@ usched_yield(
         __finish_dispatch(execution);
     }
 
+    // Read Sequence before looking for work. Every post and every result
+    // advances it, so usched_timedwait returns at once if one arrives after
+    // this point.
+    execution->wait_sequence = OSAsyncQueueSequence(&execution->scheduler->queue);
+
     // Waits are kept on the scheduler, so this unit can stop even while
     // some of its jobs are still waiting.
     if (atomic_load(&execution->stop_requested)) {
@@ -586,30 +627,28 @@ usched_yield(
 void usched_timedwait(const struct timespec* until)
 {
     struct usched_execution_context* execution = __usched_get_execution();
-    struct ioset_event               events[1];
-    int                              numEvents;
     oserr_t                          oserr;
     
     TRACE("usched_timedwait()");
 
-    // Ready jobs, new deadlines and syscall completions are all signalled
-    // through the scheduler notification handle, so we only expect one event.
-    oserr = OSNotificationQueueWait(
-        &execution->notification_queue,
-        &events[0],
-        1,
-        0,
+    // Ready jobs, new deadlines and syscall results all advance the queue's
+    // Sequence. wait_sequence was read at the start of the last scheduling
+    // pass (usched_yield), so nothing that arrived since then is missed.
+    oserr = OSAsyncQueueWait(
+        &execution->scheduler->queue,
+        execution->wait_sequence,
         until == NULL ? NULL : &(OSTimestamp_t) {
             .Seconds = until->tv_sec,
             .Nanoseconds = until->tv_nsec
-        },
-        &numEvents,
-        NULL
+        }
     );
 
-    // Either it should return timeout or it should return OK. I don't really
-    // see the point in doing error detection here, maybe that will change.
-    _CRT_UNUSED(oserr);
+    // Waking, a changed Sequence and a timeout all lead back to a scheduling
+    // pass. Any other result means the queue is broken, and the pass would
+    // repeat at once, so report it.
+    if (oserr != OS_EOK && oserr != OS_EINTERRUPTED && oserr != OS_ETIMEOUT) {
+        ERROR("usched_timedwait: queue wait failed: %u", oserr);
+    }
 }
 
 void usched_wait(void) {
@@ -618,6 +657,13 @@ void usched_wait(void) {
 
 void
 usched_wait_async(void)
+{
+    usched_wait_async_until(NULL);
+}
+
+void
+usched_wait_async_until(
+    _In_ const struct timespec* deadline)
 {
     struct usched_job*       current;
     struct usched_scheduler* scheduler;
@@ -628,6 +674,10 @@ usched_wait_async(void)
     
     syscall.job = current;
     syscall.async_context = &current->async_context;
+    syscall.timer = deadline != NULL ? UschedSyscallTimer_ARMED : UschedSyscallTimer_NONE;
+    if (deadline != NULL) {
+        syscall.deadline = *deadline;
+    }
 
     // Block the job and add the syscall under the same lock. The next scan
     // checks each pending syscall's error code, even if another unit has
@@ -640,7 +690,9 @@ usched_wait_async(void)
     syscall.next = scheduler->syscalls_pending;
     scheduler->syscalls_pending = &syscall;
     
-    OSNotificationQueuePost(&scheduler->notification_handle, IOSETSYN);
+    // The post also makes idle units recompute their sleep deadline, which
+    // now includes this syscall's deadline.
+    OSNotificationQueuePost(&scheduler->queue.Handle, IOSETSYN);
     MutexUnlock(&scheduler->lock);
     usched_yield(NULL);
 }
@@ -648,5 +700,5 @@ usched_wait_async(void)
 uuid_t
 usched_notification_handle(void)
 {
-    return __usched_get_execution()->scheduler->notification_handle.ID;
+    return __usched_get_execution()->scheduler->queue.Handle.ID;
 }

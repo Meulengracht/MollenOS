@@ -32,5 +32,9 @@ OSFutex(
         return Syscall_FutexWake(parameters);
     }
 
-    return __SyscallAwaitFork(oserr, asyncContext);
+    return __SyscallAwaitForkUntil(
+        oserr,
+        asyncContext,
+        parameters->Deadline
+    );
 }

@@ -20,6 +20,7 @@
 
 #include <ds/hashtable.h>
 #include <internal/_tls.h>
+#include <os/async_queue.h>
 #include <os/mutex.h>
 #include <os/threads.h>
 #include <os/types/async.h>
@@ -128,26 +129,45 @@ struct usched_wait {
 };
 
 /**
+ * @brief Where a pending syscall's deadline stands.
+ */
+enum usched_syscall_timer {
+    // The call has no deadline.
+    UschedSyscallTimer_NONE,
+    // The deadline has not passed yet.
+    UschedSyscallTimer_ARMED,
+    // The deadline passed and the wait was ended with OSAsyncQueueCancel, or
+    // it had no wait record. The result arrives like any other.
+    UschedSyscallTimer_EXPIRED
+};
+
+/**
  * @brief Pending async syscall, stored on the waiting job's stack. The scheduler
  * must remove it from the pending list before waking the job, because the job
- * can leave this stack frame as soon as it resumes.
+ * can leave this stack frame as soon as it resumes. deadline is only valid
+ * while timer is not UschedSyscallTimer_NONE.
  */
 struct usched_syscall {
-    struct usched_job*     job;
-    OSAsyncContext_t*      async_context;
-    struct usched_syscall* next;
+    struct usched_job*        job;
+    OSAsyncContext_t*         async_context;
+    enum usched_syscall_timer timer;
+    struct timespec           deadline;
+    struct usched_syscall*    next;
 };
 
 /**
  * @brief Jobs and waits shared by the execution units on this scheduler.
- * The lock must be held when accessing ready, timers or syscalls_pending.
- * The notification handle wakes idle units when a job is queued, a timer is
- * added or a syscall completes. It stays valid while any unit uses the scheduler.
+ * The lock must be held when accessing ready, timers or syscalls_pending, and
+ * when delivering results from the queue's ring.
+ * The queue's handle is the NotificationHandle of every asynchronous system
+ * call made by the scheduler's jobs. Posting on it wakes idle units when a job
+ * is queued or a timer is added, and the kernel wakes them when a system call
+ * completes. It stays valid while any unit uses the scheduler.
  */
 struct usched_scheduler {
     struct usched_job*     ready;
     Mutex_t                lock;
-    OSHandle_t             notification_handle;
+    OSAsyncQueue_t         queue;
     struct usched_wait*    timers;
     struct usched_syscall* syscalls_pending;
 };
@@ -155,12 +175,15 @@ struct usched_scheduler {
 /**
  * @brief Scheduler context for one execution unit's kernel thread. Waits
  * are kept on the scheduler, so they stay valid after this context is destroyed.
+ * wait_sequence is the queue Sequence read at the start of the last scheduling
+ * pass. An idle unit sleeps only while Sequence still has this value, so a
+ * post or result that arrives during the pass is never missed.
  */
 struct usched_execution_context {
     int                      magic;
     jmp_buf                  jmp_context;
     struct thread_storage*   tls;
-    OSHandle_t               notification_queue;
+    int                      wait_sequence;
     struct usched_scheduler* scheduler;
     atomic_bool              stop_requested;
     struct usched_job*       current;

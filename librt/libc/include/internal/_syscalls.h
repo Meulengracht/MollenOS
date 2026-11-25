@@ -142,6 +142,9 @@ _CODE_END
 #define Syscall_DmaRegionSessionOpen(mapping, identity, capacity, result) (oserr_t)syscall4(102, SCPARAM(mapping), SCPARAM(identity), SCPARAM(capacity), SCPARAM(result))
 #define Syscall_DmaRegionBeginUse(session, slot, generation, direction) (oserr_t)syscall4(103, SCPARAM(session), SCPARAM(slot), SCPARAM(generation), SCPARAM(direction))
 #define Syscall_DmaRegionEndUse(session, slot, generation) (oserr_t)syscall3(104, SCPARAM(session), SCPARAM(slot), SCPARAM(generation))
+#define Syscall_AsyncQueueCreate(buffer, handleOut) (oserr_t)syscall2(105, SCPARAM(buffer), SCPARAM(handleOut))
+#define Syscall_AsyncQueueWait(handle, sequence, deadline) (oserr_t)syscall3(106, SCPARAM(handle), SCPARAM(sequence), SCPARAM(deadline))
+#define Syscall_AsyncQueueCancel(handle, context) (oserr_t)syscall2(107, SCPARAM(handle), SCPARAM(context))
 // END GENERATED SYSCALL WRAPPERS
 
 #endif //!__INTERNAL_CRT_SYSCALLS__

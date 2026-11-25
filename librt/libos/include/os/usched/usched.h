@@ -65,6 +65,15 @@ CRTDECL(void, usched_timedwait(const struct timespec* until));
 CRTDECL(void, usched_wait_async(void));
 
 /**
+ * @brief Blocks the current job until its async syscall completes or the
+ * deadline passes. At the deadline the scheduler ends a wait the kernel keeps
+ * without a timer (a wait record), and the call then reports OS_ETIMEOUT.
+ *
+ * @param deadline Absolute deadline (TIME_UTC). NULL means no timeout.
+ */
+CRTDECL(void, usched_wait_async_until(const struct timespec* deadline));
+
+/**
  * @brief Retrieves the current scheduler's notification handle for syscall
  * completions. All execution units on the scheduler share this handle, so it
  * stays valid when a job moves to another unit or its previous unit stops.

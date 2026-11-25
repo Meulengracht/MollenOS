@@ -5,6 +5,7 @@ add_subdirectory(services)
 
 # setup primary library
 add_library(libos STATIC
+    async_queue.c
     buffer_access.c
     device.c
     error_codes.c

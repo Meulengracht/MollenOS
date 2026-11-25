@@ -52,6 +52,7 @@
 //#define __TRACE
 
 #define __need_minmax
+#include <async_queue.h>
 #include <debug.h>
 #include <ds/list.h>
 #include <ds/rbtree.h>
@@ -62,6 +63,7 @@
 #include <handles/set.h>
 #include <heap.h>
 #include <ioset.h>
+#include <limits.h>
 #include <memoryspace.h>
 #include <shm/view.h>
 #include <string.h>
@@ -450,6 +452,11 @@ DestroyHandleSet(
         leaf = rb_tree_minimum(&set->handles);
     }
     SpinlockReleaseIrq(&g_handleSetsLock);
+
+    // Blocked threads hold a reference, so only asynchronous wait records can
+    // still wait here. Complete them before the futex memory is freed. Their
+    // jobs call again and then find the set gone.
+    (void)FutexWake(&set->EventsPending, INT_MAX, 0);
     kfree(set);
 }
 
@@ -624,6 +631,25 @@ WaitForHandleSet(
                 break;
             }
 
+            // An asynchronous wait first tries a wait record, which needs no
+            // forked thread. It holds no reference on the set, because
+            // DestroyHandleSet wakes every waiter before freeing the set. Its
+            // result only reports that the set has events, or OS_ETIMEOUT when
+            // the scheduler ends it at the deadline (AsyncQueueCancel). It takes
+            // no events and leaves *numEventsOut alone, so userspace calls again
+            // to take them. A forked thread instead takes the events and
+            // returns them, and keeps the deadline itself.
+            if (asyncContext != NULL) {
+                status = FutexWaitAsync(asyncContext, &set->EventsPending, 0, 0);
+                if (status == OS_EINTERRUPTED) {
+                    // An event arrived before the record was queued.
+                    continue;
+                }
+                if (status != OS_ENOTSUPPORTED) {
+                    goto exit;
+                }
+            }
+
             // Otherwise we sleep for as long as EventsPending is 0.
             // MarkHandleCallback wakes us up when the first event is posted.
             status = FutexWait(
@@ -718,6 +744,7 @@ MarkHandle(
     struct __HandleSets*       element;
     struct __HandleInformation source;
     oserr_t                    status;
+    oserr_t                    queueStatus = OS_ENOENT;
     TRACE("MarkHandle(handle=%u, flags=0x%x)", handle, flags);
 
     // The handle that events are posted with does not have to be the same handle
@@ -727,11 +754,21 @@ MarkHandle(
     if (status != OS_EOK) {
         return status;
     }
+
+    // An asynchronous queue is also woken directly. Its scheduler sleeps in
+    // AsyncQueueWait, not in a handle set. This takes no handle set lock.
+    if (source.Type == HandleTypeAsyncQueue) {
+        queueStatus = AsyncQueueSignal(source.Resource);
+        if (queueStatus != OS_EOK) {
+            ERROR("MarkHandle: signal of queue %u failed: %u", source.Resource, queueStatus);
+        }
+    }
     
     SpinlockAcquireIrq(&g_handleSetsLock);
     element = hashtable_get(&g_handleSets, &(struct __HandleSets) { .id = source.Resource });
     if (!element) {
-        status = OS_ENOENT;
+        // A queue usually has no subscribers. The signal above reached it.
+        status = queueStatus == OS_EOK ? OS_EOK : OS_ENOENT;
     } else {
         list_enumerate(&element->sets, MarkHandleCallback, (void*)(uintptr_t)flags);
     }

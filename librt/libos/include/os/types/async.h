@@ -32,6 +32,39 @@ typedef struct OSAsyncContext {
     oserr_t ErrorCode;
 } OSAsyncContext_t;
 
+/**
+ * @brief One finished asynchronous wait, written by the kernel into an
+ * asynchronous completion ring. Cookie is the address of the OSAsyncContext_t
+ * that was passed when the wait started. Status is the result of the wait.
+ */
+typedef struct OSAsyncCompletion {
+    uint64_t Cookie;
+    oserr_t  Status;
+    uint32_t Reserved;
+} OSAsyncCompletion_t;
+
+/**
+ * @brief Layout of the shared memory (SHM_ASYNC) behind an asynchronous queue.
+ *
+ * The kernel writes completed waits into Entries and then advances WriteIndex.
+ * The scheduler reads entries from ReadIndex up to WriteIndex and then advances
+ * ReadIndex. Both indexes count entries since the ring was created and wrap at
+ * UINT32_MAX, so an entry lives at index % Capacity. Capacity is a power of
+ * two, which keeps that position continuous across the wrap. Sequence is advanced by
+ * the kernel for every completion and every post on the queue. A scheduler
+ * reads it before looking for work, and sleeps only while it is unchanged.
+ *
+ * The kernel keeps its own copy of WriteIndex and Capacity and never trusts the
+ * values in this memory. ReadIndex is the only field it reads back.
+ */
+typedef struct OSAsyncCompletionRing {
+    _Atomic(uint32_t)   WriteIndex;
+    _Atomic(uint32_t)   ReadIndex;
+    _Atomic(int)        Sequence;
+    uint32_t            Capacity;
+    OSAsyncCompletion_t Entries[];
+} OSAsyncCompletionRing_t;
+
 static inline void OSAsyncContextInitialize(OSAsyncContext_t* context) {
     context->NotificationHandle = usched_notification_handle();
     context->ErrorCode = OS_ESCSTARTED;

@@ -22,6 +22,8 @@
 #include <os/types/time.h>
 #include <os/futex.h>
 
+struct AsyncWait;
+
 KERNELAPI void KERNELABI
 FutexInitialize(void);
 
@@ -38,6 +40,76 @@ FutexWait(
         _In_ int               count,
         _In_ int               operation,
         _In_ OSTimestamp_t*    deadline);
+
+/**
+ * @brief Starts an asynchronous wait without a forked thread.
+ *
+ * asyncContext->NotificationHandle must be an asynchronous queue (see
+ * async_queue.h) with room for one more result. Then a wait record is linked
+ * into the futex queue and the call returns OS_EFORKED at once. When a
+ * FutexWake reaches the record, OS_EOK is written into the queue's completion
+ * ring for asyncContext. The record has no deadline and no wake operation. A
+ * caller whose wait has a deadline relies on the scheduler to end the record
+ * with AsyncQueueCancel when it passes.
+ *
+ * @param asyncContext Userspace completion data for the system call.
+ * @param futex The futex. Must stay mapped while the record is queued.
+ * @param expectedValue The record is only queued while *futex holds this value.
+ * @param flags FUTEX_FLAG_PRIVATE or 0.
+ * @return OS_EFORKED when the record is queued, OS_EINTERRUPTED if the value
+ *         differs, OS_ENOTSUPPORTED if no record can be used (the caller then
+ *         falls back to FutexWait), OS_ENOENT if a shared futex is not mapped,
+ *         or OS_EOOM.
+ */
+KERNELAPI oserr_t KERNELABI
+FutexWaitAsync(
+        _In_ OSAsyncContext_t* asyncContext,
+        _In_ _Atomic(int)*     futex,
+        _In_ int               expectedValue,
+        _In_ int               flags);
+
+/**
+ * @brief Removes an asynchronous wait record from its futex queue, if it is
+ * still queued, and frees it without a result. Used by the queue destructor.
+ *
+ * @param wait The record. It may already have been woken and freed.
+ */
+KERNELAPI void KERNELABI
+FutexCancelAsyncWait(
+        _In_ struct AsyncWait* wait);
+
+/**
+ * @brief Ends a queued asynchronous wait record early with the given result.
+ *
+ * Used by AsyncQueueCancel when a wait's deadline has passed. The record is
+ * only ended if it is still queued for cookie. Then the result goes through
+ * the queue's ring like a wake's result.
+ *
+ * @param wait The record. It may already have been woken and reused.
+ * @param cookie Userspace address of the OSAsyncContext_t of the wait.
+ * @param status The result to report, normally OS_ETIMEOUT.
+ * @return OS_EOK if the record was ended, or OS_ENOENT if it was not queued
+ *         for cookie anymore.
+ */
+KERNELAPI oserr_t KERNELABI
+FutexCompleteAsyncWait(
+        _In_ struct AsyncWait* wait,
+        _In_ uint64_t          cookie,
+        _In_ oserr_t           status);
+
+/**
+ * @brief Wakes up to count blocked threads, and leaves asynchronous wait
+ * records queued. The asynchronous queue uses this for its Sequence field,
+ * because completing a record from here could start another wake.
+ *
+ * @return OS_EOK if a thread was woken, OS_ENOENT if there was no waiter, or an
+ *         error from the scheduler.
+ */
+KERNELAPI oserr_t KERNELABI
+FutexWakeThreads(
+    _In_ _Atomic(int)* futex,
+    _In_ int           count,
+    _In_ int           flags);
 
 /* FutexWake
  * Wakes up a blocked thread on the given atomic variable. */

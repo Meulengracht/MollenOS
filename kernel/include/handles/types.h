@@ -37,7 +37,8 @@ typedef enum HandleType {
     HandleTypeProvider,
     HandleTypeProviderReference,
     HandleTypeDMAManager,
-    HandleTypeDMABinding
+    HandleTypeDMABinding,
+    HandleTypeAsyncQueue
 } HandleType_t;
 
 typedef void (*HandleDestructorFn)(void*);
