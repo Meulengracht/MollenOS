@@ -25,39 +25,39 @@
 #include "dependency.h"
 
 /**
- * @brief Connects a firmware controller node to its runtime callbacks.
- * References counts completed requests that still need release. The callbacks
- * must stay registered until this count reaches zero.
+ * @brief One registered owner: the firmware node it handles and its operations.
+ * Users counts the tokens that Acquire returned and Release has not consumed
+ * yet. The owner must stay registered until this count reaches zero.
  */
-struct PlatformDependencyRegistration {
-    struct PlatformDependencyRegistration*     Next;
+struct PlatformDependencyOwner {
+    struct PlatformDependencyOwner*            Next;
     uint32_t                                   Node;
-    uint32_t                                   References;
+    uint32_t                                   Users;
     const struct PlatformDependencyOperations* Operations;
     void*                                      Context;
 };
 
 /**
- * @brief Find the registration that handles one dependency entry.
+ * @brief Find the owner that handles one dependency entry.
  * The caller must hold Bus->Lock.
  *
- * @param bus Bus whose registrations are searched.
+ * @param bus Bus whose owners are searched.
  * @param dependency Plan entry with node and selector.
- * @return The registration, or NULL when the node has no owner or its owner's
- *         Accepts callback rejects the selector.
+ * @return The owner, or NULL when the node has none or the owner's Accepts
+ *         callback rejects the selector.
  */
-struct PlatformDependencyRegistration*
+struct PlatformDependencyOwner*
 PlatformDependencyFindOwner(
     _In_ struct PlatformBus*                 bus,
     _In_ const struct FdtPlatformDependency* dependency);
 
 /**
- * @brief Count completed requests that still hold one node's callbacks.
+ * @brief Count the tokens of one node's owner that are not released yet.
  * The caller must hold Bus->Lock.
  *
- * @param bus Bus whose registrations are searched.
+ * @param bus Bus whose owners are searched.
  * @param hostNode Registered node offset.
- * @return The number of tokens not yet released, or zero without a registration.
+ * @return The number of tokens not yet released, or zero when the node has no owner.
  */
 uint32_t
 PlatformDependencyUsers(

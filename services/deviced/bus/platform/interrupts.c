@@ -72,7 +72,7 @@ PlatformInterruptQuery(
         return OS_EINVALPARAMS;
     }
 
-    if (!PlatformIsActivationReady(entry)) {
+    if (!PlatformIsPrepared(entry)) {
         WARNING("PlatformInterruptQuery: device %u is not ready for source %u",
                 entry->DeviceId, query->Index);
         return OS_EBUSY;
@@ -140,13 +140,13 @@ __PlatformInterruptReserve(
         return OS_EINVALPARAMS;
     }
 
-    if (!PlatformIsActivationReady(entry)) {
+    if (!PlatformIsPrepared(entry)) {
         WARNING("__PlatformInterruptReserve: device %u is not ready for source %u",
                 entry->DeviceId, request->Index);
         return OS_EBUSY;
     }
 
-    status = PlatformActivationControl(entry, principal, DevicePrepare);
+    status = PlatformDeviceSetStage(entry, principal, DevicePrepare);
     if (status != OS_EOK) {
         ERROR("__PlatformInterruptReserve: device %u source %u preparation for principal %u failed (%u)",
               entry->DeviceId, request->Index, principal, status);

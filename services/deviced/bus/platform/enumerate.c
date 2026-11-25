@@ -24,6 +24,7 @@
 
 #include "private.h"
 #include "enumerate.h"
+#include "plan.h"
 #include "managed-nodes.h"
 
 struct __PlatformWalk {
@@ -144,6 +145,20 @@ __CollectDevice(
     entry->ParentNode = depth == 1 ? UINT32_MAX : nodes[depth - 1].NodeOffset;
     entry->IsBus = node->IsSimpleBus;
     entry->Bus = walk->Bus;
+
+    // A bus node is never prepared, so only devices get a dependency plan.
+    // A plan that does not decode is kept as such, and stops nothing here.
+    if (!entry->IsBus) {
+        status = PlatformPlanCollect(entry);
+        if (status != OS_EOK) {
+            ERROR("__CollectDevice: failed to store the plan of node %u (%s) (%u)",
+                  node->NodeOffset, node->Name, status);
+            free(entry->Firmware.Base.Identification.Description);
+            free(entry);
+            walk->Status = status;
+            return;
+        }
+    }
     walk->Parents[depth] = entry;
 
     // The tree walk visits parents before children, so append in walk order.

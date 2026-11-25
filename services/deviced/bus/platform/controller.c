@@ -55,11 +55,11 @@ __ControllerEnd(
     _In_ struct PlatformController* controller,
     _In_ const char*                reason)
 {
-    if (controller->Ended) {
+    if (controller->State == PlatformControllerEnded) {
         return;
     }
 
-    controller->Ended = 1;
+    controller->State = PlatformControllerEnded;
     WARNING("Platform: %s no longer works as a controller: %s",
             controller->Entry->Firmware.Base.Identification.Description, reason);
 }
@@ -99,22 +99,6 @@ __ControllerFree(
     PlatformControllerClocksUnregister(controller);
     entry->Controller = NULL;
     free(controller);
-}
-
-static int
-__GpioNodeTaken(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            gpioNode)
-{
-    struct PlatformEntry* entry;
-
-    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (entry->Controller != NULL && (entry->Controller->Kinds & DEVICE_CONTROLLER_GPIO) &&
-            entry->Controller->GpioNode == gpioNode) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /**
@@ -184,7 +168,7 @@ __ControllerEnable(
 
     // The controller's device must stay prepared while other devices use it.
     // Preparation also proves the caller is the process that drives it.
-    if (!PlatformIsActivationReady(entry)) {
+    if (!PlatformIsPrepared(entry)) {
         WARNING("__ControllerEnable: node %u is not prepared (%u)", entry->Firmware.FirmwareNode, OS_EBUSY);
         return OS_EBUSY;
     }
@@ -196,7 +180,7 @@ __ControllerEnable(
     }
 
     // An ended record is replaced, but only once nothing uses it.
-    if (controller != NULL && controller->Ended) {
+    if (controller != NULL && controller->State == PlatformControllerEnded) {
         if (__ControllerUsers(controller) != 0) {
             WARNING("__ControllerEnable: node %u still has users of its ended controller (%u)",
                     entry->Firmware.FirmwareNode, OS_EBUSY);
@@ -244,7 +228,7 @@ __ControllerEnable(
         return status;
     }
 
-    if ((kinds & DEVICE_CONTROLLER_GPIO) && __GpioNodeTaken(entry->Bus, nodes.GpioNode)) {
+    if ((kinds & DEVICE_CONTROLLER_GPIO) && PlatformGpioFindController(entry->Bus, nodes.GpioNode) != NULL) {
         ERROR("__ControllerEnable: GPIO controller node %u is already enabled by another device (%u)",
               nodes.GpioNode, OS_EEXISTS);
         return OS_EEXISTS;
@@ -393,7 +377,7 @@ PlatformControllerCollectLocked(
     struct PlatformEntry* entry;
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (entry->Controller != NULL && entry->Controller->Ended &&
+        if (entry->Controller != NULL && entry->Controller->State == PlatformControllerEnded &&
             __ControllerUsers(entry->Controller) == 0) {
             __ControllerFree(entry->Controller);
         }

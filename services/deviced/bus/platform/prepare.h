@@ -29,13 +29,14 @@
  *
  * @param entry Native device. The caller must hold Bus->Lock.
  * @param principal Verified nonzero process identity.
- * @param stage Stop requires a halted engine and released IRQ/DMA leases.
- * @return OS_EOK, OS_EBUSY while IRQ or DMA leases are active, or a dependency
- *         callback or validation error. Failed dependency release keeps its tokens
- *         for retry.
+ * @param stage Stop requires a halted engine, and interrupts and DMA that are
+ *              no longer in use.
+ * @return OS_EOK, OS_EBUSY while interrupts or DMA are still in use, or the
+ *         error of an owner or of validation. A dependency whose release fails
+ *         keeps its token for retry.
  */
 __EXTERN oserr_t
-PlatformActivationControl(
+PlatformDeviceSetStage(
     _InOut_ struct PlatformEntry* entry,
     _In_    uuid_t                principal,
     _In_    enum DeviceStage      stage);
@@ -47,7 +48,7 @@ PlatformActivationControl(
  * @return Nonzero when preparation completed successfully.
  */
 __EXTERN int
-PlatformIsActivationReady(
+PlatformIsPrepared(
     _In_ const struct PlatformEntry* entry);
 
 /**
@@ -61,6 +62,22 @@ __EXTERN int
 PlatformIsPreparedBy(
     _In_ const struct PlatformEntry* entry,
     _In_ uuid_t                      principal);
+
+/**
+ * @brief Check that a device is prepared by one process, for a request that
+ * needs it. Logs one line that names the request when it is not.
+ *
+ * @param entry Device to check. The caller must hold Bus->Lock.
+ * @param principal Process that must have prepared the device.
+ * @param request Short name of the request, for the log line.
+ * @return OS_EOK, OS_EBUSY before preparation, or OS_EPERMISSIONS when another
+ *         process prepared the device.
+ */
+__EXTERN oserr_t
+PlatformRequirePreparedBy(
+    _In_ const struct PlatformEntry* entry,
+    _In_ uuid_t                      principal,
+    _In_ const char*                 request);
 
 /**
  * @brief Check whether device setup or interrupt allocations prevent removal.
@@ -81,7 +98,7 @@ PlatformIsRuntimeBusy(
  * @param entry Device that is going away.
  */
 void
-PlatformActivationEndLocked(
+PlatformPreparationEndLocked(
     _InOut_ struct PlatformEntry* entry);
 
 /**

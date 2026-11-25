@@ -33,7 +33,6 @@
 #include <ddk/utils.h>
 #include <devices.h>
 #include <discover.h>
-#include <firmware/decode-log.h>
 #include <os/usched/job.h>
 #include <stdio.h>
 #include <string.h>
@@ -59,13 +58,12 @@ __KindName(
 
 static void
 __WaitingLog(
-    _In_ struct PlatformEntry*                 entry,
-    _In_ const struct FdtPlatformDependencies* dependencies,
-    _In_ uint32_t                              first,
-    _In_ uint32_t                              missing,
-    _In_ int                                   log)
+    _In_ struct PlatformEntry*   entry,
+    _In_ uint32_t                first,
+    _In_ uint32_t                missing,
+    _In_ enum PlatformWaitingLog log)
 {
-    const struct FdtPlatformDependency* dependency = &dependencies->Entries[first];
+    const struct FdtPlatformDependency* dependency = &entry->Plan[first];
     const struct FdtResources*          node = FdtTreeNode(entry->Bus->Tree, dependency->NodeOffset);
     const struct FdtResources*          state;
     char                                what[96];
@@ -86,41 +84,35 @@ __WaitingLog(
     // Most waiting devices have no driver at all, so their detail is only
     // traced. A device that a known driver matches is worth an operator's
     // attention, see PlatformWaitingReport.
-    if (log == PLATFORM_WAITING_LOG_NOTICE) {
+    if (log == PlatformWaitingLogNotice) {
         NOTICE("Platform: %s waits for %s before its driver can start (%u of %u dependencies have no owner)",
-               entry->Firmware.Base.Identification.Description, what, missing, dependencies->Count);
+               entry->Firmware.Base.Identification.Description, what, missing, entry->PlanCount);
     } else {
         TRACE("Platform: %s waits for %s before its driver can start (%u of %u dependencies have no owner)",
-              entry->Firmware.Base.Identification.Description, what, missing, dependencies->Count);
+              entry->Firmware.Base.Identification.Description, what, missing, entry->PlanCount);
     }
 }
 
 int
 PlatformWaitingCheckLocked(
-    _In_ struct PlatformEntry* entry,
-    _In_ int                   log)
+    _In_ struct PlatformEntry*   entry,
+    _In_ enum PlatformWaitingLog log)
 {
-    struct FdtPlatformDependencies dependencies;
-    uint32_t                       missing = 0;
-    uint32_t                       first = 0;
-    oserr_t                        status;
+    uint32_t missing = 0;
+    uint32_t first = 0;
 
-    // A plan that does not decode keeps the earlier behaviour: the device is
-    // given to its driver, and DevicePrepare reports the decoding error. This
-    // check only decides, so it decodes quietly. The errors appear once, when
-    // the driver prepares the device.
-    FdtDecodeQuietBegin();
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &dependencies);
-    FdtDecodeQuietEnd();
-    if (status != OS_EOK) {
+    // A device whose plan did not decode does not wait. It is given to its
+    // driver, and DevicePrepare reports the decoding error. This check only
+    // decides, so it logs nothing about the plan.
+    if (entry->PlanStatus != OS_EOK) {
         return 0;
     }
 
-    for (uint32_t i = 0; i < dependencies.Count; i++) {
-        if (dependencies.Entries[i].Fixed) {
+    for (uint32_t i = 0; i < entry->PlanCount; i++) {
+        if (entry->Plan[i].Fixed) {
             continue;
         }
-        if (PlatformDependencyFindOwner(entry->Bus, &dependencies.Entries[i]) != NULL) {
+        if (PlatformDependencyFindOwner(entry->Bus, &entry->Plan[i]) != NULL) {
             continue;
         }
         if (missing == 0) {
@@ -129,8 +121,8 @@ PlatformWaitingCheckLocked(
         missing++;
     }
 
-    if (missing != 0 && log != PLATFORM_WAITING_LOG_NONE) {
-        __WaitingLog(entry, &dependencies, first, missing, log);
+    if (missing != 0 && log != PlatformWaitingLogNone) {
+        __WaitingLog(entry, first, missing, log);
     }
     return missing != 0;
 }
@@ -161,7 +153,7 @@ PlatformWaitingReleaseLocked(
     uuid_t                job;
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (!entry->Waiting || PlatformWaitingCheckLocked(entry, PLATFORM_WAITING_LOG_NONE)) {
+        if (!entry->Waiting || PlatformWaitingCheckLocked(entry, PlatformWaitingLogNone)) {
             continue;
         }
 
@@ -221,7 +213,7 @@ PlatformWaitingReport(
         matched++;
         usched_mtx_lock(&bus->Lock);
         if (entry->Waiting) {
-            PlatformWaitingCheckLocked(entry, PLATFORM_WAITING_LOG_NOTICE);
+            PlatformWaitingCheckLocked(entry, PlatformWaitingLogNotice);
         }
         usched_mtx_unlock(&bus->Lock);
     }

@@ -31,33 +31,10 @@
 #include <time.h>
 
 #include "controller-calls.h"
+#include "timespec.h"
 
 #include <ctt_clock_service_client.h>
 #include <ctt_gpio_service_client.h>
-
-static int
-__TimespecBefore(
-    _In_ const struct timespec* first,
-    _In_ const struct timespec* second)
-{
-    if (first->tv_sec != second->tv_sec) {
-        return first->tv_sec < second->tv_sec;
-    }
-    return first->tv_nsec < second->tv_nsec;
-}
-
-static void
-__TimespecAddMs(
-    _InOut_ struct timespec* time,
-    _In_    unsigned int     milliseconds)
-{
-    time->tv_sec += milliseconds / 1000;
-    time->tv_nsec += (long)(milliseconds % 1000) * 1000000L;
-    if (time->tv_nsec >= 1000000000L) {
-        time->tv_sec++;
-        time->tv_nsec -= 1000000000L;
-    }
-}
 
 static void
 __ControllerAbandon(
@@ -87,7 +64,7 @@ __ControllerWait(
         __ControllerAbandon(context, request);
         return OS_EUNKNOWN;
     }
-    __TimespecAddMs(&deadline, PLATFORM_CONTROLLER_CALL_DEADLINE_MS);
+    PlatformTimeAddUs(&deadline, PLATFORM_CONTROLLER_CALL_DEADLINE_MS * PLATFORM_USEC_PER_MSEC);
 
     // The service loop receives the answer on another job. This job only
     // checks the request state, so it never takes the answer from that loop.
@@ -111,7 +88,7 @@ __ControllerWait(
             return OS_EUNKNOWN;
         }
 
-        if (!__TimespecBefore(&now, &deadline)) {
+        if (!PlatformTimeBefore(&now, &deadline)) {
             // Forget the request so a late answer is dropped instead of being
             // matched against stack memory that no longer belongs to it.
             WARNING("__ControllerWait: %s got no answer within %u ms",
@@ -121,8 +98,8 @@ __ControllerWait(
         }
 
         wake = now;
-        __TimespecAddMs(&wake, PLATFORM_CONTROLLER_CALL_POLL_MS);
-        if (__TimespecBefore(&deadline, &wake)) {
+        PlatformTimeAddUs(&wake, PLATFORM_CONTROLLER_CALL_POLL_MS * PLATFORM_USEC_PER_MSEC);
+        if (PlatformTimeBefore(&deadline, &wake)) {
             wake = deadline;
         }
 
@@ -132,6 +109,40 @@ __ControllerWait(
             return OS_EUNKNOWN;
         }
     }
+}
+
+// Both halves of a request share these two steps. The request name and the
+// line or clock number only serve the log line.
+//
+// A request that could not be sent never gets an answer. It is reported as
+// OS_ECONNABORTED, which deviced reads as a driver that is gone.
+static oserr_t
+__ControllerAwait(
+    _In_ int                                    sent,
+    _In_ struct gracht_message_context*         context,
+    _In_ const struct PlatformControllerTarget* target,
+    _In_ const char*                            request,
+    _In_ uint32_t                               number)
+{
+    if (sent != 0) {
+        WARNING("__ControllerAwait: %s %u for device %u could not be sent (%i)",
+                request, number, target->DeviceId, sent);
+        return OS_ECONNABORTED;
+    }
+    return __ControllerWait(context, request);
+}
+
+// An answer that arrived but does not decode is a protocol error of the
+// driver. The driver itself is still there, so the controller stays enabled.
+static oserr_t
+__ControllerUndecoded(
+    _In_ const struct PlatformControllerTarget* target,
+    _In_ const char*                            request,
+    _In_ uint32_t                               number)
+{
+    ERROR("__ControllerUndecoded: answer to %s %u for device %u could not be decoded (%u)",
+          request, number, target->DeviceId, OS_EPROTOCOL);
+    return OS_EPROTOCOL;
 }
 
 oserr_t
@@ -145,6 +156,7 @@ PlatformControllerGpioSetDirection(
     oserr_t                  result;
     oserr_t                  status;
     int                      sent;
+    int                      decoded;
 
     sent = ctt_gpio_set_direction(
         GetGrachtClient(),
@@ -154,21 +166,14 @@ PlatformControllerGpioSetDirection(
         (enum ctt_gpio_direction)direction,
         value
     );
-    if (sent != 0) {
-        WARNING("PlatformControllerGpioSetDirection: device %u line %u could not be sent (%i)",
-                target->DeviceId, line, sent);
-        return OS_ECONNABORTED;
-    }
-
-    status = __ControllerWait(&msg.base, "gpio set_direction");
+    status = __ControllerAwait(sent, &msg.base, target, "gpio set_direction", line);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (ctt_gpio_set_direction_result(GetGrachtClient(), &msg.base, &result) != 0) {
-        ERROR("PlatformControllerGpioSetDirection: device %u line %u answer could not be decoded",
-              target->DeviceId, line);
-        return OS_EPROTOCOL;
+    decoded = ctt_gpio_set_direction_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "gpio set_direction", line);
     }
     return result;
 }
@@ -183,23 +188,17 @@ PlatformControllerGpioSetValue(
     oserr_t                  result;
     oserr_t                  status;
     int                      sent;
+    int                      decoded;
 
     sent = ctt_gpio_set_value(GetGrachtClient(), &msg.base, target->DeviceId, line, value);
-    if (sent != 0) {
-        WARNING("PlatformControllerGpioSetValue: device %u line %u could not be sent (%i)",
-                target->DeviceId, line, sent);
-        return OS_ECONNABORTED;
-    }
-
-    status = __ControllerWait(&msg.base, "gpio set_value");
+    status = __ControllerAwait(sent, &msg.base, target, "gpio set_value", line);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (ctt_gpio_set_value_result(GetGrachtClient(), &msg.base, &result) != 0) {
-        ERROR("PlatformControllerGpioSetValue: device %u line %u answer could not be decoded",
-              target->DeviceId, line);
-        return OS_EPROTOCOL;
+    decoded = ctt_gpio_set_value_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "gpio set_value", line);
     }
     return result;
 }
@@ -215,23 +214,17 @@ PlatformControllerGpioGetValue(
     oserr_t                  result;
     oserr_t                  status;
     int                      sent;
+    int                      decoded;
 
     sent = ctt_gpio_get_value(GetGrachtClient(), &msg.base, target->DeviceId, line);
-    if (sent != 0) {
-        WARNING("PlatformControllerGpioGetValue: device %u line %u could not be sent (%i)",
-                target->DeviceId, line, sent);
-        return OS_ECONNABORTED;
-    }
-
-    status = __ControllerWait(&msg.base, "gpio get_value");
+    status = __ControllerAwait(sent, &msg.base, target, "gpio get_value", line);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (ctt_gpio_get_value_result(GetGrachtClient(), &msg.base, &result, &level) != 0) {
-        ERROR("PlatformControllerGpioGetValue: device %u line %u answer could not be decoded",
-              target->DeviceId, line);
-        return OS_EPROTOCOL;
+    decoded = ctt_gpio_get_value_result(GetGrachtClient(), &msg.base, &result, &level);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "gpio get_value", line);
     }
 
     if (result == OS_EOK) {
@@ -251,23 +244,17 @@ PlatformControllerClockGetEnabled(
     oserr_t                  result;
     oserr_t                  status;
     int                      sent;
+    int                      decoded;
 
     sent = ctt_clock_get_enabled(GetGrachtClient(), &msg.base, target->DeviceId, clock);
-    if (sent != 0) {
-        WARNING("PlatformControllerClockGetEnabled: device %u clock %u could not be sent (%i)",
-                target->DeviceId, clock, sent);
-        return OS_ECONNABORTED;
-    }
-
-    status = __ControllerWait(&msg.base, "clock get_enabled");
+    status = __ControllerAwait(sent, &msg.base, target, "clock get_enabled", clock);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (ctt_clock_get_enabled_result(GetGrachtClient(), &msg.base, &result, &running) != 0) {
-        ERROR("PlatformControllerClockGetEnabled: device %u clock %u answer could not be decoded",
-              target->DeviceId, clock);
-        return OS_EPROTOCOL;
+    decoded = ctt_clock_get_enabled_result(GetGrachtClient(), &msg.base, &result, &running);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "clock get_enabled", clock);
     }
 
     if (result == OS_EOK) {
@@ -286,23 +273,17 @@ PlatformControllerClockSetEnabled(
     oserr_t                  result;
     oserr_t                  status;
     int                      sent;
+    int                      decoded;
 
     sent = ctt_clock_set_enabled(GetGrachtClient(), &msg.base, target->DeviceId, clock, enabled ? 1 : 0);
-    if (sent != 0) {
-        WARNING("PlatformControllerClockSetEnabled: device %u clock %u could not be sent (%i)",
-                target->DeviceId, clock, sent);
-        return OS_ECONNABORTED;
-    }
-
-    status = __ControllerWait(&msg.base, "clock set_enabled");
+    status = __ControllerAwait(sent, &msg.base, target, "clock set_enabled", clock);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (ctt_clock_set_enabled_result(GetGrachtClient(), &msg.base, &result) != 0) {
-        ERROR("PlatformControllerClockSetEnabled: device %u clock %u answer could not be decoded",
-              target->DeviceId, clock);
-        return OS_EPROTOCOL;
+    decoded = ctt_clock_set_enabled_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "clock set_enabled", clock);
     }
     return result;
 }
@@ -318,23 +299,17 @@ PlatformControllerClockGetRate(
     oserr_t                  result;
     oserr_t                  status;
     int                      sent;
+    int                      decoded;
 
     sent = ctt_clock_get_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock);
-    if (sent != 0) {
-        WARNING("PlatformControllerClockGetRate: device %u clock %u could not be sent (%i)",
-                target->DeviceId, clock, sent);
-        return OS_ECONNABORTED;
-    }
-
-    status = __ControllerWait(&msg.base, "clock get_rate");
+    status = __ControllerAwait(sent, &msg.base, target, "clock get_rate", clock);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (ctt_clock_get_rate_result(GetGrachtClient(), &msg.base, &result, &hertz) != 0) {
-        ERROR("PlatformControllerClockGetRate: device %u clock %u answer could not be decoded",
-              target->DeviceId, clock);
-        return OS_EPROTOCOL;
+    decoded = ctt_clock_get_rate_result(GetGrachtClient(), &msg.base, &result, &hertz);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "clock get_rate", clock);
     }
 
     if (result == OS_EOK) {

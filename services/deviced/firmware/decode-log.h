@@ -16,10 +16,11 @@
  *
  * Quiet decoding of firmware descriptions.
  *
- * Some callers decode a description only to make a decision, for example
- * whether a device must wait for a dependency owner. A description that does
- * not decode is reported later, when a driver actually uses it, so such a
- * check must not log anything. The caller wraps its decoding in
+ * Some callers decode a description before anyone is known to need it. The
+ * platform bus does so for the dependency plan of every device, when it
+ * collects its devices (bus/platform/plan.c). A description that does not
+ * decode is reported later, when a driver uses it, so such a decode must
+ * not log anything. The caller wraps its decoding in
  * FdtDecodeQuietBegin and FdtDecodeQuietEnd, and the decoders log through
  * FDT_DECODE_ERROR and FDT_DECODE_WARNING.
  *

@@ -23,11 +23,15 @@
 
 #include "private.h"
 
-// Log levels of PlatformWaitingCheckLocked. TRACE lines are compiled out
-// unless waiting.c defines __TRACE.
-#define PLATFORM_WAITING_LOG_NONE   0
-#define PLATFORM_WAITING_LOG_TRACE  1
-#define PLATFORM_WAITING_LOG_NOTICE 2
+/**
+ * @brief How PlatformWaitingCheckLocked logs the first missing dependency.
+ * TRACE lines are compiled out unless waiting.c defines __TRACE.
+ */
+enum PlatformWaitingLog {
+    PlatformWaitingLogNone,
+    PlatformWaitingLogTrace,
+    PlatformWaitingLogNotice
+};
 
 /**
  * @brief Decide whether a device must wait before it is given to a driver.
@@ -36,18 +40,18 @@
  * not decode does not wait. Its DevicePrepare reports the decoding error, as
  * before. The caller must hold Bus->Lock.
  *
- * The plan is decoded quietly, so a plan that does not decode logs nothing
- * here.
+ * The check reads the plan stored on the device (plan.c), so a plan that did
+ * not decode logs nothing here.
  *
  * @param entry Published or about to be published device.
- * @param log PLATFORM_WAITING_LOG_NONE, or the level of one line that names
+ * @param log PlatformWaitingLogNone, or the level of one line that names
  *            the first missing dependency.
  * @return Nonzero when the device must wait.
  */
 int
 PlatformWaitingCheckLocked(
-    _In_ struct PlatformEntry* entry,
-    _In_ int                   log);
+    _In_ struct PlatformEntry*   entry,
+    _In_ enum PlatformWaitingLog log);
 
 /**
  * @brief Hand waiting devices to their drivers once nothing is missing.

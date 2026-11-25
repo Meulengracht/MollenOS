@@ -78,7 +78,7 @@ __ClockAccepts(
 {
     struct PlatformControllerClockNode* node = context;
 
-    if (node->Controller->Ended || dependency->ArgumentCount != 1) {
+    if (node->Controller->State == PlatformControllerEnded || dependency->ArgumentCount != 1) {
         return 0;
     }
 
@@ -102,7 +102,7 @@ __ClockAcquire(
     int                                  enabled;
     oserr_t                              status;
 
-    if (controller->Ended) {
+    if (controller->State == PlatformControllerEnded) {
         return OS_ENOTCONNECTED;
     }
 
@@ -164,7 +164,7 @@ __ClockRelease(
 
     // Leave the clock as the first user found it. A clock that was running
     // before deviced touched it keeps running.
-    if (state->Users == 1 && state->SwitchedOn && !controller->Ended) {
+    if (state->Users == 1 && state->SwitchedOn && controller->State == PlatformControllerWorking) {
         status = PlatformControllerCheckResult(
             controller,
             PlatformControllerClockSetEnabled(&controller->Target, state->Clock, 0)
@@ -172,7 +172,7 @@ __ClockRelease(
 
         // A gone driver cannot stop the clock any more. Finish the release so
         // the consumer can stop. Other errors keep the token for a retry.
-        if (status != OS_EOK && !controller->Ended) {
+        if (status != OS_EOK && controller->State == PlatformControllerWorking) {
             ERROR("__ClockRelease: clock %u could not be stopped (%u)", state->Clock, status);
             return status;
         }
@@ -194,7 +194,7 @@ __ClockRate(
     struct PlatformControllerClockNode*  node = context;
     struct PlatformControllerClockState* state = token;
 
-    if (node->Controller->Ended) {
+    if (node->Controller->State == PlatformControllerEnded) {
         return OS_ENOTCONNECTED;
     }
     return __ClockChecked(

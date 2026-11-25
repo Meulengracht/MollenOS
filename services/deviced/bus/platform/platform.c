@@ -31,6 +31,7 @@
 #include "enumerate.h"
 #include "ethernet.h"
 #include "interrupts.h"
+#include "plan.h"
 #include "prepare.h"
 #include "regulator.h"
 #include "supply.h"
@@ -72,7 +73,7 @@ __PlatformRelease(
     // release what a driver that never called DeviceStop left prepared.
     usched_mtx_lock(&entry->Bus->Lock);
     PlatformControllerEndLocked(entry);
-    PlatformActivationEndLocked(entry);
+    PlatformPreparationEndLocked(entry);
     usched_mtx_unlock(&entry->Bus->Lock);
 
     // Saved IDs and I/O handles stay with the bus until PlatformBusDestroy succeeds.
@@ -206,11 +207,11 @@ __PlatformControl(
         status = PlatformEthernetReset(entry, principal, buffer, length);
     } else if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
         if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-            ERROR("__PlatformControl: node %u has invalid activation buffer %p length %zu (%u)",
+            ERROR("__PlatformControl: node %u has invalid stage buffer %p length %zu (%u)",
                   entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
             status = OS_EINVALPARAMS;
         } else {
-            status = PlatformActivationControl(
+            status = PlatformDeviceSetStage(
                 entry,
                 principal,
                 *(enum DeviceStage*)buffer
@@ -389,7 +390,7 @@ __PublishEntry(
         // to a driver yet. Decide and mark it under the lock, so an owner that
         // registers from now on sees the mark and releases it.
         usched_mtx_lock(&bus->Lock);
-        entry->Waiting = PlatformWaitingCheckLocked(entry, PLATFORM_WAITING_LOG_TRACE);
+        entry->Waiting = PlatformWaitingCheckLocked(entry, PlatformWaitingLogTrace);
         waiting = entry->Waiting;
         usched_mtx_unlock(&bus->Lock);
     }
@@ -545,7 +546,7 @@ PlatformBusDestroy(
         return status;
     }
 
-    if (bus->Dependencies != NULL) {
+    if (bus->Owners != NULL) {
         TRACE("PlatformBusDestroy: bus %u still has registered dependencies", bus->DeviceId);
         usched_mtx_unlock(&bus->Lock);
         return OS_EBUSY;
@@ -578,6 +579,7 @@ PlatformBusDestroy(
 
     for (entry = bus->Entries; entry != NULL; entry = next) {
         next = entry->Next;
+        PlatformPlanFree(entry);
         free(entry->Firmware.Base.Identification.Description);
         free(entry);
     }

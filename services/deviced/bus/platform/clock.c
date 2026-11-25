@@ -30,6 +30,7 @@
 
 #include "private.h"
 #include "clock.h"
+#include "plan.h"
 #include "prepare.h"
 
 static oserr_t
@@ -39,11 +40,10 @@ __ClockEntryFind(
     _Out_ uint32_t*                     index,
     _Out_ struct FdtPlatformDependency* dependency)
 {
-    struct FdtPlatformDependencies dependencies;
-    uint32_t                       seen = 0;
-    oserr_t                        status;
+    uint32_t seen = 0;
+    oserr_t  status;
 
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &dependencies);
+    status = PlatformPlanRequire(entry);
     if (status != OS_EOK) {
         ERROR("__ClockEntryFind: node %u could not build its dependency plan (%u)",
               entry->Firmware.FirmwareNode, status);
@@ -52,15 +52,15 @@ __ClockEntryFind(
 
     // The plan lists the device's "clocks" entries in property order, after
     // the entries of its parent buses.
-    for (uint32_t i = 0; i < dependencies.Count; i++) {
-        if (dependencies.Entries[i].Kind != FdtPlatformClock ||
-            dependencies.Entries[i].Consumer != entry->Firmware.FirmwareNode) {
+    for (uint32_t i = 0; i < entry->PlanCount; i++) {
+        if (entry->Plan[i].Kind != FdtPlatformClock ||
+            entry->Plan[i].Consumer != entry->Firmware.FirmwareNode) {
             continue;
         }
 
         if (seen++ == position) {
             *index = i;
-            *dependency = dependencies.Entries[i];
+            *dependency = entry->Plan[i];
             return OS_EOK;
         }
     }
@@ -89,15 +89,9 @@ PlatformClockRate(
         return OS_EINVALPARAMS;
     }
 
-    if (!PlatformIsPreparedBy(entry, principal)) {
-        if (PlatformIsActivationReady(entry)) {
-            ERROR("PlatformClockRate: node %u was prepared by another process (%u)",
-                  entry->Firmware.FirmwareNode, OS_EPERMISSIONS);
-            return OS_EPERMISSIONS;
-        }
-        WARNING("PlatformClockRate: node %u clock %u is read before preparation (%u)",
-                entry->Firmware.FirmwareNode, request->Index, OS_EBUSY);
-        return OS_EBUSY;
+    status = PlatformRequirePreparedBy(entry, principal, "clock rate request");
+    if (status != OS_EOK) {
+        return status;
     }
 
     status = __ClockEntryFind(entry, request->Index, &index, &clock);

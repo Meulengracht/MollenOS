@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "private.h"
+#include "plan.h"
 #include "prepare.h"
 #include "supply.h"
 
@@ -83,18 +84,17 @@ __SupplyEntryFind(
     _In_  size_t                length,
     _Out_ uint32_t*             index)
 {
-    struct FdtPlatformDependencies dependencies;
-    oserr_t                        status;
+    oserr_t status;
 
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &dependencies);
+    status = PlatformPlanRequire(entry);
     if (status != OS_EOK) {
         ERROR("__SupplyEntryFind: node %u could not build its dependency plan (%u)",
               entry->Firmware.FirmwareNode, status);
         return status;
     }
 
-    for (uint32_t i = 0; i < dependencies.Count; i++) {
-        if (__SupplyEntryMatches(&dependencies.Entries[i], entry->Firmware.FirmwareNode, name, length)) {
+    for (uint32_t i = 0; i < entry->PlanCount; i++) {
+        if (__SupplyEntryMatches(&entry->Plan[i], entry->Firmware.FirmwareNode, name, length)) {
             *index = i;
             return OS_EOK;
         }
@@ -110,7 +110,7 @@ __SupplyRecordManaged(
 {
     // The choice must be known before DevicePrepare decides what to switch.
     // A partial preparation also counts, since it already holds supplies.
-    if (entry->Activation != NULL) {
+    if (entry->Preparation != NULL) {
         WARNING("__SupplyRecordManaged: node %u is already prepared (%u)", entry->Firmware.FirmwareNode, OS_EBUSY);
         return OS_EBUSY;
     }
@@ -173,15 +173,11 @@ PlatformSupplyControl(
     }
 
     // Everything except the opt-out needs a device prepared by this driver.
-    if (request->Operation != DeviceSupplyOperationManage && !PlatformIsPreparedBy(entry, principal)) {
-        if (PlatformIsActivationReady(entry)) {
-            ERROR("PlatformSupplyControl: node %u was prepared by another process (%u)",
-                  entry->Firmware.FirmwareNode, OS_EPERMISSIONS);
-            return OS_EPERMISSIONS;
+    if (request->Operation != DeviceSupplyOperationManage) {
+        status = PlatformRequirePreparedBy(entry, principal, "supply request");
+        if (status != OS_EOK) {
+            return status;
         }
-        WARNING("PlatformSupplyControl: node %u supply %s is used before preparation (%u)",
-                entry->Firmware.FirmwareNode, request->Name, OS_EBUSY);
-        return OS_EBUSY;
     }
 
     status = __SupplyEntryFind(entry, request->Name, nameLength, &index);

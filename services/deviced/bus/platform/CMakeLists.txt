@@ -11,6 +11,7 @@ add_library(deviced-platform STATIC
     gpio.c
     interrupts.c
     managed-nodes.c
+    plan.c
     platform.c
     prepare.c
     regulator.c

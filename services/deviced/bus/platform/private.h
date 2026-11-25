@@ -33,8 +33,8 @@
 #include <firmware/tree.h>
 #include <dma-types.h>
 
-struct PlatformActivation;
-struct PlatformDependencyRegistration;
+struct PlatformPreparation;
+struct PlatformDependencyOwner;
 struct PlatformController;
 struct PlatformRegulator;
 
@@ -56,7 +56,7 @@ struct PlatformInterruptLease {
 
 /**
  * @brief Published firmware node and its runtime state.
- * Resources stores memory-mapped I/O handles. Activation stores dependency tokens.
+ * Resources stores memory-mapped I/O handles. Preparation stores dependency tokens.
  * Stop can release dependencies only after IRQ and DMA references are released.
  * Controller is set while the device works as a GPIO or clock controller for
  * other devices. Waiting is set while the device is held back from its driver
@@ -64,7 +64,11 @@ struct PlatformInterruptLease {
  * SupplyManaged has a bit set for each supply plan entry that the driver runs
  * itself (DeviceSupplyManage), and SupplyPrincipal is that driver. A prepare
  * by another process clears the bits. Removal of the device clears them too.
- * Hold Bus->Lock when accessing these fields.
+ * Plan holds the PlanCount entries of the device's dependency plan, decoded
+ * once when the bus collected the device (plan.c). PlanStatus is the result
+ * of that decode, and Plan is valid only when it is OS_EOK. These three do not
+ * change after collection, so they can be read without the lock.
+ * Hold Bus->Lock when accessing the other fields.
  */
 struct PlatformEntry {
     struct PlatformEntry*         Next;
@@ -74,32 +78,35 @@ struct PlatformEntry {
     int                           IsBus;
     uuid_t                        DeviceId;
     struct DeviceResources        Resources;
-    struct PlatformActivation*    Activation;
+    struct PlatformPreparation*   Preparation;
     uint32_t                      DmaReferences;
     struct PlatformInterruptLease Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
     struct PlatformController*    Controller;
     int                           Waiting;
     uint32_t                      SupplyManaged;
     uuid_t                        SupplyPrincipal;
+    struct FdtPlatformDependency* Plan;
+    uint32_t                      PlanCount;
+    oserr_t                       PlanStatus;
 };
 
 /**
  * @brief Platform device records, publication group and firmware tree.
- * Lock protects runtime state and dependency registrations. References counts
- * active device users. Before destruction, these users must release their
- * references and resources. Regulators lists the supply owners registered for
- * the tree's regulator nodes when the bus was created.
+ * Lock protects runtime state and the registered dependency owners in Owners.
+ * References counts active device users. Before destruction, these users must
+ * release their references and resources. Regulators lists the supply owners
+ * registered for the tree's regulator nodes when the bus was created.
  */
 struct PlatformBus {
-    struct FdtTree*                        Tree;
-    struct PlatformEntry*                  Entries;
-    struct DmPublicationGroup              Publication;
-    uuid_t                                 DeviceId;
-    atomic_uint                            References;
-    struct usched_mtx                      Lock;
-    int                                    Removing;
-    struct PlatformDependencyRegistration* Dependencies;
-    struct PlatformRegulator*              Regulators;
+    struct FdtTree*                 Tree;
+    struct PlatformEntry*           Entries;
+    struct DmPublicationGroup       Publication;
+    uuid_t                          DeviceId;
+    atomic_uint                     References;
+    struct usched_mtx               Lock;
+    int                             Removing;
+    struct PlatformDependencyOwner* Owners;
+    struct PlatformRegulator*       Regulators;
 };
 
 #endif //!__DEVICED_PLATFORM_PRIVATE_H__

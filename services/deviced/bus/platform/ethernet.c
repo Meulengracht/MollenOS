@@ -80,7 +80,7 @@ PlatformEthernetReset(
 
     // DeviceStart validates preparation and the requesting process here. It
     // does not start the native MAC engine or perform another preparation.
-    status = PlatformActivationControl(entry, principal, DeviceStart);
+    status = PlatformDeviceSetStage(entry, principal, DeviceStart);
     if (status != OS_EOK) {
         return status;
     }

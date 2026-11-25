@@ -18,8 +18,8 @@
  *
  * An owner registers its operations for one firmware node, such as a clock
  * controller or a regulator. DevicePrepare (prepare.c) then finds the owner of
- * every entry in a device's dependency plan here. The registrations live on
- * the bus, and Bus->Lock protects them.
+ * every entry in a device's dependency plan here. The owners are kept on the
+ * bus, and Bus->Lock protects them.
  */
 
 #include <ddk/utils.h>
@@ -29,42 +29,42 @@
 #include "dependency-private.h"
 #include "waiting.h"
 
-static struct PlatformDependencyRegistration*
-__PlatformDependencyFind(
+static struct PlatformDependencyOwner*
+__FindNodeOwner(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            node)
 {
-    struct PlatformDependencyRegistration* registration;
+    struct PlatformDependencyOwner* owner;
 
     // The caller must hold Bus->Lock. Each controller has one entry, so the
     // list is short enough to search by firmware node.
-    for (registration = bus->Dependencies; registration != NULL; registration = registration->Next) {
-        if (registration->Node == node) {
-            return registration;
+    for (owner = bus->Owners; owner != NULL; owner = owner->Next) {
+        if (owner->Node == node) {
+            return owner;
         }
     }
     return NULL;
 }
 
-struct PlatformDependencyRegistration*
+struct PlatformDependencyOwner*
 PlatformDependencyFindOwner(
     _In_ struct PlatformBus*                 bus,
     _In_ const struct FdtPlatformDependency* dependency)
 {
-    struct PlatformDependencyRegistration* registration;
+    struct PlatformDependencyOwner* owner;
 
-    registration = __PlatformDependencyFind(bus, dependency->NodeOffset);
-    if (registration == NULL) {
+    owner = __FindNodeOwner(bus, dependency->NodeOffset);
+    if (owner == NULL) {
         return NULL;
     }
 
     // An owner may handle only some selectors of its node. The rest have no
     // owner, exactly as if nothing had registered for the node.
-    if (registration->Operations->Accepts != NULL &&
-        !registration->Operations->Accepts(registration->Context, dependency)) {
+    if (owner->Operations->Accepts != NULL &&
+        !owner->Operations->Accepts(owner->Context, dependency)) {
         return NULL;
     }
-    return registration;
+    return owner;
 }
 
 uint32_t
@@ -72,10 +72,10 @@ PlatformDependencyUsers(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            hostNode)
 {
-    struct PlatformDependencyRegistration* registration;
+    struct PlatformDependencyOwner* owner;
 
-    registration = __PlatformDependencyFind(bus, hostNode);
-    return registration == NULL ? 0 : registration->References;
+    owner = __FindNodeOwner(bus, hostNode);
+    return owner == NULL ? 0 : owner->Users;
 }
 
 oserr_t
@@ -85,7 +85,7 @@ PlatformDependencyRegisterLocked(
     _In_ const struct PlatformDependencyOperations* operations,
     _In_ void*                                      context)
 {
-    struct PlatformDependencyRegistration* registration;
+    struct PlatformDependencyOwner* owner;
 
     if (bus->Removing) {
         WARNING("PlatformDependencyRegister: node %u cannot register during bus removal (%u)",
@@ -93,24 +93,24 @@ PlatformDependencyRegisterLocked(
         return OS_EBUSY;
     }
 
-    if (__PlatformDependencyFind(bus, hostNode) != NULL) {
-        WARNING("PlatformDependencyRegister: node %u already has dependency callbacks (%u)",
+    if (__FindNodeOwner(bus, hostNode) != NULL) {
+        WARNING("PlatformDependencyRegister: node %u already has a dependency owner (%u)",
                 hostNode, OS_EEXISTS);
         return OS_EEXISTS;
     }
 
-    registration = calloc(1, sizeof(struct PlatformDependencyRegistration));
-    if (registration == NULL) {
-        ERROR("PlatformDependencyRegister: node %u could not allocate dependency state (%u)",
+    owner = calloc(1, sizeof(struct PlatformDependencyOwner));
+    if (owner == NULL) {
+        ERROR("PlatformDependencyRegister: node %u could not allocate its owner record (%u)",
               hostNode, OS_EOOM);
         return OS_EOOM;
     }
 
-    registration->Node = hostNode;
-    registration->Operations = operations;
-    registration->Context = context;
-    registration->Next = bus->Dependencies;
-    bus->Dependencies = registration;
+    owner->Node = hostNode;
+    owner->Operations = operations;
+    owner->Context = context;
+    owner->Next = bus->Owners;
+    bus->Owners = owner;
     return OS_EOK;
 }
 
@@ -119,27 +119,27 @@ PlatformDependencyUnregisterLocked(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            hostNode)
 {
-    struct PlatformDependencyRegistration** link;
-    struct PlatformDependencyRegistration*  registration;
+    struct PlatformDependencyOwner** link;
+    struct PlatformDependencyOwner*  owner;
 
     // Walk with a pointer to each link so the matching entry can be unlinked
     // without tracking the previous node separately.
-    for (link = &bus->Dependencies; *link != NULL; link = &(*link)->Next) {
-        registration = *link;
-        if (registration->Node != hostNode) {
+    for (link = &bus->Owners; *link != NULL; link = &(*link)->Next) {
+        owner = *link;
+        if (owner->Node != hostNode) {
             continue;
         }
 
-        // A prepared device may need these callbacks long after its setup
-        // request returns. Keep them registered until every token is released.
-        if (registration->References) {
-            WARNING("PlatformDependencyUnregister: node %u still has %u dependency references (%u)",
-                    hostNode, registration->References, OS_EBUSY);
+        // A prepared device may need its owner long after DevicePrepare
+        // returns. Keep the owner registered until every token is released.
+        if (owner->Users) {
+            WARNING("PlatformDependencyUnregister: node %u still has %u users (%u)",
+                    hostNode, owner->Users, OS_EBUSY);
             return OS_EBUSY;
         }
 
-        *link = registration->Next;
-        free(registration);
+        *link = owner->Next;
+        free(owner);
         return OS_EOK;
     }
     return OS_ENOENT;
@@ -155,11 +155,11 @@ PlatformDependencyRegister(
     const struct FdtResources* node = FdtTreeNode(bus->Tree, hostNode);
     oserr_t                    status;
 
-    // The callbacks and firmware node cannot change here, so validate them
-    // before taking the lock. Report a disabled controller as absent. Invalid
-    // callbacks and malformed nodes are caller errors.
+    // The operations table and firmware node cannot change here, so validate
+    // them before taking the lock. Report a disabled controller as absent.
+    // Invalid operations and malformed nodes are caller errors.
     if (operations == NULL || operations->Acquire == NULL || operations->Release == NULL) {
-        ERROR("PlatformDependencyRegister: node %u has invalid dependency callbacks (%u)",
+        ERROR("PlatformDependencyRegister: node %u has an invalid operations table (%u)",
               hostNode, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
@@ -175,8 +175,8 @@ PlatformDependencyRegister(
         return OS_ENOENT;
     }
 
-    // Registration and device preparation share this lock, so callbacks cannot
-    // disappear between a dependency lookup and its reference-count update.
+    // Registration and device preparation share this lock, so an owner cannot
+    // disappear between its lookup and the update of its user count.
     usched_mtx_lock(&bus->Lock);
     status = PlatformDependencyRegisterLocked(bus, hostNode, operations, context);
     if (status == OS_EOK) {

@@ -14,9 +14,22 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Dependency owners of the platform bus. An owner is the code that switches
- * the clocks, resets, power domains or supplies of one firmware node for the
- * devices that need them. It registers a table of operations for that node.
+ * Dependency owners of the platform bus.
+ *
+ * Terms used across the platform bus:
+ * - Dependency: something a device needs before its driver can use it, such
+ *   as a clock, a supply or a reset line. The firmware decoder lists them in
+ *   the device's dependency plan (firmware/dependencies.h).
+ * - Owner: the code that switches the dependencies of one firmware node. It
+ *   registers a table of operations for that node.
+ * - Token: what an owner's Acquire returns for one device's use of one
+ *   dependency. Release takes it back.
+ * - Users: the number of tokens of an owner, a clock or a regulator that are
+ *   not released yet.
+ * - Prepared: the state of a device after DevicePrepare acquired every
+ *   dependency of its plan. The device keeps its tokens until DeviceStop.
+ * - Waiting: a device that is not given to a driver yet, because one of its
+ *   dependencies has no owner.
  */
 
 #ifndef __DEVICED_PLATFORM_DEPENDENCY_H__
@@ -170,7 +183,7 @@ PlatformDependencyRegister(
     _In_ void*                                      context);
 
 /**
- * @brief Remove a dependency owner only after all activation tokens are released.
+ * @brief Remove a dependency owner only after all of its tokens are released.
  * Callers must serialize this operation with final bus destruction. Free the
  * hardware context only after successful removal.
  *

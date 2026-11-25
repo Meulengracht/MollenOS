@@ -29,83 +29,114 @@
 #include "private.h"
 #include "dependency-private.h"
 #include "ethernet.h"
+#include "plan.h"
 #include "prepare.h"
 
 /**
- * @brief Saves the callback registration and token for one completed request.
- * The matching release callback receives the token when setup is undone.
+ * @brief One dependency that a device holds: its owner, and the token that
+ * the owner's Acquire returned. Release receives the token when setup is undone.
  * PlanIndex is the entry's position in the device's dependency plan, which
  * the optional operations use to select a dependency.
  */
-struct __PlatformDependencyLease {
-    struct PlatformDependencyRegistration* Registration;
-    void*                                  Token;
-    uint32_t                               PlanIndex;
+struct __PreparedDependency {
+    struct PlatformDependencyOwner* Owner;
+    void*                           Token;
+    uint32_t                        PlanIndex;
+};
+
+/**
+ * @brief How far the preparation of a device has come.
+ */
+enum PlatformPreparationState {
+    // Some dependencies may be acquired. Preparation is still running, failed
+    // part way, or a release failed and waits for a retry.
+    PlatformPreparationPartial,
+    // Every dependency of the plan is acquired, so the device is prepared.
+    PlatformPreparationComplete
 };
 
 /**
  * @brief Tracks one process's device preparation, including partial setup.
- * Count covers completed requests in setup order. Set Prepared only after all
- * requests succeed. If cleanup fails, keep the remaining tokens for retry.
+ * Count covers the acquired dependencies in setup order. State becomes
+ * PlatformPreparationComplete only after every dependency is acquired. If
+ * cleanup fails, keep the remaining tokens for retry.
  */
-struct PlatformActivation {
-    uuid_t                           Principal;
-    int                              Prepared;
-    uint32_t                         Count;
-    struct __PlatformDependencyLease Leases[FDT_PLATFORM_MAX_DEPENDENCIES];
+struct PlatformPreparation {
+    uuid_t                        Principal;
+    enum PlatformPreparationState State;
+    uint32_t                      Count;
+    struct __PreparedDependency   Dependencies[FDT_PLATFORM_MAX_DEPENDENCIES];
 };
 
 static oserr_t
-__PlatformActivationRelease(
+__ReleaseDependencies(
     _InOut_ struct PlatformEntry* entry)
 {
-    struct PlatformActivation*        activation = entry->Activation;
-    struct __PlatformDependencyLease* lease;
-    oserr_t                           status;
+    struct PlatformPreparation*  preparation = entry->Preparation;
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
 
-    // Clear Prepared before releasing dependencies, even if cleanup fails.
-    // Release children before parents by reversing the setup order.
-    activation->Prepared = 0;
-    while (activation->Count) {
-        lease = &activation->Leases[activation->Count - 1];
+    // The device stops being prepared before any dependency is released,
+    // even if cleanup fails. Release children before parents by reversing
+    // the setup order.
+    preparation->State = PlatformPreparationPartial;
+    while (preparation->Count) {
+        prepared = &preparation->Dependencies[preparation->Count - 1];
 
-        status = lease->Registration->Operations->Release(
-            lease->Registration->Context,
-            lease->Token
+        status = prepared->Owner->Operations->Release(
+            prepared->Owner->Context,
+            prepared->Token
         );
         if (status != OS_EOK) {
-            ERROR("__PlatformActivationRelease: node %u dependency %u node %u release failed (%u)",
-                  entry->Firmware.FirmwareNode, activation->Count - 1,
-                  lease->Registration->Node, status);
+            ERROR("__ReleaseDependencies: node %u dependency %u node %u release failed (%u)",
+                  entry->Firmware.FirmwareNode, preparation->Count - 1,
+                  prepared->Owner->Node, status);
             // Keep this and all earlier dependencies. A parent must stay
             // available until its children have been released.
             return status;
         }
-        lease->Registration->References--;
-        activation->Count--;
+        prepared->Owner->Users--;
+        preparation->Count--;
     }
 
-    free(activation);
-    entry->Activation = NULL;
+    free(preparation);
+    entry->Preparation = NULL;
     return OS_EOK;
 }
 
+// Ends a prepare that failed part way: what it acquired is given back. When
+// that fails as well, the device keeps the remaining tokens, and the driver
+// gets the cleanup error, because that is the one it must act on.
 static oserr_t
-__PlatformActivationPrepare(
+__PrepareFailed(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    oserr_t               status)
+{
+    oserr_t cleanup;
+
+    cleanup = __ReleaseDependencies(entry);
+    if (cleanup != OS_EOK) {
+        return cleanup;
+    }
+    return status;
+}
+
+static oserr_t
+__PrepareDependencies(
     _InOut_ struct PlatformEntry* entry,
     _In_    uuid_t                principal)
 {
-    struct FdtPlatformDependencies         dependencies;
-    struct PlatformDependencyRegistration* registrations[FDT_PLATFORM_MAX_DEPENDENCIES] = { 0 };
-    struct PlatformActivation*             activation;
-    struct __PlatformDependencyLease*      lease;
-    uint32_t                               managed;
-    oserr_t                                status;
-    oserr_t                                cleanup;
+    struct PlatformDependencyOwner* owners[FDT_PLATFORM_MAX_DEPENDENCIES] = { 0 };
+    struct PlatformPreparation*     preparation;
+    struct __PreparedDependency*    prepared;
+    uint32_t                        managed;
+    oserr_t                         status;
 
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &dependencies);
+    // The plan was decoded when the bus collected the device. One that did
+    // not decode is reported here, the first time a driver needs it.
+    status = PlatformPlanRequire(entry);
     if (status != OS_EOK) {
-        ERROR("__PlatformActivationPrepare: node %u could not build dependency plan (%u)",
+        ERROR("__PrepareDependencies: node %u could not build dependency plan (%u)",
               entry->Firmware.FirmwareNode, status);
         return status;
     }
@@ -125,108 +156,96 @@ __PlatformActivationPrepare(
         return status;
     }
 
-    // All mutable dependencies must have callbacks before hardware changes.
-    // If a dependency driver has not registered yet, preparation can be retried
-    // after it starts.
-    for (uint32_t i = 0; i < dependencies.Count; i++) {
-        if (dependencies.Entries[i].Fixed) {
+    // Every dependency that is not fixed must have an owner before hardware
+    // changes. If an owner has not registered yet, preparation can be retried
+    // after it has.
+    for (uint32_t i = 0; i < entry->PlanCount; i++) {
+        if (entry->Plan[i].Fixed) {
             continue;
         }
 
-        registrations[i] = PlatformDependencyFindOwner(entry->Bus, &dependencies.Entries[i]);
-        if (registrations[i] == NULL) {
-            WARNING("__PlatformActivationPrepare: node %u dependency %u node %u has no callbacks (%u)",
-                    entry->Firmware.FirmwareNode, i, dependencies.Entries[i].NodeOffset, OS_ENOTSUPPORTED);
+        owners[i] = PlatformDependencyFindOwner(entry->Bus, &entry->Plan[i]);
+        if (owners[i] == NULL) {
+            WARNING("__PrepareDependencies: node %u dependency %u node %u has no owner (%u)",
+                    entry->Firmware.FirmwareNode, i, entry->Plan[i].NodeOffset, OS_ENOTSUPPORTED);
             return OS_ENOTSUPPORTED;
         }
 
-        if (registrations[i]->References == UINT32_MAX) {
-            ERROR("__PlatformActivationPrepare: node %u dependency %u node %u reference count overflow (%u)",
-                  entry->Firmware.FirmwareNode, i, registrations[i]->Node, OS_EOVERFLOW);
+        if (owners[i]->Users == UINT32_MAX) {
+            ERROR("__PrepareDependencies: node %u dependency %u node %u user count overflow (%u)",
+                  entry->Firmware.FirmwareNode, i, owners[i]->Node, OS_EOVERFLOW);
             return OS_EOVERFLOW;
         }
     }
 
-    activation = calloc(1, sizeof(struct PlatformActivation));
-    if (activation == NULL) {
-        ERROR("__PlatformActivationPrepare: node %u could not allocate activation state (%u)",
+    preparation = calloc(1, sizeof(struct PlatformPreparation));
+    if (preparation == NULL) {
+        ERROR("__PrepareDependencies: node %u could not allocate its preparation state (%u)",
               entry->Firmware.FirmwareNode, OS_EOOM);
         return OS_EOOM;
     }
 
-    activation->Principal = principal;
-    // Save state before invoking callbacks. If later setup or cleanup fails,
+    preparation->Principal = principal;
+    // Save state before calling the owners. If later setup or cleanup fails,
     // the same process can retry without losing tokens that still need release.
-    entry->Activation = activation;
+    entry->Preparation = preparation;
 
-    // The firmware plan lists parents first. Fixed entries need no callback.
-    // Each completed request adds a token to release during cleanup.
-    for (uint32_t i = 0; i < dependencies.Count; i++) {
-        if (registrations[i] == NULL) {
+    // The firmware plan lists parents first. Fixed entries need no owner.
+    // Each acquired dependency adds a token to release during cleanup.
+    for (uint32_t i = 0; i < entry->PlanCount; i++) {
+        if (owners[i] == NULL) {
             continue;
         }
 
-        lease = &activation->Leases[activation->Count];
-        lease->Registration = registrations[i];
-        lease->PlanIndex = i;
-        // Several entries can use the same registration. Earlier requests in
-        // this loop may have increased its count since the initial checks.
-        if (registrations[i]->References == UINT32_MAX) {
-            ERROR("__PlatformActivationPrepare: node %u dependency %u node %u reference count overflow (%u)",
-                  entry->Firmware.FirmwareNode, i, registrations[i]->Node, OS_EOVERFLOW);
-            cleanup = __PlatformActivationRelease(entry);
-            if (cleanup != OS_EOK) {
-                return cleanup;
-            }
-            return OS_EOVERFLOW;
+        prepared = &preparation->Dependencies[preparation->Count];
+        prepared->Owner = owners[i];
+        prepared->PlanIndex = i;
+        // Several entries can have the same owner. Earlier entries in this
+        // loop may have increased its user count since the initial checks.
+        if (owners[i]->Users == UINT32_MAX) {
+            ERROR("__PrepareDependencies: node %u dependency %u node %u user count overflow (%u)",
+                  entry->Firmware.FirmwareNode, i, owners[i]->Node, OS_EOVERFLOW);
+            return __PrepareFailed(entry, OS_EOVERFLOW);
         }
 
-        status = registrations[i]->Operations->Acquire(
-            registrations[i]->Context,
-            &dependencies.Entries[i],
-            &lease->Token
+        status = owners[i]->Operations->Acquire(
+            owners[i]->Context,
+            &entry->Plan[i],
+            &prepared->Token
         );
         if (status != OS_EOK) {
-            ERROR("__PlatformActivationPrepare: node %u dependency %u node %u request failed (%u)",
-                  entry->Firmware.FirmwareNode, i, registrations[i]->Node, status);
-            cleanup = __PlatformActivationRelease(entry);
-            if (cleanup != OS_EOK) {
-                return cleanup;
-            }
-            return status;
+            ERROR("__PrepareDependencies: node %u dependency %u node %u could not be acquired (%u)",
+                  entry->Firmware.FirmwareNode, i, owners[i]->Node, status);
+            return __PrepareFailed(entry, status);
         }
-        // Count only successful requests so cleanup never passes a token from
-        // a failed request to the release callback.
-        registrations[i]->References++;
-        activation->Count++;
+        // Count only acquired dependencies, so cleanup never passes a token
+        // from a failed Acquire to Release.
+        owners[i]->Users++;
+        preparation->Count++;
 
         // A supply is only reserved by Acquire. Switch it on unless the
         // driver runs it itself. An owner that cannot switch has a supply
         // that is always on. The release above undoes this switch too.
-        if (dependencies.Entries[i].Kind == FdtPlatformSupply && !(managed & (1U << i)) &&
-            registrations[i]->Operations->SupplySwitch != NULL) {
-            status = registrations[i]->Operations->SupplySwitch(registrations[i]->Context, lease->Token, 1);
+        if (entry->Plan[i].Kind == FdtPlatformSupply && !(managed & (1U << i)) &&
+            owners[i]->Operations->SupplySwitch != NULL) {
+            status = owners[i]->Operations->SupplySwitch(owners[i]->Context, prepared->Token, 1);
             if (status != OS_EOK) {
-                ERROR("__PlatformActivationPrepare: node %u supply %s could not be switched on (%u)",
-                      entry->Firmware.FirmwareNode, dependencies.Entries[i].Property, status);
-                cleanup = __PlatformActivationRelease(entry);
-                if (cleanup != OS_EOK) {
-                    return cleanup;
-                }
-                return status;
+                ERROR("__PrepareDependencies: node %u supply %s could not be switched on (%u)",
+                      entry->Firmware.FirmwareNode, entry->Plan[i].Property, status);
+                return __PrepareFailed(entry, status);
             }
         }
     }
 
-    activation->Prepared = 1;
+    preparation->State = PlatformPreparationComplete;
     return OS_EOK;
 }
 
 int
-PlatformIsActivationReady(
+PlatformIsPrepared(
     _In_ const struct PlatformEntry* entry)
 {
-    return entry->Activation != NULL && entry->Activation->Prepared;
+    return entry->Preparation != NULL && entry->Preparation->State == PlatformPreparationComplete;
 }
 
 int
@@ -234,111 +253,7 @@ PlatformIsPreparedBy(
     _In_ const struct PlatformEntry* entry,
     _In_ uuid_t                      principal)
 {
-    return PlatformIsActivationReady(entry) && entry->Activation->Principal == principal;
-}
-
-int
-PlatformIsRuntimeBusy(
-    _In_ const struct PlatformEntry* entry)
-{
-    unsigned int i;
-
-    // Partial setup may still have dependency tokens. These must be released
-    // before removal, even if preparation never completed.
-    if (entry->Activation != NULL || entry->Controller != NULL) {
-        return 1;
-    }
-    for (i = 0; i < entry->Firmware.InterruptCount; i++) {
-        if (entry->Interrupts[i].Allocation != UUID_INVALID) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-oserr_t
-PlatformActivationControl(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    enum DeviceStage      stage)
-{
-    oserr_t      status;
-    unsigned int i;
-
-    if (principal == UUID_INVALID) {
-        ERROR("PlatformActivationControl: node %u stage %u has no valid principal (%u)",
-              entry->Firmware.FirmwareNode, stage, OS_EPERMISSIONS);
-        return OS_EPERMISSIONS;
-    }
-
-    if (stage != DevicePrepare && stage != DeviceStart && stage != DeviceStop) {
-        ERROR("PlatformActivationControl: node %u has invalid activation stage %u (%u)",
-              entry->Firmware.FirmwareNode, stage, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    if (entry->Activation != NULL && entry->Activation->Principal != principal) {
-        ERROR("PlatformActivationControl: node %u stage %u requested by a different principal (%u)",
-              entry->Firmware.FirmwareNode, stage, OS_EPERMISSIONS);
-        return OS_EPERMISSIONS;
-    }
-
-    if (stage == DeviceStart) {
-        if (!PlatformIsActivationReady(entry)) {
-            WARNING("PlatformActivationControl: node %u cannot start before preparation (%u)",
-                    entry->Firmware.FirmwareNode, OS_EBUSY);
-            return OS_EBUSY;
-        }
-        // Native masters have no generic bus-master bit. The peripheral driver
-        // starts its engine only after buffers and interrupt handlers are ready.
-        return OS_EOK;
-    }
-
-    if (stage == DevicePrepare && PlatformIsActivationReady(entry)) {
-        return OS_EOK;
-    }
-
-    // A device that works as a GPIO or clock controller must stay prepared
-    // while other devices may send it requests. The driver disables its
-    // controller kinds first.
-    if (entry->Controller != NULL) {
-        WARNING("PlatformActivationControl: node %u stage %u while it works as a controller (%u)",
-                entry->Firmware.FirmwareNode, stage, OS_EBUSY);
-        return OS_EBUSY;
-    }
-
-    // Before stopping or preparing again, DMA and IRQ users must finish cleanup.
-    // They may still need clocks or power after the driver stops its engine.
-    if (entry->Activation != NULL) {
-        if (entry->DmaReferences != 0) {
-            WARNING("PlatformActivationControl: node %u stage %u still has %u DMA references (%u)",
-                    entry->Firmware.FirmwareNode, stage, entry->DmaReferences, OS_EBUSY);
-            return OS_EBUSY;
-        }
-
-        for (i = 0; i < entry->Firmware.InterruptCount; i++) {
-            if (entry->Interrupts[i].Allocation != UUID_INVALID) {
-                WARNING("PlatformActivationControl: node %u stage %u interrupt %u is still allocated (%u)",
-                        entry->Firmware.FirmwareNode, stage, i, OS_EBUSY);
-                return OS_EBUSY;
-            }
-        }
-
-        status = __PlatformActivationRelease(entry);
-        if (status != OS_EOK) {
-            return status;
-        }
-    }
-
-    if (stage == DeviceStop) {
-        return OS_EOK;
-    }
-
-    status = __PlatformActivationPrepare(entry, principal);
-    if (status != OS_EOK) {
-        return status;
-    }
-    return OS_EOK;
+    return PlatformIsPrepared(entry) && entry->Preparation->Principal == principal;
 }
 
 static int
@@ -353,8 +268,128 @@ __PlatformInterruptsAllocated(
     return 0;
 }
 
+oserr_t
+PlatformRequirePreparedBy(
+    _In_ const struct PlatformEntry* entry,
+    _In_ uuid_t                      principal,
+    _In_ const char*                 request)
+{
+    if (PlatformIsPreparedBy(entry, principal)) {
+        return OS_EOK;
+    }
+
+    // A device that another process prepared is a permission problem. One
+    // that nobody finished preparing only needs DevicePrepare first.
+    if (PlatformIsPrepared(entry)) {
+        ERROR("PlatformRequirePreparedBy: node %u %s refused, another process prepared the device (%u)",
+              entry->Firmware.FirmwareNode, request, OS_EPERMISSIONS);
+        return OS_EPERMISSIONS;
+    }
+
+    WARNING("PlatformRequirePreparedBy: node %u %s refused before preparation (%u)",
+            entry->Firmware.FirmwareNode, request, OS_EBUSY);
+    return OS_EBUSY;
+}
+
+int
+PlatformIsRuntimeBusy(
+    _In_ const struct PlatformEntry* entry)
+{
+    // Partial setup may still have dependency tokens. These must be released
+    // before removal, even if preparation never completed.
+    if (entry->Preparation != NULL || entry->Controller != NULL) {
+        return 1;
+    }
+    return __PlatformInterruptsAllocated(entry);
+}
+
+oserr_t
+PlatformDeviceSetStage(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    enum DeviceStage      stage)
+{
+    oserr_t      status;
+    unsigned int i;
+
+    if (principal == UUID_INVALID) {
+        ERROR("PlatformDeviceSetStage: node %u stage %u has no valid principal (%u)",
+              entry->Firmware.FirmwareNode, stage, OS_EPERMISSIONS);
+        return OS_EPERMISSIONS;
+    }
+
+    if (stage != DevicePrepare && stage != DeviceStart && stage != DeviceStop) {
+        ERROR("PlatformDeviceSetStage: node %u has invalid stage %u (%u)",
+              entry->Firmware.FirmwareNode, stage, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    if (entry->Preparation != NULL && entry->Preparation->Principal != principal) {
+        ERROR("PlatformDeviceSetStage: node %u stage %u requested by a different principal (%u)",
+              entry->Firmware.FirmwareNode, stage, OS_EPERMISSIONS);
+        return OS_EPERMISSIONS;
+    }
+
+    if (stage == DeviceStart) {
+        if (!PlatformIsPrepared(entry)) {
+            WARNING("PlatformDeviceSetStage: node %u cannot start before preparation (%u)",
+                    entry->Firmware.FirmwareNode, OS_EBUSY);
+            return OS_EBUSY;
+        }
+        // Native masters have no generic bus-master bit. The peripheral driver
+        // starts its engine only after buffers and interrupt handlers are ready.
+        return OS_EOK;
+    }
+
+    if (stage == DevicePrepare && PlatformIsPrepared(entry)) {
+        return OS_EOK;
+    }
+
+    // A device that works as a GPIO or clock controller must stay prepared
+    // while other devices may send it requests. The driver disables its
+    // controller kinds first.
+    if (entry->Controller != NULL) {
+        WARNING("PlatformDeviceSetStage: node %u stage %u while it works as a controller (%u)",
+                entry->Firmware.FirmwareNode, stage, OS_EBUSY);
+        return OS_EBUSY;
+    }
+
+    // Before stopping or preparing again, DMA and IRQ users must finish cleanup.
+    // They may still need clocks or power after the driver stops its engine.
+    if (entry->Preparation != NULL) {
+        if (entry->DmaReferences != 0) {
+            WARNING("PlatformDeviceSetStage: node %u stage %u still has %u DMA references (%u)",
+                    entry->Firmware.FirmwareNode, stage, entry->DmaReferences, OS_EBUSY);
+            return OS_EBUSY;
+        }
+
+        for (i = 0; i < entry->Firmware.InterruptCount; i++) {
+            if (entry->Interrupts[i].Allocation != UUID_INVALID) {
+                WARNING("PlatformDeviceSetStage: node %u stage %u interrupt %u is still allocated (%u)",
+                        entry->Firmware.FirmwareNode, stage, i, OS_EBUSY);
+                return OS_EBUSY;
+            }
+        }
+
+        status = __ReleaseDependencies(entry);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (stage == DeviceStop) {
+        return OS_EOK;
+    }
+
+    status = __PrepareDependencies(entry, principal);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
 void
-PlatformActivationEndLocked(
+PlatformPreparationEndLocked(
     _InOut_ struct PlatformEntry* entry)
 {
     oserr_t status;
@@ -363,73 +398,57 @@ PlatformActivationEndLocked(
     entry->SupplyManaged = 0;
     entry->SupplyPrincipal = UUID_INVALID;
 
-    if (entry->Activation == NULL) {
+    if (entry->Preparation == NULL) {
         return;
     }
 
     // DMA and interrupt users keep clocks and supplies in use, so a device
     // that still has them keeps its dependencies. Bus removal reports it.
     if (entry->DmaReferences != 0 || __PlatformInterruptsAllocated(entry)) {
-        WARNING("PlatformActivationEndLocked: node %u is released with DMA or interrupts in use",
+        WARNING("PlatformPreparationEndLocked: node %u is released with DMA or interrupts in use",
                 entry->Firmware.FirmwareNode);
         return;
     }
 
-    status = __PlatformActivationRelease(entry);
+    status = __ReleaseDependencies(entry);
     if (status != OS_EOK) {
-        ERROR("PlatformActivationEndLocked: node %u dependencies could not be released (%u)",
+        ERROR("PlatformPreparationEndLocked: node %u dependencies could not be released (%u)",
               entry->Firmware.FirmwareNode, status);
     }
 }
 
 static oserr_t
-__PlatformDependencyLeaseFor(
-    _In_  struct PlatformEntry*              entry,
-    _In_  uuid_t                             principal,
-    _In_  uint32_t                           index,
-    _In_  enum FdtPlatformDependencyKind     kind,
-    _Out_ struct __PlatformDependencyLease** leaseOut)
+__PreparedDependencyFind(
+    _In_  struct PlatformEntry*          entry,
+    _In_  uuid_t                         principal,
+    _In_  uint32_t                       index,
+    _In_  enum FdtPlatformDependencyKind kind,
+    _Out_ struct __PreparedDependency**  preparedOut)
 {
-    struct PlatformActivation*     prepared = entry->Activation;
-    struct FdtPlatformDependencies dependencies;
-    oserr_t                        status;
+    struct PlatformPreparation* preparation = entry->Preparation;
+    oserr_t                     status;
 
-    if (prepared == NULL || !prepared->Prepared) {
-        WARNING("__PlatformDependencyLeaseFor: node %u dependency %u is used before preparation (%u)",
-                entry->Firmware.FirmwareNode, index, OS_EBUSY);
-        return OS_EBUSY;
-    }
-
-    if (prepared->Principal != principal) {
-        ERROR("__PlatformDependencyLeaseFor: node %u dependency %u requested by a different principal (%u)",
-              entry->Firmware.FirmwareNode, index, OS_EPERMISSIONS);
-        return OS_EPERMISSIONS;
-    }
-
-    // The plan is decoded again to check the kind. The tree cannot change, so
-    // indices match the ones saved during preparation.
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &dependencies);
+    status = PlatformRequirePreparedBy(entry, principal, "dependency request");
     if (status != OS_EOK) {
-        ERROR("__PlatformDependencyLeaseFor: node %u could not build dependency plan (%u)",
-              entry->Firmware.FirmwareNode, status);
         return status;
     }
 
-    if (index >= dependencies.Count || dependencies.Entries[index].Kind != kind) {
-        ERROR("__PlatformDependencyLeaseFor: node %u dependency %u is not of kind %u (%u)",
+    // A prepared device has a plan, and the index of an entry never changes.
+    if (index >= entry->PlanCount || entry->Plan[index].Kind != kind) {
+        ERROR("__PreparedDependencyFind: node %u dependency %u is not of kind %u (%u)",
               entry->Firmware.FirmwareNode, index, (uint32_t)kind, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
 
-    for (uint32_t i = 0; i < prepared->Count; i++) {
-        if (prepared->Leases[i].PlanIndex == index) {
-            *leaseOut = &prepared->Leases[i];
+    for (uint32_t i = 0; i < preparation->Count; i++) {
+        if (preparation->Dependencies[i].PlanIndex == index) {
+            *preparedOut = &preparation->Dependencies[i];
             return OS_EOK;
         }
     }
 
-    // Fixed entries need no owner, so they have no lease and no operations.
-    TRACE("__PlatformDependencyLeaseFor: node %u dependency %u is fixed", entry->Firmware.FirmwareNode, index);
+    // Fixed entries need no owner, so they have no token and no operations.
+    TRACE("__PreparedDependencyFind: node %u dependency %u is fixed", entry->Firmware.FirmwareNode, index);
     return OS_ENOTSUPPORTED;
 }
 
@@ -440,18 +459,18 @@ PlatformDependencyClockRate(
     _In_  uint32_t              index,
     _Out_ uint64_t*             rate)
 {
-    struct __PlatformDependencyLease* lease;
-    oserr_t                           status;
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
 
-    status = __PlatformDependencyLeaseFor(entry, principal, index, FdtPlatformClock, &lease);
+    status = __PreparedDependencyFind(entry, principal, index, FdtPlatformClock, &prepared);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (lease->Registration->Operations->ClockRate == NULL) {
+    if (prepared->Owner->Operations->ClockRate == NULL) {
         return OS_ENOTSUPPORTED;
     }
-    return lease->Registration->Operations->ClockRate(lease->Registration->Context, lease->Token, rate);
+    return prepared->Owner->Operations->ClockRate(prepared->Owner->Context, prepared->Token, rate);
 }
 
 oserr_t
@@ -461,18 +480,18 @@ PlatformDependencySupplySwitch(
     _In_ uint32_t              index,
     _In_ int                   enable)
 {
-    struct __PlatformDependencyLease* lease;
-    oserr_t                           status;
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
 
-    status = __PlatformDependencyLeaseFor(entry, principal, index, FdtPlatformSupply, &lease);
+    status = __PreparedDependencyFind(entry, principal, index, FdtPlatformSupply, &prepared);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (lease->Registration->Operations->SupplySwitch == NULL) {
+    if (prepared->Owner->Operations->SupplySwitch == NULL) {
         return OS_ENOTSUPPORTED;
     }
-    return lease->Registration->Operations->SupplySwitch(lease->Registration->Context, lease->Token, enable);
+    return prepared->Owner->Operations->SupplySwitch(prepared->Owner->Context, prepared->Token, enable);
 }
 
 oserr_t
@@ -482,18 +501,18 @@ PlatformDependencySupplyVoltage(
     _In_  uint32_t              index,
     _Out_ uint32_t*             microvolts)
 {
-    struct __PlatformDependencyLease* lease;
-    oserr_t                           status;
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
 
-    status = __PlatformDependencyLeaseFor(entry, principal, index, FdtPlatformSupply, &lease);
+    status = __PreparedDependencyFind(entry, principal, index, FdtPlatformSupply, &prepared);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (lease->Registration->Operations->SupplyVoltage == NULL) {
+    if (prepared->Owner->Operations->SupplyVoltage == NULL) {
         return OS_ENOTSUPPORTED;
     }
-    return lease->Registration->Operations->SupplyVoltage(lease->Registration->Context, lease->Token, microvolts);
+    return prepared->Owner->Operations->SupplyVoltage(prepared->Owner->Context, prepared->Token, microvolts);
 }
 
 oserr_t
@@ -504,24 +523,24 @@ PlatformDependencySetSupplyVoltage(
     _In_ uint32_t              minimum,
     _In_ uint32_t              maximum)
 {
-    struct __PlatformDependencyLease* lease;
-    oserr_t                           status;
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
 
     if (minimum > maximum) {
         return OS_EINVALPARAMS;
     }
 
-    status = __PlatformDependencyLeaseFor(entry, principal, index, FdtPlatformSupply, &lease);
+    status = __PreparedDependencyFind(entry, principal, index, FdtPlatformSupply, &prepared);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (lease->Registration->Operations->SupplySetVoltage == NULL) {
+    if (prepared->Owner->Operations->SupplySetVoltage == NULL) {
         return OS_ENOTSUPPORTED;
     }
-    return lease->Registration->Operations->SupplySetVoltage(
-        lease->Registration->Context,
-        lease->Token,
+    return prepared->Owner->Operations->SupplySetVoltage(
+        prepared->Owner->Context,
+        prepared->Token,
         minimum,
         maximum
     );

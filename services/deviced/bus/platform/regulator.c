@@ -30,10 +30,14 @@
  * - OnRequests counts tokens that asked for the supply to be on. The enable
  *   line goes off when this count drops to zero, unless the regulator is
  *   marked always on.
- * - On is the state deviced believes the output has. It starts on for
+ * - OutputState is the state deviced believes the output has, and whether
+ *   deviced has driven the enable line yet. It starts as assumed on for
  *   "regulator-boot-on", "regulator-always-on" and regulators without an
- *   enable line. No line is read back or changed at registration time. The
- *   first switch sets the line's direction and level.
+ *   enable line, and as assumed off otherwise. No line is read back or
+ *   changed at registration time. The first switch sets the line's direction
+ *   and level.
+ * - SelectorState says whether deviced has selected a voltage on the selector
+ *   line of a GPIO regulator.
  *
  * Every callback runs with the platform bus lock held. Delays are waited out
  * with that lock held as well, which blocks other device requests for as long
@@ -58,63 +62,64 @@
 #include "dependency-private.h"
 #include "gpio.h"
 #include "regulator.h"
+#include "timespec.h"
 
 /**
- * @brief Owner state of one regulator. See the file description.
- * Enable and Selector configured flags are set once a switch has set the
- * line's direction. VoltageKnown is set once deviced selected or read the
- * voltage of a GPIO regulator. OffAt is when the enable line last went off,
- * valid when OffAtKnown is set, and is used for "off-on-delay-us".
+ * @brief What deviced believes about the output of a regulator, and whether
+ * it has driven the enable line. The direction of the line is set by the
+ * first switch, so an assumed state means the line was never touched.
  */
-struct PlatformRegulator {
-    struct PlatformRegulator* Next;
-    struct PlatformBus*       Bus;
-    uint32_t                  Node;
-    const char*               Name;
-    struct FdtRegulator       Description;
-    uint32_t                  Users;
-    uint32_t                  OnRequests;
-    int                       On;
-    int                       EnableConfigured;
-    int                       SelectorConfigured;
-    int                       VoltageKnown;
-    uint32_t                  Microvolts;
-    int                       OffAtKnown;
-    struct timespec           OffAt;
+enum PlatformRegulatorOutput {
+    // Believed off from the firmware description. The line was never driven.
+    PlatformRegulatorOutputAssumedOff,
+    // Believed on: "regulator-boot-on", "regulator-always-on" or no enable
+    // line at all. The line was never driven.
+    PlatformRegulatorOutputAssumedOn,
+    // deviced set the line's direction and drove it to the off level.
+    PlatformRegulatorOutputDrivenOff,
+    // deviced set the line's direction and drove it to the on level.
+    PlatformRegulatorOutputDrivenOn
 };
 
 /**
- * @brief One device's hold on a regulator. On is set while this device asks
+ * @brief Whether deviced has selected the voltage of a GPIO regulator.
+ */
+enum PlatformRegulatorSelector {
+    // The selector line was never driven. Its level decides the voltage.
+    PlatformRegulatorSelectorUntouched,
+    // deviced set the line's direction and level. Microvolts is the voltage.
+    PlatformRegulatorSelectorDriven
+};
+
+/**
+ * @brief Owner state of one regulator. See the file description.
+ * Microvolts is valid while SelectorState is PlatformRegulatorSelectorDriven.
+ * OffAt is when the enable line last went off, valid when OffAtKnown is set,
+ * and is used for "off-on-delay-us".
+ */
+struct PlatformRegulator {
+    struct PlatformRegulator*      Next;
+    struct PlatformBus*            Bus;
+    uint32_t                       Node;
+    const char*                    Name;
+    struct FdtRegulator            Description;
+    uint32_t                       Users;
+    uint32_t                       OnRequests;
+    enum PlatformRegulatorOutput   OutputState;
+    enum PlatformRegulatorSelector SelectorState;
+    uint32_t                       Microvolts;
+    int                            OffAtKnown;
+    struct timespec                OffAt;
+};
+
+/**
+ * @brief One device's token for a regulator. On is set while this device asks
  * for the supply to be on.
  */
 struct PlatformRegulatorToken {
     struct PlatformRegulator* Regulator;
     int                       On;
 };
-
-static void
-__RegulatorTimeAddUs(
-    _InOut_ struct timespec* time,
-    _In_    uint32_t         microseconds)
-{
-    time->tv_sec += microseconds / 1000000U;
-    time->tv_nsec += (long)(microseconds % 1000000U) * 1000L;
-    if (time->tv_nsec >= 1000000000L) {
-        time->tv_sec++;
-        time->tv_nsec -= 1000000000L;
-    }
-}
-
-static int
-__RegulatorTimeBefore(
-    _In_ const struct timespec* first,
-    _In_ const struct timespec* second)
-{
-    if (first->tv_sec != second->tv_sec) {
-        return first->tv_sec < second->tv_sec;
-    }
-    return first->tv_nsec < second->tv_nsec;
-}
 
 static oserr_t
 __RegulatorWaitUntil(
@@ -129,7 +134,7 @@ __RegulatorWaitUntil(
         return OS_EUNKNOWN;
     }
 
-    if (!__RegulatorTimeBefore(&now, deadline)) {
+    if (!PlatformTimeBefore(&now, deadline)) {
         return OS_EOK;
     }
 
@@ -155,7 +160,7 @@ __RegulatorWaitUs(
         ERROR("__RegulatorWaitUs: regulator %s could not read the clock", regulator->Name);
         return OS_EUNKNOWN;
     }
-    __RegulatorTimeAddUs(&deadline, microseconds);
+    PlatformTimeAddUs(&deadline, microseconds);
     return __RegulatorWaitUntil(regulator, &deadline);
 }
 
@@ -171,16 +176,16 @@ __RegulatorGpioResult(
 
 static oserr_t
 __RegulatorDriveLine(
-    _In_    struct PlatformRegulator*      regulator,
-    _In_    const struct FdtRegulatorLine* line,
-    _InOut_ int*                           configured,
-    _In_    uint32_t                       value)
+    _In_ struct PlatformRegulator*      regulator,
+    _In_ const struct FdtRegulatorLine* line,
+    _In_ int                            directionSet,
+    _In_ uint32_t                       value)
 {
     oserr_t status;
 
     // The first use sets the direction together with the level. Later uses
-    // only change the level.
-    if (!*configured) {
+    // only change the level. The caller records the new state on success.
+    if (!directionSet) {
         status = PlatformGpioSetDirection(
             regulator->Bus,
             line->Line.Controller,
@@ -191,7 +196,6 @@ __RegulatorDriveLine(
         if (status != OS_EOK) {
             return __RegulatorGpioResult(status);
         }
-        *configured = 1;
         return OS_EOK;
     }
 
@@ -202,6 +206,22 @@ __RegulatorDriveLine(
     return OS_EOK;
 }
 
+static int
+__RegulatorOutputIsOn(
+    _In_ const struct PlatformRegulator* regulator)
+{
+    return regulator->OutputState == PlatformRegulatorOutputAssumedOn ||
+           regulator->OutputState == PlatformRegulatorOutputDrivenOn;
+}
+
+static int
+__RegulatorOutputIsDriven(
+    _In_ const struct PlatformRegulator* regulator)
+{
+    return regulator->OutputState == PlatformRegulatorOutputDrivenOff ||
+           regulator->OutputState == PlatformRegulatorOutputDrivenOn;
+}
+
 static oserr_t
 __RegulatorSetOutput(
     _In_ struct PlatformRegulator* regulator,
@@ -209,13 +229,13 @@ __RegulatorSetOutput(
 {
     const struct FdtRegulator* description = &regulator->Description;
     struct timespec            ready;
-    int                        wasOn = regulator->On;
+    int                        wasOn = __RegulatorOutputIsOn(regulator);
     oserr_t                    status;
 
     // Respect the minimum off time before the output may come back.
     if (on && regulator->OffAtKnown && description->OffOnDelayUs != 0) {
         ready = regulator->OffAt;
-        __RegulatorTimeAddUs(&ready, description->OffOnDelayUs);
+        PlatformTimeAddUs(&ready, description->OffOnDelayUs);
         status = __RegulatorWaitUntil(regulator, &ready);
         if (status != OS_EOK) {
             return status;
@@ -225,7 +245,7 @@ __RegulatorSetOutput(
     status = __RegulatorDriveLine(
         regulator,
         &description->Enable,
-        &regulator->EnableConfigured,
+        __RegulatorOutputIsDriven(regulator),
         (on ? 1U : 0U) ^ (uint32_t)description->Enable.ActiveLow
     );
     if (status != OS_EOK) {
@@ -235,7 +255,7 @@ __RegulatorSetOutput(
     }
 
     if (!on) {
-        regulator->On = 0;
+        regulator->OutputState = PlatformRegulatorOutputDrivenOff;
         if (timespec_get(&regulator->OffAt, TIME_UTC) != TIME_UTC) {
             ERROR("__RegulatorSetOutput: regulator %s could not read the clock", regulator->Name);
             regulator->OffAtKnown = 0;
@@ -248,7 +268,7 @@ __RegulatorSetOutput(
     // A regulator that was already on, for example after "regulator-boot-on",
     // needs no start-up time. One that just came up gets it before any user
     // relies on the output.
-    regulator->On = 1;
+    regulator->OutputState = PlatformRegulatorOutputDrivenOn;
     if (!wasOn) {
         return __RegulatorWaitUs(regulator, description->StartupDelayUs);
     }
@@ -335,7 +355,7 @@ __RegulatorAcquire(
     _Out_ void**                              token)
 {
     struct PlatformRegulator*      regulator = context;
-    struct PlatformRegulatorToken* hold;
+    struct PlatformRegulatorToken* regulatorToken;
     oserr_t                        status;
 
     if (!__RegulatorAccepts(context, dependency)) {
@@ -347,8 +367,8 @@ __RegulatorAcquire(
         return OS_EOVERFLOW;
     }
 
-    hold = calloc(1, sizeof(struct PlatformRegulatorToken));
-    if (hold == NULL) {
+    regulatorToken = calloc(1, sizeof(struct PlatformRegulatorToken));
+    if (regulatorToken == NULL) {
         ERROR("__RegulatorAcquire: regulator %s could not allocate a token (%u)", regulator->Name, OS_EOOM);
         return OS_EOOM;
     }
@@ -357,17 +377,30 @@ __RegulatorAcquire(
     if (regulator->Users == 0) {
         status = __RegulatorAddGpioUsers(regulator);
         if (status != OS_EOK) {
-            free(hold);
+            free(regulatorToken);
             return status;
         }
     }
 
     // Reserving changes nothing. deviced asks for the supply to be switched
     // on afterwards, unless the driver runs it itself.
-    hold->Regulator = regulator;
+    regulatorToken->Regulator = regulator;
     regulator->Users++;
-    *token = hold;
+    *token = regulatorToken;
     return OS_EOK;
+}
+
+// Takes back a token's request for the supply to be on, if it has one.
+static void
+__RegulatorDropOnRequest(
+    _In_ struct PlatformRegulator*      regulator,
+    _In_ struct PlatformRegulatorToken* regulatorToken)
+{
+    if (!regulatorToken->On) {
+        return;
+    }
+    regulatorToken->On = 0;
+    regulator->OnRequests--;
 }
 
 static oserr_t
@@ -376,12 +409,12 @@ __RegulatorRelease(
     _In_ void* token)
 {
     struct PlatformRegulator*      regulator = context;
-    struct PlatformRegulatorToken* hold = token;
+    struct PlatformRegulatorToken* regulatorToken = token;
     oserr_t                        status;
 
     // The last device that asked for the supply takes its request back. Its
     // output goes off unless the regulator must stay on.
-    if (hold->On && regulator->OnRequests == 1 && __RegulatorCanSwitchOff(regulator)) {
+    if (regulatorToken->On && regulator->OnRequests == 1 && __RegulatorCanSwitchOff(regulator)) {
         status = __RegulatorSetOutput(regulator, 0);
         if (status != OS_EOK) {
             // A gone GPIO controller can no longer switch anything. Finish the
@@ -393,15 +426,77 @@ __RegulatorRelease(
         }
     }
 
-    if (hold->On) {
-        regulator->OnRequests--;
-    }
+    __RegulatorDropOnRequest(regulator, regulatorToken);
 
     regulator->Users--;
     if (regulator->Users == 0) {
         __RegulatorRemoveGpioUsers(regulator);
     }
-    free(hold);
+    free(regulatorToken);
+    return OS_EOK;
+}
+
+static oserr_t
+__RegulatorSwitchOn(
+    _In_ struct PlatformRegulator*      regulator,
+    _In_ struct PlatformRegulatorToken* regulatorToken)
+{
+    oserr_t status;
+
+    if (regulatorToken->On) {
+        return OS_EOK;
+    }
+
+    if (regulator->OnRequests == UINT32_MAX) {
+        return OS_EOVERFLOW;
+    }
+
+    // Drive the line when the output is off, or when its direction was
+    // never set. A boot-on regulator is believed on, but its line is
+    // still unconfigured until the first switch.
+    if (regulator->Description.Enable.Present &&
+        regulator->OutputState != PlatformRegulatorOutputDrivenOn) {
+        status = __RegulatorSetOutput(regulator, 1);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    regulatorToken->On = 1;
+    regulator->OnRequests++;
+    return OS_EOK;
+}
+
+static oserr_t
+__RegulatorSwitchOff(
+    _In_ struct PlatformRegulator*      regulator,
+    _In_ struct PlatformRegulatorToken* regulatorToken)
+{
+    oserr_t status;
+
+    // A regulator without an enable line, or one marked always on, cannot be
+    // switched off. Say so, instead of letting a driver believe a card lost
+    // power during a power cycle.
+    if (!__RegulatorCanSwitchOff(regulator)) {
+        TRACE("__RegulatorSwitchOff: regulator %s cannot be switched off", regulator->Name);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Another device still needs the supply. Only this device's request goes.
+    if (regulator->OnRequests > (regulatorToken->On ? 1U : 0U)) {
+        __RegulatorDropOnRequest(regulator, regulatorToken);
+        return OS_EOK;
+    }
+
+    // The same rule as for switching on: skip only a line that deviced has
+    // already driven to the off level.
+    if (regulator->OutputState != PlatformRegulatorOutputDrivenOff) {
+        status = __RegulatorSetOutput(regulator, 0);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    __RegulatorDropOnRequest(regulator, regulatorToken);
     return OS_EOK;
 }
 
@@ -411,62 +506,10 @@ __RegulatorSwitch(
     _In_ void* token,
     _In_ int   enable)
 {
-    struct PlatformRegulator*      regulator = context;
-    struct PlatformRegulatorToken* hold = token;
-    oserr_t                        status;
-
     if (enable) {
-        if (hold->On) {
-            return OS_EOK;
-        }
-
-        if (regulator->OnRequests == UINT32_MAX) {
-            return OS_EOVERFLOW;
-        }
-
-        // Drive the line when the output is off, or when its direction was
-        // never set. A boot-on regulator is believed on, but its line is
-        // still unconfigured until the first switch.
-        if (regulator->Description.Enable.Present && (!regulator->On || !regulator->EnableConfigured)) {
-            status = __RegulatorSetOutput(regulator, 1);
-            if (status != OS_EOK) {
-                return status;
-            }
-        }
-        hold->On = 1;
-        regulator->OnRequests++;
-        return OS_EOK;
+        return __RegulatorSwitchOn(context, token);
     }
-
-    // A regulator without an enable line, or one marked always on, cannot be
-    // switched off. Say so, instead of letting a driver believe a card lost
-    // power during a power cycle.
-    if (!__RegulatorCanSwitchOff(regulator)) {
-        TRACE("__RegulatorSwitch: regulator %s cannot be switched off", regulator->Name);
-        return OS_ENOTSUPPORTED;
-    }
-
-    // Another device still needs the supply. Only this device's request goes.
-    if (regulator->OnRequests > (hold->On ? 1U : 0U)) {
-        if (hold->On) {
-            hold->On = 0;
-            regulator->OnRequests--;
-        }
-        return OS_EOK;
-    }
-
-    if (regulator->On || !regulator->EnableConfigured) {
-        status = __RegulatorSetOutput(regulator, 0);
-        if (status != OS_EOK) {
-            return status;
-        }
-    }
-
-    if (hold->On) {
-        hold->On = 0;
-        regulator->OnRequests--;
-    }
-    return OS_EOK;
+    return __RegulatorSwitchOff(context, token);
 }
 
 static oserr_t
@@ -491,7 +534,7 @@ __RegulatorVoltage(
         return OS_EOK;
     }
 
-    if (regulator->VoltageKnown) {
+    if (regulator->SelectorState == PlatformRegulatorSelectorDriven) {
         *microvolts = regulator->Microvolts;
         return OS_EOK;
     }
@@ -565,14 +608,15 @@ __RegulatorSetVoltage(
         return OS_ENOTSUPPORTED;
     }
 
-    if (regulator->VoltageKnown && regulator->SelectorConfigured && regulator->Microvolts == chosen->Microvolts) {
+    if (regulator->SelectorState == PlatformRegulatorSelectorDriven &&
+        regulator->Microvolts == chosen->Microvolts) {
         return OS_EOK;
     }
 
     status = __RegulatorDriveLine(
         regulator,
         &description->Selector,
-        &regulator->SelectorConfigured,
+        regulator->SelectorState == PlatformRegulatorSelectorDriven,
         chosen->Value ^ (uint32_t)description->Selector.ActiveLow
     );
     if (status != OS_EOK) {
@@ -581,7 +625,7 @@ __RegulatorSetVoltage(
         return status;
     }
 
-    regulator->VoltageKnown = 1;
+    regulator->SelectorState = PlatformRegulatorSelectorDriven;
     regulator->Microvolts = chosen->Microvolts;
     return __RegulatorWaitUs(regulator, description->SettlingTimeUs);
 }
@@ -639,10 +683,9 @@ __RegulatorVisit(
     regulator->Node = node->NodeOffset;
     regulator->Name = node->Name;
     regulator->Description = description;
-    regulator->On = description.AlwaysOn || description.BootOn || !description.Enable.Present;
-    if (description.Type == FdtRegulatorFixed && description.MinimumMicrovolts != 0) {
-        regulator->VoltageKnown = 1;
-        regulator->Microvolts = description.MinimumMicrovolts;
+    regulator->OutputState = PlatformRegulatorOutputAssumedOff;
+    if (description.AlwaysOn || description.BootOn || !description.Enable.Present) {
+        regulator->OutputState = PlatformRegulatorOutputAssumedOn;
     }
 
     usched_mtx_lock(&walk->Bus->Lock);

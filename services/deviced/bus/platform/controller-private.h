@@ -60,10 +60,20 @@ struct PlatformControllerClockState {
 };
 
 /**
+ * @brief Whether a controller's device still takes requests.
+ */
+enum PlatformControllerState {
+    // The driver answers the requests sent for the controller.
+    PlatformControllerWorking,
+    // The device was removed, or its driver was found gone. No more requests
+    // are sent, and the record is freed once no consumer uses it.
+    PlatformControllerEnded
+};
+
+/**
  * @brief Record of a device that works as a GPIO and or clock controller.
- * Kinds holds the enabled DEVICE_CONTROLLER_* bits. Ended is set when the
- * device is removed or its driver was found gone. An ended record sends no
- * more requests, and is freed once no consumer uses it.
+ * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
+ * PlatformControllerWorking and only ever changes to PlatformControllerEnded.
  * The record stays at one address, because owner registrations point into it.
  */
 struct PlatformController {
@@ -71,7 +81,7 @@ struct PlatformController {
     struct PlatformControllerTarget     Target;
     uuid_t                              Principal;
     uint32_t                            Kinds;
-    int                                 Ended;
+    enum PlatformControllerState        State;
     uint32_t                            GpioNode;
     uint32_t                            GpioUsers;
     uint32_t                            ClockNodeCount;
@@ -93,6 +103,20 @@ oserr_t
 PlatformControllerCheckResult(
     _In_ struct PlatformController* controller,
     _In_ oserr_t                    status);
+
+/**
+ * @brief Find the controller that has GPIO enabled for a node. A controller
+ * that has ended is found as well, since its users may still have to leave.
+ * The caller must hold Bus->Lock.
+ *
+ * @param bus Bus whose devices are searched.
+ * @param gpioNode Firmware node offset of the GPIO controller.
+ * @return The controller, or NULL when no device has enabled GPIO for the node.
+ */
+struct PlatformController*
+PlatformGpioFindController(
+    _In_ struct PlatformBus* bus,
+    _In_ uint32_t            gpioNode);
 
 /**
  * @brief Register a clock owner for the clock node and for every clock route

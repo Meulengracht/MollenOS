@@ -27,8 +27,8 @@
 #include "controller-private.h"
 #include "gpio.h"
 
-static struct PlatformController*
-__FindGpioController(
+struct PlatformController*
+PlatformGpioFindController(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            gpioNode)
 {
@@ -49,12 +49,12 @@ __GpioController(
     _In_  uint32_t                    gpioNode,
     _Out_ struct PlatformController** controllerOut)
 {
-    struct PlatformController* controller = __FindGpioController(bus, gpioNode);
+    struct PlatformController* controller = PlatformGpioFindController(bus, gpioNode);
 
     if (controller == NULL) {
         return OS_ENOENT;
     }
-    if (controller->Ended) {
+    if (controller->State == PlatformControllerEnded) {
         return OS_ENOTCONNECTED;
     }
     *controllerOut = controller;
@@ -149,9 +149,9 @@ PlatformGpioIsReady(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            controller)
 {
-    struct PlatformController* gpio = __FindGpioController(bus, controller);
+    struct PlatformController* gpio = PlatformGpioFindController(bus, controller);
 
-    return gpio != NULL && !gpio->Ended;
+    return gpio != NULL && gpio->State == PlatformControllerWorking;
 }
 
 oserr_t
@@ -179,7 +179,7 @@ PlatformGpioRemoveUser(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            controller)
 {
-    struct PlatformController* gpio = __FindGpioController(bus, controller);
+    struct PlatformController* gpio = PlatformGpioFindController(bus, controller);
 
     if (gpio == NULL || gpio->GpioUsers == 0) {
         ERROR("PlatformGpioRemoveUser: GPIO node %u has no user to remove", controller);

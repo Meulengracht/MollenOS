@@ -120,7 +120,7 @@ PlatformPrepareDma(
     oserr_t                 status;
 
     usched_mtx_lock(&bus->Lock);
-    if (bus->Removing || !PlatformIsActivationReady(entry) || bus->DeviceId == UUID_INVALID) {
+    if (bus->Removing || !PlatformIsPrepared(entry) || bus->DeviceId == UUID_INVALID) {
         TRACE("PlatformPrepareDma: node %u bus %u is removing or not ready for DMA",
               entry->Firmware.FirmwareNode, bus->DeviceId);
         usched_mtx_unlock(&bus->Lock);
@@ -138,7 +138,7 @@ PlatformPrepareDma(
     // already prepared the device before letting it start DMA. Internal callers
     // can pass UUID_INVALID once they have done their own checks.
     if (principal != UUID_INVALID) {
-        status = PlatformActivationControl(entry, principal, DevicePrepare);
+        status = PlatformDeviceSetStage(entry, principal, DevicePrepare);
         if (status != OS_EOK) {
             ERROR("PlatformPrepareDma: node %u preparation for principal %u failed (%u)",
                   entry->Firmware.FirmwareNode, principal, status);
