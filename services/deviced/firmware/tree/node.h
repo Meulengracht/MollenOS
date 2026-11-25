@@ -23,7 +23,7 @@
 #ifndef __FIRMWARE_NODE_H__
 #define __FIRMWARE_NODE_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 #include <ddk/devices/firmware-node.h>
 
 /**

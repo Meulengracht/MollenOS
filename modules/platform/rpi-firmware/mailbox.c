@@ -115,7 +115,7 @@ __WarnDropped(
 {
     uint32_t heldBack;
 
-    if (RpiLogShouldWrite(&mailbox->DrainLimit, 0, word, RpiFailureWrongAnswer, &heldBack)) {
+    if (RpiLogShouldWrite(&mailbox->DrainLimit, 0, word, (uint32_t)RpiFailureWrongAnswer, &heldBack)) {
         WARNING("RPI-FW: dropped mailbox answer 0x%08x that belongs to no call, %u repeats not logged",
             word, heldBack);
     }

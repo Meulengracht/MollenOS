@@ -87,7 +87,7 @@ PlatformDependencyRegisterLocked(
 {
     struct PlatformDependencyOwner* owner;
 
-    if (bus->Removing) {
+    if (bus->State == PlatformBusRemoving) {
         WARNING("PlatformDependencyRegister: node %u cannot register during bus removal (%u)",
                 hostNode, OS_EBUSY);
         return OS_EBUSY;

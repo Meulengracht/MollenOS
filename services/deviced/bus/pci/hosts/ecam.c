@@ -24,7 +24,7 @@
 #include <ddk/utils.h>
 #include <bus/pci/hosts/ecam.h>
 #include <bus/pci/host-private.h>
-#include <firmware/pci.h>
+#include <firmware/bindings/pci.h>
 #include <core/io.h>
 #include <stdlib.h>
 #include <string.h>

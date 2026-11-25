@@ -262,7 +262,7 @@ __LogReleaseFailure(
 {
     uint32_t heldBack;
 
-    if (RpiLogShouldWrite(&firmware->ReleaseLimit, (uint32_t)oserr, step, RpiFailureNone, &heldBack)) {
+    if (RpiLogShouldWrite(&firmware->ReleaseLimit, 0, step, (uint32_t)oserr, &heldBack)) {
         ERROR("RPI-FW %u: %s: %u, %u repeats not logged", firmware->DeviceId, text, oserr, heldBack);
     }
 }

@@ -35,7 +35,7 @@
 #include <ddk/utils.h>
 #include <devices.h>
 #include <discover.h>
-#include <firmware/controllers.h>
+#include <firmware/bindings/controllers.h>
 #include <stdlib.h>
 
 #include "private.h"

@@ -14,12 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding of GPIO line references. See firmware/gpio.h.
+ * Firmware decoding of GPIO line references. See firmware/bindings/gpio.h.
  */
 
-#include <firmware/gpio.h>
+#include <firmware/bindings/gpio.h>
 #include <ddk/utils.h>
-#include "decode-log.h"
+#include <firmware/tree/decode-log.h>
 #include <string.h>
 
 oserr_t

@@ -36,24 +36,22 @@ RpiFailureText(
         case RpiFailureParseError:     return "firmware could not parse the request";
         case RpiFailureBufferCode:     return "unknown buffer code";
         case RpiFailureNotAnswered:    return "tag not answered";
-        case RpiFailureShortAnswer:    return "answer shorter than expected";
         case RpiFailureLongAnswer:     return "answer longer than the buffer";
         case RpiFailureGpioStatus:     return "firmware did not clear the gpio field";
         case RpiFailureClockMismatch:  return "answer names another clock";
         case RpiFailureClockMissing:   return "firmware has no such clock";
-        case RpiFailureClockUnchanged: return "clock kept its old state";
         default:                       return "unknown failure";
     }
 }
 
 bool
 RpiLogFirstTime(
-    _In_ RpiLogNotes_t*        notes,
-    _In_ uint32_t              tag,
-    _In_ enum RpiFailureReason reason)
+    _In_ RpiLogNotes_t*  notes,
+    _In_ uint32_t        tag,
+    _In_ enum RpiLogNote note)
 {
     for (uint32_t i = 0; i < notes->Count; i++) {
-        if (notes->Tags[i] == tag && notes->Reasons[i] == reason) {
+        if (notes->Tags[i] == tag && notes->Notes[i] == note) {
             return false;
         }
     }
@@ -61,22 +59,22 @@ RpiLogFirstTime(
         return false;
     }
     notes->Tags[notes->Count] = tag;
-    notes->Reasons[notes->Count] = reason;
+    notes->Notes[notes->Count] = note;
     notes->Count++;
     return true;
 }
 
 bool
 RpiLogShouldWrite(
-    _In_  RpiLogLimit_t*        limit,
-    _In_  uint32_t              tag,
-    _In_  uint32_t              target,
-    _In_  enum RpiFailureReason reason,
-    _Out_ uint32_t*             heldBackOut)
+    _In_  RpiLogLimit_t* limit,
+    _In_  uint32_t       tag,
+    _In_  uint32_t       target,
+    _In_  uint32_t       cause,
+    _Out_ uint32_t*      heldBackOut)
 {
     uint64_t now = DDKGetTimeUs(OSTimeSource_MONOTONIC);
 
-    if (limit->Used && limit->Tag == tag && limit->Target == target && limit->Reason == reason &&
+    if (limit->Used && limit->Tag == tag && limit->Target == target && limit->Cause == cause &&
         now - limit->LastUs < RPI_LOG_REPEAT_INTERVAL_US) {
         limit->HeldBack++;
         return false;
@@ -86,7 +84,7 @@ RpiLogShouldWrite(
     limit->Used = true;
     limit->Tag = tag;
     limit->Target = target;
-    limit->Reason = reason;
+    limit->Cause = cause;
     limit->LastUs = now;
     limit->HeldBack = 0;
     return true;
@@ -104,7 +102,7 @@ RpiLogFailure(
 {
     uint32_t heldBack;
 
-    if (!RpiLogShouldWrite(limit, tag, target, failure->Reason, &heldBack)) {
+    if (!RpiLogShouldWrite(limit, tag, target, (uint32_t)failure->Reason, &heldBack)) {
         return;
     }
 

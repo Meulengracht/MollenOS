@@ -28,7 +28,7 @@
 #include <bus/pci/strings.h>
 #include <core/io.h>
 #include <device-bus.h>
-#include <firmware/pci.h>
+#include <firmware/bindings/pci.h>
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/bus.h>
 #include <os/types/interrupt_controller.h>

@@ -27,7 +27,7 @@
 #include <bus/pci/config.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/strings.h>
-#include <firmware/pci.h>
+#include <firmware/bindings/pci.h>
 #include <ddk/devices/bus.h>
 #include <ddk/utils.h>
 #include <stdlib.h>

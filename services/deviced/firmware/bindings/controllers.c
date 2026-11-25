@@ -20,10 +20,10 @@
  * clock routes of the driver manifest, which the caller passes in.
  */
 
-#include <firmware/controllers.h>
-#include <firmware/gpio.h>
+#include <firmware/bindings/controllers.h>
+#include <firmware/bindings/gpio.h>
 #include <ddk/utils.h>
-#include "decode-log.h"
+#include <firmware/tree/decode-log.h>
 #include <string.h>
 
 /**

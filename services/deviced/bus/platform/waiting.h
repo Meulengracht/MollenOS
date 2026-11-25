@@ -55,7 +55,8 @@ PlatformWaitingCheckLocked(
 
 /**
  * @brief Hand waiting devices to their drivers once nothing is missing.
- * Clears Waiting and queues a job that enables driver binding. Binding cannot
+ * Sets Binding to PlatformBindingAllowed and queues a job that enables driver
+ * binding. Binding cannot
  * run here, because the caller holds Bus->Lock and possibly the DMA lock, and
  * binding takes both. The caller must hold Bus->Lock.
  *

@@ -18,8 +18,8 @@
 
 #include <ddk/utils.h>
 #include <core/io.h>
-#include <firmware/ethernet.h>
-#include <firmware/node.h>
+#include <firmware/bindings/ethernet.h>
+#include <firmware/tree/node.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ddk/types/interrupt-pci.h>
@@ -49,7 +49,7 @@ __PlatformAddReference(
     // Hold the lock while checking removal and updating the count, so removal
     // cannot start between these two operations.
     usched_mtx_lock(&bus->Lock);
-    if (bus->Removing) {
+    if (bus->State == PlatformBusRemoving) {
         // Reject new references once removal starts, since the saved records
         // may be destroyed.
         TRACE("__PlatformAddReference: node %u bus %u is being removed",
@@ -172,7 +172,7 @@ __PlatformControl(
     // must be serialized with each other and with publication and removal.
     // Check each request's buffer size before reading its contents.
     usched_mtx_lock(&bus->Lock);
-    if (bus->Removing) {
+    if (bus->State == PlatformBusRemoving) {
         TRACE("__PlatformControl: node %u bus %u request %u rejected during removal",
               entry->Firmware.FirmwareNode, bus->DeviceId, request);
         status = OS_EBUSY;
@@ -390,8 +390,11 @@ __PublishEntry(
         // to a driver yet. Decide and mark it under the lock, so an owner that
         // registers from now on sees the mark and releases it.
         usched_mtx_lock(&bus->Lock);
-        entry->Waiting = PlatformWaitingCheckLocked(entry, PlatformWaitingLogTrace);
-        waiting = entry->Waiting;
+        entry->Binding = PlatformBindingAllowed;
+        if (PlatformWaitingCheckLocked(entry, PlatformWaitingLogTrace)) {
+            entry->Binding = PlatformBindingWaiting;
+        }
+        waiting = entry->Binding == PlatformBindingWaiting;
         usched_mtx_unlock(&bus->Lock);
     }
     
@@ -414,7 +417,7 @@ __PublishEntry(
     // group enables it with the rest of the bus.
     if (waiting) {
         usched_mtx_lock(&bus->Lock);
-        waiting = entry->Waiting;
+        waiting = entry->Binding == PlatformBindingWaiting;
         usched_mtx_unlock(&bus->Lock);
         if (!waiting) {
             status = DmPublicationAllowBinding(&bus->Publication, entry->DeviceId);
@@ -436,7 +439,7 @@ PlatformBusPublish(
     oserr_t               status;
     oserr_t               cleanup;
 
-    if (bus->Removing) {
+    if (bus->State == PlatformBusRemoving) {
         TRACE("PlatformBusPublish: bus %u is being removed", bus->DeviceId);
         return OS_EBUSY;
     }
@@ -551,7 +554,7 @@ PlatformBusDestroy(
         usched_mtx_unlock(&bus->Lock);
         return OS_EBUSY;
     }
-    bus->Removing = 1;
+    bus->State = PlatformBusRemoving;
     usched_mtx_unlock(&bus->Lock);
     
     status = DmPublicationRemove(&bus->Publication);

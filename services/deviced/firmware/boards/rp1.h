@@ -19,7 +19,7 @@
 #ifndef __FIRMWARE_RP1_H__
 #define __FIRMWARE_RP1_H__
 
-#include <firmware/pci.h>
+#include <firmware/bindings/pci.h>
 #include <dma-types.h>
 
 #define FDT_RP1_MAX_REGISTERS   8

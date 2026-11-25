@@ -22,7 +22,7 @@
 #ifndef __DEVICED_PLATFORM_CONTROLLER_PRIVATE_H__
 #define __DEVICED_PLATFORM_CONTROLLER_PRIVATE_H__
 
-#include <firmware/controllers.h>
+#include <firmware/bindings/controllers.h>
 
 #include "private.h"
 #include "controller-calls.h"

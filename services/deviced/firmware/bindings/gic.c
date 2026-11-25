@@ -17,8 +17,8 @@
  */
 
 //#define __TRACE
-#include <firmware/resources.h>
-#include <firmware/interrupt.h>
+#include <firmware/tree/resources.h>
+#include <firmware/bindings/interrupt.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/utils.h>
 

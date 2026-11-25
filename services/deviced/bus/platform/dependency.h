@@ -19,7 +19,7 @@
  * Terms used across the platform bus:
  * - Dependency: something a device needs before its driver can use it, such
  *   as a clock, a supply or a reset line. The firmware decoder lists them in
- *   the device's dependency plan (firmware/dependencies.h).
+ *   the device's dependency plan (firmware/bindings/dependencies.h).
  * - Owner: the code that switches the dependencies of one firmware node. It
  *   registers a table of operations for that node.
  * - Token: what an owner's Acquire returns for one device's use of one
@@ -35,7 +35,7 @@
 #ifndef __DEVICED_PLATFORM_DEPENDENCY_H__
 #define __DEVICED_PLATFORM_DEPENDENCY_H__
 
-#include <firmware/dependencies.h>
+#include <firmware/bindings/dependencies.h>
 
 struct PlatformBus;
 

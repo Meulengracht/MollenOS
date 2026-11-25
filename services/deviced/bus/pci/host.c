@@ -24,7 +24,7 @@
 #include <bus/pci/device.h>
 #include <bus/pci/function.h>
 #include <bus/pci/publish.h>
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 #include <core/io.h>
 #include <ddk/utils.h>
 #include <stdlib.h>

@@ -17,9 +17,9 @@
  */
 
 //#define __TRACE
-#include <firmware/pci.h>
-#include <firmware/tree.h>
-#include <firmware/bcm.h>
+#include <firmware/bindings/pci.h>
+#include <firmware/tree/tree.h>
+#include <firmware/boards/bcm.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 #include <string.h>

@@ -18,8 +18,8 @@
  */
 
 #include <fdt/board.h>
-#include <firmware/board-dma.h>
-#include <firmware/dma.h>
+#include <firmware/boards/board-dma.h>
+#include <firmware/bindings/dma.h>
 #include <ddk/utils.h>
 
 oserr_t

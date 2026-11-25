@@ -29,7 +29,7 @@
  */
 
 #include <ddk/utils.h>
-#include <firmware/decode-log.h>
+#include <firmware/tree/decode-log.h>
 #include <stdlib.h>
 #include <string.h>
 

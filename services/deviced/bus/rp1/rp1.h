@@ -29,7 +29,7 @@
 #include <os/usched/mutex.h>
 #include <stdatomic.h>
 
-#include <firmware/rp1.h>
+#include <firmware/boards/rp1.h>
 #include <bus/pci/bars.h>
 
 #define RP1_VENDOR_ID        0x1de4

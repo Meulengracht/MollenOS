@@ -19,7 +19,7 @@
 #include <ddk/firmware.h>
 #include <ddk/utils.h>
 
-#include "tree-private.h"
+#include <firmware/tree/tree-private.h>
 
 static struct {
     const void*       Blob;

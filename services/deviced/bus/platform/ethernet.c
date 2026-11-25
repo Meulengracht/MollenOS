@@ -22,7 +22,7 @@
  */
 
 #include <ddk/utils.h>
-#include <firmware/ethernet.h>
+#include <firmware/bindings/ethernet.h>
 
 #include "private.h"
 #include "ethernet.h"

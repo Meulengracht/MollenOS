@@ -18,11 +18,11 @@
  */
 
 //#define __TRACE
-#include <firmware/board-dma.h>
-#include <firmware/dma.h>
-#include <firmware/pci.h>
-#include <firmware/resources.h>
-#include <firmware/tree.h>
+#include <firmware/boards/board-dma.h>
+#include <firmware/bindings/dma.h>
+#include <firmware/bindings/pci.h>
+#include <firmware/tree/resources.h>
+#include <firmware/tree/tree.h>
 #include <ddk/utils.h>
 
 // Known PCI hosts sometimes omit device_type = "pci". Fall back to the

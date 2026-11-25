@@ -22,7 +22,7 @@
  * produce the same bytes.
  */
 
-#include <firmware/node.h>
+#include <firmware/tree/node.h>
 #include <ddk/utils.h>
 #include <string.h>
 

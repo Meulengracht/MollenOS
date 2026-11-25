@@ -20,10 +20,10 @@
  */
 
 #include <ddk/utils.h>
-#include <firmware/regulators.h>
+#include <firmware/bindings/regulators.h>
 #include <string.h>
 
-#include "decode-log.h"
+#include <firmware/tree/decode-log.h>
 
 // Properties every supported regulator may carry without changing behaviour.
 static const char* const g_commonProperties[] = {

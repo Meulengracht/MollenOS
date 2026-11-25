@@ -125,7 +125,7 @@ RpiClockSetEnabled(
     // firmware does not really stop a clock that is switched off, so an
     // answer with the old state is shown once and is not an error.
     if (oserr == OS_EOK && ((request.Value[__VALUE_STATE] & __STATE_ON) != 0) != enabled &&
-        RpiLogFirstTime(&firmware->Notes, request.Tag, RpiFailureClockUnchanged)) {
+        RpiLogFirstTime(&firmware->Notes, request.Tag, RpiNoteClockUnchanged)) {
         NOTICE("RPI-FW %u: clock %u answered state 0x%x after switching it %s", firmware->DeviceId, clock,
             request.Value[__VALUE_STATE], enabled ? "on" : "off");
     }

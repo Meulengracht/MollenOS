@@ -19,7 +19,7 @@
 #ifndef __FIRMWARE_PLATFORM_H__
 #define __FIRMWARE_PLATFORM_H__
 
-#include <firmware/resources.h>
+#include <firmware/tree/resources.h>
 #include <ddk/devices/platform.h>
 
 /**

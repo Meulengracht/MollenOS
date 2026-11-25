@@ -22,8 +22,8 @@
 #include <bus/rp1/rp1.h>
 #include <bus/rp1/runtime-private.h>
 #include <bus/pci/device.h>
-#include <firmware/ethernet.h>
-#include <firmware/dependencies.h>
+#include <firmware/bindings/ethernet.h>
+#include <firmware/bindings/dependencies.h>
 #include <core/io.h>
 #include <stdlib.h>
 #include <string.h>

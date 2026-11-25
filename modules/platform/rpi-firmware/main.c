@@ -245,8 +245,7 @@ __DisableControllers(
     // OS_EBUSY means another device still holds a clock or a line.
     oserr = DeviceControllerDisable(deviceId, device->EnabledKinds);
     if (oserr != OS_EOK && oserr != OS_ENOENT) {
-        if (RpiLogShouldWrite(&device->DisableLimit, (uint32_t)oserr, device->EnabledKinds, RpiFailureNone,
-                &heldBack)) {
+        if (RpiLogShouldWrite(&device->DisableLimit, 0, device->EnabledKinds, (uint32_t)oserr, &heldBack)) {
             WARNING("RPI-FW %u: disabling the controllers failed: %u, the device keeps serving, %u repeats not logged",
                 deviceId, oserr, heldBack);
         }

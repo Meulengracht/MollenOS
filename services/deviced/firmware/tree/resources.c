@@ -21,8 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "decode-log.h"
-#include "tree-private.h"
+#include <firmware/tree/decode-log.h>
+#include <firmware/tree/tree-private.h>
 
 static int
 __FdtCellCountSupported(

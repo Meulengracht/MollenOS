@@ -20,7 +20,7 @@
 #define __FIRMWARE_PCI_H__
 
 #include <os/osdefs.h>
-#include <firmware/interrupt.h>
+#include <firmware/bindings/interrupt.h>
 #include <fdt/pci.h>
 
 // Forward declarations

@@ -19,7 +19,7 @@
 #ifndef __FIRMWARE_TREE_H__
 #define __FIRMWARE_TREE_H__
 
-#include <firmware/resources.h>
+#include <firmware/tree/resources.h>
 #include <startup.h>
 
 /**

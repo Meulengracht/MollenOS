@@ -16,7 +16,7 @@
  *
  * Supply owners for "regulator-fixed" and "regulator-gpio" nodes.
  *
- * Every regulator of the firmware tree that firmware/regulators.c accepts gets
+ * Every regulator of the firmware tree that firmware/bindings/regulators.c accepts gets
  * a dependency owner when the platform bus starts. The owner drives the
  * regulator's GPIO lines through the internal GPIO line interface (gpio.h), so
  * it only works once a driver has enabled the GPIO controller behind those
@@ -53,7 +53,7 @@
  */
 
 #include <ddk/utils.h>
-#include <firmware/regulators.h>
+#include <firmware/bindings/regulators.h>
 #include <os/usched/job.h>
 #include <stdlib.h>
 #include <time.h>

@@ -18,7 +18,7 @@
  *
  */
 
-#include <firmware/ethernet.h>
+#include <firmware/bindings/ethernet.h>
 #include <string.h>
 
 struct __EthernetChildren {

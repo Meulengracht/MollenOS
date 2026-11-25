@@ -19,7 +19,7 @@
 #include <bus/rp1/ethernet.h>
 #include <bus/pci/device.h>
 #include <core/io.h>
-#include <firmware/ethernet.h>
+#include <firmware/bindings/ethernet.h>
 #include <ddk/utils.h>
 
 oserr_t

@@ -15,13 +15,13 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Decoder of the dependency plan of a platform device. See
- * firmware/dependencies.h.
+ * firmware/bindings/dependencies.h.
  */
 
-#include <firmware/dependencies.h>
-#include <firmware/ethernet.h>
-#include <firmware/gpio.h>
-#include "decode-log.h"
+#include <firmware/bindings/dependencies.h>
+#include <firmware/bindings/ethernet.h>
+#include <firmware/bindings/gpio.h>
+#include <firmware/tree/decode-log.h>
 #include <ddk/utils.h>
 #include <string.h>
 #include <stdio.h>

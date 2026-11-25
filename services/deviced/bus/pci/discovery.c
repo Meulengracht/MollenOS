@@ -36,8 +36,8 @@
 #include <bus/pci/hosts/legacy.h>
 #include <bus/pci/hosts/broadcom/bcm.h>
 
-#include <firmware/pci.h>
-#include <firmware/tree.h>
+#include <firmware/bindings/pci.h>
+#include <firmware/tree/tree.h>
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
 #include <bus/legacy/fixed.h>

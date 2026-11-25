@@ -21,8 +21,8 @@
 #include <ddk/utils.h>
 #include <string.h>
 
-#include <firmware/bcm.h>
-#include <firmware/tree.h>
+#include <firmware/boards/bcm.h>
+#include <firmware/tree/tree.h>
 
 oserr_t
 FdtResolvePciMsi(

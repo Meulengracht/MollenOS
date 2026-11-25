@@ -28,7 +28,7 @@
 #include <bus/pci/host.h>
 #include <bus/rp1/rp1.h>
 #include <bus/platform/platform.h>
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 #include "devices.h"
 #include "discover.h"
 #include <ddk/service.h>

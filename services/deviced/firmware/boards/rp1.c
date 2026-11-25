@@ -17,9 +17,9 @@
  */
 
 //#define __TRACE
-#include <firmware/rp1.h>
-#include <firmware/dma.h>
-#include <firmware/tree.h>
+#include <firmware/boards/rp1.h>
+#include <firmware/bindings/dma.h>
+#include <firmware/tree/tree.h>
 #include <ddk/utils.h>
 #include <string.h>
 

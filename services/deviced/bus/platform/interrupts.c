@@ -222,7 +222,7 @@ __PlatformInterruptReserve(
 
     lease->Principal = principal;
     lease->Allocation = request->Allocation;
-    lease->Attached = 1;
+    lease->State = PlatformInterruptLeaseAttached;
     return OS_EOK;
 }
 
@@ -319,7 +319,7 @@ PlatformInterruptControl(
     }
 
     if (status != OS_EOK) {
-        if (lease == NULL || lease->Attached) {
+        if (lease == NULL || lease->State == PlatformInterruptLeaseAttached) {
             ERROR("PlatformInterruptControl: device %u allocation %u close failed (%u)",
                   entry->DeviceId, request->Allocation, status);
             return status;

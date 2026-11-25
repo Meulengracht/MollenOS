@@ -19,7 +19,7 @@
 #ifndef __DEVICED_PLATFORM_MANAGED_NODES_H__
 #define __DEVICED_PLATFORM_MANAGED_NODES_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 
 /**
  * @brief Check whether the kernel or another bus manages the firmware node.

@@ -16,8 +16,8 @@
  *
  */
 
-#include <firmware/platform.h>
-#include <firmware/interrupt.h>
+#include <firmware/bindings/platform.h>
+#include <firmware/bindings/interrupt.h>
 #include <ddk/utils.h>
 #include <string.h>
 

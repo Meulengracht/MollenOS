@@ -21,7 +21,7 @@
 #ifndef __FIRMWARE_CONTROLLERS_H__
 #define __FIRMWARE_CONTROLLERS_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 #include <ddk/devices/controller.h>
 
 // Marks a node field that names no node.

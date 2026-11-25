@@ -99,7 +99,7 @@ PlatformEnumerate(
     if (result->Outcome == DmStartupComplete) {
         status = PlatformBusPublish(g_platformBus);
         if (status != OS_EOK) {
-            if (g_platformBus->Removing ||
+            if (g_platformBus->State == PlatformBusRemoving ||
                 g_platformBus->Publication.State == DmPublicationRemoving) {
                 WARNING("PlatformEnumerate: platform bus %u publication is waiting for removal (%u)",
                         g_platformBus->DeviceId, status);

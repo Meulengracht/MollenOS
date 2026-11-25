@@ -17,7 +17,7 @@
  */
 
 #include <bus/pci/host-private.h>
-#include <firmware/pci.h>
+#include <firmware/bindings/pci.h>
 #include <ddk/pci/acpi.h>
 #include <stdlib.h>
 

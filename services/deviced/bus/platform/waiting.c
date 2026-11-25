@@ -153,11 +153,12 @@ PlatformWaitingReleaseLocked(
     uuid_t                job;
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (!entry->Waiting || PlatformWaitingCheckLocked(entry, PlatformWaitingLogNone)) {
+        if (entry->Binding != PlatformBindingWaiting ||
+            PlatformWaitingCheckLocked(entry, PlatformWaitingLogNone)) {
             continue;
         }
 
-        entry->Waiting = 0;
+        entry->Binding = PlatformBindingAllowed;
 
         // A device that is still being published has no ID yet. Its publisher
         // sees the cleared flag and enables binding itself.
@@ -191,7 +192,7 @@ PlatformWaitingReport(
     // takes the driver list lock, which must not be taken under Bus->Lock.
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         usched_mtx_lock(&bus->Lock);
-        held = entry->Waiting && !entry->IsBus;
+        held = entry->Binding == PlatformBindingWaiting && !entry->IsBus;
         if (held) {
             memcpy(compatibles, entry->Firmware.Compatibles, entry->Firmware.CompatibleLength);
         }
@@ -212,7 +213,7 @@ PlatformWaitingReport(
         // Log the detail again at NOTICE level, if the device still waits.
         matched++;
         usched_mtx_lock(&bus->Lock);
-        if (entry->Waiting) {
+        if (entry->Binding == PlatformBindingWaiting) {
             PlatformWaitingCheckLocked(entry, PlatformWaitingLogNotice);
         }
         usched_mtx_unlock(&bus->Lock);

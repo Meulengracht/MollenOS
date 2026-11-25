@@ -18,7 +18,7 @@
 
 #include <dma-types.h>
 #include <ddk/utils.h>
-#include <firmware/dma.h>
+#include <firmware/bindings/dma.h>
 
 #include "private.h"
 #include "dma.h"
@@ -65,7 +65,7 @@ PlatformDescribeDma(
     oserr_t               status;
 
     usched_mtx_lock(&entry->Bus->Lock);
-    if (entry->Bus->Removing || entry->Bus->DeviceId == UUID_INVALID) {
+    if (entry->Bus->State == PlatformBusRemoving || entry->Bus->DeviceId == UUID_INVALID) {
         usched_mtx_unlock(&entry->Bus->Lock);
         return OS_EBUSY;
     }
@@ -120,7 +120,7 @@ PlatformPrepareDma(
     oserr_t                 status;
 
     usched_mtx_lock(&bus->Lock);
-    if (bus->Removing || !PlatformIsPrepared(entry) || bus->DeviceId == UUID_INVALID) {
+    if (bus->State == PlatformBusRemoving || !PlatformIsPrepared(entry) || bus->DeviceId == UUID_INVALID) {
         TRACE("PlatformPrepareDma: node %u bus %u is removing or not ready for DMA",
               entry->Firmware.FirmwareNode, bus->DeviceId);
         usched_mtx_unlock(&bus->Lock);

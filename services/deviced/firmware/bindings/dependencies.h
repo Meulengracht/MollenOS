@@ -23,7 +23,7 @@
 #ifndef __FIRMWARE_DEPENDENCIES_H__
 #define __FIRMWARE_DEPENDENCIES_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 
 #define FDT_PLATFORM_MAX_DEPENDENCIES 32
 #define FDT_PLATFORM_MAX_ARGUMENTS    4

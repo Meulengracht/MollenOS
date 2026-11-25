@@ -20,8 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tree-private.h"
-#include "decode-log.h"
+#include <firmware/tree/tree-private.h>
+#include <firmware/tree/decode-log.h>
 
 // Depth of nested quiet sections on this thread. See decode-log.h.
 static _Thread_local unsigned int g_decodeQuietDepth;

@@ -21,7 +21,7 @@
 #ifndef __FIRMWARE_ETHERNET_H__
 #define __FIRMWARE_ETHERNET_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 #include <ddk/devices/ethernet.h>
 
 /**

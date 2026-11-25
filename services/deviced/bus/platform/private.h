@@ -29,8 +29,8 @@
 
 #include <bus/platform/platform.h>
 #include <core/publication.h>
-#include <firmware/dependencies.h>
-#include <firmware/tree.h>
+#include <firmware/bindings/dependencies.h>
+#include <firmware/tree/tree.h>
 #include <dma-types.h>
 
 struct PlatformPreparation;
@@ -42,16 +42,37 @@ struct PlatformRegulator;
 _Static_assert(FDT_PLATFORM_MAX_DEPENDENCIES <= 32, "SupplyManaged needs one bit per plan entry");
 
 /**
+ * @brief Whether the kernel has confirmed the attachment of an interrupt lease.
+ */
+enum PlatformInterruptLeaseState {
+    // Reserved, but the attachment is not confirmed yet. The lease may refer
+    // to a busy group whose process or kind has not been checked. A later
+    // final rejection can release it.
+    PlatformInterruptLeasePending,
+    // The attachment is confirmed, and must stay intact until it is closed.
+    PlatformInterruptLeaseAttached
+};
+
+/**
  * @brief Interrupt allocation and the process responsible for it.
  * The lease keeps device dependencies in use until the kernel attachment closes.
- * Attached is set once attachment is confirmed. An unconfirmed lease may refer
- * to a busy group whose process or kind has not yet been checked. A later final
- * rejection can release that pending lease. Confirmed attachments must stay intact.
+ * An entry without a lease has Allocation set to UUID_INVALID.
  */
 struct PlatformInterruptLease {
-    uuid_t Principal;
-    uuid_t Allocation;
-    int    Attached;
+    uuid_t                           Principal;
+    uuid_t                           Allocation;
+    enum PlatformInterruptLeaseState State;
+};
+
+/**
+ * @brief Whether a device may be given to a driver.
+ */
+enum PlatformBinding {
+    // Nothing holds the device back. Bus nodes are never bound and stay here.
+    PlatformBindingAllowed,
+    // The device is published, but held back from its driver because a
+    // dependency has no owner yet. See waiting.c.
+    PlatformBindingWaiting
 };
 
 /**
@@ -59,8 +80,7 @@ struct PlatformInterruptLease {
  * Resources stores memory-mapped I/O handles. Preparation stores dependency tokens.
  * Stop can release dependencies only after IRQ and DMA references are released.
  * Controller is set while the device works as a GPIO or clock controller for
- * other devices. Waiting is set while the device is held back from its driver
- * because a dependency has no owner yet.
+ * other devices. Binding says whether the device is held back from its driver.
  * SupplyManaged has a bit set for each supply plan entry that the driver runs
  * itself (DeviceSupplyManage), and SupplyPrincipal is that driver. A prepare
  * by another process clears the bits. Removal of the device clears them too.
@@ -82,12 +102,23 @@ struct PlatformEntry {
     uint32_t                      DmaReferences;
     struct PlatformInterruptLease Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
     struct PlatformController*    Controller;
-    int                           Waiting;
+    enum PlatformBinding          Binding;
     uint32_t                      SupplyManaged;
     uuid_t                        SupplyPrincipal;
     struct FdtPlatformDependency* Plan;
     uint32_t                      PlanCount;
     oserr_t                       PlanStatus;
+};
+
+/**
+ * @brief Whether a platform bus still takes requests.
+ */
+enum PlatformBusState {
+    // Devices can be published, prepared and used.
+    PlatformBusActive,
+    // PlatformBusDestroy has started. New references and requests are
+    // refused, because the device records may be freed.
+    PlatformBusRemoving
 };
 
 /**
@@ -104,7 +135,7 @@ struct PlatformBus {
     uuid_t                          DeviceId;
     atomic_uint                     References;
     struct usched_mtx               Lock;
-    int                             Removing;
+    enum PlatformBusState           State;
     struct PlatformDependencyOwner* Owners;
     struct PlatformRegulator*       Regulators;
 };

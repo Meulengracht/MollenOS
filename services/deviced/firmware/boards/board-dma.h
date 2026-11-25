@@ -20,8 +20,8 @@
 #ifndef __FIRMWARE_BOARD_DMA_H__
 #define __FIRMWARE_BOARD_DMA_H__
 
-#include <firmware/dma.h>
-#include <firmware/tree.h>
+#include <firmware/bindings/dma.h>
+#include <firmware/tree/tree.h>
 
 /**
  * @brief Look up a board DMA fallback route when a device's parent bus omits dma-ranges.

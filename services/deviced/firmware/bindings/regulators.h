@@ -21,7 +21,7 @@
 #ifndef __FIRMWARE_REGULATORS_H__
 #define __FIRMWARE_REGULATORS_H__
 
-#include <firmware/gpio.h>
+#include <firmware/bindings/gpio.h>
 
 // Entries a "states" table may have. The bundled trees use two.
 #define FDT_REGULATOR_MAX_STATES 8

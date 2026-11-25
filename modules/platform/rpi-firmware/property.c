@@ -134,7 +134,7 @@ RpiPropertyCall(
     // An accepted answer without bit 31 is shown once per tag at WARNING
     // level, so every board run shows it together with the tag code.
     if (!request->Answered) {
-        if (RpiLogFirstTime(notes, request->Tag, RpiFailureNotAnswered)) {
+        if (RpiLogFirstTime(notes, request->Tag, RpiNoteTagNotAnswered)) {
             WARNING("RPI-FW: tag 0x%08x answered with tag code 0x%08x (bit 31 clear), deciding by the gpio field",
                 request->Tag, ((const volatile uint32_t*)data)[__WORD_TAG_CODE]);
         }
@@ -144,7 +144,7 @@ RpiPropertyCall(
     // Linux checks no answer lengths. The caller decides by the fields, and
     // a short length is only shown once, for hardware bring-up.
     if (request->AnswerLength < request->AnswerWords * sizeof(uint32_t) &&
-        RpiLogFirstTime(notes, request->Tag, RpiFailureShortAnswer)) {
+        RpiLogFirstTime(notes, request->Tag, RpiNoteShortAnswer)) {
         NOTICE("RPI-FW: tag 0x%08x answered with %u bytes, %u expected, deciding by the fields",
             request->Tag, request->AnswerLength, request->AnswerWords * (uint32_t)sizeof(uint32_t));
     }

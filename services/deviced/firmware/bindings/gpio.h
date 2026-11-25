@@ -21,7 +21,7 @@
 #ifndef __FIRMWARE_GPIO_H__
 #define __FIRMWARE_GPIO_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 
 // Bit 0 of a GPIO reference's flags cell: the line is active low.
 #define FDT_GPIO_ACTIVE_LOW   0x1U

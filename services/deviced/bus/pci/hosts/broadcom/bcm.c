@@ -24,7 +24,7 @@
 #include <bus/pci/dma.h>
 #include <bus/pci/registers.h>
 #include <bus/pci/hosts/broadcom/bcm.h>
-#include <firmware/dma.h>
+#include <firmware/bindings/dma.h>
 #include <ddk/utils.h>
 #include <string.h>
 #include <time.h>

@@ -19,7 +19,7 @@
 #ifndef __FIRMWARE_RESOURCES_H__
 #define __FIRMWARE_RESOURCES_H__
 
-#include <firmware/reader.h>
+#include <firmware/tree/reader.h>
 
 /**
  * @brief Parsed resource properties and register information for one tree node.

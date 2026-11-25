@@ -19,7 +19,7 @@
 #ifndef __FIRMWARE_BCM_H__
 #define __FIRMWARE_BCM_H__
 
-#include <firmware/pci.h>
+#include <firmware/bindings/pci.h>
 
 /**
  * @brief Registers and settings needed to reset and clock a Broadcom PCI host.

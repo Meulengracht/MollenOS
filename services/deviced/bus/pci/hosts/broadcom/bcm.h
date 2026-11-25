@@ -23,7 +23,7 @@
 
 #include <bus/pci/host.h>
 #include <ddk/io.h>
-#include <firmware/bcm.h>
+#include <firmware/boards/bcm.h>
 #include <threads.h>
 
 // Forward declarations

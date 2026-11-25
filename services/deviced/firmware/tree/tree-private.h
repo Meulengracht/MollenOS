@@ -19,7 +19,7 @@
 #ifndef __FIRMWARE_TREE_PRIVATE_H__
 #define __FIRMWARE_TREE_PRIVATE_H__
 
-#include <firmware/tree.h>
+#include <firmware/tree/tree.h>
 #include <stdatomic.h>
 
 /**
