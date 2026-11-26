@@ -40,7 +40,7 @@
  * Locking:
  * - g_lock serializes registration, unregistration, cleanup and unload.
  *   These call deviced and may hold the lock for a long time.
- * - g_serviceLock protects g_devices and the Serving flag of each device.
+ * - g_serviceLock protects g_devices and the State of each device.
  *   A GPIO or clock request holds it while it runs (RpiDeviceLockServing
  *   and RpiDeviceUnlock, called from service.c), so stopping to serve
  *   waits for a running request. It is never held across a call to deviced,
@@ -73,22 +73,42 @@ extern gracht_server_t* __crt_get_module_server(void);
 #define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)
 
 /**
+ * @brief Where one registered device is in its life. Each state says whether
+ * requests reach the services and whether a teardown waits for the cleanup
+ * job.
+ */
+enum __FirmwareDeviceState {
+    // Not serving, and no teardown waits. A new device (calloc) is here while
+    // __StartDevice sets it up. __StopDevice also passes through here after it
+    // stopped serving, until the release finishes or fails.
+    __FirmwareDeviceIdle = 0,
+    // Requests reach the services. A teardown that fails moves to
+    // __FirmwareDeviceServingUntilDisabled. __StopDevice moves to
+    // __FirmwareDeviceIdle once Disable succeeded.
+    __FirmwareDeviceServing,
+    // Teardown failed before Disable succeeded. deviced may still send
+    // requests, so the device still serves them. The cleanup job retries.
+    // Once Disable succeeds, __StopDevice moves to __FirmwareDeviceReleasePending.
+    __FirmwareDeviceServingUntilDisabled,
+    // The device no longer serves, but releasing its firmware resources has
+    // not finished. The cleanup job retries until the device is freed.
+    __FirmwareDeviceReleasePending
+};
+
+/**
  * @brief One registered mailbox device.
- * Header is keyed by the deviced device ID. Serving is changed under both
+ * Header is keyed by the deviced device ID. State is changed under both
  * g_lock and g_serviceLock. Everything else is used under g_lock only.
  */
 struct __FirmwareDevice {
-    element_t     Header;
-    RpiFirmware_t Firmware;
+    element_t                  Header;
+    RpiFirmware_t              Firmware;
     // DEVICE_CONTROLLER_* kinds deviced accepted and that are not disabled yet.
-    uint32_t      EnabledKinds;
-    // Requests for this device reach the services.
-    bool          Serving;
-    // Teardown has started and did not finish yet.
-    bool          InCleanup;
+    uint32_t                   EnabledKinds;
+    enum __FirmwareDeviceState State;
     // Repeat check for the Disable failure line, which the cleanup job may
     // hit once a second while another device holds a clock.
-    RpiLogLimit_t DisableLimit;
+    RpiLogLimit_t              DisableLimit;
 };
 
 static list_t            g_devices = LIST_INIT;
@@ -100,15 +120,48 @@ static bool              g_protocolsRegistered;
 /////////////////////////////////////////////////////////////////////////////
 // Device list and serving state.
 
+// Requests reach the services in these two states. g_serviceLock or g_lock
+// must be held.
+static bool
+__IsServing(
+    _In_ const struct __FirmwareDevice* device)
+{
+    return device->State == __FirmwareDeviceServing ||
+        device->State == __FirmwareDeviceServingUntilDisabled;
+}
+
+// The cleanup job retries the teardown in these two states. g_lock must be
+// held.
+static bool
+__CleanupPending(
+    _In_ const struct __FirmwareDevice* device)
+{
+    return device->State == __FirmwareDeviceServingUntilDisabled ||
+        device->State == __FirmwareDeviceReleasePending;
+}
+
 static void
-__SetServing(
-    _In_ struct __FirmwareDevice* device,
-    _In_ bool                     serving)
+__SetState(
+    _In_ struct __FirmwareDevice*   device,
+    _In_ enum __FirmwareDeviceState state)
 {
     // Taking g_serviceLock waits for a request that still runs.
     usched_mtx_lock(&g_serviceLock);
-    device->Serving = serving;
+    device->State = state;
     usched_mtx_unlock(&g_serviceLock);
+}
+
+// Hands a device whose teardown did not finish to the cleanup job. A device
+// that still serves keeps serving until Disable succeeds.
+static void
+__MarkForCleanup(
+    _In_ struct __FirmwareDevice* device)
+{
+    if (device->State == __FirmwareDeviceServing) {
+        __SetState(device, __FirmwareDeviceServingUntilDisabled);
+    } else if (device->State == __FirmwareDeviceIdle) {
+        __SetState(device, __FirmwareDeviceReleasePending);
+    }
 }
 
 static void
@@ -147,7 +200,7 @@ RpiDeviceLockServing(
     // always has one RpiDeviceUnlock to make.
     usched_mtx_lock(&g_serviceLock);
     device = __FindDevice(deviceId);
-    if (device == NULL || !device->Serving) {
+    if (device == NULL || !__IsServing(device)) {
         return NULL;
     }
     return &device->Firmware;
@@ -296,7 +349,7 @@ __StartDevice(
         return oserr;
     }
 
-    __SetServing(device, true);
+    __SetState(device, __FirmwareDeviceServing);
     oserr = __EnableControllers(device);
     if (oserr != OS_EOK) {
         return oserr;
@@ -320,8 +373,12 @@ __StopDevice(
         return oserr;
     }
 
-    if (device->Serving) {
-        __SetServing(device, false);
+    // A device whose teardown already waits for the cleanup job keeps that
+    // mark, so it stays visible as a retry.
+    if (device->State == __FirmwareDeviceServing) {
+        __SetState(device, __FirmwareDeviceIdle);
+    } else if (device->State == __FirmwareDeviceServingUntilDisabled) {
+        __SetState(device, __FirmwareDeviceReleasePending);
     }
     return RpiFirmwareRelease(&device->Firmware);
 }
@@ -337,10 +394,10 @@ __ReleaseDevice(
 
     oserr = __StopDevice(device);
     if (oserr != OS_EOK) {
-        if (!device->InCleanup) {
+        if (!__CleanupPending(device)) {
             WARNING("RPI-FW %u: teardown did not finish (%u), the cleanup job retries it", deviceId, oserr);
         }
-        device->InCleanup = true;
+        __MarkForCleanup(device);
         return oserr;
     }
 
@@ -362,7 +419,7 @@ __RetryCleanup(void)
         struct __FirmwareDevice* device = element->value;
 
         next = element->next;
-        if (device->InCleanup) {
+        if (__CleanupPending(device)) {
             (void)__ReleaseDevice(device);
         }
     }
@@ -492,7 +549,7 @@ RpiDeviceReleaseAll(void)
     usched_mtx_lock(&g_lock);
     _foreach(element, &g_devices) {
         struct __FirmwareDevice* device = element->value;
-        device->InCleanup = true;
+        __MarkForCleanup(device);
     }
     __RetryCleanup();
     _foreach(element, &g_devices) {
