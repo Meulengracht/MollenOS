@@ -104,6 +104,9 @@ struct RpiKernelInformation {
 
 // Borrowed property data stays valid until the firmware DTB has been copied.
 // Resolved physical ranges are inserted as reg properties in the copied DTB.
+// AddressCells and SizeCells are the parent's counts. They describe the
+// alloc-ranges tuples and the inserted reg. Length and Alignment are already
+// decoded numbers, whatever width the size and alignment properties used.
 struct RpiDynamicReservation {
     const unsigned char* InsertBefore;
     const unsigned char* AllocRanges;

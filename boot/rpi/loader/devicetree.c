@@ -423,6 +423,29 @@ __ValidateReservedMemoryNode(
     return OS_EOK;
 }
 
+/**
+ * Reads the size or alignment property of a dynamic reservation.
+ *
+ * Both properties hold one plain number. Its width does not change its
+ * meaning, so the value is read by the property's own length: 4 bytes (one
+ * cell) or 8 bytes (two cells). The parent's #size-cells is ignored here.
+ * Real trees need this. The Raspberry Pi BCM2712 trees (Pi 5 and Compute
+ * Module 5) describe /reserved-memory/linux,cma with a one cell size under a
+ * parent that has two size cells. Any other length is rejected with
+ * OS_EINVALPARAMS.
+ */
+static oserr_t
+__ReadReservationNumber(
+    _In_  const struct __NodeProperty* property,
+    _Out_ uint64_t*                    valueOut)
+{
+    if (property->Length != 4 && property->Length != 8) {
+        return OS_EINVALPARAMS;
+    }
+    *valueOut = __ReadMemoryCells(property->Value, property->Length / 4);
+    return OS_EOK;
+}
+
 static oserr_t
 __CollectDynamicReservation(
     struct __MemoryMapBuilder* context,
@@ -433,6 +456,7 @@ __CollectDynamicReservation(
     uint64_t length;
     uint64_t alignment = RPI_PAGE_SIZE;
     uint32_t stride = (parent->AddressCells + parent->SizeCells) * 4;
+    oserr_t  status;
 
     // At most two address cells fit a physical base in the 64-bit boot ABI.
     if (parent->AddressCells < 1 || parent->AddressCells > 2) {
@@ -444,23 +468,36 @@ __CollectDynamicReservation(
         return OS_ENOTSUPPORTED;
     }
     
-    // A dynamic request needs exactly one length encoded with the parent's width.
-    if (!frame->Size.Present || frame->Size.Length != parent->SizeCells * 4) {
+    // A dynamic request needs a size. Its width may differ from the parent's
+    // #size-cells (see __ReadReservationNumber).
+    if (!frame->Size.Present) {
         return OS_EINVALPARAMS;
     }
     
-    length = __ReadMemoryCells(frame->Size.Value, parent->SizeCells);
+    status = __ReadReservationNumber(&frame->Size, &length);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     // Page rounding must neither produce an empty request nor overflow.
     if (!length || length > UINT64_MAX - RPI_PAGE_MASK) {
         return OS_EINVALPARAMS;
     }
-    
+
+    // The loader later writes the length into a new reg property that uses
+    // the parent's #size-cells. With one size cell, that reg can only hold a
+    // 32-bit length, so a two cell size with a nonzero high cell is rejected.
+    if (parent->SizeCells == 1 && length > UINT32_MAX) {
+        return OS_EINVALPARAMS;
+    }
+
     if (frame->Alignment.Present) {
-        // Decode only a complete alignment value in the inherited cell format.
-        if (frame->Alignment.Length != parent->SizeCells * 4) {
-            return OS_EINVALPARAMS;
+        // The alignment is never written back to the tree, so any value that
+        // fits one or two cells can be used, whatever the parent's width.
+        status = __ReadReservationNumber(&frame->Alignment, &alignment);
+        if (status != OS_EOK) {
+            return status;
         }
-        alignment = __ReadMemoryCells(frame->Alignment.Value, parent->SizeCells);
         // The allocator's bit-mask rounding requires a nonzero power of two.
         if (!alignment || (alignment & (alignment - 1))) {
             return OS_EINVALPARAMS;
