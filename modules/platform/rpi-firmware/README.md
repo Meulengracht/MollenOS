@@ -142,6 +142,7 @@ If all 64 slots wait, calls fail at once with `OS_EBUSY`.
 | Failure | Result |
 | --- | --- |
 | MAIL1 stays full until the deadline (nothing was sent) | `OS_ETIMEOUT` |
+| Writing the message word to MAIL1 fails | the error of the register write |
 | No answer before the deadline | `OS_ETIMEOUT` |
 | MAIL0 word for another channel or another address | `OS_EPROTOCOL` |
 | Every slot waits for a late answer | `OS_EBUSY` |

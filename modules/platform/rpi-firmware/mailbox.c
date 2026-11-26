@@ -269,11 +269,14 @@ __Send(
 
     // The slot must be in memory before the firmware can see the word.
     wmb();
+    
+    // The caller logs the failure together with the request it belongs to.
     oserr = __WriteRegister(mailbox, RPI_MAILBOX_MAIL1_WRITE, word);
     if (oserr != OS_EOK) {
-        ERROR("RPI-FW: writing the mailbox message 0x%08x failed: %u", word, oserr);
+        *failureOut = (RpiFailure_t) { RpiFailureWriteRegister, word };
+        return oserr;
     }
-    return oserr;
+    return OS_EOK;
 }
 
 // Waits for the answer word of one slot. Late answers for waiting slots are

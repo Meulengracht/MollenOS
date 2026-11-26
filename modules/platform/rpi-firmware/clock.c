@@ -65,17 +65,23 @@ __Call(
     request->Value[__VALUE_DISABLE_TURBO] = 0;
 
     oserr = RpiPropertyCall(&firmware->Mailbox, &firmware->Notes, request, &failure);
-    if (oserr == OS_EOK && request->Value[__VALUE_CLOCK] != clock) {
-        failure = (RpiFailure_t) { RpiFailureClockMismatch, request->Value[__VALUE_CLOCK] };
-        oserr = OS_EPROTOCOL;
-    } else if (oserr == OS_EOK && stateTag && (request->Value[__VALUE_STATE] & __STATE_MISSING)) {
-        failure = (RpiFailure_t) { RpiFailureClockMissing, request->Value[__VALUE_STATE] };
-        oserr = OS_ENOENT;
-    }
     if (oserr != OS_EOK) {
         RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, clock, oserr, &failure);
+        return oserr;
     }
-    return oserr;
+
+    if (request->Value[__VALUE_CLOCK] != clock) {
+        failure = (RpiFailure_t) { RpiFailureClockMismatch, request->Value[__VALUE_CLOCK] };
+        RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, clock, OS_EPROTOCOL, &failure);
+        return OS_EPROTOCOL;
+    }
+
+    if (stateTag && (request->Value[__VALUE_STATE] & __STATE_MISSING)) {
+        failure = (RpiFailure_t) { RpiFailureClockMissing, request->Value[__VALUE_STATE] };
+        RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, clock, OS_ENOENT, &failure);
+        return OS_ENOENT;
+    }
+    return OS_EOK;
 }
 
 oserr_t
@@ -120,17 +126,23 @@ RpiClockSetEnabled(
 
     usched_mtx_lock(&firmware->CallLock);
     oserr = __Call(firmware, &request, "switching clock", clock);
+    if (oserr != OS_EOK) {
+        // __Call logs the failure.
+        usched_mtx_unlock(&firmware->CallLock);
+        return oserr;
+    }
 
     // Linux reads no state back here. Its clock driver notes that the
     // firmware does not really stop a clock that is switched off, so an
     // answer with the old state is shown once and is not an error.
-    if (oserr == OS_EOK && ((request.Value[__VALUE_STATE] & __STATE_ON) != 0) != enabled &&
-        RpiLogFirstTime(&firmware->Notes, request.Tag, RpiNoteClockUnchanged)) {
-        NOTICE("RPI-FW %u: clock %u answered state 0x%x after switching it %s", firmware->DeviceId, clock,
-            request.Value[__VALUE_STATE], enabled ? "on" : "off");
+    if (((request.Value[__VALUE_STATE] & __STATE_ON) != 0) != enabled) {
+        if (RpiLogFirstTime(&firmware->Notes, request.Tag, RpiNoteClockUnchanged)) {
+            NOTICE("RPI-FW %u: clock %u answered state 0x%x after switching it %s", firmware->DeviceId, clock,
+                request.Value[__VALUE_STATE], enabled ? "on" : "off");
+        }
     }
     usched_mtx_unlock(&firmware->CallLock);
-    return oserr;
+    return OS_EOK;
 }
 
 oserr_t

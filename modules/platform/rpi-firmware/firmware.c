@@ -271,6 +271,7 @@ static oserr_t
 __FreeMessagePage(
     _In_ RpiFirmware_t* firmware)
 {
+    bool    answerOwed;
     oserr_t oserr;
 
     if (firmware->Buffer == NULL) {
@@ -283,12 +284,12 @@ __FreeMessagePage(
     if (firmware->Stage >= RpiFirmwareStageMailbox) {
         usched_mtx_lock(&firmware->CallLock);
         RpiMailboxDrain(&firmware->Mailbox);
-        oserr = RpiMailboxHasWaitingSlots(&firmware->Mailbox) ? OS_EBUSY : OS_EOK;
+        answerOwed = RpiMailboxHasWaitingSlots(&firmware->Mailbox);
         usched_mtx_unlock(&firmware->CallLock);
-        if (oserr != OS_EOK) {
+        if (answerOwed) {
             __LogReleaseFailure(firmware, __ReleaseStepAnswerOwed,
-                "the firmware still owes an answer, keeping the message page", oserr);
-            return oserr;
+                "the firmware still owes an answer, keeping the message page", OS_EBUSY);
+            return OS_EBUSY;
         }
     }
 

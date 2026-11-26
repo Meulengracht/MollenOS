@@ -31,6 +31,7 @@ RpiFailureText(
         case RpiFailureNone:           return "no failure";
         case RpiFailureNoSlot:         return "every message slot waits for a late answer";
         case RpiFailureWriteDeadline:  return "write mailbox stayed full";
+        case RpiFailureWriteRegister:  return "writing the message to MAIL1 failed";
         case RpiFailureAnswerDeadline: return "no answer before the deadline";
         case RpiFailureWrongAnswer:    return "answer for another channel or buffer";
         case RpiFailureParseError:     return "firmware could not parse the request";

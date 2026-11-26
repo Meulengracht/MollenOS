@@ -73,15 +73,24 @@ __Call(
     // which the callers set to 0: the caller gets polarity 0 (normal) from
     // get config and level 0 from get state, as Linux's driver would.
     request->AcceptUnanswered = true;
-    oserr = RpiPropertyCall(&firmware->Mailbox, &firmware->Notes, request, &failure);
-    if (oserr == OS_EOK && request->Value[__VALUE_GPIO] != 0) {
-        failure = (RpiFailure_t) { RpiFailureGpioStatus, request->Value[__VALUE_GPIO] };
-        oserr = OS_EDEVFAULT;
-    }
+
+    oserr = RpiPropertyCall(
+        &firmware->Mailbox,
+        &firmware->Notes,
+        request,
+        &failure
+    );
     if (oserr != OS_EOK) {
         RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, line, oserr, &failure);
+        return oserr;
     }
-    return oserr;
+
+    if (request->Value[__VALUE_GPIO] != 0) {
+        failure = (RpiFailure_t) { RpiFailureGpioStatus, request->Value[__VALUE_GPIO] };
+        RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, line, OS_EDEVFAULT, &failure);
+        return OS_EDEVFAULT;
+    }
+    return OS_EOK;
 }
 
 static oserr_t

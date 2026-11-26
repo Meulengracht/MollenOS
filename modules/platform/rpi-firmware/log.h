@@ -39,6 +39,7 @@
  * in README.md, under "Error mapping"):
  *   RpiFailureNoSlot          OS_EBUSY
  *   RpiFailureWriteDeadline   OS_ETIMEOUT
+ *   RpiFailureWriteRegister   the error of the register write
  *   RpiFailureAnswerDeadline  OS_ETIMEOUT
  *   RpiFailureWrongAnswer     OS_EPROTOCOL
  *   RpiFailureParseError      OS_EDEVFAULT
@@ -58,6 +59,9 @@ enum RpiFailureReason {
     RpiFailureNoSlot,
     // The write mailbox (MAIL1) stayed full until the deadline.
     RpiFailureWriteDeadline,
+    // Writing the message word to the MAIL1 register failed. Detail holds the
+    // word. The call returns the error of the register write.
+    RpiFailureWriteRegister,
     // No answer came from the read mailbox (MAIL0) before the deadline.
     RpiFailureAnswerDeadline,
     // MAIL0 gave an answer for another channel or another buffer address.
