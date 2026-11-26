@@ -23,19 +23,24 @@
 #include <fdt/board.h>
 
 /**
- * @brief Check whether a path describes the Raspberry Pi 5 SDIO1 controller
+ * @brief Check whether a path describes the SDIO1 controller of a BCM2712
  *        and return its 32-bit direct DMA route.
  *
- * Raspberry Pi 5 firmware omits dma-ranges on the bus above SDIO1, even though
- * SDIO1 can access physical addresses below 4 GiB directly. Callers must have
- * already verified the three-level layout (root -> bus -> device) and checked
- * that the bus has no dma-ranges property. Call through FdtDmaBoardRoute.
- * Output is unchanged if the path does not match.
+ * The firmware trees of BCM2712 boards (Raspberry Pi 5, Compute Module 5 and
+ * others) omit dma-ranges on the bus above SDIO1, even though SDIO1 can
+ * access physical addresses below 4 GiB directly. The route is a property of
+ * the SoC, so the root compatible must name "brcm,bcm2712" and the board
+ * name is not checked. The device must be "brcm,bcm2712-sdhci" with the
+ * register range 0x1000fff000, 0x260 bytes, on a "simple-bus" with one
+ * address and one size cell. Callers must have already verified the
+ * three-level layout (root -> bus -> device) and checked that the bus has no
+ * dma-ranges property. Call through FdtDmaBoardRoute. Output is unchanged if
+ * the path does not match.
  *
  * @param path    Root, bus, and device details for the candidate path.
  * @param windows Receives a 4 GiB pass-through window on match.
- * @return OS_EOK for Raspberry Pi 5 SDIO1, OS_ENOTSUPPORTED for any other
- *         controller or board, or OS_EINVALPARAMS for NULL pointers.
+ * @return OS_EOK for SDIO1 of a BCM2712, OS_ENOTSUPPORTED for any other
+ *         controller or SoC, or OS_EINVALPARAMS for NULL pointers.
  */
 __EXTERN oserr_t
 FdtDmaBcm2712Sdio(

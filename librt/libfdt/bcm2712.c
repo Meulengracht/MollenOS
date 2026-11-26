@@ -29,6 +29,10 @@ FdtDmaBcm2712Sdio(
     // compatible string. Match SDIO1 specifically by its CPU MMIO register
     // range (0x1000fff000, 0x260 bytes). Its DMA engine uses 32-bit addresses
     // directly with no address offset, regardless of where its registers sit.
+    // The route belongs to the SoC, so every board built on BCM2712 gets it:
+    // the Raspberry Pi 5, the Compute Module 5 and the others. The board name
+    // in the root compatible is not checked. The SoC name is, so a tree of
+    // another SoC with a node at the same address is still refused.
     const uint64_t sdioBase = 0x1000fff000ULL;
     const uint64_t sdioLength = 0x260ULL;
 
@@ -41,8 +45,7 @@ FdtDmaBcm2712Sdio(
         return OS_ENOTSUPPORTED;
     }
 
-    if (!FdtStringListContains(path->RootCompatible, path->RootCompatibleLength, "raspberrypi,5-model-b") ||
-        !FdtStringListContains(path->RootCompatible, path->RootCompatibleLength, "brcm,bcm2712") ||
+    if (!FdtStringListContains(path->RootCompatible, path->RootCompatibleLength, "brcm,bcm2712") ||
         !FdtStringListContains(path->DeviceCompatible, path->DeviceCompatibleLength, "brcm,bcm2712-sdhci") ||
         path->RegisterBase != sdioBase || path->RegisterLength != sdioLength) {
         return OS_ENOTSUPPORTED;

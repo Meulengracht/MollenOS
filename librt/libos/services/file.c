@@ -586,6 +586,7 @@ GetStorageInformationFromFd(
 
     if (oserr == OS_EOK) {
         from_sys_disk_descriptor(&gdescriptor, descriptor);
+        sys_disk_descriptor_destroy(&gdescriptor);
     }
     return oserr;
 }
@@ -620,6 +621,7 @@ GetFileSystemInformationFromPath(
 
     if (oserr == OS_EOK) {
         from_sys_filesystem_descriptor(&gdescriptor, descriptor);
+        sys_filesystem_descriptor_destroy(&gdescriptor);
     }
     return oserr;
 }
@@ -653,6 +655,7 @@ GetFileSystemInformationFromFd(
 
     if (oserr == OS_EOK) {
         from_sys_filesystem_descriptor(&gdescriptor, descriptor);
+        sys_filesystem_descriptor_destroy(&gdescriptor);
     }
     return oserr;
 }
@@ -687,6 +690,7 @@ GetFileInformationFromPath(
 
     if (oserr == OS_EOK) {
         from_sys_file_descriptor(&gdescriptor, descriptor);
+        sys_file_descriptor_destroy(&gdescriptor);
     }
     return oserr;
 }
@@ -720,6 +724,7 @@ GetFileInformationFromFd(
 
     if (oserr == OS_EOK) {
         from_sys_file_descriptor(&gdescriptor, descriptor);
+        sys_file_descriptor_destroy(&gdescriptor);
     }
     return oserr;
 }

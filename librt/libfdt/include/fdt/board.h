@@ -61,8 +61,9 @@ typedef struct FdtDmaBoardPath {
  * device directly under that bus. Before calling, validate the device with
  * FdtDmaDeviceIsDirect and both the bus and root with FdtDmaBusIsDirect.
  *
- * Output stays unchanged if no rule matches. Currently, only the Raspberry Pi 5
- * SDIO1 controller has a fallback rule (direct DMA to memory below 4 GiB).
+ * Output stays unchanged if no rule matches. Currently, only the SDIO1
+ * controller of a BCM2712 (Raspberry Pi 5, Compute Module 5 and other boards
+ * with that SoC) has a fallback rule (direct DMA to memory below 4 GiB).
  *
  * @param path    Root, bus, and device details describing the three-node path.
  * @param windows Receives the fallback bus windows on success.
