@@ -55,6 +55,7 @@ PciHostGetAcpiDma(
     const AcpiPciDma_t*      policy;
 
     if (host == NULL || description == NULL) {
+        WARNING("PciHostGetAcpiDma: missing host or output (host=%p, description=%p)", host, description);
         return OS_EINVALPARAMS;
     }
 

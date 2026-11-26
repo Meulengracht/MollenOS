@@ -484,6 +484,73 @@ FdtDecodeResources(
 }
 
 oserr_t
+FdtWalkResources(
+    _In_    const struct FdtTree* tree,
+    _In_    FdtResourceFn         visitor,
+    _InOut_ void*                 context)
+{
+    return FdtVisitSubtree(
+        tree,
+        tree->Entries[0].Resources.NodeOffset,
+        visitor,
+        context
+    );
+}
+
+oserr_t
+FdtFindResources(
+    _In_  const struct FdtTree* tree,
+    _In_  uint32_t              phandle,
+    _Out_ struct FdtResources*  resources)
+{
+    const struct FdtResources* result;
+    size_t                     low = 0;
+    size_t                     high = tree->PhandleCount;
+
+    if (!phandle) {
+        FDT_DECODE_ERROR("FdtFindResources: phandle 0 is invalid (%u)", OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (tree->PhandleIndex[middle]->Resources.Phandle < phandle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+
+    if (low == tree->PhandleCount || tree->PhandleIndex[low]->Resources.Phandle != phandle) {
+        FDT_DECODE_WARNING("FdtFindResources: phandle %u was not found (%u)", phandle, OS_ENOENT);
+        return OS_ENOENT;
+    }
+    
+    if (low + 1 < tree->PhandleCount && tree->PhandleIndex[low + 1]->Resources.Phandle == phandle) {
+        FDT_DECODE_ERROR("FdtFindResources: nodes %u and %u have duplicate phandle %u (%u)",
+                         tree->PhandleIndex[low]->Resources.NodeOffset,
+                         tree->PhandleIndex[low + 1]->Resources.NodeOffset, phandle, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+    
+    result = &tree->PhandleIndex[low]->Resources;
+    if (result->Malformed || result->ParentMalformed) {
+        FDT_DECODE_ERROR("FdtFindResources: phandle %u node %u or its parent is malformed (%u)",
+                         phandle, result->NodeOffset, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+    
+    if (result->Disabled || result->ParentDisabled) {
+        TRACE("FdtFindResources: phandle %u node %u or its parent is disabled (%u)",
+                         phandle, result->NodeOffset, OS_ENOENT);
+        return OS_ENOENT;
+    }
+    
+    *resources = *result;
+    return OS_EOK;
+}
+
+oserr_t
 FdtNextReference(
     _In_    const struct FdtTree* tree,
     _In_    const uint8_t*        cells,

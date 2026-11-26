@@ -7,9 +7,13 @@ add_library(deviced-pci STATIC
     bars.c
     config.c
     device.c
+    discovery.c
+    discovery-acpi.c
+    discovery-dt.c
+    discovery-ecam.c
+    discovery-legacy.c
     dma.c
     function-handlers.c
-    host-discovery.c
     host-windows.c
     host.c
     interrupts.c
@@ -26,7 +30,6 @@ target_link_libraries(deviced-pci PRIVATE
     deviced-core
     deviced-firmware
     deviced-pci-hosts
-    deviced-legacy
     libddk
     libds
     libos-api

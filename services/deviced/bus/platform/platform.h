@@ -78,13 +78,4 @@ __EXTERN void
 PlatformEnumerate(
     _Out_ struct DmStartupResult* result);
 
-/**
- * @brief Log the platform devices that wait for dependency owners, once the
- * driver configurations are known. A device that a known driver matches gets
- * a NOTICE line that names its first missing dependency. One summary line
- * gives the counts. Does nothing before the platform bus exists.
- */
-__EXTERN void
-PlatformReportWaiting(void);
-
 #endif

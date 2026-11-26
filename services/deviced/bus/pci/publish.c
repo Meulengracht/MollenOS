@@ -24,7 +24,7 @@
 #include <bus/pci/host-private.h>
 #include <bus/pci/device.h>
 #include <bus/pci/function-handlers.h>
-#include <bus/pci/host-discovery.h>
+#include <bus/pci/discovery.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/strings.h>
 #include <core/io.h>
@@ -38,6 +38,19 @@
 #include <string.h>
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
+// Fixed I/O ports of an IDE controller in legacy (compatibility) mode. Each
+// channel has 8 command block ports and a control block. The programming
+// interface byte of the PCI header has one mode bit per channel. A clear bit
+// means the channel uses these fixed ports instead of its BARs.
+#define PCI_IDE_PRIMARY_COMMAND_PORT    0x1F0
+#define PCI_IDE_PRIMARY_CONTROL_PORT    0x3F6
+#define PCI_IDE_SECONDARY_COMMAND_PORT  0x170
+#define PCI_IDE_SECONDARY_CONTROL_PORT  0x376
+#define PCI_IDE_COMMAND_PORT_COUNT      8
+#define PCI_IDE_CONTROL_PORT_COUNT      4
+#define PCI_IDE_PRIMARY_NATIVE_MODE     0x1
+#define PCI_IDE_SECONDARY_NATIVE_MODE   0x4
+
 static void
 __PciAddIdeChannelPorts(
     _InOut_ DeviceIo_t* spaces,
@@ -50,7 +63,7 @@ __PciAddIdeChannelPorts(
     // Use fixed legacy addresses only where the controller reported no BAR.
     if (spaces[0].Type == DeviceIoInvalid) {
         memset(&io, 0, sizeof(io));
-        status = DeviceIoCreatePort(&io, base, 8);
+        status = DeviceIoCreatePort(&io, base, PCI_IDE_COMMAND_PORT_COUNT);
         if (status != OS_EOK) {
             ERROR("__PciAddIdeChannelPorts: failed to create data ports at 0x%x (%u)",
                 (unsigned)base, status);
@@ -62,7 +75,7 @@ __PciAddIdeChannelPorts(
     // Some controllers report one of the two entries but omit the other.
     if (spaces[1].Type == DeviceIoInvalid) {
         memset(&io, 0, sizeof(io));
-        status = DeviceIoCreatePort(&io, control, 4);
+        status = DeviceIoCreatePort(&io, control, PCI_IDE_CONTROL_PORT_COUNT);
         if (status != OS_EOK) {
             ERROR("__PciAddIdeChannelPorts: failed to create control ports at 0x%x (%u)",
                 (unsigned)control, status);
@@ -90,13 +103,13 @@ __PciAddLegacyIdePorts(
 
     // Firmware may omit IDE BARs in legacy mode. A cleared mode bit means this
     // channel uses its fixed legacy addresses instead of native PCI mappings.
-    if ((pciDevice->Header->Interface & 0x1) == 0) {
-        __PciAddIdeChannelPorts(&device->IoSpaces[0], 0x1F0, 0x3F6);
+    if ((pciDevice->Header->Interface & PCI_IDE_PRIMARY_NATIVE_MODE) == 0) {
+        __PciAddIdeChannelPorts(&device->IoSpaces[0], PCI_IDE_PRIMARY_COMMAND_PORT, PCI_IDE_PRIMARY_CONTROL_PORT);
     }
 
     // The second channel has its own mode bit and a different pair of ports.
-    if ((pciDevice->Header->Interface & 0x4) == 0) {
-        __PciAddIdeChannelPorts(&device->IoSpaces[2], 0x170, 0x376);
+    if ((pciDevice->Header->Interface & PCI_IDE_SECONDARY_NATIVE_MODE) == 0) {
+        __PciAddIdeChannelPorts(&device->IoSpaces[2], PCI_IDE_SECONDARY_COMMAND_PORT, PCI_IDE_SECONDARY_CONTROL_PORT);
     }
 }
 #endif
@@ -222,44 +235,22 @@ __PublishPciRoot(
     _In_ PciDevice_t* root)
 {
     DmDeviceRegistration_t registration = { .Kind = DmDeviceDescriptionGeneric };
-    Device_t*              description;
+    Device_t               description = { .Length = sizeof(Device_t) };
     oserr_t                status;
 
-    description = calloc(1, sizeof(Device_t));
-
-    if (description == NULL) {
-        ERROR("__PublishPciRoot: failed to allocate description for host %u segment %u (%u)",
-            root->Host->Identification.HostId, root->Host->Identification.Segment, OS_EOOM);
-        return OS_EOOM;
-    }
-
-    description->Length = sizeof(Device_t);
-    description->Identification.Description = strdup("PCI host");
-
-    if (description->Identification.Description == NULL) {
-        ERROR("__PublishPciRoot: failed to copy name for host %u segment %u (%u)",
-            root->Host->Identification.HostId, root->Host->Identification.Segment, OS_EOOM);
-        free(description);
-        return OS_EOOM;
-    }
-
-    registration.Description = description;
-    status = DmPublicationAdd(
+    registration.Description = &description;
+    status = DmPublicationAddCopy(
         &root->Host->Publication.Group,
         &registration,
+        "PCI host",
         0,
         &root->DeviceId
     );
-
-    // If the group rejects this entry, we must free its description here.
     if (status != OS_EOK) {
-        ERROR("__PublishPciRoot: DmPublicationAdd failed for host %u segment %u (%u)",
+        ERROR("__PublishPciRoot: publication failed for host %u segment %u (%u)",
             root->Host->Identification.HostId, root->Host->Identification.Segment, status);
-        free(description->Identification.Description);
-        free(description);
         return status;
     }
-
     return OS_EOK;
 }
 
@@ -359,7 +350,7 @@ __PciReleasePublishedIo(
         }
     }
 
-    status = DmIoDestroy(device->PublishedIo, 6);
+    status = DmIoDestroy(device->PublishedIo, PCI_BAR_COUNT);
     if (status != OS_EOK) {
         WARNING("__PciReleasePublishedIo: I/O cleanup incomplete for device %u at %u:%u:%u.%u (%u)",
             device->DeviceId, device->Host->Identification.Segment,
@@ -402,7 +393,7 @@ __PciHasInterruptReservation(
 {
     // Interrupt reservations need the PCI callbacks and resources during cleanup.
     // Any active reservation keeps the whole host published.
-    if (device->Msi.Active || device->Msix != NULL) {
+    if (device->Msi.Stage != PciMsiUnused || device->Msix != NULL) {
         return 1;
     }
 
@@ -475,7 +466,7 @@ PciUnpublishDevice(
 
     // A kernel interrupt allocation made before PCI reservation has no PCI resources.
     // It can still be released after this publication is removed.
-    publication->CleanupPending = 1;
+    publication->Cleanup = PciPublicationCleanupPending;
     status = DmPublicationRemove(&publication->Group);
     // Keep I/O resources until every device entry has finished its release callback.
     if (status != OS_EOK) {
@@ -491,7 +482,7 @@ PciUnpublishDevice(
 
     // Both the registry entries and I/O handles have been removed, so a failed
     // host may start again. Unknown configuration stays until host teardown.
-    publication->CleanupPending = 0;
+    publication->Cleanup = PciPublicationClean;
     if (device->Host->Status.State == PciHostFailed) {
         __PciHostSetState(device->Host, PciHostReady, OS_EOK);
     }
@@ -539,7 +530,7 @@ PciPublishDevice(
     }
 
     // Finish removing the old group before adding descriptions for a new attempt.
-    if (publication->CleanupPending) {
+    if (publication->Cleanup == PciPublicationCleanupPending) {
         status = PciUnpublishDevice(device);
         if (status != OS_EOK) {
             __DmStartupRetryResult(status, result);
@@ -568,7 +559,7 @@ PciPublishDevice(
         if (status != OS_EOK) {
             // Removal preparation may fail before DmPublicationRemove runs.
             // Mark cleanup pending so a retry removes the partial tree first.
-            publication->CleanupPending = 1;
+            publication->Cleanup = PciPublicationCleanupPending;
 
             cleanup = PciUnpublishDevice(device);
             if (cleanup != OS_EOK) {

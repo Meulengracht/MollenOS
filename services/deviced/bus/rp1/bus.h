@@ -1,0 +1,247 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ * 
+ * The records of the RP1 bus: the bus of one RP1 PCI function and its child
+ * devices. The hardware constants of the chip are in bus/rp1/registers.h.
+ * For the files in bus/rp1 only. Code outside this directory includes
+ * bus/rp1/rp1.h.
+ */
+
+#ifndef __DEVICED_RP1_BUS_H__
+#define __DEVICED_RP1_BUS_H__
+
+#include <ddk/devices/resources.h>
+#include <os/usched/mutex.h>
+#include <stdatomic.h>
+
+#include <firmware/boards/rp1.h>
+#include <bus/pci/bars.h>
+
+// Forward declarations
+struct PciDevice;
+struct DmPublicationGroup;
+struct Rp1Runtime;
+struct Rp1Ethernet;
+
+/**
+ * @brief Whether the driver of one RP1 child has prepared it. Protected by the
+ * bus lock.
+ */
+enum Rp1ChildState {
+    // DevicePrepare has not completed, or DeviceStop has undone it. A zeroed
+    // child starts here. A successful DevicePrepare leaves it. For an Ethernet
+    // child, saved setup (Rp1Child.Ethernet) can still exist here: after a
+    // failed setup, a failed PHY reset or a stop that must be retried.
+    Rp1ChildNotPrepared = 0,
+    // DevicePrepare completed. DeviceStart, DMA and interrupt requests are
+    // allowed. For an Ethernet child the clocks are set up. DeviceStop, a
+    // failed PHY reset and the start of an Ethernet release leave it.
+    Rp1ChildPrepared
+};
+
+/**
+ * @brief Registered memory resources and preparation state for one RP1 child.
+ * Published stores resources already created, including partial setup after an
+ * error. Before Ethernet shutdown, all DMA leases counted by DmaReferences must
+ * be released.
+ */
+struct Rp1ChildResources {
+    struct DeviceResources Published;
+    enum Rp1ChildState     State;
+    uint32_t               DmaReferences;
+};
+
+/**
+ * @brief One hardware block inside RP1 and its device-manager state.
+ * Firmware contains names and other data that point into the device tree.
+ * The child stays with Bus until bus destruction. Each resource reference keeps
+ * the bus and its PCI parent alive, and the parent keeps firmware mapped.
+ * Before accessing a child without a resource reference, the caller must ensure
+ * that the bus and host stay alive for the duration of the access.
+ */
+struct Rp1Child {
+    struct Rp1Child*         Next;
+    struct Rp1Bus*           Bus;
+    uuid_t                   DeviceId;
+    struct FdtRp1Device      Firmware;
+    struct Rp1ChildResources Resources;
+    struct Rp1Ethernet*      Ethernet;
+};
+
+/**
+ * @brief Hardware blocks inside one RP1 PCI device and their saved IDs.
+ * Creation reads the firmware descriptions. Device-manager registration, interrupt
+ * setup and DMA setup happen separately. PCI address ranges are copied here.
+ * Host and firmware strings point to existing data, which the PCI host must keep
+ * available and mapped until this object is destroyed.
+ */
+/**
+ * @brief How far the shared RP1 runtime (interrupt routing and PCI messages)
+ * has come. Runtime is NULL in Rp1BusStopped and set in every other state.
+ * Protected by Rp1Bus.Lock.
+ */
+enum Rp1BusState {
+    // No runtime exists. A zeroed bus starts here. Rp1RuntimeStart leaves it.
+    // Rp1RuntimeStop returns here once the runtime is freed.
+    Rp1BusStopped = 0,
+    // Rp1RuntimeStart has allocated the runtime and is setting it up. A start
+    // whose rollback could not finish stays here too. Requests are refused.
+    // A successful start moves to Rp1BusRunning.
+    Rp1BusStarting,
+    // Setup is complete and children may use the bus. Rp1RuntimePrepareRemoval
+    // moves to Rp1BusRemoving.
+    Rp1BusRunning,
+    // Removal is prepared: no child holds an interrupt source. New
+    // reservations, DMA grants and preparation are refused. Interrupt queries,
+    // resource requests and DeviceStop still pass, so drivers can release
+    // their setup. Rp1RuntimeStop moves to Rp1BusStopping.
+    Rp1BusRemoving,
+    // Rp1RuntimeStop is tearing the runtime down, or a removal was prepared on
+    // a runtime that never finished setup. Every request is refused. A stop
+    // that frees the runtime moves to Rp1BusStopped.
+    Rp1BusStopping
+};
+
+struct Rp1Bus {
+    // Protects State, Runtime and every child's Resources. When both are needed,
+    // take the PCI lock before this lock. Child requests take only this lock
+    // and must not enter PCI or registry locking paths while holding it. PCI
+    // access may take the host's configuration lock last during setup or cleanup.
+    struct usched_mtx Lock;
+
+    // Description supplied by the PCI host. Do not free it when releasing the bus.
+    const struct FdtPciHost* Host;
+    // Set by PCI attachment. Child resource callbacks take their own parent references.
+    struct PciDevice*        Parent;
+    // Each child resource reference also keeps Parent alive. Atomic because registry
+    // callbacks for different children may run concurrently.
+    atomic_uint              HostBusReferences;
+
+    struct Rp1Child* Children;
+    unsigned int     ChildCount;
+
+    // Copies of the six PCI address ranges used to check that each child's
+    // registers fit within memory assigned to RP1.
+    struct PciBar      Bars[PCI_BAR_COUNT];
+    // Stores messages and mappings, including partial setup or cleanup.
+    struct Rp1Runtime* Runtime;
+    enum Rp1BusState   State;
+};
+
+/**
+ * @brief Tell whether the bus takes new work from its children: DMA grants,
+ * interrupt reservations and Ethernet preparation. Hold bus->Lock.
+ *
+ * @param bus The RP1 bus.
+ * @return Non-zero in Rp1BusRunning only.
+ */
+static inline int
+Rp1BusAcceptsRequests(
+    _In_ const struct Rp1Bus* bus)
+{
+    return bus->State == Rp1BusRunning;
+}
+
+/**
+ * @brief Tell whether the runtime has finished setup and its stop has not
+ * started. This is wider than Rp1BusAcceptsRequests: it stays true while
+ * removal is prepared, so interrupt queries, resource requests and DeviceStop
+ * keep working until the runtime is stopped. Hold bus->Lock.
+ *
+ * @param bus The RP1 bus.
+ * @return Non-zero in Rp1BusRunning and Rp1BusRemoving.
+ */
+static inline int
+Rp1BusIsSetUp(
+    _In_ const struct Rp1Bus* bus)
+{
+    return bus->State == Rp1BusRunning || bus->State == Rp1BusRemoving;
+}
+
+/**
+ * @brief Tell whether removal of the runtime has begun. Hold bus->Lock.
+ *
+ * @param bus The RP1 bus.
+ * @return Non-zero in Rp1BusRemoving and Rp1BusStopping.
+ */
+static inline int
+Rp1BusIsShuttingDown(
+    _In_ const struct Rp1Bus* bus)
+{
+    return bus->State == Rp1BusRemoving || bus->State == Rp1BusStopping;
+}
+
+/**
+ * @brief Adds device-manager entries for RP1's firmware-described hardware blocks.
+ * Each entry is placed below the RP1 PCI device. PCI prepares DMA and interrupts
+ * separately after all entries are added, then enables driver binding.
+ * If preparation fails, the descriptions stay registered for retry.
+ * If adding an entry fails, the group keeps the entries already added so PCI
+ * can remove them. Each saved child ID is cleared after successful removal.
+ *
+ * @param bus List of RP1 hardware blocks to add.
+ * @param endpoint RP1 PCI device, already registered with the device manager.
+ *                 Must be the parent recorded when this bus was attached.
+ * @param group Tracks added entries so drivers can be found or entries removed
+ *              together, and saves where each child's device ID is stored.
+ * @return OS_EOK if every child is added, or the first registration error.
+ */
+__EXTERN oserr_t
+Rp1BusPublish(
+    _InOut_ struct Rp1Bus*             bus,
+    _In_    const struct PciDevice*    endpoint,
+    _InOut_ struct DmPublicationGroup* group);
+
+/**
+ * @brief Builds a list of RP1 hardware blocks from firmware descriptions.
+ * Checks each block's addresses against the PCI memory ranges. Device-manager
+ * registration, DMA and interrupt setup happen separately. The host description
+ * and its firmware data must stay available until Rp1BusDestroy frees the list.
+ *
+ * @param host Firmware description for the PCI host containing RP1.
+ * @param bars Six address ranges reported for the RP1 PCI device. BAR1 must be
+ *             assigned and large enough to contain RP1's control registers.
+ * @param busOut Receives the new list on success. Set to NULL on failure after
+ *               the initial check that host, bars, and busOut are non-NULL.
+ * @return OS_EOK on success, or an error for invalid inputs, unusable PCI ranges
+ *         or firmware data, or failed memory allocation. Any partly built list
+ *         is freed on error.
+ */
+__EXTERN oserr_t
+Rp1BusCreate(
+    _In_  const struct FdtPciHost* host,
+    _In_  const struct PciBar*     bars,
+    _Out_ struct Rp1Bus**          busOut);
+
+/**
+ * @brief Free the list after all device-manager entries have been removed.
+ * Published IDs and resource references must be cleared first. The group needs
+ * the stored IDs while removing entries, even after the registry releases its
+ * resource reference. Release callbacks leave the list allocated.
+ *
+ * @param bus List to release. NULL is allowed.
+ *            The caller must prevent publication, registry entry removal and
+ *            new resource references during this call. Hold the PCI lock if a
+ *            runtime exists. This function takes bus->Lock.
+ * @return OS_EOK after freeing the list (or for NULL), OS_EBUSY without freeing
+ *         anything while IDs or resource references remain. The caller must
+ *         keep the parent alive and retry before continuing cleanup.
+ */
+__EXTERN oserr_t
+Rp1BusDestroy(
+    _In_ struct Rp1Bus* bus);
+
+#endif //!__DEVICED_RP1_BUS_H__

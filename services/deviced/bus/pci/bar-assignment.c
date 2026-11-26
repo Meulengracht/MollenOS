@@ -31,44 +31,59 @@ struct __PciAddressRange {
     uint64_t Limit;
 };
 
-// kind is 0 for I/O, 1 for memory, and 2 for prefetchable memory.
+// A range whose base lies above its limit holds no addresses.
+#define PCI_ADDRESS_RANGE_EMPTY ((struct __PciAddressRange){ .Base = 1, .Limit = 0 })
+
+// The three forwarding windows of a PCI-to-PCI bridge.
+enum __PciBridgeWindow {
+    __PciBridgeWindowIo = 0,
+    __PciBridgeWindowMemory = 1,
+    __PciBridgeWindowPrefetchable = 2,
+    __PciBridgeWindowCount
+};
+
 static struct __PciAddressRange
 __BridgeRange(
-    _In_ PciDevice_t* bridge,
-    _In_ unsigned int kind)
+    _In_ PciDevice_t*           bridge,
+    _In_ enum __PciBridgeWindow kind)
 {
     struct __PciAddressRange range;
     PciHost_t*               host = bridge->Host;
     uint32_t                 value;
 
-    if (kind == 0) {
-        value = PciRead16(host, bridge->Bus, bridge->Slot, bridge->Function, 0x1c);
+    if (kind == __PciBridgeWindowIo) {
+        value = PciRead16(host, bridge->Bus, bridge->Slot, bridge->Function, PCI_BRIDGE_IO_BASE_OFFSET);
         
-        range.Base = (value & 0xf0) << 8;
-        range.Limit = (value & 0xf000) | 0xfff;
+        range.Base = (value & PCI_BRIDGE_IO_BASE_MASK) << PCI_BRIDGE_IO_BASE_SHIFT;
+        range.Limit = (value & PCI_BRIDGE_IO_LIMIT_MASK) | PCI_BRIDGE_IO_LIMIT_LOW_BITS;
         
-        if ((value & 0x0f0f) == 0x0101) {
-            value = PciRead32(host, bridge->Bus, bridge->Slot, bridge->Function, 0x30);
-            range.Base |= (uint64_t)(value & 0xffff) << 16;
-            range.Limit |= value & 0xffff0000U;
-        } else if (value & 0x0f0f) {
-            range.Base = 1;
-            range.Limit = 0;
+        if ((value & PCI_BRIDGE_IO_TYPE_MASK) == PCI_BRIDGE_IO_TYPE_32BIT) {
+            value = PciRead32(host, bridge->Bus, bridge->Slot, bridge->Function, PCI_BRIDGE_IO_UPPER_OFFSET);
+            range.Base |= (uint64_t)(value & PCI_BRIDGE_IO_UPPER_BASE_MASK) << PCI_BRIDGE_IO_UPPER_SHIFT;
+            range.Limit |= value & PCI_BRIDGE_IO_UPPER_LIMIT_MASK;
+        } else if (value & PCI_BRIDGE_IO_TYPE_MASK) {
+            range = PCI_ADDRESS_RANGE_EMPTY;
         }
     } else {
-        value = PciRead32(host, bridge->Bus, bridge->Slot, bridge->Function, kind == 1 ? 0x20 : 0x24);
+        value = PciRead32(
+            host,
+            bridge->Bus,
+            bridge->Slot,
+            bridge->Function,
+            kind == __PciBridgeWindowMemory ? PCI_BRIDGE_MEMORY_BASE_OFFSET : PCI_BRIDGE_PREFETCH_BASE_OFFSET
+        );
         
-        range.Base = (uint64_t)(value & 0xfff0) << 16;
-        range.Limit = (value & 0xfff00000U) | 0xfffff;
+        range.Base = (uint64_t)(value & PCI_BRIDGE_MEMORY_BASE_MASK) << PCI_BRIDGE_MEMORY_ADDRESS_SHIFT;
+        range.Limit = (value & PCI_BRIDGE_MEMORY_LIMIT_MASK) | PCI_BRIDGE_MEMORY_LIMIT_LOW_BITS;
         
-        if (kind == 2 && (value & 0x000f000f) == 0x00010001) {
+        if (kind == __PciBridgeWindowPrefetchable &&
+            (value & PCI_BRIDGE_MEMORY_TYPE_MASK) == PCI_BRIDGE_PREFETCH_TYPE_64BIT) {
             range.Base |= (uint64_t)PciRead32(host, bridge->Bus, bridge->Slot,
-                bridge->Function, 0x28) << 32;
+                bridge->Function, PCI_BRIDGE_PREFETCH_BASE_UPPER_OFFSET) << 32;
             range.Limit |= (uint64_t)PciRead32(host, bridge->Bus, bridge->Slot,
-                bridge->Function, 0x2c) << 32;
-        } else if (value & 0x000f000f) {
-            range.Base = 1;
-            range.Limit = 0;
+                bridge->Function, PCI_BRIDGE_PREFETCH_LIMIT_UPPER_OFFSET) << 32;
+        } else if (value & PCI_BRIDGE_MEMORY_TYPE_MASK) {
+            range = PCI_ADDRESS_RANGE_EMPTY;
         }
     }
     return range;
@@ -111,9 +126,9 @@ __FindConflict(
     _InOut_ uint64_t*    last)
 {
 
-    for (unsigned int i = 0; i < 6; i++) {
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
         const struct PciBar* bar = &root->Resources.Bars[i];
-        if (bar->BusAddress == 0 || bar->Size == 0 || (bar->Space == 1) != io) {
+        if (bar->BusAddress == 0 || bar->Size == 0 || (bar->Space == PciAddressIo) != io) {
             continue;
         }
         
@@ -131,7 +146,8 @@ __FindConflict(
     if (root->IsBridge && root->Parent != NULL && !__OnDevicePath(target, root)) {
         struct __PciAddressRange range;
 
-        for (unsigned int i = io ? 0 : 1; i <= (io ? 0 : 2); i++) {
+        for (unsigned int i = io ? __PciBridgeWindowIo : __PciBridgeWindowMemory;
+             i <= (io ? __PciBridgeWindowIo : __PciBridgeWindowPrefetchable); i++) {
             range = __BridgeRange(root, i);
             __SkipRange(range.Base, range.Limit, address, size, last);
         }
@@ -156,11 +172,14 @@ __FindBarAddress(
     uint64_t                       address;
     uint64_t                       last;
     unsigned int                   i;
-    unsigned int                   kind;
-    int                            io = bar->Space == 1;
-    int                            prefetch = !io && (bar->Attributes & 8);
+    enum __PciBridgeWindow         kind;
+    int                            io = bar->Space == PciAddressIo;
+    int                            prefetch = !io && (bar->Attributes & PCI_BAR_MEMORY_PREFETCHABLE);
 
     if (bar->Size == 0 || (bar->Size & (bar->Size - 1))) {
+        ERROR("PCI %u:%u:%u.%u BAR size 0x%llx is not a power of two",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            (unsigned long long)bar->Size);
         return OS_EINVALPARAMS;
     }
 
@@ -181,24 +200,25 @@ __FindBarAddress(
             continue;
         }
 
-        kind = io ? 0 : ((window->Attributes & PCI_WINDOW_PREFETCHABLE) ? 2 : 1);
+        kind = io ? __PciBridgeWindowIo :
+            ((window->Attributes & PCI_WINDOW_PREFETCHABLE) ? __PciBridgeWindowPrefetchable : __PciBridgeWindowMemory);
         range.Base = window->BusBase;
         range.Limit = window->BusBase + window->Length - 1;
         
-        if (bar->Space != 3 && range.Limit > UINT32_MAX) {
+        if (bar->Space != PciAddressMemory64 && range.Limit > UINT32_MAX) {
             range.Limit = UINT32_MAX;
         }
 
         // The obsolete below-1-MiB memory BAR has a narrower address limit.
-        if (!io && (bar->Attributes & 6) == 2 && range.Limit > 0xfffff) {
-            range.Limit = 0xfffff;
+        if (!io && (bar->Attributes & PCI_BAR_MEMORY_TYPE_MASK) == PCI_BAR_MEMORY_TYPE_BELOW_1MB &&
+            range.Limit > PCI_BAR_BELOW_1MB_LIMIT) {
+            range.Limit = PCI_BAR_BELOW_1MB_LIMIT;
         }
 
         for (parent = device->Parent; parent != NULL && parent->Parent != NULL; parent = parent->Parent) {
-            if (!(PciRead16(parent->Host, parent->Bus, parent->Slot, parent->Function, 0x04) &
+            if (!(PciRead16(parent->Host, parent->Bus, parent->Slot, parent->Function, PCI_COMMAND_OFFSET) &
                     (io ? PCI_COMMAND_PORTIO : PCI_COMMAND_MMIO))) {
-                range.Base = 1;
-                range.Limit = 0;
+                range = PCI_ADDRESS_RANGE_EMPTY;
                 break;
             }
             bridgeRange = __BridgeRange(parent, kind);
@@ -232,7 +252,23 @@ __FindBarAddress(
             address = last + 1;
         }
     }
+
+    // The caller reports the windows and the occupied ranges.
     return OS_EOOM;
+}
+
+// Marks the host configuration as unknown after a BAR or command register
+// could not be put back. The host stays blocked until it is torn down, so
+// say why at the place where it happens.
+static void
+__SetConfigurationUnknown(
+    _In_ PciDevice_t* device,
+    _In_ unsigned int index,
+    _In_ const char*  reason)
+{
+    ERROR("PCI %u:%u:%u.%u BAR%u: %s, the host configuration is unknown and the host is blocked until teardown",
+        device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, index, reason);
+    __PciHostSetState(device->Host, PciHostConfigurationUnknown, OS_ENOTSUPPORTED);
 }
 
 static oserr_t
@@ -247,58 +283,87 @@ __ProgramBar(
     uint32_t       low;
     uint32_t       high = 0;
     uint32_t       value;
-    uint32_t       mask = bar->Space == 1 ? ~3U : ~15U;
+    uint32_t       readback;
+    uint32_t       readbackHigh = 0;
+    uint16_t       commandReadback;
+    uint32_t       mask = bar->Space == PciAddressIo ? PCI_BAR_IO_ADDRESS_MASK : PCI_BAR_MEMORY_ADDRESS_MASK;
     uint16_t       command;
     uint16_t       disabled;
-    size_t         reg = 0x10 + index * 4;
+    size_t         reg = PCI_BAR_OFFSET(index);
     int            matched;
 
-    if (bar->Space == 3 && index == 5) {
+    if (bar->Space == PciAddressMemory64 && index == PCI_BAR_COUNT - 1U) {
+        ERROR("PCI %u:%u:%u.%u BAR%u is a 64-bit BAR in the last register",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, index);
         return OS_EINVALPARAMS;
     }
     
     PciDescribeBar(host, bar->Space, bar->Attributes, address, bar->Size, &assigned);
     if (assigned.State != PciBarAssigned) {
+        ERROR("PCI %u:%u:%u.%u BAR%u address 0x%llx cannot be used (state %u)",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, index,
+            (unsigned long long)address, assigned.State);
         return OS_ENOTSUPPORTED;
     }
     
-    command = PciRead16(host, device->Bus, device->Slot, device->Function, 0x04);
+    command = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
     disabled = command & ~(PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO | PCI_COMMAND_BUSMASTER);
-    PciWrite16(host, device->Bus, device->Slot, device->Function, 0x04, disabled);
-    if (PciRead16(host, device->Bus, device->Slot, device->Function, 0x04) != disabled) {
-        __PciHostSetState(host, PciHostConfigurationUnknown, OS_ENOTSUPPORTED);
+    PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, disabled);
+    commandReadback = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+    if (commandReadback != disabled) {
+        ERROR("PCI %u:%u:%u.%u command reads back 0x%x after writing 0x%x",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, commandReadback, disabled);
+        __SetConfigurationUnknown(device, index, "decoding could not be turned off");
         return OS_EUNKNOWN;
     }
     
     low = PciRead32(host, device->Bus, device->Slot, device->Function, reg);
-    if (bar->Space == 3) {
-        high = PciRead32(host, device->Bus, device->Slot, device->Function, reg + 4);
-        PciWrite32(host, device->Bus, device->Slot, device->Function, reg + 4, address >> 32);
+    if (bar->Space == PciAddressMemory64) {
+        high = PciRead32(host, device->Bus, device->Slot, device->Function, reg + PCI_BAR_REGISTER_SIZE);
+        PciWrite32(host, device->Bus, device->Slot, device->Function, reg + PCI_BAR_REGISTER_SIZE, address >> 32);
     }
 
+    // Read the upper half back only when the lower half matched.
     value = ((uint32_t)address & mask) | bar->Attributes;
     PciWrite32(host, device->Bus, device->Slot, device->Function, reg, value);
-    matched = PciRead32(host, device->Bus, device->Slot, device->Function, reg) == value;
+    readback = PciRead32(host, device->Bus, device->Slot, device->Function, reg);
+    matched = readback == value;
     
-    if (bar->Space == 3) {
-        matched = matched && PciRead32(host, device->Bus, device->Slot, device->Function,
-            reg + 4) == (uint32_t)(address >> 32);
+    if (bar->Space == PciAddressMemory64 && matched) {
+        readbackHigh = PciRead32(host, device->Bus, device->Slot, device->Function, reg + PCI_BAR_REGISTER_SIZE);
+        matched = readbackHigh == (uint32_t)(address >> 32);
     }
 
     if (!matched) {
+        ERROR("PCI %u:%u:%u.%u BAR%u reads back 0x%x:0x%x after writing 0x%x:0x%x",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, index,
+            readbackHigh, readback, (uint32_t)(address >> 32), value);
+
         PciWrite32(host, device->Bus, device->Slot, device->Function, reg, low);
-        if (bar->Space == 3) {
-            PciWrite32(host, device->Bus, device->Slot, device->Function, reg + 4, high);
+        if (bar->Space == PciAddressMemory64) {
+            PciWrite32(host, device->Bus, device->Slot, device->Function, reg + PCI_BAR_REGISTER_SIZE, high);
         }
+
         // Restore decoding only if both original BAR halves were restored.
-        if (PciRead32(host, device->Bus, device->Slot, device->Function, reg) == low &&
-            (bar->Space != 3 || PciRead32(host, device->Bus, device->Slot, device->Function, reg + 4) == high)) {
-            PciWrite16(host, device->Bus, device->Slot, device->Function, 0x04, command);
-            if (PciRead16(host, device->Bus, device->Slot, device->Function, 0x04) != command) {
-                __PciHostSetState(host, PciHostConfigurationUnknown, OS_ENOTSUPPORTED);
+        // Read the upper half only when the lower half was restored.
+        readback = PciRead32(host, device->Bus, device->Slot, device->Function, reg);
+        if (readback != low) {
+            __SetConfigurationUnknown(device, index, "the original BAR value could not be restored");
+            return OS_EUNKNOWN;
+        }
+
+        if (bar->Space == PciAddressMemory64) {
+            readbackHigh = PciRead32(host, device->Bus, device->Slot, device->Function, reg + PCI_BAR_REGISTER_SIZE);
+            if (readbackHigh != high) {
+                __SetConfigurationUnknown(device, index, "the original upper BAR value could not be restored");
+                return OS_EUNKNOWN;
             }
-        } else {
-            __PciHostSetState(host, PciHostConfigurationUnknown, OS_ENOTSUPPORTED);
+        }
+
+        PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, command);
+        commandReadback = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+        if (commandReadback != command) {
+            __SetConfigurationUnknown(device, index, "the command register could not be restored");
         }
         return OS_EUNKNOWN;
     }
@@ -306,10 +371,11 @@ __ProgramBar(
     // Keep the verified address reserved even if restoring the command fails.
     *bar = assigned;
    
-    PciWrite16(host, device->Bus, device->Slot, device->Function, 0x04, command);
-    if (PciRead16(host, device->Bus, device->Slot, device->Function, 0x04) != command) {
-        PciWrite16(host, device->Bus, device->Slot, device->Function, 0x04, disabled);
-        __PciHostSetState(host, PciHostConfigurationUnknown, OS_ENOTSUPPORTED);
+    PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, command);
+    commandReadback = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+    if (commandReadback != command) {
+        PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, disabled);
+        __SetConfigurationUnknown(device, index, "the command register could not be restored after assignment");
         return OS_EUNKNOWN;
     }
 
@@ -325,7 +391,7 @@ __ReportPlacementTree(
     _In_ PciDevice_t* device,
     _In_ PciDevice_t* target)
 {
-    for (unsigned int i = 0; i < 6; i++) {
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
         const struct PciBar* bar = &device->Resources.Bars[i];
         if (bar->BusAddress == 0 || bar->Size == 0) {
             continue;
@@ -337,14 +403,26 @@ __ReportPlacementTree(
     }
 
     if (device->IsBridge && device->Parent != NULL) {
-        uint16_t command = PciRead16(device->Host, device->Bus, device->Slot, device->Function, 0x04);
-        uint32_t memory = PciRead32(device->Host, device->Bus, device->Slot, device->Function, 0x20);
-        uint32_t prefetch = PciRead32(device->Host, device->Bus, device->Slot, device->Function, 0x24);
+        uint16_t command = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+        uint32_t memory = PciRead32(
+            device->Host,
+            device->Bus,
+            device->Slot,
+            device->Function,
+            PCI_BRIDGE_MEMORY_BASE_OFFSET
+        );
+        uint32_t prefetch = PciRead32(
+            device->Host,
+            device->Bus,
+            device->Slot,
+            device->Function,
+            PCI_BRIDGE_PREFETCH_BASE_OFFSET
+        );
         ERROR("PCI placement bridge %u:%u.%u: on-path=%u command=0x%04x memory=0x%08x prefetch=0x%08x",
             device->Bus, device->Slot, device->Function, __OnDevicePath(target, device),
             command, memory, prefetch);
         
-        for (unsigned int i = 0; i < 3; i++) {
+        for (unsigned int i = 0; i < __PciBridgeWindowCount; i++) {
             struct __PciAddressRange range = __BridgeRange(device, i);
             ERROR("PCI placement bridge window: kind=%u bus=0x%llx-0x%llx",
                 i, (unsigned long long)range.Base, (unsigned long long)range.Limit);
@@ -385,7 +463,7 @@ __AssignDeviceBars(
     oserr_t status;
     int     changed = 0;
 
-    for (unsigned int i = 0; i < 6; i++) {
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
         uint64_t address;
         
         if (device->Resources.Bars[i].State != PciBarUnassigned) {
@@ -393,15 +471,18 @@ __AssignDeviceBars(
         }
         
         status = __FindBarAddress(device, &device->Resources.Bars[i], &address);
-        if (status == OS_EOK) {
-            status = __ProgramBar(device, i, address);
-        } else {
+        if (status != OS_EOK) {
             __ReportBarPlacement(device, i);
+            ERROR("PCI %u:%u:%u.%u BAR%u has no free address (%u)",
+                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, i, status);
+            return status;
         }
 
+        status = __ProgramBar(device, i, address);
         if (status != OS_EOK) {
-            ERROR("PCI %u:%u:%u.%u BAR%u assignment failed (%u)",
-                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, i, status);
+            ERROR("PCI %u:%u:%u.%u BAR%u could not be programmed at 0x%llx (%u)",
+                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, i,
+                (unsigned long long)address, status);
             return status;
         }
         changed = 1;
@@ -429,7 +510,7 @@ PciAssignHostBars(
 
     // ACPI windows validate firmware assignments but never authorize moving
     // or assigning BARs. Device-tree hosts explicitly enable that policy.
-    if (!resources->AssignBars) {
+    if (resources->Policy != PciHostWindowsAssignable) {
         return OS_EOK;
     }
 

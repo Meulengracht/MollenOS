@@ -21,17 +21,32 @@
 //#define __TRACE
 
 #include <core/publication.h>
-#include <core/dma.h>
 #include <ddk/utils.h>
 #include <devices.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include "dma-private.h"
+
+// How far one entry of a group has come.
+enum __DmPublicationEntryState {
+    // The description is registered. A new entry starts here, set by
+    // DmPublicationAdd.
+    __DmPublicationEntryRegistered = 0,
+    // The DMA route of the device is registered too.
+    __DmPublicationEntryDmaRegistered,
+    // Driver binding is enabled. Only entries with BindingAllowed get here.
+    __DmPublicationEntryBindingEnabled
+};
 
 struct __DmPublicationEntry {
-    struct __DmPublicationEntry* Previous;
-    struct __DmPublicationEntry* Next;
-    uuid_t*                      DeviceId;
-    int                          BindingPending;
-    bool                         DmaPrepared;
+    struct __DmPublicationEntry*   Previous;
+    struct __DmPublicationEntry*   Next;
+    uuid_t*                        DeviceId;
+    // The bus allows a driver to bind to this device. This is an option of the
+    // entry, not a stage of its life.
+    int                            BindingAllowed;
+    enum __DmPublicationEntryState State;
 };
 
 oserr_t
@@ -71,7 +86,8 @@ DmPublicationAdd(
     }
 
     entry->DeviceId = deviceId;
-    entry->BindingPending = allowBinding;
+    entry->BindingAllowed = allowBinding;
+    entry->State = __DmPublicationEntryRegistered;
     entry->Previous = group->Last;
 
     // The first entry has no predecessor whose next pointer can be updated.
@@ -83,6 +99,54 @@ DmPublicationAdd(
     group->Last = entry;
 
     TRACE("DmPublicationAdd: registered device %u in group %p", *deviceId, group);
+    return OS_EOK;
+}
+
+oserr_t
+DmPublicationAddCopy(
+    _InOut_ struct DmPublicationGroup*    group,
+    _In_    const DmDeviceRegistration_t* registration,
+    _In_    const char*                   name,
+    _In_    int                           allowBinding,
+    _InOut_ uuid_t*                       deviceId)
+{
+    DmDeviceRegistration_t copy = *registration;
+    Device_t*              device;
+    size_t                 length = registration->Description->Length;
+    oserr_t                status;
+
+    if (length < sizeof(Device_t)) {
+        ERROR("DmPublicationAddCopy: description of %s has length %zu, at least %zu expected (%u)",
+              name, length, sizeof(Device_t), OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    device = malloc(length);
+    if (device == NULL) {
+        ERROR("DmPublicationAddCopy: failed to allocate the description of %s (%u)", name, OS_EOOM);
+        return OS_EOOM;
+    }
+    memcpy(device, registration->Description, length);
+
+    // The registry frees every identification string of a description it
+    // owns. The caller keeps its own strings, so the copy starts with none
+    // and gets its own copy of the name.
+    memset(&device->Identification, 0, sizeof(device->Identification));
+    device->Identification.Description = strdup(name);
+    if (device->Identification.Description == NULL) {
+        ERROR("DmPublicationAddCopy: failed to copy the name of %s (%u)", name, OS_EOOM);
+        free(device);
+        return OS_EOOM;
+    }
+
+    copy.Description = device;
+    status = DmPublicationAdd(group, &copy, allowBinding, deviceId);
+    if (status != OS_EOK) {
+        // The registry did not take the copies, so they are freed here.
+        free(device->Identification.Description);
+        free(device);
+        return status;
+    }
     return OS_EOK;
 }
 
@@ -103,7 +167,7 @@ DmPublicationAllowBinding(
 
     for (entry = group->First; entry != NULL; entry = entry->Next) {
         if (*entry->DeviceId == deviceId) {
-            entry->BindingPending = 1;
+            entry->BindingAllowed = 1;
             return OS_EOK;
         }
     }
@@ -132,12 +196,13 @@ DmPublicationPrepareDma(
     struct __DmPublicationEntry* entry;
     oserr_t                      status;
 
-    if (group->State != DmPublicationReady) {
+    if (!DmPublicationIsFinished(group)) {
         return OS_EBUSY;
     }
 
+    // Entries from an earlier attempt keep their registered route.
     for (entry = group->First; entry != NULL; entry = entry->Next) {
-        if (entry->DmaPrepared) {
+        if (entry->State != __DmPublicationEntryRegistered) {
             continue;
         }
 
@@ -146,10 +211,10 @@ DmPublicationPrepareDma(
             WARNING("DmPublicationPrepareDma: device %u registration failed: %u", *entry->DeviceId, status);
             return status;
         }
-        entry->DmaPrepared = true;
+        entry->State = __DmPublicationEntryDmaRegistered;
     }
 
-    group->DmaPrepared = true;
+    group->State = DmPublicationDmaReady;
     return OS_EOK;
 }
 
@@ -163,7 +228,7 @@ DmPublicationEnableBinding(
     TRACE("DmPublicationEnableBinding(group=%p, state=%i)", group, group->State);
 
     // Drivers need the complete set, and must never start during removal.
-    if (group->State != DmPublicationReady || !group->DmaPrepared) {
+    if (group->State != DmPublicationDmaReady) {
         WARNING("DmPublicationEnableBinding: group %p is not ready in state %i",
                 group, group->State);
         return OS_EBUSY;
@@ -171,7 +236,7 @@ DmPublicationEnableBinding(
 
     for (entry = group->First; entry != NULL; entry = entry->Next) {
         // Skip entries excluded by the bus and successes from earlier attempts.
-        if (!entry->BindingPending) {
+        if (!entry->BindingAllowed || entry->State == __DmPublicationEntryBindingEnabled) {
             continue;
         }
 
@@ -183,7 +248,7 @@ DmPublicationEnableBinding(
             // and retry only entries whose binding is still pending.
             return status;
         }
-        entry->BindingPending = 0;
+        entry->State = __DmPublicationEntryBindingEnabled;
         TRACE("DmPublicationEnableBinding: device %u binding enabled", *entry->DeviceId);
     }
     return OS_EOK;
@@ -199,7 +264,6 @@ DmPublicationRemove(
     TRACE("DmPublicationRemove(group=%p, state=%i)", group, group->State);
 
     group->State = DmPublicationRemoving;
-    group->DmaPrepared = false;
 
     while (group->Last != NULL) {
         entry = group->Last;

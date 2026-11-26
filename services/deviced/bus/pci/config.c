@@ -37,7 +37,7 @@ __ValidAccess(
     _In_ size_t       reg,
     _In_ size_t       width)
 {
-    size_t limit = host->IsExtended ? 4096 : 256;
+    size_t limit = host->IsExtended ? PCI_EXPRESS_CONFIG_SPACE_SIZE : PCI_CONFIG_SPACE_SIZE;
 
     // Keep invalid locations, out-of-range registers, and misaligned accesses
     // from reaching a host method or crossing its mapped configuration space.
@@ -45,7 +45,7 @@ __ValidAccess(
         bus > (unsigned int)host->Identification.BusEnd) {
         return 0;
     }
-    if (slot >= 32 || function >= 8) {
+    if (slot >= PCI_DEVICES_PER_BUS || function >= PCI_FUNCTIONS_PER_DEVICE) {
         return 0;
     }
     if (reg >= limit || width > limit - reg) {
@@ -235,7 +235,7 @@ PciReadVendorId(
     _In_ unsigned int device,
     _In_ unsigned int function)
 {
-    return PciRead16(host, bus, device, function, 0);
+    return PciRead16(host, bus, device, function, PCI_VENDOR_ID_OFFSET);
 }
 
 void
@@ -249,13 +249,13 @@ PciReadFunction(
     uint16_t vendor;
 
     vendor = PciReadVendorId(host, bus, device, function);
-    if (!vendor || vendor == 0xFFFF) {
+    if (!vendor || vendor == PCI_VENDOR_ID_NONE) {
         // Leave the caller's header unchanged when the function is absent.
         return;
     }
 
     // Read the first 64 bytes of configuration space, four dwords per iteration.
-    for (size_t i = 0; i < 64; i += 16) {
+    for (size_t i = 0; i < PCI_STANDARD_HEADER_SIZE; i += 16) {
         *(uint32_t*)((size_t)pciHeader + i) = PciRead32(host, bus, device, function, i);
         *(uint32_t*)((size_t)pciHeader + i + 4) = PciRead32(host, bus, device, function, i + 4);
         *(uint32_t*)((size_t)pciHeader + i + 8) = PciRead32(host, bus, device, function, i + 8);
@@ -274,13 +274,13 @@ PciReadSecondaryBusNumber(
     uint32_t offset;
 
     vendor = PciReadVendorId(host, bus, device, function);
-    if (!vendor || vendor == 0xFFFF) {
+    if (!vendor || vendor == PCI_VENDOR_ID_NONE) {
         return 0xFF;
     }
 
     // The caller must select a bridge function for this register layout.
-    offset = PciRead32(host, bus, device, function, 0x18);
-    return (uint8_t)((offset >> 8) & 0xFF);
+    offset = PciRead32(host, bus, device, function, PCI_BRIDGE_BUS_NUMBERS_OFFSET);
+    return (uint8_t)((offset >> PCI_BRIDGE_SECONDARY_BUS_SHIFT) & 0xFF);
 }
 
 uint8_t
@@ -294,10 +294,10 @@ PciReadHeaderType(
     uint32_t offset;
 
     vendor = PciReadVendorId(host, bus, device, function);
-    if (!vendor || vendor == 0xFFFF) {
+    if (!vendor || vendor == PCI_VENDOR_ID_NONE) {
         return 0xFF;
     }
 
-    offset = PciRead32(host, bus, device, function, 0x0C);
-    return (uint8_t)((offset >> 16) & 0xFF);
+    offset = PciRead32(host, bus, device, function, PCI_CACHE_LINE_SIZE_OFFSET);
+    return (uint8_t)((offset >> PCI_HEADER_TYPE_DWORD_SHIFT) & 0xFF);
 }

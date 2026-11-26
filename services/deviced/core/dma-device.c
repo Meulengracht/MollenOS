@@ -18,12 +18,12 @@
  * Device-level DMA description queries and DMA lease management.
  */
 
-#include <core/dma.h>
 #include <ddk/utils.h>
 #include <limits.h>
 #include <stdlib.h>
 
 #include "device-private.h"
+#include "dma-private.h"
 
 oserr_t
 DmDeviceDescribeDma(
@@ -65,7 +65,7 @@ DmDeviceDescribeDma(
     // Device removal may have started while DescribeDma ran without the lock.
     // Only copy the result out if the device is still active.
     usched_mtx_lock(&g_dmDevicesLock);
-    if (device->Removing) {
+    if (device->State == DmDeviceRemoving) {
         status = OS_EBUSY;
     } else {
         description.DeviceId = deviceId;
@@ -158,7 +158,7 @@ __DevicePrepareDma(
     // Swap our temporary request for a DMA lease under the lock. If removal
     // started during PrepareDma, undo the bus preparation and keep *leaseOut NULL.
     usched_mtx_lock(&g_dmDevicesLock);
-    if (device->Removing) {
+    if (device->State == DmDeviceRemoving) {
         WARNING("__DevicePrepareDma: device %u removal started during preparation", deviceId);
         status = OS_EBUSY;
     } else if (device->DmaLeases == UINT_MAX) {

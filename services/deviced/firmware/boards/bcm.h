@@ -14,6 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * The reset controls and the clock of a Broadcom PCI host, as the device tree
+ * describes them. See bcm.c.
  */
 
 #ifndef __FIRMWARE_BCM_H__
@@ -42,22 +44,6 @@ struct FdtPciDependencies {
 };
 
 /**
- * @brief Find the controller that handles the host's message-signaled interrupts.
- *
- * For a Broadcom MIP controller, also read the range of GIC interrupt lines and
- * the offset used to convert a message number into an interrupt line.
- *
- * @param host Host whose "msi-parent" property names the controller.
- * @param msi Receives the controller's registers and interrupt details on success.
- * @return OS_EOK on success, or an error if the controller is missing, malformed,
- *         or unsupported. The output is unchanged on error.
- */
-extern oserr_t
-FdtResolvePciMsi(
-    _In_  const struct FdtPciHost* host,
-    _Out_ struct FdtPciMsi*        msi);
-
-/**
  * @brief Read the reset controls and fixed clock declared for a Broadcom host.
  *
  * A declared clock or reset that this code does not support causes an error.
@@ -71,32 +57,5 @@ extern oserr_t
 FdtResolvePciDependencies(
     _In_  const struct FdtPciHost*   host,
     _Out_ struct FdtPciDependencies* dependencies);
-
-/**
- * @brief Check whether a node describes a supported Broadcom PCI host.
- *
- * @param node Node whose "compatible" names should be checked.
- * @param type Receives the controller type when a match is found.
- * @return 1 for a supported Broadcom host, otherwise 0.
- */
-int
-FdtBcmHostType(
-    _In_  const struct FdtNode* node,
-    _Out_ enum FdtPciHostType*  type);
-
-/**
- * @brief Read firmware settings for a supported Broadcom PCI Express host.
- *
- * @param node Node containing connection speed, lane count, and clock settings.
- * @param host BCM2711 or BCM2712 host to update. Initialize its Link fields to zero
- *             before calling. ClkreqMode points into the node's device tree, which
- *             must remain valid while that string is used. Some fields may
- *             already be updated when an error is returned.
- * @return OS_EOK on success, or OS_EINVALPARAMS for invalid connection settings.
- */
-oserr_t
-FdtBcmHostPolicy(
-    _In_    const struct FdtNode* node,
-    _InOut_ struct FdtPciHost*    host);
 
 #endif //!__FIRMWARE_BCM_H__

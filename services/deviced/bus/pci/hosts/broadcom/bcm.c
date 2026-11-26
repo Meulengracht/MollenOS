@@ -24,6 +24,7 @@
 #include <bus/pci/dma.h>
 #include <bus/pci/registers.h>
 #include <bus/pci/hosts/broadcom/bcm.h>
+#include <bus/pci/hosts/broadcom/registers.h>
 #include <firmware/bindings/dma.h>
 #include <ddk/utils.h>
 #include <string.h>
@@ -32,14 +33,8 @@
 
 // Outbound windows translate CPU accesses to PCI device memory. Inbound windows
 // translate device DMA addresses to system memory. Each controller variant
-// supplies its register layout and reset sequence.
-#define BCM_OUTBOUND_TARGET      0x400C
-#define BCM_LINK_STATUS          0x4068
-#define BCM_OUTBOUND_BASE_LIMIT  0x4070
-#define BCM_OUTBOUND_BASE_HIGH   0x4080
-#define BCM_LINK_UP              0x30
-#define BCM_ROOT_PORT            0x80
-#define BCM_MEGABYTE             0x100000ULL
+// supplies its register layout and reset sequence. The registers are described
+// in registers.h.
 
 void
 BcmPciDelay(
@@ -102,17 +97,81 @@ BcmPciMapRegisters(
     return OS_EOK;
 }
 
+// Sets the START bit of the calibration block and checks that it latched.
+// Read the bit back because a successful write does not prove that the
+// hardware accepted the request.
+static oserr_t
+__BcmRescalStart(
+    _In_ DeviceIo_t* reset)
+{
+    uint32_t value;
+    oserr_t  status;
+
+    value = (uint32_t)DeviceIoRead(reset, BCM_PCIE_RESCAL_START, 4);
+    status = DeviceIoWrite(reset, BCM_PCIE_RESCAL_START, value | BCM_PCIE_RESCAL_START_BIT, 4);
+    if (status != OS_EOK) {
+        ERROR("BcmPciRescal failed to start calibration: %u", status);
+        return status;
+    }
+
+    value = (uint32_t)DeviceIoRead(reset, BCM_PCIE_RESCAL_START, 4);
+    if (!(value & BCM_PCIE_RESCAL_START_BIT)) {
+        ERROR("BcmPciRescal start bit did not latch, read back 0x%x", value);
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
+// Waits a bounded time for the calibration block to report that it finished.
+// An all-ones read means the block does not answer and is not a finished run.
+static oserr_t
+__BcmRescalWait(
+    _In_ DeviceIo_t* reset)
+{
+    uint32_t     value = 0;
+    unsigned int attempt;
+
+    for (attempt = 0; attempt < BCM2712_REGISTER_POLL_ATTEMPTS; attempt++) {
+        value = (uint32_t)DeviceIoRead(reset, BCM_PCIE_RESCAL_STATUS, 4);
+        if (value != UINT32_MAX && (value & BCM_PCIE_RESCAL_STATUS_DONE)) {
+            return OS_EOK;
+        }
+        BcmPciDelay(BCM2712_REGISTER_POLL_MS);
+    }
+
+    ERROR("BcmPciRescal timed out waiting for calibration, status=0x%x", value);
+    return OS_EUNKNOWN;
+}
+
+// Releases the calibration registers and logs a failure.
+static oserr_t
+__BcmRescalRelease(
+    _In_ struct BcmPciHost*               controller,
+    _In_ const struct FdtPciDependencies* dependencies)
+{
+    oserr_t status;
+
+    status = DmIoRelease(&controller->RescalIo, &controller->RescalAcquired);
+    if (status != OS_EOK) {
+        ERROR("BcmPciRescal: failed to release calibration registers at 0x%llx (%u)",
+            (unsigned long long)dependencies->ResetBase, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 BcmPciRescal(
     _In_ struct BcmPciHost*               controller,
     _In_ const struct FdtPciDependencies* dependencies,
     _In_ int                              reuseCompleted)
 {
-    DeviceIo_t*  reset = &controller->RescalIo;
-    oserr_t      status;
-    oserr_t      cleanupStatus;
-    uint32_t     value;
-    unsigned int attempt;
+    DeviceIo_t* reset = &controller->RescalIo;
+    oserr_t     status;
+    oserr_t     startStatus;
+    oserr_t     waitStatus;
+    oserr_t     runStatus;
+    uint32_t    value;
 
     TRACE("BcmPciRescal(base=0x%llx, reuse=%i)",
         (unsigned long long)dependencies->ResetBase, reuseCompleted);
@@ -135,69 +194,48 @@ BcmPciRescal(
 
     // Pi 5 ports share this calibration block. Reuse its completed result so
     // starting another port does not interrupt a port that is already working.
-    value = (uint32_t)DeviceIoRead(reset, 8, 4);
-    if (reuseCompleted && value != UINT32_MAX && (value & 1)) {
+    value = (uint32_t)DeviceIoRead(reset, BCM_PCIE_RESCAL_STATUS, 4);
+    if (reuseCompleted && value != UINT32_MAX && (value & BCM_PCIE_RESCAL_STATUS_DONE)) {
         TRACE("BcmPciRescal reusing completed shared calibration");
-        goto cleanup;
+        return __BcmRescalRelease(controller, dependencies);
     }
 
-    // Read the enable bit back because a successful write does not prove that
-    // the hardware accepted the request.
-    value = (uint32_t)DeviceIoRead(reset, 0, 4);
+    // The start write may have reached hardware even if it failed. So the
+    // code always waits a bounded time and then clears the request, whatever
+    // the start returned. Both helpers log their own failure. The result of
+    // the run is the timeout when the wait fails, otherwise the start result.
     controller->RescalPendingClear = 1;
-    status = DeviceIoWrite(reset, 0, value | 1, 4);
+    startStatus = __BcmRescalStart(reset);
+    waitStatus = __BcmRescalWait(reset);
+    runStatus = startStatus;
+    if (waitStatus != OS_EOK) {
+        runStatus = waitStatus;
+    }
+
+    // Clear the request even after a timeout. If clearing fails, the request
+    // stays pending and BcmPciDestroy clears it before releasing the registers.
+    // Report the run's error first. A failed clear alone is reported as
+    // OS_EUNKNOWN.
+    value = (uint32_t)DeviceIoRead(reset, BCM_PCIE_RESCAL_START, 4);
+    status = DeviceIoWrite(reset, BCM_PCIE_RESCAL_START, value & ~BCM_PCIE_RESCAL_START_BIT, 4);
     if (status != OS_EOK) {
-        ERROR("BcmPciRescal failed to start calibration: %u", status);
-    } else {
-        value = (uint32_t)DeviceIoRead(reset, 0, 4);
-        if (!(value & 1)) {
-            ERROR("BcmPciRescal start bit did not latch, read back 0x%x", value);
-            status = OS_EUNKNOWN;
+        ERROR("BcmPciRescal failed to clear calibration request: %u", status);
+        if (runStatus != OS_EOK) {
+            return runStatus;
         }
-    }
-
-    // The start write may have reached hardware even if it failed. Bound the
-    // wait and clear the request before releasing the mapping.
-    for (attempt = 0; attempt < 10; attempt++) {
-        value = (uint32_t)DeviceIoRead(reset, 8, 4);
-        if (value != UINT32_MAX && (value & 1)) {
-            break;
-        }
-        BcmPciDelay(1);
-    }
-
-    if (attempt == 10) {
-        ERROR("BcmPciRescal timed out waiting for calibration, status=0x%x", value);
-        status = OS_EUNKNOWN;
-    }
-
-    // Clear the request even after a timeout, and keep the earlier error if
-    // clearing it also fails.
-    value = (uint32_t)DeviceIoRead(reset, 0, 4);
-    cleanupStatus = DeviceIoWrite(reset, 0, value & ~1U, 4);
-    if (cleanupStatus != OS_EOK) {
-        ERROR("BcmPciRescal failed to clear calibration request: %u", cleanupStatus);
-        if (status == OS_EOK) {
-            status = OS_EUNKNOWN;
-        }
-        return status;
+        return OS_EUNKNOWN;
     }
     controller->RescalPendingClear = 0;
 
-cleanup:
-    cleanupStatus = DmIoRelease(reset, &controller->RescalAcquired);
-    if (cleanupStatus != OS_EOK) {
-        ERROR("BcmPciRescal: failed to release calibration registers at 0x%llx (%u)",
-            (unsigned long long)dependencies->ResetBase, cleanupStatus);
-        if (status != OS_EOK) {
-            return status;
-        }
-        return cleanupStatus;
-    }
+    // Report the run's error first when the release fails too.
+    status = __BcmRescalRelease(controller, dependencies);
     if (status != OS_EOK) {
+        if (runStatus != OS_EOK) {
+            return runStatus;
+        }
         return status;
     }
-    return OS_EOK;
+    return runStatus;
 }
 
 oserr_t
@@ -211,6 +249,7 @@ BcmPciUpdate(
     oserr_t  status;
 
     // The caller must keep value inside mask so other register bits stay unchanged.
+    // This logs the failure itself, with the mask, so callers do not log it again.
     status = DeviceIoWrite(&bus->IoSpace, reg, (previous & ~mask) | value, 4);
     if (status != OS_EOK) {
         ERROR("BcmPciUpdate register 0x%x mask 0x%x value 0x%x failed: %u",
@@ -220,15 +259,34 @@ BcmPciUpdate(
     return OS_EOK;
 }
 
+oserr_t
+BcmPciWrite(
+    _In_ PciHost_t* bus,
+    _In_ size_t     reg,
+    _In_ size_t     value,
+    _In_ size_t     width)
+{
+    oserr_t status;
+
+    status = DeviceIoWrite(&bus->IoSpace, reg, value, width);
+    if (status != OS_EOK) {
+        ERROR("BcmPciWrite: segment %u register 0x%x value 0x%llx (%u bytes) failed (%u)",
+            bus->Identification.Segment, (unsigned)reg, (unsigned long long)value, (unsigned)width, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 int
 BcmPciLinkUp(
     _In_ PciHost_t* bus)
 {
-    uint32_t status = (uint32_t)DeviceIoRead(&bus->IoSpace, BCM_LINK_STATUS, 4);
+    uint32_t status = (uint32_t)DeviceIoRead(&bus->IoSpace, BCM_PCIE_LINK_STATUS, 4);
 
     // Reject an all-ones read even though it includes the link-up status bits.
     return status != UINT32_MAX &&
-            (status & (BCM_LINK_UP | BCM_ROOT_PORT)) == (BCM_LINK_UP | BCM_ROOT_PORT);
+            (status & (BCM_PCIE_STATUS_LINK_UP | BCM_PCIE_STATUS_ROOT_PORT)) ==
+                (BCM_PCIE_STATUS_LINK_UP | BCM_PCIE_STATUS_ROOT_PORT);
 }
 
 static oserr_t
@@ -255,7 +313,7 @@ __BcmConfigOffset(
     // ConfigLock must be held through the following data access because the
     // configuration index is shared by all devices on this controller.
     // Setup must finish before any configuration register can be accessed.
-    if (!controller->Ready) {
+    if (controller->State != BcmPciHostReady) {
         return 0;
     }
     // Firmware assigns which bus numbers this controller can access.
@@ -264,7 +322,7 @@ __BcmConfigOffset(
         return 0;
     }
     // Each bus has 32 device slots, and each device has up to eight functions.
-    if (slot >= 32 || function >= 8) {
+    if (slot >= PCI_DEVICES_PER_BUS || function >= PCI_FUNCTIONS_PER_DEVICE) {
         return 0;
     }
     // This controller accepts byte, two-byte, and four-byte reads and writes.
@@ -272,7 +330,7 @@ __BcmConfigOffset(
         return 0;
     }
     // Each function has 4 KiB of PCI configuration registers.
-    if (reg >= 4096 || width > 4096 - reg) {
+    if (reg >= PCI_EXPRESS_CONFIG_SPACE_SIZE || width > PCI_EXPRESS_CONFIG_SPACE_SIZE - reg) {
         return 0;
     }
     // The requested address must match the size of the access.
@@ -299,15 +357,14 @@ __BcmConfigOffset(
         return 0;
     }
     
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         controller->Variant->ConfigIndex,
-        (number << 20) | (slot << 15) | (function << 12),
+        (number << BCM_PCIE_CONFIG_INDEX_BUS_SHIFT) | (slot << BCM_PCIE_CONFIG_INDEX_SLOT_SHIFT) |
+            (function << BCM_PCIE_CONFIG_INDEX_FUNCTION_SHIFT),
         4
     );
     if (status != OS_EOK) {
-        ERROR("__BcmConfigOffset DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(controller->Variant->ConfigIndex), status);
         return 0;
     }
     
@@ -379,7 +436,7 @@ __BcmWrite(
     }
     
     if (__BcmConfigOffset(bus, number, slot, function, reg, width, &offset)) {
-        status = DeviceIoWrite(&bus->IoSpace, offset, value, width);
+        status = BcmPciWrite(bus, offset, value, width);
         if (status != OS_EOK) {
             ERROR("__BcmWrite %u:%u.%u register 0x%x failed: %u",
                 number, slot, function, (unsigned)reg, status);
@@ -430,9 +487,9 @@ __BcmGetDmaDescription(
     const struct BcmPciHost* controller = bus->OpContext;
     oserr_t                  status;
 
-    // DMA requires a ready host and programmed inbound windows. Teardown clears
-    // both flags before stopping the hardware.
-    if (!controller->Ready || !controller->InboundConfigured) {
+    // DMA requires a ready host and programmed inbound windows. Teardown takes
+    // both away before stopping the hardware.
+    if (controller->State != BcmPciHostReady || !controller->InboundConfigured) {
         WARNING("__BcmGetDmaDescription controller is not ready for DMA");
         return OS_EBUSY;
     }
@@ -474,7 +531,7 @@ __BcmValidateOutbound(
 
     // The controller can handle at most four address ranges, and it needs at
     // least one bus number after its own number for attached devices.
-    if (firmware->WindowCount == 0 || firmware->WindowCount > 4) {
+    if (firmware->WindowCount == 0 || firmware->WindowCount > BCM_PCIE_OUTBOUND_WINDOW_COUNT) {
         WARNING("__BcmValidateOutbound requires one to four outbound windows");
         return OS_ENOTSUPPORTED;
     }
@@ -498,17 +555,17 @@ __BcmValidateOutbound(
         
         // Hardware maps whole 1 MiB blocks, so both starting addresses must
         // begin at a block boundary.
-        if ((window->PhysicalBase | window->BusBase) & (BCM_MEGABYTE - 1)) {
+        if ((window->PhysicalBase | window->BusBase) & (BCM_PCIE_OUTBOUND_BLOCK_SIZE - 1)) {
             WARNING("__BcmValidateOutbound outbound addresses must be MiB-aligned");
             return OS_ENOTSUPPORTED;
         }
         
         // The controller cannot reach machine addresses above its 40-bit limit.
-        if (window->PhysicalBase >= (1ULL << 40)) {
+        if (window->PhysicalBase >= BCM_PCIE_OUTBOUND_CPU_LIMIT) {
             WARNING("__BcmValidateOutbound outbound CPU base exceeds 40 bits");
             return OS_ENOTSUPPORTED;
         }
-        if (window->Length > (1ULL << 40) - window->PhysicalBase) {
+        if (window->Length > BCM_PCIE_OUTBOUND_CPU_LIMIT - window->PhysicalBase) {
             WARNING("__BcmValidateOutbound outbound CPU extent exceeds 40 bits");
             return OS_ENOTSUPPORTED;
         }
@@ -523,7 +580,7 @@ __BcmValidateOutbound(
         // the end (Pi 5 uses a length of 0xfffffffc). Round up only when checking
         // for overlap and address limits. Callers may use only the bytes in
         // the original firmware description.
-        length = (window->Length + BCM_MEGABYTE - 1) & ~(BCM_MEGABYTE - 1);
+        length = (window->Length + BCM_PCIE_OUTBOUND_BLOCK_SIZE - 1) & ~(BCM_PCIE_OUTBOUND_BLOCK_SIZE - 1);
         if (length - 1 > UINT64_MAX - window->BusBase) {
             WARNING("__BcmValidateOutbound rounded outbound PCI extent wraps");
             return OS_ENOTSUPPORTED;
@@ -538,8 +595,8 @@ __BcmValidateOutbound(
         }
         
         for (previous = 0; previous < index; previous++) {
-            previousLength = (firmware->Windows[previous].Length + BCM_MEGABYTE - 1) &
-                    ~(BCM_MEGABYTE - 1);
+            previousLength = (firmware->Windows[previous].Length + BCM_PCIE_OUTBOUND_BLOCK_SIZE - 1) &
+                    ~(BCM_PCIE_OUTBOUND_BLOCK_SIZE - 1);
             // Rounded ranges must be separate in both CPU and PCI address space.
             if (window->PhysicalBase <= firmware->Windows[previous].PhysicalBase + previousLength - 1 &&
                 firmware->Windows[previous].PhysicalBase <= window->PhysicalBase + length - 1) {
@@ -568,8 +625,8 @@ __BcmBridgeWindow(
     uint64_t     end;
     uint32_t     index;
     unsigned int kind;
-    uint32_t     memory = 0x0000FFF0;
-    uint32_t     prefetch = 0x0000FFF0;
+    uint32_t     memory = PCI_BRIDGE_MEMORY_WINDOW_OFF;
+    uint32_t     prefetch = PCI_BRIDGE_MEMORY_WINDOW_OFF;
     uint32_t     command;
     uint32_t     observed;
     oserr_t      status;
@@ -592,67 +649,61 @@ __BcmBridgeWindow(
     }
 
     if (base[0] != UINT64_MAX) {
-        memory = ((uint32_t)(base[0] >> 16) & 0xFFF0) | ((uint32_t)limit[0] & 0xFFF00000);
+        memory = ((uint32_t)(base[0] >> PCI_BRIDGE_MEMORY_ADDRESS_SHIFT) & PCI_BRIDGE_MEMORY_BASE_MASK) |
+                ((uint32_t)limit[0] & PCI_BRIDGE_MEMORY_LIMIT_MASK);
     }
 
     if (base[1] != UINT64_MAX) {
         // Mark this range as 64-bit and prefetchable so the bridge uses its
         // separate high-address registers for the full device address.
-        prefetch = ((uint32_t)(base[1] >> 16) & 0xFFF0) |
-                ((uint32_t)limit[1] & 0xFFF00000) | 0x00010001;
+        prefetch = ((uint32_t)(base[1] >> PCI_BRIDGE_MEMORY_ADDRESS_SHIFT) & PCI_BRIDGE_MEMORY_BASE_MASK) |
+                ((uint32_t)limit[1] & PCI_BRIDGE_MEMORY_LIMIT_MASK) | PCI_BRIDGE_PREFETCH_TYPE_64BIT;
     }
 
     // Set the bridge ranges before enabling memory forwarding to PCI devices.
-    status = DeviceIoWrite(&bus->IoSpace, 0x20, memory, 4);
+    status = BcmPciWrite(bus, PCI_BRIDGE_MEMORY_BASE_OFFSET, memory, 4);
     if (status != OS_EOK) {
-        ERROR("__BcmBridgeWindow DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(0x20), status);
         return status;
     }
     
-    status = DeviceIoWrite(&bus->IoSpace, 0x24, prefetch, 4);
+    status = BcmPciWrite(bus, PCI_BRIDGE_PREFETCH_BASE_OFFSET, prefetch, 4);
     if (status != OS_EOK) {
-        ERROR("__BcmBridgeWindow DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(0x24), status);
         return status;
     }
 
-    status = DeviceIoWrite(&bus->IoSpace, 0x28, base[1] == UINT64_MAX ? 0 : base[1] >> 32, 4);
+    status = BcmPciWrite(
+        bus,
+        PCI_BRIDGE_PREFETCH_BASE_UPPER_OFFSET,
+        base[1] == UINT64_MAX ? 0 : base[1] >> 32,
+        4
+    );
     if (status != OS_EOK) {
-        ERROR("__BcmBridgeWindow DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(0x28), status);
         return status;
     }
 
-    status = DeviceIoWrite(&bus->IoSpace, 0x2C, limit[1] >> 32, 4);
+    status = BcmPciWrite(bus, PCI_BRIDGE_PREFETCH_LIMIT_UPPER_OFFSET, limit[1] >> 32, 4);
     if (status != OS_EOK) {
-        ERROR("__BcmBridgeWindow DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(0x2C), status);
         return status;
     }
 
-    status = DeviceIoWrite(&bus->IoSpace, 0x1C, 0x00F0, 2);
+    status = BcmPciWrite(bus, PCI_BRIDGE_IO_BASE_OFFSET, PCI_BRIDGE_IO_WINDOW_OFF, 2);
     if (status != OS_EOK) {
-        ERROR("__BcmBridgeWindow DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(0x1C), status);
         return status;
     }
 
-    command = (uint32_t)DeviceIoRead(&bus->IoSpace, 0x04, 2);
+    command = (uint32_t)DeviceIoRead(&bus->IoSpace, PCI_COMMAND_OFFSET, 2);
     if (command == UINT16_MAX) {
         ERROR("__BcmBridgeWindow: segment %u command register is inaccessible", firmware->Segment);
         return OS_EUNKNOWN;
     }
 
     command = (command & ~PCI_COMMAND_PORTIO) | PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER;
-    status = DeviceIoWrite(&bus->IoSpace, 0x04, command, 2);
+    status = BcmPciWrite(bus, PCI_COMMAND_OFFSET, command, 2);
     if (status != OS_EOK) {
-        ERROR("__BcmBridgeWindow DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(0x04), status);
         return status;
     }
 
-    observed = (uint32_t)DeviceIoRead(&bus->IoSpace, 0x04, 2);
+    observed = (uint32_t)DeviceIoRead(&bus->IoSpace, PCI_COMMAND_OFFSET, 2);
     if (observed == UINT16_MAX ||
         (observed & (PCI_COMMAND_PORTIO | PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER)) !=
             (PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER)) {
@@ -674,25 +725,34 @@ __BcmWindows(
 
     // Clear all four hardware ranges first so settings left by earlier firmware
     // cannot conflict with the ranges this driver is about to install.
-    for (uint32_t index = 0; index < 4; index++) {
-        status = DeviceIoWrite(&bus->IoSpace, BCM_OUTBOUND_BASE_LIMIT + index * 4, 0xFFF0, 4);
+    for (uint32_t index = 0; index < BCM_PCIE_OUTBOUND_WINDOW_COUNT; index++) {
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_BASE_LIMIT + index * BCM_PCIE_OUTBOUND_BASE_LIMIT_STRIDE,
+            BCM_PCIE_OUTBOUND_WINDOW_OFF,
+            4
+        );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_BASE_LIMIT + index * 4), status);
             return status;
         }
 
-        status = DeviceIoWrite(&bus->IoSpace, BCM_OUTBOUND_BASE_HIGH + index * 8, 0, 4);
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE,
+            0,
+            4
+        );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_BASE_HIGH + index * 8), status);
             return status;
         }
 
-        status = DeviceIoWrite(&bus->IoSpace, BCM_OUTBOUND_BASE_HIGH + index * 8 + 4, 0, 4);
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
+            0,
+            4
+        );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_BASE_HIGH + index * 8 + 4), status);
             return status;
         }
     }
@@ -702,66 +762,58 @@ __BcmWindows(
     // the CPU reads or writes device memory.
     for (uint32_t index = 0; index < firmware->WindowCount; index++) {
         const struct FdtPciWindow* window = &firmware->Windows[index];
-        uint64_t                   base = window->PhysicalBase >> 20;
-        uint64_t                   limit = (window->PhysicalBase + window->Length - 1) >> 20;
+        uint64_t                   base = window->PhysicalBase >> BCM_PCIE_OUTBOUND_BLOCK_SHIFT;
+        uint64_t                   limit =
+            (window->PhysicalBase + window->Length - 1) >> BCM_PCIE_OUTBOUND_BLOCK_SHIFT;
 
-        status = DeviceIoWrite(
-            &bus->IoSpace,
-            BCM_OUTBOUND_TARGET + index * 8,
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_PCI + index * BCM_PCIE_OUTBOUND_STRIDE,
             (uint32_t)window->BusBase,
             4
         );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_TARGET + index * 8), status);
             return status;
         }
 
-        status = DeviceIoWrite(
-            &bus->IoSpace,
-            BCM_OUTBOUND_TARGET + index * 8 + 4,
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_PCI + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
             (uint32_t)(window->BusBase >> 32),
             4
         );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_TARGET + index * 8 + 4), status);
             return status;
         }
 
-        status = DeviceIoWrite(
-            &bus->IoSpace,
-            BCM_OUTBOUND_BASE_HIGH + index * 8,
-            (uint32_t)(base >> 12),
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE,
+            (uint32_t)(base >> BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT),
             4
         );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_BASE_HIGH + index * 8), status);
             return status;
         }
 
-        status = DeviceIoWrite(
-            &bus->IoSpace,
-            BCM_OUTBOUND_BASE_HIGH + index * 8 + 4,
-            (uint32_t)(limit >> 12),
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
+            (uint32_t)(limit >> BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT),
             4
         );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_BASE_HIGH + index * 8 + 4), status);
             return status;
         }
 
-        status = DeviceIoWrite(
-            &bus->IoSpace,
-            BCM_OUTBOUND_BASE_LIMIT + index * 4,
-            ((uint32_t)base & 0xFFF) << 4 | ((uint32_t)limit & 0xFFF) << 20,
+        status = BcmPciWrite(
+            bus,
+            BCM_PCIE_OUTBOUND_BASE_LIMIT + index * BCM_PCIE_OUTBOUND_BASE_LIMIT_STRIDE,
+            ((uint32_t)base & BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK) << BCM_PCIE_OUTBOUND_BASE_SHIFT |
+                ((uint32_t)limit & BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK) << BCM_PCIE_OUTBOUND_LIMIT_SHIFT,
             4
         );
         if (status != OS_EOK) {
-            ERROR("__BcmWindows DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_OUTBOUND_BASE_LIMIT + index * 4), status);
             return status;
         }
     }
@@ -879,7 +931,7 @@ BcmPciInitialize(
 
     // Keep configuration accesses disabled until the PCIe link is up. Allow
     // twenty 5 ms waits for the link to start before failing setup.
-    for (attempt = 0; attempt <= 20; attempt++) {
+    for (attempt = 0; attempt <= BCM_PCIE_LINK_POLL_ATTEMPTS; attempt++) {
         if (BcmPciLinkUp(bus)) {
             // On the Pi 4 the reset clears the forwarding we programmed earlier,
             // and then BAR0 cannot be placed. So the bridge windows are set up
@@ -891,7 +943,7 @@ BcmPciInitialize(
                 goto failure;
             }
 
-            controller->Ready = 1;
+            controller->State = BcmPciHostReady;
             bus->Operations = &g_pciBcmOperations;
             bus->Firmware = &controller->Firmware;
 
@@ -899,10 +951,10 @@ BcmPciInitialize(
                 firmware->Segment, attempt + 1);
             return OS_EOK;
         }
-        if (attempt == 20) {
+        if (attempt == BCM_PCIE_LINK_POLL_ATTEMPTS) {
             break;
         }
-        BcmPciDelay(5);
+        BcmPciDelay(BCM_PCIE_LINK_POLL_MS);
     }
 
     ERROR("BcmPciInitialize segment %u link did not come up", firmware->Segment);
@@ -934,20 +986,23 @@ BcmPciDestroy(
         return OS_EOK;
     }
 
-    // Stop configuration accesses while clearing the ready flags and hardware.
+    // Stop configuration accesses while leaving the ready state and stopping
+    // the hardware.
     lockStatus = mtx_lock(&controller->ConfigLock);
     if (lockStatus != thrd_success) {
         ERROR("BcmPciDestroy: segment %u failed to lock configuration (%u)",
             controller->Firmware.Segment, (unsigned int)lockStatus);
         return OS_EUNKNOWN;
     }
-    controller->Ready = 0;
+    if (controller->State != BcmPciHostStopped) {
+        controller->State = BcmPciHostStopping;
+    }
     controller->InboundConfigured = 0;
 
     // A failed calibration request must be cleared before releasing its registers.
     if (controller->RescalPendingClear) {
-        value = (uint32_t)DeviceIoRead(&controller->RescalIo, 0, 4);
-        status = DeviceIoWrite(&controller->RescalIo, 0, value & ~1U, 4);
+        value = (uint32_t)DeviceIoRead(&controller->RescalIo, BCM_PCIE_RESCAL_START, 4);
+        status = DeviceIoWrite(&controller->RescalIo, BCM_PCIE_RESCAL_START, value & ~BCM_PCIE_RESCAL_START_BIT, 4);
         if (status != OS_EOK) {
             ERROR("BcmPciDestroy: segment %u failed to clear calibration register 0x0 (%u)",
                 controller->Firmware.Segment, status);
@@ -966,7 +1021,7 @@ BcmPciDestroy(
     }
 
     // Always stop partial controller setup, even if calibration cleanup failed.
-    if (!controller->Stopped) {
+    if (controller->State != BcmPciHostStopped) {
         status = controller->Variant->Stop(bus);
         if (status != OS_EOK) {
             ERROR("BcmPciDestroy: segment %u controller type %u failed to stop (%u)",
@@ -975,7 +1030,7 @@ BcmPciDestroy(
                 result = status;
             }
         } else {
-            controller->Stopped = 1;
+            controller->State = BcmPciHostStopped;
         }
     }
 
@@ -1014,7 +1069,7 @@ BcmPciDmaAddress(
         return OS_EINVALPARAMS;
     }
 
-    if (!controller->Ready || !controller->InboundConfigured || length == 0) {
+    if (controller->State != BcmPciHostReady || !controller->InboundConfigured || length == 0) {
         WARNING("BcmPciDmaAddress controller is not ready or length is zero");
         return OS_EINVALPARAMS;
     }

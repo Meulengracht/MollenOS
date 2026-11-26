@@ -33,18 +33,6 @@ enum FdtGicInterruptType {
     FdtGicInterruptTypePpi = 1
 };
 
-// The third GIC interrupt cell specifies the trigger mode and polarity.
-enum FdtGicTrigger {
-    // The signal is active high and interrupts when it changes from low to high.
-    FdtGicTriggerRisingEdge = 1,
-    // The signal is active low and interrupts when it changes from high to low.
-    FdtGicTriggerFallingEdge = 2,
-    // The interrupt remains asserted while the signal is high.
-    FdtGicTriggerLevelHigh = 4,
-    // The interrupt remains asserted while the signal is low.
-    FdtGicTriggerLevelLow = 8
-};
-
 static const char* g_SupportedCompatible[] = {
     "arm,gic-400",
     "arm,cortex-a15-gic",

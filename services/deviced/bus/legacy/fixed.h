@@ -16,12 +16,15 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * The fixed devices of a PC. No bus reports them, so the device manager
+ * registers them itself. See fixed.c.
  */
 
 #ifndef __DEVICED_BUS_LEGACY_FIXED_H__
 #define __DEVICED_BUS_LEGACY_FIXED_H__
 
 #include <os/osdefs.h>
+#include <startup.h>
 
 // Vendor and device IDs used to match drivers for fixed legacy devices.
 #define PCI_FIXED_VENDORID    0xFFEF
@@ -30,12 +33,20 @@
 #define PCI_PS2_DEVICEID      0x0030
 
 /**
- * @brief Registers the fixed PS/2 keyboard and mouse controller for driver loading.
+ * @brief Register the fixed legacy devices of the machine. This is a step of
+ * device startup, and only the first call that gets an answer from ACPI does
+ * the work.
  *
- * @return OS_EOK on success, OS_EOOM if allocation fails, OS_EUNKNOWN if I/O
- *         port setup fails, or the device registration error.
+ * The only such device is the PS/2 keyboard and mouse controller. It is
+ * registered when ACPI is unavailable, when the ACPI boot flags are all zero,
+ * or when they have the 8042 flag. A controller that cannot be registered is
+ * logged and the system starts without it.
+ *
+ * @param result Receives DmStartupRetry while the ACPI status cannot be read
+ *               yet, and DmStartupComplete otherwise.
  */
-__EXTERN oserr_t
-__InstallPS2Controller(void);
+__EXTERN void
+LegacyEnumerate(
+    _Out_ struct DmStartupResult* result);
 
 #endif // __DEVICED_BUS_LEGACY_FIXED_H__

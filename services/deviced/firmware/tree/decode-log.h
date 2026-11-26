@@ -18,9 +18,9 @@
  *
  * Some callers decode a description before anyone is known to need it. The
  * platform bus does so for the dependency plan of every device, when it
- * collects its devices (bus/platform/plan.c). A description that does not
- * decode is reported later, when a driver uses it, so such a decode must
- * not log anything. The caller wraps its decoding in
+ * collects its devices (bus/platform/lifecycle/plan.c). A description that
+ * does not decode is reported later, when a driver uses it, so such a decode
+ * must not log anything. The caller wraps its decoding in
  * FdtDecodeQuietBegin and FdtDecodeQuietEnd, and the decoders log through
  * FDT_DECODE_ERROR and FDT_DECODE_WARNING.
  *

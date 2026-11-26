@@ -25,15 +25,9 @@
 //#define __TRACE
 
 #include <bus/rp1/interrupt.h>
+#include <bus/rp1/registers.h>
 #include <ddk/utils.h>
 #include <string.h>
-
-#define RP1_IRQ_CFG(source) (0x8U + 4U * (source))
-#define RP1_IRQ_SET          0x800U
-#define RP1_IRQ_CLEAR        0xc00U
-#define RP1_IRQ_ENABLE       1U
-#define RP1_IRQ_IACK        (1U << 2)
-#define RP1_IRQ_IACK_ENABLE (1U << 3)
 
 static oserr_t
 __Rp1InterruptWrite(
@@ -149,7 +143,8 @@ Rp1InterruptConfigure(
         return OS_EINVALPARAMS;
     }
     
-    if (!controller->Ready || (type != 1 && type != 4) || controller->Enabled[source]) {
+    if (!controller->Ready || (type != RP1_TRIGGER_RISING_EDGE && type != RP1_TRIGGER_LEVEL_HIGH) ||
+        controller->Enabled[source]) {
         WARNING("Rp1InterruptConfigure: source %u rejects type %u (ready=%i, enabled=%u)",
             source, type, controller->Ready, controller->Enabled[source]);
         return OS_EINVALPARAMS;
@@ -158,7 +153,7 @@ Rp1InterruptConfigure(
     status = __Rp1InterruptWrite(
         controller,
         source,
-        type == 4 ? RP1_IRQ_SET : RP1_IRQ_CLEAR,
+        type == RP1_TRIGGER_LEVEL_HIGH ? RP1_IRQ_SET : RP1_IRQ_CLEAR,
         RP1_IRQ_IACK_ENABLE
     );
     if (status != OS_EOK) {

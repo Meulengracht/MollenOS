@@ -104,4 +104,18 @@ FdtPlatformLocalDependencies(
     _In_  uint32_t                        node,
     _Out_ struct FdtPlatformDependencies* dependencies);
 
+/**
+ * @brief Read the rate of a "fixed-clock" node. Such a clock always runs at
+ * the rate its "clock-frequency" property gives, and needs no driver.
+ *
+ * @param node Node that a clock reference names.
+ * @param rate Receives the rate in Hz on success. Unchanged on failure.
+ * @return OS_EOK, OS_ENOENT when the node is not a "fixed-clock", or
+ *         OS_EINVALPARAMS when "clock-frequency" is missing, malformed or zero.
+ */
+oserr_t
+FdtFixedClockRate(
+    _In_  const struct FdtNode* node,
+    _Out_ uint32_t*             rate);
+
 #endif //!__FIRMWARE_DEPENDENCIES_H__

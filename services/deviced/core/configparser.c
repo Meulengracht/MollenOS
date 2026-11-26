@@ -263,31 +263,6 @@ __CopyControllerCompatible(
 }
 
 static int
-__ParseBoolean(
-    _In_  const char* string,
-    _Out_ int*        value)
-{
-    char*  trueValues[] = {"y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON", NULL};
-    char*  falseValues[] = {"n", "N", "no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF", NULL};
-    char** current;
-
-    for (current = trueValues; *current; current++) {
-        if (strcmp(string, *current) == 0) {
-            *value = 1;
-            return 0;
-        }
-    }
-    for (current = falseValues; *current; current++) {
-        if (strcmp(string, *current) == 0) {
-            *value = 0;
-            return 0;
-        }
-    }
-    WARNING("__ParseBoolean: invalid boolean value %s (%i)", string, EINVAL);
-    return EINVAL;
-}
-
-static int
 __ConsumeEvent(
     _InOut_ struct __ParserState* s,
     _In_    yaml_event_t*         event)

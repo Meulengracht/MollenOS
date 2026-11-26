@@ -19,6 +19,8 @@
  */
 
 #include <firmware/bindings/ethernet.h>
+#include <firmware/tree/decode-log.h>
+#include <ddk/utils.h>
 #include <string.h>
 
 struct __EthernetChildren {
@@ -51,9 +53,19 @@ __EthernetOptionalScalar(
     oserr_t status;
 
     // The caller must set the default value before calling. Keep it if the
-    // property is absent. Invalid property data still returns an error.
+    // property is absent, which is a normal answer. Invalid property data
+    // still returns an error.
     status = FdtScalar(node, name, value);
-    return status == OS_ENOENT ? OS_EOK : status;
+    if (status == OS_ENOENT) {
+        return OS_EOK;
+    }
+
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetOptionalScalar: node %u property %s does not decode (%u)",
+            node->NodeOffset, name, status);
+        return status;
+    }
+    return OS_EOK;
 }
 
 static oserr_t
@@ -70,11 +82,14 @@ __EthernetSpeed(
     }
 
     if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetSpeed: node %u max-speed does not decode (%u)", node->NodeOffset, status);
         return status;
     }
 
     // This configuration supports 10, 100 and 1000 Mbit/s. Reject other speeds.
     if (*speed != 10 && *speed != 100 && *speed != 1000) {
+        FDT_DECODE_WARNING("__EthernetSpeed: node %u max-speed %u is not 10, 100 or 1000",
+            node->NodeOffset, *speed);
         return OS_ENOTSUPPORTED;
     }
     return OS_EOK;
@@ -104,11 +119,20 @@ __EthernetMode(
     alternate = FdtProperty(node, "phy-connection-type", &alternateLength);
     if (alternate != NULL && value != NULL) {
         if (length != alternateLength || memcmp(value, alternate, length)) {
+            FDT_DECODE_ERROR("__EthernetMode: node %u phy-mode and phy-connection-type differ",
+                node->NodeOffset);
             return OS_EINVALPARAMS;
         }
     }
 
-    if (value == NULL || length < 2 || value[length - 1] != 0) {
+    if (value == NULL) {
+        FDT_DECODE_ERROR("__EthernetMode: node %u has no phy-mode or phy-connection-type", node->NodeOffset);
+        return OS_EINVALPARAMS;
+    }
+
+    if (length < 2 || value[length - 1] != 0) {
+        FDT_DECODE_ERROR("__EthernetMode: node %u PHY mode is not a string (%u bytes)",
+            node->NodeOffset, length);
         return OS_EINVALPARAMS;
     }
 
@@ -121,6 +145,9 @@ __EthernetMode(
             return OS_EOK;
         }
     }
+
+    FDT_DECODE_WARNING("__EthernetMode: node %u PHY mode %s is not supported",
+        node->NodeOffset, (const char*)value);
     return OS_ENOTSUPPORTED;
 }
 
@@ -143,6 +170,8 @@ __EthernetMac(
         }
 
         if (length != sizeof(config->Mac)) {
+            FDT_DECODE_ERROR("__EthernetMac: node %u %s is %u bytes, %u are required",
+                node->NodeOffset, names[i], length, (uint32_t)sizeof(config->Mac));
             return OS_EINVALPARAMS;
         }
         
@@ -183,6 +212,8 @@ __EthernetReset(
     line = FdtProperty(phy, "reset-gpios", &length);
     legacy = FdtProperty(mac, "phy-reset-gpios", &legacyLength);
     if (line != NULL && legacy != NULL) {
+        FDT_DECODE_WARNING("__EthernetReset: PHY node %u and MAC node %u both describe a reset line",
+            phy->NodeOffset, mac->NodeOffset);
         return OS_ENOTSUPPORTED;
     }
 
@@ -195,17 +226,33 @@ __EthernetReset(
         // Support exactly one controller reference, pin number and flag cell.
         // Other GPIO encodings need controller-specific decoding before use.
         if (length != 12) {
+            FDT_DECODE_WARNING("__EthernetReset: MAC node %u reset line is %u bytes, one 12-byte entry "
+                "is supported", mac->NodeOffset, length);
             return OS_ENOTSUPPORTED;
         }
         
         status = FdtFindResources(tree, FdtReadBe32(line), &gpio);
         if (status != OS_EOK) {
+            FDT_DECODE_ERROR("__EthernetReset: MAC node %u reset controller 0x%x could not be found (%u)",
+                mac->NodeOffset, FdtReadBe32(line), status);
             return status;
         }
         
         status = FdtScalar(&gpio.View, "#gpio-cells", &cells);
-        if (status != OS_EOK || cells != 2 ||
-            FdtProperty(&gpio.View, "gpio-controller", &legacyLength) == NULL) {
+        if (status != OS_EOK) {
+            FDT_DECODE_ERROR("__EthernetReset: reset controller %u #gpio-cells does not decode (%u)",
+                gpio.NodeOffset, status);
+            return OS_ENOTSUPPORTED;
+        }
+
+        if (cells != 2) {
+            FDT_DECODE_WARNING("__EthernetReset: reset controller %u uses %u GPIO cells, 2 are supported",
+                gpio.NodeOffset, cells);
+            return OS_ENOTSUPPORTED;
+        }
+
+        if (FdtProperty(&gpio.View, "gpio-controller", &legacyLength) == NULL) {
+            FDT_DECODE_ERROR("__EthernetReset: reset controller %u is not a GPIO controller", gpio.NodeOffset);
             return OS_ENOTSUPPORTED;
         }
         // Save the validated controller's node offset for setup. GpioPresent
@@ -217,6 +264,8 @@ __EthernetReset(
         // Only the polarity flag is supported. Reject settings such as
         // open-drain, since they change how the reset line must be driven.
         if (reset->Flags & ~1U) {
+            FDT_DECODE_WARNING("__EthernetReset: MAC node %u reset line flags 0x%x are not supported",
+                mac->NodeOffset, reset->Flags);
             return OS_ENOTSUPPORTED;
         }
     }
@@ -236,14 +285,23 @@ __EthernetReset(
     if (legacy != NULL) {
         // The legacy reset line requires timings from the MAC binding only.
         if (reset->AssertUs || reset->DeassertUs) {
+            FDT_DECODE_WARNING("__EthernetReset: PHY node %u timings cannot be used with the MAC node %u "
+                "reset line", phy->NodeOffset, mac->NodeOffset);
             return OS_ENOTSUPPORTED;
         }
         
         // The MAC binding uses milliseconds and defaults to a 1 ms pulse.
         // Check before multiplying so the exported duration cannot wrap.
+        // __EthernetOptionalScalar logs a decode failure.
         duration = 1;
         status = __EthernetOptionalScalar(mac, "phy-reset-duration", &duration);
-        if (status != OS_EOK || duration > UINT32_MAX / 1000) {
+        if (status != OS_EOK) {
+            return OS_EINVALPARAMS;
+        }
+
+        if (duration > UINT32_MAX / 1000) {
+            FDT_DECODE_ERROR("__EthernetReset: MAC node %u phy-reset-duration %u ms is too long",
+                mac->NodeOffset, duration);
             return OS_EINVALPARAMS;
         }
 
@@ -251,7 +309,13 @@ __EthernetReset(
         duration = 0;
         
         status = __EthernetOptionalScalar(mac, "phy-reset-post-delay", &duration);
-        if (status != OS_EOK || duration > UINT32_MAX / 1000) {
+        if (status != OS_EOK) {
+            return OS_EINVALPARAMS;
+        }
+
+        if (duration > UINT32_MAX / 1000) {
+            FDT_DECODE_ERROR("__EthernetReset: MAC node %u phy-reset-post-delay %u ms is too long",
+                mac->NodeOffset, duration);
             return OS_EINVALPARAMS;
         }
 
@@ -278,15 +342,31 @@ __EthernetMdio(
     // The PHY's reg property must contain one MDIO address from 0 to 31.
     // Clause 45 PHYs require a different management protocol and are unsupported.
     mdio = FdtTreeParent(tree, phy->NodeOffset);
-    if (mdio == NULL || mdio->AddressCells != 1 || mdio->SizeCells != 0) {
+    if (mdio == NULL) {
+        FDT_DECODE_ERROR("__EthernetMdio: PHY node %u has no parent bus", phy->NodeOffset);
         return OS_EINVALPARAMS;
     }
 
-    if (phy->RegLength != 4 || FdtReadBe32(phy->Reg) > 31) {
+    if (mdio->AddressCells != 1 || mdio->SizeCells != 0) {
+        FDT_DECODE_ERROR("__EthernetMdio: MDIO node %u uses %u address and %u size cells, 1 and 0 are required",
+            mdio->NodeOffset, mdio->AddressCells, mdio->SizeCells);
+        return OS_EINVALPARAMS;
+    }
+
+    if (phy->RegLength != 4) {
+        FDT_DECODE_ERROR("__EthernetMdio: PHY node %u reg is %u bytes, 4 are required",
+            phy->NodeOffset, phy->RegLength);
+        return OS_EINVALPARAMS;
+    }
+
+    if (FdtReadBe32(phy->Reg) > 31) {
+        FDT_DECODE_ERROR("__EthernetMdio: PHY node %u MDIO address %u is above 31",
+            phy->NodeOffset, FdtReadBe32(phy->Reg));
         return OS_EINVALPARAMS;
     }
 
     if (FdtCompatible(&phy->View, "ethernet-phy-ieee802.3-c45")) {
+        FDT_DECODE_WARNING("__EthernetMdio: PHY node %u uses clause 45, which is not supported", phy->NodeOffset);
         return OS_ENOTSUPPORTED;
     }
 
@@ -302,17 +382,26 @@ __EthernetMdio(
     // A separate MDIO node must be a GENET child. An external controller
     // would need a connection to its driver.
     parent = FdtTreeParent(tree, mdio->NodeOffset);
-    if (parent != mac || !FdtCompatible(&mdio->View, "brcm,genet-mdio-v5")) {
+    if (parent != mac) {
+        FDT_DECODE_WARNING("__EthernetMdio: MDIO node %u is not a child of MAC node %u",
+            mdio->NodeOffset, mac->NodeOffset);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (!FdtCompatible(&mdio->View, "brcm,genet-mdio-v5")) {
+        FDT_DECODE_WARNING("__EthernetMdio: MDIO node %u is not brcm,genet-mdio-v5", mdio->NodeOffset);
         return OS_ENOTSUPPORTED;
     }
 
     status = FdtRawRegister(mdio, 0, &base, &size);
     if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetMdio: MDIO node %u reg does not decode (%u)", mdio->NodeOffset, status);
         return status;
     }
 
     status = FdtRawRegister(mac, 0, &macBase, &macSize);
     if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetMdio: MAC node %u reg does not decode (%u)", mac->NodeOffset, status);
         return status;
     }
 
@@ -320,6 +409,9 @@ __EthernetMdio(
     // Check that the full interval fits before converting it to 32 bits.
     if (!size || base > UINT32_MAX || size > UINT32_MAX ||
         !FdtContainsRange(0, macSize, base, size)) {
+        FDT_DECODE_ERROR("__EthernetMdio: MDIO node %u range 0x%llx+0x%llx is not inside the MAC registers "
+            "(0x%llx bytes)", mdio->NodeOffset, (unsigned long long)base, (unsigned long long)size,
+            (unsigned long long)macSize);
         return OS_EINVALPARAMS;
     }
 
@@ -343,33 +435,50 @@ FdtEthernetConfiguration(
     uint32_t                           length;
     oserr_t                            status;
 
-    if (mac == NULL || mac->Disabled || mac->ParentDisabled) {
+    if (mac == NULL) {
+        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u is not in the device tree", node);
+        return OS_ENOENT;
+    }
+
+    // A disabled MAC is a normal answer. Firmware turned the port off.
+    if (mac->Disabled || mac->ParentDisabled) {
+        TRACE("FdtEthernetConfiguration: node %u is disabled", node);
         return OS_ENOENT;
     }
 
     if (mac->Malformed || mac->ParentMalformed) {
+        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u or a parent node is malformed", node);
         return OS_EINVALPARAMS;
     }
 
     if (!FdtCompatible(&mac->View, "brcm,bcm2711-genet-v5") &&
         !FdtCompatible(&mac->View, "raspberrypi,rp1-gem")) {
+        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u is not a supported Ethernet controller", node);
         return OS_ENOTSUPPORTED;
     }
 
     // This path requires a PHY reached through MDIO. Fixed links and managed
     // in-band links need different setup. Check both fixed-link binding forms:
     // an older property on the MAC and a newer child node.
-    if (FdtProperty(&mac->View, "fixed-link", &length) != NULL ||
-        FdtProperty(&mac->View, "managed", &length) != NULL) {
+    if (FdtProperty(&mac->View, "fixed-link", &length) != NULL) {
+        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u uses a fixed link, which is not supported", node);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (FdtProperty(&mac->View, "managed", &length) != NULL) {
+        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u uses a managed link, which is not supported", node);
         return OS_ENOTSUPPORTED;
     }
 
     status = FdtVisitSubtree(tree, node, __EthernetInspectChild, &children);
     if (status != OS_EOK) {
+        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u children could not be visited (%u)", node, status);
         return status;
     }
 
     if (children.FixedLink) {
+        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u has a fixed-link child, which is not supported",
+            node);
         return OS_ENOTSUPPORTED;
     }
 
@@ -377,11 +486,14 @@ FdtEthernetConfiguration(
     // determines whether MDIO is integrated or uses a separate register block.
     status = FdtScalar(&mac->View, "phy-handle", &phandle);
     if (status != OS_EOK) {
+        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u phy-handle does not decode (%u)", node, status);
         return status;
     }
 
     status = FdtFindResources(tree, phandle, &phy);
     if (status != OS_EOK) {
+        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u PHY 0x%x could not be found (%u)",
+            node, phandle, status);
         return status;
     }
 

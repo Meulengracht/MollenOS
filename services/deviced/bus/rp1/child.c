@@ -23,14 +23,13 @@
 
 //#define __TRACE
 
-#include <bus/rp1/rp1.h>
+#include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
 #include <bus/rp1/ethernet.h>
 #include <bus/rp1/dma.h>
 #include <bus/rp1/runtime.h>
-#include <bus/rp1/runtime-private.h>
 #include <bus/pci/device.h>
-#include <bus/pci/host-private.h>
+#include <bus/pci/host.h>
 #include <ddk/types/interrupt-source.h>
 #include <ddk/utils.h>
 #include <stdatomic.h>
@@ -85,6 +84,7 @@ __Rp1BusDescribeDma(
     struct Rp1Child*         child = context;
     struct PciDmaDescription configured;
     DmDmaDescription_t       result = { 0 };
+    uuid_t                   hostId;
     oserr_t                  status;
 
     TRACE("__Rp1BusDescribeDma(child=%u)", child->Firmware.NodeOffset);
@@ -117,12 +117,12 @@ __Rp1BusDescribeDma(
     // preparing the Ethernet MAC.
     // Use the same registered root device as ordinary PCI functions. The host
     // number in configured.Host is only for log messages and is not a registry ID.
-    if (child->Bus->Parent->Host->RootDevice == NULL ||
-        child->Bus->Parent->Host->RootDevice->DeviceId == UUID_INVALID) {
+    hostId = PciHostGetRootDeviceId(child->Bus->Parent->Host);
+    if (hostId == UUID_INVALID) {
         return OS_EBUSY;
     }
 
-    result.HostId = child->Bus->Parent->Host->RootDevice->DeviceId;
+    result.HostId = hostId;
     result.AddressLimit = UINT64_MAX;
     result.CachePolicy = configured.CachePolicy;
     result.Map = configured.Map;
@@ -151,8 +151,7 @@ __Rp1BusPrepareDma(
     // Hold the bus lock across the readiness check and DmaReferences increment
     // so a concurrent stop cannot shut off Ethernet clocks in between.
     usched_mtx_lock(&child->Bus->Lock);
-    if (!child->Bus->Ready ||
-        (child->Bus->Runtime != NULL && child->Bus->Runtime->Quiescing)) {
+    if (!Rp1BusAcceptsRequests(child->Bus)) {
         TRACE("__Rp1BusPrepareDma: child %u bus is not ready for DMA", child->Firmware.NodeOffset);
         usched_mtx_unlock(&child->Bus->Lock);
         return OS_EBUSY;
@@ -201,10 +200,8 @@ __Rp1QueryInterruptSupport(
 {
     struct DeviceInterruptSourceQuery* query = buffer;
     struct DeviceInterruptSourceQuery  result = { 0 };
-    oserr_t                            status = OS_EBUSY;
 
     // Only Index may be set on entry. Reject nonzero result fields.
-    // Until the bus is ready, return OS_EBUSY so the driver can retry the query.
     if (query == NULL || length != sizeof(*query)) {
         ERROR("__Rp1QueryInterruptSupport: device %u invalid query buffer %p or length %zu",
               child->DeviceId, buffer, length);
@@ -227,20 +224,32 @@ __Rp1QueryInterruptSupport(
     // Index selects an interrupt from the child's firmware description.
     // libddk uses the PCI host's message controller to configure that source.
     usched_mtx_lock(&child->Bus->Lock);
-    if (child->Bus->Ready && query->Index < child->Firmware.InterruptCount) {
-        result.Index = query->Index;
-        result.Kind = InterruptSourceMessage;
-        result.ControllerID = child->Bus->Parent->Host->InterruptControllerId;
-        *query = result;
-        status = OS_EOK;
-    } else if (child->Bus->Ready) {
-        status = OS_ENOTSUPPORTED;
+
+    // Until the bus is ready, return OS_EBUSY so the driver can retry the
+    // query. This is a normal answer during startup. The query only reads
+    // firmware data, so it keeps working while removal is prepared.
+    if (!Rp1BusIsSetUp(child->Bus)) {
+        usched_mtx_unlock(&child->Bus->Lock);
+        TRACE("__Rp1QueryInterruptSupport: device %u source %u bus is not ready",
+              child->DeviceId, query->Index);
+        return OS_EBUSY;
     }
+
+    // A driver asks for each index until the child has no more interrupts.
+    // That answer is normal as well.
+    if (query->Index >= child->Firmware.InterruptCount) {
+        usched_mtx_unlock(&child->Bus->Lock);
+        TRACE("__Rp1QueryInterruptSupport: device %u has no source %u (count %u)",
+              child->DeviceId, query->Index, child->Firmware.InterruptCount);
+        return OS_ENOTSUPPORTED;
+    }
+
+    result.Index = query->Index;
+    result.Kind = InterruptSourceMessage;
+    result.ControllerID = PciHostGetInterruptControllerId(child->Bus->Parent->Host);
+    *query = result;
     usched_mtx_unlock(&child->Bus->Lock);
-    
-    TRACE("__Rp1QueryInterruptSupport: device %u source %u query: %u",
-          child->DeviceId, query->Index, status);
-    return status;
+    return OS_EOK;
 }
 
 static oserr_t
@@ -279,12 +288,9 @@ __Rp1BusControl(
         return OS_EOK;
     }
 
+    // The query logs its own failures.
     if (request == OSIOCTLREQUEST_INTERRUPT_QUERY) {
-        status = __Rp1QueryInterruptSupport(context, buffer, length);
-        if (status != OS_EOK) {
-            return status;
-        }
-        return OS_EOK;
+        return __Rp1QueryInterruptSupport(context, buffer, length);
     }
 
     if (request != OSIOCTLREQUEST_INTERRUPT_CONTROL) {

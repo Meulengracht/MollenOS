@@ -15,9 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Device Manager
- * - Implementation of the device manager in the operating system.
- *   Keeps track of devices, their loaded drivers and bus management.
+ * The driver manifest as deviced stores it, the identity a device is matched
+ * by, and the questions bus code asks about the list of drivers. The functions
+ * that build and search the list are declared in core/drivers-private.h and
+ * are for the files in core/ only.
  */
 
 #ifndef __DEVICED_DRIVERS_H__
@@ -136,24 +137,6 @@ struct DriverIdentification {
 };
 
 /**
- * @brief Checks whether a driver's settings match a device.
- * A positive score means the driver matches; a lower score means a better
- * match. For platform devices, the score is the position of the first
- * compatible string supported by the driver, with firmware's first entry
- * preferred. For non-platform devices, a vendor/product match scores 1;
- * otherwise the exact class/subclass pair may match with score 2. A score of
- * zero means no match or malformed platform-compatible data.
- *
- * @param configuration The settings that describe which devices the driver supports.
- * @param identification The identifiers and class information for the device.
- * @return A positive match score, or zero if the driver does not match.
- */
-__EXTERN unsigned int
-DmDriverMatchScore(
-    _In_ const struct DriverConfiguration*  configuration,
-    _In_ const struct DriverIdentification* identification);
-
-/**
  * @brief Checks whether any known driver configuration matches a device.
  * Nothing is started or queued. Takes the driver list lock, so the caller
  * must not hold a lock that the driver list code takes after it.
@@ -186,75 +169,10 @@ DmDriverControllerManifest(
     _Out_ struct DriverControllerManifest* manifest);
 
 /**
- * @brief Removes a device from the device lists maintained for drivers.
- * Call this after stopping programs that use the device. This function only
- * clears the driver's tracking information; it does not stop those programs.
- *
- * @param deviceId The ID of the device to remove from the driver lists.
- */
-__EXTERN void
-DmDriverForgetDevice(
-    _In_ uuid_t deviceId);
-
-/**
  * @brief Initializes discovery and queues ramdisk discovery and device matching.
  * Call once before using the discovery list. Both jobs run asynchronously.
  */
 __EXTERN void
 DmDriversInitialize(void);
-
-/**
- * @brief Adds a driver to the list of drivers that can be matched with devices.
- * Discovery must be initialized. The path is copied, and discovery owns
- * driverConfig on success. If copying the path fails, driverConfig is destroyed.
- * Failure to allocate the driver entry leaves driverConfig with the caller.
- *
- * @param driverPath The path to the driver's program.
- * @param driverConfig The settings that describe which devices the driver supports.
- * @return OS_EOK if the driver was added, or an error code if it could not be added.
- */
-__EXTERN oserr_t
-DmDriverAdd(
-    _In_ mstring_t*                  driverPath,
-    _In_ struct DriverConfiguration* driverConfig);
-
-/**
- * @brief Removes a driver from the list of drivers that can be matched with devices.
- * A driver that has started loading is kept in the list.
- *
- * @param driverPath The path of the driver to remove.
- * @return OS_EOK if the driver is known, or OS_ENOENT if no driver has this path.
- */
-__EXTERN oserr_t
-DmDriverRemove(
-    _In_ mstring_t* driverPath);
-
-/**
- * @brief Finds the best matching driver for a device and starts or connects it.
- *
- * @param deviceId The ID of the device to find a driver for.
- * @param deviceIdentification The identifiers and class information used to find a match.
- * @return OS_EOK if a matching driver was started or connected, or an error code
- *         if the device cannot be matched or the driver cannot be started or connected.
- */
-__EXTERN oserr_t
-DmDriverFind(
-    _In_ uuid_t                       deviceId,
-    _In_ struct DriverIdentification* deviceIdentification);
-
-/**
- * @brief Accept readiness only from the security group returned by spawn.
- * The caller must obtain principal from kernel-authenticated transport metadata.
- * Duplicate notifications are harmless; conflicting identities or endpoints fail.
- *
- * @param principal Full kernel-authenticated IPC principal.
- * @param driverId Driver entry selected during discovery.
- * @param driverHandle Service endpoint used only to route messages.
- */
-__EXTERN void
-DmHandleNotify(
-    _In_ uint64_t principal,
-    _In_ uuid_t   driverId,
-    _In_ uuid_t   driverHandle);
 
 #endif //!__DEVICED_DRIVERS_H__

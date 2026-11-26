@@ -25,6 +25,8 @@ add_service_target(deviced "" ${ADDITONAL_SOURCES} main.c)
 target_link_libraries(deviced PRIVATE
     deviced-headers
     deviced-core
+    deviced-firmware
+    deviced-legacy
     deviced-pci
     deviced-rp1
     deviced-platform

@@ -15,8 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Internal device registry structures and request lifetime helpers shared
- * between devices.c and dma-device.c.
+ * The device registry as the files in core/ see it: the record of one device,
+ * the request count that keeps a record alive outside the registry lock, and
+ * the request handlers that requests.c calls for the device protocol.
  */
 
 #ifndef __DEVICED_DEVICE_PRIVATE_H__
@@ -27,20 +28,36 @@
 #include <ds/list.h>
 #include <os/usched/mutex.h>
 
+// Forward declarations
+struct gracht_message;
+
+/**
+ * @brief Where a registered device is in its life inside deviced.
+ */
+enum DmDeviceState {
+    // No driver has been asked for. A driver refresh may start a lookup.
+    DmDeviceNoDriver = 0,
+    // A driver lookup is running or has matched. No second lookup is started.
+    // DriverId says whether the driver has registered for the device yet.
+    DmDeviceDriverRequested,
+    // Removal has started and the device never leaves this state. New requests
+    // and leases are turned away while existing ones finish and drain.
+    DmDeviceRemoving
+};
+
 /**
  * @brief One registered device inside deviced, protected by g_dmDevicesLock.
  *
  * ActiveRequests counts in-flight operations (such as ioctls or DescribeDma)
  * that run without g_dmDevicesLock held, so the entry and its Bus.Context stay
  * valid until those calls finish. A successful PrepareDma swaps one
- * ActiveRequests count for one DmaLeases count. Once Removing is set, new
- * requests and leases are turned away while existing ones finish and drain.
+ * ActiveRequests count for one DmaLeases count.
  */
 typedef struct DmDevice {
     element_t                 Header;
     uuid_t                    DriverId;
     uint64_t                  DriverPrincipal;
-    bool                      HasDriver; // Set while a driver lookup is running or has matched.
+    enum DmDeviceState        State;
     unsigned int              Flags;
     Device_t*                 Device;
     list_t                    Protocols; // list<struct __DmDeviceProtocol>
@@ -48,7 +65,6 @@ typedef struct DmDevice {
     DmDeviceBus_t             Bus;
     unsigned int              ActiveRequests;
     unsigned int              DmaLeases;
-    int                       Removing;
 } DmDevice_t;
 
 /**
@@ -103,5 +119,84 @@ DmDeviceRequestAcquire(
 __EXTERN void
 DmDeviceRequestRelease(
     _In_ DmDevice_t* device);
+
+/**
+ * @brief Runs a device control (ioctl) request from a driver on the bus of the device.
+ * Only the driver assigned to the device may send requests. A request that
+ * turns DMA on (bus mastering, or the DeviceStart stage) also needs a live DMA
+ * binding for that driver. Takes the DMA lock for the whole call and keeps the
+ * device alive with a request count while the bus runs the request.
+ *
+ * @param principal Sender identity supplied by the kernel, never read from the request.
+ * @param deviceId Registered device the request is for.
+ * @param request Control request code to run.
+ * @param buffer Input and output buffer whose layout depends on request.
+ * @param length Size of buffer in bytes.
+ * @return OS_EOK, OS_EPERMISSIONS if principal is not the assigned driver,
+ *         OS_EOVERFLOW if principal does not fit the bus interface,
+ *         OS_ENOTSUPPORTED if the bus has no Control operation, or the error
+ *         of a lookup, the DMA check or the bus.
+ */
+__EXTERN oserr_t
+DmHandleIoctl(
+    _In_    uint64_t            principal,
+    _In_    uuid_t              deviceId,
+    _In_    enum OSIOCtlRequest request,
+    _InOut_ void*               buffer,
+    _In_    size_t              length);
+
+/**
+ * @brief Reads or writes one configuration register of a device for its driver.
+ * Only the driver assigned to the device may send requests. The bus checks the
+ * register offset and the width. Takes the DMA lock for the whole call.
+ *
+ * @param principal Sender identity supplied by the kernel, never read from the request.
+ * @param deviceId Registered device the register belongs to.
+ * @param direction DEVICEMANAGER_IOCTL_EXT_READ or DEVICEMANAGER_IOCTL_EXT_WRITE.
+ * @param command Register offset.
+ * @param value Value to write. Ignored for a read.
+ * @param width Access size in bytes.
+ * @param valueOut Receives the value read. A write and a failed call leave value in it.
+ * @return OS_EOK, OS_EINVALPARAMS if valueOut is NULL, OS_EPERMISSIONS if
+ *         principal is not the assigned driver, OS_EOVERFLOW if principal does
+ *         not fit the bus interface, OS_ENOTSUPPORTED if the bus has no
+ *         AccessRegister operation, or the error of a lookup or the bus.
+ */
+__EXTERN oserr_t
+DmHandleIoctl2(
+    _In_  uint64_t     principal,
+    _In_  uuid_t       deviceId,
+    _In_  int          direction,
+    _In_  unsigned int command,
+    _In_  size_t       value,
+    _In_  unsigned int width,
+    _Out_ size_t*      valueOut);
+
+/**
+ * @brief Records that the driver of a device serves a protocol, and tells
+ * every subscriber about it. A device without a driver, a device that is being
+ * removed and a protocol the device already has are ignored.
+ *
+ * @param deviceID Registered device whose driver serves the protocol.
+ * @param protocolName Name of the protocol. The registry keeps a copy.
+ * @param protocolID ID of the protocol, unique within the device.
+ */
+__EXTERN void
+DmHandleRegisterProtocol(
+    _In_ uuid_t      deviceID,
+    _In_ const char* protocolName,
+    _In_ uint8_t     protocolID);
+
+/**
+ * @brief Sends the sender of a message one event for each device whose driver
+ * serves a protocol. Devices that are being removed are left out.
+ *
+ * @param message Request whose client receives the events.
+ * @param protocolID ID of the protocol to look for.
+ */
+__EXTERN void
+DmHandleGetDevicesByProtocol(
+    _In_ struct gracht_message* message,
+    _In_ uint8_t                protocolID);
 
 #endif //!__DEVICED_DEVICE_PRIVATE_H__

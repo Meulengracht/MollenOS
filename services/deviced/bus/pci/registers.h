@@ -27,6 +27,15 @@
 // standard capability list. PCI Express extended capabilities use 0x100-0xFFF
 // in the 4096-byte configuration space.
 #define PCI_CONFIG_SPACE_SIZE                 256U
+#define PCI_EXPRESS_CONFIG_SPACE_SIZE         4096U
+
+// A bus has 32 device slots, and each device has up to 8 functions.
+#define PCI_DEVICES_PER_BUS                   32
+#define PCI_FUNCTIONS_PER_DEVICE              8
+
+// A configuration read of the vendor ID returns all ones when no function
+// answers at that bus, slot and function.
+#define PCI_VENDOR_ID_NONE                    0xFFFFU
 
 // Every byte below this offset belongs to the common command, BAR and routing registers.
 #define PCI_STANDARD_HEADER_SIZE              0x40U
@@ -44,8 +53,29 @@
 #define PCI_LATENCY_TIMER_OFFSET              0x0DU
 #define PCI_HEADER_TYPE_OFFSET                0x0EU
 
+// The header type is byte 2 of the 32-bit register that starts at
+// PCI_CACHE_LINE_SIZE_OFFSET. Shift a 32-bit read of that register right by
+// this many bits to get the header type in the low byte.
+#define PCI_HEADER_TYPE_DWORD_SHIFT           16
+
+// Bit 7 indicates a multifunction device. Bits 6-0 select the header layout.
+// Layout 1 is a PCI-to-PCI bridge.
+#define PCI_HEADER_TYPE_NORMAL                0x00U
+#define PCI_HEADER_TYPE_BRIDGE                0x01U
+#define PCI_HEADER_TYPE_MASK                  0x7FU
+#define PCI_HEADER_TYPE_MULTIFUNCTION         0x80U
+
 // Type 0 Header (Normal Device)
 // 0x10 - 0x24 | Base Address Registers (BAR0 - BAR5)
+// A device has six 32-bit BAR registers, starting at BAR0. A 64-bit memory BAR
+// uses two neighbouring registers, and the second one holds address bits 63:32.
+// A bridge has only the first two BAR registers. PCI_BAR_OFFSET gives the
+// offset of BAR register index. Its result has the type of index.
+#define PCI_BAR0_OFFSET                       0x10
+#define PCI_BAR_REGISTER_SIZE                 4
+#define PCI_BAR_OFFSET(index)                 (PCI_BAR0_OFFSET + (index) * PCI_BAR_REGISTER_SIZE)
+#define PCI_BAR_COUNT                         6U
+#define PCI_BRIDGE_BAR_COUNT                  2U
 // 0x28 | CardBus CIS Pointer
 // 0x2C | Subsystem Vendor ID
 // 0x2E | Subsystem ID
@@ -75,13 +105,82 @@
 // 0x38 - 0x3B | Expansion ROM Base Address: Expansion ROM for the bridge.
 // 0x3C | Interrupt Line / 0x3D | Interrupt Pin: Interrupt routing information.
 // 0x3E - 0x3F | Bridge Control: Control flags for parity, SERR, secondary reset, and VGA/ISA routing.
+#define PCI_BRIDGE_BUS_NUMBERS_OFFSET         0x18U
+#define PCI_BRIDGE_IO_BASE_OFFSET             0x1CU
+#define PCI_BRIDGE_MEMORY_BASE_OFFSET         0x20U
+#define PCI_BRIDGE_PREFETCH_BASE_OFFSET       0x24U
+#define PCI_BRIDGE_PREFETCH_BASE_UPPER_OFFSET 0x28U
+#define PCI_BRIDGE_PREFETCH_LIMIT_UPPER_OFFSET 0x2CU
+#define PCI_BRIDGE_IO_UPPER_OFFSET            0x30U
+
+// Shift a 32-bit read at PCI_BRIDGE_BUS_NUMBERS_OFFSET right by this many bits
+// to get the secondary bus number in the low byte.
+#define PCI_BRIDGE_SECONDARY_BUS_SHIFT        8
+
+// I/O window, read as one 16-bit value at PCI_BRIDGE_IO_BASE_OFFSET: the I/O
+// base in the low byte and the I/O limit in the high byte. Bits 7:4 of each
+// byte hold address bits 15:12, so the window covers whole 4 KiB blocks. Bits
+// 3:0 of each byte give the addressing type: 0 for 16-bit and 1 for 32-bit. A
+// 32-bit window keeps address bits 31:16 at PCI_BRIDGE_IO_UPPER_OFFSET: the
+// base in the low 16 bits and the limit in the high 16 bits.
+#define PCI_BRIDGE_IO_BASE_MASK               0x00F0U
+#define PCI_BRIDGE_IO_BASE_SHIFT              8
+#define PCI_BRIDGE_IO_LIMIT_MASK              0xF000U
+#define PCI_BRIDGE_IO_LIMIT_LOW_BITS          0x0FFFU
+#define PCI_BRIDGE_IO_TYPE_MASK               0x0F0FU
+#define PCI_BRIDGE_IO_TYPE_32BIT              0x0101U
+#define PCI_BRIDGE_IO_UPPER_BASE_MASK         0x0000FFFFU
+#define PCI_BRIDGE_IO_UPPER_LIMIT_MASK        0xFFFF0000U
+#define PCI_BRIDGE_IO_UPPER_SHIFT             16
+// A base of 0xF0 and a limit of 0x00 puts the base above the limit, which
+// turns the I/O window off.
+#define PCI_BRIDGE_IO_WINDOW_OFF              0x00F0U
+
+// Memory and prefetchable memory windows, each read as one 32-bit value: the
+// base in the low 16 bits and the limit in the high 16 bits. Bits 15:4 of each
+// half hold address bits 31:20, so a window covers whole 1 MiB blocks. Bits 3:0
+// of each half give the addressing type of the prefetchable window: 0 for 32-bit
+// and 1 for 64-bit. A 64-bit window keeps address bits 63:32 at
+// PCI_BRIDGE_PREFETCH_BASE_UPPER_OFFSET and PCI_BRIDGE_PREFETCH_LIMIT_UPPER_OFFSET.
+#define PCI_BRIDGE_MEMORY_BASE_MASK           0x0000FFF0U
+#define PCI_BRIDGE_MEMORY_LIMIT_MASK          0xFFF00000U
+#define PCI_BRIDGE_MEMORY_ADDRESS_SHIFT       16
+#define PCI_BRIDGE_MEMORY_LIMIT_LOW_BITS      0x000FFFFFU
+#define PCI_BRIDGE_MEMORY_TYPE_MASK           0x000F000FU
+#define PCI_BRIDGE_PREFETCH_TYPE_64BIT        0x00010001U
+// A base of 0xFFF0 and a limit of 0x0000 puts the base above the limit, which
+// turns the memory window off.
+#define PCI_BRIDGE_MEMORY_WINDOW_OFF          0x0000FFF0U
 
 #define PCI_STATUS_CAPABILITIES_LIST          0x10U
 
-// Bit 7 indicates a multifunction device. Bits 6-0 select the header layout.
-#define PCI_HEADER_TYPE_NORMAL                0x00U
-#define PCI_HEADER_TYPE_MASK                  0x7FU
-#define PCI_HEADER_TYPE_MULTIFUNCTION         0x80U
+// The low bits of a BAR register describe the resource. Bit 0 set means PCI
+// I/O ports, and bits 1:0 are then flags. Bit 0 clear means memory, and bits
+// 3:0 are then flags: bits 2:1 give the memory type and bit 3 marks the memory
+// as prefetchable (it may be read ahead). Type 1 is the obsolete memory type
+// that must stay below 1 MiB. The other bits hold the address.
+#define PCI_BAR_IO_SPACE                      0x1U
+#define PCI_BAR_IO_FLAGS_MASK                 0x3U
+#define PCI_BAR_IO_ADDRESS_MASK               0xFFFFFFFCU
+#define PCI_BAR_MEMORY_FLAGS_MASK             0xFU
+#define PCI_BAR_MEMORY_TYPE_MASK              0x6U
+#define PCI_BAR_MEMORY_TYPE_32                0x0U
+#define PCI_BAR_MEMORY_TYPE_BELOW_1MB         0x2U
+#define PCI_BAR_MEMORY_TYPE_64                0x4U
+#define PCI_BAR_MEMORY_PREFETCHABLE           0x8U
+#define PCI_BAR_MEMORY_ADDRESS_MASK           0xFFFFFFF0U
+#define PCI_BAR_MEMORY64_ADDRESS_MASK         0xFFFFFFFFFFFFFFF0ULL
+#define PCI_BAR_BELOW_1MB_LIMIT               0xFFFFFU
+
+// Writing all ones to a BAR register makes the next read return its size mask.
+// A read that returns all ones means the register does not answer.
+#define PCI_BAR_SIZE_PROBE                    0xFFFFFFFFU
+#define PCI_BAR_READ_FAILED                   0xFFFFFFFFU
+
+// Size-probe value written to the two BAR registers of a bridge. This code has
+// always kept address bits 10:0 clear when probing a bridge BAR. No source for
+// that choice is recorded.
+#define PCI_BRIDGE_BAR_SIZE_PROBE             (~0x7FF)
 
 #define PCI_CAPABILITY_LIST_MIN_OFFSET        0x40U
 #define PCI_CAPABILITY_LIST_ALIGNMENT_MASK    0x03U
@@ -89,13 +188,47 @@
 // Standard capability header size in bytes.
 #define PCI_CAPABILITY_HEADER_LENGTH          2U
 
-// Offsets relative to the start of a standard capability.
+// Offsets relative to the start of a standard capability. MSI and MSI-X both
+// keep their 16-bit control register right after the capability header.
 #define PCI_CAPABILITY_ID_OFFSET              0U
 #define PCI_CAPABILITY_NEXT_OFFSET            1U
+#define PCI_CAPABILITY_CONTROL_OFFSET         2U
 
 // PCI Capability IDs
 #define PCI_CAPABILITY_ID_MSI                 0x05U
 #define PCI_CAPABILITY_ID_MSIX                0x11U
+
+// MSI-X capability layout, relative to the start of the capability. The
+// capability is 12 bytes long.
+// +0x2: control register. Bits 10:0 hold the table size minus one. Bit 14
+//       (function mask) blocks every entry. Bit 15 enables MSI-X.
+// +0x4: table location. Bits 2:0 (BIR) select the BAR that holds the table,
+//       and the other bits give the byte offset of the table inside that BAR.
+// +0x8: pending array location, encoded the same way as the table location.
+#define MSIX_CAPABILITY_LENGTH                12U
+#define MSIX_TABLE_OFFSET                     4U
+#define MSIX_PENDING_OFFSET                   8U
+#define MSIX_CONTROL_TABLE_SIZE_MASK          0x07FFU
+#define MSIX_FUNCTION_MASK                    0x4000U
+#define MSIX_ENABLE                           0x8000U
+#define MSIX_BIR_MASK                         7U
+
+// The table and the pending array must start on an 8-byte boundary. The
+// pending array holds one bit per table entry, stored in 64-bit words.
+#define MSIX_REGION_ALIGNMENT_MASK            7U
+#define MSIX_PENDING_BITS_PER_WORD            64U
+#define MSIX_PENDING_WORD_SIZE                8U
+
+// Each MSI-X table entry is 16 bytes: four 32-bit fields. Fields 0 to 2 hold
+// the message (address low, address high, data), and field 3 is the vector
+// control register. Bit 0 of vector control masks the entry.
+#define MSIX_ENTRY_SIZE                       16U
+#define MSIX_ENTRY_FIELD_SIZE                 4U
+#define MSIX_ENTRY_FIELD_COUNT                4U
+#define MSIX_ENTRY_MESSAGE_FIELDS             3U
+#define MSIX_ENTRY_VECTOR_CONTROL_FIELD       3U
+#define MSIX_ENTRY_VECTOR_CONTROL             (MSIX_ENTRY_VECTOR_CONTROL_FIELD * MSIX_ENTRY_FIELD_SIZE)
+#define MSIX_VECTOR_MASK                      1U
 
 // PCI class codes identify the device or controller type.
 #define PCI_CLASS_NONE                  0x00

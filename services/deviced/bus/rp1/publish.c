@@ -20,13 +20,12 @@
 
 //#define __TRACE
 
-#include <bus/rp1/rp1.h>
+#include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
 #include <bus/pci/device.h>
 #include <core/publication.h>
 #include <ddk/devices/platform.h>
 #include <ddk/utils.h>
-#include <stdlib.h>
 #include <string.h>
 
 static oserr_t
@@ -35,11 +34,11 @@ __Rp1PublishChild(
     _In_    uuid_t                     parentId,
     _InOut_ struct Rp1Child*           child)
 {
-    DmDeviceRegistration_t registration = { .Kind = DmDeviceDescriptionPlatform };
-    PlatformDevice_t*           device;
-    const struct FdtRp1Device*  firmware = &child->Firmware;
-    oserr_t                     status;
-    unsigned int                i;
+    DmDeviceRegistration_t     registration = { .Kind = DmDeviceDescriptionPlatform };
+    PlatformDevice_t           device = { 0 };
+    const struct FdtRp1Device* firmware = &child->Firmware;
+    oserr_t                    status;
+    unsigned int               i;
 
     TRACE("__Rp1PublishChild(node=%u)", firmware->NodeOffset);
     
@@ -52,58 +51,41 @@ __Rp1PublishChild(
         return OS_ENOTSUPPORTED;
     }
     
-    // Allocate the device manager's record separately from the RP1 child list.
-    device = calloc(1, sizeof(PlatformDevice_t));
-    if (device == NULL) {
-        ERROR("__Rp1PublishChild: node %u device allocation failed", firmware->NodeOffset);
-        return OS_EOOM;
-    }
-    device->Base.Length = sizeof(PlatformDevice_t);
-    device->Base.ParentId = parentId;
-    
-    // Copy the name from firmware so the device record remains valid after
-    // the firmware mapping is released.
-    device->Base.Identification.Description = strdup(firmware->Name);
-    if (device->Base.Identification.Description == NULL) {
-        ERROR("__Rp1PublishChild: node %u description allocation failed", firmware->NodeOffset);
-        free(device);
-        return OS_EOOM;
-    }
-    
-    device->Version = PLATFORM_DEVICE_VERSION;
+    // The registry gets its own copy of this record and of the name, so
+    // both stay valid after the firmware mapping is released.
+    device.Base.Length = sizeof(PlatformDevice_t);
+    device.Base.ParentId = parentId;
+    device.Version = PLATFORM_DEVICE_VERSION;
     
     // The PCI publication group delays driver binding until hardware setup finishes.
-    device->Pending = 0;
-    device->FirmwareNode = firmware->NodeOffset;
-    device->CompatibleLength = firmware->CompatibleLength;
-    memcpy(device->Compatibles, firmware->Compatible, firmware->CompatibleLength);
-    device->RegisterCount = firmware->RegisterCount;
+    device.Pending = 0;
+    device.FirmwareNode = firmware->NodeOffset;
+    device.CompatibleLength = firmware->CompatibleLength;
+    memcpy(device.Compatibles, firmware->Compatible, firmware->CompatibleLength);
+    device.RegisterCount = firmware->RegisterCount;
     
     for (i = 0; i < firmware->RegisterCount; i++) {
-        device->Registers[i].Base = firmware->Registers[i].Base;
-        device->Registers[i].Length = firmware->Registers[i].Length;
+        device.Registers[i].Base = firmware->Registers[i].Base;
+        device.Registers[i].Length = firmware->Registers[i].Length;
     }
     
-    device->InterruptCount = firmware->InterruptCount;
+    device.InterruptCount = firmware->InterruptCount;
     for (i = 0; i < firmware->InterruptCount; i++) {
-        device->Interrupts[i].Controller = firmware->Interrupts[i].Controller;
-        device->Interrupts[i].Number = firmware->Interrupts[i].Number;
-        device->Interrupts[i].Type = firmware->Interrupts[i].Type;
+        device.Interrupts[i].Controller = firmware->Interrupts[i].Controller;
+        device.Interrupts[i].Number = firmware->Interrupts[i].Number;
+        device.Interrupts[i].Type = firmware->Interrupts[i].Type;
     }
     
     // Defer driver binding until the PCI code has added every device record.
     // If an addition fails, the records can be removed before drivers start.
-    registration.Description = &device->Base;
+    registration.Description = &device.Base;
     registration.Bus.Operations = &g_rp1ChildBusOperations;
     registration.Bus.Context = child;
-    
-    status = DmPublicationAdd(group, &registration, 1, &child->DeviceId);
+
+    status = DmPublicationAddCopy(group, &registration, firmware->Name, 1, &child->DeviceId);
     if (status != OS_EOK) {
         ERROR("__Rp1PublishChild: node %u registration failed (%u)",
               firmware->NodeOffset, status);
-        // The device manager did not accept the record, so free it and its name.
-        free(device->Base.Identification.Description);
-        free(device);
         return status;
     }
     TRACE("__Rp1PublishChild: node %u described; driver binding deferred", firmware->NodeOffset);

@@ -1,15 +1,22 @@
 # The firmware decoders, in three folders:
 # tree/     The parsed device tree itself: nodes, properties, resources,
-#           the mapping of the blob and the packed node description.
+#           the shared tree mapped at startup and the packed node
+#           description.
 # bindings/ Decoders of standard device tree bindings, such as dependencies,
-#           regulators, GPIO references, PCI hosts and DMA ranges.
-# boards/   Decoders that know one vendor's hardware: Broadcom PCI hosts,
-#           the RP1 bridge and board-specific DMA rules.
+#           regulators, GPIO references, PCI hosts and DMA ranges. No file
+#           here includes a header from boards/.
+# boards/   Decoders that know one vendor's hardware: Broadcom PCI hosts
+#           and the RP1 bridge. They build on bindings/ and tree/. What a
+#           board adds to the PCI decoder is reached through the hooks in
+#           bindings/pci.h.
 add_library(deviced-firmware STATIC
-    tree/fdt.c
-    tree/mapping.c
+    tree/decode-log.c
     tree/node.c
+    tree/reader.c
     tree/resources.c
+    tree/shared-tree.c
+    tree/tree.c
+    bindings/board-dma.c
     bindings/controllers.c
     bindings/dependencies.c
     bindings/dma.c
@@ -20,7 +27,6 @@ add_library(deviced-firmware STATIC
     bindings/platform.c
     bindings/regulators.c
     boards/bcm.c
-    boards/board-dma.c
     boards/rp1.c
 )
 

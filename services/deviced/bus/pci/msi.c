@@ -32,7 +32,7 @@
 // Bit 7: 64-bit Address Capable (1 = supports 64-bit message address, 0 = 32-bit only).
 // Bit 8: Per-Vector Masking Capable (1 = device supports masking individual MSI vectors).
 // Bits 15:9: Reserved
-#define PCI_CAPABILITY_CONTROL_OFFSET         2U
+// The control register sits at PCI_CAPABILITY_CONTROL_OFFSET (registers.h).
 #define MSI_ENABLE                            0x0001U
 #define MSI_MME                               0x0070U
 #define MSI_64                                0x0080U
@@ -72,9 +72,7 @@
 #define MSI_VECTOR_MASK_BIT                   0x01U
 #define MSI_MAX_RESERVED_MESSAGES             1U
 
-#define MSIX_CONTROL_ENABLE                   0x8000U
-#define MSIX_CONTROL_TABLE_SIZE_MASK           0x07FFU
-#define MSIX_CAPABILITY_LENGTH                12U
+// The MSI-X capability layout is in registers.h.
 #define MSIX_MESSAGE_MAX_COUNT                (MSIX_CONTROL_TABLE_SIZE_MASK + 1U)
 
 #define PCI_CAPABILITY_ALIGNMENT              4U
@@ -264,7 +262,7 @@ PciInterruptProbe(
             }
             
             // MSI-X must also be disabled before reserving message interrupts.
-            if (control & MSIX_CONTROL_ENABLE) {
+            if (control & MSIX_ENABLE) {
                 WARNING("PciInterruptProbe MSI-X at 0x%x is already enabled by someone else", next);
                 return OS_EBUSY;
             }
@@ -496,12 +494,12 @@ __MsiReserve(
 
     TRACE("__MsiReserve(allocation=%u)", allocation);
 
-    if (state->Prepared) {
+    if (state->Stage >= PciMsiPrepared) {
         // Repeated reservations use the settings saved by the first attempt.
         return OS_EOK;
     }
 
-    if (!state->Active) {
+    if (state->Stage == PciMsiUnused) {
         status = PciMsiProbe(access, &capability);
         if (status != OS_EOK) {
             WARNING("__MsiReserve function does not provide usable MSI: %u", status);
@@ -540,7 +538,7 @@ __MsiReserve(
 
         // Mark the saved state valid before writes begin. A failed write must
         // leave the original settings available for a retry or release.
-        state->Active = 1;
+        state->Stage = PciMsiSaved;
     }
 
     status = __Stop(access, state);
@@ -557,7 +555,7 @@ __MsiReserve(
         return status;
     }
 
-    state->Prepared = 1;
+    state->Stage = PciMsiPrepared;
     return OS_EOK;
 }
 
@@ -571,9 +569,8 @@ __MsiProgram(
 
     // A message can only be programmed after reservation has captured the old
     // settings and stopped delivery. Once delivery may start, reject rewrites.
-    if (!state->Prepared || state->MayDeliver) {
-        WARNING("__MsiProgram rejected, prepared=%i, delivering=%i",
-                state->Prepared, state->MayDeliver);
+    if (state->Stage < PciMsiPrepared || state->Stage > PciMsiProgrammed) {
+        WARNING("__MsiProgram rejected at stage %u", state->Stage);
         return OS_EBUSY;
     }
 
@@ -588,7 +585,7 @@ __MsiProgram(
         return OS_ENOTSUPPORTED;
     }
 
-    if (state->Supplied) {
+    if (state->Stage >= PciMsiSupplied) {
         // Keep the payload fixed across retries so the device and its owner
         // cannot end up with different message data.
         if (state->Message.AddressLow != request->AddressLow ||
@@ -601,10 +598,10 @@ __MsiProgram(
         state->Message.AddressLow = request->AddressLow;
         state->Message.AddressHigh = request->AddressHigh;
         state->Message.Data = request->Data;
-        state->Supplied = 1;
+        state->Stage = PciMsiSupplied;
     }
 
-    if (state->Programmed) {
+    if (state->Stage == PciMsiProgrammed) {
         return OS_EOK;
     }
 
@@ -642,7 +639,7 @@ __MsiProgram(
         return status;
     }
 
-    state->Programmed = 1;
+    state->Stage = PciMsiProgrammed;
     return OS_EOK;
 }
 
@@ -731,7 +728,7 @@ __MsiEnable(
 {
     oserr_t status;
 
-    if (!state->Programmed) {
+    if (state->Stage != PciMsiProgrammed && state->Stage != PciMsiMayDeliver) {
         WARNING("__MsiEnable rejected, no message has been programmed");
         return OS_EBUSY;
     }
@@ -747,7 +744,7 @@ __MsiEnable(
     }
 
     // A failed readback does not prove the write failed, so delivery may start.
-    state->MayDeliver = 1;
+    state->Stage = PciMsiMayDeliver;
 
     status = __WriteAndVerify(
         access,
@@ -759,6 +756,11 @@ __MsiEnable(
         ERROR("__MsiEnable failed to enable the MSI control register: %u", status);
         return status;
     }
+    OSSysLogWrite(OSSYSLOGLEVEL_TRACE,
+        "PCI MSI enabled: allocation=%u capability=0x%x control=0x%x command=0x%x",
+        state->Allocation, state->Capability,
+        access->Read(access->Context, state->Capability + PCI_CAPABILITY_CONTROL_OFFSET, 2),
+        access->Read(access->Context, PCI_COMMAND_OFFSET, 2));
     return OS_EOK;
 }
 
@@ -783,13 +785,13 @@ PciMsiControl(
 
     TRACE("PciMsiControl(operation=%u, allocation=%u)", request->Operation, request->Allocation);
 
-    if (state->Active && state->Allocation != request->Allocation) {
+    if (state->Stage != PciMsiUnused && state->Allocation != request->Allocation) {
         WARNING("PciMsiControl allocation %u does not own this reservation", request->Allocation);
         return OS_EBUSY;
     }
 
     // Once release begins, only disable or release may continue the cleanup.
-    if (state->Releasing && request->Operation != PciInterruptRelease &&
+    if (state->Stage == PciMsiReleasing && request->Operation != PciInterruptRelease &&
         request->Operation != PciInterruptDisable) {
         WARNING("PciMsiControl operation %u refused while releasing", request->Operation);
         return OS_EBUSY;
@@ -799,7 +801,7 @@ PciMsiControl(
         return __MsiReserve(access, state, request->Allocation);
     }
     
-    if (!state->Active) {
+    if (state->Stage == PciMsiUnused) {
         // Disable and Release are safe to retry after the reservation is gone.
         if (request->Operation == PciInterruptDisable || request->Operation == PciInterruptRelease) {
             return OS_EOK;
@@ -818,7 +820,7 @@ PciMsiControl(
     
     if (request->Operation == PciInterruptRelease) {
         // Keep the reservation busy if cleanup fails partway through.
-        state->Releasing = 1;
+        state->Stage = PciMsiReleasing;
     }
 
     status = __Stop(access, state);
@@ -828,7 +830,9 @@ PciMsiControl(
     }
     
     // Delivery is confirmed off, so it is safe to restore the old payload.
-    state->MayDeliver = 0;
+    if (state->Stage == PciMsiMayDeliver) {
+        state->Stage = PciMsiProgrammed;
+    }
     if (request->Operation == PciInterruptDisable) {
         return OS_EOK;
     }

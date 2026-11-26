@@ -24,11 +24,12 @@
 
 #include <assert.h>
 #include <core/dma.h>
-#include <bus/pci/host-discovery.h>
+#include <bus/pci/discovery.h>
 #include <bus/pci/host.h>
+#include <bus/legacy/fixed.h>
 #include <bus/rp1/rp1.h>
 #include <bus/platform/platform.h>
-#include <firmware/tree/tree.h>
+#include <firmware/tree/shared-tree.h>
 #include "devices.h"
 #include "drivers.h"
 #include <ddk/service.h>
@@ -45,60 +46,54 @@ static const struct PciFunctionHandler* const g_pciFunctionHandlers[] = {
     &g_rp1PciHandler
 };
 
+/**
+ * @brief One step of device startup. Run stores the result of the step, and
+ * Name is what the log calls the step.
+ */
+struct __StartupStep {
+    const char* Name;
+    void      (*Run)(
+        _Out_ struct DmStartupResult* result);
+};
+
+// The steps of device startup, in the order they run. The firmware tree
+// comes first, because the PCI hosts and the platform bus are read from it.
+// The fixed legacy devices of a PC are registered before PCI, as they always
+// were. Every step runs on every attempt and finds out by itself what it
+// still has to do. A step that fails does not stop the steps after it, so a
+// PCI failure does not keep the platform devices from being published.
+static const struct __StartupStep g_startupSteps[] = {
+#ifdef __OSCONFIG_DEVICETREE_SUPPORT
+    { "firmware initialization", FirmwareInitialize },
+#endif
+#ifdef __OSCONFIG_HAS_LEGACY_PCI
+    { "legacy device enumeration", LegacyEnumerate },
+#endif
+    { "PCI recovery and republication", PciRecoverAndRepublish },
+#ifdef __OSCONFIG_DEVICETREE_SUPPORT
+    { "platform enumeration", PlatformEnumerate },
+#endif
+};
+
 static void
 __RecoverDevices(
     _Out_ struct DmStartupResult* result)
 {
-    struct DmStartupResult next;
+    const struct __StartupStep* step;
+    struct DmStartupResult      next;
 
     __DmStartupFromStatus(OS_EOK, result);
 
-#ifdef __OSCONFIG_DEVICETREE_SUPPORT
-    FirmwareInitialize(&next);
-    if (next.Outcome == DmStartupRetry) {
-        WARNING(
-            "__RecoverDevices: firmware initialization needs another attempt (%u)",
-            next.Status
-        );
-    } else if (next.Outcome == DmStartupFailed) {
-        ERROR(
-            "__RecoverDevices: firmware initialization failed (%u)",
-            next.Status
-        );
+    for (size_t i = 0; i < SIZEOF_ARRAY(g_startupSteps); i++) {
+        step = &g_startupSteps[i];
+        step->Run(&next);
+        if (next.Outcome == DmStartupRetry) {
+            WARNING("__RecoverDevices: %s needs another attempt (%u)", step->Name, next.Status);
+        } else if (next.Outcome == DmStartupFailed) {
+            ERROR("__RecoverDevices: %s failed (%u)", step->Name, next.Status);
+        }
+        __DmStartupMerge(result, &next);
     }
-    __DmStartupMerge(result, &next);
-#endif
-
-    BusRecoverAndRepublish(&next);
-    if (next.Outcome == DmStartupRetry) {
-        WARNING(
-            "__RecoverDevices: bus recovery and republication needs another attempt (%u)",
-            next.Status
-        );
-    } else if (next.Outcome == DmStartupFailed) {
-        ERROR(
-            "__RecoverDevices: bus recovery and republication failed (%u)",
-            next.Status
-        );
-    }
-    __DmStartupMerge(result, &next);
-    
-#ifdef __OSCONFIG_DEVICETREE_SUPPORT
-    // PCI failure must not prevent independent platform devices from publishing.
-    PlatformEnumerate(&next);
-    if (next.Outcome == DmStartupRetry) {
-        WARNING(
-            "__RecoverDevices: platform enumeration needs another attempt (%u)",
-            next.Status
-        );
-    } else if (next.Outcome == DmStartupFailed) {
-        ERROR(
-            "__RecoverDevices: platform enumeration failed (%u)",
-            next.Status
-        );
-    }
-    __DmStartupMerge(result, &next);
-#endif
 }
 
 static void

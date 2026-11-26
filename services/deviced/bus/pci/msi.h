@@ -41,6 +41,31 @@ struct PciInterruptCapabilities {
 };
 
 /**
+ * @brief How far one MSI reservation has come.
+ *
+ * The values are listed in the order a reservation moves through them, and the
+ * code compares them with < and >. Disable moves PciMsiMayDeliver back to
+ * PciMsiProgrammed. Release moves every stage to PciMsiReleasing, and to
+ * PciMsiUnused once all registers are restored.
+ */
+enum PciMsiStage {
+    // No reservation. This is the zero value of the structure.
+    PciMsiUnused = 0,
+    // The original registers are saved and Allocation holds the function.
+    PciMsiSaved,
+    // Delivery is stopped and INTx is disabled.
+    PciMsiPrepared,
+    // The message is recorded, but the registers may hold only part of it.
+    PciMsiSupplied,
+    // The message is written and read back.
+    PciMsiProgrammed,
+    // The enable bit was written. Interrupts may arrive.
+    PciMsiMayDeliver,
+    // Release has started. Only Disable and Release are accepted.
+    PciMsiReleasing
+};
+
+/**
  * @brief Saved PCI configuration for one MSI reservation.
  *
  * Saved fields stay unchanged across retries, except Command's INTx-disable
@@ -48,13 +73,8 @@ struct PciInterruptCapabilities {
  * the latest accepted value, or the original value if no update occurred.
  */
 struct PciMsiState {
-    uuid_t   Allocation;
-    int      Active;
-    int      Prepared;
-    int      Supplied;
-    int      Programmed;
-    int      MayDeliver;
-    int      Releasing;
+    uuid_t           Allocation;
+    enum PciMsiStage Stage;
 
     // Saved MSI capability and control registers.
     uint16_t Capability;
@@ -120,7 +140,7 @@ PciMsiProbe(
  * @brief Reserve, program, enable, disable or release MSI.
  *
  * The caller must hold the PCI lock. Stop the device before disabling or
- * releasing MSI. If Reserve fails with Active still set, call Release before
+ * releasing MSI. If Reserve fails and Stage is not PciMsiUnused, call Release before
  * freeing the kernel allocation. Disable and Release return OS_EOK when the
  * reservation is already gone, so they can be retried after a lost response.
  *

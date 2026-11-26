@@ -20,17 +20,12 @@
 
 #include <bus/pci/config.h>
 #include <bus/pci/device.h>
-#include <bus/pci/host-private.h>
 #include <internal/_syscalls.h>
 #include <ddk/utils.h>
 #include <string.h>
 
 #include "runtime-private.h"
-
-#define RP1_IRQ_CFG(source) (0x8U + 4U * (source))
-#define RP1_IRQ_CLEAR        0xc00U
-#define RP1_IRQ_ENABLE       1U
-#define RP1_IRQ_IACK_ENABLE (1U << 3)
+#include <bus/rp1/registers.h>
 
 static uint32_t
 __Rp1ConfigRead(
@@ -219,12 +214,12 @@ Rp1PciMessagesStart(
     
     // Disable legacy interrupts and bus mastering while setting up the shared
     // messages and RP1 registers.
-    originalCommand = (uint16_t)__Rp1ConfigRead(runtime, 4, 2);
+    originalCommand = (uint16_t)__Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
     runtime->Pci.CommandTouched = 1;
     command = (originalCommand & ~PCI_COMMAND_BUSMASTER) | PCI_COMMAND_INTDISABLE;
-    __Rp1ConfigWrite(runtime, 4, command, 2);
+    __Rp1ConfigWrite(runtime, PCI_COMMAND_OFFSET, command, 2);
     
-    actualCommand = __Rp1ConfigRead(runtime, 4, 2);
+    actualCommand = __Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
     if (actualCommand != command) {
         ERROR("Rp1PciMessagesStart: quiescing PCI command readback 0x%x, expected 0x%x", actualCommand, command);
         return OS_EUNKNOWN;
@@ -241,7 +236,7 @@ Rp1PciMessagesStart(
 
     status = __Rp1MapIo(
         &runtime->Pci.Apbs,
-        runtime->Bus->Bars[1].CpuAddress + RP1_PCIE_APBS_OFFSET,
+        runtime->Bus->Bars[RP1_PCIE_APBS_BAR].CpuAddress + RP1_PCIE_APBS_OFFSET,
         RP1_PCIE_APBS_LENGTH
     );
     if (status != OS_EOK) {
@@ -314,9 +309,9 @@ Rp1PciMessagesStart(
 
     // DMA settings for the host and its children were checked earlier.
     command = originalCommand | PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER | PCI_COMMAND_INTDISABLE;
-    __Rp1ConfigWrite(runtime, 4, command, 2);
+    __Rp1ConfigWrite(runtime, PCI_COMMAND_OFFSET, command, 2);
    
-    actualCommand = __Rp1ConfigRead(runtime, 4, 2);
+    actualCommand = __Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
     if (actualCommand != command) {
         ERROR("Rp1PciMessagesStart: enabling PCI command readback 0x%x, expected 0x%x", actualCommand, command);
         return OS_EUNKNOWN;
@@ -343,11 +338,11 @@ Rp1PciMessagesQuiesce(
     if (runtime->Pci.CommandTouched) {
         // Disable legacy interrupts and bus mastering before disabling MSI-X
         // or removing its table mapping.
-        command = (uint16_t)__Rp1ConfigRead(runtime, 4, 2);
+        command = (uint16_t)__Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
         command = (command & ~PCI_COMMAND_BUSMASTER) | PCI_COMMAND_INTDISABLE;
-        __Rp1ConfigWrite(runtime, 4, command, 2);
+        __Rp1ConfigWrite(runtime, PCI_COMMAND_OFFSET, command, 2);
         
-        actualCommand = __Rp1ConfigRead(runtime, 4, 2);
+        actualCommand = __Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
         if (actualCommand != command) {
             ERROR("Rp1PciMessagesQuiesce: PCI command readback 0x%x, expected 0x%x", actualCommand, command);
             return OS_EUNKNOWN;

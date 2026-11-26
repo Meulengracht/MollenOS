@@ -33,6 +33,22 @@ struct FdtInterrupt {
     unsigned int Flags;
 };
 
+/**
+ * @brief The trigger of a GIC interrupt, as the third cell of an interrupt
+ * entry in the device tree gives it. A platform device's interrupt keeps this
+ * value in the Type field of struct PlatformInterrupt.
+ */
+enum FdtGicTrigger {
+    // The signal is active high and interrupts when it changes from low to high.
+    FdtGicTriggerRisingEdge = 1,
+    // The signal is active low and interrupts when it changes from high to low.
+    FdtGicTriggerFallingEdge = 2,
+    // The interrupt remains asserted while the signal is high.
+    FdtGicTriggerLevelHigh = 4,
+    // The interrupt remains asserted while the signal is low.
+    FdtGicTriggerLevelLow = 8
+};
+
 struct FdtResources;
 
 /**

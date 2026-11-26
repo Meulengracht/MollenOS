@@ -19,7 +19,6 @@
 //#define __TRACE
 #include <firmware/bindings/pci.h>
 #include <firmware/tree/tree.h>
-#include <firmware/boards/bcm.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,7 +79,7 @@ FdtPciHostType(
     _In_  const struct FdtNode* node,
     _Out_ enum FdtPciHostType*  type)
 {
-    if (FdtBcmHostType(node, type)) {
+    if (g_fdtPciBoardHooks.HostType(node, type)) {
         return 1;
     }
 
@@ -239,10 +238,12 @@ __EmitPciHost(
     // __PciVisit already selected this node's supported host type.
     FdtPciHostType(&node->View, &host.Type);
     
-    if (host.Type == FdtPciHostBcm2711 || host.Type == FdtPciHostBcm2712) {
-        status = FdtBcmHostPolicy(&node->View, &host);
+    // Generic ECAM is the only kind this file knows by itself. Every other
+    // kind was matched by a board file, which also reads its settings.
+    if (host.Type != FdtPciHostEcam) {
+        status = g_fdtPciBoardHooks.HostSettings(&node->View, &host);
         if (status != OS_EOK) {
-            ERROR("__EmitPciHost: node %u host policy rejected (%u)", node->NodeOffset, status);
+            ERROR("__EmitPciHost: node %u host settings rejected (%u)", node->NodeOffset, status);
             return;
         }
     }
@@ -386,6 +387,150 @@ __ClassifyMemory(
             }
         }
     }
+}
+
+oserr_t
+FdtPciReadLink(
+    _In_    const struct FdtNode* node,
+    _InOut_ struct FdtPciLink*    link)
+{
+    const uint8_t* value;
+    uint32_t       length;
+    oserr_t        status;
+
+    // Firmware may omit these settings, so absence is different from an error.
+    status = FdtScalar(node, "max-link-speed", &link->MaxSpeed);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        ERROR("FdtPciReadLink: malformed max-link-speed (%u)", status);
+        return OS_EINVALPARAMS;
+    }
+
+    if (status == OS_EOK && (!link->MaxSpeed || link->MaxSpeed > 6)) {
+        ERROR("FdtPciReadLink: invalid max-link-speed %u", link->MaxSpeed);
+        return OS_EINVALPARAMS;
+    }
+
+    status = FdtScalar(node, "num-lanes", &link->Lanes);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        ERROR("FdtPciReadLink: malformed num-lanes (%u)", status);
+        return OS_EINVALPARAMS;
+    }
+
+    if (status == OS_EOK && (!link->Lanes || link->Lanes > 16)) {
+        ERROR("FdtPciReadLink: invalid num-lanes %u", link->Lanes);
+        return OS_EINVALPARAMS;
+    }
+
+    // A power-of-two lane count is required by the PCIe link setup.
+    if (status == OS_EOK && (link->Lanes & (link->Lanes - 1))) {
+        ERROR("FdtPciReadLink: num-lanes %u is not a power of two", link->Lanes);
+        return OS_EINVALPARAMS;
+    }
+
+    value = FdtProperty(node, "aspm-no-l0s", &length);
+    if (value && length) {
+        ERROR("FdtPciReadLink: aspm-no-l0s must be a boolean property");
+        return OS_EINVALPARAMS;
+    }
+    link->NoL0s = value != NULL;
+    return OS_EOK;
+}
+
+oserr_t
+FdtResolvePciMsi(
+    _In_  const struct FdtPciHost* host,
+    _Out_ struct FdtPciMsi*        msi)
+{
+    struct FdtResources controller;
+    struct FdtPciHost   source;
+    enum FdtPciHostType type;
+    uint32_t            controllerHandle;
+    struct FdtPciMsi    result = { 0 };
+    oserr_t             status;
+
+    TRACE("FdtResolvePciMsi(host=%p)", host);
+
+    // An MSI is a device memory write that triggers an interrupt. Resolve the
+    // controller and interrupt route before updating the caller's output.
+    if (host == NULL || msi == NULL) {
+        WARNING("FdtResolvePciMsi missing host or output");
+        return OS_EINVALPARAMS;
+    }
+
+    if (host->MsiParent == NULL) {
+        TRACE("FdtResolvePciMsi no msi-parent");
+        return OS_ENOENT;
+    }
+
+    if (host->MsiParentLength != 4) {
+        ERROR("FdtResolvePciMsi msi-parent must contain one phandle");
+        return OS_EINVALPARAMS;
+    }
+
+    // The four-byte value names the firmware entry that provides MSI routing.
+    controllerHandle = FdtReadBe32(host->MsiParent);
+    if (controllerHandle == 0) {
+        ERROR("FdtResolvePciMsi msi-parent phandle is zero");
+        return OS_EINVALPARAMS;
+    }
+
+    status = FdtFindResources(host->Tree, controllerHandle, &controller);
+    if (status != OS_EOK) {
+        ERROR("FdtResolvePciMsi controller %u lookup failed: %u", controllerHandle, status);
+        return status;
+    }
+
+    // The controller must use a phandle alone, with no extra MSI argument cells.
+    if (!controller.IsMsiController || controller.MsiCells != 0) {
+        WARNING("FdtResolvePciMsi controller %u is not a zero-cell MSI controller", controllerHandle);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // A board file may know the controller as a block of its own. Any other
+    // controller must be a PCI host that delivers the MSIs itself.
+    result.IsMip = g_fdtPciBoardHooks.IsMsiController(&controller.View);
+    if (!result.IsMip && !FdtPciHostType(&controller.View, &type)) {
+        WARNING("FdtResolvePciMsi controller %u has an unsupported controller type", controllerHandle);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (controller.RegisterStatus != OS_EOK) {
+        ERROR("FdtResolvePciMsi controller %u has invalid registers: %u",
+            controllerHandle, controller.RegisterStatus);
+        return controller.RegisterStatus;
+    }
+
+    result.Controller = controller.Phandle;
+    result.RegisterBase = controller.PhysicalBase;
+    result.RegisterLength = controller.PhysicalLength;
+
+    if (result.IsMip) {
+        status = g_fdtPciBoardHooks.MsiController(host->Tree, &controller, &result);
+        if (status != OS_EOK) {
+            ERROR("FdtResolvePciMsi controller %u description rejected: %u", controllerHandle, status);
+            return status;
+        }
+    } else {
+        // This controller stores the shared "msi" interrupt route. Use a copy
+        // of the PCI host description with the controller's interrupt fields.
+        source = *host;
+        source.InterruptParent = controller.InterruptParent;
+        source.Interrupts = controller.Interrupts;
+        source.InterruptsLength = controller.InterruptsLength;
+        source.InterruptsExtended = controller.InterruptsExtended;
+        source.InterruptsExtendedLength = controller.InterruptsExtendedLength;
+        source.InterruptNames = controller.InterruptNames;
+        source.InterruptNamesLength = controller.InterruptNamesLength;
+
+        status = FdtResolvePciNamedInterrupt(&source, "msi", &result.Interrupt);
+        if (status != OS_EOK) {
+            WARNING("FdtResolvePciMsi named MSI interrupt lookup failed: %u", status);
+            return status;
+        }
+    }
+
+    *msi = result;
+    return OS_EOK;
 }
 
 // Mark known MSI and peer-device destinations first, then compare remaining

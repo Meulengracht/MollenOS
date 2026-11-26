@@ -161,8 +161,8 @@ __ReadPlatformInterrupts(
         }
 
         trigger = FdtReadBe32(arguments + 8);
-        // Accept rising-edge (1) and high-level (4) interrupt flags.
-        if (trigger != 1 && trigger != 4) {
+        // A platform device may use a rising-edge or a level-high interrupt.
+        if (trigger != FdtGicTriggerRisingEdge && trigger != FdtGicTriggerLevelHigh) {
             ERROR("__ReadPlatformInterrupts: node %u interrupt provider %u has "
                 "unsupported trigger %u (%u)",
                 node->NodeOffset, resources.NodeOffset, trigger, OS_ENOTSUPPORTED);

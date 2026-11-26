@@ -24,7 +24,6 @@
 
 //#define __TRACE
 
-#include <drivers.h>
 #include <devices.h>
 #include <core/configparser.h>
 #include <core/initrd.h>
@@ -37,6 +36,8 @@
 #include <stdio.h>
 
 #include <ctt_driver_service_client.h>
+
+#include "drivers-private.h"
 
 enum DmDriverState {
     DmDriverState_NOTLOADED,
@@ -151,35 +152,6 @@ DmDriverAdd(
     TRACE("DmDriverAdd: added driver %u at %ms", driver->Id, driver->Path);
     usched_mtx_unlock(&g_driversLock);
     return OS_EOK;
-}
-
-oserr_t
-DmDriverRemove(
-    _In_ mstring_t* driverPath)
-{
-    struct __DmDriver* driver;
-    oserr_t            osStatus = OS_ENOENT;
-    TRACE("DmDriverRemove(path=%ms)", driverPath);
-
-    usched_mtx_lock(&g_driversLock);
-    foreach (i, &g_drivers) {
-        driver = i->value;
-        if (!mstr_cmp(driver->Path, driverPath)) {
-            // Removal is allowed only before the driver process starts.
-            if (driver->State == DmDriverState_NOTLOADED) {
-                TRACE("DmDriverRemove: removing unloaded driver %u", driver->Id);
-                list_remove(&g_drivers, &driver->ListHeader);
-                __DestroyDriver(driver);
-            } else {
-                TRACE("DmDriverRemove: keeping driver %u in state %i", driver->Id, driver->State);
-            }
-
-            osStatus = OS_EOK;
-            break;
-        }
-    }
-    usched_mtx_unlock(&g_driversLock);
-    return osStatus;
 }
 
 static oserr_t

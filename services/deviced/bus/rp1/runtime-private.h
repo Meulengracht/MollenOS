@@ -26,10 +26,21 @@
 #include <bus/rp1/interrupt.h>
 #include <bus/pci/msix.h>
 
+// How far the message of one RP1 source has come, in the order it moves
+// through the values. Releasing the source clears it back to the first value.
+enum Rp1SourceState {
+    // The kernel has not attached the group, so there is no message to
+    // program. A source in this state can still have an Owner, when a failed
+    // attachment could not be closed.
+    Rp1SourceUnattached = 0,
+    // Attachment succeeded and Message holds what the kernel returned.
+    Rp1SourceMessageReady,
+    // The source's MSI-X entry holds the message.
+    Rp1SourceProgrammed
+};
+
 /**
  * @brief A child's interrupt allocation and the message programmed for one RP1 source.
- * MessageReady records a successful group attachment. Programmed records whether
- * the source's MSI-X entry has been written.
  */
 struct Rp1Source {
     uuid_t                   Allocation;
@@ -37,9 +48,7 @@ struct Rp1Source {
     uuid_t                   Principal;
     // Message returned by the kernel after the whole group is attached.
     DeviceInterruptMessage_t Message;
-    // False until attachment succeeds. Programming is blocked during cleanup.
-    int                      MessageReady;
-    int                      Programmed;
+    enum Rp1SourceState      State;
 };
 
 struct Rp1CompletionContext {
@@ -70,7 +79,7 @@ struct Rp1PciMessages {
 
 /**
  * @brief Interrupt controller state, child sources and bus callbacks for one RP1 bus.
- * Quiescing blocks new source requests while the bus is stopping.
+ * Whether the runtime takes new source requests is Rp1Bus.State.
  */
 struct Rp1Runtime {
     struct Rp1Bus*                Bus;
@@ -78,7 +87,6 @@ struct Rp1Runtime {
     struct Rp1InterruptController Controller;
     struct Rp1Source              Sources[FDT_RP1_INTERRUPT_COUNT];
     struct Rp1Completion          Completions[FDT_RP1_INTERRUPT_COUNT];
-    int                           Quiescing;
 };
 
 /**

@@ -27,17 +27,32 @@
 struct PciDevice;
 
 /**
+ * @brief Whether a removal or rollback of a PCI publication has to be finished
+ * before the host can be published again. This is separate from the group
+ * state: the removal also covers attachment removal preparation and the
+ * published I/O handles, so it can be pending while the group is empty, or
+ * before the group has begun its removal.
+ */
+enum PciPublicationCleanup {
+    // Nothing is left to undo. A zeroed publication starts here. A removal or
+    // a rollback of a failed staging leaves it.
+    PciPublicationClean = 0,
+    // A removal or rollback started and has not finished. The next publish
+    // attempt finishes it first. A completed PciUnpublishDevice returns to
+    // PciPublicationClean.
+    PciPublicationCleanupPending
+};
+
+/**
  * @brief Tracks publication of one PCI host and its attached child buses.
  * Start with a zeroed structure. Group tracks registry entries and pending
- * driver binding. CleanupPending records unfinished removal or rollback,
- * including attachment removal preparation and published I/O cleanup. It can
- * remain set while Group is empty or has not begun removal.
+ * driver binding. Cleanup records an unfinished removal or rollback.
  * PCI publication owns this structure and changes registry state through the
  * group API.
  */
 struct PciPublication {
-    struct DmPublicationGroup Group;
-    int                       CleanupPending;
+    struct DmPublicationGroup  Group;
+    enum PciPublicationCleanup Cleanup;
 };
 
 /**

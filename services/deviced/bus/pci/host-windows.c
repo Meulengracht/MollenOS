@@ -24,6 +24,7 @@
 #include <bus/pci/host-private.h>
 #include <firmware/bindings/pci.h>
 #include <ddk/pci/acpi.h>
+#include <ddk/utils.h>
 #include <stdlib.h>
 
 oserr_t
@@ -38,12 +39,15 @@ PciHostLoadAcpiRoot(
     oserr_t                  status;
 
     if (count > SIZE_MAX / sizeof(struct PciAddressWindow)) {
+        ERROR("PciHostLoadAcpiRoot: root %u reports %zu windows, too many to store", root->Id, count);
         return OS_EOVERFLOW;
     }
 
     if (root->WindowCount) {
         windows = calloc(root->WindowCount, sizeof(struct PciAddressWindow));
         if (!windows) {
+            ERROR("PciHostLoadAcpiRoot: root %u window list of %u entries could not be allocated",
+                root->Id, root->WindowCount);
             return OS_EOOM;
         }
     }
@@ -53,11 +57,15 @@ PciHostLoadAcpiRoot(
 
         status = AcpiQueryPci(&query, &result);
         if (status != OS_EOK) {
+            ERROR("PciHostLoadAcpiRoot: root %u window %u query failed (%u)", root->Id, i, status);
             free(windows);
             return status;
         }
         
         if (!__PciWindowValid(&result.Window)) {
+            ERROR("PciHostLoadAcpiRoot: root %u window %u is invalid: space %u bus 0x%llx cpu 0x%llx "
+                "length 0x%llx", root->Id, i, result.Window.Space, (unsigned long long)result.Window.BusBase,
+                (unsigned long long)result.Window.PhysicalBase, (unsigned long long)result.Window.Length);
             free(windows);
             return OS_EINVALPARAMS;
         }
@@ -70,8 +78,7 @@ PciHostLoadAcpiRoot(
     // so we never fall back to identity mapping here.
     host->Resources.Windows = windows;
     host->Resources.Count = root->WindowCount;
-    host->Resources.Present = 1;
-    host->Resources.AssignBars = 0;
+    host->Resources.Policy = PciHostWindowsFixed;
     host->AcpiRootId = root->Id;
     host->AcpiDmaStatus = root->DmaStatus;
     host->AcpiDma = root->Dma;
@@ -85,16 +92,22 @@ PciHostLoadDtWindows(
     struct PciAddressWindow* windows;
     const struct FdtPciHost* firmware = host->Firmware;
 
-    if (!firmware || host->Resources.Present) {
+    // A host without firmware data, or with windows loaded already, has
+    // nothing to load. This is a normal answer.
+    if (!firmware || PciHostHasWindows(&host->Resources)) {
         return OS_EOK;
     }
     
     if (firmware->WindowCount > sizeof(firmware->Windows) / sizeof(firmware->Windows[0])) {
+        ERROR("PciHostLoadDtWindows: segment %u reports %u windows, at most %u are supported",
+            firmware->Segment, firmware->WindowCount,
+            (unsigned)(sizeof(firmware->Windows) / sizeof(firmware->Windows[0])));
         return OS_EINVALPARAMS;
     }
     
     windows = calloc(firmware->WindowCount ? firmware->WindowCount : 1, sizeof(struct PciAddressWindow));
     if (!windows) {
+        ERROR("PciHostLoadDtWindows: segment %u window list could not be allocated", firmware->Segment);
         return OS_EOOM;
     }
 
@@ -105,17 +118,20 @@ PciHostLoadDtWindows(
         windows[i].PhysicalBase = firmware->Windows[i].PhysicalBase;
         windows[i].Length = firmware->Windows[i].Length;
         if (!__PciWindowValid(&windows[i])) {
+            ERROR("PciHostLoadDtWindows: segment %u window %u is invalid: space %u bus 0x%llx cpu 0x%llx "
+                "length 0x%llx", firmware->Segment, i, windows[i].Space,
+                (unsigned long long)windows[i].BusBase, (unsigned long long)windows[i].PhysicalBase,
+                (unsigned long long)windows[i].Length);
             free(windows);
             return OS_EINVALPARAMS;
         }
     }
 
     // Device-tree hosts keep their existing policy of assigning BARs. We set
-    // AssignBars explicitly, as the common resource code does not assume it is
+    // the policy explicitly, as the common resource code does not assume it is
     // allowed just because Windows is set.
     host->Resources.Windows = windows;
     host->Resources.Count = firmware->WindowCount;
-    host->Resources.Present = 1;
-    host->Resources.AssignBars = 1;
+    host->Resources.Policy = PciHostWindowsAssignable;
     return OS_EOK;
 }

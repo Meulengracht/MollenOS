@@ -67,6 +67,23 @@ PciHostGetIdentification(
     return &host->Identification;
 }
 
+uuid_t
+PciHostGetRootDeviceId(
+    _In_ const PciHost_t* host)
+{
+    if (host->RootDevice == NULL) {
+        return UUID_INVALID;
+    }
+    return host->RootDevice->DeviceId;
+}
+
+uuid_t
+PciHostGetInterruptControllerId(
+    _In_ const PciHost_t* host)
+{
+    return host->InterruptControllerId;
+}
+
 void
 PciCriticalSectionEnter(void)
 {
@@ -149,7 +166,7 @@ static int
 __PciHasHostBusReferences(
     _In_ PciDevice_t* device)
 {
-    if (device->HostBusReferences != 0 || device->Msi.Active || device->Msix != NULL) {
+    if (device->HostBusReferences != 0 || device->Msi.Stage != PciMsiUnused || device->Msix != NULL) {
         return 1;
     }
     

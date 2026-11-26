@@ -19,15 +19,13 @@
 //#define __TRACE
 
 #include <bus/pci/device.h>
-#include <bus/pci/host-private.h>
+#include <bus/pci/host.h>
+#include <bus/pci/registers.h>
 #include <ddk/utils.h>
 #include <string.h>
 
 #include "runtime-private.h"
 #include <bus/rp1/ethernet.h>
-
-#define RP1_VECTOR_BYTES   16U
-#define RP1_VECTOR_CONTROL 12U
 
 oserr_t
 Rp1SourceSetTableMask(
@@ -35,7 +33,7 @@ Rp1SourceSetTableMask(
     _In_    unsigned int       source,
     _In_    int                mask)
 {
-    size_t   offset = source * RP1_VECTOR_BYTES + RP1_VECTOR_CONTROL;
+    size_t   offset = source * MSIX_ENTRY_SIZE + MSIX_ENTRY_VECTOR_CONTROL;
     uint32_t value;
     uint32_t actual;
     oserr_t  status;
@@ -43,7 +41,7 @@ Rp1SourceSetTableMask(
     // Change only the mask bit. Keep the MSI-X address, data, and other
     // settings unchanged.
     value = (uint32_t)DeviceIoRead(&runtime->Pci.Table, offset, 4);
-    value = mask ? value | 1U : value & ~1U;
+    value = mask ? value | MSIX_VECTOR_MASK : value & ~MSIX_VECTOR_MASK;
     status = DeviceIoWrite(&runtime->Pci.Table, offset, value, 4);
     if (status != OS_EOK) {
         ERROR("Rp1SourceSetTableMask: DeviceIoWrite source %u, offset 0x%zx, mask %d failed: %u",
@@ -107,21 +105,21 @@ __Rp1ProgramSource(
     struct Rp1Source*  source = __Rp1ChildSource(child, index);
 
     uint32_t number = child->Firmware.Interrupts[index].Number;
-    uint32_t words[3];
+    uint32_t words[MSIX_ENTRY_MESSAGE_FIELDS];
     uint32_t actual;
     size_t   offset;
     oserr_t  status;
 
-    if (source->Programmed) {
+    if (source->State == Rp1SourceProgrammed) {
         // All users of this source share the table entry. Once programmed,
         // leave the message unchanged on repeated calls.
         return OS_EOK;
     }
 
-    if (!source->MessageReady || runtime->Controller.Enabled[number]) {
+    if (source->State == Rp1SourceUnattached || runtime->Controller.Enabled[number]) {
         WARNING("__Rp1ProgramSource: device %u source %u is not ready to program "
-                "(message ready %u, enabled %u)",
-                child->DeviceId, number, source->MessageReady,
+                "(state %u, enabled %u)",
+                child->DeviceId, number, source->State,
                 runtime->Controller.Enabled[number]);
         return OS_EBUSY;
     }
@@ -138,10 +136,10 @@ __Rp1ProgramSource(
     words[2] = source->Message.Data;
 
     // Check each address and data word by reading it back after writing.
-    // If a write or readback fails, keep the source masked and Programmed clear.
+    // If a write or readback fails, keep the source masked and its state unchanged.
     // A retry must write all three words again.
-    for (uint32_t i = 0; i < 3; i++) {
-        offset = number * RP1_VECTOR_BYTES + i * sizeof(uint32_t);
+    for (uint32_t i = 0; i < MSIX_ENTRY_MESSAGE_FIELDS; i++) {
+        offset = number * MSIX_ENTRY_SIZE + i * sizeof(uint32_t);
 
         status = DeviceIoWrite(&runtime->Pci.Table, offset, words[i], 4);
         if (status != OS_EOK) {
@@ -157,8 +155,38 @@ __Rp1ProgramSource(
             return OS_EUNKNOWN;
         }
     }
-    source->Programmed = 1;
+    source->State = Rp1SourceProgrammed;
     return OS_EOK;
+}
+
+int
+Rp1RuntimeChildHoldsSource(
+    _In_ const struct Rp1Child* child)
+{
+    if (child->Bus->Runtime == NULL) {
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < FDT_RP1_INTERRUPT_COUNT; i++) {
+        if (child->Bus->Runtime->Sources[i].Owner == child) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// OS_EBUSY tells the caller that the reservation is unchanged and that it may
+// simply retry. Once DeviceInterruptBusAttach has run, the reservation has
+// changed and the caller must release it. So a busy answer from that point on
+// is reported as OS_EUNKNOWN, which makes the caller clean up.
+static oserr_t
+__Rp1AttachedError(
+    _In_ oserr_t status)
+{
+    if (status == OS_EBUSY) {
+        return OS_EUNKNOWN;
+    }
+    return status;
 }
 
 static oserr_t
@@ -177,7 +205,7 @@ __Rp1ReserveSource(
         .Allocation = request->Allocation,
         .Principal = principal,
         .Device = child->DeviceId,
-        .ControllerID = child->Bus->Parent->Host->InterruptControllerId,
+        .ControllerID = PciHostGetInterruptControllerId(child->Bus->Parent->Host),
         .Count = 1,
         .Vectors = &vector
     };
@@ -227,16 +255,14 @@ __Rp1ReserveSource(
         WARNING("__Rp1ReserveSource: device %u source %u allocation %u attach failed: %u",
                 child->DeviceId, request->Index, request->Allocation, status);
 
-        if (source->Owner != NULL && source->MessageReady) {
-            if (status == OS_EBUSY) {
-                return OS_EUNKNOWN;
-            }
-            return status;
+        // A repeated reservation of a source that is already attached keeps
+        // the source as it is.
+        if (source->Owner != NULL && source->State != Rp1SourceUnattached) {
+            return __Rp1AttachedError(status);
         }
 
         // Attachment may have succeeded even if copying the result failed.
-        // Close it before clearing the source. If cleanup fails, keep the source
-        // recorded so DeviceInterruptSourceRelease can retry.
+        // Close it before clearing the source.
         cleanup = DeviceInterruptBusClose(
             request->Allocation,
             principal,
@@ -247,31 +273,31 @@ __Rp1ReserveSource(
             return status;
         }
 
+        // If the close fails, keep the source recorded so
+        // DeviceInterruptSourceRelease can retry it.
         ERROR("__Rp1ReserveSource: allocation %u close failed: %u; ownership kept",
               request->Allocation, cleanup);
+        source->Owner = child;
+        source->Allocation = request->Allocation;
+        source->Principal = principal;
+        return __Rp1AttachedError(status);
     }
 
     source->Owner = child;
     source->Allocation = request->Allocation;
     source->Principal = principal;
 
-    // Return OS_EBUSY only when the reservation is unchanged. Once attached,
-    // the caller must clean up even if programming the source failed.
-    if (status != OS_EOK) {
-        if (status == OS_EBUSY) {
-            return OS_EUNKNOWN;
-        }
-        return status;
-    }
-
+    // A repeated reservation of a programmed source keeps its state, so the
+    // table entry is not written again.
     source->Message = vector.Message;
-    source->MessageReady = 1;
+    if (source->State == Rp1SourceUnattached) {
+        source->State = Rp1SourceMessageReady;
+    }
+    // Once attached, the caller must clean up even if programming the source
+    // failed. __Rp1ProgramSource logs its own failure.
     status = __Rp1ProgramSource(child, request->Index);
     if (status != OS_EOK) {
-        if (status == OS_EBUSY) {
-            return OS_EUNKNOWN;
-        }
-        return status;
+        return __Rp1AttachedError(status);
     }
     return OS_EOK;
 }
@@ -311,11 +337,11 @@ Rp1RuntimeControl(
         return OS_EINVALPARAMS;
     }
 
-    if (runtime == NULL || !child->Bus->Ready || runtime->Quiescing) {
+    if (runtime == NULL || !Rp1BusAcceptsRequests(child->Bus)) {
         WARNING("Rp1RuntimeControl: device %u allocation %u operation %u requires a ready runtime "
-                "(missing %d, bus ready %d, quiescing %d)",
+                "(missing %d, bus state %u)",
                 child->DeviceId, request->Allocation, request->Operation,
-                runtime == NULL, child->Bus->Ready, runtime != NULL && runtime->Quiescing);
+                runtime == NULL, child->Bus->State);
         return OS_EBUSY;
     }
 
@@ -369,7 +395,7 @@ Rp1RuntimeControl(
 
     number = child->Firmware.Interrupts[index].Number;
     if (request->Operation == DeviceInterruptSourceEnable) {
-        if (!source->Programmed) {
+        if (source->State != Rp1SourceProgrammed) {
             WARNING("Rp1RuntimeControl: device %u allocation %u source %u is not programmed",
                     child->DeviceId, request->Allocation, number);
             return OS_EBUSY;
@@ -423,7 +449,7 @@ Rp1RuntimeControl(
         child->DeviceId
     );
     if (status != OS_EOK && status != OS_ENOENT) {
-        if (source->MessageReady || !__Rp1PendingCloseFinished(status)) {
+        if (source->State != Rp1SourceUnattached || !__Rp1PendingCloseFinished(status)) {
             WARNING("Rp1RuntimeControl: allocation %u close failed: %u",
                     request->Allocation, status);
             return status;

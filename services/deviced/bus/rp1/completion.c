@@ -22,10 +22,7 @@
 #include <ddk/utils.h>
 
 #include "runtime-private.h"
-
-#define RP1_COMPLETION_CFG(source) (0x8U + 4U * (source))
-#define RP1_COMPLETION_SET          0x800U
-#define RP1_COMPLETION_IACK        (1U << 2)
+#include <bus/rp1/registers.h>
 
 static irqstatus_t
 __Rp1CompleteInterrupt(
@@ -40,14 +37,14 @@ __Rp1CompleteInterrupt(
     // This callback runs in interrupt context. Use only the resources mapped
     // by the kernel and the supplied function table.
     source = (const struct Rp1CompletionContext*)resources->MemoryResources[0].Address;
-    offset = RP1_COMPLETION_CFG(source->Source);
+    offset = RP1_IRQ_CFG(source->Source);
 
     // The child must clear or mask its device before this callback runs.
     // RP1 keeps a level-triggered interrupt active until we acknowledge it here.
     // Read back the register so the write completes before the main interrupt
     // controller is told that handling has finished.
     mb();
-    functions->WriteIoSpace(registers, RP1_COMPLETION_SET + offset, RP1_COMPLETION_IACK, 4);
+    functions->WriteIoSpace(registers, RP1_IRQ_SET + offset, RP1_IRQ_IACK, 4);
     mb();
     (void)functions->ReadIoSpace(registers, offset, 4);
     return IRQSTATUS_HANDLED;

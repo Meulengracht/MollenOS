@@ -26,7 +26,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <core/dma.h>
 #include "dma-private.h"
 #include "device-private.h"
 
@@ -254,7 +253,7 @@ DmDmaRemoveDevice(
     
     usched_mtx_lock(&g_dmDevicesLock);
     registered = DmDeviceFindLocked(device);
-    if (registered == NULL || !registered->Removing) {
+    if (registered == NULL || registered->State != DmDeviceRemoving) {
         usched_mtx_unlock(&g_dmDevicesLock);
         status = OS_EBUSY;
         goto done;
@@ -341,7 +340,7 @@ __DmaHostCanStart(
 
     usched_mtx_lock(&g_dmDevicesLock);
     root = DmDeviceFindLocked(host->Device);
-    ready = root != NULL && !root->Removing;
+    ready = root != NULL && root->State != DmDeviceRemoving;
     usched_mtx_unlock(&g_dmDevicesLock);
     return ready;
 }
@@ -364,7 +363,7 @@ DmDmaCheckControlLocked(
         usched_mtx_unlock(&g_dmDevicesLock);
         return OS_ENOENT;
     }
-    if (registered->Removing) {
+    if (registered->State == DmDeviceRemoving) {
         usched_mtx_unlock(&g_dmDevicesLock);
         return OS_EBUSY;
     }

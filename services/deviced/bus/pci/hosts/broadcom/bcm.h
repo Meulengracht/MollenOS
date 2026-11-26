@@ -66,23 +66,40 @@ struct BcmPciVariant {
 };
 
 /**
+ * @brief How far one PCI host controller has come, in the order it moves
+ * through the values. BcmPciInitialize takes it to BcmPciHostReady, and
+ * BcmPciDestroy takes it from any value to BcmPciHostStopped.
+ */
+enum BcmPciHostState {
+    // Setup is running, or it failed before the link came up.
+    BcmPciHostStarting = 0,
+    // The link is up and callers can access device configuration registers.
+    // This alone does not make the host usable for DMA.
+    BcmPciHostReady,
+    // Teardown has started. The hardware may still be running.
+    BcmPciHostStopping,
+    // The variant has stopped the hardware.
+    BcmPciHostStopped
+};
+
+/**
  * @brief Saved firmware settings and setup state for one PCI host controller.
  *
  * ConfigLock prevents two callers from selecting and accessing different PCI
- * devices at the same time. Ready means the connection is active and callers
- * can access device configuration registers. Firmware contains pointers into
- * the original device-tree data; the caller must keep that data unchanged and
- * mapped, along with the main controller registers, until BcmPciDestroy succeeds.
+ * devices at the same time. Firmware contains pointers into the original
+ * device-tree data. The caller must keep that data unchanged and mapped, along
+ * with the main controller registers, until BcmPciDestroy succeeds.
  * InboundConfigured records successful installation of device-to-system address
- * ranges. It does not certify safe buffers, cache handling or driver readiness.
+ * ranges. It is kept apart from State on purpose, because a host can answer
+ * configuration access before it is usable for DMA. It does not certify safe
+ * buffers, cache handling or driver readiness.
  */
 struct BcmPciHost {
     struct FdtPciHost           Firmware;
     const struct BcmPciVariant* Variant;
     mtx_t                       ConfigLock;
-    int                         Ready;
+    enum BcmPciHostState        State;
     int                         InboundConfigured;
-    int                         Stopped;
     // Calibration cleanup must survive a failed release during initialization.
     DeviceIo_t                  RescalIo;
     int                         RescalAcquired;
@@ -90,9 +107,19 @@ struct BcmPciHost {
 
     // Hosts using the same reset registers keep one mapping alive together.
     // BridgeResetId still selects only this host's signal within those registers.
+    // BridgeResetStopPending is set by Prepare once this host may have changed
+    // its reset signal, and cleared by Stop once it has held the device in reset
+    // and released the bridge reset. The mapping itself stays until Stop has
+    // released BridgeReset. The combinations are:
+    // - BridgeReset NULL: no mapping, nothing to undo.
+    // - BridgeReset set, BridgeResetStopPending set: Stop must do the reset
+    //   writes, then release the mapping.
+    // - BridgeReset set, BridgeResetStopPending clear: the writes are done, or
+    //   acquiring the mapping failed with its cleanup unfinished. Stop only
+    //   releases the mapping.
     struct __Bcm2712ResetMapping* BridgeReset;
     uint32_t                       BridgeResetId;
-    int                            BridgeResetMapped;
+    int                            BridgeResetStopPending;
 };
 
 __EXTERN const struct BcmPciVariant g_bcm2711PciVariant;
@@ -189,6 +216,24 @@ BcmPciDmaAddress(
 __EXTERN void
 BcmPciDelay(
     _In_ long milliseconds);
+
+/**
+ * @brief Write one controller register and log a failed write.
+ * Callers do not need to log the failure again. They add a log line only
+ * when they know more than the register, the value and the status.
+ *
+ * @param bus Host whose registers are mapped.
+ * @param reg Byte offset of the register.
+ * @param value Value to write.
+ * @param width Access width in bytes: 1, 2 or 4.
+ * @return OS_EOK, or the error from DeviceIoWrite.
+ */
+__EXTERN oserr_t
+BcmPciWrite(
+    _In_ PciHost_t* bus,
+    _In_ size_t     reg,
+    _In_ size_t     value,
+    _In_ size_t     width);
 
 /**
  * @brief Read a 32-bit controller register, clear selected bits, and set new bits.

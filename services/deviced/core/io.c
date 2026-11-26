@@ -40,11 +40,8 @@ DmIoRelease(
         *acquired = 0;
     }
 
-    status = DmIoDestroy(space, 1);
-    if (status != OS_EOK) {
-        return status;
-    }
-    return OS_EOK;
+    // DmIoDestroy logs its own failure.
+    return DmIoDestroy(space, 1);
 }
 
 oserr_t

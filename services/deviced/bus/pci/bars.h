@@ -22,6 +22,8 @@
 #define __PCI_BARS_INTERFACE__
 
 #include <os/osdefs.h>
+#include <os/types/pci_window.h>
+#include <bus/pci/registers.h>
 
 // Forward declarations
 typedef struct PciHost PciHost_t;
@@ -44,7 +46,7 @@ struct PciBar {
     uint64_t         BusAddress; // PCI bus address decoded by this BAR.
     uint64_t         CpuAddress; // CPU address for BusAddress, if translation succeeds.
     uint64_t         Size;       // Size of the resource in bytes.
-    uint32_t         Space;      // Resource type: PCI I/O (1), 32-bit memory (2), or 64-bit memory (3).
+    uint32_t         Space;      // Resource type, one of enum PciAddressSpace: PCI I/O, 32-bit or 64-bit memory.
     uint32_t         Attributes; // PCI BAR flags and other attributes describing the resource.
     enum PciBarState State;      // Whether this range can be used, or why it cannot.
 };
@@ -53,7 +55,7 @@ struct PciBar {
  * @brief BAR descriptions supplied to a function handler and the host's firmware data.
  */
 struct PciFunctionResources {
-    struct PciBar            Bars[6];
+    struct PciBar            Bars[PCI_BAR_COUNT];
     const struct FdtPciHost* Firmware;
 };
 
@@ -76,7 +78,7 @@ PciProbeBars(
     _In_  struct PciHost*         host,
     _In_  const struct BusDevice* device,
     _In_  uint32_t                headerType,
-    _Out_ struct PciBar           bars[6]);
+    _Out_ struct PciBar           bars[PCI_BAR_COUNT]);
 
 /**
  * @brief Describes a BAR's bus range and translates it to a CPU address.
@@ -120,7 +122,7 @@ __EXTERN void
 PciDiagnoseBars(
     _In_ struct PciHost*         host,
     _In_ const struct BusDevice* device,
-    _In_ const struct PciBar     bars[6]);
+    _In_ const struct PciBar     bars[PCI_BAR_COUNT]);
 
 /**
  * @brief Creates device I/O resources for assigned BARs.
@@ -142,7 +144,7 @@ __EXTERN void
 PciRegisterBars(
     _In_ struct PciHost*     host,
     _In_ struct BusDevice*   device,
-    _In_ const struct PciBar bars[6]);
+    _In_ const struct PciBar bars[PCI_BAR_COUNT]);
 
 /**
  * @brief Probe a function's BARs, report unusable ranges, and register I/O resources.

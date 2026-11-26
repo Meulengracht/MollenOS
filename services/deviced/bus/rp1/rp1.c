@@ -21,11 +21,13 @@
 //#define __TRACE
 
 #include <bus/rp1/rp1.h>
+#include <bus/rp1/bus.h>
+#include <bus/rp1/child.h>
+#include <bus/rp1/registers.h>
 #include <bus/rp1/runtime.h>
 #include <bus/pci/device.h>
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/host.h>
-#include <bus/pci/host-private.h>
 #include <core/dma.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
@@ -78,7 +80,7 @@ __Rp1CollectRanges(
 {
     uint32_t count = 0;
 
-    for (unsigned int bar = 0; bar < 6; bar++) {
+    for (unsigned int bar = 0; bar < PCI_BAR_COUNT; bar++) {
         if (bars[bar].Size && bars[bar].Size - 1 > UINT64_MAX - bars[bar].CpuAddress) {
             ERROR("__Rp1CollectRanges: BAR%u extent overflows", bar);
             return OS_EINVALPARAMS;
@@ -88,7 +90,7 @@ __Rp1CollectRanges(
             continue;
         }
         
-        if (bars[bar].Space != 2 && bars[bar].Space != 3) {
+        if (bars[bar].Space != PciAddressMemory32 && bars[bar].Space != PciAddressMemory64) {
             continue;
         }
         
@@ -108,7 +110,7 @@ Rp1BusCreate(
     _Out_ struct Rp1Bus**          busOut)
 {
     struct __Rp1Enumeration enumeration = { 0 };
-    struct FdtRp1Range      ranges[6];
+    struct FdtRp1Range      ranges[PCI_BAR_COUNT];
     uint32_t                rangeCount;
     struct Rp1Bus*          bus;
     oserr_t                 status;
@@ -126,9 +128,10 @@ Rp1BusCreate(
     // RP1's peripheral-control registers (APBS) are inside the PCI memory range
     // described by BAR1. Check that this range is assigned and large enough
     // before reading the descriptions of RP1's internal devices.
-    if (bars[1].State != PciBarAssigned ||
-        (bars[1].Space != 2 && bars[1].Space != 3) ||
-        bars[1].Size < RP1_PCIE_APBS_OFFSET + RP1_PCIE_APBS_LENGTH) {
+    if (bars[RP1_PCIE_APBS_BAR].State != PciBarAssigned ||
+        (bars[RP1_PCIE_APBS_BAR].Space != PciAddressMemory32 &&
+         bars[RP1_PCIE_APBS_BAR].Space != PciAddressMemory64) ||
+        bars[RP1_PCIE_APBS_BAR].Size < RP1_PCIE_APBS_OFFSET + RP1_PCIE_APBS_LENGTH) {
         ERROR("Rp1BusCreate: BAR1 does not contain assigned APBS memory");
         return OS_EINVALPARAMS;
     }
@@ -351,7 +354,7 @@ __Rp1PrepareHardware(
 
     // Publishing registers the whole host before we get here. The same check
     // also covers startup retries that run later, after a recovery event.
-    status = DmDmaBeginHostStart(bus->Parent->Host->RootDevice->DeviceId);
+    status = DmDmaBeginHostStart(PciHostGetRootDeviceId(bus->Parent->Host));
     if (status != OS_EOK) {
         WARNING("__Rp1PrepareHardware: host DMA admission failed: %u", status);
         __DmStartupFromStatus(status, result);
@@ -393,7 +396,7 @@ __Rp1PrepareRemoval(
 
 const struct PciFunctionHandler g_rp1PciHandler = {
     .Match = __Rp1Match,
-    .BlockActivation = 1,
+    .LockPciSettings = 1,
     .Attach = __Rp1Attach,
     .Destroy = __Rp1DestroyAttachment,
     .Publish = __Rp1PublishAttachment,

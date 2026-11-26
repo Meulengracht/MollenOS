@@ -1,23 +1,29 @@
+# One library for the whole bus. The folders split the sources by role:
+# lifecycle/  creating, publishing and starting the bus, and collecting its
+#             devices.
+# requests/   the requests a driver makes about its own device.
+# owners/     the registry of dependency owners and the regulator owners.
+# controller/ devices whose drivers switch GPIO lines or clocks for others.
 add_library(deviced-platform STATIC
-    clock.c
-    collect.c
-    controller.c
-    controller-calls.c
-    controller-clock.c
-    dependency.c
-    device.c
-    dma.c
-    ethernet.c
-    gpio.c
-    interrupts.c
-    managed-nodes.c
-    plan.c
-    platform.c
-    prepare.c
-    regulator.c
-    startup.c
-    supply.c
-    waiting.c
+    controller/calls.c
+    controller/clock-owner.c
+    controller/controller.c
+    controller/gpio.c
+    lifecycle/bus.c
+    lifecycle/collect.c
+    lifecycle/managed-nodes.c
+    lifecycle/plan.c
+    lifecycle/startup.c
+    lifecycle/waiting.c
+    owners/dependency.c
+    owners/regulator.c
+    requests/clock.c
+    requests/device.c
+    requests/dma.c
+    requests/ethernet.c
+    requests/interrupts.c
+    requests/prepare.c
+    requests/supply.c
 )
 
 target_link_libraries(deviced-platform PRIVATE

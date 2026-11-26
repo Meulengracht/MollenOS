@@ -46,7 +46,7 @@ __CreateBarResource(
         return;
     }
 
-    if (bar->Space == 1 && bus->IoResourcePolicy == PciIoResourcePorts) {
+    if (bar->Space == PciAddressIo && bus->IoResourcePolicy == PciIoResourcePorts) {
         // The complete port range must fit before narrowing its base to 16 bits.
         if (length == 0 || physical > UINT16_MAX || length - 1 > UINT16_MAX - physical) {
             WARNING("__CreateBarResource: PCI %u:%u:%u.%u BAR%u port range 0x%llx+0x%llx exceeds 16 bits",
@@ -78,14 +78,14 @@ void
 PciRegisterBars(
     _In_ PciHost_t*          host,
     _In_ BusDevice_t*        device,
-    _In_ const struct PciBar bars[6])
+    _In_ const struct PciBar bars[PCI_BAR_COUNT])
 {
     unsigned int i;
 
     TRACE("PciRegisterBars(%u:%u:%u.%u)", host->Identification.Segment,
         device->Bus, device->Slot, device->Function);
 
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < PCI_BAR_COUNT; i++) {
         __CreateBarResource(
             host,
             device,
@@ -100,9 +100,9 @@ void
 PciDiagnoseBars(
     _In_ PciHost_t*          host,
     _In_ const BusDevice_t*  device,
-    _In_ const struct PciBar bars[6])
+    _In_ const struct PciBar bars[PCI_BAR_COUNT])
 {
-    for (unsigned int i = 0; i < 6; i++) {
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
         if (bars[i].State == PciBarUnassigned) {
             WARNING("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u is unassigned (size 0x%llx)",
                 host->Identification.Segment, device->Bus, device->Slot, device->Function,
@@ -123,7 +123,7 @@ PciReadBars(
     _In_ BusDevice_t* device,
     _In_ uint32_t     headerType)
 {
-    struct PciBar bars[6];
+    struct PciBar bars[PCI_BAR_COUNT];
 
     PciProbeBars(host, device, headerType, bars);
     PciDiagnoseBars(host, device, bars);

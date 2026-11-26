@@ -124,17 +124,42 @@ struct PciHostOperations {
 };
 
 /**
- * @brief Host windows copied from firmware and permission to assign BARs.
- * When Present is set, BARs must fit the listed windows. An empty list means no
- * BARs can be mapped. Legacy hosts without a firmware description leave Present
- * clear. DMA ranges are separate because they describe RAM accessed by devices.
+ * @brief Where the address windows of a host come from, and what they allow.
+ */
+enum PciHostWindowPolicy {
+    // No firmware windows. BARs are used where firmware placed them, without
+    // translation. Legacy hosts stay here. A zeroed host starts here.
+    PciHostWindowsAbsent = 0,
+    // Windows from ACPI _CRS. BARs must fit them, and are never moved or
+    // assigned. An empty list means no BAR can be mapped.
+    PciHostWindowsFixed,
+    // Windows from the device tree. BARs must fit them, and BARs without an
+    // address are assigned from them.
+    PciHostWindowsAssignable
+};
+
+/**
+ * @brief Host windows copied from firmware and what they allow. DMA ranges are
+ * separate because they describe RAM accessed by devices.
  */
 struct PciHostResources {
     struct PciAddressWindow* Windows;
     size_t                   Count;
-    int                      Present;
-    int                      AssignBars;
+    enum PciHostWindowPolicy Policy;
 };
+
+/**
+ * @brief Tell whether the host has firmware windows that BARs must fit.
+ *
+ * @param resources The windows of the host.
+ * @return Non-zero unless the policy is PciHostWindowsAbsent.
+ */
+static inline int
+PciHostHasWindows(
+    _In_ const struct PciHostResources* resources)
+{
+    return resources->Policy != PciHostWindowsAbsent;
+}
 
 enum PciHostState {
     // No error is recorded. Startup may scan and publish the host.

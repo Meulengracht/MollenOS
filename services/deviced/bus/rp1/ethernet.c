@@ -19,39 +19,86 @@
  */
 
 #include <bus/rp1/ethernet.h>
-#include <bus/rp1/rp1.h>
-#include <bus/rp1/runtime-private.h>
+#include <bus/rp1/bus.h>
+#include <bus/rp1/registers.h>
+#include <bus/rp1/runtime.h>
 #include <bus/pci/device.h>
 #include <firmware/bindings/ethernet.h>
 #include <firmware/bindings/dependencies.h>
+#include <firmware/bindings/gpio.h>
 #include <core/io.h>
+#include <ddk/utils.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
 
-#define RP1_CLOCK_ENABLE (1U << 11)
+// The Ethernet controller names four clocks in firmware: pclk, hclk, tsu_clk
+// and tx_clk, in that order.
+#define RP1_ETHERNET_CLOCK_COUNT 4
+
+// The clock controller node must list exactly one input clock, the crystal.
+// That is one 4-byte firmware reference (phandle) with no argument cells.
+#define RP1_CLOCKS_INPUT_LENGTH  4
+
+// The reset sequence below is written for the PHY reset line on GPIO32.
+#define RP1_ETHERNET_RESET_GPIO  32
+
+// Register mappings held by the Ethernet setup.
+enum Rp1EthernetMapping {
+    Rp1EthernetClockMap,
+    Rp1EthernetGpioMap,
+    Rp1EthernetPadsMap,
+    Rp1EthernetMapCount
+};
+
+// Registers changed by the Ethernet setup, in the order they are changed. The
+// clock registers come first, so the number of clock registers equals the
+// index of the first pin register.
+enum Rp1EthernetRegister {
+    Rp1EthernetEthDivider,
+    Rp1EthernetEthControl,
+    Rp1EthernetTsuDivider,
+    Rp1EthernetTsuControl,
+    Rp1EthernetResetPad,
+    Rp1EthernetResetControl,
+    Rp1EthernetRegisterCount,
+    Rp1EthernetClockRegisterCount = Rp1EthernetResetPad
+};
 
 /**
  * @brief Ethernet setup for one driver, with saved registers for cleanup.
- * Io maps the clock controller, GPIO control and GPIO pads, in that order.
- * Original follows g_ethernetOffsets. Changed counts the entries from the start
- * that may need restoring, including writes whose verification failed.
- * Ready allows DMA and interrupt requests after setup completes.
+ * Io holds one mapping per enum Rp1EthernetMapping. Original is indexed by
+ * enum Rp1EthernetRegister. Changed counts the entries from the start that may
+ * need restoring, including writes whose verification failed.
+ * Whether setup has completed is the child's Resources.State: it is
+ * Rp1ChildPrepared exactly while this setup is complete and usable.
  */
 struct Rp1Ethernet {
     uuid_t                             Principal;
     struct DeviceEthernetConfiguration Config;
-    DeviceIo_t                         Io[3];
-    int                                Mapped[3];
-    uint32_t                           Original[6];
+    DeviceIo_t                         Io[Rp1EthernetMapCount];
+    int                                Mapped[Rp1EthernetMapCount];
+    uint32_t                           Original[Rp1EthernetRegisterCount];
     uint32_t                           Changed;
-    int                                Ready;
+};
+
+// Where one register of enum Rp1EthernetRegister lives: the mapping it is
+// reached through and its offset inside that mapping.
+struct __EthernetRegisterLocation {
+    enum Rp1EthernetMapping Map;
+    uint32_t                Offset;
 };
 
 // ETH and TSU divider/control pairs, followed by GPIO32 pad and control.
 // GPIO32 is bank 1, pin 4. Output override avoids changing shared RIO registers.
-static const uint32_t g_ethernetOffsets[] = { 0x68, 0x64, 0x138, 0x134, 0x4014, 0x4024 };
-static const uint32_t g_ethernetMaps[] = { 0, 0, 0, 0, 2, 1 };
+static const struct __EthernetRegisterLocation g_ethernetRegisters[Rp1EthernetRegisterCount] = {
+    [Rp1EthernetEthDivider]   = { Rp1EthernetClockMap, RP1_CLK_ETH_DIV_INT },
+    [Rp1EthernetEthControl]   = { Rp1EthernetClockMap, RP1_CLK_ETH_CTRL },
+    [Rp1EthernetTsuDivider]   = { Rp1EthernetClockMap, RP1_CLK_ETH_TSU_DIV_INT },
+    [Rp1EthernetTsuControl]   = { Rp1EthernetClockMap, RP1_CLK_ETH_TSU_CTRL },
+    [Rp1EthernetResetPad]     = { Rp1EthernetPadsMap, RP1_GPIO32_PAD },
+    [Rp1EthernetResetControl] = { Rp1EthernetGpioMap, RP1_GPIO32_CTRL }
+};
 
 int
 Rp1EthernetIsDevice(
@@ -80,17 +127,24 @@ Rp1EthernetStatus(
         return OS_EOK;
     }
     
-    if (child->Bus->Runtime != NULL && child->Bus->Runtime->Quiescing) {
+    // A bus that is shutting down, or a MAC that is not prepared yet, is a
+    // normal answer. The caller retries after the driver prepares the MAC.
+    if (Rp1BusIsShuttingDown(child->Bus)) {
+        TRACE("Rp1EthernetStatus: device %u bus is shutting down", child->DeviceId);
         return OS_EBUSY;
     }
     
-    if (!child->Bus->Ready || child->Ethernet == NULL || !child->Ethernet->Ready) {
+    // Rp1ChildPrepared implies that child->Ethernet holds completed setup.
+    if (!Rp1BusIsSetUp(child->Bus) || child->Resources.State != Rp1ChildPrepared) {
+        TRACE("Rp1EthernetStatus: device %u is not prepared", child->DeviceId);
         return OS_EBUSY;
     }
     
     // Internal queries may omit the process ID. Requests from a driver must
     // come from the same process that prepared this MAC.
     if (principal != UUID_INVALID && principal != child->Ethernet->Principal) {
+        WARNING("Rp1EthernetStatus: device %u was prepared by process %u, not by process %u",
+            child->DeviceId, child->Ethernet->Principal, principal);
         return OS_EPERMISSIONS;
     }
     return OS_EOK;
@@ -106,14 +160,7 @@ __EthernetInUse(
         return 1;
     }
 
-    if (child->Bus->Runtime != NULL) {
-        for (unsigned int i = 0; i < FDT_RP1_INTERRUPT_COUNT; i++) {
-            if (child->Bus->Runtime->Sources[i].Owner == child) {
-                return 1;
-            }
-        }
-    }
-    return 0;
+    return Rp1RuntimeChildHoldsSource(child);
 }
 
 static oserr_t
@@ -122,17 +169,27 @@ __EthernetWrite(
     _In_ uint32_t            index,
     _In_ uint32_t            value)
 {
-    DeviceIo_t* io = &state->Io[g_ethernetMaps[index]];
-    uint32_t    offset = g_ethernetOffsets[index];
+    DeviceIo_t* io = &state->Io[g_ethernetRegisters[index].Map];
+    uint32_t    offset = g_ethernetRegisters[index].Offset;
+    uint32_t    readback;
     oserr_t     status;
 
     status = DeviceIoWrite(io, offset, value, 4);
     if (status != OS_EOK) {
+        ERROR("__EthernetWrite: register %u (mapping %u, offset 0x%x) write of 0x%x failed (%u)",
+            index, g_ethernetRegisters[index].Map, offset, value, status);
         return status;
     }
+
     // Verify the register through the same mapping before reporting success.
     // DeviceIoWrite returning OS_EOK only confirms the I/O write.
-    return DeviceIoRead(io, offset, 4) == value ? OS_EOK : OS_EUNKNOWN;
+    readback = (uint32_t)DeviceIoRead(io, offset, 4);
+    if (readback != value) {
+        ERROR("__EthernetWrite: register %u (mapping %u, offset 0x%x) reads back 0x%x after writing 0x%x",
+            index, g_ethernetRegisters[index].Map, offset, readback, value);
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
 }
 
 oserr_t
@@ -147,14 +204,18 @@ Rp1EthernetRelease(
         return OS_EOK;
     }
 
+    // The driver must release its DMA buffers and interrupt sources before
+    // the clocks can be restored. Until then the request fails and can be
+    // retried.
     if (__EthernetInUse(child)) {
+        WARNING("Rp1EthernetRelease: device %u still holds %u DMA references or an interrupt source",
+            child->DeviceId, child->Resources.DmaReferences);
         return OS_EBUSY;
     }
 
     // The caller must have stopped the MAC. Block further use before restoring
     // clocks and pins. This routine only undoes the bus setup.
-    state->Ready = 0;
-    child->Resources.Prepared = 0;
+    child->Resources.State = Rp1ChildNotPrepared;
     
     // Restore saved registers in reverse order and verify each write.
     // On failure, keep the state and mappings so the next stop request can
@@ -170,9 +231,11 @@ Rp1EthernetRelease(
     
     // Register restoration still needs these mappings, so release them only
     // after every saved value has been written back.
-    for (i = 3; i != 0; i--) {
+    for (i = Rp1EthernetMapCount; i != 0; i--) {
         status = DmIoRelease(&state->Io[i - 1], &state->Mapped[i - 1]);
         if (status != OS_EOK) {
+            ERROR("Rp1EthernetRelease: device %u mapping %u could not be released (%u)",
+                child->DeviceId, i - 1, status);
             return status;
         }
     }
@@ -212,27 +275,42 @@ __EthernetMap(
 
     // Register offsets below are specific to this block. Reject a missing or
     // short firmware range before mapping it or accessing those offsets.
-    if (child == NULL || reg >= child->Firmware.RegisterCount) {
+    if (child == NULL) {
+        ERROR("__EthernetMap: mapping %u has no RP1 device in the firmware description", index);
+        return OS_ENOENT;
+    }
+
+    if (reg >= child->Firmware.RegisterCount) {
+        ERROR("__EthernetMap: node %u has %u register ranges, range %u is needed",
+            child->Firmware.NodeOffset, child->Firmware.RegisterCount, reg);
         return OS_ENOENT;
     }
 
     range = &child->Firmware.Registers[reg];
     if (range->Length < minimum) {
+        ERROR("__EthernetMap: node %u range %u is 0x%llx bytes, at least 0x%llx are needed",
+            child->Firmware.NodeOffset, reg, (unsigned long long)range->Length,
+            (unsigned long long)minimum);
         return OS_EINVALPARAMS;
     }
 
     status = DmIoCreateMemory(&state->Io[index], range->Base, range->Length);
     if (status != OS_EOK) {
+        ERROR("__EthernetMap: node %u range %u at 0x%llx could not be registered (%u)",
+            child->Firmware.NodeOffset, reg, (unsigned long long)range->Base, status);
         return status;
     }
 
     // Keep the handle if mapping fails. Release uses the handle and Mapped
     // flag to determine which resources need cleanup.
     status = DeviceIoAcquire(&state->Io[index]);
-    if (status == OS_EOK) {
-        state->Mapped[index] = 1;
+    if (status != OS_EOK) {
+        ERROR("__EthernetMap: node %u range %u at 0x%llx could not be mapped (%u)",
+            child->Firmware.NodeOffset, reg, (unsigned long long)range->Base, status);
+        return status;
     }
-    return status;
+    state->Mapped[index] = 1;
+    return OS_EOK;
 }
 
 static oserr_t
@@ -240,7 +318,7 @@ __EthernetDependencies(
     _In_    struct Rp1Child*    child,
     _InOut_ struct Rp1Ethernet* state)
 {
-    static const uint32_t clocks[] = { 12, 12, 29, 16 };
+    static const uint32_t clocks[] = { RP1_CLOCK_ID_SYS, RP1_CLOCK_ID_SYS, RP1_CLOCK_ID_ETH_TSU, RP1_CLOCK_ID_ETH };
     static const char     names[] = "pclk\0hclk\0tsu_clk\0tx_clk";
     
     const struct FdtTree*          tree = child->Bus->Host->Tree;
@@ -257,34 +335,55 @@ __EthernetDependencies(
 
     status = FdtPlatformLocalDependencies(tree, node->NodeOffset, &dependencies);
     if (status != OS_EOK) {
+        ERROR("__EthernetDependencies: node %u clock references could not be read (%u)",
+            node->NodeOffset, status);
         return status;
     }
 
     // The register sequence requires the C0 clock layout below. Check the
     // clock names, order and IDs before changing any registers.
-    if (dependencies.Count != 4 || node->ClockNamesLength != sizeof(names) ||
-        memcmp(node->ClockNames, names, sizeof(names))) {
+    if (dependencies.Count != RP1_ETHERNET_CLOCK_COUNT) {
+        WARNING("__EthernetDependencies: node %u has %u clock references, %u are supported",
+            node->NodeOffset, dependencies.Count, RP1_ETHERNET_CLOCK_COUNT);
         return OS_ENOTSUPPORTED;
     }
 
-    for (i = 0; i < 4; i++) {
+    if (node->ClockNamesLength != sizeof(names) || memcmp(node->ClockNames, names, sizeof(names))) {
+        WARNING("__EthernetDependencies: node %u clock names (%u bytes) are not pclk, hclk, tsu_clk, tx_clk",
+            node->NodeOffset, node->ClockNamesLength);
+        return OS_ENOTSUPPORTED;
+    }
+
+    for (i = 0; i < RP1_ETHERNET_CLOCK_COUNT; i++) {
         if (dependencies.Entries[i].Kind != FdtPlatformClock ||
             dependencies.Entries[i].ArgumentCount != 1 ||
             dependencies.Entries[i].Arguments[0] != clocks[i]) {
+            WARNING("__EthernetDependencies: node %u clock %u is kind %u with %u arguments (first %u), "
+                "expected clock ID %u",
+                node->NodeOffset, i, dependencies.Entries[i].Kind, dependencies.Entries[i].ArgumentCount,
+                dependencies.Entries[i].ArgumentCount != 0 ? dependencies.Entries[i].Arguments[0] : 0,
+                clocks[i]);
             return OS_ENOTSUPPORTED;
         }
 
         if (dependencies.Entries[i].NodeOffset != dependencies.Entries[0].NodeOffset) {
+            WARNING("__EthernetDependencies: node %u clock %u comes from node %u, clock 0 from node %u",
+                node->NodeOffset, i, dependencies.Entries[i].NodeOffset, dependencies.Entries[0].NodeOffset);
             return OS_ENOTSUPPORTED;
         }
     }
 
     clock = FdtTreeNode(tree, dependencies.Entries[0].NodeOffset);
     if (!FdtCompatible(&clock->View, "raspberrypi,rp1-clocks")) {
+        WARNING("__EthernetDependencies: node %u clock controller %u is not raspberrypi,rp1-clocks",
+            node->NodeOffset, clock->NodeOffset);
         return OS_ENOTSUPPORTED;
     }
 
-    if (clock->ClocksLength != 4) {
+    if (clock->ClocksLength != RP1_CLOCKS_INPUT_LENGTH) {
+        WARNING("__EthernetDependencies: clock controller %u input list is %u bytes, one reference "
+            "(%u bytes) is supported",
+            clock->NodeOffset, clock->ClocksLength, RP1_CLOCKS_INPUT_LENGTH);
         return OS_ENOTSUPPORTED;
     }
 
@@ -292,83 +391,154 @@ __EthernetDependencies(
     // needs a new rate calculation.
     status = FdtFindResources(tree, FdtReadBe32(clock->Clocks), &oscillator);
     if (status != OS_EOK) {
+        ERROR("__EthernetDependencies: clock controller %u input 0x%x could not be found (%u)",
+            clock->NodeOffset, FdtReadBe32(clock->Clocks), status);
         return status;
     }
 
-    status = FdtScalar(&oscillator.View, "clock-frequency", &rate);
-    if (status != OS_EOK || rate != 50000000 ||
-        !FdtCompatible(&oscillator.View, "fixed-clock")) {
+    status = FdtFixedClockRate(&oscillator.View, &rate);
+    if (status != OS_EOK) {
+        WARNING("__EthernetDependencies: clock controller %u input %u is not a fixed clock (%u)",
+            clock->NodeOffset, oscillator.NodeOffset, status);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (rate != RP1_XOSC_RATE_HZ) {
+        WARNING("__EthernetDependencies: clock controller %u input runs at %u Hz, %u Hz is supported",
+            clock->NodeOffset, rate, RP1_XOSC_RATE_HZ);
         return OS_ENOTSUPPORTED;
     }
 
     // The sibling devices' translated ranges give the addresses mapped by the
-    // PCI host. GPIO mappings are needed only when a reset line is configured.
+    // PCI host.
     clockChild = __EthernetFindChild(child->Bus, clock->NodeOffset);
-    status = __EthernetMap(state, 0, clockChild, 0, 0x8018);
-    if (status != OS_EOK || !state->Config.Reset.GpioPresent) {
+    status = __EthernetMap(state, Rp1EthernetClockMap, clockChild, RP1_CLOCKS_RANGE, RP1_CLOCKS_MINIMUM_LENGTH);
+    if (status != OS_EOK) {
         return status;
+    }
+
+    // GPIO mappings are needed only when a reset line is configured. A MAC
+    // without one is a normal setup.
+    if (!state->Config.Reset.GpioPresent) {
+        TRACE("__EthernetDependencies: node %u has no PHY reset line", node->NodeOffset);
+        return OS_EOK;
     }
 
     // This reset sequence requires active-low GPIO32. Reject other pins and
     // polarities before accessing the GPIO registers.
     gpio = FdtTreeNode(tree, state->Config.Reset.Controller);
-    if (!FdtCompatible(&gpio->View, "raspberrypi,rp1-gpio") ||
-        state->Config.Reset.Pin != 32 || state->Config.Reset.Flags != 1) {
+    if (!FdtCompatible(&gpio->View, "raspberrypi,rp1-gpio")) {
+        WARNING("__EthernetDependencies: node %u reset controller %u is not raspberrypi,rp1-gpio",
+            node->NodeOffset, gpio->NodeOffset);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (state->Config.Reset.Pin != RP1_ETHERNET_RESET_GPIO || state->Config.Reset.Flags != FDT_GPIO_ACTIVE_LOW) {
+        WARNING("__EthernetDependencies: node %u reset line is GPIO%u with flags 0x%x, only active-low GPIO%u "
+            "is supported",
+            node->NodeOffset, state->Config.Reset.Pin, state->Config.Reset.Flags, RP1_ETHERNET_RESET_GPIO);
         return OS_ENOTSUPPORTED;
     }
 
     gpioChild = __EthernetFindChild(child->Bus, gpio->NodeOffset);
-    status = __EthernetMap(state, 1, gpioChild, 0, 0x4028);
+    status = __EthernetMap(
+        state,
+        Rp1EthernetGpioMap,
+        gpioChild,
+        RP1_GPIO_CONTROL_RANGE,
+        RP1_GPIO32_CTRL_MINIMUM_LENGTH
+    );
     if (status != OS_EOK) {
         return status;
     }
-    return __EthernetMap(state, 2, gpioChild, 2, 0x4018);
+
+    status = __EthernetMap(state, Rp1EthernetPadsMap, gpioChild, RP1_GPIO_PADS_RANGE, RP1_GPIO32_PAD_MINIMUM_LENGTH);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
 }
 
 static oserr_t
 __EthernetClocks(
     _InOut_ struct Rp1Ethernet* state)
 {
-    DeviceIo_t* io = &state->Io[0];
-    uint32_t    values[4];
+    DeviceIo_t* io = &state->Io[Rp1EthernetClockMap];
+    uint32_t    values[Rp1EthernetClockRegisterCount];
     uint32_t    i;
+    uint32_t    value;
     uint32_t    primary;
     oserr_t     status;
 
     // Firmware must have set up the shared 1 GHz SYS PLL and its 125 MHz
     // secondary output. Check both before using them for Ethernet, since
     // changing this PLL would also change clocks used by other children.
-    if ((DeviceIoRead(io, 0x8000, 4) & 0x8000003fU) != 0x80000001U ||
-        (DeviceIoRead(io, 0x8004, 4) & 0x29U) != 0) {
+    // Each register is read once, in the order below.
+    value = (uint32_t)DeviceIoRead(io, RP1_PLL_SYS_CS, 4);
+    if ((value & (RP1_PLL_CS_LOCK | RP1_PLL_CS_REFDIV_MASK)) != (RP1_PLL_CS_LOCK | RP1_PLL_REFDIV_ONE)) {
+        WARNING("__EthernetClocks: SYS PLL CS is 0x%x, a locked PLL with REFDIV 1 is required", value);
         return OS_ENOTSUPPORTED;
     }
 
-    if (DeviceIoRead(io, 0x8008, 4) != 20 || DeviceIoRead(io, 0x800c, 4) != 0 ||
-        (DeviceIoRead(io, 0x8014, 4) & 0x11f00U) != 0x800U) {
+    value = (uint32_t)DeviceIoRead(io, RP1_PLL_SYS_PWR, 4);
+    if ((value & (RP1_PLL_PWR_PD | RP1_PLL_PWR_POSTDIVPD | RP1_PLL_PWR_VCOPD)) != 0) {
+        WARNING("__EthernetClocks: SYS PLL PWR is 0x%x, the PLL, VCO or output dividers are powered down", value);
         return OS_ENOTSUPPORTED;
     }
 
-    primary = (uint32_t)DeviceIoRead(io, 0x8010, 4);
-    if (((primary >> 16) & 7U) * ((primary >> 12) & 7U) != 5) {
+    value = (uint32_t)DeviceIoRead(io, RP1_PLL_SYS_FBDIV_INT, 4);
+    if (value != RP1_PLL_SYS_FBDIV_1GHZ) {
+        WARNING("__EthernetClocks: SYS PLL FBDIV_INT is %u, %u (1 GHz) is required",
+            value, RP1_PLL_SYS_FBDIV_1GHZ);
         return OS_ENOTSUPPORTED;
     }
 
-    if ((DeviceIoRead(io, 0x14, 4) & 3U) != 2 || DeviceIoRead(io, 0x18, 4) != 1) {
+    value = (uint32_t)DeviceIoRead(io, RP1_PLL_SYS_FBDIV_FRAC, 4);
+    if (value != RP1_PLL_SYS_FBDIV_FRAC_NONE) {
+        WARNING("__EthernetClocks: SYS PLL FBDIV_FRAC is 0x%x, no fraction is supported", value);
+        return OS_ENOTSUPPORTED;
+    }
+
+    value = (uint32_t)DeviceIoRead(io, RP1_PLL_SYS_SEC, 4);
+    if ((value & (RP1_PLL_SEC_RST | RP1_PLL_SEC_DIV_MASK)) != RP1_PLL_SYS_SEC_DIV_125MHZ) {
+        WARNING("__EthernetClocks: SYS PLL SEC is 0x%x, a running 125 MHz secondary output is required", value);
+        return OS_ENOTSUPPORTED;
+    }
+
+    primary = (uint32_t)DeviceIoRead(io, RP1_PLL_SYS_PRIM, 4);
+    if (((primary >> RP1_PLL_PRIM_POSTDIV1_SHIFT) & RP1_PLL_PRIM_POSTDIV_MASK) *
+            ((primary >> RP1_PLL_PRIM_POSTDIV2_SHIFT) & RP1_PLL_PRIM_POSTDIV_MASK) != RP1_PLL_SYS_PRIM_DIVIDER) {
+        WARNING("__EthernetClocks: SYS PLL PRIM is 0x%x, the output dividers must divide by %u",
+            primary, RP1_PLL_SYS_PRIM_DIVIDER);
+        return OS_ENOTSUPPORTED;
+    }
+
+    value = (uint32_t)DeviceIoRead(io, RP1_CLK_SYS_CTRL, 4);
+    if ((value & RP1_CLK_CTRL_SRC_MASK) != RP1_CLK_SYS_SRC_PLL_SYS) {
+        WARNING("__EthernetClocks: clk_sys CTRL is 0x%x, clk_sys must run from the SYS PLL", value);
+        return OS_ENOTSUPPORTED;
+    }
+
+    value = (uint32_t)DeviceIoRead(io, RP1_CLK_SYS_DIV_INT, 4);
+    if (value != RP1_CLK_DIV_INT_ONE) {
+        WARNING("__EthernetClocks: clk_sys DIV_INT is %u, an undivided clock is required", value);
         return OS_ENOTSUPPORTED;
     }
 
     // Save all affected values before the first change so stop and partial
     // setup failures can restore the firmware's clock configuration.
-    for (i = 0; i < 4; i++) {
-        state->Original[i] = (uint32_t)DeviceIoRead(io, g_ethernetOffsets[i], 4);
+    for (i = 0; i < Rp1EthernetClockRegisterCount; i++) {
+        state->Original[i] = (uint32_t)DeviceIoRead(io, g_ethernetRegisters[i].Offset, 4);
     }
 
     // Both auxiliary muxes select input zero: SYS secondary for ETH, XOSC for TSU.
-    values[0] = values[2] = 1;
-    values[1] = (state->Original[1] & ~0x3e0U) | RP1_CLOCK_ENABLE;
-    values[3] = (state->Original[3] & ~0x3e0U) | RP1_CLOCK_ENABLE;
+    values[Rp1EthernetEthDivider] = values[Rp1EthernetTsuDivider] = RP1_CLK_DIV_INT_ONE;
+    values[Rp1EthernetEthControl] =
+        (state->Original[Rp1EthernetEthControl] & ~RP1_CLK_CTRL_AUXSRC_MASK) | RP1_CLK_CTRL_ENABLE;
+    values[Rp1EthernetTsuControl] =
+        (state->Original[Rp1EthernetTsuControl] & ~RP1_CLK_CTRL_AUXSRC_MASK) | RP1_CLK_CTRL_ENABLE;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < Rp1EthernetClockRegisterCount; i++) {
         // Record the register before writing it. A failed readback can follow
         // a successful write, so cleanup must restore this register too.
         state->Changed = i + 1;
@@ -399,7 +569,12 @@ __EthernetDelay(
             interval = remaining;
         }
     } while (status == -1);
-    return status == 0 ? OS_EOK : OS_EUNKNOWN;
+
+    if (status != 0) {
+        ERROR("__EthernetDelay: sleep of %u us failed (%i)", microseconds, status);
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
 }
 
 static oserr_t
@@ -410,33 +585,39 @@ __EthernetResetPhy(
     uint32_t pad;
     oserr_t  status;
 
+    // A MAC without a reset line has nothing to pulse. This is a normal setup.
     if (!state->Config.Reset.GpioPresent) {
+        TRACE("__EthernetResetPhy: no PHY reset line");
         return OS_EOK;
     }
 
     // Save pin settings only on the first reset. Later resets must not replace
     // the original board state with values from an earlier pulse.
-    if (state->Changed == 4) {
-        state->Original[4] = (uint32_t)DeviceIoRead(&state->Io[2], 0x4014, 4);
-        state->Original[5] = (uint32_t)DeviceIoRead(&state->Io[1], 0x4024, 4);
+    if (state->Changed == Rp1EthernetClockRegisterCount) {
+        state->Original[Rp1EthernetResetPad] =
+            (uint32_t)DeviceIoRead(&state->Io[Rp1EthernetPadsMap], RP1_GPIO32_PAD, 4);
+        state->Original[Rp1EthernetResetControl] =
+            (uint32_t)DeviceIoRead(&state->Io[Rp1EthernetGpioMap], RP1_GPIO32_CTRL, 4);
     }
 
     // Enable the pad and force output low, then high. Preserve input/IRQ settings.
     // Output override avoids modifying shared GPIO output registers that other
     // children may be using. Set the low level before enabling the pad.
-    pad = state->Original[4] & ~0x80U;
-    control = (state->Original[5] & ~0xf01fU) | 0xe005U;
+    pad = state->Original[Rp1EthernetResetPad] & ~RP1_PADS_OUTPUT_DISABLE;
+    control = (state->Original[Rp1EthernetResetControl] &
+               ~(RP1_GPIO_CTRL_OEOVER_MASK | RP1_GPIO_CTRL_OUTOVER_MASK | RP1_GPIO_CTRL_FUNCSEL_MASK)) |
+              (RP1_GPIO_CTRL_OEOVER_ENABLE | RP1_GPIO_CTRL_OUTOVER_LOW | RP1_GPIO_CTRL_FUNCSEL_GPIO);
     
     // Include both pin registers before either write, since a failed write or
     // readback still requires restoring the saved values during stop.
-    state->Changed = 6;
+    state->Changed = Rp1EthernetRegisterCount;
     
-    status = __EthernetWrite(state, 5, control);
+    status = __EthernetWrite(state, Rp1EthernetResetControl, control);
     if (status != OS_EOK) {
         return status;
     }
 
-    status = __EthernetWrite(state, 4, pad);
+    status = __EthernetWrite(state, Rp1EthernetResetPad, pad);
     if (status != OS_EOK) {
         return status;
     }
@@ -446,13 +627,37 @@ __EthernetResetPhy(
         return status;
     }
 
-    status = __EthernetWrite(state, 5, control | 0x1000U);
+    status = __EthernetWrite(state, Rp1EthernetResetControl, control | RP1_GPIO_CTRL_OUTOVER_LOW_TO_HIGH);
     if (status != OS_EOK) {
         return status;
     }
 
     // The PHY may need time after reset is released before it accepts MDIO.
-    return __EthernetDelay(state->Config.Reset.DeassertUs);
+    status = __EthernetDelay(state->Config.Reset.DeassertUs);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Undoes a prepare request that failed at one step. If the undo also fails,
+// its error is returned, since the caller must retry the cleanup first. The
+// error of the failed step is logged here so it is not lost.
+static oserr_t
+__EthernetAbortPrepare(
+    _InOut_ struct Rp1Child* child,
+    _In_    const char*      step,
+    _In_    oserr_t          status)
+{
+    oserr_t cleanup;
+
+    cleanup = Rp1EthernetRelease(child);
+    if (cleanup != OS_EOK) {
+        ERROR("Rp1EthernetControl: device %u %s failed (%u), and undoing the setup failed (%u)",
+            child->DeviceId, step, status, cleanup);
+        return cleanup;
+    }
+    return status;
 }
 
 oserr_t
@@ -466,24 +671,35 @@ Rp1EthernetControl(
     struct Rp1Ethernet*   state = child->Ethernet;
     enum DeviceStage      stage;
     oserr_t               status;
-    oserr_t               cleanup;
 
     // If setup state exists, requests must come from the process that prepared
     // the MAC. This also applies to retries after cleanup fails.
-    if (principal == UUID_INVALID || (state != NULL && state->Principal != principal)) {
+    if (principal == UUID_INVALID) {
+        WARNING("Rp1EthernetControl: device %u request %u has no process ID", child->DeviceId, request);
+        return OS_EPERMISSIONS;
+    }
+
+    if (state != NULL && state->Principal != principal) {
+        WARNING("Rp1EthernetControl: device %u was prepared by process %u, not by process %u",
+            child->DeviceId, state->Principal, principal);
         return OS_EPERMISSIONS;
     }
 
     if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
-        if (child->Bus->Runtime != NULL && child->Bus->Runtime->Quiescing) {
+        if (Rp1BusIsShuttingDown(child->Bus)) {
+            TRACE("Rp1EthernetControl: device %u bus is shutting down", child->DeviceId);
             return OS_EBUSY;
         }
 
         if (buffer == NULL || length != sizeof(uint32_t) || *(const uint32_t*)buffer != 0) {
+            WARNING("Rp1EthernetControl: device %u PHY reset request has an invalid argument (length %zu)",
+                child->DeviceId, length);
             return OS_EINVALPARAMS;
         }
         
-        if (state == NULL || !state->Ready) {
+        // Reset before prepare is a normal answer. The driver prepares first.
+        if (child->Resources.State != Rp1ChildPrepared) {
+            TRACE("Rp1EthernetControl: device %u PHY reset before prepare", child->DeviceId);
             return OS_EBUSY;
         }
 
@@ -491,13 +707,17 @@ Rp1EthernetControl(
         if (status != OS_EOK) {
             // A failed pulse leaves the PHY state uncertain. Block new DMA and
             // IRQ requests, but keep the saved registers for stop and retry.
-            state->Ready = 0;
-            child->Resources.Prepared = 0;
+            ERROR("Rp1EthernetControl: device %u PHY reset failed (%u), DMA and interrupts are blocked "
+                "until the next prepare", child->DeviceId, status);
+            child->Resources.State = Rp1ChildNotPrepared;
+            return status;
         }
-        return status;
+        return OS_EOK;
     }
 
     if (buffer == NULL || length != sizeof(stage)) {
+        WARNING("Rp1EthernetControl: device %u stage request has an invalid argument (length %zu)",
+            child->DeviceId, length);
         return OS_EINVALPARAMS;
     }
 
@@ -506,27 +726,35 @@ Rp1EthernetControl(
     // release their setup. New preparation and start requests are blocked below.
     if (stage == DeviceStop) {
         status = Rp1EthernetRelease(child);
-        if (status == OS_EOK) {
-            child->Resources.Prepared = 0;
+        if (status != OS_EOK) {
+            return status;
         }
-        return status;
+        child->Resources.State = Rp1ChildNotPrepared;
+        return OS_EOK;
     }
 
-    if (child->Bus->Runtime != NULL && child->Bus->Runtime->Quiescing) {
+    if (Rp1BusIsShuttingDown(child->Bus)) {
+        TRACE("Rp1EthernetControl: device %u bus is shutting down", child->DeviceId);
         return OS_EBUSY;
     }
 
     // The driver starts the MAC engine. DeviceStart only checks that clock
-    // setup has completed. PHY reset requires a separate request.
+    // setup has completed. PHY reset requires a separate request. Start
+    // before prepare is a normal answer.
     if (stage == DeviceStart) {
-        return state != NULL && state->Ready ? OS_EOK : OS_EBUSY;
+        if (child->Resources.State != Rp1ChildPrepared) {
+            TRACE("Rp1EthernetControl: device %u start before prepare", child->DeviceId);
+            return OS_EBUSY;
+        }
+        return OS_EOK;
     }
 
     if (stage != DevicePrepare) {
+        WARNING("Rp1EthernetControl: device %u stage %u is not supported", child->DeviceId, stage);
         return OS_EINVALPARAMS;
     }
 
-    if (state != NULL && state->Ready) {
+    if (child->Resources.State == Rp1ChildPrepared) {
         return OS_EOK;
     }
 
@@ -539,11 +767,14 @@ Rp1EthernetControl(
 
     // The register sequence and clock assumptions have only been defined for C0.
     if (child->Bus->Parent->Header->Revision != RP1_REVISION_C0) {
+        WARNING("Rp1EthernetControl: device %u RP1 revision %u is not supported, revision %u is",
+            child->DeviceId, child->Bus->Parent->Header->Revision, RP1_REVISION_C0);
         return OS_ENOTSUPPORTED;
     }
 
     state = calloc(1, sizeof(struct Rp1Ethernet));
     if (state == NULL) {
+        ERROR("Rp1EthernetControl: device %u setup state could not be allocated", child->DeviceId);
         return OS_EOOM;
     }
 
@@ -556,24 +787,22 @@ Rp1EthernetControl(
     // PHY reset is a separate driver request after preparation and before MDIO.
     status = FdtEthernetConfiguration(child->Bus->Host->Tree, child->Firmware.NodeOffset, &state->Config);
     if (status != OS_EOK) {
-        cleanup = Rp1EthernetRelease(child);
-        return cleanup == OS_EOK ? status : cleanup;
+        ERROR("Rp1EthernetControl: device %u node %u Ethernet configuration could not be read (%u)",
+            child->DeviceId, child->Firmware.NodeOffset, status);
+        return __EthernetAbortPrepare(child, "configuration", status);
     }
 
     status = __EthernetDependencies(child, state);
     if (status != OS_EOK) {
-        cleanup = Rp1EthernetRelease(child);
-        return cleanup == OS_EOK ? status : cleanup;
+        return __EthernetAbortPrepare(child, "dependency check", status);
     }
 
     status = __EthernetClocks(state);
     if (status != OS_EOK) {
-        cleanup = Rp1EthernetRelease(child);
-        return cleanup == OS_EOK ? status : cleanup;
+        return __EthernetAbortPrepare(child, "clock setup", status);
     }
 
     // Grant DMA and interrupt access only after all preparation steps succeed.
-    state->Ready = 1;
-    child->Resources.Prepared = 1;
+    child->Resources.State = Rp1ChildPrepared;
     return OS_EOK;
 }

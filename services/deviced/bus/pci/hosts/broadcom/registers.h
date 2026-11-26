@@ -49,17 +49,19 @@
 #define BCM_PCIE_CONFIG_INDEX                    0x9000
 #define BCM_PCIE_CONFIG_DATA                     0x8000
 
+// The value written to CONFIG_INDEX holds the bus number from bit 20, the slot
+// from bit 15 and the function from bit 12. Linux names these fields
+// PCIE_EXT_BUSNUM, PCIE_EXT_SLOT and PCIE_EXT_FUNC.
+#define BCM_PCIE_CONFIG_INDEX_BUS_SHIFT          20
+#define BCM_PCIE_CONFIG_INDEX_SLOT_SHIFT         15
+#define BCM_PCIE_CONFIG_INDEX_FUNCTION_SHIFT     12
+
 // A failed register read returns all bits set. Clearing an enable field
 // disables its feature; the nonzero values below select specific settings.
 #define BCM_PCIE_READ_FAILED                     0xFFFFFFFFU
 #define BCM_PCIE_DISABLED                        0U
 #define BCM_PCIE_ADDRESS_HIGH_SHIFT              32
 #define BCM_PCIE_REGISTER_HIGH_OFFSET            4
-
-// PCI address types read from the firmware device tree. Both memory types
-// are supported; PCI I/O ports use a separate address space and need different setup.
-#define BCM_PCIE_DT_MEMORY32                     2U
-#define BCM_PCIE_DT_MEMORY64                     3U
 
 // Service sleeps use milliseconds. These conservative waits let reset signals
 // and the electrical interface settle before dependent registers are touched.
@@ -68,6 +70,12 @@
 #define BCM_PCIE_RESET_CONFIG_WAIT_MS            100
 #define BCM2712_REGISTER_POLL_MS                 1
 #define BCM2712_REGISTER_POLL_ATTEMPTS           10
+
+// After the device leaves reset, wait up to 100 ms for the link to come up:
+// one check, then up to 20 more checks with 5 ms waits between them. The
+// Linux driver uses the same 100 ms limit in 5 ms steps.
+#define BCM_PCIE_LINK_POLL_ATTEMPTS              20
+#define BCM_PCIE_LINK_POLL_MS                    5
 
 // The low three bytes describe the bus on this side of the bridge, the bus
 // directly behind it, and the highest bus reachable through it. Preserve byte 3.
@@ -177,8 +185,43 @@
 
 // Bit 7 distinguishes a root port (the CPU side) from an endpoint device.
 // This bit alone does not show a working connection; the shared code checks that later.
+// Bit 4 (PHYLINKUP) is set when the electrical link is up. Bit 5 (DL_ACTIVE)
+// is set when the data link layer is ready to carry packets. The link counts
+// as up only while both are set.
 #define BCM_PCIE_LINK_STATUS                     0x4068
+#define BCM_PCIE_STATUS_PHY_LINK_UP              0x00000010U
+#define BCM_PCIE_STATUS_DL_ACTIVE                0x00000020U
+#define BCM_PCIE_STATUS_LINK_UP                 (BCM_PCIE_STATUS_PHY_LINK_UP | BCM_PCIE_STATUS_DL_ACTIVE)
 #define BCM_PCIE_STATUS_ROOT_PORT                0x00000080U
+
+// Outbound windows. Both chips have four. Each window maps a CPU physical
+// range in whole 1 MiB blocks to a PCI bus address. The registers of window n
+// are found by adding n times the stride to the window 0 offset:
+// - OUTBOUND_PCI (stride 8) holds PCI bus address bits 31:0. The register
+//   BCM_PCIE_REGISTER_HIGH_OFFSET bytes later holds bits 63:32.
+// - OUTBOUND_BASE_LIMIT (stride 4) holds bits 11:0 of the first and the last
+//   CPU block number. The base goes in bits 15:4 and the limit in bits 31:20.
+// - OUTBOUND_BASE_HIGH (stride 8) holds the block number bits above bit 11 for
+//   the first block. The register BCM_PCIE_REGISTER_HIGH_OFFSET bytes later
+//   holds them for the last block.
+// A block number is a CPU address shifted right by 20. With 8 high bits the
+// CPU range ends at 2^40. A base field of all ones with a limit of zero turns
+// the window off. Linux names these registers PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LO,
+// _HI, _BASE_LIMIT, _BASE_HI and _LIMIT_HI.
+#define BCM_PCIE_OUTBOUND_WINDOW_COUNT           4
+#define BCM_PCIE_OUTBOUND_PCI                    0x400C
+#define BCM_PCIE_OUTBOUND_BASE_LIMIT             0x4070
+#define BCM_PCIE_OUTBOUND_BASE_HIGH              0x4080
+#define BCM_PCIE_OUTBOUND_STRIDE                 8
+#define BCM_PCIE_OUTBOUND_BASE_LIMIT_STRIDE      4
+#define BCM_PCIE_OUTBOUND_BLOCK_SIZE             0x100000ULL
+#define BCM_PCIE_OUTBOUND_BLOCK_SHIFT            20
+#define BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK         0xFFF
+#define BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT       12
+#define BCM_PCIE_OUTBOUND_BASE_SHIFT             4
+#define BCM_PCIE_OUTBOUND_LIMIT_SHIFT            20
+#define BCM_PCIE_OUTBOUND_WINDOW_OFF             0xFFF0
+#define BCM_PCIE_OUTBOUND_CPU_LIMIT              (1ULL << 40)
 
 // Debug and clock bits have the same meanings but different locations on each chip.
 // The power-down bit turns off the high-speed electrical interface. CLKREQ lets
@@ -222,6 +265,16 @@
 #define BCM2712_RESET_ASSERTED                   1
 #define BCM2712_RESET_RELEASED                   0
 #define BCM_PCIE_RESCAL_MIN_LENGTH               12 // Covers START, CONTROL and STATUS.
+
+// Registers of the separate PCIe calibration block (RESCAL) that the Pi 5
+// ports share. Setting bit 0 of START begins a calibration run. Bit 0 of
+// STATUS is set once the run has finished. Clear the START bit again when
+// done. Linux names these BRCM_RESCAL_START and BRCM_RESCAL_STATUS, in
+// drivers/reset/reset-brcmstb-rescal.c.
+#define BCM_PCIE_RESCAL_START                    0x0
+#define BCM_PCIE_RESCAL_STATUS                   0x8
+#define BCM_PCIE_RESCAL_START_BIT                0x1U
+#define BCM_PCIE_RESCAL_STATUS_DONE              0x1U
 
 // BCM2712 has ten device-to-system mappings. Slots 1..3 and 4..10 use separate
 // register blocks. The remap registers give each mapping's CPU physical address:

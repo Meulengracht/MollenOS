@@ -24,7 +24,7 @@
 #ifndef __DEVICED_RP1_INTERRUPT_H__
 #define __DEVICED_RP1_INTERRUPT_H__
 
-#include <bus/rp1/rp1.h>
+#include <bus/rp1/bus.h>
 #include <ddk/io.h>
 
 /**
@@ -93,8 +93,9 @@ Rp1InterruptInitialize(
  *
  * @param controller Initialized interrupt controller.
  * @param source RP1 source number, 0 through 60; it must currently be disabled.
- * @param type 1 for a rising edge (the signal changes from low to high), or
- *             4 for a high level (the signal stays high until the device is handled).
+ * @param type RP1_TRIGGER_RISING_EDGE (1) for a rising edge, where the signal
+ *             changes from low to high, or RP1_TRIGGER_LEVEL_HIGH (4) for a high
+ *             level, where the signal stays high until the device is handled.
  * @return OS_EOK on success, OS_EINVALPARAMS for invalid inputs or controller
  *         state, or a register-write error. The saved type changes only on success.
  */

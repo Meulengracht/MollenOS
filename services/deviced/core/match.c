@@ -25,7 +25,7 @@
 #include <ddk/utils.h>
 #include <string.h>
 
-#include <drivers.h>
+#include "drivers-private.h"
 
 static unsigned int
 __MatchPlatformDevice(

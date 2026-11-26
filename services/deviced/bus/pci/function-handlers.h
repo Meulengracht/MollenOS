@@ -28,10 +28,10 @@ struct PciDevice;
 struct DmPublicationGroup;
 
 /**
- * @brief Callbacks and activation policy for a PCI function with child devices.
+ * @brief Callbacks and settings policy for a PCI function with child devices.
  *
  * A match keeps a generic driver from taking control of the function, even if Attach fails.
- * When BlockActivation is set, requests to change the function's PCI settings are
+ * When LockPciSettings is set, requests to change the function's PCI settings are
  * rejected. Attach must leave its output NULL and free partial state on failure.
  * On success, PCI owns the attachment. Copy resources that must outlive Attach.
  * A transient Attach failure is retried with the saved probe before publication.
@@ -44,7 +44,7 @@ struct DmPublicationGroup;
  * that lock again or release references to device operation interfaces in the callback.
  */
 struct PciFunctionHandler {
-    int BlockActivation;
+    int LockPciSettings;
 
     /**
      * @brief Check whether this handler supports the PCI function.

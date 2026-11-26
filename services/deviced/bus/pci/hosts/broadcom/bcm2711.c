@@ -101,7 +101,7 @@ __BcmValidateWindows(
         WARNING("__BcmValidateWindows DMA window must describe RAM starting at CPU address zero");
         return OS_ENOTSUPPORTED;
     }
-    if (window->Space != BCM_PCIE_DT_MEMORY32 && window->Space != BCM_PCIE_DT_MEMORY64) {
+    if (window->Space != FdtPciSpaceMemory32 && window->Space != FdtPciSpaceMemory64) {
         WARNING("__BcmValidateWindows DMA window must use memory space");
         return OS_ENOTSUPPORTED;
     }
@@ -181,8 +181,6 @@ __Bcm2711Prepare(
         BCM2711_PERST_ASSERT
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2711_SW_INIT), status);
         return status;
     }
 
@@ -199,8 +197,6 @@ __Bcm2711Prepare(
         BCM2711_RESET_ASSERT_BOTH
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2711_SW_INIT), status);
         return status;
     }
 
@@ -214,8 +210,6 @@ __Bcm2711Prepare(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2711_SW_INIT), status);
         return status;
     }
 
@@ -228,8 +222,6 @@ __Bcm2711Prepare(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2711_HARD_DEBUG), status);
         return status;
     }
 
@@ -245,8 +237,6 @@ __Bcm2711Prepare(
         BCM2711_MISC_BURST_128_BYTES | BCM_PCIE_MISC_MEMORY_ENABLES
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_MISC_CONTROL), status);
         return status;
     }
 
@@ -293,28 +283,24 @@ __Bcm2711Inbound(
 
     // This variant uses BAR2 for RAM. Clear BAR1's size to remove any extra
     // mapping left by firmware.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_INBOUND_BAR1,
         BCM_PCIE_INBOUND_DISABLED,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Inbound DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_INBOUND_BAR1), status);
         return status;
     }
 
     // Disable BAR3 so it cannot provide another route to RAM.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_INBOUND_BAR3,
         BCM_PCIE_INBOUND_DISABLED,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Inbound DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_INBOUND_BAR3), status);
         return status;
     }
 
@@ -323,43 +309,37 @@ __Bcm2711Inbound(
     // this receiver and initializes it on the first message allocation, after
     // the host's reset and inbound-window programming have completed. Do not
     // reset or reprogram the host after devices have acquired messages.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_MSI_BAR,
         BCM_PCIE_MSI_DISABLED,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Inbound DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_MSI_BAR), status);
         return status;
     }
 
     // Earlier checks confirmed that the starting address leaves the size bits
     // zero. Combine the lower 32 address bits with the size code to enable access.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_INBOUND_BAR2,
         (uint32_t)window->BusBase | sizeCode,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Inbound DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_INBOUND_BAR2), status);
         return status;
     }
 
     // Preserve the upper PCI address half: device-visible RAM may start above
     // 4 GiB even though its CPU physical destination is fixed at zero.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_INBOUND_BAR2 + BCM_PCIE_REGISTER_HIGH_OFFSET,
         window->BusBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Inbound DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_INBOUND_BAR2 + BCM_PCIE_REGISTER_HIGH_OFFSET), status);
         return status;
     }
 
@@ -372,8 +352,6 @@ __Bcm2711Inbound(
         sizeCode << BCM2711_MISC_SCB0_SIZE_SHIFT
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Inbound: segment %u SCB0 size update at register 0x%x failed (%u)",
-            firmware->Segment, (unsigned)BCM_PCIE_MISC_CONTROL, status);
         return status;
     }
     return OS_EOK;
@@ -420,8 +398,6 @@ __Bcm2711Start(
         BCM_PCIE_CLASS_CODE_BRIDGE
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_CLASS_CODE), status);
         return status;
     }
 
@@ -434,8 +410,6 @@ __Bcm2711Start(
         BCM_PCIE_VENDOR_BAR2_LITTLE_ENDIAN
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_VENDOR_CONTROL), status);
         return status;
     }
 
@@ -448,8 +422,6 @@ __Bcm2711Start(
         linkSpeed
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_LINK_CAPABILITY), status);
         return status;
     }
 
@@ -462,15 +434,13 @@ __Bcm2711Start(
     );
 
     // Request the same speed that the capability above advertises.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_LINK_CONTROL2,
         (linkControl & ~BCM_PCIE_LINK_CONTROL2_SPEED_MASK) | linkSpeed,
         sizeof(uint16_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Start DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_LINK_CONTROL2), status);
         return status;
     }
 
@@ -478,8 +448,6 @@ __Bcm2711Start(
     // requests reach the buses that device discovery will scan.
     status = BcmPciUpdate(bus, BCM_PCIE_BUS_NUMBERS, BCM_PCIE_BUS_NUMBERS_MASK, buses);
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_BUS_NUMBERS), status);
         return status;
     }
 
@@ -491,8 +459,6 @@ __Bcm2711Start(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2711Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2711_SW_INIT), status);
         return status;
     }
 

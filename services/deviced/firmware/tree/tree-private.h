@@ -36,14 +36,16 @@ struct __FdtEntry {
 
 /**
  * @brief Parsed node records and a phandle lookup table, sorted by phandle.
+ * PhandleIndex holds PhandleCount pointers into Entries, one for each node that
+ * has a phandle (the number other nodes use to refer to it).
  * Once construction succeeds, only the reference count changes. Console points
  * into Entries when the stdout node was resolved, or is NULL otherwise.
  */
 struct FdtTree {
     struct __FdtEntry*         Entries;
     size_t                     Count;
-    struct __FdtEntry**        Providers;
-    size_t                     ProviderCount;
+    struct __FdtEntry**        PhandleIndex;
+    size_t                     PhandleCount;
     const struct FdtResources* Console;
     atomic_uint                References;
 };

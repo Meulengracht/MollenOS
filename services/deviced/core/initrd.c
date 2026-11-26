@@ -23,7 +23,6 @@
 
 #include <ddk/initrd.h>
 #include <ddk/utils.h>
-#include <drivers.h>
 #include <ds/mstring.h>
 #include <core/configparser.h>
 #include <core/initrd.h>
@@ -33,6 +32,8 @@
 #include <string.h>
 #include <vafs/vafs.h>
 #include <vafs/reader.h>
+
+#include "drivers-private.h"
 
 static int
 __EndsWith(
@@ -166,6 +167,9 @@ __ParseModuleConfiguration(
     yamlPathu8 = mstr_u8(yamlPath);
     if (yamlPathu8 == NULL) {
         ERROR("__ParseModuleConfiguration: failed to encode configuration path for %s", name);
+        mstr_delete(yamlPath);
+        mstr_delete(path);
+        return OS_EOOM;
     }
 
     oserr = __ReadFile(directoryHandle, yamlPathu8, &buffer, &length);
@@ -173,6 +177,7 @@ __ParseModuleConfiguration(
         WARNING("__ParseModuleConfiguration: reading configuration for %s failed: %u", name, oserr);
         mstr_delete(yamlPath);
         free(yamlPathu8);
+        mstr_delete(path);
         return oserr;
     }
     mstr_delete(yamlPath);
@@ -283,6 +288,7 @@ void
 DmRamdiskDiscover(void)
 {
     oserr_t oserr;
+    oserr_t status;
     void*   ramdisk;
     size_t  ramdiskSize;
     TRACE("DmRamdiskDiscover()");
@@ -297,6 +303,11 @@ DmRamdiskDiscover(void)
     oserr = __ParseRamdisk(ramdisk, ramdiskSize);
     if (oserr != OS_EOK) {
         ERROR("DmRamdiskDiscover: failed to parse ramdisk: %u", oserr);
+        // The readers are closed, so the mapping is no longer used.
+        status = MemoryFree(ramdisk, ramdiskSize);
+        if (status != OS_EOK) {
+            WARNING("DmRamdiskDiscover: failed to free %zu bytes of ramdisk memory: %u", ramdiskSize, status);
+        }
         return;
     }
 

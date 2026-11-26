@@ -33,7 +33,7 @@
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/config.h>
 #include <bus/pci/device.h>
-#include <bus/pci/host-discovery.h>
+#include <bus/pci/discovery.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/dma.h>
 #include <devices.h>
@@ -53,21 +53,21 @@ __PciSetBusControl(
         device->Function, request->Flags);
 
     // The device handler must allow command register changes.
-    if (device->Handler != NULL && device->Handler->BlockActivation) {
-        WARNING("__PciSetBusControl: activation blocked for %u:%u:%u.%u",
+    if (device->Handler != NULL && device->Handler->LockPciSettings) {
+        WARNING("__PciSetBusControl: PCI settings are locked for %u:%u:%u.%u",
             device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
         return OS_ENOTSUPPORTED;
     }
 
     // Preserve command bits that this request does not control.
-    settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, 0x04);
+    settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
 
     // Reset these bits before applying the requested state.
     settings &= ~(PCI_COMMAND_BUSMASTER | PCI_COMMAND_FASTBTB
                   | PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO | PCI_COMMAND_INTDISABLE);
 
     // Keep INTx disabled until the MSI reservation is released.
-    if (device->Msi.Active || !(request->Flags & DEVICEMANAGER_IOCTL_ENABLE)) {
+    if (device->Msi.Stage != PciMsiUnused || !(request->Flags & DEVICEMANAGER_IOCTL_ENABLE)) {
         settings |= PCI_COMMAND_INTDISABLE;
     }
 
@@ -101,7 +101,7 @@ __PciSetBusControl(
         settings |= PCI_COMMAND_INTDISABLE | PCI_COMMAND_MMIO;
     }
 
-    PciWrite16(device->Host, device->Bus, device->Slot, device->Function, 0x04, settings);
+    PciWrite16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, settings);
 
     if (device->Msix != NULL) {
         PciMsixUpdateCommand(device->Msix, requested);
@@ -109,7 +109,7 @@ __PciSetBusControl(
 
     // Save the requested INTx state for release to restore. INTx must stay
     // disabled in hardware while MSI is reserved.
-    if (device->Msi.Active) {
+    if (device->Msi.Stage != PciMsiUnused) {
         device->Msi.Command &= ~PCI_COMMAND_INTDISABLE;
         if (!(request->Flags & DEVICEMANAGER_IOCTL_ENABLE)) {
             device->Msi.Command |= PCI_COMMAND_INTDISABLE;
@@ -126,7 +126,7 @@ __PciIoctlDevice(
     _InOut_ size_t*      value,
     _In_    size_t       width)
 {
-    size_t limit = device->Host->IsExtended ? 4096 : 256;
+    size_t limit = device->Host->IsExtended ? PCI_EXPRESS_CONFIG_SPACE_SIZE : PCI_CONFIG_SPACE_SIZE;
 
     TRACE("__PciIoctlDevice(%u:%u:%u.%u, direction=%i, reg=0x%x, width=%u)",
         device->Host->Identification.Segment, device->Bus, device->Slot,
@@ -166,12 +166,12 @@ __PciIoctlDevice(
 
     // Block writes while MSI or MSI-X is reserved. The interrupt code must be
     // able to restore the saved configuration when the reservation is released.
-    if (device->Msi.Active || device->Msix != NULL) {
+    if (device->Msi.Stage != PciMsiUnused || device->Msix != NULL) {
         WARNING("__PciIoctlDevice write blocked by an active interrupt reservation");
         return OS_EBUSY;
     }
 
-    if (device->Handler != NULL && device->Handler->BlockActivation) {
+    if (device->Handler != NULL && device->Handler->LockPciSettings) {
         WARNING("__PciIoctlDevice configuration writes blocked by device policy");
         return OS_ENOTSUPPORTED;
     }
@@ -245,7 +245,7 @@ __PciBusControl(
 {
     PciDevice_t*             device = context;
     struct DeviceResources*  resources = buffer;
-    struct OSIOCtlBusControl activation = { 0 };
+    struct OSIOCtlBusControl stageControl = { 0 };
     enum DeviceStage         stage;
     oserr_t                  status;
 
@@ -260,7 +260,7 @@ __PciBusControl(
         }
         
         memset(resources, 0, sizeof(struct DeviceResources));
-        for (unsigned int i = 0; i < DEVICEMANAGER_MAX_IOSPACES; i++) {
+        for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
             if (device->PublishedIo[i].Id != UUID_INVALID) {
                 resources->Registers[resources->Count++] = device->PublishedIo[i];
             }
@@ -284,13 +284,13 @@ __PciBusControl(
             return OS_EINVALPARAMS;
         }
         
-        activation.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
+        stageControl.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
         if (stage == DeviceStart) {
-            activation.Flags |= DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE;
+            stageControl.Flags |= DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE;
         }
 
         PciCriticalSectionEnter();
-        status = __PciSetBusControl(device, &activation);
+        status = __PciSetBusControl(device, &stageControl);
         PciCriticalSectionLeave();
         return status;
     }
@@ -448,7 +448,7 @@ __PciInterruptControl(
     
     // Release the current interrupt mode before using another. MSI and MSI-X
     // each restore saved configuration that would overwrite the other's state.
-    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX && device->Msi.Active) {
+    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX && device->Msi.Stage != PciMsiUnused) {
         WARNING("__PciInterruptControl: MSI-X operation %u conflicts with active MSI on %u:%u:%u.%u",
             interrupt->Operation, device->Host->Identification.Segment,
             device->Bus, device->Slot, device->Function);

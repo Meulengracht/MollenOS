@@ -19,7 +19,7 @@
 #ifndef __DEVICED_RP1_RUNTIME_H__
 #define __DEVICED_RP1_RUNTIME_H__
 
-#include <bus/rp1/rp1.h>
+#include <bus/rp1/bus.h>
 #include <ddk/types/interrupt-source.h>
 
 /**
@@ -58,6 +58,18 @@ Rp1RuntimeStop(
 __EXTERN oserr_t
 Rp1RuntimePrepareRemoval(
     _InOut_ struct Rp1Bus* bus);
+
+/**
+ * @brief Tell whether a child still holds an interrupt source of the runtime.
+ * Hold child->Bus->Lock.
+ *
+ * @param child The child to look for.
+ * @return Non-zero while a source names the child as its owner. Zero when no
+ *         runtime exists.
+ */
+__EXTERN int
+Rp1RuntimeChildHoldsSource(
+    _In_ const struct Rp1Child* child);
 
 /**
  * @brief Execute a child's interrupt request with its bus lock held.

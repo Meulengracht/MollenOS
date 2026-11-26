@@ -110,4 +110,29 @@ __EXTERN const struct PciHostIdentification*
 PciHostGetIdentification(
     _In_ const PciHost_t* host);
 
+/**
+ * @brief Returns the device ID that the registry gave the root device of a host.
+ * Code outside the PCI bus uses this ID to name the host, for example when a
+ * device behind the host describes its DMA route.
+ *
+ * @param host Host that the caller keeps alive during the call.
+ * @return The ID of the root device, or UUID_INVALID while the host has no
+ *         root device or the root device is not published.
+ */
+__EXTERN uuid_t
+PciHostGetRootDeviceId(
+    _In_ const PciHost_t* host);
+
+/**
+ * @brief Returns the interrupt controller that delivers the message
+ * interrupts (MSI and MSI-X) of the devices behind a host.
+ *
+ * @param host Host that the caller keeps alive during the call.
+ * @return The ID of the controller, or UUID_INVALID when the host has no
+ *         controller for message interrupts.
+ */
+__EXTERN uuid_t
+PciHostGetInterruptControllerId(
+    _In_ const PciHost_t* host);
+
 #endif

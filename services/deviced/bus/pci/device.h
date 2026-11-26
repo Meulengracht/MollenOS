@@ -43,7 +43,7 @@ typedef struct PciDevice {
     PciHost_t*           Host;
     uuid_t               DeviceId;
     unsigned int         HostBusReferences;
-    DeviceIo_t           PublishedIo[6];
+    DeviceIo_t           PublishedIo[PCI_BAR_COUNT];
     struct PciMsiState   Msi;
     struct PciMsixState* Msix;
 

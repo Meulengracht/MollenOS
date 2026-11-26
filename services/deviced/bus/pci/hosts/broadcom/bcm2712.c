@@ -59,6 +59,11 @@ struct __Bcm2712ResetMapping {
 static list_t g_bcm2712ResetMappings = LIST_INIT;
 static mtx_t  g_bcm2712ResetLock = MUTEX_INIT(mtx_plain);
 
+// On success, *result holds a reference. When mapping the registers fails
+// after the kernel registered them, the error is returned and *result is
+// still set, to a mapping with Removing set and one reference. The caller
+// keeps that reference and releases it like a normal one, which finishes the
+// unregistration. On every other error *result is left unchanged.
 static oserr_t
 __Bcm2712AcquireResetMapping(
     _In_  const struct FdtPciDependencies* dependencies,
@@ -285,7 +290,7 @@ __Bcm2712Validate(
 
         // These address mappings support memory reads and writes. PCI I/O
         // ports use a separate address space and are not supported here.
-        if (window->Space != BCM_PCIE_DT_MEMORY32 && window->Space != BCM_PCIE_DT_MEMORY64) {
+        if (window->Space != FdtPciSpaceMemory32 && window->Space != FdtPciSpaceMemory64) {
             WARNING("__Bcm2712Validate inbound window is not memory space");
             return OS_ENOTSUPPORTED;
         }
@@ -406,15 +411,13 @@ __Bcm2712MdioWrite(
 
     // Select PHY port zero, the requested register, and the write command.
     // Port zero and write both encode as zero in the address/control word.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM2712_MDIO_ADDRESS,
         BCM2712_MDIO_PORT0 | BCM2712_MDIO_COMMAND_WRITE | reg,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712MdioWrite DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM2712_MDIO_ADDRESS), status);
         return status;
     }
 
@@ -423,15 +426,13 @@ __Bcm2712MdioWrite(
     (void)DeviceIoRead(&bus->IoSpace, BCM2712_MDIO_ADDRESS, sizeof(uint32_t));
 
     // Bit 31 starts the transfer. The lower value is the complete PHY setting.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM2712_MDIO_WRITE,
         BCM2712_MDIO_BUSY | value,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712MdioWrite DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM2712_MDIO_WRITE), status);
         return status;
     }
 
@@ -504,8 +505,6 @@ __Bcm2712Setup(
         BCM2712_PHY_PM_CLOCK_54MHZ_NS
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_PHY_TIMERS), status);
         return status;
     }
 
@@ -518,50 +517,42 @@ __Bcm2712Setup(
         BCM2712_UBUS_ERROR_DISABLE_MASK
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_UBUS_CONTROL), status);
         return status;
     }
 
     // Return all ones on a failed read: the generic scanner recognizes an
     // all-ones vendor ID as an absent device and continues scanning.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM2712_READ_ERROR,
         BCM2712_READ_ERROR_VALUE,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM2712_READ_ERROR), status);
         return status;
     }
 
     // Give a slow device roughly 250 ms before the system-bus request expires.
     // These ticks come from the controller clock, not the CPU clock.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM2712_UBUS_TIMEOUT,
         BCM2712_UBUS_TIMEOUT_250MS,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM2712_UBUS_TIMEOUT), status);
         return status;
     }
 
     // A device may ask us to retry a configuration read while it is starting.
     // Stop retrying after about 240 ms, before the system-bus request times out.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM2712_RETRY_TIMEOUT,
         BCM2712_RETRY_TIMEOUT_240MS,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM2712_RETRY_TIMEOUT), status);
         return status;
     }
 
@@ -575,8 +566,6 @@ __Bcm2712Setup(
         BCM2712_AXI_PRIORITY_FIXES
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_AXI_CONTROL), status);
         return status;
     }
 
@@ -589,8 +578,6 @@ __Bcm2712Setup(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_MISC_CONTROL1), status);
         return status;
     }
 
@@ -607,8 +594,6 @@ __Bcm2712Setup(
             BCM2712_AXI_OUTSTANDING_FALLBACK
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Setup: segment %u failed to set fallback at register 0x%x (%u)",
-                bus->Identification.Segment, (unsigned int)BCM2712_AXI_CONTROL, status);
             return status;
         }
     }
@@ -648,7 +633,7 @@ __Bcm2712Prepare(
         return status;
     }
     
-    controller->BridgeResetMapped = 1;
+    controller->BridgeResetStopPending = 1;
     controller->BridgeResetId = dependencies.BridgeResetId;
 
     // The resistor-calibration block cannot be used with the bridge held in
@@ -691,8 +676,6 @@ __Bcm2712Prepare(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_PCIE_CONTROL), status);
         return status;
     }
 
@@ -705,8 +688,6 @@ __Bcm2712Prepare(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_HARD_DEBUG), status);
         return status;
     }
 
@@ -722,8 +703,6 @@ __Bcm2712Prepare(
         BCM2712_MISC_BURST_512_BYTES | BCM_PCIE_MISC_MEMORY_ENABLES
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_MISC_CONTROL), status);
         return status;
     }
 
@@ -736,8 +715,6 @@ __Bcm2712Prepare(
         BCM_PCIE_VENDOR_BAR2_LITTLE_ENDIAN
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_VENDOR_CONTROL), status);
         return status;
     }
 
@@ -811,29 +788,25 @@ __Bcm2712Inbound(
 
         // A zero size code disables this address mapping. Clear unused slots
         // too, so no extra address ranges remain accessible from firmware setup.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             bar,
             BCM_PCIE_INBOUND_DISABLED,
             sizeof(uint32_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(bar), status);
             return status;
         }
 
         // Also disable access to the CPU physical destination. Old upper
         // address bits cannot grant access while both enable settings are off.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             remap,
             BCM_PCIE_DISABLED,
             sizeof(uint32_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(remap), status);
             return status;
         }
     }
@@ -841,15 +814,13 @@ __Bcm2712Inbound(
     // Disable the older, separate message-signaled interrupt (MSI) destination.
     // Pi 5 sends interrupts by writing to its MIP controller through one of the
     // ordinary device-to-system address mappings installed below.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_MSI_BAR,
         BCM_PCIE_MSI_DISABLED,
         sizeof(uint32_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_MSI_BAR), status);
         return status;
     }
 
@@ -873,58 +844,50 @@ __Bcm2712Inbound(
 
         // Install the upper PCI address half while this slot is still disabled.
         // Dropping this half would redirect high addresses into the low 4 GiB.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             bar + BCM_PCIE_REGISTER_HIGH_OFFSET,
             window->BusBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
             sizeof(uint32_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(bar + BCM_PCIE_REGISTER_HIGH_OFFSET), status);
             return status;
         }
 
         // The CPU physical address has its own upper half. It may differ
         // from the PCI address the device uses for the same mapping.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             remap + BCM_PCIE_REGISTER_HIGH_OFFSET,
             window->PhysicalBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
             sizeof(uint32_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(remap + BCM_PCIE_REGISTER_HIGH_OFFSET), status);
             return status;
         }
 
         // Set the lower physical address and allow access to that destination.
         // Validation proved its low 12 address bits are zero, leaving bit 0 free.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             remap,
             (uint32_t)window->PhysicalBase | BCM2712_INBOUND_REMAP_ENABLE,
             sizeof(uint32_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(remap), status);
             return status;
         }
 
         // Enable the mapping last, after both halves of the destination address
         // are set. The starting address is a multiple of the range size, leaving
         // the lower bits free for the size code.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             bar,
             (uint32_t)window->BusBase | sizeCode,
             sizeof(uint32_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Inbound DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(bar), status);
             return status;
         }
     }
@@ -963,8 +926,6 @@ __Bcm2712Start(
             firmware->Link.MaxSpeed
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-                (unsigned)(BCM_PCIE_LINK_CAPABILITY), status);
             return status;
         }
 
@@ -974,15 +935,13 @@ __Bcm2712Start(
                 BCM_PCIE_LINK_CONTROL2, sizeof(uint16_t));
 
         // Request that same speed for the upcoming connection attempt.
-        status = DeviceIoWrite(
-            &bus->IoSpace,
+        status = BcmPciWrite(
+            bus,
             BCM_PCIE_LINK_CONTROL2,
             (linkControl & ~BCM_PCIE_LINK_CONTROL2_SPEED_MASK) | firmware->Link.MaxSpeed,
             sizeof(uint16_t)
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Start DeviceIoWrite register 0x%x failed: %u",
-                (unsigned)(BCM_PCIE_LINK_CONTROL2), status);
             return status;
         }
     }
@@ -997,8 +956,6 @@ __Bcm2712Start(
             firmware->Link.Lanes << BCM_PCIE_LINK_CAP_WIDTH_SHIFT
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-                (unsigned)(BCM_PCIE_LINK_CAPABILITY), status);
             return status;
         }
 
@@ -1012,8 +969,6 @@ __Bcm2712Start(
             BCM2712_PHY_P2_POWERDOWN_ENABLE
         );
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-                (unsigned)(BCM2712_PHY_CONTROL), status);
             return status;
         }
     }
@@ -1034,8 +989,6 @@ __Bcm2712Start(
         BCM_PCIE_CLASS_CODE_BRIDGE
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_CLASS_CODE), status);
         return status;
     }
 
@@ -1048,8 +1001,6 @@ __Bcm2712Start(
         BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_LINK_CAPABILITY), status);
         return status;
     }
 
@@ -1062,8 +1013,6 @@ __Bcm2712Start(
         BCM2712_ROOT_CAP_L1SS_DISABLED
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_ROOT_CAPABILITY), status);
         return status;
     }
 
@@ -1074,15 +1023,13 @@ __Bcm2712Start(
 
     // Disable any L0s/L1 selection firmware left active. Removing advertised
     // support alone does not clear an already-selected power-saving mode.
-    status = DeviceIoWrite(
-        &bus->IoSpace,
+    status = BcmPciWrite(
+        bus,
         BCM_PCIE_LINK_CONTROL,
         linkControl & ~BCM_PCIE_LINK_CONTROL_ASPM_MASK,
         sizeof(uint16_t)
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start DeviceIoWrite register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_LINK_CONTROL), status);
         return status;
     }
 
@@ -1095,8 +1042,6 @@ __Bcm2712Start(
         BCM2712_DEBUG_CLOCK_ALWAYS_ON
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_HARD_DEBUG), status);
         return status;
     }
 
@@ -1109,8 +1054,6 @@ __Bcm2712Start(
         buses
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM_PCIE_BUS_NUMBERS), status);
         return status;
     }
 
@@ -1122,8 +1065,6 @@ __Bcm2712Start(
         BCM2712_PERST_RELEASE
     );
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Start BcmPciUpdate register 0x%x failed: %u",
-            (unsigned)(BCM2712_PCIE_CONTROL), status);
         return status;
     }
 
@@ -1156,7 +1097,7 @@ __Bcm2712Stop(
         return OS_EOK;
     }
 
-    if (controller->BridgeResetMapped) {
+    if (controller->BridgeResetStopPending) {
         // Hold the device in reset before releasing the host reset signal.
         // Attempt both writes. On failure, keep the mapping for another attempt.
         status = BcmPciUpdate(
@@ -1174,7 +1115,7 @@ __Bcm2712Stop(
         if (resetStatus != OS_EOK) {
             return resetStatus;
         }
-        controller->BridgeResetMapped = 0;
+        controller->BridgeResetStopPending = 0;
     }
 
     status = __Bcm2712ReleaseResetMapping(controller->BridgeReset);

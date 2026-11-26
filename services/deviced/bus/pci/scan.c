@@ -19,7 +19,7 @@
  * Scan of the buses below a PCI host. Each bus, slot and function is probed
  * through configuration space. A function that answers gets a PciDevice_t, and
  * a bridge leads on to its secondary bus. Finding the hosts themselves is in
- * host-discovery.c.
+ * discovery.c and the discovery-*.c files.
  */
 
 //#define __TRACE
@@ -37,6 +37,11 @@
 #include <stdlib.h>
 
 #define DEVICE_IS_PCI_BRIDGE(device) ((device)->Header->Class == PCI_CLASS_BRIDGE && (device)->Header->Subclass == PCI_BRIDGE_SUBCLASS_PCI)
+
+// VMware virtual machines show many PCI Express root ports with this device
+// ID. The scan does not trace them, to keep the log readable. Only the device
+// ID is compared, not the vendor ID.
+#define VMWARE_ROOT_PORT_DEVICE_ID 0x7a0
 
 static oserr_t
 __GetPciDeviceNativeHeader(
@@ -137,7 +142,7 @@ __PciCheckFunction(
     list_construct(&device->Children);
 
     // Suppress repeated VMware device traces for device ID 0x7a0.
-    if (device->Header->DeviceId != 0x7a0) {
+    if (device->Header->DeviceId != VMWARE_ROOT_PORT_DEVICE_ID) {
         TRACE("__PciCheckFunction: [%x:%x:%x] %s", bus, slot, function,
               PciToString(device->Header->Class, device->Header->Subclass, device->Header->Interface));
     }
@@ -145,15 +150,15 @@ __PciCheckFunction(
     // Disable INTx interrupts for devices outside the bridge and video classes.
     if ((device->Header->Class != PCI_CLASS_BRIDGE)
         && (device->Header->Class != PCI_CLASS_VIDEO)) {
-        pciSettings = PciRead16(device->Host, bus, slot, function, 0x04);
-        PciWrite16(device->Host, bus, slot, function, 0x04, pciSettings | PCI_COMMAND_INTDISABLE);
+        pciSettings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);
+        PciWrite16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET, pciSettings | PCI_COMMAND_INTDISABLE);
     }
     
     device->Handler = PciFunctionHandlerFind(device);
     if (device->Handler != NULL && !device->IsBridge) {
-        settings = PciRead16(device->Host, bus, slot, function, 0x04);
+        settings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);
         settings &= ~PCI_COMMAND_BUSMASTER;
-        PciWrite16(device->Host, bus, slot, function, 0x04, settings | PCI_COMMAND_INTDISABLE);
+        PciWrite16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET, settings | PCI_COMMAND_INTDISABLE);
     }
 
     // Keep one probe result for every user of this function. Functions whose
@@ -218,7 +223,7 @@ PciCheckDevice(
     );
 
     // A vendor ID of 0xFFFF indicates that the function is absent.
-    if (vendorId == 0xFFFF) {
+    if (vendorId == PCI_VENDOR_ID_NONE) {
         TRACE("PciCheckDevice: skipping absent function %u:%i:%i.%i",
             parent->Host->Identification.Segment, bus, slot, function);
         return;
@@ -236,9 +241,9 @@ PciCheckDevice(
         (unsigned int)slot,
         (unsigned int)function
     );
-    if (headerType & 0x80) {
-        for (function = 1; function < 8; function++) {
-            if (PciReadVendorId(parent->Host, bus, slot, function) == 0xFFFF) {
+    if (headerType & PCI_HEADER_TYPE_MULTIFUNCTION) {
+        for (function = 1; function < PCI_FUNCTIONS_PER_DEVICE; function++) {
+            if (PciReadVendorId(parent->Host, bus, slot, function) == PCI_VENDOR_ID_NONE) {
                 TRACE("PciCheckDevice: skipping absent function %u:%i:%i.%i",
                     parent->Host->Identification.Segment, bus, slot, function);
                 continue;
@@ -282,7 +287,7 @@ PciCheckBus(
     parent->Host->ScannedBuses[bus / 8] |= 1U << (bus % 8);
 
     // A PCI bus has 32 possible device slots.
-    for (device = 0; device < 32; device++) {
+    for (device = 0; device < PCI_DEVICES_PER_BUS; device++) {
         PciCheckDevice(parent, bus, device);
     }
 }
@@ -324,13 +329,13 @@ PciScanLegacyRoots(
 
     TRACE("PciScanLegacyRoots: host=%u", host->Identification.HostId);
 
-    if (!(PciReadHeaderType(host, 0, 0, 0) & 0x80)) {
+    if (!(PciReadHeaderType(host, 0, 0, 0) & PCI_HEADER_TYPE_MULTIFUNCTION)) {
         PciCheckBus(host->RootDevice, 0);
         return;
     }
     
-    for (function = 0; function < 8; function++) {
-        if (PciReadVendorId(host, 0, 0, function) == 0xFFFF) {
+    for (function = 0; function < PCI_FUNCTIONS_PER_DEVICE; function++) {
+        if (PciReadVendorId(host, 0, 0, function) == PCI_VENDOR_ID_NONE) {
             TRACE("PciScanLegacyRoots: skipping absent function %u:0:0.%i",
                 host->Identification.Segment, function);
             continue;

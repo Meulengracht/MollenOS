@@ -18,7 +18,7 @@
  */
 
 //#define __TRACE
-#include <firmware/boards/board-dma.h>
+#include <firmware/bindings/board-dma.h>
 #include <firmware/bindings/dma.h>
 #include <firmware/bindings/pci.h>
 #include <firmware/tree/resources.h>

@@ -25,6 +25,8 @@
 
 // Forward declarations
 struct FdtNode;
+struct FdtResources;
+struct FdtTree;
 
 /**
  * @brief PCI host controller types supported by the firmware reader.
@@ -345,5 +347,105 @@ __EXTERN int
 FdtPciHostType(
     _In_  const struct FdtNode* node,
     _Out_ enum FdtPciHostType*  type);
+
+/**
+ * @brief Read the standard link properties of a PCI Express host node:
+ * "max-link-speed", "num-lanes" and "aspm-no-l0s". A property the node does
+ * not have leaves its field as it was.
+ *
+ * @param node Host node to read.
+ * @param link Receives MaxSpeed, Lanes and NoL0s. The other fields are not
+ *             touched. Some fields may already be updated when an error is
+ *             returned.
+ * @return OS_EOK, or OS_EINVALPARAMS for a malformed property, a speed
+ *         outside 1 to 6, or a lane count that is zero, above 16 or not a
+ *         power of two.
+ */
+__EXTERN oserr_t
+FdtPciReadLink(
+    _In_    const struct FdtNode* node,
+    _InOut_ struct FdtPciLink*    link);
+
+/**
+ * @brief Find the controller that handles the host's message-signaled interrupts.
+ *
+ * The controller is either a PCI host that delivers the MSIs itself, through
+ * its interrupt named "msi", or a controller that a board file knows
+ * (FdtPciBoardHooks). For the second kind, IsMip is set and the board file
+ * fills in the doorbell range and the interrupt lines.
+ *
+ * @param host Host whose "msi-parent" property names the controller.
+ * @param msi Receives the controller's registers and interrupt details on success.
+ * @return OS_EOK on success, OS_ENOENT when the host has no "msi-parent", or
+ *         an error if the controller is missing, malformed or unsupported.
+ *         The output is unchanged on error.
+ */
+__EXTERN oserr_t
+FdtResolvePciMsi(
+    _In_  const struct FdtPciHost* host,
+    _Out_ struct FdtPciMsi*        msi);
+
+/**
+ * @brief What the board files in firmware/boards/ add to the PCI decoder.
+ *
+ * The decoder in this folder knows the generic ECAM host and the standard
+ * properties. Everything that one vendor defines is reached through these
+ * four functions, so the decoder itself names no vendor. All four must be set.
+ */
+struct FdtPciBoardHooks {
+    /**
+     * @brief Check whether a node describes a PCI host that a board file handles.
+     *
+     * @param node Node whose "compatible" names should be checked.
+     * @param type Receives the host type on a match.
+     * @return 1 on a match, otherwise 0.
+     */
+    int (*HostType)(
+        _In_  const struct FdtNode* node,
+        _Out_ enum FdtPciHostType*  type);
+
+    /**
+     * @brief Read the settings of a host that HostType matched, such as link
+     * settings and vendor properties.
+     *
+     * @param node Host node to read.
+     * @param host Host description to update. Its Link fields are zero on
+     *             entry. Some fields may already be updated when an error is
+     *             returned.
+     * @return OS_EOK, or an error that makes the decoder skip the host.
+     */
+    oserr_t (*HostSettings)(
+        _In_    const struct FdtNode* node,
+        _InOut_ struct FdtPciHost*    host);
+
+    /**
+     * @brief Check whether a node is an MSI controller that a board file handles.
+     *
+     * @param node Node that a host's "msi-parent" property names.
+     * @return 1 on a match, otherwise 0.
+     */
+    int (*IsMsiController)(
+        _In_ const struct FdtNode* node);
+
+    /**
+     * @brief Read the doorbell range and the interrupt lines of an MSI
+     * controller that IsMsiController matched.
+     *
+     * @param tree Tree that holds the controller.
+     * @param controller Decoded controller node. Its first register range is valid.
+     * @param msi Description to complete. Controller, IsMip, RegisterBase and
+     *            RegisterLength are set on entry. Some fields may already be
+     *            updated when an error is returned.
+     * @return OS_EOK, or an error for a malformed or unsupported description.
+     */
+    oserr_t (*MsiController)(
+        _In_    const struct FdtTree*      tree,
+        _In_    const struct FdtResources* controller,
+        _InOut_ struct FdtPciMsi*          msi);
+};
+
+// The hooks of the boards this service supports. Defined in
+// firmware/boards/bcm.c, because Broadcom's are the only ones so far.
+extern const struct FdtPciBoardHooks g_fdtPciBoardHooks;
 
 #endif //!__FIRMWARE_PCI_H__

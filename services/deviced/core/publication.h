@@ -26,11 +26,20 @@
 struct __DmPublicationEntry;
 
 enum DmPublicationState {
-    // Descriptions may be added, but no drivers may bind yet.
-    DmPublicationCollecting,
-    // All descriptions are registered; each entry tracks its pending binding.
+    // Descriptions may be added, but no drivers may bind yet. A zeroed group
+    // starts here. DmPublicationFinish leaves it. A completed removal returns
+    // here.
+    DmPublicationCollecting = 0,
+    // All descriptions are registered. DMA routes are not all registered yet.
+    // DmPublicationPrepareDma moves to DmPublicationDmaReady once every entry
+    // has its route.
     DmPublicationReady,
-    // Entries are being removed; no additions or binding until the group is empty.
+    // All descriptions and their DMA routes are registered, so drivers may
+    // bind. DmPublicationEnableBinding enables them.
+    DmPublicationDmaReady,
+    // Entries are being removed; no additions or binding until the group is
+    // empty. DmPublicationRemove enters it, and returns to
+    // DmPublicationCollecting once the group is empty.
     DmPublicationRemoving
 };
 
@@ -48,8 +57,21 @@ struct DmPublicationGroup {
     struct __DmPublicationEntry* First;
     struct __DmPublicationEntry* Last;
     enum DmPublicationState      State;
-    bool                         DmaPrepared;
 };
+
+/**
+ * @brief Tell whether the group has every description registered and is not
+ * being removed, whether or not its DMA routes are registered yet.
+ *
+ * @param group The publication group.
+ * @return Non-zero in DmPublicationReady and DmPublicationDmaReady.
+ */
+static inline int
+DmPublicationIsFinished(
+    _In_ const struct DmPublicationGroup* group)
+{
+    return group->State == DmPublicationReady || group->State == DmPublicationDmaReady;
+}
 
 /**
  * @brief Registers a description without starting its driver and saves its ID.
@@ -77,6 +99,36 @@ DmPublicationAdd(
  * @return OS_EOK, OS_EBUSY when the group no longer collects, or OS_ENOENT
  *         when the group has no entry with that ID.
  */
+/**
+ * @brief Add a device to a group from a description that the caller keeps.
+ *
+ * The group gets its own copy of the description and of the name, so the
+ * caller's description may be a local variable or part of a longer-lived
+ * record. The registry frees both copies when the device is destroyed. When
+ * the call fails nothing is kept, and the caller has nothing to free.
+ *
+ * @param group Publication group that is still collecting descriptions.
+ * @param registration Kind, description and bus operations as for
+ *                     DmPublicationAdd. The description's Length must be the
+ *                     size of the whole structure it starts, because that
+ *                     many bytes are copied. Its identification strings are
+ *                     not copied.
+ * @param name Name of the device. It becomes the description string of the copy.
+ * @param allowBinding Nonzero if a driver may be bound once the group enables
+ *                     binding.
+ * @param deviceId Receives the ID. Must hold UUID_INVALID on entry, and its
+ *                 storage must stay in place until the group is removed.
+ * @return OS_EOK, OS_EINVALPARAMS for a Length shorter than Device_t, OS_EOOM
+ *         if a copy cannot be allocated, or the error of DmPublicationAdd.
+ */
+__EXTERN oserr_t
+DmPublicationAddCopy(
+    _InOut_ struct DmPublicationGroup*    group,
+    _In_    const DmDeviceRegistration_t* registration,
+    _In_    const char*                   name,
+    _In_    int                           allowBinding,
+    _InOut_ uuid_t*                       deviceId);
+
 __EXTERN oserr_t
 DmPublicationAllowBinding(
     _InOut_ struct DmPublicationGroup* group,

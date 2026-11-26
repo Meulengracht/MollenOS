@@ -22,18 +22,15 @@
 //#define __TRACE
 
 #include <ddk/convert.h>
-#include <core/dma.h>
 #include <ddk/utils.h>
 #include <gracht/client.h>
 #include <devices.h>
-#include <drivers.h>
 
 #include <sys_device_service_server.h>
 
-extern void DmHandleGetDevicesByProtocol(struct gracht_message*, uint8_t);
-extern oserr_t DmHandleIoctl(uint64_t, uuid_t, enum OSIOCtlRequest, void*, size_t);
-extern oserr_t DmHandleIoctl2(uint64_t, uuid_t, int, unsigned int, size_t, unsigned int, size_t*);
-extern void DmHandleRegisterProtocol(uuid_t, const char*, uint8_t);
+#include "device-private.h"
+#include "dma-private.h"
+#include "drivers-private.h"
 
 void
 sys_device_notify_invocation(

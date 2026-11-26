@@ -21,28 +21,74 @@
 //#define __TRACE
 
 #include <bus/pci/msix.h>
+#include <bus/pci/registers.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define MSIX_ENABLE        0x8000U
-#define MSIX_FUNCTION_MASK 0x4000U
-#define MSIX_VECTOR_MASK   1U
-#define MSIX_COMMAND_BITS  0x0402U
-#define MSIX_ENTRY_SIZE    16U
+// Command register bits a reservation sets while it uses MSI-X: memory
+// decoding, so the table can be reached, and the INTx disable bit, so the
+// device sends messages only.
+#define MSIX_COMMAND_BITS  (PCI_COMMAND_MMIO | PCI_COMMAND_INTDISABLE)
+
+// What one table entry holds of the message its driver gave.
+enum PciMsixEntryState {
+    // No message was given for this entry.
+    PciMsixEntryEmpty = 0,
+    // Message is recorded, but the table may hold only part of it.
+    PciMsixEntrySupplied,
+    // The table holds the whole message.
+    PciMsixEntryProgrammed
+};
 
 struct __PciMsixEntry {
-    uint32_t Original[4];
-    uint32_t Message[3];
-    int      Supplied;
-    int      Programmed;
+    uint32_t               Original[MSIX_ENTRY_FIELD_COUNT];
+    uint32_t               Message[MSIX_ENTRY_MESSAGE_FIELDS];
+    enum PciMsixEntryState State;
+};
+
+/**
+ * @brief How far the setup of one MSI-X reservation has come.
+ *
+ * The values are listed in the order setup moves through them, and the code
+ * compares them with < and >. Stopping delivery moves PciMsixMayDeliver and
+ * PciMsixEnabled back to PciMsixPrepared. Nothing else moves the value back,
+ * because Release reads it to see what it has to put back.
+ */
+enum PciMsixSetup {
+    // The reservation exists and the hardware is unchanged.
+    PciMsixCreated = 0,
+    // The command register or the MSI-X control register may have changed.
+    PciMsixCommandChanged,
+    // The whole table is saved in Entries. Table writes may follow.
+    PciMsixTableSaved,
+    // Delivery is stopped and every entry is masked.
+    PciMsixPrepared,
+    // The function was unmasked, but the write is not read back yet.
+    // Interrupts may arrive.
+    PciMsixMayDeliver,
+    // The function is unmasked and the write was read back.
+    PciMsixEnabled
+};
+
+/**
+ * @brief How far the release of one MSI-X reservation has come.
+ */
+enum PciMsixCleanup {
+    // Release was not asked for.
+    PciMsixInUse = 0,
+    // Release has started. Only Disable and Release are accepted.
+    PciMsixReleasing,
+    // The table holds its saved contents again and is not used any more.
+    // Unmapping it or restoring the configuration may still need a retry.
+    PciMsixTableRestored
 };
 
 /**
  * @brief One PCI function's MSI-X reservation and cleanup progress.
  *
- * The full table is saved once before any table write. TableRestored means table
- * access is finished, even if unmapping or configuration restoration needs retry.
+ * The full table is saved once before any table write. Setup and Cleanup are
+ * separate because a release still needs to know how far setup came.
  */
 struct PciMsixState {
     struct PciMsixLayout   Layout;
@@ -51,13 +97,8 @@ struct PciMsixState {
     uuid_t                 Allocation;
     uint32_t               Count;
     uint16_t               Command;
-    int                    ConfigurationTouched;
-    int                    Snapshot;
-    int                    Prepared;
-    int                    MayDeliver;
-    int                    Enabled;
-    int                    Releasing;
-    int                    TableRestored;
+    enum PciMsixSetup      Setup;
+    enum PciMsixCleanup    Cleanup;
 };
 
 static oserr_t
@@ -75,13 +116,13 @@ __VerifyRegionBar(
 
     // The table and pending array must live in memory space, either 32-bit
     // (space 2) or 64-bit (space 3).
-    if (bar->Space != 2 && bar->Space != 3) {
+    if (bar->Space != PciAddressMemory32 && bar->Space != PciAddressMemory64) {
         ERROR("__VerifyRegionBar BAR%u is not a memory BAR (space %u)", barIndex, bar->Space);
         return OS_EINVALPARAMS;
     }
 
     // The upper half of a 64-bit BAR pair is not addressable on its own.
-    if (barIndex != 0 && access->Bars[barIndex - 1].Space == 3) {
+    if (barIndex != 0 && access->Bars[barIndex - 1].Space == PciAddressMemory64) {
         ERROR("__VerifyRegionBar BAR%u is the upper half of a 64-bit pair", barIndex);
         return OS_EINVALPARAMS;
     }
@@ -98,31 +139,32 @@ __ReadRawBarAddress(
     uint64_t address;
     uint32_t low;
 
-    low = access->Config.Read(access->Config.Context, 0x10 + barIndex * 4, 4);
+    low = access->Config.Read(access->Config.Context, PCI_BAR_OFFSET(barIndex), 4);
 
     // The current register encoding must match the recorded BAR type before its
     // address can be checked against the saved BAR information.
-    if (low & 1U) {
+    if (low & PCI_BAR_IO_SPACE) {
         ERROR("__ReadRawBarAddress BAR%u now decodes as io space (0x%x)", barIndex, low);
         return OS_EINVALPARAMS;
     }
 
-    if ((low & 6U) != (space == 3 ? 4U : 0U)) {
+    if ((low & PCI_BAR_MEMORY_TYPE_MASK) !=
+        (space == PciAddressMemory64 ? PCI_BAR_MEMORY_TYPE_64 : PCI_BAR_MEMORY_TYPE_32)) {
         ERROR("__ReadRawBarAddress BAR%u type 0x%x does not match space %u", barIndex, low, space);
         return OS_EINVALPARAMS;
     }
 
-    address = low & ~15U;
-    if (space == 3) {
+    address = low & PCI_BAR_MEMORY_ADDRESS_MASK;
+    if (space == PciAddressMemory64) {
         // A 64-bit BAR consumes the following register for its upper half, so
         // the last BAR can never start a pair.
-        if (barIndex == 5) {
+        if (barIndex == PCI_BAR_COUNT - 1U) {
             ERROR("__ReadRawBarAddress BAR5 cannot hold a 64-bit address");
             return OS_EINVALPARAMS;
         }
 
         address |= (uint64_t)access->Config.Read(
-            access->Config.Context, 0x14 + barIndex * 4, 4
+            access->Config.Context, PCI_BAR_OFFSET(barIndex + 1U), 4
         ) << 32U;
     }
 
@@ -138,14 +180,14 @@ __MsixRegion(
     _Out_ struct PciMsixRegion*              region)
 {
     const struct PciBar* bar;
-    uint32_t             barIndex = encoded & 7U;
-    uint32_t             offset = encoded & ~7U;
+    uint32_t             barIndex = encoded & MSIX_BIR_MASK;
+    uint32_t             offset = encoded & ~MSIX_BIR_MASK;
     uint64_t             address;
     oserr_t              status;
 
     TRACE("__MsixRegion(encoded=0x%x, length=%u)", encoded, (unsigned)length);
 
-    if (barIndex >= 6) {
+    if (barIndex >= PCI_BAR_COUNT) {
         ERROR("__MsixRegion encoding 0x%x refers to a non-existing BAR%u", encoded, barIndex);
         return OS_EINVALPARAMS;
     }
@@ -201,7 +243,7 @@ __MsixRegion(
 
     // MSI-X structures are naturally aligned. Reject an unaligned start because
     // the BAR encoding may be invalid.
-    if (address & 7U) {
+    if (address & MSIX_REGION_ALIGNMENT_MASK) {
         ERROR("__MsixRegion region at 0x%llx is not qword aligned",
               (unsigned long long)address);
         return OS_ENOTSUPPORTED;
@@ -242,10 +284,14 @@ PciMsixProbe(
 
     result.Capability = capabilities.MsixOffset;
     result.Count = capabilities.MsixCapacity;
-    result.Control = access->Config.Read(access->Config.Context, result.Capability + 2, 2);
+    result.Control = access->Config.Read(
+        access->Config.Context,
+        result.Capability + PCI_CAPABILITY_CONTROL_OFFSET,
+        2
+    );
 
-    table = access->Config.Read(access->Config.Context, result.Capability + 4, 4);
-    pending = access->Config.Read(access->Config.Context, result.Capability + 8, 4);
+    table = access->Config.Read(access->Config.Context, result.Capability + MSIX_TABLE_OFFSET, 4);
+    pending = access->Config.Read(access->Config.Context, result.Capability + MSIX_PENDING_OFFSET, 4);
     TRACE("PciMsixProbe capability=0x%x, count=%u, table=0x%x, pending=0x%x",
           result.Capability, result.Count, table, pending);
 
@@ -255,7 +301,12 @@ PciMsixProbe(
         return status;
     }
 
-    status = __MsixRegion(access, pending, ((result.Count + 63U) / 64U) * 8U, &result.Pending);
+    status = __MsixRegion(
+        access,
+        pending,
+        ((result.Count + MSIX_PENDING_BITS_PER_WORD - 1U) / MSIX_PENDING_BITS_PER_WORD) * MSIX_PENDING_WORD_SIZE,
+        &result.Pending
+    );
     if (status != OS_EOK) {
         ERROR("PciMsixProbe pending array encoding 0x%x is unusable: %u", pending, status);
         return status;
@@ -302,7 +353,7 @@ __MsixTableWrite(
     _In_ uint32_t                           field,
     _In_ uint32_t                           value)
 {
-    size_t   offset = index * MSIX_ENTRY_SIZE + field * 4U;
+    size_t   offset = index * MSIX_ENTRY_SIZE + field * MSIX_ENTRY_FIELD_SIZE;
     uint32_t readback;
 
     access->Write(state->Mapping, offset, value);
@@ -327,15 +378,16 @@ __MsixStop(
     TRACE("__MsixStop(capability=0x%x)", state->Layout.Capability);
 
     // Function Mask must stop delivery for every entry before the table changes.
-    status = __MsixConfigWrite(access, state->Layout.Capability + 2,
+    status = __MsixConfigWrite(access, state->Layout.Capability + PCI_CAPABILITY_CONTROL_OFFSET,
         state->Layout.Control | MSIX_ENABLE | MSIX_FUNCTION_MASK);
     if (status != OS_EOK) {
         ERROR("__MsixStop failed to mask the function: %u", status);
         return status;
     }
 
-    state->MayDeliver = 0;
-    state->Enabled = 0;
+    if (state->Setup > PciMsixPrepared) {
+        state->Setup = PciMsixPrepared;
+    }
     return OS_EOK;
 }
 
@@ -347,13 +399,12 @@ __SnapshotTable(
     // Save the full table before writing, so Release can restore its original
     // contents.
     for (uint32_t i = 0; i < state->Layout.Count; i++) {
-        for (uint32_t field = 0; field < 4; field++) {
+        for (uint32_t field = 0; field < MSIX_ENTRY_FIELD_COUNT; field++) {
             state->Entries[i].Original[field] = access->Read(
-                state->Mapping, i * MSIX_ENTRY_SIZE + field * 4U
+                state->Mapping, i * MSIX_ENTRY_SIZE + field * MSIX_ENTRY_FIELD_SIZE
             );
         }
     }
-    state->Snapshot = 1;
 }
 
 static oserr_t
@@ -364,8 +415,8 @@ __MaskAllEntries(
     oserr_t status;
 
     for (uint32_t i = 0; i < state->Layout.Count; i++) {
-        status = __MsixTableWrite(access, state, i, 3,
-            state->Entries[i].Original[3] | MSIX_VECTOR_MASK);
+        status = __MsixTableWrite(access, state, i, MSIX_ENTRY_VECTOR_CONTROL_FIELD,
+            state->Entries[i].Original[MSIX_ENTRY_VECTOR_CONTROL_FIELD] | MSIX_VECTOR_MASK);
         if (status != OS_EOK) {
             ERROR("__MaskAllEntries failed to mask entry %u: %u", i, status);
             return status;
@@ -382,7 +433,7 @@ __MsixPrepare(
     uint32_t command;
     oserr_t  status;
 
-    if (state->Prepared) {
+    if (state->Setup >= PciMsixPrepared) {
         return OS_EOK;
     }
 
@@ -396,10 +447,12 @@ __MsixPrepare(
         }
     }
 
-    command = access->Config.Read(access->Config.Context, 4, 2) | MSIX_COMMAND_BITS;
-    state->ConfigurationTouched = 1;
+    command = access->Config.Read(access->Config.Context, PCI_COMMAND_OFFSET, 2) | MSIX_COMMAND_BITS;
+    if (state->Setup == PciMsixCreated) {
+        state->Setup = PciMsixCommandChanged;
+    }
 
-    status = __MsixConfigWrite(access, 4, command);
+    status = __MsixConfigWrite(access, PCI_COMMAND_OFFSET, command);
     if (status != OS_EOK) {
         ERROR("__MsixPrepare failed to enable memory space and disable INTx: %u", status);
         return status;
@@ -413,8 +466,9 @@ __MsixPrepare(
         return status;
     }
 
-    if (!state->Snapshot) {
+    if (state->Setup < PciMsixTableSaved) {
         __SnapshotTable(access, state);
+        state->Setup = PciMsixTableSaved;
     }
 
     status = __MaskAllEntries(access, state);
@@ -422,7 +476,7 @@ __MsixPrepare(
         return status;
     }
 
-    state->Prepared = 1;
+    state->Setup = PciMsixPrepared;
     return OS_EOK;
 }
 
@@ -477,7 +531,7 @@ __MsixReserve(
     state->Layout = layout;
     state->Count = request->Count;
     state->Allocation = request->Allocation;
-    state->Command = access->Config.Read(access->Config.Context, 4, 2);
+    state->Command = access->Config.Read(access->Config.Context, PCI_COMMAND_OFFSET, 2);
 
     // Hand ownership of the state to the caller before preparing hardware, so a
     // failed preparation can still be retried or released.
@@ -502,9 +556,8 @@ __MsixProgram(
 
     // Reservation must have masked the table before a message can be programmed.
     // Reject writes until delivery is confirmed stopped.
-    if (!state->Prepared || state->MayDeliver) {
-        WARNING("__MsixProgram rejected, prepared=%i, delivering=%i",
-                state->Prepared, state->MayDeliver);
+    if (state->Setup != PciMsixPrepared) {
+        WARNING("__MsixProgram rejected at setup stage %u", state->Setup);
         return OS_EBUSY;
     }
 
@@ -518,30 +571,30 @@ __MsixProgram(
 
     // Keep the payload fixed across retries so the device and its owner
     // cannot end up with different message data.
-    if (entry->Supplied && memcmp(entry->Message, message, sizeof(message)) != 0) {
+    if (entry->State != PciMsixEntryEmpty && memcmp(entry->Message, message, sizeof(message)) != 0) {
         ERROR("__MsixProgram entry %u changed between attempts", request->Index);
         return OS_EINVALPARAMS;
     }
 
-    memcpy(entry->Message, message, sizeof(message));
-    entry->Supplied = 1;
-    if (entry->Programmed) {
+    if (entry->State == PciMsixEntryProgrammed) {
         return OS_EOK;
     }
+    memcpy(entry->Message, message, sizeof(message));
+    entry->State = PciMsixEntrySupplied;
 
     TRACE("__MsixProgram(index=%u, address=0x%x:0x%x, data=0x%x)",
           request->Index, request->AddressHigh, request->AddressLow, request->Data);
 
     // Mask the entry before its payload changes, so a stale address can never
     // be used by an interrupt raised midway through the update.
-    status = __MsixTableWrite(access, state, request->Index, 3,
-        entry->Original[3] | MSIX_VECTOR_MASK);
+    status = __MsixTableWrite(access, state, request->Index, MSIX_ENTRY_VECTOR_CONTROL_FIELD,
+        entry->Original[MSIX_ENTRY_VECTOR_CONTROL_FIELD] | MSIX_VECTOR_MASK);
     if (status != OS_EOK) {
         ERROR("__MsixProgram failed to mask entry %u: %u", request->Index, status);
         return status;
     }
 
-    for (field = 0; field < 3; field++) {
+    for (field = 0; field < MSIX_ENTRY_MESSAGE_FIELDS; field++) {
         status = __MsixTableWrite(access, state, request->Index, field, message[field]);
         if (status != OS_EOK) {
             ERROR("__MsixProgram failed to write entry %u field %u: %u",
@@ -550,7 +603,7 @@ __MsixProgram(
         }
     }
 
-    entry->Programmed = 1;
+    entry->State = PciMsixEntryProgrammed;
     return OS_EOK;
 }
 
@@ -559,7 +612,7 @@ __AllEntriesProgrammed(
     _In_ const struct PciMsixState* state)
 {
     for (uint32_t i = 0; i < state->Count; i++) {
-        if (!state->Entries[i].Programmed) {
+        if (state->Entries[i].State != PciMsixEntryProgrammed) {
             WARNING("__AllEntriesProgrammed entry %u has no message yet", i);
             return OS_EBUSY;
         }
@@ -574,7 +627,7 @@ __MsixEnable(
 {
     oserr_t status;
 
-    if (!state->Prepared) {
+    if (state->Setup < PciMsixPrepared) {
         WARNING("__MsixEnable rejected, the reservation is not prepared");
         return OS_EBUSY;
     }
@@ -584,7 +637,7 @@ __MsixEnable(
         return status;
     }
 
-    if (state->Enabled) {
+    if (state->Setup == PciMsixEnabled) {
         return OS_EOK;
     }
 
@@ -599,8 +652,8 @@ __MsixEnable(
     }
 
     for (uint32_t i = 0; i < state->Count; i++) {
-        status = __MsixTableWrite(access, state, i, 3,
-            state->Entries[i].Original[3] & ~MSIX_VECTOR_MASK);
+        status = __MsixTableWrite(access, state, i, MSIX_ENTRY_VECTOR_CONTROL_FIELD,
+            state->Entries[i].Original[MSIX_ENTRY_VECTOR_CONTROL_FIELD] & ~MSIX_VECTOR_MASK);
         if (status != OS_EOK) {
             ERROR("__MsixEnable failed to unmask entry %u: %u", i, status);
             return status;
@@ -609,16 +662,21 @@ __MsixEnable(
 
     // The final write may take effect even if readback fails. Block programming
     // until a later Disable confirms that delivery has stopped.
-    state->MayDeliver = 1;
+    state->Setup = PciMsixMayDeliver;
 
-    status = __MsixConfigWrite(access, state->Layout.Capability + 2,
+    status = __MsixConfigWrite(access, state->Layout.Capability + PCI_CAPABILITY_CONTROL_OFFSET,
         (state->Layout.Control | MSIX_ENABLE) & ~MSIX_FUNCTION_MASK);
     if (status != OS_EOK) {
         ERROR("__MsixEnable failed to unmask the function: %u", status);
         return status;
     }
 
-    state->Enabled = 1;
+    state->Setup = PciMsixEnabled;
+    OSSysLogWrite(OSSYSLOGLEVEL_TRACE,
+        "PCI MSI-X enabled: allocation=%u capability=0x%x control=0x%x command=0x%x vectors=%u",
+        state->Allocation, state->Layout.Capability,
+        access->Config.Read(access->Config.Context, state->Layout.Capability + PCI_CAPABILITY_CONTROL_OFFSET, 2),
+        access->Config.Read(access->Config.Context, PCI_COMMAND_OFFSET, 2), state->Count);
     return OS_EOK;
 }
 
@@ -633,13 +691,19 @@ __RestoreEntry(
 
     // Mask before restoring the payload, then put the saved mask bit back last
     // so the entry is never live with a half-restored message.
-    status = __MsixTableWrite(access, state, index, 3, entry->Original[3] | MSIX_VECTOR_MASK);
+    status = __MsixTableWrite(
+        access,
+        state,
+        index,
+        MSIX_ENTRY_VECTOR_CONTROL_FIELD,
+        entry->Original[MSIX_ENTRY_VECTOR_CONTROL_FIELD] | MSIX_VECTOR_MASK
+    );
     if (status != OS_EOK) {
         ERROR("__RestoreEntry failed to mask entry %u: %u", index, status);
         return status;
     }
 
-    for (uint32_t field = 0; field < 3; field++) {
+    for (uint32_t field = 0; field < MSIX_ENTRY_MESSAGE_FIELDS; field++) {
         status = __MsixTableWrite(access, state, index, field, entry->Original[field]);
         if (status != OS_EOK) {
             ERROR("__RestoreEntry failed to restore entry %u field %u: %u", index, field, status);
@@ -647,7 +711,13 @@ __RestoreEntry(
         }
     }
 
-    status = __MsixTableWrite(access, state, index, 3, entry->Original[3]);
+    status = __MsixTableWrite(
+        access,
+        state,
+        index,
+        MSIX_ENTRY_VECTOR_CONTROL_FIELD,
+        entry->Original[MSIX_ENTRY_VECTOR_CONTROL_FIELD]
+    );
     if (status != OS_EOK) {
         ERROR("__RestoreEntry failed to restore the mask of entry %u: %u", index, status);
         return status;
@@ -662,7 +732,7 @@ __RestoreTable(
 {
     oserr_t status;
 
-    if (state->ConfigurationTouched) {
+    if (state->Setup != PciMsixCreated) {
         status = __MsixStop(access, state);
         if (status != OS_EOK) {
             ERROR("__RestoreTable failed to stop delivery before restoring: %u", status);
@@ -671,7 +741,7 @@ __RestoreTable(
     }
 
     // Without a snapshot, no table entries were changed.
-    if (state->Snapshot) {
+    if (state->Setup >= PciMsixTableSaved) {
         for (uint32_t i = 0; i < state->Layout.Count; i++) {
             status = __RestoreEntry(access, state, i);
             if (status != OS_EOK) {
@@ -680,7 +750,7 @@ __RestoreTable(
         }
     }
 
-    state->TableRestored = 1;
+    state->Cleanup = PciMsixTableRestored;
     return OS_EOK;
 }
 
@@ -692,7 +762,7 @@ __MsixRestoreConfiguration(
     uint32_t command;
     oserr_t  status;
 
-    status = __MsixConfigWrite(access, state->Layout.Capability + 2,
+    status = __MsixConfigWrite(access, state->Layout.Capability + PCI_CAPABILITY_CONTROL_OFFSET,
         state->Layout.Control & ~MSIX_ENABLE);
     if (status != OS_EOK) {
         ERROR("__MsixRestoreConfiguration failed to disable MSI-X: %u", status);
@@ -701,10 +771,10 @@ __MsixRestoreConfiguration(
 
     // Restore only the bits this reservation changed. Bus control may own the
     // rest of the command register.
-    command = access->Config.Read(access->Config.Context, 4, 2);
+    command = access->Config.Read(access->Config.Context, PCI_COMMAND_OFFSET, 2);
     command = (command & ~MSIX_COMMAND_BITS) | (state->Command & MSIX_COMMAND_BITS);
 
-    status = __MsixConfigWrite(access, 4, command);
+    status = __MsixConfigWrite(access, PCI_COMMAND_OFFSET, command);
     if (status != OS_EOK) {
         ERROR("__MsixRestoreConfiguration failed to restore the command register: %u", status);
         return status;
@@ -722,10 +792,13 @@ __MsixRelease(
 
     TRACE("__MsixRelease(capability=0x%x)", state->Layout.Capability);
 
-    // Keep the reservation busy if cleanup fails partway through.
-    state->Releasing = 1;
+    // Keep the reservation busy if cleanup fails partway through. A retry
+    // keeps the progress of the attempt before it.
+    if (state->Cleanup == PciMsixInUse) {
+        state->Cleanup = PciMsixReleasing;
+    }
 
-    if (!state->TableRestored) {
+    if (state->Cleanup != PciMsixTableRestored) {
         status = __RestoreTable(access, state);
         if (status != OS_EOK) {
             WARNING("__MsixRelease table restoration incomplete, retry required: %u", status);
@@ -744,7 +817,7 @@ __MsixRelease(
         state->Mapping = NULL;
     }
 
-    if (state->ConfigurationTouched) {
+    if (state->Setup != PciMsixCreated) {
         status = __MsixRestoreConfiguration(access, state);
         if (status != OS_EOK) {
             WARNING("__MsixRelease configuration restoration incomplete, retry required: %u", status);
@@ -781,7 +854,7 @@ PciMsixControl(
         }
 
         // Once release begins, only disable or release may continue the cleanup.
-        if ((*state)->Releasing && request->Operation != PciInterruptRelease &&
+        if ((*state)->Cleanup != PciMsixInUse && request->Operation != PciInterruptRelease &&
             request->Operation != PciInterruptDisable) {
             WARNING("PciMsixControl operation %u refused while releasing", request->Operation);
             return OS_EBUSY;
@@ -808,7 +881,7 @@ PciMsixControl(
             return __MsixEnable(access, *state);
         case PciInterruptDisable:
             // No configuration was changed, or table restoration is complete.
-            if (!(*state)->ConfigurationTouched || (*state)->TableRestored) {
+            if ((*state)->Setup == PciMsixCreated || (*state)->Cleanup == PciMsixTableRestored) {
                 return OS_EOK;
             }
             return __MsixStop(access, *state);
@@ -826,5 +899,7 @@ PciMsixUpdateCommand(
     _In_    uint16_t             command)
 {
     state->Command = (state->Command & ~MSIX_COMMAND_BITS) | (command & MSIX_COMMAND_BITS);
-    state->ConfigurationTouched = 1;
+    if (state->Setup == PciMsixCreated) {
+        state->Setup = PciMsixCommandChanged;
+    }
 }

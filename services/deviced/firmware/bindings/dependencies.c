@@ -190,25 +190,27 @@ __PlatformReferences(
             dependency.Arguments[i] = FdtReadBe32(arguments + 4 * i);
         }
 
-        if (kind == FdtPlatformClock && FdtCompatible(&resource.View, "fixed-clock")) {
+        if (kind == FdtPlatformClock) {
             uint32_t rate;
 
-            status = FdtScalar(&resource.View, "clock-frequency", &rate);
-            if (status != OS_EOK) {
-                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u has no clock-frequency (%u)",
+            // OS_ENOENT means the clock is not a fixed one. The rate is not
+            // kept here. It only has to be valid, so a driver can read it later.
+            status = FdtFixedClockRate(&resource.View, &rate);
+            if (status != OS_EOK && status != OS_ENOENT) {
+                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u has no usable rate (%u)",
                                  resource.NodeOffset, status);
                 return OS_EINVALPARAMS;
             }
 
-            if (!rate || count != 0) {
-                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u has rate %u and %u cells",
-                                 resource.NodeOffset, rate, count);
+            if (status == OS_EOK && count != 0) {
+                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u is named with %u cells, expected none",
+                                 resource.NodeOffset, count);
                 return OS_EINVALPARAMS;
             }
-            
+
             // A fixed clock needs no runtime control only when it has no gates
             // or dependencies. GPIO-gated and programmable clocks need a driver.
-            if (!__PlatformHasManagedProperties(&resource.View)) {
+            if (status == OS_EOK && !__PlatformHasManagedProperties(&resource.View)) {
                 dependency.Fixed = 1;
             }
         }
@@ -271,6 +273,35 @@ __PlatformSupplies(
     return OS_EOK;
 }
 
+oserr_t
+FdtFixedClockRate(
+    _In_  const struct FdtNode* node,
+    _Out_ uint32_t*             rate)
+{
+    uint32_t frequency;
+    oserr_t  status;
+
+    if (!FdtCompatible(node, "fixed-clock")) {
+        return OS_ENOENT;
+    }
+
+    status = FdtScalar(node, "clock-frequency", &frequency);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("FdtFixedClockRate: fixed-clock %u has no usable clock-frequency (%u)",
+                         node->NodeOffset, status);
+        return OS_EINVALPARAMS;
+    }
+
+    if (frequency == 0) {
+        FDT_DECODE_ERROR("FdtFixedClockRate: fixed-clock %u has a clock-frequency of zero",
+                         node->NodeOffset);
+        return OS_EINVALPARAMS;
+    }
+
+    *rate = frequency;
+    return OS_EOK;
+}
+
 static oserr_t
 __PlatformPins(
     _In_    const struct FdtTree*           tree,
@@ -281,39 +312,28 @@ __PlatformPins(
     const uint8_t* names;
     const uint8_t* states;
     uint32_t       length;
-    uint32_t       offset = 0;
-    uint32_t       index = 0;
-    uint32_t       defaultIndex = 0;
-    int            found = 0;
+    uint32_t       offset;
+    uint32_t       defaultIndex;
+    uint32_t       nameCount;
     oserr_t        status;
 
     // The position of "default" in pinctrl-names selects pinctrl-N.
     // Use pinctrl-0 when no names list is present.
     names = FdtProperty(&node->View, "pinctrl-names", &length);
-    while (offset < length) {
-        const char* end = memchr(names + offset, 0, length - offset);
-        if (end == NULL || end == (const char*)names + offset) {
-            FDT_DECODE_ERROR("__PlatformPins: node %u has a malformed pinctrl-names entry at byte %u",
-                             node->NodeOffset, offset);
-            return OS_EINVALPARAMS;
-        }
-
-        if (strcmp((const char*)names + offset, "default") == 0) {
-            if (found) {
-                FDT_DECODE_ERROR("__PlatformPins: node %u lists more than one default pinctrl state",
-                                 node->NodeOffset);
-                return OS_EINVALPARAMS;
-            }
-            defaultIndex = index;
-            found = 1;
-        }
-        offset = (uint32_t)(end - (const char*)names) + 1;
-        index++;
+    status = FdtNameIndex(names, length, "default", &defaultIndex, &nameCount);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        FDT_DECODE_ERROR("__PlatformPins: node %u has a malformed pinctrl-names list (%u)",
+                         node->NodeOffset, status);
+        return OS_EINVALPARAMS;
     }
-    if (names != NULL && !found) {
+
+    if (status == OS_ENOENT) {
         // A named state list must identify the default state before setup.
-        FDT_DECODE_ERROR("__PlatformPins: node %u has no default pinctrl state", node->NodeOffset);
-        return OS_ENOTSUPPORTED;
+        if (names != NULL) {
+            FDT_DECODE_ERROR("__PlatformPins: node %u has no default pinctrl state", node->NodeOffset);
+            return OS_ENOTSUPPORTED;
+        }
+        defaultIndex = 0;
     }
 
     snprintf(property, sizeof(property), "pinctrl-%u", defaultIndex);

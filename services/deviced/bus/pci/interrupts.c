@@ -60,7 +60,15 @@ __QueryAcpiInterrupt(
     // device sits on. Bus numbers cannot be used for this, as they do not point to
     // AML nodes and are not unique across segments.
     for (bridge = device->Parent; bridge != device->Host->RootDevice; bridge = bridge->Parent) {
-        if (!bridge || count == ACPI_PCI_MAX_BRIDGES) {
+        if (!bridge) {
+            ERROR("__QueryAcpiInterrupt: device %u:%u.%u has a broken parent chain after %u bridges",
+                device->Bus, device->Slot, device->Function, count);
+            return OS_EINVALPARAMS;
+        }
+
+        if (count == ACPI_PCI_MAX_BRIDGES) {
+            ERROR("__QueryAcpiInterrupt: device %u:%u.%u is behind more than %u bridges",
+                device->Bus, device->Slot, device->Function, ACPI_PCI_MAX_BRIDGES);
             return OS_EINVALPARAMS;
         }
         count++;
@@ -75,11 +83,15 @@ __QueryAcpiInterrupt(
         query.Bridges[index].Function = bridge->Function;
     }
     
+    // OS_ENOENT means the routing table has no entry for this device. That
+    // is a normal answer and the caller tries the bridge above. The caller
+    // logs other failures together with the root.
     status = AcpiQueryPci(&query, &response);
-    if (status == OS_EOK) {
-        *result = response.Interrupt;
+    if (status != OS_EOK) {
+        return status;
     }
-    return status;
+    *result = response.Interrupt;
+    return OS_EOK;
 }
 
 void
@@ -150,6 +162,7 @@ PciResolveInterruptLineAndPin(
         pciDevice->InterruptLine = INTERRUPT_NONE;
         pin = pciDevice->Header->InterruptPin;
         if (pin == 0 || pin > 4) {
+            TRACE("PciResolveInterruptLineAndPin no usable INTx pin (%u)", pin);
             return;
         }
 
@@ -173,5 +186,9 @@ PciResolveInterruptLineAndPin(
             
             pin = __SwizzleInterruptPin(iterator->Slot, pin);
         }
+
+        // The device keeps INTERRUPT_NONE. It can still use MSI or MSI-X.
+        WARNING("PCI INTx: root %u device %i:%i.%i has no routing entry for pin %u",
+            parent->Host->AcpiRootId, bus, slot, function, pciDevice->Header->InterruptPin);
     }
 }

@@ -19,6 +19,7 @@
 //#define __TRACE
 #include <firmware/boards/rp1.h>
 #include <firmware/bindings/dma.h>
+#include <firmware/bindings/interrupt.h>
 #include <firmware/tree/tree.h>
 #include <ddk/utils.h>
 #include <string.h>
@@ -327,9 +328,11 @@ __Rp1ChildResources(
         device->Interrupts[i].Type = FdtReadBe32(interrupts + offset + 4);
         
         // Accept source numbers 0 through 60 and the two supported signal types:
-        // 1 means a change from low to high; 4 means the signal stays high.
+        // a rising edge (a change from low to high) and a high level (the
+        // signal stays high). The type uses the standard device tree encoding.
         if (device->Interrupts[i].Number >= FDT_RP1_INTERRUPT_COUNT ||
-            (device->Interrupts[i].Type != 1 && device->Interrupts[i].Type != 4)) {
+            (device->Interrupts[i].Type != FdtGicTriggerRisingEdge &&
+             device->Interrupts[i].Type != FdtGicTriggerLevelHigh)) {
             WARNING("__Rp1ChildResources: node %u interrupt %u source %u type %u unsupported",
                 node->NodeOffset, i, device->Interrupts[i].Number, device->Interrupts[i].Type);
             return OS_ENOTSUPPORTED;

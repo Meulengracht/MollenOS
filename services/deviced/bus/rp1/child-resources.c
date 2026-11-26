@@ -20,7 +20,8 @@
  * resources once every user of the child has stopped.
  */
 
-#include <bus/rp1/rp1.h>
+#include <bus/rp1/bus.h>
+#include <bus/rp1/child.h>
 #include <bus/rp1/ethernet.h>
 #include <bus/pci/device.h>
 #include <core/io.h>
@@ -39,7 +40,11 @@ Rp1ChildResourceControl(
     const PciNativeHeader_t* parent;
     oserr_t                  status;
 
-    if (!child->Bus->Ready) {
+    // Resource and stage requests stay available while removal is prepared,
+    // so a driver can still stop its device and release its setup. Ethernet
+    // preparation refuses a bus that is shutting down in Rp1EthernetControl.
+    // Other children only record their stage here, and that is not refused.
+    if (!Rp1BusIsSetUp(child->Bus)) {
         WARNING("Rp1ChildResourceControl: device %u bus is not ready for request 0x%x",
                 child->DeviceId, request);
         return OS_EBUSY;
@@ -76,19 +81,19 @@ Rp1ChildResourceControl(
 
         stage = *(enum DeviceStage*)buffer;
         if (stage == DevicePrepare) {
-            child->Resources.Prepared = 1;
+            child->Resources.State = Rp1ChildPrepared;
             return OS_EOK;
         }
         
         // The child driver must halt its peripheral before DeviceStop. RP1 bus
         // mastering stays enabled because other children may still use DMA.
         if (stage == DeviceStop) {
-            child->Resources.Prepared = 0;
+            child->Resources.State = Rp1ChildNotPrepared;
             return OS_EOK;
         }
         
         if (stage == DeviceStart) {
-            if (!child->Resources.Prepared) {
+            if (child->Resources.State != Rp1ChildPrepared) {
                 WARNING("Rp1ChildResourceControl: device %u cannot start before DevicePrepare",
                         child->DeviceId);
                 return OS_EBUSY;

@@ -21,12 +21,13 @@
 #include <os/types/interrupt_group.h>
 #include <bus/rp1/dma.h>
 #include <bus/pci/device.h>
-#include <bus/pci/host-private.h>
+#include <bus/pci/host.h>
 #include <internal/_syscalls.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 
 #include "runtime-private.h"
+#include <bus/rp1/registers.h>
 
 static oserr_t
 __Rp1ValidateChildren(
@@ -72,7 +73,7 @@ __Rp1ValidateChildren(
                 return OS_EINVALPARAMS;
             }
             
-            if (interrupt->Type != 1 && interrupt->Type != 4) {
+            if (interrupt->Type != RP1_TRIGGER_RISING_EDGE && interrupt->Type != RP1_TRIGGER_LEVEL_HIGH) {
                 WARNING("__Rp1ValidateChildren: node %u source %u has unsupported type %u",
                         child->Firmware.NodeOffset, interrupt->Number, interrupt->Type);
                 return OS_ENOTSUPPORTED;
@@ -123,7 +124,13 @@ Rp1RuntimePrepareRemoval(
         }
     }
     
-    bus->Runtime->Quiescing = 1;
+    // A runtime that finished setup moves to Rp1BusRemoving. One that never
+    // finished, or whose stop has started, moves to or stays in Rp1BusStopping.
+    if (Rp1BusIsSetUp(bus)) {
+        bus->State = Rp1BusRemoving;
+    } else {
+        bus->State = Rp1BusStopping;
+    }
     return OS_EOK;
 }
 
@@ -146,7 +153,7 @@ Rp1RuntimeStop(
         TRACE("Rp1RuntimeStop: Rp1RuntimePrepareRemoval bus %p failed: %u", bus, status);
         return status;
     }
-    bus->Ready = 0;
+    bus->State = Rp1BusStopping;
 
     // Stop PCI message delivery before removing interrupt vectors and shared
     // mappings. Release the kernel group last. If a step fails, keep the
@@ -187,6 +194,7 @@ Rp1RuntimeStop(
     free(runtime);
     
     bus->Runtime = NULL;
+    bus->State = Rp1BusStopped;
     TRACE("Rp1RuntimeStop: bus %p runtime released", bus);
     return OS_EOK;
 }
@@ -210,10 +218,10 @@ Rp1RuntimeStart(
         .Kind = InterruptSourceMessage
     };
     
-    TRACE("Rp1RuntimeStart(bus=%p, ready=%d)", bus, bus->Ready);
+    TRACE("Rp1RuntimeStart(bus=%p, state=%u)", bus, bus->State);
     // A ready runtime can be reused while it accepts requests. If shutdown has
     // started, finish it before allocating resources or registering callbacks.
-    if (bus->Ready && !bus->Runtime->Quiescing) {
+    if (Rp1BusAcceptsRequests(bus)) {
         return OS_EOK;
     }
     
@@ -223,7 +231,7 @@ Rp1RuntimeStart(
         return status;
     }
     
-    if (bus->Parent->Host->InterruptControllerId == UUID_INVALID) {
+    if (PciHostGetInterruptControllerId(bus->Parent->Host) == UUID_INVALID) {
         WARNING("Rp1RuntimeStart: bus %p host has no message controller", bus);
         return OS_ENOTSUPPORTED;
     }
@@ -242,8 +250,9 @@ Rp1RuntimeStart(
         return OS_EOOM;
     }
     bus->Runtime = runtime;
+    bus->State = Rp1BusStarting;
     runtime->Bus = bus;
-    request.ControllerID = bus->Parent->Host->InterruptControllerId;
+    request.ControllerID = PciHostGetInterruptControllerId(bus->Parent->Host);
     
     // Point unused MSI-X entries at one disabled message. Each child driver
     // sets up its own interrupt group and kernel handler.
@@ -286,8 +295,8 @@ Rp1RuntimeStart(
         for (i = 0; i < child->Firmware.InterruptCount; i++) {
             interrupt = &child->Firmware.Interrupts[i];
             
-            // All child interrupts must be configured before Ready allows
-            // drivers to use the runtime.
+            // All child interrupts must be configured before Rp1BusRunning
+            // allows drivers to use the runtime.
             status = Rp1InterruptConfigure(
                 &runtime->Controller,
                 interrupt->Number,
@@ -299,7 +308,7 @@ Rp1RuntimeStart(
                 goto error;
             }
             
-            if (interrupt->Type == 4) {
+            if (interrupt->Type == RP1_TRIGGER_LEVEL_HIGH) {
                 // Register the completion callback for level-triggered
                 // interrupts before a driver can request one.
                 status = Rp1CompletionStart(runtime, interrupt->Number);
@@ -312,7 +321,7 @@ Rp1RuntimeStart(
         }
     }
 
-    bus->Ready = 1;
+    bus->State = Rp1BusRunning;
     TRACE("Rp1RuntimeStart: bus %p ready, allocation %u, children %u",
           bus, runtime->Pci.Allocation, bus->ChildCount);
     return OS_EOK;

@@ -20,6 +20,7 @@
 
 //#define __TRACE
 #include <bus/rp1/dma.h>
+#include <bus/rp1/bus.h>
 #include <bus/rp1/rp1.h>
 #include <bus/pci/device.h>
 #include <ddk/utils.h>

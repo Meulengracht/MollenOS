@@ -24,10 +24,8 @@
 //#define __OSCONFIG_NODRIVERS
 
 #include <assert.h>
-#include <core/dma.h>
 #include <limits.h>
 #include <devices.h>
-#include <drivers.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/resources.h>
 #include <ddk/convert.h>
@@ -39,6 +37,7 @@
 
 #include "device-private.h"
 #include "dma-private.h"
+#include "drivers-private.h"
 
 #include <sys_device_service_server.h>
 #include <ctt_driver_service_client.h>
@@ -108,7 +107,7 @@ DmDevicesRegister(
     usched_mtx_lock(&g_dmDevicesLock);
 
     device = DmDeviceFindLocked(deviceId);
-    if (device == NULL || device->Removing || !(device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
+    if (device == NULL || device->State == DmDeviceRemoving || !(device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
         TRACE("DmDevicesRegister: device %u is not available for binding", deviceId);
         usched_mtx_unlock(&g_dmDevicesLock);
         usched_mtx_unlock(&g_dmDmaLock);
@@ -126,7 +125,7 @@ DmDevicesRegister(
     if (status != OS_EOK) {
         ERROR("DmDevicesRegister: failed to serialize device %u for driver %u: %u",
               deviceId, driverHandle, status);
-        device->HasDriver = false;
+        device->State = DmDeviceNoDriver;
         usched_mtx_unlock(&g_dmDevicesLock);
         usched_mtx_unlock(&g_dmDmaLock);
         return status;
@@ -173,7 +172,7 @@ DmDeviceGetDriver(
 
     usched_mtx_lock(&g_dmDevicesLock);
     device = DmDeviceFindLocked(deviceId);
-    if (device == NULL || device->Removing) {
+    if (device == NULL || device->State == DmDeviceRemoving) {
         status = OS_ENOENT;
     } else if (principal == 0 || device->DriverId == UUID_INVALID ||
                device->DriverPrincipal != principal) {
@@ -197,7 +196,7 @@ DmHandleGetDevicesByProtocol(
     foreach (node, &g_devices) {
         DmDevice_t* device = node->value;
 
-        if (device->Removing) {
+        if (device->State == DmDeviceRemoving) {
             continue;
         }
 
@@ -243,7 +242,7 @@ DmDeviceRequestAcquire(
         return OS_ENOENT;
     }
 
-    if (device->Removing) {
+    if (device->State == DmDeviceRemoving) {
         TRACE("DmDeviceRequestAcquire: device %u is being removed", deviceId);
         usched_mtx_unlock(&g_dmDevicesLock);
         return OS_EBUSY;
@@ -274,11 +273,11 @@ DmDeviceRequestRelease(
 
 oserr_t
 DmHandleIoctl(
-    _In_ uint64_t           principal,
-    _In_ uuid_t             deviceId,
-    _In_ enum OSIOCtlRequest request,
-    _In_ void*              buffer,
-    _In_ size_t             length)
+    _In_    uint64_t            principal,
+    _In_    uuid_t              deviceId,
+    _In_    enum OSIOCtlRequest request,
+    _InOut_ void*               buffer,
+    _In_    size_t              length)
 {
     DmDevice_t*                    device;
     const DmDeviceBusOperations_t* operations;
@@ -463,7 +462,7 @@ DmHandleRegisterProtocol(
     usched_mtx_lock(&g_dmDevicesLock);
 
     device = DmDeviceFindLocked(deviceID);
-    if (device == NULL || device->Removing || device->DriverId == UUID_INVALID) {
+    if (device == NULL || device->State == DmDeviceRemoving || device->DriverId == UUID_INVALID) {
         TRACE("DmHandleRegisterProtocol: device %u has no active driver", deviceID);
         usched_mtx_unlock(&g_dmDevicesLock);
         return;
@@ -508,11 +507,11 @@ __TryLocateDriver(
 
     usched_mtx_lock(&g_dmDevicesLock);
     device = DmDeviceFindLocked(deviceId);
-    if (device == NULL || device->Removing) {
+    if (device == NULL || device->State == DmDeviceRemoving) {
         usched_mtx_unlock(&g_dmDevicesLock);
         return;
     }
-    if (device->HasDriver || !(device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
+    if (device->State == DmDeviceDriverRequested || !(device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
         usched_mtx_unlock(&g_dmDevicesLock);
         return;
     }
@@ -532,7 +531,7 @@ __TryLocateDriver(
 
     // Reserve this attempt, then release the registry lock. A ready driver can
     // call back into DmDevicesRegister, which acquires that same lock.
-    device->HasDriver = true;
+    device->State = DmDeviceDriverRequested;
     usched_mtx_unlock(&g_dmDevicesLock);
 
     status = DmDriverFind(deviceId, &identification);
@@ -544,8 +543,11 @@ __TryLocateDriver(
         }
         usched_mtx_lock(&g_dmDevicesLock);
         device = DmDeviceFindLocked(deviceId);
-        if (device != NULL && device->DriverId == UUID_INVALID) {
-            device->HasDriver = false;
+        // The lock was released for the lookup. Leave a device alone that a
+        // driver registered for meanwhile, or whose removal has started.
+        if (device != NULL && device->State == DmDeviceDriverRequested &&
+            device->DriverId == UUID_INVALID) {
+            device->State = DmDeviceNoDriver;
         }
         usched_mtx_unlock(&g_dmDevicesLock);
     }
@@ -561,7 +563,7 @@ DmDeviceIsBindable(
     usched_mtx_lock(&g_dmDevicesLock);
 
     device = DmDeviceFindLocked(deviceId);
-    bindable = device != NULL && !device->Removing &&
+    bindable = device != NULL && device->State != DmDeviceRemoving &&
         (device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER);
 
     usched_mtx_unlock(&g_dmDevicesLock);
@@ -584,7 +586,7 @@ DmDeviceEnableDriverBinding(
         return OS_ENOENT;
     }
 
-    if (device->Removing) {
+    if (device->State == DmDeviceRemoving) {
         WARNING("DmDeviceEnableDriverBinding: device %u is being removed", deviceId);
         usched_mtx_unlock(&g_dmDevicesLock);
         return OS_EBUSY;
@@ -714,7 +716,7 @@ DmDeviceCreateWithBus(
     usched_mtx_lock(&g_dmDevicesLock);
     if (description->ParentId != UUID_INVALID) {
         parent = DmDeviceFindLocked(description->ParentId);
-        if (parent == NULL || parent->Removing) {
+        if (parent == NULL || parent->State == DmDeviceRemoving) {
             WARNING("DmDeviceCreateWithBus: parent %u is absent or being removed",
                     description->ParentId);
             usched_mtx_unlock(&g_dmDevicesLock);
@@ -799,7 +801,7 @@ DmDeviceRefreshDrivers(void)
     }
     foreach (i, &g_devices) {
         device = i->value;
-        if (!device->Removing && !device->HasDriver && (device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
+        if (device->State == DmDeviceNoDriver && (device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
             ids[count++] = device->Device->Id;
         }
     }
@@ -832,7 +834,7 @@ DmDeviceDestroy(
 
     // Stop new users before checking existing ones. On OS_EBUSY, the caller
     // must wait for requests, release DMA leases and remove children, then retry.
-    device->Removing = 1;
+    device->State = DmDeviceRemoving;
 
     if (device->ActiveRequests != 0 || device->DmaLeases != 0) {
         WARNING("DmDeviceDestroy: device %u still has %u requests and %u DMA leases",
