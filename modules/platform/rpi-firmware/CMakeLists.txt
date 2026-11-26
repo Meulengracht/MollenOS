@@ -29,6 +29,7 @@ add_module_target(rpi-firmware ""
     ${ADDITONAL_SOURCES}
 
     clock.c
+    device.c
     firmware.c
     gpio.c
     log.c

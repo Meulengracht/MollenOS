@@ -34,7 +34,8 @@ How deviced uses these keys is described in
 
 | File | Job |
 | --- | --- |
-| `main.c` | Module lifecycle, device list, setup and teardown order, the driver contract. |
+| `main.c` | Module entry points (`OnLoad`, `OnUnload`, `OnEvent`, `OnUnregister`) and the driver contract handlers. |
+| `device.c`, `device.h` | Device list, serving state, controller enable and disable, setup and teardown order, the cleanup job and the service lock. |
 | `service.c` | The six GPIO and clock requests from deviced, each run under the service lock. |
 | `firmware.c` | DevicePrepare and DeviceStart, register window, DMA context and message page, board information. |
 | `mailbox.c` | One message out on MAIL1, its answer back on MAIL0, under a deadline. |

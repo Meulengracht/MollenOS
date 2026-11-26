@@ -24,7 +24,7 @@
  * handlers must never call deviced: such a call would hang until deviced's
  * 100 ms deadline. Everything they reach was checked for that:
  * - g_serviceLock and the firmware's CallLock. Neither is held by anything
- *   that calls deviced (see Locking at the top of main.c).
+ *   that calls deviced (see Locking at the top of device.c).
  * - The mailbox registers, mapped at setup. Accesses are plain loads and
  *   stores (DeviceIoRead and DeviceIoWrite), no system calls.
  * - The message page through the CPU address taken at setup. No DMA calls.
@@ -43,7 +43,7 @@
 #include <ctt_gpio_service_server.h>
 
 #include "firmware.h"
-#include "service.h"
+#include "device.h"
 
 // A failed send cannot be answered again. deviced runs into its own deadline
 // for the request, so the line here only says why.
@@ -70,7 +70,7 @@ ctt_gpio_set_direction_invocation(
     oserr_t        oserr = OS_ENOENT;
     int            result;
 
-    firmware = RpiServiceLockDevice(deviceId);
+    firmware = RpiDeviceLockServing(deviceId);
     if (firmware != NULL) {
         if (direction == CTT_GPIO_DIRECTION_INPUT || direction == CTT_GPIO_DIRECTION_OUTPUT) {
             oserr = RpiGpioSetDirection(firmware, line, direction == CTT_GPIO_DIRECTION_OUTPUT, value);
@@ -78,7 +78,7 @@ ctt_gpio_set_direction_invocation(
             oserr = OS_EINVALPARAMS;
         }
     }
-    RpiServiceUnlock();
+    RpiDeviceUnlock();
 
     result = ctt_gpio_set_direction_response(message, oserr);
     __LogUnsentAnswer(deviceId, "GPIO direction", result);
@@ -95,11 +95,11 @@ ctt_gpio_set_value_invocation(
     oserr_t        oserr = OS_ENOENT;
     int            result;
 
-    firmware = RpiServiceLockDevice(deviceId);
+    firmware = RpiDeviceLockServing(deviceId);
     if (firmware != NULL) {
         oserr = RpiGpioSetValue(firmware, line, value);
     }
-    RpiServiceUnlock();
+    RpiDeviceUnlock();
 
     result = ctt_gpio_set_value_response(message, oserr);
     __LogUnsentAnswer(deviceId, "GPIO level", result);
@@ -116,11 +116,11 @@ ctt_gpio_get_value_invocation(
     oserr_t        oserr = OS_ENOENT;
     int            result;
 
-    firmware = RpiServiceLockDevice(deviceId);
+    firmware = RpiDeviceLockServing(deviceId);
     if (firmware != NULL) {
         oserr = RpiGpioGetValue(firmware, line, &value);
     }
-    RpiServiceUnlock();
+    RpiDeviceUnlock();
 
     result = ctt_gpio_get_value_response(message, oserr, value);
     __LogUnsentAnswer(deviceId, "GPIO read", result);
@@ -137,11 +137,11 @@ ctt_clock_get_enabled_invocation(
     oserr_t        oserr = OS_ENOENT;
     int            result;
 
-    firmware = RpiServiceLockDevice(deviceId);
+    firmware = RpiDeviceLockServing(deviceId);
     if (firmware != NULL) {
         oserr = RpiClockGetEnabled(firmware, clock, &enabled);
     }
-    RpiServiceUnlock();
+    RpiDeviceUnlock();
 
     result = ctt_clock_get_enabled_response(message, oserr, enabled ? 1 : 0);
     __LogUnsentAnswer(deviceId, "clock state", result);
@@ -158,11 +158,11 @@ ctt_clock_set_enabled_invocation(
     oserr_t        oserr = OS_ENOENT;
     int            result;
 
-    firmware = RpiServiceLockDevice(deviceId);
+    firmware = RpiDeviceLockServing(deviceId);
     if (firmware != NULL) {
         oserr = RpiClockSetEnabled(firmware, clock, enabled != 0);
     }
-    RpiServiceUnlock();
+    RpiDeviceUnlock();
 
     result = ctt_clock_set_enabled_response(message, oserr);
     __LogUnsentAnswer(deviceId, "clock switch", result);
@@ -179,11 +179,11 @@ ctt_clock_get_rate_invocation(
     oserr_t        oserr = OS_ENOENT;
     int            result;
 
-    firmware = RpiServiceLockDevice(deviceId);
+    firmware = RpiDeviceLockServing(deviceId);
     if (firmware != NULL) {
         oserr = RpiClockGetRate(firmware, clock, &rate);
     }
-    RpiServiceUnlock();
+    RpiDeviceUnlock();
 
     result = ctt_clock_get_rate_response(message, oserr, rate);
     __LogUnsentAnswer(deviceId, "clock rate", result);
