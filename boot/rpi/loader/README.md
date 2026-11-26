@@ -150,6 +150,13 @@ allocation semantics before general allocation starts; they are not fixed
 Treat bus/DMA addresses separately from CPU physical addresses. Never apply
 an old Pi GPU-address masking trick to arbitrary Pi 5 addresses.
 
+The loader reads `size` and `alignment` of a dynamic request by the length of
+each property: 4 bytes is one cell and 8 bytes is two cells. The parent's
+`#size-cells` does not apply to them, because the Raspberry Pi BCM2712 trees
+give `/reserved-memory/linux,cma` a one cell `size` under a two cell parent.
+`alloc-ranges` and the `reg` the loader inserts still follow the parent's cell
+counts. With one parent size cell, a `size` above 32 bits is rejected.
+
 ## Pi 4 versus Pi 5
 
 | Component | Pi 4B | Pi 5B |

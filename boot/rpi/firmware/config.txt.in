@@ -1,6 +1,8 @@
 # Vali native AArch64 bring-up profile for Raspberry Pi 4B and 5B.
 # Requires a flat kernel image whose physical entry is at 0x80000.
 # This profile has not yet been validated on physical boards.
+# The build writes the staged config.txt from boot/rpi/firmware/config.txt.in.
+# Change the template, not the staged copy.
 
 [all]
 arm_64bit=1
@@ -10,7 +12,7 @@ kernel_address=0x80000
 # Keep firmware-selected board DTB and the built-in Arm stub.
 # Do not set device_tree=, armstub=, or kernel_old=1.
 
-# Early serial diagnostics; the kernel must implement its own UART driver.
+# Early serial diagnostics. The kernel must implement its own UART driver.
 enable_uart=1
 uart_2ndstage=1
 
@@ -25,13 +27,17 @@ initramfs boot-payload.bin followkernel
 
 [pi4]
 # Use GIC-400 and route the primary UART to PL011 instead of the mini UART.
-# Requires overlays/disable-bt.dtbo; Bluetooth is disabled in this profile.
+# Requires overlays/disable-bt.dtbo. Bluetooth is disabled in this profile.
 enable_gic=1
 dtoverlay=disable-bt
 
 [pi5]
-# Connect the dedicated debug UART cable for initial bring-up.
-# Do not request firmware's RP1 UART/PCIe preservation debug mode.
-enable_rp1_uart=0
+# enable_rp1_uart=1 is a firmware debug mode. The firmware sets RP1 UART0
+# (GPIO 14 and 15) to 115200 baud and leaves RP1 and its PCIe link running
+# when it starts the kernel. Without it, RP1 is reset before the kernel runs.
+# The build writes 1 here only when VALI_RPI5_EARLY_SERIAL=ON. That kernel
+# writes its log to RP1 UART0. Every other build writes 0, and the kernel
+# writes its log to the SoC debug UART (the serial10 alias).
+enable_rp1_uart=@VALI_RPI_ENABLE_RP1_UART@
 
 [all]

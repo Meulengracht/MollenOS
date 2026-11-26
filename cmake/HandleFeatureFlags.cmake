@@ -41,3 +41,8 @@ endif ()
 if (VALI_RUN_KERNEL_TESTS)
     set (FEATURE_FLAGS "${FEATURE_FLAGS} -D__OSCONFIG_TEST_KERNEL")
 endif ()
+
+# rpi5 only features
+if (VALI_RPI5_EARLY_SERIAL)
+    set (FEATURE_FLAGS "${FEATURE_FLAGS} -D__OSCONFIG_RPI5_EARLY_SERIAL")
+endif ()

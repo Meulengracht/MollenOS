@@ -5,11 +5,31 @@
 # - fixup.dat
 # - bootcode.bin
 # - kernel.img
-# - config.txt
+# - config.txt (written from config.txt.in, see below)
 # - cmdline.txt
 # - overlays/
 # - *.dtb
 # They will be installed into ${VALI_PATH_BOOT_ASSETS}
+
+# config.txt.in is the only source of config.txt. Some of the options
+# are written based on the CMake options.
+if (VALI_RPI5_EARLY_SERIAL)
+    set (VALI_RPI_ENABLE_RP1_UART 1)
+else ()
+    set (VALI_RPI_ENABLE_RP1_UART 0)
+endif ()
+
+configure_file (
+    ${CMAKE_CURRENT_SOURCE_DIR}/config.txt.in
+    ${CMAKE_CURRENT_BINARY_DIR}/config.txt
+    @ONLY
+)
+
+install(
+    FILES ${CMAKE_CURRENT_BINARY_DIR}/config.txt
+    DESTINATION ${VALI_PATH_BOOT_ASSETS}
+    COMPONENT rpi-firmware
+)
 
 install(
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/
@@ -19,7 +39,6 @@ install(
     PATTERN "start*.elf"
     PATTERN "fixup*.dat"
     PATTERN "bootcode.bin"
-    PATTERN "config.txt"
     PATTERN "cmdline.txt"
     PATTERN "overlays"
     PATTERN "*.dtb"

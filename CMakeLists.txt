@@ -69,6 +69,7 @@ option (VALI_ENABLE_SIGNALS "Enable support for thread signals" ON)
 option (VALI_ENABLE_DRIVERS "Allow loading drivers, otherwise boot stops after loading services" ON)
 option (VALI_ENABLE_EHCI "Enable support for USB 2.0" ON)
 option (VALI_ENABLE_EHCI_64BIT "Enable support for USB 2.0 64 bit addressing mode" OFF)
+option (VALI_RPI5_EARLY_SERIAL "Use RP1 UART0 (GPIO 14 and 15) as the kernel serial console on Raspberry Pi 5 boards" OFF)
 
 option (VALI_BUILD_UNIT_TESTS "Build unit tests" OFF)
 

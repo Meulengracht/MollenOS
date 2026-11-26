@@ -25,7 +25,13 @@
 #include <string.h>
 
 #include "../common/private.h"
+#include "serial-console.h"
 #include "gic-interrupt.h"
+
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+#include <debug.h>
+#include <log.h>
+#endif
 
 struct Arm64Platform g_arm64Platform;
 
@@ -312,28 +318,40 @@ __DiscoverPlatform(
     return OS_EOK;
 }
 
+/**
+ * @brief Reads the serial console from the tree into the platform description.
+ *
+ * Which node is picked depends on the build, see serial-console.h. Uart and
+ * UartLength stay zero when there is no usable console.
+ *
+ * A normal build fails with OS_EINVALPARAMS when the picked node's register
+ * range can't be read or translated, or is too short to hold FR. A
+ * VALI_RPI5_EARLY_SERIAL build logs those cases, leaves the console off and
+ * returns OS_EOK, so a tree the option can't read never stops the boot.
+ */
 static oserr_t
 __ReadConsole(
     _In_    const DeviceTree_t*   tree,
     _InOut_ struct Arm64Platform* platform)
 {
-    const DeviceTreeNode_t* chosen = DeviceTreeFindPath(tree, "/chosen");
-    const DeviceTreeNode_t* console;
-    const char*             path;
-    oserr_t                 status;
+    Arm64DeviceTreeConsole_t console;
+    oserr_t                  status;
 
-    if (!chosen) {
-        return OS_EOK;
+    // RP1 UART0 has a 0x100 byte reg entry, and the SoC PL011s have 0x200 bytes.
+    // Both hold FR at 0x18, the last register the kernel uses. Arm64MapDevice
+    // maps the whole 4 KiB page that holds the range. On RP1 the next
+    // peripheral starts 16 KiB further on, so that page holds no other device.
+    status = Arm64DeviceTreeFindConsole(
+        tree,
+        ARM64_UART_REGION_MINIMUM,
+        &console
+    );
+    if (status != OS_EOK) {
+        return OS_EINVALPARAMS;
     }
-    
-    path = DeviceTreeReadString(chosen, "stdout-path");
-    console = path ? DeviceTreeFindPath(tree, path) : NULL;
-    if (console && DeviceTreeIsEnabled(console) && DeviceTreeIsCompatible(console, "arm,pl011")) {
-        status = DeviceTreeReadRegister(console, 0, &platform->Uart, &platform->UartLength);
-        if (status != OS_EOK || platform->UartLength < ARM64_UART_REGION_MINIMUM) {
-            return OS_EINVALPARAMS;
-        }
-    }
+
+    platform->Uart = console.Address;
+    platform->UartLength = console.Length;
     return OS_EOK;
 }
 
@@ -434,9 +452,12 @@ ArchDeviceTreeInitialize(
         }
     }
 
-    // A missing or unsupported chosen console is allowed. If a supported PL011
-    // is selected, validate its register range before publishing its address.
-    // Malformed selected register data is still an initialization error.
+    // A missing or unsupported console is allowed. That is the chosen
+    // stdout-path console, or RP1 UART0 in a VALI_RPI5_EARLY_SERIAL build. If a
+    // supported PL011 is selected, validate its register range before
+    // publishing its address. In a normal build, malformed selected register
+    // data is still an initialization error. A VALI_RPI5_EARLY_SERIAL build
+    // only logs it and goes on without a console.
     status = __ReadConsole(tree, &description.Platform);
     if (status != OS_EOK) {
         return status;
@@ -454,7 +475,24 @@ ArchDeviceTreeInitialize(
     // Debug serial output is optional. Use the now-published UART address,
     // but do not fail platform initialization if no console exists or mapping
     // it fails. The serial helper preserves firmware's clock and pin settings.
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+    // RP1 UART0 is the only output the user can see in this build. Print the
+    // lines stored since boot right away, instead of on the next log line, so
+    // they are out before anything later can hang. OS_ENOENT means there is
+    // no console, which Arm64DeviceTreeFindConsole already logged.
+    status = SerialPortInitialize();
+    if (status == OS_EOK) {
+        LogFlush();
+    } else if (status != OS_ENOENT) {
+        WARNING(
+            "Cannot map the RP1 UART0 console at 0x%llx: %u",
+            (unsigned long long)description.Platform.Uart,
+            status
+        );
+    }
+#else
     SerialPortInitialize();
+#endif
 
     // Register the GIC with the shared kernel controller list, using its device
     // tree phandle as the ID and its physical distributor address as the base.

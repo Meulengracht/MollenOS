@@ -272,6 +272,12 @@ DeviceTreeFindPhandle(
  * to two address and size cells; PCI three-cell addresses need a PCI-specific
  * binding driver and are not supported here.
  *
+ * A build with __OSCONFIG_RPI5_EARLY_SERIAL (VALI_RPI5_EARLY_SERIAL=ON) has one
+ * exception. A bus with three address cells is accepted in the ranges walk as
+ * a PCI bus. Its flags cell is skipped on both sides and only the 64-bit PCI
+ * address is compared, so the PCI address space is not checked. A reg entry
+ * directly on a PCI bus is still refused with OS_ENOTSUPPORTED.
+ *
  * @param node Node whose reg property is read.
  * @param index Zero-based tuple index in reg.
  * @param addressOut Receives the translated root-bus address on success.

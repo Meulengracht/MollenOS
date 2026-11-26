@@ -57,6 +57,7 @@ if (VALI_PLATFORM STREQUAL "rpi")
     list (APPEND AARCH64_SOURCES
         devicetree/device-pool-fdt.c
         devicetree/platform.c
+        devicetree/serial-console.c
 
         rpi/interrupts.c
         rpi/mip.c
