@@ -16,14 +16,13 @@
  *
  * GPIO lines inside deviced, see gpio.h. A request goes to the driver of the
  * device that enabled DEVICE_CONTROLLER_GPIO for the line's controller node.
- *
- * Everything here runs with the platform bus lock held.
  */
 
 #include <ddk/devices/controller.h>
 #include <ddk/utils.h>
 
 #include <bus/platform/records.h>
+#include <bus/platform/controller/calls.h>
 #include <bus/platform/controller/record.h>
 #include <bus/platform/controller/gpio.h>
 
@@ -43,6 +42,8 @@ PlatformGpioFindController(
     return NULL;
 }
 
+// Finds the GPIO controller of a node. A request to it then goes through
+// calls.h, which refuses an ended controller.
 static oserr_t
 __GpioController(
     _In_  struct PlatformBus*         bus,
@@ -53,9 +54,6 @@ __GpioController(
 
     if (controller == NULL) {
         return OS_ENOENT;
-    }
-    if (controller->State == PlatformControllerEnded) {
-        return OS_ENOTCONNECTED;
     }
     *controllerOut = controller;
     return OS_EOK;
@@ -81,10 +79,7 @@ PlatformGpioSetDirection(
     if (status != OS_EOK) {
         return status;
     }
-    return PlatformControllerCheckResult(
-        gpio,
-        PlatformControllerGpioSetDirection(&gpio->Target, line, direction, value)
-    );
+    return PlatformControllerGpioSetDirection(gpio, line, direction, value);
 }
 
 oserr_t
@@ -105,10 +100,7 @@ PlatformGpioSetValue(
     if (status != OS_EOK) {
         return status;
     }
-    return PlatformControllerCheckResult(
-        gpio,
-        PlatformControllerGpioSetValue(&gpio->Target, line, value)
-    );
+    return PlatformControllerGpioSetValue(gpio, line, value);
 }
 
 oserr_t
@@ -127,10 +119,7 @@ PlatformGpioGetValue(
         return status;
     }
 
-    status = PlatformControllerCheckResult(
-        gpio,
-        PlatformControllerGpioGetValue(&gpio->Target, line, &level)
-    );
+    status = PlatformControllerGpioGetValue(gpio, line, &level);
     if (status != OS_EOK) {
         return status;
     }
@@ -165,6 +154,11 @@ PlatformGpioAddUser(
     status = __GpioController(bus, controller, &gpio);
     if (status != OS_EOK) {
         return status;
+    }
+
+    // An ended controller takes no new users.
+    if (gpio->State == PlatformControllerEnded) {
+        return OS_ENOTCONNECTED;
     }
 
     if (gpio->GpioUsers == UINT32_MAX) {

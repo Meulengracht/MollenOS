@@ -25,7 +25,7 @@
 /**
  * @brief Query fixed sources after checking their controllers with the kernel.
  *
- * @param entry Prepared device. The caller must hold Bus->Lock.
+ * @param entry Prepared device.
  * @param buffer DeviceInterruptSourceQuery selecting one firmware index. Updated on success.
  * @param length Must equal sizeof(DeviceInterruptSourceQuery).
  * @return OS_EOK, OS_EBUSY before preparation, or a validation or controller error.
@@ -39,7 +39,7 @@ PlatformInterruptQuery(
 /**
  * @brief Reserve, enable, disable or release a fixed interrupt source.
  *
- * @param entry Device containing the source list. The caller must hold Bus->Lock.
+ * @param entry Device containing the source list.
  * @param principal Verified process identity, never read from the request body.
  * @param buffer DeviceInterruptSourceRequest. Reserve selects one source by Index.
  * @param length Exact wire request size.
@@ -53,5 +53,18 @@ PlatformInterruptControl(
     _In_    uuid_t                principal,
     _In_    void*                 buffer,
     _In_    size_t                length);
+
+/**
+ * @brief Tell whether an interrupt source of a device still has a lease.
+ *
+ * @param entry Device to check.
+ * @param index Receives the first source with a lease when the answer is
+ *              nonzero. May be NULL.
+ * @return Nonzero while a source has a lease, pending or attached.
+ */
+__EXTERN int
+PlatformInterruptsInUse(
+    _In_      const struct PlatformEntry* entry,
+    _Out_Opt_ uint32_t*                   index);
 
 #endif //!__DEVICED_PLATFORM_REQUESTS_INTERRUPTS_H__

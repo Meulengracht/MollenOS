@@ -714,14 +714,12 @@ __BcmBridgeWindow(
     return OS_EOK;
 }
 
+// Turns off all four outbound windows. Stops at the first failed write.
 static oserr_t
-__BcmWindows(
-    _In_ PciHost_t*               bus,
-    _In_ const struct FdtPciHost* firmware)
+__BcmClearOutbound(
+    _In_ PciHost_t* bus)
 {
     oserr_t status;
-
-    TRACE("__BcmWindows(segment=%u, windows=%u)", firmware->Segment, firmware->WindowCount);
 
     // Clear all four hardware ranges first so settings left by earlier firmware
     // cannot conflict with the ranges this driver is about to install.
@@ -756,68 +754,103 @@ __BcmWindows(
             return status;
         }
     }
+    return OS_EOK;
+}
+
+// Installs one outbound window in hardware slot index. The base and limit
+// register is written last, which turns the window on. Stops at the first
+// failed write.
+static oserr_t
+__BcmInstallOutbound(
+    _In_ PciHost_t*                 bus,
+    _In_ const struct FdtPciWindow* window,
+    _In_ uint32_t                   index)
+{
+    uint64_t base = window->PhysicalBase >> BCM_PCIE_OUTBOUND_BLOCK_SHIFT;
+    uint64_t limit = (window->PhysicalBase + window->Length - 1) >> BCM_PCIE_OUTBOUND_BLOCK_SHIFT;
+    oserr_t  status;
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_OUTBOUND_PCI + index * BCM_PCIE_OUTBOUND_STRIDE,
+        (uint32_t)window->BusBase,
+        4
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_OUTBOUND_PCI + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
+        (uint32_t)(window->BusBase >> 32),
+        4
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE,
+        (uint32_t)(base >> BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT),
+        4
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
+        (uint32_t)(limit >> BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT),
+        4
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_OUTBOUND_BASE_LIMIT + index * BCM_PCIE_OUTBOUND_BASE_LIMIT_STRIDE,
+        ((uint32_t)base & BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK) << BCM_PCIE_OUTBOUND_BASE_SHIFT |
+            ((uint32_t)limit & BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK) << BCM_PCIE_OUTBOUND_LIMIT_SHIFT,
+        4
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Turn off all four outbound windows (__BcmClearOutbound).
+// 2. Install each firmware window (__BcmInstallOutbound).
+// Clearing first means settings left by earlier firmware cannot overlap the
+// new windows.
+static oserr_t
+__BcmWindows(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    oserr_t status;
+
+    TRACE("__BcmWindows(segment=%u, windows=%u)", firmware->Segment, firmware->WindowCount);
+
+    status = __BcmClearOutbound(bus);
+    if (status != OS_EOK) {
+        return status;
+    }
 
     // Outbound ranges must pass __BcmValidateOutbound before programming them.
     // Each range translates CPU physical addresses to PCI bus addresses when
     // the CPU reads or writes device memory.
     for (uint32_t index = 0; index < firmware->WindowCount; index++) {
-        const struct FdtPciWindow* window = &firmware->Windows[index];
-        uint64_t                   base = window->PhysicalBase >> BCM_PCIE_OUTBOUND_BLOCK_SHIFT;
-        uint64_t                   limit =
-            (window->PhysicalBase + window->Length - 1) >> BCM_PCIE_OUTBOUND_BLOCK_SHIFT;
-
-        status = BcmPciWrite(
-            bus,
-            BCM_PCIE_OUTBOUND_PCI + index * BCM_PCIE_OUTBOUND_STRIDE,
-            (uint32_t)window->BusBase,
-            4
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        status = BcmPciWrite(
-            bus,
-            BCM_PCIE_OUTBOUND_PCI + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
-            (uint32_t)(window->BusBase >> 32),
-            4
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        status = BcmPciWrite(
-            bus,
-            BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE,
-            (uint32_t)(base >> BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT),
-            4
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        status = BcmPciWrite(
-            bus,
-            BCM_PCIE_OUTBOUND_BASE_HIGH + index * BCM_PCIE_OUTBOUND_STRIDE + BCM_PCIE_REGISTER_HIGH_OFFSET,
-            (uint32_t)(limit >> BCM_PCIE_OUTBOUND_BLOCK_HIGH_SHIFT),
-            4
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        status = BcmPciWrite(
-            bus,
-            BCM_PCIE_OUTBOUND_BASE_LIMIT + index * BCM_PCIE_OUTBOUND_BASE_LIMIT_STRIDE,
-            ((uint32_t)base & BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK) << BCM_PCIE_OUTBOUND_BASE_SHIFT |
-                ((uint32_t)limit & BCM_PCIE_OUTBOUND_BLOCK_LOW_MASK) << BCM_PCIE_OUTBOUND_LIMIT_SHIFT,
-            4
-        );
+        status = __BcmInstallOutbound(bus, &firmware->Windows[index], index);
         if (status != OS_EOK) {
             return status;
         }
     }
-
     return OS_EOK;
 }
 
@@ -836,6 +869,109 @@ BcmPciGetVariant(
     }
 }
 
+// Checks the arguments, the host state, the register mapping and the
+// firmware ranges. Stores the variant and the Pi 4 DMA size order. Changes
+// nothing in the host or the hardware.
+static oserr_t
+__BcmCheckInitialize(
+    _In_  PciHost_t*                   bus,
+    _In_  struct BcmPciHost*           controller,
+    _In_  const struct FdtPciHost*     firmware,
+    _Out_ const struct BcmPciVariant** variant,
+    _Out_ unsigned int*                dmaOrder)
+{
+    oserr_t status;
+
+    // Check inputs and firmware ranges before changing the bus, so a bad
+    // description cannot leave the controller partly configured.
+    if (bus == NULL || controller == NULL || firmware == NULL) {
+        ERROR("__BcmCheckInitialize missing host, controller or firmware");
+        return OS_EINVALPARAMS;
+    }
+
+    *variant = BcmPciGetVariant(firmware->Type);
+    if (*variant == NULL) {
+        WARNING("__BcmCheckInitialize unsupported controller type %u", firmware->Type);
+        return OS_ENOTSUPPORTED;
+    }
+    
+    if (bus->OpContext != NULL || bus->Operations != NULL) {
+        WARNING("__BcmCheckInitialize host is already initialized");
+        return OS_EINVALPARAMS;
+    }
+
+    if (bus->IoSpace.Type != DeviceIoMemoryBased ||
+        bus->IoSpace.Access.Memory.Length < (*variant)->RegisterLength) {
+        ERROR("__BcmCheckInitialize missing or truncated register mapping");
+        return OS_EINVALPARAMS;
+    }
+
+    status = (*variant)->Validate(firmware, dmaOrder);
+    if (status != OS_EOK) {
+        ERROR("__BcmCheckInitialize variant->Validate failed: %u", status);
+        return status;
+    }
+
+    status = __BcmValidateOutbound(firmware);
+    if (status != OS_EOK) {
+        ERROR("__BcmCheckInitialize __BcmValidateOutbound failed: %u", status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Waits for the link, then sets up the bridge windows and marks the host
+// ready. Returns an error when the link stays down or the bridge windows
+// fail, and leaves the teardown to the caller.
+static oserr_t
+__BcmStartLink(
+    _In_ PciHost_t*               bus,
+    _In_ struct BcmPciHost*       controller,
+    _In_ const struct FdtPciHost* firmware)
+{
+    unsigned int attempt;
+    oserr_t      status;
+
+    // Keep configuration accesses disabled until the PCIe link is up. Allow
+    // twenty 5 ms waits for the link to start before failing setup.
+    for (attempt = 0; attempt <= BCM_PCIE_LINK_POLL_ATTEMPTS; attempt++) {
+        if (BcmPciLinkUp(bus)) {
+            // On the Pi 4 the reset clears the forwarding we programmed earlier,
+            // and then BAR0 cannot be placed. So the bridge windows are set up
+            // after the link is up, and the command bits are checked before we
+            // allow configuration access.
+            status = __BcmBridgeWindow(bus, firmware);
+            if (status != OS_EOK) {
+                ERROR("__BcmStartLink __BcmBridgeWindow failed: %u", status);
+                return status;
+            }
+
+            controller->State = BcmPciHostReady;
+            bus->Operations = &g_pciBcmOperations;
+            bus->Firmware = &controller->Firmware;
+
+            TRACE("__BcmStartLink segment %u link ready after %u polls",
+                firmware->Segment, attempt + 1);
+            return OS_EOK;
+        }
+        if (attempt == BCM_PCIE_LINK_POLL_ATTEMPTS) {
+            break;
+        }
+        BcmPciDelay(BCM_PCIE_LINK_POLL_MS);
+    }
+
+    ERROR("__BcmStartLink segment %u link did not come up", firmware->Segment);
+    return OS_EUNKNOWN;
+}
+
+// Steps:
+// 1. Check inputs and firmware ranges (__BcmCheckInitialize).
+// 2. Install the controller context in the host.
+// 3. Prepare the host, install outbound and inbound windows, and start the link.
+// 4. Wait for the link and finish setup (__BcmStartLink).
+// All checks run before anything changes, so a bad description cannot leave
+// the controller partly configured. A failure after step 2 tears the host
+// down again.
 oserr_t
 BcmPciInitialize(
     _InOut_ PciHost_t*               bus,
@@ -843,46 +979,14 @@ BcmPciInitialize(
     _In_    const struct FdtPciHost* firmware)
 {
     unsigned int                dmaOrder;
-    unsigned int                attempt;
     oserr_t                     status;
     const struct BcmPciVariant* variant;
     int                         lockStatus;
 
     TRACE("BcmPciInitialize(bus=%p, firmware=%p)", bus, firmware);
 
-    // Check inputs and firmware ranges before changing the bus, so a bad
-    // description cannot leave the controller partly configured.
-    if (bus == NULL || controller == NULL || firmware == NULL) {
-        ERROR("BcmPciInitialize missing host, controller or firmware");
-        return OS_EINVALPARAMS;
-    }
-
-    variant = BcmPciGetVariant(firmware->Type);
-    if (variant == NULL) {
-        WARNING("BcmPciInitialize unsupported controller type %u", firmware->Type);
-        return OS_ENOTSUPPORTED;
-    }
-    
-    if (bus->OpContext != NULL || bus->Operations != NULL) {
-        WARNING("BcmPciInitialize host is already initialized");
-        return OS_EINVALPARAMS;
-    }
-
-    if (bus->IoSpace.Type != DeviceIoMemoryBased ||
-        bus->IoSpace.Access.Memory.Length < variant->RegisterLength) {
-        ERROR("BcmPciInitialize missing or truncated register mapping");
-        return OS_EINVALPARAMS;
-    }
-
-    status = variant->Validate(firmware, &dmaOrder);
+    status = __BcmCheckInitialize(bus, controller, firmware, &variant, &dmaOrder);
     if (status != OS_EOK) {
-        ERROR("BcmPciInitialize variant->Validate failed: %u", status);
-        return status;
-    }
-
-    status = __BcmValidateOutbound(firmware);
-    if (status != OS_EOK) {
-        ERROR("BcmPciInitialize __BcmValidateOutbound failed: %u", status);
         return status;
     }
     
@@ -929,36 +1033,10 @@ BcmPciInitialize(
         goto failure;
     }
 
-    // Keep configuration accesses disabled until the PCIe link is up. Allow
-    // twenty 5 ms waits for the link to start before failing setup.
-    for (attempt = 0; attempt <= BCM_PCIE_LINK_POLL_ATTEMPTS; attempt++) {
-        if (BcmPciLinkUp(bus)) {
-            // On the Pi 4 the reset clears the forwarding we programmed earlier,
-            // and then BAR0 cannot be placed. So the bridge windows are set up
-            // after the link is up, and the command bits are checked before we
-            // allow configuration access.
-            status = __BcmBridgeWindow(bus, firmware);
-            if (status != OS_EOK) {
-                ERROR("BcmPciInitialize __BcmBridgeWindow failed: %u", status);
-                goto failure;
-            }
-
-            controller->State = BcmPciHostReady;
-            bus->Operations = &g_pciBcmOperations;
-            bus->Firmware = &controller->Firmware;
-
-            TRACE("BcmPciInitialize segment %u link ready after %u polls",
-                firmware->Segment, attempt + 1);
-            return OS_EOK;
-        }
-        if (attempt == BCM_PCIE_LINK_POLL_ATTEMPTS) {
-            break;
-        }
-        BcmPciDelay(BCM_PCIE_LINK_POLL_MS);
+    status = __BcmStartLink(bus, controller, firmware);
+    if (status == OS_EOK) {
+        return OS_EOK;
     }
-
-    ERROR("BcmPciInitialize segment %u link did not come up", firmware->Segment);
-    status = OS_EUNKNOWN;
 
 failure:
     // If teardown fails, the context stays installed so the caller can retry it.

@@ -22,7 +22,6 @@
  * linked nodes are not the driver's to control.
  *
  * DmHandleIoctl has already checked that the caller is the device's driver.
- * Every function here runs with the platform bus lock held.
  */
 
 #include <ddk/devices/supply.h>
@@ -59,22 +58,27 @@ __SupplyRequestName(
     return OS_EOK;
 }
 
+// The supply name a request gives, without the "-supply" suffix.
+struct __SupplyName {
+    const char* Name;
+    size_t      Length;
+};
+
 static int
 __SupplyEntryMatches(
     _In_ const struct FdtPlatformDependency* dependency,
-    _In_ uint32_t                            node,
-    _In_ const char*                         name,
-    _In_ size_t                              length)
+    _In_ void*                               context)
 {
-    const char* property = dependency->Property;
+    const struct __SupplyName* supply = context;
+    const char*                property = dependency->Property;
 
-    if (dependency->Kind != FdtPlatformSupply || dependency->Consumer != node || property == NULL) {
+    if (dependency->Kind != FdtPlatformSupply || property == NULL) {
         return 0;
     }
 
     // "vmmc" matches "vmmc-supply" and nothing else.
-    return strlen(property) == length + PLATFORM_SUPPLY_SUFFIX_LENGTH &&
-           !strncmp(property, name, length) && !strcmp(property + length, "-supply");
+    return strlen(property) == supply->Length + PLATFORM_SUPPLY_SUFFIX_LENGTH &&
+           !strncmp(property, supply->Name, supply->Length) && !strcmp(property + supply->Length, "-supply");
 }
 
 static oserr_t
@@ -84,22 +88,28 @@ __SupplyEntryFind(
     _In_  size_t                length,
     _Out_ uint32_t*             index)
 {
-    oserr_t status;
+    struct __SupplyName supply = { .Name = name, .Length = length };
 
-    status = PlatformPlanRequire(entry);
-    if (status != OS_EOK) {
-        ERROR("__SupplyEntryFind: node %u could not build its dependency plan (%u)",
-              entry->Firmware.FirmwareNode, status);
-        return status;
-    }
+    return PlatformPlanFindOwn(entry, __SupplyEntryMatches, &supply, index);
+}
 
-    for (uint32_t i = 0; i < entry->PlanCount; i++) {
-        if (__SupplyEntryMatches(&entry->Plan[i], entry->Firmware.FirmwareNode, name, length)) {
-            *index = i;
-            return OS_EOK;
-        }
+void
+PlatformSupplyChoicesFor(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal)
+{
+    if (entry->SupplyPrincipal != principal) {
+        entry->SupplyPrincipal = principal;
+        entry->SupplyManaged = 0;
     }
-    return OS_ENOENT;
+}
+
+void
+PlatformSupplyChoicesClear(
+    _InOut_ struct PlatformEntry* entry)
+{
+    entry->SupplyManaged = 0;
+    entry->SupplyPrincipal = UUID_INVALID;
 }
 
 static oserr_t
@@ -115,15 +125,125 @@ __SupplyRecordManaged(
         return OS_EBUSY;
     }
 
-    // Choices of an earlier driver of this device do not carry over.
-    if (entry->SupplyPrincipal != principal) {
-        entry->SupplyPrincipal = principal;
-        entry->SupplyManaged = 0;
-    }
+    PlatformSupplyChoicesFor(entry, principal);
     entry->SupplyManaged |= 1U << index;
     return OS_EOK;
 }
 
+// Checks the buffer, the supply name and the value of each operation.
+// Stores the name length in nameLength. Changes nothing.
+static oserr_t
+__SupplyCheckRequest(
+    _In_  struct PlatformEntry* entry,
+    _In_  void*                 buffer,
+    _In_  size_t                length,
+    _Out_ size_t*               nameLength)
+{
+    struct DeviceSupplyRequest* request = buffer;
+    int                         valueValid;
+    oserr_t                     status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceSupplyRequest)) {
+        ERROR("__SupplyCheckRequest: node %u has invalid buffer %p length %zu (%u)",
+              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    status = __SupplyRequestName(request, nameLength);
+    if (status != OS_EOK) {
+        ERROR("__SupplyCheckRequest: node %u request has an invalid supply name (%u)",
+              entry->Firmware.FirmwareNode, status);
+        return status;
+    }
+
+    // Check each operation's argument before anything is looked up.
+    switch (request->Operation) {
+        case DeviceSupplyOperationManage:
+        case DeviceSupplyOperationGetVoltage:
+            valueValid = request->Value == 0;
+            break;
+        case DeviceSupplyOperationSetState:
+            valueValid = request->Value <= 1;
+            break;
+        case DeviceSupplyOperationSetVoltage:
+            valueValid = request->Value != 0;
+            break;
+        default:
+            valueValid = 0;
+            break;
+    }
+    if (!valueValid) {
+        ERROR("__SupplyCheckRequest: node %u supply %s has invalid operation %u value %u (%u)",
+              entry->Firmware.FirmwareNode, request->Name, request->Operation, request->Value, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+// Runs a checked supply operation on plan entry index. A voltage read
+// stores the result in request->Value.
+static oserr_t
+__SupplyRunOperation(
+    _InOut_ struct PlatformEntry*       entry,
+    _In_    uuid_t                      principal,
+    _InOut_ struct DeviceSupplyRequest* request,
+    _In_    uint32_t                    index)
+{
+    uint32_t microvolts;
+    oserr_t  status;
+
+    switch (request->Operation) {
+        case DeviceSupplyOperationManage:
+            status = __SupplyRecordManaged(entry, principal, index);
+            if (status != OS_EOK) {
+                WARNING("__SupplyRunOperation: node %u supply %s could not be marked as managed (%u)",
+                        entry->Firmware.FirmwareNode, request->Name, status);
+                return status;
+            }
+            return OS_EOK;
+
+        case DeviceSupplyOperationSetState:
+            status = PlatformPreparedSupplySwitch(entry, principal, index, (int)request->Value);
+            if (status != OS_EOK) {
+                WARNING("__SupplyRunOperation: node %u supply %s could not be switched %s (%u)",
+                        entry->Firmware.FirmwareNode, request->Name, request->Value ? "on" : "off", status);
+                return status;
+            }
+            return OS_EOK;
+
+        case DeviceSupplyOperationGetVoltage:
+            status = PlatformPreparedSupplyVoltage(entry, principal, index, &microvolts);
+            if (status != OS_EOK) {
+                WARNING("__SupplyRunOperation: node %u supply %s voltage could not be read (%u)",
+                        entry->Firmware.FirmwareNode, request->Name, status);
+                return status;
+            }
+            request->Value = microvolts;
+            return OS_EOK;
+
+        case DeviceSupplyOperationSetVoltage:
+            status = PlatformPreparedSupplySetVoltage(entry, principal, index, request->Value, request->Value);
+            if (status != OS_EOK) {
+                WARNING("__SupplyRunOperation: node %u supply %s could not be set to %u uV (%u)",
+                        entry->Firmware.FirmwareNode, request->Name, request->Value, status);
+                return status;
+            }
+            return OS_EOK;
+
+        default:
+            // The argument check above rejects every other operation.
+            ERROR("__SupplyRunOperation: node %u supply %s has unknown operation %u",
+                  entry->Firmware.FirmwareNode, request->Name, request->Operation);
+            return OS_EINVALPARAMS;
+    }
+}
+
+// Steps:
+// 1. Check the request (__SupplyCheckRequest).
+// 2. Check that this driver prepared the device, except for the opt-out.
+// 3. Find the supply in the plan.
+// 4. Run the operation (__SupplyRunOperation).
+// Nothing is looked up or changed before the request is checked.
 oserr_t
 PlatformSupplyControl(
     _InOut_ struct PlatformEntry* entry,
@@ -134,41 +254,10 @@ PlatformSupplyControl(
     struct DeviceSupplyRequest* request = buffer;
     size_t                      nameLength;
     uint32_t                    index;
-    uint32_t                    microvolts;
     oserr_t                     status;
 
-    if (buffer == NULL || length != sizeof(struct DeviceSupplyRequest)) {
-        ERROR("PlatformSupplyControl: node %u has invalid buffer %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    status = __SupplyRequestName(request, &nameLength);
+    status = __SupplyCheckRequest(entry, buffer, length, &nameLength);
     if (status != OS_EOK) {
-        ERROR("PlatformSupplyControl: node %u request has an invalid supply name (%u)",
-              entry->Firmware.FirmwareNode, status);
-        return status;
-    }
-
-    // Check each operation's argument before anything is looked up.
-    switch (request->Operation) {
-        case DeviceSupplyOperationManage:
-        case DeviceSupplyOperationGetVoltage:
-            status = request->Value == 0 ? OS_EOK : OS_EINVALPARAMS;
-            break;
-        case DeviceSupplyOperationSetState:
-            status = request->Value <= 1 ? OS_EOK : OS_EINVALPARAMS;
-            break;
-        case DeviceSupplyOperationSetVoltage:
-            status = request->Value != 0 ? OS_EOK : OS_EINVALPARAMS;
-            break;
-        default:
-            status = OS_EINVALPARAMS;
-            break;
-    }
-    if (status != OS_EOK) {
-        ERROR("PlatformSupplyControl: node %u supply %s has invalid operation %u value %u (%u)",
-              entry->Firmware.FirmwareNode, request->Name, request->Operation, request->Value, status);
         return status;
     }
 
@@ -187,48 +276,5 @@ PlatformSupplyControl(
         return status;
     }
 
-    switch (request->Operation) {
-        case DeviceSupplyOperationManage:
-            status = __SupplyRecordManaged(entry, principal, index);
-            if (status != OS_EOK) {
-                WARNING("PlatformSupplyControl: node %u supply %s could not be marked as managed (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, status);
-                return status;
-            }
-            return OS_EOK;
-
-        case DeviceSupplyOperationSetState:
-            status = PlatformPreparedSupplySwitch(entry, principal, index, (int)request->Value);
-            if (status != OS_EOK) {
-                WARNING("PlatformSupplyControl: node %u supply %s could not be switched %s (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, request->Value ? "on" : "off", status);
-                return status;
-            }
-            return OS_EOK;
-
-        case DeviceSupplyOperationGetVoltage:
-            status = PlatformPreparedSupplyVoltage(entry, principal, index, &microvolts);
-            if (status != OS_EOK) {
-                WARNING("PlatformSupplyControl: node %u supply %s voltage could not be read (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, status);
-                return status;
-            }
-            request->Value = microvolts;
-            return OS_EOK;
-
-        case DeviceSupplyOperationSetVoltage:
-            status = PlatformPreparedSupplySetVoltage(entry, principal, index, request->Value, request->Value);
-            if (status != OS_EOK) {
-                WARNING("PlatformSupplyControl: node %u supply %s could not be set to %u uV (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, request->Value, status);
-                return status;
-            }
-            return OS_EOK;
-
-        default:
-            // The argument check above rejects every other operation.
-            ERROR("PlatformSupplyControl: node %u supply %s has unknown operation %u",
-                  entry->Firmware.FirmwareNode, request->Name, request->Operation);
-            return OS_EINVALPARAMS;
-    }
+    return __SupplyRunOperation(entry, principal, request, index);
 }

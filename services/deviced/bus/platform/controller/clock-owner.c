@@ -20,29 +20,14 @@
  * owner. Its operations forward to the controller driver through the clock
  * controller contract. They count the users of each clock, so a clock that
  * deviced started is stopped again when its last user is gone.
- *
- * Everything here runs with the platform bus lock held.
  */
 
 #include <ddk/utils.h>
 
 #include <bus/platform/records.h>
+#include <bus/platform/controller/calls.h>
 #include <bus/platform/controller/record.h>
 #include <bus/platform/owners/owner-list.h>
-
-// Result of a clock request, as the clock owner passes it on. A driver reads
-// OS_ENOTSUPPORTED from DeviceClockGetRate as "the owner cannot report a
-// rate", and deviced uses it in DevicePrepare for a dependency without an
-// owner. A clock controller driver that fails a request with that code has
-// failed, so it becomes OS_EDEVFAULT. Every other code is passed on.
-static oserr_t
-__ClockChecked(
-    _In_ struct PlatformController* controller,
-    _In_ oserr_t                    status)
-{
-    status = PlatformControllerCheckResult(controller, status);
-    return status == OS_ENOTSUPPORTED ? OS_EDEVFAULT : status;
-}
 
 static struct PlatformControllerClockState*
 __ClockState(
@@ -127,21 +112,20 @@ __ClockAcquire(
     // Only the first user looks at the clock. Later users share its state.
     // The slot leaves PlatformControllerClockFree only once nothing can fail.
     if (state->State == PlatformControllerClockFree) {
-        status = __ClockChecked(
-            controller,
-            PlatformControllerClockGetEnabled(&controller->Target, clock, &enabled)
-        );
+        // A driver reads OS_ENOTSUPPORTED from an owner as "the owner cannot
+        // do that". A clock driver failing a request with that code has
+        // failed, so PlatformOwnerDriverResult reports OS_EDEVFAULT.
+        status = PlatformControllerClockGetEnabled(controller, clock, &enabled);
         if (status != OS_EOK) {
+            status = PlatformOwnerDriverResult(status);
             ERROR("__ClockAcquire: clock %u state could not be read (%u)", clock, status);
             return status;
         }
 
         if (!enabled) {
-            status = __ClockChecked(
-                controller,
-                PlatformControllerClockSetEnabled(&controller->Target, clock, 1)
-            );
+            status = PlatformControllerClockSetEnabled(controller, clock, 1);
             if (status != OS_EOK) {
+                status = PlatformOwnerDriverResult(status);
                 ERROR("__ClockAcquire: clock %u could not be started (%u)", clock, status);
                 return status;
             }
@@ -170,10 +154,9 @@ __ClockRelease(
     // before deviced touched it keeps running.
     if (state->Users == 1 && state->State == PlatformControllerClockStarted &&
         controller->State == PlatformControllerWorking) {
-        status = PlatformControllerCheckResult(
-            controller,
-            PlatformControllerClockSetEnabled(&controller->Target, state->Clock, 0)
-        );
+        // The release passes the driver's code on unchanged. It only decides
+        // whether the token stays for a retry.
+        status = PlatformControllerClockSetEnabled(controller, state->Clock, 0);
 
         // A gone driver cannot stop the clock any more. Finish the release so
         // the consumer can stop. Other errors keep the token for a retry.
@@ -198,14 +181,14 @@ __ClockRate(
 {
     struct PlatformControllerClockNode*  node = context;
     struct PlatformControllerClockState* state = token;
+    oserr_t                              status;
 
-    if (node->Controller->State == PlatformControllerEnded) {
-        return OS_ENOTCONNECTED;
+    // An ended controller answers OS_ENOTCONNECTED from the request layer.
+    status = PlatformControllerClockGetRate(node->Controller, state->Clock, rate);
+    if (status != OS_EOK) {
+        return PlatformOwnerDriverResult(status);
     }
-    return __ClockChecked(
-        node->Controller,
-        PlatformControllerClockGetRate(&node->Controller->Target, state->Clock, rate)
-    );
+    return OS_EOK;
 }
 
 static const struct PlatformDependencyOperations g_controllerClockOperations = {

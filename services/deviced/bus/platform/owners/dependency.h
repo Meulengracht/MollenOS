@@ -40,13 +40,35 @@
 struct PlatformBus;
 
 /**
+ * @brief Pass on the result of a request to a controller driver as an owner
+ * result. To a caller of an owner operation, OS_ENOTSUPPORTED means "this
+ * owner cannot do that", and deviced uses it for a dependency without an
+ * owner. A driver that fails a request with that code has failed, so it
+ * becomes OS_EDEVFAULT. Every other code is passed on as it is.
+ *
+ * @param status Result of a PlatformController* or PlatformGpio* request.
+ * @return status, with OS_ENOTSUPPORTED replaced by OS_EDEVFAULT.
+ */
+static inline oserr_t
+PlatformOwnerDriverResult(
+    _In_ oserr_t status)
+{
+    if (status == OS_ENOTSUPPORTED) {
+        return OS_EDEVFAULT;
+    }
+    return status;
+}
+
+/**
  * @brief Hardware operations for a clock, reset, power or supply dependency.
  * Acquire returns a token only on success and undoes all changes on failure.
  * Release consumes the token only on success. Errors leave it valid for retry.
  * The callbacks handle resources shared between tokens. For example, a clock
  * must stay enabled until its last user releases it.
- * Callbacks run under the platform bus lock: they may block, but must not call
- * platform APIs or acquire locks that call back into the bus. Context and the
+ * Callbacks run under the platform bus lock. They may block, and they may call
+ * the platform functions that expect that lock, such as PlatformGpio* in
+ * controller/gpio.h. They must not call a function that takes the bus lock
+ * itself, nor take a lock that calls back into the bus. Context and the
  * operations table must remain valid until registration ends. Firmware code
  * interprets property bytes before passing validated selectors to callbacks.
  *
@@ -164,6 +186,7 @@ struct PlatformDependencyOperations {
 
 /**
  * @brief Register the runtime owner of one hardware dependency node.
+ * Takes Bus->Lock itself.
  * Registration does not acquire resources. Devices that were held back only
  * because this node had no owner are handed to their drivers afterwards, from
  * a separate job. A failed DevicePrepare can be retried after the required
@@ -184,6 +207,7 @@ PlatformDependencyRegister(
 
 /**
  * @brief Remove a dependency owner only after all of its tokens are released.
+ * Takes Bus->Lock itself.
  * Callers must serialize this operation with final bus destruction. Free the
  * hardware context only after successful removal.
  *

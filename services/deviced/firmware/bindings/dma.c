@@ -333,32 +333,62 @@ __PlatformCollectRam(
     }
 }
 
-oserr_t
-FdtPlatformDma(
-    _In_  const struct FdtTree* tree,
-    _In_  uint32_t              node,
-    _Out_ FdtDmaMap_t*          map)
+// Logs why a node on the path from the device to the root cannot do direct
+// DMA, and returns the status for it: OS_ENOENT for a disabled node,
+// OS_ENOTSUPPORTED for every other known reason. An unknown reason returns
+// OS_EOK, and the walk goes on as it always has.
+static oserr_t
+__PlatformDmaIndirect(
+    _In_ uint32_t                   node,
+    _In_ const struct FdtResources* resource,
+    _In_ enum FdtDmaIndirectReason  reason)
 {
-    const struct FdtResources* parentNodes[FDT_MAX_DEPTH];
-    const struct FdtResources* resource = FdtTreeNode(tree, node);
-    FdtDmaMap_t                result;
-    uint32_t                   count = 0;
-    oserr_t                    status;
-    struct __PlatformRam       ram = { 0 };
-
-    FdtDmaBusWindows_t ranges = {
-        .State = FdtDmaPropertyIdentity,
-        .ChildLimit = UINT64_MAX
-    };
-
-    if (resource == NULL) {
-        ERROR("FdtPlatformDma: node %u does not exist", node);
-        return OS_ENOENT;
+    switch (reason) {
+        case FdtDmaIndirectDisabled:
+            TRACE("__PlatformDmaIndirect: node %u or one of its parents is disabled (seen at node %u)",
+                  node, resource->NodeOffset);
+            return OS_ENOENT;
+        case FdtDmaIndirectIommu:
+            ERROR("__PlatformDmaIndirect: node %u is translated by an IOMMU at node %u",
+                  node, resource->NodeOffset);
+            return OS_ENOTSUPPORTED;
+        case FdtDmaIndirectDmaParent:
+            ERROR("__PlatformDmaIndirect: node %u uses dma-parent at node %u",
+                  node, resource->NodeOffset);
+            return OS_ENOTSUPPORTED;
+        case FdtDmaIndirectMemoryRegion:
+            ERROR("__PlatformDmaIndirect: node %u uses memory-region at node %u",
+                  node, resource->NodeOffset);
+            return OS_ENOTSUPPORTED;
+        case FdtDmaIndirectFirmwareBus:
+        case FdtDmaIndirectNotSimpleBus:
+            ERROR("__PlatformDmaIndirect: node %u has a non simple-bus parent %u",
+                  node, resource->NodeOffset);
+            return OS_ENOTSUPPORTED;
+        case FdtDmaIndirectPci:
+            ERROR("__PlatformDmaIndirect: node %u is or sits below PCI node %u",
+                  node, resource->NodeOffset);
+            return OS_ENOTSUPPORTED;
     }
+    return OS_EOK;
+}
 
-    // Walk up from the device to the root first so every node on the path is
-    // checked before any RAM translation begins. PCI and IOMMU paths need
-    // separate setup that simple-bus dma-ranges cannot describe.
+// Walks up from the device to the root and checks that every node on the
+// path allows direct DMA. pathNodes receives the path, the device at index 0
+// and the root at index count - 1.
+static oserr_t
+__PlatformDmaPath(
+    _In_  const struct FdtTree*      tree,
+    _In_  uint32_t                   node,
+    _In_  const struct FdtResources* resource,
+    _Out_ const struct FdtResources* pathNodes[FDT_MAX_DEPTH],
+    _Out_ uint32_t*                  countOut)
+{
+    uint32_t count = 0;
+    oserr_t  status;
+
+    // PCI and IOMMU paths need separate setup that simple-bus dma-ranges
+    // cannot describe.
     while (resource != NULL) {
         const struct FdtResources* parent;
         enum FdtDmaIndirectReason  reason;
@@ -366,13 +396,13 @@ FdtPlatformDma(
         bool                       direct;
 
         if (count == FDT_MAX_DEPTH) {
-            ERROR("FdtPlatformDma: node %u is nested deeper than %u levels",
+            ERROR("__PlatformDmaPath: node %u is nested deeper than %u levels",
                   node, (uint32_t)FDT_MAX_DEPTH);
             return OS_EINVALPARAMS;
         }
 
         if (resource->Malformed || resource->ParentMalformed) {
-            ERROR("FdtPlatformDma: node %u has a malformed parent %u",
+            ERROR("__PlatformDmaPath: node %u has a malformed parent %u",
                   node, resource->NodeOffset);
             return OS_EINVALPARAMS;
         }
@@ -385,79 +415,86 @@ FdtPlatformDma(
         direct = count == 0 ? FdtDmaDeviceIsDirect(&description, &reason) :
                               FdtDmaBusIsDirect(&description, &reason);
         if (!direct) {
-            switch (reason) {
-                case FdtDmaIndirectDisabled:
-                    TRACE("FdtPlatformDma: node %u or one of its parents is disabled (seen at node %u)",
-                          node, resource->NodeOffset);
-                    return OS_ENOENT;
-                case FdtDmaIndirectIommu:
-                    ERROR("FdtPlatformDma: node %u is translated by an IOMMU at node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectDmaParent:
-                    ERROR("FdtPlatformDma: node %u uses dma-parent at node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectMemoryRegion:
-                    ERROR("FdtPlatformDma: node %u uses memory-region at node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectFirmwareBus:
-                case FdtDmaIndirectNotSimpleBus:
-                    ERROR("FdtPlatformDma: node %u has a non simple-bus parent %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
-                case FdtDmaIndirectPci:
-                    ERROR("FdtPlatformDma: node %u is or sits below PCI node %u",
-                          node, resource->NodeOffset);
-                    return OS_ENOTSUPPORTED;
+            status = __PlatformDmaIndirect(node, resource, reason);
+            if (status != OS_EOK) {
+                return status;
             }
         }
 
-        parentNodes[count++] = resource;
+        pathNodes[count++] = resource;
         resource = parent;
     }
 
-    // Start with physical RAM ranges from /memory nodes. Bus windows can also
-    // cover device registers or empty address space, which cannot hold DMA data.
+    *countOut = count;
+    return OS_EOK;
+}
+
+// Collects the RAM ranges from the /memory nodes and composes them with the
+// identity bus window. Bus windows can also cover device registers or empty
+// address space, which cannot hold DMA data.
+static oserr_t
+__PlatformDmaRam(
+    _In_    const struct FdtTree* tree,
+    _In_    uint32_t              node,
+    _InOut_ FdtDmaBusWindows_t*   ranges,
+    _Out_   FdtDmaMap_t*          result)
+{
+    struct __PlatformRam ram = { 0 };
+    oserr_t              status;
+
     status = FdtWalkResources(tree, __PlatformCollectRam, &ram);
     if (status != OS_EOK) {
-        ERROR("FdtPlatformDma: node %u could not walk the tree for RAM (%u)", node, status);
+        ERROR("__PlatformDmaRam: node %u could not walk the tree for RAM (%u)", node, status);
         return status;
     }
 
     if (ram.Status != OS_EOK) {
-        ERROR("FdtPlatformDma: node %u found unusable RAM ranges (%u)", node, ram.Status);
+        ERROR("__PlatformDmaRam: node %u found unusable RAM ranges (%u)", node, ram.Status);
         return ram.Status;
     }
     
     if (!ram.Map.Count) {
-        ERROR("FdtPlatformDma: node %u found no RAM ranges", node);
+        ERROR("__PlatformDmaRam: node %u found no RAM ranges", node);
         return OS_ENOENT;
     }
 
     // Validate and sort the RAM ranges before stepping through bus windows.
-    status = FdtDmaCompose(&ranges, &ram.Map, &result);
+    status = FdtDmaCompose(ranges, &ram.Map, result);
     if (status != OS_EOK) {
-        ERROR("FdtPlatformDma: node %u could not compose the RAM ranges (%u)", node, status);
+        ERROR("__PlatformDmaRam: node %u could not compose the RAM ranges (%u)", node, status);
         return status;
     }
+    return OS_EOK;
+}
 
-    // Apply bus dma-ranges from the outermost bus under the root down to the
-    // device's own parent bus. parentNodes[count - 1] is the root (no parent),
-    // and parentNodes[0] is the leaf device, so buses sit at indices
-    // count - 2 down to 1 (visited here as parentNodes[i - 1]).
+// Applies the dma-ranges of every bus on the path to the RAM ranges, from the
+// outermost bus under the root down to the device's own parent bus.
+static oserr_t
+__PlatformDmaApplyBuses(
+    _In_    const struct FdtTree*      tree,
+    _In_    uint32_t                   node,
+    _In_    const struct FdtResources* pathNodes[FDT_MAX_DEPTH],
+    _In_    uint32_t                   count,
+    _InOut_ FdtDmaBusWindows_t*        ranges,
+    _InOut_ FdtDmaMap_t*               result)
+{
+    const struct FdtResources* resource;
+    oserr_t                    status;
+
+    // pathNodes[count - 1] is the root (no parent), and pathNodes[0] is the
+    // leaf device, so buses sit at indices count - 2 down to 1 (visited here
+    // as pathNodes[i - 1]).
     for (uint32_t i = count - 1; i > 1; i--) {
-        resource = parentNodes[i - 1];
+        resource = pathNodes[i - 1];
 
         status = FdtDecodeDmaRanges(
             resource,
             FdtDmaAddressSimple,
             FdtDmaAddressSimple,
-            &ranges
+            ranges
         );
         if (status != OS_EOK) {
-            ERROR("FdtPlatformDma: node %u could not decode dma-ranges of parent %u (%u)",
+            ERROR("__PlatformDmaApplyBuses: node %u could not decode dma-ranges of parent %u (%u)",
                   node, resource->NodeOffset, status);
             return status;
         }
@@ -465,27 +502,69 @@ FdtPlatformDma(
         // When a bus has no dma-ranges property, only a three-node path
         // (root -> bus -> device, so count == 3 and i == 2) can ask for a
         // board fallback route.
-        if (ranges.State == FdtDmaPropertyAbsent) {
+        if (ranges->State == FdtDmaPropertyAbsent) {
             if (count != 3 || i != 2) {
-                ERROR("FdtPlatformDma: node %u has no DMA route through parent %u",
+                ERROR("__PlatformDmaApplyBuses: node %u has no DMA route through parent %u",
                       node, resource->NodeOffset);
                 return OS_ENOTSUPPORTED;
             }
 
-            status = FdtBoardDmaRanges(tree, node, &ranges);
+            status = FdtBoardDmaRanges(tree, node, ranges);
             if (status != OS_EOK) {
-                ERROR("FdtPlatformDma: node %u has no DMA route through parent %u (%u)",
+                ERROR("__PlatformDmaApplyBuses: node %u has no DMA route through parent %u (%u)",
                       node, resource->NodeOffset, status);
                 return status;
             }
         }
 
-        status = FdtDmaCompose(&ranges, &result, &result);
+        status = FdtDmaCompose(ranges, result, result);
         if (status != OS_EOK) {
-            ERROR("FdtPlatformDma: node %u could not apply dma-ranges of parent %u (%u)",
+            ERROR("__PlatformDmaApplyBuses: node %u could not apply dma-ranges of parent %u (%u)",
                   node, resource->NodeOffset, status);
             return status;
         }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+FdtPlatformDma(
+    _In_  const struct FdtTree* tree,
+    _In_  uint32_t              node,
+    _Out_ FdtDmaMap_t*          map)
+{
+    const struct FdtResources* pathNodes[FDT_MAX_DEPTH];
+    const struct FdtResources* resource = FdtTreeNode(tree, node);
+    FdtDmaMap_t                result;
+    uint32_t                   count = 0;
+    oserr_t                    status;
+
+    FdtDmaBusWindows_t ranges = {
+        .State = FdtDmaPropertyIdentity,
+        .ChildLimit = UINT64_MAX
+    };
+
+    if (resource == NULL) {
+        ERROR("FdtPlatformDma: node %u does not exist", node);
+        return OS_ENOENT;
+    }
+
+    // Check the whole path from the device to the root before any RAM
+    // translation begins. Then start from the RAM ranges, and narrow them
+    // through each bus from the root down to the device.
+    status = __PlatformDmaPath(tree, node, resource, pathNodes, &count);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __PlatformDmaRam(tree, node, &ranges, &result);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __PlatformDmaApplyBuses(tree, node, pathNodes, count, &ranges, &result);
+    if (status != OS_EOK) {
+        return status;
     }
 
     *map = result;

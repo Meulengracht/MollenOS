@@ -144,9 +144,10 @@ PlatformPrepareDma(
 
     // Driver queries pass a process ID (principal), so verify that this process
     // already prepared the device before letting it start DMA. Internal callers
-    // can pass UUID_INVALID once they have done their own checks.
+    // can pass UUID_INVALID once they have done their own checks. The device
+    // is known to be prepared here, so the answer is OS_EOK or OS_EPERMISSIONS.
     if (principal != UUID_INVALID) {
-        status = PlatformDeviceSetStage(entry, principal, DevicePrepare);
+        status = PlatformRequirePreparedBy(entry, principal, "DMA request");
         if (status != OS_EOK) {
             ERROR("PlatformPrepareDma: node %u preparation for principal %u failed (%u)",
                   entry->Firmware.FirmwareNode, principal, status);
@@ -179,4 +180,11 @@ PlatformReleaseDma(
     usched_mtx_lock(&entry->Bus->Lock);
     entry->DmaReferences--;
     usched_mtx_unlock(&entry->Bus->Lock);
+}
+
+int
+PlatformDmaInUse(
+    _In_ const struct PlatformEntry* entry)
+{
+    return entry->DmaReferences != 0;
 }

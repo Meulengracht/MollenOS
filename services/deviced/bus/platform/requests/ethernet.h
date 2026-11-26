@@ -28,7 +28,7 @@
  * cannot drive a PHY reset GPIO, so a MAC whose firmware node names one is
  * refused. Its PHY could otherwise stay in reset. Every other device passes.
  *
- * @param entry Device that is about to be prepared. The caller must hold Bus->Lock.
+ * @param entry Device that is about to be prepared.
  * @return OS_EOK, OS_ENOTSUPPORTED for a MAC with a PHY reset GPIO, or the
  *         error of decoding the MAC's firmware description.
  */
@@ -39,7 +39,7 @@ PlatformEthernetCheckPrepare(
 /**
  * @brief Validate a prepared MAC's PHY reset request.
  *
- * @param entry Prepared native MAC. The caller must hold Bus->Lock.
+ * @param entry Prepared native MAC.
  * @param principal Verified process that prepared the device.
  * @param buffer Reserved uint32_t, which must be zero.
  * @param length Exact buffer size.

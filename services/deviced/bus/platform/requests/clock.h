@@ -23,7 +23,7 @@
 #include <bus/platform/records.h>
 
 /**
- * @brief Handle OSIOCTLREQUEST_CLOCK_RATE. The caller must hold Bus->Lock.
+ * @brief Handle OSIOCTLREQUEST_CLOCK_RATE.
  *
  * @param entry Device whose clock is named.
  * @param principal Verified process identity, already checked as the device's driver.

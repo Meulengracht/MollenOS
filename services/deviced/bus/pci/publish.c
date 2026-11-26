@@ -489,8 +489,45 @@ PciUnpublishDevice(
     return OS_EOK;
 }
 
-void
-PciPublishDevice(
+// Step 1. Refuses a host that is being removed, a host whose scan failed and
+// a device that is not the host root. Returns nonzero to go on, or zero with
+// result filled in.
+static int
+__PciPublishCheckHost(
+    _In_  PciDevice_t*            device,
+    _Out_ struct DmStartupResult* result)
+{
+    if (device->Host->Status.State == PciHostRemoving) {
+        TRACE("__PciPublishCheckHost: host %u segment %u removal pending (%u)",
+            device->Host->Identification.HostId, device->Host->Identification.Segment, OS_EBUSY);
+        __DmStartupRetryResult(OS_EBUSY, result);
+        return 0;
+    }
+    if (device->Host->Status.State == PciHostScanIncomplete) {
+        ERROR("__PciPublishCheckHost: scan failed for host %u segment %u (%u)",
+            device->Host->Identification.HostId, device->Host->Identification.Segment,
+            device->Host->Status.Error);
+        __DmStartupFromStatus(device->Host->Status.Error, result);
+        return 0;
+    }
+
+    // Publication must cover the whole host before any driver can start.
+    if (device->Parent != NULL) {
+        WARNING("__PciPublishCheckHost: device %u at %u:%u:%u.%u is not a host root (%u)",
+            device->DeviceId, device->Host->Identification.Segment,
+            device->Bus, device->Slot, device->Function, OS_EINVALPARAMS);
+        __DmStartupFromStatus(OS_EINVALPARAMS, result);
+        return 0;
+    }
+    return 1;
+}
+
+// Step 3. Registers the complete host in a collecting group: BAR assignment,
+// attachments, the descriptions, then the end of the group. If adding a
+// description fails, the partial group is removed. Returns nonzero to go on,
+// or zero with result filled in.
+static int
+__PciPublishRegister(
     _In_  PciDevice_t*            device,
     _Out_ struct DmStartupResult* result)
 {
@@ -499,96 +536,60 @@ PciPublishDevice(
     oserr_t                    status;
     oserr_t                    cleanup;
 
+    status = PciAssignHostBars(device);
+    if (status != OS_EOK) {
+        __DmStartupFromStatus(status, result);
+        return 0;
+    }
+
+    // Finish attaching children before adding their descriptions to the group.
+    status = __PciRetryAttachments(device);
+    if (status != OS_EOK) {
+        __DmStartupFromStatus(status, result);
+        return 0;
+    }
+
+    status = __PciStagePublication(device);
+    if (status != OS_EOK) {
+        // Removal preparation may fail before DmPublicationRemove runs.
+        // Mark cleanup pending so a retry removes the partial tree first.
+        publication->Cleanup = PciPublicationCleanupPending;
+
+        cleanup = PciUnpublishDevice(device);
+        if (cleanup != OS_EOK) {
+            __DmStartupRetryResult(cleanup, result);
+            return 0;
+        }
+
+        __DmStartupFromStatus(status, result);
+        return 0;
+    }
+
+    status = DmPublicationFinish(group);
+    if (status != OS_EOK) {
+        ERROR("__PciPublishRegister: DmPublicationFinish failed for host %u segment %u (%u)",
+            device->Host->Identification.HostId, device->Host->Identification.Segment, status);
+        __DmStartupFromStatus(status, result);
+        return 0;
+    }
+    return 1;
+}
+
+// Step 5. Finds the message interrupt controller of the host, once, when the
+// platform supports message interrupts. A controller that has not registered
+// yet asks for a retry. Returns nonzero to go on, or zero with result filled in.
+static int
+__PciPublishResolveController(
+    _In_  PciDevice_t*            device,
+    _Out_ struct DmStartupResult* result)
+{
+    oserr_t status;
+
     InterruptMessageControllerIdentity_t query = {
         .Version = 1,
         .Kind = InterruptMessageControllerKindPlatform
     };
 
-    TRACE("PciPublishDevice(host=%u)", device->Host->Identification.HostId);
-
-    if (device->Host->Status.State == PciHostRemoving) {
-        TRACE("PciPublishDevice: host %u segment %u removal pending (%u)",
-            device->Host->Identification.HostId, device->Host->Identification.Segment, OS_EBUSY);
-        __DmStartupRetryResult(OS_EBUSY, result);
-        return;
-    }
-    if (device->Host->Status.State == PciHostScanIncomplete) {
-        ERROR("PciPublishDevice: scan failed for host %u segment %u (%u)",
-            device->Host->Identification.HostId, device->Host->Identification.Segment,
-            device->Host->Status.Error);
-        __DmStartupFromStatus(device->Host->Status.Error, result);
-        return;
-    }
-
-    // Publication must cover the whole host before any driver can start.
-    if (device->Parent != NULL) {
-        WARNING("PciPublishDevice: device %u at %u:%u:%u.%u is not a host root (%u)",
-            device->DeviceId, device->Host->Identification.Segment,
-            device->Bus, device->Slot, device->Function, OS_EINVALPARAMS);
-        __DmStartupFromStatus(OS_EINVALPARAMS, result);
-        return;
-    }
-
-    // Finish removing the old group before adding descriptions for a new attempt.
-    if (publication->Cleanup == PciPublicationCleanupPending) {
-        status = PciUnpublishDevice(device);
-        if (status != OS_EOK) {
-            __DmStartupRetryResult(status, result);
-            return;
-        }
-    }
-
-    // Register the complete host before preparing shared hardware. If adding a
-    // description fails, remove the partial group. Hardware preparation failures
-    // leave the descriptions registered so a retry can use the same IDs.
-    if (group->State == DmPublicationCollecting) {
-        status = PciAssignHostBars(device);
-        if (status != OS_EOK) {
-            __DmStartupFromStatus(status, result);
-            return;
-        }
-
-        // Finish attaching children before adding their descriptions to the group.
-        status = __PciRetryAttachments(device);
-        if (status != OS_EOK) {
-            __DmStartupFromStatus(status, result);
-            return;
-        }
-
-        status = __PciStagePublication(device);
-        if (status != OS_EOK) {
-            // Removal preparation may fail before DmPublicationRemove runs.
-            // Mark cleanup pending so a retry removes the partial tree first.
-            publication->Cleanup = PciPublicationCleanupPending;
-
-            cleanup = PciUnpublishDevice(device);
-            if (cleanup != OS_EOK) {
-                __DmStartupRetryResult(cleanup, result);
-                return;
-            }
-
-            __DmStartupFromStatus(status, result);
-            return;
-        }
-
-        status = DmPublicationFinish(group);
-        if (status != OS_EOK) {
-            ERROR("PciPublishDevice: DmPublicationFinish failed for host %u segment %u (%u)",
-                device->Host->Identification.HostId, device->Host->Identification.Segment, status);
-            __DmStartupFromStatus(status, result);
-            return;
-        }
-    }
-
-    status = DmPublicationPrepareDma(group);
-    if (status != OS_EOK) {
-        ERROR("PciPublishDevice: DMA publication failed for root %u: %u", device->DeviceId, status);
-        __DmStartupFromStatus(status, result);
-        return;
-    }
-
-    // Retry hardware preparation against the same descriptions. No new drivers
-    // may bind until every attachment in this host is ready.
     if (device->Host->InterruptControllerId == UUID_INVALID && PciIsMsiAvailable()) {
         if (device->Host->Firmware != NULL) {
             query.Kind = InterruptMessageControllerKindDeviceTree;
@@ -602,18 +603,75 @@ PciPublishDevice(
         if (status != OS_EOK && status != OS_ENOTSUPPORTED) {
             // A supported interrupt controller may not have registered yet.
             if (status == OS_ENOENT) {
-                TRACE("PciPublishDevice: interrupt controller pending for host %u segment %u (%u)",
+                TRACE("__PciPublishResolveController: interrupt controller pending for host %u segment %u (%u)",
                     device->Host->Identification.HostId, device->Host->Identification.Segment, status);
                 __DmStartupRetryResult(status, result);
-                return;
+                return 0;
             }
-            ERROR("PciPublishDevice: DeviceInterruptMessageControllerResolve failed for host %u segment %u (%u)",
+            ERROR("__PciPublishResolveController: DeviceInterruptMessageControllerResolve failed for host %u segment %u (%u)",
                 device->Host->Identification.HostId, device->Host->Identification.Segment, status);
             __DmStartupFromStatus(status, result);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Publishes one PCI host. The steps:
+// 1. check the host and the device,
+// 2. finish removing an old group, so a new attempt starts empty,
+// 3. register the complete host, when the group still collects,
+// 4. register the DMA routes, before any driver can bind,
+// 5. find the message interrupt controller, which hardware preparation needs,
+// 6. prepare shared hardware, against the same descriptions on a retry,
+// 7. enable driver binding, only once every attachment of the host is ready.
+// A step that stops fills in result. A later call retries from step 1.
+void
+PciPublishDevice(
+    _In_  PciDevice_t*            device,
+    _Out_ struct DmStartupResult* result)
+{
+    struct PciPublication*     publication = &device->Host->Publication;
+    struct DmPublicationGroup* group = &publication->Group;
+    oserr_t                    status;
+
+    TRACE("PciPublishDevice(host=%u)", device->Host->Identification.HostId);
+
+    if (!__PciPublishCheckHost(device, result)) {
+        return;
+    }
+
+    // Finish removing the old group before adding descriptions for a new attempt.
+    if (publication->Cleanup == PciPublicationCleanupPending) {
+        status = PciUnpublishDevice(device);
+        if (status != OS_EOK) {
+            __DmStartupRetryResult(status, result);
             return;
         }
     }
 
+    // Register the complete host before preparing shared hardware. Hardware
+    // preparation failures leave the descriptions registered so a retry can
+    // use the same IDs.
+    if (group->State == DmPublicationCollecting) {
+        if (!__PciPublishRegister(device, result)) {
+            return;
+        }
+    }
+
+    status = DmPublicationPrepareDma(group);
+    if (status != OS_EOK) {
+        ERROR("PciPublishDevice: DMA publication failed for root %u: %u", device->DeviceId, status);
+        __DmStartupFromStatus(status, result);
+        return;
+    }
+
+    if (!__PciPublishResolveController(device, result)) {
+        return;
+    }
+
+    // Retry hardware preparation against the same descriptions. No new drivers
+    // may bind until every attachment in this host is ready.
     __PciPrepareHardware(device, result);
     if (result->Outcome != DmStartupComplete) {
         return;

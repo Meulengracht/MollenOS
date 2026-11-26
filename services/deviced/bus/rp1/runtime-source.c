@@ -189,6 +189,94 @@ __Rp1AttachedError(
     return status;
 }
 
+// Checks that the source at request->Index is free or already reserved by
+// the same child, allocation and principal, and that the allocation uses no
+// other source of this child. Changes nothing.
+static oserr_t
+__Rp1CheckReservation(
+    _In_ struct Rp1Child*                           child,
+    _In_ uuid_t                                     principal,
+    _In_ const struct DeviceInterruptSourceRequest* request,
+    _In_ const struct Rp1Source*                    source)
+{
+    struct Rp1Source* other;
+
+    if (source->Owner != NULL) {
+        if (source->Owner != child || source->Allocation != request->Allocation ||
+            source->Principal != principal) {
+            WARNING("__Rp1CheckReservation: device %u source index %u is already reserved "
+                    "(allocation %u, principal %u)",
+                    child->DeviceId, request->Index, source->Allocation, source->Principal);
+            return OS_EBUSY;
+        }
+    }
+
+    // An allocation may attach to only one source. Check the child's other
+    // sources before attaching so a retry cannot redirect an existing group.
+    for (uint32_t i = 0; i < child->Firmware.InterruptCount; i++) {
+        other = __Rp1ChildSource(child, i);
+        if (i != request->Index && other->Owner == child &&
+            other->Allocation == request->Allocation) {
+            ERROR("__Rp1CheckReservation: device %u allocation %u already uses source index %u, "
+                  "cannot reserve index %u",
+                  child->DeviceId, request->Allocation, i, request->Index);
+            return OS_EINVALPARAMS;
+        }
+    }
+    return OS_EOK;
+}
+
+// Handles a failed DeviceInterruptBusAttach. A source that was already
+// attached is left as it is. Otherwise the kernel attachment is closed and
+// the source cleared. When that close fails, the source stays recorded so a
+// later release can retry the close. Returns the error for the caller.
+static oserr_t
+__Rp1AttachFailed(
+    _In_ struct Rp1Child*                           child,
+    _In_ uuid_t                                     principal,
+    _In_ const struct DeviceInterruptSourceRequest* request,
+    _In_ struct Rp1Source*                          source,
+    _In_ oserr_t                                    status)
+{
+    oserr_t cleanup;
+
+    WARNING("__Rp1AttachFailed: device %u source %u allocation %u attach failed: %u",
+            child->DeviceId, request->Index, request->Allocation, status);
+
+    // A repeated reservation of a source that is already attached keeps
+    // the source as it is.
+    if (source->Owner != NULL && source->State != Rp1SourceUnattached) {
+        return __Rp1AttachedError(status);
+    }
+
+    // Attachment may have succeeded even if copying the result failed.
+    // Close it before clearing the source.
+    cleanup = DeviceInterruptBusClose(
+        request->Allocation,
+        principal,
+        child->DeviceId
+    );
+    if (__Rp1PendingCloseFinished(cleanup)) {
+        memset(source, 0, sizeof(*source));
+        return status;
+    }
+
+    // If the close fails, keep the source recorded so
+    // DeviceInterruptSourceRelease can retry it.
+    ERROR("__Rp1AttachFailed: allocation %u close failed: %u; ownership kept",
+          request->Allocation, cleanup);
+    source->Owner = child;
+    source->Allocation = request->Allocation;
+    source->Principal = principal;
+    return __Rp1AttachedError(status);
+}
+
+// Steps:
+// 1. Check that the process prepared the device (Ethernet only) and the index.
+// 2. Check that the source can be reserved (__Rp1CheckReservation).
+// 3. Attach the source in the kernel, cleaning up on failure (__Rp1AttachFailed).
+// 4. Record the reservation and program the MSI-X table entry.
+// The checks run before the attach so a refused request changes nothing.
 static oserr_t
 __Rp1ReserveSource(
     _InOut_ struct Rp1Child*                           child,
@@ -197,9 +285,7 @@ __Rp1ReserveSource(
 {
     InterruptBusVector_t vector = { 0 };
     struct Rp1Source*    source;
-    struct Rp1Source*    other;
     oserr_t              status;
-    oserr_t              cleanup;
 
     InterruptBusAttachRequest_t attachment = {
         .Allocation = request->Allocation,
@@ -224,27 +310,9 @@ __Rp1ReserveSource(
     }
 
     source = __Rp1ChildSource(child, request->Index);
-    if (source->Owner != NULL) {
-        if (source->Owner != child || source->Allocation != request->Allocation ||
-            source->Principal != principal) {
-            WARNING("__Rp1ReserveSource: device %u source index %u is already reserved "
-                    "(allocation %u, principal %u)",
-                    child->DeviceId, request->Index, source->Allocation, source->Principal);
-            return OS_EBUSY;
-        }
-    }
-
-    // An allocation may attach to only one source. Check the child's other
-    // sources before attaching so a retry cannot redirect an existing group.
-    for (uint32_t i = 0; i < child->Firmware.InterruptCount; i++) {
-        other = __Rp1ChildSource(child, i);
-        if (i != request->Index && other->Owner == child &&
-            other->Allocation == request->Allocation) {
-            ERROR("__Rp1ReserveSource: device %u allocation %u already uses source index %u, "
-                  "cannot reserve index %u",
-                  child->DeviceId, request->Allocation, i, request->Index);
-            return OS_EINVALPARAMS;
-        }
+    status = __Rp1CheckReservation(child, principal, request, source);
+    if (status != OS_EOK) {
+        return status;
     }
 
     vector.Completion = child->Bus->Runtime->Completions[
@@ -252,35 +320,7 @@ __Rp1ReserveSource(
 
     status = DeviceInterruptBusAttach(&attachment);
     if (status != OS_EOK) {
-        WARNING("__Rp1ReserveSource: device %u source %u allocation %u attach failed: %u",
-                child->DeviceId, request->Index, request->Allocation, status);
-
-        // A repeated reservation of a source that is already attached keeps
-        // the source as it is.
-        if (source->Owner != NULL && source->State != Rp1SourceUnattached) {
-            return __Rp1AttachedError(status);
-        }
-
-        // Attachment may have succeeded even if copying the result failed.
-        // Close it before clearing the source.
-        cleanup = DeviceInterruptBusClose(
-            request->Allocation,
-            principal,
-            child->DeviceId
-        );
-        if (__Rp1PendingCloseFinished(cleanup)) {
-            memset(source, 0, sizeof(*source));
-            return status;
-        }
-
-        // If the close fails, keep the source recorded so
-        // DeviceInterruptSourceRelease can retry it.
-        ERROR("__Rp1ReserveSource: allocation %u close failed: %u; ownership kept",
-              request->Allocation, cleanup);
-        source->Owner = child;
-        source->Allocation = request->Allocation;
-        source->Principal = principal;
-        return __Rp1AttachedError(status);
+        return __Rp1AttachFailed(child, principal, request, source, status);
     }
 
     source->Owner = child;
@@ -302,143 +342,173 @@ __Rp1ReserveSource(
     return OS_EOK;
 }
 
-oserr_t
-Rp1RuntimeControl(
-    _InOut_ struct Rp1Child*                      child,
-    _In_    uuid_t                               principal,
-    _In_    struct DeviceInterruptSourceRequest* request)
+// Checks the principal, allocation, operation and index of a source request,
+// and that the RP1 runtime accepts requests. Changes nothing.
+static oserr_t
+__Rp1CheckSourceRequest(
+    _In_ struct Rp1Child*                           child,
+    _In_ uuid_t                                     principal,
+    _In_ const struct DeviceInterruptSourceRequest* request)
 {
     struct Rp1Runtime* runtime = child->Bus->Runtime;
-    struct Rp1Source*  source = NULL;
-    struct Rp1Source*  candidate;
-    uint32_t           index = 0;
-    uint32_t           number;
-    oserr_t            status;
-    oserr_t            cleanup;
-
-    TRACE("Rp1RuntimeControl(device=%u, allocation=%u, operation=%u, source=%u)",
-          child->DeviceId, request->Allocation, request->Operation, request->Index);
 
     if (principal == UUID_INVALID || request->Allocation == UUID_INVALID) {
-        WARNING("Rp1RuntimeControl: device %u has invalid principal %u or allocation %u",
+        WARNING("__Rp1CheckSourceRequest: device %u has invalid principal %u or allocation %u",
                 child->DeviceId, principal, request->Allocation);
         return OS_EPERMISSIONS;
     }
 
     if (request->Operation > DeviceInterruptSourceRelease) {
-        ERROR("Rp1RuntimeControl: device %u allocation %u has invalid operation %u",
+        ERROR("__Rp1CheckSourceRequest: device %u allocation %u has invalid operation %u",
               child->DeviceId, request->Allocation, request->Operation);
         return OS_EINVALPARAMS;
     }
 
     if (request->Operation != DeviceInterruptSourceReserve && request->Index != 0) {
-        ERROR("Rp1RuntimeControl: device %u allocation %u operation %u requires index zero, got %u",
+        ERROR("__Rp1CheckSourceRequest: device %u allocation %u operation %u requires index zero, got %u",
               child->DeviceId, request->Allocation, request->Operation, request->Index);
         return OS_EINVALPARAMS;
     }
 
     if (runtime == NULL || !Rp1BusAcceptsRequests(child->Bus)) {
-        WARNING("Rp1RuntimeControl: device %u allocation %u operation %u requires a ready runtime "
+        WARNING("__Rp1CheckSourceRequest: device %u allocation %u operation %u requires a ready runtime "
                 "(missing %d, bus state %u)",
                 child->DeviceId, request->Allocation, request->Operation,
                 runtime == NULL, child->Bus->State);
         return OS_EBUSY;
     }
+    return OS_EOK;
+}
 
-    if (request->Operation == DeviceInterruptSourceReserve) {
-        return __Rp1ReserveSource(child, principal, request);
-    }
+// Finds the child's source reserved under request->Allocation. Stores NULL
+// in *source when there is none. Returns OS_EPERMISSIONS when another
+// principal reserved it. Changes nothing.
+static oserr_t
+__Rp1FindAllocation(
+    _In_  struct Rp1Child*                           child,
+    _In_  uuid_t                                     principal,
+    _In_  const struct DeviceInterruptSourceRequest* request,
+    _Out_ struct Rp1Source**                         source,
+    _Out_ uint32_t*                                  index)
+{
+    struct Rp1Source* candidate;
 
-    // After reservation, use the allocation to find the source and check the
-    // calling process before changing delivery. Only reserve requests select
-    // a source by index.
+    *source = NULL;
+    *index = 0;
     for (uint32_t i = 0; i < child->Firmware.InterruptCount; i++) {
         candidate = __Rp1ChildSource(child, i);
         if (candidate->Owner == child && candidate->Allocation == request->Allocation) {
             if (candidate->Principal != principal) {
-                WARNING("Rp1RuntimeControl: principal %u does not own allocation %u",
+                WARNING("__Rp1FindAllocation: principal %u does not own allocation %u",
                         principal, request->Allocation);
                 return OS_EPERMISSIONS;
             }
-            source = candidate;
-            index = i;
+            *source = candidate;
+            *index = i;
             break;
         }
     }
+    return OS_EOK;
+}
 
-    if (source == NULL) {
-        // A kernel attachment may remain after the local source was cleared or
-        // an attach reply was lost. Release must still close that attachment.
-        if (request->Operation == DeviceInterruptSourceDisable) {
-            return OS_EOK;
-        }
-        if (request->Operation == DeviceInterruptSourceRelease) {
-            status = DeviceInterruptBusClose(
-                request->Allocation,
-                principal,
-                child->DeviceId
-            );
-            if (status != OS_EOK) {
-                if (status == OS_ENOENT) {
-                    return OS_EOK;
-                }
-                ERROR("Rp1RuntimeControl: device %u allocation %u without a source could not close (%u)",
-                      child->DeviceId, request->Allocation, status);
-                return status;
-            }
-            return OS_EOK;
-        }
-        WARNING("Rp1RuntimeControl: device %u allocation %u operation %u has no reserved source",
-                child->DeviceId, request->Allocation, request->Operation);
-        return OS_ENOENT;
+// Handles a request whose allocation has no local source. Disable succeeds,
+// release still closes a kernel attachment that may be left over, and enable
+// fails with OS_ENOENT.
+static oserr_t
+__Rp1MissingSource(
+    _In_ struct Rp1Child*                           child,
+    _In_ uuid_t                                     principal,
+    _In_ const struct DeviceInterruptSourceRequest* request)
+{
+    oserr_t status;
+
+    // A kernel attachment may remain after the local source was cleared or
+    // an attach reply was lost. Release must still close that attachment.
+    if (request->Operation == DeviceInterruptSourceDisable) {
+        return OS_EOK;
     }
-
-    number = child->Firmware.Interrupts[index].Number;
-    if (request->Operation == DeviceInterruptSourceEnable) {
-        if (source->State != Rp1SourceProgrammed) {
-            WARNING("Rp1RuntimeControl: device %u allocation %u source %u is not programmed",
-                    child->DeviceId, request->Allocation, number);
-            return OS_EBUSY;
-        }
-
-        status = DeviceInterruptBusStatus(
+    if (request->Operation == DeviceInterruptSourceRelease) {
+        status = DeviceInterruptBusClose(
             request->Allocation,
             principal,
             child->DeviceId
         );
         if (status != OS_EOK) {
-            ERROR("Rp1RuntimeControl: device %u allocation %u source %u enabled check failed (%u)",
-                  child->DeviceId, request->Allocation, number, status);
-            return status;
-        }
-
-        // An enable retry must leave an enabled source unchanged.
-        if (runtime->Controller.Enabled[number]) {
-            return OS_EOK;
-        }
-
-        // Kernel handlers and bus callback resources must be ready before
-        // enabling hardware delivery. If enabling fails, disable the source
-        // to stop any interrupts it may already be sending.
-        status = Rp1InterruptEnable(&runtime->Controller, number);
-        if (status != OS_EOK) {
-            cleanup = Rp1InterruptDisable(&runtime->Controller, number);
-            ERROR("Rp1RuntimeControl: source %u enable failed: %u; stop result %u",
-                  number, status, cleanup);
+            if (status == OS_ENOENT) {
+                return OS_EOK;
+            }
+            ERROR("__Rp1MissingSource: device %u allocation %u without a source could not close (%u)",
+                  child->DeviceId, request->Allocation, status);
             return status;
         }
         return OS_EOK;
     }
+    WARNING("__Rp1MissingSource: device %u allocation %u operation %u has no reserved source",
+            child->DeviceId, request->Allocation, request->Operation);
+    return OS_ENOENT;
+}
 
-    status = Rp1InterruptDisable(&runtime->Controller, number);
+// Enables delivery of a programmed source after the kernel confirms the
+// attachment. An enabled source is left unchanged. When enabling fails, the
+// source is disabled again.
+static oserr_t
+__Rp1EnableSource(
+    _In_ struct Rp1Child*                           child,
+    _In_ uuid_t                                     principal,
+    _In_ const struct DeviceInterruptSourceRequest* request,
+    _In_ struct Rp1Source*                          source,
+    _In_ uint32_t                                   number)
+{
+    struct Rp1Runtime* runtime = child->Bus->Runtime;
+    oserr_t            status;
+    oserr_t            cleanup;
+
+    if (source->State != Rp1SourceProgrammed) {
+        WARNING("__Rp1EnableSource: device %u allocation %u source %u is not programmed",
+                child->DeviceId, request->Allocation, number);
+        return OS_EBUSY;
+    }
+
+    status = DeviceInterruptBusStatus(
+        request->Allocation,
+        principal,
+        child->DeviceId
+    );
     if (status != OS_EOK) {
-        ERROR("Rp1RuntimeControl: source %u stop failed: %u", number, status);
+        ERROR("__Rp1EnableSource: device %u allocation %u source %u enabled check failed (%u)",
+              child->DeviceId, request->Allocation, number, status);
         return status;
     }
 
-    if (request->Operation == DeviceInterruptSourceDisable) {
+    // An enable retry must leave an enabled source unchanged.
+    if (runtime->Controller.Enabled[number]) {
         return OS_EOK;
     }
+
+    // Kernel handlers and bus callback resources must be ready before
+    // enabling hardware delivery. If enabling fails, disable the source
+    // to stop any interrupts it may already be sending.
+    status = Rp1InterruptEnable(&runtime->Controller, number);
+    if (status != OS_EOK) {
+        cleanup = Rp1InterruptDisable(&runtime->Controller, number);
+        ERROR("__Rp1EnableSource: source %u enable failed: %u; stop result %u",
+              number, status, cleanup);
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Closes the kernel attachment of a disabled source and clears the source.
+// When the close fails, the source stays recorded so the release can be
+// retried.
+static oserr_t
+__Rp1ReleaseSource(
+    _In_ struct Rp1Child*                           child,
+    _In_ uuid_t                                     principal,
+    _In_ const struct DeviceInterruptSourceRequest* request,
+    _In_ struct Rp1Source*                          source)
+{
+    oserr_t status;
 
     // The child must disable and unbind its handlers before closing. Keep the
     // source recorded until close succeeds so another request cannot reuse it
@@ -450,11 +520,73 @@ Rp1RuntimeControl(
     );
     if (status != OS_EOK && status != OS_ENOENT) {
         if (source->State != Rp1SourceUnattached || !__Rp1PendingCloseFinished(status)) {
-            WARNING("Rp1RuntimeControl: allocation %u close failed: %u",
+            WARNING("__Rp1ReleaseSource: allocation %u close failed: %u",
                     request->Allocation, status);
             return status;
         }
     }
     memset(source, 0, sizeof(struct Rp1Source));
     return OS_EOK;
+}
+
+// Steps:
+// 1. Check the request (__Rp1CheckSourceRequest).
+// 2. Reserve requests go to __Rp1ReserveSource, which selects by index.
+// 3. Other requests find their source by allocation (__Rp1FindAllocation).
+//    Without a source, __Rp1MissingSource answers the request.
+// 4. Enable goes to __Rp1EnableSource. Disable and release stop delivery
+//    first, and release then closes the attachment (__Rp1ReleaseSource).
+// The principal is checked before any delivery change, and delivery stops
+// before the attachment closes so no handler runs for a reused source.
+oserr_t
+Rp1RuntimeControl(
+    _InOut_ struct Rp1Child*                      child,
+    _In_    uuid_t                               principal,
+    _In_    struct DeviceInterruptSourceRequest* request)
+{
+    struct Rp1Runtime* runtime = child->Bus->Runtime;
+    struct Rp1Source*  source;
+    uint32_t           index;
+    uint32_t           number;
+    oserr_t            status;
+
+    TRACE("Rp1RuntimeControl(device=%u, allocation=%u, operation=%u, source=%u)",
+          child->DeviceId, request->Allocation, request->Operation, request->Index);
+
+    status = __Rp1CheckSourceRequest(child, principal, request);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (request->Operation == DeviceInterruptSourceReserve) {
+        return __Rp1ReserveSource(child, principal, request);
+    }
+
+    // After reservation, use the allocation to find the source and check the
+    // calling process before changing delivery. Only reserve requests select
+    // a source by index.
+    status = __Rp1FindAllocation(child, principal, request, &source, &index);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (source == NULL) {
+        return __Rp1MissingSource(child, principal, request);
+    }
+
+    number = child->Firmware.Interrupts[index].Number;
+    if (request->Operation == DeviceInterruptSourceEnable) {
+        return __Rp1EnableSource(child, principal, request, source, number);
+    }
+
+    status = Rp1InterruptDisable(&runtime->Controller, number);
+    if (status != OS_EOK) {
+        ERROR("Rp1RuntimeControl: source %u stop failed: %u", number, status);
+        return status;
+    }
+
+    if (request->Operation == DeviceInterruptSourceDisable) {
+        return OS_EOK;
+    }
+    return __Rp1ReleaseSource(child, principal, request, source);
 }

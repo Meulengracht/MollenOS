@@ -110,34 +110,108 @@ __PublishRoot(
     return OS_EOK;
 }
 
+// Finds the device-manager ID of the entry's parent. Entries without a
+// parent node keep the bus ID that parentId holds on entry. The parent must
+// be published already.
+static oserr_t
+__PublishParentId(
+    _In_    struct PlatformBus*         bus,
+    _In_    const struct PlatformEntry* entry,
+    _InOut_ uuid_t*                     parentId)
+{
+    struct PlatformEntry* parent;
+
+    // The parent must be published before its saved node offset can be resolved
+    // to a device-manager ID. Firmware parsing does not assign these IDs.
+    if (entry->ParentNode == UINT32_MAX) {
+        return OS_EOK;
+    }
+
+    for (parent = bus->Entries; parent != NULL; parent = parent->Next) {
+        if (parent->Firmware.FirmwareNode == entry->ParentNode) {
+            break;
+        }
+    }
+
+    if (parent == NULL || parent->DeviceId == UUID_INVALID) {
+        ERROR("__PublishParentId: node %u parent node %u is missing or unpublished (%u)",
+              entry->Firmware.FirmwareNode, entry->ParentNode, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+    
+    *parentId = parent->DeviceId;
+    return OS_EOK;
+}
+
+// Decides under the bus lock whether the device waits for a dependency
+// owner before it goes to a driver, and marks it. Returns 1 when it waits.
+static int
+__PublishMarkWaiting(
+    _In_    struct PlatformBus*   bus,
+    _InOut_ struct PlatformEntry* entry)
+{
+    int waiting;
+
+    // A device whose dependencies lack an owner is published, but not given
+    // to a driver yet. Decide and mark it under the lock, so an owner that
+    // registers from now on sees the mark and releases it.
+    usched_mtx_lock(&bus->Lock);
+    entry->Binding = PlatformBindingAllowed;
+    if (PlatformWaitingCheck(entry, PlatformWaitingLogTrace)) {
+        entry->Binding = PlatformBindingWaiting;
+    }
+    waiting = entry->Binding == PlatformBindingWaiting;
+    usched_mtx_unlock(&bus->Lock);
+    return waiting;
+}
+
+// Enables binding of a waiting device whose owner registered between the
+// check and the publication. That owner's release skipped this device,
+// which had no ID yet. A device that still waits is left as it is.
+static oserr_t
+__PublishLateBinding(
+    _In_ struct PlatformBus*   bus,
+    _In_ struct PlatformEntry* entry)
+{
+    int     waiting;
+    oserr_t status;
+
+    usched_mtx_lock(&bus->Lock);
+    waiting = entry->Binding == PlatformBindingWaiting;
+    usched_mtx_unlock(&bus->Lock);
+    if (!waiting) {
+        status = DmPublicationAllowBinding(&bus->Publication, entry->DeviceId);
+        if (status != OS_EOK) {
+            ERROR("__PublishLateBinding: node %u could not be marked for binding (%u)",
+                  entry->Firmware.FirmwareNode, status);
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Find the parent's device-manager ID (__PublishParentId).
+// 2. Copy the record with that parent and, for a device, decide whether it
+//    waits for a dependency owner (__PublishMarkWaiting).
+// 3. Publish the copy.
+// 4. Enable binding when the owner arrived meanwhile (__PublishLateBinding).
+// The waiting mark is set before publication, so an owner that registers
+// from then on sees it and releases the device.
 static oserr_t
 __PublishEntry(
     _InOut_ struct PlatformBus*   bus,
     _InOut_ struct PlatformEntry* entry)
 {
     DmDeviceRegistration_t registration = { .Kind = DmDeviceDescriptionPlatform };
-    struct PlatformEntry*  parent;
     PlatformDevice_t       description;
     uuid_t                 parentId = bus->DeviceId;
     int                    waiting = 0;
     oserr_t                status;
 
-    // The parent must be published before its saved node offset can be resolved
-    // to a device-manager ID. Firmware parsing does not assign these IDs.
-    if (entry->ParentNode != UINT32_MAX) {
-        for (parent = bus->Entries; parent != NULL; parent = parent->Next) {
-            if (parent->Firmware.FirmwareNode == entry->ParentNode) {
-                break;
-            }
-        }
-
-        if (parent == NULL || parent->DeviceId == UUID_INVALID) {
-            ERROR("__PublishEntry: node %u parent node %u is missing or unpublished (%u)",
-                  entry->Firmware.FirmwareNode, entry->ParentNode, OS_EINVALPARAMS);
-            return OS_EINVALPARAMS;
-        }
-        
-        parentId = parent->DeviceId;
+    status = __PublishParentId(bus, entry, &parentId);
+    if (status != OS_EOK) {
+        return status;
     }
 
     // The registry gets its own copy of the record and of the name. The
@@ -149,17 +223,7 @@ __PublishEntry(
     if (!entry->IsBus) {
         registration.Bus.Operations = &g_platformDeviceOperations;
         registration.Bus.Context = entry;
-
-        // A device whose dependencies lack an owner is published, but not given
-        // to a driver yet. Decide and mark it under the lock, so an owner that
-        // registers from now on sees the mark and releases it.
-        usched_mtx_lock(&bus->Lock);
-        entry->Binding = PlatformBindingAllowed;
-        if (PlatformWaitingCheckLocked(entry, PlatformWaitingLogTrace)) {
-            entry->Binding = PlatformBindingWaiting;
-        }
-        waiting = entry->Binding == PlatformBindingWaiting;
-        usched_mtx_unlock(&bus->Lock);
+        waiting = __PublishMarkWaiting(bus, entry);
     }
     
     status = DmPublicationAddCopy(
@@ -175,21 +239,10 @@ __PublishEntry(
         return status;
     }
 
-    // An owner registered between the check and the publication. Its release
-    // skipped this device, which had no ID yet, so enable binding here. The
-    // group enables it with the rest of the bus.
+    // An owner registered between the check and the publication. The group
+    // enables the device with the rest of the bus otherwise.
     if (waiting) {
-        usched_mtx_lock(&bus->Lock);
-        waiting = entry->Binding == PlatformBindingWaiting;
-        usched_mtx_unlock(&bus->Lock);
-        if (!waiting) {
-            status = DmPublicationAllowBinding(&bus->Publication, entry->DeviceId);
-            if (status != OS_EOK) {
-                ERROR("__PublishEntry: node %u could not be marked for binding (%u)",
-                      entry->Firmware.FirmwareNode, status);
-                return status;
-            }
-        }
+        return __PublishLateBinding(bus, entry);
     }
     return OS_EOK;
 }
@@ -281,7 +334,7 @@ PlatformBusDestroy(
     // Devices that work as GPIO or clock controllers registered owners of
     // their own. End those first. A controller still in use keeps the bus.
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        PlatformControllerEndLocked(entry);
+        PlatformControllerEnd(entry);
         if (entry->Controller != NULL) {
             TRACE("PlatformBusDestroy: bus %u node %u controller is still in use",
                   bus->DeviceId, entry->Firmware.FirmwareNode);
@@ -305,7 +358,7 @@ PlatformBusDestroy(
 
     // The bus registered the regulator owners itself. Remove them once no
     // device holds a regulator, then check for owners registered by others.
-    status = PlatformRegulatorsRemoveLocked(bus);
+    status = PlatformRegulatorsRemove(bus);
     if (status != OS_EOK) {
         TRACE("PlatformBusDestroy: bus %u regulators are still in use (%u)", bus->DeviceId, status);
         usched_mtx_unlock(&bus->Lock);

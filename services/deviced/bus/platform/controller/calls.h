@@ -14,7 +14,17 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Requests from deviced to a GPIO or clock controller driver, each with a deadline.
+ * Requests from deviced to a GPIO or clock controller driver, each with a
+ * deadline. This is the one way the GPIO lines (gpio.c) and the clock owner
+ * (clock-owner.c) reach a controller driver. Each request:
+ * 1. refuses a controller that has ended, with OS_ENOTCONNECTED, and sends
+ *    nothing,
+ * 2. sends the request and waits for the answer,
+ * 3. ends the controller when the request found its driver gone
+ *    (OS_ECONNABORTED), so later requests are refused in step 1,
+ * 4. returns the status unchanged. The driver's own OS_ENOTSUPPORTED is
+ *    passed on too. An owner that gives that code a meaning of its own
+ *    changes it with PlatformOwnerDriverResult (owners/dependency.h).
  */
 
 #ifndef __DEVICED_PLATFORM_CONTROLLER_CALLS_H__
@@ -47,54 +57,55 @@ struct PlatformControllerTarget {
     uuid_t DeviceId;
 };
 
-// Every function below sends one request and waits for its answer.
+struct PlatformController;
+
+// Every function below sends one request to the driver of controller and
+// waits for its answer. Bus->Lock of the controller's bus must be held.
 // It returns the driver's own result, or one of these local errors:
+// OS_ENOTCONNECTED when the controller has ended. Nothing is sent.
 // OS_ECONNABORTED when the request could not be sent or the transport reports
-// the request as failed. deviced treats this as a gone driver.
+// the request as failed. deviced treats this as a gone driver, and the
+// controller ends.
 // OS_ETIMEOUT when no answer arrived within PLATFORM_CONTROLLER_CALL_DEADLINE_MS.
 // The request is abandoned, and a late answer is dropped.
 // OS_EPROTOCOL when the answer could not be decoded.
 // Output values are written only when the driver answered OS_EOK.
 
-// Line direction values, equal to the contract's gpio_direction.
-#define PLATFORM_GPIO_INPUT  1
-#define PLATFORM_GPIO_OUTPUT 2
-
 __EXTERN oserr_t
 PlatformControllerGpioSetDirection(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ uint32_t                               line,
-    _In_ uint32_t                               direction,
-    _In_ uint32_t                               value);
+    _In_ struct PlatformController* controller,
+    _In_ uint32_t                   line,
+    _In_ uint32_t                   direction,
+    _In_ uint32_t                   value);
 
 __EXTERN oserr_t
 PlatformControllerGpioSetValue(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ uint32_t                               line,
-    _In_ uint32_t                               value);
+    _In_ struct PlatformController* controller,
+    _In_ uint32_t                   line,
+    _In_ uint32_t                   value);
 
 __EXTERN oserr_t
 PlatformControllerGpioGetValue(
-    _In_  const struct PlatformControllerTarget* target,
-    _In_  uint32_t                               line,
-    _Out_ uint32_t*                              value);
+    _In_  struct PlatformController* controller,
+    _In_  uint32_t                   line,
+    _Out_ uint32_t*                  value);
 
 __EXTERN oserr_t
 PlatformControllerClockGetEnabled(
-    _In_  const struct PlatformControllerTarget* target,
-    _In_  uint32_t                               clock,
-    _Out_ int*                                   enabled);
+    _In_  struct PlatformController* controller,
+    _In_  uint32_t                   clock,
+    _Out_ int*                       enabled);
 
 __EXTERN oserr_t
 PlatformControllerClockSetEnabled(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ uint32_t                               clock,
-    _In_ int                                    enabled);
+    _In_ struct PlatformController* controller,
+    _In_ uint32_t                   clock,
+    _In_ int                        enabled);
 
 __EXTERN oserr_t
 PlatformControllerClockGetRate(
-    _In_  const struct PlatformControllerTarget* target,
-    _In_  uint32_t                               clock,
-    _Out_ uint64_t*                              rate);
+    _In_  struct PlatformController* controller,
+    _In_  uint32_t                   clock,
+    _Out_ uint64_t*                  rate);
 
 #endif //!__DEVICED_PLATFORM_CONTROLLER_CALLS_H__

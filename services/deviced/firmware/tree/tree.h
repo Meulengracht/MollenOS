@@ -129,4 +129,24 @@ __EXTERN const struct FdtResources*
 FdtTreeConsole(
     _In_ const struct FdtTree* tree);
 
+/**
+ * @brief Find a node by its full path, such as "/axi/pcie@1000120000".
+ * Only the first length bytes of path are read, so the path does not need a
+ * terminating zero. This lets a caller look up the leading part of a longer
+ * path without copying it. Includes disabled and malformed nodes. Callers must
+ * inspect their flags.
+ *
+ * @param tree Parsed inventory.
+ * @param path Path that starts at the root ("/"), with "/" between node names.
+ * @param length Number of bytes of path to use.
+ * @return Record valid while the caller holds a tree reference, or NULL if the
+ *         path is empty or does not start with "/", no node has this path, or
+ *         a parent on the way has two children with the same name.
+ */
+__EXTERN const struct FdtResources*
+FdtTreeFindPath(
+    _In_ const struct FdtTree* tree,
+    _In_ const char*           path,
+    _In_ size_t                length);
+
 #endif //!__FIRMWARE_TREE_H__

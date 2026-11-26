@@ -27,7 +27,7 @@
  * @brief Prepare, start or stop a device for its verified driver process.
  * Repeating a completed stage succeeds without requesting resources again.
  *
- * @param entry Native device. The caller must hold Bus->Lock.
+ * @param entry Native device.
  * @param principal Verified nonzero process identity.
  * @param stage Stop requires a halted engine, and interrupts and DMA that are
  *              no longer in use.
@@ -44,7 +44,7 @@ PlatformDeviceSetStage(
 /**
  * @brief Check whether all device dependencies are ready.
  *
- * @param entry Device to check. The caller must hold Bus->Lock.
+ * @param entry Device to check.
  * @return Nonzero when preparation completed successfully.
  */
 __EXTERN int
@@ -54,7 +54,7 @@ PlatformIsPrepared(
 /**
  * @brief Check whether a device completed preparation for one process.
  *
- * @param entry Device to check. The caller must hold Bus->Lock.
+ * @param entry Device to check.
  * @param principal Process that must have prepared the device.
  * @return Nonzero when preparation completed for principal.
  */
@@ -67,7 +67,7 @@ PlatformIsPreparedBy(
  * @brief Check that a device is prepared by one process, for a request that
  * needs it. Logs one line that names the request when it is not.
  *
- * @param entry Device to check. The caller must hold Bus->Lock.
+ * @param entry Device to check.
  * @param principal Process that must have prepared the device.
  * @param request Short name of the request, for the log line.
  * @return OS_EOK, OS_EBUSY before preparation, or OS_EPERMISSIONS when another
@@ -82,7 +82,7 @@ PlatformRequirePreparedBy(
 /**
  * @brief Check whether device setup or interrupt allocations prevent removal.
  *
- * @param entry Device to check. The caller must hold Bus->Lock.
+ * @param entry Device to check.
  * @return Nonzero while device setup state or interrupt allocations exist.
  */
 __EXTERN int
@@ -93,17 +93,17 @@ PlatformIsRuntimeBusy(
  * @brief Release a device's dependencies and supply choices because the
  * device leaves the registry, for example when its driver never called
  * DeviceStop. A device that still has DMA or interrupt users keeps its
- * dependencies, and the bus stays busy. The caller must hold Bus->Lock.
+ * dependencies, and the bus stays busy.
  *
  * @param entry Device that is going away.
  */
 __EXTERN void
-PlatformPreparationEndLocked(
+PlatformPreparationEnd(
     _InOut_ struct PlatformEntry* entry);
 
 /**
  * @brief Read the rate of one prepared clock dependency of a device.
- * The caller must hold Bus->Lock. The four functions below share these rules:
+ * The four functions below share these rules:
  * index is the entry's position in the device's dependency plan, as returned
  * by FdtPlatformDependencies. The device must be prepared by principal.
  *

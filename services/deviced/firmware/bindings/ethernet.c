@@ -191,6 +191,121 @@ __EthernetMac(
     return OS_EOK;
 }
 
+// Decodes one reset line reference: a GPIO controller with two GPIO cells,
+// a pin and a flags cell with at most the polarity flag. Fills the GPIO
+// fields of reset, which may be partly set on failure.
+static oserr_t
+__EthernetResetLine(
+    _In_  const struct FdtTree*       tree,
+    _In_  const struct FdtNode*       mac,
+    _In_  const uint8_t*              line,
+    _In_  uint32_t                    length,
+    _Out_ struct DeviceEthernetReset* reset)
+{
+    struct FdtResources gpio;
+    uint32_t            propertyLength;
+    uint32_t            cells;
+    oserr_t             status;
+
+    // Support exactly one controller reference, pin number and flag cell.
+    // Other GPIO encodings need controller-specific decoding before use.
+    if (length != 12) {
+        FDT_DECODE_WARNING("__EthernetResetLine: MAC node %u reset line is %u bytes, one 12-byte entry "
+            "is supported", mac->NodeOffset, length);
+        return OS_ENOTSUPPORTED;
+    }
+
+    status = FdtFindResources(tree, FdtReadBe32(line), &gpio);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetResetLine: MAC node %u reset controller 0x%x could not be found (%u)",
+            mac->NodeOffset, FdtReadBe32(line), status);
+        return status;
+    }
+
+    status = FdtScalar(&gpio.View, "#gpio-cells", &cells);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetResetLine: reset controller %u #gpio-cells does not decode (%u)",
+            gpio.NodeOffset, status);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (cells != 2) {
+        FDT_DECODE_WARNING("__EthernetResetLine: reset controller %u uses %u GPIO cells, 2 are supported",
+            gpio.NodeOffset, cells);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (FdtProperty(&gpio.View, "gpio-controller", &propertyLength) == NULL) {
+        FDT_DECODE_ERROR("__EthernetResetLine: reset controller %u is not a GPIO controller", gpio.NodeOffset);
+        return OS_ENOTSUPPORTED;
+    }
+    // Save the validated controller's node offset for setup. GpioPresent
+    // distinguishes an absent reset line from GPIO pin zero.
+    reset->GpioPresent = 1;
+    reset->Controller = gpio.NodeOffset;
+    reset->Pin = FdtReadBe32(line + 4);
+    reset->Flags = FdtReadBe32(line + 8);
+    // Only the polarity flag is supported. Reject settings such as
+    // open-drain, since they change how the reset line must be driven.
+    if (reset->Flags & ~1U) {
+        FDT_DECODE_WARNING("__EthernetResetLine: MAC node %u reset line flags 0x%x are not supported",
+            mac->NodeOffset, reset->Flags);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// Reads the reset timings of the legacy MAC binding, in milliseconds, into
+// reset in microseconds. The PHY must not give timings of its own then.
+static oserr_t
+__EthernetLegacyTimings(
+    _In_    const struct FdtNode*       mac,
+    _In_    const struct FdtNode*       phy,
+    _InOut_ struct DeviceEthernetReset* reset)
+{
+    uint32_t duration = 0;
+    oserr_t  status;
+
+    // The legacy reset line requires timings from the MAC binding only.
+    if (reset->AssertUs || reset->DeassertUs) {
+        FDT_DECODE_WARNING("__EthernetLegacyTimings: PHY node %u timings cannot be used with the MAC node %u "
+            "reset line", phy->NodeOffset, mac->NodeOffset);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The MAC binding uses milliseconds and defaults to a 1 ms pulse.
+    // Check before multiplying so the exported duration cannot wrap.
+    // __EthernetOptionalScalar logs a decode failure.
+    duration = 1;
+    status = __EthernetOptionalScalar(mac, "phy-reset-duration", &duration);
+    if (status != OS_EOK) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (duration > UINT32_MAX / 1000) {
+        FDT_DECODE_ERROR("__EthernetLegacyTimings: MAC node %u phy-reset-duration %u ms is too long",
+            mac->NodeOffset, duration);
+        return OS_EINVALPARAMS;
+    }
+
+    reset->AssertUs = duration * 1000;
+    duration = 0;
+
+    status = __EthernetOptionalScalar(mac, "phy-reset-post-delay", &duration);
+    if (status != OS_EOK) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (duration > UINT32_MAX / 1000) {
+        FDT_DECODE_ERROR("__EthernetLegacyTimings: MAC node %u phy-reset-post-delay %u ms is too long",
+            mac->NodeOffset, duration);
+        return OS_EINVALPARAMS;
+    }
+
+    reset->DeassertUs = duration * 1000;
+    return OS_EOK;
+}
+
 static oserr_t
 __EthernetReset(
     _In_  const struct FdtTree*       tree,
@@ -198,15 +313,14 @@ __EthernetReset(
     _In_  const struct FdtNode*       phy,
     _Out_ struct DeviceEthernetReset* reset)
 {
-    struct FdtResources gpio;
-    const uint8_t*      line;
-    const uint8_t*      legacy;
-    uint32_t            length;
-    uint32_t            legacyLength;
-    uint32_t            cells;
-    uint32_t            duration = 0;
-    oserr_t             status;
+    const uint8_t* line;
+    const uint8_t* legacy;
+    uint32_t       length;
+    uint32_t       legacyLength;
+    oserr_t        status;
 
+    // The reset line first, then the timings of the PHY binding, then those of
+    // the legacy MAC binding, which must not be mixed with the PHY ones.
     // New bindings put reset on the PHY. Older bindings put it on the MAC.
     // Accept at most one description, even if both properties name the same line.
     line = FdtProperty(phy, "reset-gpios", &length);
@@ -223,50 +337,9 @@ __EthernetReset(
     }
 
     if (line != NULL) {
-        // Support exactly one controller reference, pin number and flag cell.
-        // Other GPIO encodings need controller-specific decoding before use.
-        if (length != 12) {
-            FDT_DECODE_WARNING("__EthernetReset: MAC node %u reset line is %u bytes, one 12-byte entry "
-                "is supported", mac->NodeOffset, length);
-            return OS_ENOTSUPPORTED;
-        }
-        
-        status = FdtFindResources(tree, FdtReadBe32(line), &gpio);
+        status = __EthernetResetLine(tree, mac, line, length, reset);
         if (status != OS_EOK) {
-            FDT_DECODE_ERROR("__EthernetReset: MAC node %u reset controller 0x%x could not be found (%u)",
-                mac->NodeOffset, FdtReadBe32(line), status);
             return status;
-        }
-        
-        status = FdtScalar(&gpio.View, "#gpio-cells", &cells);
-        if (status != OS_EOK) {
-            FDT_DECODE_ERROR("__EthernetReset: reset controller %u #gpio-cells does not decode (%u)",
-                gpio.NodeOffset, status);
-            return OS_ENOTSUPPORTED;
-        }
-
-        if (cells != 2) {
-            FDT_DECODE_WARNING("__EthernetReset: reset controller %u uses %u GPIO cells, 2 are supported",
-                gpio.NodeOffset, cells);
-            return OS_ENOTSUPPORTED;
-        }
-
-        if (FdtProperty(&gpio.View, "gpio-controller", &legacyLength) == NULL) {
-            FDT_DECODE_ERROR("__EthernetReset: reset controller %u is not a GPIO controller", gpio.NodeOffset);
-            return OS_ENOTSUPPORTED;
-        }
-        // Save the validated controller's node offset for setup. GpioPresent
-        // distinguishes an absent reset line from GPIO pin zero.
-        reset->GpioPresent = 1;
-        reset->Controller = gpio.NodeOffset;
-        reset->Pin = FdtReadBe32(line + 4);
-        reset->Flags = FdtReadBe32(line + 8);
-        // Only the polarity flag is supported. Reject settings such as
-        // open-drain, since they change how the reset line must be driven.
-        if (reset->Flags & ~1U) {
-            FDT_DECODE_WARNING("__EthernetReset: MAC node %u reset line flags 0x%x are not supported",
-                mac->NodeOffset, reset->Flags);
-            return OS_ENOTSUPPORTED;
         }
     }
 
@@ -283,43 +356,10 @@ __EthernetReset(
     }
 
     if (legacy != NULL) {
-        // The legacy reset line requires timings from the MAC binding only.
-        if (reset->AssertUs || reset->DeassertUs) {
-            FDT_DECODE_WARNING("__EthernetReset: PHY node %u timings cannot be used with the MAC node %u "
-                "reset line", phy->NodeOffset, mac->NodeOffset);
-            return OS_ENOTSUPPORTED;
-        }
-        
-        // The MAC binding uses milliseconds and defaults to a 1 ms pulse.
-        // Check before multiplying so the exported duration cannot wrap.
-        // __EthernetOptionalScalar logs a decode failure.
-        duration = 1;
-        status = __EthernetOptionalScalar(mac, "phy-reset-duration", &duration);
+        status = __EthernetLegacyTimings(mac, phy, reset);
         if (status != OS_EOK) {
-            return OS_EINVALPARAMS;
+            return status;
         }
-
-        if (duration > UINT32_MAX / 1000) {
-            FDT_DECODE_ERROR("__EthernetReset: MAC node %u phy-reset-duration %u ms is too long",
-                mac->NodeOffset, duration);
-            return OS_EINVALPARAMS;
-        }
-
-        reset->AssertUs = duration * 1000;
-        duration = 0;
-        
-        status = __EthernetOptionalScalar(mac, "phy-reset-post-delay", &duration);
-        if (status != OS_EOK) {
-            return OS_EINVALPARAMS;
-        }
-
-        if (duration > UINT32_MAX / 1000) {
-            FDT_DECODE_ERROR("__EthernetReset: MAC node %u phy-reset-post-delay %u ms is too long",
-                mac->NodeOffset, duration);
-            return OS_EINVALPARAMS;
-        }
-
-        reset->DeassertUs = duration * 1000;
     }
     return OS_EOK;
 }
@@ -420,6 +460,79 @@ __EthernetMdio(
     return OS_EOK;
 }
 
+// Checks that the MAC is a supported controller that reaches its PHY through
+// MDIO. Fixed links and managed in-band links need different setup.
+static oserr_t
+__EthernetCheckLink(
+    _In_ const struct FdtTree*      tree,
+    _In_ uint32_t                   node,
+    _In_ const struct FdtResources* mac)
+{
+    struct __EthernetChildren children = { .MacNode = node };
+    uint32_t                  length;
+    oserr_t                   status;
+
+    if (!FdtCompatible(&mac->View, "brcm,bcm2711-genet-v5") &&
+        !FdtCompatible(&mac->View, "raspberrypi,rp1-gem")) {
+        FDT_DECODE_WARNING("__EthernetCheckLink: node %u is not a supported Ethernet controller", node);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // This path requires a PHY reached through MDIO. Fixed links and managed
+    // in-band links need different setup. Check both fixed-link binding forms:
+    // an older property on the MAC and a newer child node.
+    if (FdtProperty(&mac->View, "fixed-link", &length) != NULL) {
+        FDT_DECODE_WARNING("__EthernetCheckLink: node %u uses a fixed link, which is not supported", node);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (FdtProperty(&mac->View, "managed", &length) != NULL) {
+        FDT_DECODE_WARNING("__EthernetCheckLink: node %u uses a managed link, which is not supported", node);
+        return OS_ENOTSUPPORTED;
+    }
+
+    status = FdtVisitSubtree(tree, node, __EthernetInspectChild, &children);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetCheckLink: node %u children could not be visited (%u)", node, status);
+        return status;
+    }
+
+    if (children.FixedLink) {
+        FDT_DECODE_WARNING("__EthernetCheckLink: node %u has a fixed-link child, which is not supported",
+            node);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// Finds the PHY node that the MAC's phy-handle names.
+static oserr_t
+__EthernetFindPhy(
+    _In_  const struct FdtTree*      tree,
+    _In_  uint32_t                   node,
+    _In_  const struct FdtResources* mac,
+    _Out_ struct FdtResources*       phy)
+{
+    uint32_t phandle;
+    oserr_t  status;
+
+    // Resolve the referenced PHY before copying optional settings. Its parent
+    // determines whether MDIO is integrated or uses a separate register block.
+    status = FdtScalar(&mac->View, "phy-handle", &phandle);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetFindPhy: node %u phy-handle does not decode (%u)", node, status);
+        return status;
+    }
+
+    status = FdtFindResources(tree, phandle, phy);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__EthernetFindPhy: node %u PHY 0x%x could not be found (%u)",
+            node, phandle, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 FdtEthernetConfiguration(
     _In_  const struct FdtTree*                tree,
@@ -428,11 +541,8 @@ FdtEthernetConfiguration(
 {
     const struct FdtResources*         mac = FdtTreeNode(tree, node);
     struct FdtResources                phy;
-    struct __EthernetChildren          children = { .MacNode = node };
     struct DeviceEthernetConfiguration config = { .Version = 1 };
-    uint32_t                           phandle;
     uint32_t                           speed = 0;
-    uint32_t                           length;
     oserr_t                            status;
 
     if (mac == NULL) {
@@ -451,49 +561,17 @@ FdtEthernetConfiguration(
         return OS_EINVALPARAMS;
     }
 
-    if (!FdtCompatible(&mac->View, "brcm,bcm2711-genet-v5") &&
-        !FdtCompatible(&mac->View, "raspberrypi,rp1-gem")) {
-        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u is not a supported Ethernet controller", node);
-        return OS_ENOTSUPPORTED;
-    }
-
-    // This path requires a PHY reached through MDIO. Fixed links and managed
-    // in-band links need different setup. Check both fixed-link binding forms:
-    // an older property on the MAC and a newer child node.
-    if (FdtProperty(&mac->View, "fixed-link", &length) != NULL) {
-        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u uses a fixed link, which is not supported", node);
-        return OS_ENOTSUPPORTED;
-    }
-
-    if (FdtProperty(&mac->View, "managed", &length) != NULL) {
-        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u uses a managed link, which is not supported", node);
-        return OS_ENOTSUPPORTED;
-    }
-
-    status = FdtVisitSubtree(tree, node, __EthernetInspectChild, &children);
+    // Check the MAC and its link type, then find the PHY, then decode the
+    // MDIO bus, the mode, the address, the speed limits and the reset line.
+    // config is copied out only when every step succeeded.
+    status = __EthernetCheckLink(tree, node, mac);
     if (status != OS_EOK) {
-        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u children could not be visited (%u)", node, status);
         return status;
     }
 
-    if (children.FixedLink) {
-        FDT_DECODE_WARNING("FdtEthernetConfiguration: node %u has a fixed-link child, which is not supported",
-            node);
-        return OS_ENOTSUPPORTED;
-    }
 
-    // Resolve the referenced PHY before copying optional settings. Its parent
-    // determines whether MDIO is integrated or uses a separate register block.
-    status = FdtScalar(&mac->View, "phy-handle", &phandle);
+    status = __EthernetFindPhy(tree, node, mac, &phy);
     if (status != OS_EOK) {
-        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u phy-handle does not decode (%u)", node, status);
-        return status;
-    }
-
-    status = FdtFindResources(tree, phandle, &phy);
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("FdtEthernetConfiguration: node %u PHY 0x%x could not be found (%u)",
-            node, phandle, status);
         return status;
     }
 

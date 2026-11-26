@@ -252,6 +252,66 @@ __Rp1QueryInterruptSupport(
     return OS_EOK;
 }
 
+// Runs a resource, stage or Ethernet request under the bus lock and logs a
+// failure. OS_ENOTSUPPORTED and OS_EBUSY are normal answers and only traced.
+static oserr_t
+__Rp1ResourceRequest(
+    _In_    struct Rp1Child*    child,
+    _In_    uuid_t              principal,
+    _In_    enum OSIOCtlRequest request,
+    _InOut_ void*               buffer,
+    _In_    size_t              length)
+{
+    oserr_t status;
+
+    // Resource setup, PHY reset and stop share saved register state. Keep
+    // them serialized with DMA and interrupt requests on the same bus.
+    usched_mtx_lock(&child->Bus->Lock);
+    status = Rp1ChildResourceControl(child, principal, request, buffer, length);
+    usched_mtx_unlock(&child->Bus->Lock);
+    if (status != OS_EOK) {
+        if (status == OS_ENOTSUPPORTED || status == OS_EBUSY) {
+            TRACE("__Rp1ResourceRequest: device %u resource request 0x%x unavailable (%u)",
+                  child->DeviceId, request, status);
+        } else {
+            ERROR("__Rp1ResourceRequest: device %u resource request 0x%x failed (%u)",
+                  child->DeviceId, request, status);
+        }
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Checks the buffer of an interrupt source request and runs it under the
+// bus lock. Rp1RuntimeControl logs its own failures, so only a trace is
+// added here.
+static oserr_t
+__Rp1InterruptRequest(
+    _In_    struct Rp1Child* child,
+    _In_    uuid_t           principal,
+    _InOut_ void*            buffer,
+    _In_    size_t           length)
+{
+    oserr_t status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceInterruptSourceRequest)) {
+        WARNING("__Rp1InterruptRequest: device %u invalid control buffer or length %zu", child->DeviceId, length);
+        return OS_EINVALPARAMS;
+    }
+
+    usched_mtx_lock(&child->Bus->Lock);
+    status = Rp1RuntimeControl(child, principal, buffer);
+    usched_mtx_unlock(&child->Bus->Lock);
+    if (status != OS_EOK) {
+        TRACE("__Rp1InterruptRequest: Rp1RuntimeControl device %u, principal %u returned %u",
+              child->DeviceId, principal, status);
+    }
+    return status;
+}
+
+// Sorts a bus control request to its handler. Resource, stage and Ethernet
+// requests take the bus lock in __Rp1ResourceRequest. Interrupt requests take
+// the same lock in their own handlers.
 static oserr_t
 __Rp1BusControl(
     _In_    void*               context,
@@ -261,56 +321,28 @@ __Rp1BusControl(
     _In_    size_t              length)
 {
     struct Rp1Child* child = context;
-    oserr_t          status;
 
     TRACE("__Rp1BusControl(device=%u, principal=%u, request=0x%x, length=%zu)",
           child->DeviceId, principal, request, length);
 
-    // Resource, start/stop and Ethernet requests require the bus lock here.
-    // Interrupt requests take the same lock in their separate paths below.
-    if (request == OSIOCTLREQUEST_DEVICE_RESOURCES || request == OSIOCTLREQUEST_DEVICE_SET_STAGE ||
-        request == OSIOCTLREQUEST_ETHERNET_CONFIG || request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
-        // Resource setup, PHY reset and stop share saved register state. Keep
-        // them serialized with DMA and interrupt requests on the same bus.
-        usched_mtx_lock(&child->Bus->Lock);
-        status = Rp1ChildResourceControl(child, principal, request, buffer, length);
-        usched_mtx_unlock(&child->Bus->Lock);
-        if (status != OS_EOK) {
-            if (status == OS_ENOTSUPPORTED || status == OS_EBUSY) {
-                TRACE("__Rp1BusControl: device %u resource request 0x%x unavailable (%u)",
-                      child->DeviceId, request, status);
-            } else {
-                ERROR("__Rp1BusControl: device %u resource request 0x%x failed (%u)",
-                      child->DeviceId, request, status);
-            }
-            return status;
-        }
-        return OS_EOK;
-    }
+    switch (request) {
+        case OSIOCTLREQUEST_DEVICE_RESOURCES:
+        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
+        case OSIOCTLREQUEST_ETHERNET_CONFIG:
+        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
+            return __Rp1ResourceRequest(child, principal, request, buffer, length);
 
-    // The query logs its own failures.
-    if (request == OSIOCTLREQUEST_INTERRUPT_QUERY) {
-        return __Rp1QueryInterruptSupport(context, buffer, length);
-    }
+        // The query logs its own failures.
+        case OSIOCTLREQUEST_INTERRUPT_QUERY:
+            return __Rp1QueryInterruptSupport(context, buffer, length);
 
-    if (request != OSIOCTLREQUEST_INTERRUPT_CONTROL) {
-        TRACE("__Rp1BusControl: device %u unsupported request 0x%x", child->DeviceId, request);
-        return OS_ENOTSUPPORTED;
-    }
+        case OSIOCTLREQUEST_INTERRUPT_CONTROL:
+            return __Rp1InterruptRequest(child, principal, buffer, length);
 
-    if (buffer == NULL || length != sizeof(struct DeviceInterruptSourceRequest)) {
-        WARNING("__Rp1BusControl: device %u invalid control buffer or length %zu", child->DeviceId, length);
-        return OS_EINVALPARAMS;
+        default:
+            TRACE("__Rp1BusControl: device %u unsupported request 0x%x", child->DeviceId, request);
+            return OS_ENOTSUPPORTED;
     }
-
-    usched_mtx_lock(&child->Bus->Lock);
-    status = Rp1RuntimeControl(context, principal, buffer);
-    usched_mtx_unlock(&child->Bus->Lock);
-    if (status != OS_EOK) {
-        TRACE("__Rp1BusControl: Rp1RuntimeControl device %u, principal %u returned %u",
-              child->DeviceId, principal, status);
-    }
-    return status;
 }
 
 // RP1 child devices expose control requests and DMA queries, with no direct

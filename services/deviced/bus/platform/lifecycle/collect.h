@@ -24,6 +24,7 @@
 
 /**
  * @brief Collect devices for publication from validated firmware descriptions.
+ * Needs no lock. The bus is still being created.
  *
  * @param bus Empty inventory. On failure, bus keeps any entries already added.
  * @param tree Shared parsed firmware inventory.

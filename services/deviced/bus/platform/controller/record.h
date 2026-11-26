@@ -104,24 +104,23 @@ struct PlatformController {
 };
 
 /**
- * @brief Pass on the result of a request to the controller driver.
- * OS_ECONNABORTED means the request could not reach the driver, so the
- * driver is gone. The controller ends then, and later requests fail without
- * being sent. The caller must hold Bus->Lock.
+ * @brief End a controller when a request to it found its driver gone.
+ * OS_ECONNABORTED means the request could not reach the driver. The
+ * controller ends then, and later requests fail without being sent. Only
+ * the request layer in calls.c calls this.
  *
  * @param controller Controller the request was sent for.
- * @param status Result of a PlatformControllerGpio or PlatformControllerClock call.
+ * @param status Result of the request.
  * @return status, unchanged.
  */
 __EXTERN oserr_t
-PlatformControllerCheckResult(
+PlatformControllerEndIfDriverLost(
     _In_ struct PlatformController* controller,
     _In_ oserr_t                    status);
 
 /**
  * @brief Find the controller that has GPIO enabled for a node. A controller
  * that has ended is found as well, since its users may still have to leave.
- * The caller must hold Bus->Lock.
  *
  * @param bus Bus whose devices are searched.
  * @param gpioNode Firmware node offset of the GPIO controller.
@@ -135,7 +134,6 @@ PlatformGpioFindController(
 /**
  * @brief Register a clock owner for the clock node and for every clock route
  * of a controller. Either all of them are registered or none.
- * The caller must hold Bus->Lock.
  *
  * @param controller Controller without registered clock nodes.
  * @param nodes Controller nodes found in the firmware tree.
@@ -147,8 +145,7 @@ PlatformControllerClocksRegister(
     _In_ const struct FdtControllerNodes* nodes);
 
 /**
- * @brief Unregister every clock owner of a controller. The caller must hold
- * Bus->Lock.
+ * @brief Unregister every clock owner of a controller.
  *
  * Each registration points into the controller record. A clock node that
  * stays registered therefore stays in ClockNodes, and the record must not be

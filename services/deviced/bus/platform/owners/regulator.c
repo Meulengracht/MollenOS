@@ -48,8 +48,8 @@
  * regulator is always on or has no enable line, or the firmware description
  * does not offer that operation or voltage. Only this file decides that, from
  * the description. A failed GPIO request underneath is a failure whatever its
- * code, so __RegulatorGpioResult turns OS_ENOTSUPPORTED from the GPIO layer
- * into OS_EDEVFAULT. Every other code is passed on as it is.
+ * code, so PlatformOwnerDriverResult turns OS_ENOTSUPPORTED from the GPIO
+ * layer into OS_EDEVFAULT. Every other code is passed on as it is.
  */
 
 #include <ddk/utils.h>
@@ -62,7 +62,7 @@
 #include <bus/platform/owners/owner-list.h>
 #include <bus/platform/controller/gpio.h>
 #include <bus/platform/owners/regulator.h>
-#include <bus/platform/timespec.h>
+#include <time-point.h>
 
 /**
  * @brief What deviced believes about the output of a regulator, and whether
@@ -148,7 +148,7 @@ __RegulatorWaitUntil(
         return OS_EUNKNOWN;
     }
 
-    if (!PlatformTimeBefore(&now, deadline)) {
+    if (!DmTimeBefore(&now, deadline)) {
         return OS_EOK;
     }
 
@@ -170,22 +170,11 @@ __RegulatorWaitUs(
         return OS_EOK;
     }
 
-    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+    if (DmTimeFromNow(microseconds, &deadline) != TIME_UTC) {
         ERROR("__RegulatorWaitUs: regulator %s could not read the clock", regulator->Name);
         return OS_EUNKNOWN;
     }
-    PlatformTimeAddUs(&deadline, microseconds);
     return __RegulatorWaitUntil(regulator, &deadline);
-}
-
-// Result of a GPIO request, as the regulator passes it on. See "Error codes"
-// in the file description. A driver must never read a failed line as a
-// regulator that is always on.
-static oserr_t
-__RegulatorGpioResult(
-    _In_ oserr_t status)
-{
-    return status == OS_ENOTSUPPORTED ? OS_EDEVFAULT : status;
 }
 
 static oserr_t
@@ -208,14 +197,14 @@ __RegulatorDriveLine(
             value
         );
         if (status != OS_EOK) {
-            return __RegulatorGpioResult(status);
+            return PlatformOwnerDriverResult(status);
         }
         return OS_EOK;
     }
 
     status = PlatformGpioSetValue(regulator->Bus, line->Line.Controller, line->Line.Line, value);
     if (status != OS_EOK) {
-        return __RegulatorGpioResult(status);
+        return PlatformOwnerDriverResult(status);
     }
     return OS_EOK;
 }
@@ -252,7 +241,7 @@ __RegulatorWaitOffOnDelay(
             return __RegulatorWaitUs(regulator, regulator->Description.OffOnDelayUs);
         case PlatformRegulatorOffTimeKnown:
             ready = regulator->OffAt;
-            PlatformTimeAddUs(&ready, regulator->Description.OffOnDelayUs);
+            DmTimeAddUs(&ready, regulator->Description.OffOnDelayUs);
             return __RegulatorWaitUntil(regulator, &ready);
     }
     return OS_EOK;
@@ -587,8 +576,8 @@ __RegulatorVoltage(
     );
     if (status != OS_EOK) {
         ERROR("__RegulatorVoltage: regulator %s selector line could not be read (GPIO %u, returned %u)",
-              regulator->Name, status, __RegulatorGpioResult(status));
-        return __RegulatorGpioResult(status);
+              regulator->Name, status, PlatformOwnerDriverResult(status));
+        return PlatformOwnerDriverResult(status);
     }
 
     value = level ^ (uint32_t)description->Selector.ActiveLow;
@@ -762,7 +751,7 @@ PlatformRegulatorsRegister(
 }
 
 oserr_t
-PlatformRegulatorsRemoveLocked(
+PlatformRegulatorsRemove(
     _In_ struct PlatformBus* bus)
 {
     struct PlatformRegulator* regulator;
@@ -771,7 +760,7 @@ PlatformRegulatorsRemoveLocked(
     // Check every regulator first, so a busy one leaves all of them in place.
     for (regulator = bus->Regulators; regulator != NULL; regulator = regulator->Next) {
         if (regulator->Users != 0) {
-            TRACE("PlatformRegulatorsRemoveLocked: regulator %s still has %u users",
+            TRACE("PlatformRegulatorsRemove: regulator %s still has %u users",
                   regulator->Name, regulator->Users);
             return OS_EBUSY;
         }
@@ -781,7 +770,7 @@ PlatformRegulatorsRemoveLocked(
         regulator = bus->Regulators;
         status = PlatformDependencyUnregisterLocked(bus, regulator->Node);
         if (status != OS_EOK) {
-            ERROR("PlatformRegulatorsRemoveLocked: regulator %s could not be unregistered (%u)",
+            ERROR("PlatformRegulatorsRemove: regulator %s could not be unregistered (%u)",
                   regulator->Name, status);
             return status;
         }

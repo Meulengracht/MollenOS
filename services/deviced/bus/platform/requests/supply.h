@@ -23,7 +23,7 @@
 #include <bus/platform/records.h>
 
 /**
- * @brief Handle OSIOCTLREQUEST_SUPPLY_CONTROL. The caller must hold Bus->Lock.
+ * @brief Handle OSIOCTLREQUEST_SUPPLY_CONTROL.
  *
  * @param entry Device whose supply is named.
  * @param principal Verified process identity, already checked as the device's driver.
@@ -37,5 +37,28 @@ PlatformSupplyControl(
     _In_    uuid_t                principal,
     _InOut_ void*                 buffer,
     _In_    size_t                length);
+
+/**
+ * @brief Keep the supply choices (DeviceSupplyManage) of a device only for
+ * the process that made them. Choices of an earlier driver of the device do
+ * not carry over, so they are forgotten when principal is another process.
+ *
+ * @param entry Device whose choices are checked.
+ * @param principal Process that now drives the device.
+ */
+__EXTERN void
+PlatformSupplyChoicesFor(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal);
+
+/**
+ * @brief Forget the supply choices of a device and the process that made
+ * them, because the device goes away.
+ *
+ * @param entry Device whose choices end.
+ */
+__EXTERN void
+PlatformSupplyChoicesClear(
+    _InOut_ struct PlatformEntry* entry);
 
 #endif //!__DEVICED_PLATFORM_REQUESTS_SUPPLY_H__

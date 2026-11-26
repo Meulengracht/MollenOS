@@ -13,7 +13,6 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
- *
  */
 
 #ifndef __DEVICED_PLATFORM_H__
@@ -27,6 +26,7 @@ struct FdtTree;
 
 /**
  * @brief Validate and copy platform devices under the root and simple-bus nodes.
+ * Needs no lock. The bus is not shared with any other code yet.
  *
  * @param tree Firmware tree, which must be non-NULL. The bus holds a reference
  *             until destruction succeeds.
@@ -42,6 +42,7 @@ PlatformBusCreate(
 
 /**
  * @brief Register the complete inventory before enabling compatible matching.
+ * Takes Bus->Lock itself.
  *
  * @param bus Inventory to publish. Calls for one bus must be serialized.
  * @return OS_EOK or a publication error. Binding failures keep devices registered
@@ -54,6 +55,7 @@ PlatformBusPublish(
 
 /**
  * @brief Remove children before parents and release the bus's I/O resources.
+ * Takes Bus->Lock itself.
  *
  * @param bus Inventory whose clients have released interrupts and stopped their
  *            devices. NULL is allowed.
@@ -66,6 +68,7 @@ PlatformBusDestroy(
 
 /**
  * @brief Collect platform devices once and retry publication on later calls.
+ * Takes Bus->Lock itself. It takes the lock through PlatformBusPublish.
  *
  * Terminal startup failure is remembered for the service lifetime. Firmware
  * initialization must run first. If the tree is unavailable, report the firmware

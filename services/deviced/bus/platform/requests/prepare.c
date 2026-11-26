@@ -31,6 +31,9 @@
 #include <bus/platform/requests/ethernet.h>
 #include <bus/platform/lifecycle/plan.h>
 #include <bus/platform/requests/prepare.h>
+#include <bus/platform/requests/dma.h>
+#include <bus/platform/requests/interrupts.h>
+#include <bus/platform/requests/supply.h>
 
 /**
  * @brief One dependency that a device holds: its owner, and the token that
@@ -121,41 +124,13 @@ __PrepareFailed(
     return status;
 }
 
+// Finds the owner of every dependency that is not fixed and checks that its
+// user count can grow. Leaves NULL for fixed entries. Changes nothing else.
 static oserr_t
-__PrepareDependencies(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal)
+__PrepareFindOwners(
+    _In_  struct PlatformEntry*            entry,
+    _Out_ struct PlatformDependencyOwner** owners)
 {
-    struct PlatformDependencyOwner* owners[FDT_PLATFORM_MAX_DEPENDENCIES] = { 0 };
-    struct PlatformPreparation*     preparation;
-    struct __PreparedDependency*    prepared;
-    uint32_t                        managed;
-    oserr_t                         status;
-
-    // The plan was decoded when the bus collected the device. One that did
-    // not decode is reported here, the first time a driver needs it.
-    status = PlatformPlanRequire(entry);
-    if (status != OS_EOK) {
-        ERROR("__PrepareDependencies: node %u could not build dependency plan (%u)",
-              entry->Firmware.FirmwareNode, status);
-        return status;
-    }
-
-    // Supplies the driver runs itself, chosen with DeviceSupplyManage. A
-    // choice made by an earlier driver of this device does not carry over.
-    if (entry->SupplyPrincipal != principal) {
-        entry->SupplyPrincipal = principal;
-        entry->SupplyManaged = 0;
-    }
-    managed = entry->SupplyManaged;
-
-    // An Ethernet MAC that the bus cannot bring up is rejected before any
-    // dependency is enabled.
-    status = PlatformEthernetCheckPrepare(entry);
-    if (status != OS_EOK) {
-        return status;
-    }
-
     // Every dependency that is not fixed must have an owner before hardware
     // changes. If an owner has not registered yet, preparation can be retried
     // after it has.
@@ -166,16 +141,117 @@ __PrepareDependencies(
 
         owners[i] = PlatformDependencyFindOwner(entry->Bus, &entry->Plan[i]);
         if (owners[i] == NULL) {
-            WARNING("__PrepareDependencies: node %u dependency %u node %u has no owner (%u)",
+            WARNING("__PrepareFindOwners: node %u dependency %u node %u has no owner (%u)",
                     entry->Firmware.FirmwareNode, i, entry->Plan[i].NodeOffset, OS_ENOTSUPPORTED);
             return OS_ENOTSUPPORTED;
         }
 
         if (owners[i]->Users == UINT32_MAX) {
-            ERROR("__PrepareDependencies: node %u dependency %u node %u user count overflow (%u)",
+            ERROR("__PrepareFindOwners: node %u dependency %u node %u user count overflow (%u)",
                   entry->Firmware.FirmwareNode, i, owners[i]->Node, OS_EOVERFLOW);
             return OS_EOVERFLOW;
         }
+    }
+    return OS_EOK;
+}
+
+// Acquires plan entry index from owner and adds its token to preparation.
+// Switches a supply on unless the driver manages it. On failure, the tokens
+// acquired so far stay in preparation for the caller to release.
+static oserr_t
+__PrepareAcquire(
+    _InOut_ struct PlatformEntry*           entry,
+    _InOut_ struct PlatformPreparation*     preparation,
+    _In_    struct PlatformDependencyOwner* owner,
+    _In_    uint32_t                        index,
+    _In_    uint32_t                        managed)
+{
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
+
+    prepared = &preparation->Dependencies[preparation->Count];
+    prepared->Owner = owner;
+    prepared->PlanIndex = index;
+    // Several entries can have the same owner. Earlier entries in this
+    // loop may have increased its user count since the initial checks.
+    if (owner->Users == UINT32_MAX) {
+        ERROR("__PrepareAcquire: node %u dependency %u node %u user count overflow (%u)",
+              entry->Firmware.FirmwareNode, index, owner->Node, OS_EOVERFLOW);
+        return OS_EOVERFLOW;
+    }
+
+    status = owner->Operations->Acquire(
+        owner->Context,
+        &entry->Plan[index],
+        &prepared->Token
+    );
+    if (status != OS_EOK) {
+        ERROR("__PrepareAcquire: node %u dependency %u node %u could not be acquired (%u)",
+              entry->Firmware.FirmwareNode, index, owner->Node, status);
+        return status;
+    }
+    // Count only acquired dependencies, so cleanup never passes a token
+    // from a failed Acquire to Release.
+    owner->Users++;
+    preparation->Count++;
+
+    // A supply is only reserved by Acquire. Switch it on unless the
+    // driver runs it itself. An owner that cannot switch has a supply
+    // that is always on. The release above undoes this switch too.
+    if (entry->Plan[index].Kind == FdtPlatformSupply && !(managed & (1U << index)) &&
+        owner->Operations->SupplySwitch != NULL) {
+        status = owner->Operations->SupplySwitch(owner->Context, prepared->Token, 1);
+        if (status != OS_EOK) {
+            ERROR("__PrepareAcquire: node %u supply %s could not be switched on (%u)",
+                  entry->Firmware.FirmwareNode, entry->Plan[index].Property, status);
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Check the plan, the supply choices and the Ethernet MAC.
+// 2. Find an owner for each dependency (__PrepareFindOwners).
+// 3. Record the preparation in entry.
+// 4. Acquire each dependency in plan order (__PrepareAcquire).
+// Every check runs before hardware changes. The plan lists parents first,
+// so a parent is acquired before its children. A failure in step 4 releases
+// what was acquired.
+static oserr_t
+__PrepareDependencies(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal)
+{
+    struct PlatformDependencyOwner* owners[FDT_PLATFORM_MAX_DEPENDENCIES] = { 0 };
+    struct PlatformPreparation*     preparation;
+    uint32_t                        managed;
+    oserr_t                         status;
+
+    // The plan was decoded when the bus collected the device. One that did
+    // not decode is reported here, the first time a driver needs it.
+    status = PlatformPlanRequire(entry);
+    if (status != OS_EOK) {
+        ERROR("__PrepareDependencies: node %u dependency plan did not decode (%u)",
+              entry->Firmware.FirmwareNode, status);
+        return status;
+    }
+
+    // Supplies the driver runs itself, chosen with DeviceSupplyManage. A
+    // choice made by an earlier driver of this device does not carry over.
+    PlatformSupplyChoicesFor(entry, principal);
+    managed = entry->SupplyManaged;
+
+    // An Ethernet MAC that the bus cannot bring up is rejected before any
+    // dependency is enabled.
+    status = PlatformEthernetCheckPrepare(entry);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __PrepareFindOwners(entry, owners);
+    if (status != OS_EOK) {
+        return status;
     }
 
     preparation = calloc(1, sizeof(struct PlatformPreparation));
@@ -197,43 +273,9 @@ __PrepareDependencies(
             continue;
         }
 
-        prepared = &preparation->Dependencies[preparation->Count];
-        prepared->Owner = owners[i];
-        prepared->PlanIndex = i;
-        // Several entries can have the same owner. Earlier entries in this
-        // loop may have increased its user count since the initial checks.
-        if (owners[i]->Users == UINT32_MAX) {
-            ERROR("__PrepareDependencies: node %u dependency %u node %u user count overflow (%u)",
-                  entry->Firmware.FirmwareNode, i, owners[i]->Node, OS_EOVERFLOW);
-            return __PrepareFailed(entry, OS_EOVERFLOW);
-        }
-
-        status = owners[i]->Operations->Acquire(
-            owners[i]->Context,
-            &entry->Plan[i],
-            &prepared->Token
-        );
+        status = __PrepareAcquire(entry, preparation, owners[i], i, managed);
         if (status != OS_EOK) {
-            ERROR("__PrepareDependencies: node %u dependency %u node %u could not be acquired (%u)",
-                  entry->Firmware.FirmwareNode, i, owners[i]->Node, status);
             return __PrepareFailed(entry, status);
-        }
-        // Count only acquired dependencies, so cleanup never passes a token
-        // from a failed Acquire to Release.
-        owners[i]->Users++;
-        preparation->Count++;
-
-        // A supply is only reserved by Acquire. Switch it on unless the
-        // driver runs it itself. An owner that cannot switch has a supply
-        // that is always on. The release above undoes this switch too.
-        if (entry->Plan[i].Kind == FdtPlatformSupply && !(managed & (1U << i)) &&
-            owners[i]->Operations->SupplySwitch != NULL) {
-            status = owners[i]->Operations->SupplySwitch(owners[i]->Context, prepared->Token, 1);
-            if (status != OS_EOK) {
-                ERROR("__PrepareDependencies: node %u supply %s could not be switched on (%u)",
-                      entry->Firmware.FirmwareNode, entry->Plan[i].Property, status);
-                return __PrepareFailed(entry, status);
-            }
         }
     }
 
@@ -254,18 +296,6 @@ PlatformIsPreparedBy(
     _In_ uuid_t                      principal)
 {
     return PlatformIsPrepared(entry) && entry->Preparation->Principal == principal;
-}
-
-static int
-__PlatformInterruptsAllocated(
-    _In_ const struct PlatformEntry* entry)
-{
-    for (unsigned int i = 0; i < entry->Firmware.InterruptCount; i++) {
-        if (PlatformInterruptLeaseInUse(&entry->Interrupts[i])) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 oserr_t
@@ -300,7 +330,7 @@ PlatformIsRuntimeBusy(
     if (entry->Preparation != NULL || entry->Controller != NULL) {
         return 1;
     }
-    return __PlatformInterruptsAllocated(entry);
+    return PlatformInterruptsInUse(entry, NULL);
 }
 
 oserr_t
@@ -309,8 +339,8 @@ PlatformDeviceSetStage(
     _In_    uuid_t                principal,
     _In_    enum DeviceStage      stage)
 {
-    oserr_t      status;
-    unsigned int i;
+    oserr_t  status;
+    uint32_t i;
 
     if (principal == UUID_INVALID) {
         ERROR("PlatformDeviceSetStage: node %u stage %u has no valid principal (%u)",
@@ -357,18 +387,16 @@ PlatformDeviceSetStage(
     // Before stopping or preparing again, DMA and IRQ users must finish cleanup.
     // They may still need clocks or power after the driver stops its engine.
     if (entry->Preparation != NULL) {
-        if (entry->DmaReferences != 0) {
+        if (PlatformDmaInUse(entry)) {
             WARNING("PlatformDeviceSetStage: node %u stage %u still has %u DMA references (%u)",
                     entry->Firmware.FirmwareNode, stage, entry->DmaReferences, OS_EBUSY);
             return OS_EBUSY;
         }
 
-        for (i = 0; i < entry->Firmware.InterruptCount; i++) {
-            if (PlatformInterruptLeaseInUse(&entry->Interrupts[i])) {
-                WARNING("PlatformDeviceSetStage: node %u stage %u interrupt %u is still allocated (%u)",
-                        entry->Firmware.FirmwareNode, stage, i, OS_EBUSY);
-                return OS_EBUSY;
-            }
+        if (PlatformInterruptsInUse(entry, &i)) {
+            WARNING("PlatformDeviceSetStage: node %u stage %u interrupt %u is still allocated (%u)",
+                    entry->Firmware.FirmwareNode, stage, i, OS_EBUSY);
+            return OS_EBUSY;
         }
 
         status = __ReleaseDependencies(entry);
@@ -389,14 +417,13 @@ PlatformDeviceSetStage(
 }
 
 void
-PlatformPreparationEndLocked(
+PlatformPreparationEnd(
     _InOut_ struct PlatformEntry* entry)
 {
     oserr_t status;
 
     // The driver's supply choices end with the device.
-    entry->SupplyManaged = 0;
-    entry->SupplyPrincipal = UUID_INVALID;
+    PlatformSupplyChoicesClear(entry);
 
     if (entry->Preparation == NULL) {
         return;
@@ -404,15 +431,15 @@ PlatformPreparationEndLocked(
 
     // DMA and interrupt users keep clocks and supplies in use, so a device
     // that still has them keeps its dependencies. Bus removal reports it.
-    if (entry->DmaReferences != 0 || __PlatformInterruptsAllocated(entry)) {
-        WARNING("PlatformPreparationEndLocked: node %u is released with DMA or interrupts in use",
+    if (PlatformDmaInUse(entry) || PlatformInterruptsInUse(entry, NULL)) {
+        WARNING("PlatformPreparationEnd: node %u is released with DMA or interrupts in use",
                 entry->Firmware.FirmwareNode);
         return;
     }
 
     status = __ReleaseDependencies(entry);
     if (status != OS_EOK) {
-        ERROR("PlatformPreparationEndLocked: node %u dependencies could not be released (%u)",
+        ERROR("PlatformPreparationEnd: node %u dependencies could not be released (%u)",
               entry->Firmware.FirmwareNode, status);
     }
 }

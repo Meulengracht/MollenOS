@@ -25,6 +25,7 @@
 
 /**
  * @brief Check whether the kernel or another bus manages the firmware node.
+ * Needs no lock.
  *
  * This controls publication only. It does not decode firmware resources or
  * manage runtime access.

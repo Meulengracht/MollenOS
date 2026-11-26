@@ -32,9 +32,12 @@
 #define __DEVICED_PLATFORM_CONTROLLER_GPIO_H__
 
 #include <os/osdefs.h>
-#include <bus/platform/controller/calls.h>
 
 struct PlatformBus;
+
+// Line directions for PlatformGpioSetDirection.
+#define PLATFORM_GPIO_INPUT  1
+#define PLATFORM_GPIO_OUTPUT 2
 
 // The functions below return these local errors besides the driver's result:
 // OS_ENOENT when no GPIO controller is enabled for the node.
@@ -45,9 +48,8 @@ struct PlatformBus;
 // OS_ETIMEOUT when the driver did not answer in time.
 // OS_EINVALPARAMS for a value other than 0 or 1, or an unknown direction.
 // The driver's own result is passed on unchanged, OS_ENOTSUPPORTED included.
-// A caller that gives OS_ENOTSUPPORTED a meaning of its own must not pass it
-// on as it is. The regulators turn it into OS_EDEVFAULT, see
-// owners/regulator.c.
+// A dependency owner passes it on through PlatformOwnerDriverResult
+// (owners/dependency.h), which turns OS_ENOTSUPPORTED into OS_EDEVFAULT.
 
 /**
  * @brief Set a line's direction. For PLATFORM_GPIO_OUTPUT, value is driven

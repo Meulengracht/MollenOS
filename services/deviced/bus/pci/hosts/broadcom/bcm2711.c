@@ -357,6 +357,49 @@ __Bcm2711Inbound(
     return OS_EOK;
 }
 
+// Advertises and requests linkSpeed and stops advertising the L0s/L1 sleep
+// modes. Stops at the first failed write.
+static oserr_t
+__Bcm2711SetLinkSpeed(
+    _In_ PciHost_t* bus,
+    _In_ uint32_t   linkSpeed)
+{
+    uint16_t linkControl;
+    oserr_t  status;
+
+    // Report the firmware-limited speed and disable support for the L0s/L1
+    // sleep modes. Host and device power saving are not coordinated during setup.
+    status = BcmPciUpdate(
+        bus,
+        BCM_PCIE_LINK_CAPABILITY,
+        BCM_PCIE_LINK_CAP_ASPM_MASK | BCM_PCIE_LINK_CAP_SPEED_MASK,
+        linkSpeed
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Read the 16-bit link-control word to preserve unrelated controls. Avoid
+    // a wider access here, which would also touch the adjacent status word.
+    linkControl = (uint16_t)DeviceIoRead(
+        &bus->IoSpace,
+        BCM_PCIE_LINK_CONTROL2,
+        sizeof(uint16_t)
+    );
+
+    // Request the same speed that the capability above advertises.
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_LINK_CONTROL2,
+        (linkControl & ~BCM_PCIE_LINK_CONTROL2_SPEED_MASK) | linkSpeed,
+        sizeof(uint16_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
 /**
  * @brief Set Pi 4 connection settings, then allow the connected device to start.
  *
@@ -365,6 +408,11 @@ __Bcm2711Inbound(
  * saving disabled.
  * After releasing device reset, wait 100 ms before the shared code starts
  * checking connection status.
+ *
+ * Steps: report the controller as a bridge, keep the BAR2 byte order, set the
+ * link speed (__Bcm2711SetLinkSpeed), set the bus numbers, then release device
+ * reset. The device leaves reset last, so it starts with the final link
+ * settings in place.
  */
 static oserr_t
 __Bcm2711Start(
@@ -373,7 +421,6 @@ __Bcm2711Start(
 {
     uint32_t buses;
     uint32_t linkSpeed;
-    uint16_t linkControl;
     oserr_t  status;
 
     TRACE("__Bcm2711Start(segment=%u)", firmware->Segment);
@@ -413,33 +460,7 @@ __Bcm2711Start(
         return status;
     }
 
-    // Report the firmware-limited speed and disable support for the L0s/L1
-    // sleep modes. Host and device power saving are not coordinated during setup.
-    status = BcmPciUpdate(
-        bus,
-        BCM_PCIE_LINK_CAPABILITY,
-        BCM_PCIE_LINK_CAP_ASPM_MASK | BCM_PCIE_LINK_CAP_SPEED_MASK,
-        linkSpeed
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Read the 16-bit link-control word to preserve unrelated controls. Avoid
-    // a wider access here, which would also touch the adjacent status word.
-    linkControl = (uint16_t)DeviceIoRead(
-        &bus->IoSpace,
-        BCM_PCIE_LINK_CONTROL2,
-        sizeof(uint16_t)
-    );
-
-    // Request the same speed that the capability above advertises.
-    status = BcmPciWrite(
-        bus,
-        BCM_PCIE_LINK_CONTROL2,
-        (linkControl & ~BCM_PCIE_LINK_CONTROL2_SPEED_MASK) | linkSpeed,
-        sizeof(uint16_t)
-    );
+    status = __Bcm2711SetLinkSpeed(bus, linkSpeed);
     if (status != OS_EOK) {
         return status;
     }

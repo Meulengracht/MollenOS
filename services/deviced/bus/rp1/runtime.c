@@ -199,77 +199,70 @@ Rp1RuntimeStop(
     return OS_EOK;
 }
 
-oserr_t
-Rp1RuntimeStart(
+// Finishes an earlier shutdown and checks that the host has a message
+// controller and that every child's firmware and DMA settings are valid.
+// Allocates nothing.
+static oserr_t
+__Rp1CheckStart(
     _InOut_ struct Rp1Bus* bus)
 {
-    const struct FdtRp1Interrupt*interrupt;
-    InterruptGroupResult_t       result;
-    struct Rp1InterruptParent    parent;
-    struct Rp1Runtime*           runtime;
-    struct Rp1Child*             child;
-    oserr_t                      status;
-    oserr_t                      cleanup;
-    unsigned int                 i;
+    oserr_t status;
+
+    status = Rp1RuntimeStop(bus);
+    if (status != OS_EOK) {
+        WARNING("__Rp1CheckStart: Rp1RuntimeStop bus %p failed: %u", bus, status);
+        return status;
+    }
+    
+    if (PciHostGetInterruptControllerId(bus->Parent->Host) == UUID_INVALID) {
+        WARNING("__Rp1CheckStart: bus %p host has no message controller", bus);
+        return OS_ENOTSUPPORTED;
+    }
+    
+    status = __Rp1ValidateChildren(bus);
+    if (status != OS_EOK) {
+        WARNING("__Rp1CheckStart: __Rp1ValidateChildren bus %p failed: %u", bus, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Allocates the shared disabled message, starts PCI message delivery and
+// sets up RP1 interrupt routing. On failure the parts done so far stay in
+// runtime for Rp1RuntimeStop to undo.
+static oserr_t
+__Rp1StartMessages(
+    _InOut_ struct Rp1Bus*     bus,
+    _InOut_ struct Rp1Runtime* runtime)
+{
+    InterruptGroupResult_t    result;
+    struct Rp1InterruptParent parent;
+    oserr_t                   status;
 
     InterruptGroupRequest_t request = {
         .Minimum = 1,
         .Optimal = 1,
         .Kind = InterruptSourceMessage
     };
-    
-    TRACE("Rp1RuntimeStart(bus=%p, state=%u)", bus, bus->State);
-    // A ready runtime can be reused while it accepts requests. If shutdown has
-    // started, finish it before allocating resources or registering callbacks.
-    if (Rp1BusAcceptsRequests(bus)) {
-        return OS_EOK;
-    }
-    
-    status = Rp1RuntimeStop(bus);
-    if (status != OS_EOK) {
-        WARNING("Rp1RuntimeStart: Rp1RuntimeStop bus %p failed: %u", bus, status);
-        return status;
-    }
-    
-    if (PciHostGetInterruptControllerId(bus->Parent->Host) == UUID_INVALID) {
-        WARNING("Rp1RuntimeStart: bus %p host has no message controller", bus);
-        return OS_ENOTSUPPORTED;
-    }
-    
-    status = __Rp1ValidateChildren(bus);
-    if (status != OS_EOK) {
-        WARNING("Rp1RuntimeStart: __Rp1ValidateChildren bus %p failed: %u", bus, status);
-        return status;
-    }
 
-    // Firmware and DMA settings must be valid before PCI bus mastering allows
-    // devices to access memory.
-    runtime = calloc(1, sizeof(*runtime));
-    if (runtime == NULL) {
-        ERROR("Rp1RuntimeStart: runtime allocation failed for bus %p", bus);
-        return OS_EOOM;
-    }
-    bus->Runtime = runtime;
-    bus->State = Rp1BusStarting;
-    runtime->Bus = bus;
     request.ControllerID = PciHostGetInterruptControllerId(bus->Parent->Host);
     
     // Point unused MSI-X entries at one disabled message. Each child driver
     // sets up its own interrupt group and kernel handler.
     status = Syscall_InterruptAllocate(&request, &result);
     if (status != OS_EOK) {
-        ERROR("Rp1RuntimeStart: Syscall_InterruptAllocate controller %u failed: %u",
+        ERROR("__Rp1StartMessages: Syscall_InterruptAllocate controller %u failed: %u",
               request.ControllerID, status);
-        goto error;
+        return status;
     }
     
     runtime->Pci.Allocation = result.Handle;
     
     status = Rp1PciMessagesStart(runtime);
     if (status != OS_EOK) {
-        ERROR("Rp1RuntimeStart: Rp1PciMessagesStart allocation %u failed: %u",
+        ERROR("__Rp1StartMessages: Rp1PciMessagesStart allocation %u failed: %u",
               runtime->Pci.Allocation, status);
-        goto error;
+        return status;
     }
 
     parent = (struct Rp1InterruptParent){
@@ -287,9 +280,24 @@ Rp1RuntimeStart(
         &parent
     );
     if (status != OS_EOK) {
-        ERROR("Rp1RuntimeStart: Rp1InterruptInitialize bus %p failed: %u", bus, status);
-        goto error;
+        ERROR("__Rp1StartMessages: Rp1InterruptInitialize bus %p failed: %u", bus, status);
+        return status;
     }
+    return OS_EOK;
+}
+
+// Configures the trigger type of every child interrupt and starts completion
+// handling for level-triggered ones. On failure the sources done so far stay
+// configured for Rp1RuntimeStop to undo.
+static oserr_t
+__Rp1ConfigureChildren(
+    _InOut_ struct Rp1Bus*     bus,
+    _InOut_ struct Rp1Runtime* runtime)
+{
+    const struct FdtRp1Interrupt* interrupt;
+    struct Rp1Child*              child;
+    unsigned int                  i;
+    oserr_t                       status;
 
     for (child = bus->Children; child != NULL; child = child->Next) {
         for (i = 0; i < child->Firmware.InterruptCount; i++) {
@@ -303,9 +311,9 @@ Rp1RuntimeStart(
                 interrupt->Type
             );
             if (status != OS_EOK) {
-                ERROR("Rp1RuntimeStart: Rp1InterruptConfigure node %u, source %u, type %u failed: %u",
+                ERROR("__Rp1ConfigureChildren: Rp1InterruptConfigure node %u, source %u, type %u failed: %u",
                       child->Firmware.NodeOffset, interrupt->Number, interrupt->Type, status);
-                goto error;
+                return status;
             }
             
             if (interrupt->Type == RP1_TRIGGER_LEVEL_HIGH) {
@@ -313,12 +321,64 @@ Rp1RuntimeStart(
                 // interrupts before a driver can request one.
                 status = Rp1CompletionStart(runtime, interrupt->Number);
                 if (status != OS_EOK) {
-                    ERROR("Rp1RuntimeStart: Rp1CompletionStart node %u, source %u failed: %u",
+                    ERROR("__Rp1ConfigureChildren: Rp1CompletionStart node %u, source %u failed: %u",
                           child->Firmware.NodeOffset, interrupt->Number, status);
-                    goto error;
+                    return status;
                 }
             }
         }
+    }
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Reuse a running runtime, or finish shutdown and check the bus
+//    (__Rp1CheckStart).
+// 2. Allocate the runtime and mark the bus as starting.
+// 3. Start message delivery and interrupt routing (__Rp1StartMessages).
+// 4. Configure every child interrupt (__Rp1ConfigureChildren).
+// 5. Mark the bus as running.
+// Drivers can use the runtime only after step 5, when every interrupt is
+// configured. A failure after step 2 stops the runtime again.
+oserr_t
+Rp1RuntimeStart(
+    _InOut_ struct Rp1Bus* bus)
+{
+    struct Rp1Runtime* runtime;
+    oserr_t            status;
+    oserr_t            cleanup;
+    
+    TRACE("Rp1RuntimeStart(bus=%p, state=%u)", bus, bus->State);
+    // A ready runtime can be reused while it accepts requests. If shutdown has
+    // started, finish it before allocating resources or registering callbacks.
+    if (Rp1BusAcceptsRequests(bus)) {
+        return OS_EOK;
+    }
+    
+    status = __Rp1CheckStart(bus);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Firmware and DMA settings must be valid before PCI bus mastering allows
+    // devices to access memory.
+    runtime = calloc(1, sizeof(*runtime));
+    if (runtime == NULL) {
+        ERROR("Rp1RuntimeStart: runtime allocation failed for bus %p", bus);
+        return OS_EOOM;
+    }
+    bus->Runtime = runtime;
+    bus->State = Rp1BusStarting;
+    runtime->Bus = bus;
+
+    status = __Rp1StartMessages(bus, runtime);
+    if (status != OS_EOK) {
+        goto error;
+    }
+
+    status = __Rp1ConfigureChildren(bus, runtime);
+    if (status != OS_EOK) {
+        goto error;
     }
 
     bus->State = Rp1BusRunning;

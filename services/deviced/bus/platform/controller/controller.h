@@ -25,7 +25,6 @@
 
 /**
  * @brief Handle OSIOCTLREQUEST_CONTROLLER_ENABLE and OSIOCTLREQUEST_CONTROLLER_DISABLE.
- * The caller must hold Bus->Lock.
  *
  * @param entry Controller's device.
  * @param principal Verified process identity, already checked as the device's driver.
@@ -45,22 +44,21 @@ PlatformControllerControl(
 /**
  * @brief End a device's controller because the device is going away.
  * Later requests fail with OS_ENOTCONNECTED. The record is freed once no other
- * device uses it. The caller must hold Bus->Lock.
+ * device uses it.
  *
  * @param entry Device whose controller ends. Nothing happens without one.
  */
 __EXTERN void
-PlatformControllerEndLocked(
+PlatformControllerEnd(
     _InOut_ struct PlatformEntry* entry);
 
 /**
  * @brief Free ended controller records that no other device uses any more.
- * The caller must hold Bus->Lock.
  *
  * @param bus Bus whose entries are checked.
  */
 __EXTERN void
-PlatformControllerCollectLocked(
+PlatformControllerCollect(
     _In_ struct PlatformBus* bus);
 
 #endif //!__DEVICED_PLATFORM_CONTROLLER_CONTROLLER_H__

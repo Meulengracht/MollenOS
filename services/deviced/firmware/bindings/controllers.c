@@ -352,6 +352,103 @@ __CheckRules(
     return OS_EOK;
 }
 
+// Finds the GPIO controller node of a device: the device itself when it is
+// a GPIO controller, otherwise a child of one of its client nodes. The node
+// must be usable as a GPIO controller. result->GpioNode may be set on failure.
+static oserr_t
+__FindGpioNode(
+    _In_     const struct FdtTree*             tree,
+    _In_     uint32_t                          node,
+    _In_     const struct FdtResources*        device,
+    _In_     const struct __ControllerClients* clients,
+    _In_Opt_ const struct FdtControllerRules*  rules,
+    _InOut_  struct FdtControllerNodes*        result)
+{
+    uint32_t length;
+    uint32_t cells;
+    oserr_t  status;
+
+    // A device that is its own GPIO controller controls its own lines. A
+    // child of a client node is used only for a device without that property.
+    if (FdtProperty(&device->View, "gpio-controller", &length) != NULL) {
+        result->GpioNode = node;
+    } else {
+        status = __FindClientChild(tree, clients, rules, "gpio-controller", &result->GpioNode);
+        if (status != OS_EOK) {
+            ERROR("__FindGpioNode: node %u GPIO controller lookup failed (%u)", node, status);
+            return status;
+        }
+    }
+
+    if (result->GpioNode == FDT_CONTROLLER_NONE) {
+        WARNING("__FindGpioNode: node %u has no GPIO controller behind it", node);
+        return OS_ENOENT;
+    }
+
+    status = FdtGpioControllerCheck(FdtTreeNode(tree, result->GpioNode), &cells);
+    if (status != OS_EOK) {
+        ERROR("__FindGpioNode: node %u GPIO controller %u is unusable (%u)",
+              node, result->GpioNode, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Finds the clock controller node of a device by the same rule as for GPIO,
+// and resolves the clock routes of the driver manifest. A device needs a
+// clock node or a route. result may be partly filled on failure.
+static oserr_t
+__FindClockNodes(
+    _In_     const struct FdtTree*             tree,
+    _In_     uint32_t                          node,
+    _In_     const struct FdtResources*        device,
+    _In_     const struct __ControllerClients* clients,
+    _In_Opt_ const struct FdtControllerRules*  rules,
+    _InOut_  struct FdtControllerNodes*        result)
+{
+    uint32_t length;
+    oserr_t  status;
+
+    // The same rule as for GPIO: the device's own node first, then a
+    // child of a client node.
+    if (FdtProperty(&device->View, "#clock-cells", &length) != NULL) {
+        result->ClockNode = node;
+    } else {
+        status = __FindClientChild(tree, clients, rules, "#clock-cells", &result->ClockNode);
+        if (status != OS_EOK) {
+            ERROR("__FindClockNodes: node %u clock controller lookup failed (%u)", node, status);
+            return status;
+        }
+    }
+
+    if (result->ClockNode != FDT_CONTROLLER_NONE) {
+        status = __ControllerClockNode(FdtTreeNode(tree, result->ClockNode));
+        if (status != OS_EOK) {
+            ERROR("__FindClockNodes: node %u clock controller %u is unusable (%u)",
+                  node, result->ClockNode, status);
+            return status;
+        }
+    }
+
+    status = __ResolveRoutes(
+        tree,
+        node,
+        rules != NULL ? rules->Routes : NULL,
+        rules != NULL ? rules->RouteCount : 0,
+        result
+    );
+    if (status != OS_EOK) {
+        ERROR("__FindClockNodes: node %u clock routes failed (%u)", node, status);
+        return status;
+    }
+
+    if (result->ClockNode == FDT_CONTROLLER_NONE && result->RouteCount == 0) {
+        WARNING("__FindClockNodes: node %u has no clock controller behind it", node);
+        return OS_ENOENT;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 FdtFindControllerNodes(
     _In_     const struct FdtTree*            tree,
@@ -370,8 +467,6 @@ FdtFindControllerNodes(
         .Device = node,
         .Status = OS_EOK
     };
-    uint32_t                   length;
-    uint32_t                   cells;
     oserr_t                    status;
 
     if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)) != 0) {
@@ -408,69 +503,18 @@ FdtFindControllerNodes(
         return clients.Status;
     }
 
+    // The GPIO controller first, then the clock controller and its routes.
     if (kinds & DEVICE_CONTROLLER_GPIO) {
-        // A device that is its own GPIO controller controls its own lines. A
-        // child of a client node is used only for a device without that property.
-        if (FdtProperty(&device->View, "gpio-controller", &length) != NULL) {
-            result.GpioNode = node;
-        } else {
-            status = __FindClientChild(tree, &clients, rules, "gpio-controller", &result.GpioNode);
-            if (status != OS_EOK) {
-                ERROR("FdtFindControllerNodes: node %u GPIO controller lookup failed (%u)", node, status);
-                return status;
-            }
-        }
-
-        if (result.GpioNode == FDT_CONTROLLER_NONE) {
-            WARNING("FdtFindControllerNodes: node %u has no GPIO controller behind it", node);
-            return OS_ENOENT;
-        }
-
-        status = FdtGpioControllerCheck(FdtTreeNode(tree, result.GpioNode), &cells);
+        status = __FindGpioNode(tree, node, device, &clients, rules, &result);
         if (status != OS_EOK) {
-            ERROR("FdtFindControllerNodes: node %u GPIO controller %u is unusable (%u)",
-                  node, result.GpioNode, status);
             return status;
         }
     }
 
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
-        // The same rule as for GPIO: the device's own node first, then a
-        // child of a client node.
-        if (FdtProperty(&device->View, "#clock-cells", &length) != NULL) {
-            result.ClockNode = node;
-        } else {
-            status = __FindClientChild(tree, &clients, rules, "#clock-cells", &result.ClockNode);
-            if (status != OS_EOK) {
-                ERROR("FdtFindControllerNodes: node %u clock controller lookup failed (%u)", node, status);
-                return status;
-            }
-        }
-
-        if (result.ClockNode != FDT_CONTROLLER_NONE) {
-            status = __ControllerClockNode(FdtTreeNode(tree, result.ClockNode));
-            if (status != OS_EOK) {
-                ERROR("FdtFindControllerNodes: node %u clock controller %u is unusable (%u)",
-                      node, result.ClockNode, status);
-                return status;
-            }
-        }
-
-        status = __ResolveRoutes(
-            tree,
-            node,
-            rules != NULL ? rules->Routes : NULL,
-            rules != NULL ? rules->RouteCount : 0,
-            &result
-        );
+        status = __FindClockNodes(tree, node, device, &clients, rules, &result);
         if (status != OS_EOK) {
-            ERROR("FdtFindControllerNodes: node %u clock routes failed (%u)", node, status);
             return status;
-        }
-
-        if (result.ClockNode == FDT_CONTROLLER_NONE && result.RouteCount == 0) {
-            WARNING("FdtFindControllerNodes: node %u has no clock controller behind it", node);
-            return OS_ENOENT;
         }
     }
 

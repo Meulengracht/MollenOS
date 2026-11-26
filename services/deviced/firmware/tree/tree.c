@@ -514,6 +514,15 @@ FdtTreeConsole(
 }
 
 const struct FdtResources*
+FdtTreeFindPath(
+    _In_ const struct FdtTree* tree,
+    _In_ const char*           path,
+    _In_ size_t                length)
+{
+    return __FindPath(tree, path, length);
+}
+
+const struct FdtResources*
 FdtTreeParent(
     _In_ const struct FdtTree* tree,
     _In_ uint32_t             offset)

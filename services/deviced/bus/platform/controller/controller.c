@@ -27,7 +27,7 @@
  *   the GPIO controller contract (gpio.h and gpio.c),
  * - hands devices that waited for these owners to their drivers.
  *
- * Everything here runs with the platform bus lock held. Requests to the driver
+ * Requests to the driver
  * wait for the answer with that lock held, see calls.c.
  */
 
@@ -65,7 +65,7 @@ __ControllerEnd(
 }
 
 oserr_t
-PlatformControllerCheckResult(
+PlatformControllerEndIfDriverLost(
     _In_ struct PlatformController* controller,
     _In_ oserr_t                    status)
 {
@@ -93,7 +93,7 @@ __ControllerUsers(
 // Frees a controller record once none of its clock nodes is registered.
 // A registration points into the record. When one stays registered, the
 // record is kept on its entry as an ended controller. No request is sent
-// for an ended controller, and PlatformControllerCollectLocked frees it
+// for an ended controller, and PlatformControllerCollect frees it
 // once its last user has left.
 static oserr_t
 __ControllerFree(
@@ -168,69 +168,70 @@ __ControllerManifest(
     return OS_EOK;
 }
 
+// Frees an ended controller record when nothing uses it, and refuses kinds
+// that are enabled already. Stores NULL in controller when the ended record
+// was freed.
 static oserr_t
-__ControllerEnable(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    uint32_t              kinds)
+__ControllerCheckExisting(
+    _In_    struct PlatformEntry*       entry,
+    _InOut_ struct PlatformController** controller,
+    _In_    uint32_t                    kinds)
 {
-    struct PlatformController*  controller = entry->Controller;
-    struct FdtControllerNodes   nodes;
-    struct __ControllerManifest manifest;
-    uuid_t                      driverHandle;
-    int                         created = 0;
-    oserr_t                     status;
-    oserr_t                     freeStatus;
-
-    // The controller's device must stay prepared while other devices use it.
-    // Preparation also proves the caller is the process that drives it.
-    if (!PlatformIsPrepared(entry)) {
-        WARNING("__ControllerEnable: node %u is not prepared (%u)", entry->Firmware.FirmwareNode, OS_EBUSY);
-        return OS_EBUSY;
-    }
-
-    if (!PlatformIsPreparedBy(entry, principal)) {
-        ERROR("__ControllerEnable: node %u was prepared by a different principal (%u)",
-              entry->Firmware.FirmwareNode, OS_EPERMISSIONS);
-        return OS_EPERMISSIONS;
-    }
+    oserr_t status;
 
     // An ended record is replaced, but only once nothing uses it.
-    if (controller != NULL && controller->State == PlatformControllerEnded) {
-        if (__ControllerUsers(controller) != 0) {
-            WARNING("__ControllerEnable: node %u still has users of its ended controller (%u)",
+    if (*controller != NULL && (*controller)->State == PlatformControllerEnded) {
+        if (__ControllerUsers(*controller) != 0) {
+            WARNING("__ControllerCheckExisting: node %u still has users of its ended controller (%u)",
                     entry->Firmware.FirmwareNode, OS_EBUSY);
             return OS_EBUSY;
         }
 
-        status = __ControllerFree(controller);
+        status = __ControllerFree(*controller);
         if (status != OS_EOK) {
             return status;
         }
-        controller = NULL;
+        *controller = NULL;
     }
 
-    if (controller != NULL && (controller->Kinds & kinds) != 0) {
-        WARNING("__ControllerEnable: node %u already has kinds 0x%x enabled (%u)",
-                entry->Firmware.FirmwareNode, controller->Kinds & kinds, OS_EEXISTS);
+    if (*controller != NULL && ((*controller)->Kinds & kinds) != 0) {
+        WARNING("__ControllerCheckExisting: node %u already has kinds 0x%x enabled (%u)",
+                entry->Firmware.FirmwareNode, (*controller)->Kinds & kinds, OS_EEXISTS);
         return OS_EEXISTS;
     }
+    return OS_EOK;
+}
+
+// Finds the driver endpoint, reads the controller rules from its manifest
+// and finds the controller nodes for kinds. Refuses a GPIO node that
+// another device enables already. Changes nothing.
+static oserr_t
+__ControllerFindNodes(
+    _In_  struct PlatformEntry*            entry,
+    _In_  uuid_t                           principal,
+    _In_  const struct PlatformController* controller,
+    _In_  uint32_t                         kinds,
+    _Out_ uuid_t*                          driverHandle,
+    _Out_ struct FdtControllerNodes*       nodes)
+{
+    struct __ControllerManifest manifest;
+    oserr_t                     status;
 
     // The driver endpoint names the driver whose manifest supplies the
     // controller rules. A record that exists already keeps the endpoint it
     // was made with.
     if (controller != NULL) {
-        driverHandle = controller->Target.DriverHandle;
+        *driverHandle = controller->Target.DriverHandle;
     } else {
-        status = DmDeviceGetDriver(entry->DeviceId, principal, &driverHandle);
+        status = DmDeviceGetDriver(entry->DeviceId, principal, driverHandle);
         if (status != OS_EOK) {
-            ERROR("__ControllerEnable: node %u driver endpoint lookup failed (%u)",
+            ERROR("__ControllerFindNodes: node %u driver endpoint lookup failed (%u)",
                   entry->Firmware.FirmwareNode, status);
             return status;
         }
     }
 
-    status = __ControllerManifest(entry, driverHandle, &manifest);
+    status = __ControllerManifest(entry, *driverHandle, &manifest);
     if (status != OS_EOK) {
         return status;
     }
@@ -240,33 +241,91 @@ __ControllerEnable(
         entry->Firmware.FirmwareNode,
         kinds,
         &manifest.Rules,
-        &nodes
+        nodes
     );
     if (status != OS_EOK) {
-        ERROR("__ControllerEnable: node %u has no usable controller nodes for kinds 0x%x (%u)",
+        ERROR("__ControllerFindNodes: node %u has no usable controller nodes for kinds 0x%x (%u)",
               entry->Firmware.FirmwareNode, kinds, status);
         return status;
     }
 
-    if ((kinds & DEVICE_CONTROLLER_GPIO) && PlatformGpioFindController(entry->Bus, nodes.GpioNode) != NULL) {
-        ERROR("__ControllerEnable: GPIO controller node %u is already enabled by another device (%u)",
-              nodes.GpioNode, OS_EEXISTS);
+    if ((kinds & DEVICE_CONTROLLER_GPIO) && PlatformGpioFindController(entry->Bus, nodes->GpioNode) != NULL) {
+        ERROR("__ControllerFindNodes: GPIO controller node %u is already enabled by another device (%u)",
+              nodes->GpioNode, OS_EEXISTS);
         return OS_EEXISTS;
+    }
+    return OS_EOK;
+}
+
+// Allocates a controller record for entry with no kinds enabled. Returns
+// NULL when out of memory.
+static struct PlatformController*
+__ControllerCreate(
+    _In_ struct PlatformEntry* entry,
+    _In_ uuid_t                principal,
+    _In_ uuid_t                driverHandle)
+{
+    struct PlatformController* controller;
+
+    controller = calloc(1, sizeof(struct PlatformController));
+    if (controller == NULL) {
+        ERROR("__ControllerCreate: node %u could not allocate its controller (%u)",
+              entry->Firmware.FirmwareNode, OS_EOOM);
+        return NULL;
+    }
+
+    controller->Entry = entry;
+    controller->Target.DriverHandle = driverHandle;
+    controller->Target.DeviceId = entry->DeviceId;
+    controller->Principal = principal;
+    controller->GpioNode = FDT_CONTROLLER_NONE;
+    return controller;
+}
+
+// Steps:
+// 1. Check that the caller prepared the device.
+// 2. Free an ended record and refuse enabled kinds (__ControllerCheckExisting).
+// 3. Find the controller nodes (__ControllerFindNodes).
+// 4. Create a record when there is none (__ControllerCreate).
+// 5. Register clock nodes, record the GPIO node and the kinds.
+// 6. Release devices that waited for these controllers.
+// Every check runs before a record is created, and devices are released
+// only after the controller is fully recorded.
+static oserr_t
+__ControllerEnable(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    uint32_t              kinds)
+{
+    struct PlatformController* controller = entry->Controller;
+    struct FdtControllerNodes  nodes;
+    uuid_t                     driverHandle;
+    int                        created = 0;
+    oserr_t                    status;
+    oserr_t                    freeStatus;
+
+    // The controller's device must stay prepared while other devices use it.
+    // Preparation also proves the caller is the process that drives it.
+    status = PlatformRequirePreparedBy(entry, principal, "controller enable");
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __ControllerCheckExisting(entry, &controller, kinds);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __ControllerFindNodes(entry, principal, controller, kinds, &driverHandle, &nodes);
+    if (status != OS_EOK) {
+        return status;
     }
 
     if (controller == NULL) {
-        controller = calloc(1, sizeof(struct PlatformController));
+        controller = __ControllerCreate(entry, principal, driverHandle);
         if (controller == NULL) {
-            ERROR("__ControllerEnable: node %u could not allocate its controller (%u)",
-                  entry->Firmware.FirmwareNode, OS_EOOM);
             return OS_EOOM;
         }
-
-        controller->Entry = entry;
-        controller->Target.DriverHandle = driverHandle;
-        controller->Target.DeviceId = entry->DeviceId;
-        controller->Principal = principal;
-        controller->GpioNode = FDT_CONTROLLER_NONE;
         created = 1;
     }
 
@@ -298,7 +357,7 @@ __ControllerEnable(
            controller->GpioNode, controller->ClockNodeCount);
 
     // Devices that only waited for these owners can now go to their drivers.
-    PlatformWaitingReleaseLocked(entry->Bus);
+    PlatformWaitingRelease(entry->Bus);
     return OS_EOK;
 }
 
@@ -385,12 +444,12 @@ PlatformControllerControl(
     }
 
     // Requests may have found a driver gone. Free what nobody uses any more.
-    PlatformControllerCollectLocked(entry->Bus);
+    PlatformControllerCollect(entry->Bus);
     return status;
 }
 
 void
-PlatformControllerEndLocked(
+PlatformControllerEnd(
     _InOut_ struct PlatformEntry* entry)
 {
     if (entry->Controller == NULL) {
@@ -398,11 +457,11 @@ PlatformControllerEndLocked(
     }
 
     __ControllerEnd(entry->Controller, "its device is removed");
-    PlatformControllerCollectLocked(entry->Bus);
+    PlatformControllerCollect(entry->Bus);
 }
 
 void
-PlatformControllerCollectLocked(
+PlatformControllerCollect(
     _In_ struct PlatformBus* bus)
 {
     struct PlatformEntry* entry;
@@ -418,7 +477,7 @@ PlatformControllerCollectLocked(
         // the next call tries again.
         status = __ControllerFree(entry->Controller);
         if (status != OS_EOK) {
-            WARNING("PlatformControllerCollectLocked: node %u ended controller could not be freed yet (%u)",
+            WARNING("PlatformControllerCollect: node %u ended controller could not be freed yet (%u)",
                     entry->Firmware.FirmwareNode, status);
         }
     }

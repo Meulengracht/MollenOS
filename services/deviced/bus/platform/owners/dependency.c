@@ -36,7 +36,7 @@ __FindNodeOwner(
 {
     struct PlatformDependencyOwner* owner;
 
-    // The caller must hold Bus->Lock. Each controller has one entry, so the
+    // Each controller has one entry, so the
     // list is short enough to search by firmware node.
     for (owner = bus->Owners; owner != NULL; owner = owner->Next) {
         if (owner->Node == node) {
@@ -181,7 +181,7 @@ PlatformDependencyRegister(
     status = PlatformDependencyRegisterLocked(bus, hostNode, operations, context);
     if (status == OS_EOK) {
         // Devices that waited only for this node can now go to their drivers.
-        PlatformWaitingReleaseLocked(bus);
+        PlatformWaitingRelease(bus);
     }
     usched_mtx_unlock(&bus->Lock);
     return status;

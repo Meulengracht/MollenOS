@@ -30,47 +30,49 @@
 #include <yaml/yaml.h>
 
 /**
- * Driver configuration format. Each type entry contains one class or subclass
- * field. Vendor keys and product IDs are integers. Resource types are numeric.
+ * Driver configuration format, as the parser below accepts it. The file has
+ * one top-level key, "driver", and every other key sits directly under it.
+ * Each key may appear in any order. Numbers are read with strtol, so 0x
+ * prefixes work. A class, subclass, vendor, product or resource number that
+ * does not parse in full is kept as converted, with a warning.
  *
  * driver:
- *   capabilities:
- *   - deviceio-access
- *   - interrupt-control
+ *   capabilities:            # names known to CapabilityParse
+ *     - deviceio-access
+ *     - interrupt-control
  *
- *   compatibles:
- *   - brcm,bcm2711-genet-v5
- *   - brcm,genet-v5
- * 
- *   pci:
- *     class: 0
- *     subclass: 0
- *     vendors:
+ *   compatibles:             # device tree compatible strings, at least one
+ *     - brcm,bcm2711-genet-v5
+ *
+ *   type:                    # one mapping per field
+ *     - class: 0
+ *     - subclass: 0
+ *
+ *   vendors:                 # vendor ID, then its product IDs
  *     - 0x8086:
- *        - productid0
- *        - productid1
+ *       - 0x1234
+ *       - 0x5678
  *
- *   resources:
- *   - type: io
- *     base: 0x70
- *     length: 0x71
- *   - type: mmio
- *     base: 0xE0000000
- *     length: 0x1000
+ *   resources:               # parsed and kept, nothing reads them yet
+ *     - type: 1
+ *       base: 0x70
+ *       length: 2
  *
  *   controller-compatibles:
- *   - raspberrypi,firmware-gpio
- *   - raspberrypi,firmware-clocks
+ *     - raspberrypi,firmware-gpio
+ *     - raspberrypi,firmware-clocks
  *
  *   clock-routes:
- *   - compatible: brcm,bcm2711-cprman
- *     clock: 51
- *     controller-clock: 12
+ *     - compatible: brcm,bcm2711-cprman
+ *       clock: 51
+ *       controller-clock: 12
  *
- * The two controller keys are used only when the driver enables its device as
- * a GPIO or clock controller. A clock route needs all three keys exactly once.
- * Its numbers must parse in full. At most DRIVER_MAX_CONTROLLER_COMPATIBLES
- * controller compatibles and DRIVER_MAX_CLOCK_ROUTES routes are accepted.
+ * "compatibles", "controller-compatibles" and "clock-routes" may each appear
+ * once, and the two compatible lists must not be empty. The two controller
+ * keys are used only when the driver enables its device as a GPIO or clock
+ * controller. A clock route needs all three keys exactly once, and its numbers
+ * must parse in full. At most DRIVER_MAX_CONTROLLER_COMPATIBLES controller
+ * compatibles and DRIVER_MAX_CLOCK_ROUTES routes are accepted.
  */
 enum state {
     STATE_START,    // Before the stream starts.
@@ -262,57 +264,57 @@ __CopyControllerCompatible(
     return 0;
 }
 
+// Logs an event that the current parser state does not accept. Every
+// handler below ends with this for events it does not know.
 static int
-__ConsumeEvent(
-    _InOut_ struct __ParserState* s,
-    _In_    yaml_event_t*         event)
+__UnexpectedEvent(
+    _In_ const struct __ParserState* s,
+    _In_ const yaml_event_t*         event)
 {
-    char*          value;
-    char*          end;
-    Capabilities_t capability;
-    uint32_t       productId;
-    oserr_t        osStatus;
-    int            status;
+    ERROR("__UnexpectedEvent: unexpected event %d in state %d.", event->type, s->State);
+    return -1;
+}
+
+// The stream and document framing around the top-level mapping, and its one
+// "driver" key.
+static int
+__ConsumeFraming(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    char* value;
 
     switch (s->State) {
         case STATE_START:
-            switch (event->type) {
-                case YAML_STREAM_START_EVENT:
-                    s->State = STATE_STREAM;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+            if (event->type != YAML_STREAM_START_EVENT) {
+                return __UnexpectedEvent(s, event);
             }
-            break;
+            s->State = STATE_STREAM;
+            return 0;
 
         case STATE_STREAM:
             switch (event->type) {
                 case YAML_DOCUMENT_START_EVENT:
                     s->State = STATE_DOCUMENT;
-                    break;
+                    return 0;
                 case YAML_STREAM_END_EVENT:
                     s->State = STATE_STOP;
-                    break;
+                    return 0;
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
         case STATE_DOCUMENT:
             switch (event->type) {
                 case YAML_MAPPING_START_EVENT:
                     s->State = STATE_SECTION;
-                    break;
+                    return 0;
                 case YAML_DOCUMENT_END_EVENT:
                     s->State = STATE_STREAM;
-                    break;
+                    return 0;
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
         case STATE_SECTION:
             switch (event->type) {
@@ -321,163 +323,176 @@ __ConsumeEvent(
                     if (strcmp(value, "driver") == 0) {
                         s->State = STATE_DRIVER;
                     } else {
-                        ERROR("__ConsumeEvent: unexpected scalar: %s, expected 'driver'", value);
+                        ERROR("__ConsumeFraming: unexpected scalar: %s, expected 'driver'", value);
                         return -1;
                     }
-                    break;
+                    return 0;
                 case YAML_DOCUMENT_END_EVENT:
                     s->State = STATE_STREAM;
-                    break;
+                    return 0;
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
-        case STATE_DRIVER:
+        default:
+            // STATE_DRIVER: the driver mapping itself.
             switch (event->type) {
                 case YAML_MAPPING_START_EVENT:
                     s->State = STATE_DRIVERKEY;
-                    break;
+                    return 0;
                 case YAML_MAPPING_END_EVENT:
                     s->State = STATE_SECTION;
-                    break;
+                    return 0;
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
+    }
+}
 
-        case STATE_DRIVERKEY:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    if (strcmp(value, "capabilities") == 0) {
-                        s->State = STATE_CAPABILITIES_LIST;
-                    } else if (strcmp(value, "compatibles") == 0) {
-                        if (s->Driver.Compatibles.count != 0) {
-                            ERROR("__ConsumeEvent: duplicate compatibles list");
-                            return -1;
-                        }
-                        s->State = STATE_COMPATIBLES_LIST;
-                    } else if (strcmp(value, "type") == 0) {
-                        s->State = STATE_DRIVERTYPE;
-                    } else if (strcmp(value, "vendors") == 0) {
-                        s->State = STATE_DRIVERVENDORS;
-                    } else if (strcmp(value, "resources") == 0) {
-                        s->State = STATE_DRIVERRESOURCES;
-                    } else if (strcmp(value, "controller-compatibles") == 0) {
-                        if (s->ControllerKeys & __CONTROLLER_KEY_COMPATIBLES) {
-                            ERROR("__ConsumeEvent: duplicate controller-compatibles list");
-                            return -1;
-                        }
-                        s->ControllerKeys |= __CONTROLLER_KEY_COMPATIBLES;
-                        s->State = STATE_CONTROLLERCOMPATIBLES_LIST;
-                    } else if (strcmp(value, "clock-routes") == 0) {
-                        if (s->ControllerKeys & __CONTROLLER_KEY_CLOCK_ROUTES) {
-                            ERROR("__ConsumeEvent: duplicate clock-routes list");
-                            return -1;
-                        }
-                        s->ControllerKeys |= __CONTROLLER_KEY_CLOCK_ROUTES;
-                        s->State = STATE_CLOCKROUTES;
-                    } else {
-                        ERROR("__ConsumeEvent: unexpected key: %s", value);
-                        return -1;
-                    }
-                    break;
-                case YAML_MAPPING_END_EVENT:
-                    s->State = STATE_DRIVER;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
+// A key of the driver mapping selects the state of its value. A list that
+// may appear once is refused the second time.
+static int
+__ConsumeDriverKey(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    char* value;
+
+    switch (event->type) {
+        case YAML_SCALAR_EVENT:
+            value = (char*)event->data.scalar.value;
+            if (strcmp(value, "capabilities") == 0) {
+                s->State = STATE_CAPABILITIES_LIST;
+            } else if (strcmp(value, "compatibles") == 0) {
+                if (s->Driver.Compatibles.count != 0) {
+                    ERROR("__ConsumeDriverKey: duplicate compatibles list");
                     return -1;
-            }
-            break;
-
-        case STATE_DRIVERTYPE:
-            switch (event->type) {
-                case YAML_SEQUENCE_START_EVENT:
-                case YAML_MAPPING_START_EVENT:
-                    // Each class or subclass field has its own mapping in the sequence.
-                    break;
-
-                case YAML_SEQUENCE_END_EVENT:
-                    s->State = STATE_DRIVERKEY;
-                    break;
-
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    if (strcmp(value, "class") == 0) {
-                        s->State = STATE_TYPECLASS;
-                    } else if (strcmp(value, "subclass") == 0) {
-                        s->State = STATE_TYPESUBCLASS;
-                    } else {
-                        ERROR("__ConsumeEvent: unexpected key: %s", value);
-                        return -1;
-                    }
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
+                }
+                s->State = STATE_COMPATIBLES_LIST;
+            } else if (strcmp(value, "type") == 0) {
+                s->State = STATE_DRIVERTYPE;
+            } else if (strcmp(value, "vendors") == 0) {
+                s->State = STATE_DRIVERVENDORS;
+            } else if (strcmp(value, "resources") == 0) {
+                s->State = STATE_DRIVERRESOURCES;
+            } else if (strcmp(value, "controller-compatibles") == 0) {
+                if (s->ControllerKeys & __CONTROLLER_KEY_COMPATIBLES) {
+                    ERROR("__ConsumeDriverKey: duplicate controller-compatibles list");
                     return -1;
-            }
-            break;
-
-        case STATE_TYPECLASS:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    s->Driver.Class = (uint32_t)strtol(value, &end, 0);
-                    if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid class value %s; keeping conversion result", value);
-                    }
-                    break;
-
-                case YAML_MAPPING_END_EVENT:
-                    s->State = STATE_DRIVERTYPE;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
+                }
+                s->ControllerKeys |= __CONTROLLER_KEY_COMPATIBLES;
+                s->State = STATE_CONTROLLERCOMPATIBLES_LIST;
+            } else if (strcmp(value, "clock-routes") == 0) {
+                if (s->ControllerKeys & __CONTROLLER_KEY_CLOCK_ROUTES) {
+                    ERROR("__ConsumeDriverKey: duplicate clock-routes list");
                     return -1;
+                }
+                s->ControllerKeys |= __CONTROLLER_KEY_CLOCK_ROUTES;
+                s->State = STATE_CLOCKROUTES;
+            } else {
+                ERROR("__ConsumeDriverKey: unexpected key: %s", value);
+                return -1;
             }
-            break;
+            return 0;
+        case YAML_MAPPING_END_EVENT:
+            s->State = STATE_DRIVER;
+            return 0;
+        default:
+            return __UnexpectedEvent(s, event);
+    }
+}
 
-        case STATE_TYPESUBCLASS:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    s->Driver.Subclass = (uint32_t)strtol(value, &end, 0);
-                    if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid subclass value %s; keeping conversion result", value);
-                    }
-                    break;
+// The "type" list: one mapping per class or subclass field. A value that does
+// not parse in full is kept as converted, with a warning.
+static int
+__ConsumeType(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    char* value;
+    char* end;
 
-                case YAML_MAPPING_END_EVENT:
-                    s->State = STATE_DRIVERTYPE;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
+    if (s->State == STATE_DRIVERTYPE) {
+        switch (event->type) {
+            case YAML_SEQUENCE_START_EVENT:
+            case YAML_MAPPING_START_EVENT:
+                // Each class or subclass field has its own mapping in the sequence.
+                return 0;
+
+            case YAML_SEQUENCE_END_EVENT:
+                s->State = STATE_DRIVERKEY;
+                return 0;
+
+            case YAML_SCALAR_EVENT:
+                value = (char*)event->data.scalar.value;
+                if (strcmp(value, "class") == 0) {
+                    s->State = STATE_TYPECLASS;
+                } else if (strcmp(value, "subclass") == 0) {
+                    s->State = STATE_TYPESUBCLASS;
+                } else {
+                    ERROR("__ConsumeType: unexpected key: %s", value);
                     return -1;
-            }
-            break;
+                }
+                return 0;
+            default:
+                return __UnexpectedEvent(s, event);
+        }
+    }
 
+    // STATE_TYPECLASS or STATE_TYPESUBCLASS: the value and the end of its mapping.
+    switch (event->type) {
+        case YAML_SCALAR_EVENT:
+            value = (char*)event->data.scalar.value;
+            if (s->State == STATE_TYPECLASS) {
+                s->Driver.Class = (uint32_t)strtol(value, &end, 0);
+                if (end == value || *end != '\0') {
+                    WARNING("__ConsumeType: invalid class value %s; keeping conversion result", value);
+                }
+            } else {
+                s->Driver.Subclass = (uint32_t)strtol(value, &end, 0);
+                if (end == value || *end != '\0') {
+                    WARNING("__ConsumeType: invalid subclass value %s; keeping conversion result", value);
+                }
+            }
+            return 0;
+
+        case YAML_MAPPING_END_EVENT:
+            s->State = STATE_DRIVERTYPE;
+            return 0;
+        default:
+            return __UnexpectedEvent(s, event);
+    }
+}
+
+// The "vendors" list: one mapping per vendor ID, each with a sequence of
+// product IDs. A vendor joins the configuration when its mapping ends.
+static int
+__ConsumeVendors(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    char*    value;
+    char*    end;
+    uint32_t productId;
+    oserr_t  osStatus;
+
+    switch (s->State) {
         case STATE_DRIVERVENDORS:
             switch (event->type) {
                 case YAML_SEQUENCE_START_EVENT:
-                    break;
+                    return 0;
 
                 case YAML_SEQUENCE_END_EVENT:
                     s->State = STATE_DRIVERKEY;
-                    break;
+                    return 0;
 
                 case YAML_MAPPING_START_EVENT:
                     s->State = STATE_VENDOR;
-                    break;
+                    return 0;
 
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
         case STATE_VENDOR:
             switch (event->type) {
@@ -486,17 +501,17 @@ __ConsumeEvent(
                     list_append(&s->Driver.Vendors, &s->Vendor->ListHeader);
                     s->Vendor = NULL;
                     s->State = STATE_DRIVERVENDORS;
-                    break;
+                    return 0;
 
                 case YAML_SEQUENCE_START_EVENT:
                     s->State = STATE_VENDORPRODUCT;
-                    break;
+                    return 0;
 
                 case YAML_SCALAR_EVENT:
                     // The scalar key supplies the vendor ID for the product sequence.
                     s->Vendor = malloc(sizeof(struct DriverVendor));
                     if (!s->Vendor) {
-                        ERROR("__ConsumeEvent: failed to allocate vendor %s (%u)",
+                        ERROR("__ConsumeVendors: failed to allocate vendor %s (%u)",
                               event->data.scalar.value, OS_EOOM);
                         return -1;
                     }
@@ -505,30 +520,29 @@ __ConsumeEvent(
                     value = (char*)event->data.scalar.value;
                     s->Vendor->Id = (uint32_t)strtol(value, &end, 0);
                     if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid vendor value %s; keeping conversion result", value);
+                        WARNING("__ConsumeVendors: invalid vendor value %s; keeping conversion result", value);
                     }
-                    break;
+                    return 0;
 
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
-        case STATE_VENDORPRODUCT:
+        default:
+            // STATE_VENDORPRODUCT: the product IDs of the current vendor.
             switch (event->type) {
                 case YAML_SEQUENCE_END_EVENT:
                     s->State = STATE_VENDOR;
-                    break;
+                    return 0;
 
                 case YAML_SCALAR_EVENT:
                     value = (char*)event->data.scalar.value;
                     productId = (uint32_t)strtol(value, &end, 0);
                     if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid product value %s; keeping conversion result", value);
+                        WARNING("__ConsumeVendors: invalid product value %s; keeping conversion result", value);
                     }
                     if (!productId) {
-                        WARNING("__ConsumeEvent: failed to parse product id: %s",
+                        WARNING("__ConsumeVendors: failed to parse product id: %s",
                                 (const char*)event->data.scalar.value);
                     } else {
                         osStatus = __AddProduct(s->Vendor, productId);
@@ -536,40 +550,50 @@ __ConsumeEvent(
                             return -1;
                         }
                     }
-                    break;
+                    return 0;
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
+    }
+}
 
+// The "resources" list: one mapping per resource with type, base and length.
+// A resource joins the configuration when its mapping ends. Nothing reads
+// the parsed resources today.
+static int
+__ConsumeResources(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    char* value;
+    char* end;
+
+    switch (s->State) {
         case STATE_DRIVERRESOURCES:
             switch (event->type) {
                 case YAML_SEQUENCE_START_EVENT:
-                    break;
+                    return 0;
 
                 case YAML_MAPPING_START_EVENT:
                     // Keep the entry separate until its mapping has been parsed.
                     s->Resource = malloc(sizeof(struct DriverResource));
                     if (!s->Resource) {
-                        ERROR("__ConsumeEvent: failed to allocate resource at line %zu, column %zu (%u)",
+                        ERROR("__ConsumeResources: failed to allocate resource at line %zu, column %zu (%u)",
                               event->start_mark.line + 1, event->start_mark.column + 1, OS_EOOM);
                         return -1;
                     }
                     memset(s->Resource, 0, sizeof(struct DriverResource));
                     ELEMENT_INIT(&s->Resource->ListHeader, 0, s->Resource);
                     s->State = STATE_RESOURCE;
-                    break;
+                    return 0;
 
                 case YAML_SEQUENCE_END_EVENT:
                     s->State = STATE_DRIVERKEY;
-                    break;
+                    return 0;
 
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.\n", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
         case STATE_RESOURCE:
             switch (event->type) {
@@ -578,7 +602,7 @@ __ConsumeEvent(
                     list_append(&s->Driver.Resources, &s->Resource->ListHeader);
                     s->Resource = NULL;
                     s->State = STATE_DRIVERRESOURCES;
-                    break;
+                    return 0;
 
                 case YAML_SCALAR_EVENT:
                     value = (char*)event->data.scalar.value;
@@ -589,144 +613,141 @@ __ConsumeEvent(
                     } else if (strcmp(value, "length") == 0) {
                         s->State = STATE_RESOURCELENGTH;
                     } else {
-                        ERROR("__ConsumeEvent: unexpected key: %s", value);
+                        ERROR("__ConsumeResources: unexpected key: %s", value);
                         return -1;
                     }
-                    break;
+                    return 0;
 
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.\n", event->type, s->State);
-                    return -1;
-            }
-            break;
-
-        case STATE_RESOURCETYPE:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    s->Resource->Type = (int)strtol(value, &end, 0);
-                    if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid resource type %s; keeping conversion result", value);
-                    }
-                    s->State = STATE_RESOURCE;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
-            }
-            break;
-
-        case STATE_RESOURCEBASE:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    s->Resource->Base = (uintptr_t)strtoll(value, &end, 0);
-                    if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid resource base %s; keeping conversion result", value);
-                    }
-                    s->State = STATE_RESOURCE;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
-            }
-            break;
-
-        case STATE_RESOURCELENGTH:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    s->Resource->Length = (size_t)strtoll(value, &end, 0);
-                    if (end == value || *end != '\0') {
-                        WARNING("__ConsumeEvent: invalid resource length %s; keeping conversion result", value);
-                    }
-                    s->State = STATE_RESOURCE;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
-            }
-            break;
-
-        case STATE_CONTROLLERCOMPATIBLES_LIST:
-            if (event->type != YAML_SEQUENCE_START_EVENT) {
-                ERROR("__ConsumeEvent: controller-compatibles must be a sequence, event %d in state %d",
-                      event->type, s->State);
-                return -1;
-            }
-            s->State = STATE_CONTROLLERCOMPATIBLES;
-            break;
-
-        case STATE_CONTROLLERCOMPATIBLES:
-            if (event->type == YAML_SEQUENCE_END_EVENT) {
-                if (s->Driver.Controller.CompatibleCount == 0) {
-                    ERROR("__ConsumeEvent: controller-compatibles list is empty");
-                    return -1;
-                }
-                s->State = STATE_DRIVERKEY;
-                break;
+                    return __UnexpectedEvent(s, event);
             }
 
+        default:
+            // STATE_RESOURCETYPE, STATE_RESOURCEBASE or STATE_RESOURCELENGTH.
             if (event->type != YAML_SCALAR_EVENT) {
-                ERROR("__ConsumeEvent: controller compatible must be a string, event %d in state %d",
-                      event->type, s->State);
-                return -1;
+                return __UnexpectedEvent(s, event);
             }
 
-            if (s->Driver.Controller.CompatibleCount == DRIVER_MAX_CONTROLLER_COMPATIBLES) {
-                ERROR("__ConsumeEvent: more than %u controller compatibles",
-                      (uint32_t)DRIVER_MAX_CONTROLLER_COMPATIBLES);
-                return -1;
+            value = (char*)event->data.scalar.value;
+            if (s->State == STATE_RESOURCETYPE) {
+                s->Resource->Type = (int)strtol(value, &end, 0);
+                if (end == value || *end != '\0') {
+                    WARNING("__ConsumeResources: invalid resource type %s; keeping conversion result", value);
+                }
+            } else if (s->State == STATE_RESOURCEBASE) {
+                s->Resource->Base = (uintptr_t)strtoll(value, &end, 0);
+                if (end == value || *end != '\0') {
+                    WARNING("__ConsumeResources: invalid resource base %s; keeping conversion result", value);
+                }
+            } else {
+                s->Resource->Length = (size_t)strtoll(value, &end, 0);
+                if (end == value || *end != '\0') {
+                    WARNING("__ConsumeResources: invalid resource length %s; keeping conversion result", value);
+                }
             }
+            s->State = STATE_RESOURCE;
+            return 0;
+    }
+}
 
-            status = __CopyControllerCompatible(
-                event,
-                &s->Driver.Controller.Compatibles[s->Driver.Controller.CompatibleCount][0]
-            );
-            if (status != 0) {
-                return status;
-            }
-            s->Driver.Controller.CompatibleCount++;
-            break;
+// The "controller-compatibles" list. It must be a non-empty sequence of at
+// most DRIVER_MAX_CONTROLLER_COMPATIBLES strings.
+static int
+__ConsumeControllerCompatibles(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    int status;
 
+    if (s->State == STATE_CONTROLLERCOMPATIBLES_LIST) {
+        if (event->type != YAML_SEQUENCE_START_EVENT) {
+            ERROR("__ConsumeControllerCompatibles: controller-compatibles must be a sequence, event %d in state %d",
+                  event->type, s->State);
+            return -1;
+        }
+        s->State = STATE_CONTROLLERCOMPATIBLES;
+        return 0;
+    }
+
+    if (event->type == YAML_SEQUENCE_END_EVENT) {
+        if (s->Driver.Controller.CompatibleCount == 0) {
+            ERROR("__ConsumeControllerCompatibles: controller-compatibles list is empty");
+            return -1;
+        }
+        s->State = STATE_DRIVERKEY;
+        return 0;
+    }
+
+    if (event->type != YAML_SCALAR_EVENT) {
+        ERROR("__ConsumeControllerCompatibles: controller compatible must be a string, event %d in state %d",
+              event->type, s->State);
+        return -1;
+    }
+
+    if (s->Driver.Controller.CompatibleCount == DRIVER_MAX_CONTROLLER_COMPATIBLES) {
+        ERROR("__ConsumeControllerCompatibles: more than %u controller compatibles",
+              (uint32_t)DRIVER_MAX_CONTROLLER_COMPATIBLES);
+        return -1;
+    }
+
+    status = __CopyControllerCompatible(
+        event,
+        &s->Driver.Controller.Compatibles[s->Driver.Controller.CompatibleCount][0]
+    );
+    if (status != 0) {
+        return status;
+    }
+    s->Driver.Controller.CompatibleCount++;
+    return 0;
+}
+
+// The "clock-routes" list. Each route is built in place and counts once its
+// mapping has ended with all three keys, each given once.
+static int
+__ConsumeClockRoutes(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    char* value;
+    int   status;
+
+    switch (s->State) {
         case STATE_CLOCKROUTES:
             switch (event->type) {
                 case YAML_SEQUENCE_START_EVENT:
-                    break;
+                    return 0;
 
                 case YAML_MAPPING_START_EVENT:
                     // The route is built in place. It counts once its mapping
                     // has ended with every key.
                     if (s->Driver.Controller.ClockRouteCount == DRIVER_MAX_CLOCK_ROUTES) {
-                        ERROR("__ConsumeEvent: more than %u clock routes", (uint32_t)DRIVER_MAX_CLOCK_ROUTES);
+                        ERROR("__ConsumeClockRoutes: more than %u clock routes", (uint32_t)DRIVER_MAX_CLOCK_ROUTES);
                         return -1;
                     }
                     memset(&s->Driver.Controller.ClockRoutes[s->Driver.Controller.ClockRouteCount], 0, sizeof(struct DriverClockRoute));
                     s->RouteKeys = 0;
                     s->State = STATE_CLOCKROUTE;
-                    break;
+                    return 0;
 
                 case YAML_SEQUENCE_END_EVENT:
                     s->State = STATE_DRIVERKEY;
-                    break;
+                    return 0;
 
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
         case STATE_CLOCKROUTE:
             switch (event->type) {
                 case YAML_MAPPING_END_EVENT:
                     if (s->RouteKeys != __ROUTE_KEYS_ALL) {
-                        ERROR("__ConsumeEvent: clock route %u lacks compatible, clock or controller-clock",
+                        ERROR("__ConsumeClockRoutes: clock route %u lacks compatible, clock or controller-clock",
                               s->Driver.Controller.ClockRouteCount);
                         return -1;
                     }
                     s->Driver.Controller.ClockRouteCount++;
                     s->State = STATE_CLOCKROUTES;
-                    break;
+                    return 0;
 
                 case YAML_SCALAR_EVENT:
                     value = (char*)event->data.scalar.value;
@@ -740,23 +761,21 @@ __ConsumeEvent(
                         status = __RouteKey(s, __ROUTE_KEY_CONTROLLER_CLOCK, value);
                         s->State = STATE_CLOCKROUTE_CONTROLLERCLOCK;
                     } else {
-                        ERROR("__ConsumeEvent: unexpected clock route key: %s", value);
+                        ERROR("__ConsumeClockRoutes: unexpected clock route key: %s", value);
                         return -1;
                     }
                     if (status != 0) {
                         return status;
                     }
-                    break;
+                    return 0;
 
                 default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
+                    return __UnexpectedEvent(s, event);
             }
-            break;
 
         case STATE_CLOCKROUTE_COMPATIBLE:
             if (event->type != YAML_SCALAR_EVENT) {
-                ERROR("__ConsumeEvent: clock route compatible must be a string, event %d", event->type);
+                ERROR("__ConsumeClockRoutes: clock route compatible must be a string, event %d", event->type);
                 return -1;
             }
             status = __CopyControllerCompatible(
@@ -767,12 +786,12 @@ __ConsumeEvent(
                 return status;
             }
             s->State = STATE_CLOCKROUTE;
-            break;
+            return 0;
 
-        case STATE_CLOCKROUTE_CLOCK:
-        case STATE_CLOCKROUTE_CONTROLLERCLOCK:
+        default:
+            // STATE_CLOCKROUTE_CLOCK or STATE_CLOCKROUTE_CONTROLLERCLOCK.
             if (event->type != YAML_SCALAR_EVENT) {
-                ERROR("__ConsumeEvent: clock route number must be a scalar, event %d", event->type);
+                ERROR("__ConsumeClockRoutes: clock route number must be a scalar, event %d", event->type);
                 return -1;
             }
             status = __ParseRouteNumber(
@@ -785,73 +804,141 @@ __ConsumeEvent(
                 return status;
             }
             s->State = STATE_CLOCKROUTE;
-            break;
+            return 0;
+    }
+}
+
+// The "compatibles" list. It must be a non-empty sequence of strings.
+static int
+__ConsumeCompatibles(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    int status;
+
+    if (s->State == STATE_COMPATIBLES_LIST) {
+        if (event->type != YAML_SEQUENCE_START_EVENT) {
+            return __UnexpectedEvent(s, event);
+        }
+        s->State = STATE_COMPATIBLES;
+        return 0;
+    }
+
+    switch (event->type) {
+        case YAML_SCALAR_EVENT:
+            if (event->data.scalar.value != NULL) {
+                status = __AddCompatible(s, event);
+                if (status != 0) {
+                    return status;
+                }
+                return 0;
+            }
+            return 0;
+
+        case YAML_SEQUENCE_END_EVENT:
+            if (s->Driver.Compatibles.count == 0) {
+                ERROR("__ConsumeCompatibles: compatibles list is empty");
+                return -1;
+            }
+            s->State = STATE_DRIVERKEY;
+            return 0;
+        default:
+            return __UnexpectedEvent(s, event);
+    }
+}
+
+// The "capabilities" list. Every name must be a known capability.
+static int
+__ConsumeCapabilities(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    Capabilities_t capability;
+
+    if (s->State == STATE_CAPABILITIES_LIST) {
+        if (event->type != YAML_SEQUENCE_START_EVENT) {
+            ERROR("__ConsumeCapabilities: capabilities must be a sequence, event %d in state %d",
+                  event->type, s->State);
+            return -1;
+        }
+        s->State = STATE_CAPABILITIES;
+        return 0;
+    }
+
+    if (event->type == YAML_SEQUENCE_END_EVENT) {
+        s->State = STATE_DRIVERKEY;
+        return 0;
+    }
+
+    if (event->type != YAML_SCALAR_EVENT) {
+        ERROR("__ConsumeCapabilities: capability must be a name, event %d in state %d",
+              event->type, s->State);
+        return -1;
+    }
+
+    capability = CapabilityParse((const char*)event->data.scalar.value);
+    if (capability == 0) {
+        ERROR("__ConsumeCapabilities: unknown driver capability: %s", event->data.scalar.value);
+        return -1;
+    }
+
+    s->Driver.Capabilities |= capability;
+    return 0;
+}
+
+// Hands one YAML event to the handler of the current parser state. Each
+// handler moves the state on. A handler returns 0, or nonzero to stop parsing.
+static int
+__ConsumeEvent(
+    _InOut_ struct __ParserState* s,
+    _In_    yaml_event_t*         event)
+{
+    switch (s->State) {
+        case STATE_START:
+        case STATE_STREAM:
+        case STATE_DOCUMENT:
+        case STATE_SECTION:
+        case STATE_DRIVER:
+            return __ConsumeFraming(s, event);
+
+        case STATE_DRIVERKEY:
+            return __ConsumeDriverKey(s, event);
+
+        case STATE_DRIVERTYPE:
+        case STATE_TYPECLASS:
+        case STATE_TYPESUBCLASS:
+            return __ConsumeType(s, event);
+
+        case STATE_DRIVERVENDORS:
+        case STATE_VENDOR:
+        case STATE_VENDORPRODUCT:
+            return __ConsumeVendors(s, event);
+
+        case STATE_DRIVERRESOURCES:
+        case STATE_RESOURCE:
+        case STATE_RESOURCETYPE:
+        case STATE_RESOURCEBASE:
+        case STATE_RESOURCELENGTH:
+            return __ConsumeResources(s, event);
+
+        case STATE_CONTROLLERCOMPATIBLES_LIST:
+        case STATE_CONTROLLERCOMPATIBLES:
+            return __ConsumeControllerCompatibles(s, event);
+
+        case STATE_CLOCKROUTES:
+        case STATE_CLOCKROUTE:
+        case STATE_CLOCKROUTE_COMPATIBLE:
+        case STATE_CLOCKROUTE_CLOCK:
+        case STATE_CLOCKROUTE_CONTROLLERCLOCK:
+            return __ConsumeClockRoutes(s, event);
 
         case STATE_COMPATIBLES_LIST:
-            switch (event->type) {
-                case YAML_SEQUENCE_START_EVENT:
-                    s->State = STATE_COMPATIBLES;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
-            }
-            break;
-
         case STATE_COMPATIBLES:
-            switch (event->type) {
-                case YAML_SCALAR_EVENT:
-                    if (event->data.scalar.value != NULL) {
-                        status = __AddCompatible(s, event);
-                        if (status != 0) {
-                            return status;
-                        }
-                        return 0;
-                    }
-                    break;
-
-                case YAML_SEQUENCE_END_EVENT:
-                    if (s->Driver.Compatibles.count == 0) {
-                        ERROR("__ConsumeEvent: compatibles list is empty");
-                        return -1;
-                    }
-                    s->State = STATE_DRIVERKEY;
-                    break;
-                default:
-                    ERROR("__ConsumeEvent: unexpected event %d in state %d.", event->type, s->State);
-                    return -1;
-            }
-            break;
+            return __ConsumeCompatibles(s, event);
 
         case STATE_CAPABILITIES_LIST:
-            if (event->type != YAML_SEQUENCE_START_EVENT) {
-                ERROR("__ConsumeEvent: capabilities must be a sequence, event %d in state %d",
-                      event->type, s->State);
-                return -1;
-            }
-            s->State = STATE_CAPABILITIES;
-            break;
-
         case STATE_CAPABILITIES:
-            if (event->type == YAML_SEQUENCE_END_EVENT) {
-                s->State = STATE_DRIVERKEY;
-                break;
-            }
-
-            if (event->type != YAML_SCALAR_EVENT) {
-                ERROR("__ConsumeEvent: capability must be a name, event %d in state %d",
-                      event->type, s->State);
-                return -1;
-            }
-
-            capability = CapabilityParse((const char*)event->data.scalar.value);
-            if (capability == 0) {
-                ERROR("__ConsumeEvent: unknown driver capability: %s", event->data.scalar.value);
-                return -1;
-            }
-
-            s->Driver.Capabilities |= capability;
-            break;
+            return __ConsumeCapabilities(s, event);
 
         case STATE_STOP:
             break;

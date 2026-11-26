@@ -28,98 +28,87 @@
 #include <firmware/bindings/ethernet.h>
 #include <ddk/utils.h>
 
-oserr_t
-Rp1ChildResourceControl(
-    _InOut_ struct Rp1Child*    child,
-    _In_    uuid_t              principal,
-    _In_    enum OSIOCtlRequest request,
-    _InOut_ void*               buffer,
-    _In_    size_t              length)
+// Answers an Ethernet configuration query from the firmware description.
+// Allowed before Ethernet is prepared, since clock setup needs the same
+// wiring information.
+static oserr_t
+__Rp1EthernetConfigRequest(
+    _In_  struct Rp1Child* child,
+    _Out_ void*            buffer,
+    _In_  size_t           length)
+{
+    if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
+        return OS_EINVALPARAMS;
+    }
+    return FdtEthernetConfiguration(child->Bus->Host->Tree, child->Firmware.NodeOffset, buffer);
+}
+
+// Records the preparation state of a child other than GEM, which the start
+// and stop checks use. Changes no hardware.
+static oserr_t
+__Rp1ChildStageRequest(
+    _In_ struct Rp1Child* child,
+    _In_ const void*      buffer,
+    _In_ size_t           length)
+{
+    enum DeviceStage stage;
+
+    // For children other than GEM, only record preparation state here for
+    // the start and stop checks. These requests do not change hardware.
+    if (buffer == NULL || length != sizeof(enum DeviceStage)) {
+        ERROR("__Rp1ChildStageRequest: device %u invalid activation buffer %p, length %zu, expected %zu",
+              child->DeviceId, buffer, length, sizeof(enum DeviceStage));
+        return OS_EINVALPARAMS;
+    }
+
+    stage = *(const enum DeviceStage*)buffer;
+    if (stage == DevicePrepare) {
+        child->Resources.State = Rp1ChildPrepared;
+        return OS_EOK;
+    }
+    
+    // The child driver must halt its peripheral before DeviceStop. RP1 bus
+    // mastering stays enabled because other children may still use DMA.
+    if (stage == DeviceStop) {
+        child->Resources.State = Rp1ChildNotPrepared;
+        return OS_EOK;
+    }
+    
+    if (stage == DeviceStart) {
+        if (child->Resources.State != Rp1ChildPrepared) {
+            WARNING("__Rp1ChildStageRequest: device %u cannot start before DevicePrepare",
+                    child->DeviceId);
+            return OS_EBUSY;
+        }
+        return OS_EOK;
+    }
+
+    ERROR("__Rp1ChildStageRequest: device %u unknown activation stage %u",
+          child->DeviceId, stage);
+    return OS_EINVALPARAMS;
+}
+
+// Creates the child's register resources and copies them, with the parent
+// PCI identity, to buffer. Resources created before an error stay recorded,
+// and a later request continues from there.
+static oserr_t
+__Rp1ChildResourcesRequest(
+    _In_  struct Rp1Child* child,
+    _Out_ void*            buffer,
+    _In_  size_t           length)
 {
     struct DeviceResources*  resources = &child->Resources.Published;
     const PciNativeHeader_t* parent;
     oserr_t                  status;
 
-    // Resource and stage requests stay available while removal is prepared,
-    // so a driver can still stop its device and release its setup. Ethernet
-    // preparation refuses a bus that is shutting down in Rp1EthernetControl.
-    // Other children only record their stage here, and that is not refused.
-    if (!Rp1BusIsSetUp(child->Bus)) {
-        WARNING("Rp1ChildResourceControl: device %u bus is not ready for request 0x%x",
-                child->DeviceId, request);
-        return OS_EBUSY;
-    }
-
-    // Allow firmware configuration queries before preparing Ethernet. Clock
-    // setup needs the same wiring information.
-    if (request == OSIOCTLREQUEST_ETHERNET_CONFIG) {
-        if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
-            return OS_EINVALPARAMS;
-        }
-        return FdtEthernetConfiguration(child->Bus->Host->Tree, child->Firmware.NodeOffset, buffer);
-    }
-
-    // GEM needs clock setup and reset validation. Handle its requests before
-    // the generic child path, which only records preparation state.
-    if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET ||
-        request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
-        if (Rp1EthernetIsDevice(child)) {
-            return Rp1EthernetControl(child, principal, request, buffer, length);
-        }
-    }
-
-    if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
-        enum DeviceStage stage;
-        
-        // For children other than GEM, only record preparation state here for
-        // the start and stop checks. These requests do not change hardware.
-        if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-            ERROR("Rp1ChildResourceControl: device %u invalid activation buffer %p, length %zu, expected %zu",
-                  child->DeviceId, buffer, length, sizeof(enum DeviceStage));
-            return OS_EINVALPARAMS;
-        }
-
-        stage = *(enum DeviceStage*)buffer;
-        if (stage == DevicePrepare) {
-            child->Resources.State = Rp1ChildPrepared;
-            return OS_EOK;
-        }
-        
-        // The child driver must halt its peripheral before DeviceStop. RP1 bus
-        // mastering stays enabled because other children may still use DMA.
-        if (stage == DeviceStop) {
-            child->Resources.State = Rp1ChildNotPrepared;
-            return OS_EOK;
-        }
-        
-        if (stage == DeviceStart) {
-            if (child->Resources.State != Rp1ChildPrepared) {
-                WARNING("Rp1ChildResourceControl: device %u cannot start before DevicePrepare",
-                        child->DeviceId);
-                return OS_EBUSY;
-            }
-            return OS_EOK;
-        }
-
-        ERROR("Rp1ChildResourceControl: device %u unknown activation stage %u",
-              child->DeviceId, stage);
-        return OS_EINVALPARAMS;
-    }
-
-    if (request != OSIOCTLREQUEST_DEVICE_RESOURCES) {
-        TRACE("Rp1ChildResourceControl: device %u unsupported request 0x%x",
-              child->DeviceId, request);
-        return OS_ENOTSUPPORTED;
-    }
-
     if (buffer == NULL || length != sizeof(struct DeviceResources)) {
-        ERROR("Rp1ChildResourceControl: device %u invalid resource buffer %p, length %zu, expected %zu",
+        ERROR("__Rp1ChildResourcesRequest: device %u invalid resource buffer %p, length %zu, expected %zu",
               child->DeviceId, buffer, length, sizeof(struct DeviceResources));
         return OS_EINVALPARAMS;
     }
 
     if (child->Firmware.RegisterCount > DEVICE_MAX_REGISTERS) {
-        ERROR("Rp1ChildResourceControl: device %u has %u registers, limit is %u",
+        ERROR("__Rp1ChildResourcesRequest: device %u has %u registers, limit is %u",
               child->DeviceId, child->Firmware.RegisterCount, (unsigned int)DEVICE_MAX_REGISTERS);
         return OS_ENOTSUPPORTED;
     }
@@ -140,7 +129,7 @@ Rp1ChildResourceControl(
             range->Length
         );
         if (status != OS_EOK) {
-            ERROR("Rp1ChildResourceControl: device %u could not create memory register %u (%u)",
+            ERROR("__Rp1ChildResourcesRequest: device %u could not create memory register %u (%u)",
                   child->DeviceId, i, status);
             return status;
         }
@@ -154,6 +143,56 @@ Rp1ChildResourceControl(
 
     *(struct DeviceResources*)buffer = *resources;
     return OS_EOK;
+}
+
+// Sorts a resource, stage or Ethernet request to its handler. Call with the
+// bus lock held. GEM stage and PHY reset requests go to Rp1EthernetControl,
+// which needs clock setup and reset checks. A PHY reset for another child is
+// not supported.
+oserr_t
+Rp1ChildResourceControl(
+    _InOut_ struct Rp1Child*    child,
+    _In_    uuid_t              principal,
+    _In_    enum OSIOCtlRequest request,
+    _InOut_ void*               buffer,
+    _In_    size_t              length)
+{
+    // Resource and stage requests stay available while removal is prepared,
+    // so a driver can still stop its device and release its setup. Ethernet
+    // preparation refuses a bus that is shutting down in Rp1EthernetControl.
+    // Other children only record their stage here, and that is not refused.
+    if (!Rp1BusIsSetUp(child->Bus)) {
+        WARNING("Rp1ChildResourceControl: device %u bus is not ready for request 0x%x",
+                child->DeviceId, request);
+        return OS_EBUSY;
+    }
+
+    switch (request) {
+        case OSIOCTLREQUEST_ETHERNET_CONFIG:
+            return __Rp1EthernetConfigRequest(child, buffer, length);
+
+        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
+            if (Rp1EthernetIsDevice(child)) {
+                return Rp1EthernetControl(child, principal, request, buffer, length);
+            }
+            break;
+
+        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
+            if (Rp1EthernetIsDevice(child)) {
+                return Rp1EthernetControl(child, principal, request, buffer, length);
+            }
+            return __Rp1ChildStageRequest(child, buffer, length);
+
+        case OSIOCTLREQUEST_DEVICE_RESOURCES:
+            return __Rp1ChildResourcesRequest(child, buffer, length);
+
+        default:
+            break;
+    }
+
+    TRACE("Rp1ChildResourceControl: device %u unsupported request 0x%x",
+          child->DeviceId, request);
+    return OS_ENOTSUPPORTED;
 }
 
 oserr_t

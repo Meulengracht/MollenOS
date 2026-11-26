@@ -22,7 +22,6 @@
  * buses or linked nodes are not the driver's to control.
  *
  * DmHandleIoctl has already checked that the caller is the device's driver.
- * Every function here runs with the platform bus lock held.
  */
 
 #include <ddk/devices/clock.h>
@@ -33,6 +32,25 @@
 #include <bus/platform/lifecycle/plan.h>
 #include <bus/platform/requests/prepare.h>
 
+// Counts the device's own clock entries until the requested position.
+struct __ClockPosition {
+    uint32_t Position;
+    uint32_t Seen;
+};
+
+static int
+__ClockAtPosition(
+    _In_ const struct FdtPlatformDependency* dependency,
+    _In_ void*                               context)
+{
+    struct __ClockPosition* clock = context;
+
+    if (dependency->Kind != FdtPlatformClock) {
+        return 0;
+    }
+    return clock->Seen++ == clock->Position;
+}
+
 static oserr_t
 __ClockEntryFind(
     _In_  struct PlatformEntry*         entry,
@@ -40,31 +58,17 @@ __ClockEntryFind(
     _Out_ uint32_t*                     index,
     _Out_ struct FdtPlatformDependency* dependency)
 {
-    uint32_t seen = 0;
-    oserr_t  status;
-
-    status = PlatformPlanRequire(entry);
-    if (status != OS_EOK) {
-        ERROR("__ClockEntryFind: node %u could not build its dependency plan (%u)",
-              entry->Firmware.FirmwareNode, status);
-        return status;
-    }
+    struct __ClockPosition clock = { .Position = position, .Seen = 0 };
+    oserr_t                status;
 
     // The plan lists the device's "clocks" entries in property order, after
     // the entries of its parent buses.
-    for (uint32_t i = 0; i < entry->PlanCount; i++) {
-        if (entry->Plan[i].Kind != FdtPlatformClock ||
-            entry->Plan[i].Consumer != entry->Firmware.FirmwareNode) {
-            continue;
-        }
-
-        if (seen++ == position) {
-            *index = i;
-            *dependency = entry->Plan[i];
-            return OS_EOK;
-        }
+    status = PlatformPlanFindOwn(entry, __ClockAtPosition, &clock, index);
+    if (status != OS_EOK) {
+        return status;
     }
-    return OS_ENOENT;
+    *dependency = entry->Plan[*index];
+    return OS_EOK;
 }
 
 oserr_t

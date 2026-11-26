@@ -26,7 +26,7 @@
  * @brief Reads a platform device's DMA settings from the device tree before
  * a driver loads or clocks and power are turned on.
  *
- * Takes Bus->Lock internally. Leaves DmaReferences unchanged and touches no
+ * Takes Bus->Lock itself. Leaves DmaReferences unchanged and touches no
  * clocks, power, or reset lines. An active registry request must keep context
  * alive for this call.
  *
@@ -46,7 +46,7 @@ PlatformDescribeDma(
  * @brief Reads a platform device's DMA settings and increments DmaReferences
  * so clocks and power dependencies stay active while DMA is in use.
  *
- * Takes Bus->Lock internally.
+ * Takes Bus->Lock itself.
  *
  * @param context Prepared PlatformEntry whose bus stays alive via an active
  *                registry request.
@@ -66,7 +66,7 @@ PlatformPrepareDma(
 
 /**
  * @brief Decrements DmaReferences by one without touching hardware.
- * Takes Bus->Lock internally. Call once for every PlatformPrepareDma call that
+ * Takes Bus->Lock itself. Call once for every PlatformPrepareDma call that
  * returned OS_EOK.
  *
  * @param context PlatformEntry from the matching PlatformPrepareDma call.
@@ -74,5 +74,16 @@ PlatformPrepareDma(
 __EXTERN void
 PlatformReleaseDma(
     _In_ void* context);
+
+/**
+ * @brief Tell whether DMA grants of a device are still in use.
+ *
+ * @param entry Device to check.
+ * @return Nonzero while a PlatformPrepareDma call has no matching
+ *         PlatformReleaseDma call yet.
+ */
+__EXTERN int
+PlatformDmaInUse(
+    _In_ const struct PlatformEntry* entry);
 
 #endif //!__DEVICED_PLATFORM_REQUESTS_DMA_H__

@@ -94,7 +94,7 @@ __WaitingLog(
 }
 
 int
-PlatformWaitingCheckLocked(
+PlatformWaitingCheck(
     _In_ struct PlatformEntry*   entry,
     _In_ enum PlatformWaitingLog log)
 {
@@ -146,7 +146,7 @@ __PlatformBindWaiting(
 }
 
 void
-PlatformWaitingReleaseLocked(
+PlatformWaitingRelease(
     _In_ struct PlatformBus* bus)
 {
     struct PlatformEntry* entry;
@@ -154,7 +154,7 @@ PlatformWaitingReleaseLocked(
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         if (entry->Binding != PlatformBindingWaiting ||
-            PlatformWaitingCheckLocked(entry, PlatformWaitingLogNone)) {
+            PlatformWaitingCheck(entry, PlatformWaitingLogNone)) {
             continue;
         }
 
@@ -170,7 +170,7 @@ PlatformWaitingReleaseLocked(
         // PlatformWaitingReport still counts it.
         job = usched_job_queue(__PlatformBindWaiting, (void*)(uintptr_t)entry->DeviceId);
         if (job == UUID_INVALID) {
-            ERROR("PlatformWaitingReleaseLocked: device %u binding job could not be queued, the device keeps waiting",
+            ERROR("PlatformWaitingRelease: device %u binding job could not be queued, the device keeps waiting",
                   entry->DeviceId);
             continue;
         }
@@ -219,7 +219,7 @@ PlatformWaitingReport(
         matched++;
         usched_mtx_lock(&bus->Lock);
         if (entry->Binding == PlatformBindingWaiting) {
-            PlatformWaitingCheckLocked(entry, PlatformWaitingLogNotice);
+            PlatformWaitingCheck(entry, PlatformWaitingLogNotice);
         }
         usched_mtx_unlock(&bus->Lock);
     }

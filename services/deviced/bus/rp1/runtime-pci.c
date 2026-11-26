@@ -167,25 +167,15 @@ __Rp1TableWrite(
     (void)DeviceIoRead(mapping, offset, 4);
 }
 
-oserr_t
-Rp1PciMessagesStart(
+// Fills in the MSI-X access callbacks and checks that the device's MSI-X
+// table has room for every RP1 source. Changes no PCI settings.
+static oserr_t
+__Rp1ProbeMessages(
     _InOut_ struct Rp1Runtime* runtime)
 {
-    DeviceInterruptMessage_t message;
-    struct PciMsixLayout     layout;
-    uint16_t                 originalCommand;
-    uint16_t                 command;
-    uint32_t                 actualCommand;
-    unsigned int             i;
-    oserr_t                  status;
+    struct PciMsixLayout layout;
+    oserr_t              status;
 
-    struct PciInterruptRequest request = {
-        .Operation = PciInterruptReserve,
-        .Strategy = INTERRUPT_STRATEGY_MSIX,
-        .Count = FDT_RP1_INTERRUPT_COUNT
-    };
-
-    TRACE("Rp1PciMessagesStart(bus=%p, allocation=%u)", runtime->Bus, runtime->Pci.Allocation);
     runtime->Pci.Access = (struct MsixDeviceOperations){
         .Config = {
             runtime,
@@ -203,26 +193,165 @@ Rp1PciMessagesStart(
     // settings or reserving interrupt messages.
     status = PciMsixProbe(&runtime->Pci.Access, &layout);
     if (status != OS_EOK) {
-        ERROR("Rp1PciMessagesStart: PciMsixProbe failed: %u", status);
+        ERROR("__Rp1ProbeMessages: PciMsixProbe failed: %u", status);
         return status;
     }
     
     if (layout.Count < FDT_RP1_INTERRUPT_COUNT) {
-        WARNING("Rp1PciMessagesStart: MSI-X capacity %u is below required %u", layout.Count, FDT_RP1_INTERRUPT_COUNT);
+        WARNING("__Rp1ProbeMessages: MSI-X capacity %u is below required %u", layout.Count, FDT_RP1_INTERRUPT_COUNT);
         return OS_ENOTSUPPORTED;
     }
-    
+    return OS_EOK;
+}
+
+// Turns off bus mastering and legacy interrupts and checks the readback.
+// Stores the command value found before the change in originalCommand.
+static oserr_t
+__Rp1QuiesceCommand(
+    _InOut_ struct Rp1Runtime* runtime,
+    _Out_   uint16_t*          originalCommand)
+{
+    uint16_t command;
+    uint32_t actualCommand;
+
     // Disable legacy interrupts and bus mastering while setting up the shared
     // messages and RP1 registers.
-    originalCommand = (uint16_t)__Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
+    *originalCommand = (uint16_t)__Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
     runtime->Pci.CommandTouched = 1;
-    command = (originalCommand & ~PCI_COMMAND_BUSMASTER) | PCI_COMMAND_INTDISABLE;
+    command = (*originalCommand & ~PCI_COMMAND_BUSMASTER) | PCI_COMMAND_INTDISABLE;
     __Rp1ConfigWrite(runtime, PCI_COMMAND_OFFSET, command, 2);
     
     actualCommand = __Rp1ConfigRead(runtime, PCI_COMMAND_OFFSET, 2);
     if (actualCommand != command) {
-        ERROR("Rp1PciMessagesStart: quiescing PCI command readback 0x%x, expected 0x%x", actualCommand, command);
+        ERROR("__Rp1QuiesceCommand: quiescing PCI command readback 0x%x, expected 0x%x", actualCommand, command);
         return OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
+// Disables every RP1 interrupt and points each MSI-X entry at the shared
+// disabled message. Stops at the first failure, leaving later sources as
+// they were.
+static oserr_t
+__Rp1DisableSources(
+    _InOut_ struct Rp1Runtime* runtime)
+{
+    DeviceInterruptMessage_t   message;
+    struct PciInterruptRequest request;
+    unsigned int               i;
+    oserr_t                    status;
+
+    // Keep each RP1 interrupt disabled while pointing its MSI-X entry at the
+    // shared disabled message. This prevents it from firing during setup.
+    // All unused entries use the same disabled message, so read it only once.
+    status = Syscall_InterruptGetMessage(runtime->Pci.Allocation, 0, &message);
+    if (status != OS_EOK) {
+        ERROR("__Rp1DisableSources: Syscall_InterruptGetMessage allocation %u failed: %u",
+              runtime->Pci.Allocation, status);
+        return status;
+    }
+    
+    // Disable every RP1 interrupt before allowing MSI-X messages to be sent.
+    for (i = 0; i < FDT_RP1_INTERRUPT_COUNT; i++) {
+        status = DeviceIoWrite(
+            &runtime->Pci.Apbs,
+            RP1_IRQ_CLEAR + RP1_IRQ_CFG(i),
+            RP1_IRQ_ENABLE | RP1_IRQ_IACK_ENABLE,
+            4
+        );
+        if (status != OS_EOK) {
+            ERROR("__Rp1DisableSources: DeviceIoWrite source %u, APBS offset 0x%x failed: %u",
+                  i, RP1_IRQ_CLEAR + RP1_IRQ_CFG(i), status);
+            return status;
+        }
+        
+        (void)DeviceIoRead(&runtime->Pci.Apbs, RP1_IRQ_CFG(i), 4);
+        request = (struct PciInterruptRequest){
+            .Operation = PciInterruptProgram,
+            .Allocation = runtime->Pci.Allocation,
+            .Strategy = INTERRUPT_STRATEGY_MSIX,
+            .Index = i,
+            .AddressLow = message.AddressLow,
+            .AddressHigh = message.AddressHigh,
+            .Data = message.Data
+        };
+        
+        status = PciMsixControl(&runtime->Pci.Access, &runtime->Pci.State, &request);
+        if (status != OS_EOK) {
+            ERROR("__Rp1DisableSources: PciMsixControl Program allocation %u, entry %u failed: %u",
+                  request.Allocation, i, status);
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Enables MSI-X on the device and masks every table entry. Stops at the
+// first failure.
+static oserr_t
+__Rp1EnableMasked(
+    _InOut_ struct Rp1Runtime* runtime)
+{
+    struct PciInterruptRequest request;
+    unsigned int               i;
+    oserr_t                    status;
+
+    request = (struct PciInterruptRequest){
+        .Operation = PciInterruptEnable,
+        .Allocation = runtime->Pci.Allocation,
+        .Strategy = INTERRUPT_STRATEGY_MSIX
+    };
+    
+    status = PciMsixControl(&runtime->Pci.Access, &runtime->Pci.State, &request);
+    if (status != OS_EOK) {
+        ERROR("__Rp1EnableMasked: PciMsixControl Enable allocation %u failed: %u", request.Allocation, status);
+        return status;
+    }
+    
+    for (i = 0; i < FDT_RP1_INTERRUPT_COUNT; i++) {
+        status = Rp1SourceSetTableMask(runtime, i, 1);
+        if (status != OS_EOK) {
+            ERROR("__Rp1EnableMasked: Rp1SourceSetTableMask source %u failed: %u", i, status);
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Check the MSI-X table (__Rp1ProbeMessages).
+// 2. Stop bus mastering and legacy interrupts (__Rp1QuiesceCommand).
+// 3. Reserve all MSI-X entries and map the RP1 interrupt registers.
+// 4. Disable each RP1 interrupt and program it with the disabled message
+//    (__Rp1DisableSources).
+// 5. Enable MSI-X with every entry masked (__Rp1EnableMasked).
+// 6. Turn bus mastering back on.
+// Nothing can send a message until every entry is masked, and bus mastering
+// stays off until then.
+oserr_t
+Rp1PciMessagesStart(
+    _InOut_ struct Rp1Runtime* runtime)
+{
+    uint16_t originalCommand;
+    uint16_t command;
+    uint32_t actualCommand;
+    oserr_t  status;
+
+    struct PciInterruptRequest request = {
+        .Operation = PciInterruptReserve,
+        .Strategy = INTERRUPT_STRATEGY_MSIX,
+        .Count = FDT_RP1_INTERRUPT_COUNT
+    };
+
+    TRACE("Rp1PciMessagesStart(bus=%p, allocation=%u)", runtime->Bus, runtime->Pci.Allocation);
+    status = __Rp1ProbeMessages(runtime);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __Rp1QuiesceCommand(runtime, &originalCommand);
+    if (status != OS_EOK) {
+        return status;
     }
     
     request.Allocation = runtime->Pci.Allocation;
@@ -244,67 +373,14 @@ Rp1PciMessagesStart(
         return status;
     }
     
-    // Keep each RP1 interrupt disabled while pointing its MSI-X entry at the
-    // shared disabled message. This prevents it from firing during setup.
-    // All unused entries use the same disabled message, so read it only once.
-    status = Syscall_InterruptGetMessage(runtime->Pci.Allocation, 0, &message);
+    status = __Rp1DisableSources(runtime);
     if (status != OS_EOK) {
-        ERROR("Rp1PciMessagesStart: Syscall_InterruptGetMessage allocation %u failed: %u",
-              runtime->Pci.Allocation, status);
         return status;
-    }
-    
-    // Disable every RP1 interrupt before allowing MSI-X messages to be sent.
-    for (i = 0; i < FDT_RP1_INTERRUPT_COUNT; i++) {
-        status = DeviceIoWrite(
-            &runtime->Pci.Apbs,
-            RP1_IRQ_CLEAR + RP1_IRQ_CFG(i),
-            RP1_IRQ_ENABLE | RP1_IRQ_IACK_ENABLE,
-            4
-        );
-        if (status != OS_EOK) {
-            ERROR("Rp1PciMessagesStart: DeviceIoWrite source %u, APBS offset 0x%x failed: %u",
-                  i, RP1_IRQ_CLEAR + RP1_IRQ_CFG(i), status);
-            return status;
-        }
-        
-        (void)DeviceIoRead(&runtime->Pci.Apbs, RP1_IRQ_CFG(i), 4);
-        request = (struct PciInterruptRequest){
-            .Operation = PciInterruptProgram,
-            .Allocation = runtime->Pci.Allocation,
-            .Strategy = INTERRUPT_STRATEGY_MSIX,
-            .Index = i,
-            .AddressLow = message.AddressLow,
-            .AddressHigh = message.AddressHigh,
-            .Data = message.Data
-        };
-        
-        status = PciMsixControl(&runtime->Pci.Access, &runtime->Pci.State, &request);
-        if (status != OS_EOK) {
-            ERROR("Rp1PciMessagesStart: PciMsixControl Program allocation %u, entry %u failed: %u",
-                  request.Allocation, i, status);
-            return status;
-        }
     }
 
-    request = (struct PciInterruptRequest){
-        .Operation = PciInterruptEnable,
-        .Allocation = runtime->Pci.Allocation,
-        .Strategy = INTERRUPT_STRATEGY_MSIX
-    };
-    
-    status = PciMsixControl(&runtime->Pci.Access, &runtime->Pci.State, &request);
+    status = __Rp1EnableMasked(runtime);
     if (status != OS_EOK) {
-        ERROR("Rp1PciMessagesStart: PciMsixControl Enable allocation %u failed: %u", request.Allocation, status);
         return status;
-    }
-    
-    for (i = 0; i < FDT_RP1_INTERRUPT_COUNT; i++) {
-        status = Rp1SourceSetTableMask(runtime, i, 1);
-        if (status != OS_EOK) {
-            ERROR("Rp1PciMessagesStart: Rp1SourceSetTableMask source %u failed: %u", i, status);
-            return status;
-        }
     }
 
     // DMA settings for the host and its children were checked earlier.

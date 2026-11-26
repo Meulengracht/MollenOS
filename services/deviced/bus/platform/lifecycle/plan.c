@@ -111,3 +111,32 @@ PlatformPlanRequire(
     }
     return entry->PlanStatus;
 }
+
+oserr_t
+PlatformPlanFindOwn(
+    _In_  const struct PlatformEntry* entry,
+    _In_  PlatformPlanMatchFn         match,
+    _In_  void*                       context,
+    _Out_ uint32_t*                   index)
+{
+    oserr_t status;
+
+    status = PlatformPlanRequire(entry);
+    if (status != OS_EOK) {
+        ERROR("PlatformPlanFindOwn: node %u dependency plan did not decode (%u)",
+              entry->Firmware.FirmwareNode, status);
+        return status;
+    }
+
+    for (uint32_t i = 0; i < entry->PlanCount; i++) {
+        if (entry->Plan[i].Consumer != entry->Firmware.FirmwareNode) {
+            continue;
+        }
+
+        if (match(&entry->Plan[i], context)) {
+            *index = i;
+            return OS_EOK;
+        }
+    }
+    return OS_ENOENT;
+}

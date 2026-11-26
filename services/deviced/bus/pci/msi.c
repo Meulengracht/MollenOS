@@ -167,6 +167,101 @@ __MsiCapabilityLength(
     return length;
 }
 
+// Checks an MSI capability at offset next and records it. length receives
+// the size of the capability, including its address, data and mask registers.
+static oserr_t
+__ProbeMsi(
+    _In_    uint32_t                         next,
+    _In_    uint32_t                         control,
+    _InOut_ struct PciInterruptCapabilities* result,
+    _Out_   size_t*                          length)
+{
+    uint32_t exponent;
+
+    // If an MSI capability has already been found, report an error.
+    if (result->MsiOffset != 0) {
+        ERROR("__ProbeMsi duplicate MSI capability at 0x%x", next);
+        return OS_EINVALPARAMS;
+    }
+    
+    // Include the address, data, and optional mask registers when
+    // checking bounds and overlap with other capabilities.
+    *length = __MsiCapabilityLength(control);
+    if (*length > PCI_CONFIG_SPACE_SIZE - next) {
+        ERROR("__ProbeMsi MSI capability at 0x%x extends past configuration space", next);
+        return OS_EINVALPARAMS;
+    }
+    
+    // MSI must be disabled before this code can save and change its state.
+    if (control & MSI_ENABLE) {
+        WARNING("__ProbeMsi MSI at 0x%x is already enabled by someone else", next);
+        return OS_EBUSY;
+    }
+    
+    // MMC stores log2(count), with a maximum of 32 messages.
+    exponent = (control >> MSI_MESSAGE_CAPABLE_SHIFT) & MSI_MESSAGE_CAPABLE_MASK;
+    if (exponent > MSI_MESSAGE_CAPABLE_MAX_ENCODING) {
+        ERROR("__ProbeMsi MSI at 0x%x reports an invalid message encoding %u", next, exponent);
+        return OS_EINVALPARAMS;
+    }
+    
+    result->MsiOffset   = (uint16_t)next;
+    result->MsiCapacity = 1U << exponent;
+    return OS_EOK;
+}
+
+// Checks an MSI-X capability at offset next and records it. length receives
+// the fixed size of the capability.
+static oserr_t
+__ProbeMsix(
+    _In_    uint32_t                         next,
+    _In_    uint32_t                         control,
+    _InOut_ struct PciInterruptCapabilities* result,
+    _Out_   size_t*                          length)
+{
+    *length = MSIX_CAPABILITY_LENGTH;
+
+    // The fixed 12-byte MSI-X capability must fit in configuration space.
+    if (next > PCI_CONFIG_SPACE_SIZE - MSIX_CAPABILITY_LENGTH) {
+        ERROR("__ProbeMsix MSI-X capability at 0x%x extends past configuration space", next);
+        return OS_EINVALPARAMS;
+    }
+
+    if (result->MsixOffset != 0) {
+        ERROR("__ProbeMsix duplicate MSI-X capability at 0x%x", next);
+        return OS_EINVALPARAMS;
+    }
+    
+    // MSI-X must also be disabled before reserving message interrupts.
+    if (control & MSIX_ENABLE) {
+        WARNING("__ProbeMsix MSI-X at 0x%x is already enabled by someone else", next);
+        return OS_EBUSY;
+    }
+    
+    result->MsixOffset   = (uint16_t)next;
+    result->MsixCapacity = (control & MSIX_CONTROL_TABLE_SIZE_MASK) + 1U;
+    return OS_EOK;
+}
+
+// Marks the bytes of one capability as used. Capability ranges may not
+// overlap another capability or a link target already visited earlier.
+static oserr_t
+__MarkCapability(
+    _InOut_ unsigned char* visited,
+    _InOut_ unsigned char* occupied,
+    _In_    uint32_t       next,
+    _In_    size_t         length)
+{
+    for (size_t i = 0; i < length; i++) {
+        if (occupied[next + i] || (i != 0 && visited[next + i])) {
+            ERROR("__MarkCapability capability at 0x%x overlaps an earlier capability", next);
+            return OS_EINVALPARAMS;
+        }
+        occupied[next + i] = 1;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 PciInterruptProbe(
     _In_  const struct PciConfigOperations* access,
@@ -216,72 +311,23 @@ PciInterruptProbe(
         TRACE("PciInterruptProbe capability id 0x%x at 0x%x, control 0x%x", id, next, control);
 
         if (id == PCI_CAPABILITY_ID_MSI) {
-            uint32_t exponent;
-
-            // If an MSI capability has already been found, report an error.
-            if (result.MsiOffset != 0) {
-                ERROR("PciInterruptProbe duplicate MSI capability at 0x%x", next);
-                return OS_EINVALPARAMS;
+            oserr = __ProbeMsi(next, control, &result, &length);
+            if (oserr != OS_EOK) {
+                return oserr;
             }
-            
-            // Include the address, data, and optional mask registers when
-            // checking bounds and overlap with other capabilities.
-            length = __MsiCapabilityLength(control);
-            if (length > PCI_CONFIG_SPACE_SIZE - next) {
-                ERROR("PciInterruptProbe MSI capability at 0x%x extends past configuration space", next);
-                return OS_EINVALPARAMS;
-            }
-            
-            // MSI must be disabled before this code can save and change its state.
-            if (control & MSI_ENABLE) {
-                WARNING("PciInterruptProbe MSI at 0x%x is already enabled by someone else", next);
-                return OS_EBUSY;
-            }
-            
-            // MMC stores log2(count), with a maximum of 32 messages.
-            exponent = (control >> MSI_MESSAGE_CAPABLE_SHIFT) & MSI_MESSAGE_CAPABLE_MASK;
-            if (exponent > MSI_MESSAGE_CAPABLE_MAX_ENCODING) {
-                ERROR("PciInterruptProbe MSI at 0x%x reports an invalid message encoding %u", next, exponent);
-                return OS_EINVALPARAMS;
-            }
-            
-            result.MsiOffset   = (uint16_t)next;
-            result.MsiCapacity = 1U << exponent;
         } else if (id == PCI_CAPABILITY_ID_MSIX) {
-            length = MSIX_CAPABILITY_LENGTH;
-
-            // The fixed 12-byte MSI-X capability must fit in configuration space.
-            if (next > PCI_CONFIG_SPACE_SIZE - MSIX_CAPABILITY_LENGTH) {
-                ERROR("PciInterruptProbe MSI-X capability at 0x%x extends past configuration space", next);
-                return OS_EINVALPARAMS;
+            oserr = __ProbeMsix(next, control, &result, &length);
+            if (oserr != OS_EOK) {
+                return oserr;
             }
-
-            if (result.MsixOffset != 0) {
-                ERROR("PciInterruptProbe duplicate MSI-X capability at 0x%x", next);
-                return OS_EINVALPARAMS;
-            }
-            
-            // MSI-X must also be disabled before reserving message interrupts.
-            if (control & MSIX_ENABLE) {
-                WARNING("PciInterruptProbe MSI-X at 0x%x is already enabled by someone else", next);
-                return OS_EBUSY;
-            }
-            
-            result.MsixOffset   = (uint16_t)next;
-            result.MsixCapacity = (control & MSIX_CONTROL_TABLE_SIZE_MASK) + 1U;
         } else {
             // For other capability types, only the common header length is known.
             length = PCI_CAPABILITY_HEADER_LENGTH;
         }
 
-        for (size_t i = 0; i < length; i++) {
-            // Capability ranges may not overlap another capability or a link
-            // target already visited earlier in this list.
-            if (occupied[next + i] || (i != 0 && visited[next + i])) {
-                ERROR("PciInterruptProbe capability at 0x%x overlaps an earlier capability", next);
-                return OS_EINVALPARAMS;
-            }
-            occupied[next + i] = 1;
+        oserr = __MarkCapability(visited, occupied, next, length);
+        if (oserr != OS_EOK) {
+            return oserr;
         }
 
         // The second byte points to the next capability. Zero ends the list.

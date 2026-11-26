@@ -228,105 +228,6 @@ __PciBusRelease(
     PciDeviceRelease(context);
 }
 
-static oserr_t
-__PciInterruptControl(
-    _In_    PciDevice_t*         device,
-    _In_    enum OSIOCtlRequest request,
-    _InOut_ void*               buffer,
-    _In_    size_t              length);
-
-static oserr_t
-__PciBusControl(
-    _In_ void*               context,
-    _In_ uuid_t              principal,
-    _In_ enum OSIOCtlRequest request,
-    _In_ void*               buffer,
-    _In_ size_t              length)
-{
-    PciDevice_t*             device = context;
-    struct DeviceResources*  resources = buffer;
-    struct OSIOCtlBusControl stageControl = { 0 };
-    enum DeviceStage         stage;
-    oserr_t                  status;
-
-    (void)principal;
-
-    if (request == OSIOCTLREQUEST_DEVICE_RESOURCES) {
-        if (buffer == NULL || length != sizeof(struct DeviceResources)) {
-            WARNING("__PciBusControl: invalid resources buffer for %u:%u:%u.%u, length %llu",
-                device->Host->Identification.Segment, device->Bus, device->Slot,
-                device->Function, (unsigned long long)length);
-            return OS_EINVALPARAMS;
-        }
-        
-        memset(resources, 0, sizeof(struct DeviceResources));
-        for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
-            if (device->PublishedIo[i].Id != UUID_INVALID) {
-                resources->Registers[resources->Count++] = device->PublishedIo[i];
-            }
-        }
-        return OS_EOK;
-    }
-
-    if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
-        if (buffer == NULL || length != sizeof(stage)) {
-            WARNING("__PciBusControl: invalid activation buffer for %u:%u:%u.%u, length %llu",
-                device->Host->Identification.Segment, device->Bus, device->Slot,
-                device->Function, (unsigned long long)length);
-            return OS_EINVALPARAMS;
-        }
-        
-        stage = *(enum DeviceStage*)buffer;
-        if (stage != DevicePrepare && stage != DeviceStart && stage != DeviceStop) {
-            WARNING("__PciBusControl: invalid activation stage %u for %u:%u:%u.%u",
-                stage, device->Host->Identification.Segment, device->Bus,
-                device->Slot, device->Function);
-            return OS_EINVALPARAMS;
-        }
-        
-        stageControl.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
-        if (stage == DeviceStart) {
-            stageControl.Flags |= DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE;
-        }
-
-        PciCriticalSectionEnter();
-        status = __PciSetBusControl(device, &stageControl);
-        PciCriticalSectionLeave();
-        return status;
-    }
-
-    // Hold the register access lock during interrupt setup so another request
-    // cannot change the device configuration at the same time.
-    if (request == OSIOCTLREQUEST_PCI_INTERRUPT_QUERY ||
-        request == OSIOCTLREQUEST_PCI_INTERRUPT) {
-        PciCriticalSectionEnter();
-        status = __PciInterruptControl(context, request, buffer, length);
-        PciCriticalSectionLeave();
-        return status;
-    }
-
-    // All other supported requests were handled above.
-    if (request != OSIOCTLREQUEST_BUS_CONTROL) {
-        WARNING("__PciBusControl: unsupported request %u for %u:%u:%u.%u",
-            request, device->Host->Identification.Segment, device->Bus,
-            device->Slot, device->Function);
-        return OS_ENOTSUPPORTED;
-    }
-
-    if (buffer == NULL || length < sizeof(struct OSIOCtlBusControl)) {
-        WARNING("__PciBusControl: invalid bus-control buffer for %u:%u:%u.%u, length %llu",
-            device->Host->Identification.Segment, device->Bus, device->Slot,
-            device->Function, (unsigned long long)length);
-        return OS_EINVALPARAMS;
-    }
-
-    // Bus control changes the same command register used by interrupt setup.
-    PciCriticalSectionEnter();
-    status = __PciSetBusControl(context, buffer);
-    PciCriticalSectionLeave();
-    return status;
-}
-
 static uint32_t
 __PciMsiRead(
     _In_ void*  context,
@@ -348,6 +249,159 @@ __PciMsiWrite(
     PciDeviceWrite(context, offset, value, width);
 }
 
+// Message interrupts need platform support, a message controller on the host
+// and a device that a driver may bind. The query reports no strategies and a
+// new reservation is refused otherwise.
+static int
+__PciMessageInterruptsAllowed(
+    _In_ PciDevice_t* device)
+{
+    return PciIsMsiAvailable() && device->Host->InterruptControllerId != UUID_INVALID &&
+        PciDeviceAllowsDriverBinding(device);
+}
+
+// Answers OSIOCTLREQUEST_PCI_INTERRUPT_QUERY: which message interrupt
+// strategies the device offers, and their capacity. The answer is cleared
+// before any check, so a refused query reports no strategies.
+static oserr_t
+__PciInterruptQuery(
+    _In_    PciDevice_t*                device,
+    _In_    struct PciConfigOperations* access,
+    _InOut_ void*                       buffer,
+    _In_    size_t                      length)
+{
+    struct PciInterruptCapabilities capabilities;
+    struct PciInterruptSupport*     support = buffer;
+    oserr_t                         status;
+
+    if (length != sizeof(struct PciInterruptSupport)) {
+        WARNING("__PciInterruptQuery: invalid query length %llu for %u:%u:%u.%u",
+            (unsigned long long)length, device->Host->Identification.Segment,
+            device->Bus, device->Slot, device->Function);
+        return OS_EINVALPARAMS;
+    }
+
+    memset(support, 0, sizeof(*support));
+
+    // Report no strategies when policy or device type prevents their use.
+    if (!__PciMessageInterruptsAllowed(device)) {
+        TRACE("__PciInterruptQuery message interrupts unavailable by policy or device type");
+        return OS_EOK;
+    }
+
+    status = PciInterruptProbe(access, &capabilities);
+    if (status == OS_ENOTSUPPORTED) {
+        TRACE("__PciInterruptQuery no message interrupt capability");
+        return OS_EOK;
+    }
+    if (status != OS_EOK) {
+        ERROR("__PciInterruptQuery: capability probe failed for %u:%u:%u.%u (%u)",
+            device->Host->Identification.Segment, device->Bus, device->Slot,
+            device->Function, status);
+        return status;
+    }
+
+    support->ControllerID = device->Host->InterruptControllerId;
+    support->MsiCapacity = capabilities.MsiCapacity;
+    support->MsixCapacity = capabilities.MsixCapacity;
+
+    if (capabilities.MsiOffset != 0) {
+        support->Strategies = INTERRUPT_STRATEGY_MSI;
+    }
+
+    // The capability can exist while its table is inaccessible. Check the
+    // BAR mapping before advertising MSI-X support.
+    if (capabilities.MsixOffset != 0) {
+        status = PciMsixDeviceProbe(device);
+        if (status != OS_EOK) {
+            WARNING("__PciInterruptQuery: MSI-X table unavailable for %u:%u:%u.%u, capability 0x%x (%u)",
+                device->Host->Identification.Segment, device->Bus, device->Slot,
+                device->Function, capabilities.MsixOffset, status);
+        } else {
+            support->Strategies |= INTERRUPT_STRATEGY_MSIX;
+        }
+    }
+    return OS_EOK;
+}
+
+// Runs OSIOCTLREQUEST_PCI_INTERRUPT: reserve, program, enable, disable or
+// release one MSI or MSI-X allocation. A device uses one strategy at a time.
+static oserr_t
+__PciInterruptOperate(
+    _In_ PciDevice_t*                device,
+    _In_ struct PciConfigOperations* access,
+    _In_ const void*                 buffer,
+    _In_ size_t                      length)
+{
+    const struct PciInterruptRequest* interrupt;
+    oserr_t                           status;
+
+    if (length != sizeof(struct PciInterruptRequest)) {
+        WARNING("__PciInterruptOperate: invalid control length %llu for %u:%u:%u.%u",
+            (unsigned long long)length, device->Host->Identification.Segment,
+            device->Bus, device->Slot, device->Function);
+        return OS_EINVALPARAMS;
+    }
+
+    interrupt = buffer;
+    if (!PciInterruptRequestIsValid(interrupt)) {
+        WARNING("__PciInterruptOperate: invalid operation %u for strategy %u on %u:%u:%u.%u",
+            interrupt->Operation, interrupt->Strategy,
+            device->Host->Identification.Segment, device->Bus, device->Slot,
+            device->Function);
+        return OS_EINVALPARAMS;
+    }
+    
+    // Release the current interrupt mode before using another. MSI and MSI-X
+    // each restore saved configuration that would overwrite the other's state.
+    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX && device->Msi.Stage != PciMsiUnused) {
+        WARNING("__PciInterruptOperate: MSI-X operation %u conflicts with active MSI on %u:%u:%u.%u",
+            interrupt->Operation, device->Host->Identification.Segment,
+            device->Bus, device->Slot, device->Function);
+        return OS_EBUSY;
+    }
+    
+    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSI && device->Msix != NULL) {
+        WARNING("__PciInterruptOperate: MSI operation %u conflicts with active MSI-X on %u:%u:%u.%u",
+            interrupt->Operation, device->Host->Identification.Segment,
+            device->Bus, device->Slot, device->Function);
+        return OS_EBUSY;
+    }
+
+    // New reservations require current platform support and an eligible device.
+    // A release must finish even if policy changed after the reservation.
+    if (interrupt->Operation == PciInterruptReserve) {
+        if (!__PciMessageInterruptsAllowed(device)) {
+            WARNING("__PciInterruptOperate: strategy %u reservation blocked by policy or type on %u:%u:%u.%u",
+                interrupt->Strategy, device->Host->Identification.Segment,
+                device->Bus, device->Slot, device->Function);
+            return OS_ENOTSUPPORTED;
+        }
+    }
+    
+    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX) {
+        status = PciMsixDeviceControl(device, interrupt);
+        if (status != OS_EOK) {
+            ERROR("__PciInterruptOperate: MSI-X operation %u failed for %u:%u:%u.%u (%u)",
+                interrupt->Operation, device->Host->Identification.Segment,
+                device->Bus, device->Slot, device->Function, status);
+            return status;
+        }
+        return OS_EOK;
+    }
+
+    status = PciMsiControl(access, &device->Msi, interrupt);
+    if (status != OS_EOK) {
+        ERROR("__PciInterruptOperate: MSI operation %u failed for %u:%u:%u.%u (%u)",
+            interrupt->Operation, device->Host->Identification.Segment,
+            device->Bus, device->Slot, device->Function, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Sorts the two interrupt requests to their handler. Both share the
+// configuration access callbacks below.
 static oserr_t
 __PciInterruptControl(
     _In_    PciDevice_t*         device,
@@ -355,11 +409,7 @@ __PciInterruptControl(
     _InOut_ void*               buffer,
     _In_    size_t              length)
 {
-    struct PciInterruptCapabilities   capabilities;
-    struct PciInterruptSupport*       support;
-    const struct PciInterruptRequest* interrupt;
-    oserr_t                           status;
-    struct PciConfigOperations        access = {
+    struct PciConfigOperations access = {
         device,
         __PciMsiRead,
         __PciMsiWrite
@@ -377,123 +427,141 @@ __PciInterruptControl(
     }
 
     if (request == OSIOCTLREQUEST_PCI_INTERRUPT_QUERY) {
-        support = buffer;
-
-        if (length != sizeof(struct PciInterruptSupport)) {
-            WARNING("__PciInterruptControl: invalid query length %llu for %u:%u:%u.%u",
-                (unsigned long long)length, device->Host->Identification.Segment,
-                device->Bus, device->Slot, device->Function);
-            return OS_EINVALPARAMS;
-        }
-
-        memset(support, 0, sizeof(*support));
-
-        // Report no strategies when policy or device type prevents their use.
-        if (!PciIsMsiAvailable() || device->Host->InterruptControllerId == UUID_INVALID ||
-            !PciDeviceAllowsDriverBinding(device)) {
-            TRACE("__PciInterruptControl message interrupts unavailable by policy or device type");
-            return OS_EOK;
-        }
-
-        status = PciInterruptProbe(&access, &capabilities);
-        if (status == OS_ENOTSUPPORTED) {
-            TRACE("__PciInterruptControl no message interrupt capability");
-            return OS_EOK;
-        }
-        if (status != OS_EOK) {
-            ERROR("__PciInterruptControl: capability probe failed for %u:%u:%u.%u (%u)",
-                device->Host->Identification.Segment, device->Bus, device->Slot,
-                device->Function, status);
-            return status;
-        }
-
-        support->ControllerID = device->Host->InterruptControllerId;
-        support->MsiCapacity = capabilities.MsiCapacity;
-        support->MsixCapacity = capabilities.MsixCapacity;
-
-        if (capabilities.MsiOffset != 0) {
-            support->Strategies = INTERRUPT_STRATEGY_MSI;
-        }
-
-        // The capability can exist while its table is inaccessible. Check the
-        // BAR mapping before advertising MSI-X support.
-        if (capabilities.MsixOffset != 0) {
-            status = PciMsixDeviceProbe(device);
-            if (status != OS_EOK) {
-                WARNING("__PciInterruptControl: MSI-X table unavailable for %u:%u:%u.%u, capability 0x%x (%u)",
-                    device->Host->Identification.Segment, device->Bus, device->Slot,
-                    device->Function, capabilities.MsixOffset, status);
-            } else {
-                support->Strategies |= INTERRUPT_STRATEGY_MSIX;
-            }
-        }
-        return OS_EOK;
+        return __PciInterruptQuery(device, &access, buffer, length);
     }
+    return __PciInterruptOperate(device, &access, buffer, length);
+}
 
-    if (length != sizeof(struct PciInterruptRequest)) {
-        WARNING("__PciInterruptControl: invalid control length %llu for %u:%u:%u.%u",
-            (unsigned long long)length, device->Host->Identification.Segment,
-            device->Bus, device->Slot, device->Function);
-        return OS_EINVALPARAMS;
-    }
+// OSIOCTLREQUEST_DEVICE_RESOURCES: copies the published I/O handles of the
+// device into the caller's buffer.
+static oserr_t
+__PciResourcesRequest(
+    _In_    PciDevice_t* device,
+    _InOut_ void*        buffer,
+    _In_    size_t       length)
+{
+    struct DeviceResources* resources = buffer;
 
-    interrupt = buffer;
-    if (!PciInterruptRequestIsValid(interrupt)) {
-        WARNING("__PciInterruptControl: invalid operation %u for strategy %u on %u:%u:%u.%u",
-            interrupt->Operation, interrupt->Strategy,
+    if (buffer == NULL || length != sizeof(struct DeviceResources)) {
+        WARNING("__PciResourcesRequest: invalid resources buffer for %u:%u:%u.%u, length %llu",
             device->Host->Identification.Segment, device->Bus, device->Slot,
-            device->Function);
+            device->Function, (unsigned long long)length);
         return OS_EINVALPARAMS;
     }
     
-    // Release the current interrupt mode before using another. MSI and MSI-X
-    // each restore saved configuration that would overwrite the other's state.
-    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX && device->Msi.Stage != PciMsiUnused) {
-        WARNING("__PciInterruptControl: MSI-X operation %u conflicts with active MSI on %u:%u:%u.%u",
-            interrupt->Operation, device->Host->Identification.Segment,
-            device->Bus, device->Slot, device->Function);
-        return OS_EBUSY;
-    }
-    
-    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSI && device->Msix != NULL) {
-        WARNING("__PciInterruptControl: MSI operation %u conflicts with active MSI-X on %u:%u:%u.%u",
-            interrupt->Operation, device->Host->Identification.Segment,
-            device->Bus, device->Slot, device->Function);
-        return OS_EBUSY;
-    }
-
-    // New reservations require current platform support and an eligible device.
-    // A release must finish even if policy changed after the reservation.
-    if (interrupt->Operation == PciInterruptReserve) {
-        if (!PciIsMsiAvailable() || device->Host->InterruptControllerId == UUID_INVALID ||
-            !PciDeviceAllowsDriverBinding(device)) {
-            WARNING("__PciInterruptControl: strategy %u reservation blocked by policy or type on %u:%u:%u.%u",
-                interrupt->Strategy, device->Host->Identification.Segment,
-                device->Bus, device->Slot, device->Function);
-            return OS_ENOTSUPPORTED;
+    memset(resources, 0, sizeof(struct DeviceResources));
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+        if (device->PublishedIo[i].Id != UUID_INVALID) {
+            resources->Registers[resources->Count++] = device->PublishedIo[i];
         }
-    }
-    
-    if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX) {
-        status = PciMsixDeviceControl(device, interrupt);
-        if (status != OS_EOK) {
-            ERROR("__PciInterruptControl: MSI-X operation %u failed for %u:%u:%u.%u (%u)",
-                interrupt->Operation, device->Host->Identification.Segment,
-                device->Bus, device->Slot, device->Function, status);
-            return status;
-        }
-        return OS_EOK;
-    }
-
-    status = PciMsiControl(&access, &device->Msi, interrupt);
-    if (status != OS_EOK) {
-        ERROR("__PciInterruptControl: MSI operation %u failed for %u:%u:%u.%u (%u)",
-            interrupt->Operation, device->Host->Identification.Segment,
-            device->Bus, device->Slot, device->Function, status);
-        return status;
     }
     return OS_EOK;
 }
+
+// OSIOCTLREQUEST_DEVICE_SET_STAGE: every stage enables memory decoding, and
+// DeviceStart also enables the device and bus mastering.
+static oserr_t
+__PciStageRequest(
+    _In_ PciDevice_t* device,
+    _In_ void*        buffer,
+    _In_ size_t       length)
+{
+    struct OSIOCtlBusControl stageControl = { 0 };
+    enum DeviceStage         stage;
+    oserr_t                  status;
+
+    if (buffer == NULL || length != sizeof(stage)) {
+        WARNING("__PciStageRequest: invalid activation buffer for %u:%u:%u.%u, length %llu",
+            device->Host->Identification.Segment, device->Bus, device->Slot,
+            device->Function, (unsigned long long)length);
+        return OS_EINVALPARAMS;
+    }
+    
+    stage = *(enum DeviceStage*)buffer;
+    if (stage != DevicePrepare && stage != DeviceStart && stage != DeviceStop) {
+        WARNING("__PciStageRequest: invalid activation stage %u for %u:%u:%u.%u",
+            stage, device->Host->Identification.Segment, device->Bus,
+            device->Slot, device->Function);
+        return OS_EINVALPARAMS;
+    }
+    
+    stageControl.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
+    if (stage == DeviceStart) {
+        stageControl.Flags |= DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE;
+    }
+
+    PciCriticalSectionEnter();
+    status = __PciSetBusControl(device, &stageControl);
+    PciCriticalSectionLeave();
+    return status;
+}
+
+// OSIOCTLREQUEST_BUS_CONTROL: changes the command register of the device.
+static oserr_t
+__PciBusControlRequest(
+    _In_ PciDevice_t* device,
+    _In_ void*        buffer,
+    _In_ size_t       length)
+{
+    oserr_t status;
+
+    if (buffer == NULL || length < sizeof(struct OSIOCtlBusControl)) {
+        WARNING("__PciBusControlRequest: invalid bus-control buffer for %u:%u:%u.%u, length %llu",
+            device->Host->Identification.Segment, device->Bus, device->Slot,
+            device->Function, (unsigned long long)length);
+        return OS_EINVALPARAMS;
+    }
+
+    // Bus control changes the same command register used by interrupt setup.
+    PciCriticalSectionEnter();
+    status = __PciSetBusControl(device, buffer);
+    PciCriticalSectionLeave();
+    return status;
+}
+
+// Sorts a request for one PCI function to its handler. Each handler checks
+// its own buffer. Requests that touch the configuration space run inside the
+// PCI critical section.
+static oserr_t
+__PciBusControl(
+    _In_ void*               context,
+    _In_ uuid_t              principal,
+    _In_ enum OSIOCtlRequest request,
+    _In_ void*               buffer,
+    _In_ size_t              length)
+{
+    PciDevice_t* device = context;
+    oserr_t      status;
+
+    (void)principal;
+
+    switch (request) {
+        case OSIOCTLREQUEST_DEVICE_RESOURCES:
+            return __PciResourcesRequest(device, buffer, length);
+
+        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
+            return __PciStageRequest(device, buffer, length);
+
+        case OSIOCTLREQUEST_PCI_INTERRUPT_QUERY:
+        case OSIOCTLREQUEST_PCI_INTERRUPT:
+            // Hold the register access lock during interrupt setup so another
+            // request cannot change the device configuration at the same time.
+            PciCriticalSectionEnter();
+            status = __PciInterruptControl(device, request, buffer, length);
+            PciCriticalSectionLeave();
+            return status;
+
+        case OSIOCTLREQUEST_BUS_CONTROL:
+            return __PciBusControlRequest(device, buffer, length);
+
+        default:
+            WARNING("__PciBusControl: unsupported request %u for %u:%u:%u.%u",
+                request, device->Host->Identification.Segment, device->Bus,
+                device->Slot, device->Function);
+            return OS_ENOTSUPPORTED;
+    }
+}
+
 
 static oserr_t
 __PciBusAccessRegister(

@@ -98,38 +98,56 @@ enum PlatformBinding {
 };
 
 /**
- * @brief Published firmware node and its runtime state.
- * Resources stores memory-mapped I/O handles. Preparation stores dependency tokens.
- * Stop can release dependencies only after IRQ and DMA references are released.
- * Controller is set while the device works as a GPIO or clock controller for
- * other devices. Binding says whether the device is held back from its driver.
- * SupplyManaged has a bit set for each supply plan entry that the driver runs
- * itself (DeviceSupplyManage), and SupplyPrincipal is that driver. A prepare
- * by another process clears the bits. Removal of the device clears them too.
- * Plan holds the PlanCount entries of the device's dependency plan, decoded
- * once when the bus collected the device (lifecycle/plan.c). PlanStatus is
- * the result of that decode, and Plan is valid only when it is OS_EOK. These
- * three do not change after collection, so they can be read without the lock.
- * Hold Bus->Lock when accessing the other fields.
+ * @brief Published firmware node and its runtime state. The fields are grouped
+ * by the file that writes them. Hold Bus->Lock when accessing them, except for
+ * the two groups that do not change after collection.
  */
 struct PlatformEntry {
+    // lifecycle/collect.c, when the bus collects the device. They do not
+    // change afterwards.
     struct PlatformEntry*         Next;
     struct PlatformBus*           Bus;
     PlatformDevice_t              Firmware;
     uint32_t                      ParentNode;
     int                           IsBus;
-    uuid_t                        DeviceId;
-    struct DeviceResources        Resources;
-    struct PlatformPreparation*   Preparation;
-    uint32_t                      DmaReferences;
-    struct PlatformInterruptLease Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
-    struct PlatformController*    Controller;
-    enum PlatformBinding          Binding;
-    uint32_t                      SupplyManaged;
-    uuid_t                        SupplyPrincipal;
+
+    // lifecycle/plan.c, once when the bus collects the device. Plan holds the
+    // PlanCount entries of the device's dependency plan. PlanStatus is the
+    // result of the decode, and Plan is valid only when it is OS_EOK. These do
+    // not change after collection, so they can be read without the lock.
     struct FdtPlatformDependency* Plan;
     uint32_t                      PlanCount;
     oserr_t                       PlanStatus;
+
+    // lifecycle/bus.c at publication, and lifecycle/waiting.c when a waiting
+    // device is released. Binding says whether the device is held back from
+    // its driver.
+    uuid_t                        DeviceId;
+    enum PlatformBinding          Binding;
+
+    // requests/device.c: the memory-mapped I/O handles of the device.
+    struct DeviceResources        Resources;
+
+    // requests/prepare.c: the dependency tokens. Stop can release them only
+    // after interrupt leases and DMA references are released.
+    struct PlatformPreparation*   Preparation;
+
+    // requests/dma.c: grants from PlatformPrepareDma not released yet.
+    uint32_t                      DmaReferences;
+
+    // requests/interrupts.c: one lease per interrupt source.
+    struct PlatformInterruptLease Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
+
+    // controller/controller.c: set while the device works as a GPIO or clock
+    // controller for other devices.
+    struct PlatformController*    Controller;
+
+    // requests/supply.c: SupplyManaged has a bit set for each supply plan
+    // entry that the driver runs itself (DeviceSupplyManage), and
+    // SupplyPrincipal is that driver. A prepare by another process clears the
+    // bits. Removal of the device clears them too.
+    uint32_t                      SupplyManaged;
+    uuid_t                        SupplyPrincipal;
 };
 
 /**
@@ -142,6 +160,23 @@ enum PlatformBusState {
     // refused, because the device records may be freed.
     PlatformBusRemoving
 };
+
+/**
+ * Locking rule of the platform bus. Every function declared in
+ * bus/platform expects Bus->Lock to be held, unless its documentation says
+ * "Takes Bus->Lock itself." (then the caller must not hold it) or "Needs no
+ * lock." The suffix Locked marks only the form that expects the lock, where
+ * a function also exists in a form that takes the lock itself.
+ *
+ * Lock order, as the code takes the locks:
+ * 1. The DMA lock (core/dma.c) is taken before Bus->Lock.
+ * 2. The driver list lock (core/drivers.c) is never taken while Bus->Lock is
+ *    held.
+ * 3. Requests to a controller driver (controller/calls.h) are made with
+ *    Bus->Lock held, often under the DMA lock too, so every request has a
+ *    deadline and a controller driver must never call deviced while it
+ *    handles one. See docs/device-controllers.md.
+ */
 
 /**
  * @brief Platform device records, publication group and firmware tree.

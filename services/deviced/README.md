@@ -30,8 +30,9 @@ order the table lists them.
 `include/` holds the headers that every part uses: the device registry
 (`devices.h`), the operations a bus offers for one device (`device-bus.h`), the
 driver manifest and the questions a bus asks about the list of drivers
-(`drivers.h`), the DMA description of a device (`dma-types.h`) and the result
-of a startup step (`startup.h`).
+(`drivers.h`), the DMA description of a device (`dma-types.h`), the result
+of a startup step (`startup.h`) and the time points that deviced sleeps until
+(`time-point.h`).
 
 `core/` works the same for every bus. Bus code uses three of its headers,
 `core/publication.h`, `core/io.h` and `core/dma.h`. The other headers in
@@ -90,8 +91,8 @@ In `tree/`, each source implements the header with the same name.
 
 `bus/platform/` handles the devices that the device tree describes directly.
 Code outside the folder includes only `platform.h`. `records.h` holds the
-records of the bus and of each device, and `timespec.h` the time arithmetic
-for its deadlines. The sources sit in four folders by role.
+records of the bus and of each device, and the locking rule of the folder. The
+sources sit in four folders by role.
 
 | Files | What they hold |
 |---|---|
@@ -107,7 +108,7 @@ for its deadlines. The sources sit in four folders by role.
 | `owners/regulator.c` | The supply owners of `regulator-fixed` and `regulator-gpio` nodes. They change the hardware. |
 | `controller/controller.c` | A device that works as a GPIO or clock controller for others. `record.h` is its record, for this folder only. |
 | `controller/clock-owner.c`, `controller/gpio.c` | The clock owner and the GPIO lines that such a controller offers inside deviced. They change the hardware. |
-| `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. |
+| `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines and the clock owner reach the driver only through it. |
 
 `bus/rp1/` handles the RP1, a PCI function that holds platform devices.
 

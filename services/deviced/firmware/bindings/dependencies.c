@@ -123,6 +123,41 @@ __PlatformDependencyAppend(
     return OS_EOK;
 }
 
+// Checks a clock reference. A fixed clock must have a valid rate and no
+// argument cells. It is marked Fixed when nothing else gates it, so it needs
+// no owner. Returns OS_EINVALPARAMS for a bad fixed clock.
+static oserr_t
+__PlatformCheckClock(
+    _In_    const struct FdtResources*    resource,
+    _In_    uint32_t                      count,
+    _InOut_ struct FdtPlatformDependency* dependency)
+{
+    uint32_t rate;
+    oserr_t  status;
+
+    // OS_ENOENT means the clock is not a fixed one. The rate is not
+    // kept here. It only has to be valid, so a driver can read it later.
+    status = FdtFixedClockRate(&resource->View, &rate);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        FDT_DECODE_ERROR("__PlatformCheckClock: fixed-clock %u has no usable rate (%u)",
+                         resource->NodeOffset, status);
+        return OS_EINVALPARAMS;
+    }
+
+    if (status == OS_EOK && count != 0) {
+        FDT_DECODE_ERROR("__PlatformCheckClock: fixed-clock %u is named with %u cells, expected none",
+                         resource->NodeOffset, count);
+        return OS_EINVALPARAMS;
+    }
+
+    // A fixed clock needs no runtime control only when it has no gates
+    // or dependencies. GPIO-gated and programmable clocks need a driver.
+    if (status == OS_EOK && !__PlatformHasManagedProperties(&resource->View)) {
+        dependency->Fixed = 1;
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __PlatformReferences(
     _In_    const struct FdtTree*           tree,
@@ -191,27 +226,9 @@ __PlatformReferences(
         }
 
         if (kind == FdtPlatformClock) {
-            uint32_t rate;
-
-            // OS_ENOENT means the clock is not a fixed one. The rate is not
-            // kept here. It only has to be valid, so a driver can read it later.
-            status = FdtFixedClockRate(&resource.View, &rate);
-            if (status != OS_EOK && status != OS_ENOENT) {
-                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u has no usable rate (%u)",
-                                 resource.NodeOffset, status);
-                return OS_EINVALPARAMS;
-            }
-
-            if (status == OS_EOK && count != 0) {
-                FDT_DECODE_ERROR("__PlatformReferences: fixed-clock %u is named with %u cells, expected none",
-                                 resource.NodeOffset, count);
-                return OS_EINVALPARAMS;
-            }
-
-            // A fixed clock needs no runtime control only when it has no gates
-            // or dependencies. GPIO-gated and programmable clocks need a driver.
-            if (status == OS_EOK && !__PlatformHasManagedProperties(&resource.View)) {
-                dependency.Fixed = 1;
+            status = __PlatformCheckClock(&resource, count, &dependency);
+            if (status != OS_EOK) {
+                return status;
             }
         }
 
@@ -397,6 +414,143 @@ __PlatformPins(
     return OS_EOK;
 }
 
+// Refuses a node with a GPIO or PHY property that needs a driver. Reset
+// lines of a validated Ethernet MAC or PHY are allowed, and input lines only
+// have to decode. Returns OS_ENOTSUPPORTED for a property that needs a driver.
+static oserr_t
+__PlatformCheckProperties(
+    _In_ const struct FdtTree*      tree,
+    _In_ const struct FdtResources* resource,
+    _In_ int                        ethernetPhy,
+    _In_ int                        hasEthernet)
+{
+    oserr_t status;
+
+    // GPIO-controlled resets, enables, and legacy PHY references require a
+    // driver that understands their binding before the device can start.
+    for (size_t i = 0; i < resource->View.PropertyCount; i++) {
+        const char* name = resource->View.Properties[i].Name;
+        size_t      nameLength = strlen(name);
+
+        // The Ethernet parser has checked these reset descriptions. Reject
+        // other GPIO uses until their setup is supported.
+        if (ethernetPhy && !strcmp(name, "reset-gpios")) {
+            continue;
+        }
+
+        if (hasEthernet && (!strcmp(name, "phy-handle") || !strcmp(name, "phy-reset-gpios"))) {
+            continue;
+        }
+
+        // A line the driver only reads needs no setup. Its references must
+        // still decode.
+        if (__PlatformIsInputLine(name)) {
+            status = __PlatformInputLine(tree, resource, name);
+            if (status != OS_EOK) {
+                return status;
+            }
+            continue;
+        }
+
+        if (!strcmp(name, "gpios") || !strcmp(name, "phy-handle") || !strcmp(name, "usb-phy")) {
+            FDT_DECODE_ERROR("__PlatformCheckProperties: node %u property %s needs a driver",
+                             resource->NodeOffset, name);
+            return OS_ENOTSUPPORTED;
+        }
+        
+        if (nameLength >= 6 && !strcmp(name + nameLength - 6, "-gpios")) {
+            FDT_DECODE_ERROR("__PlatformCheckProperties: node %u property %s needs a driver",
+                             resource->NodeOffset, name);
+            return OS_ENOTSUPPORTED;
+        }
+    }
+    return OS_EOK;
+}
+
+// Records the dependencies of one node in the order runtime setup uses them.
+// The plan keeps the entries added before a failure.
+static oserr_t
+__PlatformRecordDependencies(
+    _In_    const struct FdtTree*           tree,
+    _In_    const struct FdtResources*      resource,
+    _InOut_ struct FdtPlatformDependencies* plan)
+{
+    oserr_t status;
+
+    // Record power and supplies before clocks, resets and pin settings. Runtime
+    // setup follows this order, and cleanup releases the list in reverse.
+    status = __PlatformReferences(
+        tree,
+        resource,
+        "power-domains",
+        "#power-domain-cells",
+        FdtPlatformPower,
+        plan
+    );
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u power domains rejected (%u)",
+                         resource->NodeOffset, status);
+        return status;
+    }
+
+    status = __PlatformSupplies(tree, resource, plan);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u supplies rejected (%u)",
+                         resource->NodeOffset, status);
+        return status;
+    }
+
+    status = __PlatformReferences(
+        tree,
+        resource,
+        "clocks",
+        "#clock-cells",
+        FdtPlatformClock,
+        plan
+    );
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u clocks rejected (%u)",
+                         resource->NodeOffset, status);
+        return status;
+    }
+
+    status = __PlatformReferences(
+        tree,
+        resource,
+        "resets",
+        "#reset-cells",
+        FdtPlatformReset,
+        plan
+    );
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u resets rejected (%u)",
+                         resource->NodeOffset, status);
+        return status;
+    }
+
+    status = __PlatformPins(tree, resource, plan);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u pin control rejected (%u)",
+                         resource->NodeOffset, status);
+        return status;
+    }
+
+    status = __PlatformReferences(
+        tree,
+        resource,
+        "phys",
+        "#phy-cells",
+        FdtPlatformPhy,
+        plan
+    );
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u phys rejected (%u)",
+                         resource->NodeOffset, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __PlatformNodeDependencies(
     _In_    const struct FdtTree*           tree,
@@ -437,114 +591,15 @@ __PlatformNodeDependencies(
         hasEthernet = 1;
     }
 
-    // GPIO-controlled resets, enables, and legacy PHY references require a
-    // driver that understands their binding before the device can start.
-    for (size_t i = 0; i < resource->View.PropertyCount; i++) {
-        const char* name = resource->View.Properties[i].Name;
-        size_t      nameLength = strlen(name);
-
-        // The Ethernet parser has checked these reset descriptions. Reject
-        // other GPIO uses until their setup is supported.
-        if (ethernetPhy && !strcmp(name, "reset-gpios")) {
-            continue;
-        }
-
-        if (hasEthernet && (!strcmp(name, "phy-handle") || !strcmp(name, "phy-reset-gpios"))) {
-            continue;
-        }
-
-        // A line the driver only reads needs no setup. Its references must
-        // still decode.
-        if (__PlatformIsInputLine(name)) {
-            status = __PlatformInputLine(tree, resource, name);
-            if (status != OS_EOK) {
-                return status;
-            }
-            continue;
-        }
-
-        if (!strcmp(name, "gpios") || !strcmp(name, "phy-handle") || !strcmp(name, "usb-phy")) {
-            FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u property %s needs a driver",
-                             resource->NodeOffset, name);
-            return OS_ENOTSUPPORTED;
-        }
-        
-        if (nameLength >= 6 && !strcmp(name + nameLength - 6, "-gpios")) {
-            FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u property %s needs a driver",
-                             resource->NodeOffset, name);
-            return OS_ENOTSUPPORTED;
-        }
-    }
-    
-    // Record power and supplies before clocks, resets and pin settings. Runtime
-    // setup follows this order, and cleanup releases the list in reverse.
-    status = __PlatformReferences(
-        tree,
-        resource,
-        "power-domains",
-        "#power-domain-cells",
-        FdtPlatformPower,
-        plan
-    );
+    // Check every property for a binding that needs a driver, then record
+    // the dependencies. The Ethernet MDIO and PHY nodes come last.
+    status = __PlatformCheckProperties(tree, resource, ethernetPhy, hasEthernet);
     if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u power domains rejected (%u)",
-                         resource->NodeOffset, status);
         return status;
     }
 
-    status = __PlatformSupplies(tree, resource, plan);
+    status = __PlatformRecordDependencies(tree, resource, plan);
     if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u supplies rejected (%u)",
-                         resource->NodeOffset, status);
-        return status;
-    }
-
-    status = __PlatformReferences(
-        tree,
-        resource,
-        "clocks",
-        "#clock-cells",
-        FdtPlatformClock,
-        plan
-    );
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u clocks rejected (%u)",
-                         resource->NodeOffset, status);
-        return status;
-    }
-
-    status = __PlatformReferences(
-        tree,
-        resource,
-        "resets",
-        "#reset-cells",
-        FdtPlatformReset,
-        plan
-    );
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u resets rejected (%u)",
-                         resource->NodeOffset, status);
-        return status;
-    }
-
-    status = __PlatformPins(tree, resource, plan);
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u pin control rejected (%u)",
-                         resource->NodeOffset, status);
-        return status;
-    }
-
-    status = __PlatformReferences(
-        tree,
-        resource,
-        "phys",
-        "#phy-cells",
-        FdtPlatformPhy,
-        plan
-    );
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u phys rejected (%u)",
-                         resource->NodeOffset, status);
         return status;
     }
 

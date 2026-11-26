@@ -133,48 +133,115 @@ __BcmMipController(
     return OS_EOK;
 }
 
-oserr_t
-FdtResolvePciDependencies(
-    _In_  const struct FdtPciHost*   host,
-    _Out_ struct FdtPciDependencies* dependencies)
+// Checks the RESCAL calibration block reference and records its registers.
+// Nothing is recorded on failure.
+static oserr_t
+__ResolveRescal(
+    _In_    const struct FdtResources*  resource,
+    _InOut_ struct FdtPciDependencies* result)
 {
-    struct FdtResources       resource;
-    uint32_t                  clockFrequency = 0;
-    struct FdtPciDependencies result = { 0 };
-    const uint8_t*            arguments;
-    uint32_t                  offset = 0;
-    uint32_t                  index = 0;
-    uint32_t                  names;
-    uint32_t                  rescal;
-    uint32_t                  bridge;
-    int                       clockNameMatches;
-    oserr_t                   status;
+    // The calibration block has no reset number and needs at
+    // least three 32-bit registers.
+    if (resource->RegisterStatus != OS_EOK) {
+        ERROR("__ResolveRescal rescal registers invalid: %u", resource->RegisterStatus);
+        return OS_ENOTSUPPORTED;
+    }
 
-    TRACE("FdtResolvePciDependencies(host=%p)", host);
+    if (!FdtCompatible(&resource->View, "brcm,bcm7216-pcie-sata-rescal")) {
+        WARNING("__ResolveRescal unsupported rescal controller %u", resource->Phandle);
+        return OS_ENOTSUPPORTED;
+    }
 
-    // Collect the reset controls and clock needed by this host from firmware.
-    // Build a temporary result so the caller never receives a partial answer.
-    if (host == NULL || dependencies == NULL) {
-        WARNING("FdtResolvePciDependencies missing host or output");
+    if (resource->ResetCells != 0 || resource->PhysicalLength < 12) {
+        ERROR("__ResolveRescal rescal cells or register length invalid");
+        return OS_ENOTSUPPORTED;
+    }
+    result->ResetBase = resource->PhysicalBase;
+    result->ResetLength = resource->PhysicalLength;
+    return OS_EOK;
+}
+
+// Checks the bridge reset reference and records its controller, registers
+// and reset number. The reset number may be recorded before a later check fails.
+static oserr_t
+__ResolveBridgeReset(
+    _In_    const struct FdtResources*  resource,
+    _In_    const uint8_t*              arguments,
+    _InOut_ struct FdtPciDependencies* result)
+{
+    // Bridge reset entries carry one reset number. Its registers
+    // are arranged in complete groups of 0x18 bytes.
+    if (resource->RegisterStatus != OS_EOK) {
+        ERROR("__ResolveBridgeReset bridge reset registers invalid: %u",
+            resource->RegisterStatus);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (!FdtCompatible(&resource->View, "brcm,brcmstb-reset")) {
+        WARNING("__ResolveBridgeReset unsupported bridge reset controller %u",
+            resource->Phandle);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (resource->ResetCells != 1 || resource->PhysicalLength < 0x18) {
+        ERROR("__ResolveBridgeReset invalid bridge reset cells or register length");
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (resource->PhysicalLength % 0x18) {
+        ERROR("__ResolveBridgeReset bridge reset banks are truncated");
+        return OS_ENOTSUPPORTED;
+    }
+
+    result->BridgeResetId = FdtReadBe32(arguments);
+    // Each group of 32 reset signals uses six 32-bit registers:
+    // SET, CLEAR, STATUS, and three reserved locations. Counting
+    // only SET/CLEAR would allow reset IDs beyond the mapped range.
+    if (result->BridgeResetId / 32 >= resource->PhysicalLength / 0x18) {
+        ERROR("__ResolveBridgeReset bridge reset ID %u is outside the register range",
+            result->BridgeResetId);
         return OS_EINVALPARAMS;
     }
+
+    result->BridgeResetController = resource->Phandle;
+    result->BridgeResetBase = resource->PhysicalBase;
+    result->BridgeResetLength = resource->PhysicalLength;
+    return OS_EOK;
+}
+
+// Decodes the "resets" references of the host. Each must be the RESCAL
+// block or the bridge reset, as "reset-names" says. A host without resets
+// must not name any. A partly filled result is left on failure.
+static oserr_t
+__ResolveResets(
+    _In_    const struct FdtPciHost*   host,
+    _InOut_ struct FdtPciDependencies* result)
+{
+    struct FdtResources resource;
+    const uint8_t*      arguments;
+    uint32_t            offset = 0;
+    uint32_t            index = 0;
+    uint32_t            names;
+    uint32_t            rescal;
+    uint32_t            bridge;
+    oserr_t             status;
 
     if (host->Resets != NULL) {
         // Reset references are stored as whole 32-bit values.
         if (host->ResetsLength == 0 || (host->ResetsLength & 3)) {
-            ERROR("FdtResolvePciDependencies invalid resets length %u", host->ResetsLength);
+            ERROR("__ResolveResets invalid resets length %u", host->ResetsLength);
             return OS_EINVALPARAMS;
         }
 
         status = FdtNameIndex(host->ResetNames, host->ResetNamesLength, "rescal", &rescal, &names);
         if (status != OS_EOK && status != OS_ENOENT) {
-            ERROR("FdtResolvePciDependencies rescal name lookup failed: %u", status);
+            ERROR("__ResolveResets rescal name lookup failed: %u", status);
             return status;
         }
 
         status = FdtNameIndex(host->ResetNames, host->ResetNamesLength, "bridge", &bridge, &names);
         if (status != OS_EOK && status != OS_ENOENT) {
-            ERROR("FdtResolvePciDependencies bridge name lookup failed: %u", status);
+            ERROR("__ResolveResets bridge name lookup failed: %u", status);
             return status;
         }
 
@@ -192,99 +259,66 @@ FdtResolvePciDependencies(
                 &arguments
             );
             if (status != OS_EOK) {
-                ERROR("FdtResolvePciDependencies reset reference %u failed: %u", index, status);
+                ERROR("__ResolveResets reset reference %u failed: %u", index, status);
                 return status;
             }
 
             if (index == rescal) {
-                // The calibration block has no reset number and needs at
-                // least three 32-bit registers.
-                if (resource.RegisterStatus != OS_EOK) {
-                    ERROR("FdtResolvePciDependencies rescal registers invalid: %u", resource.RegisterStatus);
-                    return OS_ENOTSUPPORTED;
+                status = __ResolveRescal(&resource, result);
+                if (status != OS_EOK) {
+                    return status;
                 }
-
-                if (!FdtCompatible(&resource.View, "brcm,bcm7216-pcie-sata-rescal")) {
-                    WARNING("FdtResolvePciDependencies unsupported rescal controller %u", resource.Phandle);
-                    return OS_ENOTSUPPORTED;
-                }
-
-                if (resource.ResetCells != 0 || resource.PhysicalLength < 12) {
-                    ERROR("FdtResolvePciDependencies rescal cells or register length invalid");
-                    return OS_ENOTSUPPORTED;
-                }
-                result.ResetBase = resource.PhysicalBase;
-                result.ResetLength = resource.PhysicalLength;
             } else if (index == bridge) {
-                // Bridge reset entries carry one reset number. Its registers
-                // are arranged in complete groups of 0x18 bytes.
-                if (resource.RegisterStatus != OS_EOK) {
-                    ERROR("FdtResolvePciDependencies bridge reset registers invalid: %u",
-                        resource.RegisterStatus);
-                    return OS_ENOTSUPPORTED;
+                status = __ResolveBridgeReset(&resource, arguments, result);
+                if (status != OS_EOK) {
+                    return status;
                 }
-
-                if (!FdtCompatible(&resource.View, "brcm,brcmstb-reset")) {
-                    WARNING("FdtResolvePciDependencies unsupported bridge reset controller %u",
-                        resource.Phandle);
-                    return OS_ENOTSUPPORTED;
-                }
-
-                if (resource.ResetCells != 1 || resource.PhysicalLength < 0x18) {
-                    ERROR("FdtResolvePciDependencies invalid bridge reset cells or register length");
-                    return OS_ENOTSUPPORTED;
-                }
-
-                if (resource.PhysicalLength % 0x18) {
-                    ERROR("FdtResolvePciDependencies bridge reset banks are truncated");
-                    return OS_ENOTSUPPORTED;
-                }
-
-                result.BridgeResetId = FdtReadBe32(arguments);
-                // Each group of 32 reset signals uses six 32-bit registers:
-                // SET, CLEAR, STATUS, and three reserved locations. Counting
-                // only SET/CLEAR would allow reset IDs beyond the mapped range.
-                if (result.BridgeResetId / 32 >= resource.PhysicalLength / 0x18) {
-                    ERROR("FdtResolvePciDependencies bridge reset ID %u is outside the register range",
-                        result.BridgeResetId);
-                    return OS_EINVALPARAMS;
-                }
-
-                result.BridgeResetController = resource.Phandle;
-                result.BridgeResetBase = resource.PhysicalBase;
-                result.BridgeResetLength = resource.PhysicalLength;
             } else {
-                WARNING("FdtResolvePciDependencies unsupported reset reference %u", index);
+                WARNING("__ResolveResets unsupported reset reference %u", index);
                 return OS_ENOTSUPPORTED;
             }
 
             index++;
         }
         if (index != names) {
-            ERROR("FdtResolvePciDependencies reset names (%u) do not match references (%u)", names, index);
+            ERROR("__ResolveResets reset names (%u) do not match references (%u)", names, index);
             return OS_EINVALPARAMS;
         }
     } else if (host->ResetNamesLength) {
         // Names without matching reset references cannot be applied safely.
-        ERROR("FdtResolvePciDependencies reset names supplied without reset references");
+        ERROR("__ResolveResets reset names supplied without reset references");
         return OS_EINVALPARAMS;
     }
+    return OS_EOK;
+}
+
+// Decodes the one reference clock of the host, which must be a fixed clock
+// named sw_pcie. The frequency is recorded only on success.
+static oserr_t
+__ResolveClock(
+    _In_    const struct FdtPciHost*   host,
+    _InOut_ struct FdtPciDependencies* result)
+{
+    struct FdtResources resource;
+    uint32_t            clockFrequency = 0;
+    int                 clockNameMatches;
+    oserr_t             status;
 
     if (host->Clocks != NULL) {
         // This driver supports one clock input, identified by the name sw_pcie.
         if (host->ClocksLength != 4 || host->ClockNamesLength != 8) {
-            WARNING("FdtResolvePciDependencies requires one sw_pcie clock");
+            WARNING("__ResolveClock requires one sw_pcie clock");
             return OS_ENOTSUPPORTED;
         }
 
         if (host->ClockNames == NULL) {
-            WARNING("FdtResolvePciDependencies clock name is missing");
+            WARNING("__ResolveClock clock name is missing");
             return OS_ENOTSUPPORTED;
         }
 
         clockNameMatches = memcmp(host->ClockNames, "sw_pcie", 8) == 0;
         if (!clockNameMatches) {
-            WARNING("FdtResolvePciDependencies clock is not named sw_pcie");
+            WARNING("__ResolveClock clock is not named sw_pcie");
             return OS_ENOTSUPPORTED;
         }
 
@@ -294,22 +328,52 @@ FdtResolvePciDependencies(
             &resource
         );
         if (status != OS_EOK) {
-            ERROR("FdtResolvePciDependencies clock source lookup failed: %u", status);
+            ERROR("__ResolveClock clock source lookup failed: %u", status);
             return status;
         }
 
         // The clock must have a fixed frequency and take no argument cells.
         status = FdtFixedClockRate(&resource.View, &clockFrequency);
         if (status != OS_EOK) {
-            WARNING("FdtResolvePciDependencies clock source is not a usable fixed clock: %u", status);
+            WARNING("__ResolveClock clock source is not a usable fixed clock: %u", status);
             return OS_ENOTSUPPORTED;
         }
 
         if (!resource.HasClockCells || resource.ClockCells != 0) {
-            WARNING("FdtResolvePciDependencies clock source must declare zero clock cells");
+            WARNING("__ResolveClock clock source must declare zero clock cells");
             return OS_ENOTSUPPORTED;
         }
-        result.ClockFrequency = clockFrequency;
+        result->ClockFrequency = clockFrequency;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+FdtResolvePciDependencies(
+    _In_  const struct FdtPciHost*   host,
+    _Out_ struct FdtPciDependencies* dependencies)
+{
+    struct FdtPciDependencies result = { 0 };
+    oserr_t                   status;
+
+    TRACE("FdtResolvePciDependencies(host=%p)", host);
+
+    // Collect the reset controls and clock needed by this host from firmware.
+    // Build a temporary result so the caller never receives a partial answer.
+    if (host == NULL || dependencies == NULL) {
+        WARNING("FdtResolvePciDependencies missing host or output");
+        return OS_EINVALPARAMS;
+    }
+
+    // Reset controls first, then the reference clock. Both only read firmware.
+    status = __ResolveResets(host, &result);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __ResolveClock(host, &result);
+    if (status != OS_EOK) {
+        return status;
     }
     *dependencies = result;
     return OS_EOK;

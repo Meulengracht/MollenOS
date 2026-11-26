@@ -38,6 +38,7 @@
 #include <internal/_utils.h>
 #include <os/usched/job.h>
 #include <time.h>
+#include <time-point.h>
 
 #include <sys_device_service_server.h>
 #include <ctt_driver_service_client.h>
@@ -111,7 +112,7 @@ __RecoverDeviceStartup(
     // One service job retries startup. Sleeping lets device requests and driver
     // discovery run between attempts, even when startup keeps failing.
     while (!usched_is_cancelled(cancellationToken)) {
-        status = timespec_get(&deadline, TIME_UTC);
+        status = DmTimeFromNow((uint64_t)delay * DM_USEC_PER_SEC, &deadline);
         if (status != TIME_UTC) {
             ERROR(
                 "__RecoverDeviceStartup: timespec_get could not read the UTC clock (%i)",
@@ -120,7 +121,6 @@ __RecoverDeviceStartup(
             return;
         }
 
-        deadline.tv_sec += delay;
         status = usched_job_sleep(&deadline);
         if (status != 0) {
             ERROR(

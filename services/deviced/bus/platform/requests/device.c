@@ -74,21 +74,31 @@ __PlatformRelease(
     // controller, end that now, so no more requests go to its driver. Then
     // release what a driver that never called DeviceStop left prepared.
     usched_mtx_lock(&entry->Bus->Lock);
-    PlatformControllerEndLocked(entry);
-    PlatformPreparationEndLocked(entry);
+    PlatformControllerEnd(entry);
+    PlatformPreparationEnd(entry);
     usched_mtx_unlock(&entry->Bus->Lock);
 
     // Saved IDs and I/O handles stay with the bus until PlatformBusDestroy succeeds.
     atomic_fetch_sub(&entry->Bus->References, 1);
 }
 
+// Creates the memory handles of the device's register ranges and copies
+// the resource list to buffer. Handles made before a failure stay in the
+// inventory, and a later request continues from there.
 static oserr_t
 __PlatformResources(
-    _InOut_ struct PlatformEntry*   entry,
-    _Out_   struct DeviceResources* resources)
+    _InOut_ struct PlatformEntry* entry,
+    _Out_   void*                 buffer,
+    _In_    size_t                length)
 {
     const struct PlatformRegister* range;
     oserr_t                        status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceResources)) {
+        ERROR("__PlatformResources: node %u has invalid resources buffer %p length %zu (%u)",
+              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
 
     // A previous request may have created some or all of the memory handles.
     // Skip those ranges so repeated requests use the same handles, including
@@ -114,7 +124,7 @@ __PlatformResources(
 
     // All ranges must have handles before the resource list is returned.
     entry->Resources.Count = entry->Firmware.RegisterCount;
-    *resources = entry->Resources;
+    *(struct DeviceResources*)buffer = entry->Resources;
     return OS_EOK;
 }
 
@@ -158,6 +168,98 @@ __PlatformFirmwareNode(
     return status;
 }
 
+// Reads the Ethernet configuration from firmware. This changes no hardware,
+// so drivers can query the wiring before preparing the device.
+static oserr_t
+__PlatformEthernetConfig(
+    _In_  struct PlatformEntry* entry,
+    _Out_ void*                 buffer,
+    _In_  size_t                length)
+{
+    oserr_t status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
+        ERROR("__PlatformEthernetConfig: node %u has invalid Ethernet buffer %p length %zu (%u)",
+              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    status = FdtEthernetConfiguration(
+        entry->Bus->Tree,
+        entry->Firmware.FirmwareNode,
+        buffer
+    );
+    if (status != OS_EOK) {
+        ERROR("__PlatformEthernetConfig: node %u Ethernet configuration could not be read (%u)",
+              entry->Firmware.FirmwareNode, status);
+    }
+    return status;
+}
+
+// Checks the buffer of a stage request and passes the stage on to
+// PlatformDeviceSetStage.
+static oserr_t
+__PlatformSetStage(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    const void*           buffer,
+    _In_    size_t                length)
+{
+    if (buffer == NULL || length != sizeof(enum DeviceStage)) {
+        ERROR("__PlatformSetStage: node %u has invalid stage buffer %p length %zu (%u)",
+              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+    return PlatformDeviceSetStage(
+        entry,
+        principal,
+        *(const enum DeviceStage*)buffer
+    );
+}
+
+// Sorts a request to its handler. Call with the bus lock held. Each handler
+// checks its own buffer size before reading the contents.
+static oserr_t
+__PlatformRequest(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    enum OSIOCtlRequest   request,
+    _InOut_ void*                 buffer,
+    _In_    size_t                length)
+{
+    switch (request) {
+        case OSIOCTLREQUEST_DEVICE_RESOURCES:
+            return __PlatformResources(entry, buffer, length);
+        case OSIOCTLREQUEST_ETHERNET_CONFIG:
+            return __PlatformEthernetConfig(entry, buffer, length);
+        // Like the Ethernet configuration, this reads firmware data only.
+        case OSIOCTLREQUEST_FIRMWARE_NODE:
+            return __PlatformFirmwareNode(entry, buffer, length);
+        case OSIOCTLREQUEST_SUPPLY_CONTROL:
+            return PlatformSupplyControl(entry, principal, buffer, length);
+        case OSIOCTLREQUEST_CLOCK_RATE:
+            return PlatformClockRate(entry, principal, buffer, length);
+        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
+            return PlatformEthernetReset(entry, principal, buffer, length);
+        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
+            return __PlatformSetStage(entry, principal, buffer, length);
+        case OSIOCTLREQUEST_INTERRUPT_QUERY:
+            return PlatformInterruptQuery(entry, buffer, length);
+        case OSIOCTLREQUEST_INTERRUPT_CONTROL:
+            return PlatformInterruptControl(entry, principal, buffer, length);
+        case OSIOCTLREQUEST_CONTROLLER_ENABLE:
+        case OSIOCTLREQUEST_CONTROLLER_DISABLE:
+            return PlatformControllerControl(entry, principal, request, buffer, length);
+        default:
+            TRACE("__PlatformRequest: node %u request %u is not supported",
+                  entry->Firmware.FirmwareNode, request);
+            return OS_ENOTSUPPORTED;
+    }
+}
+
+// Runs a device request under the bus lock. Requests are refused while the
+// bus is being removed. Afterwards, controllers that ended and have no users
+// left are freed.
 static oserr_t
 __PlatformControl(
     _In_    void*               context,
@@ -172,75 +274,18 @@ __PlatformControl(
 
     // Hold the bus lock while reading or changing saved device state. Requests
     // must be serialized with each other and with publication and removal.
-    // Check each request's buffer size before reading its contents.
     usched_mtx_lock(&bus->Lock);
     if (bus->State == PlatformBusRemoving) {
         TRACE("__PlatformControl: node %u bus %u request %u rejected during removal",
               entry->Firmware.FirmwareNode, bus->DeviceId, request);
         status = OS_EBUSY;
-    } else if (request == OSIOCTLREQUEST_DEVICE_RESOURCES) {
-        if (buffer == NULL || length != sizeof(struct DeviceResources)) {
-            ERROR("__PlatformControl: node %u has invalid resources buffer %p length %zu (%u)",
-                  entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-            status = OS_EINVALPARAMS;
-        } else {
-            status = __PlatformResources(entry, buffer);
-        }
-    } else if (request == OSIOCTLREQUEST_ETHERNET_CONFIG) {
-        // Reading the firmware configuration does not change hardware.
-        // Drivers can query the wiring before preparing the device.
-        if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
-            ERROR("__PlatformControl: node %u has invalid Ethernet buffer %p length %zu (%u)",
-                  entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-            status = OS_EINVALPARAMS;
-        } else {
-            status = FdtEthernetConfiguration(
-                bus->Tree,
-                entry->Firmware.FirmwareNode,
-                buffer
-            );
-            if (status != OS_EOK) {
-                ERROR("__PlatformControl: node %u Ethernet configuration could not be read (%u)",
-                      entry->Firmware.FirmwareNode, status);
-            }
-        }
-    } else if (request == OSIOCTLREQUEST_FIRMWARE_NODE) {
-        // Like the Ethernet configuration, this reads firmware data only.
-        status = __PlatformFirmwareNode(entry, buffer, length);
-    } else if (request == OSIOCTLREQUEST_SUPPLY_CONTROL) {
-        status = PlatformSupplyControl(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_CLOCK_RATE) {
-        status = PlatformClockRate(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
-        status = PlatformEthernetReset(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
-        if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-            ERROR("__PlatformControl: node %u has invalid stage buffer %p length %zu (%u)",
-                  entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-            status = OS_EINVALPARAMS;
-        } else {
-            status = PlatformDeviceSetStage(
-                entry,
-                principal,
-                *(enum DeviceStage*)buffer
-            );
-        }
-    } else if (request == OSIOCTLREQUEST_INTERRUPT_QUERY) {
-        status = PlatformInterruptQuery(entry, buffer, length);
-    } else if (request == OSIOCTLREQUEST_INTERRUPT_CONTROL) {
-        status = PlatformInterruptControl(entry, principal, buffer, length);
-    } else if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE ||
-               request == OSIOCTLREQUEST_CONTROLLER_DISABLE) {
-        status = PlatformControllerControl(entry, principal, request, buffer, length);
     } else {
-        TRACE("__PlatformControl: node %u request %u is not supported",
-              entry->Firmware.FirmwareNode, request);
-        status = OS_ENOTSUPPORTED;
+        status = __PlatformRequest(entry, principal, request, buffer, length);
     }
 
     // Preparing or stopping a device may have ended a controller whose driver
     // stopped answering. Free such records once their last user is gone.
-    PlatformControllerCollectLocked(bus);
+    PlatformControllerCollect(bus);
     usched_mtx_unlock(&bus->Lock);
     return status;
 }

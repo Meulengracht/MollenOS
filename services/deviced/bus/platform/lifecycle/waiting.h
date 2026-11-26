@@ -24,7 +24,7 @@
 #include <bus/platform/records.h>
 
 /**
- * @brief How PlatformWaitingCheckLocked logs the first missing dependency.
+ * @brief How PlatformWaitingCheck logs the first missing dependency.
  * TRACE lines are compiled out unless waiting.c defines __TRACE.
  */
 enum PlatformWaitingLog {
@@ -38,7 +38,7 @@ enum PlatformWaitingLog {
  * A device waits when its dependency plan decodes and has an entry that is
  * neither fixed nor handled by a registered owner. A device whose plan does
  * not decode does not wait. Its DevicePrepare reports the decoding error, as
- * before. The caller must hold Bus->Lock.
+ * before.
  *
  * The check reads the plan stored on the device (plan.c), so a plan that did
  * not decode logs nothing here.
@@ -49,7 +49,7 @@ enum PlatformWaitingLog {
  * @return Nonzero when the device must wait.
  */
 __EXTERN int
-PlatformWaitingCheckLocked(
+PlatformWaitingCheck(
     _In_ struct PlatformEntry*   entry,
     _In_ enum PlatformWaitingLog log);
 
@@ -59,18 +59,17 @@ PlatformWaitingCheckLocked(
  * PlatformBindingAllowed. Binding cannot run here, because the caller holds
  * Bus->Lock and possibly the DMA lock, and binding takes both. A device whose
  * job could not be queued keeps waiting, and the next call tries again.
- * The caller must hold Bus->Lock.
  *
  * @param bus Bus whose waiting devices are checked.
  */
 __EXTERN void
-PlatformWaitingReleaseLocked(
+PlatformWaitingRelease(
     _In_ struct PlatformBus* bus);
 
 /**
  * @brief Log the devices that wait for dependency owners and that a known
  * driver matches. Call it once the driver configurations are known. Logs one
- * NOTICE line per such device and one summary line. Takes Bus->Lock.
+ * NOTICE line per such device and one summary line. Takes Bus->Lock itself.
  *
  * @param bus Published bus.
  */

@@ -59,6 +59,102 @@ struct __Bcm2712ResetMapping {
 static list_t g_bcm2712ResetMappings = LIST_INIT;
 static mtx_t  g_bcm2712ResetLock = MUTEX_INIT(mtx_plain);
 
+// Returns the listed mapping that covers the same reset registers, or NULL
+// when there is none. Call with g_bcm2712ResetLock held.
+static struct __Bcm2712ResetMapping*
+__Bcm2712FindResetMapping(
+    _In_ const struct FdtPciDependencies* dependencies)
+{
+    struct __Bcm2712ResetMapping* resetMapping;
+
+    foreach (element, &g_bcm2712ResetMappings) {
+        resetMapping = element->value;
+        
+        if (resetMapping->Io.Access.Memory.PhysicalBase != dependencies->BridgeResetBase ||
+            resetMapping->Io.Access.Memory.Length != dependencies->BridgeResetLength) {
+            continue;
+        }
+        return resetMapping;
+    }
+    return NULL;
+}
+
+// Takes one more reference on a listed mapping. Call with g_bcm2712ResetLock
+// held. On error *result and the reference count are left unchanged.
+static oserr_t
+__Bcm2712ReuseResetMapping(
+    _In_  struct __Bcm2712ResetMapping*    resetMapping,
+    _In_  const struct FdtPciDependencies* dependencies,
+    _Out_ struct __Bcm2712ResetMapping**   result)
+{
+    if (resetMapping->Removing) {
+        WARNING("__Bcm2712ReuseResetMapping: reset mapping at 0x%llx has unfinished cleanup",
+            (unsigned long long)dependencies->BridgeResetBase);
+        return OS_EBUSY;
+    }
+
+    if (resetMapping->References == UINT_MAX) {
+        ERROR("__Bcm2712ReuseResetMapping reference count exhausted");
+        return OS_EOVERFLOW;
+    }
+    
+    resetMapping->References++;
+    *result = resetMapping;
+    
+    TRACE("__Bcm2712ReuseResetMapping reused mapping, references=%u", resetMapping->References);
+    return OS_EOK;
+}
+
+// Maps the reset registers and adds a new mapping with one reference to the
+// list. Call with g_bcm2712ResetLock held. When mapping fails after the kernel
+// registered the registers, the mapping is still listed and stored in
+// *result, with Removing set, and the error is returned. On every other error
+// nothing is listed and *result is left unchanged.
+static oserr_t
+__Bcm2712CreateResetMapping(
+    _In_  const struct FdtPciDependencies* dependencies,
+    _Out_ struct __Bcm2712ResetMapping**   result)
+{
+    struct __Bcm2712ResetMapping* resetMapping;
+    oserr_t                       status;
+
+    resetMapping = calloc(1, sizeof(struct __Bcm2712ResetMapping));
+    if (resetMapping == NULL) {
+        ERROR("__Bcm2712CreateResetMapping allocation failed");
+        return OS_EOOM;
+    }
+
+    status = BcmPciMapRegisters(
+        &resetMapping->Io,
+        &resetMapping->Acquired,
+        dependencies->BridgeResetBase,
+        dependencies->BridgeResetLength
+    );
+    if (status != OS_EOK) {
+        ERROR("__Bcm2712CreateResetMapping: failed to map reset registers at 0x%llx (%u)",
+            (unsigned long long)dependencies->BridgeResetBase, status);
+        if (resetMapping->Io.Type == DeviceIoInvalid) {
+            free(resetMapping);
+            return status;
+        }
+    }
+
+    resetMapping->References = 1;
+    resetMapping->Removing = status != OS_EOK;
+    ELEMENT_INIT(&resetMapping->Header, 0, resetMapping);
+    list_append(&g_bcm2712ResetMappings, &resetMapping->Header);
+
+    *result = resetMapping;
+    return status;
+}
+
+// Steps, all under g_bcm2712ResetLock:
+// 1. Look for a mapping of the same reset registers.
+// 2. Take a reference on it, or create a new mapping when there is none.
+// The lock is taken before the lookup so that two hosts sharing the same
+// reset registers cannot both create a mapping. It is released once on
+// every path.
+//
 // On success, *result holds a reference. When mapping the registers fails
 // after the kernel registered them, the error is returned and *result is
 // still set, to a mapping with Removing set and one reference. The caller
@@ -84,80 +180,12 @@ __Bcm2712AcquireResetMapping(
         return OS_EUNKNOWN;
     }
 
-    foreach (element, &g_bcm2712ResetMappings) {
-        resetMapping = element->value;
-        
-        if (resetMapping->Io.Access.Memory.PhysicalBase != dependencies->BridgeResetBase ||
-            resetMapping->Io.Access.Memory.Length != dependencies->BridgeResetLength) {
-            continue;
-        }
-        
-        if (resetMapping->Removing) {
-            WARNING("__Bcm2712AcquireResetMapping: reset mapping at 0x%llx has unfinished cleanup",
-                (unsigned long long)dependencies->BridgeResetBase);
-            lockStatus = mtx_unlock(&g_bcm2712ResetLock);
-            if (lockStatus != thrd_success) {
-                ERROR("__Bcm2712AcquireResetMapping: failed to unlock mappings (%u)",
-                    (unsigned int)lockStatus);
-            }
-            return OS_EBUSY;
-        }
-
-        if (resetMapping->References == UINT_MAX) {
-            ERROR("__Bcm2712AcquireResetMapping reference count exhausted");
-            lockStatus = mtx_unlock(&g_bcm2712ResetLock);
-            if (lockStatus != thrd_success) {
-                ERROR("__Bcm2712AcquireResetMapping failed to unlock mappings: %i", lockStatus);
-            }
-            return OS_EOVERFLOW;
-        }
-        
-        resetMapping->References++;
-        *result = resetMapping;
-        
-        TRACE("__Bcm2712AcquireResetMapping reused mapping, references=%u", resetMapping->References);
-        lockStatus = mtx_unlock(&g_bcm2712ResetLock);
-        if (lockStatus != thrd_success) {
-            ERROR("__Bcm2712AcquireResetMapping failed to unlock mappings: %i", lockStatus);
-        }
-        return OS_EOK;
+    resetMapping = __Bcm2712FindResetMapping(dependencies);
+    if (resetMapping != NULL) {
+        status = __Bcm2712ReuseResetMapping(resetMapping, dependencies, result);
+    } else {
+        status = __Bcm2712CreateResetMapping(dependencies, result);
     }
-
-    resetMapping = calloc(1, sizeof(struct __Bcm2712ResetMapping));
-    if (resetMapping == NULL) {
-        ERROR("__Bcm2712AcquireResetMapping allocation failed");
-        lockStatus = mtx_unlock(&g_bcm2712ResetLock);
-        if (lockStatus != thrd_success) {
-            ERROR("__Bcm2712AcquireResetMapping failed to unlock mappings: %i", lockStatus);
-        }
-        return OS_EOOM;
-    }
-
-    status = BcmPciMapRegisters(
-        &resetMapping->Io,
-        &resetMapping->Acquired,
-        dependencies->BridgeResetBase,
-        dependencies->BridgeResetLength
-    );
-    if (status != OS_EOK) {
-        ERROR("__Bcm2712AcquireResetMapping: failed to map reset registers at 0x%llx (%u)",
-            (unsigned long long)dependencies->BridgeResetBase, status);
-        if (resetMapping->Io.Type == DeviceIoInvalid) {
-            free(resetMapping);
-            lockStatus = mtx_unlock(&g_bcm2712ResetLock);
-            if (lockStatus != thrd_success) {
-                ERROR("__Bcm2712AcquireResetMapping failed to unlock mappings: %i", lockStatus);
-            }
-            return status;
-        }
-    }
-
-    resetMapping->References = 1;
-    resetMapping->Removing = status != OS_EOK;
-    ELEMENT_INIT(&resetMapping->Header, 0, resetMapping);
-    list_append(&g_bcm2712ResetMappings, &resetMapping->Header);
-
-    *result = resetMapping;
 
     lockStatus = mtx_unlock(&g_bcm2712ResetLock);
     if (lockStatus != thrd_success) {
@@ -205,36 +233,18 @@ unlock:
     return status;
 }
 
-/**
- * @brief Check that the driver can use the Pi 5 settings described by firmware.
- *
- * Run before writing to hardware. Pi 5 needs a separate controller to reset the
- * PCI host and supports several address ranges for device access to the system.
- * Reject ranges whose addresses are too large, overlap, or need rounding up
- * beyond the memory or registers declared by firmware.
- */
+// Checks that firmware describes both reset controllers and that their
+// register ranges can be mapped by this build. Changes nothing.
 static oserr_t
-__Bcm2712Validate(
-    _In_  const struct FdtPciHost* firmware,
-    _Out_ unsigned int*            dmaOrder)
+__Bcm2712ValidateDependencies(
+    _In_ const struct FdtPciHost* firmware)
 {
-    struct FdtPciDependencies  dependencies;
-    const struct FdtPciWindow* window;
-    const struct FdtPciWindow* previous;
-    oserr_t                    status;
-    uint32_t                   index;
-    uint32_t                   other;
-
-    TRACE("__Bcm2712Validate(segment=%u, windows=%u)",
-        firmware->Segment, firmware->DmaWindowCount);
-
-    // Pi 4 uses this output for one shared size setting. Pi 5 gives each
-    // address mapping its own size, so it does not use this output.
-    *dmaOrder = 0;
+    struct FdtPciDependencies dependencies;
+    oserr_t                   status;
 
     status = FdtResolvePciDependencies(firmware, &dependencies);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Validate FdtResolvePciDependencies failed: %u", status);
+        ERROR("__Bcm2712ValidateDependencies FdtResolvePciDependencies failed: %u", status);
         return status;
     }
 
@@ -243,7 +253,7 @@ __Bcm2712Validate(
     // register range must also include the register reporting completion.
     if (dependencies.BridgeResetController == 0 ||
         dependencies.ResetLength < BCM_PCIE_RESCAL_MIN_LENGTH) {
-        WARNING("__Bcm2712Validate requires bridge reset and resistor calibration resources");
+        WARNING("__Bcm2712ValidateDependencies requires bridge reset and resistor calibration resources");
         return OS_ENOTSUPPORTED;
     }
 
@@ -251,14 +261,109 @@ __Bcm2712Validate(
     // Checking the base first also makes the following subtraction safe.
     if (dependencies.BridgeResetBase > UINTPTR_MAX ||
         dependencies.BridgeResetLength - 1 > UINTPTR_MAX - dependencies.BridgeResetBase) {
-        WARNING("__Bcm2712Validate bridge reset range is not CPU-addressable");
+        WARNING("__Bcm2712ValidateDependencies bridge reset range is not CPU-addressable");
         return OS_ENOTSUPPORTED;
     }
 
     if (dependencies.ResetBase > UINTPTR_MAX ||
         dependencies.ResetLength - 1 > UINTPTR_MAX - dependencies.ResetBase) {
-        WARNING("__Bcm2712Validate calibration range is not CPU-addressable");
+        WARNING("__Bcm2712ValidateDependencies calibration range is not CPU-addressable");
         return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// Checks the inbound window at index against the hardware limits and
+// against every window before it. Changes nothing.
+static oserr_t
+__Bcm2712ValidateWindow(
+    _In_ const struct FdtPciHost* firmware,
+    _In_ uint32_t                 index)
+{
+    const struct FdtPciWindow* window = &firmware->DmaWindows[index];
+    const struct FdtPciWindow* previous;
+    uint32_t                   other;
+
+    // These address mappings support memory reads and writes. PCI I/O
+    // ports use a separate address space and are not supported here.
+    if (window->Space != FdtPciSpaceMemory32 && window->Space != FdtPciSpaceMemory64) {
+        WARNING("__Bcm2712ValidateWindow inbound window is not memory space");
+        return OS_ENOTSUPPORTED;
+    }
+
+    // A device-to-system range must have a power-of-two size from 4 KiB
+    // to 64 GiB. Rounding up would allow access beyond the declared range.
+    if (window->Length < BCM_PCIE_INBOUND_MIN_SIZE ||
+        window->Length > BCM_PCIE_INBOUND_MAX_SIZE ||
+        (window->Length & (window->Length - 1))) {
+        WARNING("__Bcm2712ValidateWindow inbound window length must be a power of two from 4 KiB to 64 GiB");
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The PCI starting address must be a multiple of the range size.
+    // The CPU physical destination must be a multiple of 4 KiB because
+    // hardware does not store its lower 12 address bits.
+    if ((window->BusBase & (window->Length - 1)) ||
+        (window->PhysicalBase & BCM2712_INBOUND_PHYSICAL_ALIGN_MASK)) {
+        WARNING("__Bcm2712ValidateWindow inbound PCI or CPU address is misaligned");
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Both complete ranges must fit: PCI addresses cannot wrap, and the
+    // system connection accepts only the low 40 physical address bits.
+    if (window->Length - 1 > UINT64_MAX - window->BusBase ||
+        window->PhysicalBase >= BCM2712_SYSTEM_ADDRESS_LIMIT ||
+        window->Length > BCM2712_SYSTEM_ADDRESS_LIMIT - window->PhysicalBase) {
+        WARNING("__Bcm2712ValidateWindow inbound address range wraps or exceeds 40-bit CPU addressing");
+        return OS_ENOTSUPPORTED;
+    }
+    for (other = 0; other < index; other++) {
+        previous = &firmware->DmaWindows[other];
+
+        // A device address must select only one destination. Both ranges
+        // have already passed their overflow checks, including the ends.
+        if (window->BusBase <= previous->BusBase + previous->Length - 1 &&
+            previous->BusBase <= window->BusBase + window->Length - 1) {
+            WARNING("__Bcm2712ValidateWindow inbound PCI windows overlap");
+            return OS_ENOTSUPPORTED;
+        }
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Check that the driver can use the Pi 5 settings described by firmware.
+ *
+ * Run before writing to hardware. Pi 5 needs a separate controller to reset the
+ * PCI host and supports several address ranges for device access to the system.
+ * Reject ranges whose addresses are too large, overlap, or need rounding up
+ * beyond the memory or registers declared by firmware.
+ *
+ * Steps:
+ * 1. Check the reset controllers (__Bcm2712ValidateDependencies).
+ * 2. Check the window count and the link settings.
+ * 3. Check each inbound window (__Bcm2712ValidateWindow).
+ * The order only decides which problem is reported first, because no step
+ * changes anything.
+ */
+static oserr_t
+__Bcm2712Validate(
+    _In_  const struct FdtPciHost* firmware,
+    _Out_ unsigned int*            dmaOrder)
+{
+    oserr_t  status;
+    uint32_t index;
+
+    TRACE("__Bcm2712Validate(segment=%u, windows=%u)",
+        firmware->Segment, firmware->DmaWindowCount);
+
+    // Pi 4 uses this output for one shared size setting. Pi 5 gives each
+    // address mapping its own size, so it does not use this output.
+    *dmaOrder = 0;
+
+    status = __Bcm2712ValidateDependencies(firmware);
+    if (status != OS_EOK) {
+        return status;
     }
 
     // Hardware has ten address-mapping slots. At least one range is needed
@@ -286,51 +391,9 @@ __Bcm2712Validate(
     }
 
     for (index = 0; index < firmware->DmaWindowCount; index++) {
-        window = &firmware->DmaWindows[index];
-
-        // These address mappings support memory reads and writes. PCI I/O
-        // ports use a separate address space and are not supported here.
-        if (window->Space != FdtPciSpaceMemory32 && window->Space != FdtPciSpaceMemory64) {
-            WARNING("__Bcm2712Validate inbound window is not memory space");
-            return OS_ENOTSUPPORTED;
-        }
-
-        // A device-to-system range must have a power-of-two size from 4 KiB
-        // to 64 GiB. Rounding up would allow access beyond the declared range.
-        if (window->Length < BCM_PCIE_INBOUND_MIN_SIZE ||
-            window->Length > BCM_PCIE_INBOUND_MAX_SIZE ||
-            (window->Length & (window->Length - 1))) {
-            WARNING("__Bcm2712Validate inbound window length must be a power of two from 4 KiB to 64 GiB");
-            return OS_ENOTSUPPORTED;
-        }
-
-        // The PCI starting address must be a multiple of the range size.
-        // The CPU physical destination must be a multiple of 4 KiB because
-        // hardware does not store its lower 12 address bits.
-        if ((window->BusBase & (window->Length - 1)) ||
-            (window->PhysicalBase & BCM2712_INBOUND_PHYSICAL_ALIGN_MASK)) {
-            WARNING("__Bcm2712Validate inbound PCI or CPU address is misaligned");
-            return OS_ENOTSUPPORTED;
-        }
-
-        // Both complete ranges must fit: PCI addresses cannot wrap, and the
-        // system connection accepts only the low 40 physical address bits.
-        if (window->Length - 1 > UINT64_MAX - window->BusBase ||
-            window->PhysicalBase >= BCM2712_SYSTEM_ADDRESS_LIMIT ||
-            window->Length > BCM2712_SYSTEM_ADDRESS_LIMIT - window->PhysicalBase) {
-            WARNING("__Bcm2712Validate inbound address range wraps or exceeds 40-bit CPU addressing");
-            return OS_ENOTSUPPORTED;
-        }
-        for (other = 0; other < index; other++) {
-            previous = &firmware->DmaWindows[other];
-
-            // A device address must select only one destination. Both ranges
-            // have already passed their overflow checks, including the ends.
-            if (window->BusBase <= previous->BusBase + previous->Length - 1 &&
-                previous->BusBase <= window->BusBase + window->Length - 1) {
-                WARNING("__Bcm2712Validate inbound PCI windows overlap");
-                return OS_ENOTSUPPORTED;
-            }
+        status = __Bcm2712ValidateWindow(firmware, index);
+        if (status != OS_EOK) {
+            return status;
         }
     }
     return OS_EOK;
@@ -449,15 +512,11 @@ __Bcm2712MdioWrite(
     return OS_EUNKNOWN;
 }
 
-/**
- * @brief Set up the Pi 5 connection clock and apply fixes for reads and memory requests.
- *
- * The board oscillator runs at 54 MHz. The PHY needs the reference driver's
- * complete fixed settings to produce the PCIe clock. The remaining writes
- * prevent missing devices or faulty priority handling from stalling discovery.
- */
+// Selects the PHY clock register block, writes the 54 MHz settings in table
+// order and sets the power-state timer clock period. Stops at the first
+// failed write and leaves the PHY partly set up.
 static oserr_t
-__Bcm2712Setup(
+__Bcm2712SetupPhyClock(
     _In_ PciHost_t* bus)
 {
     static const struct __Bcm2712PhySetting settings[] = {
@@ -469,16 +528,13 @@ __Bcm2712Setup(
         { BCM2712_PHY_PLL_REG1C, BCM2712_PHY_PLL_54MHZ_REG1C },
         { BCM2712_PHY_PLL_REG1E, BCM2712_PHY_PLL_54MHZ_REG1E }
     };
-    uint32_t value;
-    oserr_t  status;
-
-    TRACE("__Bcm2712Setup(segment=%u)", bus->Identification.Segment);
+    oserr_t status;
 
     // Select the PHY's clock-generation register block. Subsequent register
     // numbers refer to that block, not to the controller's CPU-visible offsets.
     status = __Bcm2712MdioWrite(bus, BCM2712_PHY_BLOCK_SELECT, BCM2712_PHY_PLL_BLOCK);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Setup: segment %u failed to select PHY block 0x%x (%u)",
+        ERROR("__Bcm2712SetupPhyClock: segment %u failed to select PHY block 0x%x (%u)",
             bus->Identification.Segment, (unsigned int)BCM2712_PHY_PLL_BLOCK, status);
         return status;
     }
@@ -489,7 +545,7 @@ __Bcm2712Setup(
     for (unsigned int index = 0; index < sizeof(settings) / sizeof(settings[0]); index++) {
         status = __Bcm2712MdioWrite(bus, settings[index].Register, settings[index].Value);
         if (status != OS_EOK) {
-            ERROR("__Bcm2712Setup: segment %u PHY setting %u register 0x%x failed (%u)",
+            ERROR("__Bcm2712SetupPhyClock: segment %u PHY setting %u register 0x%x failed (%u)",
                 bus->Identification.Segment, index, settings[index].Register, status);
             return status;
         }
@@ -507,6 +563,16 @@ __Bcm2712Setup(
     if (status != OS_EOK) {
         return status;
     }
+    return OS_EOK;
+}
+
+// Makes failed and slow system-bus requests return data instead of faulting
+// the CPU, and sets the request timeouts. Stops at the first failed write.
+static oserr_t
+__Bcm2712SetupErrorReplies(
+    _In_ PciHost_t* bus)
+{
+    oserr_t status;
 
     // Suppress both general and missing-address error replies on the system
     // bus. Probing an absent PCI device should return data, not fault the CPU.
@@ -555,6 +621,16 @@ __Bcm2712Setup(
     if (status != OS_EOK) {
         return status;
     }
+    return OS_EOK;
+}
+
+// Applies the memory request priority fixes. Stops at the first failed write.
+static oserr_t
+__Bcm2712SetupPriority(
+    _In_ PciHost_t* bus)
+{
+    uint32_t value;
+    oserr_t  status;
 
     // Priority decides which memory request is handled first. Stop forwarding
     // queued priorities through the faulty hardware path and enable the fixes
@@ -601,35 +677,59 @@ __Bcm2712Setup(
 }
 
 /**
- * @brief Map Pi 5 reset controls and prepare the controller for address setup.
+ * @brief Set up the Pi 5 connection clock and apply fixes for reads and memory requests.
  *
- * Call after Validate succeeds and the main controller registers are mapped.
- * Let the host run for calibration, then briefly reset it. Keep the connected
- * device in reset while later setup stages install address mappings. Save the
- * shared reset mapping immediately so Stop can release this host's reference
- * if setup fails, while other hosts can continue using those registers.
+ * The board oscillator runs at 54 MHz. The PHY needs the reference driver's
+ * complete fixed settings to produce the PCIe clock. The remaining writes
+ * prevent missing devices or faulty priority handling from stalling discovery.
+ *
+ * Steps:
+ * 1. Set up the PHY clock (__Bcm2712SetupPhyClock).
+ * 2. Set up error replies and timeouts (__Bcm2712SetupErrorReplies).
+ * 3. Apply the priority fixes (__Bcm2712SetupPriority).
+ * This is the reference driver's write order. Stops at the first failed step.
  */
 static oserr_t
-__Bcm2712Prepare(
+__Bcm2712Setup(
+    _In_ PciHost_t* bus)
+{
+    oserr_t status;
+
+    TRACE("__Bcm2712Setup(segment=%u)", bus->Identification.Segment);
+
+    status = __Bcm2712SetupPhyClock(bus);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __Bcm2712SetupErrorReplies(bus);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __Bcm2712SetupPriority(bus);
+}
+
+// Resolves the reset controllers, takes a reference on the shared reset
+// mapping, calibrates, and resets the bridge once. On failure after the
+// mapping is taken, the reference stays in the controller for Stop to release.
+static oserr_t
+__Bcm2712ResetBridge(
     _In_ PciHost_t*               bus,
     _In_ const struct FdtPciHost* firmware)
 {
     struct BcmPciHost*        controller = bus->OpContext;
     struct FdtPciDependencies dependencies;
     oserr_t                   status;
-    uint32_t                  value;
-
-    TRACE("__Bcm2712Prepare(segment=%u)", firmware->Segment);
 
     status = FdtResolvePciDependencies(firmware, &dependencies);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare FdtResolvePciDependencies failed: %u", status);
+        ERROR("__Bcm2712ResetBridge FdtResolvePciDependencies failed: %u", status);
         return status;
     }
 
     status = __Bcm2712AcquireResetMapping(&dependencies, &controller->BridgeReset);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare __Bcm2712AcquireResetMapping failed: %u", status);
+        ERROR("__Bcm2712ResetBridge __Bcm2712AcquireResetMapping failed: %u", status);
         return status;
     }
     
@@ -640,7 +740,7 @@ __Bcm2712Prepare(
     // reset. The reset helper checks completion and includes a settling delay.
     status = __Bcm2712BridgeReset(controller, BCM2712_RESET_RELEASED);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare failed to release reset before calibration: %u", status);
+        ERROR("__Bcm2712ResetBridge failed to release reset before calibration: %u", status);
         return OS_EUNKNOWN;
     }
 
@@ -648,7 +748,7 @@ __Bcm2712Prepare(
     // initializing this host does not disturb another host that is already in use.
     status = BcmPciRescal(controller, &dependencies, 1);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare calibration failed: %u", status);
+        ERROR("__Bcm2712ResetBridge calibration failed: %u", status);
         return OS_EUNKNOWN;
     }
 
@@ -656,16 +756,28 @@ __Bcm2712Prepare(
     // shared calibration result intact. The helper waits until reset is active.
     status = __Bcm2712BridgeReset(controller, BCM2712_RESET_ASSERTED);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare failed to assert bridge reset: %u", status);
+        ERROR("__Bcm2712ResetBridge failed to assert bridge reset: %u", status);
         return OS_EUNKNOWN;
     }
 
     // Bring the bridge back so its own configuration registers can be used.
     status = __Bcm2712BridgeReset(controller, BCM2712_RESET_RELEASED);
     if (status != OS_EOK) {
-        ERROR("__Bcm2712Prepare failed to release bridge reset after calibration: %u", status);
+        ERROR("__Bcm2712ResetBridge failed to release bridge reset after calibration: %u", status);
         return OS_EUNKNOWN;
     }
+    return OS_EOK;
+}
+
+// Holds the connected device in reset, powers up the electrical interface,
+// sets the memory access settings and checks that this is the root port.
+// Stops at the first failed write.
+static oserr_t
+__Bcm2712EnableInterface(
+    _In_ PciHost_t* bus)
+{
+    oserr_t  status;
+    uint32_t value;
 
     // Clear the release bit to hold the connected device in reset. Pi 5 uses
     // this register instead of Pi 4's SW_INIT register for device reset.
@@ -726,8 +838,45 @@ __Bcm2712Prepare(
         sizeof(uint32_t)
     );
     if (value == BCM_PCIE_READ_FAILED || !(value & BCM_PCIE_STATUS_ROOT_PORT)) {
-        ERROR("__Bcm2712Prepare invalid root-port status 0x%x", value);
+        ERROR("__Bcm2712EnableInterface invalid root-port status 0x%x", value);
         return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Map Pi 5 reset controls and prepare the controller for address setup.
+ *
+ * Call after Validate succeeds and the main controller registers are mapped.
+ * Let the host run for calibration, then briefly reset it. Keep the connected
+ * device in reset while later setup stages install address mappings. Save the
+ * shared reset mapping immediately so Stop can release this host's reference
+ * if setup fails, while other hosts can continue using those registers.
+ *
+ * Steps:
+ * 1. Map the reset controls, calibrate and reset the bridge (__Bcm2712ResetBridge).
+ * 2. Hold the device in reset and power the interface (__Bcm2712EnableInterface).
+ * 3. Set up the PHY clock and fixes (__Bcm2712Setup).
+ * Calibration needs the bridge out of reset, and the bridge registers
+ * written in step 2 need the reset done in step 1.
+ */
+static oserr_t
+__Bcm2712Prepare(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    oserr_t status;
+
+    TRACE("__Bcm2712Prepare(segment=%u)", firmware->Segment);
+
+    status = __Bcm2712ResetBridge(bus, firmware);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __Bcm2712EnableInterface(bus);
+    if (status != OS_EOK) {
+        return status;
     }
     return __Bcm2712Setup(bus);
 }
@@ -754,34 +903,17 @@ __Bcm2712InboundRegister(
             (index - BCM2712_INBOUND_FIRST_BLOCK_COUNT) * BCM2712_INBOUND_REGISTER_STRIDE;
 }
 
-/**
- * @brief Install exactly the device-to-system mappings declared by firmware.
- *
- * Call after Validate accepts all ranges and Prepare holds the device in
- * reset. Pi 5 describes RAM, other devices' registers, and the interrupt
- * destination in the Broadcom MIP controller separately. Each range has a PCI
- * address, CPU physical address, and size. BcmPciDmaAddress only accepts buffers
- * in ranges that the firmware reader identified as RAM.
- */
+// Disables all ten device-to-system mapping slots and the older MSI
+// destination. Stops at the first failed write.
 static oserr_t
-__Bcm2712Inbound(
-    _In_ PciHost_t*               bus,
-    _In_ const struct FdtPciHost* firmware,
-    _In_ unsigned int             dmaOrder)
+__Bcm2712DisableInbound(
+    _In_ PciHost_t* bus)
 {
-    const struct FdtPciWindow* window;
-    unsigned int               index;
-    unsigned int               order;
-    uint32_t                   sizeCode;
-    size_t                     bar;
-    size_t                     remap;
-    oserr_t                    status;
+    unsigned int index;
+    size_t       bar;
+    size_t       remap;
+    oserr_t      status;
 
-    TRACE("__Bcm2712Inbound(segment=%u, windows=%u)",
-        firmware->Segment, firmware->DmaWindowCount);
-
-    // Pi 4 uses this shared size parameter. Pi 5 sets a size for each mapping.
-    (void)dmaOrder;
     for (index = 0; index < BCM2712_INBOUND_COUNT; index++) {
         bar = __Bcm2712InboundRegister(index, 0);
         remap = __Bcm2712InboundRegister(index, 1);
@@ -823,70 +955,126 @@ __Bcm2712Inbound(
     if (status != OS_EOK) {
         return status;
     }
+    return OS_EOK;
+}
+
+// Installs one firmware window in mapping slot index and enables it last.
+// Stops at the first failed write, which leaves the slot disabled.
+static oserr_t
+__Bcm2712InstallWindow(
+    _In_ PciHost_t*                 bus,
+    _In_ const struct FdtPciWindow* window,
+    _In_ unsigned int               index)
+{
+    unsigned int order;
+    uint32_t     sizeCode;
+    size_t       bar;
+    size_t       remap;
+    oserr_t      status;
+
+    bar = __Bcm2712InboundRegister(index, 0);
+    remap = __Bcm2712InboundRegister(index, 1);
+
+    // Validate checked that the length is a power of two. The order is
+    // its exponent: 4 KiB = 2^12 gives 12. Sizes 4..32 KiB use codes
+    // 0x1c..0x1f. Sizes from 64 KiB use the exponent minus 15.
+    order = BCM_PCIE_INBOUND_MIN_ORDER;
+    while ((1ULL << order) < window->Length) {
+        order++;
+    }
+    if (order < BCM_PCIE_INBOUND_LARGE_MIN_ORDER) {
+        sizeCode = order - BCM_PCIE_INBOUND_MIN_ORDER + BCM_PCIE_INBOUND_SMALL_SIZE_BASE;
+    } else {
+        sizeCode = order - BCM_PCIE_INBOUND_LARGE_SIZE_BIAS;
+    }
+
+    // Install the upper PCI address half while this slot is still disabled.
+    // Dropping this half would redirect high addresses into the low 4 GiB.
+    status = BcmPciWrite(
+        bus,
+        bar + BCM_PCIE_REGISTER_HIGH_OFFSET,
+        window->BusBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
+        sizeof(uint32_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The CPU physical address has its own upper half. It may differ
+    // from the PCI address the device uses for the same mapping.
+    status = BcmPciWrite(
+        bus,
+        remap + BCM_PCIE_REGISTER_HIGH_OFFSET,
+        window->PhysicalBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
+        sizeof(uint32_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Set the lower physical address and allow access to that destination.
+    // Validation proved its low 12 address bits are zero, leaving bit 0 free.
+    status = BcmPciWrite(
+        bus,
+        remap,
+        (uint32_t)window->PhysicalBase | BCM2712_INBOUND_REMAP_ENABLE,
+        sizeof(uint32_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Enable the mapping last, after both halves of the destination address
+    // are set. The starting address is a multiple of the range size, leaving
+    // the lower bits free for the size code.
+    status = BcmPciWrite(
+        bus,
+        bar,
+        (uint32_t)window->BusBase | sizeCode,
+        sizeof(uint32_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Install exactly the device-to-system mappings declared by firmware.
+ *
+ * Call after Validate accepts all ranges and Prepare holds the device in
+ * reset. Pi 5 describes RAM, other devices' registers, and the interrupt
+ * destination in the Broadcom MIP controller separately. Each range has a PCI
+ * address, CPU physical address, and size. BcmPciDmaAddress only accepts buffers
+ * in ranges that the firmware reader identified as RAM.
+ *
+ * Steps:
+ * 1. Disable every slot and the older MSI destination (__Bcm2712DisableInbound).
+ * 2. Install each firmware window (__Bcm2712InstallWindow).
+ * Disabling first means no slot left by firmware stays open, and each slot
+ * is enabled only after its whole destination address is written.
+ */
+static oserr_t
+__Bcm2712Inbound(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware,
+    _In_ unsigned int             dmaOrder)
+{
+    unsigned int index;
+    oserr_t      status;
+
+    TRACE("__Bcm2712Inbound(segment=%u, windows=%u)",
+        firmware->Segment, firmware->DmaWindowCount);
+
+    // Pi 4 uses this shared size parameter. Pi 5 sets a size for each mapping.
+    (void)dmaOrder;
+    status = __Bcm2712DisableInbound(bus);
+    if (status != OS_EOK) {
+        return status;
+    }
 
     for (index = 0; index < firmware->DmaWindowCount; index++) {
-        window = &firmware->DmaWindows[index];
-        bar = __Bcm2712InboundRegister(index, 0);
-        remap = __Bcm2712InboundRegister(index, 1);
-
-        // Validate checked that the length is a power of two. The order is
-        // its exponent: 4 KiB = 2^12 gives 12. Sizes 4..32 KiB use codes
-        // 0x1c..0x1f. Sizes from 64 KiB use the exponent minus 15.
-        order = BCM_PCIE_INBOUND_MIN_ORDER;
-        while ((1ULL << order) < window->Length) {
-            order++;
-        }
-        if (order < BCM_PCIE_INBOUND_LARGE_MIN_ORDER) {
-            sizeCode = order - BCM_PCIE_INBOUND_MIN_ORDER + BCM_PCIE_INBOUND_SMALL_SIZE_BASE;
-        } else {
-            sizeCode = order - BCM_PCIE_INBOUND_LARGE_SIZE_BIAS;
-        }
-
-        // Install the upper PCI address half while this slot is still disabled.
-        // Dropping this half would redirect high addresses into the low 4 GiB.
-        status = BcmPciWrite(
-            bus,
-            bar + BCM_PCIE_REGISTER_HIGH_OFFSET,
-            window->BusBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
-            sizeof(uint32_t)
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        // The CPU physical address has its own upper half. It may differ
-        // from the PCI address the device uses for the same mapping.
-        status = BcmPciWrite(
-            bus,
-            remap + BCM_PCIE_REGISTER_HIGH_OFFSET,
-            window->PhysicalBase >> BCM_PCIE_ADDRESS_HIGH_SHIFT,
-            sizeof(uint32_t)
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        // Set the lower physical address and allow access to that destination.
-        // Validation proved its low 12 address bits are zero, leaving bit 0 free.
-        status = BcmPciWrite(
-            bus,
-            remap,
-            (uint32_t)window->PhysicalBase | BCM2712_INBOUND_REMAP_ENABLE,
-            sizeof(uint32_t)
-        );
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        // Enable the mapping last, after both halves of the destination address
-        // are set. The starting address is a multiple of the range size, leaving
-        // the lower bits free for the size code.
-        status = BcmPciWrite(
-            bus,
-            bar,
-            (uint32_t)window->BusBase | sizeCode,
-            sizeof(uint32_t)
-        );
+        status = __Bcm2712InstallWindow(bus, &firmware->DmaWindows[index], index);
         if (status != OS_EOK) {
             return status;
         }
@@ -894,27 +1082,15 @@ __Bcm2712Inbound(
     return OS_EOK;
 }
 
-/**
- * @brief Set Pi 5 connection settings and let the device start after address setup.
- *
- * Call after the address mappings are installed. Honor firmware speed and lane
- * limits. Keep clocks running and link sleep disabled until drivers can
- * coordinate power management. Wait for reset recovery before the shared
- * initializer checks whether the connection is ready.
- */
+// Writes the firmware speed and lane limits when firmware gives them. Stops
+// at the first failed write.
 static oserr_t
-__Bcm2712Start(
+__Bcm2712SetLinkLimits(
     _In_ PciHost_t*               bus,
     _In_ const struct FdtPciHost* firmware)
 {
-    uint32_t buses = firmware->BusStart |
-            ((uint32_t)(firmware->BusStart + 1) << BCM_PCIE_SECONDARY_BUS_SHIFT) |
-            ((uint32_t)firmware->BusEnd << BCM_PCIE_SUBORDINATE_BUS_SHIFT);
     uint16_t linkControl;
     oserr_t  status;
-
-    TRACE("__Bcm2712Start(segment=%u, speed=%u, lanes=%u)",
-        firmware->Segment, firmware->Link.MaxSpeed, firmware->Link.Lanes);
 
     if (firmware->Link.MaxSpeed != 0) {
         // Report the maximum speed set by firmware, so later code cannot
@@ -972,25 +1148,17 @@ __Bcm2712Start(
             return status;
         }
     }
+    return OS_EOK;
+}
 
-    // Spread-spectrum clocking varies clock frequency slightly to reduce
-    // electrical interference. Pi 5 cannot use the older chip's setup for this,
-    // so keep the current clock settings and report the unsupported request.
-    if (firmware->Link.EnableSsc) {
-        WARNING("BCM2712 PCIe segment %u: spread-spectrum clocking is unsupported", firmware->Segment);
-    }
-
-    // Identify the controller as a bridge connecting PCI buses. Device discovery
-    // will then scan the bus behind it for RP1 or an external device.
-    status = BcmPciUpdate(
-        bus,
-        BCM_PCIE_CLASS_CODE,
-        BCM_PCIE_CLASS_CODE_MASK,
-        BCM_PCIE_CLASS_CODE_BRIDGE
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
+// Stops reporting and using link sleep modes and keeps the reference clock
+// running. Stops at the first failed write.
+static oserr_t
+__Bcm2712DisableSleep(
+    _In_ PciHost_t* bus)
+{
+    uint16_t linkControl;
+    oserr_t  status;
 
     // Stop reporting support for the L0s/L1 sleep modes. Device drivers have
     // not started, so they cannot yet coordinate power saving with the host.
@@ -1041,6 +1209,66 @@ __Bcm2712Start(
         BCM2712_DEBUG_CLOCK_MASK,
         BCM2712_DEBUG_CLOCK_ALWAYS_ON
     );
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Set Pi 5 connection settings and let the device start after address setup.
+ *
+ * Call after the address mappings are installed. Honor firmware speed and lane
+ * limits. Keep clocks running and link sleep disabled until drivers can
+ * coordinate power management. Wait for reset recovery before the shared
+ * initializer checks whether the connection is ready.
+ *
+ * Steps:
+ * 1. Apply the firmware speed and lane limits (__Bcm2712SetLinkLimits).
+ * 2. Report the controller as a bridge.
+ * 3. Turn off link sleep and keep the clock on (__Bcm2712DisableSleep).
+ * 4. Set the bus numbers and let the device out of reset.
+ * The device leaves reset last, so it starts with every link setting and
+ * a stable clock in place.
+ */
+static oserr_t
+__Bcm2712Start(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    uint32_t buses = firmware->BusStart |
+            ((uint32_t)(firmware->BusStart + 1) << BCM_PCIE_SECONDARY_BUS_SHIFT) |
+            ((uint32_t)firmware->BusEnd << BCM_PCIE_SUBORDINATE_BUS_SHIFT);
+    oserr_t  status;
+
+    TRACE("__Bcm2712Start(segment=%u, speed=%u, lanes=%u)",
+        firmware->Segment, firmware->Link.MaxSpeed, firmware->Link.Lanes);
+
+    status = __Bcm2712SetLinkLimits(bus, firmware);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Spread-spectrum clocking varies clock frequency slightly to reduce
+    // electrical interference. Pi 5 cannot use the older chip's setup for this,
+    // so keep the current clock settings and report the unsupported request.
+    if (firmware->Link.EnableSsc) {
+        WARNING("BCM2712 PCIe segment %u: spread-spectrum clocking is unsupported", firmware->Segment);
+    }
+
+    // Identify the controller as a bridge connecting PCI buses. Device discovery
+    // will then scan the bus behind it for RP1 or an external device.
+    status = BcmPciUpdate(
+        bus,
+        BCM_PCIE_CLASS_CODE,
+        BCM_PCIE_CLASS_CODE_MASK,
+        BCM_PCIE_CLASS_CODE_BRIDGE
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __Bcm2712DisableSleep(bus);
     if (status != OS_EOK) {
         return status;
     }

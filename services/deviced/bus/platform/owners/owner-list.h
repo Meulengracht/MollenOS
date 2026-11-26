@@ -41,7 +41,6 @@ struct PlatformDependencyOwner {
 
 /**
  * @brief Find the owner that handles one dependency entry.
- * The caller must hold Bus->Lock.
  *
  * @param bus Bus whose owners are searched.
  * @param dependency Plan entry with node and selector.
@@ -55,7 +54,6 @@ PlatformDependencyFindOwner(
 
 /**
  * @brief Count the tokens of one node's owner that are not released yet.
- * The caller must hold Bus->Lock.
  *
  * @param bus Bus whose owners are searched.
  * @param hostNode Registered node offset.
@@ -69,7 +67,7 @@ PlatformDependencyUsers(
 /**
  * @brief PlatformDependencyRegister for a caller that holds Bus->Lock and has
  * validated the node. Does not release waiting devices. The caller calls
- * PlatformWaitingReleaseLocked once all of its registrations are done, so no
+ * PlatformWaitingRelease once all of its registrations are done, so no
  * device is released on a registration that is rolled back.
  */
 __EXTERN oserr_t

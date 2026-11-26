@@ -130,6 +130,135 @@ PciDescribeBar(
     bar->State = PciBarAssigned;
 }
 
+// Reads one BAR register, reads its size mask after writing mask, and writes
+// the address back. An all-ones read counts as zero.
+static void
+__ProbeBarRegister(
+    _In_  PciHost_t*         bus,
+    _In_  const BusDevice_t* device,
+    _In_  size_t             offset,
+    _In_  uint32_t           mask,
+    _Out_ uint32_t*          address,
+    _Out_ uint32_t*          size)
+{
+    uint32_t space32;
+    uint32_t size32;
+
+    // Save the address, read the size mask, then restore the address.
+    space32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
+    PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32 | mask);
+    size32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
+    PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32);
+
+    // Clear all-ones values before decoding the address and size mask.
+    if (size32 == PCI_BAR_READ_FAILED) {
+        size32 = 0;
+    }
+    if (space32 == PCI_BAR_READ_FAILED) {
+        space32 = 0;
+    }
+    *address = space32;
+    *size = size32;
+}
+
+// Probes the upper register of a 64-bit memory BAR at offset, with the lower
+// register right before it. Both halves are put back. space64 holds the lower
+// address bits on entry and receives the full address. Returns the full size
+// mask, which the caller turns into a byte count.
+static uint64_t
+__ProbeBarUpper(
+    _In_    PciHost_t*         bus,
+    _In_    const BusDevice_t* device,
+    _In_    size_t             offset,
+    _In_    uint32_t           attributes,
+    _InOut_ uint64_t*          space64)
+{
+    uint32_t space32;
+    uint32_t size32;
+    uint64_t size64;
+
+    // Keep both halves in probe mode before reading either mask.
+    PciWrite32(bus, device->Bus, device->Slot, device->Function,
+        offset - PCI_BAR_REGISTER_SIZE, PCI_BAR_SIZE_PROBE);
+
+    // Save the upper address bits before probing the complete BAR.
+    space32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
+    PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, PCI_BAR_SIZE_PROBE);
+    size32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
+    size64 = PciRead32(
+        bus,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        offset - PCI_BAR_REGISTER_SIZE
+    ) & PCI_BAR_MEMORY_ADDRESS_MASK;
+    PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32);
+
+    PciWrite32(bus, device->Bus, device->Slot, device->Function,
+        offset - PCI_BAR_REGISTER_SIZE, (uint32_t)*space64 | attributes);
+
+    // Combine both halves before converting the mask to a byte count.
+    *space64 |= ((uint64_t)space32 << 32);
+    size64   |= ((uint64_t)size32 << 32);
+    return size64;
+}
+
+// Decodes an I/O BAR from its address and size mask. Stores the port address
+// in space64 and returns the size in bytes (0 for an invalid mask).
+static uint64_t
+__DecodeIoBar(
+    _In_  uint32_t  space32,
+    _In_  uint32_t  size32,
+    _Out_ uint64_t* space64)
+{
+    uint64_t size64;
+    uint64_t mask64;
+
+    mask64   = PCI_BAR_IO_ADDRESS_MASK;
+    size64   = size32;
+    *space64 = space32 & PCI_BAR_IO_ADDRESS_MASK;
+
+    return PciValidateBarSize(*space64, size64, mask64);
+}
+
+// Decodes a 32-bit memory BAR from its address and size mask. Stores the bus
+// address in space64 and returns the size in bytes (0 for an invalid mask).
+static uint64_t
+__DecodeMemory32Bar(
+    _In_  uint32_t  space32,
+    _In_  uint32_t  size32,
+    _Out_ uint64_t* space64)
+{
+    uint64_t size64;
+    uint64_t mask64;
+
+    *space64 = space32 & PCI_BAR_MEMORY_ADDRESS_MASK;
+    size64   = size32 & PCI_BAR_MEMORY_ADDRESS_MASK;
+    mask64   = PCI_BAR_MEMORY_ADDRESS_MASK;
+
+    return PciValidateBarSize(*space64, size64, mask64);
+}
+
+// Marks a 64-bit BAR in the last register as invalid, because its upper
+// address bits have no register to live in.
+static void
+__MarkMissingUpper(
+    _In_  PciHost_t*         bus,
+    _In_  const BusDevice_t* device,
+    _In_  int                index,
+    _In_  size_t             offset,
+    _In_  uint32_t           attributes,
+    _Out_ struct PciBar*     bar)
+{
+    ERROR("__MarkMissingUpper: %u:%u:%u.%u BAR%u at register 0x%x "
+        "has no upper register for a 64-bit BAR",
+        bus->Identification.Segment, device->Bus, device->Slot,
+        device->Function, (unsigned)index, (unsigned)offset);
+    bar->State = PciBarInvalid;
+    bar->Attributes = attributes;
+    bar->Space = PciAddressMemory64;
+}
+
 void
 PciProbeBars(
     _In_  PciHost_t*         bus,
@@ -166,40 +295,18 @@ PciProbeBars(
         mask32 = (headerType & PCI_HEADER_TYPE_BRIDGE) == PCI_HEADER_TYPE_BRIDGE ?
             PCI_BRIDGE_BAR_SIZE_PROBE : PCI_BAR_SIZE_PROBE;
 
-        // Save the address, read the size mask, then restore the address.
-        space32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
-        PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32 | mask32);
-        size32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
-        PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32);
-
-        // Clear all-ones values before decoding the address and size mask.
-        if (size32 == PCI_BAR_READ_FAILED) {
-            size32 = 0;
-        }
-        if (space32 == PCI_BAR_READ_FAILED) {
-            space32 = 0;
-        }
+        __ProbeBarRegister(bus, device, offset, mask32, &space32, &size32);
 
         attributes = space32 & ((space32 & PCI_BAR_IO_SPACE) ? PCI_BAR_IO_FLAGS_MASK : PCI_BAR_MEMORY_FLAGS_MASK);
 
         // Bit 0 selects port I/O space.
         if (space32 & PCI_BAR_IO_SPACE) {
-            mask64  = PCI_BAR_IO_ADDRESS_MASK;
-            size64  = size32;
-            space64 = space32 & PCI_BAR_IO_ADDRESS_MASK;
-
-            size64 = PciValidateBarSize(space64, size64, mask64);
+            size64 = __DecodeIoBar(space32, size32, &space64);
         }
         // Bit 2 selects a 64-bit memory BAR, which uses two registers.
         else if (space32 & PCI_BAR_MEMORY_TYPE_64) {
             if (i + 1 >= count) {
-                ERROR("PciProbeBars: %u:%u:%u.%u BAR%u at register 0x%x "
-                    "has no upper register for a 64-bit BAR",
-                    bus->Identification.Segment, device->Bus, device->Slot,
-                    device->Function, (unsigned)i, (unsigned)offset);
-                bars[i].State = PciBarInvalid;
-                bars[i].Attributes = attributes;
-                bars[i].Space = PciAddressMemory64;
+                __MarkMissingUpper(bus, device, i, offset, attributes, &bars[i]);
                 break;
             }
             memorySpace = PciAddressMemory64;
@@ -210,38 +317,11 @@ PciProbeBars(
             // The next BAR register stores the upper address bits.
             i++;
             offset = PCI_BAR_OFFSET(i);
-
-            // Keep both halves in probe mode before reading either mask.
-            PciWrite32(bus, device->Bus, device->Slot, device->Function,
-                offset - PCI_BAR_REGISTER_SIZE, PCI_BAR_SIZE_PROBE);
-
-            // Save the upper address bits before probing the complete BAR.
-            space32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
-            PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, PCI_BAR_SIZE_PROBE);
-            size32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
-            size64 = PciRead32(
-                bus,
-                device->Bus,
-                device->Slot,
-                device->Function,
-                offset - PCI_BAR_REGISTER_SIZE
-            ) & PCI_BAR_MEMORY_ADDRESS_MASK;
-            PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32);
-
-            PciWrite32(bus, device->Bus, device->Slot, device->Function,
-                offset - PCI_BAR_REGISTER_SIZE, (uint32_t)space64 | attributes);
-
-            // Combine both halves before converting the mask to a byte count.
-            space64 |= ((uint64_t)space32 << 32);
-            size64  |= ((uint64_t)size32 << 32);
+            size64 = __ProbeBarUpper(bus, device, offset, attributes, &space64);
             size64 = PciValidateBarSize(space64, size64, mask64);
         } else {
             memorySpace = PciAddressMemory32;
-            space64 = space32 & PCI_BAR_MEMORY_ADDRESS_MASK;
-            size64  = size32 & PCI_BAR_MEMORY_ADDRESS_MASK;
-            mask64  = PCI_BAR_MEMORY_ADDRESS_MASK;
-
-            size64 = PciValidateBarSize(space64, size64, mask64);
+            size64 = __DecodeMemory32Bar(space32, size32, &space64);
         }
         
         PciDescribeBar(

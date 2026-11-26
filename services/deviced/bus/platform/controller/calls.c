@@ -31,10 +31,19 @@
 #include <time.h>
 
 #include <bus/platform/controller/calls.h>
-#include <bus/platform/timespec.h>
+#include <bus/platform/controller/gpio.h>
+#include <bus/platform/controller/record.h>
+#include <time-point.h>
 
 #include <ctt_clock_service_client.h>
 #include <ctt_gpio_service_client.h>
+
+// gpio.h defines the line directions for code that must not see the contract.
+// They are sent as the contract's values, so both must be equal.
+_Static_assert(PLATFORM_GPIO_INPUT == CTT_GPIO_DIRECTION_INPUT,
+               "PLATFORM_GPIO_INPUT must equal CTT_GPIO_DIRECTION_INPUT");
+_Static_assert(PLATFORM_GPIO_OUTPUT == CTT_GPIO_DIRECTION_OUTPUT,
+               "PLATFORM_GPIO_OUTPUT must equal CTT_GPIO_DIRECTION_OUTPUT");
 
 static void
 __ControllerAbandon(
@@ -59,12 +68,11 @@ __ControllerWait(
     int             status;
 
     // usched_job_sleep takes a UTC time point, so the deadline uses the same clock.
-    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+    if (DmTimeFromNow(PLATFORM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
         ERROR("__ControllerWait: %s could not read the clock", request);
         __ControllerAbandon(context, request);
         return OS_EUNKNOWN;
     }
-    PlatformTimeAddUs(&deadline, PLATFORM_CONTROLLER_CALL_DEADLINE_MS * PLATFORM_USEC_PER_MSEC);
 
     // The service loop receives the answer on another job. This job only
     // checks the request state, so it never takes the answer from that loop.
@@ -88,7 +96,7 @@ __ControllerWait(
             return OS_EUNKNOWN;
         }
 
-        if (!PlatformTimeBefore(&now, &deadline)) {
+        if (!DmTimeBefore(&now, &deadline)) {
             // Forget the request so a late answer is dropped instead of being
             // matched against stack memory that no longer belongs to it.
             WARNING("__ControllerWait: %s got no answer within %u ms",
@@ -98,8 +106,8 @@ __ControllerWait(
         }
 
         wake = now;
-        PlatformTimeAddUs(&wake, PLATFORM_CONTROLLER_CALL_POLL_MS * PLATFORM_USEC_PER_MSEC);
-        if (PlatformTimeBefore(&deadline, &wake)) {
+        DmTimeAddUs(&wake, PLATFORM_CONTROLLER_CALL_POLL_MS * DM_USEC_PER_MSEC);
+        if (DmTimeBefore(&deadline, &wake)) {
             wake = deadline;
         }
 
@@ -145,8 +153,8 @@ __ControllerUndecoded(
     return OS_EPROTOCOL;
 }
 
-oserr_t
-PlatformControllerGpioSetDirection(
+static oserr_t
+__SendGpioSetDirection(
     _In_ const struct PlatformControllerTarget* target,
     _In_ uint32_t                               line,
     _In_ uint32_t                               direction,
@@ -178,8 +186,8 @@ PlatformControllerGpioSetDirection(
     return result;
 }
 
-oserr_t
-PlatformControllerGpioSetValue(
+static oserr_t
+__SendGpioSetValue(
     _In_ const struct PlatformControllerTarget* target,
     _In_ uint32_t                               line,
     _In_ uint32_t                               value)
@@ -203,8 +211,8 @@ PlatformControllerGpioSetValue(
     return result;
 }
 
-oserr_t
-PlatformControllerGpioGetValue(
+static oserr_t
+__SendGpioGetValue(
     _In_  const struct PlatformControllerTarget* target,
     _In_  uint32_t                               line,
     _Out_ uint32_t*                              value)
@@ -233,8 +241,8 @@ PlatformControllerGpioGetValue(
     return result;
 }
 
-oserr_t
-PlatformControllerClockGetEnabled(
+static oserr_t
+__SendClockGetEnabled(
     _In_  const struct PlatformControllerTarget* target,
     _In_  uint32_t                               clock,
     _Out_ int*                                   enabled)
@@ -263,8 +271,8 @@ PlatformControllerClockGetEnabled(
     return result;
 }
 
-oserr_t
-PlatformControllerClockSetEnabled(
+static oserr_t
+__SendClockSetEnabled(
     _In_ const struct PlatformControllerTarget* target,
     _In_ uint32_t                               clock,
     _In_ int                                    enabled)
@@ -288,8 +296,8 @@ PlatformControllerClockSetEnabled(
     return result;
 }
 
-oserr_t
-PlatformControllerClockGetRate(
+static oserr_t
+__SendClockGetRate(
     _In_  const struct PlatformControllerTarget* target,
     _In_  uint32_t                               clock,
     _Out_ uint64_t*                              rate)
@@ -316,4 +324,118 @@ PlatformControllerClockGetRate(
         *rate = hertz;
     }
     return result;
+}
+
+// The first step of every request: an ended controller gets no request.
+static oserr_t
+__ControllerReachable(
+    _In_ const struct PlatformController* controller)
+{
+    if (controller->State == PlatformControllerEnded) {
+        return OS_ENOTCONNECTED;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+PlatformControllerGpioSetDirection(
+    _In_ struct PlatformController* controller,
+    _In_ uint32_t                   line,
+    _In_ uint32_t                   direction,
+    _In_ uint32_t                   value)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendGpioSetDirection(&controller->Target, line, direction, value);
+    return PlatformControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+PlatformControllerGpioSetValue(
+    _In_ struct PlatformController* controller,
+    _In_ uint32_t                   line,
+    _In_ uint32_t                   value)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendGpioSetValue(&controller->Target, line, value);
+    return PlatformControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+PlatformControllerGpioGetValue(
+    _In_  struct PlatformController* controller,
+    _In_  uint32_t                   line,
+    _Out_ uint32_t*                  value)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendGpioGetValue(&controller->Target, line, value);
+    return PlatformControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+PlatformControllerClockGetEnabled(
+    _In_  struct PlatformController* controller,
+    _In_  uint32_t                   clock,
+    _Out_ int*                       enabled)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendClockGetEnabled(&controller->Target, clock, enabled);
+    return PlatformControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+PlatformControllerClockSetEnabled(
+    _In_ struct PlatformController* controller,
+    _In_ uint32_t                   clock,
+    _In_ int                        enabled)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendClockSetEnabled(&controller->Target, clock, enabled);
+    return PlatformControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+PlatformControllerClockGetRate(
+    _In_  struct PlatformController* controller,
+    _In_  uint32_t                   clock,
+    _Out_ uint64_t*                  rate)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendClockGetRate(&controller->Target, clock, rate);
+    return PlatformControllerEndIfDriverLost(controller, status);
 }
