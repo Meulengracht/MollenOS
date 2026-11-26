@@ -214,7 +214,7 @@ PciDeviceWrite(
             Device->Slot,
             Device->Function,
             Register,
-            (uint16_t)(Value & 0xFFFFF)
+            (uint16_t)(Value & 0xFFFF)
         );
     } else {
         PciWrite32(

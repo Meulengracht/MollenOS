@@ -426,6 +426,12 @@ __EthernetMapResetLine(
     // This reset sequence requires active-low GPIO32. Reject other pins and
     // polarities before accessing the GPIO registers.
     gpio = FdtTreeNode(tree, state->Config.Reset.Controller);
+    if (gpio == NULL) {
+        ERROR("__EthernetMapResetLine: node %u reset controller %u is not in the device tree",
+            node->NodeOffset, state->Config.Reset.Controller);
+        return OS_ENOENT;
+    }
+
     if (!FdtCompatible(&gpio->View, "raspberrypi,rp1-gpio")) {
         WARNING("__EthernetMapResetLine: node %u reset controller %u is not raspberrypi,rp1-gpio",
             node->NodeOffset, gpio->NodeOffset);
@@ -470,11 +476,18 @@ __EthernetDependencies(
     _InOut_ struct Rp1Ethernet* state)
 {
     const struct FdtTree*          tree = child->Bus->Host->Tree;
-    const struct FdtResources*     node = FdtTreeNode(tree, child->Firmware.NodeOffset);
+    const struct FdtResources*     node;
     const struct FdtResources*     clock;
     struct FdtPlatformDependencies dependencies;
     struct Rp1Child*               clockChild;
     oserr_t                        status;
+
+    node = FdtTreeNode(tree, child->Firmware.NodeOffset);
+    if (node == NULL) {
+        ERROR("__EthernetDependencies: device %u node %u is not in the device tree",
+            child->DeviceId, child->Firmware.NodeOffset);
+        return OS_ENOENT;
+    }
 
     status = FdtPlatformLocalDependencies(tree, node->NodeOffset, &dependencies);
     if (status != OS_EOK) {
@@ -489,6 +502,12 @@ __EthernetDependencies(
     }
 
     clock = FdtTreeNode(tree, dependencies.Entries[0].NodeOffset);
+    if (clock == NULL) {
+        ERROR("__EthernetDependencies: node %u clock controller %u is not in the device tree",
+            node->NodeOffset, dependencies.Entries[0].NodeOffset);
+        return OS_ENOENT;
+    }
+
     status = __EthernetCheckClockInput(tree, node, clock);
     if (status != OS_EOK) {
         return status;

@@ -177,11 +177,6 @@
 #define PCI_BAR_SIZE_PROBE                    0xFFFFFFFFU
 #define PCI_BAR_READ_FAILED                   0xFFFFFFFFU
 
-// Size-probe value written to the two BAR registers of a bridge. This code has
-// always kept address bits 10:0 clear when probing a bridge BAR. No source for
-// that choice is recorded.
-#define PCI_BRIDGE_BAR_SIZE_PROBE             (~0x7FF)
-
 #define PCI_CAPABILITY_LIST_MIN_OFFSET        0x40U
 #define PCI_CAPABILITY_LIST_ALIGNMENT_MASK    0x03U
 

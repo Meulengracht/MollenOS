@@ -39,15 +39,21 @@
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
 // Fixed I/O ports of an IDE controller in legacy (compatibility) mode. Each
-// channel has 8 command block ports and a control block. The programming
-// interface byte of the PCI header has one mode bit per channel. A clear bit
-// means the channel uses these fixed ports instead of its BARs.
+// channel has 8 command block ports and one control port (alternate status
+// and device control). The programming interface byte of the PCI header has
+// one mode bit per channel. A clear bit means the channel uses these fixed
+// ports instead of its BARs.
+//
+// Only the control port itself is registered. The port after it (0x3F7 and
+// 0x377) also belongs to the floppy controller, and 0x3F8 is COM1. A native
+// mode control BAR is 4 ports long with the control port at offset 2, so a
+// driver must not apply that offset to these legacy ports.
 #define PCI_IDE_PRIMARY_COMMAND_PORT    0x1F0
 #define PCI_IDE_PRIMARY_CONTROL_PORT    0x3F6
 #define PCI_IDE_SECONDARY_COMMAND_PORT  0x170
 #define PCI_IDE_SECONDARY_CONTROL_PORT  0x376
 #define PCI_IDE_COMMAND_PORT_COUNT      8
-#define PCI_IDE_CONTROL_PORT_COUNT      4
+#define PCI_IDE_CONTROL_PORT_COUNT      1
 #define PCI_IDE_PRIMARY_NATIVE_MODE     0x1
 #define PCI_IDE_SECONDARY_NATIVE_MODE   0x4
 

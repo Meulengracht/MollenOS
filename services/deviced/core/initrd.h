@@ -25,7 +25,9 @@
 
 /**
  * @brief Maps the ramdisk and adds every driver manifest found in it to the
- * list of drivers (DmDriverAdd). Runs as a job that DmDriversInitialize queues.
+ * list of drivers (DmDriverAdd). A module whose manifest cannot be read or
+ * added is logged and skipped, and the scan continues with the next module.
+ * Runs as a job that DmDriversInitialize queues.
  */
 __EXTERN void
 DmRamdiskDiscover(void);

@@ -206,13 +206,15 @@ __ParseModuleConfiguration(
     path = mstr_fmt("/initfs/modules/%s", name);
     if (path == NULL) {
         ERROR("__ParseModuleConfiguration: failed to allocate executable path for %s", name);
-        free(driverConfig);
+        DmDriverConfigDestroy(driverConfig);
         return OS_EOOM;
     }
 
+    // DmDriverAdd keeps driverConfig only on success.
     oserr = DmDriverAdd(path, driverConfig);
     if (oserr != OS_EOK) {
         WARNING("__ParseModuleConfiguration: registering driver %s failed: %u", name, oserr);
+        DmDriverConfigDestroy(driverConfig);
     }
     mstr_delete(path);
     return oserr;
@@ -228,7 +230,8 @@ __ParseRamdisk(
     struct VaFsEntry               entry;
     struct VaFsReaderConfiguration configuration;
     int                            status;
-    oserr_t                        oserr = OS_EOK;
+    oserr_t                        moduleStatus;
+    unsigned int                   skippedModules = 0;
     TRACE("__ParseRamdisk(size=%zu)", ramdiskSize);
 
     InitrdConfigureVafsReader(&configuration);
@@ -262,13 +265,19 @@ __ParseRamdisk(
             continue;
         }
 
+        // A module with a missing or bad configuration is skipped. The other
+        // modules are independent of it and are still registered.
         if (__EndsWith(entry.Name, ".dll")) {
-            oserr = __ParseModuleConfiguration(directoryHandle, entry.Name);
-            if (oserr != OS_EOK) {
-                WARNING("__ParseRamdisk: discovery stopped at module %s: %u", entry.Name, oserr);
-                break;
+            moduleStatus = __ParseModuleConfiguration(directoryHandle, entry.Name);
+            if (moduleStatus != OS_EOK) {
+                WARNING("__ParseRamdisk: skipped module %s: %u", entry.Name, moduleStatus);
+                skippedModules++;
             }
         }
+    }
+
+    if (skippedModules != 0) {
+        WARNING("__ParseRamdisk: %u modules in /modules were skipped", skippedModules);
     }
 
     // Close the directory reader before the filesystem reader it depends on.
@@ -281,7 +290,7 @@ __ParseRamdisk(
     if (status != 0) {
         WARNING("__ParseRamdisk: closing ramdisk reader failed: %i", status);
     }
-    return oserr;
+    return OS_EOK;
 }
 
 void

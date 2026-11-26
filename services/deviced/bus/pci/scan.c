@@ -38,10 +38,10 @@
 
 #define DEVICE_IS_PCI_BRIDGE(device) ((device)->Header->Class == PCI_CLASS_BRIDGE && (device)->Header->Subclass == PCI_BRIDGE_SUBCLASS_PCI)
 
-// VMware virtual machines show many PCI Express root ports with this device
-// ID. The scan does not trace them, to keep the log readable. Only the device
-// ID is compared, not the vendor ID.
-#define VMWARE_ROOT_PORT_DEVICE_ID 0x7a0
+// VMware virtual machines show many PCI Express root ports with this vendor
+// and device ID. The scan does not trace them, to keep the log readable.
+#define VMWARE_VENDOR_ID           0x15AD
+#define VMWARE_ROOT_PORT_DEVICE_ID 0x7A0
 
 static oserr_t
 __GetPciDeviceNativeHeader(
@@ -141,8 +141,9 @@ __PciCheckFunction(
     ELEMENT_INIT(&device->ChildHeader, (uintptr_t)device->IsBridge, device);
     list_construct(&device->Children);
 
-    // Suppress repeated VMware device traces for device ID 0x7a0.
-    if (device->Header->DeviceId != VMWARE_ROOT_PORT_DEVICE_ID) {
+    // Suppress the repeated traces of VMware root ports.
+    if (device->Header->VendorId != VMWARE_VENDOR_ID ||
+        device->Header->DeviceId != VMWARE_ROOT_PORT_DEVICE_ID) {
         TRACE("__PciCheckFunction: [%x:%x:%x] %s", bus, slot, function,
               PciToString(device->Header->Class, device->Header->Subclass, device->Header->Interface));
     }

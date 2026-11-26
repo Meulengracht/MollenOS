@@ -44,7 +44,8 @@ __Rp1EthernetConfigRequest(
 }
 
 // Records the preparation state of a child other than GEM, which the start
-// and stop checks use. Changes no hardware.
+// and stop checks use. Changes no hardware. Stop stays available while the
+// bus is shutting down. Prepare and start are refused then, as for GEM.
 static oserr_t
 __Rp1ChildStageRequest(
     _In_ struct Rp1Child* child,
@@ -56,24 +57,29 @@ __Rp1ChildStageRequest(
     // For children other than GEM, only record preparation state here for
     // the start and stop checks. These requests do not change hardware.
     if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-        ERROR("__Rp1ChildStageRequest: device %u invalid activation buffer %p, length %zu, expected %zu",
+        ERROR("__Rp1ChildStageRequest: device %u invalid stage buffer %p, length %zu, expected %zu",
               child->DeviceId, buffer, length, sizeof(enum DeviceStage));
         return OS_EINVALPARAMS;
     }
 
-    stage = *(const enum DeviceStage*)buffer;
-    if (stage == DevicePrepare) {
-        child->Resources.State = Rp1ChildPrepared;
-        return OS_EOK;
-    }
-    
     // The child driver must halt its peripheral before DeviceStop. RP1 bus
     // mastering stays enabled because other children may still use DMA.
+    stage = *(const enum DeviceStage*)buffer;
     if (stage == DeviceStop) {
         child->Resources.State = Rp1ChildNotPrepared;
         return OS_EOK;
     }
-    
+
+    if (Rp1BusIsShuttingDown(child->Bus)) {
+        TRACE("__Rp1ChildStageRequest: device %u bus is shutting down", child->DeviceId);
+        return OS_EBUSY;
+    }
+
+    if (stage == DevicePrepare) {
+        child->Resources.State = Rp1ChildPrepared;
+        return OS_EOK;
+    }
+
     if (stage == DeviceStart) {
         if (child->Resources.State != Rp1ChildPrepared) {
             WARNING("__Rp1ChildStageRequest: device %u cannot start before DevicePrepare",
@@ -83,7 +89,7 @@ __Rp1ChildStageRequest(
         return OS_EOK;
     }
 
-    ERROR("__Rp1ChildStageRequest: device %u unknown activation stage %u",
+    ERROR("__Rp1ChildStageRequest: device %u unknown stage %u",
           child->DeviceId, stage);
     return OS_EINVALPARAMS;
 }
@@ -158,9 +164,9 @@ Rp1ChildResourceControl(
     _In_    size_t              length)
 {
     // Resource and stage requests stay available while removal is prepared,
-    // so a driver can still stop its device and release its setup. Ethernet
-    // preparation refuses a bus that is shutting down in Rp1EthernetControl.
-    // Other children only record their stage here, and that is not refused.
+    // so a driver can still stop its device and release its setup. The stage
+    // handlers refuse DevicePrepare and DeviceStart once the bus is shutting
+    // down: Rp1EthernetControl for GEM, __Rp1ChildStageRequest for the others.
     if (!Rp1BusIsSetUp(child->Bus)) {
         WARNING("Rp1ChildResourceControl: device %u bus is not ready for request 0x%x",
                 child->DeviceId, request);

@@ -67,7 +67,8 @@ PlatformPrepareDma(
 /**
  * @brief Decrements DmaReferences by one without touching hardware.
  * Takes Bus->Lock itself. Call once for every PlatformPrepareDma call that
- * returned OS_EOK.
+ * returned OS_EOK. A call when the count is already zero is logged and
+ * changes nothing.
  *
  * @param context PlatformEntry from the matching PlatformPrepareDma call.
  */

@@ -177,7 +177,15 @@ PlatformReleaseDma(
 {
     struct PlatformEntry* entry = context;
 
+    // A release without a matching PlatformPrepareDma is a caller bug. Keep
+    // the count at zero so PlatformDmaInUse stays correct.
     usched_mtx_lock(&entry->Bus->Lock);
+    if (entry->DmaReferences == 0) {
+        ERROR("PlatformReleaseDma: node %u released DMA without a reference",
+              entry->Firmware.FirmwareNode);
+        usched_mtx_unlock(&entry->Bus->Lock);
+        return;
+    }
     entry->DmaReferences--;
     usched_mtx_unlock(&entry->Bus->Lock);
 }

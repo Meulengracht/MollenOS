@@ -103,28 +103,28 @@ DmDriversInitialize(void)
     }
 }
 
-static void
-__DestroyDriver(
-    _In_ struct __DmDriver* driver)
-{
-    // Configuration and path cleanup accept NULL during partial initialization.
-    DmDriverConfigDestroy(driver->Configuration);
-    mstr_delete(driver->Path);
-    free(driver);
-}
-
 oserr_t
 DmDriverAdd(
     _In_ mstring_t*                   driverPath,
     _In_ struct DriverConfiguration* driverConfig)
 {
     struct __DmDriver* driver;
+    mstring_t*         path;
     TRACE("DmDriverAdd(path=%ms, class=%u, subclass=%u)",
           driverPath, driverConfig->Class, driverConfig->Subclass);
+
+    // Both allocations happen before driverConfig is stored, so a failure
+    // leaves driverConfig with the caller.
+    path = mstr_clone(driverPath);
+    if (!path) {
+        ERROR("DmDriverAdd: failed to copy path %ms", driverPath);
+        return OS_EOOM;
+    }
 
     driver = malloc(sizeof(struct __DmDriver));
     if (!driver) {
         ERROR("DmDriverAdd: failed to allocate driver %ms", driverPath);
+        mstr_delete(path);
         return OS_EOOM;
     }
     memset(driver, 0, sizeof(struct __DmDriver));
@@ -136,16 +136,10 @@ DmDriverAdd(
     driver->Process       = UUID_INVALID;
     driver->Principal     = 0;
     driver->State         = DmDriverState_NOTLOADED;
+    driver->Path          = path;
     driver->Configuration = driverConfig;
     list_construct(&driver->Devices);
     usched_mtx_init(&driver->DevicesLock, USCHED_MUTEX_PLAIN);
-
-    driver->Path = mstr_clone(driverPath);
-    if (!driver->Path) {
-        ERROR("DmDriverAdd: failed to copy path %ms", driverPath);
-        __DestroyDriver(driver);
-        return OS_EOOM;
-    }
 
     usched_mtx_lock(&g_driversLock);
     list_append(&g_drivers, &driver->ListHeader);

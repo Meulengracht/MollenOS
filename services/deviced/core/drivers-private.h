@@ -28,8 +28,9 @@
 /**
  * @brief Adds a driver to the list of drivers that can be matched with devices.
  * Discovery must be initialized. The path is copied. On success, discovery
- * keeps driverConfig for as long as the driver entry exists. On failure, driverConfig is
- * left untouched and the caller must free it (DmDriverConfigDestroy).
+ * keeps driverConfig for as long as the driver entry exists. On failure,
+ * driverConfig is left untouched and the caller must free it
+ * (DmDriverConfigDestroy).
  *
  * @param driverPath The path to the driver's program.
  * @param driverConfig The settings that describe which devices the driver supports.

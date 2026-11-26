@@ -130,14 +130,14 @@ PciDescribeBar(
     bar->State = PciBarAssigned;
 }
 
-// Reads one BAR register, reads its size mask after writing mask, and writes
-// the address back. An all-ones read counts as zero.
+// Reads one BAR register, reads its size mask after writing all ones, and
+// writes the address back. Device and bridge BARs are probed the same way. An
+// all-ones read counts as zero.
 static void
 __ProbeBarRegister(
     _In_  PciHost_t*         bus,
     _In_  const BusDevice_t* device,
     _In_  size_t             offset,
-    _In_  uint32_t           mask,
     _Out_ uint32_t*          address,
     _Out_ uint32_t*          size)
 {
@@ -146,7 +146,7 @@ __ProbeBarRegister(
 
     // Save the address, read the size mask, then restore the address.
     space32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
-    PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32 | mask);
+    PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, PCI_BAR_SIZE_PROBE);
     size32 = PciRead32(bus, device->Bus, device->Slot, device->Function, offset);
     PciWrite32(bus, device->Bus, device->Slot, device->Function, offset, space32);
 
@@ -284,18 +284,14 @@ PciProbeBars(
 
     // Probe each BAR while decoding is disabled.
     for (int i = 0; i < count; i++) {
-        uint32_t space32, size32, mask32;
+        uint32_t space32, size32;
         uint64_t space64, size64, mask64;
         int      barIndex = i;
         uint32_t memorySpace = 0;
         uint32_t attributes;
         size_t   offset = PCI_BAR_OFFSET(i);
 
-        // Calculate the initial mask 
-        mask32 = (headerType & PCI_HEADER_TYPE_BRIDGE) == PCI_HEADER_TYPE_BRIDGE ?
-            PCI_BRIDGE_BAR_SIZE_PROBE : PCI_BAR_SIZE_PROBE;
-
-        __ProbeBarRegister(bus, device, offset, mask32, &space32, &size32);
+        __ProbeBarRegister(bus, device, offset, &space32, &size32);
 
         attributes = space32 & ((space32 & PCI_BAR_IO_SPACE) ? PCI_BAR_IO_FLAGS_MASK : PCI_BAR_MEMORY_FLAGS_MASK);
 

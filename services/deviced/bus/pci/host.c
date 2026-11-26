@@ -33,7 +33,8 @@
 list_t        g_pciDevices = LIST_INIT;
 list_t        g_pciRoots = LIST_INIT;
 
-static mtx_t  g_pciDevicesLock;
+// Statically initialized, so the lock is usable without a setup step that can fail.
+static mtx_t  g_pciDevicesLock = MUTEX_INIT(mtx_plain);
 static uuid_t g_nextPciHostId = 1;
 
 static int g_pciInitialized;
@@ -43,19 +44,12 @@ PciInitialize(
     _In_ const struct PciFunctionHandler* const* handlers,
     _In_ size_t                                handlerCount)
 {
-    int status;
-
     TRACE("PciInitialize()");
 
     if (g_pciInitialized) {
         return;
     }
 
-    status = mtx_init(&g_pciDevicesLock, mtx_plain);
-    if (status != thrd_success) {
-        ERROR("PciInitialize: failed to initialize the device lock (%u)", status);
-    }
-    
     PciFunctionHandlersInitialize(handlers, handlerCount);
     g_pciInitialized = 1;
 }
