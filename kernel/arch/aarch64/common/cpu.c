@@ -28,6 +28,11 @@
 #include "../../../components/cpu_private.h"
 #include "private.h"
 
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+#include <debug.h>
+#include "../devicetree/serial-console.h"
+#endif
+
 // Slots 0..15 implement the reserved TLS ABI. The logical ID is privileged
 // per-CPU data and is independent of the user's TPIDR_EL0/x18 TLS anchor.
 struct Arm64CpuLocal g_arm64CpuLocals[ARM64_CPU_COUNT];
@@ -141,6 +146,33 @@ ArchGetProcessorCoreId(void)
     return local->Id;
 }
 
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+/**
+ * @brief Publishes the RP1 UART0 address of a VALI_RPI5_EARLY_SERIAL build.
+ *
+ * The address is fixed at build time and does not come from the device tree,
+ * so the tree is not needed (NULL is passed). Publishing it this early lets
+ * InitializeMachine set the port up right after memory setup, before the
+ * device tree is parsed. Only the address is published here. The port is
+ * mapped later, once memory can be mapped. ArchDeviceTreeInitialize
+ * publishes the same address again.
+ */
+static void
+__PublishEarlySerialPort(void)
+{
+    Arm64DeviceTreeConsole_t console;
+    oserr_t                  status;
+
+    status = Arm64DeviceTreeFindConsole(NULL, ARM64_UART_REGION_MINIMUM, &console);
+    if (status != OS_EOK) {
+        WARNING("__PublishEarlySerialPort: no RP1 UART0 console address: %u", status);
+        return;
+    }
+    g_arm64Platform.Uart = console.Address;
+    g_arm64Platform.UartLength = console.Length;
+}
+#endif
+
 void
 ArchPlatformInitialize(
     _In_ SystemCpu_t*     cpu,
@@ -169,6 +201,10 @@ ArchPlatformInitialize(
         Arm64CpuStartupJoined,
         memory_order_release
     );
+
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+    __PublishEarlySerialPort();
+#endif
 }
 
 void

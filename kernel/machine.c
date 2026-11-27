@@ -46,6 +46,11 @@
 #include <threading.h>
 #include <userevent.h>
 
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+#include <arch/output.h>
+#include <log.h>
+#endif
+
 #if defined(VALI_ARM64_SMMU_SELFTEST)
 #include "native.h"
 #else
@@ -135,6 +140,23 @@ InitializeMachine(
         ERROR("Failed to initalize system memory system");
         ArchProcessorHalt();
     }
+
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
+    // RP1 UART0 is the only output in this build. Its address does not come
+    // from the device tree, and CpuInitializePlatform has already published
+    // it. Set the port up as soon as device memory can be mapped, and print
+    // the lines stored so far. Then an error in device tree parsing or
+    // platform discovery below reaches the port before the halt.
+    // ArchDeviceTreeInitialize calls SerialPortInitialize again later. That
+    // does nothing once the port is mapped, and tries again if it is not.
+    // The console is a debug aid, so a failure here does not stop the boot.
+    oserr = SerialPortInitialize();
+    if (oserr == OS_EOK) {
+        LogFlush();
+    } else {
+        WARNING("Cannot set up the RP1 UART0 console after memory setup: %u", oserr);
+    }
+#endif
 
     // Initialize firmware table access and let the architecture describe its
     // CPUs, interrupt controllers and timers before any of them are started.

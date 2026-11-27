@@ -482,12 +482,14 @@ ArchDeviceTreeInitialize(
     // but do not fail platform initialization if no console exists or mapping
     // it fails. The serial helper preserves firmware's clock and pin settings.
 #if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
-    // RP1 UART0 is the only output the user can see in this build. Print the
-    // lines stored since boot right away, instead of on the next log line, so
-    // they are out before anything later can hang. OS_ENOENT means there is
-    // no console, which Arm64DeviceTreeFindConsole already logged. Mapping
-    // fails when the address lies in RAM or can't be mapped, so the warning
-    // names the build setting to check.
+    // RP1 UART0 is the only output the user can see in this build. Usually
+    // InitializeMachine has set it up already, right after memory setup, and
+    // this call does nothing. If that failed, try again here and print the
+    // lines stored since boot right away, so they are out before anything
+    // later can hang. OS_ENOENT means there is no console, which
+    // Arm64DeviceTreeFindConsole already logged. Mapping fails when the
+    // address lies in RAM or can't be mapped, so the warning names the build
+    // setting to check.
     status = SerialPortInitialize();
     if (status == OS_EOK) {
         LogFlush();
