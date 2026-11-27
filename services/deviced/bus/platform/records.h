@@ -41,6 +41,7 @@ struct PlatformPreparation;
 struct PlatformDependencyOwner;
 struct PlatformController;
 struct PlatformRegulator;
+struct PlatformPinController;
 
 // SupplyManaged keeps one bit per dependency plan entry.
 _Static_assert(FDT_PLATFORM_MAX_DEPENDENCIES <= 32, "SupplyManaged needs one bit per plan entry");
@@ -184,6 +185,8 @@ enum PlatformBusState {
  * References counts active device users. Before destruction, these users must
  * release their references and resources. Regulators lists the supply owners
  * registered for the tree's regulator nodes when the bus was created.
+ * PinControllers lists the pin state owners registered at the same time for
+ * pin controllers without a driver (owners/pins.c).
  */
 struct PlatformBus {
     struct FdtTree*                 Tree;
@@ -195,6 +198,7 @@ struct PlatformBus {
     enum PlatformBusState           State;
     struct PlatformDependencyOwner* Owners;
     struct PlatformRegulator*       Regulators;
+    struct PlatformPinController*   PinControllers;
 };
 
 #endif //!__DEVICED_PLATFORM_RECORDS_H__

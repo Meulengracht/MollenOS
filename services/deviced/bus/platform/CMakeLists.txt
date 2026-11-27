@@ -2,7 +2,8 @@
 # lifecycle/  creating, publishing and starting the bus, and collecting its
 #             devices.
 # requests/   the requests a driver makes about its own device.
-# owners/     the registry of dependency owners and the regulator owners.
+# owners/     the registry of dependency owners, the regulator owners and
+#             the pin state owners.
 # controller/ devices whose drivers switch GPIO lines or clocks for others.
 add_library(deviced-platform STATIC
     controller/calls.c
@@ -16,6 +17,7 @@ add_library(deviced-platform STATIC
     lifecycle/startup.c
     lifecycle/waiting.c
     owners/dependency.c
+    owners/pins.c
     owners/regulator.c
     requests/clock.c
     requests/device.c

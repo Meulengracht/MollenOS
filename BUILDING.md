@@ -125,3 +125,49 @@ that is not a continuation byte, long runs of continuation bytes, overlong forms
 above U+10FFFF. They also check that `mstr_len_u8`, `mstr_u8_to_internal` and
 `mstr_new_u8` agree with `mstr_next`. The suite is registered with the host
 CTest build.
+
+### BCM2712 GPIO blocks and eMMC pin states
+
+Three runners cover what the eMMC host of a Compute Module 5 needs before its
+driver starts: the GPIO block driver for `gio_aon`, and deviced's owner for the
+eMMC pad pulls. All need Python 3 and host Clang with ASan/UBSan. The design
+is in [docs/bcm2712-gpio-and-pins.md](docs/bcm2712-gpio-and-pins.md).
+
+```sh
+python3 testing/brcmstb_gpio_test.py --mutation-check
+bash testing/firmware/pins-test.sh --mutation-check
+bash testing/firmware/shared-tree-test.sh --mutation-check
+```
+
+`brcmstb_gpio_test.py` builds `modules/platform/brcmstb-gpio` against fake GIO
+registers laid out as `gio_aon` (banks of 17 and 6 lines) and a fake deviced.
+It checks the setup and teardown order, setup failures for every bad bank
+layout and window, line numbers past a bank's width, that an output gets its
+level before its direction, that no other line of a bank changes, requests
+from several threads, and teardown retries after `OS_EBUSY`. It also builds
+every module source with the Vali compiler for i386, AMD64 and AArch64 (set
+`VALI_CLANG` to another compiler path). The mutation pass has 12 mutations.
+
+`pins-test.sh` builds `testing/firmware/pins_decode_test.c`. It checks every
+pin state of the synthetic fixture from `pins_fixtures.py` by the prefix of
+its name (`kept-`, `driver-`, `malformed-`) and which compatibles count as
+BCM2712 pin controllers. It then prints the verdict for every pin state that
+an enabled node of each bundled BCM2712 tree names, and compares the result
+with `testing/firmware/pins_expected/<tree>.txt`. Only the eMMC pull states
+are kept. `--update` rewrites those files after a reviewed change. The
+mutation pass has 7 decoder mutations.
+
+`shared-tree-test.sh` runs `testing/firmware/platform_pins_test.inc` on the
+bundled Pi 5 and CM5 trees through the real deviced request path. On the CM5
+the eMMC host waits only for `sd-vcc-reg`. Enabling `gio_aon` as a GPIO
+controller releases it, `DevicePrepare` drives line 4 high, and `DeviceStop`
+drives it low and gives the pin states back. On the Pi 5 the SD host keeps
+waiting for `emmc_aon_cd_pins`, which selects a function. The mutation pass
+adds two pin owner mutations, and the allocation failure loop covers the
+owner registration.
+
+Hardware check, with the `VALI_RPI5_EARLY_SERIAL=ON` build and the log on
+GPIO 14 and 15 (see the Raspberry Pi 5 serial console section): the log should
+show `pin controller pinctrl@7d504100 has no driver`, then
+`BRCMSTB-GPIO <id>: serving 2 banks of GPIO lines` for `gio_aon`, then
+`Platform: mmc@fff000 has every dependency owner, binding its driver`.

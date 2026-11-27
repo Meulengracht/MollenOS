@@ -167,6 +167,11 @@ that asks about the clocks and supplies of its own device.
 `controller/clock-owner.c` and `owners/regulator.c` are owners, and they
 change the hardware.
 
+`owners/pins.c` is the one owner that changes no hardware. Vali has no driver
+for the BCM2712 pin controllers, so it accepts only the pin states that may
+stay as the boot firmware set them: the pulls of the eMMC pads. See
+[docs/bcm2712-gpio-and-pins.md](../../docs/bcm2712-gpio-and-pins.md).
+
 ## File names
 
 A source file is named after the header it implements or after the prefix of
@@ -188,3 +193,5 @@ Startup enters each bus through one function: `PciRecoverAndRepublish` in
 - [docs/rp1.md](../../docs/rp1.md): the RP1.
 - [docs/bcm2712-pcie.md](../../docs/bcm2712-pcie.md): the PCI host of the Raspberry Pi 5.
 - [modules/platform/rpi-firmware/README.md](../../modules/platform/rpi-firmware/README.md): the firmware driver that deviced uses as a GPIO and clock controller.
+- [modules/platform/brcmstb-gpio/README.md](../../modules/platform/brcmstb-gpio/README.md): the BCM2712 GPIO block driver that deviced uses as a GPIO controller.
+- [docs/bcm2712-gpio-and-pins.md](../../docs/bcm2712-gpio-and-pins.md): the eMMC host of a Compute Module 5, its GPIO line and its pin states.

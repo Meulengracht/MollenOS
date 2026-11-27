@@ -8,4 +8,5 @@ endif ()
 # driver, they are built on every architecture. Their manifests match by
 # device tree compatible only, so on a board without that hardware they are
 # never loaded.
+add_subdirectory(brcmstb-gpio)
 add_subdirectory(rpi-firmware)

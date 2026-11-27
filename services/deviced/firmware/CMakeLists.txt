@@ -5,8 +5,8 @@
 # bindings/ Decoders of standard device tree bindings, such as dependencies,
 #           regulators, GPIO references, PCI hosts and DMA ranges. No file
 #           here includes a header from boards/.
-# boards/   Decoders that know one vendor's hardware: Broadcom PCI hosts
-#           and the RP1 bridge. They build on bindings/ and tree/. What a
+# boards/   Decoders that know one vendor's hardware: Broadcom PCI hosts,
+#           BCM2712 pin states and the RP1 bridge. They build on bindings/ and tree/. What a
 #           board adds to the PCI decoder is reached through the hooks in
 #           bindings/pci.h.
 add_library(deviced-firmware STATIC
@@ -27,6 +27,7 @@ add_library(deviced-firmware STATIC
     bindings/platform.c
     bindings/regulators.c
     boards/bcm.c
+    boards/bcm2712-pins.c
     boards/rp1.c
 )
 

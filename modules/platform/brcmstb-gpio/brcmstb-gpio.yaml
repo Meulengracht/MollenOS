@@ -1,0 +1,14 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Broadcom STB GPIO blocks, such as gio and gio_aon of the BCM2712
+  # (Raspberry Pi 5, Compute Module 5). The driver offers their lines to
+  # deviced, which drives them for regulators such as the SD card supply.
+  compatibles:
+    - brcm,brcmstb-gpio
+
+  # Access the GPIO registers.
+  capabilities:
+    - deviceio-access
+
+  # No controller-compatibles: each block has "gpio-controller" in its own
+  # node, so deviced uses that node as the GPIO controller.

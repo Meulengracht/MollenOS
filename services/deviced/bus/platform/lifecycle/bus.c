@@ -31,6 +31,7 @@
 #include <bus/platform/requests/device.h>
 #include <bus/platform/lifecycle/plan.h>
 #include <bus/platform/requests/prepare.h>
+#include <bus/platform/owners/pins.h>
 #include <bus/platform/owners/regulator.h>
 #include <bus/platform/lifecycle/waiting.h>
 
@@ -81,6 +82,19 @@ PlatformBusCreate(
     status = PlatformRegulatorsRegister(bus);
     if (status != OS_EOK) {
         ERROR("PlatformBusCreate: tree %p regulator registration failed (%u)", tree, status);
+        cleanup = PlatformBusDestroy(bus);
+        if (cleanup != OS_EOK) {
+            ERROR("PlatformBusCreate: tree %p partial bus could not be destroyed and is leaked (%u)",
+                  tree, cleanup);
+        }
+        return status;
+    }
+
+    // Pin states that the firmware has set up get their owner here too, for
+    // the same reason. Only a failed allocation stops the bus.
+    status = PlatformPinControllersRegister(bus);
+    if (status != OS_EOK) {
+        ERROR("PlatformBusCreate: tree %p pin controller registration failed (%u)", tree, status);
         cleanup = PlatformBusDestroy(bus);
         if (cleanup != OS_EOK) {
             ERROR("PlatformBusCreate: tree %p partial bus could not be destroyed and is leaked (%u)",
@@ -356,11 +370,20 @@ PlatformBusDestroy(
         }
     }
 
-    // The bus registered the regulator owners itself. Remove them once no
-    // device holds a regulator, then check for owners registered by others.
+    // The bus registered the regulator and pin state owners itself. Remove
+    // them once no device holds one, then check for owners registered by
+    // others. Only a prepared device holds either, and the check above has
+    // already refused those, so neither removal is expected to be busy.
     status = PlatformRegulatorsRemove(bus);
     if (status != OS_EOK) {
         TRACE("PlatformBusDestroy: bus %u regulators are still in use (%u)", bus->DeviceId, status);
+        usched_mtx_unlock(&bus->Lock);
+        return status;
+    }
+
+    status = PlatformPinControllersRemove(bus);
+    if (status != OS_EOK) {
+        TRACE("PlatformBusDestroy: bus %u pin states are still in use (%u)", bus->DeviceId, status);
         usched_mtx_unlock(&bus->Lock);
         return status;
     }
