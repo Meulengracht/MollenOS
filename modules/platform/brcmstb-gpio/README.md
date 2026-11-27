@@ -65,14 +65,21 @@ Setup runs when deviced registers a block:
 2. `DevicePrepare`.
 3. `DeviceGetResources`. The first window must be memory and cover every
    bank. Only then does `DeviceIoAcquire` map it.
-4. `DeviceStart`.
-5. The gpio protocol is registered with the module's IPC server (once).
-6. The block starts serving requests.
-7. `DeviceControllerEnable(GPIO)`. deviced may send a request before this
+4. The gpio protocol is registered with the module's IPC server (once).
+5. The block starts serving requests.
+6. `DeviceControllerEnable(GPIO)`. deviced may send a request before this
    returns, which is why the block already serves.
 
 No line is read or changed during setup. A failed step logs and undoes the
 steps before it.
+
+The driver never asks for `DeviceStart`. That stage lets a device do DMA,
+and a GPIO block does none. `DevicePrepare` already gives access to the
+registers, and `DeviceControllerEnable` only needs a prepared device. On the
+BCM2712 every peripheral has a DMA route, so deviced refuses `DeviceStart`
+with `OS_ECANCELLED` (12) for a driver that never opened a DMA context. The
+first Compute Module 5 run failed exactly there:
+`BRCMSTB-GPIO 15: starting the device failed: 12`.
 
 Teardown, from `OnUnregister` or `OnUnload`, runs the other way:
 
@@ -80,7 +87,7 @@ Teardown, from `OnUnregister` or `OnUnload`, runs the other way:
    line, so the block keeps serving and stays registered. `OS_ENOENT` means
    deviced already ended the controller, which counts as done.
 2. The block stops serving. A running request finishes first.
-3. `DeviceIoRelease`, then `DeviceStop`.
+3. `DeviceIoRelease`, then `DeviceStop`, which undoes `DevicePrepare`.
 
 Each step runs once. A failed step keeps the block on the list, and the next
 unregistration starts at that step. There is no cleanup job as in the

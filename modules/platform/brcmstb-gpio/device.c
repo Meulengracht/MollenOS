@@ -24,13 +24,18 @@
  * 2. DevicePrepare. The block has no dependencies in the bundled trees.
  * 3. DeviceGetResources. The first window must be memory and cover every
  *    bank. DeviceIoAcquire maps it.
- * 4. DeviceStart.
- * 5. The gpio contract is registered with the module's IPC server (once per
+ * 4. The gpio contract is registered with the module's IPC server (once per
  *    module).
- * 6. The block starts serving: requests for it reach main.c.
- * 7. DeviceControllerEnable for GPIO. deviced finds the block's own node to
+ * 5. The block starts serving: requests for it reach main.c.
+ * 6. DeviceControllerEnable for GPIO. deviced finds the block's own node to
  *    be the GPIO controller, since it has "gpio-controller". deviced may send
- *    requests before this returns, which is why step 6 comes first.
+ *    requests before this returns, which is why step 5 comes first.
+ * There is no DeviceStart. That stage lets a device do DMA, and a GPIO block
+ * does none. DevicePrepare already gives access to the registers, and
+ * DeviceControllerEnable only needs a prepared device. On the BCM2712 every
+ * peripheral has a DMA route, so deviced refuses DeviceStart with
+ * OS_ECANCELLED for a driver that never opened a DMA context. The first
+ * Compute Module 5 run failed that way.
  * No line is read or changed during setup. Lines keep what the boot
  * firmware set until deviced asks for a change.
  *
@@ -81,9 +86,7 @@ enum __GioSetupStage {
     // DevicePrepare succeeded and DeviceStop has not.
     __GioStagePrepared,
     // The register window is acquired and mapped.
-    __GioStageRegisters,
-    // DeviceStart succeeded.
-    __GioStageStarted
+    __GioStageRegisters
 };
 
 /**
@@ -286,13 +289,6 @@ __StartDevice(
         return oserr;
     }
 
-    oserr = DeviceSetStage(deviceId, DeviceStart);
-    if (oserr != OS_EOK) {
-        ERROR("BRCMSTB-GPIO %u: starting the device failed: %u", deviceId, oserr);
-        return oserr;
-    }
-    device->Stage = __GioStageStarted;
-
     oserr = __RegisterProtocol();
     if (oserr != OS_EOK) {
         return oserr;
@@ -341,8 +337,7 @@ __StopDevice(
         device->Stage = __GioStagePrepared;
     }
 
-    // DeviceStop also undoes a DevicePrepare that was never followed by a
-    // successful DeviceStart.
+    // The block was never started, so DeviceStop undoes DevicePrepare.
     if (device->Stage >= __GioStagePrepared) {
         oserr = DeviceSetStage(deviceId, DeviceStop);
         if (oserr != OS_EOK) {
