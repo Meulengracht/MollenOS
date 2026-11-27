@@ -176,7 +176,12 @@ Arm64SecondaryEntry:
     // The kernel uses only general registers and saves userspace SIMD state.
     mov x0, #ARM64_CPACR_FP_ENABLE
     msr cpacr_el1, x0
-    
+
+    // MDSCR_EL1=0 clears SS[0], KDE[13] and MDE[15]. Firmware may leave
+    // single-step or monitor debug enabled, and masking D in DAIF does not
+    // reset that state. Both the EL2 and EL1 entry paths pass through here.
+    msr mdscr_el1, xzr
+
     // Disable both EL0 timer controls (ENABLE[0]=0). CNTKCTL=0 also denies
     // EL0 counter/timer access until the kernel intentionally grants it.
     msr cntp_ctl_el0, xzr
