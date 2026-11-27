@@ -345,7 +345,9 @@ __ContractResourcesValid(
     }
 
     // Validate the lower bound before subtracting it to locate ramdisk bytes.
-    if (!boot->Ramdisk.Length || boot->Ramdisk.Data < context->ExternalPayloadBase) {
+    // The kernel maps the ramdisk by whole pages, so it must start on a page boundary.
+    if (!boot->Ramdisk.Length || boot->Ramdisk.Data < context->ExternalPayloadBase ||
+        (boot->Ramdisk.Data & RPI_PAGE_MASK)) {
         return 0;
     }
     ramdiskOffset = boot->Ramdisk.Data - context->ExternalPayloadBase;

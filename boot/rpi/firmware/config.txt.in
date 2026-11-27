@@ -38,8 +38,17 @@ dtoverlay=disable-bt
 # The firmware then prints RP1_UART and the port's CPU address as its first
 # line on GPIO 14. The build writes 1 here only when VALI_RPI5_EARLY_SERIAL=ON.
 # That kernel writes its log to RP1 UART0 at VALI_RPI5_EARLY_SERIAL_ADDRESS,
-# which must match the RP1_UART address. Every other build writes 0, and the
-# kernel writes its log to the SoC debug UART (the serial10 alias).
+# which must match the RP1_UART address. Every other build writes 0. That
+# kernel has no serial console, and the syslog service prints the log on RP1
+# UART0 through the PL011 driver once deviced has started RP1.
 enable_rp1_uart=@VALI_RPI_ENABLE_RP1_UART@
+
+# Enable RP1 UART0 (the serial node at RP1 offset 0x30000) on GPIO 14 and 15
+# for the PL011 driver.
+# The board trees mark the port as disabled, and deviced only publishes
+# enabled RP1 devices. The overlay sets it to okay and names the pin group
+# that deviced sets up on DevicePrepare. A VALI_RPI5_EARLY_SERIAL build never
+# starts the PCIe host of RP1, so there the port stays with the kernel.
+dtoverlay=uart0-pi5
 
 [all]

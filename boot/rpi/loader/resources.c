@@ -105,6 +105,14 @@ RpiLoadResources(
     if (context->ExternalPayloadLength < RPI_BUNDLE_HEADER_SIZE) {
         return RpiBootInvalidPayload;
     }
+
+    // The kernel maps the ramdisk by whole pages, and the ramdisk offset in the
+    // bundle is page aligned. The bundle must start on a page boundary as well,
+    // or the ramdisk would start inside a page. With followkernel, firmware loads
+    // the bundle right after kernel8.img, which the packager pads to whole pages.
+    if (context->ExternalPayloadBase & RPI_PAGE_MASK) {
+        return RpiBootInvalidPayload;
+    }
     
     bundle = (const unsigned char*)(uintptr_t)context->ExternalPayloadBase;
     if (!__BundleHeaderValid(bundle, context->ExternalPayloadLength)) {
