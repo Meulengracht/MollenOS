@@ -1,0 +1,14 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The PL011 UARTs inside RP1 (Raspberry Pi 5 and Compute Module 5). deviced
+  # sets up their reference clock and pins on DevicePrepare. The SoC's own
+  # PL011 ports ("arm,pl011") are left out: one of them carries the kernel
+  # log, and the driver has no rule yet for taking a port over from the
+  # kernel.
+  compatibles:
+    - arm,pl011-axi
+
+  # Access the port registers, and install the fast interrupt handler.
+  capabilities:
+    - deviceio-access
+    - interrupt-control

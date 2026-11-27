@@ -1,0 +1,113 @@
+/**
+ * Serial Port Contract
+ * The driver of a serial port (a UART) implements this contract, for example
+ * the PL011 driver. Clients find the port through the driver contract: the
+ * driver names "serial" when asked for the protocols of the device.
+ *
+ * Bytes travel as a plain stream with no framing. The driver keeps a receive
+ * buffer and a transmit buffer of its own, so the client never waits for the
+ * wire. A write takes as many bytes as fit in the transmit buffer, and a read
+ * takes what has arrived so far.
+ *
+ * deviceId is the port's device, as given to the driver by deviced.
+ * Every call returns an oserr_t. Other output values are valid only on OS_EOK.
+ *
+ * Events go only to clients that called subscribe. A client that can no
+ * longer be reached is removed from the list without notice.
+ */
+
+import "../types"
+
+namespace ctt
+
+// Size limits of one call. Messages are at most 2048 bytes including the
+// header, so one read or write moves at most TRANSFER_BYTES bytes.
+// SUBSCRIBERS is how many clients one port sends events to at a time.
+enum serial_limit {
+    TRANSFER_BYTES = 1024,
+    SUBSCRIBERS = 4
+}
+
+enum serial_parity {
+    NONE = 0,
+    ODD = 1,
+    EVEN = 2
+}
+
+enum serial_stop_bits {
+    ONE = 1,
+    TWO = 2
+}
+
+// RTS_CTS lets the port pause the other side, and be paused by it, with the
+// RTS and CTS lines. A port whose lines are not wired refuses it.
+enum serial_flow_control {
+    NONE = 0,
+    RTS_CTS = 1
+}
+
+// Line settings. data_bits is 5 to 8. A new port starts at 115200 baud,
+// 8 data bits, no parity, 1 stop bit and no flow control.
+struct serial_line {
+    uint32              baud_rate;
+    uint8               data_bits;
+    serial_parity       parity;
+    serial_stop_bits    stop_bits;
+    serial_flow_control flow_control;
+}
+
+// Counts since the port was set up. They only grow, and wrap at 2^64.
+// framing_errors: a byte arrived without a valid stop bit.
+// parity_errors: a byte arrived with the wrong parity bit.
+// breaks: the line was held low longer than one whole byte.
+// overruns: the port's receive FIFO was full, so the hardware lost bytes.
+// dropped: the driver's receive buffer was full, so the driver lost bytes.
+struct serial_counters {
+    uint64 received_bytes;
+    uint64 sent_bytes;
+    uint64 framing_errors;
+    uint64 parity_errors;
+    uint64 breaks;
+    uint64 overruns;
+    uint64 dropped;
+}
+
+service serial : message {
+    // Read the line settings in use.
+    func get_line(uuid_t deviceId) : (oserr_t result, serial_line line) = 1;
+
+    // Change the line settings. Bytes that are still in the transmit buffer
+    // are sent with the new settings. OS_EINVALPARAMS for a value outside
+    // the ranges above, OS_ENOTSUPPORTED for a setting the port cannot use.
+    // The old settings stay in use on failure.
+    func set_line(uuid_t deviceId, serial_line line) : (oserr_t result) = 2;
+
+    // Queue bytes for sending. written is how many were taken, which may be
+    // fewer than given when the transmit buffer is nearly full. The rest must
+    // be written again, for example after the transmit_ready event.
+    // OS_EINVALPARAMS for more than TRANSFER_BYTES bytes.
+    func write(uuid_t deviceId, uint8[] data) : (oserr_t result, uint32 written) = 3;
+
+    // Take up to maxLength received bytes, at most TRANSFER_BYTES. data is
+    // empty when nothing has arrived.
+    func read(uuid_t deviceId, uint32 maxLength) : (oserr_t result, uint8[] data) = 4;
+
+    // Read the counters of the port.
+    func get_counters(uuid_t deviceId) : (oserr_t result, serial_counters counters) = 5;
+
+    // Start or stop sending events of the port to the calling client.
+    // subscribe gives OS_EEXISTS when the client is already listed, and
+    // OS_EBUSY when SUBSCRIBERS clients are. unsubscribe gives OS_ENOENT
+    // when the client is not listed.
+    func subscribe(uuid_t deviceId) : (oserr_t result) = 6;
+    func unsubscribe(uuid_t deviceId) : (oserr_t result) = 7;
+
+    // New bytes have arrived. available is how many are waiting to be read.
+    // The event is sent again only after a read has emptied the buffer, or
+    // once more bytes arrive after that.
+    event data_received : (uuid_t deviceId, uint32 available) = 8;
+
+    // A write took fewer bytes than given, and the transmit buffer has now
+    // been sent in full.
+    event transmit_ready : (uuid_t deviceId) = 9;
+}

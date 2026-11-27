@@ -5,3 +5,6 @@ add_subdirectory(usb/ehci)
 add_subdirectory(usb/ohci)
 add_subdirectory(usb/uhci)
 add_subdirectory(usb/hub)
+
+# build uart modules
+add_subdirectory(uart/pl011)
