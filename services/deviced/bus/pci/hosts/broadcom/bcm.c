@@ -921,8 +921,9 @@ __BcmCheckInitialize(
 }
 
 // Waits for the link, then sets up the bridge windows and marks the host
-// ready. Returns an error when the link stays down or the bridge windows
-// fail, and leaves the teardown to the caller.
+// ready. Returns OS_ENOTCONNECTED when the link stays down, which is what an
+// empty slot looks like, or the error of the bridge windows. Leaves the
+// teardown to the caller.
 static oserr_t
 __BcmStartLink(
     _In_ PciHost_t*               bus,
@@ -960,8 +961,11 @@ __BcmStartLink(
         BcmPciDelay(BCM_PCIE_LINK_POLL_MS);
     }
 
-    ERROR("__BcmStartLink segment %u link did not come up", firmware->Segment);
-    return OS_EUNKNOWN;
+    // No device answered. The caller decides how to report it, as an empty
+    // slot is not an error.
+    TRACE("__BcmStartLink segment %u link did not come up after %u polls",
+        firmware->Segment, BCM_PCIE_LINK_POLL_ATTEMPTS + 1);
+    return OS_ENOTCONNECTED;
 }
 
 // Steps:

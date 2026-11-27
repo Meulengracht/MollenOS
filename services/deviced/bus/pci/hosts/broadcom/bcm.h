@@ -143,7 +143,8 @@ BcmPciGetVariant(
  * @param hostOut Receives the unregistered host on success. On failure, receives
  *                NULL unless cleanup also failed. A non-NULL failed host must
  *                only be passed to PciHostDestroy until cleanup succeeds.
- * @return OS_EOK on success, or a range, allocation, mapping or setup error.
+ * @return OS_EOK on success, OS_ENOTCONNECTED when the link did not come up
+ *         (no device in the slot), or a range, allocation, mapping or setup error.
  *         Any non-NULL output transfers ownership to the caller, including failure.
  */
 __EXTERN oserr_t
@@ -160,8 +161,9 @@ BcmPciHostCreate(
  *                   succeeds.
  * @param firmware Settings and resources to use. Its referenced device-tree data
  *                 must remain mapped and unchanged while the host is in use.
- * @return OS_EOK when the connection is active, or an error for invalid inputs,
- *         unsupported settings, failed allocation or hardware setup, or a timeout.
+ * @return OS_EOK when the connection is active, OS_ENOTCONNECTED when the link
+ *         did not come up, or an error for invalid inputs, unsupported settings,
+ *         failed allocation or hardware setup.
  *         Hardware setup failures call the chip's Stop function before returning.
  *         Failed cleanup keeps OpContext installed. Keep controller and firmware
  *         alive and retry BcmPciDestroy before reinitializing or releasing registers.

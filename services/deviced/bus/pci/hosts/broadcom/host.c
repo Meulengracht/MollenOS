@@ -18,6 +18,8 @@
  * 
  */
 
+//#define __TRACE
+
 #include <ddk/utils.h>
 #include <stdlib.h>
 
@@ -76,7 +78,15 @@ BcmPciHostCreate(
 
     controller = (struct BcmPciHost*)(host + 1);
 
+    // A link that stays down means the slot is empty. The caller reports
+    // that once, so it is only traced here.
     status = BcmPciInitialize(host, controller, firmware);
+    if (status == OS_ENOTCONNECTED) {
+        TRACE("BcmPciHostCreate: node %u domain %u buses %u-%u has no link",
+              firmware->NodeOffset, firmware->Segment,
+              firmware->BusStart, firmware->BusEnd);
+        goto error;
+    }
     if (status != OS_EOK) {
         ERROR("BcmPciHostCreate: failed to initialize node %u domain %u buses %u-%u (%u)",
               firmware->NodeOffset, firmware->Segment,

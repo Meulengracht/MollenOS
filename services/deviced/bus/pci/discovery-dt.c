@@ -148,6 +148,19 @@ __FindSerialConsoleHost(
 }
 #endif
 
+/**
+ * @brief Starts a Broadcom PCI host, attaches it and scans its buses.
+ *
+ * A link that does not come up (OS_ENOTCONNECTED) means that no device sits
+ * in the slot, like the empty PCIe slot of the Compute Module 5 IO board.
+ * That is reported once and is not a startup error, so device startup does
+ * not retry the host. The host is started again only when a later discovery
+ * pass runs for another reason, as the hardware does not report a device
+ * that is plugged in later.
+ *
+ * @param firmwareHost Host description from the device tree.
+ * @param tree Firmware tree that the host keeps a reference on.
+ */
 static void
 __DiscoverBroadcomHost(
     _In_ const struct FdtPciHost* firmwareHost,
@@ -157,6 +170,15 @@ __DiscoverBroadcomHost(
     oserr_t    status;
 
     status = BcmPciHostCreate(firmwareHost, &host);
+    if (status == OS_ENOTCONNECTED) {
+        WARNING("__DiscoverBroadcomHost: no device on segment %u, buses %u-%u, the PCIe link did "
+                "not come up. The host is not started",
+            firmwareHost->Segment, firmwareHost->BusStart, firmwareHost->BusEnd);
+        // The host is only returned when its cleanup failed. The discard
+        // keeps it for another cleanup attempt and requests a retry for that.
+        PciDiscoveryDiscardHost(host, tree);
+        return;
+    }
     if (status != OS_EOK) {
         ERROR("__DiscoverBroadcomHost: failed to create segment %u, buses %u-%u, type %u (%u)",
             firmwareHost->Segment, firmwareHost->BusStart, firmwareHost->BusEnd,

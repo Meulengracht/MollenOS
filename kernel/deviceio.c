@@ -98,22 +98,30 @@ static int __DetectIoOverlaps(
     return LIST_ENUMERATE_CONTINUE;
 }
 
+// Handle destructor of a registration made by RegisterSystemDeviceIo. The
+// handle layer calls it with the resource given to CreateHandle, which is the
+// registry entry and not the caller's DeviceIo_t. Removing the entry frees its
+// range, so the same registers can be registered again, for example when
+// deviced retries the start of a PCI host.
 static void
-DestroySystemDeviceIo(
-    _In_ void* Resource)
+__DestroySystemDeviceIo(
+    _In_ void* resource)
 {
-    DeviceIo_t*       IoSpace = Resource;
-    DeviceIOEntry_t* SystemIo;
-    
-    TRACE("DestroySystemDeviceIo(Id %" PRIuIN ")", IoSpace);
+    DeviceIOEntry_t* ioEntry = resource;
 
-    SystemIo = (DeviceIOEntry_t*)list_find_value(&g_ioSpaces, VOID_KEY(IoSpace->Id));
-    if (SystemIo == NULL || SystemIo->Owner != UUID_INVALID) {
+    TRACE("__DestroySystemDeviceIo(id=%u)", ioEntry->Io.Id);
+
+    // A range that is still mapped stays registered. Removing it would let a
+    // new registration map the same registers while this mapping exists. The
+    // handle is gone, so the range stays taken until the system restarts.
+    if (ioEntry->Owner != UUID_INVALID) {
+        WARNING("__DestroySystemDeviceIo: io-space %u is still acquired by %u, keeping its registration",
+                ioEntry->Io.Id, ioEntry->Owner);
         return;
     }
-    
-    list_remove(&g_ioSpaces, list_find(&g_ioSpaces, VOID_KEY(IoSpace->Id)));
-    kfree(SystemIo);
+
+    list_remove(&g_ioSpaces, &ioEntry->Header);
+    kfree(ioEntry);
 }
 
 oserr_t
@@ -144,7 +152,15 @@ RegisterSystemDeviceIo(
     
     memset(ioEntry, 0, sizeof(DeviceIOEntry_t));
     ioEntry->Owner = UUID_INVALID;
-    ioSpace->Id     = CreateHandle(HandleTypeGeneric, NULL, DestroySystemDeviceIo, ioEntry);
+    ioSpace->Id     = CreateHandle(HandleTypeGeneric, NULL, __DestroySystemDeviceIo, ioEntry);
+
+    // Without a handle the registration could never be destroyed, and its
+    // range would stay taken.
+    if (ioSpace->Id == UUID_INVALID) {
+        ERROR("RegisterSystemDeviceIo: failed to create a handle for the io-space");
+        kfree(ioEntry);
+        return OS_EOOM;
+    }
     ELEMENT_INIT(&ioEntry->Header, VOID_KEY(ioSpace->Id), ioEntry);
     memcpy(&ioEntry->Io, ioSpace, sizeof(DeviceIo_t));
     
