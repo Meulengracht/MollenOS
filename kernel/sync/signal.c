@@ -33,7 +33,9 @@
 #include <handles/global.h>
 #include <machine.h>
 #include <scheduler.h>
+#include <stdlib.h>
 #include <threading.h>
+
 #include "../threads/private.h"
 
 static void
@@ -78,13 +80,14 @@ __ExecuteSignalOnCore(
             SchedulerExpediteObject(thread->SchedulerObject);
         }
         
-        // CASE 2.2: The thread is currently executing user code. In this case
-        //           we can simply process all the queued signals onto the current
-        //           context. In this case we can also safely assume the thread is 
-        //           not currently blocked, as it would require a system call.
+        // CASE 2.2: The thread is waiting to run user code. Another thread's
+        //           memory space may be active on this core, so the signal frame
+        //           cannot be written to its stack from here. The signals stay
+        //           queued, and ThreadingAdvance adds them once the thread is
+        //           selected and its memory space is active. The thread is not
+        //           blocked, as that would require a system call.
         else {
             TRACE("[signal] [execute] case 2.2");
-            SignalProcessQueued(thread, thread->ContextActive);
         }
     }
 }
@@ -178,6 +181,7 @@ SignalExecuteLocalThreadTrap(
 {
     Thread_t*    thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
     unsigned int argument = ((unsigned int)(signal & 0xFF) << 24 | SIGNAL_FLAG_SEPERATE_STACK | SIGNAL_FLAG_HARDWARE_TRAP | flags);
+    oserr_t      status;
 
     assert(thread != NULL);
 
@@ -201,7 +205,7 @@ SignalExecuteLocalThreadTrap(
 
     // We do absolutely not care about the existing signal stack
     // in case of local trap signals
-    ArchThreadContextPushInterceptor(
+    status = ArchThreadContextPushInterceptor(
         context,
         (uintptr_t)thread->Contexts[THREADING_CONTEXT_SIGNAL],
         MemorySpaceSignalHandler(thread->MemorySpace),
@@ -209,6 +213,25 @@ SignalExecuteLocalThreadTrap(
         (uintptr_t)argument0,
         (uintptr_t)argument1
     );
+    if (status == OS_EOK) {
+        return;
+    }
+
+    // Another thread is changing the mappings of this memory space. The context
+    // is unchanged, so the faulting instruction runs again and traps again.
+    if (status == OS_EBUSY) {
+        TRACE("[signal] [execute_trap] mappings busy, retrying signal %i", signal);
+        return;
+    }
+
+    // The signal stack is no longer writable userspace memory, for example
+    // because the thread unmapped it. The handler cannot run, and returning
+    // would only trap again, so the thread is ended. A trap from userspace runs
+    // in the thread's own context, so it may block while ending the thread.
+    ERROR("[signal] [execute_trap] thread %s cannot receive signal %i at 0x%" PRIxIN ": %u",
+          ThreadName(thread), signal, CONTEXT_IP(context), status);
+    InterruptEnable();
+    ThreadExit(EXIT_FAILURE);
 #endif
 }
 
@@ -218,9 +241,11 @@ SignalProcessQueued(
     _In_ Context_t* context)
 {
     ThreadSignal_t threadSignal;
-    uintptr_t      alternativeStack;
+    uintptr_t      stack;
     uintptr_t      handler;
     size_t         flags;
+    size_t         bytesRead;
+    oserr_t        status;
     TRACE("SignalProcessQueued(thread=0x%" PRIxIN ", context=" PRIxIN ")", thread, context);
 
     if (!thread || !context) {
@@ -236,7 +261,54 @@ SignalProcessQueued(
     }
 
     for (;;) {
-        size_t bytesRead = streambuffer_stream_in(
+        // Look at the next signal without removing it. It is only removed once
+        // its frame has been written, or once it is clear it can never be.
+        bytesRead = streambuffer_stream_in(
+            thread->Signaling.Signals,
+            &threadSignal,
+            sizeof(ThreadSignal_t),
+            &(streambuffer_rw_options_t) {
+                .flags = STREAMBUFFER_NO_BLOCK | STREAMBUFFER_PEEK,
+                .async_context = NULL,
+                .deadline = NULL
+            }
+        );
+        if (!bytesRead) {
+            break;
+        }
+
+        // A separate stack means the thread's signal stack, the same stack that
+        // hardware traps use. Otherwise the frame goes on the current user stack.
+        stack = 0;
+        if (threadSignal.Flags & SIGNAL_FLAG_SEPERATE_STACK) {
+            stack = (uintptr_t)thread->Contexts[THREADING_CONTEXT_SIGNAL];
+        }
+
+        flags = ((uint32_t)threadSignal.Signal << 24 | threadSignal.Flags);
+        status = ArchThreadContextPushInterceptor(
+            context,
+            stack,
+            handler,
+            flags,
+            (uintptr_t)threadSignal.Argument,
+            0
+        );
+
+        // Another thread holds the mapping lock. Leave this and later signals
+        // queued. They are added the next time the thread returns to userspace.
+        if (status == OS_EBUSY) {
+            TRACE("SignalProcessQueued: mappings busy, keeping signal %i queued", threadSignal.Signal);
+            break;
+        }
+
+        // The stack is not writable userspace memory. The handler cannot run
+        // for this signal, so it is dropped instead of being retried forever.
+        if (status != OS_EOK) {
+            ERROR("SignalProcessQueued: dropping signal %i for thread %s, stack is not writable: %u",
+                  threadSignal.Signal, ThreadName(thread), status);
+        }
+
+        bytesRead = streambuffer_stream_in(
             thread->Signaling.Signals,
             &threadSignal,
             sizeof(ThreadSignal_t),
@@ -246,26 +318,10 @@ SignalProcessQueued(
                 .deadline = NULL
             }
         );
-        if (!bytesRead) {
+        if (bytesRead != sizeof(ThreadSignal_t)) {
+            ERROR("SignalProcessQueued: signal queue for thread %s changed while reading", ThreadName(thread));
             break;
         }
-        
-        if (threadSignal.Flags & SIGNAL_FLAG_SEPERATE_STACK) {
-            // Missing implementation
-            // AlternativeStack = Signal.Stack;
-        } else {
-            alternativeStack = 0;
-        }
-
-        flags = ((uint32_t)threadSignal.Signal << 24 | threadSignal.Flags);
-        ArchThreadContextPushInterceptor(
-            context,
-            alternativeStack,
-            handler,
-            flags,
-            (uintptr_t)threadSignal.Argument,
-            0
-        );
         atomic_fetch_sub(&thread->Signaling.Pending, 1);
     }
 #endif // !__OSCONFIG_DISABLE_SIGNALLING

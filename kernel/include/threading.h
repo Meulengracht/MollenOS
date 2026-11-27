@@ -438,6 +438,12 @@ SignalSend(
  * enters the handler when the trap returns, using the separate signal stack.
  * A fault at a nonzero kernel instruction address causes a kernel panic.
  *
+ * The trap must come from userspace, so the call runs in the thread's own
+ * context. If another thread holds the mapping lock, the context is left
+ * unchanged and the instruction traps again when it is retried. If the signal
+ * stack is not writable userspace memory, the thread is ended with
+ * EXIT_FAILURE and this call does not return.
+ *
  * @param context Saved registers for the faulting instruction.
  * @param signal Signal number packed into the handler's first argument.
  * @param flags Extra SIGNAL_FLAG_* values to include with the trap flags.
@@ -455,9 +461,16 @@ SignalExecuteLocalThreadTrap(
 /**
  * @brief Adds queued signal handlers to a saved userspace context.
  *
- * Call on the target core while the context cannot be changed by scheduling.
- * Signals stay queued until the memory space has a handler installed. Each
- * removed queue entry reduces Pending after its handler frame has been added.
+ * Call on the target core while the context cannot be changed by scheduling,
+ * and while the thread's memory space is the active one, because each signal
+ * frame is written to the thread's user stack. Never blocks, so it can be
+ * called from interrupt handlers.
+ *
+ * Signals stay queued until the memory space has a handler installed. A signal
+ * also stays queued when another thread holds the mapping lock. It is added the
+ * next time the thread returns to userspace. A signal whose frame cannot be
+ * written because the stack is not writable userspace memory is dropped and
+ * logged. Each removed queue entry reduces Pending.
  *
  * @param thread Thread whose signal queue is processed. NULL does nothing.
  * @param context Saved context to update. NULL does nothing.

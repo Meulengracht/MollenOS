@@ -195,6 +195,21 @@ interrupt to the remote core. Even if the interrupt send reports an error, the
 callback stays queued and must release that reference if it runs later. Releasing
 it in the sender as well could leave the callback pointing at a freed thread.
 
+A signal frame is written to the thread's user stack with
+`MemorySpaceTryCopyToUser`, so the thread's memory space must be the active one.
+The callback only writes the frame when the target thread is the current thread
+on its core. Otherwise the signal stays queued, and `ThreadingAdvance` writes the
+frame when it selects the thread to return to userspace. A system call that
+returns writes any queued frames as well. If another thread holds the mapping
+lock, the signal stays queued until the next of these points. A queued signal
+whose stack is not writable userspace memory is dropped and logged.
+
+A hardware trap writes its frame to the thread's signal stack. If that stack is
+not writable userspace memory, the handler cannot run, and returning to the
+faulting instruction would only trap again. The exception handler then calls
+`ThreadExit(EXIT_FAILURE)`. A trap from userspace runs in the thread's own
+context, so it can take the mutexes that `ThreadExit` needs.
+
 ## Known gaps
 
 After the last reference is released, a late join cannot recover the exit code

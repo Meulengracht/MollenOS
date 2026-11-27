@@ -253,14 +253,23 @@ MemorySpaceCommit(
     _In_ unsigned int   placementFlags);
 
 /**
- * @brief Changes the attributes of the given memory range.
+ * @brief Changes the read-only and executable attributes of userspace pages.
  *
- * @param memorySpace
- * @param address
- * @param length
- * @param attributes
- * @param previousAttributes
- * @return
+ * Only MAPPING_READONLY and MAPPING_EXECUTABLE are taken from attributes. All
+ * other attributes of each page (commit state, cache policy, device memory,
+ * persistent backing and guard pages) are kept. Every page in the range must be
+ * a mapped or reserved userspace page, and all pages are checked before any of
+ * them is changed. Shared memory views can only change MAPPING_READONLY, and
+ * only within the access their view allows.
+ *
+ * @param memorySpace Memory space that holds the range.
+ * @param address First byte of the range. Does not need to be page aligned.
+ * @param length Nonzero number of bytes in the range.
+ * @param attributes MAPPING_READONLY and MAPPING_EXECUTABLE to apply. Other bits are ignored.
+ * @param previousAttributes Receives the MAPPING_* attributes of the first page before the change.
+ * @return OS_EOK, OS_EINVALPARAMS for a range with a missing or kernel page,
+ *         OS_EPERMISSIONS when a shared memory view does not allow the access,
+ *         or OS_EINCOMPLETE if a page after the first could not be changed.
  */
 KERNELAPI oserr_t KERNELABI
 MemorySpaceChangeProtection(
@@ -301,6 +310,22 @@ MemorySpaceCloneMapping(
     _In_    unsigned int   placementFlags);
 
 /**
+ * @brief Checks that an address range lies inside the userspace regions.
+ *
+ * Only the address range is checked (user code, user heap and thread-local
+ * storage). The pages themselves are not looked up, so the range may still
+ * be unmapped.
+ *
+ * @param address First byte of the range.
+ * @param length Number of bytes in the range. Must be nonzero.
+ * @return true if every byte of the range is inside a userspace region.
+ */
+KERNELAPI bool KERNELABI
+MemorySpaceIsUserRange(
+    _In_ uintptr_t address,
+    _In_ size_t    length);
+
+/**
  * @brief Copies readable userspace memory into kernel memory.
  *
  * The caller must run in the memory space of the source thread, and all user
@@ -334,6 +359,26 @@ MemorySpaceCopyFromUser(
  */
 KERNELAPI oserr_t KERNELABI
 MemorySpaceCopyToUser(
+    _Out_ void*       userBuffer,
+    _In_  const void* kernelBuffer,
+    _In_  size_t      length);
+
+/**
+ * @brief Copies kernel memory into writable userspace memory without blocking.
+ *
+ * Works like MemorySpaceCopyToUser, but only tries the mapping lock once. This
+ * makes it usable from interrupt handlers, where the caller cannot wait for
+ * another thread to finish changing the mappings. The caller must run in the
+ * memory space of the destination thread.
+ *
+ * @param userBuffer Userspace destination in the current memory space.
+ * @param kernelBuffer Kernel source containing length bytes.
+ * @param length Nonzero number of bytes to copy.
+ * @return OS_EOK, OS_EBUSY if the mapping lock is held by another thread,
+ *         OS_EINVALPARAMS for an invalid range, or a page lookup error.
+ */
+KERNELAPI oserr_t KERNELABI
+MemorySpaceTryCopyToUser(
     _Out_ void*       userBuffer,
     _In_  const void* kernelBuffer,
     _In_  size_t      length);

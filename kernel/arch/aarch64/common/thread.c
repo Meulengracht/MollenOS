@@ -339,18 +339,23 @@ ArchThreadContextReset(
  * @brief Redirects a userspace return to an interceptor while saving the old context.
  *
  * Copies the original register state onto the selected user stack and passes
- * its address as the interceptor's first argument. The caller must provide
- * writable stack storage with room for the saved context and interceptor use.
- * This function does not validate or allocate that storage.
+ * its address as the interceptor's first argument. The stack comes from
+ * userspace, so it is written through MemorySpaceTryCopyToUser. That checks the
+ * pages are writable userspace RAM and never waits for the mapping lock, which
+ * makes this safe to call from interrupt handlers. The memory space of the
+ * thread that owns the context must be the active one.
  *
- * @param context Saved context to redirect on its next userspace return.
+ * @param context Saved context to redirect on its next userspace return. It is
+ *                only changed when the frame was written.
  * @param temporaryStack Alternate stack top, or zero to use the saved user stack pointer.
  * @param address Interceptor's entry address.
  * @param argument0 Additional interceptor argument, passed in x1.
  * @param argument1 Additional interceptor argument, passed in x2.
  * @param argument2 Additional interceptor argument, passed in x3.
+ * @return OS_EOK, OS_EBUSY if the mapping lock is held by another thread, or
+ *         OS_EINVALPARAMS if the stack cannot hold the frame.
  */
-void
+oserr_t
 ArchThreadContextPushInterceptor(
     _In_ Context_t* context,
     _In_ uintptr_t  temporaryStack,
@@ -360,12 +365,21 @@ ArchThreadContextPushInterceptor(
     _In_ uintptr_t  argument2)
 {
     uintptr_t stack = temporaryStack ? temporaryStack : context->UserSp;
+    oserr_t   status;
+
+    // Check before subtracting, so a small stack pointer cannot wrap around.
+    if (stack < sizeof(Context_t)) {
+        return OS_EINVALPARAMS;
+    }
 
     // Preserve the interrupted state before changing any registers. Round the
     // new downward-growing stack position to the ABI's 16-byte alignment so
     // the interceptor starts with a correctly aligned stack.
-    stack = (stack - sizeof(*context)) & ~(ARM64_STACK_ALIGNMENT - 1ULL);
-    memcpy((void*)stack, context, sizeof(*context));
+    stack = (stack - sizeof(Context_t)) & ~(ARM64_STACK_ALIGNMENT - 1ULL);
+    status = MemorySpaceTryCopyToUser((void*)stack, context, sizeof(Context_t));
+    if (status != OS_EOK) {
+        return status;
+    }
 
     // x0 points to the saved original context; x1-x3 carry the caller's values.
     // The interceptor can use that saved context when arranging signal return.
@@ -375,6 +389,7 @@ ArchThreadContextPushInterceptor(
     context->X[1] = argument0;
     context->X[2] = argument1;
     context->X[3] = argument2;
+    return OS_EOK;
 }
 
 /**

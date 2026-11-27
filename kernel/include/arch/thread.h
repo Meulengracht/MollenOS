@@ -143,18 +143,26 @@ ArchThreadContextReset(
     _In_ uintptr_t  argument);
 
 /**
- * @brief Adds an interceptor function that gets executed upon return of
- * of thread. This will then be the next thing executed. Optionally a safe
- * stack can be provided that will be used for execution.
+ * @brief Adds an interceptor function that runs when the thread next returns
+ * to userspace. A copy of the current context is written to the user stack (or
+ * to temporaryStack), and the interceptor receives its address.
  *
- * @param context
- * @param temporaryStack
- * @param address
- * @param argument0
- * @param argument1
- * @param argument2
+ * The stacks come from userspace, so the frame is written with
+ * MemorySpaceTryCopyToUser. The memory space of the thread that owns the context
+ * must be the active one. The call never blocks, so it can be used from
+ * interrupt handlers. On failure nothing in the context is changed.
+ *
+ * @param context Saved userspace context to redirect.
+ * @param temporaryStack Top of the stack to place the frame on, or zero for the
+ *                       thread's current user stack.
+ * @param address Entry address of the interceptor.
+ * @param argument0 First extra argument for the interceptor.
+ * @param argument1 Second extra argument for the interceptor.
+ * @param argument2 Third extra argument for the interceptor.
+ * @return OS_EOK, OS_EBUSY if another thread holds the mapping lock (try again
+ *         later), or OS_EINVALPARAMS if the stack cannot hold the frame.
  */
-KERNELAPI void KERNELABI
+KERNELAPI oserr_t KERNELABI
 ArchThreadContextPushInterceptor(
     _In_ Context_t* context,
     _In_ uintptr_t  temporaryStack,

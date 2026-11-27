@@ -190,16 +190,41 @@ ScMemoryProtect(
     _In_  unsigned int  flags,
     _Out_ unsigned int* previousFlags)
 {
+    unsigned int protection = 0;
+    unsigned int previous;
+    oserr_t      oserr;
+
     if (!memoryPointer || !length) {
         return OS_EOK;
     }
-    return MemorySpaceChangeProtection(
+
+    // The range must be userspace memory. The memory space also checks that each
+    // page is a userspace page, but kernel addresses are rejected here first.
+    if (!MemorySpaceIsUserRange((uintptr_t)memoryPointer, length)) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Callers pass MEMORY_* flags. Only write and execute access can be changed.
+    // The memory space keeps all other attributes of each page.
+    if (!(flags & MEMORY_WRITE))     { protection |= MAPPING_READONLY; }
+    if (flags & MEMORY_EXECUTABLE)   { protection |= MAPPING_EXECUTABLE; }
+
+    oserr = MemorySpaceChangeProtection(
         GetCurrentMemorySpace(),
         (uintptr_t)memoryPointer,
         length,
-        flags | MAPPING_USERSPACE,
-        previousFlags
+        protection,
+        &previous
     );
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    if (previousFlags == NULL) {
+        return OS_EOK;
+    }
+    previous = __ConvertToUserMemoryFlags(previous);
+    return MemorySpaceCopyToUser(previousFlags, &previous, sizeof(previous));
 }
 
 oserr_t

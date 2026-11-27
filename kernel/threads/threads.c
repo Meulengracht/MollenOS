@@ -38,6 +38,7 @@
 #include <handles/handle.h>
 #include <heap.h>
 #include <limits.h>
+#include <machine.h>
 #include <memoryspace.h>
 #include <string.h>
 #include <stdio.h>
@@ -1001,6 +1002,17 @@ GetNextThread:
     }
 
     CpuCoreSetInterruptContext(core, nextThread->ContextActive);
+
+    // Signals sent while this thread waited to run are added here, because its
+    // memory space is now the active one. This only works for a context that
+    // returns to userspace. A thread that resumes inside a system call adds its
+    // signals when the system call returns instead.
+    if (!(nextThread->Flags & THREADING_IDLE) &&
+        atomic_load(&nextThread->Signaling.Pending) != 0 &&
+        !IS_KERNEL_CODE(CONTEXT_IP(nextThread->ContextActive))) {
+        SignalProcessQueued(nextThread, nextThread->ContextActive);
+    }
+
     if (pendingFinishHandle != UUID_INVALID) {
         CpuCoreDeferFinish(core, pendingFinishHandle);
     }

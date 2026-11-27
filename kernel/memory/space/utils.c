@@ -18,6 +18,7 @@
 #include <arch/mmu.h>
 #include <arch/utils.h>
 #include <assert.h>
+#include <debug.h>
 #include <machine.h>
 #include <heap.h>
 #include <limits.h>
@@ -70,45 +71,96 @@ __ChangeProtection(
     return oserr;
 }
 
+// Only these attributes can be changed by a protection change. Everything else
+// on the page (commit state, cache policy, device type, persistent backing and
+// guard pages) belongs to the mapping and must stay as it is.
+#define __PROTECTION_ATTRIBUTES (MAPPING_READONLY | MAPPING_EXECUTABLE)
+
 static oserr_t
-__ChangeSHMProtection(
+__ValidateProtectionPages(
     _In_  MemorySpace_t* memorySpace,
     _In_  vaddr_t        address,
-    _In_  size_t         length,
-    _In_  unsigned int   attributes,
+    _In_  size_t         pageCount,
+    _In_  unsigned int   protection,
     _Out_ unsigned int*  previousAttributes)
 {
     size_t       pageSize = GetMemorySpacePageSize();
-    size_t       pageCount = DIVUP(length + address % pageSize, pageSize);
     size_t       i;
-    unsigned int previous;
-    unsigned int ignored;
+    unsigned int attributes;
     oserr_t      status;
 
-    if (previousAttributes == NULL) {
-        return OS_EINVALPARAMS;
-    }
-
-    address &= ~(pageSize - 1);
     for (i = 0; i < pageCount; i++) {
-        status = GetMemorySpaceAttributes(memorySpace, address, pageSize, &previous);
+        status = GetMemorySpaceAttributes(memorySpace, address + i * pageSize, pageSize, &attributes);
         if (status != OS_EOK) {
-            return i == 0 ? status : OS_EINCOMPLETE;
+            WARNING("__ValidateProtectionPages: page 0x%" PRIxIN " has no mapping: %u",
+                  address + i * pageSize, status);
+            return OS_EINVALPARAMS;
+        }
+
+        // Kernel pages and pages that are neither mapped nor reserved can never
+        // have their protection changed through this path.
+        if (!(attributes & MAPPING_USERSPACE)) {
+            WARNING("__ValidateProtectionPages: page 0x%" PRIxIN " is not a userspace page",
+                  address + i * pageSize);
+            return OS_EINVALPARAMS;
+        }
+
+        // Device registers are never executable.
+        if ((attributes & MAPPING_DEVICE) && (protection & MAPPING_EXECUTABLE)) {
+            WARNING("__ValidateProtectionPages: page 0x%" PRIxIN " is device memory",
+                  address + i * pageSize);
+            return OS_EINVALPARAMS;
         }
 
         if (i == 0) {
-            *previousAttributes = previous;
+            *previousAttributes = attributes;
+        }
+    }
+    return OS_EOK;
+}
+
+static oserr_t
+__ChangeUserProtection(
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        address,
+    _In_  size_t         length,
+    _In_  unsigned int   protection,
+    _Out_ unsigned int*  previousAttributes)
+{
+    size_t       pageSize = GetMemorySpacePageSize();
+    size_t       pageCount;
+    size_t       i;
+    unsigned int attributes;
+    unsigned int ignored;
+    oserr_t      status;
+
+    if (length - 1 > UINTPTR_MAX - address) {
+        return OS_EINVALPARAMS;
+    }
+
+    pageCount = (length - 1 + address % pageSize) / pageSize + 1;
+    address &= ~(pageSize - 1);
+
+    // Check every page before changing any of them, so an invalid range does
+    // not leave the first part of it changed. The caller holds the mapping lock,
+    // so the pages cannot change between the two loops.
+    status = __ValidateProtectionPages(memorySpace, address, pageCount, protection, previousAttributes);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    for (i = 0; i < pageCount; i++) {
+        status = GetMemorySpaceAttributes(memorySpace, address, pageSize, &attributes);
+        if (status != OS_EOK) {
+            ERROR("__ChangeUserProtection: reading page 0x%" PRIxIN " failed: %u", address, status);
+            return i == 0 ? status : OS_EINCOMPLETE;
         }
 
-        // Keep each page's commit state when changing protection.
-        status = __ChangeProtection(
-            memorySpace,
-            address,
-            pageSize,
-            attributes | (previous & MAPPING_COMMIT),
-            &ignored
-        );
+        // Keep everything on the page except the two protection attributes.
+        attributes = (attributes & ~__PROTECTION_ATTRIBUTES) | protection;
+        status = __ChangeProtection(memorySpace, address, pageSize, attributes, &ignored);
         if (status != OS_EOK) {
+            ERROR("__ChangeUserProtection: updating page 0x%" PRIxIN " failed: %u", address, status);
             return i == 0 ? status : OS_EINCOMPLETE;
         }
         address += pageSize;
@@ -126,10 +178,11 @@ MemorySpaceChangeProtection(
 {
     struct MSContext*    context;
     struct MSAllocation* allocation;
+    unsigned int         protection;
     oserr_t              status;
     bool                 allowFreedPages;
 
-    if (memorySpace == NULL) {
+    if (memorySpace == NULL || length == 0 || previousAttributes == NULL) {
         return OS_EINVALPARAMS;
     }
     
@@ -149,26 +202,28 @@ MemorySpaceChangeProtection(
     if (status != OS_EOK) {
         goto exit;
     }
+
+    protection = attributes & __PROTECTION_ATTRIBUTES;
     if (allocation != NULL) {
-        status = SHMViewValidateMapping(allocation->SHM.View, allocation->SHM.Offset,
-                                        allocation->Length, attributes);
+        status = SHMViewValidateMapping(
+            allocation->SHM.View,
+            allocation->SHM.Offset,
+            allocation->Length,
+            attributes
+        );
         if (status != OS_EOK) {
             goto exit;
         }
 
-        // Protection changes cannot change backing lifetime or cache policy.
-        attributes &= MAPPING_READONLY;
-        attributes |= MAPPING_USERSPACE | MAPPING_PERSISTENT;
-        attributes |= allocation->Flags & MAPPING_NOCACHE;
-        status = __ChangeSHMProtection(memorySpace, address, length, attributes, previousAttributes);
-        goto exit;
+        // Shared memory views can only be made read-only or writable again.
+        protection &= MAPPING_READONLY;
     }
 
-    status = __ChangeProtection(
+    status = __ChangeUserProtection(
         memorySpace,
         address,
         length,
-        attributes,
+        protection,
         previousAttributes
     );
 

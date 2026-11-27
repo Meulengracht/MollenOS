@@ -50,10 +50,14 @@ MemoryFree(
 
 /**
  * @brief Changes the protection flags of a virtual memory region.
- * @param Memory Base address of the region to protect.
+ * Only write and execute access can be changed. Memory is always readable, and
+ * other attributes of the region (such as commit state or caching) stay as they are.
+ * @param Memory Base address of the region to protect. Must be userspace memory.
  * @param Length Size of the region in bytes.
- * @param Flags New memory protection flags.
- * @param PreviousFlags Receives the previous protection flags.
+ * @param Flags New access as MEMORY_* flags. MEMORY_WRITE makes the region writable
+ *              and MEMORY_EXECUTABLE makes it executable. Other flags are ignored.
+ * @param PreviousFlags Optional. Receives the MEMORY_* flags of the first page
+ *                      before the change.
  * @return OS_EOK on success; otherwise, an error code.
  */
 CRTDECL(oserr_t,

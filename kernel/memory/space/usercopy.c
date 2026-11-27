@@ -26,8 +26,8 @@
 #include <machine.h>
 #include "private.h"
 
-static bool
-__IsUserCopyRange(
+bool
+MemorySpaceIsUserRange(
     _In_ uintptr_t address,
     _In_ size_t    length)
 {
@@ -129,7 +129,8 @@ __CopyUser(
     _Out_ void*       destination,
     _In_  const void* source,
     _In_  size_t      length,
-    _In_  bool        toUser)
+    _In_  bool        toUser,
+    _In_  bool        wait)
 {
     MemorySpace_t*       space = GetCurrentMemorySpace();
     struct MSContext*    context = __MSContextGet(space);
@@ -149,14 +150,20 @@ __CopyUser(
         return OS_EINVALPARAMS;
     }
     
-    if (!__IsUserCopyRange(address, length)) {
+    if (!MemorySpaceIsUserRange(address, length)) {
         return OS_EINVALPARAMS;
     }
 
     // All map, unmap and protection changes in this group take this lock as
     // well. We hold it until the last user access is done, which also covers
-    // thread pages that are not tracked by an allocation.
-    MutexLock(&context->UserCopyLock);
+    // thread pages that are not tracked by an allocation. Callers that must not
+    // block (interrupt handlers) only try the lock once.
+    if (wait) {
+        MutexLock(&context->UserCopyLock);
+    } else if (MutexTryLock(&context->UserCopyLock) != OS_EOK) {
+        return OS_EBUSY;
+    }
+    
     allocation = MSAllocationAcquire(context, address);
     if (allocation != NULL) {
         if (!(allocation->Flags & MAPPING_USERSPACE) || address < allocation->Address) {
@@ -216,7 +223,8 @@ MemorySpaceCopyFromUser(
     _In_  size_t      length)
 {
     bool toUser = false;
-    return __CopyUser(kernelBuffer, userBuffer, length, toUser);
+    bool wait = true;
+    return __CopyUser(kernelBuffer, userBuffer, length, toUser, wait);
 }
 
 oserr_t
@@ -226,5 +234,17 @@ MemorySpaceCopyToUser(
     _In_  size_t      length)
 {
     bool toUser = true;
-    return __CopyUser(userBuffer, kernelBuffer, length, toUser);
+    bool wait = true;
+    return __CopyUser(userBuffer, kernelBuffer, length, toUser, wait);
+}
+
+oserr_t
+MemorySpaceTryCopyToUser(
+    _Out_ void*       userBuffer,
+    _In_  const void* kernelBuffer,
+    _In_  size_t      length)
+{
+    bool toUser = true;
+    bool wait = false;
+    return __CopyUser(userBuffer, kernelBuffer, length, toUser, wait);
 }

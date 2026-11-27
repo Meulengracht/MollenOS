@@ -26,6 +26,7 @@
 #include <arch/x86/memory.h>
 #include <arch/x86/x32/gdt.h>
 #include <debug.h>
+#include <heap.h>
 #include <log.h>
 #include <memoryspace.h>
 #include <stack_cache.h>
@@ -72,27 +73,7 @@
 // By doing this we can support adding interceptors when creating a new
 // context, for handling signals this is effective.
 
-static void
-__PushRegister(
-	_In_ uintptr_t* StackReference,
-	_In_ uintptr_t  Value)
-{
-	*StackReference -= sizeof(uint32_t);
-	*((uintptr_t*)(*StackReference)) = Value;
-}
-
-static void
-__PushContextOntoStack(
-	_In_ uintptr_t* StackReference,
-    _In_ Context_t* Context)
-{
-	// Create space on the stack, then copy values onto the bottom of the
-	// space subtracted.
-	*StackReference -= sizeof(Context_t);
-	memcpy((void*)(*StackReference), Context, sizeof(Context_t));
-}
-
-void
+oserr_t
 ArchThreadContextPushInterceptor(
     _In_ Context_t* Context,
     _In_ uintptr_t  TemporaryStack,
@@ -101,36 +82,55 @@ ArchThreadContextPushInterceptor(
     _In_ uintptr_t  Argument1,
     _In_ uintptr_t  Argument2)
 {
-	uintptr_t NewStackPointer;
-	
+    Context_t Saved;
+    uintptr_t ReturnAddress;
+    uintptr_t Frame;
+    oserr_t   Status;
+
 	TRACE("[context] [push_interceptor] stack 0x%" PRIxIN ", address 0x%" PRIxIN ", rip 0x%" PRIxIN,
 		TemporaryStack, Address, Context->Eip);
-	
-	// On the previous stack, we would like to keep the Rip as it will be activated
-	// before jumping to the previous address
-	if (!TemporaryStack) {
-        __PushRegister(&Context->UserEsp, Context->Eip);
-		
-		NewStackPointer = Context->UserEsp;
-        __PushContextOntoStack(&NewStackPointer, Context);
-	}
-	else {
-		NewStackPointer = TemporaryStack;
 
-        __PushRegister(&Context->UserEsp, Context->Eip);
-        __PushContextOntoStack(&NewStackPointer, Context);
+	// The interrupted instruction pointer is pushed on the thread's own stack,
+	// so the interceptor returns to it. The saved context goes on the selected
+	// stack. Both stack pointers come from userspace, so check them before
+	// subtracting and only write through the checked user copy.
+	if (Context->UserEsp < sizeof(Context->Eip)) {
+		return OS_EINVALPARAMS;
 	}
 
-	// Store all information provided, and 
-	Context->Eip = Address;
-	Context->Eax = NewStackPointer;
-	Context->Ebx = Argument0;
-	Context->Ecx = Argument1;
-	Context->Edx = Argument2;
-	
-	// Replace current stack with the one provided that has been adjusted for
-	// the copy of the context structure
-	Context->UserEsp = NewStackPointer;
+	ReturnAddress = Context->UserEsp - sizeof(Context->Eip);
+    
+	Frame = TemporaryStack ? TemporaryStack : ReturnAddress;
+	if (Frame < sizeof(Context_t)) {
+		return OS_EINVALPARAMS;
+	}
+	Frame -= sizeof(Context_t);
+
+	Status = MemorySpaceTryCopyToUser(
+        (void*)ReturnAddress,
+        &Context->Eip,
+        sizeof(Context->Eip)
+    );
+	if (Status != OS_EOK) {
+		return Status;
+	}
+
+	// The saved copy already has the return address pushed. 
+    // The active context is only changed once both writes have succeeded.
+	Saved = *Context;
+	Saved.UserEsp = ReturnAddress;
+	Status = MemorySpaceTryCopyToUser((void*)Frame, &Saved, sizeof(Context_t));
+	if (Status != OS_EOK) {
+		return Status;
+	}
+
+	Context->Eip     = Address;
+	Context->Eax     = Frame;
+	Context->Ebx     = Argument0;
+	Context->Ecx     = Argument1;
+	Context->Edx     = Argument2;
+	Context->UserEsp = Frame;
+	return OS_EOK;
 }
 
 void
