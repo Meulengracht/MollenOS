@@ -36,8 +36,8 @@
  * (zero-terminated strings packed back-to-back), or NULL when missing.
  * BusAddressCells and BusSizeCells are the counts declared by the bus for its
  * children. RegisterBase and RegisterLength give the device's first MMIO
- * register block as a CPU physical address, which rules use to tell apart
- * controllers that share the same compatible string.
+ * register block as a CPU physical address. Rules use it to tell which bus
+ * the device sits on, because a bus node carries no address of its own.
  */
 typedef struct FdtDmaBoardPath {
     const void* RootCompatible;
@@ -61,9 +61,10 @@ typedef struct FdtDmaBoardPath {
  * device directly under that bus. Before calling, validate the device with
  * FdtDmaDeviceIsDirect and both the bus and root with FdtDmaBusIsDirect.
  *
- * Output stays unchanged if no rule matches. Currently, only the SDIO1
- * controller of a BCM2712 (Raspberry Pi 5, Compute Module 5 and other boards
- * with that SoC) has a fallback rule (direct DMA to memory below 4 GiB).
+ * Output stays unchanged if no rule matches. Currently, only the peripheral
+ * bus of a BCM2712 (/soc@107c000000 on the Raspberry Pi 5, Compute Module 5
+ * and other boards with that SoC) has a fallback rule: 1:1 DMA to memory
+ * below 4 GiB for every device on that bus.
  *
  * @param path    Root, bus, and device details describing the three-node path.
  * @param windows Receives the fallback bus windows on success.

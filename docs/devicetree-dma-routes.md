@@ -1,0 +1,146 @@
+# Device Tree DMA routes for platform devices
+
+This page describes how Vali works out which RAM a Device Tree platform device
+can reach with direct DMA, and at which device address. It covers the rule for a
+bus that has no `dma-ranges` property, and the one board rule that exists today:
+the BCM2712 peripheral bus, where the VideoCore mailbox and SDIO1 sit.
+
+The code lives in two places. `librt/libfdt` holds the shared decoder
+(`FdtDmaDecode`, `FdtDmaCompose`) and the board rules (`FdtDmaBoardRoute`). The
+kernel's device pool scan (`kernel/arch/aarch64/devicetree/device-pool-fdt.c`)
+and deviced's `FdtPlatformDma` (`services/deviced/firmware/bindings/dma.c`) both
+use it.
+
+## How a route is built
+
+`FdtPlatformDma` starts from the enabled `memory` nodes, as CPU physical
+addresses. It then walks the device's parent buses from the root down to the
+device's own bus. At each bus it applies that bus's `dma-ranges`:
+
+| `dma-ranges` on the bus | Meaning |
+| --- | --- |
+| Present with windows | Each window maps child bus addresses to parent addresses. RAM outside every window is dropped. |
+| Present and empty (`dma-ranges;`) | Addresses pass through unchanged, limited by the bus's `#address-cells`. |
+| Missing | The bus gives no DMA route. The device gets `OS_ENOTSUPPORTED`. |
+
+The result is a list of `{PhysicalBase, DeviceBase, Length}` ranges. Drivers
+allocate DMA memory inside it and hand `DeviceBase` addresses to the hardware.
+
+A missing property is detected before the bus's cell counts are checked. There
+is nothing to decode, so a bus such as `/clocks` on BCM2712 (a `simple-bus` with
+`#size-cells = <0>` that holds fixed clocks) reads as "no route" and not as an
+unsupported cell format.
+
+## Why a missing `dma-ranges` means no route
+
+The Devicetree specification says, for `ranges`, that a bus without the
+property has no mapping between its children and its parent's address space.
+Its `dma-ranges` section gives the value types and says nothing more about an
+absent property. Vali reads `dma-ranges` the same way as `ranges`.
+
+Linux is stricter in its lookup and looser in what follows. `of_dma_get_range`
+in `drivers/of/address.c` walks up from the device's bus looking for a
+non-empty `dma-ranges`. An empty property sends it one level further up. It
+returns `-ENODEV` when it reaches the top without a non-empty one, or when a
+node above the device's own bus has no property at all. Then
+`of_dma_configure_id` in
+`drivers/of/device.c` decides. For platform devices it is called with
+`force_dma` set, and on `-ENODEV` it keeps going without a DMA map. The device
+gets 1:1 bus addresses and the 32-bit mask that `of_platform_device_create_pdata`
+gave it. That fallback is there for old trees. It is a guess.
+
+Vali does not copy the guess for every bus. On BCM2711 (Raspberry Pi 4) the
+devices on `/soc` see the first 1 GiB of RAM at bus address `0xc0000000`. The
+tree says so with `dma-ranges = <0xc0000000 0x0 0x00000000 0x40000000 ...>`.
+If a tree like that lost its `dma-ranges`, a 1:1 guess would hand devices wrong
+addresses and nothing would report it. A refused route shows up at once, in the
+log line `__PlatformDmaApplyBuses: node N has no DMA route through parent M`.
+The kernel has a second reason. It places one shared device pool at boot, in RAM
+that every active DMA route can reach. A route that is only a guess would move
+that pool.
+
+## Board rules
+
+When a bus has no `dma-ranges`, both walkers ask `FdtDmaBoardRoute` for a board
+rule. They only ask for a three-level path: the root, one bus directly below it,
+and the device directly below that bus. Every node on the path must also pass
+the direct DMA checks (`FdtDmaDeviceIsDirect`, `FdtDmaBusIsDirect`). Disabled
+nodes, PCI nodes, `iommus`, `iommu-map`, `dma-parent` and `memory-region` all
+stop the walk first. An explicit `dma-ranges` in the tree always wins over a
+board rule, even an empty or malformed one.
+
+A board rule is written per SoC, from what the hardware and the reference
+kernels show. Each rule gets host tests and mutation checks in `testing/`.
+
+### BCM2712 peripheral bus
+
+`FdtDmaBcm2712Soc` in `librt/libfdt/bcm2712.c` covers the peripheral bus of the
+BCM2712, the SoC of the Raspberry Pi 5, the Compute Module 5 and other boards.
+The tree describes it as:
+
+```
+soc@107c000000 {
+    compatible = "simple-bus";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    ranges = <0x00000000 0x10 0x00000000 0x80000000>;
+};
+```
+
+It has no `dma-ranges`. That holds for the mainline Linux `bcm2712.dtsi`, for
+the Raspberry Pi kernel tree (branch `rpi-6.12.y`) and for the DTBs bundled in
+`boot/rpi/firmware`. The VideoCore mailbox (`mailbox@7c013880`,
+`brcm,bcm2835-mbox`) and SDIO1 (`mmc@fff000`, the Pi 5 card slot and the CM5
+eMMC) both sit on this bus.
+
+The rule matches when:
+
+- the root compatible contains `brcm,bcm2712` (the board name is not checked),
+- the bus is a `simple-bus` with one address cell and one size cell,
+- the device's first register block, as a CPU address, lies fully inside the
+  bus window `0x10_0000_0000-0x10_7fff_ffff`.
+
+The device's own compatible is not checked. The route belongs to the bus.
+
+On a match the bus passes CPU physical addresses through unchanged, capped at
+4 GiB. `FdtPlatformDma` then cuts that down to the RAM that exists. The kernel
+pool scan does the same, so on BCM2712 boards the device pool lands below
+4 GiB.
+
+The basis for 1:1 addresses below 4 GiB:
+
+- Linux gives every device on this bus a 32-bit mask and no DMA map, as
+  described above. Its drivers run on that.
+- `rpi_firmware_property_list` in `drivers/firmware/raspberrypi.c` allocates
+  the message buffer with `dma_alloc_coherent` on the mailbox device and passes
+  the returned bus address straight to the mailbox. There is no alias and no
+  mask, apart from the low 4 bits that carry the channel number. So on BCM2712
+  the VideoCore takes the CPU physical address of the buffer, which must sit
+  below 4 GiB. This differs from BCM2711, where the same code passes a
+  `0xc0000000` alias because the Pi 4 tree has `dma-ranges` on `/soc`.
+- On the same SoC the `/axi` bus states the 1:1 layout outright, with
+  `dma-ranges` equal to its `ranges` over the first 64 GiB.
+
+The 4 GiB cap is what the reference kernels support. It says nothing about the
+widest address a given controller can drive.
+
+The `rpi-firmware` module opens its DMA context with a limit of `0xFFFFFFFF`
+and hands the device address of its message page to the mailbox. With this rule
+the mailbox gets one or more ranges where `DeviceBase == PhysicalBase`, all
+below 4 GiB. deviced logs them when the driver opens DMA, in lines like
+`Platform: device N (node M) DMA range 1 of 1: device 0x...-0x... is CPU 0x...`.
+
+## Tests
+
+- `testing/firmware/bcm2712_dma_test.inc`, run by
+  `testing/firmware/shared-tree-test.sh` against the bundled Pi 4, Pi 5 and
+  CM5 DTBs. It checks the SDIO1 and mailbox routes on BCM2712, the bus window
+  edges, the `/clocks` refusal, and that the Pi 4 mailbox still gets the
+  `0xc0000000` alias from its tree. `--mutation-check` breaks each condition
+  of the rule in turn and expects a failing check.
+- `testing/firmware/dma_test.c` checks that a missing property reads as "no
+  route" whatever the cell counts are, with nothing logged.
+- `testing/arm64-kernel/test_device_pool.py` checks where the kernel puts the
+  device pool for trees with only the mailbox on the peripheral bus, with a
+  register block outside or across the end of the window, and for the bundled
+  Pi 4, Pi 5 and CM5 DTBs.

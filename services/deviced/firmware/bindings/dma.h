@@ -94,9 +94,12 @@ FdtPciDmaMap(
  * physical RAM nodes in the Device Tree, then applies every parent bus's
  * dma-ranges from the root down toward the device. Every bus below the root
  * needs a dma-ranges property (an empty property passes addresses through
- * unchanged). One board exception exists: on Raspberry Pi 5, the SDIO1 bus
- * omits dma-ranges and gets a 4 GiB pass-through fallback. Other missing
- * routes, PCI buses, and IOMMU-translated devices are unsupported.
+ * unchanged). A missing property means the bus gives no DMA route, as the
+ * Device Tree specification says for "ranges". Board rules in libfdt
+ * (FdtDmaBoardRoute) are the only exception. Today one exists: the BCM2712
+ * peripheral bus (/soc@107c000000) omits dma-ranges and its devices get a
+ * 4 GiB pass-through route. Other missing routes, PCI buses, and
+ * IOMMU-translated devices are unsupported.
  *
  * Returns address intervals only. Buffer allocation, enabling device DMA,
  * and CPU cache flushes are handled separately by the caller.

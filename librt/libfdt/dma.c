@@ -234,6 +234,15 @@ FdtDmaDecode(
         return OS_EINVALPARAMS;
     }
 
+    // A missing property has nothing to decode, so the bus's cell counts do
+    // not matter. Report it before the format checks. Buses that never carry
+    // DMA, such as /clocks with #size-cells = <0>, then read as "no route"
+    // instead of as an unsupported format.
+    if (property->Bytes == NULL && property->Length == 0) {
+        *windows = (FdtDmaBusWindows_t) { .State = FdtDmaPropertyAbsent };
+        return OS_EOK;
+    }
+
     status = __DmaAddressLimit(property->ChildFormat, property->ChildCells, &result.ChildLimit);
     if (status != OS_EOK) {
         __DmaSetFault(fault, FdtDmaFaultChildFormat, 0, 0);
@@ -251,14 +260,12 @@ FdtDmaDecode(
         return OS_ENOTSUPPORTED;
     }
 
-    // Keep missing, empty (1:1 pass-through), and listed windows distinct so
-    // callers know whether a bus has no route at all or allows 1:1 DMA.
+    // Keep missing (handled above), empty (1:1 pass-through), and listed
+    // windows distinct so callers know whether a bus has no route at all or
+    // allows 1:1 DMA.
     if (property->Bytes == NULL) {
-        if (property->Length != 0) {
-            __DmaSetFault(fault, FdtDmaFaultMissingBytes, 0, 0);
-            return OS_EINVALPARAMS;
-        }
-        result.State = FdtDmaPropertyAbsent;
+        __DmaSetFault(fault, FdtDmaFaultMissingBytes, 0, 0);
+        return OS_EINVALPARAMS;
     } else if (property->Length == 0) {
         result.State = FdtDmaPropertyIdentity;
         if (parentLimit < result.ChildLimit) {

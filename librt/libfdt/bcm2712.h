@@ -23,27 +23,34 @@
 #include <fdt/board.h>
 
 /**
- * @brief Check whether a path describes the SDIO1 controller of a BCM2712
- *        and return its 32-bit direct DMA route.
+ * @brief Check whether a path describes a device on the BCM2712 peripheral
+ *        bus and return its 32-bit direct DMA route.
  *
- * The firmware trees of BCM2712 boards (Raspberry Pi 5, Compute Module 5 and
- * others) omit dma-ranges on the bus above SDIO1, even though SDIO1 can
- * access physical addresses below 4 GiB directly. The route is a property of
- * the SoC, so the root compatible must name "brcm,bcm2712" and the board
- * name is not checked. The device must be "brcm,bcm2712-sdhci" with the
- * register range 0x1000fff000, 0x260 bytes, on a "simple-bus" with one
- * address and one size cell. Callers must have already verified the
- * three-level layout (root -> bus -> device) and checked that the bus has no
- * dma-ranges property. Call through FdtDmaBoardRoute. Output is unchanged if
- * the path does not match.
+ * BCM2712 trees (Raspberry Pi 5, Compute Module 5 and others) describe the
+ * peripheral bus as /soc@107c000000, a "simple-bus" with one address and one
+ * size cell and the CPU window 0x10_0000_0000-0x10_7fff_ffff. The bus has no
+ * dma-ranges property, both in the upstream Linux tree and in the Raspberry
+ * Pi tree. The hardware still gives its devices direct DMA: they put CPU
+ * physical addresses on the bus unchanged and reach memory below 4 GiB. The
+ * VideoCore mailbox (message buffers for the firmware) and SDIO1 sit on this
+ * bus. Linux reaches the same result, because a platform device without a
+ * DMA map gets 1:1 addresses and a 32-bit DMA mask.
+ *
+ * A path matches when the root compatible names "brcm,bcm2712" (the board
+ * name is not checked), the bus is a "simple-bus" with one address and one
+ * size cell, and the device's first register block lies fully inside the
+ * CPU window above. The device compatible is not checked. Callers must have
+ * already verified the three-level layout (root -> bus -> device) and checked
+ * that the bus has no dma-ranges property. Call through FdtDmaBoardRoute.
+ * Output is unchanged if the path does not match.
  *
  * @param path    Root, bus, and device details for the candidate path.
  * @param windows Receives a 4 GiB pass-through window on match.
- * @return OS_EOK for SDIO1 of a BCM2712, OS_ENOTSUPPORTED for any other
- *         controller or SoC, or OS_EINVALPARAMS for NULL pointers.
+ * @return OS_EOK for a device on the BCM2712 peripheral bus, OS_ENOTSUPPORTED
+ *         for any other bus or SoC, or OS_EINVALPARAMS for NULL pointers.
  */
 __EXTERN oserr_t
-FdtDmaBcm2712Sdio(
+FdtDmaBcm2712Soc(
     _In_  const FdtDmaBoardPath_t* path,
     _Out_ FdtDmaBusWindows_t*      windows);
 

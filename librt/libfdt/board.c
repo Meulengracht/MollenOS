@@ -29,7 +29,7 @@ FdtDmaBoardRoute(
         return OS_EINVALPARAMS;
     }
 
-    // Try each board-specific rule until one matches. Currently only SDIO1 of
-    // a BCM2712 needs a fallback.
-    return FdtDmaBcm2712Sdio(path, windows);
+    // Try each board-specific rule until one matches. Currently only the
+    // peripheral bus of a BCM2712 needs a fallback.
+    return FdtDmaBcm2712Soc(path, windows);
 }

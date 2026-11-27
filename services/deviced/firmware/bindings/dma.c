@@ -499,9 +499,13 @@ __PlatformDmaApplyBuses(
             return status;
         }
 
-        // When a bus has no dma-ranges property, only a three-node path
-        // (root -> bus -> device, so count == 3 and i == 2) can ask for a
-        // board fallback route.
+        // A bus without a dma-ranges property gives no DMA route. It is not
+        // treated as 1:1: on BCM2711, for example, devices on /soc see RAM
+        // at 0xc0000000, so guessing 1:1 would hand out wrong addresses.
+        // Linux guesses 1:1 with a 32-bit mask for platform devices, but
+        // only for compatibility with old trees. Here only a three-node
+        // path (root -> bus -> device, so count == 3 and i == 2) can ask
+        // for a board fallback route, which libfdt keeps per SoC.
         if (ranges->State == FdtDmaPropertyAbsent) {
             if (count != 3 || i != 2) {
                 ERROR("__PlatformDmaApplyBuses: node %u has no DMA route through parent %u",

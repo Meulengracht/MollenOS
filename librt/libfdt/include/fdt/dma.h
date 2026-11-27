@@ -273,7 +273,10 @@ typedef struct FdtDmaFault {
  * firmware places its 32-bit tagged PCIe window at 0x4_00000000. Output
  * stays untouched on failure. A missing property (State = FdtDmaPropertyAbsent)
  * and an empty property (State = FdtDmaPropertyIdentity) both succeed and
- * stay distinct.
+ * stay distinct. A missing property is reported before the cell counts are
+ * checked, because there is nothing to decode. A bus with unusual cell
+ * counts (such as #size-cells = <0>) and no dma-ranges is then "no route",
+ * not an unsupported format.
  *
  * @param property Raw property bytes, length, and address formats for one bus.
  * @param windows  Receives the decoded windows on success.

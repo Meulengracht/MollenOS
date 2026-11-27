@@ -20,38 +20,53 @@
 #include "bcm2712.h"
 #include <fdt/reader.h>
 
+// CPU address window of the BCM2712 peripheral bus (/soc@107c000000). Its
+// "ranges" property maps bus addresses 0x0-0x7fffffff to CPU addresses
+// 0x10_0000_0000-0x10_7fff_ffff. A device whose first register block lies
+// inside this window sits on that bus.
+#define __BCM2712_SOC_CPU_BASE   0x1000000000ULL
+#define __BCM2712_SOC_CPU_LENGTH 0x80000000ULL
+
 oserr_t
-FdtDmaBcm2712Sdio(
+FdtDmaBcm2712Soc(
     _In_  const FdtDmaBoardPath_t* path,
     _Out_ FdtDmaBusWindows_t*      windows)
 {
-    // Several SDHCI controllers on BCM2712 share the "brcm,bcm2712-sdhci"
-    // compatible string. Match SDIO1 specifically by its CPU MMIO register
-    // range (0x1000fff000, 0x260 bytes). Its DMA engine uses 32-bit addresses
-    // directly with no address offset, regardless of where its registers sit.
-    // The route belongs to the SoC, so every board built on BCM2712 gets it:
-    // the Raspberry Pi 5, the Compute Module 5 and the others. The board name
-    // in the root compatible is not checked. The SoC name is, so a tree of
-    // another SoC with a node at the same address is still refused.
-    const uint64_t sdioBase = 0x1000fff000ULL;
-    const uint64_t sdioLength = 0x260ULL;
+    uint64_t offset;
 
     if (path == NULL || windows == NULL) {
         return OS_EINVALPARAMS;
     }
 
+    // The route belongs to the SoC, so every board built on BCM2712 gets it:
+    // the Raspberry Pi 5, the Compute Module 5 and the others. The board name
+    // in the root compatible is not checked. The SoC name is, so a tree of
+    // another SoC with a bus at the same address is still refused.
+    if (!FdtStringListContains(path->RootCompatible, path->RootCompatibleLength, "brcm,bcm2712")) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The peripheral bus is a simple-bus with one address and one size cell.
     if (path->BusAddressCells != 1 || path->BusSizeCells != 1 ||
         !FdtStringListContains(path->BusCompatible, path->BusCompatibleLength, "simple-bus")) {
         return OS_ENOTSUPPORTED;
     }
 
-    if (!FdtStringListContains(path->RootCompatible, path->RootCompatibleLength, "brcm,bcm2712") ||
-        !FdtStringListContains(path->DeviceCompatible, path->DeviceCompatibleLength, "brcm,bcm2712-sdhci") ||
-        path->RegisterBase != sdioBase || path->RegisterLength != sdioLength) {
+    // The whole first register block must sit inside the bus window. The
+    // subtraction cannot wrap once the base is known to be inside it.
+    if (path->RegisterLength == 0 ||
+        path->RegisterBase < __BCM2712_SOC_CPU_BASE ||
+        path->RegisterBase - __BCM2712_SOC_CPU_BASE >= __BCM2712_SOC_CPU_LENGTH) {
+        return OS_ENOTSUPPORTED;
+    }
+    offset = path->RegisterBase - __BCM2712_SOC_CPU_BASE;
+    if (path->RegisterLength > __BCM2712_SOC_CPU_LENGTH - offset) {
         return OS_ENOTSUPPORTED;
     }
 
-    // Pass-through window capped at 4 GiB (UINT32_MAX inclusive).
+    // Devices on this bus put CPU physical addresses on the bus unchanged
+    // (no 0xc0000000 alias as on BCM2711), and they are 32-bit masters.
+    // That gives a pass-through window capped at 4 GiB (UINT32_MAX inclusive).
     *windows = (FdtDmaBusWindows_t) {
         .State = FdtDmaPropertyIdentity,
         .ChildLimit = UINT32_MAX
