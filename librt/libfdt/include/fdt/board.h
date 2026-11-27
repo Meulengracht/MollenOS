@@ -63,8 +63,8 @@ typedef struct FdtDmaBoardPath {
  *
  * Output stays unchanged if no rule matches. Currently, only the peripheral
  * bus of a BCM2712 (/soc@107c000000 on the Raspberry Pi 5, Compute Module 5
- * and other boards with that SoC) has a fallback rule: 1:1 DMA to memory
- * below 4 GiB for every device on that bus.
+ * and other boards with that SoC) has a fallback rule: 1:1 DMA to the first
+ * 1 GiB of RAM for every device on that bus.
  *
  * @param path    Root, bus, and device details describing the three-node path.
  * @param windows Receives the fallback bus windows on success.

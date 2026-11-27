@@ -102,32 +102,45 @@ The rule matches when:
 
 The device's own compatible is not checked. The route belongs to the bus.
 
-On a match the bus passes CPU physical addresses through unchanged, capped at
-4 GiB. `FdtPlatformDma` then cuts that down to the RAM that exists. The kernel
-pool scan does the same, so on BCM2712 boards the device pool lands below
-4 GiB.
+On a match the bus passes CPU physical addresses through unchanged, up to
+`0x3fffffff`, the first 1 GiB of RAM. `FdtPlatformDma` then cuts that down to
+the RAM that exists. The kernel pool scan does the same, so on BCM2712 boards
+the device pool lands below 1 GiB.
 
-The basis for 1:1 addresses below 4 GiB:
+The basis for 1:1 addresses below 1 GiB:
 
-- Linux gives every device on this bus a 32-bit mask and no DMA map, as
-  described above. Its drivers run on that.
 - `rpi_firmware_property_list` in `drivers/firmware/raspberrypi.c` allocates
   the message buffer with `dma_alloc_coherent` on the mailbox device and passes
   the returned bus address straight to the mailbox. There is no alias and no
-  mask, apart from the low 4 bits that carry the channel number. So on BCM2712
-  the VideoCore takes the CPU physical address of the buffer, which must sit
-  below 4 GiB. This differs from BCM2711, where the same code passes a
-  `0xc0000000` alias because the Pi 4 tree has `dma-ranges` on `/soc`.
-- On the same SoC the `/axi` bus states the 1:1 layout outright, with
-  `dma-ranges` equal to its `ranges` over the first 64 GiB.
+  mask, apart from the low 4 bits that carry the channel number (8 for
+  property calls). On the current Raspberry Pi tree (`rpi-6.12.y`) `/soc` has
+  no `dma-ranges`, so that bus address is the CPU physical address.
+- The same tree keeps the `linux,cma` pool, which backs every
+  `dma_alloc_coherent` buffer, inside the first 1 GiB with
+  `alloc-ranges = <0x0 0x0 0x0 0x40000000>`. So Linux never hands the
+  VideoCore a buffer above 1 GiB.
+- The older tree (`rpi-6.6.y`) said the same thing on the bus itself, with the
+  comment "Emulate a contiguous 30-bit address range for DMA" and
+  `dma-ranges = <0xc0000000 0x0 0x0 0x40000000>` on `/soc`: the BCM2711
+  layout, where the VideoCore reads bits 31:30 as a cache alias and the low
+  30 bits as the address.
+- The bundled CM5 tree leaves `0x3fc00000-0x3fffffff` out of its RAM. That is
+  where a buffer at, for example, `0xffc00000` ends up once bits 31:30 are
+  read as an alias. A CM5 run with the earlier 4 GiB route put the message
+  page high: the mailbox answered, but the reply never reached the page.
 
-The 4 GiB cap is what the reference kernels support. It says nothing about the
-widest address a given controller can drive.
+The 1 GiB cap covers what Linux feeds this bus. Some controllers on it can
+drive wider addresses, which Vali does not use yet.
 
 The `rpi-firmware` module opens its DMA context with a limit of `0xFFFFFFFF`
 and hands the device address of its message page to the mailbox. With this rule
 the mailbox gets one or more ranges where `DeviceBase == PhysicalBase`, all
-below 4 GiB. deviced logs them when the driver opens DMA, in lines like
+below 1 GiB. On BCM2711 the same module gets `DeviceBase == 0xc0000000 +
+PhysicalBase` from the tree's `dma-ranges`, which reaches the same first 1 GiB
+of RAM. The message page lives in the device pool, which the kernel maps as
+uncached RAM. The mailbox code only needs a store barrier before it writes
+the mailbox register and a load barrier after the answer word. deviced logs
+the ranges when the driver opens DMA, in lines like
 `Platform: device N (node M) DMA range 1 of 1: device 0x...-0x... is CPU 0x...`.
 
 ## Tests
