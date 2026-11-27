@@ -8,6 +8,7 @@ import struct
 HEADER = struct.Struct("<8sIIQQQQQQ")
 MAGIC = b"VALIRPI\0"
 MAX_KERNEL = 64 * 1024 * 1024
+PAGE_SIZE = 4096
 
 
 def check_pe(kernel):
@@ -36,7 +37,7 @@ def check_pe(kernel):
 
 
 def pack(loader, kernel):
-    if len(loader) < HEADER.size or len(loader) % 4096:
+    if len(loader) < HEADER.size or len(loader) % PAGE_SIZE:
         raise ValueError("wrapper must end on a 4 KiB boundary")
     expected = (MAGIC, 1, HEADER.size, len(loader), len(loader), 0, 0, 0, 0)
     if HEADER.unpack_from(loader, len(loader) - HEADER.size) != expected:
@@ -44,6 +45,11 @@ def pack(loader, kernel):
     if not kernel or len(kernel) > MAX_KERNEL:
         raise ValueError("kernel exceeds the 64 MiB skeleton payload limit")
     check_pe(kernel)
+    # With followkernel, firmware loads the initrd bundle right after this file.
+    # Pad the kernel with zeros to a whole page so the bundle, and the ramdisk
+    # inside it, start on a page boundary. The PE loader ignores the extra bytes.
+    # MAX_KERNEL is a page multiple, so padding cannot push past the limit.
+    kernel = kernel + bytes(-len(kernel) % PAGE_SIZE)
     trailer = HEADER.pack(MAGIC, 1, HEADER.size, len(loader), len(loader),
                           len(kernel), len(loader) + len(kernel), 0, 0)
     return loader[:-HEADER.size] + trailer + kernel
