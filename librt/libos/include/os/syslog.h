@@ -88,7 +88,8 @@ OSSysLogWrite(
  *                   OSKERNELLOG_RECORD_MAX bytes always fit one message.
  * @param result     Receives the next sequence number, the number of messages
  *                   that were dropped from the log before they could be read,
- *                   and the number of bytes written to buffer.
+ *                   the number of bytes written to buffer, and the
+ *                   OSKERNELLOG_READ_* flags.
  * @return OS_EOK when messages were copied or no new ones exist,
  *         OS_EBUFFER if the next message does not fit in buffer,
  *         OS_EPERMISSIONS without the syslog-read capability, or OS_EINVALPARAMS

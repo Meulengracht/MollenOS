@@ -692,9 +692,12 @@ LogRead(
     }
     __UnlockLog();
 
+    // The syslog service reads this flag to decide whether it sends the log
+    // to a serial port through a driver. Without it every line would be
+    // printed twice on a port that the kernel also writes to.
     result->NextSequence = sequence;
     result->Dropped      = dropped;
     result->BytesRead    = (uint32_t)bytesRead;
-    result->Reserved     = 0;
+    result->Flags        = __SerialAvailable() ? OSKERNELLOG_READ_SERIAL_CONSOLE : 0;
     return status;
 }

@@ -68,18 +68,27 @@ typedef struct OSKernelLogRecord {
     ((sizeof(OSKernelLogRecord_t) + OSKERNELLOG_MESSAGE_MAX + 7) & ~(sizeof(uint64_t) - 1))
 
 /**
+ * Flag in OSKernelLogReadResult_t.Flags. The kernel prints every message to a
+ * serial port of its own. A reader that sends the log to a serial port
+ * through a driver leaves the ports alone while this is set, so lines are not
+ * printed twice.
+ */
+#define OSKERNELLOG_READ_SERIAL_CONSOLE 0x1U
+
+/**
  * @brief Result of reading from the kernel log.
  *
  * NextSequence is the sequence number to pass to the next read. Dropped counts
  * the messages that were removed from the log before they could be read,
  * because newer messages needed the space. BytesRead is the number of bytes of
- * records written to the read buffer.
+ * records written to the read buffer. Flags holds OSKERNELLOG_READ_* bits
+ * that describe the log at the time of the read. Unknown bits are zero.
  */
 typedef struct OSKernelLogReadResult {
     uint64_t NextSequence;
     uint64_t Dropped;
     uint32_t BytesRead;
-    uint32_t Reserved;
+    uint32_t Flags;
 } OSKernelLogReadResult_t;
 
 #endif //!__OS_TYPES_SYSLOG_H__

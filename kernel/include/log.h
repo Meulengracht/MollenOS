@@ -102,7 +102,9 @@ LogAppendMessage(
  * @param bufferSize Size of buffer in bytes. OSKERNELLOG_RECORD_MAX always fits
  *                   at least one record.
  * @param result     Receives the next sequence number, the number of dropped
- *                   messages and the number of bytes copied.
+ *                   messages and the number of bytes copied. Flags has
+ *                   OSKERNELLOG_READ_SERIAL_CONSOLE set while the log prints
+ *                   to the serial port.
  * @return OS_EOK when records were copied or no new records exist,
  *         OS_EINVALPARAMS for a NULL argument or a sequence number newer than
  *         any message, or OS_EBUFFER if the next record does not fit in buffer.

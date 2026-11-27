@@ -54,6 +54,10 @@ typedef struct Arm64DeviceTreeConsole {
  * or is too short, the error is returned. The firmware asked for this
  * console, so the tree is broken.
  *
+ * A normal build on a BCM2712 board (root compatible "brcm,bcm2712") has no
+ * console. The syslog service prints the log on RP1 UART0 through the PL011
+ * driver instead. See serial-console.c for why.
+ *
  * A build with __OSCONFIG_RPI5_EARLY_SERIAL does not read the tree. The
  * console is RP1 UART0 at __OSCONFIG_RPI5_EARLY_SERIAL_ADDRESS (the build
  * setting VALI_RPI5_EARLY_SERIAL_ADDRESS) with a 0x100 byte range. See

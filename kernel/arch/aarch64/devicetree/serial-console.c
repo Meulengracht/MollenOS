@@ -16,7 +16,8 @@
  *
  * ARM Device Tree Serial Console
  * Picks the PL011 the kernel writes its log to. A normal build reads it from
- * the tree. A VALI_RPI5_EARLY_SERIAL build uses the address it was built with.
+ * the tree, except on BCM2712 boards, where the kernel has no serial console.
+ * A VALI_RPI5_EARLY_SERIAL build uses the address it was built with.
  * This file only reads the tree, so the host tests in testing/devicetree can
  * build it on its own.
  */
@@ -80,6 +81,40 @@ Arm64DeviceTreeFindConsole(
 
 #else
 
+#include <debug.h>
+
+// Root compatible of Raspberry Pi 5, 500 and Compute Module 5 boards.
+#define __BCM2712_COMPATIBLE "brcm,bcm2712"
+
+/**
+ * @brief Tells whether the kernel leaves the serial console of this board to
+ * a userspace driver.
+ *
+ * On BCM2712 boards the stdout-path console is the SoC debug UART (serial10).
+ * It is on a 3-pin connector of the Raspberry Pi 5 and on test pads of the
+ * Compute Module 5, so most setups have nothing connected to it. The serial
+ * port on GPIO 14 and 15 is RP1 UART0 (serial0), which sits behind PCIe and
+ * only works after deviced has started RP1. The syslog service sends the log
+ * there through the PL011 driver. The kernel stays off the debug UART, so it
+ * does not spend time with interrupts disabled printing to a port nobody
+ * reads.
+ *
+ * @param tree Parsed device tree.
+ * @return Nonzero when the kernel must not use a serial console.
+ */
+static int
+__ConsoleIsLeftToDriver(
+    _In_ const DeviceTree_t* tree)
+{
+    const DeviceTreeNode_t* root;
+
+    root = DeviceTreeFindPath(tree, "/");
+    if (!root) {
+        return 0;
+    }
+    return DeviceTreeIsCompatible(root, __BCM2712_COMPATIBLE);
+}
+
 /**
  * @brief Finds the enabled PL011 named by /chosen stdout-path.
  *
@@ -130,6 +165,15 @@ Arm64DeviceTreeFindConsole(
     uint64_t                address;
     uint64_t                length;
     oserr_t                 status;
+
+    // The log is still kept in memory, so the lines logged before the driver
+    // starts reach the serial port once the syslog service can write to it.
+    if (__ConsoleIsLeftToDriver(tree)) {
+        memset(consoleOut, 0, sizeof(*consoleOut));
+        DEBUG("BCM2712: kernel serial console is off, syslogd prints the log through the PL011 driver "
+              "(build with VALI_RPI5_EARLY_SERIAL for kernel output on GPIO 14)");
+        return OS_EOK;
+    }
 
     node = __FindChosenConsole(tree, &path);
     if (!node) {
