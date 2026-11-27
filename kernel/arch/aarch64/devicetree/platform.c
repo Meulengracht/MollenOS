@@ -28,8 +28,8 @@
 #include "serial-console.h"
 #include "gic-interrupt.h"
 
-#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
 #include <debug.h>
+#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
 #include <log.h>
 #endif
 
@@ -322,12 +322,13 @@ __DiscoverPlatform(
  * @brief Puts the serial console into the platform description.
  *
  * Where the console comes from depends on the build, see serial-console.h.
- * Uart and UartLength stay zero when there is no usable console.
+ * Uart and UartLength stay zero when there is no usable console. A console
+ * behind a bus the kernel can't translate, such as PCI, counts as no console.
  *
- * A normal build fails with OS_EINVALPARAMS when the stdout-path node's
- * register range can't be read or translated, or is too short to hold FR. A
- * VALI_RPI5_EARLY_SERIAL build uses the address it was built with and never
- * fails here.
+ * A normal build returns the error from Arm64DeviceTreeFindConsole when the
+ * stdout-path node's register range is broken: it can't be read, it doesn't
+ * fit the bus ranges, or it is too short to hold FR. A VALI_RPI5_EARLY_SERIAL
+ * build uses the address it was built with and never fails here.
  */
 static oserr_t
 __ReadConsole(
@@ -348,7 +349,8 @@ __ReadConsole(
         &console
     );
     if (status != OS_EOK) {
-        return OS_EINVALPARAMS;
+        ERROR("DT: the /chosen stdout-path console has a broken register range: %u", status);
+        return status;
     }
 
     platform->Uart = console.Address;
@@ -390,8 +392,10 @@ __PublishCores(
  * and registers the GIC. CPU startup and interrupt setup run later.
  *
  * @param tree Parsed tree, available throughout setup.
- * @return OS_EOK, or a discovery, validation or registration error. Serial errors
- *         are ignored. Failure after publication leaves platform state in place.
+ * @return OS_EOK, or a discovery, validation or registration error. A missing
+ *         or unsupported serial console, and a failure to map it, are ignored.
+ *         A broken stdout-path register range is an error. Failure after
+ *         publication leaves platform state in place.
  */
 oserr_t
 ArchDeviceTreeInitialize(
@@ -453,8 +457,9 @@ ArchDeviceTreeInitialize(
         }
     }
 
-    // A missing or unsupported chosen stdout-path console is allowed. If a
-    // supported PL011 is selected, validate its register range before
+    // A missing or unsupported chosen stdout-path console is allowed. That
+    // includes a PL011 behind a bus the kernel can't translate, such as PCI.
+    // If a usable PL011 is selected, validate its register range before
     // publishing its address. Malformed selected register data is still an
     // initialization error. A VALI_RPI5_EARLY_SERIAL build does not read the
     // console from the tree. It uses RP1 UART0 at the address it was built

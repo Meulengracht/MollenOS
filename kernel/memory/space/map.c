@@ -641,13 +641,14 @@ __CloneMapping(
     _In_        unsigned int   placementFlags)
 {
     struct MSAllocation* sourceAllocation = NULL;
-    vaddr_t              virtualBase;
-    int                  pageCount = DIVUP(length, GetMemorySpacePageSize());
+    vaddr_t              virtualBase = 0;
+    int                  pageCount;
     int                  pagesRetrieved;
     uintptr_t*           pages = NULL;
     oserr_t              oserr;
     size_t               pageSize = GetMemorySpacePageSize();
     size_t               pageOffset = sourceAddress % pageSize;
+    size_t               mappingLength;
     struct MSAllocation* restricted;
     struct MemorySpaceMapOptions options;
     bool                 allowFreedPages;
@@ -656,11 +657,20 @@ __CloneMapping(
           ", sourceAddress=0x%" PRIxIN ", length=0x%" PRIxIN ", memoryFlags=0x%x)",
           sourceSpace, destinationSpace, sourceAddress, length, memoryFlags);
 
-    if (!sourceSpace || !destinationSpace || !destinationAddress) {
+    if (!sourceSpace || !destinationSpace || !destinationAddress || !length) {
         return OS_EINVALPARAMS;
     }
 
+    // The clone starts at the page that holds sourceAddress, so it must cover
+    // the bytes before sourceAddress in that page as well as the requested length.
+    if (length > SIZE_MAX - pageOffset - (pageSize - 1)) {
+        return OS_EINVALPARAMS;
+    }
+
+    mappingLength = DIVUP(length + pageOffset, pageSize) * pageSize;
+    pageCount = (int)(mappingLength / pageSize);
     allowFreedPages = false;
+    
     oserr = MSAllocationFindSHM(
         __MSContextGet(sourceSpace),
         sourceAddress,
@@ -724,17 +734,20 @@ __CloneMapping(
         destinationSpace,
         &(struct MemorySpaceMapOptions) {
             .VirtualStart = *destinationAddress,
-            .Length = length,
+            .Length = mappingLength,
             .Flags = memoryFlags,
             .PlacementFlags = placementFlags
         },
         &virtualBase
     );
     if (oserr != OS_EOK) {
+        virtualBase = 0;
         goto exit;
     }
 
-    *destinationAddress = virtualBase;
+    // Return the address of the source byte, not the start of its page, so
+    // both clone paths give the caller the same address.
+    *destinationAddress = virtualBase + pageOffset;
 
     // Link the source and destination allocations.
     if (sourceAllocation) {
@@ -755,12 +768,13 @@ exit:
     }
 
     if (oserr != OS_EOK) {
-        if (sourceAllocation) {
+        // virtualBase stays 0 until the destination range has been allocated.
+        if (sourceAllocation && virtualBase) {
             struct MSAllocation* originalMapping;
             (void)MSAllocationFree(
                 __MSContextGet(destinationSpace),
                 virtualBase,
-                length,
+                mappingLength,
                 &originalMapping
             );
         }

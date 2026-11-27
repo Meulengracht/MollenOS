@@ -181,10 +181,18 @@ Arm64DeviceTreeFindConsole(
         return OS_EOK;
     }
 
-    // The firmware asked for this console, so a reg entry that can't be read
-    // or translated, or that is too short, is an error in the tree.
+    // OS_ENOTSUPPORTED means the port sits behind a bus layout the kernel
+    // can't translate, such as a PCI bus with three address cells. The tree is
+    // valid, the kernel just can't reach the port, so there is no console.
+    // Any other error, or a range that is too short, is an error in the tree,
+    // because the firmware asked for this console.
     status = DeviceTreeReadRegister(node, 0, &address, &length);
-    if (status != OS_EOK) {
+    if (status == OS_ENOTSUPPORTED) {
+        memset(consoleOut, 0, sizeof(*consoleOut));
+        WARNING("%s: kernel serial console is off, the port is behind a bus the kernel can't translate (such as PCI)",
+                path);
+        return OS_EOK;
+    } else if (status != OS_EOK) {
         return status;
     }
 

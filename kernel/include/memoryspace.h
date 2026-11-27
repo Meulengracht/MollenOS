@@ -217,9 +217,13 @@ MemorySpaceMap(
 /**
  * @brief Unmaps a virtual memory region from an address space.
  *
- * @param memorySpace
- * @param address
- * @param size
+ * Outside shared memory the address does not need to be page aligned. The call unmaps every
+ * page that the range [address, address + size) touches, so a clone can be freed with the
+ * address MemorySpaceCloneMapping returned. Shared memory ranges must start on a page boundary.
+ *
+ * @param memorySpace Memory space that holds the mapping.
+ * @param address     Start of the range to unmap.
+ * @param size        Number of bytes in the range.
  */
 KERNELAPI oserr_t KERNELABI
 MemorySpaceUnmap(
@@ -270,13 +274,21 @@ MemorySpaceChangeProtection(
  * @brief Clones a region of memory mappings into the address space provided. The new mapping
  * will automatically be marked COMMIT, PERSISTANT and PROVIDED.
  *
- * @param sourceSpace
- * @param destinationSpace
- * @param sourceAddress
- * @param destinationAddress
- * @param length
- * @param memoryFlags
- * @param placementFlags
+ * The source address does not need to be page aligned. The clone covers every page that
+ * the range [sourceAddress, sourceAddress + length) touches, and every one of those source
+ * pages must be committed.
+ *
+ * @param sourceSpace        Memory space that holds the existing mapping.
+ * @param destinationSpace   Memory space that receives the clone.
+ * @param sourceAddress      Address of the first byte to clone.
+ * @param destinationAddress In: requested start of the clone when placementFlags use
+ *                           MAPPING_VIRTUAL_FIXED. Out: address of the first cloned byte.
+ *                           This keeps the page offset of sourceAddress.
+ * @param length             Number of bytes to clone. Must not be 0.
+ * @param memoryFlags        Mapping flags for the clone.
+ * @param placementFlags     Placement flags for the clone.
+ * @return OS_EOK when the clone was created. Free it with MemorySpaceUnmap, using the
+ *         returned address and the same length.
  */
 KERNELAPI oserr_t KERNELABI
 MemorySpaceCloneMapping(

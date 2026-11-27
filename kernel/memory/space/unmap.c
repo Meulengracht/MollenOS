@@ -121,7 +121,8 @@ MSUnmap(
 {
     struct MSContext*    context;
     struct MSAllocation* allocation;
-    vaddr_t              startAddress = address;
+    vaddr_t              startAddress;
+    size_t               pageOffset;
     oserr_t              oserr;
     bool                 incomplete = false;
     bool                 cleared = false;
@@ -170,8 +171,19 @@ MSUnmap(
             return oserr;
         }
         cleared = true;
+    } else {
+        // A cloned mapping returns the address of the source byte, which can
+        // be inside a page. Unmap every page that the byte range touches.
+        pageOffset = address % pageSize;
+        if (length > SIZE_MAX - pageOffset - (pageSize - 1)) {
+            return OS_EINVALPARAMS;
+        }
+        
+        address -= pageOffset;
+        length = DIVUP(length + pageOffset, pageSize) * pageSize;
     }
 
+    startAddress = address;
     allocation = MSAllocationLookup(context, address);
     if (allocation != NULL) {
         struct MSAllocation* original;

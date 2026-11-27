@@ -54,6 +54,11 @@ typedef struct Arm64DeviceTreeConsole {
  * or is too short, the error is returned. The firmware asked for this
  * console, so the tree is broken.
  *
+ * The one exception is a port behind a bus that DeviceTreeReadRegister
+ * refuses with OS_ENOTSUPPORTED, such as a PCI bus with three address cells.
+ * That tree is valid, the kernel just can't reach the port. There is no
+ * console then, and a warning that names the stdout-path is logged.
+ *
  * A normal build on a BCM2712 board (root compatible "brcm,bcm2712") has no
  * console. The syslog service prints the log on RP1 UART0 through the PL011
  * driver instead. See serial-console.c for why.
@@ -70,8 +75,8 @@ typedef struct Arm64DeviceTreeConsole {
  * @param consoleOut Receives the console on success. All fields are zero when
  *        there is no usable console. Unchanged on failure.
  * @return OS_EOK with or without a console. In a normal build, any error from
- *         DeviceTreeReadRegister, or OS_EINVALPARAMS when the range is
- *         shorter than minimumLength.
+ *         DeviceTreeReadRegister other than OS_ENOTSUPPORTED, or
+ *         OS_EINVALPARAMS when the range is shorter than minimumLength.
  */
 KERNELAPI oserr_t KERNELABI
 Arm64DeviceTreeFindConsole(
