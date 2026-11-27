@@ -208,7 +208,8 @@ MSUnmap(
     // Skip physical-page cleanup when the SHM path already cleared the mapping.
     oserr = cleared ? OS_EOK : __ClearPhysicalPages(memorySpace, address, length);
     if (oserr != OS_EOK) {
-        WARNING("__FreeMapping failed to clear underlying pages!!");
+        WARNING("__FreeMapping: clearing the pages at 0x%" PRIxIN ", 0x%" PRIxIN " bytes failed: %u",
+                address, length, oserr);
         return oserr;
     }
 

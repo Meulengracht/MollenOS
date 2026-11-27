@@ -258,11 +258,23 @@ ReleaseSystemDeviceIo(
 
     switch (ioEntry->Io.Type) {
         case DeviceIoMemoryBased: {
-            uintptr_t BaseAddress = ioEntry->Io.Access.Memory.PhysicalBase;
-            size_t    PageSize    = GetMemorySpacePageSize();
-            size_t    Length      = ioEntry->Io.Access.Memory.Length + (BaseAddress % PageSize);
+            size_t  offset = ioEntry->Io.Access.Memory.PhysicalBase % GetMemorySpacePageSize();
+            oserr_t oserr;
+
+            // AcquireSystemDeviceIo mapped from the start of the page and
+            // stored the address of the first register, which can sit inside
+            // that page (the Raspberry Pi mailbox is at offset 0x880). Unmap
+            // from the page start, with the offset counted once in the length.
             assert(memorySpace->GroupGlobalHandleID != UUID_INVALID);
-            MemorySpaceUnmap(memorySpace, ioEntry->MappedAddress, Length);
+            oserr = MemorySpaceUnmap(
+                memorySpace,
+                ioEntry->MappedAddress - offset,
+                ioEntry->Io.Access.Memory.Length + offset
+            );
+            if (oserr != OS_EOK) {
+                ERROR("ReleaseSystemDeviceIo: unmapping io-space %" PRIuIN " at 0x%" PRIxIN " failed: %u",
+                      devIO->Id, ioEntry->MappedAddress, oserr);
+            }
         } break;
 
         case DeviceIoPortBased: {
