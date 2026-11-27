@@ -22,6 +22,26 @@
 #include <os/osdefs.h>
 #include <vboot/vboot.h>
 
+// Number of VBoot ranges that Arm64BootCacheRanges can report.
+#define ARM64_BOOT_CACHE_RANGE_COUNT 7
+
+/**
+ * Cache operation to apply to a boot range before the data cache is enabled.
+ * Invalidate drops cache lines without writing them to RAM. CleanInvalidate
+ * first writes dirty lines to RAM and then drops them.
+ */
+enum Arm64BootCacheOperation {
+    Arm64BootCacheInvalidate,
+    Arm64BootCacheCleanInvalidate
+};
+
+// One physical range and the cache operation it needs.
+struct Arm64BootCacheRange {
+    uintptr_t                    Base;
+    size_t                       Length;
+    enum Arm64BootCacheOperation Operation;
+};
+
 /**
  * @brief Checks whether a boot memory entry may be mapped as Normal RAM.
  *
@@ -80,5 +100,40 @@ KERNELAPI oserr_t KERNELABI
 Arm64ValidateBootMemory(
     _In_ const struct VBoot* boot,
     _In_ uint64_t            identityLimit);
+
+/**
+ * @brief Lists the VBoot ranges whose cache lines must be dropped before the
+ * boot CPU enables its data cache.
+ *
+ * Until the MMU is on, data reads and writes go straight to RAM. The cache can
+ * still hold old lines for the same addresses, left there by firmware that ran
+ * with its own caches on (for example EL3 firmware on Raspberry Pi). Once the
+ * cache is on, the CPU and the table walker would use those old lines instead
+ * of the values in RAM. The caller applies the reported operation to each
+ * range while SCTLR_EL1.M is still clear.
+ *
+ * Invalidate is used for the VBoot descriptor, its memory map, the kernel
+ * image and the boot stack. The kernel has already read or written all of
+ * them with the cache off, so RAM holds the right values. The kernel image
+ * also holds the boot page tables and the kernel globals.
+ *
+ * CleanInvalidate is used for the device tree, Phoenix and the ramdisk. The
+ * kernel only reads them after the cache is on. A UEFI loader writes them with
+ * its cache on and cleans by set/way, which may not reach a system cache, so a
+ * dirty line there can still be the only up-to-date copy. The Raspberry Pi
+ * loader writes them with the cache off, and any old lines it leaves are clean,
+ * so writing them back changes nothing.
+ *
+ * Allocates nothing, takes no locks and does not touch the ranges.
+ *
+ * @param boot   Boot information that passed Arm64ValidateBootMemory.
+ * @param ranges Receives the nonempty ranges in a fixed order: descriptor,
+ *               memory map, kernel, stack, device tree, Phoenix, ramdisk.
+ * @return The number of ranges written to ranges.
+ */
+KERNELAPI unsigned int KERNELABI
+Arm64BootCacheRanges(
+    _In_  const struct VBoot*        boot,
+    _Out_ struct Arm64BootCacheRange ranges[ARM64_BOOT_CACHE_RANGE_COUNT]);
 
 #endif //!__ARM64_BOOT_MEMORY_H__

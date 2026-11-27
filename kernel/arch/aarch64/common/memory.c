@@ -607,16 +607,49 @@ __EnableBootTranslation(
 }
 
 /**
+ * @brief Drops old cache lines for boot memory before the data cache is enabled.
+ *
+ * The page tables, kernel globals and stack were written with the MMU off, so
+ * the writes went straight to RAM. Firmware may still have left old lines for
+ * these addresses in the cache. Without this step, the table walk that starts
+ * when SCTLR_EL1.M is set could read an old line instead of a new table entry.
+ * Arm64BootCacheRanges picks the ranges and whether each one is written back
+ * first. Must run on the boot CPU with SCTLR_EL1.M clear, after the last
+ * table write and before __EnableBootTranslation.
+ *
+ * @param boot Loader-provided boot information that passed validation.
+ */
+static void
+__DropStaleBootLines(
+    _In_ struct VBoot* boot)
+{
+    struct Arm64BootCacheRange ranges[ARM64_BOOT_CACHE_RANGE_COUNT];
+    unsigned int               count;
+
+    count = Arm64BootCacheRanges(boot, ranges);
+    for (unsigned int i = 0; i < count; i++) {
+        if (ranges[i].Operation == Arm64BootCacheInvalidate) {
+            CpuDataCacheInvalidate(ranges[i].Base, ranges[i].Length);
+        } else {
+            CpuDataCacheCleanInvalidate(ranges[i].Base, ranges[i].Length);
+        }
+    }
+}
+
+/**
  * @brief Prepares the boot memory tables before shared kernel initialization.
  *
  * Uses the kernel's reserved table arena to create the identity and shared
- * roots, maps loader memory, and enables translation and caches. Initializes
- * the table lock only after normal RAM attributes are available for atomics.
- * Called once on the boot CPU; failure stops boot rather than undoing setup.
+ * roots, maps loader memory, drops old cache lines for boot memory, and
+ * enables translation and caches. Initializes the table lock only after
+ * normal RAM attributes are available for atomics. Must be entered with the
+ * MMU off. Called once on the boot CPU; failure stops boot rather than
+ * undoing setup.
  *
  * @param boot Loader-provided boot information containing the physical memory map.
- * @return OS_EOK on success, OS_ENOTSUPPORTED for unsupported memory settings
- *         or ranges, or an error from constructing the identity map.
+ * @return OS_EOK on success, OS_ENOTSUPPORTED if the MMU is already on or for
+ *         unsupported memory settings or ranges, or an error from
+ *         constructing the identity map.
  */
 oserr_t
 Arm64BootMemoryInitialize(
@@ -624,7 +657,16 @@ Arm64BootMemoryInitialize(
 {
     PlatformDevicePool_t pool;
     uint64_t             features;
+    uint64_t             sctlr;
     oserr_t              status;
+
+    // Both loaders enter with SCTLR_EL1.M clear. The boot cache work drops
+    // lines without writing them back, which is only correct while every data
+    // access so far went straight to RAM. Refuse any other entry state.
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    if (sctlr & ARM64_SCTLR_MMU) {
+        return OS_ENOTSUPPORTED;
+    }
 
     // Validate the memory map before anything reads it, device pool selection
     // included. We have no way of converting a map that uses the old meaning
@@ -656,7 +698,11 @@ Arm64BootMemoryInitialize(
     if (status != OS_EOK) {
         return status;
     }
-    
+
+    // All boot tables are written. Remove old cache lines for them and for
+    // the other boot memory before the table walk can use the cache.
+    __DropStaleBootLines(boot);
+
     // Only after translation supplies normal RAM settings can later table
     // allocation use the physical allocator and its synchronization safely.
     __EnableBootTranslation(features);

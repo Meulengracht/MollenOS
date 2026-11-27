@@ -165,3 +165,50 @@ Arm64ValidateBootMemory(
     }
     return OS_EOK;
 }
+
+static unsigned int
+__AddCacheRange(
+    _Out_ struct Arm64BootCacheRange*  ranges,
+    _In_  unsigned int                 count,
+    _In_  uint64_t                     base,
+    _In_  uint64_t                     length,
+    _In_  enum Arm64BootCacheOperation operation)
+{
+    // An absent resource has a zero length. It needs no cache work.
+    if (length == 0) {
+        return count;
+    }
+
+    ranges[count].Base = (uintptr_t)base;
+    ranges[count].Length = (size_t)length;
+    ranges[count].Operation = operation;
+    return count + 1;
+}
+
+unsigned int
+Arm64BootCacheRanges(
+    _In_  const struct VBoot*        boot,
+    _Out_ struct Arm64BootCacheRange ranges[ARM64_BOOT_CACHE_RANGE_COUNT])
+{
+    unsigned int count = 0;
+
+    // Already read or written with the cache off: RAM holds the right values.
+    count = __AddCacheRange(ranges, count, (uintptr_t)boot, sizeof(*boot),
+        Arm64BootCacheInvalidate);
+    count = __AddCacheRange(ranges, count, boot->Memory.Entries,
+        (uint64_t)boot->Memory.NumberOfEntries * boot->Memory.EntrySize,
+        Arm64BootCacheInvalidate);
+    count = __AddCacheRange(ranges, count, boot->Kernel.Base, boot->Kernel.Length,
+        Arm64BootCacheInvalidate);
+    count = __AddCacheRange(ranges, count, boot->Stack.Base, boot->Stack.Length,
+        Arm64BootCacheInvalidate);
+
+    // Only read after the cache is on: a dirty line may be the newest copy.
+    count = __AddCacheRange(ranges, count, boot->DeviceTree.PhysicalBase,
+        boot->DeviceTree.Length, Arm64BootCacheCleanInvalidate);
+    count = __AddCacheRange(ranges, count, boot->Phoenix.Base, boot->Phoenix.Length,
+        Arm64BootCacheCleanInvalidate);
+    count = __AddCacheRange(ranges, count, boot->Ramdisk.Data, boot->Ramdisk.Length,
+        Arm64BootCacheCleanInvalidate);
+    return count;
+}
