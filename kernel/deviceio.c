@@ -46,7 +46,8 @@ struct VerifyContext {
     int         Valid;
 };
 
-static int __DetectIoOverlaps(
+static int
+__DetectIoOverlaps(
     _In_ int        index,
     _In_ element_t* element,
     _In_ void*      context)
@@ -307,6 +308,7 @@ MapSystemDeviceIo(
     if (length == 0 || offset >= entry->Io.Access.Memory.Length) {
         return OS_EINVALPARAMS;
     }
+
     if (length > entry->Io.Access.Memory.Length - offset) {
         return OS_EINVALPARAMS;
     }
@@ -362,6 +364,7 @@ CreateKernelSystemDeviceIo(
     oserr_t         status;
 
     *systemIoSpace = NULL;
+
     ioEntry = (DeviceIOEntry_t*)list_find_value(&g_ioSpaces, VOID_KEY(sourceIoSpace->Id));
     if (!ioEntry) {
         return OS_EUNKNOWN;
@@ -369,17 +372,20 @@ CreateKernelSystemDeviceIo(
 
     // Each interrupt binding owns its descriptor and mapping. Reusing the
     // registry descriptor lets unbinding one vector invalidate another's IO.
-    copy = kmalloc(sizeof(*copy));
+    copy = kmalloc(sizeof(DeviceIo_t));
     if (copy == NULL) {
         return OS_EOOM;
     }
+
     *copy = ioEntry->Io;
+
     if (copy->Type == DeviceIoMemoryBased) {
         offset = copy->Access.Memory.PhysicalBase % GetMemorySpacePageSize();
         if (copy->Access.Memory.Length > SIZE_MAX - offset) {
             kfree(copy);
             return OS_EOVERFLOW;
         }
+
         length = copy->Access.Memory.Length + offset;
         status = MemorySpaceMap(
             GetCurrentMemorySpace(),
@@ -395,8 +401,10 @@ CreateKernelSystemDeviceIo(
             kfree(copy);
             return status;
         }
+
         copy->Access.Memory.VirtualBase = mapping + offset;
     }
+    
     *systemIoSpace = copy;
     return OS_EOK;
 }
