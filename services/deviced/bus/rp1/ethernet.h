@@ -50,17 +50,19 @@ Rp1EthernetStatus(
     _In_ uuid_t                 principal);
 
 /**
- * @brief Handle GEM preparation and PHY reset requests.
+ * @brief Handle GEM preparation, PHY reset and clock rate requests.
  * The caller must hold the RP1 bus lock.
  * Preparation maps the clock and optional GPIO blocks, then enables Ethernet
  * clocks. Before using MDIO, the driver must request PHY reset separately.
+ * After preparation, the rate of pclk and hclk (clk_sys) can be read.
  * Before Stop, halt the MAC and release its DMA and interrupt references.
  * If cleanup fails, the child keeps the saved register values for retry.
  *
  * @param child Registered GEM child on a ready RP1 C0 bus.
  * @param principal Driver process verified by the transport.
- * @param request Preparation or PHY reset request.
- * @param buffer Exact request structure.
+ * @param request Preparation, PHY reset or clock rate request.
+ * @param buffer Exact request structure. A clock rate request receives its
+ *               answer in the same buffer.
  * @param length Size of buffer.
  * @return OS_EOK or a validation or hardware error. Retry failed cleanup.
  */
@@ -69,7 +71,7 @@ Rp1EthernetControl(
     _InOut_ struct Rp1Child*    child,
     _In_    uuid_t              principal,
     _In_    enum OSIOCtlRequest request,
-    _In_    const void*         buffer,
+    _InOut_ void*               buffer,
     _In_    size_t              length);
 
 /**

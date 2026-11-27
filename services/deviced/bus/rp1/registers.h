@@ -135,6 +135,11 @@
 #define RP1_PLL_SYS_PRIM_DIVIDER  5
 #define RP1_PLL_SYS_SEC_DIV_125MHZ 0x800U
 
+// Rate of clk_sys in the setup above: the 1 GHz VCO divided by the primary
+// divider of 5, with a clk_sys DIV_INT of 1. Valid only once the Ethernet
+// clock check has confirmed that setup.
+#define RP1_CLK_SYS_RATE_HZ       200000000U
+
 // The clock controller range must reach the end of the SEC register.
 #define RP1_CLOCKS_MINIMUM_LENGTH (RP1_PLL_SYS_SEC + 4U)
 

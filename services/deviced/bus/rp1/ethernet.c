@@ -27,6 +27,7 @@
 #include <firmware/bindings/dependencies.h>
 #include <firmware/bindings/gpio.h>
 #include <core/io.h>
+#include <ddk/devices/clock.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,10 @@
 // The Ethernet controller names four clocks in firmware: pclk, hclk, tsu_clk
 // and tx_clk, in that order.
 #define RP1_ETHERNET_CLOCK_COUNT 4
+
+// Positions of pclk and hclk in that list. Both are clk_sys.
+#define RP1_ETHERNET_PCLK_INDEX  0U
+#define RP1_ETHERNET_HCLK_INDEX  1U
 
 // The clock controller node must list exactly one input clock, the crystal.
 // That is one 4-byte firmware reference (phandle) with no argument cells.
@@ -772,6 +777,39 @@ __EthernetPhyResetRequest(
     return OS_EOK;
 }
 
+// Answers the rate of clock 0 (pclk) or 1 (hclk). Both are clk_sys, and
+// __EthernetClocks checked its setup during prepare. The MAC driver picks its
+// MDIO clock divider from the pclk rate. tsu_clk and tx_clk have no rate known
+// here, which the DDK reports as OS_ENOTSUPPORTED.
+static oserr_t
+__EthernetClockRateRequest(
+    _In_    struct Rp1Child* child,
+    _InOut_ void*            buffer,
+    _In_    size_t           length)
+{
+    struct DeviceClockRequest* request = buffer;
+
+    if (buffer == NULL || length != sizeof(struct DeviceClockRequest) ||
+        request->Reserved != 0 || request->Rate != 0) {
+        WARNING("__EthernetClockRateRequest: device %u has an invalid request (length %zu)",
+            child->DeviceId, length);
+        return OS_EINVALPARAMS;
+    }
+
+    // A rate before prepare is a normal answer. The driver prepares first.
+    if (child->Resources.State != Rp1ChildPrepared) {
+        TRACE("__EthernetClockRateRequest: device %u clock rate before prepare", child->DeviceId);
+        return OS_EBUSY;
+    }
+
+    if (request->Index != RP1_ETHERNET_PCLK_INDEX && request->Index != RP1_ETHERNET_HCLK_INDEX) {
+        TRACE("__EthernetClockRateRequest: device %u clock %u has no known rate", child->DeviceId, request->Index);
+        return OS_ENOTSUPPORTED;
+    }
+    request->Rate = RP1_CLK_SYS_RATE_HZ;
+    return OS_EOK;
+}
+
 // Checks the RP1 revision and runs the clock setup of DevicePrepare. A
 // prepared MAC is left as it is. Any earlier setup is undone first. When a
 // step fails, the setup done so far is undone by __EthernetAbortPrepare.
@@ -892,15 +930,15 @@ __EthernetStageRequest(
 }
 
 // Sorts a GEM request after the process checks. The caller sends only PHY
-// reset and stage requests. The process check comes first for both, so a
-// request from another process changes nothing, also during a retry of
-// failed cleanup.
+// reset, clock rate and stage requests. The process check comes first for
+// all of them, so a request from another process changes nothing, also
+// during a retry of failed cleanup.
 oserr_t
 Rp1EthernetControl(
     _InOut_ struct Rp1Child*    child,
     _In_    uuid_t              principal,
     _In_    enum OSIOCtlRequest request,
-    _In_    const void*         buffer,
+    _InOut_ void*               buffer,
     _In_    size_t              length)
 {
     struct Rp1Ethernet* state = child->Ethernet;
@@ -920,6 +958,9 @@ Rp1EthernetControl(
 
     if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
         return __EthernetPhyResetRequest(child, buffer, length);
+    }
+    if (request == OSIOCTLREQUEST_CLOCK_RATE) {
+        return __EthernetClockRateRequest(child, buffer, length);
     }
     return __EthernetStageRequest(child, principal, buffer, length);
 }

@@ -14,10 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The resource requests of an RP1 child device: its register resources and
- * Ethernet configuration, its preparation, and the reset of its PHY
- * (Rp1ChildResourceControl). Rp1ChildResourcesDestroy releases the registered
- * resources once every user of the child has stopped.
+ * The resource requests of an RP1 child device: its register resources,
+ * firmware node description and Ethernet configuration, its preparation,
+ * clock rates and the reset of its PHY (Rp1ChildResourceControl).
+ * Rp1ChildResourcesDestroy releases the registered resources once every user
+ * of the child has stopped.
  */
 
 #include <bus/rp1/bus.h>
@@ -27,7 +28,52 @@
 #include <bus/pci/device.h>
 #include <core/io.h>
 #include <firmware/bindings/ethernet.h>
+#include <firmware/tree/node.h>
 #include <ddk/utils.h>
+#include <string.h>
+
+// Copies one window of the child's firmware node description to the driver.
+// This reads firmware data only, so it is allowed before DevicePrepare, the
+// same as on the platform bus. The driver decodes the bindings itself.
+static oserr_t
+__Rp1FirmwareNodeRequest(
+    _In_    struct Rp1Child* child,
+    _InOut_ void*            buffer,
+    _In_    size_t           length)
+{
+    struct DeviceFirmwareNodeRequest* request = buffer;
+    oserr_t                           status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {
+        ERROR("__Rp1FirmwareNodeRequest: device %u has invalid buffer %p length %zu, expected %zu",
+              child->DeviceId, buffer, length, sizeof(struct DeviceFirmwareNodeRequest));
+        return OS_EINVALPARAMS;
+    }
+
+    if (request->Reserved != 0) {
+        ERROR("__Rp1FirmwareNodeRequest: device %u request has reserved value 0x%x",
+              child->DeviceId, request->Reserved);
+        return OS_EINVALPARAMS;
+    }
+
+    // The answer goes back in the same buffer. Clear what the driver sent,
+    // so bytes past the copied window are zero.
+    memset(&request->Data[0], 0, sizeof(request->Data));
+    status = FdtNodeDescriptionRead(
+        child->Bus->Host->Tree,
+        child->Firmware.NodeOffset,
+        request->Offset,
+        &request->Data[0],
+        sizeof(request->Data),
+        &request->Length,
+        &request->Count
+    );
+    if (status != OS_EOK) {
+        ERROR("__Rp1FirmwareNodeRequest: device %u node %u description at offset %u could not be read (%u)",
+              child->DeviceId, child->Firmware.NodeOffset, request->Offset, status);
+    }
+    return status;
+}
 
 // Answers an Ethernet configuration query from the firmware description.
 // Allowed before Ethernet is prepared, since clock setup needs the same
@@ -152,12 +198,12 @@ __Rp1ChildResourcesRequest(
     return OS_EOK;
 }
 
-// Sorts a resource, stage, clock rate or Ethernet request to its handler.
-// Call with the bus lock held. GEM stage and PHY reset requests go to
-// Rp1EthernetControl, which needs clock setup and reset checks. UART stage
-// and clock rate requests go to Rp1SerialControl, which sets up clk_uart and
-// the UART pins. A PHY reset or clock rate request for another child is not
-// supported.
+// Sorts a resource, stage, clock rate, firmware node or Ethernet request to
+// its handler. Call with the bus lock held. GEM stage, PHY reset and clock
+// rate requests go to Rp1EthernetControl, which needs clock setup and reset
+// checks. UART stage and clock rate requests go to Rp1SerialControl, which
+// sets up clk_uart and the UART pins. A PHY reset or clock rate request for
+// another child is not supported. Every child answers firmware node requests.
 oserr_t
 Rp1ChildResourceControl(
     _InOut_ struct Rp1Child*    child,
@@ -195,12 +241,18 @@ Rp1ChildResourceControl(
             }
             return __Rp1ChildStageRequest(child, buffer, length);
 
-        // Only a UART child has a clock whose rate deviced knows.
+        // Only UART and GEM children have clocks whose rates deviced knows.
         case OSIOCTLREQUEST_CLOCK_RATE:
+            if (Rp1EthernetIsDevice(child)) {
+                return Rp1EthernetControl(child, principal, request, buffer, length);
+            }
             if (Rp1SerialIsDevice(child)) {
                 return Rp1SerialControl(child, principal, request, buffer, length);
             }
             break;
+
+        case OSIOCTLREQUEST_FIRMWARE_NODE:
+            return __Rp1FirmwareNodeRequest(child, buffer, length);
 
         case OSIOCTLREQUEST_DEVICE_RESOURCES:
             return __Rp1ChildResourcesRequest(child, buffer, length);
