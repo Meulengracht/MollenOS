@@ -563,6 +563,9 @@ __SerialPinEntry(
 
 // FdtVisitSubtree callback for the pin group. The group node comes first.
 // Its direct children are the pin entries. Deeper nodes are not supported.
+// A group node that holds "function" and "pins" itself, with no children, is
+// a valid layout too, but no RP1 tree uses it, so it is refused as a group
+// without pins.
 static void
 __SerialVisitPinGroup(
     _In_    const struct FdtResources* nodes,
@@ -856,6 +859,24 @@ __SerialAbortPrepare(
     return status;
 }
 
+// Refuses the setup when another UART of the bus holds clk_uart. The caller
+// must hold Bus->Lock.
+static oserr_t
+__SerialCheckClockFree(
+    _In_ struct Rp1Child* child)
+{
+    struct Rp1Child* sibling;
+
+    for (sibling = child->Bus->Children; sibling != NULL; sibling = sibling->Next) {
+        if (sibling != child && sibling->Serial != NULL) {
+            WARNING("__SerialCheckClockFree: device %u cannot be prepared while device %u uses clk_uart, "
+                "one RP1 UART at a time is supported", child->DeviceId, sibling->DeviceId);
+            return OS_EBUSY;
+        }
+    }
+    return OS_EOK;
+}
+
 // Checks the RP1 revision and runs the setup of DevicePrepare. A prepared
 // UART is left as it is. Any earlier setup is undone first.
 static oserr_t
@@ -873,6 +894,15 @@ __SerialPrepare(
     // Finish cleanup of an earlier attempt before starting again. The saved
     // register values must stay until that cleanup succeeds.
     status = Rp1SerialRelease(child);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // All RP1 UARTs share clk_uart, and each setup saves the clock registers
+    // as it found them. A second setup would save the first one's running
+    // clock, and the two restores would then switch it off under the other
+    // port. Until the clock is shared by count, one UART at a time is set up.
+    status = __SerialCheckClockFree(child);
     if (status != OS_EOK) {
         return status;
     }

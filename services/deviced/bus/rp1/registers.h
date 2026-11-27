@@ -138,7 +138,7 @@
 // The clock controller range must reach the end of the SEC register.
 #define RP1_CLOCKS_MINIMUM_LENGTH (RP1_PLL_SYS_SEC + 4U)
 
-// clk_uart, the reference clock of the five PL011 UARTs. It has no main
+// clk_uart, the reference clock of the six PL011 UARTs (uart0 to uart5). It has no main
 // input, only the auxiliary one, so SRC is not used. AUXSRC 2 selects the
 // crystal (XOSC). DIV_INT is an 8-bit divider, where 1 passes the input
 // through. Linux limits the output to 100 MHz.

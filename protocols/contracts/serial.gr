@@ -12,8 +12,8 @@
  * deviceId is the port's device, as given to the driver by deviced.
  * Every call returns an oserr_t. Other output values are valid only on OS_EOK.
  *
- * Events go only to clients that called subscribe. A client that can no
- * longer be reached is removed from the list without notice.
+ * Events go only to clients that called subscribe_port. A client that can
+ * no longer be reached is removed from the list without notice.
  */
 
 import "../types"
@@ -96,11 +96,14 @@ service serial : message {
     func get_counters(uuid_t deviceId) : (oserr_t result, serial_counters counters) = 5;
 
     // Start or stop sending events of the port to the calling client.
-    // subscribe gives OS_EEXISTS when the client is already listed, and
-    // OS_EBUSY when SUBSCRIBERS clients are. unsubscribe gives OS_ENOENT
-    // when the client is not listed.
-    func subscribe(uuid_t deviceId) : (oserr_t result) = 6;
-    func unsubscribe(uuid_t deviceId) : (oserr_t result) = 7;
+    // subscribe_port gives OS_EEXISTS when the client is already listed, and
+    // OS_EBUSY when SUBSCRIBERS clients are. unsubscribe_port gives OS_ENOENT
+    // when the client is not listed. The names must not be subscribe and
+    // unsubscribe: gracht generates ctt_serial_subscribe and
+    // ctt_serial_unsubscribe itself for every client, and C code that uses
+    // the client bindings would not compile.
+    func subscribe_port(uuid_t deviceId) : (oserr_t result) = 6;
+    func unsubscribe_port(uuid_t deviceId) : (oserr_t result) = 7;
 
     // New bytes have arrived. available is how many are waiting to be read.
     // The event is sent again only after a read has emptied the buffer, or

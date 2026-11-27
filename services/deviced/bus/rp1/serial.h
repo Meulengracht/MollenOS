@@ -63,7 +63,8 @@ Rp1SerialStatus(
  * blocks, starts clk_uart from the crystal and sets the pin group named by
  * the node's default pin state. DeviceStop restores every changed register.
  * OSIOCTLREQUEST_CLOCK_RATE answers for clock 0 ("uartclk") of a prepared
- * UART.
+ * UART. All RP1 UARTs share clk_uart, so only one UART of a bus can be
+ * prepared at a time. DevicePrepare of another one gives OS_EBUSY.
  *
  * @param child Registered UART child on a ready RP1 C0 bus.
  * @param principal Driver process verified by the transport.
