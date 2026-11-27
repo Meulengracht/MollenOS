@@ -330,10 +330,13 @@ DeviceTreeReadReference(
  * @brief Resolve one interrupt specifier and its interrupt-controller node.
  *
  * Prefers interrupts-extended when present. Otherwise reads the indexed entry
- * from interrupts and finds its controller from an interrupt-parent property
- * on the node or an ancestor, falling back to an ancestor that declares
- * #interrupt-cells. The result contains the controller and decoded specifier
- * cells; interrupt routing through interrupt-map is not performed here.
+ * from interrupts and finds its controller by walking from the node towards
+ * the root. The node's own interrupt-parent is used first. Each ancestor is
+ * then checked in order: an ancestor that declares #interrupt-cells is the
+ * controller, otherwise its interrupt-parent property is used if present.
+ * This matches the Linux lookup order. The result contains the controller
+ * and decoded specifier cells; interrupt routing through interrupt-map is
+ * not performed here.
  *
  * @param tree Tree used to resolve interrupt-controller phandles.
  * @param node Node whose interrupt property is read.

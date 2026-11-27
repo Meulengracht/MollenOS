@@ -319,18 +319,26 @@ DeviceTreeReadInterrupt(
         return OS_ENOENT;
     }
     
+    // Find the interrupt parent the same way Linux does. Any node above the
+    // device that has #interrupt-cells is the interrupt parent, even when it
+    // also has an interrupt-parent property. That property names the parent
+    // of the node itself (a PCIe host under the GIC, for example), not the
+    // parent of its children. The device's own #interrupt-cells is skipped.
+    // It describes the interrupts of its children, not its own.
     for (ancestor = node; ancestor; ancestor = ancestor->Parent) {
-        const DeviceTreeProperty_t* parent = DeviceTreeGetProperty(ancestor, "interrupt-parent");
+        const DeviceTreeProperty_t* parent;
 
+        if (ancestor != node && DeviceTreeGetProperty(ancestor, "#interrupt-cells")) {
+            interruptNode = ancestor;
+            break;
+        }
+
+        parent = DeviceTreeGetProperty(ancestor, "interrupt-parent");
         if (parent) {
             if (parent->Length != 4) {
                 return OS_EINVALPARAMS;
             }
             interruptNode = DeviceTreeFindPhandle(tree, FdtReadBe32(parent->Value));
-            break;
-        }
-        if (ancestor != node && DeviceTreeGetProperty(ancestor, "#interrupt-cells")) {
-            interruptNode = ancestor;
             break;
         }
     }

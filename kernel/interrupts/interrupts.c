@@ -316,16 +316,14 @@ __InterruptCleanupMemoryResources(
     _InOut_ InterruptResourceTable_t* Resources)
 {
     oserr_t   Status;
-    uintptr_t Offset;
     size_t    Length;
 
     TRACE("InterruptCleanupMemoryResources(id=%u)", id);
-    // Mapping begins at a page boundary even when the requested buffer does
-    // not. Include that initial offset to unmap the full range we created.
+    // The recorded address can be inside a page. MemorySpaceUnmap rounds the
+    // range out to whole pages, which matches the pages the clone mapped.
     for (int i = 0; i < INTERRUPT_MAX_MEMORY_RESOURCES; i++) {
         if (Resources->MemoryResources[i].Address != 0) {
-            Offset = Resources->MemoryResources[i].Address % GetMemorySpacePageSize();
-            Length = Resources->MemoryResources[i].Length + Offset;
+            Length = Resources->MemoryResources[i].Length;
 
             Status = MemorySpaceUnmap(GetCurrentMemorySpace(),
                 Resources->MemoryResources[i].Address, Length);
@@ -354,19 +352,17 @@ __InterruptResolveMemoryResources(
     oserr_t                   oserr;
     oserr_t                   cleanupStatus;
     uintptr_t                 updatedMapping;
-    uintptr_t                 offset;
     size_t                    length;
     unsigned int              pageFlags;
     unsigned int              placementFlags;
 
     TRACE("InterruptResolveMemoryResources(id=%u)", id);
     // Map the existing buffers into the kernel without copying their contents.
-    // Restore each buffer's offset within its first page so the callback sees
-    // the requested start address.
+    // The clone returns the address of the first buffer byte, even when the
+    // buffer starts inside a page, so the callback sees the same offset.
     for (int i = 0; i < INTERRUPT_MAX_MEMORY_RESOURCES; i++) {
         if (source->MemoryResources[i].Address != 0) {
-            offset         = source->MemoryResources[i].Address % GetMemorySpacePageSize();
-            length         = source->MemoryResources[i].Length + offset;
+            length         = source->MemoryResources[i].Length;
             pageFlags      = MAPPING_COMMIT | MAPPING_PERSISTENT;
             placementFlags = MAPPING_VIRTUAL_GLOBAL | MAPPING_PHYSICAL_FIXED;
             if (source->MemoryResources[i].Flags & INTERRUPT_RESOURCE_DISABLE_CACHE) {
@@ -388,8 +384,8 @@ __InterruptResolveMemoryResources(
                 goto error;
             }
             TRACE("InterruptResolveMemoryResources: id %u, resource %d remapped from 0x%" PRIxIN " to 0x%" PRIxIN,
-                  id, i, source->MemoryResources[i].Address, updatedMapping + offset);
-            destination->MemoryResources[i].Address = updatedMapping + offset;
+                  id, i, source->MemoryResources[i].Address, updatedMapping);
+            destination->MemoryResources[i].Address = updatedMapping;
             destination->MemoryResources[i].Length  = source->MemoryResources[i].Length;
             destination->MemoryResources[i].Flags   = source->MemoryResources[i].Flags;
         }
@@ -417,7 +413,6 @@ InterruptResolveResources(
     oserr_t      Status;
     oserr_t      cleanupStatus;
     uintptr_t    Virtual;
-    uintptr_t    Offset;
     size_t       Length;
 
     TRACE("InterruptResolveResources(id=%u, handler=0x%" PRIxIN ")",
@@ -434,10 +429,10 @@ InterruptResolveResources(
     }
 
     // Device handlers and bus callbacks must fit within this code window and
-    // use the supplied function table for external calls. Preserve the entry
-    // point's page offset when mapping the code.
-    Offset         = ((uintptr_t)Source->Handler) % GetMemorySpacePageSize();
-    Length         = GetMemorySpacePageSize() + Offset;
+    // use the supplied function table for external calls. The window is one
+    // page long and starts at the entry point. The clone returns the address
+    // of the entry point, with its page offset kept.
+    Length         = GetMemorySpacePageSize();
     PageFlags      = MAPPING_COMMIT | MAPPING_EXECUTABLE | MAPPING_READONLY;
     PlacementFlags = MAPPING_VIRTUAL_GLOBAL;
     
@@ -455,7 +450,6 @@ InterruptResolveResources(
               (uintptr_t)Source->Handler, Length, Status);
         goto error;
     }
-    Virtual += Offset;
 
     TRACE("InterruptResolveResources: handler remapped from 0x%" PRIxIN " to 0x%" PRIxIN,
           (uintptr_t)Source->Handler, Virtual);
@@ -507,7 +501,6 @@ InterruptReleaseResources(
 {
     InterruptResourceTable_t* resources = Resources;
     oserr_t                   osStatus;
-    uintptr_t                 Offset;
     size_t                    Length;
 
     TRACE("InterruptReleaseResources(id=%u)", id);
@@ -529,8 +522,8 @@ InterruptReleaseResources(
         return osStatus;
     }
     
-    Offset = ((uintptr_t)resources->Handler) % GetMemorySpacePageSize();
-    Length = GetMemorySpacePageSize() + Offset;
+    // Unmap the same one-page code window that InterruptResolveResources cloned.
+    Length = GetMemorySpacePageSize();
     
     osStatus = MemorySpaceUnmap(GetCurrentMemorySpace(),
         (uintptr_t)resources->Handler, Length);
