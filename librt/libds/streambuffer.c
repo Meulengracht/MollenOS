@@ -511,6 +511,17 @@ streambuffer_stream_in(
             continue; // Start over
         }
 
+        // A peek copies the bytes without removing them from the stream. It is
+        // done in a single pass, because a second pass would read the same bytes
+        // again. Only use it when there is a single reader, otherwise another
+        // reader can remove the bytes while they are being copied.
+        if (options->flags & STREAMBUFFER_PEEK) {
+            streambuffer_read_packet_data(casted_ptr, bytes_comitted,
+                &(streambuffer_packet_ctx_t) { ._stream = stream, ._state = read_index });
+            bytes_read = bytes_comitted;
+            break;
+        }
+
         // Perform the actual allocation
         if (!atomic_compare_exchange_strong(&stream->consumer_index, 
                 &read_index, __AdvanceIndex(stream->capacity, read_index, bytes_available))) {
