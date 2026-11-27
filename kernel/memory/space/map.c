@@ -745,8 +745,8 @@ __CloneMapping(
         goto exit;
     }
 
-    // Return the address of the source byte, not the start of its page, so
-    // both clone paths give the caller the same address.
+    // Return the address of the source byte. The SHM path above returns the
+    // same address, so callers never add the page offset themselves.
     *destinationAddress = virtualBase + pageOffset;
 
     // Link the source and destination allocations.
