@@ -15,8 +15,10 @@
 # are written based on the CMake options.
 if (VALI_RPI5_EARLY_SERIAL)
     set (VALI_RPI_ENABLE_RP1_UART 1)
+    set (VALI_RPI_PCIEX4_RESET 0)
 else ()
     set (VALI_RPI_ENABLE_RP1_UART 0)
+    set (VALI_RPI_PCIEX4_RESET 1)
 endif ()
 
 configure_file (

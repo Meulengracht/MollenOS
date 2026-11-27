@@ -33,8 +33,9 @@ dtoverlay=disable-bt
 
 [pi5]
 # enable_rp1_uart=1 is a firmware debug mode. The firmware sets RP1 UART0
-# (GPIO 14 and 15) to 115200 baud and leaves RP1 and its PCIe link running
-# when it starts the kernel. Without it, RP1 is reset before the kernel runs.
+# (GPIO 14 and 15) to 115200 baud and does not reset RP1 when it starts the
+# kernel. The PCIe controller in front of RP1 is a separate reset, see
+# pciex4_reset below.
 # The firmware then prints RP1_UART and the port's CPU address as its first
 # line on GPIO 14. The build writes 1 here only when VALI_RPI5_EARLY_SERIAL=ON.
 # That kernel writes its log to RP1 UART0 at VALI_RPI5_EARLY_SERIAL_ADDRESS,
@@ -42,6 +43,14 @@ dtoverlay=disable-bt
 # kernel has no serial console, and the syslog service prints the log on RP1
 # UART0 through the PL011 driver once deviced has started RP1.
 enable_rp1_uart=@VALI_RPI_ENABLE_RP1_UART@
+
+# pciex4_reset=1 (the firmware default) resets the PCIe x4 controller that
+# RP1 sits behind before the kernel starts. enable_rp1_uart=1 does not stop
+# that reset, and after it the CPU can't reach RP1 at all. 0 keeps the
+# firmware's PCIe setup, so the CPU reaches RP1 UART0 where the firmware put
+# it. The build writes 0 only when VALI_RPI5_EARLY_SERIAL=ON. Every other
+# build writes 1, as deviced sets up the PCIe host itself.
+pciex4_reset=@VALI_RPI_PCIEX4_RESET@
 
 # Enable RP1 UART0 (the serial node at RP1 offset 0x30000) on GPIO 14 and 15
 # for the PL011 driver.
