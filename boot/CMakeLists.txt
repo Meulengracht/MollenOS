@@ -15,30 +15,41 @@ if (VALI_BUILD)
 endif ()
 
 # Configure options
-if (NOT VALI_ARCH STREQUAL "amd64" AND NOT VALI_ARCH STREQUAL "i386")
-    set(BOOTLOADER_BIOS OFF CACHE BOOL "BIOS Bootloader only available on x86" FORCE)
+# Pick the default bootloaders for the target platform:
+#   x86 (amd64, i386):  BIOS and UEFI.
+#   aarch64 with rpi:   the Raspberry Pi bootloader.
+#   anything else:      UEFI.
+# The defaults only apply when an option is not in the cache yet. A value given
+# with -D, or changed in the cache later, is kept on every configure run.
+set(BOOTLOADER_BIOS_DEFAULT OFF)
+set(BOOTLOADER_UEFI_DEFAULT OFF)
+set(BOOTLOADER_RPI_DEFAULT  OFF)
+if (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386")
+    set(BOOTLOADER_BIOS_DEFAULT ON)
+    set(BOOTLOADER_UEFI_DEFAULT ON)
+elseif (VALI_ARCH STREQUAL "aarch64" AND VALI_PLATFORM STREQUAL "rpi")
+    set(BOOTLOADER_RPI_DEFAULT ON)
 else ()
-    # Enable the BIOS bootloader on x86 platforms by default
-    message(STATUS "Enabling BIOS bootloader on x86 platform by default")
-    set(BOOTLOADER_BIOS ON CACHE BOOL "Enable BIOS bootloader" FORCE)
-
-    # Enable the UEFI bootloader on x86 platforms by default
-    message(STATUS "Enabling UEFI bootloader on x86 platform by default")
-    set(BOOTLOADER_UEFI ON CACHE BOOL "Enable UEFI bootloader" FORCE)
+    set(BOOTLOADER_UEFI_DEFAULT ON)
 endif ()
 
-option (BOOTLOADER_UEFI "Enable UEFI bootloader" OFF)
-option (BOOTLOADER_RPI  "Enable Raspberry Pi bootloader" OFF)
+option (BOOTLOADER_BIOS "Enable BIOS bootloader (amd64 and i386 only)" ${BOOTLOADER_BIOS_DEFAULT})
+option (BOOTLOADER_UEFI "Enable UEFI bootloader" ${BOOTLOADER_UEFI_DEFAULT})
+option (BOOTLOADER_RPI  "Enable Raspberry Pi bootloader (aarch64 with VALI_PLATFORM=rpi only)" ${BOOTLOADER_RPI_DEFAULT})
 
-# Other platforms default to UEFI when no bootloader option is specified.
+# Stop on combinations that cannot be built, instead of silently changing them.
+if (BOOTLOADER_BIOS AND NOT (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386"))
+    message(FATAL_ERROR "BOOTLOADER_BIOS requires VALI_ARCH=amd64 or i386 (got VALI_ARCH=${VALI_ARCH})")
+endif ()
+if (BOOTLOADER_RPI AND NOT (VALI_ARCH STREQUAL "aarch64" AND VALI_PLATFORM STREQUAL "rpi"))
+    message(FATAL_ERROR "BOOTLOADER_RPI requires VALI_ARCH=aarch64 and VALI_PLATFORM=rpi "
+        "(got VALI_ARCH=${VALI_ARCH}, VALI_PLATFORM=${VALI_PLATFORM})")
+endif ()
 if (NOT BOOTLOADER_BIOS AND NOT BOOTLOADER_UEFI AND NOT BOOTLOADER_RPI)
-    if (VALI_ARCH STREQUAL "aarch64" AND VALI_PLATFORM STREQUAL "rpi")
-        # Native raspberry pi defaults to the RPi bootloader if nothing is specified
-        set(BOOTLOADER_RPI ON CACHE BOOL "Enable Raspberry Pi bootloader" FORCE)
-    else ()
-        set(BOOTLOADER_UEFI ON CACHE BOOL "Enable UEFI bootloader" FORCE)
-    endif ()
+    message(FATAL_ERROR "No bootloader is enabled. Enable at least one of BOOTLOADER_BIOS, "
+        "BOOTLOADER_UEFI or BOOTLOADER_RPI")
 endif ()
+message(STATUS "Bootloaders: BIOS=${BOOTLOADER_BIOS} UEFI=${BOOTLOADER_UEFI} RPI=${BOOTLOADER_RPI}")
 
 # Only compile the x86 trampoline code on amd64 and i386
 if (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386")
