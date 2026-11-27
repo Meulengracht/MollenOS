@@ -319,15 +319,15 @@ __DiscoverPlatform(
 }
 
 /**
- * @brief Reads the serial console from the tree into the platform description.
+ * @brief Puts the serial console into the platform description.
  *
- * Which node is picked depends on the build, see serial-console.h. Uart and
- * UartLength stay zero when there is no usable console.
+ * Where the console comes from depends on the build, see serial-console.h.
+ * Uart and UartLength stay zero when there is no usable console.
  *
- * A normal build fails with OS_EINVALPARAMS when the picked node's register
- * range can't be read or translated, or is too short to hold FR. A
- * VALI_RPI5_EARLY_SERIAL build logs those cases, leaves the console off and
- * returns OS_EOK, so a tree the option can't read never stops the boot.
+ * A normal build fails with OS_EINVALPARAMS when the stdout-path node's
+ * register range can't be read or translated, or is too short to hold FR. A
+ * VALI_RPI5_EARLY_SERIAL build uses the address it was built with and never
+ * fails here.
  */
 static oserr_t
 __ReadConsole(
@@ -337,10 +337,11 @@ __ReadConsole(
     Arm64DeviceTreeConsole_t console;
     oserr_t                  status;
 
-    // RP1 UART0 has a 0x100 byte reg entry, and the SoC PL011s have 0x200 bytes.
-    // Both hold FR at 0x18, the last register the kernel uses. Arm64MapDevice
-    // maps the whole 4 KiB page that holds the range. On RP1 the next
-    // peripheral starts 16 KiB further on, so that page holds no other device.
+    // RP1 UART0 has 0x100 bytes of registers, and the SoC PL011s have 0x200
+    // bytes. Both hold FR at 0x18, the last register the kernel uses.
+    // Arm64MapDevice maps the one 4 KiB page that holds the range. On RP1 the
+    // next peripheral starts 16 KiB further on, so that page holds no other
+    // device.
     status = Arm64DeviceTreeFindConsole(
         tree,
         ARM64_UART_REGION_MINIMUM,
@@ -452,12 +453,12 @@ ArchDeviceTreeInitialize(
         }
     }
 
-    // A missing or unsupported console is allowed. That is the chosen
-    // stdout-path console, or RP1 UART0 in a VALI_RPI5_EARLY_SERIAL build. If a
+    // A missing or unsupported chosen stdout-path console is allowed. If a
     // supported PL011 is selected, validate its register range before
-    // publishing its address. In a normal build, malformed selected register
-    // data is still an initialization error. A VALI_RPI5_EARLY_SERIAL build
-    // only logs it and goes on without a console.
+    // publishing its address. Malformed selected register data is still an
+    // initialization error. A VALI_RPI5_EARLY_SERIAL build does not read the
+    // console from the tree. It uses RP1 UART0 at the address it was built
+    // with, and this step can't fail.
     status = __ReadConsole(tree, &description.Platform);
     if (status != OS_EOK) {
         return status;
@@ -479,13 +480,15 @@ ArchDeviceTreeInitialize(
     // RP1 UART0 is the only output the user can see in this build. Print the
     // lines stored since boot right away, instead of on the next log line, so
     // they are out before anything later can hang. OS_ENOENT means there is
-    // no console, which Arm64DeviceTreeFindConsole already logged.
+    // no console, which Arm64DeviceTreeFindConsole already logged. Mapping
+    // fails when the address lies in RAM or can't be mapped, so the warning
+    // names the build setting to check.
     status = SerialPortInitialize();
     if (status == OS_EOK) {
         LogFlush();
     } else if (status != OS_ENOENT) {
         WARNING(
-            "Cannot map the RP1 UART0 console at 0x%llx: %u",
+            "Cannot map the RP1 UART0 console at 0x%llx (VALI_RPI5_EARLY_SERIAL_ADDRESS): %u",
             (unsigned long long)description.Platform.Uart,
             status
         );

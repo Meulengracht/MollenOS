@@ -91,6 +91,37 @@ set_property (CACHE VALI_PLATFORM PROPERTY STRINGS generic rpi)
 
 set (ENV{VALI_PLATFORM} ${VALI_PLATFORM})
 
+# RP1 UART0 only exists on BCM2712 boards (Raspberry Pi 5, 500 and Compute
+# Module 5). The option changes the kernel console and the firmware config.txt
+# of the Raspberry Pi build, so it has no meaning for any other target.
+set (VALI_RPI5_EARLY_SERIAL_ADDRESS "0x1c00030000" CACHE STRING
+    "CPU address of RP1 UART0 that the Raspberry Pi firmware prints as RP1_UART at boot with enable_rp1_uart=1. Only used with VALI_RPI5_EARLY_SERIAL=ON")
+if (VALI_RPI5_EARLY_SERIAL)
+    if (NOT VALI_ARCH STREQUAL "aarch64" OR NOT VALI_PLATFORM STREQUAL "rpi" OR NOT VALI_PLATFORM_VARIANT STREQUAL "5")
+        message (FATAL_ERROR "VALI_RPI5_EARLY_SERIAL requires VALI_ARCH=aarch64, VALI_PLATFORM=rpi and "
+            "VALI_PLATFORM_VARIANT=5 (got VALI_ARCH=${VALI_ARCH}, VALI_PLATFORM=${VALI_PLATFORM}, "
+            "VALI_PLATFORM_VARIANT=${VALI_PLATFORM_VARIANT})")
+    endif ()
+
+    # The kernel maps the port with Arm64MapDevice, which only takes physical
+    # addresses below 2^48. A value below 2^48 has at most 12 hex digits once
+    # the 0x prefix and any leading zeros are removed.
+    if (NOT VALI_RPI5_EARLY_SERIAL_ADDRESS MATCHES "^0x[0-9a-fA-F]+$")
+        message (FATAL_ERROR "VALI_RPI5_EARLY_SERIAL_ADDRESS must be a hexadecimal number with the 0x "
+            "prefix, such as 0x1c00030000 (got '${VALI_RPI5_EARLY_SERIAL_ADDRESS}')")
+    endif ()
+    string (REGEX REPLACE "^0x0*" "" EARLY_SERIAL_ADDRESS_DIGITS "${VALI_RPI5_EARLY_SERIAL_ADDRESS}")
+    string (LENGTH "${EARLY_SERIAL_ADDRESS_DIGITS}" EARLY_SERIAL_ADDRESS_DIGIT_COUNT)
+    if (EARLY_SERIAL_ADDRESS_DIGIT_COUNT EQUAL 0)
+        message (FATAL_ERROR "VALI_RPI5_EARLY_SERIAL_ADDRESS must not be zero")
+    endif ()
+    if (EARLY_SERIAL_ADDRESS_DIGIT_COUNT GREATER 12)
+        message (FATAL_ERROR "VALI_RPI5_EARLY_SERIAL_ADDRESS must be below 0x1000000000000 (48 bits) "
+            "(got ${VALI_RPI5_EARLY_SERIAL_ADDRESS})")
+    endif ()
+    message (STATUS "RP1 UART0 early serial console enabled at ${VALI_RPI5_EARLY_SERIAL_ADDRESS}")
+endif ()
+
 # Set paths and define the structure of the initial system image
 set (CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set (CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)

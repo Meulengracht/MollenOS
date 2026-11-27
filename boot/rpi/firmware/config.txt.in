@@ -35,9 +35,11 @@ dtoverlay=disable-bt
 # enable_rp1_uart=1 is a firmware debug mode. The firmware sets RP1 UART0
 # (GPIO 14 and 15) to 115200 baud and leaves RP1 and its PCIe link running
 # when it starts the kernel. Without it, RP1 is reset before the kernel runs.
-# The build writes 1 here only when VALI_RPI5_EARLY_SERIAL=ON. That kernel
-# writes its log to RP1 UART0. Every other build writes 0, and the kernel
-# writes its log to the SoC debug UART (the serial10 alias).
+# The firmware then prints RP1_UART and the port's CPU address as its first
+# line on GPIO 14. The build writes 1 here only when VALI_RPI5_EARLY_SERIAL=ON.
+# That kernel writes its log to RP1 UART0 at VALI_RPI5_EARLY_SERIAL_ADDRESS,
+# which must match the RP1_UART address. Every other build writes 0, and the
+# kernel writes its log to the SoC debug UART (the serial10 alias).
 enable_rp1_uart=@VALI_RPI_ENABLE_RP1_UART@
 
 [all]

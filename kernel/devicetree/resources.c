@@ -21,15 +21,6 @@
 #include <devicetree.h>
 #include <string.h>
 
-#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
-// A bus with three address cells is a PCI bus (the PCI bus binding of IEEE
-// 1275). The first cell (phys.hi) holds flags: the address space (config, I/O,
-// 32-bit or 64-bit memory), the prefetchable bit, and in a reg entry also the
-// bus, device and function numbers. The other two cells hold the 64-bit address.
-#define __PCI_ADDRESS_CELLS       3
-#define __PCI_ADDRESS_FLAGS_CELLS 1
-#endif
-
 static uint64_t
 __ReadCells(
     _In_ const unsigned char* bytes,
@@ -41,36 +32,6 @@ __ReadCells(
         value = (value << 32) | FdtReadBe32(bytes + i * 4);
     }
     return value;
-}
-
-/**
- * @brief Reads the address part of a ranges entry on one side of a bus.
- *
- * Without __OSCONFIG_RPI5_EARLY_SERIAL this is __ReadCells. With it, a PCI
- * address skips its flags cell, and only the 64-bit address is returned. So
- * the translation compares PCI addresses only. It does not check that the
- * address space in the flags of the two sides match. For example, an I/O
- * address of a child could match a memory range of its PCI bus when their
- * numbers overlap. The BCM2712 trees only use 32-bit memory space on the path
- * to RP1, so this does not change their result.
- *
- * @param bytes First cell of the address.
- * @param count Number of address cells, as __TranslationCells returned it.
- */
-static uint64_t
-__ReadBusAddress(
-    _In_ const unsigned char* bytes,
-    _In_ uint32_t             count)
-{
-#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
-    if (count == __PCI_ADDRESS_CELLS) {
-        return __ReadCells(
-            bytes + __PCI_ADDRESS_FLAGS_CELLS * 4,
-            __PCI_ADDRESS_CELLS - __PCI_ADDRESS_FLAGS_CELLS
-        );
-    }
-#endif
-    return __ReadCells(bytes, count);
 }
 
 static oserr_t
@@ -121,37 +82,6 @@ __AddressCells(
     return OS_EOK;
 }
 
-/**
- * @brief Reads the cell counts of a bus that an address is translated through.
- *
- * Without __OSCONFIG_RPI5_EARLY_SERIAL this is __AddressCells. With it, a bus
- * with three address cells is also accepted as a PCI bus, so that RP1 UART0
- * can be translated through the PCIe host on BCM2712. Any other count above
- * two is still refused with OS_ENOTSUPPORTED.
- *
- * This only applies to ranges. A reg entry directly on a PCI bus holds a
- * config space address (bus, device and function), not a memory address, so
- * DeviceTreeReadRegisterRaw keeps using __AddressCells and refuses it.
- */
-static oserr_t
-__TranslationCells(
-    _In_  const DeviceTreeNode_t* node,
-    _Out_ uint32_t*               addressCells,
-    _Out_ uint32_t*               sizeCells)
-{
-    oserr_t status;
-
-    status = __AddressCells(node, addressCells, sizeCells);
-#if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
-    // __AddressCells has filled in both counts when it refuses them, so they
-    // can be checked again here.
-    if (status == OS_ENOTSUPPORTED && *addressCells == __PCI_ADDRESS_CELLS && *sizeCells <= 2) {
-        return OS_EOK;
-    }
-#endif
-    return status;
-}
-
 static oserr_t
 __TranslateAddress(
     _In_    const DeviceTreeNode_t* bus,
@@ -173,12 +103,12 @@ __TranslateAddress(
             return OS_ENOENT;
         }
         
-        status = __TranslationCells(bus, &childCells, &sizeCells);
+        status = __AddressCells(bus, &childCells, &sizeCells);
         if (status != OS_EOK) {
             return status;
         }
         
-        status = __TranslationCells(bus->Parent, &parentCells, &unused);
+        status = __AddressCells(bus->Parent, &parentCells, &unused);
         if (status != OS_EOK) {
             return status;
         }
@@ -195,8 +125,8 @@ __TranslateAddress(
         for (uint32_t offset = 0; offset < ranges->Length; offset += stride) {
             const unsigned char* tuple = (const unsigned char*)ranges->Value + offset;
 
-            uint64_t child = __ReadBusAddress(tuple, childCells);
-            uint64_t parent = __ReadBusAddress(tuple + childCells * 4, parentCells);
+            uint64_t child = __ReadCells(tuple, childCells);
+            uint64_t parent = __ReadCells(tuple + childCells * 4, parentCells);
             uint64_t extent = __ReadCells(tuple + (childCells + parentCells) * 4, sizeCells);
             uint64_t offset;
 

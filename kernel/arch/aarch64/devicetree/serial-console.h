@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * ARM Device Tree Serial Console
- * Picks the PL011 the kernel writes its log to, and reads its CPU address
- * from the device tree. Mapping and using the port is done elsewhere.
+ * Picks the PL011 the kernel writes its log to, and its CPU address. Mapping
+ * and using the port is done elsewhere.
  */
 
 #ifndef __ARM64_DT_SERIAL_CONSOLE_H__
@@ -27,13 +27,15 @@
 /**
  * @brief The serial port picked as the kernel console.
  *
- * Node is NULL when no console was picked. Node and Path are borrowed from the tree and are only valid while the tree
- * is alive. Path is the text the node was looked up by. For the /chosen
- * stdout-path console that is the stdout-path value, which may be an alias
- * with options (for example "serial10:115200n8"). For the RP1 UART0 console
- * it is the full node path from the serial0 alias. Address is the CPU
- * physical address of the first register, after translation through every
- * bus above the node. Length is the size of the register range in bytes.
+ * Address and Length are zero when there is no console. Address is the CPU
+ * physical address of the first register. Length is the size of the
+ * register range in bytes.
+ *
+ * Node and Path are only set for a console read from the tree. They are
+ * borrowed from the tree and only valid while the tree is alive. Path is the
+ * stdout-path value the node was looked up by, which may be an alias with
+ * options (for example "serial10:115200n8"). A VALI_RPI5_EARLY_SERIAL build
+ * does not read the tree, so both are NULL there.
  */
 typedef struct Arm64DeviceTreeConsole {
     const DeviceTreeNode_t* Node;
@@ -43,35 +45,29 @@ typedef struct Arm64DeviceTreeConsole {
 } Arm64DeviceTreeConsole_t;
 
 /**
- * @brief Picks the kernel serial console and reads its CPU address.
+ * @brief Picks the kernel serial console and its CPU address.
  *
  * A normal build uses the node named by /chosen stdout-path. That node must
- * be enabled and compatible with "arm,pl011".
+ * be enabled and compatible with "arm,pl011". The register range is its
+ * first reg entry, translated with DeviceTreeReadRegister, and it must be at
+ * least minimumLength bytes long. If the range can't be read or translated,
+ * or is too short, the error is returned. The firmware asked for this
+ * console, so the tree is broken.
  *
- * A build with __OSCONFIG_RPI5_EARLY_SERIAL uses the node named by the alias
- * serial0 instead, which is RP1 UART0 on BCM2712 boards. That node must be
- * compatible with "arm,pl011-axi" or "arm,pl011". Its status is not checked.
- * See serial-console.c for why.
+ * A build with __OSCONFIG_RPI5_EARLY_SERIAL does not read the tree. The
+ * console is RP1 UART0 at __OSCONFIG_RPI5_EARLY_SERIAL_ADDRESS (the build
+ * setting VALI_RPI5_EARLY_SERIAL_ADDRESS) with a 0x100 byte range. See
+ * serial-console.c for why the tree can't give this address. This build
+ * always returns OS_EOK. The console is a debug aid and must not stop the
+ * boot.
  *
- * The register range is the first reg entry of the node, translated with
- * DeviceTreeReadRegister. It must be at least minimumLength bytes long.
- *
- * When the picked node's range can't be read, can't be translated or is too
- * short, the two builds differ:
- * - A normal build returns the error. The firmware asked for this console,
- *   so the tree is broken.
- * - A build with __OSCONFIG_RPI5_EARLY_SERIAL logs a warning that names the
- *   alias path, the failed step and the error, and returns OS_EOK with no
- *   console. The console is a debug aid and must not stop the boot.
- *
- * @param tree Parsed device tree.
+ * @param tree Parsed device tree. Not read in a VALI_RPI5_EARLY_SERIAL build.
  * @param minimumLength Smallest register range the caller can use, in bytes.
- * @param consoleOut Receives the console on success. Node is NULL (and the
- *        other fields are zero) when there is no usable console.
- *        Unchanged on failure.
- * @return OS_EOK when the tree was read, with or without a console.
- *         In a normal build, any error from DeviceTreeReadRegister, or
- *         OS_EINVALPARAMS when the range is shorter than minimumLength.
+ * @param consoleOut Receives the console on success. All fields are zero when
+ *        there is no usable console. Unchanged on failure.
+ * @return OS_EOK with or without a console. In a normal build, any error from
+ *         DeviceTreeReadRegister, or OS_EINVALPARAMS when the range is
+ *         shorter than minimumLength.
  */
 KERNELAPI oserr_t KERNELABI
 Arm64DeviceTreeFindConsole(

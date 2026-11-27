@@ -22,6 +22,7 @@
  * An absent property is a normal answer and is not logged.
  */
 
+#include <ddk/byteorder.h>
 #include <ddk/devices/firmware-node.h>
 #include <ddk/utils.h>
 #include <os/device.h>
@@ -41,14 +42,6 @@ __NodeReadU32(
     // buffer may not be, so the value is copied out.
     memcpy(&value, bytes, sizeof(value));
     return value;
-}
-
-static uint32_t
-__NodeReadBe32(
-    _In_ const uint8_t* bytes)
-{
-    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
-           ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
 }
 
 static uint32_t
@@ -442,7 +435,7 @@ DeviceFirmwareNodeU32(
         ERROR("DeviceFirmwareNodeU32: property %s has %u bytes, expected 4", name, length);
         return OS_EINVALPARAMS;
     }
-    *value = __NodeReadBe32(bytes);
+    *value = DDKReadBe32(bytes);
     return OS_EOK;
 }
 
