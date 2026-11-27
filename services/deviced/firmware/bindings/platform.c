@@ -109,13 +109,16 @@ __ReadPlatformInterrupts(
     oserr_t             status;
 
     // interrupts-extended includes a controller reference for each entry.
-    // Plain interrupts entries require the inherited interrupt-parent.
+    // Plain interrupts entries require the inherited interrupt parent. It is
+    // zero when no interrupt-parent was found, or when the parent node with
+    // #interrupt-cells has no phandle.
     if (cells == NULL) {
         cells = node->Interrupts;
         length = node->InterruptsLength;
         inherited = node->InterruptParent;
         if (cells != NULL && !inherited) {
-            ERROR("__ReadPlatformInterrupts: node %u has interrupts without interrupt-parent (%u)",
+            ERROR("__ReadPlatformInterrupts: node %u has interrupts but no interrupt parent "
+                "with a phandle (%u)",
                 node->NodeOffset, OS_ENOTSUPPORTED);
             return OS_ENOTSUPPORTED;
         }

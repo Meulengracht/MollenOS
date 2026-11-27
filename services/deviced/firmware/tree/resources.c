@@ -246,6 +246,7 @@ __ResourceScalarProperty(
     } else if (!strcmp(name, "#size-cells")) {
         node->SizeCells = FdtReadBe32(value);
     } else if (!strcmp(name, "#interrupt-cells")) {
+        node->HasInterruptCells = 1;
         node->InterruptCells = FdtReadBe32(value);
     } else if (!strcmp(name, "#reset-cells")) {
         node->HasResetCells = 1;
@@ -439,7 +440,13 @@ FdtDecodeResources(
     if (index) {
         node->ParentAddressCells = nodes[index - 1].AddressCells;
         node->ParentSizeCells = nodes[index - 1].SizeCells;
-        node->InterruptParent = nodes[index - 1].IsInterruptController ?
+        // Find the interrupt parent the same way Linux does. A parent node
+        // with #interrupt-cells is the interrupt parent, even when it also
+        // has an interrupt-parent property. That property names the parent
+        // node's own controller (a PCIe host under the GIC, for example).
+        // The node's own interrupt-parent property, read below, replaces
+        // this value.
+        node->InterruptParent = nodes[index - 1].HasInterruptCells ?
                 nodes[index - 1].Phandle : nodes[index - 1].InterruptParent;
     }
 

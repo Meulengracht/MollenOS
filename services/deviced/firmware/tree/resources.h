@@ -59,6 +59,7 @@ struct FdtResources {
     uint32_t       SizeCells;
     uint32_t       Phandle;
     uint32_t       InterruptCells;
+    int            HasInterruptCells;
     int            IsInterruptController;
     int            Disabled;
 
@@ -96,6 +97,12 @@ struct FdtResources {
     uint32_t       MsiParentLength;
     const uint8_t* MsiRanges;
     uint32_t       MsiRangesLength;
+
+    // Phandle of the controller for plain interrupts entries. It comes from
+    // the node's own interrupt-parent property. Without that property, it is
+    // the parent node if that node has #interrupt-cells, and otherwise the
+    // parent node's InterruptParent. Zero means none was found, or the parent
+    // node with #interrupt-cells has no phandle to refer to.
     uint32_t       InterruptParent;
     const uint8_t* Interrupts;
     uint32_t       InterruptsLength;
