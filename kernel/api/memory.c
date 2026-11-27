@@ -579,6 +579,7 @@ ScMapThreadMemoryRegion(
 {
     Thread_t*  thread;
     uintptr_t  copiedAddress;
+    size_t     pageOffset;
     oserr_t    status;
 
     status = CapabilityVerify(CAPABILITY_MEMORYSPACE_MANAGEMENT);
@@ -596,12 +597,15 @@ ScMapThreadMemoryRegion(
         return OS_ENOENT;
     }
 
-    // Map two pages so bytes above the supplied address can be inspected even
-    // when it is near a page boundary. Keep the thread referenced through the clone.
+    // Map the two pages that start at the page holding the supplied address, so
+    // bytes above it can be inspected even when it is near a page boundary.
+    // Clone from the page start so the clone does not reach a third page.
+    // Keep the thread referenced through the clone.
+    pageOffset = stackPointer % GetMemorySpacePageSize();
     status = MemorySpaceCloneMapping(
         ThreadMemorySpace(thread),
         GetCurrentMemorySpace(),
-        stackPointer,
+        stackPointer - pageOffset,
         &copiedAddress,
         GetMemorySpacePageSize() * 2,
         MAPPING_COMMIT | MAPPING_USERSPACE | MAPPING_PERSISTENT,
@@ -612,7 +616,7 @@ ScMapThreadMemoryRegion(
         return status;
     }
 
-    *pointerOut = (void*)(copiedAddress + (stackPointer & 0xFFF));
+    *pointerOut = (void*)(copiedAddress + pageOffset);
     *topOfStack = (void*)(copiedAddress + (GetMemorySpacePageSize() * 2));
     return OS_EOK;
 }

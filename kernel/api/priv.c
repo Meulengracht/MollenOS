@@ -39,6 +39,7 @@
 
 #include <arch/utils.h>
 #include <capabilities.h>
+#include <debug.h>
 #include <deviceio.h>
 #include <firmware.h>
 #include <handles/handle.h>
@@ -704,26 +705,40 @@ ScMapRamdisk(
 {
     oserr_t oserr;
     vaddr_t mapping;
+    vaddr_t ramdiskAddress;
+    size_t  ramdiskLength;
 
     oserr = CapabilityVerify(CAPABILITY_RAMDISK_ACCESS);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
+    ramdiskAddress = (vaddr_t)GetMachine()->BootInformation.Ramdisk.Data;
+    ramdiskLength = GetMachine()->BootInformation.Ramdisk.Length;
+    if (!ramdiskAddress || !ramdiskLength) {
+        return OS_ENOENT;
+    }
+
+    // The clone returns the address of the first ramdisk byte, even when the
+    // boot loader placed the ramdisk inside a page.
     oserr = MemorySpaceCloneMapping(
         GetCurrentMemorySpace(),
         GetCurrentMemorySpace(),
-        (vaddr_t)GetMachine()->BootInformation.Ramdisk.Data,
+        ramdiskAddress,
         &mapping,
-        GetMachine()->BootInformation.Ramdisk.Length,
+        ramdiskLength,
         MAPPING_COMMIT | MAPPING_USERSPACE | MAPPING_READONLY,
         MAPPING_VIRTUAL_PROCESS
     );
-    if (oserr == OS_EOK) {
-        *bufferOut = (void*)mapping;
-        *lengthOut = GetMachine()->BootInformation.Ramdisk.Length;
+    if (oserr != OS_EOK) {
+        ERROR("ScMapRamdisk: MemorySpaceCloneMapping address 0x%" PRIxIN ", length %zu failed: %u",
+              ramdiskAddress, ramdiskLength, oserr);
+        return oserr;
     }
-    return oserr;
+
+    *bufferOut = (void*)mapping;
+    *lengthOut = ramdiskLength;
+    return OS_EOK;
 }
 
 static oserr_t
