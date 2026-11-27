@@ -99,11 +99,11 @@ Rp1RuntimePrepareRemoval(
 {
     struct Rp1Child* child;
 
-    // Before removal, drivers must finish restoring Ethernet registers and
-    // release all DMA references. Keep requests available until cleanup has
-    // removed the saved Ethernet state, even if the MAC has already stopped.
+    // Before removal, drivers must finish restoring Ethernet and UART
+    // registers and release all DMA references. Keep requests available until
+    // cleanup has removed the saved setup, even if the device has stopped.
     for (child = bus->Children; child != NULL; child = child->Next) {
-        if (child->Ethernet != NULL || child->Resources.DmaReferences != 0) {
+        if (child->Ethernet != NULL || child->Serial != NULL || child->Resources.DmaReferences != 0) {
             return OS_EBUSY;
         }
     }

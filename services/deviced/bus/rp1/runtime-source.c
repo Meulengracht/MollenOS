@@ -26,6 +26,7 @@
 
 #include "runtime-private.h"
 #include <bus/rp1/ethernet.h>
+#include <bus/rp1/serial.h>
 
 oserr_t
 Rp1SourceSetTableMask(
@@ -272,7 +273,7 @@ __Rp1AttachFailed(
 }
 
 // Steps:
-// 1. Check that the process prepared the device (Ethernet only) and the index.
+// 1. Check that the process prepared the device (Ethernet and UART only) and the index.
 // 2. Check that the source can be reserved (__Rp1CheckReservation).
 // 3. Attach the source in the kernel, cleaning up on failure (__Rp1AttachFailed).
 // 4. Record the reservation and program the MSI-X table entry.
@@ -296,9 +297,15 @@ __Rp1ReserveSource(
         .Vectors = &vector
     };
 
-    // For GEM, the requesting process must prepare the device before reserving
-    // a source. Its clock setup stays in use until the source is released.
+    // For GEM and the UARTs, the requesting process must prepare the device
+    // before reserving a source. Its clock setup stays in use until the
+    // source is released.
     status = Rp1EthernetStatus(child, principal);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = Rp1SerialStatus(child, principal);
     if (status != OS_EOK) {
         return status;
     }

@@ -23,6 +23,7 @@
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
 #include <bus/rp1/ethernet.h>
+#include <bus/rp1/serial.h>
 #include <bus/pci/device.h>
 #include <core/io.h>
 #include <firmware/bindings/ethernet.h>
@@ -151,10 +152,12 @@ __Rp1ChildResourcesRequest(
     return OS_EOK;
 }
 
-// Sorts a resource, stage or Ethernet request to its handler. Call with the
-// bus lock held. GEM stage and PHY reset requests go to Rp1EthernetControl,
-// which needs clock setup and reset checks. A PHY reset for another child is
-// not supported.
+// Sorts a resource, stage, clock rate or Ethernet request to its handler.
+// Call with the bus lock held. GEM stage and PHY reset requests go to
+// Rp1EthernetControl, which needs clock setup and reset checks. UART stage
+// and clock rate requests go to Rp1SerialControl, which sets up clk_uart and
+// the UART pins. A PHY reset or clock rate request for another child is not
+// supported.
 oserr_t
 Rp1ChildResourceControl(
     _InOut_ struct Rp1Child*    child,
@@ -187,7 +190,17 @@ Rp1ChildResourceControl(
             if (Rp1EthernetIsDevice(child)) {
                 return Rp1EthernetControl(child, principal, request, buffer, length);
             }
+            if (Rp1SerialIsDevice(child)) {
+                return Rp1SerialControl(child, principal, request, buffer, length);
+            }
             return __Rp1ChildStageRequest(child, buffer, length);
+
+        // Only a UART child has a clock whose rate deviced knows.
+        case OSIOCTLREQUEST_CLOCK_RATE:
+            if (Rp1SerialIsDevice(child)) {
+                return Rp1SerialControl(child, principal, request, buffer, length);
+            }
+            break;
 
         case OSIOCTLREQUEST_DEVICE_RESOURCES:
             return __Rp1ChildResourcesRequest(child, buffer, length);
@@ -207,9 +220,15 @@ Rp1ChildResourcesDestroy(
 {
     oserr_t status;
 
-    // Before destroying the child's public handles, restore the Ethernet clock
-    // and GPIO settings. If cleanup fails, keep the child so it can be retried.
+    // Before destroying the child's public handles, restore the Ethernet and
+    // UART clock and GPIO settings. If cleanup fails, keep the child so it
+    // can be retried.
     status = Rp1EthernetRelease(child);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = Rp1SerialRelease(child);
     if (status != OS_EOK) {
         return status;
     }

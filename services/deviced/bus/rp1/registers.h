@@ -138,9 +138,24 @@
 // The clock controller range must reach the end of the SEC register.
 #define RP1_CLOCKS_MINIMUM_LENGTH (RP1_PLL_SYS_SEC + 4U)
 
+// clk_uart, the reference clock of the five PL011 UARTs. It has no main
+// input, only the auxiliary one, so SRC is not used. AUXSRC 2 selects the
+// crystal (XOSC). DIV_INT is an 8-bit divider, where 1 passes the input
+// through. Linux limits the output to 100 MHz.
+#define RP1_CLK_UART_CTRL         0x054U
+#define RP1_CLK_UART_DIV_INT      0x058U
+#define RP1_CLK_UART_AUXSRC_XOSC  (2U << 5)
+#define RP1_CLK_UART_DIV_INT_MASK 0xffU
+#define RP1_CLK_UART_MAX_RATE_HZ  100000000U
+
+// The UART clock setup only needs the clock controller range up to DIV_INT.
+#define RP1_CLOCKS_UART_MINIMUM_LENGTH (RP1_CLK_UART_DIV_INT + 4U)
+
 // Clock IDs that a device tree uses to name RP1 clocks, from the Linux device
-// tree header for RP1 clocks (RP1_CLK_SYS, RP1_CLK_ETH and RP1_CLK_ETH_TSU).
+// tree header for RP1 clocks (RP1_CLK_SYS, RP1_CLK_UART, RP1_CLK_ETH and
+// RP1_CLK_ETH_TSU).
 #define RP1_CLOCK_ID_SYS          12
+#define RP1_CLOCK_ID_UART         15
 #define RP1_CLOCK_ID_ETH          16
 #define RP1_CLOCK_ID_ETH_TSU      29
 
@@ -181,7 +196,22 @@
 #define RP1_GPIO_CTRL_OEOVER_MASK   0x0000c000U
 #define RP1_GPIO_CTRL_OEOVER_ENABLE 0x0000c000U
 
-// Pad register field. Bit 7 (OD) disables the output driver of the pin.
+// Pad register fields. Bits 3:2 (PULL) select the bias resistor: 0 for none,
+// 1 for pull-down and 2 for pull-up. Bit 6 (IE) enables the input buffer.
+// Bit 7 (OD) disables the output driver of the pin.
+#define RP1_PADS_PULL_MASK        0x0cU
+#define RP1_PADS_PULL_NONE        0x00U
+#define RP1_PADS_PULL_DOWN        0x04U
+#define RP1_PADS_PULL_UP          0x08U
+#define RP1_PADS_INPUT_ENABLE     0x40U
 #define RP1_PADS_OUTPUT_DISABLE   0x80U
+
+// UART0 pins. GPIO 14 to 17 (bank 0) carry TX, RX, CTS and RTS of UART0
+// when FUNCSEL is 4. The pin function table is in pinctrl-rp1.c.
+#define RP1_GPIO_UART0_FIRST      14U
+#define RP1_GPIO_UART0_LAST       17U
+#define RP1_GPIO_CTRL_FUNCSEL_UART0 0x00000004U
+#define RP1_GPIO_UART0_CTRL_MINIMUM_LENGTH (RP1_GPIO_CTRL(0U, RP1_GPIO_UART0_LAST) + 4U)
+#define RP1_GPIO_UART0_PAD_MINIMUM_LENGTH  (RP1_PADS_GPIO(0U, RP1_GPIO_UART0_LAST) + 4U)
 
 #endif //!__DEVICED_RP1_REGISTERS_H__

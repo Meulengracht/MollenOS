@@ -35,6 +35,7 @@ struct PciDevice;
 struct DmPublicationGroup;
 struct Rp1Runtime;
 struct Rp1Ethernet;
+struct Rp1Serial;
 
 /**
  * @brief Whether the driver of one RP1 child has prepared it. Protected by the
@@ -44,11 +45,14 @@ enum Rp1ChildState {
     // DevicePrepare has not completed, or DeviceStop has undone it. A zeroed
     // child starts here. A successful DevicePrepare leaves it. For an Ethernet
     // child, saved setup (Rp1Child.Ethernet) can still exist here: after a
-    // failed setup, a failed PHY reset or a stop that must be retried.
+    // failed setup, a failed PHY reset or a stop that must be retried. The
+    // same holds for the saved setup of a UART child (Rp1Child.Serial) after
+    // a failed setup or a stop that must be retried.
     Rp1ChildNotPrepared = 0,
     // DevicePrepare completed. DeviceStart, DMA and interrupt requests are
-    // allowed. For an Ethernet child the clocks are set up. DeviceStop, a
-    // failed PHY reset and the start of an Ethernet release leave it.
+    // allowed. For an Ethernet child the clocks are set up. For a UART child
+    // clk_uart runs and its pins have the UART function. DeviceStop, a failed
+    // PHY reset and the start of an Ethernet or UART release leave it.
     Rp1ChildPrepared
 };
 
@@ -79,6 +83,7 @@ struct Rp1Child {
     struct FdtRp1Device      Firmware;
     struct Rp1ChildResources Resources;
     struct Rp1Ethernet*      Ethernet;
+    struct Rp1Serial*        Serial;
 };
 
 /**

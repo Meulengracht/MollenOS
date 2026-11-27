@@ -252,8 +252,9 @@ __Rp1QueryInterruptSupport(
     return OS_EOK;
 }
 
-// Runs a resource, stage or Ethernet request under the bus lock and logs a
-// failure. OS_ENOTSUPPORTED and OS_EBUSY are normal answers and only traced.
+// Runs a resource, stage, clock rate or Ethernet request under the bus lock
+// and logs a failure. OS_ENOTSUPPORTED and OS_EBUSY are normal answers and
+// only traced.
 static oserr_t
 __Rp1ResourceRequest(
     _In_    struct Rp1Child*    child,
@@ -309,8 +310,8 @@ __Rp1InterruptRequest(
     return status;
 }
 
-// Sorts a bus control request to its handler. Resource, stage and Ethernet
-// requests take the bus lock in __Rp1ResourceRequest. Interrupt requests take
+// Sorts a bus control request to its handler. Resource, stage, clock rate and
+// Ethernet requests take the bus lock in __Rp1ResourceRequest. Interrupt requests take
 // the same lock in their own handlers.
 static oserr_t
 __Rp1BusControl(
@@ -330,6 +331,7 @@ __Rp1BusControl(
         case OSIOCTLREQUEST_DEVICE_SET_STAGE:
         case OSIOCTLREQUEST_ETHERNET_CONFIG:
         case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
+        case OSIOCTLREQUEST_CLOCK_RATE:
             return __Rp1ResourceRequest(child, principal, request, buffer, length);
 
         // The query logs its own failures.
