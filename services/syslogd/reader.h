@@ -23,6 +23,7 @@
 #define __SYSLOGD_READER_H__
 
 #include <os/osdefs.h>
+#include <os/types/syslog.h>
 
 // Bytes read from the kernel log per call. This is the most the kernel fills
 // in one call.
@@ -54,6 +55,23 @@ LogReaderCreate(
 __EXTERN void
 LogReaderDestroy(
     _In_ LogReader_t* reader);
+
+/**
+ * @brief Checks one record in a buffer filled by OSKernelLogRead before it is
+ * used: the header and all of Size must lie inside the bytes read, Size must
+ * cover the header and the text, and the text must not be longer than
+ * OSKERNELLOG_MESSAGE_MAX.
+ *
+ * @param offset    Offset of the record in the buffer.
+ * @param bytesRead BytesRead of the read result. Must be at least offset.
+ * @param record    The record at offset.
+ * @return Nonzero when the record can be used.
+ */
+__EXTERN int
+LogReaderRecordIsValid(
+    _In_ size_t                     offset,
+    _In_ size_t                     bytesRead,
+    _In_ const OSKernelLogRecord_t* record);
 
 /**
  * @brief Reads the next messages from the kernel log and shows them on the

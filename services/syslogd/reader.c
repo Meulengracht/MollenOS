@@ -38,8 +38,8 @@
  * @param bytesRead Number of valid bytes in the buffer.
  * @param record    The record at offset. Only read when its header fits.
  */
-static int
-__RecordIsValid(
+int
+LogReaderRecordIsValid(
     _In_ size_t                     offset,
     _In_ size_t                     bytesRead,
     _In_ const OSKernelLogRecord_t* record)
@@ -111,7 +111,7 @@ LogReaderShowNext(
     while (offset < result.BytesRead) {
         const OSKernelLogRecord_t* record = (const OSKernelLogRecord_t*)((const uint8_t*)reader->Buffer + offset);
 
-        if (!__RecordIsValid(offset, result.BytesRead, record)) {
+        if (!LogReaderRecordIsValid(offset, result.BytesRead, record)) {
             return OS_EPROTOCOL;
         }
 

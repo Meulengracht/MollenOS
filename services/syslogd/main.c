@@ -17,10 +17,14 @@
  * Syslog Service
  * - Shows the kernel log on the boot framebuffer. The kernel itself only
  *   prints to serial and never draws on the screen.
+ * - Prints the kernel log on a serial port through the port's driver, when
+ *   the kernel has no serial console of its own. See serial.h.
  * - Messages are not sent to this service. Programs write them to the kernel
  *   log, and a reader job reads them from there.
- * - On systems without a 32 bit framebuffer nothing is drawn, and the
- *   service only answers protocol calls.
+ * - On systems without a 32 bit framebuffer nothing is drawn. The serial
+ *   output and the protocol calls work either way.
+ * - The sys_device and serial contract events below run on the gracht
+ *   server loop. They only hand the event to serial.c.
  */
 
 #include <ddk/service.h>
@@ -29,9 +33,13 @@
 #include <os/syslog.h>
 #include <os/usched/job.h>
 #include <stdlib.h>
+
 #include "console/console.h"
 #include "reader.h"
+#include "serial.h"
 
+#include <ctt_serial_service_client.h>
+#include <sys_device_service_client.h>
 #include <sys_log_service_server.h>
 
 static oserr_t
@@ -60,20 +68,61 @@ __StartReader(void)
     return OS_EOK;
 }
 
+// Starts the job that prints the log on a serial port. It decides on its own
+// whether the kernel already prints to serial, see SerialOutputJob.
+static oserr_t
+__StartSerialOutput(void)
+{
+    oserr_t status;
+
+    status = SerialOutputInitialize();
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (usched_job_queue(SerialOutputJob, NULL) == UUID_INVALID) {
+        return OS_EOOM;
+    }
+    return OS_EOK;
+}
+
 /**
  * Flow:
- * 1. Register the protocol, so the service answers calls even when there is
- *    nothing to draw on.
- * 2. Map the framebuffer. When this fails, nothing is drawn.
- * 3. Start the reader, which shows the whole kernel log from the oldest
+ * 1. Register the protocols, so the service answers calls even when there is
+ *    nothing to draw on, and gets the events of deviced and serial ports.
+ * 2. Start the serial output. It must not depend on the framebuffer, since
+ *    boards without one still have a serial port.
+ * 3. Map the framebuffer. When this fails, nothing is drawn.
+ * 4. Start the reader, which shows the whole kernel log from the oldest
  *    message on, and then keeps up with new ones.
  */
 void ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
     oserr_t status;
+    int     result;
 
-    gracht_server_register_protocol(startupOptions->Server, &sys_log_server_protocol);
+    result = gracht_server_register_protocol(startupOptions->Server, &sys_log_server_protocol);
+    if (result != 0) {
+        ERROR("syslogd: failed to register the syslog protocol: %i", result);
+    }
+
+    // The event protocols must be registered before the serial output asks
+    // deviced for ports, or the events are dropped.
+    result = gracht_client_register_protocol(GetGrachtClient(), &sys_device_client_protocol);
+    if (result != 0) {
+        ERROR("syslogd: failed to register the device protocol: %i", result);
+    }
+    
+    result = gracht_client_register_protocol(GetGrachtClient(), &ctt_serial_client_protocol);
+    if (result != 0) {
+        ERROR("syslogd: failed to register the serial protocol: %i", result);
+    }
+
+    status = __StartSerialOutput();
+    if (status != OS_EOK) {
+        ERROR("syslogd: failed to start the serial output: %u", status);
+    }
 
     status = ConsoleInitialize();
     if (status == OS_ENOTSUPPORTED) {
@@ -115,4 +164,49 @@ void sys_log_uninhibit_invocation(struct gracht_message* message)
 {
     _CRT_UNUSED(message);
     ConsoleUninhibit();
+}
+
+void
+sys_device_event_protocol_device_invocation(
+    _In_ gracht_client_t* client,
+    _In_ const uuid_t     deviceId,
+    _In_ const uuid_t     driverId,
+    _In_ const uint8_t    protocolId)
+{
+    _CRT_UNUSED(client);
+    SerialOutputPortFound(deviceId, driverId, protocolId);
+}
+
+void
+sys_device_event_device_update_invocation(
+    _In_ gracht_client_t* client,
+    _In_ const uuid_t     deviceId,
+    _In_ const uint8_t    connected)
+{
+    _CRT_UNUSED(client);
+    if (!connected) {
+        SerialOutputPortRemoved(deviceId);
+    }
+}
+
+// The log is only sent, so received bytes are left for other clients of the
+// port to read.
+void
+ctt_serial_event_data_received_invocation(
+    _In_ gracht_client_t* client,
+    _In_ const uuid_t     deviceId,
+    _In_ const uint32_t   available)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(deviceId);
+    _CRT_UNUSED(available);
+}
+
+void
+ctt_serial_event_transmit_ready_invocation(
+    _In_ gracht_client_t* client,
+    _In_ const uuid_t     deviceId)
+{
+    _CRT_UNUSED(client);
+    SerialOutputTransmitReady(deviceId);
 }
