@@ -120,9 +120,13 @@ typedef struct PlatformMemoryBlock {
 } PlatformMemoryBlock_t;
 
 /**
- * @brief Returns userspace CPU capabilities common to all configured cores.
+ * @brief Returns userspace CPU capabilities common to all cores that can run code.
  * 
- * @return OSSystemCPUFeatures flags. Uninitialized cores contribute no features.
+ * Cores that never started, timed out during startup or failed their setup
+ * are left out, as they never run user code.
+ * 
+ * @return OSSystemCPUFeatures flags. A core that is still starting contributes
+ *         no features until it has published its own.
  */
 KERNELAPI unsigned int KERNELABI
 Arm64GetCpuFeatures(void);

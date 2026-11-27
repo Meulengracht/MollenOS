@@ -100,21 +100,35 @@ Arm64InitializeLocal(
 unsigned int
 Arm64GetCpuFeatures(void)
 {
-    unsigned int features = OSSYSTEMCPUFEATURE_NEON | OSSYSTEMCPUFEATURE_MOPS;
-    size_t       coreCount = GetMachine()->NumberOfCores;
-    size_t       coreId;
+    unsigned int         features = OSSYSTEMCPUFEATURE_NEON | OSSYSTEMCPUFEATURE_MOPS;
+    size_t               coreCount = GetMachine()->NumberOfCores;
+    size_t               coreId;
+    enum Arm64CpuStartup startup;
 
     if (coreCount == 0 || coreCount > ARM64_CPU_COUNT) {
         return 0;
     }
     
-    // A process caches its memcpy choice and can migrate. Intersect all
-    // configured cores, not just this CPU; a zero-initialized/not-yet-ready
-    // slot conservatively removes all acceleration. Acquire pairs with each
-    // core's release publication. CPU hotplug is outside this fixed-set ABI.
+    // A process caches its memcpy choice and can migrate. Intersect every
+    // core that runs or may still run code, not just this CPU. A core still
+    // in Waiting has not published yet, so its zero slot removes all features.
+    // Cores that were never started, timed out or failed are skipped. None
+    // of them will ever run user code (see enum Arm64CpuStartup). Acquire
+    // pairs with each core's release publication. CPU hotplug is outside
+    // this fixed-set ABI.
     for (coreId = 0; coreId < coreCount; coreId++) {
-        features &= atomic_load_explicit(&g_arm64CpuLocals[coreId].UserCpuFeatures,
-            memory_order_acquire);
+        startup = atomic_load_explicit(
+            &g_arm64CpuLocals[coreId].Startup,
+            memory_order_acquire
+        );
+        if (startup != Arm64CpuStartupWaiting && startup != Arm64CpuStartupJoined) {
+            continue;
+        }
+        
+        features &= atomic_load_explicit(
+            &g_arm64CpuLocals[coreId].UserCpuFeatures,
+            memory_order_acquire
+        );
     }
     return features;
 }
@@ -147,6 +161,14 @@ ArchPlatformInitialize(
     memcpy(cpu->Brand, "ARMv8-A", sizeof("ARMv8-A"));
     
     g_arm64CpuLocals[0].Reserved[0] = (uintptr_t)core;
+    
+    // The boot CPU is already running kernel code, and entry.S has published
+    // its features. It must always take part in the feature intersection.
+    atomic_store_explicit(
+        &g_arm64CpuLocals[0].Startup,
+        Arm64CpuStartupJoined,
+        memory_order_release
+    );
 }
 
 void

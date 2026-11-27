@@ -147,28 +147,30 @@ __PublishRange(
 }
 
 /**
- * @brief Asks PSCI firmware to start a CPU.
+ * @brief Makes one PSCI firmware call.
  *
- * The platform's SMC/HVC selection must already be validated. Firmware
- * acceptance does not confirm that kernel initialization has finished.
+ * The platform's SMC/HVC selection must already be validated. Unused
+ * arguments should be zero.
  *
- * @param affinity Target CPU affinity for PSCI CPU_ON.
- * @param entry Physical entry, reachable before translation is enabled.
- * @param id Kernel CPU ID passed as firmware context. Assembly matches by affinity.
+ * @param function PSCI function ID, such as ARM64_PSCI_CPU_ON.
+ * @param argument1 First function argument, placed in x1.
+ * @param argument2 Second function argument, placed in x2.
+ * @param argument3 Third function argument, placed in x3.
  * @return Signed PSCI status in x0. Zero means success.
  */
 static int64_t
-__PsciCpuOn(
-    _In_ uint64_t     affinity,
-    _In_ uintptr_t    entry,
-    _In_ unsigned int id)
+__PsciCall(
+    _In_ uint64_t function,
+    _In_ uint64_t argument1,
+    _In_ uint64_t argument2,
+    _In_ uint64_t argument3)
 {
-    // PSCI's calling convention places function, affinity, entry, and context
-    // in x0-x3. x0 returns a signed firmware status, with zero meaning success.
-    register uint64_t x0 __asm__("x0") = ARM64_PSCI_CPU_ON;
-    register uint64_t x1 __asm__("x1") = affinity;
-    register uint64_t x2 __asm__("x2") = entry;
-    register uint64_t x3 __asm__("x3") = id;
+    // PSCI's calling convention places the function ID in x0 and its
+    // arguments in x1-x3. x0 returns a signed firmware status.
+    register uint64_t x0 __asm__("x0") = function;
+    register uint64_t x1 __asm__("x1") = argument1;
+    register uint64_t x2 __asm__("x2") = argument2;
+    register uint64_t x3 __asm__("x3") = argument3;
 
     // SMC calls the secure monitor. HVC calls the firmware's hypervisor-level
     // interface. Use the advertised method, not a guess based on the CPU model.
@@ -185,8 +187,36 @@ __PsciCpuOn(
     }
     
     // Preserve negative PSCI error values instead of interpreting them as
-    // unsigned success codes or as confirmation that startup completed.
+    // unsigned success codes.
     return (int64_t)x0;
+}
+
+/**
+ * @brief Stops the current secondary CPU for good.
+ *
+ * Call on a secondary that must not join the kernel, with interrupts masked.
+ * PSCI CPUs are powered down with CPU_OFF. Firmware cleans this CPU's caches
+ * before it removes power. Spin-table CPUs have no power-down call, and the
+ * same happens when firmware refuses CPU_OFF: the CPU then waits forever with
+ * all exceptions masked.
+ *
+ * @param id Kernel CPU ID of the current CPU. Its local storage and core
+ *           pointer must be installed, so logging works.
+ */
+static _Noreturn void
+__TurnOffSecondary(
+    _In_ unsigned int id)
+{
+    PlatformCpuCoreBlock_t* block = CpuCorePlatformBlock(GetProcessorCore(id));
+    int64_t                 status;
+
+    if (block != NULL && block->EnableMethod == ARM64_CPU_ENABLE_PSCI) {
+        // CPU_OFF does not return when it succeeds.
+        status = __PsciCall(ARM64_PSCI_CPU_OFF, 0, 0, 0);
+        ERROR("PSCI CPU_OFF failed for core %u: %lld", id, status);
+    }
+    ArchProcessorHalt();
+    __builtin_unreachable();
 }
 
 /**
@@ -267,7 +297,11 @@ __ReleaseSecondary(
     } else if (block->EnableMethod == ARM64_CPU_ENABLE_PSCI) {
         // PSCI firmware chooses the hardware startup sequence. Its zero status
         // only accepts the request. StartApplicationCore checks kernel progress.
-        status = __PsciCpuOn(block->Affinity, (uintptr_t)Arm64SecondaryEntry, id);
+        // CPU_ON takes the target affinity, the physical entry point and a
+        // context value. The context is the kernel CPU ID. Assembly matches by
+        // affinity, so it does not depend on the context.
+        status = __PsciCall(ARM64_PSCI_CPU_ON, block->Affinity,
+            (uintptr_t)Arm64SecondaryEntry, id);
         if (status != 0) {
             // Do not wait or retry after a rejected request, including statuses
             // such as already-on. Report the firmware value for diagnosis.
@@ -287,8 +321,10 @@ __ReleaseSecondary(
  * @brief Starts a registered secondary CPU and waits for kernel startup.
  *
  * For initial boot only. Prepares the descriptor and waits at most one second
- * for CpuStateRunning. Failures are logged. A timeout does not cancel startup,
- * so the descriptor and stack stay allocated for a CPU that arrives late.
+ * for CpuStateRunning. Failures are logged. On a timeout, the CPU is marked so
+ * that it turns itself off if it arrives later, and the descriptor and stack
+ * stay allocated for that late arrival. A CPU that joined in time but has not
+ * finished startup is left to finish on its own.
  *
  * @param core Validated secondary CPU. Shared memory/GIC setup and a nonzero
  *             counter frequency must be ready.
@@ -299,23 +335,40 @@ StartApplicationCore(
 {
     unsigned int            id = CpuCoreId(core);
     PlatformCpuCoreBlock_t* block = CpuCorePlatformBlock(core);
+    struct Arm64CpuLocal*   local = &g_arm64CpuLocals[id];
     uint64_t                deadline;
     int                     released;
+    enum Arm64CpuStartup    startup;
 
+    // Mark the CPU as waiting before it can run. From here it counts in the
+    // user feature check, and it may join until this CPU gives up on it.
+    atomic_store_explicit(&local->Startup, Arm64CpuStartupWaiting, memory_order_release);
+    
     // Finish writing the descriptor and tables out of the cache before starting
     // the target, as it reads them with caches disabled.
     __PrepareSecondaryState(id, block);
     released = __ReleaseSecondary(id, block);
     // A rejected or unsupported release cannot be made successful by waiting.
-    // The release helper already logs its reason. Leave the prepared storage intact.
+    // The release helper already logs its reason. Leave the prepared storage
+    // intact, and drop the CPU from the user feature check.
     if (!released) {
+        atomic_store_explicit(&local->Startup, Arm64CpuStartupFailed, memory_order_release);
         return;
     }
     
     // The frequency is ticks per second, so adding it gives a one-second
     // deadline without depending on scheduler ticks or enabled local timer IRQs.
+    // Stop early if the CPU reports that its own setup failed.
     deadline = __ReadCounter() + GetMachine()->Processor.PlatformData.CounterFrequency;
-    while (!(CpuCoreState(core) & CpuStateRunning) && __ReadCounter() < deadline) {
+    while (__ReadCounter() < deadline) {
+        if (CpuCoreState(core) & CpuStateRunning) {
+            return;
+        }
+        if (atomic_load_explicit(&local->Startup, memory_order_acquire) == Arm64CpuStartupFailed) {
+            ERROR("Core %u failed its own setup and is turning itself off", id);
+            return;
+        }
+        
         // YIELD is a processor hint for this polling loop, not a call into the
         // scheduler and not a sleep that needs an interrupt to make progress.
         __asm__ volatile("yield" ::: "memory");
@@ -323,10 +376,28 @@ StartApplicationCore(
     
     // Ready in the descriptor only means assembly may read it. Running is set
     // later by shared CPU startup after its scheduler has been initialized.
-    // Keep the stack/state allocated on timeout because a late CPU may use them.
-    if (!(CpuCoreState(core) & CpuStateRunning)) {
-        ERROR("Core %u did not complete startup", id);
+    if (CpuCoreState(core) & CpuStateRunning) {
+        return;
     }
+    
+    // The CPU may join at the same moment this CPU gives up. Compare-and-swap
+    // lets only one of them decide. If the CPU has not joined yet, it never
+    // will: it turns itself off when it arrives. Keep the stack and state
+    // allocated, because it may still use them to get that far.
+    startup = Arm64CpuStartupWaiting;
+    if (atomic_compare_exchange_strong_explicit(&local->Startup, &startup,
+            Arm64CpuStartupTimedOut, memory_order_acq_rel, memory_order_acquire)) {
+        ERROR("Core %u did not enter the kernel in time and will not be used", id);
+        return;
+    }
+    
+    if (startup == Arm64CpuStartupFailed) {
+        ERROR("Core %u failed its own setup and is turning itself off", id);
+        return;
+    }
+    
+    // The CPU joined in time, so it may still come online after this.
+    ERROR("Core %u entered the kernel but did not complete startup in time", id);
 }
 
 /**
@@ -336,6 +407,8 @@ StartApplicationCore(
  * FP/SIMD access with interrupts masked. This establishes kernel-local storage,
  * interrupt reception, and the timer before shared CPU startup creates the
  * scheduler, marks the CPU running, and enables IRQs. Never returns to firmware.
+ * If the boot CPU has stopped waiting, or the GIC interface cannot be set up,
+ * the CPU turns itself off instead of joining.
  *
  * @param id Registered kernel CPU ID taken from the affinity-matched descriptor.
  */
@@ -343,6 +416,8 @@ _Noreturn void
 Arm64SecondaryStart(
     _In_ unsigned int id)
 {
+    enum Arm64CpuStartup startup;
+
     // Install TPIDR_EL1 and the interrupt dispatch stack before any per-CPU
     // helper needs them. Publish this CPU's usable instruction features too.
     Arm64InitializeLocal(id);
@@ -351,13 +426,26 @@ Arm64SecondaryStart(
     // Install the registered core pointer before GIC and shared startup use it.
     g_arm64CpuLocals[id].Reserved[0] = (uintptr_t)GetProcessorCore(id);
 
+    // Join only while the boot CPU is still waiting for us. If it already gave
+    // up, it has dropped this CPU from the user feature check, so running here
+    // could execute instructions user programs were told are missing.
+    startup = Arm64CpuStartupWaiting;
+    if (!atomic_compare_exchange_strong_explicit(&g_arm64CpuLocals[id].Startup, &startup,
+            Arm64CpuStartupJoined, memory_order_acq_rel, memory_order_acquire)) {
+        ERROR("Core %u arrived after startup stopped waiting (state %u), turning off",
+            id, (unsigned int)startup);
+        __TurnOffSecondary(id);
+    }
+
     // GIC private registers and the physical timer are local to this CPU.
     // The boot CPU cannot set them up for us. Keep IRQs masked until shared
-    // startup has created the scheduler that handles them.
+    // startup has created the scheduler that handles them. On failure, report
+    // it so the boot CPU stops waiting and the user feature check skips us.
     if (Arm64GicInitializeCore() != OS_EOK) {
-        ERROR("Core %u could not initialize its GIC interface", id);
-        ArchProcessorHalt();
-        __builtin_unreachable();
+        ERROR("Core %u could not initialize its GIC interface, turning off", id);
+        atomic_store_explicit(&g_arm64CpuLocals[id].Startup, Arm64CpuStartupFailed,
+            memory_order_release);
+        __TurnOffSecondary(id);
     }
     Arm64TimerInitializeCore();
 

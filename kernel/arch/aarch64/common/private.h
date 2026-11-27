@@ -279,6 +279,10 @@
 // PSCI CPU_ON's 64-bit function ID starts a core at a physical entry address.
 #define ARM64_PSCI_CPU_ON           0xc4000003ULL
 
+// PSCI CPU_OFF's 32-bit function ID powers down the calling core. It takes no
+// arguments and only returns when firmware refuses the request.
+#define ARM64_PSCI_CPU_OFF          0x84000002ULL
+
 // Preserve the 20 ms scheduler fallback and the matching initial 50 Hz timer.
 #define ARM64_TIMER_DEFAULT_NS       20000000
 #define ARM64_TIMER_INITIAL_HZ       50U
@@ -290,13 +294,33 @@
 // The first 16 privileged TLS slots are reserved by the kernel's TLS ABI.
 #define ARM64_TLS_RESERVED_SLOTS    16U
 
+// How far a CPU has come in joining the kernel. The boot CPU and the starting
+// CPU both change it, so a change away from Arm64CpuStartupWaiting must use
+// compare-and-swap. Only one of the two CPUs can then decide the outcome.
+// A CPU in NotStarted, TimedOut or Failed never runs kernel or user code.
+enum Arm64CpuStartup {
+    // Never released. Zero, so every unused slot starts in this state.
+    Arm64CpuStartupNotStarted = 0,
+    // Released by the boot CPU, which is still waiting for it to join.
+    Arm64CpuStartupWaiting,
+    // Entered the kernel in time and published its user CPU features.
+    Arm64CpuStartupJoined,
+    // The boot CPU stopped waiting. If the CPU arrives later, it turns
+    // itself off instead of joining.
+    Arm64CpuStartupTimedOut,
+    // Firmware refused to start the CPU, or the CPU failed its own setup
+    // and turned itself off.
+    Arm64CpuStartupFailed
+};
+
 struct Arm64CpuLocal {
-    uintptr_t             Reserved[ARM64_TLS_RESERVED_SLOTS];
-    uuid_t                Id;
-    uint64_t              LastTimerTick;
-    uint32_t              InterruptToken;
-    _Atomic(unsigned int) UserCpuFeatures;
-    uintptr_t             InterruptStackTop;
+    uintptr_t                     Reserved[ARM64_TLS_RESERVED_SLOTS];
+    uuid_t                        Id;
+    uint64_t                      LastTimerTick;
+    uint32_t                      InterruptToken;
+    _Atomic(unsigned int)         UserCpuFeatures;
+    uintptr_t                     InterruptStackTop;
+    _Atomic(enum Arm64CpuStartup) Startup;
 };
 
 // Physical address range for one GIC hardware block, such as a redistributor.
