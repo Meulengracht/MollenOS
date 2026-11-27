@@ -64,6 +64,7 @@ __MapPort(
     status = DeviceSetStage(port->DeviceId, DevicePrepare);
     if (status != OS_EOK) {
         ERROR("PL011 %u: preparing the device failed: %u", port->DeviceId, status);
+        port->State = PL011_PORT_PREPARE_FAILED;
         return status;
     }
     port->State = PL011_PORT_PREPARED;
@@ -155,6 +156,18 @@ __DestroyPort(
     oserr_t status;
 
     if (port->State == PL011_PORT_NEW) {
+        port->State = PL011_PORT_DESTROYED;
+        return OS_EOK;
+    }
+
+    // deviced keeps the registers it saved when its undo of a failed prepare
+    // fails too, and only a DeviceStop from this process retries that undo.
+    // The driver itself holds nothing, so a failed stop is only logged.
+    if (port->State == PL011_PORT_PREPARE_FAILED) {
+        status = DeviceSetStage(port->DeviceId, DeviceStop);
+        if (status != OS_EOK) {
+            WARNING("PL011 %u: stopping the device after its failed prepare failed: %u", port->DeviceId, status);
+        }
         port->State = PL011_PORT_DESTROYED;
         return OS_EOK;
     }
@@ -254,17 +267,22 @@ Pl011PortRegister(
         usched_mtx_unlock(&g_lock);
         return;
     }
-    
+
     ELEMENT_INIT(&port->Header, (void*)(uintptr_t)deviceId, port);
     port->DeviceId = deviceId;
     list_append(&g_ports, &port->Header);
 
     status = __MapPort(port);
-    if (status == OS_EOK) {
-        status = __StartPort(port);
-    }
     if (status != OS_EOK) {
-        ERROR("PL011 %u: setup failed: %u", deviceId, status);
+        ERROR("PL011 %u: mapping failed: %u", deviceId, status);
+        (void)__ReleasePort(port);
+        usched_mtx_unlock(&g_lock);
+        return;
+    }
+
+    status = __StartPort(port);
+    if (status != OS_EOK) {
+        ERROR("PL011 %u: start failed: %u", deviceId, status);
         (void)__ReleasePort(port);
         usched_mtx_unlock(&g_lock);
         return;

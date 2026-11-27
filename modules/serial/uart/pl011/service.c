@@ -162,11 +162,41 @@ Pl011ServiceNotify(
         i++;
     }
 
+    // A notice counts as sent only when a subscriber is left that got it.
+    // If every send failed, it stays due for the next client.
+    if (port->SubscriberCount == 0) {
+        return;
+    }
     if (receiveDue) {
         port->ReceiveNotice = PL011_RECEIVE_NOTICE_SENT;
     }
     if (transmitDue) {
         port->TransmitNotice = PL011_TRANSMIT_NOTICE_NONE;
+    }
+}
+
+// Tells a client that just subscribed about bytes that earlier subscribers
+// were already told about. Without this it would wait for the next arrival
+// after an emptying read, which may never come. A client that cannot be
+// reached is removed again.
+static void
+__NotifyNewSubscriber(
+    _InOut_ Pl011Port_t* port)
+{
+    uint32_t      index = port->SubscriberCount - 1U;
+    gracht_conn_t client = port->Subscribers[index];
+    uint32_t      available = Pl011BufferCount(&port->Receive);
+    int           result;
+
+    if (available == 0 || port->ReceiveNotice != PL011_RECEIVE_NOTICE_SENT) {
+        return;
+    }
+
+    result = ctt_serial_event_data_received_single(__crt_get_module_server(), client, port->DeviceId, available);
+    if (result != 0) {
+        WARNING("PL011 %u: sending an event to client %i failed (%i), removing the subscriber",
+            port->DeviceId, (int)client, result);
+        __RemoveSubscriber(port, index);
     }
 }
 
@@ -317,7 +347,7 @@ ctt_serial_get_counters_invocation(
 }
 
 void
-ctt_serial_subscribe_invocation(
+ctt_serial_subscribe_port_invocation(
     _In_ struct gracht_message* message,
     _In_ const uuid_t           deviceId)
 {
@@ -342,18 +372,21 @@ ctt_serial_subscribe_invocation(
         if (oserr == OS_EOK) {
             port->Subscribers[port->SubscriberCount++] = message->client;
 
-            // Bytes that arrived before anyone listened are announced now.
+            // Bytes that are already waiting are announced now: to this
+            // client alone when others were told before, or to everyone
+            // when nobody has been told yet.
+            __NotifyNewSubscriber(port);
             Pl011ServiceNotify(port);
         }
     }
     Pl011PortUnlock();
 
-    result = ctt_serial_subscribe_response(message, oserr);
-    __LogUnsentAnswer(deviceId, "subscribe", result);
+    result = ctt_serial_subscribe_port_response(message, oserr);
+    __LogUnsentAnswer(deviceId, "subscribe_port", result);
 }
 
 void
-ctt_serial_unsubscribe_invocation(
+ctt_serial_unsubscribe_port_invocation(
     _In_ struct gracht_message* message,
     _In_ const uuid_t           deviceId)
 {
@@ -373,6 +406,6 @@ ctt_serial_unsubscribe_invocation(
     }
     Pl011PortUnlock();
 
-    result = ctt_serial_unsubscribe_response(message, oserr);
-    __LogUnsentAnswer(deviceId, "unsubscribe", result);
+    result = ctt_serial_unsubscribe_port_response(message, oserr);
+    __LogUnsentAnswer(deviceId, "unsubscribe_port", result);
 }

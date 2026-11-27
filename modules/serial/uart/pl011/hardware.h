@@ -155,9 +155,12 @@ Pl011HardwareStart(
  * @param hardware Running port.
  * @param line New settings. Checked before any register is written.
  * @param receive Queue that takes the bytes left in the receive FIFO.
+ * Received bytes are taken while the transmit FIFO empties. The module lock
+ * is held for that wait, which is about 66 byte times plus 1 ms at most.
  * @return OS_EOK, a settings error, OS_ETIMEOUT when the transmit FIFO did
  *         not empty in time, or a register write error. The old settings
- *         stay in use for a settings error or OS_ETIMEOUT.
+ *         stay in use on failure. After a failed write with the port off,
+ *         they are written back and the port is turned on again.
  */
 __EXTERN oserr_t
 Pl011HardwareSetLine(

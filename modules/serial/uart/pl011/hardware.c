@@ -257,10 +257,13 @@ Pl011HardwareStart(
 
 // Waits until the transmit FIFO is empty and the shift register has sent its
 // last bit. The time allowed is twice what the most bytes in flight take at
-// the current baud rate, plus a margin.
+// the current baud rate, plus a margin. The fast handler has nothing unmasked
+// to wake the module while this runs, so received bytes are taken here on
+// every look, or the receive FIFO could fill up and lose bytes.
 static oserr_t
 __WaitTransmitDone(
-    _In_ Pl011Hardware_t* hardware)
+    _In_    Pl011Hardware_t* hardware,
+    _InOut_ Pl011Buffer_t*   receive)
 {
     uint64_t timeUs;
     uint64_t polls;
@@ -272,6 +275,7 @@ __WaitTransmitDone(
     polls = timeUs / __DRAIN_POLL_US + 1U;
 
     for (uint64_t i = 0; i < polls; i++) {
+        (void)Pl011HardwareReceive(hardware, receive);
         flags = __Read(hardware, PL011_FR);
         if ((flags & PL011_FR_TXFE) && !(flags & PL011_FR_BUSY)) {
             return OS_EOK;
@@ -287,6 +291,34 @@ __WaitTransmitDone(
     WARNING("PL011: the transmit FIFO did not empty within %llu us (FR 0x%x)",
         (unsigned long long)timeUs, __Read(hardware, PL011_FR));
     return OS_ETIMEOUT;
+}
+
+// Puts the old settings back and turns the port on again, after a line change
+// failed with the port already off. The old settings were in use, so they
+// pass the checks. A failure here is logged, and the port then stays off.
+static void
+__RestoreLine(
+    _In_ Pl011Hardware_t* hardware)
+{
+    uint32_t integer;
+    uint32_t fraction;
+    uint32_t control;
+    oserr_t  status;
+
+    status = __CheckLine(hardware, &hardware->Line, &integer, &fraction, &control);
+    if (status != OS_EOK) {
+        ERROR("PL011: putting the old line settings back failed, the port stays off: %u", status);
+    }
+
+    status = __ProgramLine(hardware, integer, fraction, control);
+    if (status != OS_EOK) {
+        ERROR("PL011: putting the old line settings back failed, the port stays off: %u", status);
+    }
+
+    status = __Enable(hardware);
+    if (status != OS_EOK) {
+        ERROR("PL011: putting the old line settings back failed, the port stays off: %u", status);
+    }
 }
 
 oserr_t
@@ -305,13 +337,12 @@ Pl011HardwareSetLine(
         return status;
     }
 
-    status = __WaitTransmitDone(hardware);
+    // Clearing FEN below empties the receive FIFO. The wait takes its bytes
+    // on every look, the last one just before it returns.
+    status = __WaitTransmitDone(hardware, receive);
     if (status != OS_EOK) {
         return status;
     }
-
-    // Clearing FEN below empties the receive FIFO, so take its bytes first.
-    (void)Pl011HardwareReceive(hardware, receive);
 
     status = __Write(hardware, PL011_CR, 0);
     if (status != OS_EOK) {
@@ -320,13 +351,16 @@ Pl011HardwareSetLine(
 
     status = __ProgramLine(hardware, integer, fraction, control);
     if (status != OS_EOK) {
+        __RestoreLine(hardware);
         return status;
     }
-
+    
     status = __Enable(hardware);
     if (status != OS_EOK) {
+        __RestoreLine(hardware);
         return status;
     }
+    
     hardware->Line = *line;
     return OS_EOK;
 }

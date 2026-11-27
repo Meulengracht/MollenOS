@@ -45,6 +45,9 @@
 enum Pl011PortState {
     // Allocated. Nothing has been asked of deviced yet.
     PL011_PORT_NEW,
+    // DevicePrepare failed. deviced may have kept part of its setup to undo
+    // later, so teardown sends one DeviceStop to let it finish.
+    PL011_PORT_PREPARE_FAILED,
     // DevicePrepare succeeded: clock and pins are set up.
     PL011_PORT_PREPARED,
     // The register window is mapped. The interrupt may be partly set up.

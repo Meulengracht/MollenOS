@@ -54,8 +54,8 @@ OnLoad(void)
 void
 OnUnload(void)
 {
-    // A port whose teardown fails keeps its interrupt and shared memory, so
-    // the kernel never calls a handler whose memory is gone. It is logged.
+    // Each port gets one teardown attempt. A port whose teardown fails is
+    // logged with what it still holds.
     Pl011PortsReleaseAll();
 }
 
