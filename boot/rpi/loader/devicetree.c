@@ -479,8 +479,14 @@ __CollectDynamicReservation(
         return status;
     }
 
-    // Page rounding must neither produce an empty request nor overflow.
-    if (!length || length > UINT64_MAX - RPI_PAGE_MASK) {
+    // A request for zero bytes reserves nothing, so the node is skipped and no
+    // reg is written for it. Linux does not stop the boot for such a node.
+    if (!length) {
+        return OS_EOK;
+    }
+
+    // Page rounding must not overflow.
+    if (length > UINT64_MAX - RPI_PAGE_MASK) {
         return OS_EINVALPARAMS;
     }
 
@@ -577,8 +583,20 @@ __EmitMemoryNode(
         }
         
         if (!frame->Reg.Present) {
+            // A node with neither reg nor size describes no memory. Linux skips
+            // such a node instead of rejecting the tree. The loader does the same.
+            if (!frame->Size.Present) {
+                return OS_EOK;
+            }
             // Static reg wins when both reg and size are present.
             return __CollectDynamicReservation(context, frame, parent);
+        }
+
+        // An empty reg (reg = <>) lists no ranges, so the node reserves nothing.
+        // The reg still wins over any size property, so no dynamic request is
+        // made either.
+        if (!frame->Reg.Length) {
+            return OS_EOK;
         }
         // Reusable ranges remain reserved until an explicit reclamation path
         // exists. Their presence never authorizes immediate general allocation.
@@ -610,13 +628,24 @@ __EmitMemoryNode(
         return OS_EINVALPARAMS;
     }
 
-    // Validate every tuple before emitting any of this node's entries. Empty
-    // ranges carry no ownership; reject them rather than generating zero-sized
-    // map entries. Reject exclusive ends that overflow the map's address type.
+    // Validate every tuple before emitting any of this node's entries. Reject
+    // exclusive ends that overflow the map's address type. A zero-length
+    // tuple describes no memory:
+    //  - In a reservation it is skipped, as Linux does. The firmware can enable
+    //    a placeholder node, such as nvram@0 with reg = <0 0 0 0>, without
+    //    filling in its range.
+    //  - In a memory node it is rejected. An empty RAM bank means the firmware
+    //    did not fill it in, so the tree does not describe the board's RAM.
     for (uint32_t offset = 0; offset < frame->Reg.Length; offset += stride) {
         uint64_t base = __ReadMemoryCells(bytes + offset, parent->AddressCells);
         uint64_t length = __ReadMemoryCells(bytes + offset + parent->AddressCells * 4, parent->SizeCells);
-        if (!length || length > UINT64_MAX - base) {
+        if (!length) {
+            if (reserved) {
+                continue;
+            }
+            return OS_EINVALPARAMS;
+        }
+        if (length > UINT64_MAX - base) {
             return OS_EINVALPARAMS;
         }
     }
@@ -624,6 +653,11 @@ __EmitMemoryNode(
     for (uint32_t offset = 0; offset < frame->Reg.Length; offset += stride) {
         uint64_t base = __ReadMemoryCells(bytes + offset, parent->AddressCells);
         uint64_t length = __ReadMemoryCells(bytes + offset + parent->AddressCells * 4, parent->SizeCells);
+        // A zero-length tuple here belongs to a reservation, as the loop above
+        // rejects it in a memory node. It adds nothing to the map.
+        if (!length) {
+            continue;
+        }
         // Exclude complete pages from speculative access. The kernel must never
         // identity-map the page containing even a sub-page no-map reservation.
         if (frame->NoMap) {
