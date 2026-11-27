@@ -27,11 +27,16 @@
 #define __BCM2712_SOC_CPU_BASE   0x1000000000ULL
 #define __BCM2712_SOC_CPU_LENGTH 0x80000000ULL
 
-// Highest bus address (inclusive) that devices on the peripheral bus can use,
-// the first 1 GiB of RAM. The VideoCore takes 30-bit addresses: bits 31:30 of
-// an address select one of its cache aliases (0x40000000, 0x80000000,
-// 0xc0000000), so a buffer at or above 1 GiB lands somewhere else in RAM.
-#define __BCM2712_SOC_DMA_LIMIT  0x3FFFFFFFULL
+// Highest bus address (inclusive) that devices on the peripheral bus can use:
+// 32-bit masters, as Linux gives them a 32-bit DMA mask.
+#define __BCM2712_SOC_DMA_LIMIT        0xFFFFFFFFULL
+
+// Highest bus address (inclusive) that the VideoCore mailbox can hand to the
+// firmware, the first 1 GiB of RAM. The VideoCore takes 30-bit addresses:
+// bits 31:30 of an address select one of its cache aliases (0x40000000,
+// 0x80000000, 0xc0000000), so a buffer at or above 1 GiB lands somewhere else
+// in RAM.
+#define __BCM2712_VIDEOCORE_DMA_LIMIT  0x3FFFFFFFULL
 
 oserr_t
 FdtDmaBcm2712Soc(
@@ -39,6 +44,7 @@ FdtDmaBcm2712Soc(
     _Out_ FdtDmaBusWindows_t*      windows)
 {
     uint64_t offset;
+    uint64_t limit;
 
     if (path == NULL || windows == NULL) {
         return OS_EINVALPARAMS;
@@ -71,11 +77,18 @@ FdtDmaBcm2712Soc(
     }
 
     // Devices on this bus put CPU physical addresses on the bus unchanged
-    // (no 0xc0000000 alias as on BCM2711), and reach only the first 1 GiB of
-    // RAM. That gives a pass-through window capped at 1 GiB.
+    // (no 0xc0000000 alias as on BCM2711) and reach RAM below 4 GiB. The
+    // VideoCore mailbox is the exception: the firmware behind it only reaches
+    // the first 1 GiB. That limit belongs to the VideoCore, so other devices
+    // such as SDIO1 keep the 4 GiB route and need no bounce buffers.
+    limit = __BCM2712_SOC_DMA_LIMIT;
+    if (FdtStringListContains(path->DeviceCompatible, path->DeviceCompatibleLength, "brcm,bcm2835-mbox")) {
+        limit = __BCM2712_VIDEOCORE_DMA_LIMIT;
+    }
+
     *windows = (FdtDmaBusWindows_t) {
         .State = FdtDmaPropertyIdentity,
-        .ChildLimit = __BCM2712_SOC_DMA_LIMIT
+        .ChildLimit = limit
     };
     return OS_EOK;
 }

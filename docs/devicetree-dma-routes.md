@@ -100,14 +100,18 @@ The rule matches when:
 - the device's first register block, as a CPU address, lies fully inside the
   bus window `0x10_0000_0000-0x10_7fff_ffff`.
 
-The device's own compatible is not checked. The route belongs to the bus.
+On a match the bus passes CPU physical addresses through unchanged. Most
+devices get RAM below 4 GiB. The VideoCore mailbox (`brcm,bcm2835-mbox`) gets
+only the first 1 GiB, up to `0x3fffffff`. The device compatible only selects
+that limit. `FdtPlatformDma` then cuts the route down to the RAM that exists.
+The kernel pool scan does the same, and the device pool has to suit every
+route, so on BCM2712 boards it lands below 1 GiB. SDIO1 can still use
+buffers anywhere below 4 GiB without bouncing them.
 
-On a match the bus passes CPU physical addresses through unchanged, up to
-`0x3fffffff`, the first 1 GiB of RAM. `FdtPlatformDma` then cuts that down to
-the RAM that exists. The kernel pool scan does the same, so on BCM2712 boards
-the device pool lands below 1 GiB.
+The basis for 4 GiB on the bus: Linux gives every device on it a 32-bit DMA
+mask and no DMA map, as described above, and its SDIO1 driver works on that.
 
-The basis for 1:1 addresses below 1 GiB:
+The basis for 1:1 addresses below 1 GiB for the mailbox:
 
 - `rpi_firmware_property_list` in `drivers/firmware/raspberrypi.c` allocates
   the message buffer with `dma_alloc_coherent` on the mailbox device and passes
@@ -126,11 +130,13 @@ The basis for 1:1 addresses below 1 GiB:
   30 bits as the address.
 - The bundled CM5 tree leaves `0x3fc00000-0x3fffffff` out of its RAM. That is
   where a buffer at, for example, `0xffc00000` ends up once bits 31:30 are
-  read as an alias. A CM5 run with the earlier 4 GiB route put the message
-  page high: the mailbox answered, but the reply never reached the page.
+  read as an alias. A CM5 run that gave the mailbox a 4 GiB route put the
+  message page high: the mailbox answered, but the reply never reached the
+  page.
 
-The 1 GiB cap covers what Linux feeds this bus. Some controllers on it can
-drive wider addresses, which Vali does not use yet.
+A first version of the rule gave the whole bus 1 GiB. That worked for the
+mailbox, but SD buffers above 1 GiB then went through bounce buffers for no
+reason, so the cap now applies to the mailbox alone.
 
 The `rpi-firmware` module opens its DMA context with a limit of `0xFFFFFFFF`
 and hands the device address of its message page to the mailbox. With this rule
@@ -142,6 +148,13 @@ uncached RAM. The mailbox code only needs a store barrier before it writes
 the mailbox register and a load barrier after the answer word. deviced logs
 the ranges when the driver opens DMA, in lines like
 `Platform: device N (node M) DMA range 1 of 1: device 0x...-0x... is CPU 0x...`.
+
+Once the message page is reachable, BCM2712 firmware still refuses some
+tags. It no longer has get board model or get board revision, and answers
+them with buffer code 0x80000001 ("could not parse the request"). Raspberry
+Pi points to the device tree for that information. The module only needs
+the firmware revision to know the transport works, so it skips refused board
+tags (see its README).
 
 ## Tests
 

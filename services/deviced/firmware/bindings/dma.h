@@ -98,7 +98,7 @@ FdtPciDmaMap(
  * Device Tree specification says for "ranges". Board rules in libfdt
  * (FdtDmaBoardRoute) are the only exception. Today one exists: the BCM2712
  * peripheral bus (/soc@107c000000) omits dma-ranges and its devices get a
- * pass-through route to the first 1 GiB of RAM. Other missing routes, PCI buses, and
+ * pass-through route below 4 GiB (below 1 GiB for the VideoCore mailbox). Other missing routes, PCI buses, and
  * IOMMU-translated devices are unsupported.
  *
  * Returns address intervals only. Buffer allocation, enabling device DMA,
