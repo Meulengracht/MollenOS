@@ -50,6 +50,12 @@
 #define RPI_FEATURE_FIELD_WIDTH 4
 #define RPI_HCRX_MSCEN_MASK     0x800
 
+// PMU fields used to give EL1 every event counter through MDCR_EL2.HPMN.
+// PMUVer values below 1 (0 = no PMU, 0xf = non-standard PMU) skip PMCR_EL0.
+#define RPI_DFR0_PMUVER_SHIFT 8
+#define RPI_PMCR_N_SHIFT      11
+#define RPI_PMCR_N_WIDTH      5
+
 // Non-VHE A72/A76 CPTR baseline RES1 fields; FP/trace/access traps remain clear.
 #define RPI_CPTR_EL2_RES1 0x33ff
 

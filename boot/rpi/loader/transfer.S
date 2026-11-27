@@ -10,7 +10,8 @@
 // Flow:
 //   1. Check the current regime before changing it; keep stop vectors installed.
 //   2. Complete loader writes and remove the current regime's I-cache contents.
-//   3. At EL2, establish a non-virtualized AArch64 EL1 environment.
+//   3. At EL2, establish a non-virtualized AArch64 EL1 environment with the
+//      real CPU IDs and all PMU counters available to EL1.
 //   4. Initialize common EL1 state and use ERET to enter a local EL1h landing.
 //   5. Invalidate EL1 instructions, reset SP, and branch with x0 = VBoot.
 //
@@ -130,9 +131,32 @@ __JumpToKernel:
     mov x10, #RPI_CPTR_EL2_RES1
     msr CPTR_EL2, x10
 
-    // MDCR_EL2=0 clears EL2 debug/PMU access traps and debug exception routing.
-    // HPMN[4:0]=0 does not configure a usable EL1 PMU; PMU setup is kernel work.
-    msr MDCR_EL2, xzr
+    // VPIDR_EL2 and VMPIDR_EL2 hold the values EL1 sees when it reads MIDR_EL1
+    // and MPIDR_EL1. Reset or firmware may leave anything there, so copy the
+    // real IDs. At EL2, MIDR_EL1 and MPIDR_EL1 read the hardware values.
+    mrs x10, MIDR_EL1
+    msr VPIDR_EL2, x10
+    mrs x10, MPIDR_EL1
+    msr VMPIDR_EL2, x10
+
+    // MDCR_EL2.HPMN[4:0] is the number of PMU event counters EL1 may use.
+    // HPMN=0 is only defined with FEAT_HPMN0, which A72/A76 lack, so give EL1
+    // all PMCR_EL0.N[15:11] counters. Every other field stays zero: no EL2 trap
+    // for debug or PMU access and no debug exception routing to EL2. PMU setup
+    // itself is kernel work.
+    // ID_AA64DFR0_EL1.PMUVer[11:8] is 0 without a PMU and 0xf for a non-standard
+    // one; PMCR_EL0 is not usable in either case and HPMN stays zero. SBFX turns
+    // 0xf into -1, so one signed compare rejects both. x11 is scratch here.
+    mov x11, xzr
+    mrs x10, ID_AA64DFR0_EL1
+    sbfx x10, x10, #RPI_DFR0_PMUVER_SHIFT, #RPI_FEATURE_FIELD_WIDTH
+    cmp x10, #1
+    b.lt .Lmdcr_el2_ready
+    mrs x10, PMCR_EL0
+    ubfx x11, x10, #RPI_PMCR_N_SHIFT, #RPI_PMCR_N_WIDTH
+
+.Lmdcr_el2_ready:
+    msr MDCR_EL2, x11
 
     // With E2H=0, CNTHCTL_EL2.EL1PCTEN[0] and EL1PCEN[1] allow the physical
     // counter and timer at EL1. CNTVOFF_EL2=0 makes virtual time share the same
