@@ -22,6 +22,7 @@
 
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "firmware.h"
@@ -130,14 +131,40 @@ __AllocateMessagePage(
     return OS_EOK;
 }
 
-// Runs one information request. CallLock must be held.
+// Whether an information request is needed for setup to go on.
+enum __QueryNeed {
+    // The request proves that the transport works. Any failure stops setup.
+    __QueryRequired,
+    // The value is only logged. When the firmware answers but refuses the
+    // tag, setup goes on without it.
+    __QueryOptional
+};
+
+// Tells whether the firmware read the message and answered it, but did not
+// answer this tag. Firmware for BCM2712 (Raspberry Pi 5, Compute Module 5)
+// has dropped several tags, such as get board model and get board revision,
+// and answers them with buffer code 0x80000001 ("could not parse the
+// request"). Older firmware leaves an unknown tag without bit 31 in its tag
+// code. Transport failures (deadlines, a wrong answer word, no free slot)
+// are not refusals.
+static bool
+__FirmwareRefusedTag(
+    _In_ const RpiFailure_t* failure)
+{
+    return failure->Reason == RpiFailureParseError || failure->Reason == RpiFailureNotAnswered;
+}
+
+// Runs one information request. CallLock must be held. Returns OS_ENOENT,
+// after one NOTICE line, when an optional request was refused by the
+// firmware. Every other failure is logged as an error and returned.
 static oserr_t
 __QueryWords(
-    _In_  RpiFirmware_t* firmware,
-    _In_  uint32_t       tag,
-    _In_  uint32_t       words,
-    _In_  const char*    action,
-    _Out_ uint32_t*      valuesOut)
+    _In_  RpiFirmware_t*   firmware,
+    _In_  uint32_t         tag,
+    _In_  uint32_t         words,
+    _In_  enum __QueryNeed need,
+    _In_  const char*      action,
+    _Out_ uint32_t*        valuesOut)
 {
     RpiPropertyRequest_t request = { 0 };
     RpiFailure_t         failure = { RpiFailureNone, 0 };
@@ -149,6 +176,11 @@ __QueryWords(
     
     oserr = RpiPropertyCall(&firmware->Mailbox, &firmware->Notes, &request, &failure);
     if (oserr != OS_EOK) {
+        if (need == __QueryOptional && __FirmwareRefusedTag(&failure)) {
+            NOTICE("RPI-FW %u: the firmware does not answer %s (tag 0x%08x, %s 0x%x), going on without it",
+                firmware->DeviceId, action, tag, RpiFailureText(failure.Reason), failure.Detail);
+            return OS_ENOENT;
+        }
         RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, tag, action, 0, oserr, &failure);
         return oserr;
     }
@@ -159,47 +191,82 @@ __QueryWords(
     return OS_EOK;
 }
 
+// Formats one optional value for the board line, or "not given" when the
+// firmware refused its tag.
+static void
+__FormatValue(
+    _Out_ char*    text,
+    _In_  size_t   size,
+    _In_  oserr_t  status,
+    _In_  uint32_t value)
+{
+    if (status == OS_EOK) {
+        snprintf(text, size, "0x%08x", value);
+    } else {
+        snprintf(text, size, "not given");
+    }
+}
+
 static oserr_t
 __LogBoard(
     _In_ RpiFirmware_t* firmware)
 {
     uint32_t revision;
-    uint32_t model;
-    uint32_t boardRevision;
-    uint32_t memory[2];
+    uint32_t model = 0;
+    uint32_t boardRevision = 0;
+    uint32_t memory[2] = { 0, 0 };
     oserr_t  oserr;
+    oserr_t  modelStatus;
+    oserr_t  boardRevisionStatus;
+    oserr_t  memoryStatus;
+    char     modelText[16];
+    char     boardRevisionText[16];
 
-    // These are the first calls, so they also prove that the transport
-    // works. A firmware that cannot answer them cannot serve GPIO or clock
-    // requests either, so any failure stops setup.
-    oserr = __QueryWords(firmware, RPI_TAG_GET_FIRMWARE_REVISION, 1, "reading the firmware revision", &revision);
+    // The firmware revision is the first call, so it also proves that the
+    // transport works. A firmware that cannot answer it cannot serve GPIO or
+    // clock requests either, so any failure stops setup.
+    oserr = __QueryWords(firmware, RPI_TAG_GET_FIRMWARE_REVISION, 1, __QueryRequired,
+        "reading the firmware revision", &revision);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
-    oserr = __QueryWords(firmware, RPI_TAG_GET_BOARD_MODEL, 1, "reading the board model", &model);
-    if (oserr != OS_EOK) {
-        return oserr;
+    // The rest is only for the log, and BCM2712 firmware refuses the board
+    // tags (Raspberry Pi moved that information to the device tree). A
+    // refused tag is skipped. A transport failure still stops setup.
+    modelStatus = __QueryWords(firmware, RPI_TAG_GET_BOARD_MODEL, 1, __QueryOptional,
+        "reading the board model", &model);
+    if (modelStatus != OS_EOK && modelStatus != OS_ENOENT) {
+        return modelStatus;
     }
 
-    oserr = __QueryWords(firmware, RPI_TAG_GET_BOARD_REVISION, 1, "reading the board revision", &boardRevision);
-    if (oserr != OS_EOK) {
-        return oserr;
+    boardRevisionStatus = __QueryWords(firmware, RPI_TAG_GET_BOARD_REVISION, 1, __QueryOptional,
+        "reading the board revision", &boardRevision);
+    if (boardRevisionStatus != OS_EOK && boardRevisionStatus != OS_ENOENT) {
+        return boardRevisionStatus;
     }
-    
-    oserr = __QueryWords(firmware, RPI_TAG_GET_ARM_MEMORY, 2, "reading the ARM memory", memory);
-    if (oserr != OS_EOK) {
-        return oserr;
+
+    memoryStatus = __QueryWords(firmware, RPI_TAG_GET_ARM_MEMORY, 2, __QueryOptional,
+        "reading the ARM memory", memory);
+    if (memoryStatus != OS_EOK && memoryStatus != OS_ENOENT) {
+        return memoryStatus;
     }
 
     // The firmware revision is the build time in seconds since 1970. The
     // board revision tells which Pi 4 this is (for example 0xc03111 or
     // 0xd03114), which bring-up needs. The system log cuts lines at about
     // 128 characters, so this takes two lines.
-    NOTICE("RPI-FW %u: firmware revision 0x%08x (%u), board model 0x%08x, board revision 0x%08x",
-        firmware->DeviceId, revision, revision, model, boardRevision);
-    NOTICE("RPI-FW %u: ARM memory at 0x%08x, %u MiB, message page at device address 0x%08x",
-        firmware->DeviceId, memory[0], memory[1] / (1024U * 1024U), firmware->Mailbox.BufferAddress);
+    __FormatValue(modelText, sizeof(modelText), modelStatus, model);
+    __FormatValue(boardRevisionText, sizeof(boardRevisionText), boardRevisionStatus, boardRevision);
+    NOTICE("RPI-FW %u: firmware revision 0x%08x (%u), board model %s, board revision %s",
+        firmware->DeviceId, revision, revision, modelText, boardRevisionText);
+    if (memoryStatus == OS_EOK) {
+        NOTICE("RPI-FW %u: ARM memory at 0x%08x, %u MiB, message page at device address 0x%08x",
+            firmware->DeviceId, memory[0], memory[1] / (1024U * 1024U), firmware->Mailbox.BufferAddress);
+    } else {
+        NOTICE("RPI-FW %u: ARM memory not given, message page at device address 0x%08x",
+            firmware->DeviceId, firmware->Mailbox.BufferAddress);
+    }
     return OS_EOK;
 }
 

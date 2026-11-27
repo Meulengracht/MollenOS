@@ -59,8 +59,15 @@ Setup runs when deviced registers the device:
 6. The firmware revision, board model, board revision and ARM memory are read
    and logged in two NOTICE lines, for example
    `RPI-FW 12: firmware revision 0x... (...), board model 0x00000000, board revision 0x00c03111`.
-   These first calls also prove that the transport works. If any of them
-   fails, setup stops.
+   The firmware revision is the first call and proves that the transport
+   works. If it fails, setup stops. The other three are only for the log.
+   Firmware for BCM2712 (Raspberry Pi 5, Compute Module 5) no longer has the
+   board tags and answers them with buffer code 0x80000001. Raspberry Pi
+   moved that information to the device tree. When the firmware refuses one
+   of these tags (buffer code 0x80000001, or tag code bit 31 clear), the
+   driver writes one NOTICE line, prints the value as `not given` and goes
+   on. Any other failure, such as a deadline or a broken answer, still
+   stops setup.
 7. The gpio and clock protocols are registered with the module's IPC server.
 8. The device starts serving requests.
 9. `DeviceControllerEnable(GPIO | CLOCK)`. deviced may send a request before
@@ -274,9 +281,10 @@ their fields, the board's GPIO answer without bit 31 (with the `gpio` field
 cleared and left, for all four GPIO tags, and the note written once), clock
 and information tags that still need bit 31, the QEMU-style GPIO answer, the
 GPIO and clock services,
+board tags the firmware refuses (skipped, unless it is the firmware revision),
 the setup order and every setup failure, teardown retries, and two requests
 at once. Every call that reaches deviced asserts if it is made while a request
 is handled. The runner also checks that each header compiles alone, compiles
 every source for i386, AMD64 and AArch64 with `/usr/local/valicc/bin/clang`
-(`VALI_CLANG` overrides it), and checks that 27 source mutations each fail an
+(`VALI_CLANG` overrides it), and checks that 30 source mutations each fail an
 assertion.
