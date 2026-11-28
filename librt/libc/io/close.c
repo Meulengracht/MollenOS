@@ -40,10 +40,17 @@ close(
     // Shared descriptors use a registered handle across local aliases. A
     // failed final release keeps the descriptor available for a close retry;
     // in particular, a failed SHM unmap must not discard the attachment state.
+    // After the release, the close method frees what belongs to this
+    // descriptor copy only, such as the staging buffer of a file. It does not
+    // get STDIO_CLOSE_FULL, because other copies may still use the handle.
     if (handle->Shared) {
         status = OSHandleRelease(&handle->OSHandle);
         if (status != OS_EOK) {
             return OsErrToErrNo(status);
+        }
+        
+        if (handle->Ops->close) {
+            handle->Ops->close(handle, 0);
         }
         stdio_handle_delete(handle);
         return 0;

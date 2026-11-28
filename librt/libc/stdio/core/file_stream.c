@@ -26,13 +26,47 @@
 
 extern hashtable_t* stdio_get_handles(void);
 
+// Default buffer size of streams on files. Every fill or flush of the buffer
+// is one request to the file system, which passes through filed, the file
+// system and the storage driver. A larger buffer turns many small fread() and
+// fwrite() calls into fewer of those requests. BUFSIZ stays 8192, because
+// applications size the buffers they pass to setvbuf() from it.
+#define FILE_STREAM_BUFFER_SIZE (64 * 1024)
+
+/**
+ * @brief Selects the size of the buffer that stdio allocates for a stream.
+ *
+ * @param stream Stream to allocate a buffer for. Streams that are not on a
+ *               descriptor (IOD of -1) get BUFSIZ.
+ * @return FILE_STREAM_BUFFER_SIZE for streams on files, otherwise BUFSIZ.
+ */
+static int
+__io_buffer_default_size(
+    _In_ FILE* stream)
+{
+    stdio_handle_t* handle;
+
+    if (__FILE_IsStrange(stream)) {
+        return BUFSIZ;
+    }
+
+    handle = stdio_handle_get(stream->IOD);
+    if (handle != NULL && stdio_handle_signature(handle) == FILE_SIGNATURE) {
+        return FILE_STREAM_BUFFER_SIZE;
+    }
+    return BUFSIZ;
+}
+
 void io_buffer_allocate(FILE* stream)
 {
+    int bufferSize;
+
     // Is the stream really buffered?
     if (stream->BufferMode != _IONBF) {
-        stream->Base = calloc(1, BUFSIZ);
+        bufferSize = __io_buffer_default_size(stream);
+        stream->Base = calloc(1, bufferSize);
         if (stream->Base) {
-            stream->BufferSize = BUFSIZ;
+            stream->BufferSize = bufferSize;
             stream->Flags |= _IOMYBUF;
         } else {
             stream->Flags &= ~(_IOMYBUF | _IOUSRBUF);
