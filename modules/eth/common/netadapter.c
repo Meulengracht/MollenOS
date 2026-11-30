@@ -147,9 +147,22 @@ EthernetRegister(
     _In_    const uint8_t*                           mac,
     _In_    const struct EthernetRegistrationConfig* config)
 {
+    uint32_t alignment = config->BufferAlignment ? config->BufferAlignment : 1;
+
     // One RX pool must be able to supply the MAC's startup requirement.
     if (config->MinRxSlots > ETHERNET_SLOTS) {
         return OS_EINVALPARAMS;
+    }
+
+    // The room around a frame must leave space for the frame in the largest
+    // slot a pool can have. Frames start at a power-of-two alignment.
+    if (alignment & (alignment - 1) || alignment > ETHERNET_ROOM_MAX ||
+        config->Headroom > ETHERNET_ROOM_MAX || config->Tailroom > ETHERNET_ROOM_MAX) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (config->Features & ~ETHERNET_OPTIONAL_FEATURES) {
+        return OS_ENOTSUPPORTED;
     }
 
     device->Common = calloc(1, sizeof(*device->Common));
@@ -162,19 +175,23 @@ EthernetRegister(
     device->Common->Header.key = (void*)(uintptr_t)deviceId;
     device->Common->DeviceId = deviceId;
 
-    // Contract version 2: one port (ID 0), one TX/RX queue pair and one
-    // contiguous packet range per submission. Packet copies allow byte alignment.
+    // Contract version 3: one port (ID 0), one TX/RX queue pair and one
+    // contiguous packet range per submission. The MAC sets the room around
+    // each frame, its alignment and the checksum offloads it implements.
+    device->Common->Config = *config;
     device->Common->Info = (struct ctt_netadapter_info) {
         .port_count = 1,
-        .min_version = 2,
-        .max_version = 2,
+        .min_version = 3,
+        .max_version = 3,
         .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
         .medium = CTT_NETADAPTER_MEDIUM_WIRED,
         .min_mtu = ETHERNET_MTU,
         .max_mtu = ETHERNET_MTU,
         .current_mtu = ETHERNET_MTU,
         .max_frame_size = ETHERNET_FRAME_SIZE,
-        .buffer_alignment = 1,
+        .buffer_alignment = alignment,
+        .required_headroom = config->Headroom,
+        .required_tailroom = config->Tailroom,
         .max_pools = ETHERNET_POOLS,
         .max_pool_bytes = ETHERNET_POOL_BYTES,
         // At most one mapped pool per direction, even when old keys use slots.
@@ -187,7 +204,8 @@ EthernetRegister(
         .max_outstanding_tx = ETHERNET_SLOTS,
         .max_outstanding_rx = ETHERNET_SLOTS,
         .max_unacked_completions = ETHERNET_JOURNAL,
-        .min_rx_slots = config->MinRxSlots
+        .min_rx_slots = config->MinRxSlots,
+        .supported_features = config->Features
     };
 
     device->Common->Info.current_mac = (struct ctt_netadapter_mac) { mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] };

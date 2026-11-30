@@ -20,6 +20,7 @@
 #define __ETHERNET_NETADAPTER_PRIVATE_H__
 
 #include "netadapter.h"
+#include <ddk/dma.h>
 #include <ds/list.h>
 #include <os/shm.h>
 #include <os/handle.h>
@@ -28,20 +29,44 @@
 DECL_STRUCT(EthernetPool);
 
 // Fixed common-layer capacities, independent of MAC registration requirements.
+// ETHERNET_SLOTS, the most packet slots in one pool, is in netadapter.h.
 // Registration keys per session, including pools that have been unregistered.
 // Only one TX pool and one RX pool may be mapped at a time.
 #define ETHERNET_POOLS 4
-// Maximum number of packet slots in one pool.
-#define ETHERNET_SLOTS 32
 // Maximum number of packets accepted in one submit request.
 #define ETHERNET_BATCH 16
 // Number of recent submit results kept so a client can safely retry a request.
 #define ETHERNET_WINDOW 4
 // Number of completion records kept until the client acknowledges them.
 // Admission counts outstanding packets against this limit before queueing them.
-#define ETHERNET_JOURNAL 128
-// Maximum shared-memory capacity accepted for one packet pool.
-#define ETHERNET_POOL_BYTES (128 * 1024)
+// Room for a full RX pool and a full TX pool of outstanding packets, plus as
+// many unacknowledged results again.
+#define ETHERNET_JOURNAL 512
+// Maximum shared-memory capacity accepted for one packet pool. Holds a full
+// pool of 2048-byte slots, which is what a client gets when it keeps each
+// slot within one 4 KiB page.
+#define ETHERNET_POOL_BYTES (ETHERNET_SLOTS * 2048)
+
+/**
+ * @brief Whether the MAC's device can reach a slot, and whether it may be
+ * accessing the slot now.
+ */
+enum EthernetSlotDma {
+    // The slot has no device mapping. The MAC copies its frames.
+    ETHERNET_SLOT_DMA_NONE,
+    // The slot is mapped and the card has no access to it.
+    ETHERNET_SLOT_DMA_IDLE,
+    // A range of the slot is given to the card (EthernetPacketBeginDma).
+    ETHERNET_SLOT_DMA_OPEN
+};
+
+// Largest headroom, tailroom or frame alignment a MAC may register. Keeps a
+// full-size frame and its room within a 2048-byte slot.
+#define ETHERNET_ROOM_MAX 256
+// Optional contract features the common code knows how to negotiate. The MAC
+// decides which of them it offers.
+#define ETHERNET_OPTIONAL_FEATURES \
+    (CTT_NETADAPTER_FEATURE_TX_CHECKSUM | CTT_NETADAPTER_FEATURE_RX_CHECKSUM)
 // Initial allocation for closed sessions remembered for retry handling.
 #define ETHERNET_INITIAL_CLOSED_SESSIONS 16
 
@@ -57,6 +82,15 @@ struct EthernetSlot {
     uint64_t                     Sequence;
     // True while a queued packet still needs a completion.
     bool                         Owned;
+    // Device mapping of the whole slot, or NULL.
+    struct DMAMapping*           Mapping;
+    // Device address of the first slot byte. Valid while Mapping is set.
+    uint64_t                     DmaAddress;
+    // Whether the slot is mapped, and whether the card holds a range of it.
+    enum EthernetSlotDma         DmaState;
+    // First byte and length of the open range, counted from the slot start.
+    uint32_t                     DmaOffset;
+    uint32_t                     DmaLength;
 };
 
 /**
@@ -139,6 +173,8 @@ typedef struct EthernetSession {
     struct ctt_netadapter_session    Identity;
     // Current session state.
     enum EthernetState               State;
+    // Optional features enabled at open, as CTT_NETADAPTER_FEATURE bits.
+    uint64_t                         Features;
     // Identifier for the current start/stop cycle.
     uint64_t                         Run;
     // Last accepted batch boundary recorded at start.
@@ -188,6 +224,8 @@ struct EthernetAdapterState {
     // Also set when Prepare failed and Stop is still required for cleanup.
     bool                             QueuesPrepared;
     struct ctt_netadapter_info       Info;
+    // MAC requirements copied at registration.
+    struct EthernetRegistrationConfig Config;
     struct ctt_netadapter_link       Link;
     EthernetSession_t                Session;
     EthernetClosedSession_t*         Closed;
@@ -464,7 +502,8 @@ EthernetSubmit(
  *
  * @param device Adapter selected by the authenticated request.
  * @param message Request supplying the client endpoint and kernel principal.
- * @param features Requested optional features. Only zero is supported.
+ * @param features Requested optional features. Every bit must be supported
+ *                 by the MAC, see EthernetRegistrationConfig.Features.
  * @return OS_EOK with Session.Identity and Link ready for the reply, or an error.
  */
 __EXTERN oserr_t

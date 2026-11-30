@@ -70,15 +70,21 @@ EthernetOpen(
     oserr_t            status;
     size_t             i;
 
-    // No optional contract features are implemented. Do not accept and
+    // Only features the MAC implements may be enabled. Do not accept and
     // silently ignore features that change the client's expected behavior.
-    if (features) {
+    if (features & ~device->Common->Info.supported_features) {
         return OS_ENOTSUPPORTED;
     }
 
     if (session->Active && (session->Owner != message->client ||
         session->Principal != message->security.principal)) {
         return OS_EBUSY;
+    }
+
+    // A repeated open of the live session must ask for the same features. A
+    // changed request is not a retry, and the session keeps its features.
+    if (session->Active && session->Features != features) {
+        return OS_EINVALPARAMS;
     }
 
     if (!session->Active && g_nextSession == UINT64_MAX) {
@@ -120,8 +126,17 @@ EthernetOpen(
             EthernetGeneration()
         };
         session->State = ETHERNET_OPENED;
+        session->Features = features;
     }
     return OS_EOK;
+}
+
+bool
+EthernetFeatureEnabled(
+    _In_ const EthernetDevice_t* device,
+    _In_ uint64_t                feature)
+{
+    return device->Common->Session.Active && (device->Common->Session.Features & feature) == feature;
 }
 
 bool
@@ -237,6 +252,7 @@ EthernetStart(
     _In_    uint64_t          fence)
 {
     EthernetSession_t* session = &device->Common->Session;
+    uint64_t           before;
     oserr_t            status;
 
     if (!run || run != session->Run) {
@@ -251,6 +267,9 @@ EthernetStart(
         return OS_EBUSY;
     }
 
+    // Start may complete slots it could not give to the card. Push those
+    // results so the client need not wait for a drain to see them.
+    before = session->Progress.highest_completion_sequence;
     status = device->Operations->Start(device);
     if (status == OS_EOK) {
         session->StartFence = fence;
@@ -258,6 +277,7 @@ EthernetStart(
     } else {
         EthernetFault(device, status);
     }
+    EthernetPushCompletions(device, before);
     return status;
 }
 
@@ -477,24 +497,50 @@ EthernetAcknowledge(
 }
 
 // Save one completion in the journal and make the packet slot available again.
-// The client can read the saved result if its notification is lost.
-void
-EthernetComplete(
-    _InOut_ EthernetDevice_t* device,
-    _InOut_ EthernetSlot_t*   slot,
-    _In_    oserr_t           status,
-    _In_    uint32_t          length)
+// The client can read the saved result if its notification is lost. The
+// checksum result is only kept for a successful receive.
+static void
+__Complete(
+    _InOut_ EthernetDevice_t*                device,
+    _InOut_ EthernetSlot_t*                  slot,
+    _In_    oserr_t                          status,
+    _In_    uint32_t                         length,
+    _In_    const struct EthernetRxChecksum* checksum)
 {
     EthernetSession_t* session = &device->Common->Session;
     enum ctt_netadapter_direction direction;
     uint64_t sequence;
+    oserr_t  dmaStatus;
+    uint32_t flags = 0;
+    uint16_t sum = 0;
 
     if (!slot->Owned) {
         // No completion is pending for this slot. Leave its counters unchanged.
         return;
     }
 
+    // The card must have no access left once the client gets the slot back.
+    // The MAC confirmed that the transfer finished or the card stopped, so a
+    // range it left open is ended without keeping any received bytes. If
+    // that fails, the pool release tries again before unmapping the slot.
+    if (slot->DmaState == ETHERNET_SLOT_DMA_OPEN) {
+        dmaStatus = EthernetPacketEndDma(slot, 0);
+        if (dmaStatus != OS_EOK) {
+            ERROR("EthernetComplete: device %u slot %u could not be taken back from the card: %u",
+                device->Common->DeviceId, slot->Packet.id.slot_id, dmaStatus);
+            EthernetFault(device, dmaStatus);
+        }
+    }
+
     direction = slot->Pool->Description.direction;
+    if (status == OS_EOK && direction == CTT_NETADAPTER_DIRECTION_RX && checksum != NULL &&
+        (session->Features & CTT_NETADAPTER_FEATURE_RX_CHECKSUM)) {
+        flags = checksum->Flags & (CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED |
+                                   CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE);
+        if (flags & CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE) {
+            sum = checksum->Sum;
+        }
+    }
     // Admission reserves both journal capacity and sequence space. Completion
     // can therefore run during reset without allocation or another limit check.
     sequence = ++session->Progress.highest_completion_sequence;
@@ -509,7 +555,9 @@ EthernetComplete(
                       : status == OS_ECANCELLED ? CTT_NETADAPTER_COMPLETION_STATUS_CANCELLED
                                                 : CTT_NETADAPTER_COMPLETION_STATUS_ERROR,
             .detail = status,
-            .length = status == OS_EOK ? length : 0
+            .length = status == OS_EOK ? length : 0,
+            .flags = flags,
+            .checksum = sum
         };
 
     slot->Owned = false;
@@ -531,6 +579,26 @@ EthernetComplete(
     }
 }
 
+void
+EthernetComplete(
+    _InOut_ EthernetDevice_t* device,
+    _InOut_ EthernetSlot_t*   slot,
+    _In_    oserr_t           status,
+    _In_    uint32_t          length)
+{
+    __Complete(device, slot, status, length, NULL);
+}
+
+void
+EthernetCompleteReceive(
+    _InOut_ EthernetDevice_t*                device,
+    _InOut_ EthernetSlot_t*                  slot,
+    _In_    uint32_t                         length,
+    _In_    const struct EthernetRxChecksum* checksum)
+{
+    __Complete(device, slot, OS_EOK, length, checksum);
+}
+
 // A retried batch must contain the same packet descriptors as the first request.
 // Compare the identifiers, buffer range and flags.
 static bool
@@ -546,7 +614,8 @@ __SamePacket(
         left->data_offset != right->data_offset || left->length != right->length) {
         return false;
     }
-    return left->flags == right->flags;
+    return left->flags == right->flags && left->checksum_start == right->checksum_start &&
+           left->checksum_offset == right->checksum_offset;
 }
 
 // Find the packet slot in a mapped pool with the requested direction.
@@ -579,32 +648,81 @@ __FindPacketSlot(
     return OS_EOK;
 }
 
-// Packet data must fit within the registered slot. Check the frame size for TX
-// and require enough space for a full frame on RX.
+// Check the checksum request of a TX packet. The flags need the feature, and
+// the field the MAC writes must lie after the Ethernet header and within the
+// frame. Without the TX_CHECKSUM flag, nothing else may be set.
+static bool
+__ChecksumRequestValid(
+    _In_ const EthernetSession_t*            session,
+    _In_ enum ctt_netadapter_direction       direction,
+    _In_ const struct ctt_netadapter_packet* packet)
+{
+    const uint32_t known = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM | CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM_UDP;
+
+    if (!(packet->flags & CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM)) {
+        return !packet->flags && !packet->checksum_start && !packet->checksum_offset;
+    }
+
+    if (direction != CTT_NETADAPTER_DIRECTION_TX || (packet->flags & ~known) ||
+        !(session->Features & CTT_NETADAPTER_FEATURE_TX_CHECKSUM)) {
+        return false;
+    }
+
+    // Widen before adding so the client's 16-bit fields cannot wrap.
+    return packet->checksum_start >= ETHERNET_HEADER_SIZE &&
+           (uint32_t)packet->checksum_start + packet->checksum_offset + 2U <= packet->length;
+}
+
+// Packet data must fit within the registered slot, with the MAC's headroom in
+// front of it and its tailroom after it. Check the frame size for TX and
+// require enough space for a full frame on RX.
 static bool
 __PacketSizeValid(
+    _In_ const EthernetDevice_t*             device,
     _In_ const EthernetPool_t*               pool,
     _In_ enum ctt_netadapter_direction       direction,
     _In_ const struct ctt_netadapter_packet* packet)
 {
-    // No packet flags or offloads are supported. Subtract the validated offset
-    // before comparing length so client-supplied values cannot wrap the end.
-    if (packet->flags || packet->data_offset > pool->Description.slot_size) {
+    const struct ctt_netadapter_info* info = &device->Common->Info;
+    uint64_t                          frameAddress;
+
+    if (!__ChecksumRequestValid(&device->Common->Session, direction, packet)) {
         return false;
     }
-    
+
+    // Subtract the validated offset before comparing length so client-supplied
+    // values cannot wrap the end.
+    if (packet->data_offset < info->required_headroom || packet->data_offset > pool->Description.slot_size) {
+        return false;
+    }
+
     if (packet->length > pool->Description.slot_size - packet->data_offset) {
         return false;
     }
-    
-    // TX must contain the 14-byte destination/source/type header. Short frame
-    // padding and the FCS are added by the MAC, outside the client's slot.
-    if (direction == CTT_NETADAPTER_DIRECTION_TX &&
-        (packet->length < 14 || packet->length > ETHERNET_FRAME_SIZE)) {
+
+    // The frame start must keep the alignment the MAC asked for. Slots and the
+    // mapping start at the selected buffer offset, so check the whole offset.
+    frameAddress = (uint64_t)pool->BufferOffset +
+        (uint64_t)packet->id.slot_id * pool->Description.slot_size + packet->data_offset;
+    if (frameAddress & (info->buffer_alignment - 1)) {
         return false;
     }
-    
-    if (direction == CTT_NETADAPTER_DIRECTION_RX && packet->length < ETHERNET_FRAME_SIZE) {
+
+    // TX must contain the 14-byte destination/source/type header. The FCS is
+    // added by the MAC. A short frame is padded by the MAC or its card, which
+    // may write the padding into the slot, so the slot must have room for a
+    // minimum-size frame.
+    if (direction == CTT_NETADAPTER_DIRECTION_TX &&
+        (packet->length < ETHERNET_HEADER_SIZE || packet->length > ETHERNET_FRAME_SIZE ||
+         pool->Description.slot_size - packet->data_offset < ETHERNET_MIN_FRAME_SIZE)) {
+        return false;
+    }
+
+    // RX needs room for a full frame and the MAC's tailroom after it, all
+    // within the slot.
+    if (direction == CTT_NETADAPTER_DIRECTION_RX &&
+        (packet->length < ETHERNET_FRAME_SIZE || info->required_tailroom >
+            pool->Description.slot_size - packet->data_offset - ETHERNET_FRAME_SIZE)) {
         return false;
     }
     return true;
@@ -640,7 +758,19 @@ __AdmitPacket(
         return OS_EBUSY;
     }
 
-    if (!__PacketSizeValid(pool, direction, packet)) {
+    // An earlier packet in this slot was completed while ending its device
+    // range failed. The card finished with it then, so end the range now. A
+    // slot whose range still cannot be ended is refused.
+    if (slot->DmaState == ETHERNET_SLOT_DMA_OPEN) {
+        status = EthernetPacketEndDma(slot, 0);
+        if (status != OS_EOK) {
+            ERROR("__AdmitPacket: device %u slot %u is still held by an earlier transfer: %u",
+                device->Common->DeviceId, packet->id.slot_id, status);
+            return OS_EBUSY;
+        }
+    }
+
+    if (!__PacketSizeValid(device, pool, direction, packet)) {
         return OS_EINVALPARAMS;
     }
     if (session->Faulted) {

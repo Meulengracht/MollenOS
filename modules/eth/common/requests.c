@@ -57,6 +57,7 @@ ctt_netadapter_open_invocation(
 {
     struct ctt_netadapter_session identity = { 0 };
     struct ctt_netadapter_link    link = { 0 };
+    uint64_t                      enabled = 0;
     oserr_t                       status = OS_EOK;
     EthernetDevice_t*             device;
 
@@ -73,10 +74,10 @@ ctt_netadapter_open_invocation(
     if (status == OS_EOK) {
         identity = device->Common->Session.Identity;
         link = device->Common->Link;
+        enabled = device->Common->Session.Features;
     }
 
-    // The negotiated feature mask is zero because optional features are absent.
-    if (ctt_netadapter_open_response(message, status, &identity, 0, &link)) {
+    if (ctt_netadapter_open_response(message, status, &identity, enabled, &link)) {
         TRACE("ctt_netadapter_open_response: send failed");
     }
     EthernetUnlock();
