@@ -22,6 +22,8 @@
  * (request-scheduler.c).
  */
 
+#include <ddk/utils.h>
+
 #include "registry-private.h"
 
 // Generated Gracht client stubs.
@@ -36,6 +38,7 @@ __GetMessageResult(
     NetAdapterReply_t reply = { 0 };
     int               result = -1;
     int               ready;
+    oserr_t           oserr;
 
     if (!entry->AwaitReply) {
         return;
@@ -136,19 +139,31 @@ __GetMessageResult(
     (void)gracht_client_abandon(entry->Client, &entry->Context.base);
     entry->AwaitReply = false;
     if (result) {
+        ERROR("NET-ADAPTER: device %u port %u: the reply to request %u could not be read (message state %i): %i",
+              entry->Device, entry->Port, (uint32_t)entry->Operation, ready, result);
         NetAdapterSetProtocolError(entry->Adapter);
-    } else {
-        (void)NetAdapterHandleRequest(
-            entry->Adapter,
-            entry->Driver,
-            entry->Serial,
-            &reply,
-            entry->Now
-        );
+        return;
     }
+
+    // A reply that the session no longer waits for is answered with OS_ENOENT
+    // and changes nothing. A reply that breaks a rule fails the session, and
+    // the session core logs the rule. Only a call that the session core could
+    // not take at all is left to report here.
+    oserr = NetAdapterHandleRequest(
+        entry->Adapter,
+        entry->Driver,
+        entry->Serial,
+        &reply,
+        entry->Now
+    );
+    if (oserr == OS_EINVALPARAMS) {
+        ERROR("NET-ADAPTER: device %u port %u: the session core did not take the reply to request %u",
+              entry->Device, entry->Port, (uint32_t)entry->Operation);
+    }
+
     // Cache the opened session ID + generation so client.c can validate
     // incoming unsolicited events before calling into the adapter core.
-    if (!result && entry->Operation == SERVICE_CTT_NETADAPTER_OPEN_ID && reply.Status == OS_EOK) {
+    if (entry->Operation == SERVICE_CTT_NETADAPTER_OPEN_ID && reply.Status == OS_EOK) {
         entry->Session = reply.Session;
     }
 }
@@ -164,10 +179,14 @@ __HandleMessageRequest(
     // still arrive. Reserve the last 64 IDs for CLOSE and retry traffic.
     if (entry->SentFrames >= UINT32_MAX - 64 &&
         request->Operation != SERVICE_CTT_NETADAPTER_CLOSE_ID) {
+        WARNING("NET-ADAPTER: device %u port %u has nearly used up its message ids, closing the session",
+                entry->Device, entry->Port);
         NetAdapterClose(entry->Adapter);
         return;
     }
     if (entry->SentFrames == UINT32_MAX - 1) {
+        ERROR("NET-ADAPTER: device %u port %u has used up its message ids before CLOSE was sent",
+              entry->Device, entry->Port);
         NetAdapterSetProtocolError(entry->Adapter);
         return;
     }
@@ -273,6 +292,10 @@ __HandleMessageRequest(
     // scheduler's retry timers resend it later with the same batch, run, or
     // registration ID so the driver can spot duplicates. The fresh Gracht
     // message ID only routes the reply.
+    if (result != 0) {
+        WARNING("NET-ADAPTER: device %u port %u: sending request %u failed: %i, it is sent again",
+                entry->Device, entry->Port, (uint32_t)request->Operation, result);
+    }
 }
 
 bool
@@ -292,6 +315,8 @@ NetAdapterTransportPoll(
             // Vali's connectionless iprecv returns ENODATA when the inbox is empty.
             // Only EPIPE signals a broken connection that warrants closing.
             if (errno == EPIPE) {
+                WARNING("NET-ADAPTER: device %u port %u: the connection to the driver broke, closing the session",
+                        entry->Device, entry->Port);
                 NetAdapterClose(entry->Adapter);
             }
             break;

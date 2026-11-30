@@ -23,6 +23,7 @@
  * whatever NetAdapterNextRequest returns.
  */
 
+#include <ddk/utils.h>
 #include "session-private.h"
 
 bool
@@ -46,6 +47,7 @@ __InitializeRequest(
 {
     // Sanitize the serial to use for this request
     if (adapter->Control.NextSerial == UINT64_MAX) {
+        ERROR("NET-ADAPTER: device %u port %u has used up its request serials", adapter->Device, adapter->Port);
         return OS_EOVERFLOW;
     }
 
@@ -115,7 +117,7 @@ static struct AdapterBatch*
 __AllocateBatch(NetAdapterSession_t* adapter)
 {
     for (uint32_t i = 0; i < adapter->Window.Size; ++i) {
-        if (!adapter->Window.Batches[i].Used) {
+        if (adapter->Window.Batches[i].State == ADAPTER_BATCH_FREE) {
             struct AdapterBatch* batch = &adapter->Window.Batches[i];
             memset(batch, 0, sizeof(struct AdapterBatch));
             return batch;
@@ -160,7 +162,7 @@ __InitializeBatchRequest(
     // Everything succeeded, so consume NextBatch and arm the retry timer.
     adapter->Window.NextBatch++;
     
-    batch->Used = true;
+    batch->State = ADAPTER_BATCH_SENT;
     batch->Attempts = 1;
     batch->Deadline = __NetAdapterDeadline(now, adapter->Config.RetryMilliseconds);
     __UpdateSentACK(adapter, &batch->Request);
@@ -182,7 +184,7 @@ __RetryBatchRequest(
     struct AdapterBatch* retry = NULL;
     for (uint32_t i = 0; i < adapter->Window.Size; ++i) {
         struct AdapterBatch* batch = &adapter->Window.Batches[i];
-        if (batch->Used && !batch->Admitted && now >= batch->Deadline &&
+        if (batch->State == ADAPTER_BATCH_SENT && now >= batch->Deadline &&
             (!retry || batch->Request.Value < retry->Request.Value)) {
             retry = batch;
         }
@@ -193,6 +195,8 @@ __RetryBatchRequest(
     }
     
     if (retry->Attempts >= adapter->Config.RetryLimit) {
+        ERROR("NET-ADAPTER: device %u port %u: the driver did not admit batch %llu in %u attempts",
+              adapter->Device, adapter->Port, (unsigned long long)retry->Request.Value, retry->Attempts);
         NetAdapterMarkFailed(adapter, OS_ETIMEOUT);
         return OS_ETIMEOUT;
     }
@@ -231,6 +235,10 @@ __PrepareACK(
     }
     
     if (adapter->Ack.Attempts >= adapter->Config.RetryLimit) {
+        ERROR("NET-ADAPTER: device %u port %u: the driver did not confirm the ACK through batch %llu "
+              "and completion %llu in %u attempts",
+              adapter->Device, adapter->Port, (unsigned long long)adapter->Ack.Sent.through_batch_id,
+              (unsigned long long)adapter->Ack.Sent.through_completion_sequence, adapter->Ack.Attempts);
         NetAdapterMarkFailed(adapter, OS_ETIMEOUT);
         return OS_ETIMEOUT;
     }
@@ -238,6 +246,7 @@ __PrepareACK(
     memset(&adapter->Control.Output, 0, sizeof(adapter->Control.Output));
     adapter->Control.Output.Operation = SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID;
     
+    // __InitializeRequest logs why it fails.
     oserr = __InitializeRequest(adapter, &adapter->Control.Output);
     if (oserr != OS_EOK) {
         NetAdapterMarkFailed(adapter, oserr);
@@ -257,7 +266,7 @@ __HasDrainCompleted(
     _In_ NetAdapterSession_t*    adapter,
     _In_ const NetBufferStats_t* stats)
 {
-    return adapter->Drain.Active && adapter->Drain.Ended &&
+    return adapter->Drain.State == ADAPTER_DRAIN_ENDED &&
            stats->ProcessedCompletion >= adapter->Drain.Through;
 }
 
@@ -266,7 +275,7 @@ __DrainInProgress(
     _In_ NetAdapterSession_t* adapter,
     _In_ uint64_t             now)
 {
-    return adapter->Drain.Active && now >= adapter->Drain.Deadline;
+    return adapter->Drain.State != ADAPTER_DRAIN_IDLE && now >= adapter->Drain.Deadline;
 }
 
 static bool
@@ -277,7 +286,7 @@ __CanStartDrain(
 {
     // Start a drain right away if completions appear missing (Drain.Needed), or
     // periodically poll while packets are in flight in case an event was lost.
-    return (!adapter->Drain.Active && (adapter->Drain.Needed ||
+    return (adapter->Drain.State == ADAPTER_DRAIN_IDLE && (adapter->Drain.Needed ||
            ((stats->TxOutstanding || stats->RxOutstanding) && now >= adapter->Drain.NextPoll)));
 }
 
@@ -296,7 +305,7 @@ __PrepareDrainRequest(
     oserr_t oserr;
 
     if (__HasDrainCompleted(adapter, stats)) {
-        adapter->Drain.Active = false;
+        adapter->Drain.State = ADAPTER_DRAIN_IDLE;
         adapter->Drain.Attempts = 0;
         adapter->Drain.NextPoll = __NetAdapterDeadline(now, adapter->Config.PollMilliseconds);
     }
@@ -306,8 +315,15 @@ __PrepareDrainRequest(
     }
 
     if (__DrainInProgress(adapter, now) || __CanStartDrain(adapter, now, stats)) {
-        if (adapter->Drain.Attempts >= adapter->Config.RetryLimit ||
-            adapter->Drain.Id == UINT64_MAX) {
+        if (adapter->Drain.Attempts >= adapter->Config.RetryLimit) {
+            ERROR("NET-ADAPTER: device %u port %u: the driver did not finish a drain after completion %llu "
+                  "in %u attempts",
+                  adapter->Device, adapter->Port, (unsigned long long)adapter->Drain.After, adapter->Drain.Attempts);
+            NetAdapterMarkFailed(adapter, OS_ETIMEOUT);
+            return OS_ETIMEOUT;
+        }
+        if (adapter->Drain.Id == UINT64_MAX) {
+            ERROR("NET-ADAPTER: device %u port %u has used up its drain ids", adapter->Device, adapter->Port);
             NetAdapterMarkFailed(adapter, OS_ETIMEOUT);
             return OS_ETIMEOUT;
         }
@@ -325,8 +341,8 @@ __PrepareDrainRequest(
         }
         
         __UpdateSentACK(adapter, &adapter->Control.Output);
-        adapter->Drain.Active = true;
-        adapter->Drain.Ended = adapter->Drain.Needed = false;
+        adapter->Drain.State = ADAPTER_DRAIN_SENT;
+        adapter->Drain.Needed = false;
         adapter->Drain.SeenThrough = adapter->Drain.After;
         adapter->Drain.Attempts++;
         adapter->Drain.Deadline = __NetAdapterDeadline(now, adapter->Config.RetryMilliseconds);
@@ -419,20 +435,25 @@ __BeginRequest(
             // Wait for every sent batch to be answered before sending STOP_RUN.
             // Afterward, wait until all completions up to StopBarrier are
             // processed, acknowledged, and retired before moving to STOPPED.
-            if (!adapter->Intent.StopReplied && resolved) {
+            if (adapter->Intent.Stop != ADAPTER_STOP_REPLIED && resolved) {
                 status = __BeginControlRequest(
                     adapter,
                     SERVICE_CTT_NETADAPTER_STOP_RUN_ID,
                     adapter->Window.Admitted
                 );
-            } else if (adapter->Intent.StopReplied && stats->ProcessedCompletion >= adapter->Intent.StopBarrier &&
+            } else if (adapter->Intent.Stop == ADAPTER_STOP_REPLIED &&
+                       stats->ProcessedCompletion >= adapter->Intent.StopBarrier &&
                        stats->AcknowledgedCompletion >= adapter->Intent.StopBarrier &&
                        adapter->Window.Retired == adapter->Window.Admitted) {
                 if (stats->TxOutstanding || stats->RxOutstanding) {
+                    ERROR("NET-ADAPTER: device %u port %u: the run stopped, but the driver still has %u TX and %u RX "
+                          "packets",
+                          adapter->Device, adapter->Port, stats->TxOutstanding, stats->RxOutstanding);
                     status = OS_EPROTOCOL;
                 } else {
                     NetAdapterSetState(adapter, NET_ADAPTER_STOPPED);
-                    adapter->Drain.Active = adapter->Drain.Needed = false;
+                    adapter->Drain.State = ADAPTER_DRAIN_IDLE;
+                    adapter->Drain.Needed = false;
                 }
             }
             break;
@@ -517,12 +538,15 @@ NetAdapterNextRequest(
     // Check whether the active control request timed out.
     if (adapter->Control.Pending && now >= adapter->Control.Deadline) {
         if (adapter->Control.Attempts >= adapter->Config.RetryLimit) {
+            ERROR("NET-ADAPTER: device %u port %u: the driver did not answer request %u in %u attempts",
+                  adapter->Device, adapter->Port, (uint32_t)adapter->Control.Request.Operation,
+                  adapter->Control.Attempts);
+
             // Quarantine on OPEN or CLOSE timeouts because we cannot tell if
             // the driver created or closed the session.
             if (adapter->Control.Request.Operation == SERVICE_CTT_NETADAPTER_OPEN_ID ||
                 adapter->Control.Request.Operation == SERVICE_CTT_NETADAPTER_CLOSE_ID) {
-                adapter->LastError = OS_ETIMEOUT;
-                NetAdapterSetState(adapter, NET_ADAPTER_QUARANTINED);
+                NetAdapterQuarantine(adapter, OS_ETIMEOUT);
                 return OS_ETIMEOUT;
             }
 
@@ -563,7 +587,7 @@ NetAdapterNextRequest(
 
     // Cancel locally queued TX frames before moving into STOPPING to drain
     // frames already handed to the driver.
-    if (adapter->Intent.StopRequested && __IsAdapterStoppable(adapter)) {
+    if (adapter->Intent.Stop != ADAPTER_STOP_NONE && __IsAdapterStoppable(adapter)) {
         NetAdapterCancelQueued(adapter);
         NetAdapterSetState(adapter, NET_ADAPTER_STOPPING);
     }
@@ -596,6 +620,8 @@ NetAdapterNextRequest(
     if (!adapter->Control.Pending) {
         status = __BeginRequest(adapter, now, requestOut, &stats);
         if (status != OS_EOK && status != OS_ENOENT && status != OS_EBUSY) {
+            ERROR("NET-ADAPTER: device %u port %u: starting the next request in state %u failed: %u",
+                  adapter->Device, adapter->Port, (uint32_t)adapter->State, status);
             NetAdapterMarkFailed(adapter, status);
             return status;
         }
@@ -622,6 +648,8 @@ NetAdapterNextRequest(
             adapter->Window.PreferRx = 
                 (*requestOut)->Operation != SERVICE_CTT_NETADAPTER_POST_RX_BATCH_ID;
         } else if (status != OS_ENOENT && status != OS_EBUSY) {
+            ERROR("NET-ADAPTER: device %u port %u: building the next batch failed: %u",
+                  adapter->Device, adapter->Port, status);
             NetAdapterMarkFailed(adapter, status);
         }
         return status == OS_EBUSY ? OS_ENOENT : status;

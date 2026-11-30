@@ -54,6 +54,20 @@
 #define NET_ADAPTER_MTU_DEFAULT 1500
 
 /**
+ * @brief Where one saved batch is between being sent and being retired.
+ */
+enum AdapterBatchState {
+    // The entry holds no batch. This is zero, so a cleared entry is free.
+    ADAPTER_BATCH_FREE = 0,
+    // The batch was sent and the driver has not admitted it yet. It is sent
+    // again when its deadline passes.
+    ADAPTER_BATCH_SENT,
+    // The driver admitted the batch, and Results holds the result of every
+    // packet. The entry stays until the driver reports the batch retired.
+    ADAPTER_BATCH_ADMITTED
+};
+
+/**
  * @brief Saved copy of a single TX or RX batch sent to the driver.
  *
  * Keeping the full request lets the scheduler resend the exact same batch if
@@ -63,12 +77,11 @@
  * newer packet reusing the same slot.
  */
 struct AdapterBatch {
-    NetAdapterRequest_t Request;
-    oserr_t             Results[NET_ADAPTER_BATCH_MAX];
-    uint64_t            Deadline;
-    uint32_t            Attempts;
-    bool                Used;
-    bool                Admitted;
+    NetAdapterRequest_t    Request;
+    oserr_t                Results[NET_ADAPTER_BATCH_MAX];
+    uint64_t               Deadline;
+    uint32_t               Attempts;
+    enum AdapterBatchState State;
 };
 
 enum {
@@ -173,6 +186,20 @@ struct AdapterAck {
 };
 
 /**
+ * @brief Where a completion drain is.
+ */
+enum AdapterDrainState {
+    // No drain is running.
+    ADAPTER_DRAIN_IDLE = 0,
+    // The drain request was sent. Completion chunks and the end marker are
+    // still expected. The request is sent again when its deadline passes.
+    ADAPTER_DRAIN_SENT,
+    // The end marker arrived. The drain is over once every completion up to
+    // Through is processed.
+    ADAPTER_DRAIN_ENDED
+};
+
+/**
  * @brief Tracks an active completion drain request.
  *
  * A drain asks the driver to resend completion records after sequence After
@@ -180,19 +207,38 @@ struct AdapterAck {
  * completion chunks plus an end marker giving the final sequence (Through).
  * Because the end marker can arrive ahead of or behind the chunks, both are
  * tracked separately.
+ *
+ * Needed is a request next to the state. It is set when completions are
+ * missing or a stop needs them, also while a drain is running. The next drain
+ * then starts as soon as none is running.
  */
 struct AdapterDrain {
-    uint64_t Id;          // Request ID of the active or last drain.
-    uint64_t After;       // Ask for completions strictly newer than this sequence.
-    uint64_t Through;     // Final sequence covered by this drain, from the end marker.
-    uint64_t SeenThrough; // Highest sequence seen in completion chunks for this drain.
-    uint64_t Highest;     // Driver's newest completion sequence when the drain ended.
-    uint64_t Deadline;    // Monotonic timestamp (ms) when this drain times out and retries.
-    uint64_t NextPoll;    // Earliest time (ms) for the next periodic poll while packets are active.
-    uint32_t Attempts;    // Retry counter for the current drain.
-    bool     Active;      // True while waiting for chunks and the end marker.
-    bool     Ended;       // True once the end marker arrived.
-    bool     Needed;      // True when missing completions or stop logic require a new drain.
+    uint64_t               Id;          // Request ID of the active or last drain.
+    uint64_t               After;       // Ask for completions strictly newer than this sequence.
+    uint64_t               Through;     // Final sequence covered by this drain, from the end marker.
+    uint64_t               SeenThrough; // Highest sequence seen in completion chunks for this drain.
+    uint64_t               Highest;     // Driver's newest completion sequence when the drain ended.
+    uint64_t               Deadline;    // Monotonic timestamp (ms) when this drain times out and retries.
+    uint64_t               NextPoll;    // Earliest time (ms) for the next periodic poll while packets are active.
+    uint32_t               Attempts;    // Retry counter for the current drain.
+    enum AdapterDrainState State;
+    bool                   Needed;      // True when missing completions or stop logic require a new drain.
+};
+
+/**
+ * @brief How far the stop of the current run has come. NetAdapterStart sets
+ * it back for the next run.
+ */
+enum AdapterStopState {
+    // Nobody asked to stop the run.
+    ADAPTER_STOP_NONE = 0,
+    // The caller asked to stop. The scheduler sends STOP_RUN once the driver
+    // has answered every batch.
+    ADAPTER_STOP_REQUESTED,
+    // The driver answered STOP_RUN with StopBarrier. The run is stopped once
+    // every completion up to the barrier is processed, acknowledged and
+    // retired.
+    ADAPTER_STOP_REPLIED
 };
 
 /**
@@ -200,12 +246,11 @@ struct AdapterDrain {
  * them on its next turn.
  */
 struct AdapterIntent {
-    uint64_t StopBarrier;    // Last completion sequence the driver will emit for the stopping run.
-    bool     StopRequested;  // Caller asked to stop the current run.
-    bool     StopReplied;    // Driver replied to STOP_RUN with StopBarrier.
-    bool     CloseRequested; // Caller or transport asked to close the session.
-    bool     LinkNeeded;     // Need to query fresh link state after a drain or event.
-    bool     CountersNeeded; // Caller asked for fresh hardware traffic counters.
+    uint64_t              StopBarrier;    // Last completion sequence the driver will emit for the stopping run.
+    enum AdapterStopState Stop;           // How far the stop of the current run has come.
+    bool                  CloseRequested; // Caller or transport asked to close the session.
+    bool                  LinkNeeded;     // Need to query fresh link state after a drain or event.
+    bool                  CountersNeeded; // Caller asked for fresh hardware traffic counters.
 };
 
 /**
@@ -346,12 +391,31 @@ NetAdapterMatchesSession(
  * Saves status in LastError and drops any pending control request. If a driver
  * session is open, requests a close and moves to CLOSING so the driver confirms
  * before buffers are freed. Without an open session, moves straight to FAILED.
+ * The failure is logged with the state and the error. The caller logs what
+ * went wrong before it calls this.
  *
  * @param adapter Adapter that hit the error.
  * @param status Error code to record.
  */
 __EXTERN void
 NetAdapterMarkFailed(
+    _In_ NetAdapterSession_t* adapter,
+    _In_ oserr_t              status);
+
+/**
+ * @brief Quarantine the session after an OPEN or CLOSE that was not settled.
+ *
+ * The driver may have a session that netd does not know, or may still use the
+ * shared buffers of one that netd tried to close. The session therefore sends
+ * nothing more and keeps its buffers until NetAdapterRetry settles the
+ * pending request. The quarantine is logged with the pending request. The
+ * caller logs what went wrong before it calls this.
+ *
+ * @param adapter Adapter to quarantine.
+ * @param status Error code to record.
+ */
+__EXTERN void
+NetAdapterQuarantine(
     _In_ NetAdapterSession_t* adapter,
     _In_ oserr_t              status);
 

@@ -787,19 +787,15 @@ NetBuffersAcquire(
     // become valid again after the slot is reused.
     sequence = slot->Sequence + 1;
     
-    // Reset the slot
+    // Reset the slot record. The slot memory in the pool is left as it is and
+    // still holds the bytes of its last use. A pool belongs to one session, so
+    // those bytes are frames this driver was handed or wrote itself. A TX
+    // caller writes every byte of the length it submits, and the driver
+    // writes its own header and any padding of a short frame.
     memset(slot, 0, sizeof(*slot));
     slot->Sequence = sequence;
     slot->State = SLOT_HELD;
-    
-    // Padding is cleared as well as data: no previous frame bytes are exposed to
-    // the driver or accidentally transmitted if it has to pad a short frame.
-    memset(
-        (uint8_t*)pool->Base + (size_t)id * pool->Description.slot_size, 
-        0,
-        pool->Description.slot_size
-    );
-    
+
     *leaseOut = __MakeLease(manager, pool, id);
     return OS_EOK;
 }

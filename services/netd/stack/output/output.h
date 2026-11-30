@@ -39,7 +39,9 @@
  *      or until the wait time is over.
  *   4. Build and send. The frame is built for the choice and given to the
  *      bridge. If the bridge has no room, the frame is dropped and the request
- *      parks until a transmit finishes. Nothing is built twice for one frame.
+ *      parks until a transmit finishes. If the bridge refuses the frame
+ *      because the binding is gone or cannot send, the request selects again,
+ *      a bounded number of times. Nothing is built twice for one frame.
  *   5. Commit. A frame that the bridge accepted is bound to the binding it was
  *      built for. The choice is committed at this point and the request waits
  *      for the transmit result. A result that says the frame never left (the
@@ -254,9 +256,11 @@ typedef oserr_t (*NetOutputBuild_t)(
 
 /**
  * @brief Hands a frame to the bridge, bound to the binding of the choice. It
- * returns OS_EBUSY if the bridge cannot take the frame now. On success the
- * frame belongs to the bridge and the reference is cleared. The cookie must
- * come back through NetOutputOnTransmitted.
+ * returns OS_EBUSY if the bridge cannot take the frame now, and OS_ENOENT or
+ * OS_ENOTCONNECTED if the binding is gone or cannot send. The frame never
+ * left in those cases and stays with the caller. On success the frame belongs
+ * to the bridge and the reference is cleared. The cookie must come back
+ * through NetOutputOnTransmitted.
  */
 typedef oserr_t (*NetOutputTransmit_t)(
     _In_    void*                  context,
@@ -340,7 +344,11 @@ typedef struct NetOutputStats {
     uint64_t Accepted;
     uint64_t Refused;
     uint64_t Committed;
+    // Commits that a transmit result voided, because the frame never left.
     uint64_t CommitsVoided;
+    // Frames that Transmit refused because the binding was gone or could not
+    // send, after which the request chose again.
+    uint64_t FramesRefused;
     uint64_t NeighborWaits;
     uint64_t CapacityWaits;
     uint64_t Reselections;

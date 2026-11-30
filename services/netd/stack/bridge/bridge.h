@@ -20,7 +20,9 @@
  * The adapter registry (adapters/) talks to the network drivers on its own
  * worker thread, and the stack runs on another. The bridge hands work between
  * them through bounded queues of record indices: received buffers and transmit
- * results go to the stack, frames and returned buffers go to the adapters.
+ * results go to the stack, and returned buffers go to the adapters. A frame
+ * to send is written straight into a transmit slot of its adapter (see
+ * NetBridgeTxBegin), so no frame waits in the bridge.
  *
  * Rules of the hook side. The hook side is the code that runs inside the hooks
  * that NetBridgeGetAdapterHooks fills in. The registry calls every hook with
@@ -45,6 +47,7 @@
 
 #include "../../adapters/registry/registry.h"
 #include "../tables/interface.h"
+#include "../packet/frame.h"
 #include "../packet/packet.h"
 #include "../util/nettime.h"
 #include "../util/scheduler.h"
@@ -82,10 +85,10 @@ typedef struct NetBridgeBackend {
 } NetBridgeBackend_t;
 
 /**
- * @brief Called by the worker once for every transmit that was accepted by
- * NetBridgeTxEnqueue, with the cookie of the caller and the final status. Status is
- * OS_EOK if the device finished reading the frame, which does not mean the
- * peer got it.
+ * @brief Called by the worker once for every frame that NetBridgeTxCommit or
+ * NetBridgeTxEnqueue accepted, with the cookie of the caller and the final
+ * status. Status is OS_EOK if the device finished reading the frame, which
+ * does not mean the peer got it.
  */
 typedef void (*NetBridgeTxResultFunction_t)(
     _In_ void*    context,
@@ -93,9 +96,9 @@ typedef void (*NetBridgeTxResultFunction_t)(
     _In_ oserr_t  status);
 
 /**
- * @brief Where the result of one transmit goes. Each caller of
- * NetBridgeTxEnqueue names its own completion function, so the bridge never
- * has to tell the senders apart.
+ * @brief Where the result of one transmit goes. Each sender names its own
+ * completion function when it commits a frame, so the bridge never has to
+ * tell the senders apart.
  */
 typedef struct NetBridgeTxCompletion {
     // The completion function, with Context as its context. Required.
@@ -113,8 +116,8 @@ typedef struct NetBridgeTxCompletion {
  * one interface can hold at the same time. TxControlReserve is the number of
  * records that data frames never take, and also the most records the control
  * frames of one interface can hold. A frame that cannot be admitted gets
- * OS_EBUSY. RetryNanoseconds is the delay before a busy adapter or a temporary
- * release failure is tried again. See docs/packet-core-design.md for how to
+ * OS_EBUSY. RetryNanoseconds is the delay before a failed cancel of an adapter
+ * slot or a temporary release failure is tried again. See docs/packet-core-design.md for how to
  * size these values.
  *
  * Wake wakes the stack worker, with WakeContext as its context. The hook side
@@ -152,9 +155,17 @@ typedef struct NetBridgeStats {
     uint64_t RxReturned;
     uint64_t RxReturnRetries;
     uint64_t RxReturnFailures;
+    // Frames that were committed, and results that were delivered.
     uint64_t TxAccepted;
     uint64_t TxResults;
+    // Frames that could not begin, because the adapter had no free slot.
     uint64_t TxBusy;
+    // Frames that were begun and then given up: aborted by the sender, or
+    // ended by a commit that failed.
+    uint64_t TxAborted;
+    // Frames that a sender left open, found and aborted by the next
+    // NetBridgeTxBegin. Each one is a bug of that sender.
+    uint64_t TxBuildLeaks;
     uint64_t TxCancelFailures;
 } NetBridgeStats_t;
 
@@ -164,10 +175,10 @@ typedef struct NetBridge NetBridge_t;
  * @brief Allocates a bridge with all records and queues.
  *
  * @param packets    The packet context that received buffers are imported into
- *                   and that holds the frames to send. It must outlive the
- *                   bridge.
- * @param interfaces The interface table that a frame is checked against before
- *                   it goes to the adapter. It must outlive the bridge.
+ *                   and that holds the packets a frame is copied from. It
+ *                   must outlive the bridge.
+ * @param interfaces The interface table that a binding is checked against
+ *                   when a frame begins. It must outlive the bridge.
  * @return OS_EOK, OS_EINVALPARAMS for a bad configuration or a missing packet
  *         context or interface table, or OS_EOOM. The rule that rejected a
  *         configuration is logged.
@@ -371,21 +382,93 @@ NetBridgeGetReturnSource(
     _Out_ NetSchedulerSource_t* sourceOut);
 
 /**
- * @brief Accepts a sealed frame for transmission. On success the packet is
- * held by the bridge and the caller's reference is cleared. On failure the
- * packet stays with the caller and no completion follows.
+ * @brief Begins a frame on a binding. This takes a transmit record and a
+ * free transmit slot of the adapter, and starts an empty frame in that slot.
+ * The sender writes the frame through the functions of packet/frame.h and
+ * then calls NetBridgeTxCommit or NetBridgeTxAbort.
+ *
+ * A frame is open only inside one work item: the function that begins it
+ * commits or aborts it before it returns to the scheduler. Nothing waits with
+ * an adapter slot. One frame can be open at a time. If a frame is still open
+ * when this is called, its sender left it behind. That frame is aborted,
+ * logged and counted in TxBuildLeaks, and the call goes on.
+ *
+ * The frame may hold as many bytes as the adapter slot has room for, but no
+ * more than the MTU of the interface plus the Ethernet header. An append that
+ * passes that limit fails with OS_EBUFFER.
+ *
+ * @param binding     Adapter binding to send on. It is checked against the
+ *                    interface table here.
+ * @param packetClass Admission class of the frame.
+ * @param frameOut    Receives the empty frame. It is closed on failure.
+ * @return OS_EOK, OS_EBUSY if the interface has used its share of records,
+ *         only the control reserve is left or the adapter has no free slot,
+ *         OS_ENOENT if the interface is gone or the binding was detached or
+ *         replaced, OS_ENOTCONNECTED if the bridge is stopped or faulted or
+ *         the interface cannot send now, OS_EINVALPARAMS for a bad binding or
+ *         class, or another error of the adapter. Nothing is held on failure.
+ */
+__EXTERN oserr_t
+NetBridgeTxBegin(
+    _In_  NetBridge_t*           bridge,
+    _In_  const NetBindingRef_t* binding,
+    _In_  enum NetPacketClass    packetClass,
+    _Out_ NetFrame_t*            frameOut);
+
+/**
+ * @brief Hands the written frame to the adapter. The bytes that were written
+ * are sent, and the checksum request of the frame goes to the adapter with
+ * them. The frame object is closed whatever the result is.
+ *
+ * On success the completion function is called exactly once later, with the
+ * result of the adapter. On failure the frame has ended here: its adapter slot
+ * is given back, the completion function is never called, and the sender has
+ * nothing to abort.
+ *
+ * @param frame      The frame from NetBridgeTxBegin.
+ * @param completion Where the result of the transmit goes. It is copied.
+ * @return OS_EOK, OS_ENOENT if the frame is not the one the bridge has open,
+ *         OS_EINVALPARAMS for a frame shorter than the Ethernet header or a
+ *         completion without a function, OS_ENOTCONNECTED if the bridge was
+ *         faulted meanwhile, or the error of the adapter. The adapter reports
+ *         OS_ENOENT if the instance was replaced and OS_ENOTCONNECTED if it
+ *         cannot send now.
+ */
+__EXTERN oserr_t
+NetBridgeTxCommit(
+    _In_    NetBridge_t*                   bridge,
+    _InOut_ NetFrame_t*                    frame,
+    _In_    const NetBridgeTxCompletion_t* completion);
+
+/**
+ * @brief Gives up a frame from NetBridgeTxBegin. Its adapter slot is given
+ * back and nothing is reported later. The frame object is closed.
+ *
+ * @return OS_EOK, or OS_ENOENT if the frame is not the one the bridge has
+ *         open, in which case nothing changed.
+ */
+__EXTERN oserr_t
+NetBridgeTxAbort(
+    _In_    NetBridge_t* bridge,
+    _InOut_ NetFrame_t*  frame);
+
+/**
+ * @brief Sends a sealed frame: begins a frame on the binding, copies the
+ * packet into it and commits it. On success the packet is released and the
+ * caller's reference is cleared. On failure the packet stays with the caller
+ * and no completion follows.
+ *
+ * This is the path of senders that still build their frame as a packet. A
+ * sender that writes into the adapter slot uses NetBridgeTxBegin.
  *
  * @param frame Sealed frame, starting with the Ethernet header.
- * @param binding Adapter binding to send on. It is checked again when the frame
- *        runs. A frame whose binding has been detached or replaced in between
- *        is refused with OS_ENOENT and never reaches the adapter of a later
- *        binding.
+ * @param binding Adapter binding to send on.
  * @param packetClass Admission class of the frame.
  * @param completion Where the result of the transmit goes. It is copied.
- * @return OS_EOK, OS_ENOTCONNECTED if the bridge is stopped or faulted, OS_EBUSY
- *         if the interface has used its share or the pool has only the reserve left,
- *         OS_ENOENT for a stale packet reference, or OS_EINVALPARAMS for a bad
- *         packet, binding or class, or a completion without a function.
+ * @return OS_EOK, OS_ENOENT for a stale packet reference, OS_EINVALPARAMS for
+ *         a bad packet or a completion without a function, OS_EBUFFER for a
+ *         frame larger than the interface or the adapter slot allows, or a
+ *         status of NetBridgeTxBegin or NetBridgeTxCommit.
  */
 __EXTERN oserr_t
 NetBridgeTxEnqueue(
@@ -396,27 +479,12 @@ NetBridgeTxEnqueue(
     _In_    const NetBridgeTxCompletion_t* completion);
 
 /**
- * @brief Fills in the work source that hands queued frames to the adapters,
- * with the bridge as its context (see util/scheduler.h). One item is the frame
- * at the head of the egress list of the next interface in turn: it checks the
- * interface and size, acquires an adapter slot, copies the frame into it and
- * submits it. A busy adapter leaves the frame queued, and its interface has no
- * work until the retry time, which is the deadline of the source, or until a
- * transmit result has freed a slot. The quota and DeadlineEndsPass are left for
- * the caller to set.
- */
-__EXTERN void
-NetBridgeGetEgressSource(
-    _In_  NetBridge_t*          bridge,
-    _Out_ NetSchedulerSource_t* sourceOut);
-
-/**
  * @brief Fills in the work source that delivers transmit results, with the
  * bridge as its context (see util/scheduler.h). One item delivers one result to
  * the completion function, or retries one cancellation that failed earlier,
  * whose retry time is the deadline of the source. A record is freed only after
- * its result has been delivered and its adapter slot is settled. The quota and
- * DeadlineEndsPass are left for the caller to set.
+ * its result has been delivered or its adapter slot was given back. The quota
+ * and DeadlineEndsPass are left for the caller to set.
  */
 __EXTERN void
 NetBridgeGetTxResultSource(
@@ -430,14 +498,6 @@ NetBridgeGetTxResultSource(
  */
 __EXTERN void
 NetBridgeStopAdmission(
-    _In_ NetBridge_t* bridge);
-
-/**
- * @brief Completes every frame that has not reached the adapter yet with
- * OS_ECANCELLED. Frames the adapter already has run to their own result.
- */
-__EXTERN void
-NetBridgeCancelQueued(
     _In_ NetBridge_t* bridge);
 
 /**

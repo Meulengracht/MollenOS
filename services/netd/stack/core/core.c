@@ -518,7 +518,6 @@ NetCoreShutdown(
     // Commands that were accepted still run, and their completions are reported.
     NetGateClose(&core->SubmitGate);
     NetBridgeStopAdmission(core->Bridge);
-    NetBridgeCancelQueued(core->Bridge);
 
     // The output engine and the protocol modules stop taking new work and give
     // up what they hold. This happens once, on the first call. The engine goes

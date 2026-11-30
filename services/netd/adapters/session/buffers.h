@@ -243,9 +243,11 @@ NetBuffersUnregistered(
 /**
  * @brief Take a free slot from a registered pool in O(1) time.
  *
- * Clears the entire slot (including headroom and tailroom padding) so old frame
- * bytes never leak to the driver. Refuses to wrap a slot's 64-bit sequence back
- * to zero so stale leases can never match a reused slot.
+ * The slot memory is not cleared. It holds the bytes of the slot's last use,
+ * or zeros if the slot was never used. A TX caller must write every byte of
+ * the length it submits. An RX caller must only read the length the driver
+ * reported. Refuses to wrap a slot's 64-bit sequence back to zero so stale
+ * leases can never match a reused slot.
  * 
  * @param manager Buffer manager containing the pool.
  * @param direction TX or RX pool to allocate from.

@@ -38,7 +38,6 @@ add_service_target(netd ""
     sockets/socket.c
 
     stack/bridge/bridge.c
-    stack/bridge/egress.c
     stack/bridge/ports.c
     stack/bridge/rx.c
     stack/bridge/tx.c
@@ -74,6 +73,7 @@ add_service_target(netd ""
     stack/packet/checksum.c
     stack/packet/context.c
     stack/packet/cursor.c
+    stack/packet/frame.c
     stack/packet/metadata.c
     stack/packet/packet.c
     stack/packet/storage.c

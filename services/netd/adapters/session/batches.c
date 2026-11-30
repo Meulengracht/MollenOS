@@ -22,6 +22,7 @@
  * request. The registry sends the request over Gracht (registry/transport.c).
  */
 
+#include <ddk/utils.h>
 #include "session-private.h"
 
 static oserr_t
@@ -78,12 +79,22 @@ __ReleaseBatchLease(
     _In_ bool                 rx,
     _In_ struct AdapterLease* entry)
 {
+    oserr_t oserr;
+
     // Only newly acquired RX slots are released on prepare failure. TX frames
     // stay queued for the next batch attempt.
-    if (rx) {
-        (void)NetBuffersRelease(adapter->Buffers, &entry->Lease);
-        memset(entry, 0, sizeof(*entry));
+    if (!rx) {
+        return;
     }
+
+    // The lease record is cleared either way, so the slot is not posted. A
+    // slot that the pool did not take back is lost until the session closes.
+    oserr = NetBuffersRelease(adapter->Buffers, &entry->Lease);
+    if (oserr != OS_EOK) {
+        WARNING("NET-ADAPTER: device %u port %u: giving back RX slot %u after a failed batch failed: %u",
+                adapter->Device, adapter->Port, entry->Lease.Slot, oserr);
+    }
+    memset(entry, 0, sizeof(*entry));
 }
 
 oserr_t
@@ -160,7 +171,8 @@ NetAdapterFindBatch(
     _In_ uint64_t             id)
 {
     for (uint32_t i = 0; i < adapter->Window.Size; ++i) {
-        if (adapter->Window.Batches[i].Used && adapter->Window.Batches[i].Request.Value == id) {
+        if (adapter->Window.Batches[i].State != ADAPTER_BATCH_FREE &&
+            adapter->Window.Batches[i].Request.Value == id) {
             return &adapter->Window.Batches[i];
         }
     }

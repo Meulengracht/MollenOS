@@ -40,6 +40,7 @@
  * the request, which makes the record FREE again with a new generation.
  *
  *   FREE -> CHOOSING -> WAIT_NEIGHBOR or WAIT_CAPACITY -> (next attempt)
+ *                    -> CHOOSING                   (the bridge refused the frame)
  *                    -> COMMITTED -> FREE          (transmit result)
  *                                 -> CHOOSING      (the frame never left)
  *                                 -> COMMITTED_CANCELLED -> FREE
@@ -56,8 +57,8 @@ enum NetOutputRecordState {
     // transmit finishes or the retry time has passed.
     NET_OUTPUT_RECORD_WAIT_CAPACITY,
     // The request has no choice it can use and chooses as soon as it runs. A
-    // new request starts here, and a request whose commit was voided comes
-    // back here.
+    // new request starts here. A request whose commit was voided, or whose
+    // frame the bridge refused, comes back here.
     NET_OUTPUT_RECORD_CHOOSING,
     // The bridge has the frame and the request waits for the transmit result.
     NET_OUTPUT_RECORD_COMMITTED,
@@ -269,6 +270,27 @@ NetOutputPark(
     _In_ NetOutputRecord_t*        record,
     _In_ enum NetOutputRecordState state,
     _In_ uint64_t                  now);
+
+/**
+ * @brief Internal to the engine (output.c). Lets a request choose again
+ * after Transmit refused its frame with a status that says the frame never
+ * left: the binding it was built for is gone (OS_ENOENT) or cannot send
+ * (OS_ENOTCONNECTED). The request moves to CHOOSING with a new wait time, and
+ * the reselection is counted against MaxReselections.
+ *
+ * @param slot   Slot of the request that is being attempted.
+ * @param status The status Transmit returned.
+ * @return true if the request lives on and chooses again. false if the
+ *         status is another one, the engine is quiesced or the request has
+ *         used up its reselections. The request is unchanged then, and the
+ *         attempt fails with the status.
+ */
+bool
+NetOutputChooseAgainAfterRefusal(
+    _In_ NetOutput_t* output,
+    _In_ uint32_t     slot,
+    _In_ oserr_t      status,
+    _In_ uint64_t     now);
 
 /**
  * @brief Internal to the engine (output.c). Reads the class and the length of

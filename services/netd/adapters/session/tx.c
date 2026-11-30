@@ -23,6 +23,7 @@
  */
 
 #include <os/osdefs.h>
+#include <ddk/utils.h>
 #include "session-private.h"
 
 /**
@@ -87,7 +88,7 @@ __AdapterCanTransmit(
 {
     // Transmit is allowed only when the adapter is actively running, no stop or
     // close has been asked for, and the physical link is up.
-    return adapter->State == NET_ADAPTER_RUNNING && !adapter->Intent.StopRequested &&
+    return adapter->State == NET_ADAPTER_RUNNING && adapter->Intent.Stop == ADAPTER_STOP_NONE &&
            !adapter->Intent.CloseRequested && adapter->Link.status == CTT_NETADAPTER_LINK_STATUS_UP;
 }
 
@@ -98,6 +99,7 @@ NetAdapterTxAcquire(
 {
     NetBufferLease_t lease;
     NetBufferView_t  view;
+    oserr_t          released;
     oserr_t          oserr;
 
     if (!adapter || !packetOut) {
@@ -124,7 +126,11 @@ NetAdapterTxAcquire(
     // Resolve the CPU pointer for the slot. Release the lease if lookup fails.
     oserr = NetBuffersView(adapter->Buffers, &lease, &view);
     if (oserr != OS_EOK) {
-        NetBuffersRelease(adapter->Buffers, &lease);
+        released = NetBuffersRelease(adapter->Buffers, &lease);
+        if (released != OS_EOK) {
+            WARNING("NET-ADAPTER: device %u port %u: giving back TX slot %u without a view failed: %u",
+                    adapter->Device, adapter->Port, lease.Slot, released);
+        }
         memset(packetOut, 0, sizeof(NetAdapterTxPacket_t));
         return oserr;
     }

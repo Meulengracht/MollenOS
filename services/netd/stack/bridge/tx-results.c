@@ -129,8 +129,7 @@ __TxResultHasWork(
     NetBridge_t* bridge = context;
     uint32_t     recordIndex;
 
-    return NetRingGetCount(&bridge->TxLocalResults) != 0 ||
-           NetRingGetCount(&bridge->TxAdapterResults) != 0 ||
+    return NetRingGetCount(&bridge->TxAdapterResults) != 0 ||
            __CancelPendingDue(bridge, now, &recordIndex);
 }
 
@@ -157,7 +156,7 @@ __TxResultNextDeadline(
 
 // Delivers one transmit result to the completion function, or retries one
 // cancellation that failed earlier. A record is freed only after its result
-// has been delivered and its adapter slot is settled.
+// has been delivered or its adapter slot was given back.
 static void
 __TxResultRunOne(
     _In_ void*    context,
@@ -168,35 +167,27 @@ __TxResultRunOne(
     uint32_t             recordIndex;
     oserr_t              status;
 
-    // A cancel that failed earlier is tried again first, since the record
-    // cannot finish before the slot is settled. A cancel that works moves the
-    // record to the local results with the status it already has.
+    // A cancel that failed earlier is tried again first. The sender of that
+    // frame was told when the frame was given up, so a cancel that works only
+    // frees the record.
     if (__CancelPendingDue(bridge, now, &recordIndex)) {
-        NetBridgeTxCancelAdapterSlot(bridge, recordIndex, bridge->Tx[recordIndex].LocalStatus, now);
+        NetBridgeTxCancelAdapterSlot(bridge, recordIndex, now + bridge->Config.RetryNanoseconds);
         return;
     }
 
-    // Results of frames that never reached the adapter come before the
-    // results of the adapter.
-    if (NetRingPop(&bridge->TxLocalResults, &recordIndex)) {
-        record = &bridge->Tx[recordIndex];
-        status = record->LocalStatus;
-    } else if (NetRingPop(&bridge->TxAdapterResults, &recordIndex)) {
-        record = &bridge->Tx[recordIndex];
-        if (record->State != NET_BRIDGE_TX_SUBMITTED) {
-            ERROR("NET-BRIDGE: transmit record %u has an adapter result in state %u",
-                  recordIndex, (uint32_t)record->State);
-            NetBridgeFault(bridge, "transmit result for a record that was not submitted");
-            return;
-        }
-        status = (oserr_t)atomic_load_explicit(&record->AdapterStatus, memory_order_relaxed);
-    } else {
+    if (!NetRingPop(&bridge->TxAdapterResults, &recordIndex)) {
         return;
     }
 
-    // A freed adapter slot is progress, so a busy adapter of that interface is
-    // tried at once.
-    NetBridgeEgressSlotFreed(bridge, record->Binding.Interface.Slot);
+    record = &bridge->Tx[recordIndex];
+    if (record->State != NET_BRIDGE_TX_SUBMITTED) {
+        ERROR("NET-BRIDGE: transmit record %u has an adapter result in state %u",
+              recordIndex, (uint32_t)record->State);
+        NetBridgeFault(bridge, "transmit result for a record that was not submitted");
+        return;
+    }
+    status = (oserr_t)atomic_load_explicit(&record->AdapterStatus, memory_order_relaxed);
+
     bridge->Worker.TxResults++;
     record->Completion.Function(record->Completion.Context, record->Completion.Cookie, status);
     NetBridgeTxFree(bridge, recordIndex);

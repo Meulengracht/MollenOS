@@ -134,8 +134,17 @@ The adapter queue separately tracks local responsibility:
 | `ADAPTER_LEASE_FREE` | No active local packet for this slot. |
 
 A `PREPARED` queue entry is not proof of driver admission. Buffer state, admission
-and completion checks still decide whether it can be reused. Pool slots are
-zeroed when taken for a new lease, including padding.
+and completion checks still decide whether it can be reused.
+
+A pool is zero when it is created. After that netd never clears a slot, so a
+slot taken for a new lease still holds the bytes of its last use. A pool
+belongs to one session, which means those bytes are frames the same driver
+was handed or wrote itself. Three rules keep them from going anywhere else:
+
+- A TX caller writes every byte of the length it submits.
+- The driver writes its own header in the headroom and the padding of a
+  short frame before the device reads them.
+- An RX consumer reads only the length the driver reported.
 
 ## Batches, completion records and available capacity
 

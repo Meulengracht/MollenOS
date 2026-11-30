@@ -19,6 +19,8 @@
  *
  * This module has no dependency on the IPC transport itself. That keeps it
  * easy to drive either from the Gracht client loop or directly from host tests.
+ * It logs why a session fails or is quarantined through ddk/utils.h, which the
+ * host tests replace with a log capture.
  *
  * How the files fit together:
  *   session.c           - Session startup, capability checks, pool sizing, state changes, and replies.
@@ -449,7 +451,9 @@ typedef struct NetAdapterTxChecksum {
  * Packets are not reference counted. Do not copy this struct or access it from
  * multiple threads at once. Data points to the start of the Ethernet header, and
  * Capacity covers the writable frame area (excluding any private device headroom
- * or tailroom). Data remains valid until a successful NetAdapterTxSubmit or
+ * or tailroom). The frame area is not cleared and may hold the bytes of an
+ * earlier frame, so write every byte of the length that is submitted. Data
+ * remains valid until a successful NetAdapterTxSubmit or
  * NetAdapterTxCancel clears the struct. Checksum starts zeroed. Set it before
  * submitting to have a checksum filled in, see NetAdapterTxChecksum_t. Treat
  * Private as opaque.

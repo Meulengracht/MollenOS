@@ -30,12 +30,10 @@
  *   rx.c           received buffers: the receive hook, handing them to
  *                  the packet layer, and the return work source that gives
  *                  them back to the adapter
- *   tx.c           the transmit records: taking, submitting, finishing,
- *                  cancelling and freeing one, its cookie, and the admission
- *                  of frames
- *   egress.c       frames that wait for an adapter: the egress work source,
- *                  which picks the next frame and hands it to the adapter,
- *                  and cancelling the frames that still wait
+ *   tx.c           the transmit records and the frames that are written
+ *                  into an adapter slot: admission, beginning a frame,
+ *                  committing or aborting it, cancelling its adapter slot,
+ *                  freeing the record, and its cookie
  *   tx-results.c   the transmit result hook, and the result work source
  *                  that delivers results, retries a failed cancel and frees a
  *                  transmit record
@@ -51,7 +49,6 @@
 
 #include "bridge.h"
 #include "../util/gate.h"
-#include "../util/indexlist.h"
 #include "../util/ring.h"
 #include "../util/slot.h"
 #include "../util/testhook.h"
@@ -97,15 +94,14 @@ typedef struct NetBridgeRxRecord {
 // stack worker reads and writes it. See NetBridgeTxRecord_t.
 enum NetBridgeTxState {
     NET_BRIDGE_TX_FREE = 0,
-    // In an egress list, waiting for an adapter slot.
-    NET_BRIDGE_TX_QUEUED,
+    // The record has an adapter slot, and its frame is being written into it
+    // (NetBridgeTxBegin). A commit or an abort follows in the same work item.
+    NET_BRIDGE_TX_BUILDING,
     // The adapter took the frame. Its result comes through TxAdapterResults.
     NET_BRIDGE_TX_SUBMITTED,
-    // The frame ended without a result of the adapter. Its status waits in
-    // TxLocalResults.
-    NET_BRIDGE_TX_DONE,
-    // The frame ended, but its adapter slot could not be cancelled yet. The
-    // cancel is tried again (NetBridgeTxCancelAdapterSlot).
+    // The frame was given up, but its adapter slot could not be cancelled yet.
+    // The cancel is tried again (NetBridgeTxCancelAdapterSlot). The sender was
+    // already told, so nothing is reported when the cancel works.
     NET_BRIDGE_TX_CANCEL_PENDING,
     // The generation was used up. The record is never reused.
     NET_BRIDGE_TX_RETIRED
@@ -115,7 +111,8 @@ enum NetBridgeTxState {
 // kept in the identity of the record. See NetBridgeTxRecord_t.
 enum NetBridgeTxPhase {
     NET_BRIDGE_TX_PHASE_IDLE = 0,
-    NET_BRIDGE_TX_PHASE_QUEUED,
+    // The frame is being written. No result can be valid yet.
+    NET_BRIDGE_TX_PHASE_BUILDING,
     // The adapter identity is stored and Submit is about to be, or is being,
     // called. A result may already arrive in this phase.
     NET_BRIDGE_TX_PHASE_SUBMITTING,
@@ -132,24 +129,24 @@ enum NetBridgeTxPhase {
 #define NET_BRIDGE_TX_IDENTITY_PHASE_MASK  (7ULL << NET_BRIDGE_TX_IDENTITY_PHASE_SHIFT)
 
 /**
- * @brief One frame on its way to an adapter, from NetBridgeTxEnqueue until its
+ * @brief One frame on its way to an adapter, from NetBridgeTxBegin until its
  * result has been delivered to the completion function. Only tx.c changes the
- * state, the phase and the counters of a record. egress.c picks the record
- * that goes to the adapter next, and tx-results.c delivers the results.
+ * state, the phase and the counters of a record. tx-results.c delivers the
+ * results.
  *
  * A record has two states, because the two sides need different things:
- *   State     is where the record is for the stack worker: queued, with the
- *             adapter, done, waiting for a cancel. Only the stack worker reads
- *             and writes it, so it is a plain field.
+ *   State     is where the record is for the stack worker: being written,
+ *             with the adapter, waiting for a cancel. Only the stack worker
+ *             reads and writes it, so it is a plain field.
  *   Identity  holds the phase, the generation of the current use and the
  *             result flag in one atomic. The hook side must check the
  *             generation and the phase and set the flag in one compare and
  *             exchange, so a late or repeated result is never taken twice.
  *             Only the stack worker changes the phase and the generation, with
  *             release ordering, and only the hook side sets the flag.
- * The phase moves QUEUED, SUBMITTING, then SUBMITTED or FAILED, and back to
- * IDLE when the record is freed. The state follows the same steps, but also
- * tells the stack worker where the result waits.
+ * The phase moves BUILDING, SUBMITTING, then SUBMITTED or FAILED, and back to
+ * IDLE when the record is freed. A frame that is aborted goes from BUILDING
+ * straight back to IDLE.
  */
 typedef struct NetBridgeTxRecord {
     atomic_uint_least64_t Identity;
@@ -157,8 +154,8 @@ typedef struct NetBridgeTxRecord {
     // pushes the record to TxAdapterResults.
     atomic_int_least32_t  AdapterStatus;
 
-    // Written by the stack worker before the SUBMITTING phase is published, and
-    // read by the hook side. They are atomics, because a late repeated
+    // Written by the stack worker before the adapter is asked for a slot, which
+    // is before the SUBMITTING phase is published, and read by the hook side. They are atomics, because a late repeated
     // result of an earlier use can read them while the record is being reused.
     atomic_uint_least32_t Device;
     atomic_uint_least32_t Port;
@@ -166,14 +163,14 @@ typedef struct NetBridgeTxRecord {
 
     // Stack worker only.
     enum NetBridgeTxState   State;
-    NetPacketRef_t          Frame;
     NetBindingRef_t         Binding;
     enum NetPacketClass     Class;
-    // Where the result goes, as the caller of NetBridgeTxEnqueue named it.
+    // Where the result goes, as the caller of NetBridgeTxCommit named it. It
+    // is set by a commit that works, so only a SUBMITTED record has one.
     NetBridgeTxCompletion_t Completion;
+    // The adapter slot of the frame.
     NetAdapterTxPacket_t    Token;
-    // The status of a frame that ended without a result of the adapter.
-    oserr_t                 LocalStatus;
+    // When a failed cancel is tried again (NET_BRIDGE_TX_CANCEL_PENDING).
     uint64_t                RetryAt;
 } NetBridgeTxRecord_t;
 
@@ -321,26 +318,22 @@ struct NetBridge {
     uint32_t                    TxDataInUse[NET_BRIDGE_MAX_INTERFACES];
     uint32_t                    TxControlInUse[NET_BRIDGE_MAX_INTERFACES];
     uint32_t                    TxCancelPending;
-    // Frames waiting for the adapter, one first-in first-out list per interface
-    // slot and packet class. An interface whose adapter is busy is skipped until
-    // its own retry time, so it cannot hold up the others, and each interface
-    // keeps its order. EgressLinks has one entry per transmit record and holds
-    // the place of the record in its list. A record is in one list at most.
-    NetIndexList_t              Egress[NET_BRIDGE_MAX_INTERFACES][NET_PACKET_CLASS_COUNT];
-    NetIndexLink_t*             EgressLinks;
-    // True if the last frame taken from the interface was a control frame.
-    bool                        EgressLastControl[NET_BRIDGE_MAX_INTERFACES];
-    uint64_t                    EgressBusyUntil[NET_BRIDGE_MAX_INTERFACES];
-    // The interface slot that is looked at first, so interfaces take turns.
-    uint32_t                    EgressNextInterfaceSlot;
-    // Transmit records whose result is ready for the completion function,
-    // in two queues by who made the result. The hook side pushes the
-    // results the adapter reported. The stack worker pushes the results of
-    // frames that never reached the adapter, such as a frame whose interface
-    // was gone.
+    // The record of the frame that is being written, or
+    // NET_BRIDGE_TX_NO_RECORD. One frame can be open at a time, and it is
+    // committed or aborted before its work item ends.
+    uint32_t                    TxOpenRecord;
+    // Transmit records whose result the adapter reported and that wait for
+    // the completion function. The hook side pushes them.
     NetRing_t                   TxAdapterResults;
-    NetRing_t                   TxLocalResults;
 };
+
+// The value of NetBridge_t.TxOpenRecord while no frame is being written.
+#define NET_BRIDGE_TX_NO_RECORD UINT32_MAX
+
+// A retry time that is already due. A cancel that fails outside a work source
+// has no clock at hand, so the result work source tries it again on its next
+// run and sets a real retry time if it fails again.
+#define NET_BRIDGE_RETRY_AT_ONCE 0ULL
 
 /**
  * Reading and writing the identity of a transmit record (see
@@ -641,55 +634,21 @@ NetBridgeTxSplitCookie(
     _Out_ uint32_t* recordIndexOut);
 
 /**
- * @brief Ends a transmit that has no result of the adapter. The frame is
- * released, the status is stored and the record waits in TxLocalResults for
- * delivery. Stack worker only (tx.c).
- */
-void
-NetBridgeTxFinishLocal(
-    _In_ NetBridge_t* bridge,
-    _In_ uint32_t     recordIndex,
-    _In_ oserr_t      status);
-
-/**
- * @brief Gives the adapter slot of a transmit record back without sending it,
- * and ends the transmit with status (see NetBridgeTxFinishLocal). If the
- * cancel fails, the frame is released and the record waits in the
- * NET_BRIDGE_TX_CANCEL_PENDING state with the status. The result work source
- * then calls this again after the retry delay. Stack worker only (tx.c).
+ * @brief Gives the adapter slot of a transmit record back without sending
+ * its frame, and frees the record. The sender was told that the frame ended
+ * before this is called, so nothing is reported. If the cancel fails, the
+ * record keeps its slot and waits in the NET_BRIDGE_TX_CANCEL_PENDING state.
+ * The result work source then calls this again at retryAt. Stack worker only
+ * (tx.c).
+ *
+ * @param retryAt When a failed cancel is tried again: a time, or
+ *        NET_BRIDGE_RETRY_AT_ONCE.
  */
 void
 NetBridgeTxCancelAdapterSlot(
     _In_ NetBridge_t* bridge,
     _In_ uint32_t     recordIndex,
-    _In_ oserr_t      status,
-    _In_ uint64_t     now);
-
-/**
- * @brief Publishes the SUBMITTING phase of a transmit record, whose adapter
- * identity and token are filled in. From here the hook side accepts a result.
- * Stack worker only (tx.c).
- *
- * @return The cookie to hand to Submit.
- */
-uint64_t
-NetBridgeTxBeginSubmit(
-    _In_ NetBridge_t* bridge,
-    _In_ uint32_t     recordIndex);
-
-/**
- * @brief Records the outcome of Submit. On success the record waits for the
- * result of the adapter, and its frame is released. On failure the adapter
- * slot is cancelled and the transmit ends with submitStatus (see
- * NetBridgeTxCancelAdapterSlot). If a result arrived although Submit failed,
- * the bridge is faulted and the record is kept. Stack worker only (tx.c).
- */
-void
-NetBridgeTxEndSubmit(
-    _In_ NetBridge_t* bridge,
-    _In_ uint32_t     recordIndex,
-    _In_ oserr_t      submitStatus,
-    _In_ uint64_t     now);
+    _In_ uint64_t     retryAt);
 
 /**
  * @brief Gives a transmit record back after its result was delivered, unless
@@ -699,36 +658,6 @@ void
 NetBridgeTxFree(
     _In_ NetBridge_t* bridge,
     _In_ uint32_t     recordIndex);
-
-/**
- * @brief Sets up the empty egress lists of a new bridge (egress.c).
- */
-void
-NetBridgeEgressInit(
-    _In_ NetBridge_t* bridge);
-
-/**
- * @brief Adds a transmit record to the end of the egress list of its interface
- * and packet class. Stack worker only (egress.c).
- *
- * @param interfaceSlot The slot of the interface (NetInterfaceRef_t.Slot).
- * @param recordIndex   The index of the transmit record.
- */
-void
-NetBridgeEgressAppend(
-    _In_ NetBridge_t* bridge,
-    _In_ uint32_t     interfaceSlot,
-    _In_ uint32_t     recordIndex);
-
-/**
- * @brief Tells the egress source that an adapter slot of an interface became
- * free, so a busy adapter of that interface is tried again at once. Stack
- * worker only (egress.c).
- */
-void
-NetBridgeEgressSlotFreed(
-    _In_ NetBridge_t* bridge,
-    _In_ uint32_t     interfaceSlot);
 
 #ifdef NET_CORE_TEST_HOOKS
 /**

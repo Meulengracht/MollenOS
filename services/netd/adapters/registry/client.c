@@ -148,6 +148,36 @@ __FindSession(
     return entry;
 }
 
+// Hands an event of the driver to the session core. A stale event changes
+// nothing and is answered with OS_ENOENT. An event that breaks a rule fails
+// the session, and the session core logs the rule. That leaves one answer to
+// report here: an event the session core does not know.
+static void
+__DeliverEvent(
+    _In_ struct AdapterEntry*     entry,
+    _In_ const NetAdapterEvent_t* event)
+{
+    oserr_t oserr;
+
+    oserr = NetAdapterEvent(entry->Adapter, entry->Driver, event, entry->Now);
+    if (oserr == OS_EINVALPARAMS) {
+        ERROR("NET-ADAPTER: device %u port %u: the session core does not know event %u",
+              entry->Device, entry->Port, (uint32_t)event->Operation);
+    }
+}
+
+// Fails the session of a port whose driver sent more records than one event
+// may carry. The records are not read.
+static void
+__RejectOversizedEvent(
+    _In_ struct AdapterEntry* entry,
+    _In_ uint32_t             count)
+{
+    ERROR("NET-ADAPTER: device %u port %u: the driver sent an event with %u records, a batch holds %u",
+          entry->Device, entry->Port, count, NET_ADAPTER_BATCH_MAX);
+    NetAdapterSetProtocolError(entry->Adapter);
+}
+
 void
 ctt_netadapter_event_batch_admitted_invocation(
         gracht_client_t*                       client,
@@ -168,7 +198,7 @@ ctt_netadapter_event_batch_admitted_invocation(
     // Generated decoder arrays are temporary and only valid during this callback.
     // Check count first, then copy the records into NetAdapterEvent_t.
     if (count > NET_ADAPTER_BATCH_MAX) {
-        NetAdapterSetProtocolError(entry->Adapter);
+        __RejectOversizedEvent(entry, count);
         return;
     }
     
@@ -184,7 +214,7 @@ ctt_netadapter_event_batch_admitted_invocation(
     if (count) {
         memcpy(event.Admissions, records, count * sizeof(*records));
     }
-    (void)NetAdapterEvent(entry->Adapter, entry->Driver, &event, entry->Now);
+    __DeliverEvent(entry, &event);
 }
 
 void
@@ -205,7 +235,7 @@ ctt_netadapter_event_completions_invocation(
     
     // Copy completion records out before the generated decoder buffer disappears.
     if (count > NET_ADAPTER_BATCH_MAX) {
-        NetAdapterSetProtocolError(entry->Adapter);
+        __RejectOversizedEvent(entry, count);
         return;
     }
     event = (NetAdapterEvent_t){
@@ -218,7 +248,7 @@ ctt_netadapter_event_completions_invocation(
     if (count) {
         memcpy(event.Completions, records, count * sizeof(*records));
     }
-    (void)NetAdapterEvent(entry->Adapter, entry->Driver, &event, entry->Now);
+    __DeliverEvent(entry, &event);
 }
 
 void
@@ -251,7 +281,7 @@ ctt_netadapter_event_drain_end_invocation(
         .Highest = highest,
         .Progress = *progress
     };
-    (void)NetAdapterEvent(entry->Adapter, entry->Driver, &event, entry->Now);
+    __DeliverEvent(entry, &event);
 }
 
 void
@@ -276,7 +306,7 @@ ctt_netadapter_event_ack_progress_invocation(
         .Ack = *ack,
         .Progress = *progress
     };
-    (void)NetAdapterEvent(entry->Adapter, entry->Driver, &event, entry->Now);
+    __DeliverEvent(entry, &event);
 }
 
 void
@@ -286,8 +316,19 @@ ctt_netadapter_event_link_changed_invocation(
         const struct ctt_netadapter_link*    link)
 {
     struct AdapterEntry* entry = __FindSession(client, session);
-    if (entry) {
-        (void)NetAdapterLinkChanged(entry->Adapter, entry->Driver, session, link);
+    oserr_t              oserr;
+
+    if (!entry) {
+        return;
+    }
+
+    // A report for a session that is closing or gone is answered with
+    // OS_ENOENT and changes nothing. A report that breaks a rule fails the
+    // session, and the session core logs the rule.
+    oserr = NetAdapterLinkChanged(entry->Adapter, entry->Driver, session, link);
+    if (oserr == OS_EINVALPARAMS) {
+        ERROR("NET-ADAPTER: device %u port %u: the driver sent a link change without a link report",
+              entry->Device, entry->Port);
     }
 }
 
@@ -298,10 +339,14 @@ ctt_netadapter_event_fault_invocation(
         const struct ctt_netadapter_fault*   fault)
 {
     struct AdapterEntry* entry = __FindSession(client, session);
-    (void)fault;
-    
-    // Driver reported a fatal fault on this session. Start an orderly close.
-    if (entry) {
-        NetAdapterClose(entry->Adapter);
+
+    if (!entry) {
+        return;
     }
+
+    // Driver reported a fatal fault on this session. Start an orderly close.
+    ERROR("NET-ADAPTER: device %u port %u: the driver reported fault %u in operation %u, batch %llu, "
+          "closing the session",
+          entry->Device, entry->Port, fault->status, fault->operation_id, (unsigned long long)fault->batch_id);
+    NetAdapterClose(entry->Adapter);
 }

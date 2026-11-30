@@ -669,10 +669,30 @@ __WakeCapacityWaits(
     }
 }
 
+// Tells if a status says that a frame never left: the binding it was built
+// for is gone (OS_ENOENT) or not usable (OS_ENOTCONNECTED). The request may
+// then send again without the risk of a second copy on the wire.
+static bool
+__IsNeverLeftStatus(
+    _In_ oserr_t status)
+{
+    return status == OS_ENOENT || status == OS_ENOTCONNECTED;
+}
+
+// Tells if a request may choose again now: the engine still takes work and
+// the request has reselections left.
+static bool
+__HasReselectionsLeft(
+    _In_ NetOutput_t*             output,
+    _In_ const NetOutputRecord_t* record)
+{
+    return output->State == NET_OUTPUT_ENGINE_ACCEPTING &&
+           record->Reselections < output->Config.MaxReselections;
+}
+
 // Tells if a transmit result voids the commit of a request. That takes a
-// status that says the frame never left: the binding it was built for is gone
-// (OS_ENOENT) or not usable (OS_ENOTCONNECTED). A request that was cancelled,
-// an engine that is quiesced, and a request that has used up its reselections
+// status that says the frame never left. A request that was cancelled, an
+// engine that is quiesced, and a request that has used up its reselections
 // take the result as final instead.
 static bool
 __MayChooseAgain(
@@ -680,12 +700,33 @@ __MayChooseAgain(
     _In_ const NetOutputRecord_t* record,
     _In_ oserr_t                  status)
 {
-    if (status != OS_ENOENT && status != OS_ENOTCONNECTED) {
+    return __IsNeverLeftStatus(status) &&
+           record->State == NET_OUTPUT_RECORD_COMMITTED &&
+           __HasReselectionsLeft(output, record);
+}
+
+bool
+NetOutputChooseAgainAfterRefusal(
+    _In_ NetOutput_t* output,
+    _In_ uint32_t     slot,
+    _In_ oserr_t      status,
+    _In_ uint64_t     now)
+{
+    NetOutputRecord_t* record = &output->Records[slot];
+
+    if (!__IsNeverLeftStatus(status) || !__HasReselectionsLeft(output, record)) {
         return false;
     }
-    return output->State == NET_OUTPUT_ENGINE_ACCEPTING &&
-           record->State == NET_OUTPUT_RECORD_COMMITTED &&
-           record->Reselections < output->Config.MaxReselections;
+
+    // Nothing was committed, so there is no commit to void. The request only
+    // gets a new wait time and chooses from scratch on its next run.
+    record->Reselections++;
+    record->State = NET_OUTPUT_RECORD_CHOOSING;
+    record->Deadline = now + output->Config.WaitNanoseconds;
+    output->Stats.FramesRefused++;
+    WARNING("NET-OUTPUT: the bridge refused the frame of request slot %u (reselection %u of %u): %u",
+            slot, record->Reselections, output->Config.MaxReselections, status);
+    return true;
 }
 
 void

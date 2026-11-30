@@ -23,6 +23,7 @@
  * the pool. It also cancels the TX frames that were queued but never sent.
  */
 
+#include <ddk/utils.h>
 #include "session-private.h"
 
 static bool
@@ -203,6 +204,7 @@ NetAdapterCancelQueued(
     _In_ NetAdapterSession_t* adapter)
 {
     struct AdapterQueue* tx = &adapter->Queues[NET_ADAPTER_TX];
+    oserr_t              oserr;
 
     if (!tx->Leases) {
         return;
@@ -210,10 +212,17 @@ NetAdapterCancelQueued(
     
     // Only cancel frames still waiting in the local queue. Frames already packed
     // into batches (PREPARED) stay untouched until completed or session close.
+    // A frame that cannot be released keeps its slot, and the others still go.
     for (uint32_t i = 0; i < tx->Slots; ++i) {
         struct AdapterLease* entry = &tx->Leases[i];
-        if (entry->State == ADAPTER_LEASE_QUEUED) {
-            (void)NetAdapterReleaseLease(adapter, entry, OS_ECANCELLED, false);
+        if (entry->State != ADAPTER_LEASE_QUEUED) {
+            continue;
+        }
+
+        oserr = NetAdapterReleaseLease(adapter, entry, OS_ECANCELLED, false);
+        if (oserr != OS_EOK) {
+            WARNING("NET-ADAPTER: device %u port %u: cancelling the queued frame in TX slot %u failed: %u",
+                    adapter->Device, adapter->Port, i, oserr);
         }
     }
 }

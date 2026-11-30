@@ -157,9 +157,8 @@ __IsValidConfig(
     return __IsValidBackend(&config->Backend);
 }
 
-// Allocates the receive and transmit records, and the free list and the
-// egress list links of the transmit records. On failure the caller frees what
-// was allocated.
+// Allocates the receive and transmit records, and the free list of the
+// transmit records. On failure the caller frees what was allocated.
 static oserr_t
 __AllocateRecords(
     _In_ NetBridge_t*             bridge,
@@ -177,11 +176,6 @@ __AllocateRecords(
 
     bridge->TxFree = calloc(config->TxRecords, sizeof(uint32_t));
     if (bridge->TxFree == NULL) {
-        return OS_EOOM;
-    }
-
-    bridge->EgressLinks = calloc(config->TxRecords, sizeof(NetIndexLink_t));
-    if (bridge->EgressLinks == NULL) {
         return OS_EOOM;
     }
     return OS_EOK;
@@ -222,11 +216,7 @@ __CreateQueues(
         return oserr;
     }
 
-    oserr = NetRingInit(&bridge->TxAdapterResults, config->TxRecords);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    return NetRingInit(&bridge->TxLocalResults, config->TxRecords);
+    return NetRingInit(&bridge->TxAdapterResults, config->TxRecords);
 }
 
 // Frees the records, the queues and the bridge. Also used for a bridge that
@@ -239,14 +229,12 @@ __FreeBridge(
     free(bridge->Rx);
     free(bridge->Tx);
     free(bridge->TxFree);
-    free(bridge->EgressLinks);
     NetRingDestroy(&bridge->Lifecycle);
     NetRingDestroy(&bridge->RxReady);
     NetRingDestroy(&bridge->RxFree);
     NetRingDestroy(&bridge->RxDropped);
     NetRingDestroy(&bridge->RxDroppedRetry);
     NetRingDestroy(&bridge->TxAdapterResults);
-    NetRingDestroy(&bridge->TxLocalResults);
     free(bridge);
 }
 
@@ -299,7 +287,6 @@ NetBridgeCreate(
     NetBridgePortsInit(bridge);
     NetBridgeRxInit(bridge);
     NetBridgeTxInit(bridge);
-    NetBridgeEgressInit(bridge);
 
     *bridgeOut = bridge;
     return OS_EOK;

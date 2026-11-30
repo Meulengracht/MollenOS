@@ -27,7 +27,8 @@
  *
  * Every step reports with a status. Step 2 and step 5 can also find that the
  * request has to wait. The attempt then parks the request itself and counts
- * as a success, because the request lives on.
+ * as a success, because the request lives on. The same holds when step 5
+ * finds that the binding of the choice is gone and the request chooses again.
  */
 
 #include "output-private.h"
@@ -323,8 +324,9 @@ release:
 // Step 5. Hands the frame to the bridge, bound to the binding of the choice.
 // A frame that the bridge does not take is released here.
 // Returns OS_EOK if the request lives on: the bridge took the frame and the
-// request is COMMITTED, or the bridge had no room and the request is parked
-// for it. Any other status is the reason the frame cannot be sent.
+// request is COMMITTED, the bridge had no room and the request is parked for
+// it, or the binding was gone and the request chooses again. Any other status
+// is the reason the frame cannot be sent.
 static oserr_t
 __TransmitFrame(
     _In_    NetOutput_t*    output,
@@ -352,6 +354,12 @@ __TransmitFrame(
     __ReleaseTemporary(output, frame, "an unsent frame");
     if (oserr == OS_EBUSY) {
         NetOutputPark(output, record, NET_OUTPUT_RECORD_WAIT_CAPACITY, now);
+        return OS_EOK;
+    }
+
+    // The binding was detached, replaced or cannot send, and the tables may
+    // not show it yet. The frame never left, so another choice can be tried.
+    if (NetOutputChooseAgainAfterRefusal(output, slot, oserr, now)) {
         return OS_EOK;
     }
     return oserr;
