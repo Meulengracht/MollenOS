@@ -89,10 +89,14 @@ ctt_netadapter_open_invocation(
     device = VirtioNetFindDevice(deviceId);
     if (device == NULL || port) {
         status = OS_ENOENT;
-    } else if (features) {
+    } else if (features & ~device->Info.supported_features) {
+        // Only features the device offers may be enabled.
         status = OS_ENOTSUPPORTED;
     } else if (device->Session.Active && device->Session.Owner != message->client) {
         status = OS_EBUSY;
+    } else if (device->Session.Active && device->Session.Features != features) {
+        // A changed request is not a retry of the open that made the session.
+        status = OS_EINVALPARAMS;
     } else if (!device->Session.Active && g_nextSession == UINT64_MAX) {
         status = OS_EOVERFLOW;
     }
@@ -126,12 +130,13 @@ ctt_netadapter_open_invocation(
                     VirtioNetGeneration()
                 };
             device->Session.State = VIRTIO_NET_OPENED;
+            device->Session.Features = features;
         }
         identity = device->Session.Identity;
         link = device->Link;
     }
 
-    ctt_netadapter_open_response(message, status, &identity, 0, &link);
+    ctt_netadapter_open_response(message, status, &identity, status == OS_EOK ? features : 0, &link);
     VirtioNetUnlock();
 }
 

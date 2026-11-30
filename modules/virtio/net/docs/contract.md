@@ -6,9 +6,9 @@
 
 Generated server bindings call the handlers in [requests.c](../requests.c).
 Each handler resolves the device/session under the module lock. netd emits
-requests through [adapters/requests.c](../../../../services/netd/adapters/requests.c)
+requests through [adapters/registry/transport.c](../../../../services/netd/adapters/registry/transport.c)
 and handles directed events through
-[adapters/client.c](../../../../services/netd/adapters/client.c).
+[adapters/registry/client.c](../../../../services/netd/adapters/registry/client.c).
 
 | Contract operation | Driver implementation | Connection to netd |
 | --- | --- | --- |

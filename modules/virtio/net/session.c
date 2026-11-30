@@ -44,13 +44,16 @@ VirtioNetAcknowledge(
 }
 
 // Save one completion in the journal and make the packet slot available again.
-// The client can read the saved result if its notification is lost.
-void
-VirtioNetComplete(
+// The client can read the saved result if its notification is lost. Checksum
+// flags are only kept for a successful receive in a session that enabled
+// RX_CHECKSUM.
+static void
+__Complete(
         _InOut_ VirtioNetDevice_t* device,
         _InOut_ VirtioNetSlot_t*   slot,
         _In_ oserr_t               status,
-        _In_ uint32_t              length)
+        _In_ uint32_t              length,
+        _In_ uint32_t              flags)
 {
     VirtioNetSession_t* session = &device->Session;
     if (!slot->Owned) {
@@ -60,6 +63,11 @@ VirtioNetComplete(
 
     enum ctt_netadapter_direction direction = slot->Pool->Description.direction;
     uint64_t                      sequence = ++session->Progress.highest_completion_sequence;
+
+    if (status != OS_EOK || direction != CTT_NETADAPTER_DIRECTION_RX ||
+        !(session->Features & CTT_NETADAPTER_FEATURE_RX_CHECKSUM)) {
+        flags = 0;
+    }
     
     session->Journal[(sequence - 1) % VIRTIO_NET_JOURNAL] = 
         (struct ctt_netadapter_completion) {
@@ -70,7 +78,8 @@ VirtioNetComplete(
                       : status == OS_ECANCELLED ? CTT_NETADAPTER_COMPLETION_STATUS_CANCELLED
                                                 : CTT_NETADAPTER_COMPLETION_STATUS_ERROR,
             .detail = status,
-            .length = status == OS_EOK ? length : 0
+            .length = status == OS_EOK ? length : 0,
+            .flags = flags & CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED
         };
     
     slot->Owned = false;
@@ -90,6 +99,26 @@ VirtioNetComplete(
             session->Counters.rx_errors++;
         }
     }
+}
+
+void
+VirtioNetComplete(
+        _InOut_ VirtioNetDevice_t* device,
+        _InOut_ VirtioNetSlot_t*   slot,
+        _In_ oserr_t               status,
+        _In_ uint32_t              length)
+{
+    __Complete(device, slot, status, length, 0);
+}
+
+void
+VirtioNetCompleteReceive(
+        _InOut_ VirtioNetDevice_t* device,
+        _InOut_ VirtioNetSlot_t*   slot,
+        _In_ uint32_t              length,
+        _In_ uint32_t              flags)
+{
+    __Complete(device, slot, OS_EOK, length, flags);
 }
 
 // Send saved completions after the given sequence. Results stay in the journal
@@ -141,7 +170,33 @@ __SamePacket(
         left->data_offset != right->data_offset || left->length != right->length) {
         return false;
     }
-    return left->flags == right->flags;
+    return left->flags == right->flags && left->checksum_start == right->checksum_start &&
+           left->checksum_offset == right->checksum_offset;
+}
+
+// Check the checksum request of a TX packet. The flags need the feature, and
+// the field the device writes must lie after the Ethernet header and within
+// the frame. Without the TX_CHECKSUM flag, nothing else may be set.
+static bool
+__ChecksumRequestValid(
+    _In_ const VirtioNetSession_t*           session,
+    _In_ enum ctt_netadapter_direction       direction,
+    _In_ const struct ctt_netadapter_packet* packet)
+{
+    const uint32_t known = CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM | CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM_UDP;
+
+    if (!(packet->flags & CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM)) {
+        return !packet->flags && !packet->checksum_start && !packet->checksum_offset;
+    }
+
+    if (direction != CTT_NETADAPTER_DIRECTION_TX || (packet->flags & ~known) ||
+        !(session->Features & CTT_NETADAPTER_FEATURE_TX_CHECKSUM)) {
+        return false;
+    }
+
+    // Widen before adding so the client's 16-bit fields cannot wrap.
+    return packet->checksum_start >= 14 &&
+           (uint32_t)packet->checksum_start + packet->checksum_offset + 2U <= packet->length;
 }
 
 // Find the packet slot in a mapped pool with the requested direction.
@@ -177,11 +232,15 @@ __FindPacketSlot(
 // and require enough space for a full frame on RX.
 static bool
 __PacketSizeValid(
+        _In_ const VirtioNetSession_t*           session,
         _In_ const VirtioNetPool_t*              pool,
         _In_ enum ctt_netadapter_direction       direction,
         _In_ const struct ctt_netadapter_packet* packet)
 {
-    if (packet->flags || packet->data_offset > pool->Description.slot_size) {
+    if (!__ChecksumRequestValid(session, direction, packet)) {
+        return false;
+    }
+    if (packet->data_offset > pool->Description.slot_size) {
         return false;
     }
     if (packet->length > pool->Description.slot_size - packet->data_offset) {
@@ -227,7 +286,7 @@ __AdmitPacket(
         return OS_EBUSY;
     }
     
-    if (!__PacketSizeValid(pool, direction, packet)) {
+    if (!__PacketSizeValid(session, pool, direction, packet)) {
         return OS_EINVALPARAMS;
     }
     if (session->Faulted) {

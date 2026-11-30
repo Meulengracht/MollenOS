@@ -116,12 +116,19 @@ VirtioNetQueuesPrepare(
 
     status = VirtioPciNegotiateFeatures(
         &device->Transport,
-        VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS,
-        VIRTIO_NET_F_MAC,
+        VIRTIO_NET_FEATURES_WANTED,
+        VIRTIO_NET_FEATURES_REQUIRED,
         &device->Features
     );
     if (status != OS_EOK) {
         return status;
+    }
+
+    // The session may use a checksum offload that the device offered when it
+    // was set up. A device that no longer offers it cannot run this session.
+    if (device->Session.Features & ~VirtioNetChecksumFeatures(device->Features)) {
+        ERROR("VirtioNetQueuesPrepare: the device dropped a checksum feature the session uses");
+        return OS_ENOTSUPPORTED;
     }
 
     status = VirtioNetReadConfiguration(device);
@@ -254,6 +261,28 @@ VirtioNetQueuesReset(
 }
 
 /**
+ * @brief Ask the device to fill the checksum of a frame to send. Admission
+ * checked the request against the frame and the session's features. The
+ * device works out a UDP zero result by itself.
+ */
+static void
+__WriteTransmitHeader(
+    _In_ VirtioNetDevice_t* device,
+    _In_ VirtioNetSlot_t*   slot)
+{
+    VirtioNetHeader_t header = { 0 };
+
+    if (!(slot->Packet.flags & CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM)) {
+        return;
+    }
+
+    header.Flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+    header.ChecksumStart = slot->Packet.checksum_start;
+    header.ChecksumOffset = slot->Packet.checksum_offset;
+    memcpy((char*)DMABufferData(device->Metadata) + slot->MetadataOffset, &header, sizeof(header));
+}
+
+/**
  * @brief Submit one packet slot for receiving or sending.
  *
  * The device must be able to write receive slots and read transmit slots.
@@ -297,6 +326,9 @@ VirtioNetQueuePacket(
         0,
         VIRTIO_NET_METADATA_STRIDE
     );
+    if (!receive) {
+        __WriteTransmitHeader(device, slot);
+    }
     buffers[0] = (VirtioQueueBuffer_t) {
         metadata,
         sizeof(VirtioNetHeader_t),
@@ -436,17 +468,30 @@ VirtioNetFault(
  */
 static bool
 __IsValidReceiveCompletion(
+    _In_ const VirtioNetDevice_t* device,
     _In_ const VirtioNetHeader_t* header,
     _In_ uint32_t                 length)
 {
+    const uint8_t checksumFlags = VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID;
+    uint32_t      frameLength = length - sizeof(*header);
+
     // Reject truncated Ethernet frames and lengths beyond the receive buffer.
     if (length < sizeof(*header) + 14 ||
         length > sizeof(*header) + VIRTIO_NET_FRAME_SIZE) {
         return false;
     }
 
-    // The session accepts plain frames, so device-side processing must be off.
-    if (header->Flags || header->GsoType) {
+    // No segmentation offload was negotiated. Checksum flags need the
+    // checksum feature, and a checksum to fill must lie within the frame.
+    if (header->GsoType || (header->Flags & ~checksumFlags)) {
+        return false;
+    }
+    if (header->Flags && !(device->Features & VIRTIO_NET_F_GUEST_CSUM)) {
+        return false;
+    }
+    if ((header->Flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) &&
+        (header->ChecksumStart < 14 ||
+         (uint32_t)header->ChecksumStart + header->ChecksumOffset + 2U > frameLength)) {
         return false;
     }
 
@@ -455,6 +500,44 @@ __IsValidReceiveCompletion(
         return false;
     }
     return true;
+}
+
+/**
+ * @brief Fill the checksum of a received frame that the device handed over
+ * with only the pseudo-header sum in place (VIRTIO_NET_HDR_F_NEEDS_CSUM).
+ * Sums every byte from ChecksumStart to the end of the frame, that field
+ * included, in network-order 16-bit words and stores the inverted result.
+ * As in Linux, a zero result is stored as 0xFFFF, which is the same value in
+ * one's complement and is required for UDP.
+ */
+static void
+__FillReceiveChecksum(
+    _In_ uint8_t*                 frame,
+    _In_ uint32_t                 length,
+    _In_ const VirtioNetHeader_t* header)
+{
+    uint32_t start = header->ChecksumStart;
+    uint8_t* field = frame + start + header->ChecksumOffset;
+    uint64_t sum = 0;
+    uint32_t i;
+    uint16_t result;
+
+    for (i = start; i + 1 < length; i += 2) {
+        sum += (uint32_t)frame[i] << 8 | frame[i + 1];
+    }
+    if (i < length) {
+        sum += (uint32_t)frame[i] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+
+    result = (uint16_t)~sum;
+    if (result == 0) {
+        result = 0xffff;
+    }
+    field[0] = (uint8_t)(result >> 8);
+    field[1] = (uint8_t)result;
 }
 
 /**
@@ -484,14 +567,24 @@ __HandleReceiveCompletion(
         (char*)DMABufferData(device->Metadata) + slot->MetadataOffset,
         sizeof(header)
     );
-    if (!__IsValidReceiveCompletion(&header, completion->Length)) {
+    if (!__IsValidReceiveCompletion(device, &header, completion->Length)) {
         VirtioNetComplete(device, slot, OS_EPROTOCOL, 0);
         return true;
     }
 
     length = completion->Length - sizeof(header);
     if (__AcceptDestination(device, VirtioNetPacketBytes(slot))) {
-        VirtioNetComplete(device, slot, OS_EOK, length);
+        // A frame from the host's own stack may still need its checksum. The
+        // frame is completed here, whether or not the client wants results.
+        if (header.Flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
+            __FillReceiveChecksum(VirtioNetPacketBytes(slot), length, &header);
+        }
+        VirtioNetCompleteReceive(
+            device,
+            slot,
+            length,
+            header.Flags ? CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED : 0
+        );
         return true;
     }
 

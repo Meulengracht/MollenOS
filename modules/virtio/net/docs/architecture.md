@@ -46,11 +46,26 @@ negotiates features, reads MAC/link state, allocates private packet metadata and
 registers the interrupt. Packet queues are created later by `prepare_run`.
 
 Network feature negotiation requires `VIRTIO_NET_F_MAC` and accepts
-`VIRTIO_NET_F_STATUS` when available. The common transport adds `VERSION_1`.
-The network driver does not request checksum/segmentation offloads, merged RX,
-multiqueue, packed rings, indirect descriptors or event-index notification.
-Capability support in the shared library does not enable a feature unless this
-driver negotiates it.
+`VIRTIO_NET_F_STATUS`, `VIRTIO_NET_F_CSUM` and `VIRTIO_NET_F_GUEST_CSUM` when
+available. The common transport adds `VERSION_1`. The two checksum features
+become the contract's `TX_CHECKSUM` and `RX_CHECKSUM`, which the driver offers
+in `get_info` and netd may enable at open. QEMU offers them only with a backend
+that carries the Virtio header, such as a tap device. Its user and socket
+backends offer neither, and netd then fills TX checksums itself. The network
+driver does not request segmentation offloads, merged RX, multiqueue, packed
+rings, indirect descriptors or event-index notification. Capability support in
+the shared library does not enable a feature unless this driver negotiates it.
+
+With `TX_CHECKSUM`, a TX descriptor that asks for a checksum gets
+`VIRTIO_NET_HDR_F_NEEDS_CSUM` and the start and offset in its private header,
+and the device fills the checksum. With `VIRTIO_NET_F_GUEST_CSUM`, a received
+frame may carry `VIRTIO_NET_HDR_F_DATA_VALID`, which the driver reports as
+`RX_CHECKSUM_VERIFIED`. It may also carry `VIRTIO_NET_HDR_F_NEEDS_CSUM`, which
+the host's own stack uses for frames whose checksum it left for later. The
+driver fills that checksum before it completes the slot, whether or not the
+session asked for results, and then reports the frame as verified. A queue
+prepared again must still offer the features the session uses, or prepare
+fails with `OS_ENOTSUPPORTED`.
 
 MAC and link are read between two configuration-generation reads. A changing
 generation causes a retry, bounded to eight attempts. The MAC must be nonzero
@@ -137,23 +152,23 @@ The values come from `__DescribeDevice` and [virtio-net.h](../virtio-net.h).
 
 | Property | Current value |
 | --- | --- |
-| Contract version / ports | ABI 2 only / one port per device. |
+| Contract version / ports | ABI 3 only / one port per device. |
 | Framing / medium | Ethernet / virtual. |
 | MTU / maximum frame | Fixed 1500 / 1514 bytes. |
 | Alignment / client headroom and tailroom | 1 byte / zero. Private headers use separate storage. |
-| Optional adapter features | None; only unicast plus broadcast filtering. |
+| Optional adapter features | `TX_CHECKSUM` and `RX_CHECKSUM` when the device offers them; only unicast plus broadcast filtering. |
 | Queue pairs / contract segments | 1 / 1. RX hardware queue is 0, TX hardware queue is 1. Contract packet `queue_id` is 0 in both directions. |
 | Pool registrations | 4 over the session lifetime; at most one mapped pool per direction at a time. |
 | Pool size / total registered bytes | 128 KiB per attached SHM object; advertised total 256 KiB. |
-| Slots / outstanding packets | Up to 32 per pool / 32 per direction. |
+| Slots / outstanding packets | Up to 64 per pool / 64 per direction. |
 | Minimum posted RX | 4 accepted descriptors before start. |
 | Batch size / replay window | 16 records / 4 unretired batches. |
-| Completion journal | 128 final results, with capacity reserved for outstanding packets. |
+| Completion journal | 256 final results, with capacity reserved for outstanding packets. |
 | Requested split-ring size | 128 descriptors per queue; the common queue may choose a smaller supported size. |
 
 Descriptor count is not packet count: one packet can consume several descriptors.
 `VirtioNetQueuesPrepare` checks that the actual RX ring can hold the worst-case
 chains for four RX packets, and the TX ring can hold at least one worst-case TX
 chain. Other queue pressure can still reject individual packets with `OS_EBUSY`.
-The fixed protocol limits do not promise that 32 arbitrary fragmented packets fit
+The fixed protocol limits do not promise that 64 arbitrary fragmented packets fit
 simultaneously in a hardware ring.

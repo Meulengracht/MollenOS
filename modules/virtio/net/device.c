@@ -26,6 +26,21 @@
 
 #include "virtio-net.h"
 
+uint64_t
+VirtioNetChecksumFeatures(
+    _In_ uint64_t features)
+{
+    uint64_t result = 0;
+
+    if (features & VIRTIO_NET_F_CSUM) {
+        result |= CTT_NETADAPTER_FEATURE_TX_CHECKSUM;
+    }
+    if (features & VIRTIO_NET_F_GUEST_CSUM) {
+        result |= CTT_NETADAPTER_FEATURE_RX_CHECKSUM;
+    }
+    return result;
+}
+
 static void
 __DescribeDevice(
     _InOut_ VirtioNetDevice_t* device)
@@ -33,8 +48,8 @@ __DescribeDevice(
     // Describe the adapter limits reported to clients.
     device->Info = (struct ctt_netadapter_info){
         .port_count = 1,
-        .min_version = 2,
-        .max_version = 2,
+        .min_version = 3,
+        .max_version = 3,
         .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
         .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL,
         .min_mtu = VIRTIO_NET_MTU,
@@ -242,13 +257,17 @@ VirtioNetDeviceCreate(
     }
     status = VirtioPciNegotiateFeatures(
         &device->Transport,
-        VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS,
-        VIRTIO_NET_F_MAC,
+        VIRTIO_NET_FEATURES_WANTED,
+        VIRTIO_NET_FEATURES_REQUIRED,
         &device->Features
     );
     if (status != OS_EOK) {
         goto error;
     }
+
+    // Offer the checksum offloads the device agreed to. Without a backend
+    // that handles them, such as QEMU's user network, the device offers none.
+    device->Info.supported_features = VirtioNetChecksumFeatures(device->Features);
     
     status = VirtioNetReadConfiguration(device);
     if (status != OS_EOK) {

@@ -17,8 +17,8 @@ sequenceDiagram
     participant D as Session and pools
     participant V as Virtio PCI and queues
     N->>R: get_info(device, port=0)
-    R-->>N: ABI 2, MTU 1500, batch/window limits
-    N->>R: open(features=0)
+    R-->>N: ABI 3, MTU 1500, batch/window limits, checksum features
+    N->>R: open(offered checksum features)
     R-->>N: session identity and link
     N->>R: register_pool(TX), register_pool(RX)
     R->>D: Attach SHM; validate aliases; map each slot
@@ -45,13 +45,13 @@ start, but `DRIVER_OK` is delayed until `start_run` validates the run and fence.
 
 Sources: [main.c](../main.c), [device.c](../device.c),
 [requests.c](../requests.c), [queue.c](../queue.c),
-[netd scheduler](../../../../services/netd/adapters/scheduler.c).
+[netd scheduler](../../../../services/netd/adapters/session/request-scheduler.c).
 
 ## TX: shared frame to final callback
 
-Precondition: netd and the driver are running the same session/run and link is up.
-The consumer has queued a complete Ethernet frame through `NetworkAdaptersSend`
-or the direct TX API.
+Precondition: netd and the driver are running the same session/run and link is
+up. The consumer has queued a complete Ethernet frame through
+`NetworkAdapterRegistryTxAcquire` and `NetworkAdapterRegistryTxSubmit`.
 
 1. netd prepares a pool descriptor, saves the batch for replay and sends
    `submit_tx_batch`. The driver validates ACKs, batch identity and each packet.
@@ -94,7 +94,7 @@ finished reading the memory; it is not an acknowledgement from a network peer.
 
 Sources: [session.c](../session.c), [queue.c](../queue.c),
 [common queue publication](../../common/queue.c),
-[netd TX](../../../../services/netd/adapters/tx.c).
+[netd TX](../../../../services/netd/adapters/session/tx.c).
 
 ## RX: used entry to consumer packet
 
@@ -106,12 +106,16 @@ netd's slot. On completion:
    header-plus-frame bound, return only that frame prefix through the DMA API
    before reading it; invalid lengths use a zero completed prefix.
 2. Validate total used length (12-byte header plus 14..1514 frame bytes), zero
-   `Flags`/`GsoType`, and `NumBuffers <= 1`. A malformed result becomes a packet
-   error completion with `OS_EPROTOCOL` and no payload.
+   `GsoType`, and `NumBuffers <= 1`. `Flags` may only hold the checksum flags,
+   and only when `VIRTIO_NET_F_GUEST_CSUM` was negotiated. A checksum to fill
+   must lie within the frame. A malformed result becomes a packet error
+   completion with `OS_EPROTOCOL` and no payload.
 3. Inspect the destination MAC in the now-readable SHM. The filter accepts the
    current device MAC or broadcast.
-4. For accepted traffic, journal the actual frame length and send completions.
-   netd delivers the frame through its packet or temporary-byte callback.
+4. For accepted traffic, fill a checksum the header marks with `NEEDS_CSUM`,
+   journal the actual frame length with `RX_CHECKSUM_VERIFIED` for a frame
+   with checksum flags, and send completions. netd delivers the frame through
+   its packet or temporary-byte callback.
 5. For another destination, increment `rx_dropped` and repost the same slot
    internally. There is no terminal adapter completion for the discarded frame;
    the original accepted RX request still has its reserved completion capacity.
@@ -136,7 +140,7 @@ flowchart TD
 ```
 
 Sources: [queue.c](../queue.c), [pools.c](../pools.c),
-[netd RX](../../../../services/netd/adapters/rx.c).
+[netd RX](../../../../services/netd/adapters/session/rx.c).
 
 ## Lost events, ACKs and drain
 

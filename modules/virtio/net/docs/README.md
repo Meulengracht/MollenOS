@@ -1,6 +1,6 @@
 # Virtio network driver architecture
 
-`virtio-net` implements ABI 2 of the `ctt_netadapter` contract for one Ethernet
+`virtio-net` implements ABI 3 of the `ctt_netadapter` contract for one Ethernet
 port per PCI device. netd supplies shared packet pools and ordered batches. The
 driver maps those slots for DMA, submits descriptor chains to Virtio RX/TX
 queues, and reports admission, completion and retirement progress back to netd.

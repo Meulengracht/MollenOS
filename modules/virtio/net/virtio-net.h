@@ -41,28 +41,50 @@
 typedef struct VirtioNetDevice VirtioNetDevice_t;
 typedef struct VirtioNetPool   VirtioNetPool_t;
 
+// Device feature bit: the device fills a checksum the driver asks for in a
+// transmit header (VIRTIO_NET_HDR_F_NEEDS_CSUM).
+#define VIRTIO_NET_F_CSUM (1ULL << 0)
+// Device feature bit: the device may mark received frames as checked
+// (VIRTIO_NET_HDR_F_DATA_VALID), or hand over frames whose checksum still
+// has to be filled (VIRTIO_NET_HDR_F_NEEDS_CSUM).
+#define VIRTIO_NET_F_GUEST_CSUM (1ULL << 1)
 // Device feature bit for reporting its hardware address (MAC address).
 #define VIRTIO_NET_F_MAC (1ULL << 5)
 // Device feature bit for reporting link state.
 #define VIRTIO_NET_F_STATUS (1ULL << 16)
+// Features the driver asks for, and the ones it cannot run without.
+#define VIRTIO_NET_FEATURES_WANTED \
+    (VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM)
+#define VIRTIO_NET_FEATURES_REQUIRED VIRTIO_NET_F_MAC
+// Header flags. NEEDS_CSUM: the checksum at ChecksumStart + ChecksumOffset
+// holds only the pseudo-header sum and must be filled. DATA_VALID: the device
+// checked the checksum of a received frame.
+#define VIRTIO_NET_HDR_F_NEEDS_CSUM 1U
+#define VIRTIO_NET_HDR_F_DATA_VALID 2U
 // Largest Ethernet payload supported by this adapter, in bytes.
 #define VIRTIO_NET_MTU 1500
 // Largest Ethernet frame supported, including its 14-byte Ethernet header.
 #define VIRTIO_NET_FRAME_SIZE 1514
 // Maximum number of packet pools that can be registered in one session.
 #define VIRTIO_NET_POOLS 4
-// Maximum number of packet slots in one pool.
-#define VIRTIO_NET_SLOTS 32
+// Maximum number of packet slots in one pool. Each packet takes at least two
+// queue entries, so a full RX pool fits the 128-entry receive queue.
+#define VIRTIO_NET_SLOTS 64
 // Maximum number of packets accepted in one submit request.
 #define VIRTIO_NET_BATCH 16
 // Number of recent submit results kept so a client can safely retry a request.
 #define VIRTIO_NET_WINDOW 4
-// Number of completion records kept until the client acknowledges them.
-#define VIRTIO_NET_JOURNAL 128
+// Number of completion records kept until the client acknowledges them. Room
+// for both pools of outstanding packets and as many unacknowledged results.
+#define VIRTIO_NET_JOURNAL 256
 // Number of entries requested for each device packet queue.
 #define VIRTIO_NET_QUEUE_SIZE 128
 // Maximum shared-memory capacity accepted for one packet pool.
 #define VIRTIO_NET_POOL_BYTES (128 * 1024)
+// Most physical ranges of one pool that the alias check accepts. The pages of
+// a pool need not be adjacent, so the largest pool can have one range per
+// 4 KiB page. The bound leaves room for twice that.
+#define VIRTIO_NET_POOL_SEGMENTS (2 * VIRTIO_NET_POOL_BYTES / 4096)
 // Bytes reserved per slot for the device header and zero-filled frame padding.
 #define VIRTIO_NET_METADATA_STRIDE 64
 // Initial allocation for closed sessions remembered for retry handling.
@@ -73,8 +95,10 @@ typedef struct VirtioNetPool   VirtioNetPool_t;
  *
  * Modern Virtio always includes NumBuffers. For legacy Virtio, that field
  * requires VIRTIO_NET_F_MRG_RXBUF. This driver uses the modern header and
- * negotiates MAC/STATUS, without merged receive frames or offload support.
- * Transmit offload fields are zero. Each received frame uses one buffer.
+ * negotiates MAC/STATUS, and the checksum features when the device offers
+ * them. It uses no merged receive frames and no segmentation offload. Each
+ * received frame uses one buffer. The 16-bit fields are little endian, the
+ * byte order of every CPU this driver runs on, so they are used as they are.
  */
 PACKED_TYPESTRUCT(VirtioNetHeader, {
     // Checksum/offload flags. Zero for transmit.
@@ -178,6 +202,8 @@ typedef struct VirtioNetSession {
     struct ctt_netadapter_session    Identity;
     // Current session state.
     enum VirtioNetState              State;
+    // Optional contract features enabled at open (CTT_NETADAPTER_FEATURE bits).
+    uint64_t                         Features;
     // Identifier for the current start/stop cycle.
     uint64_t                         Run;
     // Last accepted batch boundary recorded at start.
@@ -570,6 +596,17 @@ VirtioNetPoolsDetach(
     _In_ VirtioNetDevice_t* device);
 
 /**
+ * @brief Translate negotiated Virtio features into the contract's checksum
+ * features. VIRTIO_NET_F_CSUM gives TX_CHECKSUM, and VIRTIO_NET_F_GUEST_CSUM
+ * gives RX_CHECKSUM.
+ * @param features Features the device and driver agreed on.
+ * @return CTT_NETADAPTER_FEATURE bits the driver can offer.
+ */
+__EXTERN uint64_t
+VirtioNetChecksumFeatures(
+    _In_ uint64_t features);
+
+/**
  * @brief Get the CPU address of a packet slot after its DMA transfer has ended.
  *
  * The DMA transfer must have ended before inspecting received bytes. The
@@ -600,6 +637,25 @@ VirtioNetComplete(
     _In_ VirtioNetSlot_t*   slot,
     _In_ oserr_t            status,
     _In_ uint32_t           length);
+
+/**
+ * @brief Complete a received frame together with its checksum result.
+ *
+ * Works like VirtioNetComplete with OS_EOK. The flags reach the client only
+ * when the session enabled CTT_NETADAPTER_FEATURE_RX_CHECKSUM.
+ *
+ * @param device Device whose session contains the packet.
+ * @param slot Receive slot being completed.
+ * @param length Number of frame bytes received.
+ * @param flags CTT_NETADAPTER_COMPLETION_FLAG bits. This driver only reports
+ *              RX_CHECKSUM_VERIFIED, which has no sum.
+ */
+__EXTERN void
+VirtioNetCompleteReceive(
+    _In_ VirtioNetDevice_t* device,
+    _In_ VirtioNetSlot_t*   slot,
+    _In_ uint32_t           length,
+    _In_ uint32_t           flags);
 
 /**
  * @brief Send saved completion records newer than the client's known sequence.

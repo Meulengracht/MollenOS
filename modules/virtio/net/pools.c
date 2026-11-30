@@ -103,7 +103,7 @@ __ValidateGeometry(
 
     // Packet slots must use separate physical memory, both within this pool
     // and across pools already in use.
-    if (table->Count <= 0 || table->Count > 32 || table->Entries == NULL) {
+    if (table->Count <= 0 || table->Count > VIRTIO_NET_POOL_SEGMENTS || table->Entries == NULL) {
         return OS_ENOTSUPPORTED;
     }
     
