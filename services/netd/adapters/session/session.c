@@ -32,6 +32,7 @@ NetAdapterGetStatus(
     memset(statusOut, 0, sizeof(*statusOut));
     statusOut->State = adapter->State;
     statusOut->Mtu = adapter->Mtu;
+    statusOut->TxSlots = adapter->Queues[NET_ADAPTER_TX].Slots;
     statusOut->Mac[0] = adapter->Info.current_mac.octet0;
     statusOut->Mac[1] = adapter->Info.current_mac.octet1;
     statusOut->Mac[2] = adapter->Info.current_mac.octet2;

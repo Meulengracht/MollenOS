@@ -260,11 +260,14 @@ NetAdapterRxRelease(
 /**
  * @brief Summary of an adapter's link-layer readiness for network consumers.
  * Mtu is the payload limit (excluding the Ethernet header) and stays zero until
- * the driver reports its capabilities.
+ * the driver reports its capabilities. TxSlots is the number of frames the
+ * adapter can hold for transmission at the same time (the slots of its TX
+ * pool), and stays zero until the pools are sized.
  */
 typedef struct NetAdapterStatus {
     enum NetAdapterState State;
     uint32_t             Mtu;
+    uint32_t             TxSlots;
     uint8_t              Mac[6];
 } NetAdapterStatus_t;
 
