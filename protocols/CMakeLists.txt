@@ -1,6 +1,10 @@
 set(SERVICES  "device;file;mount;net/sys/socket;process;served/chef/served;session;storage;syslog/sys/log;usb")
-set(CONTRACTS "driver;filesystem;input;netadapter;storage;usbhost;usbhub")
+set(CONTRACTS "clock;driver;filesystem;gpio;graphics;graphics_v3d;input;netadapter;serial;storage;usbhost;usbhub")
 set(GENERATOR_PATH "${CMAKE_SOURCE_DIR}/librt/libgracht/generator/parser.py")
+
+# The generated files depend on the generator as well. A generator change, for
+# example to the message header layout, must regenerate every protocol.
+file(GLOB_RECURSE GENERATOR_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/librt/libgracht/generator/*.py")
 
 # Generate all the service files
 foreach(SVC ${SERVICES})
@@ -23,7 +27,7 @@ foreach(SVC ${SERVICES})
     add_custom_command(
             OUTPUT ${SVC_HEADER} ${SVC_CLIENT_HEADER} ${SVC_CLIENT_SOURCE} ${SVC_SERVER_HEADER} ${SVC_SERVER_SOURCE}
             COMMAND python3 ${GENERATOR_PATH} --service ${CMAKE_CURRENT_SOURCE_DIR}/${SVC_FILENAME}.gr --out ${CMAKE_CURRENT_BINARY_DIR} --lang-c --client --server
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SVC_FILENAME}.gr ${CMAKE_CURRENT_SOURCE_DIR}/types.gr
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SVC_FILENAME}.gr ${CMAKE_CURRENT_SOURCE_DIR}/types.gr ${GENERATOR_SOURCES}
     )
     set(GEN_SERVICE_HEADERS ${GEN_SERVICE_HEADERS} ${SVC_HEADER})
     set(GEN_SERVICE_CLIENT_HEADERS ${GEN_SERVICE_CLIENT_HEADERS} ${SVC_CLIENT_HEADER})
@@ -34,6 +38,11 @@ endforeach()
 
 # Generate all the contracts files
 foreach(CTS ${CONTRACTS})
+    set(CTS_EXTRA_DEPENDENCIES "")
+    if(CTS STREQUAL "graphics" OR CTS STREQUAL "graphics_v3d")
+        # Both contracts import this file; changes must regenerate both bindings.
+        set(CTS_EXTRA_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/contracts/graphics_types.gr)
+    endif()
     set(CTS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/ctt_${CTS}_service.h")
     set(CTS_CLIENT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/ctt_${CTS}_service_client.h")
     set(CTS_CLIENT_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/ctt_${CTS}_service_client.c")
@@ -42,7 +51,7 @@ foreach(CTS ${CONTRACTS})
     add_custom_command(
             OUTPUT ${CTS_HEADER} ${CTS_CLIENT_HEADER} ${CTS_CLIENT_SOURCE} ${CTS_SERVER_HEADER} ${CTS_SERVER_SOURCE}
             COMMAND python3 ${GENERATOR_PATH} --service ${CMAKE_CURRENT_SOURCE_DIR}/contracts/${CTS}.gr --out ${CMAKE_CURRENT_BINARY_DIR} --lang-c --client --server
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/contracts/${CTS}.gr ${CMAKE_CURRENT_SOURCE_DIR}/types.gr
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/contracts/${CTS}.gr ${CMAKE_CURRENT_SOURCE_DIR}/types.gr ${CTS_EXTRA_DEPENDENCIES} ${GENERATOR_SOURCES}
     )
     set(GEN_CONTRACT_HEADERS ${GEN_CONTRACT_HEADERS} ${CTS_HEADER})
     set(GEN_CONTRACT_CLIENT_HEADERS ${GEN_CONTRACT_CLIENT_HEADERS} ${CTS_CLIENT_HEADER})
