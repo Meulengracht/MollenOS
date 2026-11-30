@@ -34,6 +34,7 @@
 #include "os/services/process.h"
 #include <os/shm.h>
 #include <os/handle.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 #include <ctt_usbhost_service_client.h>
@@ -707,7 +708,11 @@ UsbGetStringDescriptor(
 {
     usb_unicode_string_descriptor_t* desc;
     enum USBTransferCode             status;
+    uint8_t*                         descBytes;
+    size_t                           stringBytes = 0;
     
+    // The two bytes after the descriptor make room for the terminator when
+    // the string fills all of desc->string.
     desc = malloc(sizeof(usb_unicode_string_descriptor_t) + 2);
     if (desc == NULL) {
         return USBTRANSFERCODE_INVALID;
@@ -721,15 +726,38 @@ UsbGetStringDescriptor(
             (uint16_t)languageId,
             sizeof(usb_unicode_string_descriptor_t) + 2, desc);
 
-    if (status == USBTRANSFERCODE_SUCCESS) {
-        // Terminate the UTF-16 string using the two extra bytes allocated above.
-        desc->string[desc->length - 2] = 0;
-        desc->string[desc->length - 1] = 0;
-        *stringOut = mstr_new_u16((const short*)&desc->string[0]);
+    if (status != USBTRANSFERCODE_SUCCESS) {
+        free(desc);
+        return status;
     }
 
+    // desc->length (bLength) counts the 2 header bytes and the UTF-16 data.
+    // The device sets it, so it can be anything from 0 to 255. Limit it to
+    // the data that fits in desc->string, and round it down to whole UTF-16
+    // characters, so the terminator lands on a character boundary.
+    if (desc->length < 2) {
+        WARNING("UsbGetStringDescriptor: string %u has a length of %u bytes, using an empty string",
+            (unsigned int)stringIndex, desc->length);
+    } else {
+        stringBytes = desc->length - 2;
+    }
+    if (stringBytes > sizeof(desc->string)) {
+        stringBytes = sizeof(desc->string);
+    }
+    stringBytes &= ~(size_t)1;
+
+    // Write the terminator through a byte pointer to the whole allocation,
+    // since it can land in the two bytes after desc->string.
+    descBytes = (uint8_t*)desc;
+    descBytes[offsetof(usb_unicode_string_descriptor_t, string) + stringBytes] = 0;
+    descBytes[offsetof(usb_unicode_string_descriptor_t, string) + stringBytes + 1] = 0;
+    *stringOut = mstr_new_u16((const short*)&desc->string[0]);
     free(desc);
-    return status;
+    if (*stringOut == NULL) {
+        ERROR("UsbGetStringDescriptor: failed to allocate string %u", (unsigned int)stringIndex);
+        return USBTRANSFERCODE_BUFFERERROR;
+    }
+    return USBTRANSFERCODE_SUCCESS;
 }
 
 enum USBTransferCode
