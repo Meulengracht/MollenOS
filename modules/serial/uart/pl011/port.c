@@ -22,8 +22,13 @@
  * 2. Map the register window and read the reference clock rate.
  * 3. Turn the port off and mask it, so the interrupt cannot fire early.
  * 4. Install the interrupt.
- * 5. DeviceStart, then start the port with the default line settings.
+ * 5. Start the port with the default line settings.
  * 6. Register the serial contract and start serving clients.
+ *
+ * There is no DeviceStart. That stage is what lets a device master DMA, and
+ * deviced allows it only with a DMA context open for the device. The PL011 is
+ * moved by the CPU and never masters DMA, so it stays at DevicePrepare, which
+ * already gives full register access.
  *
  * Teardown runs the other way: turn the port off, remove the interrupt,
  * DeviceStop (deviced stops the clock and gives the pins back), unmap. The
@@ -123,12 +128,6 @@ __StartPort(
 
     status = Pl011InterruptRegister(&port->Interrupt, port->DeviceId, &port->Registers);
     if (status != OS_EOK) {
-        return status;
-    }
-
-    status = DeviceSetStage(port->DeviceId, DeviceStart);
-    if (status != OS_EOK) {
-        ERROR("PL011 %u: starting the device failed: %u", port->DeviceId, status);
         return status;
     }
 
