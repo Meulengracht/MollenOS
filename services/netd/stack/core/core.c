@@ -93,16 +93,27 @@ __OnOutputFrameSent(
     NetOutputOnTransmitted(core->Output, cookie, status, NetCoreReadClock(core));
 }
 
-// Hands a frame of the output engine to the bridge, and names the function
-// above as the place its result goes. See NetOutputTransmit_t. The link
-// frames of protocol modules reach NetBridgeTxEnqueue through modules.c.
+// The three frame functions of the output engine. They hand its frames to
+// the bridge, and the commit names the function above as the place the result
+// goes. See NetOutputBeginFrame_t, NetOutputCommitFrame_t and
+// NetOutputAbortFrame_t. The link frames of protocol modules reach the bridge
+// through modules.c.
 static oserr_t
-__OutputTransmit(
-    _In_    void*                  context,
-    _InOut_ NetPacketRef_t*        frame,
-    _In_    const NetBindingRef_t* binding,
-    _In_    enum NetPacketClass    packetClass,
-    _In_    uint64_t               cookie)
+__OutputBeginFrame(
+    _In_  void*                  context,
+    _In_  const NetBindingRef_t* binding,
+    _In_  enum NetPacketClass    packetClass,
+    _Out_ NetFrame_t*            frameOut)
+{
+    NetCore_t* core = context;
+    return NetBridgeTxBegin(core->Bridge, binding, packetClass, frameOut);
+}
+
+static oserr_t
+__OutputCommitFrame(
+    _In_    void*       context,
+    _InOut_ NetFrame_t* frame,
+    _In_    uint64_t    cookie)
 {
     NetCore_t*              core = context;
     NetBridgeTxCompletion_t completion = {
@@ -110,7 +121,16 @@ __OutputTransmit(
         .Context = core,
         .Cookie = cookie
     };
-    return NetBridgeTxEnqueue(core->Bridge, frame, binding, packetClass, &completion);
+    return NetBridgeTxCommit(core->Bridge, frame, &completion);
+}
+
+static oserr_t
+__OutputAbortFrame(
+    _In_    void*       context,
+    _InOut_ NetFrame_t* frame)
+{
+    NetCore_t* core = context;
+    return NetBridgeTxAbort(core->Bridge, frame);
 }
 
 // Tells if the stack holds nothing right now: no record in the bridge, no
@@ -266,8 +286,8 @@ __CreateBridge(
     return OS_EOK;
 }
 
-// Creates the IP output engine. The stack supplies its Transmit function,
-// which hands frames to the bridge. The neighbor and IP modules set their own
+// Creates the IP output engine. The stack supplies its frame functions,
+// which begin, commit and abort a frame in the bridge. The neighbor and IP modules set their own
 // functions on the engine when they are added.
 static oserr_t
 __CreateOutputEngine(
@@ -276,8 +296,10 @@ __CreateOutputEngine(
     NetOutputConfig_t outputConfig = core->Config.Output;
     oserr_t           oserr;
 
-    outputConfig.Transmit = __OutputTransmit;
-    outputConfig.TransmitContext = core;
+    outputConfig.BeginFrame = __OutputBeginFrame;
+    outputConfig.CommitFrame = __OutputCommitFrame;
+    outputConfig.AbortFrame = __OutputAbortFrame;
+    outputConfig.FrameContext = core;
     oserr = NetOutputCreate(
         core->Interfaces,
         core->Routes,

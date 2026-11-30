@@ -86,6 +86,10 @@ typedef struct NetOutputRecord {
     NetPacketRef_t            Payload;
     enum NetPacketClass       Class;
     uint32_t                  PayloadLength;
+    // The length of the transport segment of the request: SegmentLength of
+    // the request if it has a WriteSegment function, and the payload length
+    // otherwise.
+    uint32_t                  SegmentLength;
     // The order of submission.
     uint64_t                  Sequence;
     // The time at which a wait gives up.
@@ -157,6 +161,9 @@ struct NetOutput {
     // uses the free list of util/slot.h.
     NetSlotFreeList_t          FreeRecords;
     uint64_t                   NextSequence;
+    // The class of the request that the work source handled last. When
+    // requests of both classes are ready, the other class goes next.
+    enum NetPacketClass        LastRunClass;
     enum NetOutputEngineState  State;
     // What the live requests hold. The limits of submit, the idle check and
     // the destroy check work with these counts.
@@ -239,12 +246,14 @@ NetOutputSelectChoiceWithMtu(
 
 /**
  * @brief Internal to the engine (output-attempt.c). Makes one attempt to send
- * the request in a slot: choose, resolve the neighbor, build and hand the frame
- * to the bridge. The payload stays with the request whatever happens.
+ * the request in a slot: choose, resolve the neighbor, begin a frame, write it
+ * and commit it. The payload stays with the request whatever happens, and no
+ * frame is left open.
  *
  * An attempt that does not fail moves the request itself. The request is
- * COMMITTED if the bridge took the frame, and parked in WAIT_NEIGHBOR or
- * WAIT_CAPACITY if it has to wait (see NetOutputPark). A failed attempt
+ * COMMITTED if the bridge took the frame, parked in WAIT_NEIGHBOR or
+ * WAIT_CAPACITY if it has to wait (see NetOutputPark), and CHOOSING if the
+ * bridge refused the frame and the request chooses again. A failed attempt
  * leaves the state as it was, and the caller ends the request.
  *
  * @param slot Slot of a live request.
@@ -273,13 +282,13 @@ NetOutputPark(
 
 /**
  * @brief Internal to the engine (output.c). Lets a request choose again
- * after Transmit refused its frame with a status that says the frame never
- * left: the binding it was built for is gone (OS_ENOENT) or cannot send
+ * after the bridge refused its frame, at the begin or at the commit, with a
+ * status that says the frame never left: the binding it was built for is gone (OS_ENOENT) or cannot send
  * (OS_ENOTCONNECTED). The request moves to CHOOSING with a new wait time, and
  * the reselection is counted against MaxReselections.
  *
  * @param slot   Slot of the request that is being attempted.
- * @param status The status Transmit returned.
+ * @param status The status the frame function returned.
  * @return true if the request lives on and chooses again. false if the
  *         status is another one, the engine is quiesced or the request has
  *         used up its reselections. The request is unchanged then, and the
@@ -294,8 +303,7 @@ NetOutputChooseAgainAfterRefusal(
 
 /**
  * @brief Internal to the engine (output.c). Reads the class and the length of
- * a packet and checks that it is sealed. Submit uses it for the payload, and
- * the attempt for the packets that Finalize and the builder return.
+ * a packet and checks that it is sealed. Submit uses it for the payload.
  *
  * @return OS_EOK, OS_EINVALPARAMS for a packet that is still being built, or
  *         the error of the packet layer for a reference that names no packet.
@@ -310,8 +318,9 @@ NetOutputInspectPacket(
     _Out_ uint32_t*             lengthOut);
 
 /**
- * @brief Internal to the engine (output.c). Makes the cookie that the Transmit
- * function gets for a request. The bridge hands it back with the transmit result,
+ * @brief Internal to the engine (output.c). Makes the cookie that the
+ * CommitFrame function gets for a request. The bridge hands it back with the
+ * transmit result,
  * and NetOutputOnTransmitted finds the request from it.
  */
 uint64_t

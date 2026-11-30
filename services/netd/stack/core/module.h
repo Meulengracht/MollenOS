@@ -129,14 +129,16 @@ typedef struct NetModuleServices {
     NetTimerQueue_t*     Timers;
     // The context of the three functions below.
     void*                CoreContext;
-    // Sends a finished link frame on an adapter binding. It is for protocols
-    // that are not carried in IP, such as ARP. On success the frame belongs to
-    // the stack and the reference is cleared. On failure the frame stays with
-    // the caller. OS_EBUSY means the adapter has no room now. The module is
-    // not told the transmit result.
-    oserr_t              (*SendLinkFrame)(void* context, NetPacketRef_t* frame,
-                                          const NetBindingRef_t* binding,
-                                          enum NetPacketClass packetClass);
+    // Sends one link frame on an adapter binding: an Ethernet II header and
+    // the message that linkFrame names. It is for protocols that are not
+    // carried in IP, such as ARP. The stack writes the frame straight into a
+    // transmit slot of the adapter and copies the message, so nothing of the
+    // caller is kept. OS_EBUSY means the adapter has no room now. OS_ENOENT
+    // and OS_ENOTCONNECTED mean the binding is gone or cannot send. Nothing
+    // was sent on any failure. The module is not told the transmit result.
+    oserr_t              (*SendLinkFrame)(void* context, const NetBindingRef_t* binding,
+                                          enum NetPacketClass packetClass,
+                                          const NetEthernetMessage_t* linkFrame);
     // Adds a module to the stack. moduleOut is optional and receives the
     // number of the module, which it puts in the Module field of its timer
     // events. Returns OS_EOK, OS_EINVALPARAMS for a module without a name,

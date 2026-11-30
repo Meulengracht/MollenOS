@@ -15,8 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Ethernet II header validation and dispatch by EtherType, and the building of
- * the frames that the protocols send.
+ * Ethernet II header validation and dispatch by EtherType, and the Ethernet
+ * header of the frames that the protocols send. A sender writes its frame
+ * straight into a transmit slot of the adapter, and NetEthernetAppendHeader
+ * puts the header there.
  *
  * Only untagged Ethernet II frames are understood. A protocol module
  * registers a handler for each EtherType it takes. ARP and IPv4 do that today
@@ -28,10 +30,14 @@
 #define __NETD_LINK_ETHERNET_H__
 
 #include "../types/linkdefs.h"
+#include "../packet/frame.h"
 #include "../packet/packet.h"
 
 // The shortest frame Ethernet carries, counted without the frame check
-// sequence. A sender fills a shorter frame up with zero bytes.
+// sequence. A shorter frame is filled up with zero bytes on the wire. The
+// stack does not do that. The driver of the adapter does when it sends the
+// frame, as the adapter contract requires, so a received frame can carry
+// padding after its payload and a sent one never does.
 #define NET_ETHERNET_MIN_FRAME_SIZE 60
 
 // Values of the type field below this are 802.3 payload lengths, not protocols.
@@ -94,61 +100,57 @@ NetEthernetDecode(
     _Out_ NetEthernetHeader_t*  headerOut,
     _Out_ enum NetEthernetDrop* reasonOut);
 
-// The largest protocol header that NetEthernetBuildFrame takes. It holds an
-// IPv4 header with options (60 bytes) and the fixed IPv6 header (40 bytes).
-#define NET_ETHERNET_MAX_PROTOCOL_HEADER_SIZE 64
-
 /**
- * @brief What an Ethernet II frame is built from.
- */
-typedef struct NetEthernetFrameInput {
-    // The packet class of the new frame (see NetPacketCreateWithClass).
-    enum NetPacketClass   Class;
-    // The link addresses of the receiver and the sender, NET_MAC_SIZE bytes
-    // each.
-    const uint8_t*        Destination;
-    const uint8_t*        Source;
-    // The protocol that follows the Ethernet header.
-    uint16_t              EtherType;
-    // HeaderLength bytes of the protocol header that directly follows the
-    // Ethernet header. For ARP this is the whole message. HeaderLength is at
-    // most NET_ETHERNET_MAX_PROTOCOL_HEADER_SIZE.
-    const uint8_t*        Header;
-    uint32_t              HeaderLength;
-    // Optional. When it is set, PayloadLength bytes from PayloadOffset of that
-    // sealed packet follow the protocol header. They are referenced, not
-    // copied. A frame has no payload when Payload is NULL or PayloadLength is
-    // zero. PayloadOffset and PayloadLength are not read when Payload is NULL.
-    const NetPacketRef_t* Payload;
-    uint32_t              PayloadOffset;
-    uint32_t              PayloadLength;
-} NetEthernetFrameInput_t;
-
-/**
- * @brief Builds a sealed Ethernet II frame: the Ethernet header, the protocol
- * header and the payload, in that order. A frame that is shorter than
- * NET_ETHERNET_MIN_FRAME_SIZE is filled up with zero bytes after the payload.
- * The receiver ignores them, since its protocol knows its own length.
+ * @brief Appends an Ethernet II header to a frame that is written into an
+ * adapter slot. This is the first thing in such a frame. The protocol header
+ * and the payload are appended after it by their own layers.
  *
- * Nothing is left behind on failure. A packet that was already created is
- * released here, so the caller never holds a half-built frame.
+ * The frame is not filled up to NET_ETHERNET_MIN_FRAME_SIZE. The driver of
+ * the adapter adds that padding when it sends a short frame.
  *
- * @param input             What the frame is built from.
- * @param frameOut          Receives the new frame, or an invalid reference on
- *                          failure.
- * @param linkHeaderSizeOut Receives the number of bytes of link header at the
- *                          start of the frame (NET_ETHERNET_HEADER_SIZE).
- *                          Only written on success.
- * @return OS_EOK, OS_EINVALPARAMS for a protocol header that is too long, or
- *         the error of the packet layer: OS_EBUSY if it has no room, OS_EBUFFER
- *         if the frame is larger than a packet may be.
+ * @param destination Link address of the receiver, NET_MAC_SIZE bytes.
+ * @param source      Link address of the sender, NET_MAC_SIZE bytes.
+ * @param etherType   The protocol that follows the header.
+ * @return OS_EOK, OS_EINVALPARAMS for a missing address or a closed frame, or
+ *         OS_EBUFFER if the header does not fit the frame.
  */
 __EXTERN oserr_t
-NetEthernetBuildFrame(
-    _In_  NetPacketContext_t*            packets,
-    _In_  const NetEthernetFrameInput_t* input,
-    _Out_ NetPacketRef_t*                frameOut,
-    _Out_ uint32_t*                      linkHeaderSizeOut);
+NetEthernetAppendHeader(
+    _InOut_ NetFrame_t*    frame,
+    _In_    const uint8_t* destination,
+    _In_    const uint8_t* source,
+    _In_    uint16_t       etherType);
+
+/**
+ * @brief One message of a protocol that is carried directly in Ethernet, such
+ * as ARP, with the link addresses it is sent between. A module hands it to
+ * the SendLinkFrame service of the stack (core/module.h).
+ */
+typedef struct NetEthernetMessage {
+    // The link addresses of the receiver and the sender, NET_MAC_SIZE bytes
+    // each.
+    const uint8_t* Destination;
+    const uint8_t* Source;
+    // The protocol of the message.
+    uint16_t       EtherType;
+    // The message, which follows the Ethernet header. Length must be nonzero.
+    const uint8_t* Bytes;
+    uint32_t       Length;
+} NetEthernetMessage_t;
+
+/**
+ * @brief Appends a whole link frame to an empty frame: the Ethernet II header
+ * and the message. See NetEthernetAppendHeader about padding.
+ *
+ * @return OS_EOK, OS_EINVALPARAMS for a missing message, address or bytes, an
+ *         empty message or a closed frame, or OS_EBUFFER if the message does
+ *         not fit the frame. The frame may hold the header already when the
+ *         message did not fit, so the caller aborts it on any failure.
+ */
+__EXTERN oserr_t
+NetEthernetAppendMessage(
+    _InOut_ NetFrame_t*                 frame,
+    _In_    const NetEthernetMessage_t* message);
 
 /**
  * @brief Called for a frame whose EtherType has a registered handler. The

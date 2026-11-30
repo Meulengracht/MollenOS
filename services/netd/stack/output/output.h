@@ -23,8 +23,9 @@
  * with its zone, the source and interface the caller asked for, and the
  * payload itself. It stays alive through every wait, and a wait can end with
  * a different route, interface or source than the one it started with. The
- * bridge never sees a request. It gets a finished frame, and has no part in
- * choosing, waiting or rebuilding.
+ * bridge never sees a request. It hands out an adapter slot for one frame and
+ * takes the finished frame back, and has no part in choosing, waiting or
+ * rebuilding.
  *
  * Lifecycle of one request:
  *   1. Accept. The zone of the destination is resolved to an interface once
@@ -37,11 +38,15 @@
  *   3. Neighbor. The link address of the next hop is resolved. A pending
  *      resolution parks the request until the neighbor module reports a change,
  *      or until the wait time is over.
- *   4. Build and send. The frame is built for the choice and given to the
- *      bridge. If the bridge has no room, the frame is dropped and the request
- *      parks until a transmit finishes. If the bridge refuses the frame
- *      because the binding is gone or cannot send, the request selects again,
- *      a bounded number of times. Nothing is built twice for one frame.
+ *   4. Build and send. The engine begins a frame on the binding of the
+ *      choice, which gives it a transmit slot of the adapter. The frame is
+ *      written straight into that slot: the builder of the address family
+ *      appends the link and IP headers, then the transport segment follows.
+ *      If the bridge has no room, the request parks until a transmit finishes.
+ *      If the bridge refuses the frame because the binding is gone or cannot
+ *      send, the request selects again, a bounded number of times. No slot is
+ *      held while a request waits, and a frame that cannot be finished is
+ *      aborted before the attempt returns.
  *   5. Commit. A frame that the bridge accepted is bound to the binding it was
  *      built for. The choice is committed at this point and the request waits
  *      for the transmit result. A result that says the frame never left (the
@@ -52,8 +57,9 @@
  *
  * Threading: the engine is only used by the stack worker. It never reads a
  * clock, never waits, and has a fixed number of request records. The functions
- * of an attempt (the resolver, the path MTU function, Finalize, the builder
- * and Transmit) run synchronously, and each gets the time of the attempt. They
+ * of an attempt (the resolver, the path MTU function, the builder,
+ * WriteSegment and the frame functions) run synchronously, and each gets the
+ * time of the attempt where it needs one. They
  * may submit independent requests, but must not run, quiesce or destroy this
  * engine, cancel the request being attempted, or report its transmit result
  * inline. The bridge reports that result in a later worker step. Completion
@@ -66,6 +72,7 @@
 
 #include "../tables/address.h"
 #include "../tables/route.h"
+#include "../packet/frame.h"
 #include "../packet/packet.h"
 #include "../util/scheduler.h"
 
@@ -165,7 +172,7 @@ typedef struct NetOutputIpAttributes {
 } NetOutputIpAttributes_t;
 
 /**
- * @brief What one attempt builds a frame from.
+ * @brief What one attempt writes a frame from.
  */
 typedef struct NetOutputFrameInput {
     // What the engine chose for this attempt, with the neighbor filled in.
@@ -174,26 +181,39 @@ typedef struct NetOutputFrameInput {
     uint8_t                  Protocol;
     enum NetPacketClass      Class;
     NetOutputIpAttributes_t  Ip;
-    // The payload of the request, or the segment that the Finalize function
-    // of the request made.
+    // The payload of the request. It is only read, so it is the same for
+    // every attempt.
     NetPacketRef_t           Payload;
+    // The number of bytes of the transport segment, which follows the IP
+    // header: the payload, and the transport header if the request has a
+    // WriteSegment function. The builder needs it for the length field of
+    // the IP header.
+    uint32_t                 SegmentLength;
 } NetOutputFrameInput_t;
 
 /**
- * @brief Builds a new sealed transport segment for the chosen source, path MTU
- * and destination. The original payload stays immutable across retries. The
- * returned descriptor must differ from Payload and have the same packet class.
- * A checksum that includes an IP pseudo-header is completed here.
+ * @brief Appends the transport segment of a request to its frame: the
+ * transport header for the chosen source and destination, and then the
+ * payload (NetFrameAppendPacket). The frame already holds the link and IP
+ * headers. The function must append exactly input->SegmentLength bytes, and
+ * the payload stays as it is for the next attempt.
+ *
+ * A checksum that covers an IP pseudo-header is handled here. The function
+ * either writes the finished checksum, or writes the folded pseudo-header sum
+ * into the checksum field and asks the adapter for the rest with
+ * NetFrameSetChecksum. The offset of the transport header in the frame is
+ * NetFrameGetLength at the time the function is called.
  *
  * @param now Time of the attempt, in monotonic nanoseconds.
- * @return OS_EOK with a new segment, or an error with segmentOut invalid.
+ * @return OS_EOK, or an error, which ends the request. The engine aborts the
+ *         frame on an error and on a length that differs from SegmentLength.
  */
-typedef oserr_t (*NetOutputFinalize_t)(
-    _In_  void*                        context,
-    _In_  uint64_t                     now,
-    _In_  NetPacketContext_t*          packets,
-    _In_  const NetOutputFrameInput_t* input,
-    _Out_ NetPacketRef_t*              segmentOut);
+typedef oserr_t (*NetOutputWriteSegment_t)(
+    _In_    void*                        context,
+    _In_    uint64_t                     now,
+    _In_    NetPacketContext_t*          packets,
+    _In_    const NetOutputFrameInput_t* input,
+    _InOut_ NetFrame_t*                  frame);
 
 /**
  * @brief Gives the link address of an on-link neighbor. It is only called for
@@ -231,43 +251,65 @@ typedef oserr_t (*NetOutputPathMtu_t)(
     _Out_ NetPathMtu_t*            mtuOut);
 
 /**
- * @brief Makes the sealed frame for a choice: the link header with the
- * neighbor and the interface, followed by the IP header with the chosen source.
- * The IP module of an address family sets it with NetOutputSetBuilder. A
- * request for a family without a builder fails with OS_ENOTSUPPORTED.
+ * @brief Starts the frame for a choice. It appends the link header, with the
+ * neighbor and the interface, and then the IP header with the chosen source,
+ * to an empty frame. The IP module of an address family sets it with
+ * NetOutputSetBuilder. A request for a family without a builder fails with
+ * OS_ENOTSUPPORTED.
  *
- * The function reads the payload and never releases it, and it returns a new
- * sealed frame of input->Class. The frame descriptor must differ from the
- * payload descriptor. The frame has no frame check sequence (FCS) at the end.
- * The complete IP length, including options or extension headers, must fit
+ * The transport segment is appended after this function returns, and
+ * input->SegmentLength says how long it will be. The function does not read
+ * the payload. The frame has no frame check sequence (FCS) at the end. The
+ * engine checks that the IP header and the segment together fit
  * Choice.EffectiveMtu.
  *
+ * @param now               Time of the attempt, in monotonic nanoseconds.
+ * @param frame             The empty frame in the adapter slot.
  * @param linkHeaderSizeOut Receives the number of bytes of link header at the
  *        start of the frame (14 for Ethernet II without tags), so the engine
  *        can find the IP packet without knowing the link framing.
+ * @return OS_EOK, or an error, which ends the request. The engine aborts the
+ *         frame then.
  */
 typedef oserr_t (*NetOutputBuild_t)(
-    _In_  void*                        context,
-    _In_  uint64_t                     now,
-    _In_  NetPacketContext_t*          packets,
-    _In_  const NetOutputFrameInput_t* input,
-    _Out_ NetPacketRef_t*              frameOut,
-    _Out_ uint32_t*                    linkHeaderSizeOut);
+    _In_    void*                        context,
+    _In_    uint64_t                     now,
+    _In_    const NetOutputFrameInput_t* input,
+    _InOut_ NetFrame_t*                  frame,
+    _Out_   uint32_t*                    linkHeaderSizeOut);
 
 /**
- * @brief Hands a frame to the bridge, bound to the binding of the choice. It
- * returns OS_EBUSY if the bridge cannot take the frame now, and OS_ENOENT or
- * OS_ENOTCONNECTED if the binding is gone or cannot send. The frame never
- * left in those cases and stays with the caller. On success the frame belongs
- * to the bridge and the reference is cleared. The cookie must come back
- * through NetOutputOnTransmitted.
+ * @brief Begins a frame in a transmit slot of the adapter behind a binding.
+ * The core points it at NetBridgeTxBegin, which lists the statuses. The
+ * engine acts on three of them: OS_EBUSY parks the request until there is
+ * room, and OS_ENOENT or OS_ENOTCONNECTED say that the binding is gone or
+ * cannot send, so the request chooses again. Nothing is held on failure.
  */
-typedef oserr_t (*NetOutputTransmit_t)(
-    _In_    void*                  context,
-    _InOut_ NetPacketRef_t*        frame,
-    _In_    const NetBindingRef_t* binding,
-    _In_    enum NetPacketClass    packetClass,
-    _In_    uint64_t               cookie);
+typedef oserr_t (*NetOutputBeginFrame_t)(
+    _In_  void*                  context,
+    _In_  const NetBindingRef_t* binding,
+    _In_  enum NetPacketClass    packetClass,
+    _Out_ NetFrame_t*            frameOut);
+
+/**
+ * @brief Hands the written frame to the adapter (NetBridgeTxCommit). The frame
+ * has ended when this returns, whatever the status is. On success the cookie
+ * must come back through NetOutputOnTransmitted. On failure it never does.
+ * OS_ENOENT and OS_ENOTCONNECTED say that the frame never left, and the
+ * request chooses again.
+ */
+typedef oserr_t (*NetOutputCommitFrame_t)(
+    _In_    void*       context,
+    _InOut_ NetFrame_t* frame,
+    _In_    uint64_t    cookie);
+
+/**
+ * @brief Gives up a frame from the BeginFrame function (NetBridgeTxAbort).
+ * Nothing is reported for it later.
+ */
+typedef oserr_t (*NetOutputAbortFrame_t)(
+    _In_    void*       context,
+    _InOut_ NetFrame_t* frame);
 
 /**
  * @brief Limits of an engine and where its frames go. The resolver, the
@@ -277,29 +319,32 @@ typedef oserr_t (*NetOutputTransmit_t)(
  */
 typedef struct NetOutputConfig {
     // The number of request records.
-    uint32_t            MaxRequests;
+    uint32_t               MaxRequests;
     // The payload bytes that all live requests may hold together.
-    uint32_t            MaxBytes;
+    uint32_t               MaxBytes;
     // The part of MaxRequests and MaxBytes that is reserved for control
     // packets. Data may only use the remainder, and control may only use the
     // reserve. Both must be zero to disable control requests, or both nonzero
     // and smaller than the total.
-    uint32_t            ControlRequests;
-    uint32_t            ControlBytes;
+    uint32_t               ControlRequests;
+    uint32_t               ControlBytes;
     // Limits the requests of one account (for example one socket), separately
     // for each packet class. Zero means no limit.
-    uint32_t            MaxPerAccount;
+    uint32_t               MaxPerAccount;
     // How often a committed choice may be voided before the request fails.
-    uint32_t            MaxReselections;
+    uint32_t               MaxReselections;
     // The longest a request waits for a neighbor or for room in the bridge,
     // counted again after a voided commit.
-    uint64_t            WaitNanoseconds;
+    uint64_t               WaitNanoseconds;
     // The delay before a request that found the bridge full is tried again if
     // no transmit has finished by then.
-    uint64_t            RetryNanoseconds;
-    // Where finished frames go, with TransmitContext as its context. Required.
-    NetOutputTransmit_t Transmit;
-    void*               TransmitContext;
+    uint64_t               RetryNanoseconds;
+    // How a frame is begun, committed and aborted, with FrameContext as the
+    // context of all three. All three are required.
+    NetOutputBeginFrame_t  BeginFrame;
+    NetOutputCommitFrame_t CommitFrame;
+    NetOutputAbortFrame_t  AbortFrame;
+    void*                  FrameContext;
 } NetOutputConfig_t;
 
 /**
@@ -324,11 +369,15 @@ typedef struct NetOutputRequest {
     NetOutputTarget_t       Target;
     uint8_t                 Protocol;
     NetOutputIpAttributes_t Ip;
-    // Runs for each attempt after source and MTU selection. Without it, the
-    // payload must already be a complete transport segment. FinalizeContext
-    // stays valid until completion.
-    NetOutputFinalize_t     Finalize;
-    void*                   FinalizeContext;
+    // Runs for each attempt, after the link and IP headers are in the frame,
+    // and appends the transport segment. Without it the payload is the
+    // complete segment, and the engine appends it. WriteSegmentContext stays
+    // valid until completion.
+    NetOutputWriteSegment_t WriteSegment;
+    void*                   WriteSegmentContext;
+    // The number of bytes that WriteSegment appends. It must be nonzero with
+    // WriteSegment, and is not read without it.
+    uint32_t                SegmentLength;
     // What the limits are charged to, or zero for nothing.
     uint64_t                Account;
     // Required. CompletionContext stays valid until completion, including the
@@ -346,9 +395,12 @@ typedef struct NetOutputStats {
     uint64_t Committed;
     // Commits that a transmit result voided, because the frame never left.
     uint64_t CommitsVoided;
-    // Frames that Transmit refused because the binding was gone or could not
-    // send, after which the request chose again.
+    // Frames that the bridge refused because the binding was gone or could
+    // not send, after which the request chose again.
     uint64_t FramesRefused;
+    // Frames that were begun and then given up, because the builder or
+    // WriteSegment failed or the frame did not pass a check.
+    uint64_t FramesAborted;
     uint64_t NeighborWaits;
     uint64_t CapacityWaits;
     uint64_t Reselections;
@@ -482,7 +534,8 @@ NetOutputQueryChoice(
  *         the resolver cannot reach the neighbor, OS_EBUFFER if the datagram
  *         does not fit the MTU (fragmentation is not done here),
  *         OS_ENOTSUPPORTED for an interface without an adapter or an address
- *         family without a builder, or the error of the builder.
+ *         family without a builder, or the error of the builder, of
+ *         WriteSegment or of the frame functions.
  */
 __EXTERN oserr_t
 NetOutputSubmit(
@@ -506,7 +559,7 @@ NetOutputCancel(
     _In_ const NetOutputRef_t* ref);
 
 /**
- * @brief Reports the result of a transmit that the Transmit function started. A
+ * @brief Reports the result of a frame that the CommitFrame function took. A
  * result that says the frame never left, with OS_ENOENT or OS_ENOTCONNECTED, lets
  * the request choose again. Any other result ends it. A cookie that matches no
  * committed request is counted and ignored.
@@ -534,7 +587,9 @@ NetOutputNeighborChanged(
  * context (see util/scheduler.h). A waiting request is ready when a table it
  * was chosen from has changed, when it was woken, or when a time has passed
  * (the retry time, the end of the wait or a change of the source lifetime). One
- * item handles the oldest ready request. The deadline of the source is the
+ * item handles one ready request: the oldest of its packet class, with control
+ * and data taking turns when both have a ready request. The deadline of the
+ * source is the
  * earliest time at which a waiting request becomes ready. The quota and
  * DeadlineEndsPass are left for the caller to set.
  */

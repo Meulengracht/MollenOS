@@ -70,15 +70,17 @@ __IsCommitted(
  * Creating, setting up and destroying the engine.
  */
 
-// Checks the limits and the Transmit function of a configuration. See
+// Checks the limits and the frame functions of a configuration. See
 // NetOutputConfig_t for the rules of the control reserve.
 static bool
 __ConfigIsValid(
     _In_ const NetOutputConfig_t* config)
 {
     if (config->MaxRequests == 0 || config->MaxBytes == 0 ||
-        config->WaitNanoseconds == 0 || config->RetryNanoseconds == 0 ||
-        config->Transmit == NULL) {
+        config->WaitNanoseconds == 0 || config->RetryNanoseconds == 0) {
+        return false;
+    }
+    if (config->BeginFrame == NULL || config->CommitFrame == NULL || config->AbortFrame == NULL) {
         return false;
     }
     if (config->ControlRequests >= config->MaxRequests || config->ControlBytes >= config->MaxBytes) {
@@ -217,9 +219,11 @@ NetOutputDestroy(
     if (output == NULL) {
         return OS_EINVALPARAMS;
     }
+
     if (output->Live.Requests != 0) {
         return OS_EBUSY;
     }
+
     free(output->Records);
     free(output);
     return OS_EOK;
@@ -242,6 +246,7 @@ NetOutputQueryChoice(
     if (output == NULL || target == NULL || choiceOut == NULL) {
         return OS_EINVALPARAMS;
     }
+    
     resolved = *target;
     oserr = NetOutputResolveTarget(output->Interfaces, &resolved);
     if (oserr != OS_EOK) {
@@ -388,10 +393,17 @@ __RequestIsValid(
     if (request->Completion == NULL) {
         return false;
     }
+
+    // A WriteSegment function appends at least a transport header.
+    if (request->WriteSegment != NULL && request->SegmentLength == 0) {
+        return false;
+    }
+
     if (request->Ip.FlowLabel > __MAX_FLOW_LABEL ||
         (request->Target.Destination.Family == NET_FAMILY_IPV4 && request->Ip.FlowLabel != 0)) {
         return false;
     }
+
     return request->Ip.Fragmentation >= NET_OUTPUT_FRAGMENT_DEFAULT &&
            request->Ip.Fragmentation <= NET_OUTPUT_FRAGMENT_ALLOW;
 }
@@ -514,6 +526,7 @@ __SetupRecord(
     record->Payload = payload->Packet;
     record->Class = payload->Class;
     record->PayloadLength = payload->Length;
+    record->SegmentLength = request->WriteSegment != NULL ? request->SegmentLength : payload->Length;
     record->Sequence = output->NextSequence++;
     record->Deadline = now + output->Config.WaitNanoseconds;
     record->Reselections = 0;
@@ -828,26 +841,44 @@ __OutputHasWork(
     return false;
 }
 
-// Returns the slot of the ready request that was submitted first, or
-// NET_SLOT_NONE. The oldest goes first, so requests keep their order.
+// Returns the slot of the ready request that runs next, or NET_SLOT_NONE.
+// Within a packet class the request that was submitted first goes first, so
+// requests keep their order. When requests of both classes are ready, control
+// and data take turns, starting with control. No frame waits in the bridge,
+// so this is where a control request, such as an ACK, gets ahead of the data
+// that waits for the same adapter, and where a flood of control requests is
+// kept from holding the data back.
 static uint32_t
-__FindOldestReady(
+__FindNextReady(
     _In_ NetOutput_t* output,
     _In_ uint64_t     now)
 {
-    uint32_t oldest = NET_SLOT_NONE;
+    uint32_t oldest[NET_PACKET_CLASS_COUNT] = { NET_SLOT_NONE, NET_SLOT_NONE };
     uint32_t i;
 
     for (i = 0; i < output->Config.MaxRequests; i++) {
         const NetOutputRecord_t* candidate = &output->Records[i];
+        uint32_t*                current;
+
         if (!__IsReady(output, candidate, now)) {
             continue;
         }
-        if (oldest == NET_SLOT_NONE || candidate->Sequence < output->Records[oldest].Sequence) {
-            oldest = i;
+        // The class of a live request is one of the two, since submit checked
+        // its payload.
+        current = &oldest[candidate->Class];
+        if (*current == NET_SLOT_NONE || candidate->Sequence < output->Records[*current].Sequence) {
+            *current = i;
         }
     }
-    return oldest;
+
+    if (oldest[NET_PACKET_CLASS_CONTROL] == NET_SLOT_NONE) {
+        return oldest[NET_PACKET_CLASS_DATA];
+    }
+    if (oldest[NET_PACKET_CLASS_DATA] == NET_SLOT_NONE) {
+        return oldest[NET_PACKET_CLASS_CONTROL];
+    }
+    return output->LastRunClass == NET_PACKET_CLASS_CONTROL ?
+           oldest[NET_PACKET_CLASS_DATA] : oldest[NET_PACKET_CLASS_CONTROL];
 }
 
 // Ends a parked request whose wait time is over. A neighbor that never
@@ -867,8 +898,8 @@ __TimeOut(
     __Finish(output, slot, status);
 }
 
-// Handles the oldest ready request: it times out, or it makes one attempt to
-// send.
+// Handles the ready request that is next in turn (__FindNextReady): it times
+// out, or it makes one attempt to send.
 static void
 __OutputRunOne(
     _In_ void*    context,
@@ -879,11 +910,12 @@ __OutputRunOne(
     uint32_t           slot;
     oserr_t            oserr;
 
-    slot = __FindOldestReady(output, now);
+    slot = __FindNextReady(output, now);
     if (slot == NET_SLOT_NONE) {
         return;
     }
     record = &output->Records[slot];
+    output->LastRunClass = record->Class;
 
     // The deadline only counts for a parked request. A request that chooses
     // again got a new one when its commit was voided.

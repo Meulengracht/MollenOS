@@ -51,8 +51,9 @@ typedef struct NetCore NetCore_t;
  *
  * Bridge holds the limits of the bridge and the registry it calls, and Output
  * the limits of the IP output engine. The stack connects the two parts
- * itself, so it overwrites Bridge.Wake, Bridge.WakeContext, Output.Transmit
- * and Output.TransmitContext. The caller leaves those four empty. The
+ * itself, so it overwrites Bridge.Wake and Bridge.WakeContext, and the frame
+ * functions of the engine: Output.BeginFrame, Output.CommitFrame,
+ * Output.AbortFrame and Output.FrameContext. The caller leaves those empty. The
  * neighbor and IP modules set their functions on the engine when they are
  * added.
  *
@@ -107,6 +108,11 @@ typedef struct NetCoreStats {
     uint64_t InterfacesRemoved;
     uint64_t BindingsAttached;
     uint64_t BindingsDetached;
+    // Adapters that were attached with fewer transmit slots than the frames
+    // one interface may have with its adapter (Bridge.TxPerInterface plus
+    // Bridge.TxControlReserve). Each one was logged. On such an adapter a
+    // frame can be admitted and then find no slot.
+    uint64_t BindingsShortOfTxSlots;
     // Latency measurements. A pass should end within MaxPassNanoseconds, plus
     // at most one item per work source. PassOverruns counts the passes that did
     // not, which means one work item took long, for example while it waited for

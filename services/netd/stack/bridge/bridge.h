@@ -85,9 +85,8 @@ typedef struct NetBridgeBackend {
 } NetBridgeBackend_t;
 
 /**
- * @brief Called by the worker once for every frame that NetBridgeTxCommit or
- * NetBridgeTxEnqueue accepted, with the cookie of the caller and the final
- * status. Status is OS_EOK if the device finished reading the frame, which
+ * @brief Called by the worker once for every frame that NetBridgeTxCommit
+ * accepted, with the cookie of the caller and the final status. Status is OS_EOK if the device finished reading the frame, which
  * does not mean the peer got it.
  */
 typedef void (*NetBridgeTxResultFunction_t)(
@@ -174,9 +173,8 @@ typedef struct NetBridge NetBridge_t;
 /**
  * @brief Allocates a bridge with all records and queues.
  *
- * @param packets    The packet context that received buffers are imported into
- *                   and that holds the packets a frame is copied from. It
- *                   must outlive the bridge.
+ * @param packets    The packet context that received buffers are imported
+ *                   into. It must outlive the bridge.
  * @param interfaces The interface table that a binding is checked against
  *                   when a frame begins. It must outlive the bridge.
  * @return OS_EOK, OS_EINVALPARAMS for a bad configuration or a missing packet
@@ -234,6 +232,9 @@ typedef struct NetBridgeLifecycleEvent {
     uint64_t             RemovalRevision;
     enum NetAdapterState State;
     uint32_t             Mtu;
+    // The number of transmit slots of the adapter, or zero while it is not
+    // known. See NetAdapterStatus_t.
+    uint32_t             TxSlots;
     uint8_t              Mac[NET_MAC_SIZE];
     bool                 CarrierUp;
     bool                 Removed;
@@ -451,32 +452,6 @@ __EXTERN oserr_t
 NetBridgeTxAbort(
     _In_    NetBridge_t* bridge,
     _InOut_ NetFrame_t*  frame);
-
-/**
- * @brief Sends a sealed frame: begins a frame on the binding, copies the
- * packet into it and commits it. On success the packet is released and the
- * caller's reference is cleared. On failure the packet stays with the caller
- * and no completion follows.
- *
- * This is the path of senders that still build their frame as a packet. A
- * sender that writes into the adapter slot uses NetBridgeTxBegin.
- *
- * @param frame Sealed frame, starting with the Ethernet header.
- * @param binding Adapter binding to send on.
- * @param packetClass Admission class of the frame.
- * @param completion Where the result of the transmit goes. It is copied.
- * @return OS_EOK, OS_ENOENT for a stale packet reference, OS_EINVALPARAMS for
- *         a bad packet or a completion without a function, OS_EBUFFER for a
- *         frame larger than the interface or the adapter slot allows, or a
- *         status of NetBridgeTxBegin or NetBridgeTxCommit.
- */
-__EXTERN oserr_t
-NetBridgeTxEnqueue(
-    _In_    NetBridge_t*                   bridge,
-    _InOut_ NetPacketRef_t*                frame,
-    _In_    const NetBindingRef_t*         binding,
-    _In_    enum NetPacketClass            packetClass,
-    _In_    const NetBridgeTxCompletion_t* completion);
 
 /**
  * @brief Fills in the work source that delivers transmit results, with the

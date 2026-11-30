@@ -224,6 +224,7 @@ typedef struct NetBridgePort {
     atomic_uint_least64_t   PublishedInstance;
     atomic_uint_least32_t   PublishedState;
     atomic_uint_least32_t   PublishedMtu;
+    atomic_uint_least32_t   PublishedTxSlots;
     atomic_uint_least64_t   PublishedMac;
     atomic_uint_least32_t   PublishedCarrier;
     atomic_bool             PublishedRemoved;

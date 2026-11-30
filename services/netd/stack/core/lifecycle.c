@@ -165,6 +165,31 @@ __AddInterface(
     return OS_EOK;
 }
 
+// Checks that an adapter has a transmit slot for every frame the bridge may
+// admit for its interface at the same time. The bridge admits by its own
+// records: TxPerInterface data frames and TxControlReserve control frames per
+// interface. With fewer slots than that an admitted frame can find no slot,
+// and control frames are no longer sure of one while data fills the adapter.
+// The adapter still works, so this only logs and counts. A slot count of zero
+// means the adapter did not report one. The count is only known once the
+// adapter has sized its pools, which is after it was attached, so the check
+// runs each time the adapter starts running.
+static void
+__CheckTransmitSlots(
+    _In_ NetCore_t*                       core,
+    _In_ const NetBridgeLifecycleEvent_t* event)
+{
+    uint32_t needed = core->Config.Bridge.TxPerInterface + core->Config.Bridge.TxControlReserve;
+
+    if (event->TxSlots == 0 || event->TxSlots >= needed) {
+        return;
+    }
+
+    core->Stats.BindingsShortOfTxSlots++;
+    WARNING("NET-CORE: device %u port %u has %u transmit slots, fewer than the %u frames its interface may send at once",
+            event->Device, event->Port, event->TxSlots, needed);
+}
+
 // Attaches the adapter instance of an event to its interface, and reads the
 // entry again so it shows the new binding.
 static oserr_t
@@ -198,15 +223,17 @@ __AttachInstance(
     return OS_EOK;
 }
 
-// Copies the adapter state and the carrier of an event to the attached binding.
+// Copies the adapter state and the carrier of an event to the attached
+// binding. entry is the interface as it was before the event.
 static void
 __UpdateBindingState(
     _In_ NetCore_t*                       core,
     _In_ const NetBridgeLifecycleEvent_t* event,
     _In_ const NetInterface_t*            entry)
 {
-    NetBindingRef_t binding;
-    oserr_t         oserr;
+    enum NetInterfaceAdapterState adapterState = __MapAdapterState(event->State);
+    NetBindingRef_t               binding;
+    oserr_t                       oserr;
 
     oserr = NetInterfaceTableGetBinding(core->Interfaces, &entry->Self, &binding);
     if (oserr != OS_EOK) {
@@ -214,11 +241,17 @@ __UpdateBindingState(
         return;
     }
 
-    oserr = NetInterfaceTableSetAdapterState(core->Interfaces, &binding, __MapAdapterState(event->State));
+    oserr = NetInterfaceTableSetAdapterState(core->Interfaces, &binding, adapterState);
     if (oserr != OS_EOK) {
         ERROR("NET-CORE: updating the adapter state of device %u port %u failed: %u",
               event->Device, event->Port, oserr);
         return;
+    }
+
+    // The adapter starts running with this event, so its pools are sized.
+    if (adapterState == NET_INTERFACE_ADAPTER_RUNNING &&
+        entry->Binding.AdapterState != NET_INTERFACE_ADAPTER_RUNNING) {
+        __CheckTransmitSlots(core, event);
     }
 
     oserr = NetInterfaceTableSetCarrier(core->Interfaces, &binding, event->CarrierUp);

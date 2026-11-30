@@ -71,8 +71,9 @@ typedef struct __ArpMessage {
  * Sending.
  */
 
-// Builds one ARP frame and hands it to the adapter binding. ARP is control
-// traffic, so the frame uses the control pool of the packet layer.
+// Writes one ARP message and sends it on the adapter binding. ARP is control
+// traffic, so the frame is admitted as a control frame. The stack writes the
+// frame straight into a transmit slot of the adapter, so no packet is made.
 static oserr_t
 __Send(
     _In_ NetArp_t*              arp,
@@ -84,11 +85,9 @@ __Send(
     _In_ const uint8_t*         targetLink,
     _In_ const uint8_t*         targetAddress)
 {
-    uint8_t                 message[__ARP_SIZE] = { 0 };
-    NetEthernetFrameInput_t input;
-    NetPacketRef_t          packet = NET_PACKET_REF_INVALID;
-    uint32_t                linkHeaderSize;
-    oserr_t                 oserr;
+    uint8_t              message[__ARP_SIZE] = { 0 };
+    NetEthernetMessage_t linkFrame;
+    oserr_t              oserr;
 
     DDKWriteBe16(&message[__ARP_OFFSET_HARDWARE], __ARP_HARDWARE_ETHERNET);
     DDKWriteBe16(&message[__ARP_OFFSET_PROTOCOL], NET_ETHERTYPE_IPV4);
@@ -100,30 +99,26 @@ __Send(
     memcpy(&message[__ARP_OFFSET_TARGET_LINK], targetLink, NET_MAC_SIZE);
     memcpy(&message[__ARP_OFFSET_TARGET_ADDRESS], targetAddress, NET_IPV4_SIZE);
 
-    // The message fills the frame after the Ethernet header. The size of the
-    // link header is not used, since the frame is handed on as it is.
-    input = (NetEthernetFrameInput_t) {
-        .Class = NET_PACKET_CLASS_CONTROL,
+    // The message fills the frame after the Ethernet header. It is 28 bytes,
+    // so the frame is shorter than Ethernet allows, and the driver of the
+    // adapter fills it up when it sends it.
+    linkFrame = (NetEthernetMessage_t) {
         .Destination = frameDestination,
         .Source = senderLink,
         .EtherType = NET_ETHERTYPE_ARP,
-        .Header = message,
-        .HeaderLength = sizeof(message),
-        .Payload = NULL
+        .Bytes = message,
+        .Length = sizeof(message)
     };
-    oserr = NetEthernetBuildFrame(arp->Services.Packets, &input, &packet, &linkHeaderSize);
-    if (oserr != OS_EOK) {
-        arp->Stats.TransmitFailures++;
-        return oserr;
-    }
-
-    oserr = arp->Services.SendLinkFrame(arp->Services.CoreContext, &packet, binding,
-                                        NET_PACKET_CLASS_CONTROL);
+    oserr = arp->Services.SendLinkFrame(
+        arp->Services.CoreContext,
+        binding,
+        NET_PACKET_CLASS_CONTROL,
+        &linkFrame
+    );
     if (oserr != OS_EOK) {
         // OS_EBUSY is normal while the adapter has no room. A request is sent
         // again by its timer, and the peer repeats a request it got no reply to.
         arp->Stats.TransmitFailures++;
-        NetPacketDiscard(arp->Services.Packets, &packet, "NET-ARP", "an ARP frame that was not accepted");
         return oserr;
     }
     return OS_EOK;

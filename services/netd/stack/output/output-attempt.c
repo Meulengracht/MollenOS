@@ -19,111 +19,28 @@
  * order, and each step needs the result of the one before it:
  *   1. Choose the path and the source, and apply the path MTU.
  *   2. Resolve the link address of the next hop.
- *   3. Let the Finalize function of the request make the transport segment.
- *   4. Let the builder of the address family make the frame.
- *   5. Hand the frame to the bridge with the Transmit function.
- * The payload of the request is only read. Packets that a step makes are
- * released here unless the bridge took them.
+ *   3. Begin a frame, which takes a transmit slot of the adapter.
+ *   4. Let the builder of the address family append the link and IP headers.
+ *   5. Append the transport segment: with the WriteSegment function of the
+ *      request, or the payload as it is.
+ *   6. Commit the frame.
+ * The frame is written straight into the adapter slot (packet/frame.h). The
+ * payload of the request is only read, so every attempt writes the same
+ * bytes again.
  *
- * Every step reports with a status. Step 2 and step 5 can also find that the
- * request has to wait. The attempt then parks the request itself and counts
- * as a success, because the request lives on. The same holds when step 5
- * finds that the binding of the choice is gone and the request chooses again.
+ * Every step reports with a status. Three steps can also find that the
+ * request lives on without a frame: step 2 parks it for a neighbor, step 3
+ * parks it when the bridge has no room, and steps 3 and 6 let it choose again
+ * when the binding of the choice is gone. The attempt then counts as a
+ * success.
+ *
+ * From step 3 on the attempt holds an open frame. Every way out of the
+ * attempt commits that frame or aborts it, so no adapter slot stays behind.
  */
 
 #include "output-private.h"
 #include "../types/ipdefs.h"
 #include <ddk/utils.h>
-
-static bool
-__SamePacket(
-    _In_ const NetPacketRef_t* a,
-    _In_ const NetPacketRef_t* b)
-{
-    return a->Context == b->Context && a->Slot == b->Slot && a->Generation == b->Generation;
-}
-
-
-// Releases a packet that a step of the attempt made, if there is one. what
-// names the packet in the log if the release fails.
-static void
-__ReleaseTemporary(
-    _In_    NetOutput_t*    output,
-    _InOut_ NetPacketRef_t* packet,
-    _In_    const char*     what)
-{
-    if (!NetPacketRefIsValid(packet)) {
-        return;
-    }
-    NetPacketDiscard(output->Packets, packet, "NET-OUTPUT", what);
-}
-
-// Tells if a packet that Finalize or the builder returned is one of the
-// packets it was given: the payload of the request, or the payload of the
-// frame input, which is the segment once Finalize has made one. Both functions
-// must return a packet of their own.
-static bool
-__IsInputPacket(
-    _In_ const NetOutputRecord_t*     record,
-    _In_ const NetOutputFrameInput_t* input,
-    _In_ const NetPacketRef_t*        packet)
-{
-    return __SamePacket(packet, &record->Payload) || __SamePacket(packet, &input->Payload);
-}
-
-// Checks a packet that Finalize or the builder returned. It must be a packet
-// of its own, and a sealed packet of the request's class. Checking the class
-// at this boundary keeps a control request from using a data frame in the
-// bridge. madeBy names the function in the log.
-// Returns OS_EOK with the length of the packet, OS_EINVALPARAMS for a packet
-// the function was given, one that is not sealed or one of another class, or
-// the error of the packet layer for a reference that names no packet.
-static oserr_t
-__CheckReturnedPacket(
-    _In_  NetOutput_t*                 output,
-    _In_  uint32_t                     slot,
-    _In_  const NetOutputFrameInput_t* input,
-    _In_  const NetPacketRef_t*        packet,
-    _In_  const char*                  madeBy,
-    _Out_ uint32_t*                    lengthOut)
-{
-    const NetOutputRecord_t* record = &output->Records[slot];
-    enum NetPacketClass      packetClass;
-    oserr_t                  oserr;
-
-    if (__IsInputPacket(record, input, packet)) {
-        WARNING("NET-OUTPUT: %s of request slot %u returned a packet it was given", madeBy, slot);
-        return OS_EINVALPARAMS;
-    }
-
-    oserr = NetOutputInspectPacket(output, packet, &packetClass, lengthOut);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    if (packetClass != record->Class) {
-        return OS_EINVALPARAMS;
-    }
-    return OS_EOK;
-}
-
-// Releases what Finalize or the builder returned when the attempt cannot use
-// it. A packet that the function was given is only forgotten and never
-// released, because it belongs to the request or to the attempt. That keeps
-// the payload alive even when a function breaks the rule and returns it.
-static void
-__ReleaseRefused(
-    _In_    NetOutput_t*                 output,
-    _In_    const NetOutputRecord_t*     record,
-    _In_    const NetOutputFrameInput_t* input,
-    _InOut_ NetPacketRef_t*              packet,
-    _In_    const char*                  what)
-{
-    if (__IsInputPacket(record, input, packet)) {
-        *packet = NET_PACKET_REF_INVALID;
-        return;
-    }
-    __ReleaseTemporary(output, packet, what);
-}
 
 // Tells if a transport segment of the given length fits the MTU of the choice
 // once the IP header is added. The comparison is written without a sum, so a
@@ -144,7 +61,7 @@ __FitsMtu(
 }
 
 // Step 1. Chooses the path and the source for a request, and checks that a
-// frame can leave through the choice and that the payload fits its MTU.
+// frame can leave through the choice and that the segment fits its MTU.
 static oserr_t
 __SelectRequestChoice(
     _In_ NetOutput_t*       output,
@@ -170,7 +87,7 @@ __SelectRequestChoice(
         // interface that has no adapter.
         return OS_ENOTSUPPORTED;
     }
-    if (!__FitsMtu(record, record->PayloadLength)) {
+    if (!__FitsMtu(record, record->SegmentLength)) {
         return OS_EBUFFER;
     }
     return OS_EOK;
@@ -215,150 +132,180 @@ __ResolveNeighbor(
     return OS_EOK;
 }
 
-// Step 3. Runs the Finalize function of the request and checks the segment it
-// made: a new sealed packet of the request's class that fits the MTU. A
-// segment that fails a check is released here.
-// Returns OS_EOK, the error of Finalize, OS_EINVALPARAMS for a segment that
-// is the payload itself, is not sealed or has another class, the error of the
-// packet layer for a segment that names no packet, or OS_EBUFFER for one that
-// does not fit the MTU.
+// Step 3. Begins the frame of an attempt on the binding of the choice.
+// Returns OS_EOK with the open frame. Otherwise frameOut is closed, and
+// requestLivesOut tells if the request lives on all the same: the bridge had
+// no room and the request is parked for it, or the binding was gone and the
+// request chooses again. If it does not, the status is the reason the frame
+// cannot be sent.
 static oserr_t
-__FinalizeSegment(
-    _In_  NetOutput_t*                 output,
-    _In_  uint32_t                     slot,
-    _In_  uint64_t                     now,
-    _In_  const NetOutputFrameInput_t* input,
-    _Out_ NetPacketRef_t*              segmentOut)
+__BeginFrame(
+    _In_  NetOutput_t* output,
+    _In_  uint32_t     slot,
+    _In_  uint64_t     now,
+    _Out_ NetFrame_t*  frameOut,
+    _Out_ bool*        requestLivesOut)
 {
     NetOutputRecord_t* record = &output->Records[slot];
-    NetPacketRef_t     segment = NET_PACKET_REF_INVALID;
-    uint32_t           segmentLength;
     oserr_t            oserr;
 
-    *segmentOut = NET_PACKET_REF_INVALID;
-
-    oserr = record->Request.Finalize(record->Request.FinalizeContext, now, output->Packets, input,
-                                     &segment);
-    if (oserr != OS_EOK) {
-        // Finalize should leave no segment behind when it fails. One that it
-        // left anyway is released below.
-        goto release;
+    *requestLivesOut = false;
+    oserr = output->Config.BeginFrame(
+        output->Config.FrameContext,
+        &record->Choice.Path.Binding,
+        record->Class,
+        frameOut
+    );
+    if (oserr == OS_EOK) {
+        return OS_EOK;
     }
 
-    oserr = __CheckReturnedPacket(output, slot, input, &segment, "finalize", &segmentLength);
-    if (oserr != OS_EOK) {
-        goto release;
+    if (oserr == OS_EBUSY) {
+        NetOutputPark(output, record, NET_OUTPUT_RECORD_WAIT_CAPACITY, now);
+        *requestLivesOut = true;
+        return oserr;
     }
-    if (!__FitsMtu(record, segmentLength)) {
-        oserr = OS_EBUFFER;
-        goto release;
-    }
-    *segmentOut = segment;
-    return OS_EOK;
 
-release:
-    __ReleaseRefused(output, record, input, &segment, "a refused transport segment");
+    // The binding was detached, replaced or cannot send, and the tables may
+    // not show it yet. No frame was sent, so another choice can be tried.
+    *requestLivesOut = NetOutputChooseAgainAfterRefusal(output, slot, oserr, now);
     return oserr;
 }
 
-// Step 4. Runs the builder and checks the frame it made: a new sealed
-// packet of the request's class, with an IP packet that fits the MTU. A frame
-// that fails a check is released here.
-// Returns OS_EOK, the error of the builder, OS_EINVALPARAMS for a frame that
-// is one of the packets the builder was given, is not sealed, has another
-// class or is shorter than its link header, the error of the packet layer for
-// a frame that names no packet, or OS_EBUFFER for an IP packet that does not
-// fit the MTU.
+// Gives up the open frame of an attempt that cannot finish it. The request
+// ends with the error of the step that failed, so a failure of the abort is
+// only logged.
+static void
+__AbortFrame(
+    _In_    NetOutput_t* output,
+    _In_    uint32_t     slot,
+    _InOut_ NetFrame_t*  frame)
+{
+    oserr_t oserr;
+
+    output->Stats.FramesAborted++;
+    oserr = output->Config.AbortFrame(output->Config.FrameContext, frame);
+    if (oserr != OS_EOK) {
+        ERROR("NET-OUTPUT: aborting the frame of request slot %u failed: %u", slot, oserr);
+    }
+}
+
+// Step 4. Runs the builder, which appends the link header and the IP header,
+// and checks what it wrote. Options and extension headers are only known
+// after the builder ran, so the path MTU is applied here to the IP header it
+// wrote and the segment that follows, before any byte of the segment is
+// copied.
+// Returns OS_EOK, the error of the builder, OS_EINVALPARAMS for a link header
+// that is longer than what the builder wrote, or OS_EBUFFER for an IP packet
+// that does not fit the MTU.
 static oserr_t
-__BuildFrame(
-    _In_  NetOutput_t*                 output,
-    _In_  uint32_t                     slot,
-    _In_  uint64_t                     now,
-    _In_  const NetOutputFrameInput_t* input,
-    _Out_ NetPacketRef_t*              frameOut)
+__WriteHeaders(
+    _In_    NetOutput_t*                 output,
+    _In_    uint32_t                     slot,
+    _In_    uint64_t                     now,
+    _In_    const NetOutputFrameInput_t* input,
+    _InOut_ NetFrame_t*                  frame)
 {
     const NetOutputFamilyFunctions_t* functions;
     NetOutputRecord_t*                record = &output->Records[slot];
-    NetPacketRef_t                    frame = NET_PACKET_REF_INVALID;
     uint32_t                          linkHeaderSize = 0;
-    uint32_t                          frameLength;
+    uint32_t                          headersSize;
+    uint32_t                          ipHeaderSize;
+    uint32_t                          mtu = record->Choice.EffectiveMtu;
     oserr_t                           oserr;
-
-    *frameOut = NET_PACKET_REF_INVALID;
 
     // __SelectRequestChoice checked that the family has a builder.
     functions = NetOutputGetFamilyFunctions(output, record->Request.Target.Destination.Family);
-    oserr = functions->Build(functions->BuildContext, now, output->Packets, input, &frame, &linkHeaderSize);
+    oserr = functions->Build(functions->BuildContext, now, input, frame, &linkHeaderSize);
     if (oserr != OS_EOK) {
-        // The builder should leave no frame behind when it fails. One that it
-        // left anyway is released below.
-        goto release;
+        return oserr;
     }
 
-    // input->Payload is the payload of the request, or the segment that
-    // Finalize made from it. The frame must be neither of them.
-    oserr = __CheckReturnedPacket(output, slot, input, &frame, "build", &frameLength);
-    if (oserr != OS_EOK) {
-        goto release;
+    headersSize = NetFrameGetLength(frame);
+    if (linkHeaderSize > headersSize) {
+        WARNING("NET-OUTPUT: the builder of request slot %u reported %u bytes of link header in %u bytes of headers",
+                slot, linkHeaderSize, headersSize);
+        return OS_EINVALPARAMS;
     }
 
-    // Options and extension headers are only known after Build. Apply the
-    // path MTU to the finished IP packet, which is the frame without the
-    // link header that Build reported.
-    if (frameLength < linkHeaderSize) {
-        oserr = OS_EINVALPARAMS;
-        goto release;
+    // The IP packet is the frame without the link header that the builder
+    // reported. The comparison is written without a sum, so it cannot wrap
+    // around.
+    ipHeaderSize = headersSize - linkHeaderSize;
+    if (ipHeaderSize > mtu || record->SegmentLength > mtu - ipHeaderSize) {
+        return OS_EBUFFER;
     }
-    if (frameLength - linkHeaderSize > record->Choice.EffectiveMtu) {
-        oserr = OS_EBUFFER;
-        goto release;
-    }
-    *frameOut = frame;
     return OS_EOK;
-
-release:
-    __ReleaseRefused(output, record, input, &frame, "a refused frame");
-    return oserr;
 }
 
-// Step 5. Hands the frame to the bridge, bound to the binding of the choice.
-// A frame that the bridge does not take is released here.
-// Returns OS_EOK if the request lives on: the bridge took the frame and the
-// request is COMMITTED, the bridge had no room and the request is parked for
-// it, or the binding was gone and the request chooses again. Any other status
-// is the reason the frame cannot be sent.
+// Step 5. Appends the transport segment to the frame: the WriteSegment
+// function of the request does it, or the payload is copied as it is. The
+// IP header that step 4 wrote names the length of the segment, so the bytes
+// that were appended are counted afterwards.
+// Returns OS_EOK, the error of WriteSegment or of the copy, or
+// OS_EINVALPARAMS for a segment of another length than the request named.
 static oserr_t
-__TransmitFrame(
-    _In_    NetOutput_t*    output,
-    _In_    uint32_t        slot,
-    _In_    uint64_t        now,
-    _InOut_ NetPacketRef_t* frame)
+__WriteSegment(
+    _In_    NetOutput_t*                 output,
+    _In_    uint32_t                     slot,
+    _In_    uint64_t                     now,
+    _In_    const NetOutputFrameInput_t* input,
+    _InOut_ NetFrame_t*                  frame)
+{
+    NetOutputRecord_t* record = &output->Records[slot];
+    uint32_t           headersSize = NetFrameGetLength(frame);
+    uint32_t           written;
+    oserr_t            oserr;
+
+    if (record->Request.WriteSegment != NULL) {
+        oserr = record->Request.WriteSegment(
+            record->Request.WriteSegmentContext,
+            now,
+            output->Packets,
+            input,
+            frame
+        );
+    } else {
+        // Without a WriteSegment function the payload already is the segment.
+        oserr = NetFrameAppendPacket(output->Packets, frame, &record->Payload, 0, record->PayloadLength);
+    }
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    written = NetFrameGetLength(frame) - headersSize;
+    if (written != record->SegmentLength) {
+        WARNING("NET-OUTPUT: the segment of request slot %u has %u bytes, and the request named %u",
+                slot, written, record->SegmentLength);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+// Step 6. Hands the written frame to the bridge. The frame has ended when
+// this returns, whatever the outcome is.
+// Returns OS_EOK if the request lives on: the bridge took the frame and the
+// request is COMMITTED, or the binding was gone and the request chooses
+// again. Any other status is the reason the frame cannot be sent.
+static oserr_t
+__CommitFrame(
+    _In_    NetOutput_t* output,
+    _In_    uint32_t     slot,
+    _In_    uint64_t     now,
+    _InOut_ NetFrame_t*  frame)
 {
     NetOutputRecord_t* record = &output->Records[slot];
     oserr_t            oserr;
 
-    oserr = output->Config.Transmit(
-        output->Config.TransmitContext,
-        frame,
-        &record->Choice.Path.Binding,
-        record->Class,
-        NetOutputMakeTxCookie(record, slot)
-    );
+    oserr = output->Config.CommitFrame(output->Config.FrameContext, frame, NetOutputMakeTxCookie(record, slot));
     if (oserr == OS_EOK) {
         output->Stats.Committed++;
         record->State = NET_OUTPUT_RECORD_COMMITTED;
         return OS_EOK;
     }
 
-    // The bridge did not take the frame, so it is still ours.
-    __ReleaseTemporary(output, frame, "an unsent frame");
-    if (oserr == OS_EBUSY) {
-        NetOutputPark(output, record, NET_OUTPUT_RECORD_WAIT_CAPACITY, now);
-        return OS_EOK;
-    }
-
-    // The binding was detached, replaced or cannot send, and the tables may
-    // not show it yet. The frame never left, so another choice can be tried.
+    // The adapter was stopped or replaced after the frame began. The frame
+    // never left, so another choice can be tried.
     if (NetOutputChooseAgainAfterRefusal(output, slot, oserr, now)) {
         return OS_EOK;
     }
@@ -373,8 +320,8 @@ NetOutputAttempt(
 {
     NetOutputRecord_t*    record = &output->Records[slot];
     NetOutputFrameInput_t input;
-    NetPacketRef_t        segment = NET_PACKET_REF_INVALID;
-    NetPacketRef_t        frame = NET_PACKET_REF_INVALID;
+    NetFrame_t            frame;
+    bool                  requestLives;
     oserr_t               oserr;
 
     oserr = __SelectRequestChoice(output, record, now);
@@ -393,29 +340,33 @@ NetOutputAttempt(
         return oserr;
     }
 
-    // The choice is complete. This is what Finalize and Build get to see.
+    // The choice is complete. This is what the builder and WriteSegment get
+    // to see.
     input.Choice = &record->Choice;
     input.Destination = &record->Request.Target.Destination;
     input.Protocol = record->Request.Protocol;
     input.Class = record->Class;
     input.Ip = record->Request.Ip;
     input.Payload = record->Payload;
+    input.SegmentLength = record->SegmentLength;
 
-    // Without a Finalize function the payload already is the segment.
-    if (record->Request.Finalize != NULL) {
-        oserr = __FinalizeSegment(output, slot, now, &input, &segment);
-        if (oserr != OS_EOK) {
-            return oserr;
-        }
-        input.Payload = segment;
+    // The adapter slot is only taken now, when nothing can make the request
+    // wait any more. A refusal leaves no frame behind.
+    oserr = __BeginFrame(output, slot, now, &frame, &requestLives);
+    if (oserr != OS_EOK) {
+        return requestLives ? OS_EOK : oserr;
     }
 
-    // The segment is only an input of Build. It is released as soon as Build
-    // returns, whatever the result, and made again for the next attempt.
-    oserr = __BuildFrame(output, slot, now, &input, &frame);
-    __ReleaseTemporary(output, &segment, "a transport segment");
+    oserr = __WriteHeaders(output, slot, now, &input, &frame);
     if (oserr != OS_EOK) {
+        __AbortFrame(output, slot, &frame);
         return oserr;
     }
-    return __TransmitFrame(output, slot, now, &frame);
+
+    oserr = __WriteSegment(output, slot, now, &input, &frame);
+    if (oserr != OS_EOK) {
+        __AbortFrame(output, slot, &frame);
+        return oserr;
+    }
+    return __CommitFrame(output, slot, now, &frame);
 }

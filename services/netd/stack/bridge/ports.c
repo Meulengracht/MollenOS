@@ -57,6 +57,7 @@ NetBridgePortsInit(
         atomic_init(&entry->PublishedInstance, 0);
         atomic_init(&entry->PublishedState, 0);
         atomic_init(&entry->PublishedMtu, 0);
+        atomic_init(&entry->PublishedTxSlots, 0);
         atomic_init(&entry->PublishedMac, 0);
         atomic_init(&entry->PublishedCarrier, 0);
         atomic_init(&entry->PublishedRemoved, false);
@@ -282,6 +283,7 @@ NetBridgeOnState(
     atomic_store_explicit(&entry->PublishedInstance, instance, memory_order_relaxed);
     atomic_store_explicit(&entry->PublishedState, (uint32_t)status->State, memory_order_relaxed);
     atomic_store_explicit(&entry->PublishedMtu, status->Mtu, memory_order_relaxed);
+    atomic_store_explicit(&entry->PublishedTxSlots, status->TxSlots, memory_order_relaxed);
     atomic_store_explicit(&entry->PublishedMac, __PackMac(status->Mac), memory_order_relaxed);
     
     if (instance != entry->InstanceId) {
@@ -435,6 +437,7 @@ __ReadPublished(
         lifecycleOut->InstanceId = atomic_load_explicit(&entry->PublishedInstance, memory_order_relaxed);
         lifecycleOut->State = (enum NetAdapterState)atomic_load_explicit(&entry->PublishedState, memory_order_relaxed);
         lifecycleOut->Mtu = atomic_load_explicit(&entry->PublishedMtu, memory_order_relaxed);
+        lifecycleOut->TxSlots = atomic_load_explicit(&entry->PublishedTxSlots, memory_order_relaxed);
         mac = atomic_load_explicit(&entry->PublishedMac, memory_order_relaxed);
         lifecycleOut->CarrierUp = atomic_load_explicit(&entry->PublishedCarrier, memory_order_relaxed) != 0;
         atomic_thread_fence(memory_order_acquire);

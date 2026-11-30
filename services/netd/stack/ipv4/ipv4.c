@@ -322,42 +322,32 @@ __WriteHeader(
     DDKWriteBe16(&header[__IPV4_OFFSET_CHECKSUM], NetChecksumFinish(&checksum));
 }
 
-// Builds the frame of one IPv4 packet. See NetOutputBuild_t. The link framing
-// is done by link/ethernet.c. The payload is not copied. The frame refers to
-// the same bytes.
+// Starts the frame of one IPv4 packet in its adapter slot. See
+// NetOutputBuild_t. It appends the Ethernet header, which link/ethernet.c
+// writes, and the IPv4 header. The output engine appends the transport
+// segment afterwards, and input->SegmentLength is its length.
 // Returns OS_EOK, OS_EINVALPARAMS for a frame that is not IPv4 or has no
-// neighbor, OS_EBUFFER for a payload that does not fit an IPv4 packet,
-// OS_ENOENT if the interface is gone, or the error of the packet layer
-// (OS_EBUSY if it has no room).
+// neighbor, OS_EBUFFER for a segment that does not fit an IPv4 packet or
+// headers that do not fit the frame, or OS_ENOENT if the interface is gone.
 static oserr_t
 __Build(
-    _In_  void*                        context,
-    _In_  uint64_t                     now,
-    _In_  NetPacketContext_t*          packets,
-    _In_  const NetOutputFrameInput_t* input,
-    _Out_ NetPacketRef_t*              frameOut,
-    _Out_ uint32_t*                    linkHeaderSizeOut)
+    _In_    void*                        context,
+    _In_    uint64_t                     now,
+    _In_    const NetOutputFrameInput_t* input,
+    _InOut_ NetFrame_t*                  frame,
+    _Out_   uint32_t*                    linkHeaderSizeOut)
 {
-    NetIpv4_t*              ipv4 = context;
-    NetInterface_t          interface;
-    NetEthernetFrameInput_t ethernet;
-    uint8_t                 header[NET_IPV4_MIN_HEADER_SIZE];
-    uint32_t                payloadLength;
-    oserr_t                 oserr;
-
-    *frameOut = NET_PACKET_REF_INVALID;
+    NetIpv4_t*     ipv4 = context;
+    NetInterface_t interface;
+    uint8_t        header[NET_IPV4_MIN_HEADER_SIZE];
+    oserr_t        oserr;
 
     if (input->Destination->Family != NET_FAMILY_IPV4 || input->Choice->Source.Family != NET_FAMILY_IPV4 ||
         !input->Choice->HasNeighbor) {
         ipv4->Stats.BuildFailures++;
         return OS_EINVALPARAMS;
     }
-    oserr = NetPacketGetLength(packets, &input->Payload, &payloadLength);
-    if (oserr != OS_EOK) {
-        ipv4->Stats.BuildFailures++;
-        return oserr;
-    }
-    if (payloadLength > __IPV4_MAX_PACKET_SIZE - NET_IPV4_MIN_HEADER_SIZE) {
+    if (input->SegmentLength > __IPV4_MAX_PACKET_SIZE - NET_IPV4_MIN_HEADER_SIZE) {
         ipv4->Stats.BuildFailures++;
         return OS_EBUFFER;
     }
@@ -369,23 +359,25 @@ __Build(
         return oserr;
     }
 
-    __WriteHeader(ipv4, input, payloadLength, header);
-    ethernet = (NetEthernetFrameInput_t) {
-        .Class = input->Class,
-        .Destination = input->Choice->Neighbor.LinkAddress,
-        .Source = interface.Config.Mac,
-        .EtherType = NET_ETHERTYPE_IPV4,
-        .Header = header,
-        .HeaderLength = NET_IPV4_MIN_HEADER_SIZE,
-        .Payload = &input->Payload,
-        .PayloadOffset = 0,
-        .PayloadLength = payloadLength
-    };
-    oserr = NetEthernetBuildFrame(packets, &ethernet, frameOut, linkHeaderSizeOut);
+    oserr = NetEthernetAppendHeader(
+        frame,
+        input->Choice->Neighbor.LinkAddress,
+        interface.Config.Mac,
+        NET_ETHERTYPE_IPV4
+    );
     if (oserr != OS_EOK) {
         ipv4->Stats.BuildFailures++;
         return oserr;
     }
+
+    __WriteHeader(ipv4, input, input->SegmentLength, header);
+    oserr = NetFrameAppend(frame, header, sizeof(header));
+    if (oserr != OS_EOK) {
+        ipv4->Stats.BuildFailures++;
+        return oserr;
+    }
+
+    *linkHeaderSizeOut = NET_ETHERNET_HEADER_SIZE;
     ipv4->Stats.FramesBuilt++;
     return OS_EOK;
 }

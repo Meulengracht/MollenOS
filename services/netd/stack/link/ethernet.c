@@ -298,18 +298,8 @@ NetEthernetDispatch(
 }
 
 /**
- * Building frames.
+ * The header of a frame that is sent.
  */
-
-// The buffer of the frame builder holds the Ethernet header and the protocol
-// header. A frame without payload also gets its padding from it, so the buffer
-// must hold a whole frame of the shortest size.
-#define __HEADERS_SIZE (NET_ETHERNET_HEADER_SIZE + NET_ETHERNET_MAX_PROTOCOL_HEADER_SIZE)
-_Static_assert(__HEADERS_SIZE >= NET_ETHERNET_MIN_FRAME_SIZE,
-               "the header buffer must hold a frame of the shortest size");
-
-// The zero bytes that fill up a frame which has a payload.
-static const uint8_t g_padding[NET_ETHERNET_MIN_FRAME_SIZE] = { 0 };
 
 // Writes an Ethernet II header into buffer, which holds NET_ETHERNET_HEADER_SIZE
 // bytes. destination and source are link addresses of NET_MAC_SIZE bytes.
@@ -325,110 +315,39 @@ __WriteHeader(
     DDKWriteBe16(&buffer[__ETHERNET_OFFSET_ETHERTYPE], etherType);
 }
 
-// Returns the number of zero bytes that a frame of headerSize header bytes and
-// payloadLength payload bytes needs to reach NET_ETHERNET_MIN_FRAME_SIZE.
-static uint32_t
-__PaddingSize(
-    _In_ uint32_t headerSize,
-    _In_ uint32_t payloadLength)
-{
-    if (headerSize >= NET_ETHERNET_MIN_FRAME_SIZE ||
-        payloadLength >= NET_ETHERNET_MIN_FRAME_SIZE - headerSize) {
-        return 0;
-    }
-    return NET_ETHERNET_MIN_FRAME_SIZE - headerSize - payloadLength;
-}
-
-// Tells if a frame has payload bytes that follow its protocol header.
-static bool
-__HasPayload(
-    _In_ const NetEthernetFrameInput_t* input)
-{
-    return input->Payload != NULL && input->PayloadLength != 0;
-}
-
-// Puts the headers, the payload and the padding into a new packet and seals
-// it. headers holds headersSize bytes, which include the padding when the frame
-// has no payload. paddingSize is the padding that follows a payload.
-static oserr_t
-__FillFrame(
-    _In_ NetPacketContext_t*            packets,
-    _In_ const NetEthernetFrameInput_t* input,
-    _In_ const NetPacketRef_t*          packet,
-    _In_ const uint8_t*                 headers,
-    _In_ uint32_t                       headersSize,
-    _In_ uint32_t                       paddingSize)
-{
-    oserr_t oserr;
-
-    oserr = NetPacketAppendCopy(packets, packet, headers, headersSize);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    if (__HasPayload(input)) {
-        oserr = NetPacketAppendRange(packets, packet, input->Payload, input->PayloadOffset,
-                                     input->PayloadLength);
-        if (oserr != OS_EOK) {
-            return oserr;
-        }
-    }
-    if (paddingSize != 0) {
-        oserr = NetPacketAppendCopy(packets, packet, g_padding, paddingSize);
-        if (oserr != OS_EOK) {
-            return oserr;
-        }
-    }
-    oserr = NetPacketSeal(packets, packet);
-    if (oserr != OS_EOK) {
-        ERROR("NET-ETH: sealing a built frame failed: %u", oserr);
-        return oserr;
-    }
-    return OS_EOK;
-}
-
 oserr_t
-NetEthernetBuildFrame(
-    _In_  NetPacketContext_t*            packets,
-    _In_  const NetEthernetFrameInput_t* input,
-    _Out_ NetPacketRef_t*                frameOut,
-    _Out_ uint32_t*                      linkHeaderSizeOut)
+NetEthernetAppendHeader(
+    _InOut_ NetFrame_t*    frame,
+    _In_    const uint8_t* destination,
+    _In_    const uint8_t* source,
+    _In_    uint16_t       etherType)
 {
-    uint8_t        headers[__HEADERS_SIZE] = { 0 };
-    NetPacketRef_t packet = NET_PACKET_REF_INVALID;
-    uint32_t       headersSize;
-    uint32_t       paddingSize;
-    oserr_t        oserr;
+    uint8_t header[NET_ETHERNET_HEADER_SIZE];
 
-    *frameOut = NET_PACKET_REF_INVALID;
-    if (input->HeaderLength > NET_ETHERNET_MAX_PROTOCOL_HEADER_SIZE) {
+    if (destination == NULL || source == NULL) {
         return OS_EINVALPARAMS;
     }
 
-    __WriteHeader(headers, input->Destination, input->Source, input->EtherType);
-    if (input->HeaderLength != 0) {
-        memcpy(&headers[NET_ETHERNET_HEADER_SIZE], input->Header, input->HeaderLength);
-    }
-    headersSize = NET_ETHERNET_HEADER_SIZE + input->HeaderLength;
-    if (__HasPayload(input)) {
-        paddingSize = __PaddingSize(headersSize, input->PayloadLength);
-    } else {
-        // The padding directly follows the headers. The buffer is zeroed, so
-        // the whole frame goes into the packet with one copy.
-        headersSize += __PaddingSize(headersSize, 0);
-        paddingSize = 0;
+    // The header is put together here and appended as a whole, so the frame
+    // never holds a part of it.
+    __WriteHeader(header, destination, source, etherType);
+    return NetFrameAppend(frame, header, sizeof(header));
+}
+
+oserr_t
+NetEthernetAppendMessage(
+    _InOut_ NetFrame_t*                 frame,
+    _In_    const NetEthernetMessage_t* message)
+{
+    oserr_t oserr;
+
+    if (message == NULL || message->Bytes == NULL || message->Length == 0) {
+        return OS_EINVALPARAMS;
     }
 
-    oserr = NetPacketCreateWithClass(packets, input->Class, 0, &packet);
+    oserr = NetEthernetAppendHeader(frame, message->Destination, message->Source, message->EtherType);
     if (oserr != OS_EOK) {
         return oserr;
     }
-    oserr = __FillFrame(packets, input, &packet, headers, headersSize, paddingSize);
-    if (oserr != OS_EOK) {
-        NetPacketDiscard(packets, &packet, "NET-ETH", "an Ethernet frame that could not be built");
-        return oserr;
-    }
-
-    *frameOut = packet;
-    *linkHeaderSizeOut = NET_ETHERNET_HEADER_SIZE;
-    return OS_EOK;
+    return NetFrameAppend(frame, message->Bytes, message->Length);
 }

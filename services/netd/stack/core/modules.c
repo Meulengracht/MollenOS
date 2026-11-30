@@ -25,21 +25,24 @@
  */
 
 #include "core-private.h"
+#include <ddk/utils.h>
 
 /**
  * What the stack offers to a module.
  */
 
-// Hands a link frame of a protocol module to the bridge. See
-// NetModuleServices_t.SendLinkFrame. The module is not told the result. It
-// goes to the LinkFrameResult function of the configuration, with a cookie of
-// zero, since nothing tells the link frames apart.
+// Sends a link frame of a protocol module. See
+// NetModuleServices_t.SendLinkFrame. The frame is begun on the binding,
+// written into the adapter slot and committed, all in this call, so no frame
+// stays open. The module is not told the result. It goes to the
+// LinkFrameResult function of the configuration, with a cookie of zero, since
+// nothing tells the link frames apart.
 static oserr_t
 __SendLinkFrame(
-    _In_    void*                  context,
-    _InOut_ NetPacketRef_t*        frame,
-    _In_    const NetBindingRef_t* binding,
-    _In_    enum NetPacketClass    packetClass)
+    _In_ void*                       context,
+    _In_ const NetBindingRef_t*      binding,
+    _In_ enum NetPacketClass         packetClass,
+    _In_ const NetEthernetMessage_t* linkFrame)
 {
     NetCore_t*              core = context;
     NetBridgeTxCompletion_t completion = {
@@ -47,7 +50,28 @@ __SendLinkFrame(
         .Context = core->Config.LinkFrameResultContext,
         .Cookie = 0
     };
-    return NetBridgeTxEnqueue(core->Bridge, frame, binding, packetClass, &completion);
+    NetFrame_t              frame;
+    oserr_t                 oserr;
+    oserr_t                 abortStatus;
+
+    oserr = NetBridgeTxBegin(core->Bridge, binding, packetClass, &frame);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    oserr = NetEthernetAppendMessage(&frame, linkFrame);
+    if (oserr != OS_EOK) {
+        // The caller gets the error of the message. A failed abort is only
+        // logged, and the bridge finds the frame at its next begin.
+        abortStatus = NetBridgeTxAbort(core->Bridge, &frame);
+        if (abortStatus != OS_EOK) {
+            ERROR("NET-CORE: aborting a link frame that could not be written failed: %u", abortStatus);
+        }
+        return oserr;
+    }
+
+    // A commit that fails has ended the frame itself.
+    return NetBridgeTxCommit(core->Bridge, &frame, &completion);
 }
 
 // See NetModuleServices_t.AddModule.
