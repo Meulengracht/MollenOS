@@ -6,3 +6,4 @@ endif ()
 
 add_subdirectory(common)
 add_subdirectory(genet)
+add_subdirectory(rp1-gem)

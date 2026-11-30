@@ -1,0 +1,14 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The Cadence GEM Ethernet MAC inside RP1 (Raspberry Pi 5, Pi 500 and
+  # Compute Module 5). deviced sets up its clocks on DevicePrepare and pulses
+  # the PHY reset line on request. The fallback "cdns,macb" is not listed,
+  # because other GEM integrations need clock, reset and address setup the
+  # driver does not have.
+  compatibles:
+    - raspberrypi,rp1-gem
+
+  # Access the GEM registers and install the fast interrupt handler.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
