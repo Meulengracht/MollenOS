@@ -48,12 +48,15 @@ GenetMacInitialize(
         {GENET_INTR1_MASK_SET, GENET_INTR_ALL},
         {GENET_INTR1_CLEAR, GENET_INTR_ALL},
 
-        // Received frames get a 64-byte status block and two padding bytes in front.
-        // Sent frames are plain.
+        // Received frames get a 64-byte status block and two padding bytes in
+        // front, and the status block carries the sum of the frame's bytes.
+        // Frames to send start with a 64-byte status block as well, which
+        // the driver fills in. As in Linux, both blocks are always on, so the
+        // slot layout does not depend on which checksums a client uses.
         {GENET_RBUF_CTRL, GENET_RBUF_STATUS_64B | GENET_RBUF_ALIGN_2B},
-        {GENET_RBUF_CHECK_CTRL, GENET_RBUF_L3_PARSE_DISABLE},
+        {GENET_RBUF_CHECK_CTRL, GENET_RBUF_CHECK_ENABLE | GENET_RBUF_L3_PARSE_DISABLE},
         {GENET_RBUF_TBUF_SIZE_CTRL, GENET_RBUF_TBUF_SIZE_V5},
-        {GENET_TBUF_CTRL, 0},
+        {GENET_TBUF_CTRL, GENET_TBUF_STATUS_64B},
 
         // Turn off energy-efficient Ethernet (EEE) in both FIFOs and the MAC.
         {GENET_RBUF_ENERGY_CTRL, 0},

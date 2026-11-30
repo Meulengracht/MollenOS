@@ -29,11 +29,28 @@
 
 DECL_STRUCT(GenetController);
 
-// Descriptors in each ring, and the size of the frame buffer behind each one.
-#define GENET_RING_COUNT   32U
-#define GENET_BUFFER_SIZE  2048U
-// Private frame storage: one ring of RX buffers followed by one ring of TX buffers.
-#define GENET_STORAGE_SIZE (2U * GENET_RING_COUNT * GENET_BUFFER_SIZE)
+// Descriptors in each ring.
+#define GENET_RING_COUNT 32U
+
+// Room for one received frame: the status block, two alignment bytes and the
+// largest frame the MAC accepts. The MAC's frame length limit counts the FCS,
+// so the room does too, although the card strips the FCS before it writes the
+// frame. This is the buffer size of the RX ring, so every RX buffer, private
+// or client, must have this room.
+#define GENET_RX_BUFFER_SIZE (GENET_RX_PREFIX + ETHERNET_FRAME_SIZE + ETHERNET_FCS_SIZE)
+
+// Room a client RX slot needs after a full-size frame. It matches the 4 FCS
+// bytes in GENET_RX_BUFFER_SIZE, which the card can reach but does not write.
+#define GENET_RX_TAILROOM (GENET_RX_BUFFER_SIZE - GENET_RX_PREFIX - ETHERNET_FRAME_SIZE)
+
+// The start of an RX buffer, where the card writes the status block, must be
+// a multiple of this. 64 bytes is also the CPU cache line.
+#define GENET_RX_BUFFER_ALIGNMENT 64U
+
+// Private RX buffers, one per descriptor, used while no client slot waits.
+// Each is padded to a cache line multiple.
+#define GENET_STORAGE_STRIDE 1600U
+#define GENET_STORAGE_SIZE   (GENET_RING_COUNT * GENET_STORAGE_STRIDE)
 
 /**
  * @brief Client slots, indexed by position in the transmit ring.
@@ -56,18 +73,22 @@ typedef struct GenetTransmitQueue {
 } GenetTransmitQueue_t;
 
 /**
- * @brief First-in, first-out list of client slots waiting for received frames.
- * Head is the oldest waiting slot and Count is how many are waiting. These
- * numbers are separate from the ring's descriptor positions.
+ * @brief First-in, first-out list of client slots waiting for received frames
+ * that are not behind a descriptor yet. Head is the oldest waiting slot and
+ * Count is how many are waiting. These numbers are separate from the ring's
+ * descriptor positions. The list holds a full pool of slots.
  */
 typedef struct GenetPostedReceiveSlots {
-    EthernetSlot_t* Slots[GENET_RING_COUNT];
+    EthernetSlot_t* Slots[ETHERNET_SLOTS];
     uint32_t        Head;
     uint32_t        Count;
 } GenetPostedReceiveSlots_t;
 
 /**
  * @brief Waiting client slots plus our progress through the receive ring.
+ * Each descriptor points either at a client slot, which the card writes
+ * directly, or at its private buffer when no client slot was waiting. Loaded
+ * holds the client slot behind each descriptor, or NULL for a private buffer.
  * DmaConsumer counts the descriptors we have handled since the ring was set
  * up, including dropped frames, and wraps around after 65535. It starts at
  * zero, so DmaConsumer % GENET_RING_COUNT is also the descriptor position.
@@ -78,6 +99,7 @@ typedef struct GenetPostedReceiveSlots {
  */
 typedef struct GenetReceiveQueue {
     GenetPostedReceiveSlots_t PostedSlots;
+    EthernetSlot_t*           Loaded[GENET_RING_COUNT];
     uint16_t                  DmaConsumer;
     uint16_t                  HardwareBase;
     uint16_t                  ReportedDiscards;
@@ -96,9 +118,11 @@ enum GenetDmaState {
 
 /**
  * @brief Frame queues of one controller.
- * The card reads and writes private memory that only this driver uses. Client
- * shared memory is touched only when a frame is accepted for sending or handed
- * back on receive, and the frame is copied at that moment.
+ * The card reads frames to send straight from the client slots and writes
+ * received frames straight into them (see EthernetPacketBeginDma). Storage
+ * holds one private RX buffer per descriptor. The driver points a descriptor
+ * at it only while no client slot waits, and copies a frame that lands there
+ * into the next slot the client posts, or drops it.
  */
 typedef struct GenetQueues {
     struct EthernetDma   Storage;
@@ -121,7 +145,8 @@ GenetQueuesPrepare(
     _In_ EthernetDevice_t* device);
 
 /**
- * @brief Start the prepared queues. Turns on MAC traffic if the link is up.
+ * @brief Start the prepared queues. Points RX descriptors at the client slots
+ * posted so far, then turns on MAC traffic if the link is up.
  * This is the Start operation of the common adapter code.
  * @param device Adapter protected by the adapter lock.
  * @return OS_EOK, or the first register or PHY read error. The DMA engines
@@ -145,6 +170,20 @@ GenetQueuesStart(
 __EXTERN oserr_t
 GenetQueuesStop(
     _In_ EthernetDevice_t* device);
+
+/**
+ * @brief Point an RX descriptor at the next posted client slot, or at its
+ * private buffer when no slot waits. The descriptor must not belong to the
+ * card. A slot the card cannot be given is completed with an error, and the
+ * next one is tried.
+ * @param device Adapter protected by the adapter lock.
+ * @param index Descriptor position in the ring, below GENET_RING_COUNT.
+ * @return OS_EOK, or the descriptor write error.
+ */
+__EXTERN oserr_t
+GenetQueuesLoadReceive(
+    _In_ EthernetDevice_t* device,
+    _In_ uint32_t          index);
 
 /**
  * @brief Write one descriptor: the frame buffer address first, then the

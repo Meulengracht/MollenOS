@@ -82,7 +82,8 @@ enum GenetState {
  * Mdio and Bus give the common PHY code access to the management bus. Phy.Bus
  * is set when PHY initialization begins, including failed attempts. Cleanup
  * clears it after attempting PhyStop, once DMA has stopped.
- * Dma is the context the frame storage in Queues is allocated from.
+ * Dma is the context the frame storage in Queues is allocated from. The
+ * common code also maps the client slots through it (EthernetDevice.Dma).
  * State is the controller lifetime. Teardown holds the retry schedule once a
  * teardown attempt has failed.
  */

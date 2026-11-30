@@ -45,8 +45,19 @@ static const struct EthernetOperations g_operations = {
     .Poll = GenetTransferPoll
 };
 
+// The card reads and writes client slots directly. Each frame needs room for
+// the 64-byte status block and two alignment bytes in front, which also
+// covers the status block in front of a frame to send. RX slots need 4 more
+// bytes after a full frame, see GENET_RX_TAILROOM. Frames start 2 bytes past
+// an even address, which keeps the IP header on a 4-byte boundary. GENET also
+// needs the headroom of a receive slot to start on a 64-byte boundary (see
+// the netadapter_pool contract), and refuses other receive slots at submit.
 static const struct EthernetRegistrationConfig g_registrationConfig = {
-    .MinRxSlots = GENET_MIN_RX_SLOTS
+    .MinRxSlots = GENET_MIN_RX_SLOTS,
+    .Headroom = GENET_RX_PREFIX,
+    .Tailroom = GENET_RX_TAILROOM,
+    .BufferAlignment = GENET_RX_ALIGNMENT_SIZE,
+    .Features = CTT_NETADAPTER_FEATURE_TX_CHECKSUM | CTT_NETADAPTER_FEATURE_RX_CHECKSUM
 };
 
 /**
@@ -339,6 +350,9 @@ GenetControllerCreate(
         return status;
     }
 
+    // The common code maps every client slot for the card through this
+    // context. Teardown releases the pools before the context is closed.
+    controller->Adapter.Dma = controller->Dma;
     status = EthernetRegister(
         &controller->Adapter,
         device->Id,

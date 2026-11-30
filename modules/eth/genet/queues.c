@@ -46,6 +46,9 @@ _Static_assert(GENET_DEFAULT_RX_TIMEOUT_US <= GENET_RX_TIMEOUT_MAX_US,
     "RX timeout is longer than the hardware counter holds");
 _Static_assert(GENET_DEFAULT_RX_DONE_FRAMES == 1 || GENET_DEFAULT_RX_TIMEOUT_US != 0,
     "RX done frames other than one need a nonzero RX timeout");
+_Static_assert(GENET_STORAGE_STRIDE >= GENET_RX_BUFFER_SIZE &&
+               GENET_STORAGE_STRIDE % GENET_RX_BUFFER_ALIGNMENT == 0,
+    "private RX buffers must hold a full frame and stay aligned");
 
 oserr_t
 GenetQueuesWriteDescriptor(
@@ -114,7 +117,9 @@ __InitializeRing(
         {GENET_RING_HARDWARE_POINTER_HIGH, 0},
         {GENET_RING_HARDWARE_INDEX, 0},
         {GENET_RING_SOFTWARE_INDEX, 0},
-        {GENET_RING_BUFFER_SIZE, (GENET_RING_COUNT << GENET_RING_COUNT_SHIFT) | GENET_BUFFER_SIZE},
+        // Both rings use the RX buffer size, as in Linux. The card reads the
+        // length of a frame to send from its descriptor.
+        {GENET_RING_BUFFER_SIZE, (GENET_RING_COUNT << GENET_RING_COUNT_SHIFT) | GENET_RX_BUFFER_SIZE},
         {GENET_RING_START_ADDRESS_LOW, 0},
         {GENET_RING_START_ADDRESS_HIGH, 0},
         // Descriptor addresses count 32-bit words, not bytes. The end address
@@ -253,14 +258,15 @@ GenetQueuesPrepare(
 
     memset(queues->Storage.Data, 0, GENET_STORAGE_SIZE);
 
-    // Every RX descriptor gets its buffer now. TX descriptors are written as
-    // frames are queued.
+    // Every RX descriptor gets its private buffer now. The client posts its
+    // slots after this, and start moves them behind the descriptors. TX
+    // descriptors are written as frames are queued.
     for (i = 0; i < GENET_RING_COUNT; i++) {
         status = GenetQueuesWriteDescriptor(
             controller,
             GENET_RX_DESCRIPTORS,
             i,
-            queues->Storage.Address + i * GENET_BUFFER_SIZE,
+            queues->Storage.Address + i * GENET_STORAGE_STRIDE,
             0
         );
         if (status != OS_EOK) {
@@ -285,11 +291,58 @@ GenetQueuesPrepare(
     }
 
     ETHERNET_LOG("GENET queues prepared: ring=16 entries=%u buffer-bytes=%u DMA=0x%llx",
-        GENET_RING_COUNT, GENET_BUFFER_SIZE, (unsigned long long)queues->Storage.Address);
+        GENET_RING_COUNT, GENET_RX_BUFFER_SIZE, (unsigned long long)queues->Storage.Address);
     ETHERNET_LOG("GENET thresholds: TX-frames=%u RX-frames=%u RX-timeout-us=%u ticks=%u",
         controller->Thresholds.TxFrames, controller->Thresholds.RxFrames,
         controller->Thresholds.RxTimeoutUs,
         GenetThresholdsTimeoutTicks(controller->Thresholds.RxTimeoutUs));
+    return OS_EOK;
+}
+
+oserr_t
+GenetQueuesLoadReceive(
+    _In_ EthernetDevice_t* device,
+    _In_ uint32_t          index)
+{
+    GenetController_t*         controller = device->Controller;
+    GenetQueues_t*             queues = &controller->Queues;
+    GenetPostedReceiveSlots_t* posted = &queues->Receive.PostedSlots;
+    EthernetSlot_t*            slot = NULL;
+    uint64_t                   address = queues->Storage.Address + index * GENET_STORAGE_STRIDE;
+    oserr_t                    status;
+
+    // Take the oldest waiting slot the card can be given. Admission checked
+    // that each slot has room for a full buffer in front of and after its
+    // frame. A slot that still fails is given back to the client as failed.
+    while (posted->Count) {
+        slot = posted->Slots[posted->Head];
+        posted->Slots[posted->Head] = NULL;
+        posted->Head = (posted->Head + 1) % ETHERNET_SLOTS;
+        posted->Count--;
+
+        status = EthernetPacketBeginDma(slot, GENET_RX_PREFIX, GENET_RX_BUFFER_SIZE, &address);
+        if (status == OS_EOK) {
+            break;
+        }
+
+        ERROR("GENET: giving an RX slot to the card failed: %u", status);
+        EthernetComplete(device, slot, status, 0);
+        slot = NULL;
+        address = queues->Storage.Address + index * GENET_STORAGE_STRIDE;
+    }
+
+    status = GenetQueuesWriteDescriptor(controller, GENET_RX_DESCRIPTORS, index, address, 0);
+    if (status != OS_EOK) {
+        // The card never saw this address. A slot is given back to the client
+        // as failed. Completion ends its open range.
+        ERROR("GENET: writing RX descriptor %u failed: %u", index, status);
+        if (slot != NULL) {
+            EthernetComplete(device, slot, status, 0);
+        }
+        queues->Receive.Loaded[index] = NULL;
+        return status;
+    }
+    queues->Receive.Loaded[index] = slot;
     return OS_EOK;
 }
 
@@ -302,6 +355,16 @@ GenetQueuesStart(
     oserr_t            status;
 
     ETHERNET_LOG("GENET queues start");
+
+    // The client posted its first receive slots after prepare. Every
+    // descriptor belongs to us until the RX engine is enabled, so the card
+    // gets them now. Descriptors left over keep their private buffers.
+    for (uint32_t i = 0; i < GENET_RING_COUNT; i++) {
+        status = GenetQueuesLoadReceive(device, i);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
 
     dma_mb();
 

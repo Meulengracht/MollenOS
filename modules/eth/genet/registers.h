@@ -74,15 +74,41 @@
 #define GENET_RBUF_STATUS_64B       (1U << 0)
 #define GENET_RBUF_ALIGN_2B         (1U << 1)
 #define GENET_RBUF_CHECK_CTRL       0x314U
+// Sum the bytes of each received frame after its Ethernet header, and put the
+// result in the status block. With L3 parsing off, the card does not look at
+// the IP header, so the sum covers every byte up to the end of the frame.
+#define GENET_RBUF_CHECK_ENABLE     (1U << 0)
 #define GENET_RBUF_L3_PARSE_DISABLE (1U << 5)
 #define GENET_RBUF_ENERGY_CTRL      0x39CU
 #define GENET_RBUF_TBUF_SIZE_CTRL   0x3B4U
 #define GENET_RBUF_TBUF_SIZE_V5     1U
 #define GENET_TBUF_CTRL             0x600U
+// Every frame to send starts with a 64-byte status block (see below).
+#define GENET_TBUF_STATUS_64B       (1U << 0)
 #define GENET_TBUF_ENERGY_CTRL      0x614U
 #define GENET_RX_STATUS_SIZE        64U
 #define GENET_RX_ALIGNMENT_SIZE     2U
 #define GENET_RX_PREFIX             (GENET_RX_STATUS_SIZE + GENET_RX_ALIGNMENT_SIZE)
+
+// The 64-byte status block in front of a frame. The card writes it in front
+// of a received frame, and the driver writes it in front of a frame to send.
+// Word offsets are in bytes. The words are little endian, like the CPU.
+//   Word 0: length and flags of a received frame (as in an RX descriptor).
+//   Word 2: received frames, low 16 bits: the sum of the bytes after the
+//           Ethernet header (GENET_RBUF_CHECK_ENABLE). Zero means no sum.
+//   Word 12: frames to send: where to put a checksum (GENET_TX_CHECKSUM_*).
+#define GENET_STATUS_RX_CHECKSUM      8U
+#define GENET_STATUS_RX_CHECKSUM_MASK 0xffffU
+#define GENET_STATUS_TX_CHECKSUM      48U
+#define GENET_TX_STATUS_SIZE          64U
+// Fields of the TX checksum word. Start and position are frame offsets, not
+// counting the status block. The card sums from start to the end of the
+// frame and writes the inverted result at the position. With the UDP bit, a
+// result of zero is sent as 0xFFFF. The valid bit makes the card use the word.
+#define GENET_TX_CHECKSUM_START_SHIFT 16U
+#define GENET_TX_CHECKSUM_FIELD_MASK  0x7fffU
+#define GENET_TX_CHECKSUM_UDP         (1U << 15)
+#define GENET_TX_CHECKSUM_VALID       (1U << 31)
 
 // UniMAC (the MAC block) configuration, address and counters.
 #define GENET_COMMAND              0x808U
@@ -156,6 +182,8 @@
 #define GENET_DESCRIPTOR_SOP          (1U << 13)
 #define GENET_DESCRIPTOR_EOP          (1U << 14)
 #define GENET_PACKET_FLAGS            (GENET_DESCRIPTOR_SOP | GENET_DESCRIPTOR_EOP)
+// Use the checksum word of the frame's status block.
+#define GENET_TX_DO_CHECKSUM          (1U << 4)
 #define GENET_TX_APPEND_CRC           (1U << 6)
 #define GENET_TX_QUEUE_TAG_SHIFT      7U
 #define GENET_TX_QUEUE_TAG_DEFAULT    (63U << GENET_TX_QUEUE_TAG_SHIFT)
