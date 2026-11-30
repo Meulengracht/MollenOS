@@ -1,0 +1,56 @@
+/** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+import "graphics_types"
+namespace ctt
+
+/**
+ * Native graphics control contract, version 1.
+ * The receiving transport supplies the caller identity. Session references are
+ * not transferable authority: every operation checks both caller and endpoint.
+ * Calls are serialized by the service executor. All outputs are zero on error.
+ * Feature bit 0 enables private buffers and stable completion references.
+ * It does not imply SHM sharing, GPU mappings or hardware rendering.
+ */
+service graphics : message {
+    // Index zero describes this service's device; other indices return ENOENT.
+    func get_device(uint32 Index) : (oserr_t Status, GraphicsDeviceInfo Info) = 1;
+
+    // Version must equal CommonVersion. Unknown required feature bits fail.
+    // One live session per authenticated endpoint; identical opens return it.
+    // A closing session returns EBUSY until cleanup succeeds.
+    func open(uuid_t DeviceId, uint32 Version, uint64 RequiredFeatures) : (oserr_t Status, GraphicsSessionRef Session) = 2;
+    func query_session(GraphicsSessionRef Session) : (oserr_t Status, GraphicsSessionInfo Info) = 3;
+
+    // Close blocks new context creation before releasing anything. Failed
+    // backend cleanup keeps the session closing and can be retried. A completed
+    // close invalidates the reference; a subsequent close returns ENOENT.
+    func close(GraphicsSessionRef Session) : (oserr_t Status) = 4;
+
+    // CreationId is nonzero and increases over successful creates in a session.
+    // Repeating a live create returns its reference. An old deleted creation
+    // returns ENOENT. A changed retry returns EPROTOCOL. Failed creates consume
+    // no ID; a reply lost after success is recovered with the same ID and flags.
+    // Only Flags=0 is currently supported. Limits bound all saved records.
+    func create_context(GraphicsSessionRef Session, uint64 CreationId, uint32 Flags) : (oserr_t Status, GraphicsObjectRef Context) = 5;
+    func query_context(GraphicsSessionRef Session, GraphicsObjectRef Context) : (oserr_t Status, GraphicsContextInfo Info) = 6;
+
+    // The reference remains valid in Closing state if backend cleanup fails.
+    // A successful release invalidates it. It can never name a replacement.
+    func release_context(GraphicsSessionRef Session, GraphicsObjectRef Context) : (oserr_t Status) = 7;
+
+    func get_resource_limits(GraphicsSessionRef Session) : (oserr_t Status, GraphicsResourceLimits Limits) = 8;
+
+    // Buffer creation IDs form a separate increasing sequence from context IDs.
+    // Storage is zeroed and charged to the session until actual destruction.
+    func create_buffer(GraphicsSessionRef Session, uint64 CreationId, uint64 Size) : (oserr_t Status, GraphicsObjectRef Buffer) = 9;
+    func query_buffer(GraphicsSessionRef Session, GraphicsObjectRef Buffer) : (oserr_t Status, GraphicsBufferInfo Info) = 10;
+
+    // Success removes the public reference immediately. Accepted jobs keep the
+    // storage alive. Repeated release returns ENOENT; cleanup never cancels work.
+    func release_buffer(GraphicsSessionRef Session, GraphicsObjectRef Buffer) : (oserr_t Status) = 11;
+
+    // Poll is nonblocking: EINPROGRESS leaves work running and Result zero.
+    // EOK means stopped access; Result separately reports success/job failure.
+    // A completion always names the same submission, never a context's latest job.
+    func poll_completion(GraphicsSessionRef Session, GraphicsObjectRef Completion) : (oserr_t Status, oserr_t Result) = 12;
+    func release_completion(GraphicsSessionRef Session, GraphicsObjectRef Completion) : (oserr_t Status) = 13;
+}

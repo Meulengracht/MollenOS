@@ -1,0 +1,77 @@
+/** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+import "../types"
+namespace ctt
+
+// References are local to one service instance. Zero is never a valid generation.
+// DeviceGeneration must change after every service restart or device replacement.
+// Reusing an array slot increments its generation so delayed messages cannot
+// operate on a new session that happens to use the same slot.
+struct GraphicsSessionRef {
+    uint64 DeviceGeneration;
+    uint32 Slot;
+    uint64 Generation;
+}
+
+// A session must be authenticated before interpreting any object reference.
+// Type is checked against the stored type, not used to cast an arbitrary object.
+struct GraphicsObjectRef {
+    uint32 Slot;
+    uint64 Generation;
+    uint32 Type;
+}
+
+enum GraphicsBackend {
+    TEST = 1,
+    V3D = 2,
+    ADRENO = 3
+}
+
+enum GraphicsObjectType {
+    CONTEXT = 1,
+    MAPPING = 2,
+    COMPLETION = 3,
+    BUFFER = 4
+}
+
+// Common and hardware-extension versions are negotiated independently. Zero
+// extension version means unavailable. Feature bit 0 means managed private buffers, not hardware rendering.
+struct GraphicsDeviceInfo {
+    uuid_t DeviceId;
+    uint64 DeviceGeneration;
+    uint32 CommonVersion;
+    GraphicsBackend Backend;
+    uint32 ExtensionVersion;
+    uint64 Features;
+    uint32 MaxSessions;
+    uint32 MaxContextsPerSession;
+}
+
+struct GraphicsSessionInfo {
+    uint32 Closing;
+    uint32 ContextCount;
+}
+
+struct GraphicsContextInfo {
+    uint32 Closing;
+    uint32 Flags;
+}
+
+// Byte coordinates within a GPU mapping. No process-local pointer crosses IPC.
+struct GraphicsMappingRange {
+    GraphicsObjectRef Mapping;
+    uint64 Offset;
+    uint64 Length;
+}
+
+// Managed private storage limits. These do not advertise SHM export or GPU maps.
+struct GraphicsResourceLimits {
+    uint32 MaxBuffers;
+    uint32 MaxJobs;
+    uint64 MaxBufferBytes;
+    uint64 MaxSessionBytes;
+}
+
+struct GraphicsBufferInfo {
+    uint64 Size;
+    uint32 PendingUses;
+}

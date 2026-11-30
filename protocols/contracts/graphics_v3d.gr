@@ -1,0 +1,48 @@
+/** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+import "graphics_types"
+namespace ctt
+
+// Hardware facts used by Mesa's packet and shader selection. These fields do not
+// promise that the service implements every operation supported by the silicon.
+struct GraphicsV3dInfo {
+    uint32 Version;
+    uint32 Revision;
+    uint32 CompatibilityRevision;
+    uint32 QpuCount;
+    uint32 VpmBytes;
+    uint32 CommandReadAheadBytes;
+}
+
+// Mapping access bits: read=1, write=2. They describe dependencies, not permission
+// to bypass a restricted mapping. Duplicate mappings must merge their accesses.
+struct GraphicsV3dAccess {
+    GraphicsObjectRef Mapping;
+    uint32 Access;
+}
+
+// Draft CL extension v1. Locations use checked mapping ranges; packet contents
+// still use the stable GPU addresses returned when mappings are created.
+// An empty BCL has a zero reference and zero length. RCL and tile ranges are
+// mandatory. An enabled v1 implementation must enforce limits of 64 accesses
+// and 16 input completions before admission. The foundation only decodes within
+// Gracht's message-size bounds and rejects the unavailable extension.
+struct GraphicsV3dCommandList {
+    GraphicsMappingRange Binning;
+    GraphicsMappingRange Rendering;
+    GraphicsMappingRange TileAllocation;
+    GraphicsMappingRange TileState;
+    GraphicsV3dAccess[] Accesses;
+    GraphicsObjectRef[] Dependencies;
+    uint32 Flags;
+}
+
+/**
+ * Draft hardware extension, compiled here to validate the interface boundary.
+ * The foundation advertises ExtensionVersion=0 and rejects every operation.
+ * Enabling v1 requires memory, admission, completion and hardware validation.
+ * A future successful submit reply means accepted work, not GPU completion.
+ */
+service graphics_v3d : message {
+    func describe_gpu(GraphicsSessionRef Session, uint32 Version) : (oserr_t Status, GraphicsV3dInfo Info) = 1;
+    func submit_cl(GraphicsSessionRef Session, uint32 Version, GraphicsObjectRef Context, uint64 RequestId, GraphicsV3dCommandList Commands) : (oserr_t Status, GraphicsObjectRef Completion) = 2;
+}
