@@ -289,11 +289,10 @@ FdtContainsRange(
  * finds the node, checks its argument count, and returns the argument bytes.
  *
  * Some properties name the referenced node once for the whole list instead of
- * Some properties name the referenced node once for the whole list instead of
  * repeating the ID for every entry. In that case inheritedPhandle supplies
- * the ID and each entry contains only arguments. The function advances offset
- * on an error without losing its place. The returned pointers refer to the
- * original data. Keep both tree and cells available while using the outputs.
+ * the ID and each entry contains only arguments. The returned pointers refer
+ * to the original data. Keep both tree and cells available while using the
+ * outputs.
  *
  * @param tree Parsed firmware tree, kept alive while the returned pointers are used.
  * @param cells Bytes containing the references and their arguments.

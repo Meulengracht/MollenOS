@@ -24,11 +24,6 @@
 #include <firmware/tree/reader.h>
 #include <firmware/tree/resources.h>
 
-struct __FdtNodeVisitor {
-    FdtNodeFn Visitor;
-    void*     Context;
-};
-
 const uint8_t*
 FdtProperty(
     _In_  const struct FdtNode* node,
@@ -98,55 +93,4 @@ FdtScalar(
 
     *value = FdtReadBe32(property);
     return OS_EOK;
-}
-
-oserr_t
-FdtFindNode(
-    _In_  const struct FdtTree* tree,
-    _In_  uint32_t              phandle,
-    _Out_ struct FdtNode*       node)
-{
-    struct FdtResources resources;
-    oserr_t             status;
-
-    if (node == NULL) {
-        ERROR("FdtFindNode: phandle %u has no output node (%u)", phandle, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    status = FdtFindResources(tree, phandle, &resources);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    *node = resources.View;
-    return status;
-}
-
-static void
-__VisitNodeViews(
-    _In_    const struct FdtResources* resources,
-    _In_    int                        depth,
-    _InOut_ void*                      context)
-{
-    struct __FdtNodeVisitor* visitor = context;
-    struct FdtNode           nodes[FDT_MAX_DEPTH];
-
-    for (int i = 0; i <= depth; i++) {
-        nodes[i] = resources[i].View;
-    }
-    visitor->Visitor(nodes, depth, visitor->Context);
-}
-
-oserr_t
-FdtWalkNodes(
-    _In_    const struct FdtTree* tree,
-    _In_    FdtNodeFn             visitor,
-    _InOut_ void*                 context)
-{
-    struct __FdtNodeVisitor adapter = { visitor, context };
-    if (visitor == NULL) {
-        return OS_EOK;
-    }
-    return FdtWalkResources(tree, __VisitNodeViews, &adapter);
 }

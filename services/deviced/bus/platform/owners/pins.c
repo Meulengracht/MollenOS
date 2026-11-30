@@ -148,7 +148,7 @@ __PinsVisit(
     controller->Name = node->Name;
 
     usched_mtx_lock(&walk->Bus->Lock);
-    status = PlatformDependencyRegisterLocked(walk->Bus, node->NodeOffset, &g_pinOperations, controller);
+    status = PlatformDependencyRegister(walk->Bus, node->NodeOffset, &g_pinOperations, controller);
     if (status == OS_EOK) {
         controller->Next = walk->Bus->PinControllers;
         walk->Bus->PinControllers = controller;
@@ -199,7 +199,7 @@ PlatformPinControllersRemove(
 
     while (bus->PinControllers != NULL) {
         controller = bus->PinControllers;
-        status = PlatformDependencyUnregisterLocked(bus, controller->Node);
+        status = PlatformDependencyUnregister(bus, controller->Node);
         if (status != OS_EOK) {
             ERROR("PlatformPinControllersRemove: pin controller %s could not be unregistered (%u)",
                   controller->Name, status);

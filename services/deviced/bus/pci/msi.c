@@ -346,8 +346,13 @@ PciInterruptProbe(
     return OS_EOK;
 }
 
-oserr_t
-PciMsiProbe(
+// Finds the MSI capability of an endpoint whose MSI and MSI-X are both
+// disabled, and returns its byte offset in configuration space. The caller
+// holds the PCI lock and has checked that the platform permits MSI. Writes no
+// register. Returns OS_ENOTSUPPORTED when the function has no MSI capability,
+// or the error of the capability scan. The output is unchanged on failure.
+static oserr_t
+__MsiFindCapability(
     _In_  const struct PciConfigOperations* access,
     _Out_ uint16_t*                         capability)
 {
@@ -358,12 +363,12 @@ PciMsiProbe(
     // validation rules for the function's capability list.
     status = PciInterruptProbe(access, &capabilities);
     if (status != OS_EOK) {
-        TRACE("PciMsiProbe capability scan failed: %u", status);
+        TRACE("__MsiFindCapability capability scan failed: %u", status);
         return status;
     }
 
     if (capabilities.MsiOffset == 0) {
-        TRACE("PciMsiProbe function has no MSI capability");
+        TRACE("__MsiFindCapability function has no MSI capability");
         return OS_ENOTSUPPORTED;
     }
 
@@ -546,7 +551,7 @@ __MsiReserve(
     }
 
     if (state->Stage == PciMsiUnused) {
-        status = PciMsiProbe(access, &capability);
+        status = __MsiFindCapability(access, &capability);
         if (status != OS_EOK) {
             WARNING("__MsiReserve function does not provide usable MSI: %u", status);
             return status;

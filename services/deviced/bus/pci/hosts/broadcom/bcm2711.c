@@ -25,11 +25,37 @@
 #include <bus/pci/hosts/broadcom/registers.h>
 
 /**
- * @brief Check optional Pi 4 calibration and clock resources before resetting the host.
+ * @brief Check that the Pi 4 description needs no separate reset controller.
+ *
+ * Pi 4 resets the host through the PCI controller itself, so a description
+ * requiring a separate bridge reset controller is rejected. Reads firmware
+ * data only and writes no register.
+ */
+static oserr_t
+__Bcm2711ValidateDependencies(
+    _In_ const struct FdtPciHost* firmware)
+{
+    struct FdtPciDependencies dependencies;
+    oserr_t                   status;
+
+    status = FdtResolvePciDependencies(firmware, &dependencies);
+    if (status != OS_EOK) {
+        ERROR("__Bcm2711ValidateDependencies FdtResolvePciDependencies failed: %u", status);
+        return status;
+    }
+    if (dependencies.BridgeResetController != 0) {
+        WARNING("__Bcm2711ValidateDependencies BCM2711 does not support an external bridge reset");
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Run the optional Pi 4 resistor calibration.
  *
  * Firmware may describe separate calibration hardware or a fixed-frequency clock.
- * Check those descriptions first. Pi 4 resets the host through the PCI controller
- * itself, so a description requiring a separate reset controller is rejected.
+ * __Bcm2711ValidateDependencies has already checked the description, so this
+ * only reads the calibration block from it again and runs the calibration.
  */
 static oserr_t
 __BcmDependencies(
@@ -45,10 +71,6 @@ __BcmDependencies(
     if (status != OS_EOK) {
         ERROR("__BcmDependencies FdtResolvePciDependencies failed: %u", status);
         return status;
-    }
-    if (dependencies.BridgeResetController != 0) {
-        WARNING("__BcmDependencies BCM2711 does not support an external bridge reset");
-        return OS_ENOTSUPPORTED;
     }
     if (dependencies.ResetLength == 0) {
         TRACE("__BcmDependencies no optional calibration block");
@@ -73,8 +95,8 @@ __BcmDependencies(
  * BCM2711 maps device accesses to RAM starting at CPU physical address zero.
  * Hardware needs a power-of-two size, so a firmware range of 3 GiB needs a
  * 4 GiB hardware mapping.
- * Only the programmed size is rounded; the firmware length remains the limit
- * used by BcmPciDmaAddress when checking actual buffers.
+ * Only the programmed size is rounded. The DMA description of the host keeps
+ * the firmware length, so a device is never given the padding as RAM.
  */
 static oserr_t
 __BcmValidateWindows(
@@ -154,6 +176,26 @@ __BcmValidateWindows(
 
     *dmaOrder = order;
     return OS_EOK;
+}
+
+/**
+ * @brief Check the whole Pi 4 description before any controller write.
+ *
+ * First the reset resources (__Bcm2711ValidateDependencies), then the
+ * device-to-RAM range (__BcmValidateWindows), which also calculates dmaOrder.
+ */
+static oserr_t
+__Bcm2711Validate(
+    _In_  const struct FdtPciHost* firmware,
+    _Out_ unsigned int*            dmaOrder)
+{
+    oserr_t status;
+
+    status = __Bcm2711ValidateDependencies(firmware);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __BcmValidateWindows(firmware, dmaOrder);
 }
 
 /**
@@ -526,7 +568,7 @@ const struct BcmPciVariant g_bcm2711PciVariant = {
     .RegisterLength = BCM_PCIE_REGISTER_LENGTH,
     .ConfigIndex = BCM_PCIE_CONFIG_INDEX,
     .ConfigData = BCM_PCIE_CONFIG_DATA,
-    .Validate = __BcmValidateWindows,
+    .Validate = __Bcm2711Validate,
     .Prepare = __Bcm2711Prepare,
     .ProgramInbound = __Bcm2711Inbound,
     .Start = __Bcm2711Start,

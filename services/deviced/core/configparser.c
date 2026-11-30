@@ -497,6 +497,12 @@ __ConsumeVendors(
         case STATE_VENDOR:
             switch (event->type) {
                 case YAML_MAPPING_END_EVENT:
+                    if (s->Vendor == NULL) {
+                        ERROR("__ConsumeVendors: vendor mapping at line %zu ends without a vendor ID",
+                              event->start_mark.line + 1);
+                        return -1;
+                    }
+
                     // The vendor and its products now belong to the configuration.
                     list_append(&s->Driver.Vendors, &s->Vendor->ListHeader);
                     s->Vendor = NULL;
@@ -504,10 +510,24 @@ __ConsumeVendors(
                     return 0;
 
                 case YAML_SEQUENCE_START_EVENT:
+                    if (s->Vendor == NULL) {
+                        ERROR("__ConsumeVendors: product list at line %zu comes before its vendor ID",
+                              event->start_mark.line + 1);
+                        return -1;
+                    }
                     s->State = STATE_VENDORPRODUCT;
                     return 0;
 
                 case YAML_SCALAR_EVENT:
+                    // A vendor mapping has one key, the vendor ID, and its
+                    // value is the product list. A second scalar is either a
+                    // second key or a value that is not a list.
+                    if (s->Vendor != NULL) {
+                        ERROR("__ConsumeVendors: vendor 0x%x has a second key or a value that is not a "
+                              "product list (%s)", s->Vendor->Id, (const char*)event->data.scalar.value);
+                        return -1;
+                    }
+
                     // The scalar key supplies the vendor ID for the product sequence.
                     s->Vendor = malloc(sizeof(struct DriverVendor));
                     if (!s->Vendor) {
@@ -999,6 +1019,23 @@ __CleanupDriverConfiguration(
     list_clear(&driverConfig->Resources, __CleanupResource, NULL);
 }
 
+// Frees everything a failed parse has built: the finished lists, and the
+// vendor or resource whose mapping had not ended yet.
+static void
+__CleanupParserState(
+    _InOut_ struct __ParserState* state)
+{
+    __CleanupDriverConfiguration(&state->Driver);
+    if (state->Vendor != NULL) {
+        __CleanupVendor(&state->Vendor->ListHeader, NULL);
+        state->Vendor = NULL;
+    }
+    if (state->Resource != NULL) {
+        __CleanupResource(&state->Resource->ListHeader, NULL);
+        state->Resource = NULL;
+    }
+}
+
 oserr_t
 DmDriverConfigParseYaml(
     _In_  const uint8_t*              yaml,
@@ -1034,7 +1071,7 @@ DmDriverConfigParseYaml(
             ERROR("DmDriverConfigParseYaml: YAML parser failed in state %i at line %zu, column %zu: %s",
                   state.State, parser.problem_mark.line + 1, parser.problem_mark.column + 1,
                   parser.problem != NULL ? parser.problem : "unknown error");
-            __CleanupDriverConfiguration(&state.Driver);
+            __CleanupParserState(&state);
             yaml_parser_delete(&parser);
             return OS_EUNKNOWN;
         }
@@ -1044,7 +1081,7 @@ DmDriverConfigParseYaml(
             ERROR("DmDriverConfigParseYaml: event %i rejected in state %i at line %zu, column %zu (%i)",
                   event.type, state.State, event.start_mark.line + 1,
                   event.start_mark.column + 1, status);
-            __CleanupDriverConfiguration(&state.Driver);
+            __CleanupParserState(&state);
             yaml_event_delete(&event);
             yaml_parser_delete(&parser);
             return OS_EUNKNOWN;

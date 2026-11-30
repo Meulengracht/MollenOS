@@ -204,8 +204,8 @@ __PciCheckFunction(
     return OS_EOK;
 }
 
-void
-PciCheckDevice(
+static void
+__PciCheckDevice(
     _In_ PciDevice_t* parent,
     _In_ int         bus,
     _In_ int         slot)
@@ -225,7 +225,7 @@ PciCheckDevice(
 
     // A vendor ID of 0xFFFF indicates that the function is absent.
     if (vendorId == PCI_VENDOR_ID_NONE) {
-        TRACE("PciCheckDevice: skipping absent function %u:%i:%i.%i",
+        TRACE("__PciCheckDevice: skipping absent function %u:%i:%i.%i",
             parent->Host->Identification.Segment, bus, slot, function);
         return;
     }
@@ -245,7 +245,7 @@ PciCheckDevice(
     if (headerType & PCI_HEADER_TYPE_MULTIFUNCTION) {
         for (function = 1; function < PCI_FUNCTIONS_PER_DEVICE; function++) {
             if (PciReadVendorId(parent->Host, bus, slot, function) == PCI_VENDOR_ID_NONE) {
-                TRACE("PciCheckDevice: skipping absent function %u:%i:%i.%i",
+                TRACE("__PciCheckDevice: skipping absent function %u:%i:%i.%i",
                     parent->Host->Identification.Segment, bus, slot, function);
                 continue;
             }
@@ -289,7 +289,7 @@ PciCheckBus(
 
     // A PCI bus has 32 possible device slots.
     for (device = 0; device < PCI_DEVICES_PER_BUS; device++) {
-        PciCheckDevice(parent, bus, device);
+        __PciCheckDevice(parent, bus, device);
     }
 }
 

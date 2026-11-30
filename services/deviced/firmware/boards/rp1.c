@@ -590,34 +590,3 @@ FdtComposeRp1Dma(
     TRACE("FdtComposeRp1Dma: child %u has %u DMA ranges", childNode, map->Count);
     return OS_EOK;
 }
-
-oserr_t
-FdtResolveRp1Dma(
-    _In_  const struct FdtPciHost* host,
-    _In_  uint32_t                 childNode,
-    _Out_ FdtDmaMap_t*             map)
-{
-    FdtDmaMap_t parent;
-    oserr_t     status;
-
-    TRACE("FdtResolveRp1Dma(host=%p, child=%u)", host, childNode);
-    // Preserve the descriptive API for discovery and offline firmware checks.
-    // It does not indicate whether these windows have been programmed.
-    if (map == NULL) {
-        ERROR("FdtResolveRp1Dma: missing output");
-        return OS_EINVALPARAMS;
-    }
-    
-    status = FdtPciDmaMap(host, &parent);
-    if (status != OS_EOK) {
-        WARNING("FdtResolveRp1Dma: parent DMA map unavailable for child %u (%u)", childNode, status);
-        return status;
-    }
-
-    status = FdtComposeRp1Dma(host, childNode, &parent, map);
-    if (status != OS_EOK) {
-        WARNING("FdtResolveRp1Dma: child %u DMA composition failed (%u)", childNode, status);
-        return status;
-    }
-    return OS_EOK;
-}

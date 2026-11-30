@@ -410,7 +410,7 @@ __BcmHostSettings(
     int            modeIsValid;
     oserr_t        status;
 
-    TRACE("__BcmHostSettings(segment=%u)", host->Segment);
+    TRACE("__BcmHostSettings(node=%u)", host->NodeOffset);
 
     // Read optional link settings and reject values this driver cannot use.
     status = FdtPciReadLink(node, &host->Link);

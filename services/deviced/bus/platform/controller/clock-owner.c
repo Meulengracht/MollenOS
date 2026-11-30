@@ -227,7 +227,7 @@ PlatformControllerClocksRegister(
     }
 
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        status = PlatformDependencyRegisterLocked(
+        status = PlatformDependencyRegister(
             bus,
             controller->ClockNodes[i].Node,
             &g_controllerClockOperations,
@@ -281,7 +281,7 @@ PlatformControllerClocksUnregister(
     // registered, also when a node fails.
     while (controller->ClockNodeCount != 0) {
         node = controller->ClockNodes[controller->ClockNodeCount - 1].Node;
-        status = PlatformDependencyUnregisterLocked(bus, node);
+        status = PlatformDependencyUnregister(bus, node);
         if (status != OS_EOK && status != OS_ENOENT) {
             ERROR("PlatformControllerClocksUnregister: clock node %u could not be unregistered (%u)",
                   node, status);

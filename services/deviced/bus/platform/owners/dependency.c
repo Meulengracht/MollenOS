@@ -27,7 +27,6 @@
 
 #include <bus/platform/records.h>
 #include <bus/platform/owners/owner-list.h>
-#include <bus/platform/lifecycle/waiting.h>
 
 static struct PlatformDependencyOwner*
 __FindNodeOwner(
@@ -79,7 +78,7 @@ PlatformDependencyUsers(
 }
 
 oserr_t
-PlatformDependencyRegisterLocked(
+PlatformDependencyRegister(
     _In_ struct PlatformBus*                        bus,
     _In_ uint32_t                                   hostNode,
     _In_ const struct PlatformDependencyOperations* operations,
@@ -115,7 +114,7 @@ PlatformDependencyRegisterLocked(
 }
 
 oserr_t
-PlatformDependencyUnregisterLocked(
+PlatformDependencyUnregister(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            hostNode)
 {
@@ -143,59 +142,4 @@ PlatformDependencyUnregisterLocked(
         return OS_EOK;
     }
     return OS_ENOENT;
-}
-
-oserr_t
-PlatformDependencyRegister(
-    _In_ struct PlatformBus*                        bus,
-    _In_ uint32_t                                   hostNode,
-    _In_ const struct PlatformDependencyOperations* operations,
-    _In_ void*                                      context)
-{
-    const struct FdtResources* node = FdtTreeNode(bus->Tree, hostNode);
-    oserr_t                    status;
-
-    // The operations table and firmware node cannot change here, so validate
-    // them before taking the lock. Report a disabled controller as absent.
-    // Invalid operations and malformed nodes are caller errors.
-    if (operations == NULL || operations->Acquire == NULL || operations->Release == NULL) {
-        ERROR("PlatformDependencyRegister: node %u has an invalid operations table (%u)",
-              hostNode, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    if (node == NULL || node->Malformed || node->ParentMalformed) {
-        ERROR("PlatformDependencyRegister: node %u is missing or malformed (%u)",
-              hostNode, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    if (node->Disabled || node->ParentDisabled) {
-        TRACE("PlatformDependencyRegister: node %u or its parent is disabled", hostNode);
-        return OS_ENOENT;
-    }
-
-    // Registration and device preparation share this lock, so an owner cannot
-    // disappear between its lookup and the update of its user count.
-    usched_mtx_lock(&bus->Lock);
-    status = PlatformDependencyRegisterLocked(bus, hostNode, operations, context);
-    if (status == OS_EOK) {
-        // Devices that waited only for this node can now go to their drivers.
-        PlatformWaitingRelease(bus);
-    }
-    usched_mtx_unlock(&bus->Lock);
-    return status;
-}
-
-oserr_t
-PlatformDependencyUnregister(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            hostNode)
-{
-    oserr_t status;
-
-    usched_mtx_lock(&bus->Lock);
-    status = PlatformDependencyUnregisterLocked(bus, hostNode);
-    usched_mtx_unlock(&bus->Lock);
-    return status;
 }

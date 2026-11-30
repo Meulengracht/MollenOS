@@ -15,9 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The list of registered dependency owners, for the parts of the platform bus
- * that look owners up or register them with the bus lock already held.
- * dependency.c implements it next to the functions of dependency.h, which
- * take the bus lock themselves.
+ * that register owners or look them up. dependency.c implements it. The
+ * operations an owner provides are declared in dependency.h.
  */
 
 #ifndef __DEVICED_PLATFORM_OWNERS_OWNER_LIST_H__
@@ -65,23 +64,40 @@ PlatformDependencyUsers(
     _In_ uint32_t            hostNode);
 
 /**
- * @brief PlatformDependencyRegister for a caller that holds Bus->Lock and has
- * validated the node. Does not release waiting devices. The caller calls
- * PlatformWaitingRelease once all of its registrations are done, so no
- * device is released on a registration that is rolled back.
+ * @brief Register the owner of one hardware dependency node.
+ * Registration acquires nothing. The caller has checked that hostNode is an
+ * enabled node of the bus's firmware tree and that operations has Acquire and
+ * Release set. Devices that wait for this owner are not released here: the
+ * caller calls PlatformWaitingRelease once all of its registrations are done,
+ * so no device is released on a registration that is rolled back.
+ *
+ * @param bus Bus whose firmware tree contains hostNode.
+ * @param hostNode Firmware node offset of the dependency node. This is the
+ *                 offset itself, not a phandle and not a device ID.
+ * @param operations Operations of the owner. Must stay valid until the owner
+ *                   is unregistered.
+ * @param context Passed to every operation of the owner.
+ * @return OS_EOK, OS_EEXISTS when the node already has an owner, OS_EBUSY when
+ *         the bus is being removed, or OS_EOOM.
  */
 __EXTERN oserr_t
-PlatformDependencyRegisterLocked(
+PlatformDependencyRegister(
     _In_ struct PlatformBus*                        bus,
     _In_ uint32_t                                   hostNode,
     _In_ const struct PlatformDependencyOperations* operations,
     _In_ void*                                      context);
 
 /**
- * @brief PlatformDependencyUnregister for a caller that holds Bus->Lock.
+ * @brief Remove the owner of a dependency node once all of its tokens are
+ * released. The caller frees the owner's context only after this succeeded.
+ *
+ * @param bus Bus that holds the owner.
+ * @param hostNode Firmware node offset the owner was registered for.
+ * @return OS_EOK when removed, OS_EBUSY while devices still hold tokens, or
+ *         OS_ENOENT when the node has no owner.
  */
 __EXTERN oserr_t
-PlatformDependencyUnregisterLocked(
+PlatformDependencyUnregister(
     _In_ struct PlatformBus* bus,
     _In_ uint32_t            hostNode);
 

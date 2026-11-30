@@ -437,14 +437,13 @@ PlatformControllerControl(
         return OS_EINVALPARAMS;
     }
 
+    // The caller (__PlatformControl) frees ended records that nobody uses any
+    // more after every request, this one included.
     if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
         status = __ControllerEnable(entry, principal, body->Kinds);
     } else {
         status = __ControllerDisable(entry, principal, body->Kinds);
     }
-
-    // Requests may have found a driver gone. Free what nobody uses any more.
-    PlatformControllerCollect(entry->Bus);
     return status;
 }
 

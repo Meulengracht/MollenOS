@@ -189,27 +189,6 @@ BcmPciDestroy(
     _InOut_ struct BcmPciHost* controller);
 
 /**
- * @brief Find the PCI address a device can use to access a buffer in system memory.
- *
- * Direct memory access (DMA) lets devices read or write memory themselves.
- * The entire buffer must fit one firmware address range identified as RAM.
- * Inbound setup must have completed; configuration access alone is insufficient.
- *
- * @param controller Initialized host with an active connection.
- * @param physical CPU physical address of the buffer's first byte.
- * @param length Buffer size in bytes, greater than zero.
- * @param address Receives the PCI bus address on success.
- * @return OS_EOK on success, OS_EINVALPARAMS for invalid inputs or an unready
- *         controller, or OS_ENOENT if no declared RAM range contains the buffer.
- */
-__EXTERN oserr_t
-BcmPciDmaAddress(
-    _In_  const struct BcmPciHost* controller,
-    _In_  uint64_t                 physical,
-    _In_  uint64_t                 length,
-    _Out_ uint64_t*                address);
-
-/**
  * @brief Sleep while hardware completes an operation.
  *
  * @param milliseconds Nonnegative sleep duration. This does not check hardware status.

@@ -147,23 +147,6 @@ PciRegisterBars(
     _In_ const struct PciBar bars[PCI_BAR_COUNT]);
 
 /**
- * @brief Probe a function's BARs, report unusable ranges, and register I/O resources.
- *
- * Call this for a device or bridge header. BAR probing temporarily disables
- * memory and I/O decoding, then restores the original configuration.
- *
- * @param bus PCI host used for configuration access and resource registration.
- * @param device Device whose I/O resource entries are populated.
- * @param headerType PCI header type selecting the number of BARs to probe.
- * @return None.
- */
-__EXTERN void
-PciReadBars(
-    _In_ PciHost_t*        bus,
-    _In_ struct BusDevice* device,
-    _In_ uint32_t          headerType);
-
-/**
  * @brief Assigns addresses to BARs that have not been assigned yet. This must be
  * called after the host has been fully scanned, and before anything on it is
  * published.

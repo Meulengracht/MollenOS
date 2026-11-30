@@ -184,41 +184,4 @@ struct PlatformDependencyOperations {
         _In_ uint32_t maximum);
 };
 
-/**
- * @brief Register the runtime owner of one hardware dependency node.
- * Takes Bus->Lock itself.
- * Registration does not acquire resources. Devices that were held back only
- * because this node had no owner are handed to their drivers afterwards, from
- * a separate job. A failed DevicePrepare can be retried after the required
- * driver has registered.
-
- * @param bus Native bus whose firmware tree contains hostNode.
- * @param hostNode Exact firmware node offset, not a phandle or device ID.
- * @param operations Table with Acquire and Release populated. Must remain valid until unregister.
- * @param context Hardware state owned by the registered driver.
- * @return OS_EOK, OS_EEXISTS for a duplicate owner, or validation/removal error.
- */
-__EXTERN oserr_t
-PlatformDependencyRegister(
-    _In_ struct PlatformBus*                        bus,
-    _In_ uint32_t                                   hostNode,
-    _In_ const struct PlatformDependencyOperations* operations,
-    _In_ void*                                      context);
-
-/**
- * @brief Remove a dependency owner only after all of its tokens are released.
- * Takes Bus->Lock itself.
- * Callers must serialize this operation with final bus destruction. Free the
- * hardware context only after successful removal.
- *
- * @param bus Native bus containing the registered node.
- * @param hostNode Registered node offset.
- * @return OS_EOK when removed, OS_EBUSY while consumers hold tokens, or OS_ENOENT
- *         if no owner is registered.
- */
-__EXTERN oserr_t
-PlatformDependencyUnregister(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            hostNode);
-
 #endif //!__DEVICED_PLATFORM_OWNERS_DEPENDENCY_H__

@@ -1045,8 +1045,8 @@ __Bcm2712InstallWindow(
  * Call after Validate accepts all ranges and Prepare holds the device in
  * reset. Pi 5 describes RAM, other devices' registers, and the interrupt
  * destination in the Broadcom MIP controller separately. Each range has a PCI
- * address, CPU physical address, and size. BcmPciDmaAddress only accepts buffers
- * in ranges that the firmware reader identified as RAM.
+ * address, CPU physical address, and size. The DMA description of the host
+ * lists only the ranges that the firmware reader identified as RAM.
  *
  * Steps:
  * 1. Disable every slot and the older MSI destination (__Bcm2712DisableInbound).

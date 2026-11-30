@@ -31,8 +31,8 @@
 #include <ddk/devices/bus.h>
 #include <string.h>
 
-uint64_t
-PciValidateBarSize(
+static uint64_t
+__PciValidateBarSize(
     _In_ uint64_t base,
     _In_ uint64_t maxBase,
     _In_ uint64_t mask)
@@ -50,7 +50,7 @@ PciValidateBarSize(
     // capability whose range ends exactly at the BAR boundary.
     size = encodedSize & ~(encodedSize - 1);
     if (base == maxBase && ((base | (size - 1)) & mask) != mask) {
-        ERROR("PciValidateBarSize: invalid BAR base 0x%llx, "
+        ERROR("__PciValidateBarSize: invalid BAR base 0x%llx, "
             "size mask 0x%llx, address mask 0x%llx",
             (unsigned long long)base, (unsigned long long)maxBase,
             (unsigned long long)mask);
@@ -218,7 +218,7 @@ __DecodeIoBar(
     size64   = size32;
     *space64 = space32 & PCI_BAR_IO_ADDRESS_MASK;
 
-    return PciValidateBarSize(*space64, size64, mask64);
+    return __PciValidateBarSize(*space64, size64, mask64);
 }
 
 // Decodes a 32-bit memory BAR from its address and size mask. Stores the bus
@@ -236,7 +236,7 @@ __DecodeMemory32Bar(
     size64   = size32 & PCI_BAR_MEMORY_ADDRESS_MASK;
     mask64   = PCI_BAR_MEMORY_ADDRESS_MASK;
 
-    return PciValidateBarSize(*space64, size64, mask64);
+    return __PciValidateBarSize(*space64, size64, mask64);
 }
 
 // Marks a 64-bit BAR in the last register as invalid, because its upper
@@ -314,7 +314,7 @@ PciProbeBars(
             i++;
             offset = PCI_BAR_OFFSET(i);
             size64 = __ProbeBarUpper(bus, device, offset, attributes, &space64);
-            size64 = PciValidateBarSize(space64, size64, mask64);
+            size64 = __PciValidateBarSize(space64, size64, mask64);
         } else {
             memorySpace = PciAddressMemory32;
             size64 = __DecodeMemory32Bar(space32, size32, &space64);

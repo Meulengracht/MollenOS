@@ -796,7 +796,6 @@ DmDeviceRefreshDrivers(void)
     if (ids == NULL) {
         WARNING("DmDeviceRefreshDrivers: failed to allocate device ID snapshot");
         usched_mtx_unlock(&g_dmDevicesLock);
-        TRACE("DmDeviceRefreshDrivers: refreshing %zu devices", count);
         return;
     }
     foreach (i, &g_devices) {
@@ -806,6 +805,7 @@ DmDeviceRefreshDrivers(void)
         }
     }
     usched_mtx_unlock(&g_dmDevicesLock);
+    TRACE("DmDeviceRefreshDrivers: refreshing %zu devices", count);
     for (index = 0; index < count; index++) {
         __TryLocateDriver(ids[index]);
     }

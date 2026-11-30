@@ -255,6 +255,7 @@ __RegulatorSetOutput(
     const struct FdtRegulator* description = &regulator->Description;
     int                        wasOn = __RegulatorOutputIsOn(regulator);
     oserr_t                    status;
+    oserr_t                    rollback;
 
     if (on && description->OffOnDelayUs != 0) {
         status = __RegulatorWaitOffOnDelay(regulator);
@@ -294,8 +295,22 @@ __RegulatorSetOutput(
     // needs no start-up time. One that just came up gets it before any user
     // relies on the output.
     regulator->OutputState = PlatformRegulatorOutputDrivenOn;
-    if (!wasOn) {
-        return __RegulatorWaitUs(regulator, description->StartupDelayUs);
+    if (wasOn) {
+        return OS_EOK;
+    }
+
+    status = __RegulatorWaitUs(regulator, description->StartupDelayUs);
+    if (status != OS_EOK) {
+        // The caller counts no request after an error. Switch the output off
+        // again, so it matches that count and the next switch-on waits the
+        // whole start-up time. Only this call turned it on, so no other user
+        // loses the supply.
+        rollback = __RegulatorSetOutput(regulator, 0);
+        if (rollback != OS_EOK) {
+            ERROR("__RegulatorSetOutput: regulator %s stays on after its start-up wait failed (%u)",
+                  regulator->Name, rollback);
+        }
+        return status;
     }
     return OS_EOK;
 }
@@ -717,7 +732,7 @@ __RegulatorVisit(
     }
 
     usched_mtx_lock(&walk->Bus->Lock);
-    status = PlatformDependencyRegisterLocked(walk->Bus, node->NodeOffset, &g_regulatorOperations, regulator);
+    status = PlatformDependencyRegister(walk->Bus, node->NodeOffset, &g_regulatorOperations, regulator);
     if (status == OS_EOK) {
         regulator->Next = walk->Bus->Regulators;
         walk->Bus->Regulators = regulator;
@@ -768,7 +783,7 @@ PlatformRegulatorsRemove(
 
     while (bus->Regulators != NULL) {
         regulator = bus->Regulators;
-        status = PlatformDependencyUnregisterLocked(bus, regulator->Node);
+        status = PlatformDependencyUnregister(bus, regulator->Node);
         if (status != OS_EOK) {
             ERROR("PlatformRegulatorsRemove: regulator %s could not be unregistered (%u)",
                   regulator->Name, status);

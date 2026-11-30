@@ -118,25 +118,6 @@ PciInterruptRequestIsValid(
     _In_ const struct PciInterruptRequest* request);
 
 /**
- * @brief Walk the conventional capability chain and find a disabled MSI capability.
- *
- * Before calling, hold the PCI lock and check that the platform permits MSI.
- * The PCI function must be an endpoint with MSI and MSI-X disabled. The probe
- * rejects cycles, misaligned or out-of-range links, duplicate MSI capabilities
- * and truncated layouts. It writes no registers. On failure, the output stays
- * unchanged.
- *
- * @param access Configuration access for one endpoint.
- * @param capability Receives the MSI capability's byte offset.
- * @return OS_EOK if a disabled MSI capability exists, OS_ENOTSUPPORTED if MSI
- *         is unavailable, or an error for malformed configuration or an enabled mode.
- */
-__EXTERN oserr_t
-PciMsiProbe(
-    _In_  const struct PciConfigOperations* access,
-    _Out_ uint16_t*                         capability);
-
-/**
  * @brief Reserve, program, enable, disable or release MSI.
  *
  * The caller must hold the PCI lock. Stop the device before disabling or

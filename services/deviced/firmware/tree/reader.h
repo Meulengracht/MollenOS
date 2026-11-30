@@ -52,53 +52,6 @@ struct FdtNode {
 };
 
 /**
- * @brief Process one node with the path from the root available to the callback.
- *
- * @param nodes Temporary array valid until the callback returns. Copy records
- *              needed later and keep their tree alive while using their pointers.
- * @param depth Index of the current node in nodes. The root is at index zero.
- * @param context Caller data passed to FdtWalkNodes.
- */
-typedef void (*FdtNodeFn)(
-    _In_    const struct FdtNode* nodes,
-    _In_    int                   depth,
-    _InOut_ void*                 context);
-
-/**
- * @brief Visit parsed nodes in firmware order, parents before children.
- *
- * @param tree Parsed firmware tree, kept alive while callback data is used.
- * @param visitor Receives a temporary array from the root to the current node
- *                and the current node's index. NULL skips visitation. Copy any
- *                records needed after the callback; their pointers refer to tree.
- * @param context Caller data passed to visitor.
- * @return OS_EOK on success, or OS_EOOM if the traversal array cannot be allocated.
- */
-__EXTERN oserr_t
-FdtWalkNodes(
-    _In_    const struct FdtTree* tree,
-    _In_    FdtNodeFn             visitor,
-    _InOut_ void*                 context);
-
-/**
- * @brief Find the enabled node with the requested firmware ID.
- *
- * Searches the node ID index, including nodes listed later in the tree.
- * Duplicate IDs are rejected even if one of the matching nodes is disabled.
- *
- * @param tree Parsed firmware tree, kept alive while the returned node is used.
- * @param phandle Numeric node ID to find.
- * @param node Receives the node on success; its pointers refer to tree.
- * @return OS_EOK on success, OS_ENOENT if missing or disabled, or an error for
- *         invalid input, duplicate IDs, or malformed node or parent data.
- */
-__EXTERN oserr_t
-FdtFindNode(
-    _In_  const struct FdtTree* tree,
-    _In_  uint32_t              phandle,
-    _Out_ struct FdtNode*       node);
-
-/**
  * @brief Find a property by name and return its bytes without copying them.
  *
  * @param node Node to search. Its tree must remain alive while using the result.

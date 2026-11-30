@@ -508,7 +508,7 @@ __BcmGetDmaDescription(
     return OS_EOK;
 }
 
-const struct PciHostOperations g_pciBcmOperations = {
+static const struct PciHostOperations g_pciBcmOperations = {
     .GetDmaDescription = __BcmGetDmaDescription,
     .Read = __BcmRead,
     .Write = __BcmWrite,
@@ -1131,62 +1131,4 @@ BcmPciDestroy(
         mtx_destroy(&controller->ConfigLock);
     }
     return result;
-}
-
-oserr_t
-BcmPciDmaAddress(
-    _In_  const struct BcmPciHost* controller,
-    _In_  uint64_t                 physical,
-    _In_  uint64_t                 length,
-    _Out_ uint64_t*                address)
-{
-    const struct FdtPciWindow* window;
-    uint64_t                   offset;
-    uint32_t                   index;
-
-    // A translation needs a live host, an output location, and a non-empty
-    // physical range whose end does not wrap around.
-    if (controller == NULL || address == NULL) {
-        WARNING("BcmPciDmaAddress missing controller or output");
-        return OS_EINVALPARAMS;
-    }
-
-    if (controller->State != BcmPciHostReady || !controller->InboundConfigured || length == 0) {
-        WARNING("BcmPciDmaAddress controller is not ready or length is zero");
-        return OS_EINVALPARAMS;
-    }
-
-    if (length - 1 > UINT64_MAX - physical) {
-        WARNING("BcmPciDmaAddress requested range wraps the physical address space");
-        return OS_EINVALPARAMS;
-    }
-
-    // The complete buffer must fit within one inbound RAM window. Special
-    // windows, such as interrupt targets, cannot be used for DMA buffers.
-    for (index = 0; index < controller->Firmware.DmaWindowCount; index++) {
-        window = &controller->Firmware.DmaWindows[index];
-        if (window->Kind != FdtDmaWindowRam) {
-            continue;
-        }
-        if (physical < window->PhysicalBase) {
-            continue;
-        }
-        
-        offset = physical - window->PhysicalBase;
-        if (offset >= window->Length || length > window->Length - offset) {
-            continue;
-        }
-        if (offset > UINT64_MAX - window->BusBase) {
-            continue;
-        }
-        if (length - 1 > UINT64_MAX - (window->BusBase + offset)) {
-            continue;
-        }
-        *address = window->BusBase + offset;
-        return OS_EOK;
-    }
-
-    TRACE("BcmPciDmaAddress no RAM window contains 0x%llx+0x%llx",
-        (unsigned long long)physical, (unsigned long long)length);
-    return OS_ENOENT;
 }

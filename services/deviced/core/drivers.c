@@ -39,10 +39,13 @@
 
 #include "drivers-private.h"
 
+// FAILED marks a driver whose process could not be started. It is never
+// started again, and no device is queued for it.
 enum DmDriverState {
     DmDriverState_NOTLOADED,
     DmDriverState_LOADING,
-    DmDriverState_AVAILABLE
+    DmDriverState_AVAILABLE,
+    DmDriverState_FAILED
 };
 
 /**
@@ -81,6 +84,29 @@ static uuid_t            g_driverId = 1;
 static struct usched_mtx g_startedDriversLock;
 static list_t            g_startedDrivers = LIST_INIT;
 
+// Job entry for DmRamdiskDiscover. A job function takes two pointers, so the
+// discovery function is not queued directly.
+static void
+__RamdiskDiscoverJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+    DmRamdiskDiscover();
+}
+
+// Job entry for DmDeviceRefreshDrivers, for the same reason.
+static void
+__RefreshDriversJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+    DmDeviceRefreshDrivers();
+}
+
 void
 DmDriversInitialize(void)
 {
@@ -93,11 +119,17 @@ DmDriversInitialize(void)
 
     // The ramdisk is the initial source of drivers. Schedule discovery and device
     // refresh in usched context.
-    jobId = usched_job_queue((usched_task_fn)DmRamdiskDiscover, NULL);
+    //
+    // The refresh always runs after discovery has finished. deviced runs its
+    // jobs on one execution unit, the ready queue is first in, first out, and
+    // discovery never gives up the processor while it runs: it maps the
+    // ramdisk with a direct system call and takes only g_driversLock, which
+    // nothing holds across a wait before drivers exist.
+    jobId = usched_job_queue(__RamdiskDiscoverJob, NULL);
     if (jobId == UUID_INVALID) {
         ERROR("DmDriversInitialize: failed to queue ramdisk discovery");
     }
-    jobId = usched_job_queue((usched_task_fn)DmDeviceRefreshDrivers, NULL);
+    jobId = usched_job_queue(__RefreshDriversJob, NULL);
     if (jobId == UUID_INVALID) {
         ERROR("DmDriversInitialize: failed to queue driver refresh");
     }
@@ -188,6 +220,10 @@ __SpawnDriver(
         ERROR("__SpawnDriver: driver %u (%s) process creation failed (%i), capabilities=0x%x",
               driver->Id, driverPath, osStatus, driver->Configuration->Capabilities);
         WARNING("__SpawnDriver: driver %u remains unavailable; spawn attempt requires cleanup", driver->Id);
+
+        // The child may still be running, so the driver is not started again.
+        // Its identity stays unknown, so DmHandleNotify refuses its readiness.
+        driver->State = DmDriverState_FAILED;
         OSProcessOptionsDelete(options);
         free(driverPath);
         return osStatus;
@@ -304,6 +340,16 @@ DmDriverFind(
 
     TRACE("DmDriverFind: selected driver %u for device %u with score %u",
           selected->Id, deviceId, best);
+
+    // A driver that could not be started will never take the device. Queueing
+    // it would leave the device waiting for good.
+    if (selected->State == DmDriverState_FAILED) {
+        WARNING("DmDriverFind: driver %u for device %u could not be started earlier",
+                selected->Id, deviceId);
+        usched_mtx_unlock(&g_driversLock);
+        return OS_ENOENT;
+    }
+
     status = __RegisterDeviceForDriver(selected, deviceId);
     if (status != OS_EOK && status != OS_EEXISTS) {
         WARNING("DmDriverFind: queueing device %u for driver %u failed: %u",

@@ -164,6 +164,7 @@ ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
     int                    status;
+    oserr_t                oserr;
     uuid_t                 jobId;
     struct DmStartupResult result;
 
@@ -193,9 +194,9 @@ ServiceInitialize(
     // Initialize device tracking and driver discovery before enumerating buses.
     PciInitialize(g_pciFunctionHandlers, SIZEOF_ARRAY(g_pciFunctionHandlers));
     DmDevicesInitialize();
-    status = DmDmaInitialize();
-    if (status != OS_EOK) {
-        ERROR("ServiceInitialize: DMA manager startup failed: %i", status);
+    oserr = DmDmaInitialize();
+    if (oserr != OS_EOK) {
+        ERROR("ServiceInitialize: DMA manager startup failed: %u", oserr);
     }
     DmDriversInitialize();
 

@@ -116,16 +116,3 @@ PciDiagnoseBars(
         }
     }
 }
-
-void
-PciReadBars(
-    _In_ PciHost_t*   host,
-    _In_ BusDevice_t* device,
-    _In_ uint32_t     headerType)
-{
-    struct PciBar bars[PCI_BAR_COUNT];
-
-    PciProbeBars(host, device, headerType, bars);
-    PciDiagnoseBars(host, device, bars);
-    PciRegisterBars(host, device, bars);
-}

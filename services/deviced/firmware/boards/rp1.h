@@ -88,43 +88,25 @@ FdtEnumerateRp1Children(
     _In_ void*                     context);
 
 /**
- * @brief Find the RAM ranges reachable by one enabled RP1 peripheral device.
- *
- * RP1 is the I/O hub connected over PCIe on Raspberry Pi 5. This reads the
- * PCI host's firmware DMA windows to RAM, then applies RP1's own dma-ranges
- * to produce the peripheral's DMA map. Does not inspect or change live
- * hardware, allocate buffers, or set cache policies.
- *
- * @param host      Decoded PCI host record, kept alive for the call. Only its
- *                  RAM DMA windows contribute to the result.
- * @param childNode Node offset of an enumerated RP1 peripheral.
- * @param map       Receives the sorted child-to-RAM map on success. Unchanged
- *                  on error. Gaps, peer PCI windows, and MSI write targets are
- *                  excluded.
- * @return OS_EOK on success, OS_ENOENT if the child is missing/disabled or no
- *         RAM is reachable, OS_EINVALPARAMS for malformed descriptions, or
- *         OS_ENOTSUPPORTED for missing dma-ranges, IOMMU paths, or full maps.
- */
-__EXTERN oserr_t
-FdtResolveRp1Dma(
-    _In_  const struct FdtPciHost* host,
-    _In_  uint32_t                 childNode,
-    _Out_ FdtDmaMap_t*             map);
-
-/**
  * @brief Combine an RP1 peripheral's bus windows with a supplied PCI-to-RAM map.
  *
- * Unlike FdtResolveRp1Dma, this uses the PCI-to-RAM ranges supplied in @p parent
- * instead of reading them from the PCI host's firmware description. Live bus
- * drivers pass the windows actually programmed into the PCI host controller.
- * Applies the same direct-path checks above the RP1 child.
+ * RP1 is the I/O hub connected over PCIe on Raspberry Pi 5. This applies RP1's
+ * own dma-ranges to the PCI-to-RAM ranges supplied in @p parent, which gives
+ * the RAM the peripheral can reach. The bus code passes the windows that are
+ * programmed into the PCI host controller. FdtPciDmaMap gives the windows the
+ * firmware describes. Does not inspect or change live hardware, allocate
+ * buffers, or set cache policies.
  *
  * @param host      PCI host record used only to locate the RP1 node in the tree.
  * @param childNode Node offset of an enabled RP1 peripheral.
  * @param parent    PCI-to-RAM ranges active on the parent PCI host.
- * @param map       Receives the combined child-to-RAM map on success. May point
- *                  to the same struct as @p parent. Unchanged on error.
- * @return Same status codes as FdtResolveRp1Dma and FdtDmaCompose.
+ * @param map       Receives the sorted child-to-RAM map on success. May point
+ *                  to the same struct as @p parent. Unchanged on error. Gaps,
+ *                  peer PCI windows, and MSI write targets are excluded.
+ * @return OS_EOK on success, OS_ENOENT if the child is missing/disabled or no
+ *         RAM is reachable, OS_EINVALPARAMS for malformed descriptions or a
+ *         missing argument, or OS_ENOTSUPPORTED for missing dma-ranges, IOMMU
+ *         paths, or full maps.
  */
 __EXTERN oserr_t
 FdtComposeRp1Dma(
