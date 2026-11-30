@@ -61,9 +61,12 @@
 #error "Implement rw for tls for this architecture"
 #endif //defined(i386) || defined(__i386__)
 #else  //TESTING
+// Host tests have no slot table. A read returns the byte offset of the slot,
+// and a write is dropped. The write still uses both arguments, so compilers
+// do not warn that the value is set but never used.
 #define TLS_VALUE int
 #define TLS_READ(offset, value) (value = offset)
-#define TLS_WRITE(offset, value) (value = offset)
+#define TLS_WRITE(offset, value) ((void)(offset), (void)(value))
 #endif //!TESTING
 
 /**

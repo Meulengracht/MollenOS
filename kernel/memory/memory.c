@@ -73,7 +73,7 @@ __GetAvailablePhysicalMemory(
 {
     struct VBootMemoryEntry* entries;
     size_t                   memorySize = 0;
-    TRACE("__GetAvailablePhysicalMemory(entries=0x%" PRIxIN ")", bootInformation->Memory.NumberOfEntries);
+    TRACE("__GetAvailablePhysicalMemory(entries=%u)", bootInformation->Memory.NumberOfEntries);
 
     entries = (struct VBootMemoryEntry*)bootInformation->Memory.Entries;
     for (unsigned int i = 0; i < bootInformation->Memory.NumberOfEntries; i++) {

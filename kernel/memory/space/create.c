@@ -104,7 +104,7 @@ CreateMemorySpace(
             goto error;
         }
     } else {
-        FATAL(FATAL_SCOPE_KERNEL, "Invalid flags parsed in CreateMemorySpace 0x%" PRIxIN "", flags);
+        FATAL(FATAL_SCOPE_KERNEL, "Invalid flags parsed in CreateMemorySpace 0x%x", flags);
     }
 
     // Creating the handle makes the memory space visible.

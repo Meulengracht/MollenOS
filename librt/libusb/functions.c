@@ -399,6 +399,7 @@ UsbExecutePacket(
 {
     enum USBTransferCode transferStatus = USBTRANSFERCODE_INVALID;
     size_t               bytesTransferred = 0;
+    size_t               bytesReceived = 0;
     uint8_t              dataDirection;
     void*                dmaStorage;
     usb_packet_t*        packet;
@@ -449,12 +450,29 @@ UsbExecutePacket(
     // Submit the transfer before copying received data and freeing the buffer.
     oserr = UsbTransferQueue(deviceContext, &transfer, &transferStatus, &bytesTransferred);
     if (oserr != OS_EOK || transferStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("Usb transfer returned error %u/%u", oserr, transferStatus);
+        ERROR("UsbExecutePacket: transfer failed, os error %u, transfer code %u", oserr, transferStatus);
+    }
+
+    // An OS error means the reply cannot be trusted, even when its transfer
+    // code says SUCCESS. Report the transfer as failed and copy nothing.
+    if (oserr != OS_EOK && transferStatus == USBTRANSFERCODE_SUCCESS) {
+        transferStatus = USBTRANSFERCODE_INVALID;
     }
 
     if (transferStatus == USBTRANSFERCODE_SUCCESS && length != 0 &&
         buffer != NULL && dataDirection == USBTRANSFER_DIRECTION_IN) {
-        memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), length);
+        // The byte count includes the 8 setup bytes. A device may send less
+        // data than requested (a short packet). Copy only the received bytes
+        // and zero the rest of the buffer, so the caller never sees old pool
+        // contents.
+        if (bytesTransferred > sizeof(usb_packet_t)) {
+            bytesReceived = bytesTransferred - sizeof(usb_packet_t);
+        }
+        if (bytesReceived > length) {
+            bytesReceived = length;
+        }
+        memcpy(buffer, ((char*)dmaStorage + sizeof(usb_packet_t)), bytesReceived);
+        memset((char*)buffer + bytesReceived, 0, length - bytesReceived);
     }
 
     BufferPoolFree(g_dmaPool, dmaStorage);

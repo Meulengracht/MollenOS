@@ -58,7 +58,8 @@ __ValidateNewBuffer(
         return OS_EINVALPARAMS;
     }
 
-    // The retired device kind (0x300) and unknown kinds are refused.
+    // Only regular, trap, IPC and asynchronous ring storage can be created.
+    // Any other kind value is refused.
     if (SHM_KIND(shm->Flags) != 0 && SHM_KIND(shm->Flags) != SHM_TRAP &&
         SHM_KIND(shm->Flags) != SHM_IPC && SHM_KIND(shm->Flags) != SHM_ASYNC) {
         return OS_ENOTSUPPORTED;

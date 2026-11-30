@@ -407,8 +407,8 @@ SHMCreate(
     }
 
     // Only regular, trap, IPC and asynchronous ring storage can be created
-    // through this API. The retired device kind (0x300) must not fall through
-    // to ordinary allocation.
+    // through this API. Any other kind value must not fall through to ordinary
+    // allocation.
     if (SHM_KIND(shm->Flags) != 0 && SHM_KIND(shm->Flags) != SHM_TRAP &&
         SHM_KIND(shm->Flags) != SHM_IPC && SHM_KIND(shm->Flags) != SHM_ASYNC) {
         return OS_ENOTSUPPORTED;
