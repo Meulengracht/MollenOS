@@ -1,0 +1,343 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ *
+ * Private records and functions of the adapter registry: the registry entry
+ * of one port, the registry lock, and the functions the registry files share.
+ * Only the registry files below include this header. It is not a public API,
+ * and the session core uses session-private.h instead.
+ *
+ * The source files of the registry:
+ *
+ *   registry.c        the table of ports, the hooks and their replay, the
+ *                     entry lookups, attaching a driver, the entry states,
+ *                     discovery and removal of devices, the upkeep of ports,
+ *                     the worker and NetworkAdapterRegistryInitialize
+ *   registry-lock.c   the registry lock, the clock that times it, and its
+ *                     statistics (NetworkAdapterRegistryGetLockStats)
+ *   registry-calls.c  the public calls that act on the session of one port:
+ *                     the TX and RX packet calls, snapshot, start, stop,
+ *                     close and retry
+ *   client.c          creating and destroying the Gracht client of a port,
+ *                     and the handlers of the events the driver sends
+ *   transport.c       the transport loop of one port: reading replies to
+ *                     control requests and sending the next requests
+ *
+ * The registry keeps the table of ports under one lock (g_lock in
+ * registry-lock.c). Transport and adapter callbacks already run with that
+ * lock held, so they must never try to take it again. Device discovery and
+ * removal arrive through the public NetworkAdapterRegistryDiscover and
+ * NetworkAdapterRegistryRemove functions, which take the lock themselves.
+ * Functions below whose name ends in Locked must be called with the lock
+ * held.
+ *
+ * Each port creates its own Gracht IPC client. Knowing which client received
+ * a message tells us which local port session it belongs to, while verifying
+ * that the remote peer can be trusted is left to libgracht.
+ */
+
+#ifndef __NETD_ADAPTER_REGISTRY_PRIVATE_H__
+#define __NETD_ADAPTER_REGISTRY_PRIVATE_H__
+
+#include "registry.h"
+#include "../session/session-private.h"
+#include <gracht/link/vali.h>
+
+// Maximum number of adapter ports the registry can hold at once.
+#define NET_ADAPTER_LIMIT 16
+
+// Max incoming messages or outgoing requests handled per port on one worker pass.
+#define NET_ADAPTER_WORK_BUDGET 16
+
+// Delay in milliseconds before retrying attachment to a discovered device.
+#define NET_ADAPTER_ATTACH_RETRY_MILLISECONDS 1000
+
+// Longest time in milliseconds the worker sleeps before checking retry timers.
+#define NET_ADAPTER_WORKER_WAIT_MILLISECONDS 10
+
+/**
+ * @brief Where a registry entry is in its life. Adapter is set in the three
+ * states that have a session (ATTACHED, CLOSING and REMOVING) and is null in
+ * the others.
+ *
+ * A new port goes from FREE to WAITING_FOR_DRIVER and then to ATTACHED. A
+ * session that is closed goes to CLOSING, and once the close has finished the
+ * entry goes to WAITING_FOR_DRIVER if a replacement driver waits, or else to
+ * CLOSED. A port that is gone goes to REMOVING, and once the close has
+ * finished to WAITING_FOR_DRIVER if a driver was announced in the meantime, or
+ * else to FREE.
+ */
+enum AdapterEntryState {
+    // The slot describes no port and can be given to a new one.
+    ADAPTER_ENTRY_FREE = 0,
+    // A driver was announced for the port (PendingDriver). The worker attaches
+    // it on its next pass, or after the retry delay if attaching failed.
+    // InstanceId is zero for a new port. When the driver replaces an earlier
+    // one, InstanceId is still the instance of the session that was closed.
+    ADAPTER_ENTRY_WAITING_FOR_DRIVER,
+    // A driver is attached and its session is in use.
+    ADAPTER_ENTRY_ATTACHED,
+    // The session is closing after NetworkAdapterRegistryClose, or because
+    // another driver takes over the port. The entry keeps its instance
+    // afterwards, so the consumer can keep what it configured for the port.
+    ADAPTER_ENTRY_CLOSING,
+    // The port is gone and its session is closing. Its device was removed, or
+    // a replacement driver has fewer ports. The consumer was told once through
+    // the Removed hook. The entry loses its instance once the close has
+    // finished. A later close or driver change leaves the entry in this state.
+    ADAPTER_ENTRY_REMOVING,
+    // The session was closed and no driver waits. The entry only keeps the
+    // device, port and instance, so a later removal of the device can still
+    // report the port. The public calls report the port as missing.
+    ADAPTER_ENTRY_CLOSED
+};
+
+/**
+ * @brief One slot in the global port registry managed by registry.c.
+ */
+struct AdapterEntry {
+    enum AdapterEntryState        State;
+    NetAdapterSession_t*          Adapter;
+
+    // Instance of the current session, or of the last one while the entry is
+    // CLOSED or waits for a replacement driver. Zero before the first session.
+    uint64_t                      InstanceId;
+    uuid_t                        Device;
+    uuid_t                        Driver;
+    uint32_t                      Port;
+    int                           Endpoint;
+    uint64_t                      Serial;
+
+    // Count of Gracht messages sent on this client. Gracht uses 32-bit message
+    // IDs that must not wrap while replies may still arrive, so normal traffic
+    // closes the session shortly before UINT32_MAX to leave room for shutdown.
+    uint32_t                      SentFrames;
+
+    gracht_client_t*              Client;
+    struct vali_link_message      Context;
+    bool                          AwaitReply;
+    uint64_t                      Now;
+    uint8_t                       Operation;
+    struct ctt_netadapter_session Session;
+
+    // Driver to attach once the entry has no session. Set in
+    // WAITING_FOR_DRIVER, and in CLOSING or REMOVING when a driver was
+    // announced while the session closes. Zero otherwise.
+    uuid_t                        PendingDriver;
+
+    // Earliest monotonic timestamp (ms) before retrying a failed local attach.
+    uint64_t                      AttachAfter;
+    enum NetAdapterState          LastState;
+};
+
+/** 
+ * @brief Register a discovered port in the registry.
+ * Must be called with the registry lock held. If the port already has a
+ * different driver attached, that session is closed first. Registering the same
+ * device, driver, and port twice does not create a duplicate session.
+ *
+ * @param device Network device UUID.
+ * @param driver Network driver UUID.
+ * @param port Port index on the device.
+ */
+__EXTERN void
+NetworkAdapterRegistryDiscoverLocked(
+    _In_ uuid_t   device,
+    _In_ uuid_t   driver,
+    _In_ uint32_t port);
+
+/** 
+ * @brief Mark every port belonging to a device as removed.
+ * Must be called with the registry lock held. Each port that has an instance
+ * is reported once through the Removed hook, also when the removal of the
+ * same device arrives again. Entries stay in the registry until their driver
+ * closes the session and callers return all held packet handles.
+ *
+ * @param device Network device UUID.
+ */
+__EXTERN void
+NetworkAdapterRegistryRemoveLocked(
+    _In_ uuid_t device);
+
+/** 
+ * @brief Look up the registry entry attached to a given Gracht client.
+ * Must be called with the registry lock held.
+ *
+ * @param client Gracht client pointer from an incoming callback.
+ * @return Matching registry entry, or null if none is active.
+ */
+__EXTERN struct AdapterEntry*
+NetworkAdapterRegistryFindClientLocked(
+    _In_ gracht_client_t* client);
+
+/**
+ * @brief Finds the entry of a port that has a driver. These are the ports
+ * that the public calls without an instance can see.
+ * Must be called with the registry lock held.
+ *
+ * @param device Network device UUID.
+ * @param port Port index on the device.
+ * @return Matching registry entry, or null if the port has no driver.
+ */
+__EXTERN struct AdapterEntry*
+NetworkAdapterRegistryFindPortLocked(
+    _In_ uuid_t   device,
+    _In_ uint32_t port);
+
+/**
+ * @brief Finds the entry of a port whose session has the given instance.
+ * Requests meant for an old session therefore never reach a replacement driver
+ * on the same device and port.
+ * Must be called with the registry lock held.
+ *
+ * Only an entry with a session is found, so the caller can use its Adapter. A
+ * port that waits for a replacement driver still keeps the instance of the
+ * closed session, and a CLOSED port keeps it as well, but neither has a
+ * session left. Instance zero never matches, because every session gets a
+ * nonzero instance.
+ *
+ * @param device Network device UUID.
+ * @param port Port index on the device.
+ * @param instance Instance ID of the session.
+ * @return Matching registry entry, or null if no session has that instance.
+ */
+__EXTERN struct AdapterEntry*
+NetworkAdapterRegistryFindSessionLocked(
+    _In_ uuid_t   device,
+    _In_ uint32_t port,
+    _In_ uint64_t instance);
+
+/**
+ * @brief Close a port that still exists: drop a driver that waits to attach
+ * and ask the session to close. The entry stays in the registry and keeps the
+ * instance of the session, so the consumer can still identify what it
+ * configured for the port. No hook is called. A port that was removed before
+ * stays removed.
+ * Must be called with the registry lock held.
+ *
+ * @param entry Registry entry of the port to close.
+ */
+__EXTERN void
+NetworkAdapterRegistryClosePortLocked(
+    _In_ struct AdapterEntry* entry);
+
+/**
+ * @brief Tells if NetworkAdapterRegistryInitialize has finished. Until then
+ * the public calls return without doing anything.
+ *
+ * @return true once the registry is initialized, false before.
+ */
+__EXTERN bool
+NetworkAdapterRegistryIsInitialized(void);
+
+/**
+ * @brief Write to the reset-event descriptor so ioset_wait wakes up right away
+ * when a caller queues new work from another thread. Does nothing before the
+ * registry is initialized.
+ */
+__EXTERN void
+NetworkAdapterRegistryWakeWorker(void);
+
+/**
+ * @brief Initialize the registry lock. NetworkAdapterRegistryInitialize calls
+ * it once, before any other function takes the lock.
+ */
+__EXTERN void
+NetworkAdapterRegistryLockInitialize(void);
+
+/**
+ * @brief Take the registry lock for a caller that is not the registry worker,
+ * and count it in g_lockStats. The clock is read only when another job holds
+ * the lock, to time the wait. A caller that gets the lock at once reads no
+ * clock. Give the lock back with NetworkAdapterRegistryUnlock.
+ */
+__EXTERN void
+NetworkAdapterRegistryLock(void);
+
+/**
+ * @brief Give back the lock that NetworkAdapterRegistryLock took. The hold
+ * time of a caller is not counted.
+ */
+__EXTERN void
+NetworkAdapterRegistryUnlock(void);
+
+/**
+ * @brief Take the registry lock for the registry worker. Returns the time the
+ * lock was taken, which the worker passes to
+ * NetworkAdapterRegistryUnlockWorker.
+ *
+ * @return Monotonic time in nanoseconds when the lock was taken.
+ */
+__EXTERN uint64_t
+NetworkAdapterRegistryLockWorker(void);
+
+/**
+ * @brief Give back the lock that NetworkAdapterRegistryLockWorker took, and
+ * add the time it was held to the worker section counters in g_lockStats.
+ *
+ * @param acquiredAt Time returned by NetworkAdapterRegistryLockWorker.
+ */
+__EXTERN void
+NetworkAdapterRegistryUnlockWorker(
+    _In_ uint64_t acquiredAt);
+
+/**
+ * @brief Read the monotonic clock in nanoseconds. Returns zero when the clock
+ * is not available. The lock functions use it to time waits and hold times,
+ * and the registry worker uses it for its retry timers.
+ */
+__EXTERN uint64_t
+NetworkAdapterRegistryMonotonicNanoseconds(void);
+
+/** 
+ * @brief Create a dedicated Gracht client for one port and add it to the I/O set.
+ * On success, the caller must later destroy the client with NetAdapterClientDestroy.
+ * On failure, all partially created resources are cleaned up.
+ *
+ * @param eventSet I/O set descriptor polled by the worker thread.
+ * @param protocol Gracht protocol descriptor to register on the client.
+ * @param clientOut Receives the connected Gracht client on success.
+ * @return 0 on success, or a negative errno-style error code on failure.
+ */
+__EXTERN int
+NetAdapterClientCreate(
+    _In_  int                eventSet,
+    _In_  gracht_protocol_t* protocol,
+    _Out_ gracht_client_t**  clientOut);
+
+/** 
+ * @brief Remove a port's Gracht client from the I/O set and shut it down.
+ * @param eventSet I/O set descriptor where the client was registered.
+ * @param client Client to destroy. Ignored if null.
+ */
+__EXTERN void
+NetAdapterClientDestroy(
+    _In_ int              eventSet,
+    _In_ gracht_client_t* client);
+
+/** 
+ * @brief Drain incoming messages for one port and send any due requests.
+ * @param entry Registry entry to poll.
+ * @param now Current monotonic time in milliseconds.
+ * @return true if the per-poll limit (NET_ADAPTER_WORK_BUDGET) was hit and more
+ *         work may still be waiting, false otherwise.
+ */
+__EXTERN bool
+NetAdapterTransportPoll(
+    _In_ struct AdapterEntry* entry,
+    _In_ uint64_t             now);
+
+#endif //!__NETD_ADAPTER_REGISTRY_PRIVATE_H__

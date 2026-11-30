@@ -26,14 +26,14 @@ namespace ctt
 /**
  * Frames are at most 2048 bytes INCLUDING the 11-byte Gracht header.
  * Both endpoints configure transport buffers for that envelope. max_batch_size
- * is 1..44 (the 71 + 44*N byte recovery chunk is the largest at N=44). Smaller
+ * is 1..39 (the 71 + 50*N byte recovery chunk is the largest at N=39). Smaller
  * advertised batches are allowed. This bounds serialization, not total queued
  * work: max_pending_batches controls the independent in-flight batch window.
  * All IDs/cursors are nonwrapping; close before exhausting their uint64 range.
  */
 enum netadapter_limit {
     FRAME_BYTES = 2048,
-    BATCH_RECORDS = 44
+    BATCH_RECORDS = 39
 }
 
 enum netadapter_framing {
@@ -63,10 +63,36 @@ enum netadapter_duplex {
     FULL = 2
 }
 
-// Bit masks for uint64 feature fields. No packet offloads are defined in ABI 2.
+/**
+ * Bit masks for uint64 feature fields. ABI 3 adds two checksum offloads:
+ *
+ * TX_CHECKSUM: the driver fills one 16-bit Internet checksum (RFC 1071) in a
+ * TX frame whose descriptor carries the TX_CHECKSUM packet flag. See
+ * netadapter_packet for the fields and what netd writes first.
+ *
+ * RX_CHECKSUM: RX completions may carry a checksum result in their flags.
+ * See netadapter_completion. A completion without result flags tells nothing,
+ * and netd checks the frame itself.
+ */
 enum netadapter_feature {
     ALL_MULTICAST = 1,
-    PROMISCUOUS = 2
+    PROMISCUOUS = 2,
+    TX_CHECKSUM = 4,
+    RX_CHECKSUM = 8
+}
+
+// Flags of a TX packet descriptor. Both require the TX_CHECKSUM feature, and
+// TX_CHECKSUM_UDP also requires TX_CHECKSUM. RX descriptors carry no flags.
+enum netadapter_packet_flag {
+    TX_CHECKSUM = 1,
+    TX_CHECKSUM_UDP = 2
+}
+
+// Flags of a successful RX completion. They require the RX_CHECKSUM feature.
+// TX completions and failed completions carry no flags.
+enum netadapter_completion_flag {
+    RX_CHECKSUM_VERIFIED = 1,
+    RX_CHECKSUM_COMPLETE = 2
 }
 
 // UNICAST | BROADCAST is required and is the default. UNICAST accepts the
@@ -144,6 +170,20 @@ struct netadapter_info {
  * buffer_alignment is a nonzero power of two applying to each frame address.
  * Each slot reserves the advertised headroom/tailroom outside the frame.
  *
+ * Both directions need read and write access. A driver may write its own
+ * header into the headroom of a TX slot, zero padding after a short TX frame,
+ * and the checksum field of a TX_CHECKSUM frame. It never writes outside the
+ * slot of an accepted TX packet. With max_segments one, a driver may hand
+ * each slot to its device as one memory range. A slot must then lie within
+ * one memory page, because the pages of a buffer need not be adjacent in
+ * physical memory. Make slot_size divide the page size, or reject the pool.
+ * A driver may also require the headroom of each slot (data_offset minus
+ * required_headroom from the slot start) to begin on a 64-byte boundary, and
+ * reject other descriptors. netd starts slots on 64-byte boundaries and uses
+ * required_headroom rounded up to buffer_alignment as data_offset, which meets
+ * that whenever required_headroom is a multiple of buffer_alignment.
+ * A TX slot keeps room for a 60-byte frame after data_offset, for padding.
+ *
  * Pools have one direction; nonzero IDs are never reused within a session.
  * Drivers prepare DMA mappings or bounce buffers; clients supply no DMA address.
  * Registration transfers no slot ownership. Keep registered storage stable and
@@ -173,19 +213,32 @@ struct netadapter_packet_id {
  * data_offset is relative to the slot start. length is frame length for TX and
  * writable frame capacity for RX. Check offset <= slot_size and length <=
  * slot_size - offset, plus headroom/tailroom, alignment and frame limits.
- * flags must be zero. Snapshot descriptor metadata before admission.
+ * Snapshot descriptor metadata before admission.
  *
  * Frames begin at destination MAC, excluding preamble and FCS. MTU denotes
  * network-layer packet size, not frame or slot size. Driver-private headers
  * stay outside the frame. Drivers must initialize any short-frame padding.
- * No checksum validation/generation or VLAN insertion/stripping is requested:
- * netd supplies complete TX frames and validates received protocol checksums.
+ * No VLAN insertion/stripping is requested.
+ *
+ * Checksum request (TX only, TX_CHECKSUM feature, TX_CHECKSUM flag):
+ * checksum_start is the frame offset of the first byte to sum, normally the
+ * start of the TCP or UDP header. checksum_offset is the offset of the 16-bit
+ * checksum field from checksum_start. netd writes the folded sum of the
+ * pseudo-header into that field, not inverted, in network byte order. The
+ * driver sums every byte from checksum_start to the end of the frame, that
+ * field included, and stores the inverted result there. TX_CHECKSUM_UDP asks
+ * for a computed zero to be sent as 0xFFFF. Require checksum_start >= 14 and
+ * checksum_start + checksum_offset + 2 <= length. Without the flag both fields
+ * must be zero. A driver that cannot compute a requested checksum rejects the
+ * descriptor with OS_ENOTSUPPORTED rather than sending a wrong frame.
  */
 struct netadapter_packet {
     netadapter_packet_id id;
     uint32               data_offset;
     uint32               length;
     uint32               flags;
+    uint16               checksum_start;
+    uint16               checksum_offset;
 }
 
 // One entry per input descriptor, in input order. Only OS_EOK transfers ownership.
@@ -201,6 +254,18 @@ struct netadapter_admission {
  * success has detail OS_EOK. Deduplicate by completion_sequence.
  * TX completion releases hardware ownership, not TCP retransmission state.
  * RX completion forbids driver access until the slot is explicitly reposted.
+ *
+ * Checksum result (successful RX only, RX_CHECKSUM feature), otherwise flags
+ * and checksum are zero:
+ * RX_CHECKSUM_VERIFIED: the frame holds an IPv4 or IPv6 packet whose TCP or
+ * UDP checksum the device checked and found correct. For IPv4 the header
+ * checksum was correct as well. A wrong checksum is never reported this way.
+ * RX_CHECKSUM_COMPLETE: checksum holds the folded one's complement sum of
+ * every byte after the 14-byte Ethernet header, up to the completion length.
+ * The sum is not inverted and counts 16-bit words in network byte order, as
+ * a host integer. Bytes past the end of the IP packet, such as short-frame
+ * padding, are included, so the receiver removes them from the sum.
+ * Both flags may be set. checksum is zero unless RX_CHECKSUM_COMPLETE is set.
  */
 struct netadapter_completion {
     uint64                       completion_sequence;
@@ -209,6 +274,8 @@ struct netadapter_completion {
     netadapter_completion_status status;
     oserr_t                      detail;
     uint32                       length;
+    uint32                       flags;
+    uint16                       checksum;
 }
 
 // Session-scoped counters; queries do not reset them. Byte counts exclude FCS
@@ -274,8 +341,8 @@ service netadapter : message {
     // Batch limits must fit the Gracht message size, including serialization.
     func get_info(uuid_t device_id, uint32 port_id) : (oserr_t status, netadapter_info info) = 1;
 
-    // Unsupported requested feature bits fail open. Success
-    // atomically installs directed event delivery and returns a link snapshot.
+    // Unsupported requested feature bits fail open. enabled_features echoes
+    // the request on success. Success atomically installs directed event delivery and returns a link snapshot.
     // Events may precede this reply; use the link sequence to order updates.
     // An identical retry by the same owner returns its existing session/snapshot.
     // Changed features are not an identical retry and must fail rather

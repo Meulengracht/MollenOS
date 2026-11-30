@@ -1,0 +1,134 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ *
+ * Private state of the runtime, shared by its source files:
+ *
+ *   runtime.c    NetworkRuntimeStart and NetworkRuntimeStop: the order in
+ *                which the stack, the worker and the hooks are started and
+ *                stopped
+ *   worker.c     the worker loop: the clock, the wait for work and the
+ *                latency reports
+ *   config.c     the fixed limits of the stack and its configuration
+ *   backend.c    the backend of the bridge on the real adapter registry
+ *
+ * protocols.c is in this directory too and has its own header. It says which
+ * protocol modules the stack gets.
+ *
+ * Code outside these files must use runtime.h and never include this header.
+ * docs/threading.md describes the worker, the wake event and the stop order.
+ */
+
+#ifndef __NETD_RUNTIME_RUNTIME_PRIVATE_H__
+#define __NETD_RUNTIME_RUNTIME_PRIVATE_H__
+
+#include "runtime.h"
+#include "../core/core.h"
+#include "../util/scheduler.h"
+#include <stdatomic.h>
+
+/**
+ * @brief Where the runtime is between NetworkRuntimeStart and the end of
+ * NetworkRuntimeStop. The states are passed in this order. The worker reads
+ * the state to learn that it must shut down, and it is the one that sets
+ * NETWORK_RUNTIME_DRAINED.
+ */
+enum NetworkRuntimeState {
+    NETWORK_RUNTIME_STOPPED = 0,
+    NETWORK_RUNTIME_RUNNING,
+    // NetworkRuntimeStop asked the worker to shut down, and the worker is
+    // draining.
+    NETWORK_RUNTIME_STOPPING,
+    // The worker finished a clean shutdown and left its loop.
+    NETWORK_RUNTIME_DRAINED,
+    // The worker is joined and the hooks are removed. Only the stack is left
+    // to free.
+    NETWORK_RUNTIME_UNHOOKED
+};
+
+/**
+ * @brief The one runtime of netd. Core and the events exist from a successful
+ * NetworkRuntimeStart until NetworkRuntimeStop has freed them. State is read
+ * by the worker and by the thread that starts and stops the runtime, so it is
+ * an atomic. LastClock is the last reading of the monotonic clock, and only
+ * the worker uses it once the worker runs.
+ */
+typedef struct NetworkRuntime {
+    NetCore_t* Core;
+    uuid_t     Job;
+    // The event set the worker waits on, and the event in it that wakes the
+    // worker. Both are -1 while they do not exist.
+    int        EventSet;
+    int        Wake;
+    atomic_int State;
+    uint64_t   LastClock;
+} NetworkRuntime_t;
+
+/**
+ * @brief The worker loop. It runs passes until the state says
+ * NETWORK_RUNTIME_STOPPING, then runs the shutdown of the stack until the
+ * stack is idle, and sets NETWORK_RUNTIME_DRAINED (worker.c).
+ *
+ * @param context The runtime.
+ * @param cancellationToken Not used.
+ */
+void
+NetworkRuntimeWorkerMain(
+    _In_ void* context,
+    _In_ void* cancellationToken);
+
+/**
+ * @brief Reads the monotonic clock in nanoseconds. A reading that cannot be
+ * used gives the last value again, so time never runs backwards. This is the
+ * clock of the stack, see NetCoreConfig_t.Now (worker.c).
+ *
+ * @param context The runtime.
+ */
+uint64_t
+NetworkRuntimeReadClock(
+    _In_ void* context);
+
+/**
+ * @brief Wakes the worker by signaling its wake event. Any thread may call
+ * this. This is the Wake function of the stack, see NetCoreConfig_t.Wake
+ * (worker.c).
+ *
+ * @param context The runtime.
+ * @return OS_EOK, or OS_EUNKNOWN if the event could not be signaled.
+ */
+oserr_t
+NetworkRuntimeWakeWorker(
+    _In_ void* context);
+
+/**
+ * @brief Fills in the configuration of the stack from the fixed limits, with
+ * the clock, the wake function and the backend of the runtime (config.c).
+ */
+void
+NetworkRuntimeFillConfig(
+    _In_  NetworkRuntime_t* runtime,
+    _Out_ NetCoreConfig_t*  configOut);
+
+/**
+ * @brief Fills in the backend of the bridge with the functions of the adapter
+ * registry (backend.c).
+ */
+void
+NetworkRuntimeGetBackend(
+    _In_  NetworkRuntime_t*   runtime,
+    _Out_ NetBridgeBackend_t* backendOut);
+
+#endif //!__NETD_RUNTIME_RUNTIME_PRIVATE_H__

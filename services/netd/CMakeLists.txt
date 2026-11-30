@@ -14,47 +14,20 @@ set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
 
 add_service_target(netd ""
     ${ADDITONAL_SOURCES}
-    adapters/adapter.c
-    adapters/adapters.c
-    adapters/buffers.c
-    adapters/client.c
-    adapters/events.c
-    adapters/rx.c
-    adapters/tx.c
-    adapters/queue.c
-    adapters/requests.c
-    adapters/scheduler.c
+    adapters/session/session.c
+    adapters/session/buffers.c
+    adapters/session/events.c
+    adapters/session/rx.c
+    adapters/session/tx.c
+    adapters/session/leases.c
+    adapters/session/batches.c
+    adapters/session/request-scheduler.c
 
-    adapterqueue/adapterqueue.c
-    adapterqueue/egress.c
-    adapterqueue/lifecycle.c
-    adapterqueue/rx.c
-    adapterqueue/tx.c
-
-    ipv4/arp.c
-    ipv4/icmp.c
-    ipv4/ipv4.c
-
-    link/ethernet.c
-
-    net/address.c
-    net/interface.c
-    net/output.c
-    net/output-attempt.c
-    net/output-select.c
-    net/route.c
-
-    operations/endpoint.c
-    operations/operation.c
-    operations/worker.c
-
-    packet/builder.c
-    packet/checksum.c
-    packet/context.c
-    packet/cursor.c
-    packet/metadata.c
-    packet/packet.c
-    packet/storage.c
+    adapters/registry/registry.c
+    adapters/registry/registry-calls.c
+    adapters/registry/registry-lock.c
+    adapters/registry/client.c
+    adapters/registry/transport.c
 
     sockets/domains/bt.c
     sockets/domains/domains.c
@@ -64,22 +37,64 @@ add_service_target(netd ""
     sockets/manager.c
     sockets/socket.c
 
-    stack/command-handlers.c
-    stack/command-queue.c
-    stack/protocols.c
-    stack/reconcile.c
-    stack/runtime.c
-    stack/sources.c
-    stack/stack.c
+    stack/bridge/bridge.c
+    stack/bridge/egress.c
+    stack/bridge/ports.c
+    stack/bridge/rx.c
+    stack/bridge/tx.c
+    stack/bridge/tx-results.c
 
-    types/netaddr.c
+    stack/core/command-handlers.c
+    stack/core/command-queue.c
+    stack/core/core.c
+    stack/core/ingress.c
+    stack/core/lifecycle.c
+    stack/core/modules.c
+    stack/core/pass.c
 
-    util/indexlist.c
-    util/nettime.c
-    util/ring.c
-    util/slot.c
-    util/timer.c
-    util/work.c
+    stack/ipv4/arp.c
+    stack/ipv4/icmp.c
+    stack/ipv4/ipv4.c
+
+    stack/link/ethernet.c
+
+    # Nothing in netd adds the operation engine yet. It is built so the target
+    # compiler keeps checking it.
+    stack/operations/endpoint.c
+    stack/operations/engine.c
+    stack/operations/operation.c
+    stack/operations/passes.c
+
+    stack/output/neighbor.c
+    stack/output/output.c
+    stack/output/output-attempt.c
+    stack/output/output-select.c
+
+    stack/packet/builder.c
+    stack/packet/checksum.c
+    stack/packet/context.c
+    stack/packet/cursor.c
+    stack/packet/metadata.c
+    stack/packet/packet.c
+    stack/packet/storage.c
+
+    stack/runtime/backend.c
+    stack/runtime/config.c
+    stack/runtime/protocols.c
+    stack/runtime/runtime.c
+    stack/runtime/worker.c
+
+    stack/tables/address.c
+    stack/tables/interface.c
+    stack/tables/route.c
+
+    stack/types/netaddr.c
+
+    stack/util/indexlist.c
+    stack/util/ring.c
+    stack/util/scheduler.c
+    stack/util/slot.c
+    stack/util/timer.c
 
     main.c
 )
@@ -133,6 +148,9 @@ endif ()
 # netd has no DHCP client yet. The ping test needs an address, so trusted test
 # images can give the first interface a fixed one. See testing/net/static_ipv4.c.
 option(VALI_NET_STATIC_IPV4_TEST "Give the first network interface the address 10.0.2.15/24 (trusted test images only)" OFF)
+if (VALI_NET_STATIC_IPV4_TEST AND (VALI_NET_ADAPTER_TESTS OR VALI_VIRTIO_NET_TESTS))
+    message(FATAL_ERROR "The fixed IPv4 address needs the packet stack, which a build with an adapter test suite does not start")
+endif ()
 if (VALI_NET_STATIC_IPV4_TEST)
     target_compile_definitions(netd PRIVATE VALI_NET_STATIC_IPV4_TEST)
     target_include_directories(netd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

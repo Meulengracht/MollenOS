@@ -1,0 +1,465 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ *
+ * Bridge between the adapter registry and the packet layer.
+ *
+ * The adapter registry (adapters/) talks to the network drivers on its own
+ * worker thread, and the stack runs on another. The bridge hands work between
+ * them through bounded queues of record indices: received buffers and transmit
+ * results go to the stack, frames and returned buffers go to the adapters.
+ *
+ * Rules of the hook side. The hook side is the code that runs inside the hooks
+ * that NetBridgeGetAdapterHooks fills in. The registry calls every hook with
+ * its lock held, so only one hook runs at a time, but the thread that runs a
+ * hook is not fixed. A hook only touches preallocated records, atomics and the
+ * queues it produces. It never parses a packet, never allocates, never takes a
+ * lock of the stack and never calls back into the registry, whose lock is not
+ * recursive.
+ *
+ * Every other function is for the stack worker only. The bridge runs its own
+ * work through the work sources it fills in. docs/threading.md lists every
+ * caller of the hooks, the queues between the two sides and the fields each
+ * side may touch.
+ *
+ * A port entry is what the bridge keeps for one device and port of the
+ * registry. It is not a binding (NetBindingRef_t), which is one attachment of
+ * an adapter instance to a logical interface and is what a transmit names.
+ */
+
+#ifndef __NETD_BRIDGE_BRIDGE_H__
+#define __NETD_BRIDGE_BRIDGE_H__
+
+#include "../../adapters/registry/registry.h"
+#include "../tables/interface.h"
+#include "../packet/packet.h"
+#include "../util/nettime.h"
+#include "../util/scheduler.h"
+
+// The most device and port pairs the bridge can track at the same time.
+#define NET_BRIDGE_MAX_PORTS 16
+
+// The most interface slots (NetInterfaceRef_t.Slot) the bridge keeps transmit
+// state for. Each interface has one device and port, so this equals
+// NET_BRIDGE_MAX_PORTS. The interface table of the stack must not have more
+// slots than this.
+#define NET_BRIDGE_MAX_INTERFACES 16
+
+_Static_assert(NET_BRIDGE_MAX_INTERFACES == NET_BRIDGE_MAX_PORTS,
+               "each interface of the bridge has exactly one port entry");
+
+/**
+ * @brief The registry operations the bridge uses, as a table so tests can
+ * replace the registry with a model. Each operation is the
+ * NetworkAdapterRegistry* function of the same name. Every operation names the
+ * adapter instance that the work belongs to, and the registry reports OS_ENOENT
+ * if that instance is no longer the one behind the device and port. The stack
+ * worker calls them, never the hook side.
+ */
+typedef struct NetBridgeBackend {
+    void*    Context;
+    oserr_t  (*RxRelease)(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                          NetAdapterRxPacket_t* packet);
+    oserr_t  (*TxAcquire)(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                          NetAdapterTxPacket_t* packet);
+    oserr_t  (*TxSubmit)(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                         NetAdapterTxPacket_t* packet, uint32_t length, uint64_t cookie);
+    oserr_t  (*TxCancel)(void* context, uuid_t device, uint32_t port, uint64_t instance,
+                         NetAdapterTxPacket_t* packet);
+} NetBridgeBackend_t;
+
+/**
+ * @brief Called by the worker once for every transmit that was accepted by
+ * NetBridgeTxEnqueue, with the cookie of the caller and the final status. Status is
+ * OS_EOK if the device finished reading the frame, which does not mean the
+ * peer got it.
+ */
+typedef void (*NetBridgeTxResultFunction_t)(
+    _In_ void*    context,
+    _In_ uint64_t cookie,
+    _In_ oserr_t  status);
+
+/**
+ * @brief Where the result of one transmit goes. Each caller of
+ * NetBridgeTxEnqueue names its own completion function, so the bridge never
+ * has to tell the senders apart.
+ */
+typedef struct NetBridgeTxCompletion {
+    // The completion function, with Context as its context. Required.
+    NetBridgeTxResultFunction_t Function;
+    void*                       Context;
+    // Value handed back to Function. The bridge does not read it.
+    uint64_t                    Cookie;
+} NetBridgeTxCompletion_t;
+
+/**
+ * @brief Limits of a bridge and its backend.
+ *
+ * RxRecords and TxRecords must be powers of two. MaxPorts is at most
+ * NET_BRIDGE_MAX_PORTS. TxPerInterface is the most records that data frames of
+ * one interface can hold at the same time. TxControlReserve is the number of
+ * records that data frames never take, and also the most records the control
+ * frames of one interface can hold. A frame that cannot be admitted gets
+ * OS_EBUSY. RetryNanoseconds is the delay before a busy adapter or a temporary
+ * release failure is tried again. See docs/packet-core-design.md for how to
+ * size these values.
+ *
+ * Wake wakes the stack worker, with WakeContext as its context. The hook side
+ * calls it after it published work, on any job that runs a hook. It may be
+ * NULL. A failure is counted (WakeFailures) and never undoes published work.
+ */
+typedef struct NetBridgeConfig {
+    uint32_t           RxRecords;
+    uint32_t           TxRecords;
+    uint32_t           TxPerInterface;
+    uint32_t           TxControlReserve;
+    uint32_t           MaxPorts;
+    uint64_t           RetryNanoseconds;
+    NetBridgeBackend_t Backend;
+    oserr_t            (*Wake)(void* context);
+    void*              WakeContext;
+} NetBridgeConfig_t;
+
+/**
+ * @brief Counters. The first group is updated by the hook side and the
+ * second by the stack worker. Values are snapshots and may be a little behind.
+ */
+typedef struct NetBridgeStats {
+    uint64_t RxOffered;
+    uint64_t RxAccepted;
+    uint64_t RxRefusedFull;
+    uint64_t RxRefusedStopped;
+    uint64_t RxRefusedNoPort;
+    uint64_t WakeFailures;
+    uint64_t TxHooksStale;
+    uint64_t TxHooksDuplicate;
+    uint64_t TxHooksUnexpected;
+    uint64_t LifecycleDropped;
+
+    uint64_t RxReturned;
+    uint64_t RxReturnRetries;
+    uint64_t RxReturnFailures;
+    uint64_t TxAccepted;
+    uint64_t TxResults;
+    uint64_t TxBusy;
+    uint64_t TxCancelFailures;
+} NetBridgeStats_t;
+
+typedef struct NetBridge NetBridge_t;
+
+/**
+ * @brief Allocates a bridge with all records and queues.
+ *
+ * @param packets    The packet context that received buffers are imported into
+ *                   and that holds the frames to send. It must outlive the
+ *                   bridge.
+ * @param interfaces The interface table that a frame is checked against before
+ *                   it goes to the adapter. It must outlive the bridge.
+ * @return OS_EOK, OS_EINVALPARAMS for a bad configuration or a missing packet
+ *         context or interface table, or OS_EOOM. The rule that rejected a
+ *         configuration is logged.
+ */
+__EXTERN oserr_t
+NetBridgeCreate(
+    _In_  const NetBridgeConfig_t* config,
+    _In_  NetPacketContext_t*      packets,
+    _In_  NetInterfaceTable_t*     interfaces,
+    _Out_ NetBridge_t**            bridgeOut);
+
+/**
+ * @brief Frees a bridge. It refuses while any record is still in use, because
+ * the adapter would otherwise keep a buffer or a hook target that is gone.
+ * Stop admission and drain first, and detach the hooks before destroying.
+ *
+ * @return OS_EOK or OS_EBUSY. The bridge is unchanged on failure.
+ */
+__EXTERN oserr_t
+NetBridgeDestroy(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @brief Fills in the hooks of the bridge for the adapter registry (see
+ * NetworkAdapterRegistrySetHooks), with the bridge as their context. The hooks
+ * follow the rules of the hook side at the top of this file. What each hook
+ * does is described on its declaration in bridge-private.h. A frame that
+ * ReceivePacket declines is dropped and counted by the adapter.
+ */
+__EXTERN void
+NetBridgeGetAdapterHooks(
+    _In_  NetBridge_t*                   bridge,
+    _Out_ NetworkAdapterRegistryHooks_t* hooksOut);
+
+/**
+ * Worker interface.
+ */
+
+/**
+ * @brief The latest published state of one device and port, read by the
+ * worker from the port entry of the bridge.
+ */
+typedef struct NetBridgeLifecycleEvent {
+    // Index of the port entry in the bridge, for NetBridgeReleasePort.
+    uint32_t             PortIndex;
+    uuid_t               Device;
+    uint32_t             Port;
+    uint64_t             InstanceId;
+    // Number of this published state. It grows with every report.
+    uint64_t             Revision;
+    // Revision of the last physical removal. It is kept when a rediscovery of
+    // the device is read together with that removal.
+    uint64_t             RemovalRevision;
+    enum NetAdapterState State;
+    uint32_t             Mtu;
+    uint8_t              Mac[NET_MAC_SIZE];
+    bool                 CarrierUp;
+    bool                 Removed;
+} NetBridgeLifecycleEvent_t;
+
+/**
+ * @return true if an adapter state means the instance is gone and reports
+ *         nothing more: closing, closed, failed or quarantined.
+ */
+static inline bool
+NetBridgeIsTerminalState(
+    _In_ enum NetAdapterState state)
+{
+    return state == NET_ADAPTER_CLOSING || state == NET_ADAPTER_CLOSED ||
+           state == NET_ADAPTER_FAILED || state == NET_ADAPTER_QUARANTINED;
+}
+
+/**
+ * @brief Takes the lifecycle event of the next port entry that changed.
+ * Because a port entry is queued at most once, this always shows the newest
+ * state. If the instance differs from the one the worker knew, the old
+ * instance is gone. A release that waits for an older revision of the port
+ * entry is dropped (see NetBridgeReleasePort).
+ *
+ * @return OS_EOK or OS_ENOENT if nothing changed.
+ */
+__EXTERN oserr_t
+NetBridgeLifecycleNext(
+    _In_  NetBridge_t*               bridge,
+    _Out_ NetBridgeLifecycleEvent_t* lifecycleOut);
+
+__EXTERN bool
+NetBridgeLifecycleHasWork(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @brief Asks the bridge to give a port entry in a terminal state back for
+ * reuse. The worker calls it once it has applied the terminal event, and the
+ * bridge does the rest.
+ *
+ * The entry is given back when two things hold. The interface table has no
+ * interface for the device and port of the entry, since a later physical
+ * removal must still reach the entry of an interface that exists. And every
+ * received buffer of the instance has returned. If one of them does not hold
+ * yet, the bridge keeps the request and finishes it in
+ * NetBridgeReleaseDrainedPorts.
+ *
+ * A request that waits is dropped when NetBridgeLifecycleNext hands out a
+ * newer revision of the port entry. If that revision is terminal too, the
+ * worker asks again when it applies it.
+ *
+ * @param event The terminal lifecycle event that the worker processed.
+ * @return OS_EOK if the port entry will be reused, OS_EBUSY if the request
+ *         waits for the interface or for buffers, OS_ENOENT if the revision
+ *         has changed, in which case nothing is kept and the later state is
+ *         processed as its own event, or OS_EINVALPARAMS if the event does
+ *         not name a terminal revision.
+ */
+__EXTERN oserr_t
+NetBridgeReleasePort(
+    _In_ NetBridge_t*                     bridge,
+    _In_ const NetBridgeLifecycleEvent_t* event);
+
+/**
+ * @brief Finishes the releases that wait and can go ahead now (see
+ * NetBridgeReleasePort). The worker calls it after every pass, since a pass
+ * can remove an interface or return the last buffer of an instance.
+ */
+__EXTERN void
+NetBridgeReleaseDrainedPorts(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @brief A received packet taken from the hook queue. Index identifies
+ * the record, and must be given back exactly once: to one NetBridgeRxImport
+ * that succeeds, or to one NetBridgeRxDrop. The bridge checks this. A record
+ * that is given back a second time is left alone, and the bridge is faulted
+ * (see NetBridgeIsFaulted). Data and Length stay valid until the release.
+ */
+typedef struct NetBridgeRx {
+    uint32_t               Index;
+    uuid_t                 Device;
+    uint32_t               Port;
+    uint64_t               InstanceId;
+    const void*            Data;
+    uint32_t               Length;
+    // Checksum result the adapter reported for the frame, see
+    // NetAdapterRxChecksum_t. Zero flags when it reported nothing.
+    NetAdapterRxChecksum_t Checksum;
+} NetBridgeRx_t;
+
+__EXTERN bool
+NetBridgeRxHasWork(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @brief Takes the next received packet.
+ *
+ * @return OS_EOK or OS_ENOENT if none is waiting.
+ */
+__EXTERN oserr_t
+NetBridgeRxNext(
+    _In_  NetBridge_t*   bridge,
+    _Out_ NetBridgeRx_t* rxOut);
+
+/**
+ * @brief Makes a sealed packet of the bytes without copying. When the last
+ * view of the packet is released, the core queues the buffer for return and
+ * the return source (see NetBridgeGetReturnSource) gives it back to the
+ * adapter.
+ *
+ * @return OS_EOK, or the error of NetPacketImport, in which case the record is
+ *         unchanged and the caller drops it. OS_EINVALPARAMS is also returned
+ *         for a record that was imported or dropped before. Nothing is
+ *         imported then, and the bridge is faulted.
+ */
+__EXTERN oserr_t
+NetBridgeRxImport(
+    _In_  NetBridge_t*         bridge,
+    _In_  const NetBridgeRx_t* rx,
+    _Out_ NetPacketRef_t*      packetOut);
+
+/**
+ * @brief Drops a received packet that was not imported. The buffer is queued
+ * for return to the adapter. A record that was imported or dropped before is
+ * not queued a second time, and the bridge is faulted.
+ */
+__EXTERN void
+NetBridgeRxDrop(
+    _In_ NetBridge_t*         bridge,
+    _In_ const NetBridgeRx_t* rx);
+
+/**
+ * @brief Fills in the work source that gives received buffers back to the
+ * adapter, with the bridge as its context (see util/scheduler.h). One item is
+ * one return: a dropped packet, or an imported buffer whose last view is gone.
+ * Success frees the record for new packets. A temporary error schedules a
+ * retry after the configured delay, which is the deadline of the source. Any
+ * other error, including OS_ENOENT for an unknown token, keeps the record and
+ * stops admission for that adapter instance, because the adapter may still use
+ * the buffer. The quota and DeadlineEndsPass are left for the caller to set.
+ */
+__EXTERN void
+NetBridgeGetReturnSource(
+    _In_  NetBridge_t*          bridge,
+    _Out_ NetSchedulerSource_t* sourceOut);
+
+/**
+ * @brief Accepts a sealed frame for transmission. On success the packet is
+ * held by the bridge and the caller's reference is cleared. On failure the
+ * packet stays with the caller and no completion follows.
+ *
+ * @param frame Sealed frame, starting with the Ethernet header.
+ * @param binding Adapter binding to send on. It is checked again when the frame
+ *        runs. A frame whose binding has been detached or replaced in between
+ *        is refused with OS_ENOENT and never reaches the adapter of a later
+ *        binding.
+ * @param packetClass Admission class of the frame.
+ * @param completion Where the result of the transmit goes. It is copied.
+ * @return OS_EOK, OS_ENOTCONNECTED if the bridge is stopped or faulted, OS_EBUSY
+ *         if the interface has used its share or the pool has only the reserve left,
+ *         OS_ENOENT for a stale packet reference, or OS_EINVALPARAMS for a bad
+ *         packet, binding or class, or a completion without a function.
+ */
+__EXTERN oserr_t
+NetBridgeTxEnqueue(
+    _In_    NetBridge_t*                   bridge,
+    _InOut_ NetPacketRef_t*                frame,
+    _In_    const NetBindingRef_t*         binding,
+    _In_    enum NetPacketClass            packetClass,
+    _In_    const NetBridgeTxCompletion_t* completion);
+
+/**
+ * @brief Fills in the work source that hands queued frames to the adapters,
+ * with the bridge as its context (see util/scheduler.h). One item is the frame
+ * at the head of the egress list of the next interface in turn: it checks the
+ * interface and size, acquires an adapter slot, copies the frame into it and
+ * submits it. A busy adapter leaves the frame queued, and its interface has no
+ * work until the retry time, which is the deadline of the source, or until a
+ * transmit result has freed a slot. The quota and DeadlineEndsPass are left for
+ * the caller to set.
+ */
+__EXTERN void
+NetBridgeGetEgressSource(
+    _In_  NetBridge_t*          bridge,
+    _Out_ NetSchedulerSource_t* sourceOut);
+
+/**
+ * @brief Fills in the work source that delivers transmit results, with the
+ * bridge as its context (see util/scheduler.h). One item delivers one result to
+ * the completion function, or retries one cancellation that failed earlier,
+ * whose retry time is the deadline of the source. A record is freed only after
+ * its result has been delivered and its adapter slot is settled. The quota and
+ * DeadlineEndsPass are left for the caller to set.
+ */
+__EXTERN void
+NetBridgeGetTxResultSource(
+    _In_  NetBridge_t*          bridge,
+    _Out_ NetSchedulerSource_t* sourceOut);
+
+/**
+ * @brief Stops accepting new received packets and new transmits. Hooks
+ * stay active, so results of work in flight are still delivered. A faulted
+ * bridge stays faulted.
+ */
+__EXTERN void
+NetBridgeStopAdmission(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @brief Completes every frame that has not reached the adapter yet with
+ * OS_ECANCELLED. Frames the adapter already has run to their own result.
+ */
+__EXTERN void
+NetBridgeCancelQueued(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @return true if the bridge holds no record: no receive buffer, no transmit
+ *         and no pending cancellation. Only then can it be destroyed.
+ */
+__EXTERN bool
+NetBridgeIsIdle(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @return true if an inconsistency was found, such as an unexpected hook
+ *         call after a failed submit. A faulted bridge stops admission and its
+ *         records are kept. A fault is never cleared.
+ */
+__EXTERN bool
+NetBridgeIsFaulted(
+    _In_ NetBridge_t* bridge);
+
+__EXTERN void
+NetBridgeGetStats(
+    _In_  NetBridge_t*      bridge,
+    _Out_ NetBridgeStats_t* statsOut);
+
+#endif //!__NETD_BRIDGE_BRIDGE_H__

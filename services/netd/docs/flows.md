@@ -10,15 +10,16 @@
    missing device service terminates startup.
 3. It subscribes to device events before requesting all devices advertising
    `SERVICE_CTT_NETADAPTER_ID`.
-4. A matching protocol event calls `NetworkAdaptersDiscover(device, driver)`.
-   The registry records port zero and wakes the worker. Duplicate discovery for
-   the same active driver does not create another session.
+4. A matching protocol event calls
+   `NetworkAdapterRegistryDiscover(device, driver)`. The registry records port
+   zero and wakes the worker. Duplicate discovery for the same active driver
+   does not create another session.
 5. The worker creates a dedicated client and a core adapter with default limits.
    Local attachment failure leaves the pending driver recorded for a later retry.
 6. Port zero's capability reply exposes `port_count`. The worker discovers extra
    ports subject to the shared 16-entry registry limit. Each gets its own session.
 
-Source: [main.c](../main.c), [adapters.c](../adapters/adapters.c).
+Source: [main.c](../main.c), [registry.c](../adapters/registry/registry.c).
 
 ```mermaid
 sequenceDiagram
@@ -56,16 +57,21 @@ Preconditions: the selected port is running, link is up, and neither stop nor
 close has been requested. Supply a complete frame of at least 14 bytes and at
 most the configured MTU plus 14 bytes.
 
-For an existing frame, call `NetworkAdaptersSend`. It copies the frame into a TX
-slot. To build directly in shared storage, use the following sequence:
+The caller builds the frame directly in shared storage. Every call of this
+sequence names the adapter instance, and fails with `OS_ENOENT` if the instance
+has been replaced. Use the following sequence:
 
-1. `NetworkAdaptersTxAcquire` returns writable `Data`, usable `Capacity` and an
-   opaque token. Fill the frame outside the registry lock.
-2. `NetworkAdaptersTxSubmit(..., length, cookie)` checks the token, length, link
-   and run. Success queues the frame and clears the caller's token.
+1. `NetworkAdapterRegistryTxAcquire` returns writable `Data`, usable `Capacity`
+   and an opaque token. Fill the frame outside the registry lock.
+2. `NetworkAdapterRegistryTxSubmit(..., length, cookie)` checks the token,
+   length, link and run. Success queues the frame and clears the caller's token.
+   To have a TCP or UDP checksum filled in, set `Checksum` in the token before
+   this call (see `NetAdapterTxChecksum_t`). The driver fills it when the
+   session has the TX checksum offload. Otherwise this call fills it in
+   software.
 3. On submit failure, the caller still has the token. Cancel it with
-   `NetworkAdaptersTxCancel` or retry only while it remains valid. Cancellation
-   clears the token and produces no transmit callback.
+   `NetworkAdapterRegistryTxCancel` or retry only while it remains valid.
+   Cancellation clears the token and produces no transmit callback.
 4. The worker takes queued TX in submission order, prepares descriptors and
    stores an immutable batch before publishing `submit_tx_batch`.
 5. Admission rejection finishes that packet with the reported error. Acceptance
@@ -96,8 +102,9 @@ sequenceDiagram
 Transport send, driver admission and final completion are distinct. A timeout
 between any of them is not permission to recycle uncertain storage.
 
-Source: [tx.c](../adapters/tx.c), [queue.c](../adapters/queue.c),
-[events.c](../adapters/events.c).
+Source: [registry-calls.c](../adapters/registry/registry-calls.c), [tx.c](../adapters/session/tx.c),
+[batches.c](../adapters/session/batches.c), [leases.c](../adapters/session/leases.c),
+[events.c](../adapters/session/events.c).
 
 ## Receive and return a frame
 
@@ -106,7 +113,8 @@ For RX, the descriptor length is writable frame capacity. The driver fills an
 accepted slot and reports actual frame length in its completion.
 
 After validating completion and resolving admission, netd chooses a delivery
-path:
+path. Every offered packet carries the driver's checksum result in `Checksum`,
+zero when the driver reported none:
 
 1. If `ReceivePacket` exists and the consumer-held pool count is below its limit,
    offer the original pool packet. A `true` result means the consumer stored the
@@ -114,21 +122,21 @@ path:
 2. If the pool limit is reached, try a preallocated copy slot and offer that
    packet to `ReceivePacket`. An accepted copy lets the original RX pool slot
    return immediately.
-3. If packet delivery is unavailable or declined, call `Receive` when installed.
-   Its bytes are valid only during that callback. If neither path consumes the
-   frame, increment the RX dropped count.
+3. If `ReceivePacket` is not installed, declines the packet, or no copy slot is
+   free, increment the RX dropped count (`RxDropped`). The pool slot goes back
+   to the driver.
 4. After processing an accepted token outside the callback, call
-   `NetworkAdaptersRxRelease`. It validates the token, clears it on success and
-   wakes the worker. A pool slot becomes available for reposting; a copy slot
-   becomes available for another copy.
+   `NetworkAdapterRegistryRxRelease`. It validates the token, clears it on
+   success and wakes the worker. A pool slot becomes available for reposting; a
+   copy slot becomes available for another copy.
 
 Do not release a packet inside `ReceivePacket`; return `false` to decline it.
 Do not let multiple users independently release copies of the same token. Held
 RX data stays readable through stop, removal and confirmed close, but prevents
 final cleanup until released.
 
-Source: [rx.c](../adapters/rx.c), [queue.c](../adapters/queue.c),
-[adapters.h](../adapters/adapters.h).
+Source: [rx.c](../adapters/session/rx.c), [leases.c](../adapters/session/leases.c),
+[registry.h](../adapters/registry/registry.h), [registry-calls.c](../adapters/registry/registry-calls.c).
 
 ## Link changes
 
@@ -140,7 +148,7 @@ Link-down leaves the administrative run state separate, but prevents new TX
 build/submit operations. It does not prove that outstanding descriptors completed
 or that their storage can be freed.
 
-Source: [client.c](../adapters/client.c), [adapter.c](../adapters/adapter.c).
+Source: [client.c](../adapters/registry/client.c), [session.c](../adapters/session/session.c).
 
 ## Create and connect local sockets
 
@@ -166,8 +174,8 @@ For a listening local socket:
 exchange. Connect/accept success may be completed by the domain later, so the
 manager must not send an additional success response.
 
-Source: [manager.c](../manager.c), [socket.c](../socket.c),
-[local.c](../domains/local.c).
+Source: [manager.c](../sockets/manager.c), [socket.c](../sockets/socket.c),
+[local.c](../sockets/domains/local.c).
 
 ## Local socket data and a full receive pipe
 

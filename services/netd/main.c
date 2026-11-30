@@ -17,9 +17,16 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Network Manager
- * - Contains the implementation of the network-manager which keeps track
- *   of sockets, network interfaces and connectivity status
+ * Network service (netd)
+ *
+ * The entry points of the service. ServiceInitialize starts the socket
+ * manager, the adapter registry and the runtime of the packet stack, in that
+ * order, subscribes to the device service and asks it for the network
+ * adapters that exist. The sys_device events below add and remove adapters.
+ *
+ * ServiceInitialize runs once on a job of the service framework. The
+ * sys_device events run on the Gracht server loop, so a device removal reports
+ * Removed to the adapter hooks on that job. See docs/threading.md.
  */
 
 //#define __TRACE
@@ -35,9 +42,9 @@
 // client interfaces
 #include <sys_device_service_client.h>
 
-#include "adapters/adapters.h"
+#include "adapters/registry/registry.h"
 #include "sockets/manager.h"
-#include "stack/runtime.h"
+#include "stack/runtime/runtime.h"
 
 static void
 __SubscribeToDeviceService(void)
@@ -55,6 +62,21 @@ __DiscoverAdapters(void)
         &context.base,
         SERVICE_CTT_NETADAPTER_ID
     );
+}
+
+// Starts the packet stack, which installs its hooks in the adapter registry.
+// The registry has one set of hooks. A build with one of the adapter acceptance
+// suites leaves the stack out, because the suite installs hooks of its own and
+// would take them from the stack.
+static oserr_t
+__StartPacketStack(void)
+{
+#if defined(VALI_NET_ADAPTER_TESTS) || defined(VALI_VIRTIO_NET_TESTS)
+    WARNING("[netd] the packet stack is not started, an adapter acceptance suite uses the adapter hooks");
+    return OS_EOK;
+#else
+    return NetworkRuntimeStart();
+#endif
 }
 
 void ServiceInitialize(
@@ -78,13 +100,12 @@ void ServiceInitialize(
         exit(-1);
     }
 
-    if (NetworkAdaptersInitialize() != OS_EOK) {
+    if (NetworkAdapterRegistryInitialize() != OS_EOK) {
         ERROR("[netd] failed to initialize network adapters");
         exit(-1);
     }
 
-    // The stack installs the adapter hooks, so it starts after the registry.
-    if (NetworkRuntimeStart() != OS_EOK) {
+    if (__StartPacketStack() != OS_EOK) {
         ERROR("[netd] failed to start the packet stack");
         exit(-1);
     }
@@ -100,10 +121,10 @@ void ServiceInitialize(
     __DiscoverAdapters();
 
 #ifdef VALI_NET_ADAPTER_TESTS
-    NetworkAdaptersRunIpcTests();
+    NetworkAdapterRegistryRunIpcTests();
 #endif
 #ifdef VALI_VIRTIO_NET_TESTS
-    NetworkAdaptersRunVirtioTests();
+    NetworkAdapterRegistryRunVirtioTests();
 #endif
 }
 
@@ -118,7 +139,7 @@ sys_device_event_protocol_device_invocation(
     if (protocolId != SERVICE_CTT_NETADAPTER_ID) {
         return;
     }
-    NetworkAdaptersDiscover(deviceId, driverId);
+    NetworkAdapterRegistryDiscover(deviceId, driverId);
 }
 
 void
@@ -131,5 +152,5 @@ sys_device_event_device_update_invocation(
     if (connected) {
         return;
     }
-    NetworkAdaptersRemove(deviceId);
+    NetworkAdapterRegistryRemove(deviceId);
 }

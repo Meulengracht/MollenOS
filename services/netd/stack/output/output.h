@@ -1,0 +1,563 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ *
+ * IP output: the layer between the sender of an IP packet and the Ethernet
+ * bridge.
+ *
+ * A sender hands over a payload and a destination as an output request. The
+ * request keeps everything that is needed to choose again: the destination
+ * with its zone, the source and interface the caller asked for, and the
+ * payload itself. It stays alive through every wait, and a wait can end with
+ * a different route, interface or source than the one it started with. The
+ * bridge never sees a request. It gets a finished frame, and has no part in
+ * choosing, waiting or rebuilding.
+ *
+ * Lifecycle of one request:
+ *   1. Accept. The zone of the destination is resolved to an interface once
+ *      (RFC 4007 section 7) and that interface stays pinned. The record, the
+ *      payload bytes and the account limit are charged here, and given back
+ *      exactly once when the request ends.
+ *   2. Select. The interface, the next hop and the source address are chosen
+ *      together (RFC 6724 section 4). Nothing is held outside the request
+ *      yet.
+ *   3. Neighbor. The link address of the next hop is resolved. A pending
+ *      resolution parks the request until the neighbor module reports a change,
+ *      or until the wait time is over.
+ *   4. Build and send. The frame is built for the choice and given to the
+ *      bridge. If the bridge has no room, the frame is dropped and the request
+ *      parks until a transmit finishes. Nothing is built twice for one frame.
+ *   5. Commit. A frame that the bridge accepted is bound to the binding it was
+ *      built for. The choice is committed at this point and the request waits
+ *      for the transmit result. A result that says the frame never left (the
+ *      binding was detached, replaced or not usable) voids the commit, and the
+ *      request selects again, a bounded number of times. Any other result is
+ *      final, because the adapter may have sent the frame, so it is never sent
+ *      a second time.
+ *
+ * Threading: the engine is only used by the stack worker. It never reads a
+ * clock, never waits, and has a fixed number of request records. The functions
+ * of an attempt (the resolver, the path MTU function, Finalize, the builder
+ * and Transmit) run synchronously, and each gets the time of the attempt. They
+ * may submit independent requests, but must not run, quiesce or destroy this
+ * engine, cancel the request being attempted, or report its transmit result
+ * inline. The bridge reports that result in a later worker step. Completion
+ * functions may submit or cancel independent requests, but must not run,
+ * quiesce or destroy the engine that called them.
+ */
+
+#ifndef __NETD_OUTPUT_OUTPUT_H__
+#define __NETD_OUTPUT_OUTPUT_H__
+
+#include "../tables/address.h"
+#include "../tables/route.h"
+#include "../packet/packet.h"
+#include "../util/scheduler.h"
+
+/**
+ * @brief Where a request wants to go and what it insists on. Accepting a
+ * request fills in the interface and the zone, so a scoped destination always
+ * leaves with both set.
+ */
+typedef struct NetOutputTarget {
+    // ZoneId names the interface zone for IPv6 link-local unicast and
+    // interface-local or link-local multicast. Such a destination requires a
+    // zone or an explicit interface. Every other destination needs a zero
+    // ZoneId.
+    NetAddress_t      Destination;
+    // Source is used as the source address if HasSource is set.
+    bool              HasSource;
+    NetAddress_t      Source;
+    // Interface limits the choice to one logical interface if HasInterface is
+    // set, for example for a socket that is bound to a device.
+    bool              HasInterface;
+    NetInterfaceRef_t Interface;
+} NetOutputTarget_t;
+
+/**
+ * @brief The link address of a next hop and the generation of the neighbor entry
+ * it came from. The neighbor module changes the generation whenever the entry
+ * changes.
+ */
+typedef struct NetNeighbor {
+    uint8_t  LinkAddress[NET_MAC_SIZE];
+    uint64_t Generation;
+} NetNeighbor_t;
+
+/**
+ * @brief The path MTU known for a destination, and the generation of that state.
+ * It is kept apart from the interface MTU, since it changes for other reasons
+ * (ICMP messages), and the lower of the two limits a frame.
+ */
+typedef struct NetPathMtu {
+    uint32_t Mtu;
+    uint64_t Generation;
+} NetPathMtu_t;
+
+/**
+ * @brief What the engine chose for one attempt. The engine keeps no choice
+ * between two attempts and selects again every time, so it never compares the
+ * generations in here. They are for whoever holds on to a choice, such as a
+ * caller of NetOutputQueryChoice, and wants to know later if the state behind
+ * it changed.
+ */
+typedef struct NetOutputChoice {
+    // The interface, the binding, the next hop, the interface MTU and the
+    // table generations it was chosen from.
+    NetPath_t       Path;
+    // The address that was chosen as source.
+    NetAddressRef_t SourceRef;
+    NetAddress_t    Source;
+    // The time at which the lifetimes of the source change what it is worth,
+    // or NET_TIME_NONE.
+    uint64_t        SourceChange;
+    // The generation of the address table at the time of the choice.
+    uint64_t        AddressGeneration;
+    // Neighbor is only valid with HasNeighbor.
+    bool            HasNeighbor;
+    NetNeighbor_t   Neighbor;
+    // Zero when no path MTU state exists.
+    uint32_t        PathMtu;
+    // The generation that the path MTU function reported, or zero without
+    // path MTU state.
+    uint64_t        PathMtuGeneration;
+    // The lowest of the interface and the path MTU.
+    uint32_t        EffectiveMtu;
+} NetOutputChoice_t;
+
+/**
+ * @brief Fragmentation policy carried to the IP builder. The engine checks the
+ * datagram against the MTU and never fragments it. A later IP implementation
+ * may apply the requested policy when it builds the datagram.
+ */
+enum NetOutputFragmentation {
+    NET_OUTPUT_FRAGMENT_DEFAULT = 0,
+    NET_OUTPUT_FRAGMENT_FORBID,
+    NET_OUTPUT_FRAGMENT_ALLOW
+};
+
+/**
+ * @brief IP header values for one request.
+ */
+typedef struct NetOutputIpAttributes {
+    // Used as given, including zero.
+    uint8_t                     HopLimit;
+    // The IPv4 DS field or the IPv6 traffic class.
+    uint8_t                     TrafficClass;
+    // An IPv6 value of 20 bits. Must be zero for IPv4.
+    uint32_t                    FlowLabel;
+    enum NetOutputFragmentation Fragmentation;
+} NetOutputIpAttributes_t;
+
+/**
+ * @brief What one attempt builds a frame from.
+ */
+typedef struct NetOutputFrameInput {
+    // What the engine chose for this attempt, with the neighbor filled in.
+    const NetOutputChoice_t* Choice;
+    const NetAddress_t*      Destination;
+    uint8_t                  Protocol;
+    enum NetPacketClass      Class;
+    NetOutputIpAttributes_t  Ip;
+    // The payload of the request, or the segment that the Finalize function
+    // of the request made.
+    NetPacketRef_t           Payload;
+} NetOutputFrameInput_t;
+
+/**
+ * @brief Builds a new sealed transport segment for the chosen source, path MTU
+ * and destination. The original payload stays immutable across retries. The
+ * returned descriptor must differ from Payload and have the same packet class.
+ * A checksum that includes an IP pseudo-header is completed here.
+ *
+ * @param now Time of the attempt, in monotonic nanoseconds.
+ * @return OS_EOK with a new segment, or an error with segmentOut invalid.
+ */
+typedef oserr_t (*NetOutputFinalize_t)(
+    _In_  void*                        context,
+    _In_  uint64_t                     now,
+    _In_  NetPacketContext_t*          packets,
+    _In_  const NetOutputFrameInput_t* input,
+    _Out_ NetPacketRef_t*              segmentOut);
+
+/**
+ * @brief Gives the link address of an on-link neighbor. It is only called for
+ * paths with an adapter. The neighbor module of an address family sets it with
+ * NetOutputSetResolver. Without it, frames of that family are built without a
+ * link address.
+ *
+ * @param now Time of the attempt, in monotonic nanoseconds.
+ * @return OS_EOK with the neighbor. OS_EINPROGRESS if it started resolving, in
+ *         which case the neighbor module calls NetOutputNeighborChanged when
+ *         there is news. OS_EBUSY if the module has no room to resolve right
+ *         now, which ends the request with OS_EBUSY. Any other error if the
+ *         neighbor cannot be reached, which ends the request with
+ *         OS_EHOSTUNREACHABLE.
+ */
+typedef oserr_t (*NetOutputResolve_t)(
+    _In_  void*                    context,
+    _In_  uint64_t                 now,
+    _In_  const NetInterfaceRef_t* interfaceRef,
+    _In_  const NetAddress_t*      nextHop,
+    _Out_ NetNeighbor_t*           neighborOut);
+
+/**
+ * @brief Fills in the path MTU for the selected source and path to a
+ * destination. Optional, set with NetOutputSetPathMtu.
+ *
+ * @return OS_EOK, OS_ENOENT if none is known, or another error that fails the
+ *         request.
+ */
+typedef oserr_t (*NetOutputPathMtu_t)(
+    _In_  void*                    context,
+    _In_  uint64_t                 now,
+    _In_  const NetAddress_t*      destination,
+    _In_  const NetOutputChoice_t* choice,
+    _Out_ NetPathMtu_t*            mtuOut);
+
+/**
+ * @brief Makes the sealed frame for a choice: the link header with the
+ * neighbor and the interface, followed by the IP header with the chosen source.
+ * The IP module of an address family sets it with NetOutputSetBuilder. A
+ * request for a family without a builder fails with OS_ENOTSUPPORTED.
+ *
+ * The function reads the payload and never releases it, and it returns a new
+ * sealed frame of input->Class. The frame descriptor must differ from the
+ * payload descriptor. The frame has no frame check sequence (FCS) at the end.
+ * The complete IP length, including options or extension headers, must fit
+ * Choice.EffectiveMtu.
+ *
+ * @param linkHeaderSizeOut Receives the number of bytes of link header at the
+ *        start of the frame (14 for Ethernet II without tags), so the engine
+ *        can find the IP packet without knowing the link framing.
+ */
+typedef oserr_t (*NetOutputBuild_t)(
+    _In_  void*                        context,
+    _In_  uint64_t                     now,
+    _In_  NetPacketContext_t*          packets,
+    _In_  const NetOutputFrameInput_t* input,
+    _Out_ NetPacketRef_t*              frameOut,
+    _Out_ uint32_t*                    linkHeaderSizeOut);
+
+/**
+ * @brief Hands a frame to the bridge, bound to the binding of the choice. It
+ * returns OS_EBUSY if the bridge cannot take the frame now. On success the
+ * frame belongs to the bridge and the reference is cleared. The cookie must
+ * come back through NetOutputOnTransmitted.
+ */
+typedef oserr_t (*NetOutputTransmit_t)(
+    _In_    void*                  context,
+    _InOut_ NetPacketRef_t*        frame,
+    _In_    const NetBindingRef_t* binding,
+    _In_    enum NetPacketClass    packetClass,
+    _In_    uint64_t               cookie);
+
+/**
+ * @brief Limits of an engine and where its frames go. The resolver, the
+ * builder and the path MTU function of an address family are set after the
+ * engine was created (NetOutputSetResolver, NetOutputSetBuilder,
+ * NetOutputSetPathMtu).
+ */
+typedef struct NetOutputConfig {
+    // The number of request records.
+    uint32_t            MaxRequests;
+    // The payload bytes that all live requests may hold together.
+    uint32_t            MaxBytes;
+    // The part of MaxRequests and MaxBytes that is reserved for control
+    // packets. Data may only use the remainder, and control may only use the
+    // reserve. Both must be zero to disable control requests, or both nonzero
+    // and smaller than the total.
+    uint32_t            ControlRequests;
+    uint32_t            ControlBytes;
+    // Limits the requests of one account (for example one socket), separately
+    // for each packet class. Zero means no limit.
+    uint32_t            MaxPerAccount;
+    // How often a committed choice may be voided before the request fails.
+    uint32_t            MaxReselections;
+    // The longest a request waits for a neighbor or for room in the bridge,
+    // counted again after a voided commit.
+    uint64_t            WaitNanoseconds;
+    // The delay before a request that found the bridge full is tried again if
+    // no transmit has finished by then.
+    uint64_t            RetryNanoseconds;
+    // Where finished frames go, with TransmitContext as its context. Required.
+    NetOutputTransmit_t Transmit;
+    void*               TransmitContext;
+} NetOutputConfig_t;
+
+/**
+ * @brief The end of a request, reported once. Status is OS_EOK if the bridge
+ * reported that the device finished reading the frame, which does not mean the
+ * peer got it. The payload has been released when this runs, and the function
+ * may submit new requests. It runs on the worker and must not block.
+ */
+typedef void (*NetOutputCompletion_t)(
+    _In_ void*    context,
+    _In_ uint64_t cookie,
+    _In_ oserr_t  status);
+
+/**
+ * @brief One request.
+ */
+typedef struct NetOutputRequest {
+    // A sender that must keep its local address sets Target.HasSource, so a
+    // retry cannot move the request to another source. ICMP does this for an
+    // echo reply. A connected transport would do the same for the address of
+    // its connection, once one exists.
+    NetOutputTarget_t       Target;
+    uint8_t                 Protocol;
+    NetOutputIpAttributes_t Ip;
+    // Runs for each attempt after source and MTU selection. Without it, the
+    // payload must already be a complete transport segment. FinalizeContext
+    // stays valid until completion.
+    NetOutputFinalize_t     Finalize;
+    void*                   FinalizeContext;
+    // What the limits are charged to, or zero for nothing.
+    uint64_t                Account;
+    // Required. CompletionContext stays valid until completion, including the
+    // wait for an actual transmit result after cancellation of a committed
+    // frame.
+    NetOutputCompletion_t   Completion;
+    void*                   CompletionContext;
+    // Handed back to the completion function.
+    uint64_t                Cookie;
+} NetOutputRequest_t;
+
+typedef struct NetOutputStats {
+    uint64_t Accepted;
+    uint64_t Refused;
+    uint64_t Committed;
+    uint64_t CommitsVoided;
+    uint64_t NeighborWaits;
+    uint64_t CapacityWaits;
+    uint64_t Reselections;
+    uint64_t TimedOut;
+    uint64_t Completed;
+    uint64_t StaleResults;
+    uint32_t LiveRequests;
+    uint32_t LiveBytes;
+    uint32_t ControlLiveRequests;
+    uint32_t ControlLiveBytes;
+} NetOutputStats_t;
+
+typedef struct NetOutput NetOutput_t;
+
+/**
+ * @brief Identifies one request in its engine. Generation zero is invalid.
+ * The generation changes before a completed slot is reused.
+ */
+typedef struct NetOutputRef {
+    uint32_t Slot;
+    uint32_t Generation;
+} NetOutputRef_t;
+
+#define NET_OUTPUT_REF_INVALID ((NetOutputRef_t) { 0, 0 })
+
+/**
+ * @return true if the reference is not NULL and has a generation. It may
+ *         still be stale, which only the engine can tell.
+ */
+static inline bool
+NetOutputRefIsValid(
+    _In_ const NetOutputRef_t* ref)
+{
+    return ref != NULL && ref->Generation != 0;
+}
+
+/**
+ * @brief Allocates an engine.
+ *
+ * @param packets Packet context of the payloads. Must outlive the engine.
+ * @return OS_EOK, OS_EINVALPARAMS (zero limits, Transmit is missing) or
+ *         OS_EOOM.
+ */
+__EXTERN oserr_t
+NetOutputCreate(
+    _In_  NetInterfaceTable_t*     interfaces,
+    _In_  NetRouteTable_t*         routes,
+    _In_  NetAddressTable_t*       addresses,
+    _In_  NetPacketContext_t*      packets,
+    _In_  const NetOutputConfig_t* config,
+    _Out_ NetOutput_t**            outputOut);
+
+/**
+ * @brief Frees an engine.
+ *
+ * @return OS_EOK, or OS_EBUSY while a request is alive.
+ */
+__EXTERN oserr_t
+NetOutputDestroy(
+    _In_ NetOutput_t* output);
+
+/**
+ * @brief Sets the function that resolves neighbors of one address family, for
+ * example ARP for NET_FAMILY_IPV4. The module that implements it calls this
+ * when it is created. Worker thread only.
+ *
+ * @param context Passed to the function on every call. It must stay valid
+ *        until the engine is destroyed.
+ * @return OS_EOK, OS_EINVALPARAMS for an unknown family or a missing function,
+ *         or OS_EEXISTS if the family has a resolver.
+ */
+__EXTERN oserr_t
+NetOutputSetResolver(
+    _In_ NetOutput_t*          output,
+    _In_ enum NetAddressFamily family,
+    _In_ NetOutputResolve_t    resolve,
+    _In_ void*                 context);
+
+/**
+ * @brief Sets the function that builds the frames of one address family. See
+ * NetOutputSetResolver for the rules.
+ */
+__EXTERN oserr_t
+NetOutputSetBuilder(
+    _In_ NetOutput_t*          output,
+    _In_ enum NetAddressFamily family,
+    _In_ NetOutputBuild_t      build,
+    _In_ void*                 context);
+
+/**
+ * @brief Sets the function that knows the path MTU of one address family. See
+ * NetOutputSetResolver for the rules.
+ */
+__EXTERN oserr_t
+NetOutputSetPathMtu(
+    _In_ NetOutput_t*          output,
+    _In_ enum NetAddressFamily family,
+    _In_ NetOutputPathMtu_t    pathMtu,
+    _In_ void*                 context);
+
+/**
+ * @brief Resolves a target and chooses its source, path and effective MTU using
+ * the same policy as submission. No neighbor lookup or packet construction is
+ * performed. The result is a snapshot and a later attempt selects again.
+ * It is meant for a transport, which needs EffectiveMtu to size its segments
+ * before it submits them. No transport exists yet, so only tests call it.
+ */
+__EXTERN oserr_t
+NetOutputQueryChoice(
+    _In_  NetOutput_t*             output,
+    _In_  const NetOutputTarget_t* target,
+    _In_  uint64_t                 now,
+    _Out_ NetOutputChoice_t*       choiceOut);
+
+/**
+ * @brief Accepts a request and makes the first attempt at once. On success the
+ * engine holds the payload and clears the reference of the caller, and the
+ * completion function reports the end exactly once. On failure the payload stays
+ * with the caller and no completion follows.
+ *
+ * @param payload Sealed transport payload, without IP or link headers.
+ * @param refOut Optional request reference for cancellation. Receives an
+ *        invalid reference on failure. Only use it with this engine.
+ * @return OS_EOK if the request was accepted, whether it was sent, committed or
+ *         is waiting. Otherwise OS_EINVALPARAMS for a bad request or payload,
+ *         OS_ENOTCONNECTED if the engine is quiesced, OS_EBUSY if a record or a
+ *         limit is used up or the resolver has no room, OS_ENOENT (no route, no
+ *         such zone or interface, a source that is not assigned, or a payload
+ *         that was released already),
+ *         OS_EHOSTUNREACHABLE if no route leaves through a usable interface or
+ *         the resolver cannot reach the neighbor, OS_EBUFFER if the datagram
+ *         does not fit the MTU (fragmentation is not done here),
+ *         OS_ENOTSUPPORTED for an interface without an adapter or an address
+ *         family without a builder, or the error of the builder.
+ */
+__EXTERN oserr_t
+NetOutputSubmit(
+    _In_    NetOutput_t*              output,
+    _In_    const NetOutputRequest_t* request,
+    _InOut_ NetPacketRef_t*           payload,
+    _In_    uint64_t                  now,
+    _Out_   NetOutputRef_t*           refOut);
+
+/**
+ * @brief Cancels a request. A waiting request ends synchronously with
+ * OS_ECANCELLED. A committed frame must still report its actual transmit result,
+ * and is never selected again after cancellation.
+ *
+ * @return OS_EOK for a cancelled wait, OS_EINPROGRESS for a committed frame,
+ *         OS_ENOENT for a stale reference or OS_EINVALPARAMS for bad arguments.
+ */
+__EXTERN oserr_t
+NetOutputCancel(
+    _In_ NetOutput_t*          output,
+    _In_ const NetOutputRef_t* ref);
+
+/**
+ * @brief Reports the result of a transmit that the Transmit function started. A
+ * result that says the frame never left, with OS_ENOENT or OS_ENOTCONNECTED, lets
+ * the request choose again. Any other result ends it. A cookie that matches no
+ * committed request is counted and ignored.
+ */
+__EXTERN void
+NetOutputOnTransmitted(
+    _In_ NetOutput_t* output,
+    _In_ uint64_t     cookie,
+    _In_ oserr_t      status,
+    _In_ uint64_t     now);
+
+/**
+ * @brief Tells the engine that the neighbor state of an interface changed, so
+ * requests that wait for a neighbor try again.
+ *
+ * @param interfaceRef The interface, or NULL if every interface is affected.
+ */
+__EXTERN void
+NetOutputNeighborChanged(
+    _In_ NetOutput_t*             output,
+    _In_ const NetInterfaceRef_t* interfaceRef);
+
+/**
+ * @brief Fills in the work source of the engine, with the engine as its
+ * context (see util/scheduler.h). A waiting request is ready when a table it
+ * was chosen from has changed, when it was woken, or when a time has passed
+ * (the retry time, the end of the wait or a change of the source lifetime). One
+ * item handles the oldest ready request. The deadline of the source is the
+ * earliest time at which a waiting request becomes ready. The quota and
+ * DeadlineEndsPass are left for the caller to set.
+ */
+__EXTERN void
+NetOutputGetWorkSource(
+    _In_  NetOutput_t*          output,
+    _Out_ NetSchedulerSource_t* sourceOut);
+
+/**
+ * @brief Stops accepting requests and ends every request that is not committed
+ * with OS_ECANCELLED. Committed requests end with the result of the bridge and
+ * never choose again.
+ */
+__EXTERN void
+NetOutputQuiesce(
+    _In_ NetOutput_t* output);
+
+/**
+ * @return true if no request is alive.
+ */
+__EXTERN bool
+NetOutputIsIdle(
+    _In_ NetOutput_t* output);
+
+/**
+ * @brief Copies out the counters of the engine, with the live fields filled in
+ * from the requests that are live now.
+ */
+__EXTERN void
+NetOutputGetStats(
+    _In_  NetOutput_t*      output,
+    _Out_ NetOutputStats_t* statsOut);
+
+#endif //!__NETD_OUTPUT_OUTPUT_H__
