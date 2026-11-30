@@ -1,0 +1,23 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Access device registers and manage hardware interrupts.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
+
+  # PCI SD host controller (class 0x08, subclass 0x05) with interface 0x01,
+  # which means the host can do DMA. deviced requires both values to be
+  # equal, so a host without DMA (interface 0x00) is not matched.
+  type:
+    - class: 0x80005
+    - subclass: 0x10000
+
+  # Platform SD hosts, matched by their device tree compatible. A PCI device
+  # is matched by the type above only, and a platform device by this list
+  # only. The Raspberry Pi 4 and Compute Module 4 slot is the BCM2711 EMMC2
+  # host. The Raspberry Pi 5 and Compute Module 5 slot is the BCM2712 SDIO1
+  # host. Its fallback "brcm,sdhci-brcmstb" is not listed, because other
+  # BRCMSTB hosts need quirks the driver does not have.
+  compatibles:
+    - brcm,bcm2711-emmc2
+    - brcm,bcm2712-sdhci

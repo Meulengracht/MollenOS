@@ -1,0 +1,219 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * BCM2712 SDHCI controller variant. The registers it changes and why are
+ * described in bcm2712.h.
+ *
+ * Logging: each failure is logged once here, with the device ID and the
+ * register. Writes to the host window go through the engine's SDHCIWrite
+ * functions, which log a failed write themselves.
+ */
+
+#define __TRACE
+#include <ddk/utils.h>
+
+#include "../access.h"
+#include "../controller.h"
+#include "../registers.h"
+#include "bcm2712.h"
+#include "standard.h"
+
+#define __HZ_PER_MHZ 1000000U
+
+/**
+ * What RestoreConfiguration does with the card detect test bits of
+ * SDIO_CFG_CTRL, decided from the slot's board values.
+ */
+enum __PresenceRule {
+    // No working detect line, or a soldered device: the host must always
+    // see a card.
+    __PresenceForced,
+    // The detect line goes to the host: its own pin decides.
+    __PresenceFromPin,
+    // A GPIO line detects the card: the register keeps what firmware set.
+    __PresenceUnchanged
+};
+
+static uint32_t
+__ReadConfig(
+    _In_ SDHCIController_t* controller,
+    _In_ uint32_t           offset)
+{
+    return (uint32_t)DeviceIoRead(&controller->ConfigRegisters, offset, sizeof(uint32_t));
+}
+
+static oserr_t
+__WriteConfig(
+    _In_ SDHCIController_t* controller,
+    _In_ uint32_t           offset,
+    _In_ uint32_t           value)
+{
+    oserr_t status;
+
+    status = DeviceIoWrite(&controller->ConfigRegisters, offset, value, sizeof(uint32_t));
+    if (status != OS_EOK) {
+        ERROR("SDHCI %u: write of 0x%08x to config register 0x%02x failed: %u",
+            controller->Device->Id, value, offset, status);
+    }
+    return status;
+}
+
+static enum __PresenceRule
+__ChoosePresenceRule(
+    _In_ const SDHCIBoardValues_t* values)
+{
+    if (!values->Removable || (values->Flags & SDHCI_BOARD_BROKEN_CARD_DETECT) != 0) {
+        return __PresenceForced;
+    }
+    if ((values->Flags & SDHCI_BOARD_CARD_DETECT) != 0) {
+        return __PresenceFromPin;
+    }
+    return __PresenceUnchanged;
+}
+
+static oserr_t
+__ApplyPresence(
+    _In_ SDHCIController_t* controller)
+{
+    enum __PresenceRule rule = __ChoosePresenceRule(&controller->BoardValues);
+    uint32_t            value;
+
+    if (rule == __PresenceUnchanged) {
+        return OS_EOK;
+    }
+
+    // Forced presence: test enable set, test level clear (the detect signal
+    // is active low). From the pin: test enable clear, and the level is
+    // cleared too so a later forced presence starts from a known value.
+    value = __ReadConfig(controller, SDHCI_BCM2712_CFG_CTRL);
+    value &= ~(SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_EN | SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_LEV);
+    if (rule == __PresenceForced) {
+        value |= SDHCI_BCM2712_CFG_CTRL_SDCD_TEST_EN;
+    }
+    return __WriteConfig(controller, SDHCI_BCM2712_CFG_CTRL, value);
+}
+
+static oserr_t
+__WriteQueueCapability(
+    _In_ SDHCIController_t* controller)
+{
+    uint32_t frequencyMhz = controller->Capabilities.BaseClockHz / __HZ_PER_MHZ;
+
+    // Linux writes at least 1 MHz. The field has 10 bits, which no base clock
+    // the capability register can report exceeds, so a larger input clock is
+    // capped with a warning.
+    if (frequencyMhz == 0) {
+        frequencyMhz = 1;
+    }
+    if (frequencyMhz > SDHCI_BCM2712_CQ_FREQUENCY_MASK) {
+        WARNING("SDHCI %u: base clock of %u MHz does not fit the command queueing capability, using %u MHz",
+            controller->Device->Id, frequencyMhz, SDHCI_BCM2712_CQ_FREQUENCY_MASK);
+        frequencyMhz = SDHCI_BCM2712_CQ_FREQUENCY_MASK;
+    }
+    return __WriteConfig(
+        controller,
+        SDHCI_BCM2712_CFG_CQ_CAPABILITY,
+        (SDHCI_BCM2712_CQ_UNIT_1MHZ << SDHCI_BCM2712_CQ_UNIT_SHIFT) | frequencyMhz
+    );
+}
+
+static oserr_t
+__SwitchQueueingOff(
+    _In_ SDHCIController_t* controller)
+{
+    uint32_t configuration;
+    oserr_t  status;
+
+    // The engine runs every command itself. A command queueing engine that
+    // firmware left on would take commands away from it.
+    configuration = SDHCIRead32(controller, SDHCI_BCM2712_CQHCI_CFG);
+    if ((configuration & SDHCI_BCM2712_CQHCI_ENABLE) == 0) {
+        return OS_EOK;
+    }
+
+    WARNING("SDHCI %u: command queueing engine was left on (CQHCI_CFG 0x%08x), switching it off",
+        controller->Device->Id, configuration);
+    status = SDHCIWrite32(controller, SDHCI_BCM2712_CQHCI_CFG, configuration & ~SDHCI_BCM2712_CQHCI_ENABLE);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    configuration = SDHCIRead32(controller, SDHCI_BCM2712_CQHCI_CFG);
+    if ((configuration & SDHCI_BCM2712_CQHCI_ENABLE) != 0) {
+        ERROR("SDHCI %u: command queueing engine stays on (CQHCI_CFG 0x%08x)",
+            controller->Device->Id, configuration);
+        return OS_EDEVFAULT;
+    }
+    return OS_EOK;
+}
+
+static oserr_t
+__RestoreConfiguration(
+    _In_ SDHCIController_t* controller)
+{
+    oserr_t status;
+
+    // A full reset does not clear the config block. It is still written
+    // again after each one, so every reset leaves the host in the same known
+    // state. The first two steps follow the order of Linux's
+    // sdhci_brcmstb_cfginit_2712. The command queueing check comes last.
+    status = __ApplyPresence(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = __WriteQueueCapability(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __SwitchQueueingOff(controller);
+}
+
+static oserr_t
+__ConfigureBus(
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
+{
+    uint32_t value;
+
+    // The engine stopped the card clock before this, as Linux's
+    // sdhci_bcm2712_set_clock does before it changes the pin selection.
+    value = __ReadConfig(controller, SDHCI_BCM2712_CFG_PIN_SEL);
+    value &= ~SDHCI_BCM2712_CFG_PIN_SEL_MASK;
+    if (settings->Device == SDBusDeviceMmc && settings->Timing == SDBusTimingHighSpeed) {
+        value |= SDHCI_BCM2712_CFG_PIN_SEL_MMC;
+    } else {
+        value |= SDHCI_BCM2712_CFG_PIN_SEL_SD;
+    }
+    return __WriteConfig(controller, SDHCI_BCM2712_CFG_PIN_SEL, value);
+}
+
+const SDHCIVariant_t g_sdhciBcm2712Variant = {
+    .Name = "bcm2712",
+    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS,
+    .ContextSize = 0,
+    .RegisterWindowSize = SDHCI_BCM2712_REGISTER_WINDOW_SIZE,
+    .ConfigWindowSize = SDHCI_BCM2712_CONFIG_WINDOW_SIZE,
+    .Read8 = SDHCIStandardRead8,
+    .Read16 = SDHCIStandardRead16,
+    .Read32 = SDHCIStandardRead32,
+    .Write8 = SDHCIStandardWrite8,
+    .Write16 = SDHCIStandardWrite16,
+    .Write32 = SDHCIStandardWrite32,
+    .WriteDelayUs = SDHCIStandardWriteDelayUs,
+    .InterpretCapabilities = SDHCIStandardDecodeCapabilities,
+    .RestoreConfiguration = __RestoreConfiguration,
+    .ConfigureBus = __ConfigureBus
+};

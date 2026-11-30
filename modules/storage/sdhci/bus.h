@@ -1,0 +1,212 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * SDHCI engine, the bus: the card clock divider, card power and signaling
+ * voltage, host control 1 and 2, bus settings, the full software reset with
+ * the restore that follows it, and the reset of the CMD and DAT lines. All of
+ * them read or change the bus state in SDHCIController_t.Bus, so they are
+ * kept together in bus.c.
+ *
+ * Threading: worker only, or the setup and teardown job while no worker loop
+ * runs (see Threading at the top of controller.h).
+ */
+
+#ifndef __SDHCI_BUS_H__
+#define __SDHCI_BUS_H__
+
+#include <os/osdefs.h>
+#include "../sd/host.h"
+#include "board.h"
+#include "types.h"
+
+// Longest wait for a software reset bit to clear, in microseconds. Used for
+// the full reset and for the CMD and DAT line reset.
+#define SDHCI_RESET_TIMEOUT_US        100000U
+// Longest wait for the internal clock to report stable, in microseconds.
+#define SDHCI_CLOCK_STABLE_TIMEOUT_US 150000U
+
+/**
+ * @brief Bus state the engine has applied.
+ *
+ * Settings is replaced only when SDHCIBusSet succeeds, and a full reset
+ * restores it. CardClockHz follows the clock control register: it is zero
+ * from the moment the card clock is stopped until the new rate runs, so a
+ * variant write hook that depends on the card clock reads a safe value.
+ * SignalVoltage is what the board hooks last reported at card power on. It
+ * starts at 3.3 V and is kept across a full reset, which writes host
+ * control 2 to match it.
+ */
+typedef struct SDHCIBus {
+    SDBusSettings_t         Settings;
+    uint32_t                CardClockHz;
+    enum SDHCISignalVoltage SignalVoltage;
+} SDHCIBus_t;
+
+/**
+ * @brief Result of the card clock divider calculation.
+ */
+typedef struct SDHCIClockSetting {
+    // Effective divisor: the card clock is the base clock divided by this.
+    uint32_t Divisor;
+    // Divider bits for SDHCI_CLOCK_CONTROL, without the enable bits.
+    uint16_t ControlBits;
+    // Resulting card clock in Hz, rounded down.
+    uint32_t ClockHz;
+} SDHCIClockSetting_t;
+
+/**
+ * @brief Find the divider for the fastest card clock that does not exceed a
+ * requested rate.
+ *
+ * Version 3 and later use the 10-bit divided clock mode: divisor 1, or any
+ * even divisor up to 2046. Earlier hosts use the 8-bit field, which takes the
+ * powers of two from 1 to 256. Programmable clock mode is never used.
+ *
+ * @param specVersion SDHCI_SPEC_* of the host.
+ * @param baseClockHz Base clock in Hz. Must be nonzero.
+ * @param requestedHz Highest allowed card clock in Hz. Must be nonzero.
+ * @param settingOut Receives the divider. Unchanged on failure.
+ * @return OS_EOK, OS_EINVALPARAMS for a zero rate or NULL pointer, or
+ *         OS_ENOTSUPPORTED when even the largest divisor gives a faster clock.
+ */
+__EXTERN oserr_t
+SDHCIBusSelectClock(
+    _In_  uint8_t              specVersion,
+    _In_  uint32_t             baseClockHz,
+    _In_  uint32_t             requestedHz,
+    _Out_ SDHCIClockSetting_t* settingOut);
+
+/**
+ * @brief Apply a complete set of bus settings. Implements
+ * SDHostOperations_t.SetBus, see host.h for the error contract.
+ *
+ * Order: switch interrupt signals off (they are normally off already, since
+ * no request is accepted), stop the card clock, switch power, set bus width
+ * and timing, call the variant's ConfigureBus, then start the card clock at
+ * the new rate. Power on runs: the board's signaling voltage, the 1.8 V bit
+ * of host control 2 when the slot signals at 1.8 V, the board's card supply,
+ * voltage select, then bus power. Power off runs: bus power off, then the
+ * board's card supply.
+ *
+ * settings->ClockHz is the highest clock the card layer allows. A value above
+ * SDHostLimits_t.MaximumClockHz is lowered to that limit, and the fastest
+ * rate within it is selected. Only a nonzero value below
+ * SDHostLimits_t.MinimumClockHz is refused. Settings keeps the value as the
+ * card layer gave it, and a full reset applies the same limit again.
+ *
+ * @param controller Configured controller.
+ * @param settings Settings to apply.
+ * @param clockHzOut Receives the card clock in Hz, zero when stopped.
+ * @return OS_EOK, OS_EINVALPARAMS for a NULL argument or an unconfigured
+ *         controller, OS_ENOTSUPPORTED for settings outside the limits (no
+ *         register is changed), OS_EBUSY while a request is accepted (no
+ *         register is changed), OS_EDEVFAULT when the controller is failed,
+ *         or when the slot signals at 1.8 V and the host is older than
+ *         version 3, or does not keep the 1.8 V bit set in host control 2
+ *         (the slot's signaling voltage was set, the card supply was not
+ *         switched on),
+ *         OS_ETIMEOUT when the clock did not become stable, or a register
+ *         or platform error.
+ */
+__EXTERN oserr_t
+SDHCIBusSet(
+    _In_  SDHCIController_t*     controller,
+    _In_  const SDBusSettings_t* settings,
+    _Out_ uint32_t*              clockHzOut);
+
+/**
+ * @brief Full software reset, followed by restoring the configuration.
+ * Implements SDHostOperations_t.Reset.
+ *
+ * Checks the controller state and then runs SDHCIBusResetAndRestore.
+ *
+ * @param controller Configured controller.
+ * @return OS_EOK when the host is ready again.
+ *         OS_EINVALPARAMS when the controller is not configured.
+ *         OS_EBUSY while a request is accepted. Nothing is changed then.
+ *         OS_ETIMEOUT when the reset bit or the clock did not settle in time.
+ *         Any failure marks the controller failed. DMA memory is kept.
+ */
+__EXTERN oserr_t
+SDHCIBusReset(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Full software reset, followed by restoring the configuration,
+ * without the checks of SDHCIBusReset.
+ *
+ * Writes host control 2 for the version 2/3 programming model (no version 4
+ * mode, no CMD23, no UHS or tuning), with only the 1.8 V signaling enable bit
+ * set when the slot signals at 1.8 V. Then it restores the variant
+ * configuration, the interrupt enables (SDHCIInterruptRestore), and the power
+ * control register, host control 1, the variant's bus configuration
+ * (ConfigureBus) and the card clock from the bus settings last applied. Then
+ * it looks for a card change the host could not latch during the reset
+ * (SDHCICardDetectAfterReset). On success the controller is working again
+ * (SDHCIEventMarkWorking). A failure marks it failed (SDHCIEventMarkFailed),
+ * which reports SDHostEventFailed once.
+ *
+ * SDHCIControllerPrepare calls it for the first reset, before the controller
+ * counts as configured. Everything else calls SDHCIBusReset.
+ *
+ * @param controller Controller with mapped registers and decoded
+ *                   capabilities, and no accepted request.
+ * @return OS_EOK when the host is ready again, OS_ETIMEOUT when the reset bit
+ *         or the clock did not settle in time, or the error of the failing
+ *         restore step. Every failure is logged and marks the controller
+ *         failed. DMA memory is kept.
+ */
+__EXTERN oserr_t
+SDHCIBusResetAndRestore(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Full software reset only. Restores nothing.
+ *
+ * Writes SDHCI_RESET_ALL and waits up to SDHCI_RESET_TIMEOUT_US for the bit
+ * to clear. A full reset stops the card clock at once, so Bus.CardClockHz is
+ * zero afterwards. Teardown uses it to stop the DMA engine before the DMA
+ * memory is released.
+ *
+ * @param controller Controller with mapped registers.
+ * @return OS_EOK, OS_ETIMEOUT when the reset bit did not clear in time, or
+ *         the error of the register write. Every failure is logged. The
+ *         controller is not marked failed here, the caller decides.
+ */
+__EXTERN oserr_t
+SDHCIBusResetHost(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Reset the CMD and DAT lines and check that the DMA engine stopped.
+ *
+ * Writes both software reset bits in one write, waits for them to clear
+ * within SDHCI_RESET_TIMEOUT_US, then reads the present state register. This
+ * is the only proof of a stop after an error: masking interrupts, a timeout
+ * or dropping card power proves nothing. The recovery decisions around it
+ * are in request.c.
+ *
+ * @param controller Controller to reset.
+ * @return OS_EOK when the reset finished and no read or write transfer is
+ *         active, OS_ETIMEOUT when a reset bit stayed set, OS_EBUSY when a
+ *         transfer is still active after the reset, or a register write
+ *         error. Every failure is logged.
+ */
+__EXTERN oserr_t
+SDHCIBusResetLines(
+    _In_ SDHCIController_t* controller);
+
+#endif //!__SDHCI_BUS_H__
