@@ -7,3 +7,5 @@ endif ()
 # build storage modules
 add_subdirectory(ahci)
 add_subdirectory(msd)
+add_subdirectory(sd)
+add_subdirectory(sdhci)
