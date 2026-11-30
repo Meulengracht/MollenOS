@@ -22,7 +22,8 @@
  * prepare and a driver that gives up. So the device stays published but is not
  * matched with a driver. When the last missing owner registers, binding is
  * enabled from a separate job. A device whose owner never appears stays
- * published and unassigned for the life of deviced.
+ * published and unassigned for the life of deviced. Whether a device must
+ * wait is decided by DmConsumerWaitingCheck (dependency/consumer/waiting.c).
  *
  * Most waiting devices have no driver at all, for example the audio codec on
  * the Raspberry Pi 4. Their detail is only traced. Once the driver
@@ -34,98 +35,13 @@
 #include <devices.h>
 #include <drivers.h>
 #include <os/usched/job.h>
-#include <stdio.h>
 #include <string.h>
 
+#include <dependency/consumer/consumer.h>
+#include <dependency/owners.h>
+
 #include <bus/platform/records.h>
-#include <bus/platform/owners/owner-list.h>
 #include <bus/platform/lifecycle/waiting.h>
-
-static const char*
-__KindName(
-    _In_ enum FdtPlatformDependencyKind kind)
-{
-    switch (kind) {
-        case FdtPlatformPower:  return "power domain";
-        case FdtPlatformSupply: return "supply";
-        case FdtPlatformClock:  return "clock";
-        case FdtPlatformReset:  return "reset";
-        case FdtPlatformPins:   return "pin state";
-        case FdtPlatformPhy:    return "phy";
-    }
-    return "dependency";
-}
-
-static void
-__WaitingLog(
-    _In_ struct PlatformEntry*   entry,
-    _In_ uint32_t                first,
-    _In_ uint32_t                missing,
-    _In_ enum PlatformWaitingLog log)
-{
-    const struct FdtPlatformDependency* dependency = &entry->Plan[first];
-    const struct FdtResources*          node = FdtTreeNode(entry->Bus->Tree, dependency->NodeOffset);
-    const struct FdtResources*          state;
-    char                                what[96];
-
-    if (dependency->Kind == FdtPlatformPins) {
-        // The argument of a pin entry is the state node, so name that node.
-        state = FdtTreeNode(entry->Bus->Tree, dependency->Arguments[0]);
-        snprintf(what, sizeof(what), "pin state %s of %s",
-                 state != NULL ? state->Name : "?", node != NULL ? node->Name : "?");
-    } else if (dependency->ArgumentCount != 0) {
-        snprintf(what, sizeof(what), "%s %s %u",
-                 __KindName(dependency->Kind), node != NULL ? node->Name : "?", dependency->Arguments[0]);
-    } else {
-        snprintf(what, sizeof(what), "%s %s",
-                 __KindName(dependency->Kind), node != NULL ? node->Name : "?");
-    }
-
-    // Most waiting devices have no driver at all, so their detail is only
-    // traced. A device that a known driver matches is worth an operator's
-    // attention, see PlatformWaitingReport.
-    if (log == PlatformWaitingLogNotice) {
-        NOTICE("Platform: %s waits for %s before its driver can start (%u of %u dependencies have no owner)",
-               entry->Firmware.Base.Identification.Description, what, missing, entry->PlanCount);
-    } else {
-        TRACE("Platform: %s waits for %s before its driver can start (%u of %u dependencies have no owner)",
-              entry->Firmware.Base.Identification.Description, what, missing, entry->PlanCount);
-    }
-}
-
-int
-PlatformWaitingCheck(
-    _In_ struct PlatformEntry*   entry,
-    _In_ enum PlatformWaitingLog log)
-{
-    uint32_t missing = 0;
-    uint32_t first = 0;
-
-    // A device whose plan did not decode does not wait. It is given to its
-    // driver, and DevicePrepare reports the decoding error. This check only
-    // decides, so it logs nothing about the plan.
-    if (entry->PlanStatus != OS_EOK) {
-        return 0;
-    }
-
-    for (uint32_t i = 0; i < entry->PlanCount; i++) {
-        if (entry->Plan[i].Fixed) {
-            continue;
-        }
-        if (PlatformDependencyFindOwner(entry->Bus, &entry->Plan[i]) != NULL) {
-            continue;
-        }
-        if (missing == 0) {
-            first = i;
-        }
-        missing++;
-    }
-
-    if (missing != 0 && log != PlatformWaitingLogNone) {
-        __WaitingLog(entry, first, missing, log);
-    }
-    return missing != 0;
-}
 
 static void
 __PlatformBindWaiting(
@@ -154,7 +70,7 @@ PlatformWaitingRelease(
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         if (entry->Binding != PlatformBindingWaiting ||
-            PlatformWaitingCheck(entry, PlatformWaitingLogNone)) {
+            DmConsumerWaitingCheck(&entry->Consumer, DmWaitingLogNone)) {
             continue;
         }
 
@@ -219,7 +135,10 @@ PlatformWaitingReport(
         matched++;
         usched_mtx_lock(&bus->Lock);
         if (entry->Binding == PlatformBindingWaiting) {
-            PlatformWaitingCheck(entry, PlatformWaitingLogNotice);
+            // The check asks the owners, which the dependency lock protects.
+            DmDependencyLock();
+            DmConsumerWaitingCheck(&entry->Consumer, DmWaitingLogNotice);
+            DmDependencyUnlock();
         }
         usched_mtx_unlock(&bus->Lock);
     }

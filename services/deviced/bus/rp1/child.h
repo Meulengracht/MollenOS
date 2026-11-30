@@ -51,6 +51,47 @@ Rp1ChildResourceControl(
     _In_    size_t              length);
 
 /**
+ * @brief Set up the dependency record of a child when the bus collects it.
+ * A UART or the Ethernet MAC gets its dependency plan decoded. Every other
+ * child gets an empty plan. Needs no lock. The bus is still being created.
+ *
+ * @param child Child whose Bus and Firmware are set.
+ * @return OS_EOK, or OS_EOOM when the plan could not be stored.
+ */
+__EXTERN oserr_t
+Rp1ChildDependenciesCollect(
+    _InOut_ struct Rp1Child* child);
+
+/**
+ * @brief Tell whether a child holds clocks or pin states that deviced set up.
+ * The bus cannot be removed while one does.
+ *
+ * @param child Inventory entry. The caller holds the bus lock.
+ * @return Nonzero while a UART or the Ethernet MAC is prepared, or keeps
+ *         tokens after a release that failed.
+ */
+__EXTERN int
+Rp1ChildHoldsDependencies(
+    _In_ const struct Rp1Child* child);
+
+/**
+ * @brief Check preparation before adding a DMA or interrupt reference.
+ * A UART or the Ethernet MAC must be prepared by the requesting process
+ * first, since its clocks stay in use until the reference is released. Every
+ * other child passes.
+ *
+ * @param child Inventory entry. The caller holds the bus lock.
+ * @param principal Verified process, or zero for a trusted internal query.
+ * @return OS_EOK. OS_EBUSY while the bus shuts down, before DevicePrepare or
+ *         after a failed PHY reset. OS_EPERMISSIONS when another process
+ *         prepared the device.
+ */
+__EXTERN oserr_t
+Rp1ChildRequirePrepared(
+    _In_ const struct Rp1Child* child,
+    _In_ uuid_t                 principal);
+
+/**
  * @brief Release registered resources after all child users have stopped.
  * 
  * @param child Unpublished child whose hardware has stopped.

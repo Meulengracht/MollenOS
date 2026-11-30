@@ -25,11 +25,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dependency/consumer/consumer.h>
+#include <dependency/controller/controller.h>
+#include <dependency/owners.h>
+
 #include <bus/platform/records.h>
 #include <bus/platform/lifecycle/collect.h>
-#include <bus/platform/controller/controller.h>
 #include <bus/platform/requests/device.h>
-#include <bus/platform/lifecycle/plan.h>
 #include <bus/platform/requests/prepare.h>
 #include <bus/platform/owners/pins.h>
 #include <bus/platform/owners/regulator.h>
@@ -171,9 +173,13 @@ __PublishMarkWaiting(
     // registers from now on sees the mark and releases it.
     usched_mtx_lock(&bus->Lock);
     entry->Binding = PlatformBindingAllowed;
-    if (PlatformWaitingCheck(entry, PlatformWaitingLogTrace)) {
+
+    // The check asks the owners, which the dependency lock protects.
+    DmDependencyLock();
+    if (DmConsumerWaitingCheck(&entry->Consumer, DmWaitingLogTrace)) {
         entry->Binding = PlatformBindingWaiting;
     }
+    DmDependencyUnlock();
     waiting = entry->Binding == PlatformBindingWaiting;
     usched_mtx_unlock(&bus->Lock);
     return waiting;
@@ -343,15 +349,19 @@ PlatformBusDestroy(
         return OS_EOK;
     }
 
+    // The controllers, the tokens and the owners checked below are shared
+    // with the dependency layer, so its lock is held for all of it.
     usched_mtx_lock(&bus->Lock);
+    DmDependencyLock();
 
     // Devices that work as GPIO or clock controllers registered owners of
     // their own. End those first. A controller still in use keeps the bus.
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        PlatformControllerEnd(entry);
-        if (entry->Controller != NULL) {
+        DmControllerEnd(&entry->Consumer);
+        if (entry->Consumer.Controller != NULL) {
             TRACE("PlatformBusDestroy: bus %u node %u controller is still in use",
                   bus->DeviceId, entry->Firmware.FirmwareNode);
+            DmDependencyUnlock();
             usched_mtx_unlock(&bus->Lock);
             return OS_EBUSY;
         }
@@ -365,18 +375,21 @@ PlatformBusDestroy(
         if (PlatformIsRuntimeBusy(entry)) {
             TRACE("PlatformBusDestroy: bus %u node %u still has active runtime state",
                   bus->DeviceId, entry->Firmware.FirmwareNode);
+            DmDependencyUnlock();
             usched_mtx_unlock(&bus->Lock);
             return OS_EBUSY;
         }
     }
 
     // The bus registered the regulator and pin state owners itself. Remove
-    // them once no device holds one, then check for owners registered by
-    // others. Only a prepared device holds either, and the check above has
-    // already refused those, so neither removal is expected to be busy.
+    // them once no device holds one. Only a prepared device holds either, and
+    // the check above has already refused those, so neither removal is
+    // expected to be busy. The clock owners of the bus's controllers went
+    // with their records above. Owners of other buses stay registered.
     status = PlatformRegulatorsRemove(bus);
     if (status != OS_EOK) {
         TRACE("PlatformBusDestroy: bus %u regulators are still in use (%u)", bus->DeviceId, status);
+        DmDependencyUnlock();
         usched_mtx_unlock(&bus->Lock);
         return status;
     }
@@ -384,16 +397,13 @@ PlatformBusDestroy(
     status = PlatformPinControllersRemove(bus);
     if (status != OS_EOK) {
         TRACE("PlatformBusDestroy: bus %u pin states are still in use (%u)", bus->DeviceId, status);
+        DmDependencyUnlock();
         usched_mtx_unlock(&bus->Lock);
         return status;
     }
 
-    if (bus->Owners != NULL) {
-        TRACE("PlatformBusDestroy: bus %u still has registered dependencies", bus->DeviceId);
-        usched_mtx_unlock(&bus->Lock);
-        return OS_EBUSY;
-    }
     bus->State = PlatformBusRemoving;
+    DmDependencyUnlock();
     usched_mtx_unlock(&bus->Lock);
     
     status = DmPublicationRemove(&bus->Publication);
@@ -421,7 +431,7 @@ PlatformBusDestroy(
 
     for (entry = bus->Entries; entry != NULL; entry = next) {
         next = entry->Next;
-        PlatformPlanFree(entry);
+        DmConsumerPlanFree(&entry->Consumer);
         free(entry->Firmware.Base.Identification.Description);
         free(entry);
     }

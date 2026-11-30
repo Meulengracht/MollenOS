@@ -19,6 +19,7 @@
 //#define __TRACE
 
 #include <os/types/interrupt_group.h>
+#include <bus/rp1/child.h>
 #include <bus/rp1/dma.h>
 #include <bus/pci/device.h>
 #include <bus/pci/host.h>
@@ -99,11 +100,12 @@ Rp1RuntimePrepareRemoval(
 {
     struct Rp1Child* child;
 
-    // Before removal, drivers must finish restoring Ethernet and UART
-    // registers and release all DMA references. Keep requests available until
-    // cleanup has removed the saved setup, even if the device has stopped.
+    // Before removal, the drivers of the Ethernet MAC and the UARTs must give
+    // back their clocks and pin states, the PHY reset line must be restored,
+    // and all DMA references must be released. Keep requests available until
+    // that cleanup is done, even if the device has stopped.
     for (child = bus->Children; child != NULL; child = child->Next) {
-        if (child->Ethernet != NULL || child->Serial != NULL || child->Resources.DmaReferences != 0) {
+        if (Rp1ChildHoldsDependencies(child) || child->Ethernet != NULL || child->Resources.DmaReferences != 0) {
             return OS_EBUSY;
         }
     }

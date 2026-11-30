@@ -24,25 +24,24 @@
 
 #include <ddk/utils.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/controller/calls.h>
-#include <bus/platform/controller/record.h>
-#include <bus/platform/owners/owner-list.h>
+#include <dependency/controller/calls.h>
+#include <dependency/controller/record.h>
+#include <dependency/owners.h>
 
-static struct PlatformControllerClockState*
+static struct DmControllerClockState*
 __ClockState(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   clock)
+    _In_ struct DmController* controller,
+    _In_ uint32_t             clock)
 {
-    struct PlatformControllerClockState* unused = NULL;
+    struct DmControllerClockState* unused = NULL;
 
-    for (uint32_t i = 0; i < PLATFORM_CONTROLLER_MAX_CLOCKS; i++) {
-        struct PlatformControllerClockState* state = &controller->Clocks[i];
+    for (uint32_t i = 0; i < DM_CONTROLLER_MAX_CLOCKS; i++) {
+        struct DmControllerClockState* state = &controller->Clocks[i];
 
-        if (state->State != PlatformControllerClockFree && state->Clock == clock) {
+        if (state->State != DmControllerClockFree && state->Clock == clock) {
             return state;
         }
-        if (state->State == PlatformControllerClockFree && unused == NULL) {
+        if (state->State == DmControllerClockFree && unused == NULL) {
             unused = state;
         }
     }
@@ -51,7 +50,7 @@ __ClockState(
     // leaves the slot free again.
     if (unused != NULL) {
         unused->Clock = clock;
-        unused->State = PlatformControllerClockFree;
+        unused->State = DmControllerClockFree;
     }
     return unused;
 }
@@ -61,9 +60,9 @@ __ClockAccepts(
     _In_ void*                               context,
     _In_ const struct FdtPlatformDependency* dependency)
 {
-    struct PlatformControllerClockNode* node = context;
+    struct DmControllerClockNode* node = context;
 
-    if (node->Controller->State == PlatformControllerEnded || dependency->ArgumentCount != 1) {
+    if (node->Controller->State == DmControllerEnded || dependency->ArgumentCount != 1) {
         return 0;
     }
 
@@ -80,14 +79,14 @@ __ClockAcquire(
     _In_  const struct FdtPlatformDependency* dependency,
     _Out_ void**                              token)
 {
-    struct PlatformControllerClockNode*  node = context;
-    struct PlatformController*           controller = node->Controller;
-    struct PlatformControllerClockState* state;
-    uint32_t                             clock;
-    int                                  enabled;
-    oserr_t                              status;
+    struct DmControllerClockNode*  node = context;
+    struct DmController*           controller = node->Controller;
+    struct DmControllerClockState* state;
+    uint32_t                       clock;
+    int                            enabled;
+    oserr_t                        status;
 
-    if (controller->State == PlatformControllerEnded) {
+    if (controller->State == DmControllerEnded) {
         return OS_ENOTCONNECTED;
     }
 
@@ -100,7 +99,7 @@ __ClockAcquire(
     state = __ClockState(controller, clock);
     if (state == NULL) {
         ERROR("__ClockAcquire: clock node %u has more than %u clocks in use",
-              node->Node, (uint32_t)PLATFORM_CONTROLLER_MAX_CLOCKS);
+              node->Node, (uint32_t)DM_CONTROLLER_MAX_CLOCKS);
         return OS_ENOTSUPPORTED;
     }
 
@@ -110,28 +109,28 @@ __ClockAcquire(
     }
 
     // Only the first user looks at the clock. Later users share its state.
-    // The slot leaves PlatformControllerClockFree only once nothing can fail.
-    if (state->State == PlatformControllerClockFree) {
+    // The slot leaves DmControllerClockFree only once nothing can fail.
+    if (state->State == DmControllerClockFree) {
         // A driver reads OS_ENOTSUPPORTED from an owner as "the owner cannot
         // do that". A clock driver failing a request with that code has
-        // failed, so PlatformOwnerDriverResult reports OS_EDEVFAULT.
-        status = PlatformControllerClockGetEnabled(controller, clock, &enabled);
+        // failed, so DmOwnerDriverResult reports OS_EDEVFAULT.
+        status = DmControllerClockGetEnabled(controller, clock, &enabled);
         if (status != OS_EOK) {
-            status = PlatformOwnerDriverResult(status);
+            status = DmOwnerDriverResult(status);
             ERROR("__ClockAcquire: clock %u state could not be read (%u)", clock, status);
             return status;
         }
 
         if (!enabled) {
-            status = PlatformControllerClockSetEnabled(controller, clock, 1);
+            status = DmControllerClockSetEnabled(controller, clock, 1);
             if (status != OS_EOK) {
-                status = PlatformOwnerDriverResult(status);
+                status = DmOwnerDriverResult(status);
                 ERROR("__ClockAcquire: clock %u could not be started (%u)", clock, status);
                 return status;
             }
-            state->State = PlatformControllerClockStarted;
+            state->State = DmControllerClockStarted;
         } else {
-            state->State = PlatformControllerClockFoundRunning;
+            state->State = DmControllerClockFoundRunning;
         }
     }
 
@@ -145,22 +144,22 @@ __ClockRelease(
     _In_ void* context,
     _In_ void* token)
 {
-    struct PlatformControllerClockNode*  node = context;
-    struct PlatformController*           controller = node->Controller;
-    struct PlatformControllerClockState* state = token;
-    oserr_t                              status;
+    struct DmControllerClockNode*  node = context;
+    struct DmController*           controller = node->Controller;
+    struct DmControllerClockState* state = token;
+    oserr_t                        status;
 
     // Leave the clock as the first user found it. A clock that was running
     // before deviced touched it keeps running.
-    if (state->Users == 1 && state->State == PlatformControllerClockStarted &&
-        controller->State == PlatformControllerWorking) {
+    if (state->Users == 1 && state->State == DmControllerClockStarted &&
+        controller->State == DmControllerWorking) {
         // The release passes the driver's code on unchanged. It only decides
         // whether the token stays for a retry.
-        status = PlatformControllerClockSetEnabled(controller, state->Clock, 0);
+        status = DmControllerClockSetEnabled(controller, state->Clock, 0);
 
         // A gone driver cannot stop the clock any more. Finish the release so
         // the consumer can stop. Other errors keep the token for a retry.
-        if (status != OS_EOK && controller->State == PlatformControllerWorking) {
+        if (status != OS_EOK && controller->State == DmControllerWorking) {
             ERROR("__ClockRelease: clock %u could not be stopped (%u)", state->Clock, status);
             return status;
         }
@@ -168,7 +167,7 @@ __ClockRelease(
 
     state->Users--;
     if (state->Users == 0) {
-        state->State = PlatformControllerClockFree;
+        state->State = DmControllerClockFree;
     }
     return OS_EOK;
 }
@@ -179,19 +178,19 @@ __ClockRate(
     _In_  void*     token,
     _Out_ uint64_t* rate)
 {
-    struct PlatformControllerClockNode*  node = context;
-    struct PlatformControllerClockState* state = token;
-    oserr_t                              status;
+    struct DmControllerClockNode*  node = context;
+    struct DmControllerClockState* state = token;
+    oserr_t                        status;
 
     // An ended controller answers OS_ENOTCONNECTED from the request layer.
-    status = PlatformControllerClockGetRate(node->Controller, state->Clock, rate);
+    status = DmControllerClockGetRate(node->Controller, state->Clock, rate);
     if (status != OS_EOK) {
-        return PlatformOwnerDriverResult(status);
+        return DmOwnerDriverResult(status);
     }
     return OS_EOK;
 }
 
-static const struct PlatformDependencyOperations g_controllerClockOperations = {
+static const struct DmDependencyOperations g_controllerClockOperations = {
     .Acquire = __ClockAcquire,
     .Release = __ClockRelease,
     .Accepts = __ClockAccepts,
@@ -199,25 +198,24 @@ static const struct PlatformDependencyOperations g_controllerClockOperations = {
 };
 
 oserr_t
-PlatformControllerClocksRegister(
-    _In_ struct PlatformController*       controller,
+DmControllerClocksRegister(
+    _In_ struct DmController*             controller,
     _In_ const struct FdtControllerNodes* nodes)
 {
-    struct PlatformBus* bus = controller->Entry->Bus;
-    oserr_t             status;
-    oserr_t             undoStatus;
+    oserr_t status;
+    oserr_t undoStatus;
 
     // The clock node first, then one owner per manifest route. Every
     // node gets its own registration, because consumers name them separately.
     if (nodes->ClockNode != FDT_CONTROLLER_NONE) {
-        controller->ClockNodes[controller->ClockNodeCount++] = (struct PlatformControllerClockNode) {
+        controller->ClockNodes[controller->ClockNodeCount++] = (struct DmControllerClockNode) {
             .Controller = controller,
             .Node = nodes->ClockNode
         };
     }
 
     for (uint32_t i = 0; i < nodes->RouteCount; i++) {
-        controller->ClockNodes[controller->ClockNodeCount++] = (struct PlatformControllerClockNode) {
+        controller->ClockNodes[controller->ClockNodeCount++] = (struct DmControllerClockNode) {
             .Controller = controller,
             .Node = nodes->Routes[i].Node,
             .Routed = 1,
@@ -227,23 +225,22 @@ PlatformControllerClocksRegister(
     }
 
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        status = PlatformDependencyRegister(
-            bus,
+        status = DmDependencyRegister(
             controller->ClockNodes[i].Node,
             &g_controllerClockOperations,
             &controller->ClockNodes[i]
         );
         if (status != OS_EOK) {
-            ERROR("PlatformControllerClocksRegister: clock node %u could not be registered (%u)",
+            ERROR("DmControllerClocksRegister: clock node %u could not be registered (%u)",
                   controller->ClockNodes[i].Node, status);
             // Undo the registrations made so far. They have no users yet.
             // The caller gets the registration error either way. A node
             // that stays registered stays in ClockNodes, see
-            // PlatformControllerClocksUnregister.
+            // DmControllerClocksUnregister.
             controller->ClockNodeCount = i;
-            undoStatus = PlatformControllerClocksUnregister(controller);
+            undoStatus = DmControllerClocksUnregister(controller);
             if (undoStatus != OS_EOK) {
-                ERROR("PlatformControllerClocksRegister: %u clock nodes could not be unregistered again (%u)",
+                ERROR("DmControllerClocksRegister: %u clock nodes could not be unregistered again (%u)",
                       controller->ClockNodeCount, undoStatus);
             }
             return status;
@@ -253,13 +250,12 @@ PlatformControllerClocksRegister(
 }
 
 oserr_t
-PlatformControllerClocksUnregister(
-    _In_ struct PlatformController* controller)
+DmControllerClocksUnregister(
+    _In_ struct DmController* controller)
 {
-    struct PlatformBus* bus = controller->Entry->Bus;
-    uint32_t            node;
-    uint32_t            users;
-    oserr_t             status;
+    uint32_t node;
+    uint32_t users;
+    oserr_t  status;
 
     // Check every node before changing anything, so a refused call leaves
     // every registration as it was. A registration points into the
@@ -268,9 +264,9 @@ PlatformControllerClocksUnregister(
     // which is why this is a warning.
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
         node = controller->ClockNodes[i].Node;
-        users = PlatformDependencyUsers(bus, node);
+        users = DmDependencyUsers(node);
         if (users != 0) {
-            WARNING("PlatformControllerClocksUnregister: clock node %u still has %u users (%u)",
+            WARNING("DmControllerClocksUnregister: clock node %u still has %u users (%u)",
                     node, users, OS_EBUSY);
             return OS_EBUSY;
         }
@@ -281,9 +277,9 @@ PlatformControllerClocksUnregister(
     // registered, also when a node fails.
     while (controller->ClockNodeCount != 0) {
         node = controller->ClockNodes[controller->ClockNodeCount - 1].Node;
-        status = PlatformDependencyUnregister(bus, node);
+        status = DmDependencyUnregister(node);
         if (status != OS_EOK && status != OS_ENOENT) {
-            ERROR("PlatformControllerClocksUnregister: clock node %u could not be unregistered (%u)",
+            ERROR("DmControllerClocksUnregister: clock node %u could not be unregistered (%u)",
                   node, status);
             return status;
         }
@@ -291,7 +287,7 @@ PlatformControllerClocksUnregister(
         // OS_ENOENT means the node has no registration. Nothing points
         // into the record for it, so it leaves the list as well.
         if (status == OS_ENOENT) {
-            WARNING("PlatformControllerClocksUnregister: clock node %u was not registered", node);
+            WARNING("DmControllerClocksUnregister: clock node %u was not registered", node);
         }
         controller->ClockNodeCount--;
     }

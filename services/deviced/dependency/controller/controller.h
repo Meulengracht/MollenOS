@@ -18,15 +18,20 @@
  * controller.c, and gpio.h for the GPIO lines such a controller offers.
  */
 
-#ifndef __DEVICED_PLATFORM_CONTROLLER_CONTROLLER_H__
-#define __DEVICED_PLATFORM_CONTROLLER_CONTROLLER_H__
+#ifndef __DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__
+#define __DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__
 
-#include <bus/platform/records.h>
+#include <dependency/consumer/consumer.h>
+#include <os/types/device.h>
 
 /**
  * @brief Handle OSIOCTLREQUEST_CONTROLLER_ENABLE and OSIOCTLREQUEST_CONTROLLER_DISABLE.
+ * After a successful enable, the caller has its bus release the devices that
+ * waited for the new owners (PlatformWaitingRelease for the platform bus).
  *
- * @param entry Controller's device.
+ * @param consumer Controller's device.
+ * @param deviceId Registry ID of the controller's device. The contracts take
+ *                 it as their first argument.
  * @param principal Verified process identity, already checked as the device's driver.
  * @param request One of the two controller requests.
  * @param buffer DeviceControllerRequest.
@@ -34,31 +39,30 @@
  * @return See DeviceControllerEnable and DeviceControllerDisable in ddk/devices/controller.h.
  */
 __EXTERN oserr_t
-PlatformControllerControl(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    enum OSIOCtlRequest   request,
-    _In_    void*                 buffer,
-    _In_    size_t                length);
+DmControllerControl(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       deviceId,
+    _In_    uuid_t                       principal,
+    _In_    enum OSIOCtlRequest          request,
+    _In_    void*                        buffer,
+    _In_    size_t                       length);
 
 /**
  * @brief End a device's controller because the device is going away.
  * Later requests fail with OS_ENOTCONNECTED. The record is freed once no other
  * device uses it.
  *
- * @param entry Device whose controller ends. Nothing happens without one.
+ * @param consumer Device whose controller ends. Nothing happens without one.
  */
 __EXTERN void
-PlatformControllerEnd(
-    _InOut_ struct PlatformEntry* entry);
+DmControllerEnd(
+    _InOut_ struct DmDependencyConsumer* consumer);
 
 /**
  * @brief Free ended controller records that no other device uses any more.
- *
- * @param bus Bus whose entries are checked.
+ * The records of every bus are checked.
  */
 __EXTERN void
-PlatformControllerCollect(
-    _In_ struct PlatformBus* bus);
+DmControllerCollect(void);
 
-#endif //!__DEVICED_PLATFORM_CONTROLLER_CONTROLLER_H__
+#endif //!__DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__

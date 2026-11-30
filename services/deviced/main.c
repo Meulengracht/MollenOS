@@ -29,6 +29,7 @@
 #include <bus/legacy/fixed.h>
 #include <bus/rp1/rp1.h>
 #include <bus/platform/platform.h>
+#include <dependency/owners.h>
 #include <firmware/tree/shared-tree.h>
 #include "devices.h"
 #include "drivers.h"
@@ -194,6 +195,7 @@ ServiceInitialize(
     // Initialize device tracking and driver discovery before enumerating buses.
     PciInitialize(g_pciFunctionHandlers, SIZEOF_ARRAY(g_pciFunctionHandlers));
     DmDevicesInitialize();
+    DmDependencyInitialize();
     oserr = DmDmaInitialize();
     if (oserr != OS_EOK) {
         ERROR("ServiceInitialize: DMA manager startup failed: %u", oserr);

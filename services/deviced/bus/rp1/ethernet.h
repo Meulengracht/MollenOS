@@ -21,11 +21,10 @@
 #ifndef __RP1_ETHERNET_H__
 #define __RP1_ETHERNET_H__
 
-#include <os/types/device.h>
+#include <os/osdefs.h>
 
 // Forward declarations
 struct Rp1Child;
-struct Rp1Ethernet;
 
 /**
  * @brief Check whether the firmware compatible list identifies RP1's GEM MAC.
@@ -38,53 +37,54 @@ Rp1EthernetIsDevice(
     _In_ const struct Rp1Child* child);
 
 /**
- * @brief Check preparation before adding an Ethernet DMA or IRQ reference.
+ * @brief Check the firmware description of the MAC before it is prepared.
+ * The MAC must name the four C0 clocks, by name, order and ID, all from one
+ * clock controller. Its PHY reset line, when it has one, must be active-low
+ * GPIO32 of the RP1 GPIO block. Changes nothing.
  *
- * @param child Inventory entry. The caller must hold the bus lock.
- * @param principal Verified process, or zero for a trusted internal DMA query.
- * @return OS_EOK for a prepared GEM or a non-Ethernet child. Otherwise, a state error.
+ * @param child GEM child whose dependency plan decoded. The caller holds the
+ *              bus lock.
+ * @return OS_EOK, or the error that DevicePrepare fails with.
  */
 oserr_t
-Rp1EthernetStatus(
-    _In_ const struct Rp1Child* child,
-    _In_ uuid_t                 principal);
+Rp1EthernetCheckPrepare(
+    _In_ const struct Rp1Child* child);
 
 /**
- * @brief Handle GEM preparation, PHY reset and clock rate requests.
- * The caller must hold the RP1 bus lock.
- * Preparation maps the clock and optional GPIO blocks, then enables Ethernet
- * clocks. Before using MDIO, the driver must request PHY reset separately.
- * After preparation, the rate of pclk and hclk (clk_sys) can be read.
- * Before Stop, halt the MAC and release its DMA and interrupt references.
- * If cleanup fails, the child keeps the saved register values for retry.
+ * @brief Pulse the PHY reset line of a prepared MAC. The first pulse saves
+ * the pad and control register of the line, and Rp1EthernetResetRelease
+ * writes them back. A MAC without a reset line has nothing to pulse. A pulse
+ * that fails leaves the PHY in an unknown state: Rp1EthernetResetFailed
+ * reports it until the line is released.
  *
- * @param child Registered GEM child on a ready RP1 C0 bus.
- * @param principal Driver process verified by the transport.
- * @param request Preparation, PHY reset or clock rate request.
- * @param buffer Exact request structure. A clock rate request receives its
- *               answer in the same buffer.
- * @param length Size of buffer.
- * @return OS_EOK or a validation or hardware error. Retry failed cleanup.
+ * @param child Prepared GEM child. The caller holds the bus lock.
+ * @return OS_EOK, or a mapping, register or timer error.
  */
 oserr_t
-Rp1EthernetControl(
-    _InOut_ struct Rp1Child*    child,
-    _In_    uuid_t              principal,
-    _In_    enum OSIOCtlRequest request,
-    _InOut_ void*               buffer,
-    _In_    size_t              length);
+Rp1EthernetResetPhy(
+    _InOut_ struct Rp1Child* child);
 
 /**
- * @brief Restore registers and release mappings after the MAC has stopped.
- * The caller must stop the MAC engine before calling. DMA and interrupt
- * references must be released first, since their cleanup may still need the
- * Ethernet clocks.
+ * @brief Tell whether the last PHY reset pulse of a child failed. Such a MAC
+ * must not get DMA or interrupts until its driver has prepared it again.
  *
- * @param child GEM child, with the bus lock held and no active MAC accesses.
- * @return OS_EOK or a cleanup error. Keep child and retry on error.
+ * @param child Inventory entry. The caller holds the bus lock.
+ * @return Nonzero after a failed pulse, until the line is released.
+ */
+int
+Rp1EthernetResetFailed(
+    _In_ const struct Rp1Child* child);
+
+/**
+ * @brief Write the saved registers of the PHY reset line back and release
+ * their mappings. Nothing happens for a child whose line was never pulsed.
+ * The caller has stopped the MAC and released its clocks.
+ *
+ * @param child GEM child, with the bus lock held.
+ * @return OS_EOK or a cleanup error. Keep the child and retry on error.
  */
 oserr_t
-Rp1EthernetRelease(
+Rp1EthernetResetRelease(
     _InOut_ struct Rp1Child* child);
 
 #endif //!__RP1_ETHERNET_H__

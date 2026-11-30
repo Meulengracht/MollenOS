@@ -14,30 +14,51 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Dependency owners of the platform bus.
+ * Dependency owners.
  *
  * An owner registers its operations for one firmware node, such as a clock
- * controller or a regulator. DevicePrepare (requests/prepare.c) then finds
- * the owner of every entry in a device's dependency plan here. The owners
- * are kept on the bus, and Bus->Lock protects them.
+ * controller or a regulator. DevicePrepare (consumer/prepare.c) then finds
+ * the owner of every entry in a device's dependency plan here. One list
+ * holds the owners of the whole machine, and the dependency lock protects it.
  */
 
 #include <ddk/utils.h>
+#include <os/usched/mutex.h>
 #include <stdlib.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/owners/owner-list.h>
+#include <dependency/owners.h>
 
-static struct PlatformDependencyOwner*
-__FindNodeOwner(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            node)
+// The owners of every bus, and the lock declared in owners.h.
+static struct DmDependencyOwner* g_owners;
+static struct usched_mtx         g_dependencyLock;
+
+void
+DmDependencyInitialize(void)
 {
-    struct PlatformDependencyOwner* owner;
+    usched_mtx_init(&g_dependencyLock, USCHED_MUTEX_PLAIN);
+}
+
+void
+DmDependencyLock(void)
+{
+    usched_mtx_lock(&g_dependencyLock);
+}
+
+void
+DmDependencyUnlock(void)
+{
+    usched_mtx_unlock(&g_dependencyLock);
+}
+
+static struct DmDependencyOwner*
+__FindNodeOwner(
+    _In_ uint32_t node)
+{
+    struct DmDependencyOwner* owner;
 
     // Each controller has one entry, so the
     // list is short enough to search by firmware node.
-    for (owner = bus->Owners; owner != NULL; owner = owner->Next) {
+    for (owner = g_owners; owner != NULL; owner = owner->Next) {
         if (owner->Node == node) {
             return owner;
         }
@@ -45,14 +66,13 @@ __FindNodeOwner(
     return NULL;
 }
 
-struct PlatformDependencyOwner*
-PlatformDependencyFindOwner(
-    _In_ struct PlatformBus*                 bus,
+struct DmDependencyOwner*
+DmDependencyFindOwner(
     _In_ const struct FdtPlatformDependency* dependency)
 {
-    struct PlatformDependencyOwner* owner;
+    struct DmDependencyOwner* owner;
 
-    owner = __FindNodeOwner(bus, dependency->NodeOffset);
+    owner = __FindNodeOwner(dependency->NodeOffset);
     if (owner == NULL) {
         return NULL;
     }
@@ -67,40 +87,32 @@ PlatformDependencyFindOwner(
 }
 
 uint32_t
-PlatformDependencyUsers(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            hostNode)
+DmDependencyUsers(
+    _In_ uint32_t hostNode)
 {
-    struct PlatformDependencyOwner* owner;
+    struct DmDependencyOwner* owner;
 
-    owner = __FindNodeOwner(bus, hostNode);
+    owner = __FindNodeOwner(hostNode);
     return owner == NULL ? 0 : owner->Users;
 }
 
 oserr_t
-PlatformDependencyRegister(
-    _In_ struct PlatformBus*                        bus,
-    _In_ uint32_t                                   hostNode,
-    _In_ const struct PlatformDependencyOperations* operations,
-    _In_ void*                                      context)
+DmDependencyRegister(
+    _In_ uint32_t                             hostNode,
+    _In_ const struct DmDependencyOperations* operations,
+    _In_ void*                                context)
 {
-    struct PlatformDependencyOwner* owner;
+    struct DmDependencyOwner* owner;
 
-    if (bus->State == PlatformBusRemoving) {
-        WARNING("PlatformDependencyRegister: node %u cannot register during bus removal (%u)",
-                hostNode, OS_EBUSY);
-        return OS_EBUSY;
-    }
-
-    if (__FindNodeOwner(bus, hostNode) != NULL) {
-        WARNING("PlatformDependencyRegister: node %u already has a dependency owner (%u)",
+    if (__FindNodeOwner(hostNode) != NULL) {
+        WARNING("DmDependencyRegister: node %u already has a dependency owner (%u)",
                 hostNode, OS_EEXISTS);
         return OS_EEXISTS;
     }
 
-    owner = calloc(1, sizeof(struct PlatformDependencyOwner));
+    owner = calloc(1, sizeof(struct DmDependencyOwner));
     if (owner == NULL) {
-        ERROR("PlatformDependencyRegister: node %u could not allocate its owner record (%u)",
+        ERROR("DmDependencyRegister: node %u could not allocate its owner record (%u)",
               hostNode, OS_EOOM);
         return OS_EOOM;
     }
@@ -108,22 +120,21 @@ PlatformDependencyRegister(
     owner->Node = hostNode;
     owner->Operations = operations;
     owner->Context = context;
-    owner->Next = bus->Owners;
-    bus->Owners = owner;
+    owner->Next = g_owners;
+    g_owners = owner;
     return OS_EOK;
 }
 
 oserr_t
-PlatformDependencyUnregister(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            hostNode)
+DmDependencyUnregister(
+    _In_ uint32_t hostNode)
 {
-    struct PlatformDependencyOwner** link;
-    struct PlatformDependencyOwner*  owner;
+    struct DmDependencyOwner** link;
+    struct DmDependencyOwner*  owner;
 
     // Walk with a pointer to each link so the matching entry can be unlinked
     // without tracking the previous node separately.
-    for (link = &bus->Owners; *link != NULL; link = &(*link)->Next) {
+    for (link = &g_owners; *link != NULL; link = &(*link)->Next) {
         owner = *link;
         if (owner->Node != hostNode) {
             continue;
@@ -132,7 +143,7 @@ PlatformDependencyUnregister(
         // A prepared device may need its owner long after DevicePrepare
         // returns. Keep the owner registered until every token is released.
         if (owner->Users) {
-            WARNING("PlatformDependencyUnregister: node %u still has %u users (%u)",
+            WARNING("DmDependencyUnregister: node %u still has %u users (%u)",
                     hostNode, owner->Users, OS_EBUSY);
             return OS_EBUSY;
         }

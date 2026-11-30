@@ -14,24 +14,24 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The record of one controller's device, shared by the three files that work
+ * The record of one controller's device, shared by the files that work
  * on it: controller.c (enabling, disabling and ending a controller),
  * clock-owner.c (its clock owner) and gpio.c (its GPIO lines).
  */
 
-#ifndef __DEVICED_PLATFORM_CONTROLLER_RECORD_H__
-#define __DEVICED_PLATFORM_CONTROLLER_RECORD_H__
+#ifndef __DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__
+#define __DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__
 
 #include <firmware/bindings/controllers.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/controller/calls.h>
+#include <dependency/consumer/consumer.h>
+#include <dependency/controller/calls.h>
 
 // Clock controller nodes of one device: its clock node plus routes.
-#define PLATFORM_CONTROLLER_MAX_CLOCK_NODES (1 + FDT_CONTROLLER_MAX_ROUTES)
+#define DM_CONTROLLER_MAX_CLOCK_NODES (1 + FDT_CONTROLLER_MAX_ROUTES)
 
 // Distinct clocks of one clock controller that can be in use at the same time.
-#define PLATFORM_CONTROLLER_MAX_CLOCKS      16
+#define DM_CONTROLLER_MAX_CLOCKS      16
 
 /**
  * @brief Context of one clock dependency owner registration.
@@ -39,68 +39,71 @@
  * only SourceClock of that node is handled, and it is sent to the driver as
  * ControllerClock. Without a route, the consumer's clock cell is sent as is.
  */
-struct PlatformControllerClockNode {
-    struct PlatformController* Controller;
-    uint32_t                   Node;
-    int                        Routed;
-    uint32_t                   SourceClock;
-    uint32_t                   ControllerClock;
+struct DmControllerClockNode {
+    struct DmController* Controller;
+    uint32_t             Node;
+    int                  Routed;
+    uint32_t             SourceClock;
+    uint32_t             ControllerClock;
 };
 
 /**
  * @brief Whether a clock slot is in use, and who started the clock.
  */
-enum PlatformControllerClockSlot {
+enum DmControllerClockSlot {
     // No user. Users is zero. A zeroed controller has only free slots. The
     // first acquire of a clock takes a free slot, and the last release
     // returns it here.
-    PlatformControllerClockFree = 0,
+    DmControllerClockFree = 0,
     // In use. The clock was already running when its first user came, so the
     // last user leaves it running.
-    PlatformControllerClockFoundRunning,
+    DmControllerClockFoundRunning,
     // In use. deviced started the clock for its first user, so the last user
     // stops it again.
-    PlatformControllerClockStarted
+    DmControllerClockStarted
 };
 
 /**
  * @brief Use count of one driver clock, shared by every consumer token.
- * Users is zero exactly when State is PlatformControllerClockFree.
+ * Users is zero exactly when State is DmControllerClockFree.
  */
-struct PlatformControllerClockState {
-    uint32_t                         Clock;
-    uint32_t                         Users;
-    enum PlatformControllerClockSlot State;
+struct DmControllerClockState {
+    uint32_t                   Clock;
+    uint32_t                   Users;
+    enum DmControllerClockSlot State;
 };
 
 /**
  * @brief Whether a controller's device still takes requests.
  */
-enum PlatformControllerState {
+enum DmControllerState {
     // The driver answers the requests sent for the controller.
-    PlatformControllerWorking,
+    DmControllerWorking,
     // The device was removed, or its driver was found gone. No more requests
     // are sent, and the record is freed once no consumer uses it.
-    PlatformControllerEnded
+    DmControllerEnded
 };
 
 /**
  * @brief Record of a device that works as a GPIO and or clock controller.
+ * Next links every record of the machine (controller.c). Consumer is the
+ * controller's device, whose record points back here while this one exists.
  * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
- * PlatformControllerWorking and only ever changes to PlatformControllerEnded.
+ * DmControllerWorking and only ever changes to DmControllerEnded.
  * The record stays at one address, because owner registrations point into it.
  */
-struct PlatformController {
-    struct PlatformEntry*               Entry;
-    struct PlatformControllerTarget     Target;
-    uuid_t                              Principal;
-    uint32_t                            Kinds;
-    enum PlatformControllerState        State;
-    uint32_t                            GpioNode;
-    uint32_t                            GpioUsers;
-    uint32_t                            ClockNodeCount;
-    struct PlatformControllerClockNode  ClockNodes[PLATFORM_CONTROLLER_MAX_CLOCK_NODES];
-    struct PlatformControllerClockState Clocks[PLATFORM_CONTROLLER_MAX_CLOCKS];
+struct DmController {
+    struct DmController*          Next;
+    struct DmDependencyConsumer*  Consumer;
+    struct DmControllerTarget     Target;
+    uuid_t                        Principal;
+    uint32_t                      Kinds;
+    enum DmControllerState        State;
+    uint32_t                      GpioNode;
+    uint32_t                      GpioUsers;
+    uint32_t                      ClockNodeCount;
+    struct DmControllerClockNode  ClockNodes[DM_CONTROLLER_MAX_CLOCK_NODES];
+    struct DmControllerClockState Clocks[DM_CONTROLLER_MAX_CLOCKS];
 };
 
 /**
@@ -114,22 +117,30 @@ struct PlatformController {
  * @return status, unchanged.
  */
 __EXTERN oserr_t
-PlatformControllerEndIfDriverLost(
-    _In_ struct PlatformController* controller,
-    _In_ oserr_t                    status);
+DmControllerEndIfDriverLost(
+    _In_ struct DmController* controller,
+    _In_ oserr_t              status);
 
 /**
  * @brief Find the controller that has GPIO enabled for a node. A controller
  * that has ended is found as well, since its users may still have to leave.
  *
- * @param bus Bus whose devices are searched.
  * @param gpioNode Firmware node offset of the GPIO controller.
  * @return The controller, or NULL when no device has enabled GPIO for the node.
  */
-__EXTERN struct PlatformController*
-PlatformGpioFindController(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            gpioNode);
+__EXTERN struct DmController*
+DmGpioFindController(
+    _In_ uint32_t gpioNode);
+
+/**
+ * @brief Walk the controller records of every bus.
+ *
+ * @param previous NULL for the first record, or the record returned last.
+ * @return The next record, or NULL after the last one.
+ */
+__EXTERN struct DmController*
+DmControllerNext(
+    _In_ struct DmController* previous);
 
 /**
  * @brief Register a clock owner for the clock node and for every clock route
@@ -140,8 +151,8 @@ PlatformGpioFindController(
  * @return OS_EOK, or the error of the registration that failed.
  */
 __EXTERN oserr_t
-PlatformControllerClocksRegister(
-    _In_ struct PlatformController*       controller,
+DmControllerClocksRegister(
+    _In_ struct DmController*             controller,
     _In_ const struct FdtControllerNodes* nodes);
 
 /**
@@ -159,7 +170,7 @@ PlatformControllerClocksRegister(
  *         before it in ClockNodes stay registered.
  */
 __EXTERN oserr_t
-PlatformControllerClocksUnregister(
-    _In_ struct PlatformController* controller);
+DmControllerClocksUnregister(
+    _In_ struct DmController* controller);
 
-#endif //!__DEVICED_PLATFORM_CONTROLLER_RECORD_H__
+#endif //!__DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__

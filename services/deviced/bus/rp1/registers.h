@@ -157,8 +157,10 @@
 #define RP1_CLOCKS_UART_MINIMUM_LENGTH (RP1_CLK_UART_DIV_INT + 4U)
 
 // Clock IDs that a device tree uses to name RP1 clocks, from the Linux device
-// tree header for RP1 clocks (RP1_CLK_SYS, RP1_CLK_UART, RP1_CLK_ETH and
-// RP1_CLK_ETH_TSU).
+// tree header for RP1 clocks (RP1_PLL_SYS_PRI_PH, RP1_CLK_SYS, RP1_CLK_UART,
+// RP1_CLK_ETH and RP1_CLK_ETH_TSU). The phase output of the SYS PLL is the
+// register clock ("apb_pclk") of the UARTs.
+#define RP1_CLOCK_ID_SYS_PHASE    6
 #define RP1_CLOCK_ID_SYS          12
 #define RP1_CLOCK_ID_UART         15
 #define RP1_CLOCK_ID_ETH          16

@@ -29,7 +29,6 @@
 
 #include <bus/platform/records.h>
 #include <bus/platform/lifecycle/collect.h>
-#include <bus/platform/lifecycle/plan.h>
 #include <bus/platform/lifecycle/managed-nodes.h>
 
 struct __PlatformWalk {
@@ -150,11 +149,14 @@ __CollectDevice(
     entry->ParentNode = depth == 1 ? UINT32_MAX : nodes[depth - 1].NodeOffset;
     entry->IsBus = node->IsSimpleBus;
     entry->Bus = walk->Bus;
+    entry->Consumer.Tree = walk->Bus->Tree;
+    entry->Consumer.Node = device.FirmwareNode;
+    entry->Consumer.Name = device.Base.Identification.Description;
 
     // A bus node is never prepared, so only devices get a dependency plan.
     // A plan that does not decode is kept as such, and stops nothing here.
     if (!entry->IsBus) {
-        status = PlatformPlanCollect(entry);
+        status = DmConsumerPlanCollect(&entry->Consumer);
         if (status != OS_EOK) {
             ERROR("__CollectDevice: failed to store the plan of node %u (%s) (%u)",
                   node->NodeOffset, node->Name, status);

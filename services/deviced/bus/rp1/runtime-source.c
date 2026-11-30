@@ -25,8 +25,7 @@
 #include <string.h>
 
 #include "runtime-private.h"
-#include <bus/rp1/ethernet.h>
-#include <bus/rp1/serial.h>
+#include <bus/rp1/child.h>
 
 oserr_t
 Rp1SourceSetTableMask(
@@ -300,12 +299,7 @@ __Rp1ReserveSource(
     // For GEM and the UARTs, the requesting process must prepare the device
     // before reserving a source. Its clock setup stays in use until the
     // source is released.
-    status = Rp1EthernetStatus(child, principal);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = Rp1SerialStatus(child, principal);
+    status = Rp1ChildRequirePrepared(child, principal);
     if (status != OS_EOK) {
         return status;
     }

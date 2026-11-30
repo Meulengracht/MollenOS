@@ -21,6 +21,9 @@ declared in `include/device-bus.h`, and each bus has one file that fills it in:
 - `bus/platform/requests/device.c` for a device tree node.
 - `bus/rp1/child.c` for a device inside the RP1 chip of a Raspberry Pi 5.
 
+A request about the clocks, supplies or stage of a device, or one that makes
+the device a controller, goes on from the bus to `dependency/`.
+
 ## Directories
 
 `main.c` registers the protocols, starts the buses, and retries a startup that
@@ -89,26 +92,38 @@ In `tree/`, each source implements the header with the same name.
 | `function-handlers.c` | Functions that carry a bus of their own. The RP1 is the only one. |
 | `strings.c` | Class names for the log. |
 
+`dependency/` holds what a device needs before its driver can use it, and the
+code that switches it. Every bus uses this folder, because all of them read
+the same device tree. `owners.h` has the locking rule of the folder.
+
+| Files | What they hold |
+|---|---|
+| `owners.c` | The owners that have registered for a node, for the whole machine, and the dependency lock. `owners.h` declares this list and the operations an owner provides. |
+| `consumer/consumer.h` | The record of one device's dependencies. A bus keeps one inside its own record of the device. |
+| `consumer/plan.c` | The dependencies of a device, decoded once. |
+| `consumer/prepare.c` | `DevicePrepare`, `DeviceStart` and `DeviceStop`: acquiring and releasing the dependencies. |
+| `consumer/waiting.c` | Decides whether a device must wait because a dependency has no owner. |
+| `consumer/clock.c`, `consumer/supply.c` | What a driver asks about the clocks and supplies of its own device. |
+| `controller/controller.c` | A device that works as a GPIO or clock controller for others. `record.h` is its record, for this folder only. |
+| `controller/clock-owner.c`, `controller/gpio.c` | The clock owner and the GPIO lines that such a controller offers inside deviced. They change the hardware. |
+| `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines and the clock owner reach the driver only through it. |
+
 `bus/platform/` handles the devices that the device tree describes directly.
 Code outside the folder includes only `platform.h`. `records.h` holds the
 records of the bus and of each device, and the locking rule of the folder. The
-sources sit in four folders by role.
+sources sit in three folders by role.
 
 | Files | What they hold |
 |---|---|
 | `lifecycle/startup.c` | The one platform bus. Startup enters here. |
 | `lifecycle/bus.c` | Creates, publishes and destroys the bus. |
 | `lifecycle/collect.c`, `lifecycle/managed-nodes.c` | One record per device node, and the nodes that are left to other code. |
-| `lifecycle/plan.c` | The dependencies of each device, decoded once. |
-| `lifecycle/waiting.c` | Holds a device back from its driver while a dependency has no owner. |
+| `lifecycle/waiting.c` | Holds a device back from its driver while a dependency has no owner, and hands it over once the owner registers. |
 | `requests/device.c` | The requests for one device. It takes the bus lock and sorts each request to its handler. |
-| `requests/prepare.c` | `DevicePrepare`, `DeviceStart` and `DeviceStop`. |
-| `requests/clock.c`, `requests/supply.c`, `requests/ethernet.c`, `requests/interrupts.c`, `requests/dma.c` | What a driver asks about the clocks, supplies, Ethernet port, interrupts and DMA of its own device. |
-| `owners/dependency.c` | The owners that have registered for a node. `owner-list.h` is the part for callers that already hold the bus lock. |
+| `requests/prepare.c` | What the bus adds to `DevicePrepare`, `DeviceStart` and `DeviceStop`: the DMA and interrupt users that must be gone first. |
+| `requests/ethernet.c`, `requests/interrupts.c`, `requests/dma.c` | What a driver asks about the Ethernet port, interrupts and DMA of its own device. |
 | `owners/regulator.c` | The supply owners of `regulator-fixed` and `regulator-gpio` nodes. They change the hardware. |
-| `controller/controller.c` | A device that works as a GPIO or clock controller for others. `record.h` is its record, for this folder only. |
-| `controller/clock-owner.c`, `controller/gpio.c` | The clock owner and the GPIO lines that such a controller offers inside deviced. They change the hardware. |
-| `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines and the clock owner reach the driver only through it. |
+| `owners/pins.c` | The pin state owners of the BCM2712 pin controllers. They change no hardware. |
 
 `bus/rp1/` handles the RP1, a PCI function that holds platform devices.
 
@@ -116,13 +131,18 @@ sources sit in four folders by role.
 |---|---|
 | `rp1.h` | The PCI function handler of the RP1. This is the only header that code outside `bus/rp1` includes. |
 | `bus.h` | The records of the bus and of its children. |
-| `registers.h` | The hardware constants of the chip: its PCI identity, the interrupt registers, and the clock, PLL, GPIO and pad registers used by the Ethernet setup. |
+| `registers.h` | The hardware constants of the chip: its PCI identity, the interrupt registers, and the clock, PLL, GPIO and pad registers used by the owners below. |
 | `rp1.c` | Finds the children of the RP1 and attaches to its PCI function. |
 | `publish.c` | Registers each child with the registry. |
-| `child.c`, `child-resources.c` | The requests for one child. |
+| `child.c`, `child-resources.c` | The requests for one child. Preparation goes on to `dependency/`. |
+| `clocks.c` | The owner of the RP1 clock block. It starts the UART and Ethernet clocks. It changes the hardware. |
+| `pins.c` | The owner of the pin states of the RP1 GPIO block. It gives the UART0 lines their function. It changes the hardware. |
+| `steps.c` | The register steps both owners are made of: map, apply and restore. |
+| `serial.c` | The checks of a UART's device tree node before it is prepared. |
 | `runtime.c`, `runtime-pci.c`, `runtime-source.c` | Starts and stops the chip, its MSI-X messages and the interrupt source of each child. |
 | `interrupt.c`, `completion.c` | The interrupt controller inside the RP1, and the acknowledge that ends a level interrupt of a child. |
-| `dma.c`, `ethernet.c` | DMA address rules and the Ethernet port. |
+| `dma.c` | DMA address rules. |
+| `ethernet.c` | The checks of the Ethernet port's device tree node, and the reset pulse for its PHY. |
 
 `bus/legacy/fixed.c` adds the PS/2 controller of a PC, which no bus reports.
 It is a startup step of its own.
@@ -138,10 +158,13 @@ Publication. Handing device records to the registry. Devices are published in
 groups, and no driver is bound until the whole group is registered.
 
 Dependency. Something a device needs before its driver can use it: a clock, a
-supply, a reset line. `bus/platform/owners/dependency.h` defines this word and the
+supply, a reset line. `dependency/owners.h` defines this word and the
 five after it.
 
 Owner. The code that switches the dependencies of one device tree node.
+
+Consumer. A device that needs dependencies. `dependency/consumer/consumer.h`
+is its record.
 
 Token. What an owner hands out for one device's use of one dependency.
 
@@ -161,13 +184,13 @@ firmware leaves behind, which is the device tree or the ACPI tables. The driver
 for the VideoCore firmware of a Raspberry Pi is a different thing and lives in
 `modules/platform/rpi-firmware`.
 
-Clocks and supplies each have two files in `bus/platform/`. The folder says
-which is which. `requests/clock.c` and `requests/supply.c` answer a driver
-that asks about the clocks and supplies of its own device.
-`controller/clock-owner.c` and `owners/regulator.c` are owners, and they
-change the hardware.
+Clocks and supplies each have two files. The folder says which is which.
+`dependency/consumer/clock.c` and `dependency/consumer/supply.c` answer a
+driver that asks about the clocks and supplies of its own device.
+`dependency/controller/clock-owner.c` and `bus/platform/owners/regulator.c`
+are owners, and they change the hardware.
 
-`owners/pins.c` is the one owner that changes no hardware. Vali has no driver
+`bus/platform/owners/pins.c` is the one owner that changes no hardware. Vali has no driver
 for the BCM2712 pin controllers, so it accepts only the pin states that may
 stay as the boot firmware set them: the pulls of the eMMC pads. See
 [docs/bcm2712-gpio-and-pins.md](../../docs/bcm2712-gpio-and-pins.md).
@@ -177,6 +200,7 @@ stay as the boot firmware set them: the pulls of the eMMC pads. See
 A source file is named after the header it implements or after the prefix of
 the functions in it. `bar-resources.c` and `bar-assignment.c` implement
 `bars.h`. The `PlatformWaiting` functions are in `lifecycle/waiting.c`. The
+files in `dependency/consumer/` all implement `consumer.h`. The
 PCI discovery files are named after the method they hold, and declare their
 functions in `discovery-private.h`. Where a bus has many files, as
 `bus/platform/` does, the folder of a file names its role.
@@ -191,6 +215,7 @@ Startup enters each bus through one function: `PciRecoverAndRepublish` in
 - [docs/device-controllers.md](../../docs/device-controllers.md): controller drivers.
 - [docs/device-supplies.md](../../docs/device-supplies.md): supplies and regulators.
 - [docs/rp1.md](../../docs/rp1.md): the RP1.
+- [docs/rp1-controllers-design.md](../../docs/rp1-controllers-design.md): a proposal to serve the RP1 clocks, GPIO lines and pin states through owners.
 - [docs/bcm2712-pcie.md](../../docs/bcm2712-pcie.md): the PCI host of the Raspberry Pi 5.
 - [modules/platform/rpi-firmware/README.md](../../modules/platform/rpi-firmware/README.md): the firmware driver that deviced uses as a GPIO and clock controller.
 - [modules/platform/brcmstb-gpio/README.md](../../modules/platform/brcmstb-gpio/README.md): the BCM2712 GPIO block driver that deviced uses as a GPIO controller.

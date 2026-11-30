@@ -39,16 +39,17 @@
  * - SelectorState says whether deviced has selected a voltage on the selector
  *   line of a GPIO regulator.
  *
- * Every callback runs with the platform bus lock held. Delays are waited out
- * with that lock held as well, which blocks other device requests for as long
- * as the firmware description asks. The bundled trees use at most 5 ms.
+ * Every callback runs with the dependency lock held, and the lock of the
+ * consumer's bus as well. Delays are waited out with those locks held, which
+ * blocks other device requests for as long as the firmware description asks.
+ * The bundled trees use at most 5 ms.
  *
  * Error codes: OS_ENOTSUPPORTED from a switch-off, a voltage read or a
  * voltage selection means only what docs/device-supplies.md says. The
  * regulator is always on or has no enable line, or the firmware description
  * does not offer that operation or voltage. Only this file decides that, from
  * the description. A failed GPIO request underneath is a failure whatever its
- * code, so PlatformOwnerDriverResult turns OS_ENOTSUPPORTED from the GPIO
+ * code, so DmOwnerDriverResult turns OS_ENOTSUPPORTED from the GPIO
  * layer into OS_EDEVFAULT. Every other code is passed on as it is.
  */
 
@@ -58,9 +59,10 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include <dependency/controller/gpio.h>
+#include <dependency/owners.h>
+
 #include <bus/platform/records.h>
-#include <bus/platform/owners/owner-list.h>
-#include <bus/platform/controller/gpio.h>
 #include <bus/platform/owners/regulator.h>
 #include <time-point.h>
 
@@ -113,7 +115,6 @@ enum PlatformRegulatorOffTime {
  */
 struct PlatformRegulator {
     struct PlatformRegulator*      Next;
-    struct PlatformBus*            Bus;
     uint32_t                       Node;
     const char*                    Name;
     struct FdtRegulator            Description;
@@ -189,22 +190,21 @@ __RegulatorDriveLine(
     // The first use sets the direction together with the level. Later uses
     // only change the level. The caller records the new state on success.
     if (!directionSet) {
-        status = PlatformGpioSetDirection(
-            regulator->Bus,
+        status = DmGpioSetDirection(
             line->Line.Controller,
             line->Line.Line,
-            PLATFORM_GPIO_OUTPUT,
+            DM_GPIO_OUTPUT,
             value
         );
         if (status != OS_EOK) {
-            return PlatformOwnerDriverResult(status);
+            return DmOwnerDriverResult(status);
         }
         return OS_EOK;
     }
 
-    status = PlatformGpioSetValue(regulator->Bus, line->Line.Controller, line->Line.Line, value);
+    status = DmGpioSetValue(line->Line.Controller, line->Line.Line, value);
     if (status != OS_EOK) {
-        return PlatformOwnerDriverResult(status);
+        return DmOwnerDriverResult(status);
     }
     return OS_EOK;
 }
@@ -336,12 +336,12 @@ __RegulatorAccepts(
     }
 
     if (regulator->Description.Enable.Present &&
-        !PlatformGpioIsReady(regulator->Bus, regulator->Description.Enable.Line.Controller)) {
+        !DmGpioIsReady(regulator->Description.Enable.Line.Controller)) {
         return 0;
     }
 
     if (regulator->Description.Selector.Present &&
-        !PlatformGpioIsReady(regulator->Bus, regulator->Description.Selector.Line.Controller)) {
+        !DmGpioIsReady(regulator->Description.Selector.Line.Controller)) {
         return 0;
     }
     return 1;
@@ -352,10 +352,10 @@ __RegulatorRemoveGpioUsers(
     _In_ struct PlatformRegulator* regulator)
 {
     if (regulator->Description.Enable.Present) {
-        PlatformGpioRemoveUser(regulator->Bus, regulator->Description.Enable.Line.Controller);
+        DmGpioRemoveUser(regulator->Description.Enable.Line.Controller);
     }
     if (regulator->Description.Selector.Present) {
-        PlatformGpioRemoveUser(regulator->Bus, regulator->Description.Selector.Line.Controller);
+        DmGpioRemoveUser(regulator->Description.Selector.Line.Controller);
     }
 }
 
@@ -366,7 +366,7 @@ __RegulatorAddGpioUsers(
     oserr_t status;
 
     if (regulator->Description.Enable.Present) {
-        status = PlatformGpioAddUser(regulator->Bus, regulator->Description.Enable.Line.Controller);
+        status = DmGpioAddUser(regulator->Description.Enable.Line.Controller);
         if (status != OS_EOK) {
             ERROR("__RegulatorAddGpioUsers: regulator %s enable line controller is unavailable (%u)",
                   regulator->Name, status);
@@ -375,12 +375,12 @@ __RegulatorAddGpioUsers(
     }
 
     if (regulator->Description.Selector.Present) {
-        status = PlatformGpioAddUser(regulator->Bus, regulator->Description.Selector.Line.Controller);
+        status = DmGpioAddUser(regulator->Description.Selector.Line.Controller);
         if (status != OS_EOK) {
             ERROR("__RegulatorAddGpioUsers: regulator %s selector line controller is unavailable (%u)",
                   regulator->Name, status);
             if (regulator->Description.Enable.Present) {
-                PlatformGpioRemoveUser(regulator->Bus, regulator->Description.Enable.Line.Controller);
+                DmGpioRemoveUser(regulator->Description.Enable.Line.Controller);
             }
             return status;
         }
@@ -460,7 +460,7 @@ __RegulatorRelease(
         if (status != OS_EOK) {
             // A gone GPIO controller can no longer switch anything. Finish the
             // release so the device can stop. Other errors keep the token.
-            if (PlatformGpioIsReady(regulator->Bus, regulator->Description.Enable.Line.Controller)) {
+            if (DmGpioIsReady(regulator->Description.Enable.Line.Controller)) {
                 return status;
             }
             WARNING("__RegulatorRelease: regulator %s is released without switching it off", regulator->Name);
@@ -583,16 +583,15 @@ __RegulatorVoltage(
 
     // Nothing selected a voltage yet. Read the selector line and look its
     // logical value up in the states table.
-    status = PlatformGpioGetValue(
-        regulator->Bus,
+    status = DmGpioGetValue(
         description->Selector.Line.Controller,
         description->Selector.Line.Line,
         &level
     );
     if (status != OS_EOK) {
         ERROR("__RegulatorVoltage: regulator %s selector line could not be read (GPIO %u, returned %u)",
-              regulator->Name, status, PlatformOwnerDriverResult(status));
-        return PlatformOwnerDriverResult(status);
+              regulator->Name, status, DmOwnerDriverResult(status));
+        return DmOwnerDriverResult(status);
     }
 
     value = level ^ (uint32_t)description->Selector.ActiveLow;
@@ -673,7 +672,7 @@ __RegulatorSetVoltage(
     return __RegulatorWaitUs(regulator, description->SettlingTimeUs);
 }
 
-static const struct PlatformDependencyOperations g_regulatorOperations = {
+static const struct DmDependencyOperations g_regulatorOperations = {
     .Acquire = __RegulatorAcquire,
     .Release = __RegulatorRelease,
     .Accepts = __RegulatorAccepts,
@@ -722,7 +721,6 @@ __RegulatorVisit(
         return;
     }
 
-    regulator->Bus = walk->Bus;
     regulator->Node = node->NodeOffset;
     regulator->Name = node->Name;
     regulator->Description = description;
@@ -732,7 +730,9 @@ __RegulatorVisit(
     }
 
     usched_mtx_lock(&walk->Bus->Lock);
-    status = PlatformDependencyRegister(walk->Bus, node->NodeOffset, &g_regulatorOperations, regulator);
+    DmDependencyLock();
+    status = DmDependencyRegister(node->NodeOffset, &g_regulatorOperations, regulator);
+    DmDependencyUnlock();
     if (status == OS_EOK) {
         regulator->Next = walk->Bus->Regulators;
         walk->Bus->Regulators = regulator;
@@ -783,7 +783,7 @@ PlatformRegulatorsRemove(
 
     while (bus->Regulators != NULL) {
         regulator = bus->Regulators;
-        status = PlatformDependencyUnregister(bus, regulator->Node);
+        status = DmDependencyUnregister(regulator->Node);
         if (status != OS_EOK) {
             ERROR("PlatformRegulatorsRemove: regulator %s could not be unregistered (%u)",
                   regulator->Name, status);

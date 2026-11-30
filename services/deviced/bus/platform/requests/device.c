@@ -16,11 +16,12 @@
  *
  * The device operations of a platform device, which the device manager calls
  * for each request to the device. __PlatformControl takes the bus lock and
- * sorts a request to the file that handles it: clock.c, supply.c, ethernet.c,
- * interrupts.c or prepare.c in this folder, or controller/controller.c. The
- * device's resources and its firmware node description are answered here.
- * PlatformBusPublish (lifecycle/bus.c) registers every device with these
- * operations.
+ * sorts a request to the file that handles it: ethernet.c, interrupts.c or
+ * prepare.c in this folder, or the clock, supply and controller requests of
+ * the dependency layer (services/deviced/dependency), which run with the
+ * dependency lock held as well. The device's resources and its firmware node
+ * description are answered here. PlatformBusPublish (lifecycle/bus.c)
+ * registers every device with these operations.
  */
 
 #include <ddk/utils.h>
@@ -29,15 +30,17 @@
 #include <firmware/tree/node.h>
 #include <string.h>
 
+#include <dependency/consumer/consumer.h>
+#include <dependency/controller/controller.h>
+#include <dependency/owners.h>
+
 #include <bus/platform/records.h>
-#include <bus/platform/requests/clock.h>
-#include <bus/platform/controller/controller.h>
+#include <bus/platform/lifecycle/waiting.h>
 #include <bus/platform/requests/device.h>
 #include <bus/platform/requests/dma.h>
 #include <bus/platform/requests/ethernet.h>
 #include <bus/platform/requests/interrupts.h>
 #include <bus/platform/requests/prepare.h>
-#include <bus/platform/requests/supply.h>
 
 static oserr_t
 __PlatformAddReference(
@@ -74,8 +77,10 @@ __PlatformRelease(
     // controller, end that now, so no more requests go to its driver. Then
     // release what a driver that never called DeviceStop left prepared.
     usched_mtx_lock(&entry->Bus->Lock);
-    PlatformControllerEnd(entry);
+    DmDependencyLock();
+    DmControllerEnd(&entry->Consumer);
     PlatformPreparationEnd(entry);
+    DmDependencyUnlock();
     usched_mtx_unlock(&entry->Bus->Lock);
 
     // Saved IDs and I/O handles stay with the bus until PlatformBusDestroy succeeds.
@@ -217,6 +222,72 @@ __PlatformSetStage(
     );
 }
 
+// Passes a controller request on to the dependency layer. When a device
+// has become a controller, the devices that only waited for its owners can
+// go to their drivers.
+static oserr_t
+__PlatformController(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    enum OSIOCtlRequest   request,
+    _In_    void*                 buffer,
+    _In_    size_t                length)
+{
+    oserr_t status;
+
+    // DmControllerControl logs its own failures.
+    status = DmControllerControl(&entry->Consumer, entry->DeviceId, principal, request, buffer, length);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
+        PlatformWaitingRelease(entry->Bus);
+    }
+    return OS_EOK;
+}
+
+// Runs a request that reaches the dependency layer: a stage change, a clock,
+// supply or controller request, or a PHY reset, which checks the stage. The
+// dependency lock is held for the request. Afterwards, controllers that
+// ended and have no users left are freed.
+static oserr_t
+__PlatformDependencyRequest(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    enum OSIOCtlRequest   request,
+    _InOut_ void*                 buffer,
+    _In_    size_t                length)
+{
+    oserr_t status;
+
+    DmDependencyLock();
+    switch (request) {
+        case OSIOCTLREQUEST_SUPPLY_CONTROL:
+            status = DmConsumerSupplyControl(&entry->Consumer, principal, buffer, length);
+            break;
+        case OSIOCTLREQUEST_CLOCK_RATE:
+            status = DmConsumerClockRate(&entry->Consumer, principal, buffer, length);
+            break;
+        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
+            status = PlatformEthernetReset(entry, principal, buffer, length);
+            break;
+        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
+            status = __PlatformSetStage(entry, principal, buffer, length);
+            break;
+        // The two controller requests.
+        default:
+            status = __PlatformController(entry, principal, request, buffer, length);
+            break;
+    }
+
+    // Preparing or stopping a device may have ended a controller whose driver
+    // stopped answering. Free such records once their last user is gone.
+    DmControllerCollect();
+    DmDependencyUnlock();
+    return status;
+}
+
 // Sorts a request to its handler. Call with the bus lock held. Each handler
 // checks its own buffer size before reading the contents.
 static oserr_t
@@ -235,21 +306,17 @@ __PlatformRequest(
         // Like the Ethernet configuration, this reads firmware data only.
         case OSIOCTLREQUEST_FIRMWARE_NODE:
             return __PlatformFirmwareNode(entry, buffer, length);
-        case OSIOCTLREQUEST_SUPPLY_CONTROL:
-            return PlatformSupplyControl(entry, principal, buffer, length);
-        case OSIOCTLREQUEST_CLOCK_RATE:
-            return PlatformClockRate(entry, principal, buffer, length);
-        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
-            return PlatformEthernetReset(entry, principal, buffer, length);
-        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
-            return __PlatformSetStage(entry, principal, buffer, length);
         case OSIOCTLREQUEST_INTERRUPT_QUERY:
             return PlatformInterruptQuery(entry, buffer, length);
         case OSIOCTLREQUEST_INTERRUPT_CONTROL:
             return PlatformInterruptControl(entry, principal, buffer, length);
+        case OSIOCTLREQUEST_SUPPLY_CONTROL:
+        case OSIOCTLREQUEST_CLOCK_RATE:
+        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
+        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
         case OSIOCTLREQUEST_CONTROLLER_ENABLE:
         case OSIOCTLREQUEST_CONTROLLER_DISABLE:
-            return PlatformControllerControl(entry, principal, request, buffer, length);
+            return __PlatformDependencyRequest(entry, principal, request, buffer, length);
         default:
             TRACE("__PlatformRequest: node %u request %u is not supported",
                   entry->Firmware.FirmwareNode, request);
@@ -258,8 +325,7 @@ __PlatformRequest(
 }
 
 // Runs a device request under the bus lock. Requests are refused while the
-// bus is being removed. Afterwards, controllers that ended and have no users
-// left are freed.
+// bus is being removed.
 static oserr_t
 __PlatformControl(
     _In_    void*               context,
@@ -282,10 +348,6 @@ __PlatformControl(
     } else {
         status = __PlatformRequest(entry, principal, request, buffer, length);
     }
-
-    // Preparing or stopping a device may have ended a controller whose driver
-    // stopped answering. Free such records once their last user is gone.
-    PlatformControllerCollect(bus);
     usched_mtx_unlock(&bus->Lock);
     return status;
 }

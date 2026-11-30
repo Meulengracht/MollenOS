@@ -23,21 +23,19 @@
  * for that node. Values are wire levels, 0 or 1. Callers apply the active-low
  * flag from the firmware reference themselves.
  *
- * Every function must be called with the platform bus lock held. That is the
+ * Every function must be called with the dependency lock held. That is the
  * normal case, because dependency owner callbacks already run under it. The
- * driver call waits up to PLATFORM_CONTROLLER_CALL_DEADLINE_MS.
+ * driver call waits up to DM_CONTROLLER_CALL_DEADLINE_MS.
  */
 
-#ifndef __DEVICED_PLATFORM_CONTROLLER_GPIO_H__
-#define __DEVICED_PLATFORM_CONTROLLER_GPIO_H__
+#ifndef __DEVICED_DEPENDENCY_CONTROLLER_GPIO_H__
+#define __DEVICED_DEPENDENCY_CONTROLLER_GPIO_H__
 
 #include <os/osdefs.h>
 
-struct PlatformBus;
-
-// Line directions for PlatformGpioSetDirection.
-#define PLATFORM_GPIO_INPUT  1
-#define PLATFORM_GPIO_OUTPUT 2
+// Line directions for DmGpioSetDirection.
+#define DM_GPIO_INPUT  1
+#define DM_GPIO_OUTPUT 2
 
 // The functions below return these local errors besides the driver's result:
 // OS_ENOENT when no GPIO controller is enabled for the node.
@@ -48,36 +46,33 @@ struct PlatformBus;
 // OS_ETIMEOUT when the driver did not answer in time.
 // OS_EINVALPARAMS for a value other than 0 or 1, or an unknown direction.
 // The driver's own result is passed on unchanged, OS_ENOTSUPPORTED included.
-// A dependency owner passes it on through PlatformOwnerDriverResult
+// A dependency owner passes it on through DmOwnerDriverResult
 // (owners/dependency.h), which turns OS_ENOTSUPPORTED into OS_EDEVFAULT.
 
 /**
- * @brief Set a line's direction. For PLATFORM_GPIO_OUTPUT, value is driven
+ * @brief Set a line's direction. For DM_GPIO_OUTPUT, value is driven
  * before or as the line becomes an output.
  *
- * @param bus Platform bus. The caller holds its lock.
  * @param controller Firmware node offset of the GPIO controller.
  * @param line Line number local to the controller.
- * @param direction PLATFORM_GPIO_INPUT or PLATFORM_GPIO_OUTPUT.
+ * @param direction DM_GPIO_INPUT or DM_GPIO_OUTPUT.
  * @param value Initial output level, 0 or 1. Must be 0 for an input.
  */
 __EXTERN oserr_t
-PlatformGpioSetDirection(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            controller,
-    _In_ uint32_t            line,
-    _In_ uint32_t            direction,
-    _In_ uint32_t            value);
+DmGpioSetDirection(
+    _In_ uint32_t controller,
+    _In_ uint32_t line,
+    _In_ uint32_t direction,
+    _In_ uint32_t value);
 
 /**
  * @brief Drive an output line to 0 or 1.
  */
 __EXTERN oserr_t
-PlatformGpioSetValue(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            controller,
-    _In_ uint32_t            line,
-    _In_ uint32_t            value);
+DmGpioSetValue(
+    _In_ uint32_t controller,
+    _In_ uint32_t line,
+    _In_ uint32_t value);
 
 /**
  * @brief Read a line's present level, 0 or 1.
@@ -85,11 +80,10 @@ PlatformGpioSetValue(
  * @param value Receives the level on success. Unchanged on failure.
  */
 __EXTERN oserr_t
-PlatformGpioGetValue(
-    _In_  struct PlatformBus* bus,
-    _In_  uint32_t            controller,
-    _In_  uint32_t            line,
-    _Out_ uint32_t*           value);
+DmGpioGetValue(
+    _In_  uint32_t  controller,
+    _In_  uint32_t  line,
+    _Out_ uint32_t* value);
 
 /**
  * @brief Check whether a GPIO controller is enabled for a node and has not ended.
@@ -99,30 +93,27 @@ PlatformGpioGetValue(
  * @return Nonzero when requests for the node reach a driver.
  */
 __EXTERN int
-PlatformGpioIsReady(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            controller);
+DmGpioIsReady(
+    _In_ uint32_t controller);
 
 /**
  * @brief Record that a dependency owner relies on a GPIO controller.
  * DeviceControllerDisable for GPIO fails with OS_EBUSY while users remain.
- * Call this from Acquire and PlatformGpioRemoveUser from Release.
+ * Call this from Acquire and DmGpioRemoveUser from Release.
  *
  * @return OS_EOK, OS_ENOENT without an enabled GPIO controller, or
  *         OS_ENOTCONNECTED when it has ended.
  */
 __EXTERN oserr_t
-PlatformGpioAddUser(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            controller);
+DmGpioAddUser(
+    _In_ uint32_t controller);
 
 /**
- * @brief Drop one user added by PlatformGpioAddUser. Works after the
+ * @brief Drop one user added by DmGpioAddUser. Works after the
  * controller has ended, so consumers can always finish their cleanup.
  */
 __EXTERN void
-PlatformGpioRemoveUser(
-    _In_ struct PlatformBus* bus,
-    _In_ uint32_t            controller);
+DmGpioRemoveUser(
+    _In_ uint32_t controller);
 
-#endif //!__DEVICED_PLATFORM_CONTROLLER_GPIO_H__
+#endif //!__DEVICED_DEPENDENCY_CONTROLLER_GPIO_H__

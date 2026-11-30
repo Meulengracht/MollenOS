@@ -24,11 +24,13 @@
  *   forwards to the driver through the clock controller contract
  *   (clock-owner.c),
  * - forwards GPIO line requests from inside deviced to the driver through
- *   the GPIO controller contract (gpio.h and gpio.c),
- * - hands devices that waited for these owners to their drivers.
+ *   the GPIO controller contract (gpio.h and gpio.c).
  *
- * Requests to the driver
- * wait for the answer with that lock held, see calls.c.
+ * The bus of the controller's device then hands the devices that waited for
+ * these owners to their drivers.
+ *
+ * Every function here runs with the dependency lock held. Requests to the
+ * driver wait for the answer with that lock held, see calls.c.
  */
 
 #include <ddk/devices/controller.h>
@@ -38,36 +40,60 @@
 #include <firmware/bindings/controllers.h>
 #include <stdlib.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/controller/controller.h>
-#include <bus/platform/controller/record.h>
-#include <bus/platform/owners/owner-list.h>
-#include <bus/platform/requests/prepare.h>
-#include <bus/platform/lifecycle/waiting.h>
+#include <dependency/consumer/consumer.h>
+#include <dependency/controller/controller.h>
+#include <dependency/controller/record.h>
+#include <dependency/owners.h>
 
 _Static_assert(DRIVER_MAX_CLOCK_ROUTES <= FDT_CONTROLLER_MAX_ROUTES,
     "every manifest clock route must fit the controller's clock nodes");
 _Static_assert(DRIVER_MAX_CONTROLLER_COMPATIBLES <= FDT_CONTROLLER_MAX_COMPATIBLES,
     "every manifest controller compatible must fit the controller rules");
 
+// Every controller record, of every bus. A record is added when it is
+// created and taken out when it is freed.
+static struct DmController* g_controllers;
+
+struct DmController*
+DmControllerNext(
+    _In_ struct DmController* previous)
+{
+    return previous == NULL ? g_controllers : previous->Next;
+}
+
+// Takes a record out of g_controllers. The caller frees it.
+static void
+__ControllerUnlink(
+    _In_ struct DmController* controller)
+{
+    struct DmController** link;
+
+    for (link = &g_controllers; *link != NULL; link = &(*link)->Next) {
+        if (*link == controller) {
+            *link = controller->Next;
+            return;
+        }
+    }
+}
+
 static void
 __ControllerEnd(
-    _In_ struct PlatformController* controller,
-    _In_ const char*                reason)
+    _In_ struct DmController* controller,
+    _In_ const char*          reason)
 {
-    if (controller->State == PlatformControllerEnded) {
+    if (controller->State == DmControllerEnded) {
         return;
     }
 
-    controller->State = PlatformControllerEnded;
+    controller->State = DmControllerEnded;
     WARNING("Platform: %s no longer works as a controller: %s",
-            controller->Entry->Firmware.Base.Identification.Description, reason);
+            controller->Consumer->Name, reason);
 }
 
 oserr_t
-PlatformControllerEndIfDriverLost(
-    _In_ struct PlatformController* controller,
-    _In_ oserr_t                    status)
+DmControllerEndIfDriverLost(
+    _In_ struct DmController* controller,
+    _In_ oserr_t              status)
 {
     // A request that could not reach the driver means the driver is gone.
     // deviced has no other notice of driver exit, so end the controller now
@@ -80,38 +106,39 @@ PlatformControllerEndIfDriverLost(
 
 static uint32_t
 __ControllerUsers(
-    _In_ struct PlatformController* controller)
+    _In_ struct DmController* controller)
 {
     uint32_t users = controller->GpioUsers;
 
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        users += PlatformDependencyUsers(controller->Entry->Bus, controller->ClockNodes[i].Node);
+        users += DmDependencyUsers(controller->ClockNodes[i].Node);
     }
     return users;
 }
 
 // Frees a controller record once none of its clock nodes is registered.
 // A registration points into the record. When one stays registered, the
-// record is kept on its entry as an ended controller. No request is sent
-// for an ended controller, and PlatformControllerCollect frees it
+// record is kept on its device as an ended controller. No request is sent
+// for an ended controller, and DmControllerCollect frees it
 // once its last user has left.
 static oserr_t
 __ControllerFree(
-    _In_ struct PlatformController* controller)
+    _In_ struct DmController* controller)
 {
-    struct PlatformEntry* entry = controller->Entry;
-    oserr_t               status;
+    struct DmDependencyConsumer* consumer = controller->Consumer;
+    oserr_t                      status;
 
-    status = PlatformControllerClocksUnregister(controller);
+    status = DmControllerClocksUnregister(controller);
     if (status != OS_EOK) {
         ERROR("__ControllerFree: node %u keeps its controller record, %u clock nodes are still registered (%u)",
-              entry->Firmware.FirmwareNode, controller->ClockNodeCount, status);
-        entry->Controller = controller;
+              consumer->Node, controller->ClockNodeCount, status);
+        consumer->Controller = controller;
         __ControllerEnd(controller, "its clock nodes could not be unregistered");
         return status;
     }
 
-    entry->Controller = NULL;
+    consumer->Controller = NULL;
+    __ControllerUnlink(controller);
     free(controller);
     return OS_EOK;
 }
@@ -130,7 +157,7 @@ struct __ControllerManifest {
 
 static oserr_t
 __ControllerManifest(
-    _In_  struct PlatformEntry*        entry,
+    _In_  struct DmDependencyConsumer* consumer,
     _In_  uuid_t                       driverHandle,
     _Out_ struct __ControllerManifest* manifest)
 {
@@ -139,11 +166,11 @@ __ControllerManifest(
 
     // The rules come from the manifest of the driver the device record
     // names, never from the request. The lookup takes a lock of its own that
-    // is safe to take with the bus lock held.
+    // is safe to take with a bus lock and the dependency lock held.
     status = DmDriverControllerManifest(driverHandle, keys);
     if (status != OS_EOK) {
         ERROR("__ControllerManifest: node %u driver %u manifest could not be read (%u)",
-              entry->Firmware.FirmwareNode, driverHandle, status);
+              consumer->Node, driverHandle, status);
         return status;
     }
 
@@ -173,17 +200,17 @@ __ControllerManifest(
 // was freed.
 static oserr_t
 __ControllerCheckExisting(
-    _In_    struct PlatformEntry*       entry,
-    _InOut_ struct PlatformController** controller,
-    _In_    uint32_t                    kinds)
+    _In_    struct DmDependencyConsumer* consumer,
+    _InOut_ struct DmController**        controller,
+    _In_    uint32_t                     kinds)
 {
     oserr_t status;
 
     // An ended record is replaced, but only once nothing uses it.
-    if (*controller != NULL && (*controller)->State == PlatformControllerEnded) {
+    if (*controller != NULL && (*controller)->State == DmControllerEnded) {
         if (__ControllerUsers(*controller) != 0) {
             WARNING("__ControllerCheckExisting: node %u still has users of its ended controller (%u)",
-                    entry->Firmware.FirmwareNode, OS_EBUSY);
+                    consumer->Node, OS_EBUSY);
             return OS_EBUSY;
         }
 
@@ -196,7 +223,7 @@ __ControllerCheckExisting(
 
     if (*controller != NULL && ((*controller)->Kinds & kinds) != 0) {
         WARNING("__ControllerCheckExisting: node %u already has kinds 0x%x enabled (%u)",
-                entry->Firmware.FirmwareNode, (*controller)->Kinds & kinds, OS_EEXISTS);
+                consumer->Node, (*controller)->Kinds & kinds, OS_EEXISTS);
         return OS_EEXISTS;
     }
     return OS_EOK;
@@ -207,12 +234,13 @@ __ControllerCheckExisting(
 // another device enables already. Changes nothing.
 static oserr_t
 __ControllerFindNodes(
-    _In_  struct PlatformEntry*            entry,
-    _In_  uuid_t                           principal,
-    _In_  const struct PlatformController* controller,
-    _In_  uint32_t                         kinds,
-    _Out_ uuid_t*                          driverHandle,
-    _Out_ struct FdtControllerNodes*       nodes)
+    _In_  struct DmDependencyConsumer* consumer,
+    _In_  uuid_t                       deviceId,
+    _In_  uuid_t                       principal,
+    _In_  const struct DmController*   controller,
+    _In_  uint32_t                     kinds,
+    _Out_ uuid_t*                      driverHandle,
+    _Out_ struct FdtControllerNodes*   nodes)
 {
     struct __ControllerManifest manifest;
     oserr_t                     status;
@@ -223,33 +251,33 @@ __ControllerFindNodes(
     if (controller != NULL) {
         *driverHandle = controller->Target.DriverHandle;
     } else {
-        status = DmDeviceGetDriver(entry->DeviceId, principal, driverHandle);
+        status = DmDeviceGetDriver(deviceId, principal, driverHandle);
         if (status != OS_EOK) {
             ERROR("__ControllerFindNodes: node %u driver endpoint lookup failed (%u)",
-                  entry->Firmware.FirmwareNode, status);
+                  consumer->Node, status);
             return status;
         }
     }
 
-    status = __ControllerManifest(entry, *driverHandle, &manifest);
+    status = __ControllerManifest(consumer, *driverHandle, &manifest);
     if (status != OS_EOK) {
         return status;
     }
 
     status = FdtFindControllerNodes(
-        entry->Bus->Tree,
-        entry->Firmware.FirmwareNode,
+        consumer->Tree,
+        consumer->Node,
         kinds,
         &manifest.Rules,
         nodes
     );
     if (status != OS_EOK) {
         ERROR("__ControllerFindNodes: node %u has no usable controller nodes for kinds 0x%x (%u)",
-              entry->Firmware.FirmwareNode, kinds, status);
+              consumer->Node, kinds, status);
         return status;
     }
 
-    if ((kinds & DEVICE_CONTROLLER_GPIO) && PlatformGpioFindController(entry->Bus, nodes->GpioNode) != NULL) {
+    if ((kinds & DEVICE_CONTROLLER_GPIO) && DmGpioFindController(nodes->GpioNode) != NULL) {
         ERROR("__ControllerFindNodes: GPIO controller node %u is already enabled by another device (%u)",
               nodes->GpioNode, OS_EEXISTS);
         return OS_EEXISTS;
@@ -257,28 +285,31 @@ __ControllerFindNodes(
     return OS_EOK;
 }
 
-// Allocates a controller record for entry with no kinds enabled. Returns
-// NULL when out of memory.
-static struct PlatformController*
+// Allocates a controller record for consumer with no kinds enabled, and adds
+// it to g_controllers. Returns NULL when out of memory.
+static struct DmController*
 __ControllerCreate(
-    _In_ struct PlatformEntry* entry,
-    _In_ uuid_t                principal,
-    _In_ uuid_t                driverHandle)
+    _In_ struct DmDependencyConsumer* consumer,
+    _In_ uuid_t                       deviceId,
+    _In_ uuid_t                       principal,
+    _In_ uuid_t                       driverHandle)
 {
-    struct PlatformController* controller;
+    struct DmController* controller;
 
-    controller = calloc(1, sizeof(struct PlatformController));
+    controller = calloc(1, sizeof(struct DmController));
     if (controller == NULL) {
         ERROR("__ControllerCreate: node %u could not allocate its controller (%u)",
-              entry->Firmware.FirmwareNode, OS_EOOM);
+              consumer->Node, OS_EOOM);
         return NULL;
     }
 
-    controller->Entry = entry;
+    controller->Consumer = consumer;
     controller->Target.DriverHandle = driverHandle;
-    controller->Target.DeviceId = entry->DeviceId;
+    controller->Target.DeviceId = deviceId;
     controller->Principal = principal;
     controller->GpioNode = FDT_CONTROLLER_NONE;
+    controller->Next = g_controllers;
+    g_controllers = controller;
     return controller;
 }
 
@@ -288,41 +319,42 @@ __ControllerCreate(
 // 3. Find the controller nodes (__ControllerFindNodes).
 // 4. Create a record when there is none (__ControllerCreate).
 // 5. Register clock nodes, record the GPIO node and the kinds.
-// 6. Release devices that waited for these controllers.
-// Every check runs before a record is created, and devices are released
-// only after the controller is fully recorded.
+// Every check runs before a record is created. The caller releases the
+// devices that waited for these controllers once this has returned, so
+// they are released only after the controller is fully recorded.
 static oserr_t
 __ControllerEnable(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    uint32_t              kinds)
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       deviceId,
+    _In_    uuid_t                       principal,
+    _In_    uint32_t                     kinds)
 {
-    struct PlatformController* controller = entry->Controller;
-    struct FdtControllerNodes  nodes;
-    uuid_t                     driverHandle;
-    int                        created = 0;
-    oserr_t                    status;
-    oserr_t                    freeStatus;
+    struct DmController*      controller = consumer->Controller;
+    struct FdtControllerNodes nodes;
+    uuid_t                    driverHandle;
+    int                       created = 0;
+    oserr_t                   status;
+    oserr_t                   freeStatus;
 
     // The controller's device must stay prepared while other devices use it.
     // Preparation also proves the caller is the process that drives it.
-    status = PlatformRequirePreparedBy(entry, principal, "controller enable");
+    status = DmConsumerRequirePreparedBy(consumer, principal, "controller enable");
     if (status != OS_EOK) {
         return status;
     }
 
-    status = __ControllerCheckExisting(entry, &controller, kinds);
+    status = __ControllerCheckExisting(consumer, &controller, kinds);
     if (status != OS_EOK) {
         return status;
     }
 
-    status = __ControllerFindNodes(entry, principal, controller, kinds, &driverHandle, &nodes);
+    status = __ControllerFindNodes(consumer, deviceId, principal, controller, kinds, &driverHandle, &nodes);
     if (status != OS_EOK) {
         return status;
     }
 
     if (controller == NULL) {
-        controller = __ControllerCreate(entry, principal, driverHandle);
+        controller = __ControllerCreate(consumer, deviceId, principal, driverHandle);
         if (controller == NULL) {
             return OS_EOOM;
         }
@@ -330,7 +362,7 @@ __ControllerEnable(
     }
 
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
-        status = PlatformControllerClocksRegister(controller, &nodes);
+        status = DmControllerClocksRegister(controller, &nodes);
         if (status != OS_EOK) {
             // A record made for this call goes away again. The failed
             // registration has undone itself, so nothing points into it.
@@ -339,7 +371,7 @@ __ControllerEnable(
                 freeStatus = __ControllerFree(controller);
                 if (freeStatus != OS_EOK) {
                     ERROR("__ControllerEnable: node %u controller record could not be freed (%u)",
-                          entry->Firmware.FirmwareNode, freeStatus);
+                          consumer->Node, freeStatus);
                 }
             }
             return status;
@@ -351,50 +383,47 @@ __ControllerEnable(
     }
 
     controller->Kinds |= kinds;
-    entry->Controller = controller;
+    consumer->Controller = controller;
     NOTICE("Platform: %s works as a controller (gpio node %u, %u clock nodes)",
-           entry->Firmware.Base.Identification.Description,
+           consumer->Name,
            controller->GpioNode, controller->ClockNodeCount);
-
-    // Devices that only waited for these owners can now go to their drivers.
-    PlatformWaitingRelease(entry->Bus);
     return OS_EOK;
 }
 
 static oserr_t
 __ControllerDisable(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    uint32_t              kinds)
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal,
+    _In_    uint32_t                     kinds)
 {
-    struct PlatformController* controller = entry->Controller;
-    oserr_t                    status;
+    struct DmController* controller = consumer->Controller;
+    oserr_t              status;
 
     if (controller == NULL || (controller->Kinds & kinds) != kinds) {
         WARNING("__ControllerDisable: node %u does not have kinds 0x%x enabled (%u)",
-                entry->Firmware.FirmwareNode, kinds, OS_ENOENT);
+                consumer->Node, kinds, OS_ENOENT);
         return OS_ENOENT;
     }
 
     if (controller->Principal != principal) {
         ERROR("__ControllerDisable: node %u controller belongs to a different principal (%u)",
-              entry->Firmware.FirmwareNode, OS_EPERMISSIONS);
+              consumer->Node, OS_EPERMISSIONS);
         return OS_EPERMISSIONS;
     }
 
     // A busy kind must leave the other kind enabled as well, so both are
     // checked before anything changes. The GPIO users are checked here. The
-    // clock users are checked by PlatformControllerClocksUnregister, which
+    // clock users are checked by DmControllerClocksUnregister, which
     // changes nothing when a clock is still held and is the only step below
     // that can fail.
     if ((kinds & DEVICE_CONTROLLER_GPIO) && controller->GpioUsers != 0) {
         WARNING("__ControllerDisable: node %u still has %u GPIO users (%u)",
-                entry->Firmware.FirmwareNode, controller->GpioUsers, OS_EBUSY);
+                consumer->Node, controller->GpioUsers, OS_EBUSY);
         return OS_EBUSY;
     }
 
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
-        status = PlatformControllerClocksUnregister(controller);
+        status = DmControllerClocksUnregister(controller);
         if (status != OS_EOK) {
             return status;
         }
@@ -415,69 +444,71 @@ __ControllerDisable(
 }
 
 oserr_t
-PlatformControllerControl(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    enum OSIOCtlRequest   request,
-    _In_    void*                 buffer,
-    _In_    size_t                length)
+DmControllerControl(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       deviceId,
+    _In_    uuid_t                       principal,
+    _In_    enum OSIOCtlRequest          request,
+    _In_    void*                        buffer,
+    _In_    size_t                       length)
 {
     struct DeviceControllerRequest* body = buffer;
     oserr_t                         status;
 
     if (buffer == NULL || length != sizeof(struct DeviceControllerRequest)) {
-        ERROR("PlatformControllerControl: node %u has invalid buffer %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        ERROR("DmControllerControl: node %u has invalid buffer %p length %zu (%u)",
+              consumer->Node, buffer, length, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
 
     if (body->Kinds == 0 || (body->Kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)) != 0) {
-        ERROR("PlatformControllerControl: node %u has an invalid kinds mask 0x%x (%u)",
-              entry->Firmware.FirmwareNode, body->Kinds, OS_EINVALPARAMS);
+        ERROR("DmControllerControl: node %u has an invalid kinds mask 0x%x (%u)",
+              consumer->Node, body->Kinds, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
 
-    // The caller (__PlatformControl) frees ended records that nobody uses any
-    // more after every request, this one included.
+    // The bus of the device frees ended records that nobody uses any more
+    // after every request (DmControllerCollect), this one included.
     if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
-        status = __ControllerEnable(entry, principal, body->Kinds);
+        status = __ControllerEnable(consumer, deviceId, principal, body->Kinds);
     } else {
-        status = __ControllerDisable(entry, principal, body->Kinds);
+        status = __ControllerDisable(consumer, principal, body->Kinds);
     }
     return status;
 }
 
 void
-PlatformControllerEnd(
-    _InOut_ struct PlatformEntry* entry)
+DmControllerEnd(
+    _InOut_ struct DmDependencyConsumer* consumer)
 {
-    if (entry->Controller == NULL) {
+    if (consumer->Controller == NULL) {
         return;
     }
 
-    __ControllerEnd(entry->Controller, "its device is removed");
-    PlatformControllerCollect(entry->Bus);
+    __ControllerEnd(consumer->Controller, "its device is removed");
+    DmControllerCollect();
 }
 
 void
-PlatformControllerCollect(
-    _In_ struct PlatformBus* bus)
+DmControllerCollect(void)
 {
-    struct PlatformEntry* entry;
-    oserr_t               status;
+    struct DmController* controller;
+    struct DmController* next;
+    oserr_t              status;
 
-    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (entry->Controller == NULL || entry->Controller->State != PlatformControllerEnded ||
-            __ControllerUsers(entry->Controller) != 0) {
+    // A record that is freed leaves the list, so its successor is read first.
+    for (controller = g_controllers; controller != NULL; controller = next) {
+        next = controller->Next;
+        if (controller->State != DmControllerEnded || __ControllerUsers(controller) != 0) {
             continue;
         }
 
-        // A record that could not be freed stays ended on its entry, and
+        // A record that could not be freed stays ended on its device, and
         // the next call tries again.
-        status = __ControllerFree(entry->Controller);
+        status = __ControllerFree(controller);
         if (status != OS_EOK) {
-            WARNING("PlatformControllerCollect: node %u ended controller could not be freed yet (%u)",
-                    entry->Firmware.FirmwareNode, status);
+            WARNING("DmControllerCollect: node %u ended controller could not be freed yet (%u)",
+                    controller->Consumer->Node, status);
         }
     }
 }

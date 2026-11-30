@@ -94,7 +94,7 @@ PlatformInterruptQuery(
         return OS_EINVALPARAMS;
     }
 
-    if (!PlatformIsPrepared(entry)) {
+    if (!DmConsumerIsPrepared(&entry->Consumer)) {
         WARNING("PlatformInterruptQuery: device %u is not ready for source %u",
                 entry->DeviceId, query->Index);
         return OS_EBUSY;
@@ -173,7 +173,7 @@ __PlatformCheckReservation(
         return OS_EINVALPARAMS;
     }
 
-    if (!PlatformIsPrepared(entry)) {
+    if (!DmConsumerIsPrepared(&entry->Consumer)) {
         WARNING("__PlatformCheckReservation: device %u is not ready for source %u",
                 entry->DeviceId, request->Index);
         return OS_EBUSY;
@@ -181,7 +181,7 @@ __PlatformCheckReservation(
 
     // The device is known to be prepared here, so the answer is OS_EOK or
     // OS_EPERMISSIONS.
-    status = PlatformRequirePreparedBy(entry, principal, "interrupt reservation");
+    status = DmConsumerRequirePreparedBy(&entry->Consumer, principal, "interrupt reservation");
     if (status != OS_EOK) {
         ERROR("__PlatformCheckReservation: device %u source %u preparation for principal %u failed (%u)",
               entry->DeviceId, request->Index, principal, status);

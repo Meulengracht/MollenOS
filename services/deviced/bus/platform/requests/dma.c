@@ -128,7 +128,7 @@ PlatformPrepareDma(
     oserr_t                 status;
 
     usched_mtx_lock(&bus->Lock);
-    if (bus->State == PlatformBusRemoving || !PlatformIsPrepared(entry) || bus->DeviceId == UUID_INVALID) {
+    if (bus->State == PlatformBusRemoving || !DmConsumerIsPrepared(&entry->Consumer) || bus->DeviceId == UUID_INVALID) {
         TRACE("PlatformPrepareDma: node %u bus %u is removing or not ready for DMA",
               entry->Firmware.FirmwareNode, bus->DeviceId);
         usched_mtx_unlock(&bus->Lock);
@@ -147,7 +147,7 @@ PlatformPrepareDma(
     // can pass UUID_INVALID once they have done their own checks. The device
     // is known to be prepared here, so the answer is OS_EOK or OS_EPERMISSIONS.
     if (principal != UUID_INVALID) {
-        status = PlatformRequirePreparedBy(entry, principal, "DMA request");
+        status = DmConsumerRequirePreparedBy(&entry->Consumer, principal, "DMA request");
         if (status != OS_EOK) {
             ERROR("PlatformPrepareDma: node %u preparation for principal %u failed (%u)",
                   entry->Firmware.FirmwareNode, principal, status);

@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Clock requests from the driver of a platform device.
+ * Clock requests from the driver of a device.
  *
  * A driver names a clock by its position in the device's "clocks" property.
  * The position is resolved to an entry of the device's dependency plan, and
@@ -27,10 +27,7 @@
 #include <ddk/devices/clock.h>
 #include <ddk/utils.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/requests/clock.h>
-#include <bus/platform/lifecycle/plan.h>
-#include <bus/platform/requests/prepare.h>
+#include <dependency/consumer/consumer.h>
 
 // Counts the device's own clock entries until the requested position.
 struct __ClockPosition {
@@ -53,7 +50,7 @@ __ClockAtPosition(
 
 static oserr_t
 __ClockEntryFind(
-    _In_  struct PlatformEntry*         entry,
+    _In_  struct DmDependencyConsumer*  consumer,
     _In_  uint32_t                      position,
     _Out_ uint32_t*                     index,
     _Out_ struct FdtPlatformDependency* dependency)
@@ -63,20 +60,20 @@ __ClockEntryFind(
 
     // The plan lists the device's "clocks" entries in property order, after
     // the entries of its parent buses.
-    status = PlatformPlanFindOwn(entry, __ClockAtPosition, &clock, index);
+    status = DmConsumerPlanFindOwn(consumer, __ClockAtPosition, &clock, index);
     if (status != OS_EOK) {
         return status;
     }
-    *dependency = entry->Plan[*index];
+    *dependency = consumer->Plan[*index];
     return OS_EOK;
 }
 
 oserr_t
-PlatformClockRate(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _InOut_ void*                 buffer,
-    _In_    size_t                length)
+DmConsumerClockRate(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal,
+    _InOut_ void*                        buffer,
+    _In_    size_t                       length)
 {
     struct DeviceClockRequest*   request = buffer;
     struct FdtPlatformDependency clock;
@@ -88,47 +85,47 @@ PlatformClockRate(
 
     if (buffer == NULL || length != sizeof(struct DeviceClockRequest) ||
         request->Reserved != 0 || request->Rate != 0) {
-        ERROR("PlatformClockRate: node %u has an invalid request %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+        ERROR("DmConsumerClockRate: node %u has an invalid request %p length %zu (%u)",
+              consumer->Node, buffer, length, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
 
-    status = PlatformRequirePreparedBy(entry, principal, "clock rate request");
+    status = DmConsumerRequirePreparedBy(consumer, principal, "clock rate request");
     if (status != OS_EOK) {
         return status;
     }
 
-    status = __ClockEntryFind(entry, request->Index, &index, &clock);
+    status = __ClockEntryFind(consumer, request->Index, &index, &clock);
     if (status != OS_EOK) {
-        WARNING("PlatformClockRate: node %u has no clock %u (%u)",
-                entry->Firmware.FirmwareNode, request->Index, status);
+        WARNING("DmConsumerClockRate: node %u has no clock %u (%u)",
+                consumer->Node, request->Index, status);
         return status;
     }
 
     // A fixed clock has no owner. Its rate is in the firmware description,
     // which the plan decoder has already checked.
     if (clock.Fixed) {
-        node = FdtTreeNode(entry->Bus->Tree, clock.NodeOffset);
+        node = FdtTreeNode(consumer->Tree, clock.NodeOffset);
         if (node == NULL) {
-            ERROR("PlatformClockRate: node %u fixed clock %u is not in the firmware tree (%u)",
-                  entry->Firmware.FirmwareNode, clock.NodeOffset, OS_ENOENT);
+            ERROR("DmConsumerClockRate: node %u fixed clock %u is not in the firmware tree (%u)",
+                  consumer->Node, clock.NodeOffset, OS_ENOENT);
             return OS_ENOENT;
         }
 
         status = FdtFixedClockRate(&node->View, &frequency);
         if (status != OS_EOK) {
-            ERROR("PlatformClockRate: node %u fixed clock %u has no rate (%u)",
-                  entry->Firmware.FirmwareNode, clock.NodeOffset, status);
+            ERROR("DmConsumerClockRate: node %u fixed clock %u has no rate (%u)",
+                  consumer->Node, clock.NodeOffset, status);
             return status;
         }
         request->Rate = frequency;
         return OS_EOK;
     }
 
-    status = PlatformPreparedClockRate(entry, principal, index, &rate);
+    status = DmConsumerPreparedClockRate(consumer, principal, index, &rate);
     if (status != OS_EOK) {
-        WARNING("PlatformClockRate: node %u clock %u could not be read (%u)",
-                entry->Firmware.FirmwareNode, request->Index, status);
+        WARNING("DmConsumerClockRate: node %u clock %u could not be read (%u)",
+                consumer->Node, request->Index, status);
         return status;
     }
     request->Rate = rate;

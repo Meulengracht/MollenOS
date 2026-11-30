@@ -25,7 +25,6 @@
 
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
-#include <bus/rp1/ethernet.h>
 #include <bus/rp1/dma.h>
 #include <bus/rp1/runtime.h>
 #include <bus/pci/device.h>
@@ -157,9 +156,9 @@ __Rp1BusPrepareDma(
         return OS_EBUSY;
     }
 
-    status = Rp1EthernetStatus(child, principal);
+    status = Rp1ChildRequirePrepared(child, principal);
     if (status != OS_EOK) {
-        WARNING("__Rp1BusPrepareDma: child %u Ethernet status failed: %u",
+        WARNING("__Rp1BusPrepareDma: child %u is not prepared for DMA: %u",
                 child->Firmware.NodeOffset, status);
         usched_mtx_unlock(&child->Bus->Lock);
         return status;

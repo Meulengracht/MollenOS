@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The dependency plan that every platform device keeps.
+ * The dependency plan that every device keeps.
  *
  * The plan of a device is decoded from the firmware tree once, when the bus
  * collects its devices. The tree never changes, so the stored plan stays
@@ -33,26 +33,37 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/lifecycle/plan.h>
+#include <dependency/consumer/consumer.h>
+
+// Decodes the plan of a device from the nodes its PlanScope names.
+static oserr_t
+__PlanDecode(
+    _In_  const struct DmDependencyConsumer* consumer,
+    _Out_ struct FdtPlatformDependencies*    plan)
+{
+    if (consumer->PlanScope == DmConsumerPlanOwnNode) {
+        return FdtPlatformLocalDependencies(consumer->Tree, consumer->Node, plan);
+    }
+    return FdtPlatformDependencies(consumer->Tree, consumer->Node, plan);
+}
 
 oserr_t
-PlatformPlanCollect(
-    _InOut_ struct PlatformEntry* entry)
+DmConsumerPlanCollect(
+    _InOut_ struct DmDependencyConsumer* consumer)
 {
     struct FdtPlatformDependencies plan;
     oserr_t                        status;
 
     FdtDecodeQuietBegin();
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &plan);
+    status = __PlanDecode(consumer, &plan);
     FdtDecodeQuietEnd();
 
-    entry->Plan = NULL;
-    entry->PlanCount = 0;
-    entry->PlanStatus = status;
+    consumer->Plan = NULL;
+    consumer->PlanCount = 0;
+    consumer->PlanStatus = status;
     if (status != OS_EOK) {
-        TRACE("PlatformPlanCollect: node %u has a plan that does not decode (%u)",
-              entry->Firmware.FirmwareNode, status);
+        TRACE("DmConsumerPlanCollect: node %u has a plan that does not decode (%u)",
+              consumer->Node, status);
         return OS_EOK;
     }
 
@@ -63,77 +74,77 @@ PlatformPlanCollect(
 
     // Keep only the entries in use. A full plan structure for every device
     // would take about 1.5 KiB each.
-    entry->Plan = malloc(plan.Count * sizeof(struct FdtPlatformDependency));
-    if (entry->Plan == NULL) {
-        ERROR("PlatformPlanCollect: node %u could not store its %u plan entries (%u)",
-              entry->Firmware.FirmwareNode, plan.Count, OS_EOOM);
-        entry->PlanStatus = OS_EOOM;
+    consumer->Plan = malloc(plan.Count * sizeof(struct FdtPlatformDependency));
+    if (consumer->Plan == NULL) {
+        ERROR("DmConsumerPlanCollect: node %u could not store its %u plan entries (%u)",
+              consumer->Node, plan.Count, OS_EOOM);
+        consumer->PlanStatus = OS_EOOM;
         return OS_EOOM;
     }
 
     memcpy(
-        entry->Plan,
+        consumer->Plan,
         &plan.Entries[0],
         plan.Count * sizeof(struct FdtPlatformDependency)
     );
-    entry->PlanCount = plan.Count;
+    consumer->PlanCount = plan.Count;
     return OS_EOK;
 }
 
 void
-PlatformPlanFree(
-    _InOut_ struct PlatformEntry* entry)
+DmConsumerPlanFree(
+    _InOut_ struct DmDependencyConsumer* consumer)
 {
-    free(entry->Plan);
-    entry->Plan = NULL;
-    entry->PlanCount = 0;
-    entry->PlanStatus = OS_EOK;
+    free(consumer->Plan);
+    consumer->Plan = NULL;
+    consumer->PlanCount = 0;
+    consumer->PlanStatus = OS_EOK;
 }
 
 oserr_t
-PlatformPlanRequire(
-    _In_ const struct PlatformEntry* entry)
+DmConsumerPlanRequire(
+    _In_ const struct DmDependencyConsumer* consumer)
 {
     struct FdtPlatformDependencies discarded;
     oserr_t                        status;
 
-    if (entry->PlanStatus == OS_EOK) {
+    if (consumer->PlanStatus == OS_EOK) {
         return OS_EOK;
     }
 
     // The first decode was quiet, so nothing has said yet why the plan did
     // not decode. Decode it once more for the error lines. The tree does not
     // change, so the result is the one that was stored.
-    status = FdtPlatformDependencies(entry->Bus->Tree, entry->Firmware.FirmwareNode, &discarded);
-    if (status != entry->PlanStatus) {
-        ERROR("PlatformPlanRequire: node %u plan decoded with %u now, and with %u when it was collected",
-              entry->Firmware.FirmwareNode, status, entry->PlanStatus);
+    status = __PlanDecode(consumer, &discarded);
+    if (status != consumer->PlanStatus) {
+        ERROR("DmConsumerPlanRequire: node %u plan decoded with %u now, and with %u when it was collected",
+              consumer->Node, status, consumer->PlanStatus);
     }
-    return entry->PlanStatus;
+    return consumer->PlanStatus;
 }
 
 oserr_t
-PlatformPlanFindOwn(
-    _In_  const struct PlatformEntry* entry,
-    _In_  PlatformPlanMatchFn         match,
-    _In_  void*                       context,
-    _Out_ uint32_t*                   index)
+DmConsumerPlanFindOwn(
+    _In_  const struct DmDependencyConsumer* consumer,
+    _In_  DmConsumerPlanMatchFn              match,
+    _In_  void*                              context,
+    _Out_ uint32_t*                          index)
 {
     oserr_t status;
 
-    status = PlatformPlanRequire(entry);
+    status = DmConsumerPlanRequire(consumer);
     if (status != OS_EOK) {
-        ERROR("PlatformPlanFindOwn: node %u dependency plan did not decode (%u)",
-              entry->Firmware.FirmwareNode, status);
+        ERROR("DmConsumerPlanFindOwn: node %u dependency plan did not decode (%u)",
+              consumer->Node, status);
         return status;
     }
 
-    for (uint32_t i = 0; i < entry->PlanCount; i++) {
-        if (entry->Plan[i].Consumer != entry->Firmware.FirmwareNode) {
+    for (uint32_t i = 0; i < consumer->PlanCount; i++) {
+        if (consumer->Plan[i].Consumer != consumer->Node) {
             continue;
         }
 
-        if (match(&entry->Plan[i], context)) {
+        if (match(&consumer->Plan[i], context)) {
             *index = i;
             return OS_EOK;
         }

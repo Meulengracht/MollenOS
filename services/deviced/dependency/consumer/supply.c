@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Supply requests from the driver of a platform device.
+ * Supply requests from the driver of a device.
  *
  * A driver names a supply by its property name without "-supply". The name
  * is resolved to an entry of the device's dependency plan, and only entries
@@ -28,10 +28,7 @@
 #include <ddk/utils.h>
 #include <string.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/lifecycle/plan.h>
-#include <bus/platform/requests/prepare.h>
-#include <bus/platform/requests/supply.h>
+#include <dependency/consumer/consumer.h>
 
 // Length of the "-supply" suffix of a supply property name.
 #define PLATFORM_SUPPLY_SUFFIX_LENGTH 7
@@ -83,50 +80,50 @@ __SupplyEntryMatches(
 
 static oserr_t
 __SupplyEntryFind(
-    _In_  struct PlatformEntry* entry,
-    _In_  const char*           name,
-    _In_  size_t                length,
-    _Out_ uint32_t*             index)
+    _In_  struct DmDependencyConsumer* consumer,
+    _In_  const char*                  name,
+    _In_  size_t                       length,
+    _Out_ uint32_t*                    index)
 {
     struct __SupplyName supply = { .Name = name, .Length = length };
 
-    return PlatformPlanFindOwn(entry, __SupplyEntryMatches, &supply, index);
+    return DmConsumerPlanFindOwn(consumer, __SupplyEntryMatches, &supply, index);
 }
 
 void
-PlatformSupplyChoicesFor(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal)
+DmConsumerSupplyChoicesFor(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal)
 {
-    if (entry->SupplyPrincipal != principal) {
-        entry->SupplyPrincipal = principal;
-        entry->SupplyManaged = 0;
+    if (consumer->SupplyPrincipal != principal) {
+        consumer->SupplyPrincipal = principal;
+        consumer->SupplyManaged = 0;
     }
 }
 
 void
-PlatformSupplyChoicesClear(
-    _InOut_ struct PlatformEntry* entry)
+DmConsumerSupplyChoicesClear(
+    _InOut_ struct DmDependencyConsumer* consumer)
 {
-    entry->SupplyManaged = 0;
-    entry->SupplyPrincipal = UUID_INVALID;
+    consumer->SupplyManaged = 0;
+    consumer->SupplyPrincipal = UUID_INVALID;
 }
 
 static oserr_t
 __SupplyRecordManaged(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    uint32_t              index)
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal,
+    _In_    uint32_t                     index)
 {
     // The choice must be known before DevicePrepare decides what to switch.
     // A partial preparation also counts, since it already holds supplies.
-    if (entry->Preparation != NULL) {
-        WARNING("__SupplyRecordManaged: node %u is already prepared (%u)", entry->Firmware.FirmwareNode, OS_EBUSY);
+    if (consumer->Preparation != NULL) {
+        WARNING("__SupplyRecordManaged: node %u is already prepared (%u)", consumer->Node, OS_EBUSY);
         return OS_EBUSY;
     }
 
-    PlatformSupplyChoicesFor(entry, principal);
-    entry->SupplyManaged |= 1U << index;
+    DmConsumerSupplyChoicesFor(consumer, principal);
+    consumer->SupplyManaged |= 1U << index;
     return OS_EOK;
 }
 
@@ -134,10 +131,10 @@ __SupplyRecordManaged(
 // Stores the name length in nameLength. Changes nothing.
 static oserr_t
 __SupplyCheckRequest(
-    _In_  struct PlatformEntry* entry,
-    _In_  void*                 buffer,
-    _In_  size_t                length,
-    _Out_ size_t*               nameLength)
+    _In_  struct DmDependencyConsumer* consumer,
+    _In_  void*                        buffer,
+    _In_  size_t                       length,
+    _Out_ size_t*                      nameLength)
 {
     struct DeviceSupplyRequest* request = buffer;
     int                         valueValid;
@@ -145,14 +142,14 @@ __SupplyCheckRequest(
 
     if (buffer == NULL || length != sizeof(struct DeviceSupplyRequest)) {
         ERROR("__SupplyCheckRequest: node %u has invalid buffer %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
+              consumer->Node, buffer, length, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
 
     status = __SupplyRequestName(request, nameLength);
     if (status != OS_EOK) {
         ERROR("__SupplyCheckRequest: node %u request has an invalid supply name (%u)",
-              entry->Firmware.FirmwareNode, status);
+              consumer->Node, status);
         return status;
     }
 
@@ -174,7 +171,7 @@ __SupplyCheckRequest(
     }
     if (!valueValid) {
         ERROR("__SupplyCheckRequest: node %u supply %s has invalid operation %u value %u (%u)",
-              entry->Firmware.FirmwareNode, request->Name, request->Operation, request->Value, OS_EINVALPARAMS);
+              consumer->Node, request->Name, request->Operation, request->Value, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
     return OS_EOK;
@@ -184,48 +181,48 @@ __SupplyCheckRequest(
 // stores the result in request->Value.
 static oserr_t
 __SupplyRunOperation(
-    _InOut_ struct PlatformEntry*       entry,
-    _In_    uuid_t                      principal,
-    _InOut_ struct DeviceSupplyRequest* request,
-    _In_    uint32_t                    index)
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal,
+    _InOut_ struct DeviceSupplyRequest*  request,
+    _In_    uint32_t                     index)
 {
     uint32_t microvolts;
     oserr_t  status;
 
     switch (request->Operation) {
         case DeviceSupplyOperationManage:
-            status = __SupplyRecordManaged(entry, principal, index);
+            status = __SupplyRecordManaged(consumer, principal, index);
             if (status != OS_EOK) {
                 WARNING("__SupplyRunOperation: node %u supply %s could not be marked as managed (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, status);
+                        consumer->Node, request->Name, status);
                 return status;
             }
             return OS_EOK;
 
         case DeviceSupplyOperationSetState:
-            status = PlatformPreparedSupplySwitch(entry, principal, index, (int)request->Value);
+            status = DmConsumerPreparedSupplySwitch(consumer, principal, index, (int)request->Value);
             if (status != OS_EOK) {
                 WARNING("__SupplyRunOperation: node %u supply %s could not be switched %s (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, request->Value ? "on" : "off", status);
+                        consumer->Node, request->Name, request->Value ? "on" : "off", status);
                 return status;
             }
             return OS_EOK;
 
         case DeviceSupplyOperationGetVoltage:
-            status = PlatformPreparedSupplyVoltage(entry, principal, index, &microvolts);
+            status = DmConsumerPreparedSupplyVoltage(consumer, principal, index, &microvolts);
             if (status != OS_EOK) {
                 WARNING("__SupplyRunOperation: node %u supply %s voltage could not be read (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, status);
+                        consumer->Node, request->Name, status);
                 return status;
             }
             request->Value = microvolts;
             return OS_EOK;
 
         case DeviceSupplyOperationSetVoltage:
-            status = PlatformPreparedSupplySetVoltage(entry, principal, index, request->Value, request->Value);
+            status = DmConsumerPreparedSupplySetVoltage(consumer, principal, index, request->Value, request->Value);
             if (status != OS_EOK) {
                 WARNING("__SupplyRunOperation: node %u supply %s could not be set to %u uV (%u)",
-                        entry->Firmware.FirmwareNode, request->Name, request->Value, status);
+                        consumer->Node, request->Name, request->Value, status);
                 return status;
             }
             return OS_EOK;
@@ -233,7 +230,7 @@ __SupplyRunOperation(
         default:
             // The argument check above rejects every other operation.
             ERROR("__SupplyRunOperation: node %u supply %s has unknown operation %u",
-                  entry->Firmware.FirmwareNode, request->Name, request->Operation);
+                  consumer->Node, request->Name, request->Operation);
             return OS_EINVALPARAMS;
     }
 }
@@ -245,36 +242,36 @@ __SupplyRunOperation(
 // 4. Run the operation (__SupplyRunOperation).
 // Nothing is looked up or changed before the request is checked.
 oserr_t
-PlatformSupplyControl(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _InOut_ void*                 buffer,
-    _In_    size_t                length)
+DmConsumerSupplyControl(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal,
+    _InOut_ void*                        buffer,
+    _In_    size_t                       length)
 {
     struct DeviceSupplyRequest* request = buffer;
     size_t                      nameLength;
     uint32_t                    index;
     oserr_t                     status;
 
-    status = __SupplyCheckRequest(entry, buffer, length, &nameLength);
+    status = __SupplyCheckRequest(consumer, buffer, length, &nameLength);
     if (status != OS_EOK) {
         return status;
     }
 
     // Everything except the opt-out needs a device prepared by this driver.
     if (request->Operation != DeviceSupplyOperationManage) {
-        status = PlatformRequirePreparedBy(entry, principal, "supply request");
+        status = DmConsumerRequirePreparedBy(consumer, principal, "supply request");
         if (status != OS_EOK) {
             return status;
         }
     }
 
-    status = __SupplyEntryFind(entry, request->Name, nameLength, &index);
+    status = __SupplyEntryFind(consumer, request->Name, nameLength, &index);
     if (status != OS_EOK) {
-        WARNING("PlatformSupplyControl: node %u has no usable supply %s (%u)",
-                entry->Firmware.FirmwareNode, request->Name, status);
+        WARNING("DmConsumerSupplyControl: node %u has no usable supply %s (%u)",
+                consumer->Node, request->Name, status);
         return status;
     }
 
-    return __SupplyRunOperation(entry, principal, request, index);
+    return __SupplyRunOperation(consumer, principal, request, index);
 }

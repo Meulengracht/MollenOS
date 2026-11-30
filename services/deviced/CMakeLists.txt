@@ -11,6 +11,7 @@ target_include_directories(deviced-headers INTERFACE
 # include subdirectories
 add_subdirectory(bus)
 add_subdirectory(core)
+add_subdirectory(dependency)
 add_subdirectory(firmware)
 
 set (ADDITONAL_SOURCES
@@ -25,6 +26,7 @@ add_service_target(deviced "" ${ADDITONAL_SOURCES} main.c)
 target_link_libraries(deviced PRIVATE
     deviced-headers
     deviced-core
+    deviced-dependency
     deviced-firmware
     deviced-legacy
     deviced-pci

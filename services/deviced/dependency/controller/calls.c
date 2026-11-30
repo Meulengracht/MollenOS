@@ -16,8 +16,8 @@
  *
  * Requests from deviced to a GPIO or clock controller driver, each with a deadline.
  *
- * Callers hold the platform bus lock, and usually the DMA lock, while a
- * request is out. That is why a controller driver must never call deviced
+ * Callers hold the dependency lock, the lock of a bus and usually the DMA
+ * lock while a request is out. That is why a controller driver must never call deviced
  * while it handles one of these requests: deviced cannot answer it until the
  * request returns. The deadline bounds the damage of a driver that breaks
  * this rule, hangs or died without deviced noticing.
@@ -30,9 +30,9 @@
 #include <os/usched/job.h>
 #include <time.h>
 
-#include <bus/platform/controller/calls.h>
-#include <bus/platform/controller/gpio.h>
-#include <bus/platform/controller/record.h>
+#include <dependency/controller/calls.h>
+#include <dependency/controller/gpio.h>
+#include <dependency/controller/record.h>
 #include <time-point.h>
 
 #include <ctt_clock_service_client.h>
@@ -40,10 +40,10 @@
 
 // gpio.h defines the line directions for code that must not see the contract.
 // They are sent as the contract's values, so both must be equal.
-_Static_assert(PLATFORM_GPIO_INPUT == CTT_GPIO_DIRECTION_INPUT,
-               "PLATFORM_GPIO_INPUT must equal CTT_GPIO_DIRECTION_INPUT");
-_Static_assert(PLATFORM_GPIO_OUTPUT == CTT_GPIO_DIRECTION_OUTPUT,
-               "PLATFORM_GPIO_OUTPUT must equal CTT_GPIO_DIRECTION_OUTPUT");
+_Static_assert(DM_GPIO_INPUT == CTT_GPIO_DIRECTION_INPUT,
+               "DM_GPIO_INPUT must equal CTT_GPIO_DIRECTION_INPUT");
+_Static_assert(DM_GPIO_OUTPUT == CTT_GPIO_DIRECTION_OUTPUT,
+               "DM_GPIO_OUTPUT must equal CTT_GPIO_DIRECTION_OUTPUT");
 
 static void
 __ControllerAbandon(
@@ -68,7 +68,7 @@ __ControllerWait(
     int             status;
 
     // usched_job_sleep takes a UTC time point, so the deadline uses the same clock.
-    if (DmTimeFromNow(PLATFORM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
+    if (DmTimeFromNow(DM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
         ERROR("__ControllerWait: %s could not read the clock", request);
         __ControllerAbandon(context, request);
         return OS_EUNKNOWN;
@@ -100,13 +100,13 @@ __ControllerWait(
             // Forget the request so a late answer is dropped instead of being
             // matched against stack memory that no longer belongs to it.
             WARNING("__ControllerWait: %s got no answer within %u ms",
-                    request, (uint32_t)PLATFORM_CONTROLLER_CALL_DEADLINE_MS);
+                    request, (uint32_t)DM_CONTROLLER_CALL_DEADLINE_MS);
             __ControllerAbandon(context, request);
             return OS_ETIMEOUT;
         }
 
         wake = now;
-        DmTimeAddUs(&wake, PLATFORM_CONTROLLER_CALL_POLL_MS * DM_USEC_PER_MSEC);
+        DmTimeAddUs(&wake, DM_CONTROLLER_CALL_POLL_MS * DM_USEC_PER_MSEC);
         if (DmTimeBefore(&deadline, &wake)) {
             wake = deadline;
         }
@@ -126,11 +126,11 @@ __ControllerWait(
 // OS_ECONNABORTED, which deviced reads as a driver that is gone.
 static oserr_t
 __ControllerAwait(
-    _In_ int                                    sent,
-    _In_ struct gracht_message_context*         context,
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ const char*                            request,
-    _In_ uint32_t                               number)
+    _In_ int                              sent,
+    _In_ struct gracht_message_context*   context,
+    _In_ const struct DmControllerTarget* target,
+    _In_ const char*                      request,
+    _In_ uint32_t                         number)
 {
     if (sent != 0) {
         WARNING("__ControllerAwait: %s %u for device %u could not be sent (%i)",
@@ -144,9 +144,9 @@ __ControllerAwait(
 // driver. The driver itself is still there, so the controller stays enabled.
 static oserr_t
 __ControllerUndecoded(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ const char*                            request,
-    _In_ uint32_t                               number)
+    _In_ const struct DmControllerTarget* target,
+    _In_ const char*                      request,
+    _In_ uint32_t                         number)
 {
     ERROR("__ControllerUndecoded: answer to %s %u for device %u could not be decoded (%u)",
           request, number, target->DeviceId, OS_EPROTOCOL);
@@ -155,10 +155,10 @@ __ControllerUndecoded(
 
 static oserr_t
 __SendGpioSetDirection(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ uint32_t                               line,
-    _In_ uint32_t                               direction,
-    _In_ uint32_t                               value)
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         line,
+    _In_ uint32_t                         direction,
+    _In_ uint32_t                         value)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
     oserr_t                  result;
@@ -188,9 +188,9 @@ __SendGpioSetDirection(
 
 static oserr_t
 __SendGpioSetValue(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ uint32_t                               line,
-    _In_ uint32_t                               value)
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         line,
+    _In_ uint32_t                         value)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
     oserr_t                  result;
@@ -213,9 +213,9 @@ __SendGpioSetValue(
 
 static oserr_t
 __SendGpioGetValue(
-    _In_  const struct PlatformControllerTarget* target,
-    _In_  uint32_t                               line,
-    _Out_ uint32_t*                              value)
+    _In_  const struct DmControllerTarget* target,
+    _In_  uint32_t                         line,
+    _Out_ uint32_t*                        value)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
     uint32_t                 level;
@@ -243,9 +243,9 @@ __SendGpioGetValue(
 
 static oserr_t
 __SendClockGetEnabled(
-    _In_  const struct PlatformControllerTarget* target,
-    _In_  uint32_t                               clock,
-    _Out_ int*                                   enabled)
+    _In_  const struct DmControllerTarget* target,
+    _In_  uint32_t                         clock,
+    _Out_ int*                             enabled)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
     uint8_t                  running;
@@ -273,9 +273,9 @@ __SendClockGetEnabled(
 
 static oserr_t
 __SendClockSetEnabled(
-    _In_ const struct PlatformControllerTarget* target,
-    _In_ uint32_t                               clock,
-    _In_ int                                    enabled)
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         clock,
+    _In_ int                              enabled)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
     oserr_t                  result;
@@ -298,9 +298,9 @@ __SendClockSetEnabled(
 
 static oserr_t
 __SendClockGetRate(
-    _In_  const struct PlatformControllerTarget* target,
-    _In_  uint32_t                               clock,
-    _Out_ uint64_t*                              rate)
+    _In_  const struct DmControllerTarget* target,
+    _In_  uint32_t                         clock,
+    _Out_ uint64_t*                        rate)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
     uint64_t                 hertz;
@@ -329,20 +329,20 @@ __SendClockGetRate(
 // The first step of every request: an ended controller gets no request.
 static oserr_t
 __ControllerReachable(
-    _In_ const struct PlatformController* controller)
+    _In_ const struct DmController* controller)
 {
-    if (controller->State == PlatformControllerEnded) {
+    if (controller->State == DmControllerEnded) {
         return OS_ENOTCONNECTED;
     }
     return OS_EOK;
 }
 
 oserr_t
-PlatformControllerGpioSetDirection(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   line,
-    _In_ uint32_t                   direction,
-    _In_ uint32_t                   value)
+DmControllerGpioSetDirection(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line,
+    _In_ uint32_t             direction,
+    _In_ uint32_t             value)
 {
     oserr_t status;
 
@@ -352,14 +352,14 @@ PlatformControllerGpioSetDirection(
     }
 
     status = __SendGpioSetDirection(&controller->Target, line, direction, value);
-    return PlatformControllerEndIfDriverLost(controller, status);
+    return DmControllerEndIfDriverLost(controller, status);
 }
 
 oserr_t
-PlatformControllerGpioSetValue(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   line,
-    _In_ uint32_t                   value)
+DmControllerGpioSetValue(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line,
+    _In_ uint32_t             value)
 {
     oserr_t status;
 
@@ -369,14 +369,14 @@ PlatformControllerGpioSetValue(
     }
 
     status = __SendGpioSetValue(&controller->Target, line, value);
-    return PlatformControllerEndIfDriverLost(controller, status);
+    return DmControllerEndIfDriverLost(controller, status);
 }
 
 oserr_t
-PlatformControllerGpioGetValue(
-    _In_  struct PlatformController* controller,
-    _In_  uint32_t                   line,
-    _Out_ uint32_t*                  value)
+DmControllerGpioGetValue(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             line,
+    _Out_ uint32_t*            value)
 {
     oserr_t status;
 
@@ -386,14 +386,14 @@ PlatformControllerGpioGetValue(
     }
 
     status = __SendGpioGetValue(&controller->Target, line, value);
-    return PlatformControllerEndIfDriverLost(controller, status);
+    return DmControllerEndIfDriverLost(controller, status);
 }
 
 oserr_t
-PlatformControllerClockGetEnabled(
-    _In_  struct PlatformController* controller,
-    _In_  uint32_t                   clock,
-    _Out_ int*                       enabled)
+DmControllerClockGetEnabled(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             clock,
+    _Out_ int*                 enabled)
 {
     oserr_t status;
 
@@ -403,14 +403,14 @@ PlatformControllerClockGetEnabled(
     }
 
     status = __SendClockGetEnabled(&controller->Target, clock, enabled);
-    return PlatformControllerEndIfDriverLost(controller, status);
+    return DmControllerEndIfDriverLost(controller, status);
 }
 
 oserr_t
-PlatformControllerClockSetEnabled(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   clock,
-    _In_ int                        enabled)
+DmControllerClockSetEnabled(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             clock,
+    _In_ int                  enabled)
 {
     oserr_t status;
 
@@ -420,14 +420,14 @@ PlatformControllerClockSetEnabled(
     }
 
     status = __SendClockSetEnabled(&controller->Target, clock, enabled);
-    return PlatformControllerEndIfDriverLost(controller, status);
+    return DmControllerEndIfDriverLost(controller, status);
 }
 
 oserr_t
-PlatformControllerClockGetRate(
-    _In_  struct PlatformController* controller,
-    _In_  uint32_t                   clock,
-    _Out_ uint64_t*                  rate)
+DmControllerClockGetRate(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             clock,
+    _Out_ uint64_t*            rate)
 {
     oserr_t status;
 
@@ -437,5 +437,5 @@ PlatformControllerClockGetRate(
     }
 
     status = __SendClockGetRate(&controller->Target, clock, rate);
-    return PlatformControllerEndIfDriverLost(controller, status);
+    return DmControllerEndIfDriverLost(controller, status);
 }

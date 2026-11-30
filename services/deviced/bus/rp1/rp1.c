@@ -23,6 +23,8 @@
 #include <bus/rp1/rp1.h>
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
+#include <bus/rp1/clocks.h>
+#include <bus/rp1/pins.h>
 #include <bus/rp1/registers.h>
 #include <bus/rp1/runtime.h>
 #include <bus/pci/device.h>
@@ -103,6 +105,38 @@ __Rp1CollectRanges(
     return OS_EOK;
 }
 
+// Gives every child its dependency record, and registers the owners of the
+// clock block and of the pin states of the GPIO block. The UARTs and the
+// Ethernet MAC find their clocks and pin states through them when their
+// drivers prepare them. Changes no hardware.
+static oserr_t
+__Rp1CollectDependencies(
+    _InOut_ struct Rp1Bus* bus)
+{
+    struct Rp1Child* child;
+    oserr_t          status;
+
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        status = Rp1ChildDependenciesCollect(child);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    status = Rp1ClocksRegister(bus);
+    if (status != OS_EOK) {
+        ERROR("__Rp1CollectDependencies: the clock owner could not be registered (%u)", status);
+        return status;
+    }
+
+    status = Rp1PinsRegister(bus);
+    if (status != OS_EOK) {
+        ERROR("__Rp1CollectDependencies: the pin state owner could not be registered (%u)", status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 Rp1BusCreate(
     _In_  const struct FdtPciHost* host,
@@ -174,6 +208,11 @@ Rp1BusCreate(
         ERROR("Rp1BusCreate: child inventory construction failed (%u)", status);
         goto error;
     }
+
+    status = __Rp1CollectDependencies(bus);
+    if (status != OS_EOK) {
+        goto error;
+    }
     
     *busOut = bus;
     TRACE("Rp1BusCreate: created %u children", bus->ChildCount);
@@ -223,16 +262,35 @@ Rp1BusDestroy(
         ERROR("Rp1BusDestroy: Rp1RuntimeStop bus %p failed: %u; inventory kept", bus, status);
         return status;
     }
-    while (bus->Children != NULL) {
-        child = bus->Children;
-        
+
+    // Every child gives back its clocks and pin states before the owners go,
+    // and the owners go before the children, because they point into the
+    // firmware description of the clock and GPIO children. A step that fails
+    // keeps the inventory, and a repeated call does the finished steps again
+    // without effect.
+    for (child = bus->Children; child != NULL; child = child->Next) {
         status = Rp1ChildResourcesDestroy(child);
         if (status != OS_EOK) {
             ERROR("Rp1BusDestroy: child node %u device %u resource destruction failed (%u)",
                   child->Firmware.NodeOffset, child->DeviceId, status);
             return status;
         }
-        
+    }
+
+    status = Rp1PinsRemove(bus);
+    if (status != OS_EOK) {
+        ERROR("Rp1BusDestroy: bus %p pin state owner could not be removed (%u)", bus, status);
+        return status;
+    }
+
+    status = Rp1ClocksRemove(bus);
+    if (status != OS_EOK) {
+        ERROR("Rp1BusDestroy: bus %p clock owner could not be removed (%u)", bus, status);
+        return status;
+    }
+
+    while (bus->Children != NULL) {
+        child = bus->Children;
         bus->Children = child->Next;
         free(child);
     }

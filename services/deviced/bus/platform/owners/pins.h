@@ -26,7 +26,7 @@
  * @brief Register a pin state owner for every enabled BCM2712 pin controller
  * node of the bus's tree. The owner accepts only the pin states that may be
  * kept as the boot firmware left them (FdtBcm2712CheckKeptPinState). Takes
- * Bus->Lock itself, once for each registration.
+ * Bus->Lock and the dependency lock itself, once for each registration.
  *
  * @param bus Bus that is being created.
  * @return OS_EOK, or OS_EOOM when an owner could not be allocated. The
@@ -37,8 +37,8 @@ PlatformPinControllersRegister(
     _In_ struct PlatformBus* bus);
 
 /**
- * @brief Unregister and free every pin state owner of the bus. The caller
- * holds Bus->Lock.
+ * @brief Unregister and free every pin state owner of the bus.
+ * Needs the dependency lock as well as Bus->Lock.
  *
  * @param bus Bus that is being destroyed.
  * @return OS_EOK, or OS_EBUSY while a device still holds a pin state. Nothing

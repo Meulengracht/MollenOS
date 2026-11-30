@@ -25,8 +25,8 @@
 /**
  * @brief Register a supply owner for every supported "regulator-fixed" and
  * "regulator-gpio" node of the bus's tree. An unsupported regulator is
- * logged and gets no owner. Takes Bus->Lock itself. It takes the lock once for each
- * registration.
+ * logged and gets no owner. Takes Bus->Lock and the dependency lock itself,
+ * once for each registration.
  *
  * @param bus Bus that is being created.
  * @return OS_EOK, or OS_EOOM when an owner could not be allocated. The
@@ -38,6 +38,7 @@ PlatformRegulatorsRegister(
 
 /**
  * @brief Unregister and free every regulator owner of the bus.
+ * Needs the dependency lock as well as Bus->Lock.
  *
  * @param bus Bus that is being destroyed.
  * @return OS_EOK, or OS_EBUSY while a device still holds a regulator. Nothing

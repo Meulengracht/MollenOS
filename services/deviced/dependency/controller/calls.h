@@ -24,11 +24,11 @@
  *    (OS_ECONNABORTED), so later requests are refused in step 1,
  * 4. returns the status unchanged. The driver's own OS_ENOTSUPPORTED is
  *    passed on too. An owner that gives that code a meaning of its own
- *    changes it with PlatformOwnerDriverResult (owners/dependency.h).
+ *    changes it with DmOwnerDriverResult (owners/dependency.h).
  */
 
-#ifndef __DEVICED_PLATFORM_CONTROLLER_CALLS_H__
-#define __DEVICED_PLATFORM_CONTROLLER_CALLS_H__
+#ifndef __DEVICED_DEPENDENCY_CONTROLLER_CALLS_H__
+#define __DEVICED_DEPENDENCY_CONTROLLER_CALLS_H__
 
 #include <os/osdefs.h>
 
@@ -37,75 +37,76 @@
  * Raspberry Pi firmware property calls through the mailbox complete in well
  * under a millisecond to a few milliseconds, including clock changes. 100 ms
  * leaves a wide margin for a busy driver process. The bound matters because
- * deviced waits with the platform bus lock held, and often the DMA lock too,
- * so every device request in deviced waits as long as this call does.
+ * deviced waits with the dependency lock and the lock of a bus held, and
+ * often the DMA lock too, so every device request in deviced waits as long as
+ * this call does.
  */
-#define PLATFORM_CONTROLLER_CALL_DEADLINE_MS 100
+#define DM_CONTROLLER_CALL_DEADLINE_MS 100
 
 /**
  * How often the answer is checked while waiting. The job sleeps between
  * checks, so the service keeps running other work.
  */
-#define PLATFORM_CONTROLLER_CALL_POLL_MS     1
+#define DM_CONTROLLER_CALL_POLL_MS     1
 
 /**
  * @brief Where a request goes: the controller driver's endpoint, and the
  * controller's device ID that the contracts take as their first argument.
  */
-struct PlatformControllerTarget {
+struct DmControllerTarget {
     uuid_t DriverHandle;
     uuid_t DeviceId;
 };
 
-struct PlatformController;
+struct DmController;
 
 // Every function below sends one request to the driver of controller and
-// waits for its answer. Bus->Lock of the controller's bus must be held.
+// waits for its answer. The dependency lock must be held.
 // It returns the driver's own result, or one of these local errors:
 // OS_ENOTCONNECTED when the controller has ended. Nothing is sent.
 // OS_ECONNABORTED when the request could not be sent or the transport reports
 // the request as failed. deviced treats this as a gone driver, and the
 // controller ends.
-// OS_ETIMEOUT when no answer arrived within PLATFORM_CONTROLLER_CALL_DEADLINE_MS.
+// OS_ETIMEOUT when no answer arrived within DM_CONTROLLER_CALL_DEADLINE_MS.
 // The request is abandoned, and a late answer is dropped.
 // OS_EPROTOCOL when the answer could not be decoded.
 // Output values are written only when the driver answered OS_EOK.
 
 __EXTERN oserr_t
-PlatformControllerGpioSetDirection(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   line,
-    _In_ uint32_t                   direction,
-    _In_ uint32_t                   value);
+DmControllerGpioSetDirection(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line,
+    _In_ uint32_t             direction,
+    _In_ uint32_t             value);
 
 __EXTERN oserr_t
-PlatformControllerGpioSetValue(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   line,
-    _In_ uint32_t                   value);
+DmControllerGpioSetValue(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line,
+    _In_ uint32_t             value);
 
 __EXTERN oserr_t
-PlatformControllerGpioGetValue(
-    _In_  struct PlatformController* controller,
-    _In_  uint32_t                   line,
-    _Out_ uint32_t*                  value);
+DmControllerGpioGetValue(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             line,
+    _Out_ uint32_t*            value);
 
 __EXTERN oserr_t
-PlatformControllerClockGetEnabled(
-    _In_  struct PlatformController* controller,
-    _In_  uint32_t                   clock,
-    _Out_ int*                       enabled);
+DmControllerClockGetEnabled(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             clock,
+    _Out_ int*                 enabled);
 
 __EXTERN oserr_t
-PlatformControllerClockSetEnabled(
-    _In_ struct PlatformController* controller,
-    _In_ uint32_t                   clock,
-    _In_ int                        enabled);
+DmControllerClockSetEnabled(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             clock,
+    _In_ int                  enabled);
 
 __EXTERN oserr_t
-PlatformControllerClockGetRate(
-    _In_  struct PlatformController* controller,
-    _In_  uint32_t                   clock,
-    _Out_ uint64_t*                  rate);
+DmControllerClockGetRate(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             clock,
+    _Out_ uint64_t*            rate);
 
-#endif //!__DEVICED_PLATFORM_CONTROLLER_CALLS_H__
+#endif //!__DEVICED_DEPENDENCY_CONTROLLER_CALLS_H__

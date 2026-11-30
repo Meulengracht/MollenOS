@@ -36,8 +36,9 @@
 #include <firmware/boards/bcm2712-pins.h>
 #include <stdlib.h>
 
+#include <dependency/owners.h>
+
 #include <bus/platform/records.h>
-#include <bus/platform/owners/owner-list.h>
 #include <bus/platform/owners/pins.h>
 
 /**
@@ -105,7 +106,7 @@ __PinsRelease(
     return OS_EOK;
 }
 
-static const struct PlatformDependencyOperations g_pinOperations = {
+static const struct DmDependencyOperations g_pinOperations = {
     .Acquire = __PinsAcquire,
     .Release = __PinsRelease,
     .Accepts = __PinsAccepts
@@ -148,7 +149,9 @@ __PinsVisit(
     controller->Name = node->Name;
 
     usched_mtx_lock(&walk->Bus->Lock);
-    status = PlatformDependencyRegister(walk->Bus, node->NodeOffset, &g_pinOperations, controller);
+    DmDependencyLock();
+    status = DmDependencyRegister(node->NodeOffset, &g_pinOperations, controller);
+    DmDependencyUnlock();
     if (status == OS_EOK) {
         controller->Next = walk->Bus->PinControllers;
         walk->Bus->PinControllers = controller;
@@ -191,7 +194,7 @@ PlatformPinControllersRemove(
 
     // Check every controller first, so a busy one leaves all of them in place.
     for (controller = bus->PinControllers; controller != NULL; controller = controller->Next) {
-        if (PlatformDependencyUsers(bus, controller->Node) != 0) {
+        if (DmDependencyUsers(controller->Node) != 0) {
             TRACE("PlatformPinControllersRemove: pin controller %s still has users", controller->Name);
             return OS_EBUSY;
         }
@@ -199,7 +202,7 @@ PlatformPinControllersRemove(
 
     while (bus->PinControllers != NULL) {
         controller = bus->PinControllers;
-        status = PlatformDependencyUnregister(bus, controller->Node);
+        status = DmDependencyUnregister(controller->Node);
         if (status != OS_EOK) {
             ERROR("PlatformPinControllersRemove: pin controller %s could not be unregistered (%u)",
                   controller->Name, status);

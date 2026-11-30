@@ -27,6 +27,7 @@
 #include <os/usched/mutex.h>
 #include <stdatomic.h>
 
+#include <dependency/consumer/consumer.h>
 #include <firmware/boards/rp1.h>
 #include <bus/pci/bars.h>
 
@@ -35,36 +36,17 @@ struct PciDevice;
 struct DmPublicationGroup;
 struct Rp1Runtime;
 struct Rp1Ethernet;
-struct Rp1Serial;
+struct Rp1Clocks;
+struct Rp1Pins;
 
 /**
- * @brief Whether the driver of one RP1 child has prepared it. Protected by the
- * bus lock.
- */
-enum Rp1ChildState {
-    // DevicePrepare has not completed, or DeviceStop has undone it. A zeroed
-    // child starts here. A successful DevicePrepare leaves it. For an Ethernet
-    // child, saved setup (Rp1Child.Ethernet) can still exist here: after a
-    // failed setup, a failed PHY reset or a stop that must be retried. The
-    // same holds for the saved setup of a UART child (Rp1Child.Serial) after
-    // a failed setup or a stop that must be retried.
-    Rp1ChildNotPrepared = 0,
-    // DevicePrepare completed. DeviceStart, DMA and interrupt requests are
-    // allowed. For an Ethernet child the clocks are set up. For a UART child
-    // clk_uart runs and its pins have the UART function. DeviceStop, a failed
-    // PHY reset and the start of an Ethernet or UART release leave it.
-    Rp1ChildPrepared
-};
-
-/**
- * @brief Registered memory resources and preparation state for one RP1 child.
+ * @brief Registered memory resources and DMA users of one RP1 child.
  * Published stores resources already created, including partial setup after an
  * error. Before Ethernet shutdown, all DMA leases counted by DmaReferences must
  * be released.
  */
 struct Rp1ChildResources {
     struct DeviceResources Published;
-    enum Rp1ChildState     State;
     uint32_t               DmaReferences;
 };
 
@@ -75,15 +57,22 @@ struct Rp1ChildResources {
  * the bus and its PCI parent alive, and the parent keeps firmware mapped.
  * Before accessing a child without a resource reference, the caller must ensure
  * that the bus and host stay alive for the duration of the access.
+ *
+ * Consumer holds the dependencies of the child and whether its driver has
+ * prepared it (dependency/consumer/consumer.h). Only the UARTs and the
+ * Ethernet MAC have a plan. Every other child keeps what the firmware set up,
+ * and its preparation holds no token. Ethernet is the saved state of the PHY
+ * reset line of the Ethernet MAC, see ethernet.c. Both are protected by the
+ * bus lock.
  */
 struct Rp1Child {
-    struct Rp1Child*         Next;
-    struct Rp1Bus*           Bus;
-    uuid_t                   DeviceId;
-    struct FdtRp1Device      Firmware;
-    struct Rp1ChildResources Resources;
-    struct Rp1Ethernet*      Ethernet;
-    struct Rp1Serial*        Serial;
+    struct Rp1Child*            Next;
+    struct Rp1Bus*              Bus;
+    uuid_t                      DeviceId;
+    struct FdtRp1Device         Firmware;
+    struct Rp1ChildResources    Resources;
+    struct DmDependencyConsumer Consumer;
+    struct Rp1Ethernet*         Ethernet;
 };
 
 /**
@@ -121,10 +110,12 @@ enum Rp1BusState {
 };
 
 struct Rp1Bus {
-    // Protects State, Runtime and every child's Resources. When both are needed,
-    // take the PCI lock before this lock. Child requests take only this lock
-    // and must not enter PCI or registry locking paths while holding it. PCI
-    // access may take the host's configuration lock last during setup or cleanup.
+    // Protects State, Runtime and every child's Resources, Consumer and
+    // Ethernet. When both are needed, take the PCI lock before this lock.
+    // Child requests take this lock, and the dependency lock after it for a
+    // stage, clock rate or PHY reset request (dependency/owners.h). They must
+    // not enter PCI or registry locking paths while holding it. PCI access may
+    // take the host's configuration lock last during setup or cleanup.
     struct usched_mtx Lock;
 
     // Description supplied by the PCI host. Do not free it when releasing the bus.
@@ -144,6 +135,12 @@ struct Rp1Bus {
     // Stores messages and mappings, including partial setup or cleanup.
     struct Rp1Runtime* Runtime;
     enum Rp1BusState   State;
+
+    // The owners of the clock block and of the pin states of the GPIO block
+    // (clocks.c and pins.c). NULL when the firmware describes no such block.
+    // The dependency lock protects what they point to.
+    struct Rp1Clocks*  Clocks;
+    struct Rp1Pins*    Pins;
 };
 
 /**
