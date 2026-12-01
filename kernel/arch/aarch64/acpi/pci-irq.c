@@ -20,12 +20,7 @@
 #include <debug.h>
 #include <interrupts/interrupts.h>
 
-// GIC (Arm interrupt controller) interrupt ids below 32 belong to a single CPU,
-// so they cannot be used by PCI devices. Ids from 1020 up are reserved. We do not
-// check the upper limit of the real hardware here, the controller does that when
-// the interrupt is allocated.
-#define ACPI_PCI_SPI_MIN 32U
-#define ACPI_PCI_SPI_MAX 1019U
+#include "../common/private.h"
 
 // Holds the interrupt found while reading a link's _CRS (its current resources).
 // The result is only used once the whole list has been checked. We accept a
@@ -63,7 +58,11 @@ __ReadCurrentPciLinkResource(
         irq->Shareable > ACPI_SHARED || irq->ResourceSource.StringLength != 0) {
         return AE_SUPPORT;
     }
-    if (irq->Interrupts[0] < ACPI_PCI_SPI_MIN || irq->Interrupts[0] > ACPI_PCI_SPI_MAX) {
+    // GIC (Arm interrupt controller) IDs below 32 belong to a single CPU, so
+    // PCI devices can only use shared ones (SPIs). We do not check the limit
+    // of the real hardware here, the GIC driver does that when the interrupt
+    // is allocated.
+    if (!Arm64GicIsSpiId(irq->Interrupts[0])) {
         return AE_SUPPORT;
     }
 

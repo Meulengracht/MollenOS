@@ -22,6 +22,7 @@
  */
 
 #include <machine.h>
+#include <console.h>
 #include <arch/output.h>
 #include <arch/io.h>
 #include <arch/x86/vbe.h>
@@ -40,40 +41,19 @@ __SetTerminalMode(
     g_bootTerminal.FrameBufferAddressPhysical = STD_VIDEO_MEMORY;
 }
 
-static void
-__SetFramebufferMode(
-        _In_ struct VBootVideo* video)
-{
-    g_bootTerminal.Info.Type                  = OSBOOTVIDEO_FRAMEBUFFER;
-    g_bootTerminal.FrameBufferAddressPhysical = video->FrameBuffer;
-    g_bootTerminal.Info.Width                 = video->Width;
-    g_bootTerminal.Info.Height                = video->Height;
-    g_bootTerminal.Info.DepthBits             = (int)video->BitsPerPixel;
-    g_bootTerminal.Info.BytesPerScanline      = video->Pitch;
-    g_bootTerminal.Info.Red.Position          = (int)video->RedPosition;
-    g_bootTerminal.Info.Red.Mask              = (int)video->RedMask;
-    g_bootTerminal.Info.Blue.Position         = (int)video->BluePosition;
-    g_bootTerminal.Info.Blue.Mask             = (int)video->BlueMask;
-    g_bootTerminal.Info.Green.Position        = (int)video->GreenPosition;
-    g_bootTerminal.Info.Green.Mask            = (int)video->GreenMask;
-    g_bootTerminal.Info.Alpha.Position        = (int)video->ReservedPosition;
-    g_bootTerminal.Info.Alpha.Mask            = (int)video->ReservedMask;
-}
-
 void
 OutputInitialize(void)
 {
-    // Which kind of mode has been enabled for us
-    if (GetMachine()->BootInformation.Video.FrameBuffer) {
-        __SetFramebufferMode(&GetMachine()->BootInformation.Video);
+    // Prefer the framebuffer when the loader set one up.
+    if (VideoSetBootFramebuffer(&GetMachine()->BootInformation.Video, &g_bootTerminal) == OS_EOK) {
+        return;
     }
-    else {
-        // Either headless or terminal mode
-        if (!GetMachine()->BootInformation.Video.Pitch) {
-            return;
-        }
-        __SetTerminalMode(&GetMachine()->BootInformation.Video);
+
+    // Either headless or terminal mode
+    if (!GetMachine()->BootInformation.Video.Pitch) {
+        return;
     }
+    __SetTerminalMode(&GetMachine()->BootInformation.Video);
 }
 
 BootTerminal_t*

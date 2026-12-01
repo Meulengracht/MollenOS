@@ -41,15 +41,17 @@ typedef struct Arm64GicInterrupt {
 /**
  * @brief Decode the specifier cells <type number flags> of a GIC interrupt.
  *
- * The tree counts SPIs and PPIs from zero. This adds the ID where each type
- * starts in the GIC, so SPI 5 becomes interrupt 37. The caller must already
- * know that reference->Node is the GIC it expects.
+ * The tree counts SPIs, PPIs and extended SPIs from zero. This adds the ID
+ * where each type starts in the GIC, so SPI 5 becomes interrupt 37 and
+ * extended SPI 5 becomes interrupt 4101. Only the type's ID range is checked
+ * here, not whether this GIC has the interrupt. The caller must already know
+ * that reference->Node is the GIC it expects.
  *
  * @param reference Interrupt read with DeviceTreeReadInterrupt.
  * @param interruptOut Receives the decoded interrupt on success.
  * @return OS_EOK on success, OS_ENOTSUPPORTED if the specifier does not have
- *         three cells or its type is not SPI or PPI, or OS_EINVALPARAMS if the
- *         number is outside the range of its type.
+ *         three cells or its type is not SPI, PPI or extended SPI, or
+ *         OS_EINVALPARAMS if the number is outside the range of its type.
  */
 KERNELAPI oserr_t KERNELABI
 Arm64GicDecodeInterrupt(

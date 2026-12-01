@@ -506,14 +506,16 @@ ArchDeviceTreeInitialize(
 
     // Register the GIC with the shared kernel controller list, using its device
     // tree phandle as the ID and its physical distributor address as the base.
-    // IDs start at zero and cover the kernel's supported interrupt range. The
+    // Its interrupt IDs start at zero and cover the classic IDs and, on builds
+    // with room for them, the extended SPIs (see ARM64_GIC_LINE_COUNT). The
     // hardware count and register setup are determined later by the GIC
-    // initialization path. Return registration failure even though CPU/platform
-    // state has already been published, as this startup path does not undo it.
+    // initialization path. Return registration failure even though
+    // CPU/platform state has already been published, as this startup path
+    // does not undo it.
     return CreateInterruptController(
         description.Gic->Phandle,
         0,
-        INTERRUPT_PHYSICAL_END,
+        ARM64_GIC_LINE_COUNT,
         description.Platform.Gic.Distributor
     );
 }

@@ -34,6 +34,15 @@
 #define GIC_FRAME_SIZE       0x10000U
 #define GIC_RD_SIZE          (2U * GIC_FRAME_SIZE)
 #define GIC_PIDR2            0xffe8U
+
+// GIC_PIDR2.ArchRev[7:4] is the architecture revision of a GIC register frame:
+// 3 for GICv3, and 4 for GICv4 and GICv4.1. A GICv4 is driven through its
+// GICv3 interface only. Virtual LPIs are never used, the VLPI frames are never
+// mapped, and GICR_VPROPBASER and GICR_VPENDBASER are never written.
+#define GIC_PIDR2_ARCH_MASK  0xf0U
+#define GIC_PIDR2_ARCH_SHIFT 4U
+#define GIC_PIDR2_ARCH_GICV3 0x30U
+#define GIC_PIDR2_ARCH_GICV4 0x40U
 #define GICD_IROUTER         0x6000U
 #define GICD_RWP             (1U << 31)
 #define GICD_RSS             (1U << 26)
@@ -50,9 +59,96 @@
 #define ICC_CTLR_EOIMODE     (1ULL << 1)
 #define GIC_ICACTIVER        0x380U
 
-static uintptr_t    g_distributor;
-static unsigned int g_interruptCount;
-static int          g_needsRangeSelector;
+// GICD_TYPER.ESPI (bit 8) says the extended SPI range exists. ESPI_range
+// [31:27] then gives its size as 32 * (ESPI_range + 1) IDs, from ID 4096.
+#define GICD_ESPI             (1U << 8)
+#define GICD_ESPI_RANGE_SHIFT 27U
+#define GICD_ESPI_RANGE_MASK  0x1fU
+
+// Extended SPIs have their own copy of each distributor register array. The
+// first register of each array covers ID 4096, and they use the same bit and
+// byte layout as the classic arrays.
+#define GICD_IGROUPR_E       0x1000U
+#define GICD_ISENABLER_E     0x1200U
+#define GICD_ICENABLER_E     0x1400U
+#define GICD_ICPENDR_E       0x1800U
+#define GICD_ICACTIVER_E     0x1c00U
+#define GICD_IPRIORITYR_E    0x2000U
+#define GICD_ICFGR_E         0x3000U
+#define GICD_IROUTER_E       0x8000U
+
+// __Initialize maps one 64 KiB distributor frame. The highest extended
+// register, IROUTER<n>E for ID 5119, ends at 0x8000 + 1024 * 8 = 0xa000.
+_Static_assert(GICD_IROUTER_E + (GICD_ESPI_RANGE_MASK + 1) * 32 * 8 <= GIC_FRAME_SIZE,
+    "Extended SPI registers must fit in the mapped distributor frame");
+
+/**
+ * @brief The distributor registers of one set of SPIs.
+ * Each field is the offset of the first register of an array. That first
+ * register covers the ID in IdBase. Each 32-bit register then covers 32
+ * (one bit each), 16 (two bits each) or 4 (one byte each) IDs, and IROUTER
+ * has one 64-bit register per ID.
+ */
+struct __GicSpiRegisters {
+    unsigned int IdBase;
+    unsigned int Group;
+    unsigned int SetEnable;
+    unsigned int ClearEnable;
+    unsigned int ClearPending;
+    unsigned int ClearActive;
+    unsigned int Priority;
+    unsigned int Configuration;
+    unsigned int Router;
+};
+
+/**
+ * @brief The SPIs a distributor supports in one ID range.
+ * IDs First up to (not including) End exist in hardware and use Registers.
+ * End equals First when the range is empty.
+ */
+struct __GicSpiRange {
+    const struct __GicSpiRegisters* Registers;
+    unsigned int                    First;
+    unsigned int                    End;
+};
+
+// The classic arrays start at ID 0. The redistributor SGI frame uses the
+// same offsets for the private IDs 0-31.
+static const struct __GicSpiRegisters g_classicRegisters = {
+    .IdBase        = 0,
+    .Group         = ARM64_GICD_IGROUPR,
+    .SetEnable     = ARM64_GICD_ISENABLER,
+    .ClearEnable   = ARM64_GICD_ICENABLER,
+    .ClearPending  = ARM64_GICD_ICPENDR,
+    .ClearActive   = GIC_ICACTIVER,
+    .Priority      = ARM64_GICD_IPRIORITYR,
+    .Configuration = ARM64_GICD_ICFGR,
+    .Router        = GICD_IROUTER
+};
+
+static const struct __GicSpiRegisters g_extendedRegisters = {
+    .IdBase        = INTERRUPT_EXTENDED_SPI_BASE,
+    .Group         = GICD_IGROUPR_E,
+    .SetEnable     = GICD_ISENABLER_E,
+    .ClearEnable   = GICD_ICENABLER_E,
+    .ClearPending  = GICD_ICPENDR_E,
+    .ClearActive   = GICD_ICACTIVER_E,
+    .Priority      = GICD_IPRIORITYR_E,
+    .Configuration = GICD_ICFGR_E,
+    .Router        = GICD_IROUTER_E
+};
+
+// The two SPI ranges, in the order they are reset.
+enum __GicSpiRangeIndex {
+    GIC_SPI_RANGE_CLASSIC,
+    GIC_SPI_RANGE_EXTENDED,
+    GIC_SPI_RANGE_COUNT
+};
+
+static uintptr_t            g_distributor;
+static struct __GicSpiRange g_spiRanges[GIC_SPI_RANGE_COUNT];
+static int                  g_needsRangeSelector;
+static uint32_t             g_architecture;
 
 static oserr_t
 __WaitClear(
@@ -94,10 +190,24 @@ __AffinityValue(
     return (uint32_t)(affinity & 0xffffff) | (uint32_t)((affinity >> 8) & 0xff000000);
 }
 
+// Reads the architecture revision of a mapped distributor or redistributor
+// frame. Returns GIC_PIDR2_ARCH_GICV3 or GIC_PIDR2_ARCH_GICV4, or 0 for any
+// revision this driver does not support.
+static uint32_t
+__ReadArchitecture(
+    _In_ uintptr_t frame)
+{
+    uint32_t architecture = __GicRead32(frame, GIC_PIDR2) & GIC_PIDR2_ARCH_MASK;
+
+    if (architecture != GIC_PIDR2_ARCH_GICV3 && architecture != GIC_PIDR2_ARCH_GICV4) {
+        return 0;
+    }
+    return architecture;
+}
+
 static oserr_t
 __MatchRedistributor(
     _In_  uint64_t                physical,
-    _In_  uint64_t                remaining,
     _In_  PlatformCpuCoreBlock_t* expected,
     _Out_ uint64_t*               step,
     _Out_ int*                    last)
@@ -105,25 +215,22 @@ __MatchRedistributor(
     uintptr_t mapped;
     uint64_t  type;
 
-    if (remaining < GIC_RD_SIZE) {
-        return OS_EINVALPARAMS;
-    }
-
+    // Only the RD and SGI frames are mapped and used, also on a GICv4.
     mapped = Arm64MapDevice(physical, GIC_RD_SIZE);
     if (!mapped) {
         return OS_EOOM;
     }
 
-    if ((__GicRead32(mapped, GIC_PIDR2) & 0xf0) != 0x30) {
+    // Every frame of one GIC must report the same revision as the distributor.
+    if (__ReadArchitecture(mapped) != g_architecture) {
         return OS_ENOTSUPPORTED;
     }
 
+    // A redistributor with VLPI frames (GICR_TYPER.VLPIS) takes four frames
+    // instead of two. The caller decides whether the extra frames must fit.
     type = __GicRead64(mapped, GICR_TYPER);
     *step = (type & GICR_VLPIS) ? 2 * GIC_RD_SIZE : GIC_RD_SIZE;
     *last = (type & GICR_LAST) != 0;
-    if (*step > remaining) {
-        return OS_EINVALPARAMS;
-    }
 
     // Extended PPIs (GICR_TYPER.PPInum) need extra interrupt tables and SGI
     // frame registers that we do not support. Fail here, otherwise firmware
@@ -158,6 +265,7 @@ static oserr_t
 __DiscoverRedistributors(void)
 {
     const struct Arm64GicDescription* gic = &g_arm64Platform.Gic;
+    uint64_t                          remaining;
     uint64_t                          step;
     int                               last;
     oserr_t                           status;
@@ -171,9 +279,13 @@ __DiscoverRedistributors(void)
         uint64_t offset = 0;
         
         do {
+            remaining = gic->Regions[i].Length - offset;
+            if (remaining < GIC_RD_SIZE) {
+                return OS_EINVALPARAMS;
+            }
+
             status = __MatchRedistributor(
                 gic->Regions[i].Base + offset,
-                gic->Regions[i].Length - offset,
                 NULL,
                 &step,
                 &last
@@ -182,6 +294,11 @@ __DiscoverRedistributors(void)
                 return status;
             }
 
+            // The walk steps over all frames of this redistributor, so they
+            // must all be inside the region, even the unused VLPI frames.
+            if (step > remaining) {
+                return OS_EINVALPARAMS;
+            }
             offset += step;
         } while (!last && offset < gic->Regions[i].Length);
     }
@@ -189,10 +306,12 @@ __DiscoverRedistributors(void)
     for (unsigned int i = 0; i < (unsigned int)GetMachine()->Processor.NumberOfCores; i++) {
         PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(GetProcessorCore(i));
         
+        // A GICC entry gives the base of one CPU's redistributor and nothing
+        // about its size. There is no walk, so only the two frames the kernel
+        // maps matter, and a GICv4 redistributor's VLPI frames are not checked.
         if (!gic->RegionCount) {
             status = __MatchRedistributor(
                 core->Gic.RedistributorPhysical,
-                GIC_RD_SIZE,
                 core,
                 &step,
                 &last
@@ -361,15 +480,138 @@ __InitializeCore(void)
     return OS_EOK;
 }
 
+// Byte offset of the register that holds line, in the register array that
+// starts at offset base. Each 32-bit register covers idsPerRegister IDs.
+static unsigned int
+__SpiRegister(
+    _In_ const struct __GicSpiRegisters* registers,
+    _In_ unsigned int                    base,
+    _In_ unsigned int                    line,
+    _In_ unsigned int                    idsPerRegister)
+{
+    return base + ((line - registers->IdBase) / idsPerRegister) * 4;
+}
+
+static void
+__ReadSpiRanges(
+    _In_ uint32_t type)
+{
+    unsigned int classicEnd;
+    unsigned int extendedCount = 0;
+
+    // TYPER.ITLinesNumber[4:0] is the number of 32-ID blocks minus one,
+    // including the private IDs 0-31. The result is the upper limit of IDs,
+    // and says nothing about how many devices are connected. IDs 1020-1023
+    // are special values returned on acknowledge, so cap the count below them,
+    // even when TYPER covers 1024 IDs.
+    classicEnd = ((type & 31) + 1) * 32;
+    if (classicEnd > ARM64_GIC_SPECIAL_ID_BASE) {
+        classicEnd = ARM64_GIC_SPECIAL_ID_BASE;
+    }
+
+    // Extended SPIs only exist when TYPER.ESPI is set. Firmware may have left
+    // some of them enabled, so all of them are reset like the classic SPIs.
+    if (type & GICD_ESPI) {
+        extendedCount = (((type >> GICD_ESPI_RANGE_SHIFT) & GICD_ESPI_RANGE_MASK) + 1) * 32;
+    }
+
+    g_spiRanges[GIC_SPI_RANGE_CLASSIC] = (struct __GicSpiRange) {
+        .Registers = &g_classicRegisters,
+        .First     = ARM64_GIC_SPI_BASE,
+        .End       = classicEnd
+    };
+    g_spiRanges[GIC_SPI_RANGE_EXTENDED] = (struct __GicSpiRange) {
+        .Registers = &g_extendedRegisters,
+        .First     = INTERRUPT_EXTENDED_SPI_BASE,
+        .End       = INTERRUPT_EXTENDED_SPI_BASE + extendedCount
+    };
+}
+
+// Returns the SPI range that holds line, or NULL if no range does.
+static const struct __GicSpiRange*
+__FindSpiRange(
+    _In_ unsigned int line)
+{
+    unsigned int range;
+
+    for (range = 0; range < GIC_SPI_RANGE_COUNT; range++) {
+        if (line >= g_spiRanges[range].First && line < g_spiRanges[range].End) {
+            return &g_spiRanges[range];
+        }
+    }
+    return NULL;
+}
+
+static void
+__DisableSpiRange(
+    _In_ const struct __GicSpiRange* range)
+{
+    const struct __GicSpiRegisters* registers = range->Registers;
+    unsigned int                    line;
+
+    // ICENABLER has one write-1-to-disable bit per ID, so each write disables
+    // 32 lines without a read/modify/write. Ranges start and end on a 32-ID
+    // boundary.
+    for (line = range->First; line < range->End; line += 32) {
+        __GicWrite32(g_distributor, __SpiRegister(registers, registers->ClearEnable, line, 32), 0xffffffff);
+    }
+}
+
+// Give every line in an SPI range its default state. The lines must already be
+// disabled, see __DisableSpiRange.
+static void
+__ResetSpiRange(
+    _In_ const struct __GicSpiRange* range,
+    _In_ uint64_t                    affinity)
+{
+    const struct __GicSpiRegisters* registers = range->Registers;
+    unsigned int                    line;
+
+    // Put SPIs in Group 1 for IAR1/EOIR1. These registers have one bit per ID.
+    // With security enabled, firmware must have assigned our devices to
+    // Group 1 Non-secure already, as EL1 cannot change secure assignments.
+    // Clear stale pending and active bits too. A level-triggered device still
+    // asserting its line becomes pending again, but stays disabled until a
+    // driver configures it.
+    for (line = range->First; line < range->End; line += 32) {
+        __GicWrite32(g_distributor, __SpiRegister(registers, registers->Group, line, 32), 0xffffffff);
+        __GicWrite32(g_distributor, __SpiRegister(registers, registers->ClearPending, line, 32), 0xffffffff);
+        __GicWrite32(g_distributor, __SpiRegister(registers, registers->ClearActive, line, 32), 0xffffffff);
+    }
+
+    // Priorities are one byte per ID, so each word sets four lines to 0xa0. A
+    // lower value means a higher priority, and 0xa0 is let through by the 0xff
+    // priority mask on the CPU interface. Overwrite whatever priorities firmware
+    // set, so all device interrupts start out with the same priority.
+    for (line = range->First; line < range->End; line += 4) {
+        __GicWrite32(g_distributor, __SpiRegister(registers, registers->Priority, line, 4),
+            ARM64_GIC_DEFAULT_PRIORITIES);
+    }
+
+    // ICFGR has two bits per ID, so 16 lines per word. Zero means
+    // level-triggered. This is only the default, __Configure sets the trigger
+    // mode a device needs when its line is configured.
+    for (line = range->First; line < range->End; line += 16) {
+        __GicWrite32(g_distributor, __SpiRegister(registers, registers->Configuration, line, 16), 0);
+    }
+
+    // Route all SPIs to the boot CPU, as the secondary CPUs have not set up their
+    // CPU interfaces yet. IROUTER has one 64-bit entry per ID, hence the 8-byte
+    // stride. The affinity uses the same layout as MPIDR (Aff3 at [39:32]), and
+    // IRM=0 means the interrupt goes to exactly that CPU.
+    for (line = range->First; line < range->End; line++) {
+        __GicWrite64(g_distributor, registers->Router + (line - registers->IdBase) * 8, affinity);
+    }
+}
+
 static oserr_t
 __Initialize(
-    _Out_ unsigned int* count)
+    _Out_ struct Arm64GicInterruptCounts* counts)
 {
     uint32_t     type;
     uint32_t     control;
     uint32_t     groupEnable;
-    unsigned int line;
-    unsigned int offset;
+    unsigned int range;
     uint64_t     affinity = CpuCorePlatformBlock(CpuCoreCurrent())->Affinity;
     oserr_t      status;
 
@@ -381,37 +623,25 @@ __Initialize(
 
     // The distributor is a single 64 KiB register frame. It must be mapped as
     // Device memory, so accesses go straight to the controller without any
-    // caching or speculative reads.
+    // caching or speculative reads. The frame also holds the extended SPI
+    // registers. The last of them, IROUTER<n>E for ID 5119, ends at 0xa000.
     g_distributor = Arm64MapDevice(g_arm64Platform.Gic.Distributor, GIC_FRAME_SIZE);
     if (!g_distributor) {
         return OS_EOOM;
     }
 
-    // Make sure the hardware agrees with firmware that this is a GICv3
-    // (PIDR2.ArchRev[7:4] == 3) before writing any registers. Other revisions
-    // may need a different setup sequence.
-    if ((__GicRead32(g_distributor, GIC_PIDR2) & 0xf0) != 0x30) {
+    // Make sure the hardware agrees with firmware that this GIC has the GICv3
+    // interface (a GICv3 or GICv4) before writing any registers. Other
+    // revisions may need a different setup sequence. The redistributors are
+    // checked against this revision.
+    g_architecture = __ReadArchitecture(g_distributor);
+    if (!g_architecture) {
         return OS_ENOTSUPPORTED;
     }
 
-    // TYPER.ESPI (bit 8) means the extended SPI range (IDs from 4096) exists.
-    // Those use separate registers and IDs that we do not support. Fail here,
-    // otherwise firmware could leave some of them enabled that neither this
-    // setup nor the dispatcher knows about.
+    // Read how many SPIs the distributor has in each range.
     type = __GicRead32(g_distributor, ARM64_GICD_TYPER);
-    if (type & (1U << 8)) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    // TYPER.ITLinesNumber[4:0] is the number of 32-ID blocks minus one,
-    // including the private IDs 0-31. The result is the upper limit of IDs,
-    // and says nothing about how many devices are connected. IDs 1020-1023
-    // are special values returned on acknowledge, so cap the count below them,
-    // even when TYPER covers 1024 IDs.
-    g_interruptCount = ((type & 31) + 1) * 32;
-    if (g_interruptCount > ARM64_GIC_SPECIAL_ID_BASE) {
-        g_interruptCount = ARM64_GIC_SPECIAL_ID_BASE;
-    }
+    __ReadSpiRanges(type);
 
     // Find the redistributor frame of each CPU by matching affinities, as the
     // frames can be in a different order than the CPU list. This also checks
@@ -468,56 +698,19 @@ __Initialize(
     }
 
     // IDs 0-15 are SGIs and 16-31 are PPIs. With affinity routing their state
-    // is kept in each redistributor, so the distributor loops start at the
-    // first SPI (32). ICENABLER has one write-1-to-disable bit per ID, so each
-    // write disables 32 lines without a read/modify/write.
-    for (line = 32; line < g_interruptCount; line += 32) {
-        offset = (line / 32) * 4;
-        __GicWrite32(g_distributor, ARM64_GICD_ICENABLER + offset, 0xffffffff);
+    // is kept in each redistributor, so only the SPI ranges are reset here.
+    // Disable every SPI first, and wait for the disables to complete before
+    // changing the rest of the configuration. Disabling Group 1 above did not
+    // clear the enable bit of each line.
+    for (range = 0; range < GIC_SPI_RANGE_COUNT; range++) {
+        __DisableSpiRange(&g_spiRanges[range]);
     }
-
-    // Wait for the line disables to complete before changing the rest of the
-    // configuration. Disabling Group 1 above did not clear the enable bit of
-    // each line.
     status = __WaitClear(g_distributor, ARM64_GICD_CTLR, GICD_RWP);
     if (status != OS_EOK) {
         return status;
     }
-    
-    // Put SPIs in Group 1 for IAR1/EOIR1. These registers have one bit per ID.
-    // With security enabled, firmware must have assigned our devices to
-    // Group 1 Non-secure already, as EL1 cannot change secure assignments.
-    // Clear stale pending and active bits too. A level-triggered device still
-    // asserting its line becomes pending again, but stays disabled until a
-    // driver configures it.
-    for (line = 32; line < g_interruptCount; line += 32) {
-        offset = (line / 32) * 4;
-        __GicWrite32(g_distributor, ARM64_GICD_IGROUPR + offset, 0xffffffff);
-        __GicWrite32(g_distributor, ARM64_GICD_ICPENDR + offset, 0xffffffff);
-        __GicWrite32(g_distributor, GIC_ICACTIVER + offset, 0xffffffff);
-    }
-
-    // Priorities are one byte per ID, so each word sets four lines to 0xa0. A
-    // lower value means a higher priority, and 0xa0 is let through by the 0xff
-    // priority mask on the CPU interface. Overwrite whatever priorities firmware
-    // set, so all device interrupts start out with the same priority.
-    for (line = 32; line < g_interruptCount; line += 4) {
-        __GicWrite32(g_distributor, ARM64_GICD_IPRIORITYR + line, ARM64_GIC_DEFAULT_PRIORITIES);
-    }
-
-    // ICFGR has two bits per ID, so 16 lines per word. Zero means
-    // level-triggered. This is only the default, __Configure sets the trigger
-    // mode a device needs when its line is configured.
-    for (line = 32; line < g_interruptCount; line += 16) {
-        __GicWrite32(g_distributor, ARM64_GICD_ICFGR + (line / 16) * 4, 0);
-    }
-
-    // Route all SPIs to the boot CPU, as the secondary CPUs have not set up their
-    // CPU interfaces yet. IROUTER has one 64-bit entry per ID, hence the 8-byte
-    // stride. The affinity uses the same layout as MPIDR (Aff3 at [39:32]), and
-    // IRM=0 means the interrupt goes to exactly that CPU.
-    for (line = 32; line < g_interruptCount; line++) {
-        __GicWrite64(g_distributor, GICD_IROUTER + line * 8, affinity);
+    for (range = 0; range < GIC_SPI_RANGE_COUNT; range++) {
+        __ResetSpiRange(&g_spiRanges[range], affinity);
     }
 
     // Before the boot CPU can receive interrupts, its redistributor must be
@@ -540,8 +733,72 @@ __Initialize(
     }
 
     // Only report the number of IDs once all setup has succeeded. The common
-    // interrupt code uses it to reject invalid IDs.
-    *count = g_interruptCount;
+    // interrupt code builds its interrupt table layout from these counts and
+    // uses it to reject invalid IDs. The table may hold fewer extended SPIs
+    // than the hardware has. The rest were still reset above, so they stay
+    // disabled.
+    counts->InterruptCount = g_spiRanges[GIC_SPI_RANGE_CLASSIC].End;
+    counts->ExtendedCount  = g_spiRanges[GIC_SPI_RANGE_EXTENDED].End - INTERRUPT_EXTENDED_SPI_BASE;
+    if (counts->ExtendedCount > INTERRUPT_EXTENDED_SPI_MAX_COUNT) {
+        counts->ExtendedCount = INTERRUPT_EXTENDED_SPI_MAX_COUNT;
+    }
+
+    // The kernel records a GICv4 as a GICv3, so state here what the hardware
+    // reports: its architecture revision and the IDs in both SPI ranges.
+    DEBUG("GIC distributor=%llx architecture=GICv%u ids=%u extended-spis=%u",
+        g_arm64Platform.Gic.Distributor, g_architecture >> GIC_PIDR2_ARCH_SHIFT,
+        g_spiRanges[GIC_SPI_RANGE_CLASSIC].End,
+        g_spiRanges[GIC_SPI_RANGE_EXTENDED].End - INTERRUPT_EXTENDED_SPI_BASE);
+    return OS_EOK;
+}
+
+/**
+ * @brief Where the registers of one interrupt line are.
+ * Registers is the register set that holds the line's bits. LineFrame is the
+ * mapped frame with those per-line registers. ControlFrame is the mapped frame
+ * whose control register reports pending writes, with WritePending as the bit
+ * to wait on.
+ */
+struct __GicLineRegisters {
+    const struct __GicSpiRegisters* Registers;
+    uintptr_t                       LineFrame;
+    uintptr_t                       ControlFrame;
+    uint32_t                        WritePending;
+};
+
+// Fill location with where the registers of line are. Returns OS_EINVALPARAMS
+// for an SPI that no range of this distributor holds.
+static oserr_t
+__FindLineRegisters(
+    _In_  unsigned int               line,
+    _Out_ struct __GicLineRegisters* location)
+{
+    uintptr_t                   rd;
+    const struct __GicSpiRange* range;
+
+    // SGIs and PPIs (IDs below 32) are private to each CPU. They live in the
+    // SGI frame of the calling CPU's redistributor, which uses the classic
+    // register offsets, and the redistributor control register reports its
+    // pending writes.
+    if (line < ARM64_GIC_SPI_BASE) {
+        rd = CpuCorePlatformBlock(CpuCoreCurrent())->Gic.Redistributor;
+        location->Registers    = &g_classicRegisters;
+        location->LineFrame    = rd + GIC_FRAME_SIZE;
+        location->ControlFrame = rd;
+        location->WritePending = GICR_RWP;
+        return OS_EOK;
+    }
+
+    // SPIs are shared and live in the distributor, in the register set of
+    // their range. Extended SPIs count from ID 4096 in their own set.
+    range = __FindSpiRange(line);
+    if (range == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    location->Registers    = range->Registers;
+    location->LineFrame    = g_distributor;
+    location->ControlFrame = g_distributor;
+    location->WritePending = GICD_RWP;
     return OS_EOK;
 }
 
@@ -550,38 +807,52 @@ __Configure(
     _In_ const InterruptControllerResource_t* interrupt,
     _In_ int                                  enable)
 {
-    unsigned int line = interrupt->Line;
-    uintptr_t    rd = CpuCorePlatformBlock(CpuCoreCurrent())->Gic.Redistributor;
-    uintptr_t    bank = line < 32 ? rd + GIC_FRAME_SIZE : g_distributor;
-    uintptr_t    controlBase = line < 32 ? rd : g_distributor;
-    unsigned int offset = (line / 32) * 4;
-    unsigned int shift = (line % 16) * 2;
-    uint32_t     configuration;
-    oserr_t      status;
+    struct __GicLineRegisters location;
+    unsigned int              line = interrupt->Line;
+    uint32_t                  lineMask;
+    unsigned int              shift;
+    unsigned int              offset;
+    uint32_t                  configuration;
+    oserr_t                   status;
 
-    __GicWrite32(bank, ARM64_GICD_ICENABLER + offset, 1U << (line % 32));
+    status = __FindLineRegisters(line, &location);
+    if (status != OS_EOK) {
+        return status;
+    }
+    lineMask = 1U << ((line - location.Registers->IdBase) % 32);
+    shift = ((line - location.Registers->IdBase) % 16) * 2;
+
+    __GicWrite32(
+        location.LineFrame,
+        __SpiRegister(location.Registers, location.Registers->ClearEnable, line, 32),
+        lineMask
+    );
     
     // A DSB does not wait for the controller. Wait for RWP, so we know the
     // disable has completed.
-    status = __WaitClear(controlBase, ARM64_GICD_CTLR, line < 32 ? GICR_RWP : GICD_RWP);
+    status = __WaitClear(location.ControlFrame, ARM64_GICD_CTLR, location.WritePending);
     if (status != OS_EOK) {
         return status;
     }
 
-    offset = ARM64_GICD_ICFGR + (line / 16) * 4;
-    configuration = __GicRead32(bank, offset) & ~(3U << shift);
+    offset = __SpiRegister(location.Registers, location.Registers->Configuration, line, 16);
+    configuration = __GicRead32(location.LineFrame, offset) & ~(3U << shift);
     if (!(interrupt->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE)) {
         configuration |= 2U << shift;
     }
 
-    __GicWrite32(bank, offset, configuration);
-    if ((__GicRead32(bank, offset) & (3U << shift)) != (configuration & (3U << shift))) {
+    __GicWrite32(location.LineFrame, offset, configuration);
+    if ((__GicRead32(location.LineFrame, offset) & (3U << shift)) != (configuration & (3U << shift))) {
         return OS_ENOTSUPPORTED;
     }
 
     if (enable) {
         GIC_BARRIER();
-        __GicWrite32(bank, ARM64_GICD_ISENABLER + (line / 32) * 4, 1U << (line % 32));
+        __GicWrite32(
+            location.LineFrame,
+            __SpiRegister(location.Registers, location.Registers->SetEnable, line, 32),
+            lineMask
+        );
     }
 
     GIC_BARRIER();

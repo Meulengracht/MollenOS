@@ -35,12 +35,25 @@
 #define INTERRUPT_PHYSICAL_BASE 32
 #define INTERRUPT_PHYSICAL_END  1020
 
-// The Pi 4 aggregate MSI controller dispatches 32 messages through software IDs.
+// Extended SPIs are an extra block of shared device interrupts that some
+// GICv3 controllers have (GICv3.1 and later). The GIC numbers them from 4096,
+// up to 1024 of them. Those IDs are far above the 1020 classic IDs, so they
+// cannot be used as interrupt table indexes directly. Instead they use a block
+// of table slots that starts at INTERRUPT_EXTENDED_TABLE_BASE, right after the
+// classic IDs and the four special IDs 1020..1023.
+#define INTERRUPT_EXTENDED_SPI_BASE   4096
+#define INTERRUPT_EXTENDED_TABLE_BASE 1024
+
+// RPi boards use GICv2, which has no extended SPIs. Their table slots from
+// 1024 hold the Pi 4 aggregate MSI controller's 32 messages instead. The
+// extended SPI block is empty there, so the two blocks can never overlap.
 #if defined(__OSCONFIG_RPI)
-#define INTERRUPT_MESSAGE_BASE   1024
-#define MAX_SUPPORTED_INTERRUPTS (INTERRUPT_MESSAGE_BASE + 32)
+#define INTERRUPT_EXTENDED_SPI_MAX_COUNT 0
+#define INTERRUPT_MESSAGE_BASE           1024
+#define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_MESSAGE_BASE + 32)
 #else
-#define MAX_SUPPORTED_INTERRUPTS INTERRUPT_PHYSICAL_END
+#define INTERRUPT_EXTENDED_SPI_MAX_COUNT 1024
+#define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_EXTENDED_TABLE_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT)
 #endif
 
 // Page size for AArch64 architecture

@@ -20,26 +20,57 @@
 
 #include "private.h"
 #include "device.h"
+#include "uart.h"
 
-static BootTerminal_t     g_terminal;
-static volatile uint32_t* g_uart;
-static int                g_uartStalled;
+// Where the early console is in its life. It starts unused, becomes ready
+// once its UART is mapped and prepared, and stops for the rest of the boot
+// when a write gives up. Then we don't wait the polling limit again for every
+// byte left in the boot log.
+enum __ConsoleState {
+    ConsoleUnavailable = 0,
+    ConsoleReady,
+    ConsoleStalled
+};
 
-// There is no timer or scheduler yet when the early console is set up, so
-// polling is limited by a number of attempts instead of by time. The limit
-// only makes sure we can't hang forever, and it does not match any specific
-// amount of time. Once a write gives up, output is turned off, so we don't
-// wait the same amount of time again for every byte left in the boot log.
-#define UART_TX_POLL_LIMIT 1000000U
+static BootTerminal_t                    g_terminal;
+static volatile uint32_t*                g_uart;
+static const struct Arm64UartOperations* g_uartOperations;
+static enum __ConsoleState               g_consoleState;
+
+static const struct Arm64UartOperations*
+__SelectUart(
+    _In_ enum Arm64UartKind kind)
+{
+    switch (kind) {
+        case Arm64UartPl011:
+            return &g_arm64UartPl011;
+#if defined(VALI_ARM64_GENI_CONSOLE)
+        // Only built in when the option is on, see spcr.c for why.
+        case Arm64UartGeni:
+            return &g_arm64UartGeni;
+#endif
+        default:
+            return NULL;
+    }
+}
 
 oserr_t
 SerialPortInitialize(void)
 {
+    const struct Arm64UartOperations* operations;
+    oserr_t                           status;
+
     if (!g_arm64Platform.Uart) {
         return OS_ENOENT;
     }
-    
+
+    // The UART stays mapped once it is, so a later call does not map it again.
     if (!g_uart) {
+        operations = __SelectUart(g_arm64Platform.UartKind);
+        if (!operations) {
+            return OS_ENOTSUPPORTED;
+        }
+
         g_uart = (void*)Arm64MapDevice(
             g_arm64Platform.Uart,
             g_arm64Platform.UartLength
@@ -47,10 +78,19 @@ SerialPortInitialize(void)
         if (!g_uart) {
             return OS_EOOM;
         }
+        g_uartOperations = operations;
     }
-    
-    // Preserve the firmware's pinmux, divisor and clock setup. The dedicated
-    // BCM2712 debug PL011 and BCM2711 PL011 share this register interface.
+
+    // Preserve the firmware's pinmux, divisor and clock setup. Only check that
+    // the UART is usable, which a later call tries again if it failed.
+    if (g_consoleState == ConsoleUnavailable) {
+        status = g_uartOperations->Prepare(g_uart);
+        if (status != OS_EOK) {
+            return status;
+        }
+        g_consoleState = ConsoleReady;
+    }
+
     g_terminal.AvailableOutputs |= VIDEO_UART;
     return OS_EOK;
 }
@@ -59,38 +99,24 @@ void
 SerialPutCharacter(
     _In_ int character)
 {
-    unsigned int attempts;
-
     // The kernel log holds its lock while it writes to us. So a transmit
     // failure can't be logged from here, as that would enter the log again
     // with its lock already held.
-    if (!g_uart || g_uartStalled) {
+    if (g_consoleState != ConsoleReady) {
         return;
     }
 
     // Serial terminals need a carriage return to start the next line at column zero.
     if (character == '\n') {
         SerialPutCharacter('\r');
-        if (g_uartStalled) {
+        if (g_consoleState != ConsoleReady) {
             return;
         }
     }
-    
-    // Do not write DR until FR.TXFF clears: a full FIFO cannot accept a byte.
-    for (attempts = 0; attempts < UART_TX_POLL_LIMIT; attempts++) {
-        if (!(g_uart[ARM64_UART_FLAGS / ARM64_MMIO_REGISTER_SIZE] & ARM64_UART_TX_FULL)) {
-            break;
-        }
-        __asm__ volatile("yield");
+
+    if (g_uartOperations->PutCharacter(g_uart, (unsigned char)character) != OS_EOK) {
+        g_consoleState = ConsoleStalled;
     }
-    
-    if (attempts == UART_TX_POLL_LIMIT) {
-        g_uartStalled = 1;
-        return;
-    }
-    
-    g_uart[ARM64_UART_DATA / ARM64_MMIO_REGISTER_SIZE] = (unsigned char)character;
-    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 BootTerminal_t*

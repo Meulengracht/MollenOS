@@ -58,6 +58,32 @@ InterruptResolve(
     _Out_   uuid_t*                tableIndex);
 
 /**
+ * @brief Checks whether an interrupt line can be a fixed device interrupt
+ * source on this architecture.
+ *
+ * A fixed device line is a hardware interrupt line that firmware assigns to
+ * one device, for example a line named in a device tree. A driver reserves
+ * exactly that line, and the kernel must not move it to another line.
+ *
+ * Implementations only check the architecture's interrupt numbering, such as
+ * which numbers are shared device lines and which belong to a single CPU.
+ * This can run before the interrupt controller is set up, so it cannot know
+ * whether the controller has the line. The caller checks which controller
+ * owns the line, and InterruptResolve still refuses lines the controller
+ * does not have.
+ *
+ * @param line Interrupt line as given by firmware. May be negative when a
+ *             caller converted a large unsigned value.
+ * @return OS_EOK if the line can be a fixed device line, OS_EINVALPARAMS if
+ *         this line can never be one on this architecture, or
+ *         OS_ENOTSUPPORTED if the architecture does not support fixed device
+ *         lines at all.
+ */
+KERNELAPI oserr_t KERNELABI
+InterruptValidateFixedLine(
+    _In_ int line);
+
+/**
  * Set up, enable, or disable a controller route without changing its handler.
  * @param resource Controller and hardware route for the interrupt.
  * @param enable Nonzero to enable delivery, or zero to disable it.

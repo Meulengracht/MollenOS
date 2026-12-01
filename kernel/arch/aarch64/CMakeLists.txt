@@ -26,8 +26,10 @@ set (AARCH64_SOURCES
     common/interrupts.c
     common/gicv2.c
     common/gicv3.c
+    common/gic-table.c
     common/timer.c
     common/output.c
+    common/uart-pl011.c
 
     smmu/deadline.c
     smmu/discovery.c

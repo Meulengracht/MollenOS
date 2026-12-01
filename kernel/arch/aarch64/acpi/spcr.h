@@ -25,9 +25,9 @@
  * @brief Sets up a polled serial console from the ACPI SPCR table, if there is
  * one.
  *
- * Memory and the ACPICA tables must already be initialized. Only the PL011
- * UART is supported, and we keep the baud rate and line settings that firmware
- * left on it. If the table is missing, malformed or describes something we
+ * Memory and the ACPICA tables must already be initialized. The Arm PL011 and
+ * the Qualcomm GENI serial engine UART are supported, and we keep the baud
+ * rate and line settings that firmware left on them. If the table is missing, malformed or describes something we
  * don't support, we continue without a console. No interrupt is registered
  * here, and no other platform resources are set up.
  */

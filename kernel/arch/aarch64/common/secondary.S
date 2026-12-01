@@ -72,7 +72,7 @@ Arm64SecondaryEntry:
     b.eq .Lsecondary_el2
     cmp x0, #ARM64_CURRENT_EL1
     b.ne .Lsecondary_stop
-    b .Lsecondary_el1
+    b .Lsecondary_el1_entry
 
 .Lsecondary_el2:
     // Keep E2H as is, since some VHE CPUs do not allow it to be cleared. Clear
@@ -161,6 +161,15 @@ Arm64SecondaryEntry:
     adr x0, .Lsecondary_el1
     msr elr_el2, x0
     eret
+
+.Lsecondary_el1_entry:
+    // Entered at EL1 directly. PSCI starts the CPU with the MMU and caches
+    // off, but the rest of SCTLR_EL1 is whatever firmware left. Start from
+    // the same baseline as the EL2 path above.
+    mov x1, #ARM64_SCTLR_BASE_LOW
+    movk x1, #ARM64_SCTLR_BASE_HIGH, lsl #16
+    msr sctlr_el1, x1
+    isb
 
 .Lsecondary_el1:
     // SPSel=1 selects SP_EL1. Stack (+8) is a prepared per-core stack top.

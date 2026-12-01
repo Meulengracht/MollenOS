@@ -26,11 +26,45 @@
 
 #include "private.h"
 #include "gic.h"
+#include "gic-table.h"
 #include "platform.h"
 
 static const struct Arm64GicOperations* g_gic;
-static unsigned int                     g_interruptCount;
 static Spinlock_t                       g_gicLock;
+
+/**
+ * @brief Check a device interrupt line and find its interrupt table index.
+ *
+ * A device interrupt line is the GIC ID of a PPI or an SPI (extended SPIs
+ * included). SGIs are never device lines, as the kernel hands those out itself.
+ * The line must also have a slot in the interrupt table, or no handler can
+ * ever be called for it.
+ *
+ * @param line       GIC interrupt ID taken from the interrupt descriptor.
+ * @param tableIndex Receives the table index on success. May be NULL when the
+ *                   caller only needs to know that the line is valid.
+ * @return OS_EOK if the line is a valid device line, otherwise OS_EINVALPARAMS.
+ */
+static oserr_t
+__ResolveDeviceLine(
+    _In_      int       line,
+    _Out_Opt_ uint32_t* tableIndex)
+{
+    uint32_t index;
+    oserr_t  status;
+
+    if (line < (int)ARM64_GIC_PPI_BASE) {
+        return OS_EINVALPARAMS;
+    }
+    status = Arm64GicIdToTableIndex((unsigned int)line, &index);
+    if (status != OS_EOK) {
+        return OS_EINVALPARAMS;
+    }
+    if (tableIndex != NULL) {
+        *tableIndex = index;
+    }
+    return OS_EOK;
+}
 
 oserr_t
 Arm64GicInitializeCore(void)
@@ -49,7 +83,8 @@ Arm64GicInitializeCore(void)
 oserr_t
 PlatformInterruptInitialize(void)
 {
-    oserr_t status;
+    struct Arm64GicInterruptCounts counts;
+    oserr_t                        status;
 
     if (g_arm64Platform.Gic.Version == 2) {
         g_gic = &g_arm64GicV2;
@@ -60,8 +95,16 @@ PlatformInterruptInitialize(void)
     }
 
     SpinlockConstruct(&g_gicLock);
-    status = g_gic->Initialize(&g_interruptCount);
+    status = g_gic->Initialize(&counts);
     if (status != OS_EOK) {
+        return status;
+    }
+
+    // Set the table layout before this CPU is marked ready, as the interrupt
+    // handler needs it to find the table slot of every interrupt it receives.
+    status = Arm64GicTableInitialize(&counts);
+    if (status != OS_EOK) {
+        ERROR("PlatformInterruptInitialize: failed to set the interrupt table layout: %u", status);
         return status;
     }
     __atomic_store_n(
@@ -71,7 +114,7 @@ PlatformInterruptInitialize(void)
         1,
         __ATOMIC_RELEASE
     );
-    return Arm64PlatformInterruptInitialize(g_interruptCount);
+    return Arm64PlatformInterruptInitialize(counts.InterruptCount);
 }
 
 void
@@ -87,6 +130,9 @@ InterruptResolve(
     _In_  unsigned int           flags,
     _Out_ uuid_t*                tableIndex)
 {
+    uint32_t index;
+    oserr_t  status;
+
     if (flags & INTERRUPT_MSI) {
         return OS_ENOTSUPPORTED;
     }
@@ -105,10 +151,24 @@ InterruptResolve(
         return *tableIndex == UUID_INVALID ? OS_EOOM : OS_EOK;
     }
     
-    if (interrupt->Line < (int)ARM64_GIC_PPI_BASE || interrupt->Line >= (int)g_interruptCount) {
+    status = __ResolveDeviceLine(interrupt->Line, &index);
+    if (status != OS_EOK) {
+        return status;
+    }
+    *tableIndex = index;
+    return OS_EOK;
+}
+
+oserr_t
+InterruptValidateFixedLine(
+    _In_ int line)
+{
+    // Fixed device lines are GIC shared peripheral interrupts (SPIs), classic
+    // or extended. SGIs and PPIs belong to a single CPU. Whether this GIC has
+    // the line is checked by InterruptResolve.
+    if (line < 0 || !Arm64GicIsSpiId((uint32_t)line)) {
         return OS_EINVALPARAMS;
     }
-    *tableIndex = interrupt->Line;
     return OS_EOK;
 }
 
@@ -140,8 +200,11 @@ InterruptConfigure(
     if (interrupt->Flags & INTERRUPT_SOFT) {
         return OS_EOK;
     }
-    if (interrupt->Line < ARM64_GIC_PPI_BASE || interrupt->Line >= g_interruptCount) {
-        return OS_EINVALPARAMS;
+
+    // Only program GIC IDs that InterruptResolve could have handed out.
+    status = __ResolveDeviceLine(interrupt->Line, NULL);
+    if (status != OS_EOK) {
+        return status;
     }
 
     // A trigger register is shared by several interrupts, so the read/modify/write
@@ -166,6 +229,8 @@ Arm64HandleInterrupt(
     struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchGetProcessorCoreId()];
     uint32_t              token;
     uint32_t              line;
+    uint32_t              tableIndex;
+    oserr_t               status;
 
     // Reading IAR marks the highest-priority eligible interrupt active on this
     // CPU. Read it once and save the token, as we must return that same token
@@ -176,14 +241,19 @@ Arm64HandleInterrupt(
     // ID, and masking that to 10 bits would make an LPI look like some other
     // device interrupt.
     line = g_gic->Decode(token);
-    if (line >= ARM64_GIC_SPECIAL_ID_BASE && line <= 1023) {
+    if (line >= ARM64_GIC_SPECIAL_ID_BASE && line <= ARM64_GIC_SPECIAL_ID_LAST) {
         return context;
     }
-    
-    if (line >= g_interruptCount) {
+
+    // The GIC ID and the table index can differ. IDs 0..1019 use the same
+    // number, but extended SPIs (IDs 4096 and up) sit in a separate block of
+    // the table. The handler table and InterruptsAcknowledge take the table
+    // index, while the GIC backend keeps using the saved token and its ID.
+    status = Arm64GicIdToTableIndex(line, &tableIndex);
+    if (status != OS_EOK) {
         // The interrupt became active when IAR was read, even though we cannot
-        // handle the ID. Complete it before reporting the error, and never use
-        // the ID as an index into the handler table.
+        // handle the ID. Complete it before reporting the error. The ID has no
+        // table slot, so it is never used as a table index.
         __asm__ volatile("dsb sy" ::: "memory");
         g_gic->Complete(token);
         FATAL(FATAL_SCOPE_KERNEL, "Unsupported GIC interrupt %u", line);
@@ -199,7 +269,7 @@ Arm64HandleInterrupt(
     // The shared kernel calls the scheduler interrupt INTERRUPT_LAPIC. On ARM
     // this is an SGI, handled here without going through the device-handler list.
     // The physical timer has its own registered handler.
-    if (line == INTERRUPT_LAPIC) {
+    if (tableIndex == INTERRUPT_LAPIC) {
         // Register the interrupted context before scheduling, so the scheduler
         // can save the outgoing thread and choose a different context to resume.
         CpuCoreEnterInterrupt(context, 0);
@@ -220,7 +290,7 @@ Arm64HandleInterrupt(
     // The shared dispatcher handles the remaining IDs, including the physical
     // timer. It records the context, runs the handlers and calls
     // InterruptsAcknowledge, so we must not repeat those steps here.
-    return InterruptHandle(context, line);
+    return InterruptHandle(context, (int)tableIndex);
 }
 
 void

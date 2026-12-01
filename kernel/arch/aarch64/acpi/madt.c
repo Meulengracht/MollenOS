@@ -60,24 +60,47 @@ __Overlap(
     return first < second + secondLength && second < first + firstLength;
 }
 
+// Returns the GIC interface the kernel drives for a MADT GIC version, or 0 if
+// the version is not supported. This is the one place that decides it.
+static unsigned int
+__GicInterfaceVersion(
+    _In_ uint8_t version)
+{
+    switch (version) {
+        case ACPI_MADT_GIC_VERSION_V2:
+            return ARM64_GIC_VERSION_2;
+        case ACPI_MADT_GIC_VERSION_V3:
+        case ACPI_MADT_GIC_VERSION_V4:
+            // A GICv4 keeps the GICv3 interface for physical interrupts and
+            // adds direct injection of virtual interrupts. The kernel drives
+            // it as a GICv3 and uses none of the GICv4 features: no virtual
+            // LPIs, the VLPI frames of each redistributor are never mapped,
+            // and GICR_VPROPBASER and GICR_VPENDBASER are never written.
+            return ARM64_GIC_VERSION_3;
+        default:
+            return 0;
+    }
+}
+
 static oserr_t
 __ReadDistributor(
     _In_ const ACPI_MADT_GENERIC_DISTRIBUTOR* entry,
     _InOut_ struct __AcpiPlatformDescription* description)
 {
     struct Arm64GicDescription* gic = &description->Platform.Gic;
+    unsigned int                version = __GicInterfaceVersion(entry->Version);
     uint64_t                    length;
 
-    if (gic->Distributor || (entry->Version != 2 && entry->Version != 3)) {
+    if (gic->Distributor || !version) {
         return OS_ENOTSUPPORTED;
     }
 
-    length = entry->Version == 3 ? GICV3_FRAME_SIZE : ARM64_GIC_REGION_MINIMUM;
+    length = version == ARM64_GIC_VERSION_3 ? GICV3_FRAME_SIZE : ARM64_GIC_REGION_MINIMUM;
     if (entry->GlobalIrqBase || !__ValidRange(entry->BaseAddress, length, length)) {
         return OS_EINVALPARAMS;
     }
 
-    gic->Version = entry->Version;
+    gic->Version = version;
     gic->Distributor = entry->BaseAddress;
     gic->DistributorLength = length;
 
@@ -147,6 +170,10 @@ __ReadCpuInterfaceV2(
 
 // Checks the per-CPU GICv3 redistributor address of a CPU. It must be valid and
 // must not overlap the distributor or the redistributor of an earlier CPU.
+// Only the RD and SGI frames are checked, as those are the frames the kernel
+// maps. A GICv4 redistributor has two more frames for virtual LPIs, but whether
+// it has them is only known from GICR_TYPER at runtime, and the kernel never
+// touches them.
 static oserr_t
 __CheckRedistributorV3(
     _In_ const ACPI_MADT_GENERIC_INTERRUPT*      entry,

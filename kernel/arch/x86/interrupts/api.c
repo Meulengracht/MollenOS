@@ -291,6 +291,17 @@ InterruptResolve(
     return OS_EOK;
 }
 
+oserr_t
+InterruptValidateFixedLine(
+    _In_ int line)
+{
+    // InterruptResolve applies ACPI interrupt overrides to every line, so it
+    // could reserve a different line than the one a fixed source names. Until
+    // it can keep an exact controller and line, refuse fixed device lines.
+    (void)line;
+    return OS_ENOTSUPPORTED;
+}
+
 void InterruptSetMode(
         _In_ int mode)
 {

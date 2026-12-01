@@ -22,9 +22,17 @@
 #include <arch/aarch64/arch.h>
 #include <interrupts/interrupts.h>
 
+#include "gic-table.h"
+
 /**
  * @brief GIC operations selected once, before enabling interrupts or starting
  * secondary CPUs.
+ *
+ * Initialize sets up the controller on the boot CPU. Only when it succeeds
+ * does it fill in counts, with the number of IDs it supports in the 0..1019
+ * range and the number of extended SPIs (IDs from 4096). A backend that does
+ * not set up extended SPIs reports zero of them. Both counts must stay within
+ * what the interrupt table can hold (see gic-table.h).
  *
  * Configure requires masked local IRQs and the configuration lock.
  * Acknowledge returns a hardware token. Decode extracts its interrupt line.
@@ -32,7 +40,7 @@
  * GICv2 SGIs. Private registers always refer to the calling CPU.
  */
 struct Arm64GicOperations {
-    oserr_t  (*Initialize)(unsigned int* count);
+    oserr_t  (*Initialize)(struct Arm64GicInterruptCounts* counts);
     oserr_t  (*InitializeCore)(void);
     oserr_t  (*Configure)(const InterruptControllerResource_t* interrupt, int enable);
     void     (*EnablePrivate)(unsigned int line);

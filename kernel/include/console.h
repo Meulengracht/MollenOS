@@ -26,6 +26,27 @@
 
 #include <os/osdefs.h>
 #include <os/types/video.h>
+#include <arch/output.h>
+#include <vboot/vboot.h>
+
+/**
+ * @brief Describes the loader's boot framebuffer in a boot terminal, so the
+ * syslog service can map it and draw the kernel log there.
+ *
+ * The loader passes the framebuffer the same way on every architecture, so
+ * every architecture uses this to fill its terminal. Color masks and positions
+ * are copied as the loader gave them. The syslog service checks whether it
+ * can draw in this format.
+ *
+ * @param video    Boot video mode from VBoot.
+ * @param terminal Terminal to fill. Its outputs are left as they are.
+ * @return OS_EOK if the terminal now describes a framebuffer, or OS_ENOENT if
+ *         the loader gave no framebuffer. The terminal is unchanged then.
+ */
+KERNELAPI oserr_t KERNELABI
+VideoSetBootFramebuffer(
+	_In_  const struct VBootVideo* video,
+	_Out_ BootTerminal_t*          terminal);
 
 /**
  * @brief Copies the boot video mode. Userspace reads it through the system

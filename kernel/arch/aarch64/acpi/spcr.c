@@ -24,12 +24,47 @@
 #include <log.h>
 #include <string.h>
 #include "../common/private.h"
+#include "../common/uart.h"
 #include "spcr.h"
 #include "tables.h"
 
+// Generic Address Structure access size for 32-bit accesses, and the value
+// some firmware writes there by mistake (the bit width).
+#define SPCR_ACCESS_SIZE_32           3U
+#define SPCR_ACCESS_SIZE_BIT_WIDTH_32 32U
+
+// Returns the console UART kind for an SPCR interface type, in kindOut.
+// The Qualcomm types 0x11 and 0x13 both name the GENI serial engine UART and
+// only differ in the input clock rate. The console never programs the baud
+// divider and keeps the rate firmware set, so the clock rate does not matter
+// and both are accepted. They are only accepted with VALI_ARM64_GENI_CONSOLE:
+// firmware names its debug UART even when it left the engine's clocks off,
+// and touching a gated engine can fault or hang the bus. Without the option
+// they are an unsupported console, and the UART is never mapped or touched.
+static oserr_t
+__UartKind(
+    _In_  uint8_t             interfaceType,
+    _Out_ enum Arm64UartKind* kindOut)
+{
+    switch (interfaceType) {
+        case ACPI_DBG2_ARM_PL011:
+            *kindOut = Arm64UartPl011;
+            return OS_EOK;
+#if defined(VALI_ARM64_GENI_CONSOLE)
+        case ACPI_DBG2_SDM845_1_8432MHZ:
+        case ACPI_DBG2_SDM845_7_372MHZ:
+            *kindOut = Arm64UartGeni;
+            return OS_EOK;
+#endif
+        default:
+            return OS_ENOTSUPPORTED;
+    }
+}
+
 static oserr_t
 __ValidateSpcr(
-    _In_ const ACPI_TABLE_SPCR* table)
+    _In_  const ACPI_TABLE_SPCR* table,
+    _Out_ enum Arm64UartKind*    kindOut)
 {
     oserr_t status;
 
@@ -52,11 +87,12 @@ __ValidateSpcr(
         return OS_ENOENT;
     }
 
-    if (table->InterfaceType != ACPI_DBG2_ARM_PL011) {
-        return OS_ENOTSUPPORTED;
+    status = __UartKind(table->InterfaceType, kindOut);
+    if (status != OS_EOK) {
+        return status;
     }
 
-    // The serial driver only does aligned 32-bit accesses at the fixed PL011
+    // Both UART kinds are driven with aligned 32-bit accesses at fixed
     // register offsets. If the access width is left unspecified, the interface
     // type decides it. Any other width, or a register described as a bit
     // field, is not supported.
@@ -64,7 +100,14 @@ __ValidateSpcr(
         return OS_ENOTSUPPORTED;
     }
 
-    if (table->SerialPort.AccessWidth != 0 && table->SerialPort.AccessWidth != 3) {
+    // Some firmware writes the register bit width (32) into the access size
+    // byte, where 32-bit accesses are encoded as 3. Together with a 32-bit
+    // register that can only mean 32-bit accesses, so it is accepted as a
+    // known firmware mistake. Any other invalid access size is refused.
+    if (table->SerialPort.AccessWidth == SPCR_ACCESS_SIZE_BIT_WIDTH_32 && table->SerialPort.BitWidth == 32) {
+        WARNING("SPCR firmware bug: access size %u is the bit width, using 32-bit access",
+            table->SerialPort.AccessWidth);
+    } else if (table->SerialPort.AccessWidth != 0 && table->SerialPort.AccessWidth != SPCR_ACCESS_SIZE_32) {
         return OS_ENOTSUPPORTED;
     }
     
@@ -76,9 +119,9 @@ __ValidateSpcr(
         return OS_EINVALPARAMS;
     }
 
-    // The console only polls TXFF and writes DR, and it doesn't use the UART
+    // The console only transmits, polled, and it doesn't use the UART
     // interrupt. DCD and software flow control need receive and modem
-    // handling, which we don't have. Hardware RTS/CTS is fine, as the PL011
+    // handling, which we don't have. Hardware RTS/CTS is fine, as the UART
     // keeps using the settings firmware left on it.
     if (table->FlowControl & ~2U) {
         return OS_ENOTSUPPORTED;
@@ -94,6 +137,7 @@ Arm64AcpiInitializeConsole(void)
     ACPI_STATUS        acpiStatus;
     oserr_t            status;
     uint64_t           address = 0;
+    enum Arm64UartKind kind = Arm64UartPl011;
 
     acpiStatus = AcpiGetTable(ACPI_SIG_SPCR, 1, &header);
     if (ACPI_FAILURE(acpiStatus)) {
@@ -104,7 +148,7 @@ Arm64AcpiInitializeConsole(void)
     }
 
     table = (ACPI_TABLE_SPCR*)header;
-    status = __ValidateSpcr(table);
+    status = __ValidateSpcr(table, &kind);
     if (status == OS_EOK) {
         address = table->SerialPort.Address;
     }
@@ -115,19 +159,23 @@ Arm64AcpiInitializeConsole(void)
         return;
     }
 
+    // Map at least the registers the console backend uses.
     g_arm64Platform.Uart = address;
-    g_arm64Platform.UartLength = ARM64_UART_REGION_MINIMUM;
+    g_arm64Platform.UartKind = kind;
+    g_arm64Platform.UartLength = kind == Arm64UartGeni ? ARM64_GENI_REGION_MINIMUM : ARM64_UART_REGION_MINIMUM;
     
     status = SerialPortInitialize();
     if (status != OS_EOK) {
         g_arm64Platform.Uart = 0;
         g_arm64Platform.UartLength = 0;
-        WARNING("Cannot map SPCR console: %u", status);
+        g_arm64Platform.UartKind = Arm64UartPl011;
+        WARNING("Cannot set up SPCR console: %u", status);
         return;
     }
 
     // The log stored every message since boot, because ACPI only now told us
     // where the UART is. Print them now.
     LogFlush();
-    DEBUG("SPCR PL011 console at 0x%llx", (unsigned long long)address);
+    DEBUG("SPCR %s console at 0x%llx", kind == Arm64UartGeni ? "Qualcomm GENI" : "PL011",
+        (unsigned long long)address);
 }

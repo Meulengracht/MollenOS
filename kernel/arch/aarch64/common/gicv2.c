@@ -123,7 +123,7 @@ __InitializeSharedInterrupts(
 
 static oserr_t
 __Initialize(
-    _Out_ unsigned int* count)
+    _Out_ struct Arm64GicInterruptCounts* counts)
 {
     uint32_t target;
     uint32_t capabilities;
@@ -178,7 +178,10 @@ __Initialize(
     DEBUG("GIC distributor=%llx cpu=%llx type=%x control=%x target=%x",
         g_arm64Platform.Gic.Distributor, g_arm64Platform.Gic.CpuInterface,
         capabilities, g_distributor[ARM64_GICD_CTLR / ARM64_GIC_REGISTER_SIZE], target);
-    *count = g_interruptCount;
+    counts->InterruptCount = g_interruptCount;
+
+    // GICv2 has no extended SPI range, so only IDs below 1020 exist.
+    counts->ExtendedCount = 0;
     return OS_EOK;
 }
 

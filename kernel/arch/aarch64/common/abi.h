@@ -81,10 +81,25 @@
 #define ARM64_HCR_AARCH64          0x80000000
 #define ARM64_CNTHCTL_PHYSICAL     3
 
-// EL2 startup supplies SCTLR's baseline control/RES1 bits, with MMU/caches off,
-// and returns to EL1h with all asynchronous exceptions masked in SPSR.
+// SCTLR_EL1 value every CPU starts EL1 with, whether it was entered at EL1 or
+// at EL2, and whatever firmware left there. It is 0x30d00800, with the MMU and
+// caches off (M[0], C[2] and I[12] clear). The UEFI loader's trampoline uses
+// it too. The bits that are set:
+//   EOS[11], TSCXT[20], EIS[22], nTLSMD[28] and LSMAOE[29] are RES1 in
+//   Armv8.0. On later CPUs, setting them keeps the Armv8.0 behaviour:
+//   exception entry and return synchronize context, EL0 access to SCXTNUM
+//   traps, and load/store multiple keeps its ordering.
+//   SPAN[23] leaves PSTATE.PAN unchanged on an exception to EL1. The kernel
+//   copies user memory with ordinary loads and stores, so PAN must stay off.
+// All other bits are zero. That gives little-endian data at EL1 and EL0, no
+// write-implies-execute-never (WXN), no alignment checks (A, SA, SA0), no
+// pointer authentication, MTE, BTI or other optional features, and EL0
+// traps for cache maintenance, CTR_EL0, DC ZVA, WFI and WFE. Bits that were
+// RES1 or RES0 in older versions are written with their reset meaning.
 #define ARM64_SCTLR_BASE_LOW       0x0800
 #define ARM64_SCTLR_BASE_HIGH      0x30d0
+
+// EL2 startup returns to EL1h with all asynchronous exceptions masked in SPSR.
 #define ARM64_SPSR_MASKED_EL1H     0x3c5
 
 // These SCTLR bits enable the MMU, data cache and instruction cache at EL1.

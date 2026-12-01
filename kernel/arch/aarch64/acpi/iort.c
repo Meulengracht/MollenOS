@@ -549,8 +549,8 @@ __ReadInterrupt(
     }
 
     // Wired SMMU interrupts must be GIC Shared Peripheral Interrupts (SPIs),
-    // which occupy global IDs 32 through 1019.
-    if (line < ARM64_GIC_SPI_BASE || line >= ARM64_GIC_SPECIAL_ID_BASE) {
+    // either classic (IDs 32..1019) or extended (IDs 4096..5119).
+    if (!Arm64GicIsSpiId(line)) {
         return OS_ENOTSUPPORTED;
     }
 

@@ -20,6 +20,8 @@
 #include <arch/utils.h>
 #include <arch/interrupts.h>
 #include <component/cpu.h>
+#include <console.h>
+#include <debug.h>
 #include <os/osdefs.h>
 #include <machine.h>
 #include <os/types/query.h>
@@ -29,7 +31,6 @@
 #include "private.h"
 
 #if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
-#include <debug.h>
 #include "../devicetree/serial-console.h"
 #endif
 
@@ -201,6 +202,13 @@ ArchPlatformInitialize(
         Arm64CpuStartupJoined,
         memory_order_release
     );
+
+    // Describe the loader's boot framebuffer, if there is one, so the syslog
+    // service can draw the kernel log on it. The kernel itself never draws.
+    // Native RPi boot passes no framebuffer, so nothing changes there.
+    if (VideoSetBootFramebuffer(&GetMachine()->BootInformation.Video, VideoGetTerminal()) != OS_EOK) {
+        TRACE("ArchPlatformInitialize: no boot framebuffer");
+    }
 
 #if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
     __PublishEarlySerialPort();

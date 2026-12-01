@@ -479,35 +479,26 @@ InterruptLineSourceValidate(
     _In_ uuid_t controllerId,
     _In_ int    line)
 {
-#if defined(__aarch64__)
     SystemInterruptController_t* controller;
-#endif
+    oserr_t                      status;
 
-    // Fixed device sources currently support shared peripheral interrupts only.
-    // Repeat the semantic check at allocation: callers can submit a resolved ID
-    // directly, and a GIC's registered range also includes CPU-local interrupts.
-    if (line < 32 || line >= 1020) {
-        WARNING("InterruptLineSourceValidate: invalid SPI %d", line);
-        return OS_EINVALPARAMS;
+    // The architecture decides which lines can be fixed device sources. Repeat
+    // the check at allocation: callers can submit a resolved line directly,
+    // and a controller's registered range can include CPU-local lines.
+    status = InterruptValidateFixedLine(line);
+    if (status != OS_EOK) {
+        WARNING("InterruptLineSourceValidate: line %d cannot be a fixed device line: %u", line, status);
+        return status;
     }
 
-#if defined(__aarch64__)
     // Allocation already has a kernel identity. Do not reinterpret it as a
-    // firmware phandle or silently substitute another controller for this line.
+    // firmware identity or silently substitute another controller for this line.
     controller = GetInterruptControllerByLine(line);
     if (controller == NULL || controller->Id != controllerId) {
         TRACE("InterruptLineSourceValidate: controller %u does not own line %d", controllerId, line);
         return OS_ENOTSUPPORTED;
     }
     return OS_EOK;
-#else
-    // The current x86 resolver applies ACPI overrides even to fixed inputs.
-    // Until that backend can preserve an exact controller/line pair, reject
-    // this resource kind rather than validating one line and reserving another.
-    (void)controllerId;
-    (void)line;
-    return OS_ENOTSUPPORTED;
-#endif
 }
 
 oserr_t
@@ -526,14 +517,11 @@ InterruptLineSourceResolve(
         return OS_EINVALPARAMS;
     }
 
-    if (query->Line < 32 || query->Line >= 1020) {
-        WARNING("InterruptLineSourceResolve: invalid SPI %u", query->Line);
-        return OS_EINVALPARAMS;
-    }
-
-#if defined(__aarch64__)
-    // ARM boot registers the primary GIC with its DT phandle as identity.
-    // Keep that firmware translation here; allocation only sees kernel IDs.
+    // Line controllers are registered with their firmware identity as kernel
+    // ID (for example a device tree phandle), so the firmware controller is
+    // also the kernel controller. Keep that translation here,
+    // allocation only sees kernel IDs. A line above INT_MAX becomes negative,
+    // which the architecture check refuses.
     status = InterruptLineSourceValidate(query->FirmwareController, (int)query->Line);
     if (status != OS_EOK) {
         return status;
@@ -542,10 +530,6 @@ InterruptLineSourceResolve(
     *idOut = query->FirmwareController;
     TRACE("InterruptLineSourceResolve: controller %u, line %u", *idOut, query->Line);
     return OS_EOK;
-#else
-    (void)status;
-    return OS_ENOTSUPPORTED;
-#endif
 }
 
 oserr_t

@@ -47,7 +47,18 @@ Arm64GicDecodeInterrupt(
             interruptOut->Line = number + ARM64_GIC_PPI_BASE;
             interruptOut->Private = true;
             break;
+        case ARM64_DT_GIC_EXTENDED_SPI:
+            // Whether this GIC has the extended SPI is checked later by the
+            // GIC driver, when a driver asks for the interrupt.
+            if (number >= ARM64_GIC_EXTENDED_SPI_COUNT) {
+                return OS_EINVALPARAMS;
+            }
+            interruptOut->Line = number + INTERRUPT_EXTENDED_SPI_BASE;
+            interruptOut->Private = false;
+            break;
         default:
+            // This includes extended PPIs (type 3). The GICv3 driver refuses
+            // a GIC that has them, as it does not set up their registers.
             return OS_ENOTSUPPORTED;
     }
 

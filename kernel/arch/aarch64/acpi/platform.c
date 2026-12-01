@@ -28,6 +28,19 @@
 #include "tables.h"
 #include "iort.h"
 
+// The console was set up from SPCR before the other tables were read, and
+// the table readers do not fill in the console fields. Copy all of them from
+// the published platform into the new description, so publishing it does not
+// lose the console. A new console field belongs here too.
+static void
+__KeepConsole(
+    _InOut_ struct Arm64Platform* platform)
+{
+    platform->Uart = g_arm64Platform.Uart;
+    platform->UartLength = g_arm64Platform.UartLength;
+    platform->UartKind = g_arm64Platform.UartKind;
+}
+
 static void
 __PublishCores(
     _In_ const struct __AcpiPlatformDescription* description)
@@ -108,7 +121,7 @@ ArchAcpiInitialize(void)
     status = CreateInterruptController(
         description.GicId,
         0,
-        INTERRUPT_PHYSICAL_END,
+        ARM64_GIC_LINE_COUNT,
         description.Platform.Gic.Distributor
     );
     if (status != OS_EOK) {
@@ -116,14 +129,12 @@ ArchAcpiInitialize(void)
         return status;
     }
 
-    description.Platform.Uart = g_arm64Platform.Uart;
-    description.Platform.UartLength = g_arm64Platform.UartLength;
-    
+    __KeepConsole(&description.Platform);
     g_arm64Platform = description.Platform;
     __PublishCores(&description);
     
     Arm64AcpiReleaseDescription(&description, 1);
-    DEBUG("ARM64 ACPI platform: %u CPUs, GICv%u, timer PPI %u, PSCI %u",
+    DEBUG("ARM64 ACPI platform: %u CPUs, GIC interface v%u, timer PPI %u, PSCI %u",
         description.Count, description.Platform.Gic.Version, description.Platform.TimerInterrupt, description.Platform.PsciConduit);
     return OS_EOK;
 }

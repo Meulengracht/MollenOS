@@ -16,8 +16,9 @@
  *
  *
  * Boot Video Query
- * - Hands the boot video mode to userspace. The kernel does not draw on the
- *   screen. The syslog service does.
+ * - Describes the boot framebuffer from VBoot, and hands the boot video mode
+ *   to userspace. The kernel does not draw on the screen. The syslog service
+ *   does.
  */
 
 #include <arch/output.h>
@@ -33,5 +34,33 @@ VideoQuery(
 	}
 
 	memcpy(videoDescriptor, &VideoGetTerminal()->Info, sizeof(OSBootVideoDescriptor_t));
+	return OS_EOK;
+}
+
+oserr_t
+VideoSetBootFramebuffer(
+	_In_  const struct VBootVideo* video,
+	_Out_ BootTerminal_t*          terminal)
+{
+	// A zero address means the loader found no framebuffer. It may still have
+	// given a text mode, which only an architecture with one handles.
+	if (!video->FrameBuffer) {
+		return OS_ENOENT;
+	}
+
+	terminal->Info.Type                  = OSBOOTVIDEO_FRAMEBUFFER;
+	terminal->FrameBufferAddressPhysical = (uintptr_t)video->FrameBuffer;
+	terminal->Info.Width                 = video->Width;
+	terminal->Info.Height                = video->Height;
+	terminal->Info.DepthBits             = (int)video->BitsPerPixel;
+	terminal->Info.BytesPerScanline      = video->Pitch;
+	terminal->Info.Red.Position          = (int)video->RedPosition;
+	terminal->Info.Red.Mask              = (int)video->RedMask;
+	terminal->Info.Blue.Position         = (int)video->BluePosition;
+	terminal->Info.Blue.Mask             = (int)video->BlueMask;
+	terminal->Info.Green.Position        = (int)video->GreenPosition;
+	terminal->Info.Green.Mask            = (int)video->GreenMask;
+	terminal->Info.Alpha.Position        = (int)video->ReservedPosition;
+	terminal->Info.Alpha.Mask            = (int)video->ReservedMask;
 	return OS_EOK;
 }

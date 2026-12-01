@@ -81,6 +81,7 @@
 // IAR bits 9:0 are the ID. IDs 1020-1023 do not represent a usable interrupt.
 #define ARM64_GIC_INTERRUPT_ID_MASK   0x3ffU
 #define ARM64_GIC_SPECIAL_ID_BASE     1020U
+#define ARM64_GIC_SPECIAL_ID_LAST     1023U
 
 // SGIR bits 23:16 select target interfaces. Vali interrupt IDs use the low word.
 #define ARM64_GIC_SGI_TARGET_SHIFT    16U
@@ -228,20 +229,59 @@
 #define ARM64_CPU_RELEASE_ALIGNMENT 8U
 
 // GIC DT interrupts contain type, relative ID, and flags. Type 0 is a shared
-// peripheral interrupt (SPI) and type 1 is a per-core one (PPI). IDs in the
-// tree count from zero within their type. The low flags nibble selects the
-// trigger: rising edge, level-high or level-low.
+// peripheral interrupt (SPI) and type 1 is a per-core one (PPI). Types 2 and 3
+// are the extended SPI and extended PPI ranges of GICv3.1. IDs in the tree
+// count from zero within their type, so extended SPI 5 is GIC ID 4101. The low
+// flags nibble selects the trigger: rising edge, level-high or level-low.
 #define ARM64_DT_GIC_CELLS          3U
 #define ARM64_DT_GIC_SPI            0U
 #define ARM64_DT_GIC_PPI            1U
+#define ARM64_DT_GIC_EXTENDED_SPI   2U
+#define ARM64_DT_GIC_EXTENDED_PPI   3U
 #define ARM64_DT_GIC_TRIGGER_MASK   0xfU
 #define ARM64_DT_GIC_EDGE_RISING    1U
 #define ARM64_DT_GIC_LEVEL_HIGH     4U
 #define ARM64_DT_GIC_LEVEL_LOW      8U
 
 // Number of IDs in each DT interrupt type. SPIs end below the special IDs.
-#define ARM64_GIC_PPI_COUNT         (ARM64_GIC_SPI_BASE - ARM64_GIC_PPI_BASE)
-#define ARM64_GIC_SPI_COUNT         (ARM64_GIC_SPECIAL_ID_BASE - ARM64_GIC_SPI_BASE)
+// The GIC architecture allows up to 1024 extended SPIs, from ID 4096. A given
+// build or controller may support fewer (see INTERRUPT_EXTENDED_SPI_MAX_COUNT).
+#define ARM64_GIC_PPI_COUNT          (ARM64_GIC_SPI_BASE - ARM64_GIC_PPI_BASE)
+#define ARM64_GIC_SPI_COUNT          (ARM64_GIC_SPECIAL_ID_BASE - ARM64_GIC_SPI_BASE)
+#define ARM64_GIC_EXTENDED_SPI_COUNT 1024U
+
+// GIC IDs, counted from zero, that the GIC claims in the kernel's interrupt
+// controller list: the classic IDs, and the extended SPIs when this build has
+// table slots for them. IDs in between are claimed too, but the GIC driver
+// refuses them when a driver asks for one.
+#define ARM64_GIC_LINE_COUNT \
+    (INTERRUPT_EXTENDED_SPI_MAX_COUNT > 0 ? \
+        INTERRUPT_EXTENDED_SPI_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT : INTERRUPT_PHYSICAL_END)
+
+/**
+ * @brief Checks whether a GIC ID is a shared peripheral interrupt (SPI) by the
+ * GIC architecture's ID layout: a classic SPI (32..1019) or an extended SPI
+ * (4096..5119).
+ *
+ * Firmware readers (ACPI tables, AML resources and the device tree) run before
+ * the GIC is set up, so this only checks the layout. It cannot know whether
+ * this controller has the ID, or whether this build has a table slot for it.
+ * The GIC driver checks that later, when a driver asks for the interrupt, so
+ * an ID such as 5119 passes here and is refused there.
+ *
+ * @param id GIC interrupt ID as given by firmware.
+ * @return true if the ID is in one of the two SPI ranges.
+ */
+static inline bool
+Arm64GicIsSpiId(
+    _In_ uint32_t id)
+{
+    if (id >= ARM64_GIC_SPI_BASE && id < ARM64_GIC_SPECIAL_ID_BASE) {
+        return true;
+    }
+    return id >= INTERRUPT_EXTENDED_SPI_BASE &&
+        id - INTERRUPT_EXTENDED_SPI_BASE < ARM64_GIC_EXTENDED_SPI_COUNT;
+}
 
 // The unnamed timer binding lists the nonsecure physical timer second.
 #define ARM64_DT_PHYSICAL_TIMER_INDEX 1U
@@ -329,8 +369,16 @@ struct Arm64GicRegion {
     uint64_t Length;
 };
 
+// The GIC programming interfaces the kernel drives. Version 2 uses the
+// memory-mapped CPU interface, version 3 the ICC system registers. Firmware
+// readers store one of these in Arm64GicDescription.Version. A GICv4 is
+// stored as version 3, as the kernel only uses its GICv3 interface.
+#define ARM64_GIC_VERSION_2 2U
+#define ARM64_GIC_VERSION_3 3U
+
 // Firmware-reported layout of the ARM Generic Interrupt Controller (GIC).
-// Version is 2 or 3. Regions holds extra GICv3 blocks such as redistributors.
+// Version is ARM64_GIC_VERSION_2 or ARM64_GIC_VERSION_3. Regions holds extra
+// GICv3 blocks such as redistributors.
 // ItsCount and ItsControllers hold any GICv3 ITS units listed in ACPI MADT,
 // or zero and NULL on platforms without an ITS.
 struct Arm64GicDescription {
@@ -345,6 +393,15 @@ struct Arm64GicDescription {
     Arm64ItsDescription_t* ItsControllers;
 };
 
+// The kind of UART at Arm64Platform.Uart, which selects the early console
+// backend. PL011 is zero, so the device tree platforms, which only describe
+// PL011 consoles, select it without setting the field.
+enum Arm64UartKind {
+    Arm64UartPl011 = 0,
+    // The Qualcomm GENI serial engine in UART mode.
+    Arm64UartGeni
+};
+
 struct Arm64Platform {
     struct Arm64GicDescription Gic;
     uint64_t                   Uart;
@@ -352,6 +409,7 @@ struct Arm64Platform {
     unsigned int               TimerInterrupt;
     unsigned int               TimerFlags; // INTERRUPT_ACPICONFORM_* flags
     unsigned int               PsciConduit;
+    enum Arm64UartKind         UartKind;
 };
 
 extern struct Arm64Platform g_arm64Platform;
