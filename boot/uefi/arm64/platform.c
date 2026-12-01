@@ -81,9 +81,22 @@ Arm64Identity(
     return TRUE;
 }
 
-// GIC version found in the MADT. It is only used by the loader, and Arm64Enter
-// reads it before cleaning the caches. It is not passed on in VBoot, as the
-// kernel reads and checks the MADT again before it uses the GIC.
+// GIC version byte values in the MADT distributor entry.
+#define MADT_GIC_VERSION_2 2
+#define MADT_GIC_VERSION_3 3
+#define MADT_GIC_VERSION_4 4
+
+// GIC interfaces the loader prepares, stored in gArm64GicVersion. Interface 2
+// is the memory-mapped CPU interface and needs nothing from the loader.
+// Interface 3 is the ICC system registers, used by GICv3 and GICv4. Its value
+// must stay 3, as Arm64Enter in trampoline.S compares with #3.
+#define GIC_INTERFACE_MMIO      2
+#define GIC_INTERFACE_REGISTERS 3
+
+// GIC interface found in the MADT, GIC_INTERFACE_MMIO or GIC_INTERFACE_REGISTERS.
+// It is only used by the loader, and Arm64Enter reads it before cleaning the
+// caches. It is not passed on in VBoot, as the kernel reads and checks the MADT
+// again before it uses the GIC.
 UINT32 gArm64GicVersion;
 
 /**
@@ -178,6 +191,30 @@ __Checksum(
     return Sum == 0;
 }
 
+enum Arm64AcpiTableCheck
+Arm64AcpiCheckTable(
+    IN  const struct Arm64FirmwareMap* Map,
+    IN  UINT64                         Address,
+    OUT UINT32*                        Length)
+{
+    *Length = 0;
+    if (!Arm64AcpiRange(Map, Address, 36)) {
+        return Arm64AcpiTableHeaderOutside;
+    }
+
+    *Length = ReadUnaligned32((UINT32*)(UINTN)(Address + 4));
+    if (*Length < 36 || *Length > 0x100000) {
+        return Arm64AcpiTableBadLength;
+    }
+    if (!Arm64AcpiRange(Map, Address, *Length)) {
+        return Arm64AcpiTableOutside;
+    }
+    if (!__Checksum((CONST UINT8*)(UINTN)Address, *Length)) {
+        return Arm64AcpiTableBadChecksum;
+    }
+    return Arm64AcpiTableOk;
+}
+
 /* Read and validate an ACPI table header before walking its contents. */
 static UINT32
 __TableLength(
@@ -186,18 +223,29 @@ __TableLength(
 {
     UINT32 Length;
 
-    if (!Arm64AcpiRange(Map, Address, 36)) {
+    if (Arm64AcpiCheckTable(Map, Address, &Length) != Arm64AcpiTableOk) {
         return 0;
     }
-
-    Length = ReadUnaligned32((UINT32*)(UINTN)(Address + 4));
-    if (Length < 36 || Length > 0x100000 ||
-        !Arm64AcpiRange(Map, Address, Length) ||
-        !__Checksum((CONST UINT8*)(UINTN)Address, Length)) {
-        return 0;
-    }
-
     return Length;
+}
+
+// Returns the GIC interface the loader prepares for a MADT GIC version, or 0
+// if the version is not supported.
+static UINT32
+__GicInterfaceVersion(
+    IN UINT8 Version)
+{
+    switch (Version) {
+        case MADT_GIC_VERSION_2:
+            return GIC_INTERFACE_MMIO;
+        case MADT_GIC_VERSION_3:
+        case MADT_GIC_VERSION_4:
+            // A GICv4 keeps the GICv3 interface for physical interrupts, and
+            // the kernel uses only that. It needs the same ICC access.
+            return GIC_INTERFACE_REGISTERS;
+        default:
+            return 0;
+    }
 }
 
 static EFI_STATUS
@@ -226,10 +274,10 @@ __DiscoverGic(
             // Entry type 12 is the GIC distributor, and byte 20 of its 24 byte
             // record is the GIC version. We must not use the ICC registers just
             // because the CPU has them, as GICv2 still uses the MMIO interface.
-            if (Entry[1] < 24 || gArm64GicVersion || (Entry[20] != 2 && Entry[20] != 3)) {
+            if (Entry[1] < 24 || gArm64GicVersion || !__GicInterfaceVersion(Entry[20])) {
                 return EFI_UNSUPPORTED;
             }
-            gArm64GicVersion = Entry[20];
+            gArm64GicVersion = __GicInterfaceVersion(Entry[20]);
         }
         Offset += Entry[1];
     }
@@ -377,7 +425,7 @@ Arm64Prepare(
         return Status;
     }
     
-    if (gArm64GicVersion == 3) {
+    if (gArm64GicVersion == GIC_INTERFACE_REGISTERS) {
         // ICC_SRE is undefined if the CPU does not have the GIC system
         // registers, so check ID_AA64PFR0_EL1.GIC first. Firmware at EL2/EL3
         // must also allow these accesses, as we cannot change its traps from EL1.

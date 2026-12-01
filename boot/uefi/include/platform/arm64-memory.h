@@ -49,4 +49,32 @@ Arm64AcpiRange(
     IN UINT64                         Address,
     IN UINT64                         Length);
 
+// Result of Arm64AcpiCheckTable. The loader refuses every table that is not
+// Arm64AcpiTableOk.
+enum Arm64AcpiTableCheck {
+    Arm64AcpiTableOk,
+    // The 36-byte header is not in ACPI reclaim or NVS memory.
+    Arm64AcpiTableHeaderOutside,
+    // The length is below the header size or above 1 MiB.
+    Arm64AcpiTableBadLength,
+    // The whole table is not in ACPI reclaim or NVS memory.
+    Arm64AcpiTableOutside,
+    // The bytes of the table do not add up to zero.
+    Arm64AcpiTableBadChecksum
+};
+
+/**
+ * @brief Checks an ACPI table the way the loader does before reading it.
+ * @param Map Snapshot obtained before firmware exit.
+ * @param Address Physical start of the table.
+ * @param Length Receives the length from the header, or 0 if the header
+ *               could not be read.
+ * @return Arm64AcpiTableOk, or why the table is refused.
+ */
+enum Arm64AcpiTableCheck
+Arm64AcpiCheckTable(
+    IN  const struct Arm64FirmwareMap* Map,
+    IN  UINT64                         Address,
+    OUT UINT32*                        Length);
+
 #endif //!__ARM64_MEMORY_H__

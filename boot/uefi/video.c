@@ -170,8 +170,10 @@ __CurrentMode(
     return TRUE;
 }
 
+// Checks whether a mode is usable, and matches Preference when one is given,
+// without setting it. Video receives the parsed format.
 static BOOLEAN
-__TryMode(
+__ModeMatches(
     IN  EFI_GRAPHICS_OUTPUT_PROTOCOL* Gop,
     IN  UINT32                        Number,
     IN  const struct __PreferredMode* Preference,
@@ -200,8 +202,19 @@ __TryMode(
     if (info) {
         LibraryFreeMemory(info);
     }
+    return usable;
+}
 
-    if (!usable) {
+static BOOLEAN
+__TryMode(
+    IN  EFI_GRAPHICS_OUTPUT_PROTOCOL* Gop,
+    IN  UINT32                        Number,
+    IN  const struct __PreferredMode* Preference,
+    OUT struct VBootVideo*            Video)
+{
+    EFI_STATUS status;
+
+    if (!__ModeMatches(Gop, Number, Preference, Video)) {
         return FALSE;
     }
 
@@ -212,6 +225,43 @@ __TryMode(
         }
     }
     return __CurrentMode(Gop, Video);
+}
+
+BOOLEAN
+VideoPredictMode(
+    IN  EFI_GRAPHICS_OUTPUT_PROTOCOL* Gop,
+    OUT UINT32*                       Number)
+{
+    struct VBootVideo video;
+    UINTN             preference;
+    UINT32            number;
+
+    if (!Gop->Mode) {
+        return FALSE;
+    }
+
+    // The same order as VideoInitialize, assuming every SetMode succeeds.
+    for (preference = 0; preference < ARRAY_SIZE(gPreferredModes); preference++) {
+        for (number = 0; number < Gop->Mode->MaxMode; number++) {
+            if (__ModeMatches(Gop, number, &gPreferredModes[preference], &video)) {
+                *Number = number;
+                return TRUE;
+            }
+        }
+    }
+
+    if (__CurrentMode(Gop, &video)) {
+        *Number = Gop->Mode->Mode;
+        return TRUE;
+    }
+
+    for (number = 0; number < Gop->Mode->MaxMode; number++) {
+        if (__ModeMatches(Gop, number, NULL, &video)) {
+            *Number = number;
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 EFI_STATUS

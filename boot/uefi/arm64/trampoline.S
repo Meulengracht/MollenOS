@@ -8,6 +8,11 @@
  * Do not access the stack or data after cache maintenance. Clean and invalidate
  * both legacy and FEAT_CCIDX cache layouts before changing translation state.
  */
+
+// The SCTLR_EL1 baseline is defined once, with the kernel's AArch64 ABI
+// constants, so the boot CPU and the secondary CPUs start from the same value.
+#include "../../../kernel/arch/aarch64/common/abi.h"
+
 .text
 .balign 4096
 .globl Arm64Enter
@@ -92,14 +97,15 @@ Arm64Enter:
     dsb sy
     isb
 
-    // EL1 path: disable its MMU and caches, then discard its old translations.
-    // The kernel installs its own mappings.
+    // EL1 path: write the kernel's SCTLR_EL1 baseline, which turns off the
+    // MMU and caches and drops every control firmware left (such as WXN,
+    // alignment checks or a clear SPAN). Then discard the old translations.
+    // This code and the kernel entry are identity mapped, so execution
+    // continues at the same address once the MMU is off.
     cmp x17, #8
     b.eq 9f
-    mrs x3, sctlr_el1
-    bic x3, x3, #1
-    bic x3, x3, #4
-    bic x3, x3, #0x1000
+    mov x3, #ARM64_SCTLR_BASE_LOW
+    movk x3, #ARM64_SCTLR_BASE_HIGH, lsl #16
     msr sctlr_el1, x3
     isb
     tlbi vmalle1
@@ -142,7 +148,8 @@ Arm64Enter:
 
     // GICv3 needs the ICC system registers to be usable from EL1. We only do
     // this after boot services have exited, and only when the MADT described a
-    // GICv3. EL3 must allow access to ICC_SRE_EL2, as nothing at EL2 can change that.
+    // GICv3 or a GICv4 (__DiscoverGic stores both as 3). EL3 must allow access
+    // to ICC_SRE_EL2, as nothing at EL2 can change that.
     cmp w18, #3
     b.ne .Lgic_el2_ready
     mrs x3, icc_sre_el2
@@ -178,10 +185,10 @@ Arm64Enter:
     isb
 
 .Lmops_el2_ready:
-    // Start EL1 with SCTLR_EL1.RES1 set and M/C/I clear. Under VHE, use
+    // Start EL1 with the kernel's SCTLR_EL1 baseline. Under VHE, use
     // SCTLR_EL12 to avoid changing SCTLR_EL2.
-    mov x4, #0x0800
-    movk x4, #0x30d0, lsl #16
+    mov x4, #ARM64_SCTLR_BASE_LOW
+    movk x4, #ARM64_SCTLR_BASE_HIGH, lsl #16
     adr x16, Arm64Vectors
     cbnz x8, .Lvhe_el1_state
 

@@ -20,6 +20,7 @@
 #define __VIDEO_H__
 
 #include <Uefi.h>
+#include <Protocol/GraphicsOutput.h>
 #include <vboot/vboot.h>
 
 /**
@@ -30,5 +31,18 @@
 EFI_STATUS
 VideoInitialize(
     IN struct VBoot* VBoot);
+
+/**
+ * @brief Tells which GOP mode VideoInitialize would select, without changing
+ *        the mode. Used by the diagnostics screen.
+ * @param Gop Graphics output protocol of the console.
+ * @param Number Receives the mode number.
+ * @return TRUE if a usable mode exists, FALSE if the boot would be headless.
+ *         It assumes that setting the mode succeeds.
+ */
+BOOLEAN
+VideoPredictMode(
+    IN  EFI_GRAPHICS_OUTPUT_PROTOCOL* Gop,
+    OUT UINT32*                       Number);
 
 #endif //!__VIDEO_H__
