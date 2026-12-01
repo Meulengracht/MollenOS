@@ -33,8 +33,19 @@ enum GraphicsObjectType {
     BUFFER = 4
 }
 
+// Access that a client asks for when it exports a view of a buffer.
+// READ allows CPU reads only. READ_WRITE allows CPU reads and writes.
+// The wire has one kind of view, the client view. The service code calls it a
+// client view, to tell it apart from the service's own CPU view.
+enum GraphicsViewAccess {
+    READ = 1,
+    READ_WRITE = 2
+}
+
 // Common and hardware-extension versions are negotiated independently. Zero
 // extension version means unavailable. Feature bit 0 means managed private buffers, not hardware rendering.
+// Feature bit 1 means buffers can be mapped at fixed GPU addresses.
+// Feature bit 2 means a client can map the storage of its buffers itself.
 struct GraphicsDeviceInfo {
     uuid_t DeviceId;
     uint64 DeviceGeneration;
@@ -63,7 +74,10 @@ struct GraphicsMappingRange {
     uint64 Length;
 }
 
-// Managed private storage limits. These do not advertise SHM export or GPU maps.
+// Managed storage limits. Feature bit 2, not this struct, tells whether a
+// client can map buffers itself. MaxBuffers also limits the number of GPU
+// mappings in a session. MaxJobs also limits the number of pending waits in a
+// session.
 struct GraphicsResourceLimits {
     uint32 MaxBuffers;
     uint32 MaxJobs;
@@ -71,7 +85,23 @@ struct GraphicsResourceLimits {
     uint64 MaxSessionBytes;
 }
 
+// Limits on the lists of one job. MaxAccesses is at least 1 when buffers are
+// supported. MaxDependencies may be zero.
+struct GraphicsJobLimits {
+    uint32 MaxAccesses;
+    uint32 MaxDependencies;
+}
+
 struct GraphicsBufferInfo {
     uint64 Size;
     uint32 PendingUses;
+}
+
+// Address is the first GPU address of the mapping and is never zero. Length is
+// the size of the mapped buffer. Buffer is the reference given at creation. It
+// stops resolving after release_buffer, while the mapping itself stays valid.
+struct GraphicsMappingInfo {
+    uint64 Address;
+    uint64 Length;
+    GraphicsObjectRef Buffer;
 }

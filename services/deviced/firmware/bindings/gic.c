@@ -30,8 +30,21 @@ enum FdtGicInterruptType {
     // An interrupt private to a processor, with processor-specific routing.
     // This decoder does not handle PPIs because it only translates shared
     // peripheral interrupts.
-    FdtGicInterruptTypePpi = 1
+    FdtGicInterruptTypePpi = 1,
+    // A shared peripheral interrupt in the extended SPI range of GICv3.1.
+    FdtGicInterruptTypeExtendedSpi = 2,
+    // A processor-private interrupt in the extended PPI range. Not handled,
+    // for the same reason as PPIs.
+    FdtGicInterruptTypeExtendedPpi = 3
 };
+
+// GIC interrupt IDs where each shared type starts, and how many numbers the
+// device tree allows for it. SPIs 0..987 are IDs 32..1019, IDs 1020..1023 are
+// special. Extended SPIs 0..1023 are IDs 4096..5119.
+#define FDT_GIC_SPI_BASE           32
+#define FDT_GIC_SPI_COUNT          988U
+#define FDT_GIC_EXTENDED_SPI_BASE  4096
+#define FDT_GIC_EXTENDED_SPI_COUNT 1024U
 
 static const char* g_SupportedCompatible[] = {
     "arm,gic-400",
@@ -77,6 +90,7 @@ FdtGicInterrupt(
     uint32_t type;
     uint32_t number;
     uint32_t trigger;
+    int      line;
 
     TRACE("FdtGicInterrupt(resources=%u)", resources->Phandle);
 
@@ -98,18 +112,29 @@ FdtGicInterrupt(
         return OS_ENOTSUPPORTED;
     }
 
-    // Only shared peripheral interrupts (SPIs) are supported. SPI numbers
-    // 0 through 987 map to GIC interrupt IDs 32 through 1019.
-    if (type != FdtGicInterruptTypeSpi || number > 987 || !__IsSupportedTriggerMode(trigger)) {
-        WARNING("FdtGicInterrupt: resource %u invalid type %u number %u trigger %u",
-            resources->Phandle, type, number, trigger);
+    // Only shared peripheral interrupts are supported: classic SPIs and
+    // extended SPIs. Each type counts its numbers from zero, so convert the
+    // number to a GIC ID by adding where the type starts. IDs 0 through 31 are
+    // reserved for software and processor interrupts. Whether this GIC has the
+    // interrupt is checked by the kernel when the line is resolved.
+    if (type == FdtGicInterruptTypeSpi && number < FDT_GIC_SPI_COUNT) {
+        line = FDT_GIC_SPI_BASE + (int)number;
+    } else if (type == FdtGicInterruptTypeExtendedSpi && number < FDT_GIC_EXTENDED_SPI_COUNT) {
+        line = FDT_GIC_EXTENDED_SPI_BASE + (int)number;
+    } else {
+        WARNING("FdtGicInterrupt: resource %u invalid type %u number %u",
+            resources->Phandle, type, number);
         return OS_ENOTSUPPORTED;
     }
 
-    // Preserve the controller phandle and convert the SPI number to a GIC ID.
-    // IDs 0 through 31 are reserved for software and processor interrupts.
+    if (!__IsSupportedTriggerMode(trigger)) {
+        WARNING("FdtGicInterrupt: resource %u invalid trigger %u", resources->Phandle, trigger);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Preserve the controller phandle with the GIC ID.
     interrupt->Controller = resources->Phandle;
-    interrupt->Line = (int)number + 32;
+    interrupt->Line = line;
 
     // Use the common firmware flag format for a fixed, shareable hardware line.
     interrupt->Flags =

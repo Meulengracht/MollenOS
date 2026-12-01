@@ -35,6 +35,12 @@
 // turns the MSI writes of PCI devices into GIC interrupts.
 #define __BCM_MIP_COMPATIBLE "brcm,bcm2712-mip"
 
+// The classic GIC shared interrupt (SPI) range, IDs 32 through 1019. The MIP
+// sends its messages to a GIC without extended SPIs, so its parent lines must
+// stay in this range.
+#define __BCM_MIP_GIC_SPI_FIRST 32U
+#define __BCM_MIP_GIC_SPI_LAST  1019U
+
 static int
 __BcmIsMip(
     _In_ const struct FdtNode* node)
@@ -122,8 +128,18 @@ __BcmMipController(
         return OS_EINVALPARAMS;
     }
 
+    // The GIC binding also accepts extended SPIs (IDs from 4096), which the
+    // BCM2712's GIC does not have. Refuse a parent line outside the classic
+    // range before the subtraction below, which would wrap for such a line.
+    if (msi->Interrupt.Line < (int)__BCM_MIP_GIC_SPI_FIRST ||
+        msi->Interrupt.Line > (int)__BCM_MIP_GIC_SPI_LAST) {
+        ERROR("__BcmMipController parent interrupt %i is not a classic GIC SPI",
+            msi->Interrupt.Line);
+        return OS_EINVALPARAMS;
+    }
+
     if (msi->InterruptCount - 1 + msi->Offset >
-        1019U - (uint32_t)msi->Interrupt.Line) {
+        __BCM_MIP_GIC_SPI_LAST - (uint32_t)msi->Interrupt.Line) {
         ERROR("__BcmMipController interrupt range exceeds GIC SPI limit");
         return OS_EINVALPARAMS;
     }

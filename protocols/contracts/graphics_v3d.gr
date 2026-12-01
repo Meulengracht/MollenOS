@@ -13,8 +13,9 @@ struct GraphicsV3dInfo {
     uint32 CommandReadAheadBytes;
 }
 
-// Mapping access bits: read=1, write=2. They describe dependencies, not permission
-// to bypass a restricted mapping. Duplicate mappings must merge their accesses.
+// Access is one of the common job modes: read=1, write=2, overwrite=3. It
+// describes dependencies, not permission to bypass a restricted mapping. The
+// common core merges accesses that reach the same buffer.
 struct GraphicsV3dAccess {
     GraphicsObjectRef Mapping;
     uint32 Access;

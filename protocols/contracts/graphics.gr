@@ -7,8 +7,13 @@ namespace ctt
  * The receiving transport supplies the caller identity. Session references are
  * not transferable authority: every operation checks both caller and endpoint.
  * Calls are serialized by the service executor. All outputs are zero on error.
- * Feature bit 0 enables private buffers and stable completion references.
- * It does not imply SHM sharing, GPU mappings or hardware rendering.
+ * Feature bit 0 enables managed buffers and stable completion references.
+ * It does not imply client mappings, GPU mappings or hardware rendering.
+ * Feature bit 1 enables GPU mappings of those buffers (operations 14 to 16).
+ * Without it, the mapping operations return ENOTSUPPORTED.
+ * Feature bit 2 enables client views of buffers (operation 18). Without it,
+ * export_buffer_view returns ENOTSUPPORTED.
+ * Waits (operations 19 and 20) come with feature bit 0.
  */
 service graphics : message {
     // Index zero describes this service's device; other indices return ENOENT.
@@ -46,11 +51,101 @@ service graphics : message {
 
     // Success removes the public reference immediately. Accepted jobs keep the
     // storage alive. Repeated release returns ENOENT; cleanup never cancels work.
+    // It also revokes the buffer's view token, see export_buffer_view.
     func release_buffer(GraphicsSessionRef Session, GraphicsObjectRef Buffer) : (oserr_t Status) = 11;
+
+    // Jobs are submitted through a typed extension, which follows these rules.
+    // A job names one context, a list of buffer or mapping accesses with a mode
+    // (read, write or overwrite) and a list of earlier completions of the same
+    // session. get_job_limits bounds both lists. Accesses that reach the same
+    // buffer are tracked as one. Mixed modes count as write. A job starts after
+    // earlier jobs of its context, the earlier users of its buffers and its
+    // dependencies have ended. Readers do not wait for each other. Request IDs
+    // follow the retry rules of create_context, and a retry must repeat every
+    // access, mode and dependency in the same order. A job keeps every buffer
+    // and mapping it names until it ends, also after they are released.
 
     // Poll is nonblocking: EINPROGRESS leaves work running and Result zero.
     // EOK means stopped access; Result separately reports success/job failure.
     // A completion always names the same submission, never a context's latest job.
+    // To wait without polling, use wait_completion.
     func poll_completion(GraphicsSessionRef Session, GraphicsObjectRef Completion) : (oserr_t Status, oserr_t Result) = 12;
     func release_completion(GraphicsSessionRef Session, GraphicsObjectRef Completion) : (oserr_t Status) = 13;
+
+    // A mapping binds one whole buffer into the device's GPU address space.
+    // The service picks the address. It stays the same while the mapping
+    // exists, so it can be written into command streams before submission.
+    // Mapping creation IDs form their own increasing sequence and follow the
+    // same retry rules as create_buffer. A retry with another buffer returns
+    // EPROTOCOL. A buffer can have one mapping at a time. Another create for it
+    // returns EBUSY. MaxBuffers also limits the mappings in a session.
+    func create_mapping(GraphicsSessionRef Session, uint64 CreationId, GraphicsObjectRef Buffer) : (oserr_t Status, GraphicsObjectRef Mapping, GraphicsMappingInfo Info) = 14;
+    func query_mapping(GraphicsSessionRef Session, GraphicsObjectRef Mapping) : (oserr_t Status, GraphicsMappingInfo Info) = 15;
+
+    // Success removes the mapping reference at once. The address stays reserved
+    // until the service has unbound it, which may happen later. A mapping keeps
+    // its buffer's storage alive, even after release_buffer.
+    func release_mapping(GraphicsSessionRef Session, GraphicsObjectRef Mapping) : (oserr_t Status) = 16;
+
+    // The limits on the lists of one job: how many buffers and mappings it may
+    // name, and how many earlier completions it may wait for. All zero without
+    // feature bit 0. GraphicsResourceLimits keeps its layout, so these limits
+    // have their own operation.
+    func get_job_limits(GraphicsSessionRef Session) : (oserr_t Status, GraphicsJobLimits Limits) = 17;
+
+    // A view lets the client map the storage of a buffer it holds into its own
+    // address space. The reply holds a grant token for the whole storage and
+    // the buffer size. Only the caller can attach the token (SHMAttachToken),
+    // and only with the access it asked for. The token length can be larger
+    // than Size, because CPU mappings cover whole pages. The extra bytes are
+    // zero at first, and the service never reads them.
+    //
+    // Around every read or write through its mapping, the client opens CPU
+    // access on its own attachment (SHMAccessBeginCpu, SHMAccessEndCpu). The
+    // kernel keeps that access apart from the service's own access. A job that
+    // needs the bytes while the client holds conflicting access waits, and
+    // runs after the client ends it. The test read and write operations return
+    // EBUSY meanwhile. A client that never ends its access stalls the jobs that
+    // use the buffer, and so its own session close.
+    //
+    // A buffer has one view. A repeated call with the same access returns the
+    // same token. A call with another access returns EPROTOCOL. release_buffer,
+    // close and disconnect revoke the token. After that the token cannot be
+    // attached again, while mappings that the client already made stay valid.
+    func export_buffer_view(GraphicsSessionRef Session, GraphicsObjectRef Buffer, GraphicsViewAccess Access) : (oserr_t Status, grant_token Token, uint64 Size) = 18;
+
+    // Waits. The reply comes when the answer is known, so one round trip
+    // replaces a polling loop. The service keeps the request meanwhile and
+    // never blocks on it.
+    //
+    // Deadline is an absolute time on the monotonic clock that counts from
+    // boot, in nanoseconds (on Vali: OSGetTime with OSTimeSource_MONOTONIC).
+    // Zero means "answer now", like a poll. Map a relative timeout of zero to
+    // zero. The largest 64-bit value means no deadline. The service checks
+    // deadlines on its progress timer, so a timeout reply can come late by up
+    // to that interval, never early.
+    //
+    // A wait is a question. It has no request ID. A timeout cancels
+    // nothing: the job, its buffers and its completion stay as they were. A
+    // client that loses a reply waits again or polls. Several waits may be
+    // pending on the same target, and each gets its own reply. Each session
+    // has room for MaxJobs pending waits. A full table answers EBUSY at once.
+    //
+    // A pending wait ends early with:
+    //   ENOENT     when its reference is released, or the session is closed.
+    //              A new wait on that reference gets the same answer.
+    //   ECANCELLED when the service stops answering waits (shutdown). A new
+    //              wait in a stopping service gets ECANCELLED at once.
+    // A client that disconnects gets no reply. Its waits are freed.
+
+    // Status EOK means the job has ended, and Result holds its result. That can
+    // be a failure, because a failed job has also ended. ETIMEOUT means the
+    // deadline passed first. Result is zero for every other status.
+    func wait_completion(GraphicsSessionRef Session, GraphicsObjectRef Completion, uint64 Deadline) : (oserr_t Status, oserr_t Result) = 19;
+
+    // Status EOK means no accepted job uses the buffer: every job that names
+    // it, directly or through a mapping, has ended. A job accepted while the
+    // wait is pending also counts. This is the check before reading back or
+    // reusing a buffer. ETIMEOUT means the deadline passed first.
+    func wait_buffer(GraphicsSessionRef Session, GraphicsObjectRef Buffer, uint64 Deadline) : (oserr_t Status) = 20;
 }
