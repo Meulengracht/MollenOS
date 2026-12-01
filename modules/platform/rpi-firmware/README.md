@@ -120,7 +120,7 @@ firmware's `CallLock`.
 Each call has 20 ms (`RPI_MAILBOX_CALL_DEADLINE_US`) from its start to the
 answer, both waits together. A property call normally takes well under a
 millisecond, and a few milliseconds for a clock change. deviced gives each
-request 100 ms (`PLATFORM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO
+request 100 ms (`DM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO
 direction takes two calls, so the worst case is 40 ms and 60 ms are left for
 IPC and scheduling.
 
