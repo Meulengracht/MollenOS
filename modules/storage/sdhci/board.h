@@ -52,21 +52,11 @@
 // refuses commands without a detected card forces presence for such a slot.
 // Never set together with SDHCI_BOARD_CARD_DETECT.
 #define SDHCI_BOARD_BROKEN_CARD_DETECT 0x4U
-
-/**
- * Signaling voltage of the slot's I/O lines. The board hooks choose it before
- * the card supply goes on (SDHCIBoard_t.SelectSignalVoltage), and the engine
- * sets the host to match. 3.3 V is the zero value, so a board without the
- * hook signals at 3.3 V.
- */
-enum SDHCISignalVoltage {
-    SDHCISignalVoltage330,
-    // The board's I/O supply gives 1.8 V only, as on a Compute Module 5
-    // with soldered eMMC. The engine sets the 1.8 V signaling enable bit of
-    // host control 2. There is no switch from 3.3 V and no tuning, so only an
-    // eMMC device can work in such a slot.
-    SDHCISignalVoltage180
-};
+// The board is wired and qualified for MMC HS200 at 1.8 V ("mmc-hs200-1_8v"
+// in a device tree). Without it the engine does not list HS200, even when
+// the host's capability register lists SDR104, because the traces of the
+// board decide whether 200 MHz works.
+#define SDHCI_BOARD_MMC_HS200          0x8U
 
 /**
  * @brief Board values of one slot, applied by the engine after the variant
@@ -188,20 +178,28 @@ typedef struct SDHCIBoard {
     /**
      * @brief Set the signaling voltage of the slot's I/O lines and report it.
      *
-     * The engine calls it each time it powers the card on, before the 1.8 V
-     * bit of host control 2 and before SetCardPower, so the card never gets
-     * its supply while the lines run at another voltage. The engine keeps the
-     * answer and writes host control 2 to match, now and after every full
-     * reset. The hook decides once and gives the same answer after that.
+     * The engine calls it first during controller setup, before it derives
+     * the host limits (SDHCICapabilitiesSelectSignal in capabilities.h). The
+     * card supply is off then. The answer is the one voltage the engine
+     * publishes in SDHostLimits_t.SignalVoltages. A slot whose I/O supply is
+     * fixed at 1.8 V, as on a Compute Module 5 with soldered eMMC, answers
+     * SDBusSignal180, and only an eMMC device can work there.
+     *
+     * The engine calls it again each time it powers the card on, before the
+     * 1.8 V bit of host control 2 and before SetCardPower, so the card never
+     * gets its supply while the lines run at another voltage. The hook
+     * decides once, at the first call, and selects the same voltage again
+     * and gives the same answer after that. The engine writes host control 2
+     * to match the answer at power on and after every full reset.
      *
      * @param controller Controller whose slot to set.
-     * @param voltageOut Receives the signaling voltage now in effect.
+     * @param signalOut Receives the signaling voltage now in effect.
      * @return OS_EOK, or the error from the platform control. The hook logs
      *         the reason.
      */
     oserr_t (*SelectSignalVoltage)(
-        _In_  SDHCIController_t*       controller,
-        _Out_ enum SDHCISignalVoltage* voltageOut);
+        _In_  SDHCIController_t* controller,
+        _Out_ enum SDBusSignal*  signalOut);
 
     /**
      * @brief Switch the slot's card supply, outside the SDHCI registers.

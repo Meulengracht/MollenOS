@@ -91,7 +91,8 @@ SDSetupSetBus(
         .Width = width,
         .Timing = timing,
         .Power = power,
-        .Device = card->Kind == SDCardKindMmc ? SDBusDeviceMmc : SDBusDeviceSd
+        .Device = card->Kind == SDCardKindMmc ? SDBusDeviceMmc : SDBusDeviceSd,
+        .Signal = card->Signal
     };
     uint32_t        selectedClockHz = 0;
     oserr_t         oserr;
@@ -145,11 +146,8 @@ SDSetupApplySetupBus(
     return SDSetupSetBus(card, clockLimit, SDBusWidth1, SDBusTimingDefault, SDBusPowerOn);
 }
 
-// Highest data clock for this setup: timingClockHz, or the lower limit from
-// the setup options, but never below the setup clock. The host's maximum
-// caps the result.
-static uint32_t
-__DataClockLimit(
+uint32_t
+SDSetupDataClockLimit(
     _In_ const SDCard_t* card,
     _In_ uint32_t        timingClockHz)
 {
@@ -172,11 +170,37 @@ SDSetupDataClockStart(
 {
     oserr_t oserr;
 
-    oserr = SDSetupSetBus(card, __DataClockLimit(card, timingClockHz), card->Width, card->Timing, SDBusPowerOn);
+    oserr = SDSetupSetBus(card, SDSetupDataClockLimit(card, timingClockHz), card->Width, card->Timing, SDBusPowerOn);
     if (oserr != OS_EOK) {
         return SDStartFail(oserr);
     }
     return SDStartNoCommand();
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Timings.
+
+bool
+SDSetupTimingAllowed(
+    _In_ const SDCard_t*  card,
+    _In_ enum SDBusTiming timing)
+{
+    uint32_t timingBit = SDBusTimingBit(timing);
+
+    if (timing == SDBusTimingDefault) {
+        return true;
+    }
+    return (card->Host->Limits.Timings & timingBit) != 0 &&
+           (card->Setup.Options.BlockedTimings & timingBit) == 0;
+}
+
+void
+SDSetupBeginTimingPart(
+    _In_ SDCard_t*        card,
+    _In_ enum SDBusTiming timing)
+{
+    card->Setup.Part = SDCardSetupPartTiming;
+    card->Setup.SwitchTiming = timing;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -513,8 +537,8 @@ __LogReady(
 }
 
 // Result of a setup whose card command failed. A failure in the part that
-// switched to more data lines or to high speed names that feature, so the
-// caller can leave it out the next time.
+// switched to more data lines or to a faster timing names that feature, so
+// the caller can leave it out the next time.
 static enum SDCardSetupResult
 __CommandFailureResult(
     _In_ const SDCard_t* card)
@@ -522,8 +546,8 @@ __CommandFailureResult(
     switch (card->Setup.Part) {
         case SDCardSetupPartBusWidth:
             return SDCardSetupBusWidthFailed;
-        case SDCardSetupPartHighSpeed:
-            return SDCardSetupHighSpeedFailed;
+        case SDCardSetupPartTiming:
+            return SDCardSetupTimingFailed;
         default:
             return SDCardSetupFailed;
     }
@@ -607,6 +631,16 @@ SDSetupBegin(
     card->Setup.Done = done;
     card->Setup.DoneContext = context;
     card->Setup.Options = *options;
+
+    // Every SD card and MMC device starts at 3.3 V where the host can signal
+    // at it. A host that lists only 1.8 V has a slot whose I/O supply is
+    // fixed at 1.8 V, where only an eMMC device can answer. A host that
+    // lists neither breaks the host contract, and its first SetBus call
+    // refuses the voltage, which fails setup as a host failure.
+    card->Signal = SDBusSignal180;
+    if ((host->Limits.SignalVoltages & SD_HOST_SIGNAL_330) != 0) {
+        card->Signal = SDBusSignal330;
+    }
 
     TRACE("%s: starting %s setup, media generation %u", SDCardLogName(card), __Names(card)->Card, generation);
     oserr = SDSequenceStart(

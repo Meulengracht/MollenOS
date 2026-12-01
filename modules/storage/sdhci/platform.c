@@ -202,6 +202,20 @@ __HasSupply(
     return (platform->Configuration.Supplies & supply) != 0;
 }
 
+// Whether the board allows MMC HS200: its node lists "mmc-hs200-1_8v", so
+// the board is wired and qualified for HS200 at 1.8 V, and "no-1-8-v" does
+// not rule out 1.8 V on the lines. The engine still needs the host's SDR104
+// bit and a slot that signals at 1.8 V before it lists HS200
+// (SDHCICapabilitiesDeriveLimits). "mmc-hs200-1_2v" is not used, because the
+// engine has no 1.2 V signaling.
+static bool
+__BoardAllowsHs200(
+    _In_ const SDFirmwareConfiguration_t* configuration)
+{
+    return (configuration->Timings & SD_FIRMWARE_TIMING_MMC_HS200_1V8) != 0 &&
+           (configuration->Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0;
+}
+
 static oserr_t
 __SetSignalSupply(
     _In_ SDHCIPlatform_t* platform,
@@ -258,8 +272,8 @@ __ChooseSignal(
 
 static oserr_t
 __SelectSignalVoltage(
-    _In_  SDHCIController_t*       controller,
-    _Out_ enum SDHCISignalVoltage* voltageOut)
+    _In_  SDHCIController_t* controller,
+    _Out_ enum SDBusSignal*  signalOut)
 {
     SDHCIPlatform_t* platform = __Platform(controller);
     oserr_t          status;
@@ -268,12 +282,13 @@ __SelectSignalVoltage(
     // the slot signals at 3.3 V as before. Nothing is called.
     if (!__HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC)) {
         platform->Signal = SDHCIPlatformSignal3V3;
-        *voltageOut = SDHCISignalVoltage330;
+        *signalOut = SDBusSignal330;
         return OS_EOK;
     }
 
-    // The choice is made once. Every later power on selects the same voltage
-    // again, as the supply may have been changed while the card was off.
+    // The choice is made once, at the first call during controller setup.
+    // Every card power on selects the same voltage again, as the supply may
+    // have been changed while the card was off.
     switch (platform->Signal) {
         case SDHCIPlatformSignalNotChosen:
             status = __ChooseSignal(platform);
@@ -291,7 +306,7 @@ __SelectSignalVoltage(
     if (status != OS_EOK) {
         return status;
     }
-    *voltageOut = platform->Signal == SDHCIPlatformSignal1V8 ? SDHCISignalVoltage180 : SDHCISignalVoltage330;
+    *signalOut = platform->Signal == SDHCIPlatformSignal1V8 ? SDBusSignal180 : SDBusSignal330;
     return OS_EOK;
 }
 
@@ -394,8 +409,10 @@ __LogConfiguration(
     const SDFirmwareConfiguration_t* configuration = &platform->Configuration;
     char                            frequency[__FREQUENCY_TEXT_LENGTH];
 
-    // One line, below the 127 characters a log entry holds. Polarity inputs
-    // and timing hints are left out, as nothing uses them yet. The config
+    // One line, below the 255 characters a log entry holds
+    // (OSKERNELLOG_MESSAGE_MAX). Polarity inputs are left out, as nothing uses
+    // them yet. Of the timing hints only the answer for HS200 is shown
+    // (__BoardAllowsHs200), the one hint the board values use. The config
     // range is left out too, and logged when a variant asks for it. "cd" is
     // the card detect policy and "wp" the write protect policy.
     if (configuration->MaxFrequency == 0) {
@@ -403,14 +420,15 @@ __LogConfiguration(
     } else {
         snprintf(frequency, sizeof(frequency), "%u Hz", configuration->MaxFrequency);
     }
-    NOTICE("SDHCI %u: SD config: memory slot, %u lines, max %s, %s, cd %s, wp %s, supplies%s%s%s, host reg %u",
+    NOTICE("SDHCI %u: SD config: memory slot, %u lines, max %s, %s, cd %s, wp %s, supplies%s%s%s, host reg %u, hs200 %s",
         platform->Device->Id, configuration->BusWidth, frequency,
         configuration->Removable ? "removable" : "non-removable",
         __CardDetectName(configuration->CardDetect), __WriteProtectName(configuration->WriteProtect),
         __HasSupply(platform, SD_FIRMWARE_SUPPLY_VMMC) ? " vmmc" : "",
         __HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC) ? " vqmmc" : "",
         configuration->Supplies == 0 ? " none" : "",
-        platform->HostRegister);
+        platform->HostRegister,
+        __BoardAllowsHs200(configuration) ? "yes" : "no");
 }
 
 static oserr_t
@@ -486,6 +504,13 @@ __DescribeBoard(
     // without a detected card can force presence.
     if (configuration->CardDetect == SDFirmwareCardDetectPolling) {
         valuesOut->Flags |= SDHCI_BOARD_BROKEN_CARD_DETECT;
+    }
+
+    // Only the device tree says whether the board can carry HS200. A variant
+    // may also read the flag, for example to select a clock source that
+    // tuning needs.
+    if (__BoardAllowsHs200(configuration)) {
+        valuesOut->Flags |= SDHCI_BOARD_MMC_HS200;
     }
     return OS_EOK;
 }

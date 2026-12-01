@@ -20,9 +20,11 @@
  *    the variant decode and correct them, then add the input clock and the
  *    board values from the board hooks.
  * 2. SDHCICapabilitiesCheckHost: refuse a host the engine cannot run.
- * 3. SDHCICapabilitiesSelectDmaFormat: choose the ADMA2 table format and the
+ * 3. SDHCICapabilitiesSelectSignal: ask the board hooks which voltage the
+ *    slot's lines signal at, and refuse 1.8 V on a host that cannot set it.
+ * 4. SDHCICapabilitiesSelectDmaFormat: choose the ADMA2 table format and the
  *    DMA address limit.
- * 4. SDHCICapabilitiesDeriveLimits: fill in SDHost_t.Limits for the card
+ * 5. SDHCICapabilitiesDeriveLimits: fill in SDHost_t.Limits for the card
  *    layer.
  *
  * Threading: setup job only, while no worker loop runs (see Threading at the
@@ -56,8 +58,9 @@
  * high word into RawCapabilities. The variant then decodes them
  * (SDHCIVariant_t.InterpretCapabilities). After that the input clock from
  * the board hooks fills in a missing base clock, and the board values
- * (SDHCIBoard_t.DescribeBoard, kept in BoardValues) limit the bus widths and
- * set the removable flag, the write protect flag and a lower clock limit.
+ * (SDHCIBoard_t.DescribeBoard, kept in BoardValues) limit the bus widths,
+ * set the removable flag, the write protect flag and a lower clock limit,
+ * and remove MMC HS200 from the timings unless the board allows it.
  *
  * @param controller Controller with mapped registers.
  * @return OS_EOK, OS_ENOTSUPPORTED when there is no base clock or the wired
@@ -82,6 +85,32 @@ SDHCICapabilitiesCheckHost(
     _In_ SDHCIController_t* controller);
 
 /**
+ * @brief Ask the board hooks for the slot's signaling voltage and keep it in
+ * Capabilities.Signal.
+ *
+ * Calls SDHCIBoard_t.SelectSignalVoltage, which sets the slot's I/O supply
+ * and reports the voltage. A board without the hook signals at 3.3 V, as a
+ * PCI host does. The card supply is off at this point, and the hook does not
+ * switch it (SetCardPower does), so SDHCI_STAGE_CARD_SUPPLY stays clear.
+ * The hook needs a prepared device, which setup has at this point. It runs
+ * after SDHCICapabilitiesCheckHost, so a host the engine refuses never has
+ * its supply touched. Card power on asks the hook again and checks that the
+ * answer is the same (see SDHCIBusSet).
+ *
+ * A slot at 1.8 V needs host control 2 (host version 3.00 or later) for its
+ * 1.8 V signaling enable bit, and is refused without it.
+ *
+ * @param controller Controller whose capabilities were read and checked.
+ * @return OS_EOK, OS_ENOTSUPPORTED (logged) for 1.8 V on a host older than
+ *         version 3.00, OS_EPROTOCOL (logged) for an answer that is no
+ *         known voltage, or the error of the hook. The hook logs its own
+ *         failure.
+ */
+__EXTERN oserr_t
+SDHCICapabilitiesSelectSignal(
+    _In_ SDHCIController_t* controller);
+
+/**
  * @brief Choose the ADMA2 table format and the DMA address limit.
  *
  * The 64-bit format is used only when the host reports it and the variant
@@ -100,10 +129,15 @@ SDHCICapabilitiesSelectDmaFormat(
  * @brief Fill in SDHost_t.Limits from the capabilities.
  *
  * The card clock range follows from the base clock, the divider of the host
- * version, the high-speed flag and the limits of the variant and the board.
- * The range must reach down to SDHCI_INITIAL_CLOCK_LIMIT_HZ. Write protect is
- * reported only on a slot with card detect (SDHCI_BOARD_CARD_DETECT in
- * board.h).
+ * version, the high speed timing bit and the limits of the variant and the
+ * board. The range must reach down to SDHCI_INITIAL_CLOCK_LIMIT_HZ. Write
+ * protect is reported only on a slot with card detect (SDHCI_BOARD_CARD_DETECT
+ * in board.h). The timings always include default timing, and the signaling
+ * voltages list the one voltage from SDHCICapabilitiesSelectSignal. MMC
+ * HS200 is listed only when all three hold: the host lists SDR104 (version
+ * 3.00 or later), the board allows it (SDHCI_BOARD_MMC_HS200) and the slot
+ * signals at 1.8 V. One TRACE line says whether HS200 is listed, and if not,
+ * which condition kept it out.
  *
  * @param controller Controller whose capabilities were read.
  * @return OS_EOK, or OS_ENOTSUPPORTED (logged) when the clock range does not

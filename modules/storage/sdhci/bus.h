@@ -45,14 +45,16 @@
  * restores it. CardClockHz follows the clock control register: it is zero
  * from the moment the card clock is stopped until the new rate runs, so a
  * variant write hook that depends on the card clock reads a safe value.
- * SignalVoltage is what the board hooks last reported at card power on. It
- * starts at 3.3 V and is kept across a full reset, which writes host
- * control 2 to match it.
+ * Signal is the signaling voltage that host control 2 is set for. It
+ * starts at 3.3 V, the value a full reset leaves, and takes what the board
+ * hooks report at card power on. It is kept across a full reset, which
+ * writes host control 2 to match it. The voltage the slot signals at, which
+ * the engine publishes, is Capabilities.Signal.
  */
 typedef struct SDHCIBus {
-    SDBusSettings_t         Settings;
-    uint32_t                CardClockHz;
-    enum SDHCISignalVoltage SignalVoltage;
+    SDBusSettings_t  Settings;
+    uint32_t         CardClockHz;
+    enum SDBusSignal Signal;
 } SDHCIBus_t;
 
 /**
@@ -95,11 +97,23 @@ SDHCIBusSelectClock(
  *
  * Order: switch interrupt signals off (they are normally off already, since
  * no request is accepted), stop the card clock, switch power, set bus width
- * and timing, call the variant's ConfigureBus, then start the card clock at
+ * and timing in host control 1, write host control 2 when the slot signals
+ * at 1.8 V, call the variant's ConfigureBus, then start the card clock at
  * the new rate. Power on runs: the board's signaling voltage, the 1.8 V bit
  * of host control 2 when the slot signals at 1.8 V, the board's card supply,
- * voltage select, then bus power. Power off runs: bus power off, then the
- * board's card supply.
+ * card supply voltage select (always 3.3 V), then bus power. Power off runs:
+ * bus power off, then the board's card supply.
+ *
+ * Host control 2 holds the 1.8 V signaling enable bit and the bus speed mode
+ * of the timing (SDR104 for HS200, zero otherwise). On a slot at 1.8 V it is
+ * written in every call while the card clock is stopped. That write never
+ * carries the two tuning bits, so every call drops the tuning result, also
+ * one that fails after the write. On a slot at 3.3 V the register is not
+ * written here.
+ *
+ * settings->Signal must be the voltage in SDHostLimits_t.SignalVoltages,
+ * also with power off. At power on the board hook must report that same
+ * voltage again.
  *
  * settings->ClockHz is the highest clock the card layer allows. A value above
  * SDHostLimits_t.MaximumClockHz is lowered to that limit, and the fastest
@@ -114,10 +128,11 @@ SDHCIBusSelectClock(
  *         controller, OS_ENOTSUPPORTED for settings outside the limits (no
  *         register is changed), OS_EBUSY while a request is accepted (no
  *         register is changed), OS_EDEVFAULT when the controller is failed,
- *         or when the slot signals at 1.8 V and the host is older than
- *         version 3, or does not keep the 1.8 V bit set in host control 2
- *         (the slot's signaling voltage was set, the card supply was not
- *         switched on),
+ *         when the board hook reports another signaling voltage at power on
+ *         than settings->Signal, or when the slot signals at 1.8 V and the
+ *         host does not keep the 1.8 V bit set in host control 2 (in both
+ *         cases the slot's signaling voltage was set, the card supply was
+ *         not switched on),
  *         OS_ETIMEOUT when the clock did not become stable, or a register
  *         or platform error.
  */
@@ -126,6 +141,16 @@ SDHCIBusSet(
     _In_  SDHCIController_t*     controller,
     _In_  const SDBusSettings_t* settings,
     _Out_ uint32_t*              clockHzOut);
+
+/**
+ * @brief Text for a signaling voltage, for the log: "3.3 V" or "1.8 V".
+ *
+ * @param signal Signaling voltage.
+ * @return Constant text. "unknown voltage" for a value outside the enum.
+ */
+__EXTERN const char*
+SDHCIBusSignalText(
+    _In_ enum SDBusSignal signal);
 
 /**
  * @brief Full software reset, followed by restoring the configuration.
@@ -149,13 +174,15 @@ SDHCIBusReset(
  * without the checks of SDHCIBusReset.
  *
  * Writes host control 2 for the version 2/3 programming model (no version 4
- * mode, no CMD23, no UHS or tuning), with only the 1.8 V signaling enable bit
- * set when the slot signals at 1.8 V. Then it restores the variant
+ * mode, no CMD23, no preset values), with the 1.8 V signaling enable bit when
+ * the slot signals at 1.8 V and the bus speed mode of the last bus settings.
+ * The tuning bits stay clear, so the reset drops the tuning result. Then it
+ * restores the variant
  * configuration, the interrupt enables (SDHCIInterruptRestore), and the power
  * control register, host control 1, the variant's bus configuration
  * (ConfigureBus) and the card clock from the bus settings last applied. Then
  * it looks for a card change the host could not latch during the reset
- * (SDHCICardDetectAfterReset). On success the controller is working again
+ * (SDHCICardDetectRecheck). On success the controller is working again
  * (SDHCIEventMarkWorking). A failure marks it failed (SDHCIEventMarkFailed),
  * which reports SDHostEventFailed once.
  *

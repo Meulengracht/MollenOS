@@ -16,9 +16,10 @@
  *
  * Standard SDHCI host register map, taken from the SD Host Controller
  * Simplified Specification. Only the parts this driver uses are defined:
- * the version 2 and 3 programming model with ADMA2. UHS tuning, command
- * queueing and the version 4 additions are left out, except for the bits
- * that reset handling must clear.
+ * the version 2 and 3 programming model with ADMA2, and the bus speed mode
+ * and sampling clock tuning that MMC HS200 needs. Command queueing and the
+ * version 4 additions are left out, except for the bits that reset handling
+ * must clear.
  *
  * Offsets are in bytes from the start of the slot's register window. Every
  * register has a fixed width, given in brackets after its name. The width is
@@ -270,14 +271,28 @@
 // The command written after the Auto CMD12 failure was not sent.
 #define SDHCI_AUTO_CMD_COMMAND_NOT_ISSUED (1U << 7)
 
-// Host control 2 [16]. Version 3 and later. This driver keeps the UHS, tuning
-// and preset fields at zero. Reset handling clears the version 4 fields so a
-// newer host runs the version 2/3 programming model.
+// Host control 2 [16]. Version 3 and later. This driver sets the 1.8 V
+// signaling enable bit, the bus speed mode (UHS field) for the timing, and
+// the two tuning bits while it tunes. The preset value and driver strength
+// fields stay zero. Reset handling clears the version 4 fields so a newer
+// host runs the version 2/3 programming model.
 #define SDHCI_HOST_CONTROL2              0x3EU
+// Bus speed mode, used only while the lines signal at 1.8 V. Default and
+// high speed timing use SDR12 (zero). MMC HS200 uses SDR104, the mode for
+// up to 208 MHz with tuning (Linux's sdhci_set_uhs_signaling does the same).
+// The other values of the field are left out.
 #define SDHCI_HOST_CONTROL2_UHS_MASK     0x0007U
+#define SDHCI_HOST_CONTROL2_UHS_SDR12    0x0000U
+#define SDHCI_HOST_CONTROL2_UHS_SDR104   0x0003U
 #define SDHCI_HOST_CONTROL2_1V8_ENABLE   (1U << 3)
 #define SDHCI_HOST_CONTROL2_DRIVER_MASK  (0x3U << 4)
+// Execute tuning. Set by the driver to start tuning. The host clears it once
+// the tuning has ended, with or without a sampling point that works (SD Host
+// Controller specification 3.00, "Sampling Clock Tuning").
 #define SDHCI_HOST_CONTROL2_EXEC_TUNING  (1U << 6)
+// Sampling clock select. Set by the host when tuning ended with a sampling
+// point that works, and used from then on. Clearing it returns the host to
+// its fixed sampling point.
 #define SDHCI_HOST_CONTROL2_TUNED_CLOCK  (1U << 7)
 #define SDHCI_HOST_CONTROL2_UHS2_ENABLE  (1U << 8)
 #define SDHCI_HOST_CONTROL2_ADMA2_26BIT  (1U << 10)
@@ -324,6 +339,8 @@
 // Capabilities, high word [32]. Read only. Version 3 and later.
 #define SDHCI_CAPABILITIES1                 0x44U
 #define SDHCI_CAPS1_SDR50                   (1U << 0)
+// SDR104: 1.8 V signaling up to 208 MHz with tuning. MMC HS200 runs in this
+// mode, so this bit is how a host says it can run HS200.
 #define SDHCI_CAPS1_SDR104                  (1U << 1)
 #define SDHCI_CAPS1_DDR50                   (1U << 2)
 // Programmable clock multiplier minus one. Zero means no programmable clock.

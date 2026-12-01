@@ -54,18 +54,87 @@ struct SDWork;
 #define SD_HOST_BUS_WIDTH_4 0x2U
 #define SD_HOST_BUS_WIDTH_8 0x4U
 
-// Signaling voltage bits for SDHostLimits_t.SignalVoltages. Only 3.3 V
-// signaling at power on is in scope, so the card layer never sends a voltage
-// switch command (CMD11) and never tunes. A board whose I/O supply is fixed
-// at 1.8 V, such as a Compute Module 5 with soldered eMMC, is handled by the
-// host engine alone and also reports this bit. An eMMC device runs at 1.8 V
-// signaling without a switch or tuning up to 52 MHz, and an SD card cannot
-// answer in such a slot. UHS signaling needs a later design and a new bit.
-#define SD_HOST_SIGNAL_330 0x1U
+// Bus timing mode. Each value has a bit in SDHostLimits_t.Timings, made by
+// SDBusTimingBit, so the values must stay below 32. A later timing, such as
+// MMC HS400 or an SD UHS timing, adds one value here and its SD_HOST_TIMING_*
+// bit below.
+enum SDBusTiming {
+    // Default timing: up to 25 MHz on SD and 26 MHz on MMC.
+    SDBusTimingDefault = 0,
+    // High speed samples on the other clock edge and allows up to 50 MHz on
+    // SD and 52 MHz on MMC.
+    SDBusTimingHighSpeed = 1,
+    // MMC HS200: up to 200 MHz on four or eight data lines, with the lines
+    // signaling at 1.8 V. At this rate the host cannot use a fixed sampling
+    // point, so it must tune it (SDDataTuning) before any data moves.
+    SDBusTimingMmcHs200 = 2
+};
+
+/**
+ * @brief The bit of a bus timing in SDHostLimits_t.Timings and in
+ * SDCardSetupOptions_t.BlockedTimings. Zero for a value of 32 or more, so a
+ * value that is not a timing matches no bit.
+ */
+static inline uint32_t
+SDBusTimingBit(
+    _In_ enum SDBusTiming timing)
+{
+    if ((uint32_t)timing >= 32U) {
+        return 0;
+    }
+    return 1U << (uint32_t)timing;
+}
+
+// Bits for SDHostLimits_t.Timings, one per enum SDBusTiming value.
+// Every host sets SD_HOST_TIMING_DEFAULT. A host that sets
+// SD_HOST_TIMING_MMC_HS200 must also run tuning requests (SDDataTuning).
+#define SD_HOST_TIMING_DEFAULT    (1U << SDBusTimingDefault)
+#define SD_HOST_TIMING_HIGH_SPEED (1U << SDBusTimingHighSpeed)
+#define SD_HOST_TIMING_MMC_HS200  (1U << SDBusTimingMmcHs200)
+
+// The SD_HOST_TIMING_* bits of the timings at which the host must tune its
+// sampling point before data. A host accepts a tuning request only when its
+// SDHostLimits_t.Timings has one of these bits.
+#define SD_HOST_TIMINGS_WITH_TUNING SD_HOST_TIMING_MMC_HS200
+
+// Signaling voltage of the bus lines (CMD, CLK and DAT). The card supply
+// stays at 3.3 V whatever the lines signal at (SDBusPower). Each value has a
+// bit in SDHostLimits_t.SignalVoltages, made by SDBusSignalBit.
+enum SDBusSignal {
+    // 3.3 V. Every SD card starts here.
+    SDBusSignal330 = 0,
+    // 1.8 V. An eMMC device runs at 1.8 V up to 52 MHz without tuning.
+    // HS200 needs 1.8 V.
+    SDBusSignal180 = 1
+};
+
+/**
+ * @brief The bit of a signaling voltage in SDHostLimits_t.SignalVoltages.
+ * Zero for a value of 32 or more, so a value that is not a voltage matches
+ * no bit.
+ */
+static inline uint32_t
+SDBusSignalBit(
+    _In_ enum SDBusSignal signal)
+{
+    if ((uint32_t)signal >= 32U) {
+        return 0;
+    }
+    return 1U << (uint32_t)signal;
+}
+
+// Bits for SDHostLimits_t.SignalVoltages, one per enum SDBusSignal value.
+// The bits list the voltages the slot can signal at with this host. Every
+// host lists exactly one today. That is 3.3 V, or 1.8 V for a slot whose I/O
+// supply is fixed at 1.8 V, such as a Compute Module 5 with soldered eMMC.
+// An SD card cannot answer in such a slot, because it starts at 3.3 V. The
+// card layer sets the voltage in every SetBus call (SDBusSettings_t.Signal).
+// A host that lists both voltages, so a card can switch from 3.3 V to 1.8 V
+// with CMD11 as SD UHS does, needs a later design.
+#define SD_HOST_SIGNAL_330 (1U << SDBusSignal330)
+#define SD_HOST_SIGNAL_180 (1U << SDBusSignal180)
 
 // Bits for SDHostLimits_t.Flags.
-// The host supports high-speed timing (50 MHz SD, 52 MHz MMC).
-#define SD_HOST_FLAG_HIGH_SPEED          0x1U
 // Multiple-block transfers must use SDStopAutoCmd12. The BCM2711 variant
 // sets this because of a controller quirk.
 #define SD_HOST_FLAG_AUTO_CMD12_REQUIRED 0x2U
@@ -98,7 +167,11 @@ typedef struct SDHostLimits {
     // SD_HOST_BUS_WIDTH_* bits for the data line counts the slot is wired for.
     // SD_HOST_BUS_WIDTH_1 is always set.
     uint32_t BusWidths;
-    // SD_HOST_SIGNAL_* bits for the signaling voltages the slot supports.
+    // SD_HOST_TIMING_* bits for the bus timings the host supports.
+    // SD_HOST_TIMING_DEFAULT is always set.
+    uint32_t Timings;
+    // SD_HOST_SIGNAL_* bits for the voltages the slot can signal at with
+    // this host. Exactly one bit is set today (see SD_HOST_SIGNAL_330).
     uint32_t SignalVoltages;
     // Card supply voltages the host can provide, as OCR bits 23:15 (each bit
     // is a 0.1 V window, for example bits 20 and 21 cover 3.2 to 3.4 V). The
@@ -120,16 +193,9 @@ enum SDBusWidth {
     SDBusWidth8 = 8
 };
 
-// Bus timing mode. High speed samples on the other clock edge and allows
-// up to 50 MHz on SD and 52 MHz on MMC.
-enum SDBusTiming {
-    SDBusTimingDefault,
-    SDBusTimingHighSpeed
-};
-
-// Card power. While on, the host supplies the card at 3.3 V. It signals at
-// 3.3 V, or at 1.8 V on a board whose I/O supply gives only 1.8 V (see
-// SD_HOST_SIGNAL_330).
+// Card power. While on, the host supplies the card at 3.3 V. The bus lines
+// signal at the voltage of SDBusSettings_t.Signal, which is a separate
+// supply on boards that have one.
 enum SDBusPower {
     SDBusPowerOff,
     SDBusPowerOn
@@ -149,7 +215,8 @@ enum SDBusDevice {
  *
  * The card layer always passes a complete set of settings. The host applies
  * them in a safe order (for example it stops the card clock before changing
- * the divider) and keeps them across SDHostOperations_t.Reset.
+ * the divider) and keeps them across SDHostOperations_t.Reset. A tuned
+ * sampling point is not kept (see SDDataTuning).
  */
 typedef struct SDBusSettings {
     // Highest allowed card clock in Hz. The host selects the fastest rate that
@@ -158,9 +225,13 @@ typedef struct SDBusSettings {
     // below SDHostLimits_t.MinimumClockHz is refused.
     uint32_t         ClockHz;
     enum SDBusWidth  Width;
+    // One of the timings in SDHostLimits_t.Timings.
     enum SDBusTiming Timing;
     enum SDBusPower  Power;
     enum SDBusDevice Device;
+    // Signaling voltage of the bus lines. One of the voltages in
+    // SDHostLimits_t.SignalVoltages, also while power is off.
+    enum SDBusSignal Signal;
 } SDBusSettings_t;
 
 /**
@@ -193,11 +264,50 @@ enum SDResponseType {
     SDResponseR7
 };
 
-// Direction of the data phase. SDDataNone means the command has no data.
+/**
+ * Direction of the data phase. SDDataNone means the command has no data.
+ *
+ * SDDataTuning is a request of its own kind: it asks the host to tune its
+ * sampling point at the timing it runs at, such as MMC HS200. The card layer
+ * fills in the tuning command once: CMD21 SEND_TUNING_BLOCK for MMC HS200
+ * (CMD19 for SD UHS in a later design), with an R1 response, BlockSize set
+ * to the size of the tuning block for the current bus width, BlockCount 1,
+ * no data buffer (Data all zero) and SDStopNone. DataTimeoutUs is the
+ * longest the whole tuning may take.
+ *
+ * The host sends the command as often as its tuning procedure needs, checks
+ * each tuning block itself and completes the request once:
+ * - OS_EOK when its sampling point is set.
+ * - OS_ETIMEOUT when a command got no answer or a tuning block did not
+ *   arrive in time. The card may still be sending the block, so the host
+ *   sends CMD12 as it does after other data errors.
+ * - OS_EDEVFAULT when the host found no sampling point that works. The last
+ *   block arrived, so the card has finished and gets no CMD12.
+ * The responses of the tuning commands are not delivered. The host samples
+ * each of them at a point it is still trying out, so a response can be
+ * garbled even when the tuning works. Response is therefore all zero, and
+ * CardErrors holds only bits from StopResponse when the host sent CMD12.
+ * No bytes reach the card layer and no DMA runs, so ConfirmedBytes is zero.
+ * After a failed tuning the host samples at its untuned point again.
+ *
+ * Only a host whose SDHostLimits_t.Timings lists a timing in
+ * SD_HOST_TIMINGS_WITH_TUNING accepts a tuning request. Others refuse it at
+ * Submit with OS_EINVALPARAMS, and so does a host whose bus does not run at
+ * such a timing at that moment.
+ *
+ * Every SetBus and every Reset drops the tuning result. Tuning is therefore
+ * the last step that changes the bus, and the card layer must tune again
+ * after either one. In practice it sets the device up again. A failed
+ * request does not drop the result. The host's recovery after it resets the
+ * CMD and DAT lines only, which leaves the sampling point alone, so the card
+ * layer may send a request again at the same timing. Tuning again while the
+ * device runs, on a host request or a timer, needs a later design.
+ */
 enum SDDataDirection {
     SDDataNone,
     SDDataRead,
-    SDDataWrite
+    SDDataWrite,
+    SDDataTuning
 };
 
 /**
@@ -230,6 +340,7 @@ enum SDStopPolicy {
  * addresses, and the host uses them as they are. Each address and length must
  * be a multiple of four (SD_DATA_ALIGNMENT), which the card layer requests
  * when mapping. The segment list must stay valid until the request completes.
+ * A tuning request (SDDataTuning) has no buffer, and its Data is all zero.
  */
 typedef struct SDRequestData {
     const struct DMASegment* Segments;
@@ -282,6 +393,8 @@ typedef struct SDResult {
     // OS_ENOENT with SD_TRANSPORT_CARD_REMOVED when the card was removed.
     // The host completes the request this way only after the stop proof
     // (see HardwareStopped), and only then sends SDHostEventCardRemoved.
+    // A tuning request uses the same codes, and OS_EDEVFAULT also when the
+    // host found no sampling point (see SDDataTuning).
     oserr_t  Status;
     // SD_TRANSPORT_* bits for every error the host saw.
     uint32_t TransportErrors;
@@ -291,7 +404,8 @@ typedef struct SDResult {
     // specification: Response[0] holds bits 127:96 and Response[3] bits 31:0.
     // Bits 7:0 hold the CRC7 and end bit, which the host does not deliver, so
     // they are zero. Use SDResponseBits to read a field. All zero for
-    // SDResponseNone and when the command got no response.
+    // SDResponseNone, when the command got no response, and for a tuning
+    // request (see SDDataTuning).
     uint32_t Response[4];
     // Card status from the CMD12 response. Zero without a stop command.
     uint32_t StopResponse;
@@ -301,11 +415,13 @@ typedef struct SDResult {
     oserr_t  StopStatus;
     // Response bits matched by the request's CardErrorMask, from the R1 or
     // R1b response and from StopResponse. Zero means the card reported none.
+    // A tuning request has no response to take them from, only StopResponse.
     uint32_t CardErrors;
     // Data bytes the host can prove were transferred, counted from the start
     // of the buffer. Equals Data.Length on success. Only a complete leading
     // run of blocks is counted after an error, and descriptor progress alone
-    // does not prove that a card has stored written data.
+    // does not prove that a card has stored written data. Always zero for a
+    // tuning request, which has no buffer.
     uint64_t ConfirmedBytes;
     // True when the host has proven that the hardware no longer reads or
     // writes the data buffer. Only then may the card layer end the DMA
@@ -315,7 +431,9 @@ typedef struct SDResult {
     // error, because no DMA was started. Also true for a data request whose
     // transfer completed. After a failed request it is set only once the
     // reset of the CMD and DAT lines has finished and the controller has
-    // shown that no transfer is active (the stop proof).
+    // shown that no transfer is active (the stop proof). A tuning request
+    // follows the same rules, so its result also says whether the lines are
+    // free for the next command.
     bool     HardwareStopped;
 } SDResult_t;
 
@@ -355,15 +473,20 @@ typedef struct SDRequest {
     // runs inside this wait. A CMD12 that the host engine sends itself gets
     // its own wait of the same length, because after an error the first one
     // may already be used up. Must be nonzero when Direction is not
-    // SDDataNone or ResponseType is SDResponseR1b.
+    // SDDataNone or ResponseType is SDResponseR1b. For a tuning request it
+    // is the longest the whole tuning may take.
     uint32_t              DataTimeoutUs;
+    // SDDataTuning makes this a tuning request, with the rules described at
+    // enum SDDataDirection.
     enum SDDataDirection  Direction;
     enum SDStopPolicy     StopPolicy;
-    // Bytes per block, at most SDHostLimits_t.MaximumBlockSize. Zero without data.
+    // Bytes per block, at most SDHostLimits_t.MaximumBlockSize. Zero without
+    // data. For a tuning request, the size of one tuning block.
     uint32_t              BlockSize;
-    // Blocks to transfer, at most SDHostLimits_t.MaximumBlockCount. Zero without data.
+    // Blocks to transfer, at most SDHostLimits_t.MaximumBlockCount. Zero
+    // without data, and 1 for a tuning request.
     uint32_t              BlockCount;
-    // Data buffer. All zero without data.
+    // Data buffer. All zero without data and for a tuning request.
     SDRequestData_t       Data;
     // Called once with the terminal result.
     SDRequestCompleteFn   Complete;
@@ -474,8 +597,9 @@ typedef struct SDHostOperations {
      *         OS_EINVALPARAMS for fields outside the contract or the limits.
      *         This includes a transfer of more than one block with
      *         SDStopNone, SDStopCmd12 on a host with
-     *         SD_HOST_FLAG_AUTO_CMD12_REQUIRED, and a data buffer whose
-     *         segments do not fit the host's descriptor table,
+     *         SD_HOST_FLAG_AUTO_CMD12_REQUIRED, a data buffer whose
+     *         segments do not fit the host's descriptor table, and a tuning
+     *         request on a host that lists no timing that needs tuning,
      *         OS_EBUSY while another request is accepted,
      *         OS_ENOENT when the host knows that no card is present, when
      *         the card layer has not yet been told of an inserted card, or
@@ -499,9 +623,19 @@ typedef struct SDHostOperations {
      * @return OS_EOK when the settings are in effect. With a nonzero clock,
      *         the card clock then runs without a break until the next
      *         SetBus or Reset. The host does not stop it between commands.
-     *         OS_ENOTSUPPORTED for a value outside SDHostLimits_t. A
-     *         clock above the host's maximum is lowered to the maximum and
-     *         succeeds. A nonzero clock below the minimum is refused.
+     *         Every call drops the tuning result, also on failure, and the
+     *         host samples at its untuned point until the next tuning
+     *         request (see SDDataTuning).
+     *         OS_ENOTSUPPORTED for a value outside SDHostLimits_t, before
+     *         any change. This includes a Timing that Limits.Timings does
+     *         not list and a Signal that Limits.SignalVoltages does not
+     *         list. A clock above the host's maximum is lowered to the
+     *         maximum and succeeds. A nonzero clock below the minimum is
+     *         refused.
+     *         A Signal that differs from the last SetBus while the card has
+     *         power is a voltage switch, which a later design adds. A host
+     *         that lists one voltage never sees one, because the card layer
+     *         passes that voltage every time.
      *         OS_EBUSY while a request is accepted.
      *         OS_ETIMEOUT when the clock did not become stable.
      *         On any failure other than OS_ENOTSUPPORTED and OS_EBUSY, the
@@ -537,8 +671,10 @@ typedef struct SDHostOperations {
      * @brief Reset the whole host controller and restore its configuration.
      *
      * Restores the power control register, the variant configuration and
-     * the bus settings last applied with SetBus. The card itself is not reset.
-     * Only valid while no request is accepted.
+     * the bus settings last applied with SetBus. The tuning result is
+     * dropped, so a device at a timing that needs tuning must be set up
+     * again before it moves data (see SDDataTuning). The card itself is not
+     * reset. Only valid while no request is accepted.
      *
      * @param host Host to reset.
      * @return OS_EOK when the host is ready for requests again.

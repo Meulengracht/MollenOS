@@ -131,11 +131,14 @@ typedef struct MMCCsd {
 #define MMC_EXT_CSD_REVISION_GENERIC_TIME 6U
 
 // Bits of MMCExtCsd_t.DeviceType (DEVICE_TYPE) that setup uses. The other bits
-// list DDR, HS200 and HS400, which are out of scope.
+// list DDR, HS200 at 1.2 V and HS400, which are out of scope.
 // High speed at up to 26 MHz.
-#define MMC_DEVICE_TYPE_HS_26 0x1U
+#define MMC_DEVICE_TYPE_HS_26        0x1U
 // High speed at up to 52 MHz.
-#define MMC_DEVICE_TYPE_HS_52 0x2U
+#define MMC_DEVICE_TYPE_HS_52        0x2U
+// HS200 at up to 200 MHz with the bus lines at 1.8 V. The 1.2 V variant (bit
+// 5) is not defined here, because no host of this driver signals at 1.2 V.
+#define MMC_DEVICE_TYPE_HS200_1_8V   0x10U
 
 /**
  * @brief Decoded EXT_CSD, the fields setup uses.

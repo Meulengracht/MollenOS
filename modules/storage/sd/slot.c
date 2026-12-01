@@ -14,12 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * SD slot. See slot.h for the interface.
+ * SD slot: the state machine. See slot.h for the interface, and
+ * slot_private.h for how the slot files fit together.
  *
  * States:
  *
  *   New             Created. SDSlotStart has not run yet.
- *   Empty           No card in use. Empty has three modes (__EmptyMode):
+ *   Empty           No card in use. Empty has three modes (SDSlotEmptyMode):
  *                   probe now, probe on the schedule (card setup every 1 s
  *                   for ten tries, then every 3 s), or leave the failed card
  *                   unused. With a card detect line the slot probes only
@@ -38,9 +39,9 @@
  *                   another host operation, not a card command) is a host
  *                   failure too. If the host fails again after a reset that
  *                   worked, before any card has become ready, the slot stays
- *                   Failed and does not reset again (__HostCondition). Only
- *                   SDSlotStop ends that, and the module may then create a
- *                   new slot.
+ *                   Failed and does not reset again (SDSlotHostCondition).
+ *                   Only SDSlotStop ends that, and the module may then create
+ *                   a new slot.
  *   Stopped         SDSlotStop has finished. Nothing runs any more.
  *
  * What moves the slot, and the function that does it:
@@ -95,7 +96,7 @@
  *   any but New,     SDSlotStop (__OnStop)                     Leaving
  *   Stopped
  *   Leaving          finished, card removed or replaced        Empty
- *                    (__FinishLeaving)
+ *                    (SDSlotFinishLeaving)
  *   Leaving          finished, the disk failed                 Empty, the
  *                                                              card unused
  *   Leaving          finished, the host failed (__EnterFailed) Failed
@@ -113,12 +114,9 @@
  * storage device ID and media generation. The waiting read is sent once
  * more, a waiting write fails, and the queue goes on in arrival order.
  * Another card is a removal followed by an insertion: the old disk goes
- * away, its requests fail, and the new card gets a new disk. Each recovery
- * is one step on a ladder that counts recoveries within 60 seconds. The
- * first sets the card up with the same settings. The second sets a card that
- * ran at high speed up at default speed (25 MHz, default timing), and halves
- * the data clock of a card that already ran at default speed. The third fails
- * the disk. The card then stays unused until it is removed or replaced.
+ * away, its requests fail, and the new card gets a new disk. How each
+ * recovery sets the card up, and when the disk fails instead, is decided by
+ * the recovery ladder in slot_recovery.c.
  *
  * Card setup. Every setup, a probe and a recovery alike, runs the SD setup of
  * sd_setup.h first. Only when it ends with SDCardSetupNoCard does the slot
@@ -130,30 +128,12 @@
  * error bits, the identity, the clock of default timing and the width
  * ladder), the slot asks SDCard_t.Kind.
  *
- * Setup limits. Card setup of a new card that fails in the four-line part
- * (SDCardSetupBusWidthFailed) is tried again with one data line, and one that
- * fails in the high speed part (SDCardSetupHighSpeedFailed) with default
- * speed. An MMC device that failed on eight lines is tried again with at
- * most four, and one that failed on four with one. Such a failure still
- * counts toward the limit of three failed setups in a row. The limits, the
- * data clock limit of the ladder among them, belong to the card in the slot.
- * A new disk keeps the width and timing limits its setup needed. All limits
- * are cleared when the card leaves the slot, when the slot finds no card,
- * and when the card is left unused.
+ * Setup limits. A setup that fails in the bus width or timing part leaves
+ * limits for the next setup of the same card. The rules are in
+ * slot_recovery.c.
  *
- * Leaving runs the steps of __LeavingStep in order. On the way in, __Leave
- * calls __StopRunningWork once: it cancels card setup, stops the slot's
- * CMD13, takes the disk off the disk list (__UnlistDisk) and aborts the
- * adapter, which fails its queue and stops its running chunk. Then
- * __ContinueLeaving goes through the rest. Card setup and the CMD13 must
- * end. filed must answer the register request, if one is on its way, and
- * then the unregister request (the adapter knows where the disk stands,
- * SDStorageGetRegistration). Then the adapter is destroyed, or kept for good
- * when it still holds memory the controller may use (__KeepDisk). Each
- * completion, answer and timer on the way calls __ContinueLeaving again,
- * which goes on with the step it stopped at. A new disk is registered only
- * after Leaving has finished, so filed always gets the unregister of the old
- * disk first.
+ * Leaving. The steps of Leaving and their order are described in
+ * slot_leaving.c.
  *
  * The slot has one timer work item. It belongs to the current state, and
  * every state change cancels it: Empty uses it for probes, Ready for the
@@ -164,7 +144,7 @@
  * Every handler of an outside input (the timer and the other work items,
  * host events, the end of card setup, the CMD13 completion, the adapter's
  * callbacks and filed's answers) switches on the state and logs an input
- * that the state does not expect (__IgnoreInput).
+ * that the state does not expect (SDSlotIgnoreInput).
  */
 
 #include <ddk/utils.h>
@@ -174,7 +154,7 @@
 #include "mmc_setup.h"
 #include "sd_commands.h"
 #include "sd_setup.h"
-#include "slot.h"
+#include "slot_private.h"
 
 // Empty slot probes without a detect line. After start, after a removal or
 // after a card was replaced, the first ten tries start 1 s after the end of
@@ -204,261 +184,33 @@
 // No answer means it was removed, so a removal is noticed within about 1 s.
 #define __IDLE_CHECK_US 1000000U
 
-// Recovery ladder. Recoveries are counted from the first one for 60 s. The
-// second within that time slows the bus down, because errors that come back
-// that fast point at the bus and not at one bad transfer: a card at high
-// speed goes to default speed, a card at default speed gets half the data
-// clock. The third fails the disk, because two recoveries did not help.
-#define __RECOVERY_WINDOW_US 60000000U
-#define __SLOWER_CLOCK_STEP  2U
-#define __RECOVERY_LIMIT     3U
-
 // After a host failure the slot waits 1 s before its one reset. A card that
 // is being pulled out has left the slot by then, and a host that fails at
 // once again is not reset in a tight loop.
 #define __FAILED_RESET_DELAY_US 1000000U
 
-// While the adapter still hands back memory, for example during a cleanup
-// retry, SDStorageDestroy is tried again every 10 ms, for at most
-// SD_SLOT_DESTROY_WAIT_US (slot.h).
-#define __DESTROY_RETRY_US 10000U
-
-enum __SlotState {
-    __StateNew,
-    __StateEmpty,
-    __StateSettingUp,
-    __StateReady,
-    __StateChecking,
-    __StateReinitialising,
-    __StateLeaving,
-    __StateFailed,
-    __StateStopped,
-    __StateCount
-};
-
 static const char* const g_stateNames[] = {
-    [__StateNew]            = "new",
-    [__StateEmpty]          = "empty",
-    [__StateSettingUp]      = "setting up",
-    [__StateReady]          = "ready",
-    [__StateChecking]       = "checking",
-    [__StateReinitialising] = "reinitialising",
-    [__StateLeaving]        = "leaving",
-    [__StateFailed]         = "failed",
-    [__StateStopped]        = "stopped",
+    [SDSlotStateNew]            = "new",
+    [SDSlotStateEmpty]          = "empty",
+    [SDSlotStateSettingUp]      = "setting up",
+    [SDSlotStateReady]          = "ready",
+    [SDSlotStateChecking]       = "checking",
+    [SDSlotStateReinitialising] = "reinitialising",
+    [SDSlotStateLeaving]        = "leaving",
+    [SDSlotStateFailed]         = "failed",
+    [SDSlotStateStopped]        = "stopped",
 };
 
-_Static_assert(sizeof(g_stateNames) / sizeof(g_stateNames[0]) == __StateCount,
-               "g_stateNames needs exactly one name per __SlotState value");
-
-// Why the slot leaves, which decides the state after Leaving. Ordered by
-// weight: a reason that comes up during Leaving replaces the current one
-// only when it is heavier.
-enum __LeaveReason {
-    // The card is gone. Empty, probing again.
-    __LeaveRemoved,
-    // Another card answered. Empty, probing at once.
-    __LeaveReplaced,
-    // The card failed. Empty, the card stays unused until it is replaced.
-    __LeaveDiskFailed,
-    // Card setup failed in the host. Failed, with a reset later unless the
-    // last reset has not been followed by a ready card (see __HostCondition).
-    __LeaveSetupHostFailed,
-    // The host failed. Failed, with the same rule for the reset.
-    __LeaveHostFailed,
-    // SDSlotStop. Stopped.
-    __LeaveStop
-};
+_Static_assert(sizeof(g_stateNames) / sizeof(g_stateNames[0]) == SDSlotStateCount,
+               "g_stateNames needs exactly one name per SDSlotState value");
 
 static const char* const g_leaveNames[] = {
-    [__LeaveRemoved]         = "card removed",
-    [__LeaveReplaced]        = "card replaced",
-    [__LeaveDiskFailed]      = "card failed",
-    [__LeaveSetupHostFailed] = "host failed during card setup",
-    [__LeaveHostFailed]      = "host failed",
-    [__LeaveStop]            = "slot stopped",
-};
-
-// Where Leaving stands. __ContinueLeaving runs the steps in this order, and
-// each step waits for something that calls __ContinueLeaving again.
-enum __LeavingStep {
-    // __Leave is stopping the running work. Stopping can end card setup at
-    // once, and its done callback must not finish Leaving before the disk
-    // has been stopped too, so every step waits until __Leave moves on.
-    __LeavingStopWork,
-    // Card setup and the slot's CMD13 end through their completions.
-    __LeavingCardWork,
-    // filed must answer the register request, if one is on its way, and then
-    // the unregister request (see SDStorageGetRegistration).
-    __LeavingUnregister,
-    // An unregister failed. The timer sends it again.
-    __LeavingUnregisterRetry,
-    // The adapter must hand back its memory. The timer tries
-    // SDStorageDestroy again.
-    __LeavingDestroy
-};
-
-// What a step of Leaving reports to __ContinueLeaving.
-enum __LeavingProgress {
-    // The step waits for a completion, an answer or the timer, which call
-    // __ContinueLeaving again.
-    __LeavingWaits,
-    // The step has moved LeavingStep on. The next step runs now.
-    __LeavingNext,
-    // The last step is done. Leaving finishes.
-    __LeavingDone
-};
-
-// Card work that is with the host. Kept apart from State: a setup or CMD13
-// that Leaving stops is still with the host after the state has moved on,
-// and Leaving must wait for its end.
-enum __CardWork {
-    __CardWorkNone,
-    // Card setup has started and its done callback has not run yet.
-    __CardWorkSetup,
-    // The slot's CMD13 has been submitted and its completion has not run yet.
-    __CardWorkStatusCheck
-};
-
-// Why the slot sends CMD13 in Checking.
-enum __CheckReason {
-    // The disk was idle for __IDLE_CHECK_US on a slot without a detect line.
-    // A card that answers well is ready again at once.
-    __CheckReasonIdle,
-    // A chunk failed. The card is set up again even when it answers well.
-    __CheckReasonFailedChunk
-};
-
-// How the Empty state looks for the next card.
-enum __EmptyMode {
-    // Probe at once: after start, an insertion event, a replaced card or a
-    // host reset.
-    __EmptyProbeNow,
-    // Probe on the schedule: ten tries 1 s apart, then every 3 s.
-    __EmptyProbeOnSchedule,
-    // The card in the slot failed before it had a disk, so its identity is
-    // not known. It stays unused until it is removed. With a detect line the
-    // slot waits for the removal event. Without one it probes quietly every
-    // 10 s, and any card that becomes ready ends the wait.
-    __EmptyCardUnused,
-    // As __EmptyCardUnused, for a card that failed as a disk. FailedCard
-    // holds its identity, and a quiet probe that finds the same card again
-    // keeps waiting.
-    __EmptyKnownCardUnused
-};
-
-// Whether the host works, and whether a failure still gets a host reset. A
-// reset that works leads to a new probe, and a host that fails again before
-// a card is ready would otherwise be reset and fail once a second, for ever.
-// So only one reset is tried until a card becomes ready again.
-enum __HostCondition {
-    // The host works. A failure is reported and gets one reset later. The
-    // value of a new slot, set again whenever setup finds a ready card.
-    __HostWorking,
-    // The host failed and the module has been told. One reset follows.
-    __HostFailed,
-    // A reset has worked, and no card has been ready since.
-    __HostWorkingAfterReset,
-    // The host failed again after its reset, before any card was ready, or
-    // the slot could not start (__StartFailed). The module has been told,
-    // and the slot stays Failed until SDSlotStop.
-    __HostFailedAfterReset
-};
-
-// What tells two cards apart: the kind, the CID and the capacity. SDCid is
-// valid for an SD card, MMCCid for an MMC device.
-typedef struct __CardIdentity {
-    enum SDCardKind Kind;
-    SDCid_t         SDCid;
-    MMCCid_t        MMCCid;
-    uint64_t        SectorCount;
-} __CardIdentity_t;
-
-struct SDSlot {
-    // Fixed after SDSlotCreate.
-    SDHost_t*                Host;
-    uuid_t                   LogId;
-    uuid_t                   DriverId;
-    const SDSlotCallbacks_t* Callbacks;
-    void*                    Context;
-
-    // Everything below is used on the worker only. SDSlotDestroy reads State
-    // and KeptDisks from another job, which slot.h allows only after the
-    // Stopped callback or before SDSlotStart, when the worker no longer or
-    // not yet writes them.
-    enum __SlotState         State;
-    enum __LeaveReason       LeaveReason;
-    // Only valid while State is Leaving.
-    enum __LeavingStep       LeavingStep;
-    // The slot has a working card detect line and gets card events.
-    bool                     HasDetectLine;
-    SDCard_t                 Card;
-    enum __CardWork          CardWork;
-    // Options of the running setup. The MMC setup that follows an SD setup
-    // without an SD card uses the same ones.
-    SDCardSetupOptions_t     SetupOptions;
-    enum __HostCondition     HostCondition;
-
-    // Detection.
-    // The detect line reports a card. Only used with a detect line.
-    bool                     CardPresent;
-    // How Empty looks for the next card. Set on the way into Empty and by
-    // card events.
-    enum __EmptyMode         EmptyMode;
-    // The card that failed, while EmptyMode is __EmptyKnownCardUnused.
-    __CardIdentity_t         FailedCard;
-    // Probes since start, removal or replacement, at most
-    // __FAST_PROBE_COUNT.
-    uint32_t                 ProbeCount;
-    // Card setups in a row that failed in a card command.
-    uint32_t                 SetupFailures;
-
-    // The disk.
-    SDStorage_t*             Disk;
-    uuid_t                   StorageId;
-    // The card the disk was created for, and its media generation.
-    __CardIdentity_t         DiskCard;
-    uint32_t                 DiskGeneration;
-    // The disk's place on the disk list. SDDisksIsListed says whether it is
-    // on the list.
-    SDDiskEntry_t            DiskEntry;
-    uint32_t                 UnregisterAttempts;
-    uint32_t                 DestroyWaitedUs;
-    // Adapters that keep memory the controller may still use. They are
-    // never freed, and the slot cannot be destroyed while there are any.
-    uint32_t                 KeptDisks;
-
-    // The slot's own CMD13.
-    SDRequest_t              Check;
-    // Only valid while State is Checking.
-    enum __CheckReason       CheckReason;
-
-    // Recovery.
-    // Error of the chunk that failed, read by FailureWork.
-    oserr_t                  ChunkFailure;
-    // Recoveries since the recovery window started.
-    uint32_t                 RecoveryCount;
-    // Limits for the next card setup (SDCardSetupOptions_t). They belong to
-    // the card in the slot, see "Setup limits" at the top.
-    // Highest data clock for card setup, zero for the default. Lowered by
-    // the ladder and kept for the life of the disk.
-    uint32_t                 DataClockLimitHz;
-    // Fewer data lines after a setup that failed in the bus width part: one
-    // line for an SD card, four and then one for an MMC device.
-    enum SDCardWidthLimit    WidthLimit;
-    // Default speed after a setup that failed in the high speed part, or
-    // after the ladder slowed down a card that ran at high speed.
-    enum SDCardTimingLimit   TimingLimit;
-    // Data clock and timing the card ran at when it last became ready.
-    uint32_t                 DataClockHz;
-    enum SDBusTiming         DataTiming;
-
-    // Work items.
-    SDWork_t                 Timer;
-    SDWork_t                 StartWork;
-    SDWork_t                 StopWork;
-    SDWork_t                 FailureWork;
-    SDWork_t                 RecoveryWindowWork;
+    [SDSlotLeaveRemoved]         = "card removed",
+    [SDSlotLeaveReplaced]        = "card replaced",
+    [SDSlotLeaveDiskFailed]      = "card failed",
+    [SDSlotLeaveSetupHostFailed] = "host failed during card setup",
+    [SDSlotLeaveHostFailed]      = "host failed",
+    [SDSlotLeaveStop]            = "slot stopped",
 };
 
 // Transitions and inputs, defined further down in the order of the table
@@ -481,8 +233,8 @@ __CheckIdle(
 
 static void
 __StartCheck(
-    _In_ SDSlot_t*          slot,
-    _In_ enum __CheckReason reason);
+    _In_ SDSlot_t*              slot,
+    _In_ enum SDSlotCheckReason reason);
 
 static void
 __BackToReady(
@@ -494,16 +246,8 @@ __Recover(
 
 static void
 __Leave(
-    _In_ SDSlot_t*          slot,
-    _In_ enum __LeaveReason reason);
-
-static void
-__ContinueLeaving(
-    _In_ SDSlot_t* slot);
-
-static void
-__OnLeavingTimer(
-    _In_ SDSlot_t* slot);
+    _In_ SDSlot_t*              slot,
+    _In_ enum SDSlotLeaveReason reason);
 
 static void
 __TryReset(
@@ -555,20 +299,16 @@ __StateName(
     return g_stateNames[slot->State];
 }
 
-// Logs an input that the current state does not expect. Every handler of an
-// outside input ends its switch on the state with this line.
-static void
-__IgnoreInput(
+void
+SDSlotIgnoreInput(
     _In_ const SDSlot_t* slot,
     _In_ const char*     input)
 {
     WARNING("SD slot %u: %s in state %s ignored", slot->LogId, input, __StateName(slot));
 }
 
-// Removes a work item that may be scheduled. OS_ENOENT means it was not,
-// which is fine.
-static void
-__CancelWork(
+void
+SDSlotCancelWork(
     _In_ SDSlot_t* slot,
     _In_ SDWork_t* work)
 {
@@ -580,10 +320,8 @@ __CancelWork(
     }
 }
 
-// Schedules a work item. A failure is logged here, and the caller decides
-// what the missed step means.
-static oserr_t
-__ScheduleWork(
+oserr_t
+SDSlotScheduleWork(
     _In_ SDSlot_t*   slot,
     _In_ SDWork_t*   work,
     _In_ uint32_t    delayUs,
@@ -598,16 +336,14 @@ __ScheduleWork(
     return oserr;
 }
 
-// (Re)starts the state's timer, so it runs delayUs from now. name says what
-// the timer is for, for the log line of a failure (__ScheduleWork).
-static oserr_t
-__StartTimer(
+oserr_t
+SDSlotStartTimer(
     _In_ SDSlot_t*   slot,
     _In_ uint32_t    delayUs,
     _In_ const char* name)
 {
-    __CancelWork(slot, &slot->Timer);
-    return __ScheduleWork(slot, &slot->Timer, delayUs, name);
+    SDSlotCancelWork(slot, &slot->Timer);
+    return SDSlotScheduleWork(slot, &slot->Timer, delayUs, name);
 }
 
 // Moves to a new state. The timer belongs to the old state, so it goes. The
@@ -617,9 +353,9 @@ __StartTimer(
 static void
 __SetState(
     _In_ SDSlot_t*        slot,
-    _In_ enum __SlotState state)
+    _In_ enum SDSlotState state)
 {
-    __CancelWork(slot, &slot->Timer);
+    SDSlotCancelWork(slot, &slot->Timer);
     TRACE("SD slot %u: %s -> %s", slot->LogId, __StateName(slot), g_stateNames[state]);
     slot->State = state;
 }
@@ -634,71 +370,12 @@ __CardReady(
     return SDResultR1Status(result) == OS_EOK && SDCardReadyForData(result->Response[0]);
 }
 
-static void
-__TakeIdentity(
-    _In_  const SDCard_t*   card,
-    _Out_ __CardIdentity_t* identity)
-{
-    identity->Kind = card->Kind;
-    identity->SDCid = card->SDRegisters.Cid;
-    identity->MMCCid = card->MMCRegisters.Cid;
-    identity->SectorCount = card->SectorCount;
-}
-
-// Whether the MMC device that setup just found is the one described by
-// identity. Every CID field counts, and the capacity.
-static bool
-__SameMmcDevice(
-    _In_ const __CardIdentity_t* identity,
-    _In_ const SDCard_t*         card)
-{
-    const MMCCid_t* known = &identity->MMCCid;
-    const MMCCid_t* found = &card->MMCRegisters.Cid;
-
-    return known->ManufacturerId == found->ManufacturerId &&
-           known->Cbx == found->Cbx &&
-           known->OemId == found->OemId &&
-           memcmp(known->ProductName, found->ProductName, sizeof(known->ProductName)) == 0 &&
-           known->ProductRevision == found->ProductRevision &&
-           known->SerialNumber == found->SerialNumber &&
-           known->ManufactureYear == found->ManufactureYear &&
-           known->ManufactureMonth == found->ManufactureMonth &&
-           identity->SectorCount == card->SectorCount;
-}
-
-// Whether the card that setup just found is the one described by identity.
-// A card of the other kind is another card. Every CID field counts, the
-// serial number most of all, and the capacity.
-static bool
-__SameCard(
-    _In_ const __CardIdentity_t* identity,
-    _In_ const SDCard_t*         card)
-{
-    const SDCid_t* known = &identity->SDCid;
-    const SDCid_t* found = &card->SDRegisters.Cid;
-
-    if (identity->Kind != card->Kind) {
-        return false;
-    }
-    if (card->Kind == SDCardKindMmc) {
-        return __SameMmcDevice(identity, card);
-    }
-    return known->ManufacturerId == found->ManufacturerId &&
-           memcmp(known->OemId, found->OemId, sizeof(known->OemId)) == 0 &&
-           memcmp(known->ProductName, found->ProductName, sizeof(known->ProductName)) == 0 &&
-           known->ProductRevision == found->ProductRevision &&
-           known->SerialNumber == found->SerialNumber &&
-           known->ManufactureYear == found->ManufactureYear &&
-           known->ManufactureMonth == found->ManufactureMonth &&
-           identity->SectorCount == card->SectorCount;
-}
-
-// Whether the card in the slot failed and stays unused (see __EmptyMode).
+// Whether the card in the slot failed and stays unused (see SDSlotEmptyMode).
 static bool
 __CardUnused(
     _In_ const SDSlot_t* slot)
 {
-    return slot->EmptyMode == __EmptyCardUnused || slot->EmptyMode == __EmptyKnownCardUnused;
+    return slot->EmptyMode == SDSlotEmptyCardUnused || slot->EmptyMode == SDSlotEmptyKnownCardUnused;
 }
 
 // Reads the detect line again, for the points where the slot needs the
@@ -731,11 +408,11 @@ __StartSetup(
     oserr_t oserr;
 
     // Set first: the done callback may run before the call returns.
-    slot->CardWork = __CardWorkSetup;
+    slot->CardWork = SDSlotCardWorkSetup;
     slot->SetupOptions = *options;
     oserr = SDCardSetupWithOptions(&slot->Card, slot->Host, options, __OnSetupDone, slot);
     if (oserr != OS_EOK) {
-        slot->CardWork = __CardWorkNone;
+        slot->CardWork = SDSlotCardWorkNone;
         ERROR("SD slot %u: card setup could not start: %u", slot->LogId, oserr);
     }
     return oserr;
@@ -750,10 +427,10 @@ __StartMmcSetup(
     oserr_t oserr;
 
     // Set first: the done callback may run before the call returns.
-    slot->CardWork = __CardWorkSetup;
+    slot->CardWork = SDSlotCardWorkSetup;
     oserr = MMCSetupWithOptions(&slot->Card, slot->Host, &slot->SetupOptions, __OnSetupDone, slot);
     if (oserr != OS_EOK) {
-        slot->CardWork = __CardWorkNone;
+        slot->CardWork = SDSlotCardWorkNone;
         ERROR("SD slot %u: MMC setup could not start: %u", slot->LogId, oserr);
     }
     return oserr;
@@ -768,7 +445,7 @@ __SetupOptions(
     SDCardSetupOptions_t options = {
         .DataClockLimitHz = slot->DataClockLimitHz,
         .WidthLimit = slot->WidthLimit,
-        .TimingLimit = slot->TimingLimit,
+        .BlockedTimings = slot->BlockedTimings,
         .Quiet = quiet
     };
 
@@ -783,7 +460,7 @@ __ClearCardLimits(
 {
     slot->DataClockLimitHz = 0;
     slot->WidthLimit = SDCardWidthLimitNone;
-    slot->TimingLimit = SDCardTimingLimitNone;
+    slot->BlockedTimings = 0;
 }
 
 // Logs the bus a ready card runs on: data lines, timing and clock.
@@ -804,7 +481,7 @@ __LeaveCardUnused(
     _In_ SDSlot_t* slot)
 {
     __ClearCardLimits(slot);
-    slot->EmptyMode = __EmptyCardUnused;
+    slot->EmptyMode = SDSlotEmptyCardUnused;
 }
 
 // The card of the disk failed. It stays unused until it is removed or
@@ -814,7 +491,7 @@ __LeaveDiskCardUnused(
     _In_ SDSlot_t* slot)
 {
     __ClearCardLimits(slot);
-    slot->EmptyMode = __EmptyKnownCardUnused;
+    slot->EmptyMode = SDSlotEmptyKnownCardUnused;
     slot->FailedCard = slot->DiskCard;
 }
 
@@ -831,8 +508,8 @@ __StartFailed(
 {
     ERROR("SD slot %u: setting the host event handler failed: %u, the slot stays failed until it is stopped",
           slot->LogId, oserr);
-    slot->HostCondition = __HostFailedAfterReset;
-    __SetState(slot, __StateFailed);
+    slot->HostCondition = SDSlotHostFailedAfterReset;
+    __SetState(slot, SDSlotStateFailed);
     slot->Callbacks->HostFailed(slot, slot->Context);
 }
 
@@ -864,7 +541,7 @@ __StartSlot(
         NOTICE("SD slot %u: card detect line reports %s", slot->LogId, slot->CardPresent ? "a card" : "no card");
     }
     slot->ProbeCount = 0;
-    slot->EmptyMode = __EmptyProbeNow;
+    slot->EmptyMode = SDSlotEmptyProbeNow;
     __EnterEmpty(slot);
 }
 
@@ -875,11 +552,11 @@ __OnStart(
     SDSlot_t* slot = work->Context;
 
     switch (slot->State) {
-        case __StateNew:
+        case SDSlotStateNew:
             __StartSlot(slot);
             return;
         default:
-            __IgnoreInput(slot, "start");
+            SDSlotIgnoreInput(slot, "start");
             return;
     }
 }
@@ -894,10 +571,10 @@ __ProbeDelay(
     _In_ const SDSlot_t* slot)
 {
     switch (slot->EmptyMode) {
-        case __EmptyProbeNow:
+        case SDSlotEmptyProbeNow:
             return 0;
-        case __EmptyCardUnused:
-        case __EmptyKnownCardUnused:
+        case SDSlotEmptyCardUnused:
+        case SDSlotEmptyKnownCardUnused:
             return __REPLACED_CARD_PROBE_US;
         default:
             if (slot->ProbeCount < __FAST_PROBE_COUNT) {
@@ -909,17 +586,17 @@ __ProbeDelay(
 
 // With a detect line, the slot probes only while the line reports a card
 // that has not failed. Otherwise the next card event wakes it. A probe timer
-// that cannot start is logged (__ScheduleWork), and the next card event or
+// that cannot start is logged (SDSlotScheduleWork), and the next card event or
 // SDSlotStop moves the slot on.
 static void
 __EnterEmpty(
     _In_ SDSlot_t* slot)
 {
-    __SetState(slot, __StateEmpty);
+    __SetState(slot, SDSlotStateEmpty);
     if (slot->HasDetectLine && (!slot->CardPresent || __CardUnused(slot))) {
         return;
     }
-    (void)__StartTimer(slot, __ProbeDelay(slot), "probe timer");
+    (void)SDSlotStartTimer(slot, __ProbeDelay(slot), "probe timer");
 }
 
 // Empty to SettingUp. A probe of a failed card is quiet, because it repeats
@@ -933,10 +610,10 @@ __Probe(
     if (slot->ProbeCount < __FAST_PROBE_COUNT) {
         slot->ProbeCount++;
     }
-    if (slot->EmptyMode == __EmptyProbeNow) {
-        slot->EmptyMode = __EmptyProbeOnSchedule;
+    if (slot->EmptyMode == SDSlotEmptyProbeNow) {
+        slot->EmptyMode = SDSlotEmptyProbeOnSchedule;
     }
-    __SetState(slot, __StateSettingUp);
+    __SetState(slot, SDSlotStateSettingUp);
     if (__StartSetup(slot, &options) != OS_EOK) {
         __EnterEmpty(slot);
     }
@@ -949,23 +626,23 @@ __OnCardInserted(
     NOTICE("SD slot %u: card inserted", slot->LogId);
     slot->CardPresent = true;
     slot->ProbeCount = 0;
-    slot->EmptyMode = __EmptyProbeNow;
+    slot->EmptyMode = SDSlotEmptyProbeNow;
 
     switch (slot->State) {
-        case __StateEmpty:
+        case SDSlotStateEmpty:
             __EnterEmpty(slot);
             return;
-        case __StateSettingUp:
-        case __StateReady:
-        case __StateChecking:
-        case __StateReinitialising:
-        case __StateLeaving:
-        case __StateFailed:
+        case SDSlotStateSettingUp:
+        case SDSlotStateReady:
+        case SDSlotStateChecking:
+        case SDSlotStateReinitialising:
+        case SDSlotStateLeaving:
+        case SDSlotStateFailed:
             // The next Empty probes at once: after the running setup, after
             // Leaving (which reads the line again) or after a reset.
             return;
         default:
-            __IgnoreInput(slot, "insertion");
+            SDSlotIgnoreInput(slot, "insertion");
             return;
     }
 }
@@ -991,26 +668,26 @@ __OnCardRemoved(
     __ClearCardLimits(slot);
     slot->CardPresent = false;
     slot->ProbeCount = 0;
-    slot->EmptyMode = __EmptyProbeOnSchedule;
+    slot->EmptyMode = SDSlotEmptyProbeOnSchedule;
 
     switch (slot->State) {
-        case __StateEmpty:
+        case SDSlotStateEmpty:
             __EnterEmpty(slot);
             return;
-        case __StateSettingUp:
+        case SDSlotStateSettingUp:
             __CancelSetupOnRemoval(slot);
             return;
-        case __StateReady:
-        case __StateChecking:
-        case __StateReinitialising:
-            __Leave(slot, __LeaveRemoved);
+        case SDSlotStateReady:
+        case SDSlotStateChecking:
+        case SDSlotStateReinitialising:
+            __Leave(slot, SDSlotLeaveRemoved);
             return;
-        case __StateLeaving:
-        case __StateFailed:
+        case SDSlotStateLeaving:
+        case SDSlotStateFailed:
             // Leaving reads the line again when it ends, and a reset does too.
             return;
         default:
-            __IgnoreInput(slot, "removal");
+            SDSlotIgnoreInput(slot, "removal");
             return;
     }
 }
@@ -1020,12 +697,12 @@ __OnHostFailedEvent(
     _In_ SDSlot_t* slot)
 {
     switch (slot->State) {
-        case __StateNew:
-        case __StateStopped:
-            __IgnoreInput(slot, "host failure");
+        case SDSlotStateNew:
+        case SDSlotStateStopped:
+            SDSlotIgnoreInput(slot, "host failure");
             return;
         default:
-            __Leave(slot, __LeaveHostFailed);
+            __Leave(slot, SDSlotLeaveHostFailed);
             return;
     }
 }
@@ -1063,15 +740,15 @@ __OnCardFound(
     _In_ SDSlot_t* slot)
 {
     // The host has set a card up from power off, so it works again.
-    slot->HostCondition = __HostWorking;
+    slot->HostCondition = SDSlotHostWorking;
 
     // The card that failed is still in a slot without a detect line. It
     // stays unused, and the quiet probe goes on.
-    if (slot->EmptyMode == __EmptyKnownCardUnused && __SameCard(&slot->FailedCard, &slot->Card)) {
+    if (slot->EmptyMode == SDSlotEmptyKnownCardUnused && SDCardIsSame(&slot->FailedCard, &slot->Card)) {
         __EnterEmpty(slot);
         return;
     }
-    slot->EmptyMode = __EmptyProbeOnSchedule;
+    slot->EmptyMode = SDSlotEmptyProbeOnSchedule;
     slot->SetupFailures = 0;
     __StartDisk(slot);
 }
@@ -1087,52 +764,13 @@ __OnNoCard(
         // nor CMD1, such as a card of another kind.
         NOTICE("SD slot %u: the card in the slot is no SD card and no MMC device, waiting for it to be removed",
                slot->LogId);
-        slot->EmptyMode = __EmptyCardUnused;
+        slot->EmptyMode = SDSlotEmptyCardUnused;
     } else if (__CardUnused(slot)) {
         NOTICE("SD slot %u: the failed card is gone", slot->LogId);
-        slot->EmptyMode = __EmptyProbeOnSchedule;
+        slot->EmptyMode = SDSlotEmptyProbeOnSchedule;
         slot->ProbeCount = 0;
     }
     __EnterEmpty(slot);
-}
-
-// Lowers the width limit after a setup that failed in the bus width part.
-// An MMC device steps down from eight lines to four and from four to one. An
-// SD card goes from four lines to one. The limit never rises.
-static void
-__LimitWidthAfterFailure(
-    _In_ SDSlot_t* slot)
-{
-    bool eightLines = (slot->Host->Limits.BusWidths & SD_HOST_BUS_WIDTH_8) != 0;
-
-    if (slot->Card.Kind == SDCardKindMmc && eightLines && slot->WidthLimit == SDCardWidthLimitNone) {
-        WARNING("SD slot %u: MMC setup failed in the switch to eight data lines, the next setup uses at most four",
-                slot->LogId);
-        slot->WidthLimit = SDCardWidthLimitFourLines;
-        return;
-    }
-    if (slot->WidthLimit != SDCardWidthLimitOneLine) {
-        WARNING("SD slot %u: card setup failed in the switch to four data lines, the next setup uses one data line",
-                slot->LogId);
-        slot->WidthLimit = SDCardWidthLimitOneLine;
-    }
-}
-
-// Turns off the feature whose part of setup failed, for the next attempt.
-// The bus state was not known after the failure, so the next attempt avoids
-// the switch that may have caused it.
-static void
-__LimitAfterSetupFailure(
-    _In_ SDSlot_t*              slot,
-    _In_ enum SDCardSetupResult result)
-{
-    if (result == SDCardSetupBusWidthFailed) {
-        __LimitWidthAfterFailure(slot);
-    } else if (result == SDCardSetupHighSpeedFailed && slot->TimingLimit == SDCardTimingLimitNone) {
-        WARNING("SD slot %u: card setup failed in the switch to high speed, the next setup uses default speed",
-                slot->LogId);
-        slot->TimingLimit = SDCardTimingLimitDefaultSpeed;
-    }
 }
 
 static void
@@ -1146,7 +784,7 @@ __OnSetupFailed(
         __EnterEmpty(slot);
         return;
     }
-    __LimitAfterSetupFailure(slot, result);
+    SDSlotLimitAfterSetupFailure(slot, result);
     slot->SetupFailures++;
     if (slot->SetupFailures >= __SETUP_FAILURE_LIMIT) {
         ERROR("SD slot %u: card setup failed %u times in a row, the card stays unused until it is replaced",
@@ -1173,7 +811,7 @@ __OnFirstSetupDone(
         case SDCardSetupHostFailed:
             // The runner has logged the step and the host's error. Another
             // probe would fail the same way, so this is a host failure.
-            __Leave(slot, __LeaveSetupHostFailed);
+            __Leave(slot, SDSlotLeaveSetupHostFailed);
             return;
         default:
             __OnSetupFailed(slot, result, status);
@@ -1217,7 +855,7 @@ __ArmIdleCheck(
     _In_ SDSlot_t* slot)
 {
     if (!slot->HasDetectLine) {
-        (void)__StartTimer(slot, __IDLE_CHECK_US, "idle check timer");
+        (void)SDSlotStartTimer(slot, __IDLE_CHECK_US, "idle check timer");
     }
 }
 
@@ -1230,7 +868,7 @@ __OnDiskRefused(
     ERROR("SD slot %u: filed refused storage device %u: %u, the card stays unused",
           slot->LogId, slot->StorageId, result);
     __LeaveDiskCardUnused(slot);
-    __Leave(slot, __LeaveDiskFailed);
+    __Leave(slot, SDSlotLeaveDiskFailed);
 }
 
 // filed's answer to register. The adapter has recorded where the disk stands
@@ -1245,18 +883,18 @@ __OnRegistered(
     SDSlot_t* slot = context;
 
     switch (slot->State) {
-        case __StateReady:
-        case __StateChecking:
-        case __StateReinitialising:
+        case SDSlotStateReady:
+        case SDSlotStateChecking:
+        case SDSlotStateReinitialising:
             if (SDStorageGetRegistration(adapter) == SDStorageNotRegistered) {
                 __OnDiskRefused(slot, result);
             }
             return;
-        case __StateLeaving:
-            __ContinueLeaving(slot);
+        case SDSlotStateLeaving:
+            SDSlotContinueLeaving(slot);
             return;
         default:
-            __IgnoreInput(slot, "register answer");
+            SDSlotIgnoreInput(slot, "register answer");
             return;
     }
 }
@@ -1280,28 +918,28 @@ __StartDisk(
     }
 
     slot->DiskGeneration = slot->Card.MediaGeneration;
-    __TakeIdentity(&slot->Card, &slot->DiskCard);
+    SDCardTakeIdentity(&slot->Card, &slot->DiskCard);
     slot->DataClockLimitHz = 0;
     slot->DataClockHz = slot->Card.ClockHz;
     slot->DataTiming = slot->Card.Timing;
     slot->RecoveryCount = 0;
     slot->UnregisterAttempts = 0;
     slot->DestroyWaitedUs = 0;
-    __SetState(slot, __StateReady);
+    __SetState(slot, SDSlotStateReady);
 
     oserr = SDDisksAdd(&slot->DiskEntry, slot->Disk, slot->StorageId, slot->LogId);
     if (oserr != OS_EOK) {
         ERROR("SD slot %u: listing storage device %u failed: %u, the card stays unused",
               slot->LogId, slot->StorageId, oserr);
         __LeaveDiskCardUnused(slot);
-        __Leave(slot, __LeaveDiskFailed);
+        __Leave(slot, SDSlotLeaveDiskFailed);
         return;
     }
     oserr = SDStorageRegister(slot->Disk, __OnRegistered, slot);
     if (oserr != OS_EOK) {
         ERROR("SD slot %u: sending register to filed failed: %u, the card stays unused", slot->LogId, oserr);
         __LeaveDiskCardUnused(slot);
-        __Leave(slot, __LeaveDiskFailed);
+        __Leave(slot, SDSlotLeaveDiskFailed);
         return;
     }
     NOTICE("SD slot %u: storage device %u, generation %u, register sent to filed",
@@ -1326,17 +964,17 @@ __OnDiskBusy(
         return;
     }
     switch (slot->State) {
-        case __StateReady:
-            __CancelWork(slot, &slot->Timer);
+        case SDSlotStateReady:
+            SDSlotCancelWork(slot, &slot->Timer);
             return;
-        case __StateChecking:
-        case __StateReinitialising:
-        case __StateLeaving:
+        case SDSlotStateChecking:
+        case SDSlotStateReinitialising:
+        case SDSlotStateLeaving:
             // The disk waits or goes away, and the slot's timer is not the
             // idle check.
             return;
         default:
-            __IgnoreInput(slot, "disk busy");
+            SDSlotIgnoreInput(slot, "disk busy");
             return;
     }
 }
@@ -1352,16 +990,16 @@ __OnDiskIdle(
         return;
     }
     switch (slot->State) {
-        case __StateReady:
+        case SDSlotStateReady:
             __ArmIdleCheck(slot);
             return;
-        case __StateChecking:
-        case __StateReinitialising:
-        case __StateLeaving:
+        case SDSlotStateChecking:
+        case SDSlotStateReinitialising:
+        case SDSlotStateLeaving:
             // __BackToReady arms the check, and Leaving needs none.
             return;
         default:
-            __IgnoreInput(slot, "disk idle");
+            SDSlotIgnoreInput(slot, "disk idle");
             return;
     }
 }
@@ -1384,12 +1022,12 @@ __OnDiskChunkFailed(
         return;
     }
     switch (slot->State) {
-        case __StateReady:
+        case SDSlotStateReady:
             slot->ChunkFailure = status;
-            (void)__ScheduleWork(slot, &slot->FailureWork, 0, "failure check");
+            (void)SDSlotScheduleWork(slot, &slot->FailureWork, 0, "failure check");
             return;
         default:
-            __IgnoreInput(slot, "chunk failure");
+            SDSlotIgnoreInput(slot, "chunk failure");
             return;
     }
 }
@@ -1400,10 +1038,10 @@ __CheckFailedChunk(
     _In_ SDSlot_t* slot)
 {
     if (slot->ChunkFailure == OS_ENOENT) {
-        __Leave(slot, __LeaveRemoved);
+        __Leave(slot, SDSlotLeaveRemoved);
         return;
     }
-    __StartCheck(slot, __CheckReasonFailedChunk);
+    __StartCheck(slot, SDSlotCheckReasonFailedChunk);
 }
 
 // FailureWork. Leaving removes it, so it runs only in Ready.
@@ -1414,11 +1052,11 @@ __OnChunkFailure(
     SDSlot_t* slot = work->Context;
 
     switch (slot->State) {
-        case __StateReady:
+        case SDSlotStateReady:
             __CheckFailedChunk(slot);
             return;
         default:
-            __IgnoreInput(slot, "failure check");
+            SDSlotIgnoreInput(slot, "failure check");
             return;
     }
 }
@@ -1441,7 +1079,7 @@ __CheckIdle(
               slot->LogId, slot->StorageId, oserr);
         return;
     }
-    __StartCheck(slot, __CheckReasonIdle);
+    __StartCheck(slot, SDSlotCheckReasonIdle);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1459,7 +1097,7 @@ __OnCardSilent(
         return;
     }
     NOTICE("SD slot %u: the card does not answer, it was removed", slot->LogId);
-    __Leave(slot, __LeaveRemoved);
+    __Leave(slot, SDSlotLeaveRemoved);
 }
 
 // What the CMD13 answer means in Checking.
@@ -1469,18 +1107,18 @@ __OnCardStatus(
     _In_ const SDResult_t* result)
 {
     if (result->Status == OS_ENOENT) {
-        __Leave(slot, __LeaveRemoved);
+        __Leave(slot, SDSlotLeaveRemoved);
         return;
     }
     if (SDResultNoAnswer(result)) {
         __OnCardSilent(slot);
         return;
     }
-    if (slot->CheckReason == __CheckReasonIdle && __CardReady(result)) {
+    if (slot->CheckReason == SDSlotCheckReasonIdle && __CardReady(result)) {
         __BackToReady(slot);
         return;
     }
-    if (slot->CheckReason == __CheckReasonIdle) {
+    if (slot->CheckReason == SDSlotCheckReasonIdle) {
         WARNING("SD slot %u: card status 0x%08x (%u) while idle, setting the card up again",
                 slot->LogId, result->Response[0], result->Status);
     }
@@ -1494,21 +1132,21 @@ __OnCheckComplete(
     SDSlot_t*         slot = request->CompleteContext;
     const SDResult_t* result = &request->Result;
 
-    slot->CardWork = __CardWorkNone;
+    slot->CardWork = SDSlotCardWorkNone;
     // Without stop proof the host marks itself failed.
     if (!result->HardwareStopped) {
-        __Leave(slot, __LeaveHostFailed);
+        __Leave(slot, SDSlotLeaveHostFailed);
         return;
     }
     switch (slot->State) {
-        case __StateChecking:
+        case SDSlotStateChecking:
             __OnCardStatus(slot, result);
             return;
-        case __StateLeaving:
-            __ContinueLeaving(slot);
+        case SDSlotStateLeaving:
+            SDSlotContinueLeaving(slot);
             return;
         default:
-            __IgnoreInput(slot, "CMD13 completion");
+            SDSlotIgnoreInput(slot, "CMD13 completion");
             return;
     }
 }
@@ -1522,11 +1160,11 @@ __OnStatusRefused(
     _In_ oserr_t   oserr)
 {
     if (oserr == OS_ENOENT) {
-        __Leave(slot, __LeaveRemoved);
+        __Leave(slot, SDSlotLeaveRemoved);
         return;
     }
     if (oserr == OS_EDEVFAULT) {
-        __Leave(slot, __LeaveHostFailed);
+        __Leave(slot, SDSlotLeaveHostFailed);
         return;
     }
     ERROR("SD slot %u: the host refused CMD13: %u", slot->LogId, oserr);
@@ -1539,11 +1177,11 @@ __OnCheckRefused(
     _In_ oserr_t   oserr)
 {
     switch (slot->State) {
-        case __StateChecking:
+        case SDSlotStateChecking:
             __OnStatusRefused(slot, oserr);
             return;
         default:
-            __IgnoreInput(slot, "refused CMD13");
+            SDSlotIgnoreInput(slot, "refused CMD13");
             return;
     }
 }
@@ -1552,8 +1190,8 @@ __OnCheckRefused(
 // waits meanwhile: paused for an idle check, or holding the failed request.
 static void
 __StartCheck(
-    _In_ SDSlot_t*          slot,
-    _In_ enum __CheckReason reason)
+    _In_ SDSlot_t*              slot,
+    _In_ enum SDSlotCheckReason reason)
 {
     SDRequest_t* request = &slot->Check;
     oserr_t      oserr;
@@ -1563,12 +1201,12 @@ __StartCheck(
     request->Complete = __OnCheckComplete;
     request->CompleteContext = slot;
 
-    __SetState(slot, __StateChecking);
+    __SetState(slot, SDSlotStateChecking);
     slot->CheckReason = reason;
-    slot->CardWork = __CardWorkStatusCheck;
+    slot->CardWork = SDSlotCardWorkStatusCheck;
     oserr = slot->Host->Operations->Submit(slot->Host, request);
     if (oserr != OS_EOK) {
-        slot->CardWork = __CardWorkNone;
+        slot->CardWork = SDSlotCardWorkNone;
         __OnCheckRefused(slot, oserr);
     }
 }
@@ -1583,7 +1221,7 @@ __BackToReady(
 {
     oserr_t oserr;
 
-    __SetState(slot, __StateReady);
+    __SetState(slot, SDSlotStateReady);
     __ArmIdleCheck(slot);
     oserr = SDStorageRecoveryDone(slot->Disk, true);
     if (oserr != OS_EOK && oserr != OS_ENOENT) {
@@ -1593,7 +1231,8 @@ __BackToReady(
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Reinitialising: the recovery ladder.
+// Reinitialising: card setup runs again. The ladder in slot_recovery.c
+// decides how.
 
 static void
 __OnRecoveryWindowEnd(
@@ -1602,79 +1241,17 @@ __OnRecoveryWindowEnd(
     SDSlot_t* slot = work->Context;
 
     switch (slot->State) {
-        case __StateReady:
-        case __StateChecking:
-        case __StateReinitialising:
+        case SDSlotStateReady:
+        case SDSlotStateChecking:
+        case SDSlotStateReinitialising:
             TRACE("SD slot %u: %u recoveries in the last 60 s, counting from zero again",
                   slot->LogId, slot->RecoveryCount);
             slot->RecoveryCount = 0;
             return;
         default:
-            __IgnoreInput(slot, "end of the recovery window");
+            SDSlotIgnoreInput(slot, "end of the recovery window");
             return;
     }
-}
-
-// Slows the bus down for the next setup. A card that last ran at high speed
-// is set up at default speed, which also brings the clock down to 25 MHz
-// (26 MHz on an MMC device). A card that already ran at default speed gets
-// half the clock it last ran at, but never below the setup clock (sd_setup.c
-// and mmc_setup.c raise a lower limit).
-static void
-__LowerDataClock(
-    _In_ SDSlot_t* slot)
-{
-    uint32_t clockHz = slot->DataClockHz;
-    uint32_t defaultClockHz = SD_CARD_DEFAULT_SPEED_CLOCK_HZ;
-
-    if (slot->DataTiming == SDBusTimingHighSpeed) {
-        slot->TimingLimit = SDCardTimingLimitDefaultSpeed;
-        return;
-    }
-
-    if (slot->Card.Kind == SDCardKindMmc) {
-        defaultClockHz = SD_CARD_MMC_DEFAULT_SPEED_CLOCK_HZ;
-    }
-    if (clockHz == 0 || clockHz > defaultClockHz) {
-        clockHz = defaultClockHz;
-    }
-    clockHz /= 2U;
-    if (clockHz < SD_CARD_SETUP_CLOCK_HZ) {
-        clockHz = SD_CARD_SETUP_CLOCK_HZ;
-    }
-    slot->DataClockLimitHz = clockHz;
-}
-
-// Counts one more recovery. Returns false on the third within the window,
-// when the disk must fail. A window that cannot be scheduled is logged, and
-// the count then lasts until the disk goes away, which only fails the disk
-// sooner.
-static bool
-__ClimbLadder(
-    _In_ SDSlot_t* slot)
-{
-    slot->RecoveryCount++;
-    if (slot->RecoveryCount == 1U) {
-        __CancelWork(slot, &slot->RecoveryWindowWork);
-        (void)__ScheduleWork(slot, &slot->RecoveryWindowWork, __RECOVERY_WINDOW_US, "recovery window");
-    }
-    if (slot->RecoveryCount >= __RECOVERY_LIMIT) {
-        ERROR("SD slot %u: storage device %u failed %u times within %u s, taking it away",
-              slot->LogId, slot->StorageId, slot->RecoveryCount, __RECOVERY_WINDOW_US / 1000000U);
-        return false;
-    }
-    if (slot->RecoveryCount == __SLOWER_CLOCK_STEP) {
-        __LowerDataClock(slot);
-    }
-    if (slot->DataClockLimitHz != 0) {
-        WARNING("SD slot %u: setting the card up again, recovery %u within %u s, data clock limit %u Hz",
-                slot->LogId, slot->RecoveryCount, __RECOVERY_WINDOW_US / 1000000U, slot->DataClockLimitHz);
-    } else {
-        WARNING("SD slot %u: setting the card up again, recovery %u within %u s, %s",
-                slot->LogId, slot->RecoveryCount, __RECOVERY_WINDOW_US / 1000000U,
-                slot->TimingLimit == SDCardTimingLimitDefaultSpeed ? "default speed" : "same settings");
-    }
-    return true;
 }
 
 // Checking or Reinitialising to Reinitialising, or to Leaving when the
@@ -1685,16 +1262,16 @@ __Recover(
 {
     SDCardSetupOptions_t options;
 
-    if (!__ClimbLadder(slot)) {
+    if (!SDSlotClimbLadder(slot)) {
         __LeaveDiskCardUnused(slot);
-        __Leave(slot, __LeaveDiskFailed);
+        __Leave(slot, SDSlotLeaveDiskFailed);
         return;
     }
     options = __SetupOptions(slot, false);
-    __SetState(slot, __StateReinitialising);
+    __SetState(slot, SDSlotStateReinitialising);
     if (__StartSetup(slot, &options) != OS_EOK) {
         __LeaveDiskCardUnused(slot);
-        __Leave(slot, __LeaveDiskFailed);
+        __Leave(slot, SDSlotLeaveDiskFailed);
     }
 }
 
@@ -1720,21 +1297,21 @@ __OnReinitDone(
 {
     switch (result) {
         case SDCardSetupReady:
-            if (__SameCard(&slot->DiskCard, &slot->Card)) {
+            if (SDCardIsSame(&slot->DiskCard, &slot->Card)) {
                 __ContinueSameCard(slot);
                 return;
             }
             NOTICE("SD slot %u: another card answered, storage device %u goes away", slot->LogId, slot->StorageId);
-            __Leave(slot, __LeaveReplaced);
+            __Leave(slot, SDSlotLeaveReplaced);
             return;
         case SDCardSetupNoCard:
             NOTICE("SD slot %u: no card answered, it was removed", slot->LogId);
-            __Leave(slot, __LeaveRemoved);
+            __Leave(slot, SDSlotLeaveRemoved);
             return;
         case SDCardSetupHostFailed:
             // As in __OnFirstSetupDone. The ladder cannot help a host that
             // cannot set any card up.
-            __Leave(slot, __LeaveSetupHostFailed);
+            __Leave(slot, SDSlotLeaveSetupHostFailed);
             return;
         default:
             // The sequence runner has logged the failed step.
@@ -1753,7 +1330,7 @@ __StartMmcAfterSd(
     _In_ enum SDCardSetupResult result)
 {
     if (result == SDCardSetupNoCard && card->Kind == SDCardKindSd &&
-        (slot->State == __StateSettingUp || slot->State == __StateReinitialising)) {
+        (slot->State == SDSlotStateSettingUp || slot->State == SDSlotStateReinitialising)) {
         return __StartMmcSetup(slot) == OS_EOK;
     }
     return false;
@@ -1768,116 +1345,58 @@ __OnSetupDone(
 {
     SDSlot_t* slot = context;
 
-    slot->CardWork = __CardWorkNone;
+    slot->CardWork = SDSlotCardWorkNone;
     // A command without stop proof: the host marks itself failed.
     if (result == SDCardSetupNoStopProof) {
-        __Leave(slot, __LeaveHostFailed);
+        __Leave(slot, SDSlotLeaveHostFailed);
         return;
     }
     if (__StartMmcAfterSd(slot, card, result)) {
         return;
     }
     switch (slot->State) {
-        case __StateSettingUp:
+        case SDSlotStateSettingUp:
             __OnFirstSetupDone(slot, result, status);
             return;
-        case __StateReinitialising:
+        case SDSlotStateReinitialising:
             __OnReinitDone(slot, result);
             return;
-        case __StateLeaving:
-            __ContinueLeaving(slot);
+        case SDSlotStateLeaving:
+            SDSlotContinueLeaving(slot);
             return;
         default:
-            __IgnoreInput(slot, "end of card setup");
+            SDSlotIgnoreInput(slot, "end of card setup");
             return;
     }
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Leaving.
+// Leaving: the way in and the way out. The steps in between are in
+// slot_leaving.c.
 
-static oserr_t
-__LeaveCause(
-    _In_ enum __LeaveReason reason)
-{
-    switch (reason) {
-        case __LeaveRemoved:
-        case __LeaveReplaced:
-            return OS_ENOENT;
-        case __LeaveStop:
-            return OS_ECANCELLED;
-        default:
-            return OS_EDEVFAULT;
-    }
-}
-
-// Tells the module once per host failure (see __HostCondition). After setup
-// that failed in the host, the sequence runner has logged the step and the
-// error as an ERROR, and __Leave names the reason, so no second ERROR line is
-// written here.
+// Tells the module once per host failure (see SDSlotHostCondition). After
+// setup that failed in the host, the sequence runner has logged the step and
+// the error as an ERROR, and __Leave names the reason, so no second ERROR line
+// is written here.
 static void
 __ReportHostFailure(
-    _In_ SDSlot_t*          slot,
-    _In_ enum __LeaveReason reason)
+    _In_ SDSlot_t*              slot,
+    _In_ enum SDSlotLeaveReason reason)
 {
     switch (slot->HostCondition) {
-        case __HostWorking:
-            slot->HostCondition = __HostFailed;
+        case SDSlotHostWorking:
+            slot->HostCondition = SDSlotHostFailed;
             break;
-        case __HostWorkingAfterReset:
-            slot->HostCondition = __HostFailedAfterReset;
+        case SDSlotHostWorkingAfterReset:
+            slot->HostCondition = SDSlotHostFailedAfterReset;
             break;
         default:
             return;
     }
-    if (reason == __LeaveHostFailed) {
+    if (reason == SDSlotLeaveHostFailed) {
         ERROR("SD slot %u: the host has failed, taking the disk away", slot->LogId);
     }
     slot->Callbacks->HostFailed(slot, slot->Context);
-}
-
-// Takes the disk off the disk list. After this, no handler calls the
-// adapter.
-static void
-__UnlistDisk(
-    _In_ SDSlot_t* slot)
-{
-    if (!SDDisksIsListed(&slot->DiskEntry)) {
-        return;
-    }
-    SDDisksRemove(&slot->DiskEntry);
-}
-
-// Stops everything that runs. Setup and the CMD13 end later through their
-// completions. The adapter fails its queue and stops its running chunk.
-static void
-__StopRunningWork(
-    _In_ SDSlot_t* slot)
-{
-    oserr_t oserr;
-
-    __CancelWork(slot, &slot->FailureWork);
-    __CancelWork(slot, &slot->RecoveryWindowWork);
-    switch (slot->CardWork) {
-        case __CardWorkSetup:
-            oserr = SDCardSetupCancel(&slot->Card);
-            if (oserr != OS_EOK && oserr != OS_ENOENT) {
-                ERROR("SD slot %u: cancelling card setup failed: %u", slot->LogId, oserr);
-            }
-            break;
-        case __CardWorkStatusCheck:
-            oserr = slot->Host->Operations->Stop(slot->Host, &slot->Check);
-            if (oserr != OS_EOK && oserr != OS_ENOENT) {
-                ERROR("SD slot %u: stopping CMD13 failed: %u", slot->LogId, oserr);
-            }
-            break;
-        default:
-            break;
-    }
-    if (slot->Disk != NULL) {
-        __UnlistDisk(slot);
-        SDStorageAbort(slot->Disk, __LeaveCause(slot->LeaveReason));
-    }
 }
 
 // Any state to Leaving. A reason that comes up while the slot is already
@@ -1885,187 +1404,33 @@ __StopRunningWork(
 // leaves for SDSlotStop.
 static void
 __Leave(
-    _In_ SDSlot_t*          slot,
-    _In_ enum __LeaveReason reason)
+    _In_ SDSlot_t*              slot,
+    _In_ enum SDSlotLeaveReason reason)
 {
-    if (slot->State == __StateNew || slot->State == __StateStopped) {
+    if (slot->State == SDSlotStateNew || slot->State == SDSlotStateStopped) {
         return;
     }
-    if (reason == __LeaveHostFailed || reason == __LeaveSetupHostFailed) {
+    if (reason == SDSlotLeaveHostFailed || reason == SDSlotLeaveSetupHostFailed) {
         __ReportHostFailure(slot, reason);
     }
-    if (slot->State == __StateFailed && reason != __LeaveStop) {
+    if (slot->State == SDSlotStateFailed && reason != SDSlotLeaveStop) {
         return;
     }
-    if (slot->State == __StateLeaving) {
+    if (slot->State == SDSlotStateLeaving) {
         if (reason > slot->LeaveReason) {
             slot->LeaveReason = reason;
         }
-        __ContinueLeaving(slot);
+        SDSlotContinueLeaving(slot);
         return;
     }
 
     NOTICE("SD slot %u: leaving state %s, %s", slot->LogId, __StateName(slot), g_leaveNames[reason]);
     slot->LeaveReason = reason;
-    __SetState(slot, __StateLeaving);
-    slot->LeavingStep = __LeavingStopWork;
-    __StopRunningWork(slot);
-    slot->LeavingStep = __LeavingCardWork;
-    __ContinueLeaving(slot);
-}
-
-static void
-__OnUnregistered(
-    _In_ SDStorage_t* adapter,
-    _In_ oserr_t      result,
-    _In_ void*        context);
-
-// Sending or answering an unregister failed. Try again later, at most
-// SD_SLOT_UNREGISTER_ATTEMPTS times in all. When the attempts are used up,
-// or the retry timer cannot start, the slot goes on without filed's answer.
-static enum __LeavingProgress
-__UnregisterFailed(
-    _In_ SDSlot_t* slot)
-{
-    slot->UnregisterAttempts++;
-    if (slot->UnregisterAttempts >= SD_SLOT_UNREGISTER_ATTEMPTS) {
-        ERROR("SD slot %u: filed may still list storage device %u after %u unregister attempts, going on",
-              slot->LogId, slot->StorageId, slot->UnregisterAttempts);
-    } else if (__StartTimer(slot, SD_SLOT_UNREGISTER_RETRY_US, "unregister retry") == OS_EOK) {
-        slot->LeavingStep = __LeavingUnregisterRetry;
-        return __LeavingWaits;
-    }
-    slot->LeavingStep = __LeavingDestroy;
-    return __LeavingNext;
-}
-
-// forced is set: the disk is gone from the driver's view once the adapter
-// has stopped.
-static enum __LeavingProgress
-__SendUnregister(
-    _In_ SDSlot_t* slot)
-{
-    oserr_t oserr;
-
-    oserr = SDStorageUnregister(slot->Disk, true, __OnUnregistered, slot);
-    if (oserr == OS_EOK) {
-        return __LeavingWaits;
-    }
-    ERROR("SD slot %u: sending unregister for storage device %u failed: %u", slot->LogId, slot->StorageId, oserr);
-    return __UnregisterFailed(slot);
-}
-
-// filed's answer to unregister. OS_EOK and OS_ENOENT leave the disk
-// unregistered (SDStorageGetRegistration). Any other answer leaves it
-// registered, and the unregister is sent again.
-static void
-__OnUnregistered(
-    _In_ SDStorage_t* adapter,
-    _In_ oserr_t      result,
-    _In_ void*        context)
-{
-    SDSlot_t* slot = context;
-
-    (void)result;
-    switch (slot->State) {
-        case __StateLeaving:
-            if (SDStorageGetRegistration(adapter) == SDStorageRegistered &&
-                __UnregisterFailed(slot) == __LeavingWaits) {
-                return;
-            }
-            __ContinueLeaving(slot);
-            return;
-        default:
-            __IgnoreInput(slot, "unregister answer");
-            return;
-    }
-}
-
-// Leaving step: filed no longer lists the disk. Sends the unregister when
-// filed may list it. Waits while a register or unregister answer is on its
-// way.
-static enum __LeavingProgress
-__UnregisterDisk(
-    _In_ SDSlot_t* slot)
-{
-    if (slot->Disk == NULL) {
-        slot->LeavingStep = __LeavingDestroy;
-        return __LeavingNext;
-    }
-    switch (SDStorageGetRegistration(slot->Disk)) {
-        case SDStorageNotRegistered:
-            slot->LeavingStep = __LeavingDestroy;
-            return __LeavingNext;
-        case SDStorageRegistered:
-            return __SendUnregister(slot);
-        default:
-            return __LeavingWaits;
-    }
-}
-
-// The adapter keeps memory that the controller may still use, or it did not
-// hand its memory back within SD_SLOT_DESTROY_WAIT_US. It is never freed.
-static void
-__KeepDisk(
-    _In_ SDSlot_t* slot)
-{
-    ERROR("SD slot %u: storage device %u keeps memory the controller may still use, it is never freed",
-          slot->LogId, slot->StorageId);
-    slot->KeptDisks++;
-    slot->Disk = NULL;
-}
-
-// Leaving step: the adapter is destroyed, or kept for good. While it still
-// hands back memory, the timer tries again. A retry timer that cannot start
-// keeps the adapter, so Leaving still ends.
-static enum __LeavingProgress
-__DestroyDisk(
-    _In_ SDSlot_t* slot)
-{
-    oserr_t oserr;
-
-    if (slot->Disk == NULL) {
-        return __LeavingDone;
-    }
-    oserr = SDStorageDestroy(slot->Disk);
-    if (oserr == OS_EOK) {
-        TRACE("SD slot %u: storage device %u destroyed", slot->LogId, slot->StorageId);
-        slot->Disk = NULL;
-        return __LeavingDone;
-    }
-    if (oserr != OS_EBUSY) {
-        ERROR("SD slot %u: destroying storage device %u failed: %u", slot->LogId, slot->StorageId, oserr);
-    }
-    if (SDStorageMemoryInUse(slot->Disk) || slot->DestroyWaitedUs >= SD_SLOT_DESTROY_WAIT_US ||
-        __StartTimer(slot, __DESTROY_RETRY_US, "destroy retry") != OS_EOK) {
-        __KeepDisk(slot);
-        return __LeavingDone;
-    }
-    slot->DestroyWaitedUs += __DESTROY_RETRY_US;
-    return __LeavingWaits;
-}
-
-// Runs the current step of Leaving.
-static enum __LeavingProgress
-__RunLeavingStep(
-    _In_ SDSlot_t* slot)
-{
-    switch (slot->LeavingStep) {
-        case __LeavingCardWork:
-            if (slot->CardWork != __CardWorkNone) {
-                return __LeavingWaits;
-            }
-            slot->LeavingStep = __LeavingUnregister;
-            return __LeavingNext;
-        case __LeavingUnregister:
-            return __UnregisterDisk(slot);
-        case __LeavingDestroy:
-            return __DestroyDisk(slot);
-        default:
-            // __LeavingStopWork: __Leave goes on when the work is stopped.
-            // __LeavingUnregisterRetry: the timer goes on.
-            return __LeavingWaits;
-    }
+    __SetState(slot, SDSlotStateLeaving);
+    slot->LeavingStep = SDSlotLeavingStopWork;
+    SDSlotStopRunningWork(slot);
+    slot->LeavingStep = SDSlotLeavingCardWork;
+    SDSlotContinueLeaving(slot);
 }
 
 // Leaving to Failed. The timer brings the one host reset, except when the
@@ -2075,15 +1440,15 @@ static void
 __EnterFailed(
     _In_ SDSlot_t* slot)
 {
-    __SetState(slot, __StateFailed);
-    if (slot->HostCondition == __HostFailedAfterReset) {
+    __SetState(slot, SDSlotStateFailed);
+    if (slot->HostCondition == SDSlotHostFailedAfterReset) {
         NOTICE("SD slot %u: the host failed again after its reset, the slot stays failed until it is stopped",
                slot->LogId);
         return;
     }
-    // A reset timer that cannot start is logged (__ScheduleWork). The slot
+    // A reset timer that cannot start is logged (SDSlotScheduleWork). The slot
     // then stays Failed until SDSlotStop.
-    (void)__StartTimer(slot, __FAILED_RESET_DELAY_US, "reset timer");
+    (void)SDSlotStartTimer(slot, __FAILED_RESET_DELAY_US, "reset timer");
 }
 
 static void
@@ -2093,10 +1458,10 @@ __EnterStopped(
     oserr_t status = slot->KeptDisks != 0 ? OS_EBUSY : OS_EOK;
     oserr_t oserr;
 
-    __SetState(slot, __StateStopped);
-    __CancelWork(slot, &slot->StartWork);
-    __CancelWork(slot, &slot->FailureWork);
-    __CancelWork(slot, &slot->RecoveryWindowWork);
+    __SetState(slot, SDSlotStateStopped);
+    SDSlotCancelWork(slot, &slot->StartWork);
+    SDSlotCancelWork(slot, &slot->FailureWork);
+    SDSlotCancelWork(slot, &slot->RecoveryWindowWork);
     oserr = slot->Host->Operations->SetEventHandler(slot->Host, NULL, NULL);
     if (oserr != OS_EOK) {
         ERROR("SD slot %u: clearing the host event handler failed: %u", slot->LogId, oserr);
@@ -2107,76 +1472,34 @@ __EnterStopped(
     slot->Callbacks->Stopped(slot, status, slot->Context);
 }
 
-// Leaving to the state its reason leads to.
-static void
-__FinishLeaving(
+void
+SDSlotFinishLeaving(
     _In_ SDSlot_t* slot)
 {
     slot->RecoveryCount = 0;
     __ClearCardLimits(slot);
     switch (slot->LeaveReason) {
-        case __LeaveRemoved:
-        case __LeaveReplaced:
+        case SDSlotLeaveRemoved:
+        case SDSlotLeaveReplaced:
             // With a detect line, a card that is there now was put in
             // during Leaving and is set up at once.
             slot->ProbeCount = 0;
-            slot->EmptyMode = __EmptyProbeOnSchedule;
-            if (slot->HasDetectLine || slot->LeaveReason == __LeaveReplaced) {
-                slot->EmptyMode = __EmptyProbeNow;
+            slot->EmptyMode = SDSlotEmptyProbeOnSchedule;
+            if (slot->HasDetectLine || slot->LeaveReason == SDSlotLeaveReplaced) {
+                slot->EmptyMode = SDSlotEmptyProbeNow;
             }
             __RefreshCardPresent(slot);
             __EnterEmpty(slot);
             return;
-        case __LeaveDiskFailed:
+        case SDSlotLeaveDiskFailed:
             __EnterEmpty(slot);
             return;
-        case __LeaveSetupHostFailed:
-        case __LeaveHostFailed:
+        case SDSlotLeaveSetupHostFailed:
+        case SDSlotLeaveHostFailed:
             __EnterFailed(slot);
             return;
         default:
             __EnterStopped(slot);
-            return;
-    }
-}
-
-// Goes on with Leaving where it stopped, see the top of this file. Called
-// after every completion, answer and timer that Leaving waits for. Runs the
-// steps of __LeavingStep in order until one waits. Nothing touches the slot
-// after __FinishLeaving, which may end in the Stopped callback.
-static void
-__ContinueLeaving(
-    _In_ SDSlot_t* slot)
-{
-    enum __LeavingProgress progress;
-
-    if (slot->State != __StateLeaving) {
-        return;
-    }
-    do {
-        progress = __RunLeavingStep(slot);
-    } while (progress == __LeavingNext);
-    if (progress == __LeavingDone) {
-        __FinishLeaving(slot);
-    }
-}
-
-// The timer while Leaving: the unregister retry, or the next destroy
-// attempt, told apart by the step.
-static void
-__OnLeavingTimer(
-    _In_ SDSlot_t* slot)
-{
-    switch (slot->LeavingStep) {
-        case __LeavingUnregisterRetry:
-            slot->LeavingStep = __LeavingUnregister;
-            __ContinueLeaving(slot);
-            return;
-        case __LeavingDestroy:
-            __ContinueLeaving(slot);
-            return;
-        default:
-            WARNING("SD slot %u: timer in leaving step %u ignored", slot->LogId, (unsigned int)slot->LeavingStep);
             return;
     }
 }
@@ -2187,7 +1510,7 @@ __OnLeavingTimer(
 // Failed to Empty when the host reset works. A reset that fails leaves the
 // slot failed until it is stopped. A reset that works is remembered, so a
 // host failure before the next ready card ends the resets (see
-// __HostCondition and __EnterFailed).
+// SDSlotHostCondition and __EnterFailed).
 static void
 __TryReset(
     _In_ SDSlot_t* slot)
@@ -2200,9 +1523,9 @@ __TryReset(
         return;
     }
     NOTICE("SD slot %u: host reset worked, looking for a card again", slot->LogId);
-    slot->HostCondition = __HostWorkingAfterReset;
+    slot->HostCondition = SDSlotHostWorkingAfterReset;
     slot->ProbeCount = 0;
-    slot->EmptyMode = __EmptyProbeNow;
+    slot->EmptyMode = SDSlotEmptyProbeNow;
     __RefreshCardPresent(slot);
     __EnterEmpty(slot);
 }
@@ -2214,13 +1537,13 @@ __OnStop(
     SDSlot_t* slot = work->Context;
 
     switch (slot->State) {
-        case __StateNew:
+        case SDSlotStateNew:
             __EnterStopped(slot);
             return;
-        case __StateStopped:
+        case SDSlotStateStopped:
             return;
         default:
-            __Leave(slot, __LeaveStop);
+            __Leave(slot, SDSlotLeaveStop);
             return;
     }
 }
@@ -2233,20 +1556,20 @@ __OnTimer(
     SDSlot_t* slot = work->Context;
 
     switch (slot->State) {
-        case __StateEmpty:
+        case SDSlotStateEmpty:
             __Probe(slot);
             return;
-        case __StateReady:
+        case SDSlotStateReady:
             __CheckIdle(slot);
             return;
-        case __StateLeaving:
-            __OnLeavingTimer(slot);
+        case SDSlotStateLeaving:
+            SDSlotOnLeavingTimer(slot);
             return;
-        case __StateFailed:
+        case SDSlotStateFailed:
             __TryReset(slot);
             return;
         default:
-            __IgnoreInput(slot, "timer");
+            SDSlotIgnoreInput(slot, "timer");
             return;
     }
 }
@@ -2311,8 +1634,8 @@ SDSlotCreate(
     slot->DriverId = parameters->DriverId;
     slot->Callbacks = parameters->Callbacks;
     slot->Context = parameters->Context;
-    slot->State = __StateNew;
-    slot->HostCondition = __HostWorking;
+    slot->State = SDSlotStateNew;
+    slot->HostCondition = SDSlotHostWorking;
     __InitWork(&slot->Timer, __OnTimer, slot);
     __InitWork(&slot->StartWork, __OnStart, slot);
     __InitWork(&slot->StopWork, __OnStop, slot);
@@ -2367,7 +1690,7 @@ SDSlotDestroy(
     if (slot == NULL) {
         return OS_EOK;
     }
-    if ((slot->State != __StateNew && slot->State != __StateStopped) || slot->KeptDisks != 0) {
+    if ((slot->State != SDSlotStateNew && slot->State != SDSlotStateStopped) || slot->KeptDisks != 0) {
         return OS_EBUSY;
     }
     free(slot);

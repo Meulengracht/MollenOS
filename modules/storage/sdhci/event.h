@@ -71,10 +71,14 @@
  * is true and SDHostEventCardInserted only while it is false, and each one
  * flips Present. Two events of the same kind can never follow each other.
  *
- * Changes made during a full reset are not latched by the host. After the
- * reset has restored the masks, the engine reads the present state and starts
- * a debounce when it differs from the watched state. A removal and an
- * insertion that both happen inside the reset are not seen.
+ * Changes made during a full reset are not latched by the host, and neither
+ * are changes during tuning, which limits the status enable register to the
+ * tuning bit (SDHCIInterruptLimitToTuning). After the reset or the tuning
+ * has restored the masks, the engine reads the present state and starts a
+ * debounce when it differs from the watched state (SDHCICardDetectRecheck).
+ * A removal and an insertion that both happen inside the reset or the tuning
+ * are not seen. Tuning takes at most the request's DataTimeoutUs, 2 s for
+ * the MMC setup.
  *
  * Polling and card detect never run together. Polling needs the signal enable
  * register at zero, and card detect keeps its bit there. Only the PCI board
@@ -323,13 +327,20 @@ SDHCICardDetectProcess(
     _In_ SDHCIController_t* controller);
 
 /**
- * @brief Look for a card change that the host did not latch during a full
- * reset. Called by the reset after it has restored the interrupt masks.
+ * @brief Look for a card change that the host did not latch. Called after a
+ * full reset, once the interrupt masks are restored, and at the end of
+ * tuning, once SDHCIInterruptEndTuning has restored them. In both cases the
+ * status enable register did not hold the card detect bit for a while.
  *
- * @param controller Controller that was reset.
+ * Reads the present state while a direction is watched, and starts a
+ * debounce when it differs from the watched state. A removal found this way
+ * counts as seen at once (see RemovalSeen in SDHCICardDetect_t), so requests
+ * are refused from then on.
+ *
+ * @param controller Controller to check.
  */
 __EXTERN void
-SDHCICardDetectAfterReset(
+SDHCICardDetectRecheck(
     _In_ SDHCIController_t* controller);
 
 /**

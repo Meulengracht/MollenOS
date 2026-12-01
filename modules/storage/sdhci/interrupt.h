@@ -44,6 +44,16 @@
  * Pending as the request bits, but SDHCIInterruptTake and the fence never
  * take them. Only SDHCIInterruptTakeCardBits does.
  *
+ * Tuning: while a tuning request runs, the request bits are
+ * SDHCI_INT_TUNING_BLOCK alone (SDHCIInterruptModeTuning). The status enable
+ * register holds only that bit, and the signal enable register holds it
+ * while a tuning command is armed and zero otherwise. Card detect changes
+ * are not latched meanwhile, see SDHCIInterruptLimitToTuning. Arm, the
+ * fence and SDHCIInterruptReadStatus work the same way with the tuning bit.
+ * Re-tuning while the device runs stays off: the re-tuning event and the
+ * tuning error bit are never enabled, and the host's re-tuning timer is not
+ * set.
+ *
  * Setup and teardown: SDHCIControllerStart registers the interrupt
  * (SDHCIInterruptSetup), and SDHCIControllerDestroy releases it
  * (SDHCIInterruptDestroy), see controller.h.
@@ -70,6 +80,11 @@
 // Card insertion and removal, handled by card detect (event.h). At most one of
 // them is enabled at a time. Both are write-one-to-clear.
 #define SDHCI_INT_CARD_DETECT    (SDHCI_INT_CARD_INSERTION | SDHCI_INT_CARD_REMOVAL)
+// The only status bit while tuning runs. During tuning the host does not
+// signal command complete or transfer complete. It raises Buffer Read Ready
+// once it has received the block of a tuning command and checked it (SD Host
+// Controller specification 3.00, "Sampling Clock Tuning"). Write-one-to-clear.
+#define SDHCI_INT_TUNING_BLOCK   SDHCI_INT_BUFFER_READ_READY
 
 // Longest wait for a running fast handler to return, in microseconds. A
 // handler does two reads, one write and one signal, so on hardware it takes
@@ -134,11 +149,24 @@ enum SDHCIInterruptState {
 };
 
 /**
+ * Which status bits the request engine works with.
+ */
+enum SDHCIInterruptMode {
+    // The enable registers follow Masks, and the request bits are
+    // SDHCI_INT_HANDLED.
+    SDHCIInterruptModeRequests,
+    // A tuning request runs (SDHCIInterruptLimitToTuning). The request bits
+    // are SDHCI_INT_TUNING_BLOCK, and no card detect bit is enabled. Masks
+    // keeps the values SDHCIInterruptEndTuning writes back.
+    SDHCIInterruptModeTuning
+};
+
+/**
  * @brief Interrupt state of one controller.
  *
  * Object is valid once SDHCI_STAGE_INTERRUPT (controller.h) is set in the
- * controller stages. Masks and State are worker only, or used by the setup
- * and teardown job while no worker loop runs.
+ * controller stages. Masks, State and Mode are worker only, or used by the
+ * setup and teardown job while no worker loop runs.
  */
 typedef struct SDHCIInterrupt {
     DeviceInterrupt_t        Object;
@@ -146,6 +174,7 @@ typedef struct SDHCIInterrupt {
     // Enable values that a full reset restores.
     SDHCIInterruptMasks_t    Masks;
     enum SDHCIInterruptState State;
+    enum SDHCIInterruptMode  Mode;
 } SDHCIInterrupt_t;
 
 /**
@@ -199,7 +228,8 @@ SDHCIInterruptDestroy(
  * This writes Masks.StatusEnable to SDHCI_INTERRUPT_ENABLE and then
  * Masks.SignalEnable to SDHCI_INTERRUPT_SIGNAL. The request bits are not
  * among them, so an armed interrupt goes back to SDHCIInterruptDisarmed
- * first, to match the register the reset cleared. The next SDHCIInterruptArm
+ * first, to match the register the reset cleared. The mode goes back to
+ * SDHCIInterruptModeRequests. The next SDHCIInterruptArm
  * then writes the request bits again. Called by the full reset (bus.c) after
  * the variant has restored its configuration.
  *
@@ -258,8 +288,9 @@ SDHCIInterruptDeferred(
 
 /**
  * @brief Take every request status bit the fast handler has saved in
- * Shared.Pending, with one atomic operation. Card detect bits stay saved for
- * SDHCIInterruptTakeCardBits. Worker only.
+ * Shared.Pending, with one atomic operation. These are SDHCI_INT_HANDLED
+ * bits, or SDHCI_INT_TUNING_BLOCK while tuning runs. Card detect bits stay
+ * saved for SDHCIInterruptTakeCardBits. Worker only.
  * @param controller Controller to read.
  * @return SDHCI_INT_* bits without SDHCI_INT_CARD_DETECT, zero when none are
  *         saved.
@@ -279,6 +310,10 @@ SDHCIInterruptTakeCardBits(
 
 /**
  * @brief Change the card detect bit that is watched. Worker only.
+ *
+ * While tuning runs (SDHCIInterruptModeTuning) only the masks change. No
+ * register is written and nothing is latched: SDHCIInterruptEndTuning writes
+ * the new masks.
  *
  * Order, with both masks stored in SDHCIInterrupt_t.Masks first, so the next
  * full reset restores them:
@@ -314,9 +349,9 @@ SDHCIInterruptSetCardBits(
  * @brief Read the interrupt status register and acknowledge what it shows.
  *
  * Used by polled completion and by the direct read at a deadline, before the
- * deadline counts. Only SDHCI_INT_HANDLED bits are taken. They are
- * acknowledged with one write of exactly those bits, never with a
- * read-modify-write.
+ * deadline counts. Only the request bits are taken: SDHCI_INT_HANDLED, or
+ * SDHCI_INT_TUNING_BLOCK while tuning runs. They are acknowledged with one
+ * write of exactly those bits, never with a read-modify-write.
  *
  * @param controller Controller to read.
  * @param bitsOut Receives the bits that were set. Valid on failure too.
@@ -345,8 +380,9 @@ SDHCIInterruptNeedsPolling(
  * @brief Switch interrupt signals on for the request about to start.
  *
  * Writes SDHCI_INT_HANDLED and the watched card detect bit to the signal
- * enable register. Call it only when SDHCIInterruptNeedsPolling returns
- * false, right after a fence.
+ * enable register, or SDHCI_INT_TUNING_BLOCK alone while tuning runs. Call
+ * it only when SDHCIInterruptNeedsPolling returns false, right after a
+ * fence.
  *
  * @param controller Controller to arm.
  * @return OS_EOK, or the error of the register write.
@@ -359,8 +395,9 @@ SDHCIInterruptArm(
  * @brief Switch the request signals off. Writes nothing when they are off.
  *
  * Writes the signal enable register with only the watched card detect bit
- * (zero without card detect) and reads it back, so the write has reached the
- * host before the caller goes on. SetBus calls it before a clock change.
+ * (zero without card detect and while tuning runs) and reads it back, so
+ * the write has reached the host before the caller goes on. SetBus calls it
+ * before a clock change.
  *
  * @param controller Controller to disarm.
  * @return OS_EOK, or the error of the register write.
@@ -379,7 +416,8 @@ SDHCIInterruptDisarm(
  *    and credits none.
  * 2. Wait until Running is zero. A handler that read the signal enable before
  *    step 1 has then stored its bits in Pending.
- * 3. Clear the status register with SDHCI_INT_HANDLED (write-one-to-clear).
+ * 3. Clear the request bits in the status register (write-one-to-clear):
+ *    SDHCI_INT_HANDLED, or SDHCI_INT_TUNING_BLOCK while tuning runs.
  * 4. Discard the request bits in Pending.
  * Card detect is left alone in every step: its signal stays on, its status
  * bits are outside SDHCI_INT_HANDLED, and its saved bits stay saved. A card
@@ -397,6 +435,59 @@ SDHCIInterruptDisarm(
  */
 __EXTERN oserr_t
 SDHCIInterruptFence(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Limit the interrupt enables to the tuning bit, for a tuning
+ * request. Worker only.
+ *
+ * Linux's sdhci_start_tuning does the same, with this reason: the standard
+ * says that the host raises no status but Buffer Read Ready while it tunes,
+ * and enabling only that bit also keeps a host that does not follow the
+ * standard from raising others. Call it between two commands, with the
+ * request bits off. Order:
+ * 1. Mode becomes SDHCIInterruptModeTuning, so the masks stay as they are
+ *    and SDHCIInterruptSetCardBits no longer writes the registers.
+ * 2. Write zero to the signal enable register. The watched card detect bit
+ *    goes off. Arming a tuning command adds SDHCI_INT_TUNING_BLOCK.
+ * 3. Read the card detect bits in the status register. The next write makes
+ *    the host drop them, as SDHCIInterruptSetCardBits describes.
+ * 4. Write SDHCI_INT_TUNING_BLOCK to the status enable register.
+ * 5. Put card bits found in step 3 into Shared.Pending, where the next
+ *    worker step takes them (SDHCICardDetectProcess), and acknowledge them.
+ *
+ * From here on the host latches no card change. SDHCIInterruptEndTuning
+ * ends that, and SDHCICardDetectRecheck then looks for a change that was
+ * missed.
+ *
+ * @param controller Controller whose tuning starts.
+ * @return OS_EOK, or the error of a register write. A failure leaves the
+ *         mode at SDHCIInterruptModeTuning, and SDHCIInterruptEndTuning
+ *         still restores the registers.
+ */
+__EXTERN oserr_t
+SDHCIInterruptLimitToTuning(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Write the interrupt enables back after tuning. Worker only.
+ *
+ * The counterpart of SDHCIInterruptLimitToTuning, as Linux's
+ * sdhci_end_tuning is of sdhci_start_tuning. Mode goes back to
+ * SDHCIInterruptModeRequests, then Masks.SignalEnable is written to the
+ * signal enable register and Masks.StatusEnable to the status enable
+ * register. The request bits stay off until the next SDHCIInterruptArm,
+ * so an armed state goes back to SDHCIInterruptDisarmed. A tuning bit that
+ * is still latched can no longer raise the line or reach a request: neither
+ * enable register holds it and SDHCIInterruptReadStatus no longer takes it.
+ * One that a fast handler saves late is discarded by the next fence. Call
+ * SDHCICardDetectRecheck afterwards.
+ *
+ * @param controller Controller whose tuning ended.
+ * @return OS_EOK, or the error of a register write.
+ */
+__EXTERN oserr_t
+SDHCIInterruptEndTuning(
     _In_ SDHCIController_t* controller);
 
 /**

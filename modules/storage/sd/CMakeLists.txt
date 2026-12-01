@@ -26,6 +26,7 @@ add_library(sd-common STATIC
     ${ADDITONAL_SOURCES}
 
     sd_setup.c
+    card_identity.c
     disks.c
     firmware.c
     mmc_setup.c
@@ -35,6 +36,8 @@ add_library(sd-common STATIC
     sequence.c
     setup.c
     slot.c
+    slot_leaving.c
+    slot_recovery.c
     storage.c
     storage_identity.c
     storage_registration.c

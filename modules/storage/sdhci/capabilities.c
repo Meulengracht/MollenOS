@@ -147,6 +147,12 @@ __ApplyBoardValues(
     if (values->MaximumClockHz != 0 && values->MaximumClockHz < capabilities->MaximumClockHz) {
         capabilities->MaximumClockHz = values->MaximumClockHz;
     }
+
+    // HS200 runs at up to 200 MHz, which only a board wired and qualified
+    // for it can carry. The host's SDR104 bit says nothing about the board.
+    if ((values->Flags & SDHCI_BOARD_MMC_HS200) == 0) {
+        capabilities->Timings &= ~SD_HOST_TIMING_MMC_HS200;
+    }
     return OS_EOK;
 }
 
@@ -209,6 +215,45 @@ SDHCICapabilitiesCheckHost(
     return OS_EOK;
 }
 
+oserr_t
+SDHCICapabilitiesSelectSignal(
+    _In_ SDHCIController_t* controller)
+{
+    enum SDBusSignal signal = SDBusSignal330;
+    oserr_t          status;
+
+    // Board hooks without this one always signal at 3.3 V, as on a PCI host.
+    // The hook logs its own failure (board.h).
+    if (controller->Board->SelectSignalVoltage != NULL) {
+        status = controller->Board->SelectSignalVoltage(controller, &signal);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    if (signal != SDBusSignal330 && signal != SDBusSignal180) {
+        ERROR("SDHCI %u: the %s slot reports an unknown signaling voltage %u",
+            controller->Device->Id, controller->Board->Name, (uint32_t)signal);
+        return OS_EPROTOCOL;
+    }
+
+    // The 1.8 V signaling enable bit lives in host control 2, which exists
+    // from version 3. No capability bit says whether the lines can run at
+    // 1.8 V. The capability register's 1.8 V bit (SDHCI_CAPS_VOLTAGE_180) is
+    // about the card supply in the power control register, which stays at
+    // 3.3 V. Linux decides it from the modes the host and the device tree
+    // enable (SDHCI_SIGNALING_180 in sdhci_setup_host). The read back of the
+    // bit at card power on shows whether the host took it.
+    if (signal == SDBusSignal180 && controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {
+        ERROR("SDHCI %u: the %s slot signals at 1.8 V, but host version 0x%02x has no host control 2",
+            controller->Device->Id, controller->Board->Name, controller->Capabilities.SpecVersion);
+        return OS_ENOTSUPPORTED;
+    }
+    controller->Capabilities.Signal = signal;
+    TRACE("SDHCI %u: the %s slot signals at %s",
+        controller->Device->Id, controller->Board->Name, SDHCIBusSignalText(signal));
+    return OS_EOK;
+}
+
 void
 SDHCICapabilitiesSelectDmaFormat(
     _In_ SDHCIController_t* controller)
@@ -244,10 +289,12 @@ __DeriveClockLimits(
     maximumDivisor = capabilities->SpecVersion >= SDHCI_SPEC_300 ?
         SDHCI_CLOCK_DIVIDER_MAXIMUM_V3 : SDHCI_CLOCK_DIVIDER_MAXIMUM_V2;
 
-    // The fastest clock is the base clock itself. Without high-speed support
-    // the host is only specified up to the default speed of 25 MHz.
+    // The fastest clock is the base clock itself. Without high speed timing
+    // the host is only specified up to the default speed of 25 MHz. HS200
+    // needs no limit of its own: a 200 MHz base clock gives the full 200 MHz,
+    // and a slower base clock gives a slower HS200, which the device takes.
     maximum = capabilities->BaseClockHz;
-    if ((capabilities->HostFlags & SD_HOST_FLAG_HIGH_SPEED) == 0 && maximum > SDHCI_DEFAULT_SPEED_CLOCK_HZ) {
+    if ((capabilities->Timings & SD_HOST_TIMING_HIGH_SPEED) == 0 && maximum > SDHCI_DEFAULT_SPEED_CLOCK_HZ) {
         maximum = SDHCI_DEFAULT_SPEED_CLOCK_HZ;
     }
     if (capabilities->MaximumClockHz < maximum) {
@@ -271,6 +318,38 @@ __DeriveClockLimits(
     return OS_EOK;
 }
 
+static uint32_t
+__DeriveTimings(
+    _In_ SDHCIController_t* controller)
+{
+    const SDHCICapabilities_t* capabilities = &controller->Capabilities;
+    uint32_t                   timings = capabilities->Timings | SD_HOST_TIMING_DEFAULT;
+
+    // The engine has no switch from 3.3 V to 1.8 V signaling, so HS200 needs
+    // a slot that signals at 1.8 V from the start. A voltage switch only has
+    // to relax this condition. The host and the board conditions were
+    // applied to Capabilities.Timings when the capabilities were read.
+    if (capabilities->Signal != SDBusSignal180) {
+        timings &= ~SD_HOST_TIMING_MMC_HS200;
+    }
+
+    // One line at setup says which condition kept HS200 out, for whoever
+    // brings up a board. The board condition is named first, because it is
+    // also the one that cleared the host's bit.
+    if ((timings & SD_HOST_TIMING_MMC_HS200) != 0) {
+        TRACE("SDHCI %u: MMC HS200 available", controller->Device->Id);
+    } else if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {
+        TRACE("SDHCI %u: no MMC HS200, the %s board does not allow it",
+            controller->Device->Id, controller->Board->Name);
+    } else if ((capabilities->Timings & SD_HOST_TIMING_MMC_HS200) == 0) {
+        TRACE("SDHCI %u: no MMC HS200, the host does not list SDR104", controller->Device->Id);
+    } else {
+        TRACE("SDHCI %u: no MMC HS200, the slot signals at %s",
+            controller->Device->Id, SDHCIBusSignalText(capabilities->Signal));
+    }
+    return timings;
+}
+
 oserr_t
 SDHCICapabilitiesDeriveLimits(
     _In_ SDHCIController_t* controller)
@@ -285,7 +364,8 @@ SDHCICapabilitiesDeriveLimits(
     }
 
     limits->BusWidths = capabilities->BusWidths | SD_HOST_BUS_WIDTH_1;
-    limits->SignalVoltages = SD_HOST_SIGNAL_330;
+    limits->Timings = __DeriveTimings(controller);
+    limits->SignalVoltages = SDBusSignalBit(capabilities->Signal);
     limits->SupplyVoltages = SDHCI_OCR_330;
     limits->MaximumBlockSize = capabilities->MaximumBlockSize;
     limits->MaximumBlockCount = SDHCI_BLOCK_COUNT_MAXIMUM;

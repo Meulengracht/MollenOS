@@ -25,7 +25,10 @@
  * Every register name and value below is taken from Raspberry Pi's Linux
  * tree (rpi-6.12.y), drivers/mmc/host/sdhci-brcmstb.c and
  * drivers/mmc/host/cqhci.h. The Linux function that uses each one is named
- * next to it. Nothing of this has run on hardware yet.
+ * next to it. On a Compute Module 5 (2026-11-27) the variant set the host up
+ * and the soldered eMMC device ran at high speed, 50 MHz on eight lines.
+ * HS200 and the delay line clock (SDIO_CFG_MAX_50MHZ_MODE below) have not
+ * run on hardware yet.
  *
  * Register access: the host takes standard 8, 16 and 32-bit accesses, so the
  * variant uses the standard variant's access functions and adds no write
@@ -36,20 +39,43 @@
  * registers of the command queueing engine (CQHCI). The variant needs the
  * window to reach the CQHCI configuration register. The config window
  * ("cfg") is a second range of BRCMSTB registers, which the board hooks hand
- * over (SDHCI_VARIANT_CONFIG_REGISTERS). A full SDHCI reset does not clear it.
+ * over (SDHCI_VARIANT_CONFIG_REGISTERS). It is 0x200 bytes in the bundled
+ * trees, and the variant needs it up to SDIO_CFG_MAX_50MHZ_MODE at 0x1AC. A
+ * full SDHCI reset does not clear it.
  *
  * Capabilities: the standard decoder is the variant's InterpretCapabilities
  * hook, with no corrections. The engine uses the 32-bit ADMA2 table format
  * only, because the variant leaves SDHCI_VARIANT_ADMA2_64 clear: the SoC's
  * DMA route for this host (see FdtDmaBcm2712Sdio in librt/libfdt) is limited
- * to 32-bit addresses. The engine never uses UHS modes, so nothing needs to
- * be cleared for them. The base clock stays the one the capability register
+ * to 32-bit addresses. The base clock stays the one the capability register
  * reports, as in Linux, which uses the capability value for its divider on
  * this host. The engine logs it next to the input clock (200 MHz in the
  * bundled trees) and warns when they differ.
  *
- * After every full reset (RestoreConfiguration), and so also during setup:
- * 1. Card presence in SDIO_CFG_CTRL, from the slot's board values:
+ * HS200: Linux clears the SDR50, SDR104 and DDR50 bits of the capability
+ * register in sdhci_brcmstb_probe, so that only the device tree properties
+ * decide which of those timings the host uses. The engine keeps the bits and
+ * needs both: it lists HS200 only when the capability register lists SDR104
+ * and the board values allow HS200 (SDHCI_BOARD_MMC_HS200, set by the board
+ * hooks for "mmc-hs200-1_8v"), and when the slot signals at 1.8 V
+ * (capabilities.h). On the Compute Module 5 all three hold: capabilities 1
+ * reads 0x8000a527, which has the SDR104 bit, the tree lists
+ * "mmc-hs200-1_8v", and "vqmmc" is fixed at 1.8 V.
+ *
+ * Tuning: the host has no tuning procedure of its own. It uses the engine's
+ * standard one (tuning.c), as Linux uses sdhci_execute_tuning for this host,
+ * whose ops table has no tuning hook.
+ *
+ * After every full reset (RestoreConfiguration), and so also during setup,
+ * in the order of sdhci_brcmstb_cfginit_2712:
+ * 1. The clock source for data sampling in SDIO_CFG_MAX_50MHZ_MODE, only when
+ *    the board values allow HS200 (SDHCI_BOARD_MMC_HS200). The enable bit is
+ *    cleared and the strap override bit set, and the other bits are kept.
+ *    Linux does this when the host may use a timing that needs tuning, with
+ *    the comment that it selects "the delay line PHY as the clock source".
+ *    Of those timings the engine has HS200 only. Without the board flag the
+ *    register keeps what firmware set, as in Linux.
+ * 2. Card presence in SDIO_CFG_CTRL, from the slot's board values:
  *    - A slot without a working detect line ("broken-cd") or a soldered
  *      device ("non-removable"): presence is forced. Test enable is set and
  *      the test level cleared, as sdhci_brcmstb_cfginit_2712 does. The host
@@ -61,24 +87,21 @@
  *      firmware left behind would hide every removal.
  *    - A slot with a GPIO detect line ("cd-gpios"): the register is left as
  *      firmware set it, as in Linux.
- * 2. The base clock in MHz goes into SDIO_CFG_CQ_CAPABILITY, with the 1 MHz
+ * 3. The base clock in MHz goes into SDIO_CFG_CQ_CAPABILITY, with the 1 MHz
  *    unit selected, as sdhci_brcmstb_cfginit_2712 does. The command queueing
  *    engine uses it as its timer clock. It stays off, so this only keeps the
  *    register consistent.
- * 3. The command queueing engine is switched off when its enable bit is set,
+ * 4. The command queueing engine is switched off when its enable bit is set,
  *    as __cqhci_disable does, and the bit must read back clear. The bundled
  *    trees set "supports-cqe" on this host, so firmware may have used it.
  *
- * SDIO_CFG_MAX_50MHZ_MODE (cfg 0x1AC) is left alone. Linux changes it only
- * when a mode that needs tuning is enabled, to select the delay line PHY.
- * The driver enables no such mode.
- *
  * Bus settings (ConfigureBus): the pin selection in SDIO_CFG_SD_PIN_SEL,
  * written while the card clock is stopped, as sdhci_bcm2712_set_clock does.
- * The MMC selection is used for an MMC device at high-speed timing, and the
- * SD selection for everything else, including an MMC device at default
- * timing. Linux picks MMC for MMC_TIMING_MMC_HS, DDR52, HS200 and HS400.
- * The driver only uses the first of these.
+ * The MMC selection is used for an MMC device at high speed and at HS200,
+ * and the SD selection for everything else, including an MMC device at
+ * default timing and an SD card at high speed. Linux picks MMC for the MMC
+ * timings high speed, DDR52, HS200 and HS400. The driver has the first and
+ * the third of these, and a later one is one more case in __UsesMmcPins.
  */
 
 #ifndef __SDHCI_VARIANT_BCM2712_H__
@@ -111,9 +134,19 @@
 #define SDHCI_BCM2712_CQ_UNIT_SHIFT           12U
 #define SDHCI_BCM2712_CQ_UNIT_1MHZ            3U
 
-// Bytes of the config window the variant uses: up to and including the
-// command queueing capability register.
-#define SDHCI_BCM2712_CONFIG_WINDOW_SIZE      (SDHCI_BCM2712_CFG_CQ_CAPABILITY + 4U)
+// SDIO_CFG_MAX_50MHZ_MODE (sdhci_brcmstb_cfginit_2712). Linux clears the
+// enable bit and sets the strap override bit to select the delay line PHY
+// as the clock source, which a timing with tuning needs. By its name, the
+// strap override bit makes the host take the enable bit from this register
+// instead of from a strap pin. Linux has no other description of the bits.
+#define SDHCI_BCM2712_CFG_MAX_50MHZ_MODE                0x1ACU
+#define SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE (1U << 31)
+#define SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE         (1U << 0)
+
+// Bytes of the config window the variant uses: up to and including
+// SDIO_CFG_MAX_50MHZ_MODE, the highest register it uses. The engine refuses
+// a smaller window before the first access.
+#define SDHCI_BCM2712_CONFIG_WINDOW_SIZE      (SDHCI_BCM2712_CFG_MAX_50MHZ_MODE + 4U)
 
 // Command queueing engine (CQHCI) inside the host window. Linux places it at
 // SDHCI_ARASAN_CQE_BASE_ADDR (sdhci_brcmstb_add_host). CQHCI_CFG holds
@@ -128,7 +161,8 @@
 
 /**
  * @brief Hooks of the BCM2712 variant. It needs the config register range
- * (SDHCI_VARIANT_CONFIG_REGISTERS) and uses no 64-bit ADMA2.
+ * (SDHCI_VARIANT_CONFIG_REGISTERS) of at least
+ * SDHCI_BCM2712_CONFIG_WINDOW_SIZE bytes and uses no 64-bit ADMA2.
  */
 __EXTERN const SDHCIVariant_t g_sdhciBcm2712Variant;
 

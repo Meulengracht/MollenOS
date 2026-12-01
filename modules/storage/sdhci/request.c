@@ -30,6 +30,34 @@
  *   Finish    Fences the interrupt state, fills in the last result fields
  *             and calls Complete.
  *
+ * A tuning request (SDDataTuning) is one run of the tuning procedure, whose
+ * register steps are in tuning.c:
+ *
+ *   Submit    Checks the request against the tuning rules of host.h. There
+ *             is no ADMA table to build.
+ *   Issue     As above. Before the first tuning command the tuning begins
+ *             (SDHCITuningBegin). The command register has data present
+ *             set, and the transfer mode reads one block without DMA.
+ *   TuningBlock
+ *             Waits for Buffer Read Ready, at most
+ *             SDHCI_TUNING_BLOCK_TIMEOUT_US. The host does not deliver the
+ *             response, so there is no Response or Transfer phase. Then
+ *             SDHCITuningCheck says what comes next: another round through
+ *             Issue, success, or no sampling point.
+ *   Finish    After success SDHCITuningEnd restores the interrupt enables.
+ *             Without a sampling point SDHCITuningAbort also clears the
+ *             tuning bits. Both complete without a line reset: the last
+ *             block has arrived, so the lines are free and the card has
+ *             finished. Status is OS_EOK or OS_EDEVFAULT.
+ * Every phase of a tuning command also ends at TuningDeadlineUs, which
+ * DataTimeoutUs sets for the whole tuning. A block that does not arrive, a
+ * stop request, a card removal or a register fault go to __Recover, which
+ * aborts the tuning first. The steps are those of Linux's
+ * sdhci_abort_tuning. The tuning bits are cleared and the interrupt enables
+ * restored, then the CMD and DAT lines are reset, and CMD12 follows when the
+ * card may still be sending its block. Linux restores the enables after the
+ * line reset. Here they come first, so the CMD12 finds them in place.
+ *
  * Each phase waits for one event. An error bit, an expired deadline, a card
  * removal or a stop request ends the wait early, and the request goes to
  * __Recover: log the diagnostics, reset the CMD and DAT lines, prove that the
@@ -100,9 +128,13 @@ static const __ErrorMapping_t g_errorMappings[] = {
 static void __CheckIssue(_In_ SDHCIController_t* controller);
 static void __CheckResponse(_In_ SDHCIController_t* controller);
 static void __CheckTransfer(_In_ SDHCIController_t* controller);
+static void __CheckTuningBlock(_In_ SDHCIController_t* controller);
 static void __OnResponse(_In_ SDHCIController_t* controller);
 static void __OnTransferComplete(_In_ SDHCIController_t* controller);
 static void __OnCommandDone(_In_ SDHCIController_t* controller);
+static void __OnTuningBlock(_In_ SDHCIController_t* controller);
+static void __OnTuned(_In_ SDHCIController_t* controller);
+static void __OnNoSamplingPoint(_In_ SDHCIController_t* controller);
 static void __StartStop(_In_ SDHCIController_t* controller);
 static void __Finish(_In_ SDHCIController_t* controller);
 static void __OnCommandFailed(_In_ SDHCIController_t* controller, _In_ uint32_t errors);
@@ -129,7 +161,7 @@ __CheckFields(
     if ((unsigned int)request->ResponseType > SDResponseR7) {
         return "unknown response type";
     }
-    if ((unsigned int)request->Direction > SDDataWrite) {
+    if ((unsigned int)request->Direction > SDDataTuning) {
         return "unknown data direction";
     }
     if ((unsigned int)request->StopPolicy > SDStopCmd12) {
@@ -196,6 +228,43 @@ __CheckWithData(
 }
 
 static const char*
+__CheckTuning(
+    _In_ SDHCIController_t* controller,
+    _In_ const SDRequest_t* request)
+{
+    const SDHostLimits_t* limits = &controller->Host.Limits;
+
+    // The rules of a tuning request are written at SDDataTuning in host.h.
+    // The host tunes at the timing the bus runs at, so the bus must run at a
+    // timing that needs tuning, and SetBus has dropped any earlier result.
+    if ((limits->Timings & SD_HOST_TIMINGS_WITH_TUNING) == 0) {
+        return "tuning request, and this host lists no timing that needs tuning";
+    }
+    if ((SDBusTimingBit(controller->Bus.Settings.Timing) & SD_HOST_TIMINGS_WITH_TUNING) == 0) {
+        return "tuning request, and the bus runs at a timing without tuning";
+    }
+    if (request->ResponseType != SDResponseR1) {
+        return "tuning request without an R1 response";
+    }
+    if (request->BlockCount != 1) {
+        return "tuning request with a block count other than 1";
+    }
+    if (request->BlockSize == 0 || request->BlockSize > limits->MaximumBlockSize) {
+        return "tuning block size outside the host limits";
+    }
+    if (request->Data.Segments != NULL || request->Data.SegmentCount != 0 || request->Data.Length != 0) {
+        return "tuning request with a data buffer";
+    }
+    if (request->StopPolicy != SDStopNone) {
+        return "tuning request with a stop policy";
+    }
+    if (request->DataTimeoutUs == 0) {
+        return "zero data timeout for a tuning request";
+    }
+    return NULL;
+}
+
+static const char*
 __CheckRequest(
     _In_ SDHCIController_t* controller,
     _In_ const SDRequest_t* request)
@@ -208,6 +277,9 @@ __CheckRequest(
     }
     if (request->Direction == SDDataNone) {
         return __CheckWithoutData(request);
+    }
+    if (request->Direction == SDDataTuning) {
+        return __CheckTuning(controller, request);
     }
     return __CheckWithData(&controller->Host.Limits, request);
 }
@@ -300,11 +372,26 @@ __EncodeCommand(
     return bits;
 }
 
+static bool
+__MovesData(
+    _In_ enum SDDataDirection direction)
+{
+    // Only reads and writes move data through the ADMA table. A tuning block
+    // stays in the host.
+    return direction == SDDataRead || direction == SDDataWrite;
+}
+
 static uint16_t
 __EncodeTransferMode(
     _In_ const SDRequest_t* request)
 {
     uint16_t mode = SDHCI_TRANSFER_DMA;
+
+    // One block read into the host's own buffer, without DMA, as Linux's
+    // sdhci_send_tuning writes the transfer mode.
+    if (request->Direction == SDDataTuning) {
+        return SDHCI_TRANSFER_READ;
+    }
 
     if (request->Direction == SDDataRead) {
         mode |= SDHCI_TRANSFER_READ;
@@ -329,10 +416,15 @@ __LoadRequestCommand(
     command->Opcode = request->Opcode;
     command->Argument = request->Argument;
     command->ResponseType = request->ResponseType;
-    command->HasData = request->Direction != SDDataNone;
+    command->HasData = __MovesData(request->Direction);
     command->IsStop = false;
-    command->CommandBits = __EncodeCommand(request->Opcode, request->ResponseType, command->HasData);
-    command->TransferMode = command->HasData ? __EncodeTransferMode(request) : 0;
+    command->IsTuning = request->Direction == SDDataTuning;
+
+    // A tuning command has data present set as well: the card sends its
+    // tuning block on the DAT lines. Linux's sdhci_send_command sets the
+    // flag for tuning commands the same way.
+    command->CommandBits = __EncodeCommand(request->Opcode, request->ResponseType, request->Direction != SDDataNone);
+    command->TransferMode = request->Direction != SDDataNone ? __EncodeTransferMode(request) : 0;
 }
 
 static void
@@ -345,8 +437,21 @@ __LoadStopCommand(
     command->ResponseType = SDResponseR1b;
     command->HasData = false;
     command->IsStop = true;
+    command->IsTuning = false;
     command->CommandBits = __EncodeCommand(SDHCI_STOP_OPCODE, SDResponseR1b, false);
     command->TransferMode = 0;
+}
+
+static void
+__LimitToTuningDeadline(
+    _In_ SDHCIRequestState_t* state)
+{
+    // Every wait of a tuning command also ends when the time for the whole
+    // tuning (DataTimeoutUs) is used up. The engine's CMD12 after a failed
+    // tuning gets its own waits.
+    if (state->Command.IsTuning && state->TuningDeadlineUs < state->DeadlineUs) {
+        state->DeadlineUs = state->TuningDeadlineUs;
+    }
 }
 
 static void
@@ -362,6 +467,7 @@ __EnterIssue(
     state->WaitStartUs = nowUs;
     state->NextCheckUs = nowUs;
     state->DeadlineUs = nowUs + state->Active->CommandTimeoutUs;
+    __LimitToTuningDeadline(state);
 }
 
 static void
@@ -370,18 +476,21 @@ __Accept(
     _In_ SDRequest_t*       request)
 {
     SDHCIRequestState_t* state = &controller->Request;
+    uint64_t             nowUs;
 
     memset(&request->Result, 0, sizeof(SDResult_t));
     request->Result.Status = OS_EOK;
     request->Result.StopStatus = OS_EOK;
 
+    nowUs = DDKGetTimeUs(OSTimeSource_MONOTONIC);
     state->Active = request;
     state->RequestNumber++;
     state->CancelRequested = false;
     state->TransferDone = false;
     state->Polled = SDHCIInterruptNeedsPolling(controller);
+    state->TuningDeadlineUs = nowUs + request->DataTimeoutUs;
     __LoadRequestCommand(&state->Command, request);
-    __EnterIssue(state, DDKGetTimeUs(OSTimeSource_MONOTONIC));
+    __EnterIssue(state, nowUs);
 }
 
 oserr_t
@@ -423,7 +532,7 @@ SDHCIRequestSubmit(
     if (status != OS_EOK) {
         return status;
     }
-    if (request->Direction != SDDataNone) {
+    if (__MovesData(request->Direction)) {
         status = __BuildTable(controller, request);
         if (status != OS_EOK) {
             return status;
@@ -464,7 +573,10 @@ __LinesFree(
     uint32_t              mask = SDHCI_PRESENT_COMMAND_INHIBIT;
 
     // A command that uses the DAT lines waits for them too. The engine's
-    // CMD12 does not: it is what ends the data phase that holds them.
+    // CMD12 does not: it is what ends the data phase that holds them. A
+    // tuning command waits for the CMD line only, as in Linux, where
+    // sdhci_send_command adds the DAT lines only for commands with a data
+    // buffer or a busy response. The block before it has arrived by then.
     if (!command->IsStop && (command->HasData || SDResponseHasBusy(command->ResponseType))) {
         mask |= SDHCI_PRESENT_DATA_INHIBIT;
     }
@@ -515,12 +627,18 @@ __WriteDataLineSetup(
             return status;
         }
     }
-    if (!command->HasData) {
+
+    // A tuning command needs the block size too. It needs neither the table
+    // nor the hardware data timeout. The host raises no timeout while it
+    // tunes, and the engine waits SDHCI_TUNING_BLOCK_TIMEOUT_US for each
+    // block.
+    if (!command->HasData && !command->IsTuning) {
         return OS_EOK;
     }
 
     // One 32-bit write of block size and count, which BCM2711 needs. The
-    // SDMA boundary bits of the block size stay zero.
+    // SDMA boundary bits of the block size stay zero. A tuning command reads
+    // one block of BlockSize bytes, which Submit has checked.
     blocks = (request->BlockSize & SDHCI_BLOCK_SIZE_MASK) | (request->BlockCount << SDHCI_BLOCK_COUNT_WORD_SHIFT);
     return SDHCIWrite32(controller, SDHCI_BLOCK_SIZE_COUNT, blocks);
 }
@@ -586,6 +704,19 @@ __EnterTransfer(
     // already be spent.
     state->Phase = SDHCIPhaseTransfer;
     state->DeadlineUs = nowUs + state->Active->DataTimeoutUs;
+}
+
+static void
+__EnterTuningBlock(
+    _In_ SDHCIRequestState_t* state,
+    _In_ uint64_t             nowUs)
+{
+    // The block wait counts from the command write. A polled wait starts
+    // again here, with reads every SDHCI_POLL_FAST_INTERVAL_US.
+    state->Phase = SDHCIPhaseTuningBlock;
+    state->WaitStartUs = nowUs;
+    state->DeadlineUs = nowUs + SDHCI_TUNING_BLOCK_TIMEOUT_US;
+    __LimitToTuningDeadline(state);
 }
 
 static void
@@ -692,6 +823,24 @@ __RecordAutoStopFailure(
 }
 
 static void
+__RecordRemoval(
+    _In_ SDHCIController_t* controller)
+{
+    SDHCIRequestState_t* state = &controller->Request;
+    SDResult_t*          result = &state->Active->Result;
+
+    // The removal decides Status, also after an earlier error of the same
+    // request, because that error most likely came from the card leaving.
+    // A removal during the engine's CMD12 also fails the stop.
+    WARNING("SDHCI %u: card removed while CMD%u ran", controller->Device->Id, state->Command.Opcode);
+    if (state->Command.IsStop && result->StopStatus == OS_EOK) {
+        result->StopStatus = OS_ENOENT;
+    }
+    result->Status = OS_ENOENT;
+    result->TransportErrors |= SD_TRANSPORT_CARD_REMOVED;
+}
+
+static void
 __RecordRequestErrors(
     _In_ SDHCIController_t* controller,
     _In_ uint32_t           errors)
@@ -739,17 +888,30 @@ __CardHoldsBusy(
 }
 
 static bool
+__CardMayBeSending(
+    _In_ const SDHCIRequestState_t* state)
+{
+    // A data command that reached the card may have left it sending or
+    // receiving blocks. Single-block commands (SDStopNone) end by themselves.
+    if (state->Command.HasData) {
+        return state->Active->StopPolicy != SDStopNone && state->Phase != SDHCIPhaseIssue;
+    }
+
+    // A tuning command whose block has not arrived may still have the card
+    // sending it. CMD12 ends that on an MMC device, as Linux's
+    // mmc_send_abort_tuning does after CMD21. Between two tuning commands
+    // the last block has arrived and the card has finished.
+    return state->Command.IsTuning && state->Phase == SDHCIPhaseTuningBlock;
+}
+
+static bool
 __NeedsStopAfterFailure(
     _In_ SDHCIController_t* controller)
 {
     SDHCIRequestState_t* state = &controller->Request;
 
-    // A data command that reached the card may have left it sending or
-    // receiving blocks. Single-block commands (SDStopNone) end by themselves.
     // No new command goes to a host that has failed, or to a removed card.
-    return !state->Command.IsStop && state->Command.HasData &&
-        state->Active->StopPolicy != SDStopNone &&
-        state->Phase != SDHCIPhaseIssue && !SDHCIEventHostFailed(controller) &&
+    return !state->Command.IsStop && __CardMayBeSending(state) && !SDHCIEventHostFailed(controller) &&
         (state->Active->Result.TransportErrors & SD_TRANSPORT_CARD_REMOVED) == 0;
 }
 
@@ -761,10 +923,22 @@ static void
 __CheckIssue(
     _In_ SDHCIController_t* controller)
 {
-    oserr_t status;
+    SDHCIRequestState_t* state = &controller->Request;
+    uint64_t             nowUs;
+    oserr_t              status;
 
     if (!__LinesFree(controller)) {
         return;
+    }
+
+    // The tuning begins right before its first command, once the CMD line
+    // is free. Nothing is written for a tuning request before that.
+    if (state->Command.IsTuning && state->Tuning.State == SDHCITuningIdle) {
+        status = SDHCITuningBegin(controller);
+        if (status != OS_EOK) {
+            __OnRegisterFault(controller);
+            return;
+        }
     }
 
     status = __WriteCommand(controller);
@@ -772,7 +946,13 @@ __CheckIssue(
         __OnRegisterFault(controller);
         return;
     }
-    __EnterResponse(&controller->Request, DDKGetTimeUs(OSTimeSource_MONOTONIC));
+
+    nowUs = DDKGetTimeUs(OSTimeSource_MONOTONIC);
+    if (state->Command.IsTuning) {
+        __EnterTuningBlock(state, nowUs);
+        return;
+    }
+    __EnterResponse(state, nowUs);
 }
 
 static void
@@ -802,6 +982,17 @@ __CheckTransfer(
     }
     if ((seen & SDHCI_INT_TRANSFER_COMPLETE) != 0) {
         __OnTransferComplete(controller);
+    }
+}
+
+static void
+__CheckTuningBlock(
+    _In_ SDHCIController_t* controller)
+{
+    // Only the tuning bit is enabled while tuning runs, so no error bit can
+    // arrive here. A block that does not come ends at the deadline.
+    if ((controller->Request.Seen & SDHCI_INT_TUNING_BLOCK) != 0) {
+        __OnTuningBlock(controller);
     }
 }
 
@@ -858,6 +1049,75 @@ __OnCommandDone(
         __StartStop(controller);
         return;
     }
+    __Finish(controller);
+}
+
+static void
+__OnTuningBlock(
+    _In_ SDHCIController_t* controller)
+{
+    switch (SDHCITuningCheck(controller)) {
+        case SDHCITuningNextBlock:
+            __EnterIssue(&controller->Request, DDKGetTimeUs(OSTimeSource_MONOTONIC));
+            break;
+        case SDHCITuningTuned:
+            __OnTuned(controller);
+            break;
+        default:
+            __OnNoSamplingPoint(controller);
+            break;
+    }
+}
+
+static void
+__OnTuned(
+    _In_ SDHCIController_t* controller)
+{
+    SDRequest_t* request = controller->Request.Active;
+    oserr_t      status;
+
+    // A failed end has marked the controller failed. The usual recovery
+    // still proves the stop.
+    status = SDHCITuningEnd(controller);
+    if (status != OS_EOK) {
+        __OnRegisterFault(controller);
+        return;
+    }
+
+    // The host latched no card change while it tuned. The end looked at the
+    // present state, and a removal it found ends the request as removed.
+    if (!SDHCICardDetectAllowsRequests(controller)) {
+        __OnCardRemoved(controller);
+        return;
+    }
+
+    // The last block has arrived, so the lines are free, and no DMA ran.
+    request->Result.HardwareStopped = true;
+    __Finish(controller);
+}
+
+static void
+__OnNoSamplingPoint(
+    _In_ SDHCIController_t* controller)
+{
+    SDRequest_t* request = controller->Request.Active;
+    oserr_t      status;
+
+    // SDHCITuningCheck has logged it. Clearing the tuning bits returns the
+    // host to its fixed sampling point. The last block has arrived and the
+    // card has finished, so neither a line reset nor a CMD12 is needed, as
+    // in Linux's __sdhci_execute_tuning.
+    status = SDHCITuningAbort(controller);
+    if (status != OS_EOK) {
+        __OnRegisterFault(controller);
+        return;
+    }
+    if (!SDHCICardDetectAllowsRequests(controller)) {
+        __OnCardRemoved(controller);
+        return;
+    }
+    __RecordFailure(controller, OS_EDEVFAULT, 0);
+    request->Result.HardwareStopped = true;
     __Finish(controller);
 }
 
@@ -940,6 +1200,13 @@ __OnDeadline(
     if (state->Phase == SDHCIPhaseTransfer && __CardHoldsBusy(controller)) {
         transport = SD_TRANSPORT_BUSY_TIMEOUT;
     }
+
+    // A tuning block that did not arrive in its own wait is a data timeout.
+    // The host raises no timeout bit while it tunes. When the time for the
+    // whole tuning ran out first, it stays a software deadline.
+    if (state->Phase == SDHCIPhaseTuningBlock && state->DeadlineUs < state->TuningDeadlineUs) {
+        transport = SD_TRANSPORT_DATA_TIMEOUT;
+    }
     __RecordFailure(controller, OS_ETIMEOUT, transport);
     __Recover(controller);
 }
@@ -971,19 +1238,30 @@ static void
 __OnCardRemoved(
     _In_ SDHCIController_t* controller)
 {
-    SDHCIRequestState_t* state = &controller->Request;
-    SDResult_t*          result = &state->Active->Result;
-
-    // The removal decides Status, also after an earlier error of the same
-    // request, because that error most likely came from the card leaving.
-    // A removal during the engine's CMD12 also fails the stop.
-    WARNING("SDHCI %u: card removed while CMD%u ran", controller->Device->Id, state->Command.Opcode);
-    if (state->Command.IsStop && result->StopStatus == OS_EOK) {
-        result->StopStatus = OS_ENOENT;
-    }
-    result->Status = OS_ENOENT;
-    result->TransportErrors |= SD_TRANSPORT_CARD_REMOVED;
+    __RecordRemoval(controller);
     __Recover(controller);
+}
+
+static void
+__AbortTuning(
+    _In_ SDHCIController_t* controller)
+{
+    oserr_t status;
+
+    // A failed abort has marked the controller failed, and the recovery goes
+    // on: the line reset still proves the stop, and no CMD12 follows.
+    status = SDHCITuningAbort(controller);
+    if (status != OS_EOK) {
+        return;
+    }
+
+    // The host latched no card change while it tuned. The abort looked at
+    // the present state. A removal it found decides the result, and keeps
+    // the CMD12 from going to an empty slot.
+    if (!SDHCICardDetectAllowsRequests(controller) &&
+        (controller->Request.Active->Result.TransportErrors & SD_TRANSPORT_CARD_REMOVED) == 0) {
+        __RecordRemoval(controller);
+    }
 }
 
 static void
@@ -996,6 +1274,14 @@ __Recover(
 
     // Diagnostics first, while the registers still show the failure.
     SDHCIDiagnosticsCapture(controller, &diagnostics);
+
+    // A tuning that still runs ends before the line reset, so the tuning
+    // bits are clear and the interrupt enables are normal again for the
+    // CMD12 below. Linux's sdhci_abort_tuning clears the tuning bits first
+    // too.
+    if (controller->Request.Tuning.State == SDHCITuningRunning) {
+        __AbortTuning(controller);
+    }
 
     // Only a finished line reset with no transfer left proves that the DMA
     // engine no longer touches the buffer. Without that proof the buffer must
@@ -1035,6 +1321,9 @@ __CheckPhase(
             break;
         case SDHCIPhaseTransfer:
             __CheckTransfer(controller);
+            break;
+        case SDHCIPhaseTuningBlock:
+            __CheckTuningBlock(controller);
             break;
         default:
             break;

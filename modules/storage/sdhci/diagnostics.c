@@ -36,6 +36,7 @@ __DirectionName(
     switch (direction) {
         case SDDataRead: return "read";
         case SDDataWrite: return "write";
+        case SDDataTuning: return "tuning";
         default: return "no data";
     }
 }
@@ -89,6 +90,13 @@ SDHCIDiagnosticsCapture(
     if (SDHCIAdmaTableFindEntry(&controller->Dma.Table, diagnostics->AdmaAddress, &index) == OS_EOK) {
         diagnostics->AdmaEntry = (int)index;
     }
+
+    // Host control 2 shows how far a tuning got: Execute Tuning and
+    // Sampling Clock Select, before the abort clears them. Tuning runs only
+    // on hosts of version 3.00 or later, which have the register.
+    if (controller->Request.Active->Direction == SDDataTuning) {
+        diagnostics->HostControl2 = SDHCIRead16(controller, SDHCI_HOST_CONTROL2);
+    }
 }
 
 static bool
@@ -136,7 +144,9 @@ SDHCIDiagnosticsReport(
     const SDRequest_t*         request = state->Active;
     uint32_t                   repeats;
 
-    if (!diagnostics->Wanted) {
+    // The end of a tuning can find a card removal after the capture. That
+    // request ends as removed, which request.c has logged.
+    if (!diagnostics->Wanted || !__WantsRecord(&request->Result)) {
         return;
     }
 
@@ -162,6 +172,15 @@ SDHCIDiagnosticsReport(
         controller->Device->Id, state->Command.Opcode, state->Command.Argument,
         __DirectionName(request->Direction), request->BlockCount, request->Result.Status,
         request->Result.TransportErrors, request->Result.StopStatus, repeats);
+
+    // A tuning request moves no data through the ADMA engine, so its second
+    // line shows host control 2 and the tuning blocks that arrived instead.
+    if (request->Direction == SDDataTuning) {
+        ERROR("SDHCI %u: CMD%u interrupt 0x%08x, present 0x%08x, host control 2 0x%04x, %u tuning blocks",
+            controller->Device->Id, state->Command.Opcode, state->Seen, diagnostics->PresentState,
+            diagnostics->HostControl2, state->Tuning.BlockCount);
+        return;
+    }
     ERROR("SDHCI %u: CMD%u interrupt 0x%08x, present 0x%08x, Auto CMD 0x%04x, ADMA state 0x%02x "
         "at 0x%llx (entry %d)",
         controller->Device->Id, state->Command.Opcode, state->Seen, diagnostics->PresentState,

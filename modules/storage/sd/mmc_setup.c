@@ -43,19 +43,28 @@
  *   needs.
  * - The user area and the write cache come next, because they change no bus
  *   setting.
- * - Eight or four data lines come before high speed. MMC has no register
+ * - Eight or four data lines come before the timing. MMC has no register
  *   that says which lines are wired, so the EXT_CSD is read again on the new
- *   lines to check them.
- * - The clock is raised last, after CMD13 has shown that the device is ready
- *   with every change made.
+ *   lines to check them. HS200 needs four or eight lines, so its choice
+ *   depends on the outcome (mmc_select_hs200 in Linux also sets the width
+ *   first).
+ * - One timing is chosen (__TargetTiming): HS200, high speed or default.
+ *   Only the rows of that timing run, the others are skipped.
+ * - At HS200 the host follows the device to HS200 timing at the high speed
+ *   clock, and CMD13 runs there, as in mmc_select_hs200. Before tuning, a
+ *   CRC error of that CMD13 is let pass, and it is the only CMD13 at HS200.
+ * - The clock is raised to the data rate after CMD13 has shown that the
+ *   device is ready with every change made.
+ * - Tuning comes last, at HS200 only. It needs the final clock, and every
+ *   SetBus call drops its result (host.h), so no SetBus call may follow it.
  * - On every bus change the device switches first and the host follows,
  *   because the device changes its lines only after its busy signal.
  *
- * The bus width and high speed steps run only when the device, the host and
- * the setup options allow them. A failure there fails setup with a result
- * that names the feature (SDCardSetupBusWidthFailed or
- * SDCardSetupHighSpeedFailed), so the caller can set the device up again
- * without it.
+ * The bus width and timing steps run only when the device, the host and the
+ * setup options allow them. A failure there fails setup with a result that
+ * names the feature (SDCardSetupBusWidthFailed or SDCardSetupTimingFailed),
+ * so the caller can set the device up again without it. A failed HS200 part
+ * therefore leads to a setup at high speed.
  *
  * A CMD6 in MMC carries no data. The device answers R1b and holds DAT0 low
  * while it changes the EXT_CSD byte, and the host completes the request once
@@ -102,6 +111,15 @@
 // works, because 0 deselects every device. Linux uses 1 as well.
 #define __RELATIVE_ADDRESS 0x0001U
 
+// Longest time the whole tuning at HS200 may take. An SDHCI host that
+// follows Linux sends at most 40 tuning commands (MAX_TUNING_LOOP in
+// drivers/mmc/host/sdhci.c) and waits up to 50 ms for each tuning block
+// (sdhci_send_tuning). 40 times 50 ms is 2 s. A tuning that works takes far
+// less, because each block arrives within microseconds.
+#define __TUNING_COMMANDS_MAXIMUM 40U
+#define __TUNING_BLOCK_WAIT_US    50000U
+#define __TUNING_TIMEOUT_US       (__TUNING_COMMANDS_MAXIMUM * __TUNING_BLOCK_WAIT_US)
+
 // Rows of g_setupSteps, in table order. GoTo verdicts use these names.
 enum __SetupStep {
     __StepBusSetup,
@@ -121,12 +139,16 @@ enum __SetupStep {
     __StepBusWidthStatus,
     __StepHostBusWidth,
     __StepExtCsdCheck,
+    __StepHs200Switch,
+    __StepHs200HostTiming,
+    __StepHs200Status,
     __StepHighSpeedSwitch,
     __StepHighSpeedStatus,
-    __StepHostTiming,
+    __StepHighSpeedHostTiming,
     __StepStatus,
     __StepWriteProtect,
     __StepDataClock,
+    __StepTuning,
     __StepCount
 };
 
@@ -162,6 +184,27 @@ __SwitchTimeoutUs(
         timeoutMs = __SWITCH_MAXIMUM_MS;
     }
     return timeoutMs * 1000U;
+}
+
+// Highest clock of a timing on this device. Default timing allows 26 MHz.
+// High speed allows 52 MHz when DEVICE_TYPE lists HS_52, and 26 MHz for a
+// device that lists only HS_26. HS200 allows 200 MHz.
+static uint32_t
+__TimingClockHz(
+    _In_ const SDCard_t*  card,
+    _In_ enum SDBusTiming timing)
+{
+    switch (timing) {
+        case SDBusTimingMmcHs200:
+            return SD_CARD_MMC_HS200_CLOCK_HZ;
+        case SDBusTimingHighSpeed:
+            if ((card->MMCRegisters.ExtCsd.DeviceType & MMC_DEVICE_TYPE_HS_52) != 0) {
+                return SD_CARD_MMC_HIGH_SPEED_CLOCK_HZ;
+            }
+            return SD_CARD_MMC_DEFAULT_SPEED_CLOCK_HZ;
+        default:
+            return SD_CARD_MMC_DEFAULT_SPEED_CLOCK_HZ;
+    }
 }
 
 // Fills in CMD6 SWITCH, which writes value into EXT_CSD byte index. The
@@ -652,7 +695,7 @@ __HostBusWidthStart(
 // that lists the widths a device was wired for, so this read is the check.
 // A line that is not wired, or wired badly, gives a data CRC error or bytes
 // that differ from the first copy.
-// - The read only fields equal the first copy: go on with high speed.
+// - The read only fields equal the first copy: go on with the timing.
 // - A difference (WARNING) or any error: fail.
 static SDStart_t
 __ExtCsdCheckStart(
@@ -689,24 +732,174 @@ __ExtCsdCheckFinish(
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// High speed.
+// Timing choice.
 
-// Whether setup may switch to high speed: DEVICE_TYPE lists high speed at 26
-// or 52 MHz, the host supports high speed, and the setup options do not
-// limit the timing.
+// Whether setup may switch to HS200. The host lists it and the setup options
+// do not block it (SDSetupTimingAllowed), and DEVICE_TYPE lists HS200 at
+// 1.8 V. The bus must also be in the state HS200 needs, because no later
+// step changes it:
+// - Four or eight data lines after the width part. HS200 has no one-line
+//   mode.
+// - Lines that signal at 1.8 V (SDCard_t.Signal). Setup has no voltage
+//   switch, so this holds only on a host that lists 1.8 V alone. A host that
+//   lists both voltages starts at 3.3 V and stays below HS200. In a later
+//   design such a host would switch the lines to 1.8 V at this point, as
+//   mmc_select_hs200 in Linux does before its CMD6.
+static bool
+__Hs200Allowed(
+    _In_ const SDCard_t* card)
+{
+    if (!SDSetupTimingAllowed(card, SDBusTimingMmcHs200)) {
+        return false;
+    }
+    if ((card->MMCRegisters.ExtCsd.DeviceType & MMC_DEVICE_TYPE_HS200_1_8V) == 0) {
+        return false;
+    }
+    if (card->Width != SDBusWidth4 && card->Width != SDBusWidth8) {
+        return false;
+    }
+    return card->Signal == SDBusSignal180;
+}
+
+// Whether setup may switch to high speed: the host lists it and the setup
+// options do not block it (SDSetupTimingAllowed), and DEVICE_TYPE lists high
+// speed at 26 or 52 MHz.
 static bool
 __HighSpeedAllowed(
     _In_ const SDCard_t* card)
 {
-    return (card->MMCRegisters.ExtCsd.DeviceType & (MMC_DEVICE_TYPE_HS_26 | MMC_DEVICE_TYPE_HS_52)) != 0 &&
-           (card->Host->Limits.Flags & SD_HOST_FLAG_HIGH_SPEED) != 0 &&
-           card->Setup.Options.TimingLimit == SDCardTimingLimitNone;
+    return SDSetupTimingAllowed(card, SDBusTimingHighSpeed) &&
+           (card->MMCRegisters.ExtCsd.DeviceType & (MMC_DEVICE_TYPE_HS_26 | MMC_DEVICE_TYPE_HS_52)) != 0;
 }
 
-// CMD6 SWITCH of HS_TIMING to high speed. Runs only when high speed is
-// allowed (__HighSpeedAllowed). Otherwise this step and the other high speed
-// steps are skipped. From here on, a failed command fails setup with
-// SDCardSetupHighSpeedFailed. Fails on any error.
+// Timing that setup switches the device to. The timings are checked from
+// the fastest down, and the first one allowed wins: HS200, then high speed,
+// then default timing, which needs no switch. Each row of a timing switch
+// runs only when its timing is the one returned here, so a later timing such
+// as HS400 or DDR52 is one more check in this function. The answer stays the
+// same while those rows run, because the width and the signaling voltage are
+// settled before the first of them.
+static enum SDBusTiming
+__TargetTiming(
+    _In_ const SDCard_t* card)
+{
+    if (__Hs200Allowed(card)) {
+        return SDBusTimingMmcHs200;
+    }
+    if (__HighSpeedAllowed(card)) {
+        return SDBusTimingHighSpeed;
+    }
+    return SDBusTimingDefault;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// HS200.
+//
+// The rows follow mmc_select_hs200 in Linux, which also runs the width part
+// first: CMD6 of HS_TIMING, then the host switches to HS200 timing at the
+// high speed clock, then CMD13. The clock goes to 200 MHz in the data clock
+// row, and tuning runs after it as the last row, the order of
+// mmc_select_timing and mmc_hs200_tuning in mmc_init_card.
+
+// CMD6 SWITCH of HS_TIMING to HS200, with driver strength 0 in the upper
+// bits (MMC_HS_TIMING_DRIVER_SHIFT). Runs only when HS200 is the target
+// timing (__TargetTiming). Otherwise this step and the other HS200 steps are
+// skipped. From here on, a failed command fails setup with
+// SDCardSetupTimingFailed for HS200. The slot then blocks HS200, and the
+// next setup uses high speed. The busy timeout is GENERIC_CMD6_TIME, as in
+// Linux. Fails on any error.
+static SDStart_t
+__Hs200SwitchStart(
+    _In_ void*        context,
+    _In_ SDRequest_t* request)
+{
+    SDCard_t* card = context;
+    uint8_t   value;
+
+    if (__TargetTiming(card) != SDBusTimingMmcHs200) {
+        return SDStartSkip();
+    }
+    SDSetupBeginTimingPart(card, SDBusTimingMmcHs200);
+    value = (uint8_t)(MMC_HS_TIMING_HS200 | (MMC_DRIVER_STRENGTH_DEFAULT << MMC_HS_TIMING_DRIVER_SHIFT));
+    __PrepareSwitch(card, request, MMC_EXT_CSD_HS_TIMING, value, __SwitchTimeoutUs(card, 0, 0));
+    return SDStartSubmit();
+}
+
+// Host HS200 timing. No command. The device has switched, so the host
+// follows with HS200 timing and raises the clock to the high speed rate
+// (__TimingClockHz), within the limits of SDSetupDataClockLimit. Linux does
+// the same before its CMD13, because some devices do not answer CMD13
+// reliably at the setup clock once they run at HS200. The full 200 MHz comes
+// in the data clock row. A failure leaves device and host at different
+// timings. Setup then fails as a host failure, and the device must be set
+// up again from power off.
+static SDStart_t
+__Hs200HostTimingStart(
+    _In_ void*        context,
+    _In_ SDRequest_t* request)
+{
+    SDCard_t* card = context;
+    uint32_t  clockHz;
+    oserr_t   oserr;
+
+    (void)request;
+    if (__TargetTiming(card) != SDBusTimingMmcHs200) {
+        return SDStartSkip();
+    }
+    clockHz = SDSetupDataClockLimit(card, __TimingClockHz(card, SDBusTimingHighSpeed));
+    oserr = SDSetupSetBus(card, clockHz, card->Width, SDBusTimingMmcHs200, SDBusPowerOn);
+    if (oserr != OS_EOK) {
+        return SDStartFail(oserr);
+    }
+    TRACE("MMC: device and host use HS200 timing at %u Hz", card->ClockHz);
+    return SDStartNoCommand();
+}
+
+// CMD13 SEND_STATUS after the switch of HS_TIMING, at HS200 timing and the
+// high speed clock. This is the only CMD13 at HS200 (see
+// __FinalStatusStart). The host is not tuned yet and samples the response
+// at its untuned point, so a CRC error of the response alone proves nothing
+// about the switch. Linux lets it pass (mmc_switch_status(card, false) in
+// mmc_select_hs200), with the comment "If there really is a problem, we
+// would expect tuning will fail".
+// - Only a command CRC error (OS_EDEVFAULT with TransportErrors equal to
+//   SD_TRANSPORT_COMMAND_CRC): WARNING, and go on. Tuning decides.
+// - Otherwise as SDSetupStatusFinish: SWITCH_ERROR, another state than
+//   transfer, a timeout or any other error fails the HS200 part.
+static SDStart_t
+__Hs200StatusStart(
+    _In_ void*        context,
+    _In_ SDRequest_t* request)
+{
+    SDCard_t* card = context;
+
+    if (__TargetTiming(card) != SDBusTimingMmcHs200) {
+        return SDStartSkip();
+    }
+    SDCardPrepareStatus(card, request);
+    return SDStartSubmit();
+}
+
+static SDVerdict_t
+__Hs200StatusFinish(
+    _In_ void*             context,
+    _In_ const SDResult_t* result)
+{
+    if (result->Status == OS_EDEVFAULT && result->TransportErrors == SD_TRANSPORT_COMMAND_CRC) {
+        WARNING("MMC: the CMD13 after the switch to HS200 had a CRC error before tuning, going on to tuning");
+        return SDVerdictNext();
+    }
+    return SDSetupStatusFinish(context, result);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// High speed.
+
+// CMD6 SWITCH of HS_TIMING to high speed. Runs only when high speed is the
+// target timing (__TargetTiming), so not when HS200 was chosen. Otherwise
+// this step and the other high speed steps are skipped. From here on, a
+// failed command fails setup with SDCardSetupTimingFailed for high speed.
+// Fails on any error.
 static SDStart_t
 __HighSpeedSwitchStart(
     _In_ void*        context,
@@ -714,10 +907,10 @@ __HighSpeedSwitchStart(
 {
     SDCard_t* card = context;
 
-    if (!__HighSpeedAllowed(card)) {
+    if (__TargetTiming(card) != SDBusTimingHighSpeed) {
         return SDStartSkip();
     }
-    card->Setup.Part = SDCardSetupPartHighSpeed;
+    SDSetupBeginTimingPart(card, SDBusTimingHighSpeed);
     __PrepareSwitch(card, request, MMC_EXT_CSD_HS_TIMING, MMC_HS_TIMING_HIGH_SPEED, __SwitchTimeoutUs(card, 0, 0));
     return SDStartSubmit();
 }
@@ -732,20 +925,21 @@ __HighSpeedStatusStart(
 {
     SDCard_t* card = context;
 
-    if (!__HighSpeedAllowed(card)) {
+    if (__TargetTiming(card) != SDBusTimingHighSpeed) {
         return SDStartSkip();
     }
     SDCardPrepareStatus(card, request);
     return SDStartSubmit();
 }
 
-// Host timing. No command. Switches the host to high-speed timing, still at
-// the setup clock and with the current bus width. The clock is raised only
-// in the last step, after CMD13. The device has already switched, so a
-// failure leaves device and host at different timings. Setup then fails as
-// a host failure, and the device must be set up again from power off.
+// Host high speed timing. No command. Switches the host to high-speed
+// timing, still at the setup clock and with the current bus width. The clock
+// is raised in the data clock step, after CMD13. The device has already
+// switched, so a failure leaves device and host at different timings. Setup
+// then fails as a host failure, and the device must be set up again from
+// power off.
 static SDStart_t
-__HostTimingStart(
+__HighSpeedHostTimingStart(
     _In_ void*        context,
     _In_ SDRequest_t* request)
 {
@@ -753,7 +947,7 @@ __HostTimingStart(
     oserr_t   oserr;
 
     (void)request;
-    if (!__HighSpeedAllowed(card)) {
+    if (__TargetTiming(card) != SDBusTimingHighSpeed) {
         return SDStartSkip();
     }
     oserr = SDSetupSetBus(card, card->ClockHz, card->Width, SDBusTimingHighSpeed, SDBusPowerOn);
@@ -765,25 +959,91 @@ __HostTimingStart(
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Final clock.
+// Final status and clock.
 
-// Data clock. No command. Raises the clock from the setup rate to the data
-// rate (SDSetupDataClockStart). At default timing the standard allows
-// 26 MHz. At high speed it is 52 MHz when DEVICE_TYPE lists HS_52, and
-// 26 MHz for a device that lists only HS_26.
+// CMD13 SEND_STATUS (SDSetupStatusStart) with every change made. Skipped at
+// HS200: the CMD13 after the switch to HS200 has just checked the device at
+// the same timing and clock, and a second one before tuning could fail on a
+// CRC error that tuning would fix. Linux sends no second CMD13 there either.
+static SDStart_t
+__FinalStatusStart(
+    _In_ void*        context,
+    _In_ SDRequest_t* request)
+{
+    SDCard_t* card = context;
+
+    if (card->Timing == SDBusTimingMmcHs200) {
+        return SDStartSkip();
+    }
+    return SDSetupStatusStart(card, request);
+}
+
+// Data clock. No command. Raises the clock to the data rate of the timing
+// the device runs at (__TimingClockHz), within the limits of
+// SDSetupDataClockStart: 26 MHz at default timing, 52 or 26 MHz at high
+// speed and 200 MHz at HS200. This is the last SetBus call of setup. At
+// HS200 the tuning step follows, and SetBus would drop its result.
 static SDStart_t
 __DataClockStart(
     _In_ void*        context,
     _In_ SDRequest_t* request)
 {
     SDCard_t* card = context;
-    uint32_t  timingClockHz = SD_CARD_MMC_DEFAULT_SPEED_CLOCK_HZ;
 
     (void)request;
-    if (card->Timing == SDBusTimingHighSpeed && (card->MMCRegisters.ExtCsd.DeviceType & MMC_DEVICE_TYPE_HS_52) != 0) {
-        timingClockHz = SD_CARD_MMC_HIGH_SPEED_CLOCK_HZ;
+    return SDSetupDataClockStart(card, __TimingClockHz(card, card->Timing));
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Tuning.
+
+// CMD21 SEND_TUNING_BLOCK, sent as one tuning request (SDDataTuning in
+// host.h). Only at HS200, and skipped at every other timing. The host sends
+// CMD21 as often as it needs, checks each block itself and completes the
+// request once. The tuning block is 128 bytes on eight lines and 64 bytes on
+// four. Tuning runs at the final clock, after the data clock step, as
+// mmc_hs200_tuning runs after mmc_select_timing in Linux.
+// - Success: the host samples at its tuned point, and setup ends with the
+//   device ready.
+// - OS_ETIMEOUT (a block did not arrive) or OS_EDEVFAULT (the host found no
+//   sampling point): fail. The HS200 part began with the CMD6, so setup
+//   ends with SDCardSetupTimingFailed for HS200.
+// Only the status counts. The host does not deliver the responses of the
+// tuning commands (host.h), because it read each of them at a sampling point
+// it was still trying out. Linux does not look at them either.
+static SDStart_t
+__TuningStart(
+    _In_ void*        context,
+    _In_ SDRequest_t* request)
+{
+    SDCard_t* card = context;
+
+    if (card->Timing != SDBusTimingMmcHs200) {
+        return SDStartSkip();
     }
-    return SDSetupDataClockStart(card, timingClockHz);
+    SDSetupPrepareCommand(card, request, MMC_CMD_SEND_TUNING_BLOCK_HS200, 0, SDResponseR1);
+    request->Direction = SDDataTuning;
+    request->StopPolicy = SDStopNone;
+    request->BlockSize = MMC_TUNING_BLOCK_SIZE_4_LINES;
+    if (card->Width == SDBusWidth8) {
+        request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;
+    }
+    request->BlockCount = 1;
+    request->DataTimeoutUs = __TUNING_TIMEOUT_US;
+    return SDStartSubmit();
+}
+
+static SDVerdict_t
+__TuningFinish(
+    _In_ void*             context,
+    _In_ const SDResult_t* result)
+{
+    (void)context;
+    if (result->Status != OS_EOK) {
+        return SDVerdictFail(result->Status);
+    }
+    TRACE("MMC: the host has tuned its sampling point for HS200");
+    return SDVerdictNext();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -793,32 +1053,40 @@ __DataClockStart(
 // functions are shared with SD setup (setup.h). The last CMD13
 // (SDSetupStatusFinish) confirms that the device is in the transfer state
 // and ready for data. A failure there counts against the last feature that
-// changed the bus (SDCardSetupPart).
+// changed the bus (SDCardSetupPart). At HS200 the CMD13 after the switch is
+// the last one, and the final CMD13 row is skipped (__FinalStatusStart).
+//
+// Tuning must stay the last row. Every SetBus call drops the tuning result
+// (host.h), so no row with a SetBus call may come after it.
 
 static const SDStep_t g_setupSteps[] = {
-    [__StepBusSetup]           = { "bus setup",                          __BusSetupStart,           NULL },
-    [__StepGoIdle]             = { "CMD0 GO_IDLE_STATE",                 SDSetupGoIdleStart,        SDSetupGoIdleFinish },
-    [__StepOperatingCondition] = { "CMD1 SEND_OP_COND",                  __OperatingConditionStart, __OperatingConditionFinish },
-    [__StepIdentify]           = { "CMD2 ALL_SEND_CID",                  SDSetupIdentifyStart,      SDSetupIdentifyFinish },
-    [__StepRelativeAddress]    = { "CMD3 SET_RELATIVE_ADDR",             __RelativeAddressStart,    SDSetupAcceptedFinish },
-    [__StepCardData]           = { "CMD9 SEND_CSD",                      SDSetupCardDataStart,      __CardDataFinish },
-    [__StepSelect]             = { "CMD7 SELECT_CARD",                   SDSetupSelectStart,        SDSetupAcceptedFinish },
-    [__StepBlockLength]        = { "CMD16 SET_BLOCKLEN",                 SDSetupBlockLengthStart,   SDSetupAcceptedFinish },
-    [__StepExtCsd]             = { "CMD8 SEND_EXT_CSD",                  __ExtCsdStart,             __ExtCsdFinish },
-    [__StepPartitionSwitch]    = { "CMD6 SWITCH PARTITION_CONFIG",       __PartitionSwitchStart,    SDSetupAcceptedFinish },
-    [__StepPartitionStatus]    = { "CMD13 after PARTITION_CONFIG",       __PartitionStatusStart,    __PartitionStatusFinish },
-    [__StepCacheSwitch]        = { "CMD6 SWITCH CACHE_CTRL",             __CacheSwitchStart,        SDSetupAcceptedFinish },
-    [__StepCacheStatus]        = { "CMD13 after CACHE_CTRL",             __CacheStatusStart,        __CacheStatusFinish },
-    [__StepBusWidthSwitch]     = { "CMD6 SWITCH BUS_WIDTH",              __BusWidthSwitchStart,     SDSetupAcceptedFinish },
-    [__StepBusWidthStatus]     = { "CMD13 after BUS_WIDTH",              __BusWidthStatusStart,     SDSetupStatusFinish },
-    [__StepHostBusWidth]       = { "host bus width",                     __HostBusWidthStart,       NULL },
-    [__StepExtCsdCheck]        = { "CMD8 SEND_EXT_CSD on the new width", __ExtCsdCheckStart,        __ExtCsdCheckFinish },
-    [__StepHighSpeedSwitch]    = { "CMD6 SWITCH HS_TIMING",              __HighSpeedSwitchStart,    SDSetupAcceptedFinish },
-    [__StepHighSpeedStatus]    = { "CMD13 after HS_TIMING",              __HighSpeedStatusStart,    SDSetupStatusFinish },
-    [__StepHostTiming]         = { "host timing",                        __HostTimingStart,         NULL },
-    [__StepStatus]             = { "CMD13 SEND_STATUS",                  SDSetupStatusStart,        SDSetupStatusFinish },
-    [__StepWriteProtect]       = { "write protect",                      SDSetupWriteProtectStart,  NULL },
-    [__StepDataClock]          = { "data clock",                         __DataClockStart,          NULL },
+    [__StepBusSetup]            = { "bus setup",                          __BusSetupStart,            NULL },
+    [__StepGoIdle]              = { "CMD0 GO_IDLE_STATE",                 SDSetupGoIdleStart,         SDSetupGoIdleFinish },
+    [__StepOperatingCondition]  = { "CMD1 SEND_OP_COND",                  __OperatingConditionStart,  __OperatingConditionFinish },
+    [__StepIdentify]            = { "CMD2 ALL_SEND_CID",                  SDSetupIdentifyStart,       SDSetupIdentifyFinish },
+    [__StepRelativeAddress]     = { "CMD3 SET_RELATIVE_ADDR",             __RelativeAddressStart,     SDSetupAcceptedFinish },
+    [__StepCardData]            = { "CMD9 SEND_CSD",                      SDSetupCardDataStart,       __CardDataFinish },
+    [__StepSelect]              = { "CMD7 SELECT_CARD",                   SDSetupSelectStart,         SDSetupAcceptedFinish },
+    [__StepBlockLength]         = { "CMD16 SET_BLOCKLEN",                 SDSetupBlockLengthStart,    SDSetupAcceptedFinish },
+    [__StepExtCsd]              = { "CMD8 SEND_EXT_CSD",                  __ExtCsdStart,              __ExtCsdFinish },
+    [__StepPartitionSwitch]     = { "CMD6 SWITCH PARTITION_CONFIG",       __PartitionSwitchStart,     SDSetupAcceptedFinish },
+    [__StepPartitionStatus]     = { "CMD13 after PARTITION_CONFIG",       __PartitionStatusStart,     __PartitionStatusFinish },
+    [__StepCacheSwitch]         = { "CMD6 SWITCH CACHE_CTRL",             __CacheSwitchStart,         SDSetupAcceptedFinish },
+    [__StepCacheStatus]         = { "CMD13 after CACHE_CTRL",             __CacheStatusStart,         __CacheStatusFinish },
+    [__StepBusWidthSwitch]      = { "CMD6 SWITCH BUS_WIDTH",              __BusWidthSwitchStart,      SDSetupAcceptedFinish },
+    [__StepBusWidthStatus]      = { "CMD13 after BUS_WIDTH",              __BusWidthStatusStart,      SDSetupStatusFinish },
+    [__StepHostBusWidth]        = { "host bus width",                     __HostBusWidthStart,        NULL },
+    [__StepExtCsdCheck]         = { "CMD8 SEND_EXT_CSD on the new width", __ExtCsdCheckStart,         __ExtCsdCheckFinish },
+    [__StepHs200Switch]         = { "CMD6 SWITCH HS_TIMING to HS200",     __Hs200SwitchStart,         SDSetupAcceptedFinish },
+    [__StepHs200HostTiming]     = { "host HS200 timing",                  __Hs200HostTimingStart,     NULL },
+    [__StepHs200Status]         = { "CMD13 after HS_TIMING to HS200",     __Hs200StatusStart,         __Hs200StatusFinish },
+    [__StepHighSpeedSwitch]     = { "CMD6 SWITCH HS_TIMING",              __HighSpeedSwitchStart,     SDSetupAcceptedFinish },
+    [__StepHighSpeedStatus]     = { "CMD13 after HS_TIMING",              __HighSpeedStatusStart,     SDSetupStatusFinish },
+    [__StepHighSpeedHostTiming] = { "host high speed timing",             __HighSpeedHostTimingStart, NULL },
+    [__StepStatus]              = { "CMD13 SEND_STATUS",                  __FinalStatusStart,         SDSetupStatusFinish },
+    [__StepWriteProtect]        = { "write protect",                      SDSetupWriteProtectStart,   NULL },
+    [__StepDataClock]           = { "data clock",                         __DataClockStart,           NULL },
+    [__StepTuning]              = { "CMD21 SEND_TUNING_BLOCK",            __TuningStart,              __TuningFinish },
 };
 
 // The rows are placed by their enum value, so the table and the enum cannot

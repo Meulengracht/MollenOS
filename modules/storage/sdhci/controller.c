@@ -286,13 +286,19 @@ __ConfigureHost(
 {
     oserr_t status;
 
-    // Check the host before touching it. The DMA format decides the ADMA2
-    // select bits that the reset restore writes to host control 1.
+    // Check the host before touching it. The board hooks set and report the
+    // signaling voltage only for a host the engine can run, and before the
+    // limits publish it. The DMA format decides the ADMA2 select bits that
+    // the reset restore writes to host control 1.
     status = SDHCICapabilitiesRead(controller);
     if (status != OS_EOK) {
         return status;
     }
     status = SDHCICapabilitiesCheckHost(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = SDHCICapabilitiesSelectSignal(controller);
     if (status != OS_EOK) {
         return status;
     }
@@ -302,14 +308,18 @@ __ConfigureHost(
         return status;
     }
 
-    // The bus settings start as "everything off". The reset then stops
-    // whatever firmware left running before any DMA address is installed.
+    // The bus settings start as "everything off", at the voltage the slot
+    // signals at. Host control 2 starts as a full reset leaves it, at 3.3 V,
+    // and card power on sets the 1.8 V bit for a slot at 1.8 V. The reset
+    // then stops whatever firmware left running before any DMA address is
+    // installed.
     controller->Bus.Settings.ClockHz = 0;
     controller->Bus.Settings.Width = SDBusWidth1;
     controller->Bus.Settings.Timing = SDBusTimingDefault;
     controller->Bus.Settings.Power = SDBusPowerOff;
     controller->Bus.Settings.Device = SDBusDeviceSd;
-    controller->Bus.SignalVoltage = SDHCISignalVoltage330;
+    controller->Bus.Settings.Signal = controller->Capabilities.Signal;
+    controller->Bus.Signal = SDBusSignal330;
     return SDHCIBusResetAndRestore(controller);
 }
 

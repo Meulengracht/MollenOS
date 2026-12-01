@@ -23,10 +23,11 @@
  * CMD1. Because it runs only after the SD setup found no SD card, an SD card
  * never sees an MMC command. It ends with a selected MMC device in the
  * transfer state, on its user area with the write cache off. It switches to
- * eight or four data lines and to high speed when the device, the host and
- * the setup options allow them. The device then runs at default timing (at
- * most 26 MHz) or at high speed (at most 52 MHz, or 26 MHz on a device that
- * offers only that).
+ * eight or four data lines and to the fastest timing that the device, the
+ * host, the setup options and the bus allow. The device then runs at default
+ * timing (at most 26 MHz), at high speed (at most 52 MHz, or 26 MHz on a
+ * device that offers only that) or at HS200 (at most 200 MHz, on four or
+ * eight lines at 1.8 V, with the host's sampling point tuned last).
  *
  * Setup fills the same SDCard_t as SD setup, with SDCard_t.Kind set to
  * SDCardKindMmc and the MMC register fields filled in. It reports through
@@ -36,8 +37,11 @@
  * card nor an MMC device.
  *
  * Only devices that follow system specification 4.0 or later are supported,
- * because only they have an EXT_CSD. Boot partitions, RPMB, DDR, HS200,
- * HS400 and 1.8 V signaling are out of scope.
+ * because only they have an EXT_CSD. Boot partitions, RPMB, DDR, HS400 and a
+ * switch to 1.8 V signaling are out of scope. A device in a slot whose I/O
+ * supply is fixed at 1.8 V works: its host lists only 1.8 V, and setup
+ * signals at 1.8 V from the start (SDCard_t.Signal). Only such a slot can
+ * reach HS200, because setup cannot switch a 3.3 V bus to 1.8 V.
  */
 
 #ifndef __MMC_SETUP_H__

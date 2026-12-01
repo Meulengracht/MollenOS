@@ -83,9 +83,10 @@ enum SDHCIDmaEngineType {
  * capability registers and the engine has applied the board values.
  *
  * The variant fills this in with InterpretCapabilities. The engine then
- * applies the input clock and the board values from the board hooks, rejects
- * hosts it cannot run and derives SDHostLimits_t from it, together with what
- * the engine itself implements (capabilities.h).
+ * applies the input clock, the board values and the signaling voltage from
+ * the board hooks, rejects hosts it cannot run and derives SDHostLimits_t
+ * from it, together with what the engine itself implements
+ * (capabilities.h).
  */
 typedef struct SDHCICapabilities {
     // Specification version, SDHCI_SPEC_* (host version bits 7:0).
@@ -102,10 +103,21 @@ typedef struct SDHCICapabilities {
     uint32_t MaximumBlockSize;
     // SD_HOST_BUS_WIDTH_* bits the slot is wired for.
     uint32_t BusWidths;
-    // SDHCI_CAPS_VOLTAGE_* bits for the bus voltages the host can select.
+    // SDHCI_CAPS_VOLTAGE_* bits for the card supply voltages the host can
+    // select in the power control register. They say nothing about the
+    // voltage the lines signal at (Signal).
     uint32_t Voltages;
     // SD_HOST_FLAG_* bits for SDHostLimits_t.Flags.
     uint32_t HostFlags;
+    // SD_HOST_TIMING_* bits for SDHostLimits_t.Timings: the bus timings the
+    // host supports. The engine adds SD_HOST_TIMING_DEFAULT. It removes
+    // SD_HOST_TIMING_MMC_HS200 when the board does not allow it or the slot
+    // does not signal at 1.8 V (see SDHCICapabilitiesDeriveLimits).
+    uint32_t Timings;
+    // Voltage the slot's lines signal at. Not set by the variant. The engine
+    // asks the board hooks for it (SDHCICapabilitiesSelectSignal) and
+    // publishes it as the one bit of SDHostLimits_t.SignalVoltages.
+    enum SDBusSignal Signal;
     // Highest device address the bus between host and memory can carry
     // (inclusive). UINT64_MAX when only the ADMA2 format limits it.
     uint64_t DmaAddressLimit;

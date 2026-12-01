@@ -45,6 +45,7 @@ add_module_target(sdhci ""
     pci.c
     platform.c
     request.c
+    tuning.c
     worker.c
     variants/bcm2711.c
     variants/bcm2712.c

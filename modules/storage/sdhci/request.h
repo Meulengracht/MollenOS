@@ -17,8 +17,9 @@
  * SDHCI engine, command execution and recovery. request.c runs one
  * SDRequest_t at a time through the phases below, and decides how to recover
  * after a failed command. The line reset that proves the stop is in bus.c
- * (SDHCIBusResetLines), and the record of the failure in diagnostics.c. See
- * the overview at the top of request.c for the life of one request.
+ * (SDHCIBusResetLines), the record of the failure in diagnostics.c, and the
+ * register steps of a tuning request in tuning.c. See the overview at the
+ * top of request.c for the life of one request.
  */
 
 #ifndef __SDHCI_REQUEST_H__
@@ -27,6 +28,7 @@
 #include <os/osdefs.h>
 #include "../sd/host.h"
 #include "diagnostics.h"
+#include "tuning.h"
 #include "types.h"
 #include "worker.h"
 
@@ -44,8 +46,8 @@
 /**
  * What the accepted request waits for. Every phase ends in one of three
  * ways: the event it waits for, an error, or its deadline. A stop request
- * (SDHostOperations_t.Stop) also ends the three waiting phases of the
- * request's own command.
+ * (SDHostOperations_t.Stop) also ends the waiting phases of the request's
+ * own command.
  */
 enum SDHCIRequestPhase {
     // No request is accepted.
@@ -58,7 +60,12 @@ enum SDHCIRequestPhase {
     SDHCIPhaseResponse,
     // Response read. Waiting for transfer complete, which ends the data
     // phase or the card busy after an R1b response.
-    SDHCIPhaseTransfer
+    SDHCIPhaseTransfer,
+    // Tuning command written. Waiting for Buffer Read Ready
+    // (SDHCI_INT_TUNING_BLOCK), which says the host has received the tuning
+    // block. A tuning command has no Response or Transfer phase: the host
+    // signals neither while it tunes.
+    SDHCIPhaseTuningBlock
 };
 
 /**
@@ -76,14 +83,17 @@ typedef struct SDHCICommand {
     bool                HasData;
     // The command is the engine's CMD12.
     bool                IsStop;
+    // The command is a tuning command (SDDataTuning). Its block goes to the
+    // host's own buffer, where the host checks it, so HasData is false.
+    bool                IsTuning;
 } SDHCICommand_t;
 
 /**
  * @brief Request state of one controller. Worker only.
  *
  * Active is NULL and Phase is SDHCIPhaseIdle while no request is accepted.
- * Everything from Command to TransferDone describes the accepted request and
- * is set again when the next one is accepted.
+ * Everything from Command to Tuning describes the accepted request and is
+ * set again when the next one is accepted.
  */
 typedef struct SDHCIRequestState {
     SDRequest_t*           Active;
@@ -107,6 +117,11 @@ typedef struct SDHCIRequestState {
     bool                   CancelRequested;
     // Transfer complete was seen for the request's own data command.
     bool                   TransferDone;
+    // For a tuning request: when the whole tuning must have ended,
+    // DataTimeoutUs after the request was accepted.
+    uint64_t               TuningDeadlineUs;
+    // For a tuning request: the run of the tuning procedure (tuning.h).
+    SDHCITuning_t          Tuning;
     // Kept across requests, see SDHCIDiagnosticsReport (diagnostics.h).
     SDHCIErrorLog_t        ErrorLog;
 } SDHCIRequestState_t;
@@ -120,7 +135,9 @@ typedef struct SDHCIRequestState {
  * name), an unconfigured controller or one without its interrupt
  * (OS_EINVALPARAMS), another accepted request (OS_EBUSY), a failed
  * controller (OS_EDEVFAULT), the request fields against host.h and
- * SDHostLimits_t (OS_EINVALPARAMS), card presence when the slot has card
+ * SDHostLimits_t (OS_EINVALPARAMS), with the rules of SDDataTuning for a
+ * tuning request (the bus must run at a timing that needs tuning), card
+ * presence when the slot has card
  * detect (OS_ENOENT when the present state shows no card, when the card
  * layer knows no card, or while a removal waits to be reported, see
  * event.h), and the ADMA table build for a data command (OS_EINVALPARAMS).
@@ -136,8 +153,8 @@ SDHCIRequestSubmit(
 /**
  * @brief Implements SDHostOperations_t.Stop. See host.h for the contract.
  *
- * Only marks the request. The worker's next step resets the lines, proves
- * the stop and completes it with OS_ECANCELLED. Once the request's own
+ * Only marks the request. The worker's next step ends a tuning that runs,
+ * resets the lines, proves the stop and completes it with OS_ECANCELLED. Once the request's own
  * command has finished and only the engine's CMD12 is left, the request is
  * already stopping and its result stays as it is.
  */
@@ -152,7 +169,8 @@ SDHCIRequestStop(
  * request's Complete function. When card detect allows no requests (a
  * removal waits to be reported, or the card layer knows no card), the
  * request ends with OS_ENOENT and SD_TRANSPORT_CARD_REMOVED, after the line
- * reset and the stop proof, and without a CMD12.
+ * reset and the stop proof, and without a CMD12. The same happens when the
+ * end of a tuning finds that the card was removed while it ran.
  * @param controller Controller to process.
  */
 __EXTERN void

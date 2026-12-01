@@ -552,7 +552,7 @@ SDHCICardDetectProcess(
 }
 
 void
-SDHCICardDetectAfterReset(
+SDHCICardDetectRecheck(
     _In_ SDHCIController_t* controller)
 {
     SDHCICardDetect_t* cardDetect = &controller->CardDetect;

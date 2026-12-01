@@ -38,7 +38,7 @@
 #include "sectors.h"
 #include "storage.h"
 
-// One slot. Its fields are private to slot.c.
+// One slot. Its fields are private to the slot files (slot_private.h).
 typedef struct SDSlot SDSlot_t;
 
 // An unregister that could not be sent, or whose answer was an error or

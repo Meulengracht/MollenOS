@@ -221,8 +221,16 @@ SDHCIStandardDecodeCapabilities(
     if (specVersion >= SDHCI_SPEC_300 && (raw->Capabilities & SDHCI_CAPS_8BIT) != 0) {
         capabilitiesOut->BusWidths |= SD_HOST_BUS_WIDTH_8;
     }
+    capabilitiesOut->Timings = SD_HOST_TIMING_DEFAULT;
     if ((raw->Capabilities & SDHCI_CAPS_HIGH_SPEED) != 0) {
-        capabilitiesOut->HostFlags |= SD_HOST_FLAG_HIGH_SPEED;
+        capabilitiesOut->Timings |= SD_HOST_TIMING_HIGH_SPEED;
+    }
+
+    // MMC HS200 runs in the SDR104 mode of the high capabilities word, which
+    // exists from version 3. Linux's sdhci_setup_host takes HS200 from the
+    // same bit.
+    if (specVersion >= SDHCI_SPEC_300 && (raw->Capabilities1 & SDHCI_CAPS1_SDR104) != 0) {
+        capabilitiesOut->Timings |= SD_HOST_TIMING_MMC_HS200;
     }
 
     capabilitiesOut->Voltages = raw->Capabilities &

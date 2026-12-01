@@ -56,7 +56,8 @@
  * - event.c: host events for the card layer, and card detect.
  * - worker.c: the controller's worker and scheduled work.
  * - request.c: one request at a time, and the recovery decisions after a
- *   failed command. diagnostics.c logs the failure.
+ *   failed command. diagnostics.c logs the failure, and tuning.c holds the
+ *   register steps of a tuning request.
  * - adma.c: the ADMA2 descriptor table.
  *
  * Who sets up and who tears down each part:
@@ -209,9 +210,9 @@ struct SDHCIController {
  * docs/sdhci-driver-design.md, apart from the interrupt: variant state,
  * DevicePrepare, register mapping (and the config register window for a
  * variant that needs one), version and capability checks with the input
- * clock and the board values, full reset, DMA context, ADMA table and
- * control buffer. Then call SDHCIControllerStart, which registers the
- * interrupt and starts the device.
+ * clock, the board values and the signaling voltage, full reset, DMA
+ * context, ADMA table and control buffer. Then call SDHCIControllerStart,
+ * which registers the interrupt and starts the device.
  *
  * @param controller Zeroed controller, with BoardContext set when the board
  *                   hooks need one. A controller that was destroyed must be

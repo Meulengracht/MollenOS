@@ -124,6 +124,29 @@ SDHCIInterruptDeferred(
     SDHCIWorkerWake(controller);
 }
 
+static uint32_t
+__RequestBits(
+    _In_ SDHCIController_t* controller)
+{
+    // The status bits the request that runs can raise, see interrupt.h.
+    if (controller->Interrupt.Mode == SDHCIInterruptModeTuning) {
+        return SDHCI_INT_TUNING_BLOCK;
+    }
+    return SDHCI_INT_HANDLED;
+}
+
+static uint32_t
+__CardSignalBits(
+    _In_ SDHCIController_t* controller)
+{
+    // The watched card detect bit stays in the signal enable register,
+    // except while tuning runs. The host latches no card change then.
+    if (controller->Interrupt.Mode == SDHCIInterruptModeTuning) {
+        return 0;
+    }
+    return controller->Interrupt.Masks.SignalEnable;
+}
+
 uint32_t
 SDHCIInterruptTake(
     _In_ SDHCIController_t* controller)
@@ -155,7 +178,7 @@ SDHCIInterruptReadStatus(
 {
     uint32_t bits;
 
-    bits = SDHCIRead32(controller, SDHCI_INTERRUPT_STATUS) & SDHCI_INT_HANDLED;
+    bits = SDHCIRead32(controller, SDHCI_INTERRUPT_STATUS) & __RequestBits(controller);
     *bitsOut = bits;
     if (bits == 0) {
         return OS_EOK;
@@ -183,9 +206,10 @@ SDHCIInterruptArm(
         return OS_EOK;
     }
 
-    // The watched card detect bit stays on next to the request bits.
+    // The watched card detect bit stays on next to the request bits, except
+    // while tuning runs.
     status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL,
-        SDHCI_INT_HANDLED | controller->Interrupt.Masks.SignalEnable);
+        __RequestBits(controller) | __CardSignalBits(controller));
     if (status != OS_EOK) {
         return status;
     }
@@ -203,8 +227,9 @@ SDHCIInterruptDisarm(
         return OS_EOK;
     }
 
-    // Only the request bits go off. The watched card detect bit stays on.
-    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, controller->Interrupt.Masks.SignalEnable);
+    // Only the request bits go off. The watched card detect bit stays on,
+    // except while tuning runs.
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __CardSignalBits(controller));
     if (status != OS_EOK) {
         return status;
     }
@@ -272,7 +297,7 @@ SDHCIInterruptFence(
         return status;
     }
 
-    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_STATUS, SDHCI_INT_HANDLED);
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_STATUS, __RequestBits(controller));
     if (status != OS_EOK) {
         return status;
     }
@@ -291,15 +316,21 @@ SDHCIInterruptSetCardBits(
     uint32_t latched;
     oserr_t  status;
 
+    // The order is explained in interrupt.h. The stored masks change first,
+    // so a full reset in between restores the new values.
     *latchedOut = 0;
+    controller->Interrupt.Masks.StatusEnable = SDHCI_INT_HANDLED | bits;
+    controller->Interrupt.Masks.SignalEnable = bits;
+
+    // While tuning runs the enable registers hold the tuning bit alone, and
+    // no card change is latched. The end of tuning writes the new masks.
+    if (controller->Interrupt.Mode == SDHCIInterruptModeTuning) {
+        return OS_EOK;
+    }
+
     if (controller->Interrupt.State == SDHCIInterruptArmed) {
         signal |= SDHCI_INT_HANDLED;
     }
-
-    // The order is explained in interrupt.h. The stored masks change first,
-    // so a full reset in between restores the new values.
-    controller->Interrupt.Masks.StatusEnable = SDHCI_INT_HANDLED | bits;
-    controller->Interrupt.Masks.SignalEnable = bits;
     status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, signal);
     if (status != OS_EOK) {
         return status;
@@ -327,6 +358,59 @@ SDHCIInterruptSetCardBits(
 }
 
 oserr_t
+SDHCIInterruptLimitToTuning(
+    _In_ SDHCIController_t* controller)
+{
+    uint32_t latched;
+    oserr_t  status;
+
+    // The order is explained in interrupt.h. No command is armed here, as
+    // the last request ended with a fence, so the signal enable register
+    // holds only the watched card detect bit before this write.
+    controller->Interrupt.Mode = SDHCIInterruptModeTuning;
+    if (controller->Interrupt.State == SDHCIInterruptArmed) {
+        controller->Interrupt.State = SDHCIInterruptDisarmed;
+    }
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A card change latched before this point would be dropped by the host
+    // with the status enable write below. It is saved where a fast handler
+    // would have saved it, so card detect still takes it.
+    latched = SDHCIRead32(controller, SDHCI_INTERRUPT_STATUS) & SDHCI_INT_CARD_DETECT;
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, SDHCI_INT_TUNING_BLOCK);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (latched == 0) {
+        return OS_EOK;
+    }
+    atomic_fetch_or(&controller->Interrupt.Shared.Pending, latched);
+    return SDHCIWrite32(controller, SDHCI_INTERRUPT_STATUS, latched);
+}
+
+oserr_t
+SDHCIInterruptEndTuning(
+    _In_ SDHCIController_t* controller)
+{
+    oserr_t status;
+
+    // The signal enable register goes first, so the tuning bit can no
+    // longer raise the line. The request bits stay off until the next arm.
+    controller->Interrupt.Mode = SDHCIInterruptModeRequests;
+    if (controller->Interrupt.State == SDHCIInterruptArmed) {
+        controller->Interrupt.State = SDHCIInterruptDisarmed;
+    }
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, controller->Interrupt.Masks.SignalEnable);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, controller->Interrupt.Masks.StatusEnable);
+}
+
+oserr_t
 SDHCIInterruptRestore(
     _In_ SDHCIController_t* controller)
 {
@@ -335,10 +419,13 @@ SDHCIInterruptRestore(
     // The full reset cleared the signal enable register, so the request bits
     // are off. An armed state left in place would make the next
     // SDHCIInterruptArm return without writing them, and no request would
-    // get its interrupt. An interrupt that is not set up stays that way.
+    // get its interrupt. An interrupt that is not set up stays that way. The
+    // reset also ended any tuning, and the masks written below are the
+    // normal ones.
     if (controller->Interrupt.State == SDHCIInterruptArmed) {
         controller->Interrupt.State = SDHCIInterruptDisarmed;
     }
+    controller->Interrupt.Mode = SDHCIInterruptModeRequests;
 
     status = SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, controller->Interrupt.Masks.StatusEnable);
     if (status != OS_EOK) {
@@ -458,6 +545,7 @@ SDHCIInterruptSetup(
     atomic_init(&interrupt->Shared.Running, 0);
     atomic_init(&interrupt->Shared.Failures, 0);
     interrupt->State = SDHCIInterruptNotSetUp;
+    interrupt->Mode = SDHCIInterruptModeRequests;
 
     // Everything the handler reaches is described before delivery starts,
     // and the status bits are set up before the handler can run. Card detect

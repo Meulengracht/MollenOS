@@ -51,6 +51,16 @@
 #define MMC_CMD_SEND_STATUS          13U
 // CMD16 SET_BLOCKLEN: set the block length of a byte addressed device. R1.
 #define MMC_CMD_SET_BLOCKLEN         16U
+// CMD21 SEND_TUNING_BLOCK: the device sends a fixed bit pattern on the data
+// lines, which the host reads to find its sampling point. Only valid at
+// HS200 timing. R1. The card layer sends it as a tuning request
+// (SDDataTuning in host.h), and the host repeats it as often as it needs.
+#define MMC_CMD_SEND_TUNING_BLOCK_HS200 21U
+
+// Size of the CMD21 tuning block in bytes: 128 on eight data lines, 64 on
+// four. HS200 does not run on one line.
+#define MMC_TUNING_BLOCK_SIZE_8_LINES 128U
+#define MMC_TUNING_BLOCK_SIZE_4_LINES 64U
 
 // Size of one sector in bytes. Sector addressed devices always use it, and
 // setup sets byte addressed devices to it with CMD16.
@@ -162,10 +172,16 @@
 #define MMC_BUS_WIDTH_1               0x0U
 #define MMC_BUS_WIDTH_4               0x1U
 #define MMC_BUS_WIDTH_8               0x2U
-// HS_TIMING: the bus timing.
+// HS_TIMING: the bus timing in bits 3:0 and the driver strength of the
+// device's outputs in bits 7:4. Driver strength 0 is the default 50 ohm
+// type that every device must support. The driver writes 0 there, as Linux
+// does when no board setting picks another type, so the HS200 value is 0x02.
 #define MMC_EXT_CSD_HS_TIMING         185U
 #define MMC_HS_TIMING_DEFAULT         0x0U
 #define MMC_HS_TIMING_HIGH_SPEED      0x1U
+#define MMC_HS_TIMING_HS200           0x2U
+#define MMC_HS_TIMING_DRIVER_SHIFT    4U
+#define MMC_DRIVER_STRENGTH_DEFAULT   0x0U
 
 /**
  * @brief Build the CMD6 argument that writes one EXT_CSD byte.

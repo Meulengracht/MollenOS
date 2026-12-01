@@ -71,6 +71,34 @@ __WriteConfig(
     return status;
 }
 
+static oserr_t
+__SelectDelayLineClock(
+    _In_ SDHCIController_t* controller)
+{
+    uint32_t previous;
+    uint32_t value;
+    oserr_t  status;
+
+    // Linux selects the delay line clock when the host may use any timing
+    // that needs tuning. HS200 is the only such timing the engine has, so
+    // the board flag for it decides. Without it the register keeps what
+    // firmware set, as in Linux.
+    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {
+        return OS_EOK;
+    }
+
+    previous = __ReadConfig(controller, SDHCI_BCM2712_CFG_MAX_50MHZ_MODE);
+    value = previous & ~SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_ENABLE;
+    value |= SDHCI_BCM2712_CFG_MAX_50MHZ_MODE_STRAP_OVERRIDE;
+    status = __WriteConfig(controller, SDHCI_BCM2712_CFG_MAX_50MHZ_MODE, value);
+    if (status != OS_EOK) {
+        return status;
+    }
+    TRACE("SDHCI %u: delay line clock selected for HS200, SDIO_CFG_MAX_50MHZ_MODE 0x%08x (was 0x%08x)",
+        controller->Device->Id, value, previous);
+    return OS_EOK;
+}
+
 static enum __PresenceRule
 __ChoosePresenceRule(
     _In_ const SDHCIBoardValues_t* values)
@@ -168,8 +196,12 @@ __RestoreConfiguration(
 
     // A full reset does not clear the config block. It is still written
     // again after each one, so every reset leaves the host in the same known
-    // state. The first two steps follow the order of Linux's
+    // state. The first three steps follow the order of Linux's
     // sdhci_brcmstb_cfginit_2712. The command queueing check comes last.
+    status = __SelectDelayLineClock(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
     status = __ApplyPresence(controller);
     if (status != OS_EOK) {
         return status;
@@ -179,6 +211,27 @@ __RestoreConfiguration(
         return status;
     }
     return __SwitchQueueingOff(controller);
+}
+
+// Whether the pins take the MMC selection for these bus settings. Linux's
+// sdhci_bcm2712_set_clock selects MMC for the MMC timings high speed, DDR52,
+// HS200 and HS400. The driver has high speed and HS200 of these. A later MMC
+// timing is one more case in the switch. An SD card keeps the SD selection
+// at every timing.
+static bool
+__UsesMmcPins(
+    _In_ const SDBusSettings_t* settings)
+{
+    if (settings->Device != SDBusDeviceMmc) {
+        return false;
+    }
+    switch (settings->Timing) {
+        case SDBusTimingHighSpeed:
+        case SDBusTimingMmcHs200:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static oserr_t
@@ -192,7 +245,7 @@ __ConfigureBus(
     // sdhci_bcm2712_set_clock does before it changes the pin selection.
     value = __ReadConfig(controller, SDHCI_BCM2712_CFG_PIN_SEL);
     value &= ~SDHCI_BCM2712_CFG_PIN_SEL_MASK;
-    if (settings->Device == SDBusDeviceMmc && settings->Timing == SDBusTimingHighSpeed) {
+    if (__UsesMmcPins(settings)) {
         value |= SDHCI_BCM2712_CFG_PIN_SEL_MMC;
     } else {
         value |= SDHCI_BCM2712_CFG_PIN_SEL_SD;

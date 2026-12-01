@@ -65,6 +65,8 @@ typedef struct SDHCIDiagnostics {
     // table. With ADMA state ST_FDS it is the faulty entry, with ST_TFR and
     // ST_STOP the entry after it (see SDHCI_ADMA_ERROR_STATUS in registers.h).
     int      AdmaEntry;
+    // Host control 2, read only for a tuning request. Zero otherwise.
+    uint16_t HostControl2;
 } SDHCIDiagnostics_t;
 
 /**
@@ -101,8 +103,10 @@ SDHCIDiagnosticsCapture(
  * keeps at most 128 characters of a line. The first holds the opcode,
  * argument, direction, block count, status, transport bits, stop status and
  * repeat count. The second holds the opcode again, the interrupt status seen
- * and the registers. A run of identical errors (same opcode, status and
- * transport bits) is logged once, then again every
+ * and the registers. For a tuning request the second line holds present
+ * state, host control 2 and the number of tuning blocks that arrived, in
+ * place of the Auto CMD and ADMA registers. A run of identical errors (same
+ * opcode, status and transport bits) is logged once, then again every
  * SDHCI_ERROR_LOG_REPEAT_LIMIT errors with the count. TRACE lines do not take
  * part in that count.
  *

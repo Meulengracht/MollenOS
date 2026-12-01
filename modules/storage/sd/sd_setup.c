@@ -46,7 +46,7 @@
  * its state is known to be unchanged keeps the slower setting, and setup goes
  * on. A failure that leaves the bus state unknown fails setup, and the result
  * names the feature (SDCardSetupBusWidthFailed or
- * SDCardSetupHighSpeedFailed), so the caller can set the card up again
+ * SDCardSetupTimingFailed), so the caller can set the card up again
  * without it.
  *
  * Section numbers in parentheses refer to the SD Physical Layer Simplified
@@ -167,7 +167,9 @@ __IfCondArgument(void)
 // Power off. No command. Stops the clock and removes card power, so the card
 // loses all earlier state, such as a raised clock, four data lines or 1.8 V
 // signaling, which CMD0 alone cannot undo. Then waits for the supply to
-// discharge. Fails when the host cannot apply the settings.
+// discharge. The settings name the signaling voltage that setup starts with
+// (SDCard_t.Signal), as every SetBus call does. Fails when the host cannot
+// apply the settings.
 static SDStart_t
 __PowerOffStart(
     _In_ void*        context,
@@ -744,19 +746,18 @@ __SsrFinish(
 /////////////////////////////////////////////////////////////////////////////
 // High speed.
 
-// Whether setup may try high speed: the host supports it, the card follows
-// version 1.10 or later and is in command class 10 (both needed for CMD6),
-// and the setup options do not limit the timing. Firmware timing hints, such
-// as cap-sd-highspeed, are only logged (firmware.h). The host's capability
-// decides.
+// Whether setup may try high speed: the host lists it and the setup options
+// do not block it (SDSetupTimingAllowed), and the card follows version 1.10
+// or later and is in command class 10 (both needed for CMD6). Firmware
+// timing hints, such as cap-sd-highspeed, are only logged (firmware.h). The
+// host's capability decides.
 static bool
 __HighSpeedAllowed(
     _In_ const SDCard_t* card)
 {
-    return (card->Host->Limits.Flags & SD_HOST_FLAG_HIGH_SPEED) != 0 &&
+    return SDSetupTimingAllowed(card, SDBusTimingHighSpeed) &&
            card->SDRegisters.Scr.SpecVersion >= SD_SCR_SPEC_VERSION_1_10 &&
-           (card->SDRegisters.Csd.CommandClasses & SD_CSD_CLASS_SWITCH) != 0 &&
-           card->Setup.Options.TimingLimit == SDCardTimingLimitNone;
+           (card->SDRegisters.Csd.CommandClasses & SD_CSD_CLASS_SWITCH) != 0;
 }
 
 // The card stays at default speed, and its timing is known to be unchanged.
@@ -776,7 +777,7 @@ __StayAtDefaultSpeed(
 // sends its 64-byte switch status as a data read. Runs only when high speed
 // is allowed (__HighSpeedAllowed). Otherwise this step and the other high
 // speed steps are skipped. From here on, a failed command fails setup with
-// SDCardSetupHighSpeedFailed.
+// SDCardSetupTimingFailed for high speed.
 // - High speed supported and would be selected: go on with switch mode.
 // - High speed not offered (TRACE, a normal card without high speed), no
 //   answer or an error bit in the card status (WARNING), or a status block
@@ -795,7 +796,7 @@ __SwitchCheckStart(
         return SDStartSkip();
     }
 
-    card->Setup.Part = SDCardSetupPartHighSpeed;
+    SDSetupBeginTimingPart(card, SDBusTimingHighSpeed);
     return SDSetupStartControlRead(
         card,
         request,

@@ -56,6 +56,8 @@ struct SDCard;
 // Card clock of an MMC device at high speed when it offers 52 MHz
 // (DEVICE_TYPE HS_52).
 #define SD_CARD_MMC_HIGH_SPEED_CLOCK_HZ    52000000U
+// Card clock of an MMC device at HS200 (DEVICE_TYPE HS200_1_8V).
+#define SD_CARD_MMC_HS200_CLOCK_HZ         200000000U
 
 // Longest wait for a command response, for every command of the card layer
 // (setup, sector I/O and the slot's idle check). A card or MMC device starts
@@ -118,7 +120,7 @@ enum SDCardSetupResult {
     // The status is the host's error.
     SDCardSetupHostFailed,
     // Setup failed while it switched to four data lines, or in a later step
-    // before high speed was tried. A card command failed, or the SD status
+    // before a faster timing was tried. A card command failed, or the SD status
     // did not confirm four lines. Card and host may disagree about the number
     // of data lines. Setting the card up again with
     // SDCardSetupOptions_t.WidthLimit at one line avoids the switch. On an
@@ -126,12 +128,13 @@ enum SDCardSetupResult {
     // and the check is a second EXT_CSD read on the new lines. The status is
     // the error of the failed step.
     SDCardSetupBusWidthFailed,
-    // Setup failed while it switched to high speed, or in a later step. A
-    // card command failed, or the switch status did not confirm high speed.
-    // The card may use another timing than the host. Setting the card up
-    // again with SDCardSetupOptions_t.TimingLimit at default speed avoids
+    // Setup failed while it switched to a timing faster than default, or in
+    // a later step. A card command failed, or the switch status did not
+    // confirm the timing. The card may use another timing than the host.
+    // SDCardSetupFailedTiming names the timing. Setting the card up again
+    // with that timing's bit in SDCardSetupOptions_t.BlockedTimings avoids
     // the switch. The status is the error of the failed step.
-    SDCardSetupHighSpeedFailed,
+    SDCardSetupTimingFailed,
     // A request ended without proof that the hardware stopped using its
     // buffer (SDSequenceFailureNoStopProof). The host must be reset before
     // its control buffer is used again. The status is the request's error.
@@ -150,14 +153,6 @@ enum SDCardWidthLimit {
     SDCardWidthLimitFourLines
 };
 
-// Bus timing limit for one setup. The zero value sets no limit.
-enum SDCardTimingLimit {
-    // Use high speed when the card and the host allow it.
-    SDCardTimingLimitNone,
-    // Stay at default speed.
-    SDCardTimingLimitDefaultSpeed
-};
-
 // Part of setup that is running. A command that fails is counted against
 // this part, so the result can name the feature that likely caused it.
 enum SDCardSetupPart {
@@ -166,10 +161,11 @@ enum SDCardSetupPart {
     // feature switch changed the bus.
     SDCardSetupPartBasic,
     // The switch to more data lines (four on SD, eight or four on MMC) and
-    // its check, and the steps after it when high speed is not in use.
+    // its check, and the steps after it when the timing stays at default.
     SDCardSetupPartBusWidth,
-    // The switch to high speed and the steps after it.
-    SDCardSetupPartHighSpeed
+    // The switch to a timing faster than default and the steps after it.
+    // SDCardSetupState_t.SwitchTiming names the timing.
+    SDCardSetupPartTiming
 };
 
 /**
@@ -179,7 +175,7 @@ enum SDCardSetupPart {
  * @param result What setup found.
  * @param status OS_EOK for SDCardSetupReady and OS_ENOENT for
  *               SDCardSetupNoCard. For SDCardSetupFailed,
- *               SDCardSetupBusWidthFailed and SDCardSetupHighSpeedFailed the
+ *               SDCardSetupBusWidthFailed and SDCardSetupTimingFailed the
  *               error of the failed step, or OS_ECANCELLED after
  *               SDCardSetupCancel. For SDCardSetupHostFailed the host's
  *               error, for example OS_EDEVFAULT from SetBus. A host that
@@ -200,25 +196,28 @@ typedef void (*SDCardSetupDoneFn)(
  */
 typedef struct SDCardSetupOptions {
     // Highest card clock in Hz for data transfers after setup. Zero means
-    // the rate of the timing setup ends at: SD_CARD_DEFAULT_SPEED_CLOCK_HZ
-    // at default speed, SD_CARD_HIGH_SPEED_CLOCK_HZ at high speed. A value
-    // above that rate changes nothing. A value below SD_CARD_SETUP_CLOCK_HZ
-    // is raised to it, so data never runs slower than identification. The
-    // host's own maximum still applies. A slot lowers this to set a card up
-    // again after repeated errors.
-    uint32_t               DataClockLimitHz;
+    // the rate of the timing setup ends at, for example
+    // SD_CARD_DEFAULT_SPEED_CLOCK_HZ at default speed on SD and
+    // SD_CARD_MMC_HS200_CLOCK_HZ at HS200 on MMC. A value above that rate
+    // changes nothing. A value below SD_CARD_SETUP_CLOCK_HZ is raised to it,
+    // so data never runs slower than identification. The host's own maximum
+    // still applies. A slot lowers this to set a card up again after
+    // repeated errors.
+    uint32_t              DataClockLimitHz;
     // Most data lines setup may switch to. After a setup that failed with
     // SDCardSetupBusWidthFailed, a slot sets four lines when an MMC device
     // tried eight, and one line otherwise.
-    enum SDCardWidthLimit  WidthLimit;
-    // Fastest timing setup may switch to. A slot sets default speed after a
-    // setup that failed with SDCardSetupHighSpeedFailed, or after repeated
-    // errors at high speed.
-    enum SDCardTimingLimit TimingLimit;
+    enum SDCardWidthLimit WidthLimit;
+    // SD_HOST_TIMING_* bits of the timings setup must not switch to. Zero
+    // blocks nothing. The default timing cannot be blocked, so its bit is
+    // ignored. Setup then uses the fastest timing that is left. A slot sets
+    // the bit of the timing that failed after SDCardSetupTimingFailed, and
+    // the bit of the timing the card ran at after repeated errors.
+    uint32_t              BlockedTimings;
     // Leave out the "card ready" notice. A slot that sets up the same card
     // again and again, to notice when it is replaced, sets this so the log
     // does not fill with the same line.
-    bool                   Quiet;
+    bool                  Quiet;
 } SDCardSetupOptions_t;
 
 /**
@@ -243,6 +242,10 @@ typedef struct SDCardSetupState {
     uint32_t          RelativeAddressAttempts;
     // Part of setup a failed command is counted against.
     enum SDCardSetupPart Part;
+    // Timing that the SDCardSetupPartTiming part switches to. Set together
+    // with Part (SDSetupBeginTimingPart in setup.h). Read it through
+    // SDCardSetupFailedTiming.
+    enum SDBusTiming     SwitchTiming;
     // Device segment of the data block that a register read (ACMD51, ACMD13
     // or CMD6 on SD, CMD8 on MMC) puts in the host's control buffer. The
     // request points at it, so it lives here and not on the stack.
@@ -299,6 +302,10 @@ typedef struct SDCard {
     enum SDCardAddressing Addressing;
     enum SDBusWidth       Width;
     enum SDBusTiming      Timing;
+    // Signaling voltage of the bus lines. Setup sets it before its first
+    // SetBus call, and every SetBus call of the card layer passes it. Also
+    // valid while setup runs.
+    enum SDBusSignal      Signal;
     // Card clock in Hz that the host selected for data transfers.
     uint32_t              ClockHz;
     // Set when the slot's write protect switch or the card's CSD forbids writes.
@@ -395,9 +402,26 @@ SDCardTimingText(
             return "default speed";
         case SDBusTimingHighSpeed:
             return "high speed";
+        case SDBusTimingMmcHs200:
+            return "HS200";
         default:
             return "unknown timing";
     }
+}
+
+/**
+ * @brief The timing that setup was switching to when it failed. Valid only
+ * after a setup that ended with SDCardSetupTimingFailed, and the slot uses
+ * it to block that timing for the next setup.
+ *
+ * @param card Card whose setup ended with SDCardSetupTimingFailed.
+ * @return A timing other than SDBusTimingDefault.
+ */
+static inline enum SDBusTiming
+SDCardSetupFailedTiming(
+    _In_ const SDCard_t* card)
+{
+    return card->Setup.SwitchTiming;
 }
 
 /**
@@ -414,5 +438,45 @@ SDCardTimingText(
 __EXTERN oserr_t
 SDCardSetupCancel(
     _In_ SDCard_t* card);
+
+/**
+ * @brief What tells two cards apart: the kind, the CID and the capacity.
+ * SDCid is valid for an SD card, MMCCid for an MMC device. The slot keeps one
+ * for the card of its disk and one for a card that failed, and compares them
+ * with the card that setup has just found.
+ */
+typedef struct SDCardIdentity {
+    enum SDCardKind Kind;
+    SDCid_t         SDCid;
+    MMCCid_t        MMCCid;
+    uint64_t        SectorCount;
+} SDCardIdentity_t;
+
+/**
+ * @brief Copy the identity of a card that setup has made ready.
+ * Defined in card_identity.c.
+ *
+ * @param card A ready card. Kind, its CID and SectorCount are set.
+ * @param identity Receives the identity.
+ */
+__EXTERN void
+SDCardTakeIdentity(
+    _In_  const SDCard_t*   card,
+    _Out_ SDCardIdentity_t* identity);
+
+/**
+ * @brief Whether the card that setup has just found is the one described by
+ * identity. A card of the other kind is another card. Every CID field
+ * counts, the serial number most of all, and the capacity. Defined in
+ * card_identity.c.
+ *
+ * @param identity Identity taken earlier with SDCardTakeIdentity.
+ * @param card A ready card.
+ * @return true for the same card, false for another card.
+ */
+__EXTERN bool
+SDCardIsSame(
+    _In_ const SDCardIdentity_t* identity,
+    _In_ const SDCard_t*         card);
 
 #endif //!__SD_CARD_H__
