@@ -209,7 +209,10 @@
 #define _InOut_Opt_
 #endif
 
-#ifndef _M_IX86
+// _M_IX86 is the Microsoft name for a 32-bit x86 target. Some imported code
+// tests it instead of __i386__, so it is defined for i386 builds only. Defining
+// it on amd64 or aarch64 makes such code believe it is built for 32-bit x86.
+#if defined(__i386__) && !defined(_M_IX86)
 #define _M_IX86 600
 #endif
 

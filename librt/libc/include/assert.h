@@ -42,9 +42,13 @@ CRTDECL(void, _assert_panic(const char* str));
 #endif //!NDEBUG
 _CODE_END
 
-#if defined __USE_ISOC11 && !defined __cplusplus
-# undef static_assert
-# define static_assert _Static_assert
+// C11 and C17 require <assert.h> to define static_assert as _Static_assert.
+// C23 makes static_assert a keyword, and C++ has it as a keyword already, so
+// the macro is not defined there.
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && \
+    __STDC_VERSION__ >= 201112L && __STDC_VERSION__ < 202311L
+#undef static_assert
+#define static_assert _Static_assert
 #endif
 
 #endif //!__STDC_ASSERT__

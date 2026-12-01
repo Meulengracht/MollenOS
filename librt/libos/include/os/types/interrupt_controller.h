@@ -46,7 +46,8 @@ typedef struct InterruptMessageControllerIdentity {
 /**
  * Read-only lookup of a fixed DT source against the active line controller.
  * FirmwareController is a nonzero GIC phandle; Line is the decoded SPI INTID,
- * including its 32-ID offset, rather than the raw DT interrupt cell. Resolution
+ * including the offset where its interrupt type starts, rather than the raw DT
+ * interrupt cell. Resolution
  * returns a kernel controller ID without reserving or enabling the line.
  */
 typedef struct InterruptLineSourceIdentity {
@@ -54,7 +55,8 @@ typedef struct InterruptLineSourceIdentity {
     uint32_t Version;
     // DT GIC phandle, translated at resolution.
     uint32_t FirmwareController;
-    // Requested SPI INTID, 32 through 1019.
+    // Requested SPI INTID. The kernel checks that it is a shared device line
+    // on this architecture and that the controller owns it.
     uint32_t Line;
     // Must be zero.
     uint32_t Reserved;

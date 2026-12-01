@@ -28,6 +28,9 @@
 #define __need_size_t
 #include <stddef.h>
 
+// The 64-bit file offset types below use int64_t.
+#include <stdint.h>
+
 // Handle the definition of time32
 #ifndef _TIME32_T_DEFINED
 #define _TIME32_T_DEFINED
@@ -53,11 +56,13 @@
 #endif
 
 // Handle definition of offset type for file
-// types and interactions.
+// types and interactions. off64_t is always 64 bits wide. off_t is 64 bits
+// wide when _FILE_OFFSET_BITS is 64, and long otherwise. stdio.h holds the
+// same block, so whichever header comes first defines both types.
 #ifndef OFF_T_DEFINED
-#if _FILE_OFFSET_BITS==64
+#if defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS==64
   typedef int64_t off_t;
-  typedef int64_t off_t;
+  typedef int64_t off64_t;
 #else
   typedef long off_t;
   typedef long long off64_t;

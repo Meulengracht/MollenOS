@@ -164,6 +164,7 @@
 
 #define SCNi16 "hi"
 #define SCNi32 "i"
+#define SCNi64 "lli"
 #define SCNll "lli"
 
 #define SCNiLEAST16 "hi"
@@ -220,7 +221,10 @@
 
 #define SCNuMAX "llu"
 
-#ifdef _WIN64
+/* intptr_t and uintptr_t have the width of a pointer. Vali uses LLP64, where
+ * long stays 32 bits wide, so a 64-bit pointer is a long long and a 32-bit
+ * pointer is an int. */
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
 #define PRIdPTR "lld"
 #define PRIiPTR "lli"
 #define PRIoPTR "llo"
@@ -243,7 +247,7 @@
 #define SCNiPTR "i"
 #define SCNoPTR "o"
 #define SCNxPTR "x"
- #define SCNuPTR "u"
+#define SCNuPTR "u"
 #endif
 
 #if defined (__STDC_VERSION__) && __STDC_VERSION__ >= 199901L

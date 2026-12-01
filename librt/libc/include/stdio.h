@@ -48,11 +48,11 @@
 #define FPOS_T_DEFINED
 #endif
 
-/* Define off_t if not already */
+/* Define off_t and off64_t if not already. sys/types.h holds the same block. */
 #ifndef OFF_T_DEFINED
 #if defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS==64
 	typedef int64_t off_t;
-	typedef int64_t off_t;
+	typedef int64_t off64_t;
 #else
 	typedef long off_t;
 	typedef long long off64_t;
