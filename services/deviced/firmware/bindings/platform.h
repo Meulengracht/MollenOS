@@ -27,7 +27,10 @@
  * Validates the compatible strings, complete register ranges and interrupt
  * references. Register addresses are translated to CPU physical addresses.
  * Supported GIC SPI descriptions include their controller phandle and use GIC
- * INTIDs as source numbers.
+ * INTIDs as source numbers. References to enabled non-GIC interrupt controllers
+ * are validated for reference syntax and stored with
+ * PLATFORM_INTERRUPT_TYPE_UNSUPPORTED and Number set to zero so the device can
+ * still be published while keeping source indices intact.
  * Simple buses carry identity only, since their ranges describe their children.
  *
  * @param tree Shared tree used to look up interrupt controllers by phandle.

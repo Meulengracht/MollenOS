@@ -156,9 +156,34 @@ __ReadPlatformInterrupts(
             return status;
         }
 
+        if (!resources.IsInterruptController) {
+            ERROR("__ReadPlatformInterrupts: node %u interrupt target %u is not an "
+                "interrupt controller (%u)",
+                node->NodeOffset, resources.NodeOffset, OS_ENOTSUPPORTED);
+            return OS_ENOTSUPPORTED;
+        }
+
+        // An enabled non-GIC interrupt controller (such as a cascaded L2
+        // controller) cannot be routed directly to the kernel GIC. Record the
+        // entry as unsupported at its firmware index so devices that do not
+        // use interrupts can still be published, while allocation of this
+        // source fails cleanly.
+        if (!FdtIsGicInterruptController(&resources)) {
+            TRACE("__ReadPlatformInterrupts: node %u (%s) interrupt %u uses non-GIC "
+                "controller %u (%s); marking unsupported",
+                node->NodeOffset, node->Name, device->InterruptCount,
+                resources.NodeOffset, resources.Name);
+            device->Interrupts[device->InterruptCount++] = (struct PlatformInterrupt) {
+                .Controller = resources.Phandle,
+                .Number = 0,
+                .Type = PLATFORM_INTERRUPT_TYPE_UNSUPPORTED
+            };
+            continue;
+        }
+
         status = FdtGicInterrupt(&resources, arguments, &interrupt);
         if (status != OS_EOK) {
-            ERROR("__ReadPlatformInterrupts: node %u interrupt provider %u is unsupported (%u)",
+            ERROR("__ReadPlatformInterrupts: node %u interrupt controller %u is unsupported (%u)",
                 node->NodeOffset, resources.NodeOffset, status);
             return status;
         }
@@ -166,7 +191,7 @@ __ReadPlatformInterrupts(
         trigger = FdtReadBe32(arguments + 8);
         // A platform device may use a rising-edge or a level-high interrupt.
         if (trigger != FdtGicTriggerRisingEdge && trigger != FdtGicTriggerLevelHigh) {
-            ERROR("__ReadPlatformInterrupts: node %u interrupt provider %u has "
+            ERROR("__ReadPlatformInterrupts: node %u interrupt controller %u has "
                 "unsupported trigger %u (%u)",
                 node->NodeOffset, resources.NodeOffset, trigger, OS_ENOTSUPPORTED);
             return OS_ENOTSUPPORTED;

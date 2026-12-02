@@ -93,6 +93,16 @@
 #define BCM_PCIE_LINK_SPEED_GEN2                 2U
 #define BCM_PCIE_LINK_SPEED_GEN3                 3U
 
+// Root capability bit 0 reports support for Configuration Request Retry Status
+// (CRS) visibility. Root control bit 4 enables it so a starting device asking
+// for a retry returns a retry status code instead of stalling the CPU read
+// until the retry timeout expires. Device reset clears root control, so set
+// bit 4 after the link is up.
+#define BCM_PCIE_ROOT_CONTROL                    0x00C8
+#define BCM_PCIE_ROOT_CONTROL_CRS_VISIBLE        0x0010U
+#define BCM_PCIE_ROOT_CAPABILITIES               0x00CA
+#define BCM_PCIE_ROOT_CAP_CRS_VISIBLE            0x0001U
+
 // Bits 3:2 control byte order for data entering the system through BAR2.
 // Zero keeps PCI's little-endian order (least significant byte first), so
 // the controller does not swap the data's bytes.

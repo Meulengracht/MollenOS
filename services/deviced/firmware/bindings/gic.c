@@ -81,6 +81,16 @@ __IsSupportedTriggerMode(
     }
 }
 
+int
+FdtIsGicInterruptController(
+    _In_ const struct FdtResources* resources)
+{
+    if (resources == NULL || !resources->IsInterruptController) {
+        return 0;
+    }
+    return __IsSupportedCompatible(resources);
+}
+
 oserr_t
 FdtGicInterrupt(
     _In_  const struct FdtResources* resources,
@@ -94,6 +104,12 @@ FdtGicInterrupt(
 
     TRACE("FdtGicInterrupt(resources=%u)", resources->Phandle);
 
+    // Require a supported GIC node marked as an interrupt controller.
+    if (!FdtIsGicInterruptController(resources)) {
+        WARNING("FdtGicInterrupt: resource %u is not a supported GIC", resources->Phandle);
+        return OS_ENOTSUPPORTED;
+    }
+
     // Require the three-cell GIC format: interrupt type, number, and trigger.
     if (resources->InterruptCells != 3) {
         WARNING("FdtGicInterrupt: resource %u has unsupported cell count %u",
@@ -105,12 +121,6 @@ FdtGicInterrupt(
     type = FdtReadBe32(cells);
     number = FdtReadBe32(cells + 4);
     trigger = FdtReadBe32(cells + 8);
-
-    // Require a supported GIC node marked as an interrupt controller.
-    if (!__IsSupportedCompatible(resources) || !resources->IsInterruptController) {
-        WARNING("FdtGicInterrupt: resource %u is not a supported GIC", resources->Phandle);
-        return OS_ENOTSUPPORTED;
-    }
 
     // Only shared peripheral interrupts are supported: classic SPIs and
     // extended SPIs. Each type counts its numbers from zero, so convert the
