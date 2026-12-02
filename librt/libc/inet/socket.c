@@ -64,24 +64,24 @@ int socket(int domain, int type, int protocol)
     return stdio_handle_iod(handle);
 }
 
+// read() on a socket is recv() without flags. The status of OSSocketRecv is
+// returned as it is, so read() reports the same errno as recv(), for example
+// EAGAIN on a non-blocking socket without data.
 static oserr_t __net_read(stdio_handle_t* handle, void* buffer, size_t length, size_t* bytes_read)
 {
-    intmax_t num_bytes = recv(handle->IOD, buffer, length, 0);
-    if (num_bytes >= 0) {
-        *bytes_read = (size_t)num_bytes;
-        return OS_EOK;
-    }
-    return OS_EUNKNOWN;
+    struct iovec  iov = { .iov_base = buffer, .iov_len = length };
+    struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
+
+    return OSSocketRecv(&handle->OSHandle, &message, 0, bytes_read);
 }
 
+// write() on a socket is send() without flags, with the same errno as send().
 static oserr_t __net_write(stdio_handle_t* handle, const void* buffer, size_t length, size_t* bytes_written)
 {
-    intmax_t num_bytes = send(handle->IOD, buffer, length, 0);
-    if (num_bytes >= 0) {
-        *bytes_written = (size_t)num_bytes;
-        return OS_EOK;
-    }
-    return OS_EUNKNOWN;
+    struct iovec  iov = { .iov_base = (void*)buffer, .iov_len = length };
+    struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
+
+    return OSSocketSend(&handle->OSHandle, &message, 0, bytes_written);
 }
 
 static oserr_t __net_ioctl(stdio_handle_t* handle, int request, va_list args)

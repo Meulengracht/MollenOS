@@ -33,6 +33,7 @@
 #include <sys_socket_service_client.h>
 
 struct Socket {
+    int        Domain;
     int        Type;
     OSHandle_t Send;
     bool       SendMapped;
@@ -51,6 +52,7 @@ const OSHandleOps_t g_socketOps = {
 
 static struct Socket*
 __SocketNew(
+    _In_ int domain,
     _In_ int type)
 {
     struct Socket* socket;
@@ -59,6 +61,7 @@ __SocketNew(
     if (socket == NULL) {
         return NULL;
     }
+    socket->Domain = domain;
     socket->Type = type;
     MutexInitialize(&socket->Lock, MUTEX_PLAIN);
     return socket;
@@ -186,7 +189,7 @@ __SocketBuild(
         return OS_EPROTOCOL;
     }
 
-    socket = __SocketNew(info->type);
+    socket = __SocketNew(info->domain, info->type);
     if (socket == NULL) {
         return OS_EOOM;
     }
@@ -679,7 +682,6 @@ __SendPacket(
     struct packethdr          packet = { 0 };
     size_t                    avail_len;
     struct iovec*             iov;
-    size_t                    count;
     oserr_t                   oserr;
     streambuffer_packet_ctx_t packetCtx;
 
@@ -711,6 +713,16 @@ __SendPacket(
 
     packet.payloadlen = payload_len;
 
+    // libds puts a size_t length in front of each packet in the ring. A
+    // datagram that does not fit an empty ring with it can never be sent, and
+    // a blocking write would otherwise fail without a reason.
+    if (stream->capacity < sizeof(size_t) ||
+        meta_len + payload_len > stream->capacity - sizeof(size_t)) {
+        return OS_EMSGSIZE;
+    }
+
+    // Without room, a blocking write waits, so it only returns zero for a
+    // disabled pipe. A non-blocking write also returns zero for a full pipe.
     avail_len = streambuffer_write_packet_start(
         stream,
         meta_len + payload_len,
@@ -718,11 +730,14 @@ __SendPacket(
         &packetCtx
     );
     if (avail_len < (meta_len + payload_len)) {
-        if (!(flags & MSG_DONTWAIT)) {
-            _set_errno(EPIPE);
-            return -1;
+        if (streambuffer_has_option(stream, STREAMBUFFER_DISABLED)) {
+            return OS_ELINKINVAL;
         }
-        return 0;
+
+        if (rwOptions->flags & STREAMBUFFER_NO_BLOCK) {
+            return OS_EWOULDBLOCK;
+        }
+        return OS_EMSGSIZE;
     }
 
     streambuffer_write_packet_data(&packet, sizeof(struct packethdr), &packetCtx);
@@ -733,16 +748,16 @@ __SendPacket(
         streambuffer_write_packet_data(message->msg_control, message->msg_controllen, &packetCtx);
     }
 
+    // The packet has room for the whole payload, so every iovec is copied in
+    // full. An empty iovec adds nothing, and the ones after it still follow.
     for (int i = 0; i < message->msg_iovlen; i++) {
         iov = &message->msg_iov[i];
-        count = MIN(avail_len - meta_len, iov->iov_len);
-        if (!count) {
-            break;
+        if (iov->iov_len == 0) {
+            continue;
         }
 
         streambuffer_write_packet_data(iov->iov_base, iov->iov_len, &packetCtx);
-        meta_len += count;
-        bytesSent += count;
+        bytesSent += iov->iov_len;
     }
 
     streambuffer_write_packet_end(&packetCtx);
@@ -894,6 +909,21 @@ __StreambufferFlags(int flags)
     return sb_options;
 }
 
+static void
+__SocketNotifySpace(
+    _In_ OSHandle_t* handle)
+{
+    struct Socket* socket = handle->Payload;
+
+    if (socket->Domain == AF_INET) {
+        return;
+    }
+
+    // The read has already taken the data out of the pipe, so a failed post
+    // is not turned into a failed read.
+    (void)OSNotificationQueuePost(handle, IOSETCREDIT);
+}
+
 static oserr_t
 __RecvStream(
     _In_  OSHandle_t*                handle,
@@ -916,7 +946,7 @@ __RecvStream(
             total += count;
             offset += count;
             if (count) {
-                OSNotificationQueuePost(handle, IOSETCREDIT);
+                __SocketNotifySpace(handle);
             }
             if (!count || (rwOptions->flags & (STREAMBUFFER_ALLOW_PARTIAL | STREAMBUFFER_NO_BLOCK))) {
                 if (offset < iov->iov_len) {
@@ -962,21 +992,24 @@ __RecvMessage(
     // Reading a packet is an atomic action and the entire packet must be read
     // at once. So don't support STREAMBUFFER_ALLOW_PARTIAL
     rwOptions->flags &= ~(STREAMBUFFER_ALLOW_PARTIAL);
-    numbytes = (intmax_t)streambuffer_read_packet_start(stream, rwOptions, &packetCtx);
-    if (numbytes < sizeof(struct packethdr)) {
-        if (!numbytes) {
-            if (!(rwOptions->flags & STREAMBUFFER_ALLOW_PARTIAL)) {
-                _set_errno(EPIPE);
-                return -1;
-            }
-            return 0;
-        }
 
-        // If we read an invalid number of bytes then something evil happened.
+    // A blocking read waits for a packet, so it only returns zero for a
+    // disabled pipe. A non-blocking read also returns zero for an empty pipe.
+    numbytes = (intmax_t)streambuffer_read_packet_start(stream, rwOptions, &packetCtx);
+    if (numbytes == 0) {
+        if (streambuffer_has_option(stream, STREAMBUFFER_DISABLED) ||
+            !(rwOptions->flags & STREAMBUFFER_NO_BLOCK)) {
+            return OS_ELINKINVAL;
+        }
+        return OS_EWOULDBLOCK;
+    }
+
+    // Every packet that a writer of this pipe makes starts with a struct
+    // packethdr. A shorter one is dropped, and the pipe is reported as broken.
+    if (numbytes < sizeof(struct packethdr)) {
         streambuffer_read_packet_end(&packetCtx);
-        OSNotificationQueuePost(handle, IOSETCREDIT);
-        _set_errno(EPIPE);
-        return -1;
+        __SocketNotifySpace(handle);
+        return OS_ELINKINVAL;
     }
 
     // Reset the message flag so we can properly report status of message.
@@ -1031,7 +1064,7 @@ __RecvMessage(
             bytes_remaining -= bytes_to_copy;
         }
         streambuffer_read_packet_end(&packetCtx);
-        OSNotificationQueuePost(handle, IOSETCREDIT);
+        __SocketNotifySpace(handle);
 
         // The first special case is when there is more data available than we
         // requested, that means we simply trunc the data.
@@ -1050,7 +1083,7 @@ __RecvMessage(
     }
     else {
         streambuffer_read_packet_end(&packetCtx);
-        OSNotificationQueuePost(handle, IOSETCREDIT);
+        __SocketNotifySpace(handle);
         for (i = 0; i < message->msg_iovlen; i++) {
             struct iovec* iov = &message->msg_iov[i];
             iov->iov_len = 0;
