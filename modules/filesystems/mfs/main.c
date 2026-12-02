@@ -35,10 +35,7 @@
 
 #include "mfs.h"
 
-// Bit 0 of the unmount flags asks for an unmount without a storage flush.
-// The ctt_filesystem destroy request carries no flags, so requests.c always
-// passes 0 and every unmount through filed flushes.
-#define __UNMOUNT_WITHOUT_FLUSH 0x1
+#include <ctt_filesystem_service.h>
 
 static const char* RootEntryName = "<root>";
 
@@ -1159,8 +1156,10 @@ error_exit:
 // The storage is flushed first, without the lock. The flush waits for the
 // disk, and this job must not give way to other jobs while it holds the lock
 // before the free (see below). The flush only reads mfs->Storage, which never
-// changes after FsInitialize. A failed flush is logged and the teardown goes
-// on: a removed disk answers OS_ENOENT, and the mount must be freed anyway.
+// changes after FsInitialize. When filed sets CTT_FS_DESTROY_FLAGS_STORAGE_GONE
+// the disk is already gone, so the flush is skipped and nothing is sent to it.
+// A failed flush is logged and the teardown goes on: the mount must be freed
+// anyway.
 // OS_EOK is returned then, because the mount is gone. filed only logs a
 // Destroy error and releases the interface in any case
 // (VFSFileSystemDisconnectInterface in services/filed/filesystem.c), so the
@@ -1185,7 +1184,9 @@ FsDestroy(
         return OS_EINVALPARAMS;
     }
 
-    if (!(unmountFlags & __UNMOUNT_WITHOUT_FLUSH)) {
+    if (unmountFlags & CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {
+        TRACE("FsDestroy the storage is gone, it is not flushed");
+    } else {
         oserr = FSStorageFlush(&fileSystem->Storage);
         if (oserr != OS_EOK) {
             WARNING("FsDestroy failed to flush the storage, unmounting anyway: %u", oserr);

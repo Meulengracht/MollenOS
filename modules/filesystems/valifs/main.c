@@ -181,6 +181,9 @@ FsDestroy(
     _In_ unsigned int  unmountFlags)
 {
     struct __ValiFSContext* context = instanceData;
+
+    // valifs never writes to its storage, so there is nothing to flush and
+    // the destroy flags change nothing.
     _CRT_UNUSED(unmountFlags);
 
     __ValiFSContextDelete(context);

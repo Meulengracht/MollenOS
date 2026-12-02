@@ -50,12 +50,14 @@ FsDestroy(
         _In_ void*         instanceData,
         _In_ unsigned int  unmountFlags);
 
-void ctt_filesystem_destroy_invocation(struct gracht_message* message, const uintptr_t fsctx)
+// The destroy flags (fs_destroy_flags) go to FsDestroy as its unmount flags.
+void ctt_filesystem_destroy_invocation(struct gracht_message* message, const uintptr_t fsctx,
+                                       const enum ctt_fs_destroy_flags flags)
 {
     oserr_t oserr;
-    TRACE("ctt_filesystem_destroy_invocation()");
+    TRACE("ctt_filesystem_destroy_invocation(flags=0x%x)", flags);
 
-    oserr = FsDestroy((void*)fsctx, 0);
+    oserr = FsDestroy((void*)fsctx, (unsigned int)flags);
     ctt_filesystem_destroy_response(message, oserr);
 }
 
