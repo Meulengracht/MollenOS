@@ -73,6 +73,7 @@ struct Rp1PciMessages {
     struct PciMsixState*        State;
     DeviceIo_t                  Table;
     DeviceIo_t                  Apbs;
+    DeviceIo_t                  Sysinfo;
     uuid_t                      Allocation;
     int                         CommandTouched;
 };

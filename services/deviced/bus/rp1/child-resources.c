@@ -214,7 +214,8 @@ __StageCheckIdle(
 
 // The CheckPrepare entry of the RP1 bus. The clock and pin registers used by
 // the owners are only known for C0, and the firmware description of a UART
-// or MAC must have the layout the owners and drivers rely on.
+// or MAC must have the layout the owners and drivers rely on. The chip ID is
+// read when the runtime starts, which happens before any child is prepared.
 static oserr_t
 __StageCheckPrepare(
     _In_ void* context)
@@ -225,9 +226,9 @@ __StageCheckPrepare(
         return OS_EOK;
     }
 
-    if (child->Bus->Parent->Header->Revision != RP1_REVISION_C0) {
-        WARNING("__StageCheckPrepare: device %u RP1 revision %u is not supported, revision %u is",
-                child->DeviceId, child->Bus->Parent->Header->Revision, RP1_REVISION_C0);
+    if (child->Bus->ChipId != RP1_CHIP_ID_C0) {
+        WARNING("__StageCheckPrepare: device %u RP1 chip ID 0x%x is not supported, 0x%x (C0) is",
+                child->DeviceId, child->Bus->ChipId, RP1_CHIP_ID_C0);
         return OS_ENOTSUPPORTED;
     }
 

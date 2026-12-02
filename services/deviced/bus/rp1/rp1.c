@@ -323,13 +323,11 @@ __Rp1Attach(
     // Return no RP1 device list if setup fails.
     *attachmentOut = NULL;
 
-    // Only hardware revision C0 has the register and firmware formats this code supports.
-    if (device->Header->Revision != RP1_REVISION_C0) {
-        WARNING("__Rp1Attach: %u:%u:%u.%u revision %u is unsupported",
-                identification->Segment, device->Bus, device->Slot, device->Function,
-                device->Header->Revision);
-        return OS_ENOTSUPPORTED;
-    }
+    // The PCI revision ID does not tell the RP1 revision (C0 parts report 0).
+    // The runtime reads the SYSINFO chip ID once memory decoding is on, and
+    // refuses anything but C0 there (Rp1PciMessagesStart).
+    TRACE("__Rp1Attach: %u:%u:%u.%u PCI revision %u", identification->Segment,
+        device->Bus, device->Slot, device->Function, device->Header->Revision);
     
     // PCI vendor and device IDs identify RP1 but do not describe the hardware
     // inside it. Firmware must supply those devices' registers and interrupts.

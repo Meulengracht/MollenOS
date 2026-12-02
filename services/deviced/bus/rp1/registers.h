@@ -34,8 +34,15 @@
 #define RP1_VENDOR_ID        0x1de4
 #define RP1_DEVICE_ID        0x0001
 
-// Hardware revision supported by this driver (C0).
-#define RP1_REVISION_C0      2
+// The SYSINFO block at the start of BAR1. Its CHIP_ID register tells the RP1
+// revision. The PCI revision ID does not: a C0 part on a Compute Module 5
+// reports revision 0, and Linux's RP1 driver never reads it either. Only C0
+// has the register and firmware formats this code supports.
+#define RP1_SYSINFO_BAR      1
+#define RP1_SYSINFO_OFFSET   0x0U
+#define RP1_SYSINFO_LENGTH   0x8U
+#define RP1_SYSINFO_CHIP_ID  0x0U
+#define RP1_CHIP_ID_C0       0x20001927U
 
 // RP1's peripheral-control registers (APBS) occupy 0x1000 bytes at this offset
 // inside BAR1. A PCI Base Address Register (BAR) describes a device address

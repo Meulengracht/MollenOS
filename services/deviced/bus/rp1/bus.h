@@ -136,6 +136,10 @@ struct Rp1Bus {
     struct Rp1Runtime* Runtime;
     enum Rp1BusState   State;
 
+    // The SYSINFO CHIP_ID of this RP1, read when the runtime starts (see
+    // RP1_CHIP_ID_C0). 0 until then. Children are prepared only on C0.
+    uint32_t           ChipId;
+
     // The owners of the clock block and of the pin states of the GPIO block
     // (clocks.c and pins.c). NULL when the firmware describes no such block.
     // The dependency lock protects what they point to.

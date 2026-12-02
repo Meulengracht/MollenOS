@@ -318,16 +318,48 @@ __Rp1EnableMasked(
     return OS_EOK;
 }
 
+// Reads the SYSINFO chip ID at the start of BAR1 into bus->ChipId, and
+// refuses any RP1 but C0. Memory decoding must be on. The mapping stays in
+// runtime->Pci.Sysinfo until Rp1PciMessagesStop.
+static oserr_t
+__Rp1CheckChip(
+    _InOut_ struct Rp1Runtime* runtime)
+{
+    struct Rp1Bus* bus = runtime->Bus;
+    oserr_t        status;
+
+    status = __Rp1MapIo(
+        &runtime->Pci.Sysinfo,
+        bus->Bars[RP1_SYSINFO_BAR].CpuAddress + RP1_SYSINFO_OFFSET,
+        RP1_SYSINFO_LENGTH
+    );
+    if (status != OS_EOK) {
+        ERROR("__Rp1CheckChip: __Rp1MapIo SYSINFO failed: %u", status);
+        return status;
+    }
+
+    bus->ChipId = (uint32_t)DeviceIoRead(&runtime->Pci.Sysinfo, RP1_SYSINFO_CHIP_ID, 4);
+    if (bus->ChipId != RP1_CHIP_ID_C0) {
+        ERROR("__Rp1CheckChip: RP1 chip ID 0x%x is not supported, only 0x%x (C0) is",
+              bus->ChipId, RP1_CHIP_ID_C0);
+        return OS_ENOTSUPPORTED;
+    }
+    DEBUG("__Rp1CheckChip: RP1 C0, chip ID 0x%x", bus->ChipId);
+    return OS_EOK;
+}
+
 // Steps:
 // 1. Check the MSI-X table (__Rp1ProbeMessages).
 // 2. Stop bus mastering and legacy interrupts (__Rp1QuiesceCommand).
-// 3. Reserve all MSI-X entries and map the RP1 interrupt registers.
-// 4. Disable each RP1 interrupt and program it with the disabled message
+// 3. Reserve all MSI-X entries. This turns memory decoding on.
+// 4. Check that the chip is RP1 C0 (__Rp1CheckChip), then map the RP1
+//    interrupt registers.
+// 5. Disable each RP1 interrupt and program it with the disabled message
 //    (__Rp1DisableSources).
-// 5. Enable MSI-X with every entry masked (__Rp1EnableMasked).
-// 6. Turn bus mastering back on.
+// 6. Enable MSI-X with every entry masked (__Rp1EnableMasked).
+// 7. Turn bus mastering back on.
 // Nothing can send a message until every entry is masked, and bus mastering
-// stays off until then.
+// stays off until then. No RP1 register is written before the chip check.
 oserr_t
 Rp1PciMessagesStart(
     _InOut_ struct Rp1Runtime* runtime)
@@ -360,6 +392,13 @@ Rp1PciMessagesStart(
     status = PciMsixControl(&runtime->Pci.Access, &runtime->Pci.State, &request);
     if (status != OS_EOK) {
         ERROR("Rp1PciMessagesStart: PciMsixControl Reserve allocation %u failed: %u", request.Allocation, status);
+        return status;
+    }
+
+    // The reservation turned memory decoding on. Check the chip before any
+    // RP1 register is written.
+    status = __Rp1CheckChip(runtime);
+    if (status != OS_EOK) {
         return status;
     }
 
@@ -468,6 +507,12 @@ Rp1PciMessagesStop(
     status = __Rp1UnmapIo(&runtime->Pci.Apbs);
     if (status != OS_EOK) {
         ERROR("Rp1PciMessagesStop: __Rp1UnmapIo APBS failed: %u", status);
+        return status;
+    }
+
+    status = __Rp1UnmapIo(&runtime->Pci.Sysinfo);
+    if (status != OS_EOK) {
+        ERROR("Rp1PciMessagesStop: __Rp1UnmapIo SYSINFO failed: %u", status);
         return status;
     }
     return OS_EOK;
