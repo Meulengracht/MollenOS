@@ -101,12 +101,16 @@ Rp1BlockUnmap(
 }
 
 // Writes one register and reads it back through the same mapping.
-// DeviceIoWrite returning OS_EOK only confirms the I/O write.
+// DeviceIoWrite returning OS_EOK only confirms the I/O write. Only the bits
+// the step owns (Clear and Set) must read back as written. The others can be
+// read-only status bits that follow the write, such as ENABLED in a clock
+// CTRL register.
 static oserr_t
 __StepWrite(
     _In_ const struct Rp1RegisterStep* step,
     _In_ uint32_t                      value)
 {
+    uint32_t owned = step->Clear | step->Set;
     uint32_t readback;
     oserr_t  status;
 
@@ -117,9 +121,9 @@ __StepWrite(
     }
 
     readback = (uint32_t)DeviceIoRead(step->Io, step->Offset, 4);
-    if (readback != value) {
-        ERROR("__StepWrite: offset 0x%x reads back 0x%x after writing 0x%x",
-            step->Offset, readback, value);
+    if ((readback & owned) != (value & owned)) {
+        ERROR("__StepWrite: offset 0x%x reads back 0x%x after writing 0x%x (bits 0x%x checked)",
+            step->Offset, readback, value, owned);
         return OS_EUNKNOWN;
     }
     return OS_EOK;

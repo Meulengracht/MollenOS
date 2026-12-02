@@ -30,8 +30,11 @@
 
 /**
  * @brief One read-modify-write of a register. Io is the mapping the register
- * is reached through. Original holds the value read just before the write,
- * and is valid once the step has been counted as changed.
+ * is reached through. The step owns the bits in Clear and Set: it clears
+ * those in Clear, then sets those in Set. Only owned bits are checked after
+ * a write, since other bits can be read-only status that the write changes
+ * (bit 28 of a clock CTRL register). Original holds the value read just
+ * before the write, and is valid once the step has been counted as changed.
  */
 struct Rp1RegisterStep {
     DeviceIo_t* Io;

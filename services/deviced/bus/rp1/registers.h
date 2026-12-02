@@ -93,9 +93,13 @@
 
 // CTRL fields. Bits 1:0 (SRC) select the main input of clk_sys. Bits 9:5
 // (AUXSRC) select the auxiliary input. Bit 11 (ENABLE) turns the output on.
+// Bit 28 (ENABLED) is read-only and tells whether the output runs, so it
+// follows ENABLE after a write. Seen on a Compute Module 5: CLK_UART_CTRL
+// read 0x10000840, and after writing 0x10000040 it read back 0x40.
 #define RP1_CLK_CTRL_SRC_MASK     0x3U
 #define RP1_CLK_CTRL_AUXSRC_MASK  0x3e0U
 #define RP1_CLK_CTRL_ENABLE       (1U << 11)
+#define RP1_CLK_CTRL_ENABLED      (1U << 28)
 
 // clk_sys main input 2 is the SYS PLL. A DIV_INT value of 1 passes the input
 // clock through without dividing it.
