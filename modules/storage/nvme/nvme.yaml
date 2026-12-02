@@ -1,0 +1,13 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Access device registers and manage hardware interrupts.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
+
+  # PCI mass storage controller (class 0x01), non-volatile memory subclass
+  # (0x08), interface 0x02 (NVM Express). deviced builds the class value as
+  # class << 16 | subclass, and the subclass value as interface << 16.
+  type:
+    - class: 0x10008
+    - subclass: 0x20000
