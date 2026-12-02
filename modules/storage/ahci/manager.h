@@ -33,6 +33,8 @@
 #include <os/osdefs.h>
 #include <threads.h>
 
+#include <sys_storage_service.h>
+
 typedef enum {
     TransactionCreated,
     TransactionQueued,
@@ -159,7 +161,16 @@ __EXTERN oserr_t AhciManagerInitialize(void);
 __EXTERN void AhciManagerDestroy(void);
 __EXTERN size_t     AhciManagerGetFrameSize(void);
 __EXTERN oserr_t AhciManagerRegisterDevice(AhciController_t*, AhciPort_t*, uint32_t);
-__EXTERN void       AhciManagerUnregisterDevice(AhciController_t*, AhciPort_t*);
+/**
+ * @brief Unregisters the disk on the port from filed and forgets it. A port
+ * without a disk is left alone.
+ *
+ * @param reason SYS_STORAGE_UNREGISTER_REASON_DISK_GONE when the device left
+ *               the port, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING when
+ *               the controller is torn down with the device still attached.
+ */
+__EXTERN void       AhciManagerUnregisterDevice(AhciController_t*, AhciPort_t*,
+                                                enum sys_storage_unregister_reason reason);
 __EXTERN void       AhciManagerHandleControlResponse(AhciPort_t*, AhciTransaction_t*);
 
 /**

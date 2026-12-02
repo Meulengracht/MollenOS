@@ -100,13 +100,16 @@ __DriverInitialize(
     return oserr;
 }
 
+// The unmount flags are the destroy flags of the contract (fs_destroy_flags),
+// and are sent to the filesystem module as they are.
 static oserr_t
 __DriverDestroy(struct VFSInterface* interface, void* instanceData, unsigned int unmountFlags)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(interface->DriverID);
     oserr_t                  oserr;
 
-    if (ctt_filesystem_destroy(GetGrachtClient(), &msg.base, (uintptr_t)instanceData) != 0) {
+    if (ctt_filesystem_destroy(GetGrachtClient(), &msg.base, (uintptr_t)instanceData,
+                               (enum ctt_fs_destroy_flags)unmountFlags) != 0) {
         return __RequestNotSent(interface, "__DriverDestroy");
     }
 

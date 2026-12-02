@@ -37,6 +37,7 @@
 
 #include <ddk/storage.h>
 #include <ctt_storage_service.h>
+#include <sys_storage_service.h>
 
 #include "card.h"
 
@@ -441,9 +442,11 @@ SDStorageRegister(
  * @brief Unregister the disk from filed. Works like SDStorageRegister.
  *
  * @param adapter The adapter.
- * @param forced The forced argument of sys_storage unregister, set when the
- *               media is already gone. filed passes it on to its unmount
- *               calls, which ignore it today.
+ * @param reason The reason of sys_storage unregister.
+ *               SYS_STORAGE_UNREGISTER_REASON_DISK_GONE when the card is gone
+ *               or failed, so filed does not flush it.
+ *               SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING when the slot
+ *               stops with the card still in it.
  * @param done Called once with filed's result. OS_ENOENT means filed did not
  *             know the disk, which leaves it unregistered too.
  * @param context Passed to done.
@@ -451,9 +454,9 @@ SDStorageRegister(
  */
 __EXTERN oserr_t
 SDStorageUnregister(
-    _In_ SDStorage_t*                adapter,
-    _In_ bool                        forced,
-    _In_ SDStorageRegistrationDoneFn done,
-    _In_ void*                       context);
+    _In_ SDStorage_t*                       adapter,
+    _In_ enum sys_storage_unregister_reason reason,
+    _In_ SDStorageRegistrationDoneFn        done,
+    _In_ void*                              context);
 
 #endif //!__SD_STORAGE_H__

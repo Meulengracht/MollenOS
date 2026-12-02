@@ -56,7 +56,8 @@ DestroyElement(
     _In_ element_t* Element,
     _In_ void*      Context)
 {
-    MSDDeviceDestroy(Element->value);
+    // OnUnload: the driver stops, and the device may still be attached.
+    MSDDeviceDestroy(Element->value, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
 }
 
 void
@@ -113,8 +114,9 @@ OnUnregister(
         return OS_EUNKNOWN;
     }
 
+    // The USB device was detached.
     list_remove(&g_devices, &MsdDevice->Header);
-    return MSDDeviceDestroy(MsdDevice);
+    return MSDDeviceDestroy(MsdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
 }
 
 void ctt_storage_stat_invocation(struct gracht_message* message, const uuid_t deviceId)

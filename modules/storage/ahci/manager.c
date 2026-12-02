@@ -220,8 +220,8 @@ __RegisterStorage(
 
 static void
 __UnregisterStorage(
-        _In_ uuid_t  deviceId,
-        _In_ uint8_t forced)
+        _In_ uuid_t                             deviceId,
+        _In_ enum sys_storage_unregister_reason reason)
 {
     int                      status;
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
@@ -231,7 +231,7 @@ __UnregisterStorage(
         &msg.base,
         GetNativeHandle(__crt_get_server_iod()),
         deviceId,
-        forced
+        reason
     );
     if (status) {
         ERROR("__UnregisterStorage failed to send unregister for device %u: %i", deviceId, status);
@@ -246,8 +246,9 @@ __UnregisterStorage(
 
 void
 AhciManagerUnregisterDevice(
-    _In_ AhciController_t* controller,
-    _In_ AhciPort_t*       port)
+    _In_ AhciController_t*                  controller,
+    _In_ AhciPort_t*                        port,
+    _In_ enum sys_storage_unregister_reason reason)
 {
     AhciDevice_t* device = NULL;
     
@@ -264,7 +265,7 @@ AhciManagerUnregisterDevice(
     if (device == NULL) {
         return;
     }
-    __UnregisterStorage(device->Descriptor.DeviceID, 1);
+    __UnregisterStorage(device->Descriptor.DeviceID, reason);
     list_remove(&devices, &device->header);
     free(device);
 }

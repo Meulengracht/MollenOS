@@ -138,7 +138,8 @@ AhciPortCleanup(
         return status;
     }
     
-    AhciManagerUnregisterDevice(controller, port);
+    // The controller is torn down, and the device may still be attached.
+    AhciManagerUnregisterDevice(controller, port, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
     controller->Ports[port->Index] = NULL;
     free(port);
     return OS_EOK;
@@ -550,7 +551,7 @@ handler_loop:
         reg32_t tfd    = READ_VOLATILE(port->Registers->TaskFileData);
         reg32_t status = READ_VOLATILE(port->Registers->STSS);
         if (tfd & (AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ) || (AHCI_PORT_STSS_DET(status) != AHCI_PORT_SSTS_DET_ENABLED)) {
-            AhciManagerUnregisterDevice(controller, port);
+            AhciManagerUnregisterDevice(controller, port, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
             port->Connected = 0;
         }
         else {

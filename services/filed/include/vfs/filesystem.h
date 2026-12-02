@@ -133,11 +133,16 @@ VFSFileSystemConnectInterface(
         _In_ struct VFSInterface* interface);
 
 /**
- * @brief
+ * @brief Destroys the filesystem's instance in its interface and releases
+ * the interface. The filesystem keeps its place on the storage.
  *
- * @param fileSystem
- * @param flags
- * @return
+ * @param fileSystem The filesystem to disconnect.
+ * @param flags The destroy flags of the filesystem contract (fs_destroy_flags)
+ *              for the interface's Destroy. Only the unregister of a disk that
+ *              is gone passes CTT_FS_DESTROY_FLAGS_STORAGE_GONE. Every other
+ *              caller passes 0, and the filesystem flushes its storage.
+ * @return OS_EBUSY when no interface is connected, otherwise the result of
+ *         Destroy.
  */
 extern oserr_t
 VFSFileSystemDisconnectInterface(

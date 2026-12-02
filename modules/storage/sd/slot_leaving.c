@@ -137,15 +137,28 @@ __UnregisterFailed(
     return __LeavingNext;
 }
 
-// forced is set: the disk is gone from the driver's view once the adapter
-// has stopped.
+// The reason filed gets for the disk. A card that is gone, was replaced or
+// failed, and a host that failed, leave no disk to flush. SDSlotStop leaves
+// the card in the slot.
+static enum sys_storage_unregister_reason
+__UnregisterReason(
+    _In_ enum SDSlotLeaveReason reason)
+{
+    switch (reason) {
+        case SDSlotLeaveStop:
+            return SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING;
+        default:
+            return SYS_STORAGE_UNREGISTER_REASON_DISK_GONE;
+    }
+}
+
 static enum __LeavingProgress
 __SendUnregister(
     _In_ SDSlot_t* slot)
 {
     oserr_t oserr;
 
-    oserr = SDStorageUnregister(slot->Disk, true, __OnUnregistered, slot);
+    oserr = SDStorageUnregister(slot->Disk, __UnregisterReason(slot->LeaveReason), __OnUnregistered, slot);
     if (oserr == OS_EOK) {
         return __LeavingWaits;
     }

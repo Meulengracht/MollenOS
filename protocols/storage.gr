@@ -10,6 +10,21 @@ import "types"
 
 namespace sys
 
+// Why a driver removes a disk. filed uses it to decide whether the
+// filesystems on the disk may still write to it while they are unmounted.
+//   DISK_GONE:       the disk is gone. It was removed, the media was taken
+//                    out or changed, or the device stopped working. filed
+//                    does not send any more requests to the disk, and the
+//                    filesystems are unmounted without a flush.
+//   DRIVER_STOPPING: the driver is stopping, for example because the module
+//                    is unloaded or the controller is shut down. The disk is
+//                    still there, so the filesystems flush their data to it
+//                    while they are unmounted.
+enum storage_unregister_reason {
+    DISK_GONE = 1,
+    DRIVER_STOPPING = 2
+}
+
 service storage : message {
     // Adds a disk to filed. filed answers once it has checked the arguments and
     // listed the disk, before it sends the stat query back to the driver.
@@ -25,9 +40,13 @@ service storage : message {
     // Removes a disk from filed. filed answers once the disk is off its list,
     // before it unmounts the filesystems. When registration of the disk is
     // still running, the teardown is deferred to the end of registration and
-    // the answer is sent at once.
+    // the answer is sent at once. The reason decides how the filesystems on
+    // the disk are unmounted (see storage_unregister_reason). A deferred
+    // teardown uses the reason of the request.
     // Results:
     //   OS_EOK          the disk was removed, or its teardown was deferred.
     //   OS_ENOENT       no disk is registered for the driver ID and device ID pair.
-    func unregister(uuid_t driverId, uuid_t deviceId, bool forced) : (oserr_t result) = 2;
+    //   OS_EINVALPARAMS reason is not one of the storage_unregister_reason values.
+    //                   The disk stays registered.
+    func unregister(uuid_t driverId, uuid_t deviceId, storage_unregister_reason reason) : (oserr_t result) = 2;
 }

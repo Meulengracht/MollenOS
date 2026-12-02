@@ -236,6 +236,9 @@ __MemFSDestroy(
         _In_ void*                instanceData,
         _In_ unsigned int         unmountFlags)
 {
+    // A memory filesystem has no storage to flush, so the destroy flags
+    // change nothing.
+    _CRT_UNUSED(unmountFlags);
     TRACE("__MemFSDestroy()");
     if (instanceData == NULL) {
         return OS_EINVALPARAMS;

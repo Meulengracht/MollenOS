@@ -244,10 +244,10 @@ SDStorageRegister(
 
 oserr_t
 SDStorageUnregister(
-    _In_ SDStorage_t*                adapter,
-    _In_ bool                        forced,
-    _In_ SDStorageRegistrationDoneFn done,
-    _In_ void*                       context)
+    _In_ SDStorage_t*                       adapter,
+    _In_ enum sys_storage_unregister_reason reason,
+    _In_ SDStorageRegistrationDoneFn        done,
+    _In_ void*                              context)
 {
     int status;
 
@@ -265,7 +265,7 @@ SDStorageUnregister(
         &adapter->Registration.Message.base,
         adapter->Descriptor.DriverID,
         adapter->Descriptor.DeviceID,
-        forced ? 1U : 0U
+        reason
     );
     if (status != 0) {
         ERROR("SD storage %u: sending unregister to filed failed: %i", adapter->Descriptor.DeviceID, status);

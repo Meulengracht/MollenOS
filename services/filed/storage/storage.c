@@ -27,6 +27,7 @@
 #include <vfs/scope.h>
 #include <vfs/vfs.h>
 
+#include <ctt_filesystem_service.h>
 #include <sys_storage_service_server.h>
 
 static void __StorageDestroy(struct VFSStorage* storage, unsigned int flags);
@@ -442,6 +443,7 @@ exit:
 
 // Unmounts each filesystem on the storage and disconnects its interface. The
 // filesystems stay in the storage's list. VFSStorageDelete destroys them.
+// flags are the destroy flags (ctt fs_destroy_flags) the interfaces get.
 static void
 __StorageUnmount(
         _In_ struct VFSStorage* fsStorage,
@@ -483,15 +485,47 @@ __StorageDestroy(
     VFSStorageDelete(storage);
 }
 
+// The destroy flags the filesystems of a disk are unmounted with, from the
+// reason of its unregister. A disk that is gone must not be written to, so
+// its filesystems skip the flush. A disk whose driver is stopping is still
+// there, and gets the normal unmount (flags 0).
+static oserr_t
+__DestroyFlagsFromReason(
+        _In_  enum sys_storage_unregister_reason reason,
+        _Out_ unsigned int*                      flags)
+{
+    switch (reason) {
+        case SYS_STORAGE_UNREGISTER_REASON_DISK_GONE:
+            *flags = CTT_FS_DESTROY_FLAGS_STORAGE_GONE;
+            return OS_EOK;
+        case SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING:
+            *flags = 0;
+            return OS_EOK;
+        default:
+            return OS_EINVALPARAMS;
+    }
+}
+
 // Removes a disk. The disk is taken off the list and the result is sent
 // before the teardown starts. A disk that is still registering is only marked,
-// and registration tears it down when it finishes. Every path sends exactly
-// one result.
+// and registration tears it down when it finishes, with the flags of this
+// reason. Every path sends exactly one result.
 void sys_storage_unregister_invocation(struct gracht_message* message,
-                                       const uuid_t driverId, const uuid_t deviceId, const uint8_t forced)
+                                       const uuid_t driverId, const uuid_t deviceId,
+                                       const enum sys_storage_unregister_reason reason)
 {
     struct VFSStorage* fsStorage;
-    TRACE("sys_storage_unregister_invocation(driver=%u, device=%u)", driverId, deviceId);
+    unsigned int       destroyFlags;
+    oserr_t            oserr;
+    TRACE("sys_storage_unregister_invocation(driver=%u, device=%u, reason=%u)", driverId, deviceId, reason);
+
+    oserr = __DestroyFlagsFromReason(reason, &destroyFlags);
+    if (oserr != OS_EOK) {
+        WARNING("sys_storage_unregister_invocation driver %u device %u sent an unknown reason %u",
+                driverId, deviceId, reason);
+        __SendUnregisterResult(message, driverId, deviceId, oserr);
+        return;
+    }
 
     usched_mtx_lock(&g_diskLock);
     fsStorage = __FindRegisteredDisk(driverId, deviceId);
@@ -508,7 +542,7 @@ void sys_storage_unregister_invocation(struct gracht_message* message,
     // The driver can treat the disk as removed, so the result is OS_EOK.
     if (fsStorage->State == VFSSTORAGE_STATE_INITIALIZING) {
         fsStorage->UnregisterPending = true;
-        fsStorage->UnregisterFlags = forced;
+        fsStorage->UnregisterFlags = destroyFlags;
         usched_mtx_unlock(&g_diskLock);
         TRACE("sys_storage_unregister_invocation driver %u device %u is still registering, teardown deferred",
               driverId, deviceId);
@@ -532,5 +566,5 @@ void sys_storage_unregister_invocation(struct gracht_message* message,
     // own device lock while it waits for this result would block those
     // requests, and the unmount would never finish.
     __SendUnregisterResult(message, driverId, deviceId, OS_EOK);
-    __StorageDestroy(fsStorage, forced);
+    __StorageDestroy(fsStorage, destroyFlags);
 }

@@ -89,8 +89,8 @@ __RegisterStorage(
 // not keep the response around.
 static void
 __UnregisterStorage(
-        _In_ uuid_t  deviceId,
-        _In_ uint8_t forced)
+        _In_ uuid_t                             deviceId,
+        _In_ enum sys_storage_unregister_reason reason)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
     int                      status;
@@ -100,7 +100,7 @@ __UnregisterStorage(
         &msg.base,
         GetNativeHandle(__crt_get_server_iod()),
         deviceId,
-        forced
+        reason
     );
     if (status != 0) {
         ERROR("[msd] failed to send unregister for device %u: %i", deviceId, status);
@@ -284,8 +284,8 @@ MSDDeviceCreate(
     return msdDevice;
 
 Error:
-    // Cleanup
-    MSDDeviceDestroy(msdDevice);
+    // The device did not start, so it is not used again.
+    MSDDeviceDestroy(msdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
     return NULL;
 }
 
@@ -311,10 +311,11 @@ MSDDeviceRegisterStorage(
 
 oserr_t
 MSDDeviceDestroy(
-        _In_ MSDDevice_t* msdDevice)
+        _In_ MSDDevice_t*                       msdDevice,
+        _In_ enum sys_storage_unregister_reason reason)
 {
     // Notify diskmanager
-    __UnregisterStorage(msdDevice->Device->Base.Id, 1);
+    __UnregisterStorage(msdDevice->Device->Base.Id, reason);
 
     // Flush existing requests?
     // @todo

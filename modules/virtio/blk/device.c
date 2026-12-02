@@ -89,9 +89,12 @@ VirtioBlkDeviceRegisterStorage(
 // Unregisters the disk from filed without waiting for the result. This also
 // runs from the interrupt event path in the module main loop, see
 // VirtioBlkDeviceRegisterStorage for why the result cannot be awaited there.
+// reason is SYS_STORAGE_UNREGISTER_REASON_DISK_GONE for a device that failed,
+// and SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING for the teardown.
 static void
 __UnregisterStorage(
-    _In_ VirtioBlkDevice_t* device)
+    _In_ VirtioBlkDevice_t*                 device,
+    _In_ enum sys_storage_unregister_reason reason)
 {
     struct vali_link_message message = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
     int                      status;
@@ -105,7 +108,7 @@ __UnregisterStorage(
         &message.base,
         GetNativeHandle(__crt_get_server_iod()),
         device->Descriptor.DeviceID,
-        1
+        reason
     );
     
     device->Registered = 0;
@@ -172,7 +175,7 @@ VirtioBlkRecoverDevice(
 error:
     ERROR("Virtio block device recovery failed: %u", oserr);
     VirtioPciSetFailed(&device->Transport);
-    __UnregisterStorage(device);
+    __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
     return oserr;
 }
 
@@ -275,8 +278,9 @@ VirtioBlkDeviceDestroy(
     }
     TRACE("VirtioBlkDeviceDestroy(device=%u)", device->Descriptor.DeviceID);
 
-    // Stop new storage requests before removing interrupts and freeing queue memory.
-    __UnregisterStorage(device);
+    // Stop new storage requests before removing interrupts and freeing queue
+    // memory. A device that failed earlier is already unregistered.
+    __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING);
 
     if (device->Transport.Device != NULL && !device->Transport.Closing) {
         oserr = VirtioBlkResetRequestQueue(device);
@@ -338,7 +342,7 @@ VirtioBlkDeviceHandleConfigurationChange(
         return VirtioBlkRecoverDevice(device);
     }
     if (status & VIRTIO_STATUS_FAILED) {
-        __UnregisterStorage(device);
+        __UnregisterStorage(device, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
         return OS_EDEVFAULT;
     }
     return VirtioBlkReadConfiguration(device);

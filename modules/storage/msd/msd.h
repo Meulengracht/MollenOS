@@ -29,6 +29,8 @@
 #include <ddk/devices/usb.h>
 #include <ddk/storage.h>
 
+#include <sys_storage_service.h>
+
 /* USB mass storage subclass codes. */
 #define MSD_SUBCLASS_RBC			    0x01    // Reduced Block Command Set
 #define MSD_SUBCLASS_ATAPI			    0x02
@@ -180,11 +182,16 @@ MSDDeviceRegisterStorage(
  * @brief Unregisters the storage device and frees its buffers and device data.
  *
  * @param msdDevice Device to destroy.
+ * @param reason Why the disk is removed. SYS_STORAGE_UNREGISTER_REASON_DISK_GONE
+ *               when the device was detached or did not start, and
+ *               SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING when the driver
+ *               unloads with the device still attached.
  * @return OS_EOK on success.
  */
 extern oserr_t
 MSDDeviceDestroy(
-        _In_ MSDDevice_t *msdDevice);
+        _In_ MSDDevice_t*                       msdDevice,
+        _In_ enum sys_storage_unregister_reason reason);
 
 /**
  * @brief Selects the transport operations and checks the required endpoints.
