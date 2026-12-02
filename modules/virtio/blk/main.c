@@ -434,6 +434,35 @@ __ctt_storage_transfer_invocation(
 }
 
 static void
+__ctt_storage_flush_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId)
+{
+    VirtioBlkDevice_t* device = __FindStorageDevice(deviceId);
+    oserr_t            oserr;
+
+    if (device == NULL) {
+        ctt_storage_flush_response(message, OS_ENOENT);
+        return;
+    }
+
+    // Without VIRTIO_BLK_F_FLUSH the device writes through, so every write
+    // it has completed is already stored.
+    if (!(device->Features & VIRTIO_BLK_F_FLUSH)) {
+        ctt_storage_flush_response(message, OS_EOK);
+        return;
+    }
+
+    // If the flush is queued, we send the response after it completes.
+    // Respond here only if setup fails.
+    oserr = VirtioBlkDeviceFlush(device, message);
+    if (oserr != OS_EOK) {
+        ERROR("Failed to start the flush of Virtio storage device %u: %u", deviceId, oserr);
+        ctt_storage_flush_response(message, oserr);
+    }
+}
+
+static void
 __ctt_storage_stat_invocation(
     _In_ struct gracht_message* message,
     _In_ const uuid_t           deviceId)
@@ -530,6 +559,17 @@ ctt_storage_transfer_invocation(
     // Service calls can yield. Keep the device and DMA state locked until done.
     usched_mtx_lock(&g_lock);
     __ctt_storage_transfer_invocation(message, deviceId, direction, sectorLow, sectorHigh, buffer, sectorCount);
+    usched_mtx_unlock(&g_lock);
+}
+
+void
+ctt_storage_flush_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId)
+{
+    // Service calls can yield. Keep the device and DMA state locked until done.
+    usched_mtx_lock(&g_lock);
+    __ctt_storage_flush_invocation(message, deviceId);
     usched_mtx_unlock(&g_lock);
 }
 

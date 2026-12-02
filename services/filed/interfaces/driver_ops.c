@@ -539,6 +539,27 @@ __DriverSeek(struct VFSInterface* interface, void* instanceData, void* data, uin
     return oserr;
 }
 
+static oserr_t
+__DriverFlush(struct VFSInterface* interface, void* instanceData, void* data)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(interface->DriverID);
+    oserr_t                  oserr;
+
+    if (ctt_filesystem_flush(GetGrachtClient(), &msg.base, (uintptr_t)instanceData, (uintptr_t)data) != 0) {
+        return __RequestNotSent(interface, "__DriverFlush");
+    }
+
+    oserr = __AwaitAnswer(interface, "__DriverFlush", &msg);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    if (ctt_filesystem_flush_result(GetGrachtClient(), &msg.base, &oserr) != 0) {
+        return __AnswerUnreadable(interface, "__DriverFlush");
+    }
+    return oserr;
+}
+
 struct VFSOperations g_driverOps = {
         .Initialize = __DriverInitialize,
         .Destroy = __DriverDestroy,
@@ -553,5 +574,6 @@ struct VFSOperations g_driverOps = {
         .Truncate = __DriverTruncate,
         .Read = __DriverRead,
         .Write = __DriverWrite,
-        .Seek = __DriverSeek
+        .Seek = __DriverSeek,
+        .Flush = __DriverFlush
 };

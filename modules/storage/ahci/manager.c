@@ -35,6 +35,17 @@
 
 extern int __crt_get_server_iod(void);
 
+// IDENTIFY DEVICE fields for the volatile write cache (ATA8-ACS, IDENTIFY
+// DEVICE data). Words 82 and 83 hold valid data only when bits 15:14 of word
+// 83 are 01, and words 85 to 87 only when bits 15:14 of word 87 are 01.
+#define __IDENTIFY_VALID_MASK          0xC000
+#define __IDENTIFY_VALID               0x4000
+// Word 82 bit 5: the device has a volatile write cache. Word 85 bit 5: the
+// cache is turned on.
+#define __IDENTIFY_WRITE_CACHE         (1 << 5)
+// Word 83 bit 13: FLUSH CACHE EXT is supported. Word 86 bit 13 repeats it.
+#define __IDENTIFY_FLUSH_CACHE_EXT     (1 << 13)
+
 static list_t devices        = LIST_INIT;
 static uuid_t g_nextDeviceId = 0;
 static size_t g_frameSize;
@@ -258,6 +269,36 @@ AhciManagerUnregisterDevice(
     free(device);
 }
 
+// Decides how a flush reaches the write cache. Only a cache that is turned
+// on (word 85) can hold writes that are not on the media yet, so a device
+// whose cache is off, or that does not report it, needs no flush command.
+// FLUSH CACHE EXT is used only with 48-bit addressing, the same condition
+// that selects the EXT read and write commands. A device with the cache on
+// gets FLUSH CACHE otherwise, even when word 83 bit 12 does not list it. An
+// old device that rejects the command then fails the flush, instead of the
+// driver reporting data as stored that may still be in the cache.
+static AhciWriteCache_t
+__GetWriteCache(
+    _In_ const ATAIdentify_t* identify,
+    _In_ int                  addressingMode)
+{
+    if ((identify->CommandSetSupport1 & __IDENTIFY_VALID_MASK) != __IDENTIFY_VALID ||
+        (identify->CommandSetEnabled2 & __IDENTIFY_VALID_MASK) != __IDENTIFY_VALID) {
+        return AhciWriteCacheNone;
+    }
+
+    if (!(identify->CommandSetSupport0 & __IDENTIFY_WRITE_CACHE) ||
+        !(identify->CommandSetEnabled0 & __IDENTIFY_WRITE_CACHE)) {
+        return AhciWriteCacheNone;
+    }
+
+    if (addressingMode == AHCI_DEVICE_MODE_LBA48 &&
+        (identify->CommandSetSupport1 & __IDENTIFY_FLUSH_CACHE_EXT)) {
+        return AhciWriteCacheFlushExt;
+    }
+    return AhciWriteCacheFlush;
+}
+
 static void
 HandleIdentifyCommand(
     _In_ AhciDevice_t* device)
@@ -288,6 +329,9 @@ HandleIdentifyCommand(
     else {
         device->AddressingMode = 0; // CHS
     }
+
+    device->WriteCache = __GetWriteCache(deviceInformation, device->AddressingMode);
+    TRACE("HandleIdentifyCommand write cache %u", device->WriteCache);
 
     // ATA LBAs and request lengths use logical sectors. Word 106 is valid
     // only when bits 15:14 are 01; bit 12 then selects words 117:118.

@@ -41,6 +41,7 @@ typedef oserr_t (*FsRead_t)(struct VFSInterface*, void* instanceData, void* data
 typedef oserr_t (*FsWrite_t)(struct VFSInterface*, void* instanceData, void* data, const SHMTransfer_t* transfer, size_t* unitsWritten);
 typedef oserr_t (*FsTruncate_t)(struct VFSInterface*, void* instanceData, void* data, uint64_t size);
 typedef oserr_t (*FsSeek_t)(struct VFSInterface*, void* instanceData, void* data, uint64_t absolutePosition, uint64_t* absolutePositionOut);
+typedef oserr_t (*FsFlush_t)(struct VFSInterface*, void* instanceData, void* data);
 
 struct VFSOperations {
     FsInitialize_t      Initialize;
@@ -59,6 +60,7 @@ struct VFSOperations {
     FsRead_t            Read;
     FsWrite_t           Write;
     FsSeek_t            Seek;
+    FsFlush_t           Flush;
 };
 
 struct VFSInterface {

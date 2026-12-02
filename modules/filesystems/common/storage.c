@@ -32,6 +32,13 @@
 #include <ctt_storage_service_client.h>
 #include <sys_file_service_client.h>
 
+// A file has no sector size of its own. File-backed partitions count in
+// 512-byte sectors, the same unit filed uses for file-backed storage
+// (services/filed/storage/storage_file.c). The sector numbers filed hands
+// over, such as the start of the partition, count in that unit, so the two
+// must match.
+#define FILE_STORAGE_SECTOR_SIZE 512
+
 static oserr_t
 __StatDevice(
         _In_ uuid_t               driverID,
@@ -76,11 +83,11 @@ __ReadFile(
     // reset the result in any case
     *completed = 0;
 
-    if (sector->QuadPart > UINT64_MAX / 512 || count > SIZE_MAX / 512) {
+    if (sector->QuadPart > UINT64_MAX / FILE_STORAGE_SECTOR_SIZE || count > SIZE_MAX / FILE_STORAGE_SECTOR_SIZE) {
         return OS_EINVALPARAMS;
     }
 
-    position.QuadPart = sector->QuadPart * 512;
+    position.QuadPart = sector->QuadPart * FILE_STORAGE_SECTOR_SIZE;
     
     status = OSTransferFileAt(
         handleID,
@@ -88,10 +95,10 @@ __ReadFile(
         buffer,
         offset,
         false,
-        count * 512,
+        count * FILE_STORAGE_SECTOR_SIZE,
         &bytes
     );
-    *completed = bytes / 512;
+    *completed = bytes / FILE_STORAGE_SECTOR_SIZE;
     return status;
 }
 
@@ -111,11 +118,11 @@ __WriteFile(
     // reset the result in any case
     *completed = 0;
 
-    if (sector->QuadPart > UINT64_MAX / 512 || count > SIZE_MAX / 512) {
+    if (sector->QuadPart > UINT64_MAX / FILE_STORAGE_SECTOR_SIZE || count > SIZE_MAX / FILE_STORAGE_SECTOR_SIZE) {
         return OS_EINVALPARAMS;
     }
 
-    position.QuadPart = sector->QuadPart * 512;
+    position.QuadPart = sector->QuadPart * FILE_STORAGE_SECTOR_SIZE;
 
     status = OSTransferFileAt(
         handleID,
@@ -123,10 +130,10 @@ __WriteFile(
         buffer,
         offset,
         true,
-        count * 512,
+        count * FILE_STORAGE_SECTOR_SIZE,
         &bytes
     );
-    *completed = bytes / 512;
+    *completed = bytes / FILE_STORAGE_SECTOR_SIZE;
     return status;
 }
 
@@ -163,8 +170,8 @@ __StatFile(
     // Use the file size and handle to describe the storage.
     stats->DriverID = OSServiceGetFile();
     stats->DeviceID = handleID;
-    stats->SectorCount = fstats.size / 512;
-    stats->SectorSize  = 512; // TODO this can change in the future
+    stats->SectorCount = fstats.size / FILE_STORAGE_SECTOR_SIZE;
+    stats->SectorSize  = FILE_STORAGE_SECTOR_SIZE;
     stats->Flags = 0;
     stats->LUNCount = 1;
 
@@ -263,6 +270,22 @@ FSStorageWrite(
                     written
             );
         } break;
+    }
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+FSStorageFlush(
+        _In_ struct VFSStorageParameters* storageParameters)
+{
+    switch (storageParameters->StorageType) {
+        case VFSSTORAGE_TYPE_DEVICE:
+            return StorageFlush(
+                    storageParameters->Storage.Device.DriverID,
+                    storageParameters->Storage.Device.DeviceID
+            );
+        case VFSSTORAGE_TYPE_FILE:
+            return OSFlushFile(storageParameters->Storage.File.HandleID);
     }
     return OS_ENOTSUPPORTED;
 }

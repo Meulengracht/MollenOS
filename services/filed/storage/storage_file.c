@@ -23,6 +23,14 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+// A file has no sector size of its own. File-backed storage counts in
+// 512-byte sectors, the unit the partition tables and filesystem images
+// mounted from a file are made with by default. The filesystem modules read a
+// file-backed partition with the same size (see __StatFile in
+// modules/filesystems/common/storage.c), so the two must match. An image made
+// for 4096-byte sectors cannot be mounted from a file.
+#define FILE_STORAGE_SECTOR_SIZE 512
+
 static oserr_t __ReadFile(struct VFSStorage*, uuid_t, size_t, UInteger64_t*, size_t, size_t*);
 static oserr_t __WriteFile(struct VFSStorage*, uuid_t, size_t, UInteger64_t*, size_t, size_t*);
 
@@ -46,8 +54,8 @@ __QueryFileStats(
 
     stats->DriverID = UUID_INVALID;
     stats->DeviceID = fileHandleID;
-    stats->SectorCount = fstats.Size / 512;
-    stats->SectorSize  = 512; // TODO this can change in the future
+    stats->SectorCount = fstats.Size / FILE_STORAGE_SECTOR_SIZE;
+    stats->SectorSize  = FILE_STORAGE_SECTOR_SIZE;
     stats->Flags = 0;
     stats->LUNCount = 1;
 
@@ -114,18 +122,18 @@ __TransferFile(
         return OS_EOK;
     }
     
-    if (sector->QuadPart > UINT64_MAX / 512 || count > UINT32_MAX / 512 || offset > UINT32_MAX) {
+    if (sector->QuadPart > UINT64_MAX / FILE_STORAGE_SECTOR_SIZE || count > UINT32_MAX / FILE_STORAGE_SECTOR_SIZE || offset > UINT32_MAX) {
         return OS_EINVALPARAMS;
     }
     
-    position.QuadPart = sector->QuadPart * 512;
+    position.QuadPart = sector->QuadPart * FILE_STORAGE_SECTOR_SIZE;
     start = offset - offset % pageSize;
-    if (count * 512 > UINT32_MAX - (offset - start) ||
-        count * 512 + offset - start > SIZE_MAX - (pageSize - 1)) {
+    if (count * FILE_STORAGE_SECTOR_SIZE > UINT32_MAX - (offset - start) ||
+        count * FILE_STORAGE_SECTOR_SIZE + offset - start > SIZE_MAX - (pageSize - 1)) {
         return OS_EINVALPARAMS;
     }
 
-    extent = ((count * 512 + offset - start + pageSize - 1) / pageSize) * pageSize;
+    extent = ((count * FILE_STORAGE_SECTOR_SIZE + offset - start + pageSize - 1) / pageSize) * pageSize;
     if (extent > UINT32_MAX) {
         return OS_EINVALPARAMS;
     }
@@ -146,7 +154,7 @@ __TransferFile(
     }
     
     transfer.RelativeOffset = (uint32_t)(offset - start);
-    transfer.RequestedLength = (uint32_t)(count * 512);
+    transfer.RequestedLength = (uint32_t)(count * FILE_STORAGE_SECTOR_SIZE);
     
     if (write) {
         status = VFSNodeWriteAt(storage->Protocol.Storage.File.HandleID, &position, &transfer, &bytes);
@@ -156,7 +164,7 @@ __TransferFile(
 
     OSGrantTokenRevoke(transfer.Token.ControlHandleID);
     
-    *completed = bytes / 512;
+    *completed = bytes / FILE_STORAGE_SECTOR_SIZE;
     return status;
 }
 

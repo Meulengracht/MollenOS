@@ -267,6 +267,7 @@ __FindEntryOrFreeInDirectory(
     while (1) {
         FileRecord_t* record = NULL;
         MapRecord_t   link;
+        size_t        recordCount;
 
         TRACE("__FindEntryOrFreeInDirectory: reading bucket %u", currentBucket);
         oserr = __ReadCurrentBucket(mfs, currentBucket, &link);
@@ -275,10 +276,12 @@ __FindEntryOrFreeInDirectory(
             return oserr;
         }
 
-        // Iterate the number of records in a bucket
-        // A record spans two sectors
+        // Iterate the records of the run. A record is 1024 bytes, which is two
+        // sectors of 512 bytes or a quarter of a 4096-byte sector, so the count
+        // comes from the byte size of the run.
         record = (FileRecord_t*)SHMBuffer(&mfs->TransferBuffer);
-        for (size_t i = 0; i < ((mfs->SectorsPerBucket * link.Length) / 2); i++) {
+        recordCount = (MFS_SECTORCOUNT(mfs, link.Length) * mfs->SectorSize) / sizeof(FileRecord_t);
+        for (size_t i = 0; i < recordCount; i++) {
             mstring_t* filename;
             int        compareResult;
 

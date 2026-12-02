@@ -78,9 +78,9 @@
  * the loop instead of a nested call, so the stack does not grow with the
  * queue.
  *
- * Threading: __Schedule and SDStorageDescribe run in any job. They read only
- * fields that never change after SDStorageCreate, and the two atomic queue
- * fields. Everything else runs on the controller worker.
+ * Threading: __Schedule, SDStorageDescribe and SDStorageFlush run in any job.
+ * They read only fields that never change after SDStorageCreate, and the two
+ * atomic queue fields. Everything else runs on the controller worker.
  */
 
 #include <ddk/dma.h>
@@ -1138,6 +1138,23 @@ SDStorageTransfer(
         return;
     }
     __Schedule(adapter, message, direction, firstSector, sectorCount, buffer);
+}
+
+oserr_t
+SDStorageFlush(
+    _In_ SDStorage_t* adapter)
+{
+    if (adapter == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Neither card kind runs with a volatile write cache. MMC setup turns an
+    // eMMC cache off (CACHE_CTRL, see mmc_setup.c), and SD setup never turns
+    // on the cache of an SD card, which is off after power-up. A write is
+    // answered only after the card has programmed it, so there is nothing
+    // left to flush. A stopped adapter answers with its stop cause, as a
+    // transfer would.
+    return __StopCause(adapter);
 }
 
 // Ends a wait of the running request early. A request that waits for the

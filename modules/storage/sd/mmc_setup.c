@@ -541,9 +541,11 @@ __PartitionStatusFinish(
     return verdict;
 }
 
-// Whether the write cache is on. The storage contract has no flush request,
-// so data in the cache could be lost on power loss without the client ever
-// knowing. CACHE_CTRL is reset by CMD0 (it is R/W/E_P), so this is rare.
+// Whether the write cache is on. Setup turns it off, so a write is stored
+// once the device has programmed it, and the storage adapter answers a
+// flush request without a command (SDStorageFlush). Turning the cache on
+// would need a FLUSH_CACHE switch for each flush instead. CACHE_CTRL is reset
+// by CMD0 (it is R/W/E_P), so finding it on is rare.
 static bool
 __CacheSwitchNeeded(
     _In_ const SDCard_t* card)

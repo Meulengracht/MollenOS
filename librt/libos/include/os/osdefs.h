@@ -114,6 +114,12 @@ typedef enum oserr {
     OS_EHOSTUNREACHABLE,    // Host could not be reached
     OS_ENOTCONNECTED,       // Not connected
     OS_EISCONNECTED,        // Already connected
+    OS_EADDRINUSE,          // Address or port is already in use
+    OS_EADDRNOTAVAIL,       // Address is not one of this host
+    OS_ENETUNREACH,         // No route to the network
+    OS_EMSGSIZE,            // Message is larger than the path allows
+    OS_EAFNOSUPPORT,        // Address family is not supported
+    OS_EWOULDBLOCK,         // Operation would block and blocking was not allowed
     
     __OS_ECOUNT
 } oserr_t;

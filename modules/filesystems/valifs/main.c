@@ -541,6 +541,18 @@ FsWrite(
     return OS_ENOTSUPPORTED;
 }
 
+// ValiFS is read-only, so nothing is ever written and there is nothing to
+// flush.
+oserr_t
+FsFlush(
+    _In_ void* instanceData,
+    _In_ void* data)
+{
+    _CRT_UNUSED(instanceData);
+    _CRT_UNUSED(data);
+    return OS_EOK;
+}
+
 oserr_t
 FsTruncate(
     _In_ void*    instanceData,

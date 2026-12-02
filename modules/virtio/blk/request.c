@@ -35,17 +35,31 @@
 // Reserve one descriptor for the header and one for the status byte.
 #define VIRTIO_BLK_CHAIN_OVERHEAD  2
 
+// A flush chain is the header and the status byte, without data descriptors.
+#define VIRTIO_BLK_FLUSH_DESCRIPTORS VIRTIO_BLK_CHAIN_OVERHEAD
+
 COMPILE_TIME_ASSERT(sizeof(VirtioBlkRequestHeader_t) == 16);
 
+// The storage request a VirtioBlkRequest_t serves. This decides which chain is
+// built and which response is sent.
+enum VirtioBlkRequestKind {
+    // ctt_storage transfer: one or more chains with data descriptors.
+    VirtioBlkRequestTransfer,
+    // ctt_storage flush: one VIRTIO_BLK_T_FLUSH chain without data.
+    VirtioBlkRequestFlush
+};
+
 /**
- * @brief Tracks one storage transfer across one or more queue chains.
+ * @brief Tracks one storage request across one or more queue chains.
  *
  * The previous chain must complete before Metadata can be reused. Data stays
- * attached for the entire transfer. DeferredMessage is used to send one response
- * after the transfer completes or fails and all request resources are released.
+ * attached for the entire transfer. A flush has no Data, Mapping or sectors,
+ * and uses a single chain. DeferredMessage is used to send one response after
+ * the request completes or fails and all request resources are released.
  */
 typedef struct VirtioBlkRequest {
     VirtioBlkDevice_t*    Device;             // Device and queue serving the transfer.
+    enum VirtioBlkRequestKind Kind;
     struct DMABuffer*     Metadata;
     uint64_t              MetadataAddress;
     OSHandle_t            Data;
@@ -98,8 +112,15 @@ __DestroyRequest(
     }
     
     if (request->Deferred) {
-        ctt_storage_transfer_response(&request->DeferredMessage[0],
-            request->Result, request->SectorsTransferred);
+        switch (request->Kind) {
+            case VirtioBlkRequestTransfer:
+                ctt_storage_transfer_response(&request->DeferredMessage[0],
+                    request->Result, request->SectorsTransferred);
+                break;
+            case VirtioBlkRequestFlush:
+                ctt_storage_flush_response(&request->DeferredMessage[0], request->Result);
+                break;
+        }
     }
     free(request);
     return OS_EOK;
@@ -149,6 +170,57 @@ VirtioBlkRetryRequests(
 }
 
 /**
+ * Allocate a request with room for the deferred message, and its metadata.
+ * The RPC is not deferred yet. On failure, the caller must respond to the
+ * original message.
+ */
+static oserr_t
+__AllocateRequest(
+    _In_  VirtioBlkDevice_t*        device,
+    _In_  struct gracht_message*    message,
+    _In_  enum VirtioBlkRequestKind kind,
+    _Out_ VirtioBlkRequest_t**      requestOut)
+{
+    VirtioBlkRequest_t* request;
+    size_t              requestSize;
+    size_t              deferredMessageSize = GRACHT_MESSAGE_DEFERRABLE_SIZE(message);
+    uint32_t            metadataSegments;
+    oserr_t             oserr;
+
+    *requestOut = NULL;
+    if (deferredMessageSize > SIZE_MAX - sizeof(VirtioBlkRequest_t)) {
+        return OS_EOVERFLOW;
+    }
+
+    requestSize = sizeof(VirtioBlkRequest_t) + deferredMessageSize;
+    request = calloc(1, requestSize);
+    if (request == NULL) {
+        return OS_EOOM;
+    }
+    request->Data.ID = UUID_INVALID;
+    request->Device = device;
+    request->Kind = kind;
+
+    // The header and status byte stay shared with the device across iterations.
+    // Access requires barriers, but no DMA begin/end calls for this allocation.
+    oserr = DMAAllocate(
+        device->Transport.DmaContext,
+        &(struct DMARequirements) {
+            .Length = VIRTIO_BLK_METADATA_SIZE, .Alignment = 16, .Contiguous = true
+        },
+        &request->Metadata
+    );
+    if (oserr != OS_EOK) {
+        __CleanupRequest(request);
+        return oserr;
+    }
+
+    request->MetadataAddress = DMABufferSegments(request->Metadata, &metadataSegments)[0].Address;
+    *requestOut = request;
+    return OS_EOK;
+}
+
+/**
  * Allocate and attach DMA resources before deferring the RPC. On failure,
  * the caller must respond to the original message. On success, request cleanup
  * sends the response, including when queue submission fails.
@@ -165,41 +237,17 @@ __CreateRequest(
     _Out_ VirtioBlkRequest_t**    requestOut)
 {
     VirtioBlkRequest_t* request;
-    size_t              requestSize;
-    size_t              deferredMessageSize = GRACHT_MESSAGE_DEFERRABLE_SIZE(message);
     oserr_t             oserr;
     TRACE("__CreateRequest(sector=%" PRIu64 ", bytes=%" PRIuIN ")", sector, byteCount);
 
     *requestOut = NULL;
-    if (deferredMessageSize > SIZE_MAX - sizeof(VirtioBlkRequest_t)) {
-        return OS_EOVERFLOW;
+    oserr = __AllocateRequest(device, message, VirtioBlkRequestTransfer, &request);
+    if (oserr != OS_EOK) {
+        return oserr;
     }
-
-    requestSize = sizeof(VirtioBlkRequest_t) + deferredMessageSize;
-    request = calloc(1, requestSize);
-    if (request == NULL) {
-        return OS_EOOM;
-    }
-    request->Data.ID = UUID_INVALID;
-    request->Device = device;
     request->Direction = direction;
     request->Sector = sector;
     request->SectorCount = byteCount / device->Descriptor.SectorSize;
-
-    // The header and status byte stay shared with the device across iterations.
-    // Access requires barriers, but no DMA begin/end calls for this allocation.
-    oserr = DMAAllocate(
-        device->Transport.DmaContext,
-        &(struct DMARequirements) {
-            .Length = VIRTIO_BLK_METADATA_SIZE, .Alignment = 16, .Contiguous = true
-        },
-        &request->Metadata
-    );
-    if (oserr != OS_EOK) {
-        goto error;
-    }
-
-    request->MetadataAddress = DMABufferSegments(request->Metadata, &request->SegmentCount)[0].Address;
 
     // Map the caller's shared memory for this device. The DMA layer handles
     // cache updates and staging, so the buffer needs no special physical layout.
@@ -402,6 +450,45 @@ __BuildIteration(
     return OS_EOK;
 }
 
+/**
+ * Build the single chain of a flush: the device-readable header with
+ * VIRTIO_BLK_T_FLUSH and the device-writable status byte. The sector field is
+ * reserved for a flush and stays zero. The caller must free the descriptor
+ * array after submitting it. A queue without two free descriptors refuses
+ * the chain at submission with OS_EBUSY.
+ */
+static oserr_t
+__BuildFlush(
+    _InOut_ VirtioBlkRequest_t*   request,
+    _Out_   VirtioQueueBuffer_t** buffersOut,
+    _Out_   uint16_t*             bufferCountOut)
+{
+    VirtioQueueBuffer_t*      buffers;
+    VirtioBlkRequestHeader_t* header;
+
+    *buffersOut = NULL;
+    buffers = calloc(VIRTIO_BLK_FLUSH_DESCRIPTORS, sizeof(VirtioQueueBuffer_t));
+    if (buffers == NULL) {
+        return OS_EOOM;
+    }
+
+    header = DMABufferData(request->Metadata);
+    header->Type = VIRTIO_BLK_T_FLUSH;
+    header->Reserved = 0;
+    header->Sector = 0;
+    *((uint8_t*)header + VIRTIO_BLK_STATUS_OFFSET) = UINT8_MAX;
+
+    buffers[0].Address = request->MetadataAddress;
+    buffers[0].Length = sizeof(VirtioBlkRequestHeader_t);
+    buffers[1].Address = request->MetadataAddress + VIRTIO_BLK_STATUS_OFFSET;
+    buffers[1].Length = sizeof(uint8_t);
+    buffers[1].Flags = VIRTIO_SPLIT_DESC_F_WRITE;
+
+    *buffersOut = buffers;
+    *bufferCountOut = VIRTIO_BLK_FLUSH_DESCRIPTORS;
+    return OS_EOK;
+}
+
 static oserr_t
 __SubmitIteration(
     _InOut_ VirtioBlkRequest_t* request)
@@ -410,12 +497,21 @@ __SubmitIteration(
     uint16_t             bufferCount;
     oserr_t              oserr;
 
-    oserr = __BuildIteration(request, &buffers, &bufferCount);
+    switch (request->Kind) {
+        case VirtioBlkRequestTransfer:
+            oserr = __BuildIteration(request, &buffers, &bufferCount);
+            break;
+        case VirtioBlkRequestFlush:
+            oserr = __BuildFlush(request, &buffers, &bufferCount);
+            break;
+    }
     if (oserr != OS_EOK) {
         return oserr;
     }
 
-    if (!request->DeviceOwned) {
+    // A flush has no data mapping, so only a transfer hands memory to the
+    // device here.
+    if (request->Kind == VirtioBlkRequestTransfer && !request->DeviceOwned) {
         // Begin DMA once for the whole request. The client must leave the
         // mapped bytes untouched until it receives the final response.
         oserr = DMABeginTransfer(
@@ -587,6 +683,46 @@ VirtioBlkDeviceTransfer(
 }
 
 oserr_t
+VirtioBlkDeviceFlush(
+    _In_ VirtioBlkDevice_t*     device,
+    _In_ struct gracht_message* message)
+{
+    VirtioBlkRequest_t* request;
+    oserr_t             oserr;
+    TRACE("VirtioBlkDeviceFlush()");
+
+    if (device == NULL || message == NULL || !(device->Features & VIRTIO_BLK_F_FLUSH)) {
+        return OS_EINVALPARAMS;
+    }
+
+    oserr = VirtioBlkRetryRequests(device);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    oserr = __AllocateRequest(device, message, VirtioBlkRequestFlush, &request);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    // From here on request cleanup sends the response.
+    gracht_server_defer_message(message, &request->DeferredMessage[0]);
+    request->Deferred = true;
+
+    oserr = __SubmitIteration(request);
+    if (oserr == OS_EINPROGRESS) {
+        // The flush is already in the queue. Recovery aborts it and sends
+        // the deferred cancellation response before rebuilding the queue.
+        (void)VirtioBlkRecoverDevice(device);
+        return OS_EOK;
+    }
+    if (oserr != OS_EOK) {
+        __FinishRequest(request, oserr);
+    }
+    return OS_EOK;
+}
+
+oserr_t
 VirtioBlkDeviceHandleInterrupt(
     _In_ VirtioBlkDevice_t* device)
 {
@@ -621,8 +757,10 @@ VirtioBlkDeviceHandleInterrupt(
         request = completion.Context;
         iterationBytes = request->IterationSectors * device->Descriptor.SectorSize;
 
-        // Reads write data and status. Writes only update the status byte.
-        if (request->Direction == STORAGE_OPERATION_READ) {
+        // Reads write data and status. Writes and flushes only update the
+        // status byte.
+        if (request->Kind == VirtioBlkRequestTransfer &&
+            request->Direction == STORAGE_OPERATION_READ) {
             expectedWritten = (uint32_t)(iterationBytes + sizeof(uint8_t));
         } else {
             expectedWritten = sizeof(uint8_t);
@@ -642,6 +780,12 @@ VirtioBlkDeviceHandleInterrupt(
         }
         if (completion.Length != expectedWritten) {
             __FinishRequest(request, OS_EPROTOCOL);
+            continue;
+        }
+
+        // A flush is one chain, so its successful completion ends it.
+        if (request->Kind == VirtioBlkRequestFlush) {
+            __FinishRequest(request, OS_EOK);
             continue;
         }
 

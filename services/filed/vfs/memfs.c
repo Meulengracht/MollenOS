@@ -886,6 +886,21 @@ __MemFSSeek(
     return OS_ENOTSUPPORTED;
 }
 
+// memfs keeps every file in memory only. There is no media to store the
+// data on, so a flush has nothing to do.
+static oserr_t
+__MemFSFlush(
+        _In_ struct VFSInterface* interface,
+        _In_ void*                instanceData,
+        _In_ void*                data)
+{
+    TRACE("__MemFSFlush()");
+    if (instanceData == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
 static struct VFSOperations g_memfsOperations = {
         .Initialize = __MemFSInitialize,
         .Destroy = __MemFSDestroy,
@@ -900,7 +915,8 @@ static struct VFSOperations g_memfsOperations = {
         .Truncate = __MemFSTruncate,
         .Read = __MemFSRead,
         .Write = __MemFSWrite,
-        .Seek = __MemFSSeek
+        .Seek = __MemFSSeek,
+        .Flush = __MemFSFlush
 };
 
 struct VFSInterface* MemFSNewInterface(void) {

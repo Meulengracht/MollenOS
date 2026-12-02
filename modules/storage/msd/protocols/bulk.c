@@ -154,6 +154,14 @@ __ConstructSCSICommand(
             commandBlock->CommandBytes[4] = 36; // Response length
         } break;
 
+        // Synchronize Cache - 10 (no data). The LBA and the block count stay
+        // zero, which asks for the whole medium. IMMED stays clear, so the
+        // status arrives only after the cache is written.
+        case SCSI_SYNC_CACHE: {
+            commandBlock->Flags  = MSD_CBW_OUT;
+            commandBlock->Length = 10;
+        } break;
+
         // Read Capacities - 10 (IN)
         case SCSI_READ_CAPACITY: {
             commandBlock->Flags  = MSD_CBW_IN;

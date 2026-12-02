@@ -45,12 +45,38 @@ typedef enum {
     TransactionRegisterFISH2D
 } TransactionType_t;
 
+// What a transaction was created for. This decides where its result goes
+// when it finishes.
+typedef enum {
+    // A command the driver sends on its own, for example IDENTIFY DEVICE.
+    // The result goes to AhciManagerHandleControlResponse.
+    TransactionKindControl,
+    // A ctt_storage transfer, answered with ctt_storage_transfer_response.
+    TransactionKindTransfer,
+    // A ctt_storage flush, answered with ctt_storage_flush_response.
+    TransactionKindFlush
+} TransactionKind_t;
+
 typedef enum {
     DeviceATA,
     DeviceATAPI,
     DevicePM,  // Port Multiplier
     DeviceSEMB // Enclosure Management Bridge
 } DeviceType_t;
+
+// The volatile write cache of a device, and the command that writes it to
+// the media. Read from IDENTIFY DEVICE (see HandleIdentifyCommand).
+typedef enum {
+    // No write cache is turned on, or IDENTIFY DEVICE does not say. A write
+    // is on the media when the device completes it, so a flush needs no
+    // command.
+    AhciWriteCacheNone,
+    // The cache is on. FLUSH CACHE (0xE7) writes it to the media.
+    AhciWriteCacheFlush,
+    // The cache is on, and the device uses 48-bit addressing and supports
+    // FLUSH CACHE EXT (0xEA), which is used instead.
+    AhciWriteCacheFlushExt
+} AhciWriteCache_t;
 
 typedef struct AhciDevice {
     element_t           header;
@@ -66,6 +92,7 @@ typedef struct AhciDevice {
     uint64_t          SectorCount;
     
     int               AddressingMode;    // (0) CHS, (1) LBA28, (2) LBA48
+    AhciWriteCache_t  WriteCache;
     struct {
         uint16_t CylinderCount;
         uint8_t  TracksPerCylinder;
@@ -89,7 +116,7 @@ typedef struct AhciTransactionDma {
 typedef struct AhciTransation {
     element_t            Header;
     uuid_t               Id;
-    int                  Internal;
+    TransactionKind_t    Kind;
     TransactionState_t   State;
     TransactionType_t    Type;
     AtaCommand_t         Command;
@@ -154,6 +181,25 @@ AhciTransactionControlCreate(
     _In_ AtaCommand_t  ataCommand,
     _In_ size_t        length,
     _In_ int           direction);
+
+/**
+ * @brief Queue a cache flush command for a ctt_storage flush request.
+ *
+ * Sends FLUSH CACHE EXT for AhciWriteCacheFlushExt and FLUSH CACHE otherwise.
+ * The command has no data phase. On success the request is answered with
+ * ctt_storage_flush_response when the command completes, or with
+ * OS_ECANCELLED when the controller stops first.
+ *
+ * @param device Device whose write cache is on (not AhciWriteCacheNone).
+ * @param message The IPC message of the request. Deferred on success.
+ * @return OS_EOK when the command was queued. OS_EBUSY while the controller
+ *         stops or no command slot is free, OS_EOOM, or a dispatch error.
+ *         The caller answers the request on failure.
+ */
+__EXTERN oserr_t
+AhciTransactionFlushCreate(
+    _In_ AhciDevice_t*          device,
+    _In_ struct gracht_message* message);
 
 /**
  * @brief Cancel all requests after the port engines have stopped.

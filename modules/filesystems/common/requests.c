@@ -433,6 +433,20 @@ void ctt_filesystem_truncate_invocation(struct gracht_message* message, const ui
 }
 
 extern oserr_t
+FsFlush(
+        _In_ void* instanceData,
+        _In_ void* data);
+
+void ctt_filesystem_flush_invocation(struct gracht_message* message, const uintptr_t fsctx, const uintptr_t fctx)
+{
+    oserr_t oserr;
+    TRACE("ctt_filesystem_flush_invocation()");
+
+    oserr = FsFlush((void*)fsctx, (void*)fctx);
+    ctt_filesystem_flush_response(message, oserr);
+}
+
+extern oserr_t
 FsSeek(
         _In_  void*     instanceData,
         _In_  void*     data,

@@ -28,9 +28,21 @@
 #include <os/shm.h>
 #include <threads.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <ctt_driver_service_server.h>
 #include <ctt_storage_service_server.h>
+
+// Sense data response codes. Fixed format sense data uses 0x70 (current
+// error) and 0x71 (deferred error). Descriptor format uses 0x72 and 0x73.
+#define __SENSE_FIXED_CURRENT       0x70
+#define __SENSE_FIXED_DEFERRED      0x71
+#define __SENSE_DESCRIPTOR_CURRENT  0x72
+#define __SENSE_DESCRIPTOR_DEFERRED 0x73
+
+// Sense key of a command the device does not take, for example an opcode it
+// does not implement (additional sense code 0x20).
+#define __SENSE_KEY_ILLEGAL_REQUEST 0x5
 
 extern MSDOperations_t BulkOperations;
 extern MSDOperations_t UfiOperations;
@@ -242,16 +254,18 @@ __ExecuteCommand(
     return device->Operations->GetStatus(device, transferCodeOut);
 }
 
+// Sends REQUEST SENSE and copies the sense data into senseOut. After a
+// failed command this must be the next command, because the device keeps
+// the sense data of the failure only until the next command arrives.
 static oserr_t
-__RequestSenseReady(
-        MSDDevice_t* device)
+__ReadSense(
+        _In_  MSDDevice_t* device,
+        _Out_ ScsiSense_t* senseOut)
 {
     ScsiSense_t*         senseBlock = NULL;
-    int                  responseCode;
     enum USBTransferCode transferCode;
     oserr_t              oserr;
-
-    TRACE("MsdPrepareDevice()");
+    oserr_t              freeStatus;
 
     oserr = BufferPoolAllocate(
             UsbRetrievePool(),
@@ -259,9 +273,75 @@ __RequestSenseReady(
             (void**)&senseBlock
     );
     if (oserr != OS_EOK) {
-        ERROR("MsdPrepareDevice: failed to allocate buffer (sense)");
+        ERROR("__ReadSense: failed to allocate buffer (sense)");
         return oserr;
     }
+
+    oserr = __ExecuteCommand(
+            device,
+            STORAGE_OPERATION_READ,
+            SCSI_REQUEST_SENSE,
+            0,
+            BufferPoolHandle(UsbRetrievePool()),
+            BufferPoolOffset(UsbRetrievePool(), senseBlock),
+            sizeof(ScsiSense_t),
+            &transferCode
+    );
+    if (oserr != OS_EOK) {
+        ERROR("__ReadSense: failed to send the sense command: %u", oserr);
+    } else if (transferCode != USBTRANSFERCODE_SUCCESS) {
+        ERROR("__ReadSense: sense command failed, transfer-code %u", transferCode);
+        oserr = OS_EDEVFAULT;
+    } else {
+        memcpy(senseOut, senseBlock, sizeof(ScsiSense_t));
+    }
+
+    freeStatus = BufferPoolFree(UsbRetrievePool(), (void*)senseBlock);
+    if (freeStatus != OS_EOK) {
+        WARNING("__ReadSense: failed to free the sense buffer: %u", freeStatus);
+    }
+    return oserr;
+}
+
+// Reads the sense key and the additional sense code and qualifier. They sit
+// at different bytes in the fixed and the descriptor format. Descriptor
+// format holds the sense key in byte 1 and the code and qualifier in bytes 2
+// and 3.
+static oserr_t
+__DecodeSense(
+        _In_  const ScsiSense_t* sense,
+        _Out_ uint8_t*           keyOut,
+        _Out_ uint8_t*           codeOut,
+        _Out_ uint8_t*           qualifierOut)
+{
+    const uint8_t* bytes = (const uint8_t*)sense;
+    int            responseCode = SCSI_SENSE_RESPONSECODE(sense->ResponseStatus);
+
+    if (responseCode == __SENSE_FIXED_CURRENT || responseCode == __SENSE_FIXED_DEFERRED) {
+        *keyOut = SCSI_SENSE_KEY(sense->Flags);
+        *codeOut = sense->AdditionalSenseCode;
+        *qualifierOut = sense->AdditionalSenseQualifier;
+        return OS_EOK;
+    }
+    if (responseCode == __SENSE_DESCRIPTOR_CURRENT || responseCode == __SENSE_DESCRIPTOR_DEFERRED) {
+        *keyOut = bytes[1] & 0xF;
+        *codeOut = bytes[2];
+        *qualifierOut = bytes[3];
+        return OS_EOK;
+    }
+    return OS_EPROTOCOL;
+}
+
+static oserr_t
+__RequestSenseReady(
+        MSDDevice_t* device)
+{
+    ScsiSense_t          sense;
+    int                  responseCode;
+    enum USBTransferCode transferCode;
+    oserr_t              oserr;
+
+    TRACE("MsdPrepareDevice()");
 
     // Don't use test-unit-ready for UFI
     if (device->Protocol != ProtocolCB && device->Protocol != ProtocolCBI) {
@@ -277,37 +357,25 @@ __RequestSenseReady(
         );
         if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
             ERROR("MsdPrepareDevice: Failed to perform test-unit-ready command");
-            BufferPoolFree(UsbRetrievePool(), (void*)senseBlock);
             device->IsReady = 0;
             return oserr;
         }
     }
 
     // Now request the sense-status
-    oserr = __ExecuteCommand(
-            device,
-            STORAGE_OPERATION_READ,
-            SCSI_REQUEST_SENSE,
-            0,
-            BufferPoolHandle(UsbRetrievePool()),
-            BufferPoolOffset(UsbRetrievePool(), senseBlock),
-            sizeof(ScsiSense_t),
-            &transferCode
-    );
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
+    oserr = __ReadSense(device, &sense);
+    if (oserr != OS_EOK) {
         ERROR("MsdPrepareDevice: failed to perform sense command");
-        BufferPoolFree(UsbRetrievePool(), (void*)senseBlock);
         device->IsReady = 0;
         return oserr;
     }
 
     // Extract sense-codes and key
-    responseCode = SCSI_SENSE_RESPONSECODE(senseBlock->ResponseStatus);
-    BufferPoolFree(UsbRetrievePool(), (void*)senseBlock);
+    responseCode = SCSI_SENSE_RESPONSECODE(sense.ResponseStatus);
 
     // Must be either 0x70, 0x71, 0x72, 0x73
     if (responseCode >= 0x70 && responseCode <= 0x73) {
-        TRACE("Sense Status: %s", g_senseKeys[SCSI_SENSE_KEY(senseBlock->Flags)]);
+        TRACE("Sense Status: %s", g_senseKeys[SCSI_SENSE_KEY(sense.Flags)]);
     } else {
         ERROR("Invalid Response Code: 0x%x", responseCode);
         device->IsReady = 0;
@@ -600,4 +668,114 @@ ctt_storage_transfer_invocation(
     );
     OSHandleDestroy(&attachment);
     ctt_storage_transfer_response(message, status, sectorsTransferred);
+}
+
+// Whether the last bulk-only command ended with a valid CSW that reports a
+// failed command. Only then does the device hold sense data for it. A phase
+// error, a CSW with a bad signature or tag, or a transfer error is not a
+// rejected command.
+static bool
+__CommandFailedInStatus(
+        _In_ MSDDevice_t* device)
+{
+    const MsdCommandStatus_t* status = device->StatusBlock;
+
+    return device->Protocol == ProtocolBulk &&
+           status->Signature == MSD_CSW_OK_SIGNATURE &&
+           (status->Tag & 0xFFFFFF00) == MSD_TAG_SIGNATURE &&
+           status->Status == MSD_CSW_FAIL;
+}
+
+// Sends SYNCHRONIZE CACHE (10) for the whole medium, without a data phase.
+// A disk that answers ILLEGAL REQUEST does not implement the command, which
+// is common for USB sticks. It offers no way to flush its cache, so the
+// flush is treated as done and the disk is marked so later flushes skip the
+// command. This is logged once per disk. Every other failure fails the flush.
+static oserr_t
+__SynchronizeCache(
+        _In_ MSDDevice_t* device)
+{
+    enum USBTransferCode transferCode;
+    ScsiSense_t          sense;
+    uint8_t              senseKey;
+    uint8_t              senseCode;
+    uint8_t              senseQualifier;
+    oserr_t              oserr;
+
+    // When the command block itself fails, no new status block arrives. The
+    // status block of an earlier failed command must not be read as the
+    // status of this one, so it is cleared first.
+    memset(device->StatusBlock, 0, sizeof(MsdCommandStatus_t));
+
+    oserr = __ExecuteCommand(
+            device,
+            STORAGE_OPERATION_READ,
+            SCSI_SYNC_CACHE,
+            0,
+            0,
+            0,
+            0,
+            &transferCode
+    );
+    if (oserr != OS_EOK) {
+        ERROR("__SynchronizeCache: failed to send the command: %u", oserr);
+        return oserr;
+    }
+    if (transferCode == USBTRANSFERCODE_SUCCESS) {
+        return OS_EOK;
+    }
+
+    if (!__CommandFailedInStatus(device)) {
+        ERROR("__SynchronizeCache: command failed, transfer-code %u", transferCode);
+        return OS_EDEVFAULT;
+    }
+
+    oserr = __ReadSense(device, &sense);
+    if (oserr != OS_EOK) {
+        ERROR("__SynchronizeCache: failed to read why the command failed: %u", oserr);
+        return OS_EDEVFAULT;
+    }
+
+    oserr = __DecodeSense(&sense, &senseKey, &senseCode, &senseQualifier);
+    if (oserr != OS_EOK) {
+        ERROR("__SynchronizeCache: unknown sense response code 0x%x",
+              SCSI_SENSE_RESPONSECODE(sense.ResponseStatus));
+        return OS_EDEVFAULT;
+    }
+
+    if (senseKey == __SENSE_KEY_ILLEGAL_REQUEST) {
+        WARNING("MSD device %u does not take SYNCHRONIZE CACHE (sense code 0x%x/0x%x), "
+                "flushes are answered without it",
+                device->Descriptor.DeviceID, senseCode, senseQualifier);
+        device->SyncCache = MsdSyncCacheRejected;
+        return OS_EOK;
+    }
+
+    ERROR("__SynchronizeCache: %s (sense code 0x%x/0x%x)",
+          g_senseKeys[senseKey], senseCode, senseQualifier);
+    return OS_EDEVFAULT;
+}
+
+void
+ctt_storage_flush_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId)
+{
+    MSDDevice_t* device = MsdDeviceGet(deviceId);
+    oserr_t      status;
+
+    if (device == NULL) {
+        ctt_storage_flush_response(message, OS_ENOENT);
+        return;
+    }
+
+    // The UFI command set of the CB and CBI transports (floppy drives) has
+    // no SYNCHRONIZE CACHE, so there is no command to send.
+    if (device->Protocol != ProtocolBulk || device->SyncCache == MsdSyncCacheRejected) {
+        ctt_storage_flush_response(message, OS_EOK);
+        return;
+    }
+
+    status = __SynchronizeCache(device);
+    ctt_storage_flush_response(message, status);
 }

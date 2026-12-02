@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Flush, discard, write-zeroes, multi-queue operation, and packed rings are not
+ * Discard, write-zeroes, multi-queue operation, and packed rings are not
  * negotiated yet.
  *
  * MollenOS MCore - Virtio Driver
@@ -45,11 +45,19 @@
 #define VIRTIO_BLK_F_RO       (1ULL << 5)
 /** Device configuration exposes its logical block size. */
 #define VIRTIO_BLK_F_BLK_SIZE (1ULL << 6)
+/**
+ * The device accepts VIRTIO_BLK_T_FLUSH. Once this is negotiated the device may
+ * keep completed writes in a volatile write-back cache until it is flushed.
+ * Without it the device writes through, so a completed write is stored.
+ */
+#define VIRTIO_BLK_F_FLUSH    (1ULL << 9)
 
 /** Read data from the device into device-writable guest buffers. */
 #define VIRTIO_BLK_T_IN  0
 /** Write data from device-readable guest buffers to the device. */
 #define VIRTIO_BLK_T_OUT 1
+/** Store every completed write on non-volatile media. Carries no data. */
+#define VIRTIO_BLK_T_FLUSH 4
 
 /** The request completed successfully. */
 #define VIRTIO_BLK_S_OK     0
@@ -187,6 +195,26 @@ VirtioBlkDeviceTransfer(
     _In_ uuid_t                   bufferId,
     _In_ size_t                   bufferOffset,
     _In_ size_t                   sectorCount);
+
+/**
+ * @brief Queue a cache flush and send its response after completion.
+ *
+ * Requires VIRTIO_BLK_F_FLUSH in device->Features. Without it the device
+ * writes through, and the caller answers the flush itself. On success,
+ * request completion sends the response after the device has finished the
+ * flush, or OS_ECANCELLED when a reset or teardown aborts it first. The
+ * caller must not send another response.
+ *
+ * @param device Device that negotiated VIRTIO_BLK_F_FLUSH.
+ * @param message The IPC message of the request. Deferred on success.
+ * @return OS_EOK when the response will follow. OS_EINVALPARAMS for a NULL
+ *         argument or a device without VIRTIO_BLK_F_FLUSH, OS_EOOM, or a
+ *         request cleanup error. The caller answers the request on failure.
+ */
+oserr_t
+VirtioBlkDeviceFlush(
+    _In_ VirtioBlkDevice_t*     device,
+    _In_ struct gracht_message* message);
 
 /**
  * @brief Process completed request chains after a queue interrupt.

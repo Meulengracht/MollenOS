@@ -30,6 +30,11 @@
 
 static guid_t g_emptyGuid = GUID_EMPTY;
 
+// Reads the partition entries, one sector at a time, from PartitionTableLBA
+// on. Sector numbers count sectors of the disk (storage->Stats.SectorSize), as
+// GPT does: on a disk with 4096-byte sectors, one sector holds 32 entries of
+// 128 bytes. The table ends at PartitionCount entries or at the first entry
+// with an empty type GUID.
 oserr_t
 GptEnumeratePartitionTable(
         _In_ struct VFSStorage* storage,
@@ -37,56 +42,60 @@ GptEnumeratePartitionTable(
         _In_ uuid_t             bufferHandle,
         _In_ void*              buffer)
 {
-    size_t  partitionTableSectorCount;
-    size_t  sectorsRead;
-    int     partitionIndex = 0;
-    oserr_t oserr;
+    size_t   sectorSize = storage->Stats.SectorSize;
+    size_t   entrySize = gptHeader->PartitionEntrySize;
+    uint32_t entriesLeft = gptHeader->PartitionCount;
+    uint64_t tableSector = gptHeader->PartitionTableLBA;
+    size_t   sectorsRead;
+    int      partitionIndex = 0;
+    oserr_t  oserr;
     TRACE("GptEnumeratePartitionTable()");
 
     // No partitions on this disk, skip parse!
-    if (!gptHeader->PartitionCount) {
+    if (!entriesLeft) {
         TRACE("GptEnumeratePartitionTable no partitions present on disk");
         return OS_EOK;
     }
 
-    // Calculate the number of sectors we need to parse
-    partitionTableSectorCount = (gptHeader->PartitionCount * gptHeader->PartitionEntrySize);
-    partitionTableSectorCount /= storage->Stats.SectorSize;
-    partitionTableSectorCount++;
-    TRACE("GptEnumeratePartitionTable table sector size=%u", partitionTableSectorCount);
+    // GPT entries are 128 bytes times a power of two. An entry must also fit
+    // in one sector, as the table is read one sector at a time.
+    if (entrySize < sizeof(GptPartitionEntry_t) || (entrySize & (entrySize - 1)) != 0 ||
+        entrySize > sectorSize) {
+        WARNING("GptEnumeratePartitionTable partition entries of %u bytes are not supported (sector size %u)",
+                (uint32_t)entrySize, (uint32_t)sectorSize);
+        return OS_EUNKNOWN;
+    }
 
-    // Start out by reading the gpt-header to detect whether there is a valid GPT table
-    while (partitionTableSectorCount) {
-        GptPartitionEntry_t* entry;
-
+    while (entriesLeft) {
         oserr = storage->Operations.Read(
                 storage, bufferHandle, 0,
-                &(UInteger64_t) { .QuadPart = gptHeader->PartitionTableLBA },
+                &(UInteger64_t) { .QuadPart = tableSector },
                 1, &sectorsRead
         );
         if (oserr != OS_EOK) {
+            ERROR("GptEnumeratePartitionTable failed to read sector %u of the table: %u",
+                  (uint32_t)tableSector, oserr);
             return OS_EUNKNOWN;
         }
 
-        entry = (GptPartitionEntry_t*)buffer;
-        for (size_t i = 0; i < storage->Stats.SectorSize; i += gptHeader->PartitionEntrySize, entry++) {
-            guid_t typeGuid;
-            guid_t uniqueId;
+        for (size_t i = 0; i < sectorSize && entriesLeft; i += entrySize, entriesLeft--) {
+            GptPartitionEntry_t* entry = (GptPartitionEntry_t*)((uint8_t*)buffer + i);
+            guid_t               typeGuid;
+            guid_t               uniqueId;
 
             // detect end of table, empty type guid
             guid_parse_raw(&typeGuid, &entry->PartitionTypeGUID[0]);
             if (!guid_cmp(&typeGuid, &g_emptyGuid)) {
-                goto parse_done;
+                return OS_EOK;
             }
 
             guid_parse_raw(&uniqueId, &entry->PartitionGUID[0]);
-            // sectorCount = (entry->EndLBA - entry->StartLBA) + 1;
             UInteger64_t startSector = {
                     .QuadPart = entry->StartLBA
             };
-            VFSStorageRegisterAndSetupPartition(
+            oserr = VFSStorageRegisterAndSetupPartition(
                     storage,
-                    partitionIndex++,
+                    partitionIndex,
                     &startSector,
                     &uniqueId,
                     NULL,
@@ -94,12 +103,16 @@ GptEnumeratePartitionTable(
                     UUID_INVALID,
                     NULL
             );
+            // The setup logs its own warnings, for example when no module
+            // reads the filesystem. The partition stays registered.
+            if (oserr != OS_EOK) {
+                TRACE("GptEnumeratePartitionTable partition %i at sector %u is not mounted: %u",
+                        partitionIndex, (uint32_t)entry->StartLBA, oserr);
+            }
+            partitionIndex++;
         }
-
-        partitionTableSectorCount--;
+        tableSector++;
     }
-
-parse_done:
     return OS_EOK;
 }
 

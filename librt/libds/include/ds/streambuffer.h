@@ -63,6 +63,15 @@ typedef struct streambuffer_packet_ctx {
     size_t          _length;
 } streambuffer_packet_ctx_t;
 
+/**
+ * One contiguous piece of the ring: length bytes at data. A packet that wraps
+ * around the end of the ring is in two pieces.
+ */
+typedef struct streambuffer_span {
+    uint8_t* data;
+    size_t   length;
+} streambuffer_span_t;
+
 typedef struct streambuffer_rw_options {
     unsigned int      flags;
     OSAsyncContext_t* async_context;
@@ -160,5 +169,26 @@ streambuffer_read_packet_data(
 DSDECL(void,
 streambuffer_read_packet_end(
         _In_ streambuffer_packet_ctx_t* packetCtx));
+
+/**
+ * @brief Gives the place in the ring of the next bytes of a packet that is
+ * being read or written, so the caller can read or write them in place instead
+ * of through a buffer of its own. The context moves past the bytes, the same
+ * way streambuffer_read_packet_data and streambuffer_write_packet_data move
+ * it. Nothing is copied, and the packet is still ended with
+ * streambuffer_read_packet_end or streambuffer_write_packet_end.
+ *
+ * @param packetCtx The context of a packet from streambuffer_read_packet_start
+ *                  or streambuffer_write_packet_start.
+ * @param length    Number of bytes. Must not reach past the end of the packet.
+ * @param spans     Receives one span, or two when the bytes wrap around the
+ *                  end of the ring. The first holds the bytes that come first.
+ * @return The number of spans filled in: 0 for a length of zero, 1 or 2.
+ */
+DSDECL(int,
+streambuffer_packet_spans(
+        _In_  streambuffer_packet_ctx_t* packetCtx,
+        _In_  size_t                     length,
+        _Out_ streambuffer_span_t        spans[2]));
 
 #endif //!__RINGBUFFER_H__

@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * SD disk list: every disk the module has published, and the two
+ * SD disk list: every disk the module has published, and the
  * ctt_storage handlers that filed calls for them.
  *
  * filed names a disk by its storage device ID. Each new card gets the next ID
@@ -34,17 +34,18 @@
  * It removes the disk when the disk goes away, before it stops and destroys
  * the adapter.
  *
- * Threading: the handlers (ctt_storage_stat_invocation and
- * ctt_storage_transfer_invocation, in disks.c) run in any IPC job. The other
- * functions run on a controller worker, called by the slot. Any number of
- * workers may call them at the same time.
+ * Threading: the handlers (ctt_storage_stat_invocation,
+ * ctt_storage_transfer_invocation and ctt_storage_flush_invocation, in
+ * disks.c) run in any IPC job. The other functions run on a controller
+ * worker, called by the slot. Any number of workers may call them at the
+ * same time.
  *
  * Locking: one lock guards the list and the ID counter. The handlers hold it
- * while they call SDStorageDescribe or SDStorageTransfer, and SDDisksRemove
- * takes the disk off the list under the same lock. So once SDDisksRemove
- * returns, no handler is inside that adapter any more, and the slot may stop
- * and destroy it. Neither adapter call waits, and nothing else that waits
- * runs under the lock.
+ * while they call SDStorageDescribe, SDStorageTransfer or SDStorageFlush,
+ * and SDDisksRemove takes the disk off the list under the same lock. So once
+ * SDDisksRemove returns, no handler is inside that adapter any more, and the
+ * slot may stop and destroy it. None of the three adapter calls waits, and
+ * nothing else that waits runs under the lock.
  */
 
 #ifndef __SD_DISKS_H__

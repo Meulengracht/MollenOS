@@ -32,9 +32,13 @@
 #include <string.h>
 #include <sys_storage_service_client.h>
 
+// With VIRTIO_BLK_F_FLUSH negotiated, and VIRTIO_BLK_F_CONFIG_WCE not
+// negotiated, the device runs a write-back cache. A completed write may then
+// only be in that cache, and is stored for good only after a flush request
+// (ctt_storage flush). Without the feature the device writes through.
 #define VIRTIO_BLK_SUPPORTED_FEATURES (VIRTIO_BLK_F_SIZE_MAX | \
     VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_RO | VIRTIO_BLK_F_BLK_SIZE | \
-    VIRTIO_F_RING_EVENT_IDX | VIRTIO_F_RING_RESET)
+    VIRTIO_BLK_F_FLUSH | VIRTIO_F_RING_EVENT_IDX | VIRTIO_F_RING_RESET)
 
 extern int __crt_get_server_iod(void);
 

@@ -62,6 +62,23 @@ FSStorageWrite(
         _Out_ size_t*                      written);
 
 /**
+ * @brief Asks the filesystem's storage to store the writes it has answered
+ * on non-volatile media.
+ *
+ * A disk gets a ctt_storage flush (StorageFlush). A file used as storage is
+ * flushed through filed (OSFlushFile), which flushes the filesystem that
+ * holds it. Writes still in progress are not covered.
+ *
+ * @param storageParameters Device or file used for storage.
+ * @return OS_EOK when the writes are stored. The storage error otherwise,
+ *         for example OS_ENOENT for a removed disk, or OS_ENOTSUPPORTED for
+ *         an unknown storage type.
+ */
+extern oserr_t
+FSStorageFlush(
+        _In_ struct VFSStorageParameters* storageParameters);
+
+/**
  * @brief Gets the storage details, and stores the sector size in
  * storageParameters so later reads and writes can use it.
  *

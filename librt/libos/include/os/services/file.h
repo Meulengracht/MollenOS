@@ -116,6 +116,22 @@ OSSetFileSize(
         _In_ UInteger64_t* size));
 
 /**
+ * @brief Stores the writes made to an open file on non-volatile media.
+ * On OS_EOK, every write to the file that was answered before the flush, and
+ * the filesystem records that locate that data, are stored. Writes still in
+ * progress are not covered. The handle does not need write access. Only
+ * regular files can be flushed.
+ * @param handle Handle of the file to flush.
+ * @return OS_EOK on success. OS_ENOTSUPPORTED for a handle that is not a
+ *         regular file, or for a filesystem that cannot flush. OS_EPROTOCOL
+ *         when the request could not be sent or its answer could not be read,
+ *         otherwise the error from filed, the filesystem or the disk.
+ */
+CRTDECL(oserr_t,
+OSFlushFile(
+        _In_ uuid_t handle));
+
+/**
  * @brief Moves, or optionally copies a file.
  * @param from The source file that should be copied or moved.
  * @param to The destination of the file.

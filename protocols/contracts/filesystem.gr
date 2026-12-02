@@ -78,4 +78,6 @@ service filesystem : message {
     func move(uintptr_t fsctx, string source, string target, bool copy) : (oserr_t err) = 12;
     func truncate(uintptr_t fsctx, uintptr_t fctx, uint64 size) : (oserr_t err) = 13;
     func seek(uintptr_t fsctx, uintptr_t fctx, uint64 position) : (oserr_t err, uint64 result) = 14;
+
+    func flush(uintptr_t fsctx, uintptr_t fctx) : (oserr_t err) = 15;
 }

@@ -24,45 +24,65 @@
 #include <time.h>
 #include <ctt_storage_service_client.h>
 
-// A storage driver answers a transfer with OS_EBUSY when it has no room for
-// the request right now, for example when its request queue is full. The
-// transfer is sent again every STORAGE_BUSY_RETRY_DELAY_MS milliseconds, at
-// most STORAGE_BUSY_RETRY_COUNT times. That gives the driver 1 second in total
-// to make room before the caller gets OS_EBUSY.
+// A storage driver answers a transfer or a flush with OS_EBUSY when it has no
+// room for the request right now, for example when its request queue is
+// full. The request is sent again every STORAGE_BUSY_RETRY_DELAY_MS
+// milliseconds, at most STORAGE_BUSY_RETRY_COUNT times. That gives the driver
+// 1 second in total to make room before the caller gets OS_EBUSY.
 #define STORAGE_BUSY_RETRY_DELAY_MS 20
 #define STORAGE_BUSY_RETRY_COUNT    50
 
+// Sends one request to the driver and waits for its answer. Called once per
+// attempt by __SendWithBusyRetry. context is the request description.
+// driverBusy is set when the driver answered OS_EBUSY, and is false for every
+// local or IPC failure.
+typedef oserr_t (*__StorageAttemptFn)(
+    _In_  void* context,
+    _Out_ bool* driverBusy);
+
+// The arguments of one StorageTransfer call. Completed receives the sector
+// count of the last attempt.
+typedef struct __TransferRequest {
+    uuid_t              DriverID;
+    uuid_t              DeviceID;
+    uuid_t              BufferID;
+    size_t              Offset;
+    const UInteger64_t* Sector;
+    size_t              SectorSize;
+    size_t              Count;
+    bool                Write;
+    size_t*             Completed;
+} __TransferRequest_t;
+
+// The arguments of one StorageFlush call.
+typedef struct __FlushRequest {
+    uuid_t DriverID;
+    uuid_t DeviceID;
+} __FlushRequest_t;
+
 // Sends one transfer request to the driver and waits for its answer. The
 // grant token for the buffer range is created here and revoked before
-// returning, so each attempt uses its own token. driverBusy is set when the
-// driver answered OS_EBUSY, and is false for every local or IPC failure.
+// returning, so each attempt uses its own token.
 static oserr_t
 __TryTransfer(
-    _In_  uuid_t              driverID,
-    _In_  uuid_t              deviceID,
-    _In_  uuid_t              bufferID,
-    _In_  size_t              offset,
-    _In_  const UInteger64_t* sector,
-    _In_  size_t              sectorSize,
-    _In_  size_t              count,
-    _In_  bool                write,
-    _Out_ size_t*             completed,
-    _Out_ bool*               driverBusy)
+    _In_  void* context,
+    _Out_ bool* driverBusy)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(driverID);
-    struct sys_shm_transfer  description;
-    SHMTransfer_t            transfer;
-    size_t                   result = 0;
-    oserr_t                  status;
+    const __TransferRequest_t* request = context;
+    struct vali_link_message   msg = VALI_MSG_INIT_HANDLE(request->DriverID);
+    struct sys_shm_transfer    description;
+    SHMTransfer_t              transfer;
+    size_t                     result = 0;
+    oserr_t                    status;
 
-    *completed = 0;
+    *request->Completed = 0;
     *driverBusy = false;
 
     status = __SHMTransferCreate(
-        bufferID,
-        offset,
-        count * sectorSize,
-        write ? GrantTokenScopeRead : GrantTokenScopeRead | GrantTokenScopeWrite,
+        request->BufferID,
+        request->Offset,
+        request->Count * request->SectorSize,
+        request->Write ? GrantTokenScopeRead : GrantTokenScopeRead | GrantTokenScopeWrite,
         &transfer
     );
     if (status != OS_EOK) {
@@ -74,9 +94,10 @@ __TryTransfer(
         goto cleanup;
     }
 
-    if (ctt_storage_transfer(GetGrachtClient(), &msg.base, deviceID,
-                             write ? SYS_TRANSFER_DIRECTION_WRITE : SYS_TRANSFER_DIRECTION_READ,
-                             sector->u.LowPart, sector->u.HighPart, &description, count) != 0) {
+    if (ctt_storage_transfer(GetGrachtClient(), &msg.base, request->DeviceID,
+                             request->Write ? SYS_TRANSFER_DIRECTION_WRITE : SYS_TRANSFER_DIRECTION_READ,
+                             request->Sector->u.LowPart, request->Sector->u.HighPart,
+                             &description, request->Count) != 0) {
         status = OS_EUNKNOWN;
         goto cleanup;
     }
@@ -86,16 +107,47 @@ __TryTransfer(
         goto cleanup;
     }
 
-    if (ctt_storage_transfer_result(GetGrachtClient(), &msg.base, &status, &result) != 0 || result > count) {
+    if (ctt_storage_transfer_result(GetGrachtClient(), &msg.base, &status, &result) != 0 ||
+        result > request->Count) {
         status = OS_EPROTOCOL;
         goto cleanup;
     }
 
-    *completed = result;
+    *request->Completed = result;
     *driverBusy = status == OS_EBUSY;
 
 cleanup:
     OSGrantTokenRevoke(transfer.Token.ControlHandleID);
+    return status;
+}
+
+// Sends one flush request to the driver and waits for its answer. A flush
+// carries no buffer, so no grant token is needed.
+static oserr_t
+__TryFlush(
+    _In_  void* context,
+    _Out_ bool* driverBusy)
+{
+    const __FlushRequest_t*  request = context;
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(request->DriverID);
+    oserr_t                  status;
+
+    *driverBusy = false;
+
+    if (ctt_storage_flush(GetGrachtClient(), &msg.base, request->DeviceID) != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (ctt_storage_flush_result(GetGrachtClient(), &msg.base, &status) != 0) {
+        return OS_EPROTOCOL;
+    }
+
+    *driverBusy = status == OS_EBUSY;
     return status;
 }
 
@@ -124,6 +176,29 @@ __RetryDelay(void)
     return OS_EOK;
 }
 
+// Sends a request with attempt until the driver gives an answer other than
+// OS_EBUSY, or until the retry budget is used up. Only a busy answer from the
+// driver is tried again. A local failure, an IPC failure or any other driver
+// result goes straight to the caller.
+static oserr_t
+__SendWithBusyRetry(
+    _In_ __StorageAttemptFn attempt,
+    _In_ void*              context)
+{
+    for (int  retries = 0; ; retries++) {
+        bool    driverBusy;
+        oserr_t status = attempt(context, &driverBusy);
+        if (!driverBusy || retries == STORAGE_BUSY_RETRY_COUNT) {
+            return status;
+        }
+
+        status = __RetryDelay();
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+}
+
 oserr_t
 StorageTransfer(
     _In_  uuid_t              driverID,
@@ -136,9 +211,17 @@ StorageTransfer(
     _In_  bool                write,
     _Out_ size_t*             completed)
 {
-    bool    driverBusy;
-    int     retries;
-    oserr_t status;
+    __TransferRequest_t request = {
+        .DriverID   = driverID,
+        .DeviceID   = deviceID,
+        .BufferID   = bufferID,
+        .Offset     = offset,
+        .Sector     = sector,
+        .SectorSize = sectorSize,
+        .Count      = count,
+        .Write      = write,
+        .Completed  = completed
+    };
 
     // reset even on failures
     *completed = 0;
@@ -151,21 +234,19 @@ StorageTransfer(
         return OS_EINVALPARAMS;
     }
 
-    // Only a busy answer from the driver is tried again. A local failure, an
-    // IPC failure or any other driver result goes straight to the caller.
     // completed always holds the sector count of the last attempt.
-    for (retries = 0; ; retries++) {
-        status = __TryTransfer(
-            driverID, deviceID, bufferID, offset, sector,
-            sectorSize, count, write, completed, &driverBusy
-        );
-        if (!driverBusy || retries == STORAGE_BUSY_RETRY_COUNT) {
-            return status;
-        }
+    return __SendWithBusyRetry(__TryTransfer, &request);
+}
 
-        status = __RetryDelay();
-        if (status != OS_EOK) {
-            return status;
-        }
-    }
+oserr_t
+StorageFlush(
+    _In_ uuid_t driverID,
+    _In_ uuid_t deviceID)
+{
+    __FlushRequest_t request = {
+        .DriverID = driverID,
+        .DeviceID = deviceID
+    };
+
+    return __SendWithBusyRetry(__TryFlush, &request);
 }

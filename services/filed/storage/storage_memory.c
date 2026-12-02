@@ -50,11 +50,14 @@ VFSStorageCreateMemoryBacked(
     storage->Protocol.Storage.Memory.Buffer = buffer;
     storage->Protocol.Storage.Memory.Size = size;
 
-    // hardcode some storage information
+    // Memory-backed storage has no device geometry. Its only user is the
+    // memfs root of a scope (scope.c), which never reads or writes through it
+    // and creates it with a size of 0. 512 is a stand-in for the code that
+    // asks for the geometry, such as the transfer buffer setup.
     storage->Stats.DriverID = UUID_INVALID;
     storage->Stats.DeviceID = bufferHandle;
     storage->Stats.SectorCount = size / 512;
-    storage->Stats.SectorSize  = 512; // TODO this can change in the future
+    storage->Stats.SectorSize  = 512;
     storage->Stats.Flags = 0;
     storage->Stats.LUNCount = 1;
 
@@ -78,7 +81,6 @@ static oserr_t __ReadBuffer(
         _In_ size_t             count,
         _In_ size_t*            read)
 {
-    size_t       bytesRead;
     UInteger64_t sourceOffset = { .QuadPart = sector->QuadPart * 512 };
     uint64_t     bytesAvailable;
     ERROR("__ReadBuffer called from Ephemeral Storage");
@@ -103,7 +105,6 @@ static oserr_t __WriteBuffer(
         _In_ size_t             count,
         _In_ size_t*            written)
 {
-    size_t       bytesWritten;
     UInteger64_t destinationOffset = { .QuadPart = sector->QuadPart * 512 };
     uint64_t     bytesAvailable;
     ERROR("__WriteBuffer called from Ephemeral Storage");

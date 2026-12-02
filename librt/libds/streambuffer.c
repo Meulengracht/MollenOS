@@ -689,6 +689,35 @@ streambuffer_read_packet_end(
     }
 }
 
+int
+streambuffer_packet_spans(
+        _In_  streambuffer_packet_ctx_t* packetCtx,
+        _In_  size_t                     length,
+        _Out_ streambuffer_span_t        spans[2])
+{
+    streambuffer_t* stream = packetCtx->_stream;
+    size_t          index = packetCtx->_state % stream->capacity;
+    size_t          first = MIN(length, stream->capacity - index);
+
+    if (length == 0) {
+        return 0;
+    }
+
+    // The bytes start at the current position of the context. What does not
+    // fit before the end of the ring continues at its start.
+    spans[0].data = &stream->buffer[index];
+    spans[0].length = first;
+    packetCtx->_state = (unsigned int)((index + first) % stream->capacity);
+    if (first == length) {
+        return 1;
+    }
+
+    spans[1].data = &stream->buffer[0];
+    spans[1].length = length - first;
+    packetCtx->_state = (unsigned int)(length - first);
+    return 2;
+}
+
 #if 0
 int main()
 {

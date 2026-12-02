@@ -125,10 +125,16 @@ static oserr_t __SetupFileBackedStorage(
     guid_t               guid;
     TRACE("__SetupFileBackedStorage()");
 
-    // Offset should be given in bytes, and should always be 512-bytes
-    // aligned.
+    // The offset is given in bytes. File-backed storage counts in sectors of
+    // storage->Stats.SectorSize bytes, so the offset must be a whole number of
+    // them.
+    if (offset % storage->Stats.SectorSize != 0) {
+        ERROR("__SetupFileBackedStorage offset 0x%llx is not a multiple of the %u-byte sector size",
+              (unsigned long long)offset, (uint32_t)storage->Stats.SectorSize);
+        return OS_EINVALPARAMS;
+    }
     guid_new(&guid);
-    sector.QuadPart = offset / 512;
+    sector.QuadPart = offset / storage->Stats.SectorSize;
     oserr = VFSStorageRegisterPartition(
             storage,
             0,

@@ -37,8 +37,26 @@ oserr_t VFSNodeFlush(uuid_t fileHandle)
         goto cleanup;
     }
 
-    // TODO implement
-    oserr = OS_ENOTSUPPORTED;
+    // Flush is not a required operation for the filesystem to support.
+    nodeVfs = handle->Node->FileSystem;
+    if (nodeVfs->Interface->Operations.Flush == NULL) {
+        oserr = OS_ENOTSUPPORTED;
+        goto cleanup;
+    }
+
+    // The node lock is taken as a reader, the same way VFSNodeWrite takes
+    // it. Writes on the node may run at the same time. The filesystem only
+    // covers writes that were answered before the flush arrived.
+    usched_rwlock_r_lock(&handle->Node->Lock);
+    oserr = nodeVfs->Interface->Operations.Flush(
+            nodeVfs->Interface,
+            nodeVfs->Data,
+            handle->Data
+    );
+    usched_rwlock_r_unlock(&handle->Node->Lock);
+    if (oserr != OS_EOK) {
+        WARNING("VFSNodeFlush failed to flush %ms: %u", handle->Node->Name, oserr);
+    }
 
 cleanup:
     VFSNodeHandlePut(handle);

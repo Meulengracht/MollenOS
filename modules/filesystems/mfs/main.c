@@ -23,6 +23,7 @@
 #define __TRACE
 #define CACHE_SEGMENTED
 #define __need_minmax
+
 #include <ddk/utils.h>
 #include <fs/common.h>
 #include <os/types/file.h>
@@ -31,7 +32,13 @@
 #include <os/memory.h>
 #include <stdlib.h>
 #include <string.h>
+
 #include "mfs.h"
+
+// Bit 0 of the unmount flags asks for an unmount without a storage flush.
+// The ctt_filesystem destroy request carries no flags, so requests.c always
+// passes 0 and every unmount through filed flushes.
+#define __UNMOUNT_WITHOUT_FLUSH 0x1
 
 static const char* RootEntryName = "<root>";
 
@@ -757,6 +764,55 @@ FsTruncate(
     return oserr;
 }
 
+// The record of a file is the only state MFS keeps in memory. A write or a
+// truncate changes the size, the allocated size and the first bucket of the
+// entry, and the record on the disk gets them at close (ActionOnClose). The
+// bucket map, the master record and directory records are written to the
+// disk as soon as they change (bucket_map.c, records.c). So a flush writes the
+// record when it changed, and then asks the storage to flush. The record of
+// another handle to the same file is written when that handle is flushed or
+// closed.
+//
+// Only the record write holds the lock. A disk can take seconds to empty its
+// cache, and storage in a file waits for filed, so the storage flush runs
+// after the lock is released. Every operation on the mount waits on that
+// lock. The record write has finished before the flush is sent, so the flush
+// still covers it. The flush only reads mfs->Storage, which never changes
+// after FsInitialize.
+oserr_t
+FsFlush(
+        _In_ void* instanceData,
+        _In_ void* data)
+{
+    FileSystemMFS_t* mfs = instanceData;
+    MFSEntry_t*      entry = data;
+    oserr_t          oserr = OS_EOK;
+
+    if (mfs == NULL || entry == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    usched_mtx_lock(&mfs->Lock);
+    if (entry->ActionOnClose != MFS_ACTION_NONE) {
+        oserr = MfsUpdateRecord(mfs, entry, entry->ActionOnClose);
+        if (oserr == OS_EOK) {
+            entry->ActionOnClose = MFS_ACTION_NONE;
+        } else {
+            ERROR("FsFlush failed to write the record of %ms: %u", entry->Name, oserr);
+        }
+    }
+    usched_mtx_unlock(&mfs->Lock);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    oserr = FSStorageFlush(&mfs->Storage);
+    if (oserr != OS_EOK) {
+        ERROR("FsFlush failed to flush the storage: %u", oserr);
+    }
+    return oserr;
+}
+
 static FileSystemMFS_t*
 __FileSystemMFSNew(
         _In_ struct VFSStorageParameters* storageParameters,
@@ -816,6 +872,15 @@ static oserr_t __ParseBootRecord(
         return OS_EINVALPARAMS;
     }
     TRACE("Fs-Version: %u", bootRecord->Version);
+
+    // Every sector number in MFS counts sectors of the size the image was
+    // made with. An image made for 512-byte sectors cannot be read on a disk
+    // with 4096-byte sectors, or the other way round.
+    if (bootRecord->SectorSize != mfs->SectorSize) {
+        ERROR("__ParseBootRecord the image uses %u-byte sectors, the disk %u-byte sectors",
+              bootRecord->SectorSize, LODWORD(mfs->SectorSize));
+        return OS_EINVALPARAMS;
+    }
 
     // Store some data from the boot-record
     mfs->Version                  = (int)bootRecord->Version;
@@ -1088,11 +1153,23 @@ error_exit:
 
 // filed only destroys a mount after every operation on it has ended.
 // VFSDestroy (services/filed/vfs/vfs.c) stops new operations and waits for the
-// running ones before the driver's Destroy is sent. So the lock is normally
-// free here. If it is not, an operation is still running and would use the
-// mount after it was freed. The mount is then kept and OS_EBUSY returned.
-// filed logs the error and forgets the mount, so its memory is lost, but
-// nothing is freed while it is in use.
+// running ones before the driver's Destroy is sent. It also closes every open
+// file first, so the records of the files are already on the disk.
+//
+// The storage is flushed first, without the lock. The flush waits for the
+// disk, and this job must not give way to other jobs while it holds the lock
+// before the free (see below). The flush only reads mfs->Storage, which never
+// changes after FsInitialize. A failed flush is logged and the teardown goes
+// on: a removed disk answers OS_ENOENT, and the mount must be freed anyway.
+// OS_EOK is returned then, because the mount is gone. filed only logs a
+// Destroy error and releases the interface in any case
+// (VFSFileSystemDisconnectInterface in services/filed/filesystem.c), so the
+// error would only be logged a second time.
+//
+// The lock is normally free after the flush. If it is not, an operation is
+// still running and would use the mount after it was freed. The mount is
+// then kept and OS_EBUSY returned. filed logs the error and forgets the
+// mount, so its memory is lost, but nothing is freed while it is in use.
 // trylock does not wait, so no other job can be queued on the lock when it
 // succeeds. The lock is released again before the free, and this job does not
 // give way to other jobs between the two, so nobody can take it in between.
@@ -1102,19 +1179,22 @@ FsDestroy(
         _In_ unsigned int  unmountFlags)
 {
     FileSystemMFS_t* fileSystem = instanceData;
+    oserr_t          oserr;
+
     if (instanceData == NULL) {
         return OS_EINVALPARAMS;
+    }
+
+    if (!(unmountFlags & __UNMOUNT_WITHOUT_FLUSH)) {
+        oserr = FSStorageFlush(&fileSystem->Storage);
+        if (oserr != OS_EOK) {
+            WARNING("FsDestroy failed to flush the storage, unmounting anyway: %u", oserr);
+        }
     }
 
     if (usched_mtx_trylock(&fileSystem->Lock) != 0) {
         ERROR("FsDestroy an operation is still running on the filesystem, it is not freed");
         return OS_EBUSY;
-    }
-
-    // Which kind of unmount is it?
-    if (!(unmountFlags & 0x1)) {
-        // Flush everything
-        // @todo
     }
 
     usched_mtx_unlock(&fileSystem->Lock);

@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * SD storage adapter: the part between the storage IPC contract
- * (ctt_storage stat and transfer, sys_storage register and unregister) and
- * one ready SD card.
+ * (ctt_storage stat, transfer and flush, sys_storage register and
+ * unregister) and one ready SD card.
  *
  * One adapter publishes one card as a disk. It answers stat queries from the
  * card's identity and geometry, queues transfer requests, splits each into
@@ -25,11 +25,11 @@
  * DMA calls and the storage IPC helpers, so it works with any host engine.
  * The life of one request is described at the top of storage.c.
  *
- * Threading: SDStorageDescribe and SDStorageTransfer may be called from any
- * job, for example the IPC handlers. Every other function runs on the
- * controller worker, like the host operations. The caller must make sure
- * that no other job is inside SDStorageDescribe or SDStorageTransfer when it
- * destroys the adapter.
+ * Threading: SDStorageDescribe, SDStorageTransfer and SDStorageFlush may be
+ * called from any job, for example the IPC handlers. Every other function
+ * runs on the controller worker, like the host operations. The caller must
+ * make sure that no other job is inside one of those three when it destroys
+ * the adapter.
  */
 
 #ifndef __SD_STORAGE_H__
@@ -284,6 +284,24 @@ SDStorageTransfer(
     _In_ uint64_t                       firstSector,
     _In_ size_t                         sectorCount,
     _In_ const struct sys_shm_transfer* buffer);
+
+/**
+ * @brief Answer a ctt_storage flush request. Any job may call it, and it
+ * never waits.
+ *
+ * The card layer never turns on a volatile write cache, so a write that the
+ * adapter has answered is already stored on the card. No command is sent,
+ * and the flush does not wait for queued requests: the contract only covers
+ * writes that were answered before the flush arrived.
+ *
+ * @param adapter The adapter.
+ * @return OS_EOK while the adapter takes requests. The stop cause after
+ *         SDStorageStop (for example OS_ENOENT after removal), the same
+ *         answer a transfer would get. OS_EINVALPARAMS for a NULL adapter.
+ */
+__EXTERN oserr_t
+SDStorageFlush(
+    _In_ SDStorage_t* adapter);
 
 /**
  * @brief Stop taking requests and fail every queued one.

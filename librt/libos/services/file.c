@@ -361,6 +361,36 @@ OSSetFileSize(
 }
 
 oserr_t
+OSFlushFile(
+    _In_ uuid_t handle)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
+    oserr_t                  oserr;
+    int                      status;
+
+    status = sys_file_flush(
+        GetGrachtClient(),
+        &msg.base,
+        __crt_process_id(),
+        handle
+    );
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_flush_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+    return oserr;
+}
+
+oserr_t
 SetFileSizeFromPath(
         _In_ const char* path,
         _In_ size_t      size)

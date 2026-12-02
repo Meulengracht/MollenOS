@@ -110,6 +110,16 @@ typedef enum MsdProtocolType {
     ProtocolCount
 } MsdProtocolType_t;
 
+// Whether flushes reach the disk as SYNCHRONIZE CACHE. Only used with the
+// bulk-only transport.
+typedef enum MsdSyncCache {
+    // Each flush sends SYNCHRONIZE CACHE (10).
+    MsdSyncCacheSend,
+    // The disk rejected SYNCHRONIZE CACHE with ILLEGAL REQUEST. It offers no
+    // way to flush, so later flushes are answered OS_EOK without a command.
+    MsdSyncCacheRejected
+} MsdSyncCache_t;
+
 typedef struct MSDDevice MSDDevice_t;
 typedef struct MSDOperations {
     oserr_t (*Initialize)(MSDDevice_t*);
@@ -130,6 +140,7 @@ typedef struct MSDDevice {
 	int IsReady;
 	int IsExtended;
     int AlignedAccess;
+    MsdSyncCache_t SyncCache;
 
     // Reusable buffers
     MsdCommandBlock_t*  CommandBlock;

@@ -127,13 +127,19 @@ __FinishTransaction(
         // Indicate that the transaction is being cleaned up
         controller->Cleaning++;
         
-        if (transaction->Internal) {
-            if (transaction->Result == OS_EOK && !controller->Stopping) {
-                AhciManagerHandleControlResponse(port, transaction);
-            }
-        } else {
-            ctt_storage_transfer_response(&transaction->DeferredMessage[0],
-                transaction->Result, transaction->SectorsTransferred);
+        switch (transaction->Kind) {
+            case TransactionKindControl: {
+                if (transaction->Result == OS_EOK && !controller->Stopping) {
+                    AhciManagerHandleControlResponse(port, transaction);
+                }
+            } break;
+            case TransactionKindTransfer: {
+                ctt_storage_transfer_response(&transaction->DeferredMessage[0],
+                    transaction->Result, transaction->SectorsTransferred);
+            } break;
+            case TransactionKindFlush: {
+                ctt_storage_flush_response(&transaction->DeferredMessage[0], transaction->Result);
+            } break;
         }
         controller->Cleaning--;
     }
@@ -165,8 +171,9 @@ static AhciTransaction_t*
 __CreateTransaction(
     _In_ AhciDevice_t*          device,
     _In_ struct gracht_message* message,
-    _In_ int                   direction,
-    _In_ uint64_t              sector)
+    _In_ TransactionKind_t      kind,
+    _In_ int                    direction,
+    _In_ uint64_t               sector)
 {
     AhciTransaction_t* transaction;
     size_t             size = sizeof(AhciTransaction_t);
@@ -184,6 +191,7 @@ __CreateTransaction(
     ELEMENT_INIT(&transaction->Header, (void*)(uintptr_t)-1, transaction);
     ELEMENT_INIT(&transaction->CleanupHeader, 0, transaction);
     transaction->Type = TransactionRegisterFISH2D;
+    transaction->Kind = kind;
     transaction->Sector = sector;
     transaction->Target.Type = device->Type;
     transaction->Target.SectorSize = device->SectorSize;
@@ -241,19 +249,18 @@ AhciTransactionControlCreate(
     
     foreach(node, &device->Port->Transactions) {
         transaction = node->value;
-        if (transaction->Internal) {
+        if (transaction->Kind == TransactionKindControl) {
             return OS_EBUSY;
         }
     }
     
-    transaction = __CreateTransaction(device, NULL, direction, 0);
+    transaction = __CreateTransaction(device, NULL, TransactionKindControl, direction, 0);
     if (transaction == NULL) {
         return OS_EOOM;
     }
     
     // Identification uses the port's persistent DMA buffer. It needs no SHM
     // attachment, streaming map or cache handoff on any architecture.
-    transaction->Internal = 1;
     transaction->Command = command;
     transaction->BytesLeft = length;
     transaction->Dma.Length = length;
@@ -324,7 +331,7 @@ AhciTransactionStorageCreate(
     }
     
     length = sectorCount * device->SectorSize;
-    transaction = __CreateTransaction(device, message, direction, sector);
+    transaction = __CreateTransaction(device, message, TransactionKindTransfer, direction, sector);
     if (transaction == NULL) {
         return OS_EOOM;
     }
@@ -419,6 +426,71 @@ ctt_storage_transfer_invocation(
     OSHandleDestroy(&attachment);
     if (status != OS_EOK) {
         ctt_storage_transfer_response(message, status, 0);
+    }
+}
+
+oserr_t
+AhciTransactionFlushCreate(
+    _In_ AhciDevice_t*          device,
+    _In_ struct gracht_message* message)
+{
+    AhciTransaction_t* transaction;
+    oserr_t            status;
+
+    if (device == NULL || device->WriteCache == AhciWriteCacheNone) {
+        return OS_EINVALPARAMS;
+    }
+    if (device->Controller->Stopping) {
+        return OS_EBUSY;
+    }
+
+    // No data moves, so the request is created as a read. That keeps the
+    // write bit of the command header clear. Sector and count stay zero, as
+    // both flush commands ignore them.
+    transaction = __CreateTransaction(device, message, TransactionKindFlush, STORAGE_OPERATION_READ, 0);
+    if (transaction == NULL) {
+        return OS_EOOM;
+    }
+
+    // BytesLeft and Dma.Length stay zero. Dispatch then builds a command
+    // without PRDT entries, and there is no mapping to begin or end.
+    transaction->Command = device->WriteCache == AhciWriteCacheFlushExt ? AtaFlushCacheExt : AtaFlushCache;
+
+    status = __QueueTransaction(device->Controller, device->Port, transaction);
+    if (status != OS_EOK) {
+        __DiscardTransaction(device, transaction, status);
+    }
+    return status;
+}
+
+void
+ctt_storage_flush_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId)
+{
+    AhciDevice_t* device = AhciManagerGetDevice(deviceId);
+    oserr_t       status;
+
+    if (device == NULL) {
+        ctt_storage_flush_response(message, OS_ENOENT);
+        return;
+    }
+
+    // Without a write cache that is on, every completed write is already on
+    // the media.
+    if (device->WriteCache == AhciWriteCacheNone) {
+        ctt_storage_flush_response(message, OS_EOK);
+        return;
+    }
+
+    // OS_EBUSY is not logged. The client sends the flush again later.
+    status = AhciTransactionFlushCreate(device, message);
+    if (status != OS_EOK) {
+        if (status != OS_EBUSY) {
+            WARNING("AHCI port %i: flush of device %u failed to start: %u",
+                    device->Port->Index, deviceId, status);
+        }
+        ctt_storage_flush_response(message, status);
     }
 }
 

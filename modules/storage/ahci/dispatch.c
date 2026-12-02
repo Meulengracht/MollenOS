@@ -183,6 +183,15 @@ __PrepareCommandSlot(
     oserr_t              status;
     int                  count;
 
+    // A command without a data phase, such as FLUSH CACHE, has no PRDT
+    // entries. A zero PRDT length tells the controller that no data moves.
+    if (transaction->Dma.Length == 0) {
+        transaction->CommandBytes = 0;
+        header->PRDByteCount = 0;
+        header->TableLength = 0;
+        return OS_EOK;
+    }
+
     // Each header points to its own table. Sharing slot zero's table would
     // overwrite commands that the controller is still fetching for other slots.
     table = (AHCICommandTable_t*)((uint8_t*)DMABufferData(port->Dma.CommandTables) +
@@ -397,8 +406,10 @@ AhciDispatchRegisterFIS(
     }
 
     // Prefetch can only be enabled when PMP == 0 and !NQC. Also cannot be enabled when
-    // FIS-based switching is used
-    if (!transaction->Target.PortMultiplier && !__CommandIsNQC(transaction->Command)) {
+    // FIS-based switching is used. The AHCI specification only allows it
+    // when the command has PRDT entries, so a command without data skips it.
+    if (!transaction->Target.PortMultiplier && !__CommandIsNQC(transaction->Command) &&
+        transaction->Dma.Length != 0) {
         flags |= DISPATCH_PREFETCH;
     }
 

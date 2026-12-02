@@ -17,9 +17,10 @@
  * SD disk list and the ctt_storage handlers. See disks.h for the rules.
  *
  * The handlers find the adapter by storage device ID and call
- * SDStorageDescribe or SDStorageTransfer, the two adapter calls any job may
- * make. A request for an ID that is unknown, or that belonged to a card that
- * has gone, is answered here with OS_ENOENT and never reaches another card.
+ * SDStorageDescribe, SDStorageTransfer or SDStorageFlush, the three adapter
+ * calls any job may make. A request for an ID that is unknown, or that
+ * belonged to a card that has gone, is answered here with OS_ENOENT and never
+ * reaches another card.
  */
 
 #define __TRACE
@@ -240,5 +241,33 @@ ctt_storage_transfer_invocation(
     status = ctt_storage_transfer_response(message, OS_ENOENT, 0);
     if (status != 0) {
         ERROR("SD disks: sending the answer for storage device %u failed: %i", deviceId, status);
+    }
+}
+
+void
+ctt_storage_flush_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId)
+{
+    SDDiskEntry_t* entry;
+    oserr_t        oserr = OS_ENOENT;
+    int            status;
+
+    // SDStorageFlush never waits, so it runs under g_diskLock. A request for
+    // an unknown or old storage device ID gets OS_ENOENT and never reaches
+    // another card.
+    usched_mtx_lock(&g_diskLock);
+    entry = __FindListedDisk(deviceId);
+    if (entry != NULL) {
+        oserr = SDStorageFlush(entry->Adapter);
+    }
+    usched_mtx_unlock(&g_diskLock);
+
+    if (oserr != OS_EOK) {
+        WARNING("SD disks: flush for storage device %u failed: %u", deviceId, oserr);
+    }
+    status = ctt_storage_flush_response(message, oserr);
+    if (status != 0) {
+        ERROR("SD disks: sending the flush answer for storage device %u failed: %i", deviceId, status);
     }
 }
