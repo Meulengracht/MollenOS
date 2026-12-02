@@ -16,8 +16,8 @@
  *
  * Framebuffer
  * - Draws the rows of a text grid on the boot framebuffer, using the font in
- *   font.c. Only 32 bit pixels are supported, which is the only format the
- *   bootloader hands over.
+ *   font.c. Pixels are 16 or 32 bits. The Raspberry Pi 5 firmware gives a
+ *   16 bit framebuffer, the other loaders give 32 bit ones.
  */
 
 #ifndef __SYSLOGD_FB_H__
@@ -37,6 +37,7 @@
  * drawn into Scratch first and then copied over in one go. Scratch holds
  * one text row: the font height times BytesPerScanline bytes.
  *
+ * BytesPerPixel is 2 for 16 bit pixels and 4 for 32 bit pixels.
  * Columns and Rows are the number of text cells that fit inside the margin.
  * Red, Green, Blue and Alpha come from the boot video descriptor: Position is
  * the lowest bit of the component in a pixel and Mask its largest value.
@@ -47,6 +48,7 @@ typedef struct Framebuffer {
     uint32_t              Width;
     uint32_t              Height;
     uint32_t              BytesPerScanline;
+    uint32_t              BytesPerPixel;
     uint32_t              Columns;
     uint32_t              Rows;
     VideoColorComponent_t Red;
@@ -61,8 +63,9 @@ typedef struct Framebuffer {
  *
  * @param video Boot video mode, from BootVideoQuery.
  * @return OS_EOK when the mode can be used, OS_EINVALPARAMS for NULL, or
- *         OS_ENOTSUPPORTED when the mode is not a 32 bit framebuffer or is too
- *         small for one cell of text.
+ *         OS_ENOTSUPPORTED when the mode is not a 16 or 32 bit framebuffer,
+ *         its scanline is too short for its width, or it is too small for one
+ *         cell of text.
  */
 __EXTERN oserr_t
 FramebufferCheckMode(
@@ -95,7 +98,8 @@ FramebufferDestroy(
 
 /**
  * @brief Converts a 0xRRGGBB color to a pixel value in the framebuffer
- * format. The alpha component, if any, is set to fully opaque.
+ * format. The alpha component, if any, is set to fully opaque. For a 16 bit
+ * framebuffer only the low 16 bits are used.
  */
 __EXTERN uint32_t
 FramebufferColor(

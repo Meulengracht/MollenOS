@@ -126,7 +126,7 @@ void ServiceInitialize(
 
     status = ConsoleInitialize();
     if (status == OS_ENOTSUPPORTED) {
-        DEBUG("syslogd: no 32 bit boot framebuffer, the log is not drawn");
+        DEBUG("syslogd: no 16 or 32 bit boot framebuffer, the log is not drawn");
         return;
     } else if (status != OS_EOK) {
         ERROR("syslogd: failed to set up the console: %u", status);

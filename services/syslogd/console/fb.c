@@ -28,8 +28,10 @@
 #include <string.h>
 #include "fb.h"
 
-// Bytes in one pixel. The bootloader only hands over 32 bit modes.
-#define __FB_BYTES_PER_PIXEL 4
+// Pixel sizes the console draws in, in bits. The Raspberry Pi 5 firmware
+// gives a 16 bit framebuffer (RGB565). The other loaders give 32 bit ones.
+#define __FB_DEPTH_16 16
+#define __FB_DEPTH_32 32
 
 // Background color of the screen, as 0xRRGGBB.
 #define __FB_BACKGROUND 0x000000
@@ -74,6 +76,38 @@ __FindGlyph(
     return 0;
 }
 
+// Returns the bytes in one pixel of a mode with depth bits per pixel, or 0
+// for a depth the console can't draw in.
+static uint32_t
+__BytesPerPixel(
+    _In_ int depth)
+{
+    switch (depth) {
+        case __FB_DEPTH_16:
+            return sizeof(uint16_t);
+        case __FB_DEPTH_32:
+            return sizeof(uint32_t);
+        default:
+            return 0;
+    }
+}
+
+// Writes pixel x of one line of Scratch. A 16 bit pixel takes the low half
+// of the value from FramebufferColor.
+static inline void
+__PutPixel(
+    _In_ const Framebuffer_t* framebuffer,
+    _In_ uint8_t*             line,
+    _In_ uint32_t             x,
+    _In_ uint32_t             pixel)
+{
+    if (framebuffer->BytesPerPixel == sizeof(uint16_t)) {
+        ((uint16_t*)line)[x] = (uint16_t)pixel;
+    } else {
+        ((uint32_t*)line)[x] = pixel;
+    }
+}
+
 static uint32_t
 __ScaleComponent(
     _In_ const VideoColorComponent_t* component,
@@ -89,9 +123,9 @@ __FillScratch(
     _In_ uint32_t       pixel)
 {
     for (uint32_t y = 0; y < g_fontHeight; y++) {
-        uint32_t* line = (uint32_t*)(framebuffer->Scratch + (size_t)y * framebuffer->BytesPerScanline);
+        uint8_t* line = framebuffer->Scratch + (size_t)y * framebuffer->BytesPerScanline;
         for (uint32_t x = 0; x < framebuffer->Width; x++) {
-            line[x] = pixel;
+            __PutPixel(framebuffer, line, x, pixel);
         }
     }
 }
@@ -111,10 +145,10 @@ __DrawCell(
     uint32_t       left  = FRAMEBUFFER_MARGIN + column * __CellWidth();
 
     for (uint32_t y = 0; y < g_fontHeight; y++) {
-        uint32_t* line = (uint32_t*)(framebuffer->Scratch + (size_t)y * framebuffer->BytesPerScanline);
+        uint8_t* line = framebuffer->Scratch + (size_t)y * framebuffer->BytesPerScanline;
         for (uint32_t x = 0; x < __CellWidth() && x < 8; x++) {
             if (glyph[y] & (0x80 >> x)) {
-                line[left + x] = pixel;
+                __PutPixel(framebuffer, line, left + x, pixel);
             }
         }
     }
@@ -143,8 +177,8 @@ FramebufferCheckMode(
         return OS_EINVALPARAMS;
     }
 
-    if (video->Type != OSBOOTVIDEO_FRAMEBUFFER || video->DepthBits != 32 ||
-        video->BytesPerScanline < video->Width * __FB_BYTES_PER_PIXEL) {
+    if (video->Type != OSBOOTVIDEO_FRAMEBUFFER || __BytesPerPixel(video->DepthBits) == 0 ||
+        video->BytesPerScanline < video->Width * __BytesPerPixel(video->DepthBits)) {
         return OS_ENOTSUPPORTED;
     }
 
@@ -189,6 +223,7 @@ FramebufferCreate(
     framebuffer->Width            = (uint32_t)video->Width;
     framebuffer->Height           = (uint32_t)video->Height;
     framebuffer->BytesPerScanline = (uint32_t)video->BytesPerScanline;
+    framebuffer->BytesPerPixel    = __BytesPerPixel(video->DepthBits);
     framebuffer->Columns          = textWidth / __CellWidth();
     framebuffer->Rows             = textHeight / g_fontHeight;
     framebuffer->Red              = video->Red;
