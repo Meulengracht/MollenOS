@@ -90,6 +90,9 @@ static void __DumpVBoot(
     TRACE("Ramdisk.Length    0x%x",   bootInformation->Ramdisk.Length);
     TRACE("Phoenix.Base      0x%llx", bootInformation->Phoenix.Base);
     TRACE("Phoenix.Length    0x%llx", bootInformation->Phoenix.Length);
+    TRACE("Video.FrameBuffer 0x%llx", bootInformation->Video.FrameBuffer);
+    TRACE("Video.Mode        %ux%u, %u bits, pitch %u", bootInformation->Video.Width,
+          bootInformation->Video.Height, bootInformation->Video.BitsPerPixel, bootInformation->Video.Pitch);
     TRACE("---------------------------------------");
 }
 
