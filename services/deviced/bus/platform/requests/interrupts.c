@@ -31,10 +31,10 @@
 #include <bus/platform/requests/interrupts.h>
 #include <bus/platform/requests/prepare.h>
 
-// Gives the line flags of a routable platform interrupt. Every such line is
-// fixed and can be shared. A level-high line also gets the trigger mode flag,
-// and a rising-edge line does not. Unsupported sources are rejected before
-// this helper is called, so Type is rising-edge or level-high here.
+// Gives the line flags of a platform interrupt. Every such line is fixed and
+// can be shared. A level-high line also gets the trigger mode flag, and a
+// rising-edge line does not. Type is one of enum FdtGicTrigger, and the
+// firmware decoder lets only these two through.
 static unsigned int
 __PlatformInterruptLineFlags(
     _In_ const struct PlatformInterrupt* source)
@@ -106,18 +106,13 @@ PlatformInterruptQuery(
         return OS_ENOTSUPPORTED;
     }
 
-    source = &entry->Firmware.Interrupts[query->Index];
-    if (source->Type == PLATFORM_INTERRUPT_TYPE_UNSUPPORTED) {
-        WARNING("PlatformInterruptQuery: device %u source %u uses unsupported interrupt controller %u",
-                entry->DeviceId, query->Index, source->Controller);
-        return OS_ENOTSUPPORTED;
-    }
-
     // Query the selected source without enabling or reserving it. Write the
     // result only after all checks succeed, so a failed query leaves the
     // request intact.
     result.Index = query->Index;
     result.Kind = InterruptSourceFixedLine;
+
+    source = &entry->Firmware.Interrupts[query->Index];
 
     status = __PlatformInterruptIdentity(source, &result.ControllerID);
     if (status != OS_EOK) {
@@ -191,13 +186,6 @@ __PlatformCheckReservation(
         ERROR("__PlatformCheckReservation: device %u source %u preparation for principal %u failed (%u)",
               entry->DeviceId, request->Index, principal, status);
         return status;
-    }
-
-    if (entry->Firmware.Interrupts[request->Index].Type == PLATFORM_INTERRUPT_TYPE_UNSUPPORTED) {
-        WARNING("__PlatformCheckReservation: device %u source %u uses unsupported interrupt controller %u",
-                entry->DeviceId, request->Index,
-                entry->Firmware.Interrupts[request->Index].Controller);
-        return OS_ENOTSUPPORTED;
     }
 
     lease = &entry->Interrupts[request->Index];

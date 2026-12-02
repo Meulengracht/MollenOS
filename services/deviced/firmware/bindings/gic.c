@@ -81,16 +81,6 @@ __IsSupportedTriggerMode(
     }
 }
 
-int
-FdtIsGicInterruptController(
-    _In_ const struct FdtResources* resources)
-{
-    if (resources == NULL || !resources->IsInterruptController) {
-        return 0;
-    }
-    return __IsSupportedCompatible(resources);
-}
-
 oserr_t
 FdtGicInterrupt(
     _In_  const struct FdtResources* resources,
@@ -105,7 +95,7 @@ FdtGicInterrupt(
     TRACE("FdtGicInterrupt(resources=%u)", resources->Phandle);
 
     // Require a supported GIC node marked as an interrupt controller.
-    if (!FdtIsGicInterruptController(resources)) {
+    if (!resources->IsInterruptController || !__IsSupportedCompatible(resources)) {
         WARNING("FdtGicInterrupt: resource %u is not a supported GIC", resources->Phandle);
         return OS_ENOTSUPPORTED;
     }

@@ -52,18 +52,6 @@ enum FdtGicTrigger {
 struct FdtResources;
 
 /**
- * @brief Check whether a firmware node is a supported Arm GIC interrupt
- * controller.
- *
- * @param resources Resources for the candidate interrupt controller node.
- * @return Non-zero when the node is marked as an interrupt controller and
- *         matches a supported GIC compatible string, otherwise 0.
- */
-__EXTERN int
-FdtIsGicInterruptController(
-    _In_ const struct FdtResources* resources);
-
-/**
  * @brief Read a shared peripheral interrupt (SPI) description for an Arm GIC.
  *
  * @param resources Resources for the interrupt controller referenced by firmware.

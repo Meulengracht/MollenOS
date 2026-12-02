@@ -87,18 +87,6 @@ __IsPlatformNode(
     return 1;
 }
 
-static int
-__HasRoutableInterrupt(
-    _In_ const PlatformDevice_t* device)
-{
-    for (unsigned int i = 0; i < device->InterruptCount; i++) {
-        if (device->Interrupts[i].Type != PLATFORM_INTERRUPT_TYPE_UNSUPPORTED) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static void
 __CollectDevice(
     _In_    const struct FdtResources* nodes,
@@ -135,7 +123,7 @@ __CollectDevice(
 
     if (!node->IsSimpleBus) {
         device.Pending = PLATFORM_DEVICE_PENDING_ACTIVATION | PLATFORM_DEVICE_PENDING_DMA;
-        if (__HasRoutableInterrupt(&device)) {
+        if (device.InterruptCount != 0) {
             device.Pending |= PLATFORM_DEVICE_PENDING_INTERRUPTS;
         }
     }

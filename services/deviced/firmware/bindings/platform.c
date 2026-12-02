@@ -92,6 +92,99 @@ __ReadPlatformRegisters(
     return OS_EOK;
 }
 
+// Each Broadcom L2 interrupt controller bank has one 32-bit status/mask word
+// and uses a single cell naming bit 0..31 (brcm,l2-intc.yaml).
+#define __BRCM_L2_INTERRUPT_COUNT 32U
+
+static int
+__BrcmL2Trigger(
+    _In_  const struct FdtResources* resources,
+    _Out_ uint32_t*                  trigger)
+{
+    // Check the level-high variants first: bcm2711-l2-intc also lists the
+    // generic brcm,l2-intc fallback string, and Linux's irq-brcmstb-l2.c
+    // drives both bcm7271 and bcm2711 banks as level interrupts.
+    if (FdtCompatible(&resources->View, "brcm,bcm7271-l2-intc") ||
+        FdtCompatible(&resources->View, "brcm,bcm2711-l2-intc")) {
+        *trigger = FdtGicTriggerLevelHigh;
+        return 1;
+    }
+
+    if (FdtCompatible(&resources->View, "brcm,l2-intc") ||
+        FdtCompatible(&resources->View, "brcm,hif-spi-l2-intc") ||
+        FdtCompatible(&resources->View, "brcm,upg-aux-aon-l2-intc")) {
+        *trigger = FdtGicTriggerRisingEdge;
+        return 1;
+    }
+    return 0;
+}
+
+static oserr_t
+__ReadPlatformInterrupt(
+    _In_  const struct FdtResources* node,
+    _In_  const struct FdtResources* resources,
+    _In_  const uint8_t*             arguments,
+    _Out_ struct PlatformInterrupt*  entry)
+{
+    struct FdtInterrupt interrupt;
+    uint32_t            line;
+    uint32_t            trigger;
+    oserr_t             status;
+
+    if (!resources->IsInterruptController) {
+        ERROR("__ReadPlatformInterrupt: node %u interrupt target %u is not an "
+            "interrupt controller (%u)",
+            node->NodeOffset, resources->NodeOffset, OS_ENOTSUPPORTED);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (__BrcmL2Trigger(resources, &trigger)) {
+        if (resources->InterruptCells != 1) {
+            ERROR("__ReadPlatformInterrupt: node %u L2 controller %u has cell count %u, expected 1 (%u)",
+                node->NodeOffset, resources->NodeOffset, resources->InterruptCells, OS_ENOTSUPPORTED);
+            return OS_ENOTSUPPORTED;
+        }
+
+        line = FdtReadBe32(arguments);
+        if (line >= __BRCM_L2_INTERRUPT_COUNT) {
+            ERROR("__ReadPlatformInterrupt: node %u L2 controller %u line %u exceeds %u (%u)",
+                node->NodeOffset, resources->NodeOffset, line, __BRCM_L2_INTERRUPT_COUNT - 1U, OS_ENOTSUPPORTED);
+            return OS_ENOTSUPPORTED;
+        }
+
+        *entry = (struct PlatformInterrupt) {
+            .Controller = resources->Phandle,
+            .Number = line,
+            .Type = trigger
+        };
+        return OS_EOK;
+    }
+
+    status = FdtGicInterrupt(resources, arguments, &interrupt);
+    if (status != OS_EOK) {
+        ERROR("__ReadPlatformInterrupt: node %u interrupt controller %u is unsupported (%u)",
+            node->NodeOffset, resources->NodeOffset, status);
+        return status;
+    }
+
+    trigger = FdtReadBe32(arguments + 8);
+    // A platform device may use a rising-edge or a level-high interrupt.
+    if (trigger != FdtGicTriggerRisingEdge && trigger != FdtGicTriggerLevelHigh) {
+        ERROR("__ReadPlatformInterrupt: node %u interrupt controller %u has "
+            "unsupported trigger %u (%u)",
+            node->NodeOffset, resources->NodeOffset, trigger, OS_ENOTSUPPORTED);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // GIC source numbers are INTIDs, with the SPI bias already applied.
+    *entry = (struct PlatformInterrupt) {
+        .Controller = interrupt.Controller,
+        .Number = (uint32_t)interrupt.Line,
+        .Type = trigger
+    };
+    return OS_EOK;
+}
+
 static oserr_t
 __ReadPlatformInterrupts(
     _In_    const struct FdtTree*      tree,
@@ -103,9 +196,7 @@ __ReadPlatformInterrupts(
     uint32_t            inherited = 0;
     uint32_t            offset = 0;
     struct FdtResources resources;
-    struct FdtInterrupt interrupt;
     const uint8_t*      arguments;
-    uint32_t            trigger;
     oserr_t             status;
 
     // interrupts-extended includes a controller reference for each entry.
@@ -156,53 +247,16 @@ __ReadPlatformInterrupts(
             return status;
         }
 
-        if (!resources.IsInterruptController) {
-            ERROR("__ReadPlatformInterrupts: node %u interrupt target %u is not an "
-                "interrupt controller (%u)",
-                node->NodeOffset, resources.NodeOffset, OS_ENOTSUPPORTED);
-            return OS_ENOTSUPPORTED;
-        }
-
-        // An enabled non-GIC interrupt controller (such as a cascaded L2
-        // controller) cannot be routed directly to the kernel GIC. Record the
-        // entry as unsupported at its firmware index so devices that do not
-        // use interrupts can still be published, while allocation of this
-        // source fails cleanly.
-        if (!FdtIsGicInterruptController(&resources)) {
-            TRACE("__ReadPlatformInterrupts: node %u (%s) interrupt %u uses non-GIC "
-                "controller %u (%s); marking unsupported",
-                node->NodeOffset, node->Name, device->InterruptCount,
-                resources.NodeOffset, resources.Name);
-            device->Interrupts[device->InterruptCount++] = (struct PlatformInterrupt) {
-                .Controller = resources.Phandle,
-                .Number = 0,
-                .Type = PLATFORM_INTERRUPT_TYPE_UNSUPPORTED
-            };
-            continue;
-        }
-
-        status = FdtGicInterrupt(&resources, arguments, &interrupt);
+        status = __ReadPlatformInterrupt(
+            node,
+            &resources,
+            arguments,
+            &device->Interrupts[device->InterruptCount]
+        );
         if (status != OS_EOK) {
-            ERROR("__ReadPlatformInterrupts: node %u interrupt controller %u is unsupported (%u)",
-                node->NodeOffset, resources.NodeOffset, status);
             return status;
         }
-
-        trigger = FdtReadBe32(arguments + 8);
-        // A platform device may use a rising-edge or a level-high interrupt.
-        if (trigger != FdtGicTriggerRisingEdge && trigger != FdtGicTriggerLevelHigh) {
-            ERROR("__ReadPlatformInterrupts: node %u interrupt controller %u has "
-                "unsupported trigger %u (%u)",
-                node->NodeOffset, resources.NodeOffset, trigger, OS_ENOTSUPPORTED);
-            return OS_ENOTSUPPORTED;
-        }
-
-        // GIC source numbers are INTIDs, with the SPI bias already applied.
-        device->Interrupts[device->InterruptCount++] = (struct PlatformInterrupt) {
-            .Controller = interrupt.Controller,
-            .Number = (uint32_t)interrupt.Line,
-            .Type = trigger
-        };
+        device->InterruptCount++;
     }
 
     return OS_EOK;
