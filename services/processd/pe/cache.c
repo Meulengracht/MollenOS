@@ -109,7 +109,14 @@ __LoadFile(
     file = fopen(pathu8, "rb");
     free(pathu8);
     if (!file) {
-        ERROR("__LoadFile fopen failed: %i", errno);
+        // Callers try several places for a file, such as filed with
+        // /modules before /initfs/modules, so a missing file is not an error
+        // here. The caller reports it when no place had the file.
+        if (errno == ENOENT) {
+            TRACE("__LoadFile %ms does not exist", fullPath);
+        } else {
+            ERROR("__LoadFile %ms could not be opened: errno %i", fullPath, errno);
+        }
         osStatus = OS_ENOENT;
         goto exit;
     }
@@ -302,8 +309,11 @@ PECacheGet(
         TRACE("PECacheGet module path entry was not stored, loading...");
         // path was not found, instantiate a load of the library
         oserr = __LoadModule(path, &moduleHash);
-        if (oserr != OS_EOK) {
-            ERROR("PECacheGet failed to load module: %u", oserr);
+        if (oserr == OS_ENOENT) {
+            TRACE("PECacheGet %ms does not exist", path);
+            return oserr;
+        } else if (oserr != OS_EOK) {
+            ERROR("PECacheGet failed to load module %ms: %u", path, oserr);
             return oserr;
         }
     }

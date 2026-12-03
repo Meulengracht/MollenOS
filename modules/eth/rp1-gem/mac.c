@@ -257,6 +257,7 @@ Rp1GemMacInitialize(
 {
     DeviceIo_t*    registers = &controller->Registers;
     const uint8_t* mac = controller->Mac;
+    uint32_t       usrio;
     uint32_t       config;
     uint32_t       moderation;
     oserr_t        status;
@@ -287,10 +288,20 @@ Rp1GemMacInitialize(
     }
 
     // The PHY adds both RGMII clock delays (rgmii-id), so the MAC only has
-    // to select the RGMII interface.
-    status = __WriteAndVerify(controller, RP1_GEM_USRIO, RP1_GEM_USRIO_RGMII, RP1_GEM_USRIO_RGMII);
+    // to select the RGMII interface. Linux writes USRIO the same way and never
+    // reads it back. RP1 has no other interface for the MAC, and on a Compute
+    // Module 5 USRIO reads back 0 after this write, so a readback that differs
+    // is only traced.
+    status = Rp1GemRegisterWrite(registers, RP1_GEM_USRIO, RP1_GEM_USRIO_RGMII);
     if (status != OS_EOK) {
+        ERROR("RP1 GEM %u: selecting the RGMII interface failed: %u", controller->Device->Id, status);
         return status;
+    }
+    
+    usrio = Rp1GemRegisterRead(registers, RP1_GEM_USRIO);
+    if ((usrio & RP1_GEM_USRIO_RGMII) == 0) {
+        TRACE("RP1 GEM %u: USRIO reads back as 0x%08x, the RGMII bit is not kept",
+            controller->Device->Id, usrio);
     }
 
     status = Rp1GemAxiApply(registers, &controller->Axi);
