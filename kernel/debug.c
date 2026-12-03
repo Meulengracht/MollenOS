@@ -152,38 +152,6 @@ DebugPageFault(
     return result;
 }
 
-static oserr_t
-DebugHaltAllProcessorCores(
-        _In_ uuid_t         ExcludeId,
-        _In_ SystemCpu_t*   Processor)
-{
-    SystemCpuCore_t* i;
-
-    i = Processor->Cores;
-    while (i) {
-        uuid_t coreID = CpuCoreId(i);
-        if (coreID == ExcludeId) {
-            i = CpuCoreNext(i);
-            continue;
-        }
-        
-        if (CpuCoreState(i) & CpuStateRunning) {
-            oserr_t oserr = TxuMessageSend(
-                    coreID,
-                    CpuFunctionHalt,
-                    NULL,
-                    NULL,
-                    1
-            );
-            if (oserr != OS_EOK) {
-                WARNING("DebugHaltAllProcessorCores failed to halt core %u", coreID);
-            }
-        }
-        i = CpuCoreNext(i);
-    }
-    return OS_EOK;
-}
-
 void
 DebugPanic(
     _In_ int         FatalityScope,
@@ -203,15 +171,7 @@ DebugPanic(
     // Disable all other cores in system if the fault is kernel scope
     coreID = ArchGetProcessorCoreId();
     if (FatalityScope == FATAL_SCOPE_KERNEL) {
-        if (list_count(&GetMachine()->SystemDomains) != 0) {
-            foreach(i, &GetMachine()->SystemDomains) {
-                SystemDomain_t* Domain = (SystemDomain_t*)i->value;
-                DebugHaltAllProcessorCores(coreID, &Domain->CoreGroup);
-            }
-        }
-        else {
-            DebugHaltAllProcessorCores(coreID, &GetMachine()->Processor);
-        }
+        (void)ProcessorHaltOthers();
     }
 
     // Format the debug information

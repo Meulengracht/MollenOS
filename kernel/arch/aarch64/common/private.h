@@ -323,6 +323,11 @@ Arm64GicIsSpiId(
 // arguments and only returns when firmware refuses the request.
 #define ARM64_PSCI_CPU_OFF          0x84000002ULL
 
+// PSCI SYSTEM_OFF and SYSTEM_RESET turn the whole machine off or reset it.
+// Both take no arguments and only return when firmware cannot do it.
+#define ARM64_PSCI_SYSTEM_OFF       0x84000008ULL
+#define ARM64_PSCI_SYSTEM_RESET     0x84000009ULL
+
 // Preserve the 20 ms scheduler fallback and the matching initial 50 Hz timer.
 #define ARM64_TIMER_DEFAULT_NS       20000000
 #define ARM64_TIMER_INITIAL_HZ       50U
@@ -414,6 +419,26 @@ struct Arm64Platform {
 
 extern struct Arm64Platform g_arm64Platform;
 extern struct Arm64CpuLocal g_arm64CpuLocals[ARM64_CPU_COUNT];
+
+/**
+ * @brief Makes one PSCI firmware call through the platform's conduit.
+ *
+ * g_arm64Platform.PsciConduit must be VBOOT_PSCI_SMC or VBOOT_PSCI_HVC. The
+ * call uses SMC for VBOOT_PSCI_SMC and HVC otherwise. Unused arguments should
+ * be zero.
+ *
+ * @param function PSCI function ID, such as ARM64_PSCI_CPU_ON.
+ * @param argument1 First function argument, placed in x1.
+ * @param argument2 Second function argument, placed in x2.
+ * @param argument3 Third function argument, placed in x3.
+ * @return Signed PSCI status in x0. Zero means success.
+ */
+__EXTERN int64_t
+Arm64PsciCall(
+    _In_ uint64_t function,
+    _In_ uint64_t argument1,
+    _In_ uint64_t argument2,
+    _In_ uint64_t argument3);
 
 /**
  * @brief Provides the entry address of the kernel's exception vector table.

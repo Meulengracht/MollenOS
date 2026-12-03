@@ -17,6 +17,7 @@ set (AARCH64_SOURCES
     common/cpu.c
     common/io.c
     common/smp.c
+    common/psci.c
     common/secondary.S
     common/thread.c
     common/memory.c
@@ -66,9 +67,10 @@ if (VALI_PLATFORM STREQUAL "rpi")
         rpi/mip-firmware.c
         rpi/bcm2711-msi.c
         rpi/bcm2711-msi-firmware.c
+        rpi/power.c
     )
 else ()
-    list (APPEND AARCH64_SOURCES common/platform.c)
+    list (APPEND AARCH64_SOURCES common/platform.c common/power-psci.c)
 endif ()
 
 if (VALI_BUILD_FEATURE_ACPI)
@@ -94,7 +96,18 @@ if (VALI_ARM64_GIC_SELFTEST)
     list(APPEND AARCH64_SOURCES ${CMAKE_SOURCE_DIR}/testing/gic/native.c)
 endif ()
 
+# The Qualcomm GENI UART console is checked and enabled by the root CMakeLists.
+if (VALI_ARM64_GENI_CONSOLE)
+    list(APPEND AARCH64_SOURCES common/uart-geni.c)
+endif ()
+
+
 add_kernel_library(vali-aarch64 "" ${AARCH64_SOURCES})
+
+if (VALI_ARM64_GENI_CONSOLE)
+    target_compile_definitions(vali-aarch64 PRIVATE VALI_ARM64_GENI_CONSOLE)
+endif ()
+
 
 # The SMMU code decodes device-tree DMA ranges on every platform. The device pool
 # scan does so on device-tree platforms.

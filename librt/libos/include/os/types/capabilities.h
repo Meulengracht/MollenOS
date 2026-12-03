@@ -43,13 +43,16 @@ typedef enum Capabilities {
     // Grant the capability to read all messages in the kernel log.
     CAPABILITY_SYSLOG_READ               = 0x00000080U,
     // Grant the capability to map the boot framebuffer and draw on it.
-    CAPABILITY_BOOT_VIDEO                = 0x00000100U
+    CAPABILITY_BOOT_VIDEO                = 0x00000100U,
+    // Grant the capability to turn the machine off or reset it with the
+    // power system call (SystemPower). Only the power service holds it.
+    CAPABILITY_POWER_CONTROL             = 0x00000200U
 } Capabilities_t;
 
 // All defined capability bits. Unknown bits must not become latent privileges.
 #define CAPABILITY_ALL (CAPABILITY_GRANT_CAPABILITY | CAPABILITY_FIRMWARE_ACCESS | \
     CAPABILITY_RAMDISK_ACCESS | CAPABILITY_DEVICEIO_MANAGEMENT | \
     CAPABILITY_INTERRUPT_CONTROL | CAPABILITY_MEMORYSPACE_MANAGEMENT | \
-    CAPABILITY_SYSLOG_READ | CAPABILITY_BOOT_VIDEO)
+    CAPABILITY_SYSLOG_READ | CAPABILITY_BOOT_VIDEO | CAPABILITY_POWER_CONTROL)
 
 #endif //!__OS_TYPES_CAPABILITIES_H__

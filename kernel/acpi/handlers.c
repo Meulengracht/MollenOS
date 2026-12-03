@@ -24,49 +24,11 @@
 #define __TRACE
 
 #include <acpiinterface.h>
-#include <assert.h>
 #include <debug.h>
 
-UINT32 AcpiShutdownHandler(void *Context)
-{
-	ACPI_EVENT_STATUS eStatus;
-	ACPI_STATUS Status;
-
-	/* Get Event Data */
-	Status = AcpiGetEventStatus(ACPI_EVENT_POWER_BUTTON, &eStatus);
-
-	/* Sanity */
-	assert(ACPI_SUCCESS(Status));
-
-	/* */
-	if (eStatus & ACPI_EVENT_FLAG_ENABLED)
-	{
-		/* bla bla */
-		AcpiClearEvent(ACPI_EVENT_POWER_BUTTON);
-	}
-
-	/* Shutdown - State S5 */
-	AcpiEnterSleepState(ACPI_STATE_S5);
-
-	return AE_OK;
-}
-
-UINT32 AcpiSleepHandler(void *Context)
-{
-	//AcpiEnterSleepState
-	return AE_OK;
-}
-
-UINT32 AcpiRebootHandler(void)
-{
-	ACPI_STATUS status = AcpiReset();
-
-	if (ACPI_FAILURE(status))
-		TRACE("Reboot is unsupported\n");
-	else
-		TRACE("Reboot is in progress...\n");
-	for (;;);
-}
+// Power-off and reset are done by the power system call through the x86
+// hook (kernel/arch/x86/components/power.c), so there are no handlers for
+// them here. The power and sleep buttons are not handled yet.
 
 /* AcpiBusNotifyHandler
  * Global system notification handler for generic device events on the ACPI bus. */

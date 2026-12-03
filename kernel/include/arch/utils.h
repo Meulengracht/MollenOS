@@ -25,6 +25,7 @@
 
 #include <os/osdefs.h>
 #include <os/types/memory.h>
+#include <os/types/power.h>
 
 DECL_STRUCT(Context);
 DECL_STRUCT(DeviceTree);
@@ -74,6 +75,25 @@ ArchProcessorIdle(void);
  */
 KERNELAPI void KERNELABI
 ArchProcessorHalt(void);
+
+/**
+ * @brief Turns the machine off or resets it, through the platform's firmware
+ * or hardware.
+ *
+ * Called by the power system call (kernel/api/power.c) on the last running
+ * core, after every other core has been asked to halt. Interrupts are still
+ * enabled on entry, as some platforms run firmware code that needs them
+ * first. The hook disables them before the final step.
+ *
+ * @param kind OSSYSTEMPOWER_OFF or OSSYSTEMPOWER_REBOOT.
+ * @return Does not return when it works. Otherwise OS_ENOTSUPPORTED when the
+ *         platform has no way to do it, OS_EINVALPARAMS for another kind, or
+ *         OS_EUNKNOWN when the firmware or hardware did not act. The caller
+ *         then logs the failure and halts the core.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchSystemPower(
+    _In_ enum OSSystemPowerKind kind);
 
 /**
  * @brief Flushes the instruction cache for the processor.

@@ -31,6 +31,7 @@ add_kernel_library(vali-x86 ""
         components/mp.c
         components/output.c
         components/pit.c
+        components/power.c
         components/rtc.c
         components/smbios.c
         components/smp.c

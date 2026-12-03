@@ -36,6 +36,7 @@
 #include <os/types/time.h>
 #include <os/types/syscall.h>
 #include <os/types/query.h>
+#include <os/types/power.h>
 
 #include <arch/thread.h>
 #include <arch/utils.h>
@@ -205,9 +206,10 @@ extern oserr_t ScDmaRegionEndUse(uuid_t, unsigned int, unsigned int);
 extern oserr_t ScAsyncQueueCreate(uuid_t, uuid_t*);
 extern oserr_t ScAsyncQueueWait(uuid_t, int, OSTimestamp_t*);
 extern oserr_t ScAsyncQueueCancel(uuid_t, OSAsyncContext_t*);
+extern oserr_t ScSystemPower(enum OSSystemPowerKind);
 
 // BEGIN GENERATED SYSCALL COUNT - tools/generate_syscalls.py
-#define SYSTEM_CALL_COUNT 108
+#define SYSTEM_CALL_COUNT 109
 // END GENERATED SYSCALL COUNT
 
 typedef size_t(*SystemCallHandlerFn)(void*,void*,void*,void*,void*);
@@ -329,6 +331,7 @@ static struct SystemCallDescriptor {
     DefineSyscall(105, ScAsyncQueueCreate),
     DefineSyscall(106, ScAsyncQueueWait),
     DefineSyscall(107, ScAsyncQueueCancel),
+    DefineSyscall(108, ScSystemPower),
 // END GENERATED SYSCALL TABLE
 };
 

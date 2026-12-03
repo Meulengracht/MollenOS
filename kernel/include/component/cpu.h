@@ -185,6 +185,33 @@ ProcessorMessageSend(
     _In_ int                     Asynchronous);
 
 /**
+ * @brief Asks every running core except the calling one to halt.
+ *
+ * Covers the cores of every domain, or the machine's processor when there are
+ * no domains. Sends the halt interrupt and returns without waiting. A core
+ * that takes it sets its state to CpuStateShutdown and stops for good with
+ * interrupts disabled. Used by a kernel panic and by the power system call.
+ *
+ * @return The number of cores the halt request was sent to.
+ */
+KERNELAPI int KERNELABI
+ProcessorHaltOthers(void);
+
+/**
+ * @brief Waits until no core other than the calling one is running.
+ *
+ * Call after ProcessorHaltOthers, with the system timer working. Checks every
+ * 10 ms, for at most timeoutMs milliseconds.
+ *
+ * @param timeoutMs Longest time to wait.
+ * @return OS_EOK when every other core has halted, OS_ETIMEOUT when some still
+ *         run. The cores that still run are logged.
+ */
+KERNELAPI oserr_t KERNELABI
+ProcessorWaitForOthersHalted(
+    _In_ unsigned int timeoutMs);
+
+/**
  * @brief Looks up a core in the table populated during processor startup.
  *
  * @param coreId Core ID below __CPU_MAX_COUNT.

@@ -80,6 +80,7 @@ add_library(libddk
 
     system/capabilities.c
     system/debug.c
+    system/power.c
     system/video.c
 
     # Code from other projects, kept as it was written.

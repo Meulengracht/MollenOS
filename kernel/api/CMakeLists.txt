@@ -14,6 +14,7 @@ add_kernel_library (vali-core-api ""
     handles.c
     sync.c
     misc.c
+    power.c
     time.c
     threads.c
 )

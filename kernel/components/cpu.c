@@ -27,6 +27,7 @@
 #include <assert.h>
 #include <component/domain.h>
 #include <component/cpu.h>
+#include <component/timer.h>
 #include <os/types/deviceio.h>
 #include <os/volatile.h>
 #include <os/tls.h>
@@ -210,6 +211,114 @@ CpuCoreStart(void)
 	for (;;) {
 		ArchProcessorIdle();
     }
+}
+
+// The halt interrupt handler (ProcessorHaltHandler) never runs a message's
+// function. TxuMessageSend still needs one.
+static void
+__HaltRequest(
+    _In_ void* argument)
+{
+    _CRT_UNUSED(argument);
+}
+
+// Sends the halt interrupt to every running core of the processor except the
+// one with excludeId. Returns how many were sent.
+static int
+__HaltCoresOf(
+    _In_ SystemCpu_t* processor,
+    _In_ uuid_t       excludeId)
+{
+    SystemCpuCore_t* core = processor->Cores;
+    int              sent = 0;
+    oserr_t          oserr;
+
+    while (core) {
+        if (core->Id != excludeId && (READ_VOLATILE(core->State) & CpuStateRunning)) {
+            oserr = TxuMessageSend(core->Id, CpuFunctionHalt, __HaltRequest, NULL, 1);
+            if (oserr != OS_EOK) {
+                WARNING("ProcessorHaltOthers failed to halt core %u: %u", core->Id, oserr);
+            } else {
+                sent++;
+            }
+        }
+        core = core->Link;
+    }
+    return sent;
+}
+
+int
+ProcessorHaltOthers(void)
+{
+    uuid_t coreId = ArchGetProcessorCoreId();
+    int    sent = 0;
+
+    if (list_count(&GetMachine()->SystemDomains) == 0) {
+        return __HaltCoresOf(&GetMachine()->Processor, coreId);
+    }
+    foreach(i, &GetMachine()->SystemDomains) {
+        SystemDomain_t* domain = (SystemDomain_t*)i->value;
+        sent += __HaltCoresOf(&domain->CoreGroup, coreId);
+    }
+    return sent;
+}
+
+// Counts the cores of the processor, except the one with excludeId, that still
+// run. Logs each of them when log is nonzero.
+static int
+__RunningCoresOf(
+    _In_ SystemCpu_t* processor,
+    _In_ uuid_t       excludeId,
+    _In_ int          log)
+{
+    SystemCpuCore_t* core = processor->Cores;
+    int              running = 0;
+
+    while (core) {
+        if (core->Id != excludeId && (READ_VOLATILE(core->State) & CpuStateRunning)) {
+            if (log) {
+                WARNING("ProcessorWaitForOthersHalted core %u has not halted", core->Id);
+            }
+            running++;
+        }
+        core = core->Link;
+    }
+    return running;
+}
+
+static int
+__RunningOthers(
+    _In_ int log)
+{
+    uuid_t coreId = ArchGetProcessorCoreId();
+    int    running = 0;
+
+    if (list_count(&GetMachine()->SystemDomains) == 0) {
+        return __RunningCoresOf(&GetMachine()->Processor, coreId, log);
+    }
+    foreach(i, &GetMachine()->SystemDomains) {
+        SystemDomain_t* domain = (SystemDomain_t*)i->value;
+        running += __RunningCoresOf(&domain->CoreGroup, coreId, log);
+    }
+    return running;
+}
+
+oserr_t
+ProcessorWaitForOthersHalted(
+    _In_ unsigned int timeoutMs)
+{
+    OSTimestamp_t deadline;
+
+    for (unsigned int waited = 0; __RunningOthers(0) != 0; waited += 10) {
+        if (waited >= timeoutMs) {
+            (void)__RunningOthers(1);
+            return OS_ETIMEOUT;
+        }
+        SystemTimerGetWallClockTime(&deadline);
+        OSTimestampAddNsec(&deadline, &deadline, 10 * NSEC_PER_MSEC);
+        SystemTimerStall(&deadline);
+    }
+    return OS_EOK;
 }
 
 int

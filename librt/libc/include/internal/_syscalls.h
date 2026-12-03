@@ -145,6 +145,7 @@ _CODE_END
 #define Syscall_AsyncQueueCreate(buffer, handleOut) (oserr_t)syscall2(105, SCPARAM(buffer), SCPARAM(handleOut))
 #define Syscall_AsyncQueueWait(handle, sequence, deadline) (oserr_t)syscall3(106, SCPARAM(handle), SCPARAM(sequence), SCPARAM(deadline))
 #define Syscall_AsyncQueueCancel(handle, context) (oserr_t)syscall2(107, SCPARAM(handle), SCPARAM(context))
+#define Syscall_SystemPower(kind) (oserr_t)syscall1(108, SCPARAM(kind))
 // END GENERATED SYSCALL WRAPPERS
 
 #endif //!__INTERNAL_CRT_SYSCALLS__

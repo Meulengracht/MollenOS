@@ -143,3 +143,6 @@
 105    AsyncQueueCreate                     ScAsyncQueueCreate                     oserr_t   buffer, handleOut
 106    AsyncQueueWait                       ScAsyncQueueWait                       oserr_t   handle, sequence, deadline
 107    AsyncQueueCancel                     ScAsyncQueueCancel                     oserr_t   handle, context
+
+# Power: turn the machine off or reset it (docs/system-shutdown-design.md).
+108    SystemPower                          ScSystemPower                          oserr_t   kind

@@ -35,9 +35,6 @@
 extern AcpiEcdt_t EmbeddedController;
 
 // Handler prototypes
-extern UINT32 AcpiShutdownHandler(void *Context);
-extern UINT32 AcpiSleepHandler(void *Context);
-extern UINT32 AcpiRebootHandler(void);
 extern void   AcpiBusNotifyHandler(ACPI_HANDLE Device, UINT32 NotifyType, void *Context);
 extern void   AcpiEventHandler(UINT32 EventType, ACPI_HANDLE Device, UINT32 EventNumber, void* Context);
 

@@ -36,6 +36,9 @@ static uuid_t         InterruptHandlers[CpuFunctionCount] = {0 };
 static MemoryCache_t* TxuMessageCache                     = NULL;
 static queue_t        TxuReusableBin                      = QUEUE_INIT;
 
+// Stops this core for good. The state tells ProcessorWaitForOthersHalted
+// that the core no longer runs. The halt is repeated, as an x86 core leaves
+// HLT again on a non-maskable interrupt.
 irqstatus_t
 ProcessorHaltHandler(
     _In_ InterruptFunctionTable_t* NotUsed,
@@ -43,7 +46,10 @@ ProcessorHaltHandler(
 {
     _CRT_UNUSED(NotUsed);
     _CRT_UNUSED(NotUsedEither);
-    ArchProcessorHalt();
+    CpuCoreSetState(CpuCoreCurrent(), CpuStateShutdown);
+    for (;;) {
+        ArchProcessorHalt();
+    }
     return IRQSTATUS_HANDLED;
 }
 

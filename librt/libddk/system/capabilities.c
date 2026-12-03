@@ -44,6 +44,7 @@ static struct {
     { "memoryspace-management",  CAPABILITY_MEMORYSPACE_MANAGEMENT },
     { "syslog-read",             CAPABILITY_SYSLOG_READ },
     { "boot-video",              CAPABILITY_BOOT_VIDEO },
+    { "power-control",           CAPABILITY_POWER_CONTROL },
 };
 
 Capabilities_t

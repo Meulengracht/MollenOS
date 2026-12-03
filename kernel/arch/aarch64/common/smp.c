@@ -147,51 +147,6 @@ __PublishRange(
 }
 
 /**
- * @brief Makes one PSCI firmware call.
- *
- * The platform's SMC/HVC selection must already be validated. Unused
- * arguments should be zero.
- *
- * @param function PSCI function ID, such as ARM64_PSCI_CPU_ON.
- * @param argument1 First function argument, placed in x1.
- * @param argument2 Second function argument, placed in x2.
- * @param argument3 Third function argument, placed in x3.
- * @return Signed PSCI status in x0. Zero means success.
- */
-static int64_t
-__PsciCall(
-    _In_ uint64_t function,
-    _In_ uint64_t argument1,
-    _In_ uint64_t argument2,
-    _In_ uint64_t argument3)
-{
-    // PSCI's calling convention places the function ID in x0 and its
-    // arguments in x1-x3. x0 returns a signed firmware status.
-    register uint64_t x0 __asm__("x0") = function;
-    register uint64_t x1 __asm__("x1") = argument1;
-    register uint64_t x2 __asm__("x2") = argument2;
-    register uint64_t x3 __asm__("x3") = argument3;
-
-    // SMC calls the secure monitor. HVC calls the firmware's hypervisor-level
-    // interface. Use the advertised method, not a guess based on the CPU model.
-    // The operands/clobbers tell the compiler that firmware may change argument
-    // and scratch registers or access memory during the call.
-    if (g_arm64Platform.PsciConduit == VBOOT_PSCI_SMC) {
-        __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
-            :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-               "x14", "x15", "x16", "x17", "memory");
-    } else {
-        __asm__ volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
-            :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-               "x14", "x15", "x16", "x17", "memory");
-    }
-    
-    // Preserve negative PSCI error values instead of interpreting them as
-    // unsigned success codes.
-    return (int64_t)x0;
-}
-
-/**
  * @brief Stops the current secondary CPU for good.
  *
  * Call on a secondary that must not join the kernel, with interrupts masked.
@@ -212,7 +167,7 @@ __TurnOffSecondary(
 
     if (block != NULL && block->EnableMethod == ARM64_CPU_ENABLE_PSCI) {
         // CPU_OFF does not return when it succeeds.
-        status = __PsciCall(ARM64_PSCI_CPU_OFF, 0, 0, 0);
+        status = Arm64PsciCall(ARM64_PSCI_CPU_OFF, 0, 0, 0);
         ERROR("PSCI CPU_OFF failed for core %u: %lld", id, status);
     }
     ArchProcessorHalt();
@@ -300,7 +255,7 @@ __ReleaseSecondary(
         // CPU_ON takes the target affinity, the physical entry point and a
         // context value. The context is the kernel CPU ID. Assembly matches by
         // affinity, so it does not depend on the context.
-        status = __PsciCall(ARM64_PSCI_CPU_ON, block->Affinity,
+        status = Arm64PsciCall(ARM64_PSCI_CPU_ON, block->Affinity,
             (uintptr_t)Arm64SecondaryEntry, id);
         if (status != 0) {
             // Do not wait or retry after a rejected request, including statuses
