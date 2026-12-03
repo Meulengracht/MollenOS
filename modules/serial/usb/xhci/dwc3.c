@@ -16,6 +16,7 @@
  */
 
 #include <ddk/devices/platform.h>
+#include <ddk/utils.h>
 #include <string.h>
 
 #include "dwc3.h"
@@ -109,14 +110,20 @@ Dwc3Prepare(
     uint32_t                              mode;
     oserr_t                               status;
 
-    // snps,dwc3 is the IP, not the SoC integration. Until another
-    // profile is implemented, error out.
-    if (parent->VendorId != 0x1de4 || parent->ProductId != 0x0001 || parent->Revision != 2) {
+    // snps,dwc3 is the IP, not the SoC integration. Only the RP1 profile
+    // (PCI 1de4:0001) is implemented. The PCI revision is not checked: an RP1
+    // C0 on a Compute Module 5 reports 0 there. deviced reads RP1's SYSINFO
+    // chip ID instead, and binds no RP1 child on another chip.
+    if (parent->VendorId != 0x1de4 || parent->ProductId != 0x0001) {
+        ERROR("Dwc3Prepare: parent PCI device %04x:%04x is not RP1, no DWC3 integration for it",
+              parent->VendorId, parent->ProductId);
         return OS_ENOTSUPPORTED;
     }
 
     if (resources->Count != 1 || registers->Type != DeviceIoMemoryBased ||
         registers->Access.Memory.Length < DWC3_GLOBAL_BASE + DWC3_GLOBAL_LENGTH) {
+        ERROR("Dwc3Prepare: expected one memory register range of at least 0x%x bytes, got %u ranges",
+              DWC3_GLOBAL_BASE + DWC3_GLOBAL_LENGTH, resources->Count);
         return OS_ENOTSUPPORTED;
     }
 
@@ -137,6 +144,8 @@ Dwc3Prepare(
     );
     if ((identity & DWC3_GSNPSID_MASK) != DWC3_GSNPSID_VALUE ||
         (mode & DWC3_GHWPARAMS0_MODE_MASK) != DWC3_GHWPARAMS0_MODE_HOST) {
+        ERROR("Dwc3Prepare: GSNPSID 0x%x, GHWPARAMS0 0x%x is not a DWC3 core in host mode",
+              identity, mode);
         return OS_ENOTSUPPORTED;
     }
 
@@ -154,6 +163,8 @@ Dwc3Prepare(
         integration->Changed = i + 1;
         status = __WriteSetting(registers, setting, setting->Value);
         if (status != OS_EOK) {
+            ERROR("Dwc3Prepare: setting at offset 0x%zx failed: %u",
+                  DWC3_GLOBAL_BASE + setting->Offset, status);
             return status;
         }
     }

@@ -186,11 +186,13 @@ __SetupController(
 
     oserr = __XhciDisableLegacySupport(controller);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: taking the controller from the firmware failed: %u", oserr);
         return oserr;
     }
 
     oserr = XhciReset(controller);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: resetting the controller failed: %u", oserr);
         return oserr;
     }
 
@@ -200,16 +202,19 @@ __SetupController(
         (controller->HccParams1 & XHCI_HCCPARAMS1_AC64) ? UINT64_MAX : UINT32_MAX,
         &controller->Base.DmaContext);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: opening the DMA context failed: %u", oserr);
         return oserr;
     }
 
     oserr = XhciQueueInitialize(controller);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: setting up the queues failed: %u", oserr);
         return oserr;
     }
 
     oserr = DeviceSetStage(controller->Base.Device->Id, DeviceStart);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: starting the device failed: %u", oserr);
         return oserr;
     }
     
@@ -222,6 +227,7 @@ __SetupController(
     // the interrupt only after DMA queues exist, immediately before starting xHCI.
     oserr = DeviceInterruptEnable(&controller->Base.Interrupt);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: enabling the interrupt failed: %u", oserr);
         return oserr;
     }
 
@@ -232,11 +238,13 @@ __SetupController(
 
     oserr = XhciRun(controller);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: starting the controller failed: %u", oserr);
         return oserr;
     }
 
     oserr = UsbManagerRegisterController(&controller->Base);
     if (oserr != OS_EOK) {
+        ERROR("XHCI: registering the controller with usbd failed: %u", oserr);
         return oserr;
     }
 
@@ -271,6 +279,7 @@ HCIControllerCreate(
     controller = (XhciController_t*)UsbManagerCreateController(device,
         USBCONTROLLER_KIND_XHCI, sizeof(*controller));
     if (controller == NULL) {
+        ERROR("XHCI %u: the controller could not be created", device->Id);
         return NULL;
     }
 
@@ -283,12 +292,15 @@ HCIControllerCreate(
     list_construct(&controller->Devices);
     
     status = DeviceSetStage(device->Id, DevicePrepare);
-    if (status == OS_EOK) {
-        controller->Prepared = true;
-        status = DeviceGetResources(device->Id, &resources);
-    }
-    
     if (status != OS_EOK) {
+        ERROR("XHCI %u: preparing the device failed: %u", device->Id, status);
+        goto error;
+    }
+    controller->Prepared = true;
+
+    status = DeviceGetResources(device->Id, &resources);
+    if (status != OS_EOK) {
+        ERROR("XHCI %u: reading the device resources failed: %u", device->Id, status);
         goto error;
     }
 
@@ -299,11 +311,13 @@ HCIControllerCreate(
         }
     }
     if (i == resources.Count) {
+        ERROR("XHCI %u: the device has no memory register range (%u ranges)", device->Id, resources.Count);
         goto error;
     }
     
     status = DeviceIoAcquire(&controller->RegisterIo);
     if (status != OS_EOK) {
+        ERROR("XHCI %u: mapping the registers failed: %u", device->Id, status);
         goto error;
     }
     
@@ -319,12 +333,15 @@ HCIControllerCreate(
             &length
         );
         if (status != OS_EOK) {
+            ERROR("XHCI %u: setting up the DWC3 integration failed: %u", device->Id, status);
             goto error;
         }
     }
 
     controller->RegisterLength = length;
     if (length < sizeof(XhciCapabilityRegisters_t)) {
+        ERROR("XHCI %u: the register range of %zu bytes is too short for the capability registers",
+              device->Id, length);
         goto error;
     }
     
@@ -337,11 +354,15 @@ HCIControllerCreate(
     
     if (operational < sizeof(XhciCapabilityRegisters_t) ||
         (uint64_t)operational + 0x400 + ports * sizeof(XhciPortRegisters_t) > length) {
+        ERROR("XHCI %u: operational registers at 0x%x with %u ports do not fit %zu bytes",
+              device->Id, operational, ports, length);
         goto error;
     }
     
     if ((uint64_t)runtime + 0x20 + sizeof(XhciInterrupterRegisters_t) > length ||
         (uint64_t)doorbells + 256 * sizeof(reg32_t) > length) {
+        ERROR("XHCI %u: runtime registers at 0x%x or doorbells at 0x%x do not fit %zu bytes",
+              device->Id, runtime, doorbells, length);
         goto error;
     }
     
@@ -360,15 +381,19 @@ HCIControllerCreate(
         (InterruptHandler_t)OnFastInterrupt,
         sizeof(XhciController_t)
     );
-    if (status == OS_EOK) {
-        status = __SetupController(controller);
-    }
-    
     if (status != OS_EOK) {
+        ERROR("XHCI %u: setting up the interrupt failed: %u", device->Id, status);
+        goto error;
+    }
+
+    status = __SetupController(controller);
+    if (status != OS_EOK) {
+        ERROR("XHCI %u: setting up the controller failed: %u", device->Id, status);
         goto error;
     }
     
     if (!UsbManagerCompleteControllerInitialization(&controller->Base)) {
+        ERROR("XHCI %u: a fatal interrupt or a removal asked for teardown during setup", device->Id);
         goto error;
     }
     

@@ -19,14 +19,18 @@
  * After the firmware reset of RP1, GPIO 14 and 15 have no function, so
  * nothing of a UART reaches the pins until its pin state is applied here.
  * The uart0-pi5 overlay names one pin state for TX and RX, and a second one
- * for CTS and RTS when its ctsrts option is used.
+ * for CTS and RTS when its ctsrts option is used. On the Compute Module 5 the
+ * Ethernet MAC names eth0_irq_pins, which makes GPIO 37 (the PHY interrupt)
+ * a plain GPIO input with a pull-up.
  *
  * A pin state is a group node with one entry per line or set of lines. The
  * owner accepts only what it can apply: entries with the function "uart0"
- * on GPIO 14 to 17, with an optional bias. Applying a state is a list of
- * register steps (steps.h), two per line: the pad first, then the function.
- * Releasing it writes the saved values back. A line belongs to one applied
- * state at a time.
+ * on GPIO 14 to 17, or the function "gpio" on any RP1 line (GPIO 0 to 53),
+ * with an optional bias. "input-enable" may be given, and changes nothing,
+ * as every applied line has its input enabled. Applying a state is a list
+ * of register steps (steps.h), two per line: the pad first, then the
+ * function. Releasing it writes the saved values back. A line belongs to
+ * one applied state at a time.
  *
  * When applying a state fails part way and the registers cannot be restored
  * either, the state stays in the list with its saved values. Acquiring it
@@ -70,10 +74,13 @@ enum Rp1PinBias {
 };
 
 /**
- * @brief One line of a pin state, as decoded from the firmware.
+ * @brief One line of a pin state, as decoded from the firmware. Function is
+ * the FUNCSEL value of the line (RP1_GPIO_CTRL_FUNCSEL_UART0 or
+ * RP1_GPIO_CTRL_FUNCSEL_GPIO).
  */
 struct Rp1Pin {
     uint32_t        Gpio;
+    uint32_t        Function;
     enum Rp1PinBias Bias;
 };
 
@@ -125,11 +132,32 @@ struct Rp1Pins {
     struct Rp1PinState*        States;
 };
 
-// Reads a pin name such as "gpio14" and checks that it is a UART0 line.
+// Returns the bank of an RP1 line and the line's number inside that bank.
+static void
+__PinBank(
+    _In_  uint32_t  gpio,
+    _Out_ uint32_t* bank,
+    _Out_ uint32_t* pin)
+{
+    if (gpio >= RP1_GPIO_BANK2_FIRST) {
+        *bank = 2;
+        *pin = gpio - RP1_GPIO_BANK2_FIRST;
+    } else if (gpio >= RP1_GPIO_BANK1_FIRST) {
+        *bank = 1;
+        *pin = gpio - RP1_GPIO_BANK1_FIRST;
+    } else {
+        *bank = 0;
+        *pin = gpio;
+    }
+}
+
+// Reads a pin name such as "gpio14", and checks that the line exists and
+// can carry the function: UART0 only on GPIO 14 to 17, plain GPIO on any line.
 static oserr_t
 __PinNumber(
     _In_  const char* name,
     _In_  uint32_t    group,
+    _In_  uint32_t    function,
     _Out_ uint32_t*   gpio)
 {
     size_t   prefix = strlen(RP1_PIN_PREFIX);
@@ -149,7 +177,14 @@ __PinNumber(
         number = number * 10U + (uint32_t)(name[i] - '0');
     }
 
-    if (number < RP1_GPIO_UART0_FIRST || number > RP1_GPIO_UART0_LAST) {
+    if (number >= RP1_GPIO_COUNT) {
+        WARNING("__PinNumber: pin group %u names GPIO %u, RP1 has GPIO 0 to %u",
+            group, number, RP1_GPIO_COUNT - 1U);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (function == RP1_GPIO_CTRL_FUNCSEL_UART0 &&
+        (number < RP1_GPIO_UART0_FIRST || number > RP1_GPIO_UART0_LAST)) {
         WARNING("__PinNumber: pin group %u names GPIO %u, only UART0 on GPIO %u to %u is supported",
             group, number, RP1_GPIO_UART0_FIRST, RP1_GPIO_UART0_LAST);
         return OS_ENOTSUPPORTED;
@@ -191,8 +226,8 @@ __PinBias(
     return OS_EOK;
 }
 
-// Decodes one pin entry: "function" must be "uart0", and "pins" lists one or
-// more lines from GPIO 14 to 17. Each line is added once.
+// Decodes one pin entry: "function" must be "uart0" or "gpio", and "pins"
+// lists one or more lines that can carry it. Each line is added once.
 static oserr_t
 __PinEntry(
     _InOut_ struct __PinWalk*          walk,
@@ -202,16 +237,25 @@ __PinEntry(
     const char*     pins;
     uint32_t        functionLength;
     uint32_t        pinsLength;
+    uint32_t        funcsel;
     uint32_t        offset = 0;
     uint32_t        gpio;
     enum Rp1PinBias bias;
     oserr_t         status;
 
     function = (const char*)FdtProperty(&entry->View, "function", &functionLength);
-    if (function == NULL || functionLength == 0 || function[functionLength - 1] != '\0' ||
-        strcmp(function, "uart0") != 0) {
-        WARNING("__PinEntry: pin entry %u has no function \"uart0\", other functions are not supported",
-            entry->NodeOffset);
+    if (function == NULL || functionLength == 0 || function[functionLength - 1] != '\0') {
+        WARNING("__PinEntry: pin entry %u has no valid \"function\"", entry->NodeOffset);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (strcmp(function, "uart0") == 0) {
+        funcsel = RP1_GPIO_CTRL_FUNCSEL_UART0;
+    } else if (strcmp(function, "gpio") == 0) {
+        funcsel = RP1_GPIO_CTRL_FUNCSEL_GPIO;
+    } else {
+        WARNING("__PinEntry: pin entry %u has function \"%s\", only \"uart0\" and \"gpio\" are supported",
+            entry->NodeOffset, function);
         return OS_ENOTSUPPORTED;
     }
 
@@ -229,7 +273,7 @@ __PinEntry(
     // "pins" holds zero-terminated names back to back. The last byte is a
     // zero, checked above, so every name ends inside the property.
     while (offset < pinsLength) {
-        status = __PinNumber(pins + offset, walk->Group, &gpio);
+        status = __PinNumber(pins + offset, walk->Group, funcsel, &gpio);
         if (status != OS_EOK) {
             return status;
         }
@@ -242,9 +286,12 @@ __PinEntry(
             }
         }
 
-        // Four distinct lines from 14 to 17 fill the table exactly, so a
-        // fifth line is always a repeat and was refused above.
-        walk->Pins[walk->PinCount++] = (struct Rp1Pin) { .Gpio = gpio, .Bias = bias };
+        if (walk->PinCount == RP1_PINS_MAX_LINES) {
+            WARNING("__PinEntry: pin group %u names more than %u lines, which is not supported",
+                walk->Group, RP1_PINS_MAX_LINES);
+            return OS_ENOTSUPPORTED;
+        }
+        walk->Pins[walk->PinCount++] = (struct Rp1Pin) { .Gpio = gpio, .Function = funcsel, .Bias = bias };
         offset += (uint32_t)strlen(pins + offset) + 1U;
     }
     return OS_EOK;
@@ -252,9 +299,8 @@ __PinEntry(
 
 // FdtVisitSubtree callback for the pin group. The group node comes first.
 // Its direct children are the pin entries. Deeper nodes are not supported.
-// A group node that holds "function" and "pins" itself, with no children, is
-// a valid layout too, but no RP1 tree uses it, so it is refused as a group
-// without pins.
+// A group node that holds "function" and "pins" itself is an entry too. The
+// Compute Module 5 tree describes eth0_irq_pins that way, with no children.
 static void
 __PinVisitGroup(
     _In_    const struct FdtResources* nodes,
@@ -268,7 +314,12 @@ __PinVisitGroup(
     }
 
     if (nodes[depth].NodeOffset == walk->Group) {
+        uint32_t length;
+
         walk->GroupDepth = depth;
+        if (FdtProperty(&nodes[depth].View, "pins", &length) != NULL) {
+            walk->Status = __PinEntry(walk, &nodes[depth]);
+        }
         return;
     }
 
@@ -384,9 +435,11 @@ __PinAddStep(
 }
 
 // Plans the pin steps. The pad is set before the function, so the line
-// already has its input enabled and its bias set when UART0 takes it over.
-// This matches what Linux does when it selects a pin function: input on,
-// output driver on, output and output-enable overrides back to the function.
+// already has its input enabled and its bias set when the function takes it
+// over. This matches what Linux does when it selects a pin function: input
+// on, output driver on, output and output-enable overrides back to the
+// function. A line with the GPIO function stays an input until something
+// enables its output through RIO.
 static void
 __PinsPlan(
     _InOut_ struct Rp1Pins*         pins,
@@ -403,27 +456,52 @@ __PinsPlan(
         const struct Rp1Pin* pin = &walk->Pins[i];
         uint32_t             clear = RP1_PADS_OUTPUT_DISABLE;
         uint32_t             set = RP1_PADS_INPUT_ENABLE;
+        uint32_t             bank;
+        uint32_t             line;
 
         if (pin->Bias != Rp1PinBiasUnset) {
             clear |= RP1_PADS_PULL_MASK;
             set |= pulls[pin->Bias];
         }
 
+        __PinBank(pin->Gpio, &bank, &line);
         state->Lines[state->LineCount++] = pin->Gpio;
-        __PinAddStep(state, &pins->Pads, RP1_PADS_GPIO(0U, pin->Gpio), clear, set);
+        __PinAddStep(state, &pins->Pads, RP1_PADS_GPIO(bank, line), clear, set);
         __PinAddStep(
             state,
             &pins->Control,
-            RP1_GPIO_CTRL(0U, pin->Gpio),
+            RP1_GPIO_CTRL(bank, line),
             RP1_GPIO_CTRL_FUNCSEL_MASK | RP1_GPIO_CTRL_OUTOVER_MASK | RP1_GPIO_CTRL_OEOVER_MASK,
-            RP1_GPIO_CTRL_FUNCSEL_UART0
+            pin->Function
         );
     }
 }
 
+// Returns the bytes of the control range (control is nonzero) or of the pad
+// range that must be mapped to reach every line of the state.
+static uint64_t
+__PinsMinimumLength(
+    _In_ const struct __PinWalk* walk,
+    _In_ int                     control)
+{
+    uint64_t minimum = 0;
+    uint32_t bank;
+    uint32_t line;
+    uint64_t end;
+
+    for (uint32_t i = 0; i < walk->PinCount; i++) {
+        __PinBank(walk->Pins[i].Gpio, &bank, &line);
+        end = (control ? RP1_GPIO_CTRL(bank, line) : RP1_PADS_GPIO(bank, line)) + 4U;
+        if (end > minimum) {
+            minimum = end;
+        }
+    }
+    return minimum;
+}
+
 // Steps:
 // 1. Decode the state (__PinsDecode) and check that its lines are free.
-// 2. Map the control and pad registers.
+// 2. Map the control and pad registers, far enough for every line.
 // 3. Plan and run the register steps.
 // Nothing is mapped or changed before the state is accepted. When a step
 // fails, the steps before it are restored. If that fails as well, the state
@@ -450,14 +528,24 @@ __PinsApply(
         return status;
     }
 
-    status = Rp1BlockMap(&pins->Control, &pins->ControlMapped, pins->Block, RP1_GPIO_CONTROL_RANGE,
-        RP1_GPIO_UART0_CTRL_MINIMUM_LENGTH);
+    status = Rp1BlockMap(
+        &pins->Control,
+        &pins->ControlMapped,
+        pins->Block,
+        RP1_GPIO_CONTROL_RANGE,
+        __PinsMinimumLength(&walk, 1)
+    );
     if (status != OS_EOK) {
         return status;
     }
 
-    status = Rp1BlockMap(&pins->Pads, &pins->PadsMapped, pins->Block, RP1_GPIO_PADS_RANGE,
-        RP1_GPIO_UART0_PAD_MINIMUM_LENGTH);
+    status = Rp1BlockMap(
+        &pins->Pads,
+        &pins->PadsMapped,
+        pins->Block,
+        RP1_GPIO_PADS_RANGE,
+        __PinsMinimumLength(&walk, 0)
+    );
     if (status != OS_EOK) {
         return status;
     }
@@ -473,7 +561,11 @@ __PinsApply(
     pins->States = state;
     __PinsPlan(pins, state, &walk);
 
-    status = Rp1StepsApply(&state->Steps[0], state->StepCount, &state->Changed);
+    status = Rp1StepsApply(
+        &state->Steps[0],
+        state->StepCount,
+        &state->Changed
+    );
     if (status != OS_EOK) {
         cleanup = Rp1StepsRestore(&state->Steps[0], &state->Changed);
         if (cleanup != OS_EOK) {

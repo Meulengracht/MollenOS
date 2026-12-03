@@ -380,8 +380,11 @@ __FindGpioNode(
         }
     }
 
+    // A device without GPIO lines is a normal answer, for example the
+    // firmware mailbox of a Compute Module 5, whose tree has no GPIO expander.
+    // The caller decides whether it matters.
     if (result->GpioNode == FDT_CONTROLLER_NONE) {
-        WARNING("__FindGpioNode: node %u has no GPIO controller behind it", node);
+        TRACE("__FindGpioNode: node %u has no GPIO controller behind it", node);
         return OS_ENOENT;
     }
 

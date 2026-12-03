@@ -220,7 +220,14 @@ __SupplyRunOperation(
 
         case DeviceSupplyOperationSetVoltage:
             status = DmConsumerPreparedSupplySetVoltage(consumer, principal, index, request->Value, request->Value);
-            if (status != OS_EOK) {
+            if (status == OS_ENOTSUPPORTED) {
+                // The supply can't give that voltage, such as the fixed 1.8 V
+                // eMMC I/O supply of a Compute Module 5. The driver asked to
+                // find out, and picks another voltage.
+                TRACE("__SupplyRunOperation: node %u supply %s can't give %u uV",
+                      consumer->Node, request->Name, request->Value);
+                return status;
+            } else if (status != OS_EOK) {
                 WARNING("__SupplyRunOperation: node %u supply %s could not be set to %u uV (%u)",
                         consumer->Node, request->Name, request->Value, status);
                 return status;

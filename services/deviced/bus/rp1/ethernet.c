@@ -104,7 +104,11 @@ Rp1EthernetIsDevice(
 }
 
 // Checks that the MAC uses the four C0 clocks, by name, order and ID, all
-// from one clock controller. Changes nothing.
+// from one clock controller. The dependency plan also holds the MAC's other
+// dependencies, such as the pin state of the PHY interrupt line on a Compute
+// Module 5 (eth0_irq_pins). Those are left to their owners, so only the clock
+// entries are counted and checked here. They keep the order of the "clocks"
+// property. Changes nothing.
 static oserr_t
 __EthernetCheckClockReferences(
     _In_ const struct Rp1Child*     child,
@@ -112,14 +116,29 @@ __EthernetCheckClockReferences(
 {
     static const uint32_t               clocks[] = { RP1_CLOCK_ID_SYS, RP1_CLOCK_ID_SYS, RP1_CLOCK_ID_ETH_TSU, RP1_CLOCK_ID_ETH };
     static const char                   names[] = "pclk\0hclk\0tsu_clk\0tx_clk";
+    const struct FdtPlatformDependency* found[RP1_ETHERNET_CLOCK_COUNT];
     const struct FdtPlatformDependency* plan = child->Consumer.Plan;
+    unsigned int                        count = 0;
     unsigned int                        i;
+
+    for (i = 0; i < child->Consumer.PlanCount; i++) {
+        if (plan[i].Kind != FdtPlatformClock) {
+            continue;
+        }
+        
+        if (count == RP1_ETHERNET_CLOCK_COUNT) {
+            WARNING("__EthernetCheckClockReferences: node %u has more than %u clock references",
+                node->NodeOffset, RP1_ETHERNET_CLOCK_COUNT);
+            return OS_ENOTSUPPORTED;
+        }
+        found[count++] = &plan[i];
+    }
 
     // The clock rate answers and the MAC driver rely on the C0 clock layout
     // below. Check the clock names, order and IDs before any clock is started.
-    if (child->Consumer.PlanCount != RP1_ETHERNET_CLOCK_COUNT) {
+    if (count != RP1_ETHERNET_CLOCK_COUNT) {
         WARNING("__EthernetCheckClockReferences: node %u has %u clock references, %u are supported",
-            node->NodeOffset, child->Consumer.PlanCount, RP1_ETHERNET_CLOCK_COUNT);
+            node->NodeOffset, count, RP1_ETHERNET_CLOCK_COUNT);
         return OS_ENOTSUPPORTED;
     }
 
@@ -130,17 +149,17 @@ __EthernetCheckClockReferences(
     }
 
     for (i = 0; i < RP1_ETHERNET_CLOCK_COUNT; i++) {
-        if (plan[i].Kind != FdtPlatformClock || plan[i].ArgumentCount != 1 || plan[i].Arguments[0] != clocks[i]) {
-            WARNING("__EthernetCheckClockReferences: node %u clock %u is kind %u with %u arguments (first %u), "
+        if (found[i]->ArgumentCount != 1 || found[i]->Arguments[0] != clocks[i]) {
+            WARNING("__EthernetCheckClockReferences: node %u clock %u has %u arguments (first %u), "
                 "expected clock ID %u",
-                node->NodeOffset, i, plan[i].Kind, plan[i].ArgumentCount,
-                plan[i].ArgumentCount != 0 ? plan[i].Arguments[0] : 0, clocks[i]);
+                node->NodeOffset, i, found[i]->ArgumentCount,
+                found[i]->ArgumentCount != 0 ? found[i]->Arguments[0] : 0, clocks[i]);
             return OS_ENOTSUPPORTED;
         }
 
-        if (plan[i].NodeOffset != plan[0].NodeOffset) {
+        if (found[i]->NodeOffset != found[0]->NodeOffset) {
             WARNING("__EthernetCheckClockReferences: node %u clock %u comes from node %u, clock 0 from node %u",
-                node->NodeOffset, i, plan[i].NodeOffset, plan[0].NodeOffset);
+                node->NodeOffset, i, found[i]->NodeOffset, found[0]->NodeOffset);
             return OS_ENOTSUPPORTED;
         }
     }

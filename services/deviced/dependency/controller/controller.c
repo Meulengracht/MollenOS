@@ -271,7 +271,13 @@ __ControllerFindNodes(
         &manifest.Rules,
         nodes
     );
-    if (status != OS_EOK) {
+    // OS_ENOENT means the node has no controller of these kinds, which the
+    // driver that asked handles. Anything else is an error in the tree.
+    if (status == OS_ENOENT) {
+        TRACE("__ControllerFindNodes: node %u has no controller nodes for kinds 0x%x",
+              consumer->Node, kinds);
+        return status;
+    } else if (status != OS_EOK) {
         ERROR("__ControllerFindNodes: node %u has no usable controller nodes for kinds 0x%x (%u)",
               consumer->Node, kinds, status);
         return status;

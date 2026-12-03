@@ -31,6 +31,9 @@ __FdtCellCountSupported(
     return count != 0 && count <= 2;
 }
 
+// Address cells of a PCI bus node: the space word, then a 64-bit address.
+#define __FDT_PCI_ADDRESS_CELLS 3U
+
 static int
 __FdtTranslateBusAddress(
     _In_    const struct FdtResources* bus,
@@ -69,6 +72,18 @@ __FdtTranslateBusAddress(
     
     if (rangesLength == 0) {
         return 1;
+    }
+
+    // A bus below a PCI host has a parent with three address cells (space,
+    // then a 64-bit address). The generic walk can't translate through it:
+    // the PCI code places what sits behind the host against the assigned
+    // BARs, such as the RP1 bus of a Raspberry Pi 5 (bus/rp1/rp1.c). That is
+    // expected for every child of such a bus, so it is not an error here.
+    if (parentBus->AddressCells == __FDT_PCI_ADDRESS_CELLS && __FdtCellCountSupported(bus->AddressCells) &&
+        __FdtCellCountSupported(bus->SizeCells)) {
+        TRACE("__FdtTranslateBusAddress: bus %u is behind PCI host %u, left to the PCI code",
+              bus->NodeOffset, parentBus->NodeOffset);
+        return 0;
     }
 
     if (!__FdtCellCountSupported(bus->AddressCells) ||

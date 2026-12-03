@@ -342,7 +342,12 @@ DmHandleIoctl(
     DmDeviceRequestRelease(device);
 
 done:
-    if (status != OS_EOK) {
+    // OS_ENOENT (nothing of that kind, such as a device without GPIO lines)
+    // is an answer the caller handles. Every other failure is a warning.
+    if (status == OS_ENOENT) {
+        TRACE("DmHandleIoctl: device %u caller %llu request 0x%x answered %u",
+              deviceId, (unsigned long long)principal, request, status);
+    } else if (status != OS_EOK) {
         WARNING("DmHandleIoctl: device %u caller %llu request 0x%x failed: %u",
                 deviceId, (unsigned long long)principal, request, status);
     }

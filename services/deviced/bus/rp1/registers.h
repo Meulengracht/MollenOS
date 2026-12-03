@@ -180,11 +180,14 @@
 // GPIO block ("raspberrypi,rp1-gpio"). Firmware gives three register ranges:
 // 0 for the GPIO control registers, 1 for RIO (registered I/O) and 2 for the
 // pad registers. The pins are split into banks, each 0x4000 bytes apart in the
-// control range and in the pad range. Bank 0 holds GPIO 0-27 and bank 1
-// holds GPIO 28-33.
+// control range and in the pad range. Bank 0 holds GPIO 0-27, bank 1 holds
+// GPIO 28-33 and bank 2 holds GPIO 34-53.
 #define RP1_GPIO_CONTROL_RANGE    0
 #define RP1_GPIO_PADS_RANGE       2
 #define RP1_GPIO_BANK_STRIDE      0x4000U
+#define RP1_GPIO_BANK1_FIRST      28U
+#define RP1_GPIO_BANK2_FIRST      34U
+#define RP1_GPIO_COUNT            54U
 
 // In the control range, each pin has a STATUS and a CTRL register (8 bytes per
 // pin). In the pad range, the first 4 bytes of a bank are not a pin register
@@ -229,7 +232,5 @@
 #define RP1_GPIO_UART0_FIRST      14U
 #define RP1_GPIO_UART0_LAST       17U
 #define RP1_GPIO_CTRL_FUNCSEL_UART0 0x00000004U
-#define RP1_GPIO_UART0_CTRL_MINIMUM_LENGTH (RP1_GPIO_CTRL(0U, RP1_GPIO_UART0_LAST) + 4U)
-#define RP1_GPIO_UART0_PAD_MINIMUM_LENGTH  (RP1_PADS_GPIO(0U, RP1_GPIO_UART0_LAST) + 4U)
 
 #endif //!__DEVICED_RP1_REGISTERS_H__

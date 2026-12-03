@@ -160,11 +160,8 @@ sys_device_ioctl_invocation(
             &out[0],
             data_count
         );
-        if (oserr != OS_EOK) {
-            WARNING("sys_device_ioctl_invocation: device %u input request 0x%x failed: %u",
-                    deviceId, request, oserr);
-        }
 
+        // DmHandleIoctl logs a failed request. The caller gets oserr.
         status = sys_device_ioctl_response(message, &out[0], data_count, oserr);
         if (status != 0) {
             WARNING("sys_device_ioctl_invocation: input response for device %u failed: %i",
@@ -178,11 +175,8 @@ sys_device_ioctl_invocation(
             (void*)&data[0],
             data_count
         );
-        if (oserr != OS_EOK) {
-            WARNING("sys_device_ioctl_invocation: device %u output request 0x%x failed: %u",
-                    deviceId, request, oserr);
-        }
 
+        // DmHandleIoctl logs a failed request. The caller gets oserr.
         status = sys_device_ioctl_response(message, NULL, 0, oserr);
         if (status != 0) {
             WARNING("sys_device_ioctl_invocation: output response for device %u failed: %i",
