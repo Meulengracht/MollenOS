@@ -755,6 +755,40 @@ __PinsUnregister(
 }
 
 oserr_t
+Rp1PinsMapBlock(
+    _In_  struct Rp1Bus* bus,
+    _In_  uint32_t       node,
+    _In_  uint64_t       controlLength,
+    _In_  uint64_t       padsLength,
+    _Out_ DeviceIo_t**   controlOut,
+    _Out_ DeviceIo_t**   padsOut)
+{
+    struct Rp1Pins* pins = bus->Pins;
+    oserr_t         status;
+
+    if (pins == NULL || pins->Block == NULL || pins->Block->NodeOffset != node) {
+        ERROR("Rp1PinsMapBlock: GPIO block %u has no pin state owner on this bus", node);
+        return OS_ENOENT;
+    }
+
+    status = Rp1BlockMap(&pins->Control, &pins->ControlMapped, pins->Block, RP1_GPIO_CONTROL_RANGE, controlLength);
+    if (status != OS_EOK) {
+        ERROR("Rp1PinsMapBlock: GPIO block %u control registers could not be mapped (%u)", node, status);
+        return status;
+    }
+
+    status = Rp1BlockMap(&pins->Pads, &pins->PadsMapped, pins->Block, RP1_GPIO_PADS_RANGE, padsLength);
+    if (status != OS_EOK) {
+        ERROR("Rp1PinsMapBlock: GPIO block %u pad registers could not be mapped (%u)", node, status);
+        return status;
+    }
+
+    *controlOut = &pins->Control;
+    *padsOut = &pins->Pads;
+    return OS_EOK;
+}
+
+oserr_t
 Rp1PinsRemove(
     _InOut_ struct Rp1Bus* bus)
 {

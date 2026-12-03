@@ -25,8 +25,10 @@
 
 #include <bus/rp1/ethernet.h>
 #include <bus/rp1/bus.h>
+#include <bus/rp1/pins.h>
 #include <bus/rp1/registers.h>
 #include <bus/rp1/steps.h>
+#include <dependency/owners.h>
 #include <firmware/bindings/ethernet.h>
 #include <firmware/bindings/gpio.h>
 #include <ddk/utils.h>
@@ -69,13 +71,14 @@ enum Rp1PhyResetState {
 
 /**
  * @brief The PHY reset line of one MAC, with its saved registers.
- * Io holds one mapping per enum Rp1ResetRegister. Original is valid in every
- * state except Rp1PhyResetUntouched.
+ * Io points to one register mapping per enum Rp1ResetRegister. The mappings
+ * belong to the pin state owner of the GPIO block (Rp1PinsMapBlock), and are
+ * NULL until the first pulse. Original is valid in every state except
+ * Rp1PhyResetUntouched.
  */
 struct Rp1Ethernet {
     struct DeviceEthernetConfiguration Config;
-    DeviceIo_t                         Io[Rp1ResetRegisterCount];
-    int                                Mapped[Rp1ResetRegisterCount];
+    DeviceIo_t*                        Io[Rp1ResetRegisterCount];
     uint32_t                           Original[Rp1ResetRegisterCount];
     enum Rp1PhyResetState              Phy;
 };
@@ -242,7 +245,7 @@ __EthernetWrite(
     _In_ enum Rp1ResetRegister index,
     _In_ uint32_t              value)
 {
-    DeviceIo_t* io = &state->Io[index];
+    DeviceIo_t* io = state->Io[index];
     uint32_t    offset = g_resetOffsets[index];
     uint32_t    readback;
     oserr_t     status;
@@ -263,33 +266,31 @@ __EthernetWrite(
     return OS_EOK;
 }
 
-// Maps the control and pad registers of the reset line. The GPIO block is a
-// sibling child of the same RP1, found by its firmware node offset.
+// Gets the control and pad registers of the reset line from the pin state
+// owner of the GPIO block. The owner keeps the only mappings of that block:
+// the kernel refuses a second registration of the same range, and the UART
+// and Ethernet pin states already use it. On a Compute Module 5 the reset
+// failed with OS_EBUSY when it mapped the block itself.
 static oserr_t
 __EthernetMapResetLine(
     _In_    struct Rp1Child*    child,
     _InOut_ struct Rp1Ethernet* state)
 {
-    const struct FdtRp1Device* block = NULL;
-    struct Rp1Child*           sibling;
-    oserr_t                    status;
+    oserr_t status;
 
-    for (sibling = child->Bus->Children; sibling != NULL; sibling = sibling->Next) {
-        if (sibling->Firmware.NodeOffset == state->Config.Reset.Controller) {
-            block = &sibling->Firmware;
-            break;
-        }
-    }
-
-    status = Rp1BlockMap(&state->Io[Rp1ResetControl], &state->Mapped[Rp1ResetControl], block,
-        RP1_GPIO_CONTROL_RANGE, RP1_GPIO32_CTRL_MINIMUM_LENGTH);
+    DmDependencyLock();
+    status = Rp1PinsMapBlock(
+        child->Bus,
+        state->Config.Reset.Controller,
+        RP1_GPIO32_CTRL_MINIMUM_LENGTH,
+        RP1_GPIO32_PAD_MINIMUM_LENGTH,
+        &state->Io[Rp1ResetControl],
+        &state->Io[Rp1ResetPad]
+    );
+    DmDependencyUnlock();
     if (status != OS_EOK) {
-        return status;
-    }
-
-    status = Rp1BlockMap(&state->Io[Rp1ResetPad], &state->Mapped[Rp1ResetPad], block,
-        RP1_GPIO_PADS_RANGE, RP1_GPIO32_PAD_MINIMUM_LENGTH);
-    if (status != OS_EOK) {
+        ERROR("__EthernetMapResetLine: device %u GPIO block %u could not be mapped (%u)",
+            child->DeviceId, state->Config.Reset.Controller, status);
         return status;
     }
     return OS_EOK;
@@ -339,9 +340,9 @@ __EthernetPulse(
     // readback still requires restoring them.
     if (state->Phy == Rp1PhyResetUntouched) {
         state->Original[Rp1ResetPad] =
-            (uint32_t)DeviceIoRead(&state->Io[Rp1ResetPad], g_resetOffsets[Rp1ResetPad], 4);
+            (uint32_t)DeviceIoRead(state->Io[Rp1ResetPad], g_resetOffsets[Rp1ResetPad], 4);
         state->Original[Rp1ResetControl] =
-            (uint32_t)DeviceIoRead(&state->Io[Rp1ResetControl], g_resetOffsets[Rp1ResetControl], 4);
+            (uint32_t)DeviceIoRead(state->Io[Rp1ResetControl], g_resetOffsets[Rp1ResetControl], 4);
         state->Phy = Rp1PhyResetPulsed;
     }
 
@@ -473,17 +474,8 @@ Rp1EthernetResetRelease(
         state->Phy = Rp1PhyResetUntouched;
     }
 
-    // Register restoration still needs these mappings, so release them only
-    // after every saved value has been written back.
-    for (i = Rp1ResetRegisterCount; i != 0; i--) {
-        status = Rp1BlockUnmap(&state->Io[i - 1], &state->Mapped[i - 1]);
-        if (status != OS_EOK) {
-            ERROR("Rp1EthernetResetRelease: device %u mapping %u could not be released (%u)",
-                child->DeviceId, i - 1, status);
-            return status;
-        }
-    }
-
+    // The mappings belong to the pin state owner, which releases them when
+    // the bus is removed.
     free(state);
     child->Ethernet = NULL;
     return OS_EOK;
