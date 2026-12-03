@@ -194,6 +194,7 @@ __DiscoverBroadcomHost(
     }
 
     PciCheckBus(host->RootDevice, firmwareHost->BusStart);
+    PciNumberPendingBridges(host);
     TRACE("__DiscoverBroadcomHost: initialized and enumerated segment %u, buses %u-%u",
         firmwareHost->Segment, firmwareHost->BusStart, firmwareHost->BusEnd);
 }

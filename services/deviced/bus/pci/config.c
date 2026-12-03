@@ -19,7 +19,8 @@
  * Access to PCI configuration space, declared in config.h. PciRead8, PciRead16
  * and PciRead32 and their write counterparts go through the operations of the
  * host. PciDeviceRead and PciDeviceWrite address one function. PciReadVendorId
- * and the readers after it return single header fields for the bus scan.
+ * and the readers after it return single header fields for the bus scan, and
+ * PciFindCapability walks the standard capability list.
  */
 
 #include <bus/pci/config.h>
@@ -300,4 +301,68 @@ PciReadHeaderType(
 
     offset = PciRead32(host, bus, device, function, PCI_CACHE_LINE_SIZE_OFFSET);
     return (uint8_t)((offset >> PCI_HEADER_TYPE_DWORD_SHIFT) & 0xFF);
+}
+
+uint8_t
+PciFindCapability(
+    _In_ PciHost_t*   host,
+    _In_ unsigned int bus,
+    _In_ unsigned int device,
+    _In_ unsigned int function,
+    _In_ uint8_t      id)
+{
+    unsigned int i;
+    uint16_t     status;
+    uint8_t      headerType;
+    uint8_t      capabilityId;
+    uint8_t      offset;
+
+    status = PciRead16(host, bus, device, function, PCI_STATUS_OFFSET);
+    if (status == 0xFFFF || !(status & PCI_STATUS_CAPABILITIES_LIST)) {
+        return 0;
+    }
+
+    // Type 0 and type 1 headers keep the list pointer at 0x34. Type 2 (CardBus)
+    // uses 0x34 for an I/O limit register instead.
+    headerType = PciReadHeaderType(host, bus, device, function) & PCI_HEADER_TYPE_MASK;
+    if (headerType != PCI_HEADER_TYPE_NORMAL && headerType != PCI_HEADER_TYPE_BRIDGE) {
+        return 0;
+    }
+
+    // The low two bits of every capability pointer are reserved and masked off.
+    offset = PciRead8(
+        host,
+        bus,
+        device,
+        function,
+        PCI_CAPABILITY_POINTER_OFFSET
+    );
+    for (i = 0; i < PCI_CAPABILITY_LIST_MAX_ENTRIES; i++) {
+        offset &= (uint8_t)~PCI_CAPABILITY_LIST_ALIGNMENT_MASK;
+        if (offset < PCI_CAPABILITY_LIST_MIN_OFFSET) {
+            return 0;
+        }
+
+        capabilityId = PciRead8(
+            host,
+            bus,
+            device,
+            function,
+            offset + PCI_CAPABILITY_ID_OFFSET
+        );
+        if (capabilityId == 0xFF) {
+            return 0;
+        } else if (capabilityId == id) {
+            return offset;
+        }
+
+        offset = PciRead8(
+            host,
+            bus,
+            device,
+            function,
+            offset + PCI_CAPABILITY_NEXT_OFFSET
+        );
+    }
+    return 0;
 }

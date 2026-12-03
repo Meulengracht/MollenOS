@@ -81,4 +81,5 @@ PciDiscoverEcamHost(
         return;
     }
     PciCheckBus(host->RootDevice, busStart);
+    PciNumberPendingBridges(host);
 }

@@ -52,6 +52,21 @@ PciCheckBus(
     _In_ struct PciDevice* parent,
     _In_ int              bus);
 
+/**
+ * @brief Gives bus numbers to the bridges that firmware left without them.
+ *
+ * Call this after scanning the buses below the host root. If that scan stopped
+ * with an incomplete state, numbering waits for PciRecoverScan so firmware
+ * bus ranges are known first. Each bridge left at 0 gets the lowest free bus
+ * behind its parent, scans its downstream subtree, and shrinks its subordinate
+ * bus to the highest bus used.
+ *
+ * @param host Host whose root bus scan has run.
+ */
+__EXTERN void
+PciNumberPendingBridges(
+    _In_ PciHost_t* host);
+
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
 
 /**

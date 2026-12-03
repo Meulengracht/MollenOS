@@ -90,6 +90,200 @@ __HasHostControllerBars(
     return device->Bus == firmware->BusStart && device->Slot == 0 && device->Function == 0;
 }
 
+// Reads the PCI Express port type of a bridge, or returns -1 when the function
+// is not a bridge or has no readable PCI Express capability. The host root has
+// no header, so it always returns -1.
+static int
+__PciExpressPortType(
+    _In_  PciDevice_t* bridge,
+    _Out_ uint8_t*     offsetOut,
+    _Out_ uint16_t*    capabilitiesOut)
+{
+    uint16_t capabilities;
+    uint8_t  offset;
+
+    *offsetOut = 0;
+    *capabilitiesOut = 0;
+    
+    if (bridge->Header == NULL || !bridge->IsBridge) {
+        return -1;
+    }
+
+    offset = PciFindCapability(
+        bridge->Host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_CAPABILITY_ID_EXPRESS
+    );
+    if (offset == 0 || offset > PCI_CONFIG_SPACE_SIZE - PCI_EXPRESS_CAPABILITIES_END) {
+        return -1;
+    }
+
+    capabilities = PciRead16(
+        bridge->Host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        offset + PCI_EXPRESS_CAPABILITIES_OFFSET
+    );
+    if (capabilities == 0xFFFF) {
+        return -1;
+    }
+
+    *offsetOut = offset;
+    *capabilitiesOut = capabilities;
+    return (capabilities >> PCI_EXPRESS_TYPE_SHIFT) & PCI_EXPRESS_TYPE_MASK;
+}
+
+// A root port or a switch downstream port leads to a single link, and only
+// device 0 can sit on a link. Configuration requests for the other device
+// numbers still reach the device on some controllers, and the device answers
+// them as if they were for device 0. Scanning them would list one device up
+// to 32 times.
+static int
+__PciDevicesOnBus(
+    _In_ PciDevice_t* parent)
+{
+    uint16_t capabilities;
+    uint8_t  offset;
+    int      type;
+
+    type = __PciExpressPortType(parent, &offset, &capabilities);
+    if (type == PCI_EXPRESS_TYPE_ROOT_PORT || type == PCI_EXPRESS_TYPE_DOWNSTREAM_PORT) {
+        return 1;
+    }
+    return PCI_DEVICES_PER_BUS;
+}
+
+// Checks that the link below a root port or a switch downstream port is up
+// before anything is sent across it. Some controllers end a configuration
+// request to a link that is down with a bus error instead of all ones. Other
+// bridges have no link of their own and always pass.
+static int
+__PciLinkIsUp(
+    _In_ PciDevice_t* bridge)
+{
+    PciHost_t* host = bridge->Host;
+    uint16_t   capabilities;
+    uint32_t   linkCapabilities;
+    uint16_t   linkStatus;
+    uint16_t   slotStatus;
+    uint8_t    offset;
+    int        type;
+    int        up;
+
+    type = __PciExpressPortType(bridge, &offset, &capabilities);
+    if (type != PCI_EXPRESS_TYPE_ROOT_PORT && type != PCI_EXPRESS_TYPE_DOWNSTREAM_PORT) {
+        return 1;
+    }
+
+    if (offset > PCI_CONFIG_SPACE_SIZE - PCI_EXPRESS_LINK_REGISTERS_END) {
+        WARNING("__PciLinkIsUp: PCIe capability of %u:%u:%u.%u at 0x%x is truncated",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function, offset);
+        return 0;
+    }
+
+    linkCapabilities = PciRead32(
+        host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        offset + PCI_EXPRESS_LINK_CAPABILITIES_OFFSET
+    );
+    linkStatus = PciRead16(
+        host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        offset + PCI_EXPRESS_LINK_STATUS_OFFSET
+    );
+    if (linkStatus == 0xFFFF) {
+        WARNING("__PciLinkIsUp: link status of %u:%u:%u.%u could not be read",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+        return 0;
+    }
+
+    // Data Link Layer Link Active is the reliable answer, and every port that
+    // supports hot-plug must report it. A port without it is trusted when it
+    // has finished training and reports a link width.
+    if (linkCapabilities != 0xFFFFFFFF && (linkCapabilities & PCI_EXPRESS_LINK_DLL_ACTIVE_REPORTING)) {
+        up = (linkStatus & PCI_EXPRESS_LINK_DLL_ACTIVE) != 0;
+    } else {
+        up = !(linkStatus & PCI_EXPRESS_LINK_TRAINING) && (linkStatus & PCI_EXPRESS_LINK_WIDTH_MASK) != 0;
+    }
+    if (up) {
+        return 1;
+    }
+
+    // An empty slot is normal, so it only gets a trace. A link that is down
+    // while an adapter is present, or on a port without a slot, means the
+    // device behind it was not powered up or did not train.
+    if ((capabilities & PCI_EXPRESS_SLOT_IMPLEMENTED) &&
+        offset <= PCI_CONFIG_SPACE_SIZE - PCI_EXPRESS_SLOT_REGISTERS_END) {
+        slotStatus = PciRead16(
+            host,
+            bridge->Bus,
+            bridge->Slot,
+            bridge->Function,
+            offset + PCI_EXPRESS_SLOT_STATUS_OFFSET
+        );
+        if (slotStatus != 0xFFFF && !(slotStatus & PCI_EXPRESS_SLOT_PRESENCE_DETECTED)) {
+            TRACE("__PciLinkIsUp: slot of %u:%u:%u.%u is empty",
+                host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+            return 0;
+        }
+    }
+    WARNING("__PciLinkIsUp: link below %u:%u:%u.%u is down (link status 0x%x), the bus behind it is not scanned",
+        host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function, linkStatus);
+    return 0;
+}
+
+// Scans the bus behind a bridge. A bridge whose link is down is left alone.
+// A bridge that firmware did not number is marked, and gets its numbers once
+// the first pass over the host is done (see PciNumberPendingBridges).
+static void
+__PciScanSecondaryBus(
+    _In_ PciDevice_t* bridge)
+{
+    uint32_t numbers;
+    uint8_t  secondary;
+    uint8_t  subordinate;
+
+    if (bridge->BusNumbers == PciBridgeBusesUnavailable) {
+        return;
+    }
+
+    if (!__PciLinkIsUp(bridge)) {
+        return;
+    }
+
+    numbers = PciRead32(
+        bridge->Host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_BRIDGE_BUS_NUMBERS_OFFSET
+    );
+    if (numbers == 0xFFFFFFFF) {
+        WARNING("__PciScanSecondaryBus: bus numbers of %u:%u:%u.%u could not be read",
+            bridge->Host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+        return;
+    }
+    secondary = (numbers >> PCI_BRIDGE_SECONDARY_BUS_SHIFT) & PCI_BRIDGE_BUS_NUMBER_MASK;
+    subordinate = (numbers >> PCI_BRIDGE_SUBORDINATE_BUS_SHIFT) & PCI_BRIDGE_BUS_NUMBER_MASK;
+
+    // Only a bridge with both numbers at 0 is taken as not numbered. Other
+    // numbers that do not fit are firmware's, and PciCheckBus reports them.
+    if (secondary == 0 && subordinate == 0) {
+        TRACE("__PciScanSecondaryBus: %u:%u:%u.%u has no bus numbers yet",
+            bridge->Host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+        bridge->BusNumbers = PciBridgeBusesPending;
+        return;
+    }
+    PciCheckBus(bridge, secondary);
+}
+
 static oserr_t
 __PciCheckFunction(
     _In_ PciDevice_t* parent,
@@ -99,7 +293,6 @@ __PciCheckFunction(
 {
     oserr_t      oserr;
     PciDevice_t* device;
-    int         secondBus;
     uint16_t    settings;
     uint16_t    pciSettings;
     BusDevice_t resources = { 0 };
@@ -108,8 +301,7 @@ __PciCheckFunction(
     device = PciFindDevice(parent->Host->Identification.Segment, bus, slot, function);
     if (device != NULL) {
         if (device->Parent == parent && device->IsBridge) {
-            secondBus = PciReadSecondaryBusNumber(device->Host, bus, slot, function);
-            PciCheckBus(device, secondBus);
+            __PciScanSecondaryBus(device);
         }
         return OS_EOK;
     }
@@ -196,8 +388,7 @@ __PciCheckFunction(
 
     if (DEVICE_IS_PCI_BRIDGE(device)) {
         // The bridge's secondary bus contains its child devices.
-        secondBus = PciReadSecondaryBusNumber(device->Host, bus, slot, function);
-        PciCheckBus(device, secondBus);
+        __PciScanSecondaryBus(device);
     } else {
         PciResolveInterruptLineAndPin(parent, bus, slot, function, device);
     }
@@ -264,6 +455,7 @@ PciCheckBus(
     _In_ int         bus)
 {
     int device;
+    int devices;
 
     if (parent == NULL) {
         WARNING("PciCheckBus: missing parent for bus %i", bus);
@@ -287,9 +479,327 @@ PciCheckBus(
     TRACE("PciCheckBus: segment=%u, bus=%i", parent->Host->Identification.Segment, bus);
     parent->Host->ScannedBuses[bus / 8] |= 1U << (bus % 8);
 
-    // A PCI bus has 32 possible device slots.
-    for (device = 0; device < PCI_DEVICES_PER_BUS; device++) {
+    // A PCI bus has 32 possible device slots, and a link has one.
+    devices = __PciDevicesOnBus(parent);
+    for (device = 0; device < devices; device++) {
         __PciCheckDevice(parent, bus, device);
+    }
+}
+
+// Reads the secondary and subordinate bus numbers of a bridge function. Returns
+// 0 when the numbers cannot be read, or are not set.
+static int
+__PciReadBridgeBusRange(
+    _In_  PciDevice_t* bridge,
+    _Out_ uint8_t*     secondaryOut,
+    _Out_ uint8_t*     subordinateOut)
+{
+    uint32_t numbers;
+
+    numbers = PciRead32(
+        bridge->Host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_BRIDGE_BUS_NUMBERS_OFFSET
+    );
+    if (numbers == 0xFFFFFFFF) {
+        return 0;
+    }
+    
+    *secondaryOut = (numbers >> PCI_BRIDGE_SECONDARY_BUS_SHIFT) & PCI_BRIDGE_BUS_NUMBER_MASK;
+    *subordinateOut = (numbers >> PCI_BRIDGE_SUBORDINATE_BUS_SHIFT) & PCI_BRIDGE_BUS_NUMBER_MASK;
+    return *secondaryOut != 0 && *secondaryOut <= *subordinateOut;
+}
+
+static int
+__PciIsParentBridge(
+    _In_ PciDevice_t* candidate,
+    _In_ PciDevice_t* device)
+{
+    PciDevice_t* iterator;
+
+    for (iterator = device->Parent; iterator != NULL; iterator = iterator->Parent) {
+        if (iterator == candidate) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A bus is taken when the scan has visited it, or when it falls inside the
+// range of another bridge of the host. The bridges above the one being numbered
+// are skipped, because the free buses have to come from their ranges.
+static int
+__PciBusTaken(
+    _In_ PciDevice_t* bridge,
+    _In_ unsigned int bus)
+{
+    PciHost_t*   host = bridge->Host;
+    element_t*   element;
+    PciDevice_t* other;
+    uint8_t      secondary;
+    uint8_t      subordinate;
+
+    if (host->ScannedBuses[bus / 8] & (1U << (bus % 8))) {
+        return 1;
+    }
+
+    _foreach(element, &g_pciDevices) {
+        other = element->value;
+        if (other == bridge || other->Host != host || !other->IsBridge || other->Header == NULL) {
+            continue;
+        }
+
+        if (other->BusNumbers == PciBridgeBusesPending ||
+            other->BusNumbers == PciBridgeBusesUnavailable ||
+            __PciIsParentBridge(other, bridge)) {
+            continue;
+        }
+
+        if (__PciReadBridgeBusRange(other, &secondary, &subordinate) &&
+            bus >= secondary && bus <= subordinate) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static PciDevice_t*
+__PciNextPendingBridge(
+    _In_ PciHost_t*   host,
+    _In_ PciDevice_t* below)
+{
+    element_t*   element;
+    PciDevice_t* device;
+
+    _foreach(element, &g_pciDevices) {
+        device = element->value;
+        if (device->Host == host && device->BusNumbers == PciBridgeBusesPending &&
+            (below == NULL || __PciIsParentBridge(below, device))) {
+            return device;
+        }
+    }
+    return NULL;
+}
+
+static PciDevice_t*
+__PciNextSizingBridge(
+    _In_ PciHost_t* host)
+{
+    element_t*   element;
+    PciDevice_t* device;
+
+    _foreach(element, &g_pciDevices) {
+        device = element->value;
+        if (device->Host == host && device->BusNumbers == PciBridgeBusesSizing) {
+            return device;
+        }
+    }
+    return NULL;
+}
+
+static int
+__PciWriteBusNumbers(
+    _In_ PciDevice_t* bridge,
+    _In_ uint8_t      secondary,
+    _In_ uint8_t      subordinate)
+{
+    PciHost_t* host = bridge->Host;
+    uint32_t   numbers;
+    uint32_t   readback;
+
+    numbers = PciRead32(
+        host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_BRIDGE_BUS_NUMBERS_OFFSET
+    );
+    if (numbers == 0xFFFFFFFF) {
+        WARNING("__PciWriteBusNumbers: bus numbers of %u:%u:%u.%u could not be read",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+        return 0;
+    }
+
+    // Keep the secondary latency timer that shares the register.
+    numbers &= PCI_BRIDGE_LATENCY_TIMER_MASK;
+    numbers |= (uint32_t)(bridge->Bus & PCI_BRIDGE_BUS_NUMBER_MASK) << PCI_BRIDGE_PRIMARY_BUS_SHIFT;
+    numbers |= (uint32_t)secondary << PCI_BRIDGE_SECONDARY_BUS_SHIFT;
+    numbers |= (uint32_t)subordinate << PCI_BRIDGE_SUBORDINATE_BUS_SHIFT;
+    PciWrite32(
+        host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_BRIDGE_BUS_NUMBERS_OFFSET,
+        numbers
+    );
+
+    readback = PciRead32(
+        host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_BRIDGE_BUS_NUMBERS_OFFSET
+    );
+    if ((readback & ~PCI_BRIDGE_LATENCY_TIMER_MASK) != (numbers & ~PCI_BRIDGE_LATENCY_TIMER_MASK)) {
+        WARNING("__PciWriteBusNumbers: %u:%u:%u.%u rejected bus numbers %u->%u-%u (read back 0x%x)",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function,
+            bridge->Bus, secondary, subordinate, readback);
+        return 0;
+    }
+    return 1;
+}
+
+static void __PciNumberBridge(_In_ PciDevice_t* bridge);
+
+// Finishes numbering the subtree below a bridge in PciBridgeBusesSizing, then
+// shrinks its subordinate bus number to the highest bus used below it. If an
+// allocation fails mid-scan, the wider range stays open for PciRecoverScan.
+static void
+__PciFinishBridge(
+    _In_ PciDevice_t* bridge)
+{
+    PciHost_t*   host = bridge->Host;
+    PciDevice_t* child;
+    element_t*   element;
+    uint8_t      secondary;
+    uint8_t      end;
+    uint8_t      childSecondary;
+    uint8_t      childSubordinate;
+    unsigned int highest;
+
+    if (!__PciReadBridgeBusRange(bridge, &secondary, &end)) {
+        WARNING("__PciFinishBridge: %u:%u:%u.%u lost its assigned bus range",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+        bridge->BusNumbers = PciBridgeBusesUnavailable;
+        return;
+    }
+
+    _foreach(element, &bridge->Children) {
+        child = element->value;
+        if (child->BusNumbers == PciBridgeBusesSizing) {
+            __PciFinishBridge(child);
+            if (host->Status.State != PciHostReady) {
+                return;
+            }
+        }
+    }
+
+    while (host->Status.State == PciHostReady &&
+           (child = __PciNextPendingBridge(host, bridge)) != NULL) {
+        __PciNumberBridge(child);
+    }
+    if (host->Status.State != PciHostReady) {
+        return;
+    }
+
+    // The children's subordinate numbers already cover the bridges behind them.
+    highest = secondary;
+    _foreach(element, &bridge->Children) {
+        child = element->value;
+        if (child->IsBridge && child->Header != NULL &&
+            __PciReadBridgeBusRange(child, &childSecondary, &childSubordinate) &&
+            childSubordinate > highest) {
+            highest = childSubordinate;
+        }
+    }
+    
+    if (highest != end) {
+        if (!__PciWriteBusNumbers(bridge, secondary, (uint8_t)highest)) {
+            bridge->BusNumbers = PciBridgeBusesUnavailable;
+            return;
+        }
+    }
+    bridge->BusNumbers = PciBridgeBusesAssigned;
+}
+
+// Gives a bridge that firmware did not number the lowest free bus behind its
+// parent, scans that bus, numbers the bridges found there, and then shrinks
+// its range to the buses it ended up using so that its siblings can use the rest.
+static void
+__PciNumberBridge(
+    _In_ PciDevice_t* bridge)
+{
+    PciHost_t*   host = bridge->Host;
+    unsigned int first;
+    unsigned int last;
+    unsigned int secondary;
+    unsigned int end;
+    uint8_t      parentSecondary;
+    uint8_t      parentSubordinate;
+
+    // The buses behind a bridge come after the bus it sits on, and stay inside
+    // the range of its parent bridge, or the host when it sits on the root bus.
+    first = bridge->Bus + 1;
+    last = host->Identification.BusEnd;
+    if (bridge->Parent != NULL && bridge->Parent->Header != NULL) {
+        if (!__PciReadBridgeBusRange(bridge->Parent, &parentSecondary, &parentSubordinate)) {
+            WARNING("__PciNumberBridge: parent of %u:%u:%u.%u has no bus range",
+                host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+            bridge->BusNumbers = PciBridgeBusesUnavailable;
+            return;
+        }
+        last = parentSubordinate;
+    }
+
+    if (first > last) {
+        WARNING("__PciNumberBridge: no bus numbers left behind %u:%u:%u.%u (limit %u), the bus behind it is not scanned",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function, last);
+        bridge->BusNumbers = PciBridgeBusesUnavailable;
+        return;
+    }
+
+    for (secondary = first; secondary <= last; secondary++) {
+        if (!__PciBusTaken(bridge, secondary)) {
+            break;
+        }
+    }
+    if (secondary > last) {
+        WARNING("__PciNumberBridge: no free bus for %u:%u:%u.%u in buses %u-%u, the bus behind it is not scanned",
+            host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function, first, last);
+        bridge->BusNumbers = PciBridgeBusesUnavailable;
+        return;
+    }
+
+    // Hold every free bus that follows, so that bridges behind this one can be
+    // numbered inside its range.
+    end = secondary;
+    while (end < last && !__PciBusTaken(bridge, end + 1)) {
+        end++;
+    }
+
+    TRACE("__PciNumberBridge: %u:%u:%u.%u gets buses %u-%u",
+        host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function, secondary, end);
+    if (!__PciWriteBusNumbers(bridge, (uint8_t)secondary, (uint8_t)end)) {
+        bridge->BusNumbers = PciBridgeBusesUnavailable;
+        return;
+    }
+    bridge->BusNumbers = PciBridgeBusesSizing;
+
+    PciCheckBus(bridge, (int)secondary);
+    __PciFinishBridge(bridge);
+}
+
+void
+PciNumberPendingBridges(
+    _In_ PciHost_t* host)
+{
+    PciDevice_t* bridge;
+
+    if (host == NULL) {
+        return;
+    }
+
+    while (host->Status.State == PciHostReady &&
+           (bridge = __PciNextSizingBridge(host)) != NULL) {
+        __PciFinishBridge(bridge);
+    }
+
+    while (host->Status.State == PciHostReady &&
+           (bridge = __PciNextPendingBridge(host, NULL)) != NULL) {
+        __PciNumberBridge(bridge);
     }
 }
 
@@ -318,6 +828,7 @@ PciRecoverScan(
 #else
     PciCheckBus(host->RootDevice, host->Identification.BusStart);
 #endif
+    PciNumberPendingBridges(host);
     return host->Status.Error;
 }
 

@@ -73,5 +73,6 @@ PciDiscoverLegacyHost(
     } else {
         PciScanLegacyRoots(host);
     }
+    PciNumberPendingBridges(host);
 }
 #endif

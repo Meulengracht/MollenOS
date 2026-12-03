@@ -241,4 +241,26 @@ PciReadHeaderType(
     _In_ unsigned int Device,
     _In_ unsigned int Function);
 
+/**
+ * @brief Finds a standard capability in the capability list of a function.
+ *
+ * Searches only the capability list in the first 256 bytes on type 0 and type 1
+ * headers. Reserved low bits on capability pointers are masked off. A pointer
+ * below the standard header, an unreadable entry, or a loop ends the search.
+ *
+ * @param Host Initialized host containing the selected bus.
+ * @param Bus Bus number within the host bus range.
+ * @param Device Device slot number from 0 through 31.
+ * @param Function Function number from 0 through 7.
+ * @param Id Capability ID to look for, such as PCI_CAPABILITY_ID_EXPRESS.
+ * @return Offset of the first capability with that ID, or 0 if none is found.
+ */
+__EXTERN uint8_t
+PciFindCapability(
+    _In_ PciHost_t*   Host,
+    _In_ unsigned int Bus,
+    _In_ unsigned int Device,
+    _In_ unsigned int Function,
+    _In_ uint8_t      Id);
+
 #endif // __DEVICED_BUS_PCI_CONFIG_H__

@@ -113,9 +113,15 @@
 #define PCI_BRIDGE_PREFETCH_LIMIT_UPPER_OFFSET 0x2CU
 #define PCI_BRIDGE_IO_UPPER_OFFSET            0x30U
 
-// Shift a 32-bit read at PCI_BRIDGE_BUS_NUMBERS_OFFSET right by this many bits
-// to get the secondary bus number in the low byte.
+// A 32-bit read at PCI_BRIDGE_BUS_NUMBERS_OFFSET holds the primary bus number
+// in bits 7:0, the secondary in bits 15:8, the subordinate in bits 23:16 and the
+// secondary latency timer in bits 31:24. Shift right by these many bits to get
+// each bus number in the low byte.
+#define PCI_BRIDGE_PRIMARY_BUS_SHIFT          0
 #define PCI_BRIDGE_SECONDARY_BUS_SHIFT        8
+#define PCI_BRIDGE_SUBORDINATE_BUS_SHIFT      16
+#define PCI_BRIDGE_BUS_NUMBER_MASK            0xFFU
+#define PCI_BRIDGE_LATENCY_TIMER_MASK         0xFF000000U
 
 // I/O window, read as one 16-bit value at PCI_BRIDGE_IO_BASE_OFFSET: the I/O
 // base in the low byte and the I/O limit in the high byte. Bits 7:4 of each
@@ -191,7 +197,47 @@
 
 // PCI Capability IDs
 #define PCI_CAPABILITY_ID_MSI                 0x05U
+#define PCI_CAPABILITY_ID_EXPRESS             0x10U
 #define PCI_CAPABILITY_ID_MSIX                0x11U
+
+// A capability list is at most this long: 192 bytes after the standard header,
+// with each entry at least 4 bytes. A longer walk means the list loops.
+#define PCI_CAPABILITY_LIST_MAX_ENTRIES       48U
+
+// PCI Express capability layout, relative to the start of the capability.
+// +0x02: capabilities register. Bits 3:0 hold the capability version, bits 7:4
+//        the device or port type, and bit 8 says the port has a slot.
+// +0x0C: link capabilities. Bit 20 says the port reports Data Link Layer Link
+//        Active in the link status register.
+// +0x12: link status. Bits 9:4 hold the negotiated link width, bit 11 is set
+//        while the link trains, and bit 13 is Data Link Layer Link Active.
+// +0x1A: slot status. Bit 6 is set when an adapter is present in the slot.
+#define PCI_EXPRESS_CAPABILITIES_OFFSET       0x02U
+#define PCI_EXPRESS_LINK_CAPABILITIES_OFFSET  0x0CU
+#define PCI_EXPRESS_LINK_STATUS_OFFSET        0x12U
+#define PCI_EXPRESS_SLOT_STATUS_OFFSET        0x1AU
+
+// Byte offsets past the last register read in each group. Standard capabilities
+// must fit inside the first 256 bytes of configuration space.
+#define PCI_EXPRESS_CAPABILITIES_END          0x04U
+#define PCI_EXPRESS_LINK_REGISTERS_END        0x14U
+#define PCI_EXPRESS_SLOT_REGISTERS_END        0x1CU
+
+#define PCI_EXPRESS_TYPE_SHIFT                4
+#define PCI_EXPRESS_TYPE_MASK                 0xFU
+#define PCI_EXPRESS_SLOT_IMPLEMENTED          0x0100U
+
+// Port types from bits 7:4 of the capabilities register. Root ports and switch
+// downstream ports lead to a link, where only device 0 can answer.
+#define PCI_EXPRESS_TYPE_ROOT_PORT            0x4U
+#define PCI_EXPRESS_TYPE_UPSTREAM_PORT        0x5U
+#define PCI_EXPRESS_TYPE_DOWNSTREAM_PORT      0x6U
+
+#define PCI_EXPRESS_LINK_DLL_ACTIVE_REPORTING 0x00100000U
+#define PCI_EXPRESS_LINK_WIDTH_MASK           0x03F0U
+#define PCI_EXPRESS_LINK_TRAINING             0x0800U
+#define PCI_EXPRESS_LINK_DLL_ACTIVE           0x2000U
+#define PCI_EXPRESS_SLOT_PRESENCE_DETECTED    0x0040U
 
 // MSI-X capability layout, relative to the start of the capability. The
 // capability is 12 bytes long.

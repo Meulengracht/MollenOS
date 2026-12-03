@@ -35,11 +35,28 @@
 struct PciFunctionHandler;
 typedef struct DmDeviceBusOperations DmDeviceBusOperations_t;
 
+// Tracks how a bridge received its bus numbers. Functions that are not bridges
+// stay at PciBridgeBusesFirmware.
+enum PciBridgeBuses {
+    // Firmware set the bus numbers, or the function is not a bridge.
+    PciBridgeBusesFirmware = 0,
+    // Firmware left the bus numbers at 0. Numbering waits until the first scan
+    // pass has visited every bridge that firmware already numbered.
+    PciBridgeBusesPending,
+    // Temporary bus range is written while child buses are scanned and numbered.
+    PciBridgeBusesSizing,
+    // Final secondary and subordinate bus numbers are written.
+    PciBridgeBusesAssigned,
+    // Firmware left the bus numbers at 0, and no bus range could be assigned.
+    PciBridgeBusesUnavailable
+};
+
 typedef struct PciDevice {
     element_t            ListHeader;
     element_t            ChildHeader;
     struct PciDevice*    Parent;
     int                  IsBridge;
+    enum PciBridgeBuses  BusNumbers;
     PciHost_t*           Host;
     uuid_t               DeviceId;
     unsigned int         HostBusReferences;
