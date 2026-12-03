@@ -59,35 +59,20 @@ __PciValidateBarSize(
     return size;
 }
 
-void
-PciDescribeBar(
-    _In_  PciHost_t*     host,
-    _In_  uint32_t       space,
-    _In_  uint32_t       attributes,
-    _In_  uint64_t       address,
-    _In_  uint64_t       size,
-    _Out_ struct PciBar* bar)
+// Fills in the CPU address and state of a BAR that has a bus address. The
+// caller has set the bus address, size, space and attributes, and has checked
+// that the size is not zero. Bus address 0 is accepted here.
+static void
+__DescribeAddressedBar(
+    _In_    PciHost_t*     host,
+    _InOut_ struct PciBar* bar)
 {
-    oserr_t oserr;
+    uint32_t space = bar->Space;
+    uint32_t attributes = bar->Attributes;
+    uint64_t address = bar->BusAddress;
+    uint64_t size = bar->Size;
+    oserr_t  oserr;
 
-    // A zero-sized BAR stays in the initial, absent state.
-    memset(bar, 0, sizeof(*bar));
-    bar->BusAddress = address;
-    bar->Size = size;
-    bar->Space = space;
-    bar->Attributes = attributes;
-    
-    if (!size) {
-        return;
-    }
-    
-    if (!address) {
-        TRACE("PciDescribeBar: unassigned BAR in space %u with size 0x%llx",
-            space, (unsigned long long)size);
-        bar->State = PciBarUnassigned;
-        return;
-    }
-    
     // The last byte of the bus range must fit in a 64-bit address.
     if (size - 1 > UINT64_MAX - address) {
         ERROR("PciDescribeBar: space %u BAR bus range 0x%llx+0x%llx overflows",
@@ -128,6 +113,59 @@ PciDescribeBar(
         return;
     }
     bar->State = PciBarAssigned;
+}
+
+void
+PciDescribeBar(
+    _In_  PciHost_t*     host,
+    _In_  uint32_t       space,
+    _In_  uint32_t       attributes,
+    _In_  uint64_t       address,
+    _In_  uint64_t       size,
+    _Out_ struct PciBar* bar)
+{
+    // A zero-sized BAR stays in the initial, absent state.
+    memset(bar, 0, sizeof(*bar));
+    bar->BusAddress = address;
+    bar->Size = size;
+    bar->Space = space;
+    bar->Attributes = attributes;
+
+    if (!size) {
+        return;
+    }
+
+    // A BAR reads 0 after reset, so a probed address of 0 means that nobody
+    // has assigned the BAR yet.
+    if (!address) {
+        TRACE("PciDescribeBar: unassigned BAR in space %u with size 0x%llx",
+            space, (unsigned long long)size);
+        bar->State = PciBarUnassigned;
+        return;
+    }
+    __DescribeAddressedBar(host, bar);
+}
+
+void
+PciDescribeAssignedBar(
+    _In_  PciHost_t*     host,
+    _In_  uint32_t       space,
+    _In_  uint32_t       attributes,
+    _In_  uint64_t       address,
+    _In_  uint64_t       size,
+    _Out_ struct PciBar* bar)
+{
+    // A zero-sized BAR stays in the initial, absent state.
+    memset(bar, 0, sizeof(*bar));
+    bar->BusAddress = address;
+    bar->Size = size;
+    bar->Space = space;
+    bar->Attributes = attributes;
+
+    if (!size) {
+        return;
+    }
+    __DescribeAddressedBar(host, bar);
 }
 
 // Reads one BAR register, reads its size mask after writing all ones, and

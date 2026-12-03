@@ -452,16 +452,15 @@ __Bcm2711SetLinkSpeed(
  * checking connection status.
  *
  * Steps: report the controller as a bridge, keep the BAR2 byte order, set the
- * link speed (__Bcm2711SetLinkSpeed), set the bus numbers, then release device
- * reset. The device leaves reset last, so it starts with the final link
- * settings in place.
+ * link speed (__Bcm2711SetLinkSpeed), then release device reset. Shared post-link
+ * setup programs the root port's bus numbers and bridge windows after the link
+ * comes up.
  */
 static oserr_t
 __Bcm2711Start(
     _In_ PciHost_t*               bus,
     _In_ const struct FdtPciHost* firmware)
 {
-    uint32_t buses;
     uint32_t linkSpeed;
     oserr_t  status;
 
@@ -471,12 +470,6 @@ __Bcm2711Start(
     if (firmware->Link.MaxSpeed != 0 && firmware->Link.MaxSpeed < linkSpeed) {
         linkSpeed = firmware->Link.MaxSpeed;
     }
-
-    // Assign the root bus, its immediate child, and the highest permitted bus.
-    // Validation guarantees that the firmware range has room for a child bus.
-    buses = firmware->BusStart |
-            ((uint32_t)(firmware->BusStart + 1) << BCM_PCIE_SECONDARY_BUS_SHIFT) |
-            ((uint32_t)firmware->BusEnd << BCM_PCIE_SUBORDINATE_BUS_SHIFT);
 
     // Identify the controller as a bridge connecting PCI buses. This tells
     // device discovery to look for devices on the bus behind it.
@@ -507,13 +500,6 @@ __Bcm2711Start(
         return status;
     }
 
-    // Set the bus numbers before letting the device start, so configuration
-    // requests reach the buses that device discovery will scan.
-    status = BcmPciUpdate(bus, BCM_PCIE_BUS_NUMBERS, BCM_PCIE_BUS_NUMBERS_MASK, buses);
-    if (status != OS_EOK) {
-        return status;
-    }
-
     // Clear PERST, the bit that holds the connected device in reset, to let it start.
     status = BcmPciUpdate(
         bus,
@@ -529,6 +515,18 @@ __Bcm2711Start(
     // immediately. Configuration access becomes available only after a later
     // status check confirms the connection is ready.
     BcmPciDelay(BCM_PCIE_RESET_CONFIG_WAIT_MS);
+    return OS_EOK;
+}
+
+// Pi 4 disables device-controlled clock power saving in __Bcm2711Prepare and
+// needs no chip-specific clock changes once the link is up.
+static oserr_t
+__Bcm2711ConfigureLink(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    (void)bus;
+    (void)firmware;
     return OS_EOK;
 }
 
@@ -572,5 +570,6 @@ const struct BcmPciVariant g_bcm2711PciVariant = {
     .Prepare = __Bcm2711Prepare,
     .ProgramInbound = __Bcm2711Inbound,
     .Start = __Bcm2711Start,
+    .ConfigureLink = __Bcm2711ConfigureLink,
     .Stop = __Bcm2711Stop
 };

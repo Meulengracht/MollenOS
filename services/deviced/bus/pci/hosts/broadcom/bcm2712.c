@@ -24,6 +24,7 @@
 #include <bus/pci/hosts/broadcom/registers.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
+#include <string.h>
 #include <core/io.h>
 
 /**
@@ -1148,98 +1149,44 @@ __Bcm2712SetLinkLimits(
             return status;
         }
     }
-    return OS_EOK;
-}
 
-// Stops reporting and using link sleep modes and keeps the reference clock
-// running. Stops at the first failed write.
-static oserr_t
-__Bcm2712DisableSleep(
-    _In_ PciHost_t* bus)
-{
-    uint16_t linkControl;
-    oserr_t  status;
-
-    // Stop reporting support for the L0s/L1 sleep modes. Device drivers have
-    // not started, so they cannot yet coordinate power saving with the host.
-    status = BcmPciUpdate(
-        bus,
-        BCM_PCIE_LINK_CAPABILITY,
-        BCM_PCIE_LINK_CAP_ASPM_MASK,
-        BCM_PCIE_DISABLED
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Stop reporting deeper L1 sleep modes too. They require the device to
-    // request its clock, but device discovery currently keeps the clock running.
-    status = BcmPciUpdate(
-        bus,
-        BCM2712_ROOT_CAPABILITY,
-        BCM2712_ROOT_CAP_L1SS_MASK,
-        BCM2712_ROOT_CAP_L1SS_DISABLED
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Read the current 16-bit control word, preserving unrelated link controls
-    // and avoiding the adjacent status word during the update below.
-    linkControl = (uint16_t)DeviceIoRead(&bus->IoSpace,
-            BCM_PCIE_LINK_CONTROL, sizeof(uint16_t));
-
-    // Disable any L0s/L1 selection firmware left active. Removing advertised
-    // support alone does not clear an already-selected power-saving mode.
-    status = BcmPciWrite(
-        bus,
-        BCM_PCIE_LINK_CONTROL,
-        linkControl & ~BCM_PCIE_LINK_CONTROL_ASPM_MASK,
-        sizeof(uint16_t)
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Force the reference clock output on and disable device-controlled clock
-    // requests. A device must have a stable clock as it comes out of reset.
-    status = BcmPciUpdate(
-        bus,
-        BCM2712_HARD_DEBUG,
-        BCM2712_DEBUG_CLOCK_MASK,
-        BCM2712_DEBUG_CLOCK_ALWAYS_ON
-    );
-    if (status != OS_EOK) {
-        return status;
+    // Stop advertising L0s when firmware sets aspm-no-l0s, while keeping L1
+    // capability advertised as the reference driver does on RP1's port.
+    if (firmware->Link.NoL0s) {
+        status = BcmPciUpdate(
+            bus,
+            BCM_PCIE_LINK_CAPABILITY,
+            BCM_PCIE_LINK_CAP_ASPM_L0S,
+            BCM_PCIE_DISABLED
+        );
+        if (status != OS_EOK) {
+            return status;
+        }
     }
     return OS_EOK;
 }
 
 /**
- * @brief Set Pi 5 connection settings and let the device start after address setup.
+ * @brief Apply Pi 5 pre-reset connection settings and release device reset.
  *
- * Call after the address mappings are installed. Honor firmware speed and lane
- * limits. Keep clocks running and link sleep disabled until drivers can
- * coordinate power management. Wait for reset recovery before the shared
- * initializer checks whether the connection is ready.
+ * Call after the address mappings are installed. Honor firmware speed, lane,
+ * and L0s capability settings. Keep clock-request inputs disabled in HARD_DEBUG
+ * until the link has trained, then apply firmware's clock-request policy in
+ * __Bcm2712ConfigureLink. Wait 100 ms for reset recovery before the shared
+ * initializer polls link status and sets the root port's Type-1 header.
  *
  * Steps:
- * 1. Apply the firmware speed and lane limits (__Bcm2712SetLinkLimits).
+ * 1. Apply the firmware speed, lane, and L0s capability limits (__Bcm2712SetLinkLimits).
  * 2. Report the controller as a bridge.
- * 3. Turn off link sleep and keep the clock on (__Bcm2712DisableSleep).
- * 4. Set the bus numbers and let the device out of reset.
- * The device leaves reset last, so it starts with every link setting and
- * a stable clock in place.
+ * 3. Disable clock-request inputs in HARD_DEBUG before link-up.
+ * 4. Release device reset (PERST#) and wait 100 ms.
  */
 static oserr_t
 __Bcm2712Start(
     _In_ PciHost_t*               bus,
     _In_ const struct FdtPciHost* firmware)
 {
-    uint32_t buses = firmware->BusStart |
-            ((uint32_t)(firmware->BusStart + 1) << BCM_PCIE_SECONDARY_BUS_SHIFT) |
-            ((uint32_t)firmware->BusEnd << BCM_PCIE_SUBORDINATE_BUS_SHIFT);
-    oserr_t  status;
+    oserr_t status;
 
     TRACE("__Bcm2712Start(segment=%u, speed=%u, lanes=%u)",
         firmware->Segment, firmware->Link.MaxSpeed, firmware->Link.Lanes);
@@ -1253,7 +1200,7 @@ __Bcm2712Start(
     // electrical interference. Pi 5 cannot use the older chip's setup for this,
     // so keep the current clock settings and report the unsupported request.
     if (firmware->Link.EnableSsc) {
-        WARNING("BCM2712 PCIe segment %u: spread-spectrum clocking is unsupported", firmware->Segment);
+        WARNING("__Bcm2712Start: segment %u spread-spectrum clocking is unsupported", firmware->Segment);
     }
 
     // Identify the controller as a bridge connecting PCI buses. Device discovery
@@ -1268,18 +1215,14 @@ __Bcm2712Start(
         return status;
     }
 
-    status = __Bcm2712DisableSleep(bus);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Set the host's bus number, the bus directly behind it, and the highest
-    // allowed bus number so configuration requests reach the right devices.
+    // Disable CLKREQ# inputs before releasing reset and training the link.
+    // Setting clock-request or reference-clock override bits before link-up
+    // breaks the reference driver's BCM2712 link-training sequence.
     status = BcmPciUpdate(
         bus,
-        BCM_PCIE_BUS_NUMBERS,
-        BCM_PCIE_BUS_NUMBERS_MASK,
-        buses
+        BCM2712_HARD_DEBUG,
+        BCM2712_DEBUG_CLOCK_MASK,
+        BCM_PCIE_DISABLED
     );
     if (status != OS_EOK) {
         return status;
@@ -1301,6 +1244,64 @@ __Bcm2712Start(
     // access becomes available only when the electrical connection and data
     // transfer are both ready.
     BcmPciDelay(BCM_PCIE_RESET_CONFIG_WAIT_MS);
+    return OS_EOK;
+}
+
+/**
+ * @brief Configure Pi 5 clock-request handling after the PCIe link is up.
+ *
+ * Firmware selects one of three policies through brcm,clkreq-mode. Omitting
+ * the property selects "default", which RP1 uses:
+ * - "default": enable L1 substate clock control in HARD_DEBUG and keep L1SS
+ *   capabilities visible for wired endpoints such as RP1.
+ * - "no-l1ss": enable bidirectional CLKREQ# in HARD_DEBUG and hide L1SS in
+ *   ROOT_CAPABILITY.
+ * - "safe": drive the reference clock unconditionally in HARD_DEBUG and hide
+ *   L1SS in ROOT_CAPABILITY for connectors where CLKREQ# may be unconnected.
+ */
+static oserr_t
+__Bcm2712ConfigureLink(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    const char* mode = firmware->Link.ClkreqMode;
+    uint32_t    clockBits;
+    oserr_t     status;
+
+    if (mode == NULL || strcmp(mode, "default") == 0) {
+        return BcmPciUpdate(
+            bus,
+            BCM2712_HARD_DEBUG,
+            BCM2712_DEBUG_CLOCK_MASK,
+            BCM_PCIE_DEBUG_L1SS_ENABLE
+        );
+    }
+
+    if (strcmp(mode, "no-l1ss") == 0) {
+        clockBits = BCM_PCIE_DEBUG_CLKREQ_ENABLE;
+    } else {
+        clockBits = BCM2712_DEBUG_CLOCK_ALWAYS_ON;
+    }
+
+    status = BcmPciUpdate(
+        bus,
+        BCM2712_ROOT_CAPABILITY,
+        BCM2712_ROOT_CAP_L1SS_MASK,
+        BCM2712_ROOT_CAP_L1SS_DISABLED
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = BcmPciUpdate(
+        bus,
+        BCM2712_HARD_DEBUG,
+        BCM2712_DEBUG_CLOCK_MASK,
+        clockBits
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
     return OS_EOK;
 }
 
@@ -1366,5 +1367,6 @@ const struct BcmPciVariant g_bcm2712PciVariant = {
     .Prepare = __Bcm2712Prepare,
     .ProgramInbound = __Bcm2712Inbound,
     .Start = __Bcm2712Start,
+    .ConfigureLink = __Bcm2712ConfigureLink,
     .Stop = __Bcm2712Stop
 };

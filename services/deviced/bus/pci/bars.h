@@ -33,7 +33,7 @@ struct FdtPciHost;
 
 enum PciBarState {
     PciBarAbsent,        // No resource size was reported.
-    PciBarUnassigned,    // A resource exists, but its bus address is zero.
+    PciBarUnassigned,    // A resource exists, but has no address yet (it was probed as 0).
     PciBarAssigned,      // The bus range has a valid CPU address.
     PciBarOutsideWindow, // The host could not translate the bus range.
     PciBarInvalid        // The BAR encoding or address range is invalid.
@@ -107,6 +107,31 @@ PciDescribeBar(
     _Out_ struct PciBar*  bar);
 
 /**
+ * @brief Describes a BAR that deviced has just written an address to.
+ *
+ * Works like PciDescribeBar, except that bus address 0 is a real address
+ * here. A BAR reads 0 after reset, so PciDescribeBar must treat a probed 0 as
+ * unassigned. When deviced writes 0 itself, the BAR does decode bus address 0.
+ * The RP1 node in the BCM2712 device trees expects RP1's peripheral BAR there.
+ *
+ * @param host PCI host whose windows are used for translation.
+ * @param space Resource type: PCI I/O, 32-bit memory, or 64-bit memory.
+ * @param attributes PCI BAR flags associated with the range.
+ * @param address Bus address that was written to the BAR. May be 0.
+ * @param size Length of the resource in bytes.
+ * @param bar Receives the range, CPU address and state.
+ * @return None.
+ */
+__EXTERN void
+PciDescribeAssignedBar(
+    _In_  struct PciHost* host,
+    _In_  uint32_t        space,
+    _In_  uint32_t        attributes,
+    _In_  uint64_t        address,
+    _In_  uint64_t        size,
+    _Out_ struct PciBar*  bar);
+
+/**
  * @brief Logs warnings for BARs that cannot be used.
  *
  * Checks all six entries. Unassigned, invalid and out-of-window BARs produce
@@ -147,13 +172,21 @@ PciRegisterBars(
     _In_ const struct PciBar bars[PCI_BAR_COUNT]);
 
 /**
- * @brief Assigns addresses to BARs that have not been assigned yet. This must be
- * called after the host has been fully scanned, and before anything on it is
- * published.
+ * @brief Assigns addresses to BARs that are unassigned or lie outside the host
+ * windows. This must be called after the host has been fully scanned, and
+ * before anything on it is published.
  *
  * Addresses are taken from the firmware windows of the host and from the ranges
  * that bridges already forward. Ranges used by already assigned BARs and by
- * sibling bridge windows are left out, so new addresses never overlap them. If
+ * sibling bridge windows are left out, so new addresses never overlap them.
+ * BARs whose initial value falls outside the host windows (such as 32-bit BARs
+ * left holding their size-probe masks against BCM2712's 0xfffffffc window) are
+ * reassigned the same way as zeroed BARs and do not block placement inside a
+ * window. Each window is filled from its lowest address, and bus address 0 is
+ * used when a window starts there. The BARs of one device are placed largest
+ * first (the lowest BAR number first for equal sizes), as Linux does. Device
+ * trees written for Linux can depend on that order. The RP1 node of the
+ * BCM2712 trees expects BAR1 at bus address 0 and BAR2 right after it. If
  * an assignment fails, the ones that succeeded before it stay in the inventory,
  * which makes it safe for startup to retry. Hosts with no firmware description
  * keep their existing resource policy. If a failed write cannot be rolled back,

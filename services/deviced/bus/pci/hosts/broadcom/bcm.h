@@ -36,10 +36,12 @@ struct __Bcm2712ResetMapping;
  * Validate checks firmware settings before any controller writes. Prepare
  * resets the controller and sets up its electrical interface (PHY).
  * ProgramInbound sets the address ranges that devices can use to reach system
- * memory or registers. Start applies connection settings and allows the
- * connected device to start. Stop must also handle an incomplete Prepare and
- * preserve unfinished resources on error so it can be called again.
- * RegisterLength is in bytes; ConfigIndex and ConfigData are register offsets
+ * memory or registers. Start applies pre-reset connection settings and allows
+ * the connected device to start. ConfigureLink applies chip-specific clock
+ * settings after the device has left reset and the link is up. Stop must also
+ * handle an incomplete Prepare and preserve unfinished resources on error so
+ * it can be called again.
+ * RegisterLength is in bytes. ConfigIndex and ConfigData are register offsets
  * used to select a PCI device and access its configuration.
  */
 struct BcmPciVariant {
@@ -59,6 +61,9 @@ struct BcmPciVariant {
         _In_ const struct FdtPciHost* firmware,
         _In_ unsigned int            dmaOrder);
     oserr_t (*Start)(
+        _In_ PciHost_t*               bus,
+        _In_ const struct FdtPciHost* firmware);
+    oserr_t (*ConfigureLink)(
         _In_ PciHost_t*               bus,
         _In_ const struct FdtPciHost* firmware);
     oserr_t (*Stop)(

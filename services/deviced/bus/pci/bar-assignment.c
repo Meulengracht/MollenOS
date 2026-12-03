@@ -15,9 +15,12 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Assigns addresses to the BARs (base address registers) that firmware left
- * without one, from the address windows of the host (PciAssignHostBars). It
- * runs after the host has been scanned and before anything on it is published.
- * Declared in bars.h.
+ * without one or placed outside the host windows, from the address windows of
+ * the host (PciAssignHostBars). It runs after the host has been scanned and
+ * before anything on it is published. Declared in bars.h.
+ *
+ * Bus address 0 is a valid place for a BAR. A BAR also reads 0 after reset, so
+ * only the BAR state (enum PciBarState) tells whether it was assigned.
  */
 
 #include <bus/pci/bars.h>
@@ -33,6 +36,15 @@ struct __PciAddressRange {
 
 // A range whose base lies above its limit holds no addresses.
 #define PCI_ADDRESS_RANGE_EMPTY ((struct __PciAddressRange){ .Base = 1, .Limit = 0 })
+
+// What the search for used ranges found for one candidate address range.
+// Limit is the highest last address of the ranges that overlap the candidate,
+// and is only valid when Found is set. The candidate can start at bus address
+// 0, so Limit can't use "one below the candidate" to mean "nothing found".
+struct __PciOverlap {
+    int      Found;
+    uint64_t Limit;
+};
 
 // The three forwarding windows of a PCI-to-PCI bridge.
 enum __PciBridgeWindow {
@@ -103,42 +115,70 @@ __OnDevicePath(
     return 0;
 }
 
-static void
-__SkipRange(
-    _In_    uint64_t  base,
-    _In_    uint64_t  limit,
-    _In_    uint64_t  address,
-    _In_    uint64_t  size,
-    _InOut_ uint64_t* last)
+// Tells whether a BAR needs an address from the host windows. A BAR reads 0
+// after reset (PciBarUnassigned), or holds a value outside the host windows
+// (PciBarOutsideWindow, such as RP1's 0xffffc000, 0xffc00000 and 0xffff0000
+// masks against the 0xfffffffc window on BCM2712).
+static int
+__BarNeedsAddress(
+    _In_ const struct PciBar* bar)
 {
-    if (base <= limit && address <= limit && base <= address + size - 1 && limit > *last) {
-        *last = limit;
+    return bar->Size != 0 &&
+        (bar->State == PciBarUnassigned || bar->State == PciBarOutsideWindow);
+}
+
+// Tells whether a BAR decodes a bus range that a new BAR must stay out of.
+// Absent BARs and BARs waiting for an address hold no range. Every other
+// state has an address, even when the BAR can't be used.
+static int
+__BarHoldsRange(
+    _In_ const struct PciBar* bar)
+{
+    return bar->Size != 0 && bar->State != PciBarAbsent && !__BarNeedsAddress(bar);
+}
+
+// Records the used range base..limit in overlap if it overlaps the candidate
+// range of size bytes at address.
+static void
+__AddOverlap(
+    _In_    uint64_t             base,
+    _In_    uint64_t             limit,
+    _In_    uint64_t             address,
+    _In_    uint64_t             size,
+    _InOut_ struct __PciOverlap* overlap)
+{
+    if (base > limit || address > limit || base > address + size - 1) {
+        return;
+    }
+    if (!overlap->Found || limit > overlap->Limit) {
+        overlap->Found = 1;
+        overlap->Limit = limit;
     }
 }
 
 static void
-__FindConflict(
-    _In_    PciDevice_t* root,
-    _In_    PciDevice_t* target,
-    _In_    int          io,
-    _In_    uint64_t     address,
-    _In_    uint64_t     size,
-    _InOut_ uint64_t*    last)
+__FindOverlap(
+    _In_    PciDevice_t*         root,
+    _In_    PciDevice_t*         target,
+    _In_    int                  io,
+    _In_    uint64_t             address,
+    _In_    uint64_t             size,
+    _InOut_ struct __PciOverlap* overlap)
 {
 
     for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
         const struct PciBar* bar = &root->Resources.Bars[i];
-        if (bar->BusAddress == 0 || bar->Size == 0 || (bar->Space == PciAddressIo) != io) {
+        if (!__BarHoldsRange(bar) || (bar->Space == PciAddressIo) != io) {
             continue;
         }
-        
+
         // Even an unusable assigned BAR must not be overlapped by a new range.
-        __SkipRange(
+        __AddOverlap(
             bar->BusAddress,
             bar->Size - 1 > UINT64_MAX - bar->BusAddress ? UINT64_MAX : bar->BusAddress + bar->Size - 1,
             address,
             size,
-            last
+            overlap
         );
     }
 
@@ -149,12 +189,12 @@ __FindConflict(
         for (unsigned int i = io ? __PciBridgeWindowIo : __PciBridgeWindowMemory;
              i <= (io ? __PciBridgeWindowIo : __PciBridgeWindowPrefetchable); i++) {
             range = __BridgeRange(root, i);
-            __SkipRange(range.Base, range.Limit, address, size, last);
+            __AddOverlap(range.Base, range.Limit, address, size, overlap);
         }
     }
 
     foreach (element, &root->Children) {
-        __FindConflict(element->value, target, io, address, size, last);
+        __FindOverlap(element->value, target, io, address, size, overlap);
     }
 }
 
@@ -168,9 +208,9 @@ __FindBarAddress(
     const struct PciAddressWindow* window;
     struct __PciAddressRange       range;
     struct __PciAddressRange       bridgeRange;
+    struct __PciOverlap            overlap;
     PciDevice_t*                   parent;
     uint64_t                       address;
-    uint64_t                       last;
     unsigned int                   i;
     enum __PciBridgeWindow         kind;
     int                            io = bar->Space == PciAddressIo;
@@ -230,26 +270,28 @@ __FindBarAddress(
             }
         }
 
-        // Address zero remains the unassigned encoding in the device inventory.
-        address = range.Base ? range.Base : bar->Size;
+        // Start at the bottom of the window, which can be bus address 0.
+        // __BarHoldsRange decides from the BAR state which BARs are in the way.
+        address = range.Base;
         while (address <= range.Limit && bar->Size - 1 <= UINT64_MAX - address) {
             address = (address + bar->Size - 1) & ~(bar->Size - 1);
-            
+
             if (address > range.Limit || bar->Size - 1 > range.Limit - address) {
                 break;
             }
 
-            last = address - 1;
-            __FindConflict(device->Host->RootDevice, device, io, address, bar->Size, &last);
-            if (last < address) {
+            overlap = (struct __PciOverlap){ 0 };
+            __FindOverlap(device->Host->RootDevice, device, io, address, bar->Size, &overlap);
+            if (!overlap.Found) {
                 *addressOut = address;
                 return OS_EOK;
             }
-            if (last == UINT64_MAX) {
+            if (overlap.Limit == UINT64_MAX) {
                 break;
             }
 
-            address = last + 1;
+            // Try again right after the highest range in the way.
+            address = overlap.Limit + 1;
         }
     }
 
@@ -298,7 +340,7 @@ __ProgramBar(
         return OS_EINVALPARAMS;
     }
     
-    PciDescribeBar(host, bar->Space, bar->Attributes, address, bar->Size, &assigned);
+    PciDescribeAssignedBar(host, bar->Space, bar->Attributes, address, bar->Size, &assigned);
     if (assigned.State != PciBarAssigned) {
         ERROR("PCI %u:%u:%u.%u BAR%u address 0x%llx cannot be used (state %u)",
             host->Identification.Segment, device->Bus, device->Slot, device->Function, index,
@@ -393,7 +435,7 @@ __ReportPlacementTree(
 {
     for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
         const struct PciBar* bar = &device->Resources.Bars[i];
-        if (bar->BusAddress == 0 || bar->Size == 0) {
+        if (!__BarHoldsRange(bar)) {
             continue;
         }
 
@@ -456,20 +498,43 @@ __ReportBarPlacement(
     __ReportPlacementTree(device->Host->RootDevice, device);
 }
 
+// Returns the number of the largest BAR of device that still needs a usable
+// address, or PCI_BAR_COUNT when every BAR has one. For equal sizes the lowest
+// number wins.
+static unsigned int
+__LargestUnassignedBar(
+    _In_ PciDevice_t* device)
+{
+    unsigned int largest = PCI_BAR_COUNT;
+
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+        if (!__BarNeedsAddress(&device->Resources.Bars[i])) {
+            continue;
+        }
+        if (largest == PCI_BAR_COUNT || device->Resources.Bars[i].Size > device->Resources.Bars[largest].Size) {
+            largest = i;
+        }
+    }
+    return largest;
+}
+
 static oserr_t
 __AssignDeviceBars(
     _In_ PciDevice_t* device)
 {
-    oserr_t status;
-    int     changed = 0;
+    oserr_t      status;
+    unsigned int i;
+    int          changed = 0;
 
-    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+    // Place the largest BAR first. Each window fills from its lowest address,
+    // so the largest BAR gets the lowest free address, and the smaller BARs
+    // follow it with little space lost to alignment. This is the layout the
+    // RP1 node in the BCM2712 trees expects (BAR1 at 0, BAR2 at 0x400000).
+    // A successful placement marks the BAR assigned, so the next pass picks
+    // the next one.
+    for (i = __LargestUnassignedBar(device); i != PCI_BAR_COUNT; i = __LargestUnassignedBar(device)) {
         uint64_t address;
-        
-        if (device->Resources.Bars[i].State != PciBarUnassigned) {
-            continue;
-        }
-        
+
         status = __FindBarAddress(device, &device->Resources.Bars[i], &address);
         if (status != OS_EOK) {
             __ReportBarPlacement(device, i);
@@ -489,7 +554,7 @@ __AssignDeviceBars(
     }
 
     if (changed && device->Handler != NULL && device->Attachment == NULL) {
-        // An early attachment may have failed because its BAR was unassigned.
+        // An early attachment may have failed before the BARs got usable addresses.
         device->AttachmentStatus = OS_EBUSY;
     }
 

@@ -714,6 +714,172 @@ __BcmBridgeWindow(
     return OS_EOK;
 }
 
+// Clears active link power-saving selections (ASPM) in the root port's link
+// control word after device reset has finished. Device drivers do not yet
+// coordinate link power saving with the host.
+static oserr_t
+__BcmDisableActiveAspm(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    uint16_t linkControl;
+    oserr_t  status;
+
+    linkControl = (uint16_t)DeviceIoRead(
+        &bus->IoSpace,
+        BCM_PCIE_LINK_CONTROL,
+        sizeof(uint16_t)
+    );
+    if (linkControl == UINT16_MAX) {
+        ERROR("__BcmDisableActiveAspm: segment %u link control register is inaccessible",
+            firmware->Segment);
+        return OS_EUNKNOWN;
+    }
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_LINK_CONTROL,
+        linkControl & ~BCM_PCIE_LINK_CONTROL_ASPM_MASK,
+        sizeof(uint16_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Enables Configuration Request Retry Status (CRS) visibility when the root
+// port supports it. Device reset clears root control, so this runs after
+// reset release and link-up.
+static oserr_t
+__BcmEnableCrsVisibility(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    uint16_t capabilities;
+    uint16_t rootControl;
+    oserr_t  status;
+
+    capabilities = (uint16_t)DeviceIoRead(
+        &bus->IoSpace,
+        BCM_PCIE_ROOT_CAPABILITIES,
+        sizeof(uint16_t)
+    );
+    if (capabilities == UINT16_MAX || !(capabilities & BCM_PCIE_ROOT_CAP_CRS_VISIBLE)) {
+        return OS_EOK;
+    }
+
+    rootControl = (uint16_t)DeviceIoRead(
+        &bus->IoSpace,
+        BCM_PCIE_ROOT_CONTROL,
+        sizeof(uint16_t)
+    );
+    if (rootControl == UINT16_MAX) {
+        ERROR("__BcmEnableCrsVisibility: segment %u root control register is inaccessible",
+            firmware->Segment);
+        return OS_EUNKNOWN;
+    }
+
+    status = BcmPciWrite(
+        bus,
+        BCM_PCIE_ROOT_CONTROL,
+        rootControl | BCM_PCIE_ROOT_CONTROL_CRS_VISIBLE,
+        sizeof(uint16_t)
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+    return OS_EOK;
+}
+
+// Programs the root port's primary, secondary and subordinate bus numbers and
+// checks that hardware kept them. On BCM2712, holding the device in reset also
+// resets this Type-1 header register, so it must be set after link-up before
+// the PCI scanner reads the secondary bus number.
+static oserr_t
+__BcmSetBusNumbers(
+    _In_ PciHost_t*               bus,
+    _In_ const struct FdtPciHost* firmware)
+{
+    uint32_t buses;
+    uint32_t observed;
+    oserr_t  status;
+
+    buses = firmware->BusStart |
+            ((uint32_t)(firmware->BusStart + 1) << BCM_PCIE_SECONDARY_BUS_SHIFT) |
+            ((uint32_t)firmware->BusEnd << BCM_PCIE_SUBORDINATE_BUS_SHIFT);
+
+    status = BcmPciUpdate(
+        bus,
+        BCM_PCIE_BUS_NUMBERS,
+        BCM_PCIE_BUS_NUMBERS_MASK,
+        buses
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    observed = (uint32_t)DeviceIoRead(
+        &bus->IoSpace,
+        BCM_PCIE_BUS_NUMBERS,
+        sizeof(uint32_t)
+    );
+    if (observed == BCM_PCIE_READ_FAILED ||
+        (observed & BCM_PCIE_BUS_NUMBERS_MASK) != buses) {
+        ERROR("__BcmSetBusNumbers: segment %u bus number setup failed: requested=0x%06x observed=0x%08x",
+            firmware->Segment, buses, observed);
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
+// Configures root-port registers that device reset clears or that must wait
+// until link training finishes:
+// 1. Apply the chip's post-link clock-request settings (Variant->ConfigureLink).
+// 2. Clear active ASPM modes (__BcmDisableActiveAspm).
+// 3. Enable CRS software visibility (__BcmEnableCrsVisibility).
+// 4. Program and verify primary/secondary/subordinate bus numbers (__BcmSetBusNumbers).
+// 5. Program bridge windows and enable memory/bus-master forwarding (__BcmBridgeWindow).
+static oserr_t
+__BcmConfigureRootPort(
+    _In_ PciHost_t*               bus,
+    _In_ struct BcmPciHost*       controller,
+    _In_ const struct FdtPciHost* firmware)
+{
+    oserr_t status;
+
+    status = controller->Variant->ConfigureLink(bus, firmware);
+    if (status != OS_EOK) {
+        ERROR("__BcmConfigureRootPort Variant->ConfigureLink failed: %u", status);
+        return status;
+    }
+
+    status = __BcmDisableActiveAspm(bus, firmware);
+    if (status != OS_EOK) {
+        ERROR("__BcmConfigureRootPort __BcmDisableActiveAspm failed: %u", status);
+        return status;
+    }
+
+    status = __BcmEnableCrsVisibility(bus, firmware);
+    if (status != OS_EOK) {
+        ERROR("__BcmConfigureRootPort __BcmEnableCrsVisibility failed: %u", status);
+        return status;
+    }
+
+    status = __BcmSetBusNumbers(bus, firmware);
+    if (status != OS_EOK) {
+        ERROR("__BcmConfigureRootPort __BcmSetBusNumbers failed: %u", status);
+        return status;
+    }
+
+    status = __BcmBridgeWindow(bus, firmware);
+    if (status != OS_EOK) {
+        ERROR("__BcmConfigureRootPort __BcmBridgeWindow failed: %u", status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 // Turns off all four outbound windows. Stops at the first failed write.
 static oserr_t
 __BcmClearOutbound(
@@ -937,13 +1103,13 @@ __BcmStartLink(
     // twenty 5 ms waits for the link to start before failing setup.
     for (attempt = 0; attempt <= BCM_PCIE_LINK_POLL_ATTEMPTS; attempt++) {
         if (BcmPciLinkUp(bus)) {
-            // On the Pi 4 the reset clears the forwarding we programmed earlier,
-            // and then BAR0 cannot be placed. So the bridge windows are set up
-            // after the link is up, and the command bits are checked before we
-            // allow configuration access.
-            status = __BcmBridgeWindow(bus, firmware);
+            // Device reset clears non-sticky Type-1 configuration registers on
+            // the root port (command, bus numbers, bridge windows, link control,
+            // and root control), and Pi 5 clock-request settings must wait for
+            // link training to complete. Configure and verify them now before
+            // allowing configuration access.
+            status = __BcmConfigureRootPort(bus, controller, firmware);
             if (status != OS_EOK) {
-                ERROR("__BcmStartLink __BcmBridgeWindow failed: %u", status);
                 return status;
             }
 
