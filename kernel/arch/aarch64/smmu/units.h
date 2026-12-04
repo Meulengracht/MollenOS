@@ -23,6 +23,7 @@
 #define __ARM_SMMU_UNITS_H__
 
 #include <os/osdefs.h>
+#include <dma/iommu.h>
 
 /**
  * @brief Decodes the ACPI IORT once and probes every SMMU unit that may be started.
@@ -70,5 +71,32 @@ ArmSMMUUnitsPending(void);
  */
 KERNELABI void KERNELAPI
 ArmSMMUUnitsStart(void);
+
+/**
+ * @brief Finds the started SMMU unit that translates the DMA of one PCI function.
+ *
+ * Never blocks. Call ArchIommuWaitStarted first, or a unit that is still
+ * starting is reported as not started. The route uses the decoded IORT: the
+ * PCI root that covers the function maps its requester ID to a stream ID on
+ * one unit. The route is refused when:
+ * - the IORT gives the function more than one stream ID,
+ * - the PCI root does not keep device DMA coherent with the CPU caches,
+ * - firmware holds the stream ID (IORT RMR), or
+ * - the unit was not started.
+ *
+ * @param segment     PCI segment group of the function.
+ * @param requesterId PCI requester ID: bus in bits 15:8, device and function
+ *                    in bits 7:0.
+ * @param routeOut    Receives the route on success. Unchanged on failure.
+ * @return OS_EOK on success. OS_EINVALPARAMS if routeOut is NULL. OS_ENOENT
+ *         if no SMMU translates for the function, also when no IORT was
+ *         decoded. OS_ENOTSUPPORTED or another error from the IORT lookup if
+ *         the route is refused.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsResolvePci(
+    _In_  uint32_t         segment,
+    _In_  uint16_t         requesterId,
+    _Out_ DMAIOMMURoute_t* routeOut);
 
 #endif //!__ARM_SMMU_UNITS_H__

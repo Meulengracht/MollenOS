@@ -161,6 +161,20 @@ DMAIOMMUUnitCheck(
 }
 
 oserr_t
+DMAIOMMUUnitGetAddressLimit(
+    _In_  DMAIOMMUUnit_t* unit,
+    _Out_ uint64_t*       limitOut)
+{
+    if (unit == NULL || limitOut == NULL) {
+        ERROR("DMAIOMMUUnitGetAddressLimit: missing unit %p or output %p", (void*)unit, (void*)limitOut);
+        return OS_EINVALPARAMS;
+    }
+
+    *limitOut = unit->Config.AddressLimit;
+    return OS_EOK;
+}
+
+oserr_t
 DMAIOMMUUnitDestroy(
     _InOut_ DMAIOMMUUnit_t** unit)
 {

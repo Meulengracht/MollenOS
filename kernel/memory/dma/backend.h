@@ -324,6 +324,21 @@ DMAIOMMUUnitCheck(
     _In_ DMAIOMMUUnit_t* unit);
 
 /**
+ * @brief Reads the highest device address (IOVA) that the unit can translate.
+ *
+ * The value is DMAIOMMUUnitConfig_t.AddressLimit from DMAIOMMUUnitCreate. It
+ * never changes afterwards, so no lock is taken.
+ *
+ * @param unit     IOMMU unit to inspect.
+ * @param limitOut Receives the inclusive limit.
+ * @return OS_EOK, or OS_EINVALPARAMS if unit or limitOut is NULL.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAIOMMUUnitGetAddressLimit(
+    _In_  DMAIOMMUUnit_t* unit,
+    _Out_ uint64_t*       limitOut);
+
+/**
  * @brief Frees an IOMMU unit once no address space uses it.
  *
  * The backend's own hardware resources stay with the caller that created them.

@@ -17,8 +17,9 @@
  * Boot-time IOMMU hooks for AArch64 (dma/iommu.h). With VALI_ARM64_SMMU,
  * discovery decodes the IORT and probes the SMMU units that may be started,
  * and the iommu-start thread starts them (smmu/units.c). Progress is kept in
- * the shared start state of memory/dma/iommu-start.c. No PCI function has a
- * route yet. Without the option, discovery and start do nothing.
+ * the shared start state of memory/dma/iommu-start.c. A PCI function behind a
+ * started unit has a route. Without the option, discovery and start do
+ * nothing and no PCI function has a route.
  */
 
 #include <debug.h>
@@ -132,6 +133,10 @@ ArchIommuResolvePci(
         return OS_EINVALPARAMS;
     }
 
-    TRACE("ArchIommuResolvePci: %u:%04x has no started SMMU unit", segment, requesterId);
+#if defined(VALI_ARM64_SMMU)
+    return ArmSMMUUnitsResolvePci(segment, requesterId, routeOut);
+#else
+    TRACE("ArchIommuResolvePci: %u:%04x has no started SMMU unit in this build", segment, requesterId);
     return OS_ENOTSUPPORTED;
+#endif
 }

@@ -97,7 +97,8 @@ ArchIommuWaitStarted(void);
  * @return OS_EOK on success. OS_EINVALPARAMS if routeOut is NULL. OS_ENOENT if
  *         no IOMMU translates for the function. OS_ENOTSUPPORTED if its unit
  *         was not started, its stream ID is held by firmware, firmware gives
- *         it more than one stream ID, or this build has no IOMMU support.
+ *         it more than one stream ID, its PCI root does not keep DMA coherent
+ *         with the CPU caches, or this build has no IOMMU support.
  */
 KERNELABI oserr_t KERNELAPI
 ArchIommuResolvePci(
