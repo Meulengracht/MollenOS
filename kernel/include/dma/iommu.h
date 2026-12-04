@@ -57,6 +57,19 @@ KERNELABI void KERNELAPI
 ArchIommuDiscover(void);
 
 /**
+ * @brief Begins the boot-time start of the IOMMU units that discovery accepted.
+ *
+ * Runs once on the boot core, right before the bootstrapper is spawned. When
+ * at least one unit waits to be started, this fixes the shared start deadline
+ * and creates a kernel thread that starts the units beside early userspace.
+ * Callers that need a started unit wait with ArchIommuWaitStarted. Does
+ * nothing when no unit waits. Failures are logged, the affected units stay
+ * unstarted, and the boot always continues.
+ */
+KERNELABI void KERNELAPI
+ArchIommuStart(void);
+
+/**
  * @brief Waits until the boot-time start of IOMMU units has finished.
  *
  * Call from thread context. Every caller shares one deadline, 10 seconds after

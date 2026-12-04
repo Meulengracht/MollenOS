@@ -15,10 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Boot-time IOMMU hooks for AArch64 (dma/iommu.h). With VALI_ARM64_SMMU,
- * discovery decodes the IORT and probes the SMMU units that may be started
- * (smmu/units.c). No unit is started yet, so no PCI function has a route, and
- * the shared start state in memory/dma/iommu-start.c says that no unit start
- * was begun. Without the option, discovery does nothing.
+ * discovery decodes the IORT and probes the SMMU units that may be started,
+ * and the iommu-start thread starts them (smmu/units.c). Progress is kept in
+ * the shared start state of memory/dma/iommu-start.c. No PCI function has a
+ * route yet. Without the option, discovery and start do nothing.
  */
 
 #include <debug.h>
@@ -26,6 +26,7 @@
 
 #include "../../../memory/dma/iommu-start.h"
 #if defined(VALI_ARM64_SMMU)
+#include <threading.h>
 #include "units.h"
 #endif
 
@@ -43,6 +44,74 @@ ArchIommuDiscover(void)
     }
 #else
     TRACE("ArchIommuDiscover: no SMMU unit is started in this build");
+#endif
+}
+
+#if defined(VALI_ARM64_SMMU)
+// Entry of the iommu-start thread. Finish is called after every unit record
+// is written. A caller that sees the finished state in the start wait then
+// also sees which units started.
+static void
+__StartUnits(
+    _In_ void* argument)
+{
+    oserr_t status;
+
+    _CRT_UNUSED(argument);
+
+    ArmSMMUUnitsStart();
+    status = DMAIOMMUStartFinish();
+    if (status != OS_EOK) {
+        ERROR("__StartUnits: recording that unit start finished failed: %u", status);
+    }
+}
+#endif
+
+void
+ArchIommuStart(void)
+{
+#if defined(VALI_ARM64_SMMU)
+    uuid_t  thread;
+    oserr_t status;
+    oserr_t finishStatus;
+
+    if (!ArmSMMUUnitsPending()) {
+        TRACE("ArchIommuStart: no SMMU unit waits to be started");
+        return;
+    }
+
+    // The order matters. Begin fixes the shared deadline and marks start as
+    // running before the thread exists, so the thread can never finish
+    // before start has begun.
+    status = DMAIOMMUStartBegin();
+    if (status != OS_EOK) {
+        ERROR("ArchIommuStart: unit start could not begin, no SMMU unit will be started: %u", status);
+        return;
+    }
+
+    status = ThreadCreate(
+        "iommu-start",
+        __StartUnits,
+        NULL,
+        THREADING_KERNELMODE,
+        UUID_INVALID,
+        0,
+        0,
+        &thread
+    );
+    if (status != OS_EOK) {
+        ERROR("ArchIommuStart: creating the iommu-start thread failed, no SMMU unit will be started: %u",
+              status);
+
+        // No thread will finish start, so finish it here. Otherwise every
+        // caller of ArchIommuWaitStarted would wait for the whole deadline.
+        finishStatus = DMAIOMMUStartFinish();
+        if (finishStatus != OS_EOK) {
+            ERROR("ArchIommuStart: recording that unit start finished failed: %u", finishStatus);
+        }
+    }
+#else
+    TRACE("ArchIommuStart: no SMMU unit is started in this build");
 #endif
 }
 

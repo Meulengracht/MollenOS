@@ -27,6 +27,12 @@ ArchIommuDiscover(void)
     TRACE("ArchIommuDiscover: x86 starts no IOMMU unit");
 }
 
+void
+ArchIommuStart(void)
+{
+    TRACE("ArchIommuStart: x86 starts no IOMMU unit");
+}
+
 oserr_t
 ArchIommuWaitStarted(void)
 {

@@ -26,22 +26,31 @@
 #include "v3/smmuv3.h"
 
 // Boot-time state of one SMMU unit from the discovery table.
-// SKIPPED: a start rule failed or probing failed. The unit stays as firmware
-//          set it up. This is the value until discovery has probed the unit.
-// PENDING: probed by SMMUv3UnitCreate and waiting to be started.
+// SKIPPED:      a start rule failed or probing failed. The unit stays as
+//               firmware set it up. This is the value until discovery has
+//               probed the unit.
+// PENDING:      probed by SMMUv3UnitCreate and waiting to be started.
+// STARTED:      SMMUv3UnitStart succeeded. The unit translates DMA.
+// START_FAILED: SMMUv3UnitStart failed. The unit keeps its partial hardware
+//               state until shutdown, and no device behind it gets DMA.
 enum __ArmSMMUBootUnitState {
     __ARM_SMMU_BOOT_UNIT_SKIPPED = 0,
-    __ARM_SMMU_BOOT_UNIT_PENDING
+    __ARM_SMMU_BOOT_UNIT_PENDING,
+    __ARM_SMMU_BOOT_UNIT_STARTED,
+    __ARM_SMMU_BOOT_UNIT_START_FAILED
 };
 
-// One unit from the discovery table. Unit is set only for a PENDING unit.
+// One unit from the discovery table. Unit is set from PENDING on.
 typedef struct __ArmSMMUBootUnit {
     enum __ArmSMMUBootUnitState State;
     SMMUv3Unit_t*               Unit;
 } __ArmSMMUBootUnit_t;
 
 // The decoded IORT, kept for the whole boot. It is written once on the boot
-// core before secondary cores and threads can read it.
+// core before secondary cores and threads can read it. The unit records are
+// written by discovery on the boot core and then by ArmSMMUUnitsStart on the
+// start thread. Other threads only read them after the start wait has seen
+// that start finished, so they need no lock.
 static ArmSMMUDiscovery_t* g_discovery;
 static __ArmSMMUBootUnit_t g_units[ARM_SMMU_MAX_UNITS];
 
@@ -169,4 +178,33 @@ ArmSMMUUnitsPending(void)
         }
     }
     return false;
+}
+
+void
+ArmSMMUUnitsStart(void)
+{
+    if (g_discovery == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {
+        __ArmSMMUBootUnit_t* record = &g_units[i];
+        uint64_t             registerBase = g_discovery->Units[i].RegisterBase;
+        oserr_t              startStatus;
+
+        if (record->State != __ARM_SMMU_BOOT_UNIT_PENDING) {
+            continue;
+        }
+
+        startStatus = SMMUv3UnitStart(record->Unit);
+        if (startStatus != OS_EOK) {
+            record->State = __ARM_SMMU_BOOT_UNIT_START_FAILED;
+            ERROR("ArmSMMUUnitsStart: starting the SMMU at %llx failed, devices behind it get no DMA: %u",
+                  (unsigned long long)registerBase, startStatus);
+            continue;
+        }
+
+        record->State = __ARM_SMMU_BOOT_UNIT_STARTED;
+        DEBUG("ArmSMMUUnitsStart: SMMU at %llx started", (unsigned long long)registerBase);
+    }
 }

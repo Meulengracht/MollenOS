@@ -51,9 +51,24 @@ ArmSMMUUnitsDiscover(void);
 /**
  * @brief Tells whether at least one probed unit waits to be started.
  *
+ * Call on the boot core before ArmSMMUUnitsStart runs.
+ *
  * @return true when ArmSMMUUnitsDiscover left at least one unit pending.
  */
 KERNELABI bool KERNELAPI
 ArmSMMUUnitsPending(void);
+
+/**
+ * @brief Starts every pending unit with SMMUv3UnitStart.
+ *
+ * Call once, in thread context, after ArmSMMUUnitsDiscover. Each unit is
+ * recorded as started or as failed. A unit that fails to start is logged and
+ * keeps its partial hardware state until shutdown, and the devices behind it
+ * get no DMA. The records are written before this returns. Other threads may
+ * read them once DMAIOMMUStartFinish has been called and they have seen that
+ * in DMAIOMMUStartWait.
+ */
+KERNELABI void KERNELAPI
+ArmSMMUUnitsStart(void);
 
 #endif //!__ARM_SMMU_UNITS_H__

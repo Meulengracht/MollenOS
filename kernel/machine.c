@@ -292,6 +292,11 @@ InitializeMachine(
         FATAL(FATAL_SCOPE_KERNEL, "SMMU-SELFTEST FAIL step=thread-create status=%u", oserr);
     }
 #else
+    // Start the IOMMU units that discovery accepted. The units start in a
+    // kernel thread beside early userspace, and the first call that needs a
+    // started unit waits for it, so the bootstrapper is not held back.
+    ArchIommuStart();
+
     // Start the bootstrap module if present
     SpawnBootstrapper();
 #endif
