@@ -137,6 +137,18 @@ enum DMATranslatedDomainState {
     DMATranslatedDomainClosing
 };
 
+// Whether a system call is working on a translated domain. System calls name
+// a domain by its ID, and this keeps two of them from working on one domain at
+// the same time.
+// Idle:    no system call uses the domain. A call may start.
+// Running: one system call uses the domain. Other calls get OS_EBUSY. A new
+//          domain starts here, so no other call can reach it before the call
+//          that creates it has finished.
+enum DMADomainCallState {
+    DMADomainCallIdle,
+    DMADomainCallRunning
+};
+
 // Hardware routing state for a domain's reserved hardware IDs.
 // Prepared:      IDs reserved in software. No hardware routes changed yet.
 // Connecting:    ConnectHardwareIDs is running (or failed partway through).
@@ -177,6 +189,11 @@ enum DMAConnectionState {
  * for this domain. It starts at zero, stops at UINT64_MAX and is never reset.
  * It decides which faults are logged and sent to the device manager. Hold
  * manager->Lock to read or change it.
+ *
+ * ID is the number that system calls use to name the domain, or 0 when no
+ * system call can reach it. It never changes. CallState tells whether a
+ * system call is working on the domain. Hold manager->Lock to read or change
+ * it.
  */
 struct DMATranslatedDomain {
     element_t                     Link;
@@ -198,6 +215,8 @@ struct DMATranslatedDomain {
     uint32_t                      DeviceCount;
     uuid_t*                       Devices;
     uint64_t                      FaultCount;
+    uint64_t                      ID;
+    enum DMADomainCallState       CallState;
 };
 
 /**
@@ -245,6 +264,8 @@ DMAConnectionDestroy(
  * without taking a handle reference on the service's security context lets the
  * service process exit and close this manager cleanly. CheckedFailureSequence
  * records the last completed IOMMU fault scan and can be read without Lock.
+ * NextDomainID is the next ID that DMAManagerAllocateDomainID hands out. It
+ * starts at 1, is protected by Lock, and an ID is never handed out twice.
  */
 typedef struct DMAManager {
     uuid_t                  ID;
@@ -256,6 +277,7 @@ typedef struct DMAManager {
     list_t                  PendingEvents;
     list_t                  Domains;
     uint32_t                DomainCount;
+    uint64_t                NextDomainID;
     atomic_uint             CheckedFailureSequence;
 } DMAManager_t;
 

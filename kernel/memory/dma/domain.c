@@ -178,6 +178,9 @@ __SharesHardwareID(
 // attachment. Hardware IDs only have meaning on one IOMMU unit, so they only
 // conflict with domains on the same unit.
 //
+// A nonzero domain ID names one domain for system calls, so it cannot be used
+// twice in one manager either.
+//
 // Closing domains still count here, because their IDs stay reserved until
 // destruction finishes. The lists are small and registration happens rarely, so
 // simple nested loops are fast enough. Returns OS_ECANCELLED if the manager is
@@ -195,6 +198,7 @@ __CheckDomainConflictsLocked(
         DMATranslatedDomain_t* domain = node->value;
 
         if (domain->RequesterGroup == added->RequesterGroup ||
+            (added->ID != 0 && domain->ID == added->ID) ||
             __SharesDevice(domain, added)) {
             return OS_EBUSY;
         }
@@ -267,6 +271,11 @@ __AllocateDomain(
     domain->AddressLimit = config->AddressLimit;
     domain->HardwareIDCount = config->HardwareIDCount;
     domain->DeviceCount = config->DeviceCount;
+    domain->ID = config->ID;
+
+    // The creating system call is working on the domain until it ends that
+    // call, so no other call can reach a domain that is still being set up.
+    domain->CallState = DMADomainCallRunning;
 
     // The hardware ID set comes first, followed by the device set.
     domain->HardwareIDs = (uint32_t*)(domain + 1);
@@ -436,6 +445,101 @@ DMATranslatedDomainCreate(
         ERROR("DMATranslatedDomainCreate: failure propagation failed: %u", propagationStatus);
     }
     return OS_EOK;
+}
+
+oserr_t
+DMAManagerAllocateDomainID(
+    _In_  DMAManager_t* manager,
+    _Out_ uint64_t*     idOut)
+{
+    if (manager == NULL || idOut == NULL) {
+        ERROR("DMAManagerAllocateDomainID: missing manager %p or output %p", (void*)manager, (void*)idOut);
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&manager->Lock);
+    if (manager->NextDomainID == UINT64_MAX) {
+        MutexUnlock(&manager->Lock);
+        ERROR("DMAManagerAllocateDomainID: manager %u has run out of domain IDs", manager->ID);
+        return OS_EOVERFLOW;
+    }
+
+    *idOut = manager->NextDomainID++;
+    MutexUnlock(&manager->Lock);
+    return OS_EOK;
+}
+
+oserr_t
+DMATranslatedDomainBeginCall(
+    _In_  DMAManager_t*           manager,
+    _In_  uint64_t                id,
+    _Out_ DMATranslatedDomain_t** domainOut)
+{
+    DMATranslatedDomain_t* found = NULL;
+    oserr_t                status;
+
+    if (manager == NULL || id == 0 || domainOut == NULL) {
+        ERROR("DMATranslatedDomainBeginCall: missing manager %p, ID %llu or output %p",
+              (void*)manager, (unsigned long long)id, (void*)domainOut);
+        return OS_EINVALPARAMS;
+    }
+
+    // The domain list only changes with both manager locks held, so Lock alone
+    // is enough to search it.
+    MutexLock(&manager->Lock);
+    foreach (node, &manager->Domains) {
+        DMATranslatedDomain_t* domain = node->value;
+
+        if (domain->ID == id) {
+            found = domain;
+            break;
+        }
+    }
+
+    if (found == NULL) {
+        status = OS_ENOENT;
+    } else if (found->CallState != DMADomainCallIdle) {
+        status = OS_EBUSY;
+    } else {
+        found->CallState = DMADomainCallRunning;
+        *domainOut = found;
+        status = OS_EOK;
+    }
+    MutexUnlock(&manager->Lock);
+
+    if (status != OS_EOK) {
+        WARNING("DMATranslatedDomainBeginCall: domain %llu of manager %u cannot be used: %u",
+                (unsigned long long)id, manager->ID, status);
+    }
+    return status;
+}
+
+oserr_t
+DMATranslatedDomainEndCall(
+    _In_ DMATranslatedDomain_t* domain)
+{
+    DMAManager_t* manager;
+    oserr_t       status = OS_EOK;
+
+    if (domain == NULL) {
+        ERROR("DMATranslatedDomainEndCall: missing domain");
+        return OS_EINVALPARAMS;
+    }
+
+    manager = domain->Manager;
+    MutexLock(&manager->Lock);
+    if (domain->CallState != DMADomainCallRunning) {
+        status = OS_EBUSY;
+    } else {
+        domain->CallState = DMADomainCallIdle;
+    }
+    MutexUnlock(&manager->Lock);
+
+    if (status != OS_EOK) {
+        ERROR("DMATranslatedDomainEndCall: no system call was working on domain %llu of manager %u",
+              (unsigned long long)domain->ID, manager->ID);
+    }
+    return status;
 }
 
 oserr_t

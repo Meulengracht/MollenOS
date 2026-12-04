@@ -56,8 +56,14 @@ DECL_STRUCT(DMATranslatedDomain);
  * AddressLimit is the highest device address any member may reach.
  * AddressSpace.Bounds.Last cannot exceed AddressLimit, and AddressLimit cannot
  * exceed the IOMMU unit's limit.
+ *
+ * ID is the number that system calls use to name the domain, taken from
+ * DMAManagerAllocateDomainID. Use 0 for a domain that no system call may
+ * reach, such as one that kernel code creates for itself. Two domains of one
+ * manager never share a nonzero ID.
  */
 typedef struct DMATranslatedDomainConfig {
+    uint64_t                  ID;
     uuid_t                    Host;
     uint64_t                  RequesterGroup;
     enum SHMDeviceCachePolicy CachePolicy;
@@ -103,6 +109,9 @@ typedef struct DMATranslatedAttachmentParameters {
  * @param unit      IOMMU unit that translates for these hardware IDs.
  * @param config    Domain devices, hardware IDs, limits, and IOVA settings.
  * @param domainOut Pointer to a NULL slot that receives the domain. Unchanged on failure.
+ * A domain with a nonzero ID starts as used by its creating system call, so
+ * DMATranslatedDomainBeginCall refuses it until DMATranslatedDomainEndCall.
+ *
  * @return OS_EOK on success, OS_EINVALPARAMS for invalid input, OS_EBUSY if an
  *         ID is already reserved or *domainOut is not NULL, OS_ENOTSUPPORTED if
  *         a list or the domain limit is exceeded, OS_EOVERFLOW if a size or
@@ -115,6 +124,64 @@ DMATranslatedDomainCreate(
     _In_    DMAIOMMUUnit_t*                    unit,
     _In_    const DMATranslatedDomainConfig_t* config,
     _InOut_ DMATranslatedDomain_t**            domainOut);
+
+/**
+ * @brief Hands out the next domain ID of a manager.
+ *
+ * IDs start at 1 and are never handed out twice, also when the domain that
+ * got an ID is never created. Takes manager->Lock, so call it with no manager
+ * lock held.
+ *
+ * @param manager Manager to take the ID from. The caller holds a reference.
+ * @param idOut   Receives the ID on success. Unchanged on failure.
+ * @return OS_EOK on success, OS_EINVALPARAMS for a NULL argument, or
+ *         OS_EOVERFLOW once the manager has run out of IDs.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAManagerAllocateDomainID(
+    _In_  DMAManager_t* manager,
+    _Out_ uint64_t*     idOut);
+
+/**
+ * @brief Finds a domain by its ID and marks it as used by one system call.
+ *
+ * System calls that name a domain by ID call this first and
+ * DMATranslatedDomainEndCall when they are done, so two of them never work on
+ * one domain at the same time. While the call is marked, only the call itself
+ * may destroy the domain, so the pointer stays valid. A call that destroyed
+ * the domain must not call DMATranslatedDomainEndCall.
+ *
+ * Takes manager->Lock, so call it with no manager lock held.
+ *
+ * @param manager   Manager that owns the domain. The caller holds a reference.
+ * @param id        Domain ID from DMAManagerAllocateDomainID.
+ * @param domainOut Receives the domain on success. Unchanged on failure.
+ * @return OS_EOK on success. OS_EINVALPARAMS for a NULL argument or ID 0.
+ *         OS_ENOENT if no domain of the manager has this ID. OS_EBUSY if a
+ *         system call is working on the domain. That includes a domain whose
+ *         creating call has not finished, and one that was left behind after
+ *         a failed cleanup.
+ */
+KERNELABI oserr_t KERNELAPI
+DMATranslatedDomainBeginCall(
+    _In_  DMAManager_t*           manager,
+    _In_  uint64_t                id,
+    _Out_ DMATranslatedDomain_t** domainOut);
+
+/**
+ * @brief Marks that the system call working on a domain is done with it.
+ *
+ * Pairs with DMATranslatedDomainBeginCall, or ends the creating call of a
+ * domain with a nonzero ID. Takes manager->Lock, so call it with no manager
+ * lock held.
+ *
+ * @param domain Domain that the calling system call is working on.
+ * @return OS_EOK on success, OS_EINVALPARAMS if domain is NULL, OS_EBUSY if
+ *         no system call was working on the domain.
+ */
+KERNELABI oserr_t KERNELAPI
+DMATranslatedDomainEndCall(
+    _In_ DMATranslatedDomain_t* domain);
 
 /**
  * @brief Routes every reserved hardware ID in the domain to its IOMMU address space.

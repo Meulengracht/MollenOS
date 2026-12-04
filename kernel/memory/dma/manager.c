@@ -167,6 +167,7 @@ __AllocateManager(
     manager->Registry.NextAttachmentID = 1;
     manager->Registry.NextRecoveryGroupID = 1;
     manager->Registry.NextBindingGeneration = 1;
+    manager->NextDomainID = 1;
     list_construct(&manager->Registry.Attachments);
     list_construct(&manager->Registry.Groups);
     list_construct(&manager->PendingEvents);
