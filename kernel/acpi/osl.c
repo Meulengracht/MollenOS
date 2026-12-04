@@ -210,7 +210,6 @@ void AcpiInitializeOsc(void)
 	/* Setup capabilities */
 	capabilities[ACPI_OSC_QUERY_INDEX] = ACPI_OSC_QUERY_ENABLE;
 	capabilities[ACPI_OSC_SUPPORT_INDEX] = ACPI_OSC_SUPPORT_SB_PR3_SUPPORT;
-    capabilities[ACPI_OSC_CONTROL_INDEX] = 0;
 
 	/* Haha we have like zero power management support, gg wp */
 
