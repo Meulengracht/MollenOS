@@ -216,22 +216,47 @@
 // UUID of the platform-wide _OSC. Not const, as AcpiUtConvertStringToUuid takes a char*.
 static char g_platformOscUuid[] = "0811B06E-4A27-44F9-8D60-3CBBC22E7B48";
 
-#define OSI_STRING_LENGTH_MAX 64        /* arbitrary */
-#define OSI_STRING_ENTRIES_MAX 16       /* arbitrary */
+/**
+ * _OSI (Operating System Interfaces):
+ * AML calls _OSI("name") to ask whether the OS supports an interface. ACPICA
+ * answers yes to the Windows version strings, so firmware takes the paths it
+ * takes for Windows. It answers no to the optional feature strings until the
+ * OS installs them. Only install a string when Vali handles the feature, or
+ * when the firmware change it asks for is safe without a driver.
+ *
+ * Left out on purpose:
+ *   "Processor Aggregator Device": firmware may then add an ACPI000C device and
+ *     ask the OS, through _PUR, to idle processors. Vali does not handle it
+ *     (see ACPI_OSC_SB_PAD).
+ *   "3.0 _SCP Extensions" and "3.0 Thermal Model": firmware then expects the
+ *     ACPI 3.0 thermal zone interface. Vali has no thermal zone support.
+ *   "Darwin": only Apple firmware asks for it. A yes makes the firmware expect
+ *     an OS that manages hardware such as Thunderbolt the way macOS does. With
+ *     the default no, Apple firmware takes its Windows paths.
+ */
+static const char* g_osiInterfaces[] = {
+    // Firmware may group devices under a module device (ACPI0004). The
+    // namespace scan treats it as a plain device and scans its children.
+    "Module Device",
 
-typedef struct OsiSetupEntry {
-	char    String[OSI_STRING_LENGTH_MAX];
-	uint8_t Enable;
-} OsiSetupEntry_t;
+    // Firmware may declare processors as Device(ACPI0007) instead of
+    // Processor(). The namespace scan handles both, and processors are
+    // found through the MADT.
+    "Processor Device",
 
-static OsiSetupEntry_t g_osiFeatures[OSI_STRING_ENTRIES_MAX] = {
-	{"Module Device", 1},
-	{"Processor Device", 1},
-	{"3.0 _SCP Extensions", 1},
-	{"Processor Aggregator Device", 1},
-    {"Linux-Dell-Video", 1},
-    {"Linux-Lenovo-NV-HDMI-Audio", 1},
-    {"Linux-HPI-Hybrid-Graphics", 1},
+    // Dell firmware then turns off runtime power-off (RTD3) for NVIDIA GPUs
+    // and keeps them powered. Vali has no GPU power management, so a
+    // powered GPU is the safe state.
+    "Linux-Dell-Video",
+
+    // Lenovo firmware then powers on the NVIDIA HDMI audio function, which
+    // it otherwise leaves off to save power.
+    "Linux-Lenovo-NV-HDMI-Audio",
+
+    // HP firmware then connects the external display outputs of some mobile
+    // workstations to the discrete GPU. Vali drives neither GPU, so this
+    // only keeps Vali on the firmware path HP tests with Linux.
+    "Linux-HPI-Hybrid-Graphics",
 };
 
 extern void AcpiUtConvertStringToUuid(char*, UINT8*);
@@ -239,21 +264,6 @@ extern void AcpiUtConvertStringToUuid(char*, UINT8*);
 /* Global ACPI Information */
 char *osc_uuid_str = "33DB4D5B-1FF7-401C-9657-7441C03DD766";
 char *osc_batt_uuid_str = "F18FC78B-0F15-4978-B793-53F833A1D35B";
-
-/* Interface Handlers */
-UINT32 AcpiOsi(ACPI_STRING InterfaceName, UINT32 Supported)
-{
-	if (!strcmp("Darwin", InterfaceName))
-	{
-		/* Apple firmware will behave poorly if it receives positive
-		 * answers to "Darwin" and any other OS. Respond positively
-		 * to Darwin and then disable all other vendor strings. */
-		AcpiUpdateInterfaces(ACPI_DISABLE_ALL_VENDOR_STRINGS);
-		Supported = ACPI_UINT32_MAX;
-	}
-
-	return Supported;
-}
 
 /**
  * @brief Evaluates _OSC once and copies the returned DWORDs into results.
@@ -477,75 +487,19 @@ AcpiInitializeOsc(void)
     TRACE("AcpiInitializeOsc: agreed support bits 0x%x", agreed);
 }
 
-/* Enable or Disable OSI Interface */
-void AcpiOsiSetup(const char *OsiString)
+/**
+ * @brief Installs the _OSI strings in g_osiInterfaces. AcpiInitialize calls it
+ * before AcpiEnableSubsystem, so the _INI methods see the installed strings.
+ */
+void
+AcpiOsiInstall(void)
 {
-	OsiSetupEntry_t *osi;
-	uint8_t Enable = 1;
-	int i;
-
-	if (*OsiString == '!')
-	{
-		/* Go to next char */
-		OsiString++;
-		
-		/* Disable all interfaces */
-		if (*OsiString == '*')
-		{
-			/* Update*/
-			AcpiUpdateInterfaces(ACPI_DISABLE_ALL_STRINGS);
-			
-			for (i = 0; i < OSI_STRING_ENTRIES_MAX; i++) 
-			{
-				osi = &g_osiFeatures[i];
-				osi->Enable = 0;
-			}
-			
-			return;
-		}
-
-		Enable = 0;
-	}
-	
-	for (i = 0; i < OSI_STRING_ENTRIES_MAX; i++) 
-	{
-		osi = &g_osiFeatures[i];
-		if (!strcmp(osi->String, OsiString))
-		{
-			osi->Enable = Enable;
-			break;
-		}
-		else if (osi->String[0] == '\0')
-		{
-			osi->Enable = Enable;
-			strncpy(osi->String, OsiString, OSI_STRING_LENGTH_MAX);
-			break;
-		}
-	}
-}
-
-/* Install OSI Interfaces */
-void AcpiOsiInstall(void)
-{
-	/* Variables */
-	ACPI_STATUS Status;
-	int i;
-	OsiSetupEntry_t *osi;
-	char *str;
-
-	/* Install ALL OSI Interfaces */
-	for (i = 0; i < OSI_STRING_ENTRIES_MAX; i++)
-	{
-		osi = &g_osiFeatures[i];
-		str = osi->String;
-
-		if (*str == '\0')
-			break;
-
-		if (osi->Enable)
-			Status = AcpiInstallInterface(str);
-		else {
-			Status = AcpiRemoveInterface(str);
-		}
-	}
+    for (size_t i = 0; i < SIZEOF_ARRAY(g_osiInterfaces); i++) {
+        // ACPICA copies the name, so the cast does not let it change the string.
+        ACPI_STATUS status = AcpiInstallInterface((ACPI_STRING)g_osiInterfaces[i]);
+        if (ACPI_FAILURE(status)) {
+            WARNING("AcpiOsiInstall: failed to install _OSI string \"%s\": %u",
+                    g_osiInterfaces[i], status);
+        }
+    }
 }

@@ -39,8 +39,6 @@ extern void   AcpiBusNotifyHandler(ACPI_HANDLE Device, UINT32 NotifyType, void *
 extern void   AcpiEventHandler(UINT32 EventType, ACPI_HANDLE Device, UINT32 EventNumber, void* Context);
 
 // OSI for acpi
-extern UINT32 AcpiOsi(ACPI_STRING InterfaceName, UINT32 Supported);
-extern void AcpiOsiSetup(const char *OsiString);
 extern void AcpiOsiInstall(void);
 
 // OSC for acpi
@@ -122,10 +120,6 @@ void AcpiInitialize(void)
 
     // Install the OSI strings that we respond to
     TRACE("AcpiInitialize initializing osi interface");
-    status = AcpiInstallInterfaceHandler(AcpiOsi);
-    if (ACPI_FAILURE(status)) {
-        FATAL(FATAL_SCOPE_KERNEL, "AcpiInitialize Failed AcpiInstallInterfaceHandler, %" PRIuIN "!", status);
-    }
     AcpiOsiInstall();
 
     // Install default handlers for acpi before EnableSubsystem if we want
