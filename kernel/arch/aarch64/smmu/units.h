@@ -1,0 +1,59 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Arm SMMU units in normal boots. Finds the SMMU units that the ACPI IORT
+ * describes, decides which of them may be started, and keeps them for the
+ * whole boot. See docs/iommu-patch-4b.md (B2 and B3).
+ */
+
+#ifndef __ARM_SMMU_UNITS_H__
+#define __ARM_SMMU_UNITS_H__
+
+#include <os/osdefs.h>
+
+/**
+ * @brief Decodes the ACPI IORT once and probes every SMMU unit that may be started.
+ *
+ * Runs on the boot core, before the ACPI device scan. A unit may be started
+ * when all of these hold:
+ * - It is an SMMUv3 unit.
+ * - At least one IORT mapping leads to it, and every mapping that does comes
+ *   from a PCI root complex node.
+ * - Firmware holds none of its stream IDs (IORT RMR node).
+ * - SMMUv3UnitCreate accepts it. Create maps the registers and reads the ID
+ *   registers, but writes no register and gives the unit no memory to read.
+ *
+ * Such a unit is kept as pending until it is started. Every other unit is
+ * logged and left as firmware set it up. The decoded IORT is kept for the
+ * whole boot.
+ *
+ * @return OS_EOK when the IORT was decoded, also when no unit may be started.
+ *         OS_ENOENT when firmware has no IORT. OS_EBUSY if discovery already
+ *         succeeded. Another error if the IORT could not be read or decoded.
+ *         No unit is pending after a failure.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsDiscover(void);
+
+/**
+ * @brief Tells whether at least one probed unit waits to be started.
+ *
+ * @return true when ArmSMMUUnitsDiscover left at least one unit pending.
+ */
+KERNELABI bool KERNELAPI
+ArmSMMUUnitsPending(void);
+
+#endif //!__ARM_SMMU_UNITS_H__

@@ -14,21 +14,36 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Boot-time IOMMU hooks for AArch64 (dma/iommu.h). No SMMU unit is started
- * from here yet, so discovery finds nothing to start and no PCI function has
- * a route. The wait uses the shared start state in memory/dma/iommu-start.c,
- * which says that no unit start was begun.
+ * Boot-time IOMMU hooks for AArch64 (dma/iommu.h). With VALI_ARM64_SMMU,
+ * discovery decodes the IORT and probes the SMMU units that may be started
+ * (smmu/units.c). No unit is started yet, so no PCI function has a route, and
+ * the shared start state in memory/dma/iommu-start.c says that no unit start
+ * was begun. Without the option, discovery does nothing.
  */
 
 #include <debug.h>
 #include <dma/iommu.h>
 
 #include "../../../memory/dma/iommu-start.h"
+#if defined(VALI_ARM64_SMMU)
+#include "units.h"
+#endif
 
 void
 ArchIommuDiscover(void)
 {
+#if defined(VALI_ARM64_SMMU)
+    oserr_t status;
+
+    // ArmSMMUUnitsDiscover logs each unit it skips. A failure here leaves every
+    // unit as firmware set it up, and the boot continues.
+    status = ArmSMMUUnitsDiscover();
+    if (status != OS_EOK && status != OS_ENOENT) {
+        ERROR("ArchIommuDiscover: SMMU discovery failed, no unit will be started: %u", status);
+    }
+#else
     TRACE("ArchIommuDiscover: no SMMU unit is started in this build");
+#endif
 }
 
 oserr_t
