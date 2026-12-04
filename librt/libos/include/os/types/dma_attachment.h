@@ -84,6 +84,78 @@ typedef struct OSDmaAttachmentId {
     uint64_t Value;
 } OSDmaAttachmentId_t;
 
+// Translated DMA domains (docs/iommu-patch-4b.md, B4). A domain is one IOMMU
+// address space that a set of devices shares. The device manager creates it,
+// registers its devices into it and destroys it. The kernel finds the IOMMU
+// unit and the hardware IDs for every requester by itself.
+#define DMA_REQUESTER_PCI      1U
+#define DMA_DOMAIN_MAX_MEMBERS 32U
+
+/**
+ * @brief One sender of DMA requests, as the bus names it.
+ *
+ * Kind must be DMA_REQUESTER_PCI. Segment is the PCI segment group. Id is the
+ * PCI requester ID: the bus number in bits 15:8, the device number in bits
+ * 7:3 and the function number in bits 2:0. Reserved must be 0.
+ */
+typedef struct OSDmaRequester {
+    uint32_t Kind;
+    uint32_t Segment;
+    uint32_t Id;
+    uint32_t Reserved;
+} OSDmaRequester_t;
+
+/**
+ * @brief Request to create and connect one translated DMA domain.
+ *
+ * Version must be DMA_ATTACHMENT_VERSION. Flags and Reserved must be 0. Host
+ * is the device manager ID of the host bridge or parent controller. The first
+ * RequesterCount entries of Requesters list every requester whose DMA goes
+ * through the domain, and the first DeviceCount entries of Devices list the
+ * device manager IDs that may register into it. Both counts must be 1 through
+ * DMA_DOMAIN_MAX_MEMBERS, neither list may hold duplicates, and unused entries
+ * must be 0. AddressLimit is the highest device address (inclusive) that any
+ * member may use. The kernel may lower it to fit the IOMMU unit and the PCI
+ * root.
+ */
+typedef struct OSDmaDomainParameters {
+    uint32_t         Version;
+    uint32_t         Flags;
+    uuid_t           Host;
+    uint32_t         RequesterCount;
+    uint32_t         DeviceCount;
+    uint32_t         Reserved;
+    uint64_t         AddressLimit;
+    OSDmaRequester_t Requesters[DMA_DOMAIN_MAX_MEMBERS];
+    uuid_t           Devices[DMA_DOMAIN_MAX_MEMBERS];
+} OSDmaDomainParameters_t;
+
+/**
+ * @brief Identifies one translated DMA domain inside a DMA manager.
+ * Zero is invalid, and IDs are never reused.
+ */
+typedef struct OSDmaDomainId {
+    uint64_t Value;
+} OSDmaDomainId_t;
+
+/**
+ * @brief Request to register one device of a translated domain.
+ *
+ * Version must be DMA_ATTACHMENT_VERSION. Device must be listed in the
+ * Devices of the domain named by Domain. ResetGroup is a nonzero key shared by
+ * devices that can only be reset together, as in OSDmaAttachmentParameters_t.
+ * AddressLimit is the highest device address (inclusive) that the device can
+ * use, and must not be above the domain's limit. The address ranges, the host,
+ * the requester group and the cache policy come from the domain.
+ */
+typedef struct OSDmaTranslatedAttachmentParameters {
+    uint32_t        Version;
+    uuid_t          Device;
+    OSDmaDomainId_t Domain;
+    uint64_t        ResetGroup;
+    uint64_t        AddressLimit;
+} OSDmaTranslatedAttachmentParameters_t;
+
 /**
  * @brief Event sent to the device manager when an attachment changes state.
  *

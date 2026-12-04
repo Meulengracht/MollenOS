@@ -59,6 +59,9 @@ DECL_STRUCT(OSDmaBindParameters);
 DECL_STRUCT(OSDmaBoundOpenParameters);
 DECL_STRUCT(OSDmaStopTicket);
 DECL_STRUCT(OSDmaBindingResult);
+DECL_STRUCT(OSDmaDomainParameters);
+DECL_STRUCT(OSDmaDomainId);
+DECL_STRUCT(OSDmaTranslatedAttachmentParameters);
 
 struct MemoryMappingParameters;
 struct SHMRegionRange;
@@ -187,6 +190,10 @@ extern oserr_t ScDmaAttachmentBind(uuid_t, const OSDmaBindParameters_t*, OSDmaBi
 extern oserr_t ScDmaAttachmentPrepareStop(uuid_t, const OSDmaAttachmentId_t*, OSDmaStopTicket_t*);
 extern oserr_t ScDmaAttachmentCompleteStop(uuid_t, const OSDmaStopTicket_t*);
 extern oserr_t ScDmaOpenBound(uuid_t, const OSDmaBoundOpenParameters_t*, uuid_t*);
+extern oserr_t ScDmaDomainCreate(uuid_t, const OSDmaDomainParameters_t*, OSDmaDomainId_t*);
+extern oserr_t ScDmaDomainDestroy(uuid_t, const OSDmaDomainId_t*);
+extern oserr_t ScDmaAttachmentRegisterTranslated(uuid_t, const OSDmaTranslatedAttachmentParameters_t*,
+                                                 OSDmaAttachmentId_t*);
 
 extern oserr_t ScDmaAllocate(uuid_t, const struct DMARequirements*, struct OSDmaAllocationResult*);
 extern oserr_t ScDmaMapShm(uuid_t, uuid_t, const struct OSDmaMapParameters*, struct OSDmaMappingResult*);
@@ -209,7 +216,7 @@ extern oserr_t ScAsyncQueueCancel(uuid_t, OSAsyncContext_t*);
 extern oserr_t ScSystemPower(enum OSSystemPowerKind);
 
 // BEGIN GENERATED SYSCALL COUNT - tools/generate_syscalls.py
-#define SYSTEM_CALL_COUNT 109
+#define SYSTEM_CALL_COUNT 112
 // END GENERATED SYSCALL COUNT
 
 typedef size_t(*SystemCallHandlerFn)(void*,void*,void*,void*,void*);
@@ -332,6 +339,9 @@ static struct SystemCallDescriptor {
     DefineSyscall(106, ScAsyncQueueWait),
     DefineSyscall(107, ScAsyncQueueCancel),
     DefineSyscall(108, ScSystemPower),
+    DefineSyscall(109, ScDmaDomainCreate),
+    DefineSyscall(110, ScDmaDomainDestroy),
+    DefineSyscall(111, ScDmaAttachmentRegisterTranslated),
 // END GENERATED SYSCALL TABLE
 };
 

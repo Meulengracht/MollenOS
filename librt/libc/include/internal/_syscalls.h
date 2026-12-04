@@ -146,6 +146,9 @@ _CODE_END
 #define Syscall_AsyncQueueWait(handle, sequence, deadline) (oserr_t)syscall3(106, SCPARAM(handle), SCPARAM(sequence), SCPARAM(deadline))
 #define Syscall_AsyncQueueCancel(handle, context) (oserr_t)syscall2(107, SCPARAM(handle), SCPARAM(context))
 #define Syscall_SystemPower(kind) (oserr_t)syscall1(108, SCPARAM(kind))
+#define Syscall_DmaDomainCreate(manager, parameters, domainOut) (oserr_t)syscall3(109, SCPARAM(manager), SCPARAM(parameters), SCPARAM(domainOut))
+#define Syscall_DmaDomainDestroy(manager, domain) (oserr_t)syscall2(110, SCPARAM(manager), SCPARAM(domain))
+#define Syscall_DmaAttachmentRegisterTranslated(manager, parameters, attachmentOut) (oserr_t)syscall3(111, SCPARAM(manager), SCPARAM(parameters), SCPARAM(attachmentOut))
 // END GENERATED SYSCALL WRAPPERS
 
 #endif //!__INTERNAL_CRT_SYSCALLS__

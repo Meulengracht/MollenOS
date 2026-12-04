@@ -146,3 +146,8 @@
 
 # Power: turn the machine off or reset it (docs/system-shutdown-design.md).
 108    SystemPower                          ScSystemPower                          oserr_t   kind
+
+# Translated DMA domains.
+109    DmaDomainCreate                      ScDmaDomainCreate                      oserr_t   manager, parameters, domainOut
+110    DmaDomainDestroy                     ScDmaDomainDestroy                     oserr_t   manager, domain
+111    DmaAttachmentRegisterTranslated      ScDmaAttachmentRegisterTranslated      oserr_t   manager, parameters, attachmentOut

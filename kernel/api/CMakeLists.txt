@@ -9,6 +9,7 @@ add_kernel_library (vali-core-api ""
     dma.c
     dma_region.c
     dma_attachment.c
+    dma_domain.c
     shm.c
     shm_region.c
     handles.c
