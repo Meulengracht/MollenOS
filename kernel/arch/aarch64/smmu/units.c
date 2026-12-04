@@ -212,6 +212,80 @@ ArmSMMUUnitsStart(void)
 }
 
 oserr_t
+ArmSMMUUnitsGetTranslatedPciLimit(
+    _In_  uint32_t  segment,
+    _Out_ uint64_t* addressLimitOut)
+{
+    const ArmSMMUSource_t* root = NULL;
+
+    if (addressLimitOut == NULL) {
+        ERROR("ArmSMMUUnitsGetTranslatedPciLimit: missing limit output for segment %u", segment);
+        return OS_EINVALPARAMS;
+    }
+
+    if (g_discovery == NULL) {
+        return OS_ENOENT;
+    }
+
+    // PCI roots have no device path and are matched by segment. As for direct
+    // DMA, a segment split over two root nodes is refused, because each node
+    // could carry other rules.
+    for (uint32_t i = 0; i < g_discovery->SourceCount; i++) {
+        const ArmSMMUSource_t* source = &g_discovery->Sources[i];
+
+        if (source->AcpiPath != NULL || source->DeviceTreeDevice != NULL || source->Segment != segment) {
+            continue;
+        }
+
+        if (root != NULL) {
+            WARNING("ArmSMMUUnitsGetTranslatedPciLimit: segment %u has more than one PCI root node in the IORT",
+                    segment);
+            return OS_ENOTSUPPORTED;
+        }
+        root = source;
+    }
+
+    if (root == NULL) {
+        return OS_ENOENT;
+    }
+
+    if (root->Status != OS_EOK) {
+        WARNING("ArmSMMUUnitsGetTranslatedPciLimit: segment %u has an unusable IORT route: %u",
+                segment, root->Status);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (root->CachePolicy != SHMDeviceCacheCoherent) {
+        WARNING("ArmSMMUUnitsGetTranslatedPciLimit: segment %u does not keep device DMA coherent",
+                segment);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The root is translated when one usable mapping leads to a unit that is
+    // started at boot. Mappings to other units only refuse the requester IDs
+    // they cover, which ArmSMMUUnitsResolvePci decides for each function.
+    for (uint32_t i = 0; i < root->RangeCount; i++) {
+        const ArmSMMURouteRange_t* range = &g_discovery->Ranges[root->FirstRange + i];
+        int                        state;
+
+        if (range->Status != OS_EOK || range->UnitIndex >= g_discovery->UnitCount) {
+            continue;
+        }
+
+        state = atomic_load(&g_units[range->UnitIndex].State);
+        if (state == __ARM_SMMU_BOOT_UNIT_PENDING || state == __ARM_SMMU_BOOT_UNIT_STARTED) {
+            *addressLimitOut = root->AddressLimit;
+            return OS_EOK;
+        }
+    }
+
+    // The unit log already names each unit that is not started.
+    TRACE("ArmSMMUUnitsGetTranslatedPciLimit: no mapping of segment %u leads to an SMMU that is started at boot",
+          segment);
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
 ArmSMMUUnitsResolvePci(
     _In_  uint32_t         segment,
     _In_  uint16_t         requesterId,

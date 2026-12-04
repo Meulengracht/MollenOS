@@ -42,13 +42,20 @@ enum AcpiPciQueryType {
 // means DMA is not allowed.
 #define ACPI_PCI_DMA_DIRECT 0x00000001U
 
+// Set in AcpiPciDma.Flags when the DMA of devices below the root passes an
+// IOMMU unit that the kernel starts. Such a device needs a translated DMA
+// domain (DmaDomainCreate) before it can use DMA, and the kernel decides at
+// registration whether one function really has a route through the unit
+// (docs/iommu-patch-4b.md, B6). Never set together with ACPI_PCI_DMA_DIRECT.
+#define ACPI_PCI_DMA_TRANSLATED 0x00000002U
+
 /**
  * @brief The DMA rules that apply to every device below one PCI root.
  *
  * AddressLimit is the highest address a device can reach. Addresses start at
- * zero. CachePolicy holds an SHMDeviceCachePolicy value. Flags can only hold
- * ACPI_PCI_DMA_DIRECT for now. Reading these rules does not allow a device to
- * start DMA, as bus mastering is left switched off.
+ * zero. CachePolicy holds an SHMDeviceCachePolicy value. Flags holds either
+ * ACPI_PCI_DMA_DIRECT or ACPI_PCI_DMA_TRANSLATED. Reading these rules does not
+ * allow a device to start DMA, as bus mastering is left switched off.
  */
 typedef struct AcpiPciDma {
     uint64_t AddressLimit;
@@ -63,7 +70,7 @@ typedef struct AcpiPciDma {
  * DmaStatus holds an oserr_t value. It is kept apart from the result of the
  * root query, so a root with broken DMA information can still be used for
  * configuration and interrupts. Only use Dma when DmaStatus is OS_EOK and
- * ACPI_PCI_DMA_DIRECT is set. The first four fields keep their old layout, so
+ * one of the flags above is set. The first four fields keep their old layout, so
  * older code reading them is not affected.
  */
 struct AcpiPciRoot {

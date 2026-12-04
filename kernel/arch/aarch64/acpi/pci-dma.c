@@ -22,19 +22,45 @@
 #include "iort.h"
 #include "tables.h"
 #include "../../../acpi/pci.h"
+#if defined(VALI_ARM64_SMMU)
+#include "../smmu/units.h"
+#endif
 
+// Asks whether the root of a segment sends its DMA through an SMMU unit that
+// the kernel starts. Without VALI_ARM64_SMMU no unit is started, so no root
+// is translated.
 static oserr_t
-__GetPciDmaLimit(
+__GetPciTranslatedLimit(
     _In_  uint16_t  segment,
     _Out_ uint64_t* addressLimitOut)
+{
+#if defined(VALI_ARM64_SMMU)
+    return ArmSMMUUnitsGetTranslatedPciLimit(segment, addressLimitOut);
+#else
+    (void)segment;
+    (void)addressLimitOut;
+    return OS_ENOTSUPPORTED;
+#endif
+}
+
+// Reads the address limit and the kind of DMA of the root of a segment from
+// the ACPI tables. Direct DMA is used when the IORT allows it. Translated DMA
+// is only tried when the IORT refused direct DMA, for example because the
+// root sends its requester IDs to an SMMU. Only AddressLimit and Flags of
+// dmaOut are written, and only on success.
+static oserr_t
+__GetPciDmaPolicy(
+    _In_  uint16_t      segment,
+    _Out_ AcpiPciDma_t* dmaOut)
 {
     const ArmIortCatalogue_t* catalogue;
     ACPI_TABLE_HEADER*        viot = NULL;
     ACPI_STATUS               acpiStatus;
     uint64_t                  limit;
     oserr_t                   status;
+    oserr_t                   translatedStatus;
 
-    if (addressLimitOut == NULL) {
+    if (dmaOut == NULL) {
         return OS_EINVALPARAMS;
     }
 
@@ -62,13 +88,25 @@ __GetPciDmaLimit(
     }
 
     status = ArmIortGetPciDirectLimit(catalogue, segment, &limit);
-    if (status != OS_EOK) {
-        WARNING("ACPI PCI DMA: segment %u has no supported direct policy (%u)", segment, status);
-        return status;
+    if (status == OS_EOK) {
+        dmaOut->AddressLimit = limit;
+        dmaOut->Flags = ACPI_PCI_DMA_DIRECT;
+        return OS_EOK;
     }
 
-    *addressLimitOut = limit;
-    return OS_EOK;
+    if (status == OS_ENOTSUPPORTED) {
+        translatedStatus = __GetPciTranslatedLimit(segment, &limit);
+        if (translatedStatus == OS_EOK) {
+            DEBUG("ACPI PCI DMA: segment %u is translated by an SMMU, limit=0x%llx",
+                  segment, (unsigned long long)limit);
+            dmaOut->AddressLimit = limit;
+            dmaOut->Flags = ACPI_PCI_DMA_TRANSLATED;
+            return OS_EOK;
+        }
+    }
+
+    WARNING("ACPI PCI DMA: segment %u has no supported direct or translated policy (%u)", segment, status);
+    return status;
 }
 
 oserr_t
@@ -85,11 +123,11 @@ ArchAcpiGetPciDma(
         return OS_EINVALPARAMS;
     }
 
-    // Direct DMA on Arm requires _CCA to equal 1, meaning hardware keeps device
-    // memory accesses in sync with the CPU caches. An ACPI _DMA address window
-    // list is rejected too, because it restricts which addresses devices behind
-    // a bridge can reach, and we currently apply one DMA policy to the whole
-    // PCI root.
+    // Direct and translated DMA on Arm require _CCA to equal 1, meaning
+    // hardware keeps device memory accesses in sync with the CPU caches. An
+    // ACPI _DMA address window list is rejected too, because it restricts
+    // which addresses devices behind a bridge can reach, and we currently
+    // apply one DMA policy to the whole PCI root.
     status = AcpiPciReadDmaProperties(rootHandle, &properties);
     if (status != OS_EOK) {
         ERROR("ACPI PCI DMA: root %u segment %u namespace read failed (%u)",
@@ -103,13 +141,12 @@ ArchAcpiGetPciDma(
         return OS_ENOTSUPPORTED;
     }
 
-    status = __GetPciDmaLimit(root->Segment, &dma.AddressLimit);
+    status = __GetPciDmaPolicy(root->Segment, &dma);
     if (status != OS_EOK) {
         return status;
     }
 
     dma.CachePolicy = SHMDeviceCacheCoherent;
-    dma.Flags = ACPI_PCI_DMA_DIRECT;
 
     *dmaOut = dma;
     return OS_EOK;

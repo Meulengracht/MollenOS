@@ -77,10 +77,20 @@ PciHostGetAcpiDma(
     }
 
     policy = &host->AcpiDma;
-    if (policy->Flags & ~ACPI_PCI_DMA_DIRECT) {
+    if (policy->Flags & ~(ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED) ||
+        policy->Flags == (ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED)) {
         ERROR("PciHostGetAcpiDma: root %u has unknown DMA flags 0x%x",
               host->AcpiRootId, policy->Flags);
         return OS_EINVALPARAMS;
+    }
+
+    // A translated root needs a DMA domain for each device. deviced creates
+    // these from slice 4B.3 of docs/iommu-patch-4b.md. Until then the devices
+    // below the root get no DMA, as they had before the kernel set the flag.
+    if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {
+        WARNING("PciHostGetAcpiDma: root %u is translated by an IOMMU, which deviced does not support yet",
+                host->AcpiRootId);
+        return OS_ENOTSUPPORTED;
     }
 
     if (!(policy->Flags & ACPI_PCI_DMA_DIRECT)) {

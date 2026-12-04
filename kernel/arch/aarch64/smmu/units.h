@@ -73,6 +73,31 @@ KERNELABI void KERNELAPI
 ArmSMMUUnitsStart(void);
 
 /**
+ * @brief Tells whether the PCI root of a segment sends DMA through an SMMU unit that will be started.
+ *
+ * Used for the DMA answer of a PCI root (ACPI_PCI_DMA_TRANSLATED) during the
+ * ACPI device scan, before the units are started. The answer is for the whole
+ * root. ArmSMMUUnitsResolvePci decides later for each function. The root is
+ * accepted when:
+ * - the IORT has exactly one PCI root node for the segment,
+ * - its decoded route has no error and keeps device DMA coherent with the CPU
+ *   caches, and
+ * - at least one of its mappings without an error leads to a unit that is
+ *   pending or started.
+ *
+ * @param segment         PCI segment group of the root.
+ * @param addressLimitOut Receives the address limit of the root from the IORT.
+ *                        Unchanged on failure.
+ * @return OS_EOK when the root is accepted. OS_EINVALPARAMS if addressLimitOut
+ *         is NULL. OS_ENOENT if no IORT was decoded or it has no PCI root node
+ *         for the segment. OS_ENOTSUPPORTED if the root is refused.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsGetTranslatedPciLimit(
+    _In_  uint32_t  segment,
+    _Out_ uint64_t* addressLimitOut);
+
+/**
  * @brief Finds the started SMMU unit that translates the DMA of one PCI function.
  *
  * Never blocks. Call ArchIommuWaitStarted first, or a unit that is still
