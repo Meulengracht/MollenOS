@@ -1,0 +1,95 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * IOMMU units at boot. Each architecture finds the units that firmware
+ * describes, starts the ones that are safe to start, and tells the DMA layer
+ * which started unit translates the DMA of a PCI function. The design is
+ * described in docs/iommu-patch-4b.md (B2 and B3).
+ */
+
+#ifndef __DMA_IOMMU_H__
+#define __DMA_IOMMU_H__
+
+#include <os/osdefs.h>
+
+// Private to the DMA layer, see memory/dma/backend.h.
+struct DMAIOMMUUnit;
+
+/**
+ * @brief The started IOMMU unit that translates the DMA of one PCI function.
+ *
+ * Unit stays valid until shutdown, because a started unit is never destroyed.
+ * HardwareID is the ID that the unit sees on the function's DMA requests. On
+ * Arm it is the stream ID that the IORT maps the PCI requester ID to.
+ * AddressLimit is the highest device address (inclusive) that both the unit
+ * and the firmware route accept for this function.
+ */
+typedef struct DMAIOMMURoute {
+    struct DMAIOMMUUnit* Unit;
+    uint32_t             HardwareID;
+    uint64_t             AddressLimit;
+} DMAIOMMURoute_t;
+
+/**
+ * @brief Finds the IOMMU units that firmware describes and checks which may be started.
+ *
+ * Runs once on the boot core, right before the ACPI device scan. Each PCI root
+ * gets its DMA answer during that scan, and the answer depends on which units
+ * will be started, so this must run first. Firmware tables and unit ID
+ * registers may be read. No unit register is written and no unit is started.
+ * Problems are logged and leave the affected units unstarted, so the boot
+ * always continues. An architecture without IOMMU support does nothing.
+ */
+KERNELABI void KERNELAPI
+ArchIommuDiscover(void);
+
+/**
+ * @brief Waits until the boot-time start of IOMMU units has finished.
+ *
+ * Call from thread context. Every caller shares one deadline, 10 seconds after
+ * unit start began, so a start that hangs delays the system once and not once
+ * per caller.
+ *
+ * @return OS_EOK at once if no unit had to be started or start has finished.
+ *         OS_ETIMEOUT if start was still running when the shared deadline
+ *         passed.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchIommuWaitStarted(void);
+
+/**
+ * @brief Finds the started IOMMU unit that translates the DMA of one PCI function.
+ *
+ * Never blocks. Call ArchIommuWaitStarted first, or a unit that is still
+ * starting is reported as not started.
+ *
+ * @param segment     PCI segment group of the function.
+ * @param requesterId PCI requester ID of the function: the bus number in bits
+ *                    15:8, the device number in bits 7:3 and the function
+ *                    number in bits 2:0.
+ * @param routeOut    Receives the route on success. Unchanged on failure.
+ * @return OS_EOK on success. OS_EINVALPARAMS if routeOut is NULL. OS_ENOENT if
+ *         no IOMMU translates for the function. OS_ENOTSUPPORTED if its unit
+ *         was not started, its stream ID is held by firmware, firmware gives
+ *         it more than one stream ID, or this build has no IOMMU support.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchIommuResolvePci(
+    _In_  uint32_t         segment,
+    _In_  uint16_t         requesterId,
+    _Out_ DMAIOMMURoute_t* routeOut);
+
+#endif //!__DMA_IOMMU_H__

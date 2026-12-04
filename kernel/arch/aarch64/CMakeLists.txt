@@ -34,6 +34,7 @@ set (AARCH64_SOURCES
 
     smmu/deadline.c
     smmu/discovery.c
+    smmu/iommu.c
     smmu/memory.c
     smmu/stage2-table.c
     smmu/unit-common.c

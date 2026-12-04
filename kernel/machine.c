@@ -37,6 +37,7 @@
 
 #include <utils/crc32.h>
 #include <debug.h>
+#include <dma/iommu.h>
 #include <futex.h>
 #include <handles/init.h>
 #include <handles/set.h>
@@ -254,6 +255,12 @@ InitializeMachine(
         ERROR("Failed to initialize system janitor.");
         ArchProcessorHalt();
     }
+
+    // Find the IOMMU units that firmware describes and decide which of them may
+    // be started. This must happen before the ACPI device scan below, because
+    // every PCI root gets its DMA answer during that scan, and a root behind a
+    // unit that will be started gets a different answer. No unit is started here.
+    ArchIommuDiscover();
 
     // Perform the full acpi initialization sequence. This should not be a part of the kernel
     // and should be a seperate driver module. We only need the table-parsing capability of ACPICA in
