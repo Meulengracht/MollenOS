@@ -15,13 +15,15 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Boot-time IOMMU hooks for AArch64 (dma/iommu.h). No SMMU unit is started
- * from here yet, so every AArch64 build answers like a build without started
- * units: discovery finds nothing to start, the wait returns at once and no
- * PCI function has a route.
+ * from here yet, so discovery finds nothing to start and no PCI function has
+ * a route. The wait uses the shared start state in memory/dma/iommu-start.c,
+ * which says that no unit start was begun.
  */
 
 #include <debug.h>
 #include <dma/iommu.h>
+
+#include "../../../memory/dma/iommu-start.h"
 
 void
 ArchIommuDiscover(void)
@@ -32,7 +34,7 @@ ArchIommuDiscover(void)
 oserr_t
 ArchIommuWaitStarted(void)
 {
-    return OS_EOK;
+    return DMAIOMMUStartWait();
 }
 
 oserr_t

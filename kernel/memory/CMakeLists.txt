@@ -15,12 +15,10 @@ endif ()
 enable_language (C)
 
 add_kernel_library (vali-core-memory ""
-    # Kernel heap and physical memory initialization.
     heap.c
     memory.c
     memory_region.c
 
-    # Virtual address spaces and tracked mappings.
     space/allocations.c
     space/context.c
     space/create.c
@@ -32,16 +30,13 @@ add_kernel_library (vali-core-memory ""
     space/usercopy.c
     space/utils.c
 
-    # Physical-to-device address conversion and mapping cleanup.
     dma/address.c
     dma/direct.c
     dma/unit.c
     dma/translated.c
-
-    # Device-address reservations for translated DMA mappings.
     dma/iova.c
+    dma/iommu-start.c
 
-    # Privileged DMA manager lifetime and attachment administration.
     dma/manager.c
     dma/domain.c
     dma/connection.c
@@ -51,7 +46,6 @@ add_kernel_library (vali-core-memory ""
     dma/recovery.c
     dma/events.c
 
-    # Shared buffers, restricted views and device access.
     shm/shm.c
     shm/view.c
     shm/access.c
