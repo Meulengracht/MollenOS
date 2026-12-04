@@ -87,6 +87,36 @@ AcpiPciQuery(
     _Out_ union AcpiPciResult*      result);
 
 /**
+ * @brief Copies the memory windows of the PCI root that covers one bus.
+ *
+ * The memory windows are the bus address ranges that the host bridge forwards
+ * from the CPU to the PCI bus. Port I/O windows are left out. A device
+ * address inside a memory window can be taken by another device on the bus
+ * and never reach the IOMMU, so translated DMA must not use these ranges.
+ *
+ * Call after AcpiPciScan. The list of roots does not change after the scan,
+ * so no lock is taken.
+ *
+ * @param segment  PCI segment group of the bus.
+ * @param bus      Bus number.
+ * @param windows  Receives the windows, as copies with bus and CPU addresses.
+ * @param capacity Number of entries that windows can hold.
+ * @param countOut Receives the number of windows written. It can be 0.
+ * @return OS_EOK on success. OS_EINVALPARAMS if windows or countOut is NULL.
+ *         OS_ENOENT if no root covers the bus. OS_ENOTSUPPORTED if the root
+ *         has more memory windows than capacity, since a partial list would
+ *         leave ranges unprotected. The error from the root scan if it
+ *         failed. Nothing is written on failure.
+ */
+KERNELABI oserr_t KERNELAPI
+AcpiPciGetMemoryWindows(
+    _In_  uint32_t                 segment,
+    _In_  uint8_t                  bus,
+    _Out_ struct PciAddressWindow* windows,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut);
+
+/**
  * @brief Looks up an interrupt route in the _PRT of a single bus. No swizzling
  * through PCI bridges is done here.
  *

@@ -39,6 +39,7 @@ add_kernel_library (vali-core-memory ""
 
     dma/manager.c
     dma/domain.c
+    dma/domain_layout.c
     dma/connection.c
     dma/binding.c
     dma/region_operation.c

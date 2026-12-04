@@ -384,6 +384,61 @@ __BridgeHandle(
 }
 
 oserr_t
+AcpiPciGetMemoryWindows(
+    _In_  uint32_t                 segment,
+    _In_  uint8_t                  bus,
+    _Out_ struct PciAddressWindow* windows,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut)
+{
+    struct __PciRoot*   root;
+    struct __PciWindow* window;
+    uint32_t            count = 0;
+
+    if (windows == NULL || countOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (g_pciRootStatus != OS_EOK) {
+        return g_pciRootStatus;
+    }
+
+    for (root = g_pciRoots; root != NULL; root = root->Next) {
+        if (root->Value.Segment == segment &&
+            root->Value.BusStart <= bus && bus <= root->Value.BusEnd) {
+            break;
+        }
+    }
+
+    if (root == NULL) {
+        return OS_ENOENT;
+    }
+
+    // Count first, so a list that does not fit leaves the output untouched.
+    for (window = root->Windows; window != NULL; window = window->Next) {
+        if (window->Value.Space != PciAddressIo) {
+            count++;
+        }
+    }
+
+    if (count > capacity) {
+        WARNING("AcpiPciGetMemoryWindows: root %u has %u memory windows, room for %u",
+                root->Value.Id, count, capacity);
+        return OS_ENOTSUPPORTED;
+    }
+
+    count = 0;
+    for (window = root->Windows; window != NULL; window = window->Next) {
+        if (window->Value.Space != PciAddressIo) {
+            windows[count++] = window->Value;
+        }
+    }
+
+    *countOut = count;
+    return OS_EOK;
+}
+
+oserr_t
 AcpiPciQuery(
     _In_  const struct AcpiPciQuery* query,
     _Out_ union AcpiPciResult*       result)
