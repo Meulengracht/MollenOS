@@ -229,53 +229,54 @@ __SetActiveInterrupt(
     _In_ ACPI_HANDLE              deviceHandle,
     _In_ AcpiInterruptResource_t* interrupt)
 {
-    ACPI_STATUS status = AE_OK;
-    ACPI_BUFFER acpiBuffer;
-    struct {
-        ACPI_RESOURCE Irq;
-        ACPI_RESOURCE End;
-    }          *resource;
+    ACPI_STATUS    status;
+    ACPI_BUFFER    acpiBuffer;
+    ACPI_RESOURCE* irqResource;
+    ACPI_RESOURCE* endResource;
 
     TRACE("__SetActiveInterrupt updating device with irq %u", interrupt->Irq);
-    resource = kmalloc(sizeof(*resource) + 1);
-    if (!resource) {
+
+    // The _SRS buffer holds the IRQ descriptor followed by the end tag.
+    // ACPI_RESOURCE ends in a flexible array, so the two descriptors are
+    // placed by their Length fields instead of as members of one struct.
+    acpiBuffer.Length  = 2 * sizeof(ACPI_RESOURCE);
+    acpiBuffer.Pointer = kmalloc(acpiBuffer.Length);
+    if (!acpiBuffer.Pointer) {
+        ERROR("__SetActiveInterrupt failed to allocate the _SRS buffer");
         return AE_NO_MEMORY;
     }
+    memset(acpiBuffer.Pointer, 0, acpiBuffer.Length);
 
-    memset(resource, 0, sizeof(*resource) + 1);
-    acpiBuffer.Length  = sizeof(*resource) + 1;
-    acpiBuffer.Pointer = (void*)resource;
-
-    // Fill out
+    irqResource = acpiBuffer.Pointer;
+    irqResource->Length = sizeof(ACPI_RESOURCE);
     if (interrupt->AcType == ACPI_RESOURCE_TYPE_IRQ) {
-        resource->Irq.Type                    = ACPI_RESOURCE_TYPE_IRQ;
-        resource->Irq.Length                  = sizeof(ACPI_RESOURCE);
-        resource->Irq.Data.Irq.Triggering     = interrupt->Trigger;
-        resource->Irq.Data.Irq.Polarity       = interrupt->Polarity;
-        resource->Irq.Data.Irq.Shareable      = interrupt->Shareable;
-        resource->Irq.Data.Irq.InterruptCount = 1;
-        resource->Irq.Data.Irq.Interrupts[0] = (UINT8)interrupt->Irq;
+        irqResource->Type                    = ACPI_RESOURCE_TYPE_IRQ;
+        irqResource->Data.Irq.Triggering     = interrupt->Trigger;
+        irqResource->Data.Irq.Polarity       = interrupt->Polarity;
+        irqResource->Data.Irq.Shareable      = interrupt->Shareable;
+        irqResource->Data.Irq.InterruptCount = 1;
+        irqResource->Data.Irq.Interrupts[0]  = (UINT8)interrupt->Irq;
     }
     else {
-        resource->Irq.Type                              = ACPI_RESOURCE_TYPE_EXTENDED_IRQ;
-        resource->Irq.Length                            = sizeof(ACPI_RESOURCE);
-        resource->Irq.Data.ExtendedIrq.ProducerConsumer = ACPI_CONSUMER;
-        resource->Irq.Data.ExtendedIrq.Triggering       = interrupt->Trigger;
-        resource->Irq.Data.ExtendedIrq.Polarity         = interrupt->Polarity;
-        resource->Irq.Data.ExtendedIrq.Shareable        = interrupt->Shareable;
-        resource->Irq.Data.ExtendedIrq.InterruptCount   = 1;
-        resource->Irq.Data.ExtendedIrq.Interrupts[0] = (UINT8)interrupt->Irq;
+        irqResource->Type                              = ACPI_RESOURCE_TYPE_EXTENDED_IRQ;
+        irqResource->Data.ExtendedIrq.ProducerConsumer = ACPI_CONSUMER;
+        irqResource->Data.ExtendedIrq.Triggering       = interrupt->Trigger;
+        irqResource->Data.ExtendedIrq.Polarity         = interrupt->Polarity;
+        irqResource->Data.ExtendedIrq.Shareable        = interrupt->Shareable;
+        irqResource->Data.ExtendedIrq.InterruptCount   = 1;
+        irqResource->Data.ExtendedIrq.Interrupts[0]    = interrupt->Irq;
     }
 
-    // Setup end-tag
-    resource->End.Type   = ACPI_RESOURCE_TYPE_END_TAG;
-    resource->End.Length = sizeof(ACPI_RESOURCE);
+    endResource         = ACPI_NEXT_RESOURCE(irqResource);
+    endResource->Type   = ACPI_RESOURCE_TYPE_END_TAG;
+    endResource->Length = sizeof(ACPI_RESOURCE);
 
-    // Try to set current resource
+    // ACPICA converts the descriptors into AML during the call, so the
+    // buffer can be freed as soon as it returns.
     status = AcpiSetCurrentResources(deviceHandle, &acpiBuffer);
+    kfree(acpiBuffer.Pointer);
     if (ACPI_FAILURE(status)) {
         ERROR("__SetActiveInterrupt failed to update the current irq resource, code %" PRIuIN, status);
-        return status;
     }
     return status;
 }

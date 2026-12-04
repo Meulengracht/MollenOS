@@ -71,11 +71,13 @@ __ValidateSpcr(
     // The shared check covers the signature, the length and the checksum of
     // the whole table. Revision 2 added the PL011 interface type, so we need
     // at least that. Newer revisions only add to the table, and the register
-    // description we use here stays the same.
+    // description we use here stays the same. sizeof(ACPI_TABLE_SPCR) also
+    // counts the revision 4 fields, so the minimum length is taken from the
+    // last field of a revision 2 table (80 bytes).
     status = Arm64AcpiValidateTable(
         &table->Header,
         ACPI_SIG_SPCR,
-        sizeof(ACPI_TABLE_SPCR)
+        offsetof(ACPI_TABLE_SPCR, UartClkFreq) + sizeof(UINT32)
     );
     if (status != OS_EOK) {
         return status;
