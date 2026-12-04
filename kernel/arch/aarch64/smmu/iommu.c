@@ -28,6 +28,7 @@
 #include "../../../memory/dma/iommu-start.h"
 #if defined(VALI_ARM64_SMMU)
 #include <threading.h>
+#include "../../../acpi/pci.h"
 #include "units.h"
 #endif
 
@@ -137,6 +138,30 @@ ArchIommuResolvePci(
     return ArmSMMUUnitsResolvePci(segment, requesterId, routeOut);
 #else
     TRACE("ArchIommuResolvePci: %u:%04x has no started SMMU unit in this build", segment, requesterId);
+    return OS_ENOTSUPPORTED;
+#endif
+}
+
+oserr_t
+ArchIommuGetPciWindows(
+    _In_  uint32_t                 segment,
+    _In_  uint8_t                  bus,
+    _Out_ struct PciAddressWindow* windows,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut)
+{
+    if (windows == NULL || countOut == NULL) {
+        ERROR("ArchIommuGetPciWindows: missing output for %u:%02x", segment, bus);
+        return OS_EINVALPARAMS;
+    }
+
+#if defined(VALI_ARM64_SMMU)
+    // SMMU units in normal boots come from the ACPI IORT, so the PCI roots
+    // behind them are ACPI roots.
+    return AcpiPciGetMemoryWindows(segment, bus, windows, capacity, countOut);
+#else
+    _CRT_UNUSED(capacity);
+    TRACE("ArchIommuGetPciWindows: %u:%02x has no started SMMU unit in this build", segment, bus);
     return OS_ENOTSUPPORTED;
 #endif
 }

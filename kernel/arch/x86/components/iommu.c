@@ -53,3 +53,22 @@ ArchIommuResolvePci(
     TRACE("ArchIommuResolvePci: %u:%04x has no IOMMU support on x86", segment, requesterId);
     return OS_ENOTSUPPORTED;
 }
+
+oserr_t
+ArchIommuGetPciWindows(
+    _In_  uint32_t                 segment,
+    _In_  uint8_t                  bus,
+    _Out_ struct PciAddressWindow* windows,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut)
+{
+    _CRT_UNUSED(capacity);
+
+    if (windows == NULL || countOut == NULL) {
+        ERROR("ArchIommuGetPciWindows: missing output for %u:%02x", segment, bus);
+        return OS_EINVALPARAMS;
+    }
+
+    TRACE("ArchIommuGetPciWindows: %u:%02x has no IOMMU support on x86", segment, bus);
+    return OS_ENOTSUPPORTED;
+}

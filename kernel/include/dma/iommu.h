@@ -24,6 +24,7 @@
 #define __DMA_IOMMU_H__
 
 #include <os/osdefs.h>
+#include <os/types/pci_window.h>
 
 // Private to the DMA layer, see memory/dma/backend.h.
 struct DMAIOMMUUnit;
@@ -105,5 +106,31 @@ ArchIommuResolvePci(
     _In_  uint32_t         segment,
     _In_  uint16_t         requesterId,
     _Out_ DMAIOMMURoute_t* routeOut);
+
+/**
+ * @brief Copies the memory windows of the PCI root that covers one bus.
+ *
+ * A device address inside a memory window can be taken by another device on
+ * the bus and never reach the IOMMU, so a translated domain keeps these
+ * ranges out of use (docs/iommu-patch-4b.md, B5). Port I/O windows are left
+ * out. Never blocks.
+ *
+ * @param segment  PCI segment group of the bus.
+ * @param bus      Bus number.
+ * @param windows  Receives the windows, with bus and CPU addresses.
+ * @param capacity Number of entries that windows can hold.
+ * @param countOut Receives the number of windows written. It can be 0.
+ * @return OS_EOK on success. OS_EINVALPARAMS if windows or countOut is NULL.
+ *         OS_ENOENT if no root covers the bus. OS_ENOTSUPPORTED if the root
+ *         has more windows than capacity, or if this build has no IOMMU
+ *         support. Nothing is written on failure.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchIommuGetPciWindows(
+    _In_  uint32_t                 segment,
+    _In_  uint8_t                  bus,
+    _Out_ struct PciAddressWindow* windows,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut);
 
 #endif //!__DMA_IOMMU_H__
