@@ -115,6 +115,27 @@ DDKDECL(oserr_t,
 DMAClose(
     _InOut_ struct DMAContext** context));
 
+// DMA_CONTEXT_* flags returned by DMAContextGetFlags.
+// TRANSLATED: The device's DMA goes through an IOMMU. The device addresses of
+// buffers and mappings are then not CPU physical addresses, and a device that
+// ignores the platform's DMA setup would write to the wrong memory.
+#define DMA_CONTEXT_TRANSLATED 0x1U
+
+/**
+ * @brief Reports properties of an open DMA context. The device service decides
+ * them when DMAOpen asks for the binding, and they stay the same for the life
+ * of the context.
+ *
+ * @param context Open context returned by DMAOpen. Must be serialized against
+ * DMAClose. A context that only exists for cleanup is refused.
+ * @param flagsOut Receives the DMA_CONTEXT_* flags. Unchanged on failure.
+ * @return OS_EOK, or OS_EINVALPARAMS for a NULL argument or a cleanup-only context.
+ */
+DDKDECL(oserr_t,
+DMAContextGetFlags(
+    _In_  struct DMAContext* context,
+    _Out_ uint32_t*          flagsOut));
+
 /**
  * @brief Allocates zeroed memory that the CPU and the controller share for the whole
  * life of the buffer. Use it for long-lived structures such as command rings and

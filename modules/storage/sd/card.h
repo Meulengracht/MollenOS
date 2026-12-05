@@ -45,11 +45,11 @@ struct SDCard;
 
 // Card clock during setup. Card identification runs at 400 kHz or less
 // (6.4.1 of the SD Physical Layer Simplified Specification).
-#define SD_CARD_SETUP_CLOCK_HZ         400000U
+#define SD_CARD_SETUP_CLOCK_HZ             400000U
 // Card clock for data transfers at default speed (default timing).
-#define SD_CARD_DEFAULT_SPEED_CLOCK_HZ 25000000U
+#define SD_CARD_DEFAULT_SPEED_CLOCK_HZ     25000000U
 // Card clock for data transfers at high speed (high-speed timing).
-#define SD_CARD_HIGH_SPEED_CLOCK_HZ    50000000U
+#define SD_CARD_HIGH_SPEED_CLOCK_HZ        50000000U
 // Card clock of an MMC device for data transfers at default timing, and at
 // high speed for a device that offers only 26 MHz there (DEVICE_TYPE HS_26).
 #define SD_CARD_MMC_DEFAULT_SPEED_CLOCK_HZ 26000000U
@@ -58,6 +58,10 @@ struct SDCard;
 #define SD_CARD_MMC_HIGH_SPEED_CLOCK_HZ    52000000U
 // Card clock of an MMC device at HS200 (DEVICE_TYPE HS200_1_8V).
 #define SD_CARD_MMC_HS200_CLOCK_HZ         200000000U
+// Card clock of an MMC device at HS400 with enhanced strobe (DEVICE_TYPE
+// HS400_1_8V and STROBE_SUPPORT). The clock is the same as at HS200, and
+// data moves on both of its edges.
+#define SD_CARD_MMC_HS400_ES_CLOCK_HZ      200000000U
 
 // Longest wait for a command response, for every command of the card layer
 // (setup, sector I/O and the slot's idle check). A card or MMC device starts
@@ -404,6 +408,8 @@ SDCardTimingText(
             return "high speed";
         case SDBusTimingMmcHs200:
             return "HS200";
+        case SDBusTimingMmcHs400Es:
+            return "HS400 with enhanced strobe";
         default:
             return "unknown timing";
     }

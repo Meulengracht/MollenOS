@@ -79,11 +79,12 @@ __SelectDelayLineClock(
     uint32_t value;
     oserr_t  status;
 
-    // Linux selects the delay line clock when the host may use any timing
-    // that needs tuning. HS200 is the only such timing the engine has, so
-    // the board flag for it decides. Without it the register keeps what
-    // firmware set, as in Linux.
-    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS200) == 0) {
+    // Linux selects the delay line clock when the host may use a fast MMC
+    // timing: its hsemmc_mask covers HS200 and HS400, and its comment names
+    // the timings that need tuning. Of these the engine has HS200 and HS400
+    // with enhanced strobe, and either board flag selects it. Without one of
+    // them the register keeps what firmware set, as in Linux.
+    if ((controller->BoardValues.Flags & (SDHCI_BOARD_MMC_HS200 | SDHCI_BOARD_MMC_HS400_ES)) == 0) {
         return OS_EOK;
     }
 
@@ -94,7 +95,8 @@ __SelectDelayLineClock(
     if (status != OS_EOK) {
         return status;
     }
-    TRACE("SDHCI %u: delay line clock selected for HS200, SDIO_CFG_MAX_50MHZ_MODE 0x%08x (was 0x%08x)",
+
+    TRACE("SDHCI %u: delay line clock selected for HS200 or HS400, SDIO_CFG_MAX_50MHZ_MODE 0x%08x (was 0x%08x)",
         controller->Device->Id, value, previous);
     return OS_EOK;
 }
@@ -202,10 +204,12 @@ __RestoreConfiguration(
     if (status != OS_EOK) {
         return status;
     }
+    
     status = __ApplyPresence(controller);
     if (status != OS_EOK) {
         return status;
     }
+
     status = __WriteQueueCapability(controller);
     if (status != OS_EOK) {
         return status;
@@ -215,9 +219,9 @@ __RestoreConfiguration(
 
 // Whether the pins take the MMC selection for these bus settings. Linux's
 // sdhci_bcm2712_set_clock selects MMC for the MMC timings high speed, DDR52,
-// HS200 and HS400. The driver has high speed and HS200 of these. A later MMC
-// timing is one more case in the switch. An SD card keeps the SD selection
-// at every timing.
+// HS200 and HS400. The driver has high speed, HS200 and HS400 with enhanced
+// strobe of these. A later MMC timing is one more case in the switch. An SD
+// card keeps the SD selection at every timing.
 static bool
 __UsesMmcPins(
     _In_ const SDBusSettings_t* settings)
@@ -228,6 +232,7 @@ __UsesMmcPins(
     switch (settings->Timing) {
         case SDBusTimingHighSpeed:
         case SDBusTimingMmcHs200:
+        case SDBusTimingMmcHs400Es:
             return true;
         default:
             return false;
@@ -235,14 +240,12 @@ __UsesMmcPins(
 }
 
 static oserr_t
-__ConfigureBus(
+__SelectPins(
     _In_ SDHCIController_t*     controller,
     _In_ const SDBusSettings_t* settings)
 {
     uint32_t value;
 
-    // The engine stopped the card clock before this, as Linux's
-    // sdhci_bcm2712_set_clock does before it changes the pin selection.
     value = __ReadConfig(controller, SDHCI_BCM2712_CFG_PIN_SEL);
     value &= ~SDHCI_BCM2712_CFG_PIN_SEL_MASK;
     if (__UsesMmcPins(settings)) {
@@ -253,9 +256,65 @@ __ConfigureBus(
     return __WriteConfig(controller, SDHCI_BCM2712_CFG_PIN_SEL, value);
 }
 
+static oserr_t
+__SelectStrobeSampling(
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
+{
+    uint32_t previous;
+    uint32_t value;
+    oserr_t  status;
+
+    // The strobe bit is set at HS400 with enhanced strobe and cleared at
+    // every other timing, as sdhci_brcmstb_hs400es does with
+    // ios->enhanced_strobe. The register is written only when the bit
+    // changes, so a board that never runs this timing sees no write to it.
+    // The read shows what the host holds now. A full reset clears the
+    // register, so the restore after a reset finds the bit clear and sets it
+    // again for the kept settings.
+    previous = SDHCIRead32(controller, SDHCI_BCM2712_VENDOR);
+    value = previous & ~SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;
+    if (settings->Timing == SDBusTimingMmcHs400Es) {
+        value |= SDHCI_BCM2712_VENDOR_ENHANCED_STROBE;
+    }
+    if (value == previous) {
+        return OS_EOK;
+    }
+
+    // SDHCIWrite32 logs a failed write itself.
+    status = SDHCIWrite32(controller, SDHCI_BCM2712_VENDOR, value);
+    if (status != OS_EOK) {
+        return status;
+    }
+    TRACE("SDHCI %u: strobe sampling %s, SDHCI_VENDOR 0x%08x (was 0x%08x)",
+        controller->Device->Id, (value & SDHCI_BCM2712_VENDOR_ENHANCED_STROBE) != 0 ? "on" : "off",
+        value, previous);
+    return OS_EOK;
+}
+
+static oserr_t
+__ConfigureBus(
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
+{
+    oserr_t status;
+
+    // The engine stopped the card clock before this, as Linux's
+    // sdhci_bcm2712_set_clock does before it changes the pin selection. The
+    // pins come first and the strobe sampling second, the order in which
+    // Linux calls set_clock and then the hs400_enhanced_strobe hook. Linux
+    // sets the strobe bit with the card clock already running again. Here
+    // the clock is still stopped (see bcm2712.h).
+    status = __SelectPins(controller, settings);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __SelectStrobeSampling(controller, settings);
+}
+
 const SDHCIVariant_t g_sdhciBcm2712Variant = {
     .Name = "bcm2712",
-    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS,
+    .Flags = SDHCI_VARIANT_CONFIG_REGISTERS | SDHCI_VARIANT_ENHANCED_STROBE,
     .ContextSize = 0,
     .RegisterWindowSize = SDHCI_BCM2712_REGISTER_WINDOW_SIZE,
     .ConfigWindowSize = SDHCI_BCM2712_CONFIG_WINDOW_SIZE,

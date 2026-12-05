@@ -167,19 +167,27 @@
 // booting and stay as they are.
 #define MMC_EXT_CSD_PARTITION_CONFIG  179U
 #define MMC_PARTITION_ACCESS_MASK     0x7U
-// BUS_WIDTH: the number of data lines, with single data rate.
+// BUS_WIDTH: the number of data lines in bits 3:0. Values 0 to 2 move data
+// on one clock edge (single data rate). Value 6 moves it on both clock edges
+// (dual data rate) on eight lines, which HS400 needs. Bit 7 turns on
+// enhanced strobe, so the device also sends its responses with the strobe
+// signal. HS400 with enhanced strobe writes 0x86.
 #define MMC_EXT_CSD_BUS_WIDTH         183U
 #define MMC_BUS_WIDTH_1               0x0U
 #define MMC_BUS_WIDTH_4               0x1U
 #define MMC_BUS_WIDTH_8               0x2U
+#define MMC_BUS_WIDTH_8_DDR           0x6U
+#define MMC_BUS_WIDTH_STROBE          0x80U
 // HS_TIMING: the bus timing in bits 3:0 and the driver strength of the
 // device's outputs in bits 7:4. Driver strength 0 is the default 50 ohm
 // type that every device must support. The driver writes 0 there, as Linux
-// does when no board setting picks another type, so the HS200 value is 0x02.
+// does when no board setting picks another type, so the HS200 value is 0x02
+// and the HS400 value is 0x03.
 #define MMC_EXT_CSD_HS_TIMING         185U
 #define MMC_HS_TIMING_DEFAULT         0x0U
 #define MMC_HS_TIMING_HIGH_SPEED      0x1U
 #define MMC_HS_TIMING_HS200           0x2U
+#define MMC_HS_TIMING_HS400           0x3U
 #define MMC_HS_TIMING_DRIVER_SHIFT    4U
 #define MMC_DRIVER_STRENGTH_DEFAULT   0x0U
 

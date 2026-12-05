@@ -56,8 +56,8 @@ struct SDWork;
 
 // Bus timing mode. Each value has a bit in SDHostLimits_t.Timings, made by
 // SDBusTimingBit, so the values must stay below 32. A later timing, such as
-// MMC HS400 or an SD UHS timing, adds one value here and its SD_HOST_TIMING_*
-// bit below.
+// plain MMC HS400 or an SD UHS timing, adds one value here and its
+// SD_HOST_TIMING_* bit below.
 enum SDBusTiming {
     // Default timing: up to 25 MHz on SD and 26 MHz on MMC.
     SDBusTimingDefault = 0,
@@ -67,7 +67,18 @@ enum SDBusTiming {
     // MMC HS200: up to 200 MHz on four or eight data lines, with the lines
     // signaling at 1.8 V. At this rate the host cannot use a fixed sampling
     // point, so it must tune it (SDDataTuning) before any data moves.
-    SDBusTimingMmcHs200 = 2
+    SDBusTimingMmcHs200 = 2,
+    // MMC HS400 with enhanced strobe (eMMC 5.1): up to 200 MHz on eight data
+    // lines at 1.8 V, with data on both clock edges. That is twice the data
+    // rate of HS200. The device sends a strobe signal along with its data
+    // and its responses, and the host must sample both with that strobe. So
+    // the host needs no tuning, and the timing is not in
+    // SD_HOST_TIMINGS_WITH_TUNING. A SetBus call with this timing always
+    // names eight data lines and 1.8 V, and it turns the host's strobe
+    // sampling on. Plain HS400, which tunes at HS200 first and has no
+    // strobe for responses, would be a timing value of its own, because a
+    // host and a board can support one without the other.
+    SDBusTimingMmcHs400Es = 3
 };
 
 /**
@@ -87,14 +98,17 @@ SDBusTimingBit(
 
 // Bits for SDHostLimits_t.Timings, one per enum SDBusTiming value.
 // Every host sets SD_HOST_TIMING_DEFAULT. A host that sets
-// SD_HOST_TIMING_MMC_HS200 must also run tuning requests (SDDataTuning).
-#define SD_HOST_TIMING_DEFAULT    (1U << SDBusTimingDefault)
-#define SD_HOST_TIMING_HIGH_SPEED (1U << SDBusTimingHighSpeed)
-#define SD_HOST_TIMING_MMC_HS200  (1U << SDBusTimingMmcHs200)
+// SD_HOST_TIMING_MMC_HS200 must also run tuning requests (SDDataTuning). A
+// host that sets SD_HOST_TIMING_MMC_HS400_ES samples with the device's
+// strobe at that timing and runs no tuning for it.
+#define SD_HOST_TIMING_DEFAULT      (1U << SDBusTimingDefault)
+#define SD_HOST_TIMING_HIGH_SPEED   (1U << SDBusTimingHighSpeed)
+#define SD_HOST_TIMING_MMC_HS200    (1U << SDBusTimingMmcHs200)
+#define SD_HOST_TIMING_MMC_HS400_ES (1U << SDBusTimingMmcHs400Es)
 
 // The SD_HOST_TIMING_* bits of the timings at which the host must tune its
-// sampling point before data. A host accepts a tuning request only when its
-// SDHostLimits_t.Timings has one of these bits.
+// sampling point before data. Only HS200 needs it. A host accepts a tuning
+// request only when its SDHostLimits_t.Timings has one of these bits.
 #define SD_HOST_TIMINGS_WITH_TUNING SD_HOST_TIMING_MMC_HS200
 
 // Signaling voltage of the bus lines (CMD, CLK and DAT). The card supply
@@ -104,7 +118,7 @@ enum SDBusSignal {
     // 3.3 V. Every SD card starts here.
     SDBusSignal330 = 0,
     // 1.8 V. An eMMC device runs at 1.8 V up to 52 MHz without tuning.
-    // HS200 needs 1.8 V.
+    // HS200 and HS400 with enhanced strobe need 1.8 V.
     SDBusSignal180 = 1
 };
 
@@ -225,7 +239,9 @@ typedef struct SDBusSettings {
     // below SDHostLimits_t.MinimumClockHz is refused.
     uint32_t         ClockHz;
     enum SDBusWidth  Width;
-    // One of the timings in SDHostLimits_t.Timings.
+    // One of the timings in SDHostLimits_t.Timings. SDBusTimingMmcHs400Es
+    // comes only with SDBusWidth8 and SDBusSignal180, and it also turns on
+    // the host's sampling with the device's strobe.
     enum SDBusTiming Timing;
     enum SDBusPower  Power;
     enum SDBusDevice Device;
@@ -629,9 +645,13 @@ typedef struct SDHostOperations {
      *         OS_ENOTSUPPORTED for a value outside SDHostLimits_t, before
      *         any change. This includes a Timing that Limits.Timings does
      *         not list and a Signal that Limits.SignalVoltages does not
-     *         list. A clock above the host's maximum is lowered to the
-     *         maximum and succeeds. A nonzero clock below the minimum is
-     *         refused.
+     *         list. It also includes SDBusTimingMmcHs400Es with another
+     *         width than eight lines or another voltage than 1.8 V. A clock
+     *         above the host's maximum is lowered to the maximum and
+     *         succeeds. A nonzero clock below the minimum is refused.
+     *         With SDBusTimingMmcHs400Es the host samples data and
+     *         responses with the device's strobe. Every other timing turns
+     *         the strobe sampling off.
      *         A Signal that differs from the last SetBus while the card has
      *         power is a voltage switch, which a later design adds. A host
      *         that lists one voltage never sees one, because the card layer

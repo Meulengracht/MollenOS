@@ -57,8 +57,9 @@ Arm64GicDecodeInterrupt(
             interruptOut->Private = false;
             break;
         default:
-            // This includes extended PPIs (type 3). The GICv3 driver refuses
-            // a GIC that has them, as it does not set up their registers.
+            // This includes extended PPIs (type 3). The GICv3 driver accepts a
+            // GIC that has them, but keeps them disabled, so drivers cannot
+            // use them.
             return OS_ENOTSUPPORTED;
     }
 

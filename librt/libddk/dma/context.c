@@ -39,6 +39,11 @@ static mtx_t              g_dmaContextLock;
 static struct DMAContext* g_dmaContexts;
 static uint64_t           g_dmaRequestId;
 
+// Every DMA_CONTEXT_* flag this library knows. A binding reply with any other
+// bit set is refused, because the flag could change how the device addresses
+// must be used.
+#define __DMA_CONTEXT_KNOWN_FLAGS DMA_CONTEXT_TRANSLATED
+
 static void
 __Initialize(void)
 {
@@ -49,7 +54,8 @@ __Initialize(void)
 // Asks the device service for a binding, which is the permission to open a DMA
 // context for this device. A transport error does not tell us whether the service
 // granted it. decoded is set to true only when a reply was received and read, so
-// the caller can tell a clear rejection from an unknown result. The state of the
+// the caller can tell a clear rejection from an unknown result. On success the
+// binding and its DMA_CONTEXT_* flags are stored in the context. The state of the
 // context is left to the caller.
 static oserr_t
 __RequestBinding(
@@ -59,6 +65,7 @@ __RequestBinding(
     struct vali_link_message message = VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
     OSDmaBindingResult_t     binding = { 0 };
     oserr_t                  result = OS_EPROTOCOL;
+    uint32_t                 flags = 0;
     int                      status;
 
     *decoded = false;
@@ -80,7 +87,8 @@ __RequestBinding(
         &message.base,
         &result,
         &binding.Handle,
-        &binding.Generation
+        &binding.Generation,
+        &flags
     );
     if (status != 0) {
         WARNING("__RequestBinding: device %u decode failed: %i", context->Device, status);
@@ -92,6 +100,11 @@ __RequestBinding(
         return OS_EPROTOCOL;
     }
 
+    if (result == OS_EOK && (flags & ~__DMA_CONTEXT_KNOWN_FLAGS) != 0) {
+        ERROR("__RequestBinding: device %u received unknown flags 0x%x", context->Device, flags);
+        return OS_EPROTOCOL;
+    }
+
     *decoded = true;
     if (result != OS_EOK) {
         WARNING("__RequestBinding: device %u bind rejected: %u", context->Device, result);
@@ -99,6 +112,7 @@ __RequestBinding(
     }
 
     context->Binding = binding;
+    context->Flags = flags;
     return OS_EOK;
 }
 
@@ -229,6 +243,27 @@ discard:
     free(context);
     mtx_unlock(&g_dmaContextLock);
     return status;
+}
+
+oserr_t
+DMAContextGetFlags(
+    _In_  struct DMAContext* context,
+    _Out_ uint32_t*          flagsOut)
+{
+    if (context == NULL || flagsOut == NULL) {
+        WARNING("DMAContextGetFlags: missing context or flags output");
+        return OS_EINVALPARAMS;
+    }
+
+    // A context that only exists for cleanup has no usable binding, so it has
+    // no flags to report either.
+    if (context->State != DMAContextStateOpen) {
+        WARNING("DMAContextGetFlags: device %u context is not open", context->Device);
+        return OS_EINVALPARAMS;
+    }
+
+    *flagsOut = context->Flags;
+    return OS_EOK;
 }
 
 void

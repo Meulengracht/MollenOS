@@ -15,7 +15,7 @@ service device : message {
     func ioctl(uuid_t deviceId, uint request, uint8[] out) : (uint8[] in, oserr_t result) = 4;
     func ioctlex(uuid_t deviceId, int direction, uint command, ulong value, uint width) : (oserr_t result, ulong value) = 5;
 
-    func dma_bind(uuid_t deviceId, uint64 requestId) : (oserr_t result, uuid_t binding, uint64 generation) = 6;
+    func dma_bind(uuid_t deviceId, uint64 requestId) : (oserr_t result, uuid_t binding, uint64 generation, uint32 flags) = 6;
     
     func get_devices_by_protocol(uint8 protocolId) : () = 7;
     

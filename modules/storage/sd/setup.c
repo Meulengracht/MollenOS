@@ -509,8 +509,10 @@ _Static_assert(sizeof(((SDCard_t*)0)->MMCRegisters.Cid.ProductName) >= sizeof(((
 
 // One NOTICE line for a ready card: "SD: card ready, ..." or "MMC: device
 // ready, ...". The QEMU runners look for these lines. The kernel log cuts a
-// message at OSKERNELLOG_MESSAGE_MAX (255) characters. With a six-character
-// MMC product this line stays below 127, so it is never cut.
+// message at OSKERNELLOG_MESSAGE_MAX (255) characters. With the longest
+// texts of every field (a 20-digit size in MiB, "HS400 with enhanced
+// strobe" and a 10-digit clock) this line stays below 160, so it is never
+// cut.
 static void
 __LogReady(
     _In_ const SDCard_t* card)

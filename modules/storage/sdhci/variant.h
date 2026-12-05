@@ -42,6 +42,12 @@
 // maps it into SDHCIController_t.ConfigRegisters and releases it at teardown.
 // Setup fails when the board hooks cannot name one.
 #define SDHCI_VARIANT_CONFIG_REGISTERS 0x2U
+// The controller can sample with the device's strobe, and its ConfigureBus
+// hook turns that on for SDBusTimingMmcHs400Es and off for every other
+// timing. The standard capability registers have no bit for MMC HS400, so
+// only the variant can say this. Without the flag the engine never lists
+// HS400 with enhanced strobe (see SDHCICapabilitiesDeriveLimits).
+#define SDHCI_VARIANT_ENHANCED_STROBE  0x4U
 
 // Smallest register window the engine accepts. The standard register map
 // ends with the 16-bit host version register (SDHCI_HOST_VERSION).
@@ -112,7 +118,9 @@ typedef struct SDHCICapabilities {
     // SD_HOST_TIMING_* bits for SDHostLimits_t.Timings: the bus timings the
     // host supports. The engine adds SD_HOST_TIMING_DEFAULT. It removes
     // SD_HOST_TIMING_MMC_HS200 when the board does not allow it or the slot
-    // does not signal at 1.8 V (see SDHCICapabilitiesDeriveLimits).
+    // does not signal at 1.8 V. SD_HOST_TIMING_MMC_HS400_ES is never set
+    // here. The engine decides it on its own when it derives the limits (see
+    // SDHCICapabilitiesDeriveLimits).
     uint32_t Timings;
     // Voltage the slot's lines signal at. Not set by the variant. The engine
     // asks the board hooks for it (SDHCICapabilitiesSelectSignal) and

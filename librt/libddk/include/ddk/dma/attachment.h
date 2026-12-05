@@ -63,6 +63,73 @@ DMAAttachmentRegister(
     _Out_ OSDmaAttachmentId_t*               attachmentOut));
 
 /**
+ * @brief Creates a translated DMA domain and connects it to its IOMMU unit.
+ *
+ * A domain is one IOMMU address space that the listed devices share. The
+ * kernel waits until the IOMMU units have started, finds the unit and the
+ * hardware ID of every requester, and picks the address space itself. Once
+ * the domain is connected, the requesters can only reach memory that a driver
+ * has mapped through an attachment of the domain. Keep the devices idle while
+ * the domain is created.
+ *
+ * @param manager    Live manager handle owned by the calling security group.
+ * @param parameters Requesters and devices of the domain. Flags, Reserved and
+ *                   unused list entries must be 0.
+ * @param domainOut  Receives the manager-local domain ID on success.
+ * @return OS_EOK on success, OS_EINVALPARAMS for a bad request, OS_ENOTSUPPORTED
+ *         when a requester has no usable IOMMU route or the requesters are
+ *         behind different units, OS_EBUSY when a requester already belongs to
+ *         another domain, or another error. On failure no domain is left for
+ *         the caller to destroy, and domainOut is unchanged.
+ */
+DDKDECL(oserr_t,
+DMADomainCreate(
+    _In_  uuid_t                         manager,
+    _In_  const OSDmaDomainParameters_t* parameters,
+    _Out_ OSDmaDomainId_t*               domainOut));
+
+/**
+ * @brief Disconnects a translated DMA domain and frees it.
+ *
+ * Remove every attachment registered in the domain first. If the hardware
+ * cleanup cannot finish, the domain stays and the call can be repeated with
+ * the same ID.
+ *
+ * @param manager Live manager handle owned by the calling security group.
+ * @param domain  ID returned by DMADomainCreate.
+ * @return OS_EOK, OS_ENOENT if the ID is unknown, OS_EBUSY while an attachment
+ *         is still registered in the domain, a DMA context still uses its
+ *         address space or another call uses the domain, or a cleanup error.
+ */
+DDKDECL(oserr_t,
+DMADomainDestroy(
+    _In_ uuid_t                 manager,
+    _In_ const OSDmaDomainId_t* domain));
+
+/**
+ * @brief Registers one device of a translated domain with the manager.
+ *
+ * The device must be listed in the Devices of the domain. Its address ranges,
+ * host, requester group and cache policy come from the domain. The returned
+ * attachment ID works with the same bind, stop, event and remove calls as an
+ * attachment from DMAAttachmentRegister.
+ *
+ * @param manager       Live manager handle owned by the calling security group.
+ * @param parameters    Domain ID, device, reset group and address limit of the
+ *                      device. A limit above the domain's limit is allowed,
+ *                      and the kernel then uses the domain's limit.
+ * @param attachmentOut Receives the manager-local attachment ID on success.
+ * @return OS_EOK on success, OS_ENOENT if the domain ID is unknown, OS_EBUSY
+ *         while another call uses the domain, or another error. attachmentOut
+ *         is unchanged on failure.
+ */
+DDKDECL(oserr_t,
+DMAAttachmentRegisterTranslated(
+    _In_  uuid_t                                       manager,
+    _In_  const OSDmaTranslatedAttachmentParameters_t* parameters,
+    _Out_ OSDmaAttachmentId_t*                         attachmentOut));
+
+/**
  * @brief Reads a batch of waiting attachment events from the manager.
  *
  * Keep calling this in a loop until countOut is 0. Because the same event can

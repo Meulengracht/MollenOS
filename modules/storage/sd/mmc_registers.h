@@ -129,9 +129,11 @@ typedef struct MMCCsd {
 // EXT_CSD_REV from which GENERIC_CMD6_TIME and CACHE_SIZE are defined
 // (version 4.5).
 #define MMC_EXT_CSD_REVISION_GENERIC_TIME 6U
+// EXT_CSD_REV from which STROBE_SUPPORT is defined (version 5.1).
+#define MMC_EXT_CSD_REVISION_STROBE 8U
 
 // Bits of MMCExtCsd_t.DeviceType (DEVICE_TYPE) that setup uses. The other bits
-// list DDR, HS200 at 1.2 V and HS400, which are out of scope.
+// list DDR and the 1.2 V variants of HS200 and HS400, which are out of scope.
 // High speed at up to 26 MHz.
 #define MMC_DEVICE_TYPE_HS_26        0x1U
 // High speed at up to 52 MHz.
@@ -139,6 +141,10 @@ typedef struct MMCCsd {
 // HS200 at up to 200 MHz with the bus lines at 1.8 V. The 1.2 V variant (bit
 // 5) is not defined here, because no host of this driver signals at 1.2 V.
 #define MMC_DEVICE_TYPE_HS200_1_8V   0x10U
+// HS400 at up to 200 MHz on both clock edges with the bus lines at 1.8 V
+// (EXT_CSD revision 7 and later). Enhanced strobe also needs STROBE_SUPPORT.
+// The 1.2 V variant (bit 7) is left out for the same reason as above.
+#define MMC_DEVICE_TYPE_HS400_1_8V   0x40U
 
 /**
  * @brief Decoded EXT_CSD, the fields setup uses.
@@ -160,6 +166,9 @@ typedef struct MMCExtCsd {
     uint8_t  CacheControl;
     // HS_TIMING [185]: the timing the device uses.
     uint8_t  HsTiming;
+    // STROBE_SUPPORT [184]: nonzero when the device supports HS400 with
+    // enhanced strobe. Zero before revision 8, where the byte is reserved.
+    uint8_t  StrobeSupport;
     // SEC_COUNT [215:212]: capacity in 512-byte sectors. Zero before
     // revision 2, where the field is not defined.
     uint32_t SectorCount;

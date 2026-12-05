@@ -22,11 +22,11 @@
  * recoveries within 60 seconds. The first sets the card up with the same
  * settings. The second blocks the timing of a card that ran at a timing
  * faster than default, so the next setup uses the fastest timing that is
- * left. For an MMC device at HS200 that is high speed. For a card at high
- * speed it is default timing at 25 MHz (26 MHz on MMC). The second halves
- * the data clock of a card that already ran at default timing. The third
- * fails the disk. The card then stays unused until it is removed or
- * replaced.
+ * left. For an MMC device at HS400 with enhanced strobe that is HS200, and
+ * for one at HS200 it is high speed. For a card at high speed it is default
+ * timing at 25 MHz (26 MHz on MMC). The second halves the data clock of a
+ * card that already ran at default timing. The third fails the disk. The
+ * card then stays unused until it is removed or replaced.
  *
  * Setup limits. Card setup of a new card that fails in the four-line part
  * (SDCardSetupBusWidthFailed) is tried again with one data line. One that
@@ -105,9 +105,10 @@ SDSlotLimitAfterSetupFailure(
 
 // Slows the bus down for the next setup. A card that last ran at a timing
 // faster than default gets that timing blocked, so the next setup uses the
-// fastest timing that is left, with that timing's clock. After HS200 that is
-// high speed at up to 52 MHz. After high speed it is default timing at 25 MHz
-// (26 MHz on an MMC device). A card that already ran at default timing gets
+// fastest timing that is left, with that timing's clock. After HS400 with
+// enhanced strobe that is HS200 at up to 200 MHz on one clock edge. After
+// HS200 it is high speed at up to 52 MHz. After high speed it is default
+// timing at 25 MHz (26 MHz on an MMC device). A card that already ran at default timing gets
 // half the clock it last ran at, but never below the setup clock
 // (sd_setup.c and mmc_setup.c raise a lower limit).
 static void

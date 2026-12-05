@@ -100,6 +100,9 @@ struct DMAContext {
     uint64_t               RequestId;
     // Permission the device service gave this process to open a context.
     OSDmaBindingResult_t   Binding;
+    // DMA_CONTEXT_* flags that came with the binding. Only valid in the Open
+    // state.
+    uint32_t               Flags;
     // See enum __DMAContextState.
     enum __DMAContextState State;
     // Number of buffers and mappings from this context that are not released yet.

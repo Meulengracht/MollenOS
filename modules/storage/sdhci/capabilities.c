@@ -318,6 +318,68 @@ __DeriveClockLimits(
     return OS_EOK;
 }
 
+// Whether the host can run MMC HS400 with enhanced strobe. No capability bit
+// says so, so the engine decides it from what the variant, the board and the
+// slot report. All of these must hold:
+// - The board allows it (SDHCI_BOARD_MMC_HS400_ES).
+// - The variant can sample with the device's strobe
+//   (SDHCI_VARIANT_ENHANCED_STROBE).
+// - Host version 3.00 or later, which has host control 2 for the bus speed
+//   mode.
+// - The host lists high speed. MMC setup runs the device at high speed on
+//   its way to HS400 (mmc_setup.c), and without high speed the card clock
+//   stays at or below 25 MHz.
+// - The slot is wired for eight data lines. HS400 has no other width.
+// - The slot signals at 1.8 V, for the same reason as HS200 (see
+//   __DeriveTimings).
+// One TRACE line says that the timing is available, or names the first
+// condition that kept it out, in the order above.
+static bool
+__AllowsHs400Es(
+    _In_ SDHCIController_t* controller)
+{
+    const SDHCICapabilities_t* capabilities = &controller->Capabilities;
+
+    if ((controller->BoardValues.Flags & SDHCI_BOARD_MMC_HS400_ES) == 0) {
+        TRACE("SDHCI %u: no MMC HS400 with enhanced strobe, the %s board does not allow it",
+            controller->Device->Id, controller->Board->Name);
+        return false;
+    }
+
+    if ((controller->Variant->Flags & SDHCI_VARIANT_ENHANCED_STROBE) == 0) {
+        TRACE("SDHCI %u: no MMC HS400 with enhanced strobe, the %s variant cannot sample with the strobe",
+            controller->Device->Id, controller->Variant->Name);
+        return false;
+    }
+
+    if (capabilities->SpecVersion < SDHCI_SPEC_300) {
+        TRACE("SDHCI %u: no MMC HS400 with enhanced strobe, host version 0x%02x has no host control 2",
+            controller->Device->Id, capabilities->SpecVersion);
+        return false;
+    }
+
+    if ((capabilities->Timings & SD_HOST_TIMING_HIGH_SPEED) == 0) {
+        TRACE("SDHCI %u: no MMC HS400 with enhanced strobe, the host does not list high speed",
+            controller->Device->Id);
+        return false;
+    }
+
+    if ((capabilities->BusWidths & SD_HOST_BUS_WIDTH_8) == 0) {
+        TRACE("SDHCI %u: no MMC HS400 with enhanced strobe, the slot has no eight data lines",
+            controller->Device->Id);
+        return false;
+    }
+
+    if (capabilities->Signal != SDBusSignal180) {
+        TRACE("SDHCI %u: no MMC HS400 with enhanced strobe, the slot signals at %s",
+            controller->Device->Id, SDHCIBusSignalText(capabilities->Signal));
+        return false;
+    }
+    
+    TRACE("SDHCI %u: MMC HS400 with enhanced strobe available", controller->Device->Id);
+    return true;
+}
+
 static uint32_t
 __DeriveTimings(
     _In_ SDHCIController_t* controller)
@@ -346,6 +408,13 @@ __DeriveTimings(
     } else {
         TRACE("SDHCI %u: no MMC HS200, the slot signals at %s",
             controller->Device->Id, SDHCIBusSignalText(capabilities->Signal));
+    }
+
+    // HS400 with enhanced strobe comes from the engine alone. A bit that a
+    // variant set anyway is dropped (see SDHCICapabilities_t.Timings).
+    timings &= ~SD_HOST_TIMING_MMC_HS400_ES;
+    if (__AllowsHs400Es(controller)) {
+        timings |= SD_HOST_TIMING_MMC_HS400_ES;
     }
     return timings;
 }

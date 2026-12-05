@@ -162,12 +162,25 @@ static uint16_t
 __BusSpeedMode(
     _In_ enum SDBusTiming timing)
 {
-    // The UHS field of host control 2 for a timing. HS200 uses the SDR104
-    // mode, as in Linux's sdhci_set_uhs_signaling. Default and high speed
-    // timing need no mode of their own and use zero (SDR12).
+    // The UHS field of host control 2 for a timing, with the values of
+    // Linux's sdhci_set_uhs_signaling. HS200 uses the SDR104 mode, and HS400
+    // with enhanced strobe the HS400 mode (SDHCI_HOST_CONTROL2_UHS_HS400).
+    // Default and high speed timing use zero (SDR12): sdhci_set_uhs_signaling
+    // has no case for MMC or SD high speed, so it leaves the field clear.
+    //
+    // The values follow Linux on purpose, also for high speed, where Linux
+    // writes SDR25 for other BRCMSTB hosts (sdhci_brcmstb_set_uhs_signaling)
+    // and zero for the BCM2712, whose ops use sdhci_set_uhs_signaling. The
+    // BCM2712 host checks the mode together with its clock divisor and its
+    // pin selection. The comment in Linux's sdhci_bcm2712_hs400_downgrade
+    // says that its PHY "parses and validates the uhs_mode, divisor, pin_sel,
+    // and sampling clock select", and does not take a new configuration with
+    // high speed timing above 52 MHz. The values of Linux are the ones known
+    // to pass that check.
     switch (timing) {
-        case SDBusTimingMmcHs200: return SDHCI_HOST_CONTROL2_UHS_SDR104;
-        default: return SDHCI_HOST_CONTROL2_UHS_SDR12;
+        case SDBusTimingMmcHs200:   return SDHCI_HOST_CONTROL2_UHS_SDR104;
+        case SDBusTimingMmcHs400Es: return SDHCI_HOST_CONTROL2_UHS_HS400;
+        default:                    return SDHCI_HOST_CONTROL2_UHS_SDR12;
     }
 }
 
@@ -186,19 +199,24 @@ __WriteHostControl2(
     // signaling enable, when the slot signals at 1.8 V, and the bus speed
     // mode of the timing. The two tuning bits are never written here, so
     // every write drops the tuning result (see SDDataTuning in host.h).
-    // Before version 3 the register does not exist, and setup refuses 1.8 V
-    // and HS200 there (SDHCICapabilitiesSelectSignal and the SDR104 bit).
+    // Before version 3 the register does not exist, and setup refuses 1.8 V,
+    // HS200 and HS400 with enhanced strobe there
+    // (SDHCICapabilitiesSelectSignal, the SDR104 bit and
+    // SDHCICapabilitiesDeriveLimits).
     if (controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {
         return OS_EOK;
     }
+
     value = __BusSpeedMode(timing);
     if (controller->Bus.Signal == SDBusSignal180) {
         value |= SDHCI_HOST_CONTROL2_1V8_ENABLE;
     }
+
     status = SDHCIWrite16(controller, SDHCI_HOST_CONTROL2, value);
     if (status != OS_EOK) {
         return status;
     }
+
     if (controller->Bus.Signal != SDBusSignal180) {
         return OS_EOK;
     }
@@ -336,10 +354,18 @@ __WriteHostControl1(
     } else if (settings->Width == SDBusWidth4) {
         value |= SDHCI_HOST_CONTROL1_4BIT;
     }
-    // HS200 sets the high speed bit too. Linux's sdhci_set_ios sets it for
-    // high speed and for every faster timing.
-    if (settings->Timing == SDBusTimingHighSpeed || settings->Timing == SDBusTimingMmcHs200) {
-        value |= SDHCI_HOST_CONTROL1_HIGH_SPEED;
+
+    // HS200 and HS400 with enhanced strobe set the high speed bit too.
+    // Linux's sdhci_set_ios sets it for high speed and for every faster
+    // timing, MMC_TIMING_MMC_HS400 included.
+    switch (settings->Timing) {
+        case SDBusTimingHighSpeed:
+        case SDBusTimingMmcHs200:
+        case SDBusTimingMmcHs400Es:
+            value |= SDHCI_HOST_CONTROL1_HIGH_SPEED;
+            break;
+        default:
+            break;
     }
     return SDHCIWrite8(controller, SDHCI_HOST_CONTROL1, value);
 }
@@ -450,29 +476,44 @@ __ValidateBusSettings(
             controller->Device->Id, settings->ClockHz, limits->MinimumClockHz);
         return OS_ENOTSUPPORTED;
     }
+
     if ((limits->BusWidths & __WidthBit(settings->Width)) == 0) {
         WARNING("SDHCI %u: bus width %u is not supported (widths 0x%x)",
             controller->Device->Id, settings->Width, limits->BusWidths);
         return OS_ENOTSUPPORTED;
     }
+
     if ((limits->Timings & SDBusTimingBit(settings->Timing)) == 0) {
         WARNING("SDHCI %u: bus timing %u is not supported (timings 0x%x)",
             controller->Device->Id, settings->Timing, limits->Timings);
         return OS_ENOTSUPPORTED;
     }
+
     if ((limits->SignalVoltages & SDBusSignalBit(settings->Signal)) == 0) {
         WARNING("SDHCI %u: signaling voltage %u is not supported (voltages 0x%x)",
             controller->Device->Id, settings->Signal, limits->SignalVoltages);
         return OS_ENOTSUPPORTED;
     }
+
+    // HS400 with enhanced strobe exists only on eight lines at 1.8 V
+    // (SDBusTimingMmcHs400Es in host.h).
+    if (settings->Timing == SDBusTimingMmcHs400Es &&
+        (settings->Width != SDBusWidth8 || settings->Signal != SDBusSignal180)) {
+        WARNING("SDHCI %u: HS400 with enhanced strobe needs eight lines at 1.8 V, not width %u at %s",
+            controller->Device->Id, settings->Width, SDHCIBusSignalText(settings->Signal));
+        return OS_ENOTSUPPORTED;
+    }
+
     if (settings->Power != SDBusPowerOff && settings->Power != SDBusPowerOn) {
         WARNING("SDHCI %u: bus power value %u is not valid", controller->Device->Id, settings->Power);
         return OS_ENOTSUPPORTED;
     }
+
     if (settings->Device != SDBusDeviceSd && settings->Device != SDBusDeviceMmc) {
         WARNING("SDHCI %u: bus device kind %u is not valid", controller->Device->Id, settings->Device);
         return OS_ENOTSUPPORTED;
     }
+
     if (settings->Power == SDBusPowerOn && __SelectBusVoltage(controller, &voltage) != OS_EOK) {
         WARNING("SDHCI %u: the host cannot supply the card at 3.3 V", controller->Device->Id);
         return OS_ENOTSUPPORTED;
@@ -523,9 +564,10 @@ __ApplyBusSettings(
     // so it is written in every call, while the card clock is stopped. The
     // write also drops the tuning result. At a power on this is the second
     // write of the same value. The first had to come before the card supply.
-    // At 3.3 V the mode is always zero and the register is left alone. The
-    // BCM2711 host of the Raspberry Pi 4 needs a wait after every register
-    // write at low clocks, and nothing at 3.3 V needs this one.
+    // At 3.3 V the mode is always zero, because only default and high speed
+    // timing run there, and the register is left alone. The BCM2711 host of
+    // the Raspberry Pi 4 needs a wait after every register write at low
+    // clocks, and nothing at 3.3 V needs this one.
     if (controller->Bus.Signal == SDBusSignal180) {
         status = __WriteHostControl2(controller, settings->Timing);
         if (status != OS_EOK) {
@@ -534,8 +576,8 @@ __ApplyBusSettings(
     }
 
     // The card clock is stopped here, and the new one starts after this. A
-    // variant that selects pins or clock sources by timing does it now. The
-    // hook logs its own failure (variant.h).
+    // variant that selects pins, clock sources or strobe sampling by timing
+    // does it now. The hook logs its own failure (variant.h).
     status = controller->Variant->ConfigureBus(controller, settings);
     if (status != OS_EOK) {
         return status;
@@ -561,10 +603,12 @@ SDHCIBusSet(
         (controller->Stages & SDHCI_STAGE_CONFIGURED) == 0) {
         return OS_EINVALPARAMS;
     }
+    
     if (controller->Request.Active != NULL) {
         WARNING("SDHCI %u: bus settings refused while a request is accepted", controller->Device->Id);
         return OS_EBUSY;
     }
+
     if (SDHCIEventHostFailed(controller)) {
         WARNING("SDHCI %u: bus settings refused, the controller has failed", controller->Device->Id);
         return OS_EDEVFAULT;

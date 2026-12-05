@@ -116,6 +116,11 @@
 #define VIRTIO_F_RING_INDIRECT_DESC  (1ULL << 28)
 #define VIRTIO_F_RING_EVENT_IDX      (1ULL << 29)
 #define VIRTIO_F_RING_PACKED         (1ULL << 34)
+// ACCESS_PLATFORM: The device must use the addresses the platform gives the
+// driver for its memory accesses. This matters when an IOMMU translates the
+// device's DMA. A device without this bit treats those addresses as physical
+// memory addresses.
+#define VIRTIO_F_ACCESS_PLATFORM     (1ULL << 33)
 #define VIRTIO_F_NOTIFICATION_DATA   (1ULL << 38)
 #define VIRTIO_F_RING_RESET          (1ULL << 40)
 
@@ -321,8 +326,16 @@ typedef struct VirtioPciRegion {
 typedef struct VirtioPciTransport {
     // DMA context shared by queues, metadata and client buffer mappings.
     struct DMAContext* DmaContext;
+    // DMA_CONTEXT_* flags of DmaContext, read once when the transport is
+    // initialized. Feature negotiation uses DMA_CONTEXT_TRANSLATED.
+    uint32_t           DmaContextFlags;
+    // PCI bus control flags set by initialization: register decoding for the
+    // mapped BARs and DEVICEMANAGER_IOCTL_ENABLE. A bus control request
+    // replaces all earlier settings, so finishing initialization sends these
+    // again together with bus mastering.
+    unsigned int       BusControlFlags;
     // Register access is no longer allowed once cleanup starts.
-    bool Closing;
+    bool              Closing;
 	BusDevice_t*      Device;
 	VirtioPciRegion_t Regions[VIRTIO_PCI_CAP_COUNT];
 	uint64_t          DeviceFeatures;
@@ -376,8 +389,10 @@ _CODE_BEGIN
  * @brief Initializes a modern Virtio PCI transport.
  *
  * Finds the Virtio vendor capabilities and checks their BAR ranges. Maps each
- * referenced BAR, then enables PCI memory access and bus mastering. Device
- * reset and feature negotiation must be done separately.
+ * referenced BAR and enables PCI register access. Then opens the DMA context
+ * and keeps its DMA_CONTEXT_* flags in DmaContextFlags. Bus mastering stays off
+ * here. VirtioPciFinishInitialization() turns it on once the features are
+ * agreed. Device reset and feature negotiation must be done separately.
  *
  * The caller must keep @p device allocated until VirtioPciTransportDestroy()
  * succeeds. If initialization fails, cleanup is attempted. If cleanup also
@@ -390,7 +405,7 @@ _CODE_BEGIN
  * @return OS_EOK on success, OS_EINVALPARAMS for invalid arguments or a
  *         non-Virtio vendor, OS_ENOTSUPPORTED if the required modern PCI
  *         capabilities are absent, or another error from PCI configuration,
- *         BAR mapping, or bus control.
+ *         BAR mapping, bus control or the DMA context.
  */
 oserr_t
 VirtioPciTransportInitialize(
@@ -488,6 +503,11 @@ VirtioPciReset(
  * only features supported by both the device and driver. The device must
  * support every required feature.
  *
+ * VIRTIO_F_ACCESS_PLATFORM is always added to the supported features. If the
+ * DMA context is translated (DMA_CONTEXT_TRANSLATED), it is also added to the
+ * required features. A device that does not offer it is then refused before
+ * FEATURES_OK, because it would use device addresses as physical addresses.
+ *
  * On negotiation failure after reset, the device is marked FAILED. Queue and
  * device-specific setup must be completed before calling
  * VirtioPciFinishInitialization().
@@ -513,14 +533,19 @@ VirtioPciNegotiateFeatures(
  * @brief Completes device initialization after queue and device setup.
  *
  * Feature negotiation and queue and device setup must be complete first.
- * Sets DRIVER_OK, then checks that it was accepted and that FAILED and
+ * Enables PCI bus mastering, which lets the device read and write memory. Then
+ * sets DRIVER_OK and checks that it was accepted and that FAILED and
  * DEVICE_NEEDS_RESET are clear. If MsixEnabled is set, configuration changes
  * are assigned to table entry zero before setting DRIVER_OK.
  *
+ * A device sends no DMA before DRIVER_OK, so enabling bus mastering here is
+ * early enough. Recovery calls this again after a reset. Bus mastering is
+ * then already on, and enabling it again changes nothing.
+ *
  * @param transport The initialized and configured transport.
  * @return OS_EOK when DRIVER_OK is accepted, OS_EINVALPARAMS if @p transport
- *         is NULL, OS_EDEVFAULT if the vector is rejected or device status is invalid, or
- *         an I/O error from the common configuration region.
+ *         is NULL or not initialized, OS_EDEVFAULT if the vector is rejected or device status is invalid, or
+ *         an I/O error from the common configuration region or bus control.
  */
 oserr_t
 VirtioPciFinishInitialization(

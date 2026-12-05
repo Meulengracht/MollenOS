@@ -16,8 +16,9 @@
  *
  * Standard SDHCI host register map, taken from the SD Host Controller
  * Simplified Specification. Only the parts this driver uses are defined:
- * the version 2 and 3 programming model with ADMA2, and the bus speed mode
- * and sampling clock tuning that MMC HS200 needs. Command queueing and the
+ * the version 2 and 3 programming model with ADMA2, the bus speed mode and
+ * sampling clock tuning that MMC HS200 needs, and the bus speed mode of MMC
+ * HS400, which is outside the specification. Command queueing and the
  * version 4 additions are left out, except for the bits that reset handling
  * must clear.
  *
@@ -279,11 +280,16 @@
 #define SDHCI_HOST_CONTROL2              0x3EU
 // Bus speed mode, used only while the lines signal at 1.8 V. Default and
 // high speed timing use SDR12 (zero). MMC HS200 uses SDR104, the mode for
-// up to 208 MHz with tuning (Linux's sdhci_set_uhs_signaling does the same).
-// The other values of the field are left out.
+// up to 208 MHz with tuning. MMC HS400 uses 5, a value the SD Host
+// Controller specification leaves reserved. It is not a standard mode, but
+// Linux writes it on every SDHCI host at HS400 (SDHCI_CTRL_HS400 in
+// sdhci_set_uhs_signaling, marked "Non-standard" there), and hosts that run
+// HS400 take it. The values follow sdhci_set_uhs_signaling. The other values
+// of the field are left out.
 #define SDHCI_HOST_CONTROL2_UHS_MASK     0x0007U
 #define SDHCI_HOST_CONTROL2_UHS_SDR12    0x0000U
 #define SDHCI_HOST_CONTROL2_UHS_SDR104   0x0003U
+#define SDHCI_HOST_CONTROL2_UHS_HS400    0x0005U
 #define SDHCI_HOST_CONTROL2_1V8_ENABLE   (1U << 3)
 #define SDHCI_HOST_CONTROL2_DRIVER_MASK  (0x3U << 4)
 // Execute tuning. Set by the driver to start tuning. The host clears it once

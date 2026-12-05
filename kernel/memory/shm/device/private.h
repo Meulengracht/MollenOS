@@ -37,8 +37,8 @@
 // compared with the mapped length, the whole granules a mapping would hold,
 // before anything is allocated. Bounce storage comes from the small device
 // pool, which shared DMA allocations and IOMMU tables also use, so one mapping
-// must not be able to drain it. 262144 bytes is a sixteenth of the 4 MiB ARM64
-// pool. Direct bounce storage is not limited by this.
+// must not be able to drain it. 262144 bytes is a sixty-fourth of the 16 MiB
+// ARM64 pool. Direct bounce storage is not limited by this.
 //
 // The public headers cannot see this constant, so the value 262144 is written
 // out in kernel/include/shm/device.h, librt/libddk/include/ddk/dma.h,

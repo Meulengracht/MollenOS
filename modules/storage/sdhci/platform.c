@@ -216,6 +216,25 @@ __BoardAllowsHs200(
            (configuration->Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0;
 }
 
+// Whether the board allows MMC HS400 with enhanced strobe: its node lists
+// "mmc-hs400-1_8v", so the board is wired and qualified for HS400 at 1.8 V,
+// and "mmc-hs400-enhanced-strobe", so the host may sample with the device's
+// strobe, and "no-1-8-v" does not rule out 1.8 V on the lines. Linux needs
+// both properties too: mmc_select_card_type takes HS400 with enhanced strobe
+// only with MMC_CAP2_HS400_ES, which "mmc-hs400-enhanced-strobe" sets, and
+// with HS400 at 1.8 V. The engine still needs a variant with the strobe
+// switch, eight lines and a slot that signals at 1.8 V before it lists the
+// timing (SDHCICapabilitiesDeriveLimits). "mmc-hs400-1_2v" is not used,
+// because the engine has no 1.2 V signaling.
+static bool
+__BoardAllowsHs400Es(
+    _In_ const SDFirmwareConfiguration_t* configuration)
+{
+    return (configuration->Timings & SD_FIRMWARE_TIMING_MMC_HS400_1V8) != 0 &&
+           (configuration->Timings & SD_FIRMWARE_TIMING_MMC_HS400_STROBE) != 0 &&
+           (configuration->Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0;
+}
+
 static oserr_t
 __SetSignalSupply(
     _In_ SDHCIPlatform_t* platform,
@@ -407,12 +426,13 @@ __LogConfiguration(
     _In_ const SDHCIPlatform_t* platform)
 {
     const SDFirmwareConfiguration_t* configuration = &platform->Configuration;
-    char                            frequency[__FREQUENCY_TEXT_LENGTH];
+    char                             frequency[__FREQUENCY_TEXT_LENGTH];
 
     // One line, below the 255 characters a log entry holds
     // (OSKERNELLOG_MESSAGE_MAX). Polarity inputs are left out, as nothing uses
-    // them yet. Of the timing hints only the answer for HS200 is shown
-    // (__BoardAllowsHs200), the one hint the board values use. The config
+    // them yet. Of the timing hints only the answers for HS200 and for HS400
+    // with enhanced strobe are shown (__BoardAllowsHs200 and
+    // __BoardAllowsHs400Es), the hints the board values use. The config
     // range is left out too, and logged when a variant asks for it. "cd" is
     // the card detect policy and "wp" the write protect policy.
     if (configuration->MaxFrequency == 0) {
@@ -420,7 +440,8 @@ __LogConfiguration(
     } else {
         snprintf(frequency, sizeof(frequency), "%u Hz", configuration->MaxFrequency);
     }
-    NOTICE("SDHCI %u: SD config: memory slot, %u lines, max %s, %s, cd %s, wp %s, supplies%s%s%s, host reg %u, hs200 %s",
+
+    NOTICE("SDHCI %u: SD config: memory slot, %u lines, max %s, %s, cd %s, wp %s, supplies%s%s%s, host reg %u, hs200 %s, hs400es %s",
         platform->Device->Id, configuration->BusWidth, frequency,
         configuration->Removable ? "removable" : "non-removable",
         __CardDetectName(configuration->CardDetect), __WriteProtectName(configuration->WriteProtect),
@@ -428,7 +449,9 @@ __LogConfiguration(
         __HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC) ? " vqmmc" : "",
         configuration->Supplies == 0 ? " none" : "",
         platform->HostRegister,
-        __BoardAllowsHs200(configuration) ? "yes" : "no");
+        __BoardAllowsHs200(configuration) ? "yes" : "no",
+        __BoardAllowsHs400Es(configuration) ? "yes" : "no"
+    );
 }
 
 static oserr_t
@@ -474,9 +497,9 @@ __DescribeBoard(
     _In_  const SDHCICapabilities_t* capabilities,
     _Out_ SDHCIBoardValues_t*        valuesOut)
 {
-    SDHCIPlatform_t*                platform = __Platform(controller);
+    SDHCIPlatform_t*                 platform = __Platform(controller);
     const SDFirmwareConfiguration_t* configuration = &platform->Configuration;
-    oserr_t                         status;
+    oserr_t                          status;
 
     // The device tree describes the slot, so the capability register's slot
     // type is not used.
@@ -485,6 +508,7 @@ __DescribeBoard(
     if (status != OS_EOK) {
         return status;
     }
+
     valuesOut->Removable = configuration->Removable != 0;
     valuesOut->MaximumClockHz = configuration->MaxFrequency;
 
@@ -511,6 +535,12 @@ __DescribeBoard(
     // tuning needs.
     if (__BoardAllowsHs200(configuration)) {
         valuesOut->Flags |= SDHCI_BOARD_MMC_HS200;
+    }
+
+    // The same holds for HS400 with enhanced strobe. The BCM2712 variant
+    // selects its delay line clock for this flag too.
+    if (__BoardAllowsHs400Es(configuration)) {
+        valuesOut->Flags |= SDHCI_BOARD_MMC_HS400_ES;
     }
     return OS_EOK;
 }
@@ -544,6 +574,7 @@ __ReadRegisterPositions(
     if (DeviceFirmwareNodeProperty(node, "reg", &regLength) == NULL) {
         regLength = 0;
     }
+
     stride = (node->ParentAddressCells <= 4 && node->ParentSizeCells <= 4) ?
         (node->ParentAddressCells + node->ParentSizeCells) * 4 : 0;
     if (stride == 0 || regLength == 0 || regLength % stride) {
@@ -551,6 +582,7 @@ __ReadRegisterPositions(
               platform->Device->Id, regLength, stride, node->ParentAddressCells, node->ParentSizeCells);
         return OS_EINVALPARAMS;
     }
+
     ranges = regLength / stride;
 
     // Without names, the first range is the host registers.
@@ -605,6 +637,7 @@ __ReadConfiguration(
         DeviceFirmwareNodeDestroy(&node);
         return status;
     }
+
     status = __ReadRegisterPositions(platform, &node);
     DeviceFirmwareNodeDestroy(&node);
     if (status != OS_EOK) {
@@ -644,6 +677,7 @@ SDHCIPlatformSetup(
     if (status != OS_EOK) {
         return status;
     }
+    
     if (platform->Configuration.Role != SDFirmwareRoleMemory) {
         NOTICE("SDHCI %u: host has an SDIO function (role %u) and is not a memory slot, left alone",
             device->Id, platform->Configuration.Role);

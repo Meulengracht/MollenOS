@@ -81,8 +81,8 @@ typedef struct DMATranslatedDomainConfig {
  * Device must already appear in the domain's Devices list. ResetGroup is a
  * nonzero key shared by devices that can only be reset together, so if one
  * stops or resets, the kernel stops the whole group. AddressLimit is the
- * highest device address this device can reach and cannot exceed the domain's
- * AddressLimit.
+ * highest device address this device can reach. It may be above the domain's
+ * AddressLimit. The attachment keeps the lower of the two limits.
  */
 typedef struct DMATranslatedAttachmentParameters {
     uuid_t   Device;
@@ -242,6 +242,10 @@ DMATranslatedDomainDestroy(
  * the device uses the domain's shared IOVA space. Keep the manager reference
  * and the domain pointer valid until the result is published or cancelled.
  *
+ * The attachment keeps the lower of parameters->AddressLimit and the domain's
+ * AddressLimit. The domain's limit already includes the route and IOMMU unit
+ * limits, which the caller cannot see.
+ *
  * A retry with the same parameters returns the same attachment ID. On success,
  * the manager's UpdateLock stays held while the caller copies the ID back to
  * user space, so always finish with DMAManagerPublishAttachment or
@@ -252,8 +256,8 @@ DMATranslatedDomainDestroy(
  * @param parameters      Device ID, reset group, and device address limit.
  * @param registrationOut Receives the pending registration handle on success.
  * @param attachmentOut   Receives the attachment ID on success.
- * @return OS_EOK on success, OS_EINVALPARAMS for NULL inputs, a device outside
- *         the domain, or an AddressLimit above the domain's limit, OS_EBUSY if
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL inputs or a device
+ *         outside the domain, OS_EBUSY if
  *         the domain is Closing or not Connected, or any error from
  *         DMAManagerPrepareAttachment.
  */

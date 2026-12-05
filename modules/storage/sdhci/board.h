@@ -57,6 +57,12 @@
 // the host's capability register lists SDR104, because the traces of the
 // board decide whether 200 MHz works.
 #define SDHCI_BOARD_MMC_HS200          0x8U
+// The board is wired and qualified for MMC HS400 with enhanced strobe at
+// 1.8 V ("mmc-hs400-1_8v" together with "mmc-hs400-enhanced-strobe" in a
+// device tree). The device sends its data and a strobe at 200 MHz on both
+// clock edges, so the traces of the board decide whether it works. Without
+// the flag the engine does not list the timing.
+#define SDHCI_BOARD_MMC_HS400_ES       0x10U
 
 /**
  * @brief Board values of one slot, applied by the engine after the variant

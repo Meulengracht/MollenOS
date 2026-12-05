@@ -105,7 +105,8 @@ SDHCIBusSelectClock(
  * bus power off, then the board's card supply.
  *
  * Host control 2 holds the 1.8 V signaling enable bit and the bus speed mode
- * of the timing (SDR104 for HS200, zero otherwise). On a slot at 1.8 V it is
+ * of the timing (SDR104 for HS200, the HS400 mode for HS400 with enhanced
+ * strobe, zero otherwise). On a slot at 1.8 V it is
  * written in every call while the card clock is stopped. That write never
  * carries the two tuning bits, so every call drops the tuning result, also
  * one that fails after the write. On a slot at 3.3 V the register is not
@@ -125,8 +126,10 @@ SDHCIBusSelectClock(
  * @param settings Settings to apply.
  * @param clockHzOut Receives the card clock in Hz, zero when stopped.
  * @return OS_EOK, OS_EINVALPARAMS for a NULL argument or an unconfigured
- *         controller, OS_ENOTSUPPORTED for settings outside the limits (no
- *         register is changed), OS_EBUSY while a request is accepted (no
+ *         controller, OS_ENOTSUPPORTED for settings outside the limits or
+ *         for HS400 with enhanced strobe on another width than eight lines
+ *         or at another voltage than 1.8 V (no register is changed in
+ *         either case), OS_EBUSY while a request is accepted (no
  *         register is changed), OS_EDEVFAULT when the controller is failed,
  *         when the board hook reports another signaling voltage at power on
  *         than settings->Signal, or when the slot signals at 1.8 V and the

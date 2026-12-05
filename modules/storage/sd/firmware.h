@@ -74,10 +74,12 @@ enum SDFirmwareWriteProtect {
 #define SD_FIRMWARE_SIGNAL_1V8 0x2U
 
 // Timing hints from firmware, one bit per property. The decoder stores them
-// in SDFirmwareConfiguration_t.Timings. One bit is read: the SDHCI board
-// hooks of a device tree host (../sdhci/platform.c) allow MMC HS200 for
-// SD_FIRMWARE_TIMING_MMC_HS200_1V8. No code reads the others. A driver that
-// uses them must still check what the host and card support.
+// in SDFirmwareConfiguration_t.Timings. Three bits are read, by the SDHCI
+// board hooks of a device tree host (../sdhci/platform.c). They allow MMC
+// HS200 for SD_FIRMWARE_TIMING_MMC_HS200_1V8, and MMC HS400 with enhanced
+// strobe when both SD_FIRMWARE_TIMING_MMC_HS400_1V8 and
+// SD_FIRMWARE_TIMING_MMC_HS400_STROBE are set. No code reads the others. A
+// driver that uses them must still check what the host and card support.
 #define SD_FIRMWARE_TIMING_SD_HIGHSPEED     0x0001U // cap-sd-highspeed
 #define SD_FIRMWARE_TIMING_MMC_HIGHSPEED    0x0002U // cap-mmc-highspeed
 #define SD_FIRMWARE_TIMING_UHS_SDR12        0x0004U // sd-uhs-sdr12

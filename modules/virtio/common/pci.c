@@ -627,20 +627,32 @@ VirtioPciTransportInitialize(
         ERROR("Virtio DMA context creation failed: %u", oserr);
         goto error;
     }
-    // With register access on, the driver can read the device's capability list
-    // before the DMA binding exists. Bus mastering (the device's ability to read
-    // and write memory) is only allowed once the kernel has accepted the binding.
+
+    // Feature negotiation needs to know whether an IOMMU translates the
+    // device's DMA. The flags stay the same for the life of the context.
+    oserr = DMAContextGetFlags(transport->DmaContext, &transport->DmaContextFlags);
+    if (oserr != OS_EOK) {
+        ERROR("VirtioPciTransportInitialize: reading the DMA context flags failed: %u", oserr);
+        goto error;
+    }
+
+    // Allow legacy (INTx) interrupts with DEVICEMANAGER_IOCTL_ENABLE. Each bus
+    // control request replaces the earlier one, so the register decoding from
+    // the request above is sent again. Bus mastering (the device's ability to
+    // read and write memory) stays off until VirtioPciFinishInitialization().
+    // By then the features are agreed, and a device the driver refuses never
+    // gets access to memory.
+    transport->BusControlFlags = controlFlags | DEVICEMANAGER_IOCTL_ENABLE;
     oserr = OSDeviceIOCtl(
         device->Base.Id,
         OSIOCTLREQUEST_BUS_CONTROL,
         &(struct OSIOCtlBusControl) {
-            .Flags = controlFlags | DEVICEMANAGER_IOCTL_ENABLE |
-                     DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE
+            .Flags = transport->BusControlFlags
         },
         sizeof(struct OSIOCtlBusControl)
     );
     if (oserr != OS_EOK) {
-        ERROR("VirtioPciTransportInitialize: DMA enable failed: %u", oserr);
+        ERROR("VirtioPciTransportInitialize: interrupt enable failed: %u", oserr);
         goto error;
     }
     return OS_EOK;
@@ -766,6 +778,16 @@ VirtioPciNegotiateFeatures(
     // specific to their device.
     supportedFeatures |= VIRTIO_F_VERSION_1;
     requiredFeatures  |= VIRTIO_F_VERSION_1;
+
+    // Our drivers always give the device addresses from the DMA context, so we
+    // always accept ACCESS_PLATFORM. When an IOMMU translates the device's DMA,
+    // those addresses are not physical addresses. A device that ignores them
+    // would then write to the wrong memory, so the bit becomes required.
+    supportedFeatures |= VIRTIO_F_ACCESS_PLATFORM;
+    if (transport->DmaContextFlags & DMA_CONTEXT_TRANSLATED) {
+        requiredFeatures |= VIRTIO_F_ACCESS_PLATFORM;
+    }
+
     if ((requiredFeatures & ~supportedFeatures) != 0) {
         return OS_EINVALPARAMS;
     }
@@ -790,6 +812,11 @@ VirtioPciNegotiateFeatures(
         goto error;
     }
     if ((transport->DeviceFeatures & requiredFeatures) != requiredFeatures) {
+        if ((requiredFeatures & VIRTIO_F_ACCESS_PLATFORM) &&
+            !(transport->DeviceFeatures & VIRTIO_F_ACCESS_PLATFORM)) {
+            ERROR("VirtioPciNegotiateFeatures: refusing the device. Its DMA is translated, but it does not "
+                  "offer ACCESS_PLATFORM and would use device addresses as physical addresses");
+        }
         oserr = OS_ENOTSUPPORTED;
         goto error;
     }
@@ -834,7 +861,9 @@ VirtioPciFinishInitialization(
     oserr_t  oserr;
     TRACE("VirtioPciFinishInitialization: starting");
 
-    if (transport == NULL) {
+    // The bus control request below needs the device of an initialized
+    // transport.
+    if (transport == NULL || transport->Device == NULL) {
         return OS_EINVALPARAMS;
     }
 
@@ -864,6 +893,23 @@ VirtioPciFinishInitialization(
         if (value != 0) {
             return OS_EDEVFAULT;
         }
+    }
+
+    // Feature negotiation has accepted the device, so it may now read and write
+    // memory. A device sends no DMA before DRIVER_OK, so bus mastering must be
+    // on before we set it. Recovery calls this again with bus mastering already
+    // on. Sending the same flags again changes nothing.
+    oserr = OSDeviceIOCtl(
+        transport->Device->Base.Id,
+        OSIOCTLREQUEST_BUS_CONTROL,
+        &(struct OSIOCtlBusControl) {
+            .Flags = transport->BusControlFlags | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE
+        },
+        sizeof(struct OSIOCtlBusControl)
+    );
+    if (oserr != OS_EOK) {
+        ERROR("VirtioPciFinishInitialization: bus mastering enable failed: %u", oserr);
+        return oserr;
     }
 
     oserr = __AddStatus(transport, VIRTIO_STATUS_DRIVER_OK);

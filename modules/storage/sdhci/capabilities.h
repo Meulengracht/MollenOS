@@ -137,7 +137,12 @@ SDHCICapabilitiesSelectDmaFormat(
  * HS200 is listed only when all three hold: the host lists SDR104 (version
  * 3.00 or later), the board allows it (SDHCI_BOARD_MMC_HS200) and the slot
  * signals at 1.8 V. One TRACE line says whether HS200 is listed, and if not,
- * which condition kept it out.
+ * which condition kept it out. MMC HS400 with enhanced strobe has no
+ * capability bit. It is listed only when the board allows it
+ * (SDHCI_BOARD_MMC_HS400_ES), the variant can sample with the device's strobe
+ * (SDHCI_VARIANT_ENHANCED_STROBE), the host is version 3.00 or later and
+ * lists high speed, the slot is wired for eight data lines and it signals at
+ * 1.8 V. A second TRACE line says the same for this timing.
  *
  * @param controller Controller whose capabilities were read.
  * @return OS_EOK, or OS_ENOTSUPPORTED (logged) when the clock range does not

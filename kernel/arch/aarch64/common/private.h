@@ -167,8 +167,12 @@
 #define ARM64_MEMORY_MASK_LOW    0x7fffffffULL
 #define ARM64_MEMORY_MASK_32     0xffffffffULL
 
-// Default device pool size (4 MiB), sized in whole 2 MiB ARM64_BLOCK_SIZE blocks.
-#define ARM64_DEVICE_POOL_SIZE   0x400000ULL
+// Default device pool size (16 MiB), sized in whole 2 MiB ARM64_BLOCK_SIZE
+// blocks. It is used when the boot loader marks no pool of its own. The V3D
+// GPU of the Raspberry Pi needs one uncached block of 4 MiB for its page
+// table, next to what the other drivers use. The same size applies to every
+// ARM64 platform, ACPI ones included.
+#define ARM64_DEVICE_POOL_SIZE   0x1000000ULL
 
 // ACPI platforms lack Device Tree DMA windows, so place the pool below 2 GiB
 // where 31-bit and 32-bit devices can reach it. Device Tree platforms compute

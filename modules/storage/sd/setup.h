@@ -213,7 +213,8 @@ SDSetupDataClockLimit(
  * to the data rate. Bus width and timing stay as the earlier steps set them.
  * The clock is the one SDSetupDataClockLimit gives for timingClockHz. On SD
  * this is the last step, so setup ends successfully when the host applies
- * the clock. On MMC at HS200 only the tuning step follows.
+ * the clock. On MMC at HS200 only the tuning step follows. At HS400 with
+ * enhanced strobe nothing follows, as on SD.
  *
  * @param card Card being set up.
  * @param timingClockHz Highest clock of the timing in use, picked by the

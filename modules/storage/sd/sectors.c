@@ -371,7 +371,10 @@ _Static_assert(sizeof(g_sectorSteps) / sizeof(g_sectorSteps[0]) == __StepCount,
 // Timeouts.
 
 // Time in microseconds to move bytes over the data lines at clockHz, rounded
-// up. Each line carries one bit per clock cycle. clockHz must be nonzero.
+// up. Each line is counted with one bit per clock cycle. At HS400 with
+// enhanced strobe a line carries two, on both clock edges, so the result is
+// twice the real time there. That only makes the data timeout longer.
+// clockHz must be nonzero.
 static uint64_t
 __TransferTimeUs(
     _In_ uint64_t        bytes,

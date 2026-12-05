@@ -59,6 +59,7 @@
 #define __EXT_CSD_PARTITION_SUPPORT     160U
 #define __EXT_CSD_PARTITION_CONFIG      179U
 #define __EXT_CSD_ERASED_MEM_CONT       181U
+#define __EXT_CSD_STROBE_SUPPORT        184U
 #define __EXT_CSD_HS_TIMING             185U
 #define __EXT_CSD_REV                   192U
 #define __EXT_CSD_STRUCTURE             194U
@@ -260,6 +261,9 @@ MMCExtCsdDecode(
     if (extCsd.Revision >= MMC_EXT_CSD_REVISION_GENERIC_TIME) {
         extCsd.GenericSwitchTimeMs = (uint32_t)data[__EXT_CSD_GENERIC_CMD6_TIME] * __EXT_CSD_TIME_UNIT_MS;
         extCsd.CacheSizeKiB = __ExtCsdWord(data, __EXT_CSD_CACHE_SIZE);
+    }
+    if (extCsd.Revision >= MMC_EXT_CSD_REVISION_STROBE) {
+        extCsd.StrobeSupport = data[__EXT_CSD_STROBE_SUPPORT];
     }
 
     *extCsdOut = extCsd;

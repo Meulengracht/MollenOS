@@ -51,7 +51,66 @@ DMAAttachmentRegister(
         return OS_EINVALPARAMS;
     }
 
-    status = Syscall_DmaAttachmentRegister(manager, parameters, &attachment);
+    status = Syscall_DmaAttachmentRegister(
+        manager,
+        parameters,
+        &attachment
+    );
+    if (status == OS_EOK) {
+        *attachmentOut = attachment;
+    }
+    return status;
+}
+
+oserr_t
+DMADomainCreate(
+    _In_  uuid_t                         manager,
+    _In_  const OSDmaDomainParameters_t* parameters,
+    _Out_ OSDmaDomainId_t*               domainOut)
+{
+    OSDmaDomainId_t domain;
+    oserr_t         status;
+
+    if (parameters == NULL || domainOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = Syscall_DmaDomainCreate(manager, parameters, &domain);
+    if (status == OS_EOK) {
+        *domainOut = domain;
+    }
+    return status;
+}
+
+oserr_t
+DMADomainDestroy(
+    _In_ uuid_t                 manager,
+    _In_ const OSDmaDomainId_t* domain)
+{
+    if (domain == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    return Syscall_DmaDomainDestroy(manager, domain);
+}
+
+oserr_t
+DMAAttachmentRegisterTranslated(
+    _In_  uuid_t                                       manager,
+    _In_  const OSDmaTranslatedAttachmentParameters_t* parameters,
+    _Out_ OSDmaAttachmentId_t*                         attachmentOut)
+{
+    OSDmaAttachmentId_t attachment;
+    oserr_t             status;
+
+    if (parameters == NULL || attachmentOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = Syscall_DmaAttachmentRegisterTranslated(
+        manager,
+        parameters,
+        &attachment
+    );
     if (status == OS_EOK) {
         *attachmentOut = attachment;
     }

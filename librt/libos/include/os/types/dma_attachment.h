@@ -145,7 +145,8 @@ typedef struct OSDmaDomainId {
  * Devices of the domain named by Domain. ResetGroup is a nonzero key shared by
  * devices that can only be reset together, as in OSDmaAttachmentParameters_t.
  * AddressLimit is the highest device address (inclusive) that the device can
- * use, and must not be above the domain's limit. The address ranges, the host,
+ * use. It may be above the domain's limit, which the caller cannot see. The
+ * kernel then uses the domain's limit. The address ranges, the host,
  * the requester group and the cache policy come from the domain.
  */
 typedef struct OSDmaTranslatedAttachmentParameters {

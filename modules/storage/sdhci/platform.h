@@ -35,7 +35,9 @@
  * 3. Leave a host alone whose role is not a memory slot, such as a host with
  *    a Wi-Fi chip below it. Nothing else is called for it.
  * 4. Log the configuration in one line. It ends with "hs200 yes" or
- *    "hs200 no", whether the board allows HS200 (see the board values below).
+ *    "hs200 no", whether the board allows HS200, and "hs400es yes" or
+ *    "hs400es no", whether it allows HS400 with enhanced strobe (see the
+ *    board values below).
  * 5. DeviceSupplyManage for "vmmc" and "vqmmc" when the configuration names
  *    them. DevicePrepare then reserves both supplies without switching them,
  *    because card setup runs a controlled power cycle itself.
@@ -81,10 +83,15 @@
  *   SDHCI_BOARD_BROKEN_CARD_DETECT for "broken-cd". SDHCI_BOARD_MMC_HS200
  *   when the node lists "mmc-hs200-1_8v" and has no "no-1-8-v". The engine
  *   lists HS200 only when the host also lists SDR104 and the slot signals at
- *   1.8 V (capabilities.h). With these board hooks the slot signals at
- *   1.8 V only when "vqmmc" cannot give 3.3 V (see the signaling voltage
- *   above), as on the Compute Module 5. The BCM2712 variant also selects
- *   its delay line clock for the flag (variants/bcm2712.h).
+ *   1.8 V (capabilities.h). SDHCI_BOARD_MMC_HS400_ES when the node lists
+ *   both "mmc-hs400-1_8v" and "mmc-hs400-enhanced-strobe" and has no
+ *   "no-1-8-v". The engine lists HS400 with enhanced strobe only when the
+ *   variant can sample with the device's strobe, the host lists high speed,
+ *   and the slot has eight lines and signals at 1.8 V (capabilities.h).
+ *   With these board hooks the slot signals at 1.8 V only when "vqmmc"
+ *   cannot give 3.3 V (see the signaling voltage above), as on the Compute
+ *   Module 5. The BCM2712 variant also selects its delay line clock for
+ *   either flag (variants/bcm2712.h).
  *
  * Teardown needs nothing from this file. The engine switches the card supply
  * off before DeviceStop (SDHCIControllerDestroy), and DeviceStop releases
