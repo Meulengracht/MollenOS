@@ -27,13 +27,25 @@ struct PciDmaDescription;
 /**
  * @brief Copied address ranges and cache policy for a host or its RP1 child.
  *
- * Host identifies the PCI controller. Each range's DeviceBase is a PCI address
- * for a host query and an RP1 address for a child query. PhysicalBase means a CPU
- * physical address. These are addressable regions, not allocated buffers or a
- * measurement of installed RAM. All values are stored directly in the structure.
+ * Host identifies the PCI controller. RouteKind tells whether the DMA of the
+ * devices below the host goes straight to memory or passes an IOMMU.
+ *
+ * A direct route lists its reach in Map. Each range's DeviceBase is a PCI
+ * address for a host query and an RP1 address for a child query. PhysicalBase
+ * means a CPU physical address. These are addressable regions, not allocated
+ * buffers or a measurement of installed RAM. AddressLimit stays 0, as the
+ * ranges already give the limit.
+ *
+ * A translated route has no ranges, because the kernel chooses the device
+ * addresses of each DMA domain. AddressLimit is then the highest device
+ * address (inclusive) that the PCI root allows.
+ *
+ * All values are stored directly in the structure.
  */
 struct PciDmaDescription {
     struct PciHostIdentification Host;
+    enum DmDmaRouteKind          RouteKind;
+    uint64_t                     AddressLimit;
     enum DmDmaCachePolicy        CachePolicy;
     DmDmaMap_t                   Map;
 };
@@ -77,20 +89,25 @@ PciHostGetIdentityDma(
     _Out_ struct PciDmaDescription* description);
 
 /**
- * @brief Turn the DMA rules stored with an ACPI host into address ranges.
+ * @brief Turn the DMA rules stored with an ACPI host into a DMA description.
  *
  * The host must already have its root information loaded, which happens before
- * enumeration. The ranges describe memory that devices can reach directly, up
- * to the address limit the kernel reported. The firmware is not asked again, and
- * no bus-master register is changed. A host with no stored rules gets no DMA.
- * The host identification is filled in afterwards by PciHostGetDmaDescription,
- * once this function has succeeded.
+ * enumeration. The firmware is not asked again, and no bus-master register is
+ * changed. A host with no stored rules gets no DMA. The host identification is
+ * filled in afterwards by PciHostGetDmaDescription, once this function has
+ * succeeded.
  *
- * @return OS_EOK on success. OS_ENOTSUPPORTED if the stored rules are missing
- *         or do not allow direct addressing. OS_EINVALPARAMS if an argument,
- *         the status or the flags are invalid. The error the kernel stored
- *         during discovery is returned as is. On failure description is not
- *         changed.
+ * A root with ACPI_PCI_DMA_DIRECT gives a direct description. Its one range
+ * describes memory that devices can reach directly, up to the address limit
+ * the kernel reported. A root with ACPI_PCI_DMA_TRANSLATED gives a translated
+ * description with that address limit and no ranges. Either kind needs a
+ * root with coherent caches.
+ *
+ * @return OS_EOK on success. OS_ENOTSUPPORTED if the stored rules are missing,
+ *         name no kind of DMA, or need cache maintenance. OS_EINVALPARAMS if
+ *         an argument, the status or the flags are invalid. The error the
+ *         kernel stored during discovery is returned as is. On failure
+ *         description is not changed.
  */
 __EXTERN oserr_t
 PciHostGetAcpiDma(

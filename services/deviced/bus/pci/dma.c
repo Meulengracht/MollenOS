@@ -84,20 +84,13 @@ PciHostGetAcpiDma(
         return OS_EINVALPARAMS;
     }
 
-    // A translated root needs a DMA domain for each device. deviced creates
-    // these from slice 4B.3 of docs/iommu-patch-4b.md. Until then the devices
-    // below the root get no DMA, as they had before the kernel set the flag.
-    if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {
-        WARNING("PciHostGetAcpiDma: root %u is translated by an IOMMU, which deviced does not support yet",
-                host->AcpiRootId);
+    if (!(policy->Flags & (ACPI_PCI_DMA_DIRECT | ACPI_PCI_DMA_TRANSLATED))) {
+        WARNING("PciHostGetAcpiDma: root %u has no DMA policy", host->AcpiRootId);
         return OS_ENOTSUPPORTED;
     }
 
-    if (!(policy->Flags & ACPI_PCI_DMA_DIRECT)) {
-        WARNING("PciHostGetAcpiDma: root %u has no direct DMA policy", host->AcpiRootId);
-        return OS_ENOTSUPPORTED;
-    }
-
+    // The kernel builds every translated domain as coherent (B5 in
+    // docs/iommu-patch-4b.md), so both kinds need a coherent root.
     if (policy->CachePolicy != SHMDeviceCacheCoherent) {
         WARNING("PciHostGetAcpiDma: root %u has unsupported cache policy %u",
                 host->AcpiRootId, policy->CachePolicy);
@@ -108,6 +101,23 @@ PciHostGetAcpiDma(
     // host. The cache setting has its own enum in this service, separate from
     // the one in the DDK, so it is converted here.
     result.CachePolicy = DmDmaCacheCoherent;
+
+    // The DMA of a translated root passes an IOMMU. deviced creates a DMA
+    // domain for each device, and the kernel picks the device addresses inside
+    // it. So there are no ranges to report, only the highest address the root
+    // allows.
+    if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {
+        result.RouteKind = DmDmaRouteKindTranslated;
+        result.AddressLimit = policy->AddressLimit;
+        DEBUG("PciHostGetAcpiDma: host %u root %u coherent translated DMA limit=0x%llx",
+              host->Identification.HostId, host->AcpiRootId,
+              (unsigned long long)policy->AddressLimit);
+
+        *description = result;
+        return OS_EOK;
+    }
+
+    result.RouteKind = DmDmaRouteKindDirect;
     result.Map.Count = 1;
 
     // The length is the number of bytes, which would be 2^64 for the full address

@@ -19,8 +19,10 @@
  * Access to PCI configuration space, declared in config.h. PciRead8, PciRead16
  * and PciRead32 and their write counterparts go through the operations of the
  * host. PciDeviceRead and PciDeviceWrite address one function. PciReadVendorId
- * and the readers after it return single header fields for the bus scan, and
- * PciFindCapability walks the standard capability list.
+ * and the readers after it return single header fields for the bus scan.
+ * PciFindCapability walks the standard capability list, and
+ * PciFindExtendedCapability walks the PCI Express extended capability list.
+ * PciReadExpressPortType reads the PCI Express port type of a bridge.
  */
 
 #include <bus/pci/config.h>
@@ -365,4 +367,92 @@ PciFindCapability(
         );
     }
     return 0;
+}
+
+uint16_t
+PciFindExtendedCapability(
+    _In_ PciHost_t*   host,
+    _In_ unsigned int bus,
+    _In_ unsigned int device,
+    _In_ unsigned int function,
+    _In_ uint16_t     id)
+{
+    unsigned int i;
+    uint32_t     header;
+    uint16_t     offset;
+
+    // Hosts without extended configuration space only give access to the
+    // first 256 bytes, so the list cannot be read there.
+    if (!host->IsExtended) {
+        return 0;
+    }
+
+    // The list always starts at 0x100. A function without extended
+    // capabilities reads 0 there, and a function that does not answer reads
+    // all ones.
+    offset = PCI_EXTENDED_CAPABILITY_START;
+    for (i = 0; i < PCI_EXTENDED_CAPABILITY_LIST_MAX_ENTRIES; i++) {
+        header = PciRead32(host, bus, device, function, offset);
+        if (header == 0 || header == 0xFFFFFFFF) {
+            return 0;
+        }
+
+        if ((header & PCI_EXTENDED_CAPABILITY_ID_MASK) == id) {
+            return offset;
+        }
+
+        // The next pointer is 12 bits with the low two bits masked off, so it
+        // is always aligned and a 4-byte header at it always fits below 4096.
+        // A pointer of 0 ends the list. Any other pointer below 0x100 leads
+        // back into the standard configuration space and means the list is
+        // broken.
+        offset = (uint16_t)((header >> PCI_EXTENDED_CAPABILITY_NEXT_SHIFT) & PCI_EXTENDED_CAPABILITY_NEXT_MASK);
+        if (offset < PCI_EXTENDED_CAPABILITY_START) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+int
+PciReadExpressPortType(
+    _In_  PciDevice_t* bridge,
+    _Out_ uint8_t*     offsetOut,
+    _Out_ uint16_t*    capabilitiesOut)
+{
+    uint16_t capabilities;
+    uint8_t  offset;
+
+    *offsetOut = 0;
+    *capabilitiesOut = 0;
+
+    if (bridge->Header == NULL || !bridge->IsBridge) {
+        return -1;
+    }
+
+    offset = PciFindCapability(
+        bridge->Host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        PCI_CAPABILITY_ID_EXPRESS
+    );
+    if (offset == 0 || offset > PCI_CONFIG_SPACE_SIZE - PCI_EXPRESS_CAPABILITIES_END) {
+        return -1;
+    }
+
+    capabilities = PciRead16(
+        bridge->Host,
+        bridge->Bus,
+        bridge->Slot,
+        bridge->Function,
+        offset + PCI_EXPRESS_CAPABILITIES_OFFSET
+    );
+    if (capabilities == 0xFFFF) {
+        return -1;
+    }
+
+    *offsetOut = offset;
+    *capabilitiesOut = capabilities;
+    return (capabilities >> PCI_EXPRESS_TYPE_SHIFT) & PCI_EXPRESS_TYPE_MASK;
 }

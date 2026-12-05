@@ -18,6 +18,7 @@
  *
  */
 
+#include <ddk/dma.h>
 #include <ddk/utils.h>
 #include <internal/_syscalls.h>
 #include <os/types/dma.h>
@@ -28,6 +29,9 @@
 
 #include "dma-private.h"
 #include "device-private.h"
+
+// A PCI requester ID is 16 bits: bus, device and function number.
+#define DM_DMA_REQUESTER_ID_MAX 0xFFFFU
 
 struct usched_mtx g_dmDmaLock;
 DmDmaState_t      g_dmDmaState;
@@ -63,25 +67,68 @@ __FindDmaHost(
     return NULL;
 }
 
-// Build the kernel's input from the saved route. Unused range entries and
-// reserved fields are zeroed on purpose, because the kernel checks them when
-// it validates the registration.
+// Call with g_dmDmaLock held. Takes a device record out of its host record. A
+// host record with no devices left is freed, because nothing refers to it any
+// more.
+static void
+__LeaveDmaHost(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    DmDmaHost_t** hostLink;
+    DmDmaHost_t*  host = entry->Host;
+
+    entry->Host = NULL;
+    if (host == NULL || --host->Devices != 0) {
+        return;
+    }
+
+    for (hostLink = &g_dmDmaState.Hosts; *hostLink != host; hostLink = &(*hostLink)->Next) {
+    }
+    *hostLink = host->Next;
+    free(host);
+}
+
+// Checks that a saved route holds what its kind needs before the kernel is
+// called. Every route needs a host. A direct route needs 1 to DMA_MAX_RANGES
+// ranges and a known cache policy. A translated route has no ranges, because
+// the kernel picks the device addresses. It must be coherent, because the
+// kernel builds every domain as coherent, and its requester ID must fit in
+// the 16 bits of a PCI requester ID.
+static bool
+__DmaDescriptionIsValid(
+    _In_ const DmDmaDescription_t* description)
+{
+    if (description->HostId == UUID_INVALID) {
+        return false;
+    }
+
+    switch (description->RouteKind) {
+        case DmDmaRouteKindDirect:
+            return description->Map.Count != 0 && description->Map.Count <= DMA_MAX_RANGES &&
+                (description->CachePolicy == DmDmaCacheCoherent ||
+                 description->CachePolicy == DmDmaCacheNonCoherent);
+
+        case DmDmaRouteKindTranslated:
+            return description->Map.Count == 0 &&
+                description->CachePolicy == DmDmaCacheCoherent &&
+                description->RequesterId <= DM_DMA_REQUESTER_ID_MAX;
+
+        default:
+            return false;
+    }
+}
+
+// Build the kernel's input from the saved direct route. Unused range entries
+// and reserved fields are zeroed on purpose, because the kernel checks them
+// when it validates the registration.
 static oserr_t
-__RegisterDmaAttachment(
+__RegisterDirectAttachment(
     _InOut_ DmDmaAttachment_t* entry)
 {
     OSDmaAttachmentParameters_t parameters = { 0 };
     const DmDmaDescription_t*   description = &entry->Description;
     oserr_t                     status;
     uint32_t                    i;
-
-    if (description->Map.Count == 0 || description->Map.Count > DMA_MAX_RANGES ||
-        description->HostId == UUID_INVALID ||
-        (description->CachePolicy != DmDmaCacheCoherent &&
-         description->CachePolicy != DmDmaCacheNonCoherent)) {
-        ERROR("__RegisterDmaAttachment: device %u has an invalid route", entry->Device);
-        return OS_EINVALPARAMS;
-    }
 
     parameters.Version = DMA_ATTACHMENT_VERSION;
     parameters.Device = entry->Device;
@@ -107,6 +154,145 @@ __RegisterDmaAttachment(
         WARNING("__RegisterDmaAttachment: device %u registration failed: %u", entry->Device, status);
     }
     return status;
+}
+
+// Step 1 of a translated route: create a DMA domain that holds only this
+// device and its one requester. The ID is saved in the record at once, so a
+// later retry skips this step. Flags, reserved fields and unused entries stay
+// zero, because the kernel refuses anything else.
+static oserr_t
+__CreateDmaDomain(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    OSDmaDomainParameters_t   parameters = { 0 };
+    const DmDmaDescription_t* description = &entry->Description;
+    OSDmaDomainId_t           domain = { 0 };
+    oserr_t                   status;
+
+    parameters.Version = DMA_ATTACHMENT_VERSION;
+    parameters.Host = description->HostId;
+    parameters.RequesterCount = 1;
+    parameters.DeviceCount = 1;
+    parameters.AddressLimit = description->AddressLimit;
+    parameters.Requesters[0].Kind = DMA_REQUESTER_PCI;
+    parameters.Requesters[0].Segment = description->Segment;
+    parameters.Requesters[0].Id = description->RequesterId;
+    parameters.Devices[0] = entry->Device;
+
+    status = DMADomainCreate(
+        g_dmDmaState.Manager,
+        &parameters,
+        &domain
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    entry->DomainId = domain;
+    return OS_EOK;
+}
+
+// The kernel could not give the device a domain of its own. The device then
+// ends up as it would on a root without a DMA answer: its route becomes
+// unavailable and it leaves its host record. It is still published, and its
+// driver gets OS_ENOTSUPPORTED when it opens DMA.
+static void
+__DropTranslatedRoute(
+    _InOut_ DmDmaAttachment_t* entry,
+    _In_    oserr_t            status)
+{
+    WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for segment %u requester 0x%04x: %u",
+            entry->Device, entry->Description.Segment, entry->Description.RequesterId, status);
+    entry->RouteState = DmDmaRouteUnavailable;
+    __LeaveDmaHost(entry);
+}
+
+// Step 2 of a translated route: register the device into its saved domain.
+// ResetGroup stays the host ID, as for a direct route, so stopping a host
+// works the same for both kinds. A failure keeps the domain for the next try.
+static oserr_t
+__RegisterTranslatedAttachment(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    OSDmaTranslatedAttachmentParameters_t parameters = { 0 };
+    const DmDmaDescription_t*             description = &entry->Description;
+    oserr_t                               status;
+
+    parameters.Version = DMA_ATTACHMENT_VERSION;
+    parameters.Device = entry->Device;
+    parameters.Domain = entry->DomainId;
+    parameters.ResetGroup = description->HostId;
+    parameters.AddressLimit = description->AddressLimit;
+
+    status = DMAAttachmentRegisterTranslated(
+        g_dmDmaState.Manager,
+        &parameters,
+        &entry->Id
+    );
+    if (status != OS_EOK) {
+        WARNING("__RegisterTranslatedAttachment: device %u registration in domain %llu failed: %u",
+                entry->Device, (unsigned long long)entry->DomainId.Value, status);
+    }
+    return status;
+}
+
+// Registers a translated route in two steps (B6 in docs/iommu-patch-4b.md).
+// Step 1 creates the domain, and only runs while the record has no domain ID.
+// Step 2 registers the device into it. When the kernel refuses the domain for
+// this device, the device is kept without DMA and OS_EOK is returned, so the
+// rest of its group can still be published:
+// - OS_ENOTSUPPORTED: the IOMMU unit of the requester did not start, or its
+//   route cannot be used.
+// - OS_ENOENT: no IOMMU unit translates for the requester.
+// - OS_ETIMEOUT: the IOMMU units did not finish starting in time.
+// - OS_EBUSY: another domain still reserves the requester, normally one that
+//   was left behind by a failed cleanup.
+// Any other error means nothing was created, so the next registration tries
+// step 1 again.
+static oserr_t
+__RegisterTranslatedRoute(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    oserr_t status;
+
+    if (entry->DomainId.Value == 0) {
+        status = __CreateDmaDomain(entry);
+        switch (status) {
+            case OS_EOK:
+                break;
+
+            case OS_ENOTSUPPORTED:
+            case OS_ENOENT:
+            case OS_ETIMEOUT:
+            case OS_EBUSY:
+                __DropTranslatedRoute(entry, status);
+                return OS_EOK;
+
+            default:
+                WARNING("__RegisterTranslatedRoute: device %u domain creation failed: %u",
+                        entry->Device, status);
+                return status;
+        }
+    }
+    return __RegisterTranslatedAttachment(entry);
+}
+
+// Call with g_dmDmaLock held. The lock stays held across the kernel calls,
+// including a domain creation that waits for the IOMMU unit to start, so no
+// record is ever seen halfway through registration.
+static oserr_t
+__RegisterDmaAttachment(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    if (!__DmaDescriptionIsValid(&entry->Description)) {
+        ERROR("__RegisterDmaAttachment: device %u has an invalid route", entry->Device);
+        return OS_EINVALPARAMS;
+    }
+
+    if (entry->Description.RouteKind == DmDmaRouteKindTranslated) {
+        return __RegisterTranslatedRoute(entry);
+    }
+    return __RegisterDirectAttachment(entry);
 }
 
 oserr_t
@@ -238,14 +424,29 @@ done:
     return status;
 }
 
+// Destroys the domain of a translated route once its attachment is gone. A
+// destroy that fails does not keep the device record. The domain then stays in
+// the kernel until reboot, and still reserves the requester ID, so a later
+// device with the same requester ID gets no DMA.
+static void
+__DestroyDmaDomain(
+    _In_ DmDmaAttachment_t* entry)
+{
+    oserr_t status;
+
+    status = DMADomainDestroy(g_dmDmaState.Manager, &entry->DomainId);
+    if (status != OS_EOK) {
+        ERROR("__DestroyDmaDomain: device %u domain %llu could not be destroyed and stays until reboot: %u",
+              entry->Device, (unsigned long long)entry->DomainId.Value, status);
+    }
+}
+
 oserr_t
 DmDmaRemoveDevice(
     _In_ uuid_t device)
 {
     DmDmaAttachment_t** link;
     DmDmaAttachment_t*  entry;
-    DmDmaHost_t**       hostLink;
-    DmDmaHost_t*        host;
     DmDevice_t*         registered;
     oserr_t             status = OS_EOK;
 
@@ -293,15 +494,19 @@ DmDmaRemoveDevice(
             goto done;
         }
     }
-    
-    *link = entry->Next;
-    host = entry->Host;
-    if (host != NULL && --host->Devices == 0) {
-        for (hostLink = &g_dmDmaState.Hosts; *hostLink != host; hostLink = &(*hostLink)->Next) {
+
+    // A translated route can hold a domain without an attachment, when step 2
+    // of its registration never succeeded.
+    if (entry->DomainId.Value != 0) {
+        if (g_dmDmaState.ManagerState != DmDmaManagerReady) {
+            status = OS_ECANCELLED;
+            goto done;
         }
-        *hostLink = host->Next;
-        free(host);
+        __DestroyDmaDomain(entry);
     }
+
+    *link = entry->Next;
+    __LeaveDmaHost(entry);
     g_dmDmaState.DeviceCount--;
     free(entry);
 
@@ -424,8 +629,11 @@ __SameDmaDescription(
 {
     // Compare only the fields that mean something. Padding and unused range
     // slots hold no route information, so they must not make two otherwise
-    // identical descriptions look different.
+    // identical descriptions look different. A direct route leaves Segment
+    // and RequesterId at 0, so comparing them always is safe.
     if (left->DeviceId != right->DeviceId || left->HostId != right->HostId ||
+        left->RouteKind != right->RouteKind ||
+        left->Segment != right->Segment || left->RequesterId != right->RequesterId ||
         left->AddressLimit != right->AddressLimit || left->CachePolicy != right->CachePolicy ||
         left->Map.Count != right->Map.Count || left->Map.Count > DM_DMA_MAX_RANGES) {
         return false;
@@ -441,12 +649,27 @@ __SameDmaDescription(
     return true;
 }
 
+// Works out the DMA_CONTEXT_* flags (ddk/dma.h) that the driver receives
+// together with its binding. A driver must know when an IOMMU translates its
+// device addresses. virtio, for example, refuses a device that would treat
+// those addresses as physical addresses.
+static uint32_t
+__DmaBindingFlags(
+    _In_ const DmDmaAttachment_t* entry)
+{
+    if (entry->Description.RouteKind == DmDmaRouteKindTranslated) {
+        return DMA_CONTEXT_TRANSLATED;
+    }
+    return 0;
+}
+
 oserr_t
 DmDmaBind(
     _In_  uint64_t              principal,
     _In_  uuid_t                device,
     _In_  uint64_t              requestId,
-    _Out_ OSDmaBindingResult_t* bindingOut)
+    _Out_ OSDmaBindingResult_t* bindingOut,
+    _Out_ uint32_t*             flagsOut)
 {
     DmDmaAttachment_t*    entry;
     struct DmDmaLease*    lease = NULL;
@@ -454,7 +677,7 @@ DmDmaBind(
     OSDmaBindingResult_t  result;
     oserr_t               status;
 
-    if (bindingOut == NULL || requestId == 0) {
+    if (bindingOut == NULL || flagsOut == NULL || requestId == 0) {
         return OS_EINVALPARAMS;
     }
 
@@ -551,6 +774,7 @@ DmDmaBind(
     }
 
     *bindingOut = result;
+    *flagsOut = __DmaBindingFlags(entry);
 
 done:
     usched_mtx_unlock(&g_dmDmaLock);

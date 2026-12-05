@@ -1,0 +1,375 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Isolation checks for PCI functions behind an IOMMU, declared in
+ * isolation.h. PciDeviceCheckIsolation applies the bridge rule and the ACS
+ * rule that decide whether a function can get a translated DMA domain of its
+ * own. PciDeviceEnableAcs turns on the ACS bits that the ACS rule looks for.
+ * The rules follow pci_acs_enabled and pci_acs_path_enabled in Linux.
+ */
+
+//#define __TRACE
+
+#include <bus/pci/isolation.h>
+#include <bus/pci/config.h>
+#include <bus/pci/device.h>
+#include <bus/pci/host-private.h>
+#include <ddk/utils.h>
+
+// Expands to four string arguments for a "%s%s%s%s" format, one per ACS bit
+// that matters for isolation. Each argument is the bit name with a leading
+// space when the bit is set in bits, or an empty string.
+#define __ACS_BIT_NAMES(bits) \
+    (((bits) & PCI_ACS_SOURCE_VALIDATION) ? " SV" : ""), \
+    (((bits) & PCI_ACS_REQUEST_REDIRECT) ? " RR" : ""), \
+    (((bits) & PCI_ACS_COMPLETION_REDIRECT) ? " CR" : ""), \
+    (((bits) & PCI_ACS_UPSTREAM_FORWARDING) ? " UF" : "")
+
+// Names a function or bridge for log messages by its PCI Express port type,
+// as read by PciReadExpressPortType.
+static const char*
+__PciPortTypeName(
+    _In_ int type)
+{
+    switch (type) {
+        case PCI_EXPRESS_TYPE_ROOT_PORT:
+            return "Root Port";
+        case PCI_EXPRESS_TYPE_UPSTREAM_PORT:
+            return "Upstream Port";
+        case PCI_EXPRESS_TYPE_DOWNSTREAM_PORT:
+            return "Downstream Port";
+        case PCI_EXPRESS_TYPE_PCI_BRIDGE:
+            return "PCI Express to PCI bridge";
+        case PCI_EXPRESS_TYPE_PCI_TO_EXPRESS:
+            return "PCI to PCI Express bridge";
+        case -1:
+            return "bridge without a PCI Express capability";
+        default:
+            return "bridge with an unknown port type";
+    }
+}
+
+// Tells whether a function is part of a multi-function device. headerType is
+// the header type register of the function itself. Bit 7 of that register
+// marks a multi-function device, but only function 0 has to set it. Functions
+// 1 to 7 exist only in a multi-function device, so they count as part of one
+// whatever their own bit says. The bus scan and Linux decide the same way.
+static int
+__PciIsMultifunction(
+    _In_ PciDevice_t* device,
+    _In_ uint8_t      headerType)
+{
+    return device->Function != 0 || (headerType & PCI_HEADER_TYPE_MULTIFUNCTION) != 0;
+}
+
+// The bridge rule. Every bridge between the function and the host root must
+// pass the requester ID of the function on unchanged. Root Ports and switch
+// ports do. A bridge to or from conventional PCI or PCI-X can send requests
+// from below it with its own ID, and a bridge without a PCI Express
+// capability is a conventional bridge. Any other port type does not belong on
+// a bridge, so it is refused as well.
+static oserr_t
+__PciCheckBridges(
+    _In_ PciDevice_t* device)
+{
+    PciDevice_t* bridge;
+    uint16_t     capabilities;
+    uint8_t      offset;
+    int          type;
+
+    for (bridge = device->Parent; bridge != device->Host->RootDevice; bridge = bridge->Parent) {
+        type = PciReadExpressPortType(bridge, &offset, &capabilities);
+        if (type == PCI_EXPRESS_TYPE_ROOT_PORT ||
+            type == PCI_EXPRESS_TYPE_UPSTREAM_PORT ||
+            type == PCI_EXPRESS_TYPE_DOWNSTREAM_PORT) {
+            continue;
+        }
+
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, %s %u:%u:%u.%u above it may "
+                "replace its requester ID",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            __PciPortTypeName(type),
+            bridge->Host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// Checks that one function or port has the ACS bits on that isolate the
+// function being checked. For each of SV, RR, CR and UF that the ACS
+// capability register reports, the same bit must be set in the ACS control
+// register. A bit that the register does not report counts as always on, as
+// in pci_acs_flags_enabled in Linux. Without an ACS capability the check
+// fails. The warning names target with the given role.
+static oserr_t
+__PciCheckAcs(
+    _In_ PciDevice_t* device,
+    _In_ PciDevice_t* target,
+    _In_ const char*  role)
+{
+    PciHost_t* host = target->Host;
+    uint16_t   offset;
+    uint16_t   capabilities;
+    uint16_t   control;
+    uint16_t   missing;
+
+    offset = PciFindExtendedCapability(
+        host,
+        target->Bus,
+        target->Slot,
+        target->Function,
+        PCI_EXTENDED_CAPABILITY_ID_ACS
+    );
+    if (offset == 0) {
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, %s %u:%u:%u.%u has no ACS "
+                "capability, missing%s%s%s%s",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            role, host->Identification.Segment, target->Bus, target->Slot, target->Function,
+            __ACS_BIT_NAMES(PCI_ACS_ISOLATION_BITS));
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The two ACS registers follow the capability header. A capability that
+    // starts too close to the end of configuration space is broken.
+    if (offset > PCI_EXPRESS_CONFIG_SPACE_SIZE - PCI_ACS_REGISTERS_END) {
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, ACS capability of %s "
+                "%u:%u:%u.%u at 0x%x is truncated",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            role, host->Identification.Segment, target->Bus, target->Slot, target->Function,
+            offset);
+        return OS_ENOTSUPPORTED;
+    }
+
+    capabilities = PciRead16(
+        host,
+        target->Bus,
+        target->Slot,
+        target->Function,
+        offset + PCI_ACS_CAPABILITY_OFFSET
+    );
+    control = PciRead16(
+        host,
+        target->Bus,
+        target->Slot,
+        target->Function,
+        offset + PCI_ACS_CONTROL_OFFSET
+    );
+    if (capabilities == 0xFFFF || control == 0xFFFF) {
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, ACS registers of %s "
+                "%u:%u:%u.%u could not be read",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            role, host->Identification.Segment, target->Bus, target->Slot, target->Function);
+        return OS_ENOTSUPPORTED;
+    }
+
+    missing = capabilities & PCI_ACS_ISOLATION_BITS & (uint16_t)~control;
+    if (missing != 0) {
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, %s %u:%u:%u.%u has ACS "
+                "bits off:%s%s%s%s (capability 0x%x, control 0x%x)",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            role, host->Identification.Segment, target->Bus, target->Slot, target->Function,
+            __ACS_BIT_NAMES(missing), capabilities, control);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// The ACS rule on a host with extended configuration space.
+// 1. The function itself. A single-function device has no sibling functions
+//    to reach and needs no check. A function of a multi-function device must
+//    pass it.
+// 2. Every bridge from the parent of the function up to the root bus. A Root
+//    Port or a Downstream Port must pass the check, so that requests from
+//    below cannot turn to a peer port. An Upstream Port only needs it when it
+//    is part of a multi-function device, as it could then reach its sibling
+//    functions. The bridge rule has already accepted only these three types.
+static oserr_t
+__PciCheckAcsPath(
+    _In_ PciDevice_t* device,
+    _In_ int          multifunction)
+{
+    PciDevice_t* bridge;
+    uint16_t     capabilities;
+    uint8_t      headerType;
+    uint8_t      offset;
+    oserr_t      status;
+    int          type;
+
+    if (multifunction) {
+        status = __PciCheckAcs(device, device, "function");
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    for (bridge = device->Parent; bridge != device->Host->RootDevice; bridge = bridge->Parent) {
+        type = PciReadExpressPortType(bridge, &offset, &capabilities);
+        if (type == PCI_EXPRESS_TYPE_UPSTREAM_PORT) {
+            // A port that does not answer reads 0xFF here. That has the
+            // multi-function bit set, so the port is checked and fails.
+            headerType = PciReadHeaderType(bridge->Host, bridge->Bus, bridge->Slot, bridge->Function);
+            if (!__PciIsMultifunction(bridge, headerType)) {
+                continue;
+            }
+        }
+
+        status = __PciCheckAcs(device, bridge, __PciPortTypeName(type));
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+PciDeviceCheckIsolation(
+    _In_ PciDevice_t* device)
+{
+    PciHost_t* host = device->Host;
+    uint8_t    headerType;
+    oserr_t    status;
+    int        multifunction;
+
+    TRACE("PciDeviceCheckIsolation(%u:%u:%u.%u)",
+        host->Identification.Segment, device->Bus, device->Slot, device->Function);
+
+    // The host root device is not a PCI function. It has no requester ID that
+    // an IOMMU could translate, and no parent to follow.
+    if (device == host->RootDevice || device->Parent == NULL) {
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, it is not a function below host %u",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            host->Identification.HostId);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The bridge rule comes first. When a bridge can replace the requester ID,
+    // the IOMMU cannot tell the function apart from others, whatever ACS says.
+    status = __PciCheckBridges(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A function that does not answer reads 0xFF and cannot be checked.
+    headerType = PciReadHeaderType(host, device->Bus, device->Slot, device->Function);
+    if (headerType == 0xFF) {
+        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, its header type could not be read",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return OS_ENOTSUPPORTED;
+    }
+    multifunction = __PciIsMultifunction(device, headerType);
+
+    // Without extended configuration space no ACS capability can be read. Only
+    // a function that needs no ACS check at all passes: a single-function
+    // device with no bridge above it.
+    if (!host->IsExtended) {
+        if (multifunction || device->Parent != host->RootDevice) {
+            WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, host %u has no extended "
+                    "configuration space, so ACS cannot be read",
+                host->Identification.Segment, device->Bus, device->Slot, device->Function,
+                host->Identification.HostId);
+            return OS_ENOTSUPPORTED;
+        }
+        return OS_EOK;
+    }
+    return __PciCheckAcsPath(device, multifunction);
+}
+
+oserr_t
+PciDeviceEnableAcs(
+    _In_ PciDevice_t* device)
+{
+    PciHost_t* host = device->Host;
+    uint16_t   offset;
+    uint16_t   capabilities;
+    uint16_t   control;
+    uint16_t   wanted;
+    uint16_t   readback;
+
+    offset = PciFindExtendedCapability(
+        host,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        PCI_EXTENDED_CAPABILITY_ID_ACS
+    );
+    if (offset == 0) {
+        return OS_EOK;
+    }
+
+    // The two ACS registers follow the capability header. A capability that
+    // starts too close to the end of configuration space is broken.
+    if (offset > PCI_EXPRESS_CONFIG_SPACE_SIZE - PCI_ACS_REGISTERS_END) {
+        WARNING("PciDeviceEnableAcs: ACS capability of %u:%u:%u.%u at 0x%x is truncated",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, offset);
+        return OS_EDEVFAULT;
+    }
+
+    capabilities = PciRead16(
+        host,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        offset + PCI_ACS_CAPABILITY_OFFSET
+    );
+    control = PciRead16(
+        host,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        offset + PCI_ACS_CONTROL_OFFSET
+    );
+    if (capabilities == 0xFFFF || control == 0xFFFF) {
+        WARNING("PciDeviceEnableAcs: ACS registers of %u:%u:%u.%u could not be read",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return OS_EDEVFAULT;
+    }
+
+    // Only bits that the function implements are turned on. The control bit
+    // of a feature that the capability register does not report is fixed at
+    // 0. When all wanted bits are already on, the register is left alone.
+    wanted = capabilities & PCI_ACS_ISOLATION_BITS;
+    if ((control & wanted) == wanted) {
+        return OS_EOK;
+    }
+
+    PciWrite16(
+        host,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        offset + PCI_ACS_CONTROL_OFFSET,
+        control | wanted
+    );
+
+    readback = PciRead16(
+        host,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        offset + PCI_ACS_CONTROL_OFFSET
+    );
+    if (readback == 0xFFFF || (readback & wanted) != wanted) {
+        WARNING("PciDeviceEnableAcs: %u:%u:%u.%u did not keep ACS bits%s%s%s%s on (read back 0x%x)",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            __ACS_BIT_NAMES(wanted & (uint16_t)~readback), readback);
+        return OS_EDEVFAULT;
+    }
+
+    TRACE("PciDeviceEnableAcs: %u:%u:%u.%u ACS control 0x%x -> 0x%x",
+        host->Identification.Segment, device->Bus, device->Slot, device->Function,
+        control, readback);
+    return OS_EOK;
+}

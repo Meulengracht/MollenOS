@@ -30,6 +30,7 @@
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/config.h>
 #include <bus/pci/interrupts.h>
+#include <bus/pci/isolation.h>
 #include <bus/pci/strings.h>
 #include <firmware/bindings/pci.h>
 #include <ddk/devices/bus.h>
@@ -90,52 +91,6 @@ __HasHostControllerBars(
     return device->Bus == firmware->BusStart && device->Slot == 0 && device->Function == 0;
 }
 
-// Reads the PCI Express port type of a bridge, or returns -1 when the function
-// is not a bridge or has no readable PCI Express capability. The host root has
-// no header, so it always returns -1.
-static int
-__PciExpressPortType(
-    _In_  PciDevice_t* bridge,
-    _Out_ uint8_t*     offsetOut,
-    _Out_ uint16_t*    capabilitiesOut)
-{
-    uint16_t capabilities;
-    uint8_t  offset;
-
-    *offsetOut = 0;
-    *capabilitiesOut = 0;
-    
-    if (bridge->Header == NULL || !bridge->IsBridge) {
-        return -1;
-    }
-
-    offset = PciFindCapability(
-        bridge->Host,
-        bridge->Bus,
-        bridge->Slot,
-        bridge->Function,
-        PCI_CAPABILITY_ID_EXPRESS
-    );
-    if (offset == 0 || offset > PCI_CONFIG_SPACE_SIZE - PCI_EXPRESS_CAPABILITIES_END) {
-        return -1;
-    }
-
-    capabilities = PciRead16(
-        bridge->Host,
-        bridge->Bus,
-        bridge->Slot,
-        bridge->Function,
-        offset + PCI_EXPRESS_CAPABILITIES_OFFSET
-    );
-    if (capabilities == 0xFFFF) {
-        return -1;
-    }
-
-    *offsetOut = offset;
-    *capabilitiesOut = capabilities;
-    return (capabilities >> PCI_EXPRESS_TYPE_SHIFT) & PCI_EXPRESS_TYPE_MASK;
-}
-
 // A root port or a switch downstream port leads to a single link, and only
 // device 0 can sit on a link. Configuration requests for the other device
 // numbers still reach the device on some controllers, and the device answers
@@ -149,7 +104,7 @@ __PciDevicesOnBus(
     uint8_t  offset;
     int      type;
 
-    type = __PciExpressPortType(parent, &offset, &capabilities);
+    type = PciReadExpressPortType(parent, &offset, &capabilities);
     if (type == PCI_EXPRESS_TYPE_ROOT_PORT || type == PCI_EXPRESS_TYPE_DOWNSTREAM_PORT) {
         return 1;
     }
@@ -173,7 +128,7 @@ __PciLinkIsUp(
     int        type;
     int        up;
 
-    type = __PciExpressPortType(bridge, &offset, &capabilities);
+    type = PciReadExpressPortType(bridge, &offset, &capabilities);
     if (type != PCI_EXPRESS_TYPE_ROOT_PORT && type != PCI_EXPRESS_TYPE_DOWNSTREAM_PORT) {
         return 1;
     }
@@ -284,6 +239,54 @@ __PciScanSecondaryBus(
     PciCheckBus(bridge, secondary);
 }
 
+// Prepares a new function on a host whose DMA passes an IOMMU. Each function
+// there later gets a translated DMA domain of its own, and two things must
+// hold by then:
+// 1. ACS must be on wherever the function or bridge supports it. Firmware
+//    does not always set the ACS control bits, and without them DMA from a
+//    function can reach another device without passing the IOMMU. A function
+//    or bridge that is left without the bits is logged by PciDeviceEnableAcs,
+//    and PciDeviceCheckIsolation later refuses the functions that depend on it.
+// 2. The function must send no DMA while its domain is created. Firmware may
+//    leave bus mastering on, so it is cleared on every function that is not a
+//    bridge. Its driver turns it on again once the domain exists. A bridge
+//    only forwards the DMA of the devices below it, so it is left alone.
+// Hosts with direct DMA skip this, so they keep the behaviour they had before
+// IOMMU support.
+static void
+__PciPrepareTranslatedFunction(
+    _In_ PciDevice_t* device)
+{
+    PciHost_t* host = device->Host;
+    uint16_t   settings;
+    oserr_t    status;
+
+    status = PciDeviceEnableAcs(device);
+    if (status != OS_EOK) {
+        TRACE("__PciPrepareTranslatedFunction: ACS stays off on %u:%u:%u.%u (%u)",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, status);
+    }
+
+    if (device->IsBridge) {
+        return;
+    }
+
+    settings = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+    if (settings == 0xFFFF) {
+        WARNING("__PciPrepareTranslatedFunction: command register of %u:%u:%u.%u could not be read",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return;
+    }
+    PciWrite16(
+        host,
+        device->Bus,
+        device->Slot,
+        device->Function,
+        PCI_COMMAND_OFFSET,
+        settings & (uint16_t)~PCI_COMMAND_BUSMASTER
+    );
+}
+
 static oserr_t
 __PciCheckFunction(
     _In_ PciDevice_t* parent,
@@ -346,7 +349,13 @@ __PciCheckFunction(
         pciSettings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);
         PciWrite16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET, pciSettings | PCI_COMMAND_INTDISABLE);
     }
-    
+
+    // Only a host whose root reports ACPI_PCI_DMA_TRANSLATED needs ACS and an
+    // idle function before deviced creates the DMA domains.
+    if (PciHostIsTranslated(device->Host)) {
+        __PciPrepareTranslatedFunction(device);
+    }
+
     device->Handler = PciFunctionHandlerFind(device);
     if (device->Handler != NULL && !device->IsBridge) {
         settings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);

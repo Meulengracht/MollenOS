@@ -253,13 +253,14 @@ sys_device_dma_bind_invocation(
     _In_ const uint64_t         requestId)
 {
     OSDmaBindingResult_t binding = { 0 };
+    uint32_t             flags = 0;
     oserr_t              status;
     int                  sent;
 
     if (message->security.source != GRACHT_SECURITY_KERNEL) {
         status = OS_EPERMISSIONS;
     } else {
-        status = DmDmaBind(message->security.principal, deviceId, requestId, &binding);
+        status = DmDmaBind(message->security.principal, deviceId, requestId, &binding, &flags);
     }
 
     if (status != OS_EOK) {
@@ -274,7 +275,8 @@ sys_device_dma_bind_invocation(
         message,
         status,
         binding.Handle,
-        binding.Generation
+        binding.Generation,
+        flags
     );
     if (sent != 0) {
         WARNING("sys_device_dma_bind_invocation: device %u reply failed: %i", deviceId, sent);

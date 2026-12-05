@@ -19,7 +19,7 @@
  * part of the bus declares its functions in a header of its own, next to the
  * source that implements them, in one of three folders: lifecycle/ (the bus
  * itself), requests/ (requests from a driver about its own device) and
- * owners/ (the regulator and pin state owners). The dependencies of a device
+ * owners/ (the regulator, pin state and pm owners). The dependencies of a device
  * and the devices that work as controllers for others are handled by the
  * dependency layer in services/deviced/dependency, for every bus.
  */
@@ -41,6 +41,7 @@
 
 struct PlatformRegulator;
 struct PlatformPinController;
+struct PlatformPowerManager;
 
 /**
  * @brief Whether an interrupt source has a lease, and whether the kernel has
@@ -170,7 +171,8 @@ enum PlatformBusState {
  * release their references and resources. Regulators lists the supply owners
  * registered for the tree's regulator nodes when the bus was created.
  * PinControllers lists the pin state owners registered at the same time for
- * pin controllers without a driver (owners/pins.c).
+ * pin controllers without a driver (owners/pins.c). PowerManagers lists the
+ * owners of the V3D power domain and reset on the pm nodes (owners/pm.c).
  */
 struct PlatformBus {
     struct FdtTree*               Tree;
@@ -182,6 +184,7 @@ struct PlatformBus {
     enum PlatformBusState         State;
     struct PlatformRegulator*     Regulators;
     struct PlatformPinController* PinControllers;
+    struct PlatformPowerManager*  PowerManagers;
 };
 
 #endif //!__DEVICED_PLATFORM_RECORDS_H__

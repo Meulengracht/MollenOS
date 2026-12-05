@@ -45,15 +45,40 @@ enum DmDmaCachePolicy {
 };
 
 /**
+ * @brief How the DMA of a device reaches memory.
+ * The zero value is direct, so a bus that never sets the kind describes a
+ * direct route.
+ */
+enum DmDmaRouteKind {
+    // Device addresses go to memory without an IOMMU. The ranges in Map list
+    // which device addresses reach which CPU physical addresses.
+    DmDmaRouteKindDirect,
+    // Device addresses pass an IOMMU unit, which translates them through a DMA
+    // domain. The kernel chooses the addresses, so the description has no
+    // ranges. Segment and RequesterId name the device to the IOMMU.
+    DmDmaRouteKindTranslated
+};
+
+/**
  * @brief Complete DMA setup for one device.
  *
  * Identifies the device (DeviceId), its parent DMA host or IOMMU controller
- * (HostId), the highest address the device can target (AddressLimit), cache
- * synchronization rules (CachePolicy), and the reachable RAM ranges (Map).
+ * (HostId), how its DMA reaches memory (RouteKind), the highest address the
+ * device can target (AddressLimit), cache synchronization rules (CachePolicy),
+ * and the reachable RAM ranges (Map).
+ *
+ * A direct route has at least one range in Map and leaves Segment and
+ * RequesterId at 0. A translated route has no ranges. Its Segment is the PCI
+ * segment group of the device, and RequesterId is the ID the device puts on
+ * its DMA requests: the bus number in bits 15:8, the device number in bits 7:3
+ * and the function number in bits 2:0.
  */
 typedef struct DmDmaDescription {
     uuid_t                DeviceId;
     uuid_t                HostId;
+    enum DmDmaRouteKind   RouteKind;
+    uint32_t              Segment;
+    uint32_t              RequesterId;
     uint64_t              AddressLimit;
     enum DmDmaCachePolicy CachePolicy;
     DmDmaMap_t            Map;

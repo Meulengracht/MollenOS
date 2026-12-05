@@ -232,12 +232,63 @@
 #define PCI_EXPRESS_TYPE_ROOT_PORT            0x4U
 #define PCI_EXPRESS_TYPE_UPSTREAM_PORT        0x5U
 #define PCI_EXPRESS_TYPE_DOWNSTREAM_PORT      0x6U
+// Bridges between PCI Express and conventional PCI or PCI-X. Type 7 has PCI
+// Express above it and a conventional bus below it. Type 8 is the other way
+// round.
+#define PCI_EXPRESS_TYPE_PCI_BRIDGE           0x7U
+#define PCI_EXPRESS_TYPE_PCI_TO_EXPRESS       0x8U
 
 #define PCI_EXPRESS_LINK_DLL_ACTIVE_REPORTING 0x00100000U
 #define PCI_EXPRESS_LINK_WIDTH_MASK           0x03F0U
 #define PCI_EXPRESS_LINK_TRAINING             0x0800U
 #define PCI_EXPRESS_LINK_DLL_ACTIVE           0x2000U
 #define PCI_EXPRESS_SLOT_PRESENCE_DETECTED    0x0040U
+
+// PCI Express extended capabilities live from offset 0x100 up to the end of
+// the 4096-byte configuration space. Each one starts with a 32-bit header:
+// bits 15:0 hold the capability ID, bits 19:16 the version and bits 31:20 the
+// offset of the next capability. A next offset of 0 ends the list. The low two
+// bits of the next offset are reserved and must be masked off.
+#define PCI_EXTENDED_CAPABILITY_START         0x100U
+#define PCI_EXTENDED_CAPABILITY_HEADER_LENGTH 4U
+#define PCI_EXTENDED_CAPABILITY_ID_MASK       0xFFFFU
+#define PCI_EXTENDED_CAPABILITY_NEXT_SHIFT    20
+#define PCI_EXTENDED_CAPABILITY_NEXT_MASK     0xFFCU
+
+// The extended capability list is at most this long: 3840 bytes after the
+// standard configuration space, with each entry at least 4 bytes. A longer
+// walk means the list loops.
+#define PCI_EXTENDED_CAPABILITY_LIST_MAX_ENTRIES \
+    ((PCI_EXPRESS_CONFIG_SPACE_SIZE - PCI_CONFIG_SPACE_SIZE) / PCI_EXTENDED_CAPABILITY_HEADER_LENGTH)
+
+// PCI Express extended capability IDs
+#define PCI_EXTENDED_CAPABILITY_ID_ACS        0x000DU
+
+// Access Control Services (ACS) capability layout, relative to the start of
+// the capability.
+// +0x04: ACS capability register (16-bit). A set bit says the function
+//        implements that ACS feature.
+// +0x06: ACS control register (16-bit). Same bit layout. A set bit turns the
+//        feature on.
+// Bits that matter for isolation (the same set as REQ_ACS_FLAGS in Linux):
+// bit 0 Source Validation (SV): a request from below must carry a bus number
+//       that belongs below the port.
+// bit 2 P2P Request Redirect (RR): a request to a peer port goes up towards
+//       the root instead.
+// bit 3 P2P Completion Redirect (CR): a completion to a peer port goes up
+//       towards the root as well.
+// bit 4 Upstream Forwarding (UF): a request that would turn back down at the
+//       port goes up towards the root.
+#define PCI_ACS_CAPABILITY_OFFSET             0x04U
+#define PCI_ACS_CONTROL_OFFSET                0x06U
+#define PCI_ACS_REGISTERS_END                 0x08U
+
+#define PCI_ACS_SOURCE_VALIDATION             0x0001U
+#define PCI_ACS_REQUEST_REDIRECT              0x0004U
+#define PCI_ACS_COMPLETION_REDIRECT           0x0008U
+#define PCI_ACS_UPSTREAM_FORWARDING           0x0010U
+#define PCI_ACS_ISOLATION_BITS                (PCI_ACS_SOURCE_VALIDATION | PCI_ACS_REQUEST_REDIRECT | \
+                                               PCI_ACS_COMPLETION_REDIRECT | PCI_ACS_UPSTREAM_FORWARDING)
 
 // MSI-X capability layout, relative to the start of the capability. The
 // capability is 12 bytes long.

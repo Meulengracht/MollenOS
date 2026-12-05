@@ -263,4 +263,50 @@ PciFindCapability(
     _In_ unsigned int Function,
     _In_ uint8_t      Id);
 
+/**
+ * @brief Finds a PCI Express extended capability of a function.
+ *
+ * Walks the extended capability list that starts at offset 0x100. Only hosts
+ * with extended configuration space (4096 bytes per function) have this list,
+ * so on other hosts the search finds nothing without reading. Reserved low
+ * bits on next pointers are masked off. A header that reads as 0 or all ones,
+ * a next pointer back into the first 256 bytes, or more entries than fit in
+ * the space ends the search.
+ *
+ * @param Host Initialized host containing the selected bus.
+ * @param Bus Bus number within the host bus range.
+ * @param Device Device slot number from 0 through 31.
+ * @param Function Function number from 0 through 7.
+ * @param Id Extended capability ID to look for, such as PCI_EXTENDED_CAPABILITY_ID_ACS.
+ * @return Offset of the first capability with that ID, or 0 if none is found.
+ */
+__EXTERN uint16_t
+PciFindExtendedCapability(
+    _In_ PciHost_t*   Host,
+    _In_ unsigned int Bus,
+    _In_ unsigned int Device,
+    _In_ unsigned int Function,
+    _In_ uint16_t     Id);
+
+/**
+ * @brief Reads the PCI Express port type of a bridge.
+ *
+ * The port type is bits 7:4 of the capabilities register in the PCI Express
+ * capability, for example PCI_EXPRESS_TYPE_ROOT_PORT. The host root device has
+ * no configuration header, so it never has a port type.
+ *
+ * @param Bridge Discovered PCI function or host root device.
+ * @param OffsetOut Receives the offset of the PCI Express capability, or 0
+ *                  when the function has no port type.
+ * @param CapabilitiesOut Receives the capabilities register, or 0 when the
+ *                        function has no port type.
+ * @return The port type, or -1 when the function is not a bridge or has no
+ *         readable PCI Express capability.
+ */
+__EXTERN int
+PciReadExpressPortType(
+    _In_  struct PciDevice* Bridge,
+    _Out_ uint8_t*          OffsetOut,
+    _Out_ uint16_t*         CapabilitiesOut);
+
 #endif // __DEVICED_BUS_PCI_CONFIG_H__

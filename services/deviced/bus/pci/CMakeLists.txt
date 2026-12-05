@@ -17,6 +17,7 @@ add_library(deviced-pci STATIC
     host-windows.c
     host.c
     interrupts.c
+    isolation.c
     msi.c
     msix-device.c
     msix.c

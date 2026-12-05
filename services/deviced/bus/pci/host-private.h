@@ -229,6 +229,26 @@ __PciHostSetState(
 }
 
 /**
+ * @brief Tells whether the DMA of the functions below a host passes an IOMMU.
+ *
+ * Only an ACPI root can report this. The kernel's answer is stored in AcpiDma
+ * and AcpiDmaStatus before the host is scanned. A root that reports
+ * ACPI_PCI_DMA_TRANSLATED needs a translated DMA domain for each function
+ * before that function may use DMA. Hosts without an ACPI root, and roots
+ * whose answer failed, are not translated.
+ *
+ * @param host Host whose stored ACPI answer is read.
+ * @return Non-zero for a translated host, 0 otherwise.
+ */
+static inline int
+PciHostIsTranslated(
+    _In_ const PciHost_t* host)
+{
+    return host->AcpiRootId != 0 && host->AcpiDmaStatus == OS_EOK &&
+        (host->AcpiDma.Flags & ACPI_PCI_DMA_TRANSLATED) != 0;
+}
+
+/**
  * @brief Copies the ACPI root information and CPU windows into a host.
  * The host must not have any windows yet. The DMA status is copied even when DMA
  * is not available, so the host can still be used for configuration access and

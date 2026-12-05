@@ -94,6 +94,13 @@ enum DmDmaRouteState {
  * description. Changed blocks any new binding until the device is removed. If
  * the first registration fails, the kernel side is cancelled, so removal can
  * simply drop a record whose ID is still zero.
+ *
+ * DomainId is only used by a translated route. It names the DMA domain that
+ * deviced created in the kernel for this device, and is zero while no domain
+ * exists. The ID is saved as soon as the domain is created, so a retried
+ * registration only registers the device into the same domain again. Creating
+ * a second domain would fail, because the first one still reserves the
+ * device's requester ID. The domain is destroyed when the device is removed.
  */
 typedef struct DmDmaAttachment {
     struct DmDmaAttachment* Next;
@@ -101,6 +108,7 @@ typedef struct DmDmaAttachment {
     enum DmDmaRouteState    RouteState;
     DmDmaDescription_t      Description;
     OSDmaAttachmentId_t     Id;
+    OSDmaDomainId_t         DomainId;
     DmDmaHost_t*            Host;
     DmDmaBinding_t          Binding;
 } DmDmaAttachment_t;
@@ -160,6 +168,9 @@ DmDmaRecoveryInitialize(
 /**
  * @brief Register a device's fixed DMA route with the kernel, once. If the error
  * is temporary, the saved route is kept so registration can be retried.
+ * A translated route first gets a DMA domain of its own. When the kernel
+ * refuses that domain with OS_ENOTSUPPORTED, OS_ENOENT, OS_ETIMEOUT or
+ * OS_EBUSY, the device is kept without DMA and OS_EOK is returned.
  */
 __EXTERN oserr_t
 DmDmaRegisterDevice(
@@ -167,7 +178,10 @@ DmDmaRegisterDevice(
 
 /**
  * @brief Remove the kernel's DMA state for a device once its removal has started.
- * On error the record is kept, so the removal can be tried again.
+ * On error the record is kept, so the removal can be tried again. The DMA
+ * domain of a translated route is destroyed after its attachment is removed.
+ * A failed destroy is logged and does not keep the record, so the domain then
+ * stays in the kernel until reboot.
  */
 __EXTERN oserr_t
 DmDmaRemoveDevice(
@@ -193,6 +207,8 @@ DmDeviceStopDma(
  * @param device Registered device that is assigned to this sender.
  * @param requestId Nonzero and increasing with each new request. Must be below UINT64_MAX.
  * @param bindingOut Receives the driver's grant and generation. Only set on success.
+ * @param flagsOut Receives the DMA_CONTEXT_* flags (ddk/dma.h) of the device's
+ * route. Only set on success.
  * @return OS_EOK, OS_EBUSY if an earlier request is still live, OS_ECANCELLED if
  * the request was retired or the route is blocked, or an authentication,
  * preparation or kernel error.
@@ -202,7 +218,8 @@ DmDmaBind(
     _In_  uint64_t              principal,
     _In_  uuid_t                device,
     _In_  uint64_t              requestId,
-    _Out_ OSDmaBindingResult_t* bindingOut);
+    _Out_ OSDmaBindingResult_t* bindingOut,
+    _Out_ uint32_t*             flagsOut);
 
 /**
  * @brief Reads a device's DMA settings without preparing hardware or taking a lease.

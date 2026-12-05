@@ -36,9 +36,15 @@
 #include <bus/pci/discovery.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/dma.h>
+#include <bus/pci/isolation.h>
 #include <devices.h>
 
 #include "registers.h"
+
+// Bit positions of the bus and device (slot) numbers in a PCI requester ID.
+// The function number takes bits 2:0.
+#define PCI_REQUESTER_BUS_SHIFT  8
+#define PCI_REQUESTER_SLOT_SHIFT 3
 
 static oserr_t
 __PciSetBusControl(
@@ -581,6 +587,54 @@ __PciBusAccessRegister(
     return status;
 }
 
+// Builds the requester ID that a function puts on its DMA requests. The
+// IOMMU tells functions apart by this ID.
+static uint32_t
+__PciRequesterId(
+    _In_ const PciDevice_t* device)
+{
+    return (device->Bus << PCI_REQUESTER_BUS_SHIFT) |
+        (device->Slot << PCI_REQUESTER_SLOT_SHIFT) |
+        device->Function;
+}
+
+// Reads the DMA route of a function from its host. Call with the PCI critical
+// section held, because the isolation check reads configuration space.
+// On a translated host the function must also pass the bridge rule and the
+// ACS rule of PciDeviceCheckIsolation, so that its requester ID reaches the
+// IOMMU unchanged and its DMA cannot reach another device first. The host root
+// device is not a PCI function and does no DMA. It is refused without the
+// check, which would otherwise log a warning for it on every query.
+static oserr_t
+__PciReadDmaRoute(
+    _In_  PciDevice_t*              device,
+    _Out_ struct PciDmaDescription* configured)
+{
+    oserr_t status;
+
+    status = PciHostGetDmaDescription(device->Host, configured);
+    if (status != OS_EOK) {
+        ERROR("__PciReadDmaRoute: DMA description lookup failed for %u:%u:%u.%u (%u)",
+            device->Host->Identification.Segment, device->Bus, device->Slot,
+            device->Function, status);
+        return status;
+    }
+
+    if (configured->RouteKind != DmDmaRouteKindTranslated) {
+        return OS_EOK;
+    }
+
+    if (device == device->Host->RootDevice) {
+        TRACE("__PciReadDmaRoute: host %u root device has no translated DMA",
+            device->Host->Identification.HostId);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // A refused function gets one warning from the check, which names the
+    // function or bridge that failed.
+    return PciDeviceCheckIsolation(device);
+}
+
 static oserr_t
 __PciDescribeDma(
     _In_  void*                    context,
@@ -592,12 +646,9 @@ __PciDescribeDma(
     oserr_t                  status;
 
     PciCriticalSectionEnter();
-    status = PciHostGetDmaDescription(device->Host, &configured);
+    status = __PciReadDmaRoute(device, &configured);
     PciCriticalSectionLeave();
     if (status != OS_EOK) {
-        ERROR("__PciDescribeDma: DMA description lookup failed for %u:%u:%u.%u (%u)",
-            device->Host->Identification.Segment, device->Bus, device->Slot,
-            device->Function, status);
         return status;
     }
 
@@ -611,10 +662,20 @@ __PciDescribeDma(
     }
 
     result.HostId = device->Host->RootDevice->DeviceId;
-    result.AddressLimit = UINT64_MAX;
+    result.RouteKind = configured.RouteKind;
     result.CachePolicy = configured.CachePolicy;
-    result.Map = configured.Map;
-    
+
+    // A translated route has no ranges. The IOMMU finds the DMA domain of the
+    // function by its segment and requester ID instead.
+    if (configured.RouteKind == DmDmaRouteKindTranslated) {
+        result.AddressLimit = configured.AddressLimit;
+        result.Segment = device->Host->Identification.Segment;
+        result.RequesterId = __PciRequesterId(device);
+    } else {
+        result.AddressLimit = UINT64_MAX;
+        result.Map = configured.Map;
+    }
+
     *description = result;
     return OS_EOK;
 }
@@ -626,7 +687,9 @@ __PciPrepareDma(
     _Out_ struct DmDmaDescription* description)
 {
     // PCI devices do not need extra clock or power references for DMA, so
-    // preparing DMA returns the same route description as DescribeDma.
+    // preparing DMA returns the same route description as DescribeDma. On a
+    // translated host this repeats the isolation check on every bind. The
+    // check logs nothing for a function that passes.
     (void)principal;
     return __PciDescribeDma(context, description);
 }

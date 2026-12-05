@@ -78,7 +78,8 @@ enum Rp1ClockSlot {
  * StepCount register changes that start the clock, and Changed counts the
  * steps from the start whose saved values still have to be written back.
  * Changed is not zero while the clock is started, and also after a start
- * that failed and could not be undone.
+ * that failed and could not be undone. Control is the offset of the clock's
+ * control register, set together with the steps.
  */
 struct Rp1Clock {
     uint32_t               Id;
@@ -86,6 +87,7 @@ struct Rp1Clock {
     struct Rp1RegisterStep Steps[RP1_CLOCK_MAX_STEPS];
     uint32_t               StepCount;
     uint32_t               Changed;
+    uint32_t               Control;
 };
 
 /**
@@ -258,6 +260,7 @@ __ClockPlanUart(
     __ClockAddStep(clocks, clock, RP1_CLK_UART_CTRL, RP1_CLK_CTRL_AUXSRC_MASK, RP1_CLK_UART_AUXSRC_XOSC);
     __ClockAddStep(clocks, clock, RP1_CLK_UART_DIV_INT, RP1_CLK_UART_DIV_INT_MASK, RP1_CLK_DIV_INT_ONE);
     __ClockAddStep(clocks, clock, RP1_CLK_UART_CTRL, 0, RP1_CLK_CTRL_ENABLE);
+    clock->Control = RP1_CLK_UART_CTRL;
 }
 
 // Plans the steps of clk_eth or clk_eth_tsu: an undivided clock from
@@ -272,6 +275,7 @@ __ClockPlanEthernet(
 {
     __ClockAddStep(clocks, clock, divider, UINT32_MAX, RP1_CLK_DIV_INT_ONE);
     __ClockAddStep(clocks, clock, control, RP1_CLK_CTRL_AUXSRC_MASK, RP1_CLK_CTRL_ENABLE);
+    clock->Control = control;
 }
 
 // Checks what one clock needs and plans its steps. Maps the register block
@@ -369,6 +373,33 @@ __ClockPlan(
     }
 }
 
+// Logs whether RP1 reports a clock as running after its steps were written.
+// RP1 sets the ENABLED bit of the control register by itself once the clock
+// runs, and that needs a running input. A clock that was started and stays
+// without the bit has a stopped input, for example a PLL output that the
+// firmware left off. The device behind such a clock does not work, so this
+// is logged as a warning, with the register value for the diagnosis.
+static void
+__ClockLogStarted(
+    _In_ struct Rp1Clocks*      clocks,
+    _In_ const struct Rp1Clock* clock)
+{
+    uint32_t control;
+
+    // clk_sys and the phase output have no steps. Nothing was started.
+    if (clock->StepCount == 0) {
+        return;
+    }
+
+    control = (uint32_t)DeviceIoRead(&clocks->Io, clock->Control, 4);
+    if (!(control & RP1_CLK_CTRL_ENABLED)) {
+        WARNING("RP1: clock %u was started but is not reported as running, control register 0x%x. "
+            "Its input may be stopped", clock->Id, control);
+        return;
+    }
+    NOTICE("RP1: clock %u runs, control register 0x%x", clock->Id, control);
+}
+
 // Starts a clock for its first user. A start that failed earlier and could
 // not be undone is undone first. When a step fails, the steps before it are
 // restored. If that fails as well, its error is returned, since the
@@ -404,7 +435,7 @@ __ClockStart(
         return status;
     }
 
-    TRACE("__ClockStart: clock %u started with %u register steps", clock->Id, clock->StepCount);
+    __ClockLogStarted(clocks, clock);
     return OS_EOK;
 }
 
