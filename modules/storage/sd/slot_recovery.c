@@ -33,12 +33,13 @@
  * fails while it switches to a faster timing (SDCardSetupTimingFailed) is
  * tried again with that timing blocked. An MMC device that failed on eight
  * lines is tried again with at most four, and one that failed on four with
- * one. Such a failure still counts toward the limit of three failed setups
- * in a row. The limits, the data clock limit of the ladder among them,
- * belong to the card in the slot. A new disk keeps the width and timing
- * limits its setup needed. All limits are cleared when the card leaves the
- * slot, when the slot finds no card, and when the card is left unused
- * (__ClearCardLimits in slot.c).
+ * one. A failure that lowers one of these limits does not count toward the
+ * limit of three failed setups in a row (__SETUP_FAILURE_LIMIT in slot.c).
+ * The limits, the data clock limit of the ladder among them, belong to the
+ * card in the slot. A new disk keeps the width and timing limits its setup
+ * needed. All limits are cleared when the card leaves the slot, when the
+ * slot finds no card, and when the card is left unused (__ClearCardLimits in
+ * slot.c).
  *
  * Threading: everything here runs on the controller worker.
  */
@@ -56,8 +57,9 @@
 
 // Lowers the width limit after a setup that failed in the bus width part.
 // An MMC device steps down from eight lines to four and from four to one. An
-// SD card goes from four lines to one. The limit never rises.
-static void
+// SD card goes from four lines to one. The limit never rises. Returns true
+// when the limit went down a step, and false when it was already at one line.
+static bool
 __LimitWidthAfterFailure(
     _In_ SDSlot_t* slot)
 {
@@ -67,16 +69,19 @@ __LimitWidthAfterFailure(
         WARNING("SD slot %u: MMC setup failed in the switch to eight data lines, the next setup uses at most four",
                 slot->LogId);
         slot->WidthLimit = SDCardWidthLimitFourLines;
-        return;
+        return true;
     }
+
     if (slot->WidthLimit != SDCardWidthLimitOneLine) {
         WARNING("SD slot %u: card setup failed in the switch to four data lines, the next setup uses one data line",
                 slot->LogId);
         slot->WidthLimit = SDCardWidthLimitOneLine;
+        return true;
     }
+    return false;
 }
 
-void
+bool
 SDSlotLimitAfterSetupFailure(
     _In_ SDSlot_t*              slot,
     _In_ enum SDCardSetupResult result)
@@ -85,11 +90,9 @@ SDSlotLimitAfterSetupFailure(
     uint32_t         timingBit;
 
     if (result == SDCardSetupBusWidthFailed) {
-        __LimitWidthAfterFailure(slot);
-        return;
-    }
-    if (result != SDCardSetupTimingFailed) {
-        return;
+        return __LimitWidthAfterFailure(slot);
+    } else if (result != SDCardSetupTimingFailed) {
+        return false;
     }
 
     // The card may have switched while the host did not, so the next setup
@@ -100,7 +103,9 @@ SDSlotLimitAfterSetupFailure(
         WARNING("SD slot %u: card setup failed in the switch to %s, the next setup leaves it out",
                 slot->LogId, SDCardTimingText(timing));
         slot->BlockedTimings |= timingBit;
+        return true;
     }
+    return false;
 }
 
 // Slows the bus down for the next setup. A card that last ran at a timing
@@ -128,9 +133,11 @@ __SlowBusDown(
     if (slot->Card.Kind == SDCardKindMmc) {
         defaultClockHz = SD_CARD_MMC_DEFAULT_SPEED_CLOCK_HZ;
     }
+
     if (clockHz == 0 || clockHz > defaultClockHz) {
         clockHz = defaultClockHz;
     }
+
     clockHz /= 2U;
     if (clockHz < SD_CARD_SETUP_CLOCK_HZ) {
         clockHz = SD_CARD_SETUP_CLOCK_HZ;
@@ -147,14 +154,17 @@ SDSlotClimbLadder(
         SDSlotCancelWork(slot, &slot->RecoveryWindowWork);
         (void)SDSlotScheduleWork(slot, &slot->RecoveryWindowWork, __RECOVERY_WINDOW_US, "recovery window");
     }
+
     if (slot->RecoveryCount >= __RECOVERY_LIMIT) {
         ERROR("SD slot %u: storage device %u failed %u times within %u s, taking it away",
               slot->LogId, slot->StorageId, slot->RecoveryCount, __RECOVERY_WINDOW_US / 1000000U);
         return false;
     }
+
     if (slot->RecoveryCount == __SLOWER_CLOCK_STEP) {
         __SlowBusDown(slot);
     }
+    
     if (slot->DataClockLimitHz != 0) {
         WARNING("SD slot %u: setting the card up again, recovery %u within %u s, data clock limit %u Hz",
                 slot->LogId, slot->RecoveryCount, __RECOVERY_WINDOW_US / 1000000U, slot->DataClockLimitHz);

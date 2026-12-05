@@ -183,7 +183,9 @@ struct SDSlot {
     // Probes since start, removal or replacement, at most
     // __FAST_PROBE_COUNT (slot.c).
     uint32_t                   ProbeCount;
-    // Card setups in a row that failed in a card command.
+    // Card setups in a row that failed in a card command. A failure that
+    // lowered a setup limit is not counted and leaves the count as it was
+    // (__SETUP_FAILURE_LIMIT in slot.c).
     uint32_t                   SetupFailures;
 
     // The disk.
@@ -346,16 +348,22 @@ SDSlotOnLeavingTimer(
 /**
  * @brief Turn off the feature whose part of setup failed, for the next
  * attempt. The bus state was not known after the failure, so the next
- * attempt avoids the switch that may have caused it. Defined in
- * slot_recovery.c.
+ * attempt avoids the switch that may have caused it. The caller does not
+ * count a failure that lowered a limit toward the limit of three failed
+ * setups in a row. Defined in slot_recovery.c.
  *
  * @param slot The slot. Card holds the card whose setup failed.
  * @param result The result of the failed setup. Only
  *               SDCardSetupBusWidthFailed and SDCardSetupTimingFailed
  *               change a limit. After SDCardSetupTimingFailed the timing
  *               that failed (SDCardSetupFailedTiming) is blocked.
+ * @return true when a limit was lowered: the width limit went down a step,
+ *         or the timing that failed was not blocked before. false when
+ *         nothing changed: the width limit was already at one line, the
+ *         timing was already blocked, or result is neither of the two
+ *         results above.
  */
-__EXTERN void
+__EXTERN bool
 SDSlotLimitAfterSetupFailure(
     _In_ SDSlot_t*              slot,
     _In_ enum SDCardSetupResult result);

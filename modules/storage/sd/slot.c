@@ -178,6 +178,16 @@
 
 // Card setup that fails this many times in a row leaves the card unused, as
 // a failed disk does. Three tries survive a card that was put in slowly.
+// A failure that lowers a setup limit (SDSlotLimitAfterSetupFailure) is not
+// counted, so an MMC device that fails at every timing above default still
+// gets a try at default timing. These uncounted failures cannot repeat
+// without end. Each one lowers a limit, and a limit only goes down. The
+// width limit has at most two steps (eight lines to four, four to one), and
+// each timing above default can be blocked once. On an MMC device that makes
+// at most five uncounted failures: two width steps, and one each for HS400
+// with enhanced strobe, HS200 and high speed. The limits only go back up
+// in __ClearCardLimits, which runs when the card is removed or left unused,
+// when the slot finds no card, and at the end of Leaving.
 #define __SETUP_FAILURE_LIMIT 3U
 
 // Without a detect line, a card that is Ready and idle for 1 s gets a CMD13.
@@ -784,7 +794,14 @@ __OnSetupFailed(
         __EnterEmpty(slot);
         return;
     }
-    SDSlotLimitAfterSetupFailure(slot, result);
+
+    // The next setup runs with the lower limit, and the failure is not
+    // counted (see __SETUP_FAILURE_LIMIT).
+    if (SDSlotLimitAfterSetupFailure(slot, result)) {
+        __EnterEmpty(slot);
+        return;
+    }
+    
     slot->SetupFailures++;
     if (slot->SetupFailures >= __SETUP_FAILURE_LIMIT) {
         ERROR("SD slot %u: card setup failed %u times in a row, the card stays unused until it is replaced",

@@ -204,7 +204,7 @@ __RestoreConfiguration(
     if (status != OS_EOK) {
         return status;
     }
-    
+
     status = __ApplyPresence(controller);
     if (status != OS_EOK) {
         return status;
