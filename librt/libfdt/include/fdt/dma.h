@@ -96,9 +96,13 @@ typedef struct FdtDmaWindow {
  *
  * State tells callers whether the bus had no property, an empty 1:1 property,
  * or explicit windows in Windows[0..Count-1]. ChildLimit is the highest address
- * the child's address size can express (4 GiB - 1 for one cell, or full
- * 64-bit for two cells). When dma-ranges is empty, ChildLimit is narrowed if
- * the parent's address size is smaller.
+ * the child's address size can express (4 GiB minus 1 for one cell, or the
+ * full 64-bit range for two cells). When dma-ranges is empty, ChildLimit
+ * bounds every address that passes through, and it is narrowed if the
+ * parent's address size is smaller. For explicit windows, ChildLimit bounds
+ * only where each window starts. A window may end above it, as long as its
+ * last byte fits in 64 bits, because Linux treats the windows the same way.
+ * The Raspberry Pi 4 tree has such a window on /v3dbus.
  */
 typedef struct FdtDmaBusWindows {
     enum FdtDmaPropertyState State;
@@ -246,7 +250,8 @@ enum FdtDmaFaultKind {
     FdtDmaFaultParentAddress,
     // Window has zero length or wraps past the parent address space limit.
     FdtDmaFaultParentExtent,
-    // Window has zero length or wraps past the child address space limit.
+    // Window has zero length, starts above the child address limit, or its
+    // last byte does not fit in 64 bits.
     FdtDmaFaultChildExtent,
     // Window and OtherWindow cover overlapping child addresses.
     FdtDmaFaultOverlap

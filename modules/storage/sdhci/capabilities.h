@@ -17,14 +17,20 @@
  * SDHCI engine, what the host can do. SDHCIControllerPrepare runs these
  * steps once, in this order, before the first full reset:
  * 1. SDHCICapabilitiesRead: read the version and capability registers, let
- *    the variant decode and correct them, then add the input clock and the
- *    board values from the board hooks.
+ *    the variant decode and correct them, then add the input clock from the
+ *    board hooks.
  * 2. SDHCICapabilitiesCheckHost: refuse a host the engine cannot run.
  * 3. SDHCICapabilitiesSelectSignal: ask the board hooks which voltage the
- *    slot's lines signal at, and refuse 1.8 V on a host that cannot set it.
- * 4. SDHCICapabilitiesSelectDmaFormat: choose the ADMA2 table format and the
+ *    slot's lines signal at from power on, and refuse 1.8 V on a host that
+ *    cannot set it.
+ * 4. SDHCICapabilitiesApplyBoardValues: ask the board hooks for the board
+ *    values and apply them to the capabilities. This comes after step 3, so
+ *    the board hooks can report what the signaling voltage choice found out,
+ *    such as whether the slot can switch its lines to 1.8 V
+ *    (SDHCI_BOARD_SIGNAL_SWITCH in board.h).
+ * 5. SDHCICapabilitiesSelectDmaFormat: choose the ADMA2 table format and the
  *    DMA address limit.
- * 5. SDHCICapabilitiesDeriveLimits: fill in SDHost_t.Limits for the card
+ * 6. SDHCICapabilitiesDeriveLimits: fill in SDHost_t.Limits for the card
  *    layer.
  *
  * Threading: setup job only, while no worker loop runs (see Threading at the
@@ -57,15 +63,12 @@
  * Reads the host version, the low capabilities word and, from version 3, the
  * high word into RawCapabilities. The variant then decodes them
  * (SDHCIVariant_t.InterpretCapabilities). After that the input clock from
- * the board hooks fills in a missing base clock, and the board values
- * (SDHCIBoard_t.DescribeBoard, kept in BoardValues) limit the bus widths,
- * set the removable flag, the write protect flag and a lower clock limit,
- * and remove MMC HS200 from the timings unless the board allows it.
+ * the board hooks fills in a missing base clock. The board values are not
+ * read here (see SDHCICapabilitiesApplyBoardValues).
  *
  * @param controller Controller with mapped registers.
- * @return OS_EOK, OS_ENOTSUPPORTED when there is no base clock or the wired
- *         width is not 1, 4 or 8, or the error of a hook. Every failure is
- *         logged.
+ * @return OS_EOK, OS_ENOTSUPPORTED when there is no base clock, or the error
+ *         of a hook. Every failure is logged.
  */
 __EXTERN oserr_t
 SDHCICapabilitiesRead(
@@ -85,13 +88,15 @@ SDHCICapabilitiesCheckHost(
     _In_ SDHCIController_t* controller);
 
 /**
- * @brief Ask the board hooks for the slot's signaling voltage and keep it in
- * Capabilities.Signal.
+ * @brief Ask the board hooks for the voltage the slot's lines signal at from
+ * card power on, and keep it in Capabilities.Signal.
  *
  * Calls SDHCIBoard_t.SelectSignalVoltage, which sets the slot's I/O supply
  * and reports the voltage. A board without the hook signals at 3.3 V, as a
- * PCI host does. The card supply is off at this point, and the hook does not
- * switch it (SetCardPower does), so SDHCI_STAGE_CARD_SUPPLY stays clear.
+ * PCI host does. This driver has not switched the card supply on at this
+ * point, and the hook does not switch it (SetCardPower does), so
+ * SDHCI_STAGE_CARD_SUPPLY stays clear. A boot loader may have left the
+ * supply on (see SelectSignalVoltage in board.h).
  * The hook needs a prepared device, which setup has at this point. It runs
  * after SDHCICapabilitiesCheckHost, so a host the engine refuses never has
  * its supply touched. Card power on asks the hook again and checks that the
@@ -108,6 +113,29 @@ SDHCICapabilitiesCheckHost(
  */
 __EXTERN oserr_t
 SDHCICapabilitiesSelectSignal(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Ask the board hooks for the board values, keep them in BoardValues
+ * and apply them to the capabilities.
+ *
+ * Calls SDHCIBoard_t.DescribeBoard once. The board values then limit the bus
+ * widths, set the removable flag, the write protect flag and a lower clock
+ * limit, and remove MMC HS200 from the timings unless the board allows it.
+ * The SD UHS-I modes stay in the timings here. SDHCICapabilitiesDeriveLimits
+ * decides whether the slot can use them.
+ *
+ * Runs after SDHCICapabilitiesSelectSignal, so DescribeBoard may use what
+ * the first SelectSignalVoltage call found out. Nothing between the two
+ * reads the board values or the fields set here.
+ *
+ * @param controller Controller whose capabilities were read and checked,
+ *                   and whose signaling voltage was chosen.
+ * @return OS_EOK, OS_ENOTSUPPORTED (logged) when the wired width is not 1, 4
+ *         or 8, or the error of the hook. The hook logs its own failure.
+ */
+__EXTERN oserr_t
+SDHCICapabilitiesApplyBoardValues(
     _In_ SDHCIController_t* controller);
 
 /**
@@ -132,17 +160,31 @@ SDHCICapabilitiesSelectDmaFormat(
  * version, the high speed timing bit and the limits of the variant and the
  * board. The range must reach down to SDHCI_INITIAL_CLOCK_LIMIT_HZ. Write
  * protect is reported only on a slot with card detect (SDHCI_BOARD_CARD_DETECT
- * in board.h). The timings always include default timing, and the signaling
- * voltages list the one voltage from SDHCICapabilitiesSelectSignal. MMC
- * HS200 is listed only when all three hold: the host lists SDR104 (version
- * 3.00 or later), the board allows it (SDHCI_BOARD_MMC_HS200) and the slot
- * signals at 1.8 V. One TRACE line says whether HS200 is listed, and if not,
- * which condition kept it out. MMC HS400 with enhanced strobe has no
- * capability bit. It is listed only when the board allows it
- * (SDHCI_BOARD_MMC_HS400_ES), the variant can sample with the device's strobe
+ * in board.h). The timings always include default timing. MMC HS200 is
+ * listed only when all three hold: the host lists SDR104 (version 3.00 or
+ * later), the board allows it (SDHCI_BOARD_MMC_HS200) and the slot signals
+ * at 1.8 V. One TRACE line says whether HS200 is listed, and if not, which
+ * condition kept it out. MMC HS400 with enhanced strobe has no capability
+ * bit. It is listed only when the board allows it (SDHCI_BOARD_MMC_HS400_ES),
+ * the variant can sample with the device's strobe
  * (SDHCI_VARIANT_ENHANCED_STROBE), the host is version 3.00 or later and
  * lists high speed, the slot is wired for eight data lines and it signals at
  * 1.8 V. A second TRACE line says the same for this timing.
+ *
+ * The signaling voltages list the power-on voltage from
+ * SDHCICapabilitiesSelectSignal. They list 1.8 V as well, together with the
+ * SD UHS-I timings, only when all of these hold: the slot powers up at
+ * 3.3 V, the board can switch its lines (SDHCI_BOARD_SIGNAL_SWITCH), the
+ * host is version 3.00 or later and lists at least one of SDR50, SDR104 and
+ * DDR50, and the slot is wired for four data lines. The SD UHS timings are
+ * then SDR12 and SDR25, the ones of SDR50, SDR104 and DDR50 the host lists,
+ * and SDR50 also when the host lists SDR104, as in Linux. A third TRACE line
+ * names the SD UHS timings and their tuning timings, or the first condition
+ * that kept them out.
+ *
+ * The tuning timings are HS200, SD SDR104 and SD DDR50 when they are listed,
+ * and SD SDR50 when it is listed and the host says that it needs tuning
+ * (SDHCICapabilities_t.Sdr50NeedsTuning).
  *
  * @param controller Controller whose capabilities were read.
  * @return OS_EOK, or OS_ENOTSUPPORTED (logged) when the clock range does not

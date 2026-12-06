@@ -16,8 +16,9 @@
  *
  * IOMMU units at boot. Each architecture finds the units that firmware
  * describes, starts the ones that are safe to start, and tells the DMA layer
- * which started unit translates the DMA of a PCI function. The design is
- * described in docs/iommu-patch-4b.md (B2 and B3).
+ * which started unit translates the DMA of a PCI function. The fault worker
+ * reads the fault records of each started unit through it. The design is
+ * described in docs/iommu-patch-4b.md (B2, B3 and B7).
  */
 
 #ifndef __DMA_IOMMU_H__
@@ -28,6 +29,11 @@
 
 // Private to the DMA layer, see memory/dma/backend.h.
 struct DMAIOMMUUnit;
+struct DMAIOMMUFault;
+
+// The highest number of IOMMU units that any architecture reports through
+// ArchIommuPollUnit. The fault worker keeps one record for each index.
+#define DMA_IOMMU_MAX_UNITS 8U
 
 /**
  * @brief The started IOMMU unit that translates the DMA of one PCI function.
@@ -132,5 +138,40 @@ ArchIommuGetPciWindows(
     _Out_ struct PciAddressWindow* windows,
     _In_  uint32_t                 capacity,
     _Out_ uint32_t*                countOut);
+
+/**
+ * @brief Reads the fault records of the started IOMMU unit at one index.
+ *
+ * Polls the unit once. The fault worker calls this for every index from 0 to
+ * DMA_IOMMU_MAX_UNITS - 1 (docs/iommu-patch-4b.md, B7). Call from thread
+ * context with no lock held. The unit takes its own lock.
+ *
+ * A unit writes one record for each device access it refused, and one
+ * DMAIOMMUFaultReportsLost record when it had to drop records. When the call
+ * returns capacity records, more may be waiting, and the caller should poll
+ * again.
+ *
+ * @param index    Index of the unit, from 0 to DMA_IOMMU_MAX_UNITS - 1.
+ * @param unitOut  Receives the generic unit, the one DMAManagerReportFault
+ *                 takes. Set for every status except OS_ENOENT and
+ *                 OS_EINVALPARAMS.
+ * @param faults   Receives up to capacity fault records.
+ * @param capacity Number of records faults can hold. Must be at least 1.
+ * @param countOut Receives the number of records written.
+ * @return OS_EOK while the unit is healthy, also when records were written.
+ *         OS_ENOENT when no started unit has this index: the index is past
+ *         the list, or the unit was skipped, is still waiting to be started
+ *         or failed to start. *countOut is 0 then. OS_ECANCELLED once the
+ *         unit has failed. Records written in the same call are still valid.
+ *         OS_EINVALPARAMS if an output is NULL or capacity is 0. Another
+ *         error from the unit's own poll routine is passed on unchanged.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchIommuPollUnit(
+    _In_  uint32_t              index,
+    _Out_ struct DMAIOMMUUnit** unitOut,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut);
 
 #endif //!__DMA_IOMMU_H__

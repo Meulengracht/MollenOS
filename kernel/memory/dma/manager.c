@@ -391,6 +391,44 @@ DMAManagerReference(
     return OS_EOK;
 }
 
+DMAManager_t*
+DMAManagerReferenceCurrent(void)
+{
+    DMAManager_t*        manager;
+    enum DMAManagerState state;
+    oserr_t              status;
+
+    // While g_manager points at a manager, the registry holds a handle
+    // reference on it, and DMAManagerDetachClosed only drops that reference
+    // after it cleared g_manager under this lock. Taking the new reference
+    // under the same lock therefore cannot race with the manager being freed.
+    // The lock order is the one DMAManagerDetachClosed uses: the registry
+    // lock, then manager->Lock.
+    MutexLock(&g_managerRegistryLock);
+    manager = g_manager;
+    if (manager == NULL) {
+        MutexUnlock(&g_managerRegistryLock);
+        return NULL;
+    }
+
+    MutexLock(&manager->Lock);
+    state = manager->State;
+    MutexUnlock(&manager->Lock);
+    if (state != DMAManagerLive) {
+        MutexUnlock(&g_managerRegistryLock);
+        return NULL;
+    }
+
+    status = AcquireGlobalHandle(manager->ID, HandleTypeDMAManager, NULL);
+    MutexUnlock(&g_managerRegistryLock);
+    if (status != OS_EOK) {
+        ERROR("DMAManagerReferenceCurrent: AcquireGlobalHandle for manager %u failed: %u",
+              manager->ID, status);
+        return NULL;
+    }
+    return manager;
+}
+
 void
 DMAManagerRelease(
     _InOut_ DMAManager_t** manager)
@@ -929,13 +967,21 @@ DMAManagerPrepareTranslatedAttachment(
     _Out_ OSDmaAttachmentId_t*                       attachmentOut)
 {
     OSDmaAttachmentParameters_t configuration;
+    uint64_t                    addressLimit;
 
     if (manager == NULL || domain == NULL || parameters == NULL ||
-        registrationOut == NULL || attachmentOut == NULL ||
-        parameters->AddressLimit > domain->AddressLimit) {
+        registrationOut == NULL || attachmentOut == NULL) {
         WARNING("DMAManagerPrepareTranslatedAttachment: invalid translated attachment request, manager %p domain %p parameters %p",
                 (void*)manager, (void*)domain, (void*)parameters);
         return OS_EINVALPARAMS;
+    }
+
+    // The domain's limit already includes the limits of the routes and the
+    // IOMMU unit. The caller never sees that value, so a device limit above it
+    // is not an error. The attachment keeps the lower of the two limits.
+    addressLimit = parameters->AddressLimit;
+    if (domain->AddressLimit < addressLimit) {
+        addressLimit = domain->AddressLimit;
     }
 
     // The fields read here never change after the domain is created, and the
@@ -948,7 +994,7 @@ DMAManagerPrepareTranslatedAttachment(
         .Host = domain->Host,
         .RequesterGroup = domain->RequesterGroup,
         .ResetGroup = parameters->ResetGroup,
-        .AddressLimit = parameters->AddressLimit,
+        .AddressLimit = addressLimit,
         .CachePolicy = domain->CachePolicy
     };
 

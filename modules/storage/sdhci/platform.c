@@ -250,6 +250,51 @@ __SetSignalSupply(
     return status;
 }
 
+// Finds out whether "vqmmc" can also give 1.8 V, on a slot that has just
+// chosen 3.3 V and whose board does not rule out 1.8 V. supply.h has no call
+// that lists the voltages of a supply, so the supply is asked for 1.8 V and
+// then for 3.3 V again. This runs once, during controller setup, before any
+// card setup has started. This driver has not switched the card supply on
+// yet, but a boot loader may have left it on, as the Raspberry Pi 4 firmware
+// leaves its SD card powered. That is harmless: no command runs, and the
+// lines only move to 1.8 V and back, which is what a voltage switch does to
+// a powered card anyway. deviced waits out the regulator's settling time in
+// each call (DeviceSupplySetVoltage in supply.h), so both requests end with
+// a stable supply.
+static oserr_t
+__FindSignalSwitch(
+    _In_ SDHCIPlatform_t* platform)
+{
+    oserr_t status;
+
+    // OS_ENOTSUPPORTED means the regulator has no 1.8 V state, such as a
+    // supply fixed at 3.3 V. deviced gives that code only from the regulator's
+    // firmware description, never for a failed GPIO line. The supply has
+    // not changed then.
+    status = DeviceSupplySetVoltage(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VQMMC, SDHCI_PLATFORM_SIGNAL_1V8_UV);
+    if (status == OS_ENOTSUPPORTED) {
+        NOTICE("SDHCI %u: %s cannot give 1.8 V, the slot stays at 3.3 V", platform->Device->Id,
+            SDHCI_PLATFORM_SUPPLY_VQMMC);
+        return OS_EOK;
+    }
+    if (status != OS_EOK) {
+        ERROR("SDHCI %u: selecting %u uV on %s failed: %u", platform->Device->Id,
+            SDHCI_PLATFORM_SIGNAL_1V8_UV, SDHCI_PLATFORM_SUPPLY_VQMMC, status);
+        return status;
+    }
+
+    // The slot must power up at 3.3 V, so a supply that does not go back
+    // fails controller setup. __SetSignalSupply logs the failure.
+    status = __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_3V3_UV);
+    if (status != OS_EOK) {
+        return status;
+    }
+    NOTICE("SDHCI %u: %s can also give 1.8 V, an SD card may switch the slot to 1.8 V", platform->Device->Id,
+        SDHCI_PLATFORM_SUPPLY_VQMMC);
+    platform->CanSwitchTo1V8 = true;
+    return OS_EOK;
+}
+
 static oserr_t
 __ChooseSignal(
     _In_ SDHCIPlatform_t* platform)
@@ -263,6 +308,15 @@ __ChooseSignal(
     if (status == OS_EOK) {
         NOTICE("SDHCI %u: %s gives 3.3 V, the slot signals at 3.3 V", platform->Device->Id,
             SDHCI_PLATFORM_SUPPLY_VQMMC);
+
+        // A board with "no-1-8-v" keeps its lines at 3.3 V, so "vqmmc" is
+        // not asked for 1.8 V. The "SD config" line already says so.
+        if ((platform->Configuration.Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0) {
+            status = __FindSignalSwitch(platform);
+            if (status != OS_EOK) {
+                return status;
+            }
+        }
         platform->Signal = SDHCIPlatformSignal3V3;
         return OS_EOK;
     }
@@ -298,7 +352,10 @@ __SelectSignalVoltage(
     oserr_t          status;
 
     // Without "vqmmc" the board gives the lines no supply of their own, and
-    // the slot signals at 3.3 V as before. Nothing is called.
+    // the slot signals at 3.3 V as before. Nothing is called, and the slot
+    // cannot switch to 1.8 V. Linux lets the controller move the lines by
+    // itself on such a host, but no board with this driver is known to need
+    // that.
     if (!__HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC)) {
         platform->Signal = SDHCIPlatformSignal3V3;
         *signalOut = SDBusSignal330;
@@ -307,7 +364,9 @@ __SelectSignalVoltage(
 
     // The choice is made once, at the first call during controller setup.
     // Every card power on selects the same voltage again, as the supply may
-    // have been changed while the card was off.
+    // have been changed while the card was off. After an SD card switched
+    // the lines to 1.8 V (__SwitchSignalTo180), this brings "vqmmc" back to
+    // 3.3 V before the card gets power again.
     switch (platform->Signal) {
         case SDHCIPlatformSignalNotChosen:
             status = __ChooseSignal(platform);
@@ -327,6 +386,28 @@ __SelectSignalVoltage(
     }
     *signalOut = platform->Signal == SDHCIPlatformSignal1V8 ? SDBusSignal180 : SDBusSignal330;
     return OS_EOK;
+}
+
+static oserr_t
+__SwitchSignalTo180(
+    _In_ SDHCIController_t* controller)
+{
+    SDHCIPlatform_t* platform = __Platform(controller);
+
+    // The engine calls this only on a board with SDHCI_BOARD_SIGNAL_SWITCH,
+    // which __DescribeBoard sets only for a slot that can switch. Any other
+    // call is a fault in the module itself.
+    if (!platform->CanSwitchTo1V8) {
+        ERROR("SDHCI %u: asked to switch the lines to 1.8 V, but %s cannot switch",
+            platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VQMMC);
+        return OS_EPROTOCOL;
+    }
+
+    // DeviceSupplySetVoltage returns only after deviced has waited out the
+    // regulator's settling time ("regulator-settling-time-us"), so the
+    // supply is stable when this returns, as the hook must ensure. No
+    // second wait is needed here. __SetSignalSupply logs a failure.
+    return __SetSignalSupply(platform, SDHCI_PLATFORM_SIGNAL_1V8_UV);
 }
 
 static oserr_t
@@ -434,14 +515,17 @@ __LogConfiguration(
     // with enhanced strobe are shown (__BoardAllowsHs200 and
     // __BoardAllowsHs400Es), the hints the board values use. The config
     // range is left out too, and logged when a variant asks for it. "cd" is
-    // the card detect policy and "wp" the write protect policy.
+    // the card detect policy and "wp" the write protect policy. "1v8 no"
+    // means the board rules out 1.8 V on the lines ("no-1-8-v"), so the slot
+    // never switches to 1.8 V. "1v8 yes" means the board allows it, and the
+    // signaling voltage lines that follow say whether "vqmmc" can give it.
     if (configuration->MaxFrequency == 0) {
         snprintf(frequency, sizeof(frequency), "none");
     } else {
         snprintf(frequency, sizeof(frequency), "%u Hz", configuration->MaxFrequency);
     }
 
-    NOTICE("SDHCI %u: SD config: memory slot, %u lines, max %s, %s, cd %s, wp %s, supplies%s%s%s, host reg %u, hs200 %s, hs400es %s",
+    NOTICE("SDHCI %u: SD config: memory slot, %u lines, max %s, %s, cd %s, wp %s, supplies%s%s%s, host reg %u, hs200 %s, hs400es %s, 1v8 %s",
         platform->Device->Id, configuration->BusWidth, frequency,
         configuration->Removable ? "removable" : "non-removable",
         __CardDetectName(configuration->CardDetect), __WriteProtectName(configuration->WriteProtect),
@@ -450,7 +534,8 @@ __LogConfiguration(
         configuration->Supplies == 0 ? " none" : "",
         platform->HostRegister,
         __BoardAllowsHs200(configuration) ? "yes" : "no",
-        __BoardAllowsHs400Es(configuration) ? "yes" : "no"
+        __BoardAllowsHs400Es(configuration) ? "yes" : "no",
+        (configuration->Voltages & SD_FIRMWARE_SIGNAL_1V8) != 0 ? "yes" : "no"
     );
 }
 
@@ -542,6 +627,13 @@ __DescribeBoard(
     if (__BoardAllowsHs400Es(configuration)) {
         valuesOut->Flags |= SDHCI_BOARD_MMC_HS400_ES;
     }
+
+    // Whether an SD card may switch the lines from 3.3 V to 1.8 V. The first
+    // __SelectSignalVoltage call found it out, and the engine asks for the
+    // board values after that call (capabilities.h).
+    if (platform->CanSwitchTo1V8) {
+        valuesOut->Flags |= SDHCI_BOARD_SIGNAL_SWITCH;
+    }
     return OS_EOK;
 }
 
@@ -552,6 +644,7 @@ const SDHCIBoard_t g_sdhciPlatformBoard = {
     .SelectInterruptSource = __SelectInterruptSource,
     .GetInputClock = __GetInputClock,
     .SelectSignalVoltage = __SelectSignalVoltage,
+    .SwitchSignalTo180 = __SwitchSignalTo180,
     .SetCardPower = __SetCardPower,
     .DescribeBoard = __DescribeBoard
 };

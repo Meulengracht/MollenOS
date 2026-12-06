@@ -139,6 +139,20 @@ __FailCommand(
     __EndFailed(sequence, SDSequenceFailureCommand, status);
 }
 
+// Ends the sequence after a step without a command found the card in the
+// wrong state (SDStartCheckFailed). No command belongs to the step, so the
+// line names the step and the status only. The card is at fault, so the
+// sequence fails with SDSequenceFailureCommand, as after a failed command.
+static void
+__FailCheck(
+    _In_ SDSequence_t* sequence,
+    _In_ oserr_t       status)
+{
+    ERROR("%s: step %s failed: %u, the card is not in the state the step checks for",
+          sequence->Name, __CurrentStepName(sequence), status);
+    __EndFailed(sequence, SDSequenceFailureCommand, status);
+}
+
 // Ends the sequence after a request that ended without proof that the
 // hardware stopped. The status stays the request's own error.
 static void
@@ -248,6 +262,9 @@ __RunFrom(
                 continue;
             case SDStartKindFail:
                 __Fail(sequence, start.Status);
+                return;
+            case SDStartKindCheckFailed:
+                __FailCheck(sequence, start.Status);
                 return;
             default:
                 __FailTable(sequence, "unknown start kind");

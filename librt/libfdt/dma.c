@@ -115,8 +115,9 @@ __DmaSetFault(
     }
 }
 
-// Validates that every window fits inside both child and parent address limits
-// and that no two windows cover the same child bus addresses.
+// Validates that every window fits inside the parent address limit, that it
+// starts inside the child address limit, and that no two windows cover the
+// same child bus addresses.
 static oserr_t
 __DmaCheckWindows(
     _In_      const FdtDmaBusWindows_t* child,
@@ -133,13 +134,22 @@ __DmaCheckWindows(
             return OS_EINVALPARAMS;
         }
 
-        // Only the child address cells bound a window, also on a PCI bus. The
-        // 32-bit or 64-bit memory tag of a PCI dma-ranges entry names the
-        // address space, and does not limit where the window may sit. The
+        // Two rules decide where a window may sit on the child bus.
+        //
+        // The 32-bit or 64-bit memory tag of a PCI dma-ranges entry names the
+        // address space. It does not limit where the window may sit. The
         // Raspberry Pi 4 firmware describes its PCIe inbound window at PCI
         // address 0x4_00000000 with the 32-bit memory tag. Linux accepts it,
         // and so does deviced's own PCI host parser.
-        if (!__DmaExtentValid(window->ChildBase, window->Length, child->ChildLimit)) {
+        //
+        // The child address cells limit only the address where a window
+        // starts. The window may end above what those cells can hold, as
+        // long as its last byte fits in 64 bits. Linux reads the start with
+        // the bus's #address-cells and then works with 64-bit values. The
+        // Raspberry Pi 4 firmware relies on this: /v3dbus has one address
+        // cell and a 16 GiB window that starts at 0, and Linux accepts it.
+        if (window->ChildBase > child->ChildLimit ||
+            !__DmaExtentValid(window->ChildBase, window->Length, UINT64_MAX)) {
             __DmaSetFault(fault, FdtDmaFaultChildExtent, i, 0);
             return OS_EINVALPARAMS;
         }

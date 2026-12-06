@@ -110,6 +110,25 @@ DMAManagerReference(
     _Out_ DMAManager_t** managerOut);
 
 /**
+ * @brief Takes a reference on the single DMA manager, for kernel threads.
+ *
+ * Used by the IOMMU fault worker, which has no handle and no security
+ * context, so neither is checked. Only a live manager is returned. A manager
+ * that is still being created has no domains yet, and a closed manager has
+ * already blocked every recovery group, so neither can take a fault report.
+ * The manager can close right after this returns. The functions that take
+ * the reference check its state again under the manager lock. Call with no
+ * manager lock held.
+ *
+ * @return A reference that keeps the manager alive until DMAManagerRelease,
+ *         or NULL when deviced has not created and published its manager,
+ *         when the manager has closed, or when the reference could not be
+ *         taken (logged as an error).
+ */
+KERNELAPI DMAManager_t* KERNELABI
+DMAManagerReferenceCurrent(void);
+
+/**
  * @brief Drops the caller's manager reference and clears *manager to NULL.
  *
  * Call this only after releasing all manager locks and finishing or cancelling

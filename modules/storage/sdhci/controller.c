@@ -104,6 +104,14 @@ __HostGetCardState(
 }
 
 static oserr_t
+__HostGetDataLines(
+    _In_  struct SDHost* host,
+    _Out_ uint32_t*      linesOut)
+{
+    return SDHCIBusGetDataLines(host->Context, linesOut);
+}
+
+static oserr_t
 __HostSetEventHandler(
     _In_ struct SDHost* host,
     _In_ SDHostEventFn  handler,
@@ -113,14 +121,15 @@ __HostSetEventHandler(
 }
 
 // The operations published in SDHost_t. Submit and Stop are implemented in
-// request.c, SetBus and Reset in bus.c, Schedule and CancelWork in worker.c,
-// GetCardState and SetEventHandler in event.c.
+// request.c, SetBus, Reset and GetDataLines in bus.c, Schedule and
+// CancelWork in worker.c, GetCardState and SetEventHandler in event.c.
 static const SDHostOperations_t g_sdhciHostOperations = {
     .Submit = __HostSubmit,
     .SetBus = __HostSetBus,
     .Stop = __HostStop,
     .Reset = __HostReset,
     .GetCardState = __HostGetCardState,
+    .GetDataLines = __HostGetDataLines,
     .Schedule = __HostSchedule,
     .CancelWork = __HostCancelWork,
     .SetEventHandler = __HostSetEventHandler
@@ -288,8 +297,10 @@ __ConfigureHost(
 
     // Check the host before touching it. The board hooks set and report the
     // signaling voltage only for a host the engine can run, and before the
-    // limits publish it. The DMA format decides the ADMA2 select bits that
-    // the reset restore writes to host control 1.
+    // limits publish it. The board values come after the signaling voltage,
+    // because a board hook may report there what the voltage choice found
+    // out (SDHCI_BOARD_SIGNAL_SWITCH). The DMA format decides the ADMA2
+    // select bits that the reset restore writes to host control 1.
     status = SDHCICapabilitiesRead(controller);
     if (status != OS_EOK) {
         return status;
@@ -302,15 +313,19 @@ __ConfigureHost(
     if (status != OS_EOK) {
         return status;
     }
+    status = SDHCICapabilitiesApplyBoardValues(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
     SDHCICapabilitiesSelectDmaFormat(controller);
     status = SDHCICapabilitiesDeriveLimits(controller);
     if (status != OS_EOK) {
         return status;
     }
 
-    // The bus settings start as "everything off", at the voltage the slot
-    // signals at. Host control 2 starts as a full reset leaves it, at 3.3 V,
-    // and card power on sets the 1.8 V bit for a slot at 1.8 V. The reset
+    // The bus settings start as "everything off", at the voltage the slot's
+    // lines power up at. Host control 2 starts as a full reset leaves it, at
+    // 3.3 V, and card power on sets the 1.8 V bit for a slot at 1.8 V. The reset
     // then stops whatever firmware left running before any DMA address is
     // installed.
     controller->Bus.Settings.ClockHz = 0;

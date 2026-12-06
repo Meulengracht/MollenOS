@@ -17,9 +17,10 @@
  * SDHCI engine, the board hook table (SDHCIBoard_t): what whoever knows the
  * bus and the board supplies for one host. Which register windows to use,
  * which interrupt source, the controller's input clock, the signaling
- * voltage and the card supply, and the board values (SDHCIBoardValues_t):
- * wired data lines, removable or not, a card clock limit, and how the card
- * is detected. pci.c holds the board hooks of a PCI host and platform.c
+ * voltage and its switch to 1.8 V, the card supply, and the board values
+ * (SDHCIBoardValues_t): wired data lines, removable or not, a card clock
+ * limit, how the card is detected, and the timings and voltage switch the
+ * board allows. pci.c holds the board hooks of a PCI host and platform.c
  * those of a device tree host. The other hook table, for the quirks of the
  * controller, is in variant.h. controller.h describes how the two tables
  * work together and the threading rule for their hooks.
@@ -63,6 +64,16 @@
 // clock edges, so the traces of the board decide whether it works. Without
 // the flag the engine does not list the timing.
 #define SDHCI_BOARD_MMC_HS400_ES       0x10U
+// The slot's lines can switch from 3.3 V to 1.8 V while the card has power,
+// which an SD card needs for the SD UHS-I timings (CMD11). Without the flag
+// the engine lists one signaling voltage and no SD UHS timing. The PCI board
+// hooks set it, because on a PCI host the controller moves the lines itself
+// when the 1.8 V bit of host control 2 is set, as Linux assumes for a host
+// without a vqmmc regulator. The device tree board hooks set it when the
+// slot powers up at 3.3 V and its "vqmmc" supply can also give 1.8 V, which
+// they find out at the first SelectSignalVoltage call. Their
+// SwitchSignalTo180 hook then moves that supply.
+#define SDHCI_BOARD_SIGNAL_SWITCH      0x20U
 
 /**
  * @brief Board values of one slot, applied by the engine after the variant
@@ -91,12 +102,13 @@ typedef struct SDHCIBoardValues {
  * SelectInterruptSource may be NULL when the bus chooses the interrupt, as
  * on PCI. GetInputClock may be NULL when the board has no other source for
  * the base clock than the capability register, as on PCI.
- * SelectSignalVoltage may be NULL for a slot that always signals at 3.3 V.
- * SelectConfigRegisters may be NULL for a board that has no second register
- * range, and then a variant that needs one (SDHCI_VARIANT_CONFIG_REGISTERS)
- * is refused. Hooks are called on the worker thread, or on the setup or
- * teardown job while no worker loop runs (see Threading at the top of
- * controller.h).
+ * SelectSignalVoltage may be NULL for a slot that always powers up at 3.3 V.
+ * SwitchSignalTo180 may be NULL when the controller moves the lines itself,
+ * as on PCI. SelectConfigRegisters may be NULL for a board that has no
+ * second register range, and then a variant that needs one
+ * (SDHCI_VARIANT_CONFIG_REGISTERS) is refused. Hooks are called on the worker
+ * thread, or on the setup or teardown job while no worker loop runs (see
+ * Threading at the top of controller.h).
  * The board hooks find their own state in SDHCIController_t.BoardContext,
  * which the caller sets before SDHCIControllerPrepare.
  *
@@ -182,14 +194,21 @@ typedef struct SDHCIBoard {
         _Out_ uint32_t*          clockHzOut);
 
     /**
-     * @brief Set the signaling voltage of the slot's I/O lines and report it.
+     * @brief Set the slot's I/O lines to the voltage they power up at, and
+     * report that voltage.
      *
-     * The engine calls it first during controller setup, before it derives
-     * the host limits (SDHCICapabilitiesSelectSignal in capabilities.h). The
-     * card supply is off then. The answer is the one voltage the engine
-     * publishes in SDHostLimits_t.SignalVoltages. A slot whose I/O supply is
-     * fixed at 1.8 V, as on a Compute Module 5 with soldered eMMC, answers
-     * SDBusSignal180, and only an eMMC device can work there.
+     * The engine calls it first during controller setup, before it asks for
+     * the board values and derives the host limits
+     * (SDHCICapabilitiesSelectSignal in capabilities.h). This driver has not
+     * switched the card supply on then, but a boot loader may have left it
+     * on. No command has run, so the card does not use its lines yet. The
+     * hook may find out here whether the slot can switch to 1.8 V, and report
+     * it in DescribeBoard. The answer is the power-on voltage, which the
+     * engine publishes in SDHostLimits_t.SignalVoltages. A slot whose I/O
+     * supply is fixed at 1.8 V, as on a Compute Module 5 with soldered eMMC,
+     * answers SDBusSignal180, and only an eMMC device can work there. A slot
+     * that powers up at 3.3 V on a board with SDHCI_BOARD_SIGNAL_SWITCH also
+     * gets 1.8 V in the limits (see SwitchSignalTo180).
      *
      * The engine calls it again each time it powers the card on, before the
      * 1.8 V bit of host control 2 and before SetCardPower, so the card never
@@ -206,6 +225,27 @@ typedef struct SDHCIBoard {
     oserr_t (*SelectSignalVoltage)(
         _In_  SDHCIController_t* controller,
         _Out_ enum SDBusSignal*  signalOut);
+
+    /**
+     * @brief Move the slot's I/O supply from 3.3 V to 1.8 V while the card
+     * has power.
+     *
+     * Only used on a board with SDHCI_BOARD_SIGNAL_SWITCH. The engine calls
+     * it once for each voltage switch of an SD card (SetBus in
+     * ../sd/host.h), with the card clock stopped and before it sets the
+     * 1.8 V bit of host control 2. The hook waits until the supply is
+     * stable before it returns. The two hooks work as a pair. This one
+     * moves the lines to 1.8 V once, and SelectSignalVoltage brings them
+     * back to the power-on voltage at the next card power on. NULL means
+     * the controller moves the lines itself when the bit is set, as on a
+     * PCI host.
+     *
+     * @param controller Controller whose slot to switch.
+     * @return OS_EOK, or the error from the platform control. The hook logs
+     *         the reason.
+     */
+    oserr_t (*SwitchSignalTo180)(
+        _In_ SDHCIController_t* controller);
 
     /**
      * @brief Switch the slot's card supply, outside the SDHCI registers.
@@ -230,7 +270,9 @@ typedef struct SDHCIBoard {
     /**
      * @brief Report the board values of the slot.
      *
-     * Called once, after the variant has interpreted the capabilities.
+     * Called once, after the variant has interpreted the capabilities and
+     * after the first SelectSignalVoltage call, so the board values may use
+     * what that call found out, such as SDHCI_BOARD_SIGNAL_SWITCH.
      *
      * @param controller Controller being set up.
      * @param capabilities The capabilities as the variant left them. A board

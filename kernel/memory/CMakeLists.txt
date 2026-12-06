@@ -36,6 +36,7 @@ add_kernel_library (vali-core-memory ""
     dma/translated.c
     dma/iova.c
     dma/iommu-start.c
+    dma/iommu-faults.c
 
     dma/manager.c
     dma/domain.c

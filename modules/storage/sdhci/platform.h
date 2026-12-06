@@ -35,9 +35,10 @@
  * 3. Leave a host alone whose role is not a memory slot, such as a host with
  *    a Wi-Fi chip below it. Nothing else is called for it.
  * 4. Log the configuration in one line. It ends with "hs200 yes" or
- *    "hs200 no", whether the board allows HS200, and "hs400es yes" or
+ *    "hs200 no", whether the board allows HS200, "hs400es yes" or
  *    "hs400es no", whether it allows HS400 with enhanced strobe (see the
- *    board values below).
+ *    board values below), and "1v8 yes" or "1v8 no", whether the board
+ *    allows 1.8 V on the lines ("no-1-8-v" gives "1v8 no").
  * 5. DeviceSupplyManage for "vmmc" and "vqmmc" when the configuration names
  *    them. DevicePrepare then reserves both supplies without switching them,
  *    because card setup runs a controlled power cycle itself.
@@ -62,14 +63,28 @@
  *   (SDHCI_PLATFORM_INTERRUPT_SOURCE).
  * - Input clock: DeviceClockGetRate(device, 0).
  * - Signaling voltage, once during controller setup and again before every
- *   card power on: without "vqmmc" the slot signals at 3.3 V and nothing is
- *   called. With it, the first call, during controller setup, asks "vqmmc"
- *   for 3.3 V (DeviceSupplySetVoltage). When the supply answers
- *   OS_ENOTSUPPORTED, as a fixed 1.8 V regulator does, and the board allows
- *   1.8 V (no "no-1-8-v"), it asks for 1.8 V instead. Any other error fails
- *   controller setup. The choice is logged once and kept, the engine
- *   publishes it to the card layer, and every card power on selects the same
- *   voltage again.
+ *   card power on: without "vqmmc" the slot signals at 3.3 V, nothing is
+ *   called, and the slot cannot switch to 1.8 V. With it, the first call,
+ *   during controller setup, asks "vqmmc" for 3.3 V (DeviceSupplySetVoltage).
+ *   When the supply answers OS_ENOTSUPPORTED, as a fixed 1.8 V regulator
+ *   does, and the board allows 1.8 V (no "no-1-8-v"), it asks for 1.8 V
+ *   instead. Any other error fails controller setup. The choice is logged
+ *   once and kept, the engine publishes it to the card layer, and every card
+ *   power on selects the same voltage again.
+ * - Whether the slot can switch to 1.8 V, found out once in the same first
+ *   call: when "vqmmc" gave 3.3 V and the board allows 1.8 V, it asks
+ *   "vqmmc" for 1.8 V and then for 3.3 V again, because supply.h has no
+ *   call that lists the voltages of a supply. OS_ENOTSUPPORTED for 1.8 V
+ *   means the supply has no 1.8 V state, such as a supply fixed at 3.3 V: the
+ *   slot stays at 3.3 V and setup goes on. Any other error, and a failure to
+ *   go back to 3.3 V, fails controller setup. The outcome is logged once.
+ *   The Raspberry Pi 4 "vqmmc" is a "regulator-gpio" with a 1.8 V and a
+ *   3.3 V state, so its slot can switch.
+ * - Switch to 1.8 V, for an SD card's voltage switch (CMD11) while the card
+ *   has power: ask "vqmmc" for 1.8 V. deviced returns only after the
+ *   regulator's settling time ("regulator-settling-time-us"), so the supply
+ *   is stable when the hook returns. The next card power on selects 3.3 V
+ *   again (see the signaling voltage above).
  * - Card power on: switch "vmmc" on. Card power off: switch "vmmc" off.
  *   A "vmmc" that cannot be switched off (OS_ENOTSUPPORTED, an always-on
  *   supply such as a soldered eMMC device can have) means no power cycle is
@@ -88,10 +103,14 @@
  *   "no-1-8-v". The engine lists HS400 with enhanced strobe only when the
  *   variant can sample with the device's strobe, the host lists high speed,
  *   and the slot has eight lines and signals at 1.8 V (capabilities.h).
- *   With these board hooks the slot signals at 1.8 V only when "vqmmc"
- *   cannot give 3.3 V (see the signaling voltage above), as on the Compute
- *   Module 5. The BCM2712 variant also selects its delay line clock for
- *   either flag (variants/bcm2712.h).
+ *   With these board hooks the slot signals at 1.8 V from power on only
+ *   when "vqmmc" cannot give 3.3 V (see the signaling voltage above), as on
+ *   the Compute Module 5. The BCM2712 variant also selects its delay line
+ *   clock for either flag (variants/bcm2712.h). SDHCI_BOARD_SIGNAL_SWITCH
+ *   when the first signaling voltage call found that the slot can switch to
+ *   1.8 V (see above). The engine asks for the board values after that call
+ *   (capabilities.h). It lists the SD UHS-I timings only when the host also
+ *   lists one of SDR50, SDR104 and DDR50 and the slot has four lines.
  *
  * Teardown needs nothing from this file. The engine switches the card supply
  * off before DeviceStop (SDHCIControllerDestroy), and DeviceStop releases
@@ -117,10 +136,11 @@
 #define SDHCI_PLATFORM_SUPPLY_VMMC  "vmmc"
 #define SDHCI_PLATFORM_SUPPLY_VQMMC "vqmmc"
 
-// Signaling voltages selected on "vqmmc" during controller setup and before
-// card power goes on, in microvolts. 3.3 V is asked for first. 1.8 V is used
-// only when the supply cannot give 3.3 V, and then without a switch from
-// 3.3 V (see above).
+// Signaling voltages selected on "vqmmc", in microvolts. 3.3 V is asked for
+// first. 1.8 V is used from power on only when the supply cannot give 3.3 V.
+// On a slot that powers up at 3.3 V, 1.8 V is asked for once during
+// controller setup, to find out whether the slot can switch, and again at
+// each voltage switch of an SD card (see above).
 #define SDHCI_PLATFORM_SIGNAL_3V3_UV 3300000U
 #define SDHCI_PLATFORM_SIGNAL_1V8_UV 1800000U
 
@@ -141,8 +161,9 @@
 #define SDHCI_PLATFORM_REGISTER_NONE 0xFFFFFFFFU
 
 /**
- * The slot's signaling voltage, as chosen at the first call of the board
- * hook, which the engine makes during controller setup.
+ * The slot's signaling voltage from power on, as chosen at the first call of
+ * the board hook, which the engine makes during controller setup. A voltage
+ * switch of an SD card does not change it (see SDHCIPlatform_t.CanSwitchTo1V8).
  */
 enum SDHCIPlatformSignal {
     // The board hook has not run yet, so nothing was chosen. Controller
@@ -165,7 +186,12 @@ enum SDHCIPlatformSignal {
  * "Register ranges" above. ConfigRegister is SDHCI_PLATFORM_REGISTER_NONE
  * when the node names no "cfg" range. Signal is set by the first call of the
  * signaling voltage hook, during controller setup, and kept after that.
- * PowerCycleLogged is set once the missing power cycle has been logged.
+ * CanSwitchTo1V8 is set by the same call, before Signal leaves
+ * SDHCIPlatformSignalNotChosen, when the slot powers up at 3.3 V and
+ * "vqmmc" can also give 1.8 V. It never changes after that. It is a fact
+ * about the slot, not a state: the present voltage of the lines is not
+ * tracked here. PowerCycleLogged is set once the missing power cycle has
+ * been logged.
  */
 typedef struct SDHCIPlatform {
     Device_t*                 Device;
@@ -173,6 +199,7 @@ typedef struct SDHCIPlatform {
     uint32_t                  HostRegister;
     uint32_t                  ConfigRegister;
     enum SDHCIPlatformSignal  Signal;
+    bool                      CanSwitchTo1V8;
     bool                      PowerCycleLogged;
 } SDHCIPlatform_t;
 

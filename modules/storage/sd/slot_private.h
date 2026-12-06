@@ -354,13 +354,15 @@ SDSlotOnLeavingTimer(
  *
  * @param slot The slot. Card holds the card whose setup failed.
  * @param result The result of the failed setup. Only
- *               SDCardSetupBusWidthFailed and SDCardSetupTimingFailed
- *               change a limit. After SDCardSetupTimingFailed the timing
- *               that failed (SDCardSetupFailedTiming) is blocked.
+ *               SDCardSetupBusWidthFailed, SDCardSetupTimingFailed and
+ *               SDCardSetupSignalFailed change a limit. After
+ *               SDCardSetupTimingFailed the timing that failed
+ *               (SDCardSetupFailedTiming) is blocked. After
+ *               SDCardSetupSignalFailed every SD UHS timing is blocked.
  * @return true when a limit was lowered: the width limit went down a step,
- *         or the timing that failed was not blocked before. false when
- *         nothing changed: the width limit was already at one line, the
- *         timing was already blocked, or result is neither of the two
+ *         or a timing that is now blocked was not blocked before. false
+ *         when nothing changed: the width limit was already at one line,
+ *         the timings were already blocked, or result is none of the three
  *         results above.
  */
 __EXTERN bool
@@ -371,9 +373,9 @@ SDSlotLimitAfterSetupFailure(
 /**
  * @brief Count one more recovery on the ladder, and slow the bus down on the
  * second within the window: block the timing the card ran at, or lower the
- * data clock limit of a card at default timing. A window that cannot be scheduled
- * is logged, and the count then lasts until the disk goes away, which only
- * fails the disk sooner. Defined in slot_recovery.c.
+ * data clock limit of a card at default timing or at SD UHS SDR12. A window
+ * that cannot be scheduled is logged, and the count then lasts until the
+ * disk goes away, which only fails the disk sooner. Defined in slot_recovery.c.
  *
  * @param slot The slot. It has a disk.
  * @return true when the card is set up again. false on the third recovery

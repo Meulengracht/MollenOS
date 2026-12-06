@@ -45,19 +45,34 @@
  * trees, and the variant needs it up to SDIO_CFG_MAX_50MHZ_MODE at 0x1AC. A
  * full SDHCI reset does not clear it.
  *
- * Capabilities: the standard decoder is the variant's InterpretCapabilities
- * hook, with no corrections. The engine uses the 32-bit ADMA2 table format
- * only, because the variant leaves SDHCI_VARIANT_ADMA2_64 clear: the SoC's
- * DMA route for this host (see FdtDmaBcm2712Sdio in librt/libfdt) is limited
- * to 32-bit addresses. The base clock stays the one the capability register
- * reports, as in Linux, which uses the capability value for its divider on
- * this host. The engine logs it next to the input clock (200 MHz in the
- * bundled trees) and warns when they differ.
+ * Capabilities: the variant runs the standard decoder, then removes the SD
+ * UHS-I timings (see SD UHS-I below). The engine uses the 32-bit ADMA2
+ * table format only, because the variant leaves SDHCI_VARIANT_ADMA2_64
+ * clear: the SoC's DMA route for this host (see FdtDmaBcm2712Sdio in
+ * librt/libfdt) is limited to 32-bit addresses. The base clock stays the
+ * one the capability register reports, as in Linux, which uses the
+ * capability value for its divider on this host. The engine logs it next to
+ * the input clock (200 MHz in the bundled trees) and warns when they differ.
+ *
+ * SD UHS-I: the variant lists none of the SD UHS-I timings, and clears
+ * Sdr50NeedsTuning, so an SD card in this host stays at 3.3 V, at high
+ * speed at most. This holds for the SD slot of the Raspberry Pi 5 and of a
+ * Compute Module 5 Lite. Linux clears the SDR50, SDR104 and DDR50 bits of
+ * the capability register in sdhci_brcmstb_probe, after
+ * sdhci_brcmstb_cfginit_2712 has run, and takes those timings from the
+ * device tree properties "sd-uhs-sdr50", "sd-uhs-ddr50" and "sd-uhs-sdr104"
+ * instead. sdhci_brcmstb_cfginit_2712 also selects the delay line clock when
+ * the tree lists "sd-uhs-sdr50" or "sd-uhs-sdr104" (its uhs_mask). The
+ * board values carry none of these properties yet, so SD UHS-I on this host
+ * comes in a later stage. SD UHS-I has not run on a BCM2712 board.
  *
  * HS200: Linux clears the SDR50, SDR104 and DDR50 bits of the capability
  * register in sdhci_brcmstb_probe, so that only the device tree properties
- * decide which of those timings the host uses. The engine keeps the bits and
- * needs both: it lists HS200 only when the capability register lists SDR104
+ * decide which of those timings the host uses. The standard decoder lists
+ * HS200 from the SDR104 bit of the register word itself, so removing the SD
+ * UHS-I timings above does not change it. The engine needs both the bit and
+ * the device tree: it lists HS200 only when the capability register lists
+ * SDR104
  * and the board values allow HS200 (SDHCI_BOARD_MMC_HS200, set by the board
  * hooks for "mmc-hs200-1_8v"), and when the slot signals at 1.8 V
  * (capabilities.h). On the Compute Module 5 all three hold: capabilities 1

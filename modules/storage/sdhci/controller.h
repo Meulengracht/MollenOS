@@ -30,13 +30,15 @@
  *   variants.
  * - SDHCIBoard_t (board.h), the board hooks: what whoever knows the bus and
  *   the board supplies. Which register windows and which interrupt source to
- *   use, the controller's input clock, the signaling voltage and the card
- *   supply, and the board values (SDHCIBoardValues_t): wired data lines,
- *   removable or not, a card clock limit, and how the card is detected.
+ *   use, the controller's input clock, the signaling voltage and its switch
+ *   to 1.8 V, the card supply, and the board values (SDHCIBoardValues_t):
+ *   wired data lines, removable or not, a card clock limit, how the card is
+ *   detected, and which fast timings and voltage switch the board allows.
  *   pci.c holds the board hooks of a PCI host and platform.c those of a
  *   device tree host.
  * The engine applies the board values after the variant has corrected the
- * capabilities. The engine never accesses the mapped registers directly.
+ * capabilities and the board hooks have chosen the signaling voltage. The
+ * engine never accesses the mapped registers directly.
  * Every access goes through the variant's read and write hooks (access.h).
  * The one exception is the fast interrupt handler (interrupt.c). It does not
  * use the hooks. It reads the 32-bit signal enable and interrupt status
@@ -49,7 +51,8 @@
  *   that the card layer calls (SDHostOperations_t in ../sd/host.h).
  * - access.c: register access through the variant hooks.
  * - capabilities.c: what the host can do and the limits for the card layer.
- * - bus.c: card clock, power, bus settings, the full reset and the line
+ * - bus.c: card clock, power, the signaling voltage and its switch to
+ *   1.8 V, bus settings, the data line levels, the full reset and the line
  *   reset.
  * - dma.c: the DMA context and the two DMA allocations.
  * - interrupt.c: the interrupt, the fast handler and polled status.
@@ -57,7 +60,8 @@
  * - worker.c: the controller's worker and scheduled work.
  * - request.c: one request at a time, and the recovery decisions after a
  *   failed command. diagnostics.c logs the failure, and tuning.c holds the
- *   register steps of a tuning request.
+ *   register steps of a tuning request (CMD21 for MMC HS200, CMD19 for the
+ *   SD UHS timings that tune).
  * - adma.c: the ADMA2 descriptor table.
  *
  * Who sets up and who tears down each part:
@@ -210,7 +214,7 @@ struct SDHCIController {
  * docs/sdhci-driver-design.md, apart from the interrupt: variant state,
  * DevicePrepare, register mapping (and the config register window for a
  * variant that needs one), version and capability checks with the input
- * clock, the board values and the signaling voltage, full reset, DMA
+ * clock, the signaling voltage and then the board values, full reset, DMA
  * context, ADMA table and control buffer. Then call SDHCIControllerStart,
  * which registers the interrupt and starts the device.
  *

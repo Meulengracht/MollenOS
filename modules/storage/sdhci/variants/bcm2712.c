@@ -293,6 +293,28 @@ __SelectStrobeSampling(
 }
 
 static oserr_t
+__InterpretCapabilities(
+    _In_  SDHCIController_t*            controller,
+    _In_  const SDHCIRawCapabilities_t* raw,
+    _Out_ SDHCICapabilities_t*          capabilitiesOut)
+{
+    oserr_t status;
+
+    status = SDHCIStandardDecodeCapabilities(controller, raw, capabilitiesOut);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // No SD UHS-I timing on this host yet (see bcm2712.h). Linux takes them
+    // from the device tree here and ignores the capability register. HS200
+    // keeps the SDR104 bit, as the standard decoder lists HS200 from the
+    // register word itself.
+    capabilitiesOut->Timings &= ~SD_HOST_TIMINGS_SD_UHS;
+    capabilitiesOut->Sdr50NeedsTuning = false;
+    return OS_EOK;
+}
+
+static oserr_t
 __ConfigureBus(
     _In_ SDHCIController_t*     controller,
     _In_ const SDBusSettings_t* settings)
@@ -325,7 +347,7 @@ const SDHCIVariant_t g_sdhciBcm2712Variant = {
     .Write16 = SDHCIStandardWrite16,
     .Write32 = SDHCIStandardWrite32,
     .WriteDelayUs = SDHCIStandardWriteDelayUs,
-    .InterpretCapabilities = SDHCIStandardDecodeCapabilities,
+    .InterpretCapabilities = __InterpretCapabilities,
     .RestoreConfiguration = __RestoreConfiguration,
     .ConfigureBus = __ConfigureBus
 };

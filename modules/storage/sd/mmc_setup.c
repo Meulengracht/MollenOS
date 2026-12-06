@@ -127,15 +127,6 @@
 // works, because 0 deselects every device. Linux uses 1 as well.
 #define __RELATIVE_ADDRESS 0x0001U
 
-// Longest time the whole tuning at HS200 may take. An SDHCI host that
-// follows Linux sends at most 40 tuning commands (MAX_TUNING_LOOP in
-// drivers/mmc/host/sdhci.c) and waits up to 50 ms for each tuning block
-// (sdhci_send_tuning). 40 times 50 ms is 2 s. A tuning that works takes far
-// less, because each block arrives within microseconds.
-#define __TUNING_COMMANDS_MAXIMUM 40U
-#define __TUNING_BLOCK_WAIT_US    50000U
-#define __TUNING_TIMEOUT_US       (__TUNING_COMMANDS_MAXIMUM * __TUNING_BLOCK_WAIT_US)
-
 // Rows of g_setupSteps, in table order. GoTo verdicts use these names.
 enum __SetupStep {
     __StepBusSetup,
@@ -800,11 +791,12 @@ __Hs400EsAllowed(
 // step changes it:
 // - Four or eight data lines after the width part. HS200 has no one-line
 //   mode.
-// - Lines that signal at 1.8 V (SDCard_t.Signal). Setup has no voltage
-//   switch, so this holds only on a host that lists 1.8 V alone. A host that
-//   lists both voltages starts at 3.3 V and stays below HS200. In a later
-//   design such a host would switch the lines to 1.8 V at this point, as
-//   mmc_select_hs200 in Linux does before its CMD6.
+// - Lines that signal at 1.8 V (SDCard_t.Signal) from the start. MMC setup
+//   has no voltage switch, so this holds only on a host that lists 1.8 V
+//   alone. The switch on a host that lists both voltages (CMD11 in
+//   sd_setup.c) is an SD command, so an MMC device there stays at 3.3 V and
+//   below HS200. Linux switches the lines to 1.8 V at this point
+//   (mmc_select_hs200, before its CMD6). This setup has no such step.
 static bool
 __Hs200Allowed(
     _In_ const SDCard_t* card)
@@ -1265,13 +1257,15 @@ __DataClockStart(
 // Tuning.
 
 // CMD21 SEND_TUNING_BLOCK, sent as one tuning request (SDDataTuning in
-// host.h). Only at HS200, and skipped at every other timing. At HS400 with
-// enhanced strobe the host samples with the device's strobe and has nothing
-// to tune. The host sends CMD21 as often as it needs, checks each block
-// itself and completes the request once. The tuning block is 128 bytes on
-// eight lines and 64 bytes on four. Tuning runs at the final clock, after
-// the data clock step, as mmc_hs200_tuning runs after mmc_select_timing in
-// Linux.
+// host.h). Runs only when the host lists the device's timing in
+// SDHostLimits_t.TuningTimings (SDSetupTuningNeeded). Of the MMC timings that
+// is HS200 alone, and every host that lists HS200 lists it there. At HS400
+// with enhanced strobe the host samples with the device's strobe and has
+// nothing to tune, so no host lists it. The host sends CMD21 as often as it
+// needs, checks each block itself and completes the request once. The tuning
+// block is 128 bytes on eight lines and 64 bytes on four. Tuning runs at the
+// final clock, after the data clock step, as mmc_hs200_tuning runs after
+// mmc_select_timing in Linux.
 // - Success: the host samples at its tuned point, and setup ends with the
 //   device ready.
 // - OS_ETIMEOUT (a block did not arrive) or OS_EDEVFAULT (the host found no
@@ -1287,7 +1281,7 @@ __TuningStart(
 {
     SDCard_t* card = context;
 
-    if (card->Timing != SDBusTimingMmcHs200) {
+    if (!SDSetupTuningNeeded(card)) {
         return SDStartSkip();
     }
 
@@ -1305,7 +1299,7 @@ __TuningStart(
         request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;
     }
     request->BlockCount = 1;
-    request->DataTimeoutUs = __TUNING_TIMEOUT_US;
+    request->DataTimeoutUs = SD_CARD_TUNING_TIMEOUT_US;
     return SDStartSubmit();
 }
 

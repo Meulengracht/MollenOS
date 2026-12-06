@@ -32,6 +32,14 @@
 #include "controller.h"
 #include "registers.h"
 
+// The SD UHS-I timings a host lists in its capability register. SDR12 and
+// SDR25 have no bit there. A host with any of these runs them too.
+#define __SD_UHS_FAST_MODES (SD_HOST_TIMING_SD_SDR50 | SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50)
+
+// Room for the names of all five SD UHS timings in the setup line, each
+// with a space before it (31 characters), and the end of the string.
+#define __SD_UHS_TEXT_SIZE 40U
+
 static bool
 __HasAdma2(
     _In_ enum SDHCIDmaEngineType engine)
@@ -102,8 +110,8 @@ __WiredWidths(
     }
 }
 
-static oserr_t
-__ApplyBoardValues(
+oserr_t
+SDHCICapabilitiesApplyBoardValues(
     _In_ SDHCIController_t* controller)
 {
     SDHCICapabilities_t* capabilities = &controller->Capabilities;
@@ -180,13 +188,10 @@ SDHCICapabilitiesRead(
     }
 
     // The variant has corrected what the controller reports. The board hooks
-    // then add what only the bus and the board know: the input clock and the
-    // board values.
-    status = __ApplyInputClock(controller);
-    if (status != OS_EOK) {
-        return status;
-    }
-    return __ApplyBoardValues(controller);
+    // then add the input clock, which only the bus and the board know. The
+    // board values come later (SDHCICapabilitiesApplyBoardValues), after the
+    // board hooks have chosen the signaling voltage.
+    return __ApplyInputClock(controller);
 }
 
 oserr_t
@@ -380,19 +385,96 @@ __AllowsHs400Es(
     return true;
 }
 
+// Whether an SD card may switch the slot's lines from 3.3 V to 1.8 V for the
+// SD UHS-I timings, so the slot lists both signaling voltages. All of these
+// must hold:
+// - The slot powers up at 3.3 V. A slot fixed at 1.8 V has nothing to
+//   switch, and an SD card cannot start there.
+// - The board can switch the lines while the card has power
+//   (SDHCI_BOARD_SIGNAL_SWITCH).
+// - Host version 3.00 or later, which has the 1.8 V bit in host control 2.
+// - The host lists at least one of SDR50, SDR104 and DDR50. SDR12 and SDR25
+//   alone are no faster than default speed and high speed at 3.3 V. Linux's
+//   sdhci_setup_host gives the host 1.8 V signaling for the same modes.
+// - The slot is wired for four data lines. Every SD UHS timing needs them.
+// When one is missing, one TRACE line names the first in the order above.
+// SDHCICapabilitiesDeriveLimits logs the line for success, with the timings.
+static bool
+__AllowsSdUhs(
+    _In_ SDHCIController_t* controller)
+{
+    const SDHCICapabilities_t* capabilities = &controller->Capabilities;
+
+    if (capabilities->Signal != SDBusSignal330) {
+        TRACE("SDHCI %u: no SD UHS-I, the lines power up at %s",
+            controller->Device->Id, SDHCIBusSignalText(capabilities->Signal));
+        return false;
+    }
+
+    if ((controller->BoardValues.Flags & SDHCI_BOARD_SIGNAL_SWITCH) == 0) {
+        TRACE("SDHCI %u: no SD UHS-I, the %s board cannot switch the lines to 1.8 V",
+            controller->Device->Id, controller->Board->Name);
+        return false;
+    }
+
+    if (capabilities->SpecVersion < SDHCI_SPEC_300) {
+        TRACE("SDHCI %u: no SD UHS-I, host version 0x%02x has no host control 2",
+            controller->Device->Id, capabilities->SpecVersion);
+        return false;
+    }
+
+    if ((capabilities->Timings & __SD_UHS_FAST_MODES) == 0) {
+        TRACE("SDHCI %u: no SD UHS-I, the host lists none of SDR50, SDR104 and DDR50",
+            controller->Device->Id);
+        return false;
+    }
+
+    if ((capabilities->BusWidths & SD_HOST_BUS_WIDTH_4) == 0) {
+        TRACE("SDHCI %u: no SD UHS-I, the slot has no four data lines", controller->Device->Id);
+        return false;
+    }
+    return true;
+}
+
+// The SD UHS-I timings of a slot that lists both voltages. SDR12 and SDR25
+// always, and SDR50, SDR104 and DDR50 as the host lists them. A host that
+// lists SDR104 also gets SDR50. Linux's sdhci_setup_host does both, with
+// the comments "Any UHS-I mode in caps implies SDR12 and SDR25 support" and
+// "SDR104 supports also implies SDR50 support".
+static uint32_t
+__SdUhsTimings(
+    _In_ const SDHCICapabilities_t* capabilities)
+{
+    uint32_t timings = SD_HOST_TIMING_SD_SDR12 | SD_HOST_TIMING_SD_SDR25;
+
+    timings |= capabilities->Timings & __SD_UHS_FAST_MODES;
+    if ((capabilities->Timings & SD_HOST_TIMING_SD_SDR104) != 0) {
+        timings |= SD_HOST_TIMING_SD_SDR50;
+    }
+    return timings;
+}
+
 static uint32_t
 __DeriveTimings(
-    _In_ SDHCIController_t* controller)
+    _In_ SDHCIController_t* controller,
+    _In_ bool               sdUhs)
 {
     const SDHCICapabilities_t* capabilities = &controller->Capabilities;
     uint32_t                   timings = capabilities->Timings | SD_HOST_TIMING_DEFAULT;
 
-    // The engine has no switch from 3.3 V to 1.8 V signaling, so HS200 needs
-    // a slot that signals at 1.8 V from the start. A voltage switch only has
-    // to relax this condition. The host and the board conditions were
-    // applied to Capabilities.Timings when the capabilities were read.
+    // The engine's switch from 3.3 V to 1.8 V serves SD cards only (CMD11).
+    // MMC setup has no voltage switch, so HS200 needs a slot that signals at
+    // 1.8 V from power on. The host and the board conditions were applied
+    // to Capabilities.Timings when the capabilities were read.
     if (capabilities->Signal != SDBusSignal180) {
         timings &= ~SD_HOST_TIMING_MMC_HS200;
+    }
+
+    // The SD UHS bits of the variant are only the host's modes. The slot
+    // decides whether an SD card can use them (__AllowsSdUhs).
+    timings &= ~SD_HOST_TIMINGS_SD_UHS;
+    if (sdUhs) {
+        timings |= __SdUhsTimings(capabilities);
     }
 
     // One line at setup says which condition kept HS200 out, for whoever
@@ -419,12 +501,82 @@ __DeriveTimings(
     return timings;
 }
 
+// The timings at which the host tunes, out of the listed timings. HS200 and
+// SD SDR104 always, SD SDR50 when the capability register asks for it, and
+// SD DDR50 too. Linux's sdhci_execute_tuning tunes at the same timings: it
+// names SDR104 and DDR50 always, and SDR50 with SDHCI_SDR50_NEEDS_TUNING.
+// HS400 with enhanced strobe samples with the strobe and never tunes.
+static uint32_t
+__DeriveTuningTimings(
+    _In_ const SDHCICapabilities_t* capabilities,
+    _In_ uint32_t                   timings)
+{
+    uint32_t tuningTimings = SD_HOST_TIMING_MMC_HS200 | SD_HOST_TIMING_SD_SDR104 | SD_HOST_TIMING_SD_DDR50;
+
+    if (capabilities->Sdr50NeedsTuning) {
+        tuningTimings |= SD_HOST_TIMING_SD_SDR50;
+    }
+    return timings & tuningTimings;
+}
+
+// The short name of one SD UHS timing, for the setup line.
+typedef struct __TimingName {
+    uint32_t    Bit;
+    const char* Name;
+} __TimingName_t;
+
+static const __TimingName_t g_sdUhsNames[] = {
+    { SD_HOST_TIMING_SD_SDR12,  " SDR12" },
+    { SD_HOST_TIMING_SD_SDR25,  " SDR25" },
+    { SD_HOST_TIMING_SD_SDR50,  " SDR50" },
+    { SD_HOST_TIMING_SD_DDR50,  " DDR50" },
+    { SD_HOST_TIMING_SD_SDR104, " SDR104" }
+};
+
+// Writes the names of the SD UHS timings in timings into text, each with a
+// space before it, or " none" when there is none. text holds
+// __SD_UHS_TEXT_SIZE bytes.
+static void
+__SdUhsText(
+    _In_  uint32_t timings,
+    _Out_ char*    text)
+{
+    size_t i;
+
+    text[0] = '\0';
+    for (i = 0; i < sizeof(g_sdUhsNames) / sizeof(g_sdUhsNames[0]); i++) {
+        if ((timings & g_sdUhsNames[i].Bit) != 0) {
+            strcat(text, g_sdUhsNames[i].Name);
+        }
+    }
+    if (text[0] == '\0') {
+        strcpy(text, " none");
+    }
+}
+
+// One TRACE line with the SD UHS timings and the ones of them that tune, so
+// whoever brings up a board sees what the card layer may use.
+static void
+__LogSdUhs(
+    _In_ SDHCIController_t*    controller,
+    _In_ const SDHostLimits_t* limits)
+{
+    char timings[__SD_UHS_TEXT_SIZE];
+    char tuning[__SD_UHS_TEXT_SIZE];
+
+    __SdUhsText(limits->Timings, timings);
+    __SdUhsText(limits->TuningTimings, tuning);
+    TRACE("SDHCI %u: SD UHS-I available at 3.3 V and 1.8 V, timings%s, tuning at%s",
+        controller->Device->Id, timings, tuning);
+}
+
 oserr_t
 SDHCICapabilitiesDeriveLimits(
     _In_ SDHCIController_t* controller)
 {
     const SDHCICapabilities_t* capabilities = &controller->Capabilities;
     SDHostLimits_t*            limits = &controller->Host.Limits;
+    bool                       sdUhs;
     oserr_t                    status;
 
     status = __DeriveClockLimits(controller);
@@ -433,8 +585,17 @@ SDHCICapabilitiesDeriveLimits(
     }
 
     limits->BusWidths = capabilities->BusWidths | SD_HOST_BUS_WIDTH_1;
-    limits->Timings = __DeriveTimings(controller);
+    sdUhs = __AllowsSdUhs(controller);
+    limits->Timings = __DeriveTimings(controller, sdUhs);
+    limits->TuningTimings = __DeriveTuningTimings(capabilities, limits->Timings);
+
+    // The power-on voltage from the board hooks, and 1.8 V too on a slot
+    // whose lines an SD card may switch.
     limits->SignalVoltages = SDBusSignalBit(capabilities->Signal);
+    if (sdUhs) {
+        limits->SignalVoltages |= SD_HOST_SIGNAL_180;
+        __LogSdUhs(controller, limits);
+    }
     limits->SupplyVoltages = SDHCI_OCR_330;
     limits->MaximumBlockSize = capabilities->MaximumBlockSize;
     limits->MaximumBlockCount = SDHCI_BLOCK_COUNT_MAXIMUM;

@@ -161,7 +161,9 @@ __DescribeBoard(
     // which use at most four lines, and has a write protect switch. An
     // embedded slot holds a soldered device, which may use all eight lines
     // the host supports. The present state register reports the card on
-    // every PCI slot.
+    // every PCI slot. The controller moves the lines from 3.3 V to 1.8 V
+    // itself when the 1.8 V bit of host control 2 is set, so every PCI slot
+    // can switch them (SDHCI_BOARD_SIGNAL_SWITCH in board.h).
     (void)controller;
     valuesOut->Removable = removable;
     if (!removable && (capabilities->BusWidths & SD_HOST_BUS_WIDTH_8) != 0) {
@@ -170,7 +172,8 @@ __DescribeBoard(
         valuesOut->WiredBusWidth = SDBusWidth4;
     }
     valuesOut->MaximumClockHz = 0;
-    valuesOut->Flags = SDHCI_BOARD_CARD_DETECT | (removable ? SDHCI_BOARD_WRITE_PROTECT : 0);
+    valuesOut->Flags = SDHCI_BOARD_CARD_DETECT | SDHCI_BOARD_SIGNAL_SWITCH |
+        (removable ? SDHCI_BOARD_WRITE_PROTECT : 0);
     return OS_EOK;
 }
 
@@ -181,6 +184,7 @@ const SDHCIBoard_t g_sdhciPciBoard = {
     .SelectInterruptSource = NULL,
     .GetInputClock = NULL,
     .SelectSignalVoltage = NULL,
+    .SwitchSignalTo180 = NULL,
     .SetCardPower = __SetCardPower,
     .DescribeBoard = __DescribeBoard
 };

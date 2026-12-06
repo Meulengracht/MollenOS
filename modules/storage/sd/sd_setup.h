@@ -17,11 +17,14 @@
  * SD memory card setup.
  *
  * Setup takes a slot from any state to a selected SD card in the transfer
- * state. It power cycles the card, identifies it, reads its registers,
- * switches to four data lines and to high speed when the card, the host and
- * the setup options allow them, and reports through a callback whether the
- * slot holds a ready SD card, holds no SD card, or failed. The card then runs
- * at default speed (at most 25 MHz) or high speed (at most 50 MHz). "No SD
+ * state. It power cycles the card, switches its lines to 1.8 V, identifies
+ * it, reads its registers, switches to four data lines and to a faster
+ * timing when the card, the host and the setup options allow them, and
+ * reports through a callback whether the slot holds a ready SD card, holds
+ * no SD card, or failed. At 3.3 V the card then runs at default speed (at
+ * most 25 MHz) or high speed (at most 50 MHz). At 1.8 V it runs at default
+ * timing or at one of the SD UHS-I timings, SDR12 to SDR104 (at most
+ * 208 MHz). "No SD
  * card" means that the device answered none of the SD-only commands, so the
  * caller can try the eMMC sequence of mmc_setup.h next.
  *

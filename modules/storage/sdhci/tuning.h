@@ -15,10 +15,21 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * SDHCI engine, the register steps of sampling clock tuning. At timings such
- * as MMC HS200 the host cannot sample the DAT lines at a fixed point, so it
- * looks for a working point while the card sends it known blocks. The
- * procedure is the one of the SD Host Controller Simplified Specification
- * 3.00 ("Sampling Clock Tuning") and of Linux's __sdhci_execute_tuning.
+ * as MMC HS200 and SD SDR104 the host cannot sample the DAT lines at a fixed
+ * point, so it looks for a working point while the card sends it known
+ * blocks. The procedure is the one of the SD Host Controller Simplified
+ * Specification 3.00 ("Sampling Clock Tuning") and of Linux's
+ * __sdhci_execute_tuning. It is the same for both kinds of device, only the
+ * tuning command and its block differ:
+ *
+ *   MMC device, HS200              CMD21, 128 bytes on eight lines or 64
+ *                                  bytes on four
+ *   SD card, SDR104, SDR50, DDR50  CMD19, 64 bytes on four lines
+ *
+ * The card layer picks the command and the block size (SDDataTuning in
+ * ../sd/host.h). request.c checks them against the kind of device in the
+ * bus settings. Linux's sdhci_send_tuning makes the same choice: 128 bytes
+ * only for CMD21 on eight lines, 64 bytes otherwise.
  *
  * request.c runs one tuning request (SDDataTuning in ../sd/host.h) as one
  * run of the procedure, and calls these steps:
@@ -28,6 +39,7 @@
  *                      the tuning bit (Linux's sdhci_start_tuning).
  *   (request.c)        Send one tuning command and wait for Buffer Read
  *                      Ready, which says the host has received the block.
+ *                      Before the next CMD19, wait SDHCI_TUNING_PAUSE_US.
  *   SDHCITuningCheck   After each block: read host control 2 and say
  *                      whether the host wants another block, has found its
  *                      sampling point, or has found none.
@@ -41,8 +53,8 @@
  * Both endings then look for a card change that the host could not latch
  * while the enables were limited (SDHCICardDetectRecheck in event.h).
  * request.c keeps the waits, the deadlines and the recovery: a block that
- * did not arrive gets the engine's usual line reset and CMD12, as Linux's
- * sdhci_abort_tuning does.
+ * did not arrive gets the engine's usual line reset, and CMD12 after CMD21
+ * only, as Linux's sdhci_abort_tuning does.
  *
  * Threading: worker only.
  */
@@ -53,14 +65,32 @@
 #include <os/osdefs.h>
 #include "types.h"
 
+// The tuning commands. CMD21 SEND_TUNING_BLOCK of an MMC device at HS200,
+// and CMD19 SEND_TUNING_BLOCK of an SD card at an SD UHS timing. Linux names
+// them MMC_SEND_TUNING_BLOCK_HS200 and MMC_SEND_TUNING_BLOCK.
+#define SDHCI_TUNING_OPCODE_MMC       21U
+#define SDHCI_TUNING_OPCODE_SD        19U
+// Size of one tuning block in bytes: 64 on four lines, which both kinds use,
+// and 128 on eight lines, which only MMC has.
+#define SDHCI_TUNING_BLOCK_SIZE_4BIT  64U
+#define SDHCI_TUNING_BLOCK_SIZE_8BIT  128U
+
 // Most tuning commands in one run. A host that still has Execute Tuning set
 // after this many has failed to tune. Linux uses the same number
 // (MAX_TUNING_LOOP in drivers/mmc/host/sdhci.c).
 #define SDHCI_TUNING_COMMAND_LIMIT    40U
 // Longest wait for the block of one tuning command, in microseconds, counted
 // from the command write. Linux waits 50 ms too (sdhci_send_tuning). A
-// tuning block of 128 bytes arrives within microseconds.
+// tuning block of 64 or 128 bytes arrives within microseconds.
 #define SDHCI_TUNING_BLOCK_TIMEOUT_US 50000U
+// Pause in microseconds between a CMD19 tuning block that arrived and the
+// next CMD19, when the host wants another block. Linux's
+// sdhci_execute_tuning sets host->tuning_delay to 1 ms for CMD19 and 0 for
+// CMD21, and __sdhci_execute_tuning waits that long between two commands,
+// with the comment "Spec does not require a delay between tuning cycles".
+// CMD21 runs back to back. 40 commands with 39 pauses take 39 ms more,
+// well inside the 2 s the card layer gives the whole tuning.
+#define SDHCI_TUNING_PAUSE_US         1000U
 
 /**
  * Whether the tuning bits and the interrupt enables of a tuning are in use.

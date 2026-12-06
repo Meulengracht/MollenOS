@@ -15,9 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * SDHCI engine, the bus: the card clock divider, card power and signaling
- * voltage, host control 1 and 2, bus settings, the full software reset with
- * the restore that follows it, and the reset of the CMD and DAT lines. See
- * bus.h.
+ * voltage with the switch of an SD card to 1.8 V, host control 1 and 2, bus
+ * settings, the data line levels, the full software reset with the restore
+ * that follows it, and the reset of the CMD and DAT lines. See bus.h.
  *
  * Recovery after the death of the driver process is not handled here. It
  * would need a way outside this process, in the bus driver and the DMA layer,
@@ -163,10 +163,12 @@ __BusSpeedMode(
     _In_ enum SDBusTiming timing)
 {
     // The UHS field of host control 2 for a timing, with the values of
-    // Linux's sdhci_set_uhs_signaling. HS200 uses the SDR104 mode, and HS400
-    // with enhanced strobe the HS400 mode (SDHCI_HOST_CONTROL2_UHS_HS400).
-    // Default and high speed timing use zero (SDR12): sdhci_set_uhs_signaling
-    // has no case for MMC or SD high speed, so it leaves the field clear.
+    // Linux's sdhci_set_uhs_signaling. Each SD UHS timing has its own mode.
+    // HS200 uses the SDR104 mode, and HS400 with enhanced strobe the HS400
+    // mode (SDHCI_HOST_CONTROL2_UHS_HS400). Default and high speed timing
+    // use zero (SDR12): sdhci_set_uhs_signaling has no case for them, so it
+    // leaves the field clear. That includes default timing at 1.8 V, which
+    // an SD card runs at right after its switch to 1.8 V, on one data line.
     //
     // The values follow Linux on purpose, also for high speed, where Linux
     // writes SDR25 for other BRCMSTB hosts (sdhci_brcmstb_set_uhs_signaling)
@@ -178,6 +180,11 @@ __BusSpeedMode(
     // high speed timing above 52 MHz. The values of Linux are the ones known
     // to pass that check.
     switch (timing) {
+        case SDBusTimingSdSdr12:    return SDHCI_HOST_CONTROL2_UHS_SDR12;
+        case SDBusTimingSdSdr25:    return SDHCI_HOST_CONTROL2_UHS_SDR25;
+        case SDBusTimingSdSdr50:    return SDHCI_HOST_CONTROL2_UHS_SDR50;
+        case SDBusTimingSdSdr104:   return SDHCI_HOST_CONTROL2_UHS_SDR104;
+        case SDBusTimingSdDdr50:    return SDHCI_HOST_CONTROL2_UHS_DDR50;
         case SDBusTimingMmcHs200:   return SDHCI_HOST_CONTROL2_UHS_SDR104;
         case SDBusTimingMmcHs400Es: return SDHCI_HOST_CONTROL2_UHS_HS400;
         default:                    return SDHCI_HOST_CONTROL2_UHS_SDR12;
@@ -196,11 +203,11 @@ __WriteHostControl2(
     // Run the version 2/3 programming model: no preset values, no version 4
     // register layout or 64-bit version 4 addressing, no CMD23 and no
     // asynchronous interrupt. The bits that may be set are the 1.8 V
-    // signaling enable, when the slot signals at 1.8 V, and the bus speed
+    // signaling enable, when the lines signal at 1.8 V, and the bus speed
     // mode of the timing. The two tuning bits are never written here, so
     // every write drops the tuning result (see SDDataTuning in host.h).
     // Before version 3 the register does not exist, and setup refuses 1.8 V,
-    // HS200 and HS400 with enhanced strobe there
+    // the SD UHS timings, HS200 and HS400 with enhanced strobe there
     // (SDHCICapabilitiesSelectSignal, the SDR104 bit and
     // SDHCICapabilitiesDeriveLimits).
     if (controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {
@@ -223,9 +230,10 @@ __WriteHostControl2(
 
     // As Linux's sdhci_start_signal_voltage_switch does for 1.8 V: the
     // supply was set first, then the bit, and the bit must read back set. A
-    // host that cannot signal at 1.8 V leaves it clear. The I/O supply
-    // waited out its own settling time when the board hook set it, so there
-    // is no extra wait here.
+    // host that cannot signal at 1.8 V leaves it clear. Linux reads the bit
+    // back right after the write, without a wait. The I/O supply waited out
+    // its own settling time when a board hook set it, so there is no extra
+    // wait here either.
     readBack = SDHCIRead16(controller, SDHCI_HOST_CONTROL2);
     if ((readBack & SDHCI_HOST_CONTROL2_1V8_ENABLE) == 0) {
         ERROR("SDHCI %u: 1.8 V signaling enable did not stay set in host control 2 (0x%04x)",
@@ -254,10 +262,13 @@ __SetSignalVoltage(
         }
     }
 
-    // SetBus accepted settings->Signal because the limits list it, and they
-    // list only the voltage the hook gave during setup. Another answer now
-    // breaks the board contract (board.h). The card supply is still off, so
-    // refusing here never powers a card whose lines run at the wrong level.
+    // A card always powers up at the voltage the hook gave during setup
+    // (SetBus in host.h). A slot that lists both voltages reaches 1.8 V
+    // only through a voltage switch while the card has power. So the
+    // settings must name the hook's answer, and another answer from the
+    // hook now breaks the board contract (board.h). The card supply is
+    // still off, so refusing here never powers a card whose lines run at
+    // the wrong level.
     if (signal != settings->Signal) {
         ERROR("SDHCI %u: the %s slot now signals at %s, the bus settings ask for %s",
             controller->Device->Id, controller->Board->Name, SDHCIBusSignalText(signal),
@@ -301,8 +312,9 @@ __SwitchPowerOn(
     // The signaling voltage comes first, then the matching bit in host
     // control 2, and only then the card supply. The card never sees its
     // supply while the lines run at another level. At 3.3 V host control 2
-    // still holds the zero the last full reset wrote, and nothing else
-    // changes it, so it is only written for 1.8 V.
+    // holds no 1.8 V bit: the last full reset cleared it, or the last power
+    // off did after a voltage switch (__SwitchPowerOff). So it is only
+    // written for 1.8 V.
     status = __SetSignalVoltage(controller, settings);
     if (status != OS_EOK) {
         return status;
@@ -322,9 +334,19 @@ __SwitchPowerOn(
     return __WritePowerOn(controller);
 }
 
+// Whether an SD card has switched the lines to 1.8 V on a slot that powers
+// up at 3.3 V. Only a voltage switch gets the lines there.
+static bool
+__LinesSwitched(
+    _In_ SDHCIController_t* controller)
+{
+    return controller->Bus.Signal == SDBusSignal180 && controller->Capabilities.Signal == SDBusSignal330;
+}
+
 static oserr_t
 __SwitchPowerOff(
-    _In_ SDHCIController_t* controller)
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
 {
     oserr_t status;
 
@@ -335,7 +357,68 @@ __SwitchPowerOff(
 
     // The hook logs its own failure (board.h).
     controller->Stages |= SDHCI_STAGE_CARD_SUPPLY;
-    return controller->Board->SetCardPower(controller, SDBusPowerOff);
+    status = controller->Board->SetCardPower(controller, SDBusPowerOff);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A card without power is back at 3.3 V, and the next power on starts
+    // there (SetBus in host.h). So after a voltage switch the 1.8 V bit of
+    // host control 2 is cleared now, with the card supply off. Linux clears
+    // it here too, with the full reset that sdhci_set_ios runs at power
+    // off. The board's I/O supply returns to 3.3 V at the next power on
+    // (SelectSignalVoltage in board.h).
+    if (!__LinesSwitched(controller)) {
+        return OS_EOK;
+    }
+    controller->Bus.Signal = SDBusSignal330;
+    return __WriteHostControl2(controller, settings->Timing);
+}
+
+// Whether the settings ask for a voltage switch: the card has power in the
+// last settings and in these, and the voltage changes (SetBus in host.h).
+static bool
+__IsVoltageSwitch(
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
+{
+    const SDBusSettings_t* last = &controller->Bus.Settings;
+
+    return last->Power == SDBusPowerOn && settings->Power == SDBusPowerOn && last->Signal != settings->Signal;
+}
+
+static oserr_t
+__SwitchLinesTo180(
+    _In_ SDHCIController_t*     controller,
+    _In_ const SDBusSettings_t* settings)
+{
+    oserr_t status;
+
+    // The card layer has sent CMD11 before this call, and the card clock is
+    // stopped (__ApplyBusSettings). Bus.Signal changes first, so the next
+    // power off clears the 1.8 V bit also after a switch that fails half
+    // way.
+    controller->Bus.Signal = SDBusSignal180;
+
+    // The board's I/O supply moves first, then the bit, in the order of
+    // Linux's sdhci_start_signal_voltage_switch for 1.8 V. Without the hook
+    // the controller moves the lines itself when the bit is set, as on
+    // PCI. The hook logs its own failure (board.h).
+    if (controller->Board->SwitchSignalTo180 != NULL) {
+        status = controller->Board->SwitchSignalTo180(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    // The 1.8 V bit with the bus speed mode of the timing, and its read
+    // back. The card layer waits with the clock stopped after this call.
+    status = __WriteHostControl2(controller, settings->Timing);
+    if (status != OS_EOK) {
+        return status;
+    }
+    TRACE("SDHCI %u: lines switched to 1.8 V", controller->Device->Id);
+    return OS_EOK;
 }
 
 static oserr_t
@@ -355,13 +438,18 @@ __WriteHostControl1(
         value |= SDHCI_HOST_CONTROL1_4BIT;
     }
 
-    // HS200 and HS400 with enhanced strobe set the high speed bit too.
-    // Linux's sdhci_set_ios sets it for high speed and for every faster
-    // timing, MMC_TIMING_MMC_HS400 included.
+    // The timings that set the high speed bit are the ones Linux's
+    // sdhci_set_ios lists for it: SD and MMC high speed, MMC HS200 and
+    // HS400, MMC DDR52, and SD SDR25, SDR50, SDR104 and DDR50. Default
+    // timing and SD SDR12 leave it clear. The driver has no MMC DDR52.
     switch (settings->Timing) {
         case SDBusTimingHighSpeed:
         case SDBusTimingMmcHs200:
         case SDBusTimingMmcHs400Es:
+        case SDBusTimingSdSdr25:
+        case SDBusTimingSdSdr50:
+        case SDBusTimingSdSdr104:
+        case SDBusTimingSdDdr50:
             value |= SDHCI_HOST_CONTROL1_HIGH_SPEED;
             break;
         default:
@@ -504,9 +592,33 @@ __ValidateBusSettings(
         return OS_ENOTSUPPORTED;
     }
 
+    // Every SD UHS timing exists only on four lines at 1.8 V
+    // (SDBusSettings_t.Timing in host.h).
+    if ((SDBusTimingBit(settings->Timing) & SD_HOST_TIMINGS_SD_UHS) != 0 &&
+        (settings->Width != SDBusWidth4 || settings->Signal != SDBusSignal180)) {
+        WARNING("SDHCI %u: SD UHS timing %u needs four lines at 1.8 V, not width %u at %s",
+            controller->Device->Id, settings->Timing, settings->Width, SDHCIBusSignalText(settings->Signal));
+        return OS_ENOTSUPPORTED;
+    }
+
     if (settings->Power != SDBusPowerOff && settings->Power != SDBusPowerOn) {
         WARNING("SDHCI %u: bus power value %u is not valid", controller->Device->Id, settings->Power);
         return OS_ENOTSUPPORTED;
+    }
+
+    // A voltage switch goes from 3.3 V to 1.8 V only, with the clock
+    // stopped. The lines go back to 3.3 V only with power off.
+    if (__IsVoltageSwitch(controller, settings)) {
+        if (settings->Signal != SDBusSignal180) {
+            WARNING("SDHCI %u: the lines go back to %s only with the card power off",
+                controller->Device->Id, SDHCIBusSignalText(settings->Signal));
+            return OS_ENOTSUPPORTED;
+        }
+        if (settings->ClockHz != 0) {
+            WARNING("SDHCI %u: a switch to 1.8 V needs the card clock stopped, not %u Hz",
+                controller->Device->Id, settings->ClockHz);
+            return OS_ENOTSUPPORTED;
+        }
     }
 
     if (settings->Device != SDBusDeviceSd && settings->Device != SDBusDeviceMmc) {
@@ -546,10 +658,12 @@ __ApplyBusSettings(
         return status;
     }
 
-    if (settings->Power == SDBusPowerOn) {
-        status = __SwitchPowerOn(controller, settings);
+    if (settings->Power == SDBusPowerOff) {
+        status = __SwitchPowerOff(controller, settings);
+    } else if (__IsVoltageSwitch(controller, settings)) {
+        status = __SwitchLinesTo180(controller, settings);
     } else {
-        status = __SwitchPowerOff(controller);
+        status = __SwitchPowerOn(controller, settings);
     }
     if (status != OS_EOK) {
         return status;
@@ -562,12 +676,13 @@ __ApplyBusSettings(
 
     // At 1.8 V host control 2 carries the bus speed mode of the new timing,
     // so it is written in every call, while the card clock is stopped. The
-    // write also drops the tuning result. At a power on this is the second
-    // write of the same value. The first had to come before the card supply.
+    // write also drops the tuning result. At a power on and at a voltage
+    // switch this is the second write of the same value. The first had to
+    // come before the card supply, or right after the board's I/O supply.
     // At 3.3 V the mode is always zero, because only default and high speed
-    // timing run there, and the register is left alone. The BCM2711 host of
-    // the Raspberry Pi 4 needs a wait after every register write at low
-    // clocks, and nothing at 3.3 V needs this one.
+    // timing run there, and the register is left alone here. The BCM2711
+    // host of the Raspberry Pi 4 needs a wait after every register write at
+    // low clocks, and nothing at 3.3 V needs this one.
     if (controller->Bus.Signal == SDBusSignal180) {
         status = __WriteHostControl2(controller, settings->Timing);
         if (status != OS_EOK) {
@@ -632,6 +747,53 @@ SDHCIBusSet(
         controller->Device->Id, clockHz, settings->ClockHz, settings->Width, settings->Timing,
         settings->Power, SDHCIBusSignalText(settings->Signal),
         controller->Variant->WriteDelayUs(controller, clockHz));
+    return OS_EOK;
+}
+
+oserr_t
+SDHCIBusGetDataLines(
+    _In_  SDHCIController_t* controller,
+    _Out_ uint32_t*          linesOut)
+{
+    uint32_t presentState;
+    uint32_t lines = 0;
+
+    if (controller == NULL || linesOut == NULL || (controller->Stages & SDHCI_STAGE_CONFIGURED) == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Only a slot that lists both voltages has a voltage switch to check.
+    // The card layer reads the lines for nothing else, and it logs this
+    // answer itself (host.h).
+    if ((controller->Host.Limits.SignalVoltages & SD_HOST_SIGNAL_180) == 0 ||
+        (controller->Host.Limits.SignalVoltages & SD_HOST_SIGNAL_330) == 0) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    // During a transfer the lines carry data, so their levels mean nothing.
+    if (controller->Request.Active != NULL) {
+        WARNING("SDHCI %u: reading the data lines refused while a request is accepted", controller->Device->Id);
+        return OS_EBUSY;
+    }
+
+    // The levels are read the way Linux's sdhci_card_busy reads DAT0, from
+    // the present state register. A slot that lists both voltages is wired
+    // for four lines (SDHCICapabilitiesDeriveLimits), so all four bits have
+    // a meaning.
+    presentState = SDHCIRead32(controller, SDHCI_PRESENT_STATE);
+    if ((presentState & SDHCI_PRESENT_DAT0_LEVEL) != 0) {
+        lines |= SD_DATA_LINE_DAT0;
+    }
+    if ((presentState & SDHCI_PRESENT_DAT1_LEVEL) != 0) {
+        lines |= SD_DATA_LINE_DAT1;
+    }
+    if ((presentState & SDHCI_PRESENT_DAT2_LEVEL) != 0) {
+        lines |= SD_DATA_LINE_DAT2;
+    }
+    if ((presentState & SDHCI_PRESENT_DAT3_LEVEL) != 0) {
+        lines |= SD_DATA_LINE_DAT3;
+    }
+    *linesOut = lines;
     return OS_EOK;
 }
 
@@ -704,10 +866,12 @@ __RestoreAfterReset(
 {
     oserr_t status;
 
-    // The reset cleared host control 2. The signaling voltage the board hooks
-    // reported at card power on (Bus.Signal) is kept, and its bit goes back
-    // before anything else, with the bus speed mode of the last bus
-    // settings. The tuning bits stay clear: a reset drops the tuning result.
+    // The reset cleared host control 2. The signaling voltage of the lines
+    // (Bus.Signal) is kept: the one the board hooks reported at card power
+    // on, or 1.8 V after a voltage switch. Its bit goes back before anything
+    // else, with the bus speed mode of the last bus settings, for example an
+    // SD UHS mode. The tuning bits stay clear: a reset drops the tuning
+    // result.
     status = __WriteHostControl2(controller, controller->Bus.Settings.Timing);
     if (status != OS_EOK) {
         return status;

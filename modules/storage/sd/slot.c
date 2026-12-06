@@ -185,9 +185,15 @@
 // width limit has at most two steps (eight lines to four, four to one), and
 // each timing above default can be blocked once. On an MMC device that makes
 // at most five uncounted failures: two width steps, and one each for HS400
-// with enhanced strobe, HS200 and high speed. The limits only go back up
-// in __ClearCardLimits, which runs when the card is removed or left unused,
-// when the slot finds no card, and at the end of Leaving.
+// with enhanced strobe, HS200 and high speed. On an SD card it makes at most
+// seven: one width step, one each for the five SD UHS timings and one for
+// high speed. A failed switch to 1.8 V blocks every UHS timing that is still
+// open at once, and it can happen only while one of SDR50, DDR50 and SDR104
+// is open, because only then does SD setup ask for 1.8 V. So it takes the
+// place of at least one of the five, and the count stays within seven. The
+// limits only go back up in __ClearCardLimits, which runs when the card is
+// removed or left unused, when the slot finds no card, and at the end of
+// Leaving.
 #define __SETUP_FAILURE_LIMIT 3U
 
 // Without a detect line, a card that is Ready and idle for 1 s gets a CMD13.

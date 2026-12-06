@@ -62,6 +62,14 @@ struct SDCard;
 // HS400_1_8V and STROBE_SUPPORT). The clock is the same as at HS200, and
 // data moves on both of its edges.
 #define SD_CARD_MMC_HS400_ES_CLOCK_HZ      200000000U
+// Card clocks of an SD card at the SD UHS-I timings, the highest rate each
+// timing allows (UHS_*_MAX_DTR in Linux include/linux/mmc/card.h). DDR50 runs
+// at 50 MHz and moves data on both clock edges.
+#define SD_CARD_UHS_SDR12_CLOCK_HZ         25000000U
+#define SD_CARD_UHS_SDR25_CLOCK_HZ         50000000U
+#define SD_CARD_UHS_SDR50_CLOCK_HZ         100000000U
+#define SD_CARD_UHS_DDR50_CLOCK_HZ         50000000U
+#define SD_CARD_UHS_SDR104_CLOCK_HZ        208000000U
 
 // Longest wait for a command response, for every command of the card layer
 // (setup, sector I/O and the slot's idle check). A card or MMC device starts
@@ -72,6 +80,16 @@ struct SDCard;
 // much less at the data clock. 20 ms leaves room for a worker that wakes
 // late, while an empty slot still times out quickly.
 #define SD_CARD_COMMAND_TIMEOUT_US 20000U
+
+// Longest time one tuning request (SDDataTuning in host.h) may take, at
+// HS200 on MMC and at the SD UHS timings that tune. An SDHCI host that
+// follows Linux sends at most 40 tuning commands (MAX_TUNING_LOOP in
+// drivers/mmc/host/sdhci.c) and waits up to 50 ms for each tuning block
+// (sdhci_send_tuning). 40 times 50 ms is 2 s. A tuning that works takes far
+// less, because each block arrives within microseconds.
+#define SD_CARD_TUNING_COMMANDS_MAXIMUM 40U
+#define SD_CARD_TUNING_BLOCK_WAIT_US    50000U
+#define SD_CARD_TUNING_TIMEOUT_US       (SD_CARD_TUNING_COMMANDS_MAXIMUM * SD_CARD_TUNING_BLOCK_WAIT_US)
 
 // Which protocol the card in the slot follows. The zero value is SD, so a
 // card that SD setup cleared is an SD card until MMC setup says otherwise.
@@ -142,7 +160,15 @@ enum SDCardSetupResult {
     // A request ended without proof that the hardware stopped using its
     // buffer (SDSequenceFailureNoStopProof). The host must be reset before
     // its control buffer is used again. The status is the request's error.
-    SDCardSetupNoStopProof
+    SDCardSetupNoStopProof,
+    // SD only: setup failed in the switch of the bus lines to 1.8 V (CMD11
+    // and the checks of DAT0 after it), or in a later step before the switch
+    // to four data lines or to a faster timing began. The card may signal at
+    // 1.8 V while the host does not, and only a power cycle brings it back
+    // to 3.3 V. Setting the card up again with every SD UHS timing in
+    // SDCardSetupOptions_t.BlockedTimings keeps it at 3.3 V. The status is
+    // the error of the failed step.
+    SDCardSetupSignalFailed
 };
 
 // Bus width limit for one setup. The zero value sets no limit.
@@ -164,6 +190,10 @@ enum SDCardSetupPart {
     // up to the first EXT_CSD read on MMC). Also the steps after them when no
     // feature switch changed the bus.
     SDCardSetupPartBasic,
+    // SD only: the switch of the bus lines to 1.8 V, from CMD11 on, and the
+    // steps after it until the four-line or the timing part begins. Also the
+    // later steps when neither of those parts changed the bus.
+    SDCardSetupPartSignal,
     // The switch to more data lines (four on SD, eight or four on MMC) and
     // its check, and the steps after it when the timing stays at default.
     SDCardSetupPartBusWidth,
@@ -179,13 +209,14 @@ enum SDCardSetupPart {
  * @param result What setup found.
  * @param status OS_EOK for SDCardSetupReady and OS_ENOENT for
  *               SDCardSetupNoCard. For SDCardSetupFailed,
- *               SDCardSetupBusWidthFailed and SDCardSetupTimingFailed the
- *               error of the failed step, or OS_ECANCELLED after
- *               SDCardSetupCancel. For SDCardSetupHostFailed the host's
- *               error, for example OS_EDEVFAULT from SetBus. A host that
- *               reports the card gone (OS_ENOENT) gives SDCardSetupNoCard
- *               instead. For SDCardSetupNoStopProof the error of the request
- *               that ended without stop proof.
+ *               SDCardSetupBusWidthFailed, SDCardSetupTimingFailed and
+ *               SDCardSetupSignalFailed the error of the failed step, or
+ *               OS_ECANCELLED after SDCardSetupCancel. For
+ *               SDCardSetupHostFailed the host's error, for example
+ *               OS_EDEVFAULT from SetBus. A host that reports the card gone
+ *               (OS_ENOENT) gives SDCardSetupNoCard instead. For
+ *               SDCardSetupNoStopProof the error of the request that ended
+ *               without stop proof.
  * @param context The context given to SDCardSetup.
  */
 typedef void (*SDCardSetupDoneFn)(
@@ -215,8 +246,10 @@ typedef struct SDCardSetupOptions {
     // SD_HOST_TIMING_* bits of the timings setup must not switch to. Zero
     // blocks nothing. The default timing cannot be blocked, so its bit is
     // ignored. Setup then uses the fastest timing that is left. A slot sets
-    // the bit of the timing that failed after SDCardSetupTimingFailed, and
-    // the bit of the timing the card ran at after repeated errors.
+    // the bit of the timing that failed after SDCardSetupTimingFailed, every
+    // SD UHS bit after SDCardSetupSignalFailed, and the bit of the timing
+    // the card ran at after repeated errors. An SD card asks for 1.8 V only
+    // while SDR50, DDR50 or SDR104 is left (sd_setup.c).
     uint32_t              BlockedTimings;
     // Leave out the "card ready" notice. A slot that sets up the same card
     // again and again, to notice when it is replaced, sets this so the log
@@ -308,7 +341,9 @@ typedef struct SDCard {
     enum SDBusTiming      Timing;
     // Signaling voltage of the bus lines. Setup sets it before its first
     // SetBus call, and every SetBus call of the card layer passes it. Also
-    // valid while setup runs.
+    // valid while setup runs. An SD card that switched its lines to 1.8 V
+    // during setup has 1.8 V here from that switch on, and the next setup
+    // starts at 3.3 V again with power off.
     enum SDBusSignal      Signal;
     // Card clock in Hz that the host selected for data transfers.
     uint32_t              ClockHz;
@@ -410,6 +445,16 @@ SDCardTimingText(
             return "HS200";
         case SDBusTimingMmcHs400Es:
             return "HS400 with enhanced strobe";
+        case SDBusTimingSdSdr12:
+            return "UHS SDR12";
+        case SDBusTimingSdSdr25:
+            return "UHS SDR25";
+        case SDBusTimingSdSdr50:
+            return "UHS SDR50";
+        case SDBusTimingSdDdr50:
+            return "UHS DDR50";
+        case SDBusTimingSdSdr104:
+            return "UHS SDR104";
         default:
             return "unknown timing";
     }

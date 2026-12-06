@@ -98,6 +98,27 @@ DeviceSetStage(
     _In_ uuid_t           device,
     _In_ enum DeviceStage stage));
 
+/**
+ * @brief Resets a prepared device through its bus. The bus releases the reset
+ * lines that the firmware description names for the device, in the reverse
+ * of the order DevicePrepare took them, and then takes them again in order.
+ * Clocks, supplies, power domains and pin states stay as they are, and so do
+ * the device's DMA context and interrupt lines. Stop the device's engine
+ * before the call. Program its registers again after it.
+ *
+ * @param device ID of a device that the caller prepared with DeviceSetStage.
+ * @return OS_EOK when every reset line was released and taken again,
+ *         OS_ENOTSUPPORTED when the device names no reset line or its bus
+ *         cannot reset it, OS_EBUSY before DevicePrepare, OS_EPERMISSIONS for
+ *         another process than the one that prepared the device, or the error
+ *         of a reset line. After an error the device stays held in reset
+ *         where a line could not be taken again. A later call tries again,
+ *         and DeviceSetStage(DeviceStop) still releases everything.
+ */
+DDKDECL(oserr_t,
+DeviceReset(
+    _In_ uuid_t device));
+
 _CODE_END
 
 #endif //!__DDK_RESOURCES_H__

@@ -59,6 +59,16 @@
 #define ICC_CTLR_EOIMODE     (1ULL << 1)
 #define GIC_ICACTIVER        0x380U
 
+// GICR_TYPER.PPInum [31:27] says whether a redistributor has extended PPIs:
+// 0 for none, 1 for IDs 1056-1087 and 2 for IDs 1056-1119. Other values are
+// reserved. Extended PPIs continue the private register arrays of the SGI
+// frame: bit 32 onwards of each one-bit array (the second and third 32-bit
+// register) and byte 32 onwards of the priority array.
+#define GICR_PPINUM_SHIFT     27U
+#define GICR_PPINUM_MASK      0x1fU
+#define GICR_PPINUM_MAX       2U
+#define GIC_EXTENDED_PPI_BASE 1056U
+
 // GICD_TYPER.ESPI (bit 8) says the extended SPI range exists. ESPI_range
 // [31:27] then gives its size as 32 * (ESPI_range + 1) IDs, from ID 4096.
 #define GICD_ESPI             (1U << 8)
@@ -83,13 +93,15 @@ _Static_assert(GICD_IROUTER_E + (GICD_ESPI_RANGE_MASK + 1) * 32 * 8 <= GIC_FRAME
     "Extended SPI registers must fit in the mapped distributor frame");
 
 /**
- * @brief The distributor registers of one set of SPIs.
+ * @brief The register arrays of one set of interrupt lines.
  * Each field is the offset of the first register of an array. That first
  * register covers the ID in IdBase. Each 32-bit register then covers 32
  * (one bit each), 16 (two bits each) or 4 (one byte each) IDs, and IROUTER
- * has one 64-bit register per ID.
+ * has one 64-bit register per ID. SPIs use the distributor frame. Extended
+ * PPIs use the SGI frame of their CPU's redistributor, and have no
+ * Configuration or Router array that the kernel uses (both are 0).
  */
-struct __GicSpiRegisters {
+struct __GicRegisterArrays {
     unsigned int IdBase;
     unsigned int Group;
     unsigned int SetEnable;
@@ -102,19 +114,19 @@ struct __GicSpiRegisters {
 };
 
 /**
- * @brief The SPIs a distributor supports in one ID range.
+ * @brief The lines a GIC supports in one ID range.
  * IDs First up to (not including) End exist in hardware and use Registers.
  * End equals First when the range is empty.
  */
-struct __GicSpiRange {
-    const struct __GicSpiRegisters* Registers;
-    unsigned int                    First;
-    unsigned int                    End;
+struct __GicLineRange {
+    const struct __GicRegisterArrays* Registers;
+    unsigned int                      First;
+    unsigned int                      End;
 };
 
 // The classic arrays start at ID 0. The redistributor SGI frame uses the
 // same offsets for the private IDs 0-31.
-static const struct __GicSpiRegisters g_classicRegisters = {
+static const struct __GicRegisterArrays g_classicRegisters = {
     .IdBase        = 0,
     .Group         = ARM64_GICD_IGROUPR,
     .SetEnable     = ARM64_GICD_ISENABLER,
@@ -126,7 +138,7 @@ static const struct __GicSpiRegisters g_classicRegisters = {
     .Router        = GICD_IROUTER
 };
 
-static const struct __GicSpiRegisters g_extendedRegisters = {
+static const struct __GicRegisterArrays g_extendedRegisters = {
     .IdBase        = INTERRUPT_EXTENDED_SPI_BASE,
     .Group         = GICD_IGROUPR_E,
     .SetEnable     = GICD_ISENABLER_E,
@@ -138,6 +150,22 @@ static const struct __GicSpiRegisters g_extendedRegisters = {
     .Router        = GICD_IROUTER_E
 };
 
+// Extended PPIs in the SGI frame. ID 1056 is bit 32 of each one-bit array,
+// so it is in the second register (offset + 4), and byte 32 of the priority
+// array (offset + 32). They are only ever disabled and reset, never
+// configured, so the trigger and routing arrays are not described.
+static const struct __GicRegisterArrays g_extendedPpiRegisters = {
+    .IdBase        = GIC_EXTENDED_PPI_BASE,
+    .Group         = ARM64_GICD_IGROUPR + 4,
+    .SetEnable     = ARM64_GICD_ISENABLER + 4,
+    .ClearEnable   = ARM64_GICD_ICENABLER + 4,
+    .ClearPending  = ARM64_GICD_ICPENDR + 4,
+    .ClearActive   = GIC_ICACTIVER + 4,
+    .Priority      = ARM64_GICD_IPRIORITYR + 32,
+    .Configuration = 0,
+    .Router        = 0
+};
+
 // The two SPI ranges, in the order they are reset.
 enum __GicSpiRangeIndex {
     GIC_SPI_RANGE_CLASSIC,
@@ -146,7 +174,7 @@ enum __GicSpiRangeIndex {
 };
 
 static uintptr_t            g_distributor;
-static struct __GicSpiRange g_spiRanges[GIC_SPI_RANGE_COUNT];
+static struct __GicLineRange g_spiRanges[GIC_SPI_RANGE_COUNT];
 static int                  g_needsRangeSelector;
 static uint32_t             g_architecture;
 
@@ -232,13 +260,16 @@ __MatchRedistributor(
     *step = (type & GICR_VLPIS) ? 2 * GIC_RD_SIZE : GIC_RD_SIZE;
     *last = (type & GICR_LAST) != 0;
 
-    // Extended PPIs (GICR_TYPER.PPInum) need extra interrupt tables and SGI
-    // frame registers that we do not support. Fail here, otherwise firmware
-    // could leave IDs enabled that our dispatcher cannot handle.
-    if ((type >> 27) & 0x1f) {
+    // Extended PPIs (GICR_TYPER.PPInum 1 or 2) are accepted. __InitializeCore
+    // disables and resets them on their CPU, and nothing enables them again,
+    // as the interrupt table has no slots for them. A reserved PPInum value
+    // means a layout we do not know, so stop there.
+    if (((type >> GICR_PPINUM_SHIFT) & GICR_PPINUM_MASK) > GICR_PPINUM_MAX) {
+        ERROR("GICv3 redistributor %llx reports reserved PPInum %u", physical,
+            (unsigned int)((type >> GICR_PPINUM_SHIFT) & GICR_PPINUM_MASK));
         return OS_ENOTSUPPORTED;
     }
-    
+
     if (expected && __AffinityValue(expected->Affinity) != (uint32_t)(type >> 32)) {
         return OS_EINVALPARAMS;
     }
@@ -333,12 +364,97 @@ __DiscoverRedistributors(void)
     return OS_EOK;
 }
 
+// Byte offset of the register that holds line, in the register array that
+// starts at offset base. Each 32-bit register covers idsPerRegister IDs.
+static unsigned int
+__ArrayRegister(
+    _In_ const struct __GicRegisterArrays* registers,
+    _In_ unsigned int                      base,
+    _In_ unsigned int                      line,
+    _In_ unsigned int                      idsPerRegister)
+{
+    return base + ((line - registers->IdBase) / idsPerRegister) * 4;
+}
+
+// Disable every line of a range. frame is the mapped frame that holds the
+// range's register arrays: the distributor for SPIs, or a CPU's SGI frame for
+// extended PPIs. The caller waits for RWP afterwards.
+static void
+__DisableLineRange(
+    _In_ uintptr_t                    frame,
+    _In_ const struct __GicLineRange* range)
+{
+    const struct __GicRegisterArrays* registers = range->Registers;
+    unsigned int                      line;
+
+    // ICENABLER has one write-1-to-disable bit per ID, so each write disables
+    // 32 lines without a read/modify/write. Ranges start and end on a 32-ID
+    // boundary.
+    for (line = range->First; line < range->End; line += 32) {
+        __GicWrite32(frame, __ArrayRegister(registers, registers->ClearEnable, line, 32), 0xffffffff);
+    }
+}
+
+// Put every line of a range in Group 1, clear its pending and active state
+// and give it the default priority. frame is as for __DisableLineRange, and
+// the lines must already be disabled.
+static void
+__ResetLineState(
+    _In_ uintptr_t                    frame,
+    _In_ const struct __GicLineRange* range)
+{
+    const struct __GicRegisterArrays* registers = range->Registers;
+    unsigned int                      line;
+
+    // Group 1 is acknowledged through IAR1/EOIR1. These registers have one bit
+    // per ID. With security enabled, firmware must have assigned our devices
+    // to Group 1 Non-secure already, as EL1 cannot change secure assignments.
+    // Clear stale pending and active bits too. A level-triggered device still
+    // asserting its line becomes pending again, but stays disabled until a
+    // driver configures it.
+    for (line = range->First; line < range->End; line += 32) {
+        __GicWrite32(frame, __ArrayRegister(registers, registers->Group, line, 32), 0xffffffff);
+        __GicWrite32(frame, __ArrayRegister(registers, registers->ClearPending, line, 32), 0xffffffff);
+        __GicWrite32(frame, __ArrayRegister(registers, registers->ClearActive, line, 32), 0xffffffff);
+    }
+
+    // Priorities are one byte per ID, so each word sets four lines to 0xa0. A
+    // lower value means a higher priority, and 0xa0 is let through by the 0xff
+    // priority mask on the CPU interface. Overwrite whatever priorities firmware
+    // set, so all device interrupts start out with the same priority.
+    for (line = range->First; line < range->End; line += 4) {
+        __GicWrite32(frame, __ArrayRegister(registers, registers->Priority, line, 4),
+            ARM64_GIC_DEFAULT_PRIORITIES);
+    }
+}
+
+// Reads which extended PPIs a redistributor has. range is empty when it has
+// none. __MatchRedistributor has already refused reserved PPInum values, so
+// the empty range for them below only keeps a misread from writing registers
+// of unknown layout.
+static void
+__ReadExtendedPpiRange(
+    _In_  uintptr_t              rd,
+    _Out_ struct __GicLineRange* range)
+{
+    unsigned int ppiNumber;
+
+    ppiNumber = (unsigned int)(__GicRead64(rd, GICR_TYPER) >> GICR_PPINUM_SHIFT) & GICR_PPINUM_MASK;
+    if (ppiNumber > GICR_PPINUM_MAX) {
+        ppiNumber = 0;
+    }
+    range->Registers = &g_extendedPpiRegisters;
+    range->First     = GIC_EXTENDED_PPI_BASE;
+    range->End       = GIC_EXTENDED_PPI_BASE + ppiNumber * 32;
+}
+
 static oserr_t
 __InitializeCore(void)
 {
     PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
     uintptr_t               rd = core->Gic.Redistributor;
     uintptr_t               sgi = rd + GIC_FRAME_SIZE;
+    struct __GicLineRange   extendedPpis;
     uint64_t                value;
     uint32_t                control;
     unsigned int            offset;
@@ -419,8 +535,12 @@ __InitializeCore(void)
     // SGIs and PPIs are private to this CPU, and their 32 enable bits are in a
     // single register in the SGI frame. Disable all of them before changing
     // anything else, so interrupts left enabled by firmware are not delivered
-    // once we enable Group 1.
+    // once we enable Group 1. Extended PPIs (IDs 1056-1119) are disabled too,
+    // and stay disabled for good: the interrupt table has no slots for them,
+    // and __Configure refuses them, so no driver can use them.
     __GicWrite32(sgi, ARM64_GICD_ICENABLER, 0xffffffff);
+    __ReadExtendedPpiRange(rd, &extendedPpis);
+    __DisableLineRange(sgi, &extendedPpis);
 
     // Wait for RWP to clear, so the disable has completed before we change the
     // rest of the configuration.
@@ -445,6 +565,11 @@ __InitializeCore(void)
     for (offset = 0; offset < 32; offset += 4) {
         __GicWrite32(sgi, ARM64_GICD_IPRIORITYR + offset, ARM64_GIC_DEFAULT_PRIORITIES);
     }
+
+    // Extended PPIs get the same group, no pending or active state, and the
+    // default priority. Only the registers for the IDs the redistributor
+    // reports are written.
+    __ResetLineState(sgi, &extendedPpis);
 
     // We require the physical timer from GTDT to be level-triggered, so set its
     // PPI up for that here. Other PPIs keep their trigger mode until a driver
@@ -480,18 +605,6 @@ __InitializeCore(void)
     return OS_EOK;
 }
 
-// Byte offset of the register that holds line, in the register array that
-// starts at offset base. Each 32-bit register covers idsPerRegister IDs.
-static unsigned int
-__SpiRegister(
-    _In_ const struct __GicSpiRegisters* registers,
-    _In_ unsigned int                    base,
-    _In_ unsigned int                    line,
-    _In_ unsigned int                    idsPerRegister)
-{
-    return base + ((line - registers->IdBase) / idsPerRegister) * 4;
-}
-
 static void
 __ReadSpiRanges(
     _In_ uint32_t type)
@@ -515,12 +628,12 @@ __ReadSpiRanges(
         extendedCount = (((type >> GICD_ESPI_RANGE_SHIFT) & GICD_ESPI_RANGE_MASK) + 1) * 32;
     }
 
-    g_spiRanges[GIC_SPI_RANGE_CLASSIC] = (struct __GicSpiRange) {
+    g_spiRanges[GIC_SPI_RANGE_CLASSIC] = (struct __GicLineRange) {
         .Registers = &g_classicRegisters,
         .First     = ARM64_GIC_SPI_BASE,
         .End       = classicEnd
     };
-    g_spiRanges[GIC_SPI_RANGE_EXTENDED] = (struct __GicSpiRange) {
+    g_spiRanges[GIC_SPI_RANGE_EXTENDED] = (struct __GicLineRange) {
         .Registers = &g_extendedRegisters,
         .First     = INTERRUPT_EXTENDED_SPI_BASE,
         .End       = INTERRUPT_EXTENDED_SPI_BASE + extendedCount
@@ -528,7 +641,7 @@ __ReadSpiRanges(
 }
 
 // Returns the SPI range that holds line, or NULL if no range does.
-static const struct __GicSpiRange*
+static const struct __GicLineRange*
 __FindSpiRange(
     _In_ unsigned int line)
 {
@@ -542,57 +655,25 @@ __FindSpiRange(
     return NULL;
 }
 
-static void
-__DisableSpiRange(
-    _In_ const struct __GicSpiRange* range)
-{
-    const struct __GicSpiRegisters* registers = range->Registers;
-    unsigned int                    line;
-
-    // ICENABLER has one write-1-to-disable bit per ID, so each write disables
-    // 32 lines without a read/modify/write. Ranges start and end on a 32-ID
-    // boundary.
-    for (line = range->First; line < range->End; line += 32) {
-        __GicWrite32(g_distributor, __SpiRegister(registers, registers->ClearEnable, line, 32), 0xffffffff);
-    }
-}
-
 // Give every line in an SPI range its default state. The lines must already be
-// disabled, see __DisableSpiRange.
+// disabled, see __DisableLineRange.
 static void
 __ResetSpiRange(
-    _In_ const struct __GicSpiRange* range,
-    _In_ uint64_t                    affinity)
+    _In_ const struct __GicLineRange* range,
+    _In_ uint64_t                     affinity)
 {
-    const struct __GicSpiRegisters* registers = range->Registers;
-    unsigned int                    line;
+    const struct __GicRegisterArrays* registers = range->Registers;
+    unsigned int                      line;
 
-    // Put SPIs in Group 1 for IAR1/EOIR1. These registers have one bit per ID.
-    // With security enabled, firmware must have assigned our devices to
-    // Group 1 Non-secure already, as EL1 cannot change secure assignments.
-    // Clear stale pending and active bits too. A level-triggered device still
-    // asserting its line becomes pending again, but stays disabled until a
-    // driver configures it.
-    for (line = range->First; line < range->End; line += 32) {
-        __GicWrite32(g_distributor, __SpiRegister(registers, registers->Group, line, 32), 0xffffffff);
-        __GicWrite32(g_distributor, __SpiRegister(registers, registers->ClearPending, line, 32), 0xffffffff);
-        __GicWrite32(g_distributor, __SpiRegister(registers, registers->ClearActive, line, 32), 0xffffffff);
-    }
-
-    // Priorities are one byte per ID, so each word sets four lines to 0xa0. A
-    // lower value means a higher priority, and 0xa0 is let through by the 0xff
-    // priority mask on the CPU interface. Overwrite whatever priorities firmware
-    // set, so all device interrupts start out with the same priority.
-    for (line = range->First; line < range->End; line += 4) {
-        __GicWrite32(g_distributor, __SpiRegister(registers, registers->Priority, line, 4),
-            ARM64_GIC_DEFAULT_PRIORITIES);
-    }
+    // Group 1, no pending or active state and the default priority, as for
+    // every other line.
+    __ResetLineState(g_distributor, range);
 
     // ICFGR has two bits per ID, so 16 lines per word. Zero means
     // level-triggered. This is only the default, __Configure sets the trigger
     // mode a device needs when its line is configured.
     for (line = range->First; line < range->End; line += 16) {
-        __GicWrite32(g_distributor, __SpiRegister(registers, registers->Configuration, line, 16), 0);
+        __GicWrite32(g_distributor, __ArrayRegister(registers, registers->Configuration, line, 16), 0);
     }
 
     // Route all SPIs to the boot CPU, as the secondary CPUs have not set up their
@@ -703,7 +784,7 @@ __Initialize(
     // changing the rest of the configuration. Disabling Group 1 above did not
     // clear the enable bit of each line.
     for (range = 0; range < GIC_SPI_RANGE_COUNT; range++) {
-        __DisableSpiRange(&g_spiRanges[range]);
+        __DisableLineRange(g_distributor, &g_spiRanges[range]);
     }
     status = __WaitClear(g_distributor, ARM64_GICD_CTLR, GICD_RWP);
     if (status != OS_EOK) {
@@ -760,10 +841,10 @@ __Initialize(
  * to wait on.
  */
 struct __GicLineRegisters {
-    const struct __GicSpiRegisters* Registers;
-    uintptr_t                       LineFrame;
-    uintptr_t                       ControlFrame;
-    uint32_t                        WritePending;
+    const struct __GicRegisterArrays* Registers;
+    uintptr_t                         LineFrame;
+    uintptr_t                         ControlFrame;
+    uint32_t                          WritePending;
 };
 
 // Fill location with where the registers of line are. Returns OS_EINVALPARAMS
@@ -773,8 +854,8 @@ __FindLineRegisters(
     _In_  unsigned int               line,
     _Out_ struct __GicLineRegisters* location)
 {
-    uintptr_t                   rd;
-    const struct __GicSpiRange* range;
+    uintptr_t                    rd;
+    const struct __GicLineRange* range;
 
     // SGIs and PPIs (IDs below 32) are private to each CPU. They live in the
     // SGI frame of the calling CPU's redistributor, which uses the classic
@@ -824,7 +905,7 @@ __Configure(
 
     __GicWrite32(
         location.LineFrame,
-        __SpiRegister(location.Registers, location.Registers->ClearEnable, line, 32),
+        __ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),
         lineMask
     );
     
@@ -835,7 +916,7 @@ __Configure(
         return status;
     }
 
-    offset = __SpiRegister(location.Registers, location.Registers->Configuration, line, 16);
+    offset = __ArrayRegister(location.Registers, location.Registers->Configuration, line, 16);
     configuration = __GicRead32(location.LineFrame, offset) & ~(3U << shift);
     if (!(interrupt->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE)) {
         configuration |= 2U << shift;
@@ -850,7 +931,7 @@ __Configure(
         GIC_BARRIER();
         __GicWrite32(
             location.LineFrame,
-            __SpiRegister(location.Registers, location.Registers->SetEnable, line, 32),
+            __ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),
             lineMask
         );
     }

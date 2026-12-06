@@ -65,7 +65,12 @@ enum SDHCIRequestPhase {
     // (SDHCI_INT_TUNING_BLOCK), which says the host has received the tuning
     // block. A tuning command has no Response or Transfer phase: the host
     // signals neither while it tunes.
-    SDHCIPhaseTuningBlock
+    SDHCIPhaseTuningBlock,
+    // A CMD19 tuning block arrived and the host wants another one. Waiting
+    // SDHCI_TUNING_PAUSE_US from the block (WaitStartUs) before the next
+    // CMD19 goes to Issue. No event ends this wait, only the time. The
+    // deadline of the whole tuning still applies.
+    SDHCIPhaseTuningPause
 };
 
 /**

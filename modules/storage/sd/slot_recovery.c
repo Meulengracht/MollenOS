@@ -24,17 +24,25 @@
  * faster than default, so the next setup uses the fastest timing that is
  * left. For an MMC device at HS400 with enhanced strobe that is HS200, and
  * for one at HS200 it is high speed. For a card at high speed it is default
- * timing at 25 MHz (26 MHz on MMC). The second halves the data clock of a
- * card that already ran at default timing. The third fails the disk. The
- * card then stays unused until it is removed or replaced.
+ * timing at 25 MHz (26 MHz on MMC). For an SD card at SDR104 it is DDR50,
+ * then SDR50, as far as the card supports them. Once SDR50, DDR50 and
+ * SDR104 are all blocked, SD setup no longer asks for 1.8 V, and the card
+ * runs at high speed at 3.3 V. SDR25 is used only by a card that supports
+ * none of the faster timings that are left. The second recovery halves the
+ * data clock of a card that already ran at default timing, at either
+ * voltage, or at SDR12, which is the slowest timing at 1.8 V. The third
+ * fails the disk. The card then stays unused until it is removed or
+ * replaced.
  *
  * Setup limits. Card setup of a new card that fails in the four-line part
  * (SDCardSetupBusWidthFailed) is tried again with one data line. One that
  * fails while it switches to a faster timing (SDCardSetupTimingFailed) is
- * tried again with that timing blocked. An MMC device that failed on eight
- * lines is tried again with at most four, and one that failed on four with
- * one. A failure that lowers one of these limits does not count toward the
- * limit of three failed setups in a row (__SETUP_FAILURE_LIMIT in slot.c).
+ * tried again with that timing blocked. An SD card that fails in the switch
+ * to 1.8 V (SDCardSetupSignalFailed) is tried again with every SD UHS timing
+ * blocked, which keeps it at 3.3 V. An MMC device that failed on eight lines
+ * is tried again with at most four, and one that failed on four with one. A
+ * failure that lowers one of these limits does not count toward the limit
+ * of three failed setups in a row (__SETUP_FAILURE_LIMIT in slot.c).
  * The limits, the data clock limit of the ladder among them, belong to the
  * card in the slot. A new disk keeps the width and timing limits its setup
  * needed. All limits are cleared when the card leaves the slot, when the
@@ -81,6 +89,23 @@ __LimitWidthAfterFailure(
     return false;
 }
 
+// Blocks every SD UHS timing after a setup that failed in the switch to
+// 1.8 V. The card may have switched while the host did not, and the next
+// setup does not ask for 1.8 V again, because no timing that would need it
+// is left (sd_setup.c). Returns true when a timing was newly blocked, and
+// false when all five were blocked already.
+static bool
+__LimitSignalAfterFailure(
+    _In_ SDSlot_t* slot)
+{
+    if ((slot->BlockedTimings & SD_HOST_TIMINGS_SD_UHS) == SD_HOST_TIMINGS_SD_UHS) {
+        return false;
+    }
+    WARNING("SD slot %u: card setup failed in the switch to 1.8 V, the next setup stays at 3.3 V", slot->LogId);
+    slot->BlockedTimings |= SD_HOST_TIMINGS_SD_UHS;
+    return true;
+}
+
 bool
 SDSlotLimitAfterSetupFailure(
     _In_ SDSlot_t*              slot,
@@ -91,6 +116,8 @@ SDSlotLimitAfterSetupFailure(
 
     if (result == SDCardSetupBusWidthFailed) {
         return __LimitWidthAfterFailure(slot);
+    } else if (result == SDCardSetupSignalFailed) {
+        return __LimitSignalAfterFailure(slot);
     } else if (result != SDCardSetupTimingFailed) {
         return false;
     }
@@ -113,9 +140,13 @@ SDSlotLimitAfterSetupFailure(
 // fastest timing that is left, with that timing's clock. After HS400 with
 // enhanced strobe that is HS200 at up to 200 MHz on one clock edge. After
 // HS200 it is high speed at up to 52 MHz. After high speed it is default
-// timing at 25 MHz (26 MHz on an MMC device). A card that already ran at default timing gets
-// half the clock it last ran at, but never below the setup clock
-// (sd_setup.c and mmc_setup.c raise a lower limit).
+// timing at 25 MHz (26 MHz on an MMC device). After an SD UHS timing it is
+// the next UHS timing the card supports, or high speed at 3.3 V (see the
+// ladder above). A card that already ran at default timing, or at SDR12,
+// gets half the clock it last ran at, but never below the setup clock
+// (sd_setup.c and mmc_setup.c raise a lower limit). Blocking SDR12 would
+// only move the card to default timing at 1.8 V, which runs at the same
+// 25 MHz, so it would not slow the bus down.
 static void
 __SlowBusDown(
     _In_ SDSlot_t* slot)
@@ -123,7 +154,7 @@ __SlowBusDown(
     uint32_t clockHz = slot->DataClockHz;
     uint32_t defaultClockHz = SD_CARD_DEFAULT_SPEED_CLOCK_HZ;
 
-    if (slot->DataTiming != SDBusTimingDefault) {
+    if (slot->DataTiming != SDBusTimingDefault && slot->DataTiming != SDBusTimingSdSdr12) {
         WARNING("SD slot %u: the card ran at %s, the next setup leaves it out",
                 slot->LogId, SDCardTimingText(slot->DataTiming));
         slot->BlockedTimings |= SDBusTimingBit(slot->DataTiming);

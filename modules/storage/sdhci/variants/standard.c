@@ -159,6 +159,30 @@ __DecodeSlotType(
     return OS_ENOTSUPPORTED;
 }
 
+static void
+__DecodeUhsModes(
+    _In_    const SDHCIRawCapabilities_t* raw,
+    _In_    uint8_t                       specVersion,
+    _InOut_ SDHCICapabilities_t*          capabilities)
+{
+    // The SD UHS-I bus speed modes and the SDR50 tuning bit are in the high
+    // capabilities word, which exists from version 3. The engine decides
+    // later whether the slot can use them (SDHCICapabilitiesDeriveLimits).
+    if (specVersion < SDHCI_SPEC_300) {
+        return;
+    }
+    if ((raw->Capabilities1 & SDHCI_CAPS1_SDR50) != 0) {
+        capabilities->Timings |= SD_HOST_TIMING_SD_SDR50;
+    }
+    if ((raw->Capabilities1 & SDHCI_CAPS1_SDR104) != 0) {
+        capabilities->Timings |= SD_HOST_TIMING_SD_SDR104;
+    }
+    if ((raw->Capabilities1 & SDHCI_CAPS1_DDR50) != 0) {
+        capabilities->Timings |= SD_HOST_TIMING_SD_DDR50;
+    }
+    capabilities->Sdr50NeedsTuning = (raw->Capabilities1 & SDHCI_CAPS1_SDR50_TUNING) != 0;
+}
+
 static oserr_t
 __CheckVersion(
     _In_ SDHCIController_t*            controller,
@@ -232,6 +256,7 @@ SDHCIStandardDecodeCapabilities(
     if (specVersion >= SDHCI_SPEC_300 && (raw->Capabilities1 & SDHCI_CAPS1_SDR104) != 0) {
         capabilitiesOut->Timings |= SD_HOST_TIMING_MMC_HS200;
     }
+    __DecodeUhsModes(raw, specVersion, capabilitiesOut);
 
     capabilitiesOut->Voltages = raw->Capabilities &
         (SDHCI_CAPS_VOLTAGE_330 | SDHCI_CAPS_VOLTAGE_300 | SDHCI_CAPS_VOLTAGE_180);

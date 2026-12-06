@@ -124,4 +124,42 @@ ArmSMMUUnitsResolvePci(
     _In_  uint16_t         requesterId,
     _Out_ DMAIOMMURoute_t* routeOut);
 
+/**
+ * @brief Tells whether at least one unit was started.
+ *
+ * Call after ArmSMMUUnitsStart has returned, on the thread that called it or
+ * after DMAIOMMUStartWait has seen that start finished.
+ *
+ * @return true when at least one unit is recorded as started.
+ */
+KERNELABI bool KERNELAPI
+ArmSMMUUnitsAnyStarted(void);
+
+/**
+ * @brief Reads the fault records of the started unit at one index with SMMUv3UnitPoll.
+ *
+ * The index is the unit's index in the discovery table, the same index the
+ * IORT mappings use. Call from thread context with no lock held.
+ *
+ * @param index    Index of the unit in the discovery table.
+ * @param unitOut  Receives the generic unit of the SMMUv3 unit. Set for every
+ *                 status except OS_ENOENT and OS_EINVALPARAMS.
+ * @param faults   Receives up to capacity fault records.
+ * @param capacity Number of records faults can hold. Must be at least 1.
+ * @param countOut Receives the number of records written.
+ * @return OS_EINVALPARAMS if an output is NULL or capacity is 0. OS_ENOENT,
+ *         with *countOut set to 0, when no IORT was decoded, the index is past
+ *         the unit list, or the unit is not recorded as started. Otherwise the
+ *         status of SMMUv3UnitPoll, unchanged: OS_EOK while the unit is
+ *         healthy and OS_ECANCELLED once it has failed. Records written in the
+ *         same call stay valid with every status of SMMUv3UnitPoll.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsPoll(
+    _In_  uint32_t              index,
+    _Out_ struct DMAIOMMUUnit** unitOut,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut);
+
 #endif //!__ARM_SMMU_UNITS_H__

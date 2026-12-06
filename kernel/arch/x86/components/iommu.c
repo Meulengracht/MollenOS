@@ -72,3 +72,21 @@ ArchIommuGetPciWindows(
     TRACE("ArchIommuGetPciWindows: %u:%02x has no IOMMU support on x86", segment, bus);
     return OS_ENOTSUPPORTED;
 }
+
+oserr_t
+ArchIommuPollUnit(
+    _In_  uint32_t              index,
+    _Out_ struct DMAIOMMUUnit** unitOut,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut)
+{
+    if (unitOut == NULL || faults == NULL || capacity == 0 || countOut == NULL) {
+        ERROR("ArchIommuPollUnit: invalid output or capacity %u for unit %u", capacity, index);
+        return OS_EINVALPARAMS;
+    }
+
+    // x86 starts no unit, so no index has one.
+    *countOut = 0;
+    return OS_ENOENT;
+}

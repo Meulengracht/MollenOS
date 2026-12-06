@@ -39,6 +39,9 @@
 #define SD_CMD_ALL_SEND_CID         2U
 // CMD3 SEND_RELATIVE_ADDR: the card picks and publishes its relative address. R6.
 #define SD_CMD_SEND_RELATIVE_ADDR   3U
+// CMD11 VOLTAGE_SWITCH: the card switches its lines from 3.3 V to 1.8 V
+// signaling. Only valid right after an ACMD41 answer with S18A set. R1.
+#define SD_CMD_VOLTAGE_SWITCH       11U
 // CMD6 SWITCH_FUNC: check or switch a card function, such as high speed, and
 // send the 64-byte switch status as a data read. R1.
 #define SD_CMD_SWITCH_FUNC          6U
@@ -59,6 +62,11 @@
 #define SD_CMD_READ_SINGLE_BLOCK    17U
 // CMD18 READ_MULTIPLE_BLOCK: read blocks until the card gets CMD12.
 #define SD_CMD_READ_MULTIPLE_BLOCK  18U
+// CMD19 SEND_TUNING_BLOCK: the card sends a fixed bit pattern on the data
+// lines, so the host can find its sampling point at an SD UHS timing. R1.
+// The card layer sends it as a tuning request (SDDataTuning in host.h), and
+// the host repeats it as often as it needs.
+#define SD_CMD_SEND_TUNING_BLOCK    19U
 // CMD24 WRITE_BLOCK: write one block.
 #define SD_CMD_WRITE_BLOCK          24U
 // CMD25 WRITE_MULTIPLE_BLOCK: write blocks until the card gets CMD12.
@@ -86,6 +94,10 @@
 
 // Size of the switch status in bytes, as CMD6 sends it.
 #define SD_SWITCH_STATUS_SIZE 64U
+
+// Size of the CMD19 tuning block in bytes. SD UHS timings run on four data
+// lines, where the block is 64 bytes (tuning_blk_pattern_4bit in Linux).
+#define SD_TUNING_BLOCK_SIZE 64U
 
 // Card status bits, as carried by R1 and R1b responses (SD 4.10.1). Bits
 // marked "previous command" describe the command before the one that carries
@@ -153,9 +165,12 @@
 // Supply voltage window, bits 23:15. Each bit covers 0.1 V from 2.7 to 3.6 V,
 // and SDHostLimits_t.SupplyVoltages uses the same bits.
 #define SD_OCR_VOLTAGE_MASK 0x00FF8000U
-// S18R in the argument asks to switch to 1.8 V signaling. Always left clear,
-// because 1.8 V is out of scope.
+// S18R in the argument asks whether the card can switch its lines to 1.8 V
+// signaling. Set only when setup may use an SD UHS timing (sd_setup.c).
 #define SD_OCR_S18R         (1U << 24)
+// S18A in the response: the card accepts the switch to 1.8 V, and setup
+// must send CMD11 next if it wants it. Valid once SD_OCR_READY is set.
+#define SD_OCR_S18A         (1U << 24)
 // HCS in the argument tells the card that the host supports high capacity
 // cards. Set only after a good CMD8 answer.
 #define SD_OCR_HCS          (1U << 30)
@@ -256,17 +271,22 @@ SDIfCondArgument(
  * @param voltageWindow OCR voltage bits the host can supply. Bits outside
  *                      SD_OCR_VOLTAGE_MASK are dropped.
  * @param highCapacity Set HCS. Only allowed after a good CMD8 answer.
- * @return The argument. S18R and every other bit stay clear.
+ * @param lowVoltage Set S18R, which asks for the switch to 1.8 V signaling.
+ * @return The argument. XPC and every other bit stay clear.
  */
 static inline uint32_t
 SDOpCondArgument(
     _In_ uint32_t voltageWindow,
-    _In_ bool     highCapacity)
+    _In_ bool     highCapacity,
+    _In_ bool     lowVoltage)
 {
     uint32_t argument = voltageWindow & SD_OCR_VOLTAGE_MASK;
 
     if (highCapacity) {
         argument |= SD_OCR_HCS;
+    }
+    if (lowVoltage) {
+        argument |= SD_OCR_S18R;
     }
     return argument;
 }

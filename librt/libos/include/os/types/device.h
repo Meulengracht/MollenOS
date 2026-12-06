@@ -65,7 +65,11 @@ enum OSIOCtlRequest {
     // its properties and its direct children. Does not touch the hardware, so
     // it works before the device is prepared. The argument is a
     // DeviceFirmwareNodeRequest from ddk/devices/firmware-node.h.
-    OSIOCTLREQUEST_FIRMWARE_NODE       = 13 | __IOCTL_IN
+    OSIOCTLREQUEST_FIRMWARE_NODE       = 13 | __IOCTL_IN,
+    // Resets a prepared device: its bus releases the reset lines the device
+    // holds and takes them again. Clocks, power, DMA and interrupts stay. The
+    // argument must be one uint32_t set to zero.
+    OSIOCTLREQUEST_DEVICE_RESET        = 14
 };
 
 /**

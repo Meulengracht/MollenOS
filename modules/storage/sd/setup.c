@@ -116,13 +116,12 @@ SDSetupSetBus(
     return OS_EOK;
 }
 
-// Fastest setup clock the host allows: 400 kHz, or the host's maximum if that
-// is lower. Zero when the host cannot run at 400 kHz or below.
-static uint32_t
-__SetupClockLimit(
-    _In_ const SDHostLimits_t* limits)
+uint32_t
+SDSetupClockLimit(
+    _In_ const SDCard_t* card)
 {
-    uint32_t clockHz = SD_CARD_SETUP_CLOCK_HZ;
+    const SDHostLimits_t* limits = &card->Host->Limits;
+    uint32_t              clockHz = SD_CARD_SETUP_CLOCK_HZ;
 
     if (limits->MaximumClockHz < clockHz) {
         clockHz = limits->MaximumClockHz;
@@ -139,7 +138,7 @@ SDSetupApplySetupBus(
 {
     uint32_t clockLimit;
 
-    clockLimit = __SetupClockLimit(&card->Host->Limits);
+    clockLimit = SDSetupClockLimit(card);
     if (clockLimit == 0) {
         return OS_ENOTSUPPORTED;
     }
@@ -192,6 +191,13 @@ SDSetupTimingAllowed(
     }
     return (card->Host->Limits.Timings & timingBit) != 0 &&
            (card->Setup.Options.BlockedTimings & timingBit) == 0;
+}
+
+bool
+SDSetupTuningNeeded(
+    _In_ const SDCard_t* card)
+{
+    return (card->Host->Limits.TuningTimings & SDBusTimingBit(card->Timing)) != 0;
 }
 
 void
@@ -538,14 +544,16 @@ __LogReady(
            card->ClockHz);
 }
 
-// Result of a setup whose card command failed. A failure in the part that
-// switched to more data lines or to a faster timing names that feature, so
-// the caller can leave it out the next time.
+// Result of a setup whose card command or check failed. A failure in the
+// part that switched the lines to 1.8 V, to more data lines or to a faster
+// timing names that feature, so the caller can leave it out the next time.
 static enum SDCardSetupResult
 __CommandFailureResult(
     _In_ const SDCard_t* card)
 {
     switch (card->Setup.Part) {
+        case SDCardSetupPartSignal:
+            return SDCardSetupSignalFailed;
         case SDCardSetupPartBusWidth:
             return SDCardSetupBusWidthFailed;
         case SDCardSetupPartTiming:

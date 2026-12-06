@@ -45,7 +45,9 @@
  * signaling are out of scope. A device in a slot whose I/O supply is fixed
  * at 1.8 V works: its host lists only 1.8 V, and setup signals at 1.8 V from
  * the start (SDCard_t.Signal). Only such a slot can reach HS200 or HS400
- * with enhanced strobe, because setup cannot switch a 3.3 V bus to 1.8 V.
+ * with enhanced strobe, because MMC setup cannot switch a 3.3 V bus to
+ * 1.8 V. On a host that lists both voltages an MMC device stays at 3.3 V.
+ * The switch such a host offers (CMD11) is for SD cards only.
  */
 
 #ifndef __MMC_SETUP_H__

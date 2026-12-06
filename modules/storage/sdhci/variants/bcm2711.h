@@ -79,6 +79,21 @@
  * Raspberry Pi 4, although its slot takes a removable microSD card. The
  * engine replaces it with the slot's board value.
  *
+ * SD UHS-I: the variant adds nothing. Linux uses the standard SDHCI functions
+ * on this host for the voltage switch, the bus speed modes and tuning
+ * (sdhci_iproc_bcm2711_ops), and only replaces the register access. Here
+ * the same access rules cover the registers SD UHS-I needs:
+ * - Host control 2 (SDHCI_HOST_CONTROL2, 0x3E) shares its 32-bit word with
+ *   the Auto CMD error status at 0x3C, which is read only. A 16-bit write
+ *   of host control 2 is a narrow write as above: the word is read, the
+ *   upper half replaced and the word written back.
+ * - The Execute Tuning bit is read with a 16-bit read of host control 2,
+ *   which reads the word and takes its upper half. The data line levels
+ *   are in the 32-bit present state register, which needs no change.
+ * - The write delay applies to these writes as to every other one.
+ * The host lists SDR50 and DDR50 and says that SDR50 needs tuning. SD
+ * UHS-I has not run on a Raspberry Pi 4 yet.
+ *
  * DMA: the 64-bit table format is never used, because the controller's bus
  * to memory is not known to carry the upper address bits. The variant leaves
  * SDHCI_VARIANT_ADMA2_64 clear, which decides it.

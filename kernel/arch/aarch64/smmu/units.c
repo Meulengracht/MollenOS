@@ -56,6 +56,11 @@ typedef struct __ArmSMMUBootUnit {
 static ArmSMMUDiscovery_t* g_discovery;
 static __ArmSMMUBootUnit_t g_units[ARM_SMMU_MAX_UNITS];
 
+// The fault worker polls the indexes 0 to DMA_IOMMU_MAX_UNITS - 1, so every
+// unit of the discovery table must have an index below that limit.
+_Static_assert(ARM_SMMU_MAX_UNITS <= DMA_IOMMU_MAX_UNITS,
+               "the fault worker must be able to poll every SMMU unit");
+
 // Checks the start rules that only need the decoded IORT. Returns NULL when
 // the unit may be probed, otherwise a short reason for the log.
 static const char*
@@ -358,4 +363,55 @@ ArmSMMUUnitsResolvePci(
     routeOut->HardwareID = route.Requesters[0];
     routeOut->AddressLimit = route.AddressLimit < unitLimit ? route.AddressLimit : unitLimit;
     return OS_EOK;
+}
+
+bool
+ArmSMMUUnitsAnyStarted(void)
+{
+    if (g_discovery == NULL) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {
+        if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_STARTED) {
+            return true;
+        }
+    }
+    return false;
+}
+
+oserr_t
+ArmSMMUUnitsPoll(
+    _In_  uint32_t              index,
+    _Out_ struct DMAIOMMUUnit** unitOut,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut)
+{
+    __ArmSMMUBootUnit_t* record;
+    int                  state;
+
+    if (unitOut == NULL || faults == NULL || capacity == 0 || countOut == NULL) {
+        ERROR("ArmSMMUUnitsPoll: invalid output or capacity %u for unit %u", capacity, index);
+        return OS_EINVALPARAMS;
+    }
+
+    // Only a started unit is polled. A unit that failed to start keeps its
+    // partial hardware state, and devices behind it never got DMA, so it has
+    // nothing to report to the DMA layer.
+    *countOut = 0;
+    if (g_discovery == NULL || index >= g_discovery->UnitCount) {
+        return OS_ENOENT;
+    }
+
+    record = &g_units[index];
+    state = atomic_load(&record->State);
+    if (state != __ARM_SMMU_BOOT_UNIT_STARTED) {
+        return OS_ENOENT;
+    }
+
+    // SMMUv3UnitPoll takes the unit mutex itself and sets *countOut on every
+    // return. Its status is passed on unchanged.
+    *unitOut = SMMUv3UnitGetBackend(record->Unit);
+    return SMMUv3UnitPoll(record->Unit, faults, capacity, countOut);
 }

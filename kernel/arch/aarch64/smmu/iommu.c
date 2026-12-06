@@ -18,8 +18,10 @@
  * discovery decodes the IORT and probes the SMMU units that may be started,
  * and the iommu-start thread starts them (smmu/units.c). Progress is kept in
  * the shared start state of memory/dma/iommu-start.c. A PCI function behind a
- * started unit has a route. Without the option, discovery and start do
- * nothing and no PCI function has a route.
+ * started unit has a route. When at least one unit started, the iommu-start
+ * thread also starts the fault worker of memory/dma/iommu-faults.c, which
+ * polls the started units. Without the option, discovery and start do
+ * nothing, no PCI function has a route and no unit is polled.
  */
 
 #include <debug.h>
@@ -27,6 +29,7 @@
 
 #include "../../../memory/dma/iommu-start.h"
 #if defined(VALI_ARM64_SMMU)
+#include "../../../memory/dma/iommu-faults.h"
 #include <threading.h>
 #include "../../../acpi/pci.h"
 #include "units.h"
@@ -52,7 +55,8 @@ ArchIommuDiscover(void)
 #if defined(VALI_ARM64_SMMU)
 // Entry of the iommu-start thread. Finish is called after every unit record
 // is written. A caller that sees the finished state in the start wait then
-// also sees which units started.
+// also sees which units started. The fault worker is started last and only
+// when a unit started, because only a started unit has records to read.
 static void
 __StartUnits(
     _In_ void* argument)
@@ -66,6 +70,22 @@ __StartUnits(
     if (status != OS_EOK) {
         ERROR("__StartUnits: recording that unit start finished failed: %u", status);
     }
+
+    if (!ArmSMMUUnitsAnyStarted()) {
+        TRACE("__StartUnits: no SMMU unit started, the fault worker is not needed");
+        return;
+    }
+
+    // Without the worker, device faults and unit failures are not reported.
+    // The mapping and connection paths still see a failed unit while they
+    // wait for it, so the boot continues.
+    status = DMAIOMMUFaultWorkerStart();
+    if (status != OS_EOK) {
+        ERROR("__StartUnits: starting the IOMMU fault worker failed, faults of started units are not reported: %u",
+              status);
+        return;
+    }
+    DEBUG("__StartUnits: the IOMMU fault worker polls the started SMMU units");
 }
 #endif
 
@@ -163,5 +183,27 @@ ArchIommuGetPciWindows(
     _CRT_UNUSED(capacity);
     TRACE("ArchIommuGetPciWindows: %u:%02x has no started SMMU unit in this build", segment, bus);
     return OS_ENOTSUPPORTED;
+#endif
+}
+
+oserr_t
+ArchIommuPollUnit(
+    _In_  uint32_t              index,
+    _Out_ struct DMAIOMMUUnit** unitOut,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut)
+{
+    if (unitOut == NULL || faults == NULL || capacity == 0 || countOut == NULL) {
+        ERROR("ArchIommuPollUnit: invalid output or capacity %u for unit %u", capacity, index);
+        return OS_EINVALPARAMS;
+    }
+
+#if defined(VALI_ARM64_SMMU)
+    return ArmSMMUUnitsPoll(index, unitOut, faults, capacity, countOut);
+#else
+    // No unit is started in this build, so no index has one.
+    *countOut = 0;
+    return OS_ENOENT;
 #endif
 }

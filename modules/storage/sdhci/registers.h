@@ -16,9 +16,10 @@
  *
  * Standard SDHCI host register map, taken from the SD Host Controller
  * Simplified Specification. Only the parts this driver uses are defined:
- * the version 2 and 3 programming model with ADMA2, the bus speed mode and
- * sampling clock tuning that MMC HS200 needs, and the bus speed mode of MMC
- * HS400, which is outside the specification. Command queueing and the
+ * the version 2 and 3 programming model with ADMA2, the 1.8 V signaling
+ * enable, the bus speed modes and sampling clock tuning that SD UHS-I and
+ * MMC HS200 need, and the bus speed mode of MMC HS400, which is outside the
+ * specification. Command queueing and the
  * version 4 additions are left out, except for the bits that reset handling
  * must clear.
  *
@@ -130,10 +131,15 @@
 #define SDHCI_PRESENT_CARD_DETECT_LEVEL  (1U << 18)
 // Level of the write protect pin. Set means writes are allowed.
 #define SDHCI_PRESENT_WRITE_ENABLED      (1U << 19)
+// Levels of the data lines DAT0 to DAT3, one bit per line. A set bit means
+// the line reads high. Linux names the field SDHCI_DATA_LVL_MASK.
 #define SDHCI_PRESENT_DAT_LEVEL_SHIFT    20U
 #define SDHCI_PRESENT_DAT_LEVEL_MASK     (0xFU << SDHCI_PRESENT_DAT_LEVEL_SHIFT)
 // DAT0 held low by the card means it is still busy.
 #define SDHCI_PRESENT_DAT0_LEVEL         (1U << 20)
+#define SDHCI_PRESENT_DAT1_LEVEL         (1U << 21)
+#define SDHCI_PRESENT_DAT2_LEVEL         (1U << 22)
+#define SDHCI_PRESENT_DAT3_LEVEL         (1U << 23)
 #define SDHCI_PRESENT_CMD_LEVEL          (1U << 24)
 
 // Host control 1 [8].
@@ -279,16 +285,19 @@
 // host runs the version 2/3 programming model.
 #define SDHCI_HOST_CONTROL2              0x3EU
 // Bus speed mode, used only while the lines signal at 1.8 V. Default and
-// high speed timing use SDR12 (zero). MMC HS200 uses SDR104, the mode for
-// up to 208 MHz with tuning. MMC HS400 uses 5, a value the SD Host
-// Controller specification leaves reserved. It is not a standard mode, but
-// Linux writes it on every SDHCI host at HS400 (SDHCI_CTRL_HS400 in
-// sdhci_set_uhs_signaling, marked "Non-standard" there), and hosts that run
-// HS400 take it. The values follow sdhci_set_uhs_signaling. The other values
-// of the field are left out.
+// high speed timing use SDR12 (zero). Each SD UHS timing uses its own mode.
+// MMC HS200 uses SDR104, the mode for up to 208 MHz with tuning. MMC HS400
+// uses 5, a value the SD Host Controller specification leaves reserved. It
+// is not a standard mode, but Linux writes it on every SDHCI host at HS400
+// (SDHCI_CTRL_HS400 in sdhci_set_uhs_signaling, marked "Non-standard"
+// there), and hosts that run HS400 take it. The values follow
+// sdhci_set_uhs_signaling and SDHCI_CTRL_UHS_* in Linux's sdhci.h.
 #define SDHCI_HOST_CONTROL2_UHS_MASK     0x0007U
 #define SDHCI_HOST_CONTROL2_UHS_SDR12    0x0000U
+#define SDHCI_HOST_CONTROL2_UHS_SDR25    0x0001U
+#define SDHCI_HOST_CONTROL2_UHS_SDR50    0x0002U
 #define SDHCI_HOST_CONTROL2_UHS_SDR104   0x0003U
+#define SDHCI_HOST_CONTROL2_UHS_DDR50    0x0004U
 #define SDHCI_HOST_CONTROL2_UHS_HS400    0x0005U
 #define SDHCI_HOST_CONTROL2_1V8_ENABLE   (1U << 3)
 #define SDHCI_HOST_CONTROL2_DRIVER_MASK  (0x3U << 4)
@@ -344,11 +353,16 @@
 
 // Capabilities, high word [32]. Read only. Version 3 and later.
 #define SDHCI_CAPABILITIES1                 0x44U
+// The SD UHS-I bus speed modes the host supports. Each needs 1.8 V
+// signaling.
 #define SDHCI_CAPS1_SDR50                   (1U << 0)
 // SDR104: 1.8 V signaling up to 208 MHz with tuning. MMC HS200 runs in this
 // mode, so this bit is how a host says it can run HS200.
 #define SDHCI_CAPS1_SDR104                  (1U << 1)
 #define SDHCI_CAPS1_DDR50                   (1U << 2)
+// Use Tuning for SDR50: the host must tune its sampling point at SDR50 as
+// well. Linux names it SDHCI_USE_SDR50_TUNING.
+#define SDHCI_CAPS1_SDR50_TUNING            (1U << 13)
 // Programmable clock multiplier minus one. Zero means no programmable clock.
 #define SDHCI_CAPS1_CLOCK_MULTIPLIER_SHIFT  16U
 #define SDHCI_CAPS1_CLOCK_MULTIPLIER_MASK   (0xFFU << SDHCI_CAPS1_CLOCK_MULTIPLIER_SHIFT)

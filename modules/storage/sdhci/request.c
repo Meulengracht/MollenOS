@@ -44,6 +44,9 @@
  *             response, so there is no Response or Transfer phase. Then
  *             SDHCITuningCheck says what comes next: another round through
  *             Issue, success, or no sampling point.
+ *   TuningPause
+ *             Only before another CMD19: waits SDHCI_TUNING_PAUSE_US, then
+ *             goes to Issue. CMD21 goes to Issue at once.
  *   Finish    After success SDHCITuningEnd restores the interrupt enables.
  *             Without a sampling point SDHCITuningAbort also clears the
  *             tuning bits. Both complete without a line reset: the last
@@ -54,9 +57,10 @@
  * stop request, a card removal or a register fault go to __Recover, which
  * aborts the tuning first. The steps are those of Linux's
  * sdhci_abort_tuning. The tuning bits are cleared and the interrupt enables
- * restored, then the CMD and DAT lines are reset, and CMD12 follows when the
- * card may still be sending its block. Linux restores the enables after the
- * line reset. Here they come first, so the CMD12 finds them in place.
+ * restored, then the CMD and DAT lines are reset, and CMD12 follows when an
+ * MMC device may still be sending its block. Linux restores the enables
+ * after the line reset. Here they come first, so the CMD12 finds them in
+ * place.
  *
  * Each phase waits for one event. An error bit, an expired deadline, a card
  * removal or a stop request ends the wait early, and the request goes to
@@ -129,10 +133,12 @@ static void __CheckIssue(_In_ SDHCIController_t* controller);
 static void __CheckResponse(_In_ SDHCIController_t* controller);
 static void __CheckTransfer(_In_ SDHCIController_t* controller);
 static void __CheckTuningBlock(_In_ SDHCIController_t* controller);
+static void __CheckTuningPause(_In_ SDHCIController_t* controller);
 static void __OnResponse(_In_ SDHCIController_t* controller);
 static void __OnTransferComplete(_In_ SDHCIController_t* controller);
 static void __OnCommandDone(_In_ SDHCIController_t* controller);
 static void __OnTuningBlock(_In_ SDHCIController_t* controller);
+static void __OnNextTuningBlock(_In_ SDHCIController_t* controller);
 static void __OnTuned(_In_ SDHCIController_t* controller);
 static void __OnNoSamplingPoint(_In_ SDHCIController_t* controller);
 static void __StartStop(_In_ SDHCIController_t* controller);
@@ -227,6 +233,34 @@ __CheckWithData(
     return NULL;
 }
 
+// The tuning command and block size must fit the kind of device on the
+// bus (tuning.h): CMD21 with 64 or 128 bytes for an MMC device, CMD19 with
+// 64 bytes for an SD card.
+static const char*
+__CheckTuningCommand(
+    _In_ enum SDBusDevice   device,
+    _In_ const SDRequest_t* request)
+{
+    if (device == SDBusDeviceMmc) {
+        if (request->Opcode != SDHCI_TUNING_OPCODE_MMC) {
+            return "tuning request for an MMC device without CMD21";
+        }
+        if (request->BlockSize != SDHCI_TUNING_BLOCK_SIZE_4BIT &&
+            request->BlockSize != SDHCI_TUNING_BLOCK_SIZE_8BIT) {
+            return "tuning block size of an MMC device other than 64 or 128 bytes";
+        }
+        return NULL;
+    }
+
+    if (request->Opcode != SDHCI_TUNING_OPCODE_SD) {
+        return "tuning request for an SD card without CMD19";
+    }
+    if (request->BlockSize != SDHCI_TUNING_BLOCK_SIZE_4BIT) {
+        return "tuning block size of an SD card other than 64 bytes";
+    }
+    return NULL;
+}
+
 static const char*
 __CheckTuning(
     _In_ SDHCIController_t* controller,
@@ -237,10 +271,10 @@ __CheckTuning(
     // The rules of a tuning request are written at SDDataTuning in host.h.
     // The host tunes at the timing the bus runs at, so the bus must run at a
     // timing that needs tuning, and SetBus has dropped any earlier result.
-    if ((limits->Timings & SD_HOST_TIMINGS_WITH_TUNING) == 0) {
+    if (limits->TuningTimings == 0) {
         return "tuning request, and this host lists no timing that needs tuning";
     }
-    if ((SDBusTimingBit(controller->Bus.Settings.Timing) & SD_HOST_TIMINGS_WITH_TUNING) == 0) {
+    if ((SDBusTimingBit(controller->Bus.Settings.Timing) & limits->TuningTimings) == 0) {
         return "tuning request, and the bus runs at a timing without tuning";
     }
     if (request->ResponseType != SDResponseR1) {
@@ -261,7 +295,7 @@ __CheckTuning(
     if (request->DataTimeoutUs == 0) {
         return "zero data timeout for a tuning request";
     }
-    return NULL;
+    return __CheckTuningCommand(controller->Bus.Settings.Device, request);
 }
 
 static const char*
@@ -720,6 +754,19 @@ __EnterTuningBlock(
 }
 
 static void
+__EnterTuningPause(
+    _In_ SDHCIRequestState_t* state,
+    _In_ uint64_t             nowUs)
+{
+    // The pause counts from the block that arrived. Only the time ends it,
+    // and the whole tuning may still run out during it.
+    state->Phase = SDHCIPhaseTuningPause;
+    state->Seen = 0;
+    state->WaitStartUs = nowUs;
+    state->DeadlineUs = state->TuningDeadlineUs;
+}
+
+static void
 __ReadLongResponse(
     _In_  SDHCIController_t* controller,
     _Out_ uint32_t           response[4])
@@ -897,11 +944,15 @@ __CardMayBeSending(
         return state->Active->StopPolicy != SDStopNone && state->Phase != SDHCIPhaseIssue;
     }
 
-    // A tuning command whose block has not arrived may still have the card
-    // sending it. CMD12 ends that on an MMC device, as Linux's
-    // mmc_send_abort_tuning does after CMD21. Between two tuning commands
-    // the last block has arrived and the card has finished.
-    return state->Command.IsTuning && state->Phase == SDHCIPhaseTuningBlock;
+    // A tuning command whose block has not arrived may still have the
+    // device sending it. CMD12 ends that on an MMC device after CMD21, as
+    // Linux's mmc_send_abort_tuning does. An SD card gets none after CMD19.
+    // Linux's comment there says that the eMMC specification allows CMD12
+    // to stop a tuning command and the SD specification does not. Between
+    // two tuning commands the last block has arrived and the card has
+    // finished.
+    return state->Command.IsTuning && state->Phase == SDHCIPhaseTuningBlock &&
+        state->Command.Opcode == SDHCI_TUNING_OPCODE_MMC;
 }
 
 static bool
@@ -997,6 +1048,19 @@ __CheckTuningBlock(
 }
 
 static void
+__CheckTuningPause(
+    _In_ SDHCIController_t* controller)
+{
+    SDHCIRequestState_t* state = &controller->Request;
+    uint64_t             nowUs = DDKGetTimeUs(OSTimeSource_MONOTONIC);
+
+    if (nowUs < state->WaitStartUs + SDHCI_TUNING_PAUSE_US) {
+        return;
+    }
+    __EnterIssue(state, nowUs);
+}
+
+static void
 __OnResponse(
     _In_ SDHCIController_t* controller)
 {
@@ -1058,7 +1122,7 @@ __OnTuningBlock(
 {
     switch (SDHCITuningCheck(controller)) {
         case SDHCITuningNextBlock:
-            __EnterIssue(&controller->Request, DDKGetTimeUs(OSTimeSource_MONOTONIC));
+            __OnNextTuningBlock(controller);
             break;
         case SDHCITuningTuned:
             __OnTuned(controller);
@@ -1067,6 +1131,23 @@ __OnTuningBlock(
             __OnNoSamplingPoint(controller);
             break;
     }
+}
+
+static void
+__OnNextTuningBlock(
+    _In_ SDHCIController_t* controller)
+{
+    SDHCIRequestState_t* state = &controller->Request;
+    uint64_t             nowUs = DDKGetTimeUs(OSTimeSource_MONOTONIC);
+
+    // The host wants another block. An SD card gets the next CMD19 after
+    // SDHCI_TUNING_PAUSE_US, as Linux waits host->tuning_delay between two
+    // CMD19 (tuning.h). An MMC device gets the next CMD21 at once.
+    if (state->Command.Opcode == SDHCI_TUNING_OPCODE_SD) {
+        __EnterTuningPause(state, nowUs);
+        return;
+    }
+    __EnterIssue(state, nowUs);
 }
 
 static void
@@ -1325,6 +1406,9 @@ __CheckPhase(
         case SDHCIPhaseTuningBlock:
             __CheckTuningBlock(controller);
             break;
+        case SDHCIPhaseTuningPause:
+            __CheckTuningPause(controller);
+            break;
         default:
             break;
     }
@@ -1481,6 +1565,10 @@ __WaitIsPolled(
     _In_ const SDHCIRequestState_t* state)
 {
     // Free lines raise no interrupt, so the Issue phase is always polled.
+    // The tuning pause waits for the time alone and reads nothing.
+    if (state->Phase == SDHCIPhaseTuningPause) {
+        return false;
+    }
     return state->Polled || state->Phase == SDHCIPhaseIssue;
 }
 
@@ -1489,6 +1577,11 @@ __PlanNextCheck(
     _In_ SDHCIRequestState_t* state,
     _In_ uint64_t             nowUs)
 {
+    // The worker wakes when the tuning pause has passed.
+    if (state->Phase == SDHCIPhaseTuningPause) {
+        state->NextCheckUs = state->WaitStartUs + SDHCI_TUNING_PAUSE_US;
+        return;
+    }
     if (!__WaitIsPolled(state)) {
         // The interrupt path wakes the worker. The deadline still applies.
         state->NextCheckUs = SDHCI_WAKE_NEVER;

@@ -38,7 +38,9 @@
  * type in the capability register. A removable slot is wired for four data
  * lines and has a write protect switch. An embedded slot is wired for every
  * width the host supports. Card detect works on both, there is no board clock
- * limit.
+ * limit. Every slot can switch its lines to 1.8 V (SDHCI_BOARD_SIGNAL_SWITCH),
+ * because the controller moves them itself when the 1.8 V bit of host
+ * control 2 is set. There is no SwitchSignalTo180 hook.
  */
 
 #ifndef __SDHCI_PCI_H__

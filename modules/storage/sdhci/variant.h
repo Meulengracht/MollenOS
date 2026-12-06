@@ -118,13 +118,22 @@ typedef struct SDHCICapabilities {
     // SD_HOST_TIMING_* bits for SDHostLimits_t.Timings: the bus timings the
     // host supports. The engine adds SD_HOST_TIMING_DEFAULT. It removes
     // SD_HOST_TIMING_MMC_HS200 when the board does not allow it or the slot
-    // does not signal at 1.8 V. SD_HOST_TIMING_MMC_HS400_ES is never set
-    // here. The engine decides it on its own when it derives the limits (see
+    // does not signal at 1.8 V. SD_HOST_TIMING_SD_SDR50, _SD_SDR104 and
+    // _SD_DDR50 are the host's UHS-I bus speed modes. The engine keeps them,
+    // and adds SDR12 and SDR25, only on a slot that lists both signaling
+    // voltages. SD_HOST_TIMING_MMC_HS400_ES is never set here. The engine
+    // decides it on its own when it derives the limits (see
     // SDHCICapabilitiesDeriveLimits).
     uint32_t Timings;
-    // Voltage the slot's lines signal at. Not set by the variant. The engine
-    // asks the board hooks for it (SDHCICapabilitiesSelectSignal) and
-    // publishes it as the one bit of SDHostLimits_t.SignalVoltages.
+    // The host must tune its sampling point at SD SDR50 too (Use Tuning for
+    // SDR50 in the capability register). The engine then lists SDR50 in
+    // SDHostLimits_t.TuningTimings.
+    bool     Sdr50NeedsTuning;
+    // Voltage the slot's lines signal at from card power on. Not set by the
+    // variant. The engine asks the board hooks for it
+    // (SDHCICapabilitiesSelectSignal) and publishes it in
+    // SDHostLimits_t.SignalVoltages, together with 1.8 V on a slot whose
+    // lines an SD card may switch.
     enum SDBusSignal Signal;
     // Highest device address the bus between host and memory can carry
     // (inclusive). UINT64_MAX when only the ADMA2 format limits it.

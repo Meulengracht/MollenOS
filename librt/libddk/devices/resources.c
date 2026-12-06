@@ -16,9 +16,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Wrappers for OSIOCTLREQUEST_DEVICE_RESOURCES and OSIOCTLREQUEST_DEVICE_SET_STAGE.
- * A driver asks the bus of its device for the register ranges, and tells it
- * when the device is prepared, started and stopped.
+ * Wrappers for OSIOCTLREQUEST_DEVICE_RESOURCES, OSIOCTLREQUEST_DEVICE_SET_STAGE
+ * and OSIOCTLREQUEST_DEVICE_RESET. A driver asks the bus of its device for the
+ * register ranges, tells it when the device is prepared, started and stopped,
+ * and asks it to reset the device.
  */
 
 #include <ddk/devices/resources.h>
@@ -67,5 +68,21 @@ DeviceSetStage(
         OSIOCTLREQUEST_DEVICE_SET_STAGE,
         &stage,
         sizeof(enum DeviceStage)
+    );
+}
+
+oserr_t
+DeviceReset(
+    _In_ uuid_t device)
+{
+    // The request carries no argument, but the wire format asks for one zero
+    // word, as OSIOCTLREQUEST_ETHERNET_PHY_RESET does.
+    uint32_t reserved = 0;
+
+    return OSDeviceIOCtl(
+        device,
+        OSIOCTLREQUEST_DEVICE_RESET,
+        &reserved,
+        sizeof(uint32_t)
     );
 }

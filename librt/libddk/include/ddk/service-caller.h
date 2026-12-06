@@ -39,4 +39,21 @@ ServiceIsAuthenticatedCaller(
            caller->principal != 0;
 }
 
+/**
+ * @brief Checks whether an authenticated caller holds all of the given
+ * capabilities (os/types/capabilities.h). The kernel captured them with the
+ * message, so they cannot be forged by the caller.
+ * @param caller Request credentials, or NULL for an unauthenticated transport.
+ * @param capabilities The capabilities the request needs.
+ * @return True when the caller is authenticated and holds every one of them.
+ */
+static inline bool
+ServiceCallerHasCapabilities(
+    _In_ const struct gracht_security_context* caller,
+    _In_ uint32_t                              capabilities)
+{
+    return ServiceIsAuthenticatedCaller(caller) &&
+           (caller->capabilities & capabilities) == capabilities;
+}
+
 #endif //!__DDK_SERVICE_CALLER_H__

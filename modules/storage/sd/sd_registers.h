@@ -178,8 +178,16 @@ typedef struct SDSsr {
 } SDSsr_t;
 
 // Values of the access mode group (function group 1) in the switch status.
+// Default speed and high speed are the functions at 3.3 V. At 1.8 V the same
+// numbers name SD UHS timings: 0 is SDR12 and 1 is SDR25, and 2 to 4 exist
+// only there (UHS_*_BUS_SPEED in Linux include/linux/mmc/card.h).
 #define SD_SWITCH_ACCESS_DEFAULT    0U
 #define SD_SWITCH_ACCESS_HIGH_SPEED 1U
+#define SD_SWITCH_ACCESS_SDR12      0U
+#define SD_SWITCH_ACCESS_SDR25      1U
+#define SD_SWITCH_ACCESS_SDR50      2U
+#define SD_SWITCH_ACCESS_SDR104     3U
+#define SD_SWITCH_ACCESS_DDR50      4U
 // Function number the card reports when the asked function cannot be
 // selected (or, after switch mode, was not selected).
 #define SD_SWITCH_FUNCTION_ERROR    0xFU
@@ -202,7 +210,7 @@ typedef struct SDSwitchStatus {
     // when one of the asked functions is wrong.
     uint16_t MaximumCurrentMa;
     // Functions of group 1 the card supports, one bit per function (bit 1
-    // is high speed). Bit 0, default speed, is always set.
+    // is high speed, or SDR25 at 1.8 V). Bit 0, default speed, is always set.
     uint16_t Group1Support;
     // Function of group 1 that the card would select (check mode) or has
     // selected (switch mode). SD_SWITCH_FUNCTION_ERROR when it cannot.

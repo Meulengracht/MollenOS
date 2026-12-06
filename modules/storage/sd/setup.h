@@ -66,6 +66,18 @@ SDSetupSetBus(
     _In_ enum SDBusPower  power);
 
 /**
+ * @brief The clock to ask SetBus for during card identification: 400 kHz
+ * (SD_CARD_SETUP_CLOCK_HZ), or the host's maximum when that is lower.
+ *
+ * @param card Card being set up.
+ * @return The clock in Hz. Zero when the host has no clock rate of 400 kHz
+ *         or below.
+ */
+__EXTERN uint32_t
+SDSetupClockLimit(
+    _In_ const SDCard_t* card);
+
+/**
  * @brief Put the bus in the state that card identification needs: power on,
  * one data line, default timing and the setup clock. The setup clock is the
  * fastest rate the host allows at or below 400 kHz (SD_CARD_SETUP_CLOCK_HZ).
@@ -96,6 +108,19 @@ __EXTERN bool
 SDSetupTimingAllowed(
     _In_ const SDCard_t*  card,
     _In_ enum SDBusTiming timing);
+
+/**
+ * @brief Whether the host must tune its sampling point at the timing the
+ * card runs at now (SDCard_t.Timing): the host lists that timing in
+ * SDHostLimits_t.TuningTimings. The tuning row at the end of each setup
+ * asks this, and sends its tuning request only when the answer is true.
+ *
+ * @param card Card being set up.
+ * @return true when the host needs a tuning request at this timing.
+ */
+__EXTERN bool
+SDSetupTuningNeeded(
+    _In_ const SDCard_t* card);
 
 /**
  * @brief Count the following failures against the switch to a timing. Call
@@ -212,9 +237,9 @@ SDSetupDataClockLimit(
  * @brief Start the data clock step: raise the card clock from the setup rate
  * to the data rate. Bus width and timing stay as the earlier steps set them.
  * The clock is the one SDSetupDataClockLimit gives for timingClockHz. On SD
- * this is the last step, so setup ends successfully when the host applies
- * the clock. On MMC at HS200 only the tuning step follows. At HS400 with
- * enhanced strobe nothing follows, as on SD.
+ * and on MMC only the tuning step follows it, and only at a timing that the
+ * host tunes at (SDSetupTuningNeeded), such as HS200 on MMC or SDR104 on SD.
+ * Otherwise setup ends successfully when the host applies the clock.
  *
  * @param card Card being set up.
  * @param timingClockHz Highest clock of the timing in use, picked by the
@@ -341,9 +366,11 @@ SDSetupWriteProtectStart(
  * SD attempt before an MMC setup), raises MediaGeneration, sets Kind and the
  * signaling voltage, and runs the step table. Setup signals at 3.3 V when
  * the host lists it in SDHostLimits_t.SignalVoltages, and at 1.8 V
- * otherwise. When the sequence ends, the card's State is set and
- * done is called with the result (see SDCardSetupDoneFn). A ready card is
- * logged with one NOTICE line unless the options ask for quiet.
+ * otherwise. So a card that switched to 1.8 V in an earlier setup starts at
+ * 3.3 V again, and the first row of SD setup powers it off with 3.3 V named.
+ * When the sequence ends, the card's State is set and done is called with
+ * the result (see SDCardSetupDoneFn). A ready card is logged with one NOTICE
+ * line unless the options ask for quiet.
  *
  * @param card Card to set up.
  * @param host Host of the slot.

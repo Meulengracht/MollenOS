@@ -66,7 +66,9 @@ __EXTERN oserr_t  SDHCIStandardConfigureBus(_In_ SDHCIController_t* controller, 
  * field. The 64-bit ADMA2 bit and the slot type exist from version 3, and only
  * the version 3 meaning of the 64-bit bit (the 12-byte table entry) is used.
  * Eight data lines are reported when the host says it supports them. Whether
- * the slot is wired for them is up to the slot's board values.
+ * the slot is wired for them is up to the slot's board values. From version
+ * 3 the high capabilities word gives the SD UHS-I modes SDR50, SDR104 and
+ * DDR50 as timings, SDR104 also as MMC HS200, and whether SDR50 needs tuning.
  *
  * @param controller Controller being set up, used for log lines.
  * @param raw Register values as read.

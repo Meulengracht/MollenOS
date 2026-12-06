@@ -31,7 +31,11 @@
  *   command and returns SDStartSubmit(), or does its work without a command
  *   (for example a SetBus call) and returns SDStartNoCommand(), or asks for a
  *   plain wait with SDStartDelay(), or returns SDStartSkip() when the step
- *   does not apply, or SDStartFail() when it cannot run.
+ *   does not apply. Two returns end the sequence with an error:
+ *   SDStartFail() when the host could not do the step's work, and
+ *   SDStartCheckFailed() when the host did its part but what it read shows
+ *   that the card is in the wrong state, such as a data line at the wrong
+ *   level.
  * - Finish runs when the submitted command has completed. It reads the result
  *   and returns an SDVerdict_t, built with one of the SDVerdict* helpers, that
  *   says what happens next: SDVerdictNext() for the next row,
@@ -120,8 +124,11 @@ enum SDStartKind {
     SDStartKindDelay,
     // The step does not apply. Go on with the next step.
     SDStartKindSkip,
-    // The step cannot run. End the sequence with Status.
-    SDStartKindFail
+    // The host could not do the step's work. End the sequence with Status.
+    SDStartKindFail,
+    // The host did its part and the card is not in the state the step
+    // checks for. End the sequence with Status.
+    SDStartKindCheckFailed
 };
 
 /**
@@ -229,7 +236,9 @@ enum SDSequenceFailure {
     // The card had no part in it.
     SDSequenceFailureHost,
     // A command reached the card and failed. The step's Finish returned
-    // SDVerdictFail().
+    // SDVerdictFail(). A step without a command that found the card in the
+    // wrong state (SDStartCheckFailed()) counts here too, because the card
+    // is at fault.
     SDSequenceFailureCommand,
     // A request ended without proof that the hardware stopped using its
     // buffer. The status is the request's own error (OS_EUNKNOWN when it
@@ -382,13 +391,30 @@ SDStartSkip(void)
 }
 
 /**
- * @brief The step cannot run. End the sequence with status and log it.
+ * @brief The host could not do the step's work, for example a SetBus call
+ * failed or the host lacks something the step needs. The card had no part in
+ * it. End the sequence with status and log it. The sequence fails with
+ * SDSequenceFailureHost.
  */
 static inline SDStart_t
 SDStartFail(
     _In_ oserr_t status)
 {
     return (SDStart_t) { .Kind = SDStartKindFail, .DelayUs = 0, .Status = status };
+}
+
+/**
+ * @brief The host did its part, and what it read shows that the card is not
+ * in the state the step checks for, for example a data line the card should
+ * hold low reads high. The card is at fault, as when a Finish function fails
+ * a command. End the sequence with status and log it. The sequence fails with
+ * SDSequenceFailureCommand.
+ */
+static inline SDStart_t
+SDStartCheckFailed(
+    _In_ oserr_t status)
+{
+    return (SDStart_t) { .Kind = SDStartKindCheckFailed, .DelayUs = 0, .Status = status };
 }
 
 /**
