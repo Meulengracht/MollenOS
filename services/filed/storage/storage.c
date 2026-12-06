@@ -25,12 +25,13 @@
 #include <vfs/filesystem.h>
 #include <vfs/interface.h>
 #include <vfs/scope.h>
+#include <vfs/shutdown.h>
 #include <vfs/vfs.h>
 
 #include <ctt_filesystem_service.h>
 #include <sys_storage_service_server.h>
 
-static void __StorageDestroy(struct VFSStorage* storage, unsigned int flags);
+static oserr_t __StorageDestroy(struct VFSStorage* storage, unsigned int flags);
 
 static list_t            g_disks = LIST_INIT;
 static struct usched_mtx g_diskLock;
@@ -348,8 +349,19 @@ void sys_storage_register_invocation(struct gracht_message* message,
     }
 
     // The duplicate check and the append must happen under the same lock, or
-    // two register requests for the same disk could both be listed.
+    // two register requests for the same disk could both be listed. So must
+    // the shutdown check: VFSStorageShutdown takes the disks off the list
+    // under this lock after the shutdown started.
     usched_mtx_lock(&g_diskLock);
+
+    if (VFSShutdownGetState() != VFSShutdownNone) {
+        usched_mtx_unlock(&g_diskLock);
+        VFSShutdownLogRefusal(VFSShutdownRefusedDisk);
+        VFSStorageDelete(storage);
+        __SendRegisterResult(message, driverId, deviceId, OS_EBUSY);
+        return;
+    }
+
     if (__FindRegisteredDisk(driverId, deviceId) != NULL) {
         usched_mtx_unlock(&g_diskLock);
         WARNING("sys_storage_register_invocation driver %u device %u is already registered",
@@ -431,7 +443,7 @@ exit:
 
         TRACE("sys_storage_register_invocation driver %u device %u was unregistered during registration",
               driverId, deviceId);
-        __StorageDestroy(storage, storage->UnregisterFlags);
+        (void)__StorageDestroy(storage, storage->UnregisterFlags);
         return;
     }
 
@@ -444,13 +456,16 @@ exit:
 // Unmounts each filesystem on the storage and disconnects its interface. The
 // filesystems stay in the storage's list. VFSStorageDelete destroys them.
 // flags are the destroy flags (ctt fs_destroy_flags) the interfaces get.
-static void
+// A filesystem that fails is logged and the others go on. Returns the first
+// error, which is OS_EOK when every filesystem came off.
+static oserr_t
 __StorageUnmount(
         _In_ struct VFSStorage* fsStorage,
         _In_ unsigned int       flags)
 {
     element_t* i;
     oserr_t    oserr;
+    oserr_t    firstError = OS_EOK;
 
     usched_mtx_lock(&fsStorage->Lock);
     _foreach(i, &fsStorage->Filesystems) {
@@ -460,29 +475,110 @@ __StorageUnmount(
         oserr = VFSFileSystemUnmount(fileSystem, flags);
         if (oserr != OS_EOK && oserr != OS_ENOTSUPPORTED) {
             WARNING("__StorageUnmount failed to unmount filesystem %u: %u", fileSystem->ID, oserr);
+            if (firstError == OS_EOK) {
+                firstError = oserr;
+            }
         }
 
-        // OS_EBUSY means the filesystem had no connected interface.
+        // OS_EBUSY means the filesystem had no connected interface. Any other
+        // error comes from the filesystem's own Destroy, for example a
+        // flush that failed.
         oserr = VFSFileSystemDisconnectInterface(fileSystem, flags);
         if (oserr != OS_EOK && oserr != OS_EBUSY) {
             WARNING("__StorageUnmount failed to disconnect filesystem %u: %u", fileSystem->ID, oserr);
+            if (firstError == OS_EOK) {
+                firstError = oserr;
+            }
         }
     }
     usched_mtx_unlock(&fsStorage->Lock);
+    return firstError;
 }
 
 // Tears down a storage that is no longer in g_disks. The filesystems are
 // unmounted (which removes their mount directories) and disconnected first.
 // Then the device directory can be removed, as it is empty, and
-// VFSStorageDelete destroys the filesystems and frees the storage.
-static void
+// VFSStorageDelete destroys the filesystems and frees the storage. Returns
+// the first error of the unmount.
+static oserr_t
 __StorageDestroy(
         _In_ struct VFSStorage* storage,
         _In_ unsigned int       flags)
 {
-    __StorageUnmount(storage, flags);
+    oserr_t oserr;
+
+    oserr = __StorageUnmount(storage, flags);
     __StorageRemoveDirectory(storage);
     VFSStorageDelete(storage);
+    return oserr;
+}
+
+oserr_t
+VFSStorageTeardown(
+        _In_ struct VFSStorage* storage,
+        _In_ unsigned int       flags)
+{
+    return __StorageDestroy(storage, flags);
+}
+
+// Takes the next disk to shut down off the list, or returns NULL when none is
+// left. A disk that is still registering is only marked, like an unregister
+// does. Its registration tears it down when it finishes, with flags 0.
+static struct VFSStorage*
+__TakeNextDiskForShutdown(void)
+{
+    struct VFSStorage* next = NULL;
+
+    usched_mtx_lock(&g_diskLock);
+    foreach(i, &g_disks) {
+        struct VFSStorage* disk = i->value;
+        if (disk->UnregisterPending) {
+            continue;
+        }
+
+        if (disk->State == VFSSTORAGE_STATE_INITIALIZING) {
+            disk->UnregisterPending = true;
+            disk->UnregisterFlags = 0;
+            WARNING("VFSStorageShutdown driver %u device %u is still registering, it is unmounted when it finishes",
+                    disk->Protocol.Storage.Device.DriverID, disk->Protocol.Storage.Device.DeviceID);
+            continue;
+        }
+
+        next = disk;
+        break;
+    }
+
+    if (next != NULL && list_remove(&g_disks, &next->ListHeader) != 0) {
+        ERROR("VFSStorageShutdown storage %u was not in the disk list", next->ID);
+    }
+    usched_mtx_unlock(&g_diskLock);
+    return next;
+}
+
+oserr_t
+VFSStorageShutdown(void)
+{
+    struct VFSStorage* storage;
+    oserr_t            firstError = OS_EOK;
+    oserr_t            oserr;
+
+    // The disks come off the list one at a time. The unmount waits for the
+    // filesystem modules, so it runs without the list lock.
+    while ((storage = __TakeNextDiskForShutdown()) != NULL) {
+        uuid_t driverId = storage->Protocol.Storage.Device.DriverID;
+        uuid_t deviceId = storage->Protocol.Storage.Device.DeviceID;
+
+        TRACE("VFSStorageShutdown unmounting driver %u device %u", driverId, deviceId);
+        oserr = __StorageDestroy(storage, 0);
+        if (oserr != OS_EOK) {
+            ERROR("VFSStorageShutdown a filesystem of driver %u device %u failed to unmount: %u",
+                  driverId, deviceId, oserr);
+            if (firstError == OS_EOK) {
+                firstError = oserr;
+            }
+        }
+    }
+    return firstError;
 }
 
 // The destroy flags the filesystems of a disk are unmounted with, from the
@@ -531,6 +627,17 @@ void sys_storage_unregister_invocation(struct gracht_message* message,
     fsStorage = __FindRegisteredDisk(driverId, deviceId);
     if (fsStorage == NULL) {
         usched_mtx_unlock(&g_diskLock);
+
+        // A shutdown takes every disk off the list and unmounts it. A driver
+        // that stops afterwards finds nothing left to unmount, which is what
+        // it asked for.
+        if (VFSShutdownGetState() != VFSShutdownNone) {
+            TRACE("sys_storage_unregister_invocation driver %u device %u, filed is shut down, nothing to unmount",
+                  driverId, deviceId);
+            __SendUnregisterResult(message, driverId, deviceId, OS_EOK);
+            return;
+        }
+        
         WARNING("sys_storage_unregister_invocation no storage registered for driver %u device %u",
                 driverId, deviceId);
         __SendUnregisterResult(message, driverId, deviceId, OS_ENOENT);
@@ -566,5 +673,5 @@ void sys_storage_unregister_invocation(struct gracht_message* message,
     // own device lock while it waits for this result would block those
     // requests, and the unmount would never finish.
     __SendUnregisterResult(message, driverId, deviceId, OS_EOK);
-    __StorageDestroy(fsStorage, destroyFlags);
+    (void)__StorageDestroy(fsStorage, destroyFlags);
 }

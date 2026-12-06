@@ -1159,11 +1159,10 @@ error_exit:
 // changes after FsInitialize. When filed sets CTT_FS_DESTROY_FLAGS_STORAGE_GONE
 // the disk is already gone, so the flush is skipped and nothing is sent to it.
 // A failed flush is logged and the teardown goes on: the mount must be freed
-// anyway.
-// OS_EOK is returned then, because the mount is gone. filed only logs a
-// Destroy error and releases the interface in any case
-// (VFSFileSystemDisconnectInterface in services/filed/filesystem.c), so the
-// error would only be logged a second time.
+// anyway. The flush error is returned after the free, so a shutdown can
+// report that data may not be on the disk (sys_file shutdown). filed
+// releases the interface whatever Destroy returns
+// (VFSFileSystemDisconnectInterface in services/filed/filesystem.c).
 //
 // The lock is normally free after the flush. If it is not, an operation is
 // still running and would use the mount after it was freed. The mount is
@@ -1178,7 +1177,7 @@ FsDestroy(
         _In_ unsigned int  unmountFlags)
 {
     FileSystemMFS_t* fileSystem = instanceData;
-    oserr_t          oserr;
+    oserr_t          flushStatus = OS_EOK;
 
     if (instanceData == NULL) {
         return OS_EINVALPARAMS;
@@ -1187,9 +1186,9 @@ FsDestroy(
     if (unmountFlags & CTT_FS_DESTROY_FLAGS_STORAGE_GONE) {
         TRACE("FsDestroy the storage is gone, it is not flushed");
     } else {
-        oserr = FSStorageFlush(&fileSystem->Storage);
-        if (oserr != OS_EOK) {
-            WARNING("FsDestroy failed to flush the storage, unmounting anyway: %u", oserr);
+        flushStatus = FSStorageFlush(&fileSystem->Storage);
+        if (flushStatus != OS_EOK) {
+            WARNING("FsDestroy failed to flush the storage, unmounting anyway: %u", flushStatus);
         }
     }
 
@@ -1200,5 +1199,5 @@ FsDestroy(
 
     usched_mtx_unlock(&fileSystem->Lock);
     __FileSystemMFSDelete(fileSystem);
-    return OS_EOK;
+    return flushStatus;
 }

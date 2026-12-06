@@ -22,6 +22,7 @@
 #include <vfs/filesystem.h>
 #include <vfs/interface.h>
 #include <vfs/scope.h>
+#include <vfs/shutdown.h>
 #include <vfs/storage.h>
 #include <vfs/vfs.h>
 #include <stdlib.h>
@@ -42,8 +43,10 @@ void ServiceInitialize(
         exit(-1);
     }
     VFSStorageStartup();
+    VFSFileMountsStartup();
     VFSFileSystemStartup();
     VFSScopeStartup();
+    VFSShutdownStartup();
 
     oserr = VFSInterfaceStartup();
     if (oserr != OS_EOK) {

@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The stage requests of a platform device: DevicePrepare, DeviceStart and
- * DeviceStop.
+ * DeviceStop, and the reset of a prepared device.
  *
  * The dependency layer acquires and releases the dependencies of a device
  * (dependency/consumer/prepare.c). This file adds what only the platform bus
@@ -92,6 +92,31 @@ PlatformDeviceSetStage(
 
     // DmConsumerSetStage logs its own failures.
     return DmConsumerSetStage(&entry->Consumer, principal, stage, &checks);
+}
+
+oserr_t
+PlatformDeviceReset(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    const void*           buffer,
+    _In_    size_t                length)
+{
+    oserr_t status;
+
+    if (buffer == NULL || length != sizeof(uint32_t) || *(const uint32_t*)buffer != 0) {
+        ERROR("PlatformDeviceReset: node %u reset request has an invalid argument (length %zu) (%u)",
+              entry->Firmware.FirmwareNode, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    // No idle check on purpose: a device keeps its DMA context and its
+    // interrupt lines over a reset. The stop path keeps its own check.
+    status = DmConsumerReset(&entry->Consumer, principal);
+    if (status != OS_EOK) {
+        WARNING("PlatformDeviceReset: node %u reset failed (%u)", entry->Firmware.FirmwareNode, status);
+        return status;
+    }
+    return OS_EOK;
 }
 
 void

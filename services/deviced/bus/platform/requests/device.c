@@ -247,8 +247,9 @@ __PlatformController(
     return OS_EOK;
 }
 
-// Runs a request that reaches the dependency layer: a stage change, a clock,
-// supply or controller request, or a PHY reset, which checks the stage. The
+// Runs a request that reaches the dependency layer: a stage change, a device
+// reset, a clock, supply or controller request, or a PHY reset, which checks
+// the stage. The
 // dependency lock is held for the request. Afterwards, controllers that
 // ended and have no users left are freed.
 static oserr_t
@@ -274,6 +275,9 @@ __PlatformDependencyRequest(
             break;
         case OSIOCTLREQUEST_DEVICE_SET_STAGE:
             status = __PlatformSetStage(entry, principal, buffer, length);
+            break;
+        case OSIOCTLREQUEST_DEVICE_RESET:
+            status = PlatformDeviceReset(entry, principal, buffer, length);
             break;
         // The two controller requests.
         default:
@@ -314,6 +318,7 @@ __PlatformRequest(
         case OSIOCTLREQUEST_CLOCK_RATE:
         case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
         case OSIOCTLREQUEST_DEVICE_SET_STAGE:
+        case OSIOCTLREQUEST_DEVICE_RESET:
         case OSIOCTLREQUEST_CONTROLLER_ENABLE:
         case OSIOCTLREQUEST_CONTROLLER_DISABLE:
             return __PlatformDependencyRequest(entry, principal, request, buffer, length);

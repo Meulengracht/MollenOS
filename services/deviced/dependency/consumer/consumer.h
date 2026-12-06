@@ -273,6 +273,38 @@ DmConsumerRelease(
     _InOut_ struct DmDependencyConsumer* consumer);
 
 /**
+ * @brief Reset a prepared device for the process that prepared it. Only the
+ * reset entries of the device's own node change. Resets that a parent bus or
+ * a linked node names stay held. Each is released through its owner, in
+ * the reverse of the order DevicePrepare acquired them, and then acquired
+ * again in that order. Power domains, supplies, clocks, pin states and PHYs
+ * stay held. The bus is not asked whether DMA or interrupts are in use, so a
+ * device keeps them over a reset.
+ *
+ * Failures:
+ * - A failed release leaves that entry holding its token. The entries
+ *   released before it stay released.
+ * - A failed acquire leaves that entry and the ones after it released. The
+ *   entries before it are held again.
+ * In both cases the device stays in the resetting state, which only accepts
+ * another reset or DeviceStop. Another reset releases every reset entry that
+ * still holds a token and then acquires every released one. DeviceStop skips
+ * released entries, so no token is released twice.
+ * Needs the dependency lock as well as the lock of the consumer's bus.
+ *
+ * @param consumer Device to reset.
+ * @param principal Verified nonzero process identity.
+ * @return OS_EOK, OS_EBUSY when the device is not prepared, OS_EPERMISSIONS
+ *         for another process than the one that prepared it,
+ *         OS_ENOTSUPPORTED when the device's own node has no reset entry with
+ *         an owner, or the error of an owner.
+ */
+__EXTERN oserr_t
+DmConsumerReset(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal);
+
+/**
  * @brief Check whether all device dependencies are ready.
  * Needs only the lock of the consumer's bus.
  *

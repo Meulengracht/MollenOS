@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vfs/scope.h>
+#include <vfs/shutdown.h>
 #include <vfs/stat.h>
 #include <vfs/vfs.h>
 
@@ -836,6 +837,17 @@ void sys_file_ststat_path_invocation(struct gracht_message* message, const uuid_
         to_sys_disk_descriptor_ddk(&stats, &gdescriptor);
     }
     sys_file_ststat_path_response(message, oserr, &gdescriptor);
+}
+
+// The first step of a system shutdown. The answer comes once every
+// filesystem is unmounted, see VFSShutdown.
+void sys_file_shutdown_invocation(struct gracht_message* message)
+{
+    oserr_t oserr;
+    TRACE("sys_file_shutdown_invocation()");
+
+    oserr = VFSShutdown(gracht_server_get_security_context(message));
+    sys_file_shutdown_response(message, oserr);
 }
 
 void sys_mount_mount_invocation(struct gracht_message* message, const uuid_t processId,

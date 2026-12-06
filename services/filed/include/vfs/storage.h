@@ -25,6 +25,7 @@
 #include <os/usched/mutex.h>
 
 struct FileSystem;
+struct VFS;
 
 #define __FILEMANAGER_MAXDISKS 64
 
@@ -96,6 +97,63 @@ struct VFSStorage {
  * Initializes the storage subsystem of the VFS manager
  */
 extern void VFSStorageStartup(void);
+
+/**
+ * @brief Unmounts every filesystem of a storage that is on no list any more,
+ * removes its /storage/<Serial> directory and frees it.
+ * @param storage The storage. It is freed when this returns.
+ * @param flags The destroy flags (ctt fs_destroy_flags) of the filesystems.
+ *              0 is a normal unmount, which flushes them.
+ * @return The first error of a filesystem that did not unmount, or OS_EOK.
+ *         The others are unmounted anyway.
+ */
+extern oserr_t
+VFSStorageTeardown(
+        _In_ struct VFSStorage* storage,
+        _In_ unsigned int       flags);
+
+/**
+ * @brief The disk part of a shutdown: takes every disk off the disk list and
+ * unmounts its filesystems with flags 0. A disk that is still registering is
+ * unmounted by its registration when it finishes. Call after the shutdown
+ * state left VFSShutdownNone, so no new disk is listed.
+ * @return The first error of a filesystem, or OS_EOK.
+ */
+extern oserr_t
+VFSStorageShutdown(void);
+
+/**
+ * @brief Initializes the list of file-backed mounts. Called once when filed
+ * starts.
+ */
+extern void VFSFileMountsStartup(void);
+
+/**
+ * @brief Records a file-backed mount, so a shutdown can unmount it. The
+ * record keeps the handles the mount opened in the caller's scope.
+ * @param scope The scope that opened both handles.
+ * @param atHandle The directory the filesystem is mounted on.
+ * @param fileHandle The image file the storage reads.
+ * @param storage The file-backed storage.
+ * @return OS_EOK, OS_EOOM, or OS_EBUSY when a shutdown started. The caller
+ *         then undoes the mount.
+ */
+extern oserr_t
+VFSFileMountAdd(
+        _In_ struct VFS*        scope,
+        _In_ uuid_t             atHandle,
+        _In_ uuid_t             fileHandle,
+        _In_ struct VFSStorage* storage);
+
+/**
+ * @brief The file-backed part of a shutdown: unmounts every recorded
+ * file-backed mount with flags 0, newest first, as a newer one may sit on an
+ * older one, then closes the handles it held. Call after the shutdown state
+ * left VFSShutdownNone, so no new mount is recorded.
+ * @return The first error, or OS_EOK.
+ */
+extern oserr_t
+VFSFileMountsShutdown(void);
 
 /**
  * @brief

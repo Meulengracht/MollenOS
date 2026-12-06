@@ -84,6 +84,22 @@ service file : message {
     func ststat(uuid_t processId, uuid_t fileHandle) : (oserr_t result, disk_descriptor descriptor) = 25;
     func ststat_path(uuid_t processId, string filePath, int followLinks) : (oserr_t result, disk_descriptor descriptor) = 26;
     func realpath(string path, int followLinks) : (oserr_t result, string resolved) = 27;
+
+    // The first step of a system shutdown.
+    // filed stops taking new mounts and new disks, then unmounts every
+    // filesystem with a normal unmount, which flushes it: the file-backed
+    // mounts first, as they sit on other filesystems, then the filesystems of
+    // every disk. Open files are closed by the unmount. filed answers once all
+    // of them are gone. Only a caller with the POWER_CONTROL capability may
+    // ask, which is the power service.
+    // Results:
+    //   OS_EOK          every filesystem is unmounted, or a shutdown finished
+    //                   before.
+    //   OS_EBUSY        a shutdown is running.
+    //   OS_EPERMISSIONS the caller does not hold POWER_CONTROL.
+    //   Another error   the first error of a filesystem that could not be
+    //                   unmounted or flushed. The others are still unmounted.
+    func shutdown() : (oserr_t result) = 29;
     
     // Service should also provide an async interface that communicates with events
     // transfer_async, and transfer_status

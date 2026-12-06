@@ -24,6 +24,10 @@
  *
  * The bus of the device knows what else uses it, such as DMA grants and
  * interrupt sources. It passes its checks in struct DmConsumerStageChecks.
+ *
+ * DmConsumerReset resets a prepared device by releasing only its reset
+ * entries and acquiring them again. See its documentation in consumer.h for
+ * what a failure leaves behind.
  */
 
 #include <ddk/utils.h>
@@ -33,15 +37,30 @@
 #include <dependency/owners.h>
 
 /**
+ * @brief Whether a prepared dependency holds a token.
+ */
+enum __PreparedDependencyState {
+    // Acquire returned Token, and Release has not consumed it. A zeroed
+    // record starts here, and DevicePrepare only adds held dependencies.
+    __PreparedDependencyHeld = 0,
+    // A device reset released this reset entry and could not acquire it
+    // again yet. Token is not valid, and the owner's user count no longer
+    // counts it. DeviceStop skips it, and the next reset acquires it.
+    __PreparedDependencyReleased
+};
+
+/**
  * @brief One dependency that a device holds: its owner, and the token that
  * the owner's Acquire returned. Release receives the token when setup is undone.
  * PlanIndex is the entry's position in the device's dependency plan, which
- * the optional operations use to select a dependency.
+ * the optional operations use to select a dependency. State says whether
+ * Token is valid.
  */
 struct __PreparedDependency {
-    struct DmDependencyOwner* Owner;
-    void*                     Token;
-    uint32_t                  PlanIndex;
+    struct DmDependencyOwner*      Owner;
+    void*                          Token;
+    uint32_t                       PlanIndex;
+    enum __PreparedDependencyState State;
 };
 
 /**
@@ -52,14 +71,20 @@ enum DmPreparationState {
     // part way, or a release failed and waits for a retry.
     DmPreparationPartial,
     // Every dependency of the plan is acquired, so the device is prepared.
-    DmPreparationComplete
+    DmPreparationComplete,
+    // The device was prepared, and a reset (DmConsumerReset) failed part way.
+    // Some reset entries are released and wait to be acquired again. Every
+    // other dependency is still held. Only another reset or DeviceStop is
+    // accepted until the reset completes.
+    DmPreparationResetting
 };
 
 /**
  * @brief Tracks one process's device preparation, including partial setup.
  * Count covers the acquired dependencies in setup order. State becomes
  * DmPreparationComplete only after every dependency is acquired. If
- * cleanup fails, keep the remaining tokens for retry.
+ * cleanup fails, keep the remaining tokens for retry. A reset that failed
+ * part way leaves State at DmPreparationResetting.
  */
 struct DmPreparation {
     uuid_t                      Principal;
@@ -82,6 +107,13 @@ DmConsumerRelease(
     preparation->State = DmPreparationPartial;
     while (preparation->Count) {
         prepared = &preparation->Dependencies[preparation->Count - 1];
+
+        // A reset entry that a failed reset released holds no token, and its
+        // owner no longer counts it.
+        if (prepared->State == __PreparedDependencyReleased) {
+            preparation->Count--;
+            continue;
+        }
 
         status = prepared->Owner->Operations->Release(
             prepared->Owner->Context,
@@ -169,6 +201,7 @@ __PrepareAcquire(
     prepared = &preparation->Dependencies[preparation->Count];
     prepared->Owner = owner;
     prepared->PlanIndex = index;
+    prepared->State = __PreparedDependencyHeld;
     // Several entries can have the same owner. Earlier entries in this
     // loop may have increased its user count since the initial checks.
     if (owner->Users == UINT32_MAX) {
@@ -396,6 +429,157 @@ DmConsumerSetStage(
     if (status != OS_EOK) {
         return status;
     }
+    return OS_EOK;
+}
+
+// Tells whether a prepared dependency is a reset line of the device's own
+// node. Resets that a parent bus or a linked node names are left alone,
+// because other devices may depend on them.
+static int
+__IsOwnReset(
+    _In_ const struct DmDependencyConsumer* consumer,
+    _In_ const struct __PreparedDependency* prepared)
+{
+    const struct FdtPlatformDependency* dependency = &consumer->Plan[prepared->PlanIndex];
+
+    return dependency->Kind == FdtPlatformReset && dependency->Consumer == consumer->Node;
+}
+
+// Releases the reset entries of a reset, from the last acquired to the first.
+// An entry that an earlier, failed reset already released is skipped. On
+// failure the entry keeps its token, and the entries released before it stay
+// released.
+static oserr_t
+__ResetRelease(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _InOut_ struct DmPreparation*        preparation)
+{
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
+
+    for (uint32_t i = preparation->Count; i > 0; i--) {
+        prepared = &preparation->Dependencies[i - 1];
+        if (!__IsOwnReset(consumer, prepared) ||
+            prepared->State != __PreparedDependencyHeld) {
+            continue;
+        }
+
+        status = prepared->Owner->Operations->Release(
+            prepared->Owner->Context,
+            prepared->Token
+        );
+        if (status != OS_EOK) {
+            ERROR("__ResetRelease: node %u reset %u node %u could not be released (%u)",
+                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);
+            return status;
+        }
+        prepared->Owner->Users--;
+        prepared->Token = NULL;
+        prepared->State = __PreparedDependencyReleased;
+    }
+    return OS_EOK;
+}
+
+// Acquires the released reset entries of a reset again, from the first
+// acquired to the last. On failure the entries before it are held again, and
+// it and the entries after it stay released. DmConsumerReset calls this only
+// after __ResetRelease succeeded, so every reset entry of the device is
+// released by then. The state is still checked, so an entry that holds a
+// token is never acquired a second time.
+static oserr_t
+__ResetAcquire(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _InOut_ struct DmPreparation*        preparation)
+{
+    struct __PreparedDependency* prepared;
+    void*                        token;
+    oserr_t                      status;
+
+    for (uint32_t i = 0; i < preparation->Count; i++) {
+        prepared = &preparation->Dependencies[i];
+        if (!__IsOwnReset(consumer, prepared) ||
+            prepared->State != __PreparedDependencyReleased) {
+            continue;
+        }
+
+        if (prepared->Owner->Users == UINT32_MAX) {
+            ERROR("__ResetAcquire: node %u reset %u node %u user count overflow (%u)",
+                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, OS_EOVERFLOW);
+            return OS_EOVERFLOW;
+        }
+
+        status = prepared->Owner->Operations->Acquire(
+            prepared->Owner->Context,
+            &consumer->Plan[prepared->PlanIndex],
+            &token
+        );
+        if (status != OS_EOK) {
+            ERROR("__ResetAcquire: node %u reset %u node %u could not be acquired again (%u)",
+                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);
+            return status;
+        }
+        prepared->Owner->Users++;
+        prepared->Token = token;
+        prepared->State = __PreparedDependencyHeld;
+    }
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Check that the caller prepared the device, and that its own node has a
+//    reset entry.
+// 2. Mark the preparation as resetting, so other requests wait for the end.
+// 3. Release the reset entries, last acquired first (__ResetRelease).
+// 4. Acquire them again, first acquired first (__ResetAcquire).
+// 5. Mark the preparation complete again.
+// Nothing else of the preparation is touched, and the bus is not asked
+// whether DMA or interrupts are in use: the device keeps them over a reset.
+oserr_t
+DmConsumerReset(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal)
+{
+    struct DmPreparation* preparation = consumer->Preparation;
+    uint32_t              resets = 0;
+    oserr_t               status;
+
+    if (preparation == NULL ||
+        (preparation->State != DmPreparationComplete && preparation->State != DmPreparationResetting)) {
+        WARNING("DmConsumerReset: node %u reset refused before preparation (%u)",
+                consumer->Node, OS_EBUSY);
+        return OS_EBUSY;
+    }
+
+    if (preparation->Principal != principal) {
+        ERROR("DmConsumerReset: node %u reset refused, another process prepared the device (%u)",
+              consumer->Node, OS_EPERMISSIONS);
+        return OS_EPERMISSIONS;
+    }
+
+    for (uint32_t i = 0; i < preparation->Count; i++) {
+        if (__IsOwnReset(consumer, &preparation->Dependencies[i])) {
+            resets++;
+        }
+    }
+
+    if (resets == 0) {
+        WARNING("DmConsumerReset: node %u names no reset that deviced can switch (%u)",
+                consumer->Node, OS_ENOTSUPPORTED);
+        return OS_ENOTSUPPORTED;
+    }
+
+    preparation->State = DmPreparationResetting;
+    status = __ResetRelease(consumer, preparation);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __ResetAcquire(consumer, preparation);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    preparation->State = DmPreparationComplete;
     return OS_EOK;
 }
 

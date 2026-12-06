@@ -12,6 +12,7 @@ set (SERVICE_HEADERS
         include/vfs/gpt.h
         include/vfs/mbr.h
         include/vfs/scope.h
+        include/vfs/shutdown.h
         include/vfs/storage.h
         include/vfs/vfs.h
 )
@@ -23,6 +24,7 @@ set (SERVICE_SOURCES
         storage/layouts/detect.c
         storage/layouts/mbr.c
         storage/layouts/gpt.c
+        storage/file_mounts.c
         storage/storage.c
         storage/storage_device.c
         storage/storage_file.c
@@ -34,6 +36,7 @@ set (SERVICE_SOURCES
         main.c
         mount.c
         scope.c
+        shutdown.c
 )
 
 set (ADDITONAL_SOURCES

@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The stage requests of a platform device: DevicePrepare, DeviceStart and
- * DeviceStop. See prepare.c.
+ * DeviceStop, and the reset of a prepared device. See prepare.c.
  */
 
 #ifndef __DEVICED_PLATFORM_REQUESTS_PREPARE_H__
@@ -41,6 +41,26 @@ PlatformDeviceSetStage(
     _InOut_ struct PlatformEntry* entry,
     _In_    uuid_t                principal,
     _In_    enum DeviceStage      stage);
+
+/**
+ * @brief Handle OSIOCTLREQUEST_DEVICE_RESET: release the reset lines of the
+ * device's own node and acquire them again (DmConsumerReset). DMA and
+ * interrupts in use do not stop it. Needs the dependency lock as well as
+ * Bus->Lock.
+ *
+ * @param entry Native device.
+ * @param principal Verified nonzero process identity.
+ * @param buffer One uint32_t that must be zero.
+ * @param length Must be sizeof(uint32_t).
+ * @return OS_EOK, OS_EINVALPARAMS for a bad argument, or the result of
+ *         DmConsumerReset.
+ */
+__EXTERN oserr_t
+PlatformDeviceReset(
+    _InOut_ struct PlatformEntry* entry,
+    _In_    uuid_t                principal,
+    _In_    const void*           buffer,
+    _In_    size_t                length);
 
 /**
  * @brief Check whether device setup or interrupt allocations prevent removal.

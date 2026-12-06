@@ -27,6 +27,7 @@
 #include <vfs/filesystem.h>
 #include <vfs/interface.h>
 #include <vfs/scope.h>
+#include <vfs/shutdown.h>
 #include <vfs/storage.h>
 #include <vfs/vfs.h>
 #include <stdlib.h>
@@ -235,6 +236,17 @@ static oserr_t __MountFile(
     if (oserr != OS_EOK) {
         VFSStorageDelete(storage);
         (void)VFSNodeClose(vfs, handle);
+        return oserr;
+    }
+
+    // A shutdown needs the record to find and unmount this mount. If one
+    // started during the mount, the mount is undone again.
+    oserr = VFSFileMountAdd(vfs, atHandle, handle, storage);
+    if (oserr != OS_EOK) {
+        WARNING("__MountFile failed to record the mount of %s: %u, undoing it", cpath, oserr);
+        (void)VFSNodeUnmount(vfs, atHandle);
+        (void)VFSStorageTeardown(storage, 0);
+        (void)VFSNodeClose(vfs, handle);
     }
     return oserr;
 }
@@ -301,6 +313,14 @@ Mount(
 {
     uuid_t  atHandle = UUID_INVALID;
     oserr_t oserr;
+
+    // A shutdown unmounts everything, so nothing new is mounted once it
+    // started. A mount that is already running is checked again when it is
+    // recorded (__MountFile).
+    if (VFSShutdownGetState() != VFSShutdownNone) {
+        VFSShutdownLogRefusal(VFSShutdownRefusedMount);
+        return OS_EBUSY;
+    }
 
     // Get a handle on the directory we are mounting on top of. This directory
     // must exist for the length of the mount.
