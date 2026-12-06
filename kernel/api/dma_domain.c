@@ -215,6 +215,42 @@ __DiscardCreatedDomain(
     }
 }
 
+// Logs a domain that was created and connected. The boot test
+// (testing/virtio_boot.py) reads these lines, so keep the format stable. The
+// first line describes the domain. Then one line follows for each requester,
+// with the hardware ID it resolved to, and one line for each device. Every
+// line names the domain ID, so the lines of one domain can be matched. The
+// device address range is the part of the address space that addresses are
+// handed out from (Bounds). The limit is the highest device address that any
+// member may use.
+static void
+__LogCreatedDomain(
+    _In_ const __DomainCreateWork_t* work,
+    _In_ uint64_t                    id,
+    _In_ uuid_t                      managerID,
+    _In_ const DMAIOMMUUnit_t*       unit)
+{
+    const OSDmaDomainParameters_t* parameters = &work->Parameters;
+
+    DEBUG("__LogCreatedDomain: domain %llu of manager %u on IOMMU unit %p: device addresses 0x%llx-0x%llx, "
+          "limit 0x%llx, requesters %u, devices %u",
+          (unsigned long long)id, managerID, (const void*)unit,
+          (unsigned long long)work->Layout.Bounds.First, (unsigned long long)work->Layout.Bounds.Last,
+          (unsigned long long)work->Layout.AddressLimit,
+          parameters->RequesterCount, parameters->DeviceCount);
+    
+    for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
+        DEBUG("__LogCreatedDomain: domain %llu requester %u:%04x has hardware ID 0x%x",
+              (unsigned long long)id, parameters->Requesters[i].Segment, parameters->Requesters[i].Id,
+              work->HardwareIDs[i]);
+    }
+
+    for (uint32_t i = 0; i < parameters->DeviceCount; i++) {
+        DEBUG("__LogCreatedDomain: domain %llu serves device %u",
+              (unsigned long long)id, parameters->Devices[i]);
+    }
+}
+
 oserr_t
 ScDmaDomainCreate(
     _In_  uuid_t                         managerID,
@@ -239,6 +275,7 @@ ScDmaDomainCreate(
     // 5. Connect it, so the unit translates for its hardware IDs.
     // 6. Copy the ID out.
     // 7. End this call, so other calls can use the domain.
+    // 8. Log the domain, its requesters and its devices.
     // A failure in step 5 or 6 destroys the domain again.
     status = DMAManagerReference(managerID, &manager);
     if (status != OS_EOK) {
@@ -341,8 +378,7 @@ ScDmaDomainCreate(
               (unsigned long long)id.Value, status);
         goto exit;
     }
-    TRACE("ScDmaDomainCreate: domain %llu of manager %u connected",
-          (unsigned long long)id.Value, managerID);
+    __LogCreatedDomain(work, id.Value, managerID, unit);
 
 exit:
     kfree(work);
