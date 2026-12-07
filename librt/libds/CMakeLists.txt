@@ -8,6 +8,7 @@ set (LIBDS_SRCS
     list.c
     queue.c
     rbtree.c
+    sparse_array.c
     streambuffer.c
 )
 
