@@ -33,6 +33,7 @@
 #include <os/types/interrupt.h>
 #include <deviceio.h>
 #include <debug.h>
+#include <ds/sparse_array.h>
 #include <heap.h>
 #include <handles/global.h>
 #include <memoryspace.h>
@@ -45,6 +46,7 @@
 
 // All handlers sharing one interrupt table slot, plus the counts used to decide
 // whether the slot can be reserved and whether hardware delivery is needed.
+// The entry is 24 bytes with 64-bit pointers and 16 bytes on i386.
 typedef struct InterruptTableEntry {
     _Atomic(SystemInterrupt_t*) Descriptor;
     int                         Penalty;
@@ -52,9 +54,33 @@ typedef struct InterruptTableEntry {
     unsigned int                EnabledCount;
 } InterruptTableEntry_t;
 
-static InterruptTableEntry_t g_interruptTable[MAX_SUPPORTED_INTERRUPTS] = { { 0 } };
-static Spinlock_t            g_interruptTableLock                       = OS_SPINLOCK_INIT;
-static _Atomic(uuid_t)       g_nextInterruptId                          = 0;
+_Static_assert(sizeof(InterruptTableEntry_t) % SPARSE_ARRAY_ALIGNMENT == 0,
+               "interrupt table entries must keep every entry 8-byte aligned in a leaf");
+
+// Interrupt IDs keep the table index in their low 16 bits, and group handles
+// keep INTERRUPT_GROUP_TAG there. No table index may reach the tag.
+_Static_assert(MAX_SUPPORTED_INTERRUPTS <= INTERRUPT_GROUP_TAG,
+               "table indexes must stay below the interrupt group tag");
+
+// The table is a sparse array of MAX_SUPPORTED_INTERRUPTS entries, indexed by
+// the table index of an interrupt. Each leaf holds 256 entries. Leaf 0 is
+// static, so the first 256 indices (all of them on x86) never allocate.
+// Other leaves are allocated on first reservation and kept until reboot, so
+// an entry address never changes once it exists.
+// Access rules:
+// - Interrupt handlers and code holding g_interruptTableLock only call
+//   sparse_array_lookup. A missing leaf reads as a zeroed entry: no
+//   descriptor, penalty 0, not sharable, enabled count 0.
+// - Code that writes an entry calls __ReserveTableEntry before taking the
+//   lock, as a missing leaf is allocated there.
+#define __INTERRUPT_LEAF_ENTRIES 256U
+#define __INTERRUPT_LEAF_COUNT   ((MAX_SUPPORTED_INTERRUPTS + __INTERRUPT_LEAF_ENTRIES - 1U) / __INTERRUPT_LEAF_ENTRIES)
+
+static sparse_array_t        g_interruptTable;
+static sparse_array_leaf_t   g_interruptTableLeaves[__INTERRUPT_LEAF_COUNT];
+static _Alignas(SPARSE_ARRAY_ALIGNMENT) InterruptTableEntry_t g_interruptTableFirstLeaf[__INTERRUPT_LEAF_ENTRIES];
+static Spinlock_t            g_interruptTableLock = OS_SPINLOCK_INIT;
+static _Atomic(uuid_t)       g_nextInterruptId    = 0;
 
 /*
  * Count interrupt handlers walking the table so they do not need its lock.
@@ -92,16 +118,88 @@ InterruptRetire(
     g_retiredInterrupts = Entry;
 }
 
+oserr_t
+InterruptTableConstruct(void)
+{
+    // Runs once during boot, before any interrupt is reserved. Until then
+    // the zeroed array has no capacity, and every lookup returns NULL.
+    if (sparse_array_construct_static(
+            &g_interruptTable,
+            sizeof(InterruptTableEntry_t),
+            __INTERRUPT_LEAF_ENTRIES,
+            MAX_SUPPORTED_INTERRUPTS,
+            g_interruptTableLeaves,
+            __INTERRUPT_LEAF_COUNT) != 0) {
+        ERROR("InterruptTableConstruct: constructing the table of %u entries failed",
+              (unsigned int)MAX_SUPPORTED_INTERRUPTS);
+        return OS_EINVALPARAMS;
+    }
+
+    if (sparse_array_set(&g_interruptTable, 0, g_interruptTableFirstLeaf) != 0) {
+        ERROR("InterruptTableConstruct: installing the static first leaf failed");
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+// Returns the table entry at index, allocating its leaf when it is missing.
+// This is the one place that checks a table index against the table size.
+// May allocate, so never call it from interrupt context or while holding
+// g_interruptTableLock.
+static oserr_t
+__ReserveTableEntry(
+    _In_  uuid_t                  index,
+    _Out_ InterruptTableEntry_t** slotOut)
+{
+    void* element;
+
+    if (index >= MAX_SUPPORTED_INTERRUPTS) {
+        ERROR("__ReserveTableEntry: invalid table index %u", index);
+        return OS_EINVALPARAMS;
+    }
+
+    // With a valid index, the only way the reserve can fail is a failed leaf
+    // allocation.
+    if (sparse_array_reserve(&g_interruptTable, index, &element) != 0) {
+        ERROR("__ReserveTableEntry: allocating the leaf of table index %u failed", index);
+        return OS_EOOM;
+    }
+    *slotOut = element;
+    return OS_EOK;
+}
+
+// Returns the table entry of a reservation that is linked into the table.
+// Its leaf was reserved before the link was made, so NULL means the table is
+// broken. That is logged and asserted, and callers stop with an error.
+static InterruptTableEntry_t*
+__GetLinkedTableEntry(
+    _In_ uuid_t id)
+{
+    InterruptTableEntry_t* slot = sparse_array_lookup(&g_interruptTable, LOWORD(id));
+
+    if (slot == NULL) {
+        ERROR("__GetLinkedTableEntry: id %u has no table entry", id);
+    }
+    assert(slot != NULL);
+    return slot;
+}
+
 // Must be called with g_interruptTableLock held.
 static void
 InterruptReleasePenaltyLocked(
         _In_ SystemInterrupt_t* Entry)
 {
-    InterruptTableEntry_t* tableEntry = &g_interruptTable[LOWORD(Entry->Id)];
+    InterruptTableEntry_t* tableEntry;
 
     if (!Entry->HasPenalty) {
         return;
     }
+
+    tableEntry = __GetLinkedTableEntry(Entry->Id);
+    if (tableEntry == NULL) {
+        return;
+    }
+
     Entry->HasPenalty = 0;
     if (tableEntry->Penalty > 0) {
         tableEntry->Penalty--;
@@ -167,13 +265,22 @@ oserr_t
 InterruptIncreasePenalty(
     _In_ int Source)
 {
+    InterruptTableEntry_t* slot;
+    oserr_t                status;
+
     // The source must be a valid table index.
     if (Source < 0 || Source >= MAX_SUPPORTED_INTERRUPTS) {
         WARNING("InterruptIncreasePenalty: invalid source %d", Source);
         return INTERRUPT_NONE;
     }
+
+    status = __ReserveTableEntry((uuid_t)Source, &slot);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     SpinlockAcquireIrq(&g_interruptTableLock);
-    g_interruptTable[Source].Penalty++;
+    slot->Penalty++;
     SpinlockReleaseIrq(&g_interruptTableLock);
     return OS_EOK;
 }
@@ -182,13 +289,24 @@ oserr_t
 InterruptDecreasePenalty(
     _In_ int Source)
 {
+    InterruptTableEntry_t* slot;
+    oserr_t                status;
+
     // The source must be a valid table index.
     if (Source < 0 || Source >= MAX_SUPPORTED_INTERRUPTS) {
         WARNING("InterruptDecreasePenalty: invalid source %d", Source);
         return INTERRUPT_NONE;
     }
+
+    // Reserve rather than look up, so a decrease on an entry that was never
+    // used behaves as it did with a static table.
+    status = __ReserveTableEntry((uuid_t)Source, &slot);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     SpinlockAcquireIrq(&g_interruptTableLock);
-    g_interruptTable[Source].Penalty--;
+    slot->Penalty--;
     SpinlockReleaseIrq(&g_interruptTableLock);
     return OS_EOK;
 }
@@ -197,7 +315,8 @@ int
 InterruptGetPenalty(
     _In_ int Source)
 {
-    int penalty;
+    InterruptTableEntry_t* slot;
+    int                    penalty = 0;
 
     // The source must be a valid table index.
     if (Source < 0 || Source >= MAX_SUPPORTED_INTERRUPTS) {
@@ -205,10 +324,14 @@ InterruptGetPenalty(
         return INTERRUPT_NONE;
     }
 
+    // A missing leaf means penalty 0, which any caller may use.
     SpinlockAcquireIrq(&g_interruptTableLock);
-    penalty = g_interruptTable[Source].Penalty;
-    if (g_interruptTable[Source].Sharable == 0 && penalty > 0) {
-        penalty = INTERRUPT_NONE;
+    slot = sparse_array_lookup(&g_interruptTable, (size_t)Source);
+    if (slot != NULL) {
+        penalty = slot->Penalty;
+        if (slot->Sharable == 0 && penalty > 0) {
+            penalty = INTERRUPT_NONE;
+        }
     }
     SpinlockReleaseIrq(&g_interruptTableLock);
     return penalty;
@@ -595,10 +718,12 @@ __ReserveInterrupt(
         return status;
     }
     
+    // Check the index and make sure its table entry exists before taking the
+    // lock, as its leaf may have to be allocated. A new leaf stays even if
+    // this call fails.
     index = entry->Routing.TableIndex;
-    if (index >= MAX_SUPPORTED_INTERRUPTS || (index & INTERRUPT_GROUP_TAG) == INTERRUPT_GROUP_TAG) {
-        ERROR("__ReserveInterrupt: controller returned invalid table index %u", index);
-        status = OS_EINVALPARAMS;
+    status = __ReserveTableEntry(index, &slot);
+    if (status != OS_EOK) {
         goto rollback;
     }
     
@@ -619,7 +744,6 @@ __ReserveInterrupt(
 
     SpinlockAcquireIrq(&g_interruptTableLock);
     
-    slot = &g_interruptTable[index];
     // Retired handlers may still be running. Keep their reservation counted
     // until they finish, so another caller cannot reserve the line exclusively.
     if (slot->Penalty > 0 && ((flags & INTERRUPT_EXCLUSIVE) || !slot->Sharable)) {
@@ -784,8 +908,9 @@ __BeginInterruptUpdate(
     _In_  int                 reap,
     _Out_ SystemInterrupt_t** entryOut)
 {
-    SystemInterrupt_t* entry;
-    uint16_t           index = LOWORD(id);
+    InterruptTableEntry_t* slot;
+    SystemInterrupt_t*     entry = NULL;
+    uint16_t               index = LOWORD(id);
 
     if (id == UUID_INVALID || index >= MAX_SUPPORTED_INTERRUPTS) {
         WARNING("__BeginInterruptUpdate: invalid interrupt id %u", id);
@@ -795,8 +920,12 @@ __BeginInterruptUpdate(
     SpinlockAcquireIrq(&g_interruptTableLock);
 
     // The low bits select a table slot, which can contain several shared-line
-    // handlers. Compare the full ID to find this exact reservation.
-    entry = atomic_load(&g_interruptTable[index].Descriptor);
+    // handlers. Compare the full ID to find this exact reservation. A missing
+    // leaf holds no reservations.
+    slot = sparse_array_lookup(&g_interruptTable, index);
+    if (slot != NULL) {
+        entry = atomic_load(&slot->Descriptor);
+    }
     while (entry != NULL && entry->Id != id) {
         entry = atomic_load(&entry->Link);
     }
@@ -987,11 +1116,16 @@ __SetInterruptEnabledLocked(
     _In_ SystemInterrupt_t* entry,
     _In_ int                enable)
 {
-    InterruptTableEntry_t* slot = &g_interruptTable[LOWORD(entry->Id)];
+    InterruptTableEntry_t* slot;
     oserr_t                status;
 
     if (atomic_load(&entry->Enabled) == enable) {
         return OS_EOK;
+    }
+
+    slot = __GetLinkedTableEntry(entry->Id);
+    if (slot == NULL) {
+        return OS_EUNKNOWN;
     }
 
     if (enable) {
@@ -1253,12 +1387,19 @@ __ReleaseInterrupt(
     }
 
     SpinlockAcquireIrq(&g_interruptTableLock);
-    slot = &g_interruptTable[LOWORD(id)];
+    slot = __GetLinkedTableEntry(id);
+    if (slot == NULL) {
+        SpinlockReleaseIrq(&g_interruptTableLock);
+        __EndInterruptUpdate(entry);
+        return OS_EUNKNOWN;
+    }
+
     iterator = atomic_load(&slot->Descriptor);
     while (iterator != entry) {
         previous = iterator;
         iterator = atomic_load(&iterator->Link);
     }
+    
     if (previous == NULL) {
         atomic_store(&slot->Descriptor, atomic_load(&entry->Link));
     } else {
@@ -1307,15 +1448,20 @@ SystemInterrupt_t*
 InterruptGet(
         _In_ uuid_t Source)
 {
-    SystemInterrupt_t* Iterator;
-    uint16_t           TableIndex = LOWORD(Source);
+    InterruptTableEntry_t* Slot;
+    SystemInterrupt_t*     Iterator = NULL;
+    uint16_t               TableIndex = LOWORD(Source);
 
     if (TableIndex >= MAX_SUPPORTED_INTERRUPTS) {
         return NULL;
     }
 
     SpinlockAcquireIrq(&g_interruptTableLock);
-    Iterator = atomic_load(&g_interruptTable[TableIndex].Descriptor);
+    Slot = sparse_array_lookup(&g_interruptTable, TableIndex);
+    if (Slot != NULL) {
+        Iterator = atomic_load(&Slot->Descriptor);
+    }
+
     while (Iterator != NULL) {
         if (Iterator->Id == Source) {
             atomic_fetch_add(&Iterator->References, 1);
@@ -1379,15 +1525,21 @@ static int
 __HandleInterrupt(
     _In_ int tableIndex)
 {
-    int                interruptSource = INTERRUPT_NONE;
-    irqstatus_t        interruptStatus;
-    SystemInterrupt_t* entry;
+    int                    interruptSource = INTERRUPT_NONE;
+    irqstatus_t            interruptStatus;
+    InterruptTableEntry_t* slot;
+    SystemInterrupt_t*     entry = NULL;
 
     // Count this table walk before reading pointers. Normal removal and unbinding
     // then wait for the whole walk, including bus callbacks, before cleanup.
-    // This avoids taking the table lock on every interrupt.
+    // This avoids taking the table lock on every interrupt. The lookup takes
+    // no lock and never allocates. A missing leaf means no handlers.
     InterruptReadEnter();
-    entry = atomic_load(&g_interruptTable[tableIndex].Descriptor);
+    slot = sparse_array_lookup(&g_interruptTable, (size_t)tableIndex);
+    if (slot != NULL) {
+        entry = atomic_load(&slot->Descriptor);
+    }
+    
     while (entry != NULL) {
         // A disabled reservation may share a line with enabled devices. Keep
         // its line available for acknowledgement, but never call its handler.

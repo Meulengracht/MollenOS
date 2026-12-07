@@ -110,11 +110,21 @@ __FunctionTrace(
     LogAppendMessage(OSSYSLOGLEVEL_TRACE, &buffer[0]);
 }
 
-void
+oserr_t
 InitializeInterruptTable(void)
 {
+    oserr_t status;
+
+    // The handler table must exist before InitializeInterruptHandlers
+    // reserves the first interrupts.
+    status = InterruptTableConstruct();
+    if (status != OS_EOK) {
+        return status;
+    }
+
     FastInterruptTable.ReadIoSpace  = __FunctionReadIoSpace;
     FastInterruptTable.WriteIoSpace = __FunctionWriteIoSpace;
     FastInterruptTable.EventSignal  = UserEventSignal;
     FastInterruptTable.Trace        = __FunctionTrace;
+    return OS_EOK;
 }

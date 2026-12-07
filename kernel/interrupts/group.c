@@ -33,8 +33,8 @@
 #include <debug.h>
 
 #define INTERRUPT_GROUP_LIMIT INTERRUPT_BUS_MAX_VECTORS
-_Static_assert(MAX_SUPPORTED_INTERRUPTS <= UINT16_MAX,
-    "Interrupt table indices must fit in descriptor IDs");
+_Static_assert(MAX_SUPPORTED_INTERRUPTS <= INTERRUPT_GROUP_TAG,
+    "Interrupt table indices must fit in descriptor IDs and stay below the group tag");
 
 /**
  * @brief A reserved interrupt and the address/data the device writes to signal it.
@@ -375,16 +375,18 @@ InterruptGroupCreate(
     }
 
     SpinlockAcquireIrq(&g_groupLock);
-    // A handle ending in 0x3ff cannot identify a descriptor. Keep every group
-    // generation unique, even if returning the handle to the caller later fails.
-    if (g_groupGeneration == (UINT32_MAX >> 10U)) {
+    // The generation is the upper 16 bits of the handle. Keep every group
+    // generation unique, even if returning the handle to the caller later
+    // fails, so a released handle never names a newer group. After 65535
+    // groups, no more groups can be created until reboot.
+    if (g_groupGeneration == (UINT32_MAX >> 16U)) {
         SpinlockReleaseIrq(&g_groupLock);
         __DiscardReservedGroup(group);
         return OS_EOOM;
     }
     
     // Mark this as a group handle so it cannot be mistaken for a descriptor ID.
-    group->Handle = (++g_groupGeneration << 10U) | INTERRUPT_GROUP_TAG;
+    group->Handle = (++g_groupGeneration << 16U) | INTERRUPT_GROUP_TAG;
     
     group->Next = g_groups;
     g_groups = group;

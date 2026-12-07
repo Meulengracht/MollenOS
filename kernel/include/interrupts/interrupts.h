@@ -67,8 +67,24 @@ typedef struct SystemInterrupt {
 } SystemInterrupt_t;
 
 // OS Initialization
-KERNELAPI void KERNELABI InitializeInterruptTable(void);
+/**
+ * @brief Sets up the interrupt table and the function table passed to process
+ * interrupt handlers. Runs once during boot, before any interrupt is reserved.
+ *
+ * @return OS_EOK on success, or the error from InterruptTableConstruct.
+ */
+KERNELAPI oserr_t KERNELABI InitializeInterruptTable(void);
 KERNELAPI void KERNELABI InitializeInterruptHandlers(void);
+
+/**
+ * @brief Constructs the interrupt table: a sparse array of
+ * MAX_SUPPORTED_INTERRUPTS entries with static top-level storage and a static
+ * first leaf of 256 entries. Call exactly once, before any interrupt is
+ * reserved or any penalty is changed. Never allocates.
+ *
+ * @return OS_EOK on success, or OS_EINVALPARAMS if the table could not be set up.
+ */
+KERNELAPI oserr_t KERNELABI InterruptTableConstruct(void);
 
 /**
  * @brief Get the system function table passed to process interrupt handlers.

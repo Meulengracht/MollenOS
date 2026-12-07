@@ -21,9 +21,11 @@
 
 #include <os/types/interrupt.h>
 
-// Group handles end in these ten bits. Dispatch slots with this suffix must
-// remain unavailable, including when an architecture adds software-only slots.
-#define INTERRUPT_GROUP_TAG 1023U
+// Interrupt IDs are (generation << 16) | table index. Interrupt group handles
+// are (generation << 16) | INTERRUPT_GROUP_TAG. Table indexes stay below the
+// tag (MAX_SUPPORTED_INTERRUPTS <= INTERRUPT_GROUP_TAG), so a group handle can
+// never be taken for an interrupt ID, or the other way round.
+#define INTERRUPT_GROUP_TAG 0xFFFFU
 
 #define INTERRUPT_KERNEL 0x10000000U
 

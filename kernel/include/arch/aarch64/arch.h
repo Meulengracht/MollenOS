@@ -37,23 +37,28 @@
 
 // Extended SPIs are an extra block of shared device interrupts that some
 // GICv3 controllers have (GICv3.1 and later). The GIC numbers them from 4096,
-// up to 1024 of them. Those IDs are far above the 1020 classic IDs, so they
-// cannot be used as interrupt table indexes directly. Instead they use a block
-// of table slots that starts at INTERRUPT_EXTENDED_TABLE_BASE, right after the
-// classic IDs and the four special IDs 1020..1023.
-#define INTERRUPT_EXTENDED_SPI_BASE   4096
-#define INTERRUPT_EXTENDED_TABLE_BASE 1024
+// up to 1024 of them.
+#define INTERRUPT_EXTENDED_SPI_BASE 4096
 
-// RPi boards use GICv2, which has no extended SPIs. Their table slots from
-// 1024 hold the Pi 4 aggregate MSI controller's 32 messages instead. The
-// extended SPI block is empty there, so the two blocks can never overlap.
+// The interrupt table index of a GIC interrupt is its GIC ID. The table is a
+// sparse array, so the unused ID ranges (1020..4095 and 5120..8191) cost no
+// memory.
+// RPi boards use GICv2, which has no extended SPIs and no LPIs, so no GIC ID
+// there reaches 1020. Table indexes from INTERRUPT_MESSAGE_BASE hold the Pi 4
+// aggregate MSI controller's 32 messages. They are software numbers, not GIC
+// IDs, and are dispatched by that controller directly.
+// Generic builds reach up to the first INTERRUPT_LPI_SLOT_COUNT LPIs, which
+// the GIC numbers from INTERRUPT_LPI_BASE. They may have a handler once the
+// GICv3 backend has turned LPIs on. No LPI is mapped to a device yet.
 #if defined(__OSCONFIG_RPI)
 #define INTERRUPT_EXTENDED_SPI_MAX_COUNT 0
 #define INTERRUPT_MESSAGE_BASE           1024
 #define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_MESSAGE_BASE + 32)
 #else
 #define INTERRUPT_EXTENDED_SPI_MAX_COUNT 1024
-#define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_EXTENDED_TABLE_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT)
+#define INTERRUPT_LPI_BASE               8192
+#define INTERRUPT_LPI_SLOT_COUNT         2048
+#define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_LPI_BASE + INTERRUPT_LPI_SLOT_COUNT)
 #endif
 
 // Page size for AArch64 architecture

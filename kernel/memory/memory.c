@@ -898,10 +898,9 @@ MachineMemoryInitialize(
     // updating. Otherwise, they won't be accessible.
     __UpdateSystemAddresses(&bootContext);
 
-    // Everything the boot information points to stays readable for the life
-    // of the kernel, the memory map included. The architecture's
-    // MmuLoadKernel keeps it that way: it maps what is no longer reachable at
-    // its physical address and updates the pointers in the boot information.
+    // Invalidate memory map as it is no longer accessible
+    machine->BootInformation.Memory.NumberOfEntries = 0;
+    machine->BootInformation.Memory.Entries         = 0;
 #endif
 
     // Initialize per-core memory structures
