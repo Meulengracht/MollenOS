@@ -31,7 +31,9 @@
  * "brcm,bcm2835-pm" or "brcm,bcm2711-pm". Its first reg entry is translated
  * to a CPU address through the bus ranges (DeviceTreeReadRegister), and must
  * hold at least the registers up to PM_WDOG. Memory must be set up, as the
- * registers are mapped here.
+ * registers are mapped here. When the node has "system-power-controller",
+ * as on the Raspberry Pi 4, the block also turns the machine off, through
+ * the halt of the boot firmware (see power.c).
  *
  * Without the block the reset uses PSCI when the tree describes it, or is
  * not supported. That is not an error of the boot, so this only logs.

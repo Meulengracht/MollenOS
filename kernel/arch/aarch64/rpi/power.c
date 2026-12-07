@@ -26,9 +26,17 @@
  *    watchdog of the power management block (PM) of the BCM2835 family,
  *    which the BCM2711 of the Raspberry Pi 4 has. RpiPowerInitialize finds
  *    and maps it at boot.
- * 3. A power-off without PSCI is not supported. The Raspberry Pi 4 has no
- *    way to cut its own power. The kernel then halts every core, and the
- *    power can be cut by hand.
+ * 3. For a power-off without PSCI, the halt of the boot firmware, when the
+ *    tree marks the block as "system-power-controller", as the Raspberry
+ *    Pi 4 tree does. The hook writes boot partition 63 to PM_RSTS and then
+ *    resets through the watchdog. After the reset the boot firmware reads
+ *    partition 63, and instead of starting the system again it halts. The
+ *    board then stays off until its power is cycled. The Raspberry Pi cannot
+ *    cut its own power, so what the LED and the power chip do in that state
+ *    is up to the firmware, not the kernel. Linux does the same,
+ *    bcm2835_power_off in drivers/watchdog/bcm2835_wdt.c.
+ * 4. Otherwise a power-off is not supported. The kernel then halts every
+ *    core, and the power can be cut by hand.
  */
 #define __MODULE "POWR"
 
@@ -44,11 +52,20 @@
 // PM_RSTC is the reset control, PM_WDOG the watchdog counter. A write only
 // takes effect when its top byte holds PM_PASSWORD.
 #define __PM_RSTC                  0x1cU
+#define __PM_RSTS                  0x20U
 #define __PM_WDOG                  0x24U
 #define __PM_LENGTH                0x28U
 #define __PM_PASSWORD              0x5a000000U
 #define __PM_RSTC_WRCFG_CLR        0xffffffcfU
 #define __PM_RSTC_WRCFG_FULL_RESET 0x00000020U
+
+// The boot partition the firmware reads from PM_RSTS after a reset. Its six
+// bits are spread over bits 0, 2, 4, 6, 8 and 10, so partition 63 is 0x555.
+// The firmware takes partition 63 as a halt. Source: the Linux driver
+// drivers/watchdog/bcm2835_wdt.c, PM_RSTS_RASPBERRYPI_HALT and
+// bcm2835_power_off. Linux sets the bits on top of the value it reads, so the
+// other bits of PM_RSTS stay, and so does this hook.
+#define __PM_RSTS_RASPBERRYPI_HALT 0x555U
 
 // Watchdog ticks until the reset. Linux uses 10, about 150 us.
 #define __PM_WDOG_RESET_TICKS      10U
@@ -67,9 +84,19 @@ static const char* const g_pmCompatibles[] = {
     "brcm,bcm2711-pm"
 };
 
+// What the power management block can be used for.
+enum __PmUse {
+    // A reset only. The tree does not mark the block as the system's power
+    // controller, so a power-off is not supported.
+    __PmResetOnly = 0,
+    // A reset, and a power-off through the halt of the boot firmware.
+    __PmResetAndHalt
+};
+
 // The mapped registers of the power management block, or zero when the tree
-// has none or they could not be mapped.
-static uintptr_t g_pmRegisters;
+// has none or they could not be mapped, and what it can be used for.
+static uintptr_t    g_pmRegisters;
+static enum __PmUse g_pmUse = __PmResetOnly;
 
 static const DeviceTreeNode_t*
 __FindPowerManagement(
@@ -98,6 +125,7 @@ RpiPowerInitialize(
     uintptr_t               registers;
     uint64_t                address;
     uint64_t                length;
+    bool                    powerController = false;
     oserr_t                 oserr;
 
     node = __FindPowerManagement(tree);
@@ -120,6 +148,16 @@ RpiPowerInitialize(
         return OS_EINVALPARAMS;
     }
 
+    // Linux only turns the machine off through this block when its node
+    // says it controls the system's power. A malformed property counts as
+    // absent, so the block is still used for a reset.
+    oserr = DeviceTreeReadBoolean(node, "system-power-controller", &powerController);
+    if (oserr != OS_EOK) {
+        WARNING("RpiPowerInitialize: the system-power-controller property of the power management block "
+                "is malformed (%u), the block is only used for a reset", oserr);
+        powerController = false;
+    }
+
     registers = Arm64MapDevice(address, __PM_LENGTH);
     if (registers == 0) {
         WARNING("RpiPowerInitialize: the power management block at 0x%llx could not be mapped",
@@ -128,7 +166,9 @@ RpiPowerInitialize(
     }
 
     g_pmRegisters = registers;
-    DEBUG("RpiPowerInitialize: power management block at 0x%llx, used for a reset", (unsigned long long)address);
+    g_pmUse = powerController ? __PmResetAndHalt : __PmResetOnly;
+    DEBUG("RpiPowerInitialize: power management block at 0x%llx, used for a reset%s", (unsigned long long)address,
+          g_pmUse == __PmResetAndHalt ? " and a power-off" : "");
     return OS_EOK;
 }
 
@@ -172,6 +212,23 @@ __WatchdogReset(void)
     return OS_ETIMEOUT;
 }
 
+// The power-off of bcm2835_power_off in the Linux driver: boot partition 63
+// in PM_RSTS, then the same full reset as a reboot. Returns only when the
+// reset did not happen.
+static oserr_t
+__WatchdogHalt(void)
+{
+    uint32_t status;
+
+    InterruptDisable();
+    status = __PmRead(__PM_RSTS);
+    status |= __PM_PASSWORD | __PM_RSTS_RASPBERRYPI_HALT;
+    __PmWrite(__PM_RSTS, status);
+    DEBUG("ArchSystemPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "
+          "and the board stays off until its power is cycled", status);
+    return __WatchdogReset();
+}
+
 oserr_t
 ArchSystemPower(
     _In_ enum OSSystemPowerKind kind)
@@ -192,6 +249,9 @@ ArchSystemPower(
     }
 
     if (kind == OSSYSTEMPOWER_OFF) {
+        if (g_pmRegisters != 0 && g_pmUse == __PmResetAndHalt) {
+            return __WatchdogHalt();
+        }
         ERROR("ArchSystemPower: the Raspberry Pi cannot turn itself off without PSCI, "
               "the cores halt and the power can be cut now");
         return OS_ENOTSUPPORTED;
