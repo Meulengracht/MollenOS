@@ -66,6 +66,59 @@ __ContractRangeReserved(
     return 0;
 }
 
+// Tells whether every byte of base..base+length is covered by memory map
+// entries marked NO_MAP, with no gaps. RpiVideoPrepare reserves the
+// framebuffer that way: as Firmware where it lies in RAM, and as Reserved
+// outside it.
+static int
+__ContractRangeNoMap(
+    const struct RpiBootContext* context,
+    uint64_t                     base,
+    uint64_t                     length)
+{
+    uint64_t end;
+
+    if (!length || length > UINT64_MAX - base) {
+        return 0;
+    }
+    end = base + length;
+
+    for (uint32_t i = 0; i < context->MemoryMapCount; i++) {
+        const struct VBootMemoryEntry* entry = &context->MemoryMap[i];
+        uint64_t                       entryEnd = entry->PhysicalBase + entry->Length;
+
+        if (entryEnd <= base) {
+            continue;
+        }
+        if (entry->PhysicalBase > base || !(entry->Attributes & VBOOT_MEMORY_NO_MAP) ||
+            entry->Type == VBootMemoryType_Available) {
+            return 0;
+        }
+        if (entryEnd >= end) {
+            return 1;
+        }
+        base = entryEnd;
+    }
+    return 0;
+}
+
+// Returns the boot framebuffer to hand to the kernel. The kernel maps
+// Pitch * Height bytes of it, so all of them must be reserved NO_MAP. A
+// framebuffer that isn't is dropped: the screen is optional, and the kernel
+// must never draw into RAM it may hand out.
+static struct VBootVideo
+__ContractVideo(
+    _In_ const struct RpiBootContext* context)
+{
+    const struct VBootVideo* video = &context->Video;
+
+    if (!video->FrameBuffer ||
+        !__ContractRangeNoMap(context, video->FrameBuffer, (uint64_t)video->Pitch * video->Height)) {
+        return (struct VBootVideo){0};
+    }
+    return *video;
+}
+
 static int
 __ContractMemoryValid(
     const struct RpiBootContext* context)
@@ -399,7 +452,7 @@ RpiBuildContract(
     boot->ConfigurationTableCount = 0;
     boot->ConfigurationEntrySize = 0;
     boot->ConfigurationTable = 0;
-    boot->Video = (struct VBootVideo){0};
+    boot->Video = __ContractVideo(context);
 
     // These markers describe a complete descriptor, not a CPU entry state.
     // Cache visibility and EL normalization remain the transfer stage's job.

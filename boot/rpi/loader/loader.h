@@ -87,6 +87,7 @@ enum RpiBootStatus {
 enum RpiBootStage {
     RpiBootValidatePayload = 1,
     RpiBootDiscoverPlatform,
+    RpiBootPrepareVideo,
     RpiBootLoadKernel,
     RpiBootLoadResources,
     RpiBootBuildContract,
@@ -135,6 +136,10 @@ struct RpiBootContext {
     // Firmware transport containing the validated Phoenix/ramdisk bundle.
     uint64_t                    ExternalPayloadBase;
     uint64_t                    ExternalPayloadLength;
+
+    // Boot framebuffer from RpiVideoPrepare. All zero when there is none.
+    // RpiBuildContract copies it into BootInformation.Video.
+    struct VBootVideo           Video;
 };
 
 #define SWAP16(val) ((((val) >> 8) & 0xff) | (((val) & 0xff) << 8))
@@ -212,6 +217,24 @@ RpiParseHeader(
  */
 __EXTERN enum RpiBootStatus 
 RpiPlatformPrepare(
+    _In_ struct RpiBootContext* context);
+
+/**
+ * @brief Ask the VideoCore firmware for a framebuffer on the HDMI output
+ * (32 bits per pixel, or 16 when the firmware keeps 16) and describe it in
+ * context->Video.
+ *
+ * Call after RpiPlatformPrepare, and before the kernel is placed, so the
+ * framebuffer is reserved (NO_MAP) before anything is allocated from free RAM.
+ * The framebuffer is optional: when the firmware has no display or refuses
+ * the request, context->Video stays zero and the result is still RpiBootOk.
+ *
+ * @param context Boot context with the finished memory map.
+ * @return RpiBootOk, or RpiBootNoMemory when reserving the framebuffer failed.
+ *         The memory map is then empty and the caller must stop.
+ */
+__EXTERN enum RpiBootStatus
+RpiVideoPrepare(
     _In_ struct RpiBootContext* context);
 
 /**

@@ -59,6 +59,7 @@ add_executable(rpi-loader
     platform.c 
     runtime.c 
     devicetree.c
+    video.c
 )
 
 set_target_properties(rpi-loader PROPERTIES SUFFIX ".elf")

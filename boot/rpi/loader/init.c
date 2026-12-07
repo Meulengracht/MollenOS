@@ -109,6 +109,13 @@ RpiLoaderInit(
         RpiLoaderStop(status);
     }
     
+    // The framebuffer is reserved before the kernel is placed in free RAM.
+    g_rpi_boot_stage = RpiBootPrepareVideo;
+    status = RpiVideoPrepare(&g_context);
+    if (status != RpiBootOk) {
+        RpiLoaderStop(status);
+    }
+
     g_rpi_boot_stage = RpiBootLoadKernel;
     status = RpiLoadKernel(&g_context);
     if (status != RpiBootOk) {

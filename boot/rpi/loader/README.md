@@ -157,6 +157,53 @@ give `/reserved-memory/linux,cma` a one cell `size` under a two cell parent.
 `alloc-ranges` and the `reg` the loader inserts still follow the parent's cell
 counts. With one parent size cell, a `size` above 32 bits is rejected.
 
+## Boot framebuffer
+
+After the memory map is finished and before the kernel is placed, the loader
+asks the VideoCore firmware for a framebuffer (`RpiVideoPrepare` in
+`video.c`). The syslog service draws the kernel log on it, so a board with
+HDMI shows the log even when no serial port works. This is how a normal Pi 5
+build can show its log before RP1 is up.
+
+The request goes through the firmware mailbox on the property channel:
+
+1. Ask for the display size. A display that reports none gets 1280x720.
+   Larger sizes are capped at 1920x1080, and the firmware scales the picture.
+2. In one message, set the size, 32 bits per pixel and BGR pixel order, then
+   allocate the buffer and read the pitch.
+3. Check the answer: 32 bits per pixel in a known pixel order, or 16 bits per
+   pixel (always RGB565), a pitch that covers the width, and a buffer that
+   holds pitch * height bytes inside the first 1 GiB. When the first request
+   fails, the loader asks again for 16 bits per pixel.
+4. Reserve the buffer in whole pages with `VBOOT_MEMORY_NO_MAP`. The kernel
+   never allocates it and never maps it cached. The syslog service maps it
+   uncached.
+
+The Pi 5 firmware sets up a 16 bits per pixel framebuffer at boot (its log
+line `FB0 disp 0 max-fb 1 1920x1080 stride 3840` shows 2 bytes per pixel) and
+keeps that depth unless `config.txt` sets `framebuffer_depth=32`. On a CM5
+the loader got no framebuffer while it only took 32-bit answers. It now also
+takes a 16-bit answer, and the syslog service draws RGB565 pixels.
+
+The mailbox is at CPU address `0xfe00b880` on the Pi 4 and `0x10_7c013880` on
+the Pi 5. The VideoCore only reaches the first 1 GiB and reads address bits
+31:30 as a cache alias. The loader sends the Pi 4 message through the
+`0xc0000000` alias (the soc `dma-ranges`), and the Pi 5 message as a plain
+address. It clears bits 31:30 of the buffer address the firmware returns, on
+both boards. This applies only to addresses the firmware hands out.
+`librt/libfdt/bcm2712.h` explains the Pi 5 side.
+
+The framebuffer is optional. A board without a display, a refused request or
+a mailbox that does not answer within one second leaves `VBoot.Video` zero,
+and the boot goes on. Only a failed memory map reservation stops the loader.
+`RpiBuildContract` passes the framebuffer on only when every byte of it is
+reserved `NO_MAP`.
+
+Tests: `testing/rpi-loader/test_video.py --mutation-check` runs the code
+against a fake firmware. `testing/rpi-loader/test_contract.py` covers the
+contract check, and `testing/rpi-loader/test_transfer.py` checks the handed
+over framebuffer on QEMU's `raspi4b` firmware model.
+
 ## Pi 4 versus Pi 5
 
 | Component | Pi 4B | Pi 5B |
