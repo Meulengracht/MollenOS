@@ -29,8 +29,11 @@ _CODE_BEGIN
 
 /**
  * @brief Load a shared object given a path which must exists otherwise NULL is returned
- * @param library Path of the shared object to load.
- * @return A shared object handle, or NULL if loading fails.
+ * @param library Path of the shared object to load. NULL or an empty path
+ *                gives HANDLE_GLOBAL, the program's own image.
+ * @return A shared object handle, or NULL (HANDLE_INVALID) with errno set if
+ *         loading fails: ENOENT if no file with that path was found, ENOMEM if
+ *         memory ran out, or the errno value of the process service's status.
  */
 CRTDECL(Handle_t,
 OSLibraryLoad(
@@ -39,9 +42,15 @@ OSLibraryLoad(
 /**
  * @brief Load a function-address given an shared object handle and a function name,
  * function must exist otherwise null is returned
- * @param handle Shared object handle.
+ * @param handle Shared object handle from OSLibraryLoad. HANDLE_GLOBAL looks
+ *               in the program's own image and needs no loaded library.
  * @param function Function name to look up.
- * @return The function address, or NULL if it is not found.
+ * @return The function address, or NULL with errno set:
+ *         ENOENT if the shared object does not export the function.
+ *         EINVAL if handle is HANDLE_INVALID, function is NULL, or the
+ *         process service knows no shared object for the handle.
+ *         ENOTSUP if the export is forwarded to another shared object.
+ *         ENOSYS if handle is not HANDLE_GLOBAL and no library was loaded yet.
  */
 CRTDECL(void*,
 OSLibraryLookupFunction(

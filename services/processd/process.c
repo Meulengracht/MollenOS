@@ -1108,6 +1108,11 @@ PmLoadLibrary(
 
     ENTRY("PmLoadLibrary(%u, %s)", processHandle, (cpath == NULL) ? "Global" : cpath);
 
+    // The handle and the entry point go back to the caller with the status.
+    // Make sure a failed load sends no leftover values.
+    *handleOut     = HANDLE_INVALID;
+    *entryPointOut = 0;
+
     process = PmGetProcessByHandle(processHandle);
     if (!process) {
         goto exit;
@@ -1122,7 +1127,12 @@ PmLoadLibrary(
         goto exit;
     }
 
-    path  = mstr_new_u8((void*)cpath);
+    path = mstr_new_u8((void*)cpath);
+    if (path == NULL) {
+        oserr = OS_EOOM;
+        goto exit;
+    }
+
     oserr = PEImageLoadLibrary(
             process->load_context,
             path,
@@ -1136,6 +1146,9 @@ PmLoadLibrary(
     mstr_delete(path);
 
 exit:
+    if (oserr != OS_EOK) {
+        WARNING("PmLoadLibrary failed to load %s for process %u: %u", cpath, processHandle, oserr);
+    }
     EXIT("LoadProcessLibrary");
     return oserr;
 }
@@ -1149,14 +1162,19 @@ PmGetLibraryFunction(
 {
     Process_t* process;
     void*      imageKey;
-    oserr_t    oserr   = OS_ENOENT;
+    oserr_t    oserr;
     TRACE("PmGetLibraryFunction(process=%u, func=%s)", processHandle, name);
+
+    // The address goes back to the caller with the status. Make sure it is
+    // 0 on every path that fails.
+    *functionAddressOut = 0;
 
     process = PmGetProcessByHandle(processHandle);
     if (process == NULL) {
         return OS_ENOENT;
     }
 
+    // HANDLE_GLOBAL names the image the process was started from.
     usched_mtx_lock(&process->mutex);
     if (libraryHandle != HANDLE_GLOBAL) {
         imageKey = libraryHandle;
@@ -1164,15 +1182,18 @@ PmGetLibraryFunction(
         imageKey = process->load_context->RootModule;
     }
 
-    *functionAddressOut = PEImageFindExport(
+    oserr = PEImageFindExport(
             process->load_context,
             imageKey,
-            name
+            name,
+            functionAddressOut
     );
-    if (*functionAddressOut != 0) {
-        oserr = OS_EOK;
-    }
     usched_mtx_unlock(&process->mutex);
+    if (oserr != OS_EOK) {
+        // Programs look up optional functions this way, so a missing export
+        // is expected and only traced.
+        TRACE("PmGetLibraryFunction no export %s in process %u: %u", name, processHandle, oserr);
+    }
     return oserr;
 }
 

@@ -47,6 +47,12 @@ dlsym(
     _In_ void* restrict       handle,
     _In_ const char* restrict name)
 {
+    // RTLD_DEFAULT is a null pointer, which the library service rejects as an
+    // invalid handle. Use the global handle for it, the same one dlopen(NULL)
+    // returns. That searches the exports of the program's own image.
+    if (handle == RTLD_DEFAULT) {
+        return OSLibraryLookupFunction(HANDLE_GLOBAL, name);
+    }
     return OSLibraryLookupFunction((Handle_t)handle, name);
 }
 

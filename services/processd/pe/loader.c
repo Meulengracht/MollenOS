@@ -182,6 +182,8 @@ PEImageLoadLibrary(
         _Out_ uintptr_t*                 imageEntryPointOut)
 {
     struct ModuleMapEntry* existingEntry;
+    struct ModuleMapEntry* libraryEntry;
+    struct ModuleMapEntry* rootEntry;
     mstring_t*             baseName;
     oserr_t                oserr;
     int                    id;
@@ -214,37 +216,68 @@ PEImageLoadLibrary(
 
     oserr = PEImageLoad(loadContext, libraryPath, false);
     if (oserr != OS_EOK) {
+        mstr_delete(baseName);
         return oserr;
     }
 
+    // PEImageLoad listed the library under its file name. The key and the
+    // entry point must be the library's own. The program runs the entry
+    // point as the library's initializer and looks up exports with the key.
+    libraryEntry = hashtable_get(
+            &loadContext->ModuleMap,
+            &(struct ModuleMapEntry) {
+                    .Name = baseName
+            }
+    );
+    if (libraryEntry == NULL) {
+        ERROR("PEImageLoadLibrary loaded %ms but it is not in the module map", baseName);
+        mstr_delete(baseName);
+        return OS_EUNKNOWN;
+    }
+    *imageKeyOut = libraryEntry->Name;
+    *imageEntryPointOut = libraryEntry->BaseMapping + libraryEntry->Module->EntryPointRVA;
+
     // Insert this as a dependency of the root image of the load context.
-    existingEntry = hashtable_get(
+    rootEntry = hashtable_get(
             &loadContext->ModuleMap,
             &(struct ModuleMapEntry) {
                     .Name = loadContext->RootModule
             }
     );
-    if (existingEntry == NULL) {
+    if (rootEntry == NULL) {
+        ERROR("PEImageLoadLibrary the load context has no root module");
+        mstr_delete(baseName);
         return OS_EUNKNOWN;
     }
 
-    // Store data from the new entry
-    *imageKeyOut = existingEntry->Name;
-    *imageEntryPointOut = existingEntry->BaseMapping + existingEntry->Module->EntryPointRVA;
-
     // NOTE here: we are actually modifying the object directly in the hashtable doing this.
     // If we ever expect this to be remotely safe, we should wrap this in a lock.
-    return __AddImportDependency(&existingEntry->Imports, baseName, id);
+    // The dependency keeps a copy of the name, so ours is released either way.
+    oserr = __AddImportDependency(&rootEntry->Imports, baseName, id);
+    mstr_delete(baseName);
+    return oserr;
 }
 
-uintptr_t
+oserr_t
 PEImageFindExport(
-        _In_ struct PEImageLoadContext* loadContext,
-        _In_ void*                      imageKey,
-        _In_ const char*                functionName)
+        _In_  struct PEImageLoadContext* loadContext,
+        _In_  void*                      imageKey,
+        _In_  const char*                functionName,
+        _Out_ uintptr_t*                 functionAddressOut)
 {
     struct ModuleMapEntry*   imageEntry;
     struct ExportedFunction* function;
+
+    if (functionAddressOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Clear the address first, so a caller that skips the status check reads
+    // 0 after a failed lookup.
+    *functionAddressOut = 0;
+    if (loadContext == NULL || imageKey == NULL || functionName == NULL) {
+        return OS_EINVALPARAMS;
+    }
 
     imageEntry = hashtable_get(
             &loadContext->ModuleMap,
@@ -265,5 +298,13 @@ PEImageFindExport(
     if (function == NULL) {
         return OS_ENOENT;
     }
-    return imageEntry->BaseMapping + function->RVA;
+
+    // A forwarded export names a function in another image and has no RVA
+    // in this one. The import code does not follow these either.
+    if (function->ForwardName != NULL) {
+        ERROR("PEImageFindExport encountered forwarded export: %s", function->ForwardName);
+        return OS_ENOTSUPPORTED;
+    }
+    *functionAddressOut = imageEntry->BaseMapping + function->RVA;
+    return OS_EOK;
 }

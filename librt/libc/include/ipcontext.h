@@ -23,14 +23,17 @@
 #include <time.h>
 
 _CODE_BEGIN
-CRTDECL(int, ipcontext(unsigned int len, IPCAddress_t* addr));
+CRTDECL(int,
+ipcontext(unsigned int len, IPCAddress_t* addr));
+
 /**
  * @brief Sends one IPC message from an IPC stream to the given address.
  * @return 0 if the message was sent. Otherwise -1 with errno set: EBADF when
  *         iod is not open, ENOTSOCK when iod is open but is not an IPC context,
  *         or the errno of the failed send.
  */
-CRTDECL(int, ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, const struct timespec* deadline));
+CRTDECL(int,
+ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, const struct timespec* deadline));
 
 /**
  * @brief Recieve an IPC message from an IPC stream. Unless IPC_DONTWAIT is passed in flags this
@@ -41,15 +44,19 @@ CRTDECL(int, ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int 
  *                that if the message is longer than this value, then the message is truncated to this
  *                length.
  * @param[In] flags Flags supported are IPC_* flags, like IPC_DONTWAIT.
+ * @param[In] deadline Optional TIME_UTC time at which a blocking receive stops waiting.
+ *                     NULL waits until a message arrives.
  * @param[Out] msgContext If a message was received, then this contains the sender's address & capabilities.
  *                        This handle can then be used in conjunction with IPC_ADDRESS_HANDLE_INIT.
  * @return If successful, returns the number of bytes received in buffer
  *         If an error occurs, this function returns -1, and sets a status code
  *         in errno: EINVAL for a NULL buffer or a zero len, EBADF when iod is
- *         not open, ENOTSOCK when iod is open but is not an IPC context, and
- *         ENODATA when no message was read.
+ *         not open, ENOTSOCK when iod is open but is not an IPC context, ETIME
+ *         when the deadline passed, and ENODATA when no message was read.
  */
-CRTDECL(int, iprecv(int iod, void* buffer, unsigned int len, int flags, IPCMessageContext_t* msgContext));
+CRTDECL(int,
+iprecv(int iod, void* buffer, unsigned int len, int flags, const struct timespec* deadline,
+                    IPCMessageContext_t* msgContext));
 
 _CODE_END
 #endif //!__IPCONTEXT_H__

@@ -154,6 +154,13 @@ streambuffer_stream_in(
         _In_ size_t                     length,
         _In_ streambuffer_rw_options_t* options));
 
+/**
+ * @brief Starts reading the next packet. Without STREAMBUFFER_NO_BLOCK the call
+ * waits until a whole packet is in the ring, or until options->deadline passes
+ * when a deadline is given.
+ * @return The payload length of the packet, or 0 when there is no packet: the
+ *         ring is disabled, STREAMBUFFER_NO_BLOCK was given, or the deadline passed.
+ */
 DSDECL(size_t,
 streambuffer_read_packet_start(
         _In_ streambuffer_t*            stream,

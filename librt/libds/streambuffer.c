@@ -563,6 +563,7 @@ streambuffer_read_packet_start(
     size_t              bytes_read = 0;
     sb_packethdr_t      header;
     OSFutexParameters_t parameters;
+    oserr_t             oserr;
     //streambuffer_dump(stream);
     
     // Has the streambuffer been disabled?
@@ -606,7 +607,12 @@ streambuffer_read_packet_start(
             parameters.Deadline  = options->deadline;
             parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
             atomic_fetch_add(&stream->consumer_count, 1);
-            dswait(&parameters, options->async_context);
+            oserr = dswait(&parameters, options->async_context);
+            if (oserr == OS_ETIMEOUT) {
+                // The deadline passed before a whole packet arrived. Waiting
+                // again would return at once and keep the loop spinning.
+                break;
+            }
             continue; // Start over
         }
         

@@ -63,10 +63,13 @@ IPCContextSend(
  * @param buffer Buffer that receives the message.
  * @param length Capacity of buffer in bytes.
  * @param flags Receive behavior flags.
+ * @param deadline Optional absolute time at which a blocking receive stops
+ *                 waiting. NULL waits until a message arrives.
  * @param asyncContext Optional asynchronous operation context.
  * @param msgContext Receives the message context, including the sender handle.
  * @param bytesReceived Receives the number of bytes copied.
- * @return OS_EOK on success; otherwise, an error code.
+ * @return OS_EOK on success, OS_ETIMEOUT when the deadline passed before a
+ *         message arrived; otherwise, an error code.
  */
 CRTDECL(oserr_t,
 IPCContextRecv(
@@ -74,6 +77,7 @@ IPCContextRecv(
     _In_  void*                buffer,
     _In_  unsigned int         length,
     _In_  int                  flags,
+    _In_  OSTimestamp_t*       deadline,
     _In_  OSAsyncContext_t*    asyncContext,
     _Out_ IPCMessageContext_t* msgContext,
     _Out_ size_t*              bytesReceived));

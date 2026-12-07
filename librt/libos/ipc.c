@@ -99,6 +99,7 @@ IPCContextRecv(
     _In_  void*                buffer,
     _In_  unsigned int         length,
     _In_  int                  flags,
+    _In_  OSTimestamp_t*       deadline,
     _In_  OSAsyncContext_t*    asyncContext,
     _Out_ IPCMessageContext_t* msgContext,
     _Out_ size_t*              bytesReceived)
@@ -108,9 +109,9 @@ IPCContextRecv(
     streambuffer_t*           stream;
     size_t                    payloadLength;
     streambuffer_rw_options_t rwOptions = {
-            .flags = 0,
-            .async_context = asyncContext,
-            .deadline = NULL
+        .flags = 0,
+        .async_context = asyncContext,
+        .deadline = deadline
     };
     TRACE("IPCContextRecv(async=%i, flags=0x%x)", asyncContext != NULL ? 1 : 0, flags);
 
@@ -128,6 +129,13 @@ IPCContextRecv(
     if (!bytesAvailable) {
         msgContext->SenderGlobalHandleID = UUID_INVALID;
         *bytesReceived = 0;
+
+        // A blocking read of an enabled ring only comes back empty when the
+        // deadline passed.
+        if (deadline != NULL && !(flags & IPC_DONTWAIT) &&
+            !streambuffer_has_option(stream, STREAMBUFFER_DISABLED)) {
+            return OS_ETIMEOUT;
+        }
         return OS_EOK;
     }
 

@@ -188,17 +188,25 @@ PEImageLoadLibrary(
         _Out_ uintptr_t*                 imageEntryPointOut);
 
 /**
- * @brief
- * @param loadContext
- * @param imageKey
- * @param functionName
- * @return
+ * @brief Finds the address of a function that a loaded image exports by name.
+ * @param loadContext Load context of the process that has the image loaded.
+ * @param imageKey Name of the image, as PEImageLoadLibrary returned it or as
+ *                 the RootModule of the load context.
+ * @param functionName Name of the exported function, as a null-terminated string.
+ * @param functionAddressOut Receives the address of the function inside the
+ *                           process. Set to 0 when the lookup fails.
+ * @return OS_EOK when the function was found.
+ *         OS_EINVALPARAMS if a parameter is NULL, or no image with that name
+ *         is loaded in the load context.
+ *         OS_ENOENT if the image does not export a function with that name.
+ *         OS_ENOTSUPPORTED if the export is forwarded to another image.
  */
-uintptr_t
+oserr_t
 PEImageFindExport(
-        _In_ struct PEImageLoadContext* loadContext,
-        _In_ void*                      imageKey,
-        _In_ const char*                functionName);
+        _In_  struct PEImageLoadContext* loadContext,
+        _In_  void*                      imageKey,
+        _In_  const char*                functionName,
+        _Out_ uintptr_t*                 functionAddressOut);
 
 /**
  * @brief

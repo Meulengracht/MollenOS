@@ -76,10 +76,10 @@ void dsfree(void* pointer)
 #endif
 }
 
-void dswait(OSFutexParameters_t* params, OSAsyncContext_t* asyncContext)
+oserr_t dswait(OSFutexParameters_t* params, OSAsyncContext_t* asyncContext)
 {
 #ifdef __LIBDS_KERNEL_BUILD
-    FutexWait(
+    return FutexWait(
         asyncContext,
         params->Futex0,
         params->Expected0,
@@ -90,7 +90,7 @@ void dswait(OSFutexParameters_t* params, OSAsyncContext_t* asyncContext)
         params->Deadline
     );
 #else
-    OSFutex(params, asyncContext);
+    return OSFutex(params, asyncContext);
 #endif
 }
 

@@ -65,12 +65,15 @@ OSLibraryLoad(
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
     SOInitializer_t          Initializer;
     struct library_element*  library;
+    struct library_element   element;
     Handle_t                 handle = HANDLE_INVALID;
     oserr_t                  oserr  = OS_EOK;
-    uintptr_t                entryAddress;
+    uintptr_t                entryAddress = 0;
 
-    // Special case
-    if (SharedObject == NULL) {
+    // Special case. An empty path means the program's own image as well. The
+    // process service would answer the program's entry point for it, which
+    // must never run as a library initializer.
+    if (SharedObject == NULL || SharedObject[0] == '\0') {
         return HANDLE_GLOBAL;
     }
 
@@ -91,41 +94,57 @@ OSLibraryLoad(
         return handle;
     }
 
+    // Allocate the table entry before the library is loaded. If memory runs
+    // out here, the process service has nothing loaded that we would have
+    // to unload again.
+    element.references = (atomic_int*)malloc(sizeof(atomic_int));
+    if (!element.references) {
+        MutexUnlock(&g_librariesLock);
+        _set_errno(ENOMEM);
+        return HANDLE_INVALID;
+    }
+
+    element.path = strdup(SharedObject);
+    if (!element.path) {
+        free(element.references);
+        MutexUnlock(&g_librariesLock);
+        _set_errno(ENOMEM);
+        return HANDLE_INVALID;
+    }
+
     sys_library_load(GetGrachtClient(), &msg.base, __crt_process_id(), SharedObject);
     gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
     sys_library_load_result(GetGrachtClient(), &msg.base, &oserr, (uintptr_t*)&handle, &entryAddress);
 
-    if (oserr == OS_EOK && handle != HANDLE_INVALID) {
-        struct library_element element;
-        element.references = (atomic_int*)malloc(sizeof(atomic_int));
-        if (!element.references) {
-            _set_errno(ENOMEM);
-            return HANDLE_INVALID;
-        }
-        
-        element.path = strdup(SharedObject);
-        if (!element.path) {
-            free(element.references);
-            _set_errno(ENOMEM);
-            return HANDLE_INVALID;
-        }
+    // A reply without a handle is a failed load too, whatever its status says.
+    if (oserr == OS_EOK && handle == HANDLE_INVALID) {
+        oserr = OS_EUNKNOWN;
+    }
 
-        element.handle = handle;
-        element.entryAddress = entryAddress;
-        atomic_store(element.references, 1);
-        hashtable_set(&g_libraries, &element);
+    // Only the status tells whether the load worked. The handle of a failed
+    // load must not reach the caller, where it would look like a loaded
+    // library.
+    if (oserr != OS_EOK) {
         MutexUnlock(&g_librariesLock);
-        
-        // run initializer. TLS must be registered first: this module was not
-        // part of the base library set, so DLL_ACTION_TLSREGISTER never ran
-        // for it - it also prepares this (loading) thread's TLS block for it.
-        Initializer = (SOInitializer_t)(void*)entryAddress;
-        if (Initializer != NULL) {
-            Initializer(DLL_ACTION_TLSREGISTER);
-            Initializer(DLL_ACTION_INITIALIZE);
-        }
-    } else {
-        MutexUnlock(&g_librariesLock);
+        free((void*)element.path);
+        free(element.references);
+        OsErrToErrNo(oserr);
+        return HANDLE_INVALID;
+    }
+
+    element.handle = handle;
+    element.entryAddress = entryAddress;
+    atomic_store(element.references, 1);
+    hashtable_set(&g_libraries, &element);
+    MutexUnlock(&g_librariesLock);
+
+    // run initializer. TLS must be registered first: this module was not
+    // part of the base library set, so DLL_ACTION_TLSREGISTER never ran
+    // for it - it also prepares this (loading) thread's TLS block for it.
+    Initializer = (SOInitializer_t)(void*)entryAddress;
+    if (Initializer != NULL) {
+        Initializer(DLL_ACTION_TLSREGISTER);
+        Initializer(DLL_ACTION_INITIALIZE);
     }
 
     OsErrToErrNo(oserr);
@@ -144,7 +163,11 @@ OSLibraryLookupFunction(
 		return NULL;
 	}
 
-    if (!g_initialized) {
+    // Every other handle comes from OSLibraryLoad, so none can be valid before
+    // the first library was loaded. HANDLE_GLOBAL names the program's own
+    // image. The process service resolves it without the library table, so
+    // it works before any library was loaded.
+    if (handle != HANDLE_GLOBAL && !g_initialized) {
         errno = ENOSYS;
         return NULL;
     }
@@ -175,6 +198,8 @@ OSLibraryUnload(
 {
     SOInitializer_t        initialize = NULL;
     struct so_enum_context enumContext;
+    const char*            path;
+    atomic_int*            referenceCount;
     int                    references;
     oserr_t                status = OS_EOK;
 
@@ -218,6 +243,17 @@ OSLibraryUnload(
         gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
         sys_library_unload_result(GetGrachtClient(), &msg.base, &status);
         OsErrToErrNo(status);
+
+        // The process service has dropped the handle. Remove the table entry
+        // as well, so the next load of this path asks the process service
+        // again. With the entry left in place it would answer the old handle.
+        if (status == OS_EOK) {
+            path           = enumContext.library->path;
+            referenceCount = enumContext.library->references;
+            hashtable_remove(&g_libraries, &(struct library_element) { .path = path });
+            free((void*)path);
+            free(referenceCount);
+        }
     }
     MutexUnlock(&g_librariesLock);
     return status;

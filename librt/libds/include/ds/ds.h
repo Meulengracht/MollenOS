@@ -38,7 +38,12 @@ DSDECL(void, dstrace(const char* fmt, ...));
 DSDECL(void, dswarning(const char* fmt, ...));
 DSDECL(void, dserror(const char* fmt, ...));
 
-DSDECL(void, dswait(OSFutexParameters_t*, OSAsyncContext_t*));
+/**
+ * Waits on the futex described by the parameters.
+ * @return OS_EOK when woken, OS_ETIMEOUT when the deadline in the parameters
+ *         passed first, or the error of the futex call.
+ */
+DSDECL(oserr_t, dswait(OSFutexParameters_t*, OSAsyncContext_t*));
 DSDECL(void, dswake(OSFutexParameters_t*));
 
 #endif //!__DATASTRUCTURES__

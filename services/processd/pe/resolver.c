@@ -59,7 +59,12 @@ __ResolveRelativePath(
     oserr_t            oserr;
     OSFileDescriptor_t fileDescriptor;
     char*              ldPathValue;
+    bool               found = false;
     TRACE("__ResolveRelativePath(path=%s)", path);
+
+    // The caller reads the full path only on OS_EOK. Clear it anyway, so a
+    // caller that frees it after a failure frees nothing.
+    *fullPathOut = NULL;
 
     // get the other side of LDPATH=
     ldPathValue = strchr(loadContext->Paths, '=');
@@ -72,6 +77,7 @@ __ResolveRelativePath(
             mstring_t* result = __TestRamdiskPath(i, path);
             if (result) {
                 *fullPathOut = mstr_new_u8(combined);
+                found = true;
                 free(combined);
                 break;
             }
@@ -83,11 +89,21 @@ __ResolveRelativePath(
             );
             if (oserr == OS_EOK) {
                 *fullPathOut = mstr_new_u8(combined);
+                found = true;
                 free(combined);
                 break;
             }
         }
         free(combined);
+    }
+
+    // No load path holds the file. The full path was never set, so the
+    // caller must not go on with it.
+    if (!found) {
+        return OS_ENOENT;
+    }
+    if (*fullPathOut == NULL) {
+        return OS_EOOM;
     }
     return OS_EOK;
 }
