@@ -29,3 +29,7 @@ add_app_target(osstat ""
         osstat.c
 )
 add_app_target(systat "" "" systat.c)
+
+# shutdown asks the power service (powerd) to turn the machine off or reset it
+add_app_target(shutdown "" "" shutdown.c)
+add_dependencies(shutdown service_clients)
