@@ -32,7 +32,7 @@
 #include <dependency/controller/calls.h>
 #include <dependency/controller/gpio.h>
 #include <dependency/controller/record.h>
-#include <request-wait.h>
+#include <ddk/request-wait.h>
 #include <time-point.h>
 
 #include <ctt_clock_service_client.h>
@@ -55,10 +55,10 @@ __ControllerWait(
     // usched_job_sleep takes a UTC time point, so the deadline uses the same clock.
     if (DmTimeFromNow(DM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
         ERROR("__ControllerWait: %s could not read the clock", request);
-        DmRequestAbandon(context, request);
+        RequestAbandon(context, request);
         return OS_EUNKNOWN;
     }
-    return DmRequestWait(context, request, &deadline, DM_CONTROLLER_CALL_POLL_MS);
+    return RequestWait(context, request, &deadline, DM_CONTROLLER_CALL_POLL_MS);
 }
 
 // Both halves of a request share these two steps. The request name and the

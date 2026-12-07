@@ -37,19 +37,29 @@ struct PciDevice;
  * is refused. A function directly on the root bus has no bridge above it and
  * passes.
  *
- * Only configuration space is read. The caller must keep the function and
- * its parent chain alive, and serialize the call with the bus scan and host
- * removal (the PCI critical section).
+ * Only configuration space is read, and nothing is logged. What a failed
+ * rule means depends on the caller: PciDeviceCheckIsolation refuses the
+ * function and logs a warning, while a function that cannot ask for a
+ * message controller of its own just stays on its host's controller.
+ * The caller must keep the function and its parent chain alive, and
+ * serialize the call with the bus scan and host removal (the PCI critical
+ * section).
  *
- * @param device Discovered PCI function whose Parent chain reaches the root
- *               device of its host.
+ * @param device    Discovered PCI function whose Parent chain reaches the
+ *                  root device of its host.
+ * @param bridgeOut Receives the nearest bridge that fails the rule. Only
+ *                  written when the rule fails.
+ * @param typeOut   Receives the PCI Express port type of that bridge, as
+ *                  PciReadExpressPortType reads it (-1 without a PCI Express
+ *                  capability). Only written when the rule fails.
  * @return OS_EOK when the requester ID reaches the root unchanged.
- *         OS_ENOTSUPPORTED when a bridge may replace it. A refusal logs one
- *         warning that names the function and the bridge.
+ *         OS_ENOTSUPPORTED when a bridge may replace it.
  */
 __EXTERN oserr_t
 PciDeviceCheckBridges(
-    _In_ struct PciDevice* device);
+    _In_  struct PciDevice*  device,
+    _Out_ struct PciDevice** bridgeOut,
+    _Out_ int*               typeOut);
 
 /**
  * @brief Decides whether an IOMMU may translate the DMA of a PCI function

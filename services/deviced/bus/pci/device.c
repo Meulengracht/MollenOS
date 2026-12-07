@@ -716,22 +716,33 @@ PciDeviceAllowsDriverBinding(
 // Tells whether a function asks the kernel for a message controller of its
 // own. A host with a firmware node names one controller for all of its
 // functions. A function whose requester ID a bridge may replace would get a
-// controller for an ID that its messages do not carry. The bridge rule reads
-// configuration space, so it runs in the PCI critical section.
+// controller for an ID that its messages do not carry. Such a function is
+// not refused anything, it stays on its host's controller, so this is only
+// traced. The bridge rule reads configuration space, so it runs in the PCI
+// critical section.
 static int
 __PciAsksOwnInterruptController(
     _In_ PciDevice_t* device)
 {
-    oserr_t status;
+    PciDevice_t* bridge;
+    oserr_t      status;
+    int          type;
 
     if (device->Host->Firmware != NULL) {
         return 0;
     }
 
     PciCriticalSectionEnter();
-    status = PciDeviceCheckBridges(device);
+    status = PciDeviceCheckBridges(device, &bridge, &type);
     PciCriticalSectionLeave();
-    return status == OS_EOK;
+    if (status != OS_EOK) {
+        TRACE("__PciAsksOwnInterruptController: %u:%u:%u.%u stays on its host's controller, bridge "
+            "%u:%u:%u.%u (PCI Express port type %i) may replace its requester ID",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            bridge->Host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function, type);
+        return 0;
+    }
+    return 1;
 }
 
 oserr_t

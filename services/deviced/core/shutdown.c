@@ -39,7 +39,7 @@
 
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
-#include <request-wait.h>
+#include <ddk/request-wait.h>
 #include <time-point.h>
 
 #include "device-private.h"
@@ -235,7 +235,7 @@ __StopDriver(
         return OS_ECONNABORTED;
     }
 
-    status = DmRequestWait(&msg.base, "driver stop", &deadline, DM_SHUTDOWN_POLL_MS);
+    status = RequestWait(&msg.base, "driver stop", &deadline, DM_SHUTDOWN_POLL_MS);
     if (status != OS_EOK) {
         return status;
     }

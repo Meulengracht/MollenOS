@@ -26,6 +26,7 @@ endmacro ()
 # build services
 add_subdirectory(deviced)
 add_subdirectory(filed)
+add_subdirectory(powerd)
 add_subdirectory(processd)
 add_subdirectory(served)
 add_subdirectory(syslogd)
