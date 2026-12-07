@@ -1,4 +1,4 @@
-set(SERVICES  "device;file;mount;net/sys/socket;process;served/chef/served;session;storage;syslog/sys/log;usb")
+set(SERVICES  "device;file;mount;net/sys/socket;power;process;served/chef/served;session;storage;syslog/sys/log;usb")
 set(CONTRACTS "clock;driver;filesystem;gpio;graphics;graphics_v3d;input;netadapter;serial;storage;usbhost;usbhub")
 set(GENERATOR_PATH "${CMAKE_SOURCE_DIR}/librt/libgracht/generator/parser.py")
 

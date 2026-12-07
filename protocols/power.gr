@@ -1,0 +1,33 @@
+/**
+ * Power Service
+ * Turns the machine off or resets it, after the filesystems are unmounted and
+ * the drivers are stopped. powerd serves it. See
+ * docs/system-shutdown-design.md.
+ */
+
+import "types"
+
+namespace sys
+
+// What a shutdown ends with. The values match enum OSSystemPowerKind
+// (os/types/power.h), and 0 is no kind.
+//   POWER_OFF: the machine is turned off.
+//   REBOOT:    the machine is reset.
+enum shutdown_kind {
+    POWER_OFF = 1,
+    REBOOT = 2
+}
+
+service power : message {
+    // Shuts the system down. powerd asks filed to unmount every filesystem
+    // (60 seconds), then deviced to stop every driver (120 seconds), then the
+    // kernel to turn the machine off or reset it. A step that fails or does
+    // not answer in time is logged, and the next step runs anyway.
+    // A shutdown that works never answers, as the machine goes off or resets.
+    // Results:
+    //   OS_EINVALPARAMS kind is not a shutdown kind. Nothing was done.
+    //   OS_EBUSY        a shutdown is running. Nothing more was done.
+    //   Another error   the kernel refused the power call. The filesystems
+    //                   are unmounted and the drivers stopped by then.
+    func shutdown(shutdown_kind kind) : (oserr_t result) = 1;
+}
