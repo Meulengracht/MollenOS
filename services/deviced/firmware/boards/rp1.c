@@ -459,6 +459,46 @@ FdtEnumerateRp1Children(
     return OS_EOK;
 }
 
+// Removes every RP1 dma-ranges window whose PCI target overlaps the target
+// of an earlier window. The first window in tree order wins, the way Linux
+// resolves dma-ranges (it uses the first range that holds an address).
+//
+// The Raspberry Pi 5 and Compute Module 5 trees map RAM twice: RP1 address
+// 0x10_0000_0000 and RP1 address 0 both reach PCI 0x10_0000_0000. Linux gives
+// RP1 devices the first, high alias. On a Compute Module 5 the RP1 GEM could
+// not read descriptors at low alias addresses (TSR.USED set, TBQPH 0), so
+// only the alias that Linux uses is kept.
+static void
+__Rp1DropAliasWindows(
+    _InOut_ FdtDmaBusWindows_t* windows)
+{
+    uint32_t count = 0;
+
+    for (uint32_t j = 0; j < windows->Count; j++) {
+        const FdtDmaWindow_t* window = &windows->Windows[j];
+        uint64_t              end = window->ParentBase + (window->Length - 1);
+        int                   alias = 0;
+
+        for (uint32_t i = 0; i < count; i++) {
+            const FdtDmaWindow_t* kept = &windows->Windows[i];
+            uint64_t              keptEnd = kept->ParentBase + (kept->Length - 1);
+
+            if (window->ParentBase <= keptEnd && kept->ParentBase <= end) {
+                alias = 1;
+                break;
+            }
+        }
+
+        if (alias) {
+            TRACE("__Rp1DropAliasWindows: window %u (RP1 0x%llx) aliases an earlier PCI target, dropped",
+                j, (unsigned long long)window->ChildBase);
+            continue;
+        }
+        windows->Windows[count++] = *window;
+    }
+    windows->Count = count;
+}
+
 static oserr_t
 __Rp1DmaPath(
     _In_    const struct FdtResources* nodes,
@@ -513,6 +553,11 @@ __Rp1DmaPath(
     if (status != OS_EOK) {
         WARNING("__Rp1DmaPath: child %u bus DMA ranges rejected (%u)", walk->ChildNode, status);
         return status;
+    }
+
+    // An empty dma-ranges (identity) has no windows to choose between.
+    if (child.State == FdtDmaPropertyWindows) {
+        __Rp1DropAliasWindows(&child);
     }
 
     status = FdtDmaCompose(&child, walk->Parent, &walk->Result);
