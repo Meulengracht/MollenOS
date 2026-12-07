@@ -69,8 +69,8 @@ __GetReservedStreamTable(
 
     if (table == NULL) {
         ERROR("__GetReservedStreamTable: reserved slot %u at %llx has no record",
-              slot, unit->Common.Description.RegisterBase);
-        return ArmSMMUUnitFail(&unit->Common, OS_EUNKNOWN);
+              slot, unit->Description.RegisterBase);
+        return DMAIOMMUUnitBaseFail(&unit->Base, OS_EUNKNOWN);
     }
     *tableOut = table;
     return OS_EOK;
@@ -95,7 +95,7 @@ __ReserveStreamTables(
         // allocation.
         if (sparse_array_reserve(&unit->StreamTables, slot, &record) != 0) {
             ERROR("__ReserveStreamTables: allocating the record of slot %u at %llx failed",
-                  slot, unit->Common.Description.RegisterBase);
+                  slot, unit->Description.RegisterBase);
             return OS_EOOM;
         }
     }
@@ -165,7 +165,7 @@ __ValidateHardwareIDs(
 {
     if (hardwareIDs == NULL || hardwareIDCount == 0 || hardwareIDCount > SMMUV3_MAX_HARDWARE_IDS) {
         ERROR("__ValidateHardwareIDs: missing SID array or invalid count %u at %llx",
-              hardwareIDCount, unit->Common.Description.RegisterBase);
+              hardwareIDCount, unit->Description.RegisterBase);
         return OS_EINVALPARAMS;
     }
 
@@ -177,20 +177,20 @@ __ValidateHardwareIDs(
         // stays a valid index of the record array.
         if ((sid >> SMMUV3_STREAM_SPLIT) >= unit->StreamTableCount) {
             WARNING("__ValidateHardwareIDs: SID %u exceeds the %u supported bits at %llx",
-                    sid, unit->SIDBits, unit->Common.Description.RegisterBase);
+                    sid, unit->SIDBits, unit->Description.RegisterBase);
             return OS_ENOTSUPPORTED;
         }
 
         if (__IsHardwareIDReserved(unit, sid)) {
             WARNING("__ValidateHardwareIDs: SID %u is already in use at %llx",
-                    sid, unit->Common.Description.RegisterBase);
+                    sid, unit->Description.RegisterBase);
             return OS_EEXISTS;
         }
 
         for (uint32_t previous = 0; previous < index; previous++) {
             if (hardwareIDs[previous] == sid) {
                 ERROR("__ValidateHardwareIDs: duplicate SID %u at %llx",
-                      sid, unit->Common.Description.RegisterBase);
+                      sid, unit->Description.RegisterBase);
                 return OS_EINVALPARAMS;
             }
         }
@@ -215,11 +215,11 @@ __FreeNewStreamTables(
             return status;
         }
 
-        status = DMAIOMMUMemoryFree(&unit->Common.Memory, &table->Block);
+        status = DMAIOMMUMemoryFree(&unit->Base.Memory, &table->Block);
         if (status != OS_EOK) {
             ERROR("__FreeNewStreamTables: freeing L2 table %u at %llx failed: %u",
-                  newSlots[index], unit->Common.Description.RegisterBase, status);
-            return ArmSMMUUnitFail(&unit->Common, status);
+                  newSlots[index], unit->Description.RegisterBase, status);
+            return DMAIOMMUUnitBaseFail(&unit->Base, status);
         }
     }
     return OS_EOK;
@@ -238,16 +238,16 @@ __AllocateStreamTable(
     oserr_t   status;
 
     status = DMAIOMMUMemoryAllocate(
-        &unit->Common.Memory,
+        &unit->Base.Memory,
         DMA_IOMMU_MEMORY_PAGE_SIZE,
         DMA_IOMMU_MEMORY_PAGE_SIZE,
         &table->Block
     );
     if (status != OS_EOK) {
         ERROR("__AllocateStreamTable: allocating L2 table %u at %llx failed: %u",
-              slot, unit->Common.Description.RegisterBase, status);
-        if (unit->Common.Memory.State == DMAIOMMUMemoryFailed) {
-            ArmSMMUUnitFail(&unit->Common, status);
+              slot, unit->Description.RegisterBase, status);
+        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {
+            DMAIOMMUUnitBaseFail(&unit->Base, status);
         }
         return status;
     }
@@ -341,7 +341,7 @@ SMMUv3HardwareIDsPrepare(
     // 4. Mark the SIDs reserved in their records.
     if (space->HasConnection) {
         WARNING("SMMUv3HardwareIDsPrepare: VMID %u at %llx already has a connection",
-                space->VMID, unit->Common.Description.RegisterBase);
+                space->VMID, unit->Description.RegisterBase);
         return OS_EBUSY;
     }
 
@@ -358,7 +358,7 @@ SMMUv3HardwareIDsPrepare(
     connection = kmalloc(sizeof(SMMUv3Connection_t) + hardwareIDCount * sizeof(uint32_t));
     if (connection == NULL) {
         ERROR("SMMUv3HardwareIDsPrepare: allocating connection for VMID %u at %llx failed",
-              space->VMID, unit->Common.Description.RegisterBase);
+              space->VMID, unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
@@ -393,7 +393,7 @@ SMMUv3HardwareIDsPrepare(
     space->HasConnection = true;
     *connectionOut = connection;
     TRACE("SMMUv3HardwareIDsPrepare: reserved %u SIDs for VMID %u at %llx",
-          hardwareIDCount, space->VMID, unit->Common.Description.RegisterBase);
+          hardwareIDCount, space->VMID, unit->Description.RegisterBase);
     return OS_EOK;
 }
 
@@ -440,7 +440,7 @@ __WriteTranslationFields(
     control = (64U - unit->AddressBits) |
               ((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << SMMUV3_VTCR_SL0_SHIFT) |
               SMMUV3_VTCR_OUTER_SHARED | (unit->AddressEncoding << SMMUV3_VTCR_PS_SHIFT);
-    if (unit->Common.Memory.Allocation.Cached) {
+    if (unit->Base.Memory.Allocation.Cached) {
         control |= SMMUV3_VTCR_CACHE_WB;
     }
 
@@ -563,7 +563,7 @@ SMMUv3HardwareIDsConnect(
 
     if (connection->Phase != SMMUv3ConnectionPrepared) {
         WARNING("SMMUv3HardwareIDsConnect: VMID %u at %llx cannot connect from phase %u",
-                space->VMID, space->Unit->Common.Description.RegisterBase, (uint32_t)connection->Phase);
+                space->VMID, space->Unit->Description.RegisterBase, (uint32_t)connection->Phase);
         return OS_EBUSY;
     }
 
@@ -578,7 +578,7 @@ SMMUv3HardwareIDsConnect(
     while (connection->Index < connection->Count) {
         if (DMAIOMMUDeadlineExpired(&deadline)) {
             WARNING("SMMUv3HardwareIDsConnect: timeout at %llx before SID %u, %u of %u connected",
-                    space->Unit->Common.Description.RegisterBase, connection->HardwareIDs[connection->Index],
+                    space->Unit->Description.RegisterBase, connection->HardwareIDs[connection->Index],
                     connection->Index, connection->Count);
             return OS_ETIMEOUT;
         }
@@ -586,7 +586,7 @@ SMMUv3HardwareIDsConnect(
         status = __ConnectStream(space, connection, &deadline);
         if (status != OS_EOK) {
             WARNING("SMMUv3HardwareIDsConnect: SID %u at %llx stopped in phase %u: %u",
-                    connection->HardwareIDs[connection->Index], space->Unit->Common.Description.RegisterBase,
+                    connection->HardwareIDs[connection->Index], space->Unit->Description.RegisterBase,
                     (uint32_t)connection->Phase, status);
             return status;
         }
@@ -596,7 +596,7 @@ SMMUv3HardwareIDsConnect(
 
     connection->Phase = SMMUv3ConnectionConnected;
     TRACE("SMMUv3HardwareIDsConnect: %u SIDs use VMID %u at %llx",
-          connection->Count, space->VMID, space->Unit->Common.Description.RegisterBase);
+          connection->Count, space->VMID, space->Unit->Description.RegisterBase);
     return OS_EOK;
 }
 
@@ -618,7 +618,7 @@ __AbortStreams(
     while (connection->Index < connection->Count) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__AbortStreams: timeout at %llx before SID %u, %u of %u aborted",
-                    unit->Common.Description.RegisterBase, connection->HardwareIDs[connection->Index],
+                    unit->Description.RegisterBase, connection->HardwareIDs[connection->Index],
                     connection->Index, connection->Count);
             return OS_ETIMEOUT;
         }
@@ -642,7 +642,7 @@ __AbortStreams(
         status = SMMUv3CommandBatchRun(unit, &connection->Batch, deadline);
         if (status != OS_EOK) {
             WARNING("__AbortStreams: abort invalidation for SID %u at %llx failed: %u",
-                    sid, unit->Common.Description.RegisterBase, status);
+                    sid, unit->Description.RegisterBase, status);
             return status;
         }
 
@@ -733,7 +733,7 @@ SMMUv3HardwareIDsDisconnect(
 
     connection->Phase = SMMUv3ConnectionDisconnected;
     TRACE("SMMUv3HardwareIDsDisconnect: %u SIDs left VMID %u at %llx",
-          connection->Count, space->VMID, unit->Common.Description.RegisterBase);
+          connection->Count, space->VMID, unit->Description.RegisterBase);
     return OS_EOK;
 }
 
@@ -752,8 +752,8 @@ SMMUv3HardwareIDsDestroy(
     if ((connection->Phase != SMMUv3ConnectionPrepared && connection->Phase != SMMUv3ConnectionDisconnected) ||
         connection->Space != space || !space->HasConnection) {
         ERROR("SMMUv3HardwareIDsDestroy: connection for VMID %u at %llx is active or belongs to another space, phase %u",
-              space->VMID, unit->Common.Description.RegisterBase, (uint32_t)connection->Phase);
-        ArmSMMUUnitFail(&unit->Common, OS_EBUSY);
+              space->VMID, unit->Description.RegisterBase, (uint32_t)connection->Phase);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EBUSY);
         return;
     }
 
@@ -763,7 +763,7 @@ SMMUv3HardwareIDsDestroy(
     status = __MarkHardwareIDs(unit, connection->HardwareIDs, connection->Count, false);
     if (status != OS_EOK) {
         ERROR("SMMUv3HardwareIDsDestroy: releasing the SIDs of VMID %u at %llx failed: %u",
-              space->VMID, unit->Common.Description.RegisterBase, status);
+              space->VMID, unit->Description.RegisterBase, status);
     }
     space->HasConnection = false;
     kfree(connection);

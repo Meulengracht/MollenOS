@@ -176,12 +176,17 @@ typedef oserr_t (*DMAIOMMUPageTablePoll_t)(void* context);
  *
  * Hold the unit mutex. Pass a zeroed table and a unit whose Format, limits and
  * hooks are set. The format must have 3 to 6 levels and all four callbacks.
- * Leaves table without a root if this fails.
+ * The levels must also cover the unit's AddressLimit. A walk with Levels
+ * levels translates 12 + 9 * Levels address bits (39 for 3 levels, 48 for 4,
+ * 57 for 5, and every 64-bit address for 6), so AddressLimit may be at most
+ * 2^(12 + 9 * Levels) - 1. A higher limit would let two device addresses use
+ * the same entries. Leaves table without a root if this fails.
  *
  * @param table Zeroed page table record to initialize.
  * @param unit  Unit configuration and table memory pool.
  * @return OS_EOK on success, OS_EINVALPARAMS for a missing or unsupported
- *         format, or the error of the table memory pool.
+ *         format or an AddressLimit the levels cannot cover, or the error of
+ *         the table memory pool.
  */
 KERNELABI oserr_t KERNELAPI
 DMAIOMMUPageTableCreate(

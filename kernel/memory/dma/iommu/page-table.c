@@ -103,13 +103,14 @@ __FreePages(
     return OS_EOK;
 }
 
-// Checks that the unit has a format the builder can walk: 3 to 6 levels and
-// all four entry callbacks.
+// Checks that the unit has a format the builder can walk: 3 to 6 levels, all
+// four entry callbacks, and enough levels for the unit's AddressLimit.
 static oserr_t
 __ValidateFormat(
     _In_ const DMAIOMMUPageTableConfig_t* unit)
 {
     const DMAIOMMUPageTableFormat_t* format = unit->Format;
+    unsigned int                     coveredBits;
 
     if (format == NULL) {
         ERROR("__ValidateFormat: unit at %llx has no table format", (unsigned long long)unit->UnitAddress);
@@ -125,6 +126,18 @@ __ValidateFormat(
     if (format->EncodeTable == NULL || format->EncodeLeaf == NULL ||
         format->IsTable == NULL || format->GetAddress == NULL) {
         ERROR("__ValidateFormat: table format at %llx is missing a callback", (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    // A walk with Levels levels covers the 12 offset bits plus 9 bits per
+    // level. A device address above that would wrap around in the root table
+    // and use the same entries as a lower address. 6 levels cover 66 bits,
+    // more than a uint64_t holds, so the shift is only done below 64 bits.
+    coveredBits = DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * format->Levels;
+    if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {
+        ERROR("__ValidateFormat: address limit %llx at %llx needs more than the %u bits of %u table levels",
+              (unsigned long long)unit->AddressLimit, (unsigned long long)unit->UnitAddress,
+              coveredBits, format->Levels);
         return OS_EINVALPARAMS;
     }
     return OS_EOK;

@@ -91,7 +91,8 @@ DeviceInterruptMessageControllerResolve(
     _In_  const InterruptMessageControllerIdentity_t* query,
     _Out_ uuid_t*                                     idOut)
 {
-    // Look up a controller discovered by the kernel. This creates no domain.
+    // Look up a controller the kernel registered at boot. For a PCI function,
+    // the first resolve may make the kernel create the function's controller.
     return Syscall_InterruptMessageControllerResolve(query, idOut);
 }
 

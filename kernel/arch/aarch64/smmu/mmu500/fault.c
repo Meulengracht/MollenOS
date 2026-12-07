@@ -23,7 +23,7 @@
  *   it into a DMAIOMMUFault_t record for the caller, and the unit stays healthy.
  * - A unit failure: the fault points at a table or register that the kernel
  *   wrote, or at the unit itself. The unit is failed permanently through
- *   ArmSMMUUnitFail, which keeps control memory allocated.
+ *   DMAIOMMUUnitBaseFail, which keeps control memory allocated.
  * Only Poll clears fault bits, and it clears a device fault only after writing
  * its record. Every other check leaves the bits latched for Poll.
  */
@@ -136,14 +136,14 @@ SMMU500WriteChecked(
 {
     uint32_t observed;
 
-    __SMMU500Write32(unit->Common.Registers, offset, value);
+    __SMMU500Write32(unit->Base.Registers, offset, value);
     __SMMU500Barrier();
 
-    observed = __SMMU500Read32(unit->Common.Registers, offset);
+    observed = __SMMU500Read32(unit->Base.Registers, offset);
     if ((observed & mask) != (value & mask)) {
         ERROR("SMMU500WriteChecked: register %x at %llx rejected value %x (mask %x), read %x",
-              offset, unit->Common.Description.RegisterBase, value, mask, observed);
-        ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+              offset, unit->Description.RegisterBase, value, mask, observed);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
         return OS_ECANCELLED;
     }
     return SMMU500FaultCheck(unit);
@@ -239,9 +239,9 @@ __ReadGlobalFault(
     _Out_ __SMMU500FaultSnapshot_t* snapshot)
 {
     snapshot->Status = status;
-    snapshot->Address = __SMMU500Read64(unit->Common.Registers, SMMU500_GFAR);
-    snapshot->Syndrome = __SMMU500Read32(unit->Common.Registers, SMMU500_GFSYNR0);
-    snapshot->StreamID = __SMMU500Read32(unit->Common.Registers, SMMU500_GFSYNR1) & SMMU500_GFSYNR1_SID;
+    snapshot->Address = __SMMU500Read64(unit->Base.Registers, SMMU500_GFAR);
+    snapshot->Syndrome = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR0);
+    snapshot->StreamID = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR1) & SMMU500_GFSYNR1_SID;
     snapshot->Write = (snapshot->Syndrome & SMMU500_GFSYNR0_WRITE) != 0;
 }
 
@@ -259,10 +259,10 @@ __ReadContextFault(
     uint32_t syndrome;
 
     snapshot->Status = status;
-    snapshot->Address = __SMMU500Read64(unit->Common.Registers, bankOffset + SMMU500_CB_FAR);
-    snapshot->Syndrome = __SMMU500Read32(unit->Common.Registers, bankOffset + SMMU500_CB_FSYNR0);
+    snapshot->Address = __SMMU500Read64(unit->Base.Registers, bankOffset + SMMU500_CB_FAR);
+    snapshot->Syndrome = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_FSYNR0);
     syndrome = __SMMU500Read32(
-        unit->Common.Registers,
+        unit->Base.Registers,
         __SMMU500GlobalPage1Offset(unit) + SMMU500_CBFRSYNRA(bank)
     );
     snapshot->StreamID = syndrome & SMMU500_CBFRSYNRA_SID;
@@ -278,12 +278,12 @@ __FailForGlobalFault(
     _In_ const __SMMU500FaultSnapshot_t* snapshot,
     _In_ const char*                     reason)
 {
-    uint32_t extra = __SMMU500Read32(unit->Common.Registers, SMMU500_GFSYNR2);
+    uint32_t extra = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSYNR2);
 
     ERROR("__FailForGlobalFault: %s at %llx, SID %u, GFSR %x, GFAR %llx, GFSYNR0 %x, GFSYNR2 %x",
-          reason, unit->Common.Description.RegisterBase, snapshot->StreamID, snapshot->Status,
+          reason, unit->Description.RegisterBase, snapshot->StreamID, snapshot->Status,
           snapshot->Address, snapshot->Syndrome, extra);
-    ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
 }
 
 // Log a context bank fault that fails the unit, then fail it. The log line
@@ -296,9 +296,9 @@ __FailForContextFault(
     _In_ const char*                     reason)
 {
     ERROR("__FailForContextFault: %s at %llx, bank %u, SID %u, FSR %x, FAR %llx, FSYNR0 %x",
-          reason, unit->Common.Description.RegisterBase, bank, snapshot->StreamID,
+          reason, unit->Description.RegisterBase, bank, snapshot->StreamID,
           snapshot->Status, snapshot->Address, snapshot->Syndrome);
-    ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
 }
 
 // Fill a fault record from a device fault. Address and direction are only
@@ -339,7 +339,7 @@ __ClearStatus(
     _In_ uint32_t       offset,
     _In_ uint32_t       clear)
 {
-    __SMMU500Write32(unit->Common.Registers, offset, clear);
+    __SMMU500Write32(unit->Base.Registers, offset, clear);
     __SMMU500Barrier();
 }
 
@@ -353,13 +353,13 @@ SMMU500FaultCheck(
     const char*                   reason;
 
     // A failed unit stays failed, so there is nothing more to decide.
-    if (unit->Common.CompletionUnreliable) {
+    if (unit->Base.CompletionUnreliable) {
         return OS_ECANCELLED;
     }
 
     // Device faults stay latched so Poll can return their records. Only a
     // unit failure is acted on here.
-    status = __SMMU500Read32(unit->Common.Registers, SMMU500_GFSR);
+    status = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSR);
     if ((status & SMMU500_GFSR_W1C) == 0) {
         return OS_EOK;
     }
@@ -386,7 +386,7 @@ __CheckContextFault(
     uint32_t                      status;
     const char*                   reason;
 
-    status = __SMMU500Read32(unit->Common.Registers, bankOffset + SMMU500_CB_FSR);
+    status = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_FSR);
     if ((status & SMMU500_FSR_FAULTS) == 0) {
         return;
     }
@@ -410,10 +410,10 @@ SMMU500FaultCheckAll(
         return status;
     }
 
-    for (uint32_t bank = 0; bank < unit->ContextCount && !unit->Common.CompletionUnreliable; bank++) {
+    for (uint32_t bank = 0; bank < unit->ContextCount && !unit->Base.CompletionUnreliable; bank++) {
         __CheckContextFault(unit, bank);
     }
-    return DMAIOMMUUnitCheck(unit->Common.Backend);
+    return DMAIOMMUUnitCheck(unit->Base.Backend);
 }
 
 // Read and clear the global fault status. A device fault fills fault and
@@ -428,7 +428,7 @@ __PollGlobalFault(
     uint32_t                      status;
     const char*                   reason;
 
-    status = __SMMU500Read32(unit->Common.Registers, SMMU500_GFSR);
+    status = __SMMU500Read32(unit->Base.Registers, SMMU500_GFSR);
     if ((status & SMMU500_GFSR_W1C) == 0) {
         return false;
     }
@@ -462,7 +462,7 @@ __PollContextFault(
     uint32_t                      status;
     const char*                   reason;
 
-    status = __SMMU500Read32(unit->Common.Registers, statusOffset);
+    status = __SMMU500Read32(unit->Base.Registers, statusOffset);
     if ((status & SMMU500_FSR_FAULTS) == 0) {
         return false;
     }
@@ -504,5 +504,5 @@ SMMU500FaultPoll(
     }
 
     *countOut = count;
-    return DMAIOMMUUnitCheck(unit->Common.Backend);
+    return DMAIOMMUUnitCheck(unit->Base.Backend);
 }

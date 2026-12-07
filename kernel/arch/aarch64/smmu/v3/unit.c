@@ -22,6 +22,7 @@
  */
 
 #include "private.h"
+#include "../../common/device.h"
 #include <debug.h>
 #include <heap.h>
 #include <limits.h>
@@ -61,13 +62,13 @@ __CheckHardwareSupport(
     // AIDR encodes 0..4 for SMMUv3.0 through SMMUv3.4. Higher values are unknown.
     if (architectureRevision > 4U) {
         ERROR("__CheckHardwareSupport: unknown architecture revision %x at %llx",
-              architectureRevision, unit->Common.Description.RegisterBase);
+              architectureRevision, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
-    if (!unit->Common.Description.TableCoherent || (id0 & required) != required) {
+    if (!unit->Description.TableCoherent || (id0 & required) != required) {
         ERROR("__CheckHardwareSupport: stage-2, AArch64 tables and coherent table walks are required at %llx",
-              unit->Common.Description.RegisterBase);
+              unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
@@ -76,7 +77,7 @@ __CheckHardwareSupport(
     // this driver cannot resume), and two-level stream tables (format 1).
     if ((tableEndianness != 0 && tableEndianness != 2) || stallMode > 1 || streamTableFormat != 1) {
         ERROR("__CheckHardwareSupport: unsupported endian %u, stall %u or table format %u at %llx",
-              tableEndianness, stallMode, streamTableFormat, unit->Common.Description.RegisterBase);
+              tableEndianness, stallMode, streamTableFormat, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
@@ -84,14 +85,14 @@ __CheckHardwareSupport(
     // because this driver allocates all control memory dynamically in RAM.
     if ((id1 & SMMUV3_IDR1_PRESET) != 0) {
         ERROR("__CheckHardwareSupport: fixed table or queue bases are not supported at %llx",
-              unit->Common.Description.RegisterBase);
+              unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
     // Require 4 KiB page support and a valid physical output width (0..6).
     if ((id5 & SMMUV3_IDR5_GRANULE4K) == 0 || outputAddressEncoding >= 7U) {
         ERROR("__CheckHardwareSupport: 4 KiB pages or a known output address size are missing at %llx, IDR5 %x",
-              unit->Common.Description.RegisterBase, id5);
+              unit->Description.RegisterBase, id5);
         return OS_ENOTSUPPORTED;
     }
     return OS_EOK;
@@ -114,7 +115,7 @@ __ReadCapacities(
         unit->CommandBits < 2U || unit->CommandBits > 19U ||
         unit->EventBits < 1U || unit->EventBits > 19U) {
         ERROR("__ReadCapacities: unsupported SID or queue size at %llx, IDR1 %x",
-              unit->Common.Description.RegisterBase, id1);
+              unit->Description.RegisterBase, id1);
         return OS_ENOTSUPPORTED;
     }
 
@@ -124,7 +125,7 @@ __ReadCapacities(
     // hardware and software refuse the same Stream IDs.
     if (unit->SIDBits > SMMUV3_MAX_SID_BITS) {
         TRACE("__ReadCapacities: using %u of %u SID bits at %llx",
-              SMMUV3_MAX_SID_BITS, unit->SIDBits, unit->Common.Description.RegisterBase);
+              SMMUV3_MAX_SID_BITS, unit->SIDBits, unit->Description.RegisterBase);
         unit->SIDBits = SMMUV3_MAX_SID_BITS;
     }
     unit->StreamTableCount = 1U << (unit->SIDBits - SMMUV3_STREAM_SPLIT);
@@ -149,15 +150,15 @@ __ProbeHardware(
     _In_ SMMUv3Unit_t* unit)
 {
     static const uint32_t addressBits[] = { 32, 36, 40, 42, 44, 48, 52 };
-    uint32_t              id0 = __SMMUv3Read32(unit->Common.Registers, SMMUV3_IDR0);
-    uint32_t              id1 = __SMMUv3Read32(unit->Common.Registers, SMMUV3_IDR1);
-    uint32_t              id5 = __SMMUv3Read32(unit->Common.Registers, SMMUV3_IDR5);
-    uint32_t              architectureRevision = __SMMUv3Read32(unit->Common.Registers, SMMUV3_AIDR);
+    uint32_t              id0 = __SMMUv3Read32(unit->Base.Registers, SMMUV3_IDR0);
+    uint32_t              id1 = __SMMUv3Read32(unit->Base.Registers, SMMUV3_IDR1);
+    uint32_t              id5 = __SMMUv3Read32(unit->Base.Registers, SMMUV3_IDR5);
+    uint32_t              architectureRevision = __SMMUv3Read32(unit->Base.Registers, SMMUV3_AIDR);
     uint32_t              outputAddressEncoding = id5 & SMMUV3_IDR5_OAS_MASK;
     oserr_t               status;
 
     TRACE("__ProbeHardware: unit %llx, IIDR %x, AIDR %x, IDR0 %x, IDR1 %x, IDR5 %x",
-          unit->Common.Description.RegisterBase, __SMMUv3Read32(unit->Common.Registers, SMMUV3_IIDR),
+          unit->Description.RegisterBase, __SMMUv3Read32(unit->Base.Registers, SMMUV3_IIDR),
           architectureRevision, id0, id1, id5);
     
     status = __CheckHardwareSupport(unit, id0, id1, id5, architectureRevision);
@@ -200,14 +201,14 @@ __AllocateSoftwareState(
             SMMUV3_STREAM_RECORDS_PER_LEAF,
             unit->StreamTableCount) != 0) {
         ERROR("__AllocateSoftwareState: allocating the record array of %u slots at %llx failed",
-              unit->StreamTableCount, unit->Common.Description.RegisterBase);
+              unit->StreamTableCount, unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
     unit->VMIDs = kmalloc(unit->VMIDCount / 8U);
     if (unit->VMIDs == NULL) {
         ERROR("__AllocateSoftwareState: allocating VMID bitmap at %llx failed",
-              unit->Common.Description.RegisterBase);
+              unit->Description.RegisterBase);
         sparse_array_destroy(&unit->StreamTables);
         return OS_EOOM;
     }
@@ -256,7 +257,13 @@ SMMUv3UnitCreate(
 
     // Map registers and read hardware IDs without writing anything or exposing
     // RAM to the controller.
-    status = ArmSMMUUnitCommonInitialize(&unit->Common, description);
+    unit->Description = *description;
+    status = DMAIOMMUUnitBaseInitialize(
+        &unit->Base,
+        description->RegisterBase,
+        description->RegisterLength,
+        Arm64MapDevice
+    );
     if (status != OS_EOK) {
         kfree(unit);
         return status;
@@ -285,7 +292,7 @@ SMMUv3UnitCreate(
         &config,
         &g_operations,
         unit,
-        &unit->Common.Backend
+        &unit->Base.Backend
     );
     if (status != OS_EOK) {
         ERROR("SMMUv3UnitCreate: creating generic unit failed: %u", status);
@@ -320,14 +327,14 @@ __WaitRegister(
             return status;
         }
         
-        if ((__SMMUv3Read32(unit->Common.Registers, offset) & mask) == expected) {
+        if ((__SMMUv3Read32(unit->Base.Registers, offset) & mask) == expected) {
             __SMMUv3Barrier();
             return OS_EOK;
         }
 
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__WaitRegister: timeout at %llx, offset %x, expected %x",
-                    unit->Common.Description.RegisterBase, offset, expected);
+                    unit->Description.RegisterBase, offset, expected);
             return OS_ETIMEOUT;
         }
     }
@@ -345,7 +352,7 @@ __WriteControl(
 {
     unit->Control = control;
     unit->StartProgress = progress;
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_CR0, unit->Control);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_CR0, unit->Control);
     return __WaitRegister(unit, SMMUV3_CR0ACK, UINT32_MAX, unit->Control, deadline);
 }
 
@@ -377,7 +384,7 @@ __AllocateControlMemory(
     // so a smaller alignment would make hardware read from a lower address.
 
     status = DMAIOMMUMemoryInitialize(
-        &unit->Common.Memory,
+        &unit->Base.Memory,
         ARM_SMMU_MEMORY_POOL_SIZE,
         unit->Stage2.PhysicalLimit
     );
@@ -387,7 +394,7 @@ __AllocateControlMemory(
     }
 
     status = DMAIOMMUMemoryAllocate(
-        &unit->Common.Memory,
+        &unit->Base.Memory,
         rootLength,
         rootLength,
         &unit->StreamRoot
@@ -398,7 +405,7 @@ __AllocateControlMemory(
     }
 
     status = DMAIOMMUMemoryAllocate(
-        &unit->Common.Memory,
+        &unit->Base.Memory,
         DMA_IOMMU_MEMORY_PAGE_SIZE,
         DMA_IOMMU_MEMORY_PAGE_SIZE,
         &unit->Commands
@@ -409,7 +416,7 @@ __AllocateControlMemory(
     }
 
     status = DMAIOMMUMemoryAllocate(
-        &unit->Common.Memory,
+        &unit->Base.Memory,
         DMA_IOMMU_MEMORY_PAGE_SIZE,
         DMA_IOMMU_MEMORY_PAGE_SIZE,
         &unit->Events
@@ -438,16 +445,16 @@ __DisableHardware(
         return status;
     }
 
-    gbpa = __SMMUv3Read32(unit->Common.Registers, SMMUV3_GBPA);
+    gbpa = __SMMUv3Read32(unit->Base.Registers, SMMUV3_GBPA);
     unit->StartProgress = SMMUv3AbortIssued;
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_GBPA, gbpa | SMMUV3_GBPA_ABORT | SMMUV3_GBPA_UPDATE);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_GBPA, gbpa | SMMUV3_GBPA_ABORT | SMMUV3_GBPA_UPDATE);
     
     status = __WaitRegister(unit, SMMUV3_GBPA, SMMUV3_GBPA_UPDATE, 0, deadline);
     if (status != OS_EOK) {
         return status;
     }
     unit->StartProgress = SMMUv3IrqDisableIssued;
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_IRQ_CTRL, 0);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_IRQ_CTRL, 0);
     
     status = __WaitRegister(unit, SMMUV3_IRQ_CTRLACK, UINT32_MAX, 0, deadline);
     if (status != OS_EOK) {
@@ -466,25 +473,25 @@ __WriteTableAndQueueRegisters(
     uint32_t cacheControl = SMMUV3_CR1_OUTER_SHARED;
     uint64_t queueAttributes = 0;
 
-    if (unit->Common.Memory.Allocation.Cached) {
+    if (unit->Base.Memory.Allocation.Cached) {
         cacheControl |= SMMUV3_CR1_WRITE_BACK;
         queueAttributes = SMMUV3_QUEUE_CACHEABLE;
     }
 
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_CR1, cacheControl);
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_CR2, SMMUV3_CR2_RECORD_BAD_SID);
-    __SMMUv3Write64(unit->Common.Registers, SMMUV3_STRTAB_BASE,
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_CR1, cacheControl);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_CR2, SMMUV3_CR2_RECORD_BAD_SID);
+    __SMMUv3Write64(unit->Base.Registers, SMMUV3_STRTAB_BASE,
                    unit->StreamRoot.PhysicalAddress | queueAttributes);
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_STRTAB_CFG,
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_STRTAB_CFG,
                    SMMUV3_STRTAB_TWO_LEVEL | (SMMUV3_STREAM_SPLIT << SMMUV3_STRTAB_SPLIT_SHIFT) | unit->SIDBits);
-    __SMMUv3Write64(unit->Common.Registers, SMMUV3_CMDQ_BASE,
+    __SMMUv3Write64(unit->Base.Registers, SMMUV3_CMDQ_BASE,
                    unit->Commands.PhysicalAddress | queueAttributes | unit->CommandBits);
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_CMDQ_PROD, 0);
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_CMDQ_CONS, 0);
-    __SMMUv3Write64(unit->Common.Registers, SMMUV3_EVTQ_BASE,
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_CMDQ_PROD, 0);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_CMDQ_CONS, 0);
+    __SMMUv3Write64(unit->Base.Registers, SMMUV3_EVTQ_BASE,
                    unit->Events.PhysicalAddress | queueAttributes | unit->EventBits);
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_EVTQ_PROD, 0);
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_EVTQ_CONS, 0);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_EVTQ_PROD, 0);
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_EVTQ_CONS, 0);
     __SMMUv3Barrier();
     unit->StartProgress = SMMUv3BasesWritten;
 }
@@ -558,8 +565,11 @@ __StartHardware(
     return OS_EOK;
 }
 
-// Allocate control memory and configure the hardware within one 100 ms budget.
-// Entered with the unit mutex held via ArmSMMUUnitStart.
+// Allocate control memory, then configure the hardware within one 100 ms wait
+// budget. The budget begins after the allocation and covers the hardware
+// waits only. Allocating, mapping and zeroing the pool is CPU work, and on a
+// busy system it can take long enough to use up a budget that is meant for
+// the hardware. Entered with the unit mutex held via DMAIOMMUUnitBaseStart.
 static oserr_t
 __StartLocked(
     _In_ void* context)
@@ -568,45 +578,42 @@ __StartLocked(
     DMAIOMMUDeadline_t deadline;
     oserr_t            status;
 
-    status = DMAIOMMUUnitCheck(unit->Common.Backend);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
+    status = DMAIOMMUUnitCheck(unit->Base.Backend);
     if (status != OS_EOK) {
         return status;
     }
 
     status = __AllocateControlMemory(unit);
     if (status != OS_EOK) {
-        if (unit->Common.Memory.State == DMAIOMMUMemoryFailed) {
-            ArmSMMUUnitFail(&unit->Common, status);
+        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {
+            DMAIOMMUUnitBaseFail(&unit->Base, status);
         }
         return status;
     }
 
-    if (DMAIOMMUDeadlineExpired(&deadline)) {
-        WARNING("__StartLocked: control memory allocation used the whole budget at %llx",
-                unit->Common.Description.RegisterBase);
-        return OS_ETIMEOUT;
+    // Nothing has been written to the hardware yet. If the budget cannot
+    // begin, the start fails and SMMUv3UnitDestroy frees the control memory
+    // without stopping the hardware.
+    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
+    if (status != OS_EOK) {
+        return status;
     }
 
     status = __StartHardware(unit, &deadline);
     if (status != OS_EOK) {
         ERROR("__StartLocked: startup at %llx failed in phase %u: %u",
-              unit->Common.Description.RegisterBase, (uint32_t)unit->StartProgress, status);
+              unit->Description.RegisterBase, (uint32_t)unit->StartProgress, status);
         return status;
     }
 
-    status = DMAIOMMUUnitCheck(unit->Common.Backend);
+    status = DMAIOMMUUnitCheck(unit->Base.Backend);
     if (status != OS_EOK) {
-        WARNING("__StartLocked: unit failed during startup at %llx", unit->Common.Description.RegisterBase);
+        WARNING("__StartLocked: unit failed during startup at %llx", unit->Description.RegisterBase);
         return status;
     }
 
     TRACE("__StartLocked: unit at %llx is ready, %u SID bits, %u address bits",
-          unit->Common.Description.RegisterBase, unit->SIDBits, unit->AddressBits);
+          unit->Description.RegisterBase, unit->SIDBits, unit->AddressBits);
     return OS_EOK;
 }
 
@@ -618,17 +625,17 @@ SMMUv3UnitStart(
         ERROR("SMMUv3UnitStart: missing unit");
         return OS_EINVALPARAMS;
     }
-    return ArmSMMUUnitStart(&unit->Common, __StartLocked, unit);
+    return DMAIOMMUUnitBaseStart(&unit->Base, __StartLocked, unit);
 }
 
 DMAIOMMUUnit_t*
 SMMUv3UnitGetBackend(
     _In_ SMMUv3Unit_t* unit)
 {
-    return unit == NULL ? NULL : unit->Common.Backend;
+    return unit == NULL ? NULL : unit->Base.Backend;
 }
 
-// Arguments of one SMMUv3UnitPoll call, passed through ArmSMMUUnitPoll to
+// Arguments of one SMMUv3UnitPoll call, passed through DMAIOMMUUnitBasePoll to
 // __PollLocked. Count receives the number of records written to Faults.
 typedef struct __SMMUv3PollRequest {
     SMMUv3Unit_t*    Unit;
@@ -655,7 +662,7 @@ __PollLocked(
     if (status != OS_EOK) {
         return status;
     }
-    return DMAIOMMUUnitCheck(unit->Common.Backend);
+    return DMAIOMMUUnitCheck(unit->Base.Backend);
 }
 
 oserr_t
@@ -682,7 +689,7 @@ SMMUv3UnitPoll(
     request.Faults = faults;
     request.Capacity = capacity;
     request.Count = 0;
-    status = ArmSMMUUnitPoll(&unit->Common, __PollLocked, &request);
+    status = DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, &request);
     *countOut = request.Count;
     return status;
 }
@@ -743,7 +750,7 @@ __StopTranslation(
         }
         unit->Control &= ~(SMMUV3_CR0_ENABLE | SMMUV3_CR0_ATS_CHECK);
         unit->CloseProgress = SMMUv3CloseTranslationIssued;
-        __SMMUv3Write32(unit->Common.Registers, SMMUV3_CR0, unit->Control);
+        __SMMUv3Write32(unit->Base.Registers, SMMUV3_CR0, unit->Control);
     }
 
     if (unit->CloseProgress == SMMUv3CloseTranslationIssued) {
@@ -788,7 +795,7 @@ __StopHardware(
         }
         unit->Control = 0;
         unit->CloseProgress = SMMUv3CloseQueuesIssued;
-        __SMMUv3Write32(unit->Common.Registers, SMMUV3_CR0, 0);
+        __SMMUv3Write32(unit->Base.Registers, SMMUV3_CR0, 0);
     }
     
     if (unit->CloseProgress == SMMUv3CloseQueuesIssued) {
@@ -812,11 +819,11 @@ __FreeControlBlock(
         return OS_EOK;
     }
 
-    status = DMAIOMMUMemoryFree(&unit->Common.Memory, block);
+    status = DMAIOMMUMemoryFree(&unit->Base.Memory, block);
     if (status != OS_EOK) {
         ERROR("__FreeControlBlock: freeing control block at %llx failed: %u",
               (uint64_t)block->PhysicalAddress, status);
-        ArmSMMUUnitFail(&unit->Common, status);
+        DMAIOMMUUnitBaseFail(&unit->Base, status);
     }
     return status;
 }
@@ -844,7 +851,7 @@ __FreeStreamTable(
     walk->Status = __FreeControlBlock(walk->Unit, &table->Block);
     if (walk->Status != OS_EOK) {
         ERROR("__FreeStreamTable: freeing the L2 table of slot %u at %llx failed: %u",
-              (uint32_t)index, walk->Unit->Common.Description.RegisterBase, walk->Status);
+              (uint32_t)index, walk->Unit->Description.RegisterBase, walk->Status);
         return 1;
     }
     return 0;
@@ -881,17 +888,17 @@ __FreeControlMemory(
         return status;
     }
 
-    status = DMAIOMMUMemoryDestroy(&unit->Common.Memory);
+    status = DMAIOMMUMemoryDestroy(&unit->Base.Memory);
     if (status != OS_EOK) {
         ERROR("__FreeControlMemory: releasing control memory at %llx failed: %u",
-              unit->Common.Description.RegisterBase, status);
+              unit->Description.RegisterBase, status);
         return status;
     }
     return OS_EOK;
 }
 
 // Stop hardware if Start wrote any registers, then free control memory.
-// Entered with the unit mutex held via ArmSMMUUnitDestroy. A timeout can be
+// Entered with the unit mutex held via DMAIOMMUUnitBaseDestroy. A timeout can be
 // retried safely from the saved CloseProgress.
 static oserr_t
 __ShutdownLocked(
@@ -910,7 +917,7 @@ __ShutdownLocked(
         status = __StopHardware(unit, &deadline);
         if (status != OS_EOK) {
             ERROR("__ShutdownLocked: hardware shutdown at %llx failed in phase %u: %u",
-                  unit->Common.Description.RegisterBase, (uint32_t)unit->CloseProgress, status);
+                  unit->Description.RegisterBase, (uint32_t)unit->CloseProgress, status);
             return status;
         }
     }
@@ -930,7 +937,7 @@ SMMUv3UnitDestroy(
 
     instance = *unit;
 
-    status = ArmSMMUUnitDestroy(&instance->Common, __ShutdownLocked, instance);
+    status = DMAIOMMUUnitBaseDestroy(&instance->Base, __ShutdownLocked, instance);
     if (status != OS_EOK) {
         return status;
     }

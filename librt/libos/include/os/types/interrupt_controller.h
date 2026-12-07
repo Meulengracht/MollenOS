@@ -33,10 +33,14 @@ typedef enum InterruptMessageControllerKind {
 } InterruptMessageControllerKind_t;
 
 /**
- * Read-only message-controller lookup key, not an allocation request or source
- * selector. Resolution returns a boot-lifetime kernel controller ID used for
- * later message allocation; it neither reserves vectors nor authorizes device
- * access. The DT namespace uses a host node's structure offset, not its phandle.
+ * Message-controller lookup key, not an allocation request or source selector.
+ * Resolution returns a boot-lifetime kernel controller ID used for later
+ * message allocation. It neither reserves vectors nor authorizes device access.
+ * For Platform and DeviceTree the controller exists from boot, and resolution
+ * only reads. For PciFunction the first resolution may make the kernel create
+ * the function's controller (a GICv3 ITS device record), and later ones return
+ * the same ID. The DT namespace uses a host node's structure offset, not its
+ * phandle.
  */
 typedef struct InterruptMessageControllerIdentity {
     // Query version; must be one.

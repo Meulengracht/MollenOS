@@ -21,12 +21,13 @@
  */
 
 #include "private.h"
+#include "../../common/device.h"
 #include <debug.h>
 #include <heap.h>
 #include <limits.h>
 #include <string.h>
 
-// Arguments of one SMMU500UnitPoll call, passed through ArmSMMUUnitPoll to
+// Arguments of one SMMU500UnitPoll call, passed through DMAIOMMUUnitBasePoll to
 // __PollLocked. Count receives the number of records written to Faults.
 typedef struct __SMMU500PollRequest {
     SMMU500Unit_t*   Unit;
@@ -81,31 +82,31 @@ __CheckCapabilities(
 
     if ((idr0 & required) != required) {
         ERROR("__CheckCapabilities: stage-2 translation and stream matching are required at %llx",
-              unit->Common.Description.RegisterBase);
+              unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
     if ((idr0 & SMMU500_IDR0_EXTENDED) != 0) {
         ERROR("__CheckCapabilities: extended stream IDs and VMIDs are not supported at %llx",
-              unit->Common.Description.RegisterBase);
+              unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
     if ((idr2 & SMMU500_IDR2_GRANULE4K) == 0) {
-        ERROR("__CheckCapabilities: 4 KiB pages are not supported at %llx", unit->Common.Description.RegisterBase);
+        ERROR("__CheckCapabilities: 4 KiB pages are not supported at %llx", unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
     // Encodings 0..5 correspond to 32, 36, 40, 42, 44, and 48 bits.
     if (input >= 6U || output >= 6U) {
         ERROR("__CheckCapabilities: unknown address size, input %u, output %u at %llx",
-              input, output, unit->Common.Description.RegisterBase);
+              input, output, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
     if (!__IsSupportedRevision(unit->Revision)) {
         ERROR("__CheckCapabilities: unsupported revision %x at %llx",
-              unit->Revision, unit->Common.Description.RegisterBase);
+              unit->Revision, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
@@ -114,7 +115,7 @@ __CheckCapabilities(
         // the source of truth for table coherency, so warn without changing
         // transaction attributes or failing the probe.
         WARNING("__CheckCapabilities: firmware specifies coherent walks with CTTW clear at %llx",
-                unit->Common.Description.RegisterBase);
+                unit->Description.RegisterBase);
     }
     return OS_EOK;
 }
@@ -150,18 +151,18 @@ __ReadHardwareLayout(
         unit->SlotCount > SMMU500_MAX_RESOURCES) {
         ERROR("__ReadHardwareLayout: unsupported counts at %llx: %u context banks, "
               "%u dedicated stage-2 banks, %u stream slots",
-              unit->Common.Description.RegisterBase, unit->ContextCount, unit->Stage2Count, unit->SlotCount);
+              unit->Description.RegisterBase, unit->ContextCount, unit->Stage2Count, unit->SlotCount);
         return OS_ENOTSUPPORTED;
     }
 
     // Ensure the firmware MMIO length covers both the global region (ContextBase
     // bytes) and all context bank pages (another ContextBase bytes).
     if (unit->ContextCount > (1U << (pageIndex + 1U)) ||
-        (unit->Common.Description.RegisterBase & ((1ULL << unit->PageShift) - 1ULL)) != 0 ||
-        unit->Common.Description.RegisterLength < 2ULL * unit->ContextBase) {
+        (unit->Description.RegisterBase & ((1ULL << unit->PageShift) - 1ULL)) != 0 ||
+        unit->Description.RegisterLength < 2ULL * unit->ContextBase) {
         ERROR("__ReadHardwareLayout: invalid register window at %llx, length %llx: "
               "%u context banks, bank base %x, page shift %u",
-              unit->Common.Description.RegisterBase, unit->Common.Description.RegisterLength,
+              unit->Description.RegisterBase, unit->Description.RegisterLength,
               unit->ContextCount, unit->ContextBase, unit->PageShift);
         return OS_ENOTSUPPORTED;
     }
@@ -182,14 +183,14 @@ static oserr_t
 __Probe(
     _In_ SMMU500Unit_t* unit)
 {
-    uint32_t idr0 = __SMMU500Read32(unit->Common.Registers, SMMU500_IDR0);
-    uint32_t idr1 = __SMMU500Read32(unit->Common.Registers, SMMU500_IDR1);
-    uint32_t idr2 = __SMMU500Read32(unit->Common.Registers, SMMU500_IDR2);
-    uint32_t idr7 = __SMMU500Read32(unit->Common.Registers, SMMU500_IDR7);
+    uint32_t idr0 = __SMMU500Read32(unit->Base.Registers, SMMU500_IDR0);
+    uint32_t idr1 = __SMMU500Read32(unit->Base.Registers, SMMU500_IDR1);
+    uint32_t idr2 = __SMMU500Read32(unit->Base.Registers, SMMU500_IDR2);
+    uint32_t idr7 = __SMMU500Read32(unit->Base.Registers, SMMU500_IDR7);
     oserr_t  status;
 
     TRACE("__Probe: unit %llx, IDR0 %x, IDR1 %x, IDR2 %x, IDR7 %x",
-          unit->Common.Description.RegisterBase, idr0, idr1, idr2, idr7);
+          unit->Description.RegisterBase, idr0, idr1, idr2, idr7);
     unit->Revision = idr7 & 0xFFU;
 
     status = __CheckCapabilities(unit, idr0, idr2);
@@ -220,7 +221,7 @@ __AllocateRecords(
     unit->Contexts = kmalloc(unit->ContextCount * sizeof(*unit->Contexts));
     if (unit->Contexts == NULL) {
         ERROR("__AllocateRecords: allocating %u context bank records at %llx failed",
-              unit->ContextCount, unit->Common.Description.RegisterBase);
+              unit->ContextCount, unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
@@ -229,7 +230,7 @@ __AllocateRecords(
     unit->Slots = kmalloc(unit->SlotCount * sizeof(*unit->Slots));
     if (unit->Slots == NULL) {
         ERROR("__AllocateRecords: allocating %u stream slot records at %llx failed",
-              unit->SlotCount, unit->Common.Description.RegisterBase);
+              unit->SlotCount, unit->Description.RegisterBase);
         kfree(unit->Contexts);
         unit->Contexts = NULL;
         return OS_EOOM;
@@ -273,7 +274,13 @@ SMMU500UnitCreate(
     memset(unit, 0, sizeof(SMMU500Unit_t));
 
     // Map MMIO registers and connect shared stage-2 hooks before probing.
-    status = ArmSMMUUnitCommonInitialize(&unit->Common, description);
+    unit->Description = *description;
+    status = DMAIOMMUUnitBaseInitialize(
+        &unit->Base,
+        description->RegisterBase,
+        description->RegisterLength,
+        Arm64MapDevice
+    );
     if (status != OS_EOK) {
         kfree(unit);
         return status;
@@ -302,7 +309,7 @@ SMMU500UnitCreate(
         &config,
         &g_operations,
         unit,
-        &unit->Common.Backend
+        &unit->Base.Backend
     );
     if (status != OS_EOK) {
         ERROR("SMMU500UnitCreate: creating generic unit failed: %u", status);
@@ -325,7 +332,7 @@ static oserr_t
 __WriteFaultingControls(
     _In_ SMMU500Unit_t* unit)
 {
-    uint32_t control = __SMMU500Read32(unit->Common.Registers, SMMU500_CR0);
+    uint32_t control = __SMMU500Read32(unit->Base.Registers, SMMU500_CR0);
 
     control = (control & ~SMMU500_CR0_FIELDS) | SMMU500_CR0_FAULTS |
               SMMU500_CR0_UNMATCHED_FAULT | SMMU500_CR0_PRIVATE_VMID;
@@ -344,7 +351,7 @@ __ClearCacheControls(
     if (unit->Revision >= 0x20U) {
         mask |= SMMU500_ACR_CACHE_LOCK;
     }
-    control = __SMMU500Read32(unit->Common.Registers, SMMU500_ACR);
+    control = __SMMU500Read32(unit->Base.Registers, SMMU500_ACR);
     return SMMU500WriteChecked(unit, SMMU500_ACR, control & ~mask, mask);
 }
 
@@ -359,7 +366,7 @@ __ResetSlots(
 
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ResetSlots: unit %llx timed out at slot %u of %u",
-                    unit->Common.Description.RegisterBase, index, unit->SlotCount);
+                    unit->Description.RegisterBase, index, unit->SlotCount);
             return OS_ETIMEOUT;
         }
 
@@ -380,14 +387,14 @@ __CheckSIDBits(
 {
     uint32_t readBack;
 
-    __SMMU500Write32(unit->Common.Registers, SMMU500_SMR(0), unit->SIDMask);
+    __SMMU500Write32(unit->Base.Registers, SMMU500_SMR(0), unit->SIDMask);
     __SMMU500Barrier();
 
-    readBack = __SMMU500Read32(unit->Common.Registers, SMMU500_SMR(0));
+    readBack = __SMMU500Read32(unit->Base.Registers, SMMU500_SMR(0));
     if ((readBack & SMMU500_SMR_FIELDS) != unit->SIDMask) {
         ERROR("__CheckSIDBits: SID field rejected at %llx: expected %x, read %x",
-              unit->Common.Description.RegisterBase, unit->SIDMask, readBack);
-        ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+              unit->Description.RegisterBase, unit->SIDMask, readBack);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
         return OS_ECANCELLED;
     }
     return SMMU500WriteChecked(
@@ -411,7 +418,7 @@ __ResetContextBanks(
     for (uint32_t index = 0; index < unit->ContextCount; index++) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ResetContextBanks: unit %llx timed out at bank %u of %u",
-                    unit->Common.Description.RegisterBase, index, unit->ContextCount);
+                    unit->Description.RegisterBase, index, unit->ContextCount);
             return OS_ETIMEOUT;
         }
 
@@ -426,7 +433,7 @@ __ResetContextBanks(
             return status;
         }
 
-        control = __SMMU500Read32(unit->Common.Registers, bankOffset + SMMU500_CB_ACTLR);
+        control = __SMMU500Read32(unit->Base.Registers, bankOffset + SMMU500_CB_ACTLR);
         status = SMMU500WriteChecked(
             unit,
             bankOffset + SMMU500_CB_ACTLR,
@@ -459,7 +466,7 @@ __StartHardware(
     }
 
     if (DMAIOMMUDeadlineExpired(deadline)) {
-        WARNING("__StartHardware: unit %llx timed out before initialization", unit->Common.Description.RegisterBase);
+        WARNING("__StartHardware: unit %llx timed out before initialization", unit->Description.RegisterBase);
         return OS_ETIMEOUT;
     }
 
@@ -516,8 +523,11 @@ __StartHardware(
     return OS_EOK;
 }
 
-// Allocate the control memory pool and initialize hardware within one 100 ms
-// wait budget. Called with the unit mutex held.
+// Allocate the control memory pool, then initialize hardware within one 100 ms
+// wait budget. The budget begins after the allocation and covers the hardware
+// waits only. Allocating, mapping and zeroing the pool is CPU work, and on a
+// busy system it can take long enough to use up a budget that is meant for
+// the hardware. Called with the unit mutex held.
 static oserr_t
 __StartLocked(
     _In_ void* context)
@@ -526,40 +536,43 @@ __StartLocked(
     DMAIOMMUDeadline_t deadline;
     oserr_t            status;
 
-    status = DMAIOMMUUnitCheck(unit->Common.Backend);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
+    status = DMAIOMMUUnitCheck(unit->Base.Backend);
     if (status != OS_EOK) {
         return status;
     }
 
     status = DMAIOMMUMemoryInitialize(
-        &unit->Common.Memory,
+        &unit->Base.Memory,
         ARM_SMMU_MEMORY_POOL_SIZE,
         unit->Stage2.PhysicalLimit
     );
     if (status != OS_EOK) {
         ERROR("__StartLocked: allocating control arena at %llx failed: %u",
-              unit->Common.Description.RegisterBase, status);
-        if (unit->Common.Memory.State == DMAIOMMUMemoryFailed) {
-            ArmSMMUUnitFail(&unit->Common, status);
+              unit->Description.RegisterBase, status);
+        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {
+            DMAIOMMUUnitBaseFail(&unit->Base, status);
         }
+        return status;
+    }
+
+    // Nothing has been written to the hardware yet. If the budget cannot
+    // begin, the start fails and SMMU500UnitDestroy frees the pool without
+    // stopping the hardware.
+    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
+    if (status != OS_EOK) {
         return status;
     }
 
     status = __StartHardware(unit, &deadline);
     if (status != OS_EOK) {
         ERROR("__StartLocked: startup at %llx failed in phase %u: %u",
-              unit->Common.Description.RegisterBase, (uint32_t)unit->StartProgress, status);
+              unit->Description.RegisterBase, (uint32_t)unit->StartProgress, status);
         return status;
     }
 
-    status = DMAIOMMUUnitCheck(unit->Common.Backend);
+    status = DMAIOMMUUnitCheck(unit->Base.Backend);
     if (status != OS_EOK) {
-        WARNING("__StartLocked: unit failed during startup at %llx", unit->Common.Description.RegisterBase);
+        WARNING("__StartLocked: unit failed during startup at %llx", unit->Description.RegisterBase);
     }
     return status;
 }
@@ -572,17 +585,17 @@ SMMU500UnitStart(
         WARNING("SMMU500UnitStart: missing unit");
         return OS_EINVALPARAMS;
     }
-    return ArmSMMUUnitStart(&unit->Common, __StartLocked, unit);
+    return DMAIOMMUUnitBaseStart(&unit->Base, __StartLocked, unit);
 }
 
 DMAIOMMUUnit_t*
 SMMU500UnitGetBackend(
     _In_ SMMU500Unit_t* unit)
 {
-    return unit == NULL ? NULL : unit->Common.Backend;
+    return unit == NULL ? NULL : unit->Base.Backend;
 }
 
-// Fault poll callback run inside ArmSMMUUnitPoll with the unit mutex held.
+// Fault poll callback run inside DMAIOMMUUnitBasePoll with the unit mutex held.
 static oserr_t
 __PollLocked(
     _In_ void* context)
@@ -622,7 +635,7 @@ SMMU500UnitPoll(
     request.Capacity = capacity;
     request.Count = 0;
     
-    status = ArmSMMUUnitPoll(&unit->Common, __PollLocked, &request);
+    status = DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, &request);
     *countOut = request.Count;
     return status;
 }
@@ -639,7 +652,7 @@ __StopSlots(
     while (unit->CloseIndex < unit->SlotCount) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__StopSlots: unit %llx timed out at slot %u of %u",
-                    unit->Common.Description.RegisterBase, unit->CloseIndex, unit->SlotCount);
+                    unit->Description.RegisterBase, unit->CloseIndex, unit->SlotCount);
             return OS_ETIMEOUT;
         }
 
@@ -664,7 +677,7 @@ __StopBanks(
     while (unit->CloseIndex < unit->ContextCount) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__StopBanks: unit %llx timed out at bank %u of %u",
-                    unit->Common.Description.RegisterBase, unit->CloseIndex, unit->ContextCount);
+                    unit->Description.RegisterBase, unit->CloseIndex, unit->ContextCount);
             return OS_ETIMEOUT;
         }
 
@@ -753,15 +766,15 @@ __ShutdownLocked(
         status = __StopHardware(unit, &deadline);
         if (status != OS_EOK) {
             ERROR("__ShutdownLocked: hardware shutdown at %llx failed: %u",
-                  unit->Common.Description.RegisterBase, status);
+                  unit->Description.RegisterBase, status);
             return status;
         }
     }
 
-    status = DMAIOMMUMemoryDestroy(&unit->Common.Memory);
+    status = DMAIOMMUMemoryDestroy(&unit->Base.Memory);
     if (status != OS_EOK) {
         ERROR("__ShutdownLocked: arena destruction at %llx failed: %u",
-              unit->Common.Description.RegisterBase, status);
+              unit->Description.RegisterBase, status);
     }
     return status;
 }
@@ -781,8 +794,8 @@ SMMU500UnitDestroy(
     
     // Keep unitToDestroy and *unit intact if teardown times out or stays
     // pinned so callers can inspect diagnostics or retry Destroy later.
-    status = ArmSMMUUnitDestroy(
-        &unitToDestroy->Common,
+    status = DMAIOMMUUnitBaseDestroy(
+        &unitToDestroy->Base,
         __ShutdownLocked,
         unitToDestroy
     );

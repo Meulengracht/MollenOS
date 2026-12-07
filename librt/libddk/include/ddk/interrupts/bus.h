@@ -43,11 +43,14 @@ _CODE_BEGIN
  * @brief Find the message controller for a firmware identity.
  * The controller ID stays valid until reboot and selects the interrupt route.
  * Device access is checked separately. This call reserves no vectors, creates
- * no bus handler and leaves the hardware unchanged.
+ * no bus handler and leaves the hardware unchanged. For a PCI function
+ * identity, the first call may make the kernel create the function's
+ * controller (a GICv3 ITS device record). Later calls return the same ID.
  *
- * @param query Platform or PCI host firmware identity.
+ * @param query Platform, PCI host or PCI function identity.
  * @param idOut Controller ID, unchanged on failure. No close operation is needed.
- * @return OS_EOK, OS_ENOTSUPPORTED or a permission/validation error.
+ * @return OS_EOK, OS_ENOTSUPPORTED when there is no controller for the
+ *         identity, or a permission, validation or creation error.
  */
 DDKDECL(oserr_t,
 DeviceInterruptMessageControllerResolve(

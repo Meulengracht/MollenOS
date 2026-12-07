@@ -64,11 +64,11 @@ void
 SMMUv3Stage2Initialize(
     _In_ SMMUv3Unit_t* unit)
 {
-    unit->Stage2.Context = &unit->Common;
-    unit->Stage2.UnitAddress = unit->Common.Description.RegisterBase;
-    unit->Stage2.Memory = &unit->Common.Memory;
+    unit->Stage2.Context = &unit->Base;
+    unit->Stage2.UnitAddress = unit->Description.RegisterBase;
+    unit->Stage2.Memory = &unit->Base.Memory;
     unit->Stage2.Barrier = __Stage2Barrier;
-    unit->Stage2.Fail = ArmSMMUUnitPageTableFail;
+    unit->Stage2.Fail = DMAIOMMUUnitBasePageTableFail;
 
     // The unit is only started when its table walks are coherent (see
     // __CheckHardwareSupport), so the page tables need no flush.
@@ -85,21 +85,21 @@ SMMUv3SpaceCreate(
     uint32_t       vmid;
     oserr_t        status;
 
-    if (!ArmSMMUUnitIsReady(&unit->Common)) {
-        WARNING("SMMUv3SpaceCreate: unit at %llx is not ready", unit->Common.Description.RegisterBase);
+    if (!DMAIOMMUUnitBaseIsReady(&unit->Base)) {
+        WARNING("SMMUv3SpaceCreate: unit at %llx is not ready", unit->Description.RegisterBase);
         return OS_EBUSY;
     }
 
     status = __FindFreeVMID(unit, &vmid);
     if (status != OS_EOK) {
         WARNING("SMMUv3SpaceCreate: all %u VMIDs are in use at %llx",
-                unit->VMIDCount, unit->Common.Description.RegisterBase);
+                unit->VMIDCount, unit->Description.RegisterBase);
         return status;
     }
 
     space = kmalloc(sizeof(SMMUv3Space_t));
     if (space == NULL) {
-        ERROR("SMMUv3SpaceCreate: allocating space at %llx failed", unit->Common.Description.RegisterBase);
+        ERROR("SMMUv3SpaceCreate: allocating space at %llx failed", unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
@@ -111,21 +111,21 @@ SMMUv3SpaceCreate(
     status = DMAIOMMUPageTableCreate(&space->Table, &unit->Stage2);
     if (status != OS_EOK) {
         ERROR("SMMUv3SpaceCreate: creating page table for VMID %u at %llx failed: %u",
-              vmid, unit->Common.Description.RegisterBase, status);
+              vmid, unit->Description.RegisterBase, status);
         kfree(space);
         return status;
     }
 
-    if (list_append(&unit->Common.Spaces, &space->Link) != 0) {
+    if (list_append(&unit->Base.Spaces, &space->Link) != 0) {
         // List insertion cannot fail for these valid bounded records. If it
         // ever does, keep the root page table allocated so the pool stays sane.
-        ERROR("SMMUv3SpaceCreate: space insertion at %llx failed", unit->Common.Description.RegisterBase);
-        return ArmSMMUUnitFail(&unit->Common, OS_EUNKNOWN);
+        ERROR("SMMUv3SpaceCreate: space insertion at %llx failed", unit->Description.RegisterBase);
+        return DMAIOMMUUnitBaseFail(&unit->Base, OS_EUNKNOWN);
     }
 
     unit->VMIDs[vmid / 64U] |= 1ULL << (vmid % 64U);
     *spaceOut = space;
-    TRACE("SMMUv3SpaceCreate: created VMID %u at %llx", vmid, unit->Common.Description.RegisterBase);
+    TRACE("SMMUv3SpaceCreate: created VMID %u at %llx", vmid, unit->Description.RegisterBase);
     return OS_EOK;
 }
 
@@ -142,28 +142,28 @@ SMMUv3SpaceDestroy(
     // so hardware is never left walking a freed page-table tree.
     if (space->HasConnection || space->Table.MappingCount != 0) {
         ERROR("SMMUv3SpaceDestroy: VMID %u at %llx is still in use, %u mappings, connection %u",
-              space->VMID, unit->Common.Description.RegisterBase, space->Table.MappingCount,
+              space->VMID, unit->Description.RegisterBase, space->Table.MappingCount,
               (uint32_t)space->HasConnection);
-        ArmSMMUUnitFail(&unit->Common, OS_EBUSY);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EBUSY);
         return;
     }
 
     status = DMAIOMMUPageTableDestroy(&space->Table);
     if (status != OS_EOK) {
         ERROR("SMMUv3SpaceDestroy: freeing page tables for VMID %u at %llx failed: %u",
-              space->VMID, unit->Common.Description.RegisterBase, status);
+              space->VMID, unit->Description.RegisterBase, status);
         return;
     }
 
-    if (list_remove(&unit->Common.Spaces, &space->Link) != 0) {
+    if (list_remove(&unit->Base.Spaces, &space->Link) != 0) {
         ERROR("SMMUv3SpaceDestroy: unlinking VMID %u failed", space->VMID);
-        ArmSMMUUnitFail(&unit->Common, OS_EUNKNOWN);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EUNKNOWN);
         return;
     }
 
     unit->VMIDs[space->VMID / 64U] &= ~(1ULL << (space->VMID % 64U));
     TRACE("SMMUv3SpaceDestroy: released VMID %u at %llx",
-          space->VMID, unit->Common.Description.RegisterBase);
+          space->VMID, unit->Description.RegisterBase);
     kfree(space);
 }
 
@@ -180,7 +180,7 @@ SMMUv3MappingPrepare(
     mapping = kmalloc(sizeof(SMMUv3Mapping_t));
     if (mapping == NULL) {
         ERROR("SMMUv3MappingPrepare: allocating mapping for VMID %u at %llx failed",
-              space->VMID, space->Unit->Common.Description.RegisterBase);
+              space->VMID, space->Unit->Description.RegisterBase);
         return OS_EOOM;
     }
     
@@ -191,7 +191,7 @@ SMMUv3MappingPrepare(
     status = DMAIOMMUPageTableMappingReserve(&space->Table, config, &mapping->Stage2);
     if (status != OS_EOK) {
         ERROR("SMMUv3MappingPrepare: reserving page tables for VMID %u at %llx failed: %u",
-              space->VMID, space->Unit->Common.Description.RegisterBase, status);
+              space->VMID, space->Unit->Description.RegisterBase, status);
         
         // If freeing leftover spare pages failed, keep mapping allocated so
         // those pool entries are not leaked before unit teardown.
@@ -214,7 +214,7 @@ __PollTableWrite(
 
     if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
         WARNING("__PollTableWrite: page-table write timed out at %llx",
-                poll->Unit->Common.Description.RegisterBase);
+                poll->Unit->Description.RegisterBase);
         return OS_ETIMEOUT;
     }
     return SMMUv3FaultCheck(poll->Unit);
@@ -230,7 +230,7 @@ __PollTableClear(
 
     if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
         WARNING("__PollTableClear: page-table clear timed out at %llx",
-                poll->Unit->Common.Description.RegisterBase);
+                poll->Unit->Description.RegisterBase);
         return OS_ETIMEOUT;
     }
     return OS_EOK;
@@ -250,7 +250,7 @@ SMMUv3MappingInstall(
 
     if (mapping->Phase != SMMUv3MappingPrepared) {
         WARNING("SMMUv3MappingInstall: mapping for VMID %u at %llx cannot install from phase %u",
-                space->VMID, space->Unit->Common.Description.RegisterBase, (uint32_t)mapping->Phase);
+                space->VMID, space->Unit->Description.RegisterBase, (uint32_t)mapping->Phase);
         return OS_EBUSY;
     }
 
@@ -286,7 +286,7 @@ SMMUv3MappingInstall(
 
     mapping->Phase = SMMUv3MappingInstalled;
     TRACE("SMMUv3MappingInstall: VMID %u at %llx mapped %llx bytes at device address %llx",
-          space->VMID, space->Unit->Common.Description.RegisterBase,
+          space->VMID, space->Unit->Description.RegisterBase,
           mapping->Stage2.Config->Length, mapping->Stage2.Config->DeviceAddress);
     return OS_EOK;
 }
@@ -369,7 +369,7 @@ SMMUv3MappingRemove(
 
     mapping->Phase = SMMUv3MappingRemoved;
     TRACE("SMMUv3MappingRemove: VMID %u at %llx unmapped %llx bytes at device address %llx",
-          space->VMID, space->Unit->Common.Description.RegisterBase,
+          space->VMID, space->Unit->Description.RegisterBase,
           mapping->Stage2.Config->Length, mapping->Stage2.Config->DeviceAddress);
     return OS_EOK;
 }
@@ -387,14 +387,14 @@ SMMUv3MappingDestroy(
     if (mapping->Phase != SMMUv3MappingPrepared && mapping->Phase != SMMUv3MappingRemoved) {
         ERROR("SMMUv3MappingDestroy: mapping for VMID %u is still installed, phase %u",
               space->VMID, (uint32_t)mapping->Phase);
-        ArmSMMUUnitFail(&space->Unit->Common, OS_EBUSY);
+        DMAIOMMUUnitBaseFail(&space->Unit->Base, OS_EBUSY);
         return;
     }
     
     status = DMAIOMMUPageTableMappingRelease(&space->Table, &mapping->Stage2);
     if (status != OS_EOK) {
         ERROR("SMMUv3MappingDestroy: freeing mapping for VMID %u at %llx failed: %u",
-              space->VMID, space->Unit->Common.Description.RegisterBase, status);
+              space->VMID, space->Unit->Description.RegisterBase, status);
         return;
     }
     kfree(mapping);

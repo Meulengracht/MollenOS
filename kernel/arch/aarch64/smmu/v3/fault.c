@@ -38,15 +38,15 @@ SMMUv3FaultCheck(
     // where GERROR and GERRORN differ is an active unacknowledged error. This
     // backend does not repair command errors or reset a failed controller, so
     // any active bit permanently fails the unit.
-    errors = __SMMUv3Read32(unit->Common.Registers, SMMUV3_GERROR) ^
-             __SMMUv3Read32(unit->Common.Registers, SMMUV3_GERRORN);
+    errors = __SMMUv3Read32(unit->Base.Registers, SMMUV3_GERROR) ^
+             __SMMUv3Read32(unit->Base.Registers, SMMUV3_GERRORN);
     if (errors != 0) {
-        if (!unit->Common.CompletionUnreliable) {
-            ERROR("SMMUv3FaultCheck: global error at %llx: %x", unit->Common.Description.RegisterBase, errors);
+        if (!unit->Base.CompletionUnreliable) {
+            ERROR("SMMUv3FaultCheck: global error at %llx: %x", unit->Description.RegisterBase, errors);
         }
-        ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
     }
-    return unit->Common.CompletionUnreliable ? OS_ECANCELLED : OS_EOK;
+    return unit->Base.CompletionUnreliable ? OS_ECANCELLED : OS_EOK;
 }
 
 // Optional fields of an event record. Section 7.3 of the specification defines
@@ -152,9 +152,9 @@ __FailForEvent(
     _In_ const char*     reason)
 {
     ERROR("__FailForEvent: %s at %llx, event %x, SID %u, words %llx/%llx/%llx",
-          reason, unit->Common.Description.RegisterBase, (uint32_t)words[0] & SMMUV3_EVENT_TYPE_MASK,
+          reason, unit->Description.RegisterBase, (uint32_t)words[0] & SMMUV3_EVENT_TYPE_MASK,
           (uint32_t)(words[0] >> SMMUV3_EVENT_SID_SHIFT), words[1], words[2], words[3]);
-    ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
 }
 
 // Fill a fault record from a device fault event. Address and direction are
@@ -282,18 +282,18 @@ SMMUv3FaultDrain(
         // Keep reading event records after a failure so diagnostics show up
         // in the log. Nothing here clears the failure or unpins control memory.
         WARNING("SMMUv3FaultDrain: draining events from failed unit at %llx",
-                unit->Common.Description.RegisterBase);
+                unit->Description.RegisterBase);
     }
 
     // Queue indices carry a wrap bit above the slot index, so the pending
     // count is taken modulo 2 * queueSize. More pending records than slots
     // means the hardware pointers are broken and cannot be trusted.
-    producer = __SMMUv3Read32(unit->Common.Registers, SMMUV3_EVTQ_PROD);
+    producer = __SMMUv3Read32(unit->Base.Registers, SMMUV3_EVTQ_PROD);
     available = ((producer & mask) - (unit->EventConsumer & mask)) & mask;
     if (available > queueSize) {
         ERROR("SMMUv3FaultDrain: event queue pointers at %llx are invalid, producer %x, consumer %x",
-              unit->Common.Description.RegisterBase, producer, unit->EventConsumer);
-        ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+              unit->Description.RegisterBase, producer, unit->EventConsumer);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
         return OS_ECANCELLED;
     }
 
@@ -318,9 +318,9 @@ SMMUv3FaultDrain(
         // Complete all event reads from RAM before advancing EVTQ_CONS so the
         // controller cannot overwrite unread entries.
         __SMMUv3Barrier();
-        __SMMUv3Write32(unit->Common.Registers, SMMUV3_EVTQ_CONS, unit->EventConsumer);
+        __SMMUv3Write32(unit->Base.Registers, SMMUV3_EVTQ_CONS, unit->EventConsumer);
     }
 
     *countOut = count;
-    return DMAIOMMUUnitCheck(unit->Common.Backend);
+    return DMAIOMMUUnitCheck(unit->Base.Backend);
 }

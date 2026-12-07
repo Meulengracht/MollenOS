@@ -41,8 +41,8 @@ __TableFailure(
     _In_ oserr_t        status)
 {
     ERROR("__TableFailure: %s failed during %s at %llx: %u",
-          function, operation, unit->Common.Description.RegisterBase, status);
-    ArmSMMUUnitFail(&unit->Common, status);
+          function, operation, unit->Description.RegisterBase, status);
+    DMAIOMMUUnitBaseFail(&unit->Base, status);
     return status;
 }
 
@@ -56,11 +56,11 @@ void
 SMMU500Stage2Initialize(
     _In_ SMMU500Unit_t* unit)
 {
-    unit->Stage2.Context = &unit->Common;
-    unit->Stage2.UnitAddress = unit->Common.Description.RegisterBase;
-    unit->Stage2.Memory = &unit->Common.Memory;
+    unit->Stage2.Context = &unit->Base;
+    unit->Stage2.UnitAddress = unit->Description.RegisterBase;
+    unit->Stage2.Memory = &unit->Base.Memory;
     unit->Stage2.Barrier = __Stage2Barrier;
-    unit->Stage2.Fail = ArmSMMUUnitPageTableFail;
+    unit->Stage2.Fail = DMAIOMMUUnitBasePageTableFail;
 
     // A unit is only created when firmware reports coherent table walks
     // (see __IsSupportedDescription), so the page tables need no flush.
@@ -92,22 +92,22 @@ SMMU500SpaceCreate(
     uint32_t        bank;
     oserr_t         status;
 
-    if (!ArmSMMUUnitIsReady(&unit->Common)) {
-        WARNING("SMMU500SpaceCreate: unit %llx is not ready", unit->Common.Description.RegisterBase);
+    if (!DMAIOMMUUnitBaseIsReady(&unit->Base)) {
+        WARNING("SMMU500SpaceCreate: unit %llx is not ready", unit->Description.RegisterBase);
         return OS_EBUSY;
     }
 
     status = __FindFreeContextBank(unit, &bank);
     if (status != OS_EOK) {
         WARNING("SMMU500SpaceCreate: all %u context banks are in use at %llx",
-                unit->ContextCount, unit->Common.Description.RegisterBase);
+                unit->ContextCount, unit->Description.RegisterBase);
         return status;
     }
 
     space = kmalloc(sizeof(SMMU500Space_t));
     if (space == NULL) {
         ERROR("SMMU500SpaceCreate: allocating space for bank %u at %llx failed",
-              bank, unit->Common.Description.RegisterBase);
+              bank, unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
@@ -123,7 +123,7 @@ SMMU500SpaceCreate(
         return status;
     }
     
-    if (list_append(&unit->Common.Spaces, &space->Link) != 0) {
+    if (list_append(&unit->Base.Spaces, &space->Link) != 0) {
         // List insertion on a valid element is expected to succeed. If it
         // fails, keep the root page and unit pinned rather than leaking state.
         return __TableFailure(unit, "SMMU500SpaceCreate", "space insertion", OS_EUNKNOWN);
@@ -131,7 +131,7 @@ SMMU500SpaceCreate(
     
     unit->Contexts[bank].Space = space;
     *spaceOut = space;
-    TRACE("SMMU500SpaceCreate: bank %u at %llx", bank, unit->Common.Description.RegisterBase);
+    TRACE("SMMU500SpaceCreate: bank %u at %llx", bank, unit->Description.RegisterBase);
     return OS_EOK;
 }
 
@@ -146,10 +146,10 @@ SMMU500SpaceDestroy(
 
     // Require every mapping, stream connection, and active context bank to be
     // torn down before freeing shared page-table pages.
-    if (unit->Common.CompletionUnreliable || space->HasConnection || space->Table.MappingCount != 0 ||
+    if (unit->Base.CompletionUnreliable || space->HasConnection || space->Table.MappingCount != 0 ||
         (space->ContextProgress != SMMU500ContextUnused && space->ContextProgress != SMMU500ContextDisabled)) {
         ERROR("SMMU500SpaceDestroy: bank %u at %llx is still in use, %u mappings, connection %u, context phase %u",
-              space->Bank, unit->Common.Description.RegisterBase, space->Table.MappingCount,
+              space->Bank, unit->Description.RegisterBase, space->Table.MappingCount,
               (uint32_t)space->HasConnection, (uint32_t)space->ContextProgress);
         __TableFailure(unit, "SMMU500SpaceDestroy", "live space destruction", OS_EBUSY);
         return;
@@ -160,13 +160,13 @@ SMMU500SpaceDestroy(
         return;
     }
 
-    if (list_remove(&unit->Common.Spaces, &space->Link) != 0) {
+    if (list_remove(&unit->Base.Spaces, &space->Link) != 0) {
         __TableFailure(unit, "SMMU500SpaceDestroy", "space unlink", OS_EUNKNOWN);
         return;
     }
 
     unit->Contexts[space->Bank].Space = NULL;
-    TRACE("SMMU500SpaceDestroy: bank %u at %llx", space->Bank, unit->Common.Description.RegisterBase);
+    TRACE("SMMU500SpaceDestroy: bank %u at %llx", space->Bank, unit->Description.RegisterBase);
     kfree(space);
 }
 
@@ -183,7 +183,7 @@ SMMU500MappingPrepare(
     mapping = kmalloc(sizeof(*mapping));
     if (mapping == NULL) {
         ERROR("SMMU500MappingPrepare: allocating mapping for bank %u at %llx failed",
-              space->Bank, space->Unit->Common.Description.RegisterBase);
+              space->Bank, space->Unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
@@ -221,7 +221,7 @@ __PollWrite(
     const SMMU500TablePoll_t* poll = context;
 
     if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
-        WARNING("__PollWrite: page-table write timed out at %llx", poll->Unit->Common.Description.RegisterBase);
+        WARNING("__PollWrite: page-table write timed out at %llx", poll->Unit->Description.RegisterBase);
         return OS_ETIMEOUT;
     }
     return SMMU500FaultCheck(poll->Unit);
@@ -236,7 +236,7 @@ __PollClear(
     const SMMU500TablePoll_t* poll = context;
 
     if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
-        WARNING("__PollClear: page-table clear timed out at %llx", poll->Unit->Common.Description.RegisterBase);
+        WARNING("__PollClear: page-table clear timed out at %llx", poll->Unit->Description.RegisterBase);
         return OS_ETIMEOUT;
     }
     return OS_EOK;
@@ -404,10 +404,10 @@ SMMU500MappingDestroy(
     SMMU500Mapping_t* mapping = mappingContext;
     oserr_t           status;
 
-    if (space->Unit->Common.CompletionUnreliable ||
+    if (space->Unit->Base.CompletionUnreliable ||
         (mapping->Phase != SMMU500MappingPrepared && mapping->Phase != SMMU500MappingRemoved)) {
         ERROR("SMMU500MappingDestroy: mapping of bank %u at %llx is still installed, phase %u",
-              space->Bank, space->Unit->Common.Description.RegisterBase, (uint32_t)mapping->Phase);
+              space->Bank, space->Unit->Description.RegisterBase, (uint32_t)mapping->Phase);
         __TableFailure(space->Unit, "SMMU500MappingDestroy", "live mapping destruction", OS_EBUSY);
         return;
     }

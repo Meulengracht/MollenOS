@@ -71,7 +71,7 @@ __ValidateHardwareIDs(
     for (index = 0; index < hardwareIDCount; index++) {
         if ((hardwareIDs[index] & ~unit->SIDMask) != 0) {
             WARNING("__ValidateHardwareIDs: SID %x exceeds the SID mask %x at %llx",
-                    hardwareIDs[index], unit->SIDMask, unit->Common.Description.RegisterBase);
+                    hardwareIDs[index], unit->SIDMask, unit->Description.RegisterBase);
             return OS_ENOTSUPPORTED;
         }
 
@@ -85,7 +85,7 @@ __ValidateHardwareIDs(
         for (slot = 0; slot < unit->SlotCount; slot++) {
             if (unit->Slots[slot].Reserved && unit->Slots[slot].SID == hardwareIDs[index]) {
                 WARNING("__ValidateHardwareIDs: SID %x is already reserved at %llx, slot %u",
-                        hardwareIDs[index], unit->Common.Description.RegisterBase, slot);
+                        hardwareIDs[index], unit->Description.RegisterBase, slot);
                 return OS_EEXISTS;
             }
         }
@@ -147,19 +147,19 @@ SMMU500HardwareIDsPrepare(
 
     if (hardwareIDs == NULL || hardwareIDCount == 0 || connectionOut == NULL) {
         WARNING("SMMU500HardwareIDsPrepare: missing stream IDs or output for bank %u at %llx",
-                space->Bank, unit->Common.Description.RegisterBase);
+                space->Bank, unit->Description.RegisterBase);
         return OS_EINVALPARAMS;
     }
 
     if (hardwareIDCount > unit->SlotCount) {
         WARNING("SMMU500HardwareIDsPrepare: %u SIDs exceed the %u stream slots at %llx",
-                hardwareIDCount, unit->SlotCount, unit->Common.Description.RegisterBase);
+                hardwareIDCount, unit->SlotCount, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
     if (*connectionOut != NULL || space->HasConnection) {
         WARNING("SMMU500HardwareIDsPrepare: bank %u at %llx already has a connection",
-                space->Bank, unit->Common.Description.RegisterBase);
+                space->Bank, unit->Description.RegisterBase);
         return OS_EBUSY;
     }
 
@@ -170,7 +170,7 @@ SMMU500HardwareIDsPrepare(
 
     if (__CountFreeSlots(unit) < hardwareIDCount) {
         WARNING("SMMU500HardwareIDsPrepare: %u SIDs need more than the free stream slots at %llx",
-                hardwareIDCount, unit->Common.Description.RegisterBase);
+                hardwareIDCount, unit->Description.RegisterBase);
         return OS_ENOTSUPPORTED;
     }
 
@@ -180,7 +180,7 @@ SMMU500HardwareIDsPrepare(
     connection = kmalloc(size);
     if (connection == NULL) {
         ERROR("SMMU500HardwareIDsPrepare: allocating %u routes for bank %u at %llx failed",
-              hardwareIDCount, space->Bank, unit->Common.Description.RegisterBase);
+              hardwareIDCount, space->Bank, unit->Description.RegisterBase);
         return OS_EOOM;
     }
 
@@ -211,7 +211,7 @@ __ConnectRoutes(
     while (connection->NextRoute < connection->RouteCount) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ConnectRoutes: bank %u at %llx timed out after %u of %u routes",
-                    space->Bank, unit->Common.Description.RegisterBase,
+                    space->Bank, unit->Description.RegisterBase,
                     connection->NextRoute, connection->RouteCount);
             return OS_ETIMEOUT;
         }
@@ -260,7 +260,7 @@ SMMU500HardwareIDsConnect(
 
     if (connection->Space != space || connection->Phase != SMMU500ConnectionPrepared) {
         WARNING("SMMU500HardwareIDsConnect: connection of bank %u at %llx is in phase %u",
-                space->Bank, unit->Common.Description.RegisterBase, (uint32_t)connection->Phase);
+                space->Bank, unit->Description.RegisterBase, (uint32_t)connection->Phase);
         return OS_EBUSY;
     }
 
@@ -311,7 +311,7 @@ __FaultRoutes(
     while (connection->NextRoute < connection->RouteCount) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__FaultRoutes: unit %llx timed out after %u of %u routes",
-                    unit->Common.Description.RegisterBase, connection->NextRoute, connection->RouteCount);
+                    unit->Description.RegisterBase, connection->NextRoute, connection->RouteCount);
             return OS_ETIMEOUT;
         }
 
@@ -379,7 +379,7 @@ SMMU500HardwareIDsDisconnect(
 
     if (connection->Space != space) {
         WARNING("SMMU500HardwareIDsDisconnect: connection does not belong to bank %u at %llx",
-                space->Bank, unit->Common.Description.RegisterBase);
+                space->Bank, unit->Description.RegisterBase);
         return OS_EINVALPARAMS;
     }
 
@@ -431,7 +431,7 @@ __ReservationsIntact(
         uint32_t slot = connection->Routes[index].Slot;
         if (!unit->Slots[slot].Reserved || unit->Slots[slot].SID != connection->Routes[index].SID) {
             ERROR("__ReservationsIntact: corrupt stream reservation at %llx, slot %u",
-                  unit->Common.Description.RegisterBase, slot);
+                  unit->Description.RegisterBase, slot);
             return false;
         }
     }
@@ -447,16 +447,16 @@ SMMU500HardwareIDsDestroy(
     SMMU500Unit_t*       unit = space->Unit;
     SMMU500Connection_t* connection = connectionContext;
 
-    if (unit->Common.CompletionUnreliable || connection->Space != space || !space->HasConnection ||
+    if (unit->Base.CompletionUnreliable || connection->Space != space || !space->HasConnection ||
         (connection->Phase != SMMU500ConnectionPrepared && connection->Phase != SMMU500ConnectionDisconnected)) {
         ERROR("SMMU500HardwareIDsDestroy: destroying a live or failed connection at %llx, phase %u",
-              unit->Common.Description.RegisterBase, (uint32_t)connection->Phase);
-        ArmSMMUUnitFail(&unit->Common, OS_EBUSY);
+              unit->Description.RegisterBase, (uint32_t)connection->Phase);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EBUSY);
         return;
     }
 
     if (!__ReservationsIntact(unit, connection)) {
-        ArmSMMUUnitFail(&unit->Common, OS_EUNKNOWN);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EUNKNOWN);
         return;
     }
 
@@ -466,6 +466,6 @@ SMMU500HardwareIDsDestroy(
 
     space->HasConnection = false;
     TRACE("SMMU500HardwareIDsDestroy: released %u routes for bank %u at %llx",
-          connection->RouteCount, space->Bank, unit->Common.Description.RegisterBase);
+          connection->RouteCount, space->Bank, unit->Description.RegisterBase);
     kfree(connection);
 }

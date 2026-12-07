@@ -52,8 +52,8 @@ __SyncFailure(
     _In_ const char*    reason)
 {
     ERROR("__SyncFailure: %s reported %s at %llx, submitted %llu, completed %llu",
-          function, reason, unit->Common.Description.RegisterBase, unit->SyncsSubmitted, unit->SyncsCompleted);
-    ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+          function, reason, unit->Description.RegisterBase, unit->SyncsSubmitted, unit->SyncsCompleted);
+    DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
     return OS_ECANCELLED;
 }
 
@@ -75,13 +75,13 @@ __FinishSync(
 
     // A unit failed through the generic DMA layer can still finish cleanup,
     // so only abort here when completion itself became unreliable.
-    if (status != OS_EOK && unit->Common.CompletionUnreliable) {
+    if (status != OS_EOK && unit->Base.CompletionUnreliable) {
         return OS_ECANCELLED;
     }
 
     if (unit->SyncsCompleted != unit->SyncsSubmitted) {
         TRACE("__FinishSync: unit %llx completed ticket %llu",
-              unit->Common.Description.RegisterBase, unit->SyncsSubmitted);
+              unit->Description.RegisterBase, unit->SyncsSubmitted);
     }
     unit->SyncsCompleted = unit->SyncsSubmitted;
     return OS_EOK;
@@ -107,7 +107,7 @@ SMMU500SyncWait(
         }
 
         active = __SMMU500Read32(
-            unit->Common.Registers,
+            unit->Base.Registers,
             SMMU500_TLBGSTATUS
         );
         if ((active & SMMU500_SYNC_ACTIVE) == 0) {
@@ -118,7 +118,7 @@ SMMU500SyncWait(
 
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMU500SyncWait: global synchronization timeout at %llx, ticket %llu",
-                    unit->Common.Description.RegisterBase, unit->SyncsSubmitted);
+                    unit->Description.RegisterBase, unit->SyncsSubmitted);
             return OS_ETIMEOUT;
         }
     }
@@ -139,11 +139,11 @@ __SubmitSync(
     
     TRACE("__SubmitSync: ticket %llu, scope %u, VMID %u", sync->Ticket, (uint32_t)sync->Scope, sync->VMID);
     if (sync->Scope == SMMU500SyncVMID) {
-        __SMMU500Write32(unit->Common.Registers, SMMU500_TLBIVMID, sync->VMID);
+        __SMMU500Write32(unit->Base.Registers, SMMU500_TLBIVMID, sync->VMID);
     } else {
-        __SMMU500Write32(unit->Common.Registers, SMMU500_TLBIALLNSNH, 0);
+        __SMMU500Write32(unit->Base.Registers, SMMU500_TLBIALLNSNH, 0);
     }
-    __SMMU500Write32(unit->Common.Registers, SMMU500_TLBGSYNC, 0);
+    __SMMU500Write32(unit->Base.Registers, SMMU500_TLBGSYNC, 0);
     __SMMU500Barrier();
 }
 
@@ -194,7 +194,7 @@ SMMU500SyncRun(
 
     if (DMAIOMMUDeadlineExpired(deadline)) {
         WARNING("SMMU500SyncRun: unit %llx timed out before submitting scope %u, VMID %u",
-                unit->Common.Description.RegisterBase, (uint32_t)sync->Scope, sync->VMID);
+                unit->Description.RegisterBase, (uint32_t)sync->Scope, sync->VMID);
         return OS_ETIMEOUT;
     }
 
@@ -219,7 +219,7 @@ __BuildTranslationControl(
     tcr = (unit->OutputEncoding << 16) |
           SMMU500_VTCR_OUTER_SHARED |
           ((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << 6) | (64U - unit->InputBits);
-    if (unit->Common.Memory.Allocation.Cached) {
+    if (unit->Base.Memory.Allocation.Cached) {
         tcr |= SMMU500_VTCR_CACHE_WB;
     }
     return tcr;
@@ -236,17 +236,17 @@ __WriteRoot(
     SMMU500Unit_t* unit = space->Unit;
     uint64_t       observed;
 
-    __SMMU500Write64(unit->Common.Registers, bankOffset + SMMU500_CB_TTBR0, space->Table.Root.PhysicalAddress);
+    __SMMU500Write64(unit->Base.Registers, bankOffset + SMMU500_CB_TTBR0, space->Table.Root.PhysicalAddress);
     __SMMU500Barrier();
 
     observed = __SMMU500Read64(
-        unit->Common.Registers,
+        unit->Base.Registers,
         bankOffset + SMMU500_CB_TTBR0
     );
     if (observed != space->Table.Root.PhysicalAddress) {
         ERROR("__WriteRoot: bank %u at %llx rejected root %llx, read %llx", space->Bank,
-              unit->Common.Description.RegisterBase, (uint64_t)space->Table.Root.PhysicalAddress, observed);
-        ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+              unit->Description.RegisterBase, (uint64_t)space->Table.Root.PhysicalAddress, observed);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
         return OS_ECANCELLED;
     }
     return OS_EOK;
@@ -336,12 +336,12 @@ SMMU500ContextEnable(
     if (space->ContextProgress == SMMU500ContextUnused || space->ContextProgress == SMMU500ContextDisabled) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMU500ContextEnable: unit %llx timed out before programming bank %u",
-                    unit->Common.Description.RegisterBase, space->Bank);
+                    unit->Description.RegisterBase, space->Bank);
             return OS_ETIMEOUT;
         }
 
         TRACE("SMMU500ContextEnable: programming bank %u at %llx",
-              space->Bank, unit->Common.Description.RegisterBase);
+              space->Bank, unit->Description.RegisterBase);
         space->ContextProgress = SMMU500ContextProgramming;
         
         status = __ProgramContext(space);
@@ -361,7 +361,7 @@ SMMU500ContextEnable(
 
     if (space->ContextProgress != SMMU500ContextEnableSync) {
         WARNING("SMMU500ContextEnable: bank %u at %llx is busy in phase %u",
-                space->Bank, unit->Common.Description.RegisterBase, (uint32_t)space->ContextProgress);
+                space->Bank, unit->Description.RegisterBase, (uint32_t)space->ContextProgress);
         return OS_EBUSY;
     }
     
@@ -384,8 +384,8 @@ __PollBeforeDisable(
     oserr_t status = SMMU500FaultCheckAll(unit);
 
     if (status != OS_EOK) {
-        WARNING("__PollBeforeDisable: cleanup on failed unit at %llx", unit->Common.Description.RegisterBase);
-        if (unit->Common.CompletionUnreliable) {
+        WARNING("__PollBeforeDisable: cleanup on failed unit at %llx", unit->Description.RegisterBase);
+        if (unit->Base.CompletionUnreliable) {
             return OS_ECANCELLED;
         }
     }
@@ -418,14 +418,14 @@ SMMU500ContextDisable(
     if (space->ContextProgress != SMMU500ContextDisableSync) {
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMU500ContextDisable: unit %llx timed out before disabling bank %u",
-                    unit->Common.Description.RegisterBase, space->Bank);
+                    unit->Description.RegisterBase, space->Bank);
             return OS_ETIMEOUT;
         }
         
         // Disable the bank before flushing its VMID from the TLB so no cached
         // translation can survive into a future reuse of this bank.
         TRACE("SMMU500ContextDisable: disabling bank %u at %llx",
-              space->Bank, unit->Common.Description.RegisterBase);
+              space->Bank, unit->Description.RegisterBase);
         status = SMMU500WriteChecked(
             unit,
             bankOffset + SMMU500_CB_SCTLR,

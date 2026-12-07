@@ -17,8 +17,8 @@
  * SMMUv3 internal state and module interfaces.
  *
  * Locking rule:
- * Except for Common.State (which is atomic), every mutable field in these
- * structs is protected by Common.Backend's unit mutex. Generic DMA callbacks
+ * Except for Base.State (which is atomic), every mutable field in these
+ * structs is protected by Base.Backend's unit mutex. Generic DMA callbacks
  * enter with that mutex held, and the native unit functions in unit.c acquire
  * it before calling into these modules.
  */
@@ -32,10 +32,10 @@
 
 #include "smmuv3.h"
 #include "../stage2-format.h"
-#include "../unit-common.h"
 #include "../../../../memory/dma/iommu/deadline.h"
 #include "../../../../memory/dma/iommu/memory.h"
 #include "../../../../memory/dma/iommu/page-table.h"
+#include "../../../../memory/dma/iommu/unit-base.h"
 #include "registers.h"
 
 // Upper bound on Stream IDs attached in one connection call, keeping stack
@@ -144,6 +144,8 @@ _Static_assert(sizeof(SMMUv3StreamTable_t) * SMMUV3_STREAM_RECORDS_PER_LEAF <= 4
 /**
  * @brief Complete software and hardware state for one SMMUv3 controller.
  *
+ * Base holds the shared IOMMU unit lifecycle and the control memory pool.
+ * Description is the firmware description the unit was created from.
  * SIDBits is the Stream ID width in use: the hardware width, lowered to
  * SMMUV3_MAX_SID_BITS. STRTAB_BASE_CFG.LOG2SIZE carries the same value.
  * StreamTableCount (1 << (SIDBits - 6)) is the number of Level-1 slots. It
@@ -158,7 +160,8 @@ _Static_assert(sizeof(SMMUv3StreamTable_t) * SMMUV3_STREAM_RECORDS_PER_LEAF <= 4
  * hold the full-cache invalidation batches used during start and teardown.
  */
 struct SMMUv3Unit {
-    ArmSMMUUnitCommon_t       Common;
+    DMAIOMMUUnitBase_t        Base;
+    ArmSMMUDescription_t      Description;
     enum SMMUv3StartProgress  StartProgress;
     enum SMMUv3CloseProgress  CloseProgress;
     bool                      ATSSupported;
@@ -310,7 +313,7 @@ SMMUv3FaultCheck(
  * Hold the unit mutex. The event queue must have been enabled by Start. Each
  * event record read from the queue is either a device fault, which is written
  * to faults, or a unit failure, which is logged and fails the unit through
- * ArmSMMUUnitFail. See SMMUv3UnitPoll for the full rules.
+ * DMAIOMMUUnitBaseFail. See SMMUv3UnitPoll for the full rules.
  *
  * A queue overflow is acknowledged and reported as one DMAIOMMUFaultReportsLost
  * record in faults[0]. It leaves capacity - 1 slots for queued events. Queue

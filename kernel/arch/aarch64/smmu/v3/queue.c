@@ -41,7 +41,7 @@ __UpdateConsumer(
     uint32_t consumer;
     uint32_t advance;
 
-    consumer = __SMMUv3Read32(unit->Common.Registers, SMMUV3_CMDQ_CONS);
+    consumer = __SMMUv3Read32(unit->Base.Registers, SMMUV3_CMDQ_CONS);
     advance = ((consumer & mask) - ((uint32_t)unit->CommandsCompleted & mask)) & mask;
     
     // Upper bits of CMDQ_CONS hold ERR, which is only valid while GERROR.CMDQ_ERR
@@ -51,8 +51,8 @@ __UpdateConsumer(
         unit->CommandsSubmitted - unit->CommandsCompleted > capacity ||
         advance > unit->CommandsSubmitted - unit->CommandsCompleted) {
         ERROR("__UpdateConsumer: invalid command consumer at %llx: %x, submitted %llu, completed %llu",
-              unit->Common.Description.RegisterBase, consumer, unit->CommandsSubmitted, unit->CommandsCompleted);
-        ArmSMMUUnitFail(&unit->Common, OS_EDEVFAULT);
+              unit->Description.RegisterBase, consumer, unit->CommandsSubmitted, unit->CommandsCompleted);
+        DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
         return OS_ECANCELLED;
     }
 
@@ -69,14 +69,14 @@ __ValidateBatch(
     _In_ const SMMUv3CommandBatch_t* batch)
 {
     if (unit->Commands.VirtualAddress == NULL) {
-        ERROR("__ValidateBatch: command ring at %llx is not allocated", unit->Common.Description.RegisterBase);
+        ERROR("__ValidateBatch: command ring at %llx is not allocated", unit->Description.RegisterBase);
         return OS_EINVALPARAMS;
     }
 
     if (batch->Count == 0 || batch->Count > 3 ||
         (batch->Commands[batch->Count - 1].Words[0] & SMMUV3_CMD_OPCODE_MASK) != SMMUV3_CMD_SYNC) {
         ERROR("__ValidateBatch: invalid command batch at %llx, count %u",
-              unit->Common.Description.RegisterBase, batch->Count);
+              unit->Description.RegisterBase, batch->Count);
         return OS_EINVALPARAMS;
     }
     return OS_EOK;
@@ -105,8 +105,8 @@ __SubmitBatch(
     uint32_t         capacity = 1U << unit->CommandBits;
 
     if (unit->CommandsSubmitted > UINT64_MAX - batch->Count) {
-        ERROR("__SubmitBatch: command position overflow at %llx", unit->Common.Description.RegisterBase);
-        return ArmSMMUUnitFail(&unit->Common, OS_EOVERFLOW);
+        ERROR("__SubmitBatch: command position overflow at %llx", unit->Description.RegisterBase);
+        return DMAIOMMUUnitBaseFail(&unit->Base, OS_EOVERFLOW);
     }
 
     for (uint32_t index = 0; index < batch->Count; index++) {
@@ -117,7 +117,7 @@ __SubmitBatch(
     unit->CommandsSubmitted += batch->Count;
     batch->EndPosition = unit->CommandsSubmitted;
     batch->State = SMMUv3BatchSubmitted;
-    __SMMUv3Write32(unit->Common.Registers, SMMUV3_CMDQ_PROD,
+    __SMMUv3Write32(unit->Base.Registers, SMMUV3_CMDQ_PROD,
                    (uint32_t)unit->CommandsSubmitted & ((capacity * 2U) - 1U));
     return OS_EOK;
 }
@@ -172,7 +172,7 @@ SMMUv3CommandBatchRun(
 
         if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMUv3CommandBatchRun: command timeout at %llx, batch state %u, end %llu, submitted %llu, completed %llu",
-                    unit->Common.Description.RegisterBase, (uint32_t)batch->State,
+                    unit->Description.RegisterBase, (uint32_t)batch->State,
                     batch->EndPosition, unit->CommandsSubmitted, unit->CommandsCompleted);
             return OS_ETIMEOUT;
         }

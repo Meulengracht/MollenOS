@@ -16,7 +16,7 @@
  *
  * MMU-500 internal records and module boundaries.
  * All mutable fields below are protected by the generic DMA unit mutex, except
- * the atomic Common.State field. Generic DMA backend callbacks enter with that
+ * the atomic Base.State field. Generic DMA backend callbacks enter with that
  * mutex already held.
  */
 
@@ -25,10 +25,10 @@
 
 #include "smmu500.h"
 #include "../stage2-format.h"
-#include "../unit-common.h"
 #include "../../../../memory/dma/iommu/deadline.h"
 #include "../../../../memory/dma/iommu/memory.h"
 #include "../../../../memory/dma/iommu/page-table.h"
+#include "../../../../memory/dma/iommu/unit-base.h"
 #include "registers.h"
 #include <ds/list.h>
 #include <stdatomic.h>
@@ -91,14 +91,16 @@ typedef struct SMMU500StreamSlot {
 /**
  * @brief Full driver state for one MMU-500 controller unit.
  *
- * Embeds ArmSMMUUnitCommon_t for lifecycle gating, MMIO mapping, and the
- * control memory pool. Hardware geometry fields (PageShift through OutputEncoding)
- * are populated once during probing in SMMU500UnitCreate and stay constant.
+ * Embeds DMAIOMMUUnitBase_t for lifecycle gating, MMIO mapping, and the
+ * control memory pool, and keeps the firmware Description next to it.
+ * Hardware geometry fields (PageShift through OutputEncoding) are populated
+ * once during probing in SMMU500UnitCreate and stay constant.
  * SyncsSubmitted and SyncsCompleted serialize global TLB sync tickets so every
  * caller can tell whether its saved ticket has already drained.
  */
 struct SMMU500Unit {
-    ArmSMMUUnitCommon_t            Common;          // Common SMMU lifecycle and control memory pool.
+    DMAIOMMUUnitBase_t             Base;            // Shared IOMMU unit lifecycle and control memory pool.
+    ArmSMMUDescription_t           Description;     // Firmware description (register window, interrupts, coherency).
     enum SMMU500StartProgress      StartProgress;   // Furthest point reached during hardware startup.
     enum SMMU500CloseProgress      CloseProgress;   // Next shutdown step to run or resume on retry.
     uint32_t                       CloseIndex;      // Next slot or bank index during resumable close.
@@ -170,7 +172,7 @@ enum SMMU500ContextProgress {
  * connection has been destroyed.
  */
 struct SMMU500Space {
-    element_t                   Link;            // Entry in Common.Spaces list.
+    element_t                   Link;            // Entry in Base.Spaces list.
     SMMU500Unit_t*              Unit;            // Parent MMU-500 unit.
     uint32_t                    Bank;            // Assigned hardware context bank index.
     DMAIOMMUPageTable_t         Table;           // Stage-2 page table for this space.
@@ -339,12 +341,12 @@ SMMU500ContextDisable(
  * Hold the unit mutex. Used in wait loops and after checked writes, so it
  * reads only the global status. A device fault (USF, ICF or UUT) is left
  * latched for SMMU500FaultPoll and does not change the result. Any other
- * global fault is logged and fails the unit through ArmSMMUUnitFail. See
+ * global fault is logged and fails the unit through DMAIOMMUUnitBaseFail. See
  * fault.c for the rules.
  *
  * @param unit MMU-500 unit to inspect.
  * @return OS_EOK if completion can still be trusted, or OS_ECANCELLED once the
- *         unit has failed through ArmSMMUUnitFail.
+ *         unit has failed through DMAIOMMUUnitBaseFail.
  */
 KERNELABI oserr_t KERNELAPI
 SMMU500FaultCheck(
@@ -357,7 +359,7 @@ SMMU500FaultCheck(
  * Hold the unit mutex. Used before and after changing context banks and when
  * a TLB sync finishes. Device faults stay latched so SMMU500FaultPoll can
  * still return their records. A unit failure is logged and fails the unit
- * through ArmSMMUUnitFail.
+ * through DMAIOMMUUnitBaseFail.
  *
  * @param unit MMU-500 unit to inspect.
  * @return Generic unit health status from DMAIOMMUUnitCheck. OS_ECANCELLED
@@ -431,7 +433,7 @@ SMMU500SlotSetFault(
 /**
  * @brief Connects the hooks of the shared page table builder to this MMU-500 unit.
  *
- * Call once after zeroing unit and copying Common.Description. Hardware probing
+ * Call once after zeroing unit and copying Description. Hardware probing
  * fills in Format, AddressLimit, and PhysicalLimit afterward.
  *
  * @param unit MMU-500 unit to configure.
