@@ -118,10 +118,16 @@ __ReadCapacities(
         return OS_ENOTSUPPORTED;
     }
 
-    // Cap SIDBits at 16 (65,536 streams = 1,024 L1 slots) to bound metadata size.
-    if (unit->SIDBits > 16U) {
-        unit->SIDBits = 16U;
+    // Lower SIDBits to SMMUV3_MAX_SID_BITS (see private.h for the memory cost).
+    // This is the only place the width is decided. Stream table sizes,
+    // STRTAB_BASE_CFG.LOG2SIZE and the SID check all use the result, so
+    // hardware and software refuse the same Stream IDs.
+    if (unit->SIDBits > SMMUV3_MAX_SID_BITS) {
+        TRACE("__ReadCapacities: using %u of %u SID bits at %llx",
+              SMMUV3_MAX_SID_BITS, unit->SIDBits, unit->Common.Description.RegisterBase);
+        unit->SIDBits = SMMUV3_MAX_SID_BITS;
     }
+    unit->StreamTableCount = 1U << (unit->SIDBits - SMMUV3_STREAM_SPLIT);
 
     // Fit each ring inside one 4 KiB page: 256 command entries (8 bits x 16
     // bytes) and 128 event entries (7 bits x 32 bytes). Smaller hardware maxima
@@ -176,29 +182,32 @@ __ProbeHardware(
     return OS_EOK;
 }
 
-// Allocate the per-L1-slot tracking array and the VMID allocation bitmap.
-// Mark VMID 0 used up front so zeroed hardware entries never match a live space.
+// Construct the sparse array of per-L1-slot records and allocate the VMID
+// bitmap. The array starts without leaves. Prepare allocates a leaf the first
+// time a device uses one of its slots. Mark VMID 0 used up front so zeroed
+// hardware entries never match a live space.
 static oserr_t
 __AllocateSoftwareState(
     _In_ SMMUv3Unit_t* unit)
 {
-    size_t tableCount = 1U << (unit->SIDBits - SMMUV3_STREAM_SPLIT);
-
-    unit->StreamTables = kmalloc(tableCount * sizeof(*unit->StreamTables));
-    if (unit->StreamTables == NULL) {
-        ERROR("__AllocateSoftwareState: allocating %u stream table records at %llx failed",
-              (uint32_t)tableCount, unit->Common.Description.RegisterBase);
+    // The record size is checked in private.h, the leaf size is a power of
+    // two and StreamTableCount is at least 1. With valid arguments, the only
+    // way the construct can fail is a failed allocation of the leaf pointers.
+    if (sparse_array_construct(
+            &unit->StreamTables,
+            sizeof(SMMUv3StreamTable_t),
+            SMMUV3_STREAM_RECORDS_PER_LEAF,
+            unit->StreamTableCount) != 0) {
+        ERROR("__AllocateSoftwareState: allocating the record array of %u slots at %llx failed",
+              unit->StreamTableCount, unit->Common.Description.RegisterBase);
         return OS_EOOM;
     }
-
-    memset(unit->StreamTables, 0, tableCount * sizeof(*unit->StreamTables));
 
     unit->VMIDs = kmalloc(unit->VMIDCount / 8U);
     if (unit->VMIDs == NULL) {
         ERROR("__AllocateSoftwareState: allocating VMID bitmap at %llx failed",
               unit->Common.Description.RegisterBase);
-        kfree(unit->StreamTables);
-        unit->StreamTables = NULL;
+        sparse_array_destroy(&unit->StreamTables);
         return OS_EOOM;
     }
 
@@ -280,7 +289,7 @@ SMMUv3UnitCreate(
     if (status != OS_EOK) {
         ERROR("SMMUv3UnitCreate: creating generic unit failed: %u", status);
         kfree(unit->VMIDs);
-        kfree(unit->StreamTables);
+        sparse_array_destroy(&unit->StreamTables);
         kfree(unit);
         return status;
     }
@@ -359,8 +368,12 @@ static oserr_t
 __AllocateControlMemory(
     _In_ SMMUv3Unit_t* unit)
 {
-    size_t  rootLength = (1U << (unit->SIDBits - SMMUV3_STREAM_SPLIT)) * sizeof(uint64_t);
+    size_t  rootLength = (size_t)unit->StreamTableCount * sizeof(uint64_t);
     oserr_t status;
+
+    // The root is aligned to its own size. With a two-level table the SMMU
+    // aligns STRTAB_BASE to the larger of 64 bytes and the Level-1 table size,
+    // so a smaller alignment would make hardware read from a lower address.
 
     status = ArmSMMUMemoryInitialize(
         &unit->Common.Memory,
@@ -807,19 +820,49 @@ __FreeControlBlock(
     return status;
 }
 
+// State of one walk over the stream table records in __FreeControlMemory.
+// Status holds the result of the last record visited. The walk stops at the
+// first failure, so Status is then that failure.
+typedef struct __SMMUv3RecordWalk {
+    SMMUv3Unit_t* Unit;
+    oserr_t       Status;
+} __SMMUv3RecordWalk_t;
+
+// sparse_array_enumerate callback: free the Level-2 page of one record.
+// Records without a page return at once in __FreeControlBlock. Returns 1 to
+// stop the walk at the first failure.
+static int
+__FreeStreamTable(
+    _In_ size_t index,
+    _In_ void*  element,
+    _In_ void*  context)
+{
+    __SMMUv3RecordWalk_t* walk = context;
+    SMMUv3StreamTable_t*  table = element;
+
+    walk->Status = __FreeControlBlock(walk->Unit, &table->Block);
+    if (walk->Status != OS_EOK) {
+        ERROR("__FreeStreamTable: freeing the L2 table of slot %u at %llx failed: %u",
+              (uint32_t)index, walk->Unit->Common.Description.RegisterBase, walk->Status);
+        return 1;
+    }
+    return 0;
+}
+
 // Return all stream tables, queue rings, and the backing control-memory pool.
 // Hardware must already be stopped so it can no longer access these pages.
 static oserr_t
 __FreeControlMemory(
     _In_ SMMUv3Unit_t* unit)
 {
-    oserr_t status;
+    __SMMUv3RecordWalk_t walk = { .Unit = unit, .Status = OS_EOK };
+    oserr_t              status;
 
-    for (uint32_t index = 0; index < (1U << (unit->SIDBits - SMMUV3_STREAM_SPLIT)); index++) {
-        status = __FreeControlBlock(unit, &unit->StreamTables[index].Block);
-        if (status != OS_EOK) {
-            return status;
-        }
+    // Visit only the leaves of records that exist. A slot without a record
+    // never had a Level-2 page.
+    sparse_array_enumerate(&unit->StreamTables, __FreeStreamTable, &walk);
+    if (walk.Status != OS_EOK) {
+        return walk.Status;
     }
 
     status = __FreeControlBlock(unit, &unit->StreamRoot);
@@ -894,7 +937,7 @@ SMMUv3UnitDestroy(
     // Free software tracking tables only after hardware shutdown and generic
     // DMA unit teardown have both completed cleanly.
     kfree(instance->VMIDs);
-    kfree(instance->StreamTables);
+    sparse_array_destroy(&instance->StreamTables);
     kfree(instance);
     
     *unit = NULL;

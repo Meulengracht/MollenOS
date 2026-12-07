@@ -29,6 +29,7 @@
  */
 
 #include "device-pool-fdt.h"
+#include "../common/abi.h"
 #include "../common/boot-memory.h"
 #include <arch/aarch64/arch.h>
 #include <fdt/board.h>
@@ -675,7 +676,7 @@ __ScanTree(
             boot,
             boot->DeviceTree.PhysicalBase,
             boot->DeviceTree.Length,
-            MEMORY_LOCATION_RING3_CODE)) {
+            ARM64_BOOT_IDENTITY_LIMIT)) {
         return OS_EINVALPARAMS;
     }
 

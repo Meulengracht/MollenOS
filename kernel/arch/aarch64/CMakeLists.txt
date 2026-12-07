@@ -71,7 +71,9 @@ if (VALI_PLATFORM STREQUAL "rpi")
         rpi/power.c
     )
 else ()
-    list (APPEND AARCH64_SOURCES common/platform.c common/power-psci.c)
+    # Only generic builds have interrupt table slots for LPIs (arch.h), so the
+    # LPI tables of the GICv3 backend are built here and not with gicv3.c.
+    list (APPEND AARCH64_SOURCES common/platform.c common/power-psci.c common/gicv3-lpi.c)
 endif ()
 
 if (VALI_BUILD_FEATURE_ACPI)

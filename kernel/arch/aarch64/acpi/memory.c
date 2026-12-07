@@ -17,10 +17,9 @@
  */
 
 #include <arch/acpi.h>
-#include <arch/aarch64/arch.h>
-#include <arch/mmu.h>
-#include <machine.h>
+#include <debug.h>
 #include <memoryspace.h>
+#include "../common/private.h"
 
 oserr_t
 ArchAcpiGetMappingFlags(
@@ -28,47 +27,35 @@ ArchAcpiGetMappingFlags(
     _In_  size_t        length,
     _Out_ unsigned int* flags)
 {
-    MemorySpace_t* space = &GetMachine()->SystemSpace;
-    uint64_t       current;
-    uint64_t       end;
-    unsigned int   attributes;
-    unsigned int   cacheFlags = 0;
-    int            retrieved;
-    oserr_t        status;
+    enum Arm64RangeContent content;
+    oserr_t                status;
 
-    // The boot identity window only holds validated Normal RAM, as Reserved
-    // and NO_MAP pages were left out before translation was enabled. We look
-    // up the physical address as if it was a virtual one, which only works
-    // inside that window. Above it, the same address may belong to a process
-    // or kernel mapping that has nothing to do with this physical range.
-    if (physical >= MEMORY_LOCATION_RING3_CODE || length > MEMORY_LOCATION_RING3_CODE - physical) {
-        return OS_ENOTSUPPORTED;
+    // The page tables tell what the range holds. The boot identity window
+    // holds all RAM (Arm64GetRangeContent).
+    status = Arm64GetRangeContent(physical, length, &content);
+    if (status != OS_EOK) {
+        ERROR("ArchAcpiGetMappingFlags: checking 0x%llx (0x%llx bytes) failed: %u",
+              physical, (uint64_t)length, status);
+        return status;
     }
 
-    end = physical + length;
-    for (current = physical; current < end; current += ARM64_PAGE_SIZE) {
-        status = ArchMmuGetPageAttributes(space, current, 1, &attributes, &retrieved);
-        if (status != OS_EOK) {
-            return status;
-        }
-
-        if (retrieved != 1 || !(attributes & MAPPING_COMMIT) || (attributes & MAPPING_DEVICE)) {
+    // The new mapping must use the same cache settings as the kernel uses for
+    // the same RAM. The device pool is uncached Normal RAM, while firmware
+    // tables are usually in cached (write-back) Normal RAM. One OSL mapping
+    // can't be both, so a range that mixes them is refused, as is anything
+    // that is not wholly RAM (Arm64RangeNoRam and Arm64RangeOther).
+    switch (content) {
+        case Arm64RangeCachedRam:
+            *flags = 0;
+            return OS_EOK;
+        case Arm64RangeUncachedRam:
+            *flags = MAPPING_NOCACHE;
+            return OS_EOK;
+        case Arm64RangeNoRam:
+        case Arm64RangeOther:
             return OS_ENOTSUPPORTED;
-        }
-
-        // The new mapping must use the same cache settings as the identity
-        // mapping of the same pages. The device pool is uncached Normal RAM,
-        // while firmware tables are usually in cached (write-back) Normal RAM.
-        // One OSL mapping can't be both, so a range that crosses from one to
-        // the other is rejected.
-        attributes &= MAPPING_NOCACHE;
-        if (current == physical) {
-            cacheFlags = attributes;
-        } else if (attributes != cacheFlags) {
-            return OS_ENOTSUPPORTED;
-        }
     }
-    
-    *flags = cacheFlags;
-    return OS_EOK;
+
+    // Not reached for any value of enum Arm64RangeContent.
+    return OS_ENOTSUPPORTED;
 }

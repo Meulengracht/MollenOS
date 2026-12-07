@@ -40,6 +40,10 @@
 // up to 1024 of them.
 #define INTERRUPT_EXTENDED_SPI_BASE 4096
 
+// LPIs are message interrupts of a GICv3 with an ITS. They have no wire, and
+// the GIC numbers them from 8192.
+#define INTERRUPT_LPI_BASE 8192
+
 // The interrupt table index of a GIC interrupt is its GIC ID. The table is a
 // sparse array, so the unused ID ranges (1020..4095 and 5120..8191) cost no
 // memory.
@@ -47,16 +51,17 @@
 // there reaches 1020. Table indexes from INTERRUPT_MESSAGE_BASE hold the Pi 4
 // aggregate MSI controller's 32 messages. They are software numbers, not GIC
 // IDs, and are dispatched by that controller directly.
-// Generic builds reach up to the first INTERRUPT_LPI_SLOT_COUNT LPIs, which
-// the GIC numbers from INTERRUPT_LPI_BASE. They may have a handler once the
-// GICv3 backend has turned LPIs on. No LPI is mapped to a device yet.
+// RPi builds therefore have no LPI slots (INTERRUPT_LPI_SLOT_COUNT is 0).
+// Generic builds reach up to the first INTERRUPT_LPI_SLOT_COUNT LPIs from
+// INTERRUPT_LPI_BASE. They may have a handler once the GICv3 backend has
+// turned LPIs on. No LPI is mapped to a device yet.
 #if defined(__OSCONFIG_RPI)
 #define INTERRUPT_EXTENDED_SPI_MAX_COUNT 0
+#define INTERRUPT_LPI_SLOT_COUNT         0
 #define INTERRUPT_MESSAGE_BASE           1024
 #define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_MESSAGE_BASE + 32)
 #else
 #define INTERRUPT_EXTENDED_SPI_MAX_COUNT 1024
-#define INTERRUPT_LPI_BASE               8192
 #define INTERRUPT_LPI_SLOT_COUNT         2048
 #define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_LPI_BASE + INTERRUPT_LPI_SLOT_COUNT)
 #endif
@@ -67,15 +72,18 @@
 // Max number of supported CPUs on aarch64
 #define ARM64_CPU_COUNT 256
 
-// TTBR0 contains user mappings and the privileged boot identity window.
-// TTBR1 contains shared kernel allocations. The final TTBR0 L0 slot is private
-// to each thread, matching Vali's separate context and thread-local mappings.
+// TTBR0 contains the privileged boot identity window and the user mappings.
+// TTBR1 contains shared kernel allocations. User space starts at 64 TiB
+// (0x400000000000): 4 GiB of user code, then 4 GiB of user heap. The identity
+// window lies below it, so it can hold all RAM below 2^46, and the user code
+// and heap addresses stay below 2^47. The final TTBR0 L0 slot is private to
+// each thread, matching Vali's separate context and thread-local mappings.
 #define MEMORY_LOCATION_SHARED_START       0xffff800000000000ULL
 #define MEMORY_LOCATION_SHARED_END         0xffff800040000000ULL
-#define MEMORY_LOCATION_RING3_CODE         0x8000000000ULL
-#define MEMORY_LOCATION_RING3_CODE_END     0x8100000000ULL
-#define MEMORY_LOCATION_RING3_HEAP         0x8100000000ULL
-#define MEMORY_LOCATION_RING3_HEAP_END     0x8200000000ULL
+#define MEMORY_LOCATION_RING3_CODE         0x400000000000ULL
+#define MEMORY_LOCATION_RING3_CODE_END     0x400100000000ULL
+#define MEMORY_LOCATION_RING3_HEAP         0x400100000000ULL
+#define MEMORY_LOCATION_RING3_HEAP_END     0x400200000000ULL
 #define MEMORY_LOCATION_RING3_THREAD_START 0x0000ff8000000000ULL
 #define MEMORY_LOCATION_RING3_THREAD_END   0x0000ff8100000000ULL
 

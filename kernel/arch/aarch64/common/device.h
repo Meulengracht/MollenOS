@@ -24,12 +24,13 @@
 /**
  * @brief Maps physical device registers so the kernel can access them.
  *
- * Memory initialization must have completed. A range that overlaps RAM in the
- * identity map is rejected, as the same RAM must never be mapped as both
- * Normal and Device memory. The mapping is shared, persistent and uses device
- * memory settings, and it can't be accessed from user mode or executed. All
- * pages that contain the range are mapped, and the offset into the first page
- * is kept in the returned address.
+ * Memory initialization must have completed. A range that holds any RAM is
+ * rejected, as the same RAM must never be mapped as both Normal and Device
+ * memory. Arm64GetRangeContent decides that from the page tables, whose
+ * identity window holds all RAM. The mapping is shared, persistent and uses
+ * device memory settings, and it can't be accessed from user mode or
+ * executed. All pages that contain the range are mapped, and the offset into
+ * the first page is kept in the returned address.
  *
  * @param physical The physical address of the first device byte to access.
  * @param length The number of bytes in the device range to map.
@@ -41,4 +42,4 @@ Arm64MapDevice(
     _In_ uint64_t physical,
     _In_ uint64_t length);
 
-#endif
+#endif //!__VALI_AARCH64_DEVICE_H__

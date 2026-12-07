@@ -105,6 +105,19 @@
 #define ARM64_BLOCK_SIZE         0x200000ULL
 #define ARM64_BOOT_TABLE_COUNT   256U
 
+// Slots of the root (level 0) table of a TTBR0 address space. One root slot
+// covers 512 GiB (2^39 bytes) of addresses. The slots below
+// ARM64_USER_ROOT_SLOT hold the boot identity window, which every address
+// space shares. ARM64_USER_ROOT_SLOT is the slot of the user code base
+// (MEMORY_LOCATION_RING3_CODE in arch.h), and holds the process branch for
+// user code and heap. The slots from there up to ARM64_THREAD_ROOT_SLOT are
+// user slots. ARM64_THREAD_ROOT_SLOT, the last slot, holds the thread-local
+// range, which is private to each thread. memory.c checks the layout with
+// static asserts.
+#define ARM64_ROOT_SLOT_SIZE     (1ULL << ARM64_TABLE_ROOT_SHIFT)
+#define ARM64_USER_ROOT_SLOT     ((unsigned int)(MEMORY_LOCATION_RING3_CODE >> ARM64_TABLE_ROOT_SHIFT))
+#define ARM64_THREAD_ROOT_SLOT   (ARM64_TABLE_ENTRIES - 1U)
+
 // Descriptor bits [47:12] hold the physical address. Bits [1:0] distinguish
 // invalid, block (01), and next-table/final-page (11) entries.
 #define TABLE_ADDRESS           0x0000fffffffff000ULL
@@ -167,6 +180,37 @@
 #define ARM64_MEMORY_MASK_LOW    0x7fffffffULL
 #define ARM64_MEMORY_MASK_32     0xffffffffULL
 
+// The last byte of the boot identity window. All RAM lies at or below it, as
+// Arm64ValidateBootMemory rejects RAM that ends above ARM64_BOOT_IDENTITY_LIMIT
+// (abi.h). Code that searches the memory map for RAM the kernel can reach at
+// its physical address, such as the last ACPI device pool step, uses it as the
+// upper bound. It is not an allocator mask.
+#define ARM64_MEMORY_MASK_IDENTITY (ARM64_BOOT_IDENTITY_LIMIT - 1)
+
+/**
+ * @brief Gives the kernel address where the CPU reaches a byte of RAM.
+ *
+ * For arch code that must touch RAM by its physical address, such as cache
+ * maintenance, which works on virtual addresses, or the device pool. The
+ * address is the physical address itself: the boot map identity maps all RAM,
+ * and Arm64ValidateBootMemory rejects RAM that ends above the identity window.
+ * The identity window is in every address space once
+ * Arm64BootMemoryInitialize has enabled translation.
+ *
+ * Not for shared kernel code. There a physical address is never a pointer,
+ * and memory is mapped (for example with MemorySpaceMap) before it is used,
+ * as other architectures do not identity map RAM.
+ *
+ * @param physical Physical address of a byte of RAM.
+ * @return The kernel virtual address of that byte.
+ */
+static inline uintptr_t
+Arm64RamKernelAddress(
+    _In_ uint64_t physical)
+{
+    return (uintptr_t)physical;
+}
+
 // Default device pool size (16 MiB), sized in whole 2 MiB ARM64_BLOCK_SIZE
 // blocks. It is used when the boot loader marks no pool of its own. The V3D
 // GPU of the Raspberry Pi needs one uncached block of 4 MiB for its page
@@ -174,10 +218,9 @@
 // ARM64 platform, ACPI ones included.
 #define ARM64_DEVICE_POOL_SIZE   0x1000000ULL
 
-// ACPI platforms lack Device Tree DMA windows, so place the pool below 2 GiB
-// where 31-bit and 32-bit devices can reach it. Device Tree platforms compute
-// the allowed ranges directly from firmware dma-ranges instead.
-#define ARM64_ACPI_DEVICE_POOL_LIMIT ARM64_MEMORY_MASK_LOW
+// Device Tree platforms place the pool inside the firmware's DMA windows.
+// ACPI platforms give none, so the pool goes below 2 GiB, else below 4 GiB,
+// else in the lowest RAM that fits (g_acpiPoolSteps in device-pool.c).
 
 // ESR_EL1.EC[31:26] selects the exception class. ISS[24:0] carries details.
 #define ARM64_ESR_SYNDROME_MASK           0x1ffffffU
@@ -270,8 +313,9 @@
  * Firmware readers (ACPI tables, AML resources and the device tree) run before
  * the GIC is set up, so this only checks the layout. It cannot know whether
  * this controller has the ID, or whether this build has a table slot for it.
- * The GIC driver checks that later, when a driver asks for the interrupt, so
- * an ID such as 5119 passes here and is refused there.
+ * The GIC driver checks that later, when a driver asks for the interrupt. An
+ * extended SPI passes here and is refused there when the controller does not
+ * report it, or on a build without extended SPIs.
  *
  * @param id GIC interrupt ID as given by firmware.
  * @return true if the ID is in one of the two SPI ranges.
@@ -458,8 +502,9 @@ Arm64Vectors(void);
  * @brief Creates the initial memory mappings and enables translation and caches.
  *
  * Called on the boot CPU before shared kernel initialization uses atomic
- * operations. Maps the loader's usable memory at its physical addresses and
- * prepares a separate table for shared kernel mappings. This gives RAM the
+ * operations. Maps the loader's usable memory inside the boot identity window
+ * (below ARM64_BOOT_IDENTITY_LIMIT) at its physical addresses, and prepares a
+ * separate table for shared kernel mappings. This gives RAM the
  * normal memory settings required by atomic operations.
  *
  * @param boot Loader-provided boot information containing the physical memory map.
@@ -469,6 +514,54 @@ Arm64Vectors(void);
 __EXTERN oserr_t
 Arm64BootMemoryInitialize(
     _In_ struct VBoot* boot);
+
+/**
+ * What a page-aligned physical range holds, as Arm64GetRangeContent tells it.
+ * The two users act on it like this:
+ * - Arm64MapDevice maps the range as Device memory only for Arm64RangeNoRam.
+ * - ArchAcpiGetMappingFlags maps the range only for Arm64RangeCachedRam
+ *   (with cached settings) and Arm64RangeUncachedRam (with MAPPING_NOCACHE).
+ */
+enum Arm64RangeContent {
+    // No page of the range is RAM. It may be device registers, or nothing.
+    Arm64RangeNoRam,
+    // Every page of the range is RAM that the kernel maps cached.
+    Arm64RangeCachedRam,
+    // Every page of the range is RAM that the kernel maps uncached. Only
+    // device pool entries are mapped this way.
+    Arm64RangeUncachedRam,
+    // Anything else: a range that mixes these kinds, such as cached and
+    // uncached RAM, a range that is only partly RAM, or a range that holds a
+    // Device mapping.
+    Arm64RangeOther
+};
+
+/**
+ * @brief Tells what a page-aligned physical range holds.
+ *
+ * The answer comes from the system space page tables, for every page. The
+ * boot map identity maps all RAM, so each page is looked up at the address
+ * Arm64RamKernelAddress gives for it. A page with no mapping is not RAM, and
+ * a mapped page is RAM with the cache setting of its mapping. The page tables
+ * show the device pool as uncached, which the loader's memory map can't. A
+ * page at or above ARM64_BOOT_IDENTITY_LIMIT is never RAM, and is not looked
+ * up, as its address would be a user address. Memory initialization must have
+ * completed. Takes the page table lock for each page. Lives in device.c,
+ * next to Arm64MapDevice, so host tests can link it.
+ *
+ * @param physical   Physical start address. Must be page aligned.
+ * @param length     Range size in bytes. Must be a nonzero multiple of the
+ *                   page size, and physical + length must not overflow.
+ * @param contentOut Receives what the range holds.
+ * @return OS_EOK, OS_EINVALPARAMS for an empty, unaligned or overflowing
+ *         range, or an error from reading the page tables. contentOut is not
+ *         changed on failure.
+ */
+__EXTERN oserr_t
+Arm64GetRangeContent(
+    _In_  uint64_t                physical,
+    _In_  uint64_t                length,
+    _Out_ enum Arm64RangeContent* contentOut);
 
 /**
  * @brief Sets up kernel-local storage and user CPU features for the current CPU.

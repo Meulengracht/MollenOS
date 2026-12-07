@@ -308,6 +308,11 @@ enum __DataCacheOperation {
  * The "to point of coherency" forms are used because that is where devices
  * read and write memory. One loop serves all three operations so they cannot
  * differ in how they round to whole lines.
+ *
+ * The DC instructions take a virtual address. The loop steps through the
+ * physical lines, and Arm64RamKernelAddress gives the kernel address of each
+ * one. Every address space links the boot identity window, which holds all
+ * RAM at its physical address, so no mapping is needed.
  */
 static void
 __MaintainDataCache(
@@ -317,25 +322,25 @@ __MaintainDataCache(
 {
     size_t    line;
     uintptr_t address;
+    uintptr_t virtual;
     uintptr_t end = physical + length;
 
     if (length == 0) {
         return;
     }
 
-    // Every address space links the boot identity window, where RAM sits at
-    // the same virtual address as its physical one, so no mapping is needed.
     line = CpuDataCacheLineSize();
     for (address = physical & ~(line - 1); address < end; address += line) {
+        virtual = Arm64RamKernelAddress(address);
         switch (operation) {
             case __DataCacheClean:
-                __asm__ volatile("dc cvac, %0" :: "r"(address) : "memory");
+                __asm__ volatile("dc cvac, %0" :: "r"(virtual) : "memory");
                 break;
             case __DataCacheInvalidate:
-                __asm__ volatile("dc ivac, %0" :: "r"(address) : "memory");
+                __asm__ volatile("dc ivac, %0" :: "r"(virtual) : "memory");
                 break;
             default:
-                __asm__ volatile("dc civac, %0" :: "r"(address) : "memory");
+                __asm__ volatile("dc civac, %0" :: "r"(virtual) : "memory");
                 break;
         }
     }

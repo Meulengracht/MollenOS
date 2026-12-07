@@ -27,6 +27,7 @@
 #define __ARM_SMMUV3_PRIVATE_H__
 
 #include <ds/list.h>
+#include <ds/sparse_array.h>
 #include <stdatomic.h>
 
 #include "smmuv3.h"
@@ -40,6 +41,27 @@
 // Upper bound on Stream IDs attached in one connection call, keeping stack
 // scratch buffers small and duplicate checks fast.
 #define SMMUV3_MAX_HARDWARE_IDS 256U
+
+// Upper bound on the Stream ID width the driver uses. Probe takes the width
+// the hardware reports in IDR1 and lowers it to this value. Each Level-1 slot
+// covers 64 SIDs (SMMUV3_STREAM_SPLIT), so 20 bits give 16384 slots. The
+// costs that grow with the width:
+// - Level-1 root table: 8 bytes per slot from the unit's control memory pool,
+//   aligned to its own size. 128 KiB (32 of the pool's 512 pages) at 20 bits,
+//   8 KiB at 16 bits.
+// - SMMUv3StreamTable_t records: one per slot in the StreamTables sparse
+//   array. The array itself costs 8 bytes per leaf of SMMUV3_STREAM_RECORDS_PER_LEAF
+//   records (1 KiB at 20 bits). A leaf of records is only allocated when a
+//   device connects with a SID in one of its slots.
+// Level-2 pages (4 KiB each) are only allocated for slots a device uses, so
+// they do not depend on this bound. 20 bits is what the SMMU of the first
+// target machine reports. Its IORT routes use stream ID = (PCI segment << 16)
+// + requester ID for eight segments.
+#define SMMUV3_MAX_SID_BITS 20U
+
+// Records per leaf of the StreamTables sparse array. 128 records of 32 bytes
+// fill one 4 KiB leaf, a single page from kmalloc.
+#define SMMUV3_STREAM_RECORDS_PER_LEAF 128U
 
 // Tracks how far SMMUv3UnitStart has progressed through register writes.
 // Each "Issued" state means software has written the register, though hardware
@@ -100,20 +122,35 @@ typedef struct SMMUv3CommandBatch {
 /**
  * @brief Software record for one Level-1 stream table slot (covering 64 SIDs).
  *
- * Block points to the 4 KiB Level-2 page holding 64 Stream Table Entries.
- * ReservedIDs is a 64-bit mask of SIDs currently reserved by connections in
- * this slot. Once Published is true, the Level-1 root points to Block, and the
- * page stays allocated until the whole unit is destroyed.
+ * Block points to the 4 KiB Level-2 page holding 64 Stream Table Entries, or
+ * has Length 0 while the slot has no page. ReservedIDs is a 64-bit mask of
+ * SIDs currently reserved by connections in this slot. The slot is published
+ * once its Level-1 root entry (StreamRoot) is non-zero. The root entry is the
+ * only record of that, and a published page stays allocated until the whole
+ * unit is destroyed.
  */
 typedef struct SMMUv3StreamTable {
     ArmSMMUMemoryBlock_t Block;
     uint64_t             ReservedIDs;
-    bool                 Published;
 } SMMUv3StreamTable_t;
+
+// The sparse array requires an element size that is a multiple of 8 bytes.
+// Keep a record at 32 bytes or less so a leaf of records stays within 4 KiB.
+_Static_assert(sizeof(SMMUv3StreamTable_t) % SPARSE_ARRAY_ALIGNMENT == 0,
+               "SMMUv3StreamTable_t must keep every record 8-byte aligned in a leaf");
+_Static_assert(sizeof(SMMUv3StreamTable_t) * SMMUV3_STREAM_RECORDS_PER_LEAF <= 4096U,
+               "a leaf of SMMUv3StreamTable_t records must fit in 4 KiB");
 
 /**
  * @brief Complete software and hardware state for one SMMUv3 controller.
  *
+ * SIDBits is the Stream ID width in use: the hardware width, lowered to
+ * SMMUV3_MAX_SID_BITS. STRTAB_BASE_CFG.LOG2SIZE carries the same value.
+ * StreamTableCount (1 << (SIDBits - 6)) is the number of Level-1 slots. It
+ * sizes the Level-1 root, the capacity of StreamTables and the SID check.
+ * StreamTables is a sparse array of SMMUv3StreamTable_t, indexed by slot.
+ * Only SMMUv3HardwareIDsPrepare creates records (see the access rules in
+ * stream.c). A slot without a record has no Level-2 page and no reserved IDs.
  * Control mirrors the latest value written to CR0. CommandsSubmitted and
  * CommandsCompleted count total commands from zero across all ring wraps
  * without resetting. EventConsumer holds the software copy of EVTQ_CONS, keeping both the ring
@@ -129,11 +166,12 @@ struct SMMUv3Unit {
     uint32_t                 AddressBits;
     uint32_t                 AddressEncoding;
     uint32_t                 SIDBits;
+    uint32_t                 StreamTableCount;
     uint32_t                 VMIDCount;
     uint32_t                 CommandBits;
     uint32_t                 EventBits;
     uint64_t*                VMIDs;
-    SMMUv3StreamTable_t*     StreamTables;
+    sparse_array_t           StreamTables;
     ArmSMMUStage2Unit_t      Stage2;
     ArmSMMUMemoryBlock_t     StreamRoot;
     ArmSMMUMemoryBlock_t     Commands;

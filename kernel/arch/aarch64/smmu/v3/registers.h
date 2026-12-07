@@ -76,11 +76,14 @@
 #define SMMUV3_IDR0_ATS            (1U << 10)  // PCIe Address Translation Services (ATS) is supported.
 #define SMMUV3_IDR0_VMID16         (1U << 18)  // 16-bit VMIDs are supported (otherwise 8-bit VMIDs).
 #define SMMUV3_IDR0_ENDIAN_SHIFT   21U         // Table-walk endianness field (0 = mixed, 2 = little-endian).
-#define SMMUV3_IDR0_STALL_SHIFT    24U         // Stall model field (0 = no stall, 1 = optional, 2 = forced stall).
+#define SMMUV3_IDR0_STALL_SHIFT    24U         // Stall model field (0 = stall and terminate supported, 1 = terminate only, 2 = stall forced).
 #define SMMUV3_IDR0_TABLE_SHIFT    27U         // Stream-table format field (1 = two-level supported).
 
 // IDR1 capability bits: preset-base flags, queue log2 sizes, and SID width.
-#define SMMUV3_IDR1_PRESET         ((1U << 30) | (1U << 29) | (1U << 28)) // Hardware fixes table or queue bases.
+// Bit 30 (TABLES_PRESET) and bit 29 (QUEUES_PRESET) mean hardware fixes the
+// table or queue bases. Bit 28 (REL) only says how preset bases are given, so
+// it is not part of the mask.
+#define SMMUV3_IDR1_PRESET         ((1U << 30) | (1U << 29)) // Hardware fixes table or queue bases.
 #define SMMUV3_IDR1_CMD_SHIFT      21U         // Bit offset of max command queue log2 size (5 bits).
 #define SMMUV3_IDR1_EVENT_SHIFT    16U         // Bit offset of max event queue log2 size (5 bits).
 #define SMMUV3_IDR1_SID_MASK       63U         // Mask for max supported Stream ID width in bits.

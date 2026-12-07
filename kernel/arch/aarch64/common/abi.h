@@ -99,6 +99,19 @@
 #define ARM64_SCTLR_BASE_LOW       0x0800
 #define ARM64_SCTLR_BASE_HIGH      0x30d0
 
+// End (exclusive) of identity-mapped RAM. The kernel reaches physical memory
+// through an identity map in TTBR0 that stops here, at 64 TiB (2^46), where
+// the user address space layout starts (MEMORY_LOCATION_RING3_CODE in
+// arch.h). memory.c checks with static asserts that the value is a multiple
+// of 2 MiB, at or below MEMORY_LOCATION_RING3_CODE and within what a page
+// table entry can hold. The kernel rejects a memory map with RAM that ends
+// above it, and the UEFI loader puts everything the kernel reads after the
+// handoff below it. Host tests may set another value before including this
+// header, for example when they use host addresses as physical addresses.
+#ifndef ARM64_BOOT_IDENTITY_LIMIT
+#define ARM64_BOOT_IDENTITY_LIMIT  0x400000000000
+#endif
+
 // EL2 startup returns to EL1h with all asynchronous exceptions masked in SPSR.
 #define ARM64_SPSR_MASKED_EL1H     0x3c5
 

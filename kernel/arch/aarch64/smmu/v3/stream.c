@@ -29,18 +29,87 @@
 
 #include "private.h"
 
-// SIDBits is capped at 16 during probe, and each L2 table holds 64 SIDs,
-// giving at most 1024 L1 slots. A bitmask with one bit per slot fits in
-// sixteen 64-bit words.
-#define __MAX_STREAM_SLOT_WORDS ((1U << (16U - SMMUV3_STREAM_SPLIT)) / 64U)
+// The records of the Level-1 slots live in unit->StreamTables, a sparse
+// array with one SMMUv3StreamTable_t per slot. A leaf of records is allocated
+// the first time one of its slots is reserved and kept until the unit is
+// destroyed, so a record address never changes once it exists.
+// Access rules:
+// - Only SMMUv3HardwareIDsPrepare creates records, through
+//   __ReserveStreamTables. It runs under the unit mutex (a mutex, so it may
+//   allocate), after the SIDs are validated and before any record is written.
+// - SID validation reads records with __FindStreamTable. A missing record
+//   reads as a zeroed one: no Level-2 page, no reserved IDs.
+// - Every later step for the SIDs of a prepared connection (page allocation
+//   and rollback, marking, Connect, Disconnect, Destroy) uses
+//   __GetReservedStreamTable. Prepare reserved those records, so a missing
+//   record means the driver state is broken. That is logged, the unit is
+//   failed, and the caller stops with an error.
+// - Unit teardown in unit.c walks only the leaves that exist.
 
-// Locate the 64-byte Stream Table Entry (STE) for sid inside its L2 page.
+// Returns the record of slot, or NULL when its leaf does not exist yet. Never
+// allocates. NULL means the slot has no Level-2 page and no reserved IDs.
+static SMMUv3StreamTable_t*
+__FindStreamTable(
+    _In_ SMMUv3Unit_t* unit,
+    _In_ uint32_t      slot)
+{
+    return sparse_array_lookup(&unit->StreamTables, slot);
+}
+
+// Returns the record of a slot that Prepare has reserved. Never allocates.
+// A missing record means the driver state is broken, so it is logged and the
+// unit is failed instead of handing out a NULL record.
+static oserr_t
+__GetReservedStreamTable(
+    _In_  SMMUv3Unit_t*         unit,
+    _In_  uint32_t              slot,
+    _Out_ SMMUv3StreamTable_t** tableOut)
+{
+    SMMUv3StreamTable_t* table = __FindStreamTable(unit, slot);
+
+    if (table == NULL) {
+        ERROR("__GetReservedStreamTable: reserved slot %u at %llx has no record",
+              slot, unit->Common.Description.RegisterBase);
+        return ArmSMMUUnitFail(&unit->Common, OS_EUNKNOWN);
+    }
+    *tableOut = table;
+    return OS_EOK;
+}
+
+// Create the record of every slot that hardwareIDs use, allocating the leaf
+// of a record when it is missing. The records stay zero here. A leaf
+// allocated here is kept even if Prepare fails later, as leaves are only
+// freed when the unit is destroyed.
+static oserr_t
+__ReserveStreamTables(
+    _In_ SMMUv3Unit_t*   unit,
+    _In_ const uint32_t* hardwareIDs,
+    _In_ uint32_t        hardwareIDCount)
+{
+    for (uint32_t index = 0; index < hardwareIDCount; index++) {
+        uint32_t slot = hardwareIDs[index] >> SMMUV3_STREAM_SPLIT;
+        void*    record;
+
+        // Validation keeps slot below StreamTableCount, the capacity of the
+        // array, so the only way the reserve can fail is a failed leaf
+        // allocation.
+        if (sparse_array_reserve(&unit->StreamTables, slot, &record) != 0) {
+            ERROR("__ReserveStreamTables: allocating the record of slot %u at %llx failed",
+                  slot, unit->Common.Description.RegisterBase);
+            return OS_EOOM;
+        }
+    }
+    return OS_EOK;
+}
+
+// Locate the 64-byte Stream Table Entry (STE) for sid inside the L2 page of
+// its slot record.
 static volatile uint64_t*
 __GetStreamEntry(
-    _In_ SMMUv3Unit_t* unit,
-    _In_ uint32_t      sid)
+    _In_ SMMUv3StreamTable_t* table,
+    _In_ uint32_t             sid)
 {
-    return (volatile uint64_t*)unit->StreamTables[sid >> SMMUV3_STREAM_SPLIT].Block.VirtualAddress +
+    return (volatile uint64_t*)table->Block.VirtualAddress +
            (sid % SMMUV3_STREAM_ENTRIES) * SMMUV3_STREAM_WORDS;
 }
 
@@ -49,12 +118,17 @@ __IsHardwareIDReserved(
     _In_ SMMUv3Unit_t* unit,
     _In_ uint32_t      sid)
 {
-    SMMUv3StreamTable_t* table = &unit->StreamTables[sid >> SMMUV3_STREAM_SPLIT];
+    SMMUv3StreamTable_t* table = __FindStreamTable(unit, sid >> SMMUV3_STREAM_SPLIT);
 
+    if (table == NULL) {
+        return false;
+    }
     return (table->ReservedIDs & (1ULL << (sid % SMMUV3_STREAM_ENTRIES))) != 0;
 }
 
-static void
+// Set or clear the reserved bit of every SID. Every record was reserved by
+// Prepare. Stops at the first missing record, which has failed the unit.
+static oserr_t
 __MarkHardwareIDs(
     _In_ SMMUv3Unit_t*   unit,
     _In_ const uint32_t* hardwareIDs,
@@ -62,8 +136,14 @@ __MarkHardwareIDs(
     _In_ bool            reserved)
 {
     for (uint32_t index = 0; index < hardwareIDCount; index++) {
-        SMMUv3StreamTable_t* table = &unit->StreamTables[hardwareIDs[index] >> SMMUV3_STREAM_SPLIT];
+        SMMUv3StreamTable_t* table;
         uint64_t             bit = 1ULL << (hardwareIDs[index] % SMMUV3_STREAM_ENTRIES);
+        oserr_t              status;
+
+        status = __GetReservedStreamTable(unit, hardwareIDs[index] >> SMMUV3_STREAM_SPLIT, &table);
+        if (status != OS_EOK) {
+            return status;
+        }
 
         if (reserved) {
             table->ReservedIDs |= bit;
@@ -71,6 +151,7 @@ __MarkHardwareIDs(
             table->ReservedIDs &= ~bit;
         }
     }
+    return OS_EOK;
 }
 
 // Check the entire SID array before allocating tables or reserving anything.
@@ -91,7 +172,10 @@ __ValidateHardwareIDs(
     for (uint32_t index = 0; index < hardwareIDCount; index++) {
         uint32_t sid = hardwareIDs[index];
 
-        if (sid >= (1U << unit->SIDBits)) {
+        // StreamTableCount is the same bound STRTAB_BASE_CFG.LOG2SIZE gives
+        // hardware. It is also the capacity of StreamTables, so the slot
+        // stays a valid index of the record array.
+        if ((sid >> SMMUV3_STREAM_SPLIT) >= unit->StreamTableCount) {
             WARNING("__ValidateHardwareIDs: SID %u exceeds the %u supported bits at %llx",
                     sid, unit->SIDBits, unit->Common.Description.RegisterBase);
             return OS_ENOTSUPPORTED;
@@ -119,39 +203,39 @@ __ValidateHardwareIDs(
 static oserr_t
 __FreeNewStreamTables(
     _In_ SMMUv3Unit_t*   unit,
-    _In_ const uint64_t* allocatedSlots)
+    _In_ const uint32_t* newSlots,
+    _In_ uint32_t        newSlotCount)
 {
+    for (uint32_t index = 0; index < newSlotCount; index++) {
+        SMMUv3StreamTable_t* table;
+        oserr_t              status;
 
-    for (uint32_t slot = 0; slot < (1U << (unit->SIDBits - SMMUV3_STREAM_SPLIT)); slot++) {
-        oserr_t status;
-        
-        if ((allocatedSlots[slot / 64U] & (1ULL << (slot % 64U))) == 0) {
-            continue;
+        status = __GetReservedStreamTable(unit, newSlots[index], &table);
+        if (status != OS_EOK) {
+            return status;
         }
 
-        status = ArmSMMUMemoryFree(
-            &unit->Common.Memory,
-            &unit->StreamTables[slot].Block
-        );
+        status = ArmSMMUMemoryFree(&unit->Common.Memory, &table->Block);
         if (status != OS_EOK) {
             ERROR("__FreeNewStreamTables: freeing L2 table %u at %llx failed: %u",
-                  slot, unit->Common.Description.RegisterBase, status);
+                  newSlots[index], unit->Common.Description.RegisterBase, status);
             return ArmSMMUUnitFail(&unit->Common, status);
         }
     }
     return OS_EOK;
 }
 
-// Allocate one 4 KiB L2 stream table page and set all 64 entries to abort
-// before linking it into L1, so any unconfigured SID in this block is blocked.
+// Allocate one 4 KiB L2 stream table page for the record of slot and set all
+// 64 entries to abort before linking it into L1, so any unconfigured SID in
+// this block is blocked.
 static oserr_t
 __AllocateStreamTable(
-    _In_ SMMUv3Unit_t* unit,
-    _In_ uint32_t      slot)
+    _In_ SMMUv3Unit_t*        unit,
+    _In_ SMMUv3StreamTable_t* table,
+    _In_ uint32_t             slot)
 {
-    SMMUv3StreamTable_t* table = &unit->StreamTables[slot];
-    uint64_t*            entries;
-    oserr_t              status;
+    uint64_t* entries;
+    oserr_t   status;
 
     status = ArmSMMUMemoryAllocate(
         &unit->Common.Memory,
@@ -175,32 +259,64 @@ __AllocateStreamTable(
     return OS_EOK;
 }
 
-// Allocate L2 pages for any SIDs whose L1 slot has no page yet. Tracking only
-// newly allocated slots lets a failed Prepare roll back cleanly without
-// touching L2 pages already shared with other connections.
+// Allocate L2 pages for any SIDs whose L1 slot has no page yet. Each slot
+// allocated here is appended to newSlots, so a failed Prepare can roll back
+// cleanly without touching L2 pages already shared with other connections.
+// One SID adds at most one slot, so newSlots needs hardwareIDCount entries.
 static oserr_t
 __AllocateStreamTables(
     _In_    SMMUv3Unit_t*   unit,
     _In_    const uint32_t* hardwareIDs,
     _In_    uint32_t        hardwareIDCount,
-    _InOut_ uint64_t*       allocatedSlots)
+    _Out_   uint32_t*       newSlots,
+    _InOut_ uint32_t*       newSlotCount)
 {
-
     for (uint32_t index = 0; index < hardwareIDCount; index++) {
-        uint32_t slot = hardwareIDs[index] >> SMMUV3_STREAM_SPLIT;
-        oserr_t  status;
-        
-        if (unit->StreamTables[slot].Block.Length != 0) {
-            continue;
-        }
+        uint32_t             slot = hardwareIDs[index] >> SMMUV3_STREAM_SPLIT;
+        SMMUv3StreamTable_t* table;
+        oserr_t              status;
 
-        status = __AllocateStreamTable(unit, slot);
+        status = __GetReservedStreamTable(unit, slot, &table);
         if (status != OS_EOK) {
             return status;
         }
-        allocatedSlots[slot / 64U] |= 1ULL << (slot % 64U);
+
+        if (table->Block.Length != 0) {
+            continue;
+        }
+
+        status = __AllocateStreamTable(unit, table, slot);
+        if (status != OS_EOK) {
+            return status;
+        }
+        newSlots[*newSlotCount] = slot;
+        (*newSlotCount)++;
     }
     return OS_EOK;
+}
+
+// Undo a Prepare call that failed after the connection was allocated: free
+// the L2 pages this call allocated and the connection. Returns status, or the
+// cleanup error if freeing a page failed.
+// The record leaves that __ReserveStreamTables allocated stay, as leaves are
+// only freed when the unit is destroyed. Their records end up zero again
+// (freeing a page clears its Block), so they read as unused slots.
+static oserr_t
+__RollbackPrepare(
+    _In_ SMMUv3Unit_t*       unit,
+    _In_ SMMUv3Connection_t* connection,
+    _In_ const uint32_t*     newSlots,
+    _In_ uint32_t            newSlotCount,
+    _In_ oserr_t             status)
+{
+    oserr_t cleanupStatus;
+
+    cleanupStatus = __FreeNewStreamTables(unit, newSlots, newSlotCount);
+    kfree(connection);
+    if (cleanupStatus != OS_EOK) {
+        return cleanupStatus;
+    }
+    return status;
 }
 
 oserr_t
@@ -213,10 +329,16 @@ SMMUv3HardwareIDsPrepare(
     SMMUv3Space_t*      space = spaceContext;
     SMMUv3Unit_t*       unit = space->Unit;
     SMMUv3Connection_t* connection;
-    uint64_t            allocatedSlots[__MAX_STREAM_SLOT_WORDS] = { 0 };
+    uint32_t            newSlots[SMMUV3_MAX_HARDWARE_IDS];
+    uint32_t            newSlotCount = 0;
     oserr_t             status;
-    oserr_t             cleanupStatus;
 
+    // Prepare runs in this order:
+    // 1. Validate every SID. This only reads records and allocates nothing.
+    // 2. Reserve the record of every slot. This is the only step that creates
+    //    records, and nothing has been allocated yet that would need undoing.
+    // 3. Allocate the connection and the missing L2 pages.
+    // 4. Mark the SIDs reserved in their records.
     if (space->HasConnection) {
         WARNING("SMMUv3HardwareIDsPrepare: VMID %u at %llx already has a connection",
                 space->VMID, unit->Common.Description.RegisterBase);
@@ -224,6 +346,11 @@ SMMUv3HardwareIDsPrepare(
     }
 
     status = __ValidateHardwareIDs(unit, hardwareIDs, hardwareIDCount);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __ReserveStreamTables(unit, hardwareIDs, hardwareIDCount);
     if (status != OS_EOK) {
         return status;
     }
@@ -241,18 +368,27 @@ SMMUv3HardwareIDsPrepare(
     memcpy(connection->HardwareIDs, hardwareIDs, hardwareIDCount * sizeof(uint32_t));
 
     // Allocate missing L2 pages now so Connect never runs out of memory while
-    // updating live hardware stream entries.
-    status = __AllocateStreamTables(unit, hardwareIDs, hardwareIDCount, allocatedSlots);
+    // updating live hardware stream entries. newSlots lists the slots that got
+    // a page in this call (1 KiB of stack at most, since validation limits the
+    // count to SMMUV3_MAX_HARDWARE_IDS).
+    status = __AllocateStreamTables(
+        unit,
+        hardwareIDs,
+        hardwareIDCount,
+        newSlots,
+        &newSlotCount
+    );
     if (status != OS_EOK) {
-        cleanupStatus = __FreeNewStreamTables(unit, allocatedSlots);
-        kfree(connection);
-        if (cleanupStatus != OS_EOK) {
-            return cleanupStatus;
-        }
-        return status;
+        return __RollbackPrepare(unit, connection, newSlots, newSlotCount, status);
     }
-    
-    __MarkHardwareIDs(unit, hardwareIDs, hardwareIDCount, true);
+
+    // Marking only fails on a missing record, which has already failed the
+    // unit. Bits marked before that stay set, as the failed unit takes no new
+    // connections.
+    status = __MarkHardwareIDs(unit, hardwareIDs, hardwareIDCount, true);
+    if (status != OS_EOK) {
+        return __RollbackPrepare(unit, connection, newSlots, newSlotCount, status);
+    }
 
     space->HasConnection = true;
     *connectionOut = connection;
@@ -318,24 +454,24 @@ __WriteTranslationFields(
     entry[0] = SMMUV3_STE_STAGE2 & ~1ULL;
 }
 
-// Publish the L2 page into its L1 root slot on first use. Barriers make sure
-// the pre-filled abort entries inside the L2 page are visible in RAM before
-// the SMMU can follow the L1 pointer, and flush the L1 entry out afterward.
+// Publish the L2 page into its L1 root slot on first use. A non-zero root
+// entry means the slot is already published. Barriers make sure the pre-filled
+// abort entries inside the L2 page are visible in RAM before the SMMU can
+// follow the L1 pointer, and flush the L1 entry out afterward.
 static void
 __LinkStreamTable(
-    _In_ SMMUv3Unit_t* unit,
-    _In_ uint32_t      slot)
+    _In_ SMMUv3Unit_t*        unit,
+    _In_ SMMUv3StreamTable_t* table,
+    _In_ uint32_t             slot)
 {
-    SMMUv3StreamTable_t* table = &unit->StreamTables[slot];
-    volatile uint64_t*   root = unit->StreamRoot.VirtualAddress;
+    volatile uint64_t* root = unit->StreamRoot.VirtualAddress;
 
-    if (table->Published) {
+    if (root[slot] != 0) {
         return;
     }
 
     __SMMUv3Barrier();
     root[slot] = table->Block.PhysicalAddress | SMMUV3_L1_SPAN;
-    table->Published = true;
     __SMMUv3Barrier();
 }
 
@@ -353,16 +489,23 @@ __ConnectStream(
     _In_ SMMUv3Connection_t*      connection,
     _In_ const ArmSMMUDeadline_t* deadline)
 {
-    SMMUv3Unit_t*      unit = space->Unit;
-    uint32_t           sid = connection->HardwareIDs[connection->Index];
-    volatile uint64_t* entry = __GetStreamEntry(unit, sid);
-    oserr_t            status;
+    SMMUv3Unit_t*        unit = space->Unit;
+    uint32_t             sid = connection->HardwareIDs[connection->Index];
+    SMMUv3StreamTable_t* table;
+    volatile uint64_t*   entry;
+    oserr_t              status;
+
+    status = __GetReservedStreamTable(unit, sid >> SMMUV3_STREAM_SPLIT, &table);
+    if (status != OS_EOK) {
+        return status;
+    }
+    entry = __GetStreamEntry(table, sid);
 
     if (connection->Phase == SMMUv3ConnectionLinkTable) {
-        __LinkStreamTable(unit, sid >> SMMUV3_STREAM_SPLIT);
+        __LinkStreamTable(unit, table, sid >> SMMUV3_STREAM_SPLIT);
 
-        // Always run a non-leaf invalidation here, even if Published was
-        // already true, in case an earlier Connect linked this slot and timed
+        // Always run a non-leaf invalidation here, even if the slot was
+        // already published, in case an earlier Connect linked this slot and timed
         // out before its SYNC finished.
         status = __InvalidateEntry(unit, &connection->Batch, sid, false, deadline);
         if (status != OS_EOK) {
@@ -467,9 +610,10 @@ __AbortStreams(
     _In_ SMMUv3Connection_t*      connection,
     _In_ const ArmSMMUDeadline_t* deadline)
 {
-    volatile uint64_t* entry;
-    uint32_t           sid;
-    oserr_t            status;
+    SMMUv3StreamTable_t* table;
+    volatile uint64_t*   entry;
+    uint32_t             sid;
+    oserr_t              status;
 
     while (connection->Index < connection->Count) {
         if (ArmSMMUDeadlineExpired(deadline)) {
@@ -481,7 +625,12 @@ __AbortStreams(
 
         sid = connection->HardwareIDs[connection->Index];
         if (connection->Batch.Count == 0) {
-            entry = __GetStreamEntry(unit, sid);
+            status = __GetReservedStreamTable(unit, sid >> SMMUV3_STREAM_SPLIT, &table);
+            if (status != OS_EOK) {
+                return status;
+            }
+
+            entry = __GetStreamEntry(table, sid);
             // Writing V=1 and Config=abort is a single 64-bit store to word 0.
             // Hardware ignores the remaining STE words once Config is abort, so
             // they do not need to be cleared.
@@ -596,6 +745,7 @@ SMMUv3HardwareIDsDestroy(
     SMMUv3Space_t*      space = spaceContext;
     SMMUv3Unit_t*       unit = space->Unit;
     SMMUv3Connection_t* connection = connectionContext;
+    oserr_t             status;
 
     // Only connections that never connected or finished disconnecting may free
     // their SID reservations.
@@ -607,7 +757,14 @@ SMMUv3HardwareIDsDestroy(
         return;
     }
 
-    __MarkHardwareIDs(unit, connection->HardwareIDs, connection->Count, false);
+    // Clearing only fails on a missing record, which has already failed the
+    // unit. The connection is no longer used by hardware either way, so it is
+    // still freed.
+    status = __MarkHardwareIDs(unit, connection->HardwareIDs, connection->Count, false);
+    if (status != OS_EOK) {
+        ERROR("SMMUv3HardwareIDsDestroy: releasing the SIDs of VMID %u at %llx failed: %u",
+              space->VMID, unit->Common.Description.RegisterBase, status);
+    }
     space->HasConnection = false;
     kfree(connection);
 }

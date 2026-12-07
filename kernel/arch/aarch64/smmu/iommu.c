@@ -20,7 +20,9 @@
  * the shared start state of memory/dma/iommu-start.c. A PCI function behind a
  * started unit has a route. When at least one unit started, the iommu-start
  * thread also starts the fault worker of memory/dma/iommu-faults.c, which
- * polls the started units. Without the option, discovery and start do
+ * polls the started units. The build sets VALI_ARM64_SMMU for every generic
+ * build with ACPI support. Raspberry Pi builds and builds of the native
+ * SMMUv3 boot test do not have it. In those builds discovery and start do
  * nothing, no PCI function has a route and no unit is polled.
  */
 

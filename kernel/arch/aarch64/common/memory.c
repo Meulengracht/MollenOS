@@ -21,6 +21,7 @@
 #include <arch/interrupts.h>
 #include <arch/utils.h>
 #include <component/memory.h>
+#include <debug.h>
 #include <machine.h>
 #include <memoryspace.h>
 #include <string.h>
@@ -38,6 +39,47 @@ static int          g_bootAllocating;
 static uintptr_t    g_identityTable;
 static uintptr_t    g_kernelTable;
 static Spinlock_t   g_tableLock;
+
+// abi.h holds the one definition of where the boot identity map ends, as the
+// UEFI loader reads it too. arch.h is a public kernel header, and abi.h is
+// not on the kernel include path, so arch.h keeps its own literal for the
+// start of the user layout. The identity map ends exactly there, as the
+// identity map and the user address space share TTBR0 and must not overlap.
+// Arm64ValidateBootMemory rejects RAM that ends above the limit, so all RAM
+// is identity mapped.
+_Static_assert(ARM64_BOOT_IDENTITY_LIMIT <= MEMORY_LOCATION_RING3_CODE,
+    "The boot identity map must end at or below the start of the user address space");
+
+// The boot identity map uses 2 MiB blocks where it can. The limit must be a
+// multiple of the block size, so the last block ends exactly at the limit.
+_Static_assert((ARM64_BOOT_IDENTITY_LIMIT & (ARM64_BLOCK_SIZE - 1)) == 0,
+    "The boot identity limit must be aligned to ARM64_BLOCK_SIZE");
+
+// The ACPI device pool steps (device-pool.c) search below 2 GiB, below 4 GiB
+// and then below ARM64_MEMORY_MASK_IDENTITY, so the window must reach above
+// 4 GiB for the last step to add anything.
+_Static_assert(ARM64_MEMORY_MASK_IDENTITY > ARM64_MEMORY_MASK_32,
+    "The identity window must reach above 4 GiB");
+
+// A page table entry holds physical address bits 47:12 (TABLE_ADDRESS). Every
+// address inside the identity window must fit.
+_Static_assert(ARM64_BOOT_IDENTITY_LIMIT <= (TABLE_ADDRESS | (ARM64_PAGE_SIZE - 1)) + 1,
+    "The boot identity limit must fit the address bits of TABLE_ADDRESS");
+
+// MmuCloneVirtualSpace splits a TTBR0 root at ARM64_USER_ROOT_SLOT and
+// creates one process branch there, for both user code and heap. So the user
+// code base must start a root slot, code and heap must share that slot, and
+// the thread-local range must lie in the last slot, above it.
+_Static_assert((MEMORY_LOCATION_RING3_CODE & (ARM64_ROOT_SLOT_SIZE - 1)) == 0,
+    "The user code base must be a multiple of the size one root slot covers");
+_Static_assert(MEMORY_LOCATION_RING3_CODE_END <= MEMORY_LOCATION_RING3_HEAP &&
+               ((MEMORY_LOCATION_RING3_HEAP_END - 1) >> ARM64_TABLE_ROOT_SHIFT) == ARM64_USER_ROOT_SLOT,
+    "User code and heap must lie in the root slot of the user code base");
+_Static_assert((MEMORY_LOCATION_RING3_THREAD_START >> ARM64_TABLE_ROOT_SHIFT) == ARM64_THREAD_ROOT_SLOT &&
+               ((MEMORY_LOCATION_RING3_THREAD_END - 1) >> ARM64_TABLE_ROOT_SHIFT) == ARM64_THREAD_ROOT_SLOT,
+    "The thread-local range must lie in the last root slot");
+_Static_assert(ARM64_USER_ROOT_SLOT < ARM64_THREAD_ROOT_SLOT,
+    "The user slots must lie below the thread-local slot");
 
 
 /**
@@ -131,8 +173,10 @@ __SynchronizeTables(void)
  * @brief Obtains one cleared, page-aligned translation table.
  *
  * During early boot, uses storage reserved inside the kernel image because
- * the physical allocator is not ready. Afterwards, allocates one physical page.
- * The returned physical address must also be directly accessible by the kernel.
+ * the physical allocator is not ready. Afterwards, allocates any physical
+ * page. The kernel reads and writes tables through their physical address,
+ * and all RAM lies inside the identity window (Arm64ValidateBootMemory), so
+ * the returned address is always directly accessible.
  *
  * @return Address of the cleared table, or zero if no table storage is available.
  */
@@ -515,7 +559,8 @@ __MapBootPieces(
  *
  * Only known RAM is mapped, so Reserved and NO_MAP entries are skipped. The
  * memory map must already be validated by Arm64ValidateBootMemory, which also
- * keeps all RAM below the userspace code region. Boot table allocation and
+ * keeps all RAM below ARM64_BOOT_IDENTITY_LIMIT, the start of the user
+ * address space. Boot table allocation and
  * the identity root must already be initialized. Failure does not roll back
  * ranges that were mapped earlier in the loop.
  *
@@ -640,7 +685,8 @@ __DropStaleBootLines(
  * @brief Prepares the boot memory tables before shared kernel initialization.
  *
  * Uses the kernel's reserved table arena to create the identity and shared
- * roots, maps loader memory, drops old cache lines for boot memory, and
+ * roots, and identity maps all loader RAM. Both roots must exist before
+ * that. Then drops old cache lines for boot memory, and
  * enables translation and caches. Initializes the table lock only after
  * normal RAM attributes are available for atomics. Must be entered with the
  * MMU off. Called once on the boot CPU; failure stops boot rather than
@@ -648,8 +694,8 @@ __DropStaleBootLines(
  *
  * @param boot Loader-provided boot information containing the physical memory map.
  * @return OS_EOK on success, OS_ENOTSUPPORTED if the MMU is already on or for
- *         unsupported memory settings or ranges, or an error from
- *         constructing the identity map.
+ *         unsupported memory settings or ranges, or OS_EOOM if the table
+ *         arena runs out while the roots or the boot mappings are built.
  */
 oserr_t
 Arm64BootMemoryInitialize(
@@ -671,7 +717,7 @@ Arm64BootMemoryInitialize(
     // Validate the memory map before anything reads it, device pool selection
     // included. We have no way of converting a map that uses the old meaning
     // of the memory types, so those are rejected here.
-    status = Arm64ValidateBootMemory(boot, MEMORY_LOCATION_RING3_CODE);
+    status = Arm64ValidateBootMemory(boot, ARM64_BOOT_IDENTITY_LIMIT);
     if (status != OS_EOK) {
         return status;
     }
@@ -688,6 +734,9 @@ Arm64BootMemoryInitialize(
     g_bootAllocating = 1;
     g_identityTable = __AllocateTable();
     g_kernelTable = __AllocateTable();
+    if (!g_identityTable || !g_kernelTable) {
+        return OS_EOOM;
+    }
 
     // Pick the device pool before building the boot identity map so the pool
     // pages start out uncached. If no pool fits, normal RAM still maps as
@@ -1326,10 +1375,19 @@ __DestroyTable(
 /**
  * @brief Creates a private root while sharing required existing mapping branches.
  *
- * Shares the identity branch and common kernel root. With inheritance, copies
- * process-branch links, not tables or RAM, and marks them as owned elsewhere.
- * Leaves the thread-local root slot empty. Ensures a process branch exists
- * before sibling threads can share it.
+ * The root table of a TTBR0 address space has three parts (see
+ * ARM64_USER_ROOT_SLOT in private.h):
+ * - The identity slots, below the user code base. Every populated one is
+ *   linked from g_identityTable and marked inherited, so the child shares the
+ *   boot identity window without owning it.
+ * - The user slots, from the user code base up to the thread-local slot.
+ *   With inheritance, the populated ones are linked from the parent and
+ *   marked inherited. The process branch is the slot of the user code base,
+ *   and is created here if the parent had none.
+ * - The thread-local slot, the last one. It stays empty, as it is private to
+ *   each thread.
+ * Copies links only, never tables or RAM. The common upper kernel root is
+ * shared, not copied or freed here.
  *
  * @param parent Optional source space; used only when inherit is nonzero.
  * @param child Destination space to initialize. It must not be used on failure.
@@ -1342,18 +1400,24 @@ MmuCloneVirtualSpace(
     _In_ MemorySpace_t* child,
     _In_ int            inherit)
 {
-    uint64_t* root;
-    uintptr_t physical = __AllocateTable();
-    uintptr_t userTable;
+    const uint64_t* identity = (const uint64_t*)g_identityTable;
+    uint64_t*       root;
+    uintptr_t       physical = __AllocateTable();
+    uintptr_t       userTable;
 
     if (!physical) {
         return OS_EOOM;
     }
     
     root = (uint64_t*)physical;
-    // Each private root keeps access to the boot identity window without owning
-    // it. The common upper kernel tree is also shared, not copied or freed here.
-    root[0] = ((uint64_t*)g_identityTable)[0] | TABLE_INHERITED;
+    // The boot map fills the identity slots before the first address space is
+    // created, and nothing adds one later, so the links copied here stay
+    // complete.
+    for (unsigned int i = 0; i < ARM64_USER_ROOT_SLOT; i++) {
+        if (identity[i]) {
+            root[i] = identity[i] | TABLE_INHERITED;
+        }
+    }
     child->PlatformData.TablePhysical = physical;
     child->PlatformData.KernelTablePhysical = g_kernelTable;
     
@@ -1363,8 +1427,7 @@ MmuCloneVirtualSpace(
     if (parent && inherit) {
         uint64_t* source = (uint64_t*)parent->PlatformData.TablePhysical;
 
-        // Slot zero is the boot identity window; the final slot is thread-local.
-        for (unsigned int i = 1; i < ARM64_TABLE_INDEX_MASK; i++) {
+        for (unsigned int i = ARM64_USER_ROOT_SLOT; i < ARM64_THREAD_ROOT_SLOT; i++) {
             if (source[i]) {
                 root[i] = source[i] | TABLE_INHERITED;
             }
@@ -1373,7 +1436,7 @@ MmuCloneVirtualSpace(
     
     // Create the process branch before cloning threads, so later mappings are
     // immediately visible through the shared branch in every sibling's root.
-    if (!root[1]) {
+    if (!root[ARM64_USER_ROOT_SLOT]) {
         userTable = __AllocateTable();
         if (!userTable) {
             // Reclaim the new root only. Its inherited branches still belong
@@ -1381,7 +1444,7 @@ MmuCloneVirtualSpace(
             FreePhysicalMemory(1, &physical);
             return OS_EOOM;
         }
-        root[1] = userTable | TABLE_NEXT;
+        root[ARM64_USER_ROOT_SLOT] = userTable | TABLE_NEXT;
     }
     return OS_EOK;
 }

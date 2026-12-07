@@ -158,21 +158,6 @@ __OverlapsDevicePool(
 }
 
 /**
- * @brief Tell whether every byte of a nonempty physical range is at or below
- *        limit (inclusive).
- */
-static bool
-__EndsAtOrBelow(
-    _In_ uint64_t base,
-    _In_ uint64_t length,
-    _In_ uint64_t limit)
-{
-    // Compare the distance to the limit instead of computing base + length,
-    // which could overflow for a range near the top of the address space.
-    return base <= limit && length - 1 <= limit - base;
-}
-
-/**
  * @brief Fetch the architecture's selected device pool before handing RAM to
  *        page allocators.
  *
@@ -309,12 +294,9 @@ __InitializeIdentityMemory(
         struct VBootMemoryEntry* entry = &entries[i];
         
         // Boot memory must not land in the device pool, whose pages may be
-        // mapped uncached and must never be used for anything else. The
-        // kernel uses it through its physical address, so it must also end
-        // at or below the boot memory limit.
+        // mapped uncached and must never be used for anything else.
         if (entry->Type == VBootMemoryType_Available &&
-            !__OverlapsDevicePool(bootContext, entry->PhysicalBase, sizeRequired) &&
-            __EndsAtOrBelow(entry->PhysicalBase, sizeRequired, memoryConfiguration->BootMemoryLimit)) {
+            !__OverlapsDevicePool(bootContext, entry->PhysicalBase, sizeRequired)) {
             if (entry->Length >= sizeRequired) {
                 TRACE("__InitializeIdentityMemory found area PhysicalBase=0x%llx, Length=0x%llx",
                       entry->PhysicalBase, entry->Length);
@@ -327,8 +309,7 @@ __InitializeIdentityMemory(
     }
 
     ERROR("__InitializeIdentityMemory no free RAM entry holds 0x%" PRIxIN " bytes of boot memory "
-          "at or below 0x%llx outside the device pool",
-          sizeRequired, (unsigned long long)memoryConfiguration->BootMemoryLimit);
+          "outside the device pool", sizeRequired);
     return OS_EOOM;
 }
 
