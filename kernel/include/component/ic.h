@@ -78,19 +78,43 @@ struct InterruptMessageOperations {
     
     // On failure, keep ownership so cleanup can be retried. Before a handler
     // or device can use a message, rollback must always succeed.
-    // Retirement keeps the message reserved after its handler is removed, so
-    // a late device message cannot reach another handler. Support a kernel
-    // handler removing itself during an interrupt, and keep routing valid until
-    // any in-progress interrupt has finished.
+    // With retire set, the message stays reserved after its handler is
+    // removed, so a late device write cannot reach another handler. The
+    // interrupt core only asks for that on a backend with
+    // InterruptMessageLateWritesArrive, for a user message that was ever
+    // enabled. A backend with InterruptMessageLateWritesDropped is always
+    // called with retire 0, and must make the hardware drop every later write
+    // to the message before it returns. Support a kernel handler removing
+    // itself during an interrupt, and keep routing valid until any
+    // in-progress interrupt has finished.
     oserr_t (*Release)(
         _In_ void*                                context,
         _In_ const InterruptControllerResource_t* resource,
         _In_ int                                  retire);
 };
 
+// What the hardware of a message backend does with a device write that
+// arrives after Release. The interrupt core uses it to decide whether the
+// table slot of a released message can be given out again.
+typedef enum InterruptMessageLateWrites {
+    // A write can still reach the message number after Release. The interrupt
+    // core keeps the table slot of a message that was ever enabled.
+    InterruptMessageLateWritesArrive = 0,
+    // Release makes the hardware drop every later write. The table slot can
+    // be given out again.
+    InterruptMessageLateWritesDropped
+} InterruptMessageLateWrites_t;
+
+/**
+ * @brief The calls and the state of one message backend.
+ * Operations and Context are used for every message of the controller.
+ * LateWrites is fixed when the controller is created. Zero (Arrive) keeps
+ * the behaviour of a backend that does not set it.
+ */
 struct InterruptMessageBackend {
     struct InterruptMessageOperations Operations;
     void*                             Context;
+    InterruptMessageLateWrites_t      LateWrites;
 };
 
 typedef struct SystemInterruptMessageController {
@@ -265,6 +289,17 @@ InterruptMessageControllerLookup(
  */
 KERNELAPI uint32_t KERNELABI
 InterruptMessageControllerCapacity(
+    _In_ SystemInterruptController_t* controller);
+
+/**
+ * @brief Return what the hardware of a controller does with a device write
+ * that arrives after Release. The value is set when the controller is created
+ * and never changes, as controllers live until shutdown.
+ * @param controller Message controller to query.
+ * @return The LateWrites value of the controller's backend.
+ */
+KERNELAPI InterruptMessageLateWrites_t KERNELABI
+InterruptMessageControllerLateWrites(
     _In_ SystemInterruptController_t* controller);
 
 /**

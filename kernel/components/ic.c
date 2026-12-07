@@ -391,6 +391,16 @@ __ValidateInterruptMessageBackend(
         WARNING("__ValidateInterruptMessageBackend: missing SetEnabled or Release callback");
         return OS_EINVALPARAMS;
     }
+
+    // The group code frees the table slot of a released message only for
+    // Dropped. Refuse any other value, so a wrong one is found when the
+    // controller is created and not when a late write reaches another handler.
+    if (backend->LateWrites != InterruptMessageLateWritesArrive &&
+        backend->LateWrites != InterruptMessageLateWritesDropped) {
+        WARNING("__ValidateInterruptMessageBackend: unknown LateWrites value %u",
+                (unsigned int)backend->LateWrites);
+        return OS_EINVALPARAMS;
+    }
     return OS_EOK;
 }
 
@@ -661,6 +671,13 @@ InterruptMessageControllerCapacity(
     const struct InterruptMessageBackend* backend = &controller->Message.Backend;
 
     return backend->Operations.Capacity(backend->Context);
+}
+
+InterruptMessageLateWrites_t
+InterruptMessageControllerLateWrites(
+    _In_ SystemInterruptController_t* controller)
+{
+    return controller->Message.Backend.LateWrites;
 }
 
 oserr_t

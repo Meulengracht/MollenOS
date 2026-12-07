@@ -407,6 +407,12 @@ __ItsAllocateOrdinal(
     }
     __SetEventState(device, ordinal, ItsEventMapped, lpi);
 
+    // One line per mapped event, at the level of the line of a mapped device.
+    // It prints once per reservation of a message, so a boot log shows
+    // whether a driver that reserves again gets its old LPI back.
+    DEBUG("GICv3 ITS event mapped: id=%u device-id=%u event-id=%u lpi=%u",
+        unit->Description->Identifier, device->DeviceId, ordinal, lpi);
+
     resource->TableIndex      = lpi;
     resource->Token           = ordinal;
     resource->Line            = INTERRUPT_NONE;
@@ -522,16 +528,30 @@ __ItsSetEnabled(
 
 // Release of the message backend. Runs in thread context or, for a kernel
 // handler that releases itself, in interrupt context, with no spinlock of the
-// interrupt core held. So it takes no mutex. The interrupt core only calls it
-// after the interrupt was disabled, or before it was ever enabled.
+// interrupt core held. So it takes no mutex.
 // Steps: mark the event Releasing, send DISCARD and SYNC, mark it free, and
-// free the LPI. With retire set the LPI stays taken, as the core keeps the
-// table slot of a retired message, and the slot and the LPI must agree.
-// When the unit has failed, or DISCARD and SYNC fail, what the ITS holds for
-// the event is unknown, and the LPI may still arrive (see __DisableEvent).
-// The event becomes unusable, the LPI stays taken until reboot, and the call
-// still answers OS_EOK. A late LPI finds no handler and is completed. The core
-// also requires that the release of a rollback succeeds (__ReserveInterrupt).
+// free the LPI.
+// The backend is registered with InterruptMessageLateWritesDropped, so the
+// interrupt core frees the table slot after this call and may hand the LPI
+// to another device right away. That is safe because:
+//   1. The ITS checks the DeviceID of every doorbell write. After DISCARD it
+//      drops every write for this DeviceID and EventID, so a write the device
+//      sends late reaches no LPI.
+//   2. DISCARD also clears the pending state of the LPI, so a write that
+//      arrived while the LPI was disabled is not delivered to its next user.
+//   3. The core only calls Release after it has disabled the interrupt and
+//      waited for running handlers, or before the interrupt was ever enabled.
+//      Once SYNC has completed, nothing can raise the LPI for its old user.
+// So the core never asks to retire on this backend. If it does anyway, the
+// LPI stays taken, so the table slot the core keeps and the LPI still agree.
+// When the unit has failed, or DISCARD and SYNC fail, the promise does not
+// hold. The ITS may still map the event to the LPI, and the LPI may still
+// arrive (see __DisableEvent). The event becomes unusable, the LPI stays
+// taken until reboot, and the call still answers OS_EOK. The core then frees
+// the table slot as usual. That is consistent: the LPI is never handed out
+// again, so no reservation asks for its slot again, and a late LPI on the
+// free slot finds no handler and is completed. The core also requires that
+// the release of a rollback succeeds (__ReserveInterrupt).
 static oserr_t
 __ItsRelease(
     _In_ void*                                context,
@@ -630,7 +650,10 @@ Arm64ItsCreateDeviceController(
             .AllocateOrdinal = __ItsAllocateOrdinal,
             .SetEnabled      = __ItsSetEnabled,
             .Release         = __ItsRelease
-        }
+        },
+        // DISCARD makes the ITS drop every later write of an event, so the
+        // interrupt core may give a released LPI out again (see __ItsRelease).
+        .LateWrites = InterruptMessageLateWritesDropped
     };
     struct Arm64ItsDevice* existing;
     struct Arm64ItsDevice* device;

@@ -64,6 +64,9 @@ struct __InterruptBusLease {
  * released. Unbinding remembers incomplete cleanup. Enabled is shared by all
  * vectors so handlers start only after the entire group is ready. EverEnabled
  * records whether late device messages might still target these reservations.
+ * LateWrites is copied from the message controller when the group is created,
+ * and says whether such late messages can still arrive after release. Line
+ * groups have no message controller and keep it at Arrive, which they never use.
  */
 struct __InterruptGroup {
     struct __InterruptGroup*      Next;
@@ -78,6 +81,7 @@ struct __InterruptGroup {
     int                           Updating;
     int                           Unbinding;
     int                           EverEnabled;
+    InterruptMessageLateWrites_t  LateWrites;
     _Atomic(int)                  Enabled;
     struct __InterruptGroupVector Vectors[];
 };
@@ -231,6 +235,8 @@ __ReserveGroup(
     InterruptDescriptor_t          descriptor;
     struct __InterruptGroupVector* vector;
     SystemInterrupt_t*             entry;
+    SystemInterruptController_t*   controller;
+    InterruptMessageLateWrites_t   lateWrites = InterruptMessageLateWritesArrive;
     unsigned int                   flags = kernelHandlers ? INTERRUPT_KERNEL : 0;
     oserr_t                        status = OS_EBUSY;
     
@@ -242,6 +248,18 @@ __ReserveGroup(
     }
 
     if (request->Kind == InterruptSourceMessage) {
+        // Read the controller's LateWrites value before any vector is reserved.
+        // It decides whether a released vector keeps its table slot (see
+        // __ShouldKeepGroupVector). Controllers live until shutdown, so the
+        // value cannot change while the group exists.
+        status = InterruptMessageControllerLookup(request->ControllerID, kernelHandlers, &controller);
+        if (status != OS_EOK) {
+            TRACE("__ReserveGroup: no message controller %u for kernel handlers %d: %u",
+                  request->ControllerID, kernelHandlers, status);
+            return status;
+        }
+        lateWrites = InterruptMessageControllerLateWrites(controller);
+
         status = InterruptGetMessageCapacity(request->ControllerID, kernelHandlers, &available);
         if (status != OS_EOK) {
             return status;
@@ -292,6 +310,7 @@ __ReserveGroup(
     group->Kind = request->Kind;
     group->ControllerID = request->ControllerID;
     group->FixedLine = request->Line;
+    group->LateWrites = lateWrites;
 
     // A candidate can be taken after enumeration. If it is busy, try the next one.
     for (ordinal = 0; group->Count < capacity; ordinal++) {
@@ -594,12 +613,22 @@ static int
 __ShouldKeepGroupVector(
     _In_ const struct __InterruptGroup* group)
 {
-    // PCI message interrupts are memory writes that can arrive after device stop.
-    // Reusing a previously enabled slot could send that late write to a different
-    // driver's handler. Keep the slot unavailable until reboot instead.
+    // Decides whether the release of a vector keeps its table slot until reboot
+    // (retire) or frees it for the next reservation (a plain release). PCI
+    // message interrupts are memory writes, and a write may still be on its way
+    // after a user driver stops its device. Kernel handlers, line groups and
+    // groups that were never enabled have no such write, and always get a
+    // plain release. For the others the controller decides:
+    // - InterruptMessageLateWritesArrive (x86, the Pi 4 and Pi 5 MSI blocks):
+    //   any device can write any message number, so a late write could reach
+    //   the next driver that gets the same slot. Keep the slot instead.
+    // - InterruptMessageLateWritesDropped (the GICv3 ITS): the backend's
+    //   Release makes the hardware drop every later write, so the slot can be
+    //   given out again.
     return !group->KernelHandlers &&
         group->EverEnabled &&
-        group->Kind == InterruptSourceMessage;
+        group->Kind == InterruptSourceMessage &&
+        group->LateWrites == InterruptMessageLateWritesArrive;
 }
 
 static oserr_t
@@ -693,8 +722,9 @@ __ReleaseGroup(
     uint32_t                  i;
     
     // Stop new handler calls before touching any vector. Ordinary release expects
-    // the caller to have stopped device writes. After driver death, keep message
-    // slots unavailable for reuse because the device may still send interrupts.
+    // the caller to have stopped device writes. After driver death the device
+    // may still send interrupts, so message slots are kept unless the
+    // controller drops late writes (__ShouldKeepGroupVector).
     atomic_store(&group->Enabled, 0);
     if (!reap) {
         status = __DisableGroup(group);
