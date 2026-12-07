@@ -14,7 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Shared timeout helpers for SMMUv3 and MMU-500 hardware waits.
+ * IOMMU Hardware Wait Deadlines
+ * Time limits for loops that poll IOMMU hardware. Any IOMMU backend can use
+ * them. They only read the system timer.
  */
 
 #include <component/timer.h>
@@ -23,15 +25,15 @@
 #include "deadline.h"
 
 oserr_t
-ArmSMMUDeadlineBegin(
-    _In_  uint64_t           timeoutNs,
-    _Out_ ArmSMMUDeadline_t* deadlineOut)
+DMAIOMMUDeadlineBegin(
+    _In_  uint64_t            timeoutNs,
+    _Out_ DMAIOMMUDeadline_t* deadlineOut)
 {
     UInteger64_t frequency;
     tick_t       now;
 
-    if (deadlineOut == NULL || timeoutNs == 0 || timeoutNs > ARM_SMMU_TIMEOUT_NS) {
-        ERROR("ArmSMMUDeadlineBegin: invalid timeout %llu ns", timeoutNs);
+    if (deadlineOut == NULL || timeoutNs == 0 || timeoutNs > DMA_IOMMU_WAIT_MAX_NS) {
+        ERROR("DMAIOMMUDeadlineBegin: invalid timeout %llu ns", (unsigned long long)timeoutNs);
         return OS_EINVALPARAMS;
     }
 
@@ -39,10 +41,10 @@ ArmSMMUDeadlineBegin(
     // frequency means timestamps will not advance and polling could hang forever.
     SystemTimerGetClockFrequency(&frequency);
     if (frequency.QuadPart == 0) {
-        ERROR("ArmSMMUDeadlineBegin: hardware waits require a running system clock");
+        ERROR("DMAIOMMUDeadlineBegin: hardware waits require a running system clock");
         return OS_ENOTSUPPORTED;
     }
-    
+
     SystemTimerGetTimestamp(&now);
     deadlineOut->Start = (uint64_t)now;
     deadlineOut->Budget = timeoutNs;
@@ -50,8 +52,8 @@ ArmSMMUDeadlineBegin(
 }
 
 bool
-ArmSMMUDeadlineExpired(
-    _In_ const ArmSMMUDeadline_t* deadline)
+DMAIOMMUDeadlineExpired(
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     tick_t now;
 

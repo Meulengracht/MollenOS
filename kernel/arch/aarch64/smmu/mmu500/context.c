@@ -89,8 +89,8 @@ __FinishSync(
 
 oserr_t
 SMMU500SyncWait(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     uint32_t active;
     oserr_t  status;
@@ -116,7 +116,7 @@ SMMU500SyncWait(
             return __FinishSync(unit);
         }
 
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMU500SyncWait: global synchronization timeout at %llx, ticket %llu",
                     unit->Common.Description.RegisterBase, unit->SyncsSubmitted);
             return OS_ETIMEOUT;
@@ -149,9 +149,9 @@ __SubmitSync(
 
 oserr_t
 SMMU500SyncRun(
-    _In_    SMMU500Unit_t*           unit,
-    _InOut_ SMMU500Sync_t*           sync,
-    _In_    const ArmSMMUDeadline_t* deadline)
+    _In_    SMMU500Unit_t*            unit,
+    _InOut_ SMMU500Sync_t*            sync,
+    _In_    const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -192,7 +192,7 @@ SMMU500SyncRun(
         return __SyncFailure(unit, "SMMU500SyncRun", "sync counter overflow");
     }
 
-    if (ArmSMMUDeadlineExpired(deadline)) {
+    if (DMAIOMMUDeadlineExpired(deadline)) {
         WARNING("SMMU500SyncRun: unit %llx timed out before submitting scope %u, VMID %u",
                 unit->Common.Description.RegisterBase, (uint32_t)sync->Scope, sync->VMID);
         return OS_ETIMEOUT;
@@ -311,8 +311,8 @@ __ProgramContext(
 
 oserr_t
 SMMU500ContextEnable(
-    _In_ SMMU500Space_t*          space,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Space_t*           space,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     SMMU500Unit_t* unit = space->Unit;
     oserr_t        status;
@@ -334,7 +334,7 @@ SMMU500ContextEnable(
     }
 
     if (space->ContextProgress == SMMU500ContextUnused || space->ContextProgress == SMMU500ContextDisabled) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMU500ContextEnable: unit %llx timed out before programming bank %u",
                     unit->Common.Description.RegisterBase, space->Bank);
             return OS_ETIMEOUT;
@@ -394,8 +394,8 @@ __PollBeforeDisable(
 
 oserr_t
 SMMU500ContextDisable(
-    _In_ SMMU500Space_t*          space,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Space_t*           space,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     SMMU500Unit_t* unit = space->Unit;
     uint32_t       bankOffset = __SMMU500ContextBankOffset(unit, space->Bank);
@@ -416,7 +416,7 @@ SMMU500ContextDisable(
     }
 
     if (space->ContextProgress != SMMU500ContextDisableSync) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMU500ContextDisable: unit %llx timed out before disabling bank %u",
                     unit->Common.Description.RegisterBase, space->Bank);
             return OS_ETIMEOUT;

@@ -87,9 +87,11 @@ ArchAcpiResolvePciLink(
  * cache and device flags are returned, and the OSL adds the allocation and
  * lifetime flags itself. If this fails, the range must be left unmapped.
  *
- * On ARM64, only RAM from the boot identity map that has the same cache
- * settings across the whole range is accepted for now. AML that accesses MMIO
- * in general needs its own rules before it can go through here.
+ * Each architecture decides which ranges it accepts and which cache settings
+ * they get. On some architectures, two mappings of the same memory with
+ * different cache settings can return stale data. There the flags must match
+ * the cache settings that the kernel and the firmware already use for that
+ * memory, and a range whose settings can't be told is refused.
  *
  * @param physical The physical address of the first page.
  * @param length The number of bytes, rounded up to whole pages.

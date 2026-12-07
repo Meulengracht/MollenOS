@@ -1,0 +1,609 @@
+/**
+ * Copyright, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * IOMMU Page Table Builder
+ * Table page allocation and entry management for every IOMMU backend. Reserves
+ * every table page a mapping might need up front, so writing leaf entries
+ * never has to allocate memory. The backend's format decides the bits of each
+ * entry (see page-table.h).
+ */
+
+#include <debug.h>
+#include <heap.h>
+#include <limits.h>
+#include <string.h>
+
+#include "page-table.h"
+
+// Tracks one allocated 4 KiB table page. Using one heap record per page lets
+// __LinkSparePage move a page from a mapping's SparePages list directly into
+// table->Pages without another allocation.
+typedef struct __TablePage {
+    element_t             Link;
+    DMAIOMMUMemoryBlock_t Block;
+} __TablePage_t;
+
+// Notifies the backend that table consistency broke. Callers log the cause.
+static oserr_t
+__FailTable(
+    _In_ const DMAIOMMUPageTable_t* table,
+    _In_ oserr_t                    status)
+{
+    table->Unit->Fail(table->Unit->Context, status);
+    return status;
+}
+
+// Passes a range of table memory the builder has just written to the unit's
+// Flush hook. Units with coherent table walks have no hook.
+static void
+__FlushEntries(
+    _In_ const DMAIOMMUPageTable_t* table,
+    _In_ const volatile void*       entries,
+    _In_ size_t                     length)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+
+    if (unit->Flush != NULL) {
+        unit->Flush(unit->Context, (const void*)entries, length);
+    }
+}
+
+// Returns the right shift that turns a device address into the entry index at
+// depth (0 for the root). Every level below takes 9 more address bits, and the
+// leaf table at depth Levels - 1 uses the bits just above the 12-bit offset.
+static unsigned int
+__LevelShift(
+    _In_ const DMAIOMMUPageTableFormat_t* format,
+    _In_ unsigned int                     depth)
+{
+    return DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth);
+}
+
+// Frees every page in pages back to the table memory pool. If returning a
+// page fails, that page stays in the list and the unit is marked failed so
+// the pool can never be reused.
+static oserr_t
+__FreePages(
+    _In_ const DMAIOMMUPageTable_t* table,
+    _In_ list_t*                    pages)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    __TablePage_t*                   page;
+    oserr_t                          status;
+
+    while (pages->head != NULL) {
+        page = pages->head->value;
+
+        status = DMAIOMMUMemoryFree(unit->Memory, &page->Block);
+        if (status != OS_EOK) {
+            ERROR("__FreePages: freeing page %llx at %llx failed: %u",
+                  (unsigned long long)page->Block.PhysicalAddress, (unsigned long long)unit->UnitAddress, status);
+            return __FailTable(table, status);
+        }
+
+        if (list_remove(pages, &page->Link) != 0) {
+            ERROR("__FreePages: unlinking page at %llx failed", (unsigned long long)unit->UnitAddress);
+            return __FailTable(table, OS_EUNKNOWN);
+        }
+        kfree(page);
+    }
+    return OS_EOK;
+}
+
+// Checks that the unit has a format the builder can walk: 3 to 6 levels and
+// all four entry callbacks.
+static oserr_t
+__ValidateFormat(
+    _In_ const DMAIOMMUPageTableConfig_t* unit)
+{
+    const DMAIOMMUPageTableFormat_t* format = unit->Format;
+
+    if (format == NULL) {
+        ERROR("__ValidateFormat: unit at %llx has no table format", (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    if (format->Levels < DMA_IOMMU_PAGE_TABLE_MIN_LEVELS || format->Levels > DMA_IOMMU_PAGE_TABLE_MAX_LEVELS) {
+        ERROR("__ValidateFormat: %u table levels at %llx are not supported",
+              format->Levels, (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    if (format->EncodeTable == NULL || format->EncodeLeaf == NULL ||
+        format->IsTable == NULL || format->GetAddress == NULL) {
+        ERROR("__ValidateFormat: table format at %llx is missing a callback", (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableCreate(
+    _In_ DMAIOMMUPageTable_t*             table,
+    _In_ const DMAIOMMUPageTableConfig_t* unit)
+{
+    oserr_t status;
+
+    table->Unit = unit;
+    list_construct(&table->Pages);
+
+    status = __ValidateFormat(unit);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = DMAIOMMUMemoryAllocate(
+        unit->Memory,
+        DMA_IOMMU_PAGE_SIZE,
+        DMA_IOMMU_PAGE_SIZE,
+        &table->Root
+    );
+    if (status != OS_EOK) {
+        if (unit->Memory->State == DMAIOMMUMemoryFailed) {
+            ERROR("DMAIOMMUPageTableCreate: root table allocation at %llx failed: %u",
+                  (unsigned long long)unit->UnitAddress, status);
+            __FailTable(table, status);
+        }
+        return status;
+    }
+
+    // The pool zeroed the root, so every entry is empty. A unit whose walks
+    // do not see the CPU caches must read those zeros from memory once the
+    // backend hands the root to the hardware.
+    __FlushEntries(table, table->Root.VirtualAddress, DMA_IOMMU_PAGE_SIZE);
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableDestroy(
+    _In_ DMAIOMMUPageTable_t* table)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    oserr_t                          status;
+
+    status = __FreePages(table, &table->Pages);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = DMAIOMMUMemoryFree(unit->Memory, &table->Root);
+    if (status != OS_EOK) {
+        ERROR("DMAIOMMUPageTableDestroy: freeing root table at %llx failed: %u",
+              (unsigned long long)unit->UnitAddress, status);
+        return __FailTable(table, status);
+    }
+    return OS_EOK;
+}
+
+// Validates one physical scatter-gather chunk: it must be non-empty, 4 KiB
+// aligned, reachable by this IOMMU, and fit within the remaining mapping size.
+static oserr_t
+__ValidateExtent(
+    _In_ const DMAIOMMUPageTable_t* table,
+    _In_ const SHMSG_t*             extent,
+    _In_ uint64_t                   remaining)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    uint64_t                         address = extent->Address;
+    uint64_t                         length = extent->Length;
+
+    if (length == 0 || address % DMA_IOMMU_PAGE_SIZE != 0 || length % DMA_IOMMU_PAGE_SIZE != 0) {
+        WARNING("__ValidateExtent: extent %llx, length %llx is empty or not page aligned",
+                (unsigned long long)address, (unsigned long long)length);
+        return OS_EINVALPARAMS;
+    }
+
+    if (address > unit->PhysicalLimit || length - 1 > unit->PhysicalLimit - address) {
+        WARNING("__ValidateExtent: extent %llx, length %llx exceeds the physical limit %llx at %llx",
+                (unsigned long long)address, (unsigned long long)length,
+                (unsigned long long)unit->PhysicalLimit, (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    if (length > remaining) {
+        WARNING("__ValidateExtent: extent length %llx exceeds the remaining mapping length %llx",
+                (unsigned long long)length, (unsigned long long)remaining);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+// Checks the mapping's device address range, transfer direction, and physical
+// extents before any table pages are reserved.
+static oserr_t
+__ValidateMapping(
+    _In_ const DMAIOMMUPageTable_t*     table,
+    _In_ const DMAIOMMUMappingConfig_t* config)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    uint64_t                         total = 0;
+    int                              index;
+    oserr_t                          status;
+
+    if (config == NULL || config->Extents == NULL || config->ExtentCount <= 0 || config->Length == 0) {
+        WARNING("__ValidateMapping: mapping has no extents or no length");
+        return OS_EINVALPARAMS;
+    }
+
+    if ((config->DeviceAddress % DMA_IOMMU_PAGE_SIZE) != 0 || (config->Length % DMA_IOMMU_PAGE_SIZE) != 0) {
+        WARNING("__ValidateMapping: device address %llx or length %llx is not page aligned",
+                (unsigned long long)config->DeviceAddress, (unsigned long long)config->Length);
+        return OS_EINVALPARAMS;
+    }
+
+    // Subtracting DeviceAddress from AddressLimit checks the end byte without
+    // overflowing 64-bit arithmetic.
+    if (config->DeviceAddress > unit->AddressLimit ||
+        config->Length - 1 > unit->AddressLimit - config->DeviceAddress) {
+        WARNING("__ValidateMapping: device range %llx, length %llx exceeds the address limit %llx at %llx",
+                (unsigned long long)config->DeviceAddress, (unsigned long long)config->Length,
+                (unsigned long long)unit->AddressLimit, (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    if (config->Direction != DMAToDevice && config->Direction != DMAFromDevice &&
+        config->Direction != DMABidirectional) {
+        WARNING("__ValidateMapping: invalid direction %u", (uint32_t)config->Direction);
+        return OS_EINVALPARAMS;
+    }
+
+    // Sum every extent to ensure the physical chunks match Length exactly.
+    for (index = 0; index < config->ExtentCount; index++) {
+        status = __ValidateExtent(table, &config->Extents[index], config->Length - total);
+        if (status != OS_EOK) {
+            return status;
+        }
+        total += config->Extents[index].Length;
+    }
+
+    if (total != config->Length) {
+        WARNING("__ValidateMapping: extents cover %llx bytes, mapping length is %llx",
+                (unsigned long long)total, (unsigned long long)config->Length);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+// Counts the maximum number of table pages this mapping might need if none of
+// the tables below the root exist yet. At each depth above the leaf table,
+// (last >> shift) - (start >> shift) + 1 gives the number of distinct entries
+// the range crosses, and each of them may need one table page below it.
+static uint64_t
+__CountTablePages(
+    _In_ const DMAIOMMUPageTableConfig_t* unit,
+    _In_ const DMAIOMMUMappingConfig_t*   config)
+{
+    uint64_t     last = config->DeviceAddress + config->Length - 1;
+    uint64_t     count = 0;
+    unsigned int depth;
+    unsigned int shift;
+
+    for (depth = 0; depth < unit->Format->Levels - 1U; depth++) {
+        shift = __LevelShift(unit->Format, depth);
+        count += (last >> shift) - (config->DeviceAddress >> shift) + 1;
+    }
+    return count;
+}
+
+// Pre-allocates count zeroed 4 KiB table pages and appends them to
+// mapping->SparePages. If an allocation fails partway through, already
+// allocated pages stay on SparePages so the caller can release them.
+static oserr_t
+__ReservePages(
+    _In_ const DMAIOMMUPageTable_t*  table,
+    _In_ DMAIOMMUPageTableMapping_t* mapping,
+    _In_ uint64_t                    count)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    __TablePage_t*                   page;
+    oserr_t                          status;
+
+    while (count-- != 0) {
+        page = kmalloc(sizeof(__TablePage_t));
+        if (page == NULL) {
+            return OS_EOOM;
+        }
+
+        memset(page, 0, sizeof(__TablePage_t));
+        ELEMENT_INIT(&page->Link, 0, page);
+
+        status = DMAIOMMUMemoryAllocate(
+            unit->Memory,
+            DMA_IOMMU_PAGE_SIZE,
+            DMA_IOMMU_PAGE_SIZE,
+            &page->Block
+        );
+        if (status != OS_EOK) {
+            if (unit->Memory->State == DMAIOMMUMemoryFailed) {
+                ERROR("__ReservePages: table page allocation at %llx failed: %u",
+                      (unsigned long long)unit->UnitAddress, status);
+                __FailTable(table, status);
+            }
+            kfree(page);
+            return status;
+        }
+
+        if (list_append(&mapping->SparePages, &page->Link) != 0) {
+            // The new page could not be tracked on SparePages, so leave its
+            // pool block allocated and fail the unit to prevent reuse.
+            ERROR("__ReservePages: page insertion at %llx failed", (unsigned long long)unit->UnitAddress);
+            return __FailTable(table, OS_EUNKNOWN);
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableMappingReserve(
+    _In_ DMAIOMMUPageTable_t*           table,
+    _In_ const DMAIOMMUMappingConfig_t* config,
+    _In_ DMAIOMMUPageTableMapping_t*    mapping)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    uint64_t                         count;
+    oserr_t                          status;
+    oserr_t                          cleanupStatus;
+
+    mapping->Config = config;
+    mapping->InstalledBytes = 0;
+    list_construct(&mapping->SparePages);
+
+    status = __ValidateMapping(table, config);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (table->MappingCount == UINT32_MAX) {
+        WARNING("DMAIOMMUPageTableMappingReserve: table at %llx has too many mappings",
+                (unsigned long long)unit->UnitAddress);
+        return OS_EOVERFLOW;
+    }
+
+    // Reject a request whose worst-case page count exceeds the entire table
+    // memory pool up front, since another mapping may use up shared paths
+    // before this mapping gets installed.
+    count = __CountTablePages(unit, config);
+    if (count > unit->Memory->PageCount) {
+        WARNING("DMAIOMMUPageTableMappingReserve: mapping needs %llu table pages, more than the arena can hold",
+                (unsigned long long)count);
+        return OS_EOOM;
+    }
+
+    status = __ReservePages(table, mapping, count);
+    if (status != OS_EOK) {
+        cleanupStatus = __FreePages(table, &mapping->SparePages);
+        if (cleanupStatus != OS_EOK) {
+            // Leave SparePages intact while the unit failure prevents reuse.
+            return cleanupStatus;
+        }
+        return status;
+    }
+
+    table->MappingCount++;
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableMappingRelease(
+    _In_ DMAIOMMUPageTable_t*        table,
+    _In_ DMAIOMMUPageTableMapping_t* mapping)
+{
+    oserr_t status;
+
+    if (table->MappingCount == 0) {
+        ERROR("DMAIOMMUPageTableMappingRelease: no mapping is reserved at %llx",
+              (unsigned long long)table->Unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    status = __FreePages(table, &mapping->SparePages);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    table->MappingCount--;
+    return OS_EOK;
+}
+
+// Moves one pre-allocated table page from mapping->SparePages to table->Pages
+// and links its physical address into the empty entry at depth level. Once
+// linked, the page stays on table->Pages until DMAIOMMUPageTableDestroy runs.
+static oserr_t
+__LinkSparePage(
+    _In_ DMAIOMMUPageTable_t*        table,
+    _In_ DMAIOMMUPageTableMapping_t* mapping,
+    _In_ volatile uint64_t*          entry,
+    _In_ unsigned int                level)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    __TablePage_t*                   page;
+
+    if (mapping->SparePages.head == NULL) {
+        ERROR("__LinkSparePage: no spare pages left at %llx", (unsigned long long)unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    page = mapping->SparePages.head->value;
+    if (list_remove(&mapping->SparePages, &page->Link) != 0) {
+        ERROR("__LinkSparePage: unlinking spare page at %llx failed", (unsigned long long)unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    if (list_append(&table->Pages, &page->Link) != 0) {
+        ERROR("__LinkSparePage: inserting table page at %llx failed", (unsigned long long)unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    // The zeroed page must reach memory before the parent entry points at it,
+    // so the IOMMU never reads old data as child entries. Flush (if the unit
+    // has one) writes it out of the CPU caches, and the barrier orders it
+    // before the entry write.
+    __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);
+    unit->Barrier();
+    *entry = unit->Format->EncodeTable(page->Block.PhysicalAddress, level);
+    __FlushEntries(table, entry, sizeof(*entry));
+    return OS_EOK;
+}
+
+// Decodes the entry found at depth level into the CPU virtual address of the
+// next table, checking that the entry links a table inside the unit's pool.
+static oserr_t
+__FollowTableEntry(
+    _In_  const DMAIOMMUPageTable_t* table,
+    _In_  uint64_t                   entry,
+    _In_  unsigned int               level,
+    _Out_ volatile uint64_t**        tableOut)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    const DMAIOMMUMemory_t*          memory = unit->Memory;
+    uint64_t                         physical;
+    uint64_t                         offset;
+
+    if (!unit->Format->IsTable(entry, level)) {
+        ERROR("__FollowTableEntry: entry %llx at %llx is not a table",
+              (unsigned long long)entry, (unsigned long long)unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    physical = unit->Format->GetAddress(entry);
+    if (physical < memory->Allocation.PhysicalBase) {
+        ERROR("__FollowTableEntry: table %llx is below the arena at %llx",
+              (unsigned long long)physical, (unsigned long long)unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    offset = physical - memory->Allocation.PhysicalBase;
+    if (offset > memory->Allocation.Length - DMA_IOMMU_PAGE_SIZE) {
+        ERROR("__FollowTableEntry: table %llx is above the arena at %llx",
+              (unsigned long long)physical, (unsigned long long)unit->UnitAddress);
+        return __FailTable(table, OS_EUNKNOWN);
+    }
+
+    *tableOut = (volatile uint64_t*)(memory->Mapping + offset);
+    return OS_EOK;
+}
+
+// Walks from Root down to the leaf entry for address. Set install to true
+// during writes so missing tables are filled from SparePages, and false during
+// clears so a missing table is reported as table damage.
+static oserr_t
+__FindLeaf(
+    _In_  DMAIOMMUPageTable_t*        table,
+    _In_  DMAIOMMUPageTableMapping_t* mapping,
+    _In_  uint64_t                    address,
+    _In_  bool                        install,
+    _Out_ volatile uint64_t**         leafOut)
+{
+    const DMAIOMMUPageTableFormat_t* format = table->Unit->Format;
+    volatile uint64_t*               current = table->Root.VirtualAddress;
+    volatile uint64_t*               entry;
+    unsigned int                     depth;
+    oserr_t                          status;
+
+    for (depth = 0; depth < format->Levels - 1U; depth++) {
+        entry = &current[(address >> __LevelShift(format, depth)) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+
+        if (*entry == DMA_IOMMU_PAGE_TABLE_EMPTY && install) {
+            status = __LinkSparePage(table, mapping, entry, depth);
+            if (status != OS_EOK) {
+                return status;
+            }
+        }
+
+        status = __FollowTableEntry(table, *entry, depth, &current);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    *leafOut = &current[(address >> DMA_IOMMU_PAGE_SHIFT) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableWriteLeaves(
+    _In_ DMAIOMMUPageTable_t*        table,
+    _In_ DMAIOMMUPageTableMapping_t* mapping,
+    _In_ DMAIOMMUPageTablePoll_t     poll,
+    _In_ void*                       pollContext)
+{
+    const DMAIOMMUPageTableFormat_t* format = table->Unit->Format;
+    const DMAIOMMUMappingConfig_t*   config = mapping->Config;
+    volatile uint64_t*               leaf;
+    uint64_t                         deviceAddress;
+    uint64_t                         extentOffset;
+    int                              index;
+    oserr_t                          status;
+
+    // Walk every 4 KiB page of every extent in order, bumping InstalledBytes
+    // after each write so a mid-loop stop leaves a single contiguous prefix.
+    for (index = 0; index < config->ExtentCount; index++) {
+        for (extentOffset = 0; extentOffset < config->Extents[index].Length; extentOffset += DMA_IOMMU_PAGE_SIZE) {
+            status = poll(pollContext);
+            if (status != OS_EOK) {
+                return status;
+            }
+
+            deviceAddress = config->DeviceAddress + mapping->InstalledBytes;
+            status = __FindLeaf(table, mapping, deviceAddress, true, &leaf);
+            if (status != OS_EOK) {
+                return status;
+            }
+
+            if (*leaf != DMA_IOMMU_PAGE_TABLE_EMPTY) {
+                ERROR("DMAIOMMUPageTableWriteLeaves: device address %llx is already mapped at %llx",
+                      (unsigned long long)deviceAddress, (unsigned long long)table->Unit->UnitAddress);
+                return OS_EEXISTS;
+            }
+
+            *leaf = format->EncodeLeaf(config->Extents[index].Address + extentOffset, config->Direction);
+            __FlushEntries(table, leaf, sizeof(*leaf));
+            mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableClearLeaves(
+    _In_ DMAIOMMUPageTable_t*        table,
+    _In_ DMAIOMMUPageTableMapping_t* mapping,
+    _In_ DMAIOMMUPageTablePoll_t     poll,
+    _In_ void*                       pollContext)
+{
+    volatile uint64_t* leaf;
+    uint64_t           deviceAddress;
+    oserr_t            status;
+
+    // Clear from the end of the written range down to zero so an interrupted
+    // unmap leaves a contiguous prefix that a later retry can finish cleanly.
+    while (mapping->InstalledBytes != 0) {
+        status = poll(pollContext);
+        if (status != OS_EOK) {
+            return status;
+        }
+
+        deviceAddress = mapping->Config->DeviceAddress + mapping->InstalledBytes - DMA_IOMMU_PAGE_SIZE;
+        status = __FindLeaf(table, mapping, deviceAddress, false, &leaf);
+        if (status != OS_EOK) {
+            return status;
+        }
+        *leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;
+        __FlushEntries(table, leaf, sizeof(*leaf));
+        mapping->InstalledBytes -= DMA_IOMMU_PAGE_SIZE;
+    }
+    return OS_EOK;
+}

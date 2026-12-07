@@ -215,7 +215,7 @@ __FreeNewStreamTables(
             return status;
         }
 
-        status = ArmSMMUMemoryFree(&unit->Common.Memory, &table->Block);
+        status = DMAIOMMUMemoryFree(&unit->Common.Memory, &table->Block);
         if (status != OS_EOK) {
             ERROR("__FreeNewStreamTables: freeing L2 table %u at %llx failed: %u",
                   newSlots[index], unit->Common.Description.RegisterBase, status);
@@ -237,16 +237,16 @@ __AllocateStreamTable(
     uint64_t* entries;
     oserr_t   status;
 
-    status = ArmSMMUMemoryAllocate(
+    status = DMAIOMMUMemoryAllocate(
         &unit->Common.Memory,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
         &table->Block
     );
     if (status != OS_EOK) {
         ERROR("__AllocateStreamTable: allocating L2 table %u at %llx failed: %u",
               slot, unit->Common.Description.RegisterBase, status);
-        if (unit->Common.Memory.State == ArmSMMUMemoryFailed) {
+        if (unit->Common.Memory.State == DMAIOMMUMemoryFailed) {
             ArmSMMUUnitFail(&unit->Common, status);
         }
         return status;
@@ -415,11 +415,11 @@ __PrepareEntryInvalidation(
 // is false, hardware also flushes any cached Level-1 pointer to its L2 page.
 static oserr_t
 __InvalidateEntry(
-    _In_ SMMUv3Unit_t*           unit,
-    _In_ SMMUv3CommandBatch_t*   batch,
-    _In_ uint32_t                sid,
-    _In_ bool                    leaf,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ SMMUv3CommandBatch_t*     batch,
+    _In_ uint32_t                  sid,
+    _In_ bool                      leaf,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     __PrepareEntryInvalidation(batch, sid, leaf);
     return SMMUv3CommandBatchRun(unit, batch, deadline);
@@ -485,9 +485,9 @@ __LinkStreamTable(
 // 4. Set V=1 to enable stage-2 translation and flush so hardware reloads it.
 static oserr_t
 __ConnectStream(
-    _In_ SMMUv3Space_t*           space,
-    _In_ SMMUv3Connection_t*      connection,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Space_t*            space,
+    _In_ SMMUv3Connection_t*       connection,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     SMMUv3Unit_t*        unit = space->Unit;
     uint32_t             sid = connection->HardwareIDs[connection->Index];
@@ -558,7 +558,7 @@ SMMUv3HardwareIDsConnect(
 {
     SMMUv3Space_t*      space = spaceContext;
     SMMUv3Connection_t* connection = connectionContext;
-    ArmSMMUDeadline_t   deadline;
+    DMAIOMMUDeadline_t  deadline;
     oserr_t             status;
 
     if (connection->Phase != SMMUv3ConnectionPrepared) {
@@ -568,7 +568,7 @@ SMMUv3HardwareIDsConnect(
     }
 
     connection->Phase = SMMUv3ConnectionLinkTable;
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }
@@ -576,7 +576,7 @@ SMMUv3HardwareIDsConnect(
     // Step through each Stream ID in order. If a step times out, Index and
     // Phase keep the exact spot where setup paused so Disconnect can clean up.
     while (connection->Index < connection->Count) {
-        if (ArmSMMUDeadlineExpired(&deadline)) {
+        if (DMAIOMMUDeadlineExpired(&deadline)) {
             WARNING("SMMUv3HardwareIDsConnect: timeout at %llx before SID %u, %u of %u connected",
                     space->Unit->Common.Description.RegisterBase, connection->HardwareIDs[connection->Index],
                     connection->Index, connection->Count);
@@ -606,9 +606,9 @@ SMMUv3HardwareIDsConnect(
 // a populated Batch keeps its submitted command state and simply finishes waiting.
 static oserr_t
 __AbortStreams(
-    _In_ SMMUv3Unit_t*            unit,
-    _In_ SMMUv3Connection_t*      connection,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ SMMUv3Connection_t*       connection,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     SMMUv3StreamTable_t* table;
     volatile uint64_t*   entry;
@@ -616,7 +616,7 @@ __AbortStreams(
     oserr_t              status;
 
     while (connection->Index < connection->Count) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__AbortStreams: timeout at %llx before SID %u, %u of %u aborted",
                     unit->Common.Description.RegisterBase, connection->HardwareIDs[connection->Index],
                     connection->Index, connection->Count);
@@ -657,9 +657,9 @@ __AbortStreams(
 // discarded immediately.
 static oserr_t
 __FinishPendingConnection(
-    _In_ SMMUv3Unit_t*            unit,
-    _In_ SMMUv3Connection_t*      connection,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ SMMUv3Connection_t*       connection,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -685,7 +685,7 @@ SMMUv3HardwareIDsDisconnect(
     SMMUv3Space_t*      space = spaceContext;
     SMMUv3Unit_t*       unit = space->Unit;
     SMMUv3Connection_t* connection = connectionContext;
-    ArmSMMUDeadline_t   deadline;
+    DMAIOMMUDeadline_t  deadline;
     oserr_t             status;
 
     if (connection->Phase == SMMUv3ConnectionDisconnected) {
@@ -697,7 +697,7 @@ SMMUv3HardwareIDsDisconnect(
         return OS_EOK;
     }
 
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }

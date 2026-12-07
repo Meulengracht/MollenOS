@@ -31,8 +31,8 @@
 // Context passed to the shared page-table writer and clearer so each 4 KiB
 // entry loop checks our deadline and unit health.
 typedef struct __SMMUv3TablePoll {
-    SMMUv3Unit_t*            Unit;
-    const ArmSMMUDeadline_t* Deadline;
+    SMMUv3Unit_t*             Unit;
+    const DMAIOMMUDeadline_t* Deadline;
 } __SMMUv3TablePoll_t;
 
 // Scan the unit's VMID bitmap for a free identifier. VMID 0 is marked used at
@@ -208,7 +208,7 @@ __PollTableWrite(
 {
     const __SMMUv3TablePoll_t* poll = context;
 
-    if (ArmSMMUDeadlineExpired(poll->Deadline)) {
+    if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
         WARNING("__PollTableWrite: page-table write timed out at %llx",
                 poll->Unit->Common.Description.RegisterBase);
         return OS_ETIMEOUT;
@@ -224,7 +224,7 @@ __PollTableClear(
 {
     const __SMMUv3TablePoll_t* poll = context;
 
-    if (ArmSMMUDeadlineExpired(poll->Deadline)) {
+    if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
         WARNING("__PollTableClear: page-table clear timed out at %llx",
                 poll->Unit->Common.Description.RegisterBase);
         return OS_ETIMEOUT;
@@ -240,7 +240,7 @@ SMMUv3MappingInstall(
 {
     SMMUv3Space_t*      space = spaceContext;
     SMMUv3Mapping_t*    mapping = mappingContext;
-    ArmSMMUDeadline_t   deadline;
+    DMAIOMMUDeadline_t  deadline;
     __SMMUv3TablePoll_t poll;
     oserr_t             status;
 
@@ -252,7 +252,7 @@ SMMUv3MappingInstall(
 
     mapping->Phase = SMMUv3MappingInstalling;
 
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }
@@ -292,9 +292,9 @@ SMMUv3MappingInstall(
 // up from Stage2.InstalledBytes.
 static oserr_t
 __ClearMapping(
-    _In_ SMMUv3Space_t*          space,
-    _In_ SMMUv3Mapping_t*        mapping,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Space_t*            space,
+    _In_ SMMUv3Mapping_t*          mapping,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     __SMMUv3TablePoll_t poll;
     oserr_t             status;
@@ -319,16 +319,16 @@ SMMUv3MappingRemove(
     _In_ void*    mappingContext,
     _In_ uint64_t timeoutNs)
 {
-    SMMUv3Space_t*    space = spaceContext;
-    SMMUv3Mapping_t*  mapping = mappingContext;
-    ArmSMMUDeadline_t deadline;
-    oserr_t           status;
+    SMMUv3Space_t*     space = spaceContext;
+    SMMUv3Mapping_t*   mapping = mappingContext;
+    DMAIOMMUDeadline_t deadline;
+    oserr_t            status;
 
     if (mapping->Phase == SMMUv3MappingRemoved) {
         return OS_EOK;
     }
 
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }

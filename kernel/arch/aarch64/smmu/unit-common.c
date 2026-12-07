@@ -124,7 +124,7 @@ ArmSMMUUnitDestroy(
 
     // Hardware may still be reading page tables or queues when completions fail
     // or the memory pool is broken, so keep all control memory allocated.
-    if (common->CompletionUnreliable || common->Memory.State == ArmSMMUMemoryFailed) {
+    if (common->CompletionUnreliable || common->Memory.State == DMAIOMMUMemoryFailed) {
         ERROR("ArmSMMUUnitDestroy: unit %llx is pinned because hardware completion cannot be trusted",
               common->Description.RegisterBase);
         DMAIOMMUUnitUnlock(common->Backend);

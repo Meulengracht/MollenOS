@@ -24,11 +24,11 @@
 #define __ARM_SMMU500_PRIVATE_H__
 
 #include "smmu500.h"
-#include "../deadline.h"
-#include "../memory.h"
 #include "../stage2.h"
 #include "../stage2-table.h"
 #include "../unit-common.h"
+#include "../../../../memory/dma/iommu/deadline.h"
+#include "../../../../memory/dma/iommu/memory.h"
 #include "registers.h"
 #include <ds/list.h>
 #include <stdatomic.h>
@@ -257,14 +257,14 @@ typedef struct SMMU500Connection {
  * pre-existing firmware maintenance to finish.
  *
  * @param unit     MMU-500 unit to check.
- * @param deadline Wait deadline initialized by ArmSMMUDeadlineBegin.
+ * @param deadline Wait deadline initialized by DMAIOMMUDeadlineBegin.
  * @return OS_EOK when idle, OS_ETIMEOUT if deadline expires, or OS_ECANCELLED
  *         if a global fault or counter mismatch marks completion unreliable.
  */
 KERNELABI oserr_t KERNELAPI
 SMMU500SyncWait(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline);
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline);
 
 /**
  * @brief Submits a TLB invalidation and waits for completion, or finishes a saved ticket.
@@ -276,15 +276,15 @@ SMMU500SyncWait(
  *
  * @param unit     MMU-500 unit to synchronize.
  * @param sync     Sync request prepared by SMMU500SyncPrepare.
- * @param deadline Wait deadline initialized by ArmSMMUDeadlineBegin.
+ * @param deadline Wait deadline initialized by DMAIOMMUDeadlineBegin.
  * @return OS_EOK on completion, OS_EINVALPARAMS for invalid scope or VMID,
  *         OS_ETIMEOUT on timeout, or OS_ECANCELLED if hardware failed.
  */
 KERNELABI oserr_t KERNELAPI
 SMMU500SyncRun(
-    _In_    SMMU500Unit_t*           unit,
-    _InOut_ SMMU500Sync_t*           sync,
-    _In_    const ArmSMMUDeadline_t* deadline);
+    _In_    SMMU500Unit_t*            unit,
+    _InOut_ SMMU500Sync_t*            sync,
+    _In_    const DMAIOMMUDeadline_t* deadline);
 
 /**
  * @brief Initializes a new TLB sync request without submitting it.
@@ -308,14 +308,14 @@ SMMU500SyncPrepare(
  * be stopped. Saves progress on timeout so retries resume cleanly.
  *
  * @param space    Space whose context bank should be enabled.
- * @param deadline Wait deadline initialized by ArmSMMUDeadlineBegin.
+ * @param deadline Wait deadline initialized by DMAIOMMUDeadlineBegin.
  * @return OS_EOK when enabled, OS_ETIMEOUT on timeout, OS_EBUSY if the bank is
  *         in an unexpected state, or OS_ECANCELLED on hardware fault/rejection.
  */
 KERNELABI oserr_t KERNELAPI
 SMMU500ContextEnable(
-    _In_ SMMU500Space_t*          space,
-    _In_ const ArmSMMUDeadline_t* deadline);
+    _In_ SMMU500Space_t*           space,
+    _In_ const DMAIOMMUDeadline_t* deadline);
 
 /**
  * @brief Disables a space's context bank and flushes its VMID from the TLB.
@@ -324,14 +324,14 @@ SMMU500ContextEnable(
  * been set to fault and drained. Saves progress on timeout.
  *
  * @param space    Space whose context bank should be disabled.
- * @param deadline Wait deadline initialized by ArmSMMUDeadlineBegin.
+ * @param deadline Wait deadline initialized by DMAIOMMUDeadlineBegin.
  * @return OS_EOK when disabled, OS_ETIMEOUT on timeout, or OS_ECANCELLED if
  *         hardware completion became unreliable.
  */
 KERNELABI oserr_t KERNELAPI
 SMMU500ContextDisable(
-    _In_ SMMU500Space_t*          space,
-    _In_ const ArmSMMUDeadline_t* deadline);
+    _In_ SMMU500Space_t*           space,
+    _In_ const DMAIOMMUDeadline_t* deadline);
 
 /**
  * @brief Checks GFSR for a unit failure without clearing any status bits.

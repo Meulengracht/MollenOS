@@ -275,10 +275,10 @@ SMMUv3UnitCreate(
         return status;
     }
 
-    config.Granularity = ARM_SMMU_MEMORY_PAGE_SIZE;
+    config.Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE;
     config.AddressLimit = unit->Stage2.AddressLimit;
     config.PhysicalLimit = unit->Stage2.PhysicalLimit;
-    config.CompletionTimeoutNs = ARM_SMMU_TIMEOUT_NS;
+    config.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS;
 
     status = DMAIOMMUUnitCreate(
         &config,
@@ -305,11 +305,11 @@ SMMUv3UnitCreate(
 // so a matching handshake bit never hides a global error that broke reliability.
 static oserr_t
 __WaitRegister(
-    _In_ SMMUv3Unit_t*            unit,
-    _In_ uint32_t                 offset,
-    _In_ uint32_t                 mask,
-    _In_ uint32_t                 expected,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ uint32_t                  offset,
+    _In_ uint32_t                  mask,
+    _In_ uint32_t                  expected,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -324,7 +324,7 @@ __WaitRegister(
             return OS_EOK;
         }
 
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__WaitRegister: timeout at %llx, offset %x, expected %x",
                     unit->Common.Description.RegisterBase, offset, expected);
             return OS_ETIMEOUT;
@@ -337,10 +337,10 @@ __WaitRegister(
 // what acknowledgement is still pending if this call times out.
 static oserr_t
 __WriteControl(
-    _In_ SMMUv3Unit_t*            unit,
-    _In_ uint32_t                 control,
-    _In_ enum SMMUv3StartProgress progress,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ uint32_t                  control,
+    _In_ enum SMMUv3StartProgress  progress,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     unit->Control = control;
     unit->StartProgress = progress;
@@ -375,9 +375,9 @@ __AllocateControlMemory(
     // aligns STRTAB_BASE to the larger of 64 bytes and the Level-1 table size,
     // so a smaller alignment would make hardware read from a lower address.
 
-    status = ArmSMMUMemoryInitialize(
+    status = DMAIOMMUMemoryInitialize(
         &unit->Common.Memory,
-        ARM_SMMU_MEMORY_MAX_SIZE,
+        ARM_SMMU_MEMORY_POOL_SIZE,
         unit->Stage2.PhysicalLimit
     );
     if (status != OS_EOK) {
@@ -385,7 +385,7 @@ __AllocateControlMemory(
         return status;
     }
 
-    status = ArmSMMUMemoryAllocate(
+    status = DMAIOMMUMemoryAllocate(
         &unit->Common.Memory,
         rootLength,
         rootLength,
@@ -396,10 +396,10 @@ __AllocateControlMemory(
         return status;
     }
 
-    status = ArmSMMUMemoryAllocate(
+    status = DMAIOMMUMemoryAllocate(
         &unit->Common.Memory,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
         &unit->Commands
     );
     if (status != OS_EOK) {
@@ -407,10 +407,10 @@ __AllocateControlMemory(
         return status;
     }
 
-    status = ArmSMMUMemoryAllocate(
+    status = DMAIOMMUMemoryAllocate(
         &unit->Common.Memory,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
         &unit->Events
     );
     if (status != OS_EOK) {
@@ -426,8 +426,8 @@ __AllocateControlMemory(
 // translation is off gets aborted instead of bypassing straight to RAM.
 static oserr_t
 __DisableHardware(
-    _In_ SMMUv3Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     uint32_t gbpa;
     oserr_t  status;
@@ -494,8 +494,8 @@ __WriteTableAndQueueRegisters(
 // 3. Enable translation (plus ATSCHK on ATS-capable units).
 static oserr_t
 __EnableHardware(
-    _In_ SMMUv3Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     uint32_t control;
     oserr_t  status;
@@ -538,8 +538,8 @@ __EnableHardware(
 // start stopped so teardown can finish any in-flight write cleanly.
 static oserr_t
 __StartHardware(
-    _In_ SMMUv3Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -563,29 +563,29 @@ static oserr_t
 __StartLocked(
     _In_ void* context)
 {
-    SMMUv3Unit_t*     unit = context;
-    ArmSMMUDeadline_t deadline;
-    oserr_t           status;
+    SMMUv3Unit_t*      unit = context;
+    DMAIOMMUDeadline_t deadline;
+    oserr_t            status;
 
     status = DMAIOMMUUnitCheck(unit->Common.Backend);
     if (status != OS_EOK) {
         return status;
     }
 
-    status = ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline);
+    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
     if (status != OS_EOK) {
         return status;
     }
 
     status = __AllocateControlMemory(unit);
     if (status != OS_EOK) {
-        if (unit->Common.Memory.State == ArmSMMUMemoryFailed) {
+        if (unit->Common.Memory.State == DMAIOMMUMemoryFailed) {
             ArmSMMUUnitFail(&unit->Common, status);
         }
         return status;
     }
 
-    if (ArmSMMUDeadlineExpired(&deadline)) {
+    if (DMAIOMMUDeadlineExpired(&deadline)) {
         WARNING("__StartLocked: control memory allocation used the whole budget at %llx",
                 unit->Common.Description.RegisterBase);
         return OS_ETIMEOUT;
@@ -692,8 +692,8 @@ SMMUv3UnitPoll(
 // never reached (which may still hold firmware settings).
 static oserr_t
 __FinishStartupWrites(
-    _In_ SMMUv3Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -722,8 +722,8 @@ __FinishStartupWrites(
 // keeping the queues on so the following invalidation step can drain them.
 static oserr_t
 __StopTranslation(
-    _In_ SMMUv3Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -763,8 +763,8 @@ __StopTranslation(
 // CloseProgress tracks each step so timed-out Destroy calls retry cleanly.
 static oserr_t
 __StopHardware(
-    _In_ SMMUv3Unit_t*            unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMUv3Unit_t*             unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -802,8 +802,8 @@ __StopHardware(
 
 static oserr_t
 __FreeControlBlock(
-    _In_ SMMUv3Unit_t*         unit,
-    _In_ ArmSMMUMemoryBlock_t* block)
+    _In_ SMMUv3Unit_t*          unit,
+    _In_ DMAIOMMUMemoryBlock_t* block)
 {
     oserr_t status;
 
@@ -811,7 +811,7 @@ __FreeControlBlock(
         return OS_EOK;
     }
 
-    status = ArmSMMUMemoryFree(&unit->Common.Memory, block);
+    status = DMAIOMMUMemoryFree(&unit->Common.Memory, block);
     if (status != OS_EOK) {
         ERROR("__FreeControlBlock: freeing control block at %llx failed: %u",
               (uint64_t)block->PhysicalAddress, status);
@@ -880,7 +880,7 @@ __FreeControlMemory(
         return status;
     }
 
-    status = ArmSMMUMemoryDestroy(&unit->Common.Memory);
+    status = DMAIOMMUMemoryDestroy(&unit->Common.Memory);
     if (status != OS_EOK) {
         ERROR("__FreeControlMemory: releasing control memory at %llx failed: %u",
               unit->Common.Description.RegisterBase, status);
@@ -896,12 +896,12 @@ static oserr_t
 __ShutdownLocked(
     _In_ void* context)
 {
-    SMMUv3Unit_t*     unit = context;
-    ArmSMMUDeadline_t deadline;
-    oserr_t           status;
+    SMMUv3Unit_t*      unit = context;
+    DMAIOMMUDeadline_t deadline;
+    oserr_t            status;
 
     if (unit->StartProgress != SMMUv3NoWrites && unit->CloseProgress != SMMUv3CloseHardwareStopped) {
-        status = ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline);
+        status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
         if (status != OS_EOK) {
             return status;
         }

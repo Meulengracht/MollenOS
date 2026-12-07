@@ -199,9 +199,9 @@ SMMU500HardwareIDsPrepare(
 // the space's context bank. Resumes from NextRoute if an earlier call timed out.
 static oserr_t
 __ConnectRoutes(
-    _In_ SMMU500Space_t*          space,
-    _In_ SMMU500Connection_t*     connection,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Space_t*           space,
+    _In_ SMMU500Connection_t*      connection,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     SMMU500Unit_t* unit = space->Unit;
     uint32_t       slot;
@@ -209,7 +209,7 @@ __ConnectRoutes(
     oserr_t        status;
 
     while (connection->NextRoute < connection->RouteCount) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ConnectRoutes: bank %u at %llx timed out after %u of %u routes",
                     space->Bank, unit->Common.Description.RegisterBase,
                     connection->NextRoute, connection->RouteCount);
@@ -255,7 +255,7 @@ SMMU500HardwareIDsConnect(
     SMMU500Space_t*      space = spaceContext;
     SMMU500Unit_t*       unit = space->Unit;
     SMMU500Connection_t* connection = connectionContext;
-    ArmSMMUDeadline_t    deadline;
+    DMAIOMMUDeadline_t   deadline;
     oserr_t              status;
 
     if (connection->Space != space || connection->Phase != SMMU500ConnectionPrepared) {
@@ -269,7 +269,7 @@ SMMU500HardwareIDsConnect(
     // caching hides the new routes. Any failure is undone through Disconnect.
     connection->Phase = SMMU500ConnectionContext;
     
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }
@@ -302,14 +302,14 @@ SMMU500HardwareIDsConnect(
 // earlier call timed out.
 static oserr_t
 __FaultRoutes(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ SMMU500Connection_t*     connection,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ SMMU500Connection_t*      connection,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
     while (connection->NextRoute < connection->RouteCount) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__FaultRoutes: unit %llx timed out after %u of %u routes",
                     unit->Common.Description.RegisterBase, connection->NextRoute, connection->RouteCount);
             return OS_ETIMEOUT;
@@ -331,9 +331,9 @@ __FaultRoutes(
 // bank, saving both the route index and sync ticket across timeouts.
 static oserr_t
 __DisconnectRoutes(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ SMMU500Connection_t*     connection,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ SMMU500Connection_t*      connection,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -374,7 +374,7 @@ SMMU500HardwareIDsDisconnect(
     SMMU500Space_t*      space = spaceContext;
     SMMU500Unit_t*       unit = space->Unit;
     SMMU500Connection_t* connection = connectionContext;
-    ArmSMMUDeadline_t    deadline;
+    DMAIOMMUDeadline_t   deadline;
     oserr_t              status;
 
     if (connection->Space != space) {
@@ -393,7 +393,7 @@ SMMU500HardwareIDsDisconnect(
         return OS_EOK;
     }
 
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }

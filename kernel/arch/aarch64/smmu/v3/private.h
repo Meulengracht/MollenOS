@@ -31,11 +31,11 @@
 #include <stdatomic.h>
 
 #include "smmuv3.h"
-#include "../deadline.h"
-#include "../memory.h"
 #include "../stage2.h"
 #include "../stage2-table.h"
 #include "../unit-common.h"
+#include "../../../../memory/dma/iommu/deadline.h"
+#include "../../../../memory/dma/iommu/memory.h"
 #include "registers.h"
 
 // Upper bound on Stream IDs attached in one connection call, keeping stack
@@ -130,8 +130,8 @@ typedef struct SMMUv3CommandBatch {
  * unit is destroyed.
  */
 typedef struct SMMUv3StreamTable {
-    ArmSMMUMemoryBlock_t Block;
-    uint64_t             ReservedIDs;
+    DMAIOMMUMemoryBlock_t Block;
+    uint64_t              ReservedIDs;
 } SMMUv3StreamTable_t;
 
 // The sparse array requires an element size that is a multiple of 8 bytes.
@@ -173,9 +173,9 @@ struct SMMUv3Unit {
     uint64_t*                VMIDs;
     sparse_array_t           StreamTables;
     ArmSMMUStage2Unit_t      Stage2;
-    ArmSMMUMemoryBlock_t     StreamRoot;
-    ArmSMMUMemoryBlock_t     Commands;
-    ArmSMMUMemoryBlock_t     Events;
+    DMAIOMMUMemoryBlock_t    StreamRoot;
+    DMAIOMMUMemoryBlock_t    Commands;
+    DMAIOMMUMemoryBlock_t    Events;
     uint64_t                 CommandsSubmitted;
     uint64_t                 CommandsCompleted;
     uint32_t                 EventConsumer;
@@ -273,9 +273,9 @@ typedef struct SMMUv3Connection {
  */
 KERNELABI oserr_t KERNELAPI
 SMMUv3CommandBatchRun(
-    _In_    SMMUv3Unit_t*           unit,
-    _InOut_ SMMUv3CommandBatch_t*   batch,
-    _In_    const ArmSMMUDeadline_t* deadline);
+    _In_    SMMUv3Unit_t*             unit,
+    _InOut_ SMMUv3CommandBatch_t*     batch,
+    _In_    const DMAIOMMUDeadline_t* deadline);
 
 /**
  * @brief Fills batch with a VMID TLB invalidation followed by CMD_SYNC.

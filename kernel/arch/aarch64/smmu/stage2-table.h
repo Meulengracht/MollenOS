@@ -26,9 +26,14 @@
 #include <ds/list.h>
 
 #include "description.h"
-#include "memory.h"
 #include "stage2.h"
 #include "../../../memory/dma/backend.h"
+#include "../../../memory/dma/iommu/memory.h"
+
+// Size of the table memory pool that each SMMUv3 and MMU-500 unit creates
+// (2 MiB). The stage 2 table code also uses it to refuse a mapping whose
+// worst-case number of table pages can never fit in the pool.
+#define ARM_SMMU_MEMORY_POOL_SIZE (2U * 1024U * 1024U)
 
 /**
  * @brief Hardware unit hooks and limits needed by the shared page-table code.
@@ -51,7 +56,7 @@
 typedef struct ArmSMMUStage2Unit {
     void*                       Context;
     const ArmSMMUDescription_t* Description;
-    ArmSMMUMemory_t*            Memory;
+    DMAIOMMUMemory_t*           Memory;
     uint32_t                    RootLevel;
     uint64_t                    AddressLimit;
     uint64_t                    PhysicalLimit;
@@ -69,7 +74,7 @@ typedef struct ArmSMMUStage2Unit {
  */
 typedef struct ArmSMMUStage2Table {
     const ArmSMMUStage2Unit_t* Unit;
-    ArmSMMUMemoryBlock_t       Root;
+    DMAIOMMUMemoryBlock_t      Root;
     list_t                     Pages;
     uint32_t                   MappingCount;
 } ArmSMMUStage2Table_t;

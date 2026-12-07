@@ -137,9 +137,9 @@ SMMUv3CommandBatchPrepareTLBInvalidation(
 
 oserr_t
 SMMUv3CommandBatchRun(
-    _In_    SMMUv3Unit_t*           unit,
-    _InOut_ SMMUv3CommandBatch_t*   batch,
-    _In_    const ArmSMMUDeadline_t* deadline)
+    _In_    SMMUv3Unit_t*             unit,
+    _InOut_ SMMUv3CommandBatch_t*     batch,
+    _In_    const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -170,7 +170,7 @@ SMMUv3CommandBatchRun(
             return OS_EOK;
         }
 
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("SMMUv3CommandBatchRun: command timeout at %llx, batch state %u, end %llu, submitted %llu, completed %llu",
                     unit->Common.Description.RegisterBase, (uint32_t)batch->State,
                     batch->EndPosition, unit->CommandsSubmitted, unit->CommandsCompleted);

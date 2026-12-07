@@ -14,8 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * ARM SMMU Control Memory
- * Allocates control pages from a pre-allocated pool and preserves any
+ * IOMMU Table Memory
+ * Allocates table pages from a pre-allocated pool and preserves any
  * half-torn-down state if cleanup fails.
  */
 
@@ -27,40 +27,41 @@
 
 #include "memory.h"
 
-// A 2 MiB pool holds at most 512 pages, so UINT16_MAX can never be a real
-// block page count and safely marks interior pages of multi-page blocks.
+// A pool holds at most DMA_IOMMU_MEMORY_MAX_PAGES pages (see memory.h), so
+// UINT16_MAX can never be a real block page count and safely marks interior
+// pages of multi-page blocks.
 #define __INTERIOR_PAGE UINT16_MAX
 
 // Records an internal consistency failure and locks the pool in Failed so
 // none of its physical memory can ever be reused.
 static oserr_t
 __Fail(
-    _In_ ArmSMMUMemory_t* memory,
-    _In_ const char*      function,
-    _In_ const char*      operation,
-    _In_ oserr_t          status)
+    _In_ DMAIOMMUMemory_t* memory,
+    _In_ const char*       function,
+    _In_ const char*       operation,
+    _In_ oserr_t           status)
 {
     ERROR("%s: %s violated arena bookkeeping: %u", function, operation, status);
-    memory->State = ArmSMMUMemoryFailed;
+    memory->State = DMAIOMMUMemoryFailed;
     return OS_EUNKNOWN;
 }
 
 // Verifies the pool is ready for page allocations or frees.
 static oserr_t
 __CheckReady(
-    _In_ const ArmSMMUMemory_t* memory)
+    _In_ const DMAIOMMUMemory_t* memory)
 {
-    if (memory->State == ArmSMMUMemoryFailed) {
+    if (memory->State == DMAIOMMUMemoryFailed) {
         return OS_ECANCELLED;
     }
-    return memory->State == ArmSMMUMemoryReady ? OS_EOK : OS_EBUSY;
+    return memory->State == DMAIOMMUMemoryReady ? OS_EOK : OS_EBUSY;
 }
 
 oserr_t
-ArmSMMUMemoryInitialize(
-    _In_ ArmSMMUMemory_t* memory,
-    _In_ size_t           length,
-    _In_ uint64_t         physicalLimit)
+DMAIOMMUMemoryInitialize(
+    _In_ DMAIOMMUMemory_t* memory,
+    _In_ size_t            length,
+    _In_ uint64_t          physicalLimit)
 {
     SystemMemory_t* systemMemory;
     size_t          stackBytes;
@@ -68,31 +69,31 @@ ArmSMMUMemoryInitialize(
     unsigned int    flags = MAPPING_COMMIT | MAPPING_PERSISTENT;
     oserr_t         status;
 
-    if (memory == NULL || length == 0 || length > ARM_SMMU_MEMORY_MAX_SIZE) {
+    if (memory == NULL || length == 0 || length > DMA_IOMMU_MEMORY_MAX_SIZE) {
         return OS_EINVALPARAMS;
     }
 
-    if (memory->State != ArmSMMUMemoryEmpty) {
+    if (memory->State != DMAIOMMUMemoryEmpty) {
         return OS_EBUSY;
     }
 
     // Both the CPU virtual memory layer and the physical allocator must use
     // 4 KiB granules so page counts and offsets line up 1:1.
     systemMemory = &GetMachine()->PhysicalMemory;
-    if (GetMemorySpacePageSize() != ARM_SMMU_MEMORY_PAGE_SIZE ||
-        systemMemory->BlockSize != ARM_SMMU_MEMORY_PAGE_SIZE) {
+    if (GetMemorySpacePageSize() != DMA_IOMMU_MEMORY_PAGE_SIZE ||
+        systemMemory->BlockSize != DMA_IOMMU_MEMORY_PAGE_SIZE) {
         return OS_ENOTSUPPORTED;
     }
 
     // Store each resource in memory as soon as it is allocated. If a later
-    // step fails, ArmSMMUMemoryDestroy cleans up what succeeded so far.
-    length = DIVUP(length, ARM_SMMU_MEMORY_PAGE_SIZE) * ARM_SMMU_MEMORY_PAGE_SIZE;
-    memory->State = ArmSMMUMemoryPreparing;
-    memory->PageCount = length / ARM_SMMU_MEMORY_PAGE_SIZE;
+    // step fails, DMAIOMMUMemoryDestroy cleans up what succeeded so far.
+    length = DIVUP(length, DMA_IOMMU_MEMORY_PAGE_SIZE) * DMA_IOMMU_MEMORY_PAGE_SIZE;
+    memory->State = DMAIOMMUMemoryPreparing;
+    memory->PageCount = length / DMA_IOMMU_MEMORY_PAGE_SIZE;
 
     stackBytes = MemoryStackCalculateSize(memory->PageCount);
     if (stackBytes == 0) {
-        return __Fail(memory, "ArmSMMUMemoryInitialize", "stack sizing", OS_ENOTSUPPORTED);
+        return __Fail(memory, "DMAIOMMUMemoryInitialize", "stack sizing", OS_ENOTSUPPORTED);
     }
 
     // Allocate the free-page stack and the BlockPages validation array in one
@@ -101,7 +102,7 @@ ArmSMMUMemoryInitialize(
     storageBytes = stackBytes + memory->PageCount * sizeof(*memory->BlockPages);
     memory->Storage = kmalloc(storageBytes);
     if (memory->Storage == NULL) {
-        ERROR("ArmSMMUMemoryInitialize: metadata allocation of %zu bytes failed", storageBytes);
+        ERROR("DMAIOMMUMemoryInitialize: metadata allocation of %zu bytes failed", storageBytes);
         return OS_EOOM;
     }
 
@@ -110,30 +111,30 @@ ArmSMMUMemoryInitialize(
     
     status = MemoryStackConstruct(
         &memory->FreePages,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
         (uintptr_t)memory->Storage, 
         stackBytes
     );
     if (status != OS_EOK) {
-        return __Fail(memory, "ArmSMMUMemoryInitialize", "stack construction", status);
+        return __Fail(memory, "DMAIOMMUMemoryInitialize", "stack construction", status);
     }
 
     status = SystemMemoryAllocateDevice(
         systemMemory,
         length,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
         0,
         &memory->Allocation
     );
     if (status != OS_EOK) {
-        ERROR("ArmSMMUMemoryInitialize: device allocation of %zu bytes failed: %u", length, status);
+        ERROR("DMAIOMMUMemoryInitialize: device allocation of %zu bytes failed: %u", length, status);
         return status;
     }
 
-    // Make sure the whole physical block sits within what this SMMU can address.
+    // Make sure the whole physical block sits within what this IOMMU can address.
     if (memory->Allocation.PhysicalBase > physicalLimit ||
         length - 1 > physicalLimit - memory->Allocation.PhysicalBase) {
-        ERROR("ArmSMMUMemoryInitialize: physical range exceeds limit 0x%llx",
+        ERROR("DMAIOMMUMemoryInitialize: physical range exceeds limit 0x%llx",
               (unsigned long long)physicalLimit);
         return OS_ENOTSUPPORTED;
     }
@@ -144,7 +145,7 @@ ArmSMMUMemoryInitialize(
         (int)memory->PageCount
     );
     if (status != OS_EOK) {
-        return __Fail(memory, "ArmSMMUMemoryInitialize", "initial free range", status);
+        return __Fail(memory, "DMAIOMMUMemoryInitialize", "initial free range", status);
     }
 
     memory->Space = GetDomainMemorySpace();
@@ -166,31 +167,38 @@ ArmSMMUMemoryInitialize(
         &memory->Mapping
     );
     if (status != OS_EOK) {
-        ERROR("ArmSMMUMemoryInitialize: CPU mapping failed: %u", status);
+        ERROR("DMAIOMMUMemoryInitialize: CPU mapping failed: %u", status);
         return status;
     }
 
     memset((void*)memory->Mapping, 0, length);
-    memory->State = ArmSMMUMemoryReady;
+    memory->State = DMAIOMMUMemoryReady;
     return OS_EOK;
 }
 
 oserr_t
-ArmSMMUMemoryAllocate(
-    _In_  ArmSMMUMemory_t*      memory,
-    _In_  size_t                length,
-    _In_  size_t                alignment,
-    _Out_ ArmSMMUMemoryBlock_t* blockOut)
+DMAIOMMUMemoryAllocate(
+    _In_  DMAIOMMUMemory_t*      memory,
+    _In_  size_t                 length,
+    _In_  size_t                 alignment,
+    _Out_ DMAIOMMUMemoryBlock_t* blockOut)
 {
-    ArmSMMUMemoryBlock_t  block;
-    uintptr_t            physical;
-    size_t               offset;
-    size_t               first;
-    size_t               count;
-    oserr_t              status;
+    DMAIOMMUMemoryBlock_t block;
+    uintptr_t             physical;
+    size_t                offset;
+    size_t                first;
+    size_t                count;
+    oserr_t               status;
 
     if (memory == NULL || blockOut == NULL || length == 0 ||
-        length > ARM_SMMU_MEMORY_MAX_SIZE || (alignment != 0 && !IsPowerOfTwo(alignment))) {
+        length > DMA_IOMMU_MEMORY_MAX_SIZE || (alignment != 0 && !IsPowerOfTwo(alignment))) {
+        return OS_EINVALPARAMS;
+    }
+
+    // A block can never be larger than its pool. Initialize sets PageCount
+    // before any other step, so this check covers every state except Empty,
+    // which __CheckReady refuses next.
+    if (memory->PageCount != 0 && length > memory->PageCount * DMA_IOMMU_MEMORY_PAGE_SIZE) {
         return OS_EINVALPARAMS;
     }
 
@@ -199,7 +207,7 @@ ArmSMMUMemoryAllocate(
         return status;
     }
 
-    length = DIVUP(length, ARM_SMMU_MEMORY_PAGE_SIZE) * ARM_SMMU_MEMORY_PAGE_SIZE;
+    length = DIVUP(length, DMA_IOMMU_MEMORY_PAGE_SIZE) * DMA_IOMMU_MEMORY_PAGE_SIZE;
     status = MemoryStackPopContiguous(
         &memory->FreePages,
         length,
@@ -211,26 +219,26 @@ ArmSMMUMemoryAllocate(
         if (status == OS_EOOM) {
             return status;
         }
-        return __Fail(memory, "ArmSMMUMemoryAllocate", "allocation", status);
+        return __Fail(memory, "DMAIOMMUMemoryAllocate", "allocation", status);
     }
 
     // Sanity-check the address from FreePages so a corrupt stack can never
     // hand out memory outside this pool or overlap an active block.
     if (physical < memory->Allocation.PhysicalBase) {
-        return __Fail(memory, "ArmSMMUMemoryAllocate", "allocation base", OS_EUNKNOWN);
+        return __Fail(memory, "DMAIOMMUMemoryAllocate", "allocation base", OS_EUNKNOWN);
     }
 
     offset = physical - memory->Allocation.PhysicalBase;
-    if (offset % ARM_SMMU_MEMORY_PAGE_SIZE != 0 || offset > memory->Allocation.Length ||
+    if (offset % DMA_IOMMU_MEMORY_PAGE_SIZE != 0 || offset > memory->Allocation.Length ||
         length > memory->Allocation.Length - offset) {
-        return __Fail(memory, "ArmSMMUMemoryAllocate", "allocation range", OS_EUNKNOWN);
+        return __Fail(memory, "DMAIOMMUMemoryAllocate", "allocation range", OS_EUNKNOWN);
     }
 
-    first = offset / ARM_SMMU_MEMORY_PAGE_SIZE;
-    count = length / ARM_SMMU_MEMORY_PAGE_SIZE;
+    first = offset / DMA_IOMMU_MEMORY_PAGE_SIZE;
+    count = length / DMA_IOMMU_MEMORY_PAGE_SIZE;
     for (size_t i = 0; i < count; i++) {
         if (memory->BlockPages[first + i] != 0) {
-            return __Fail(memory, "ArmSMMUMemoryAllocate", "allocation overlap", OS_EUNKNOWN);
+            return __Fail(memory, "DMAIOMMUMemoryAllocate", "allocation overlap", OS_EUNKNOWN);
         }
     }
 
@@ -253,9 +261,9 @@ ArmSMMUMemoryAllocate(
 }
 
 oserr_t
-ArmSMMUMemoryFree(
-    _In_    ArmSMMUMemory_t*      memory,
-    _InOut_ ArmSMMUMemoryBlock_t* block)
+DMAIOMMUMemoryFree(
+    _In_    DMAIOMMUMemory_t*      memory,
+    _InOut_ DMAIOMMUMemoryBlock_t* block)
 {
     size_t  offset;
     size_t  first;
@@ -271,31 +279,31 @@ ArmSMMUMemoryFree(
         return status;
     }
 
-    if (block->Length == 0 || block->Length % ARM_SMMU_MEMORY_PAGE_SIZE != 0 ||
+    if (block->Length == 0 || block->Length % DMA_IOMMU_MEMORY_PAGE_SIZE != 0 ||
         block->PhysicalAddress < memory->Allocation.PhysicalBase) {
         return OS_EINVALPARAMS;
     }
 
     offset = block->PhysicalAddress - memory->Allocation.PhysicalBase;
-    if (offset % ARM_SMMU_MEMORY_PAGE_SIZE != 0 || offset >= memory->Allocation.Length ||
+    if (offset % DMA_IOMMU_MEMORY_PAGE_SIZE != 0 || offset >= memory->Allocation.Length ||
         block->Length > memory->Allocation.Length - offset ||
         block->VirtualAddress != (void*)(memory->Mapping + offset)) {
         return OS_EINVALPARAMS;
     }
 
-    first = offset / ARM_SMMU_MEMORY_PAGE_SIZE;
-    count = block->Length / ARM_SMMU_MEMORY_PAGE_SIZE;
+    first = offset / DMA_IOMMU_MEMORY_PAGE_SIZE;
+    count = block->Length / DMA_IOMMU_MEMORY_PAGE_SIZE;
     if (memory->BlockPages[first] != count) {
         return OS_EINVALPARAMS;
     }
 
     if (memory->BlockCount == 0) {
-        return __Fail(memory, "ArmSMMUMemoryFree", "block count", OS_EUNKNOWN);
+        return __Fail(memory, "DMAIOMMUMemoryFree", "block count", OS_EUNKNOWN);
     }
 
     for (size_t i = 1; i < count; i++) {
         if (memory->BlockPages[first + i] != __INTERIOR_PAGE) {
-            return __Fail(memory, "ArmSMMUMemoryFree", "block interior", OS_EUNKNOWN);
+            return __Fail(memory, "DMAIOMMUMemoryFree", "block interior", OS_EUNKNOWN);
         }
     }
 
@@ -308,7 +316,7 @@ ArmSMMUMemoryFree(
         (int)count
     );
     if (status != OS_EOK) {
-        return __Fail(memory, "ArmSMMUMemoryFree", "block return", status);
+        return __Fail(memory, "DMAIOMMUMemoryFree", "block return", status);
     }
 
     memset(&memory->BlockPages[first], 0, count * sizeof(*memory->BlockPages));
@@ -318,8 +326,8 @@ ArmSMMUMemoryFree(
 }
 
 oserr_t
-ArmSMMUMemoryDestroy(
-    _In_ ArmSMMUMemory_t* memory)
+DMAIOMMUMemoryDestroy(
+    _In_ DMAIOMMUMemory_t* memory)
 {
     oserr_t status;
 
@@ -327,11 +335,11 @@ ArmSMMUMemoryDestroy(
         return OS_EINVALPARAMS;
     }
 
-    if (memory->State == ArmSMMUMemoryEmpty) {
+    if (memory->State == DMAIOMMUMemoryEmpty) {
         return OS_EOK;
     }
 
-    if (memory->State == ArmSMMUMemoryFailed) {
+    if (memory->State == DMAIOMMUMemoryFailed) {
         return OS_ECANCELLED;
     }
 
@@ -341,13 +349,13 @@ ArmSMMUMemoryDestroy(
 
     // If the pool reached Ready, verify every page made it back to FreePages
     // before tearing down the memory.
-    if (memory->State == ArmSMMUMemoryReady) {
+    if (memory->State == DMAIOMMUMemoryReady) {
         if (MemoryStackFreeBlockCount(&memory->FreePages) != memory->PageCount) {
-            return __Fail(memory, "ArmSMMUMemoryDestroy", "final free count", OS_EUNKNOWN);
+            return __Fail(memory, "DMAIOMMUMemoryDestroy", "final free count", OS_EUNKNOWN);
         }
         for (size_t i = 0; i < memory->PageCount; i++) {
             if (memory->BlockPages[i] != 0) {
-                return __Fail(memory, "ArmSMMUMemoryDestroy", "final block table", OS_EUNKNOWN);
+                return __Fail(memory, "DMAIOMMUMemoryDestroy", "final block table", OS_EUNKNOWN);
             }
         }
     }
@@ -355,11 +363,11 @@ ArmSMMUMemoryDestroy(
     // Hardware is already disconnected. Move to Closing so no allocations can
     // slip in between retries, unmap the CPU view first, and clear Mapping so a
     // retry after a physical-release error will not unmap the same range twice.
-    memory->State = ArmSMMUMemoryClosing;
+    memory->State = DMAIOMMUMemoryClosing;
     if (memory->Mapping != 0) {
         status = MemorySpaceUnmap(memory->Space, memory->Mapping, memory->Allocation.Length);
         if (status != OS_EOK) {
-            ERROR("ArmSMMUMemoryDestroy: CPU unmap failed: %u", status);
+            ERROR("DMAIOMMUMemoryDestroy: CPU unmap failed: %u", status);
             return status;
         }
         memory->Mapping = 0;
@@ -367,7 +375,7 @@ ArmSMMUMemoryDestroy(
 
     status = SystemMemoryReleaseAllocation(&memory->Allocation);
     if (status != OS_EOK) {
-        ERROR("ArmSMMUMemoryDestroy: device allocation release failed: %u", status);
+        ERROR("DMAIOMMUMemoryDestroy: device allocation release failed: %u", status);
         return status;
     }
 

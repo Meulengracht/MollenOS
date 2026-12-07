@@ -293,10 +293,10 @@ SMMU500UnitCreate(
         return status;
     }
 
-    config.Granularity = ARM_SMMU_MEMORY_PAGE_SIZE;
+    config.Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE;
     config.AddressLimit = unit->Stage2.AddressLimit;
     config.PhysicalLimit = unit->Stage2.PhysicalLimit;
-    config.CompletionTimeoutNs = ARM_SMMU_TIMEOUT_NS;
+    config.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS;
     
     status = DMAIOMMUUnitCreate(
         &config,
@@ -351,13 +351,13 @@ __ClearCacheControls(
 // Put every hardware stream slot into fault mode and clear its match mask.
 static oserr_t
 __ResetSlots(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     for (uint32_t index = 0; index < unit->SlotCount; index++) {
         oserr_t status;
 
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ResetSlots: unit %llx timed out at slot %u of %u",
                     unit->Common.Description.RegisterBase, index, unit->SlotCount);
             return OS_ETIMEOUT;
@@ -401,15 +401,15 @@ __CheckSIDBits(
 // Disable every context bank and turn off speculative page-table prefetch.
 static oserr_t
 __ResetContextBanks(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     uint32_t bankOffset;
     uint32_t control;
     oserr_t  status;
 
     for (uint32_t index = 0; index < unit->ContextCount; index++) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__ResetContextBanks: unit %llx timed out at bank %u of %u",
                     unit->Common.Description.RegisterBase, index, unit->ContextCount);
             return OS_ETIMEOUT;
@@ -448,8 +448,8 @@ __ResetContextBanks(
 // and finish with a full TLB sync.
 static oserr_t
 __StartHardware(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -458,7 +458,7 @@ __StartHardware(
         return status;
     }
 
-    if (ArmSMMUDeadlineExpired(deadline)) {
+    if (DMAIOMMUDeadlineExpired(deadline)) {
         WARNING("__StartHardware: unit %llx timed out before initialization", unit->Common.Description.RegisterBase);
         return OS_ETIMEOUT;
     }
@@ -522,29 +522,29 @@ static oserr_t
 __StartLocked(
     _In_ void* context)
 {
-    SMMU500Unit_t*    unit = context;
-    ArmSMMUDeadline_t deadline;
-    oserr_t           status;
+    SMMU500Unit_t*     unit = context;
+    DMAIOMMUDeadline_t deadline;
+    oserr_t            status;
 
     status = DMAIOMMUUnitCheck(unit->Common.Backend);
     if (status != OS_EOK) {
         return status;
     }
 
-    status = ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline);
+    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
     if (status != OS_EOK) {
         return status;
     }
 
-    status = ArmSMMUMemoryInitialize(
+    status = DMAIOMMUMemoryInitialize(
         &unit->Common.Memory,
-        ARM_SMMU_MEMORY_MAX_SIZE,
+        ARM_SMMU_MEMORY_POOL_SIZE,
         unit->Stage2.PhysicalLimit
     );
     if (status != OS_EOK) {
         ERROR("__StartLocked: allocating control arena at %llx failed: %u",
               unit->Common.Description.RegisterBase, status);
-        if (unit->Common.Memory.State == ArmSMMUMemoryFailed) {
+        if (unit->Common.Memory.State == DMAIOMMUMemoryFailed) {
             ArmSMMUUnitFail(&unit->Common, status);
         }
         return status;
@@ -631,13 +631,13 @@ SMMU500UnitPoll(
 // previous shutdown attempt timed out.
 static oserr_t
 __StopSlots(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
     while (unit->CloseIndex < unit->SlotCount) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__StopSlots: unit %llx timed out at slot %u of %u",
                     unit->Common.Description.RegisterBase, unit->CloseIndex, unit->SlotCount);
             return OS_ETIMEOUT;
@@ -655,14 +655,14 @@ __StopSlots(
 // Turn off remaining context banks, resuming from CloseIndex after a timeout.
 static oserr_t
 __StopBanks(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     uint32_t bankOffset;
     oserr_t  status;
 
     while (unit->CloseIndex < unit->ContextCount) {
-        if (ArmSMMUDeadlineExpired(deadline)) {
+        if (DMAIOMMUDeadlineExpired(deadline)) {
             WARNING("__StopBanks: unit %llx timed out at bank %u of %u",
                     unit->Common.Description.RegisterBase, unit->CloseIndex, unit->ContextCount);
             return OS_ETIMEOUT;
@@ -689,8 +689,8 @@ __StopBanks(
 // flush the TLB before releasing control memory.
 static oserr_t
 __StopHardware(
-    _In_ SMMU500Unit_t*           unit,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Unit_t*            unit,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     oserr_t status;
 
@@ -740,12 +740,12 @@ static oserr_t
 __ShutdownLocked(
     _In_ void* context)
 {
-    SMMU500Unit_t*    unit = context;
-    ArmSMMUDeadline_t deadline;
-    oserr_t           status;
+    SMMU500Unit_t*     unit = context;
+    DMAIOMMUDeadline_t deadline;
+    oserr_t            status;
 
     if (unit->StartProgress != SMMU500NoWrites && unit->CloseProgress != SMMU500CloseMemory) {
-        status = ArmSMMUDeadlineBegin(ARM_SMMU_TIMEOUT_NS, &deadline);
+        status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
         if (status != OS_EOK) {
             return status;
         }
@@ -758,7 +758,7 @@ __ShutdownLocked(
         }
     }
 
-    status = ArmSMMUMemoryDestroy(&unit->Common.Memory);
+    status = DMAIOMMUMemoryDestroy(&unit->Common.Memory);
     if (status != OS_EOK) {
         ERROR("__ShutdownLocked: arena destruction at %llx failed: %u",
               unit->Common.Description.RegisterBase, status);

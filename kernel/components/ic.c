@@ -337,7 +337,13 @@ __ValidControllerQuery(
         return 0;
     }
 
-    if (query->Reserved != 0) {
+    // A PCI function is named by a 16-bit segment and a 16-bit requester ID.
+    if (query->Kind == InterruptMessageControllerKindPciFunction) {
+        return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;
+    }
+
+    // Every other kind names a whole controller, never one function.
+    if (query->RequesterId != 0) {
         return 0;
     }
 
@@ -359,7 +365,8 @@ __FindMessageController(
             continue;
         }
         if (controller->Message.Source.Kind == identity->Kind &&
-            controller->Message.Source.FirmwareNode == identity->FirmwareNode) {
+            controller->Message.Source.FirmwareNode == identity->FirmwareNode &&
+            controller->Message.Source.RequesterId == identity->RequesterId) {
             return controller;
         }
     }
@@ -414,8 +421,8 @@ CreateInterruptMessageController(
     
     controller = kmalloc(sizeof(SystemInterruptController_t));
     if (controller == NULL) {
-        ERROR("CreateInterruptMessageController: allocation failed for kind %u, node %u",
-              identity->Kind, identity->FirmwareNode);
+        ERROR("CreateInterruptMessageController: allocation failed for kind %u, node %u, requester %x",
+              identity->Kind, identity->FirmwareNode, identity->RequesterId);
         return OS_EOOM;
     }
 
@@ -438,16 +445,16 @@ CreateInterruptMessageController(
     
     if (status != OS_EOK) {
         if (status == OS_EEXISTS) {
-            WARNING("CreateInterruptMessageController: duplicate kind %u, node %u",
-                    identity->Kind, identity->FirmwareNode);
+            WARNING("CreateInterruptMessageController: duplicate kind %u, node %u, requester %x",
+                    identity->Kind, identity->FirmwareNode, identity->RequesterId);
         } else {
             ERROR("CreateInterruptMessageController: controller IDs exhausted");
         }
         kfree(controller);
         return status;
     }
-    TRACE("CreateInterruptMessageController: controller %u, kind %u, node %u",
-          controller->Id, identity->Kind, identity->FirmwareNode);
+    TRACE("CreateInterruptMessageController: controller %u, kind %u, node %u, requester %x",
+          controller->Id, identity->Kind, identity->FirmwareNode, identity->RequesterId);
     return OS_EOK;
 }
 
@@ -471,8 +478,8 @@ InterruptMessageControllerResolve(
     }
     SpinlockReleaseIrq(&g_controllerLock);
     if (controller == NULL) {
-        TRACE("InterruptMessageControllerResolve: no controller for kind %u, node %u",
-              query->Kind, query->FirmwareNode);
+        TRACE("InterruptMessageControllerResolve: no controller for kind %u, node %u, requester %x",
+              query->Kind, query->FirmwareNode, query->RequesterId);
         return OS_ENOTSUPPORTED;
     }
     TRACE("InterruptMessageControllerResolve: controller %u", controller->Id);

@@ -31,8 +31,8 @@
 // lets __LinkSparePage move a page from a mapping's SparePages list directly
 // into table->Pages without another allocation.
 typedef struct ArmSMMUStage2Page {
-    element_t            Link;
-    ArmSMMUMemoryBlock_t Block;
+    element_t             Link;
+    DMAIOMMUMemoryBlock_t Block;
 } ArmSMMUStage2Page_t;
 
 // Notifies the backend that table consistency broke after logging the cause.
@@ -60,7 +60,7 @@ __FreePages(
     while (pages->head != NULL) {
         page = pages->head->value;
         
-        status = ArmSMMUMemoryFree(unit->Memory, &page->Block);
+        status = DMAIOMMUMemoryFree(unit->Memory, &page->Block);
         if (status != OS_EOK) {
             ERROR("__FreePages: freeing page %llx at %llx failed: %u",
                   (uint64_t)page->Block.PhysicalAddress, unit->Description->RegisterBase, status);
@@ -86,14 +86,14 @@ ArmSMMUStage2TableCreate(
     table->Unit = unit;
     list_construct(&table->Pages);
     
-    status = ArmSMMUMemoryAllocate(
+    status = DMAIOMMUMemoryAllocate(
         unit->Memory,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
-        ARM_SMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
+        DMA_IOMMU_MEMORY_PAGE_SIZE,
         &table->Root
     );
     if (status != OS_EOK) {
-        if (unit->Memory->State == ArmSMMUMemoryFailed) {
+        if (unit->Memory->State == DMAIOMMUMemoryFailed) {
             ERROR("ArmSMMUStage2TableCreate: root table allocation at %llx failed: %u",
                   unit->Description->RegisterBase, status);
             __FailTable(table, status);
@@ -115,7 +115,7 @@ ArmSMMUStage2TableDestroy(
         return status;
     }
 
-    status = ArmSMMUMemoryFree(unit->Memory, &table->Root);
+    status = DMAIOMMUMemoryFree(unit->Memory, &table->Root);
     if (status != OS_EOK) {
         ERROR("ArmSMMUStage2TableDestroy: freeing root table at %llx failed: %u",
               unit->Description->RegisterBase, status);
@@ -252,14 +252,14 @@ __ReservePages(
         memset(page, 0, sizeof(ArmSMMUStage2Page_t));
         ELEMENT_INIT(&page->Link, 0, page);
 
-        status = ArmSMMUMemoryAllocate(
+        status = DMAIOMMUMemoryAllocate(
             unit->Memory,
             ARM_SMMU_S2_PAGE_SIZE,
             ARM_SMMU_S2_PAGE_SIZE,
             &page->Block
         );
         if (status != OS_EOK) {
-            if (unit->Memory->State == ArmSMMUMemoryFailed) {
+            if (unit->Memory->State == DMAIOMMUMemoryFailed) {
                 ERROR("__ReservePages: table page allocation at %llx failed: %u",
                       unit->Description->RegisterBase, status);
                 __FailTable(table, status);
@@ -308,7 +308,7 @@ ArmSMMUStage2MappingReserve(
     // pool up front, since another mapping may use up shared paths before
     // this mapping gets installed.
     count = __CountTablePages(unit, config);
-    if (count > ARM_SMMU_MEMORY_MAX_SIZE / ARM_SMMU_S2_PAGE_SIZE) {
+    if (count > ARM_SMMU_MEMORY_POOL_SIZE / ARM_SMMU_S2_PAGE_SIZE) {
         WARNING("ArmSMMUStage2MappingReserve: mapping needs %llu table pages, more than the arena can hold",
                 count);
         return OS_EOOM;
@@ -394,7 +394,7 @@ __FollowTableEntry(
     _Out_ volatile uint64_t**         tableOut)
 {
     const ArmSMMUStage2Unit_t* unit = table->Unit;
-    const ArmSMMUMemory_t*     memory = unit->Memory;
+    const DMAIOMMUMemory_t*    memory = unit->Memory;
     uint64_t                   physical;
     uint64_t                   offset;
 

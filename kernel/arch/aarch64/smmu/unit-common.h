@@ -27,8 +27,8 @@
 #include <stdatomic.h>
 
 #include "description.h"
-#include "memory.h"
 #include "../../../memory/dma/backend.h"
+#include "../../../memory/dma/iommu/memory.h"
 
 // Lifecycle states for a single SMMU hardware unit.
 enum ArmSMMUUnitState {
@@ -57,7 +57,7 @@ typedef struct ArmSMMUUnitCommon {
     DMAIOMMUUnit_t*                Backend;              // Generic DMA unit holding the lock and unit health.
     _Atomic(enum ArmSMMUUnitState) State;                // Current lifecycle state.
     bool                           CompletionUnreliable; // True when hardware may still access control memory.
-    ArmSMMUMemory_t                Memory;               // Pre-allocated control memory pool for tables/queues.
+    DMAIOMMUMemory_t               Memory;               // Pre-allocated control memory pool for tables/queues.
     list_t                         Spaces;               // Active translation address spaces on this unit.
 } ArmSMMUUnitCommon_t;
 

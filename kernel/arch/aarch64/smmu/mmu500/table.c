@@ -28,8 +28,8 @@
 // Context passed to page-table write and clear loops so each 4 KiB page step
 // checks the caller's deadline and unit health.
 typedef struct SMMU500TablePoll {
-    SMMU500Unit_t*           Unit;
-    const ArmSMMUDeadline_t* Deadline;
+    SMMU500Unit_t*            Unit;
+    const DMAIOMMUDeadline_t* Deadline;
 } SMMU500TablePoll_t;
 
 // Record a permanent unit failure when space or mapping accounting breaks.
@@ -216,7 +216,7 @@ __PollWrite(
 {
     const SMMU500TablePoll_t* poll = context;
 
-    if (ArmSMMUDeadlineExpired(poll->Deadline)) {
+    if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
         WARNING("__PollWrite: page-table write timed out at %llx", poll->Unit->Common.Description.RegisterBase);
         return OS_ETIMEOUT;
     }
@@ -231,7 +231,7 @@ __PollClear(
 {
     const SMMU500TablePoll_t* poll = context;
 
-    if (ArmSMMUDeadlineExpired(poll->Deadline)) {
+    if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
         WARNING("__PollClear: page-table clear timed out at %llx", poll->Unit->Common.Description.RegisterBase);
         return OS_ETIMEOUT;
     }
@@ -246,7 +246,7 @@ SMMU500MappingInstall(
 {
     SMMU500Space_t*    space = spaceContext;
     SMMU500Mapping_t*  mapping = mappingContext;
-    ArmSMMUDeadline_t  deadline;
+    DMAIOMMUDeadline_t deadline;
     SMMU500TablePoll_t poll;
     oserr_t            status;
 
@@ -258,7 +258,7 @@ SMMU500MappingInstall(
 
     mapping->Phase = SMMU500MappingInstalling;
 
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }
@@ -303,9 +303,9 @@ SMMU500MappingInstall(
 // next SMMU500MappingRemove call picks up from the remaining pages.
 static oserr_t
 __ClearMapping(
-    _In_ SMMU500Space_t*          space,
-    _In_ SMMU500Mapping_t*        mapping,
-    _In_ const ArmSMMUDeadline_t* deadline)
+    _In_ SMMU500Space_t*           space,
+    _In_ SMMU500Mapping_t*         mapping,
+    _In_ const DMAIOMMUDeadline_t* deadline)
 {
     SMMU500TablePoll_t poll;
     oserr_t            status;
@@ -335,14 +335,14 @@ SMMU500MappingRemove(
 {
     SMMU500Space_t*    space = spaceContext;
     SMMU500Mapping_t*  mapping = mappingContext;
-    ArmSMMUDeadline_t  deadline;
+    DMAIOMMUDeadline_t deadline;
     oserr_t            status;
 
     if (mapping->Phase == SMMU500MappingRemoved) {
         return OS_EOK;
     }
 
-    status = ArmSMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
     if (status != OS_EOK) {
         return status;
     }

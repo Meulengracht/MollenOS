@@ -14,55 +14,60 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Shared timeout helpers for SMMUv3 and MMU-500 hardware waits.
+ * IOMMU Hardware Wait Deadlines
+ * Time limits for loops that poll IOMMU hardware. Any IOMMU backend can use
+ * them. They only read the system timer.
  */
 
-#ifndef __ARM_SMMU_DEADLINE_H__
-#define __ARM_SMMU_DEADLINE_H__
+#ifndef __DMA_IOMMU_DEADLINE_H__
+#define __DMA_IOMMU_DEADLINE_H__
 
 #include <os/osdefs.h>
 
-// Cap any single hardware wait at 100 ms (in nanoseconds) so a stalled
-// controller fails promptly instead of hanging a kernel thread.
-#define ARM_SMMU_TIMEOUT_NS 100000000ULL
+// The longest single hardware wait, 100 ms (in nanoseconds). A stalled
+// controller then fails promptly instead of hanging a kernel thread.
+// DMAIOMMUDeadlineBegin refuses longer waits.
+#define DMA_IOMMU_WAIT_MAX_NS 100000000ULL
 
 /**
- * @brief Tracks how long a polling loop has been waiting for SMMU hardware.
+ * @brief Tracks how long a polling loop has been waiting for IOMMU hardware.
  *
- * Uses wall-clock timer ticks instead of a loop counter so waits last the same
- * real time regardless of CPU speed. Initialize this with ArmSMMUDeadlineBegin.
+ * Uses system timer timestamps instead of a loop counter, so a wait lasts the
+ * same real time regardless of CPU speed. Initialize this with
+ * DMAIOMMUDeadlineBegin.
  */
-typedef struct ArmSMMUDeadline {
+typedef struct DMAIOMMUDeadline {
     uint64_t Start;  // System timer timestamp (in nanoseconds) when waiting started.
     uint64_t Budget; // Maximum wait duration in nanoseconds.
-} ArmSMMUDeadline_t;
+} DMAIOMMUDeadline_t;
 
 /**
  * @brief Starts a hardware wait timer after the caller holds the unit mutex.
  *
- * Call this after acquiring the unit mutex so time spent waiting for another
- * CPU to drop the lock does not eat into the hardware timeout. Requires an
- * active system timer so polling cannot spin forever on an uninitialized clock.
+ * Call this after acquiring the unit mutex, so time spent waiting for another
+ * CPU to drop the lock does not count against the hardware timeout. Requires
+ * a running system timer, so polling cannot spin forever on a clock that does
+ * not advance.
  *
- * @param timeoutNs   Maximum wait duration in nanoseconds (1 to ARM_SMMU_TIMEOUT_NS).
+ * @param timeoutNs   Maximum wait duration in nanoseconds (1 to DMA_IOMMU_WAIT_MAX_NS).
  * @param deadlineOut Receives the initialized deadline on success.
  * @return OS_EOK on success, OS_EINVALPARAMS if deadlineOut is NULL or
  *         timeoutNs is out of range, or OS_ENOTSUPPORTED when the system
  *         timer is not running yet.
  */
 KERNELABI oserr_t KERNELAPI
-ArmSMMUDeadlineBegin(
-    _In_  uint64_t           timeoutNs,
-    _Out_ ArmSMMUDeadline_t* deadlineOut);
+DMAIOMMUDeadlineBegin(
+    _In_  uint64_t            timeoutNs,
+    _Out_ DMAIOMMUDeadline_t* deadlineOut);
 
 /**
  * @brief Checks whether the wait duration has elapsed.
  *
- * @param deadline Deadline previously initialized by ArmSMMUDeadlineBegin.
+ * @param deadline Deadline previously initialized by DMAIOMMUDeadlineBegin.
  * @return true if the elapsed time has reached or passed Budget, false otherwise.
  */
 KERNELABI bool KERNELAPI
-ArmSMMUDeadlineExpired(
-    _In_ const ArmSMMUDeadline_t* deadline);
+DMAIOMMUDeadlineExpired(
+    _In_ const DMAIOMMUDeadline_t* deadline);
 
-#endif //!__ARM_SMMU_DEADLINE_H__
+#endif //!__DMA_IOMMU_DEADLINE_H__
