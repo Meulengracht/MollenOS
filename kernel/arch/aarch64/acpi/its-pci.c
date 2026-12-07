@@ -34,6 +34,7 @@
 
 #include "iort.h"
 #include "../common/its-unit.h"
+#include "../../../memory/dma/iommu-start.h"
 
 // Step 1. Find the ITS group and the DeviceID of the function in the IORT.
 // The IORT catalogue is built once at boot and never changes, so it can be
@@ -113,7 +114,7 @@ __CheckNoStartedSmmu(
     DMAIOMMURoute_t route;
     oserr_t         status;
 
-    status = ArchIommuWaitStarted();
+    status = DMAIOMMUStartWait();
     if (status != OS_EOK) {
         ERROR("__CheckNoStartedSmmu: %u:%04x: waiting for the SMMU units to start failed: %u",
               segment, requesterId, status);

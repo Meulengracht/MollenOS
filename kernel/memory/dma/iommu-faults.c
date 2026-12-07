@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * IOMMU fault worker, shared by every architecture. The iommu-faults thread
- * polls each started unit through ArchIommuPollUnit, passes device faults on
+ * polls each started unit through DMAIOMMUBootUnitsPoll, passes device faults on
  * to the DMA manager and blocks the devices behind a unit that has failed.
  */
 
@@ -28,6 +28,7 @@
 
 #include "attachment_private.h"
 #include "iommu-faults.h"
+#include "iommu/boot-units.h"
 
 // Whether the iommu-faults thread was created, kept in g_workerState.
 // NONE:    no thread exists. This is the value at boot, and again after a
@@ -40,11 +41,12 @@ enum __IOMMUFaultWorkerState {
 
 // What the worker does with one unit index.
 // POLLING: the index is polled every round. This is the value at boot. An
-//          index without a started unit stays here, because ArchIommuPollUnit
-//          answers OS_ENOENT for it without touching any hardware.
+//          index without a started unit stays here, because
+//          DMAIOMMUBootUnitsPoll answers OS_ENOENT for it without touching
+//          any hardware.
 // FAILED:  the unit has failed. Its devices were blocked if a DMA manager was
 //          live at that time, and it is never polled again.
-// STOPPED: ArchIommuPollUnit returned a status the worker does not expect.
+// STOPPED: DMAIOMMUBootUnitsPoll returned a status the worker does not expect.
 //          It was logged once, and the unit is never polled again, so the log
 //          cannot fill up every round.
 enum __IOMMUFaultUnitState {
@@ -214,14 +216,14 @@ __PollUnit(
     do {
         unit = NULL;
         count = 0;
-        status = ArchIommuPollUnit(index, &unit, faults, DMA_IOMMU_FAULT_BATCH, &count);
+        status = DMAIOMMUBootUnitsPoll(index, &unit, faults, DMA_IOMMU_FAULT_BATCH, &count);
 
         // No started unit has this index. That is normal, so nothing is logged.
         if (status == OS_ENOENT) {
             return;
         }
 
-        // The records of a call are only read for the two statuses the hook
+        // The records of a call are only read for the two statuses the poll
         // describes. A count above the buffer would read past its end.
         if ((status != OS_EOK && status != OS_ECANCELLED) || count > DMA_IOMMU_FAULT_BATCH) {
             ERROR("__PollUnit: polling IOMMU unit %u returned %u with %u records, the unit is no longer polled",

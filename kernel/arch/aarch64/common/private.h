@@ -512,7 +512,7 @@ Arm64BootMemoryInitialize(
  * What a page-aligned physical range holds, as Arm64GetRangeContent tells it.
  * The two users act on it like this:
  * - Arm64MapDevice maps the range as Device memory only for Arm64RangeNoRam.
- * - ArchAcpiGetMappingFlags maps Arm64RangeCachedRam with cached settings
+ * - ArchFirmwareClassifyMemory maps Arm64RangeCachedRam with cached settings
  *   and Arm64RangeUncachedRam with MAPPING_NOCACHE. For Arm64RangeNoRam it
  *   reads the loader's memory map (acpi/memory.c). Firmware memory listed as
  *   Reserved gets the cache setting of its entry, and device registers get

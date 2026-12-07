@@ -8,6 +8,7 @@ if (VALI_ENABLE_NESTED_IRQS)
 endif ()
 
 set (AARCH64_SOURCES
+    acpi/memory.c
     common/entry.S
     common/vectors.S
     common/fp.S
@@ -33,10 +34,11 @@ set (AARCH64_SOURCES
     common/output.c
     common/uart-pl011.c
 
+    devicetree/gic-interrupt.c
+
     smmu/discovery.c
     smmu/iommu.c
     smmu/stage2-format.c
-    smmu/unit-common.c
     smmu/v3/unit.c
     smmu/v3/queue.c
     smmu/v3/fault.c
@@ -50,8 +52,6 @@ set (AARCH64_SOURCES
     smmu/devicetree.c
     smmu/devicetree-route.c
     smmu/devicetree-unit.c
-
-    devicetree/gic-interrupt.c
 )
 
 # RPi uses device-tree discovery and adds its SoC interrupt controllers. The
@@ -80,7 +80,6 @@ endif ()
 
 if (VALI_BUILD_FEATURE_ACPI)
     list(APPEND AARCH64_SOURCES acpi/platform.c
-        acpi/memory.c
         acpi/spcr.c
         acpi/tables.c
         acpi/madt.c
@@ -103,13 +102,49 @@ if (VALI_ARM64_GENI_CONSOLE)
     list(APPEND AARCH64_SOURCES common/uart-geni.c)
 endif ()
 
+# The native SMMUv3 boot test is checked and enabled by the root CMakeLists.
+if (VALI_ARM64_SMMU_SELFTEST)
+    list(APPEND AARCH64_SOURCES
+        ${CMAKE_SOURCE_DIR}/testing/smmu/native.c
+        ${CMAKE_SOURCE_DIR}/testing/smmu/native_setup.c
+        ${CMAKE_SOURCE_DIR}/testing/smmu/native_requests.c
+        ${CMAKE_SOURCE_DIR}/testing/smmu/native_cases.c
+        ${CMAKE_SOURCE_DIR}/testing/smmu/native_cleanup.c
+        ${CMAKE_SOURCE_DIR}/testing/smmu/native_pci.c
+    )
+endif ()
+
+# SMMU units in normal boots (docs/iommu-patch-4b.md). units.c adds the
+# SMMUv3 units that the ACPI IORT describes to the shared boot unit list,
+# which starts them (kernel/memory/dma/iommu/boot-units.c). units.c is part
+# of every generic build with ACPI support, and there is no option to leave
+# it out. Two kinds of build do not have it: Raspberry Pi builds, which use
+# the device tree and have no IORT, and builds of the native SMMUv3 boot
+# test, which creates its own unit in place of this code. The build sets the
+# private definition VALI_ARM64_SMMU for the sources that call into units.c.
+# It does not read any CMake variable of that name, so an old VALI_ARM64_SMMU
+# entry in a CMake cache has no effect.
+set (VALI_ARM64_SMMU_NORMAL_BOOT OFF)
+if (VALI_PLATFORM STREQUAL "generic" AND VALI_BUILD_FEATURE_ACPI AND NOT VALI_ARM64_SMMU_SELFTEST)
+    set (VALI_ARM64_SMMU_NORMAL_BOOT ON)
+    list(APPEND AARCH64_SOURCES smmu/units.c)
+endif ()
 
 add_kernel_library(vali-aarch64 "" ${AARCH64_SOURCES})
+
+if (VALI_ARM64_SMMU_NORMAL_BOOT)
+    target_compile_definitions(vali-aarch64 PRIVATE VALI_ARM64_SMMU)
+endif ()
 
 if (VALI_ARM64_GENI_CONSOLE)
     target_compile_definitions(vali-aarch64 PRIVATE VALI_ARM64_GENI_CONSOLE)
 endif ()
 
+if (VALI_ARM64_SMMU_SELFTEST)
+    target_compile_definitions(vali-aarch64 PRIVATE
+        VALI_ARM64_SMMU_SELFTEST_CASE_ID=${VALI_ARM64_SMMU_SELFTEST_CASE_ID}
+    )
+endif ()
 
 # The SMMU code decodes device-tree DMA ranges on every platform. The device pool
 # scan does so on device-tree platforms.

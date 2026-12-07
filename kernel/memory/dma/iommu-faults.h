@@ -16,7 +16,7 @@
  *
  * IOMMU fault worker, shared by every architecture. One kernel thread,
  * iommu-faults, reads the fault records of every started IOMMU unit every
- * 100 ms with ArchIommuPollUnit. It passes device faults on to the DMA
+ * 100 ms with DMAIOMMUBootUnitsPoll. It passes device faults on to the DMA
  * manager, and blocks the devices behind a unit that has failed. See
  * docs/iommu-patch-4b.md (B7).
  */
@@ -32,7 +32,7 @@
 #define DMA_IOMMU_FAULT_POLL_PERIOD_NS (100LL * NSEC_PER_MSEC)
 
 // Number of fault records the worker reads from a unit with one call to
-// ArchIommuPollUnit. A call that fills all of them is followed by another
+// DMAIOMMUBootUnitsPoll. A call that fills all of them is followed by another
 // call to the same unit in the same round.
 #define DMA_IOMMU_FAULT_BATCH 16U
 
@@ -57,7 +57,7 @@ DMAIOMMUFaultWorkerStart(void);
  * Call only from the iommu-faults thread, with no lock held. The worker keeps
  * its per-unit state without a lock, so two rounds must never run at the same
  * time. For each unit that the worker still polls:
- * - ArchIommuPollUnit reads up to DMA_IOMMU_FAULT_BATCH records. An index
+ * - DMAIOMMUBootUnitsPoll reads up to DMA_IOMMU_FAULT_BATCH records. An index
  *   without a started unit is skipped without a log line.
  * - A DMAIOMMUFaultNoRoute record belongs to no domain. The worker counts it
  *   for the unit and logs it only when the count is a power of two (1, 2, 4,
@@ -70,7 +70,7 @@ DMAIOMMUFaultWorkerStart(void);
  * - When the unit has failed, its records are handled first. Then the failure
  *   is logged once, DMARecoveryBlockFailedUnits stops the devices behind the
  *   unit if a DMA manager is live, and the unit is never polled again.
- * - Any other status of ArchIommuPollUnit is logged once, and the unit is
+ * - Any other status of DMAIOMMUBootUnitsPoll is logged once, and the unit is
  *   never polled again.
  */
 KERNELABI void KERNELAPI

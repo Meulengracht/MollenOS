@@ -14,10 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Boot-time start of IOMMU units, shared by every architecture. The
- * architecture code calls DMAIOMMUStartBegin before it hands unit start to a
- * kernel thread. That thread calls DMAIOMMUStartFinish once every unit has
- * been handled. Callers that need a started unit wait in DMAIOMMUStartWait.
+ * Boot-time start of IOMMU units, shared by every architecture. The boot
+ * unit list (iommu/boot-units.c) calls DMAIOMMUStartBegin before it hands
+ * unit start to a kernel thread. That thread calls DMAIOMMUStartFinish once
+ * every unit has been handled. Callers that need a started unit wait in
+ * DMAIOMMUStartWait.
  * See docs/iommu-patch-4b.md (B2, "The wait").
  */
 

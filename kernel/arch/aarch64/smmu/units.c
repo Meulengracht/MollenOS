@@ -14,52 +14,68 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Arm SMMU units in normal boots. Keeps the decoded IORT and one record per
- * SMMU unit in it, indexed like the discovery table.
+ * Arm SMMU units in normal boots. Keeps the decoded IORT, applies the start
+ * rules, probes the units that pass them and adds those to the shared boot
+ * unit list (memory/dma/iommu/boot-units.c), which starts and polls them.
+ * For each unit of the discovery table it keeps the index the list gave it.
  */
 
 #include <debug.h>
 
+#include "../../../memory/dma/iommu/boot-units.h"
 #include "../acpi/iort.h"
 #include "discovery-private.h"
 #include "units.h"
 #include "v3/smmuv3.h"
 
-// Boot-time state of one SMMU unit from the discovery table.
-// SKIPPED:      a start rule failed or probing failed. The unit stays as
-//               firmware set it up. This is the value until discovery has
-//               probed the unit.
-// PENDING:      probed by SMMUv3UnitCreate and waiting to be started.
-// STARTED:      SMMUv3UnitStart succeeded. The unit translates DMA.
-// START_FAILED: SMMUv3UnitStart failed. The unit keeps its partial hardware
-//               state until shutdown, and no device behind it gets DMA.
-enum __ArmSMMUBootUnitState {
-    __ARM_SMMU_BOOT_UNIT_SKIPPED = 0,
-    __ARM_SMMU_BOOT_UNIT_PENDING,
-    __ARM_SMMU_BOOT_UNIT_STARTED,
-    __ARM_SMMU_BOOT_UNIT_START_FAILED
-};
-
-// One unit from the discovery table. State holds an enum
-// __ArmSMMUBootUnitState. It is atomic, because a route lookup may read it
-// while the start thread changes it. Unit is set by discovery, before State
-// becomes PENDING, and does not change after that.
-typedef struct __ArmSMMUBootUnit {
-    _Atomic(int)  State;
-    SMMUv3Unit_t* Unit;
-} __ArmSMMUBootUnit_t;
+// Boot unit list index of a discovery table unit that was not added to the
+// list: a start rule failed, probing failed or adding failed. The unit stays
+// as firmware set it up. The shared list answers OS_ENOENT for this index.
+#define __ARM_SMMU_NO_BOOT_INDEX UINT32_MAX
 
 // The decoded IORT, kept for the whole boot. It is written once on the boot
-// core before secondary cores and threads can read it. The unit records are
-// written by discovery on the boot core and then by ArmSMMUUnitsStart on the
-// start thread.
+// core before secondary cores and threads can read it. g_bootIndexes holds
+// the boot unit list index of each unit of the discovery table, or
+// __ARM_SMMU_NO_BOOT_INDEX. It is written by discovery on the boot core and
+// does not change after that.
 static ArmSMMUDiscovery_t* g_discovery;
-static __ArmSMMUBootUnit_t g_units[ARM_SMMU_MAX_UNITS];
+static uint32_t            g_bootIndexes[ARM_SMMU_MAX_UNITS];
 
-// The fault worker polls the indexes 0 to DMA_IOMMU_MAX_UNITS - 1, so every
-// unit of the discovery table must have an index below that limit.
+// Every unit of the discovery table must fit in the shared boot unit list,
+// so adding a unit that passed the start rules never fails for lack of room.
 _Static_assert(ARM_SMMU_MAX_UNITS <= DMA_IOMMU_MAX_UNITS,
-               "the fault worker must be able to poll every SMMU unit");
+               "the boot unit list must be able to hold every SMMU unit");
+
+// The SMMUv3 calls that the shared boot unit list makes for each unit.
+static oserr_t
+__StartSMMUv3(
+    _In_ void* unit)
+{
+    return SMMUv3UnitStart(unit);
+}
+
+static oserr_t
+__PollSMMUv3(
+    _In_  void*                 unit,
+    _Out_ struct DMAIOMMUFault* faults,
+    _In_  uint32_t              capacity,
+    _Out_ uint32_t*             countOut)
+{
+    return SMMUv3UnitPoll(unit, faults, capacity, countOut);
+}
+
+static struct DMAIOMMUUnit*
+__GetSMMUv3Backend(
+    _In_ void* unit)
+{
+    return SMMUv3UnitGetBackend(unit);
+}
+
+static const DMAIOMMUBootUnitOps_t g_smmuv3BootOps = {
+    .Start      = __StartSMMUv3,
+    .Poll       = __PollSMMUv3,
+    .GetBackend = __GetSMMUv3Backend
+};
 
 // Checks the start rules that only need the decoded IORT. Returns NULL when
 // the unit may be probed, otherwise a short reason for the log.
@@ -108,16 +124,20 @@ __SkipReason(
     return NULL;
 }
 
-// Applies the start rules to one unit and probes it if they pass. A unit
-// that is skipped is logged and keeps its SKIPPED record.
+// Applies the start rules to one unit, probes it if they pass and adds it to
+// the boot unit list. A unit that is skipped is logged and keeps
+// __ARM_SMMU_NO_BOOT_INDEX. The list names a unit only by its index, so the
+// line for an added unit ties that index to the register address.
 static void
 __ProbeUnit(
     _In_ uint32_t unitIndex)
 {
     const ArmSMMUDescription_t* description = &g_discovery->Units[unitIndex];
-    __ArmSMMUBootUnit_t*        record = &g_units[unitIndex];
+    SMMUv3Unit_t*               unit = NULL;
     const char*                 reason;
+    uint32_t                    bootIndex;
     oserr_t                     createStatus;
+    oserr_t                     addStatus;
 
     reason = __SkipReason(g_discovery, unitIndex);
     if (reason != NULL) {
@@ -126,16 +146,25 @@ __ProbeUnit(
         return;
     }
 
-    createStatus = SMMUv3UnitCreate(description, &record->Unit);
+    createStatus = SMMUv3UnitCreate(description, &unit);
     if (createStatus != OS_EOK) {
         WARNING("__ProbeUnit: SMMU at %llx is left as firmware set it up: probing failed (%u)",
                 (unsigned long long)description->RegisterBase, createStatus);
         return;
     }
 
-    atomic_store(&record->State, __ARM_SMMU_BOOT_UNIT_PENDING);
-    DEBUG("__ProbeUnit: SMMU at %llx is waiting to be started",
-          (unsigned long long)description->RegisterBase);
+    // The static check above keeps the list from running out of room. The
+    // probed unit has only read registers, so leaving it alone is safe.
+    addStatus = DMAIOMMUBootUnitsAdd(&g_smmuv3BootOps, unit, &bootIndex);
+    if (addStatus != OS_EOK) {
+        ERROR("__ProbeUnit: SMMU at %llx is left as firmware set it up: adding it to the boot unit list failed (%u)",
+              (unsigned long long)description->RegisterBase, addStatus);
+        return;
+    }
+
+    g_bootIndexes[unitIndex] = bootIndex;
+    DEBUG("__ProbeUnit: SMMU at %llx is waiting to be started as IOMMU unit %u",
+          (unsigned long long)description->RegisterBase, bootIndex);
 }
 
 oserr_t
@@ -166,54 +195,15 @@ ArmSMMUUnitsDiscover(void)
         return status;
     }
 
+    // A unit counts as not added until __ProbeUnit has added it.
+    for (uint32_t i = 0; i < ARM_SMMU_MAX_UNITS; i++) {
+        g_bootIndexes[i] = __ARM_SMMU_NO_BOOT_INDEX;
+    }
+
     for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {
         __ProbeUnit(i);
     }
     return OS_EOK;
-}
-
-bool
-ArmSMMUUnitsPending(void)
-{
-    if (g_discovery == NULL) {
-        return false;
-    }
-
-    for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {
-        if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_PENDING) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void
-ArmSMMUUnitsStart(void)
-{
-    if (g_discovery == NULL) {
-        return;
-    }
-
-    for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {
-        __ArmSMMUBootUnit_t* record = &g_units[i];
-        uint64_t             registerBase = g_discovery->Units[i].RegisterBase;
-        oserr_t              startStatus;
-
-        if (atomic_load(&record->State) != __ARM_SMMU_BOOT_UNIT_PENDING) {
-            continue;
-        }
-
-        startStatus = SMMUv3UnitStart(record->Unit);
-        if (startStatus != OS_EOK) {
-            atomic_store(&record->State, __ARM_SMMU_BOOT_UNIT_START_FAILED);
-            ERROR("ArmSMMUUnitsStart: starting the SMMU at %llx failed, devices behind it get no DMA: %u",
-                  (unsigned long long)registerBase, startStatus);
-            continue;
-        }
-
-        atomic_store(&record->State, __ARM_SMMU_BOOT_UNIT_STARTED);
-        DEBUG("ArmSMMUUnitsStart: SMMU at %llx started", (unsigned long long)registerBase);
-    }
 }
 
 oserr_t
@@ -269,16 +259,23 @@ ArmSMMUUnitsGetTranslatedPciLimit(
     // The root is translated when one usable mapping leads to a unit that is
     // started at boot. Mappings to other units only refuse the requester IDs
     // they cover, which ArmSMMUUnitsResolvePci decides for each function.
+    // A unit that was not added has no boot index, and the list answers
+    // OS_ENOENT for it.
     for (uint32_t i = 0; i < root->RangeCount; i++) {
         const ArmSMMURouteRange_t* range = &g_discovery->Ranges[root->FirstRange + i];
-        int                        state;
+        enum DMAIOMMUBootUnitState state;
+        oserr_t                    status;
 
         if (range->Status != OS_EOK || range->UnitIndex >= g_discovery->UnitCount) {
             continue;
         }
 
-        state = atomic_load(&g_units[range->UnitIndex].State);
-        if (state == __ARM_SMMU_BOOT_UNIT_PENDING || state == __ARM_SMMU_BOOT_UNIT_STARTED) {
+        status = DMAIOMMUBootUnitsGetState(g_bootIndexes[range->UnitIndex], &state);
+        if (status != OS_EOK) {
+            continue;
+        }
+
+        if (state == DMAIOMMUBootUnitWaiting || state == DMAIOMMUBootUnitStarted) {
             *addressLimitOut = root->AddressLimit;
             return OS_EOK;
         }
@@ -296,11 +293,10 @@ ArmSMMUUnitsResolvePci(
     _In_  uint16_t         requesterId,
     _Out_ DMAIOMMURoute_t* routeOut)
 {
-    ArmSMMUDeviceRoute_t       route;
-    const __ArmSMMUBootUnit_t* record;
-    DMAIOMMUUnit_t*            backend;
-    uint64_t                   unitLimit;
-    oserr_t                    status;
+    ArmSMMUDeviceRoute_t route;
+    DMAIOMMUUnit_t*      backend;
+    uint64_t             unitLimit;
+    oserr_t              status;
 
     if (routeOut == NULL) {
         ERROR("ArmSMMUUnitsResolvePci: missing route output for %u:%04x", segment, requesterId);
@@ -344,14 +340,19 @@ ArmSMMUUnitsResolvePci(
     }
 
     // The unit log already names a unit that was skipped or failed to start.
-    record = &g_units[route.UnitIndex];
-    if (atomic_load(&record->State) != __ARM_SMMU_BOOT_UNIT_STARTED) {
+    // The list answers OS_ENOENT for both, and for a unit still waiting.
+    status = DMAIOMMUBootUnitsGetStartedUnit(g_bootIndexes[route.UnitIndex], &backend);
+    if (status == OS_ENOENT) {
         TRACE("ArmSMMUUnitsResolvePci: %u:%04x is behind an SMMU that was not started",
               segment, requesterId);
         return OS_ENOTSUPPORTED;
     }
+    if (status != OS_EOK) {
+        ERROR("ArmSMMUUnitsResolvePci: reading the boot unit of the SMMU for %u:%04x failed: %u",
+              segment, requesterId, status);
+        return status;
+    }
 
-    backend = SMMUv3UnitGetBackend(record->Unit);
     status = DMAIOMMUUnitGetAddressLimit(backend, &unitLimit);
     if (status != OS_EOK) {
         ERROR("ArmSMMUUnitsResolvePci: reading the address limit of the SMMU for %u:%04x failed: %u",
@@ -363,55 +364,4 @@ ArmSMMUUnitsResolvePci(
     routeOut->HardwareID = route.Requesters[0];
     routeOut->AddressLimit = route.AddressLimit < unitLimit ? route.AddressLimit : unitLimit;
     return OS_EOK;
-}
-
-bool
-ArmSMMUUnitsAnyStarted(void)
-{
-    if (g_discovery == NULL) {
-        return false;
-    }
-
-    for (uint32_t i = 0; i < g_discovery->UnitCount; i++) {
-        if (atomic_load(&g_units[i].State) == __ARM_SMMU_BOOT_UNIT_STARTED) {
-            return true;
-        }
-    }
-    return false;
-}
-
-oserr_t
-ArmSMMUUnitsPoll(
-    _In_  uint32_t              index,
-    _Out_ struct DMAIOMMUUnit** unitOut,
-    _Out_ struct DMAIOMMUFault* faults,
-    _In_  uint32_t              capacity,
-    _Out_ uint32_t*             countOut)
-{
-    __ArmSMMUBootUnit_t* record;
-    int                  state;
-
-    if (unitOut == NULL || faults == NULL || capacity == 0 || countOut == NULL) {
-        ERROR("ArmSMMUUnitsPoll: invalid output or capacity %u for unit %u", capacity, index);
-        return OS_EINVALPARAMS;
-    }
-
-    // Only a started unit is polled. A unit that failed to start keeps its
-    // partial hardware state, and devices behind it never got DMA, so it has
-    // nothing to report to the DMA layer.
-    *countOut = 0;
-    if (g_discovery == NULL || index >= g_discovery->UnitCount) {
-        return OS_ENOENT;
-    }
-
-    record = &g_units[index];
-    state = atomic_load(&record->State);
-    if (state != __ARM_SMMU_BOOT_UNIT_STARTED) {
-        return OS_ENOENT;
-    }
-
-    // SMMUv3UnitPoll takes the unit mutex itself and sets *countOut on every
-    // return. Its status is passed on unchanged.
-    *unitOut = SMMUv3UnitGetBackend(record->Unit);
-    return SMMUv3UnitPoll(record->Unit, faults, capacity, countOut);
 }

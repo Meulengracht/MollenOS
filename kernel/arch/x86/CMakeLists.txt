@@ -29,6 +29,7 @@ add_kernel_library(vali-x86 ""
         components/io.c
         components/iommu.c
         components/memory.c
+        components/memory-map.c
         components/mp.c
         components/output.c
         components/pit.c

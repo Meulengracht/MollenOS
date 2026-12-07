@@ -24,6 +24,7 @@
 #define __TRACE
 
 #include <arch/acpi.h>
+#include <arch/mmu.h>
 #include <component/domain.h>
 #include <component/cpu.h>
 #include <acpiinterface.h>
@@ -499,19 +500,4 @@ ArchAcpiInitialize(void)
     // Return the table reference to ACPICA
     AcpiPutTable(header);
     return status;
-}
-
-oserr_t
-ArchAcpiGetMappingFlags(
-    _In_  uint64_t      physical,
-    _In_  size_t        length,
-    _Out_ unsigned int* flags)
-{
-    (void)physical;
-    (void)length;
-
-    // On x86 we use the non-cacheable mapping for any 
-    // given physical range related to ACPI for now.
-    *flags = MAPPING_NOCACHE;
-    return OS_EOK;
 }

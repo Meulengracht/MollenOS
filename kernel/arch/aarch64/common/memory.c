@@ -517,7 +517,7 @@ __MapBootRange(
  * The pool is 2 MiB aligned, so both parts can still use block mappings.
  */
 static oserr_t
-__MapBootPieces(
+__MapBootRanges(
     _In_ uintptr_t base,
     _In_ uintptr_t end)
 {
@@ -589,7 +589,7 @@ __MapBootMemory(
             // as normal C code is not able to safely access Device memory.
             status = __MapBootRange(g_identityTable, base, base, end - base, MAPPING_NOCACHE, 1);
         } else {
-            status = __MapBootPieces(base, end);
+            status = __MapBootRanges(base, end);
         }
 
         if (status != OS_EOK) {

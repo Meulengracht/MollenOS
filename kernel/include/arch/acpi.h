@@ -22,6 +22,7 @@
 #include <os/osdefs.h>
 #include <acpi.h>
 #include <os/types/acpi_pci.h>
+#include <os/types/firmware.h>
 
 /**
  * @brief Reads ACPI tables needed to configure this architecture's platform.
@@ -40,6 +41,28 @@
 __EXTERN oserr_t
 ArchAcpiInitialize(void);
 
+/**
+ * @brief Tells what the firmware tables say about the DMA of the PCI root of
+ * one segment (docs/acpi-device-bus-design.md, D11). FirmwareDmaQuery calls
+ * it, and on AArch64 ArchAcpiGetPciDma uses the same answer.
+ *
+ * Only tables and the state of the IOMMU units are read, never AML. AArch64
+ * refuses a system with a VIOT, then asks the IORT for direct DMA, and for
+ * translated DMA through an SMMU unit the kernel starts when the IORT refuses
+ * direct DMA. x86 answers direct, coherent DMA without a limit. The _CCA and
+ * _DMA objects of the root are AML, so the caller checks them.
+ *
+ * @param segment  PCI segment group.
+ * @param routeOut Receives the answer. Status is OS_EOK with a route, or the
+ *                 reason there is none.
+ * @return OS_EOK when routeOut was written, OS_EINVALPARAMS when it is NULL.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchAcpiGetPciSegmentDma(
+    _In_  uint32_t              segment,
+    _Out_ OSFirmwareDmaRoute_t* routeOut);
+
+#if defined(__OSCONFIG_ACPI_INTERPRETER_KERNEL)
 /**
  * @brief Works out how devices below one PCI root are allowed to use DMA.
  *
@@ -78,30 +101,6 @@ ArchAcpiResolvePciLink(
     _In_  ACPI_HANDLE                   bus,
     _In_  const ACPI_PCI_ROUTING_TABLE* route,
     _Out_ struct AcpiPciInterrupt*      result);
-
-/**
- * @brief Selects the cache attributes to use when ACPICA maps a physical range.
- *
- * Memory initialization must have completed. The range must not be empty, must
- * be page aligned, and the OSL must already have checked it for overflow. Only
- * cache and device flags are returned, and the OSL adds the allocation and
- * lifetime flags itself. If this fails, the range must be left unmapped.
- *
- * Each architecture decides which ranges it accepts and which cache settings
- * they get. On some architectures, two mappings of the same memory with
- * different cache settings can return stale data. There the flags must match
- * the cache settings that the kernel and the firmware already use for that
- * memory, and a range whose settings can't be told is refused.
- *
- * @param physical The physical address of the first page.
- * @param length The number of bytes, rounded up to whole pages.
- * @param flags Receives the MAPPING_* cache flags for this architecture.
- * @return OS_EOK, or an error if the range can't be mapped safely.
- */
-__EXTERN oserr_t
-ArchAcpiGetMappingFlags(
-    _In_  uint64_t      physical,
-    _In_  size_t        length,
-    _Out_ unsigned int* flags);
+#endif //__OSCONFIG_ACPI_INTERPRETER_KERNEL
 
 #endif //!__VALI_ARCH_ACPI_H__

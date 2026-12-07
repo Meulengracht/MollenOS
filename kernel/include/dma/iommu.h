@@ -15,24 +15,25 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * IOMMU units at boot. Each architecture finds the units that firmware
- * describes, starts the ones that are safe to start, and tells the DMA layer
- * which started unit translates the DMA of a PCI function. The fault worker
- * reads the fault records of each started unit through it. The design is
- * described in docs/iommu-patch-4b.md (B2, B3 and B7).
+ * describes and adds the ones that are safe to start to the shared boot unit
+ * list, which starts them and polls them for
+ * faults. The architecture then tells the DMA layer which started unit
+ * translates the DMA of a PCI function.
  */
 
 #ifndef __DMA_IOMMU_H__
 #define __DMA_IOMMU_H__
 
 #include <os/osdefs.h>
+#include <os/types/firmware.h>
 #include <os/types/pci_window.h>
 
 // Private to the DMA layer, see memory/dma/backend.h.
 struct DMAIOMMUUnit;
 struct DMAIOMMUFault;
 
-// The highest number of IOMMU units that any architecture reports through
-// ArchIommuPollUnit. The fault worker keeps one record for each index.
+// The highest number of IOMMU units that the shared boot unit list holds.
+// The fault worker keeps one record for each index.
 #define DMA_IOMMU_MAX_UNITS 8U
 
 /**
@@ -40,7 +41,8 @@ struct DMAIOMMUFault;
  *
  * Unit stays valid until shutdown, because a started unit is never destroyed.
  * HardwareID is the ID that the unit sees on the function's DMA requests. On
- * Arm it is the stream ID that the IORT maps the PCI requester ID to.
+ * Arm it is the stream ID that the IORT maps the PCI requester ID to. Where
+ * the unit sees the PCI requester ID itself, it is that ID.
  * AddressLimit is the highest device address (inclusive) that both the unit
  * and the firmware route accept for this function.
  */
@@ -57,44 +59,19 @@ typedef struct DMAIOMMURoute {
  * gets its DMA answer during that scan, and the answer depends on which units
  * will be started, so this must run first. Firmware tables and unit ID
  * registers may be read. No unit register is written and no unit is started.
- * Problems are logged and leave the affected units unstarted, so the boot
- * always continues. An architecture without IOMMU support does nothing.
+ * Each unit that may be started is added with DMAIOMMUBootUnitsAdd, and
+ * DMAIOMMUBootUnitsStart starts it later. Problems are logged and leave the
+ * affected units unstarted, so the boot always continues. An architecture
+ * without IOMMU support does nothing.
  */
 KERNELABI void KERNELAPI
 ArchIommuDiscover(void);
 
 /**
- * @brief Begins the boot-time start of the IOMMU units that discovery accepted.
- *
- * Runs once on the boot core, right before the bootstrapper is spawned. When
- * at least one unit waits to be started, this fixes the shared start deadline
- * and creates a kernel thread that starts the units beside early userspace.
- * Callers that need a started unit wait with ArchIommuWaitStarted. Does
- * nothing when no unit waits. Failures are logged, the affected units stay
- * unstarted, and the boot always continues.
- */
-KERNELABI void KERNELAPI
-ArchIommuStart(void);
-
-/**
- * @brief Waits until the boot-time start of IOMMU units has finished.
- *
- * Call from thread context. Every caller shares one deadline, 10 seconds after
- * unit start began, so a start that hangs delays the system once and not once
- * per caller.
- *
- * @return OS_EOK at once if no unit had to be started or start has finished.
- *         OS_ETIMEOUT if start was still running when the shared deadline
- *         passed.
- */
-KERNELABI oserr_t KERNELAPI
-ArchIommuWaitStarted(void);
-
-/**
  * @brief Finds the started IOMMU unit that translates the DMA of one PCI function.
  *
- * Never blocks. Call ArchIommuWaitStarted first, or a unit that is still
- * starting is reported as not started.
+ * Never blocks. Call DMAIOMMUStartWait (memory/dma/iommu-start.h) first, or
+ * a unit that is still starting is reported as not started.
  *
  * @param segment     PCI segment group of the function.
  * @param requesterId PCI requester ID of the function: the bus number in bits
@@ -103,9 +80,9 @@ ArchIommuWaitStarted(void);
  * @param routeOut    Receives the route on success. Unchanged on failure.
  * @return OS_EOK on success. OS_EINVALPARAMS if routeOut is NULL. OS_ENOENT if
  *         no IOMMU translates for the function. OS_ENOTSUPPORTED if its unit
- *         was not started, its stream ID is held by firmware, firmware gives
- *         it more than one stream ID, its PCI root does not keep DMA coherent
- *         with the CPU caches, or this build has no IOMMU support.
+ *         was not started, its hardware ID is held by firmware, firmware
+ *         gives it more than one hardware ID, its PCI root does not keep DMA
+ *         coherent with the CPU caches, or this build has no IOMMU support.
  */
 KERNELABI oserr_t KERNELAPI
 ArchIommuResolvePci(
@@ -118,7 +95,7 @@ ArchIommuResolvePci(
  *
  * A device address inside a memory window can be taken by another device on
  * the bus and never reach the IOMMU, so a translated domain keeps these
- * ranges out of use (docs/iommu-patch-4b.md, B5). Port I/O windows are left
+ * ranges out of use. Port I/O windows are left
  * out. Never blocks.
  *
  * @param segment  PCI segment group of the bus.
@@ -140,38 +117,29 @@ ArchIommuGetPciWindows(
     _Out_ uint32_t*                countOut);
 
 /**
- * @brief Reads the fault records of the started IOMMU unit at one index.
+ * @brief Tells what the firmware tables say about the DMA of one ACPI
+ * namespace device that is not a PCI function, such as an IORT named
+ * component. FirmwareDmaQuery calls it.
  *
- * Polls the unit once. The fault worker calls this for every index from 0 to
- * DMA_IOMMU_MAX_UNITS - 1 (docs/iommu-patch-4b.md, B7). Call from thread
- * context with no lock held. The unit takes its own lock.
+ * Only tables and the state of the IOMMU units are read, never AML. On
+ * AArch64 the device is looked up in the IORT. A named component whose
+ * mappings lead to no SMMU gets direct DMA with the address limit and the
+ * coherency of its IORT node. One whose DMA passes an SMMU gets
+ * OS_ENOTSUPPORTED in Status, as translated DMA for named components is not
+ * built. On x86 every device gets direct, coherent DMA without a limit.
+ * Never blocks.
  *
- * A unit writes one record for each device access it refused, and one
- * DMAIOMMUFaultReportsLost record when it had to drop records. When the call
- * returns capacity records, more may be waiting, and the caller should poll
- * again.
- *
- * @param index    Index of the unit, from 0 to DMA_IOMMU_MAX_UNITS - 1.
- * @param unitOut  Receives the generic unit, the one DMAManagerReportFault
- *                 takes. Set for every status except OS_ENOENT and
- *                 OS_EINVALPARAMS.
- * @param faults   Receives up to capacity fault records.
- * @param capacity Number of records faults can hold. Must be at least 1.
- * @param countOut Receives the number of records written.
- * @return OS_EOK while the unit is healthy, also when records were written.
- *         OS_ENOENT when no started unit has this index: the index is past
- *         the list, or the unit was skipped, is still waiting to be started
- *         or failed to start. *countOut is 0 then. OS_ECANCELLED once the
- *         unit has failed. Records written in the same call are still valid.
- *         OS_EINVALPARAMS if an output is NULL or capacity is 0. Another
- *         error from the unit's own poll routine is passed on unchanged.
+ * @param path     Absolute path with padded name segments ("\_SB_.USB3"),
+ *                 as AcpiPathNormalize writes it. NUL terminated.
+ * @param routeOut Receives the answer. Status is OS_EOK with a route, or
+ *                 why there is none: OS_ENOENT when the tables do not name the
+ *                 device, OS_ENOTSUPPORTED when the route can't be used.
+ * @return OS_EOK when routeOut was written, OS_EINVALPARAMS when path or
+ *         routeOut is NULL.
  */
 KERNELABI oserr_t KERNELAPI
-ArchIommuPollUnit(
-    _In_  uint32_t              index,
-    _Out_ struct DMAIOMMUUnit** unitOut,
-    _Out_ struct DMAIOMMUFault* faults,
-    _In_  uint32_t              capacity,
-    _Out_ uint32_t*             countOut);
+ArchIommuResolveAcpiDevice(
+    _In_  const char*           path,
+    _Out_ OSFirmwareDmaRoute_t* routeOut);
 
 #endif //!__DMA_IOMMU_H__

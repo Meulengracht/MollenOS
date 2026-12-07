@@ -29,6 +29,7 @@
 #include <arch/x86/arch.h>
 #include <arch/x86/cpu.h>
 #include <arch/x86/memory.h>
+#include <arch/x86/memory-map.h>
 #include <assert.h>
 #include <debug.h>
 #include <heap.h>
@@ -1087,6 +1088,15 @@ MmuLoadKernel(
 
     // store the physical base of the stack
     stackPhysical = (uintptr_t)bootInformation->Stack.Base;
+
+    // Copy the memory map while the loader page tables can still reach it.
+    // The shared memory setup drops the map after the switch. From then on the
+    // classifier (memory-map.c) reads the copy.
+    osStatus = X86MemoryMapSave(bootInformation);
+    if (osStatus != OS_EOK) {
+        ERROR("MmuLoadKernel: saving the memory map failed: %u", osStatus);
+        return osStatus;
+    }
 
     // Install the TLS mapping for the boot thread
     osStatus = __InitializeTLS(memorySpace);

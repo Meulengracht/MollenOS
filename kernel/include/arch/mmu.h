@@ -55,6 +55,90 @@ typedef struct PlatformMemoryMapping {
 } PlatformMemoryMapping_t;
 
 /**
+ * What a physical range holds, as ArchFirmwareClassifyMemory tells it.
+ */
+enum FirmwareMemoryClass {
+    // Device registers, or a range that no memory map entry lists.
+    FirmwareMemoryClassDevice,
+    // RAM that firmware keeps for itself and may share with AML: ACPI tables,
+    // ACPI NVS, and Reserved memory map entries that allow caching.
+    FirmwareMemoryClassFirmwareRam,
+    // RAM the kernel uses or hands out: free RAM, the device pool, and RAM
+    // that holds the kernel and the data the loader left for it.
+    FirmwareMemoryClassKernelRam
+};
+
+/**
+ * Tells whether a memory map entry decided the class of a range.
+ */
+enum FirmwareMemoryVisibility {
+    // No entry lists the range, or the architecture keeps no memory map.
+    FirmwareMemoryVisibilityNone,
+    // EntryAddress, EntryType and EntryAttributes describe the entry.
+    FirmwareMemoryVisibilityMemoryMap
+};
+
+/**
+ * The answer of ArchFirmwareClassifyMemory for one physical range.
+ *
+ * Class and MappingFlags are the answer itself. The entry fields name the
+ * memory map entry that decided it, so a caller that refuses the range can
+ * log the entry. When the hook refuses the range, it still fills the entry
+ * fields with the piece of the range that caused the refusal.
+ */
+struct FirmwareMemoryClassification {
+    enum FirmwareMemoryClass      Class;
+    // The cache and device flags a mapping of the range must use: 0 (cached
+    // Normal memory), MAPPING_NOCACHE (uncached Normal memory) or
+    // MAPPING_DEVICE | MAPPING_NOCACHE (Device memory).
+    unsigned int                  MappingFlags;
+    enum FirmwareMemoryVisibility Listing;
+    // Physical start of the piece of the range the entry holds.
+    uint64_t                      EntryAddress;
+    // enum VBootMemoryType of the entry.
+    unsigned int                  EntryType;
+    // The VBOOT_MEMORY_* attribute bits of the entry.
+    uint64_t                      EntryAttributes;
+};
+
+/**
+ * @brief Tells what a physical range holds and how it must be mapped.
+ *
+ * Callers:
+ * - ACPICA's kernel OS layer (osvalikmem.c) takes MappingFlags for every
+ *   range it maps and ignores Class.
+ * - FirmwareMemoryMap maps a range for the caller with MappingFlags, and
+ *   refuses FirmwareMemoryClassKernelRam.
+ * - RegisterSystemDeviceIo refuses a memory range that is not
+ *   FirmwareMemoryClassDevice.
+ *
+ * Each architecture decides which ranges it accepts. On some architectures,
+ * two mappings of the same memory with different cache settings can return
+ * stale data. There MappingFlags must match the cache settings that the
+ * kernel and firmware already use for that memory, and a range whose
+ * settings can't be told is refused. A range that holds two kinds of memory
+ * that can't share one mapping (RAM and device registers) is refused. A
+ * range of RAM that is partly FirmwareMemoryClassKernelRam is answered as
+ * FirmwareMemoryClassKernelRam.
+ *
+ * Memory initialization must have completed. The range must not be empty,
+ * must be page aligned, and the caller must already have checked it for
+ * overflow.
+ *
+ * @param physical          The physical address of the first page.
+ * @param length            The number of bytes, a multiple of the page size.
+ * @param classificationOut Receives the answer. On refusal only Listing and
+ *                          the entry fields are set.
+ * @return OS_EOK, or an error if the range can't be mapped safely. A refusal
+ *         that comes from the memory map logs one warning.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchFirmwareClassifyMemory(
+    _In_  uint64_t                             physical,
+    _In_  size_t                               length,
+    _Out_ struct FirmwareMemoryClassification* classificationOut);
+
+/**
  * @brief Retrieves the virtual memory layout for the kernel that will be consulted when
  * initiating memory regions for the kernel region, userspace region and TLS region.
  *
