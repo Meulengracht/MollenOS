@@ -36,6 +36,7 @@ enum __ServiceIndex {
     SERVICE_INDEX_FILE,
     SERVICE_INDEX_NET,
     SERVICE_INDEX_SYSLOG,
+    SERVICE_INDEX_POWER,
 
     SERVICE_INDEX_COUNT
 };
@@ -54,6 +55,7 @@ static struct __Service g_services[SERVICE_INDEX_COUNT] = {
     [SERVICE_INDEX_FILE]    = { SERVICE_FILE_PATH,    UUID_INVALID },
     [SERVICE_INDEX_NET]     = { SERVICE_NET_PATH,     UUID_INVALID },
     [SERVICE_INDEX_SYSLOG]  = { SERVICE_SYSLOG_PATH,  UUID_INVALID },
+    [SERVICE_INDEX_POWER]   = { SERVICE_POWER_PATH,   UUID_INVALID },
 };
 
 // Returns the cached handle of the service, or looks it up when it is not
@@ -138,6 +140,11 @@ uuid_t OSServiceGetSysLog(void)
     return __GetService(SERVICE_INDEX_SYSLOG);
 }
 
+uuid_t OSServiceGetPower(void)
+{
+    return __GetService(SERVICE_INDEX_POWER);
+}
+
 oserr_t
 OSServiceWaitForDevice(
     _In_ size_t timeout)
@@ -178,4 +185,11 @@ OSServiceWaitForSysLog(
     _In_ size_t timeout)
 {
     return __WaitForService(SERVICE_INDEX_SYSLOG, timeout);
+}
+
+oserr_t
+OSServiceWaitForPower(
+    _In_ size_t timeout)
+{
+    return __WaitForService(SERVICE_INDEX_POWER, timeout);
 }

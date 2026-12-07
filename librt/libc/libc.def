@@ -113,9 +113,11 @@ OSServiceGetProcess
 OSServiceGetFile
 OSServiceGetNet
 OSServiceGetSysLog
+OSServiceGetPower
 OSServiceWaitForDevice
 OSServiceWaitForUsb
 OSServiceWaitForProcess
 OSServiceWaitForFile
 OSServiceWaitForNet
 OSServiceWaitForSysLog
+OSServiceWaitForPower

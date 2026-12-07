@@ -36,6 +36,7 @@ _CODE_BEGIN
 #define SERVICE_NET_PATH "/service/net"
 #define SERVICE_SYSLOG_PATH "/service/syslog"
 #define SERVICE_SERVED_PATH "/service/serve"
+#define SERVICE_POWER_PATH "/service/power"
 
 /**
  * @brief Returns the handle of a system service. The handle is looked up by
@@ -50,6 +51,7 @@ CRTDECL(uuid_t, OSServiceGetProcess(void));
 CRTDECL(uuid_t, OSServiceGetFile(void));
 CRTDECL(uuid_t, OSServiceGetNet(void));
 CRTDECL(uuid_t, OSServiceGetSysLog(void));
+CRTDECL(uuid_t, OSServiceGetPower(void));
 
 /**
  * @brief Waits until the service has registered its handle path. The path is
@@ -76,6 +78,9 @@ OSServiceWaitForNet(
     _In_ size_t timeout));
 CRTDECL(oserr_t,
 OSServiceWaitForSysLog(
+    _In_ size_t timeout));
+CRTDECL(oserr_t,
+OSServiceWaitForPower(
     _In_ size_t timeout));
 
 _CODE_END

@@ -20,6 +20,7 @@ set (PROTOCOL_CLIENTS
     sys_library
     sys_socket
     sys_device
+    sys_power
     sys_usb
     ctt_driver
     ctt_storage
@@ -74,6 +75,8 @@ add_library(libddk
     interrupts/pci.c
 
     io/deviceio.c
+
+    ipc/request-wait.c
 
     services/storage.c
     services/usb.c
