@@ -31,11 +31,11 @@
 #include <stdatomic.h>
 
 #include "smmuv3.h"
-#include "../stage2.h"
-#include "../stage2-table.h"
+#include "../stage2-format.h"
 #include "../unit-common.h"
 #include "../../../../memory/dma/iommu/deadline.h"
 #include "../../../../memory/dma/iommu/memory.h"
+#include "../../../../memory/dma/iommu/page-table.h"
 #include "registers.h"
 
 // Upper bound on Stream IDs attached in one connection call, keeping stack
@@ -158,29 +158,29 @@ _Static_assert(sizeof(SMMUv3StreamTable_t) * SMMUV3_STREAM_RECORDS_PER_LEAF <= 4
  * hold the full-cache invalidation batches used during start and teardown.
  */
 struct SMMUv3Unit {
-    ArmSMMUUnitCommon_t      Common;
-    enum SMMUv3StartProgress StartProgress;
-    enum SMMUv3CloseProgress CloseProgress;
-    bool                     ATSSupported;
-    uint32_t                 Control;
-    uint32_t                 AddressBits;
-    uint32_t                 AddressEncoding;
-    uint32_t                 SIDBits;
-    uint32_t                 StreamTableCount;
-    uint32_t                 VMIDCount;
-    uint32_t                 CommandBits;
-    uint32_t                 EventBits;
-    uint64_t*                VMIDs;
-    sparse_array_t           StreamTables;
-    ArmSMMUStage2Unit_t      Stage2;
-    DMAIOMMUMemoryBlock_t    StreamRoot;
-    DMAIOMMUMemoryBlock_t    Commands;
-    DMAIOMMUMemoryBlock_t    Events;
-    uint64_t                 CommandsSubmitted;
-    uint64_t                 CommandsCompleted;
-    uint32_t                 EventConsumer;
-    SMMUv3CommandBatch_t     StartupBatch;
-    SMMUv3CommandBatch_t     ShutdownBatch;
+    ArmSMMUUnitCommon_t       Common;
+    enum SMMUv3StartProgress  StartProgress;
+    enum SMMUv3CloseProgress  CloseProgress;
+    bool                      ATSSupported;
+    uint32_t                  Control;
+    uint32_t                  AddressBits;
+    uint32_t                  AddressEncoding;
+    uint32_t                  SIDBits;
+    uint32_t                  StreamTableCount;
+    uint32_t                  VMIDCount;
+    uint32_t                  CommandBits;
+    uint32_t                  EventBits;
+    uint64_t*                 VMIDs;
+    sparse_array_t            StreamTables;
+    DMAIOMMUPageTableConfig_t Stage2;
+    DMAIOMMUMemoryBlock_t     StreamRoot;
+    DMAIOMMUMemoryBlock_t     Commands;
+    DMAIOMMUMemoryBlock_t     Events;
+    uint64_t                  CommandsSubmitted;
+    uint64_t                  CommandsCompleted;
+    uint32_t                  EventConsumer;
+    SMMUv3CommandBatch_t      StartupBatch;
+    SMMUv3CommandBatch_t      ShutdownBatch;
 };
 
 /**
@@ -195,7 +195,7 @@ typedef struct SMMUv3Space {
     element_t            Link;
     SMMUv3Unit_t*        Unit;
     uint32_t             VMID;
-    ArmSMMUStage2Table_t Table;
+    DMAIOMMUPageTable_t  Table;
     bool                 HasConnection;
 } SMMUv3Space_t;
 
@@ -219,9 +219,9 @@ enum SMMUv3MappingPhase {
  * leaf writes or clears.
  */
 typedef struct SMMUv3Mapping {
-    ArmSMMUStage2Mapping_t  Stage2;
-    enum SMMUv3MappingPhase Phase;
-    SMMUv3CommandBatch_t    Batch;
+    DMAIOMMUPageTableMapping_t Stage2;
+    enum SMMUv3MappingPhase    Phase;
+    SMMUv3CommandBatch_t       Batch;
 } SMMUv3Mapping_t;
 
 // Tracks binding and unbinding a group of device Stream IDs to a space.
@@ -332,10 +332,10 @@ SMMUv3FaultDrain(
     _Out_ uint32_t*        countOut);
 
 /**
- * @brief Connects the shared stage-2 page-table hooks to this SMMUv3 unit.
+ * @brief Connects the hooks of the shared page table builder to this SMMUv3 unit.
  *
  * Call once after unit is zeroed and its firmware description is copied.
- * Probing fills in AddressLimit, PhysicalLimit, and RootLevel later.
+ * Probing fills in Format, AddressLimit, and PhysicalLimit later.
  *
  * @param unit SMMUv3 unit whose Stage2 interface should be wired up.
  */

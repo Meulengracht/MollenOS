@@ -17,8 +17,13 @@
  */
 
 #include "boot-memory.h"
+#include <debug.h>
 
 #define BOOT_PAGE_MASK 0xFFF
+
+// The memory map descriptor saved by Arm64BootMemorySaveMap. NumberOfEntries
+// stays 0 until a map is saved, as a map without entries is never saved.
+static struct VBootMemory g_savedMap;
 
 int
 Arm64BootMemoryIsRam(
@@ -211,4 +216,83 @@ Arm64BootCacheRanges(
     count = __AddCacheRange(ranges, count, boot->Ramdisk.Data, boot->Ramdisk.Length,
         Arm64BootCacheCleanInvalidate);
     return count;
+}
+
+oserr_t
+Arm64BootMemorySaveMap(
+    _In_ const struct VBoot* boot)
+{
+    // Only the descriptor is copied. The entries stay where the loader put
+    // them, in RAM the kernel never allocates.
+    if (boot == NULL || boot->Memory.NumberOfEntries == 0 || boot->Memory.Entries == 0 ||
+        boot->Memory.EntrySize != sizeof(struct VBootMemoryEntry)) {
+        return OS_EINVALPARAMS;
+    }
+
+    g_savedMap = boot->Memory;
+    return OS_EOK;
+}
+
+oserr_t
+Arm64BootMemoryFirstMatch(
+    _In_  uint64_t                     base,
+    _In_  uint64_t                     end,
+    _Out_ struct Arm64BootMemoryRange* piece)
+{
+    const struct VBootMemoryEntry* entries;
+    uint64_t                       gapEnd;
+
+    if (piece == NULL) {
+        ERROR("Arm64BootMemoryFirstMatch: result is missing");
+        return OS_EINVALPARAMS;
+    }
+
+    // An end below base is what a caller gets when base + length overflows.
+    if (end <= base) {
+        ERROR("Arm64BootMemoryFirstMatch: invalid range 0x%llx-0x%llx",
+              (unsigned long long)base, (unsigned long long)end);
+        return OS_EINVALPARAMS;
+    }
+
+    if (g_savedMap.NumberOfEntries == 0) {
+        return OS_ENOENT;
+    }
+
+    entries = (const void*)(uintptr_t)g_savedMap.Entries;
+
+    // Entries never overlap, so at most one entry holds base. The checks are
+    // written as differences from the entry start, so an entry that ends at
+    // the very top of the address space does not overflow.
+    for (uint32_t i = 0; i < g_savedMap.NumberOfEntries; i++) {
+        const struct VBootMemoryEntry* entry = &entries[i];
+        uint64_t                       remaining;
+
+        if (base < entry->PhysicalBase || base - entry->PhysicalBase >= entry->Length) {
+            continue;
+        }
+
+        remaining = entry->Length - (base - entry->PhysicalBase);
+        piece->Start = base;
+        piece->End = remaining < end - base ? base + remaining : end;
+        piece->Listing = Arm64BootMemoryVisibilityMemoryMap;
+        piece->Type = entry->Type;
+        piece->Attributes = entry->Attributes;
+        return OS_EOK;
+    }
+
+    // No entry holds base. The map is not sorted, so every entry must be
+    // checked to find the lowest start inside the range. The gap ends there.
+    gapEnd = end;
+    for (uint32_t i = 0; i < g_savedMap.NumberOfEntries; i++) {
+        if (entries[i].PhysicalBase > base && entries[i].PhysicalBase < gapEnd) {
+            gapEnd = entries[i].PhysicalBase;
+        }
+    }
+
+    piece->Start = base;
+    piece->End = gapEnd;
+    piece->Listing = Arm64BootMemoryVisibilityNone;
+    piece->Type = VBootMemoryType_Reserved;
+    piece->Attributes = 0;
+    return OS_EOK;
 }

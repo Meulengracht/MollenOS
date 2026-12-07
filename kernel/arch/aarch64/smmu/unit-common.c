@@ -158,7 +158,7 @@ ArmSMMUUnitFail(
 }
 
 void
-ArmSMMUUnitStage2Fail(
+ArmSMMUUnitPageTableFail(
     _In_ void*   context,
     _In_ oserr_t status)
 {

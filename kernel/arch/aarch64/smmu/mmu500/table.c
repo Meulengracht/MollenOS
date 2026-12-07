@@ -57,10 +57,10 @@ SMMU500Stage2Initialize(
     _In_ SMMU500Unit_t* unit)
 {
     unit->Stage2.Context = &unit->Common;
-    unit->Stage2.Description = &unit->Common.Description;
+    unit->Stage2.UnitAddress = unit->Common.Description.RegisterBase;
     unit->Stage2.Memory = &unit->Common.Memory;
     unit->Stage2.Barrier = __Stage2Barrier;
-    unit->Stage2.Fail = ArmSMMUUnitStage2Fail;
+    unit->Stage2.Fail = ArmSMMUUnitPageTableFail;
 }
 
 // Return the lowest hardware context bank index that has no assigned space.
@@ -113,7 +113,7 @@ SMMU500SpaceCreate(
     ELEMENT_INIT(&space->Link, 0, space);
     
     // Allocate the top-level stage-2 root page before exposing the space.
-    status = ArmSMMUStage2TableCreate(&space->Table, &unit->Stage2);
+    status = DMAIOMMUPageTableCreate(&space->Table, &unit->Stage2);
     if (status != OS_EOK) {
         kfree(space);
         return status;
@@ -151,7 +151,7 @@ SMMU500SpaceDestroy(
         return;
     }
 
-    status = ArmSMMUStage2TableDestroy(&space->Table);
+    status = DMAIOMMUPageTableDestroy(&space->Table);
     if (status != OS_EOK) {
         return;
     }
@@ -187,7 +187,7 @@ SMMU500MappingPrepare(
     
     // Pre-allocate all directory pages this mapping might need so Install never
     // allocates memory.
-    status = ArmSMMUStage2MappingReserve(
+    status = DMAIOMMUPageTableMappingReserve(
         &space->Table,
         config,
         &mapping->Stage2
@@ -195,7 +195,7 @@ SMMU500MappingPrepare(
     if (status != OS_EOK) {
         // Keep the mapping record alive if spare pages could not be returned to
         // the control pool. That condition fails the unit and keeps RAM pinned.
-        if (!ArmSMMUStage2MappingHoldsPages(&mapping->Stage2)) {
+        if (!DMAIOMMUPageTableMappingHoldsPages(&mapping->Stage2)) {
             kfree(mapping);
         }
         return status;
@@ -272,7 +272,7 @@ SMMU500MappingInstall(
     poll.Unit = space->Unit;
     poll.Deadline = &deadline;
 
-    status = ArmSMMUStage2WriteLeaves(
+    status = DMAIOMMUPageTableWriteLeaves(
         &space->Table,
         &mapping->Stage2,
         __PollWrite,
@@ -313,7 +313,7 @@ __ClearMapping(
     poll.Unit = space->Unit;
     poll.Deadline = deadline;
 
-    status = ArmSMMUStage2ClearLeaves(&space->Table, &mapping->Stage2, __PollClear, &poll);
+    status = DMAIOMMUPageTableClearLeaves(&space->Table, &mapping->Stage2, __PollClear, &poll);
     if (status != OS_EOK) {
         return status;
     }
@@ -408,7 +408,7 @@ SMMU500MappingDestroy(
         return;
     }
 
-    status = ArmSMMUStage2MappingRelease(
+    status = DMAIOMMUPageTableMappingRelease(
         &space->Table,
         &mapping->Stage2
     );

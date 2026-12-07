@@ -207,7 +207,7 @@ SMMU500SyncRun(
 // Build the stage-2 CB_TCR value for this unit:
 // - Bits [18:16]: OutputEncoding (physical output address width from IDR2).
 // - Bits [13:12]: Outer-shareable table walks.
-// - Bits [7:6]:   SL0 starting walk level (2 - RootLevel: 2 for level 0, 1 for level 1).
+// - Bits [7:6]:   SL0 starting walk level (2 - root level: 2 for level 0, 1 for level 1).
 // - Bits [5:0]:   T0SZ = 64 - InputBits (device input address width).
 // - Bits [11:8]:  Match the CPU pool's cache policy (write-back when cached).
 static uint32_t
@@ -218,7 +218,7 @@ __BuildTranslationControl(
 
     tcr = (unit->OutputEncoding << 16) |
           SMMU500_VTCR_OUTER_SHARED |
-          ((2U - unit->Stage2.RootLevel) << 6) | (64U - unit->InputBits);
+          ((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << 6) | (64U - unit->InputBits);
     if (unit->Common.Memory.Allocation.Cached) {
         tcr |= SMMU500_VTCR_CACHE_WB;
     }

@@ -173,7 +173,7 @@ __ReadHardwareLayout(
     unit->Stage2.PhysicalLimit = (1ULL << addressBits[output]) - 1ULL;
     // Walks above 39 bits require 4 levels starting at level 0. Walks up to 39
     // bits use 3 levels starting at level 1.
-    unit->Stage2.RootLevel = unit->InputBits > 39U ? 0U : 1U;
+    unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->InputBits);
     return OS_EOK;
 }
 

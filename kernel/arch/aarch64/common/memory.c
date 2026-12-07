@@ -678,8 +678,10 @@ __DropStaleBootLines(
 /**
  * @brief Prepares the boot memory tables before shared kernel initialization.
  *
- * Uses the kernel's reserved table arena to create the identity and shared
- * roots, and identity maps all loader RAM. Both roots must exist before
+ * Validates the memory map and saves its descriptor for later lookups
+ * (Arm64BootMemorySaveMap). Uses the kernel's reserved table arena to create
+ * the identity and shared roots, and identity maps all loader RAM. Both roots
+ * must exist before
  * that. Then drops old cache lines for boot memory, and
  * enables translation and caches. Initializes the table lock only after
  * normal RAM attributes are available for atomics. Must be entered with the
@@ -688,8 +690,9 @@ __DropStaleBootLines(
  *
  * @param boot Loader-provided boot information containing the physical memory map.
  * @return OS_EOK on success, OS_ENOTSUPPORTED if the MMU is already on or for
- *         unsupported memory settings or ranges, or OS_EOOM if the table
- *         arena runs out while the roots or the boot mappings are built.
+ *         unsupported memory settings or ranges, OS_EINVALPARAMS if the map
+ *         descriptor can't be saved, or OS_EOOM if the table arena runs out
+ *         while the roots or the boot mappings are built.
  */
 oserr_t
 Arm64BootMemoryInitialize(
@@ -712,6 +715,13 @@ Arm64BootMemoryInitialize(
     // included. We have no way of converting a map that uses the old meaning
     // of the memory types, so those are rejected here.
     status = Arm64ValidateBootMemory(boot, ARM64_BOOT_IDENTITY_LIMIT);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // ACPI reads the map long after MachineMemoryInitialize has cleared the
+    // map fields in the boot information, so save the map descriptor now.
+    status = Arm64BootMemorySaveMap(boot);
     if (status != OS_EOK) {
         return status;
     }

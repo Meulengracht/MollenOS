@@ -22,23 +22,21 @@
  * physical RAM address. A 48-bit address is walked across up to four 4 KiB
  * levels (levels 0 through 3), where each 4 KiB table holds 512 64-bit entries
  * indexed by 9 bits of the address. Individual controllers may cap the address
- * width below 48 bits during hardware probing. Register layouts, table walks,
- * and TLB invalidations live in each backend driver.
+ * width below 48 bits during hardware probing. The shared page table builder
+ * (memory/dma/iommu/page-table.c) owns that geometry and the walk, and
+ * stage2-format.c turns these bits into its table format. Register layouts and
+ * TLB invalidations live in each backend driver.
  */
 
 #ifndef __ARM_SMMU_STAGE2_H__
 #define __ARM_SMMU_STAGE2_H__
 
-// Page geometry and level bit shifts for 4 KiB translation granules.
-#define ARM_SMMU_S2_PAGE_SHIFT        12U
-#define ARM_SMMU_S2_PAGE_SIZE         4096U
-#define ARM_SMMU_S2_TABLE_ENTRIES     512U
-#define ARM_SMMU_S2_LEVEL_BITS        9U
+// The 4 KiB granule has levels 0 to 3, and level 3 holds the page entries. A
+// walk with fewer than 4 levels starts at a higher level number.
 #define ARM_SMMU_S2_LEVEL_COUNT       4U
-#define ARM_SMMU_S2_LEVEL0_SHIFT      39U
-#define ARM_SMMU_S2_LEVEL1_SHIFT      30U
-#define ARM_SMMU_S2_LEVEL2_SHIFT      21U
-#define ARM_SMMU_S2_LEVEL3_SHIFT      12U
+
+// Highest device address a 4-level walk translates, and the bits [47:12] of
+// a descriptor that hold the physical address of a table or a page.
 #define ARM_SMMU_S2_ADDRESS_LIMIT     0x0000FFFFFFFFFFFFULL
 #define ARM_SMMU_S2_ADDRESS_MASK      0x0000FFFFFFFFF000ULL
 

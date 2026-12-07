@@ -136,4 +136,105 @@ Arm64BootCacheRanges(
     _In_  const struct VBoot*        boot,
     _Out_ struct Arm64BootCacheRange ranges[ARM64_BOOT_CACHE_RANGE_COUNT]);
 
+/**
+ * Tells whether a range of a physical range lies inside a memory map entry.
+ * NotListed means that no entry holds any byte of the range.
+ */
+enum Arm64BootMemoryVisibility {
+    Arm64BootMemoryVisibilityNone,
+    Arm64BootMemoryVisibilityMemoryMap
+};
+
+/**
+ * One range of a physical range, as Arm64BootMemoryFirstMatch reports it.
+ * Start and End are physical addresses, End is exclusive. When Listing is
+ * Arm64BootMemoryVisibilityMemoryMap, Type and Attributes are copied unchanged from the
+ * memory map entry that holds the piece. Attributes then holds the UEFI
+ * attribute bits (VBOOT_MEMORY_*). When Listing is Arm64BootMemoryVisibilityNone,
+ * Type is VBootMemoryType_Reserved and Attributes is 0, and neither means
+ * anything.
+ */
+struct Arm64BootMemoryRange {
+    uint64_t                       Start;
+    uint64_t                       End;
+    enum Arm64BootMemoryVisibility Listing;
+    enum VBootMemoryType           Type;
+    uint64_t                       Attributes;
+};
+
+/**
+ * @brief Saves where the loader's memory map lies, so the map can be read
+ * after boot.
+ *
+ * Only the map descriptor (address, entry count and entry size) is copied,
+ * the entries are not. MachineMemoryInitialize clears the map fields in
+ * GetMachine()->BootInformation once it has switched address spaces. Code
+ * that reads the map after that (Arm64BootMemoryFirstMatch) uses the saved
+ * descriptor instead. Arm64BootMemoryInitialize calls this once, right after
+ * Arm64ValidateBootMemory accepts the map.
+ *
+ * The entries themselves stay readable for the kernel's lifetime. The map
+ * lies in loader RAM that the map lists as Firmware (see the rule above
+ * VBootMemory in vboot.h). The kernel never hands that RAM to the page
+ * allocator, and the boot identity window keeps it mapped at its physical
+ * address (Arm64RamKernelAddress).
+ *
+ * A map without entries is refused, and the descriptor saved earlier is then
+ * kept. So saving the cleared boot information by mistake can't replace a
+ * good map. Runs with translation disabled during boot, so it does not log.
+ * Takes no locks and allocates nothing.
+ *
+ * @param boot Boot information whose memory map passed Arm64ValidateBootMemory.
+ * @return OS_EOK when the descriptor was saved. OS_EINVALPARAMS if boot is
+ *         NULL, the map has no entries or no address, or the entry size is
+ *         wrong. Nothing is changed on failure.
+ */
+KERNELAPI oserr_t KERNELABI
+Arm64BootMemorySaveMap(
+    _In_ const struct VBoot* boot);
+
+/**
+ * @brief Finds the first piece of the physical range [base, end) and reports
+ * what the saved memory map says about it.
+ *
+ * Reads the map that Arm64BootMemorySaveMap saved. There is no map
+ * parameter, so a caller can't pass the boot information that
+ * MachineMemoryInitialize has cleared.
+ *
+ * If a memory map entry holds base, the piece runs from base to the end of
+ * that entry, or to end if the entry runs past it. The piece is then reported
+ * with the type and attribute word of that entry. If no entry holds base, the
+ * piece is the unlisted gap from base up to the lowest entry start that lies
+ * inside the range, or up to end if no entry starts inside it.
+ *
+ * To walk a whole range, call this again with base set to the End of the
+ * piece just returned, until End reaches end. Two pieces next to each other
+ * may have the same type and attributes, as the map can split one region over
+ * several entries. Whether the pieces can share one mapping is up to the
+ * caller.
+ *
+ * The saved map passed Arm64ValidateBootMemory. The lookup relies on three
+ * things that check guarantees. Entries never overlap, so at most one entry
+ * holds base. Every entry has a nonzero length. No entry end overflows. The
+ * check does not sort the map or require page alignment (only Available and
+ * DevicePool entries must be page aligned), so the lookup handles entries in
+ * any order and of any size. Each call walks the whole map, at most twice.
+ *
+ * Takes no locks, allocates nothing and does not write to the map. Invalid
+ * input is logged. A lookup before the map is saved is not logged, the
+ * caller decides what to report.
+ *
+ * @param base  Physical start address of the range.
+ * @param end   Physical end address of the range (exclusive). Must be above base.
+ * @param piece Receives the first piece of the range. Untouched on error.
+ * @return OS_EOK when piece was filled. OS_ENOENT if no map has been saved
+ *         yet. OS_EINVALPARAMS if piece is NULL, the range is empty or end is
+ *         below base (for example after an overflow).
+ */
+KERNELAPI oserr_t KERNELABI
+Arm64BootMemoryFirstMatch(
+    _In_  uint64_t                     base,
+    _In_  uint64_t                     end,
+    _Out_ struct Arm64BootMemoryRange* piece);
+
 #endif //!__ARM64_BOOT_MEMORY_H__

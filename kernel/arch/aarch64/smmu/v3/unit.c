@@ -170,13 +170,14 @@ __ProbeHardware(
         return status;
     }
 
-    // The shared stage-2 page-table code handles up to 48-bit addresses (level 0
-    // for 40..48 bits, level 1 for 32..39 bits), so 52-bit hardware runs at 48.
+    // The stage 2 table format handles up to 48-bit addresses (4 levels from
+    // level 0 for 40..48 bits, 3 levels from level 1 for 32..39 bits), so
+    // 52-bit hardware runs at 48.
     unit->AddressEncoding = outputAddressEncoding > 5U ? 5U : outputAddressEncoding;
     unit->AddressBits = addressBits[unit->AddressEncoding];
     unit->Stage2.AddressLimit = (1ULL << unit->AddressBits) - 1ULL;
     unit->Stage2.PhysicalLimit = unit->Stage2.AddressLimit;
-    unit->Stage2.RootLevel = unit->AddressBits > 39U ? 0U : 1U;
+    unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->AddressBits);
     unit->VMIDCount = (id0 & SMMUV3_IDR0_VMID16) != 0 ? 65536U : 256U;
     unit->ATSSupported = (id0 & SMMUV3_IDR0_ATS) != 0;
     return OS_EOK;

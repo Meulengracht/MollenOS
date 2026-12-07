@@ -162,13 +162,13 @@ ArmSMMUUnitFail(
     _In_ oserr_t              status);
 
 /**
- * @brief Stage-2 table failure callback wired into ArmSMMUStage2Unit_t.
+ * @brief Fail hook of the page table builder (DMAIOMMUPageTableConfig_t.Fail).
  *
  * @param context Pointer to the unit's ArmSMMUUnitCommon_t.
- * @param status  Failure status reported by the shared page-table code.
+ * @param status  Failure status reported by the page table builder.
  */
 KERNELABI void KERNELAPI
-ArmSMMUUnitStage2Fail(
+ArmSMMUUnitPageTableFail(
     _In_ void*   context,
     _In_ oserr_t status);
 

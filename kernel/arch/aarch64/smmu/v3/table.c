@@ -65,10 +65,10 @@ SMMUv3Stage2Initialize(
     _In_ SMMUv3Unit_t* unit)
 {
     unit->Stage2.Context = &unit->Common;
-    unit->Stage2.Description = &unit->Common.Description;
+    unit->Stage2.UnitAddress = unit->Common.Description.RegisterBase;
     unit->Stage2.Memory = &unit->Common.Memory;
     unit->Stage2.Barrier = __Stage2Barrier;
-    unit->Stage2.Fail = ArmSMMUUnitStage2Fail;
+    unit->Stage2.Fail = ArmSMMUUnitPageTableFail;
 }
 
 oserr_t
@@ -104,7 +104,7 @@ SMMUv3SpaceCreate(
     space->VMID = vmid;
     ELEMENT_INIT(&space->Link, 0, space);
 
-    status = ArmSMMUStage2TableCreate(&space->Table, &unit->Stage2);
+    status = DMAIOMMUPageTableCreate(&space->Table, &unit->Stage2);
     if (status != OS_EOK) {
         ERROR("SMMUv3SpaceCreate: creating page table for VMID %u at %llx failed: %u",
               vmid, unit->Common.Description.RegisterBase, status);
@@ -144,7 +144,7 @@ SMMUv3SpaceDestroy(
         return;
     }
 
-    status = ArmSMMUStage2TableDestroy(&space->Table);
+    status = DMAIOMMUPageTableDestroy(&space->Table);
     if (status != OS_EOK) {
         ERROR("SMMUv3SpaceDestroy: freeing page tables for VMID %u at %llx failed: %u",
               space->VMID, unit->Common.Description.RegisterBase, status);
@@ -184,14 +184,14 @@ SMMUv3MappingPrepare(
     
     // Pre-allocate all worst-case intermediate directory pages now so later
     // Install calls write entries directly without risking out-of-memory errors.
-    status = ArmSMMUStage2MappingReserve(&space->Table, config, &mapping->Stage2);
+    status = DMAIOMMUPageTableMappingReserve(&space->Table, config, &mapping->Stage2);
     if (status != OS_EOK) {
         ERROR("SMMUv3MappingPrepare: reserving page tables for VMID %u at %llx failed: %u",
               space->VMID, space->Unit->Common.Description.RegisterBase, status);
         
         // If freeing leftover spare pages failed, keep mapping allocated so
         // those pool entries are not leaked before unit teardown.
-        if (!ArmSMMUStage2MappingHoldsPages(&mapping->Stage2)) {
+        if (!DMAIOMMUPageTableMappingHoldsPages(&mapping->Stage2)) {
             kfree(mapping);
         }
         return status;
@@ -260,7 +260,7 @@ SMMUv3MappingInstall(
     poll.Unit = space->Unit;
     poll.Deadline = &deadline;
 
-    status = ArmSMMUStage2WriteLeaves(
+    status = DMAIOMMUPageTableWriteLeaves(
         &space->Table,
         &mapping->Stage2,
         __PollTableWrite,
@@ -302,7 +302,7 @@ __ClearMapping(
     poll.Unit = space->Unit;
     poll.Deadline = deadline;
 
-    status = ArmSMMUStage2ClearLeaves(&space->Table, &mapping->Stage2, __PollTableClear, &poll);
+    status = DMAIOMMUPageTableClearLeaves(&space->Table, &mapping->Stage2, __PollTableClear, &poll);
     if (status != OS_EOK) {
         return status;
     }
@@ -387,7 +387,7 @@ SMMUv3MappingDestroy(
         return;
     }
     
-    status = ArmSMMUStage2MappingRelease(&space->Table, &mapping->Stage2);
+    status = DMAIOMMUPageTableMappingRelease(&space->Table, &mapping->Stage2);
     if (status != OS_EOK) {
         ERROR("SMMUv3MappingDestroy: freeing mapping for VMID %u at %llx failed: %u",
               space->VMID, space->Unit->Common.Description.RegisterBase, status);

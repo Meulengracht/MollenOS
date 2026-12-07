@@ -167,7 +167,7 @@
 #define SMMUV3_STE_VTCR_SHIFT      32U               // Bit offset of S2VTCR fields inside STE word 2.
 
 // Stage-2 translation control (S2VTCR) fields embedded in each STE.
-#define SMMUV3_VTCR_SL0_SHIFT      6U                // Starting walk level (2 - RootLevel: 2 for L0, 1 for L1).
+#define SMMUV3_VTCR_SL0_SHIFT      6U                // Starting walk level (2 - root level: 2 for L0, 1 for L1).
 #define SMMUV3_VTCR_CACHE_WB       ((1U << 8) | (1U << 10)) // Inner and outer write-back cacheability for table walks.
 #define SMMUV3_VTCR_OUTER_SHARED   (2U << 12)        // Outer-shareable memory attribute for table walks.
 #define SMMUV3_VTCR_PS_SHIFT       16U               // Physical output address size encoding (matches IDR5.OAS).

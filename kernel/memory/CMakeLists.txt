@@ -39,6 +39,7 @@ add_kernel_library (vali-core-memory ""
     dma/iommu-faults.c
     dma/iommu/deadline.c
     dma/iommu/memory.c
+    dma/iommu/page-table.c
 
     dma/manager.c
     dma/domain.c

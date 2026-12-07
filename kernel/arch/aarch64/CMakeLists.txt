@@ -32,11 +32,9 @@ set (AARCH64_SOURCES
     common/output.c
     common/uart-pl011.c
 
-    smmu/deadline.c
     smmu/discovery.c
     smmu/iommu.c
-    smmu/memory.c
-    smmu/stage2-table.c
+    smmu/stage2-format.c
     smmu/unit-common.c
     smmu/v3/unit.c
     smmu/v3/queue.c

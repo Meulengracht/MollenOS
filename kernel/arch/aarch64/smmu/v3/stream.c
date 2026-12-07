@@ -438,7 +438,7 @@ __WriteTranslationFields(
     // translation settings: S2S=0 disables transaction stalling, S2R=1 logs
     // faults to the event ring, and ATS/hardware dirty-access flags stay off.
     control = (64U - unit->AddressBits) |
-              ((2U - unit->Stage2.RootLevel) << SMMUV3_VTCR_SL0_SHIFT) |
+              ((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << SMMUV3_VTCR_SL0_SHIFT) |
               SMMUV3_VTCR_OUTER_SHARED | (unit->AddressEncoding << SMMUV3_VTCR_PS_SHIFT);
     if (unit->Common.Memory.Allocation.Cached) {
         control |= SMMUV3_VTCR_CACHE_WB;

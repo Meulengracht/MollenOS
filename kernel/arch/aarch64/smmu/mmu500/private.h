@@ -24,11 +24,11 @@
 #define __ARM_SMMU500_PRIVATE_H__
 
 #include "smmu500.h"
-#include "../stage2.h"
-#include "../stage2-table.h"
+#include "../stage2-format.h"
 #include "../unit-common.h"
 #include "../../../../memory/dma/iommu/deadline.h"
 #include "../../../../memory/dma/iommu/memory.h"
+#include "../../../../memory/dma/iommu/page-table.h"
 #include "registers.h"
 #include <ds/list.h>
 #include <stdatomic.h>
@@ -113,7 +113,7 @@ struct SMMU500Unit {
     uint32_t                       OutputEncoding;  // Encoded physical address width written into VTCR.
     SMMU500Context_t*              Contexts;        // Array of ContextCount bank tracking records.
     SMMU500StreamSlot_t*           Slots;           // Array of SlotCount stream slot tracking records.
-    ArmSMMUStage2Unit_t            Stage2;          // Hooks and limits passed to shared stage-2 table code.
+    DMAIOMMUPageTableConfig_t      Stage2;          // Hooks, format and limits for the shared page table builder.
     uint64_t                       SyncsSubmitted;  // Monotonic count of TLBGSYNC requests issued.
     uint64_t                       SyncsCompleted;  // Monotonic count of TLBGSYNC requests observed idle.
     SMMU500Sync_t                  StartupSync;     // Saved TLB sync state used at the end of startup.
@@ -173,7 +173,7 @@ struct SMMU500Space {
     element_t                   Link;            // Entry in Common.Spaces list.
     SMMU500Unit_t*              Unit;            // Parent MMU-500 unit.
     uint32_t                    Bank;            // Assigned hardware context bank index.
-    ArmSMMUStage2Table_t        Table;           // Stage-2 page table for this space.
+    DMAIOMMUPageTable_t         Table;           // Stage-2 page table for this space.
     bool                        HasConnection;   // True while a hardware ID connection is attached.
     enum SMMU500ContextProgress ContextProgress; // Current enable/disable state of Bank.
     SMMU500Sync_t               ContextSync;     // Saved TLB sync for enabling or disabling Bank.
@@ -213,9 +213,9 @@ enum SMMU500MappingPhase {
  * both installation and removal retries.
  */
 typedef struct SMMU500Mapping {
-    ArmSMMUStage2Mapping_t   Stage2;
-    enum SMMU500MappingPhase Phase;
-    SMMU500Sync_t            Sync;
+    DMAIOMMUPageTableMapping_t Stage2;
+    enum SMMU500MappingPhase   Phase;
+    SMMU500Sync_t              Sync;
 } SMMU500Mapping_t;
 
 // Resumable lifecycle state for connecting a space's device Stream IDs.
@@ -429,10 +429,10 @@ SMMU500SlotSetFault(
     _In_ uint32_t       slot);
 
 /**
- * @brief Connects the shared stage-2 page-table hooks to this MMU-500 unit.
+ * @brief Connects the hooks of the shared page table builder to this MMU-500 unit.
  *
  * Call once after zeroing unit and copying Common.Description. Hardware probing
- * fills in RootLevel, AddressLimit, and PhysicalLimit afterward.
+ * fills in Format, AddressLimit, and PhysicalLimit afterward.
  *
  * @param unit MMU-500 unit to configure.
  */
