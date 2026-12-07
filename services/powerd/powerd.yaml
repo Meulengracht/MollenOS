@@ -1,0 +1,10 @@
+service:
+  # power-control lets the service make the power system call, and it is what
+  # filed and deviced check before they shut down. Only powerd has it.
+  capabilities:
+    - power-control
+
+  # The service API path, for other instances to expect connection through.
+  # These API paths are registered upon startup of the service, and allows an
+  # easy way to recognize system services.
+  path: /service/power
