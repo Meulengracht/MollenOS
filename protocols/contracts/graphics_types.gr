@@ -92,6 +92,8 @@ struct GraphicsJobLimits {
     uint32 MaxDependencies;
 }
 
+// PendingUses: pending jobs that use the buffer, session jobs included,
+// plus one while the service has CPU access to it.
 struct GraphicsBufferInfo {
     uint64 Size;
     uint32 PendingUses;

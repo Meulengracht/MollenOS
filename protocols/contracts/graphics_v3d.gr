@@ -2,48 +2,167 @@
 import "graphics_types"
 namespace ctt
 
-// Hardware facts used by Mesa's packet and shader selection. These fields do not
-// promise that the service implements every operation supported by the silicon.
+// Which V3D GPU the service drives, and what the service does with it.
+//
+// The seven register values are hardware facts. The service passes them on as
+// the GPU reports them, and the client decodes them itself. Each one answers
+// the DRM_V3D_PARAM_V3D_* question of the same name. What Mesa's V3D driver
+// reads (v3d_get_device_info in src/broadcom/common/v3d_device_info.c):
+//   UifConfig    UIFCFG. Not read.
+//   HubIdent1    HUB_IDENT1. Not read.
+//   HubIdent2    HUB_IDENT2. Not read.
+//   HubIdent3    HUB_IDENT3. The revision (bits 8 to 15) and the
+//                compatibility revision (bits 16 to 23).
+//   Core0Ident0  CORE0_IDENT0. The major version (bits 24 to 31).
+//   Core0Ident1  CORE0_IDENT1. The minor version (bits 0 to 3), the number of
+//                slices (bits 4 to 7), the QPUs in each slice (bits 8 to 11)
+//                and the VPM size in units of 8 KiB (bits 28 to 31).
+//   Core0Ident2  CORE0_IDENT2. Not read.
+//
+// Features tells what the service implements, apart from what the GPU can do.
+// A clear bit means the service does not support it. Each bit after the first
+// answers one DRM_V3D_PARAM_* question, used by Mesa where noted
+// (src/gallium/drivers/v3d/v3d_screen.c unless named otherwise):
+//   bit 0  command list jobs, submit_cl below.
+//   bit 1  SUPPORTS_TFU, texture formatting jobs. Mesa: generate_mipmap.
+//   bit 2  SUPPORTS_CSD, compute jobs. Mesa: has_csd, compute shaders.
+//   bit 3  SUPPORTS_CACHE_FLUSH, the cache flush flag of a command list.
+//          Mesa: has_cache_flush, shader storage and images in fragment
+//          shaders.
+//   bit 4  SUPPORTS_PERFMON, performance counters, and MAX_PERF_COUNTERS.
+//          Mesa: has_perfmon.
+//   bit 5  SUPPORTS_MULTISYNC_EXT. Mesa: has_multisync.
+//   bit 6  SUPPORTS_CPU_QUEUE, CPU jobs. Mesa: has_cpu_queue, time queries.
+//   bit 7  SUPPORTS_SUPER_PAGES. Not read.
+//   bit 8  GLOBAL_RESET_COUNTER and CONTEXT_RESET_COUNTER. Mesa: device
+//          reset status (v3d_context.c, v3d_device_info.c).
+//   bit 9  session jobs, Flags bit 0 of submit_cl. Not a DRM parameter.
+// Version 1 sets bit 0, and bit 9 only when the hardware can run session jobs.
 struct GraphicsV3dInfo {
-    uint32 Version;
-    uint32 Revision;
-    uint32 CompatibilityRevision;
-    uint32 QpuCount;
-    uint32 VpmBytes;
-    uint32 CommandReadAheadBytes;
+    uint32 UifConfig;
+    uint32 HubIdent1;
+    uint32 HubIdent2;
+    uint32 HubIdent3;
+    uint32 Core0Ident0;
+    uint32 Core0Ident1;
+    uint32 Core0Ident2;
+    uint64 Features;
 }
 
-// Access is one of the common job modes: read=1, write=2, overwrite=3. It
-// describes dependencies, not permission to bypass a restricted mapping. The
-// common core merges accesses that reach the same buffer.
+// One GPU mapping a job uses. Mode is a common job mode: 1 read, 2 write,
+// 3 overwrite. It tells the service how to order the job against other jobs
+// that use the same buffer. The service merges accesses that reach the same
+// buffer, as in every job.
 struct GraphicsV3dAccess {
     GraphicsObjectRef Mapping;
-    uint32 Access;
+    uint32 Mode;
 }
 
-// Draft CL extension v1. Locations use checked mapping ranges; packet contents
-// still use the stable GPU addresses returned when mappings are created.
-// An empty BCL has a zero reference and zero length. RCL and tile ranges are
-// mandatory. An enabled v1 implementation must enforce limits of 64 accesses
-// and 16 input completions before admission. The foundation only decodes within
-// Gracht's message-size bounds and rejects the unavailable extension.
+// A GPU address, named by the mapping that holds it and the offset into that
+// mapping. All zero means the position is not there.
+struct GraphicsV3dPosition {
+    GraphicsObjectRef Mapping;
+    uint64 Offset;
+}
+
+// A command list job, version 1. It is one job of the service: it waits for
+// what it depends on, then the GPU runs the binning list and then the
+// rendering list, and then the job's completion ends.
+//
+// Memory is named by mapping, never by GPU address. A client turns each GPU
+// address into the mapping that holds it and the offset into that mapping.
+//
+// A command list is given by where it starts and where it ends. The GPU reads
+// commands from the start until it reaches the end, and follows the branches
+// in the list on the way. Mesa branches into a new buffer when a list grows,
+// so the start and the end may lie in different mappings. A list is absent
+// when both its positions are all zero.
+//
+//   BinningStart, BinningEnd      bcl_start and bcl_end. Absent when the job
+//                                 has no binning list (bcl_start equal to
+//                                 bcl_end).
+//   RenderingStart, RenderingEnd  rcl_start and rcl_end. Required.
+//   TileAllocation  The memory the binner fills with tile lists: qma, with
+//                   length qms. Required with a binning list, absent without.
+//   TileState       The tile state array the binner writes, starting at qts.
+//                   The DRM structure has no length for it. Give the size of
+//                   the array (Mesa: the size of its tile state buffer).
+//                   Required with a binning list, absent without.
+//   Accesses        Every mapping the job uses: the command lists, the tile
+//                   memory and everything the command lists reach, such as
+//                   shaders, uniforms, textures and render targets. Each entry
+//                   must name a mapping. At least 1 entry, and none for a
+//                   session job.
+//   BinningDependencies    Completions to wait for before binning
+//                          (in_sync_bcl).
+//   RenderingDependencies  Completions to wait for before rendering
+//                          (in_sync_rcl). The service waits for both lists
+//                          before the job starts. Together they hold at most
+//                          get_job_limits MaxDependencies entries.
+//   Flags           Bit 0 makes the job a session job. Every other bit must
+//                   be zero. A service without feature bit 9 refuses bit 0.
+//
+// The rules for each list and range:
+//   - An end names the mapping that holds the last command, and the offset
+//     just after it. So its Offset is at least 1, and the last command lies
+//     inside that mapping. When the start and the end name the same mapping,
+//     the end lies after the start.
+//   - The first command, the last command and each tile range lie inside a
+//     mapping that an access of the job names, with a mode that allows what
+//     the GPU does there: read or write for the command lists, which the GPU
+//     reads, and write for the tile ranges, which the GPU writes.
+//     For a session job they lie inside a mapping of the session whose
+//     reference still resolves.
+//   - Every address and every end fits in 32 bits (at most 0xFFFFFFFF), as
+//     V3D takes 32-bit addresses.
+// The service does not read the command lists, so it cannot check the
+// addresses inside them. Name every buffer they reach in Accesses, or send a
+// session job.
+//
+// A session job names no buffers. It counts as a writer of every buffer
+// that has a GPU mapping in the session when the job is accepted, and only
+// of those. A mapping whose reference no longer resolves does not count.
+// It starts after every earlier job of the session has ended, and every
+// later job of the session starts after it has ended. It keeps those
+// mappings and their buffers until it ends, and wait_buffer counts it for
+// them. A failed session job marks no buffer contents invalid, and a failed
+// earlier writer of a buffer does not make a session job fail. Only an
+// explicit dependency on its completion passes a failure on. While the
+// service itself has CPU access to any buffer of the session, mapped or
+// not, the job is refused with EBUSY. The service takes no CPU or device
+// access step for each buffer of a session job: the client must not touch
+// a buffer through its own view while such a job may use it. Wait for the
+// buffer (wait_buffer) before mapping it for the CPU.
 struct GraphicsV3dCommandList {
-    GraphicsMappingRange Binning;
-    GraphicsMappingRange Rendering;
+    GraphicsV3dPosition BinningStart;
+    GraphicsV3dPosition BinningEnd;
+    GraphicsV3dPosition RenderingStart;
+    GraphicsV3dPosition RenderingEnd;
     GraphicsMappingRange TileAllocation;
     GraphicsMappingRange TileState;
     GraphicsV3dAccess[] Accesses;
-    GraphicsObjectRef[] Dependencies;
+    GraphicsObjectRef[] BinningDependencies;
+    GraphicsObjectRef[] RenderingDependencies;
     uint32 Flags;
 }
 
 /**
- * Draft hardware extension, compiled here to validate the interface boundary.
- * The foundation advertises ExtensionVersion=0 and rejects every operation.
- * Enabling v1 requires memory, admission, completion and hardware validation.
- * A future successful submit reply means accepted work, not GPU completion.
+ * V3D extension, version 1. get_device reports ExtensionVersion 1 and the V3D
+ * backend when the service has it. A service without it reports version 0
+ * and answers both operations with ENOTSUPPORTED after checking the session.
+ * Version must be 1, or the operation returns ENOTSUPPORTED after the session
+ * check. All outputs are zero on error.
  */
 service graphics_v3d : message {
     func describe_gpu(GraphicsSessionRef Session, uint32 Version) : (oserr_t Status, GraphicsV3dInfo Info) = 1;
+
+    // Submits one command list job. It follows the common job rules of
+    // graphics.gr: RequestId, the retry rules, the order of jobs in a context
+    // and between buffers, and get_job_limits. A retry must repeat every field
+    // of Commands, Flags included. A retry in the other form returns
+    // EPROTOCOL, like any other changed retry. A request that breaks a
+    // rule above returns EINVALPARAMS, uses no RequestId and leaves nothing
+    // behind. Success means the job was accepted, not that it ran. Wait for
+    // the completion with wait_completion.
     func submit_cl(GraphicsSessionRef Session, uint32 Version, GraphicsObjectRef Context, uint64 RequestId, GraphicsV3dCommandList Commands) : (oserr_t Status, GraphicsObjectRef Completion) = 2;
 }

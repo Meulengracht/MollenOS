@@ -64,6 +64,9 @@ service graphics : message {
     // follow the retry rules of create_context, and a retry must repeat every
     // access, mode and dependency in the same order. A job keeps every buffer
     // and mapping it names until it ends, also after they are released.
+    // A typed extension may also offer session jobs, which name no buffers
+    // and count as writers of every buffer with a live mapping (see
+    // graphics_v3d.gr).
 
     // Poll is nonblocking: EINPROGRESS leaves work running and Result zero.
     // EOK means stopped access; Result separately reports success/job failure.
@@ -144,8 +147,23 @@ service graphics : message {
     func wait_completion(GraphicsSessionRef Session, GraphicsObjectRef Completion, uint64 Deadline) : (oserr_t Status, oserr_t Result) = 19;
 
     // Status EOK means no accepted job uses the buffer: every job that names
-    // it, directly or through a mapping, has ended. A job accepted while the
+    // it, directly or through a mapping, and every session job accepted while
+    // it had a mapping, has ended. A job accepted while the
     // wait is pending also counts. This is the check before reading back or
     // reusing a buffer. ETIMEOUT means the deadline passed first.
     func wait_buffer(GraphicsSessionRef Session, GraphicsObjectRef Buffer, uint64 Deadline) : (oserr_t Status) = 20;
+
+    // Status EOK means no job of the session that was accepted with a request
+    // ID at or below RequestId is still pending. A failed job has ended too,
+    // and no result is reported. Jobs with a higher request ID do not count,
+    // also while they are pending, and releasing a completion changes
+    // nothing. A client that keeps, for each buffer, the request ID of the
+    // last job that used it can ask about that job without holding its
+    // completion, so the wait keeps no job slot taken. RequestId must not be
+    // zero, and must not be above the request ID of the newest accepted job,
+    // otherwise EINVALPARAMS: a job accepted later with that ID would not be
+    // covered by the answer. ETIMEOUT means the deadline passed first. The
+    // other answers and the early ends are those of wait_buffer. Closing the
+    // session ends a pending wait with ENOENT.
+    func wait_jobs(GraphicsSessionRef Session, uint64 RequestId, uint64 Deadline) : (oserr_t Status) = 21;
 }
