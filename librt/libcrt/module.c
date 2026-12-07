@@ -26,6 +26,7 @@
 #include <internal/_utils.h>
 #include <os/usched/xunit.h>
 #include <os/usched/job.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ioset.h>
@@ -36,6 +37,24 @@ struct __ModuleOptions {
     uuid_t ID;
 };
 
+/**
+ * Where the module is in its life. A module runs until it is stopped, which
+ * runs its OnUnload. Two paths stop it: the driver contract's stop request
+ * during a system shutdown (module-stop.c), and exit(), through atexit and
+ * at_quick_exit. Only the first of them runs OnUnload.
+ */
+enum __ModuleState {
+    // OnLoad has run, or is running. Requests and events are handled.
+    __MODULE_RUNNING = 0,
+    // OnUnload is running. Requests and events are still handled, as the
+    // teardown of a driver may need its interrupts and the answers to its
+    // own requests.
+    __MODULE_STOPPING,
+    // OnUnload has finished. The event loop ends at its next event, so no
+    // request and no event reaches the driver any more.
+    __MODULE_STOPPED
+};
+
 // Module Interface
 extern oserr_t OnLoad(void);
 extern void    OnUnload(void);
@@ -43,6 +62,7 @@ extern oserr_t OnEvent(struct ioset_event* event);
 
 static gracht_server_t*         g_server        = NULL;
 static struct gracht_link_vali* g_serverLink    = NULL;
+static _Atomic(int)             g_moduleState   = __MODULE_RUNNING;
 
 extern void   __crt_initialize(thread_storage_t* threadStorage, int isPhoenix);
 extern char** __crt_argv(int* argcOut);
@@ -65,6 +85,45 @@ gracht_server_t* __crt_get_module_server(void)
 void __crt_module_set_send_timeout(uint32_t milliseconds)
 {
     gracht_link_vali_set_send_timeout(g_serverLink, milliseconds);
+}
+
+/**
+ * Stops the module by running OnUnload, unless that has run already. The
+ * state is moved from running to stopping with one atomic step, so OnUnload
+ * runs at most once, whichever path calls this first. Returns OS_EOK when
+ * this call ran OnUnload or it had finished before, and OS_EBUSY while
+ * another call is running it.
+ */
+oserr_t __crt_module_stop(void)
+{
+    int expected = __MODULE_RUNNING;
+
+    if (!atomic_compare_exchange_strong(&g_moduleState, &expected, __MODULE_STOPPING)) {
+        if (expected == __MODULE_STOPPING) {
+            TRACE("__crt_module_stop the module is stopping already");
+            return OS_EBUSY;
+        }
+        TRACE("__crt_module_stop the module was stopped before");
+        return OS_EOK;
+    }
+
+    OnUnload();
+    atomic_store(&g_moduleState, __MODULE_STOPPED);
+    return OS_EOK;
+}
+
+// atexit and at_quick_exit take a function without a result.
+static void
+__ModuleUnloadAtExit(void)
+{
+    (void)__crt_module_stop();
+}
+
+// The event loop checks this before it hands an event to the driver.
+static bool
+__ModuleStopped(void)
+{
+    return atomic_load(&g_moduleState) == __MODULE_STOPPED;
 }
 
 static void
@@ -110,8 +169,12 @@ __ModuleMain(
     if (OnLoad() != OS_EOK) {
         exit(-2001);
     }
-    atexit(OnUnload);
-    at_quick_exit(OnUnload);
+    if (atexit(__ModuleUnloadAtExit) != 0) {
+        ERROR("__ModuleMain failed to register the unload for exit");
+    }
+    if (at_quick_exit(__ModuleUnloadAtExit) != 0) {
+        ERROR("__ModuleMain failed to register the unload for quick_exit");
+    }
 
     // Notify the devicemanager of our successful startup
     if (moduleOptions.ID != UUID_INVALID) {
@@ -175,6 +238,15 @@ __StartGrachtServer(
     while (usched_is_cancelled(cancellationToken) == false) {
         int num_events = ioset_wait(config.set_descriptor, &events[0], 8, NULL);
         for (int i = 0; i < num_events; i++) {
+            // A stopped driver has released what its requests and events
+            // use. The loop ends without reading the event. Events that keep
+            // coming are then never read, as nothing waits for them, and the
+            // module stays idle until the machine is turned off.
+            if (__ModuleStopped()) {
+                TRACE("__StartGrachtServer the module is stopped, the event loop ends");
+                return;
+            }
+
             if (events[i].data.iod == gracht_client_iod(GetGrachtClient())) {
                 gracht_client_wait_message(GetGrachtClient(), NULL, 0);
             } else {

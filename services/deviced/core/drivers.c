@@ -84,6 +84,12 @@ static uuid_t            g_driverId = 1;
 static struct usched_mtx g_startedDriversLock;
 static list_t            g_startedDrivers = LIST_INIT;
 
+// The system shutdown, protected by g_driversLock. Once it has started, no
+// driver process is started any more. g_refusedStarts counts the drivers that
+// were not started because of it, so only the first is logged as a warning.
+static enum DmShutdownState g_shutdownState = DmShutdownNone;
+static unsigned int         g_refusedStarts;
+
 // Job entry for DmRamdiskDiscover. A job function takes two pointers, so the
 // discovery function is not queued directly.
 static void
@@ -359,6 +365,21 @@ DmDriverFind(
     }
 
     if (selected->State == DmDriverState_NOTLOADED) {
+        // The drivers are being stopped for a system shutdown. A driver
+        // started now would never be asked to stop.
+        if (g_shutdownState != DmShutdownNone) {
+            g_refusedStarts++;
+            if (g_refusedStarts == 1) {
+                WARNING("DmDriverFind: driver %u for device %u is not started, the system is shutting down",
+                        selected->Id, deviceId);
+            } else {
+                TRACE("DmDriverFind: driver %u for device %u is not started (refusal %u)",
+                      selected->Id, deviceId, g_refusedStarts);
+            }
+            status = OS_EBUSY;
+            goto error;
+        }
+
         status = __SpawnDriver(selected);
         if (status != OS_EOK) {
             WARNING("DmDriverFind: starting driver %u for device %u failed: %u",
@@ -543,4 +564,71 @@ DmHandleNotify(
 
 exit:
     usched_mtx_unlock(&g_driversLock);
+}
+
+enum DmShutdownState
+DmDriversShutdownBegin(void)
+{
+    enum DmShutdownState found;
+
+    // DmDriverFind reads the state under the same lock, so no driver is
+    // started once this returns.
+    usched_mtx_lock(&g_driversLock);
+    found = g_shutdownState;
+    if (found == DmShutdownNone) {
+        g_shutdownState = DmShutdownRunning;
+    }
+    usched_mtx_unlock(&g_driversLock);
+    return found;
+}
+
+void
+DmDriversShutdownDone(void)
+{
+    usched_mtx_lock(&g_driversLock);
+    g_shutdownState = DmShutdownDone;
+    usched_mtx_unlock(&g_driversLock);
+}
+
+oserr_t
+DmDriversListStarted(
+    _Out_ struct DmStartedDriver** driversOut,
+    _Out_ uint32_t*                countOut)
+{
+    struct DmStartedDriver* drivers;
+    struct __DmDriver*      driver;
+    uint32_t                count;
+    uint32_t                index = 0;
+
+    *driversOut = NULL;
+    *countOut = 0;
+
+    // Handle and Path of a listed driver never change, and the entry is never
+    // freed, so copying them under this lock alone is enough.
+    usched_mtx_lock(&g_startedDriversLock);
+    count = (uint32_t)list_count(&g_startedDrivers);
+    if (count == 0) {
+        usched_mtx_unlock(&g_startedDriversLock);
+        return OS_EOK;
+    }
+
+    drivers = calloc(count, sizeof(struct DmStartedDriver));
+    if (drivers == NULL) {
+        usched_mtx_unlock(&g_startedDriversLock);
+        ERROR("DmDriversListStarted: failed to allocate the list of %u drivers", count);
+        return OS_EOOM;
+    }
+
+    foreach (i, &g_startedDrivers) {
+        driver = i->value;
+        drivers[index].Id     = driver->Id;
+        drivers[index].Handle = driver->Handle;
+        drivers[index].Path   = driver->Path;
+        index++;
+    }
+    usched_mtx_unlock(&g_startedDriversLock);
+
+    *driversOut = drivers;
+    *countOut = count;
+    return OS_EOK;
 }

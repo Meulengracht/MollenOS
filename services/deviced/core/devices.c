@@ -80,6 +80,44 @@ DmDeviceFindLocked(
     return result;
 }
 
+void
+DmDevicesDriverLinks(
+    _In_ DmDriverLinkFn link,
+    _In_ void*          context)
+{
+    DmDevice_t* device;
+    DmDevice_t* parent;
+    uuid_t      parentId;
+    size_t      steps;
+    size_t      limit;
+
+    usched_mtx_lock(&g_dmDevicesLock);
+
+    // A parent is registered before its children, so a parent chain never
+    // loops. The walk is still bounded by the number of devices, so a broken
+    // registry cannot keep it going.
+    limit = (size_t)list_count(&g_devices);
+    foreach (i, &g_devices) {
+        device = i->value;
+        if (device->DriverId == UUID_INVALID) {
+            continue;
+        }
+
+        parentId = device->Device->ParentId;
+        for (steps = 0; parentId != UUID_INVALID && steps < limit; steps++) {
+            parent = DmDeviceFindLocked(parentId);
+            if (parent == NULL) {
+                break;
+            }
+
+            if (parent->DriverId != UUID_INVALID && parent->DriverId != device->DriverId) {
+                link(context, device->DriverId, parent->DriverId);
+            }
+            parentId = parent->Device->ParentId;
+        }
+    }
+    usched_mtx_unlock(&g_dmDevicesLock);
+}
 
 oserr_t
 DmDevicesRegister(

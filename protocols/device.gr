@@ -21,4 +21,22 @@ service device : message {
     
     event protocol_device : (uuid_t deviceId, uuid_t driverId, uint8 protocolId) = 8;
     event device_update : (uuid_t deviceId, bool connected) = 9;
+
+    // The second step of a system shutdown, after filed has unmounted every
+    // filesystem. deviced starts no new driver from then on, and asks every
+    // started driver to stop its hardware (ctt_driver stop): the drivers of
+    // child devices before the drivers of their parents, and the drivers of
+    // GPIO and clock controllers last. Each driver has 30 seconds to answer,
+    // and all of them together 120 seconds. A driver that does not answer in
+    // time is logged and the next one is asked. Only a caller with the
+    // POWER_CONTROL capability may ask, which is the power service.
+    // Results:
+    //   OS_EOK          every driver stopped, or a shutdown finished before.
+    //   OS_EBUSY        a shutdown is running.
+    //   OS_EPERMISSIONS the caller does not hold POWER_CONTROL.
+    //   OS_ETIMEOUT     a driver did not answer in time, or no time was left
+    //                   to ask it.
+    //   Another error   the first error a driver answered with, or the error
+    //                   of a request that could not be sent.
+    func shutdown() : (oserr_t result) = 10;
 }

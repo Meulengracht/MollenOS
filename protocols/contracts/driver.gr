@@ -13,4 +13,15 @@
     func ioctl(uuid_t deviceId, uint request, uint8[] out) : (uint8[] in, oserr_t result) = 3;
     
     event device_protocol : (uuid_t deviceId, string protocolName, uint8 protocolId) = 4;
+
+    // Part of a system shutdown. The driver stops the hardware of all its
+    // devices, as it does when it unloads, and then answers. After the answer
+    // it serves nothing more and stays idle until the machine is turned off.
+    // deviced calls it during a system shutdown, after the filesystems are
+    // unmounted. The module runtime (librt/libcrt) answers it for every
+    // driver, so a driver needs no code of its own for it.
+    // Results:
+    //   OS_EOK   the hardware is stopped, or the driver was stopped before.
+    //   OS_EBUSY the driver is stopping already.
+    func stop() : (oserr_t result) = 5;
  }

@@ -17,7 +17,9 @@
  * Isolation checks for PCI functions behind an IOMMU, declared in
  * isolation.h. PciDeviceCheckIsolation applies the bridge rule and the ACS
  * rule that decide whether a function can get a translated DMA domain of its
- * own. PciDeviceEnableAcs turns on the ACS bits that the ACS rule looks for.
+ * own. PciDeviceCheckBridges is the bridge rule alone, which message
+ * interrupts use as well. PciDeviceEnableAcs turns on the ACS bits that the
+ * ACS rule looks for.
  * The rules follow pci_acs_enabled and pci_acs_path_enabled in Linux. A
  * small table of Root Ports that isolate without an ACS capability
  * (g_pciAcsRootPorts) holds entries taken from the Linux ACS quirk table.
@@ -129,8 +131,8 @@ __PciIsMultifunction(
 // from below it with its own ID, and a bridge without a PCI Express
 // capability is a conventional bridge. Any other port type does not belong on
 // a bridge, so it is refused as well.
-static oserr_t
-__PciCheckBridges(
+oserr_t
+PciDeviceCheckBridges(
     _In_ PciDevice_t* device)
 {
     PciDevice_t* bridge;
@@ -146,7 +148,7 @@ __PciCheckBridges(
             continue;
         }
 
-        WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, %s %u:%u:%u.%u above it may "
+        WARNING("PciDeviceCheckBridges: %u:%u:%u.%u refused, %s %u:%u:%u.%u above it may "
                 "replace its requester ID",
             device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
             __PciPortTypeName(type),
@@ -380,7 +382,7 @@ PciDeviceCheckIsolation(
 
     // The bridge rule comes first. When a bridge can replace the requester ID,
     // the IOMMU cannot tell the function apart from others, whatever ACS says.
-    status = __PciCheckBridges(device);
+    status = PciDeviceCheckBridges(device);
     if (status != OS_EOK) {
         return status;
     }

@@ -22,6 +22,7 @@
 
 #include <limits.h>
 #include <os/types/interrupt.h>
+#include <os/types/interrupt_controller.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/interrupts/bus.h>
 #include <ddk/devices/bus.h>
@@ -255,14 +256,14 @@ __PciMsiWrite(
     PciDeviceWrite(context, offset, value, width);
 }
 
-// Message interrupts need platform support, a message controller on the host
-// and a device that a driver may bind. The query reports no strategies and a
-// new reservation is refused otherwise.
+// Message interrupts need platform support, a message controller for the
+// function and a device that a driver may bind. The query reports no
+// strategies and a new reservation is refused otherwise.
 static int
 __PciMessageInterruptsAllowed(
     _In_ PciDevice_t* device)
 {
-    return PciIsMsiAvailable() && device->Host->InterruptControllerId != UUID_INVALID &&
+    return PciIsMsiAvailable() && device->InterruptControllerId != UUID_INVALID &&
         PciDeviceAllowsDriverBinding(device);
 }
 
@@ -307,7 +308,7 @@ __PciInterruptQuery(
         return status;
     }
 
-    support->ControllerID = device->Host->InterruptControllerId;
+    support->ControllerID = device->InterruptControllerId;
     support->MsiCapacity = capabilities.MsiCapacity;
     support->MsixCapacity = capabilities.MsixCapacity;
 
@@ -710,4 +711,65 @@ PciDeviceAllowsDriverBinding(
     // Bridges are managed through their child bus. Functions with a handler
     // are already managed, so only the remaining devices need a generic driver.
     return !device->IsBridge && device->Handler == NULL;
+}
+
+// Tells whether a function asks the kernel for a message controller of its
+// own. A host with a firmware node names one controller for all of its
+// functions. A function whose requester ID a bridge may replace would get a
+// controller for an ID that its messages do not carry. The bridge rule reads
+// configuration space, so it runs in the PCI critical section.
+static int
+__PciAsksOwnInterruptController(
+    _In_ PciDevice_t* device)
+{
+    oserr_t status;
+
+    if (device->Host->Firmware != NULL) {
+        return 0;
+    }
+
+    PciCriticalSectionEnter();
+    status = PciDeviceCheckBridges(device);
+    PciCriticalSectionLeave();
+    return status == OS_EOK;
+}
+
+oserr_t
+PciDeviceResolveInterruptController(
+    _In_ PciDevice_t* device)
+{
+    InterruptMessageControllerIdentity_t query = {
+        .Version      = 1,
+        .Kind         = InterruptMessageControllerKindPciFunction,
+        .FirmwareNode = device->Host->Identification.Segment,
+        .RequesterId  = __PciRequesterId(device)
+    };
+    uuid_t  controllerId = device->Host->InterruptControllerId;
+    uuid_t  functionControllerId;
+    oserr_t status;
+
+    if (__PciAsksOwnInterruptController(device)) {
+        status = DeviceInterruptMessageControllerResolve(&query, &functionControllerId);
+        if (status == OS_EOK) {
+            controllerId = functionControllerId;
+        } else if (status == OS_ENOTSUPPORTED) {
+            TRACE("PciDeviceResolveInterruptController: %u:%u:%u.%u has no controller of its own, "
+                "it uses controller %u of its host",
+                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+                controllerId);
+        } else {
+            ERROR("PciDeviceResolveInterruptController: DeviceInterruptMessageControllerResolve failed for "
+                "%u:%u:%u.%u, requester %x (%u)",
+                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+                query.RequesterId, status);
+            return status;
+        }
+    }
+
+    // A driver reads the ID in a query, which runs in the PCI critical
+    // section.
+    PciCriticalSectionEnter();
+    device->InterruptControllerId = controllerId;
+    PciCriticalSectionLeave();
+    return OS_EOK;
 }

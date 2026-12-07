@@ -98,4 +98,58 @@ DmHandleNotify(
     _In_ uuid_t   driverId,
     _In_ uuid_t   driverHandle);
 
+/**
+ * @brief Where deviced is in a system shutdown (sys_device shutdown).
+ */
+enum DmShutdownState {
+    // No shutdown was asked for. Drivers are started as devices need them.
+    DmShutdownNone = 0,
+    // The started drivers are being asked to stop. No driver is started.
+    DmShutdownRunning,
+    // Every started driver was asked to stop. No driver is started.
+    DmShutdownDone
+};
+
+/**
+ * @brief A copy of what the shutdown needs of one started driver.
+ * Path points to the driver entry's path, which is never freed.
+ */
+struct DmStartedDriver {
+    uuid_t     Id;
+    uuid_t     Handle;
+    mstring_t* Path;
+};
+
+/**
+ * @brief Start the shutdown of the drivers, unless it has started before.
+ * From then on DmDriverFind starts no driver process, and fails with OS_EBUSY
+ * for a device whose driver does not run yet. Takes the driver list lock.
+ *
+ * @return The state found. DmShutdownNone means this call started the
+ *         shutdown, and the state is DmShutdownRunning now.
+ */
+__EXTERN enum DmShutdownState
+DmDriversShutdownBegin(void);
+
+/**
+ * @brief Mark the shutdown of the drivers as finished. Takes the driver list
+ * lock.
+ */
+__EXTERN void
+DmDriversShutdownDone(void);
+
+/**
+ * @brief Copy the drivers that have reported their endpoint, in the order
+ * they reported it. Takes the lock of the started drivers.
+ *
+ * @param driversOut Receives an array the caller frees with free(), or NULL
+ *                   when no driver has started.
+ * @param countOut Receives the number of entries.
+ * @return OS_EOK, or OS_EOOM when the copy could not be allocated.
+ */
+__EXTERN oserr_t
+DmDriversListStarted(
+    _Out_ struct DmStartedDriver** driversOut,
+    _Out_ uint32_t*                countOut);
+
 #endif //!__DEVICED_DRIVERS_PRIVATE_H__

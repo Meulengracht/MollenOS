@@ -65,4 +65,18 @@ DmControllerEnd(
 __EXTERN void
 DmControllerCollect(void);
 
+/**
+ * @brief Check whether a driver serves a device that works as a GPIO or clock
+ * controller for other devices. A system shutdown stops such a driver after
+ * the drivers that do not, because the devices of those drivers may use its
+ * GPIO lines and clocks, also through the supplies that deviced switches with
+ * them. A controller that has ended does not count.
+ *
+ * @param driverHandle Endpoint of the driver, as the device registry keeps it.
+ * @return Nonzero when a working controller's requests go to this driver.
+ */
+__EXTERN int
+DmControllerServedBy(
+    _In_ uuid_t driverHandle);
+
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__

@@ -61,6 +61,20 @@ DmControllerNext(
     return previous == NULL ? g_controllers : previous->Next;
 }
 
+int
+DmControllerServedBy(
+    _In_ uuid_t driverHandle)
+{
+    struct DmController* controller;
+
+    for (controller = g_controllers; controller != NULL; controller = controller->Next) {
+        if (controller->State == DmControllerWorking && controller->Target.DriverHandle == driverHandle) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Takes a record out of g_controllers. The caller frees it.
 static void
 __ControllerUnlink(

@@ -31,6 +31,7 @@
 #include "device-private.h"
 #include "dma-private.h"
 #include "drivers-private.h"
+#include "shutdown.h"
 
 void
 sys_device_notify_invocation(
@@ -222,6 +223,24 @@ sys_device_ioctlex_invocation(
     status = sys_device_ioctlex_response(message, oserr, result);
     if (status != 0) {
         WARNING("sys_device_ioctlex_invocation: response for device %u failed: %i", deviceId, status);
+    }
+}
+
+void
+sys_device_shutdown_invocation(
+    _In_ struct gracht_message* message)
+{
+    oserr_t oserr;
+    int     status;
+    TRACE("sys_device_shutdown_invocation()");
+
+    // The shutdown checks the caller's capabilities itself. Stopping the
+    // drivers can take minutes, and this job waits for them while the
+    // service goes on with other requests.
+    oserr = DmShutdown(&message->security);
+    status = sys_device_shutdown_response(message, oserr);
+    if (status != 0) {
+        WARNING("sys_device_shutdown_invocation: response failed: %i", status);
     }
 }
 

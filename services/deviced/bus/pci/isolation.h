@@ -24,6 +24,34 @@
 struct PciDevice;
 
 /**
+ * @brief Checks that the requester ID of a PCI function reaches its host
+ * root unchanged (the bridge rule).
+ *
+ * The requester ID (bus, device and function number) is put on every request
+ * the function sends upstream, its DMA and its message interrupt writes. An
+ * IOMMU and a GICv3 ITS both tell functions apart by it. Every bridge between
+ * the function and the host root must be a PCI Express Root Port, switch
+ * Upstream Port or switch Downstream Port, as those pass the ID on. A bridge
+ * to or from conventional PCI or PCI-X, or a bridge without a readable PCI
+ * Express capability, can send the function's requests with its own ID and
+ * is refused. A function directly on the root bus has no bridge above it and
+ * passes.
+ *
+ * Only configuration space is read. The caller must keep the function and
+ * its parent chain alive, and serialize the call with the bus scan and host
+ * removal (the PCI critical section).
+ *
+ * @param device Discovered PCI function whose Parent chain reaches the root
+ *               device of its host.
+ * @return OS_EOK when the requester ID reaches the root unchanged.
+ *         OS_ENOTSUPPORTED when a bridge may replace it. A refusal logs one
+ *         warning that names the function and the bridge.
+ */
+__EXTERN oserr_t
+PciDeviceCheckBridges(
+    _In_ struct PciDevice* device);
+
+/**
  * @brief Decides whether an IOMMU may translate the DMA of a PCI function
  * in a domain of its own.
  *

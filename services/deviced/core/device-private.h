@@ -199,4 +199,34 @@ DmHandleGetDevicesByProtocol(
     _In_ struct gracht_message* message,
     _In_ uint8_t                protocolID);
 
+/**
+ * @brief Called by DmDevicesDriverLinks for each pair of drivers where the
+ * first serves a device below a device of the second.
+ *
+ * @param context The context given to DmDevicesDriverLinks.
+ * @param driverHandle Endpoint of the driver of the lower device.
+ * @param parentDriverHandle Endpoint of the driver of a device above it.
+ */
+typedef void (*DmDriverLinkFn)(
+    _In_ void*  context,
+    _In_ uuid_t driverHandle,
+    _In_ uuid_t parentDriverHandle);
+
+/**
+ * @brief Report the parent links between drivers. For each device with a
+ * driver, every device above it (ParentId, then that device's ParentId and so
+ * on) that has another driver gives one call. A device that has no driver,
+ * such as a PCI bridge that deviced serves itself, is passed through, so the
+ * drivers on both sides of it are linked. The same pair may be reported more
+ * than once. Takes g_dmDevicesLock and calls link with it held, so link must
+ * not call back into the registry.
+ *
+ * @param link Called for each pair.
+ * @param context Passed to link.
+ */
+__EXTERN void
+DmDevicesDriverLinks(
+    _In_ DmDriverLinkFn link,
+    _In_ void*          context);
+
 #endif //!__DEVICED_DEVICE_PRIVATE_H__

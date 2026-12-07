@@ -27,12 +27,12 @@
 #include <gracht/client.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
-#include <os/usched/job.h>
 #include <time.h>
 
 #include <dependency/controller/calls.h>
 #include <dependency/controller/gpio.h>
 #include <dependency/controller/record.h>
+#include <request-wait.h>
 #include <time-point.h>
 
 #include <ctt_clock_service_client.h>
@@ -45,78 +45,20 @@ _Static_assert(DM_GPIO_INPUT == CTT_GPIO_DIRECTION_INPUT,
 _Static_assert(DM_GPIO_OUTPUT == CTT_GPIO_DIRECTION_OUTPUT,
                "DM_GPIO_OUTPUT must equal CTT_GPIO_DIRECTION_OUTPUT");
 
-static void
-__ControllerAbandon(
-    _In_ struct gracht_message_context* context,
-    _In_ const char*                    request)
-{
-    // A failure here leaves the request tracked by the client. Its late answer
-    // is then kept until the client is shut down, which costs memory only.
-    if (gracht_client_abandon(GetGrachtClient(), context) != 0) {
-        WARNING("__ControllerAbandon: %s could not be forgotten by the IPC client", request);
-    }
-}
-
 static oserr_t
 __ControllerWait(
     _In_ struct gracht_message_context* context,
     _In_ const char*                    request)
 {
     struct timespec deadline;
-    struct timespec now;
-    struct timespec wake;
-    int             status;
 
     // usched_job_sleep takes a UTC time point, so the deadline uses the same clock.
     if (DmTimeFromNow(DM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
         ERROR("__ControllerWait: %s could not read the clock", request);
-        __ControllerAbandon(context, request);
+        DmRequestAbandon(context, request);
         return OS_EUNKNOWN;
     }
-
-    // The service loop receives the answer on another job. This job only
-    // checks the request state, so it never takes the answer from that loop.
-    for (;;) {
-        status = gracht_client_get_status(GetGrachtClient(), context);
-        if (status == GRACHT_MESSAGE_COMPLETED) {
-            return OS_EOK;
-        }
-
-        if (status != GRACHT_MESSAGE_INPROGRESS) {
-            // Inspecting a failed request does not consume it. Forget it, so
-            // the client does not keep its record.
-            WARNING("__ControllerWait: %s failed in the transport (%i)", request, status);
-            __ControllerAbandon(context, request);
-            return OS_ECONNABORTED;
-        }
-
-        if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
-            ERROR("__ControllerWait: %s could not read the clock", request);
-            __ControllerAbandon(context, request);
-            return OS_EUNKNOWN;
-        }
-
-        if (!DmTimeBefore(&now, &deadline)) {
-            // Forget the request so a late answer is dropped instead of being
-            // matched against stack memory that no longer belongs to it.
-            WARNING("__ControllerWait: %s got no answer within %u ms",
-                    request, (uint32_t)DM_CONTROLLER_CALL_DEADLINE_MS);
-            __ControllerAbandon(context, request);
-            return OS_ETIMEOUT;
-        }
-
-        wake = now;
-        DmTimeAddUs(&wake, DM_CONTROLLER_CALL_POLL_MS * DM_USEC_PER_MSEC);
-        if (DmTimeBefore(&deadline, &wake)) {
-            wake = deadline;
-        }
-
-        if (usched_job_sleep(&wake) != 0) {
-            ERROR("__ControllerWait: %s could not sleep until the next check", request);
-            __ControllerAbandon(context, request);
-            return OS_EUNKNOWN;
-        }
-    }
+    return DmRequestWait(context, request, &deadline, DM_CONTROLLER_CALL_POLL_MS);
 }
 
 // Both halves of a request share these two steps. The request name and the

@@ -63,6 +63,10 @@ typedef struct PciDevice {
     DeviceIo_t           PublishedIo[PCI_BAR_COUNT];
     struct PciMsiState   Msi;
     struct PciMsixState* Msix;
+    // The message interrupt controller that a driver of the function
+    // allocates from, or UUID_INVALID when it has none. Set when the host is
+    // published (PciDeviceResolveInterruptController).
+    uuid_t               InterruptControllerId;
 
     struct PciFunctionResources      Resources;
     const struct PciFunctionHandler* Handler;
@@ -93,6 +97,34 @@ extern const DmDeviceBusOperations_t g_pciDeviceBusOperations;
 __EXTERN int
 PciDeviceAllowsDriverBinding(
     _In_ const PciDevice_t* device);
+
+/**
+ * @brief Finds the message interrupt controller of a function and keeps its
+ * ID in InterruptControllerId.
+ *
+ * On a host without a firmware node, the function first asks the kernel for
+ * a controller of its own: the PciFunction identity, with the segment of the
+ * host and the requester ID of the function. Generic AArch64 creates one
+ * when the function's messages reach a GICv3 ITS. The kernel answers
+ * OS_ENOTSUPPORTED when the function gets none, as on x86, and the function
+ * then uses the controller of its host. So does a function whose requester ID
+ * may be replaced by a bridge above it (PciDeviceCheckBridges), as the ITS
+ * would see the bridge's ID on its messages. A function on a host with a
+ * firmware node (a device tree host) always uses the controller of its host.
+ *
+ * Call when the host is published, after the controller of the host was
+ * resolved, and before a driver can bind. Must be called without the PCI
+ * critical section held, as the kernel may wait for the start of the SMMU
+ * units. The function must stay alive during the call.
+ *
+ * @param device Discovered PCI function below the host root.
+ * @return OS_EOK when InterruptControllerId is set. It is UUID_INVALID when
+ *         neither the function nor its host has a controller. Any other error
+ *         of the kernel is returned, and InterruptControllerId is unchanged.
+ */
+__EXTERN oserr_t
+PciDeviceResolveInterruptController(
+    _In_ PciDevice_t* device);
 
 /**
  * @brief Keep a PCI device, its attachment and host alive for an owner.

@@ -9,7 +9,9 @@ add_library(deviced-core STATIC
     dma-device.c
     dma-recovery.c
     publication.c
+    request-wait.c
     requests.c
+    shutdown.c
 )
 
 target_link_libraries(deviced-core PRIVATE

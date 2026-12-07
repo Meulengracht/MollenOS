@@ -581,9 +581,41 @@ __PciPublishRegister(
     return 1;
 }
 
-// Step 5. Finds the message interrupt controller of the host, once, when the
-// platform supports message interrupts. A controller that has not registered
-// yet asks for a retry. Returns nonzero to go on, or zero with result filled in.
+// Finds the message interrupt controller of every function below device that
+// a driver may bind and that has none yet. A function that already has one
+// keeps it, so a retry of the publication does not ask again. Bridges and
+// functions with a handler get no controller. Stops at the first error.
+static oserr_t
+__PciResolveFunctionControllers(
+    _In_ PciDevice_t* device)
+{
+    PciDevice_t* child;
+    oserr_t      status;
+
+    foreach (element, &device->Children) {
+        child = element->value;
+        if (PciDeviceAllowsDriverBinding(child) && child->InterruptControllerId == UUID_INVALID) {
+            status = PciDeviceResolveInterruptController(child);
+            if (status != OS_EOK) {
+                return status;
+            }
+        }
+
+        status = __PciResolveFunctionControllers(child);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Step 5. Finds the message interrupt controllers, when the platform supports
+// message interrupts: the one of the host, once, then the one of each
+// function. A function uses the host's controller unless it gets its own
+// (PciDeviceResolveInterruptController). This runs before hardware
+// preparation and before driver binding, so the ID of a function is known
+// before a driver can ask for it. A controller that has not registered yet
+// asks for a retry. Returns nonzero to go on, or zero with result filled in.
 static int
 __PciPublishResolveController(
     _In_  PciDevice_t*            device,
@@ -620,6 +652,26 @@ __PciPublishResolveController(
             return 0;
         }
     }
+
+    if (!PciIsMsiAvailable()) {
+        return 1;
+    }
+
+    // A failed function is handled like a failed host above. The function
+    // that failed has already logged the error.
+    status = __PciResolveFunctionControllers(device);
+    if (status == OS_ENOENT) {
+        TRACE("__PciPublishResolveController: function interrupt controller pending for host %u segment %u (%u)",
+            device->Host->Identification.HostId, device->Host->Identification.Segment, status);
+        __DmStartupRetryResult(status, result);
+        return 0;
+    }
+    if (status != OS_EOK) {
+        ERROR("__PciPublishResolveController: function interrupt controllers failed for host %u segment %u (%u)",
+            device->Host->Identification.HostId, device->Host->Identification.Segment, status);
+        __DmStartupFromStatus(status, result);
+        return 0;
+    }
     return 1;
 }
 
@@ -628,7 +680,8 @@ __PciPublishResolveController(
 // 2. finish removing an old group, so a new attempt starts empty,
 // 3. register the complete host, when the group still collects,
 // 4. register the DMA routes, before any driver can bind,
-// 5. find the message interrupt controller, which hardware preparation needs,
+// 5. find the message interrupt controllers of the host and its functions,
+//    which hardware preparation and the drivers need,
 // 6. prepare shared hardware, against the same descriptions on a retry,
 // 7. enable driver binding, only once every attachment of the host is ready.
 // A step that stops fills in result. A later call retries from step 1.

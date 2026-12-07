@@ -37,6 +37,7 @@ add_library(libcrt
     console.c
     library.c
     module.c
+    module-dev.c
     service.c
 )
 target_include_directories(
@@ -47,7 +48,9 @@ target_include_directories(
     ../libos/include
     ../libc/include
 )
-add_dependencies(libcrt libddk)
+
+# code in modules-dev uses the contracts
+add_dependencies(libcrt libddk contract_servers)
 
 install(TARGETS libcrt
     ARCHIVE DESTINATION lib
