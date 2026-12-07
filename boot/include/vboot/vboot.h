@@ -102,7 +102,8 @@ VBOOT_PACKED(VBootMemoryEntry, {
 // allocator, and the entries stay intact for the kernel's lifetime. The AArch64
 // kernel reads them long after boot (Arm64BootMemoryFirstMatch). The BIOS
 // loader does not follow this rule. It keeps the map in low memory, and the
-// x86 kernel only reads it during boot.
+// x86 kernel only reads it during boot. The x86 kernel copies the entries into
+// its own table before it switches page tables (X86MemoryMapSave).
 VBOOT_PACKED(VBootMemory, {
     unsigned int       NumberOfEntries;
     unsigned int       EntrySize;

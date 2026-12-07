@@ -31,11 +31,13 @@
 
 #include "registry-private.h"
 
+static const struct ctt_netadapter_client_events g_netadapterEvents;
+
 int
 NetAdapterClientCreate(
-    _In_  int                eventSet,
-    _In_  gracht_protocol_t* protocol,
-    _Out_ gracht_client_t**  clientOut)
+    _In_  int                  eventSet,
+    _In_  struct AdapterEntry* entry,
+    _Out_ gracht_client_t**    clientOut)
 {
     struct gracht_link_vali*      link;
     gracht_client_configuration_t config;
@@ -57,6 +59,9 @@ NetAdapterClientCreate(
     gracht_client_configuration_init(&config);
     gracht_client_configuration_set_link(&config, (struct gracht_link*)link);
 
+    // The events of the client are delivered for this entry.
+    gracht_client_configuration_set_context(&config, entry);
+
     // Size the client's message buffer to the largest allowed protocol frame.
     gracht_client_configuration_set_max_msg_size(
         &config,
@@ -76,8 +81,13 @@ NetAdapterClientCreate(
         return status;
     }
 
-    // Register the netadapter client callbacks on this connection.
-    gracht_client_register_protocol(client, protocol);
+    // Register the netadapter event handlers on this connection.
+    status = ctt_netadapter_client_register(client, &g_netadapterEvents);
+    if (status) {
+        ERROR("NetAdapterClientCreate: registering the netadapter events failed: %i", errno);
+        gracht_client_shutdown(client);
+        return status;
+    }
 
     // Add the client descriptor to the worker's I/O set so incoming driver
     // replies and events wake the worker thread right away.
@@ -130,14 +140,18 @@ NetAdapterClientDestroy(
     gracht_client_shutdown(client);
 }
 
+// Returns the entry an event of client is for. context is the entry the client
+// was created for. The registry lock must be held.
 static struct AdapterEntry*
 __FindSession(
     _In_ gracht_client_t*                     client,
+    _In_ void*                                context,
     _In_ const struct ctt_netadapter_session* session)
 {
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindClientLocked(client);
-    
-    if (entry == NULL) {
+    struct AdapterEntry* entry = context;
+
+    // Drop events once the entry no longer has an adapter that uses this client.
+    if (entry->Adapter == NULL || entry->Client != client) {
         return NULL;
     }
 
@@ -178,9 +192,10 @@ __RejectOversizedEvent(
     NetAdapterSetProtocolError(entry->Adapter);
 }
 
-void
-ctt_netadapter_event_batch_admitted_invocation(
+static void
+__OnBatchAdmitted(
         gracht_client_t*                       client,
+        void*                                  context,
         const struct ctt_netadapter_session*   session,
         const uint64_t                         run,
         const uint64_t                         batch,
@@ -189,7 +204,7 @@ ctt_netadapter_event_batch_admitted_invocation(
         const uint32_t                         count,
         const struct ctt_netadapter_progress*  progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, session);
+    struct AdapterEntry* entry = __FindSession(client, context, session);
     NetAdapterEvent_t    event;
     if (!entry) {
         return;
@@ -217,16 +232,17 @@ ctt_netadapter_event_batch_admitted_invocation(
     __DeliverEvent(entry, &event);
 }
 
-void
-ctt_netadapter_event_completions_invocation(
+static void
+__OnCompletions(
         gracht_client_t*                        client,
+        void*                                   context,
         const struct ctt_netadapter_session*    session,
         const uint64_t                          request,
         const struct ctt_netadapter_completion* records,
         const uint32_t                          count,
         const struct ctt_netadapter_progress*   progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, session);
+    struct AdapterEntry* entry = __FindSession(client, context, session);
     NetAdapterEvent_t    event;
     
     if (!entry) {
@@ -251,9 +267,10 @@ ctt_netadapter_event_completions_invocation(
     __DeliverEvent(entry, &event);
 }
 
-void
-ctt_netadapter_event_drain_end_invocation(
+static void
+__OnDrainEnd(
         gracht_client_t*                      client,
+        void*                                 context,
         const struct ctt_netadapter_session*  session,
         const uint64_t                        id,
         const oserr_t                         status,
@@ -263,7 +280,7 @@ ctt_netadapter_event_drain_end_invocation(
         const uint64_t                        highest,
         const struct ctt_netadapter_progress* progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, session);
+    struct AdapterEntry* entry = __FindSession(client, context, session);
     NetAdapterEvent_t    event;
     
     if (!entry) {
@@ -284,15 +301,16 @@ ctt_netadapter_event_drain_end_invocation(
     __DeliverEvent(entry, &event);
 }
 
-void
-ctt_netadapter_event_ack_progress_invocation(
+static void
+__OnAckProgress(
         gracht_client_t*                      client,
+        void*                                 context,
         const struct ctt_netadapter_session*  session,
         const struct ctt_netadapter_ack*      ack,
         const oserr_t                         status,
         const struct ctt_netadapter_progress* progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, session);
+    struct AdapterEntry* entry = __FindSession(client, context, session);
     NetAdapterEvent_t    event;
     
     if (!entry) {
@@ -309,13 +327,14 @@ ctt_netadapter_event_ack_progress_invocation(
     __DeliverEvent(entry, &event);
 }
 
-void
-ctt_netadapter_event_link_changed_invocation(
+static void
+__OnLinkChanged(
         gracht_client_t*                     client,
+        void*                                context,
         const struct ctt_netadapter_session* session,
         const struct ctt_netadapter_link*    link)
 {
-    struct AdapterEntry* entry = __FindSession(client, session);
+    struct AdapterEntry* entry = __FindSession(client, context, session);
     oserr_t              oserr;
 
     if (!entry) {
@@ -332,13 +351,14 @@ ctt_netadapter_event_link_changed_invocation(
     }
 }
 
-void
-ctt_netadapter_event_fault_invocation(
+static void
+__OnFault(
         gracht_client_t*                     client,
+        void*                                context,
         const struct ctt_netadapter_session* session,
         const struct ctt_netadapter_fault*   fault)
 {
-    struct AdapterEntry* entry = __FindSession(client, session);
+    struct AdapterEntry* entry = __FindSession(client, context, session);
 
     if (!entry) {
         return;
@@ -350,3 +370,14 @@ ctt_netadapter_event_fault_invocation(
           entry->Device, entry->Port, fault->status, fault->operation_id, (unsigned long long)fault->batch_id);
     NetAdapterClose(entry->Adapter);
 }
+
+// The events a netadapter driver sends. Each port's client delivers them with
+// the port's registry entry as its context.
+static const struct ctt_netadapter_client_events g_netadapterEvents = {
+    .batch_admitted = __OnBatchAdmitted,
+    .completions    = __OnCompletions,
+    .drain_end      = __OnDrainEnd,
+    .ack_progress   = __OnAckProgress,
+    .link_changed   = __OnLinkChanged,
+    .fault          = __OnFault
+};

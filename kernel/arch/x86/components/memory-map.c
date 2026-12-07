@@ -331,7 +331,7 @@ __ClassRank(
  * @param range             A range from __FirstRange, or NULL when there is
  *                          no range to report.
  * @param classificationOut Receives Listing and the entry fields. A range that
- *                          no kept entry lists gives FirmwareMemoryNotListed.
+ *                          no kept entry lists gives FirmwareMemoryVisibilityNone.
  */
 static void
 __DescribeRange(
@@ -339,13 +339,13 @@ __DescribeRange(
     _Out_    struct FirmwareMemoryClassification* classificationOut)
 {
     if (range == NULL || range->Entry == NULL) {
-        classificationOut->Listing         = FirmwareMemoryNotListed;
+        classificationOut->Listing         = FirmwareMemoryVisibilityNone;
         classificationOut->EntryAddress    = 0;
         classificationOut->EntryType       = 0;
         classificationOut->EntryAttributes = 0;
         return;
     }
-    classificationOut->Listing         = FirmwareMemoryListed;
+    classificationOut->Listing         = FirmwareMemoryVisibilityMemoryMap;
     classificationOut->EntryAddress    = range->Start;
     classificationOut->EntryType       = (unsigned int)range->Entry->Type;
     classificationOut->EntryAttributes = range->Entry->Attributes;

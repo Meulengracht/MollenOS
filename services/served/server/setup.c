@@ -24,7 +24,7 @@
 #include <served/server.h>
 #include <stdlib.h>
 
-// Sets served up from /data. sys_file_event_storage_ready_invocation queues
+// Sets served up from /data. The storage_ready event handler of main.c queues
 // this job each time filed reports /data as mounted.
 //
 // A failed step logs its error and ends this job. served keeps running without

@@ -40,18 +40,3 @@ void ServiceInitialize(
     // The USB core must be ready before the server handles requests.
     gracht_server_register_protocol(startupOptions->Server, &sys_usb_server_protocol);
 }
-
-
-// libddk references these callbacks, but the USB manager does not use them.
-void ctt_usbhub_event_port_status_invocation(gracht_client_t* client, const uuid_t id, const oserr_t result, const size_t bytesTransferred) {
-
-}
-void sys_device_event_protocol_device_invocation(gracht_client_t* client, const uuid_t deviceId, const uuid_t driverId, const uint8_t protocolId) {
-
-}
-void sys_device_event_device_update_invocation(gracht_client_t* client, const uuid_t deviceId, const uint8_t connected) {
-
-}
-void ctt_usbhost_event_transfer_status_invocation(gracht_client_t* client, const uuid_t transferId, const enum USBTransferCode status, const size_t dataIndex) {
-
-}

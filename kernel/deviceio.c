@@ -163,7 +163,7 @@ __WarnRefusedMemory(
     Thread_t*   thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
     const char* answer = status == OS_EOK ? __ClassName(classification->Class) : "refused";
 
-    if (classification->Listing == FirmwareMemoryListed) {
+    if (classification->Listing == FirmwareMemoryVisibilityMemoryMap) {
         WARNING("RegisterSystemDeviceIo: refused 0x%llx (0x%llx bytes) for thread %s (%u) of memory space %u, "
                 "the range is %s (%u), memory map entry at 0x%llx type %u attributes 0x%llx",
                 (unsigned long long)physical, (unsigned long long)length, ThreadName(thread),

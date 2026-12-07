@@ -68,38 +68,3 @@ sys_power_shutdown_invocation(
         ERROR("powerd: the answer to the shutdown request could not be sent: %i", status);
     }
 }
-
-// The file and device service clients in libddk handle these events, so they
-// must exist. powerd does not subscribe to them, and they never arrive.
-void
-sys_file_event_storage_ready_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const char*      path)
-{
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(path);
-}
-
-void
-sys_device_event_protocol_device_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId,
-    _In_ const uuid_t     driverId,
-    _In_ const uint8_t    protocolId)
-{
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(deviceId);
-    _CRT_UNUSED(driverId);
-    _CRT_UNUSED(protocolId);
-}
-
-void
-sys_device_event_device_update_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId,
-    _In_ const uint8_t    connected)
-{
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(deviceId);
-    _CRT_UNUSED(connected);
-}

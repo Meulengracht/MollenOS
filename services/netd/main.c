@@ -21,8 +21,9 @@
  *
  * The entry points of the service. ServiceInitialize starts the socket
  * manager, the adapter registry and the runtime of the packet stack, in that
- * order, subscribes to the device service and asks it for the network
- * adapters that exist. The sys_device events below add and remove adapters.
+ * order, gives the Internet socket layer of the stack to the socket manager,
+ * subscribes to the device service and asks it for the network adapters that
+ * exist. The sys_device events below add and remove adapters.
  *
  * ServiceInitialize runs once on a job of the service framework. The
  * sys_device events run on the Gracht server loop, so a device removal reports
@@ -34,6 +35,7 @@
 #include <internal/_utils.h>
 #include <ddk/service.h>
 #include <ddk/utils.h>
+#include <errno.h>
 #include <stdlib.h>
 
 // server interfaces
@@ -79,6 +81,62 @@ __StartPacketStack(void)
 #endif
 }
 
+// Gives the Internet socket layer of the running stack to the socket manager.
+// A build with an adapter acceptance suite has no stack, and its AF_INET
+// sockets are refused.
+static oserr_t
+__ConnectInternetSockets(void)
+{
+    NetInet_t* inet = NetworkRuntimeGetInet();
+
+    if (inet == NULL) {
+        WARNING("[netd] the packet stack is not running, Internet sockets are refused");
+        return OS_EOK;
+    }
+    return NetworkManagerSetInet(inet);
+}
+
+static void
+__OnProtocolDevice(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     deviceId,
+    _In_ const uuid_t     driverId,
+    _In_ const uint8_t    protocolId)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+
+    // We only care about network adapter protocol events
+    if (protocolId != SERVICE_CTT_NETADAPTER_ID) {
+        return;
+    }
+    NetworkAdapterRegistryDiscover(deviceId, driverId);
+}
+
+static void
+__OnDeviceUpdate(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     deviceId,
+    _In_ const uint8_t    connected)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+
+    // We only care about network adapter disconnection events
+    if (connected) {
+        return;
+    }
+    NetworkAdapterRegistryRemove(deviceId);
+}
+
+// The events of the device service: network adapters that appear and leave.
+static const struct sys_device_client_events g_deviceEvents = {
+    .protocol_device = __OnProtocolDevice,
+    .device_update   = __OnDeviceUpdate
+};
+
 void ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
@@ -89,10 +147,10 @@ void ServiceInitialize(
     );
 
     // Register supported client interfaces
-    gracht_client_register_protocol(
-        GetGrachtClient(),
-        &sys_device_client_protocol
-    );
+    if (sys_device_client_register(GetGrachtClient(), &g_deviceEvents)) {
+        ERROR("[netd] failed to register the device events: %i", errno);
+        exit(-1);
+    }
 
     // Initialize the subsystems
     if (NetworkManagerInitialize() != OS_EOK) {
@@ -107,6 +165,11 @@ void ServiceInitialize(
 
     if (__StartPacketStack() != OS_EOK) {
         ERROR("[netd] failed to start the packet stack");
+        exit(-1);
+    }
+
+    if (__ConnectInternetSockets() != OS_EOK) {
+        ERROR("[netd] failed to connect the Internet sockets to the packet stack");
         exit(-1);
     }
 
@@ -126,31 +189,4 @@ void ServiceInitialize(
 #ifdef VALI_VIRTIO_NET_TESTS
     NetworkAdapterRegistryRunVirtioTests();
 #endif
-}
-
-void
-sys_device_event_protocol_device_invocation(
-        gracht_client_t* client,
-        const uuid_t     deviceId,
-        const uuid_t     driverId,
-        const uint8_t    protocolId)
-{
-    // We only care about network adapter protocol events
-    if (protocolId != SERVICE_CTT_NETADAPTER_ID) {
-        return;
-    }
-    NetworkAdapterRegistryDiscover(deviceId, driverId);
-}
-
-void
-sys_device_event_device_update_invocation(
-        gracht_client_t* client,
-        const uuid_t     deviceId,
-        const uint8_t    connected)
-{
-    // We only care about network adapter disconnection events
-    if (connected) {
-        return;
-    }
-    NetworkAdapterRegistryRemove(deviceId);
 }

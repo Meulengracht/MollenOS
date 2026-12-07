@@ -83,7 +83,7 @@ __ClassifyRange(
     if (range->Attributes & (VBOOT_MEMORY_RP | VBOOT_MEMORY_NO_MAP)) {
         return __RangeRefused;
     }
-    
+
     if (range->Type != VBootMemoryType_Reserved) {
         return __RangeRefused;
     }
@@ -137,7 +137,7 @@ __WarnRefused(
  *
  * @param range             A range from Arm64BootMemoryFirstMatch.
  * @param classificationOut Receives Listing and the entry fields. A range
- *                          that no entry lists gives FirmwareMemoryNotListed.
+ *                          that no entry lists gives FirmwareMemoryVisibilityNone.
  */
 static void
 __DescribeRange(
@@ -145,14 +145,14 @@ __DescribeRange(
     _Out_ struct FirmwareMemoryClassification* classificationOut)
 {
     if (range->Listing == Arm64BootMemoryVisibilityNone) {
-        classificationOut->Listing         = FirmwareMemoryNotListed;
+        classificationOut->Listing         = FirmwareMemoryVisibilityNone;
         classificationOut->EntryAddress    = 0;
         classificationOut->EntryType       = 0;
         classificationOut->EntryAttributes = 0;
         return;
     }
 
-    classificationOut->Listing         = FirmwareMemoryListed;
+    classificationOut->Listing         = FirmwareMemoryVisibilityMemoryMap;
     classificationOut->EntryAddress    = range->Start;
     classificationOut->EntryType       = (unsigned int)range->Type;
     classificationOut->EntryAttributes = range->Attributes;
@@ -209,7 +209,7 @@ __ClassifyFromMemoryMap(
         if (status != OS_EOK) {
             WARNING("ArchFirmwareClassifyMemory: refused 0x%llx (0x%llx bytes), memory map lookup failed: %u",
                     physical, (uint64_t)length, status);
-            classificationOut->Listing = FirmwareMemoryNotListed;
+            classificationOut->Listing = FirmwareMemoryVisibilityNone;
             return OS_ENOTSUPPORTED;
         }
 
@@ -295,7 +295,7 @@ __ClassifyRam(
         status = Arm64BootMemoryFirstMatch(current, end, &range);
         if (status != OS_EOK) {
             classificationOut->Class   = FirmwareMemoryClassKernelRam;
-            classificationOut->Listing = FirmwareMemoryNotListed;
+            classificationOut->Listing = FirmwareMemoryVisibilityNone;
             return;
         }
 
@@ -338,7 +338,7 @@ ArchFirmwareClassifyMemory(
 
     // The page tables tell what the range holds. The boot identity window
     // holds all RAM (Arm64GetRangeContent).
-    classificationOut->Listing = FirmwareMemoryNotListed;
+    classificationOut->Listing = FirmwareMemoryVisibilityNone;
     status = Arm64GetRangeContent(physical, length, &content);
     if (status != OS_EOK) {
         ERROR("ArchFirmwareClassifyMemory: checking 0x%llx (0x%llx bytes) failed: %u",

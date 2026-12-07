@@ -27,6 +27,7 @@
 #include <devices.h>
 
 #include <sys_device_service_server.h>
+#include <ctt_driver_service_client.h>
 
 #include "device-private.h"
 #include "dma-private.h"
@@ -253,17 +254,24 @@ sys_device_get_devices_by_protocol_invocation(
     DmHandleGetDevicesByProtocol(message, protocolId);
 }
 
-void
-ctt_driver_event_device_protocol_invocation(
+static void
+__OnDeviceProtocol(
     _In_ gracht_client_t* client,
+    _In_ void*            context,
     _In_ const uuid_t     deviceId,
     _In_ const char*      protocolName,
     _In_ const uint8_t    protocolId)
 {
-    TRACE("ctt_driver_event_device_protocol_invocation(device=%u, protocol=%u, name=%s)",
+    TRACE("__OnDeviceProtocol(device=%u, protocol=%u, name=%s)",
           deviceId, protocolId, protocolName);
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
     DmHandleRegisterProtocol(deviceId, protocolName, protocolId);
 }
+
+const struct ctt_driver_client_events g_dmDriverEvents = {
+    .device_protocol = __OnDeviceProtocol
+};
 
 void
 sys_device_dma_bind_invocation(

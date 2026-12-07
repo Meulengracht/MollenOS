@@ -37,6 +37,27 @@ static int __SubscribeToFileEvents(void)
     return sys_file_subscribe(GetGrachtClient(), &msg.base);
 }
 
+static void
+__OnStorageReady(
+        _In_ gracht_client_t* client,
+        _In_ void*            context,
+        _In_ const char*      path)
+{
+    TRACE("__OnStorageReady(path=%s)", path);
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+
+    // wait for /data to attach
+    if (strstr(path, "/data")) {
+        usched_job_queue(served_server_setup_job, NULL);
+    }
+}
+
+// The events of the file server: storage that becomes ready.
+static const struct sys_file_client_events g_fileEvents = {
+    .storage_ready = __OnStorageReady
+};
+
 void ServiceInitialize(
         _In_ struct ServiceStartupOptions* startupOptions)
 {
@@ -50,7 +71,10 @@ void ServiceInitialize(
 
     // Register supported client interfaces. These are the interfaces where we
     // listen to events from other servers.
-    gracht_client_register_protocol(GetGrachtClient(), &sys_file_client_protocol);
+    if (sys_file_client_register(GetGrachtClient(), &g_fileEvents)) {
+        ERROR("ServiceInitialize failed to register the file events: %i", errno);
+        exit(-errno);
+    }
 
     // Register supported server interfaces.
     gracht_server_register_protocol(startupOptions->Server, &chef_served_server_protocol);
@@ -58,16 +82,5 @@ void ServiceInitialize(
     // Connect to the file server and listen for events
     if (__SubscribeToFileEvents()) {
         WARNING("ServiceInitialize failed to subscribe to events from file-server.");
-    }
-}
-
-void sys_file_event_storage_ready_invocation(gracht_client_t* client, const char* path)
-{
-    TRACE("sys_file_event_storage_ready_invocation(path=%s)", path);
-    _CRT_UNUSED(client);
-
-    // wait for /data to attach
-    if (strstr(path, "/data")) {
-        usched_job_queue(served_server_setup_job, NULL);
     }
 }

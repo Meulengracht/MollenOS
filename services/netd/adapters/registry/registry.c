@@ -256,18 +256,6 @@ NetworkAdapterRegistryFindSessionLocked(
     return entry;
 }
 
-struct AdapterEntry*
-NetworkAdapterRegistryFindClientLocked(
-    _In_ gracht_client_t* client)
-{
-    for (int i = 0; i < NET_ADAPTER_LIMIT; ++i) {
-        if (g_adapters[i].Adapter && g_adapters[i].Client == client) {
-            return &g_adapters[i];
-        }
-    }
-    return NULL;
-}
-
 /** 
  * @brief Attach a pending driver to an empty registry slot.
  * Only runs once any prior adapter on that port has finished closing and been
@@ -309,7 +297,7 @@ __AttachPendingPort(
     
     TRACE("__AttachPendingPort: attempting attach device=%u port=%u driver=%u",
           entry->Device, entry->Port, entry->Driver);
-    status = NetAdapterClientCreate(g_eventSet, &ctt_netadapter_client_protocol, &client);
+    status = NetAdapterClientCreate(g_eventSet, entry, &client);
     if (status) {
         ERROR("__AttachPendingPort: failed to create NetAdapter client: %i", status);
         return;

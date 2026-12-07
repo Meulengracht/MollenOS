@@ -31,6 +31,7 @@
 
 #include "../memory/dma/domain.h"
 #include "../memory/dma/domain_layout.h"
+#include "../memory/dma/iommu-start.h"
 
 // Most memory windows a domain collects from the PCI roots of its requesters.
 // Requesters below one root share its windows, which are collected once.
@@ -311,7 +312,7 @@ ScDmaDomainCreate(
         goto exit;
     }
 
-    status = ArchIommuWaitStarted();
+    status = DMAIOMMUStartWait();
     if (status != OS_EOK) {
         ERROR("ScDmaDomainCreate: waiting for the IOMMU units of manager %u failed: %u", managerID, status);
         goto exit;

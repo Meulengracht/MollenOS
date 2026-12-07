@@ -172,17 +172,6 @@ __EXTERN void
 NetworkAdapterRegistryRemoveLocked(
     _In_ uuid_t device);
 
-/** 
- * @brief Look up the registry entry attached to a given Gracht client.
- * Must be called with the registry lock held.
- *
- * @param client Gracht client pointer from an incoming callback.
- * @return Matching registry entry, or null if none is active.
- */
-__EXTERN struct AdapterEntry*
-NetworkAdapterRegistryFindClientLocked(
-    _In_ gracht_client_t* client);
-
 /**
  * @brief Finds the entry of a port that has a driver. These are the ports
  * that the public calls without an instance can see.
@@ -304,19 +293,21 @@ NetworkAdapterRegistryMonotonicNanoseconds(void);
 
 /** 
  * @brief Create a dedicated Gracht client for one port and add it to the I/O set.
+ * The client delivers the events of the netadapter protocol for the port's entry.
  * On success, the caller must later destroy the client with NetAdapterClientDestroy.
  * On failure, all partially created resources are cleaned up.
  *
  * @param eventSet I/O set descriptor polled by the worker thread.
- * @param protocol Gracht protocol descriptor to register on the client.
+ * @param entry The registry entry of the port. Its events are delivered for this
+ *              entry as long as entry->Client is the new client.
  * @param clientOut Receives the connected Gracht client on success.
  * @return 0 on success, or a negative errno-style error code on failure.
  */
 __EXTERN int
 NetAdapterClientCreate(
-    _In_  int                eventSet,
-    _In_  gracht_protocol_t* protocol,
-    _Out_ gracht_client_t**  clientOut);
+    _In_  int                  eventSet,
+    _In_  struct AdapterEntry* entry,
+    _Out_ gracht_client_t**    clientOut);
 
 /** 
  * @brief Remove a port's Gracht client from the I/O set and shut it down.

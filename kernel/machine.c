@@ -47,6 +47,8 @@
 #include <threading.h>
 #include <userevent.h>
 
+#include "memory/dma/iommu/boot-units.h"
+
 #if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
 #include <arch/output.h>
 #include <log.h>
@@ -292,10 +294,11 @@ InitializeMachine(
         FATAL(FATAL_SCOPE_KERNEL, "SMMU-SELFTEST FAIL step=thread-create status=%u", oserr);
     }
 #else
-    // Start the IOMMU units that discovery accepted. The units start in a
-    // kernel thread beside early userspace, and the first call that needs a
-    // started unit waits for it, so the bootstrapper is not held back.
-    ArchIommuStart();
+    // Start the IOMMU units that discovery added to the boot unit list. The
+    // units start in a kernel thread beside early userspace, and the first
+    // call that needs a started unit waits for it, so the bootstrapper is not
+    // held back.
+    DMAIOMMUBootUnitsStart();
 
     // Start the bootstrap module if present
     SpawnBootstrapper();

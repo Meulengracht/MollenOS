@@ -32,6 +32,7 @@
 #include <internal/_utils.h>
 #include <os/syslog.h>
 #include <os/usched/job.h>
+#include <errno.h>
 #include <stdlib.h>
 
 #include "console/console.h"
@@ -96,6 +97,56 @@ __StartSerialOutput(void)
  * 4. Start the reader, which shows the whole kernel log from the oldest
  *    message on, and then keeps up with new ones.
  */
+static void
+__OnProtocolDevice(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     deviceId,
+    _In_ const uuid_t     driverId,
+    _In_ const uint8_t    protocolId)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    SerialOutputPortFound(deviceId, driverId, protocolId);
+}
+
+static void
+__OnDeviceUpdate(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     deviceId,
+    _In_ const uint8_t    connected)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    if (!connected) {
+        SerialOutputPortRemoved(deviceId);
+    }
+}
+
+static void
+__OnTransmitReady(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     deviceId)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    SerialOutputTransmitReady(deviceId);
+}
+
+// The events of the device service: serial ports that appear and leave.
+static const struct sys_device_client_events g_deviceEvents = {
+    .protocol_device = __OnProtocolDevice,
+    .device_update   = __OnDeviceUpdate
+};
+
+// The events of the serial ports. The log is only sent, so received bytes are
+// left for other clients of the port to read, and data_received has no handler.
+static const struct ctt_serial_client_events g_serialEvents = {
+    .transmit_ready = __OnTransmitReady
+};
+
 void ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
@@ -109,14 +160,14 @@ void ServiceInitialize(
 
     // The event protocols must be registered before the serial output asks
     // deviced for ports, or the events are dropped.
-    result = gracht_client_register_protocol(GetGrachtClient(), &sys_device_client_protocol);
+    result = sys_device_client_register(GetGrachtClient(), &g_deviceEvents);
     if (result != 0) {
-        ERROR("syslogd: failed to register the device protocol: %i", result);
+        ERROR("syslogd: failed to register the device protocol: %i", errno);
     }
     
-    result = gracht_client_register_protocol(GetGrachtClient(), &ctt_serial_client_protocol);
+    result = ctt_serial_client_register(GetGrachtClient(), &g_serialEvents);
     if (result != 0) {
-        ERROR("syslogd: failed to register the serial protocol: %i", result);
+        ERROR("syslogd: failed to register the serial protocol: %i", errno);
     }
 
     status = __StartSerialOutput();
@@ -164,49 +215,4 @@ void sys_log_uninhibit_invocation(struct gracht_message* message)
 {
     _CRT_UNUSED(message);
     ConsoleUninhibit();
-}
-
-void
-sys_device_event_protocol_device_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId,
-    _In_ const uuid_t     driverId,
-    _In_ const uint8_t    protocolId)
-{
-    _CRT_UNUSED(client);
-    SerialOutputPortFound(deviceId, driverId, protocolId);
-}
-
-void
-sys_device_event_device_update_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId,
-    _In_ const uint8_t    connected)
-{
-    _CRT_UNUSED(client);
-    if (!connected) {
-        SerialOutputPortRemoved(deviceId);
-    }
-}
-
-// The log is only sent, so received bytes are left for other clients of the
-// port to read.
-void
-ctt_serial_event_data_received_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId,
-    _In_ const uint32_t   available)
-{
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(deviceId);
-    _CRT_UNUSED(available);
-}
-
-void
-ctt_serial_event_transmit_ready_invocation(
-    _In_ gracht_client_t* client,
-    _In_ const uuid_t     deviceId)
-{
-    _CRT_UNUSED(client);
-    SerialOutputTransmitReady(deviceId);
 }
