@@ -5,6 +5,9 @@ enable_language(C)
 # copies the image into temporary physical memory and rejects images marked as
 # fixed when that memory differs from the linked address. No relocation is
 # applied to this temporary copy; the kernel still maps it at the address below.
+# The kernel maps Phoenix at the start of user code (MEMORY_LOCATION_RING3_CODE
+# in the kernel's arch.h) and jumps to the linked entry point, so each base must
+# match that value. Nothing checks it at run time.
 set (PHOENIX_BASE_ADDRESS "0x100000")
 set (PHOENIX_LINKER_FLAGS "-entry:__phoenix_main,")
 if (VALI_ARCH STREQUAL "i386")
@@ -12,7 +15,7 @@ if (VALI_ARCH STREQUAL "i386")
 elseif (VALI_ARCH STREQUAL "amd64")
     set (PHOENIX_BASE_ADDRESS "0x8000000000")
 elseif (VALI_ARCH STREQUAL "aarch64")
-    set (PHOENIX_BASE_ADDRESS "0x8000000000")
+    set (PHOENIX_BASE_ADDRESS "0x400000000000")
 else ()
     message(FATAL_ERROR "phoenix: unsupported architecture ${VALI_ARCH}")
 endif ()
