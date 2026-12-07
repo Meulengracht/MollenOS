@@ -92,7 +92,9 @@
  *   are in the 32-bit present state register, which needs no change.
  * - The write delay applies to these writes as to every other one.
  * The host lists SDR50 and DDR50 and says that SDR50 needs tuning. SD
- * UHS-I has not run on a Raspberry Pi 4 yet.
+ * UHS-I ran on a Raspberry Pi 4 on 2026-12-07: a card switched to 1.8 V and
+ * came up at DDR50 at 50 MHz, tuned after 40 tuning blocks. SDR50 has not
+ * run there.
  *
  * DMA: the 64-bit table format is never used, because the controller's bus
  * to memory is not known to carry the upper address bits. The variant leaves
