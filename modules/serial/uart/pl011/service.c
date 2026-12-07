@@ -23,6 +23,7 @@
  */
 
 #include <ddk/utils.h>
+#include <errno.h>
 
 #include <ctt_serial_service_server.h>
 
@@ -144,18 +145,24 @@ Pl011ServiceNotify(
     // the subscriber moved into its place is sent to in the same pass.
     while (i < port->SubscriberCount) {
         gracht_conn_t client = port->Subscribers[i];
+        const char*   event = NULL;
 
         result = 0;
         if (receiveDue) {
+            event = "data_received";
             result = ctt_serial_event_data_received_single(__crt_get_module_server(), client, port->DeviceId, available);
         }
         if (result == 0 && transmitDue) {
+            event = "transmit_ready";
             result = ctt_serial_event_transmit_ready_single(__crt_get_module_server(), client, port->DeviceId);
         }
 
+        // errno tells why, for example ENOENT when gracht no longer knows
+        // the client, or a timeout when the client did not take the message
+        // within the link's send timeout.
         if (result != 0) {
-            WARNING("PL011 %u: sending an event to client %i failed (%i), removing the subscriber",
-                port->DeviceId, (int)client, result);
+            WARNING("PL011 %u: sending %s to client %i failed (%i, errno %i), removing the subscriber",
+                port->DeviceId, event, (int)client, result, errno);
             __RemoveSubscriber(port, i);
             continue;
         }
@@ -194,8 +201,8 @@ __NotifyNewSubscriber(
 
     result = ctt_serial_event_data_received_single(__crt_get_module_server(), client, port->DeviceId, available);
     if (result != 0) {
-        WARNING("PL011 %u: sending an event to client %i failed (%i), removing the subscriber",
-            port->DeviceId, (int)client, result);
+        WARNING("PL011 %u: sending data_received to new client %i failed (%i, errno %i), removing the subscriber",
+            port->DeviceId, (int)client, result, errno);
         __RemoveSubscriber(port, index);
     }
 }
@@ -367,6 +374,17 @@ ctt_serial_subscribe_port_invocation(
 
         if (oserr == OS_EOK && port->SubscriberCount == CTT_SERIAL_LIMIT_SUBSCRIBERS) {
             oserr = OS_EBUSY;
+        }
+
+        // Events are sent to the client with the _single calls, which only
+        // reach a client the gracht server knows. On the Vali IPC link a
+        // client is known after its first gracht subscribe or after this
+        // registration. Without it every event failed with ENOENT, and the
+        // subscriber was removed.
+        if (oserr == OS_EOK && gracht_server_register_client(message)) {
+            ERROR("PL011 %u: registering client %i for events failed (errno %i)",
+                port->DeviceId, (int)message->client, errno);
+            oserr = OS_EOOM;
         }
 
         if (oserr == OS_EOK) {
