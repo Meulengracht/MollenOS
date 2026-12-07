@@ -19,7 +19,9 @@
  */
 
 #include <arch/aarch64/arch.h>
+#include <arch/interrupts.h>
 #include <component/ic.h>
+#include <debug.h>
 #include <devicetree.h>
 #include <interrupts/interrupts.h>
 
@@ -49,4 +51,19 @@ Arm64PlatformInterruptInitialize(
         return status;
     }
     return Arm64Bcm2711MsiInitialize(tree, controller->Id, interruptCount);
+}
+
+oserr_t
+ArchInterruptCreatePciMessageController(
+    _In_  uint32_t segment,
+    _In_  uint16_t requesterId,
+    _Out_ uuid_t*  idOut)
+{
+    // The Pi has no ITS. Its PCI functions use the MSI controller of their
+    // host (the BCM2711 MSI block or the RP1 MIP), which deviced finds
+    // through the device tree.
+    (void)idOut;
+    TRACE("ArchInterruptCreatePciMessageController: %u:%04x uses the controller of its host on RPi",
+          segment, requesterId);
+    return OS_ENOTSUPPORTED;
 }

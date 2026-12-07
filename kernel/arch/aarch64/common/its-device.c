@@ -208,6 +208,12 @@ __MapDevice(
         return status;
     }
     device->State = ItsDeviceMapped;
+
+    // One line per device that really uses the ITS, at the level of the
+    // line that reports the unit as on.
+    DEBUG("GICv3 ITS device mapped: id=%u device-id=%u itt=%llx event-id-bits=%u node=%u requester=%04x",
+        unit->Description->Identifier, device->DeviceId, device->Itt.PhysicalBase, device->EventBits,
+        device->Identity.FirmwareNode, device->Identity.RequesterId);
     return OS_EOK;
 }
 

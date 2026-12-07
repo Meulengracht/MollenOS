@@ -23,12 +23,9 @@
 #include <arch/io.h>
 #include <debug.h>
 #include <memoryspace.h>
+#include <os/barrier.h>
 
 #include "pci.h"
-
-#if defined(__aarch64__)
-#include "../arch/aarch64/common/device.h"
-#endif
 
 // The MCFG table is never released once it is set. It is only set after the
 // whole table has been validated, and before any AML can do PCI accesses.
@@ -61,20 +58,31 @@ AcpiPciInitializeConfig(void)
     g_pciMcfg = table;
 }
 
+/**
+ * @brief Maps the 4 KiB configuration space of one PCI function.
+ *
+ * The page is mapped as non-cached Device memory on every architecture. The
+ * ACPICA mapper (AcpiOsMapMemory) is not used here on purpose. It takes the
+ * cache setting from the firmware memory map, and firmware may list the ECAM
+ * window with the write-back bit, which would map configuration registers as
+ * cached memory. The mapping is persistent, so unmapping it never frees the
+ * physical pages.
+ *
+ * @param physical The physical address of the function's configuration space.
+ *                 Must be 4 KiB aligned.
+ * @return The virtual address of the mapping, or 0 if the page could not be
+ *         mapped.
+ */
 static uintptr_t
 __MapConfigFunction(
     _In_ uint64_t physical)
 {
-#if defined(__aarch64__)
-    // Map as Device-nGnRnE through Arm64MapDevice, which also checks that the
-    // range is not mapped as Normal RAM. We cannot use the ACPICA table mapper
-    // here, as it does not map MMIO.
-    return Arm64MapDevice(physical, 4096);
-#else
     uintptr_t mapping;
     oserr_t   status;
 
     if (physical > UINTPTR_MAX - 4095) {
+        ERROR("ACPI PCI: configuration space at 0x%llx is out of the address range",
+              (unsigned long long)physical);
         return 0;
     }
     status = MemorySpaceMap(
@@ -87,20 +95,33 @@ __MapConfigFunction(
         },
         &mapping
     );
-    return status == OS_EOK ? mapping : 0;
-#endif
+    if (status != OS_EOK) {
+        ERROR("ACPI PCI: mapping configuration space at 0x%llx failed: %u",
+              (unsigned long long)physical, status);
+        return 0;
+    }
+    return mapping;
 }
 
+/**
+ * @brief Orders one configuration access against the accesses around it.
+ *
+ * Called before and after each access. mb() is a full memory barrier (dmb sy
+ * on AArch64, mfence on amd64, a locked add on i386). It keeps the access in
+ * order with other device register accesses and with the page table store of
+ * the unmap that follows.
+ *
+ * No dsb is needed here to finish the access before the mapping is removed.
+ * On AArch64 the unmap ends in __SynchronizeTables, in
+ * arch/aarch64/common/memory.c. It runs dsb ishst, tlbi vmalle1is, dsb ish
+ * and isb after the page table entry is cleared. The dsb after the TLB
+ * invalidation waits until every access that used the old translation is
+ * complete.
+ */
 static void
 __ConfigBarrier(void)
 {
-#if defined(__aarch64__)
-    // Keep configuration accesses in order with other device register accesses,
-    // and make sure writes are done before the temporary mapping is removed.
-    __asm__ volatile("dsb sy" ::: "memory");
-#else
-    __asm__ volatile("" ::: "memory");
-#endif
+    mb();
 }
 
 ACPI_STATUS
@@ -116,10 +137,10 @@ AcpiPciConfig(
     uintptr_t                   mapping;
     uintptr_t                   address;
     size_t                      bytes;
+    oserr_t                     status;
 
 #if defined(__i386__) || defined(__amd64__)
     size_t                      legacyValue;
-    oserr_t                     status;
 #endif
 
     // PCI configuration accesses are 8, 16 or 32 bits. ACPICA splits wider
@@ -198,7 +219,10 @@ AcpiPciConfig(
     
     // The mapping is persistent, so unmapping only removes the virtual mapping
     // and never frees the configuration pages described by firmware.
-    if (MemorySpaceUnmap(GetDomainMemorySpace(), mapping, 4096) != OS_EOK) {
+    status = MemorySpaceUnmap(GetDomainMemorySpace(), mapping, 4096);
+    if (status != OS_EOK) {
+        ERROR("ACPI PCI: unmapping configuration space at 0x%llx failed: %u",
+              (unsigned long long)physical, status);
         return AE_ERROR;
     }
     return AE_OK;

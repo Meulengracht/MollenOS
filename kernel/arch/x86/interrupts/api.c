@@ -108,6 +108,20 @@ InterruptMessageVector(
     return OS_EOK;
 }
 
+oserr_t
+ArchInterruptCreatePciMessageController(
+    _In_  uint32_t segment,
+    _In_  uint16_t requesterId,
+    _Out_ uuid_t*  idOut)
+{
+    // Every PCI function on x86 shares the platform's message controller,
+    // whose vectors any function can use.
+    (void)idOut;
+    TRACE("ArchInterruptCreatePciMessageController: %u:%04x uses the platform controller on x86",
+          segment, requesterId);
+    return OS_ENOTSUPPORTED;
+}
+
 static inline uuid_t
 __GetBspCoreId(void)
 {

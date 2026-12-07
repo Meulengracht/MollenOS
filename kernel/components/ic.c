@@ -458,32 +458,101 @@ CreateInterruptMessageController(
     return OS_EOK;
 }
 
+// Copies the ID of the message controller with the identity to idOut.
+// Returns 0 and leaves idOut unchanged when no controller has it.
+static int
+__CopyMessageControllerId(
+    _In_  const InterruptMessageControllerIdentity_t* identity,
+    _Out_ uuid_t*                                     idOut)
+{
+    SystemInterruptController_t* controller;
+
+    SpinlockAcquireIrq(&g_controllerLock);
+    controller = __FindMessageController(identity);
+    if (controller != NULL) {
+        *idOut = controller->Id;
+    }
+    SpinlockReleaseIrq(&g_controllerLock);
+    return controller != NULL;
+}
+
+// Asks the architecture to create the controller of a PCI function that has
+// none yet. Called without g_controllerLock held, because the hook allocates
+// and takes a mutex.
+// Two callers can ask for the same function at the same time. The hook
+// answers OS_EEXISTS to the one that comes second, and that caller then gets
+// the ID of the controller the first one created. OS_EEXISTS while no
+// controller has the identity means that the function's messages would carry
+// the hardware ID of another function, which has a controller already. The
+// function then gets no controller of its own, so the answer is
+// OS_ENOTSUPPORTED.
+static oserr_t
+__CreatePciFunctionController(
+    _In_  const InterruptMessageControllerIdentity_t* query,
+    _Out_ uuid_t*                                     idOut)
+{
+    oserr_t status;
+
+    status = ArchInterruptCreatePciMessageController(
+        query->FirmwareNode,
+        (uint16_t)query->RequesterId,
+        idOut
+    );
+    if (status == OS_EOK) {
+        TRACE("__CreatePciFunctionController: controller %u for PCI function %u:%04x",
+              *idOut, query->FirmwareNode, query->RequesterId);
+        return OS_EOK;
+    }
+
+    if (status == OS_ENOTSUPPORTED) {
+        TRACE("__CreatePciFunctionController: no controller for PCI function %u:%04x",
+              query->FirmwareNode, query->RequesterId);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (status != OS_EEXISTS) {
+        ERROR("__CreatePciFunctionController: ArchInterruptCreatePciMessageController %u:%04x failed: %u",
+              query->FirmwareNode, query->RequesterId, status);
+        return status;
+    }
+
+    if (!__CopyMessageControllerId(query, idOut)) {
+        WARNING("__CreatePciFunctionController: PCI function %u:%04x shares its message hardware ID "
+                "with another function, it gets no controller",
+                query->FirmwareNode, query->RequesterId);
+        return OS_ENOTSUPPORTED;
+    }
+    TRACE("__CreatePciFunctionController: controller %u for PCI function %u:%04x was created by another caller",
+          *idOut, query->FirmwareNode, query->RequesterId);
+    return OS_EOK;
+}
+
 oserr_t
 InterruptMessageControllerResolve(
     _In_  const InterruptMessageControllerIdentity_t* query,
     _Out_ uuid_t*                                     idOut)
 {
-    SystemInterruptController_t* controller;
-
     TRACE("InterruptMessageControllerResolve(query=%p)", query);
     if (!__ValidControllerQuery(query) || idOut == NULL) {
         WARNING("InterruptMessageControllerResolve: invalid query or missing output");
         return OS_EINVALPARAMS;
     }
 
-    SpinlockAcquireIrq(&g_controllerLock);
-    controller = __FindMessageController(query);
-    if (controller != NULL) {
-        *idOut = controller->Id;
+    if (__CopyMessageControllerId(query, idOut)) {
+        TRACE("InterruptMessageControllerResolve: controller %u", *idOut);
+        return OS_EOK;
     }
-    SpinlockReleaseIrq(&g_controllerLock);
-    if (controller == NULL) {
-        TRACE("InterruptMessageControllerResolve: no controller for kind %u, node %u, requester %x",
-              query->Kind, query->FirmwareNode, query->RequesterId);
-        return OS_ENOTSUPPORTED;
+
+    // Controllers of PCI functions are created on the first resolve, by the
+    // architecture. Every other controller is registered during platform
+    // start, so an unknown identity has none.
+    if (query->Kind == InterruptMessageControllerKindPciFunction) {
+        return __CreatePciFunctionController(query, idOut);
     }
-    TRACE("InterruptMessageControllerResolve: controller %u", controller->Id);
-    return OS_EOK;
+
+    TRACE("InterruptMessageControllerResolve: no controller for kind %u, node %u, requester %x",
+          query->Kind, query->FirmwareNode, query->RequesterId);
+    return OS_ENOTSUPPORTED;
 }
 
 oserr_t

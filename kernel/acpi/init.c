@@ -49,12 +49,9 @@ AcpiInstallHandlers(void)
 {
     ACPI_STATUS Status;
 
-    // Install default system memory handler
-    Status = AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_MEMORY,
-        ACPI_DEFAULT_HANDLER, NULL, NULL);
-    if (Status != AE_SAME_HANDLER && ACPI_FAILURE(Status)) {
-        return Status;
-    }
+    // SystemMemory is left out. AcpiInitialize installs the kernel's own
+    // handler for it (AcpiOsInstallSystemMemoryHandler), and installing the
+    // default handler over it would fail with AE_ALREADY_EXISTS.
 
     // Install default io memory handler
     Status = AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_IO,
@@ -110,6 +107,16 @@ void AcpiInitialize(void)
     // AML can access PCI_Config while tables are loaded or _INI is evaluated,
     // so set up PCI configuration access (with segment support) before both.
     AcpiPciInitializeConfig();
+
+    // Install the kernel's SystemMemory handler before the tables are loaded.
+    // AcpiLoadTables keeps a handler that is already installed, and no AML
+    // runs and no operation region exists before it. On failure, ACPICA
+    // installs its default handler instead, which does not refuse unaligned
+    // accesses to Device memory. Boot continues with that.
+    status = AcpiOsInstallSystemMemoryHandler();
+    if (ACPI_FAILURE(status)) {
+        ERROR("AcpiInitialize failed to install the SystemMemory handler, %u", status);
+    }
 
     // Create the ACPI namespace from ACPI tables
     TRACE("AcpiInitialize loading acpi tables");

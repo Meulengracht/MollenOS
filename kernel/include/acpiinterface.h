@@ -170,20 +170,40 @@ typedef struct AcpiDevice {
  *
  * @return OS_EOK on success, or an ACPICA setup/platform-discovery error.
  */
-KERNELAPI oserr_t KERNELABI AcpiInitializeEarly(void);
+KERNELAPI oserr_t KERNELABI
+AcpiInitializeEarly(void);
 
 /* Initializes the full access and functionality
  * of ACPICA / ACPI and allows for scanning of ACPI devices */
-KERNELAPI void KERNELABI AcpiInitialize(void);
+KERNELAPI void KERNELABI
+AcpiInitialize(void);
+
+/**
+ * @brief Installs the kernel's handler for SystemMemory operation regions.
+ *
+ * Defined in the ACPICA OS layer (osvalikmem.c). The handler refuses an
+ * unaligned access to Device memory with AE_AML_ALIGNMENT and passes every
+ * other access to ACPICA's default SystemMemory handler. Must be called after
+ * AcpiInitializeSubsystem and before AcpiLoadTables. AcpiLoadTables then keeps
+ * this handler instead of installing the default one, and every SystemMemory
+ * region in the namespace uses it.
+ *
+ * @return AE_OK, or the error from AcpiInstallAddressSpaceHandler, which is
+ *         also logged.
+ */
+KERNELAPI ACPI_STATUS KERNELABI
+AcpiOsInstallSystemMemoryHandler(void);
 
 /* AcpiDevicesScan
  * Scan the ACPI namespace for devices and irq-routings, 
  * this is very neccessary for getting correct irqs */
-KERNELAPI ACPI_STATUS KERNELABI AcpiDevicesScan(void);
+KERNELAPI ACPI_STATUS KERNELABI
+AcpiDevicesScan(void);
 
 /* This returns ACPI_NOT_AVAILABLE if ACPI is not available
  * on the system, or ACPI_AVAILABLE if acpi is available */
-__EXTERN int AcpiAvailable(void);
+KERNELAPI int KERNELABI
+AcpiAvailable(void);
 
 /**
  *
@@ -203,7 +223,7 @@ AcpiDeviceLookup(
  * @param handle The ACPICA namespace handle. This is never an identifier from userspace.
  * @return The matching device, or NULL if no device data was created for the handle.
  */
-__EXTERN AcpiDevice_t*
+KERNELAPI AcpiDevice_t* KERNELABI
 AcpiDeviceLookupHandle(
     _In_ ACPI_HANDLE handle);
 
@@ -226,8 +246,8 @@ KERNELAPI ACPI_STATUS KERNELABI
 AcpiDeviceGetBusAndSegment(
     _InOut_ AcpiDevice_t* Device);
 
-__EXTERN ACPI_STATUS AcpiDeviceGetBusId(AcpiDevice_t *Device, uint32_t Type);
-__EXTERN ACPI_STATUS AcpiDeviceGetFeatures(AcpiDevice_t *Device);
+KERNELAPI ACPI_STATUS KERNELABI AcpiDeviceGetBusId(AcpiDevice_t *Device, uint32_t Type);
+KERNELAPI ACPI_STATUS KERNELABI AcpiDeviceGetFeatures(AcpiDevice_t *Device);
 
 /* AcpiDeviceGetIrqRoutings
  * Reads the device's interrupt routes through ACPICA. */
@@ -260,15 +280,15 @@ AcpiDeviceParsePower(
  * @param deviceStatusOut
  * @return
  */
-ACPI_STATUS
+KERNELAPI ACPI_STATUS KERNELABI
 AcpiDeviceQueryStatus(
         _In_  ACPI_HANDLE   acpiHandle,
         _Out_ unsigned int* deviceStatusOut);
 
 /* Device Type Helpers */
-__EXTERN ACPI_STATUS AcpiDeviceIsVideo(AcpiDevice_t *Device);
-__EXTERN ACPI_STATUS AcpiDeviceIsDock(AcpiDevice_t *Device);
-__EXTERN ACPI_STATUS AcpiDeviceIsBay(AcpiDevice_t *Device);
-__EXTERN ACPI_STATUS AcpiDeviceIsBattery(AcpiDevice_t *Device);
+KERNELAPI ACPI_STATUS KERNELABI AcpiDeviceIsVideo(AcpiDevice_t *Device);
+KERNELAPI ACPI_STATUS KERNELABI AcpiDeviceIsDock(AcpiDevice_t *Device);
+KERNELAPI ACPI_STATUS KERNELABI AcpiDeviceIsBay(AcpiDevice_t *Device);
+KERNELAPI ACPI_STATUS KERNELABI AcpiDeviceIsBattery(AcpiDevice_t *Device);
 
 #endif //!__ACPI_INTERFACE_H__

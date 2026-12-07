@@ -90,6 +90,7 @@ if (VALI_BUILD_FEATURE_ACPI)
         acpi/iort-catalogue.c
         acpi/iort-dma.c
         acpi/iort-msi.c
+        acpi/its-pci.c
         acpi/pci-dma.c
         acpi/pci-irq.c
         

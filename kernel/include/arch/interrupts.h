@@ -129,5 +129,41 @@ KERNELAPI oserr_t KERNELABI InterruptMessageVector(
     _In_ InterruptDescriptor_t* descriptor,
     _In_ InterruptMessage_t*    message);
 
+/**
+ * @brief Create the message controller of one PCI function, on an
+ * architecture where each function has a controller of its own.
+ *
+ * A GICv3 ITS (Interrupt Translation Service) keeps one translation table
+ * per device, so on generic AArch64 every PCI function that sends message
+ * interrupts through an ITS needs its own controller. The controller is
+ * registered under the PciFunction identity of the function (segment and
+ * requester ID). Other architectures have no such controller and answer
+ * OS_ENOTSUPPORTED.
+ *
+ * InterruptMessageControllerResolve calls this when no controller has the
+ * identity yet. Runs in thread context with no spinlock held, as it may
+ * allocate, take a mutex and wait. Two callers may ask for the same function
+ * at the same time. The second one then gets OS_EEXISTS.
+ *
+ * @param segment     PCI segment group of the function, 0 to 0xFFFF.
+ * @param requesterId Requester ID of the function: the bus number in bits
+ *                    15:8, the device number in bits 7:3 and the function
+ *                    number in bits 2:0.
+ * @param idOut       Receives the ID of the new controller. Unchanged on
+ *                    failure.
+ * @return OS_EOK when the controller was created. OS_ENOTSUPPORTED when the
+ *         function gets no controller of its own, and its driver must use
+ *         another controller or a wired interrupt. OS_EEXISTS when a
+ *         controller with this identity was created meanwhile, or when the
+ *         function's messages would carry the same hardware ID as another
+ *         function that already has a controller. Any other error is a
+ *         failure while creating the controller.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchInterruptCreatePciMessageController(
+    _In_  uint32_t segment,
+    _In_  uint16_t requesterId,
+    _Out_ uuid_t*  idOut);
+
 
 #endif //!__VALI_ARCH_INTERRUPT_H__
