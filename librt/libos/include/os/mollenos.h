@@ -33,9 +33,18 @@
 _CODE_BEGIN
 
 /**
- * @brief Converts an OS error code to its errno-compatible value.
+ * @brief Converts an OS error code to its errno value without modifying errno.
  * @param code OS error code to convert.
- * @return The corresponding errno value.
+ * @return The corresponding errno value, or EINVAL if code is out of range.
+ */
+CRTDECL(int,
+OsErrToErrNoCode(
+        _In_ oserr_t code));
+
+/**
+ * @brief Converts an OS error code to its errno value and stores it in errno.
+ * @param code OS error code to convert.
+ * @return 0 if code is OS_EOK, or -1 otherwise.
  */
 CRTDECL(int,
 OsErrToErrNo(

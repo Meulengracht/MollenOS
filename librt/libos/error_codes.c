@@ -63,16 +63,23 @@ const int g_errorCodeTable[__OS_ECOUNT] = {
 };
 
 int
+OsErrToErrNoCode(
+        _In_ oserr_t code)
+{
+    if (code >= __OS_ECOUNT) {
+        return EINVAL;
+    }
+
+    return g_errorCodeTable[code];
+}
+
+int
 OsErrToErrNo(
         _In_ oserr_t code)
 {
     int errnoCode;
-    if (code >= __OS_ECOUNT) {
-        _set_errno(EINVAL);
-        return -1;
-    }
 
-    errnoCode = g_errorCodeTable[code];
+    errnoCode = OsErrToErrNoCode(code);
     _set_errno(errnoCode);
     return code == OS_EOK ? 0 : -1;
 }
