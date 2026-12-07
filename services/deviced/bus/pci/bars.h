@@ -135,8 +135,10 @@ PciDescribeAssignedBar(
  * @brief Logs warnings for BARs that cannot be used.
  *
  * Checks all six entries. Unassigned, invalid and out-of-window BARs produce
- * warnings. Absent and assigned BARs are skipped. The descriptions and device
- * resources are left unchanged.
+ * warnings. Absent and assigned BARs are skipped. On a host whose windows are
+ * assignable, unassigned and out-of-window BARs only produce trace messages,
+ * because PciAssignHostBars places them after the scan. The descriptions and
+ * device resources are left unchanged.
  *
  * @param host PCI host used to identify the segment in diagnostic messages.
  * @param device PCI device used to identify the function in diagnostic messages.
@@ -202,5 +204,17 @@ PciRegisterBars(
 __EXTERN oserr_t
 PciAssignHostBars(
     _In_ struct PciDevice* root);
+
+/**
+ * @brief Tells whether PciAssignHostBars will give a BAR an address: it has a
+ * size, and it is unassigned or outside the host windows. On a host whose
+ * windows are assignable, such a BAR is placed before anything is published.
+ *
+ * @param bar The BAR description.
+ * @return Nonzero when the BAR still needs an address.
+ */
+__EXTERN int
+PciBarNeedsAddress(
+    _In_ const struct PciBar* bar);
 
 #endif //!__PCI_BARS_INTERFACE__

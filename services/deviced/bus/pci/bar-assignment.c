@@ -130,6 +130,13 @@ __BarNeedsAddress(
 // Tells whether a BAR decodes a bus range that a new BAR must stay out of.
 // Absent BARs and BARs waiting for an address hold no range. Every other
 // state has an address, even when the BAR can't be used.
+int
+PciBarNeedsAddress(
+    _In_ const struct PciBar* bar)
+{
+    return __BarNeedsAddress(bar);
+}
+
 static int
 __BarHoldsRange(
     _In_ const struct PciBar* bar)

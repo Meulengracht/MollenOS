@@ -93,10 +93,18 @@ __DescribeAddressedBar(
             &bar->CpuAddress
         );
         if (oserr != OS_EOK) {
-            WARNING("PciDescribeBar: segment %u space %u BAR at 0x%llx+0x%llx "
-                "cannot be translated (%u)",
-                host->Identification.Segment, space, (unsigned long long)address,
-                (unsigned long long)size, oserr);
+            // On a host whose windows are assignable, PciAssignHostBars moves
+            // such a BAR into a window, and reports it if it can't.
+            if (host->Resources.Policy == PciHostWindowsAssignable) {
+                TRACE("PciDescribeBar: segment %u space %u BAR at 0x%llx+0x%llx is outside the host "
+                    "windows and gets a new address", host->Identification.Segment, space,
+                    (unsigned long long)address, (unsigned long long)size);
+            } else {
+                WARNING("PciDescribeBar: segment %u space %u BAR at 0x%llx+0x%llx "
+                    "cannot be translated (%u)",
+                    host->Identification.Segment, space, (unsigned long long)address,
+                    (unsigned long long)size, oserr);
+            }
             bar->CpuAddress = 0;
             bar->State = PciBarOutsideWindow;
             return;

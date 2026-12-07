@@ -103,6 +103,16 @@ PciDiagnoseBars(
     _In_ const struct PciBar bars[PCI_BAR_COUNT])
 {
     for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+        // PciAssignHostBars places these BARs on a host whose windows are
+        // assignable, such as a BCM2712 host after its PCIe reset, and
+        // reports a BAR it can't place.
+        if (host->Resources.Policy == PciHostWindowsAssignable && PciBarNeedsAddress(&bars[i])) {
+            TRACE("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u needs an address (state %u)",
+                host->Identification.Segment, device->Bus, device->Slot, device->Function,
+                i, bars[i].State);
+            continue;
+        }
+
         if (bars[i].State == PciBarUnassigned) {
             WARNING("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u is unassigned (size 0x%llx)",
                 host->Identification.Segment, device->Bus, device->Slot, device->Function,

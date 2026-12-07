@@ -28,6 +28,7 @@
 #include <bus/pci/host-private.h>
 #include <bus/pci/device.h>
 #include <bus/pci/function-handlers.h>
+#include <bus/pci/bars.h>
 #include <bus/pci/config.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/isolation.h>
@@ -89,6 +90,24 @@ __HasHostControllerBars(
     }
     
     return device->Bus == firmware->BusStart && device->Slot == 0 && device->Function == 0;
+}
+
+// Tells whether PciAssignHostBars will place one of the device's BARs: the
+// host's windows are assignable, and a BAR is unassigned or outside them.
+static int
+__HasBarsToPlace(
+    _In_ PciDevice_t* device)
+{
+    if (device->Host->Resources.Policy != PciHostWindowsAssignable) {
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+        if (PciBarNeedsAddress(&device->Resources.Bars[i])) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // A root port or a switch downstream port leads to a single link, and only
@@ -380,7 +399,15 @@ __PciCheckFunction(
         PciDiagnoseBars(device->Host, &resources, device->Resources.Bars);
     }
     
-    if (device->Handler != NULL && !device->IsBridge) {
+    // A BAR that still needs an address is placed after the scan
+    // (PciAssignHostBars), and the attachment is retried then, so it is not
+    // tried now. RP1 on a BCM2712 host has all three BARs in that state after
+    // the PCIe reset.
+    if (device->Handler != NULL && !device->IsBridge && __HasBarsToPlace(device)) {
+        TRACE("__PciCheckFunction: %u:%u:%u.%u attaches after its BARs are placed",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        device->AttachmentStatus = OS_EBUSY;
+    } else if (device->Handler != NULL && !device->IsBridge) {
         TRACE("__PciCheckFunction: attaching handler to %u:%u:%u.%u",
             device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
         oserr = device->Handler->Attach(device, &device->Resources, &device->Attachment);

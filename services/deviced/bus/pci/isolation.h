@@ -39,9 +39,13 @@ struct PciDevice;
  *    must have SV, RR, CR and UF on in its ACS control register. So must every
  *    Root Port and Downstream Port above it, and an Upstream Port that is part
  *    of a multi-function device. A bit that the ACS capability register does
- *    not report counts as on. A device is multi-function when bit 7 of the
- *    header type register is set, and functions 1 to 7 always count as part
- *    of one. On a host without extended configuration space ACS cannot be
+ *    not report counts as on. A Root Port whose vendor and device ID are in
+ *    the table of Root Ports in isolation.c counts as having the bits of its
+ *    table entry on, and its ACS capability is not read. The table applies
+ *    only to Root Ports. Any other function or port that needs the check and
+ *    has no ACS capability is refused. A device is multi-function when bit 7
+ *    of the header type register is set, and functions 1 to 7 always count as
+ *    part of one. On a host without extended configuration space ACS cannot be
  *    read, so only a single-function device directly on the root bus passes
  *    there.
  *
@@ -53,7 +57,9 @@ struct PciDevice;
  *               device of its host. The host root device itself is refused.
  * @return OS_EOK when the function may be translated. OS_ENOTSUPPORTED when a
  *         rule refuses it. A refusal logs one warning that names the function
- *         or port that failed and why.
+ *         or port that failed and why. A port that passes through the table
+ *         logs one debug line that names the function, the port and its
+ *         table entry.
  */
 __EXTERN oserr_t
 PciDeviceCheckIsolation(

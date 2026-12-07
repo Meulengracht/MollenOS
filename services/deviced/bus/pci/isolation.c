@@ -18,7 +18,9 @@
  * isolation.h. PciDeviceCheckIsolation applies the bridge rule and the ACS
  * rule that decide whether a function can get a translated DMA domain of its
  * own. PciDeviceEnableAcs turns on the ACS bits that the ACS rule looks for.
- * The rules follow pci_acs_enabled and pci_acs_path_enabled in Linux.
+ * The rules follow pci_acs_enabled and pci_acs_path_enabled in Linux. A
+ * small table of Root Ports that isolate without an ACS capability
+ * (g_pciAcsRootPorts) holds entries taken from the Linux ACS quirk table.
  */
 
 //#define __TRACE
@@ -37,6 +39,52 @@
     (((bits) & PCI_ACS_REQUEST_REDIRECT) ? " RR" : ""), \
     (((bits) & PCI_ACS_COMPLETION_REDIRECT) ? " CR" : ""), \
     (((bits) & PCI_ACS_UPSTREAM_FORWARDING) ? " UF" : "")
+
+// PCI vendor ID of Qualcomm.
+#define __PCI_VENDOR_ID_QUALCOMM 0x17CBU
+
+// A device ID register that reads as all ones belongs to a function that did
+// not answer.
+#define __PCI_DEVICE_ID_NONE 0xFFFFU
+
+/**
+ * @brief One Root Port in g_pciAcsRootPorts. VendorId and DeviceId select the
+ * port, Bits lists the ACS bits (SV, RR, CR, UF) that the port provides
+ * without reporting them, and Description names the port in the log.
+ */
+struct __PciAcsRootPort {
+    uint16_t    VendorId;
+    uint16_t    DeviceId;
+    uint16_t    Bits;
+    const char* Description;
+};
+
+// Root Ports that isolate the functions below them without an ACS capability.
+// The ACS rule counts the bits of an entry as on for a Root Port with the
+// same vendor and device ID, and does not read its ACS capability. Linux keeps
+// the same entries in pci_dev_acs_enabled (drivers/pci/quirks.c), where they
+// use pci_quirk_qcom_rp_acs.
+//
+// The Qualcomm Root Ports below do the work of SV, RR, CR and UF in hardware,
+// as the comment on pci_quirk_qcom_rp_acs in Linux describes:
+// - The port checks the requester ID of every request from below it. A
+//   request with a wrong ID ends with Completer Abort, where an ACS port would
+//   report an ACS Violation.
+// - The port does not pass requests from one device to another below it.
+// - Each Root Port is a Root Complex of its own, with its own PCI segment
+//   number. No request can travel from one Root Port to another.
+//
+// An entry claims isolation that the port does not report itself. With a
+// wrong entry, DMA from one device can reach another device without passing
+// the IOMMU. Only add an entry with evidence that the hardware isolates, such
+// as an entry in Linux or a statement from the vendor.
+static const struct __PciAcsRootPort g_pciAcsRootPorts[] = {
+    { __PCI_VENDOR_ID_QUALCOMM, 0x0400, PCI_ACS_ISOLATION_BITS, "Qualcomm QDF2xxx Root Port" },
+    { __PCI_VENDOR_ID_QUALCOMM, 0x0401, PCI_ACS_ISOLATION_BITS, "Qualcomm QDF2xxx Root Port" },
+    { __PCI_VENDOR_ID_QUALCOMM, 0x0115, PCI_ACS_ISOLATION_BITS, "Qualcomm SA8775P Root Port" },
+    { __PCI_VENDOR_ID_QUALCOMM, 0x0111, PCI_ACS_ISOLATION_BITS, "Qualcomm Hamoa Root Port" },
+    { __PCI_VENDOR_ID_QUALCOMM, 0x0120, PCI_ACS_ISOLATION_BITS, "Qualcomm Glymur Root Port" }
+};
 
 // Names a function or bridge for log messages by its PCI Express port type,
 // as read by PciReadExpressPortType.
@@ -108,23 +156,93 @@ __PciCheckBridges(
     return OS_EOK;
 }
 
+// Finds the entry of target in g_pciAcsRootPorts. type is the PCI Express
+// port type of target, as read by PciReadExpressPortType. The entries only
+// describe Root Ports, so a switch port or an endpoint that reports one of
+// these IDs matches nothing. The vendor and device ID are read from
+// configuration space. Returns NULL when target is not a Root Port, when it
+// does not answer the ID reads, or when no entry has both of its IDs.
+static const struct __PciAcsRootPort*
+__PciFindAcsRootPort(
+    _In_ PciDevice_t* target,
+    _In_ int          type)
+{
+    uint16_t vendorId;
+    uint16_t deviceId;
+    size_t   i;
+
+    if (type != PCI_EXPRESS_TYPE_ROOT_PORT) {
+        return NULL;
+    }
+
+    vendorId = PciReadVendorId(target->Host, target->Bus, target->Slot, target->Function);
+    deviceId = PciRead16(
+        target->Host,
+        target->Bus,
+        target->Slot,
+        target->Function,
+        PCI_DEVICE_ID_OFFSET
+    );
+    if (vendorId == PCI_VENDOR_ID_NONE || deviceId == __PCI_DEVICE_ID_NONE) {
+        // The ACS capability check that follows refuses the port with a warning.
+        TRACE("__PciFindAcsRootPort: IDs of %u:%u:%u.%u could not be read (0x%x:0x%x)",
+            target->Host->Identification.Segment, target->Bus, target->Slot, target->Function,
+            vendorId, deviceId);
+        return NULL;
+    }
+
+    for (i = 0; i < SIZEOF_ARRAY(g_pciAcsRootPorts); i++) {
+        if (g_pciAcsRootPorts[i].VendorId == vendorId && g_pciAcsRootPorts[i].DeviceId == deviceId) {
+            return &g_pciAcsRootPorts[i];
+        }
+    }
+    return NULL;
+}
+
 // Checks that one function or port has the ACS bits on that isolate the
-// function being checked. For each of SV, RR, CR and UF that the ACS
-// capability register reports, the same bit must be set in the ACS control
-// register. A bit that the register does not report counts as always on, as
-// in pci_acs_flags_enabled in Linux. Without an ACS capability the check
-// fails. The warning names target with the given role.
+// function being checked. type is the PCI Express port type of target, as
+// read by PciReadExpressPortType.
+// 1. A Root Port listed in g_pciAcsRootPorts passes when its entry provides
+//    SV, RR, CR and UF. Its ACS capability is not read. The table comes
+//    first, as pci_dev_specific_acs_enabled does in pci_acs_enabled in Linux.
+// 2. Any other function or port needs an ACS capability. For each of SV, RR,
+//    CR and UF that the ACS capability register reports, the same bit must be
+//    set in the ACS control register. A bit that the register does not report
+//    counts as always on, as in pci_acs_flags_enabled in Linux.
+// The warning names target with the given role.
 static oserr_t
 __PciCheckAcs(
     _In_ PciDevice_t* device,
     _In_ PciDevice_t* target,
+    _In_ int          type,
     _In_ const char*  role)
 {
-    PciHost_t* host = target->Host;
-    uint16_t   offset;
-    uint16_t   capabilities;
-    uint16_t   control;
-    uint16_t   missing;
+    const struct __PciAcsRootPort* knownPort;
+    PciHost_t*                     host = target->Host;
+    uint16_t                       offset;
+    uint16_t                       capabilities;
+    uint16_t                       control;
+    uint16_t                       missing;
+
+    knownPort = __PciFindAcsRootPort(target, type);
+    if (knownPort != NULL) {
+        missing = PCI_ACS_ISOLATION_BITS & (uint16_t)~knownPort->Bits;
+        if (missing != 0) {
+            WARNING("PciDeviceCheckIsolation: %u:%u:%u.%u refused, %s %u:%u:%u.%u (%s) does not "
+                    "provide ACS bits%s%s%s%s",
+                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+                role, host->Identification.Segment, target->Bus, target->Slot, target->Function,
+                knownPort->Description, __ACS_BIT_NAMES(missing));
+            return OS_ENOTSUPPORTED;
+        }
+
+        DEBUG("PciDeviceCheckIsolation: %u:%u:%u.%u: %s %u:%u:%u.%u is a %s, its ACS bits%s%s%s%s "
+              "count as on without an ACS capability",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            role, host->Identification.Segment, target->Bus, target->Slot, target->Function,
+            knownPort->Description, __ACS_BIT_NAMES(knownPort->Bits));
+        return OS_EOK;
+    }
 
     offset = PciFindExtendedCapability(
         host,
@@ -196,6 +314,8 @@ __PciCheckAcs(
 //    below cannot turn to a peer port. An Upstream Port only needs it when it
 //    is part of a multi-function device, as it could then reach its sibling
 //    functions. The bridge rule has already accepted only these three types.
+//    A Root Port listed in g_pciAcsRootPorts passes without an ACS
+//    capability (see __PciCheckAcs). No other port type can pass that way.
 static oserr_t
 __PciCheckAcsPath(
     _In_ PciDevice_t* device,
@@ -209,7 +329,10 @@ __PciCheckAcsPath(
     int          type;
 
     if (multifunction) {
-        status = __PciCheckAcs(device, device, "function");
+        // A function that is not a bridge reads port type -1, so only a
+        // listed Root Port can pass here through g_pciAcsRootPorts.
+        type = PciReadExpressPortType(device, &offset, &capabilities);
+        status = __PciCheckAcs(device, device, type, "function");
         if (status != OS_EOK) {
             return status;
         }
@@ -226,7 +349,7 @@ __PciCheckAcsPath(
             }
         }
 
-        status = __PciCheckAcs(device, bridge, __PciPortTypeName(type));
+        status = __PciCheckAcs(device, bridge, type, __PciPortTypeName(type));
         if (status != OS_EOK) {
             return status;
         }
