@@ -14,32 +14,41 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * ARM64 GIC interrupt ID to interrupt table index mapping
+ * ARM64 GIC interrupt IDs in the interrupt table
  */
 
 #include <arch/aarch64/arch.h>
-#include <interrupts/types.h>
 #include <debug.h>
 
 #include "private.h"
 #include "gic-table.h"
 
-// The extended block must start after the classic IDs and the special IDs,
-// and it must fit inside the shared interrupt table.
-_Static_assert(INTERRUPT_EXTENDED_TABLE_BASE > ARM64_GIC_SPECIAL_ID_LAST,
-    "Extended SPI table slots must not overlap classic GIC IDs");
-_Static_assert(INTERRUPT_EXTENDED_TABLE_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT <= MAX_SUPPORTED_INTERRUPTS,
-    "Extended SPI table slots must fit in the interrupt table");
+// Every GIC ID that may have a handler is also a valid table index.
+_Static_assert(ARM64_GIC_SPECIAL_ID_BASE <= MAX_SUPPORTED_INTERRUPTS,
+    "Classic GIC IDs must fit in the interrupt table");
+_Static_assert(INTERRUPT_EXTENDED_SPI_MAX_COUNT == 0 ||
+    INTERRUPT_EXTENDED_SPI_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT <= MAX_SUPPORTED_INTERRUPTS,
+    "Extended SPI IDs must fit in the interrupt table");
+_Static_assert(INTERRUPT_LPI_SLOT_COUNT == 0 ||
+    INTERRUPT_LPI_BASE + INTERRUPT_LPI_SLOT_COUNT <= MAX_SUPPORTED_INTERRUPTS,
+    "LPI IDs must fit in the interrupt table");
 
-// On RPi, table slots from INTERRUPT_MESSAGE_BASE belong to the Pi 4 MSI
-// controller. The extended SPI block must end before them.
+// On RPi, table indexes from INTERRUPT_MESSAGE_BASE are the Pi 4 MSI
+// controller's software numbers. No GIC ID may use them: the build has no
+// extended SPIs and no LPI slots, so Arm64GicTableInitialize refuses an
+// extended or LPI count, and classic IDs stop below the special IDs, which in
+// turn end below the block.
 #if defined(INTERRUPT_MESSAGE_BASE)
-_Static_assert(INTERRUPT_EXTENDED_TABLE_BASE + INTERRUPT_EXTENDED_SPI_MAX_COUNT <= INTERRUPT_MESSAGE_BASE,
-    "Extended SPI table slots must not overlap the MSI table slots");
+_Static_assert(INTERRUPT_EXTENDED_SPI_MAX_COUNT == 0,
+    "RPi builds must not hand out extended SPIs over the MSI table indexes");
+_Static_assert(INTERRUPT_LPI_SLOT_COUNT == 0,
+    "RPi builds must not hand out LPIs");
+_Static_assert(ARM64_GIC_SPECIAL_ID_LAST < INTERRUPT_MESSAGE_BASE,
+    "Classic GIC IDs must end below the MSI table indexes");
 #endif
 
-// The GIC IDs that have a table slot, as set once at boot. Both counts start
-// at zero, so every lookup fails until Arm64GicTableInitialize has run.
+// The GIC IDs that may have a handler, as set once at boot. All counts start
+// at zero, so every check fails until Arm64GicTableInitialize has run.
 static struct Arm64GicInterruptCounts g_layout;
 
 oserr_t
@@ -52,8 +61,14 @@ Arm64GicTableInitialize(
     }
 
     if (counts->ExtendedCount > INTERRUPT_EXTENDED_SPI_MAX_COUNT) {
-        ERROR("Arm64GicTableInitialize: %u extended SPIs, at most %u fit in the table",
+        ERROR("Arm64GicTableInitialize: %u extended SPIs, this build supports at most %u",
             counts->ExtendedCount, INTERRUPT_EXTENDED_SPI_MAX_COUNT);
+        return OS_EINVALPARAMS;
+    }
+
+    if (counts->LpiCount > INTERRUPT_LPI_SLOT_COUNT) {
+        ERROR("Arm64GicTableInitialize: %u LPIs, this build supports at most %u",
+            counts->LpiCount, INTERRUPT_LPI_SLOT_COUNT);
         return OS_EINVALPARAMS;
     }
 
@@ -61,61 +76,19 @@ Arm64GicTableInitialize(
     return OS_EOK;
 }
 
-// The shared kernel builds interrupt group handles with INTERRUPT_GROUP_TAG in
-// the low ten bits, and it refuses to reserve a table slot whose index ends in
-// those bits. In the extended block that is slot 2047, used by ID 5119. Report
-// that ID as unavailable here, so it is rejected before it reaches the table.
-static int
-__IsGroupTagIndex(
-    _In_ uint32_t tableIndex)
+bool
+Arm64GicHasTableSlot(
+    _In_ unsigned int interruptId)
 {
-    return (tableIndex & INTERRUPT_GROUP_TAG) == INTERRUPT_GROUP_TAG;
-}
-
-oserr_t
-Arm64GicIdToTableIndex(
-    _In_  unsigned int interruptId,
-    _Out_ uint32_t*    tableIndex)
-{
-    uint32_t index;
-
-    // Classic IDs use their own number as table index. The GIC backend never
-    // reports a count above 1020, so special IDs 1020..1023 always fail here.
+    // The GIC backend never reports a count above 1020, so the special IDs
+    // 1020..1023 always fail here.
     if (interruptId < g_layout.InterruptCount) {
-        *tableIndex = interruptId;
-        return OS_EOK;
+        return true;
     }
-
-    // Extended SPIs keep their order, but move down to the extended block.
-    if (interruptId < INTERRUPT_EXTENDED_SPI_BASE ||
-        interruptId - INTERRUPT_EXTENDED_SPI_BASE >= g_layout.ExtendedCount) {
-        return OS_ENOENT;
+    if (interruptId >= INTERRUPT_EXTENDED_SPI_BASE &&
+        interruptId - INTERRUPT_EXTENDED_SPI_BASE < g_layout.ExtendedCount) {
+        return true;
     }
-
-    index = INTERRUPT_EXTENDED_TABLE_BASE + (interruptId - INTERRUPT_EXTENDED_SPI_BASE);
-    if (__IsGroupTagIndex(index)) {
-        return OS_ENOENT;
-    }
-    
-    *tableIndex = index;
-    return OS_EOK;
-}
-
-oserr_t
-Arm64GicTableIndexToId(
-    _In_  uint32_t      tableIndex,
-    _Out_ unsigned int* interruptId)
-{
-    if (tableIndex < g_layout.InterruptCount) {
-        *interruptId = tableIndex;
-        return OS_EOK;
-    }
-
-    if (tableIndex < INTERRUPT_EXTENDED_TABLE_BASE ||
-        tableIndex - INTERRUPT_EXTENDED_TABLE_BASE >= g_layout.ExtendedCount ||
-        __IsGroupTagIndex(tableIndex)) {
-        return OS_ENOENT;
-    }
-    *interruptId = INTERRUPT_EXTENDED_SPI_BASE + (tableIndex - INTERRUPT_EXTENDED_TABLE_BASE);
-    return OS_EOK;
+    return interruptId >= INTERRUPT_LPI_BASE &&
+        interruptId - INTERRUPT_LPI_BASE < g_layout.LpiCount;
 }

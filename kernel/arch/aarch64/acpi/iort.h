@@ -54,6 +54,26 @@ enum ArmIortNodeType {
 };
 
 /**
+ * @brief Where the address limit of a PCI root or named component comes from.
+ * Stated: the node gives the number of address bits its devices can drive.
+ * Not stated: a PCI root node laid out as revision 0, which has no field
+ * for it (see __ReadRevision0AddressSize in iort.c).
+ * Firmware then sets no limit, and AddressLimit is ARM_IORT_UNSTATED_LIMIT.
+ * Other node types use Stated and have no address limit.
+ */
+enum ArmIortAddressSize {
+    ArmIortAddressSizeStated,
+    ArmIortAddressSizeNotStated
+};
+
+// The limit used when firmware states no address size: the highest address
+// the kernel's physical allocator hands out (its unrestricted memory mask),
+// the same limit as a root that states 64 bits. DMA buffers come from RAM,
+// which the CPU's physical address range already bounds, and a translated
+// route is also capped by the output size of its SMMU.
+#define ARM_IORT_UNSTATED_LIMIT UINT64_MAX
+
+/**
  * @brief One ID mapping from a hardware node to a downstream node.
  *
  * InputFirst and InputLast mark the inclusive range of incoming device IDs. A
@@ -90,7 +110,7 @@ typedef struct ArmIortMapping {
  * ACPI device path (such as "\_SB.ETH0") for a named non-PCI device.
  *
  * AddressLimit is the highest physical memory address devices under this node
- * can reach. CachePolicy, HardwareCoherent, and UsesDeviceMemoryAttributes
+ * can reach. AddressSize says whether firmware stated that limit. CachePolicy, HardwareCoherent, and UsesDeviceMemoryAttributes
  * record whether device DMA stays in sync with CPU caches automatically or
  * needs software cache flushes. HardwareCoherent and UsesDeviceMemoryAttributes
  * are the two memory flag bits from the IORT node (CPM and DACS). DmaStatus
@@ -112,6 +132,7 @@ typedef struct ArmIortNode {
     uint32_t                    Segment;
     enum SHMDeviceCachePolicy   CachePolicy;
     uint64_t                    AddressLimit;
+    enum ArmIortAddressSize     AddressSize;
     bool                        HardwareCoherent;
     bool                        UsesDeviceMemoryAttributes;
     oserr_t                     DmaStatus;

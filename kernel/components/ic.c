@@ -131,8 +131,13 @@ SystemInterruptsInitialize(void)
 
     TRACE("SystemInterruptsInitialize()");
 
-    // Initialize the interrupt components of the system
-    InitializeInterruptTable();
+    // Initialize the interrupt components of the system. The interrupt table
+    // comes first, as InitializeInterruptHandlers reserves interrupts in it.
+    oserr = InitializeInterruptTable();
+    if (oserr != OS_EOK) {
+        ERROR("SystemInterruptsInitialize: InitializeInterruptTable failed: %u", oserr);
+        ArchProcessorHalt();
+    }
     InitializeInterruptHandlers();
     
     // Allow the architecture to initialize platform-specific interrupts

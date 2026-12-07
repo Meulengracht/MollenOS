@@ -33,6 +33,12 @@
 #define IORT_SMMU_FIXED_SIZE  (IORT_NODE_HEADER_SIZE + offsetof(ACPI_IORT_SMMU, Interrupts))
 #define IORT_NAMED_NAME       (IORT_NODE_HEADER_SIZE + offsetof(ACPI_IORT_NAMED_COMPONENT, DeviceName))
 
+// Revision 1 of the PCI root node added the memory address size byte at node
+// offset 32, followed by three bytes that were reserved until revision 3 put
+// PASID capabilities in two of them. The fixed part then ends at offset 36.
+#define IORT_ROOT_ADDRESS_SIZE (IORT_NODE_HEADER_SIZE + offsetof(ACPI_IORT_ROOT_COMPLEX, MemoryAddressLimit))
+#define IORT_ROOT_REVISION1_END (IORT_ROOT_ADDRESS_SIZE + 4)
+
 // An SMMUv3 uses two 64 KiB register pages (128 KiB total), and the IORT node
 // gives only the base address. Reserved memory ranges must align to 64 KiB.
 #define IORT_V3_REGISTER_SIZE 0x20000ULL
@@ -805,12 +811,16 @@ __ReadSmmus(
 // Reads the memory properties shared by PCI roots and named components. These
 // say how many address bits devices can drive and whether device accesses stay
 // in sync with the CPU caches. Malformed values fail the table. Hints or flags
-// we do not understand only mark DMA through the node as unsupported.
+// we do not understand only mark DMA through the node as unsupported, and so
+// does a stated width of 0 bits. addressBits is only read when addressSize is
+// ArmIortAddressSizeStated. Without a stated size the node gets
+// ARM_IORT_UNSTATED_LIMIT.
 static oserr_t
 __ReadMemoryProperties(
-    _In_    uint64_t       properties,
-    _In_    uint8_t        addressBits,
-    _InOut_ ArmIortNode_t* node)
+    _In_    uint64_t                properties,
+    _In_    enum ArmIortAddressSize addressSize,
+    _In_    uint8_t                 addressBits,
+    _InOut_ ArmIortNode_t*          node)
 {
     ACPI_IORT_MEMORY_ACCESS memory;
 
@@ -820,12 +830,20 @@ __ReadMemoryProperties(
         return OS_EINVALPARAMS;
     }
 
-    node->AddressLimit = addressBits == 64 ? UINT64_MAX : (1ULL << addressBits) - 1;
+    node->AddressSize = addressSize;
+    if (addressSize == ArmIortAddressSizeNotStated) {
+        node->AddressLimit = ARM_IORT_UNSTATED_LIMIT;
+    } else {
+        node->AddressLimit = addressBits == 64 ? UINT64_MAX : (1ULL << addressBits) - 1;
+        if (addressBits == 0) {
+            node->DmaStatus = OS_ENOTSUPPORTED;
+        }
+    }
     node->HardwareCoherent = (memory.MemoryFlags & ACPI_IORT_MF_COHERENCY) != 0;
     node->UsesDeviceMemoryAttributes = (memory.MemoryFlags & ACPI_IORT_MF_ATTRIBUTES) != 0;
     node->CachePolicy = memory.CacheCoherency == ACPI_IORT_NODE_COHERENT
         ? SHMDeviceCacheCoherent : SHMDeviceCacheNonCoherent;
-    if (addressBits == 0 || (memory.Hints & ~0xfU) || (memory.MemoryFlags & ~3U)) {
+    if ((memory.Hints & ~0xfU) || (memory.MemoryFlags & ~3U)) {
         node->DmaStatus = OS_ENOTSUPPORTED;
     }
     return OS_EOK;
@@ -929,8 +947,10 @@ __ReadNamedComponent(
         return status;
     }
 
+    // Named components state their width in every revision.
     status = __ReadMemoryProperties(
         named->MemoryProperties,
+        ArmIortAddressSizeStated,
         named->MemoryAddressLimit,
         catalogueNode
     );
@@ -944,19 +964,73 @@ __ReadNamedComponent(
     return OS_EOK;
 }
 
-// Reads the PCI segment and memory properties of a PCI root node. Revision 0
-// roots have no address width field, so they get a width of 0 bits, which marks
-// DMA through them as unsupported.
+// Decides whether a PCI root node labelled revision 0 still carries the
+// revision 1 address size field. Some firmware lays the node out as revision
+// 1 without raising the label. The field is used when the fixed part, which
+// ends where the mappings start (or at the end of the node without mappings),
+// reaches offset 36, and the three bytes after it are zero as revision 1
+// requires. Otherwise the bytes may be anything, so the size counts as not
+// stated. __AddNodeRange has already kept the mappings inside the node.
+static enum ArmIortAddressSize
+__ReadRevision0AddressSize(
+    _In_  const struct __IortNode* node,
+    _Out_ uint8_t*                 bitsOut)
+{
+    const uint8_t* bytes = (const void*)node->Header;
+    uint32_t       fixedEnd = node->Header->MappingCount != 0 ? node->Header->MappingOffset : node->Header->Length;
+    uint32_t       segment = ((const ACPI_IORT_ROOT_COMPLEX*)node->Header->NodeData)->PciSegmentNumber;
+
+    if (fixedEnd < IORT_ROOT_REVISION1_END) {
+        return ArmIortAddressSizeNotStated;
+    }
+
+    if (bytes[IORT_ROOT_ADDRESS_SIZE + 1] || bytes[IORT_ROOT_ADDRESS_SIZE + 2] ||
+        bytes[IORT_ROOT_ADDRESS_SIZE + 3]) {
+        WARNING("IORT firmware bug: PCI root of segment %u is revision 0 with non-zero bytes "
+                "after its segment, no address size used", segment);
+        return ArmIortAddressSizeNotStated;
+    }
+
+    *bitsOut = bytes[IORT_ROOT_ADDRESS_SIZE];
+    WARNING("IORT firmware bug: PCI root of segment %u is labelled revision 0 but has the "
+            "revision 1 address size field, using %u bits", segment, *bitsOut);
+    return ArmIortAddressSizeStated;
+}
+
+// Reads the PCI segment and memory properties of a PCI root node. From
+// revision 1 the node states the address width its devices can drive, and a
+// width of 0 bits is a firmware error that marks DMA through the root as
+// unsupported. A revision 0 node is read by its layout (see
+// __ReadRevision0AddressSize). A true revision 0 node has no width field.
+// That means firmware sets no limit, not that DMA is impossible, so such a
+// root gets ARM_IORT_UNSTATED_LIMIT.
 static oserr_t
 __ReadPciRoot(
     _In_    const struct __IortNode* node,
     _InOut_ ArmIortNode_t*           catalogueNode)
 {
     const ACPI_IORT_ROOT_COMPLEX* root = (const void*)node->Header->NodeData;
-    uint8_t                       bits = node->Header->Revision == 0 ? 0 : root->MemoryAddressLimit;
+    enum ArmIortAddressSize       addressSize = ArmIortAddressSizeStated;
+    uint8_t                       bits = 0;
+    oserr_t                       status;
+
+    if (node->Header->Revision == 0) {
+        addressSize = __ReadRevision0AddressSize(node, &bits);
+    } else {
+        bits = root->MemoryAddressLimit;
+    }
 
     catalogueNode->Segment = root->PciSegmentNumber;
-    return __ReadMemoryProperties(root->MemoryProperties, bits, catalogueNode);
+    status = __ReadMemoryProperties(root->MemoryProperties, addressSize, bits, catalogueNode);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (addressSize == ArmIortAddressSizeNotStated && catalogueNode->DmaStatus == OS_EOK) {
+        DEBUG("IORT: PCI root of segment %u states no address size (node revision 0), DMA limit 0x%llx",
+              catalogueNode->Segment, (unsigned long long)catalogueNode->AddressLimit);
+    }
+    return OS_EOK;
 }
 
 // Checks one pair of devices (PCI roots and named components) for conflicts.

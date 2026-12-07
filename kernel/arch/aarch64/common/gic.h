@@ -30,9 +30,10 @@
  *
  * Initialize sets up the controller on the boot CPU. Only when it succeeds
  * does it fill in counts, with the number of IDs it supports in the 0..1019
- * range and the number of extended SPIs (IDs from 4096). A backend that does
- * not set up extended SPIs reports zero of them. Both counts must stay within
- * what the interrupt table can hold (see gic-table.h).
+ * range, the number of extended SPIs (IDs from 4096) and the number of LPIs
+ * (IDs from 8192). A backend that does not set up extended SPIs or LPIs
+ * reports zero of them. All counts must stay within what this build supports
+ * (see gic-table.h).
  *
  * Configure requires masked local IRQs and the configuration lock.
  * Acknowledge returns a hardware token. Decode extracts its interrupt line.

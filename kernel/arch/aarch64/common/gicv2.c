@@ -149,9 +149,8 @@ __Initialize(
     capabilities = g_distributor[ARM64_GICD_TYPER / ARM64_GIC_REGISTER_SIZE];
     g_interruptCount = ((capabilities & ARM64_GIC_TYPER_LINES_MASK) + 1) * ARM64_GIC_BITS_PER_REGISTER;
     
-    // Cap the count to stay within the kernel's interrupt tables. IDs 1020-1023
-    // are special values returned on acknowledge, and cannot be registered as
-    // device interrupts.
+    // Cap the count below the special IDs. IDs 1020-1023 are special values
+    // returned on acknowledge, and cannot be registered as device interrupts.
     if (g_interruptCount > ARM64_GIC_SPECIAL_ID_BASE) {
         g_interruptCount = ARM64_GIC_SPECIAL_ID_BASE;
     }
@@ -180,8 +179,10 @@ __Initialize(
         capabilities, g_distributor[ARM64_GICD_CTLR / ARM64_GIC_REGISTER_SIZE], target);
     counts->InterruptCount = g_interruptCount;
 
-    // GICv2 has no extended SPI range, so only IDs below 1020 exist.
+    // GICv2 has no extended SPI range and no LPIs, so only IDs below 1020
+    // exist.
     counts->ExtendedCount = 0;
+    counts->LpiCount = 0;
     return OS_EOK;
 }
 

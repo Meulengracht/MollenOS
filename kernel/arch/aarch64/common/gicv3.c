@@ -29,6 +29,7 @@
 #include "private.h"
 #include "device.h"
 #include "gic.h"
+#include "gicv3-lpi.h"
 #include "gicv3-registers.h"
 
 #define GIC_FRAME_SIZE       0x10000U
@@ -50,6 +51,7 @@
 #define GICD_ARE             (1U << 4)
 #define GICR_TYPER           0x8U
 #define GICR_WAKER           0x14U
+#define GICR_ENABLE_LPIS     (1U << 0)
 #define GICR_RWP             (1U << 3)
 #define GICR_SLEEP           (1U << 1)
 #define GICR_CHILDREN_ASLEEP (1U << 2)
@@ -91,6 +93,48 @@
 // register, IROUTER<n>E for ID 5119, ends at 0x8000 + 1024 * 8 = 0xa000.
 _Static_assert(GICD_IROUTER_E + (GICD_ESPI_RANGE_MASK + 1) * 32 * 8 <= GIC_FRAME_SIZE,
     "Extended SPI registers must fit in the mapped distributor frame");
+
+// GICD_TYPER.LPIS (bit 17) says the GIC supports LPIs. IDbits [23:19] is the
+// number of interrupt ID bits the GIC supports, minus one.
+#define GICD_LPIS         (1U << 17)
+#define GICD_IDBITS_SHIFT 19U
+#define GICD_IDBITS_MASK  0x1fU
+
+// GICR_TYPER.PLPIS (bit 0) says a redistributor supports physical LPIs.
+#define GICR_PLPIS (1ULL << 0)
+
+// GICR_CTLR.EnableLPIs (GICR_ENABLE_LPIS above) turns LPIs on for one
+// redistributor. While it is set, the GIC may hold on to what the two base
+// registers below say, so they are only written while it is clear.
+// GICR_PROPBASER and GICR_PENDBASER give a redistributor its LPI property
+// table and pending table (see gicv3-lpi.h), and say how the GIC reaches
+// them:
+//   IDbits [4:0], GICR_PROPBASER only: the number of interrupt ID bits the
+//     property table covers, minus one.
+//   InnerCache [9:7]: how the GIC caches the table. 1 is non-cacheable, and
+//     7 is write-back with read and write allocation.
+//   Shareability [11:10]: 0 is non-shareable and 1 inner shareable. Inner
+//     shareable means the GIC sees what the CPU has in its cache. A GIC that
+//     cannot do that answers 0 when it is read back.
+//   Physical_Address: bits [51:12] of GICR_PROPBASER, [51:16] of
+//     GICR_PENDBASER. The tables are 4 KiB and 64 KiB aligned.
+//   OuterCache [58:56]: 0 means the same as InnerCache. The kernel always
+//     writes 0.
+//   PTZ [62], GICR_PENDBASER only: the pending table is all zero, so the GIC
+//     does not have to read it. The bit always reads back as 0.
+#define GICR_PROPBASER                0x70U
+#define GICR_PENDBASER                0x78U
+#define GICR_PROPBASER_IDBITS_MASK    0x1fULL
+#define GICR_PROPBASER_ADDRESS_MASK   0x000ffffffffff000ULL
+#define GICR_PENDBASER_ADDRESS_MASK   0x000fffffffff0000ULL
+#define GICR_PENDBASER_PTZ            (1ULL << 62)
+#define GICR_BASER_INNER_CACHE_SHIFT  7U
+#define GICR_BASER_INNER_CACHE_MASK   (7ULL << GICR_BASER_INNER_CACHE_SHIFT)
+#define GICR_BASER_NON_CACHEABLE      (1ULL << GICR_BASER_INNER_CACHE_SHIFT)
+#define GICR_BASER_WRITE_BACK         (7ULL << GICR_BASER_INNER_CACHE_SHIFT)
+#define GICR_BASER_SHAREABILITY_SHIFT 10U
+#define GICR_BASER_SHAREABILITY_MASK  (3ULL << GICR_BASER_SHAREABILITY_SHIFT)
+#define GICR_BASER_INNER_SHAREABLE    (1ULL << GICR_BASER_SHAREABILITY_SHIFT)
 
 /**
  * @brief The register arrays of one set of interrupt lines.
@@ -521,13 +565,14 @@ __InitializeCore(void)
         return status;
     }
 
-    // Disable LPIs (GICR_CTLR.EnableLPIs, bit 0) in case firmware left them on.
-    // We have no LPI property table or ITS support, and the dispatcher cannot
-    // handle LPI IDs. Wait until both EnableLPIs and RWP read as zero before
-    // we start on the SGI/PPI registers.
+    // Disable LPIs (GICR_CTLR.EnableLPIs, bit 0) in case firmware left them on,
+    // as they would use tables that firmware set up. Only the boot CPU turns
+    // them on again, with the kernel's own tables (__StartLpis). Wait until
+    // both EnableLPIs and RWP read as zero before we start on the SGI/PPI
+    // registers.
     control = __GicRead32(rd, ARM64_GICD_CTLR);
-    __GicWrite32(rd, ARM64_GICD_CTLR, control & ~1U);
-    status = __WaitClear(rd, ARM64_GICD_CTLR, GICR_RWP | 1U);
+    __GicWrite32(rd, ARM64_GICD_CTLR, control & ~GICR_ENABLE_LPIS);
+    status = __WaitClear(rd, ARM64_GICD_CTLR, GICR_RWP | GICR_ENABLE_LPIS);
     if (status != OS_EOK) {
         return status;
     }
@@ -685,6 +730,209 @@ __ResetSpiRange(
     }
 }
 
+// The LPI tables (gicv3-lpi.c) are only built where the interrupt table has
+// LPI slots, so builds without slots (RPi) get the stub below instead.
+#if INTERRUPT_LPI_SLOT_COUNT > 0
+// Tell whether LPIs can be used: the MADT lists an ITS, the distributor
+// supports LPIs with enough ID bits for the tables, and the redistributor rd
+// supports physical LPIs. Without an ITS nothing can ever raise an LPI, so
+// that case is not logged. Any other missing capability is logged in one
+// line, as the firmware then lists an ITS that cannot be used. A missing
+// capability is not an error, the boot goes on without LPIs.
+static bool
+__CanUseLpis(
+    _In_ uintptr_t rd,
+    _In_ uint32_t  distributorType)
+{
+    unsigned int idBits = ((distributorType >> GICD_IDBITS_SHIFT) & GICD_IDBITS_MASK) + 1;
+    uint64_t     redistributorType;
+
+    if (!g_arm64Platform.Gic.ItsCount) {
+        return false;
+    }
+
+    if (!(distributorType & GICD_LPIS)) {
+        DEBUG("GICv3 LPIs stay off: an ITS is listed, but GICD_TYPER %x reports no LPIs", distributorType);
+        return false;
+    }
+
+    if (idBits < ARM64_GIC_LPI_ID_BITS) {
+        DEBUG("GICv3 LPIs stay off: GICD_TYPER %x offers %u ID bits, the LPI tables need %u",
+            distributorType, idBits, ARM64_GIC_LPI_ID_BITS);
+        return false;
+    }
+
+    redistributorType = __GicRead64(rd, GICR_TYPER);
+    if (!(redistributorType & GICR_PLPIS)) {
+        DEBUG("GICv3 LPIs stay off: the boot CPU's redistributor reports no LPIs (GICR_TYPER %llx)",
+            redistributorType);
+        return false;
+    }
+    return true;
+}
+
+// Write one LPI base register (GICR_PROPBASER or GICR_PENDBASER, named by
+// name) and read it back. keptFields are the fields the GIC must keep as
+// written. The cache fields may come back different, as some of them can be
+// fixed in hardware. A GIC that answers non-shareable for a table the CPU
+// caches does not see the CPU cache, so the table is then given as
+// non-cacheable. gicv3-lpi.c writes each property byte back to RAM whenever
+// the pool is cached, which is what such a GIC needs.
+static oserr_t
+__WriteLpiBase(
+    _In_ uintptr_t    rd,
+    _In_ unsigned int offset,
+    _In_ const char*  name,
+    _In_ uint64_t     value,
+    _In_ uint64_t     keptFields)
+{
+    uint64_t readBack;
+
+    __GicWrite64(rd, offset, value);
+    readBack = __GicRead64(rd, offset);
+    if ((value & GICR_BASER_SHAREABILITY_MASK) && !(readBack & GICR_BASER_SHAREABILITY_MASK)) {
+        value &= ~(GICR_BASER_INNER_CACHE_MASK | GICR_BASER_SHAREABILITY_MASK);
+        value |= GICR_BASER_NON_CACHEABLE;
+        __GicWrite64(rd, offset, value);
+        readBack = __GicRead64(rd, offset);
+    }
+
+    if ((readBack & keptFields) != (value & keptFields)) {
+        ERROR("GICv3 LPIs stay off: %s reads back %llx after %llx was written", name, readBack, value);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// Give the LPI tables to the redistributor rd. EnableLPIs must be clear. The
+// GIC is told to reach the tables the way the CPU does: write-back cacheable
+// and inner shareable when the pool is cached, else non-cacheable and
+// non-shareable.
+static oserr_t
+__ProgramLpiTables(
+    _In_ uintptr_t                       rd,
+    _In_ const struct Arm64GicLpiTables* tables)
+{
+    uint64_t attributes = GICR_BASER_NON_CACHEABLE;
+    oserr_t  status;
+
+    if (tables->Cached) {
+        attributes = GICR_BASER_WRITE_BACK | GICR_BASER_INNER_SHAREABLE;
+    }
+
+    // The property table covers ARM64_GIC_LPI_ID_BITS ID bits, and the
+    // address and that size must stay as written.
+    status = __WriteLpiBase(
+        rd,
+        GICR_PROPBASER,
+        "GICR_PROPBASER",
+        tables->PropertyTable | attributes | (ARM64_GIC_LPI_ID_BITS - 1),
+        GICR_PROPBASER_ADDRESS_MASK | GICR_PROPBASER_IDBITS_MASK
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The pending table was zeroed, so PTZ is set and the GIC does not read
+    // it. PTZ always reads back as 0, so only the address is compared.
+    return __WriteLpiBase(
+        rd,
+        GICR_PENDBASER,
+        "GICR_PENDBASER",
+        tables->PendingTable | attributes | GICR_PENDBASER_PTZ,
+        GICR_PENDBASER_ADDRESS_MASK
+    );
+}
+
+// Free the LPI tables after a failed step. EnableLPIs is still clear, so the
+// GIC does not read them, and the base registers may keep pointing at them.
+static void
+__DiscardLpiTables(void)
+{
+    oserr_t status;
+
+    status = Arm64GicLpiDestroyTables();
+    if (status != OS_EOK) {
+        ERROR("GICv3 LPIs stay off, and their tables could not be freed: %u", status);
+    }
+}
+
+// Turn LPIs on for the boot CPU's redistributor when the platform supports
+// them. Returns how many LPI IDs may have a handler: INTERRUPT_LPI_SLOT_COUNT
+// when LPIs are on, else 0. LPIs are optional, so a failed step is logged,
+// leaves LPIs off and does not stop the boot.
+//
+// Preconditions: Called once, on the boot CPU, after __InitializeCore has
+// cleared EnableLPIs in its redistributor. Secondary CPUs never call this, so
+// their redistributors keep LPIs off.
+static unsigned int
+__StartLpis(
+    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ uint32_t                distributorType)
+{
+    struct Arm64GicLpiTables tables;
+    uintptr_t                rd = core->Gic.Redistributor;
+    uint32_t                 control;
+    oserr_t                  status;
+
+    if (!__CanUseLpis(rd, distributorType)) {
+        return 0;
+    }
+
+    // Arm64GicLpiCreateTables logs which allocation failed.
+    status = Arm64GicLpiCreateTables(&tables);
+    if (status != OS_EOK) {
+        return 0;
+    }
+
+    status = __ProgramLpiTables(rd, &tables);
+    if (status != OS_EOK) {
+        __DiscardLpiTables();
+        return 0;
+    }
+
+    // The table contents and both base registers must be written before the
+    // GIC may read the tables. Some GICs cannot turn LPIs on at all, so read
+    // EnableLPIs back.
+    GIC_BARRIER();
+    control = __GicRead32(rd, ARM64_GICD_CTLR);
+    __GicWrite32(rd, ARM64_GICD_CTLR, control | GICR_ENABLE_LPIS);
+    control = __GicRead32(rd, ARM64_GICD_CTLR);
+    if (!(control & GICR_ENABLE_LPIS)) {
+        ERROR("GICv3 LPIs stay off: EnableLPIs does not stay set, GICR_CTLR %x", control);
+        __DiscardLpiTables();
+        return 0;
+    }
+
+    // This can only fail if the tables are not in the state that
+    // Arm64GicLpiCreateTables left them in. EnableLPIs then stays set and the
+    // GIC keeps the tables, so they are not freed. No LPI is mapped to a
+    // device, so none can arrive, and reporting no LPIs keeps every LPI ID
+    // out of the interrupt table.
+    status = Arm64GicLpiMarkTablesInUse();
+    if (status != OS_EOK) {
+        ERROR("GICv3 LPIs are on in the redistributor, but no LPI is handed out: %u", status);
+        return 0;
+    }
+
+    DEBUG("GICv3 LPIs on: redistributor=%llx ids=%u-%u", core->Gic.RedistributorPhysical,
+        INTERRUPT_LPI_BASE, INTERRUPT_LPI_BASE + INTERRUPT_LPI_SLOT_COUNT - 1);
+    return INTERRUPT_LPI_SLOT_COUNT;
+}
+#else
+// RPi builds have no interrupt table slots for LPIs (arch.h), so LPIs stay
+// off there.
+static unsigned int
+__StartLpis(
+    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ uint32_t                distributorType)
+{
+    (void)core;
+    (void)distributorType;
+    return 0;
+}
+#endif
+
 static oserr_t
 __Initialize(
     _Out_ struct Arm64GicInterruptCounts* counts)
@@ -693,6 +941,7 @@ __Initialize(
     uint32_t     control;
     uint32_t     groupEnable;
     unsigned int range;
+    unsigned int lpiCount;
     uint64_t     affinity = CpuCorePlatformBlock(CpuCoreCurrent())->Affinity;
     oserr_t      status;
 
@@ -803,6 +1052,12 @@ __Initialize(
         return status;
     }
 
+    // Only the boot CPU receives LPIs, as it receives every SPI. Its
+    // redistributor gets the LPI tables now that __InitializeCore has turned
+    // firmware's LPIs off. No LPI is mapped to a device yet, so none can
+    // arrive.
+    lpiCount = __StartLpis(CpuCorePlatformBlock(CpuCoreCurrent()), type);
+
     // Enable Group 1 on the distributor once all earlier writes are complete.
     // The SPI lines stay disabled until drivers configure them, and IRQ masking
     // on the CPU is still up to the caller.
@@ -814,15 +1069,16 @@ __Initialize(
     }
 
     // Only report the number of IDs once all setup has succeeded. The common
-    // interrupt code builds its interrupt table layout from these counts and
-    // uses it to reject invalid IDs. The table may hold fewer extended SPIs
-    // than the hardware has. The rest were still reset above, so they stay
-    // disabled.
+    // interrupt code uses these counts to decide which IDs may have a handler
+    // and rejects the others. A build may support fewer extended SPIs than the
+    // hardware has (INTERRUPT_EXTENDED_SPI_MAX_COUNT). The rest were still
+    // reset above, so they stay disabled.
     counts->InterruptCount = g_spiRanges[GIC_SPI_RANGE_CLASSIC].End;
     counts->ExtendedCount  = g_spiRanges[GIC_SPI_RANGE_EXTENDED].End - INTERRUPT_EXTENDED_SPI_BASE;
     if (counts->ExtendedCount > INTERRUPT_EXTENDED_SPI_MAX_COUNT) {
         counts->ExtendedCount = INTERRUPT_EXTENDED_SPI_MAX_COUNT;
     }
+    counts->LpiCount = lpiCount;
 
     // The kernel records a GICv4 as a GICv3, so state here what the hardware
     // reports: its architecture revision and the IDs in both SPI ranges.

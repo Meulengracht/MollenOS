@@ -27,8 +27,10 @@
 #endif
 
 // Asks whether the root of a segment sends its DMA through an SMMU unit that
-// the kernel starts. Without VALI_ARM64_SMMU no unit is started, so no root
-// is translated.
+// the kernel starts. Raspberry Pi builds have no ACPI and do not compile this
+// file, so the only builds here without VALI_ARM64_SMMU are those of the
+// native SMMUv3 boot test. They start no unit through units.c, so no root is
+// translated.
 static oserr_t
 __GetPciTranslatedLimit(
     _In_  uint16_t  segment,
