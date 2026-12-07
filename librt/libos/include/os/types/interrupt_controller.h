@@ -24,7 +24,12 @@ typedef enum InterruptMessageControllerKind {
     // The platform's shared PCI message fabric, currently provided on x86.
     InterruptMessageControllerKindPlatform = 1,
     // A PCI host node in the boot Device Tree; never a deviced-generated ID.
-    InterruptMessageControllerKindDeviceTree
+    InterruptMessageControllerKindDeviceTree,
+    // One PCI function, named by its PCI segment and requester ID. Used where
+    // each function has its own message controller (the GICv3 ITS, which
+    // keeps a translation table per device). Value 3 is skipped: it was the
+    // removed DeviceTreeLine kind, and the kernel keeps refusing it.
+    InterruptMessageControllerKindPciFunction = 4
 } InterruptMessageControllerKind_t;
 
 /**
@@ -37,10 +42,14 @@ typedef struct InterruptMessageControllerIdentity {
     // Query version; must be one.
     uint32_t                         Version;
     InterruptMessageControllerKind_t Kind;
-    // PCI host structure offset in the boot FDT; zero for Platform.
+    // PCI host structure offset in the boot FDT for DeviceTree, the PCI
+    // segment (0 to 0xFFFF) for PciFunction, and zero for Platform.
     uint32_t                         FirmwareNode;
-    // Must be zero. Source numbers never belong to a message identity.
-    uint32_t                         Reserved;
+    // PciFunction only: the requester ID of the function, which is the bus
+    // number in bits 15:8, the device in bits 7:3 and the function in bits
+    // 2:0. Must be zero for every other kind. Source numbers never belong to
+    // a message identity.
+    uint32_t                         RequesterId;
 } InterruptMessageControllerIdentity_t;
 
 /**
