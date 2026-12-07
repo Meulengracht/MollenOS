@@ -23,6 +23,7 @@
 //#define __TRACE
 
 #include <ddk/utils.h>
+#include <errno.h>
 #include <ddk/convert.h>
 #include <ds/list.h>
 #include <os/usched/job.h>
@@ -51,6 +52,20 @@ oserr_t OnEvent(struct ioset_event* event)
     return OS_ENOTSUPPORTED;
 }
 
+static void
+__OnTransferStatus(
+    _In_ gracht_client_t*                   client,
+    _In_ void*                              context,
+    _In_ const uuid_t                       transferId,
+    _In_ const enum ctt_usb_transfer_status status,
+    _In_ const size_t                       dataIndex);
+
+// The results of the interrupt transfers this driver queues on the USB host
+// controller driver.
+static const struct ctt_usbhost_client_events g_usbhostEvents = {
+    .transfer_status = __OnTransferStatus
+};
+
 oserr_t OnLoad(void)
 {
     // Register supported server protocols
@@ -58,7 +73,10 @@ oserr_t OnLoad(void)
     gracht_server_register_protocol(__crt_get_module_server(), &ctt_input_server_protocol);
 
     // register supported client protocols
-    gracht_client_register_protocol(GetGrachtClient(), &ctt_usbhost_client_protocol);
+    if (ctt_usbhost_client_register(GetGrachtClient(), &g_usbhostEvents)) {
+        ERROR("OnLoad: registering the usbhost events failed: %i", errno);
+        return OS_EUNKNOWN;
+    }
 
     return UsbInitialize();
 }
@@ -136,11 +154,16 @@ void ctt_input_stat_invocation(struct gracht_message* message, const uuid_t devi
     }
 }
 
-void ctt_usbhost_event_transfer_status_invocation(gracht_client_t* client, const uuid_t transferId,
-                                                  const enum ctt_usb_transfer_status status, const size_t dataIndex)
+static void
+__OnTransferStatus(
+    _In_ gracht_client_t*                   client,
+    _In_ void*                              context,
+    _In_ const uuid_t                       transferId,
+    _In_ const enum ctt_usb_transfer_status status,
+    _In_ const size_t                       dataIndex)
 {
     HidDevice_t* hidDevice = NULL;
-    TRACE("ctt_usbhost_event_transfer_status_callback(transferId %p, status %u, dataIndex %" PRIuIN ")",
+    TRACE("__OnTransferStatus(transferId %p, status %u, dataIndex %" PRIuIN ")",
           (void*)transferId, status, dataIndex);
 
     foreach(element, &g_devices) {
@@ -153,7 +176,7 @@ void ctt_usbhost_event_transfer_status_invocation(gracht_client_t* client, const
 
     if (hidDevice) {
         if (status == CTT_USB_TRANSFER_STATUS_STALL) {
-            WARNING("ctt_usbhost_event_transfer_status_callback stall, trying to fix");
+            WARNING("__OnTransferStatus stall, trying to fix");
             // we must clear stall condition and reset endpoint
             UsbClearFeature(&hidDevice->Base->DeviceContext, USBPACKET_DIRECTION_ENDPOINT,
                             USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address), USB_FEATURE_HALT);
@@ -181,8 +204,3 @@ void ctt_driver_ioctl_invocation(
 
     ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);
 }
-
-// libddk links these event handlers even though HID does not use them.
-void sys_device_event_protocol_device_invocation(void) { }
-void sys_device_event_device_update_invocation(void) { }
-void ctt_usbhub_event_port_status_invocation(void) { }

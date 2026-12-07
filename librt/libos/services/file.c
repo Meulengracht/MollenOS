@@ -266,7 +266,6 @@ OSLinkPath(
     return oserr;
 }
 
-
 oserr_t
 OSGetFilePosition(
         _In_ uuid_t        handle,
@@ -757,10 +756,4 @@ GetFileInformationFromFd(
         sys_file_descriptor_destroy(&gdescriptor);
     }
     return oserr;
-}
-
-// add default event handlers
-void sys_file_event_storage_ready_invocation(gracht_client_t* client, const char* path) {
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(path);
 }

@@ -57,11 +57,3 @@ oserr_t OnEvent(struct ioset_event* event)
     // we don't use interrupts in filesystem drivers
     return OS_ENOENT;
 }
-
-// again lazyness in libddk causing this
-void sys_device_event_protocol_device_invocation(void) {
-
-}
-void sys_device_event_device_update_invocation(void) {
-
-}

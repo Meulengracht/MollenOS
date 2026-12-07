@@ -123,8 +123,3 @@ ctt_driver_ioctl_invocation(
         ERROR("RPI-FW: sending the ioctl answer failed: %i", result);
     }
 }
-
-// The DDK's device client calls these for deviced events. The driver does
-// not subscribe to any, so both are empty, as in the SDHCI module.
-void sys_device_event_protocol_device_invocation(void) { }
-void sys_device_event_device_update_invocation(void) { }

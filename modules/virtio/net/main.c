@@ -387,31 +387,3 @@ OnUnregister(
     VirtioNetUnlock();
     return status;
 }
-
-/** 
- * The module runtime links the device client for startup notification; this
- * controller does not consume discovery events itself. Keep typed no-op hooks.
- */
-void
-sys_device_event_protocol_device_invocation(
-    gracht_client_t* client,
-    uuid_t           deviceId,
-    uuid_t           driverId,
-    uint8_t          protocolId)
-{
-    (void)client;
-    (void)deviceId;
-    (void)driverId;
-    (void)protocolId;
-}
-
-void
-sys_device_event_device_update_invocation(
-    gracht_client_t* client,
-    uuid_t           deviceId,
-    uint8_t          connected)
-{
-    (void)client;
-    (void)deviceId;
-    (void)connected;
-}

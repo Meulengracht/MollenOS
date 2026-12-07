@@ -668,8 +668,3 @@ ctt_driver_ioctl_invocation(
         WARNING("V3D: answering a driver ioctl failed: %i", result);
     }
 }
-
-// The DDK's device client calls these for deviced events. The module does
-// not subscribe to any, so both are empty.
-void sys_device_event_protocol_device_invocation(void) { }
-void sys_device_event_device_update_invocation(void) { }

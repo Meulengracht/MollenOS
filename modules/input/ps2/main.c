@@ -435,12 +435,3 @@ void ctt_driver_ioctl_invocation(
 {
     ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);
 }
-
-// again define some stupid functions that are drawn in by libddk due to my lazy-ass approach.
-void sys_device_event_protocol_device_invocation(void) {
-
-}
-
-void sys_device_event_device_update_invocation(void) {
-
-}

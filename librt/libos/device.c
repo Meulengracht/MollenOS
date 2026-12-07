@@ -116,8 +116,3 @@ OSDeviceIOCtl2(
     );
     return oserr;
 }
-
-// need to be defined unfortunately
-void ctt_driver_event_device_protocol_invocation(gracht_client_t* client, const uuid_t deviceId, const char* protocolName, const uint8_t protocolId) { }
-void sys_device_event_protocol_device_invocation(gracht_client_t* client, const uuid_t deviceId, const uuid_t driverId, const uint8_t protocolId) { }
-void sys_device_event_device_update_invocation(gracht_client_t* client, const uuid_t deviceId, const uint8_t connected) { }

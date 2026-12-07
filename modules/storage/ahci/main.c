@@ -326,5 +326,3 @@ void ctt_driver_ioctl_invocation(
 
 // libddk requires these handlers even though AHCI does not use them.
 void ctt_driver_get_device_protocols_invocation(struct gracht_message* message, const uuid_t deviceId) { }
-void sys_device_event_protocol_device_invocation(void) { }
-void sys_device_event_device_update_invocation(void) { }

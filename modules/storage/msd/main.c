@@ -155,7 +155,3 @@ void ctt_driver_ioctl_invocation(
 
 // libddk requires these protocol handlers even though MSD does not use them.
 void ctt_driver_get_device_protocols_invocation(struct gracht_message* message, const uuid_t deviceId) { }
-void sys_device_event_protocol_device_invocation(void) { }
-void sys_device_event_device_update_invocation(void) { }
-void ctt_usbhost_event_transfer_status_invocation(void) { }
-void ctt_usbhub_event_port_status_invocation(void) { }

@@ -204,7 +204,6 @@ FSStorageRead(
         return OS_EINVALPARAMS;
     }
 
-
     switch (storageParameters->StorageType) {
         case VFSSTORAGE_TYPE_DEVICE: {
             return StorageTransfer(
@@ -246,7 +245,6 @@ FSStorageWrite(
     if (sector->QuadPart > UINT64_MAX - storageParameters->SectorStart.QuadPart) {
         return OS_EINVALPARAMS;
     }
-
 
     switch (storageParameters->StorageType) {
         case VFSSTORAGE_TYPE_DEVICE: {
@@ -321,10 +319,4 @@ FSStorageStat(
         storageParameters->SectorSize = stat->SectorSize;
     }
     return status;
-}
-
-// The file client requires this event handler even though we do not use it.
-void sys_file_event_storage_ready_invocation(gracht_client_t* client, const char* path) {
-    _CRT_UNUSED(client);
-    _CRT_UNUSED(path);
 }

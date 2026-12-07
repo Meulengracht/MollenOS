@@ -141,29 +141,3 @@ ctt_driver_ioctl_invocation(
         ERROR("PL011 %u: sending the ioctl answer failed: %i", deviceId, result);
     }
 }
-
-// Events of the device service client. The generated client code calls these
-// handlers, so they must exist. This driver has no use for the events.
-void
-sys_device_event_protocol_device_invocation(
-    _In_ gracht_client_t* client,
-    _In_ uuid_t           deviceId,
-    _In_ uuid_t           driverId,
-    _In_ uint8_t          protocolId)
-{
-    (void)client;
-    (void)deviceId;
-    (void)driverId;
-    (void)protocolId;
-}
-
-void
-sys_device_event_device_update_invocation(
-    _In_ gracht_client_t* client,
-    _In_ uuid_t           deviceId,
-    _In_ uint8_t          connected)
-{
-    (void)client;
-    (void)deviceId;
-    (void)connected;
-}

@@ -177,14 +177,6 @@ void ctt_driver_ioctl_invocation(
     ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);
 }
 
-// libddk requires these device event handlers.
-void sys_device_event_protocol_device_invocation(void) {
-
-}
-void sys_device_event_device_update_invocation(void) {
-
-}
-
 void
 ctt_usbhub_disable_port_invocation(
     struct gracht_message* message,

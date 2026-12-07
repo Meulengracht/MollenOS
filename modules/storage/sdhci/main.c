@@ -975,8 +975,3 @@ ctt_driver_ioctl_invocation(
         WARNING("SDHCI: answering a driver ioctl failed: %i", result);
     }
 }
-
-// The DDK's device client calls these for deviced events. The driver does
-// not subscribe to any, so both are empty, as in virtio-blk.
-void sys_device_event_protocol_device_invocation(void) { }
-void sys_device_event_device_update_invocation(void) { }
