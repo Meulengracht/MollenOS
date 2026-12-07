@@ -19,6 +19,7 @@
 
 #include <arch/utils.h>
 #include <arch/io.h>
+#include <arch/mmu.h>
 #include <assert.h>
 #include <debug.h>
 #include <deviceio.h>
@@ -125,16 +126,126 @@ __DestroySystemDeviceIo(
     kfree(ioEntry);
 }
 
+static const char*
+__ClassName(
+    _In_ enum FirmwareMemoryClass memoryClass)
+{
+    switch (memoryClass) {
+        case FirmwareMemoryClassDevice:      return "device registers";
+        case FirmwareMemoryClassFirmwareRam: return "firmware RAM";
+        case FirmwareMemoryClassKernelRam:   return "kernel RAM";
+    }
+    return "unknown";
+}
+
+/**
+ * @brief Logs why RegisterSystemDeviceIo refused a memory range.
+ *
+ * Writes one warning with the range, the thread and memory space that asked,
+ * and the answer of ArchFirmwareClassifyMemory. When a memory map entry
+ * decided the answer, its type (enum VBootMemoryType) and attribute bits
+ * (VBOOT_MEMORY_*) are printed too. The driver that loses its registers only
+ * sees the error code, so this line is the only place that says why.
+ *
+ * @param physical       First byte of the range the caller asked for.
+ * @param length         Length the caller asked for.
+ * @param status         Result of ArchFirmwareClassifyMemory.
+ * @param classification Its answer. Only the entry fields are valid when
+ *                       status is not OS_EOK.
+ */
+static void
+__WarnRefusedMemory(
+    _In_ uintptr_t                                  physical,
+    _In_ size_t                                     length,
+    _In_ oserr_t                                    status,
+    _In_ const struct FirmwareMemoryClassification* classification)
+{
+    Thread_t*   thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    const char* answer = status == OS_EOK ? __ClassName(classification->Class) : "refused";
+
+    if (classification->Listing == FirmwareMemoryListed) {
+        WARNING("RegisterSystemDeviceIo: refused 0x%llx (0x%llx bytes) for thread %s (%u) of memory space %u, "
+                "the range is %s (%u), memory map entry at 0x%llx type %u attributes 0x%llx",
+                (unsigned long long)physical, (unsigned long long)length, ThreadName(thread),
+                ThreadHandle(thread), GetCurrentMemorySpaceHandle(), answer, status,
+                classification->EntryAddress, classification->EntryType, classification->EntryAttributes);
+        return;
+    }
+    WARNING("RegisterSystemDeviceIo: refused 0x%llx (0x%llx bytes) for thread %s (%u) of memory space %u, "
+            "the range is %s (%u), not in the memory map",
+            (unsigned long long)physical, (unsigned long long)length, ThreadName(thread),
+            ThreadHandle(thread), GetCurrentMemorySpaceHandle(), answer, status);
+}
+
+/**
+ * @brief Checks that a memory range holds only device registers.
+ *
+ * AcquireSystemDeviceIo and MapSystemDeviceIo map a registered range as
+ * Device memory into the caller. A range of RAM would give the caller memory
+ * of the kernel, and on AArch64 the same RAM would then have two memory
+ * types. So the whole pages of the range are given to
+ * ArchFirmwareClassifyMemory, and the range is only accepted when the answer
+ * is FirmwareMemoryClassDevice. Each refusal logs one warning.
+ *
+ * @param ioSpace A memory range, copied from the caller.
+ * @return OS_EOK for device registers. OS_EINVALPARAMS for an empty range
+ *         or one that wraps around the end of the address space.
+ *         OS_EPERMISSIONS when the range holds anything else.
+ */
+static oserr_t
+__CheckDeviceMemory(
+    _In_ const DeviceIo_t* ioSpace)
+{
+    struct FirmwareMemoryClassification classification = { 0 };
+    uintptr_t                           physical = ioSpace->Access.Memory.PhysicalBase;
+    size_t                              length = ioSpace->Access.Memory.Length;
+    size_t                              pageSize = GetMemorySpacePageSize();
+    size_t                              offset = physical % pageSize;
+    size_t                              mappedLength;
+    oserr_t                             status;
+
+    // Check the range before it is rounded out to whole pages. It must hold
+    // at least one byte and must not wrap around the end of the address
+    // space, and its length in whole pages must fit a size_t. A range whose
+    // last byte fits also has room for the rest of its last page.
+    if (length == 0 || length - 1 > UINTPTR_MAX - physical ||
+        length > SIZE_MAX - offset - (pageSize - 1)) {
+        WARNING("RegisterSystemDeviceIo: invalid memory range 0x%llx (0x%llx bytes)",
+                (unsigned long long)physical, (unsigned long long)length);
+        return OS_EINVALPARAMS;
+    }
+    mappedLength = (length + offset + pageSize - 1) & ~(pageSize - 1);
+
+    status = ArchFirmwareClassifyMemory(physical - offset, mappedLength, &classification);
+    if (status == OS_EOK && classification.Class == FirmwareMemoryClassDevice) {
+        return OS_EOK;
+    }
+    __WarnRefusedMemory(physical, length, status, &classification);
+    return OS_EPERMISSIONS;
+}
+
 oserr_t
 RegisterSystemDeviceIo(
     _In_ DeviceIo_t* ioSpace)
 {
     DeviceIOEntry_t*     ioEntry;
-    struct VerifyContext context = { .IoSpace = ioSpace, .Valid = 1 };
+    DeviceIo_t           request;
+    struct VerifyContext context = { .IoSpace = &request, .Valid = 1 };
+    oserr_t              status;
     TRACE("RegisterSystemDeviceIo(ioSpace=0x%" PRIxIN ")", ioSpace);
 
     if (!ioSpace) {
         return OS_EINVALPARAMS;
+    }
+
+    // Work on one copy, so the range that is checked is the range that is
+    // registered, even if the caller changes its description meanwhile.
+    memcpy(&request, ioSpace, sizeof(DeviceIo_t));
+    if (request.Type == DeviceIoMemoryBased) {
+        status = __CheckDeviceMemory(&request);
+        if (status != OS_EOK) {
+            return status;
+        }
     }
 
     // Before doing anything, we should do a over-lap
@@ -153,17 +264,18 @@ RegisterSystemDeviceIo(
     
     memset(ioEntry, 0, sizeof(DeviceIOEntry_t));
     ioEntry->Owner = UUID_INVALID;
-    ioSpace->Id     = CreateHandle(HandleTypeGeneric, NULL, __DestroySystemDeviceIo, ioEntry);
+    request.Id     = CreateHandle(HandleTypeGeneric, NULL, __DestroySystemDeviceIo, ioEntry);
+    ioSpace->Id    = request.Id;
 
     // Without a handle the registration could never be destroyed, and its
     // range would stay taken.
-    if (ioSpace->Id == UUID_INVALID) {
+    if (request.Id == UUID_INVALID) {
         ERROR("RegisterSystemDeviceIo: failed to create a handle for the io-space");
         kfree(ioEntry);
         return OS_EOOM;
     }
-    ELEMENT_INIT(&ioEntry->Header, VOID_KEY(ioSpace->Id), ioEntry);
-    memcpy(&ioEntry->Io, ioSpace, sizeof(DeviceIo_t));
+    ELEMENT_INIT(&ioEntry->Header, VOID_KEY(request.Id), ioEntry);
+    memcpy(&ioEntry->Io, &request, sizeof(DeviceIo_t));
     
     return list_append(&g_ioSpaces, &ioEntry->Header);
 }

@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "../common/private.h"
+#include "../rpi/power.h"
 #include "serial-console.h"
 #include "gic-interrupt.h"
 
@@ -503,6 +504,12 @@ ArchDeviceTreeInitialize(
 #else
     SerialPortInitialize();
 #endif
+
+    // Find and map the watchdog that resets the Raspberry Pi 4, while memory
+    // can still be mapped. The power system call runs when the other cores
+    // are halted and may hold the locks a mapping needs. A tree without it is
+    // fine, the reset then uses PSCI or is not supported. The call logs why.
+    (void)RpiPowerInitialize(tree);
 
     // Register the GIC with the shared kernel controller list, using its device
     // tree phandle as the ID and its physical distributor address as the base.
