@@ -263,6 +263,7 @@ streambuffer_stream_out(
     const uint8_t*      casted_ptr    = (const uint8_t*)buffer;
     size_t              bytes_written = 0;
     OSFutexParameters_t parameters;
+    oserr_t             oserr;
     dstrace("[streambuffer_stream_out] 0x%" PRIxIN ", length %" PRIuIN ", options 0x%x",
         buffer, length, options);
     //streambuffer_dump(stream);
@@ -298,7 +299,12 @@ streambuffer_stream_out(
             parameters.Deadline  = options->deadline;
             parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
             atomic_fetch_add(&stream->producer_count, 1);
-            dswait(&parameters, options->async_context);
+            oserr = dswait(&parameters, options->async_context);
+            if (oserr == OS_ETIMEOUT) {
+                // The deadline passed. Waiting again would return at once and
+                // keep the loop spinning.
+                break;
+            }
             continue; // Start over
         }
         
@@ -348,6 +354,7 @@ streambuffer_write_packet_start(
 {
     size_t              bytes_allocated = 0;
     OSFutexParameters_t parameters;
+    oserr_t             oserr;
     size_t              adjusted_length;
     sb_packethdr_t      header = { .packet_len = length };
     
@@ -385,7 +392,12 @@ streambuffer_write_packet_start(
             parameters.Flags     = (stream->options & STREAMBUFFER_GLOBAL) ? FUTEX_FLAG_WAIT :
                                     FUTEX_FLAG_WAIT | FUTEX_FLAG_PRIVATE;
             atomic_fetch_add(&stream->producer_count, 1);
-            dswait(&parameters, options->async_context);
+            oserr = dswait(&parameters, options->async_context);
+            if (oserr == OS_ETIMEOUT) {
+                // The deadline passed. Waiting again would return at once and
+                // keep the loop spinning.
+                break;
+            }
             continue; // Start over
         }
         
@@ -477,6 +489,7 @@ streambuffer_stream_in(
     uint8_t*          casted_ptr = (uint8_t*)buffer;
     size_t              bytes_read = 0;
     OSFutexParameters_t parameters;
+    oserr_t             oserr;
     dstrace("[streambuffer_stream_in] 0x%" PRIxIN ", length %" PRIuIN ", options 0x%x",
         buffer, length, options);
     //streambuffer_dump(stream);
@@ -507,7 +520,12 @@ streambuffer_stream_in(
             parameters.Deadline  = options->deadline;
             parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
             atomic_fetch_add(&stream->consumer_count, 1);
-            dswait(&parameters, options->async_context);
+            oserr = dswait(&parameters, options->async_context);
+            if (oserr == OS_ETIMEOUT) {
+                // The deadline passed. Waiting again would return at once and
+                // keep the loop spinning.
+                break;
+            }
             continue; // Start over
         }
 

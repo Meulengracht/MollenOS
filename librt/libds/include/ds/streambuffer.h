@@ -72,6 +72,11 @@ typedef struct streambuffer_span {
     size_t   length;
 } streambuffer_span_t;
 
+/**
+ * Options of one read or write. deadline is an optional absolute time at which a
+ * blocking call stops waiting. The call then returns what it did so far: the
+ * bytes moved by a stream call, or 0 from a packet start call.
+ */
 typedef struct streambuffer_rw_options {
     unsigned int      flags;
     OSAsyncContext_t* async_context;
