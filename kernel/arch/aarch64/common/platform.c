@@ -16,8 +16,10 @@
  *
  */
 
+#include <debug.h>
 #include "platform.h"
 #include "private.h"
+#include "its-unit.h"
 
 // The ACPI code fills this in once all the required tables have been checked.
 // Only the UART fields are set earlier, when the SPCR console is set up. RPi
@@ -28,6 +30,16 @@ oserr_t
 Arm64PlatformInterruptInitialize(
     _In_ uint32_t interruptCount)
 {
+    oserr_t status;
+
     (void)interruptCount;
+
+    // Runs on the boot CPU right after the GICv3 backend has turned LPIs on,
+    // which is what the ITS units need. The units are optional: a unit that
+    // cannot be brought up is left out, and the boot goes on without it.
+    status = Arm64ItsInitialize();
+    if (status != OS_EOK) {
+        WARNING("Arm64PlatformInterruptInitialize: no GICv3 ITS can be used: %u", status);
+    }
     return OS_EOK;
 }

@@ -103,6 +103,18 @@ KERNELAPI oserr_t KERNELABI
 Arm64GicLpiMarkTablesInUse(void);
 
 /**
+ * @brief Tell whether LPIs are on: the boot CPU's redistributor reads the
+ * tables and LPIs can be handed out.
+ *
+ * The answer only changes on the boot CPU while the GIC is set up, so it can
+ * be read without a lock after that.
+ *
+ * @return True after Arm64GicLpiMarkTablesInUse succeeded, false otherwise.
+ */
+KERNELAPI bool KERNELABI
+Arm64GicLpiTablesInUse(void);
+
+/**
  * @brief Take the lowest free LPI.
  *
  * Taking the lowest ID keeps the LPIs in use close together, so they share

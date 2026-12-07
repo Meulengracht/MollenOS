@@ -29,6 +29,7 @@
 #include "private.h"
 #include "device.h"
 #include "gic.h"
+#include "gic-wait.h"
 #include "gicv3-lpi.h"
 #include "gicv3-registers.h"
 
@@ -228,27 +229,22 @@ __WaitClear(
     _In_ unsigned int offset,
     _In_ uint32_t     mask)
 {
-    uint64_t start;
-    uint64_t now;
-    uint64_t frequency;
+    struct Arm64GicWait wait;
+    oserr_t             status;
 
-    // We cannot use the scheduler for timeouts this early, so poll the physical
-    // counter instead. It works before the GIC is set up and keeps counting with
-    // IRQs masked. The subtraction below also works if the counter wraps, and
-    // one second is plenty of time for a register update to finish.
-    GIC_READ_SYSTEM(cntfrq_el0, frequency);
-    if (!frequency) {
-        return OS_ENOTSUPPORTED;
+    // We cannot use the scheduler for timeouts this early, so the time limit
+    // comes from the CPU counter (gic-wait.h). One second is plenty of time
+    // for a register update to finish.
+    status = Arm64GicWaitStart(&wait);
+    if (status != OS_EOK) {
+        return status;
     }
 
-    GIC_READ_SYSTEM(cntpct_el0, start);
     while (__GicRead32(base, offset) & mask) {
-        GIC_READ_SYSTEM(cntpct_el0, now);
-        if (now - start >= frequency) {
+        if (Arm64GicWaitExpired(&wait)) {
             ERROR("GICv3 timeout: base=%llx register=%x mask=%x", (uint64_t)base, offset, mask);
             return OS_EUNKNOWN;
         }
-        GIC_RELAX();
     }
     return OS_EOK;
 }

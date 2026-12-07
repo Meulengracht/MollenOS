@@ -53,12 +53,12 @@
 /**
  * @brief How one kind of IOMMU lays out its 4 KiB page tables.
  *
- * The builder owns the walk and the table pages. The format owns the bits of
- * an entry. Levels counts the tables from the root to the leaf table, 3 to 6.
- * The root has depth 0 and the leaf table has depth Levels - 1. The entry
- * used at depth d is (address >> (12 + 9 * (Levels - 1 - d))) & 511. So a
- * 4-level walk indexes the root with address bits [47:39], and a 3-level walk
- * with bits [38:30].
+ * The builder does the walk and manages the table pages. The format decides
+ * the bits of an entry. Levels counts the tables from the root to the leaf
+ * table, 3 to 6. The root has depth 0 and the leaf table has depth Levels - 1.
+ * The entry used at depth d is (address >> (12 + 9 * (Levels - 1 - d))) & 511.
+ * So a 4-level walk indexes the root with address bits [47:39], and a 3-level
+ * walk with bits [38:30].
  *
  * All callbacks are pure. They read no memory and keep no state.
  *

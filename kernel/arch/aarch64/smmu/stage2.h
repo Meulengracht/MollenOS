@@ -23,7 +23,7 @@
  * levels (levels 0 through 3), where each 4 KiB table holds 512 64-bit entries
  * indexed by 9 bits of the address. Individual controllers may cap the address
  * width below 48 bits during hardware probing. The shared page table builder
- * (memory/dma/iommu/page-table.c) owns that geometry and the walk, and
+ * (memory/dma/iommu/page-table.c) handles that geometry and the walk, and
  * stage2-format.c turns these bits into its table format. Register layouts and
  * TLB invalidations live in each backend driver.
  */

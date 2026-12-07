@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * MMU-500 stage-2 address spaces and DMA mappings.
- * The shared stage-2 page-table helpers allocate, write, and free the 4 KiB
- * page-table tree. This module ties each space to a hardware context bank,
+ * The shared page table builder, with the Arm stage 2 format, allocates,
+ * writes, and frees the 4 KiB page-table tree. This module ties each space to a hardware context bank,
  * tracks mapping phases, and runs VMID-scoped TLB invalidations around updates.
  */
 
@@ -61,6 +61,10 @@ SMMU500Stage2Initialize(
     unit->Stage2.Memory = &unit->Common.Memory;
     unit->Stage2.Barrier = __Stage2Barrier;
     unit->Stage2.Fail = ArmSMMUUnitPageTableFail;
+
+    // A unit is only created when firmware reports coherent table walks
+    // (see __IsSupportedDescription), so the page tables need no flush.
+    unit->Stage2.Flush = NULL;
 }
 
 // Return the lowest hardware context bank index that has no assigned space.

@@ -13,6 +13,9 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * The MADT description of a GICv3 ITS. The unit records and the functions
+ * that bring an ITS up and send it commands are in its-unit.h.
  */
 
 #ifndef __VALI_ARM64_ITS_H__

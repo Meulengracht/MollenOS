@@ -16,10 +16,10 @@
  *
  * SMMUv3 stage-2 address spaces and DMA mappings.
  * Each space represents one isolated DMA address translation context tagged by
- * a hardware Virtual Machine ID (VMID). The shared stage-2 table code handles
- * allocating and writing the 4 KiB page-table tree, while this file assigns
- * VMIDs, tracks install/remove phases across timeouts, and queues VMID TLB
- * invalidations when mappings change.
+ * a hardware Virtual Machine ID (VMID). The shared page table builder, with
+ * the Arm stage 2 format, allocates and writes the 4 KiB page-table tree.
+ * This file assigns VMIDs, tracks install/remove phases across timeouts, and
+ * queues VMID TLB invalidations when mappings change.
  */
 
 #include <debug.h>
@@ -69,6 +69,10 @@ SMMUv3Stage2Initialize(
     unit->Stage2.Memory = &unit->Common.Memory;
     unit->Stage2.Barrier = __Stage2Barrier;
     unit->Stage2.Fail = ArmSMMUUnitPageTableFail;
+
+    // The unit is only started when its table walks are coherent (see
+    // __CheckHardwareSupport), so the page tables need no flush.
+    unit->Stage2.Flush = NULL;
 }
 
 oserr_t

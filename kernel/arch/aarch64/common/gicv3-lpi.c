@@ -213,6 +213,12 @@ Arm64GicLpiMarkTablesInUse(void)
     return OS_EOK;
 }
 
+bool
+Arm64GicLpiTablesInUse(void)
+{
+    return g_lpiState == LpiTablesInUse;
+}
+
 // Check that lpi is in the block that can be handed out, and give its bit in
 // the free set. Logs the caller's name when it is not.
 static oserr_t

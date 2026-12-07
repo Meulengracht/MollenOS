@@ -28,6 +28,7 @@ set (AARCH64_SOURCES
     common/gicv2.c
     common/gicv3.c
     common/gic-table.c
+    common/gic-wait.c
     common/timer.c
     common/output.c
     common/uart-pl011.c
@@ -71,7 +72,10 @@ if (VALI_PLATFORM STREQUAL "rpi")
 else ()
     # Only generic builds have interrupt table slots for LPIs (arch.h), so the
     # LPI tables of the GICv3 backend are built here and not with gicv3.c.
-    list (APPEND AARCH64_SOURCES common/platform.c common/power-psci.c common/gicv3-lpi.c)
+    # The ITS units raise LPIs, so they are built next to them. RPi builds
+    # have no ITS.
+    list (APPEND AARCH64_SOURCES common/platform.c common/power-psci.c common/gicv3-lpi.c
+        common/its.c common/its-commands.c common/its-device.c)
 endif ()
 
 if (VALI_BUILD_FEATURE_ACPI)
@@ -91,10 +95,6 @@ if (VALI_BUILD_FEATURE_ACPI)
         
         smmu/iort.c
     )
-endif ()
-
-if (VALI_ARM64_GIC_SELFTEST)
-    list(APPEND AARCH64_SOURCES ${CMAKE_SOURCE_DIR}/testing/gic/native.c)
 endif ()
 
 # The Qualcomm GENI UART console is checked and enabled by the root CMakeLists.
