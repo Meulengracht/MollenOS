@@ -180,13 +180,6 @@
 #define ARM64_MEMORY_MASK_LOW    0x7fffffffULL
 #define ARM64_MEMORY_MASK_32     0xffffffffULL
 
-// The last byte of the boot identity window. All RAM lies at or below it, as
-// Arm64ValidateBootMemory rejects RAM that ends above ARM64_BOOT_IDENTITY_LIMIT
-// (abi.h). Code that searches the memory map for RAM the kernel can reach at
-// its physical address, such as the last ACPI device pool step, uses it as the
-// upper bound. It is not an allocator mask.
-#define ARM64_MEMORY_MASK_IDENTITY (ARM64_BOOT_IDENTITY_LIMIT - 1)
-
 /**
  * @brief Gives the kernel address where the CPU reaches a byte of RAM.
  *

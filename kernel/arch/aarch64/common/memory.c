@@ -55,12 +55,6 @@ _Static_assert(ARM64_BOOT_IDENTITY_LIMIT <= MEMORY_LOCATION_RING3_CODE,
 _Static_assert((ARM64_BOOT_IDENTITY_LIMIT & (ARM64_BLOCK_SIZE - 1)) == 0,
     "The boot identity limit must be aligned to ARM64_BLOCK_SIZE");
 
-// The ACPI device pool steps (device-pool.c) search below 2 GiB, below 4 GiB
-// and then below ARM64_MEMORY_MASK_IDENTITY, so the window must reach above
-// 4 GiB for the last step to add anything.
-_Static_assert(ARM64_MEMORY_MASK_IDENTITY > ARM64_MEMORY_MASK_32,
-    "The identity window must reach above 4 GiB");
-
 // A page table entry holds physical address bits 47:12 (TABLE_ADDRESS). Every
 // address inside the identity window must fit.
 _Static_assert(ARM64_BOOT_IDENTITY_LIMIT <= (TABLE_ADDRESS | (ARM64_PAGE_SIZE - 1)) + 1,

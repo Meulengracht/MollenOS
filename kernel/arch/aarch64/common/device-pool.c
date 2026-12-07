@@ -45,44 +45,37 @@ static const char*                g_poolNode = "";
 static enum __DevicePoolPlacement g_poolPlacement;
 
 #if !defined(__OSCONFIG_DEVICETREE_SUPPORT)
-// How a step of the ACPI placement looks for RAM below its limit. Highest
-// takes the highest fit, which leaves lower RAM to devices with narrow
-// address limits. LowestEntry takes the free RAM entry with the lowest
-// address that fits, so a pool above 4 GiB stays as low as it can.
-enum __AcpiPoolSearch {
-    AcpiPoolSearchHighest,
-    AcpiPoolSearchLowestEntry
-};
-
-// One step of the ACPI placement. ACPI gives no DMA windows, so the steps are
-// tried in order and the first that fits wins:
+// ACPI gives no DMA windows, so the placement is tried in this order and the
+// first fit wins:
 // 1. Below 2 GiB, where 31-bit and 32-bit devices reach the pool. Machines
 //    with RAM there keep the pool where it has always been.
 // 2. Below 4 GiB, where 32-bit devices still reach it.
-// 3. The lowest free RAM that fits below the identity limit, when RAM starts
-//    above 4 GiB. Devices limited to 32-bit addresses then cannot use the
-//    pool without an IOMMU, and MmuGetDevicePool says so.
+// 3. The free RAM entry with the lowest address that fits (__FitLowestEntry),
+//    when RAM starts above 4 GiB. Devices limited to 32-bit addresses then
+//    cannot use the pool without an IOMMU, and MmuGetDevicePool says so.
+// Steps 1 and 2 are the entries of g_acpiPoolSteps. Each takes the highest
+// fit below its limit, which leaves lower RAM to devices with narrow address
+// limits. Step 3 has no limit. Arm64ValidateBootMemory runs before the pool
+// is chosen and rejects RAM above the identity window, so every free RAM
+// entry lies inside the window and may hold the pool.
 struct __AcpiPoolStep {
     paddr_t                    Limit;
-    enum __AcpiPoolSearch      Search;
     enum __DevicePoolPlacement Placement;
 };
 
 static const struct __AcpiPoolStep g_acpiPoolSteps[] = {
-    { ARM64_MEMORY_MASK_LOW,      AcpiPoolSearchHighest,     DevicePoolBelow2GiB },
-    { ARM64_MEMORY_MASK_32,       AcpiPoolSearchHighest,     DevicePoolBelow4GiB },
-    { ARM64_MEMORY_MASK_IDENTITY, AcpiPoolSearchLowestEntry, DevicePoolLowestRam }
+    { ARM64_MEMORY_MASK_LOW, DevicePoolBelow2GiB },
+    { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }
 };
 
-// Finds the free RAM entry with the lowest address that holds the pool below
-// limit. The entries are tried from the lowest base upwards, and the shared
-// search is asked for a fit inside each one in turn. Within the entry it
-// still takes the highest fit. Each entry is cut at limit, so free RAM above
-// the identity window, which the map keeps as Available, is never used.
+// Finds the free RAM entry with the lowest address that holds the pool, so a
+// pool above 4 GiB stays as low as it can. The entries are tried from the
+// lowest base upwards, and the shared search is asked for a fit inside each
+// one in turn. Within the entry it still takes the highest fit. The memory
+// map must have passed Arm64ValidateBootMemory, so no entry wraps around.
 static oserr_t
 __FitLowestEntry(
     _In_    const struct VBoot*   boot,
-    _In_    paddr_t               limit,
     _InOut_ PlatformDevicePool_t* pool)
 {
     const struct VBootMemoryEntry* entries = (const void*)(uintptr_t)boot->Memory.Entries;
@@ -100,7 +93,7 @@ __FitLowestEntry(
             const struct VBootMemoryEntry* entry = &entries[i];
 
             if (entry->Type != VBootMemoryType_Available || entry->Length == 0 ||
-                entry->PhysicalBase > limit || (!first && entry->PhysicalBase <= tried)) {
+                (!first && entry->PhysicalBase <= tried)) {
                 continue;
             }
             if (next == NULL || entry->PhysicalBase < next->PhysicalBase) {
@@ -111,11 +104,9 @@ __FitLowestEntry(
             return OS_ENOENT;
         }
 
-        // The window is this one entry, cut at limit. The checks avoid adding
-        // base and length, which could overflow.
+        // The window is this one entry.
         range.Base = next->PhysicalBase;
-        range.Limit = next->Length - 1 > limit - next->PhysicalBase
-            ? limit : next->PhysicalBase + next->Length - 1;
+        range.Limit = next->PhysicalBase + next->Length - 1;
         status = SystemMemoryFitDeviceRegionInRanges(
             boot,
             ARM64_DEVICE_POOL_SIZE,
@@ -133,31 +124,26 @@ __FitLowestEntry(
     }
 }
 
-// Tries the ACPI placement steps in order. On failure, reason names all of
-// them.
+// Tries the ACPI placement in order: the steps of g_acpiPoolSteps, then the
+// lowest free RAM entry that fits. On failure, reason names all of them.
 static oserr_t
 __FitAcpiPool(
     _In_    const struct VBoot*   boot,
     _InOut_ PlatformDevicePool_t* pool)
 {
-    oserr_t status = OS_ENOENT;
+    oserr_t status;
 
     for (size_t i = 0; i < sizeof(g_acpiPoolSteps) / sizeof(g_acpiPoolSteps[0]); i++) {
         const struct __AcpiPoolStep* step = &g_acpiPoolSteps[i];
 
-        if (step->Search == AcpiPoolSearchHighest) {
-            status = SystemMemoryFitDeviceRegion(
-                boot,
-                ARM64_DEVICE_POOL_SIZE,
-                step->Limit,
-                ARM64_BLOCK_SIZE,
-                &pool->Base,
-                &pool->Length
-            );
-        } else {
-            status = __FitLowestEntry(boot, step->Limit, pool);
-        }
-
+        status = SystemMemoryFitDeviceRegion(
+            boot,
+            ARM64_DEVICE_POOL_SIZE,
+            step->Limit,
+            ARM64_BLOCK_SIZE,
+            &pool->Base,
+            &pool->Length
+        );
         if (status == OS_EOK) {
             g_poolPlacement = step->Placement;
             return OS_EOK;
@@ -168,7 +154,16 @@ __FitAcpiPool(
         }
     }
 
-    g_poolReason = "no free RAM fits the pool below 2 GiB, below 4 GiB or anywhere below the identity limit";
+    status = __FitLowestEntry(boot, pool);
+    if (status == OS_EOK) {
+        g_poolPlacement = DevicePoolLowestRam;
+        return OS_EOK;
+    } else if (status != OS_ENOENT) {
+        g_poolReason = "the pool search failed";
+        return status;
+    }
+
+    g_poolReason = "no free RAM fits the pool below 2 GiB, below 4 GiB or in any free RAM entry";
     return status;
 }
 #endif
