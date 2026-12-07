@@ -1,0 +1,16 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The V3D GPU of the Raspberry Pi 4 (BCM2711, V3D 4.2, node
+  # /v3dbus/v3d@7ec04000) and of the Raspberry Pi 5 (BCM2712, V3D 7.1, node
+  # /axi/v3d@2000000). deviced powers the GPU and switches its clock on at
+  # DevicePrepare, through the owner of the pm node. The firmware trees ship
+  # the node disabled, so the module is loaded only where the Vali overlay
+  # enables it.
+  compatibles:
+    - brcm,2711-v3d
+    - brcm,2712-v3d
+
+  # Map the GPU's register blocks and install the fast interrupt handler.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
