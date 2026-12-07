@@ -168,6 +168,36 @@ Rp1GemTransferCompleteTransmit(
     return OS_EOK;
 }
 
+// Logs what tells the reasons for a stalled transmitter apart: the transmit
+// status, the registers that set the transmitter up, and the descriptor it
+// waits at as the driver wrote it.
+// - TSR bit 0 set: the GEM read a descriptor with USED set and stopped. The
+//   driver cleared USED, so the GEM did not read the driver's descriptor.
+//   Its DMA read went to the wrong place: check TBQPH, the address words and
+//   the DMA route from RP1 to memory.
+// - TSR has TGO (bit 3) set and bit 0 clear: the transmitter runs and sends
+//   nothing. It has no transmit clock.
+// - TSR is zero: the start request did not reach the transmitter.
+static void
+__LogStalledTransmitter(
+    _In_ Rp1GemController_t* controller)
+{
+    Rp1GemTransmitQueue_t* transmit = &controller->Queues.Transmit;
+    Rp1GemDescriptor_t*    descriptor;
+    uint32_t               index = transmit->Consumer % RP1_GEM_TX_COUNT;
+
+    descriptor = Rp1GemQueuesDescriptor(controller, RP1_GEM_TX_RING_OFFSET, index);
+    ERROR("RP1 GEM: stalled transmitter: TSR=0x%08x NCR=0x%08x NCFGR=0x%08x DMACFG=0x%08x TBQPH=0x%08x",
+        Rp1GemRegisterRead(&controller->Registers, RP1_GEM_TSR),
+        Rp1GemRegisterRead(&controller->Registers, RP1_GEM_NCR),
+        Rp1GemRegisterRead(&controller->Registers, RP1_GEM_NCFGR),
+        Rp1GemRegisterRead(&controller->Registers, RP1_GEM_DMACFG),
+        Rp1GemRegisterRead(&controller->Registers, RP1_GEM_TBQPH));
+    ERROR("RP1 GEM: stalled transmitter: ring at 0x%llx, descriptor %u has address 0x%08x%08x, control 0x%08x",
+        (unsigned long long)(controller->Queues.Storage.Address + RP1_GEM_TX_RING_OFFSET), index,
+        descriptor->AddressHigh, descriptor->Address, descriptor->Control);
+}
+
 static oserr_t
 __PollTransmit(
     _In_ EthernetDevice_t* device)
@@ -201,6 +231,7 @@ __PollTransmit(
         ERROR("RP1 GEM: no TX progress for %u ms, producer=%u consumer=%u TBQP=0x%08x",
             RP1_GEM_TX_STALL_TIMEOUT_MS, transmit->Producer, transmit->Consumer,
             Rp1GemRegisterRead(&controller->Registers, RP1_GEM_TBQP));
+        __LogStalledTransmitter(controller);
         return OS_ETIMEOUT;
     }
 
