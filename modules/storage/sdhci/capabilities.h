@@ -186,6 +186,12 @@ SDHCICapabilitiesSelectDmaFormat(
  * and SD SDR50 when it is listed and the host says that it needs tuning
  * (SDHCICapabilities_t.Sdr50NeedsTuning).
  *
+ * On a host of version 3.00 or later, one more TRACE line gives the
+ * re-tuning mode and the timer count field of the capability register. A
+ * host in re-tuning mode 1 that has a timer and tunes at some timing also
+ * gets one NOTICE line: the engine does not run that timer, so such a host
+ * is tuned again only after a CRC error.
+ *
  * @param controller Controller whose capabilities were read.
  * @return OS_EOK, or OS_ENOTSUPPORTED (logged) when the clock range does not
  *         allow card initialization.

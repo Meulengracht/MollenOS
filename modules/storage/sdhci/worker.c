@@ -29,6 +29,7 @@
 #include "controller.h"
 #include "event.h"
 #include "request.h"
+#include "tuning.h"
 #include "worker.h"
 
 void
@@ -166,8 +167,12 @@ SDHCIWorkerRunOnce(
     // Card detect bits first, so a removal ends the accepted request in this
     // step. The request goes next, its deadlines and polling are time
     // critical. Its processing has returned before the work function starts.
+    // A saved re-tuning event is turned into a host event in the same step,
+    // also while a request runs. A completion in this step still comes
+    // first, because events are delivered at the end of the step.
     SDHCICardDetectProcess(controller);
     SDHCIRequestProcess(controller);
+    SDHCITuningProcessRetune(controller);
     __RunDueWork(controller);
 
     // An event goes last, when no completion and no work function is on the

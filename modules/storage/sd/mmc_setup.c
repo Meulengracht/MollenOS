@@ -1265,9 +1265,10 @@ __DataClockStart(
 // needs, checks each block itself and completes the request once. The tuning
 // block is 128 bytes on eight lines and 64 bytes on four. Tuning runs at the
 // final clock, after the data clock step, as mmc_hs200_tuning runs after
-// mmc_select_timing in Linux.
-// - Success: the host samples at its tuned point, and setup ends with the
-//   device ready.
+// mmc_select_timing in Linux. The request comes from SDCardPrepareTuning,
+// which the sector layer uses for a new tuning too.
+// - Success: the host samples at its tuned point (SDCardTuningTuned), and
+//   setup ends with the device ready.
 // - OS_ETIMEOUT (a block did not arrive) or OS_EDEVFAULT (the host found no
 //   sampling point): fail. The HS200 part began with the CMD6, so setup
 //   ends with SDCardSetupTimingFailed for HS200.
@@ -1285,21 +1286,7 @@ __TuningStart(
         return SDStartSkip();
     }
 
-    SDSetupPrepareCommand(
-        card,
-        request,
-        MMC_CMD_SEND_TUNING_BLOCK_HS200,
-        0,
-        SDResponseR1
-    );
-    request->Direction = SDDataTuning;
-    request->StopPolicy = SDStopNone;
-    request->BlockSize = MMC_TUNING_BLOCK_SIZE_4_LINES;
-    if (card->Width == SDBusWidth8) {
-        request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;
-    }
-    request->BlockCount = 1;
-    request->DataTimeoutUs = SD_CARD_TUNING_TIMEOUT_US;
+    SDCardPrepareTuning(card, request);
     return SDStartSubmit();
 }
 
@@ -1308,11 +1295,13 @@ __TuningFinish(
     _In_ void*             context,
     _In_ const SDResult_t* result)
 {
-    (void)context;
+    SDCard_t* card = context;
+
     if (result->Status != OS_EOK) {
         return SDVerdictFail(result->Status);
     }
     TRACE("MMC: the host has tuned its sampling point for HS200");
+    card->Tuning = SDCardTuningTuned;
     return SDVerdictNext();
 }
 

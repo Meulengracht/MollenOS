@@ -22,9 +22,10 @@
  * callback reports the outcome and how many sectors are confirmed.
  *
  * The operation is a step sequence (sequence.h) on the controller worker and
- * never blocks: the data command, then for a write a CMD13 loop until the card
- * has finished programming, and for a failed read a CMD13 check before the
- * read is sent again. sectors.c holds the step table.
+ * never blocks: a new tuning first when the card wants one
+ * (SDCardTuningWanted in card.h), the data command, then for a write a CMD13
+ * loop until the card has finished programming, and for a failed read a
+ * CMD13 check before the read is sent again. sectors.c holds the step table.
  *
  * The caller keeps the mapping. It ends the DMA transfer and unmaps only after
  * the callback, and only when SDSectorIoNoStopProof is false.
@@ -56,7 +57,8 @@ struct SDSectorIo;
  *               card has also reported that it stored them.
  *               OS_ECANCELLED after SDSectorIoCancel.
  *               Otherwise the error of the data command or of the status check
- *               after it, for example OS_ETIMEOUT or OS_EDEVFAULT.
+ *               after it, for example OS_ETIMEOUT or OS_EDEVFAULT, or of a
+ *               new tuning that failed before the data command.
  *               Read SDSectorIoNoStopProof first: when it is true, the host
  *               could not prove that the controller stopped using the
  *               buffer, whatever the status. The mapping must then be kept,

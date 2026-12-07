@@ -123,6 +123,23 @@ enum SDCardState {
     SDCardStateFailed
 };
 
+// Whether the host holds a tuning result for the card (SDDataTuning in
+// host.h), and whether the card layer wants a new one. The timing alone does
+// not say whether a result exists: at DDR50, SD setup goes on after a failed
+// tuning, and the host then samples at its untuned point.
+enum SDCardTuning {
+    // No tuning result: the timing needs no tuning, the last tuning failed,
+    // or a SetBus call has dropped the result (SDSetupSetBus).
+    SDCardTuningNone,
+    // The last tuning request succeeded, and no SetBus call came after it.
+    SDCardTuningTuned,
+    // The card has a tuning result, and a new tuning runs before the next
+    // data request (sectors.c). The host asked for it
+    // (SDHostEventRetuneWanted), or a request failed with a CRC error
+    // (SDResultHasCrcError).
+    SDCardTuningWanted
+};
+
 // Outcome of card setup, passed to SDCardSetupDoneFn.
 enum SDCardSetupResult {
     // The card (SD or MMC) is selected and ready for data commands.
@@ -347,6 +364,10 @@ typedef struct SDCard {
     enum SDBusSignal      Signal;
     // Card clock in Hz that the host selected for data transfers.
     uint32_t              ClockHz;
+    // The host's tuning result for this card. Also valid while setup runs:
+    // every SetBus call of the card layer sets SDCardTuningNone, and a
+    // tuning that succeeds sets SDCardTuningTuned.
+    enum SDCardTuning     Tuning;
     // Set when the slot's write protect switch or the card's CSD forbids writes.
     bool                  WriteProtected;
 
@@ -397,6 +418,63 @@ SDCardPrepareStatus(
     request->ResponseType = SDResponseR1;
     request->CardErrorMask = SDCardR1ErrorMask(card);
     request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;
+}
+
+/**
+ * @brief Fill in the tuning request of the card's kind (SDDataTuning in
+ * host.h) for the bus width the card runs at. An SD card gets CMD19 with a
+ * 64-byte tuning block. An MMC device gets CMD21 with 128 bytes on eight
+ * lines and 64 bytes on four. Both get an R1 response checked against the
+ * error mask of the card's kind, one block, no data buffer, no stop command,
+ * and SD_CARD_TUNING_TIMEOUT_US for the whole tuning. Setup and the sector
+ * layer send the same request.
+ *
+ * @param card Card to tune for. Kind and Width must be set.
+ * @param request Request to fill in, zeroed by the caller.
+ */
+static inline void
+SDCardPrepareTuning(
+    _In_ const SDCard_t* card,
+    _In_ SDRequest_t*    request)
+{
+    request->Opcode = SD_CMD_SEND_TUNING_BLOCK;
+    request->BlockSize = SD_TUNING_BLOCK_SIZE;
+    if (card->Kind == SDCardKindMmc) {
+        request->Opcode = MMC_CMD_SEND_TUNING_BLOCK_HS200;
+        request->BlockSize = MMC_TUNING_BLOCK_SIZE_4_LINES;
+        if (card->Width == SDBusWidth8) {
+            request->BlockSize = MMC_TUNING_BLOCK_SIZE_8_LINES;
+        }
+    }
+    request->Argument = 0;
+    request->ResponseType = SDResponseR1;
+    request->CardErrorMask = SDCardR1ErrorMask(card);
+    request->CommandTimeoutUs = SD_CARD_COMMAND_TIMEOUT_US;
+    request->Direction = SDDataTuning;
+    request->StopPolicy = SDStopNone;
+    request->BlockCount = 1;
+    request->DataTimeoutUs = SD_CARD_TUNING_TIMEOUT_US;
+}
+
+/**
+ * @brief Ask for a new tuning before the card's next data request. Only a
+ * card with a tuning result (SDCardTuningTuned) moves to
+ * SDCardTuningWanted. A card without one has nothing to tune again, and a
+ * card that already waits for a new tuning stays as it is.
+ *
+ * @param card Card whose host asks for a new tuning, or whose request failed
+ *             with a CRC error.
+ * @return true when the state changed to SDCardTuningWanted.
+ */
+static inline bool
+SDCardWantRetune(
+    _In_ SDCard_t* card)
+{
+    if (card->Tuning != SDCardTuningTuned) {
+        return false;
+    }
+    card->Tuning = SDCardTuningWanted;
+    return true;
 }
 
 /**

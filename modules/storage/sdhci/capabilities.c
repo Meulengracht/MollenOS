@@ -570,6 +570,39 @@ __LogSdUhs(
         controller->Device->Id, timings, tuning);
 }
 
+// One TRACE line with the re-tuning mode and the timer count field of the
+// capability register, for whoever brings up a board. Both come from the
+// raw register value, which is read here for the log only. The variant
+// decides whether the event is used (SDHCICapabilities_t.RetuneInterrupt).
+// A host that asks for timed re-tuning (mode 1 with a timer) and tunes at
+// some timing gets one NOTICE line, because the engine does not run that
+// timer. Such a host is tuned again only after a request failed with a CRC
+// error (the card layer's rule, see SDResultHasCrcError in ../sd/host.h). A
+// host before version 3.00 has no field to log.
+static void
+__LogRetuning(
+    _In_ SDHCIController_t*    controller,
+    _In_ const SDHostLimits_t* limits)
+{
+    uint32_t capabilities1 = controller->RawCapabilities.Capabilities1;
+    uint32_t mode;
+    uint32_t timer;
+
+    if (controller->Capabilities.SpecVersion < SDHCI_SPEC_300) {
+        return;
+    }
+    mode = (capabilities1 & SDHCI_CAPS1_RETUNING_MODE_MASK) >> SDHCI_CAPS1_RETUNING_MODE_SHIFT;
+    timer = (capabilities1 & SDHCI_CAPS1_RETUNING_TIMER_MASK) >> SDHCI_CAPS1_RETUNING_TIMER_SHIFT;
+
+    // The field holds the mode minus one.
+    TRACE("SDHCI %u: re-tuning mode %u, timer count field %u, re-tuning event %s",
+        controller->Device->Id, mode + 1U, timer, controller->Capabilities.RetuneInterrupt ? "watched" : "not used");
+    if (mode == SDHCI_CAPS1_RETUNING_MODE_1 && timer != 0 && limits->TuningTimings != 0) {
+        NOTICE("SDHCI %u: the host asks to be tuned again every %u s (re-tuning mode 1), which is not "
+            "implemented, it is tuned again only after a CRC error", controller->Device->Id, 1U << (timer - 1U));
+    }
+}
+
 oserr_t
 SDHCICapabilitiesDeriveLimits(
     _In_ SDHCIController_t* controller)
@@ -588,6 +621,7 @@ SDHCICapabilitiesDeriveLimits(
     sdUhs = __AllowsSdUhs(controller);
     limits->Timings = __DeriveTimings(controller, sdUhs);
     limits->TuningTimings = __DeriveTuningTimings(capabilities, limits->Timings);
+    __LogRetuning(controller, limits);
 
     // The power-on voltage from the board hooks, and 1.8 V too on a slot
     // whose lines an SD card may switch.

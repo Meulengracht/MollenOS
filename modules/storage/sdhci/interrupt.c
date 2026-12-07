@@ -41,6 +41,11 @@
 #define __REGISTERS_IO_INDEX  0
 #define __SHARED_MEMORY_INDEX 0
 
+// Saved bits that belong to a watch and not to the request that runs: card
+// detect (event.h) and the re-tuning event (tuning.h). SDHCIInterruptTake
+// leaves them in Pending, and only their own take functions remove them.
+#define __WATCH_BITS (SDHCI_INT_CARD_DETECT | SDHCI_INT_RETUNING)
+
 irqstatus_t
 SDHCIFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,
@@ -50,6 +55,7 @@ SDHCIFastInterrupt(
     SDHCIInterruptShared_t*   shared;
     DeviceIo_t*               registers;
     uint32_t                  status;
+    uint32_t                  signal;
     oserr_t                   signalStatus;
     unsigned int              failures = 0;
 
@@ -87,6 +93,25 @@ SDHCIFastInterrupt(
     // neither place, and only Running shows it (SDHCIInterruptWaitForHandlers).
     if (interruptTable->WriteIoSpace(registers, SDHCI_INTERRUPT_STATUS, status, sizeof(uint32_t)) != OS_EOK) {
         failures++;
+    }
+
+    // A guard against a re-tuning event bit that stays set. Linux never
+    // writes this bit to clear it (sdhci_irq leaves SDHCI_INT_RETUNE out of
+    // both of its status writes), which suggests that the host keeps it set
+    // until the next tuning, so the write above may not clear it. Nobody has
+    // checked on a board whether it does. The bit goes out of the signal
+    // enable register here, so the line cannot fire again and again before
+    // the worker takes the bit and ends the watch. The register is read
+    // again right before the write, so a worker write before that read is
+    // kept. A worker write that lands between this read and the write is
+    // undone, but the worker writes the register again with every arm and
+    // disarm and when it ends the watch, which puts its value back.
+    if ((status & SDHCI_INT_RETUNING) != 0) {
+        signal = (uint32_t)interruptTable->ReadIoSpace(registers, SDHCI_INTERRUPT_SIGNAL, sizeof(uint32_t));
+        if (interruptTable->WriteIoSpace(registers, SDHCI_INTERRUPT_SIGNAL, signal & ~SDHCI_INT_RETUNING,
+                sizeof(uint32_t)) != OS_EOK) {
+            failures++;
+        }
     }
 
     // The kernel's EventSignal returns OS_EINCOMPLETE when it raised the
@@ -136,11 +161,12 @@ __RequestBits(
 }
 
 static uint32_t
-__CardSignalBits(
+__WatchedSignalBits(
     _In_ SDHCIController_t* controller)
 {
-    // The watched card detect bit stays in the signal enable register,
-    // except while tuning runs. The host latches no card change then.
+    // The watched card detect bit, and the re-tuning event while it is
+    // watched, stay in the signal enable register, except while tuning
+    // runs. The host latches no card change then.
     if (controller->Interrupt.Mode == SDHCIInterruptModeTuning) {
         return 0;
     }
@@ -153,11 +179,11 @@ SDHCIInterruptTake(
 {
     uint32_t saved;
 
-    // The AND keeps the card bits in place and returns what was there
+    // The AND keeps the watch bits in place and returns what was there
     // before, in one atomic step. So each saved bit is taken by exactly one
     // call.
-    saved = atomic_fetch_and(&controller->Interrupt.Shared.Pending, SDHCI_INT_CARD_DETECT);
-    return saved & ~SDHCI_INT_CARD_DETECT;
+    saved = atomic_fetch_and(&controller->Interrupt.Shared.Pending, __WATCH_BITS);
+    return saved & ~__WATCH_BITS;
 }
 
 uint32_t
@@ -169,6 +195,17 @@ SDHCIInterruptTakeCardBits(
     // The same as SDHCIInterruptTake, for the other bits.
     saved = atomic_fetch_and(&controller->Interrupt.Shared.Pending, ~SDHCI_INT_CARD_DETECT);
     return saved & SDHCI_INT_CARD_DETECT;
+}
+
+bool
+SDHCIInterruptTakeRetuneBit(
+    _In_ SDHCIController_t* controller)
+{
+    uint32_t saved;
+
+    // The same as SDHCIInterruptTake, for the re-tuning event alone.
+    saved = atomic_fetch_and(&controller->Interrupt.Shared.Pending, ~SDHCI_INT_RETUNING);
+    return (saved & SDHCI_INT_RETUNING) != 0;
 }
 
 oserr_t
@@ -206,10 +243,10 @@ SDHCIInterruptArm(
         return OS_EOK;
     }
 
-    // The watched card detect bit stays on next to the request bits, except
-    // while tuning runs.
+    // The watched bits stay on next to the request bits, except while
+    // tuning runs.
     status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL,
-        __RequestBits(controller) | __CardSignalBits(controller));
+        __RequestBits(controller) | __WatchedSignalBits(controller));
     if (status != OS_EOK) {
         return status;
     }
@@ -227,9 +264,9 @@ SDHCIInterruptDisarm(
         return OS_EOK;
     }
 
-    // Only the request bits go off. The watched card detect bit stays on,
-    // except while tuning runs.
-    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __CardSignalBits(controller));
+    // Only the request bits go off. The watched bits stay on, except while
+    // tuning runs.
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __WatchedSignalBits(controller));
     if (status != OS_EOK) {
         return status;
     }
@@ -312,15 +349,17 @@ SDHCIInterruptSetCardBits(
     _In_  uint32_t           bits,
     _Out_ uint32_t*          latchedOut)
 {
-    uint32_t signal = bits;
+    uint32_t retune = controller->Interrupt.Masks.StatusEnable & SDHCI_INT_RETUNING;
+    uint32_t signal = bits | retune;
     uint32_t latched;
     oserr_t  status;
 
     // The order is explained in interrupt.h. The stored masks change first,
-    // so a full reset in between restores the new values.
+    // so a full reset in between restores the new values. A watched
+    // re-tuning event stays watched.
     *latchedOut = 0;
-    controller->Interrupt.Masks.StatusEnable = SDHCI_INT_HANDLED | bits;
-    controller->Interrupt.Masks.SignalEnable = bits;
+    controller->Interrupt.Masks.StatusEnable = SDHCI_INT_HANDLED | bits | retune;
+    controller->Interrupt.Masks.SignalEnable = bits | retune;
 
     // While tuning runs the enable registers hold the tuning bit alone, and
     // no card change is latched. The end of tuning writes the new masks.
@@ -410,11 +449,86 @@ SDHCIInterruptEndTuning(
     return SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, controller->Interrupt.Masks.StatusEnable);
 }
 
+// The value of the signal enable register in the present state: the watched
+// bits, and the request bits while a command is armed.
+static uint32_t
+__SignalBits(
+    _In_ SDHCIController_t* controller)
+{
+    uint32_t signal = __WatchedSignalBits(controller);
+
+    if (controller->Interrupt.State == SDHCIInterruptArmed) {
+        signal |= __RequestBits(controller);
+    }
+    return signal;
+}
+
+bool
+SDHCIInterruptWatchesRetune(
+    _In_ SDHCIController_t* controller)
+{
+    return (controller->Interrupt.Masks.StatusEnable & SDHCI_INT_RETUNING) != 0;
+}
+
+oserr_t
+SDHCIInterruptStartRetuneWatch(
+    _In_ SDHCIController_t* controller)
+{
+    SDHCIInterrupt_t* interrupt = &controller->Interrupt;
+    oserr_t           status;
+
+    // Polling needs the signal enable register at zero, and nothing would
+    // take the bit from the status register. An interrupt that is not set
+    // up has no handler to take it either.
+    if (interrupt->State == SDHCIInterruptNotSetUp || SDHCIInterruptNeedsPolling(controller)) {
+        return OS_EOK;
+    }
+
+    // The order is explained in interrupt.h: the latch first, then the line.
+    interrupt->Masks.StatusEnable |= SDHCI_INT_RETUNING;
+    interrupt->Masks.SignalEnable |= SDHCI_INT_RETUNING;
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, interrupt->Masks.StatusEnable);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __SignalBits(controller));
+}
+
+oserr_t
+SDHCIInterruptStopRetuneWatch(
+    _In_ SDHCIController_t* controller)
+{
+    SDHCIInterrupt_t* interrupt = &controller->Interrupt;
+    oserr_t           status;
+
+    // Nothing is watched, so nothing is written. This is always the case in
+    // polling mode, where the signal enable register must stay zero.
+    if (!SDHCIInterruptWatchesRetune(controller)) {
+        return OS_EOK;
+    }
+
+    // The order is explained in interrupt.h: the line first, then the latch.
+    // A bit a fast handler saves after this stays in Pending, and the worker
+    // drops it, because the watch has ended (SDHCITuningProcessRetune).
+    interrupt->Masks.StatusEnable &= ~SDHCI_INT_RETUNING;
+    interrupt->Masks.SignalEnable &= ~SDHCI_INT_RETUNING;
+    status = SDHCIWrite32(controller, SDHCI_INTERRUPT_SIGNAL, __SignalBits(controller));
+    if (status != OS_EOK) {
+        return status;
+    }
+    return SDHCIWrite32(controller, SDHCI_INTERRUPT_ENABLE, interrupt->Masks.StatusEnable);
+}
+
 oserr_t
 SDHCIInterruptRestore(
     _In_ SDHCIController_t* controller)
 {
     oserr_t status;
+
+    // The full reset dropped the tuning result, so the re-tuning watch ends
+    // with it and the bit stays out of both registers.
+    controller->Interrupt.Masks.StatusEnable &= ~SDHCI_INT_RETUNING;
+    controller->Interrupt.Masks.SignalEnable &= ~SDHCI_INT_RETUNING;
 
     // The full reset cleared the signal enable register, so the request bits
     // are off. An armed state left in place would make the next

@@ -33,16 +33,18 @@
  * Signals are switched on per command: SDHCIInterruptFence and then
  * SDHCIInterruptArm before each command write, and SDHCIInterruptFence again
  * when the request ends. Between requests the signal enable register holds
- * only the card detect bit (event.h), which is zero on a host without card
- * detect and in polling mode.
+ * only the watched bits (see Masks below), which are zero on a host without
+ * card detect and in polling mode, until a tuning adds the re-tuning event.
  *
- * Masks: the status enable register holds SDHCI_INT_HANDLED plus the card
- * detect bit being watched. The signal enable register holds that card detect
- * bit at all times, plus SDHCI_INT_HANDLED while a command is armed. Both
- * values are kept in SDHCIInterrupt_t.Masks, so a full reset restores them
- * (SDHCIInterruptRestore). Card bits pass through the same fast handler and
- * Pending as the request bits, but SDHCIInterruptTake and the fence never
- * take them. Only SDHCIInterruptTakeCardBits does.
+ * Masks: the status enable register holds SDHCI_INT_HANDLED plus the
+ * watched bits: the card detect bit being watched, and the re-tuning event
+ * while it is watched. The signal enable register holds the watched bits at
+ * all times, plus SDHCI_INT_HANDLED while a command is armed. Both values
+ * are kept in SDHCIInterrupt_t.Masks, so a full reset restores them
+ * (SDHCIInterruptRestore). The watched bits pass through the same fast
+ * handler and Pending as the request bits, but SDHCIInterruptTake and the
+ * fence never take them. Only SDHCIInterruptTakeCardBits and
+ * SDHCIInterruptTakeRetuneBit do.
  *
  * Tuning: while a tuning request runs, the request bits are
  * SDHCI_INT_TUNING_BLOCK alone (SDHCIInterruptModeTuning). The status enable
@@ -50,9 +52,26 @@
  * while a tuning command is armed and zero otherwise. Card detect changes
  * are not latched meanwhile, see SDHCIInterruptLimitToTuning. Arm, the
  * fence and SDHCIInterruptReadStatus work the same way with the tuning bit.
- * Re-tuning while the device runs stays off: the re-tuning event and the
- * tuning error bit are never enabled, and the host's re-tuning timer is not
- * set.
+ * The tuning error bit is never enabled, and the host's re-tuning timer is
+ * not used.
+ *
+ * Re-tuning event: a host that asks for a new tuning with its interrupt
+ * (SDHCICapabilities_t.RetuneInterrupt) raises SDHCI_INT_RETUNING. The
+ * engine watches that bit only from a tuning that succeeded until the bit
+ * arrives or the tuning result is gone. Who switches the watch on and off:
+ *
+ *   SDHCITuningEnd, after success        on (SDHCIInterruptStartRetuneWatch)
+ *   SDHCITuningBegin, before the limit   off (SDHCIInterruptStopRetuneWatch)
+ *   SDHCITuningAbort                     stays off
+ *   SetBus (SDHCIBusSet)                 off, after the settings are checked
+ *   full reset (SDHCIInterruptRestore)   off, the bit leaves the masks
+ *   SDHCIEventStop                       off
+ *   CMD and DAT line reset               no change, the tuning result stays
+ *   the worker takes the bit             off (SDHCITuningProcessRetune)
+ *
+ * Polling mode has no watch, because the signal enable register must stay
+ * zero there. The fast handler takes the bit out of the signal enable
+ * register as soon as it sees it (SDHCIFastInterrupt).
  *
  * Setup and teardown: SDHCIControllerStart registers the interrupt
  * (SDHCIInterruptSetup), and SDHCIControllerDestroy releases it
@@ -121,7 +140,8 @@ typedef struct SDHCIInterruptShared {
  * Both are zero until SDHCIInterruptSetup sets StatusEnable to
  * SDHCI_INT_HANDLED. On a slot with card detect, both then also hold the
  * watched card detect bit (event.h), and SDHCIInterruptSetCardBits keeps
- * them up to date. SignalEnable never holds the request bits: those are
+ * them up to date. Both hold SDHCI_INT_RETUNING while the re-tuning event
+ * is watched. SignalEnable never holds the request bits: those are
  * switched on per request (SDHCIInterruptArm), and a full reset only runs
  * while no request is accepted. StatusEnable goes to SDHCI_INTERRUPT_ENABLE
  * and SignalEnable to SDHCI_INTERRUPT_SIGNAL, in the 32-bit layout of
@@ -140,8 +160,8 @@ enum SDHCIInterruptState {
     // SDHCIInterruptSetup has not finished, or SDHCIInterruptDestroy has
     // started. No request status is latched, so Submit refuses every request.
     SDHCIInterruptNotSetUp,
-    // Set up. The signal enable register holds only the watched card detect
-    // bit (Masks.SignalEnable), or zero without card detect.
+    // Set up. The signal enable register holds only the watched bits
+    // (Masks.SignalEnable), or zero when nothing is watched.
     SDHCIInterruptDisarmed,
     // Set up, and the signal enable register also holds SDHCI_INT_HANDLED,
     // the request bits (SDHCIInterruptArm).
@@ -228,7 +248,9 @@ SDHCIInterruptDestroy(
  * This writes Masks.StatusEnable to SDHCI_INTERRUPT_ENABLE and then
  * Masks.SignalEnable to SDHCI_INTERRUPT_SIGNAL. The request bits are not
  * among them, so an armed interrupt goes back to SDHCIInterruptDisarmed
- * first, to match the register the reset cleared. The mode goes back to
+ * first, to match the register the reset cleared. The reset dropped the
+ * tuning result, so SDHCI_INT_RETUNING leaves both masks first and the
+ * re-tuning watch ends. The mode goes back to
  * SDHCIInterruptModeRequests. The next SDHCIInterruptArm
  * then writes the request bits again. Called by the full reset (bus.c) after
  * the variant has restored its configuration.
@@ -249,8 +271,12 @@ SDHCIInterruptRestore(
  * SDHCI_INTERRUPT_STATUS and SDHCI_INTERRUPT_SIGNAL registers. Steps: count
  * itself in Running, read the signal enable and status registers, return
  * IRQSTATUS_NOT_HANDLED when no enabled bit is set (the line can be shared),
- * otherwise acknowledge exactly the observed bits with one write, add them to
- * Pending and signal the event.
+ * otherwise acknowledge exactly the observed bits with one write, take
+ * SDHCI_INT_RETUNING out of the signal enable register when it is among
+ * them (read again, then written), add them to Pending and signal the event.
+ * The last step guards against a re-tuning bit that the acknowledge does not
+ * clear. See the comment in the handler for the one worker write it can
+ * undo, and why the worker puts that value back.
  *
  * Between the acknowledging write and the save into Pending, the bits are in
  * neither the register nor Pending. Only Running shows that the call is still
@@ -290,10 +316,11 @@ SDHCIInterruptDeferred(
  * @brief Take every request status bit the fast handler has saved in
  * Shared.Pending, with one atomic operation. These are SDHCI_INT_HANDLED
  * bits, or SDHCI_INT_TUNING_BLOCK while tuning runs. Card detect bits stay
- * saved for SDHCIInterruptTakeCardBits. Worker only.
+ * saved for SDHCIInterruptTakeCardBits, and the re-tuning event for
+ * SDHCIInterruptTakeRetuneBit. Worker only.
  * @param controller Controller to read.
- * @return SDHCI_INT_* bits without SDHCI_INT_CARD_DETECT, zero when none are
- *         saved.
+ * @return SDHCI_INT_* bits without SDHCI_INT_CARD_DETECT and
+ *         SDHCI_INT_RETUNING, zero when none are saved.
  */
 __EXTERN uint32_t
 SDHCIInterruptTake(
@@ -309,17 +336,77 @@ SDHCIInterruptTakeCardBits(
     _In_ SDHCIController_t* controller);
 
 /**
+ * @brief Take the re-tuning event bit (SDHCI_INT_RETUNING) the fast handler
+ * has saved. Worker only.
+ * @param controller Controller to read.
+ * @return true when the bit was saved. It is no longer saved afterwards.
+ */
+__EXTERN bool
+SDHCIInterruptTakeRetuneBit(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Whether the re-tuning event is watched: SDHCI_INT_RETUNING is in
+ * both masks. Worker only.
+ * @param controller Controller to check.
+ * @return true from SDHCIInterruptStartRetuneWatch until the watch ends.
+ */
+__EXTERN bool
+SDHCIInterruptWatchesRetune(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Start watching the re-tuning event. Worker only.
+ *
+ * SDHCITuningEnd calls it after a tuning that succeeded, on a host that asks
+ * for a new tuning with this interrupt (SDHCICapabilities_t.RetuneInterrupt).
+ * Call it in SDHCIInterruptModeRequests, after SDHCIInterruptEndTuning. Does
+ * nothing in polling mode (SDHCIInterruptNeedsPolling) and while the
+ * interrupt is not set up. Order: add SDHCI_INT_RETUNING to both masks, write
+ * the status enable register, so the host latches the event, then the
+ * signal enable register, so the event raises the line.
+ *
+ * @param controller Controller whose host was tuned.
+ * @return OS_EOK, or the error of a register write. On failure the masks
+ *         hold the bit and the registers may not.
+ */
+__EXTERN oserr_t
+SDHCIInterruptStartRetuneWatch(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief End the re-tuning watch. Writes nothing when the event is not
+ * watched, so it is safe in polling mode. Worker only.
+ *
+ * Call it between requests, or in SDHCITuningBegin before the enables are
+ * limited. Order: remove SDHCI_INT_RETUNING from both masks, write the
+ * signal enable register, so the line no longer fires for it, then the
+ * status enable register. A bit that a fast handler saved before or during
+ * the call stays in Pending. SDHCITuningProcessRetune takes it and drops it,
+ * because the watch has ended.
+ *
+ * @param controller Controller whose tuning result is gone or replaced.
+ * @return OS_EOK, or the error of a register write. On failure the masks
+ *         no longer hold the bit and the registers may.
+ */
+__EXTERN oserr_t
+SDHCIInterruptStopRetuneWatch(
+    _In_ SDHCIController_t* controller);
+
+/**
  * @brief Change the card detect bit that is watched. Worker only.
  *
  * While tuning runs (SDHCIInterruptModeTuning) only the masks change. No
  * register is written and nothing is latched: SDHCIInterruptEndTuning writes
- * the new masks.
+ * the new masks. A watched re-tuning event stays in both masks and both
+ * registers.
  *
  * Order, with both masks stored in SDHCIInterrupt_t.Masks first, so the next
  * full reset restores them:
  * 1. Write the signal enable register with the new bit, plus the request bits
- *    while armed. From here on a fast handler call never takes a bit of the
- *    direction that is no longer watched.
+ *    while armed and the re-tuning event while it is watched. From here on a
+ *    fast handler call never takes a bit of the direction that is no longer
+ *    watched.
  * 2. Read the card bits from the status register. This read comes before the
  *    status enable write, because hosts clear the status bit of a direction
  *    whose status enable bit goes to zero (QEMU's model does, and the
@@ -379,8 +466,8 @@ SDHCIInterruptNeedsPolling(
 /**
  * @brief Switch interrupt signals on for the request about to start.
  *
- * Writes SDHCI_INT_HANDLED and the watched card detect bit to the signal
- * enable register, or SDHCI_INT_TUNING_BLOCK alone while tuning runs. Call
+ * Writes SDHCI_INT_HANDLED and the watched bits to the signal enable
+ * register, or SDHCI_INT_TUNING_BLOCK alone while tuning runs. Call
  * it only when SDHCIInterruptNeedsPolling returns false, right after a
  * fence.
  *
@@ -394,8 +481,8 @@ SDHCIInterruptArm(
 /**
  * @brief Switch the request signals off. Writes nothing when they are off.
  *
- * Writes the signal enable register with only the watched card detect bit
- * (zero without card detect and while tuning runs) and reads it back, so
+ * Writes the signal enable register with only the watched bits (zero when
+ * nothing is watched and while tuning runs) and reads it back, so
  * the write has reached the host before the caller goes on. SetBus calls it
  * before a clock change.
  *
@@ -419,10 +506,11 @@ SDHCIInterruptDisarm(
  * 3. Clear the request bits in the status register (write-one-to-clear):
  *    SDHCI_INT_HANDLED, or SDHCI_INT_TUNING_BLOCK while tuning runs.
  * 4. Discard the request bits in Pending.
- * Card detect is left alone in every step: its signal stays on, its status
- * bits are outside SDHCI_INT_HANDLED, and its saved bits stay saved. A card
- * change that arrives during the fence is therefore taken by the next worker
- * step.
+ * The watched bits (card detect and the re-tuning event) are left alone in
+ * every step: their signal stays on, their status bits are outside
+ * SDHCI_INT_HANDLED, and their saved bits stay saved. A card change or a
+ * re-tuning event that arrives during the fence is therefore taken by a
+ * later worker step.
  * A software sequence number could not do this, because a late handler cannot
  * tell which command raised the bits it reads. The fence instead makes sure
  * that no such handler and no such bits exist when the next request arms.

@@ -242,6 +242,9 @@
 #define SDHCI_INT_CARD_REMOVAL         (1U << 7)
 // Interrupt from an SDIO card. Not W1C, it follows the card's line.
 #define SDHCI_INT_CARD_INTERRUPT       (1U << 8)
+// Re-tuning event: the host wants its sampling point tuned again. Only a
+// host in re-tuning mode 2 or 3 raises it (SDHCI_CAPS1_RETUNING_MODE_MASK).
+// Linux calls it SDHCI_INT_RETUNE and never writes it back to clear it.
 #define SDHCI_INT_RETUNING             (1U << 12)
 // Set while any error bit is set. Read only, clear the error bits instead.
 #define SDHCI_INT_ERROR_SUMMARY        (1U << 15)
@@ -360,9 +363,26 @@
 // mode, so this bit is how a host says it can run HS200.
 #define SDHCI_CAPS1_SDR104                  (1U << 1)
 #define SDHCI_CAPS1_DDR50                   (1U << 2)
+// Re-tuning timer count, bits 11:8. Zero means no timer. Any other value n
+// asks the driver to tune again every 2^(n - 1) seconds. Linux reads this
+// field into host->tuning_count in sdhci_setup_host and uses it only in
+// re-tuning mode 1. Linux names it SDHCI_RETUNING_TIMER_COUNT_MASK.
+#define SDHCI_CAPS1_RETUNING_TIMER_SHIFT    8U
+#define SDHCI_CAPS1_RETUNING_TIMER_MASK     (0xFU << SDHCI_CAPS1_RETUNING_TIMER_SHIFT)
 // Use Tuning for SDR50: the host must tune its sampling point at SDR50 as
 // well. Linux names it SDHCI_USE_SDR50_TUNING.
 #define SDHCI_CAPS1_SDR50_TUNING            (1U << 13)
+// Re-tuning mode, bits 15:14: how the host says that it wants to be tuned
+// again. Linux names the field SDHCI_RETUNING_MODE_MASK and the values
+// SDHCI_TUNING_MODE_1 to SDHCI_TUNING_MODE_3. In mode 1 Linux tunes again
+// when the re-tuning timer runs out (sdhci_execute_tuning). In modes 2 and
+// 3 Linux enables the re-tuning event (SDHCI_INT_RETUNING) instead
+// (sdhci_set_default_irqs). Value 3 is not named by Linux.
+#define SDHCI_CAPS1_RETUNING_MODE_SHIFT     14U
+#define SDHCI_CAPS1_RETUNING_MODE_MASK      (0x3U << SDHCI_CAPS1_RETUNING_MODE_SHIFT)
+#define SDHCI_CAPS1_RETUNING_MODE_1         0U
+#define SDHCI_CAPS1_RETUNING_MODE_2         1U
+#define SDHCI_CAPS1_RETUNING_MODE_3         2U
 // Programmable clock multiplier minus one. Zero means no programmable clock.
 #define SDHCI_CAPS1_CLOCK_MULTIPLIER_SHIFT  16U
 #define SDHCI_CAPS1_CLOCK_MULTIPLIER_MASK   (0xFFU << SDHCI_CAPS1_CLOCK_MULTIPLIER_SHIFT)

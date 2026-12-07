@@ -17,21 +17,38 @@
  * Sector I/O on a ready SD card. See sectors.h.
  *
  * One operation is the step table g_sectorSteps at the end of this file, run
- * by the step sequence runner (sequence.h). It has three rows:
+ * by the step sequence runner (sequence.h). It has four rows:
  *
- * 1. The data command. CMD17 or CMD18 for a read, CMD24 or CMD25 for a write.
+ * 1. Tuning again, only when the card layer wants a new tuning
+ *    (SDCardTuningWanted in card.h): the host asked for one, or an earlier
+ *    request failed with a CRC error. Skipped otherwise. A failed tuning
+ *    fails the operation without a data command.
+ * 2. The data command. CMD17 or CMD18 for a read, CMD24 or CMD25 for a write.
  *    One sector needs no stop command. Several sectors end with CMD12, which
  *    the controller sends by itself (Auto CMD12) on hosts that require it,
  *    and the host engine sends otherwise. A read ends here.
- * 2. Write only: CMD13 until the card is back in the transfer state with
+ * 3. Write only: CMD13 until the card is back in the transfer state with
  *    READY_FOR_DATA set. The card may still be storing the blocks after the
  *    host has seen the end of the data phase. Only then is the write complete.
- * 3. Failed read only: CMD13 to see whether the card is back in the transfer
+ * 4. Failed read only: CMD13 to see whether the card is back in the transfer
  *    state. If it is, the read goes back to row 1, at most __READ_RETRY_LIMIT
- *    times.
+ *    times. So after a read with a CRC error the order is: CMD13, tuning,
+ *    the read again.
  *
- * Rows 2 and 3 are reached only by a named GoTo from row 1, and no row ends
- * with SDVerdictNext(), so the order of the rows does not decide what runs.
+ * The order of rows 1 and 2 matters. A skipped tuning row and a tuning that
+ * succeeded both go on with the next row (SDVerdictNext()), which must be
+ * the data command. Rows 3 and 4 are reached only by a named GoTo, so their
+ * place in the table does not decide what runs. No tuning runs between a
+ * write and its CMD13 loop, because the card is still programming the data
+ * then. Row 3 only goes back to itself, never to row 1.
+ *
+ * A CRC error in any command of the operation makes a card with a tuning
+ * result want a new one (SDResultHasCrcError in host.h), as in Linux's
+ * mmc_request_done. A write that failed is still not sent again (see
+ * below). The new tuning then runs at the start of the next operation. The
+ * storage adapter (storage.c) runs one operation for each chunk of a storage
+ * request, so a request of several chunks is tuned again between two chunks.
+ * That limits the time at a stale sampling point to one chunk.
  *
  * A write is never sent twice. After an error the card may have stored some
  * of the blocks and not others, so the outcome is unknown. The error is
@@ -115,7 +132,9 @@ static const char* const g_sequenceNames[][2] = {
 };
 
 // Rows of g_sectorSteps, in table order. GoTo verdicts use these names.
+// __StepData must follow __StepTuning (see the top of this file).
 enum __SectorStep {
+    __StepTuning,
     __StepData,
     __StepProgramStatus,
     __StepReadStatus,
@@ -186,6 +205,67 @@ __ShouldRetryRead(
     return io->ReadAttempts <= __READ_RETRY_LIMIT;
 }
 
+// A CRC error can mean that the host samples at a point that no longer
+// works. A card with a tuning result then gets a new tuning before its next
+// data command.
+static void
+__NoteCrcError(
+    _In_ SDSectorIo_t*     io,
+    _In_ const SDResult_t* result)
+{
+    if (!SDResultHasCrcError(result)) {
+        return;
+    }
+    if (SDCardWantRetune(io->Card)) {
+        TRACE("%s: CRC error (transport 0x%x), tuning again before the next data command",
+              SDCardLogName(io->Card), result->TransportErrors);
+    }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Tuning again.
+
+// The tuning request of setup (SDCardPrepareTuning), at the timing the card
+// runs at. Runs only when a new tuning is wanted (SDCardTuningWanted).
+// - Success: the host samples at its new point (SDCardTuningTuned). Go on
+//   with the data command in the next row.
+// - Failure: the host samples at its untuned point (host.h), so the card has
+//   no tuning result (SDCardTuningNone). No data command is sent, and the
+//   operation fails with the tuning's error. The caller's recovery then sets
+//   the card up again, which tunes it.
+static SDStart_t
+__TuningStart(
+    _In_ void*        context,
+    _In_ SDRequest_t* request)
+{
+    SDSectorIo_t* io = context;
+
+    if (io->Card->Tuning != SDCardTuningWanted) {
+        return SDStartSkip();
+    }
+    NOTICE("%s: tuning the host's sampling point again for %s",
+           SDCardLogName(io->Card), SDCardTimingText(io->Card->Timing));
+    SDCardPrepareTuning(io->Card, request);
+    return SDStartSubmit();
+}
+
+static SDVerdict_t
+__TuningFinish(
+    _In_ void*             context,
+    _In_ const SDResult_t* result)
+{
+    SDSectorIo_t* io = context;
+
+    if (result->Status == OS_EOK) {
+        io->Card->Tuning = SDCardTuningTuned;
+        return SDVerdictNext();
+    }
+    io->Card->Tuning = SDCardTuningNone;
+    WARNING("%s: tuning again for %s failed: %u, the host samples at its untuned point",
+            SDCardLogName(io->Card), SDCardTimingText(io->Card->Timing), result->Status);
+    return SDVerdictFail(result->Status);
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // The data command.
 
@@ -231,6 +311,7 @@ __DataFinish(
     SDSectorIo_t* io = context;
     oserr_t       oserr;
 
+    __NoteCrcError(io, result);
     oserr = SDResultR1Status(result);
     if (oserr == OS_EOK) {
         if (io->Direction == SDDataRead) {
@@ -297,6 +378,7 @@ __ProgramStatusFinish(
     uint32_t      state = SD_R1_CURRENT_STATE(status);
     oserr_t       oserr;
 
+    __NoteCrcError(io, result);
     oserr = SDResultR1Status(result);
     if (oserr != OS_EOK) {
         ERROR("%s: write of %u sectors at sector %llu not stored, card status 0x%08x, errors 0x%08x: %u",
@@ -321,7 +403,9 @@ __ProgramStatusFinish(
 // CMD13 SEND_STATUS after a failed read. Reached only through the GoTo in
 // __DataFinish. The host has already sent CMD12 after a failed multiple
 // block read, so a card that recovered is back in the transfer state.
-// - Transfer state with READY_FOR_DATA and no error bit: send the read again.
+// - Transfer state with READY_FOR_DATA and no error bit: send the read
+//   again, from the tuning row, which tunes first when a new tuning is
+//   wanted.
 // - Anything else: fail with the error of the read, which is the cause.
 static SDStart_t
 __ReadStatusStart(
@@ -342,22 +426,29 @@ __ReadStatusFinish(
     SDSectorIo_t* io = context;
     oserr_t       oserr;
 
+    __NoteCrcError(io, result);
     oserr = SDResultR1Status(result);
     if (oserr != OS_EOK || !SDCardReadyForData(result->Response[0])) {
         ERROR("%s: card not ready after a failed read (status 0x%08x, %u), not sending it again",
               SDCardLogName(io->Card), result->Response[0], oserr);
         return SDVerdictFail(io->ReadFailure);
     }
+
+    // The tuning row runs first when a new tuning is wanted, for example
+    // after a CRC error of the failed read. It is skipped otherwise, and
+    // the read follows.
     io->ReadFailure = OS_EOK;
-    return SDVerdictGoTo(__StepData, 0);
+    return SDVerdictGoTo(__StepTuning, 0);
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// The sector operation, one row per step. Row 1 goes on to row 2 after a
-// write and to row 3 after a failed read, both by name. Row 2 asks again
-// until the card has stored the data. Row 3 goes back to row 1.
+// The sector operation, one row per step. Row 1 goes on to row 2 when it is
+// skipped or succeeds. Row 2 goes on to row 3 after a write and to row 4
+// after a failed read, both by name. Row 3 asks again until the card has
+// stored the data. Row 4 goes back to row 1.
 
 static const SDStep_t g_sectorSteps[] = {
+    [__StepTuning]        = { "tuning again (CMD19 or CMD21)",               __TuningStart,        __TuningFinish },
     [__StepData]          = { "data command (CMD17, CMD18, CMD24 or CMD25)", __DataStart,          __DataFinish },
     [__StepProgramStatus] = { "CMD13 SEND_STATUS after a write",             __ProgramStatusStart, __ProgramStatusFinish },
     [__StepReadStatus]    = { "CMD13 SEND_STATUS before a new read",         __ReadStatusStart,    __ReadStatusFinish },

@@ -44,6 +44,7 @@ __EventName(
         case SDHostEventCardInserted: return "card inserted";
         case SDHostEventCardRemoved: return "card removed";
         case SDHostEventFailed: return "host failed";
+        case SDHostEventRetuneWanted: return "re-tune wanted";
         default: return "unknown";
     }
 }
@@ -83,8 +84,9 @@ SDHCIEventQueue(
         }
     }
 
-    // The queue is sized for what one card change and one failure can
-    // produce, so this means the worker stopped stepping.
+    // The queue is sized for what one card change, one failure and one
+    // re-tuning event can produce, so this means the worker stopped
+    // stepping.
     if (events->Count == SDHCI_EVENT_QUEUE_SIZE) {
         ERROR("SDHCI %u: host event queue is full, dropping \"%s\"",
             controller->Device->Id, __EventName(event));
@@ -631,6 +633,13 @@ SDHCIEventStop(
     controller->Events.Handler = NULL;
     controller->Events.Context = NULL;
     __DropQueue(&controller->Events);
+
+    // Nobody takes a re-tuning event any more either, so it must not raise
+    // the line.
+    status = SDHCIInterruptStopRetuneWatch(controller);
+    if (status != OS_EOK) {
+        WARNING("SDHCI %u: turning the re-tuning event off failed: %u", controller->Device->Id, status);
+    }
     if (cardDetect->State == SDHCICardDetectOff) {
         return;
     }

@@ -1423,12 +1423,16 @@ __DataClockStart(
 // checks each 64-byte block on four lines itself and completes the request
 // once. Tuning runs at the final clock, after the data clock step, as
 // mmc_sd_init_uhs_card in Linux tunes after it has set the timing and clock.
-// - Success: the host samples at its tuned point, and setup ends with the
-//   card ready.
+// The request comes from SDCardPrepareTuning, which the sector layer uses
+// for a new tuning too.
+// - Success: the host samples at its tuned point (SDCardTuningTuned), and
+//   setup ends with the card ready.
 // - A failure at DDR50: WARNING, and setup ends with the card ready at
 //   DDR50. Linux does the same in mmc_sd_init_uhs_card. Its comment says
 //   that CMD19 at DDR50 came with version 3.01 of the specification, so
-//   older cards may not answer it. The host samples at its untuned point.
+//   older cards may not answer it. The host samples at its untuned point,
+//   and the card has no tuning result (SDCardTuningNone, from the data
+//   clock step), so it is never tuned again while it runs.
 // - A failure at any other timing: fail. The timing part began with CMD6
 //   in check mode, so setup ends with SDCardSetupTimingFailed for this
 //   timing.
@@ -1445,12 +1449,7 @@ __TuningStart(
         return SDStartSkip();
     }
 
-    SDSetupPrepareCommand(card, request, SD_CMD_SEND_TUNING_BLOCK, 0, SDResponseR1);
-    request->Direction = SDDataTuning;
-    request->StopPolicy = SDStopNone;
-    request->BlockSize = SD_TUNING_BLOCK_SIZE;
-    request->BlockCount = 1;
-    request->DataTimeoutUs = SD_CARD_TUNING_TIMEOUT_US;
+    SDCardPrepareTuning(card, request);
     return SDStartSubmit();
 }
 
@@ -1463,6 +1462,7 @@ __TuningFinish(
 
     if (result->Status == OS_EOK) {
         TRACE("SD: the host has tuned its sampling point for %s", SDCardTimingText(card->Timing));
+        card->Tuning = SDCardTuningTuned;
         return SDVerdictNext();
     }
     if (card->Timing == SDBusTimingSdDdr50) {

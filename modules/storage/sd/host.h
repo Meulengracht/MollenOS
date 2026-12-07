@@ -364,8 +364,15 @@ enum SDResponseType {
  * after either one. In practice it sets the device up again. A failed
  * request does not drop the result. The host's recovery after it resets the
  * CMD and DAT lines only, which leaves the sampling point alone, so the card
- * layer may send a request again at the same timing. Tuning again while the
- * device runs, on a host request or a timer, needs a later design.
+ * layer may send a request again at the same timing.
+ *
+ * Tuning again while the device runs: a sampling point that worked at setup
+ * can stop working later. The host asks for a new tuning with
+ * SDHostEventRetuneWanted, and a request that fails with a CRC error
+ * (SDResultHasCrcError) can mean the same. In both cases the card
+ * layer sends a tuning request, filled in as for setup, before its next data
+ * request, at the timing the device runs at. A failed one leaves the host at
+ * its untuned point, as after a failed tuning in setup.
  */
 enum SDDataDirection {
     SDDataNone,
@@ -599,7 +606,9 @@ typedef struct SDWork {
  *
  * Card events come only from a host whose GetCardState works, that is a slot
  * with a working card detect line. A host without one never sends them, and
- * the card layer finds changes by probing the card with commands.
+ * the card layer finds changes by probing the card with commands. The
+ * re-tuning event comes from any host that tunes and can tell when its
+ * sampling point needs a new tuning, also from one without card detect.
  *
  * The host sends a card event once the detect signal has stayed the same for
  * its debounce time, and only when that stable state differs from the last
@@ -622,7 +631,16 @@ enum SDHostEvent {
     // Submit and SetBus return OS_EDEVFAULT. A later Reset that succeeds makes
     // the host usable again, and a new failure after that sends the event
     // again.
-    SDHostEventFailed
+    SDHostEventFailed,
+    // The host wants its sampling point tuned again (see SDDataTuning). The
+    // host sends it at most once after each tuning request that succeeded,
+    // and only until the next SetBus, Reset or tuning request. One that was
+    // queued before such a call may still arrive after it, so the card layer
+    // ignores the event while it holds no tuning result. The event may
+    // arrive while a request runs. That request goes on unchanged, and the
+    // card layer tunes before its next data request. A host that cannot tell
+    // when it needs a new tuning never sends it.
+    SDHostEventRetuneWanted
 };
 
 /**
@@ -982,6 +1000,36 @@ SDResultNoAnswer(
 {
     return result->Status == OS_ETIMEOUT &&
            result->TransportErrors == SD_TRANSPORT_COMMAND_TIMEOUT;
+}
+
+/**
+ * @brief Whether a request failed with a CRC error on the bus. At a timing
+ * that tunes, this can mean that the host samples at a point that no longer
+ * works, and the card layer tunes again before its next data request (see
+ * SDDataTuning). The errors that count are the ones Linux reports as
+ * -EILSEQ, where mmc_request_done asks for a new tuning (the error mapping
+ * of sdhci_cmd_irq and sdhci_data_irq):
+ * - a command CRC, end bit or index error, unless the command also timed
+ *   out. A timeout together with a CRC error is a conflict on the CMD line
+ *   (see SDResult_t.Status), and Linux reports it as a timeout.
+ * - a data CRC or data end bit error, unless the data phase also timed out.
+ * Linux also asks for a new tuning after a CRC error of the stop command.
+ * This contract reports a failed stop command only as SD_TRANSPORT_STOP with
+ * StopStatus, without saying which error it had, so that case does not
+ * count here.
+ */
+static inline bool
+SDResultHasCrcError(
+    _In_ const SDResult_t* result)
+{
+    uint32_t errors = result->TransportErrors;
+
+    if ((errors & (SD_TRANSPORT_COMMAND_CRC | SD_TRANSPORT_COMMAND_END_BIT | SD_TRANSPORT_COMMAND_INDEX)) != 0 &&
+        (errors & SD_TRANSPORT_COMMAND_TIMEOUT) == 0) {
+        return true;
+    }
+    return (errors & (SD_TRANSPORT_DATA_CRC | SD_TRANSPORT_DATA_END_BIT)) != 0 &&
+           (errors & SD_TRANSPORT_DATA_TIMEOUT) == 0;
 }
 
 /**

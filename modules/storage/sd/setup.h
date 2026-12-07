@@ -44,7 +44,9 @@
  * Asks the host for the clock, bus width, timing and power, for the device
  * kind that SDCard_t.Kind names, at the signaling voltage in SDCard_t.Signal.
  * On success the card's ClockHz takes the clock the host selected, and Width
- * and Timing take the given values.
+ * and Timing take the given values. SDCard_t.Tuning becomes
+ * SDCardTuningNone before the host call, because every SetBus call drops the
+ * tuning result, also one that fails.
  *
  * @param card Card being set up.
  * @param clockHz Highest card clock in Hz. Zero stops the clock.

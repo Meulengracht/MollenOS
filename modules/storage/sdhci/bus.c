@@ -736,6 +736,14 @@ SDHCIBusSet(
         return status;
     }
 
+    // Every SetBus drops the tuning result (host.h), so the host's wish for
+    // a new tuning has nothing left to apply to. The watch ends before the
+    // first setting changes.
+    status = SDHCIInterruptStopRetuneWatch(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     status = __ApplyBusSettings(controller, settings, &clockHz);
     if (status != OS_EOK) {
         return status;

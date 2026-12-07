@@ -34,8 +34,9 @@
  * request.c runs one tuning request (SDDataTuning in ../sd/host.h) as one
  * run of the procedure, and calls these steps:
  *
- *   SDHCITuningBegin   Before the first tuning command: set Execute Tuning
- *                      in host control 2 and limit the interrupt enables to
+ *   SDHCITuningBegin   Before the first tuning command: end the re-tuning
+ *                      watch of an earlier tuning, set Execute Tuning in
+ *                      host control 2 and limit the interrupt enables to
  *                      the tuning bit (Linux's sdhci_start_tuning).
  *   (request.c)        Send one tuning command and wait for Buffer Read
  *                      Ready, which says the host has received the block.
@@ -44,7 +45,9 @@
  *                      whether the host wants another block, has found its
  *                      sampling point, or has found none.
  *   SDHCITuningEnd     After success: restore the interrupt enables (Linux's
- *                      sdhci_end_tuning). Sampling Clock Select stays set.
+ *                      sdhci_end_tuning) and start the re-tuning watch on a
+ *                      host that has the event. Sampling Clock Select stays
+ *                      set.
  *   SDHCITuningAbort   After any failure: clear both tuning bits, so the
  *                      host samples at its fixed point again (Linux's
  *                      sdhci_reset_tuning), then restore the interrupt
@@ -55,6 +58,23 @@
  * request.c keeps the waits, the deadlines and the recovery: a block that
  * did not arrive gets the engine's usual line reset, and CMD12 after CMD21
  * only, as Linux's sdhci_abort_tuning does.
+ *
+ * Re-tuning. A host in re-tuning mode 2 or 3
+ * (SDHCICapabilities_t.RetuneInterrupt) raises its re-tuning event when it
+ * wants a new tuning. Linux enables that event for these modes, and its
+ * interrupt handler then marks the host for a new tuning
+ * (mmc_retune_needed). Here the event is watched from a tuning that
+ * succeeded until it arrives or the tuning result is gone (the table in
+ * interrupt.h). The fast handler saves the bit in Pending. Each worker step
+ * then runs SDHCITuningProcessRetune right after the request processing.
+ * It takes the bit in the first step after the interrupt, also while a
+ * request runs, ends the watch and queues SDHostEventRetuneWanted
+ * (../sd/host.h). A running request goes on unchanged, and the card layer
+ * sends a new tuning request before its next data request. So the host
+ * sends the event at most once for each tuning that succeeded. A host in
+ * mode 1 asks with a timer instead (the timer count of the capability
+ * register), which is not implemented. Such a host is tuned again only
+ * after a CRC error.
  *
  * Threading: worker only.
  */
@@ -134,7 +154,9 @@ typedef struct SDHCITuning {
  * tuning command is written.
  *
  * Sets State to SDHCITuningRunning and BlockCount to zero first, so
- * SDHCITuningAbort also undoes a begin that fails half way. Then sets
+ * SDHCITuningAbort also undoes a begin that fails half way. Then ends the
+ * re-tuning watch (SDHCIInterruptStopRetuneWatch), while the interrupt
+ * enables still hold their normal values. Then sets
  * Execute Tuning in host control 2, with a read-modify-write that keeps the
  * 1.8 V enable bit and the bus speed mode SetBus wrote, and limits the
  * interrupt enables (SDHCIInterruptLimitToTuning in interrupt.h).
@@ -166,8 +188,10 @@ SDHCITuningCheck(
  *
  * Sets State to SDHCITuningIdle, restores the interrupt enables
  * (SDHCIInterruptEndTuning) and looks for a missed card change
- * (SDHCICardDetectRecheck). Host control 2 is not written: Sampling Clock
- * Select stays set until the next SetBus or full reset.
+ * (SDHCICardDetectRecheck). On a host with
+ * SDHCICapabilities_t.RetuneInterrupt it then starts the re-tuning watch
+ * (SDHCIInterruptStartRetuneWatch). Host control 2 is not written: Sampling
+ * Clock Select stays set until the next SetBus or full reset.
  *
  * @param controller Controller whose tuning runs.
  * @return OS_EOK, or the error of a register write. A failure leaves the
@@ -196,6 +220,23 @@ SDHCITuningEnd(
  */
 __EXTERN oserr_t
 SDHCITuningAbort(
+    _In_ SDHCIController_t* controller);
+
+/**
+ * @brief Turn a saved re-tuning event into SDHostEventRetuneWanted. Called
+ * by SDHCIWorkerRunOnce in every step, right after the request processing.
+ *
+ * Takes the saved bit (SDHCIInterruptTakeRetuneBit), also while a request
+ * runs. That request goes on unchanged (host.h). A bit that arrives while
+ * the event is watched ends the watch (SDHCIInterruptStopRetuneWatch), logs
+ * one NOTICE line and queues the event. A bit that arrives after the watch
+ * ended is dropped with a TRACE line: a SetBus, a full reset or a new tuning
+ * has dropped the tuning result it was about.
+ *
+ * @param controller Controller whose worker runs the step.
+ */
+__EXTERN void
+SDHCITuningProcessRetune(
     _In_ SDHCIController_t* controller);
 
 #endif //!__SDHCI_TUNING_H__

@@ -183,6 +183,24 @@ __DecodeUhsModes(
     capabilities->Sdr50NeedsTuning = (raw->Capabilities1 & SDHCI_CAPS1_SDR50_TUNING) != 0;
 }
 
+static void
+__DecodeRetuning(
+    _In_    const SDHCIRawCapabilities_t* raw,
+    _In_    uint8_t                       specVersion,
+    _InOut_ SDHCICapabilities_t*          capabilities)
+{
+    uint32_t mode;
+
+    // The re-tuning mode is in the high capabilities word, which exists from
+    // version 3. Linux enables the re-tuning event for modes 2 and 3 only
+    // (sdhci_set_default_irqs), and so does the engine.
+    if (specVersion < SDHCI_SPEC_300) {
+        return;
+    }
+    mode = (raw->Capabilities1 & SDHCI_CAPS1_RETUNING_MODE_MASK) >> SDHCI_CAPS1_RETUNING_MODE_SHIFT;
+    capabilities->RetuneInterrupt = mode == SDHCI_CAPS1_RETUNING_MODE_2 || mode == SDHCI_CAPS1_RETUNING_MODE_3;
+}
+
 static oserr_t
 __CheckVersion(
     _In_ SDHCIController_t*            controller,
@@ -257,6 +275,7 @@ SDHCIStandardDecodeCapabilities(
         capabilitiesOut->Timings |= SD_HOST_TIMING_MMC_HS200;
     }
     __DecodeUhsModes(raw, specVersion, capabilitiesOut);
+    __DecodeRetuning(raw, specVersion, capabilitiesOut);
 
     capabilitiesOut->Voltages = raw->Capabilities &
         (SDHCI_CAPS_VOLTAGE_330 | SDHCI_CAPS_VOLTAGE_300 | SDHCI_CAPS_VOLTAGE_180);

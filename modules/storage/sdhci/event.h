@@ -21,7 +21,9 @@
  * step, after the request processing and the work function of that step have
  * returned. So an event never runs inside a request completion, a work
  * function or a host operation, and events arrive in the order they were
- * queued.
+ * queued. Card detect below queues the card events. SDHostEventFailed comes
+ * from SDHCIEventMarkFailed, and SDHostEventRetuneWanted from the re-tuning
+ * step in tuning.h.
  *
  * Card detect runs only on a slot with SDHCI_BOARD_CARD_DETECT (board.h).
  * The life of one card change:
@@ -99,7 +101,8 @@
 
 // Number of host events that can wait for delivery. The worker delivers one
 // per step and asks for the next step at once, so the queue holds at most
-// the two events of one card change and one failure.
+// the two events of one card change, one failure and one re-tuning event
+// (SDHostEventRetuneWanted, at most one for each tuning that succeeded).
 #define SDHCI_EVENT_QUEUE_SIZE        8U
 
 // Time the present state must stay the same before a card change counts, in
@@ -271,8 +274,9 @@ SDHCIEventPending(
 /**
  * @brief Stop event delivery and card detect, for teardown.
  *
- * Clears the handler, drops the queue, removes the debounce work and turns
- * the card detect interrupt bits off. Called when the worker loop has ended,
+ * Clears the handler, drops the queue, ends the re-tuning watch
+ * (SDHCIInterruptStopRetuneWatch), removes the debounce work and turns the
+ * card detect interrupt bits off. Called when the worker loop has ended,
  * so no event can be delivered afterwards. Calling it again does nothing.
  *
  * @param controller Controller whose worker loop has ended.

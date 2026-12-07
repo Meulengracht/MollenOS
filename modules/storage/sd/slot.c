@@ -135,6 +135,15 @@
  * Leaving. The steps of Leaving and their order are described in
  * slot_leaving.c.
  *
+ * Tuning again. When the host asks for a new tuning
+ * (SDHostEventRetuneWanted) in Ready or Checking, the slot marks the card
+ * (SDCardWantRetune), and the disk's next chunk tunes before its data
+ * command (sectors.c). The event may arrive while a chunk runs, which only
+ * changes the mark. The state does not change. In the other states the
+ * event is ignored: no card is in use, or card setup runs and tunes anyway.
+ * A new tuning that fails fails its chunk, which takes the usual check and
+ * recovery, and recovery sets the card up again.
+ *
  * The slot has one timer work item. It belongs to the current state, and
  * every state change cancels it: Empty uses it for probes, Ready for the
  * idle check, Failed for the reset, and Leaving for the unregister retry or
@@ -724,6 +733,38 @@ __OnHostFailedEvent(
 }
 
 static void
+__OnRetuneWanted(
+    _In_ SDSlot_t* slot)
+{
+    switch (slot->State) {
+        case SDSlotStateReady:
+        case SDSlotStateChecking:
+            // The disk's next chunk tunes first (sectors.c). A card without a
+            // tuning result stays as it is, for example one at HS400 with
+            // enhanced strobe, or one at DDR50 whose tuning failed in setup.
+            // The event may arrive while a chunk runs. Only the mark changes
+            // here, and the sector layer reads it at the start of a chunk and
+            // before it sends a failed read again, so the running command is
+            // not disturbed, and a read retried in this chunk tunes first.
+            if (SDCardWantRetune(&slot->Card)) {
+                TRACE("SD slot %u: the host asks to be tuned again, the next data request tunes first",
+                      slot->LogId);
+            }
+            return;
+        case SDSlotStateEmpty:
+        case SDSlotStateSettingUp:
+        case SDSlotStateReinitialising:
+        case SDSlotStateLeaving:
+        case SDSlotStateFailed:
+            // No card is in use, or card setup runs, which tunes anyway.
+            return;
+        default:
+            SDSlotIgnoreInput(slot, "request to tune again");
+            return;
+    }
+}
+
+static void
 __OnHostEvent(
     _In_ struct SDHost*   host,
     _In_ enum SDHostEvent event,
@@ -741,6 +782,9 @@ __OnHostEvent(
             return;
         case SDHostEventFailed:
             __OnHostFailedEvent(slot);
+            return;
+        case SDHostEventRetuneWanted:
+            __OnRetuneWanted(slot);
             return;
         default:
             WARNING("SD slot %u: unknown host event %u ignored", slot->LogId, (unsigned int)event);

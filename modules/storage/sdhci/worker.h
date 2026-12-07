@@ -162,8 +162,10 @@ SDHCIWorkerWake(
  * Order: first take the saved card detect bits (SDHCICardDetectProcess),
  * then process the accepted request (take the saved interrupt bits or read
  * the status register when polled, end the request when the card was
- * removed, advance it, check its deadline), then run at most one due work
- * item, then deliver at most one host event. Each part runs only after the
+ * removed, advance it, check its deadline), then turn a saved re-tuning
+ * event into a host event, also while a request runs
+ * (SDHCITuningProcessRetune), then run at most one due work item, then
+ * deliver at most one host event. Each part runs only after the
  * one before has returned, and the request is not processed again until the
  * next step, so none of them interleave. Running one item per step also
  * means an item that schedules itself with no delay cannot keep other items

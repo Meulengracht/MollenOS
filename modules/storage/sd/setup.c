@@ -97,6 +97,9 @@ SDSetupSetBus(
     uint32_t        selectedClockHz = 0;
     oserr_t         oserr;
 
+    // Every SetBus call drops the tuning result, also one that fails
+    // (host.h).
+    card->Tuning = SDCardTuningNone;
     oserr = card->Host->Operations->SetBus(card->Host, &settings, &selectedClockHz);
     if (oserr != OS_EOK) {
         return oserr;

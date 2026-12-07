@@ -129,6 +129,12 @@ typedef struct SDHCICapabilities {
     // SDR50 in the capability register). The engine then lists SDR50 in
     // SDHostLimits_t.TuningTimings.
     bool     Sdr50NeedsTuning;
+    // The host asks to be tuned again with its re-tuning event
+    // (SDHCI_INT_RETUNING): a host of version 3.00 or later in re-tuning
+    // mode 2 or 3. The engine then watches that event after each tuning
+    // that succeeded (interrupt.h). A host in mode 1 asks with its timer
+    // instead, which the engine does not implement.
+    bool     RetuneInterrupt;
     // Voltage the slot's lines signal at from card power on. Not set by the
     // variant. The engine asks the board hooks for it
     // (SDHCICapabilitiesSelectSignal) and publishes it in

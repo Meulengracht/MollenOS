@@ -45,10 +45,20 @@ SDHCITuningBegin(
     tuning->State = SDHCITuningRunning;
     tuning->BlockCount = 0;
 
+    // The new tuning replaces the result that the re-tuning watch belongs
+    // to. The watch ends while the enables still hold their normal values,
+    // and comes back only when this tuning succeeds.
+    status = SDHCIInterruptStopRetuneWatch(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     // Execute Tuning starts the procedure. The 1.8 V enable bit and the bus
     // speed mode stay as SetBus wrote them, as in Linux's
-    // sdhci_start_tuning. Sampling Clock Select is clear, because the SetBus
-    // that set the timing dropped any earlier result.
+    // sdhci_start_tuning. In setup Sampling Clock Select is clear, because
+    // the SetBus that set the timing dropped any earlier result. A new
+    // tuning while the device runs finds it still set from the last tuning,
+    // and the write keeps it, as sdhci_start_tuning does.
     value = SDHCIRead16(controller, SDHCI_HOST_CONTROL2);
     status = SDHCIWrite16(controller, SDHCI_HOST_CONTROL2, value | SDHCI_HOST_CONTROL2_EXEC_TUNING);
     if (status != OS_EOK) {
@@ -110,8 +120,59 @@ oserr_t
 SDHCITuningEnd(
     _In_ SDHCIController_t* controller)
 {
+    oserr_t status;
+
     controller->Request.Tuning.State = SDHCITuningIdle;
-    return __RestoreInterrupts(controller);
+    status = __RestoreInterrupts(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A host that asks for a new tuning with its interrupt gets the watch
+    // for this tuning result. A failure leaves the enables unknown, as above.
+    if (!controller->Capabilities.RetuneInterrupt) {
+        return OS_EOK;
+    }
+    status = SDHCIInterruptStartRetuneWatch(controller);
+    if (status != OS_EOK) {
+        SDHCIEventMarkFailed(controller, "enabling the re-tuning event after tuning failed", status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+void
+SDHCITuningProcessRetune(
+    _In_ SDHCIController_t* controller)
+{
+    oserr_t status;
+
+    // The bit is taken in the first step after the interrupt, also while a
+    // request runs. That request goes on at the present sampling point, and
+    // the card layer tunes before its next data request (host.h). Waiting
+    // for a step without a request would hold the event back for as long as
+    // requests follow each other.
+    if (!SDHCIInterruptTakeRetuneBit(controller)) {
+        return;
+    }
+
+    // A bit saved before the watch ended belongs to a tuning result that a
+    // SetBus, a full reset or a new tuning has dropped since.
+    if (!SDHCIInterruptWatchesRetune(controller)) {
+        TRACE("SDHCI %u: re-tuning event after the watch ended, dropped", controller->Device->Id);
+        return;
+    }
+
+    // One event for each tuning that succeeded: the watch comes back only
+    // with the next one. While a command is armed, the signal enable write
+    // keeps the request bits (SDHCIInterruptStopRetuneWatch).
+    status = SDHCIInterruptStopRetuneWatch(controller);
+    if (status != OS_EOK) {
+        SDHCIEventMarkFailed(controller, "ending the re-tuning watch failed", status);
+        return;
+    }
+    NOTICE("SDHCI %u: the host asks to be tuned again", controller->Device->Id);
+    SDHCIEventQueue(controller, SDHostEventRetuneWanted);
 }
 
 oserr_t
