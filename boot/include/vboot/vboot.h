@@ -97,6 +97,12 @@ VBOOT_PACKED(VBootMemoryEntry, {
     unsigned long long   Attributes;
 });
 
+// Rule for AArch64 loaders (UEFI and RPi): keep the entries in RAM that the map
+// does not list as Available. The kernel then never hands that RAM to the page
+// allocator, and the entries stay intact for the kernel's lifetime. The AArch64
+// kernel reads them long after boot (Arm64BootMemoryFirstMatch). The BIOS
+// loader does not follow this rule. It keeps the map in low memory, and the
+// x86 kernel only reads it during boot.
 VBOOT_PACKED(VBootMemory, {
     unsigned int       NumberOfEntries;
     unsigned int       EntrySize;
