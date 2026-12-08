@@ -192,6 +192,7 @@ PEModuleEntryPoints(
         _Out_ int*                       moduleCountOut)
 {
     struct __ModuleElement* moduleList;
+    int                     moduleCount = 0;
     TRACE("PEModuleEntryPoints()");
 
     if (loadContext == NULL || moduleAddresses == NULL || moduleCountOut == NULL) {
@@ -203,11 +204,21 @@ PEModuleEntryPoints(
         return OS_EOOM;
     }
 
+    // A module without an entry point is left out: the C library calls every
+    // address in this list. The main program comes last in the dependency
+    // order and always has an entry point, so it stays the last entry.
     for (size_t i = 0; i < loadContext->ModuleMap.element_count; i++) {
-        moduleAddresses[i] = moduleList[i].BaseMapping + moduleList[i].Module->EntryPointRVA;
-        TRACE("PEModuleEntryPoints entry 0x%" PRIxIN, moduleAddresses[i]);
+        uintptr_t entryAddress = PEModuleEntryAddress(moduleList[i].BaseMapping, moduleList[i].Module);
+        if (entryAddress == 0) {
+            TRACE("PEModuleEntryPoints a module mapped at 0x%" PRIxIN " has no entry point", moduleList[i].BaseMapping);
+            continue;
+        }
+        
+        moduleAddresses[moduleCount] = entryAddress;
+        TRACE("PEModuleEntryPoints entry 0x%" PRIxIN, entryAddress);
+        moduleCount++;
     }
     free(moduleList);
-    *moduleCountOut = (int)loadContext->ModuleMap.element_count;
+    *moduleCountOut = moduleCount;
     return OS_EOK;
 }

@@ -259,6 +259,10 @@ PEImageLoadContextModuleEntryPoint(
     if (entry == NULL) {
         return OS_ENOENT;
     }
-    *moduleEntryPointOut = entry->BaseMapping + entry->Module->EntryPointRVA;
+
+    *moduleEntryPointOut = PEModuleEntryAddress(
+        entry->BaseMapping,
+        entry->Module
+    );
     return OS_EOK;
 }

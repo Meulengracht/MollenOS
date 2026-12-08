@@ -116,13 +116,18 @@ __HandleRelocationsV2(
             } break;
             case 32: {
                 relocData = (intptr_t)*((uint32_t*)targetSectionAddress);
-#if defined(__amd64__)
+                // On a 64 bit target the 32 bit value is sign extended to
+                // the width of a pointer, as the 8 and 16 bit values are.
+#if __SIZEOF_POINTER__ == 8
                 if (relocData & 0x80000000) {
                     relocData |= ~((intptr_t) 0xFFFFFFFF);
                 }
 #endif
             } break;
-#if defined(__amd64__)
+            // A 64 bit relocation exists on every 64 bit target. C++ type
+            // information of a DLL is reached through such relocations, for
+            // example the vtable pointers of the type_info classes.
+#if __SIZEOF_POINTER__ == 8
             case 64: {
                 relocData = (intptr_t)*((uint64_t*)targetSectionAddress);
             } break;
@@ -143,7 +148,7 @@ __HandleRelocationsV2(
             case 8: *((uint8_t*)targetSectionAddress) = (uint8_t)((uintptr_t)relocData & 0xFF); break;
             case 16: *((uint16_t*)targetSectionAddress) = (uint16_t)((uintptr_t)relocData & 0xFFFF); break;
             case 32: *((uint32_t*)targetSectionAddress) = (uint32_t)((uintptr_t)relocData & 0xFFFFFFFF); break;
-#if defined(__amd64__)
+#if __SIZEOF_POINTER__ == 8
             case 64: *((uint64_t*)targetSectionAddress) = (uint64_t)relocData; break;
 #endif
             default: break;

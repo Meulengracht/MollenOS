@@ -61,6 +61,26 @@ struct ModuleMapEntry {
     list_t         Imports; // list<name>
 };
 
+/**
+ * @brief Returns the address of a mapped module's entry point, or 0 when the
+ * module has none. A DLL does not need an entry point, and its header then
+ * holds EntryPointRVA 0. The base address of such a module is its header, so
+ * it must never be handed out as an address to call.
+ *
+ * @param baseMapping Where the module is mapped.
+ * @param module      The parsed module.
+ */
+static inline uintptr_t
+PEModuleEntryAddress(
+        _In_ uintptr_t            baseMapping,
+        _In_ const struct Module* module)
+{
+    if (module->EntryPointRVA == 0) {
+        return 0;
+    }
+    return baseMapping + module->EntryPointRVA;
+}
+
 static void*
 SectionMappingFromRVA(
         _In_ struct SectionMapping* mappings,

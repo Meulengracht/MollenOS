@@ -101,16 +101,18 @@ PEImageLoad(
     // prepare the list for dependencies
     oserr = __PostProcessImage(loadContext, moduleMapping, &moduleMapEntry.Imports);
     if (oserr != OS_EOK) {
-        mstr_delete(resolvedPath);
-        return oserr;
+        ERROR("PEImageLoad processing %ms after mapping failed: %u", resolvedPath, oserr);
     }
 
-    // Update the entry by overwriting it
+    // Update the entry by overwriting it, also when the processing failed.
+    // The entry in the module map keeps the path, the name and the imports
+    // found so far, and PEImageUnload releases them when the load context is
+    // deleted. So none of them may be released here.
     hashtable_set(&loadContext->ModuleMap, &moduleMapEntry);
 
     // Cleanup the mappings
     ModuleMappingDelete(moduleMapping);
-    return OS_EOK;
+    return oserr;
 }
 
 oserr_t
@@ -210,7 +212,7 @@ PEImageLoadLibrary(
     if (existingEntry != NULL) {
         mstr_delete(baseName);
         *imageKeyOut = existingEntry->Name;
-        *imageEntryPointOut = existingEntry->BaseMapping + existingEntry->Module->EntryPointRVA;
+        *imageEntryPointOut = PEModuleEntryAddress(existingEntry->BaseMapping, existingEntry->Module);
         return OS_EEXISTS;
     }
 
@@ -235,7 +237,7 @@ PEImageLoadLibrary(
         return OS_EUNKNOWN;
     }
     *imageKeyOut = libraryEntry->Name;
-    *imageEntryPointOut = libraryEntry->BaseMapping + libraryEntry->Module->EntryPointRVA;
+    *imageEntryPointOut = PEModuleEntryAddress(libraryEntry->BaseMapping, libraryEntry->Module);
 
     // Insert this as a dependency of the root image of the load context.
     rootEntry = hashtable_get(

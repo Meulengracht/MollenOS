@@ -222,11 +222,15 @@ PEModuleKeys(
         _Out_ int*                       moduleCountOut);
 
 /**
- * @brief
- * @param loadContext
- * @param moduleAddresses
- * @param moduleCountOut
- * @return
+ * @brief Lists the entry points of the loaded modules, in the order their
+ * initializers must run: a module comes after the modules it depends on, so
+ * the main program is the last entry. A module without an entry point is
+ * left out.
+ * @param loadContext     The load context of the process.
+ * @param moduleAddresses Receives the addresses. Must have room for every
+ *                        module of the load context.
+ * @param moduleCountOut  Receives the number of addresses written.
+ * @return OS_EOK, OS_EINVALPARAMS for a missing argument, or OS_EOOM.
  */
 oserr_t
 PEModuleEntryPoints(
