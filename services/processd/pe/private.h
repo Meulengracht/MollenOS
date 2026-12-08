@@ -22,9 +22,8 @@
 #include <ds/mstring.h>
 #include <os/osdefs.h>
 #include <os/usched/mutex.h>
+#include <module.h>
 #include <pe.h>
-
-struct Module;
 
 struct ExportedFunction {
     const char* Name;
@@ -72,8 +71,8 @@ struct ModuleMapEntry {
  */
 static inline uintptr_t
 PEModuleEntryAddress(
-        _In_ uintptr_t            baseMapping,
-        _In_ const struct Module* module)
+    _In_ uintptr_t            baseMapping,
+    _In_ const struct Module* module)
 {
     if (module->EntryPointRVA == 0) {
         return 0;
@@ -83,9 +82,9 @@ PEModuleEntryAddress(
 
 static void*
 SectionMappingFromRVA(
-        _In_ struct SectionMapping* mappings,
-        _In_ int                    mappingCount,
-        _In_ uint32_t               rva)
+    _In_ struct SectionMapping* mappings,
+    _In_ int                    mappingCount,
+    _In_ uint32_t               rva)
 {
     for (int i = 0; i < mappingCount; i++) {
         if (rva >= mappings[i].RVA && rva < (mappings[i].RVA + mappings[i].Length)) {
