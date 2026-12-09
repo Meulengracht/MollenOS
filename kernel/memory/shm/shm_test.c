@@ -108,6 +108,15 @@ struct __LookupHandle {
     MOCK_STRUCT_RETURN(void*);
 };
 
+// Models the grant table of the caller with one ordinary SHM buffer. Only the
+// ID of Buffer resolves. References counts resolved references that have not
+// been released with ReleaseGlobalHandle yet.
+struct __SHMResolve {
+    struct SHMBuffer* Buffer;
+    int               References;
+    int               Calls;
+};
+
 DEFINE_TEST_CONTEXT({
     SystemMachine_t  Machine;
     MemorySpace_t    MemorySpace;
@@ -123,6 +132,7 @@ DEFINE_TEST_CONTEXT({
     MOCK_STRUCT_FUNC(AreMemorySpacesRelated);
     MOCK_STRUCT_FUNC(AcquireHandle);
     MOCK_STRUCT_FUNC(LookupHandle);
+    MOCK_STRUCT_FUNC(SHMResolve);
 });
 
 int Setup(void** state) {
@@ -159,6 +169,9 @@ void TeardownTest(void** state) {
     for (int i = 0; i < g_testContext.TestBufferCount; i++) {
         test_free(g_testContext.TestBuffers[i]);
     }
+
+    // Each reference from SHMResolve must have been released again.
+    assert_int_equal(g_testContext.SHMResolve.References, 0);
 }
 
 void* __TestAllocPage(size_t length)
@@ -177,11 +190,13 @@ void* __TestAllocPage(size_t length)
 }
 
 void
-TestSHMCreate_RetiredDeviceKind(
+TestSHMCreate_UnknownKind(
     void** state)
 {
+    // Kind 0x400 is not assigned. SHMCreate must reject it without
+    // changing the handle.
     SHM_t configuration = {
-        .Flags = 0x00000300U,
+        .Flags = 0x00000400U,
         .Size = 0x1000
     };
     SHMHandle_t handle;
@@ -451,11 +466,11 @@ void TestSHMCreate_PRIVATE(void** state)
     g_testContext.MemorySpaceMap.Calls[0].ReturnedMappingProvided = true;
     g_testContext.MemorySpaceMap.Calls[0].ReturnValue             = OS_EOK;
 
-    // 3. AreMemorySpacesRelated
-    g_testContext.AreMemorySpacesRelated.ReturnValue = OS_EUNKNOWN;
+    // 3. SHMResolve
+    //    Set the buffer after SHMCreate.
 
-    // 4. AcquireHandle
-    //    Set the resource after SHMCreate.
+    // 4. AreMemorySpacesRelated
+    g_testContext.AreMemorySpacesRelated.ReturnValue = OS_EUNKNOWN;
 
     // Check the MemorySpaceMap parameters.
     oserr = SHMCreate(
@@ -473,11 +488,8 @@ void TestSHMCreate_PRIVATE(void** state)
     assert_int_equal(handle.Length, 0x1000);
     assert_int_equal(handle.Offset, 0);
 
-    // Return the created resource from AcquireHandle and LookupHandle.
-    g_testContext.AcquireHandle.Resource = g_testContext.CreateHandle.Calls[0].CreatedResource;
-    g_testContext.AcquireHandle.ResourceProvided = true;
-
-    g_testContext.LookupHandle.ReturnValue = g_testContext.CreateHandle.Calls[0].CreatedResource;
+    // Let SHMResolve find the created buffer.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
 
     // An unrelated memory space cannot attach to a private buffer.
     oserr = SHMAttach(handle.ID, &otherHandle);
@@ -519,8 +531,12 @@ void TestSHMAttach_Simple(void** state)
     );
     assert_int_equal(oserr, OS_EOK);
 
-    // 3. AcquireHandle
-    g_testContext.AcquireHandle.Resource = g_testContext.CreateHandle.Calls[0].CreatedResource;
+    // 3. SHMResolve returns the created buffer.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
+
+    // 4. AcquireHandle adds the grant for the attaching process.
+    g_testContext.AcquireHandle.ExpectedType     = HandleTypeSHM;
+    g_testContext.AcquireHandle.CheckType        = true;
     g_testContext.AcquireHandle.ResourceProvided = true;
 
     oserr = SHMAttach(handle.ID, &otherHandle);
@@ -564,9 +580,8 @@ void TestSHMAttach_PrivateFailed(void** state)
     );
     assert_int_equal(oserr, OS_EOK);
 
-    // 3. AcquireHandle
-    g_testContext.AcquireHandle.Resource = g_testContext.CreateHandle.Calls[0].CreatedResource;
-    g_testContext.AcquireHandle.ResourceProvided = true;
+    // 3. SHMResolve returns the created buffer.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
 
     // 4. AreMemorySpacesRelated
     g_testContext.AreMemorySpacesRelated.ReturnValue = OS_EUNKNOWN;
@@ -609,6 +624,9 @@ void TestSHMAttach_InvalidID(void** state)
             &handle
     );
     assert_int_equal(oserr, OS_EOK);
+
+    // 3. SHMResolve only knows the created buffer, so ID 14 is rejected.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
 
     oserr = SHMAttach(14, &otherHandle);
     assert_int_equal(oserr, OS_ENOENT);
@@ -656,8 +674,8 @@ void TestSHMMap_Simple(void** state)
     // Clear the original address to request a separate mapping.
     shm.Buffer = NULL;
 
-    // 1. LookupHandle
-    g_testContext.LookupHandle.ReturnValue = g_testContext.CreateHandle.Calls[0].CreatedResource;
+    // 1. SHMResolve returns the created buffer.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
 
     // 2. MemorySpaceMap checks the virtual region parameters.
     g_testContext.MemorySpaceMap.Calls[1].ExpectedSHMTag          = 1; // expect 1
@@ -692,8 +710,8 @@ void TestSHMMap_CanCommit(void** state)
     // Create an uncommitted buffer.
     __CreateRegularSHM(&shm, 0x1000);
 
-    // 1. LookupHandle
-    g_testContext.LookupHandle.ReturnValue = g_testContext.CreateHandle.Calls[0].CreatedResource;
+    // 1. SHMResolve returns the created buffer.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
 
     // 2. AllocatePhysicalMemory
     paddr_t page = 0x25000;
@@ -740,8 +758,8 @@ void TestSHMMap_CanRemap(void** state)
     // Create an uncommitted four-page buffer so the mapping can move.
     __CreateRegularSHM(&shm, 0x4000);
 
-    // 1. LookupHandle
-    g_testContext.LookupHandle.ReturnValue = g_testContext.CreateHandle.Calls[0].CreatedResource;
+    // 1. SHMResolve returns the created buffer.
+    g_testContext.SHMResolve.Buffer = g_testContext.CreateHandle.Calls[0].CreatedResource;
 
     // 2. MemorySpaceMap, expect a new mapping of 0x3000 when we map from page 2-4
     g_testContext.MemorySpaceMap.Calls[1].ExpectedSHMTag          = 1; // expect 1
@@ -782,7 +800,7 @@ void TestSHMMap_CanRemap(void** state)
 int main(void)
 {
     const struct CMUnitTest tests[] = {
-            cmocka_unit_test_setup(TestSHMCreate_RetiredDeviceKind, SetupTest),
+            cmocka_unit_test_setup(TestSHMCreate_UnknownKind, SetupTest),
             cmocka_unit_test_setup(TestSHMCreate_IPC, SetupTest),
             cmocka_unit_test_setup(TestSHMCreate_TRAP, SetupTest),
             cmocka_unit_test_setup(TestSHMCreate_REGULAR, SetupTest),
@@ -1071,7 +1089,6 @@ oserr_t AcquireHandle(
         _Out_ void**       resourceOut)
 {
     printf("AcquireHandle()\n");
-    assert_non_null(resourceOut);
 
     if (g_testContext.AcquireHandle.CheckID) {
         assert_int_equal(handleId, g_testContext.AcquireHandle.ExpectedID);
@@ -1083,7 +1100,10 @@ oserr_t AcquireHandle(
 
     g_testContext.AcquireHandle.Calls++;
     if (g_testContext.AcquireHandle.ResourceProvided) {
-        *resourceOut = g_testContext.AcquireHandle.Resource;
+        // SHMAttach only adds the grant and passes NULL for resourceOut.
+        if (resourceOut != NULL) {
+            *resourceOut = g_testContext.AcquireHandle.Resource;
+        }
         return OS_EOK;
     } else {
         return OS_ENOENT;
@@ -1095,6 +1115,13 @@ void* LookupHandle(
         _In_ HandleType_t handleType)
 {
     printf("LookupHandle()\n");
+
+    // These tests create no views. SHMKernelMapping looks for a view
+    // before it looks for the buffer.
+    if (handleType == HandleTypeSHMView) {
+        return NULL;
+    }
+
     if (g_testContext.LookupHandle.CheckID) {
         assert_int_equal(handleId, g_testContext.LookupHandle.ExpectedID);
     }
@@ -1115,4 +1142,100 @@ RegisterHandlePath(
     assert_int_not_equal(handleId, UUID_INVALID);
     assert_non_null(path);
     return OS_EOK;
+}
+
+oserr_t
+SHMResolve(
+    _In_  uuid_t          handle,
+    _Out_ SHMReference_t* reference)
+{
+    struct SHMBuffer* buffer = g_testContext.SHMResolve.Buffer;
+
+    printf("SHMResolve()\n");
+    assert_non_null(reference);
+    g_testContext.SHMResolve.Calls++;
+
+    if (buffer == NULL || handle != buffer->ID) {
+        return OS_ENOENT;
+    }
+
+    // Matches how view.c describes an ordinary buffer.
+    *reference = (SHMReference_t) {
+        .GlobalHandleID = buffer->ID,
+        .Type = HandleTypeSHM,
+        .Buffer = buffer,
+        .Length = buffer->Length,
+        .Scope = GrantTokenScopeRead | GrantTokenScopeWrite
+    };
+    g_testContext.SHMResolve.References++;
+    return OS_EOK;
+}
+
+oserr_t
+ReleaseGlobalHandle(
+    _In_ uuid_t handleId)
+{
+    printf("ReleaseGlobalHandle()\n");
+    assert_non_null(g_testContext.SHMResolve.Buffer);
+    assert_int_equal(handleId, g_testContext.SHMResolve.Buffer->ID);
+    assert_true(g_testContext.SHMResolve.References > 0);
+    g_testContext.SHMResolve.References--;
+
+    // The handle created by SHMCreate still holds a reference.
+    return OS_EINCOMPLETE;
+}
+
+// These legacy tests exercise ordinary SHM only, so none of the calls below
+// may happen. Restricted views are tested with the real components by
+// testing/shm_restricted_test.py, and the IPC buffer references by
+// testing/shm_creation_test.py.
+oserr_t
+SHMViewMap(
+    _In_    uuid_t       viewID,
+    _In_    SHMView_t*   view,
+    _InOut_ SHMHandle_t* handle,
+    _In_    size_t       offset,
+    _In_    size_t       length,
+    _In_    unsigned int access)
+{
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+SHMViewCleanup(
+    _In_ uuid_t viewID)
+{
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+SHMViewCommit(
+    _In_ SHMView_t* view,
+    _In_ vaddr_t    address,
+    _In_ size_t     length)
+{
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+AcquireHandleReference(
+    _In_  uuid_t       handleId,
+    _In_  HandleType_t handleType,
+    _Out_ void**       resourceOut)
+{
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+AcquireGlobalHandle(
+    _In_  uuid_t       handleId,
+    _In_  HandleType_t handleType,
+    _Out_ void**       resourceOut)
+{
+    fail();
+    return OS_ENOTSUPPORTED;
 }

@@ -1366,6 +1366,57 @@ oserr_t MSAllocationLink(
     return OS_EOK;
 }
 
+oserr_t MSAllocationFindSHM(
+        _In_  struct MSContext*     context,
+        _In_  vaddr_t               address,
+        _In_  size_t                length,
+        _In_  bool                  allowFreedPages,
+        _Out_ struct MSAllocation** allocationOut) {
+    printf("MSAllocationFindSHM()\n");
+    assert_int_not_equal(length, 0);
+    assert_non_null(allocationOut);
+
+    // These tests never create restricted SHM allocations, so no range
+    // overlaps one.
+    *allocationOut = NULL;
+    return OS_EOK;
+}
+
+// Mocks for restricted SHM mappings. These tests only map ordinary memory,
+// so none of these may be called. mapping.c only calls MSUnmap to roll back or
+// clean up a restricted mapping. Restricted mappings are tested with the real
+// components by testing/shm_restricted_test.py.
+oserr_t SHMViewValidateMapping(
+        _In_ const SHMView_t* view,
+        _In_ size_t           offset,
+        _In_ size_t           length,
+        _In_ unsigned int     flags) {
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t AcquireGlobalHandle(
+        _In_  uuid_t       handleId,
+        _In_  HandleType_t handleType,
+        _Out_ void**       resourceOut) {
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t ReleaseGlobalHandle(
+        _In_ uuid_t handleId) {
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t MSUnmap(
+        _In_ MemorySpace_t* memorySpace,
+        _In_ vaddr_t        address,
+        _In_ size_t         length) {
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
 // Mocks from dynamic_pool
 uintptr_t DynamicMemoryPoolAllocate(
         _In_ DynamicMemoryPool_t* pool,
