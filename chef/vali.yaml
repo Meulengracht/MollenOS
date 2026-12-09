@@ -1,7 +1,7 @@
 name: vali
 author: Philip Meulengracht
 email: the_meulengracht@hotmail.com
-version: 0.7-dev
+version: 0.8-dev
 license: LGPL
 homepage: www.mollenos.com
 
@@ -40,7 +40,7 @@ recipes:
         VALICC: $[[ TOOLCHAIN_PREFIX ]]
         VALI_ARCH: $[[ CHEF_TARGET_ARCHITECTURE ]]
       configure:
-        arguments: [-DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]]
+        arguments: ["-DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]"]
 
 packs:
   - name: vali
@@ -48,6 +48,6 @@ packs:
     description: |
       The base rootfs image for the Vali operating system. Can be converted into
       img or vmdk for booting.
-    type: base
+    type: os
     filters:
       - deploy
