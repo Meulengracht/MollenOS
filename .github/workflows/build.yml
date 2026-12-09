@@ -37,7 +37,7 @@ jobs:
         run: |
           export PATH="${{ steps.chef.outputs.install-prefix }}/bin:${PATH}"
           bake build --platform vali --archs ${{ matrix.platform }} chef/vali.yaml || true
-          sudo systemctl status chef-cvd.service
+          sudo journalctl -u chef-cvd.service
 
       - name: Bake the Vali sdk packages
         working-directory: ${{ github.workspace }}
