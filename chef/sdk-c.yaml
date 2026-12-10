@@ -6,7 +6,8 @@ license: LGPL
 homepage: www.mollenos.com
 
 platforms:
-  - name: vali
+  - name: linux
+    target: vali
     toolchain: vali/clang-cc=devel
     architectures: [amd64, i386]
 
@@ -25,22 +26,27 @@ environment:
       - curl
       - libselinux1-dev
       - libfuse3-dev
-  hooks: 
-    bash: 'tools/depends.sh install-cmake'
 
 recipes:
   - name: vali
-    path: /
+    source:
+      type: path
+      path: /
+      script: |
+        build.shell("tools/depends.sh", "install-cmake")
     toolchain: platform
     steps:
     - name: build
       type: build
       system: cmake
       env:
-        VALICC: $[[ TOOLCHAIN_PREFIX ]]/usr/local
+        VALICC: $[[ TOOLCHAIN_PREFIX ]]
         VALI_ARCH: $[[ CHEF_TARGET_ARCHITECTURE ]]
       configure:
-        arguments: [-DGRACHT_C_LINK_SOCKET=OFF, -DGRACHT_C_LINK_VALI=ON]
+        arguments:
+          - -DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]
+          - -DGRACHT_C_LINK_SOCKET=OFF
+          - -DGRACHT_C_LINK_VALI=ON
 
 packs:
   - name: sdk-c
@@ -54,8 +60,7 @@ packs:
       include-paths: [/include]
       lib-paths: [/lib]
     filters:
-      - !boot
-      - !boot-assets
+      - '!boot*'
   - name: core
     summary: Vali bootloader assets
     description: |
