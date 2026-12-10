@@ -42,6 +42,11 @@ recipes:
       env:
         VALICC: $[[ TOOLCHAIN_PREFIX ]]
         VALI_ARCH: $[[ CHEF_TARGET_ARCHITECTURE ]]
+        # Vali selects its cross compiler via VALICC. Nested host tools use CC/CXX.
+        CC: /usr/bin/gcc
+        CXX: /usr/bin/g++
+        CFLAGS: -O2
+        CXXFLAGS: -O2
       configure:
         arguments:
           - -DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]
