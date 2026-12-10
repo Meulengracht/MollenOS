@@ -52,7 +52,8 @@ recipes:
         GIT_CONFIG_KEY_0: safe.directory
         GIT_CONFIG_VALUE_0: $[[ PROJECT_PATH ]]
       configure:
-        arguments: ["-DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]"]
+        arguments:
+          - -DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]
 
 packs:
   - name: vali
@@ -63,3 +64,23 @@ packs:
     type: os
     filters:
       - deploy
+  - name: sdk-c
+    summary: Vali SDK for C
+    description: |
+      The base SDK and runtime for the C language. It is required to build any C applications
+      against the MollenOS/Vali operating system.
+    type: ingredient
+    ingredient-options:
+      bin-paths: [/bin]
+      include-paths: [/include]
+      lib-paths: [/lib]
+    filters:
+      - '!boot*'
+  - name: core
+    summary: Vali bootloader assets
+    description: |
+      The base bootloader assets for the Vali operating system. Can be used to either
+      update the system bootloader or create the vali image.
+    type: bootloader
+    filters:
+      - 'boot*'

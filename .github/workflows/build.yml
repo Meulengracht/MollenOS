@@ -35,10 +35,6 @@ jobs:
       - name: Bake the Vali system packages
         run: bake build --platform vali --archs ${{ matrix.platform }} chef/vali.yaml
 
-      - name: Bake the Vali sdk packages
-        if: ${{ !cancelled() && steps.chef.outcome == 'success' }}
-        run: bake build --platform vali --archs ${{ matrix.platform }} chef/sdk-c.yaml
-
       - name: Save the complete Chef build journal
         id: journal
         if: ${{ !cancelled() }}
