@@ -5,7 +5,7 @@ SCRIPTPATH=$(dirname "$SCRIPT")
 install_deps() {
   echo "** installing build dependencies"
   apt-get update -yqq
-  apt-get -y -qq install git cmake gcc g++ zip unzip nasm make python3 curl libfuse3-dev
+  apt-get -y -qq install git cmake gcc g++ zip unzip nasm make python3 curl libfuse3-dev uuid-dev
 }
 
 install_cmake() {
