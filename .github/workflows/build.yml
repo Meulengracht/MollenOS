@@ -33,14 +33,25 @@ jobs:
           install-prefix: ${{ runner.temp }}/chef-install
 
       - name: Bake the Vali system packages
-        working-directory: ${{ github.workspace }}
-        run: |
-          export PATH="${{ steps.chef.outputs.install-prefix }}/bin:${PATH}"
-          bake build --platform vali --archs ${{ matrix.platform }} chef/vali.yaml || true
-          sudo journalctl -u chef-cvd.service
+        run: bake build --platform vali --archs ${{ matrix.platform }} chef/vali.yaml
 
       - name: Bake the Vali sdk packages
-        working-directory: ${{ github.workspace }}
+        if: ${{ !cancelled() && steps.chef.outcome == 'success' }}
+        run: bake build --platform vali --archs ${{ matrix.platform }} chef/sdk-c.yaml
+
+      - name: Save the complete Chef build journal
+        id: journal
+        if: ${{ !cancelled() }}
         run: |
-          export PATH="${{ steps.chef.outputs.install-prefix }}/bin:${PATH}"
-          bake build --platform vali --archs ${{ matrix.platform }} chef/sdk-c.yaml || true
+          sudo journalctl --sync
+          exec > "$RUNNER_TEMP/chef-cvd.log"
+          sudo journalctl --boot --unit=chef-cvd.service --no-pager --full --all --output=short-iso-precise
+
+      - name: Upload the Chef build journal
+        if: ${{ !cancelled() && steps.journal.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chef-cvd-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/chef-cvd.log
+          if-no-files-found: error
+          retention-days: 7
