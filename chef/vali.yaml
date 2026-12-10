@@ -31,6 +31,8 @@ recipes:
     source:
       type: path
       path: /
+      script: |
+        build.shell("tools/depends.sh", "install-cmake")
     toolchain: platform
     steps:
     - name: build

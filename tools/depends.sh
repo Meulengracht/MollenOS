@@ -32,38 +32,14 @@ install_cmake() {
   fi
 }
 
-install_dotnet() {
-  echo "** installing dotnet core"
-  if ! [ -x "$(command -v dotnet)" ]; then
-    "$SCRIPTPATH"/dotnet-install.sh
-  fi
-}
-
-install_imager() {
-  echo "** installing snap support"
-  apt-get -y -qq install snapd
-  echo "** installing diskbuilder"
-  snap install diskbuilder
-  snap connect diskbuilder:process-control
-  snap connect diskbuilder:mount-observe
-  snap connect diskbuilder:home
-}
-
 install_ci() {
   install_deps
-  install_dotnet
   install_cmake
-}
-
-install_lw() {
-  install_cmake
-  install_imager
 }
 
 show_help() {
   echo "usage: depends.sh <command>"
   echo "commands:"
-  echo "   install-dotnet        sets up dotnet on the system"
   echo "   install-cmake         installs the vali cmake platform files"
   echo "   install-deps          installs nice to have packages for building"
 }
