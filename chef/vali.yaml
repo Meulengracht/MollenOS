@@ -25,6 +25,7 @@ environment:
       - curl
       - libselinux1-dev
       - libfuse3-dev
+      - uuid-dev
 
 recipes:
   - name: vali
@@ -41,6 +42,15 @@ recipes:
       env:
         VALICC: $[[ TOOLCHAIN_PREFIX ]]
         VALI_ARCH: $[[ CHEF_TARGET_ARCHITECTURE ]]
+        # Vali selects its cross compiler via VALICC. Nested host tools use CC/CXX.
+        CC: /usr/bin/gcc
+        CXX: /usr/bin/g++
+        CFLAGS: -O2
+        CXXFLAGS: -O2
+        # The read-only checkout belongs to the runner, not the container user.
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: safe.directory
+        GIT_CONFIG_VALUE_0: $[[ PROJECT_PATH ]]
       configure:
         arguments: ["-DVALI_ARCH=$[[ CHEF_TARGET_ARCHITECTURE ]]"]
 
