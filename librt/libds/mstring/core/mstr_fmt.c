@@ -93,7 +93,7 @@ static int __append_hex(struct fmt_context* context, struct mstring_builder* bui
 
     // do this immediately so we get the length
     while (_val) {
-        tmp[sizeof(tmp) - (i++)] = hexValues[_val % 16];
+        tmp[sizeof(tmp) - (++i)] = hexValues[_val % 16];
         _val >>= 4;
     }
 
@@ -148,7 +148,7 @@ static int __append_uint(struct fmt_context* context, struct mstring_builder* bu
 
     // do this immediately so we get the length
     while (_val) {
-        tmp[sizeof(tmp) - (i++)] = g_hexValuesLC[_val % 10];
+        tmp[sizeof(tmp) - (++i)] = g_hexValuesLC[_val % 10];
         _val /= 10;
     }
 
@@ -169,7 +169,7 @@ static int __append_uint(struct fmt_context* context, struct mstring_builder* bu
     }
 
     // no characters stored, print 0
-    if (_val == 0) {
+    if (i == 0) {
         return mstring_builder_append(builder, U'0');
     }
 
@@ -188,9 +188,6 @@ static int __append_int(struct fmt_context* context, struct mstring_builder* bui
     // Handle negative values
     if (_val < 0) {
         context->prefix = U'-';
-        if (mstring_builder_append(builder, U'-')) {
-            return -1;
-        }
         _val = -_val;
     }
     return __append_uint(context, builder, (unsigned long long)_val);
@@ -213,7 +210,7 @@ static int __append_octal(struct fmt_context* context, struct mstring_builder* b
     }
 
     while (_val) {
-        tmp[sizeof(tmp) - (i++)] = g_hexValuesLC[_val % 8];
+        tmp[sizeof(tmp) - (++i)] = g_hexValuesLC[_val % 8];
         _val >>= 3;
     }
 
@@ -483,7 +480,19 @@ mstring_t* mstr_fmt_v(const char* fmt, va_list args)
                 case U'R':
                 case U'r': {
                     merr_t* merr = va_arg(args, merr_t*);
-                    __FMT_CHECK(__append_mstring(&context, builder, merr->message))
+                    if (merr == NULL) {
+                        __FMT_CHECK(__append_mstring(&context, builder, "<nil>"))
+                        consumed = 1;
+                        break;
+                    }
+                    
+                    if (__append_mstring(&context, builder, merr->message)) {
+                        merr_free(merr);
+                        mstring_builder_destroy(builder);
+                        va_end(args);
+                        return NULL;
+                    }
+                    
                     if (val == U'R') {
                         merr_free(merr);
                     }
