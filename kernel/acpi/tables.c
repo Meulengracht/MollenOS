@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The kernel's ACPI table reader (docs/acpi-device-bus-design.md, D2). See
- * acpi_tables.h.
+ * firmware/acpi/tables.h.
  *
  * What the reader accepts follows ACPICA's table manager (tbutils.c,
  * tbinstal.c, tbdata.c, tbfadt.c), as firmware that boots with ACPICA must
@@ -40,7 +40,7 @@
 
 #define __MODULE "ACPI"
 
-#include <acpi_tables.h>
+#include <firmware/acpi/tables.h>
 #include <arch/acpi.h>
 #include <arch/mmu.h>
 #include <debug.h>

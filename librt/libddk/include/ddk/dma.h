@@ -165,6 +165,44 @@ DMAAllocate(
     _InOut_ struct DMABuffer**            bufferOut));
 
 /**
+ * @brief Creates zeroed storage that the CPU and the device share for a long
+ * time, such as GPU buffers.
+ *
+ * Use it instead of DMAAllocate for large buffers that do not have to be
+ * physically contiguous. The storage is ordinary memory, not the small device
+ * pool, and it can be shared with other processes through grant tokens. It
+ * has no device mapping yet. Map it with DMAMapSHMPersistent, or another
+ * DMAMapSHM call, before the device uses it.
+ *
+ * The kernel chooses the CPU cache policy from the device:
+ * - A device that does not see the CPU cache (non-coherent) gets uncached
+ *   storage. Every CPU mapping of it, in every process, bypasses the cache.
+ *   Its device mappings then need no cache work for each use, and CPU writes
+ *   need no flush. CPU reads are slow, so read such storage rarely and in
+ *   bulk, or copy it once instead of reading it many times.
+ * - A device that sees the CPU cache (coherent, for example on x86) gets
+ *   ordinary cached storage.
+ * The driver still needs memory barriers around handing work to the device,
+ * and the access rules of the mapping it uses.
+ *
+ * Free the storage with SHMRelease once the device mappings of it are gone.
+ * The memory goes away when the last process that holds it releases it.
+ *
+ * @param context Open device context. Must be serialized against DMAClose.
+ * @param size Number of bytes. The storage covers whole pages.
+ * @param handleOut Receives the SHM handle, with the CPU pointer of the
+ * storage in this process. Unchanged on failure.
+ * @return OS_EOK, OS_EINVALPARAMS for a NULL argument or a zero size, OS_EBUSY
+ * for a context that is not open, OS_EOOM, or a kernel error. The kernel
+ * refuses a context whose binding is stopped or being stopped.
+ */
+DDKDECL(oserr_t,
+DMACreateStorage(
+    _In_  struct DMAContext* context,
+    _In_  size_t             size,
+    _Out_ OSHandle_t*        handleOut));
+
+/**
  * @brief Returns the CPU pointer to an allocation. Makes no kernel calls.
  * @param buffer Live allocation. Cleanup must not have started.
  * @return CPU pointer, valid until cleanup begins. Do not free it.

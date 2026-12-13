@@ -24,8 +24,8 @@
 #define __TRACE
 
 #include <arch/acpi.h>
-#include <acpiinterface.h>
-#include <acpi_tables.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <debug.h>
 
 // Whether the tables could be read.

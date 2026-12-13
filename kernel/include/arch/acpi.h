@@ -28,11 +28,11 @@
  * @brief Reads ACPI tables needed to configure this architecture's platform.
  *
  * Kernel memory allocation and mapping must be ready, and AcpiInitializeEarly
- * must have initialized ACPICA's table manager. AcpiAvailable reports table
- * availability before this hook runs. The hook must release each AcpiGetTable
- * reference with AcpiPutTable and publish only validated platform descriptions.
- * Interrupt delivery, timer startup and secondary-CPU startup run later.
- * This routine must not initialize ACPICA again or load the AML namespace.
+ * must have read the tables with the kernel's table reader (firmware/acpi/tables.h).
+ * AcpiAvailable reports table availability before this hook runs. The hook
+ * reads tables with AcpiTableFind and publishes only validated platform
+ * descriptions. Interrupt delivery, timer startup and secondary-CPU startup
+ * run later. This routine must not load the AML namespace.
  *
  * @return OS_EOK when platform discovery succeeded, otherwise an error that
  *         the machine initialization path must handle before starting devices.
@@ -42,9 +42,29 @@ __EXTERN oserr_t
 ArchAcpiInitialize(void);
 
 /**
+ * @brief Searches the places this architecture defines for the RSDP, when the
+ * loader passed no UEFI configuration table that names one.
+ *
+ * x86 searches the BIOS areas the way ACPICA's AcpiFindRootPointer does: the
+ * first KiB of the extended BIOS data area, then 0xE0000 to 0xFFFFF, on
+ * 16-byte steps, for an RSDP with a valid signature and checksum. AArch64
+ * firmware only passes the RSDP through UEFI, so it has nothing to search.
+ *
+ * Called once by AcpiTablesInitialize, before the other CPUs start. The search
+ * maps memory with AcpiTableMapPhysical and removes those mappings again.
+ *
+ * @param physicalOut Receives the physical address of the RSDP.
+ * @return OS_EOK when found, OS_ENOENT when there is none, or another error
+ *         if the memory to search can't be mapped.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchAcpiSearchRootPointer(
+    _Out_ uint64_t* physicalOut);
+
+/**
  * @brief Tells what the firmware tables say about the DMA of the PCI root of
  * one segment (docs/acpi-device-bus-design.md, D11). FirmwareDmaQuery calls
- * it, and on AArch64 ArchAcpiGetPciDma uses the same answer.
+ * it.
  *
  * Only tables and the state of the IOMMU units are read, never AML. AArch64
  * refuses a system with a VIOT, then asks the IORT for direct DMA, and for
@@ -61,46 +81,5 @@ KERNELABI oserr_t KERNELAPI
 ArchAcpiGetPciSegmentDma(
     _In_  uint32_t              segment,
     _Out_ OSFirmwareDmaRoute_t* routeOut);
-
-#if defined(__OSCONFIG_ACPI_INTERPRETER_KERNEL)
-/**
- * @brief Works out how devices below one PCI root are allowed to use DMA.
- *
- * This is called while the PCI roots are discovered, after the ACPI namespace
- * has been loaded. Each architecture decides what it accepts: what happens when
- * the firmware says nothing about cache coherency, which namespace layouts it
- * can handle, and which other firmware tables it must check. The answer is
- * stored with the root before any user-space program runs. No device is touched.
- *
- * @return OS_EOK on success. OS_ENOTSUPPORTED if the firmware information is
- *         missing or this architecture cannot use it. Another error if the
- *         information is invalid or memory runs out. On failure dmaOut is not
- *         changed.
- */
-KERNELABI oserr_t KERNELAPI
-ArchAcpiGetPciDma(
-    _In_  ACPI_HANDLE               rootHandle,
-    _In_  const struct AcpiPciRoot*  root,
-    _Out_ AcpiPciDma_t*             dmaOut);
-
-/**
- * @brief Finds the interrupt behind a named link in a PCI interrupt route.
- *
- * Some routes in the _PRT table do not name an interrupt directly. They name a
- * link object instead, and the interrupt is found by looking that object up.
- * The caller has already checked the route, and route->Source holds the link
- * name. The name is looked up starting from bus, and the interrupt that is
- * already set up for it is returned. Nothing is assigned or reconfigured here.
- *
- * @return OS_EOK on success. OS_ENOTSUPPORTED if this kind of link cannot be
- *         handled. Another error if the lookup fails or the link resource is
- *         invalid. On failure result is not changed.
- */
-KERNELABI oserr_t KERNELAPI
-ArchAcpiResolvePciLink(
-    _In_  ACPI_HANDLE                   bus,
-    _In_  const ACPI_PCI_ROUTING_TABLE* route,
-    _Out_ struct AcpiPciInterrupt*      result);
-#endif //__OSCONFIG_ACPI_INTERPRETER_KERNEL
 
 #endif //!__VALI_ARCH_ACPI_H__

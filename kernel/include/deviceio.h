@@ -36,6 +36,23 @@ KERNELAPI oserr_t KERNELABI
 RegisterSystemDeviceIo(
     _In_ DeviceIo_t* ioSpace);
 
+/**
+ * @brief Removes a registration made by RegisterSystemDeviceIo and destroys
+ * its handle.
+ *
+ * The range is taken out of the registry before this call returns, so the
+ * same range can be registered again at once. A range that is still acquired
+ * stays registered, as its mapping still exists. The handle's own cleanup runs
+ * later and only frees what is left.
+ *
+ * @param id The handle of the registration. The caller must hold it.
+ * @return OS_EOK, OS_ENOENT if the caller holds no such handle, or the error
+ *         of destroying the handle.
+ */
+KERNELAPI oserr_t KERNELABI
+DestroySystemDeviceIo(
+    _In_ uuid_t id);
+
 /* AcquireSystemDeviceIo
  * Tries to claim a given io-space, only one driver can claim a single io-space 
  * at a time, to avoid two drivers using the same device */

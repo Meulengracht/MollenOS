@@ -867,6 +867,18 @@ SystemMemoryReleaseAllocation(
     return OS_EOK;
 }
 
+// Only uncached storage (SHMCreateStorage) does cache work, and these tests
+// create none. testing/uncached_allocation_test.c covers it.
+void
+CpuDataCacheCleanInvalidate(
+    _In_ uintptr_t physical,
+    _In_ size_t    length)
+{
+    (void)physical;
+    (void)length;
+    fail_msg("Unexpected cache maintenance");
+}
+
 SystemMachine_t* GetMachine(void) {
     return &g_testContext.Machine;
 }

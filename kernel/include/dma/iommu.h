@@ -26,7 +26,6 @@
 
 #include <os/osdefs.h>
 #include <os/types/firmware.h>
-#include <os/types/pci_window.h>
 
 // Private to the DMA layer, see memory/dma/backend.h.
 struct DMAIOMMUUnit;
@@ -91,32 +90,6 @@ ArchIommuResolvePci(
     _Out_ DMAIOMMURoute_t* routeOut);
 
 /**
- * @brief Copies the memory windows of the PCI root that covers one bus.
- *
- * A device address inside a memory window can be taken by another device on
- * the bus and never reach the IOMMU, so a translated domain keeps these
- * ranges out of use. Port I/O windows are left
- * out. Never blocks.
- *
- * @param segment  PCI segment group of the bus.
- * @param bus      Bus number.
- * @param windows  Receives the windows, with bus and CPU addresses.
- * @param capacity Number of entries that windows can hold.
- * @param countOut Receives the number of windows written. It can be 0.
- * @return OS_EOK on success. OS_EINVALPARAMS if windows or countOut is NULL.
- *         OS_ENOENT if no root covers the bus. OS_ENOTSUPPORTED if the root
- *         has more windows than capacity, or if this build has no IOMMU
- *         support. Nothing is written on failure.
- */
-KERNELABI oserr_t KERNELAPI
-ArchIommuGetPciWindows(
-    _In_  uint32_t                 segment,
-    _In_  uint8_t                  bus,
-    _Out_ struct PciAddressWindow* windows,
-    _In_  uint32_t                 capacity,
-    _Out_ uint32_t*                countOut);
-
-/**
  * @brief Tells what the firmware tables say about the DMA of one ACPI
  * namespace device that is not a PCI function, such as an IORT named
  * component. FirmwareDmaQuery calls it.
@@ -124,10 +97,15 @@ ArchIommuGetPciWindows(
  * Only tables and the state of the IOMMU units are read, never AML. On
  * AArch64 the device is looked up in the IORT. A named component whose
  * mappings lead to no SMMU gets direct DMA with the address limit and the
- * coherency of its IORT node. One whose DMA passes an SMMU gets
+ * coherency of its IORT node. So does one whose mappings lead only to
+ * MMU-500 units that Vali does not start, when firmware left every one of
+ * its stream IDs untranslated there (D20 of
+ * docs/acpi-device-bus-design.md). Any other route through an SMMU gets
  * OS_ENOTSUPPORTED in Status, as translated DMA for named components is not
  * built. On x86 every device gets direct, coherent DMA without a limit.
- * Never blocks.
+ * May block on AArch64: the first question about a device behind such an
+ * MMU-500 reads the unit's registers once, and questions wait for each
+ * other.
  *
  * @param path     Absolute path with padded name segments ("\_SB_.USB3"),
  *                 as AcpiPathNormalize writes it. NUL terminated.

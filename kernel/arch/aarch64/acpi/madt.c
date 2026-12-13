@@ -554,8 +554,8 @@ oserr_t
 Arm64AcpiReadMadt(
     _InOut_ struct __AcpiPlatformDescription* description)
 {
-    ACPI_TABLE_HEADER* header;
-    oserr_t status;
+    const ACPI_TABLE_HEADER* header;
+    oserr_t                  status;
 
     status = Arm64AcpiGetTable(ACPI_SIG_MADT, sizeof(ACPI_TABLE_MADT), &header);
     if (status != OS_EOK) {
@@ -565,7 +565,6 @@ Arm64AcpiReadMadt(
     description->BootIndex = ARM64_CPU_COUNT;
     
     status = __ReadEntries((const ACPI_TABLE_MADT*)header, description);
-    AcpiPutTable(header);
     if (status != OS_EOK) {
         Arm64AcpiReleaseDescription(description, 0);
     }

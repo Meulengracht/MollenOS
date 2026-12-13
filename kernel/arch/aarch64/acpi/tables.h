@@ -20,6 +20,7 @@
 #define __VALI_AARCH64_ACPI_TABLES_H__
 
 #include <acpi.h>
+#include <firmware/acpi/tables.h>
 #include "../common/private.h"
 
 // GICv2 addresses target CPUs with an 8-bit bitmask, limiting it to 8 CPUs.
@@ -56,8 +57,9 @@ struct __AcpiPlatformDescription {
 /**
  * @brief Checks the signature, minimum length, and checksum of a mapped ACPI table.
  *
- * ACPICA must already have mapped all Header.Length bytes. By default ACPICA
- * may only log a warning on a bad checksum, so this check enforces it.
+ * All Header.Length bytes must be mapped. The kernel's table reader only logs
+ * a warning on a bad checksum, so this check enforces it for the tables the
+ * AArch64 boot path reads.
  *
  * @param header        Mapped ACPI table header and body.
  * @param signature     Expected four-character table signature (such as "MADT").
@@ -71,22 +73,24 @@ Arm64AcpiValidateTable(
     _In_ size_t                   minimumLength);
 
 /**
- * @brief Looks up a required ACPI table through ACPICA and validates it.
+ * @brief Looks up a required ACPI table with the kernel's table reader and
+ * validates it.
  *
- * ACPICA must already be initialized. If multiple tables share the signature,
- * only the first one is read.
+ * AcpiTablesInitialize must already have read the tables. If multiple tables
+ * share the signature, only the first one is read.
  *
  * @param signature     Four-character ACPI table signature.
  * @param minimumLength Minimum byte size needed by our reader, including the header.
- * @param header        Receives the validated table. Release with AcpiPutTable.
+ * @param header        Receives the validated table. It stays mapped for as
+ *                      long as the system runs and needs no release.
  * @return OS_EOK on success, OS_ENOENT if missing, or an error if lookup or
  *         validation fails.
  */
 __EXTERN oserr_t
 Arm64AcpiGetTable(
-    _In_  const char*         signature,
-    _In_  size_t              minimumLength,
-    _Out_ ACPI_TABLE_HEADER** header);
+    _In_  const char*               signature,
+    _In_  size_t                    minimumLength,
+    _Out_ const ACPI_TABLE_HEADER** header);
 
 /**
  * @brief Reads enabled CPUs and GIC hardware details from the MADT.

@@ -29,7 +29,8 @@
 #include <arch/x86/cpu.h>
 #include <arch/x86/apic.h>
 #include <arch/x86/mp.h>
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <interrupts/interrupts.h>
 #include <memoryspace.h>
 #include <machine.h>
@@ -45,14 +46,13 @@ static unsigned int
 __GetSystemLvtByAcpi(
     _In_ uint8_t lvt)
 {
-    ACPI_TABLE_HEADER* header = NULL;
-    unsigned int       lvtSetup = 0;
+    const ACPI_TABLE_HEADER* header = NULL;
+    unsigned int             lvtSetup = 0;
 
     // Check for MADT presence and enumerate
-    if (AcpiAvailable() == ACPI_AVAILABLE && 
-        ACPI_SUCCESS(AcpiGetTable(ACPI_SIG_MADT, 0, &header))) {
+    if (AcpiAvailable() == ACPI_AVAILABLE && AcpiTableFind(ACPI_SIG_MADT, 0, &header) == OS_EOK) {
         ACPI_SUBTABLE_HEADER *MadtEntry = NULL;
-        ACPI_TABLE_MADT *MadtTable  = (ACPI_TABLE_MADT*)header;
+        const ACPI_TABLE_MADT *MadtTable = (const ACPI_TABLE_MADT*)header;
         void *MadtTableStart        = (void*)((uintptr_t)MadtTable + sizeof(ACPI_TABLE_MADT));
         void *MadtTableEnd          = (void*)((uintptr_t)MadtTable + MadtTable->Header.Length);
         for (MadtEntry = (ACPI_SUBTABLE_HEADER*)MadtTableStart; (void *)MadtEntry < MadtTableEnd;) {
@@ -81,7 +81,6 @@ __GetSystemLvtByAcpi(
             MadtEntry = (ACPI_SUBTABLE_HEADER*)
                 ACPI_ADD_PTR(ACPI_SUBTABLE_HEADER, MadtEntry, MadtEntry->Length);
         }
-        AcpiPutTable((ACPI_TABLE_HEADER*)MadtTable);
     }
     return lvtSetup;
 }
@@ -405,7 +404,7 @@ void
 ApicInitialize(void)
 {
     SystemInterruptController_t* ic;
-    ACPI_TABLE_HEADER*           header = NULL;
+    const ACPI_TABLE_HEADER*     header = NULL;
     uintptr_t originalApAddress = 0;
     uintptr_t remappedApAddress = 0;
     uuid_t    bspApicId;
@@ -422,10 +421,9 @@ ApicInitialize(void)
     // Step 2. Get the LAPIC base 
     // So we look up the MADT table if it exists (if it doesn't
     // we should fall back to MP tables)
-    if (ACPI_SUCCESS(AcpiGetTable(ACPI_SIG_MADT, 0, &header))) {
-        ACPI_TABLE_MADT *MadtTable = (ACPI_TABLE_MADT*)header;
+    if (AcpiTableFind(ACPI_SIG_MADT, 0, &header) == OS_EOK) {
+        const ACPI_TABLE_MADT *MadtTable = (const ACPI_TABLE_MADT*)header;
         originalApAddress = MadtTable->Address;
-        AcpiPutTable(header);
     }
     else if (MpInitialize() == OS_EOK) {
         if (MpGetLocalApicAddress(&originalApAddress) != OS_EOK) {

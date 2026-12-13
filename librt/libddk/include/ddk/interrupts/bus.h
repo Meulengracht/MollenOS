@@ -21,10 +21,9 @@
 #include <ddk/ddkdefs.h>
 #include <os/types/interrupt_bus.h>
 
-// Bus operations must run outside interrupt context. Attaching groups, managing
-// bus handlers and reaping groups require INTERRUPT_CONTROL and
-// DEVICEIO_MANAGEMENT. Resolving controllers and sources requires only
-// INTERRUPT_CONTROL.
+// Bus operations must run outside interrupt context. Attaching groups and
+// managing bus handlers require INTERRUPT_CONTROL and DEVICEIO_MANAGEMENT.
+// Resolving controllers and sources requires only INTERRUPT_CONTROL.
 //
 // The bus configures interrupt delivery and can supply a callback to acknowledge
 // upstream hardware. The kernel links it when the driver binds its handler and
@@ -36,6 +35,13 @@
 // During shutdown, block hardware delivery first. Then disable and unbind the
 // handlers and close the attachment before the driver releases its group.
 // Release each callback when no group uses it.
+//
+// When a process ends, the kernel cleans up after it. A driver's groups are
+// released, with their message slots kept reserved where late device writes
+// can still arrive. The bus must still stop the device's hardware delivery.
+// When the bus process ends, every group still attached to it is disabled,
+// loses its callbacks and has its attachment closed, and the callbacks are
+// released. The driver can then only disable and release such a group.
 
 _CODE_BEGIN
 
@@ -115,7 +121,8 @@ DeviceInterruptBusHandlerBind(
 
 /**
  * @brief Release a bus handler that is not attached to a group.
- * Close or reap all attached groups first, including disabled groups.
+ * Close all attached groups first, including disabled groups. A group whose
+ * driver ended needs no close, as the kernel released it.
  * Releasing the callback does not close groups or stop the device hardware.
  *
  * @param handle Bus handler handle created by the calling process.
@@ -190,23 +197,6 @@ DeviceInterruptBusClose(
     _In_ uuid_t handle,
     _In_ uuid_t principal,
     _In_ uuid_t device));
-
-/**
- * @brief Clean up an interrupt allocation after its driver process dies.
- * Stop bus delivery before reaping. If cleanup leaves part of the group behind,
- * keep the allocation handle and retry from any bus thread. The kernel checks
- * that the process that created the group has exited.
- *
- * @param handle Allocation handle to clean up.
- * @return OS_EOK after cleanup, OS_EBUSY for a live owner or concurrent
- *         update, OS_ENOENT if absent, or a permission/retryable cleanup error.
- *         Message slots stay reserved until reboot. This keeps delayed device
- *         writes from reaching another device's handler. Reaping does not stop
- *         the device or release the bus handler handles.
- */
-DDKDECL(oserr_t,
-DeviceInterruptBusReap(
-    _In_ uuid_t handle));
 
 _CODE_END
 

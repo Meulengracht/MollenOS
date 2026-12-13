@@ -27,14 +27,14 @@
 #include <arch/mmu.h>
 #include <component/domain.h>
 #include <component/cpu.h>
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <machine.h>
 #include <memoryspace.h>
 #include <heap.h>
 #include <debug.h>
 #include <assert.h>
 
-extern AcpiEcdt_t EmbeddedController;
 
 // These readers describe APIC IDs, IO-APICs and x86 SRAT entries. Keeping them
 // in the x86 implementation prevents an ARM MADT from being accepted without
@@ -377,39 +377,16 @@ __EnumerateSystemHardwareMADT(
     }
 }
 
-/**
- * @brief We need this to fully initialize ACPI if it needs to be available.
- *
- * @param TableStart
- * @param TableEnd
- */
-static void
-__ParseECDT(
-    _In_ void *TableStart,
-    _In_ void *TableEnd)
-{
-    ACPI_TABLE_ECDT* ecdtTable;
-
-    // Initialize pointers
-    ecdtTable = (ACPI_TABLE_ECDT*)TableStart;
-
-    // Store the most relevant data
-    EmbeddedController.Handle = ACPI_ROOT_OBJECT;
-    EmbeddedController.Gpe    = ecdtTable->Gpe;
-    EmbeddedController.UId    = ecdtTable->Uid;
-    memcpy(&EmbeddedController.CommandAddress, &ecdtTable->Control, sizeof(ACPI_GENERIC_ADDRESS));
-    memcpy(&EmbeddedController.DataAddress, &ecdtTable->Data, sizeof(ACPI_GENERIC_ADDRESS));
-    memcpy(&EmbeddedController.NsPath[0], &ecdtTable->Id[0], strlen((const char*)&(ecdtTable->Id[0])));
-}
-
 static oserr_t
 __ParseMADT(
-        _In_ ACPI_TABLE_HEADER* header)
+        _In_ const ACPI_TABLE_HEADER* header)
 {
-    ACPI_TABLE_MADT* madt = (ACPI_TABLE_MADT*)header;
-    void*            madtStart;
-    void*            madtEnd;
-    int              numberOfDomains = 0;
+    const ACPI_TABLE_MADT*   madt = (const ACPI_TABLE_MADT*)header;
+    const ACPI_TABLE_HEADER* sratHeader;
+    void*                    madtStart;
+    void*                    madtEnd;
+    int                      numberOfDomains = 0;
+    oserr_t                  status;
     TRACE("__ParseMADT()");
 
     madtStart = (void*)((uintptr_t)madt + sizeof(ACPI_TABLE_MADT));
@@ -417,8 +394,12 @@ __ParseMADT(
 
     // If the MADT table is present we can check for multiple processors
     // before doing this we check for presence of multiple domains
-    if (ACPI_SUCCESS(AcpiGetTable(ACPI_SIG_SRAT, 0, &header))) {
-        ACPI_TABLE_SRAT *SratTable  = (ACPI_TABLE_SRAT*)header;
+    status = AcpiTableFind(ACPI_SIG_SRAT, 0, &sratHeader);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        WARNING("__ParseMADT reading the SRAT failed: %u", status);
+    }
+    if (status == OS_EOK) {
+        const ACPI_TABLE_SRAT *SratTable = (const ACPI_TABLE_SRAT*)sratHeader;
         void *SratTableStart        = (void*)((uintptr_t)SratTable + sizeof(ACPI_TABLE_SRAT));
         void *SratTableEnd          = (void*)((uintptr_t)SratTable + SratTable->Header.Length);
 
@@ -449,9 +430,6 @@ __ParseMADT(
                 }
             }
         }
-
-        // Cleanup
-        AcpiPutTable((ACPI_TABLE_HEADER*)SratTable);
     }
 
     // Did we find multiple domains?
@@ -486,18 +464,83 @@ __ParseMADT(
 oserr_t
 ArchAcpiInitialize(void)
 {
-    ACPI_TABLE_HEADER* header;
-    oserr_t            status;
+    const ACPI_TABLE_HEADER* header;
+    oserr_t                  status;
 
-    // The architecture specific initialization is called after general
-    // ACPI and ACPICA have been initialized and the MADT table is available.
-    if (ACPI_FAILURE(AcpiGetTable(ACPI_SIG_MADT, 0, &header))) {
+    // The architecture specific initialization is called after the kernel's
+    // table reader has read the tables. The MADT describes the processors.
+    status = AcpiTableFind(ACPI_SIG_MADT, 0, &header);
+    if (status != OS_EOK) {
+        ERROR("ArchAcpiInitialize the MADT can't be read: %u", status);
         return OS_EUNKNOWN;
     }
+    return __ParseMADT(header);
+}
 
-    status = __ParseMADT(header);
-    
-    // Return the table reference to ACPICA
-    AcpiPutTable(header);
+// Searches one window of low memory for an RSDP, on ACPICA's 16-byte steps.
+static oserr_t
+__SearchRootPointer(
+    _In_  uint64_t  physical,
+    _In_  size_t    length,
+    _Out_ uint64_t* physicalOut)
+{
+    const uint8_t* window;
+    oserr_t        status;
+
+    status = AcpiTableMapPhysical(physical, length, (const void**)&window);
+    if (status != OS_EOK) {
+        ERROR("ArchAcpiSearchRootPointer mapping 0x%llx (%u bytes) failed: %u",
+              (unsigned long long)physical, (unsigned int)length, status);
+        return status;
+    }
+
+    status = OS_ENOENT;
+    for (size_t offset = 0; offset < length; offset += ACPI_RSDP_SCAN_STEP) {
+        if (AcpiTableCheckRootPointer(window + offset, length - offset) == OS_EOK) {
+            *physicalOut = physical + offset;
+            status = OS_EOK;
+            break;
+        }
+    }
+    AcpiTableUnmapPhysical(window, length);
     return status;
+}
+
+oserr_t
+ArchAcpiSearchRootPointer(
+    _Out_ uint64_t* physicalOut)
+{
+    const uint8_t* pointer;
+    uint64_t       ebda;
+    size_t         ebdaLength;
+    uint16_t       segment;
+    oserr_t        status;
+
+    // The BIOS data area holds the real-mode segment of the extended BIOS
+    // data area (EBDA) at ACPI_EBDA_PTR_LOCATION (0x40E).
+    status = AcpiTableMapPhysical(ACPI_EBDA_PTR_LOCATION, ACPI_EBDA_PTR_LENGTH, (const void**)&pointer);
+    if (status != OS_EOK) {
+        ERROR("ArchAcpiSearchRootPointer mapping the EBDA pointer failed: %u", status);
+        return status;
+    }
+    memcpy(&segment, pointer, sizeof(segment));
+    AcpiTableUnmapPhysical(pointer, ACPI_EBDA_PTR_LENGTH);
+
+    // ACPICA only trusts an EBDA between 0x400 and the VGA window at
+    // 0xA0000, and searches its first KiB, or less when the VGA window is
+    // closer.
+    ebda = (uint64_t)segment << 4;
+    if (ebda > 0x400 && ebda < 0xA0000) {
+        ebdaLength = ACPI_EBDA_WINDOW_SIZE;
+        if (ebdaLength > 0xA0000 - ebda) {
+            ebdaLength = (size_t)(0xA0000 - ebda);
+        }
+        status = __SearchRootPointer(ebda, ebdaLength, physicalOut);
+        if (status != OS_ENOENT) {
+            return status;
+        }
+    }
+
+    // Then the BIOS area from 0xE0000 to 0xFFFFF.
+    return __SearchRootPointer(ACPI_HI_RSDP_WINDOW_BASE, ACPI_HI_RSDP_WINDOW_SIZE, physicalOut);
 }

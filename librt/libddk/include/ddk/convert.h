@@ -32,6 +32,7 @@
 #include <ddk/devices/usb.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/platform.h>
+#include <ddk/devices/acpi.h>
 #include <ddk/filesystem.h>
 
 #include <os/types/file.h>
@@ -240,35 +241,167 @@ to_sys_device_platform(
     return OS_EOK;
 }
 
-static oserr_t to_sys_device(Device_t* in, struct sys_device* out)
+// The protocol string of a fixed-size field. An empty field becomes NULL, as
+// in to_protocol_string.
+static oserr_t
+to_sys_device_acpi_string(
+    _In_  const char* in,
+    _Out_ char**      out)
 {
-    oserr_t status;
-    sys_device_init(out);
-
-    if (in->Length == sizeof(Device_t)) {
-        out->content_type = SYS_DEVICE_CONTENT_BASE;
-        to_sys_device_base(in, &out->content.base);
-    } else if (in->Length == sizeof(BusDevice_t)) {
-        out->content_type = SYS_DEVICE_CONTENT_BUS;
-        to_sys_device_bus((BusDevice_t*)in, &out->content.bus);
-    } else if (in->Length == sizeof(PlatformDevice_t)) {
-        if (!PlatformDeviceValidate((PlatformDevice_t*)in)) {
-            return OS_EINVALPARAMS;
-        }
-        out->content_type = SYS_DEVICE_CONTENT_PLATFORM;
-        status = to_sys_device_platform((PlatformDevice_t*)in, &out->content.platform);
-        if (status != OS_EOK) {
-            sys_device_destroy(out);
-            sys_device_init(out);
-            return status;
-        }
-    } else if (in->Length == sizeof(UsbDevice_t)) {
-        out->content_type = SYS_DEVICE_CONTENT_USB;
-        to_sys_device_usb((UsbDevice_t*)in,&out->content.usb);
-    } else {
-        return OS_EINVALPARAMS;
+    *out = NULL;
+    if (in[0] == '\0') {
+        return OS_EOK;
+    }
+    *out = strdup(in);
+    if (*out == NULL) {
+        return OS_EOOM;
     }
     return OS_EOK;
+}
+
+static oserr_t
+to_sys_device_acpi(
+    _In_  AcpiDevice_t*           in,
+    _Out_ struct sys_device_acpi* out)
+{
+    oserr_t status;
+
+    out->id = in->Base.Id;
+    out->parent_id = in->Base.ParentId;
+    out->identification.vendor_id = in->Base.VendorId;
+    out->identification.product_id = in->Base.ProductId;
+    out->identification.class = in->Base.Class;
+    out->identification.subclass = in->Base.Subclass;
+    to_sys_device_identification(&in->Base.Identification, &out->identification);
+    out->version = in->Version;
+    out->status = in->Status;
+    out->flags = in->Flags;
+    out->ids = malloc(in->IdLength);
+    if (out->ids == NULL) {
+        return OS_EOOM;
+    }
+    out->ids_count = in->IdLength;
+    memcpy(out->ids, in->Ids, in->IdLength);
+
+    status = to_sys_device_acpi_string(in->Uid, &out->uid);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return to_sys_device_acpi_string(in->Path, &out->path);
+}
+
+// The size a description of the kind must have.
+static size_t
+to_sys_device_length(
+    _In_ enum DeviceDescriptionKind kind)
+{
+    switch (kind) {
+        case DeviceDescriptionBase:     return sizeof(Device_t);
+        case DeviceDescriptionBus:      return sizeof(BusDevice_t);
+        case DeviceDescriptionUsb:      return sizeof(UsbDevice_t);
+        case DeviceDescriptionPlatform: return sizeof(PlatformDevice_t);
+        case DeviceDescriptionAcpi:     return sizeof(AcpiDevice_t);
+    }
+    return 0;
+}
+
+/**
+ * @brief Converts a description of a known kind into its protocol variant.
+ * The kind picks the variant, and the description's Length must match it.
+ *
+ * @param in   The description. Platform and ACPI descriptions must also pass
+ *             their Validate check.
+ * @param kind The kind of the description.
+ * @param out  Receives the protocol form. Release it with sys_device_destroy.
+ *             On failure nothing is left to release.
+ * @return OS_EOK, OS_EINVALPARAMS for an unknown kind, a Length that does
+ *         not match it or a description that fails its check, or OS_EOOM.
+ */
+static oserr_t
+to_sys_device_kind(
+    _In_  Device_t*                  in,
+    _In_  enum DeviceDescriptionKind kind,
+    _Out_ struct sys_device*         out)
+{
+    size_t  length = to_sys_device_length(kind);
+    oserr_t status = OS_EOK;
+
+    sys_device_init(out);
+    if (length == 0 || in->Length != length) {
+        return OS_EINVALPARAMS;
+    }
+
+    switch (kind) {
+        case DeviceDescriptionBase:
+            out->content_type = SYS_DEVICE_CONTENT_BASE;
+            to_sys_device_base(in, &out->content.base);
+            break;
+        case DeviceDescriptionBus:
+            out->content_type = SYS_DEVICE_CONTENT_BUS;
+            to_sys_device_bus((BusDevice_t*)in, &out->content.bus);
+            break;
+        case DeviceDescriptionUsb:
+            out->content_type = SYS_DEVICE_CONTENT_USB;
+            to_sys_device_usb((UsbDevice_t*)in, &out->content.usb);
+            break;
+        case DeviceDescriptionPlatform:
+            if (!PlatformDeviceValidate((PlatformDevice_t*)in)) {
+                return OS_EINVALPARAMS;
+            }
+            out->content_type = SYS_DEVICE_CONTENT_PLATFORM;
+            status = to_sys_device_platform((PlatformDevice_t*)in, &out->content.platform);
+            break;
+        case DeviceDescriptionAcpi:
+            if (!AcpiDeviceValidate((AcpiDevice_t*)in)) {
+                return OS_EINVALPARAMS;
+            }
+            out->content_type = SYS_DEVICE_CONTENT_ACPI;
+            status = to_sys_device_acpi((AcpiDevice_t*)in, &out->content.acpi);
+            break;
+    }
+
+    if (status != OS_EOK) {
+        sys_device_destroy(out);
+        sys_device_init(out);
+        return status;
+    }
+    return OS_EOK;
+}
+
+// The description sizes must differ, as to_sys_device tells the kinds apart
+// by Length.
+_Static_assert(sizeof(BusDevice_t) != sizeof(Device_t) && sizeof(UsbDevice_t) != sizeof(Device_t) &&
+               sizeof(PlatformDevice_t) != sizeof(Device_t) && sizeof(AcpiDevice_t) != sizeof(Device_t) &&
+               sizeof(UsbDevice_t) != sizeof(BusDevice_t) && sizeof(PlatformDevice_t) != sizeof(BusDevice_t) &&
+               sizeof(AcpiDevice_t) != sizeof(BusDevice_t) && sizeof(PlatformDevice_t) != sizeof(UsbDevice_t) &&
+               sizeof(AcpiDevice_t) != sizeof(UsbDevice_t) && sizeof(AcpiDevice_t) != sizeof(PlatformDevice_t),
+               "two device descriptions have the same size");
+
+/**
+ * @brief Converts a description whose kind is only known from its Length.
+ * Drivers use this for the descriptions they hold (their own device, or one
+ * they register). deviced knows the kind of every device it keeps and calls
+ * to_sys_device_kind instead.
+ *
+ * @param in  The description.
+ * @param out Receives the protocol form, as for to_sys_device_kind.
+ * @return OS_EINVALPARAMS when Length is no known size, otherwise the result
+ *         of to_sys_device_kind.
+ */
+static oserr_t to_sys_device(Device_t* in, struct sys_device* out)
+{
+    enum DeviceDescriptionKind kinds[] = {
+        DeviceDescriptionBase, DeviceDescriptionBus, DeviceDescriptionUsb,
+        DeviceDescriptionPlatform, DeviceDescriptionAcpi
+    };
+
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (in->Length == to_sys_device_length(kinds[i])) {
+            return to_sys_device_kind(in, kinds[i], out);
+        }
+    }
+    sys_device_init(out);
+    return OS_EINVALPARAMS;
 }
 
 static char* from_protocol_string(const char* in)
@@ -434,6 +567,64 @@ from_sys_device_platform(
     return &out->Base;
 }
 
+// Copies one string of the protocol into a fixed-size field. NULL is an empty
+// string. A string that does not fit is refused.
+static int
+from_sys_device_acpi_string(
+    _In_  const char* in,
+    _Out_ char*       out,
+    _In_  size_t      size)
+{
+    size_t length;
+
+    out[0] = '\0';
+    if (in == NULL) {
+        return 1;
+    }
+    length = strnlen(in, size);
+    if (length == size) {
+        return 0;
+    }
+    memcpy(out, in, length + 1);
+    return 1;
+}
+
+static Device_t*
+from_sys_device_acpi(
+    _In_ const struct sys_device_acpi* in)
+{
+    AcpiDevice_t* out;
+
+    if (!in->ids_count || in->ids_count > ACPI_DEVICE_MAX_IDS || in->ids == NULL) {
+        return NULL;
+    }
+
+    out = calloc(1, sizeof(*out));
+    if (out == NULL) {
+        return NULL;
+    }
+    out->Base.Length = sizeof(*out);
+    out->Version = in->version;
+    out->Status = in->status;
+    out->Flags = in->flags;
+    out->IdLength = in->ids_count;
+    memcpy(out->Ids, in->ids, in->ids_count);
+    if (!from_sys_device_acpi_string(in->uid, out->Uid, sizeof(out->Uid)) ||
+        !from_sys_device_acpi_string(in->path, out->Path, sizeof(out->Path)) ||
+        !AcpiDeviceValidate(out)) {
+        free(out);
+        return NULL;
+    }
+    out->Base.Id = in->id;
+    out->Base.ParentId = in->parent_id;
+    out->Base.VendorId = in->identification.vendor_id;
+    out->Base.ProductId = in->identification.product_id;
+    out->Base.Class = in->identification.class;
+    out->Base.Subclass = in->identification.subclass;
+    from_sys_device_identification(&in->identification, &out->Base.Identification);
+    return &out->Base;
+}
+
 static Device_t* from_sys_device(const struct sys_device* in)
 {
     Device_t* out = NULL;
@@ -441,6 +632,8 @@ static Device_t* from_sys_device(const struct sys_device* in)
     switch (in->content_type) {
         case SYS_DEVICE_CONTENT_PLATFORM:
             return from_sys_device_platform(&in->content.platform);
+        case SYS_DEVICE_CONTENT_ACPI:
+            return from_sys_device_acpi(&in->content.acpi);
         case SYS_DEVICE_CONTENT_BASE: {
             out = malloc(sizeof(Device_t));
             if (out == NULL) {

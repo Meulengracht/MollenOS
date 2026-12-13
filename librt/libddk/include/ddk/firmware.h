@@ -70,5 +70,82 @@ FirmwareTableUnmap(
     _In_ const void* mapping,
     _In_ size_t      length));
 
+/**
+ * @brief Maps physical memory that firmware describes, for the AML
+ * interpreter (ACPI tables, SystemMemory operation regions).
+ *
+ * The kernel picks the memory type from what the range holds, and refuses RAM
+ * it uses itself. The caller needs CAPABILITY_FIRMWARE_ACCESS. The mapping
+ * must be removed with FirmwareMemoryUnmap.
+ *
+ * @param request    The physical range. It does not need to be page aligned.
+ * @param mappingOut Receives the address of the first requested byte, the
+ *                   length and the memory kind (enum OSFirmwareMemoryKind).
+ * @return OS_EOK. OS_EINVALPARAMS for a missing pointer or an empty or
+ *         wrapping range. OS_EPERMISSIONS for RAM of the kernel or a missing
+ *         capability. OS_ENOTSUPPORTED for a range the kernel can't map with
+ *         one memory type. The kernel logs why it refused a range.
+ */
+DDKDECL(oserr_t,
+FirmwareMemoryMap(
+    _In_  const OSFirmwareMemoryRequest_t* request,
+    _Out_ OSFirmwareMemoryMapping_t*       mappingOut));
+
+/**
+ * @brief Removes a mapping made by FirmwareMemoryMap.
+ *
+ * @param address The Address that FirmwareMemoryMap returned.
+ * @param length  The Length that FirmwareMemoryMap returned.
+ * @return OS_EOK, or OS_EINVALPARAMS when the range is not a mapping of
+ *         FirmwareMemoryMap.
+ */
+DDKDECL(oserr_t,
+FirmwareMemoryUnmap(
+    _In_ void*  address,
+    _In_ size_t length));
+
+/**
+ * @brief Asks what the firmware tables say about the DMA of a PCI root or of
+ * one ACPI namespace device (docs/acpi-device-bus-design.md, D11).
+ *
+ * The kernel answers from the IORT, VIOT and the state of the IOMMU units,
+ * never from AML. The caller combines the answer with the _CCA object of
+ * the device. The caller needs CAPABILITY_FIRMWARE_ACCESS.
+ *
+ * @param query    The question. See OSFirmwareDmaQuery_t.
+ * @param routeOut Receives the answer. Its Status says whether there is a
+ *                 route. See OSFirmwareDmaRoute_t.
+ * @return OS_EOK when routeOut holds an answer. OS_EINVALPARAMS for a
+ *         missing pointer, an unknown kind, a segment above 0xFFFF or a path
+ *         that is not a valid absolute ACPI path. OS_EPERMISSIONS for a
+ *         missing capability. OS_ENOTSUPPORTED for a PCI query on a system
+ *         without ACPI.
+ */
+DDKDECL(oserr_t,
+FirmwareDmaQuery(
+    _In_  const OSFirmwareDmaQuery_t* query,
+    _Out_ OSFirmwareDmaRoute_t*       routeOut));
+
+/**
+ * @brief Gives the kernel the SLP_TYPa and SLP_TYPb values of \_S5, which the
+ * kernel writes to the PM1 control registers to turn the machine off
+ * (docs/acpi-device-bus-design.md, D9). The program that runs the AML
+ * interpreter calls it once, after the namespace has loaded. The caller
+ * needs CAPABILITY_FIRMWARE_ACCESS.
+ *
+ * @param sleepState Must be ACPI_STATE_S5 (5).
+ * @param sleepTypeA The SLP_TYPa value of \_S5 (0 to 7).
+ * @param sleepTypeB The SLP_TYPb value of \_S5 (0 to 7).
+ * @return OS_EOK when the values are stored. OS_EEXISTS when values were
+ *         stored before. The kernel keeps those. OS_EINVALPARAMS for another
+ *         sleep state or a value above 7. OS_EPERMISSIONS for a missing
+ *         capability. OS_ENOTSUPPORTED on a system without ACPI.
+ */
+DDKDECL(oserr_t,
+FirmwareSleepValuesSet(
+    _In_ uint32_t sleepState,
+    _In_ uint8_t  sleepTypeA,
+    _In_ uint8_t  sleepTypeB));
+
 _CODE_END
 #endif //!__DDK_FIRMWARE_H__

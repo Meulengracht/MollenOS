@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <debug.h>
 #include <handles/grants.h>
 #include <heap.h>
 #include <machine.h>
@@ -30,6 +31,20 @@ __CleanupMemoryAllocation(
 {
     struct MSAllocation* allocation = element->value;
     struct MSContext*    msContext = context;
+    oserr_t              status;
+
+    // A clone gives its source reference back when its context goes away.
+    // The page tables of the group are already gone, so the clone no longer
+    // maps the pages. A source in this same context goes away with it, and
+    // this context cannot be acquired any more, so it is skipped.
+    if (allocation->CloneSource.ContextID != UUID_INVALID &&
+        allocation->CloneSource.ContextID != msContext->Security.GlobalHandleID) {
+        status = MSCloneSourceRelease(&allocation->CloneSource);
+        if (status != OS_EOK) {
+            ERROR("__CleanupMemoryAllocation: MSCloneSourceRelease context %u, address 0x%" PRIxIN " failed: %u",
+                  allocation->CloneSource.ContextID, allocation->CloneSource.Address, status);
+        }
+    }
 
     DynamicMemoryPoolFree(&msContext->Heap, allocation->Address);
     if (allocation->SHM.View != NULL) {

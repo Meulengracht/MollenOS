@@ -26,6 +26,7 @@
 #include <handles/handle.h>
 #include <handles/paths.h>
 #include <heap.h>
+#include <limits.h>
 #include <machine.h>
 #include <threading.h>
 #include <shm/shm.h>
@@ -35,6 +36,39 @@
 #include "private.h"
 
 static void __BuildSG(struct SHMBuffer* shmBuffer, int* sgCountOut, SHMSG_t* sgOut);
+
+/**
+ * @brief Clean and invalidate the CPU data cache for every page of a buffer.
+ *
+ * Dirty lines are written to RAM and then every line of the pages is dropped.
+ * Pages that are next to each other in physical memory are handled with one
+ * call. Entries that are zero (pages never allocated) are skipped.
+ */
+static void
+__CleanInvalidatePages(
+    _In_ struct SHMBuffer* buffer)
+{
+    size_t  pageSize = GetMemorySpacePageSize();
+    paddr_t runStart;
+    size_t  runLength;
+    int     i = 0;
+
+    while (i < buffer->PageCount) {
+        if (buffer->Pages[i] == 0) {
+            i++;
+            continue;
+        }
+
+        runStart = buffer->Pages[i];
+        runLength = pageSize;
+        i++;
+        while (i < buffer->PageCount && buffer->Pages[i] == runStart + runLength) {
+            runLength += pageSize;
+            i++;
+        }
+        CpuDataCacheCleanInvalidate(runStart, runLength);
+    }
+}
 
 static oserr_t
 __UnmapPageMapping(
@@ -93,6 +127,12 @@ __SHMBufferDelete(
     if (shmBuffer->Allocation.Owner != NULL) {
         (void)SystemMemoryReleaseAllocation(&shmBuffer->Allocation);
     } else {
+        // Uncached storage: the last reference to the buffer is gone. Drop the
+        // cache lines of its pages before they go back to the allocator, so
+        // the next user of the pages finds no line left by this buffer.
+        if (shmBuffer->CpuCache == SHMCpuCacheUncached) {
+            __CleanInvalidatePages(shmBuffer);
+        }
         FreePhysicalMemory(shmBuffer->PageCount, &shmBuffer->Pages[0]);
     }
 
@@ -557,6 +597,100 @@ SHMCreateDeviceBuffer(
     return OS_EOK;
 }
 
+oserr_t
+SHMCreateStorage(
+    _In_  size_t                 size,
+    _In_  enum SHMCpuCachePolicy cpuCache,
+    _Out_ SHMHandle_t*           handle)
+{
+    struct SHMBuffer* buffer;
+    size_t            pageSize = GetMemorySpacePageSize();
+    unsigned int      flags = MAPPING_USERSPACE | MAPPING_PERSISTENT | MAPPING_COMMIT | MAPPING_CLEAN;
+    vaddr_t           mapping;
+    oserr_t           oserr;
+    oserr_t           cleanupStatus;
+
+    if (handle == NULL || size == 0) {
+        WARNING("SHMCreateStorage: missing output or buffer size");
+        return OS_EINVALPARAMS;
+    }
+
+    // The page count is kept as an int, and rounding up to whole pages must
+    // not wrap around.
+    if (size > SIZE_MAX - (pageSize - 1) || DIVUP(size, pageSize) > (size_t)INT_MAX) {
+        WARNING("SHMCreateStorage: size %zu is too large", size);
+        return OS_EINVALPARAMS;
+    }
+
+    if (cpuCache != SHMCpuCacheCached && cpuCache != SHMCpuCacheUncached) {
+        WARNING("SHMCreateStorage: unknown CPU cache policy %u", (unsigned int)cpuCache);
+        return OS_EINVALPARAMS;
+    }
+
+    // The same flags as SHMCreate with SHM_COMMIT | SHM_CLEAN and read and
+    // write access. Without SHM_PRIVATE grant tokens can share the buffer.
+    buffer = __SHMBufferNew(0, size, SHM_COMMIT | SHM_CLEAN);
+    if (buffer == NULL) {
+        ERROR("SHMCreateStorage: __SHMBufferNew size %zu failed", size);
+        return OS_EOOM;
+    }
+
+    // Set the policy before the buffer gets pages. The buffer destructor frees
+    // the pages, and for uncached storage it cleans and invalidates them first.
+    // So every failure path below only has to destroy the handle.
+    buffer->CpuCache = cpuCache;
+
+    // On failure the allocator leaves no page in the array.
+    oserr = AllocatePhysicalMemory(__MASK, buffer->PageCount, &buffer->Pages[0]);
+    if (oserr != OS_EOK) {
+        ERROR("SHMCreateStorage: AllocatePhysicalMemory id %u, %i pages failed: %u",
+              buffer->ID, buffer->PageCount, oserr);
+        goto error;
+    }
+
+    // Hand the pages over before the first uncached access. An earlier user
+    // may have left dirty lines for them. Evicting such a line later would
+    // write its old bytes over this buffer. Clean and invalidate writes them
+    // to RAM now and drops every line, so the uncached zeroing below is final.
+    if (cpuCache == SHMCpuCacheUncached) {
+        __CleanInvalidatePages(buffer);
+        flags |= MAPPING_NOCACHE;
+    }
+
+    // MAPPING_CLEAN zeroes the pages through this new mapping. For uncached
+    // storage the mapping is uncached, so the zeroes go straight to RAM and
+    // no cache line is created.
+    oserr = MemorySpaceMap(
+        GetCurrentMemorySpace(),
+        &(struct MemorySpaceMapOptions) {
+            .SHMTag = buffer->ID,
+            .Pages = &buffer->Pages[0],
+            .Length = size,
+            .Mask = __MASK,
+            .Flags = flags,
+            .PlacementFlags = MAPPING_PHYSICAL_FIXED | MAPPING_VIRTUAL_PROCESS
+        },
+        &mapping
+    );
+    if (oserr != OS_EOK) {
+        ERROR("SHMCreateStorage: MemorySpaceMap id %u, size %zu failed: %u", buffer->ID, size, oserr);
+        goto error;
+    }
+
+    TRACE("SHMCreateStorage: published id %u, size %zu, policy %u", buffer->ID, size, (unsigned int)cpuCache);
+    __ConstructSHMHandle(handle, buffer->ID, size, size, 0, (void*)mapping);
+    return OS_EOK;
+
+error:
+    // Nothing else holds the buffer yet, so this drops the last reference and
+    // the destructor releases the pages.
+    cleanupStatus = DestroyHandle(buffer->ID);
+    if (cleanupStatus != OS_EOK) {
+        ERROR("SHMCreateStorage: DestroyHandle id %u failed during rollback: %u", buffer->ID, cleanupStatus);
+    }
+    return oserr;
+}
+
 static size_t
 __ClampLength(
     _In_ struct SHMBuffer* shmBuffer,
@@ -643,6 +777,15 @@ __AllocateSHMPage(
     paddr_t page;
     vaddr_t mapping;
     oserr_t status;
+
+    // The page would be zeroed through a cached kernel mapping below. That
+    // leaves dirty cache lines, and evicting them later overwrites what the
+    // uncached views wrote. Uncached buffers get all their pages at creation,
+    // so a missing page means something went wrong.
+    if (SHMBufferUncached(buffer)) {
+        ERROR("__AllocateSHMPage: id %u is uncached and cannot get pages after creation", buffer->ID);
+        return OS_ENOTSUPPORTED;
+    }
 
     status = AllocatePhysicalMemory(__MASK, 1, &page);
     if (status != OS_EOK) {

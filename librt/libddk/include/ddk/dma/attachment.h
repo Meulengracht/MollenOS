@@ -73,8 +73,8 @@ DMAAttachmentRegister(
  * the domain is created.
  *
  * @param manager    Live manager handle owned by the calling security group.
- * @param parameters Requesters and devices of the domain. Flags, Reserved and
- *                   unused list entries must be 0.
+ * @param parameters Requesters, devices and the memory windows of their PCI
+ *                   roots. Flags and unused list entries must be 0.
  * @param domainOut  Receives the manager-local domain ID on success.
  * @return OS_EOK on success, OS_EINVALPARAMS for a bad request, OS_ENOTSUPPORTED
  *         when a requester has no usable IOMMU route or the requesters are

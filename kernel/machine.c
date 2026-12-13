@@ -32,7 +32,7 @@
 
 // Optional features here are included, but might not
 // actually be used
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
 #include <devicetree.h>
 
 #include <utils/crc32.h>

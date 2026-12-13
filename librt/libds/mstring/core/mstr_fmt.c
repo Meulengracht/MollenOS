@@ -481,7 +481,7 @@ mstring_t* mstr_fmt_v(const char* fmt, va_list args)
                 case U'r': {
                     merr_t* merr = va_arg(args, merr_t*);
                     if (merr == NULL) {
-                        __FMT_CHECK(__append_mstring(&context, builder, "<nil>"))
+                        __FMT_CHECK(__append_u8(&context, builder, "<nil>"))
                         consumed = 1;
                         break;
                     }

@@ -31,6 +31,15 @@
 // fewer than 100 entries.
 #define X86_MEMORY_MAP_CAPACITY 256
 
+// The end of physical page 0 (0x0 to 0xFFF). On a BIOS machine it holds the
+// real mode interrupt vector table and the BIOS data area (0x400 to 0x4FF),
+// which older AML reads. The kernel never puts boot memory there and never
+// gives the page to the page allocator (FirstAllocatableAddress in
+// MmuGetMemoryConfiguration), and ArchFirmwareClassifyMemory answers firmware
+// RAM for it, so deviced can map it for AML. On a UEFI machine the page may
+// be plain RAM. It is kept back all the same.
+#define X86_FIRMWARE_PAGE_END   0x1000ULL
+
 /**
  * @brief Copies the loader's memory map into the kernel, so physical ranges
  * can be looked up in it after boot.

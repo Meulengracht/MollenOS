@@ -134,28 +134,26 @@ __ValidateSpcr(
 void
 Arm64AcpiInitializeConsole(void)
 {
-    ACPI_TABLE_HEADER* header;
-    ACPI_TABLE_SPCR*   table;
-    ACPI_STATUS        acpiStatus;
-    oserr_t            status;
-    uint64_t           address = 0;
-    enum Arm64UartKind kind = Arm64UartPl011;
+    const ACPI_TABLE_HEADER* header;
+    const ACPI_TABLE_SPCR*   table;
+    oserr_t                  status;
+    uint64_t                 address = 0;
+    enum Arm64UartKind       kind = Arm64UartPl011;
 
-    acpiStatus = AcpiGetTable(ACPI_SIG_SPCR, 1, &header);
-    if (ACPI_FAILURE(acpiStatus)) {
-        if (acpiStatus != AE_NOT_FOUND) {
-            WARNING("Cannot read SPCR: %u", acpiStatus);
+    status = AcpiTableFind(ACPI_SIG_SPCR, 0, &header);
+    if (status != OS_EOK) {
+        if (status != OS_ENOENT) {
+            WARNING("Cannot read SPCR: %u", status);
         }
         return;
     }
 
-    table = (ACPI_TABLE_SPCR*)header;
+    table = (const ACPI_TABLE_SPCR*)header;
     status = __ValidateSpcr(table, &kind);
     if (status == OS_EOK) {
         address = table->SerialPort.Address;
     }
-    AcpiPutTable(header);
-    
+
     if (status != OS_EOK) {
         WARNING("SPCR console unavailable: %u", status);
         return;

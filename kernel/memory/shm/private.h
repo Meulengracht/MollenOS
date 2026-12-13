@@ -22,6 +22,7 @@
 #include <memoryspace.h>
 #include <mutex.h>
 #include <os/types/shm.h>
+#include <shm/shm.h>
 #include <stdatomic.h>
 #include "range.h"
 
@@ -41,6 +42,8 @@ struct SHMBufferAccess {
  *
  * Allocation tracks reserved backing memory when present. The original memory
  * component releases it after the last buffer reference is gone.
+ * CpuCache is the CPU cache policy of ordinary pages, fixed at creation. It is
+ * SHMCpuCacheCached for every buffer that is not created by SHMCreateStorage.
  */
 struct SHMBuffer {
     uuid_t                        ID;
@@ -53,6 +56,7 @@ struct SHMBuffer {
     size_t                        Offset;
     size_t                        Length;
     unsigned int                  Flags;
+    enum SHMCpuCachePolicy        CpuCache;
     struct SystemMemoryAllocation Allocation;
     int                           PageCount;
     paddr_t                       Pages[];
@@ -62,13 +66,17 @@ struct SHMBuffer {
  * @brief Tell whether every view of a buffer must be uncached.
  *
  * All views of the same memory must use the same caching mode to avoid stale
- * CPU data. Pool memory uses the pool's caching mode. Ordinary SHM uses cached
- * memory.
+ * CPU data. Pool memory uses the pool's caching mode. Ordinary SHM uses the
+ * policy chosen at creation, which is cached unless SHMCreateStorage was asked
+ * for uncached storage.
  */
 static inline bool
 SHMBufferUncached(
     _In_ const struct SHMBuffer* buffer)
 {
+    if (buffer->CpuCache == SHMCpuCacheUncached) {
+        return true;
+    }
     return buffer->Allocation.Owner != NULL && !buffer->Allocation.Cached;
 }
 

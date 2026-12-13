@@ -113,7 +113,7 @@ ArchAcpiInitialize(void)
         WARNING("ARM64 IORT discovery unavailable: %u", status);
     }
 
-    // Required tables are parsed and released now. Register the interrupt
+    // Required tables are parsed now. Register the interrupt
     // controller before creating CPU records so a failure here never leaves
     // CPUs registered without an interrupt controller. CpuCoreRegister asserts
     // internally on allocation failure and halts boot rather than returning an
@@ -137,4 +137,15 @@ ArchAcpiInitialize(void)
     DEBUG("ARM64 ACPI platform: %u CPUs, GIC interface v%u, timer PPI %u, PSCI %u",
         description.Count, description.Platform.Gic.Version, description.Platform.TimerInterrupt, description.Platform.PsciConduit);
     return OS_EOK;
+}
+
+oserr_t
+ArchAcpiSearchRootPointer(
+    _Out_ uint64_t* physicalOut)
+{
+    // Arm firmware only passes the RSDP through the UEFI configuration
+    // table. There is no BIOS area to search, and reading low physical
+    // addresses here could touch device registers or memory that isn't there.
+    (void)physicalOut;
+    return OS_ENOENT;
 }

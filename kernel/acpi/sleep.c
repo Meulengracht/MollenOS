@@ -14,13 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The S5 sleep values and the FADT register writer. See acpi_sleep.h.
+ * The S5 sleep values and the FADT register writer. See firmware/acpi/sleep.h.
  */
 
 #define __MODULE "ACPI"
 
-#include <acpi_sleep.h>
-#include <acpi_tables.h>
+#include <firmware/acpi/sleep.h>
+#include <firmware/acpi/tables.h>
 #include <arch/io.h>
 #include <debug.h>
 #include <stdatomic.h>

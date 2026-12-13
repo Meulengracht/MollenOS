@@ -21,6 +21,8 @@
 
 #include <debug.h>
 #include <dma/iommu.h>
+#include <os/types/acpi_pci.h>
+#include <string.h>
 
 void
 ArchIommuDiscover(void)
@@ -44,20 +46,21 @@ ArchIommuResolvePci(
 }
 
 oserr_t
-ArchIommuGetPciWindows(
-    _In_  uint32_t                 segment,
-    _In_  uint8_t                  bus,
-    _Out_ struct PciAddressWindow* windows,
-    _In_  uint32_t                 capacity,
-    _Out_ uint32_t*                countOut)
+ArchIommuResolveAcpiDevice(
+    _In_  const char*           path,
+    _Out_ OSFirmwareDmaRoute_t* routeOut)
 {
-    _CRT_UNUSED(capacity);
-
-    if (windows == NULL || countOut == NULL) {
-        ERROR("ArchIommuGetPciWindows: missing output for %u:%02x", segment, bus);
+    if (path == NULL || routeOut == NULL) {
+        ERROR("ArchIommuResolveAcpiDevice: missing path or route output");
         return OS_EINVALPARAMS;
     }
 
-    TRACE("ArchIommuGetPciWindows: %u:%02x has no IOMMU support on x86", segment, bus);
-    return OS_ENOTSUPPORTED;
+    // x86 starts no IOMMU unit, so every device uses physical addresses, and
+    // x86 keeps device DMA coherent with the CPU caches.
+    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));
+    routeOut->Status = OS_EOK;
+    routeOut->Flags = ACPI_PCI_DMA_DIRECT;
+    routeOut->TableCoherent = 1;
+    routeOut->AddressLimit = UINT64_MAX;
+    return OS_EOK;
 }

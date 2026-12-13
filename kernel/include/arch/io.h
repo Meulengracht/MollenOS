@@ -46,28 +46,6 @@ WriteDirectIo(
     _In_ size_t         Width,
     _In_ size_t         Value);
 
-/* ReadDirectPci
- * Reads a value from the given pci address. Accepted values in width are 1, 2, 4 or 8. */
-KERNELAPI oserr_t KERNELABI
-ReadDirectPci(
-    _In_  unsigned Bus,
-    _In_  unsigned Slot,
-    _In_  unsigned Function,
-    _In_  unsigned Register,
-    _In_  size_t   Width,
-    _Out_ size_t*  Value);
-
-/* WriteDirectPci
- * Writes a value to the given pci address. Accepted values in width are 1, 2, 4 or 8. */
-KERNELAPI oserr_t KERNELABI
-WriteDirectPci(
-    _In_ unsigned Bus,
-    _In_ unsigned Slot,
-    _In_ unsigned Function,
-    _In_ unsigned Register,
-    _In_ size_t   Width,
-    _In_ size_t   Value);
-
 /* SetDirectIoAccess
  * Set's the io status of the given memory space. */
 KERNELAPI oserr_t KERNELABI

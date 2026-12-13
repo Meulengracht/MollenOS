@@ -44,26 +44,26 @@ Arm64AcpiValidateTable(
 
 oserr_t
 Arm64AcpiGetTable(
-    _In_  const char*         signature,
-    _In_  size_t              minimumLength,
-    _Out_ ACPI_TABLE_HEADER** header)
+    _In_  const char*               signature,
+    _In_  size_t                    minimumLength,
+    _Out_ const ACPI_TABLE_HEADER** header)
 {
-    ACPI_STATUS acpiStatus;
-    oserr_t     status;
+    const ACPI_TABLE_HEADER* table;
+    oserr_t                  status;
 
-    acpiStatus = AcpiGetTable((char*)signature, 1, header);
-    if (ACPI_FAILURE(acpiStatus)) {
-        return acpiStatus == AE_NOT_FOUND ? OS_ENOENT : OS_EUNKNOWN;
+    status = AcpiTableFind(signature, 0, &table);
+    if (status != OS_EOK) {
+        return status;
     }
 
     status = Arm64AcpiValidateTable(
-        *header,
+        table,
         signature,
         minimumLength
     );
     if (status != OS_EOK) {
-        AcpiPutTable(*header);
-        *header = NULL;
+        return status;
     }
-    return status;
+    *header = table;
+    return OS_EOK;
 }

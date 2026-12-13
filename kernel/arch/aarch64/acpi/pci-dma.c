@@ -18,32 +18,11 @@
 
 #include <arch/acpi.h>
 #include <debug.h>
+#include <string.h>
 
 #include "iort.h"
 #include "tables.h"
-#include "../../../acpi/pci.h"
-#if defined(VALI_ARM64_SMMU)
 #include "../smmu/units.h"
-#endif
-
-// Asks whether the root of a segment sends its DMA through an SMMU unit that
-// the kernel starts. Raspberry Pi builds have no ACPI and do not compile this
-// file, so the only builds here without VALI_ARM64_SMMU are those of the
-// native SMMUv3 boot test. They start no unit through units.c, so no root is
-// translated.
-static oserr_t
-__GetPciTranslatedLimit(
-    _In_  uint16_t  segment,
-    _Out_ uint64_t* addressLimitOut)
-{
-#if defined(VALI_ARM64_SMMU)
-    return ArmSMMUUnitsGetTranslatedPciLimit(segment, addressLimitOut);
-#else
-    (void)segment;
-    (void)addressLimitOut;
-    return OS_ENOTSUPPORTED;
-#endif
-}
 
 // Reads the address limit and the kind of DMA of the root of a segment from
 // the ACPI tables. Direct DMA is used when the IORT allows it. Translated DMA
@@ -56,8 +35,7 @@ __GetPciDmaPolicy(
     _Out_ AcpiPciDma_t* dmaOut)
 {
     const ArmIortCatalogue_t* catalogue;
-    ACPI_TABLE_HEADER*        viot = NULL;
-    ACPI_STATUS               acpiStatus;
+    const ACPI_TABLE_HEADER*  viot = NULL;
     uint64_t                  limit;
     oserr_t                   status;
     oserr_t                   translatedStatus;
@@ -69,16 +47,15 @@ __GetPciDmaPolicy(
     // The Virtual I/O Translation Table (VIOT) is used by virtual machines for
     // an address-translation model we do not support. If a VIOT table exists,
     // refuse direct DMA even when other tables look compatible.
-    acpiStatus = AcpiGetTable(ACPI_SIG_VIOT, 1, &viot);
-    if (ACPI_SUCCESS(acpiStatus)) {
-        AcpiPutTable(viot);
+    status = AcpiTableFind(ACPI_SIG_VIOT, 0, &viot);
+    if (status == OS_EOK) {
         WARNING("ACPI PCI DMA: segment %u requires VIOT support", segment);
         return OS_ENOTSUPPORTED;
     }
 
-    if (acpiStatus != AE_NOT_FOUND) {
-        ERROR("ACPI PCI DMA: segment %u VIOT lookup failed (%u)", segment, acpiStatus);
-        return acpiStatus == AE_NO_MEMORY ? OS_EOOM : OS_EUNKNOWN;
+    if (status != OS_ENOENT) {
+        ERROR("ACPI PCI DMA: segment %u VIOT lookup failed (%u)", segment, status);
+        return status;
     }
 
     // Read from the IORT catalogue built at boot. The same validated data also
@@ -97,7 +74,7 @@ __GetPciDmaPolicy(
     }
 
     if (status == OS_ENOTSUPPORTED) {
-        translatedStatus = __GetPciTranslatedLimit(segment, &limit);
+        translatedStatus = ArmSMMUUnitsGetTranslatedPciLimit(segment, &limit);
         if (translatedStatus == OS_EOK) {
             DEBUG("ACPI PCI DMA: segment %u is translated by an SMMU, limit=0x%llx",
                   segment, (unsigned long long)limit);
@@ -112,44 +89,38 @@ __GetPciDmaPolicy(
 }
 
 oserr_t
-ArchAcpiGetPciDma(
-    _In_  ACPI_HANDLE               rootHandle,
-    _In_  const struct AcpiPciRoot* root,
-    _Out_ AcpiPciDma_t*             dmaOut)
+ArchAcpiGetPciSegmentDma(
+    _In_  uint32_t              segment,
+    _Out_ OSFirmwareDmaRoute_t* routeOut)
 {
-    AcpiPciDmaProperties_t properties;
-    AcpiPciDma_t           dma = { 0 };
-    oserr_t                status;
+    AcpiPciDma_t dma = { 0 };
+    oserr_t      status;
 
-    if (rootHandle == NULL || root == NULL || dmaOut == NULL) {
+    if (routeOut == NULL) {
         return OS_EINVALPARAMS;
     }
+    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));
 
-    // Direct and translated DMA on Arm require _CCA to equal 1, meaning
-    // hardware keeps device memory accesses in sync with the CPU caches. An
-    // ACPI _DMA address window list is rejected too, because it restricts
-    // which addresses devices behind a bridge can reach, and we currently
-    // apply one DMA policy to the whole PCI root.
-    status = AcpiPciReadDmaProperties(rootHandle, &properties);
+    // PCI segment groups are 16 bits wide. A larger number names no root.
+    if (segment > UINT16_MAX) {
+        routeOut->Status = OS_ENOENT;
+        return OS_EOK;
+    }
+
+    // __GetPciDmaPolicy logs why a segment has no route.
+    status = __GetPciDmaPolicy((uint16_t)segment, &dma);
     if (status != OS_EOK) {
-        ERROR("ACPI PCI DMA: root %u segment %u namespace read failed (%u)",
-              root->Id, root->Segment, status);
-        return status;
+        routeOut->Status = status;
+        return OS_EOK;
     }
 
-    if (!properties.CoherencyPresent || !properties.Coherent || properties.HasDma) {
-        WARNING("ACPI PCI DMA: root %u segment %u requires coherent _CCA and absent _DMA",
-                root->Id, root->Segment);
-        return OS_ENOTSUPPORTED;
-    }
-
-    status = __GetPciDmaPolicy(root->Segment, &dma);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    dma.CachePolicy = SHMDeviceCacheCoherent;
-
-    *dmaOut = dma;
+    // Both the direct and the translated answer are only given when the
+    // IORT root node says the DMA is coherent (ArmIortGetPciDirectLimit and
+    // ArmSMMUUnitsGetTranslatedPciLimit check it).
+    routeOut->Status = OS_EOK;
+    routeOut->Flags = dma.Flags;
+    routeOut->TableCoherent = 1;
+    routeOut->AddressLimit = dma.AddressLimit;
     return OS_EOK;
 }
+

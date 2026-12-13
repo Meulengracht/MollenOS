@@ -78,3 +78,45 @@ FirmwareTableUnmap(
     }
     return MemoryFree((void*)mapping, length);
 }
+
+oserr_t
+FirmwareMemoryMap(
+    _In_  const OSFirmwareMemoryRequest_t* request,
+    _Out_ OSFirmwareMemoryMapping_t*       mappingOut)
+{
+    if (request == NULL || mappingOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    return Syscall_FirmwareMemoryMap(request, mappingOut);
+}
+
+oserr_t
+FirmwareMemoryUnmap(
+    _In_ void*  address,
+    _In_ size_t length)
+{
+    if (address == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+    return Syscall_FirmwareMemoryUnmap(address, length);
+}
+
+oserr_t
+FirmwareDmaQuery(
+    _In_  const OSFirmwareDmaQuery_t* query,
+    _Out_ OSFirmwareDmaRoute_t*       routeOut)
+{
+    if (query == NULL || routeOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    return Syscall_FirmwareDmaQuery(query, routeOut);
+}
+
+oserr_t
+FirmwareSleepValuesSet(
+    _In_ uint32_t sleepState,
+    _In_ uint8_t  sleepTypeA,
+    _In_ uint8_t  sleepTypeB)
+{
+    return Syscall_FirmwareSleepValuesSet(sleepState, sleepTypeA, sleepTypeB);
+}

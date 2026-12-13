@@ -25,7 +25,7 @@
 
 // This header must appear before the DDK's standalone ACPI subset to
 // avoid conflicting platform macros.
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
 #include <os/types/acpi_pci.h>
 
 #include <os/types/interrupt_controller.h>

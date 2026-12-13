@@ -1300,6 +1300,24 @@ oserr_t ArchMmuVirtualToPhysical(
     return OS_EOK;
 }
 
+oserr_t ArchMmuGetPageAttributes(
+        _In_  MemorySpace_t* memorySpace,
+        _In_  vaddr_t        startAddress,
+        _In_  int            pageCount,
+        _Out_ unsigned int*  attributeValues,
+        _Out_ int*           pagesRetrievedOut) {
+    printf("ArchMmuGetPageAttributes()\n");
+    assert_non_null(memorySpace);
+    assert_int_not_equal(pageCount, 0);
+    assert_non_null(attributeValues);
+    assert_non_null(pagesRetrievedOut);
+    for (int i = 0; i < pageCount; i++) {
+        attributeValues[i] = 0;
+    }
+    *pagesRetrievedOut = pageCount;
+    return OS_EOK;
+}
+
 // Mocks from ms_allocations
 oserr_t MSAllocationCreate(
         _In_ MemorySpace_t* memorySpace,
@@ -1319,12 +1337,13 @@ oserr_t MSAllocationFree(
         _In_  struct MSContext*     context,
         _In_  vaddr_t               address,
         _In_  size_t                length,
-        _Out_ struct MSAllocation** clonedFrom) {
+        _Out_ struct MSCloneSource* cloneSourceOut) {
     printf("MSAllocationFree()\n");
     assert_non_null(context);
     assert_int_not_equal(address, 0);
     assert_int_not_equal(length, 0);
-    assert_non_null(clonedFrom);
+    assert_non_null(cloneSourceOut);
+    cloneSourceOut->ContextID = UUID_INVALID;
     return OS_EOK;
 }
 
@@ -1356,13 +1375,20 @@ struct MSAllocation* MSAllocationLookup(
 }
 
 oserr_t MSAllocationLink(
-        _In_ struct MSContext*    context,
-        _In_ vaddr_t              address,
-        _In_ struct MSAllocation* link) {
+        _In_ struct MSContext*           context,
+        _In_ vaddr_t                     address,
+        _In_ const struct MSCloneSource* source) {
     printf("MSAllocationLink()\n");
     assert_non_null(context);
     assert_int_not_equal(address, 0);
-    assert_non_null(link);
+    assert_non_null(source);
+    return OS_EOK;
+}
+
+oserr_t MSCloneSourceRelease(
+        _In_ const struct MSCloneSource* source) {
+    printf("MSCloneSourceRelease()\n");
+    assert_non_null(source);
     return OS_EOK;
 }
 

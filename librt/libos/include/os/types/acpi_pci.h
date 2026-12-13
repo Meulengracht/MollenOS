@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Types of the ACPI PCI query. deviced asks the kernel, which owns the ACPI
- * interpreter, about PCI roots, their address windows, interrupt routing and
- * DMA setup.
+ * Types of the ACPI PCI query. deviced's PCI code asks its AML thread about
+ * PCI roots, their address windows, interrupt routing and DMA setup
+ * (services/deviced/bus/pci/acpi-query.h). The kernel describes the DMA of a
+ * PCI segment with AcpiPciDma_t (FirmwareDmaQuery).
  */
 
 #ifndef __OS_TYPES_ACPI_PCI_H__
@@ -89,7 +90,7 @@ struct AcpiPciAddress {
 };
 
 /**
- * @brief Describes a query for AcpiQueryPci. The fields used depend on Type.
+ * @brief Describes one ACPI PCI query. The fields used depend on Type.
  *
  * AcpiPciQueryRoot: Index selects the root, starting from 0. If the DMA
  *   information for a root could not be read, the error is stored in

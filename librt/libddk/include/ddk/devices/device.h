@@ -53,6 +53,17 @@ typedef struct Device {
     unsigned int Subclass;
 } Device_t;
 
+// The kind of a device description: which structure starts with the
+// Device_t, and which variant it travels as in the device protocol. Length
+// must be the size of that structure.
+enum DeviceDescriptionKind {
+    DeviceDescriptionBase,      // Device_t
+    DeviceDescriptionBus,       // BusDevice_t
+    DeviceDescriptionUsb,       // UsbDevice_t
+    DeviceDescriptionPlatform,  // PlatformDevice_t
+    DeviceDescriptionAcpi       // AcpiDevice_t
+};
+
 /* DeviceRegister
  * Allows registering of a new device in the
  * device-manager, and automatically queries for a driver for the new device */

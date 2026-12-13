@@ -21,7 +21,8 @@
 #define __MODULE "CMOS"
 #define __TRACE
 
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <arch/x86/cmos.h>
 #include <arch/io.h>
 #include <arch/interrupts.h>
@@ -40,12 +41,19 @@ CmosInitialize(
     _In_ int initializeRtc)
 {
     SystemWallClockOperations_t ops = { NULL, NULL, NULL };
+    const ACPI_TABLE_FADT*      fadt;
     oserr_t                     oserr;
     
     TRACE("CmosInitialize(rtc %" PRIiIN ")", initializeRtc);
 
+    // The FADT names the CMOS register that holds the century, if any.
     if (AcpiAvailable() == ACPI_AVAILABLE) {
-        g_cmos.AcpiCentury = AcpiGbl_FADT.Century;
+        oserr = AcpiTableGetFadt(&fadt);
+        if (oserr == OS_EOK) {
+            g_cmos.AcpiCentury = fadt->Century;
+        } else if (oserr != OS_ENOENT) {
+            WARNING("CmosInitialize reading the FADT copy failed: %u", oserr);
+        }
     }
     g_cmos.RtcAvailable = initializeRtc;
 

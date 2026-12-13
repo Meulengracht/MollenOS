@@ -57,22 +57,53 @@ typedef struct InterruptMessageControllerIdentity {
 } InterruptMessageControllerIdentity_t;
 
 /**
- * Read-only lookup of a fixed DT source against the active line controller.
- * FirmwareController is a nonzero GIC phandle; Line is the decoded SPI INTID,
- * including the offset where its interrupt type starts, rather than the raw DT
- * interrupt cell. Resolution
- * returns a kernel controller ID without reserving or enabling the line.
+ * How the firmware names a fixed line (InterruptLineSourceIdentity_t, Kind).
+ */
+typedef enum InterruptLineSourceKind {
+    // A Device Tree interrupt: a GIC phandle and the GIC ID of the line.
+    // Version 1 identities always have this kind.
+    InterruptLineSourceDeviceTree = 0,
+    // An ACPI interrupt: a GSIV (Global System Interrupt Vector) with the
+    // trigger and polarity of its resource descriptor. Version 2 only.
+    InterruptLineSourceGsiv = 1
+} InterruptLineSourceKind_t;
+
+/**
+ * Read-only lookup of a fixed firmware source against the active line
+ * controller. Resolution returns a kernel controller ID without reserving or
+ * enabling the line.
+ *
+ * Version 1: the Device Tree kind only. FirmwareController is a nonzero GIC
+ * phandle, Line is the decoded SPI INTID, including the offset where its
+ * interrupt type starts, rather than the raw DT interrupt cell, and Kind must
+ * be zero.
+ *
+ * Version 2 adds Kind (the field that was Reserved in version 1):
+ *   InterruptLineSourceDeviceTree  the fields mean what they mean in version 1.
+ *   InterruptLineSourceGsiv        Line is the GSIV of an ACPI interrupt
+ *                                  descriptor and AcpiConform holds its
+ *                                  INTERRUPT_ACPICONFORM_* flags (trigger,
+ *                                  polarity, sharing). The architecture turns
+ *                                  the GSIV into its line, and refuses a line
+ *                                  or a trigger and polarity it can't use.
+ *                                  On AArch64 the line is the GSIV and the
+ *                                  flags stay as given.
  */
 typedef struct InterruptLineSourceIdentity {
-    // Must be one.
+    // One or two.
     uint32_t Version;
-    // DT GIC phandle, translated at resolution.
-    uint32_t FirmwareController;
-    // Requested SPI INTID. The kernel checks that it is a shared device line
-    // on this architecture and that the controller owns it.
+    union {
+        // Device Tree kind: the GIC phandle, translated at resolution.
+        uint32_t FirmwareController;
+        // GSIV kind: INTERRUPT_ACPICONFORM_* flags of the descriptor.
+        uint32_t AcpiConform;
+    };
+    // Device Tree kind: the requested SPI INTID. GSIV kind: the GSIV. The
+    // kernel checks that it is a shared device line on this architecture and
+    // that a controller owns it.
     uint32_t Line;
-    // Must be zero.
-    uint32_t Reserved;
+    // One of InterruptLineSourceKind_t. Must be zero in version 1.
+    uint32_t Kind;
 } InterruptLineSourceIdentity_t;
 
 #endif //!__OS_TYPES_INTERRUPT_CONTROLLER_H__

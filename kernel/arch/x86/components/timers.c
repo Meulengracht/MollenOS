@@ -20,7 +20,8 @@
 
 #define __TRACE
 
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <arch/x86/apic.h>
 #include <arch/x86/cpu.h>
 #include <arch/x86/cmos.h>
@@ -33,16 +34,20 @@
 oserr_t
 TimersDiscover(void)
 {
-    oserr_t osStatus;
-    int     rtcAvailable = 1;
+    const ACPI_TABLE_FADT* fadt;
+    oserr_t                osStatus;
+    int                    rtcAvailable = 1;
     
     TRACE("TimersDiscover()");
 
-    // Start out by detecting presence of HPET
+    // The FADT boot flags say whether the machine has a CMOS RTC.
     if (AcpiAvailable() == ACPI_AVAILABLE) {
-        if (AcpiGbl_FADT.BootFlags & ACPI_FADT_NO_CMOS_RTC) {
+        osStatus = AcpiTableGetFadt(&fadt);
+        if (osStatus == OS_EOK && (fadt->BootFlags & ACPI_FADT_NO_CMOS_RTC)) {
             WARNING("TimersDiscover RTC is not available on this platform");
             rtcAvailable = 0;
+        } else if (osStatus != OS_EOK && osStatus != OS_ENOENT) {
+            WARNING("TimersDiscover reading the FADT copy failed: %u", osStatus);
         }
     }
 

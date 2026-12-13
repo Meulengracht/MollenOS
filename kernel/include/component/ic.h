@@ -255,11 +255,19 @@ InterruptLineSourceValidate(
     _In_ int    line);
 
 /**
- * @brief Resolve a DT fixed source without allocating or granting device access.
- * 
- * @param query Firmware controller and SPI identity.
+ * @brief Resolve a fixed firmware source without allocating or granting
+ * device access.
+ *
+ * A Device Tree identity (version 1, or version 2 with that kind) names the
+ * controller by its phandle. An identity of the GSIV kind (version 2) names
+ * an ACPI interrupt: ArchInterruptResolveGsiv turns the GSIV into a line, and
+ * the controller that owns the line is the answer.
+ *
+ * @param query Firmware identity of the line.
  * @param idOut Kernel line controller ID; unchanged on failure.
- * @return OS_EOK or an unsupported/invalid identity error.
+ * @return OS_EOK, OS_EINVALPARAMS for a bad identity or a line that can't be
+ *         a device line, or OS_ENOTSUPPORTED when no controller owns the line
+ *         or the architecture can't use it.
  */
 KERNELAPI oserr_t KERNELABI
 InterruptLineSourceResolve(

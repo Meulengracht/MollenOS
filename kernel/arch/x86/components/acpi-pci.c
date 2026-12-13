@@ -17,70 +17,28 @@
  */
 
 #include <arch/acpi.h>
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
 #include <interrupts/interrupts.h>
+#include <string.h>
 
 oserr_t
-ArchAcpiGetPciDma(
-    _In_  ACPI_HANDLE               rootHandle,
-    _In_  const struct AcpiPciRoot* root,
-    _Out_ AcpiPciDma_t*             dmaOut)
+ArchAcpiGetPciSegmentDma(
+    _In_  uint32_t              segment,
+    _Out_ OSFirmwareDmaRoute_t* routeOut)
 {
-    AcpiPciDma_t dma = { 0 };
+    _CRT_UNUSED(segment);
 
-    if (rootHandle == NULL || root == NULL || dmaOut == NULL) {
+    if (routeOut == NULL) {
         return OS_EINVALPARAMS;
     }
 
-    // On x86 we keep the way things already worked: any address is allowed and
-    // memory is cache coherent. We do not set up any DMA remapping hardware here,
-    // and the stricter Arm checks (_CCA, _DMA, IORT) do not apply.
-    dma.AddressLimit = UINT64_MAX;
-    dma.CachePolicy = SHMDeviceCacheCoherent;
-    dma.Flags = ACPI_PCI_DMA_DIRECT;
-    
-    *dmaOut = dma;
+    // No IOMMU unit is started on x86, so devices use physical addresses,
+    // and DMA is cache coherent.
+    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));
+    routeOut->Status = OS_EOK;
+    routeOut->Flags = ACPI_PCI_DMA_DIRECT;
+    routeOut->TableCoherent = 1;
+    routeOut->AddressLimit = UINT64_MAX;
     return OS_EOK;
 }
 
-oserr_t
-ArchAcpiResolvePciLink(
-    _In_  ACPI_HANDLE                   bus,
-    _In_  const ACPI_PCI_ROUTING_TABLE* route,
-    _Out_ struct AcpiPciInterrupt*      result)
-{
-    AcpiDevice_t*            device;
-    AcpiInterruptSource_t*   source;
-    AcpiInterruptResource_t* interrupt;
-    struct AcpiPciInterrupt  resolved;
-
-    // The x86 interrupt link setup has already picked an IRQ for each link. We
-    // find it by the link name in this route. Matching on the name keeps two
-    // functions in the same slot from picking up each other's link.
-    device = AcpiDeviceLookupHandle(bus);
-    if (device == NULL || device->Routings == NULL || route->SourceIndex != 0) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    source = list_find_value(&device->Routings->Sources, (void*)route->Source);
-    if (source == NULL || source->CurrentInterrupt == NULL) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    interrupt = source->CurrentInterrupt;
-    resolved.Line = interrupt->Irq;
-    resolved.Conform = INTERRUPT_ACPICONFORM_PRESENT;
-    
-    if (interrupt->Trigger == ACPI_LEVEL_SENSITIVE) {
-        resolved.Conform |= INTERRUPT_ACPICONFORM_TRIGGERMODE;
-    }
-    if (interrupt->Polarity == ACPI_ACTIVE_LOW) {
-        resolved.Conform |= INTERRUPT_ACPICONFORM_POLARITY;
-    }
-    if (interrupt->Shareable) {
-        resolved.Conform |= INTERRUPT_ACPICONFORM_SHAREABLE;
-    }
-    
-    *result = resolved;
-    return OS_EOK;
-}

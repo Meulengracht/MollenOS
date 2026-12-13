@@ -25,8 +25,8 @@
 #include <string.h>
 
 #ifdef __OSCONFIG_ACPI_SUPPORT
-#include <acpiinterface.h>
-#include <acpi_tables.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #endif
 
 struct __FirmwareHost {

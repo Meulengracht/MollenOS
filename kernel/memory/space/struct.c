@@ -20,6 +20,7 @@
 #include <handles/global.h>
 #include <handles/handle.h>
 #include <heap.h>
+#include <interrupts/group.h>
 #include <machine.h>
 #include <string.h>
 #include "private.h"
@@ -60,6 +61,15 @@ MemorySpaceDelete(
 {
     if (!memorySpace) {
         return;
+    }
+
+    // Kernel clones of a process's pages must be gone before its frames are
+    // freed. The interrupt layer runs handlers from such clones, so it lets go
+    // of everything the process holds there first. Only the root space frees
+    // the process's shared frames, and it is deleted after every thread space,
+    // as each of those holds a reference to it (ParentHandle).
+    if (memorySpace->ParentHandle == UUID_INVALID && memorySpace->GroupGlobalHandleID != UUID_INVALID) {
+        InterruptReleaseProcess(memorySpace->GroupGlobalHandleID);
     }
 
     DynamicMemoryPoolDestroy(&memorySpace->ThreadMemory);

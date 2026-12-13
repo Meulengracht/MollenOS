@@ -15,10 +15,12 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * DMA buffers. Memory that DMAAllocate gets for the device and that stays
- * shared between the driver and the device until DMAFree.
+ * shared between the driver and the device until DMAFree. Also storage from
+ * DMACreateStorage, ordinary SHM with the CPU cache policy of the device.
  */
 
 #include <ddk/utils.h>
+#include <os/handle.h>
 #include <os/shm.h>
 #include <internal/_shm.h>
 #include <os/types/syscall.h>
@@ -78,6 +80,57 @@ DMAAllocate(
     TRACE("DMAAllocate: device %u, %zu bytes, %u segments",
         context->Device, buffer->Storage.Length, buffer->Resource.SegmentCount);
     *bufferOut = buffer;
+    return OS_EOK;
+}
+
+oserr_t
+DMACreateStorage(
+    _In_  struct DMAContext* context,
+    _In_  size_t             size,
+    _Out_ OSHandle_t*        handleOut)
+{
+    SHMHandle_t* storage;
+    oserr_t      status;
+    oserr_t      cleanupStatus;
+
+    if (context == NULL || handleOut == NULL || size == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (context->State != DMAContextStateOpen) {
+        return OS_EBUSY;
+    }
+
+    // The attachment is allocated before entering the kernel, so a failure
+    // here never leaves storage behind in the kernel.
+    storage = calloc(1, sizeof(SHMHandle_t));
+    if (storage == NULL) {
+        return OS_EOOM;
+    }
+
+    status = Syscall_DmaCreateStorage(context->Handle, size, storage);
+    if (status != OS_EOK) {
+        WARNING("DMACreateStorage: device %u, %zu bytes failed (%u)", context->Device, size, status);
+        free(storage);
+        return status;
+    }
+
+    // From here the handle owns the attachment. SHMRelease detaches it, which
+    // frees the storage once no other process holds it.
+    status = OSHandleWrap(storage->ID, OSHANDLE_SHM, storage, true, handleOut);
+    if (status != OS_EOK) {
+        ERROR("DMACreateStorage: OSHandleWrap device %u, buffer %u failed (%u)",
+              context->Device, storage->ID, status);
+        cleanupStatus = Syscall_SHMDetach(storage);
+        if (cleanupStatus != OS_EOK) {
+            ERROR("DMACreateStorage: Syscall_SHMDetach device %u, buffer %u failed (%u)",
+                  context->Device, storage->ID, cleanupStatus);
+        }
+        free(storage);
+        return status;
+    }
+
+    TRACE("DMACreateStorage: device %u, buffer %u, %zu bytes", context->Device, handleOut->ID, size);
     return OS_EOK;
 }
 

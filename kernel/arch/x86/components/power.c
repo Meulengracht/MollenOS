@@ -16,13 +16,16 @@
  *
  *
  * X86 power-off and reset (ArchSystemPower).
- * Power-off: ACPI sleep state S5.
+ * Power-off: ACPI sleep state S5. deviced has run _PTS already (its part of
+ *            the shutdown). The kernel writes the PM1 status and control
+ *            registers itself (firmware/acpi/sleep.h).
  * Reset: the ACPI reset register, then the reset control register at port
  *        0xCF9, then the keyboard controller's reset line.
  */
 #define __MODULE "POWR"
 
-#include <acpiinterface.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/sleep.h>
 #include <arch/interrupts.h>
 #include <arch/io.h>
 #include <arch/utils.h>
@@ -47,8 +50,8 @@
 // and the timer may need interrupts to advance.
 #define __PORT_READS_PER_WAIT    100000
 
-// Gives a reset that was just started time to happen, by reading the
-// keyboard controller status __PORT_READS_PER_WAIT times.
+// Gives a reset or power-off that was just started time to happen, by reading
+// the keyboard controller status __PORT_READS_PER_WAIT times.
 static void
 __WaitForReset(void)
 {
@@ -66,26 +69,40 @@ static oserr_t
 __PowerOff(void)
 {
 #ifdef __OSCONFIG_ACPI_SUPPORT
-    ACPI_STATUS status;
+    oserr_t oserr;
+    uint8_t sleepTypeA;
+    uint8_t sleepTypeB;
 
     if (AcpiAvailable() == ACPI_NOT_AVAILABLE) {
         ERROR("ArchSystemPower: no ACPI, so the machine cannot be turned off");
         return OS_ENOTSUPPORTED;
     }
 
-    // The preparation runs the firmware's _PTS method, which may sleep, so it
-    // runs with interrupts enabled.
-    status = AcpiEnterSleepStatePrep(ACPI_STATE_S5);
-    if (ACPI_FAILURE(status)) {
-        ERROR("ArchSystemPower: preparing ACPI S5 failed: 0x%x", status);
+    // The SLP_TYP values of S5 come from \_S5, which is AML. deviced stores
+    // them once after the namespace loads. Without them the machine can't be
+    // turned off.
+    oserr = AcpiSleepValuesGet(ACPI_STATE_S5, &sleepTypeA, &sleepTypeB);
+    if (oserr != OS_EOK) {
+        ERROR("ArchSystemPower: the firmware gave no S5 sleep values (%u), so the machine cannot be turned off",
+              oserr);
+        return OS_ENOTSUPPORTED;
+    }
+    DEBUG("ArchSystemPower: entering S5 with SLP_TYPa 0x%x, SLP_TYPb 0x%x", sleepTypeA, sleepTypeB);
+
+    // deviced ran _PTS and turned off the ACPI events when it stopped the
+    // drivers (docs/acpi-device-bus-design.md, D10). What is left are the
+    // register writes, with interrupts disabled, as the caller halts this
+    // core next.
+    InterruptDisable();
+    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);
+    if (oserr != OS_EOK) {
+        ERROR("ArchSystemPower: writing the S5 sleep registers failed: %u", oserr);
         return OS_EUNKNOWN;
     }
 
-    // Entering S5 only returns when it fails. Interrupts stay disabled, as
-    // the caller halts this core next.
-    InterruptDisable();
-    status = AcpiEnterSleepState(ACPI_STATE_S5);
-    ERROR("ArchSystemPower: entering ACPI S5 failed: 0x%x", status);
+    // The machine turns off a moment after SLP_EN is written.
+    __WaitForReset();
+    ERROR("ArchSystemPower: the S5 sleep registers were written, but the machine is still on");
     return OS_EUNKNOWN;
 #else
     ERROR("ArchSystemPower: ACPI is not built in, so the machine cannot be turned off");
@@ -120,10 +137,13 @@ __Reboot(void)
 
 #ifdef __OSCONFIG_ACPI_SUPPORT
     if (AcpiAvailable() != ACPI_NOT_AVAILABLE) {
-        // AcpiReset fails when the FADT describes no reset register.
-        ACPI_STATUS acpiStatus = AcpiReset();
-        if (ACPI_FAILURE(acpiStatus)) {
-            WARNING("ArchSystemPower: the ACPI reset failed: 0x%x", acpiStatus);
+        // The reset register comes from the kernel's FADT copy. OS_ENOENT
+        // means the FADT describes none.
+        oserr = AcpiResetRegisterWrite();
+        if (oserr == OS_ENOENT) {
+            WARNING("ArchSystemPower: the FADT has no reset register");
+        } else if (oserr != OS_EOK) {
+            WARNING("ArchSystemPower: the ACPI reset failed: %u", oserr);
         } else {
             __WaitForReset();
             WARNING("ArchSystemPower: the ACPI reset did not reset the machine");

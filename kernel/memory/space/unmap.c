@@ -128,6 +128,8 @@ MSUnmap(
     bool                 cleared = false;
     size_t               pageSize = GetMemorySpacePageSize();
     struct MSAllocation* restricted;
+    struct MSCloneSource cloneSource = { .ContextID = UUID_INVALID };
+    oserr_t              releaseStatus;
     bool                 allowFreedPages;
 
     TRACE("MemorySpaceUnmap(memorySpace=0x%" PRIxIN ", address=0x%" PRIxIN ", size=0x%" PRIxIN ")",
@@ -186,14 +188,12 @@ MSUnmap(
     startAddress = address;
     allocation = MSAllocationLookup(context, address);
     if (allocation != NULL) {
-        struct MSAllocation* original;
-
         startAddress = allocation->Address;
         oserr = MSAllocationFree(
             context,
             address,
             length,
-            &original
+            &cloneSource
         );
         if (oserr != OS_EOK) {
             // Linked allocations still use the physical pages and cannot be freed.
@@ -208,9 +208,20 @@ MSUnmap(
     // Skip physical-page cleanup when the SHM path already cleared the mapping.
     oserr = cleared ? OS_EOK : __ClearPhysicalPages(memorySpace, address, length);
     if (oserr != OS_EOK) {
+        // A clone whose pages may still be mapped keeps its source reference,
+        // so the source owner cannot free the pages under it.
         WARNING("__FreeMapping: clearing the pages at 0x%" PRIxIN ", 0x%" PRIxIN " bytes failed: %u",
                 address, length, oserr);
         return oserr;
+    }
+
+    // A completely freed clone gives its source reference back, now that its
+    // pages are no longer mapped. A failure leaves one reference too many on
+    // the source, which only keeps the source from being unmapped.
+    releaseStatus = MSCloneSourceRelease(&cloneSource);
+    if (releaseStatus != OS_EOK) {
+        ERROR("MSUnmap: MSCloneSourceRelease context %u, address 0x%" PRIxIN " failed: %u",
+              cloneSource.ContextID, cloneSource.Address, releaseStatus);
     }
 
     if (incomplete) {

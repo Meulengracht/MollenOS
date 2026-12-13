@@ -85,14 +85,3 @@ AcpiQueryTable(
     *tableOut = buffer;
     return OS_EOK;
 }
-
-oserr_t
-AcpiQueryPci(
-    _In_  const struct AcpiPciQuery* query,
-    _Out_ union AcpiPciResult*      result)
-{
-    if (query == NULL || result == NULL) {
-        return OS_EINVALPARAMS;
-    }
-    return Syscall_AcpiQueryPci(query, result);
-}

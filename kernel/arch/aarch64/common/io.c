@@ -50,44 +50,6 @@ WriteDirectIo(
 }
 
 oserr_t
-ReadDirectPci(
-    _In_  unsigned int bus,
-    _In_  unsigned int slot,
-    _In_  unsigned int function,
-    _In_  unsigned int offset,
-    _In_  size_t       width,
-    _Out_ size_t*      value)
-{
-    // BCM2711/BCM2712 PCIe configuration needs its host-controller driver;
-    // x86's global configuration ports do not exist on these platforms.
-    (void)bus;
-    (void)slot;
-    (void)function;
-    (void)offset;
-    (void)width;
-    (void)value;
-    return OS_ENOTSUPPORTED;
-}
-
-oserr_t
-WriteDirectPci(
-    _In_ unsigned int bus,
-    _In_ unsigned int slot,
-    _In_ unsigned int function,
-    _In_ unsigned int offset,
-    _In_ size_t       width,
-    _In_ size_t       value)
-{
-    (void)bus;
-    (void)slot;
-    (void)function;
-    (void)offset;
-    (void)width;
-    (void)value;
-    return OS_ENOTSUPPORTED;
-}
-
-oserr_t
 SetDirectIoAccess(
     _In_ uuid_t         coreId,
     _In_ MemorySpace_t* space,

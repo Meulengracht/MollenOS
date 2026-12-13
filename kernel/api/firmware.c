@@ -45,10 +45,10 @@
 #include <memoryspace.h>
 #include <os/types/firmware.h>
 #include <threading.h>
-#include <utils/acpi_path.h>
+#include <firmware/acpi/path.h>
 #include <dma/iommu.h>
 #ifdef __OSCONFIG_ACPI_SUPPORT
-#include <acpi_sleep.h>
+#include <firmware/acpi/sleep.h>
 #include <arch/acpi.h>
 #endif
 

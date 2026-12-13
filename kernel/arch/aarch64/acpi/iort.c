@@ -1370,10 +1370,10 @@ oserr_t
 ArmIortCreate(
     _InOut_ ArmIortCatalogue_t** catalogueOut)
 {
-    ACPI_TABLE_HEADER*   header = NULL;
-    struct __IortParser* parser = NULL;
-    ArmIortCatalogue_t*  catalogue = NULL;
-    oserr_t              status;
+    const ACPI_TABLE_HEADER* header = NULL;
+    struct __IortParser*     parser = NULL;
+    ArmIortCatalogue_t*      catalogue = NULL;
+    oserr_t                  status;
 
     if (catalogueOut == NULL) {
         return OS_EINVALPARAMS;
@@ -1427,6 +1427,5 @@ cleanup:
     }
     ArmIortDestroy(&catalogue);
     kfree(parser);
-    AcpiPutTable(header);
     return status;
 }

@@ -36,8 +36,6 @@
 #include <ddk/acpi/actbl3.h>
 #endif
 
-#include <ddk/pci/acpi.h>
-
 /**
  * @brief ACPI version, RTC century register and boot flags for this system.
  */

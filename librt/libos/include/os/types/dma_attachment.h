@@ -19,6 +19,7 @@
 #define __OS_TYPES_DMA_ATTACHMENT_H__
 
 #include <os/types/dma.h>
+#include <os/types/pci_window.h>
 
 #define DMA_ATTACHMENT_VERSION      1U
 #define DMA_MANAGER_MAX_ATTACHMENTS 256U
@@ -91,6 +92,11 @@ typedef struct OSDmaAttachmentId {
 #define DMA_REQUESTER_PCI      1U
 #define DMA_DOMAIN_MAX_MEMBERS 32U
 
+// Most memory windows one domain request can list. A PCI root normally has
+// two to four memory windows, so this leaves room for the roots of several
+// requesters.
+#define DMA_DOMAIN_MAX_WINDOWS 32U
+
 /**
  * @brief One sender of DMA requests, as the bus names it.
  *
@@ -108,8 +114,8 @@ typedef struct OSDmaRequester {
 /**
  * @brief Request to create and connect one translated DMA domain.
  *
- * Version must be DMA_ATTACHMENT_VERSION. Flags and Reserved must be 0. Host
- * is the device manager ID of the host bridge or parent controller. The first
+ * Version must be DMA_ATTACHMENT_VERSION. Flags must be 0. Host is the device
+ * manager ID of the host bridge or parent controller. The first
  * RequesterCount entries of Requesters list every requester whose DMA goes
  * through the domain, and the first DeviceCount entries of Devices list the
  * device manager IDs that may register into it. Both counts must be 1 through
@@ -117,17 +123,30 @@ typedef struct OSDmaRequester {
  * must be 0. AddressLimit is the highest device address (inclusive) that any
  * member may use. The kernel may lower it to fit the IOMMU unit and the PCI
  * root.
+ *
+ * The first WindowCount entries of Windows are the memory windows of every
+ * PCI root that a requester sits below, in bus addresses. The kernel never
+ * hands out a device address inside them, because another device on the bus
+ * can claim such an address before it reaches the IOMMU. The kernel cannot
+ * find these windows itself, so a missing window is not caught. WindowCount
+ * may be 0 (a root without memory windows) and at most
+ * DMA_DOMAIN_MAX_WINDOWS. Each entry must be PciAddressMemory32 or
+ * PciAddressMemory64, have no attribute other than PCI_WINDOW_PREFETCHABLE,
+ * have a nonzero length, and must not wrap past the end of the address space
+ * on the bus or the CPU side. An entry equal in every field to an earlier one
+ * is refused. Unused entries must be 0.
  */
 typedef struct OSDmaDomainParameters {
-    uint32_t         Version;
-    uint32_t         Flags;
-    uuid_t           Host;
-    uint32_t         RequesterCount;
-    uint32_t         DeviceCount;
-    uint32_t         Reserved;
-    uint64_t         AddressLimit;
-    OSDmaRequester_t Requesters[DMA_DOMAIN_MAX_MEMBERS];
-    uuid_t           Devices[DMA_DOMAIN_MAX_MEMBERS];
+    uint32_t                Version;
+    uint32_t                Flags;
+    uuid_t                  Host;
+    uint32_t                RequesterCount;
+    uint32_t                DeviceCount;
+    uint32_t                WindowCount;
+    uint64_t                AddressLimit;
+    OSDmaRequester_t        Requesters[DMA_DOMAIN_MAX_MEMBERS];
+    uuid_t                  Devices[DMA_DOMAIN_MAX_MEMBERS];
+    struct PciAddressWindow Windows[DMA_DOMAIN_MAX_WINDOWS];
 } OSDmaDomainParameters_t;
 
 /**

@@ -145,8 +145,9 @@ X86MemoryMapSave(
 /**
  * @brief Gives the end of the first range of a range below 1 MiB.
  *
- * Below 1 MiB the class of a Reserved entry or a gap depends on the address
- * (__ClassOfReserved). So a range must not cross 0xA0000, 0xC0000 or 1 MiB.
+ * Below 1 MiB the class depends on the address (__ClassOfRange,
+ * __ClassOfReserved). So a range must not cross the end of page 0, 0xA0000,
+ * 0xC0000 or 1 MiB.
  *
  * @param base Start of the range.
  * @param end  End of the range so far, exclusive.
@@ -158,7 +159,9 @@ __LowMemoryRangeEnd(
     _In_ uint64_t base,
     _In_ uint64_t end)
 {
-    static const uint64_t boundaries[] = { __VGA_WINDOW_START, __VGA_WINDOW_END, __LOW_MEMORY_END };
+    static const uint64_t boundaries[] = {
+        X86_FIRMWARE_PAGE_END, __VGA_WINDOW_START, __VGA_WINDOW_END, __LOW_MEMORY_END
+    };
 
     // The boundaries are in increasing order, so the first one above base is
     // the nearest.
@@ -269,7 +272,8 @@ __ClassOfReserved(
  *
  * Reserved entries and gaps get their class from __ClassOfReserved. When the
  * saved map is partial, a gap may be a RAM entry that was left out, so it is
- * kernel RAM.
+ * kernel RAM. Page 0 is the exception to all of this: the kernel never uses
+ * it, so it is firmware RAM whatever the map says.
  *
  * @param range A range from __FirstRange.
  * @return The class of the range.
@@ -278,6 +282,12 @@ static enum FirmwareMemoryClass
 __ClassOfRange(
     _In_ const struct __MemoryRange* range)
 {
+    // Page 0 is never handed out, whatever its entry says
+    // (X86_FIRMWARE_PAGE_END). __LowMemoryRangeEnd ends a range there.
+    if (range->Start < X86_FIRMWARE_PAGE_END) {
+        return FirmwareMemoryClassFirmwareRam;
+    }
+
     if (range->Entry == NULL) {
         if (g_savedMapState == __MemoryMapPartial) {
             return FirmwareMemoryClassKernelRam;
@@ -363,8 +373,7 @@ __DescribeRange(
  * such a range: FirmwareMemoryMap refuses kernel RAM, and the device I/O
  * check refuses anything that is not device registers. The hook itself never
  * fails on x86. All ranges get the same flags, so there is no memory type
- * conflict to refuse, and the kernel's ACPICA layer, which only takes the
- * flags, keeps mapping every range it mapped before.
+ * conflict to refuse.
  *
  * Before the map is saved, and for a range that ends at the top of the 64-bit
  * address space, nothing is known about the range. It is answered as kernel

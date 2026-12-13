@@ -78,15 +78,6 @@ DeviceInterruptBusClose(
 }
 
 oserr_t
-DeviceInterruptBusReap(
-    _In_ uuid_t handle)
-{
-    // The driver process must have exited before the kernel removes its
-    // allocation. A missing reply alone does not allow cleanup.
-    return Syscall_InterruptReap(handle);
-}
-
-oserr_t
 DeviceInterruptMessageControllerResolve(
     _In_  const InterruptMessageControllerIdentity_t* query,
     _Out_ uuid_t*                                     idOut)

@@ -23,10 +23,10 @@ oserr_t
 Arm64AcpiReadGtdt(
     _InOut_ struct Arm64Platform* platform)
 {
-    ACPI_TABLE_HEADER* header;
-    ACPI_TABLE_GTDT*   table;
-    unsigned int       flags;
-    oserr_t            status;
+    const ACPI_TABLE_HEADER* header;
+    const ACPI_TABLE_GTDT*   table;
+    unsigned int             flags;
+    oserr_t                  status;
 
     // The scheduler only needs the per-CPU physical timer to start. We ignore
     // the MMIO counter blocks, the virtual and EL2 timers, and the watchdog
@@ -40,20 +40,17 @@ Arm64AcpiReadGtdt(
         return status;
     }
 
-    table = (ACPI_TABLE_GTDT*)header;
+    table = (const ACPI_TABLE_GTDT*)header;
     if (header->Revision < 2) {
-        status = OS_ENOTSUPPORTED;
-        goto exit;
+        return OS_ENOTSUPPORTED;
     }
 
     if (table->NonSecureEl1Interrupt < ARM64_GIC_PPI_BASE || table->NonSecureEl1Interrupt >= ARM64_GIC_SPI_BASE) {
-        status = OS_ENOTSUPPORTED;
-        goto exit;
+        return OS_ENOTSUPPORTED;
     }
 
     if (table->NonSecureEl1Flags & ACPI_GTDT_INTERRUPT_MODE) {
-        status = OS_ENOTSUPPORTED;
-        goto exit;
+        return OS_ENOTSUPPORTED;
     }
 
     // GTDT gives the absolute interrupt ID, where DT gives an index relative
@@ -67,8 +64,5 @@ Arm64AcpiReadGtdt(
 
     platform->TimerInterrupt = table->NonSecureEl1Interrupt;
     platform->TimerFlags = flags;
-
-exit:
-    AcpiPutTable(header);
-    return status;
+    return OS_EOK;
 }

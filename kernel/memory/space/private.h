@@ -40,8 +40,27 @@ struct MSRestrictedMapping {
 };
 
 /**
+ * @brief The source of a cloned allocation.
+ *
+ * A clone holds one reference on the allocation it was cloned from, so the
+ * owner cannot free that allocation while the clone maps its pages. The source
+ * can live in another context than the clone, and either context can be
+ * destroyed first. So the clone records where the source is instead of a
+ * pointer to it: the global handle ID of the source context and an address
+ * inside the source allocation. Handle IDs are never reused, and an allocation
+ * with a clone reference cannot be freed, so while the source context lives
+ * the allocation found at Address is the one the clone referenced.
+ * ContextID is UUID_INVALID when the allocation holds no source reference.
+ */
+struct MSCloneSource {
+    uuid_t  ContextID;
+    vaddr_t Address;
+};
+
+/**
  * @brief Tracked virtual allocation, released-page bitmap and clone references.
  * SHM records immutable limits and an independent reference for restricted maps.
+ * CloneSource names the allocation this one was cloned from, if any.
  */
 struct MSAllocation {
     element_t                  Header;
@@ -52,7 +71,7 @@ struct MSAllocation {
     bitmap_t                   Pages;
     unsigned int               Flags;
     int                        References;
-    struct MSAllocation*       CloneOf;
+    struct MSCloneSource       CloneSource;
     struct MSRestrictedMapping SHM;
 };
 
@@ -130,8 +149,12 @@ MSAllocationCreate(
  * @param context Memory-space context in which the allocation was made.
  * @param address First address to free. Must be aligned to a page boundary.
  * @param length Length to free, rounded up to the nearest page size.
- * @param clonedFrom Receives the initial allocation if this is a clone.
- *                   The caller must supply a pointer.
+ * @param cloneSourceOut Receives the source of the allocation when the whole
+ *                       allocation was freed and it was a clone. The caller
+ *                       then gives the source reference back with
+ *                       MSCloneSourceRelease once the clone's pages are no
+ *                       longer mapped. In every other case it receives no
+ *                       source (ContextID is UUID_INVALID).
  * @return OS_EOK if the allocation and all associated resources were freed.
  *         OS_EINCOMPLETE if only part of the allocation was freed.
  *         OS_ELINKS if linked allocations prevented the free.
@@ -141,7 +164,7 @@ MSAllocationFree(
     _In_  struct MSContext*     context,
     _In_  vaddr_t               address,
     _In_  size_t                length,
-    _Out_ struct MSAllocation** clonedFrom);
+    _Out_ struct MSCloneSource* cloneSourceOut);
 
 /**
  * @brief Looks up an existing allocation.
@@ -177,17 +200,41 @@ MSAllocationRelease(
     _In_ struct MSAllocation* allocation);
 
 /**
- * @brief
- * @param context
- * @param address
- * @param link
- * @return
+ * @brief Record the source of a clone in the clone's allocation.
+ * From then on the clone's allocation gives the source reference back when it
+ * is freed completely, or when its context is destroyed.
+ * @param context Context of the clone.
+ * @param address Address inside the clone's allocation.
+ * @param source Source context and address. The reference must already be held.
+ * @return OS_EOK, OS_EINVALPARAMS, or OS_ENOENT if no allocation is tracked
+ *         at address.
  */
 oserr_t
 MSAllocationLink(
-    _In_ struct MSContext*    context,
-    _In_ vaddr_t              address,
-    _In_ struct MSAllocation* link);
+    _In_ struct MSContext*           context,
+    _In_ vaddr_t                     address,
+    _In_ const struct MSCloneSource* source);
+
+/**
+ * @brief Give back the reference a clone holds on its source allocation.
+ *
+ * Takes a reference on the source context by its handle ID. If that fails,
+ * the source context is gone and so is the allocation, and nothing is left to
+ * give back. Otherwise the allocation at the recorded address loses one
+ * reference, and the context reference is released again.
+ * The caller must not hold the SyncObject of any context. The caller must not
+ * pass the source of a context that is being destroyed by the caller itself.
+ *
+ * @param source Source recorded for the clone. Nothing happens when its
+ *               ContextID is UUID_INVALID.
+ * @return OS_EOK when the reference was given back or nothing was left to give
+ *         back. OS_ENOENT if the source context lives but holds no allocation
+ *         with a clone reference at the address. Otherwise the error of the
+ *         context lookup.
+ */
+oserr_t
+MSCloneSourceRelease(
+    _In_ const struct MSCloneSource* source);
 
 /**
  * @brief

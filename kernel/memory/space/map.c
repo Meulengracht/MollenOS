@@ -630,6 +630,84 @@ __GetAndVerifyPhysicalMapping(
     return oserr;
 }
 
+// The mapping flags that choose the memory type of a page: cached RAM (neither
+// flag), uncached RAM (MAPPING_NOCACHE) or device registers (both flags).
+#define __MEMORY_TYPE_FLAGS (MAPPING_NOCACHE | MAPPING_DEVICE)
+
+/**
+ * @brief Read the memory type that a clone of the source pages must use.
+ *
+ * A clone maps the source's physical pages a second time. If the source pages
+ * are uncached, a cached clone would be wrong: a write through it leaves a
+ * dirty cache line, and when that line is evicted later it overwrites what was
+ * written through the uncached mapping. So the clone takes the memory type of
+ * uncached source pages. All source pages must have the same memory type,
+ * because one clone has one set of flags.
+ *
+ * @param sourceSpace Memory space that holds the source pages.
+ * @param address Page aligned virtual address of the first source page.
+ * @param pageCount Number of committed source pages.
+ * @param typeFlagsOut Receives the __MEMORY_TYPE_FLAGS of the source pages.
+ *                     Zero means cached RAM.
+ * @return OS_EOK, OS_ENOTSUPPORTED if the pages have different memory types,
+ *         or the error of the attribute lookup.
+ */
+static oserr_t
+__GetSourceMemoryType(
+    _In_  MemorySpace_t* sourceSpace,
+    _In_  vaddr_t        address,
+    _In_  int            pageCount,
+    _Out_ unsigned int*  typeFlagsOut)
+{
+    size_t       pageSize = GetMemorySpacePageSize();
+    unsigned int attributes;
+    unsigned int typeFlags = 0;
+    int          pagesRetrieved;
+    oserr_t      oserr;
+    int          i;
+
+    for (i = 0; i < pageCount; i++) {
+        oserr = ArchMmuGetPageAttributes(
+            sourceSpace,
+            address + ((vaddr_t)i * pageSize),
+            1,
+            &attributes,
+            &pagesRetrieved
+        );
+        if (oserr != OS_EOK) {
+            ERROR("__GetSourceMemoryType: ArchMmuGetPageAttributes 0x%" PRIxIN " failed: %u",
+                  address + ((vaddr_t)i * pageSize), oserr);
+            return oserr;
+        }
+        if (pagesRetrieved != 1) {
+            ERROR("__GetSourceMemoryType: no attributes for 0x%" PRIxIN, address + ((vaddr_t)i * pageSize));
+            return OS_ENOENT;
+        }
+
+        if (i == 0) {
+            typeFlags = attributes & __MEMORY_TYPE_FLAGS;
+        } else if ((attributes & __MEMORY_TYPE_FLAGS) != typeFlags) {
+            ERROR("__GetSourceMemoryType: 0x%" PRIxIN " has memory type 0x%x, the first page has 0x%x",
+                  address + ((vaddr_t)i * pageSize), attributes & __MEMORY_TYPE_FLAGS, typeFlags);
+            return OS_ENOTSUPPORTED;
+        }
+    }
+
+    *typeFlagsOut = typeFlags;
+    return OS_EOK;
+}
+
+// Who gives back the reference a clone takes on its source allocation.
+enum __CloneReference {
+    // The source has no tracked allocation (kernel memory). No reference.
+    __CloneReferenceNone,
+    // __CloneMapping holds the reference. It gives it back on failure.
+    __CloneReferenceHeld,
+    // The clone's allocation records the source. Freeing that allocation
+    // completely, or destroying its context, gives the reference back.
+    __CloneReferenceLinked
+};
+
 static oserr_t
 __CloneMapping(
     _In_        MemorySpace_t* sourceSpace,
@@ -652,6 +730,13 @@ __CloneMapping(
     struct MSAllocation* restricted;
     struct MemorySpaceMapOptions options;
     bool                 allowFreedPages;
+    unsigned int         sourceTypeFlags;
+    unsigned int         cloneFlags;
+    struct MSCloneSource cloneSource = { .ContextID = UUID_INVALID };
+    struct MSCloneSource freedSource;
+    enum __CloneReference cloneReference = __CloneReferenceNone;
+    oserr_t              cleanupStatus;
+    oserr_t              recordStatus;
 
     TRACE("MemorySpaceCloneMapping(sourceSpace=0x%" PRIxIN ", destinationSpace=0x%" PRIxIN
           ", sourceAddress=0x%" PRIxIN ", length=0x%" PRIxIN ", memoryFlags=0x%x)",
@@ -714,9 +799,16 @@ __CloneMapping(
         return oserr;
     }
 
-    // Increase the source allocation's reference count before cloning. Allocations
-    // outside process memory may be untracked, so sourceAllocation can be NULL.
+    // Increase the source allocation's reference count before cloning, so its
+    // owner cannot free the pages while the clone maps them. Allocations outside
+    // process memory are untracked, so sourceAllocation can be NULL. The source
+    // is remembered by context ID and address, see struct MSCloneSource.
     sourceAllocation = MSAllocationAcquire(__MSContextGet(sourceSpace), sourceAddress);
+    if (sourceAllocation != NULL) {
+        cloneSource.ContextID = sourceSpace->GroupGlobalHandleID;
+        cloneSource.Address = sourceAddress;
+        cloneReference = __CloneReferenceHeld;
+    }
     // Translate page starts. The MMU preserves the first address's byte offset,
     // which would otherwise become page-table attribute bits when installed.
     oserr = __GetAndVerifyPhysicalMapping(
@@ -728,6 +820,23 @@ __CloneMapping(
     );
     if (oserr != OS_EOK) {
         goto exit;
+    }
+
+    // Uncached source pages give their memory type to the clone, whatever the
+    // caller asked for. For cached source pages the caller's flags are kept.
+    oserr = __GetSourceMemoryType(
+        sourceSpace,
+        sourceAddress - pageOffset,
+        pagesRetrieved,
+        &sourceTypeFlags
+    );
+    if (oserr != OS_EOK) {
+        goto exit;
+    }
+
+    cloneFlags = memoryFlags;
+    if (sourceTypeFlags & MAPPING_NOCACHE) {
+        cloneFlags = (memoryFlags & ~__MEMORY_TYPE_FLAGS) | sourceTypeFlags;
     }
 
     oserr = __AllocateVirtualMemory(
@@ -749,9 +858,27 @@ __CloneMapping(
     // same address, so callers never add the page offset themselves.
     *destinationAddress = virtualBase + pageOffset;
 
-    // Link the source and destination allocations.
-    if (sourceAllocation) {
-        MSAllocationLink(__MSContextGet(destinationSpace), virtualBase, sourceAllocation);
+    // Hand the source reference to the clone's allocation. Only process
+    // placements create an allocation record. A clone in kernel memory or at
+    // a fixed address has none, so the reference stays with the source until
+    // its context is destroyed. That keeps the source owner from unmapping
+    // pages that such a clone still maps. It does not keep the frames alive
+    // when the source process ends: the frames are freed with its page
+    // tables. The kernel user of the clone must remove it before then, as the
+    // interrupt layer does (InterruptReleaseProcess, called from
+    // MemorySpaceDelete). A clone into another process has no such step yet.
+    if (cloneReference == __CloneReferenceHeld) {
+        oserr = MSAllocationLink(__MSContextGet(destinationSpace), virtualBase, &cloneSource);
+        if (oserr == OS_EOK) {
+            cloneReference = __CloneReferenceLinked;
+        } else if (oserr == OS_ENOENT) {
+            TRACE("MemorySpaceCloneMapping: no allocation record at 0x%" PRIxIN ", source reference kept",
+                  virtualBase);
+            oserr = OS_EOK;
+        } else {
+            ERROR("MemorySpaceCloneMapping: MSAllocationLink 0x%" PRIxIN " failed: %u", virtualBase, oserr);
+            goto exit;
+        }
     }
 
     oserr = __CommitMapping(
@@ -759,7 +886,7 @@ __CloneMapping(
         virtualBase,
         &pages[0],
         pagesRetrieved,
-        memoryFlags | MAPPING_PERSISTENT | MAPPING_COMMIT
+        cloneFlags | MAPPING_PERSISTENT | MAPPING_COMMIT
     );
 
 exit:
@@ -769,14 +896,41 @@ exit:
 
     if (oserr != OS_EOK) {
         // virtualBase stays 0 until the destination range has been allocated.
-        if (sourceAllocation && virtualBase) {
-            struct MSAllocation* originalMapping;
-            (void)MSAllocationFree(
+        // A failed commit has already cleared the pages it mapped. Remove the
+        // allocation record of a process placement, then the virtual range.
+        recordStatus = OS_EOK;
+        if (virtualBase != 0 && __VMTYPE(placementFlags) == MAPPING_VIRTUAL_PROCESS) {
+            recordStatus = MSAllocationFree(
                 __MSContextGet(destinationSpace),
                 virtualBase,
                 mappingLength,
-                &originalMapping
+                &freedSource
             );
+            if (recordStatus != OS_EOK) {
+                // The record, its virtual range and its source reference stay
+                // until the destination context is destroyed.
+                ERROR("MemorySpaceCloneMapping: MSAllocationFree 0x%" PRIxIN " failed during rollback: %u",
+                      virtualBase, recordStatus);
+            } else {
+                // A linked reference comes back with the freed record. It
+                // must be given back here and nowhere else.
+                cleanupStatus = MSCloneSourceRelease(&freedSource);
+                if (cleanupStatus != OS_EOK) {
+                    ERROR("MemorySpaceCloneMapping: MSCloneSourceRelease failed during rollback: %u",
+                          cleanupStatus);
+                }
+            }
+        }
+        if (virtualBase != 0 && recordStatus == OS_EOK) {
+            __FreeVirtualMemory(destinationSpace, virtualBase, mappingLength, memoryFlags, placementFlags);
+        }
+
+        // A reference that was never linked is still held here.
+        if (cloneReference == __CloneReferenceHeld) {
+            cleanupStatus = MSCloneSourceRelease(&cloneSource);
+            if (cleanupStatus != OS_EOK) {
+                ERROR("MemorySpaceCloneMapping: MSCloneSourceRelease failed during rollback: %u", cleanupStatus);
+            }
         }
     }
 

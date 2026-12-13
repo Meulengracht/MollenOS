@@ -21,8 +21,8 @@
  * static tables.
  */
 
-#include <acpiinterface.h>
-#include <acpi_tables.h>
+#include <firmware/acpi/acpi.h>
+#include <firmware/acpi/tables.h>
 #include <interrupts/interrupts.h>
 
 // An interrupt that "conforms to the bus" is the SCI when it is the FADT's

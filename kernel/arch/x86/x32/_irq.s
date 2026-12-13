@@ -26,6 +26,8 @@ global _exception_common
 global _irq_common
 global _syscall_entry
 global ___wbinvd
+global ___mfence
+global ___clflush
 global ___cli
 global ___sti
 global ___hlt
@@ -94,6 +96,20 @@ extern _SyscallHandle
 ; Flushes the internal cpu caches
 ___wbinvd:
     wbinvd
+    ret
+
+; void __mfence(void)
+; Waits until every earlier load and store is done
+___mfence:
+    mfence
+    ret
+
+; void __clflush([esp + 4] const void* address)
+; Writes the cache line that holds the address back to memory and drops it
+; from every cache
+___clflush:
+    mov eax, [esp + 4]
+    clflush [eax]
     ret
 
 ; void __cli(void)

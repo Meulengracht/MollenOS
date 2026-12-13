@@ -52,10 +52,20 @@ extern void memory_paging_init(uintptr_t pda, paddr_t stackPhysicalBase, vaddr_t
 extern uintptr_t g_kernelcr3;
 extern uintptr_t g_kernelpd;
 
-// x86 uses a cached 2 MiB device pool below 4 GiB, aligned to its full size.
+// x86 uses a cached device pool below 4 GiB, aligned to its full size.
 // Placing it under 4 GiB keeps it reachable by 32-bit PCI devices, and x86
 // hardware keeps DMA accesses coherent with CPU caches.
+//
+// On AMD64 the pool is 16 MiB, the size AArch64 uses. Each IOMMU unit takes
+// a 2 MiB pool for its tables from it, so a 2 MiB device pool would be used
+// up by one unit and leave nothing for SHM device buffers and bounce buffers
+// (docs/iommu-patch-5b.md, D4). On i386 the pool stays at 2 MiB, so a 32-bit
+// machine with little RAM does not give up more of it.
+#if defined(__amd64__)
+#define X86_DEVICE_POOL_SIZE 0x1000000
+#else
 #define X86_DEVICE_POOL_SIZE 0x200000
+#endif
 
 // Boot-CPU state. Save the first selection so repeated calls return the same pool.
 static PlatformDevicePool_t g_devicePool;
@@ -121,6 +131,9 @@ MmuGetMemoryConfiguration(
 #if defined(__amd64__)
     configuration->MemoryMasks[configuration->MemoryMaskCount++] = MEMORY_MASK_64BIT;
 #endif
+
+    // Page 0 stays with the firmware (X86_FIRMWARE_PAGE_END).
+    configuration->FirstAllocatableAddress = (paddr_t)X86_FIRMWARE_PAGE_END;
 }
 
 oserr_t

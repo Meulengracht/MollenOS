@@ -24,6 +24,7 @@
 #include <handles/handle.h>
 #include "private.h"
 #include <heap.h>
+#include <interrupts/group.h>
 #include <string.h>
 
 // These tests exercise shared memory-group data and memory-space cleanup with
@@ -48,6 +49,8 @@ struct __TestHandle {
  * FailHandle and FailAcquire apply only to their selected resource types.
  * CurrentHandle selects the simulated running space. SkipFree lets a test use
  * a stack allocation record while still checking that cleanup tries to free it.
+ * InterruptReleaseCalls, ReleasedProcess and DestroyCallsAtRelease record the
+ * call to the interrupt layer, and how many page tables were destroyed by then.
  */
 static struct __TestContext {
     int                MutexConstructCalls;
@@ -70,6 +73,9 @@ static struct __TestContext {
     int                VirtualSpaceDestroyCalls;
     int                LiveAllocations;
     uuid_t             CurrentHandle;
+    int                InterruptReleaseCalls;
+    uuid_t             ReleasedProcess;
+    int                DestroyCallsAtRelease;
 } g_testContext;
 
 int Setup(void** state) {
@@ -226,6 +232,47 @@ __TestGroupLifetime(
     assert_int_equal(DestroyHandle(siblingHandle), OS_EOK);
     assert_int_equal(g_testContext.Handles[groupGlobalHandleID].References, 0);
     assert_int_equal(g_testContext.VirtualSpaceDestroyCalls, 3);
+    assert_int_equal(g_testContext.LiveAllocations, 0);
+
+    // Thread spaces do not release the interrupts of the process. The root
+    // does, once, after both thread spaces and before its own page tables.
+    assert_int_equal(g_testContext.InterruptReleaseCalls, 1);
+    assert_int_equal(g_testContext.ReleasedProcess, groupGlobalHandleID);
+    assert_int_equal(g_testContext.DestroyCallsAtRelease, 2);
+}
+
+// The interrupt layer must let go of the process before the root's page
+// tables, which hold the process's frames, are destroyed. A space without a
+// process context (a kernel space) has nothing to release there.
+static void
+__TestInterruptRelease(
+    _In_ void** state)
+{
+    uuid_t root;
+    uuid_t rootSecurityGroupID;
+    uuid_t kernel;
+    uuid_t kernelSecurityGroupID;
+
+    (void)state;
+    assert_int_equal(CreateMemorySpace(
+        MEMORY_SPACE_APPLICATION,
+        &root,
+        &rootSecurityGroupID
+    ), OS_EOK);
+    assert_int_equal(DestroyHandle(root), OS_EOK);
+    assert_int_equal(g_testContext.InterruptReleaseCalls, 1);
+    assert_int_equal(g_testContext.ReleasedProcess, rootSecurityGroupID);
+    assert_int_equal(g_testContext.DestroyCallsAtRelease, 0);
+    assert_int_equal(g_testContext.VirtualSpaceDestroyCalls, 1);
+
+    assert_int_equal(CreateMemorySpace(
+        MEMORY_SPACE_INHERIT,
+        &kernel,
+        &kernelSecurityGroupID
+    ), OS_EOK);
+    assert_int_equal(DestroyHandle(kernel), OS_EOK);
+    assert_int_equal(g_testContext.InterruptReleaseCalls, 1);
+    assert_int_equal(g_testContext.VirtualSpaceDestroyCalls, 2);
     assert_int_equal(g_testContext.LiveAllocations, 0);
 }
 
@@ -487,6 +534,7 @@ int main(void)
             cmocka_unit_test_setup(TestMSContextAddAllocation_Happy, SetupTest),
             cmocka_unit_test_setup(TestMSContextDelete_Happy, SetupTest),
             cmocka_unit_test_setup(__TestGroupLifetime, SetupTest),
+            cmocka_unit_test_setup(__TestInterruptRelease, SetupTest),
             cmocka_unit_test_setup(__TestRetainedGroup, SetupTest),
             cmocka_unit_test_setup(__TestKernelSpace, SetupTest),
             cmocka_unit_test_setup(__TestGroupAllocationFailure, SetupTest),
@@ -726,6 +774,17 @@ ReleaseGlobalHandle(
     return __ReleaseTestHandle(globalHandleID);
 }
 
+// No allocation in these tests is a clone. Giving clone sources back is
+// tested with the real handle table in testing/shm_restricted_test.c.
+oserr_t
+MSCloneSourceRelease(
+    _In_ const struct MSCloneSource* source)
+{
+    (void)source;
+    fail_msg("Unexpected clone source release");
+    return OS_EUNKNOWN;
+}
+
 MemorySpace_t*
 GetDomainMemorySpace(void)
 {
@@ -772,4 +831,17 @@ MmuDestroyVirtualSpace(
     (void)memorySpace;
     g_testContext.VirtualSpaceDestroyCalls++;
     return OS_EOK;
+}
+
+void
+InterruptReleaseProcess(
+    _In_ uuid_t process)
+{
+    // The process context must still exist, as the interrupt layer keys its
+    // records by its ID.
+    assert_true(g_testContext.Handles[process].References > 0);
+    assert_int_equal(g_testContext.Handles[process].Type, HandleTypeMSContext);
+    g_testContext.InterruptReleaseCalls++;
+    g_testContext.ReleasedProcess = process;
+    g_testContext.DestroyCallsAtRelease = g_testContext.VirtualSpaceDestroyCalls;
 }

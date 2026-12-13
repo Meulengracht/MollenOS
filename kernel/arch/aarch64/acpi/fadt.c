@@ -22,9 +22,9 @@ oserr_t
 Arm64AcpiReadFadt(
     _InOut_ struct Arm64Platform* platform)
 {
-    ACPI_TABLE_HEADER* header;
-    ACPI_TABLE_FADT*   table;
-    oserr_t            status;
+    const ACPI_TABLE_HEADER* header;
+    const ACPI_TABLE_FADT*   table;
+    oserr_t                  status;
 
     // The ARM boot flags and the minor revision were both added in FADT 5.1.
     // So the table must be long enough to hold them before we read either
@@ -39,15 +39,13 @@ Arm64AcpiReadFadt(
         return status;
     }
 
-    table = (ACPI_TABLE_FADT*)header;
+    table = (const ACPI_TABLE_FADT*)header;
     if (header->Revision < 5 || (header->Revision == 5 && table->MinorRevision < 1)) {
-        status = OS_ENOTSUPPORTED;
-        goto exit;
+        return OS_ENOTSUPPORTED;
     }
 
     if (!(table->Flags & ACPI_FADT_HW_REDUCED) || !(table->ArmBootFlags & ACPI_FADT_PSCI_COMPLIANT)) {
-        status = OS_ENOTSUPPORTED;
-        goto exit;
+        return OS_ENOTSUPPORTED;
     }
 
     // There is no fallback to the ARM parking protocol. Every secondary CPU
@@ -56,8 +54,5 @@ Arm64AcpiReadFadt(
     // we were entered at, or from the CPU model. Nothing calls PSCI here.
     // Secondary CPUs are started later, once interrupts and timers are up.
     platform->PsciConduit = (table->ArmBootFlags & ACPI_FADT_PSCI_USE_HVC) ? VBOOT_PSCI_HVC : VBOOT_PSCI_SMC;
-
-exit:
-    AcpiPutTable(header);
-    return status;
+    return OS_EOK;
 }

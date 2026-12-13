@@ -31,7 +31,7 @@
 // Flags that can be used when requesting virtual memory
 #define MEMORY_COMMIT        0x00000001U                  // If commit is not passed, memory will only be reserved.
 #define MEMORY_CLEAN         0x00000002U                  // Memory should be cleaned
-#define MEMORY_UNCHACHEABLE  0x00000004U                  // Memory must not be cached
+#define MEMORY_UNCHACHEABLE  0x00000004U                  // Memory is uncachable
 #define MEMORY_CLONE         0x00000008U                  // Clone the memory mapping passed in as hint
 #define MEMORY_FIXED         0x00000010U                  // Use the value provided in Hint
 #define MEMORY_STACK         0x00000020U                  // Memory is used as a stack, and should grow downwards
