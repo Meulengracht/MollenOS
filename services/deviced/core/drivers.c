@@ -347,6 +347,13 @@ DmDriverFind(
     TRACE("DmDriverFind: selected driver %u for device %u with score %u",
           selected->Id, deviceId, best);
 
+    // An ACPI device is matched by its _HID or a _CID, so the log says which
+    // driver took it. The first name of the list is the _HID.
+    if (identification->Kind == DriverIdentityAcpi) {
+        DEBUG("DmDriverFind: ACPI device %u (%s) goes to %ms, matched by ID %u of its list",
+              deviceId, identification->FirmwareIds, selected->Path, best);
+    }
+
     // A driver that could not be started will never take the device. Queueing
     // it would leave the device waiting for good.
     if (selected->State == DmDriverState_FAILED) {

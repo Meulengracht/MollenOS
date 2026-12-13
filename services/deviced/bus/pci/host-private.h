@@ -24,7 +24,7 @@
 #include <bus/pci/host.h>
 #include <bus/pci/publish.h>
 #include <ddk/io.h>
-#include <ddk/pci/acpi.h>
+#include <os/types/acpi_pci.h>
 #include <ds/list.h>
 
 struct PciDevice;
@@ -314,6 +314,22 @@ PciFindDevice(
     _In_ unsigned int bus,
     _In_ unsigned int slot,
     _In_ unsigned int function);
+
+/**
+ * @brief Finds the registered host whose segment and bus range hold a bus.
+ * Call it while holding the PCI critical section, and use the host only
+ * until the critical section is left.
+ *
+ * @param segment PCI segment of the bus.
+ * @param bus PCI bus number.
+ * @return The host, or NULL when no registered host covers the bus, or when
+ *         the host that covers it is being torn down or has lost its
+ *         configuration access.
+ */
+__EXTERN PciHost_t*
+PciFindHost(
+    _In_ unsigned int segment,
+    _In_ unsigned int bus);
 
 /**
  * @brief Lock the PCI critical section before accessing shared host or device data.

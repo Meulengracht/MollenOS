@@ -14,14 +14,16 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * PCI host discovery through ACPI. The kernel reports each PCI root bridge
- * of the ACPI namespace. The MCFG table says where the ECAM window of each
- * root is. A root without an ECAM window falls back to the legacy
- * configuration ports, on builds that have them.
+ * PCI host discovery through ACPI. The side that runs the AML interpreter
+ * (PciAcpiQuery) reports each PCI root bridge of the ACPI namespace. The
+ * MCFG table says where the ECAM window of each root is. A root without an
+ * ECAM window falls back to the legacy configuration ports, on builds that
+ * have them.
  */
 
 #include <ddk/acpi.h>
 #include <ddk/pci/mcfg.h>
+#include <bus/pci/acpi-query.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 
@@ -63,7 +65,7 @@ PciDiscoverAcpiHosts(void)
     }
 
     for (query.Index = 0; ; query.Index++) {
-        status = AcpiQueryPci(&query, &result);
+        status = PciAcpiQuery(&query, &result);
         if (status == OS_ENOENT) {
             break;
         }

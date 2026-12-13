@@ -167,6 +167,115 @@ PciWrite8(
     __PciWrite(Io, Bus, Device, Function, Register, Value, 1);
 }
 
+/**
+ * Which way one access of PciConfigRead or PciConfigWrite goes.
+ */
+enum __PciConfigDirection {
+    __PciConfigDirectionRead,
+    __PciConfigDirectionWrite
+};
+
+/**
+ * @brief Does one access through the registered host that covers the bus.
+ *
+ * The caller has no host. The AML thread is one such caller, and it runs
+ * next to the PCI code, which can destroy a host (PciHostDestroy, for
+ * example while startup is retried). The lookup and the access therefore
+ * both run inside the PCI critical section. PciHostDestroy tears a host down
+ * and takes it off the list inside the same critical section, so the host
+ * stays valid until the access is done. This does not depend on deviced
+ * running one execution unit.
+ *
+ * Holding the critical section here can't deadlock:
+ *   - Nothing holds it while it waits for the AML thread. PciAcpiQuery is
+ *     only called by the bus scan, discovery and PciHostLoadAcpiRoot, which
+ *     run outside of it.
+ *   - The ECAM accessor is one load or store and never waits.
+ *   - The legacy accessor takes the lock of its port pair, which is never
+ *     held while the critical section is taken.
+ *
+ * @return OS_EOK. OS_ENOENT when no registered host covers the bus.
+ *         OS_EINVALPARAMS for a slot, function, width or alignment PCI does
+ *         not have. OS_ENOTSUPPORTED for a register the host can't reach,
+ *         such as one above 255 on a host without extended configuration
+ *         space.
+ */
+static oserr_t
+__PciConfigAccess(
+    _In_    unsigned int              segment,
+    _In_    unsigned int              bus,
+    _In_    unsigned int              slot,
+    _In_    unsigned int              function,
+    _In_    size_t                    reg,
+    _In_    size_t                    width,
+    _InOut_ size_t*                   value,
+    _In_    enum __PciConfigDirection direction)
+{
+    PciHost_t* host;
+    size_t     limit;
+
+    if (slot >= PCI_DEVICES_PER_BUS || function >= PCI_FUNCTIONS_PER_DEVICE ||
+        (width != 1 && width != 2 && width != 4) || (reg & (width - 1)) != 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    PciCriticalSectionEnter();
+    host = PciFindHost(segment, bus);
+    if (host == NULL) {
+        PciCriticalSectionLeave();
+        return OS_ENOENT;
+    }
+
+    // Refuse what the host can't reach instead of cutting the register off,
+    // which would read or write another register.
+    limit = host->IsExtended ? PCI_EXPRESS_CONFIG_SPACE_SIZE : PCI_CONFIG_SPACE_SIZE;
+    if (reg >= limit || width > limit - reg) {
+        PciCriticalSectionLeave();
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (direction == __PciConfigDirectionWrite) {
+        host->Operations->Write(host, bus, slot, function, reg, *value, width);
+    } else {
+        *value = host->Operations->Read(host, bus, slot, function, reg, width);
+    }
+    PciCriticalSectionLeave();
+    return OS_EOK;
+}
+
+oserr_t
+PciConfigRead(
+    _In_  unsigned int segment,
+    _In_  unsigned int bus,
+    _In_  unsigned int slot,
+    _In_  unsigned int function,
+    _In_  size_t       reg,
+    _In_  size_t       width,
+    _Out_ size_t*      valueOut)
+{
+    size_t  value = 0;
+    oserr_t status;
+
+    status = __PciConfigAccess(segment, bus, slot, function, reg, width, &value, __PciConfigDirectionRead);
+    if (status == OS_EOK) {
+        *valueOut = value;
+    }
+    return status;
+}
+
+oserr_t
+PciConfigWrite(
+    _In_ unsigned int segment,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t       reg,
+    _In_ size_t       width,
+    _In_ size_t       value)
+{
+    return __PciConfigAccess(segment, bus, slot, function, reg, width, &value, __PciConfigDirectionWrite);
+}
+
 uint32_t
 PciDeviceRead(
     _In_ PciDevice_t* Device,

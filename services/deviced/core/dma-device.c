@@ -55,7 +55,16 @@ DmDeviceDescribeDma(
     // The active request keeps the device and its bus state alive while
     // DescribeDma runs. This does not prepare hardware or take a DMA lease.
     // descriptionOut is only written if the callback succeeds.
+    // OS_ENOTSUPPORTED means the device has no DMA route, the same answer as
+    // a bus without the callback. Each bus logs why when it decides that (the
+    // ACPI bus once per device, at trace level, with a summary line), so it
+    // is no failure here. Every other status is.
     status = operations->DescribeDma(device->Bus.Context, &description);
+    if (status == OS_ENOTSUPPORTED) {
+        TRACE("DmDeviceDescribeDma: device %u has no DMA route", deviceId);
+        DmDeviceRequestRelease(device);
+        return status;
+    }
     if (status != OS_EOK) {
         WARNING("DmDeviceDescribeDma: DescribeDma device %u failed: %u", deviceId, status);
         DmDeviceRequestRelease(device);

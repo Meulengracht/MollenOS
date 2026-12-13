@@ -19,6 +19,12 @@
  * The fixed devices of a PC. No bus reports them, so the device manager
  * registers them itself, as a step of device startup (LegacyEnumerate). The
  * PS/2 keyboard and mouse controller is the only one registered today.
+ *
+ * The ACPI device bus binds the PS/2 driver to the keyboard and mouse
+ * devices of the namespace. This file registers the controller only when the
+ * namespace lists neither (D27 of docs/acpi-device-bus-design.md), so the
+ * driver never gets it twice. Only builds with legacy PCI run this step
+ * (main.c), and all of them have ACPI.
  */
 
 //#define __TRACE
@@ -32,6 +38,7 @@
 
 #include <bus/legacy/fixed.h>
 #include <devices.h>
+#include <bus/acpi/bus.h>
 
 // Class and subclass of a fixed device. Drivers match a fixed device by its
 // vendor and product ID, so both hold a value no PCI class uses.
@@ -50,6 +57,11 @@ enum __LegacyStartup {
 };
 
 static enum __LegacyStartup g_legacyStartup = __LegacyStartupPending;
+
+// The ACPI IDs of the PS/2 driver (modules/input/ps2/ps2.yaml). A namespace
+// device with one of them is bound to the driver through the ACPI device
+// bus. Keep both lists the same.
+static const char* const g_ps2AcpiIds[] = { "PNP0303", "PNP0F13" };
 
 // Registers a fixed device. On success the registry owns the description and
 // its strings. On failure they still belong to the caller.
@@ -141,6 +153,21 @@ LegacyEnumerate(
     __DmStartupFromStatus(OS_EOK, result);
     if (g_legacyStartup == __LegacyStartupDone) {
         return;
+    }
+
+    // The namespace decides first. The ACPI device bus runs before this
+    // step, and tells when it has not walked the namespace yet.
+    switch (AcpiBusListsId(g_ps2AcpiIds, SIZEOF_ARRAY(g_ps2AcpiIds))) {
+        case AcpiBusIdNotKnownYet:
+            __DmStartupRetryResult(OS_EBUSY, result);
+            TRACE("LegacyEnumerate: the ACPI device bus has not walked the namespace yet");
+            return;
+        case AcpiBusIdListed:
+            g_legacyStartup = __LegacyStartupDone;
+            DEBUG("LegacyEnumerate: the ACPI namespace lists the PS/2 controller, it is bound through the ACPI device bus");
+            return;
+        case AcpiBusIdNotListed:
+            break;
     }
 
     // The ACPI boot flags say whether the machine has an 8042 controller. A

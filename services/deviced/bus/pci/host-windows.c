@@ -21,9 +21,10 @@
  * in host-private.h.
  */
 
+#include <bus/pci/acpi-query.h>
 #include <bus/pci/host-private.h>
 #include <firmware/bindings/pci.h>
-#include <ddk/pci/acpi.h>
+#include <os/types/acpi_pci.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
 
@@ -55,7 +56,7 @@ PciHostLoadAcpiRoot(
     for (uint32_t i = 0; i < root->WindowCount; i++) {
         query.Index = i;
 
-        status = AcpiQueryPci(&query, &result);
+        status = PciAcpiQuery(&query, &result);
         if (status != OS_EOK) {
             ERROR("PciHostLoadAcpiRoot: root %u window %u query failed (%u)", root->Id, i, status);
             free(windows);

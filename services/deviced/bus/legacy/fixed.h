@@ -40,10 +40,14 @@
  * The only such device is the PS/2 keyboard and mouse controller. It is
  * registered when ACPI is unavailable, when the ACPI boot flags are all zero,
  * or when they have the 8042 flag. A controller that cannot be registered is
- * logged and the system starts without it.
+ * logged and the system starts without it. Where deviced runs the AML
+ * interpreter, this step runs after the ACPI device bus, and registers
+ * nothing when the namespace lists a PS/2 keyboard or mouse device, which
+ * the bus binds to the driver instead (D27).
  *
  * @param result Receives DmStartupRetry while the ACPI status cannot be read
- *               yet, and DmStartupComplete otherwise.
+ *               yet or the ACPI device bus has not walked the namespace, and
+ *               DmStartupComplete otherwise.
  */
 __EXTERN void
 LegacyEnumerate(

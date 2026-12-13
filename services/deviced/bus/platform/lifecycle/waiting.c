@@ -124,9 +124,9 @@ PlatformWaitingReport(
 
         waiting++;
         memset(&identification, 0, sizeof(identification));
-        identification.IsPlatform = 1;
-        identification.Compatibles = compatibles;
-        identification.CompatibleLength = entry->Firmware.CompatibleLength;
+        identification.Kind = DriverIdentityPlatform;
+        identification.FirmwareIds = compatibles;
+        identification.FirmwareIdLength = entry->Firmware.CompatibleLength;
         if (!DmDriverAnyMatches(&identification)) {
             continue;
         }

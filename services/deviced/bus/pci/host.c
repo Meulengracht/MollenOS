@@ -121,6 +121,32 @@ PciFindDevice(
     return NULL;
 }
 
+PciHost_t*
+PciFindHost(
+    _In_ unsigned int segment,
+    _In_ unsigned int bus)
+{
+    PciHost_t* host;
+
+    // A host is listed in g_pciRoots from the end of PciHostRegister until
+    // the end of PciHostDestroy, both inside the critical section. A host
+    // that teardown has started on, or whose configuration access teardown
+    // has already released, is skipped. A failed teardown can leave such a
+    // host listed.
+    foreach (element, &g_pciRoots) {
+        host = ((PciDevice_t*)element->value)->Host;
+        if (host->Identification.Segment != segment ||
+            bus < host->Identification.BusStart || bus > host->Identification.BusEnd) {
+            continue;
+        }
+        if (host->Status.State == PciHostRemoving || host->Operations == NULL || !host->IoAcquired) {
+            return NULL;
+        }
+        return host;
+    }
+    return NULL;
+}
+
 static oserr_t
 __PciDestroyDevice(
     _In_ PciDevice_t* device)

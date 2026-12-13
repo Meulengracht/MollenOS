@@ -33,5 +33,8 @@ target_link_libraries(deviced PRIVATE
     deviced-rp1
     deviced-platform
 )
+if (VALI_BUILD_FEATURE_ACPI)
+    target_link_libraries(deviced PRIVATE deviced-acpi deviced-acpi-bus libacpi-user)
+endif ()
 add_dependencies(deviced service_servers contract_clients)
 deploy_file_to_initrd(deviced "services" deviced.yaml)

@@ -25,11 +25,15 @@
 #include <os/types/device.h>
 #include <dma-types.h>
 
+// The structure a registered description starts: Device_t, BusDevice_t,
+// UsbDevice_t, PlatformDevice_t or AcpiDevice_t. The kind also picks the
+// variant the description travels as to a driver.
 typedef enum DmDeviceDescriptionKind {
     DmDeviceDescriptionGeneric,
     DmDeviceDescriptionBus,
     DmDeviceDescriptionUsb,
-    DmDeviceDescriptionPlatform
+    DmDeviceDescriptionPlatform,
+    DmDeviceDescriptionAcpi
 } DmDeviceDescriptionKind_t;
 
 typedef struct DmDeviceBusOperations {

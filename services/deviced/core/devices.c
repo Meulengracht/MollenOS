@@ -26,6 +26,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <devices.h>
+#include <ddk/devices/acpi.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/resources.h>
 #include <ddk/convert.h>
@@ -119,6 +120,26 @@ DmDevicesDriverLinks(
     usched_mtx_unlock(&g_dmDevicesLock);
 }
 
+// The protocol kind of a registered description. The registry keeps the kind
+// of each description, so the variant sent to a driver never depends on the
+// description's size.
+static enum DeviceDescriptionKind
+__DescriptionKind(
+    _In_ DmDeviceDescriptionKind_t kind)
+{
+    switch (kind) {
+        case DmDeviceDescriptionGeneric:  return DeviceDescriptionBase;
+        case DmDeviceDescriptionBus:      return DeviceDescriptionBus;
+        case DmDeviceDescriptionUsb:      return DeviceDescriptionUsb;
+        case DmDeviceDescriptionPlatform: return DeviceDescriptionPlatform;
+        case DmDeviceDescriptionAcpi:     return DeviceDescriptionAcpi;
+    }
+    // __ValidDeviceRegistration refuses other kinds, so this is not reached.
+    // The base kind fails the length check of to_sys_device_kind for every
+    // larger description.
+    return DeviceDescriptionBase;
+}
+
 oserr_t
 DmDevicesRegister(
     _In_ uint64_t principal,
@@ -159,10 +180,10 @@ DmDevicesRegister(
         return OS_EEXISTS;
     }
 
-    status = to_sys_device(device->Device, &protoDevice);
+    status = to_sys_device_kind(device->Device, __DescriptionKind(device->Kind), &protoDevice);
     if (status != OS_EOK) {
-        ERROR("DmDevicesRegister: failed to serialize device %u for driver %u: %u",
-              deviceId, driverHandle, status);
+        ERROR("DmDevicesRegister: failed to serialize device %u (kind %i) for driver %u: %u",
+              deviceId, device->Kind, driverHandle, status);
         device->State = DmDeviceNoDriver;
         usched_mtx_unlock(&g_dmDevicesLock);
         usched_mtx_unlock(&g_dmDmaLock);
@@ -544,7 +565,9 @@ __TryLocateDriver(
     DmDevice_t*                 device;
     struct DriverIdentification identification = { 0 };
     PlatformDevice_t*           platform;
+    AcpiDevice_t*               acpi;
     char                        compatibles[PLATFORM_DEVICE_MAX_COMPATIBLES];
+    char                        acpiIds[ACPI_DEVICE_MAX_IDS];
     oserr_t                     status;
     TRACE("__TryLocateDriver(device=%u)", deviceId);
 
@@ -559,17 +582,33 @@ __TryLocateDriver(
         return;
     }
 
+    // The kernel drives an ACPI device with this flag, so no driver may get
+    // it, even when binding was enabled for it (D26).
+    if (device->Kind == DmDeviceDescriptionAcpi &&
+        (((AcpiDevice_t*)device->Device)->Flags & ACPI_DEVICE_KERNEL_MANAGED)) {
+        usched_mtx_unlock(&g_dmDevicesLock);
+        return;
+    }
+
     identification.VendorId = device->Device->VendorId;
     identification.ProductId = device->Device->ProductId;
     identification.Class = device->Device->Class;
     identification.Subclass = device->Device->Subclass;
 
+    // The names are copied, as the lock is released before the lookup. The
+    // registry checked both lengths against their arrays at registration.
     if (device->Kind == DmDeviceDescriptionPlatform) {
         platform = (PlatformDevice_t*)device->Device;
         memcpy(compatibles, platform->Compatibles, platform->CompatibleLength);
-        identification.IsPlatform = 1;
-        identification.Compatibles = compatibles;
-        identification.CompatibleLength = platform->CompatibleLength;
+        identification.Kind = DriverIdentityPlatform;
+        identification.FirmwareIds = compatibles;
+        identification.FirmwareIdLength = platform->CompatibleLength;
+    } else if (device->Kind == DmDeviceDescriptionAcpi) {
+        acpi = (AcpiDevice_t*)device->Device;
+        memcpy(acpiIds, acpi->Ids, acpi->IdLength);
+        identification.Kind = DriverIdentityAcpi;
+        identification.FirmwareIds = acpiIds;
+        identification.FirmwareIdLength = acpi->IdLength;
     }
 
     // Reserve this attempt, then release the registry lock. A ready driver can
@@ -703,6 +742,18 @@ __ValidDeviceRegistration(
             }
             if (!PlatformDeviceValidate((const PlatformDevice_t*)description)) {
                 WARNING("__ValidDeviceRegistration: platform description for parent %u is invalid",
+                        description->ParentId);
+                return 0;
+            }
+            return 1;
+        case DmDeviceDescriptionAcpi:
+            if (description->Length != sizeof(AcpiDevice_t)) {
+                WARNING("__ValidDeviceRegistration: ACPI description length %zu, expected %zu",
+                        (size_t)description->Length, sizeof(AcpiDevice_t));
+                return 0;
+            }
+            if (!AcpiDeviceValidate((const AcpiDevice_t*)description)) {
+                WARNING("__ValidDeviceRegistration: ACPI description for parent %u is invalid",
                         description->ParentId);
                 return 0;
             }

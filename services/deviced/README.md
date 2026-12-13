@@ -37,8 +37,9 @@ driver manifest and the questions a bus asks about the list of drivers
 of a startup step (`startup.h`) and the time points that deviced sleeps until
 (`time-point.h`).
 
-`core/` works the same for every bus. Bus code uses three of its headers,
-`core/publication.h`, `core/io.h` and `core/dma.h`. The other headers in
+`core/` works the same for every bus. Bus code uses four of its headers,
+`core/publication.h`, `core/io.h`, `core/dma.h` and `core/interrupt-leases.h`.
+The other headers in
 `core/` are for the files in that directory only. Three of them end in
 `-private.h` and hold what the registry, the DMA service and the list of
 drivers share between their own files: `device-private.h`, `dma-private.h` and
@@ -53,6 +54,7 @@ drivers share between their own files: `device-private.h`, `dma-private.h` and
 | `publication.c` | Registration of a group of devices before any of them gets a driver. |
 | `dma.c`, `dma-device.c`, `dma-recovery.c` | The DMA service: which memory a device may reach, and stopping a host after a DMA fault. |
 | `io.c` | Register mappings that bus code creates and releases. |
+| `interrupt-leases.c` | Which driver holds which fixed interrupt line, for the platform bus and the ACPI device bus: the checks of a reservation, the attach, enable, disable and release. |
 
 `firmware/` decodes the device tree. `tree/` is the parsed tree itself,
 `bindings/` decodes standard device tree bindings, and `boards/` holds what is
@@ -70,6 +72,65 @@ In `tree/`, each source implements the header with the same name.
 | `shared-tree.c`, `shared-tree.h` | The one tree of the machine. It is mapped and parsed as a startup step, and every bus reads it. |
 | `decode-log.c`, `decode-log.h` | Quiet decoding: log lines that a caller can turn off on its thread. |
 | `node.c`, `node.h` | The packed description of one node that a driver can read. |
+
+`firmware/acpi/` holds ACPICA in deviced (docs/acpi-device-bus-design.md). It
+is built where the build has ACPI support, and links `libacpi-user`, ACPICA
+built for userspace. `tables.c` is the startup step `AcpiTablesStart`: it
+starts ACPICA's table manager from the RSDP address that `FirmwareQuery`
+gives, reads every table through `FirmwareMemoryMap` and logs one summary
+line (`acpi: N tables from RSDP ...`).
+
+deviced runs the one AML interpreter of the system. The kernel runs no AML
+(stage A5 of docs/acpi-device-bus-design.md). The startup step
+`AcpiNamespaceStart` (`namespace.c`) loads the namespace on the AML thread:
+
+| File | Job |
+| --- | --- |
+| `namespace.c`, `namespace.h` | The AML thread, its request queue and the queue of work ACPICA defers (`AcpiOsExecute`). The namespace setup: ECAM for AML, the SystemMemory handler, the SCI (x86), `AcpiLoadTables`, `_OSI`, `AcpiEnableSubsystem`, `_INI`, `_OSC`, then the PCI root scan. Counts the `_INI` and `_STA` methods that fail, which do not stop the setup. |
+| `osl.c` | The `_OSI` strings and the platform `_OSC` handshake. |
+| `events.c` | The notify and global event handlers, which only log for now. On x86 with the SCI: the wake GPEs from `_PRW`, `AcpiUpdateAllGpes`, the fixed power button (logged) and turning it off before S5. |
+| `sci.c`, `sci.h` | The SCI of x86 (D8): the PM1 and GPE event blocks, the SCI line with its fast handler, and the SCI job, which runs ACPICA's SCI handler. `sci.h` describes the page shared with the fast handler and the rules both sides follow. |
+| `sci-registers.c` | The fast handler of the SCI and deviced's side of those rules: the enable values ACPICA sees, its writes, and the give-back of masked events. Holds no ACPICA, so `testing/acpi/sci_test.py` checks it against every interleaving. |
+| `sci-event.c` | The event the fast handler signals and the I/O set the SCI job waits on. |
+| `pci-roots.c` | The PCI roots, their bus ranges and windows, and the answer to the PCI query. |
+| `pci-dma.c` | `_CCA` and `_DMA` of a root, combined with what the kernel's tables say (`FirmwareDmaQuery`). |
+| `pci-routing.c` | `_PRT` and the link devices of PCI interrupt routes. On x86 a link that firmware set up keeps its IRQ, and every other link gets the IRQ with the lowest penalty, as Linux's `pci_link.c` picks it. |
+| `pci-config.c` | PCI configuration space for AML, through ECAM from the MCFG. Each access registers and maps one page as device I/O. |
+| `devices.c`, `devices.h` | The namespace walk of the ACPI device bus (`AcpiNamespaceListDevices` queues it on the AML thread). It reads the path, `_STA`, `_HID`, `_CID`, `_UID`, `_ADR` and `_DEP` of each device, the `_CRS` of a device that may be the SPCR or DBG2 console, and gives each device its role. `devices.h` holds no ACPICA, so the bus can include it. |
+| `acpica.h` | The ACPICA headers as deviced includes them (`acpi.h` and the userspace platform header `acvaliu.h`). |
+
+CMake builds these files in every build with ACPI support
+(`VALI_BUILD_FEATURE_ACPI`).
+`bus/pci/acpi-query.c` sends the PCI code's queries to the AML thread.
+`testing/acpi/kernel_no_aml_test.py` checks that the kernel runs no AML and
+that only `firmware/acpi/` calls ACPICA in deviced,
+`testing/acpi/namespace_test.py` runs the namespace code with the real ACPICA
+and synthetic DSDTs, and `testing/acpi/osl_user_test.py` runs the OS layer and
+the table step.
+
+Only the AML thread calls ACPICA, with one exception on x86: ACPICA's SCI
+handler runs on the SCI job (`sci.c`), as ACPICA runs it at interrupt level
+next to the interpreter. Every ACPICA call is in a file of
+`firmware/acpi/`, and the code elsewhere only queues requests: `main.c` and
+`bus/pci/acpi-query.c` through `namespace.h`, the ACPI device bus through
+`devices.h`. `kernel_no_aml_test.py` fails if a deviced file outside
+`firmware/acpi/` calls ACPICA or includes one of its headers.
+
+`bus/acpi/` is the ACPI device bus (stage B1 of
+docs/acpi-device-bus-design.md), the startup step `AcpiBusEnumerate` after
+the PCI step. It exists in every build with ACPI. `bus.c` asks the AML
+thread for the list of namespace devices and publishes a root device "ACPI
+namespace" and below it one `AcpiDevice_t` (`ddk/devices/acpi.h`) for each
+device with a `_HID` that `_STA` does not hide. The description holds the
+identity only: the IDs, `_UID`, `_STA` and the path. Devices with only
+`_ADR` (PCI root ports, USB hubs and ports) are companions of the nearest
+device above them with a `_HID` and are not published. PCI roots and links,
+containers, processors, the GED and the Windows power engine plug-in are
+skipped. The SPCR or DBG2 console and the timers and interrupt controller of
+a PC are published with `ACPI_DEVICE_KERNEL_MANAGED`, and the registry never
+gives such a device to a driver. No driver is bound to any of them before
+stage B3. `testing/acpi/acpi_bus_test.py` runs the walk and the bus with the
+real ACPICA.
 
 `bus/pci/` handles PCI.
 
@@ -124,6 +185,7 @@ sources sit in three folders by role.
 | `requests/ethernet.c`, `requests/interrupts.c`, `requests/dma.c` | What a driver asks about the Ethernet port, interrupts and DMA of its own device. |
 | `owners/regulator.c` | The supply owners of `regulator-fixed` and `regulator-gpio` nodes. They change the hardware. |
 | `owners/pins.c` | The pin state owners of the BCM2712 pin controllers. They change no hardware. |
+| `owners/pm.c` | The owners of the V3D power domain and reset on the pm nodes of the BCM2711 and BCM2712. They change the hardware. |
 
 `bus/rp1/` handles the RP1, a PCI function that holds platform devices.
 

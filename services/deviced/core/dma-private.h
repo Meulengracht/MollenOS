@@ -177,6 +177,34 @@ DmDmaRegisterDevice(
     _In_ uuid_t device);
 
 /**
+ * @brief Fills the memory window list of a DMA domain request from the
+ * translated routes of the domain's requesters.
+ *
+ * The kernel keeps these windows out of the device addresses of the domain.
+ * It cannot look them up itself, so a window left out here stays usable as a
+ * device address, and DMA to it can reach another device instead of memory.
+ * Each route lists the memory windows of the PCI root above its requester.
+ * Every window is added once: a window equal in every field to one already in
+ * the list, as when two requesters sit below one root, is skipped. A root
+ * without memory windows adds nothing.
+ *
+ * @param routes     Translated routes, one for each requester of the domain.
+ * @param routeCount Number of entries in routes.
+ * @param parameters Request whose Windows and WindowCount are filled in. It
+ *                   must come zeroed, with WindowCount 0.
+ * @return OS_EOK on success. OS_EINVALPARAMS if a route is not translated or
+ *         lists more than DM_DMA_MAX_ROOT_WINDOWS windows, or if WindowCount
+ *         is not 0. OS_ENOTSUPPORTED if the routes have more than
+ *         DMA_DOMAIN_MAX_WINDOWS different windows. On failure the window
+ *         list of parameters is zero again.
+ */
+__EXTERN oserr_t
+DmDmaGatherDomainWindows(
+    _In_    const DmDmaDescription_t* routes,
+    _In_    uint32_t                  routeCount,
+    _InOut_ OSDmaDomainParameters_t*  parameters);
+
+/**
  * @brief Remove the kernel's DMA state for a device once its removal has started.
  * On error the record is kept, so the removal can be tried again. The DMA
  * domain of a translated route is destroyed after its attachment is removed.

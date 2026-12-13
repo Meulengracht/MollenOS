@@ -29,7 +29,14 @@
 #include <bus/legacy/fixed.h>
 #include <bus/rp1/rp1.h>
 #include <bus/platform/platform.h>
+#ifdef __OSCONFIG_ACPI_SUPPORT
+#include <bus/acpi/bus.h>
+#endif
 #include <dependency/owners.h>
+#ifdef __OSCONFIG_ACPI_SUPPORT
+#include <firmware/acpi/namespace.h>
+#include <firmware/acpi/tables.h>
+#endif
 #include <firmware/tree/shared-tree.h>
 #include "devices.h"
 #include "drivers.h"
@@ -60,18 +67,30 @@ struct __StartupStep {
 
 // The steps of device startup, in the order they run. The firmware tree
 // comes first, because the PCI hosts and the platform bus are read from it.
-// The fixed legacy devices of a PC are registered before PCI, as they always
-// were. Every step runs on every attempt and finds out by itself what it
-// still has to do. A step that fails does not stop the steps after it, so a
-// PCI failure does not keep the platform devices from being published.
+// Every step runs on every attempt and finds out by itself what it still has
+// to do. A step that fails does not stop the steps after it, so a PCI
+// failure does not keep the platform devices from being published.
+// In a build with ACPI, ACPICA's table manager lists the tables before PCI
+// starts. The namespace step then loads the namespace and finds the PCI
+// roots, which the PCI step uses. The ACPI device bus comes after PCI and
+// publishes the other namespace devices. The fixed legacy devices of a PC
+// come after the bus, as fixed.c registers the PS/2 controller only when the
+// namespace lists none (D27 of docs/acpi-device-bus-design.md).
 static const struct __StartupStep g_startupSteps[] = {
 #ifdef __OSCONFIG_DEVICETREE_SUPPORT
     { "firmware initialization", FirmwareInitialize },
 #endif
+#ifdef __OSCONFIG_ACPI_SUPPORT
+    { "ACPI tables", AcpiTablesStart },
+    { "ACPI namespace", AcpiNamespaceStart },
+#endif
+    { "PCI recovery and republication", PciRecoverAndRepublish },
+#ifdef __OSCONFIG_ACPI_SUPPORT
+    { "ACPI device bus", AcpiBusEnumerate },
+#endif
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
     { "legacy device enumeration", LegacyEnumerate },
 #endif
-    { "PCI recovery and republication", PciRecoverAndRepublish },
 #ifdef __OSCONFIG_DEVICETREE_SUPPORT
     { "platform enumeration", PlatformEnumerate },
 #endif
@@ -98,6 +117,19 @@ __RecoverDevices(
     }
 }
 
+// Stack of the job that runs device startup. A job stack has no guard page,
+// so a call chain that needs more than the stack overwrites the memory below
+// it without any error. The default job stack is 16 KiB. Startup has the
+// deepest call chains in deviced, because the DMA description of a device is
+// several KiB and each of the nested calls that describe a device behind a
+// PCI host keeps its own copy. The children of RP1 on the Raspberry Pi 5 need
+// about 19 KiB.
+#define __STARTUP_STACK_BYTES (64U * 1024U)
+
+// The job that runs device startup. The first attempt runs at once. When a
+// step needs another attempt, the job sleeps and tries again, with a delay
+// that doubles up to 30 seconds. Sleeping lets device requests and driver
+// discovery run between attempts, even when startup keeps failing.
 static void
 __RecoverDeviceStartup(
     _In_ void* argument,
@@ -110,9 +142,23 @@ __RecoverDeviceStartup(
 
     _CRT_UNUSED(argument);
 
-    // One service job retries startup. Sleeping lets device requests and driver
-    // discovery run between attempts, even when startup keeps failing.
     while (!usched_is_cancelled(cancellationToken)) {
+        __RecoverDevices(&result);
+        if (result.Outcome != DmStartupRetry) {
+            if (result.Outcome == DmStartupFailed) {
+                ERROR(
+                    "__RecoverDeviceStartup: device startup cannot complete with the current configuration (%u)",
+                    result.Status
+                );
+            }
+            return;
+        }
+        WARNING(
+            "__RecoverDeviceStartup: device startup incomplete; next attempt in %u seconds (%u)",
+            delay,
+            result.Status
+        );
+
         status = DmTimeFromNow((uint64_t)delay * DM_USEC_PER_SEC, &deadline);
         if (status != TIME_UTC) {
             ERROR(
@@ -132,25 +178,6 @@ __RecoverDeviceStartup(
             return;
         }
 
-        if (usched_is_cancelled(cancellationToken)) {
-            return;
-        }
-
-        __RecoverDevices(&result);
-        if (result.Outcome != DmStartupRetry) {
-            if (result.Outcome == DmStartupFailed) {
-                ERROR(
-                    "__RecoverDeviceStartup: device startup cannot complete with the current configuration (%u)",
-                    result.Status
-                );
-            }
-            return;
-        }
-        WARNING(
-            "__RecoverDeviceStartup: device startup incomplete; retry delay was %u seconds (%u)",
-            delay,
-            result.Status
-        );
         if (delay < 30) {
             delay *= 2;
             if (delay > 30) {
@@ -164,10 +191,10 @@ void
 ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
-    int                    status;
-    oserr_t                oserr;
-    uuid_t                 jobId;
-    struct DmStartupResult result;
+    int                          status;
+    oserr_t                      oserr;
+    uuid_t                       jobId;
+    struct usched_job_parameters parameters;
 
     TRACE("ServiceInitialize()");
 
@@ -183,8 +210,8 @@ ServiceInitialize(
         );
     }
 
-    // Register the protocol used to send requests to drivers.
-    status = gracht_client_register_protocol(GetGrachtClient(), &ctt_driver_client_protocol);
+    // Register the events of the protocol used to send requests to drivers.
+    status = ctt_driver_client_register(GetGrachtClient(), &g_dmDriverEvents);
     if (status != 0) {
         ERROR(
             "ServiceInitialize: driver client protocol registration failed (%i)",
@@ -202,21 +229,17 @@ ServiceInitialize(
     }
     DmDriversInitialize();
 
-    TRACE("ServiceInitialize: enumerating buses");
-    __RecoverDevices(&result);
-    if (result.Outcome == DmStartupRetry) {
-        WARNING(
-            "ServiceInitialize: device startup incomplete; scheduling retry (%u)",
-            result.Status
-        );
-        jobId = usched_job_queue(__RecoverDeviceStartup, NULL);
-        if (jobId == UUID_INVALID) {
-            ERROR("ServiceInitialize: failed to queue device startup retry");
-        }
-    } else if (result.Outcome == DmStartupFailed) {
+    // Enumerate the buses in a job of its own. The job that runs
+    // ServiceInitialize has the default stack, which is too small for the
+    // startup steps (see __STARTUP_STACK_BYTES).
+    TRACE("ServiceInitialize: queueing device startup");
+    usched_job_parameters_init(&parameters);
+    parameters.stack_size = __STARTUP_STACK_BYTES;
+    jobId = usched_job_queue3(__RecoverDeviceStartup, NULL, &parameters);
+    if (jobId == UUID_INVALID) {
         ERROR(
-            "ServiceInitialize: device startup cannot complete with the current configuration (%u)",
-            result.Status
+            "ServiceInitialize: failed to queue device startup with a %u KiB stack, no bus is enumerated",
+            __STARTUP_STACK_BYTES / 1024U
         );
     }
 }

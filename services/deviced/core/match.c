@@ -21,18 +21,26 @@
 
 //#define __TRACE
 
+#include <ddk/devices/acpi.h>
 #include <ddk/devices/platform.h>
 #include <ddk/utils.h>
 #include <string.h>
 
 #include "drivers-private.h"
 
+// Finds the first name of a firmware list that the manifest list names holds.
+// The firmware list is NUL-separated and in preference order: the compatible
+// strings of a Device Tree node, or the _HID and then each _CID of an ACPI
+// device. The answer is the position of that name, counted from 1, so
+// firmware's first entry wins. 0 means no match, or a list that is absent,
+// longer than limit, or malformed.
 static unsigned int
-__MatchPlatformDevice(
-    _In_ const struct DriverConfiguration*  configuration,
-    _In_ const struct DriverIdentification* identification)
+__MatchFirmwareIds(
+    _In_ const list_t*                      names,
+    _In_ const struct DriverIdentification* identification,
+    _In_ size_t                             limit)
 {
-    struct DriverCompatible* compatible;
+    struct DriverCompatible* name;
     const char*              entry;
     const char*              end;
     size_t                   offset = 0;
@@ -40,37 +48,37 @@ __MatchPlatformDevice(
     unsigned int             rank = 1;
     unsigned int             best = 0;
 
-    // Platform descriptors have a fixed-size compatible array. Reject absent,
-    // empty, or oversized data before reading from that array.
-    if (identification->Compatibles == NULL || !identification->CompatibleLength ||
-        identification->CompatibleLength > PLATFORM_DEVICE_MAX_COMPATIBLES) {
-        TRACE("__MatchPlatformDevice: absent or invalid compatible data, length %zu",
-              identification->CompatibleLength);
+    // The firmware descriptors have fixed-size arrays. Reject absent, empty,
+    // or oversized data before reading from that array.
+    if (identification->FirmwareIds == NULL || !identification->FirmwareIdLength ||
+        identification->FirmwareIdLength > limit) {
+        TRACE("__MatchFirmwareIds: absent or invalid firmware names, length %zu",
+              identification->FirmwareIdLength);
         return 0;
     }
 
     // Validate the whole list even after a match. A malformed later item
     // invalidates the descriptor and must also reject the earlier match.
-    while (offset < identification->CompatibleLength) {
-        entry = identification->Compatibles + offset;
+    while (offset < identification->FirmwareIdLength) {
+        entry = identification->FirmwareIds + offset;
 
         // Bound the search to the remaining descriptor bytes, and reject an
         // unterminated or empty item so malformed data can never match a name.
-        end = memchr(entry, 0, identification->CompatibleLength - offset);
+        end = memchr(entry, 0, identification->FirmwareIdLength - offset);
         if (end == NULL || end == entry) {
-            WARNING("__MatchPlatformDevice: malformed compatible at offset %zu, length %zu",
-                    offset, identification->CompatibleLength);
+            WARNING("__MatchFirmwareIds: malformed firmware name at offset %zu, length %zu",
+                    offset, identification->FirmwareIdLength);
             return 0;
         }
         length = (size_t)(end - entry);
 
-        foreach (i, &configuration->Compatibles) {
-            compatible = i->value;
+        foreach (i, names) {
+            name = i->value;
 
             // Compare lengths before comparing bytes to avoid reading past
             // either string. Keep the earliest match in firmware order.
-            if (!best && strlen(compatible->Name) == length &&
-                !memcmp(compatible->Name, entry, length)) {
+            if (!best && strlen(name->Name) == length &&
+                !memcmp(name->Name, entry, length)) {
                 best = rank;
             }
         }
@@ -129,15 +137,27 @@ DmDriverMatchScore(
 {
     unsigned int score;
 
-    TRACE("DmDriverMatchScore(platform=%i)", identification->IsPlatform);
+    TRACE("DmDriverMatchScore(kind=%u)", identification->Kind);
 
-    // IsPlatform means the device was enumerated from firmware as a
-    // PlatformDevice_t. Its ordered compatible strings are its identity; the
-    // numeric fields are not a fallback because they may just be zero defaults.
-    if (identification->IsPlatform) {
-        score = __MatchPlatformDevice(configuration, identification);
-    } else {
-        score = __MatchBusDevice(configuration, identification);
+    // A device that firmware described is identified by its ordered names
+    // alone. The numeric fields are not a fallback, as they may just be zero
+    // defaults. An ACPI device is only matched by "acpi-ids", never by
+    // "compatibles", as it has no Device Tree properties a driver could read.
+    switch (identification->Kind) {
+        case DriverIdentityPlatform:
+            score = __MatchFirmwareIds(&configuration->Compatibles, identification,
+                                       PLATFORM_DEVICE_MAX_COMPATIBLES);
+            break;
+        case DriverIdentityAcpi:
+            score = __MatchFirmwareIds(&configuration->AcpiIds, identification, ACPI_DEVICE_MAX_IDS);
+            break;
+        case DriverIdentityBus:
+            score = __MatchBusDevice(configuration, identification);
+            break;
+        default:
+            WARNING("DmDriverMatchScore: unknown identity kind %u", identification->Kind);
+            score = 0;
+            break;
     }
 
     if (score != 0) {

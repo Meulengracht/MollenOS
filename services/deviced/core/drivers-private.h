@@ -44,11 +44,13 @@ DmDriverAdd(
 /**
  * @brief Checks whether a driver's settings match a device.
  * A positive score means the driver matches; a lower score means a better
- * match. For platform devices, the score is the position of the first
- * compatible string supported by the driver, with firmware's first entry
- * preferred. For non-platform devices, a vendor/product match scores 1;
- * otherwise the exact class/subclass pair may match with score 2. A score of
- * zero means no match or malformed platform-compatible data.
+ * match. For Device Tree and ACPI devices, the score is the position of the
+ * first firmware name (compatible string, or _HID then each _CID) that the
+ * driver's manifest lists, with firmware's first entry preferred. So an ACPI
+ * _HID match (score 1) always wins over a _CID match. For bus devices, a
+ * vendor/product match scores 1; otherwise the exact class/subclass pair may
+ * match with score 2. A score of zero means no match or malformed firmware
+ * name data.
  *
  * @param configuration The settings that describe which devices the driver supports.
  * @param identification The identifiers and class information for the device.

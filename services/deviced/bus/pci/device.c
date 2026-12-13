@@ -667,11 +667,18 @@ __PciDescribeDma(
     result.CachePolicy = configured.CachePolicy;
 
     // A translated route has no ranges. The IOMMU finds the DMA domain of the
-    // function by its segment and requester ID instead.
+    // function by its segment and requester ID instead. The memory windows of
+    // the root go along, so the domain can keep them out of its addresses.
     if (configured.RouteKind == DmDmaRouteKindTranslated) {
         result.AddressLimit = configured.AddressLimit;
         result.Segment = device->Host->Identification.Segment;
         result.RequesterId = __PciRequesterId(device);
+        result.RootWindowCount = configured.RootWindowCount;
+        memcpy(
+            &result.RootWindows[0],
+            &configured.RootWindows[0],
+            configured.RootWindowCount * sizeof(struct PciAddressWindow)
+        );
     } else {
         result.AddressLimit = UINT64_MAX;
         result.Map = configured.Map;

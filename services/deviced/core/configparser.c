@@ -25,6 +25,7 @@
 #include "configparser.h"
 #include <ddk/utils.h>
 #include <ddk/capabilities.h>
+#include <ddk/devices/acpi.h>
 #include <ddk/devices/platform.h>
 #include <ds/list.h>
 #include <yaml/yaml.h>
@@ -43,6 +44,9 @@
  *
  *   compatibles:             # device tree compatible strings, at least one
  *     - brcm,bcm2711-genet-v5
+ *
+ *   acpi-ids:                # ACPI _HID and _CID strings, at least one
+ *     - PNP0303
  *
  *   type:                    # one mapping per field
  *     - class: 0
@@ -67,8 +71,11 @@
  *       clock: 51
  *       controller-clock: 12
  *
- * "compatibles", "controller-compatibles" and "clock-routes" may each appear
- * once, and the two compatible lists must not be empty. The two controller
+ * "compatibles", "acpi-ids", "controller-compatibles" and "clock-routes" may
+ * each appear once, and the three lists of names must not be empty. An ACPI ID
+ * is 1 to ACPI_DEVICE_MAX_ID - 1 visible ASCII characters (a _HID is 7 or 8,
+ * a _CID string can be longer), compared with case, and may appear once in
+ * the list. The two controller
  * keys are used only when the driver enables its device as a GPIO or clock
  * controller. A clock route needs all three keys exactly once, and its numbers
  * must parse in full. At most DRIVER_MAX_CONTROLLER_COMPATIBLES controller
@@ -108,6 +115,9 @@ enum state {
 
     STATE_COMPATIBLES_LIST,
     STATE_COMPATIBLES,
+
+    STATE_ACPIIDS_LIST, // Start of the ACPI ID sequence.
+    STATE_ACPIIDS,      // ACPI ID strings.
 
     STATE_CAPABILITIES_LIST,
     STATE_CAPABILITIES,
@@ -369,6 +379,12 @@ __ConsumeDriverKey(
                     return -1;
                 }
                 s->State = STATE_COMPATIBLES_LIST;
+            } else if (strcmp(value, "acpi-ids") == 0) {
+                if (s->Driver.AcpiIds.count != 0) {
+                    ERROR("__ConsumeDriverKey: duplicate acpi-ids list");
+                    return -1;
+                }
+                s->State = STATE_ACPIIDS_LIST;
             } else if (strcmp(value, "type") == 0) {
                 s->State = STATE_DRIVERTYPE;
             } else if (strcmp(value, "vendors") == 0) {
@@ -867,6 +883,94 @@ __ConsumeCompatibles(
     }
 }
 
+// Adds one entry of "acpi-ids". The ID must be visible ASCII and fit
+// AcpiDevice_t, because a longer one could never match, and it must not be
+// in the list already.
+static int
+__AddAcpiId(
+    _InOut_ struct __ParserState* state,
+    _In_    const yaml_event_t*   event)
+{
+    struct DriverCompatible* acpiId;
+    size_t                   length = event->data.scalar.length;
+    const char*              value = (const char*)event->data.scalar.value;
+
+    if (length == 0 || length >= ACPI_DEVICE_MAX_ID) {
+        ERROR("__AddAcpiId: an ACPI ID has length %zu, the limit is %u", length, ACPI_DEVICE_MAX_ID - 1);
+        return -1;
+    }
+
+    // Visible ASCII is what the ACPI bus keeps of an ID (AcpiDeviceValidate).
+    // The check also refuses an embedded NUL.
+    for (size_t i = 0; i < length; i++) {
+        if (value[i] < 0x21 || value[i] > 0x7E) {
+            ERROR("__AddAcpiId: the ACPI ID %s holds byte 0x%x at %zu, only visible ASCII is allowed",
+                  value, (unsigned char)value[i], i);
+            return -1;
+        }
+    }
+
+    foreach (i, &state->Driver.AcpiIds) {
+        const struct DriverCompatible* entry = i->value;
+        if (strcmp(entry->Name, value) == 0) {
+            ERROR("__AddAcpiId: the ACPI ID %s is listed twice", value);
+            return -1;
+        }
+    }
+
+    acpiId = calloc(1, sizeof(*acpiId));
+    if (acpiId == NULL) {
+        ERROR("__AddAcpiId: failed to allocate ACPI ID %s (%u)", value, OS_EOOM);
+        return -1;
+    }
+
+    ELEMENT_INIT(&acpiId->ListHeader, 0, acpiId);
+    acpiId->Name = strdup(value);
+    if (acpiId->Name == NULL) {
+        ERROR("__AddAcpiId: failed to copy ACPI ID %s (%u)", value, OS_EOOM);
+        free(acpiId);
+        return -1;
+    }
+
+    list_append(&state->Driver.AcpiIds, &acpiId->ListHeader);
+    return 0;
+}
+
+// The "acpi-ids" list. It must be a non-empty sequence of strings.
+static int
+__ConsumeAcpiIds(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    if (s->State == STATE_ACPIIDS_LIST) {
+        if (event->type != YAML_SEQUENCE_START_EVENT) {
+            ERROR("__ConsumeAcpiIds: acpi-ids must be a sequence, event %d in state %d",
+                  event->type, s->State);
+            return -1;
+        }
+        s->State = STATE_ACPIIDS;
+        return 0;
+    }
+
+    switch (event->type) {
+        case YAML_SCALAR_EVENT:
+            return __AddAcpiId(s, event);
+
+        case YAML_SEQUENCE_END_EVENT:
+            if (s->Driver.AcpiIds.count == 0) {
+                ERROR("__ConsumeAcpiIds: acpi-ids list is empty");
+                return -1;
+            }
+            s->State = STATE_DRIVERKEY;
+            return 0;
+
+        default:
+            ERROR("__ConsumeAcpiIds: an ACPI ID must be a string, event %d in state %d",
+                  event->type, s->State);
+            return -1;
+    }
+}
+
 // The "capabilities" list. Every name must be a known capability.
 static int
 __ConsumeCapabilities(
@@ -956,6 +1060,10 @@ __ConsumeEvent(
         case STATE_COMPATIBLES:
             return __ConsumeCompatibles(s, event);
 
+        case STATE_ACPIIDS_LIST:
+        case STATE_ACPIIDS:
+            return __ConsumeAcpiIds(s, event);
+
         case STATE_CAPABILITIES_LIST:
         case STATE_CAPABILITIES:
             return __ConsumeCapabilities(s, event);
@@ -1015,6 +1123,7 @@ __CleanupDriverConfiguration(
     _InOut_ struct DriverConfiguration* driverConfig)
 {
     list_clear(&driverConfig->Compatibles, __CleanupCompatible, NULL);
+    list_clear(&driverConfig->AcpiIds, __CleanupCompatible, NULL);
     list_clear(&driverConfig->Vendors, __CleanupVendor, NULL);
     list_clear(&driverConfig->Resources, __CleanupResource, NULL);
 }
@@ -1057,6 +1166,7 @@ DmDriverConfigParseYaml(
     state.State = STATE_START;
     list_construct(&state.Driver.Vendors);
     list_construct(&state.Driver.Compatibles);
+    list_construct(&state.Driver.AcpiIds);
     list_construct(&state.Driver.Resources);
 
     status = yaml_parser_initialize(&parser);
@@ -1094,8 +1204,9 @@ DmDriverConfigParseYaml(
     // Transfer the completed lists to the caller's configuration storage.
     memcpy(driverConfig, &state.Driver, sizeof(struct DriverConfiguration));
     TRACE("DmDriverConfigParseYaml: parsed class %u, subclass %u, capabilities 0x%x, "
-          "%u controller compatibles, %u clock routes",
+          "%u compatibles, %u ACPI IDs, %u controller compatibles, %u clock routes",
           driverConfig->Class, driverConfig->Subclass, driverConfig->Capabilities,
+          (uint32_t)driverConfig->Compatibles.count, (uint32_t)driverConfig->AcpiIds.count,
           driverConfig->Controller.CompatibleCount, driverConfig->Controller.ClockRouteCount);
     return OS_EOK;
 }

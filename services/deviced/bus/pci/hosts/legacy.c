@@ -27,6 +27,7 @@
 #include <core/io.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
 
@@ -62,6 +63,13 @@ __LegacySelect(
 // Sub-dword accesses select a byte lane within the 32-bit data port.
 #define __LEGACY_DATA_PORT(Register, Width) (PCI_REGISTER_DATA + ((Register) & 0x3 & ~((Width) - 1)))
 
+// One access is two port accesses: the address goes to 0xCF8, then the data
+// port is read or written. Another access between the two would change the
+// address, so the lock is held from the address write until the data access
+// is done. The bus scan and the AML handler (through PciConfigRead) can
+// access at the same time. Statically initialized, so it needs no setup.
+static mtx_t g_legacyPortLock = MUTEX_INIT(mtx_plain);
+
 static size_t
 __LegacyRead(
     _In_ PciHost_t*   host,
@@ -71,8 +79,25 @@ __LegacyRead(
     _In_ size_t       reg,
     _In_ size_t       width)
 {
+    size_t value;
+    int    status;
+
+    status = mtx_lock(&g_legacyPortLock);
+    if (status != thrd_success) {
+        ERROR("__LegacyRead %u:%u.%u register 0x%x: locking the configuration ports failed: %i",
+            bus, slot, function, (unsigned)reg, status);
+        return (size_t)-1;
+    }
+
     __LegacySelect(host, bus, slot, function, reg);
-    return DeviceIoRead(&host->IoSpace, __LEGACY_DATA_PORT(reg, width), width);
+    value = DeviceIoRead(&host->IoSpace, __LEGACY_DATA_PORT(reg, width), width);
+
+    status = mtx_unlock(&g_legacyPortLock);
+    if (status != thrd_success) {
+        ERROR("__LegacyRead %u:%u.%u register 0x%x: unlocking the configuration ports failed: %i",
+            bus, slot, function, (unsigned)reg, status);
+    }
+    return value;
 }
 
 static void
@@ -86,12 +111,26 @@ __LegacyWrite(
     _In_ size_t       width)
 {
     oserr_t status;
+    int     lockStatus;
+
+    lockStatus = mtx_lock(&g_legacyPortLock);
+    if (lockStatus != thrd_success) {
+        ERROR("__LegacyWrite %u:%u.%u register 0x%x: locking the configuration ports failed: %i",
+            bus, slot, function, (unsigned)reg, lockStatus);
+        return;
+    }
 
     __LegacySelect(host, bus, slot, function, reg);
     status = DeviceIoWrite(&host->IoSpace, __LEGACY_DATA_PORT(reg, width), value, width);
     if (status != OS_EOK) {
         ERROR("__LegacyWrite %u:%u.%u register 0x%x failed: %u",
             bus, slot, function, (unsigned)reg, status);
+    }
+
+    lockStatus = mtx_unlock(&g_legacyPortLock);
+    if (lockStatus != thrd_success) {
+        ERROR("__LegacyWrite %u:%u.%u register 0x%x: unlocking the configuration ports failed: %i",
+            bus, slot, function, (unsigned)reg, lockStatus);
     }
 }
 

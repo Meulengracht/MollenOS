@@ -94,8 +94,10 @@ struct DriverControllerManifest {
 /**
  * @brief Driver matching data, resources and requested initial capabilities
  * parsed from trusted installed driver configuration.
- * The configuration owns the entries in Vendors, Compatibles and Resources,
- * including the product lists and compatible strings. Controller holds the
+ * The configuration owns the entries in Vendors, Compatibles, AcpiIds and
+ * Resources, including the product lists and the strings. Compatibles holds
+ * the key "compatibles" (Device Tree), AcpiIds the key "acpi-ids" (ACPI _HID
+ * and _CID strings), both as struct DriverCompatible. Controller holds the
  * keys "controller-compatibles" and "clock-routes".
  */
 struct DriverConfiguration {
@@ -104,36 +106,52 @@ struct DriverConfiguration {
     uint32_t                        Subclass;
     list_t                          Vendors;
     list_t                          Compatibles;
+    list_t                          AcpiIds;
     list_t                          Resources;
     struct DriverControllerManifest Controller;
 };
 
 /**
- * @brief Device identifiers used to select a driver. IsPlatform selects firmware
- * compatible matching or numeric bus matching. Compatibles must remain valid
- * while the identification is used for matching.
+ * @brief Which firmware described a device, and so which of its identifiers
+ * select a driver. The zero value is the numeric bus identity.
+ */
+enum DriverIdentityKind {
+    // A bus device (PCI, USB or a fixed device): matched by vendor and
+    // product, or by class and subclass.
+    DriverIdentityBus = 0,
+    // A Device Tree device (PlatformDevice_t): matched by its compatible
+    // strings against the manifest key "compatibles".
+    DriverIdentityPlatform,
+    // An ACPI namespace device (AcpiDevice_t): matched by its _HID and _CID
+    // strings against the manifest key "acpi-ids".
+    DriverIdentityAcpi
+};
+
+/**
+ * @brief Device identifiers used to select a driver. Kind selects which of
+ * them are used. FirmwareIds must remain valid while the identification is
+ * used for matching.
  */
 struct DriverIdentification {
-    // Set when this identity came from a firmware-enumerated PlatformDevice_t
-    // (for example, a device described by ACPI or a device tree). Such devices
-    // are identified by Compatibles; their numeric bus identifiers and class
-    // fields may be unset and must not be used as a fallback.
-    int         IsPlatform;
+    enum DriverIdentityKind Kind;
 
-    // For platform devices, this is the bounded, NUL-separated compatible
-    // string list supplied by firmware, in preference order. The length counts
-    // bytes in the complete list, including each string terminator.
-    const char* Compatibles;
-    size_t      CompatibleLength;
+    // For DriverIdentityPlatform and DriverIdentityAcpi: the bounded,
+    // NUL-separated list of names supplied by firmware, in preference order.
+    // That is the compatible list of a Device Tree node, or the _HID followed
+    // by each _CID of an ACPI device. The length counts bytes in the complete
+    // list, including each string terminator. The numeric fields below may be
+    // unset for these kinds and are never used as a fallback.
+    const char*             FirmwareIds;
+    size_t                  FirmwareIdLength;
 
-    // Non-platform devices are matched by vendor/product identifiers or by
-    // the class/subclass pair. A zero vendor ID or an all-zero class pair means
-    // that identity was not supplied.
-    uint32_t    VendorId;
-    uint32_t    ProductId;
+    // For DriverIdentityBus: vendor/product identifiers or the class/subclass
+    // pair. A zero vendor ID or an all-zero class pair means that identity was
+    // not supplied.
+    uint32_t                VendorId;
+    uint32_t                ProductId;
 
-    uint32_t    Class;
-    uint32_t    Subclass;
+    uint32_t                Class;
+    uint32_t                Subclass;
 };
 
 /**
@@ -174,5 +192,12 @@ DmDriverControllerManifest(
  */
 __EXTERN void
 DmDriversInitialize(void);
+
+/**
+ * The events drivers send to deviced, such as the protocols a device offers.
+ * ServiceInitialize registers the table on deviced's client.
+ */
+struct ctt_driver_client_events;
+extern const struct ctt_driver_client_events g_dmDriverEvents;
 
 #endif //!__DEVICED_DRIVERS_H__

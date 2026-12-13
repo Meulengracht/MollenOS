@@ -24,6 +24,7 @@
 #define __DEVICED_SHUTDOWN_H__
 
 #include <os/osdefs.h>
+#include <os/types/power.h>
 
 struct gracht_security_context;
 
@@ -38,7 +39,8 @@ struct gracht_security_context;
 #define DM_SHUTDOWN_POLL_MS         10
 
 /**
- * @brief Stop every started driver for a system shutdown.
+ * @brief Stop every started driver for a system shutdown, then prepare the
+ * power-off when kind asks for one.
  *
  * Only the first request runs the shutdown. From then on, deviced starts no
  * driver (DmDriversShutdownBegin). Each driver that has reported its endpoint
@@ -59,20 +61,29 @@ struct gracht_security_context;
  * is logged, and the next one is asked. The request job sleeps while it
  * waits, so deviced keeps answering the requests of the drivers that stop.
  *
+ * When every driver was asked and kind is OSSYSTEMPOWER_OFF, a deviced that
+ * runs the AML interpreter runs _PTS and turns the ACPI events off
+ * (AcpiNamespacePowerOffPrepare, docs/acpi-device-bus-design.md D10). The
+ * kernel then only writes the sleep registers. A reboot needs nothing. A
+ * request after a finished shutdown does nothing, whatever its kind.
+ *
  * @param caller Credentials of the request. The caller needs the
  *               POWER_CONTROL capability.
+ * @param kind   OSSYSTEMPOWER_OFF or OSSYSTEMPOWER_REBOOT.
  * @return OS_EOK when every driver answered OS_EOK, or when a shutdown
  *         finished before. OS_EBUSY while a shutdown runs. OS_EPERMISSIONS
- *         for a caller without POWER_CONTROL. Otherwise the first error:
+ *         for a caller without POWER_CONTROL. OS_EINVALPARAMS for another
+ *         kind, and nothing is done. Otherwise the first error:
  *         OS_ETIMEOUT for a driver that did not answer in time or was not
  *         reached in time, OS_ECONNABORTED for a request that could not be
  *         sent or failed in the transport, OS_EPROTOCOL for an answer that
  *         did not decode, OS_EOOM when the order could not be worked out
- *         (the drivers are then stopped in reverse start order), or the error
- *         a driver answered with.
+ *         (the drivers are then stopped in reverse start order), the error
+ *         a driver answered with, or the error of the power-off preparation.
  */
 __EXTERN oserr_t
 DmShutdown(
-    _In_ const struct gracht_security_context* caller);
+    _In_ const struct gracht_security_context* caller,
+    _In_ unsigned int                          kind);
 
 #endif //!__DEVICED_SHUTDOWN_H__

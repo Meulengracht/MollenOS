@@ -38,7 +38,10 @@ struct PciDmaDescription;
  *
  * A translated route has no ranges, because the kernel chooses the device
  * addresses of each DMA domain. AddressLimit is then the highest device
- * address (inclusive) that the PCI root allows.
+ * address (inclusive) that the PCI root allows. The first RootWindowCount
+ * entries of RootWindows are the memory windows of the root, which the
+ * kernel keeps out of the device addresses. A direct route leaves
+ * RootWindowCount at 0.
  *
  * All values are stored directly in the structure.
  */
@@ -48,6 +51,8 @@ struct PciDmaDescription {
     uint64_t                     AddressLimit;
     enum DmDmaCachePolicy        CachePolicy;
     DmDmaMap_t                   Map;
+    uint32_t                     RootWindowCount;
+    struct PciAddressWindow      RootWindows[DM_DMA_MAX_ROOT_WINDOWS];
 };
 
 /**
@@ -100,12 +105,15 @@ PciHostGetIdentityDma(
  * A root with ACPI_PCI_DMA_DIRECT gives a direct description. Its one range
  * describes memory that devices can reach directly, up to the address limit
  * the kernel reported. A root with ACPI_PCI_DMA_TRANSLATED gives a translated
- * description with that address limit and no ranges. Either kind needs a
- * root with coherent caches.
+ * description with that address limit, no ranges and the memory windows of
+ * the root (port I/O windows are left out). Either kind needs a root with
+ * coherent caches.
  *
  * @return OS_EOK on success. OS_ENOTSUPPORTED if the stored rules are missing,
- *         name no kind of DMA, or need cache maintenance. OS_EINVALPARAMS if
- *         an argument, the status or the flags are invalid. The error the
+ *         name no kind of DMA, or need cache maintenance, or if a translated
+ *         root has more than DM_DMA_MAX_ROOT_WINDOWS memory windows.
+ *         OS_EINVALPARAMS if an argument, the status or the flags are
+ *         invalid. The error the
  *         kernel stored during discovery is returned as is. On failure
  *         description is not changed.
  */

@@ -20,6 +20,7 @@
 
 //#define __TRACE
 
+#include <bus/pci/acpi-query.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/device.h>
 #include <bus/pci/host-private.h>
@@ -56,7 +57,7 @@ __QueryAcpiInterrupt(
     query.Pin = pin;
 
     // The query holds the device address and, separately, the bridges on the path
-    // from the root down to it. This is how the kernel finds the namespace bus the
+    // from the root down to it. This is how the namespace code finds the bus the
     // device sits on. Bus numbers cannot be used for this, as they do not point to
     // AML nodes and are not unique across segments.
     for (bridge = device->Parent; bridge != device->Host->RootDevice; bridge = bridge->Parent) {
@@ -86,7 +87,7 @@ __QueryAcpiInterrupt(
     // OS_ENOENT means the routing table has no entry for this device. That
     // is a normal answer and the caller tries the bridge above. The caller
     // logs other failures together with the root.
-    status = AcpiQueryPci(&query, &response);
+    status = PciAcpiQuery(&query, &response);
     if (status != OS_EOK) {
         return status;
     }

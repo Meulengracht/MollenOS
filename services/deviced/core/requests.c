@@ -68,6 +68,14 @@ sys_device_register_invocation(
         goto respond;
     }
 
+    // The same holds for ACPI identities, which only the ACPI device bus
+    // publishes.
+    if (sysDevice->content_type == SYS_DEVICE_CONTENT_ACPI) {
+        WARNING("sys_device_register_invocation: rejecting driver-supplied ACPI identity");
+        status = OS_ENOTSUPPORTED;
+        goto respond;
+    }
+
     device = from_sys_device(sysDevice);
     if (device == NULL) {
         WARNING("sys_device_register_invocation: failed to convert device description");
@@ -229,16 +237,17 @@ sys_device_ioctlex_invocation(
 
 void
 sys_device_shutdown_invocation(
-    _In_ struct gracht_message* message)
+    _In_ struct gracht_message* message,
+    _In_ const unsigned int     kind)
 {
     oserr_t oserr;
     int     status;
-    TRACE("sys_device_shutdown_invocation()");
+    TRACE("sys_device_shutdown_invocation(kind=%u)", kind);
 
-    // The shutdown checks the caller's capabilities itself. Stopping the
-    // drivers can take minutes, and this job waits for them while the
-    // service goes on with other requests.
-    oserr = DmShutdown(&message->security);
+    // The shutdown checks the caller's capabilities and the kind itself.
+    // Stopping the drivers can take minutes, and this job waits for them
+    // while the service goes on with other requests.
+    oserr = DmShutdown(&message->security, kind);
     status = sys_device_shutdown_response(message, oserr);
     if (status != 0) {
         WARNING("sys_device_shutdown_invocation: response failed: %i", status);

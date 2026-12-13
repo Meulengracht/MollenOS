@@ -33,6 +33,7 @@
 #include <stdatomic.h>
 
 #include <bus/platform/platform.h>
+#include <core/interrupt-leases.h>
 #include <core/publication.h>
 #include <dependency/consumer/consumer.h>
 #include <firmware/bindings/dependencies.h>
@@ -42,47 +43,6 @@
 struct PlatformRegulator;
 struct PlatformPinController;
 struct PlatformPowerManager;
-
-/**
- * @brief Whether an interrupt source has a lease, and whether the kernel has
- * confirmed its attachment.
- */
-enum PlatformInterruptLeaseState {
-    // No lease. Principal and Allocation are UUID_INVALID. A zeroed entry
-    // starts here. A reservation leaves it. A release returns here.
-    PlatformInterruptLeaseFree = 0,
-    // Reserved, but the attachment is not confirmed yet: the attach failed and
-    // closing the allocation failed too. The lease may refer to a busy group
-    // whose process or kind has not been checked. A later final rejection can
-    // release it, and a later successful attach confirms it.
-    PlatformInterruptLeasePending,
-    // The attachment is confirmed, and must stay intact until it is closed.
-    PlatformInterruptLeaseAttached
-};
-
-/**
- * @brief Interrupt allocation and the process responsible for it.
- * The lease keeps device dependencies in use until the kernel attachment closes.
- * Allocation is UUID_INVALID exactly in PlatformInterruptLeaseFree.
- */
-struct PlatformInterruptLease {
-    uuid_t                           Principal;
-    uuid_t                           Allocation;
-    enum PlatformInterruptLeaseState State;
-};
-
-/**
- * @brief Tell whether an interrupt source has a lease, pending or attached.
- *
- * @param lease The lease to check.
- * @return Non-zero unless the lease is PlatformInterruptLeaseFree.
- */
-static inline int
-PlatformInterruptLeaseInUse(
-    _In_ const struct PlatformInterruptLease* lease)
-{
-    return lease->State != PlatformInterruptLeaseFree;
-}
 
 /**
  * @brief Whether a device may be given to a driver.
@@ -127,10 +87,11 @@ struct PlatformEntry {
     // requests/dma.c: grants from PlatformPrepareDma not released yet.
     uint32_t                      DmaReferences;
 
-    // requests/interrupts.c: one lease per interrupt source. Stop can
-    // release the dependency tokens only after these leases and the DMA
-    // references above are released.
-    struct PlatformInterruptLease Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
+    // requests/interrupts.c: one lease per interrupt source, kept by the
+    // shared lease code (core/interrupt-leases.h). Stop can release the
+    // dependency tokens only after these leases and the DMA references above
+    // are released.
+    struct DmInterruptLease       Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
 };
 
 /**
@@ -162,7 +123,7 @@ enum PlatformBusState {
  * 4. Requests to a controller driver (dependency/controller/calls.h) are
  *    made with Bus->Lock and the dependency lock held, often under the DMA
  *    lock too, so every request has a deadline and a controller driver must
- *    never call deviced while it handles one. See docs/device-controllers.md.
+ *    never call deviced while it handles one.
  */
 
 /**

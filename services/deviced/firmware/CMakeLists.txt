@@ -40,3 +40,8 @@ target_link_libraries(deviced-firmware PRIVATE
     libos-api
     c
 )
+
+# ACPICA's table manager, in builds with ACPI support.
+if (VALI_BUILD_FEATURE_ACPI)
+    add_subdirectory(acpi)
+endif ()

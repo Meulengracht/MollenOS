@@ -22,6 +22,7 @@
 #define __DEVICED_DMA_TYPES_H__
 
 #include <os/osdefs.h>
+#include <os/types/pci_window.h>
 
 #include <fdt/dma.h>
 
@@ -29,6 +30,11 @@
 typedef FdtDmaMap_t DmDmaMap_t;
 
 #define DM_DMA_MAX_RANGES FDT_DMA_MAX_RANGES
+
+// Most memory windows of one PCI root that a translated route carries. A PCI
+// root normally has two to four memory windows. A root with more gets no
+// translated DMA, because a shorter list would leave ranges in use.
+#define DM_DMA_MAX_ROOT_WINDOWS 16U
 
 enum DmDmaCachePolicy {
     // Cached RAM cannot be used for DMA yet because the bus does not know
@@ -67,21 +73,26 @@ enum DmDmaRouteKind {
  * device can target (AddressLimit), cache synchronization rules (CachePolicy),
  * and the reachable RAM ranges (Map).
  *
- * A direct route has at least one range in Map and leaves Segment and
- * RequesterId at 0. A translated route has no ranges. Its Segment is the PCI
- * segment group of the device, and RequesterId is the ID the device puts on
- * its DMA requests: the bus number in bits 15:8, the device number in bits 7:3
- * and the function number in bits 2:0.
+ * A direct route has at least one range in Map and leaves Segment,
+ * RequesterId and RootWindowCount at 0. A translated route has no ranges. Its
+ * Segment is the PCI segment group of the device, and RequesterId is the ID
+ * the device puts on its DMA requests: the bus number in bits 15:8, the device
+ * number in bits 7:3 and the function number in bits 2:0. The first
+ * RootWindowCount entries of RootWindows are the memory windows of the PCI
+ * root above the device, in bus addresses, without port I/O windows. The
+ * kernel keeps them out of the device addresses of the device's DMA domain.
  */
 typedef struct DmDmaDescription {
-    uuid_t                DeviceId;
-    uuid_t                HostId;
-    enum DmDmaRouteKind   RouteKind;
-    uint32_t              Segment;
-    uint32_t              RequesterId;
-    uint64_t              AddressLimit;
-    enum DmDmaCachePolicy CachePolicy;
-    DmDmaMap_t            Map;
+    uuid_t                  DeviceId;
+    uuid_t                  HostId;
+    enum DmDmaRouteKind     RouteKind;
+    uint32_t                Segment;
+    uint32_t                RequesterId;
+    uint64_t                AddressLimit;
+    enum DmDmaCachePolicy   CachePolicy;
+    DmDmaMap_t              Map;
+    uint32_t                RootWindowCount;
+    struct PciAddressWindow RootWindows[DM_DMA_MAX_ROOT_WINDOWS];
 } DmDmaDescription_t;
 
 #endif //!__DEVICED_DMA_TYPES_H__

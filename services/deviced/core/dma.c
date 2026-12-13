@@ -93,7 +93,8 @@ __LeaveDmaHost(
 // ranges and a known cache policy. A translated route has no ranges, because
 // the kernel picks the device addresses. It must be coherent, because the
 // kernel builds every domain as coherent, and its requester ID must fit in
-// the 16 bits of a PCI requester ID.
+// the 16 bits of a PCI requester ID. Only a translated route carries the
+// memory windows of its PCI root.
 static bool
 __DmaDescriptionIsValid(
     _In_ const DmDmaDescription_t* description)
@@ -105,11 +106,13 @@ __DmaDescriptionIsValid(
     switch (description->RouteKind) {
         case DmDmaRouteKindDirect:
             return description->Map.Count != 0 && description->Map.Count <= DMA_MAX_RANGES &&
+                description->RootWindowCount == 0 &&
                 (description->CachePolicy == DmDmaCacheCoherent ||
                  description->CachePolicy == DmDmaCacheNonCoherent);
 
         case DmDmaRouteKindTranslated:
             return description->Map.Count == 0 &&
+                description->RootWindowCount <= DM_DMA_MAX_ROOT_WINDOWS &&
                 description->CachePolicy == DmDmaCacheCoherent &&
                 description->RequesterId <= DM_DMA_REQUESTER_ID_MAX;
 
@@ -156,10 +159,85 @@ __RegisterDirectAttachment(
     return status;
 }
 
+// Tells whether two windows are equal in every field.
+static bool
+__SameWindow(
+    _In_ const struct PciAddressWindow* left,
+    _In_ const struct PciAddressWindow* right)
+{
+    return left->Space == right->Space && left->Attributes == right->Attributes &&
+        left->BusBase == right->BusBase && left->PhysicalBase == right->PhysicalBase &&
+        left->Length == right->Length;
+}
+
+oserr_t
+DmDmaGatherDomainWindows(
+    _In_    const DmDmaDescription_t* routes,
+    _In_    uint32_t                  routeCount,
+    _InOut_ OSDmaDomainParameters_t*  parameters)
+{
+    uint32_t count = 0;
+    oserr_t  status = OS_EOK;
+
+    if ((routes == NULL && routeCount != 0) || parameters == NULL || parameters->WindowCount != 0) {
+        ERROR("DmDmaGatherDomainWindows: invalid routes %p (%u) or request %p",
+              (const void*)routes, routeCount, (void*)parameters);
+        return OS_EINVALPARAMS;
+    }
+
+    for (uint32_t i = 0; i < routeCount && status == OS_EOK; i++) {
+        const DmDmaDescription_t* route = &routes[i];
+
+        if (route->RouteKind != DmDmaRouteKindTranslated || route->RootWindowCount > DM_DMA_MAX_ROOT_WINDOWS) {
+            ERROR("DmDmaGatherDomainWindows: route %u of segment %u requester 0x%04x is not translated "
+                  "or has %u windows", i, route->Segment, route->RequesterId, route->RootWindowCount);
+            status = OS_EINVALPARAMS;
+            break;
+        }
+
+        for (uint32_t j = 0; j < route->RootWindowCount; j++) {
+            const struct PciAddressWindow* window = &route->RootWindows[j];
+            bool                           known = false;
+
+            // Requesters below one root carry the same windows, which the
+            // kernel refuses to get twice.
+            for (uint32_t k = 0; k < count; k++) {
+                if (__SameWindow(&parameters->Windows[k], window)) {
+                    known = true;
+                    break;
+                }
+            }
+
+            if (known) {
+                continue;
+            }
+
+            if (count == DMA_DOMAIN_MAX_WINDOWS) {
+                WARNING("DmDmaGatherDomainWindows: the PCI roots of the domain have more than %u memory windows",
+                        DMA_DOMAIN_MAX_WINDOWS);
+                status = OS_ENOTSUPPORTED;
+                break;
+            }
+            parameters->Windows[count++] = *window;
+        }
+    }
+
+    // A failed list is not passed on in parts, as a missing window would go
+    // unnoticed by the kernel.
+    if (status != OS_EOK) {
+        memset(&parameters->Windows[0], 0, count * sizeof(struct PciAddressWindow));
+        return status;
+    }
+
+    parameters->WindowCount = count;
+    return OS_EOK;
+}
+
 // Step 1 of a translated route: create a DMA domain that holds only this
-// device and its one requester. The ID is saved in the record at once, so a
-// later retry skips this step. Flags, reserved fields and unused entries stay
-// zero, because the kernel refuses anything else.
+// device and its one requester, with the memory windows of the requester's
+// PCI root. The ID is saved in the record at once, so a later retry skips
+// this step. Flags and unused entries stay zero, because the kernel refuses
+// anything else.
 static oserr_t
 __CreateDmaDomain(
     _InOut_ DmDmaAttachment_t* entry)
@@ -178,6 +256,12 @@ __CreateDmaDomain(
     parameters.Requesters[0].Segment = description->Segment;
     parameters.Requesters[0].Id = description->RequesterId;
     parameters.Devices[0] = entry->Device;
+
+    // DmDmaGatherDomainWindows logs why it refuses the windows.
+    status = DmDmaGatherDomainWindows(description, 1, &parameters);
+    if (status != OS_EOK) {
+        return status;
+    }
 
     status = DMADomainCreate(
         g_dmDmaState.Manager,
@@ -629,13 +713,16 @@ __SameDmaDescription(
 {
     // Compare only the fields that mean something. Padding and unused range
     // slots hold no route information, so they must not make two otherwise
-    // identical descriptions look different. A direct route leaves Segment
-    // and RequesterId at 0, so comparing them always is safe.
+    // identical descriptions look different. A direct route leaves Segment,
+    // RequesterId and RootWindowCount at 0, so comparing them always is safe.
+    // The domain of a translated route was built with the saved root
+    // windows, so a route with other windows is another route.
     if (left->DeviceId != right->DeviceId || left->HostId != right->HostId ||
         left->RouteKind != right->RouteKind ||
         left->Segment != right->Segment || left->RequesterId != right->RequesterId ||
         left->AddressLimit != right->AddressLimit || left->CachePolicy != right->CachePolicy ||
-        left->Map.Count != right->Map.Count || left->Map.Count > DM_DMA_MAX_RANGES) {
+        left->Map.Count != right->Map.Count || left->Map.Count > DM_DMA_MAX_RANGES ||
+        left->RootWindowCount != right->RootWindowCount || left->RootWindowCount > DM_DMA_MAX_ROOT_WINDOWS) {
         return false;
     }
 
@@ -643,6 +730,12 @@ __SameDmaDescription(
         if (left->Map.Ranges[i].PhysicalBase != right->Map.Ranges[i].PhysicalBase ||
             left->Map.Ranges[i].DeviceBase != right->Map.Ranges[i].DeviceBase ||
             left->Map.Ranges[i].Length != right->Map.Ranges[i].Length) {
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i < left->RootWindowCount; i++) {
+        if (!__SameWindow(&left->RootWindows[i], &right->RootWindows[i])) {
             return false;
         }
     }

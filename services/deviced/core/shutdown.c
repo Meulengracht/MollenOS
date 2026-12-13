@@ -28,6 +28,10 @@
  *    set when driver a must stop before driver b.
  * 3. Pick the drivers one at a time. A driver may go when no driver that
  *    must stop before it is still waiting.
+ *
+ * For a power-off, the firmware's _PTS method runs after the last driver,
+ * when deviced runs the AML interpreter (docs/acpi-device-bus-design.md,
+ * D10). It may touch hardware that the drivers used, so it comes last.
  */
 
 #include <ddk/service-caller.h>
@@ -41,6 +45,9 @@
 #include <dependency/owners.h>
 #include <ddk/request-wait.h>
 #include <time-point.h>
+#ifdef __OSCONFIG_ACPI_SUPPORT
+#include <firmware/acpi/namespace.h>
+#endif
 
 #include "device-private.h"
 #include "drivers-private.h"
@@ -341,17 +348,43 @@ __StopDrivers(
     return firstError;
 }
 
+// Prepares the firmware for a power-off. Only the AML interpreter has
+// something to do (_PTS and the ACPI events), so builds without ACPI prepare
+// nothing.
+static oserr_t
+__PreparePowerOff(void)
+{
+#ifdef __OSCONFIG_ACPI_SUPPORT
+    oserr_t oserr;
+
+    oserr = AcpiNamespacePowerOffPrepare();
+    if (oserr != OS_EOK) {
+        ERROR("DmShutdown: preparing the ACPI power-off failed: %u", oserr);
+    }
+    return oserr;
+#else
+    return OS_EOK;
+#endif
+}
+
 oserr_t
 DmShutdown(
-    _In_ const struct gracht_security_context* caller)
+    _In_ const struct gracht_security_context* caller,
+    _In_ unsigned int                          kind)
 {
     struct timespec      totalDeadline;
     enum DmShutdownState found;
     oserr_t              firstError;
+    oserr_t              oserr;
 
     if (!ServiceCallerHasCapabilities(caller, CAPABILITY_POWER_CONTROL)) {
         WARNING("DmShutdown: refused a caller without the power-control capability");
         return OS_EPERMISSIONS;
+    }
+
+    if (kind != OSSYSTEMPOWER_OFF && kind != OSSYSTEMPOWER_REBOOT) {
+        WARNING("DmShutdown: refused a shutdown of unknown kind %u", kind);
+        return OS_EINVALPARAMS;
     }
 
     // Only the first request runs the shutdown. From here on, no driver is
@@ -370,6 +403,13 @@ DmShutdown(
         firstError = OS_EUNKNOWN;
     } else {
         firstError = __StopDrivers(&totalDeadline);
+    }
+
+    if (kind == OSSYSTEMPOWER_OFF) {
+        oserr = __PreparePowerOff();
+        if (firstError == OS_EOK) {
+            firstError = oserr;
+        }
     }
 
     DmDriversShutdownDone();

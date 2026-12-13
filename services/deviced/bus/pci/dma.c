@@ -19,7 +19,7 @@
 //#define __TRACE
 
 #include <ddk/utils.h>
-#include <ddk/pci/acpi.h>
+#include <os/types/acpi_pci.h>
 #include <string.h>
 
 #include <bus/pci/dma.h>
@@ -46,6 +46,37 @@ PciHostGetIdentityDma(
 #endif
 }
 
+// Copies the memory windows of an ACPI host into a translated description.
+// The kernel keeps them out of the device addresses of each DMA domain below
+// the host. Port I/O windows are left out, as device addresses never reach
+// them. A partial list would leave a window in use, so a root with more
+// memory windows than the description holds is refused.
+static oserr_t
+__CopyRootWindows(
+    _In_    const PciHost_t*          host,
+    _InOut_ struct PciDmaDescription* description)
+{
+    uint32_t count = 0;
+
+    for (size_t i = 0; i < host->Resources.Count; i++) {
+        const struct PciAddressWindow* window = &host->Resources.Windows[i];
+
+        if (window->Space == PciAddressIo) {
+            continue;
+        }
+
+        if (count == DM_DMA_MAX_ROOT_WINDOWS) {
+            WARNING("__CopyRootWindows: root %u has more than %u memory windows, translated DMA is refused",
+                    host->AcpiRootId, DM_DMA_MAX_ROOT_WINDOWS);
+            return OS_ENOTSUPPORTED;
+        }
+        description->RootWindows[count++] = *window;
+    }
+
+    description->RootWindowCount = count;
+    return OS_EOK;
+}
+
 oserr_t
 PciHostGetAcpiDma(
     _In_  PciHost_t*                host,
@@ -53,6 +84,7 @@ PciHostGetAcpiDma(
 {
     struct PciDmaDescription result = { 0 };
     const AcpiPciDma_t*      policy;
+    oserr_t                  status;
 
     if (host == NULL || description == NULL) {
         WARNING("PciHostGetAcpiDma: missing host or output (host=%p, description=%p)", host, description);
@@ -105,13 +137,18 @@ PciHostGetAcpiDma(
     // The DMA of a translated root passes an IOMMU. deviced creates a DMA
     // domain for each device, and the kernel picks the device addresses inside
     // it. So there are no ranges to report, only the highest address the root
-    // allows.
+    // allows, and the memory windows of the root that the domain must keep
+    // out of its device addresses.
     if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {
         result.RouteKind = DmDmaRouteKindTranslated;
         result.AddressLimit = policy->AddressLimit;
-        DEBUG("PciHostGetAcpiDma: host %u root %u coherent translated DMA limit=0x%llx",
+        status = __CopyRootWindows(host, &result);
+        if (status != OS_EOK) {
+            return status;
+        }
+        DEBUG("PciHostGetAcpiDma: host %u root %u coherent translated DMA limit=0x%llx, %u memory windows",
               host->Identification.HostId, host->AcpiRootId,
-              (unsigned long long)policy->AddressLimit);
+              (unsigned long long)policy->AddressLimit, result.RootWindowCount);
 
         *description = result;
         return OS_EOK;

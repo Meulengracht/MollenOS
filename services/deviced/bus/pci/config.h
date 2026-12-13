@@ -141,6 +141,57 @@ PciWrite8(
     _In_ uint8_t      Value);
 
 /**
+ * @brief Reads a configuration register through the registered host that
+ * covers the segment and bus. For callers that have no host, such as the AML
+ * handler of PCI_Config regions (firmware/acpi/pci-config.c). Nothing is
+ * logged, so the caller can log one line for the whole access.
+ *
+ * @param segment PCI segment.
+ * @param bus Bus number.
+ * @param slot Device slot number from 0 through 31.
+ * @param function Function number from 0 through 7.
+ * @param reg Byte offset within configuration space, aligned to width.
+ * @param width Access size in bytes: 1, 2 or 4.
+ * @param valueOut Receives the value. Unchanged on failure.
+ * @return OS_EOK. OS_ENOENT when no registered host covers the bus, in which
+ *         case nothing was accessed. OS_EINVALPARAMS for an invalid slot,
+ *         function, width or alignment. OS_ENOTSUPPORTED for a register the
+ *         host can't reach, such as one above 255 on the legacy ports.
+ */
+__EXTERN oserr_t
+PciConfigRead(
+    _In_  unsigned int segment,
+    _In_  unsigned int bus,
+    _In_  unsigned int slot,
+    _In_  unsigned int function,
+    _In_  size_t       reg,
+    _In_  size_t       width,
+    _Out_ size_t*      valueOut);
+
+/**
+ * @brief Writes a configuration register through the registered host that
+ * covers the segment and bus. See PciConfigRead.
+ *
+ * @param segment PCI segment.
+ * @param bus Bus number.
+ * @param slot Device slot number from 0 through 31.
+ * @param function Function number from 0 through 7.
+ * @param reg Byte offset within configuration space, aligned to width.
+ * @param width Access size in bytes: 1, 2 or 4.
+ * @param value The value. Only the selected width is written.
+ * @return The answers of PciConfigRead.
+ */
+__EXTERN oserr_t
+PciConfigWrite(
+    _In_ unsigned int segment,
+    _In_ unsigned int bus,
+    _In_ unsigned int slot,
+    _In_ unsigned int function,
+    _In_ size_t       reg,
+    _In_ size_t       width,
+    _In_ size_t       value);
+
+/**
  * @brief Reads a configuration register using the device host and bus address.
  *
  * @param Device Device with an initialized host and bus address.
