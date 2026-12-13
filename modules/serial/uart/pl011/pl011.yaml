@@ -12,3 +12,10 @@ driver:
   capabilities:
     - deviceio-access
     - interrupt-control
+
+  # The second port of QEMU virt, and other ARMH0011 ports that ACPI
+  # describes (stage B3 of docs/acpi-device-bus-design.md). They have no
+  # clock, so they run at a fixed rate. The console port of the SPCR is kept
+  # by the kernel, and the ACPI device bus never gives it to a driver.
+  acpi-ids:
+    - ARMH0011

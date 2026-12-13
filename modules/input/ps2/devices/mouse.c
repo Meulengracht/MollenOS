@@ -21,6 +21,9 @@
  * http://wiki.osdev.org/PS2
  */
 
+//#define __TRACE
+
+#include <ddk/utils.h>
 #include <io.h>
 #include "mouse.h"
 #include <gracht/link/vali.h>
@@ -113,6 +116,7 @@ static void __ParseButtonData(
         }
 
         port->device_data.mouse.buttonState = buttons;
+        TRACE("PS2MouseInterrupt: button %u, modifiers 0x%x", (unsigned int)bitScanForward(changed), modifiers);
         ctt_input_event_button_event_all(__crt_get_module_server(), port->DeviceId,
                                          VK_LBUTTON + bitScanForward(changed), modifiers);
     }
@@ -137,6 +141,7 @@ static void __ParseCursorData(
     }
 
     if (rel_x || rel_y || rel_z) {
+        TRACE("PS2MouseInterrupt: cursor x=%i, y=%i, z=%i", rel_x, rel_y, rel_z);
         ctt_input_event_cursor_event_all(__crt_get_module_server(), port->DeviceId, 0, rel_x, rel_y, rel_z);
     }
 }

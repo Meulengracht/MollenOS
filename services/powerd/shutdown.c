@@ -119,16 +119,18 @@ __ShutdownFiled(void)
     return result;
 }
 
-// Step 2: deviced stops every driver.
+// Step 2: deviced stops every driver. It gets the kind, so that for a
+// power-off it can run the firmware's _PTS method after the last driver.
 static oserr_t
-__ShutdownDeviced(void)
+__ShutdownDeviced(
+    _In_ enum OSSystemPowerKind kind)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
     oserr_t                  result;
     oserr_t                  oserr;
     int                      status;
 
-    status = sys_device_shutdown(GetGrachtClient(), &msg.base);
+    status = sys_device_shutdown(GetGrachtClient(), &msg.base, (unsigned int)kind);
     oserr = __AwaitStep(status, &msg.base, "deviced shutdown", POWERD_DEVICED_LIMIT_MS);
     if (oserr != OS_EOK) {
         return oserr;
@@ -176,7 +178,7 @@ PowerShutdown(
         NOTICE("powerd: filed unmounted every filesystem");
     }
 
-    oserr = __ShutdownDeviced();
+    oserr = __ShutdownDeviced(powerKind);
     if (oserr != OS_EOK) {
         WARNING("powerd: deviced did not stop every driver: %u, going on", oserr);
     } else {

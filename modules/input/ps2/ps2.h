@@ -24,6 +24,7 @@
 #ifndef _DRIVER_PS2_CONTROLLER_H_
 #define _DRIVER_PS2_CONTROLLER_H_
 
+#include <ddk/devices/acpi.h>
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/interrupt.h>
 #include <gracht/link/socket.h>
@@ -81,6 +82,17 @@
 #define PS2_PORT1_IRQ               0x01
 #define PS2_PORT2_IRQ               0x0C
 
+// The ACPI IDs of ps2.yaml (docs/acpi-device-bus-design.md, D27). The
+// keyboard device describes the controller: its two I/O ports and the
+// interrupt of the first port. The mouse device holds the interrupt of the
+// second port.
+#define PS2_ACPI_KEYBOARD_ID        "PNP0303"
+#define PS2_ACPI_AUX_ID             "PNP0F13"
+
+// The I/O ports of the controller, as the ACPI keyboard device lists them.
+#define PS2_DATA_PORT               0x60
+#define PS2_COMMAND_PORT            0x64
+
 /* Command stack definitions */
 #define PS2_FAILED_COMMAND          0xFF
 #define PS2_RESEND_COMMAND          0xFE
@@ -114,14 +126,30 @@ typedef enum PS2PortState {
     PortStateActive
 } PS2PortState_t;
 
+/**
+ * Whether the device found on a port is registered with deviced. A port's
+ * device is registered once the line of its interrupt is known. On an ACPI
+ * machine that line belongs to a namespace device that may arrive later
+ * (main.c).
+ */
+typedef enum PS2PortDeviceState {
+    // No device was found on the port, or it is not registered yet.
+    PS2PortDeviceNone,
+    // A device was found, and waits for the ACPI device with its interrupt.
+    PS2PortDeviceWaiting,
+    // The device is registered, and DeviceId holds its ID.
+    PS2PortDeviceRegistered
+} PS2PortDeviceState_t;
+
 typedef struct PS2Port {
-    int               Index;
-    uuid_t            DeviceId;
-    DeviceInterrupt_t Interrupt;
-    PS2Command_t      ActiveCommand;
-    PS2PortState_t    State;
-    unsigned int      Signature;
-    int               event_descriptor;
+    int                  Index;
+    uuid_t               DeviceId;
+    PS2PortDeviceState_t DeviceState;
+    DeviceInterrupt_t    Interrupt;
+    PS2Command_t         ActiveCommand;
+    PS2PortState_t       State;
+    unsigned int         Signature;
+    int                  event_descriptor;
 
     // Device state information
     uint8_t      ResponseBuffer[PS2_RINGBUFFER_SIZE];
@@ -145,17 +173,59 @@ typedef struct PS2Port {
     } device_data;
 } PS2Port_t;
 
+/**
+ * Which firmware described the controller, and so where the lines of its
+ * ports come from.
+ */
+typedef enum PS2ControllerSource {
+    // No controller was registered yet.
+    PS2ControllerNotFound,
+    // deviced registered a fixed BusDevice_t with the two ports
+    // (bus/legacy/fixed.c). The ports use ISA IRQ 1 and 12.
+    PS2ControllerLegacy,
+    // The ACPI keyboard device (PS2_ACPI_KEYBOARD_ID) gave the ports and the
+    // line of the first port. The ACPI mouse device (PS2_ACPI_AUX_ID) gives
+    // the line of the second port.
+    PS2ControllerAcpi
+} PS2ControllerSource_t;
+
+/**
+ * @brief The controller. Device is the description it was found by, kept
+ * until unload. DataSpace and CommandSpace are copies of its two I/O spaces,
+ * which Data and Command point to once they are acquired. AuxDevice is the
+ * ACPI mouse device, UUID_INVALID until it arrives. It may arrive before or
+ * after the keyboard device.
+ */
 typedef struct PS2Controller {
-    BusDevice_t* Device;
-    DeviceIo_t*  Command;
-    DeviceIo_t*  Data;
-    PS2Port_t    Ports[PS2_MAXPORTS];
+    PS2ControllerSource_t Source;
+    Device_t*             Device;
+    uuid_t                AuxDevice;
+    DeviceIo_t            DataSpace;
+    DeviceIo_t            CommandSpace;
+    DeviceIo_t*           Command;
+    DeviceIo_t*           Data;
+    PS2Port_t             Ports[PS2_MAXPORTS];
 } PS2Controller_t;
 
 /* PS2PortInitialize
- * Initializes the given port and tries to identify the device on the port */
+ * Initializes the given port and tries to identify the device on the port.
+ * The port's interrupt is set up for the legacy ISA line. The caller
+ * registers the device it found (PS2RegisterDevice) once the line of the
+ * port is known. */
 __EXTERN oserr_t
 PS2PortInitialize(
+    _In_ PS2Port_t* port);
+
+/**
+ * @brief Registers the device found on a port with deviced, as a child of the
+ * controller, so the driver gets it back and starts the keyboard or mouse.
+ * Stores its ID in DeviceId.
+ *
+ * @param port A port whose State is PortStateConnected.
+ * @return OS_EOK, or OS_EUNKNOWN when deviced refused the device.
+ */
+__EXTERN oserr_t
+PS2RegisterDevice(
     _In_ PS2Port_t* port);
 
 /**

@@ -189,6 +189,20 @@ __Enable(
     return __Write(hardware, PL011_CR, PL011_CR_UARTEN | PL011_CR_TXE | PL011_CR_RXE | PL011_CR_RTS);
 }
 
+// Tells whether line settings are the fixed line of a port without a clock
+// (PL011_RATE_FIXED): the default line.
+static int
+__IsFixedLine(
+    _In_ const Pl011Line_t* line)
+{
+    Pl011Line_t fixed;
+
+    Pl011LineDefault(&fixed);
+    return line->BaudRate == fixed.BaudRate && line->DataBits == fixed.DataBits &&
+        line->Parity == fixed.Parity && line->StopBits == fixed.StopBits &&
+        line->FlowControl == fixed.FlowControl;
+}
+
 // Checks line settings and works out their register values. Writes nothing.
 static oserr_t
 __CheckLine(
@@ -212,17 +226,25 @@ Pl011HardwareStart(
     _InOut_ Pl011Hardware_t*   hardware,
     _In_    const Pl011Line_t* line)
 {
-    uint32_t integer;
-    uint32_t fraction;
-    uint32_t control;
+    uint32_t integer = 0;
+    uint32_t fraction = 0;
+    uint32_t control = 0;
     oserr_t  status;
 
-    status = __CheckLine(hardware, line, &integer, &fraction, &control);
-    if (status != OS_EOK) {
-        ERROR("PL011: line settings %u baud, %u data bits, parity %u, %u stop bits cannot be used with a %llu Hz "
-            "clock: %u", line->BaudRate, line->DataBits, line->Parity, line->StopBits,
-            (unsigned long long)hardware->ClockRate, status);
-        return status;
+    if (hardware->Rate == PL011_RATE_FIXED) {
+        if (!__IsFixedLine(line)) {
+            ERROR("PL011: a port without a clock only runs at its fixed line, not at %u baud, %u data bits, "
+                "parity %u, %u stop bits", line->BaudRate, line->DataBits, line->Parity, line->StopBits);
+            return OS_ENOTSUPPORTED;
+        }
+    } else {
+        status = __CheckLine(hardware, line, &integer, &fraction, &control);
+        if (status != OS_EOK) {
+            ERROR("PL011: line settings %u baud, %u data bits, parity %u, %u stop bits cannot be used with a %llu Hz "
+                "clock: %u", line->BaudRate, line->DataBits, line->Parity, line->StopBits,
+                (unsigned long long)hardware->ClockRate, status);
+            return status;
+        }
     }
 
     // The firmware or an earlier driver may have left the port running with
@@ -233,9 +255,13 @@ Pl011HardwareStart(
         return status;
     }
 
-    status = __ProgramLine(hardware, integer, fraction, control);
-    if (status != OS_EOK) {
-        return status;
+    // A port without a clock keeps the divisor and line control firmware
+    // left. Writing LCR_H would also make it take the divisor again.
+    if (hardware->Rate != PL011_RATE_FIXED) {
+        status = __ProgramLine(hardware, integer, fraction, control);
+        if (status != OS_EOK) {
+            return status;
+        }
     }
 
     // Interrupt when the FIFOs are half full (receive) or half empty
@@ -331,6 +357,11 @@ Pl011HardwareSetLine(
     uint32_t fraction;
     uint32_t control;
     oserr_t  status;
+
+    // A port without a clock has no other line to change to.
+    if (hardware->Rate == PL011_RATE_FIXED) {
+        return __IsFixedLine(line) ? OS_EOK : OS_ENOTSUPPORTED;
+    }
 
     status = __CheckLine(hardware, line, &integer, &fraction, &control);
     if (status != OS_EOK) {

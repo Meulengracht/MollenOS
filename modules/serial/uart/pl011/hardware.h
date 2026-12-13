@@ -62,6 +62,22 @@ typedef struct Pl011Line {
 } Pl011Line_t;
 
 /**
+ * @brief Where the baud rate of a port comes from.
+ */
+enum Pl011RateSource {
+    // The driver divides the reference clock of the device (Device Tree).
+    // Every line setting the divisor can reach may be used.
+    PL011_RATE_FROM_CLOCK = 0,
+    // ACPI gives no clock for an ARMH0011 port, so the driver can't work out
+    // a divisor. The port keeps the divisor and the line control firmware
+    // left, and the line is fixed at 115200 baud, 8 data bits, no parity, 1
+    // stop bit, as Linux's sbsa-uart driver does for ARMH0011 without a
+    // Device Tree (sbsa_uart_probe and sbsa_uart_set_termios in
+    // drivers/tty/serial/amba-pl011.c).
+    PL011_RATE_FIXED
+};
+
+/**
  * @brief Counts since the port was set up. See serial_counters in
  * protocols/contracts/serial.gr for what each one means.
  */
@@ -78,18 +94,20 @@ typedef struct Pl011Counters {
 /**
  * @brief Register state of one port.
  * Registers is the mapped register window, at least
- * PL011_WINDOW_MINIMUM_LENGTH bytes. ClockRate is the reference clock
- * (UARTCLK) in Hz. Line holds the settings in use once
+ * PL011_WINDOW_MINIMUM_LENGTH bytes. Rate says where the baud rate comes
+ * from. ClockRate is the reference clock (UARTCLK) in Hz, 0 with
+ * PL011_RATE_FIXED. Line holds the settings in use once
  * Pl011HardwareStart has succeeded. Mask holds the PL011_INT_* causes the
  * port wants enabled. The fast interrupt handler clears IMSC, and
  * Pl011HardwareUnmask writes Mask back.
  */
 typedef struct Pl011Hardware {
-    DeviceIo_t*     Registers;
-    uint64_t        ClockRate;
-    Pl011Line_t     Line;
-    uint32_t        Mask;
-    Pl011Counters_t Counters;
+    DeviceIo_t*          Registers;
+    enum Pl011RateSource Rate;
+    uint64_t             ClockRate;
+    Pl011Line_t          Line;
+    uint32_t             Mask;
+    Pl011Counters_t      Counters;
 } Pl011Hardware_t;
 
 /**
@@ -135,8 +153,11 @@ Pl011LineControl(
 /**
  * @brief Set up a port from any state: turn it off, clear every interrupt,
  * apply the line settings, then turn on sending and receiving with the
- * receive causes enabled.
- * @param hardware Port with a mapped window and a known clock rate.
+ * receive causes enabled. With PL011_RATE_FIXED the divisor and the line
+ * control are left as firmware set them, and only the fixed line is
+ * accepted (OS_ENOTSUPPORTED for any other, before any write).
+ * @param hardware Port with a mapped window and a known clock rate, or
+ *                 PL011_RATE_FIXED.
  * @param line Settings to use. Checked before any register is written.
  * @return OS_EOK, a settings error from Pl011Divisor or Pl011LineControl, or
  *         a register write error.
@@ -147,7 +168,8 @@ Pl011HardwareStart(
     _In_    const Pl011Line_t* line);
 
 /**
- * @brief Change the line settings of a running port.
+ * @brief Change the line settings of a running port. With PL011_RATE_FIXED
+ * only the fixed line is accepted, and nothing is written.
  * Order, from the TRM: wait until the transmit FIFO is empty and the last
  * byte has left, take what is in the receive FIFO, turn the port off,
  * empty the FIFOs, write the divisor and LCR_H, turn the port back on.

@@ -19,7 +19,8 @@
  * Setup of a port, in this order:
  * 1. DevicePrepare. deviced starts the port's reference clock and gives its
  *    pins the UART function. No register may be touched before this.
- * 2. Map the register window and read the reference clock rate.
+ * 2. Map the register window and read the reference clock rate. A port the
+ *    ACPI device bus describes has no clock, and runs at a fixed rate.
  * 3. Turn the port off and mask it, so the interrupt cannot fire early.
  * 4. Install the interrupt.
  * 5. Start the port with the default line settings.
@@ -100,6 +101,12 @@ __MapPort(
     }
     port->State = PL011_PORT_MAPPED;
     port->Hardware.Registers = &port->Registers;
+
+    // An ACPI port has no clock to ask for. It runs at its fixed rate.
+    if (port->Hardware.Rate == PL011_RATE_FIXED) {
+        port->Hardware.ClockRate = 0;
+        return OS_EOK;
+    }
 
     // Clock 0 is the reference clock (UARTCLK) that the baud rate divides.
     status = DeviceClockGetRate(port->DeviceId, 0, &port->Hardware.ClockRate);
@@ -248,7 +255,9 @@ Pl011PortsInitialize(void)
 
 void
 Pl011PortRegister(
-    _In_ uuid_t deviceId)
+    _In_ uuid_t               deviceId,
+    _In_ enum Pl011RateSource rate,
+    _In_ const char*          name)
 {
     Pl011Port_t* port;
     oserr_t      status;
@@ -269,6 +278,7 @@ Pl011PortRegister(
 
     ELEMENT_INIT(&port->Header, (void*)(uintptr_t)deviceId, port);
     port->DeviceId = deviceId;
+    port->Hardware.Rate = rate;
     list_append(&g_ports, &port->Header);
 
     status = __MapPort(port);
@@ -287,8 +297,13 @@ Pl011PortRegister(
         return;
     }
 
-    NOTICE("PL011 %u: ready, %u baud from a %llu Hz clock", deviceId,
-        port->Hardware.Line.BaudRate, (unsigned long long)port->Hardware.ClockRate);
+    if (rate == PL011_RATE_FIXED) {
+        NOTICE("PL011 %u: port of %s started at a fixed rate of %u baud", deviceId, name,
+            port->Hardware.Line.BaudRate);
+    } else {
+        NOTICE("PL011 %u: ready, %u baud from a %llu Hz clock", deviceId,
+            port->Hardware.Line.BaudRate, (unsigned long long)port->Hardware.ClockRate);
+    }
     usched_mtx_unlock(&g_lock);
 }
 

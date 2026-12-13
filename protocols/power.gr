@@ -20,8 +20,9 @@ enum shutdown_kind {
 
 service power : message {
     // Shuts the system down. powerd asks filed to unmount every filesystem
-    // (60 seconds), then deviced to stop every driver (120 seconds), then the
-    // kernel to turn the machine off or reset it. A step that fails or does
+    // (60 seconds), then deviced to stop every driver (120 seconds, with the
+    // kind, so deviced can prepare a power-off), then the kernel to turn the
+    // machine off or reset it. A step that fails or does
     // not answer in time is logged, and the next step runs anyway.
     // A shutdown that works never answers, as the machine goes off or resets.
     // Results:

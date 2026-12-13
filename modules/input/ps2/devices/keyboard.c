@@ -209,6 +209,7 @@ PS2KeyboardInterrupt(
             buttonEvent.modifiers &= ~(KEY_MODIFIER_EXTENDED);
 
             __HandleKeyCode(port, &buttonEvent);
+            TRACE("PS2KeyboardInterrupt: key 0x%x, modifiers 0x%x", buttonEvent.keycode, buttonEvent.modifiers);
             ctt_input_event_button_event_all(__crt_get_module_server(), port->DeviceId,
                                              buttonEvent.keycode, buttonEvent.modifiers);
         }

@@ -5,6 +5,8 @@ driver:
     - deviceio-access
     - interrupt-control
 
+  # The controller of fixed.c on a machine without the ACPI device bus, and
+  # the port devices the driver registers itself.
   type:
     - class: 0
     - subclass: 0
@@ -12,3 +14,10 @@ driver:
   vendors:
   - 0xFFEF:
     - 0x30
+
+  # The keyboard and mouse devices of the ACPI namespace (D27 of
+  # docs/acpi-device-bus-design.md). The keyboard device describes the
+  # controller, the mouse device the interrupt of the second port.
+  acpi-ids:
+    - PNP0303
+    - PNP0F13

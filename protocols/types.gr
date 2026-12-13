@@ -170,11 +170,26 @@ struct device_platform {
     platform_interrupt[] interrupts;
 }
 
+// The identity of an ACPI namespace device (ddk/devices/acpi.h). ids holds
+// the _HID and each _CID, each ended by a NUL byte.
+struct device_acpi {
+    device_base;
+    uint32  version;
+    uint32  status;
+    uint32  flags;
+    uint8[] ids;
+    string  uid;
+    string  path;
+}
+
+// The variant member is the kind of the description on the wire. New kinds
+// are added at the end, so the numbers of the others stay the same.
 struct device {
     variant content {
         device_base base;
         device_bus  bus;
         device_usb  usb;
         device_platform platform;
+        device_acpi acpi;
     }
 }

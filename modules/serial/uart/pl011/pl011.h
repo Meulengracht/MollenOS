@@ -111,11 +111,16 @@ Pl011PortsInitialize(void);
  * Failures are logged. A port whose setup failed is torn down at once. If
  * that teardown fails too, the port stays listed, not serving, until
  * Pl011PortUnregister or Pl011PortsReleaseAll tries again.
- * @param deviceId Platform device of the port.
+ * @param deviceId Platform or ACPI device of the port.
+ * @param rate     PL011_RATE_FROM_CLOCK for a Device Tree port, which has a
+ *                 reference clock. PL011_RATE_FIXED for an ACPI port.
+ * @param name     What the log calls the port (its ACPI path). Not kept.
  */
 __EXTERN void
 Pl011PortRegister(
-    _In_ uuid_t deviceId);
+    _In_ uuid_t               deviceId,
+    _In_ enum Pl011RateSource rate,
+    _In_ const char*          name);
 
 /**
  * @brief Tear a port down and free it.

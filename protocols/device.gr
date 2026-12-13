@@ -30,13 +30,20 @@ service device : message {
     // and all of them together 120 seconds. A driver that does not answer in
     // time is logged and the next one is asked. Only a caller with the
     // POWER_CONTROL capability may ask, which is the power service.
+    // kind is what the shutdown ends with, with the values of enum
+    // OSSystemPowerKind (os/types/power.h): 1 power-off, 2 reboot. For a
+    // power-off, deviced then runs the firmware's _PTS method and turns the
+    // ACPI events off, when it runs the AML interpreter
+    // (docs/acpi-device-bus-design.md, D10). For a reboot it runs nothing.
     // Results:
     //   OS_EOK          every driver stopped, or a shutdown finished before.
     //   OS_EBUSY        a shutdown is running.
+    //   OS_EINVALPARAMS kind is not a power-off or a reboot. Nothing was done.
     //   OS_EPERMISSIONS the caller does not hold POWER_CONTROL.
     //   OS_ETIMEOUT     a driver did not answer in time, or no time was left
     //                   to ask it.
-    //   Another error   the first error a driver answered with, or the error
-    //                   of a request that could not be sent.
-    func shutdown() : (oserr_t result) = 10;
+    //   Another error   the first error a driver answered with, the error
+    //                   of a request that could not be sent, or OS_EUNKNOWN
+    //                   when preparing the power-off failed.
+    func shutdown(uint kind) : (oserr_t result) = 10;
 }

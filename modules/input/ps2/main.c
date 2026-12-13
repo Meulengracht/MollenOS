@@ -19,8 +19,21 @@
  *
  * X86 PS2 Controller (Controller) Driver
  * http://wiki.osdev.org/PS2
+ *
+ * The controller is found in one of two ways:
+ *   Legacy  deviced registers a fixed BusDevice_t with the two ports
+ *           (bus/legacy/fixed.c) on a machine without the ACPI device bus.
+ *           The ports use ISA IRQ 1 and 12.
+ *   ACPI    the ACPI device bus binds the keyboard device (PNP0303) and the
+ *           mouse device (PNP0F13) of the namespace to this driver. The
+ *           keyboard device gives the two ports and the interrupt of the
+ *           first port, the mouse device the interrupt of the second. They
+ *           may arrive in either order.
+ * Each device found on a port is registered as a child device once the line
+ * of its port's interrupt is known, and comes back here as a port device.
  */
 
+#include <ddk/devices/resources.h>
 #include <ddk/service.h>
 #include <ddk/utils.h>
 #include <ddk/convert.h>
@@ -150,26 +163,81 @@ PS2SelfTest(void)
     return (i == 5) ? OS_EUNKNOWN : OS_EOK;
 }
 
-oserr_t
-PS2Initialize(
-    _In_ Device_t* device)
+// Sets up the interrupt of a port for the line of its ACPI device: source 0
+// of that device, which the ACPI device bus answers with the GSIV of its
+// _CRS. Legacy ports keep the ISA line that PS2PortInitialize set.
+static oserr_t
+__UseAcpiInterrupt(
+    _InOut_ PS2Port_t* port,
+    _In_    uuid_t     deviceId)
+{
+    Device_t source = { .Id = deviceId, .Length = sizeof(Device_t) };
+    oserr_t  status;
+
+    DeviceInterruptInitialize(&port->Interrupt, &source);
+    port->Interrupt.Flags = INTERRUPT_EXCLUSIVE;
+    status = DeviceInterruptSelectSource(&port->Interrupt, 0);
+    if (status != OS_EOK) {
+        ERROR("PS2: port %i can't use the interrupt of ACPI device %u (%u)", port->Index, deviceId, status);
+    }
+    return status;
+}
+
+// Registers the device found on a port, once the line of its interrupt is
+// known. A port of an ACPI controller whose ACPI device has not arrived yet
+// waits for it (__RegisterAuxDevice).
+static void
+__StartPort(
+    _InOut_ PS2Port_t* port)
+{
+    uuid_t  source = UUID_INVALID;
+    oserr_t status;
+
+    if (port->State != PortStateConnected || port->DeviceState == PS2PortDeviceRegistered) {
+        return;
+    }
+
+    if (Ps2Controller->Source == PS2ControllerAcpi) {
+        source = port->Index == 0 ? Ps2Controller->Device->Id : Ps2Controller->AuxDevice;
+        if (source == UUID_INVALID) {
+            TRACE("PS2: port %i waits for the ACPI device of its interrupt", port->Index);
+            port->DeviceState = PS2PortDeviceWaiting;
+            return;
+        }
+
+        status = __UseAcpiInterrupt(port, source);
+        if (status != OS_EOK) {
+            return;
+        }
+    }
+
+    status = PS2RegisterDevice(port);
+    if (status != OS_EOK) {
+        ERROR("PS2: the device of port %i could not be registered (%u)", port->Index, status);
+    }
+}
+
+// Brings up the controller once its two I/O spaces are in DataSpace and
+// CommandSpace: acquire them, run the self test, initialize both ports and
+// register the device found on each port whose line is known.
+static oserr_t
+__InitializeController(void)
 {
     oserr_t oserr;
     uint8_t temp;
     int     i;
 
-    Ps2Controller->Device = (BusDevice_t*)device;
-
-    // No problem, last thing is to acquire the io-spaces, and just return that as result
-    if (DeviceIoAcquire(&Ps2Controller->Device->IoSpaces[0]) != OS_EOK ||
-        DeviceIoAcquire(&Ps2Controller->Device->IoSpaces[1]) != OS_EOK) {
-        ERROR(" > failed to acquire ps2 io spaces");
+    if (DeviceIoAcquire(&Ps2Controller->DataSpace) != OS_EOK) {
+        ERROR("PS2: failed to acquire the data port");
         return OS_EUNKNOWN;
     }
+    Ps2Controller->Data = &Ps2Controller->DataSpace;
 
-    // Data is at 0x60 - the first space, Command is at 0x64, the second space
-    Ps2Controller->Data    = &Ps2Controller->Device->IoSpaces[0];
-    Ps2Controller->Command = &Ps2Controller->Device->IoSpaces[1];
+    if (DeviceIoAcquire(&Ps2Controller->CommandSpace) != OS_EOK) {
+        ERROR("PS2: failed to acquire the command port");
+        return OS_EUNKNOWN;
+    }
+    Ps2Controller->Command = &Ps2Controller->CommandSpace;
 
     // Disable Devices
     PS2SendCommand(PS2_DISABLE_PORT1);
@@ -210,7 +278,127 @@ PS2Initialize(
             Ps2Controller->Ports[i].State = PortStateDisabled;
         }
     }
+
+    for (i = 0; i < PS2_MAXPORTS; i++) {
+        __StartPort(&Ps2Controller->Ports[i]);
+    }
     return OS_EOK;
+}
+
+oserr_t
+PS2Initialize(
+    _In_ Device_t* device)
+{
+    BusDevice_t* bus = (BusDevice_t*)device;
+
+    // Data is at 0x60, the first space. Command is at 0x64, the second.
+    Ps2Controller->Device = device;
+    Ps2Controller->Source = PS2ControllerLegacy;
+    Ps2Controller->DataSpace = bus->IoSpaces[0];
+    Ps2Controller->CommandSpace = bus->IoSpaces[1];
+    return __InitializeController();
+}
+
+// Finds the I/O space of one controller port among the resources of the
+// ACPI keyboard device. Each port is matched by its address, in any order.
+static oserr_t
+__FindPortSpace(
+    _In_  const struct DeviceResources* resources,
+    _In_  uint16_t                      port,
+    _Out_ DeviceIo_t*                   spaceOut)
+{
+    for (uint32_t i = 0; i < resources->Count && i < DEVICE_MAX_REGISTERS; i++) {
+        const DeviceIo_t* space = &resources->Registers[i];
+
+        if (space->Type == DeviceIoPortBased && space->Access.Port.Base == port && space->Access.Port.Length >= 1) {
+            *spaceOut = *space;
+            return OS_EOK;
+        }
+    }
+    return OS_ENOENT;
+}
+
+// Brings up the controller from the ACPI keyboard device: its I/O ports at
+// 0x60 and 0x64 come from the device's _CRS through the ACPI device bus.
+static oserr_t
+__InitializeAcpiController(
+    _In_ AcpiDevice_t* device)
+{
+    struct DeviceResources resources;
+    oserr_t                status;
+
+    Ps2Controller->Device = &device->Base;
+    Ps2Controller->Source = PS2ControllerAcpi;
+
+    status = DeviceGetResources(device->Base.Id, &resources);
+    if (status != OS_EOK) {
+        ERROR("PS2: the resources of %s could not be read (%u)", device->Path, status);
+        return status;
+    }
+
+    status = __FindPortSpace(&resources, PS2_DATA_PORT, &Ps2Controller->DataSpace);
+    if (status == OS_EOK) {
+        status = __FindPortSpace(&resources, PS2_COMMAND_PORT, &Ps2Controller->CommandSpace);
+    }
+    if (status != OS_EOK) {
+        ERROR("PS2: %s does not list the ports 0x%x and 0x%x (%u ranges)", device->Path, PS2_DATA_PORT,
+              PS2_COMMAND_PORT, resources.Count);
+        return status;
+    }
+
+    NOTICE("PS2: controller of %s at ports 0x%x and 0x%x", device->Path, PS2_DATA_PORT, PS2_COMMAND_PORT);
+    return __InitializeController();
+}
+
+// The ACPI mouse device holds the interrupt of the second port. It may come
+// before the keyboard device, so it is only noted then.
+static void
+__RegisterAuxDevice(
+    _In_ AcpiDevice_t* device)
+{
+    if (Ps2Controller->AuxDevice != UUID_INVALID) {
+        WARNING("PS2: a second ACPI mouse device %s is not used", device->Path);
+        free(device);
+        return;
+    }
+
+    Ps2Controller->AuxDevice = device->Base.Id;
+    NOTICE("PS2: the second port uses the interrupt of %s", device->Path);
+    free(device);
+    if (Ps2Controller->Source == PS2ControllerAcpi) {
+        __StartPort(&Ps2Controller->Ports[1]);
+    }
+}
+
+// An ACPI device of ps2.yaml: the keyboard device (the controller) or the
+// mouse device.
+static void
+__RegisterAcpiDevice(
+    _In_ AcpiDevice_t* device)
+{
+    oserr_t status;
+
+    if (AcpiDeviceHasId(device, PS2_ACPI_KEYBOARD_ID)) {
+        if (Ps2Controller->Source != PS2ControllerNotFound) {
+            WARNING("PS2: a second controller %s is not used", device->Path);
+            free(device);
+            return;
+        }
+
+        status = __InitializeAcpiController(device);
+        if (status != OS_EOK) {
+            ERROR("PS2: the controller of %s could not be started (%u)", device->Path, status);
+        }
+        return;
+    }
+
+    if (AcpiDeviceHasId(device, PS2_ACPI_AUX_ID)) {
+        __RegisterAuxDevice(device);
+        return;
+    }
+
+    WARNING("PS2: ACPI device %s is no PS/2 keyboard or mouse", device->Path);
+    free(device);
 }
 
 oserr_t
@@ -228,6 +416,8 @@ OnLoad(void)
         return OS_EOOM;
     }
     memset(Ps2Controller, 0, sizeof(PS2Controller_t));
+    Ps2Controller->Source = PS2ControllerNotFound;
+    Ps2Controller->AuxDevice = UUID_INVALID;
 
     if (OSServiceWaitForDevice(1000) != OS_EOK) {
         ERROR(" => Failed to start ps2 driver, as device service never became available.");
@@ -247,6 +437,7 @@ OnUnload(void)
     if (Ps2Controller->Data != NULL) {
         DeviceIoRelease(Ps2Controller->Data);
     }
+    free(Ps2Controller->Device);
     free(Ps2Controller);
 }
 
@@ -295,9 +486,16 @@ __RegisterDevice(
     oserr_t    oserr;
     PS2Port_t* port;
 
-    // First register call is the ps2-controller and all sequent calls here is ps2-devices
-    // So install the contract as soon as it arrives
-    if (Ps2Controller->Device == NULL) {
+    // An ACPI device is the controller or the device that holds the
+    // interrupt of the second port.
+    if (device->Length == sizeof(AcpiDevice_t)) {
+        __RegisterAcpiDevice((AcpiDevice_t*)device);
+        return;
+    }
+
+    // Without ACPI devices, the first register call is the controller of
+    // fixed.c, and every later one a port device.
+    if (Ps2Controller->Source == PS2ControllerNotFound) {
         oserr = PS2Initialize(device);
         if (oserr != OS_EOK) {
             ERROR(" > failed to initalize ps2 driver");
@@ -364,8 +562,10 @@ void ctt_driver_register_device_invocation(struct gracht_message* message, const
 
 void ctt_driver_get_device_protocols_invocation(struct gracht_message* message, const uuid_t deviceId)
 {
-    // announce the protocols we support for the individual devices
-    if (Ps2Controller->Device != NULL && deviceId != Ps2Controller->Device->Base.Id) {
+    // announce the protocols we support for the individual devices, which
+    // are neither the controller nor the ACPI mouse device
+    if (Ps2Controller->Device != NULL && deviceId != Ps2Controller->Device->Id &&
+        deviceId != Ps2Controller->AuxDevice) {
         ctt_driver_event_device_protocol_single(__crt_get_module_server(), message->client, deviceId,
                 "input", SERVICE_CTT_INPUT_ID);
     }

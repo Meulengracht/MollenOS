@@ -46,6 +46,9 @@ enum GraphicsViewAccess {
 // extension version means unavailable. Feature bit 0 means managed private buffers, not hardware rendering.
 // Feature bit 1 means buffers can be mapped at fixed GPU addresses.
 // Feature bit 2 means a client can map the storage of its buffers itself.
+// Feature bit 3 means a client may read and write through those mappings at
+// any time, without CPU access calls (see graphics.gr). It comes only with
+// bit 2.
 struct GraphicsDeviceInfo {
     uuid_t DeviceId;
     uint64 DeviceGeneration;

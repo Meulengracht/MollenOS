@@ -85,15 +85,28 @@ ctt_driver_register_device_invocation(
     _In_ struct gracht_message*   message,
     _In_ const struct sys_device* description)
 {
+    const char* path;
+
     (void)message;
 
-    // deviced publishes every RP1 block, and the SoC's ports, as platform
-    // devices. Other descriptions are not ours.
-    if (description->content_type != SYS_DEVICE_CONTENT_PLATFORM) {
-        ERROR("PL011: device of content type %u is not a platform device", (unsigned int)description->content_type);
+    // deviced publishes the RP1 blocks and the SoC's ports as platform
+    // devices, which have a reference clock.
+    if (description->content_type == SYS_DEVICE_CONTENT_PLATFORM) {
+        Pl011PortRegister(description->content.platform.id, PL011_RATE_FROM_CLOCK, NULL);
         return;
     }
-    Pl011PortRegister(description->content.platform.id);
+
+    // The ACPI device bus publishes an ARMH0011 port, which has no clock
+    // (stage B3 of docs/acpi-device-bus-design.md). The console port the
+    // kernel uses is kept by the bus and never sent here.
+    if (description->content_type == SYS_DEVICE_CONTENT_ACPI) {
+        path = description->content.acpi.path != NULL ? description->content.acpi.path : "-";
+        Pl011PortRegister(description->content.acpi.id, PL011_RATE_FIXED, path);
+        return;
+    }
+
+    ERROR("PL011: device of content type %u is neither a platform nor an ACPI device",
+        (unsigned int)description->content_type);
 }
 
 void

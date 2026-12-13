@@ -109,8 +109,7 @@ GetResponse:
     return (response << 8) | responseExtra;
 }
 
-/* PS2RegisterDevice
- * Shortcut function for registering a new device */
+// Registers the device of a port as a child device. See ps2.h.
 oserr_t
 PS2RegisterDevice(
     _In_ PS2Port_t* port)
@@ -143,12 +142,11 @@ PS2RegisterDevice(
     // Lastly just register the device under the controller (todo)
     port->DeviceId = DeviceRegister(&busDevice.Base, DEVICE_REGISTER_FLAG_LOADDRIVER);
     if (port->DeviceId == UUID_INVALID) {
-        ERROR("Failed to register new device");
+        ERROR("PS2RegisterDevice: deviced refused the device of port %i", port->Index);
         return OS_EUNKNOWN;
     }
-    else {
-        return OS_EOK;
-    }
+    port->DeviceState = PS2PortDeviceRegistered;
+    return OS_EOK;
 }
 
 /* PS2PortWrite 
@@ -339,10 +337,10 @@ PS2PortInitialize(
     port->Signature = PS2IdentifyPort(port->Index);
     TRACE(" > ps2-port %i device signature 0x%x", port->Index, port->Signature);
     
-    // If the signature is ok - device present
+    // If the signature is ok - device present. main.c registers it once the
+    // line of the port's interrupt is known.
     if (port->Signature != 0xFFFFFFFF) {
         port->State = PortStateConnected;
-        return PS2RegisterDevice(port);
     }
     return OS_EOK;
 }

@@ -13,6 +13,15 @@ namespace ctt
  * Without it, the mapping operations return ENOTSUPPORTED.
  * Feature bit 2 enables client views of buffers (operation 18). Without it,
  * export_buffer_view returns ENOTSUPPORTED.
+ * Feature bit 3 comes only with bit 2. With it, a client may read and write a
+ * buffer through its own view at any time, without CPU access calls on the
+ * view and without waiting for jobs for the sake of the CPU cache. The
+ * service sets it only where that is safe: the GPU sees the CPU cache, or
+ * every CPU mapping of a buffer is uncached. The order between a client and
+ * a job stays the client's business, as graphics_v3d.gr says for session
+ * jobs: it must not write a buffer that a pending job reads, and it waits for
+ * a job (wait_jobs, wait_completion or wait_buffer) before it reads what the
+ * job wrote. Without bit 3 a client keeps the rules of export_buffer_view.
  * Waits (operations 19 and 20) come with feature bit 0.
  */
 service graphics : message {
@@ -103,13 +112,18 @@ service graphics : message {
     // than Size, because CPU mappings cover whole pages. The extra bytes are
     // zero at first, and the service never reads them.
     //
-    // Around every read or write through its mapping, the client opens CPU
-    // access on its own attachment (SHMAccessBeginCpu, SHMAccessEndCpu). The
-    // kernel keeps that access apart from the service's own access. A job that
-    // needs the bytes while the client holds conflicting access waits, and
-    // runs after the client ends it. The test read and write operations return
-    // EBUSY meanwhile. A client that never ends its access stalls the jobs that
-    // use the buffer, and so its own session close.
+    // Without feature bit 3, around every read or write through its mapping,
+    // the client opens CPU access on its own attachment (SHMAccessBeginCpu,
+    // SHMAccessEndCpu). The kernel keeps that access apart from the service's
+    // own access. A job that needs the bytes while the client holds
+    // conflicting access waits, and runs after the client ends it. The test
+    // read and write operations return EBUSY meanwhile. A client that never
+    // ends its access stalls the jobs that use the buffer, and so its own
+    // session close.
+    //
+    // With feature bit 3 the client makes no access calls. No job waits for
+    // the client then, and the client keeps its accesses apart from the jobs
+    // itself, see the top of this file.
     //
     // A buffer has one view. A repeated call with the same access returns the
     // same token. A call with another access returns EPROTOCOL. release_buffer,

@@ -130,9 +130,16 @@ struct GraphicsV3dPosition {
 // explicit dependency on its completion passes a failure on. While the
 // service itself has CPU access to any buffer of the session, mapped or
 // not, the job is refused with EBUSY. The service takes no CPU or device
-// access step for each buffer of a session job: the client must not touch
-// a buffer through its own view while such a job may use it. Wait for the
-// buffer (wait_buffer) before mapping it for the CPU.
+// access step for the buffers a session job does not name, and it sets
+// bit 9 only where none of them needs cache work: the GPU sees the CPU
+// cache, or every CPU mapping of a GPU buffer is uncached. The client keeps
+// its own views apart from the GPU: it must not write a buffer the job
+// reads, or touch a buffer the job writes, while the job may run. Wait for
+// the job (wait_jobs, wait_completion or wait_buffer) before reading what it
+// wrote. Other buffers of the session may be written and read through their
+// views at any time, also while the job runs. Feature bit 3 of the device
+// description (graphics.gr) gives a client these rules for every job, also
+// for a list job, and frees its views from the CPU access calls.
 struct GraphicsV3dCommandList {
     GraphicsV3dPosition BinningStart;
     GraphicsV3dPosition BinningEnd;
