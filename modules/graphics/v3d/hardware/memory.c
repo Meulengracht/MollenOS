@@ -1,6 +1,17 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 /**
- * Bind and Unbind: the GPU memory callbacks of the core.
+ * Bind and Unbind: the GPU memory callbacks of the core. Also the Create
+ * callback of buffer storage.
+ *
+ * Buffer storage is the SHM storage of graphics-shm, created through the
+ * backend's DMA context (GraphicsShmDeviceStorageCreate). The GPU does not
+ * see the CPU cache on the Raspberry Pi boards, so the kernel makes every CPU
+ * mapping of the storage uncached. The device uses that a job begins and ends
+ * (queue.c) then do no cache work, and a session job needs none for the
+ * buffers it does not name. GraphicsV3dStorageSetUp therefore sets the job
+ * forms the backend offers together with the storage, and states that a
+ * client's views of the storage need no CPU access calls (feature bit 3 of
+ * the device description).
  *
  * Bind maps the buffer's SHM storage for the device, takes a run of GPU
  * addresses, writes one page table entry for each 4 KiB page and asks for an
@@ -195,3 +206,54 @@ const struct GraphicsMemoryOps g_graphicsV3dMemory = {
     .Bind = __Bind,
     .Unbind = __Unbind
 };
+
+/**
+ * @brief The Create callback of buffer storage. The storage comes from the
+ *        GPU's own DMA context, so it has the CPU cache policy of the GPU.
+ */
+static oserr_t
+__CreateStorage(
+    _In_  void*    device,
+    _In_  uint64_t size,
+    _Out_ void**   storageOut)
+{
+    struct GraphicsV3dBackend* backend = device;
+    oserr_t                    status;
+
+    status = GraphicsShmDeviceStorageCreate(backend->Dma, size, storageOut);
+    if (status != OS_EOK) {
+        ERROR("graphics-v3d-hardware: creating the storage of a buffer of %llu bytes failed (%i)",
+            (unsigned long long)size, (int)status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+void
+GraphicsV3dStorageSetUp(
+    _In_ struct GraphicsV3dBackend* backend)
+{
+    // Only the creation needs the device. Destroy, CPU access and client
+    // views work the same on every SHM storage, so they stay those of the
+    // library. Bind maps the storage for the GPU before any job uses it, and
+    // the core destroys the storage only after Unbind has unmapped it.
+    backend->Storage = *GraphicsShmStorageOperations();
+    backend->Storage.Create = __CreateStorage;
+
+    // A session job names only the mappings of its lists and tile ranges, so
+    // the device uses of a job (queue.c) cover only those. The GPU may still
+    // reach every other mapping of the session, and nothing does cache work
+    // for those. That is safe only because Create above makes every buffer
+    // through the GPU's DMA context: each CPU mapping of it is uncached when
+    // the GPU does not see the CPU cache, as on the Raspberry Pi, and cached
+    // only when the GPU does. So the job forms are set here, next to the
+    // storage, and storage of another kind must not offer session jobs.
+    backend->Forms = GraphicsV3dListAndSessionJobs;
+
+    // For the same reason a client's view of this storage needs no cache
+    // work, so it needs no CPU access calls either: the core reports
+    // feature bit 3 of the device description from this value. The order
+    // between a client and the GPU is then the client's business, as for
+    // session jobs. Plain SHM storage keeps the value Needed.
+    backend->Storage.ClientViewAccessCalls = GraphicsClientViewAccessCallsNotNeeded;
+}

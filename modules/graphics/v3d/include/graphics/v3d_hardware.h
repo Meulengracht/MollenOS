@@ -122,11 +122,15 @@ struct GraphicsV3dHardwareOps {
  *               value of a zeroed structure, because it is always safe: a
  *               list job names every buffer, so the backend can do the DMA
  *               and cache work for each one.
- * ListAndSessionJobs: Both forms. Only hardware that needs no cache work for
- *                     each buffer of a job may offer session jobs, because a
- *                     session job names no buffers. The V3D of the Raspberry
- *                     Pi 4 and 5 is not cache coherent with the CPU, so its
- *                     backend offers list jobs only.
+ * ListAndSessionJobs: Both forms. A session job names no buffers, so nothing
+ *                     can do cache work for each buffer it uses. Hardware
+ *                     may offer session jobs only when no buffer needs such
+ *                     work: the GPU sees the CPU cache, or every CPU mapping
+ *                     of a GPU buffer is uncached. The V3D of the Raspberry
+ *                     Pi 4 and 5 does not see the CPU cache, and its backend
+ *                     offers both forms because it makes every buffer
+ *                     uncached for the CPU (modules/graphics/v3d/hardware,
+ *                     memory.c).
  */
 enum GraphicsV3dJobForms {
     GraphicsV3dListJobsOnly = 0,

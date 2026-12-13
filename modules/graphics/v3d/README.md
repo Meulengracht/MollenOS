@@ -74,9 +74,11 @@ extension to `GraphicsProtocolAttachV3d`. The table holds the version that
 `struct GraphicsV3dHardware` holds the callbacks, the device and the job forms
 the hardware can run (`enum GraphicsV3dJobForms`). The forms are a fact of the
 hardware, so they are a value and not a callback. A zeroed structure offers
-list jobs only, the form that is always safe. Only hardware that needs no cache
-work for each buffer of a job may offer session jobs, because a session job
-names no buffers.
+list jobs only, the form that is always safe. A session job names no buffers,
+so nothing can do cache work for each buffer it uses. Hardware may offer
+session jobs only when no buffer needs such work: the GPU sees the CPU cache,
+or every CPU mapping of a GPU buffer is uncached. The hardware library below
+offers both forms for that second reason.
 
 `struct GraphicsV3dHardwareOps` has two callbacks. Both run on the serialized
 executor of the core, and neither may call back into the core.
@@ -204,9 +206,22 @@ order of rule 7. The core resolves them for Prepare and counts them against
 `MaxJobAccesses`. A mapping that no longer resolves gives `OS_ENOENT`, as in a
 list job. The GPU addresses reach the hardware exactly as for a list job.
 
-The service takes no CPU or device access step for each buffer of a session
-job. The client keeps its own CPU access apart from the GPU: it waits for a
-buffer before it maps it for the CPU.
+The service takes no CPU or device access step for the buffers a session job
+does not name. The hardware library below begins device uses only on the
+mappings of rule 7, as it does for the named mappings of a list job. Nothing
+does cache work for the other buffers, which is why a backend offers session
+jobs only on storage that needs none (see "The hardware interface"). The
+client keeps its own CPU access apart from the GPU: it waits for the job
+before it reads what the job wrote, and it writes nothing the job may read
+while the job may run. It may write other buffers of the session meanwhile,
+for example the lists of its next job.
+
+Two barriers are not done yet and belong to the client, because they must run
+on the core that wrote or reads: a store barrier after its last write and
+before `submit_cl`, so its writes to uncached memory have reached memory when
+the GPU starts, and a read barrier after the wait, so no read of a buffer is
+made before the end of the job was seen. Mesa's device layer and the board
+test program do not make them yet.
 
 The library does not read the command lists. Addresses inside them, such as
 branches, shader records, textures and render targets, are not checked. A
@@ -284,17 +299,27 @@ or check a wait takes the time from its caller.
 | `variant.c` | What differs between 4.2 and 7.1, and the steps of the 7.1 sms block. |
 | `mmu.c` | Page table entries, the programming after each power on, the MMU flush state machine, the fault report. |
 | `address_space.c` | GPU addresses: one bit for each 128 KiB granule, first fit, granule 0 never handed out. |
-| `memory.c` | Bind and Unbind. Unbind answers `OS_EBUSY` until the flush that removes its entries has finished. |
+| `memory.c` | Bind and Unbind. Unbind answers `OS_EBUSY` until the flush that removes its entries has finished. The Create callback of buffer storage, which creates each buffer through the backend's DMA context (`GraphicsShmDeviceStorageCreate`). |
 | `overflow.c` | 64 overflow chunks of 256 KiB for the binner, in one SHM buffer with one kept DMA use. |
 | `queue.c` | The job record pool, the one queue, the job steps, Start, Poll and Destroy. |
 | `reset.c` | The hang check every 500 ms, the reset steps, and the Failed state after three failed resets. |
 | `backend.c` | Creation, teardown, the interrupt and timer entry points, Advance, ReadIdentity, trivial contexts. |
 
-Both variants offer list jobs only. The GPU is not cache coherent with the
-CPU, and the DMA layer does the cache work when a device use of a mapping
-begins and ends. Before the GPU starts a job, the library begins one use on
-each mapping the job names, without waiting. When a client holds conflicting
-CPU access to one of them, the uses begun so far are ended again and the job
+The GPU is not cache coherent with the CPU. The library creates the storage
+of every buffer through its DMA context, so the kernel makes every CPU
+mapping of it uncached and the device uses of a job do no cache work. They
+still order the accesses and keep CPU access out while the GPU may use a
+buffer. Because no buffer needs cache work, both variants offer list jobs and
+session jobs. For the same reason a client needs no CPU access calls on its
+views, so the storage states `GraphicsClientViewAccessCallsNotNeeded` and the
+service reports feature bit 3 of the device description (see the graphics
+README, "Views without access calls"). `GraphicsV3dStorageSetUp` in
+`memory.c` sets the storage, the job forms and that value together, so they
+cannot disagree, and the module logs the forms once at bring-up. A session job gets device uses only on the mappings
+its lists and tile ranges name, and the GPU reaches its other buffers
+without one. Before the GPU starts a job, the library begins one use on each
+mapping the job names, without waiting. When a client holds conflicting CPU
+access to one of them, the uses begun so far are ended again and the job
 tries again on the next call, so it never holds some buffers while it waits
 for others. After the GPU has stopped the job, every use ends. Poll answers
 `OS_EOK` only after that. When ending a use fails, the use stays active, the

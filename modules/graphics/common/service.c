@@ -30,11 +30,21 @@ GraphicsServiceCreate(
     if (!__ValidLimits(info) || !GraphicsValidResources(info, backend)) {
         return OS_EINVALPARAMS;
     }
+
     if (backend->Contexts == NULL || backend->Contexts->Create == NULL ||
         backend->Contexts->Destroy == NULL) {
         return OS_EINVALPARAMS;
     }
+
     if (info->Backend < GraphicsBackendTest || info->Backend > GraphicsBackendAdreno) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Feature bit 3 is reported from this value, so only the two known
+    // values are accepted.
+    if (backend->Storage != NULL &&
+        backend->Storage->ClientViewAccessCalls != GraphicsClientViewAccessCallsNeeded &&
+        backend->Storage->ClientViewAccessCalls != GraphicsClientViewAccessCallsNotNeeded) {
         return OS_EINVALPARAMS;
     }
 
@@ -92,11 +102,20 @@ GraphicsServiceFeatures(
     if (service->Backend.Storage != NULL) {
         features |= GRAPHICS_FEATURE_BUFFERS;
     }
+    
     if (service->Backend.Memory != NULL) {
         features |= GRAPHICS_FEATURE_MAPPINGS;
     }
+    
     if (__GraphicsHasClientViews(service)) {
         features |= GRAPHICS_FEATURE_CLIENT_VIEWS;
+
+        // Bit 3 describes how clients use their views, so it comes only with
+        // bit 2, and only when the storage states that the views need no
+        // CPU access calls.
+        if (service->Backend.Storage->ClientViewAccessCalls == GraphicsClientViewAccessCallsNotNeeded) {
+            features |= GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME;
+        }
     }
     return features;
 }

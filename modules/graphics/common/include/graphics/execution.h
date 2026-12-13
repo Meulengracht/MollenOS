@@ -39,6 +39,28 @@ struct GraphicsClientViewOps {
 };
 
 /**
+ * Whether a client must use CPU access calls on its client view of the
+ * storage (SHMAccessBeginCpu and SHMAccessEndCpu around every read and
+ * write). The storage table states it in ClientViewAccessCalls, and the core
+ * reports feature bit 3 (GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME) from it.
+ *
+ * Needed: The rules of client views without bit 3. The client opens CPU
+ *         access around every access, and a job that needs the bytes waits
+ *         until the client ends it. Zero, so a table that states nothing
+ *         keeps these rules.
+ * NotNeeded: The client reads and writes through its view at any time,
+ *         without access calls and without waiting for jobs for the sake of
+ *         the CPU cache. Only storage that needs no cache work may state it:
+ *         the device sees the CPU cache, or every CPU mapping of the storage
+ *         is uncached. The order between the client and a job is then the
+ *         client's own business, as for session jobs (graphics_v3d.gr).
+ */
+enum GraphicsClientViewAccessCalls {
+    GraphicsClientViewAccessCallsNeeded = 0,
+    GraphicsClientViewAccessCallsNotNeeded
+};
+
+/**
  * Storage callbacks manage the storage of buffers. Create returns zeroed storage with
  * no partial allocation on error. Destroy failure keeps storage valid for retry.
  * BeginCpu is nonblocking and starts no access on failure. Success returns a
@@ -54,6 +76,10 @@ struct GraphicsClientViewOps {
  *
  * ClientViews is optional. Leave it NULL for storage that cannot be shared. Without
  * it the core answers client view requests with OS_ENOTSUPPORTED.
+ *
+ * ClientViewAccessCalls tells clients whether their views need CPU access
+ * calls, see enum GraphicsClientViewAccessCalls. It matters only together with
+ * ClientViews.
  */
 struct GraphicsStorageOps {
     oserr_t (*Create)(
@@ -74,6 +100,7 @@ struct GraphicsStorageOps {
         _In_    void* device,
         _InOut_ void* storage);
     const struct GraphicsClientViewOps* ClientViews;
+    enum GraphicsClientViewAccessCalls  ClientViewAccessCalls;
 };
 
 /**
@@ -137,9 +164,16 @@ struct GraphicsMemoryOps {
  * Start, and begins its device uses when the job reaches the head of its queue.
  *
  * A session job (see enum GraphicsJobForm) may use every mapped buffer of its
- * session. A hardware backend takes no kernel access step and does no CPU
- * cache work for each of those buffers. The client keeps its own CPU access
- * apart from the GPU, and does the cache work when it ends that access.
+ * session. A hardware backend gets only the mappings the command points the
+ * hardware at, and takes no kernel access step and does no CPU cache work for
+ * the other buffers. Nothing does that cache work later either, so a backend
+ * may offer session jobs only when no buffer needs it: the device sees the
+ * CPU cache, or every CPU mapping of its buffers is uncached. The V3D
+ * hardware library creates its buffer storage through the GPU's DMA context
+ * for that reason, which makes it uncached on the Raspberry Pi. The client
+ * keeps its own CPU access apart from the GPU: it waits for the job
+ * before it reads what the job wrote, and writes nothing the job may read
+ * while the job may run.
  */
 struct GraphicsJobOps {
     oserr_t (*Start)(

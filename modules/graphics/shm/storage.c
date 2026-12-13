@@ -1,40 +1,8 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
-#include <graphics/shm_storage.h>
+#include "private.h"
 #include <os/grants.h>
 #include <os/memory.h>
-#include <os/shm.h>
 #include <stdlib.h>
-
-/**
- * Where the service's own use of one buffer's storage stands.
- * Idle: No CPU access of the service is active.
- * Active: The kernel granted CPU access, and End has not succeeded yet.
- * Closing: Destroy has started. SHMRelease may have partly unmapped the
- *          storage on failure, so only Destroy may run again.
- */
-enum __GraphicsShmBufferState {
-    __GraphicsShmBufferIdle,
-    __GraphicsShmBufferActive,
-    __GraphicsShmBufferClosing
-};
-
-/**
- * One buffer's SHM storage. The mapping and the access session have different
- * lifetimes. Ending CPU access never unmaps the bytes.
- * Handle: The service's attachment. It is mapped for the life of the buffer.
- * Access: The service's reusable kernel CPU access session, opened on first use.
- * Size: Size of the buffer in bytes, as given to Create.
- * Capacity: Size of the SHM storage, Size rounded up to whole pages. A client
- *           view token covers all of it, because CPU mappings cover whole
- *           pages.
- */
-struct __GraphicsShmBuffer {
-    OSHandle_t                    Handle;
-    struct SHMAccessSession       Access;
-    size_t                        Size;
-    size_t                        Capacity;
-    enum __GraphicsShmBufferState State;
-};
 
 /**
  * @brief Round a buffer size up to whole pages.
@@ -60,13 +28,44 @@ __StorageCapacity(
     return OS_EOK;
 }
 
+oserr_t
+GraphicsShmBufferAllocate(
+    _In_  uint64_t                  size,
+    _Out_ struct GraphicsShmBuffer** bufferOut)
+{
+    struct GraphicsShmBuffer* buffer;
+    size_t                    capacity;
+    oserr_t                   status;
+
+    status = __StorageCapacity(size, &capacity);
+    if (status != OS_EOK) {
+        return status;
+    }
+    // calloc leaves the access session without a handle, so it opens on the
+    // first Begin.
+    buffer = calloc(1, sizeof(*buffer));
+    if (buffer == NULL) {
+        return OS_EOOM;
+    }
+    buffer->Size = (size_t)size;
+    buffer->Capacity = capacity;
+    buffer->State = GraphicsShmBufferIdle;
+    *bufferOut = buffer;
+    return OS_EOK;
+}
+
+/**
+ * @brief The Create callback of plain SHM storage, for backends without a
+ *        DMA context. The storage gets the CPU cache policy of ordinary
+ *        memory. See GraphicsShmDeviceStorageCreate for the other kind.
+ */
 static oserr_t
 __Create(
     _In_    void*    device,
     _In_    uint64_t size,
     _Out_   void**   storageOut)
 {
-    struct __GraphicsShmBuffer* buffer;
+    struct GraphicsShmBuffer* buffer;
     // No SHM_PRIVATE, so the storage can be shared through a grant token. No
     // key either: a key would also be a global name for the storage.
     SHM_t parameters = {
@@ -74,30 +73,21 @@ __Create(
         .Flags = SHM_COMMIT | SHM_CLEAN,
         .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE
     };
-    size_t  capacity;
     oserr_t status;
 
     (void)device;
-    status = __StorageCapacity(size, &capacity);
+    status = GraphicsShmBufferAllocate(size, &buffer);
     if (status != OS_EOK) {
         return status;
     }
-    buffer = calloc(1, sizeof(*buffer));
-    if (buffer == NULL) {
-        return OS_EOOM;
-    }
-    parameters.Size = capacity;
+    parameters.Size = buffer->Capacity;
     status = SHMCreate(&parameters, &buffer->Handle);
     if (status != OS_EOK) {
         free(buffer);
         return status;
     }
     // SHMCreate supplies the mapping and zeroes committed pages, also the
-    // bytes after Size. Nothing after this can fail. The access session opens
-    // on the first Begin.
-    buffer->Size = (size_t)size;
-    buffer->Capacity = capacity;
-    buffer->State = __GraphicsShmBufferIdle;
+    // bytes after Size. Nothing after this can fail.
     *storageOut = buffer;
     return OS_EOK;
 }
@@ -111,13 +101,13 @@ __BeginCpu(
     _In_    enum GraphicsCpuMode mode,
     _Out_   void**               addressOut)
 {
-    struct __GraphicsShmBuffer* buffer = storage;
-    enum SHMCpuAccess           access;
-    oserr_t                     status;
+    struct GraphicsShmBuffer* buffer = storage;
+    enum SHMCpuAccess         access;
+    oserr_t                   status;
 
     (void)device;
     (void)length;
-    if (buffer->State != __GraphicsShmBufferIdle) {
+    if (buffer->State != GraphicsShmBufferIdle) {
         return OS_EBUSY;
     }
     if (buffer->Access.Handle == UUID_INVALID) {
@@ -138,7 +128,7 @@ __BeginCpu(
     if (status != OS_EOK) {
         return status;
     }
-    buffer->State = __GraphicsShmBufferActive;
+    buffer->State = GraphicsShmBufferActive;
     *addressOut = (uint8_t*)SHMBuffer(&buffer->Handle) + (size_t)offset;
     return OS_EOK;
 }
@@ -148,8 +138,8 @@ __EndCpu(
     _In_    void* device,
     _InOut_ void* storage)
 {
-    struct __GraphicsShmBuffer* buffer = storage;
-    oserr_t                     status;
+    struct GraphicsShmBuffer* buffer = storage;
+    oserr_t                   status;
 
     (void)device;
     status = SHMAccessEndCpu(&buffer->Access);
@@ -158,7 +148,7 @@ __EndCpu(
         // treat this interval as stopped until the kernel confirms it.
         return status;
     }
-    buffer->State = __GraphicsShmBufferIdle;
+    buffer->State = GraphicsShmBufferIdle;
     return OS_EOK;
 }
 
@@ -167,14 +157,14 @@ __Destroy(
     _In_    void* device,
     _InOut_ void* storage)
 {
-    struct __GraphicsShmBuffer* buffer = storage;
-    oserr_t                     status;
+    struct GraphicsShmBuffer* buffer = storage;
+    oserr_t                   status;
 
     (void)device;
-    if (buffer->State == __GraphicsShmBufferActive) {
+    if (buffer->State == GraphicsShmBufferActive) {
         return OS_EBUSY;
     }
-    buffer->State = __GraphicsShmBufferClosing;
+    buffer->State = GraphicsShmBufferClosing;
     status = SHMAccessClose(&buffer->Access);
     if (status != OS_EOK) {
         return status;
@@ -204,10 +194,10 @@ __ExportClientView(
     _In_    uint64_t                      receiver,
     _Out_   GrantToken_t*                 tokenOut)
 {
-    struct __GraphicsShmBuffer* buffer = storage;
-    GrantTokenOptions_t         options = { 0 };
-    GrantToken_t                token;
-    oserr_t                     status;
+    struct GraphicsShmBuffer* buffer = storage;
+    GrantTokenOptions_t       options = { 0 };
+    GrantToken_t              token;
+    oserr_t                   status;
 
     (void)device;
     if (receiver == UUID_INVALID || receiver > UINT32_MAX) {
@@ -255,7 +245,12 @@ static const struct GraphicsStorageOps g_shmStorage = {
     .Destroy = __Destroy,
     .BeginCpu = __BeginCpu,
     .EndCpu = __EndCpu,
-    .ClientViews = &g_shmClientViews
+    .ClientViews = &g_shmClientViews,
+    // Plain SHM has the cache policy of ordinary memory. A device that does
+    // not see the CPU cache gets its bytes only through the cache work of a
+    // device use, which waits for the client's CPU access to end. So the
+    // client's views need the access calls.
+    .ClientViewAccessCalls = GraphicsClientViewAccessCallsNeeded
 };
 
 const struct GraphicsStorageOps*
@@ -268,7 +263,7 @@ const OSHandle_t*
 GraphicsShmStorageHandle(
     _In_    const void* storage)
 {
-    const struct __GraphicsShmBuffer* buffer = storage;
+    const struct GraphicsShmBuffer* buffer = storage;
 
     return &buffer->Handle;
 }

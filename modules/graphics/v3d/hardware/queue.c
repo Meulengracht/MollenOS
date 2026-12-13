@@ -11,13 +11,17 @@
  * Steps of the job at the head of the queue, while the GPU runs:
  * 1. Wait until no MMU flush is pending, so every mapping the job names is in
  *    the GPU's view of the page table.
- * 2. Begin a DMA use on each mapping the job names, without waiting. The DMA
- *    layer does the CPU cache work for the GPU here. When the kernel answers
- *    busy, a client holds CPU access to one of the buffers: the uses that
- *    were begun are ended again, and the step is tried again on the next
- *    Advance. The job never holds some of its buffers while it waits for
- *    others, so a client that holds one buffer and waits for another cannot
- *    get stuck behind it.
+ * 2. Begin a DMA use on each mapping the job names, without waiting. A list
+ *    job names every mapping it uses. A session job names only the mappings
+ *    of its lists and tile ranges (see GraphicsV3dHardwareOps), and the GPU
+ *    may reach every other mapping of its session without a use. The DMA
+ *    layer does any CPU cache work for the GPU here. The buffer storage comes
+ *    from the GPU's DMA context (memory.c), so on the Raspberry Pi it is
+ *    uncached and these uses do none. When the kernel answers busy, a client
+ *    holds CPU access to one of the buffers: the uses that were begun are
+ *    ended again, and the step is tried again on the next Advance. The job
+ *    never holds some of its buffers while it waits for others, so a client
+ *    that holds one buffer and waits for another cannot get stuck behind it.
  * 3. With a binning list: clear the overflow size, drop the GPU caches, write
  *    the tile memory and tile state registers, then the list start and end.
  *    The end write starts the binner.
@@ -464,8 +468,8 @@ GraphicsV3dPrepareCommandList(
         struct GraphicsV3dMapping* mapping = resources->Accesses[i].BackendMapping;
 
         if (mapping == NULL) {
-            // The extension lets only mappings into a list job, and this
-            // backend offers no session jobs.
+            // The extension names only mappings: the accesses of a list job,
+            // or the mappings of a session job's lists and tile ranges.
             ERROR("graphics-v3d-hardware: a job names a buffer without a mapping");
             return OS_EINVALPARAMS;
         }

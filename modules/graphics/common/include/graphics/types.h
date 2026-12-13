@@ -41,6 +41,11 @@
 #define GRAPHICS_FEATURE_MAPPINGS UINT64_C(2)
 // A client can map the storage of a buffer it holds into its own address space.
 #define GRAPHICS_FEATURE_CLIENT_VIEWS UINT64_C(4)
+// A client may read and write a buffer through its client view at any time,
+// without CPU access calls on the view and without waiting for jobs for the
+// sake of the CPU cache. The storage states it, see enum
+// GraphicsClientViewAccessCalls in execution.h.
+#define GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME UINT64_C(8)
 
 enum GraphicsBackendKind {
     GraphicsBackendTest = 1,

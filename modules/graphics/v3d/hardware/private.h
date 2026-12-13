@@ -6,7 +6,8 @@
  * - mmu.c: page table entries, the MMU programming, the flush state machine
  *   and the fault report.
  * - address_space.c: the allocator of GPU addresses.
- * - memory.c: Bind and Unbind (GraphicsMemoryOps).
+ * - memory.c: Bind and Unbind (GraphicsMemoryOps), and the creation of
+ *   buffer storage through the device's DMA context.
  * - overflow.c: the overflow chunks of the binner.
  * - queue.c: the job record pool, the queue, the job steps and the job
  *   callbacks.
@@ -315,6 +316,13 @@ enum GraphicsV3dTeardownStep {
  * QueueHead, QueueTail: The job queue, in start order. The head is the job
  *                       the GPU runs or will run next.
  * Mappings, MappingCount, FreeMappings, LiveMappings: The mapping pool.
+ * Storage: The storage callbacks the core gets. They are those of the SHM
+ *          storage library, with a Create that creates the storage through
+ *          Dma, and they state that client views need no CPU access calls.
+ *          See GraphicsV3dStorageSetUp.
+ * Forms: The job forms the backend offers. GraphicsV3dStorageSetUp sets it
+ *        together with Storage, because session jobs are safe only on that
+ *        storage. GraphicsV3dBackendHardware reports it.
  * Teardown: How far teardown has come.
  */
 struct GraphicsV3dBackend {
@@ -349,6 +357,8 @@ struct GraphicsV3dBackend {
     uint32_t                         MappingCount;
     struct GraphicsV3dMapping*       FreeMappings;
     uint32_t                         LiveMappings;
+    struct GraphicsStorageOps        Storage;
+    enum GraphicsV3dJobForms         Forms;
     enum GraphicsV3dTeardownStep     Teardown;
 };
 
@@ -634,6 +644,20 @@ GraphicsV3dMemoryCreate(
     _In_ uint32_t                   mappingCount);
 
 extern const struct GraphicsMemoryOps g_graphicsV3dMemory;
+
+/**
+ * @brief Fill in backend->Storage: the callbacks of the SHM storage library,
+ *        with a Create that creates each buffer through the backend's DMA
+ *        context (GraphicsShmDeviceStorageCreate). The kernel then gives the
+ *        storage the CPU cache policy of the GPU. Also sets backend->Forms
+ *        to both job forms, and backend->Storage.ClientViewAccessCalls to
+ *        NotNeeded, both of which that storage makes safe (see memory.c).
+ *        Runs once, at creation, before the core and the extension can see
+ *        either.
+ */
+void
+GraphicsV3dStorageSetUp(
+    _In_ struct GraphicsV3dBackend* backend);
 
 // reset.c
 

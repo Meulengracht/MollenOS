@@ -9,7 +9,6 @@
  * Bind and Unbind. Only the timer entry point lets it run a power cycle.
  */
 #include "private.h"
-#include <graphics/shm_storage.h>
 #include <os/syslog.h>
 #include <stdlib.h>
 
@@ -345,6 +344,7 @@ GraphicsV3dBackendCreate(
     backend->Dma = setup->Dma;
     backend->PowerCycle = setup->PowerCycle;
     backend->PowerContext = setup->PowerContext;
+    GraphicsV3dStorageSetUp(backend);
     __ReadFaultShift(backend);
 
     status = __Allocate(backend, setup);
@@ -464,7 +464,7 @@ GraphicsV3dBackendCallbacks(
     struct GraphicsBackend callbacks = {
         .Contexts = &g_contexts,
         .Device = backend,
-        .Storage = GraphicsShmStorageOperations(),
+        .Storage = &backend->Storage,
         .Jobs = &g_graphicsV3dJobs,
         .Memory = &g_graphicsV3dMemory
     };
@@ -499,10 +499,13 @@ struct GraphicsV3dHardware
 GraphicsV3dBackendHardware(
     _In_ struct GraphicsV3dBackend* backend)
 {
+    // The forms come from the storage setup (GraphicsV3dStorageSetUp), so
+    // they always match the storage the core gets from
+    // GraphicsV3dBackendCallbacks.
     struct GraphicsV3dHardware hardware = {
         .Ops = &g_hardware,
         .Device = backend,
-        .Forms = GraphicsV3dListJobsOnly
+        .Forms = backend->Forms
     };
 
     return hardware;

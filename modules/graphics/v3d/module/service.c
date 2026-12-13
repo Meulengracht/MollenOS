@@ -86,6 +86,12 @@ __CreateExtension(
         return status;
     }
     device->ServiceStep = V3dServiceExtensionCreated;
+
+    // A board log then shows which jobs Mesa will send: session jobs when
+    // describe_gpu sets feature bit 9, list jobs otherwise.
+    NOTICE("V3D %u: the V3D extension offers %s", __DeviceId(device),
+        hardware.Forms == GraphicsV3dListAndSessionJobs ?
+        "list jobs and session jobs (feature bit 9 set)" : "list jobs only (feature bit 9 clear)");
     return OS_EOK;
 }
 

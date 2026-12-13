@@ -37,6 +37,7 @@ struct GraphicsService;
  *             boot. The module supplies a boot-stable endpoint/device generation;
  *             reusing it after restarting this core would revive old references.
  * @param backend Context/storage/job callbacks valid through successful destroy.
+ *                Storage->ClientViewAccessCalls must be a value of its enum.
  * @param serviceOut Receives the created service on success.
  * @return OS_EOK, OS_EINVALPARAMS or OS_EOOM.
  */
@@ -69,8 +70,10 @@ GraphicsServiceDescribe(
  * @brief Return the feature bits this service supports.
  * @param service Live service.
  * @return GRAPHICS_FEATURE_BUFFERS when the backend has storage callbacks,
- *         GRAPHICS_FEATURE_MAPPINGS when it also has memory callbacks, and
- *         GRAPHICS_FEATURE_CLIENT_VIEWS when its storage has client view callbacks.
+ *         GRAPHICS_FEATURE_MAPPINGS when it also has memory callbacks,
+ *         GRAPHICS_FEATURE_CLIENT_VIEWS when its storage has client view
+ *         callbacks, and with that GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME when
+ *         the storage states GraphicsClientViewAccessCallsNotNeeded.
  */
 uint64_t
 GraphicsServiceFeatures(

@@ -168,6 +168,12 @@ The rules of a session job:
   not.
 - Retries. The form is compared like every other field. A retry in the other
   form returns `OS_EPROTOCOL`.
+- Hardware. The backend gets only the mappings the command names, and nothing
+  does cache work for the other buffers the job uses. A hardware backend may
+  offer session jobs only when no buffer needs such work: the device sees the
+  CPU cache, or every CPU mapping of its buffers is uncached (see
+  `GraphicsJobOps` in `execution.h`). The V3D hardware library offers them
+  on its uncached device storage (`v3d/README.md`).
 
 How the core keeps these rules without a walk over the buffers:
 
@@ -408,6 +414,8 @@ Common version 1 keeps its existing messages and device-description layout. New
 operations are additive. Feature bit 0 reports managed buffers and stable
 completion references. Feature bit 1 reports GPU mappings (operations 14 to 16).
 Feature bit 2 reports client views (operation 18, `export_buffer_view`).
+Feature bit 3 comes only with bit 2. It says that a client may use its views
+without CPU access calls (see "Views without access calls").
 `get_resource_limits` reports the buffer and job table limits, and
 `get_job_limits` (operation 17) reports the limits on the lists of one job.
 `wait_completion` (operation 19), `wait_buffer` (operation 20) and `wait_jobs`
@@ -582,13 +590,55 @@ own send buffer for a reply comes from its pool, as it does for every reply.
 ## Native SHM storage and explicit CPU access
 
 Link `graphics-shm` and set the backend's Storage table to
-`GraphicsShmStorageOperations()`. The adapter ignores the device argument, so it
-can be combined with different hardware backends.
+`GraphicsShmStorageOperations()`. Create of that table ignores the device
+argument and makes plain SHM, so it can be combined with backends that have
+no device, such as the test backends. A hardware backend with a DMA context
+creates its storage through that context instead (see "Device storage"
+below), and keeps every other callback of the table.
 
 ### Storage
 
 The adapter creates ordinary SHM with `SHM_COMMIT | SHM_CLEAN` and read/write
 access. The pages are committed and zeroed when the storage is created.
+
+### Device storage
+
+A device that does not see the CPU cache needs storage whose CPU mappings are
+uncached, or every job would have to clean and invalidate each buffer. Only
+the kernel can make such storage, and only for a DMA context
+(`DMACreateStorage`, see [the DMA guide](../../docs/ddk-dma.md), "Long-lived
+shared storage").
+
+`GraphicsShmDeviceStorageCreate(context, size, storageOut)`
+(`shm/device_storage.c`) creates the storage of one buffer that way. A
+hardware backend calls it from its own Create callback and uses the other
+callbacks of `GraphicsShmStorageOperations()` unchanged. The V3D hardware
+library does this (`GraphicsV3dStorageSetUp` in `v3d/hardware/memory.c`).
+The storage is the same kind of object as plain SHM storage: zeroed, rounded
+up to whole pages, mapped into the service for its whole life and shared only
+through a grant token. So CPU access, client views and Destroy work on it
+unchanged. The kernel takes the CPU cache policy from the context:
+
+- A device that does not see the CPU cache, like the V3D of the Raspberry Pi
+  4 and 5, gets uncached storage. Every CPU mapping of it is uncached: the
+  service's own mapping, every client view and any other mapping in any
+  process. The kernel cleans and invalidates the pages before their first
+  use and again when the storage is freed. A device mapping of the storage
+  reports `Cached == false`, so `DMABeginUse` and `DMAEndUse` do no cache
+  work for it and only order the accesses.
+- A coherent device, for example on x86, gets ordinary cached storage, as
+  plain SHM is. Its device uses work as they always did.
+
+CPU reads of uncached storage are slow. The service itself reads buffers
+only for the test read and write messages and the test jobs.
+
+The backend maps the storage for its device with `GraphicsShmStorageHandle`
+and `DMAMapSHMPersistent`. The core destroys a buffer's storage only after
+Unbind of its last mapping has succeeded, so the device mapping always goes
+before the storage.
+
+`device_storage.c` is a file of its own, so a program that links
+`graphics-shm` and never creates device storage does not need the DMA calls.
 
 The adapter sets no `SHM_PRIVATE` flag and no key. The kernel refuses to export
 private storage, so without `SHM_PRIVATE` the service can hand out a grant token
@@ -674,6 +724,9 @@ The client then works with libos alone:
 4. Around every read or write it calls `SHMAccessBeginCpu` and
    `SHMAccessEndCpu`. A read-only token allows only read sessions.
 
+Steps 3 and 4 apply when the service does not report feature bit 3. With bit
+3 the client stops after step 2 (see "Views without access calls").
+
 The client keeps its mapping for as long as it likes. There is no graphics
 message for each CPU access. The core does not track client CPU access at all.
 The kernel keeps the client's sessions and the service's sessions on the same
@@ -737,14 +790,52 @@ step for every buffer. So a session job runs without a kernel access step for
 each buffer. Keeping the client's own CPU access apart from the GPU is the
 client's job: it waits for the buffer (`wait_buffer`, Mesa's `WAIT_BO`) before
 it maps the buffer for the CPU, and it does not submit a session job while it
-still writes a buffer the job reads. Cache work for the CPU then belongs to the
-end of the client's CPU access, not to the start of a job.
+still writes a buffer the job reads. No cache work happens for a session job:
+the kernel does cache work only when a device use of a buffer begins and ends,
+and a session job takes none. Ending the client's CPU access does no cache
+work either (`kernel/api/shm.c`). So session jobs are only correct on hardware
+whose GPU sees the CPU's caches, or when every CPU mapping of a GPU buffer is
+uncached. The V3D hardware library creates its buffers as device storage,
+which is uncached on the Raspberry Pi (see "Device storage"), and offers
+both job forms on it.
 
 The test backend's fill and copy jobs touch bytes only through the storage
 callbacks, and only for the accesses they read or write. In a session job
 those are named mappings, so the test backend takes kernel access only for
 the named mappings it reads or writes, and none for the other mapped buffers.
 The ordering-only test job touches no bytes in either form.
+
+### Views without access calls
+
+The storage table states whether a client needs CPU access calls on its
+views: `ClientViewAccessCalls` in `struct GraphicsStorageOps`, an enum next to
+`ClientViews`. `GraphicsClientViewAccessCallsNeeded` is zero and keeps the
+rules above. `GraphicsClientViewAccessCallsNotNeeded` makes
+`GraphicsServiceFeatures` report feature bit 3
+(`GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME`), but only together with bit 2.
+`GraphicsServiceCreate` refuses any other value.
+
+With bit 3 a client reads and writes through its view at any time. It makes
+no CPU access calls, and it does not wait for jobs for the sake of the CPU
+cache. A job then never waits for the client. The client keeps its own order
+against the jobs, the same as for session jobs: it does not write a buffer
+that a pending job reads, and it waits for a job before it reads what the job
+wrote.
+
+Storage may state `NotNeeded` only when no buffer needs cache work: the
+device sees the CPU cache, or every CPU mapping of the storage is uncached.
+The plain SHM table (`GraphicsShmStorageOperations`) states `Needed`, because
+its memory is cached for the CPU. The V3D hardware library states
+`NotNeeded` in `GraphicsV3dStorageSetUp`, the function that installs its
+device storage and its job forms, so the three cannot drift apart. A backend
+that states nothing keeps the value zero, and its features stay as they were.
+
+Uncached memory has one more need, and the cache work of the kernel does not
+cover it: a store may still wait in the write buffer of the core that made
+it. The client therefore makes a store barrier (`dma_wmb` of `os/barrier.h`)
+right before it sends a job, and a read barrier (`dma_rmb`) after it learns
+that a job ended and before it reads what the job wrote. Mesa's device layer
+and the board test program both do this, with and without bit 3.
 
 ### Open work for the hardware backend
 
@@ -755,6 +846,7 @@ uses when it reaches the head of the queue. A client that holds CPU access
 makes the job wait there, and Poll answers `OS_EINPROGRESS` meanwhile.
 
 For a session job the hardware backend takes no kernel access step and does
-no cache work for each buffer. The client has already ended its own CPU access
-and done the cache work for it there. The backend still flushes the GPU's own
-caches around the job, which costs the same for any number of buffers.
+no cache work for each buffer. That is correct only when the device sees the
+CPU cache or every CPU mapping of the buffers is uncached, because ending CPU
+access does no cache work. The backend still flushes the GPU's own caches
+around the job, which costs the same for any number of buffers.

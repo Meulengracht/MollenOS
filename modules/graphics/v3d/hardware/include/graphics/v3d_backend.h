@@ -275,10 +275,11 @@ GraphicsV3dBackendState(
 
 /**
  * @brief Return the callback tables for GraphicsServiceCreate: trivial
- *        contexts, the SHM storage (graphics-shm), the job callbacks and the
- *        GPU memory callbacks, with the backend as their device. Give the
- *        core the MaxSessions and Limits of the setup, with MaxJobAccesses
- *        at least 6, as the V3D extension asks.
+ *        contexts, the SHM storage of graphics-shm created through the
+ *        GPU's DMA context (GraphicsShmDeviceStorageCreate), the job
+ *        callbacks and the GPU memory callbacks, with the backend as their
+ *        device. Give the core the MaxSessions and Limits of the setup,
+ *        with MaxJobAccesses at least 6, as the V3D extension asks.
  * @param backend The backend.
  * @return The tables.
  */
@@ -290,10 +291,13 @@ GraphicsV3dBackendCallbacks(
  * @brief Return the hardware interface for GraphicsV3dCreate: ReadIdentity,
  *        PrepareCommandList, the backend as device, and the job forms.
  *        ReadIdentity answers OS_EBUSY until bring-up has read the identity,
- *        so create the extension once the state is Running. Both
- *        variants offer list jobs only, because the GPU is not cache coherent
- *        with the CPU and a session job names no buffers to do the cache work
- *        for.
+ *        so create the extension once the state is Running. Both variants
+ *        offer list jobs and session jobs. A session job names no buffers,
+ *        so no device use does cache work for most of what it reaches. That
+ *        is safe because the storage from GraphicsV3dBackendCallbacks comes
+ *        from the GPU's DMA context, whose CPU mappings are uncached where
+ *        the GPU does not see the CPU cache. The forms and the storage are
+ *        set in one place (memory.c), so they cannot disagree.
  * @param backend The backend.
  * @return The hardware interface.
  */

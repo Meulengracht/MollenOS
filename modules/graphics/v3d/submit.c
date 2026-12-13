@@ -213,9 +213,9 @@ __BuildRequest(
 
     memset(requestOut, 0, sizeof(*requestOut));
     if (submission->Commands.Flags & GRAPHICS_V3D_FLAG_SESSION_JOB) {
-        // describe_gpu leaves feature bit 9 clear on this hardware, so the
-        // flag is one the client was told not to use. It is refused like any
-        // other flag that is not defined for this service.
+        // On hardware that runs list jobs only, describe_gpu leaves feature
+        // bit 9 clear, so the flag is one the client was told not to use. It
+        // is refused like any other flag that is not defined for this service.
         if (extension->Hardware.Forms != GraphicsV3dListAndSessionJobs) {
             return OS_EINVALPARAMS;
         }
