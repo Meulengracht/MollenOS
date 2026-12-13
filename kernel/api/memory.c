@@ -51,7 +51,6 @@ __ConvertToKernelMemoryFlags(
     // Convert flags from memory domain to memory space domain
     if (userFlags & MEMORY_COMMIT)       { memoryFlags |= MAPPING_COMMIT; }
     if (userFlags & MEMORY_CLEAN)        { memoryFlags |= MAPPING_CLEAN; }
-    if (userFlags & MEMORY_UNCHACHEABLE) { memoryFlags |= MAPPING_NOCACHE; }
 
     if (userFlags & MEMORY_FIXED)        { placementFlags |= MAPPING_VIRTUAL_FIXED; }
     else                                 { placementFlags |= MAPPING_VIRTUAL_PROCESS; }
@@ -135,6 +134,17 @@ ScMemoryAllocate(
     
     if (!length || !memoryOut) {
         return OS_EINVALPARAMS;
+    }
+
+    // Uncached pages of ordinary memory need cache work when they are handed
+    // over and when they are freed, and this call does not do it. Without it,
+    // cache lines that an earlier user of the pages left behind can later
+    // overwrite the caller's data with the earlier user's bytes. A clone with
+    // this flag would map cached pages a second time as uncached. Uncached
+    // memory comes from the DMA calls instead.
+    if (flags & MEMORY_UNCHACHEABLE) {
+        WARNING("ScMemoryAllocate: MEMORY_UNCHACHEABLE is not supported, flags 0x%x", flags);
+        return OS_ENOTSUPPORTED;
     }
 
     memorySpace = GetCurrentMemorySpace();

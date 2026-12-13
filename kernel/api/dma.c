@@ -482,6 +482,72 @@ error:
 }
 
 oserr_t
+ScDmaCreateStorage(
+    _In_  uuid_t       context,
+    _In_  size_t       length,
+    _Out_ SHMHandle_t* handleOut)
+{
+    SHMRecord_t*          parent;
+    SHMDeviceOperation_t* operation = NULL;
+    SHMHandle_t           handle = { .ID = UUID_INVALID };
+    oserr_t               status;
+    oserr_t               cleanupStatus;
+
+    TRACE("ScDmaCreateStorage(context=%u, length=%zu)", context, length);
+
+    // The bound context is the permission to create this memory. Its cache
+    // policy decides whether the storage is cached. A Submit token is refused
+    // once the context's binding no longer accepts work.
+    status = SHMRecordBegin(context, &g_contextOps, &parent);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = SHMDeviceContextBeginOperation(parent, parent->Object, SHMDeviceOperationSubmit, &operation);
+    if (status != OS_EOK) {
+        SHMRecordEnd(parent);
+        return status;
+    }
+
+    status = SHMDeviceCreateStorage(operation, parent->Object, length, &handle);
+    if (status != OS_EOK) {
+        ERROR("ScDmaCreateStorage: SHMDeviceCreateStorage context %u, length %zu failed: %u",
+              context, length, status);
+        goto exit;
+    }
+
+    // Like ScDmaAllocate, the call fails if the binding stopped accepting work
+    // while the storage was created.
+    status = MemorySpaceCopyToUser(handleOut, &handle, sizeof(handle));
+    if (status != OS_EOK) {
+        ERROR("ScDmaCreateStorage: MemorySpaceCopyToUser buffer %u failed: %u", handle.ID, status);
+    } else {
+        status = SHMDeviceOperationCheck(operation);
+        if (status != OS_EOK) {
+            WARNING("ScDmaCreateStorage: context %u stopped accepting work, buffer %u is released: %u",
+                    context, handle.ID, status);
+        }
+    }
+
+    // The storage must not stay behind if the call fails, because the caller
+    // ignores the handle then. Detaching drops the only reference. It unmaps
+    // the storage and frees its pages, with the cache work that uncached
+    // storage needs.
+    if (status != OS_EOK) {
+        cleanupStatus = SHMDetach(&handle);
+        if (cleanupStatus != OS_EOK) {
+            ERROR("ScDmaCreateStorage: SHMDetach buffer %u failed: %u (original status %u)",
+                  handle.ID, cleanupStatus, status);
+        }
+    }
+
+exit:
+    SHMDeviceOperationEnd(&operation);
+    SHMRecordEnd(parent);
+    return status;
+}
+
+oserr_t
 ScDmaMapShm(
     _In_  uuid_t                           context,
     _In_  uuid_t                           shm,

@@ -70,6 +70,7 @@ option (VALI_ENABLE_DRIVERS "Allow loading drivers, otherwise boot stops after l
 option (VALI_ENABLE_EHCI "Enable support for USB 2.0" ON)
 option (VALI_ENABLE_EHCI_64BIT "Enable support for USB 2.0 64 bit addressing mode" OFF)
 option (VALI_RPI5_EARLY_SERIAL "Use RP1 UART0 (GPIO 14 and 15) as the kernel serial console on Raspberry Pi 5 boards" OFF)
+option (VALI_ARM64_GENI_CONSOLE "Use a Qualcomm GENI UART named by SPCR as the kernel serial console on generic ARM64" OFF)
 
 option (VALI_BUILD_UNIT_TESTS "Build unit tests" OFF)
 
@@ -88,6 +89,12 @@ set (VALI_PLATFORM_VARIANT "" CACHE STRING "Platform variant to build Vali for")
 
 # Setup the valid strings for the platform property
 set_property (CACHE VALI_PLATFORM PROPERTY STRINGS generic rpi)
+
+# The Raspberry Pi platform only exists for aarch64. VALI_ARCH defaults to
+# amd64, so a missing -DVALI_ARCH=aarch64 would otherwise build an x86 system.
+if (VALI_PLATFORM STREQUAL "rpi" AND NOT VALI_ARCH STREQUAL "aarch64")
+    message (FATAL_ERROR "VALI_PLATFORM=rpi requires VALI_ARCH=aarch64 (got VALI_ARCH=${VALI_ARCH})")
+endif ()
 
 set (ENV{VALI_PLATFORM} ${VALI_PLATFORM})
 
@@ -120,6 +127,19 @@ if (VALI_RPI5_EARLY_SERIAL)
             "(got ${VALI_RPI5_EARLY_SERIAL_ADDRESS})")
     endif ()
     message (STATUS "RP1 UART0 early serial console enabled at ${VALI_RPI5_EARLY_SERIAL_ADDRESS}")
+endif ()
+
+# The kernel console on a Qualcomm GENI UART reads and writes the serial
+# engine's registers. Retail firmware names its debug UART in SPCR even when
+# it left the engine's clocks off, and touching a gated engine can fault or
+# hang the bus before anything shows up. So it is off by default, and only for
+# a machine where the port is known to be enabled and reachable.
+if (VALI_ARM64_GENI_CONSOLE)
+    if (NOT VALI_ARCH STREQUAL "aarch64" OR NOT VALI_PLATFORM STREQUAL "generic")
+        message (FATAL_ERROR "VALI_ARM64_GENI_CONSOLE requires VALI_ARCH=aarch64 and VALI_PLATFORM=generic "
+            "(got VALI_ARCH=${VALI_ARCH}, VALI_PLATFORM=${VALI_PLATFORM})")
+    endif ()
+    message (STATUS "Qualcomm GENI UART kernel console enabled")
 endif ()
 
 # Set paths and define the structure of the initial system image

@@ -27,14 +27,10 @@
 // avoid conflicting platform macros.
 #include <acpiinterface.h>
 #include <os/types/acpi_pci.h>
-#ifdef __OSCONFIG_ACPI_SUPPORT
-#include "../acpi/pci.h"
-#endif
 
 #include <os/types/interrupt_controller.h>
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt.h>
-#include <os/types/acpi_pci.h>
 #include <string.h>
 
 #include <arch/utils.h>
@@ -315,46 +311,6 @@ ScFirmwareTableMap(
 }
 
 oserr_t
-ScAcpiQueryPci(
-    _In_  const struct AcpiPciQuery* query,
-    _Out_ union AcpiPciResult*       result)
-{
-    struct AcpiPciQuery request;
-    union AcpiPciResult response = { 0 };
-    oserr_t             status;
-
-    status = CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Copy the request once before running any AML. Userspace can change the
-    // memory at any time, and the validation and namespace lookups must all see
-    // the same request.
-    status = MemorySpaceCopyFromUser(&request, query, sizeof(request));
-    if (status != OS_EOK) {
-        return status;
-    }
-
-#ifdef __OSCONFIG_ACPI_SUPPORT
-    status = AcpiPciQuery(&request, &response);
-    if (status == OS_EOK) {
-        // The union was zeroed, so unused bytes never leak kernel stack data.
-        status = MemorySpaceCopyToUser(
-            result,
-            &response,
-            sizeof(union AcpiPciResult)
-        );
-    }
-    return status;
-#else
-    (void)result;
-    (void)response;
-    return OS_ENOTSUPPORTED;
-#endif
-}
-
-oserr_t
 ScIoSpaceRegister(
     _In_ DeviceIo_t* ioSpace)
 {
@@ -423,8 +379,9 @@ ScIoSpaceDestroy(
         return oserr;
     }
 
-    DestroyHandle(ioSpace->Id);
-    return OS_EOK;
+    // The registration leaves the registry before this call returns, so the
+    // caller can register the same range again right away.
+    return DestroySystemDeviceIo(ioSpace->Id);
 }
 
 oserr_t
@@ -676,26 +633,6 @@ ScGetProcessBaseAddress(
         return OS_EOK;
     }
     return OS_EINVALPARAMS;
-}
-
-oserr_t
-ScInterruptReap(
-    _In_ uuid_t handle)
-{
-    oserr_t status;
-
-    // Cleaning up another process's group requires bus-management and interrupt
-    // permissions. The core also checks that the process has exited.
-    status = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = CapabilityVerify(CAPABILITY_DEVICEIO_MANAGEMENT);
-    if (status != OS_EOK) {
-        return status;
-    }
-    return InterruptGroupReap(handle);
 }
 
 oserr_t

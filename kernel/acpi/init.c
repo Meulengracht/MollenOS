@@ -17,171 +17,69 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * MollenOS MCore - ACPI(CA) System Interface
+ * ACPI(CA) Table Enumeration Interface
  */
 
 #define __MODULE "ACPI"
 #define __TRACE
 
+#include <arch/acpi.h>
 #include <acpiinterface.h>
-#include <assert.h>
+#include <acpi_tables.h>
 #include <debug.h>
-#include <heap.h>
-#include <arch/interrupts.h>
 
-#include "pci.h"
+// Whether the tables could be read.
+static int g_acpiStatus = ACPI_NOT_AVAILABLE;
 
-// Access to the embedded controller instance
-extern AcpiEcdt_t EmbeddedController;
-
-// Handler prototypes
-extern void   AcpiBusNotifyHandler(ACPI_HANDLE Device, UINT32 NotifyType, void *Context);
-extern void   AcpiEventHandler(UINT32 EventType, ACPI_HANDLE Device, UINT32 EventNumber, void* Context);
-
-// OSI for acpi
-extern void AcpiOsiInstall(void);
-
-// OSC for acpi
-extern void AcpiInitializeOsc(void);
-
-ACPI_STATUS
-AcpiInstallHandlers(void)
+oserr_t
+AcpiInitializeEarly(void)
 {
-    ACPI_STATUS Status;
+    const ACPI_TABLE_HEADER* header;
+    oserr_t                  osStatus;
+    oserr_t                  tableStatus;
+    TRACE("AcpiInitializeEarly()");
 
-    // SystemMemory is left out. AcpiInitialize installs the kernel's own
-    // handler for it (AcpiOsInstallSystemMemoryHandler), and installing the
-    // default handler over it would fail with AE_ALREADY_EXISTS.
+    // MachineMemoryInitialize must have completed: the table reader maps the
+    // tables through the kernel memory manager. Clear availability until the
+    // tables have been read.
+    g_acpiStatus = ACPI_NOT_AVAILABLE;
 
-    // Install default io memory handler
-    Status = AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_IO,
-        ACPI_DEFAULT_HANDLER, NULL, NULL);
-    if (Status != AE_SAME_HANDLER && ACPI_FAILURE(Status)) {
-        return Status;
+    // The kernel's own reader serves every static table the kernel reads.
+    osStatus = AcpiTablesInitialize();
+    if (osStatus != OS_EOK) {
+        ERROR("AcpiInitializeEarly no usable ACPI tables (acpi disabled %u)", osStatus);
+        return osStatus;
     }
 
-    // Install default pci space handler
-    Status = AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_PCI_CONFIG,
-        ACPI_DEFAULT_HANDLER, NULL, NULL);
-    if (Status != AE_SAME_HANDLER && ACPI_FAILURE(Status)) {
-        return Status;
+    // Availability means tables can be queried, not that the hardware is ready.
+    // Publish it before the architecture hook so its table consumers can use
+    // the same availability checks as later firmware queries. A hook failure
+    // leaves the tables usable for diagnostics and returns to the caller.
+    g_acpiStatus = ACPI_AVAILABLE;
+    osStatus = ArchAcpiInitialize();
+
+    // Check for ECDT presence and enumerate. This table is not present on
+    // any of the modern systems, they instead appear in the acpi namespace
+    tableStatus = AcpiTableFind(ACPI_SIG_ECDT, 0, &header);
+    if (tableStatus == OS_EOK) {
+        TRACE("AcpiInitializeEarly Enumerating the ECDT Table");
+        TODO("missing implementation for ACPI ECDT parsing");
+    } else if (tableStatus != OS_ENOENT) {
+        WARNING("AcpiInitializeEarly reading the ECDT failed: %u", tableStatus);
     }
-    
-    // Install default pci space handler
-    Status = AcpiInstallAddressSpaceHandler(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_DATA_TABLE,
-        ACPI_DEFAULT_HANDLER, NULL, NULL);
-    if (Status != AE_SAME_HANDLER && ACPI_FAILURE(Status)) {
-        return Status;
+
+    // Check for SBST presence and enumerate
+    tableStatus = AcpiTableFind(ACPI_SIG_SBST, 0, &header);
+    if (tableStatus == OS_EOK) {
+        TRACE("AcpiInitializeEarly Parsing the SBST Table");
+        TODO("missing implementation for ACPI SBST parsing");
+    } else if (tableStatus != OS_ENOENT) {
+        WARNING("AcpiInitializeEarly reading the SBST failed: %u", tableStatus);
     }
-    return AE_OK;
+    return osStatus;
 }
 
-#if defined(__i386__) || defined(__amd64__)
-static ACPI_STATUS __ExecutePIC(int interruptMode)
+int AcpiAvailable(void)
 {
-    ACPI_STATUS      status;
-    ACPI_OBJECT_LIST arguments;
-    ACPI_OBJECT      interruptModeArgument;
-
-    // create the buffer object to hold the parameter
-    // 0 = pic, 1 = ioapic
-    interruptModeArgument.Type = ACPI_TYPE_INTEGER;
-    interruptModeArgument.Integer.Value = interruptMode;
-
-    arguments.Count = 1;
-    arguments.Pointer = &interruptModeArgument;
-
-    // No return value is required for _PIC
-    status = AcpiEvaluateObject(NULL, "\\_PIC", &arguments, NULL);
-    if (status == AE_NOT_FOUND) {
-        return AE_OK;
-    }
-    return status;
-}
-#endif
-
-void AcpiInitialize(void)
-{
-    ACPI_STATUS status;
-
-    // AML can access PCI_Config while tables are loaded or _INI is evaluated,
-    // so set up PCI configuration access (with segment support) before both.
-    AcpiPciInitializeConfig();
-
-    // Install the kernel's SystemMemory handler before the tables are loaded.
-    // AcpiLoadTables keeps a handler that is already installed, and no AML
-    // runs and no operation region exists before it. On failure, ACPICA
-    // installs its default handler instead, which does not refuse unaligned
-    // accesses to Device memory. Boot continues with that.
-    status = AcpiOsInstallSystemMemoryHandler();
-    if (ACPI_FAILURE(status)) {
-        ERROR("AcpiInitialize failed to install the SystemMemory handler, %u", status);
-    }
-
-    // Create the ACPI namespace from ACPI tables
-    TRACE("AcpiInitialize loading acpi tables");
-    status = AcpiLoadTables();
-    if (ACPI_FAILURE(status)) {
-        FATAL(FATAL_SCOPE_KERNEL, "AcpiInitialize Failed LoadTables, %" PRIuIN "!", status);
-    }
-
-    // Install the OSI strings that we respond to
-    TRACE("AcpiInitialize initializing osi interface");
-    AcpiOsiInstall();
-
-    // Install default handlers for acpi before EnableSubsystem if we want
-    // to perform any actions before enabling devices with _INI and _STA
-    //TRACE(" > installing default handlers");
-    //Status = AcpiInstallHandlers();
-    //if (ACPI_FAILURE(Status)) {
-    //    FATAL(FATAL_SCOPE_KERNEL, "Failed AcpiInstallHandlers, %" PRIuIN "!", Status);
-    //}
-
-    // Initialize the ACPI hardware
-    TRACE("AcpiInitialize enabling acpi");
-    status = AcpiEnableSubsystem(ACPI_FULL_INITIALIZATION);
-    if (ACPI_FAILURE(status)) {
-        FATAL(FATAL_SCOPE_KERNEL, "Failed AcpiEnableSubsystem, %" PRIuIN "!", status);
-    }
-    
-    // Initialize the ec if present
-    if (EmbeddedController.Handle != NULL) {
-        TRACE("AcpiInitialize initializing the embedded controller");
-        // Retrieve handle and initialize handlers
-        status = AcpiGetHandle(ACPI_ROOT_OBJECT, &EmbeddedController.NsPath[0], &EmbeddedController.Handle);
-        if (ACPI_SUCCESS(status)){
-            
-        }
-    }
-
-    // Handles must be installed after enabling subsystems, but before
-    // initializing all acpi-objects 
-    TRACE("AcpiInitialize setup acpi handlers");
-    AcpiInstallNotifyHandler(ACPI_ROOT_OBJECT, ACPI_SYSTEM_NOTIFY, AcpiBusNotifyHandler, NULL);
-    AcpiInstallGlobalEventHandler(AcpiEventHandler, NULL);
-    //AcpiInstallFixedEventHandler(ACPI_EVENT_POWER_BUTTON, acpi_shutdown, NULL);
-    //AcpiInstallFixedEventHandler(ACPI_EVENT_SLEEP_BUTTON, acpi_sleep, NULL);
-    //ACPI_BUTTON_TYPE_LID
-    
-    // Complete the ACPI namespace object initialization
-    TRACE("AcpiInitialize initializing acpi namespace");
-    status = AcpiInitializeObjects(ACPI_FULL_INITIALIZATION);
-    if (ACPI_FAILURE(status)){
-        FATAL(FATAL_SCOPE_KERNEL, "Failed AcpiInitializeObjects, %" PRIuIN "!", status);
-    }
-
-#if defined(__i386__) || defined(__amd64__)
-    // Run _PIC on root to enable IOAPIC mode
-    status = __ExecutePIC(1);
-    if (ACPI_FAILURE(status)) {
-        WARNING("AcpiInitialize failed to enable io-apic mode");
-        InterruptSetMode(0);
-    }
-    else {
-        InterruptSetMode(1);
-    }
-#endif
-
-    // Run _OSC on root, it should always be run after InitializeObjects
-    AcpiInitializeOsc();
+    return g_acpiStatus;
 }

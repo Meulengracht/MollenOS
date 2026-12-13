@@ -17,11 +17,16 @@
  * System calls for translated DMA domains (docs/iommu-patch-4b.md, B4). The
  * device manager creates a domain, registers its devices into it and
  * destroys it. The kernel finds the IOMMU unit and the hardware ID of every
- * requester, and picks the address settings of the domain (B5).
+ * requester, and picks the address settings of the domain (B5). The device
+ * manager passes the memory windows of the PCI roots, which the address
+ * settings keep out of use. The kernel also maps the interrupt doorbell that
+ * each requester writes its message interrupts to. The architecture names
+ * the doorbell pages, so no caller can make a domain map a page of its choice.
  */
 
 //#define __TRACE
 
+#include <arch/interrupts.h>
 #include <debug.h>
 #include <dma/attachment.h>
 #include <dma/iommu.h>
@@ -33,34 +38,32 @@
 #include "../memory/dma/domain_layout.h"
 #include "../memory/dma/iommu-start.h"
 
-// Most memory windows a domain collects from the PCI roots of its requesters.
-// Requesters below one root share its windows, which are collected once.
-#define __DOMAIN_MAX_WINDOWS (2U * DMA_DOMAIN_MAX_RESERVED)
-
 // Working memory of one DmaDomainCreate call. It is too large for the kernel
 // stack, so it is allocated for the call.
-// Parameters:  the copy of the caller's request.
+// Parameters:  the copy of the caller's request, with the memory windows of
+//              the PCI roots.
 // HardwareIDs: the hardware ID of each requester, in request order.
-// Windows:     memory windows of the PCI roots, without duplicates.
 // Layout:      the address settings that the domain is created with.
+// DoorbellPages and DoorbellPageCount: the distinct doorbell pages that the
+// requesters write their message interrupts to.
 typedef struct __DomainCreateWork {
     OSDmaDomainParameters_t Parameters;
     uint32_t                HardwareIDs[DMA_DOMAIN_MAX_MEMBERS];
-    struct PciAddressWindow Windows[__DOMAIN_MAX_WINDOWS];
-    uint32_t                WindowCount;
     DMADomainLayout_t       Layout;
+    uint64_t                DoorbellPages[DMA_DOMAIN_MAX_MEMBERS];
+    uint32_t                DoorbellPageCount;
 } __DomainCreateWork_t;
 
 // Checks the parts of a create request that the domain code does not check
 // itself. Duplicate or invalid devices and an invalid host are refused when
-// the domain is created. Unused entries must be zero, so a later version can
-// give them a meaning.
+// the domain is created. The memory windows are checked by
+// __ValidateWindows. Unused entries must be zero, so a later version can give
+// them a meaning.
 static oserr_t
 __ValidateCreateParameters(
     _In_ const OSDmaDomainParameters_t* parameters)
 {
     if (parameters->Version != DMA_ATTACHMENT_VERSION || parameters->Flags != 0 ||
-        parameters->Reserved != 0 ||
         parameters->RequesterCount == 0 || parameters->RequesterCount > DMA_DOMAIN_MAX_MEMBERS ||
         parameters->DeviceCount == 0 || parameters->DeviceCount > DMA_DOMAIN_MAX_MEMBERS) {
         return OS_EINVALPARAMS;
@@ -97,61 +100,102 @@ __ValidateCreateParameters(
     return OS_EOK;
 }
 
-// Adds the memory windows of the PCI root that covers one requester. A
-// window that is already in the list, because another requester sits below
-// the same root, is not added again.
-static oserr_t
-__CollectWindows(
-    _InOut_ __DomainCreateWork_t*   work,
-    _In_    const OSDmaRequester_t* requester)
+// Tells whether two windows are equal in every field.
+static bool
+__WindowsEqual(
+    _In_ const struct PciAddressWindow* first,
+    _In_ const struct PciAddressWindow* second)
 {
-    struct PciAddressWindow found[DMA_DOMAIN_MAX_RESERVED];
-    uint32_t                count;
-    oserr_t                 status;
+    return first->Space == second->Space && first->Attributes == second->Attributes &&
+        first->BusBase == second->BusBase && first->PhysicalBase == second->PhysicalBase &&
+        first->Length == second->Length;
+}
 
-    status = ArchIommuGetPciWindows(
-        requester->Segment,
-        (uint8_t)(requester->Id >> 8),
-        &found[0],
-        DMA_DOMAIN_MAX_RESERVED,
-        &count
-    );
-    if (status != OS_EOK) {
-        ERROR("__CollectWindows: reading the PCI windows of %u:%04x failed: %u",
-              requester->Segment, requester->Id, status);
-        return status;
+// Returns why the window at index is refused, or NULL if it is valid. Entries
+// from WindowCount on are unused and must be zero. A used entry must be a
+// memory window with no attribute other than PCI_WINDOW_PREFETCHABLE. It must
+// have a nonzero length and must not wrap past the end of the address space,
+// on the bus side or the CPU side. An entry that equals an earlier one is
+// refused: the device manager sends each window once, so a repeat means its
+// list is wrong, and a wrong list may also miss a window.
+static const char*
+__WindowProblem(
+    _In_ const OSDmaDomainParameters_t* parameters,
+    _In_ uint32_t                       index)
+{
+    const struct PciAddressWindow* window = &parameters->Windows[index];
+
+    if (index >= parameters->WindowCount) {
+        if (window->Space != 0 || window->Attributes != 0 || window->BusBase != 0 ||
+            window->PhysicalBase != 0 || window->Length != 0) {
+            return "an unused entry is not zero";
+        }
+        return NULL;
     }
 
-    for (uint32_t i = 0; i < count; i++) {
-        bool known = false;
+    if (window->Space != PciAddressMemory32 && window->Space != PciAddressMemory64) {
+        return "it is not a memory window";
+    }
 
-        for (uint32_t j = 0; j < work->WindowCount; j++) {
-            if (work->Windows[j].Space == found[i].Space &&
-                work->Windows[j].BusBase == found[i].BusBase &&
-                work->Windows[j].Length == found[i].Length) {
-                known = true;
-                break;
-            }
-        }
+    if ((window->Attributes & ~PCI_WINDOW_PREFETCHABLE) != 0) {
+        return "it has unknown attributes";
+    }
 
-        if (known) {
-            continue;
-        }
+    if (window->Length == 0) {
+        return "its length is zero";
+    }
 
-        if (work->WindowCount == __DOMAIN_MAX_WINDOWS) {
-            ERROR("__CollectWindows: the PCI roots of the domain have more than %u memory windows",
-                  __DOMAIN_MAX_WINDOWS);
-            return OS_ENOTSUPPORTED;
+    if (window->Length - 1 > UINT64_MAX - window->BusBase) {
+        return "it wraps past the end of the bus addresses";
+    }
+
+    if (window->Length - 1 > UINT64_MAX - window->PhysicalBase) {
+        return "it wraps past the end of the CPU addresses";
+    }
+
+    for (uint32_t i = 0; i < index; i++) {
+        if (__WindowsEqual(&parameters->Windows[i], window)) {
+            return "it repeats an earlier entry";
         }
-        work->Windows[work->WindowCount++] = found[i];
+    }
+    return NULL;
+}
+
+// Checks the memory windows of a create request. The kernel cannot look the
+// windows up, so it checks every entry of the copied request before the
+// layout uses them. A refused list is logged here, with one line that names
+// the count or the entry.
+static oserr_t
+__ValidateWindows(
+    _In_ const OSDmaDomainParameters_t* parameters,
+    _In_ uuid_t                         managerID)
+{
+    if (parameters->WindowCount > DMA_DOMAIN_MAX_WINDOWS) {
+        ERROR("__ValidateWindows: manager %u lists %u windows, at most %u are allowed",
+              managerID, parameters->WindowCount, DMA_DOMAIN_MAX_WINDOWS);
+        return OS_EINVALPARAMS;
+    }
+
+    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_WINDOWS; i++) {
+        const struct PciAddressWindow* window = &parameters->Windows[i];
+        const char*                    problem = __WindowProblem(parameters, i);
+
+        if (problem != NULL) {
+            ERROR("__ValidateWindows: window %u of manager %u is refused, %s: space %u, attributes 0x%x, "
+                  "bus 0x%llx, CPU 0x%llx, length 0x%llx",
+                  i, managerID, problem, window->Space, window->Attributes,
+                  (unsigned long long)window->BusBase, (unsigned long long)window->PhysicalBase,
+                  (unsigned long long)window->Length);
+            return OS_EINVALPARAMS;
+        }
     }
     return OS_EOK;
 }
 
-// Finds the IOMMU unit and hardware ID of every requester, and collects the
-// memory windows of their PCI roots. Every requester must lead to the same
-// unit, because one domain is one address space on one unit. limitOut is the
-// lowest of the caller's limit and the limit of every route.
+// Finds the IOMMU unit and hardware ID of every requester. Every requester
+// must lead to the same unit, because one domain is one address space on one
+// unit. limitOut is the lowest of the caller's limit and the limit of every
+// route.
 static oserr_t
 __ResolveRequesters(
     _InOut_ __DomainCreateWork_t* work,
@@ -180,11 +224,6 @@ __ResolveRequesters(
             return OS_ENOTSUPPORTED;
         }
 
-        status = __CollectWindows(work, requester);
-        if (status != OS_EOK) {
-            return status;
-        }
-
         unit = route.Unit;
         work->HardwareIDs[i] = route.HardwareID;
         if (route.AddressLimit < limit) {
@@ -194,6 +233,51 @@ __ResolveRequesters(
 
     *unitOut = unit;
     *limitOut = limit;
+    return OS_EOK;
+}
+
+// Adds a page to the doorbell pages of the domain, unless it is there already.
+// Requesters that write to the same doorbell share one mapping.
+static void
+__AddDoorbellPage(
+    _InOut_ __DomainCreateWork_t* work,
+    _In_    uint64_t              page)
+{
+    for (uint32_t i = 0; i < work->DoorbellPageCount; i++) {
+        if (work->DoorbellPages[i] == page) {
+            return;
+        }
+    }
+    work->DoorbellPages[work->DoorbellPageCount++] = page;
+}
+
+// Asks the architecture for the doorbell page of every requester. A
+// requester whose messages reach no doorbell the kernel knows (for example
+// on x86, or when no ITS is ready) needs no mapping and is skipped.
+static oserr_t
+__FindDoorbellPages(
+    _InOut_ __DomainCreateWork_t* work,
+    _In_    uint64_t              id)
+{
+    const OSDmaDomainParameters_t* parameters = &work->Parameters;
+    uint64_t                       page;
+    oserr_t                        status;
+
+    for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
+        const OSDmaRequester_t* requester = &parameters->Requesters[i];
+
+        status = ArchInterruptGetPciDoorbellPage(requester->Segment, (uint16_t)requester->Id, &page);
+        if (status == OS_ENOTSUPPORTED) {
+            TRACE("__FindDoorbellPages: domain %llu requester %u:%04x writes to no doorbell to map",
+                  (unsigned long long)id, requester->Segment, requester->Id);
+            continue;
+        } else if (status != OS_EOK) {
+            ERROR("__FindDoorbellPages: domain %llu requester %u:%04x: ArchInterruptGetPciDoorbellPage failed: %u",
+                  (unsigned long long)id, requester->Segment, requester->Id, status);
+            return status;
+        }
+        __AddDoorbellPage(work, page);
+    }
     return OS_EOK;
 }
 
@@ -223,7 +307,8 @@ __DiscardCreatedDomain(
 // line names the domain ID, so the lines of one domain can be matched. The
 // device address range is the part of the address space that addresses are
 // handed out from (Bounds). The limit is the highest device address that any
-// member may use.
+// member may use. Windows is the number of PCI root memory windows that the
+// device manager passed, before they were cut to the range and merged.
 static void
 __LogCreatedDomain(
     _In_ const __DomainCreateWork_t* work,
@@ -234,11 +319,11 @@ __LogCreatedDomain(
     const OSDmaDomainParameters_t* parameters = &work->Parameters;
 
     DEBUG("__LogCreatedDomain: domain %llu of manager %u on IOMMU unit %p: device addresses 0x%llx-0x%llx, "
-          "limit 0x%llx, requesters %u, devices %u",
+          "limit 0x%llx, requesters %u, devices %u, windows %u",
           (unsigned long long)id, managerID, (const void*)unit,
           (unsigned long long)work->Layout.Bounds.First, (unsigned long long)work->Layout.Bounds.Last,
           (unsigned long long)work->Layout.AddressLimit,
-          parameters->RequesterCount, parameters->DeviceCount);
+          parameters->RequesterCount, parameters->DeviceCount, parameters->WindowCount);
     
     for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
         DEBUG("__LogCreatedDomain: domain %llu requester %u:%04x has hardware ID 0x%x",
@@ -268,16 +353,21 @@ ScDmaDomainCreate(
     oserr_t                     status;
     TRACE("ScDmaDomainCreate(manager=%u)", managerID);
 
-    // 1. Copy and check the request, and take a domain ID. The requester group
-    //    of the domain is built from the ID, so it is needed first.
+    // 1. Copy the request once and check it, the memory windows included, and
+    //    take a domain ID. The requester group of the domain is built from
+    //    the ID, so it is needed first.
     // 2. Wait for the boot-time start of the IOMMU units.
-    // 3. Resolve every requester to a unit and a hardware ID.
-    // 4. Create the domain with the address settings of B5.
-    // 5. Connect it, so the unit translates for its hardware IDs.
-    // 6. Copy the ID out.
-    // 7. End this call, so other calls can use the domain.
-    // 8. Log the domain, its requesters and its devices.
-    // A failure in step 5 or 6 destroys the domain again.
+    // 3. Resolve every requester to a unit and a hardware ID, and find the
+    //    doorbell page each requester writes its message interrupts to.
+    // 4. Create the domain with the address settings of B5, which keep the
+    //    passed memory windows out of use.
+    // 5. Map the doorbell pages, before any device can write through the
+    //    domain.
+    // 6. Connect it, so the unit translates for its hardware IDs.
+    // 7. Copy the ID out.
+    // 8. End this call, so other calls can use the domain.
+    // 9. Log the domain, its requesters and its devices.
+    // A failure in step 5, 6 or 7 destroys the domain again.
     status = DMAManagerReference(managerID, &manager);
     if (status != OS_EOK) {
         ERROR("ScDmaDomainCreate: DMAManagerReference manager %u failed: %u", managerID, status);
@@ -306,6 +396,12 @@ ScDmaDomainCreate(
         goto exit;
     }
 
+    // __ValidateWindows logs the count or the entry that it refuses.
+    status = __ValidateWindows(&work->Parameters, managerID);
+    if (status != OS_EOK) {
+        goto exit;
+    }
+
     status = DMAManagerAllocateDomainID(manager, &id.Value);
     if (status != OS_EOK) {
         ERROR("ScDmaDomainCreate: DMAManagerAllocateDomainID manager %u failed: %u", managerID, status);
@@ -325,7 +421,19 @@ ScDmaDomainCreate(
         goto exit;
     }
 
-    status = DMADomainLayoutBuild(id.Value, limit, &work->Windows[0], work->WindowCount, &work->Layout);
+    // __FindDoorbellPages logs the requester whose lookup failed.
+    status = __FindDoorbellPages(work, id.Value);
+    if (status != OS_EOK) {
+        goto exit;
+    }
+
+    status = DMADomainLayoutBuild(
+        id.Value,
+        limit,
+        &work->Parameters.Windows[0],
+        work->Parameters.WindowCount,
+        &work->Layout
+    );
     if (status != OS_EOK) {
         ERROR("ScDmaDomainCreate: DMADomainLayoutBuild domain %llu failed: %u",
               (unsigned long long)id.Value, status);
@@ -354,6 +462,14 @@ ScDmaDomainCreate(
     if (status != OS_EOK) {
         ERROR("ScDmaDomainCreate: DMATranslatedDomainCreate domain %llu failed: %u",
               (unsigned long long)id.Value, status);
+        goto exit;
+    }
+
+    status = DMATranslatedDomainMapDoorbells(domain, &work->DoorbellPages[0], work->DoorbellPageCount);
+    if (status != OS_EOK) {
+        ERROR("ScDmaDomainCreate: DMATranslatedDomainMapDoorbells domain %llu, %u pages failed: %u",
+              (unsigned long long)id.Value, work->DoorbellPageCount, status);
+        __DiscardCreatedDomain(&domain, id.Value, status);
         goto exit;
     }
 

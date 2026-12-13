@@ -33,11 +33,24 @@
 
 #define VOID_KEY(Key) (void*)(uintptr_t)Key
 
+/**
+ * Where a registry entry is. An entry is in g_ioSpaces from its registration
+ * until it is removed. DestroySystemDeviceIo removes it at once, so the same
+ * range can be registered again right after. The handle of the entry is
+ * cleaned up later by the handle janitor, which then only frees a removed
+ * entry.
+ */
+enum DeviceIoEntryState {
+    DeviceIoEntryRegistered,
+    DeviceIoEntryRemoved
+};
+
 typedef struct DeviceIOEntry {
-    element_t  Header;
-    DeviceIo_t Io;
-    uuid_t     Owner;
-    uintptr_t  MappedAddress;
+    element_t               Header;
+    DeviceIo_t              Io;
+    uuid_t                  Owner;
+    uintptr_t               MappedAddress;
+    enum DeviceIoEntryState State;
 } DeviceIOEntry_t;
 
 static list_t g_ioSpaces = LIST_INIT;
@@ -46,6 +59,28 @@ struct VerifyContext {
     DeviceIo_t* IoSpace;
     int         Valid;
 };
+
+// Two ranges overlap when each one starts at or before the last unit of the
+// other. This also covers a new range that holds a registered one inside it.
+static int
+__RangesOverlap(
+    _In_ size_t firstStart,
+    _In_ size_t firstLimit,
+    _In_ size_t secondStart,
+    _In_ size_t secondLimit)
+{
+    return firstStart <= secondLimit && secondStart <= firstLimit;
+}
+
+// The name of the thread that registers, for the overlap warning. Before
+// threads exist the kernel itself registers.
+static const char*
+__RegisteringThreadName(void)
+{
+    const char* name = ThreadName(ThreadCurrentForCore(ArchGetProcessorCoreId()));
+
+    return name != NULL ? name : "kernel";
+}
 
 static int
 __DetectIoOverlaps(
@@ -65,15 +100,14 @@ __DetectIoOverlaps(
         size_t systemIoLimit = pIoEntry->Io.Access.Port.Base + pIoEntry->Io.Access.Port.Length - 1;
         size_t verifyIoLimit = verifyContext->IoSpace->Access.Port.Base + verifyContext->IoSpace->Access.Port.Length - 1;
 
-        verifyContext->Valid =
-                !(ISINRANGE(verifyContext->IoSpace->Access.Port.Base, systemIoStart, systemIoLimit) ||
-                        ISINRANGE(verifyIoLimit, systemIoStart, systemIoLimit));
+        verifyContext->Valid = !__RangesOverlap(
+                verifyContext->IoSpace->Access.Port.Base, verifyIoLimit, systemIoStart, systemIoLimit);
 
         if (!verifyContext->Valid) {
             WARNING("__DetectIoOverlaps found overlap in io space 0x%" PRIxIN
-                            " => 0x%" PRIxIN " [overlap: 0x%" PRIxIN " => 0x%" PRIxIN "]",
+                            " => 0x%" PRIxIN " [overlap: 0x%" PRIxIN " => 0x%" PRIxIN "], io-space %u, for thread %s",
                     verifyContext->IoSpace->Access.Port.Base, verifyIoLimit,
-                    systemIoStart, systemIoLimit);
+                    systemIoStart, systemIoLimit, pIoEntry->Io.Id, __RegisteringThreadName());
         }
     }
     else if (pIoEntry->Io.Type == DeviceIoMemoryBased) {
@@ -81,15 +115,14 @@ __DetectIoOverlaps(
         size_t systemIoLimit = pIoEntry->Io.Access.Memory.PhysicalBase + pIoEntry->Io.Access.Memory.Length - 1;
         size_t verifyIoLimit = verifyContext->IoSpace->Access.Memory.PhysicalBase + verifyContext->IoSpace->Access.Memory.Length - 1;
 
-        verifyContext->Valid =
-                !(ISINRANGE(verifyContext->IoSpace->Access.Memory.PhysicalBase, systemIoStart, systemIoLimit) ||
-                  ISINRANGE(verifyIoLimit, systemIoStart, systemIoLimit));
+        verifyContext->Valid = !__RangesOverlap(
+                verifyContext->IoSpace->Access.Memory.PhysicalBase, verifyIoLimit, systemIoStart, systemIoLimit);
 
         if (!verifyContext->Valid) {
             WARNING("__DetectIoOverlaps found overlap in memory space 0x%" PRIxIN
-                    " => 0x%" PRIxIN " [overlap: 0x%" PRIxIN " => 0x%" PRIxIN "]",
+                    " => 0x%" PRIxIN " [overlap: 0x%" PRIxIN " => 0x%" PRIxIN "], io-space %u, for thread %s",
                     verifyContext->IoSpace->Access.Memory.PhysicalBase, verifyIoLimit,
-                    systemIoStart, systemIoLimit);
+                    systemIoStart, systemIoLimit, pIoEntry->Io.Id, __RegisteringThreadName());
         }
     }
 
@@ -102,9 +135,11 @@ __DetectIoOverlaps(
 
 // Handle destructor of a registration made by RegisterSystemDeviceIo. The
 // handle layer calls it with the resource given to CreateHandle, which is the
-// registry entry and not the caller's DeviceIo_t. Removing the entry frees its
-// range, so the same registers can be registered again, for example when
-// deviced retries the start of a PCI host.
+// registry entry and not the caller's DeviceIo_t. The handle janitor runs it
+// some time after the handle was destroyed. An entry that
+// DestroySystemDeviceIo already took out of the registry is only freed here.
+// Any other entry, for example one of a process that ended without destroying
+// it, is removed here, which frees its range.
 static void
 __DestroySystemDeviceIo(
     _In_ void* resource)
@@ -112,6 +147,11 @@ __DestroySystemDeviceIo(
     DeviceIOEntry_t* ioEntry = resource;
 
     TRACE("__DestroySystemDeviceIo(id=%u)", ioEntry->Io.Id);
+
+    if (ioEntry->State == DeviceIoEntryRemoved) {
+        kfree(ioEntry);
+        return;
+    }
 
     // A range that is still mapped stays registered. Removing it would let a
     // new registration map the same registers while this mapping exists. The
@@ -276,8 +316,48 @@ RegisterSystemDeviceIo(
     }
     ELEMENT_INIT(&ioEntry->Header, VOID_KEY(request.Id), ioEntry);
     memcpy(&ioEntry->Io, &request, sizeof(DeviceIo_t));
-    
+    ioEntry->State = DeviceIoEntryRegistered;
+
     return list_append(&g_ioSpaces, &ioEntry->Header);
+}
+
+oserr_t
+DestroySystemDeviceIo(
+    _In_ uuid_t id)
+{
+    DeviceIOEntry_t* ioEntry;
+    void*            resource;
+    oserr_t          status;
+
+    TRACE("DestroySystemDeviceIo(id=%u)", id);
+
+    // The caller must hold the handle of the registration. Its resource is
+    // the registry entry, which is only trusted if it is still listed.
+    resource = LookupHandle(id, HandleTypeGeneric);
+    if (resource == NULL) {
+        WARNING("DestroySystemDeviceIo: io-space %u is not a handle of the caller", id);
+        return OS_ENOENT;
+    }
+    ioEntry = list_find_value(&g_ioSpaces, VOID_KEY(id));
+
+    // Take the entry out of the registry before the handle is destroyed, so
+    // the range is free when this call returns. The handle janitor runs the
+    // destructor later, and that would refuse a new registration of the same
+    // range until then. A range that is still acquired stays registered, and
+    // the destructor logs it.
+    if (ioEntry != NULL && ioEntry == resource && ioEntry->Owner == UUID_INVALID) {
+        list_remove(&g_ioSpaces, &ioEntry->Header);
+        ioEntry->State = DeviceIoEntryRemoved;
+    }
+
+    // OS_EINCOMPLETE means another reference keeps the handle. The entry is
+    // then freed when the last reference goes.
+    status = DestroyHandle(id);
+    if (status != OS_EOK && status != OS_EINCOMPLETE) {
+        ERROR("DestroySystemDeviceIo: destroying the handle of io-space %u failed: %u", id, status);
+        return status;
+    }
+    return OS_EOK;
 }
 
 oserr_t

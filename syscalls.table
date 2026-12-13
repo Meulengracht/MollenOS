@@ -25,129 +25,140 @@
 9      FirmwareTableLocate                  ScFirmwareTableLocate                  oserr_t   Key, TableOut
 10     FirmwareTableRead                    ScFirmwareTableRead                    oserr_t   Key, Buffer, Size, LengthOut
 11     FirmwareTableMap                     ScFirmwareTableMap                     oserr_t   Key, MappingOut, LengthOut
-12     AcpiQueryPci                         ScAcpiQueryPci                         oserr_t   Query, Result
 
-13     IoSpaceRegister                      ScIoSpaceRegister                      oserr_t   IoSpace
-14     IoSpaceAcquire                       ScIoSpaceAcquire                       oserr_t   IoSpace
-15     IoSpaceMap                           ScIoSpaceMap                           oserr_t   Id, Offset, Length, Mapping
-16     IoSpaceRelease                       ScIoSpaceRelease                       oserr_t   IoSpace
-17     IoSpaceDestroy                       ScIoSpaceDestroy                       oserr_t   IoSpaceId
+12     IoSpaceRegister                      ScIoSpaceRegister                      oserr_t   IoSpace
+13     IoSpaceAcquire                       ScIoSpaceAcquire                       oserr_t   IoSpace
+14     IoSpaceMap                           ScIoSpaceMap                           oserr_t   Id, Offset, Length, Mapping
+15     IoSpaceRelease                       ScIoSpaceRelease                       oserr_t   IoSpace
+16     IoSpaceDestroy                       ScIoSpaceDestroy                       oserr_t   IoSpaceId
 
-18     InterruptAllocate                    ScInterruptAllocate                    oserr_t   Request, Result
-19     InterruptBind                        ScInterruptBind                        oserr_t   Handle, Request
-20     InterruptEnable                      ScInterruptEnable                      oserr_t   Handle
-21     InterruptDisable                     ScInterruptDisable                     oserr_t   Handle
-22     InterruptLineSourceResolve           ScInterruptLineSourceResolve           oserr_t   Query, Controller
-23     InterruptRelease                     ScInterruptRelease                     oserr_t   Handle
-24     InterruptGetMessage                  ScInterruptGetMessage                  oserr_t   Handle, Index, Message
-25     InterruptReap                        ScInterruptReap                        oserr_t   Handle
-26     InterruptBusHandlerCreate            ScInterruptBusHandlerCreate            oserr_t   HandleOut
-27     InterruptBusHandlerBind              ScInterruptBusHandlerBind              oserr_t   Handle, Resources
-28     InterruptBusHandlerRelease           ScInterruptBusHandlerRelease           oserr_t   Handle
-29     InterruptBusAttach                   ScInterruptBusAttach                   oserr_t   Request
-30     InterruptBusStatus                   ScInterruptBusStatus                   oserr_t   Handle, Principal, Device
-31     InterruptBusClose                    ScInterruptBusClose                    oserr_t   Handle, Principal, Device
-32     InterruptMessageControllerResolve    ScInterruptMessageControllerResolve    oserr_t   Query, Controller
+17     InterruptAllocate                    ScInterruptAllocate                    oserr_t   Request, Result
+18     InterruptBind                        ScInterruptBind                        oserr_t   Handle, Request
+19     InterruptEnable                      ScInterruptEnable                      oserr_t   Handle
+20     InterruptDisable                     ScInterruptDisable                     oserr_t   Handle
+21     InterruptLineSourceResolve           ScInterruptLineSourceResolve           oserr_t   Query, Controller
+22     InterruptRelease                     ScInterruptRelease                     oserr_t   Handle
+23     InterruptGetMessage                  ScInterruptGetMessage                  oserr_t   Handle, Index, Message
+24     InterruptBusHandlerCreate            ScInterruptBusHandlerCreate            oserr_t   HandleOut
+25     InterruptBusHandlerBind              ScInterruptBusHandlerBind              oserr_t   Handle, Resources
+26     InterruptBusHandlerRelease           ScInterruptBusHandlerRelease           oserr_t   Handle
+27     InterruptBusAttach                   ScInterruptBusAttach                   oserr_t   Request
+28     InterruptBusStatus                   ScInterruptBusStatus                   oserr_t   Handle, Principal, Device
+29     InterruptBusClose                    ScInterruptBusClose                    oserr_t   Handle, Principal, Device
+30     InterruptMessageControllerResolve    ScInterruptMessageControllerResolve    oserr_t   Query, Controller
 
-33     GetProcessBaseAddress                ScGetProcessBaseAddress                oserr_t   BaseAddressOut
-34     MapThreadMemoryRegion                ScMapThreadMemoryRegion                oserr_t   ThreadHandle, Address, TopOfStack, PointerOut
+31     GetProcessBaseAddress                ScGetProcessBaseAddress                oserr_t   BaseAddressOut
+32     MapThreadMemoryRegion                ScMapThreadMemoryRegion                oserr_t   ThreadHandle, Address, TopOfStack, PointerOut
 
 # Operating System (Process) Interface
-35     ThreadCreate                         ScThreadCreate                         oserr_t   Entry, Argument, Parameters, HandleOut
-36     ThreadExit                           ScThreadExit                           oserr_t   ExitCode
-37     ThreadSignal                         ScThreadSignal                         oserr_t   ThreadId, Signal
-38     ThreadJoin                           ScThreadJoin                           oserr_t   ThreadId, ExitCode
-39     ThreadDetach                         ScThreadDetach                         oserr_t   ThreadId
-40     ThreadYield                          ScThreadYield                          oserr_t   -
-41     ThreadId                             ScThreadGetCurrentId                   uuid_t    -
-42     ThreadCookie                         ScThreadCookie                         UUId_t    -
-43     ThreadSetCurrentName                 ScThreadSetCurrentName                 uuid_t    Name
-44     ThreadGetCurrentName                 ScThreadGetCurrentName                 uuid_t    NameBuffer, MaxLength
+33     ThreadCreate                         ScThreadCreate                         oserr_t   Entry, Argument, Parameters, HandleOut
+34     ThreadExit                           ScThreadExit                           oserr_t   ExitCode
+35     ThreadSignal                         ScThreadSignal                         oserr_t   ThreadId, Signal
+36     ThreadJoin                           ScThreadJoin                           oserr_t   ThreadId, ExitCode
+37     ThreadDetach                         ScThreadDetach                         oserr_t   ThreadId
+38     ThreadYield                          ScThreadYield                          oserr_t   -
+39     ThreadId                             ScThreadGetCurrentId                   uuid_t    -
+40     ThreadCookie                         ScThreadCookie                         UUId_t    -
+41     ThreadSetCurrentName                 ScThreadSetCurrentName                 uuid_t    Name
+42     ThreadGetCurrentName                 ScThreadGetCurrentName                 uuid_t    NameBuffer, MaxLength
 
-45     FutexWait                            ScFutexWait                            oserr_t   context, params
-46     FutexWake                            ScFutexWake                            oserr_t   Parameters
-47     EventCreate                          ScEventCreate                          oserr_t   InitialValue, Flags, HandleOut, SyncAddress
-48     IPCSend                              IpcContextSendMultiple                 oserr_t   Messages, MessageCount, Deadline, Context
+43     FutexWait                            ScFutexWait                            oserr_t   context, params
+44     FutexWake                            ScFutexWake                            oserr_t   Parameters
+45     EventCreate                          ScEventCreate                          oserr_t   InitialValue, Flags, HandleOut, SyncAddress
+46     IPCSend                              IpcContextSendMultiple                 oserr_t   Messages, MessageCount, Deadline, Context
 
-49     MemoryAllocate                       ScMemoryAllocate                       oserr_t   Hint, Size, Flags, MemoryOut
-50     MemoryFree                           ScMemoryFree                           oserr_t   Pointer, Size
-51     MemoryProtect                        ScMemoryProtect                        oserr_t   MemoryPointer, Length, Flags, PreviousFlags
-52     MemoryQueryAllocation                ScMemoryQueryAllocation                oserr_t   MemoryPointer, Descriptor
-53     MemoryQueryAttributes                ScMemoryQueryAttributes                oserr_t   MemoryPointer, Length, Attributes
+47     MemoryAllocate                       ScMemoryAllocate                       oserr_t   Hint, Size, Flags, MemoryOut
+48     MemoryFree                           ScMemoryFree                           oserr_t   Pointer, Size
+49     MemoryProtect                        ScMemoryProtect                        oserr_t   MemoryPointer, Length, Flags, PreviousFlags
+50     MemoryQueryAllocation                ScMemoryQueryAllocation                oserr_t   MemoryPointer, Descriptor
+51     MemoryQueryAttributes                ScMemoryQueryAttributes                oserr_t   MemoryPointer, Length, Attributes
 
-54     SHMCreate                            ScSHMCreate                            oserr_t   _shm, _handle
-55     SHMAttachToken                       ScSHMAttachToken                       oserr_t   _token, _handleOut
-56     SHMAttach                            ScSHMAttach                            oserr_t   _key, _handle
-57     SHMMap                               ScSHMMap                               oserr_t   _handle, _offset, _length, _flags
-58     SHMCommit                            ScSHMCommit                            oserr_t   _handle, _address, _length
-59     SHMUnmap                             ScSHMUnmap                             oserr_t   _handle, _address, _length
-60     SHMDetach                            ScSHMDetach                            oserr_t   _handle
-61     SHMMetrics                           ScSHMMetrics                           oserr_t   _handle, _sizeOut, _vectorsOut
+52     SHMCreate                            ScSHMCreate                            oserr_t   _shm, _handle
+53     SHMAttachToken                       ScSHMAttachToken                       oserr_t   _token, _handleOut
+54     SHMAttach                            ScSHMAttach                            oserr_t   _key, _handle
+55     SHMMap                               ScSHMMap                               oserr_t   _handle, _offset, _length, _flags
+56     SHMCommit                            ScSHMCommit                            oserr_t   _handle, _address, _length
+57     SHMUnmap                             ScSHMUnmap                             oserr_t   _handle, _address, _length
+58     SHMDetach                            ScSHMDetach                            oserr_t   _handle
+59     SHMMetrics                           ScSHMMetrics                           oserr_t   _handle, _sizeOut, _vectorsOut
 
-62     HandleCreate                         ScCreateHandle                         oserr_t   Registration, Access, HandleOut
-63     HandleImport                         ScHandleImport                         oserr_t   _token, _memorySpace, _out
-64     HandleDestroy                        ScDestroyHandle                        oserr_t   _handle
-65     HandleLookup                         ScLookupHandle                         oserr_t   _path, _handleOut
-66     HandleSetActivity                    ScSetHandleActivity                    oserr_t   _handle, _flags
-67     HandleProviderRegister               ScHandleRegisterProvider               oserr_t   _queue, _out
-68     HandleValidate                       ScHandleValidate                       oserr_t   _registration, _group, _reference, _access, _out
-69     HandleProviderGetEvents              ScHandleProviderGetEvents              oserr_t   _registration, _ids, _capacity, _count
+60     HandleCreate                         ScCreateHandle                         oserr_t   Registration, Access, HandleOut
+61     HandleImport                         ScHandleImport                         oserr_t   _token, _memorySpace, _out
+62     HandleDestroy                        ScDestroyHandle                        oserr_t   _handle
+63     HandleLookup                         ScLookupHandle                         oserr_t   _path, _handleOut
+64     HandleSetActivity                    ScSetHandleActivity                    oserr_t   _handle, _flags
+65     HandleProviderRegister               ScHandleRegisterProvider               oserr_t   _queue, _out
+66     HandleValidate                       ScHandleValidate                       oserr_t   _registration, _group, _reference, _access, _out
+67     HandleProviderGetEvents              ScHandleProviderGetEvents              oserr_t   _registration, _ids, _capacity, _count
 
-70     GrantTokenCreate                     ScGrantTokenCreate                     oserr_t   Handle, Options, TokenOut
-71     GrantTokenRevoke                     ScGrantTokenRevoke                     oserr_t   ControlHandle
+68     GrantTokenCreate                     ScGrantTokenCreate                     oserr_t   Handle, Options, TokenOut
+69     GrantTokenRevoke                     ScGrantTokenRevoke                     oserr_t   ControlHandle
 
-72     CreateHandleSet                      ScCreateHandleSet                      oserr_t   Flags, HandleOut
-73     ControlHandleSet                     ScControlHandleSet                     oserr_t   SetHandle, Operation, Handle, Event
-74     ListenHandleSet                      ScListenHandleSet                      oserr_t   handle, context, params, eventsOut
+70     CreateHandleSet                      ScCreateHandleSet                      oserr_t   Flags, HandleOut
+71     ControlHandleSet                     ScControlHandleSet                     oserr_t   SetHandle, Operation, Handle, Event
+72     ListenHandleSet                      ScListenHandleSet                      oserr_t   handle, context, params, eventsOut
 
-75     InstallSignalHandler                 ScInstallSignalHandler                 oserr_t   HandlerAddress
-76     FlushHardwareCache                   ScFlushHardwareCache                   oserr_t   CacheType, AddressStart, Length
-77     SystemQuery                          ScSystemQuery                          oserr_t   _req, _buffer, _size, _sizeOut
-78     ClockTick                            ScSystemClockTick                      oserr_t   Source, TickOut
-79     ClockFrequency                       ScSystemClockFrequency                 oserr_t   Source, FrequencyOut
-80     Time                                 ScSystemTime                           oserr_t   source, timeOut
-81     Sleep                                ScTimeSleep                            oserr_t   DurationNs, RemainingNs
-82     Stall                                ScTimeStall                            oserr_t   DurationNs
+73     InstallSignalHandler                 ScInstallSignalHandler                 oserr_t   HandlerAddress
+74     FlushHardwareCache                   ScFlushHardwareCache                   oserr_t   CacheType, AddressStart, Length
+75     SystemQuery                          ScSystemQuery                          oserr_t   _req, _buffer, _size, _sizeOut
+76     ClockTick                            ScSystemClockTick                      oserr_t   Source, TickOut
+77     ClockFrequency                       ScSystemClockFrequency                 oserr_t   Source, FrequencyOut
+78     Time                                 ScSystemTime                           oserr_t   source, timeOut
+79     Sleep                                ScTimeSleep                            oserr_t   DurationNs, RemainingNs
+80     Stall                                ScTimeStall                            oserr_t   DurationNs
 
-83     DmaAllocate                          ScDmaAllocate                          oserr_t   Context, Requirements, ResultOut
-84     DmaMapShm                            ScDmaMapShm                            oserr_t   Context, Shm, Parameters, ResultOut
-85     DmaGetSegments                       ScDmaGetSegments                       oserr_t   Mapping, Entries, Capacity, CountOut
-86     ShmAccessCreate                      ScShmAccessCreate                      oserr_t   Shm, Offset, Length, Handle
-87     ShmAccessBegin                       ScShmAccessBegin                       oserr_t   Async, Handle, Parameters
-88     ShmAccessEnd                         ScShmAccessEnd                         oserr_t   Handle, Kind, CompletedLength
-89     ResourceRelease                      ScResourceRelease                      oserr_t   Handle
+81     DmaAllocate                          ScDmaAllocate                          oserr_t   Context, Requirements, ResultOut
+82     DmaMapShm                            ScDmaMapShm                            oserr_t   Context, Shm, Parameters, ResultOut
+83     DmaGetSegments                       ScDmaGetSegments                       oserr_t   Mapping, Entries, Capacity, CountOut
+84     ShmAccessCreate                      ScShmAccessCreate                      oserr_t   Shm, Offset, Length, Handle
+85     ShmAccessBegin                       ScShmAccessBegin                       oserr_t   Async, Handle, Parameters
+86     ShmAccessEnd                         ScShmAccessEnd                         oserr_t   Handle, Kind, CompletedLength
+87     ResourceRelease                      ScResourceRelease                      oserr_t   Handle
 
-90     ShmRegionsRegister                   ScShmRegionsRegister                   oserr_t   Shm, Ranges, Count
-91     ShmRegionSessionOpen                 ScShmRegionSessionOpen                 oserr_t   Shm, Region, Capacity, Result
-92     ShmRegionBeginCpu                    ScShmRegionBeginCpu                    oserr_t   Handle, Slot, Generation, Access
-93     ShmRegionEndCpu                      ScShmRegionEndCpu                      oserr_t   Handle, Slot, Generation
-94     DmaManagerCreate                     ScDmaManagerCreate                     oserr_t   managerOut
-95     DmaAttachmentRegister                ScDmaAttachmentRegister                oserr_t   manager, parameters, attachmentOut
-96     DmaManagerReadEvents                 ScDmaManagerReadEvents                 oserr_t   manager, entries, capacity, countOut
-97     DmaAttachmentRemove                  ScDmaAttachmentRemove                  oserr_t   manager, attachment
+88     ShmRegionsRegister                   ScShmRegionsRegister                   oserr_t   Shm, Ranges, Count
+89     ShmRegionSessionOpen                 ScShmRegionSessionOpen                 oserr_t   Shm, Region, Capacity, Result
+90     ShmRegionBeginCpu                    ScShmRegionBeginCpu                    oserr_t   Handle, Slot, Generation, Access
+91     ShmRegionEndCpu                      ScShmRegionEndCpu                      oserr_t   Handle, Slot, Generation
+92     DmaManagerCreate                     ScDmaManagerCreate                     oserr_t   managerOut
+93     DmaAttachmentRegister                ScDmaAttachmentRegister                oserr_t   manager, parameters, attachmentOut
+94     DmaManagerReadEvents                 ScDmaManagerReadEvents                 oserr_t   manager, entries, capacity, countOut
+95     DmaAttachmentRemove                  ScDmaAttachmentRemove                  oserr_t   manager, attachment
 
 # Authenticated DMA binding setup.
-98     DmaAttachmentBind                    ScDmaAttachmentBind                    oserr_t   manager, parameters, bindingOut
+96     DmaAttachmentBind                    ScDmaAttachmentBind                    oserr_t   manager, parameters, bindingOut
 
 # DMA context and trusted group stopping mechanism.
-99     DmaOpenBound                         ScDmaOpenBound                         oserr_t   binding, parameters, contextOut
-100    DmaAttachmentPrepareStop             ScDmaAttachmentPrepareStop             oserr_t   manager, attachment, ticketOut
-101    DmaAttachmentCompleteStop            ScDmaAttachmentCompleteStop            oserr_t   manager, ticket
+97     DmaOpenBound                         ScDmaOpenBound                         oserr_t   binding, parameters, contextOut
+98     DmaAttachmentPrepareStop             ScDmaAttachmentPrepareStop             oserr_t   manager, attachment, ticketOut
+99     DmaAttachmentCompleteStop            ScDmaAttachmentCompleteStop            oserr_t   manager, ticket
 
 # Prepared device-region sessions.
-102    DmaRegionSessionOpen                 ScDmaRegionSessionOpen                 oserr_t   mapping, identity, capacity, result
-103    DmaRegionBeginUse                    ScDmaRegionBeginUse                    oserr_t   session, slot, generation, direction
-104    DmaRegionEndUse                      ScDmaRegionEndUse                      oserr_t   session, slot, generation
+100    DmaRegionSessionOpen                 ScDmaRegionSessionOpen                 oserr_t   mapping, identity, capacity, result
+101    DmaRegionBeginUse                    ScDmaRegionBeginUse                    oserr_t   session, slot, generation, direction
+102    DmaRegionEndUse                      ScDmaRegionEndUse                      oserr_t   session, slot, generation
 
 # Asynchronous queues: wait records without forked threads (docs/async-wait-design.md).
-105    AsyncQueueCreate                     ScAsyncQueueCreate                     oserr_t   buffer, handleOut
-106    AsyncQueueWait                       ScAsyncQueueWait                       oserr_t   handle, sequence, deadline
-107    AsyncQueueCancel                     ScAsyncQueueCancel                     oserr_t   handle, context
+103    AsyncQueueCreate                     ScAsyncQueueCreate                     oserr_t   buffer, handleOut
+104    AsyncQueueWait                       ScAsyncQueueWait                       oserr_t   handle, sequence, deadline
+105    AsyncQueueCancel                     ScAsyncQueueCancel                     oserr_t   handle, context
 
 # Power: turn the machine off or reset it (docs/system-shutdown-design.md).
-108    SystemPower                          ScSystemPower                          oserr_t   kind
+106    SystemPower                          ScSystemPower                          oserr_t   kind
 
 # Translated DMA domains.
-109    DmaDomainCreate                      ScDmaDomainCreate                      oserr_t   manager, parameters, domainOut
-110    DmaDomainDestroy                     ScDmaDomainDestroy                     oserr_t   manager, domain
-111    DmaAttachmentRegisterTranslated      ScDmaAttachmentRegisterTranslated      oserr_t   manager, parameters, attachmentOut
+107    DmaDomainCreate                      ScDmaDomainCreate                      oserr_t   manager, parameters, domainOut
+108    DmaDomainDestroy                     ScDmaDomainDestroy                     oserr_t   manager, domain
+109    DmaAttachmentRegisterTranslated      ScDmaAttachmentRegisterTranslated      oserr_t   manager, parameters, attachmentOut
+
+# Firmware memory for the AML interpreter in deviced (docs/acpi-device-bus-design.md, D5).
+110    FirmwareMemoryMap                    ScFirmwareMemoryMap                    oserr_t   Request, MappingOut
+111    FirmwareMemoryUnmap                  ScFirmwareMemoryUnmap                  oserr_t   Address, Length
+
+# DMA facts from the firmware tables, for the AML interpreter in deviced (docs/acpi-device-bus-design.md, D11).
+112    FirmwareDmaQuery                     ScFirmwareDmaQuery                     oserr_t   Query, RouteOut
+
+# The \_S5 values for the kernel's power-off, from the AML interpreter in deviced (docs/acpi-device-bus-design.md, D9).
+113    FirmwareSleepValuesSet               ScFirmwareSleepValuesSet               oserr_t   SleepState, SleepTypeA, SleepTypeB
+
+# Ordinary storage for a bound DMA context, with the CPU cache policy of its device (docs/dma-design.md).
+114    DmaCreateStorage                     ScDmaCreateStorage                     oserr_t   Context, Length, HandleOut

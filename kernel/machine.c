@@ -54,11 +54,7 @@
 #include <log.h>
 #endif
 
-#if defined(VALI_ARM64_SMMU_SELFTEST)
-#include "native.h"
-#else
 extern void SpawnBootstrapper(void);
-#endif
 
 static SystemMachine_t g_machine = {
     { 0 }, { 0 }, { 0 },                        // Strings
@@ -259,25 +255,10 @@ InitializeMachine(
     }
 
     // Find the IOMMU units that firmware describes and decide which of them may
-    // be started. This must happen before the ACPI device scan below, because
-    // every PCI root gets its DMA answer during that scan, and a root behind a
-    // unit that will be started gets a different answer. No unit is started here.
+    // be started. This must happen before userspace asks for the DMA route of
+    // a device, because a device behind a unit that will be started gets a
+    // different answer. No unit is started here.
     ArchIommuDiscover();
-
-    // Perform the full acpi initialization sequence. This should not be a part of the kernel
-    // and should be a seperate driver module. We only need the table-parsing capability of ACPICA in
-    // the kernel to discover system metrics/configuration, but the entire ACPICA initialization should
-    // be out of the kernel.
-    // TODO move this out of kernel some day
-#ifdef __OSCONFIG_ACPI_SUPPORT
-    if (AcpiAvailable() == ACPI_AVAILABLE) {
-        AcpiInitialize();
-        if (AcpiDevicesScan() != AE_OK) {
-            ERROR("Failed to finalize the ACPI setup.");
-            ArchProcessorHalt();
-        }
-    }
-#endif
 
 #ifdef __OSCONFIG_ENABLE_MULTIPROCESSORS
     CpuEnableMultiProcessorMode();
@@ -286,14 +267,6 @@ InitializeMachine(
     // Initialize all userspace subsystems here
     UserEventInitialize();
 
-#if defined(VALI_ARM64_SMMU_SELFTEST)
-    // The native SMMUv3 boot test runs instead of userspace. It only queues
-    // a kernel thread here, since its DMA calls need the scheduler running.
-    oserr = ArmSMMUSelfTestStart();
-    if (oserr != OS_EOK) {
-        FATAL(FATAL_SCOPE_KERNEL, "SMMU-SELFTEST FAIL step=thread-create status=%u", oserr);
-    }
-#else
     // Start the IOMMU units that discovery added to the boot unit list. The
     // units start in a kernel thread beside early userspace, and the first
     // call that needs a started unit waits for it, so the bootstrapper is not
@@ -302,7 +275,6 @@ InitializeMachine(
 
     // Start the bootstrap module if present
     SpawnBootstrapper();
-#endif
 
     // yield before going to assume new threads
     TRACE("End of initialization, yielding control");

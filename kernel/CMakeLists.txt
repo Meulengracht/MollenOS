@@ -98,9 +98,6 @@ target_compile_options(vali-core
 
 # add additional link libraries from out of this tree
 target_link_libraries(vali-core libdsk libk librt)
-if (VALI_BUILD_FEATURE_ACPI)
-    target_link_libraries(vali-core libacpi)
-endif ()
 
 # setup kernel for boot folder
 install(TARGETS vali-core

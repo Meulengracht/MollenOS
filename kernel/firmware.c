@@ -19,12 +19,14 @@
 
 #define __MODULE "FIRM"
 
+#include <debug.h>
 #include <devicetree.h>
 #include <firmware.h>
 #include <string.h>
 
 #ifdef __OSCONFIG_ACPI_SUPPORT
 #include <acpiinterface.h>
+#include <acpi_tables.h>
 #endif
 
 struct __FirmwareHost {
@@ -38,14 +40,33 @@ static oserr_t
 __AcpiQuery(
     _In_ OSFirmwareInfo_t* infoOut)
 {
+    const ACPI_TABLE_FADT* fadt;
+    oserr_t                status;
+
     if (AcpiAvailable() == ACPI_NOT_AVAILABLE) {
         return OS_ENOENT;
     }
-    
-    infoOut->Acpi.Revision     = (uint8_t)((AcpiGbl_FADT.Header.Revision << 4) | (AcpiGbl_FADT.MinorRevision & 0xF));
-    infoOut->Acpi.Century      = AcpiGbl_FADT.Century;
-    infoOut->Acpi.IaBootFlags  = AcpiGbl_FADT.BootFlags;
-    infoOut->Acpi.ArmBootFlags = AcpiGbl_FADT.ArmBootFlags;
+
+    // The values come from the kernel's FADT copy. Without an FADT they stay
+    // zero, as they did with ACPICA's zeroed copy.
+    status = AcpiTableGetFadt(&fadt);
+    if (status == OS_EOK) {
+        infoOut->Acpi.Revision     = (uint8_t)((fadt->Header.Revision << 4) | (fadt->MinorRevision & 0xF));
+        infoOut->Acpi.Century      = fadt->Century;
+        infoOut->Acpi.IaBootFlags  = fadt->BootFlags;
+        infoOut->Acpi.ArmBootFlags = fadt->ArmBootFlags;
+    } else if (status != OS_ENOENT) {
+        ERROR("__AcpiQuery reading the FADT copy failed: %u", status);
+        return status;
+    }
+
+    // deviced starts its own copy of ACPICA's table manager from this
+    // address: the UEFI configuration table, or the BIOS area on x86.
+    status = AcpiTableGetRootPointer(&infoOut->Acpi.RsdpAddress);
+    if (status != OS_EOK) {
+        ERROR("__AcpiQuery the RSDP address is unknown: %u", status);
+        return status;
+    }
     return OS_EOK;
 }
 
@@ -55,25 +76,21 @@ __AcpiLocate(
     _Out_ const void**                dataOut,
     _Out_ OSFirmwareTable_t*          tableOut)
 {
-    ACPI_TABLE_HEADER* header;
-    char               signature[sizeof(key->Signature) + 1];
+    const ACPI_TABLE_HEADER* header;
+    oserr_t                  status;
 
     if (AcpiAvailable() == ACPI_NOT_AVAILABLE) {
         return OS_ENOENT;
     }
 
-    // ACPICA instances are 1-based
-    if (key->Instance >= UINT32_MAX) {
-        return OS_ENOENT;
+    // Instances count from 0 both here and in the table reader. The table
+    // stays mapped for good, so the caller may keep the pointer.
+    status = AcpiTableFind(&key->Signature[0], key->Instance, &header);
+    if (status != OS_EOK) {
+        return status;
     }
 
-    memcpy(&signature[0], &key->Signature[0], sizeof(key->Signature));
-    signature[sizeof(key->Signature)] = '\0';
-    if (ACPI_FAILURE(AcpiGetTable(&signature[0], key->Instance + 1, &header))) {
-        return OS_ENOENT;
-    }
-
-    *dataOut          = header;
+    *dataOut           = header;
     tableOut->Length   = header->Length;
     tableOut->Revision = header->Revision;
     return OS_EOK;

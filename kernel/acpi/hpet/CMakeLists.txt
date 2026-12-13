@@ -3,6 +3,6 @@ enable_language (C)
 
 # Configure source files
 add_kernel_library (vali-core-acpi-hpet ""
-        comparators.c
-        hpet.c
+    comparators.c
+    hpet.c
 )

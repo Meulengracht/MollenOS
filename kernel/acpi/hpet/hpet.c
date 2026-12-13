@@ -20,6 +20,7 @@
 //#define __TRACE
 
 #include <acpiinterface.h>
+#include <acpi_tables.h>
 #include <arch/interrupts.h>
 #include <component/timer.h>
 #include <debug.h>
@@ -38,14 +39,20 @@ static SystemTimerOperations_t g_hpetOperations = {
 };
 HPET_t g_hpet = { 0 };
 
-ACPI_TABLE_HPET*
+static const ACPI_TABLE_HPET*
 __GetHPETTable(void)
 {
-    ACPI_TABLE_HEADER* header;
-    if (ACPI_SUCCESS(AcpiGetTable(ACPI_SIG_HPET, 0, &header))) {
-        return (ACPI_TABLE_HPET*)header;
+    const ACPI_TABLE_HEADER* header;
+    oserr_t                  status;
+
+    status = AcpiTableFind(ACPI_SIG_HPET, 0, &header);
+    if (status != OS_EOK) {
+        if (status != OS_ENOENT) {
+            ERROR("__GetHPETTable reading the HPET table failed: %u", status);
+        }
+        return NULL;
     }
-    return NULL;
+    return (const ACPI_TABLE_HPET*)header;
 }
 
 static oserr_t
@@ -134,8 +141,8 @@ __ProcessCapabilities(
 void
 HPETInitialize(void)
 {
-    ACPI_TABLE_HPET* hpetTable;
-    oserr_t          oserr;
+    const ACPI_TABLE_HPET* hpetTable;
+    oserr_t                oserr;
     TRACE("HPETInitialize()");
 
     hpetTable = __GetHPETTable();
@@ -206,7 +213,7 @@ HPETInitialize(void)
 bool
 HPETIsPresent(void)
 {
-    ACPI_TABLE_HPET* hpetTable;
+    const ACPI_TABLE_HPET* hpetTable;
 
     // Short-cut the check in case we've already set up the HPET.
     if (g_hpet.BaseAddress != 0) {
