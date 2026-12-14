@@ -193,18 +193,34 @@ UsbTransferInitialize(
         _In_ size_t                     dataLength);
 
 /**
- * Queues a new Control or Bulk transfer for the given driver
- * and pipe. They must exist. The function blocks untill execution.
- * Status-code must be TransferQueued on success.
- * @param deviceContext
- * @param transfer
- * @param bytesTransferred
- * @return
+ * @brief Queues a control or bulk transfer and waits for the controller to
+ * answer it. The pipe and the driver must exist.
+ *
+ * With a time limit, a transfer that is not answered in time is cancelled
+ * through the controller's dequeue call, the same way UsbExecutePacket cancels
+ * a control request. The controller answers the cancelled transfer once it has
+ * stopped the endpoint, and only then may the transfer buffer be used again.
+ *
+ * @param deviceContext The device to queue the transfer for.
+ * @param transfer The transfer description, see UsbTransferInitialize.
+ * @param timeoutMs The longest wait for the answer, in milliseconds. 0 means
+ *        no time limit: the call waits until the controller answers.
+ * @param transferResultOut Receives the transfer code. USBTRANSFERCODE_TIMEOUT
+ *        when the answer did not come in time.
+ * @param bytesTransferredOut Receives the number of bytes transferred.
+ * @return OS_EOK when the controller answered. OS_ETIMEOUT when it did not
+ *         answer in time and confirmed the cancel: the buffer is free again.
+ *         OS_EINPROGRESS when it did not answer in time and did not confirm
+ *         the cancel either: the controller may still write into the buffer,
+ *         so the caller must never reuse or free it. Any other error comes
+ *         from the request itself. Without a time limit neither OS_ETIMEOUT
+ *         nor OS_EINPROGRESS is returned.
  */
 extern oserr_t
 UsbTransferQueue(
         _In_  usb_device_context_t* deviceContext,
         _In_  USBTransfer_t*        transfer,
+        _In_  uint32_t              timeoutMs,
         _Out_ enum USBTransferCode* transferResultOut,
         _Out_ size_t*               bytesTransferredOut);
 
@@ -406,8 +422,10 @@ UsbExecutePacket(
         _In_ void*                 buffer);
 
 /* UsbEndpointReset
- * Resets the data for the given endpoint. This includes the data-toggles. 
- * This function is unavailable for control-endpoints. */
+ * Resets the data for the given endpoint. This includes the data-toggles.
+ * This function is unavailable for control-endpoints. The controller driver
+ * must answer within USB_CONTROL_TIMEOUT_MS, otherwise the call returns
+ * OS_ETIMEOUT. */
 extern oserr_t
 UsbEndpointReset(
 	_In_ usb_device_context_t* deviceContext, 

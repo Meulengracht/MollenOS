@@ -122,6 +122,12 @@ typedef enum MsdSyncCache {
     MsdSyncCacheRejected
 } MsdSyncCache_t;
 
+// Time limit of each bulk transfer during the device start, in milliseconds.
+// A transfer that the controller has not finished by then is cancelled, and
+// the start fails with one error line. Reads and writes after the start have
+// no time limit.
+#define MSD_START_TRANSFER_TIMEOUT_MS 5000
+
 typedef struct MSDDevice MSDDevice_t;
 typedef struct MSDOperations {
     oserr_t (*Initialize)(MSDDevice_t*);
@@ -139,10 +145,11 @@ typedef struct MSDDevice {
     MsdProtocolType_t       Protocol;
     const MSDOperations_t*  Operations;
 
-	int IsReady;
-	int IsExtended;
-    int AlignedAccess;
+	int            IsReady;
+	int            IsExtended;
+    int            AlignedAccess;
     MsdSyncCache_t SyncCache;
+    uint32_t       TransferTimeoutMs;
 
     // Reusable buffers
     MsdCommandBlock_t*  CommandBlock;
@@ -215,6 +222,9 @@ MSDDeviceInitialize(
  * that is becoming ready is tried again after 100 ms (30 tries in all), and
  * a drive without a medium ends the start. A start prints at most one
  * warning or error line, and nothing for a try that is followed by another.
+ * Each bulk transfer of the start has a time limit of
+ * MSD_START_TRANSFER_TIMEOUT_MS. A started device prints one debug line with
+ * its vendor and product from INQUIRY, its sector count and sector size.
  *
  * @param device Device with its transport operations and command buffers ready.
  * @return OS_EOK on success. OS_ENOENT when the drive has no medium, which is
@@ -227,5 +237,55 @@ MSDDeviceStart(
 extern MSDDevice_t*
 MsdDeviceGet(
         _In_ uuid_t deviceId);
+
+/**
+ * @brief Gives the name of a SCSI command for log lines, for example
+ * "REQUEST SENSE" for 0x03.
+ *
+ * @param scsiCommand The operation code of the command.
+ * @return A constant string. Commands the driver does not send give "command".
+ */
+extern const char*
+MSDCommandName(
+        _In_ uint8_t scsiCommand);
+
+/**
+ * @brief Queues one bulk transfer of the device and waits for it. During the
+ * start the wait is limited by device->TransferTimeoutMs, see
+ * UsbTransferQueue. Otherwise (0) it waits until the controller answers.
+ *
+ * @param device The device the transfer belongs to.
+ * @param transfer The transfer, prepared with UsbTransferInitialize.
+ * @param transferCodeOut Receives the transfer code.
+ * @param bytesTransferredOut Receives the number of bytes transferred.
+ * @return The result of UsbTransferQueue. Nothing is
+ *         logged here.
+ */
+extern oserr_t
+MSDTransferQueue(
+        _In_  MSDDevice_t*          device,
+        _In_  USBTransfer_t*        transfer,
+        _Out_ enum USBTransferCode* transferCodeOut,
+        _Out_ size_t*               bytesTransferredOut);
+
+/**
+ * @brief Describes the result of a bulk transfer in a few words for a log
+ * line, for example "stall" or "no answer from the controller within 5
+ * seconds, the transfer was cancelled".
+ *
+ * @param device The device the transfer belongs to. Its TransferTimeoutMs
+ *        gives the time limit named in a timeout.
+ * @param oserr The result of MSDTransferQueue.
+ * @param transferCode The transfer code of MSDTransferQueue.
+ * @param buffer Receives the text.
+ * @param size The size of buffer in bytes.
+ */
+extern void
+MSDTransferDescribe(
+        _In_  MSDDevice_t*         device,
+        _In_  oserr_t              oserr,
+        _In_  enum USBTransferCode transferCode,
+        _Out_ char*                buffer,
+        _In_  size_t               size);
 
 #endif // !_USB_MSD_H_

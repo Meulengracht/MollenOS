@@ -136,21 +136,36 @@ void ctt_driver_get_device_protocols_invocation(struct gracht_message* message, 
                                             SERVICE_CTT_INPUT_ID);
 }
 
+// The input types of the HID common library as ctt_input types.
+static enum ctt_input_type
+__InputType(
+    _In_ enum HIDInputType type)
+{
+    switch (type) {
+        case HID_INPUT_TYPE_MOUSE:    return CTT_INPUT_TYPE_MOUSE;
+        case HID_INPUT_TYPE_JOYSTICK: return CTT_INPUT_TYPE_JOYSTICK;
+        case HID_INPUT_TYPE_GAMEPAD:  return CTT_INPUT_TYPE_GAMEPAD;
+        case HID_INPUT_TYPE_KEYBOARD: return CTT_INPUT_TYPE_KEYBOARD;
+        case HID_INPUT_TYPE_KEYPAD:   return CTT_INPUT_TYPE_KEYPAD;
+        default:                      return CTT_INPUT_TYPE_INVALID;
+    }
+}
+
 void ctt_input_stat_invocation(struct gracht_message* message, const uuid_t deviceId)
 {
-    struct UsbHidReportCollectionItem* item;
-    HIDDevice_t*                       hidDevice = HIDDeviceGet(deviceId);
-    if (!hidDevice || !hidDevice->Collection) {
+    enum HIDInputType types[16];
+    size_t            count;
+    HIDDevice_t*      hidDevice = HIDDeviceGet(deviceId);
+    if (!hidDevice || !hidDevice->State.Collection) {
         ctt_input_event_stats_single(__crt_get_module_server(), message->client, deviceId, CTT_INPUT_TYPE_INVALID);
         return;
     }
 
-    item = hidDevice->Collection->Childs;
-    while (item) {
-        if (item->InputType != CTT_INPUT_TYPE_INVALID) {
-            ctt_input_event_stats_single(__crt_get_module_server(), message->client, deviceId, item->InputType);
-        }
-        item = item->Link;
+    // One stats event per top-level collection with an input type.
+    count = HIDStateInputTypes(&hidDevice->State, &types[0], SIZEOF_ARRAY(types));
+    for (size_t i = 0; i < count; i++) {
+        ctt_input_event_stats_single(__crt_get_module_server(), message->client, deviceId,
+                                     __InputType(types[i]));
     }
 }
 

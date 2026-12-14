@@ -5,6 +5,7 @@ if (NOT DEFINED VALI_BUILD)
 endif ()
 
 # build storage modules
+add_subdirectory(hid-common)
 add_subdirectory(hid)
 
 # if ps2 has been requested

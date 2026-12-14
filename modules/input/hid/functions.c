@@ -27,6 +27,48 @@
 #include <stdlib.h>
 #include "hid.h"
 
+#include <ctt_input_service_server.h>
+
+extern gracht_server_t* __crt_get_module_server(void);
+
+// The events of the HID common library go to every subscribed client of the
+// ctt_input protocol. With no subscriber, gracht sends them to nobody.
+static void
+__SendButton(
+    _In_ void*    context,
+    _In_ uint8_t  keyCode,
+    _In_ uint16_t modifiers)
+{
+    HIDDevice_t* hidDevice = context;
+
+    ctt_input_event_button_event_all(
+        __crt_get_module_server(),
+        hidDevice->Base->Base.Id,
+        keyCode,
+        modifiers
+    );
+}
+
+static void
+__SendCursor(
+    _In_ void*    context,
+    _In_ uint16_t flags,
+    _In_ int16_t  x,
+    _In_ int16_t  y,
+    _In_ int16_t  z)
+{
+    HIDDevice_t* hidDevice = context;
+
+    ctt_input_event_cursor_event_all(
+        __crt_get_module_server(),
+        hidDevice->Base->Base.Id,
+        flags,
+        x,
+        y,
+        z
+    );
+}
+
 static oserr_t
 __FindHidDescriptor(
     _In_  const uint8_t*      configuration,
@@ -221,8 +263,8 @@ HidSetupGeneric(
 {
     UsbHidDescriptor_t hidDescriptor;
     uint8_t*           reportDescriptor = NULL;
-    size_t             reportLength;
-    oserr_t         osStatus;
+    HIDEvents_t        events = { __SendButton, __SendCursor, hidDevice };
+    oserr_t            osStatus;
     TRACE("HidSetupGeneric(hidDevice=0x%" PRIxIN ")", hidDevice);
 
     osStatus = __FillHidDescriptor(hidDevice, &hidDescriptor);
@@ -285,14 +327,25 @@ HidSetupGeneric(
         return osStatus;
     }
 
-    reportLength = HidParseReportDescriptor(hidDevice, reportDescriptor, hidDescriptor.ClassDescriptorLength);
+    // The HID common library parses the descriptor and later turns the
+    // reports into events, which go to the ctt_input clients. A descriptor
+    // that is cut off leaves a report length of 0, which is refused below.
+    HIDStateInitialize(&hidDevice->State, hidDevice->Base->Base.Id, &events);
+    osStatus = HIDStateParseDescriptor(
+        &hidDevice->State,
+        reportDescriptor,
+        hidDescriptor.ClassDescriptorLength
+    );
     free(reportDescriptor);
-
-    if (reportLength == 0 || reportLength > 0x400) {
-        ERROR("HidSetupGeneric report length %" PRIuIN " exceeds the interrupt buffer", reportLength);
-        return OS_EINVALPARAMS;
+    if (osStatus != OS_EOK && osStatus != OS_EINVALPARAMS) {
+        ERROR("HidSetupGeneric failed to parse the report descriptor: %u", osStatus);
+        return osStatus;
     }
 
-    hidDevice->ReportLength = reportLength;
+    if (hidDevice->State.ReportLength == 0 || hidDevice->State.ReportLength > HID_INTERRUPT_BUFFER_SIZE) {
+        ERROR("HidSetupGeneric report length %" PRIuIN " exceeds the interrupt buffer",
+              hidDevice->State.ReportLength);
+        return OS_EINVALPARAMS;
+    }
     return OS_EOK;
 }

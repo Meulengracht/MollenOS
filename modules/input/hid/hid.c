@@ -215,24 +215,22 @@ static void __GetDeviceConfiguration(
 }
 
 // Logs the start line of a device. The line names the USB device, the
-// interface the driver uses, what the report descriptor says the device is,
-// and its input reports. It is the only line of a device that starts well.
+// interface the driver uses, and what the report descriptor says the device
+// is with its input reports (HIDStateDescribe). It is the only line of a
+// device that starts well.
 static void
 __LogDeviceStart(
     _In_ HIDDevice_t* hidDevice)
 {
-    char collections[96];
+    char description[128];
 
-    HidDescribeCollections(hidDevice, &collections[0], sizeof(collections));
-    DEBUG("HID %u: usb %04x:%04x interface %u, %s, %u report%s, up to %" PRIuIN " bytes",
+    HIDStateDescribe(&hidDevice->State, &description[0], sizeof(description));
+    DEBUG("HID %u: usb %04x:%04x interface %u, %s",
           hidDevice->Base->Base.Id,
           hidDevice->Base->Base.VendorId,
           hidDevice->Base->Base.ProductId,
           hidDevice->InterfaceId,
-          &collections[0],
-          hidDevice->InputReportCount,
-          hidDevice->InputReportCount == 1 ? "" : "s",
-          hidDevice->ReportLength
+          &description[0]
     );
 }
 
@@ -286,10 +284,10 @@ HIDDeviceCreate(
 
     // Each report is read from one packet slot. A report that is longer than
     // a packet arrives in several packets, which this driver does not join.
-    if (hidDevice->ReportLength > hidDevice->PacketSize) {
+    if (hidDevice->State.ReportLength > hidDevice->PacketSize) {
         WARNING("HID %u: reports of up to %" PRIuIN " bytes are longer than the %" PRIuIN
                 "-byte packets of the interrupt endpoint, longer reports are read wrongly",
-                hidDevice->Base->Base.Id, hidDevice->ReportLength, hidDevice->PacketSize);
+                hidDevice->Base->Base.Id, hidDevice->State.ReportLength, hidDevice->PacketSize);
     }
 
     // Reset interrupt ep
@@ -353,7 +351,7 @@ HIDDeviceDestroy(
         BufferPoolFree(UsbRetrievePool(), hidDevice->Buffer);
     }
     free(hidDevice->Interrupt);
-    HidCollectionCleanup(hidDevice);
+    HIDStateDestroy(&hidDevice->State);
     free(hidDevice);
 }
 
@@ -409,32 +407,15 @@ __RecoverStall(
     }
 }
 
-// Logs the line of the first input report of a device, once. For a keyboard
-// it names the first key usage the report holds.
-static void
-__LogFirstReport(
-    _In_ HIDDevice_t* hidDevice)
-{
-    if (!HidIsKeyboard(hidDevice)) {
-        DEBUG("HID %u: first input report, %" PRIuIN " bytes",
-              hidDevice->Base->Base.Id, hidDevice->ReportLength);
-    }
-    else if (hidDevice->FirstKeyUsage != 0) {
-        DEBUG("HID %u: first input report, %" PRIuIN " bytes, key usage 0x%x",
-              hidDevice->Base->Base.Id, hidDevice->ReportLength, hidDevice->FirstKeyUsage);
-    }
-    else {
-        DEBUG("HID %u: first input report, %" PRIuIN " bytes, no key",
-              hidDevice->Base->Base.Id, hidDevice->ReportLength);
-    }
-}
-
 void
 HidInterrupt(
     _In_ HIDDevice_t*        hidDevice,
     _In_ enum USBTransferCode transferStatus,
     _In_ size_t              dataIndex)
 {
+    size_t  length;
+    oserr_t oserr;
+
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         __LogTransferFailure(hidDevice, transferStatus);
         if (transferStatus == USBTRANSFERCODE_STALL) {
@@ -443,21 +424,25 @@ HidInterrupt(
         return;
     }
 
-    if (!hidDevice->Collection) {
+    // The packet's slot holds one report. The HID common library reads the
+    // longest report's length, or what is left of the buffer, and logs the
+    // first report of the device. A failure here would repeat with every
+    // report, so it is only traced.
+    if (dataIndex >= hidDevice->BufferSize) {
+        TRACE("HidInterrupt slot %" PRIuIN " is outside the buffer", dataIndex);
         return;
     }
 
-    // Perform the report parse
-    if (!HidHandleReportEvent(hidDevice, hidDevice->Collection, dataIndex)) {
-        return;
+    length = hidDevice->BufferSize - dataIndex;
+    if (length > hidDevice->State.ReportLength) {
+        length = hidDevice->State.ReportLength;
     }
-
-    // Store previous index
-    hidDevice->PreviousDataIndex = dataIndex;
-    hidDevice->PreviousDataValid = 1;
-
-    if (hidDevice->InputState == HID_INPUT_WAITING) {
-        __LogFirstReport(hidDevice);
-        hidDevice->InputState = HID_INPUT_STARTED;
+    oserr = HIDStateHandleReport(
+        &hidDevice->State,
+        (const uint8_t*)hidDevice->Buffer + dataIndex,
+        length
+    );
+    if (oserr != OS_EOK) {
+        TRACE("HidInterrupt report at %" PRIuIN " was not handled: %u", dataIndex, oserr);
     }
 }

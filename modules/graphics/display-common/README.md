@@ -26,7 +26,7 @@ libraries, and a module that links them.
 | `session.c` | Opening, finding and closing sessions, and the one control session. |
 | `image.c` | Creating and releasing images, the checks of an image description, and the count of lists that show an image. |
 | `state.c` | Output and mode queries, `check_state`, `apply_state`, `present`, and the reports of the backend. |
-| `protocol.c` | The binding to the server, authentication and the event senders. |
+| `protocol.c` | The binding to the server, authentication, the capability control check and the event senders. |
 | `requests.c` | The Gracht handlers. They copy the wire values and call the service. |
 
 ## How a module uses it
@@ -39,9 +39,11 @@ display-common takes no lock.
    (`DISPLAY_FORMAT_BIT`), `StrideAlignment` the stride alignment of the
    scaler.
 2. Create the service with `DisplayServiceCreate`, giving it the backend,
-   the control check and `DisplayProtocolEvents()`.
-3. Attach the contract with `DisplayProtocolAttach`, and set
-   `DisplayProtocolDisconnected` as the server's disconnect callback.
+   the control check (`DisplayCapabilityControlCheck()`) and
+   `DisplayProtocolEvents()`.
+3. Attach the contract with `DisplayProtocolAttach` and
+   `DisplayAuthenticateVali`, and set `DisplayProtocolDisconnected` as the
+   server's disconnect callback.
 4. When the hardware takes a list (the frame interrupt), call
    `DisplayServiceListTaken` with the list's sequence and the frame time.
    When a monitor is plugged in or out, call `DisplayServiceOutputChanged`.
@@ -69,8 +71,14 @@ output. The backend reports the sequence of the list the hardware took.
 
 The control check (`struct DisplayControlCheck`) decides who may open a
 control session. The module supplies it. Its answer is the answer to
-`open`. The real check, the manifest capability `display-control`
-(mechanism N8), is a later stage.
+`open`. display-common has one ready check, `DisplayCapabilityControlCheck`
+(mechanism N8). It allows a caller that holds the manifest capability
+`display-control` (`CAPABILITY_DISPLAY_CONTROL`) and answers
+`OS_EPERMISSIONS` to any other caller. `DisplayAuthenticateVali` puts the
+capabilities the kernel reported for the sender into
+`DisplayCaller.Capabilities`. The check trusts that field, so a module that
+uses the check must also authenticate with `DisplayAuthenticateVali`. No
+manifest gives the capability yet.
 
 ## Rules display-common keeps
 

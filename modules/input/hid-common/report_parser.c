@@ -17,17 +17,16 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Human Input Device Driver (Generic)
+ * HID common: the report descriptor parser. It turns a report descriptor into
+ * a tree of collections and input items.
  */
 
 //#define __TRACE
 
-#include "hid.h"
+#include "report.h"
 #include <ddk/utils.h>
-#include <stdio.h>
 #include <stdlib.h>
-
-#include <ctt_input_service_server.h>
+#include <string.h>
 
 #ifndef PRIxIN
 #define PRIxIN "zx"
@@ -36,14 +35,14 @@
 #define PRIuIN "zu"
 #endif
 
-static UsbHidReportCollection_t* __CreateCollection(
-    _In_ UsbHidReportGlobalStats_t* globalState,
-    _In_ UsbHidReportItemStats_t*   itemState)
+static HidReportCollection_t* __CreateCollection(
+    _In_ HidReportGlobalStats_t* globalState,
+    _In_ HidReportItemStats_t*   itemState)
 {
-    UsbHidReportCollection_t* collection;
+    HidReportCollection_t* collection;
     TRACE("__CreateCollection()");
 
-    collection = (UsbHidReportCollection_t*)malloc(sizeof(UsbHidReportCollection_t));
+    collection = (HidReportCollection_t*)malloc(sizeof(HidReportCollection_t));
     if (!collection) {
         return NULL;
     }
@@ -56,16 +55,16 @@ static UsbHidReportCollection_t* __CreateCollection(
 }
 
 static oserr_t __CreateCollectionChild(
-    _In_ UsbHidReportCollection_t*  reportCollection,
-    _In_ UsbHidReportGlobalStats_t* globalStats,
+    _In_ HidReportCollection_t*  reportCollection,
+    _In_ HidReportGlobalStats_t* globalStats,
     _In_ uint8_t                    inputType,
     _In_ int                        collectionType,
     _In_ void*                      item)
 {
-    UsbHidReportCollectionItem_t* child;
+    HidReportCollectionItem_t* child;
     TRACE("__CreateCollectionChild(inputType=%u, collectionType=%i)", inputType, collectionType);
 
-    child = (UsbHidReportCollectionItem_t*)malloc(sizeof(UsbHidReportCollectionItem_t));
+    child = (HidReportCollectionItem_t*)malloc(sizeof(HidReportCollectionItem_t));
     if (!child) {
         ERROR("__CreateCollectionChild child was null");
         return OS_EOOM;
@@ -77,14 +76,14 @@ static oserr_t __CreateCollectionChild(
     child->Link           = NULL;
 
     // Make a local copy of the global active stats
-    memcpy(&child->Stats, globalStats, sizeof(UsbHidReportGlobalStats_t));
+    memcpy(&child->Stats, globalStats, sizeof(HidReportGlobalStats_t));
 
     // Either insert at root if childs are null or insert at end
     if (reportCollection->Childs == NULL) {
         reportCollection->Childs = child;
     }
     else {
-        UsbHidReportCollectionItem_t* currentChild = reportCollection->Childs;
+        HidReportCollectionItem_t* currentChild = reportCollection->Childs;
         while (currentChild->Link) {
             currentChild = currentChild->Link;
         }
@@ -94,7 +93,7 @@ static oserr_t __CreateCollectionChild(
 }
 
 void __ParseGlobalStateTag(
-    _In_ UsbHidReportGlobalStats_t* globalStats,
+    _In_ HidReportGlobalStats_t* globalStats,
     _In_ uint8_t                    tag,
     _In_ uint32_t                   value,
     _In_ uint8_t                    valueSize)
@@ -250,32 +249,29 @@ void __ParseGlobalStateTag(
 }
 
 struct ReportParserContext {
-    UsbHidReportCollection_t* CurrentCollection;
-    UsbHidReportCollection_t* RootCollection;
-    UsbHidReportGlobalStats_t GlobalStats;
-    UsbHidReportItemStats_t   ItemStats;
+    HidReportCollection_t* CurrentCollection;
+    HidReportCollection_t* RootCollection;
+    HidReportGlobalStats_t GlobalStats;
+    HidReportItemStats_t   ItemStats;
 
-    uint8_t                   InputType;
-    int                       ParseDepth;
-    int                       ReportIdsUsed;
-    uint32_t                  LongestReport;
-    uint32_t                  BitOffset;
-    uint32_t                  ReportBitOffsets[256];
-    UsbHidReportGlobalStats_t GlobalStack[8];
-    uint8_t                   GlobalStackDepth;
+    uint8_t                InputType;
+    int                    ParseDepth;
+    int                    ReportIdsUsed;
+    uint32_t               LongestReport;
+    uint32_t               BitOffset;
+    uint32_t               ReportBitOffsets[256];
+    HidReportGlobalStats_t GlobalStack[8];
+    uint8_t                GlobalStackDepth;
 };
-
-static oserr_t HidCollectionDestroy(
-    _In_ UsbHidReportCollection_t* reportCollection);
 
 static void __ParseReportTagMainCollection(
         _In_ struct ReportParserContext* context)
 {
-    UsbHidReportCollection_t* collection;
-    UsbHidReportCollection_t* parent;
-    UsbHidReportGlobalStats_t rootGlobals = { 0 };
-    UsbHidReportItemStats_t   rootItems = { 0 };
-    oserr_t                   oserr;
+    HidReportCollection_t* collection;
+    HidReportCollection_t* parent;
+    HidReportGlobalStats_t rootGlobals = { 0 };
+    HidReportItemStats_t   rootItems = { 0 };
+    oserr_t                oserr;
     TRACE("__ParseReportTagMainCollection()");
 
     // A descriptor can have several top-level collections, for example a
@@ -336,12 +332,12 @@ static void __ParseReportTagInput(
         _In_ struct ReportParserContext* context,
         _In_ uint32_t                    packet)
 {
-    UsbHidReportInputItem_t* inputItem;
-    uint32_t*                bitOffset;
-    uint64_t                 itemBits;
+    HidReportInputItem_t* inputItem;
+    uint32_t*             bitOffset;
+    uint64_t              itemBits;
     TRACE("__ParseReportTypeMain(packet=0x%x)", packet);
 
-    inputItem = (UsbHidReportInputItem_t*)malloc(sizeof(UsbHidReportInputItem_t));
+    inputItem = (HidReportInputItem_t*)malloc(sizeof(HidReportInputItem_t));
     if (!inputItem) {
         ERROR("__ParseReportTagInput inputItem is null");
         return;
@@ -393,7 +389,7 @@ static void __ParseReportTagInput(
 
     // Create a new copy of the current local state that applies
     // only to this input item. Override BitOffset member
-    memcpy(&inputItem->LocalState, &context->ItemStats, sizeof(UsbHidReportItemStats_t));
+    memcpy(&inputItem->LocalState, &context->ItemStats, sizeof(HidReportItemStats_t));
     inputItem->LocalState.BitOffset = *bitOffset;
 
     if (UINT32_MAX - *bitOffset < itemBits) {
@@ -486,19 +482,19 @@ static void __ParseReportTypeLocal(
 
             // Determine the kind of input device
             if (packet == HID_REPORT_USAGE_POINTER || packet == HID_REPORT_USAGE_MOUSE) {
-                context->InputType = CTT_INPUT_TYPE_MOUSE;
+                context->InputType = HID_INPUT_TYPE_MOUSE;
             }
             else if (packet == HID_REPORT_USAGE_KEYBOARD) {
-                context->InputType = CTT_INPUT_TYPE_KEYBOARD;
+                context->InputType = HID_INPUT_TYPE_KEYBOARD;
             }
             else if (packet == HID_REPORT_USAGE_KEYPAD) {
-                context->InputType = CTT_INPUT_TYPE_KEYPAD;
+                context->InputType = HID_INPUT_TYPE_KEYPAD;
             }
             else if (packet == HID_REPORT_USAGE_JOYSTICK) {
-                context->InputType = CTT_INPUT_TYPE_JOYSTICK;
+                context->InputType = HID_INPUT_TYPE_JOYSTICK;
             }
             else if (packet == HID_REPORT_USAGE_GAMEPAD) {
-                context->InputType = CTT_INPUT_TYPE_GAMEPAD;
+                context->InputType = HID_INPUT_TYPE_GAMEPAD;
             }
 
             // There can be multiple usages for a descriptor so store
@@ -587,23 +583,23 @@ static void __ParsePacket(
     }
 }
 
-size_t
-HidParseReportDescriptor(
-    _In_ HIDDevice_t*   hidDevice,
+oserr_t
+HIDStateParseDescriptor(
+    _In_ HIDState_t*    state,
     _In_ const uint8_t* descriptor,
     _In_ size_t         descriptorLength)
 {
     struct ReportParserContext context = { 0 };
     size_t                     i;
     int                        parseFailed = 0;
-    TRACE("HidParseReportDescriptor(hidDevice=0x%" PRIxIN ", descriptorLength=0x%" PRIuIN ")",
-          hidDevice, descriptorLength);
+    TRACE("HIDStateParseDescriptor(state=0x%" PRIxIN ", descriptorLength=0x%" PRIuIN ")",
+          state, descriptorLength);
 
     // Make sure the report-id state is reset explicitly. Report ID 0 is valid,
     // so a separate flag is required instead of relying on UUID_INVALID.
     context.GlobalStats.ReportId = 0;
     context.GlobalStats.HasReportId = 0;
-    context.InputType = CTT_INPUT_TYPE_INVALID;
+    context.InputType = HID_INPUT_TYPE_NONE;
 
     // Iterate the report descriptor
     for (i = 0; i < descriptorLength; /* Increase manually */) {
@@ -659,40 +655,52 @@ HidParseReportDescriptor(
     // The root collection holds every collection that was created, also when
     // the descriptor ended inside a collection.
     if (parseFailed) {
-        if (context.RootCollection != NULL) {
-            HidCollectionDestroy(context.RootCollection);
-        }
-        return 0;
+        HidReportCollectionDestroy(context.RootCollection);
+        return OS_EINVALPARAMS;
     }
 
     // Count the input reports. Items before the first report ID use
     // BitOffset, the others use the offset of their report ID.
-    hidDevice->InputReportCount = context.BitOffset != 0 ? 1 : 0;
+    state->InputReportCount = context.BitOffset != 0 ? 1 : 0;
     for (i = 0; i < 256; i++) {
         if (context.ReportBitOffsets[i] != 0) {
-            hidDevice->InputReportCount++;
+            state->InputReportCount++;
         }
     }
 
-    // Store the collection in the device
-    // and return the calculated number of maximum bytes reports can use
-    hidDevice->Collection = context.RootCollection;
+    // Store the collection in the state, with the number of bytes that the
+    // longest report uses. With report IDs a report starts with its ID byte.
+    state->Collection = context.RootCollection;
     if (context.ReportIdsUsed) {
-        return DIVUP(context.LongestReport, 8) + 1;
+        state->ReportLength = DIVUP(context.LongestReport, 8) + 1;
+    } else {
+        state->ReportLength = DIVUP(context.BitOffset, 8);
     }
-    else {
-        return DIVUP(context.BitOffset, 8);
+    if (state->ReportLength == 0) {
+        return OS_EOK;
     }
+
+    // Room for the report being handled and the one before it, which the
+    // handler compares values with.
+    state->Report = (uint8_t*)calloc(1, state->ReportLength);
+    state->PreviousReport = (uint8_t*)calloc(1, state->ReportLength);
+    if (state->Report == NULL || state->PreviousReport == NULL) {
+        ERROR("HIDStateParseDescriptor failed to allocate two reports of %" PRIuIN " bytes",
+              state->ReportLength);
+        HIDStateDestroy(state);
+        return OS_EOOM;
+    }
+    return OS_EOK;
 }
 
-static oserr_t
-HidCollectionDestroy(
-    _In_ UsbHidReportCollection_t* reportCollection)
+void
+HidReportCollectionDestroy(
+    _In_ HidReportCollection_t* reportCollection)
 {
-    UsbHidReportCollectionItem_t *ChildIterator = NULL, *Temporary = NULL;
+    HidReportCollectionItem_t *ChildIterator = NULL, *Temporary = NULL;
 
     if (!reportCollection) {
-        return OS_EINVALPARAMS;
+        return;
     }
 
     // Iterate its children
@@ -700,7 +708,7 @@ HidCollectionDestroy(
     while (ChildIterator != NULL) {
         switch (ChildIterator->CollectionType) {
             case HID_TYPE_COLLECTION: {
-                HidCollectionDestroy((UsbHidReportCollection_t*)ChildIterator->ItemPointer);
+                HidReportCollectionDestroy((HidReportCollection_t*)ChildIterator->ItemPointer);
             } break;
             default: {
                 free(ChildIterator->ItemPointer);
@@ -715,119 +723,4 @@ HidCollectionDestroy(
 
     // Last step is to free the given collection
     free(reportCollection);
-    return OS_EOK;
-}
-
-// What a top-level collection is, by its usage page and usage. The names in
-// g_collectionNames are indexed by this enum.
-enum __CollectionKind {
-    __COLLECTION_KEYBOARD,
-    __COLLECTION_POINTER,
-    __COLLECTION_CONSUMER_CONTROL,
-    __COLLECTION_OTHER
-};
-
-static const char* g_collectionNames[] = {
-    "keyboard",
-    "pointer",
-    "consumer control",
-    "other"
-};
-
-static enum __CollectionKind
-__CollectionKind(
-    _In_ const UsbHidReportCollection_t* collection)
-{
-    if (collection->UsagePage == HID_USAGE_PAGE_GENERIC_PC) {
-        switch (collection->Usage) {
-            case HID_REPORT_USAGE_KEYBOARD:
-            case HID_REPORT_USAGE_KEYPAD:
-                return __COLLECTION_KEYBOARD;
-            case HID_REPORT_USAGE_POINTER:
-            case HID_REPORT_USAGE_MOUSE:
-                return __COLLECTION_POINTER;
-            default:
-                break;
-        }
-    } else if (collection->UsagePage == HID_REPORT_USAGE_PAGE_CONSUMER &&
-             collection->Usage == HID_REPORT_USAGE_CONSUMER_CONTROL) {
-        return __COLLECTION_CONSUMER_CONTROL;
-    }
-    return __COLLECTION_OTHER;
-}
-
-void
-HidDescribeCollections(
-    _In_  HIDDevice_t* hidDevice,
-    _Out_ char*        text,
-    _In_  size_t       size)
-{
-    UsbHidReportCollectionItem_t* item = NULL;
-    size_t                        used = 0;
-    int                           written;
-
-    text[0] = '\0';
-    if (hidDevice->Collection != NULL) {
-        item = hidDevice->Collection->Childs;
-    }
-
-    // The children of the root are the top-level collections. Each one adds
-    // its name, joined by " + ". snprintf stops at the end of text.
-    for (; item != NULL && used < size; item = item->Link) {
-        const UsbHidReportCollection_t* collection;
-        enum __CollectionKind           kind;
-        const char*                     separator = used != 0 ? " + " : "";
-
-        if (item->CollectionType != HID_TYPE_COLLECTION) {
-            continue;
-        }
-
-        collection = (const UsbHidReportCollection_t*)item->ItemPointer;
-        kind = __CollectionKind(collection);
-        if (kind != __COLLECTION_OTHER) {
-            written = snprintf(&text[used], size - used, "%s%s", separator, g_collectionNames[kind]);
-        } else {
-            written = snprintf(&text[used], size - used, "%s%s (0x%x:0x%x)", separator,
-                               g_collectionNames[kind], (unsigned int)collection->UsagePage,
-                               (unsigned int)collection->Usage);
-        }
-
-        if (written < 0) {
-            break;
-        }
-        used += (size_t)written;
-    }
-
-    if (text[0] == '\0') {
-        snprintf(text, size, "no collections");
-    }
-}
-
-int
-HidIsKeyboard(
-    _In_ HIDDevice_t* hidDevice)
-{
-    UsbHidReportCollectionItem_t* item;
-
-    if (hidDevice->Collection == NULL) {
-        return 0;
-    }
-
-    for (item = hidDevice->Collection->Childs; item != NULL; item = item->Link) {
-        if (item->CollectionType == HID_TYPE_COLLECTION &&
-            __CollectionKind((const UsbHidReportCollection_t*)item->ItemPointer) == __COLLECTION_KEYBOARD) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-oserr_t
-HidCollectionCleanup(
-    _In_ HIDDevice_t* hidDevice)
-{
-    if (!hidDevice) {
-        return OS_EINVALPARAMS;
-    }
-    return HidCollectionDestroy(hidDevice->Collection);
 }

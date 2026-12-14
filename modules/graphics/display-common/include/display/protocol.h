@@ -79,7 +79,7 @@ DisplayProtocolDisconnected(
 
 /**
  * @brief Reads the caller identity from the Vali kernel's receive
- * credentials.
+ * credentials: the principal, the connection and the sender's capabilities.
  * @return OS_EOK, or OS_EPERMISSIONS for a message without kernel
  *         credentials. Always OS_EPERMISSIONS outside Vali.
  */
@@ -87,5 +87,19 @@ __EXTERN oserr_t
 DisplayAuthenticateVali(
     _In_  const struct gracht_message* message,
     _Out_ struct DisplayCaller*        callerOut);
+
+/**
+ * @brief The control check of the display-control capability, for
+ * DisplayServiceCreate. It allows a caller whose Capabilities hold
+ * CAPABILITY_DISPLAY_CONTROL, and answers OS_EPERMISSIONS to any other
+ * caller. A process gets the capability from its manifest.
+ *
+ * The check trusts DisplayCaller.Capabilities, so the module must attach the
+ * contract with DisplayAuthenticateVali, which reads them from the kernel.
+ *
+ * @return The check. It has no context and stays valid for the whole run.
+ */
+__EXTERN const struct DisplayControlCheck*
+DisplayCapabilityControlCheck(void);
 
 #endif //!__DISPLAY_PROTOCOL_H__

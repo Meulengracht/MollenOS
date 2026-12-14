@@ -24,6 +24,7 @@
 #define __DISPLAY_TYPES_H__
 
 #include <os/osdefs.h>
+#include <os/types/capabilities.h>
 #include <os/types/grants.h>
 
 // The contract version that open accepts.
@@ -84,10 +85,13 @@ enum DisplayStateKind {
  * read from a message.
  * Principal: The security group of the caller. Never zero.
  * Endpoint: The connection that replies and events go to.
+ * Capabilities: The capabilities of the sender's process, as the kernel
+ *               reported them with the message (os/types/capabilities.h).
  */
 struct DisplayCaller {
-    uint64_t Principal;
-    uint64_t Endpoint;
+    uint64_t       Principal;
+    uint64_t       Endpoint;
+    Capabilities_t Capabilities;
 };
 
 /** Names one session slot. Generation changes each time the slot is used. */

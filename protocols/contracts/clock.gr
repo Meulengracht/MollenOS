@@ -3,9 +3,9 @@
  * The controller driver of a clock controller implements this contract, for
  * example the driver for the clocks that the Raspberry Pi firmware manages.
  * deviced is the only caller. It switches clocks on before another device is
- * prepared, and reads their rates for that device's driver. deviced starts
- * sending requests after the driver calls DeviceControllerEnable with
- * DEVICE_CONTROLLER_CLOCK.
+ * prepared, and reads and raises their rates for that device's driver.
+ * deviced starts sending requests after the driver calls
+ * DeviceControllerEnable with DEVICE_CONTROLLER_CLOCK.
  *
  * deviceId is the controller's device, as given to the driver by deviced.
  * clock is a clock number local to that clock controller. For the Raspberry Pi
@@ -34,4 +34,13 @@ service clock : message {
 
     // Read the clock's current rate in Hz. A stopped clock may report 0.
     func get_rate(uuid_t deviceId, uint32 clock) : (oserr_t result, uint64 rate) = 3;
+
+    // Make the clock run at rate Hz or faster. A clock that already runs at
+    // rate or faster is left as it is. A slower clock is set to rate. The
+    // call never makes a clock slower, and nothing makes it slower later
+    // (a raised clock stays fast until the next boot). rate is the rate the
+    // clock has afterwards, never below the asked rate on OS_EOK. A clock
+    // that cannot reach the asked rate fails the call. rate 0 is refused
+    // with OS_EINVALPARAMS.
+    func set_min_rate(uuid_t deviceId, uint32 clock, uint64 rate) : (oserr_t result, uint64 rate) = 4;
 }

@@ -395,24 +395,33 @@ oserr_t
 UsbTransferQueue(
     _In_  usb_device_context_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
+    _In_  uint32_t              timeoutMs,
     _Out_ enum USBTransferCode* transferResultOut,
     _Out_ size_t*               bytesTransferredOut)
 {
     uuid_t                     transferID = atomic_fetch_add(&TransferIdGenerator, 1);
     enum __TransferBufferState bufferState;
+    oserr_t                    status;
 
-    // Without a time limit the controller always answers before this returns,
-    // so the buffer state needs no check.
-    return __QueueTransfer(
+    status = __QueueTransfer(
         deviceContext,
         transfer,
         transferID,
         false,
-        0,
+        timeoutMs,
         transferResultOut,
         bytesTransferredOut,
         &bufferState
     );
+    if (status != OS_ETIMEOUT || timeoutMs == 0) {
+        return status;
+    }
+
+    // The transfer ran out of time and was cancelled. Tell the caller whether
+    // the controller confirmed the cancel, as only then is the buffer free.
+    TRACE("UsbTransferQueue: transfer %u got no answer within %u ms, buffer state %u",
+        transferID, timeoutMs, bufferState);
+    return bufferState == TRANSFER_BUFFER_RELEASED ? OS_ETIMEOUT : OS_EINPROGRESS;
 }
 
 oserr_t
@@ -548,12 +557,24 @@ UsbEndpointReset(
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
     oserr_t                  status;
-    
-    ctt_usbhost_reset_endpoint(GetGrachtClient(), &msg.base, deviceContext->controller_device_id,
-        deviceContext->hub_address, deviceContext->port_address,
-        deviceContext->device_address, endpointAddress);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    ctt_usbhost_reset_endpoint_result(GetGrachtClient(), &msg.base, &status);
+
+    if (ctt_usbhost_reset_endpoint(GetGrachtClient(), &msg.base, deviceContext->controller_device_id,
+            deviceContext->hub_address, deviceContext->port_address,
+            deviceContext->device_address, endpointAddress) != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    // The controller driver only starts the reset and answers at once. The
+    // reset request holds nothing of this program, so it is forgotten when
+    // the answer does not come in time.
+    status = __AwaitAnswerOrForget(&msg.base, USB_CONTROL_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (ctt_usbhost_reset_endpoint_result(GetGrachtClient(), &msg.base, &status) != 0) {
+        return OS_EUNKNOWN;
+    }
     return status;
 }
 

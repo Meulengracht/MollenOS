@@ -140,12 +140,116 @@ __flipbuffer(
     }
 }
 
+const char*
+MSDCommandName(
+        _In_ uint8_t scsiCommand)
+{
+    switch (scsiCommand) {
+        case SCSI_TEST_UNIT_READY:  return "TEST UNIT READY";
+        case SCSI_REQUEST_SENSE:    return "REQUEST SENSE";
+        case SCSI_INQUIRY:          return "INQUIRY";
+        case SCSI_READ_CAPACITY:    return "READ CAPACITY (10)";
+        case SCSI_READ_CAPACITY_16: return "READ CAPACITY (16)";
+        case SCSI_SYNC_CACHE:       return "SYNCHRONIZE CACHE";
+        case SCSI_READ_6:           return "READ (6)";
+        case SCSI_READ:             return "READ (10)";
+        case SCSI_READ_12:          return "READ (12)";
+        case SCSI_READ_16:          return "READ (16)";
+        case SCSI_WRITE_6:          return "WRITE (6)";
+        case SCSI_WRITE:            return "WRITE (10)";
+        case SCSI_WRITE_12:         return "WRITE (12)";
+        case SCSI_WRITE_16:         return "WRITE (16)";
+        default:                    return "command";
+    }
+}
+
+oserr_t
+MSDTransferQueue(
+        _In_  MSDDevice_t*          device,
+        _In_  USBTransfer_t*        transfer,
+        _Out_ enum USBTransferCode* transferCodeOut,
+        _Out_ size_t*               bytesTransferredOut)
+{
+    return UsbTransferQueue(
+            &device->Device->DeviceContext,
+            transfer,
+            device->TransferTimeoutMs,
+            transferCodeOut,
+            bytesTransferredOut
+    );
+}
+
+// Short names of the transfer codes, in the order of enum USBTransferCode.
+static const char* g_transferCodeNames[] = {
+    "invalid",
+    "success",
+    "cancelled",
+    "no bandwidth",
+    "stall",
+    "no response",
+    "data toggle mismatch",
+    "buffer error",
+    "NAK",
+    "babble",
+    "timeout"
+};
+
+void
+MSDTransferDescribe(
+        _In_  MSDDevice_t*         device,
+        _In_  oserr_t              oserr,
+        _In_  enum USBTransferCode transferCode,
+        _Out_ char*                buffer,
+        _In_  size_t               size)
+{
+    unsigned int seconds = device->TransferTimeoutMs / 1000;
+
+    if (oserr == OS_ETIMEOUT) {
+        snprintf(buffer, size, "no answer from the controller within %u seconds, the transfer was cancelled",
+                 seconds);
+    } else if (oserr == OS_EINPROGRESS) {
+        snprintf(buffer, size, "no answer from the controller within %u seconds, and the cancel was not "
+                 "confirmed either (buffer kept out of use)", seconds);
+    } else if (oserr != OS_EOK) {
+        snprintf(buffer, size, "the transfer request failed (os error %u)", oserr);
+    } else if ((size_t)transferCode < sizeof(g_transferCodeNames) / sizeof(g_transferCodeNames[0])) {
+        snprintf(buffer, size, "%s (transfer code %u)", g_transferCodeNames[transferCode], transferCode);
+    } else {
+        snprintf(buffer, size, "transfer code %u", transferCode);
+    }
+}
+
+// Returns a data buffer of a command to the pool. A buffer whose transfer the
+// controller did not give back (OS_EINPROGRESS, see UsbTransferQueue) may
+// still be written by the controller, so it is kept out of the pool for good.
+static void
+__FreeCommandBuffer(
+        _In_ MSDDevice_t* device,
+        _In_ uint8_t      scsiCommand,
+        _In_ void*        buffer,
+        _In_ oserr_t      commandStatus)
+{
+    oserr_t oserr;
+
+    if (commandStatus == OS_EINPROGRESS) {
+        TRACE("__FreeCommandBuffer: the %s buffer stays out of the pool", MSDCommandName(scsiCommand));
+        return;
+    }
+
+    oserr = BufferPoolFree(UsbRetrievePool(), buffer);
+    if (oserr != OS_EOK) {
+        WARNING("MSD device %u: failed to free the %s buffer: %u",
+                device->Descriptor.DeviceID, MSDCommandName(scsiCommand), oserr);
+    }
+}
+
 oserr_t
 MSDDeviceInitialize(
         _In_ MSDDevice_t* device)
 {
     if (!g_protocolOperations[device->Protocol]) {
-        ERROR("Support is not implemented for the protocol.");
+        ERROR("MSD device %u: the transport protocol of the interface is not supported",
+              device->Device->Base.Id);
         return OS_ENOTSUPPORTED;
     }
 
@@ -186,18 +290,33 @@ MSDQueryMaximumLUNCount(
 
 // Whether the last bulk-only command ended with a valid CSW that reports a
 // failed command. Only then does the device hold sense data for it. A phase
-// error, a CSW with a bad signature or tag, or a transfer error is not a
-// rejected command.
+// error, a CSW with a bad signature or the tag of another command block, or
+// a transfer error is not a rejected command. A device whose command or
+// status block was kept out of use after a cancel has no valid CSW.
 static bool
 __CommandFailedInStatus(
         _In_ MSDDevice_t* device)
 {
     const MsdCommandStatus_t* status = device->StatusBlock;
 
+    if (status == NULL || device->CommandBlock == NULL) {
+        return false;
+    }
     return device->Protocol == ProtocolBulk &&
            status->Signature == MSD_CSW_OK_SIGNATURE &&
-           (status->Tag & 0xFFFFFF00) == MSD_TAG_SIGNATURE &&
+           status->Tag == device->CommandBlock->Tag &&
            status->Status == MSD_CSW_FAIL;
+}
+
+// The command block and the status block belong to the transport. When the
+// controller does not give one of them back after a cancel (OS_EINPROGRESS),
+// the transport keeps that block out of use. The caller's data buffer was
+// not part of that transfer, so the caller sees a plain timeout.
+static oserr_t
+__TransportBlockResult(
+        _In_ oserr_t oserr)
+{
+    return oserr == OS_EINPROGRESS ? OS_ETIMEOUT : oserr;
 }
 
 // Reads the status block after the data stage of a bulk-only command was
@@ -216,11 +335,12 @@ __GetStatusAfterStall(
 
     oserr = device->Operations->GetStatus(device, &transferCode);
     if (oserr != OS_EOK) {
-        return oserr;
+        return __TransportBlockResult(oserr);
     }
 
     if (transferCode == USBTRANSFERCODE_SUCCESS) {
-        ERROR("__ExecuteCommand: data stage of command 0x%x stalled, but the command passed", scsiCommand);
+        ERROR("MSD device %u: %s data stage stalled, but its status block says the command passed",
+              device->Descriptor.DeviceID, MSDCommandName(scsiCommand));
         transferCode = USBTRANSFERCODE_STALL;
     }
     *transferCodeOut = transferCode;
@@ -277,7 +397,7 @@ __ExecuteCommand(
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         TRACE("__ExecuteCommand: failed to send the CBW command, transfer-code %u/%u", oserr, transferCode);
         *transferCodeOut = transferCode;
-        return oserr;
+        return __TransportBlockResult(oserr);
     }
 
     // Do the data stage (shared for all protocol)
@@ -331,10 +451,21 @@ __ExecuteCommand(
             continue;
         }
 
+        // A bulk-only device may send less data than the command block asked
+        // for (a short packet). That ends its data stage, and the status
+        // block comes next, with the missing bytes as its residue. Asking
+        // for the rest would read the status block as data, and then wait
+        // for a status block that never comes (bulk-only transport 6.7.2).
+        if (device->Protocol == ProtocolBulk) {
+            TRACE("__ExecuteCommand: data stage moved %" PRIuIN " of %" PRIuIN " bytes",
+                  bytesTransferred, bytesLeft);
+            break;
+        }
+
         bytesLeft -= bytesTransferred;
         bufferOffset += bytesTransferred;
     }
-    return device->Operations->GetStatus(device, transferCodeOut);
+    return __TransportBlockResult(device->Operations->GetStatus(device, transferCodeOut));
 }
 
 // Sends REQUEST SENSE and copies the sense data into senseOut. After a
@@ -349,7 +480,6 @@ __ReadSense(
     ScsiSense_t*         senseBlock = NULL;
     enum USBTransferCode transferCode;
     oserr_t              oserr;
-    oserr_t              freeStatus;
 
     oserr = BufferPoolAllocate(
             UsbRetrievePool(),
@@ -357,9 +487,14 @@ __ReadSense(
             (void**)&senseBlock
     );
     if (oserr != OS_EOK) {
-        ERROR("__ReadSense: failed to allocate buffer (sense)");
+        ERROR("MSD device %u: REQUEST SENSE: failed to allocate the sense buffer: %u",
+              device->Descriptor.DeviceID, oserr);
         return oserr;
     }
+
+    // A device may send less sense data than asked for. The bytes it does
+    // not send then read as zero instead of old pool contents.
+    memset(senseBlock, 0, sizeof(ScsiSense_t));
 
     oserr = __ExecuteCommand(
             device,
@@ -377,17 +512,15 @@ __ReadSense(
         TRACE("__ReadSense: failed to send the sense command: %u", oserr);
     } else if (transferCode != USBTRANSFERCODE_SUCCESS) {
         if (__CommandFailedInStatus(device)) {
-            ERROR("__ReadSense: the device failed the sense command");
+            ERROR("MSD device %u: REQUEST SENSE failed in its status block, the reason of the failure is unknown",
+                  device->Descriptor.DeviceID);
         }
         oserr = OS_EDEVFAULT;
     } else {
         memcpy(senseOut, senseBlock, sizeof(ScsiSense_t));
     }
 
-    freeStatus = BufferPoolFree(UsbRetrievePool(), (void*)senseBlock);
-    if (freeStatus != OS_EOK) {
-        WARNING("__ReadSense: failed to free the sense buffer: %u", freeStatus);
-    }
+    __FreeCommandBuffer(device, SCSI_REQUEST_SENSE, senseBlock, oserr);
     return oserr;
 }
 
@@ -442,8 +575,9 @@ __ReadFailureSense(
 
     oserr = __DecodeSense(&sense, keyOut, codeOut, qualifierOut);
     if (oserr != OS_EOK) {
-        ERROR("MSD device %u: command 0x%x failed, unknown sense response code 0x%x",
-              device->Descriptor.DeviceID, scsiCommand, SCSI_SENSE_RESPONSECODE(sense.ResponseStatus));
+        ERROR("MSD device %u: %s failed, and its sense data has the unknown response code 0x%x",
+              device->Descriptor.DeviceID, MSDCommandName(scsiCommand),
+              SCSI_SENSE_RESPONSECODE(sense.ResponseStatus));
         return OS_EDEVFAULT;
     }
     return OS_EOK;
@@ -532,14 +666,15 @@ __SendStartCommand(
             continue;
         }
 
-        ERROR("MSD device %u: command 0x%x failed: %s (sense key 0x%x, code 0x%x/0x%x)",
-              device->Descriptor.DeviceID, scsiCommand, g_senseKeys[senseKey],
+        ERROR("MSD device %u: %s failed: %s (sense key 0x%x, code 0x%x/0x%x)",
+              device->Descriptor.DeviceID, MSDCommandName(scsiCommand), g_senseKeys[senseKey],
               senseKey, senseCode, senseQualifier);
         return OS_EDEVFAULT;
     }
 
-    ERROR("MSD device %u: command 0x%x did not pass in %i tries (last sense key 0x%x, code 0x%x/0x%x)",
-          device->Descriptor.DeviceID, scsiCommand, __START_TRIES, senseKey, senseCode, senseQualifier);
+    ERROR("MSD device %u: %s did not pass in %i tries (last sense key 0x%x, code 0x%x/0x%x)",
+          device->Descriptor.DeviceID, MSDCommandName(scsiCommand), __START_TRIES,
+          senseKey, senseCode, senseQualifier);
     return OS_ETIMEOUT;
 }
 
@@ -585,7 +720,8 @@ __WaitReadyUfi(
 // Reads the number of sectors and the sector size. READ CAPACITY (10)
 // answers 0xFFFFFFFF as the last sector when the disk has more sectors than
 // it can describe, and READ CAPACITY (16) is sent then. Results are those of
-// __SendStartCommand.
+// __SendStartCommand. A sector size of 0 is a fault of the device, as no
+// transfer could be sized with it, and fails with OS_EDEVFAULT.
 static oserr_t
 __ReadCapabilities(
         _In_ MSDDevice_t* device)
@@ -593,7 +729,6 @@ __ReadCapabilities(
     StorageDescriptor_t* descriptor = &device->Descriptor;
     uint32_t*            capabilitesPointer = NULL;
     oserr_t              oserr;
-    oserr_t              freeStatus;
 
     oserr = BufferPoolAllocate(
             UsbRetrievePool(),
@@ -601,9 +736,13 @@ __ReadCapabilities(
             (void**)&capabilitesPointer
     );
     if (oserr != OS_EOK) {
-        ERROR("__ReadCapabilities: failed to allocate buffer");
+        ERROR("MSD device %u: READ CAPACITY: failed to allocate the capacity buffer: %u",
+              device->Descriptor.DeviceID, oserr);
         return oserr;
     }
+
+    // Bytes the device does not send read as zero.
+    memset(capabilitesPointer, 0, sizeof(ScsiExtendedCaps_t));
 
     oserr = __SendStartCommand(
             device,
@@ -637,23 +776,47 @@ __ReadCapabilities(
     TRACE("__ReadCapabilities: result %u, sectorCount=%llu, sectorSize=%u",
           oserr, descriptor->SectorCount, descriptor->SectorSize);
 
-    freeStatus = BufferPoolFree(UsbRetrievePool(), (void*)capabilitesPointer);
-    if (freeStatus != OS_EOK) {
-        WARNING("__ReadCapabilities: failed to free the capacity buffer: %u", freeStatus);
+    if (oserr == OS_EOK && descriptor->SectorSize == 0) {
+        ERROR("MSD device %u: READ CAPACITY gave a sector size of 0", device->Descriptor.DeviceID);
+        oserr = OS_EDEVFAULT;
     }
+
+    __FreeCommandBuffer(device, SCSI_READ_CAPACITY, capabilitesPointer, oserr);
     return oserr;
 }
 
+// Copies a text field of the INQUIRY data (vendor or product) into a C
+// string. The field is padded with spaces, which are left out. Bytes that are
+// not printable ASCII are shown as '?'. textOut must hold length + 1 bytes.
+static void
+__CopyInquiryText(
+        _Out_ char*          textOut,
+        _In_  const uint8_t* field,
+        _In_  size_t         length)
+{
+    size_t i;
+
+    for (i = 0; i < length; i++) {
+        textOut[i] = (field[i] >= 0x20 && field[i] < 0x7F) ? (char)field[i] : '?';
+    }
+    while (length > 0 && (textOut[length - 1] == ' ' || field[length - 1] == 0)) {
+        length--;
+    }
+    textOut[length] = '\0';
+}
+
 // Brings the unit up in the order the devices expect: INQUIRY first, then
-// TEST UNIT READY until the unit is ready, then READ CAPACITY. Results are
-// those of __SendStartCommand.
+// TEST UNIT READY until the unit is ready, then READ CAPACITY. The vendor and
+// product text of the INQUIRY data are copied to vendorOut (9 bytes) and
+// productOut (17 bytes). Results are those of __SendStartCommand.
 static oserr_t
 __StartUnit(
-        _In_ MSDDevice_t* device)
+        _In_  MSDDevice_t* device,
+        _Out_ char*        vendorOut,
+        _Out_ char*        productOut)
 {
     ScsiInquiry_t* inquiryData = NULL;
     oserr_t        oserr;
-    oserr_t        freeStatus;
 
     oserr = BufferPoolAllocate(
             UsbRetrievePool(),
@@ -661,11 +824,13 @@ __StartUnit(
             (void**)&inquiryData
     );
     if (oserr != OS_EOK) {
-        ERROR("MSDDeviceStart: failed to allocate buffer");
+        ERROR("MSD device %u: INQUIRY: failed to allocate the inquiry buffer: %u",
+              device->Descriptor.DeviceID, oserr);
         return oserr;
     }
 
-    // The inquiry data itself is not used.
+    // Bytes the device does not send read as zero, which ends the texts.
+    memset(inquiryData, 0, sizeof(ScsiInquiry_t));
     oserr = __SendStartCommand(
             device,
             SCSI_INQUIRY,
@@ -673,10 +838,13 @@ __StartUnit(
             BufferPoolOffset(UsbRetrievePool(), inquiryData),
             sizeof(ScsiInquiry_t)
     );
-    freeStatus = BufferPoolFree(UsbRetrievePool(), (void*)inquiryData);
-    if (freeStatus != OS_EOK) {
-        WARNING("MSDDeviceStart: failed to free the inquiry buffer: %u", freeStatus);
+    if (oserr == OS_EOK) {
+        __CopyInquiryText(vendorOut, inquiryData->VendorIdentification,
+                          sizeof(inquiryData->VendorIdentification));
+        __CopyInquiryText(productOut, inquiryData->ProductIdentification,
+                          sizeof(inquiryData->ProductIdentification));
     }
+    __FreeCommandBuffer(device, SCSI_INQUIRY, inquiryData, oserr);
     if (oserr != OS_EOK) {
         return oserr;
     }
@@ -698,12 +866,24 @@ oserr_t
 MSDDeviceStart(
         _In_ MSDDevice_t* device)
 {
+    char    vendor[sizeof(((ScsiInquiry_t*)0)->VendorIdentification) + 1] = { 0 };
+    char    product[sizeof(((ScsiInquiry_t*)0)->ProductIdentification) + 1] = { 0 };
     oserr_t oserr;
 
-    oserr = __StartUnit(device);
+    // Every bulk transfer of the start gets a time limit, so a transfer that
+    // the controller never finishes ends the start with one error line. The
+    // limit is removed again for the reads and writes that follow.
+    device->TransferTimeoutMs = MSD_START_TRANSFER_TIMEOUT_MS;
+    oserr = __StartUnit(device, vendor, product);
+    device->TransferTimeoutMs = 0;
+
     if (oserr == OS_ENOENT) {
         DEBUG("MSD device %u: no medium, the drive is not used (a medium inserted later is not detected)",
               device->Descriptor.DeviceID);
+    } else if (oserr == OS_EOK) {
+        DEBUG("MSD device %u: %s %s, %llu sectors of %u bytes",
+              device->Descriptor.DeviceID, vendor, product,
+              (unsigned long long)device->Descriptor.SectorCount, (unsigned int)device->Descriptor.SectorSize);
     }
     return oserr;
 }
@@ -746,8 +926,8 @@ __LogFailedTransfer(
         return;
     }
 
-    ERROR("MSD device %u: command 0x%x failed: %s (sense key 0x%x, code 0x%x/0x%x)",
-          device->Descriptor.DeviceID, scsiCommand, g_senseKeys[senseKey],
+    ERROR("MSD device %u: %s failed: %s (sense key 0x%x, code 0x%x/0x%x)",
+          device->Descriptor.DeviceID, MSDCommandName(scsiCommand), g_senseKeys[senseKey],
           senseKey, senseCode, senseQualifier);
 }
 

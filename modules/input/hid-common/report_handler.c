@@ -17,19 +17,17 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Human Input Device Driver (Generic)
+ * HID common: the report handler. It compares each input report with the one
+ * before it and sends key, button and pointer events for what changed.
  */
 
 //#define __TRACE
 
-#include "hid.h"
+#include "report.h"
 #include <ddk/utils.h>
 #include <os/keycodes.h>
 #include <stdlib.h>
-
-#include <ctt_input_service_server.h>
-
-extern gracht_server_t* __crt_get_module_server(void);
+#include <string.h>
 
 static uint8_t __KeyboardKeyCode(uint32_t usage)
 {
@@ -116,8 +114,8 @@ static uint64_t __ExtractValue(
 }
 
 struct ReportHandleContext {
-    UsbHidReportCollectionItem_t* CollectionItem;
-    UsbHidReportInputItem_t*      InputItem;
+    HidReportCollectionItem_t* CollectionItem;
+    HidReportInputItem_t*      InputItem;
     union {
         struct {
             int16_t rel_x;
@@ -200,40 +198,29 @@ static void __HandleInputUsageGenericPc(
 }
 
 static void __HandleInputItem(
-        _In_ HIDDevice_t*                  hidDevice,
-        _In_ UsbHidReportCollectionItem_t* collectionItem,
-        _In_ size_t                        dataIndex)
+        _In_ HIDState_t*                state,
+        _In_ HidReportCollectionItem_t* collectionItem)
 {
     size_t                     i;
     uint32_t                   offset;
     uint32_t                   length;
-    UsbHidReportInputItem_t*   inputItem;
-    uint8_t*                   previousData;
-    uint8_t*                   data;
+    HidReportInputItem_t*      inputItem;
+    const uint8_t*             previousData;
+    const uint8_t*             data;
     struct ReportHandleContext context = { 0 };
-    TRACE("__HandleInputItem(hidDevice=0x%" PRIxIN ", collectionItem=0x%" PRIxIN ", dataIndex=%" PRIuIN ")",
-          hidDevice, collectionItem, dataIndex);
+    TRACE("__HandleInputItem(state=0x%" PRIxIN ", collectionItem=0x%" PRIxIN ")",
+          state, collectionItem);
 
-    inputItem = (UsbHidReportInputItem_t*)collectionItem->ItemPointer;
+    inputItem = (HidReportInputItem_t*)collectionItem->ItemPointer;
     // Sanitize the type of input, if we are constant, it's padding
     if (inputItem->Flags == REPORT_INPUT_TYPE_CONSTANT) {
         return;
     }
 
-    if (dataIndex >= hidDevice->BufferSize ||
-        hidDevice->PreviousDataIndex >= hidDevice->BufferSize ||
-        hidDevice->Buffer == NULL ||
-        hidDevice->ReportLength == 0 ||
-        hidDevice->ReportLength > hidDevice->BufferSize - dataIndex) {
-        // This can only happen for reports longer than one packet, which the
-        // driver warned about once when the device started. A line here would
-        // repeat for every report.
-        TRACE("HID report does not fit in the transfer buffer");
-        return;
-    }
-
-    data         = &((uint8_t*)hidDevice->Buffer)[dataIndex];
-    previousData = &((uint8_t*)hidDevice->Buffer)[hidDevice->PreviousDataIndex];
+    // HIDStateHandleReport copied the report into Report, padded with zeros
+    // to ReportLength bytes.
+    data         = state->Report;
+    previousData = state->PreviousReport;
 
     // If report-ids are active, we must make sure this data-packet
     // is actually for this report. Report ID 0 is valid, so use the
@@ -255,16 +242,16 @@ static void __HandleInputItem(
     // initialize context before handling
     context.CollectionItem = collectionItem;
     context.InputItem = inputItem;
-    if ((uint64_t)offset + length > (uint64_t)hidDevice->ReportLength * 8ULL) {
+    if ((uint64_t)offset + length > (uint64_t)state->ReportLength * 8ULL) {
         return;
     }
 
     for (i = 0; i < collectionItem->Stats.ReportCount; i++, offset += length) {
-        uint64_t value    = __ExtractValue(data, offset, length, (size_t)hidDevice->ReportLength * 8);
-        uint64_t oldValue = hidDevice->PreviousDataValid ?
-            __ExtractValue(previousData, offset, length, (size_t)hidDevice->ReportLength * 8) : 0;
+        uint64_t value    = __ExtractValue(data, offset, length, (size_t)state->ReportLength * 8);
+        uint64_t oldValue = state->InputState == HID_INPUT_STARTED ?
+            __ExtractValue(previousData, offset, length, (size_t)state->ReportLength * 8) : 0;
 
-        if ((uint64_t)offset + length > (uint64_t)hidDevice->ReportLength * 8ULL) {
+        if ((uint64_t)offset + length > (uint64_t)state->ReportLength * 8ULL) {
             break;
         }
 
@@ -291,9 +278,9 @@ static void __HandleInputItem(
                     uint16_t modifiers = __KeyboardModifier(keyUsage);
 
                     // The line of the first report names the first key in it.
-                    if (hidDevice->InputState == HID_INPUT_WAITING &&
-                        hidDevice->FirstKeyUsage == 0 && value != 0) {
-                        hidDevice->FirstKeyUsage = keyUsage;
+                    if (state->InputState == HID_INPUT_WAITING &&
+                        state->FirstKeyUsage == 0 && value != 0) {
+                        state->FirstKeyUsage = keyUsage;
                     }
 
                     if (keycode != VK_INVALID) {
@@ -301,10 +288,9 @@ static void __HandleInputItem(
                             modifiers |= VK_MODIFIER_RELEASED;
                         }
                         TRACE("HID %u: key 0x%x %s, usage 0x%x, modifiers 0x%x",
-                              hidDevice->Base->Base.Id, keycode, value != 0 ? "down" : "up",
+                              state->DeviceId, keycode, value != 0 ? "down" : "up",
                               keyUsage, modifiers);
-                        ctt_input_event_button_event_all(__crt_get_module_server(),
-                                hidDevice->Base->Base.Id, keycode, modifiers);
+                        state->Events.Button(state->Events.Context, keycode, modifiers);
                     }
                 }
             } break;
@@ -325,7 +311,7 @@ static void __HandleInputItem(
                 // Possible types are: Keyboard, keypad, mouse, gamepad or joystick
                 switch (collectionItem->InputType) {
                     // Mouse button event
-                    case CTT_INPUT_TYPE_MOUSE: {
+                    case HID_INPUT_TYPE_MOUSE: {
                         if (usage < 1 || usage > 8) {
                             break;
                         }
@@ -340,19 +326,18 @@ static void __HandleInputItem(
                             button = (uint8_t)(VK_RBUTTON + usage - 2);
                         }
                         uint16_t modifiers = value ? 0 : VK_MODIFIER_RELEASED;
-                        TRACE("HID %u: button 0x%x %s", hidDevice->Base->Base.Id, button,
+                        TRACE("HID %u: button 0x%x %s", state->DeviceId, button,
                               value != 0 ? "down" : "up");
-                        ctt_input_event_button_event_all(__crt_get_module_server(),
-                            hidDevice->Base->Base.Id, button, modifiers);
+                        state->Events.Button(state->Events.Context, button, modifiers);
                     } break;
 
                     // Gamepad button event
-                    case CTT_INPUT_TYPE_GAMEPAD: {
+                    case HID_INPUT_TYPE_GAMEPAD: {
 
                     } break;
 
                     // Joystick button event
-                    case CTT_INPUT_TYPE_JOYSTICK: {
+                    case HID_INPUT_TYPE_JOYSTICK: {
 
                     } break;
 
@@ -379,31 +364,33 @@ static void __HandleInputItem(
     }
 
     // Create a new input report
-    if (collectionItem->InputType == CTT_INPUT_TYPE_MOUSE &&
+    if (collectionItem->InputType == HID_INPUT_TYPE_MOUSE &&
         (context.EventData.PointerEvent.rel_x || context.EventData.PointerEvent.rel_y ||
          context.EventData.PointerEvent.rel_z)) {
-        TRACE("HID %u: pointer x=%i, y=%i, z=%i", hidDevice->Base->Base.Id,
+        TRACE("HID %u: pointer x=%i, y=%i, z=%i", state->DeviceId,
               context.EventData.PointerEvent.rel_x, context.EventData.PointerEvent.rel_y,
               context.EventData.PointerEvent.rel_z);
-        ctt_input_event_cursor_event_all(__crt_get_module_server(), hidDevice->Base->Base.Id, 0,
-                                   context.EventData.PointerEvent.rel_x,
-                                   context.EventData.PointerEvent.rel_y,
-                                   context.EventData.PointerEvent.rel_z);
+        state->Events.Cursor(
+            state->Events.Context,
+            0,
+            context.EventData.PointerEvent.rel_x,
+            context.EventData.PointerEvent.rel_y,
+            context.EventData.PointerEvent.rel_z
+        );
     }
 }
 
-int
-HidHandleReportEvent(
-        _In_ HIDDevice_t*              hidDevice,
-        _In_ UsbHidReportCollection_t* reportCollection,
-        _In_ size_t                    dataIndex)
+static int
+__HandleCollection(
+        _In_ HIDState_t*            state,
+        _In_ HidReportCollection_t* reportCollection)
 {
-    UsbHidReportCollectionItem_t* itr;
-    int                           calls = 0;
-    TRACE("HidHandleReportEvent(hidDevice=0x%" PRIxIN ", reportCollection=0x%" PRIxIN ", dataIndex=%" PRIuIN ")",
-          hidDevice, reportCollection, dataIndex);
+    HidReportCollectionItem_t* itr;
+    int                        calls = 0;
+    TRACE("__HandleCollection(state=0x%" PRIxIN ", reportCollection=0x%" PRIxIN ")",
+          state, reportCollection);
 
-    if (!hidDevice || !reportCollection) {
+    if (!reportCollection) {
         return 0;
     }
 
@@ -413,12 +400,12 @@ HidHandleReportEvent(
             // Collections inside collections must be parsed recursively, so handle them
             case HID_TYPE_COLLECTION: {
                 // Recursive parser for sub-collections
-                calls += HidHandleReportEvent(hidDevice, (UsbHidReportCollection_t*)itr->ItemPointer, dataIndex);
+                calls += __HandleCollection(state, (HidReportCollection_t*)itr->ItemPointer);
             } break;
 
             // Input reports are interesting, that means we have an input event
             case HID_TYPE_INPUT: {
-                __HandleInputItem(hidDevice, itr, dataIndex);
+                __HandleInputItem(state, itr);
                 calls++;
             } break;
 
@@ -430,4 +417,63 @@ HidHandleReportEvent(
         itr = itr->Link;
     }
     return calls;
+}
+
+// Logs the line of the first input report of a device, once. For a keyboard
+// it names the first key usage the report holds.
+static void
+__LogFirstReport(
+    _In_ HIDState_t* state,
+    _In_ size_t      length)
+{
+    if (!HIDStateIsKeyboard(state)) {
+        DEBUG("HID %u: first input report, %" PRIuIN " bytes", state->DeviceId, length);
+    } else if (state->FirstKeyUsage != 0) {
+        DEBUG("HID %u: first input report, %" PRIuIN " bytes, key usage 0x%x",
+              state->DeviceId, length, state->FirstKeyUsage);
+    } else {
+        DEBUG("HID %u: first input report, %" PRIuIN " bytes, no key", state->DeviceId, length);
+    }
+}
+
+oserr_t
+HIDStateHandleReport(
+    _In_ HIDState_t*    state,
+    _In_ const uint8_t* report,
+    _In_ size_t         length)
+{
+    uint8_t* previous;
+
+    if (state->Collection == NULL || state->ReportLength == 0) {
+        return OS_ENOENT;
+    }
+    if (report == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    // The handler reads ReportLength bytes. A shorter report, for example one
+    // of several reports with IDs, reads as zeros past its end, as in Linux's
+    // hid_report_raw_event. Bytes past ReportLength are not read.
+    if (length > state->ReportLength) {
+        length = state->ReportLength;
+    }
+    memcpy(state->Report, report, length);
+    memset(state->Report + length, 0, state->ReportLength - length);
+
+    // A descriptor without input items gives no events and keeps no report.
+    if (!__HandleCollection(state, state->Collection)) {
+        return OS_EOK;
+    }
+
+    // This report is the one the next report is compared with. The buffers
+    // trade places, so nothing is copied twice.
+    previous = state->PreviousReport;
+    state->PreviousReport = state->Report;
+    state->Report = previous;
+
+    if (state->InputState == HID_INPUT_WAITING) {
+        __LogFirstReport(state, length);
+        state->InputState = HID_INPUT_STARTED;
+    }
+    return OS_EOK;
 }

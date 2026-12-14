@@ -9,15 +9,15 @@ set (MODULE_HEADERS
         hid_keycodes.h
 )
 
+# The report descriptor parser and the report handler are in the HID common
+# library (../hid-common). This module is the USB transport.
 add_module_target(hid ""
         ${MODULE_HEADERS}
         ${ADDITONAL_SOURCES}
-        report_parser.c
-        report_handler.c
         functions.c
         hid.c
         main.c
 )
 add_dependencies(hid contract_servers)
-target_link_libraries(hid PRIVATE libusb)
+target_link_libraries(hid PRIVATE libusb hid-common)
 deploy_file_to_initrd(hid "modules" hid.yaml)

@@ -50,6 +50,7 @@ DisplayAuthenticateVali(
     }
     callerOut->Principal = security->principal;
     callerOut->Endpoint = (uint64_t)message->client;
+    callerOut->Capabilities = (Capabilities_t)security->capabilities;
     return OS_EOK;
 #else
     // Host sockets have other credentials. The host tests pass their own
@@ -58,6 +59,35 @@ DisplayAuthenticateVali(
     (void)callerOut;
     return OS_EPERMISSIONS;
 #endif
+}
+
+// Allows a control session only for a caller that holds the display-control
+// capability. The capabilities come from the kernel through the
+// authentication of the request, never from the message.
+static oserr_t
+__CheckControlCapability(
+    _In_ void*                       context,
+    _In_ const struct DisplayCaller* caller)
+{
+    (void)context;
+
+    if ((caller->Capabilities & CAPABILITY_DISPLAY_CONTROL) != CAPABILITY_DISPLAY_CONTROL) {
+        WARNING("display: caller %llu has no display-control capability, control session refused",
+                (unsigned long long)caller->Principal);
+        return OS_EPERMISSIONS;
+    }
+    return OS_EOK;
+}
+
+static const struct DisplayControlCheck g_capabilityControl = {
+    .Check   = __CheckControlCapability,
+    .Context = NULL
+};
+
+const struct DisplayControlCheck*
+DisplayCapabilityControlCheck(void)
+{
+    return &g_capabilityControl;
 }
 
 static void

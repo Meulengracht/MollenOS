@@ -177,22 +177,23 @@ __ReadData(
     oserr_t              oserr;
 
     UsbTransferInitialize(
-            &DataStage,
-            &device->Device->DeviceContext,
-            device->In,
-            USBTRANSFER_TYPE_BULK,
-            USBTRANSFER_DIRECTION_IN,
-            0,
-            bufferHandle,
-            bufferOffset,
-            dataLength
+        &DataStage,
+        &device->Device->DeviceContext,
+        device->In,
+        USBTRANSFER_TYPE_BULK,
+        USBTRANSFER_DIRECTION_IN,
+        0,
+        bufferHandle,
+        bufferOffset,
+        dataLength
     );
 
     oserr = UsbTransferQueue(
-            &device->Device->DeviceContext,
-            &DataStage,
-            &transferCode,
-            bytesReadOut
+        &device->Device->DeviceContext,
+        &DataStage,
+        0,
+        &transferCode,
+        bytesReadOut
     );
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         ERROR("Data-stage failed with status %u/%u, cleaning up bulk-in", oserr, transferCode);
@@ -217,22 +218,23 @@ __WriteData(
 
     // Perform the data-stage
     UsbTransferInitialize(
-            &dataStage,
-            &device->Device->DeviceContext,
-            device->Out,
-            USBTRANSFER_TYPE_BULK,
-            USBTRANSFER_DIRECTION_OUT,
-            0,
-            bufferHandle,
-            bufferOffset,
-            dataLength
+        &dataStage,
+        &device->Device->DeviceContext,
+        device->Out,
+        USBTRANSFER_TYPE_BULK,
+        USBTRANSFER_DIRECTION_OUT,
+        0,
+        bufferHandle,
+        bufferOffset,
+        dataLength
     );
 
     oserr = UsbTransferQueue(
-            &device->Device->DeviceContext,
-            &dataStage,
-            &transferCode,
-            bytesWrittenOut
+        &device->Device->DeviceContext,
+        &dataStage,
+        0,
+        &transferCode,
+        bytesWrittenOut
     );
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         ERROR("Data-stage failed with status %u/%u, cleaning up bulk-out", oserr, transferCode);

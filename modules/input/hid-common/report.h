@@ -23,7 +23,7 @@
 #ifndef __HID_CORE_REPORT_H__
 #define __HID_CORE_REPORT_H__
 
-#include "hid_core.h"
+#include "hid.h"
 
 /* HID Report Type Definitions
  * Contains generic magic constants and definitions */
@@ -208,11 +208,11 @@ HidReportCollectionDestroy(
  * @brief Tells whether a top-level collection of the device is a keyboard or a
  * keypad.
  *
- * @param core State with a parsed descriptor.
+ * @param state State with a parsed descriptor.
  * @return 1 for a keyboard, else 0.
  */
 __EXTERN int
 HIDStateIsKeyboard(
-    _In_ HIDState_t* core);
+    _In_ HIDState_t* state);
 
 #endif //!__HID_CORE_REPORT_H__

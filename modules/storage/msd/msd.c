@@ -26,11 +26,16 @@
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>
+#include <errno.h>
 #include <stdlib.h>
 
 #include <sys_storage_service_client.h>
 
 extern int __crt_get_server_iod(void);
+
+// Time limit of the register request to filed, in milliseconds. filed
+// answers before it reads anything from the disk.
+#define __REGISTER_TIMEOUT_MS 10000
 
 static const char* g_deviceTypeNames[TypeCount] = {
     "Unknown",
@@ -47,8 +52,8 @@ static const char* g_deviceProtocolNames[ProtocolCount] = {
 
 // Registers the disk with filed and waits for the result. This runs in the
 // device registration job, which holds no driver lock, and filed answers
-// before it sends its stat query back to this driver. A failure is only
-// logged.
+// before it sends its stat query back to this driver. The wait is limited to
+// __REGISTER_TIMEOUT_MS. A failure is only logged, with one error line.
 static void
 __RegisterStorage(
         _In_ uuid_t       protocolServerId,
@@ -57,7 +62,6 @@ __RegisterStorage(
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
     oserr_t                  result;
-    oserr_t                  oserr;
     int                      status;
 
     status = sys_storage_register(GetGrachtClient(), &msg.base, protocolServerId, deviceId, flags);
@@ -66,9 +70,21 @@ __RegisterStorage(
         return;
     }
 
-    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    if (oserr != OS_EOK) {
-        ERROR("[msd] no register result for device %u: %u", deviceId, oserr);
+    // The register request holds nothing of this driver, so a request that
+    // gets no answer in time is abandoned, and a late answer is dropped.
+    status = gracht_client_await_timeout(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC, __REGISTER_TIMEOUT_MS);
+    if (status != 0 || gracht_client_get_status(GetGrachtClient(), &msg.base) != GRACHT_MESSAGE_COMPLETED) {
+        int error = status != 0 ? errno : 0;
+
+        if (gracht_client_abandon(GetGrachtClient(), &msg.base) != 0) {
+            TRACE("__RegisterStorage: the register request of device %u could not be abandoned", deviceId);
+        }
+        if (error == ETIMEDOUT) {
+            ERROR("[msd] filed did not answer the register request of device %u within %u seconds",
+                  deviceId, __REGISTER_TIMEOUT_MS / 1000);
+        } else {
+            ERROR("[msd] no register result for device %u (errno %i)", deviceId, error);
+        }
         return;
     }
 
@@ -178,7 +194,10 @@ __GetDeviceProtocol(
     }
 }
 
-static void
+// Reads the configuration descriptor and copies the endpoints of the first
+// supported mass storage interface. A failed read is logged once and ends
+// the device creation.
+static oserr_t
 __GetDeviceConfiguration(
         _In_ MSDDevice_t* device)
 {
@@ -188,8 +207,9 @@ __GetDeviceConfiguration(
     
     status = UsbGetActiveConfigDescriptor(&device->Device->DeviceContext, &configuration);
     if (status != USBTRANSFERCODE_SUCCESS) {
-        ERROR("__GetDeviceConfiguration: failed to retrieve configuration descriptor %u", status);
-        return;
+        ERROR("MSD device %u: failed to read the configuration descriptor (transfer code %u)",
+              device->Device->Base.Id, status);
+        return OS_EDEVFAULT;
     }
     
     // TODO support interface settings
@@ -216,6 +236,7 @@ __GetDeviceConfiguration(
     }
     
     UsbFreeConfigDescriptor(&configuration);
+    return OS_EOK;
 }
 
 // Frees the reusable buffers, the endpoint copies, the USB device
@@ -287,28 +308,30 @@ MSDDeviceCreate(
         );
     }
 
-    __GetDeviceConfiguration(msdDevice);
+    if (__GetDeviceConfiguration(msdDevice) != OS_EOK) {
+        goto Error;
+    }
     
     // Debug
     TRACE("MSD Device of Type %s and Protocol %s",
           g_deviceTypeNames[msdDevice->Type],
           g_deviceProtocolNames[msdDevice->Protocol]);
 
-    // Initialize the protocol selected from the USB interface.
+    // Initialize the protocol selected from the USB interface. It logs its
+    // own failure.
     if (MSDDeviceInitialize(msdDevice) != OS_EOK) {
-        ERROR("Failed to initialize the msd-device, missing support.");
         goto Error;
     }
 
     // Allocate reusable buffers
     if (BufferPoolAllocate(UsbRetrievePool(), sizeof(MsdCommandBlock_t), 
         (void**)&msdDevice->CommandBlock) != OS_EOK) {
-        ERROR("Failed to allocate reusable buffer (command-block)");
+        ERROR("MSD device %u: failed to allocate the command block", usbDevice->Base.Id);
         goto Error;
     }
     if (BufferPoolAllocate(UsbRetrievePool(), sizeof(MsdCommandStatus_t), 
         (void**)&msdDevice->StatusBlock) != OS_EOK) {
-        ERROR("Failed to allocate reusable buffer (status-block)");
+        ERROR("MSD device %u: failed to allocate the status block", usbDevice->Base.Id);
         goto Error;
     }
 
