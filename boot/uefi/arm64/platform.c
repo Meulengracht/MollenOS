@@ -18,6 +18,7 @@
  */
 
 #include <platform/arm64.h>
+#include <platform/arm64-image.h>
 #include <platform/arm64-memory.h>
 #include <console.h>
 #include <Library/BaseMemoryLib.h>
@@ -155,6 +156,23 @@ Arm64CheckCpu(
         return EFI_UNSUPPORTED;
     }
     return EFI_SUCCESS;
+}
+
+// Checks that a handoff object ends at or below ARM64_KERNEL_LIMIT, the end
+// of the kernel's boot identity map. Says on screen which one does not, as
+// the kernel would stop before it can print anything.
+static BOOLEAN
+__Reachable(
+    IN CONST CHAR16* Name,
+    IN UINT64        Base,
+    IN UINT64        Length)
+{
+    if (Base < ARM64_KERNEL_LIMIT && Length <= ARM64_KERNEL_LIMIT - Base) {
+        return TRUE;
+    }
+    ConsoleWrite(L"ARM64 %s at 0x%lx (0x%lx bytes) is above the kernel limit 0x%lx\n",
+        Name, Base, Length, ARM64_KERNEL_LIMIT);
+    return FALSE;
 }
 
 /* Compare firmware signatures without depending on libc being available. */
@@ -403,6 +421,17 @@ Arm64Prepare(
         return EFI_UNSUPPORTED;
     }
 
+    // The kernel reads these through its boot identity map. The kernel image
+    // is placed below the limit, the rest is checked here, as firmware can
+    // allocate from RAM above it.
+    if (!__Reachable(L"VBoot descriptor", (UINTN)Boot, sizeof(*Boot)) ||
+        !__Reachable(L"kernel", Boot->Kernel.Base, Boot->Kernel.Length) ||
+        !__Reachable(L"stack", Boot->Stack.Base, Boot->Stack.Length) ||
+        !__Reachable(L"ramdisk", Boot->Ramdisk.Data, Boot->Ramdisk.Length) ||
+        !__Reachable(L"Phoenix", Boot->Phoenix.Base, Boot->Phoenix.Length)) {
+        return EFI_UNSUPPORTED;
+    }
+
     // The kernel discovers ACPI through VBoot's configuration table list.
     for (UINTN Index = 0; Index < gST->NumberOfTableEntries; ++Index) {
         EFI_CONFIGURATION_TABLE* Table = &gST->ConfigurationTable[Index];
@@ -440,16 +469,21 @@ Arm64Prepare(
     }
 
     // Copy the table list before ExitBootServices invalidates the system table.
+    // The kernel reads the copy, so it must be below the identity limit.
     Bytes = Boot->ConfigurationTableCount * sizeof(EFI_CONFIGURATION_TABLE);
-    Status = LibraryAllocateMemory(Bytes, &Tables);
+    Status = LibraryAllocateKernelPages(Bytes, &Tables);
     if (EFI_ERROR(Status)) {
+        ConsoleWrite(L"ARM64 configuration table copy not allocated: %r\n", Status);
         return Status;
     }
 
     CopyMem(Tables, gST->ConfigurationTable, Bytes);
     
     if (!Arm64Identity((UINTN)Tables, Bytes)) {
-        LibraryFreeMemory(Tables);
+        Status = LibraryFreeKernelPages(Tables, Bytes);
+        if (EFI_ERROR(Status)) {
+            ConsoleWrite(L"ARM64 configuration table copy not freed: %r\n", Status);
+        }
         return EFI_UNSUPPORTED;
     }
 

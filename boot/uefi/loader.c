@@ -203,22 +203,6 @@ cleanup:
     return Status;
 }
 
-EFI_STATUS __AllocatePageAligned(
-    IN  UINTN  Size,
-    OUT VOID** Memory)
-{
-    return gBS->AllocatePages(
-        AllocateAnyPages,
-#if defined(__aarch64__)
-        EfiLoaderData,
-#else
-        EfiRuntimeServicesData,
-#endif
-        EFI_SIZE_TO_PAGES(Size),
-        (EFI_PHYSICAL_ADDRESS*)Memory
-    );
-}
-
 EFI_STATUS __AllocateKernelStack(
     IN  struct VBoot* VBoot,
     IN  UINTN         Size,
@@ -227,7 +211,7 @@ EFI_STATUS __AllocateKernelStack(
     EFI_PHYSICAL_ADDRESS StackBase;
     EFI_STATUS           Status;
     
-    Status = __AllocatePageAligned(Size, (VOID**)&StackBase);
+    Status = LibraryAllocateKernelPages(Size, (VOID**)&StackBase);
     if (EFI_ERROR(Status)) {
         ConsoleWrite(L"__AllocateKernelStack Failed to allocate stack\n");
         return Status;
@@ -321,7 +305,7 @@ __LoadRamdisk(
     }
 
     VBoot->Ramdisk.Length = (UINT32)BufferSize;
-    Status = __AllocatePageAligned(BufferSize, (VOID**)&VBoot->Ramdisk.Data);
+    Status = LibraryAllocateKernelPages(BufferSize, (VOID**)&VBoot->Ramdisk.Data);
     if (EFI_ERROR(Status)) {
         return Status;
     }
@@ -373,7 +357,7 @@ __LoadPhoenix(
     if (!__IsArm64Image(&ImageContext, Buffer, BufferSize)) return EFI_UNSUPPORTED;
 #endif
     OriginalImageBase = ImageContext.ImageAddress;
-    Status = __AllocatePageAligned(
+    Status = LibraryAllocateKernelPages(
         ImageContext.ImageSize,
         (VOID**)&ImageContext.ImageAddress
     );

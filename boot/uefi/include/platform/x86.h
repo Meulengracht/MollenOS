@@ -37,4 +37,29 @@ EFI_STATUS LibraryAllocateMemory(
 EFI_STATUS LibraryFreeMemory(
     IN VOID* Memory);
 
+/**
+ * @brief Allocates pages the kernel must be able to reach after the handoff.
+ *        x86 uses AllocateAnyPages with EfiRuntimeServicesData. Free them with
+ *        LibraryFreeKernelPages.
+ */
+EFI_STATUS LibraryAllocateKernelPages(
+    IN  UINTN  Size,
+    OUT VOID** Memory);
+
+/**
+ * @brief Frees pages from LibraryAllocateKernelPages.
+ */
+EFI_STATUS LibraryFreeKernelPages(
+    IN VOID* Memory,
+    IN UINTN Size);
+
+/**
+ * @brief Allocates a small object the kernel must be able to reach, such as
+ *        the VBoot descriptor. x86 uses LibraryAllocateMemory (pool memory).
+ *        Nothing frees these objects, as the kernel keeps using them.
+ */
+EFI_STATUS LibraryAllocateKernelData(
+    IN  UINTN  Size,
+    OUT VOID** Memory);
+
 #endif //!__PLATFORM_H__

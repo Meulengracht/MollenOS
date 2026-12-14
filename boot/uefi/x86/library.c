@@ -378,3 +378,30 @@ EFI_STATUS LibraryFreeMemory(
 {
     return gBS->FreePool(Memory);
 }
+
+EFI_STATUS LibraryAllocateKernelPages(
+    IN  UINTN  Size,
+    OUT VOID** Memory)
+{
+    // The kernel reaches all of physical memory, so any pages will do.
+    return gBS->AllocatePages(
+        AllocateAnyPages,
+        EfiRuntimeServicesData,
+        EFI_SIZE_TO_PAGES(Size),
+        (EFI_PHYSICAL_ADDRESS*)Memory
+    );
+}
+
+EFI_STATUS LibraryFreeKernelPages(
+    IN VOID* Memory,
+    IN UINTN Size)
+{
+    return gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)Memory, EFI_SIZE_TO_PAGES(Size));
+}
+
+EFI_STATUS LibraryAllocateKernelData(
+    IN  UINTN  Size,
+    OUT VOID** Memory)
+{
+    return LibraryAllocateMemory(Size, Memory);
+}

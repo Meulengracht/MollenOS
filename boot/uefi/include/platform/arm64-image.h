@@ -21,10 +21,12 @@
 
 #include <Uefi.h>
 #include <vboot/vboot.h>
+#include "../../../../kernel/arch/aarch64/common/abi.h"
 
-// Keep the kernel inside the initial TTBR0 identity map. This limit does not
-// restrict the ARM64 physical address size.
-#define ARM64_KERNEL_LIMIT    0x8000000000ULL
+// Keep the kernel, and everything it reads after the handoff, inside the
+// initial TTBR0 identity map. The kernel defines where that map ends. This
+// limit does not restrict the ARM64 physical address size.
+#define ARM64_KERNEL_LIMIT    ARM64_BOOT_IDENTITY_LIMIT
 #define ARM64_KERNEL_MAX_SIZE 0x04000000U
 
 /**

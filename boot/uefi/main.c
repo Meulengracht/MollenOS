@@ -35,7 +35,8 @@ static EFI_STATUS __InitializeBootDescriptor(void)
 {
     EFI_STATUS Status;
 
-    Status = LibraryAllocateMemory(
+    // The kernel reads the descriptor after the handoff.
+    Status = LibraryAllocateKernelData(
         sizeof(struct VBoot),
         (VOID**)&gBootDescriptor
     );

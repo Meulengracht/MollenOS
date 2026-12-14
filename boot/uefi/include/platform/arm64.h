@@ -70,6 +70,44 @@ BOOLEAN Arm64Identity(
     IN UINT64 Length);
 
 /**
+ * @brief Allocates pages the kernel must be able to reach after the handoff.
+ *
+ * The kernel's boot identity map ends at ARM64_KERNEL_LIMIT, and firmware may
+ * hand out pages above it when RAM sits that high. ARM64 allocates loader
+ * data pages below that limit. Free them with LibraryFreeKernelPages.
+ *
+ * @param Size Bytes to allocate, rounded up to whole pages.
+ * @param Memory Receives the page-aligned buffer.
+ * @return EFI_SUCCESS, EFI_INVALID_PARAMETER for a zero Size, or the error
+ *         from AllocatePages.
+ */
+EFI_STATUS
+LibraryAllocateKernelPages(
+    IN  UINTN  Size,
+    OUT VOID** Memory);
+
+/**
+ * @brief Frees pages from LibraryAllocateKernelPages.
+ * @param Memory The buffer.
+ * @param Size The size given to LibraryAllocateKernelPages.
+ */
+EFI_STATUS
+LibraryFreeKernelPages(
+    IN VOID* Memory,
+    IN UINTN Size);
+
+/**
+ * @brief Allocates a small object the kernel must be able to reach, such as
+ *        the VBoot descriptor. ARM64 uses LibraryAllocateKernelPages, so the
+ *        object is page aligned and below ARM64_KERNEL_LIMIT. Nothing frees
+ *        these objects, as the kernel keeps using them.
+ */
+EFI_STATUS
+LibraryAllocateKernelData(
+    IN  UINTN  Size,
+    OUT VOID** Memory);
+
+/**
  * @brief Switches to EL1h and branches to the physical kernel entry.
  *
  * @param Boot Physical descriptor checked by Arm64Prepare.

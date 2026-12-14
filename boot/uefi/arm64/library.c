@@ -19,6 +19,7 @@
  */
 
 #include <platform/arm64.h>
+#include <platform/arm64-image.h>
 #include <console.h>
 #include <memory.h>
 #include <Library/BaseMemoryLib.h>
@@ -58,6 +59,45 @@ LibraryFreeMemory(
     return gBS->FreePool(Memory);
 }
 
+EFI_STATUS
+LibraryAllocateKernelPages(
+    IN  UINTN  Size,
+    OUT VOID** Memory)
+{
+    EFI_PHYSICAL_ADDRESS address = ARM64_KERNEL_LIMIT - 1;
+    EFI_STATUS           status;
+
+    if (!Size) {
+        return EFI_INVALID_PARAMETER;
+    }
+
+    // AllocateMaxAddress returns pages that end at or below the given
+    // address. AllocatePool takes no limit, and AllocateAnyPages may pick the
+    // highest free RAM.
+    status = gBS->AllocatePages(AllocateMaxAddress, EfiLoaderData, EFI_SIZE_TO_PAGES(Size), &address);
+    if (EFI_ERROR(status)) {
+        return status;
+    }
+    *Memory = (VOID*)(UINTN)address;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS
+LibraryFreeKernelPages(
+    IN VOID* Memory,
+    IN UINTN Size)
+{
+    return gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)Memory, EFI_SIZE_TO_PAGES(Size));
+}
+
+EFI_STATUS
+LibraryAllocateKernelData(
+    IN  UINTN  Size,
+    OUT VOID** Memory)
+{
+    return LibraryAllocateKernelPages(Size, Memory);
+}
+
 struct __MemoryMap {
     UINTN                    Size;
     UINTN                    Stride;
@@ -93,7 +133,8 @@ __LoadMemoryMap(
         return status;
     }
     
-    status = LibraryAllocateMemory(
+    // The kernel reads the entries through its identity map.
+    status = LibraryAllocateKernelPages(
         (MemoryMap->Capacity / sizeof(*MemoryMap->Map)) * sizeof(*MemoryMap->Entries),
         (VOID**)&MemoryMap->Entries
     );
