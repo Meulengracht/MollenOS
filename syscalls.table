@@ -104,7 +104,7 @@
 76     ClockTick                            ScSystemClockTick                      oserr_t   Source, TickOut
 77     ClockFrequency                       ScSystemClockFrequency                 oserr_t   Source, FrequencyOut
 78     Time                                 ScSystemTime                           oserr_t   source, timeOut
-79     Sleep                                ScTimeSleep                            oserr_t   DurationNs, RemainingNs
+79     Sleep                                ScTimeSleep                            oserr_t   Deadline, RemainingOut
 80     Stall                                ScTimeStall                            oserr_t   DurationNs
 
 81     DmaAllocate                          ScDmaAllocate                          oserr_t   Context, Requirements, ResultOut
