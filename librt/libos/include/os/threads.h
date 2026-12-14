@@ -85,8 +85,9 @@ CRTDECL(uuid_t,
 ThreadsCurrentId(void));
 
 /**
- * @brief Blocks the execution of the current thread for at least until the TIME_UTC
- * based time point pointed to by until has been reached.
+ * @brief Blocks the execution of the current thread for at least until the
+ * time point pointed to by until has been reached. The time point is an
+ * absolute time on the monotonic clock (OSTimeSource_MONOTONIC).
  *
  * The sleep may resume earlier if a signal that is not ignored is received.
  * In such case, if remaining is not NULL, the remaining time duration is stored

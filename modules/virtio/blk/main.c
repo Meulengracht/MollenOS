@@ -130,7 +130,6 @@ __CleanupMonitor(
     _In_ void* argument,
     _In_ void* cancellationToken)
 {
-    struct timespec    wakeUp;
     element_t*         element;
     VirtioBlkDevice_t* device;
     _CRT_UNUSED(argument);
@@ -138,9 +137,11 @@ __CleanupMonitor(
     // Cleanup may need a retry after the last interrupt. Use one service job
     // for pending cleanup and leave active requests in the queue.
     while (!usched_is_cancelled(cancellationToken)) {
-        timespec_get(&wakeUp, TIME_UTC);
-        wakeUp.tv_sec++;
-        usched_job_sleep(&wakeUp);
+        // The sleep fails only when the monotonic clock cannot be read. The
+        // retry pass then runs at once.
+        if (usched_job_sleep_us(USEC_PER_SEC) != 0) {
+            WARNING_ONCE(virtio_blk_cleanup_sleep, "virtio-blk: the cleanup job could not sleep: errno %i", errno);
+        }
         usched_mtx_lock(&g_lock);
         _foreach(element, &g_devices) {
             device = element->value;

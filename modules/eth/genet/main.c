@@ -113,7 +113,8 @@ __SleepMilliseconds(
     OSTimestamp_t deadline;
     oserr_t       status;
 
-    status = OSGetTime(OSTimeSource_UTC, &deadline);
+    // OSSleep takes an absolute time on the monotonic clock.
+    status = OSGetTime(OSTimeSource_MONOTONIC, &deadline);
     if (status == OS_EOK) {
         OSTimestampAddNsec(&deadline, &deadline, (int64_t)milliseconds * NSEC_PER_MSEC);
         status = OSSleep(&deadline, NULL);
@@ -166,7 +167,7 @@ __Poll(
         periodMs = __PollOnce();
         EthernetUnlock();
 
-        // The job sleep fails only when the UTC clock cannot be read. Block
+        // The job sleep fails only when the monotonic clock cannot be read. Block
         // the thread for the period then, so the worker does not spin.
         if (usched_job_sleep_us((uint64_t)periodMs * USEC_PER_MSEC) != 0) {
             WARNING_ONCE(genet_poll_sleep, "GENET: the poll worker could not sleep (errno %i), blocking the thread instead",

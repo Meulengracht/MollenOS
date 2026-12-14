@@ -165,7 +165,7 @@ __RetryDelay(void)
         .tv_nsec = STORAGE_BUSY_RETRY_DELAY_MS * NSEC_PER_MSEC
     };
 
-    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+    if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
         return OS_EUNKNOWN;
     }
 

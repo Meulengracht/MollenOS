@@ -228,7 +228,7 @@ __StopDriver(
     int                      sent;
     int                      decoded;
 
-    if (DmTimeFromNow((uint64_t)DM_SHUTDOWN_DRIVER_LIMIT_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
+    if (DmTimeFromNow((uint64_t)DM_SHUTDOWN_DRIVER_LIMIT_MS * DM_USEC_PER_MSEC, &deadline) != TIME_MONOTONIC) {
         ERROR("__StopDriver: driver %u could not read the clock", driver->Id);
         return OS_EUNKNOWN;
     }
@@ -265,7 +265,7 @@ __StopNext(
     struct timespec now;
     oserr_t         oserr;
 
-    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+    if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
         ERROR("DmShutdown: driver %u (%ms) is not asked, the clock could not be read",
               driver->Id, driver->Path);
         return OS_EUNKNOWN;
@@ -398,7 +398,7 @@ DmShutdown(
     }
 
     WARNING("DmShutdown: stopping every started driver");
-    if (DmTimeFromNow((uint64_t)DM_SHUTDOWN_TOTAL_LIMIT_MS * DM_USEC_PER_MSEC, &totalDeadline) != TIME_UTC) {
+    if (DmTimeFromNow((uint64_t)DM_SHUTDOWN_TOTAL_LIMIT_MS * DM_USEC_PER_MSEC, &totalDeadline) != TIME_MONOTONIC) {
         ERROR("DmShutdown: the clock could not be read, no driver is asked to stop");
         firstError = OS_EUNKNOWN;
     } else {

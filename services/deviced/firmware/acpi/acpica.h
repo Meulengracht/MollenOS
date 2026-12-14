@@ -17,8 +17,6 @@
  * The ACPICA headers as deviced includes them. Every deviced file that calls
  * ACPICA includes this header instead of <acpi.h>.
  *
- * deviced runs the one AML interpreter of the system. The kernel never runs
- * AML (kernel/include/acpi_no_aml.h).
  */
 
 #ifndef __FIRMWARE_ACPI_ACPICA_H__

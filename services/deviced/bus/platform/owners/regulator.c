@@ -143,8 +143,8 @@ __RegulatorWaitUntil(
 {
     struct timespec now;
 
-    // usched_job_sleep takes a UTC time point, as in controller/calls.c.
-    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+    // usched_job_sleep takes a time on the monotonic clock, as in controller/calls.c.
+    if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
         ERROR("__RegulatorWaitUntil: regulator %s could not read the clock", regulator->Name);
         return OS_EUNKNOWN;
     }
@@ -171,7 +171,7 @@ __RegulatorWaitUs(
         return OS_EOK;
     }
 
-    if (DmTimeFromNow(microseconds, &deadline) != TIME_UTC) {
+    if (DmTimeFromNow(microseconds, &deadline) != TIME_MONOTONIC) {
         ERROR("__RegulatorWaitUs: regulator %s could not read the clock", regulator->Name);
         return OS_EUNKNOWN;
     }
@@ -281,7 +281,7 @@ __RegulatorSetOutput(
         // says. An error here would leave the caller's on-request counted
         // for an output that is off.
         regulator->OutputState = PlatformRegulatorOutputDrivenOff;
-        if (timespec_get(&regulator->OffAt, TIME_UTC) != TIME_UTC) {
+        if (timespec_get(&regulator->OffAt, TIME_MONOTONIC) != TIME_MONOTONIC) {
             WARNING("__RegulatorSetOutput: regulator %s went off at an unknown time, the clock could not be read",
                     regulator->Name);
             regulator->OffTime = PlatformRegulatorOffTimeUnknown;

@@ -183,8 +183,9 @@ static inline int thrd_signal(thrd_t thr, int sig) {
 }
 
 /**
- * @brief Blocks the execution of the current thread for at least until the TIME_UTC
- * based time point pointed to by time_point has been reached.
+ * @brief Blocks the execution of the current thread for at least the duration.
+ * The duration is measured on the monotonic clock, so a change of the wall
+ * clock does not make the sleep shorter or longer.
  *
  * The sleep may resume earlier if a signal that is not ignored is received.
  * In such case, if remaining is not NULL, the remaining time duration is stored
@@ -202,10 +203,11 @@ static inline int thrd_sleep(const struct timespec* duration, struct timespec* r
     // timeout, and thus remaining will never be relevant.
     (void)remaining;
 
-    // Sleep for userspace threads deal in absolute time points (UTC-based), and thus
-    // we must convert it here. Luckily duration is expected to be in UTC as well, so we
-    // can simply add it.
-    timespec_get(&deadline, TIME_UTC);
+    // usched sleeps until an absolute time on the monotonic clock, so the
+    // duration is added to the current monotonic time.
+    if (timespec_get(&deadline, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        return thrd_error;
+    }
     timespec_add(&deadline, duration, &deadline);
     return __to_thrd_error(usched_job_sleep(&deadline));
 }
@@ -237,13 +239,13 @@ static inline int mtx_lock(mtx_t* mutex) {
 /**
  * @brief Blocks the current thread until the mutex pointed to by mutex is
  * locked or until the TIME_UTC based time_point has been reached.
+ * The time point is turned into a time on the monotonic clock once, when the
+ * call starts. A change of the wall clock during the wait does not move it.
  * @param mutex
- * @param time_point
- * @return
+ * @param time_point Absolute TIME_UTC time.
+ * @return thrd_success, thrd_timedout, or thrd_error when a clock could not be read.
  */
-static inline int mtx_timedlock(mtx_t* restrict mutex, const struct timespec* restrict time_point) {
-    return __to_thrd_error(usched_mtx_timedlock(mutex, time_point));
-}
+CRTDECL(int, mtx_timedlock(mtx_t* restrict mutex, const struct timespec* restrict time_point));
 
 /**
  * @brief Tries to lock the mutex pointed to by mutex without blocking.
@@ -327,16 +329,14 @@ static inline int cnd_wait(cnd_t* cond, mtx_t* mutex) {
  * by cnd_signal or cnd_broadcast, or until the TIME_UTC based time point
  * pointed to by time_point has been reached. The mutex is locked again
  * before the function returns.
+ * The time point is turned into a time on the monotonic clock once, when the
+ * call starts. A change of the wall clock during the wait does not move it.
  * @param cond
  * @param mutex
- * @param time_point
- * @return
+ * @param time_point Absolute TIME_UTC time.
+ * @return thrd_success, thrd_timedout, or thrd_error when a clock could not be read.
  */
-static inline int cnd_timedwait(cnd_t* restrict cond, mtx_t* restrict mutex, const struct timespec* restrict time_point) {
-    return __to_thrd_error(
-            usched_cnd_timedwait(cond, mutex, time_point)
-    );
-}
+CRTDECL(int, cnd_timedwait(cnd_t* restrict cond, mtx_t* restrict mutex, const struct timespec* restrict time_point));
 
 /**
  * @brief Destroys the condition variable pointed to by cond. If there are threads

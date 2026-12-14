@@ -80,6 +80,13 @@ CRTDECL(int, ioset(int flags));
  *         already dropped the entry. The entry is then removed here as well.
  */
 CRTDECL(int, ioset_ctrl(int set_iod, int op, int iod, struct ioset_event*));
+
+/**
+ * @brief Waits for events on the descriptors of an I/O set.
+ * @param until Optional absolute TIME_MONOTONIC time at which the wait stops.
+ *              NULL waits until an event arrives.
+ * @return The number of events stored in the array, or -1 with errno set.
+ */
 CRTDECL(int, ioset_wait(int set_iod, struct ioset_event*, int max_events, const struct timespec* until));
 
 _CODE_END

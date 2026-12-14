@@ -66,35 +66,44 @@ SemaphoreWait(
     _In_ Semaphore_t*   semaphore,
     _In_ OSTimestamp_t* deadline)
 {
-    oserr_t Status = OS_EOK;
-    int        Value;
+    oserr_t status;
+    int     value;
     
     for (;;) {
-        Value = atomic_load(&(semaphore->Value));
-        while (Value < 1) {
-            Status = FutexWait(
+        value = atomic_load(&(semaphore->Value));
+        while (value < 1) {
+            status = FutexWait(
                     NULL,
                     &(semaphore->Value),
-                    Value,
+                    value,
                     0,
                     NULL,
                     0,
                     0,
                     deadline
             );
-            if (Status != OS_EOK) {
-                break;
+
+            // The deadline passed before a unit was free, so none is taken.
+            // Every other result reads the value again and waits again if no
+            // unit is free: OS_EOK (woken), OS_EINTERRUPTED (the value changed
+            // before the thread could sleep), OS_ENOTSUPPORTED (no scheduler
+            // yet, so the wait spins), and also a failed wait, such as OS_EOOM
+            // from FutexCreateNode or a failed futex key lookup. Such a failure
+            // is tried again at once.
+            if (status == OS_ETIMEOUT) {
+                return OS_ETIMEOUT;
             }
-            Value = atomic_load(&(semaphore->Value));
+            value = atomic_load(&(semaphore->Value));
         }
         
-        Value = atomic_fetch_sub(&(semaphore->Value), 1);
-        if (Value >= 1) {
-            break;
+        // Another waiter may take the unit first. Give it back then, and wait
+        // again.
+        value = atomic_fetch_sub(&(semaphore->Value), 1);
+        if (value >= 1) {
+            return OS_EOK;
         }
         atomic_fetch_add(&(semaphore->Value), 1);
     }
-    return Status;
 }
 
 oserr_t

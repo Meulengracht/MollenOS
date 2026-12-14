@@ -101,10 +101,11 @@ NvmeWorkerWaitAdmin(
     struct timespec deadline;
     int             result;
 
-    // The condition takes the deadline as a UTC time. Every wait below uses
-    // the same deadline, so wake-ups that change nothing do not extend it.
+    // The condition takes the deadline as a time on the monotonic clock. Every
+    // wait below uses the same deadline, so wake-ups that change nothing do
+    // not extend it.
     if (usched_deadline_after_us(timeoutUs, &deadline) != 0) {
-        ERROR("NVMe %u: reading the UTC clock for the admin wait failed: %i", controller->Device->Base.Id, errno);
+        ERROR("NVMe %u: reading the monotonic clock for the admin wait failed: %i", controller->Device->Base.Id, errno);
         return OS_EUNKNOWN;
     }
 
@@ -491,7 +492,7 @@ __WaitForWork(
     if (usched_deadline_after_us(NVME_SCAN_INTERVAL_US, &deadline) != 0) {
         // A wait with no end could miss a late command, so the worker skips
         // the wait and scans at once.
-        WARNING_ONCE(nvme_worker_clock, "NVMe %u: reading the UTC clock for the worker wait failed: %i",
+        WARNING_ONCE(nvme_worker_clock, "NVMe %u: reading the monotonic clock for the worker wait failed: %i",
             controller->Device->Base.Id, errno);
         return;
     }

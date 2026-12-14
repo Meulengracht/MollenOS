@@ -62,7 +62,7 @@ RequestAbandon(
  *
  * @param context The request, sent with the program's IPC client.
  * @param request Name of the request, for the log lines.
- * @param deadline UTC time point (timespec_get) after which the wait gives up.
+ * @param deadline Absolute TIME_MONOTONIC time (timespec_get) after which the wait gives up.
  * @param pollMs Milliseconds between two checks. 0 counts as 1.
  * @return OS_EOK when the answer can be read with the request's _result
  *         function, OS_ETIMEOUT when no answer arrived before the deadline,

@@ -432,7 +432,7 @@ __update_timers(
     struct usched_wait** link;
     struct usched_wait*  wait;
 
-    timespec_get(&now, TIME_UTC);
+    timespec_get(&now, TIME_MONOTONIC);
 
     MutexLock(&scheduler->lock);
     link = &scheduler->timers;
@@ -492,7 +492,7 @@ __get_next_deadline(
     if (deadline != NULL) {
         *deadline = earliest;
     }
-    timespec_get(&now, TIME_UTC);
+    timespec_get(&now, TIME_MONOTONIC);
     errno = EWOULDBLOCK;
     return __is_before_or_equal(&earliest, &now) ? 0 : -1;
 }
@@ -520,7 +520,7 @@ __expire_syscalls_locked(
         }
 
         if (!now_read) {
-            if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+            if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
                 ERROR("__expire_syscalls_locked: failed to read the clock");
                 return;
             }

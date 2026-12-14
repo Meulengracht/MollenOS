@@ -32,7 +32,8 @@ _CODE_BEGIN
 
 /**
  * @brief Reads a clock in whole microseconds. Use OSTimeSource_MONOTONIC for
- * deadlines and timeouts, as it counts from boot and never goes backwards.
+ * deadlines and timeouts, as it counts from boot and never goes backwards. It
+ * is also the clock of every deadline that a wait takes (usched, libos).
  *
  * When the clock cannot be read, a warning is logged once and the largest
  * value read so far from the same source is returned again (zero before the

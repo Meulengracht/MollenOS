@@ -113,13 +113,6 @@ PlatformInterruptInitialize(void)
     return Arm64PlatformInterruptInitialize(counts.InterruptCount);
 }
 
-void
-InterruptSetMode(
-    int mode)
-{
-    (void)mode;
-}
-
 oserr_t
 InterruptResolve(
     _In_  InterruptDescriptor_t* interrupt,

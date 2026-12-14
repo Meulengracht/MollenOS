@@ -35,7 +35,26 @@ ScFutexWait(
     _In_ OSAsyncContext_t*    asyncContext,
     _In_ OSFutexParameters_t* parameters)
 {
-    oserr_t status;
+    OSTimestamp_t  deadlineCopy;
+    OSTimestamp_t* deadline = parameters->Deadline;
+    oserr_t        status;
+
+    // The deadline is an absolute time on the monotonic clock in user memory.
+    // It is read once, here, and a synchronous wait gets the kernel copy.
+    // A wait that can fork (asyncContext != NULL) keeps the user pointer. The
+    // forked thread goes on with a copy of this kernel stack at another
+    // address, so a pointer to deadlineCopy would point into the stack of the
+    // thread that has returned. The caller keeps its deadline until the call
+    // completes. The copy below still checks that the deadline can be read.
+    if (deadline != NULL) {
+        status = MemorySpaceCopyFromUser(&deadlineCopy, deadline, sizeof(OSTimestamp_t));
+        if (status != OS_EOK) {
+            return status;
+        }
+        if (asyncContext == NULL) {
+            deadline = &deadlineCopy;
+        }
+    }
 
     // An asynchronous wait without a wake operation can use a wait record
     // instead of a forked thread. A record has no timer. The scheduler ends it
@@ -61,7 +80,7 @@ ScFutexWait(
             parameters->Futex1,
             parameters->Count,
             parameters->Op,
-            parameters->Deadline
+            deadline
     );
 }
 

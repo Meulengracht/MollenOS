@@ -96,7 +96,8 @@ SchedulerExpediteObject(
  * @brief Blocks the currently running thread. Can return different
  * sleep-state results. SCHEDULER_SLEEP_OK or SCHEDULER_SLEEP_INTERRUPTED.
  *
- * @param[In] deadline   The deadline for which to wake up the thread.
+ * @param[In] deadline   The deadline for which to wake up the thread, an absolute time
+ *                       on the monotonic clock (SystemTimerGetMonotonicTime).
  * @return SCHEDULER_SLEEP_INTERRUPTED if a full sleep was not done, otherwise SCHEDULER_SLEEP_OK.
  */
 KERNELAPI oserr_t KERNELABI
@@ -107,7 +108,9 @@ SchedulerSleep(
  * @brief Blocks the current scheduler object, and adds it to the given blocking queue.
  *
  * @param[In] blockQueue The block queue the current scheduler object should be queued at.
- * @param[In] deadline   The deadline for which to wake up the thread.
+ * @param[In] deadline   The deadline for which to wake up the thread, an absolute time
+ *                       on the monotonic clock (SystemTimerGetMonotonicTime). NULL or
+ *                       a zero time means no deadline.
  * @return Returns OS_ETIMEOUT if the deadline has already been reached at the moment of
  *         deadline conversion. Otherwise returns OS_EOK.
  */

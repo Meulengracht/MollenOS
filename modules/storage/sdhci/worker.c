@@ -23,7 +23,6 @@
 #include <ddk/utils.h>
 #include <os/usched/job.h>
 #include <os/usched/usched.h>
-#include <errno.h>
 #include <time.h>
 
 #include "controller.h"
@@ -218,20 +217,14 @@ __SleepUntil(
 {
     SDHCIWorker_t*  worker = &controller->Worker;
     struct timespec until;
-    uint64_t        nowUs;
     bool            timed = atUs != SDHCI_WAKE_NEVER;
 
-    // The wake time is kept on the monotonic clock. The condition wait takes
-    // a UTC time, so the time left is turned into one here.
+    // The wake time is kept on the monotonic clock, which is also the clock of
+    // the condition wait, so the wake time is the deadline. A wake time that
+    // has passed ends the wait at once.
     if (timed) {
-        nowUs = DDKGetTimeUs(OSTimeSource_MONOTONIC);
-        if (usched_deadline_after_us(atUs > nowUs ? atUs - nowUs : 0, &until) != 0) {
-            // A wait with no end could miss the wake time, so the worker
-            // skips the wait and runs its next pass at once.
-            WARNING_ONCE(sdhci_worker_clock, "SDHCI %u: reading the UTC clock for the worker wait failed: errno %i",
-                controller->Device->Id, errno);
-            return;
-        }
+        until.tv_sec = (time_t)(atUs / USEC_PER_SEC);
+        until.tv_nsec = (long)((atUs % USEC_PER_SEC) * NSEC_PER_USEC);
     }
 
     usched_mtx_lock(&worker->Lock);

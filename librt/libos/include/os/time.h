@@ -24,12 +24,14 @@
 _CODE_BEGIN
 
 /**
- * @brief Puts the calling thread to sleep for the requested duration. The actual time
- * slept is not guaranteed, but will be returned in the remaining value.
+ * @brief Puts the calling thread to sleep until the deadline. The sleep can be
+ * interrupted before the deadline.
  *
- * @param deadline The UTC timestamp to sleep until.
- * @param remaining The remaining time if less time was slept than the value in timeout.
- * @return OS_EOK if the sleep was not interrupted. Otherwise returns OsInterrupted.
+ * @param deadline Absolute time on the monotonic clock (OSTimeSource_MONOTONIC)
+ *                 to sleep until.
+ * @param remaining Optional. When the sleep was interrupted, receives the time
+ *                  that was left until the deadline (zero if it had passed).
+ * @return OS_EOK if the sleep was not interrupted. Otherwise returns OS_EINTERRUPTED.
  */
 CRTDECL(oserr_t,
 OSSleep(
@@ -48,10 +50,12 @@ OSStall(
     _In_ UInteger64_t* duration));
 
 /**
- * @brief Reads the current wall clock from the kernel wallclock driver. No guarantee is made to
- * the precision of this time other than second-precision. However the value is in microseconds. The time
- * is represented in microseconds since Jaunary 1, 2020 UTC.
+ * @brief Reads a clock. OSTimeSource_MONOTONIC is the time since boot, and is
+ * the clock of every sleep and wait deadline. OSTimeSource_UTC is the date, in
+ * seconds and nanoseconds since January 1, 2000 UTC. It can jump when it is
+ * set, so it is never used for a deadline.
  *
+ * @param source The clock to read.
  * @param time Pointer to where the time will be stored.
  * @return     Returns OS_EOK if the clock was read, otherwise OsNotSupported.
  */

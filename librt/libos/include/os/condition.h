@@ -82,9 +82,10 @@ ConditionWait(
 /**
  * @brief Atomically unlocks the mutex pointed to by mutex and blocks on the
  * condition variable pointed to by cond until the thread is signalled
- * by ConditionSignal or ConditionBroadcast, or until the TIME_UTC based time point
- * pointed to by timePoint has been reached. The mutex is locked again
- * before the function returns.
+ * by ConditionSignal or ConditionBroadcast, or until the time point pointed
+ * to by timePoint has been reached. The time point is an absolute time on the
+ * monotonic clock (OSTimeSource_MONOTONIC). The mutex is locked again before
+ * the function returns.
  * @param cond Condition variable to wait on.
  * @param mutex Mutex released while waiting and reacquired before returning.
  * @param timePoint Absolute time at which the wait expires.

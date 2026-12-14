@@ -160,9 +160,9 @@ __RecoverDeviceStartup(
         );
 
         status = DmTimeFromNow((uint64_t)delay * DM_USEC_PER_SEC, &deadline);
-        if (status != TIME_UTC) {
+        if (status != TIME_MONOTONIC) {
             ERROR(
-                "__RecoverDeviceStartup: timespec_get could not read the UTC clock (%i)",
+                "__RecoverDeviceStartup: timespec_get could not read the monotonic clock (%i)",
                 status
             );
             return;

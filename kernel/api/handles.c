@@ -348,16 +348,39 @@ ScListenHandleSet(
         _In_  HandleSetWaitParameters_t* parameters,
         _Out_ int*                       numberOfEventsOut)
 {
+    OSTimestamp_t  deadlineCopy;
+    OSTimestamp_t* deadline;
+    oserr_t        status;
+
     if (!parameters || !numberOfEventsOut) {
         return OS_EINVALPARAMS;
     }
+
+    // The deadline is an absolute time on the monotonic clock in user memory.
+    // It is read once, here, and a synchronous wait gets the kernel copy.
+    // A wait that can fork (asyncContext != NULL) keeps the user pointer. The
+    // forked thread goes on with a copy of this kernel stack at another
+    // address, so a pointer to deadlineCopy would point into the stack of the
+    // thread that has returned. The caller keeps its deadline until the call
+    // completes. The copy below still checks that the deadline can be read.
+    deadline = parameters->Deadline;
+    if (deadline != NULL) {
+        status = MemorySpaceCopyFromUser(&deadlineCopy, deadline, sizeof(OSTimestamp_t));
+        if (status != OS_EOK) {
+            return status;
+        }
+        if (asyncContext == NULL) {
+            deadline = &deadlineCopy;
+        }
+    }
+    
     return WaitForHandleSet(
             handle,
             asyncContext,
             parameters->Events,
             parameters->MaxEvents,
             parameters->PollEvents,
-            parameters->Deadline,
+            deadline,
             numberOfEventsOut
     );
 }

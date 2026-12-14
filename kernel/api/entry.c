@@ -180,7 +180,7 @@ extern oserr_t ScSystemQuery(enum OSSystemQueryRequest, void*, size_t, size_t*);
 // Timing interface
 extern oserr_t ScSystemClockTick(enum OSClockSource, UInteger64_t*);
 extern oserr_t ScSystemClockFrequency(enum OSClockSource, UInteger64_t*);
-extern oserr_t ScSystemTime(enum OSTimeSource, Integer64_t*);
+extern oserr_t ScSystemTime(enum OSTimeSource, OSTimestamp_t*);
 extern oserr_t ScTimeSleep(OSTimestamp_t*, OSTimestamp_t*);
 extern oserr_t ScTimeStall(UInteger64_t*);
 

@@ -338,11 +338,11 @@ extern bool                       __usched_job_has_exit(uuid_t jobID);
  *
  * @param wait Stack data for the wait. Must stay valid until the job resumes
  *             and removes any remaining queue link.
- * @param until Optional absolute deadline (TIME_UTC). NULL means no timeout.
+ * @param until Optional absolute deadline (TIME_MONOTONIC). NULL means no timeout.
  */
 extern void
 __usched_wait_prepare(
-    _Out_ struct usched_wait*      wait,
+    _Out_ struct usched_wait*    wait,
     _In_  const struct timespec* until);
 
 /**

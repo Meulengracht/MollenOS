@@ -314,7 +314,7 @@ ProcessorWaitForOthersHalted(
             (void)__RunningOthers(1);
             return OS_ETIMEOUT;
         }
-        SystemTimerGetWallClockTime(&deadline);
+        SystemTimerGetMonotonicTime(&deadline);
         OSTimestampAddNsec(&deadline, &deadline, 10 * NSEC_PER_MSEC);
         SystemTimerStall(&deadline);
     }

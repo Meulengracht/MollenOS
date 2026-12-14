@@ -50,7 +50,10 @@ SemaphoreDestruct(
     _In_ Semaphore_t* Semaphore);
 
 /* SemaphoreWait
- * Waits for the semaphore signal with the optional time-out. */
+ * Waits until a unit of the semaphore is free and takes it. The deadline is
+ * an absolute time on the monotonic clock, or NULL to wait without one.
+ * Returns OS_EOK when a unit was taken, and OS_ETIMEOUT when the deadline
+ * passed first. No unit is taken then. */
 KERNELAPI oserr_t KERNELABI
 SemaphoreWait(
     _In_ Semaphore_t*   semaphore,

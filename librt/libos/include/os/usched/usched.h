@@ -36,7 +36,7 @@ typedef struct OSAsyncContext OSAsyncContext_t;
  * The job may resume on another unit. Called outside a job, this runs jobs
  * until the unit is idle or asked to stop.
  *
- * @param deadline Optional output for the next timer deadline (TIME_UTC).
+ * @param deadline Optional output for the next timer deadline (TIME_MONOTONIC).
  *                 Set when no jobs are ready and a timer is pending.
  * @return 0 when a job resumes. Outside a job, 0 means a timer is due and
  *         this function should be called again.
@@ -55,7 +55,7 @@ CRTDECL(void, usched_wait(void));
  * @brief Puts the calling execution unit to sleep until its scheduler is notified
  * or the deadline is reached.
  *
- * @param until Absolute deadline (TIME_UTC). NULL means no timeout.
+ * @param until Absolute deadline (TIME_MONOTONIC). NULL means no timeout.
  */
 CRTDECL(void, usched_timedwait(const struct timespec* until));
 
@@ -69,7 +69,7 @@ CRTDECL(void, usched_wait_async(void));
  * deadline passes. At the deadline the scheduler ends a wait the kernel keeps
  * without a timer (a wait record), and the call then reports OS_ETIMEOUT.
  *
- * @param deadline Absolute deadline (TIME_UTC). NULL means no timeout.
+ * @param deadline Absolute deadline (TIME_MONOTONIC). NULL means no timeout.
  */
 CRTDECL(void, usched_wait_async_until(const struct timespec* deadline));
 
@@ -83,17 +83,18 @@ CRTDECL(void, usched_wait_async_until(const struct timespec* deadline));
 CRTDECL(uuid_t, usched_notification_handle(void));
 
 /**
- * @brief Turns a delay into the absolute UTC time that usched_job_sleep,
- * usched_timedwait and usched_cnd_timedwait take. Keep deadlines that must
- * hold on the monotonic clock (DDKGetTimeUs in ddk/time.h), and use this only
- * to bound one wait. A step of the UTC clock can then make that one wait
- * shorter or longer, but never moves the deadline.
+ * @brief Turns a delay into the absolute time that usched_job_sleep,
+ * usched_timedwait, usched_cnd_timedwait and usched_mtx_timedlock take. All
+ * usched deadlines are times on the monotonic clock (TIME_MONOTONIC), the
+ * clock of DDKGetTimeUs in ddk/time.h, so a change of the wall clock never
+ * moves them.
  *
  * @param microseconds Delay from now in microseconds.
- * @param until Receives the current UTC time plus the delay.
+ * @param until Receives the current monotonic time plus the delay.
  * @return 0 on success.
  *         -1 with errno set to EINVAL if until is NULL, or to the error from
- *         timespec_get if the UTC clock cannot be read. until is unchanged then.
+ *         timespec_get if the monotonic clock cannot be read. until is
+ *         unchanged then.
  */
 CRTDECL(int, usched_deadline_after_us(uint64_t microseconds, struct timespec* until));
 

@@ -63,7 +63,7 @@ CRTDECL(void, usched_cnd_wait(struct usched_cnd* condition, struct usched_mtx* m
  *
  * @param condition The condition variable to wait for.
  * @param mutex     The mutex to unlock before blocking.
- * @param until     Absolute deadline (TIME_UTC). NULL means no timeout.
+ * @param until     Absolute deadline (TIME_MONOTONIC). NULL means no timeout.
  * @return          0 if signalled, or -1 with errno set to ETIME on timeout.
  */
 CRTDECL(int, usched_cnd_timedwait(struct usched_cnd* condition, struct usched_mtx* mutex, const struct timespec *restrict));

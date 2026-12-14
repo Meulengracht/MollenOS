@@ -52,8 +52,8 @@ __ControllerWait(
 {
     struct timespec deadline;
 
-    // usched_job_sleep takes a UTC time point, so the deadline uses the same clock.
-    if (DmTimeFromNow(DM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_UTC) {
+    // RequestWait takes a time on the monotonic clock.
+    if (DmTimeFromNow(DM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_MONOTONIC) {
         ERROR("__ControllerWait: %s could not read the clock", request);
         RequestAbandon(context, request);
         return OS_EUNKNOWN;

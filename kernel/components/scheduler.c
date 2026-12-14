@@ -376,18 +376,69 @@ SchedulerDestroyObject(
     kfree(object);
 }
 
+// A finite deadline further ahead of the monotonic clock than this (about
+// 8.5 years) is reported. A wall clock time (seconds since 2000, about
+// 8.5e8 in 2026) passed as a deadline by mistake is that far ahead.
+#define SCHEDULER_FAR_DEADLINE_SECONDS (1LL << 28)
+
+// Whether the far deadline report has been printed. It is printed once per
+// boot, as the screen of some machines is the only log output.
+enum __FarDeadlineReport {
+    __FAR_DEADLINE_NOT_REPORTED,
+    __FAR_DEADLINE_REPORTED
+};
+static _Atomic(int) g_farDeadlineReport = __FAR_DEADLINE_NOT_REPORTED;
+
+// Reports, once per boot, a finite deadline that is so far ahead that the
+// caller most likely passed a wall clock time. The deadline is used as given.
+static void
+__ReportFarDeadline(
+        _In_ SchedulerObject_t*   object,
+        _In_ const OSTimestamp_t* deadline)
+{
+    OSTimestamp_t now;
+    int           expected = __FAR_DEADLINE_NOT_REPORTED;
+
+    // The monotonic clock is never negative, so a deadline below the limit
+    // cannot be that far ahead, and the clock is read only for the rest.
+    // Seconds == INT64_MAX means "no end" on purpose: it is OS_DEADLINE_INFINITE,
+    // and the value that the C11 timed waits (librt/libc/threads/timed.c)
+    // saturate a far TIME_UTC deadline to.
+    if (deadline->Seconds <= SCHEDULER_FAR_DEADLINE_SECONDS || deadline->Seconds == INT64_MAX) {
+        return;
+    }
+
+    SystemTimerGetMonotonicTime(&now);
+    if (deadline->Seconds - now.Seconds <= SCHEDULER_FAR_DEADLINE_SECONDS) {
+        return;
+    }
+
+    if (!atomic_compare_exchange_strong(&g_farDeadlineReport, &expected, __FAR_DEADLINE_REPORTED)) {
+        return;
+    }
+    WARNING("Scheduler: thread %s waits for a deadline %lli s ahead (at %lli s on the monotonic clock), "
+            "was a wall clock time passed? Reported once per boot.",
+            GetNameOfObject(object), (long long)(deadline->Seconds - now.Seconds),
+            (long long)deadline->Seconds);
+}
+
+// Stores the deadline of a wait. Deadlines are absolute times on the
+// monotonic clock (SystemTimerGetMonotonicTime). NULL means no deadline,
+// which is stored as zero.
 static inline void
 __SetDeadline(
-        _In_ OSTimestamp_t* in,
-        _In_ OSTimestamp_t* out)
+        _In_ SchedulerObject_t* object,
+        _In_ OSTimestamp_t*     deadline)
 {
-    if (in == NULL) {
-        out->Seconds = 0;
-        out->Nanoseconds = 0;
-    } else {
-        out->Seconds = in->Seconds;
-        out->Nanoseconds = in->Nanoseconds;
+    if (deadline == NULL) {
+        object->WakeUpTime.Seconds = 0;
+        object->WakeUpTime.Nanoseconds = 0;
+        return;
     }
+
+    object->WakeUpTime.Seconds = deadline->Seconds;
+    object->WakeUpTime.Nanoseconds = deadline->Nanoseconds;
+    __ReportFarDeadline(object, &object->WakeUpTime);
 }
 
 oserr_t
@@ -407,7 +458,7 @@ SchedulerSleep(
         return OS_EOK;
     }
 
-    __SetDeadline(deadline, &object->WakeUpTime);
+    __SetDeadline(object, deadline);
     object->TimeoutReason   = OS_EOK;
     object->WaitQueueHandle = NULL;
     
@@ -438,7 +489,7 @@ SchedulerBlock(
 
     TRACE("SchedulerBlock(ns=%" PRIuIN ")", ns);
 
-    __SetDeadline(deadline, &object->WakeUpTime);
+    __SetDeadline(object, deadline);
     object->TimeoutReason   = OS_EOK;
     object->WaitQueueHandle = blockQueue;
 
@@ -732,8 +783,9 @@ SchedulerAdvance(
     assert(nextDeadlineOut != NULL);
 
     // Get current timestamp, we need it to look at sleep queue and
-    // calculate time until next boost
-    SystemTimerGetWallClockTime(&currentTime);
+    // calculate time until next boost. Deadlines are monotonic times, so a
+    // change of the wall clock never moves them.
+    SystemTimerGetMonotonicTime(&currentTime);
 
     // In one case we can skip the whole requeue etc. etc. This happens when there
     // was a sleep event before the objects time-slice is out. Adjust and continue

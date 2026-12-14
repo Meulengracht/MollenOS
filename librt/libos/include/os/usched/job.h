@@ -143,20 +143,21 @@ CRTDECL(int, usched_job_join(uuid_t jobID, int* exitCode));
 CRTDECL(int, usched_job_signal(uuid_t jobID, int signal));
 
 /**
- * @brief Sleeps the current job until the UTC-based time point has been reached.
- * @param until An UTC-based time_point that the job will sleep until.
+ * @brief Sleeps the current job until the time point has been reached.
+ * @param until Absolute time on the monotonic clock (TIME_MONOTONIC) that the
+ *              job will sleep until.
  * @return 0 If the sleep was done, -1 on any errors.
  */
 CRTDECL(int, usched_job_sleep(const struct timespec* until));
 
 /**
  * @brief Sleeps the current job for at least the given time. Other jobs run on
- * the execution unit meanwhile. The wake-up time is set on the UTC clock with
- * usched_deadline_after_us, so a step of that clock can make the sleep shorter
- * or longer.
+ * the execution unit meanwhile. The wake-up time is set on the monotonic clock
+ * with usched_deadline_after_us, so a change of the wall clock does not change
+ * the length of the sleep.
  * @param microseconds Time to sleep in microseconds.
  * @return 0 If the sleep was done.
- *         -1 If the UTC clock could not be read, consult errno. The job did not sleep.
+ *         -1 If the monotonic clock could not be read, consult errno. The job did not sleep.
  */
 CRTDECL(int, usched_job_sleep_us(uint64_t microseconds));
 

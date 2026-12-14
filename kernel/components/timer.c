@@ -26,6 +26,7 @@
 #include <debug.h>
 #include <heap.h>
 #include <machine.h>
+#include <scheduler.h>
 #include <string.h>
 
 // for time macros and length of months
@@ -127,8 +128,10 @@ static void __LinearTime(SystemTime_t* time, Integer64_t* linear)
         // do the last conversion of days to seconds and return that value as a negative
         linear->QuadPart = -((days * SECSPERDAY) + seconds);
     } else {
+        // Month counts from 0 and DayOfMonth from 1 (see SystemTime_t), so the
+        // first day of the year has 0 full days before it.
         seconds = time->Second + (time->Minute * (int)SECSPERMIN) + (time->Hour * (int)SECSPERHOUR);
-        days    = __days_before_month[isLeap][time->Month] + time->DayOfMonth;
+        days    = __days_before_month[isLeap][time->Month] + time->DayOfMonth - 1;
         for (int i = 2000; i < time->Year; i++) {
             days += DAYSPERYEAR(i);
         }
@@ -152,7 +155,10 @@ SystemWallClockRegister(
         return OS_EOOM;
     }
 
-    clock->BaseTick.QuadPart = 0;
+    // BaseTick and BaseOffset stay zero until the first sync. A leftover
+    // BaseOffset would put the time before the sync centuries ahead, and every
+    // deadline taken then would never be reached after the sync.
+    memset(clock, 0, sizeof(SystemWallClock_t));
     clock->Context = context;
     memcpy(&clock->Operations, operations, sizeof(SystemWallClockOperations_t));
 
@@ -171,14 +177,16 @@ SystemTimerGetWallClockTime(
     // Should there be no wall clock in the system, then we just
     // convert the ticks from the clock.
     if (GetMachine()->SystemTimers.WallClock == NULL) {
-        tick_t timestamp;
-        SystemTimerGetTimestamp(&timestamp);
-        time->Seconds = (int64_t)(timestamp / NSEC_PER_SEC);
-        time->Nanoseconds = (int64_t)(timestamp % NSEC_PER_SEC);
+        SystemTimerGetMonotonicTime(time);
         return;
     }
 
     clock = GetMachine()->SystemTimers.Clock;
+
+    // Open finding (2026-12-13, not fixed): BaseOffset counts ticks of the
+    // clock that was selected at the sync. A later change of the clock would
+    // subtract it from the ticks of another counter. Every change happens
+    // before the sync today (see __SelectTimerAsClock).
 
     // The wall clock and default system timer are synchronized. Which means
     // we use the BaseTick of the wall clock, and then add clock timestamp
@@ -228,6 +236,17 @@ SystemTimerGetTimestamp(
         &timestamp
     );
     *timestampOut = (timestamp.Seconds * NSEC_PER_SEC) + timestamp.Nanoseconds;
+}
+
+void
+SystemTimerGetMonotonicTime(
+    _Out_ OSTimestamp_t* time)
+{
+    tick_t timestamp;
+
+    SystemTimerGetTimestamp(&timestamp);
+    time->Seconds = (int64_t)(timestamp / NSEC_PER_SEC);
+    time->Nanoseconds = (int64_t)(timestamp % NSEC_PER_SEC);
 }
 
 void
@@ -284,7 +303,7 @@ SystemTimerStall(
 {
     OSTimestamp_t currentTime;
     do {
-        SystemTimerGetWallClockTime(&currentTime);
+        SystemTimerGetMonotonicTime(&currentTime);
     } while (OSTimestampCompare(&currentTime, deadline) == -1);
 }
 
@@ -320,6 +339,15 @@ __SynchronizeWallClockAndClocks(
           systemTime.Hour, systemTime.Minute, systemTime.Second,
           wallClock->BaseOffset.QuadPart
     );
+
+    // The wall clock jumps to the real date here. No deadline follows it:
+    // the scheduler, usched and every wait compare with the monotonic clock.
+    //
+    // Open finding (2026-12-13, not fixed): BaseOffset and BaseTick are
+    // written one after the other, without a lock. A wall clock read on
+    // another core between the two writes gets a value near zero. Only date
+    // readers see this (time(), timespec_get(TIME_UTC), the C11 timed waits
+    // when they convert their deadline). A fix needs a sequence counter.
 
     // Convert the system time to a time-point based on the epoch of January 1, 2000
     __LinearTime(&systemTime, &wallClock->BaseTick);
@@ -438,6 +466,18 @@ __SelectTimerAsClock(
 
     // Are we replacing?
     if (current) {
+        // Every deadline is a time of this clock, counted from the tick it
+        // read when it was selected (InitialTick). A new clock counts from its
+        // own first read, so the time since boot starts again near zero and
+        // every pending deadline moves that far ahead. Every change therefore
+        // happens during boot, before this core's scheduler runs and before
+        // any thread can wait. The kernel reports a change after that.
+        SystemCpuCore_t* core = CpuCoreCurrent();
+        if (core != NULL && CpuCoreScheduler(core)->Enabled) {
+            ERROR("__SelectTimerAsClock: the clock changes from %s to %s after the scheduler started, "
+                  "pending deadlines move ahead", current->Name, timer->Name);
+        }
+
         // If the current timer is IRQ based, then disable it
         if (current->Attributes & SystemTimeAttributes_IRQ && current->Operations.Enable != NULL) {
             oserr = current->Operations.Enable(current->Context, false);
@@ -564,6 +604,10 @@ SystemTimerHandleSync(void)
     }
 
     wallClock = GetMachine()->SystemTimers.WallClock;
+    if (wallClock == NULL) {
+        ERROR("SystemTimerHandleSync: called without a registered wall clock");
+        return;
+    }
 
     // Read the system time, and then read the wall-clock
     wallClock->Operations.Read(wallClock->Context, &systemTime);
@@ -577,6 +621,8 @@ SystemTimerHandleSync(void)
           wallClock->BaseOffset.QuadPart
     );
 
+    // Open finding: BaseOffset and BaseTick are written one after the other,
+    // as in __SynchronizeWallClockAndClocks.
     // Convert the system time to a time-point based on the epoch of January 1, 2000
     __LinearTime(&systemTime, &wallClock->BaseTick);
 }

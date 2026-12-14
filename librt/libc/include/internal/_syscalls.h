@@ -116,7 +116,7 @@ _CODE_END
 #define Syscall_ClockTick(Source, TickOut) (oserr_t)syscall2(76, SCPARAM(Source), SCPARAM(TickOut))
 #define Syscall_ClockFrequency(Source, FrequencyOut) (oserr_t)syscall2(77, SCPARAM(Source), SCPARAM(FrequencyOut))
 #define Syscall_Time(source, timeOut) (oserr_t)syscall2(78, SCPARAM(source), SCPARAM(timeOut))
-#define Syscall_Sleep(DurationNs, RemainingNs) (oserr_t)syscall2(79, SCPARAM(DurationNs), SCPARAM(RemainingNs))
+#define Syscall_Sleep(Deadline, RemainingOut) (oserr_t)syscall2(79, SCPARAM(Deadline), SCPARAM(RemainingOut))
 #define Syscall_Stall(DurationNs) (oserr_t)syscall1(80, SCPARAM(DurationNs))
 #define Syscall_DmaAllocate(Context, Requirements, ResultOut) (oserr_t)syscall3(81, SCPARAM(Context), SCPARAM(Requirements), SCPARAM(ResultOut))
 #define Syscall_DmaMapShm(Context, Shm, Parameters, ResultOut) (oserr_t)syscall4(82, SCPARAM(Context), SCPARAM(Shm), SCPARAM(Parameters), SCPARAM(ResultOut))

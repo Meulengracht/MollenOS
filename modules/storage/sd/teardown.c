@@ -83,7 +83,7 @@ __WaitForStopped(
     oserr_t         status = OS_EOK;
 
     if (usched_deadline_after_us(__TEARDOWN_STOP_TIMEOUT_US, &until) != 0) {
-        ERROR("SD slot %u: reading the UTC clock for the worker wait failed: errno %i", teardown->LogId, errno);
+        ERROR("SD slot %u: reading the monotonic clock for the worker wait failed: errno %i", teardown->LogId, errno);
         return OS_EUNKNOWN;
     }
 

@@ -24,6 +24,8 @@
 #include <component/timer.h>
 #include <debug.h>
 #include <machine.h>
+#include <memoryspace.h>
+#include <scheduler.h>
 #include <string.h>
 #include <threading.h>
 
@@ -83,10 +85,7 @@ ScSystemTime(
 
     switch (source) {
         case OSTimeSource_MONOTONIC:
-            tick_t timestamp;
-            SystemTimerGetTimestamp(&timestamp);
-            time->Seconds     = (int64_t)(timestamp / NSEC_PER_SEC);
-            time->Nanoseconds = (int64_t)(timestamp % NSEC_PER_SEC);
+            SystemTimerGetMonotonicTime(time);
             break;
         case OSTimeSource_THREAD:
         case OSTimeSource_PROCESS:
@@ -104,19 +103,48 @@ ScSystemTime(
 
 oserr_t
 ScTimeSleep(
-        _In_      OSTimestamp_t* deadline,
-        _Out_Opt_ OSTimestamp_t* remainingOut)
+    _In_      OSTimestamp_t* deadline,
+    _Out_Opt_ OSTimestamp_t* remainingOut)
 {
-    oserr_t oserr;
-    TRACE("ScTimeSleep(duration=0x%llx)", deadline);
+    OSTimestamp_t deadlineCopy;
+    OSTimestamp_t remaining;
+    OSTimestamp_t now;
+    oserr_t       oserr;
+    oserr_t       copyStatus;
 
-    oserr = SchedulerSleep(deadline);
-    if (oserr == OS_EINTERRUPTED && remainingOut) {
-        OSTimestamp_t now;
-        SystemTimerGetWallClockTime(&now);
-        OSTimestampSubtract(remainingOut, &now, deadline);
+    if (deadline == NULL) {
+        return OS_EINVALPARAMS;
     }
-    TRACE("ScTimeSleep returns=%u", oserr);
+
+    // The deadline is an absolute time on the monotonic clock. The scheduler
+    // keeps its own copy, so it is read from user memory once, here.
+    oserr = MemorySpaceCopyFromUser(&deadlineCopy, deadline, sizeof(OSTimestamp_t));
+    if (oserr != OS_EOK) {
+        ERROR("ScTimeSleep: reading the deadline failed: %u", oserr);
+        return oserr;
+    }
+    TRACE("ScTimeSleep(deadline=%lli:%lli)", (long long)deadlineCopy.Seconds,
+          (long long)deadlineCopy.Nanoseconds);
+
+    oserr = SchedulerSleep(&deadlineCopy);
+    if (oserr != OS_EINTERRUPTED || remainingOut == NULL) {
+        return oserr;
+    }
+
+    // Woken early: report the time left until the deadline, or zero when the
+    // deadline passed in the meantime.
+    SystemTimerGetMonotonicTime(&now);
+    if (OSTimestampCompare(&now, &deadlineCopy) >= 0) {
+        remaining.Seconds = 0;
+        remaining.Nanoseconds = 0;
+    } else {
+        OSTimestampSubtract(&remaining, &deadlineCopy, &now);
+    }
+    copyStatus = MemorySpaceCopyToUser(remainingOut, &remaining, sizeof(OSTimestamp_t));
+    if (copyStatus != OS_EOK) {
+        ERROR("ScTimeSleep: writing the remaining time failed: %u", copyStatus);
+        return copyStatus;
+    }
     return oserr;
 }
 

@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Time points that deviced waits for. A job sleeps with usched_job_sleep,
- * which takes a UTC time point, so deadlines are kept as struct timespec
- * values read with timespec_get(TIME_UTC).
+ * which takes a time on the monotonic clock, so deadlines are kept as struct
+ * timespec values read with timespec_get(TIME_MONOTONIC).
  */
 
 #ifndef __DEVICED_TIME_POINT_H__
@@ -69,15 +69,15 @@ DmTimeAddUs(
 }
 
 /**
- * @brief Read the UTC clock and move the time point a distance forward. This
+ * @brief Read the monotonic clock and move the time point a distance forward. This
  * gives the time point to sleep until, for a sleep of that distance from now.
  * The caller decides what a failed clock read means for it.
  *
  * @param microseconds Distance from now.
  * @param time Receives the time point. Holds the clock value, or is undefined,
  *             when the clock could not be read.
- * @return The result of timespec_get: TIME_UTC on success, anything else when
- *         the clock could not be read.
+ * @return The result of timespec_get: TIME_MONOTONIC on success, anything else
+ *         when the clock could not be read.
  */
 static inline int
 DmTimeFromNow(
@@ -86,8 +86,8 @@ DmTimeFromNow(
 {
     int status;
 
-    status = timespec_get(time, TIME_UTC);
-    if (status != TIME_UTC) {
+    status = timespec_get(time, TIME_MONOTONIC);
+    if (status != TIME_MONOTONIC) {
         return status;
     }
 

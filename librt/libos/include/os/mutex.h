@@ -67,7 +67,8 @@ MutexLock(
 
 /**
  * @brief Blocks the current thread until the mutex pointed to by mutex is
- * locked or until the TIME_UTC based time point pointed to by timePoint has been reached.
+ * locked or until the time point pointed to by timePoint has been reached. The
+ * time point is an absolute time on the monotonic clock (OSTimeSource_MONOTONIC).
  * @param mutex Mutex to lock.
  * @param timePoint Absolute time at which the lock attempt expires.
  * @return OS_EOK when locked; otherwise, an error code.

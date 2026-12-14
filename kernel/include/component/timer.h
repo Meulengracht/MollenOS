@@ -36,7 +36,7 @@ typedef struct SystemTime {
     int Second;     // Range 0-59
     int Minute;     // Range 0-59
     int Hour;       // Range 0-23
-    int DayOfMonth; // Range 0-31
+    int DayOfMonth; // Range 1-31
     int Month;      // Range 0-11
     int Year;
 } SystemTime_t;
@@ -164,8 +164,10 @@ KERNELAPI void KERNELABI
 SystemTimerHandleSync(void);
 
 /**
- * @brief Retrieves the current system wall clock. The wall clock is retrieved as
- * a 64 bit signed timestamp in microseconds since January 1, 2000 UTC.
+ * @brief Retrieves the current system wall clock: the date, in seconds and
+ * nanoseconds since January 1, 2000 UTC. It jumps once when it is set from
+ * the RTC, so it is never used for a deadline. Without a wall clock (AArch64)
+ * it returns the monotonic time.
  *
  * @param[In] time A pointer to where to store the time.
  */
@@ -181,6 +183,18 @@ SystemTimerGetWallClockTime(
 KERNELAPI void KERNELABI
 SystemTimerGetTimestamp(
         _Out_ tick_t* timestampOut);
+
+/**
+ * @brief Retrieves the time since boot on the monotonic clock, the clock of
+ * SystemTimerGetTimestamp. Every sleep and wait deadline, in the kernel and
+ * from user space, is an absolute time on this clock. It reads 0 until the
+ * first clock source is selected.
+ *
+ * @param[Out] time A pointer to where to store the time.
+ */
+KERNELAPI void KERNELABI
+SystemTimerGetMonotonicTime(
+        _Out_ OSTimestamp_t* time);
 
 /**
  * @brief Retrieves the system tick counter
@@ -221,8 +235,10 @@ SystemTimerGetPerformanceTick(
         _Out_ UInteger64_t* tick);
 
 /**
- * @brief Stalls the CPU until the specified UTC-based deadline has been reached.
- * @param[In] deadline The UTC-based point in time.
+ * @brief Stalls the CPU until the deadline has been reached. The CPU spins and
+ * the thread is not descheduled.
+ * @param[In] deadline Absolute time on the monotonic clock
+ *                     (SystemTimerGetMonotonicTime).
  */
 KERNELAPI void KERNELABI
 SystemTimerStall(

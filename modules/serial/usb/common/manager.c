@@ -309,7 +309,12 @@ __ControllerMonitor(
     struct timespec wakeUp;
     _CRT_UNUSED(argument);
 
-    timespec_get(&wakeUp, TIME_UTC);
+    // usched_job_sleep takes a time on the monotonic clock. Each pass adds one
+    // second to the last wake-up time, so the checks keep a steady pace.
+    if (timespec_get(&wakeUp, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        ERROR("UsbManager: reading the monotonic clock failed, controllers are not checked");
+        return;
+    }
     while (usched_is_cancelled(cancellationToken) == false) {
         wakeUp.tv_sec += 1;
         usched_job_sleep(&wakeUp);

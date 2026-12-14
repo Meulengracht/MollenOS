@@ -96,9 +96,9 @@ RequestWait(
             return OS_ECONNABORTED;
         }
 
-        // usched_job_sleep takes a UTC time point, so the deadline uses the
-        // same clock.
-        if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+        // usched_job_sleep takes a time on the monotonic clock, and so does
+        // the deadline.
+        if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
             ERROR("RequestWait: %s could not read the clock", request);
             RequestAbandon(context, request);
             return OS_EUNKNOWN;

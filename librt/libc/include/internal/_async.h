@@ -31,7 +31,7 @@
  *
  * @param status Result returned by the syscall.
  * @param async Syscall context. Must be valid when status is OS_EFORKED.
- * @param deadline Absolute UTC deadline of the wait, or NULL for none.
+ * @param deadline Absolute TIME_MONOTONIC deadline of the wait, or NULL for none.
  * @return The completed syscall status, or status if the syscall did not continue
  *         asynchronously.
  */

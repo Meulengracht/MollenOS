@@ -59,7 +59,7 @@ CRTDECL(void, usched_mtx_init(struct usched_mtx* mutex, int type));
  * mutex is available or the deadline is reached.
  *
  * @param mutex The mutex to lock.
- * @param until Absolute deadline (TIME_UTC). NULL means no timeout.
+ * @param until Absolute deadline (TIME_MONOTONIC). NULL means no timeout.
  * @return      0 if locked, or -1 with errno set to ETIME on timeout.
  */
 CRTDECL(int, usched_mtx_timedlock(struct usched_mtx* mutex, const struct timespec *restrict until));

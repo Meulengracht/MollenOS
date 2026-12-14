@@ -288,23 +288,13 @@ __WaitForWork(
     _In_ uint64_t untilNs)
 {
     struct timespec until;
-    uint64_t        now;
 
-    // The timer is kept on the monotonic clock, and the condition wait takes
-    // a UTC time, so the time left is turned into one here. Without a clock
-    // the worker runs its next step at once.
+    // The timer is kept on the monotonic clock, which is also the clock of
+    // the condition wait, so the timer is the deadline. A deadline that has
+    // passed ends the wait at once.
     if (timed) {
-        if (__Now(&now) != OS_EOK) {
-            WARNING_ONCE(v3d_worker_clock, "V3D: the worker could not read the monotonic clock");
-            return;
-        }
-        if (untilNs <= now) {
-            return;
-        }
-        if (usched_deadline_after_us((untilNs - now) / NSEC_PER_USEC, &until) != 0) {
-            WARNING_ONCE(v3d_worker_utc, "V3D: the worker could not read the UTC clock: %i", errno);
-            return;
-        }
+        until.tv_sec = (time_t)(untilNs / NSEC_PER_SEC);
+        until.tv_nsec = (long)(untilNs % NSEC_PER_SEC);
     }
 
     // The condition can return without a signal, so the request is checked

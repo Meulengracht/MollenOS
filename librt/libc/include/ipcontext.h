@@ -28,6 +28,8 @@ ipcontext(unsigned int len, IPCAddress_t* addr));
 
 /**
  * @brief Sends one IPC message from an IPC stream to the given address.
+ * @param deadline Optional TIME_MONOTONIC time at which a blocking send stops
+ *                 waiting for room. NULL waits until there is room.
  * @return 0 if the message was sent. Otherwise -1 with errno set: EBADF when
  *         iod is not open, ENOTSOCK when iod is open but is not an IPC context,
  *         or the errno of the failed send.
@@ -44,7 +46,7 @@ ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, const st
  *                that if the message is longer than this value, then the message is truncated to this
  *                length.
  * @param[In] flags Flags supported are IPC_* flags, like IPC_DONTWAIT.
- * @param[In] deadline Optional TIME_UTC time at which a blocking receive stops waiting.
+ * @param[In] deadline Optional TIME_MONOTONIC time at which a blocking receive stops waiting.
  *                     NULL waits until a message arrives.
  * @param[Out] msgContext If a message was received, then this contains the sender's address & capabilities.
  *                        This handle can then be used in conjunction with IPC_ADDRESS_HANDLE_INIT.

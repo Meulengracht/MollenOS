@@ -302,7 +302,7 @@ __DmaRecoveryJob(
             return;
         }
 
-        status = OSGetTime(OSTimeSource_UTC, &now);
+        status = OSGetTime(OSTimeSource_MONOTONIC, &now);
         if (status != OS_EOK) {
             __DmaRecoveryFailed("clock read", status);
             usched_mtx_unlock(&g_dmDmaLock);

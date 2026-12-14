@@ -52,12 +52,13 @@ __CleanupWorker(
 {
     _CRT_UNUSED(argument);
     while (!usched_is_cancelled(cancellationToken) && g_cleanupControllers.head != NULL) {
-        struct timespec wakeUp;
-        int             remaining;
-        
-        timespec_get(&wakeUp, TIME_UTC);
-        wakeUp.tv_sec++;
-        usched_job_sleep(&wakeUp);
+        int remaining;
+
+        // The sleep fails only when the monotonic clock cannot be read. The
+        // cleanup pass then runs at once.
+        if (usched_job_sleep_us(USEC_PER_SEC) != 0) {
+            WARNING_ONCE(ahci_cleanup_sleep, "AHCI: the cleanup job could not sleep: errno %i", errno);
+        }
         
         remaining = g_cleanupControllers.count;
         while (remaining-- > 0 && g_cleanupControllers.head != NULL) {

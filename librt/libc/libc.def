@@ -25,6 +25,8 @@ usched_cnd_notify_one
 usched_cnd_notify_all
 usched_cnd_wait
 usched_cnd_timedwait
+mtx_timedlock
+cnd_timedwait
 usched_rwlock_init
 usched_rwlock_r_lock
 usched_rwlock_r_unlock

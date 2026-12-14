@@ -160,15 +160,34 @@ IpcContextSendMultiple(
     _In_ OSAsyncContext_t* asyncContext)
 {
     MSContextSecurity_t*      secCtx;
+    OSTimestamp_t             deadlineCopy;
     streambuffer_rw_options_t options = {
             .flags = 0,
             .async_context = asyncContext,
             .deadline = deadline,
     };
+    oserr_t                   oserr;
     TRACE("IpcContextSendMultiple(count=%i)", messageCount);
     
     if (!messages || messageCount <= 0) {
         return OS_EINVALPARAMS;
+    }
+
+    // The deadline is an absolute time on the monotonic clock in user memory.
+    // It is read once, here, and a synchronous send gets the kernel copy.
+    // A wait that can fork (asyncContext != NULL) keeps the user pointer. The
+    // forked thread goes on with a copy of this kernel stack at another
+    // address, so a pointer to deadlineCopy would point into the stack of the
+    // thread that has returned. The caller keeps its deadline until the call
+    // completes. The copy below still checks that the deadline can be read.
+    if (deadline != NULL) {
+        oserr = MemorySpaceCopyFromUser(&deadlineCopy, deadline, sizeof(OSTimestamp_t));
+        if (oserr != OS_EOK) {
+            return oserr;
+        }
+        if (asyncContext == NULL) {
+            options.deadline = &deadlineCopy;
+        }
     }
 
     // All IPC messages must be sent from a valid security context.

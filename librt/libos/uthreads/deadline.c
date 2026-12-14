@@ -14,8 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Delay helpers for usched waits. The waits take an absolute UTC time, and
- * these turn a delay in microseconds into that time.
+ * Delay helpers for usched waits. The waits take an absolute time on the
+ * monotonic clock (TIME_MONOTONIC), and these turn a delay in microseconds
+ * into that time.
  */
 
 #include <errno.h>
@@ -37,7 +38,7 @@ usched_deadline_after_us(
     }
 
     // timespec_get sets errno when it fails.
-    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+    if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
         return -1;
     }
 

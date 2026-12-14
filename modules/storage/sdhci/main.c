@@ -487,7 +487,7 @@ __CleanupJob(
     (void)argument;
 
     while (!usched_is_cancelled(cancellationToken)) {
-        // The sleep fails only when the UTC clock cannot be read. The passes
+        // The sleep fails only when the monotonic clock cannot be read. The passes
         // then run back to back until the clock works again.
         if (usched_job_sleep_us((uint64_t)__CLEANUP_INTERVAL_S * USEC_PER_SEC) != 0) {
             WARNING_ONCE(sdhci_cleanup_sleep, "SDHCI: the cleanup job could not sleep: errno %i", errno);
