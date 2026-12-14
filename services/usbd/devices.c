@@ -511,7 +511,7 @@ __ResetPort(
     if (oserr != OS_EOK) {
         ERROR("[usb] [%u:%u] enumeration stopped at %s: %s (error %u)",
               device->Base.hub_address, device->Base.port_address, step,
-              oserr == OS_ETIMEOUT ? "no answer from the hub driver within 10 seconds" : "reset failed",
+              oserr == OS_ETIMEOUT ? "the reset did not finish in time" : "reset failed",
               oserr);
         return oserr;
     }
