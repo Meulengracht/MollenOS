@@ -248,16 +248,22 @@ VFSStorageRegisterPartition(
         _Out_ struct FileSystem** fileSystemOut);
 
 /**
- * @brief
- * @param storage
- * @param partitionIndex
- * @param sector
- * @param guid
- * @param typeHint
- * @param typeGuid
- * @param interfaceDriverID
- * @param mountPoint
- * @return
+ * @brief Registers a partition of the storage and, when a filesystem module
+ * handles its type, connects the module and mounts the partition. A partition
+ * whose type is unknown, or has no module, stays registered without a module
+ * and gets one debug line in the log.
+ * @param storage           The storage the partition is on.
+ * @param partitionIndex    Index of the partition in the partition table.
+ * @param sector            First sector of the partition.
+ * @param guid              Unique GUID of the partition (empty for MBR).
+ * @param typeHint          Filesystem type name, for example "mfs", or NULL to
+ *                          find the type from typeGuid.
+ * @param typeGuid          Partition type GUID. Used when typeHint is NULL.
+ * @param interfaceDriverID Driver to use instead of a module, or UUID_INVALID.
+ * @param mountPoint        Extra mount point, or NULL for the default mounts.
+ * @return OS_EOK when the partition is registered, also when no module
+ *         handles its type. An error when registering fails, when a module
+ *         or driver exists but fails to load or connect, or when mounting fails.
  */
 extern oserr_t
 VFSStorageRegisterAndSetupPartition(

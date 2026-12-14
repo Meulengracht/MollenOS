@@ -20,6 +20,7 @@
 #include <ctype.h>
 #include <ddk/convert.h>
 #include <ddk/utils.h>
+#include <ds/guid.h>
 #include <os/usched/job.h>
 #include <vfs/storage.h>
 #include <vfs/filesystem.h>
@@ -30,6 +31,10 @@
 
 #include <ctt_filesystem_service.h>
 #include <sys_storage_service_server.h>
+
+// Size of a GUID in text form, as guid_format writes it: 36 characters
+// (XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX) and the terminating zero.
+#define __GUID_TEXT_SIZE 37
 
 static oserr_t __StorageDestroy(struct VFSStorage* storage, unsigned int flags);
 
@@ -133,6 +138,32 @@ VFSStorageRegisterPartition(
     return OS_EOK;
 }
 
+// Logs a partition that stays registered without a filesystem module. This is
+// normal for the partitions of other operating systems, and one disk can have
+// many of them, so the line is at debug level. fsType is the type name from
+// the partition table. It is NULL when filed does not know the type GUID, and
+// then the line shows the type GUID instead.
+static void
+__LogPartitionWithoutModule(
+        _In_ struct VFSStorage* storage,
+        _In_ int                partitionIndex,
+        _In_ UInteger64_t*      sector,
+        _In_ const char*        fsType,
+        _In_ guid_t*            typeGuid)
+{
+    char typeGuidText[__GUID_TEXT_SIZE];
+
+    if (fsType != NULL) {
+        DEBUG("VFSStorageRegisterAndSetupPartition storage %s partition %i at sector %llu: no module for type %s, not mounted",
+              &storage->Stats.Serial[0], partitionIndex, (unsigned long long)sector->QuadPart, fsType);
+        return;
+    }
+
+    guid_format(typeGuid, &typeGuidText[0], sizeof(typeGuidText));
+    DEBUG("VFSStorageRegisterAndSetupPartition storage %s partition %i at sector %llu: unknown type %s, not mounted",
+          &storage->Stats.Serial[0], partitionIndex, (unsigned long long)sector->QuadPart, &typeGuidText[0]);
+}
+
 oserr_t
 VFSStorageRegisterAndSetupPartition(
         _In_ struct VFSStorage*  storage,
@@ -149,11 +180,12 @@ VFSStorageRegisterAndSetupPartition(
     struct VFSInterface* interface = NULL;
     oserr_t              oserr;
 
-    TRACE("VFSStorageRegisterFileSystem(sector=%u, type=%s)",
-          sector->u.LowPart, typeHint);
+    TRACE("VFSStorageRegisterAndSetupPartition(sector=%u, type=%s)",
+          sector->u.LowPart, typeHint != NULL ? typeHint : "none");
 
+    // Without a type hint, the type comes from the type GUID. FileSystemParseGuid
+    // returns NULL for a type GUID that filed does not know.
     if (fsType == NULL) {
-        // try to deduce from type guid
         fsType = FileSystemParseGuid(typeGuid);
     }
 
@@ -162,21 +194,38 @@ VFSStorageRegisterAndSetupPartition(
         guid, &fileSystem
     );
     if (oserr != OS_EOK) {
+        ERROR("VFSStorageRegisterAndSetupPartition failed to register storage %s partition %i: %u",
+              &storage->Stats.Serial[0], partitionIndex, oserr);
         return oserr;
     }
 
-    // Try to find a module for the filesystem type. If this returns an error
-    // it simply means we are not in a sitatuion where we can load the filesystem
-    // right now. A module may be present later, so we still register it as disconnected
+    // A partition without a module stays registered with no module connected,
+    // as a module may be present later. That is not an error, so it returns
+    // OS_EOK. An unknown type and a type without a module (OS_ENOENT) are both
+    // this case. A module that exists but fails to load is a fault, and its
+    // error is returned.
     if (interfaceDriverID == UUID_INVALID) {
+        if (fsType == NULL) {
+            __LogPartitionWithoutModule(storage, partitionIndex, sector, NULL, typeGuid);
+            return OS_EOK;
+        }
+
         oserr = VFSInterfaceLoadInternal(fsType, &interface);
+        if (oserr == OS_ENOENT) {
+            __LogPartitionWithoutModule(storage, partitionIndex, sector, fsType, typeGuid);
+            return OS_EOK;
+        }
         if (oserr != OS_EOK) {
-            WARNING("VFSStorageRegisterFileSystem no module for filesystem type %s", fsType);
+            WARNING("VFSStorageRegisterAndSetupPartition failed to load the %s module for storage %s partition %i: %u",
+                    fsType, &storage->Stats.Serial[0], partitionIndex, oserr);
+            return oserr;
         }
     } else {
         oserr = VFSInterfaceLoadDriver(interfaceDriverID, &interface);
         if (oserr != OS_EOK) {
-            WARNING("VFSStorageRegisterFileSystem no module for filesystem type %s", fsType);
+            WARNING("VFSStorageRegisterAndSetupPartition failed to load driver %u for storage %s partition %i: %u",
+                    interfaceDriverID, &storage->Stats.Serial[0], partitionIndex, oserr);
+            return oserr;
         }
     }
 
@@ -315,6 +364,36 @@ __SendUnregisterResult(
     }
 }
 
+// Logs one line for a storage after its partitions were parsed: how many
+// partitions are registered, and how many of those are mounted. A partition
+// that is not mounted has its own line from VFSStorageRegisterAndSetupPartition
+// that says why. The line is at debug level. Lock order is storage->Lock, then
+// fileSystem->Lock, as in __StorageUnmount.
+static void
+__LogPartitionSummary(
+        _In_ struct VFSStorage* storage)
+{
+    element_t* i;
+    int        partitionCount = 0;
+    int        mountedCount = 0;
+
+    usched_mtx_lock(&storage->Lock);
+    _foreach(i, &storage->Filesystems) {
+        FileSystem_t* fileSystem = (FileSystem_t*)i->value;
+
+        usched_mtx_lock(&fileSystem->Lock);
+        if (fileSystem->State == FileSystemState_MOUNTED) {
+            mountedCount++;
+        }
+        usched_mtx_unlock(&fileSystem->Lock);
+        partitionCount++;
+    }
+    usched_mtx_unlock(&storage->Lock);
+
+    DEBUG("sys_storage_register_invocation storage %s: %i partitions, %i mounted, %i not mounted",
+          &storage->Stats.Serial[0], partitionCount, mountedCount, partitionCount - mountedCount);
+}
+
 // Adds a disk and sets it up. The steps are:
 // 1. Check the arguments and create the storage object.
 // 2. List the disk, unless the driver already registered the same device ID.
@@ -429,6 +508,7 @@ void sys_storage_register_invocation(struct gracht_message* message,
         ERROR("sys_storage_register_invocation failed to parse storage for driver %u device %u: %u",
               driverId, deviceId, oserr);
     }
+    __LogPartitionSummary(storage);
 
 exit:
     // The pending check and the state change must happen under the same lock

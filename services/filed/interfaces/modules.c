@@ -204,12 +204,13 @@ VFSInterfaceLoadInternal(
 {
     struct __KnownModule* knownModule;
 	uuid_t                driverID;
-    TRACE("VFSInterfaceLoadInternal(%s)", type);
 
 	if (type == NULL || interfaceOut == NULL) {
 	    return OS_EINVALPARAMS;
 	}
+    TRACE("VFSInterfaceLoadInternal(%s)", type);
 
+    // No module handles this type. Callers treat this as normal.
     knownModule = __GetKnownModule(type);
     if (knownModule == NULL) {
         return OS_ENOENT;
@@ -222,9 +223,12 @@ VFSInterfaceLoadInternal(
     driverID = knownModule->DriverID;
     usched_mtx_unlock(&knownModule->Mutex);
 
+    // The type has a module, but its .dll was not found in g_modulePaths or
+    // the module did not report that it is ready. This is a fault, so it
+    // gets its own error code.
     if (driverID == UUID_INVALID) {
         ERROR("VFSInterfaceLoadInternal failed to load %s", type);
-        return OS_ENOENT;
+        return OS_EUNKNOWN;
     }
     return VFSInterfaceLoadDriver(driverID, interfaceOut);
 }

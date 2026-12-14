@@ -98,8 +98,12 @@ VFSInterfaceNew(
 /**
  * @brief Loads the appropriate filesystem driver for given type.
  *
- * @param type [In] The type of filesystem to load.
- * @return     A handle for the given filesystem driver.
+ * @param type         [In]  The type of filesystem to load, for example "mfs". Must not be NULL.
+ * @param interfaceOut [Out] Receives the new interface on success.
+ * @return OS_EOK on success, OS_EINVALPARAMS if type or interfaceOut is NULL,
+ *         OS_ENOENT if no module handles the type (normal, for example "fat"),
+ *         OS_EUNKNOWN if the type has a module but it could not be started,
+ *         or OS_EOOM if the interface could not be allocated.
  */
 extern oserr_t
 VFSInterfaceLoadInternal(

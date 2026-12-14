@@ -163,16 +163,21 @@ static oserr_t __SetupFileBackedStorage(
         }
     }
 
-    // Next step is to load a module or driver for the fileystem.
+    // Next step is to load a module or driver for the fileystem. Without a
+    // driver, fsType is never NULL here: the caller gave it, or the detection
+    // above found it. With a driver, fsType may be NULL, so it is not logged.
+    // The file was asked to be mounted, so a missing module fails the mount.
     if (interfaceDriverID == UUID_INVALID) {
         oserr = VFSInterfaceLoadInternal(fsType, &interface);
         if (oserr != OS_EOK) {
-            WARNING("__SetupFileBackedStorage no module for filesystem type %s", fsType);
+            WARNING("__SetupFileBackedStorage no module for filesystem type %s: %u", fsType, oserr);
+            return oserr;
         }
     } else {
         oserr = VFSInterfaceLoadDriver(interfaceDriverID, &interface);
         if (oserr != OS_EOK) {
-            WARNING("__SetupFileBackedStorage failed to register driver for %s", fsType);
+            WARNING("__SetupFileBackedStorage failed to register driver %u: %u", interfaceDriverID, oserr);
+            return oserr;
         }
     }
 

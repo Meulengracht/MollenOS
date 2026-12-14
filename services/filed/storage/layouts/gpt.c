@@ -103,8 +103,9 @@ GptEnumeratePartitionTable(
                     UUID_INVALID,
                     NULL
             );
-            // The setup logs its own warnings, for example when no module
-            // reads the filesystem. The partition stays registered.
+            // The setup logs its own lines. A partition without a module
+            // returns OS_EOK. An error here means the partition could not be
+            // set up, and the next partitions are still read.
             if (oserr != OS_EOK) {
                 TRACE("GptEnumeratePartitionTable partition %i at sector %u is not mounted: %u",
                         partitionIndex, (uint32_t)entry->StartLBA, oserr);
