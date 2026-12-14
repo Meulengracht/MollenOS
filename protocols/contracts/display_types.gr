@@ -1,0 +1,131 @@
+/**
+ * Display types
+ */
+ 
+import "../types"
+
+namespace ctt
+
+// References are local to one service instance. Zero is never a valid slot or
+// generation. DeviceGeneration changes after every service restart, so a
+// reference from an earlier instance never resolves. Reusing a session slot
+// increments its generation, so a delayed message cannot reach a new session
+// that uses the same slot.
+struct DisplaySessionRef {
+    uint64 DeviceGeneration;
+    uint32 Slot;
+    uint64 Generation;
+}
+
+// A reference to an object of one session. The service checks Type against
+// the type it stored, it never casts an object because of it.
+struct DisplayObjectRef {
+    uint32 Slot;
+    uint64 Generation;
+    uint32 Type;
+}
+
+enum DisplayObjectType {
+    IMAGE = 1
+}
+
+// The hardware a service drives. TEST is the host test backend.
+enum DisplayBackend {
+    TEST = 1,
+    BCM2711 = 2,
+    BCM2712 = 3
+}
+
+// Pixel formats. The names give the order of the bytes of one 32-bit pixel
+// from the highest bit down, as the pixel is read as a little-endian word.
+// X is a byte the scaler ignores.
+enum DisplayFormat {
+    XRGB8888 = 1,
+    ARGB8888 = 2
+}
+
+// How the pixels of an image are laid out in memory. LINEAR is rows of
+// pixels one after another, each row Stride bytes from the last.
+enum DisplayLayout {
+    LINEAR = 1
+}
+
+// Whether a monitor is plugged into an output. UNKNOWN until the service can
+// detect hot plug.
+enum DisplayOutputState {
+    CONNECTED = 1,
+    DISCONNECTED = 2,
+    UNKNOWN = 3
+}
+
+// What an output shows. OFF shows nothing. IMAGE shows one image in one mode.
+enum DisplayStateKind {
+    OFF = 1,
+    IMAGE = 2
+}
+
+// One display device.
+// CommonVersion: The version open accepts.
+// Features: Reserved, zero in version 1. A later version adds a bit here
+//           for the wait on rendering before an image is shown.
+// OutputCount: Outputs have the indexes 0 to OutputCount - 1.
+// MaxImagesPerSession: Most images one session can hold, also while scanout
+//                      still uses an image the session released.
+// MaxImageBytes: Most bytes of storage one image can have.
+// Formats: Bit N is set when the format with the value N can be used.
+// StrideAlignment: The stride of an image must be a multiple of this number
+//                  of bytes. Never zero.
+struct DisplayDeviceInfo {
+    uuid_t DeviceId;
+    uint64 DeviceGeneration;
+    uint32 CommonVersion;
+    DisplayBackend Backend;
+    uint64 Features;
+    uint32 MaxSessions;
+    uint32 OutputCount;
+    uint32 MaxImagesPerSession;
+    uint64 MaxImageBytes;
+    uint32 Formats;
+    uint32 StrideAlignment;
+}
+
+// One output, such as an HDMI port. Modes have the indexes 0 to
+// ModeCount - 1.
+struct DisplayOutputInfo {
+    DisplayOutputState State;
+    uint32 ModeCount;
+}
+
+// One mode of an output. RefreshRate is in millihertz (60 Hz is 60000).
+// Flags is zero in version 1.
+struct DisplayMode {
+    uint32 Width;
+    uint32 Height;
+    uint32 RefreshRate;
+    uint32 Flags;
+}
+
+// What a client asks for when it creates an image.
+// Stride: Bytes from the start of one row to the start of the next.
+// Offset: Bytes from the start of the storage to the first pixel.
+// The service checks: the format is in Formats, the layout is LINEAR, width
+// and height are not zero, the stride is at least width times the bytes of
+// one pixel and a multiple of StrideAlignment, and Offset plus Stride times
+// Height is at most MaxImageBytes.
+struct DisplayImageDescription {
+    DisplayFormat Format;
+    DisplayLayout Layout;
+    uint32        Width;
+    uint32        Height;
+    uint32        Stride;
+    uint64        Offset;
+}
+
+// What an output should show. For OFF, Mode and Image are zero. For IMAGE,
+// Mode is an index into the modes of the output, and Image is an image of
+// the session with the width and height of that mode.
+struct DisplayState {
+    DisplayStateKind Kind;
+    uint32           Mode;
+    DisplayObjectRef Image;
+}

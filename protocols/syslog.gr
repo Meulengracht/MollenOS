@@ -13,6 +13,12 @@ namespace sys
 service log : message {
     func report_stage(string stage, int steps) : () = 1;
     func report_progress(string progress) : () = 2;
-    func inhibit() : () = 4;
+    // Stops drawing on the screen, for a program that takes the screen over.
+    // The answer comes after a draw that was running when the call arrived
+    // has ended, and no draw starts after the answer until uninhibit. The
+    // result is OS_EOK. Messages are still kept and are shown after uninhibit.
+    func inhibit() : (oserr_t result) = 4;
+    // Starts drawing again. The next draw clears the screen and draws every
+    // line, as another program may have drawn on it.
     func uninhibit() : () = 5;
 }

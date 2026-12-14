@@ -1,0 +1,102 @@
+/**
+ * Display protocol for Vali
+ */
+ 
+import "display_types"
+
+namespace ctt
+
+/**
+ * Display contract, version 1. See docs/display-driver-design.md, section 6.
+ * The receiving transport supplies the caller identity. A session reference
+ * is no authority of its own: every call checks the caller as well. Calls are
+ * served one at a time. All outputs are zero on error.
+ *
+ * A session opened with flag bit 0 (control) may change what the outputs
+ * show. At most one control session exists at a time, and the service decides
+ * which callers may open one. A session without the flag may only call
+ * get_output and get_mode. Its other calls, close aside, return EPERMISSIONS.
+ *
+ * Version 1 shows an image as soon as the hardware can take it. The client
+ * makes sure the image is complete before it calls apply_state or present.
+ * A later version adds a wait on rendering, with a bit in Features of
+ * DisplayDeviceInfo and a version above 1 in open.
+ *
+ * Events go to the session's connection only:
+ *   presented: the hardware took the list that shows Image on Output, at
+ *              Time (monotonic clock, nanoseconds). Sequence is the number
+ *              the service gave that list. It grows by one for each list of
+ *              the output, from apply_state, present and blanking.
+ *   released:  scanout no longer reads Image, because the hardware took a
+ *              later list on every output that showed it. Only now may the
+ *              client draw into it again. A presented event is no release.
+ *   output_changed: a monitor was plugged in or out. Every session gets it.
+ */
+service display : message {
+    // Index zero describes this service's device. Other indexes return ENOENT.
+    func get_device(uint32 Index) : (oserr_t Status, DisplayDeviceInfo Info) = 1;
+
+    // Version must be CommonVersion, and Flags may only hold bit 0, otherwise
+    // ENOTSUPPORTED. A caller has one session at a time. An open with the
+    // same flags returns it again. An open with other flags returns
+    // EPROTOCOL. A control open returns EPERMISSIONS when the caller may not
+    // control the screen, and EBUSY while another session has control. A
+    // full session table returns EBUSY.
+    func open(uuid_t DeviceId, uint32 Version, uint32 Flags) : (oserr_t Status, DisplaySessionRef Session) = 2;
+
+    // Ends the session and releases its images. An image that scanout still
+    // reads keeps its storage until the hardware took a later list. When a
+    // control session ends, every output that shows one of its images is
+    // turned off. If that fails, close returns the error, and the session
+    // stays open for nothing but another close.
+    func close(DisplaySessionRef Session) : (oserr_t Status) = 3;
+
+    // Index must be below OutputCount, otherwise ENOENT.
+    func get_output(DisplaySessionRef Session, uint32 Index) : (oserr_t Status, DisplayOutputInfo Info) = 4;
+
+    // Output must be below OutputCount and Index below ModeCount, otherwise
+    // ENOENT.
+    func get_mode(DisplaySessionRef Session, uint32 Output, uint32 Index) : (oserr_t Status, DisplayMode Mode) = 5;
+
+    // The service makes the storage, never the client. The reply holds a
+    // grant token for the whole storage and its size, which can be larger
+    // than Offset plus Stride times Height. Only the caller can attach the
+    // token.
+    // An unsupported format or layout returns ENOTSUPPORTED. Another
+    // description the service does not accept returns EINVALPARAMS. A full
+    // image table returns EBUSY.
+    // CreationId is not zero and grows over successful creates of a
+    // session. Repeating a create returns the same image, token and size.
+    // A repeat with another description returns EPROTOCOL. A repeat of a
+    // released image, or an old ID that made no image, returns ENOENT.
+    func create_image(DisplaySessionRef Session, uint64 CreationId, DisplayImageDescription Description) : (oserr_t Status, DisplayObjectRef Image, grant_token Token, uint64 Size) = 6;
+
+    // The reference stops working at once. The storage stays until scanout
+    // no longer reads it. A released image gets no released event.
+    func release_image(DisplaySessionRef Session, DisplayObjectRef Image) : (oserr_t Status) = 7;
+
+    // Checks a state and changes nothing. Answers as apply_state would,
+    // except that it never returns EBUSY for a list the hardware has not
+    // taken yet and never reaches the hardware.
+    func check_state(DisplaySessionRef Session, uint32 Output, DisplayState State) : (oserr_t Status) = 8;
+
+    // Sets the mode and image of an output, or turns it off. The answer comes
+    // once the service gave the hardware the new list. A presented event
+    // follows when the hardware took it. While an earlier list of the output
+    // is not taken yet, EBUSY.
+    func apply_state(DisplaySessionRef Session, uint32 Output, DisplayState State) : (oserr_t Status) = 9;
+
+    // Shows Image on Output in the mode it already has. The answer means the
+    // request was taken, not that the image is on the screen. An output that
+    // is off returns EINVALPARAMS. While an earlier list of the output is not
+    // taken yet, EBUSY.
+    // RequestId is not zero and grows over successful presents of a session.
+    // Repeating the last present returns EOK and shows nothing more. A repeat
+    // with another output or image returns EPROTOCOL, and an older ID returns
+    // ENOENT.
+    func present(DisplaySessionRef Session, uint32 Output, DisplayObjectRef Image, uint64 RequestId) : (oserr_t Status) = 10;
+
+    event presented : (uint32 Output, DisplayObjectRef Image, uint64 Sequence, uint64 Time) = 11;
+    event released : (DisplayObjectRef Image) = 12;
+    event output_changed : (uint32 Output, DisplayOutputState State) = 13;
+}

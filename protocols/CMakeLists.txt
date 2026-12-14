@@ -1,5 +1,5 @@
 set(SERVICES  "device;file;mount;net/sys/socket;power;process;served/chef/served;session;storage;syslog/sys/log;usb")
-set(CONTRACTS "clock;driver;filesystem;gpio;graphics;graphics_v3d;input;netadapter;serial;storage;usbhost;usbhub")
+set(CONTRACTS "clock;display;driver;filesystem;gpio;graphics;graphics_v3d;input;netadapter;serial;storage;usbhost;usbhub")
 set(GENERATOR_PATH "${CMAKE_SOURCE_DIR}/librt/libgracht/generator/parser.py")
 
 # The generated files depend on the generator as well. A generator change, for
@@ -42,6 +42,9 @@ foreach(CTS ${CONTRACTS})
     if(CTS STREQUAL "graphics" OR CTS STREQUAL "graphics_v3d")
         # Both contracts import this file; changes must regenerate both bindings.
         set(CTS_EXTRA_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/contracts/graphics_types.gr)
+    elseif(CTS STREQUAL "display")
+        # The display contract imports its types from this file.
+        set(CTS_EXTRA_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/contracts/display_types.gr)
     endif()
     set(CTS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/ctt_${CTS}_service.h")
     set(CTS_CLIENT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/ctt_${CTS}_service_client.h")
