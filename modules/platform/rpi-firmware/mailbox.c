@@ -238,9 +238,10 @@ __Pause(
 
 static bool
 __DeadlinePassed(
-    _In_ uint64_t startUs)
+    _In_ uint64_t startUs,
+    _In_ uint32_t deadlineUs)
 {
-    return DDKGetTimeUs(OSTimeSource_MONOTONIC) - startUs >= RPI_MAILBOX_CALL_DEADLINE_US;
+    return DDKGetTimeUs(OSTimeSource_MONOTONIC) - startUs >= deadlineUs;
 }
 
 // Waits until MAIL1 has room, then sends the word. Nothing is sent when the
@@ -250,6 +251,7 @@ __Send(
     _In_  RpiMailbox_t* mailbox,
     _In_  uint32_t      word,
     _In_  uint64_t      startUs,
+    _In_  uint32_t      deadlineUs,
     _Out_ RpiFailure_t* failureOut)
 {
     uint32_t status;
@@ -260,7 +262,7 @@ __Send(
         if (!(status & RPI_MAILBOX_STATUS_FULL)) {
             break;
         }
-        if (__DeadlinePassed(startUs)) {
+        if (__DeadlinePassed(startUs, deadlineUs)) {
             *failureOut = (RpiFailure_t) { RpiFailureWriteDeadline, status };
             return OS_ETIMEOUT;
         }
@@ -286,6 +288,7 @@ __WaitForAnswer(
     _In_  RpiMailbox_t* mailbox,
     _In_  uint32_t      expected,
     _In_  uint64_t      startUs,
+    _In_  uint32_t      deadlineUs,
     _Out_ RpiFailure_t* failureOut)
 {
     uint32_t word;
@@ -303,7 +306,7 @@ __WaitForAnswer(
             // A late answer was taken. Look again at once, ours may be next.
             continue;
         }
-        if (__DeadlinePassed(startUs)) {
+        if (__DeadlinePassed(startUs, deadlineUs)) {
             *failureOut = (RpiFailure_t) { RpiFailureAnswerDeadline, 0 };
             return OS_ETIMEOUT;
         }
@@ -315,6 +318,7 @@ oserr_t
 RpiMailboxCall(
     _In_  RpiMailbox_t* mailbox,
     _In_  uint32_t      slot,
+    _In_  uint32_t      deadlineUs,
     _Out_ RpiFailure_t* failureOut)
 {
     uint32_t word = __SlotWord(mailbox, slot);
@@ -322,13 +326,13 @@ RpiMailboxCall(
     oserr_t  oserr;
 
     // One deadline covers both waits, so a call never takes longer than
-    // RPI_MAILBOX_CALL_DEADLINE_US plus one poll interval.
-    oserr = __Send(mailbox, word, startUs, failureOut);
+    // deadlineUs plus one poll interval.
+    oserr = __Send(mailbox, word, startUs, deadlineUs, failureOut);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
-    oserr = __WaitForAnswer(mailbox, word, startUs, failureOut);
+    oserr = __WaitForAnswer(mailbox, word, startUs, deadlineUs, failureOut);
     if (oserr != OS_EOK) {
         // The firmware has the message and may still write into the slot
         // and answer it. The slot is kept out of use until that answer has

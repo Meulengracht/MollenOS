@@ -78,6 +78,7 @@ __Call(
         &firmware->Mailbox,
         &firmware->Notes,
         request,
+        RPI_MAILBOX_CALL_DEADLINE_US,
         &failure
     );
     if (oserr != OS_EOK) {

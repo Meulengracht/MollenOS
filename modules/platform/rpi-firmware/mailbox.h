@@ -72,13 +72,23 @@
 // At most this many slots are used, one bit each in WaitingSlots.
 #define RPI_MAILBOX_MAX_SLOTS     64U
 
-// Deadline of one call, in microseconds, from the start of the call to the
-// answer. A firmware property call normally finishes well within a
-// millisecond, a clock change within a few. deviced gives each GPIO or clock
-// request PLATFORM_CONTROLLER_CALL_DEADLINE_MS (100 ms), and setting a GPIO
+// Deadline of one call that serves a GPIO or clock request, in microseconds,
+// from the start of the call to the answer. A firmware property call
+// normally finishes well within a millisecond, a clock change within a few.
+// deviced gives each GPIO or clock request
+// PLATFORM_CONTROLLER_CALL_DEADLINE_MS (100 ms), and setting a GPIO
 // direction takes two calls. Two calls of 20 ms take 40 ms, which leaves
 // 60 ms for IPC and for scheduling the driver.
 #define RPI_MAILBOX_CALL_DEADLINE_US 20000U
+
+// Deadline of one call during setup, in microseconds. No request of deviced
+// waits for setup, so the 100 ms above do not limit it. Right after boot the
+// firmware can be slow: on the Compute Module 5 it left the first call
+// without an answer for more than 20 ms in two boots, and the driver then
+// gave the device up, so no firmware clock had an owner. Linux waits one
+// second for every firmware call (rpi_firmware_transaction in
+// drivers/firmware/raspberrypi.c).
+#define RPI_MAILBOX_SETUP_DEADLINE_US 1000000U
 
 // Polling: in the first RPI_MAILBOX_BUSY_PHASE_US of a call the status is
 // read every RPI_MAILBOX_BUSY_INTERVAL_US with a busy wait, which covers a
@@ -158,7 +168,7 @@ RpiMailboxTakeSlot(
 
 /**
  * @brief Send the message in one slot to the property channel and wait for
- * its answer, within RPI_MAILBOX_CALL_DEADLINE_US.
+ * its answer, within the given deadline.
  *
  * The slot must be filled in. This issues a write barrier before the message
  * word goes to MAIL1, and a read barrier after the matching answer word was
@@ -167,6 +177,9 @@ RpiMailboxTakeSlot(
  *
  * @param mailbox Transport state.
  * @param slot Slot from RpiMailboxTakeSlot.
+ * @param deadlineUs Longest time the call may take, in microseconds, from
+ *                   its start to the answer: RPI_MAILBOX_CALL_DEADLINE_US
+ *                   for a request, RPI_MAILBOX_SETUP_DEADLINE_US in setup.
  * @param failureOut What went wrong, when the call fails.
  * @return OS_EOK when the answer for this slot came.
  *         OS_ETIMEOUT when MAIL1 stayed full (nothing was sent) or the
@@ -179,6 +192,7 @@ __EXTERN oserr_t
 RpiMailboxCall(
     _In_  RpiMailbox_t* mailbox,
     _In_  uint32_t      slot,
+    _In_  uint32_t      deadlineUs,
     _Out_ RpiFailure_t* failureOut);
 
 /**

@@ -64,7 +64,13 @@ __Call(
     request->Value[__VALUE_CLOCK] = clock;
     request->Value[__VALUE_DISABLE_TURBO] = 0;
 
-    oserr = RpiPropertyCall(&firmware->Mailbox, &firmware->Notes, request, &failure);
+    oserr = RpiPropertyCall(
+        &firmware->Mailbox,
+        &firmware->Notes,
+        request,
+        RPI_MAILBOX_CALL_DEADLINE_US,
+        &failure
+    );
     if (oserr != OS_EOK) {
         RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request->Tag, action, clock, oserr, &failure);
         return oserr;

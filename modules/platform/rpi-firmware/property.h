@@ -169,6 +169,9 @@ RpiPropertyRead(
  * @param mailbox Transport state.
  * @param notes Notes written so far, for the short answer line.
  * @param request Request in, answer out.
+ * @param deadlineUs Longest time the call may take, in microseconds:
+ *                   RPI_MAILBOX_CALL_DEADLINE_US for a GPIO or clock
+ *                   request, RPI_MAILBOX_SETUP_DEADLINE_US in setup.
  * @param failureOut What went wrong, when this fails.
  * @return OS_EOK, or an error from RpiMailboxTakeSlot, RpiMailboxCall or
  *         RpiPropertyRead.
@@ -178,6 +181,7 @@ RpiPropertyCall(
     _In_  RpiMailbox_t*         mailbox,
     _In_  RpiLogNotes_t*        notes,
     _In_  RpiPropertyRequest_t* request,
+    _In_  uint32_t              deadlineUs,
     _Out_ RpiFailure_t*         failureOut);
 
 #endif //!__RPI_FIRMWARE_PROPERTY_H__

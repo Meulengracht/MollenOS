@@ -117,12 +117,21 @@ firmware's `CallLock`.
 
 ### Deadline and polling
 
-Each call has 20 ms (`RPI_MAILBOX_CALL_DEADLINE_US`) from its start to the
-answer, both waits together. A property call normally takes well under a
-millisecond, and a few milliseconds for a clock change. deviced gives each
-request 100 ms (`DM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO
-direction takes two calls, so the worst case is 40 ms and 60 ms are left for
-IPC and scheduling.
+Each call that serves a GPIO or clock request has 20 ms
+(`RPI_MAILBOX_CALL_DEADLINE_US`) from its start to the answer, both waits
+together. A property call normally takes well under a millisecond, and a few
+milliseconds for a clock change. deviced gives each request 100 ms
+(`DM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO direction takes two
+calls, so the worst case is 40 ms and 60 ms are left for IPC and scheduling.
+
+The calls of setup (step 6 above) have one second each
+(`RPI_MAILBOX_SETUP_DEADLINE_US`). No request of deviced waits for setup, so
+the 100 ms do not limit them. Right after boot the firmware can be slow: on
+the Compute Module 5 the first call got no answer within 20 ms in two boots
+(2026-12-13 and 2026-12-14). The driver then gave the device up, no firmware
+clock had an owner, and the V3D module and the scaler never started. Linux
+waits one second for every firmware call (`rpi_firmware_transaction` in
+`drivers/firmware/raspberrypi.c`).
 
 The status is read every 10 us with a busy wait for the first 1 ms of a call.
 After that the job sleeps 1 ms between reads, so a slow firmware does not hold
@@ -263,6 +272,10 @@ Only real hardware can show:
 - What the firmware answers to switching a clock off, see the NOTICE line
   "answered state ... after switching it off".
 - That clock changes and GPIO changes finish within the 20 ms deadline.
+- How long the firmware can leave the first call of a boot unanswered. One
+  second is Linux's value. The two slow boots only show that it was more
+  than 20 ms, and that the answer was there when the cleanup job looked
+  about one second later.
 - Whether setting a level on an input line fails, as the GPIO contract says.
   The driver sends it as Linux does and reports what the firmware answers.
 

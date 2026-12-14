@@ -110,6 +110,7 @@ RpiPropertyCall(
     _In_  RpiMailbox_t*         mailbox,
     _In_  RpiLogNotes_t*        notes,
     _In_  RpiPropertyRequest_t* request,
+    _In_  uint32_t              deadlineUs,
     _Out_ RpiFailure_t*         failureOut)
 {
     uint32_t slot;
@@ -122,7 +123,7 @@ RpiPropertyCall(
     }
 
     RpiPropertyWrite(data, request);
-    oserr = RpiMailboxCall(mailbox, slot, failureOut);
+    oserr = RpiMailboxCall(mailbox, slot, deadlineUs, failureOut);
     if (oserr != OS_EOK) {
         return oserr;
     }

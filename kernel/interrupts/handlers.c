@@ -124,7 +124,7 @@ TxuMessageSend(
     if (!Asynchronous) {
         OSTimestamp_t deadline;
         int           tries = 100;
-        SystemTimerGetWallClockTime(&deadline);
+        SystemTimerGetMonotonicTime(&deadline);
         do {
             OSTimestampAddNsec(&deadline, &deadline, 10 * NSEC_PER_MSEC);
             SystemTimerStall(&deadline);

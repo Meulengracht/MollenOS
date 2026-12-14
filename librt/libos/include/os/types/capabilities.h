@@ -46,13 +46,18 @@ typedef enum Capabilities {
     CAPABILITY_BOOT_VIDEO                = 0x00000100U,
     // Grant the capability to turn the machine off or reset it with the
     // power system call (SystemPower). Only the power service holds it.
-    CAPABILITY_POWER_CONTROL             = 0x00000200U
+    CAPABILITY_POWER_CONTROL             = 0x00000200U,
+    // Grant the capability to resolve interrupt controllers and line sources
+    // for devices, and to create, bind and attach bus handlers. Resolving a
+    // PCI function can make the kernel create a controller for it. Only the
+    // device manager holds it. Includes CAPABILITY_INTERRUPT_CONTROL.
+    CAPABILITY_INTERRUPT_HOST            = (0x00000400U | CAPABILITY_INTERRUPT_CONTROL)
 } Capabilities_t;
 
 // All defined capability bits. Unknown bits must not become latent privileges.
 #define CAPABILITY_ALL (CAPABILITY_GRANT_CAPABILITY | CAPABILITY_FIRMWARE_ACCESS | \
     CAPABILITY_RAMDISK_ACCESS | CAPABILITY_DEVICEIO_MANAGEMENT | \
-    CAPABILITY_INTERRUPT_CONTROL | CAPABILITY_MEMORYSPACE_MANAGEMENT | \
+    CAPABILITY_INTERRUPT_HOST | CAPABILITY_MEMORYSPACE_MANAGEMENT | \
     CAPABILITY_SYSLOG_READ | CAPABILITY_BOOT_VIDEO | CAPABILITY_POWER_CONTROL)
 
 #endif //!__OS_TYPES_CAPABILITIES_H__

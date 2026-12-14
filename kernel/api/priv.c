@@ -37,7 +37,7 @@
 #include <capabilities.h>
 #include <debug.h>
 #include <deviceio.h>
-#include <firmware.h>
+#include <firmware/firmware.h>
 #include <handles/handle.h>
 #include <heap.h>
 #include <interrupts/interrupts.h>
@@ -68,7 +68,9 @@ ScInterruptMessageControllerResolve(
         return OS_EINVALPARAMS;
     }
 
-    status = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);
+    // Resolving a PCI function can create its controller, so only the device
+    // manager may ask. A driver gets the controller ID from the bus.
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -103,7 +105,8 @@ ScInterruptLineSourceResolve(
         return OS_EINVALPARAMS;
     }
 
-    status = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);
+    // The bus resolves the source of a device. A driver gets it from the bus.
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -678,20 +681,10 @@ ScMapRamdisk(
     return OS_EOK;
 }
 
-static oserr_t
-__VerifyInterruptPrivileges(void)
-{
-    oserr_t status;
-
-    // Bus handlers run in the kernel, just like device fast handlers. The bus
-    // also attaches groups for other processes, so it needs device-management
-    // permission and must identify the driver that requested the attachment.
-    status = CapabilityVerify(CAPABILITY_INTERRUPT_CONTROL);
-    if (status != OS_EOK) {
-        return status;
-    }
-    return CapabilityVerify(CAPABILITY_DEVICEIO_MANAGEMENT);
-}
+// The bus calls below check CAPABILITY_INTERRUPT_HOST, which only the device
+// manager holds. Bus handlers run in the kernel, like the fast handlers of
+// devices. The bus also attaches groups for other processes, and names the
+// driver that asked for each attachment.
 
 oserr_t
 ScInterruptBusHandlerCreate(
@@ -704,7 +697,7 @@ ScInterruptBusHandlerCreate(
         return OS_EINVALPARAMS;
     }
 
-    status = __VerifyInterruptPrivileges();
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -736,7 +729,7 @@ ScInterruptBusHandlerBind(
         return OS_EINVALPARAMS;
     }
 
-    status = __VerifyInterruptPrivileges();
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -768,7 +761,7 @@ ScInterruptBusHandlerRelease(
 {
     oserr_t status;
 
-    status = __VerifyInterruptPrivileges();
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -791,7 +784,7 @@ ScInterruptBusAttach(
     if (userRequest == NULL) {
         return OS_EINVALPARAMS;
     }
-    status = __VerifyInterruptPrivileges();
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -846,7 +839,7 @@ ScInterruptBusStatus(
 {
     oserr_t status;
 
-    status = __VerifyInterruptPrivileges();
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }
@@ -864,7 +857,7 @@ ScInterruptBusClose(
 {
     oserr_t status;
 
-    status = __VerifyInterruptPrivileges();
+    status = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);
     if (status != OS_EOK) {
         return status;
     }

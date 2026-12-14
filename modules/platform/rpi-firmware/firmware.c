@@ -156,7 +156,8 @@ __FirmwareRefusedTag(
 
 // Runs one information request. CallLock must be held. Returns OS_ENOENT,
 // after one NOTICE line, when an optional request was refused by the
-// firmware. Every other failure is logged as an error and returned.
+// firmware. Every other failure is logged as an error and returned. These
+// requests only run in setup, so each one gets the setup deadline.
 static oserr_t
 __QueryWords(
     _In_  RpiFirmware_t*   firmware,
@@ -174,7 +175,13 @@ __QueryWords(
     request.ValueWords = words;
     request.AnswerWords = words;
     
-    oserr = RpiPropertyCall(&firmware->Mailbox, &firmware->Notes, &request, &failure);
+    oserr = RpiPropertyCall(
+        &firmware->Mailbox,
+        &firmware->Notes,
+        &request,
+        RPI_MAILBOX_SETUP_DEADLINE_US,
+        &failure
+    );
     if (oserr != OS_EOK) {
         if (need == __QueryOptional && __FirmwareRefusedTag(&failure)) {
             NOTICE("RPI-FW %u: the firmware does not answer %s (tag 0x%08x, %s 0x%x), going on without it",
