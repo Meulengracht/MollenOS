@@ -16,21 +16,17 @@
  *
  * MMU-500 stage-2 address spaces and DMA mappings.
  * The shared page table builder, with the Arm stage 2 format, allocates,
- * writes, and frees the 4 KiB page-table tree. This module ties each space to a hardware context bank,
- * tracks mapping phases, and runs VMID-scoped TLB invalidations around updates.
+ * writes, and frees the 4 KiB page-table tree. This module ties each space to
+ * a hardware context bank. The shared mapping steps (dma/iommu/mapping.c)
+ * install and remove mappings, and this module gives them the MMU-500 parts:
+ * the wait for an earlier global TLB sync, the global fault check and the
+ * VMID TLB invalidation.
  */
 
 #include "private.h"
 #include <debug.h>
 #include <heap.h>
 #include <string.h>
-
-// Context passed to page-table write and clear loops so each 4 KiB page step
-// checks the caller's deadline and unit health.
-typedef struct SMMU500TablePoll {
-    SMMU500Unit_t*            Unit;
-    const DMAIOMMUDeadline_t* Deadline;
-} SMMU500TablePoll_t;
 
 // Record a permanent unit failure when space or mapping accounting breaks.
 static oserr_t
@@ -170,6 +166,66 @@ SMMU500SpaceDestroy(
     kfree(space);
 }
 
+// Waits for an earlier global TLB sync. The unit has one sync for all its
+// context banks, so table entries only change once the sync before is done.
+static oserr_t
+__MappingWaitReady(
+    _In_ void*                     spaceContext,
+    _In_ const DMAIOMMUDeadline_t* deadline)
+{
+    SMMU500Space_t* space = spaceContext;
+
+    return SMMU500SyncWait(space->Unit, deadline);
+}
+
+// Checks the global fault status before each leaf entry is written.
+static oserr_t
+__MappingCheck(
+    _In_ void* spaceContext)
+{
+    SMMU500Space_t* space = spaceContext;
+
+    return SMMU500FaultCheck(space->Unit);
+}
+
+// Runs the VMID TLB invalidation of the space. For a new invalidation the sync
+// record is reset to ticket 0 first. SMMU500SyncRun then submits it and waits,
+// or only waits when an earlier call gave it a ticket.
+static oserr_t
+__MappingInvalidate(
+    _In_ void*                                 spaceContext,
+    _In_ void*                                 invalidation,
+    _In_ enum DMAIOMMUTableMappingInvalidation start,
+    _In_ const DMAIOMMUDeadline_t*             deadline)
+{
+    SMMU500Space_t* space = spaceContext;
+    SMMU500Sync_t*  sync = invalidation;
+
+    if (start == DMAIOMMUTableMappingInvalidationNew) {
+        SMMU500SyncPrepare(sync, SMMU500SyncVMID, __SMMU500SpaceVMID(space));
+    }
+    return SMMU500SyncRun(space->Unit, sync, deadline);
+}
+
+// A sync counts as waiting once it has a ticket. The ticket stays set after
+// the sync finished, and SMMU500SyncRun then returns at once for it.
+static bool
+__MappingIsWaiting(
+    _In_ const void* invalidation)
+{
+    const SMMU500Sync_t* sync = invalidation;
+
+    return sync->Ticket != 0;
+}
+
+// The MMU-500 parts of the shared mapping steps.
+static const DMAIOMMUTableMappingOps_t g_mappingOps = {
+    .WaitReady = __MappingWaitReady,
+    .Check = __MappingCheck,
+    .Invalidate = __MappingInvalidate,
+    .IsWaiting = __MappingIsWaiting
+};
+
 oserr_t
 SMMU500MappingPrepare(
     _In_    void*                          spaceContext,
@@ -194,12 +250,12 @@ SMMU500MappingPrepare(
     status = DMAIOMMUPageTableMappingReserve(
         &space->Table,
         config,
-        &mapping->Stage2
+        &mapping->Base.Table
     );
     if (status != OS_EOK) {
         // Keep the mapping record alive if spare pages could not be returned to
         // the control pool. That condition fails the unit and keeps RAM pinned.
-        if (!DMAIOMMUPageTableMappingHoldsPages(&mapping->Stage2)) {
+        if (!DMAIOMMUPageTableMappingHoldsPages(&mapping->Base.Table)) {
             kfree(mapping);
         }
         return status;
@@ -208,37 +264,7 @@ SMMU500MappingPrepare(
     *mappingOut = mapping;
     TRACE("SMMU500MappingPrepare: bank %u, device address %llx, length %llx, %u spare pages",
           space->Bank, config->DeviceAddress, config->Length,
-          (uint32_t)mapping->Stage2.SparePages.count);
-    return OS_EOK;
-}
-
-// Per-page poll used while installing entries: check timeout and stop early if
-// the unit encountered a fault.
-static oserr_t
-__PollWrite(
-    _In_ void* context)
-{
-    const SMMU500TablePoll_t* poll = context;
-
-    if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
-        WARNING("__PollWrite: page-table write timed out at %llx", poll->Unit->Description.RegisterBase);
-        return OS_ETIMEOUT;
-    }
-    return SMMU500FaultCheck(poll->Unit);
-}
-
-// Per-page poll used while removing entries: check timeout only, ignoring unit
-// faults so callers can still tear down mappings after a client fault.
-static oserr_t
-__PollClear(
-    _In_ void* context)
-{
-    const SMMU500TablePoll_t* poll = context;
-
-    if (DMAIOMMUDeadlineExpired(poll->Deadline)) {
-        WARNING("__PollClear: page-table clear timed out at %llx", poll->Unit->Description.RegisterBase);
-        return OS_ETIMEOUT;
-    }
+          (uint32_t)mapping->Base.Table.SparePages.count);
     return OS_EOK;
 }
 
@@ -248,86 +274,24 @@ SMMU500MappingInstall(
     _In_ void*    mappingContext,
     _In_ uint64_t timeoutNs)
 {
-    SMMU500Space_t*    space = spaceContext;
-    SMMU500Mapping_t*  mapping = mappingContext;
-    DMAIOMMUDeadline_t deadline;
-    SMMU500TablePoll_t poll;
-    oserr_t            status;
+    SMMU500Space_t*   space = spaceContext;
+    SMMU500Mapping_t* mapping = mappingContext;
+    oserr_t           status;
 
-    if (mapping->Phase != SMMU500MappingPrepared) {
-        WARNING("SMMU500MappingInstall: mapping of bank %u is in phase %u",
-                space->Bank, (uint32_t)mapping->Phase);
-        return OS_EBUSY;
-    }
-
-    mapping->Phase = SMMU500MappingInstalling;
-
-    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Wait for any earlier global sync before modifying page tables.
-    status = SMMU500SyncWait(space->Unit, &deadline);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    poll.Unit = space->Unit;
-    poll.Deadline = &deadline;
-
-    status = DMAIOMMUPageTableWriteLeaves(
+    status = DMAIOMMUTableMappingInstall(
         &space->Table,
-        &mapping->Stage2,
-        __PollWrite,
-        &poll
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Flush CPU writes and invalidate stale TLB entries for this space's VMID
-    // before reporting the mapping live.
-    __SMMU500Barrier();
-    SMMU500SyncPrepare(&mapping->Sync, SMMU500SyncVMID, __SMMU500SpaceVMID(space));
-    
-    status = SMMU500SyncRun(space->Unit, &mapping->Sync, &deadline);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    mapping->Phase = SMMU500MappingInstalled;
-    TRACE("SMMU500MappingInstall: bank %u, device address %llx, %llu bytes",
-          space->Bank, mapping->Stage2.Config->DeviceAddress, mapping->Stage2.InstalledBytes);
-    return OS_EOK;
-}
-
-// Clear all written page-table leaf entries and prepare the VMID TLB
-// invalidation. If clearing times out, InstalledBytes stays updated so the
-// next SMMU500MappingRemove call picks up from the remaining pages.
-static oserr_t
-__ClearMapping(
-    _In_ SMMU500Space_t*           space,
-    _In_ SMMU500Mapping_t*         mapping,
-    _In_ const DMAIOMMUDeadline_t* deadline)
-{
-    SMMU500TablePoll_t poll;
-    oserr_t            status;
-
-    poll.Unit = space->Unit;
-    poll.Deadline = deadline;
-
-    status = DMAIOMMUPageTableClearLeaves(&space->Table, &mapping->Stage2, __PollClear, &poll);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    __SMMU500Barrier();
-    SMMU500SyncPrepare(
+        &mapping->Base,
+        &g_mappingOps,
+        space,
         &mapping->Sync,
-        SMMU500SyncVMID,
-        __SMMU500SpaceVMID(space)
+        timeoutNs
     );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    TRACE("SMMU500MappingInstall: bank %u, device address %llx, %llu bytes",
+          space->Bank, mapping->Base.Table.Config->DeviceAddress, mapping->Base.Table.InstalledBytes);
     return OS_EOK;
 }
 
@@ -337,61 +301,23 @@ SMMU500MappingRemove(
     _In_ void*    mappingContext,
     _In_ uint64_t timeoutNs)
 {
-    SMMU500Space_t*    space = spaceContext;
-    SMMU500Mapping_t*  mapping = mappingContext;
-    DMAIOMMUDeadline_t deadline;
-    oserr_t            status;
+    SMMU500Space_t*   space = spaceContext;
+    SMMU500Mapping_t* mapping = mappingContext;
+    oserr_t           status;
 
-    if (mapping->Phase == SMMU500MappingRemoved) {
-        return OS_EOK;
-    }
-
-    status = DMAIOMMUDeadlineBegin(timeoutNs, &deadline);
+    status = DMAIOMMUTableMappingRemove(
+        &space->Table,
+        &mapping->Base,
+        &g_mappingOps,
+        space,
+        &mapping->Sync,
+        timeoutNs
+    );
     if (status != OS_EOK) {
         return status;
     }
 
-    status = SMMU500SyncWait(space->Unit, &deadline);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Sequence removal in three resumable stages: finish any install TLB sync
-    // that timed out earlier, clear all leaf entries, then wait for a VMID TLB
-    // sync so hardware cannot read stale translations after pages are freed.
-    if (mapping->Phase < SMMU500MappingWaitInstall) {
-        mapping->Phase = SMMU500MappingWaitInstall;
-    }
-
-    if (mapping->Phase == SMMU500MappingWaitInstall) {
-        if (mapping->Sync.Ticket != 0) {
-            status = SMMU500SyncRun(
-                space->Unit,
-                &mapping->Sync,
-                &deadline
-            );
-            if (status != OS_EOK) {
-                return status;
-            }
-        }
-        mapping->Phase = SMMU500MappingClearLeaves;
-    }
-
-    if (mapping->Phase == SMMU500MappingClearLeaves) {
-        status = __ClearMapping(space, mapping, &deadline);
-        if (status != OS_EOK) {
-            return status;
-        }
-        mapping->Phase = SMMU500MappingInvalidate;
-    }
-
-    status = SMMU500SyncRun(space->Unit, &mapping->Sync, &deadline);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    mapping->Phase = SMMU500MappingRemoved;
-    TRACE("SMMU500MappingRemove: bank %u, device address %llx", space->Bank, mapping->Stage2.Config->DeviceAddress);
+    TRACE("SMMU500MappingRemove: bank %u, device address %llx", space->Bank, mapping->Base.Table.Config->DeviceAddress);
     return OS_EOK;
 }
 
@@ -404,19 +330,21 @@ SMMU500MappingDestroy(
     SMMU500Mapping_t* mapping = mappingContext;
     oserr_t           status;
 
-    if (space->Unit->Base.CompletionUnreliable ||
-        (mapping->Phase != SMMU500MappingPrepared && mapping->Phase != SMMU500MappingRemoved)) {
-        ERROR("SMMU500MappingDestroy: mapping of bank %u at %llx is still installed, phase %u",
-              space->Bank, space->Unit->Description.RegisterBase, (uint32_t)mapping->Phase);
+    // Once completion is unreliable the unit may still walk the table pages of
+    // this mapping, whatever its phase, so they must never go back to the pool.
+    if (space->Unit->Base.CompletionUnreliable) {
+        ERROR("SMMU500MappingDestroy: mapping of bank %u at %llx is kept, unit completion is unreliable, phase %u",
+              space->Bank, space->Unit->Description.RegisterBase, (uint32_t)mapping->Base.Phase);
         __TableFailure(space->Unit, "SMMU500MappingDestroy", "live mapping destruction", OS_EBUSY);
         return;
     }
 
-    status = DMAIOMMUPageTableMappingRelease(
-        &space->Table,
-        &mapping->Stage2
-    );
+    // The shared step refuses a mapping that is not prepared or removed and
+    // fails the unit. In both error cases the record must stay allocated.
+    status = DMAIOMMUTableMappingDestroy(&space->Table, &mapping->Base);
     if (status != OS_EOK) {
+        ERROR("SMMU500MappingDestroy: keeping the mapping record of bank %u at %llx: %u",
+              space->Bank, space->Unit->Description.RegisterBase, status);
         return;
     }
     kfree(mapping);

@@ -608,6 +608,78 @@ detach:
 }
 
 /**
+ * @brief Choose the CPU cache policy of storage that a context's device shares.
+ *
+ * A device that does not see the CPU cache gets uncached storage, so neither
+ * side needs cache work for each use. A device that sees the CPU cache gets
+ * ordinary cached storage, which is the case on x86 and on coherent Arm
+ * machines. A context behind an IOMMU carries the policy of its domain, which
+ * describes the device's accesses the same way. SHMDeviceCacheUnknown never
+ * reaches a context, because such a context cannot be opened. It is refused
+ * here all the same, since guessing could give a device cached memory it
+ * cannot see.
+ */
+static oserr_t
+__StorageCachePolicy(
+    _In_  const struct SHMDeviceContext* context,
+    _Out_ enum SHMCpuCachePolicy*        cpuCacheOut)
+{
+    switch (context->CachePolicy) {
+        case SHMDeviceCacheNonCoherent: {
+            *cpuCacheOut = SHMCpuCacheUncached;
+        } break;
+
+        case SHMDeviceCacheCoherent: {
+            *cpuCacheOut = SHMCpuCacheCached;
+        } break;
+
+        default: {
+            WARNING("__StorageCachePolicy: context %p has cache policy %u, no storage policy fits",
+                    context, (unsigned int)context->CachePolicy);
+            return OS_ENOTSUPPORTED;
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+SHMDeviceCreateStorage(
+    _In_  SHMDeviceOperation_t*    operation,
+    _In_  struct SHMDeviceContext* context,
+    _In_  size_t                   size,
+    _Out_ SHMHandle_t*             bufferOut)
+{
+    enum SHMCpuCachePolicy cpuCache;
+    oserr_t                status;
+
+    if (context == NULL || bufferOut == NULL || size == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    // The Submit token proves that the context is bound and its binding still
+    // accepts new work. It is the only permission check for this memory.
+    if (!SHMDeviceOperationIsValid(operation, context, NULL, SHMDeviceOperationSubmit)) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = __StorageCachePolicy(context, &cpuCache);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = SHMCreateStorage(size, cpuCache, bufferOut);
+    if (status != OS_EOK) {
+        ERROR("SHMDeviceCreateStorage: SHMCreateStorage context %p, size %zu, policy %u failed: %u",
+              context, size, (unsigned int)cpuCache, status);
+        return status;
+    }
+
+    TRACE("SHMDeviceCreateStorage: context %p, buffer %u, size %zu, policy %u",
+          context, bufferOut->ID, size, (unsigned int)cpuCache);
+    return OS_EOK;
+}
+
+/**
  * @brief Run a cache operation on the physical bytes of a range in a mapping.
  *
  * Offsets are relative to the start of the mapping, but cache operations need

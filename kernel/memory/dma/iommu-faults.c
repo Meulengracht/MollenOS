@@ -274,10 +274,9 @@ __FaultWorker(
     _CRT_UNUSED(argument);
 
     for (;;) {
-        // SchedulerSleep takes a wall-clock deadline. If the wall clock jumps
-        // forward during a sleep, for example when the boot-time clock sync
-        // finishes, that sleep only ends early.
-        SystemTimerGetWallClockTime(&deadline);
+        // SchedulerSleep takes a deadline on the monotonic clock, which a
+        // change of the wall clock does not move.
+        SystemTimerGetMonotonicTime(&deadline);
         OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
 
         // OS_EOK: the thread slept until the deadline. OS_EINTERRUPTED: the

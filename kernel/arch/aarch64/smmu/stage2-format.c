@@ -34,18 +34,25 @@ __EncodeTable(
 }
 
 // Page descriptor for one 4 KiB page. Every page gets the access flag (so the
-// first access does not fault), execute never, and outer-shareable
-// write-back memory. Read and write permission follow direction, as described
-// at EncodeLeaf in page-table.h.
+// first access does not fault), execute never and outer shareability. A RAM
+// page is write-back memory, and a device register page is Device-nGnRE
+// memory. Read and write permission follow direction, as described at
+// EncodeLeaf in page-table.h.
 static uint64_t
 __EncodeLeaf(
-    _In_ uint64_t          pageAddress,
-    _In_ enum DMADirection direction)
+    _In_ uint64_t              pageAddress,
+    _In_ enum DMADirection     direction,
+    _In_ enum DMAIOMMUPageKind kind)
 {
     uint64_t attributes;
 
     attributes = ARM_SMMU_S2_PAGE | ARM_SMMU_S2_ACCESS_FLAG | ARM_SMMU_S2_EXECUTE_NEVER |
-                 ARM_SMMU_S2_NORMAL_WRITE_BACK | ARM_SMMU_S2_OUTER_SHAREABLE;
+                 ARM_SMMU_S2_OUTER_SHAREABLE;
+    if (kind == DMAIOMMUPageDeviceRegister) {
+        attributes |= ARM_SMMU_S2_DEVICE_NGNRE;
+    } else {
+        attributes |= ARM_SMMU_S2_NORMAL_WRITE_BACK;
+    }
     if (direction != DMAFromDevice) {
         attributes |= ARM_SMMU_S2_READ;
     }

@@ -21,11 +21,27 @@ if (VALI_BUILD_FEATURE_ACPI)
     list(APPEND X86_ACPI_SOURCES components/acpi.c components/acpi-pci.c)
 endif ()
 
+# The x86 IOMMU code is built for AMD64 only.
+# i386 keeps the stub hooks in components/iommu.c.
+set(X86_IOMMU_SOURCES)
+if ("${VALI_ARCH}" STREQUAL "amd64")
+    list(APPEND X86_IOMMU_SOURCES
+        iommu/dmar.c
+        iommu/vtd/context.c
+        iommu/vtd/fault.c
+        iommu/vtd/queue.c
+        iommu/vtd/table.c
+        iommu/vtd/unit.c
+    )
+endif ()
+
 add_kernel_library(vali-x86 ""
         ${X86_ACPI_SOURCES}
+        ${X86_IOMMU_SOURCES}
         ${CMAKE_BINARY_DIR}/smp_trampoline.c
         components/cmos.c
         components/cpu.c
+        components/device.c
         components/io.c
         components/iommu.c
         components/memory.c
@@ -43,6 +59,7 @@ add_kernel_library(vali-x86 ""
 
         interrupts/api.c
         interrupts/exceptions.c
+        interrupts/gsiv.c
         interrupts/init.c
         interrupts/apic/apichandlers.c
         interrupts/apic/apichelpers.c

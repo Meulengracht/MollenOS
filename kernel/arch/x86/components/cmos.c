@@ -178,8 +178,9 @@ __ReadSystemTime(
         }
     }
 
-    // Correct the 0 indexed values
-    systemTime->DayOfMonth++;
+    // The RTC counts the month from 1 and the day of the month from 1.
+    // SystemTime_t counts the month from 0 and keeps the day as it is.
+    systemTime->Month--;
 
     if (century != 0) {
         systemTime->Year += century * 100;

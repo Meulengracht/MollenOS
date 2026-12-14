@@ -69,6 +69,8 @@
  * Devices never get execute permission. direction decides the rest:
  * DMAToDevice (the device reads memory) allows reads only, DMAFromDevice (the
  * device writes memory) allows writes only, and DMABidirectional allows both.
+ * kind decides the memory type of the page: cached normal memory for
+ * DMAIOMMUPageRam, uncached device memory for DMAIOMMUPageDeviceRegister.
  *
  * IsTable returns true when entry, found at depth level, links a next table.
  * GetAddress returns the physical address of the table that entry links.
@@ -79,7 +81,7 @@
 typedef struct DMAIOMMUPageTableFormat {
     unsigned int Levels;
     uint64_t     (*EncodeTable)(uint64_t tableAddress, unsigned int level);
-    uint64_t     (*EncodeLeaf)(uint64_t pageAddress, enum DMADirection direction);
+    uint64_t     (*EncodeLeaf)(uint64_t pageAddress, enum DMADirection direction, enum DMAIOMMUPageKind kind);
     bool         (*IsTable)(uint64_t entry, unsigned int level);
     uint64_t     (*GetAddress)(uint64_t entry);
 } DMAIOMMUPageTableFormat_t;
@@ -212,7 +214,7 @@ DMAIOMMUPageTableDestroy(
  *
  * Hold the unit mutex and pass a zeroed mapping record. Keep config valid and
  * unchanged until DMAIOMMUPageTableMappingRelease returns. Checks alignment,
- * address limits, transfer direction and the physical extents first. Then
+ * address limits, transfer direction, page kind and the physical extents first. Then
  * reserves enough 4 KiB table pages for the worst case, where none of the
  * tables below the root exist yet. Later writes move pages from SparePages
  * into the table and never allocate.
@@ -311,5 +313,34 @@ DMAIOMMUPageTableClearLeaves(
     _In_ DMAIOMMUPageTableMapping_t* mapping,
     _In_ DMAIOMMUPageTablePoll_t     poll,
     _In_ void*                       pollContext);
+
+/**
+ * @brief Reads the leaf entry for deviceAddress without changing the table.
+ *
+ * Hold the unit mutex. Walks the CPU's view of the tables from Root down to
+ * the leaf table and returns the leaf entry as the format wrote it. It
+ * allocates nothing, writes and links nothing, calls neither Barrier nor
+ * Flush, and never marks the unit failed. A backend uses it to tell a missing
+ * mapping from a missing permission when it reads its fault records.
+ *
+ * *entryOut is DMA_IOMMU_PAGE_TABLE_EMPTY when no leaf is installed: the leaf
+ * entry is empty, or an entry on the way is empty because no table was ever
+ * linked there.
+ *
+ * @param table         Page table of the DMA address space.
+ * @param deviceAddress Device address to look up. Only its page is used.
+ * @param entryOut      Receives the leaf entry. Set to
+ *                      DMA_IOMMU_PAGE_TABLE_EMPTY on every error.
+ * @return OS_EOK when the walk reached the leaf or an empty entry on the way,
+ *         OS_EINVALPARAMS when deviceAddress is above the unit's AddressLimit,
+ *         or OS_EUNKNOWN when an entry on the way is neither empty nor a link
+ *         to a table inside the table memory pool. That damage is logged, and
+ *         the unit is not marked failed.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAIOMMUPageTableReadLeaf(
+    _In_  const DMAIOMMUPageTable_t* table,
+    _In_  uint64_t                   deviceAddress,
+    _Out_ uint64_t*                  entryOut);
 
 #endif //!__DMA_IOMMU_PAGE_TABLE_H__

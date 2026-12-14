@@ -152,21 +152,48 @@ ArmSMMUResolvePci(
  * @brief Looks up every SMMU requester ID for a named non-PCI ACPI device.
  *
  * absolutePath must be a null-terminated ACPI namespace path starting with
- * '\\' (for example "\\_SB.ETH0") and must match the firmware node name
- * exactly. Keep discovery alive during the lookup. All of the device's IDs are
- * returned together, never a partial list.
+ * '\\' (for example "\\_SB.ETH0"). Short name segments may be written with
+ * or without their '_' padding ("\\_SB.ETH0" and "\\_SB_.ETH0" are the same
+ * device), as both paths are padded before they are compared
+ * (AcpiPathNormalize). Keep discovery alive during the lookup. All of the
+ * device's IDs are returned together, never a partial list.
  *
  * @param discovery    Active discovery table.
  * @param absolutePath Exact absolute ACPI path of the device.
  * @param routeOut     Receives the resolved SMMU route on success.
  * @return Same statuses as ArmSMMUResolvePci, plus OS_EINVALPARAMS when
- *         absolutePath does not start with '\\'. Targeting multiple SMMUs or
+ *         absolutePath is not a valid absolute path or is longer than
+ *         ACPI_PATH_NORMALIZED_MAX once padded. Targeting multiple SMMUs or
  *         exceeding DMA_MANAGER_MAX_ATTACHMENTS IDs returns OS_ENOTSUPPORTED.
  */
 KERNELABI oserr_t KERNELAPI
 ArmSMMUResolveAcpiDevice(
     _In_  const ArmSMMUDiscovery_t* discovery,
     _In_  const char*               absolutePath,
+    _Out_ ArmSMMUDeviceRoute_t*      routeOut);
+
+/**
+ * @brief Looks up the SMMU requester IDs of a named non-PCI ACPI device on
+ * one unit only.
+ *
+ * A device may map its stream IDs to several SMMU units, which
+ * ArmSMMUResolveAcpiDevice refuses. This call collects the IDs that go to
+ * unitIndex, so a caller can check each unit on its own. Every mapping of the
+ * device must still be valid, including the ones to other units.
+ *
+ * @param discovery    Active discovery table.
+ * @param absolutePath Absolute ACPI path, as for ArmSMMUResolveAcpiDevice.
+ * @param unitIndex    Zero-based unit index below ArmSMMUGetUnitCount.
+ * @param routeOut     Receives the IDs on that unit on success.
+ * @return OS_EOK on success, OS_ENOENT when the device is unknown or maps no
+ *         ID to the unit, OS_EINVALPARAMS for a bad argument, or the error of
+ *         an unusable mapping. Failure leaves routeOut unchanged.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUResolveAcpiDeviceOnUnit(
+    _In_  const ArmSMMUDiscovery_t* discovery,
+    _In_  const char*               absolutePath,
+    _In_  uint32_t                  unitIndex,
     _Out_ ArmSMMUDeviceRoute_t*      routeOut);
 
 /**

@@ -196,7 +196,7 @@ StartApplicationCore(
         return;
     }
 
-    SystemTimerGetWallClockTime(&deadline);
+    SystemTimerGetMonotonicTime(&deadline);
     OSTimestampAddNsec(&deadline, &deadline, 10 * NSEC_PER_MSEC);
     SystemTimerStall(&deadline);
     // ApicPerformIPI(Core->Id, 0); is needed on older cpus, but not supported on newer.
@@ -211,7 +211,7 @@ StartApplicationCore(
     // Wait - check if it booted, give it 10ms
     // If it didn't boot then send another SIPI, and wait for completion.
     timeout = 10;
-    SystemTimerGetWallClockTime(&deadline);
+    SystemTimerGetMonotonicTime(&deadline);
     while (!(CpuCoreState(core) & CpuStateRunning) && timeout--) {
         OSTimestampAddNsec(&deadline, &deadline, NSEC_PER_MSEC);
         SystemTimerStall(&deadline);
@@ -227,7 +227,7 @@ StartApplicationCore(
 
     // Wait for the core to complete startup, giving it a longer timeout.
     timeout = 1000;
-    SystemTimerGetWallClockTime(&deadline);
+    SystemTimerGetMonotonicTime(&deadline);
     while (!(CpuCoreState(core) & CpuStateRunning) && timeout--) {
         OSTimestampAddNsec(&deadline, &deadline, NSEC_PER_MSEC);
         SystemTimerStall(&deadline);

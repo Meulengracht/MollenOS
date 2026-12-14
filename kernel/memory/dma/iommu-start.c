@@ -119,13 +119,10 @@ DMAIOMMUStartWait(void)
             return OS_ETIMEOUT;
         }
 
-        // FutexWait takes a wall-clock deadline. The wall clock jumps forward
-        // when the boot-time clock sync finishes, so a fresh deadline is built
-        // from the monotonic time that is left on every pass. A jump during a
-        // sleep then only ends that sleep early, and the next pass sleeps for
-        // the rest.
-        SystemTimerGetWallClockTime(&deadline);
-        OSTimestampAddNsec(&deadline, &deadline, (int64_t)(DMA_IOMMU_START_TIMEOUT_NS - elapsed));
+        // FutexWait takes a deadline on the monotonic clock, the clock that
+        // g_startTimestamp was read from.
+        deadline.Seconds = (int64_t)((g_startTimestamp + DMA_IOMMU_START_TIMEOUT_NS) / NSEC_PER_SEC);
+        deadline.Nanoseconds = (int64_t)((g_startTimestamp + DMA_IOMMU_START_TIMEOUT_NS) % NSEC_PER_SEC);
 
         // Flags 0 selects the shared futex that DMAIOMMUStartFinish wakes.
         status = FutexWait(
@@ -140,8 +137,8 @@ DMAIOMMUStartWait(void)
         );
 
         // OS_EOK: woken. OS_EINTERRUPTED: the state changed before this thread
-        // could sleep. OS_ETIMEOUT: the wall-clock deadline passed. Each of these
-        // goes back to reading the state and the monotonic time.
+        // could sleep. OS_ETIMEOUT: the deadline passed. Each of these goes
+        // back to reading the state and the monotonic time.
         if (status != OS_EOK && status != OS_EINTERRUPTED && status != OS_ETIMEOUT) {
             ERROR("DMAIOMMUStartWait: waiting for unit start failed: %u", status);
             return status;

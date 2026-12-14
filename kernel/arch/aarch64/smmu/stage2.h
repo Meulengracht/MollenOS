@@ -70,6 +70,16 @@
 #define ARM_SMMU_S2_NORMAL_UNCACHED   (5ULL << 2)
 #define ARM_SMMU_S2_NORMAL_WRITE_BACK (15ULL << 2)
 
+// Device memory for a page of device registers, such as an interrupt
+// controller's doorbell. In the memory type field (bits [5:2]), an upper half
+// of 0 selects device memory and the lower half selects how strict it is. A
+// lower half of 1 is Device-nGnRE: writes are not
+// gathered into one, not reordered, and the bus may acknowledge a write before
+// it reaches the device. Linux maps MMIO pages of a domain the same way
+// (ARM_LPAE_PTE_MEMATTR_DEV in io-pgtable-arm.c). The bus treats device memory
+// as outer shareable whatever the shareability bits hold.
+#define ARM_SMMU_S2_DEVICE_NGNRE      (1ULL << 2)
+
 // Bit 54 blocks instruction fetches from device-mapped pages. On hardware with
 // extended execute-never support, bits [54:53] act as a two-bit field where
 // binary 10 denies execution at all privilege levels (setting bit 53 as well

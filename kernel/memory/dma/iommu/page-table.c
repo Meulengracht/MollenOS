@@ -234,8 +234,8 @@ __ValidateExtent(
     return OS_EOK;
 }
 
-// Checks the mapping's device address range, transfer direction, and physical
-// extents before any table pages are reserved.
+// Checks the mapping's device address range, transfer direction, page kind
+// and physical extents before any table pages are reserved.
 static oserr_t
 __ValidateMapping(
     _In_ const DMAIOMMUPageTable_t*     table,
@@ -270,6 +270,11 @@ __ValidateMapping(
     if (config->Direction != DMAToDevice && config->Direction != DMAFromDevice &&
         config->Direction != DMABidirectional) {
         WARNING("__ValidateMapping: invalid direction %u", (uint32_t)config->Direction);
+        return OS_EINVALPARAMS;
+    }
+
+    if (config->Kind != DMAIOMMUPageRam && config->Kind != DMAIOMMUPageDeviceRegister) {
+        WARNING("__ValidateMapping: invalid page kind %u", (uint32_t)config->Kind);
         return OS_EINVALPARAMS;
     }
 
@@ -473,8 +478,10 @@ __LinkSparePage(
 
 // Decodes the entry found at depth level into the CPU virtual address of the
 // next table, checking that the entry links a table inside the unit's pool.
+// A damaged entry is logged and returns OS_EUNKNOWN. The caller decides
+// whether that fails the unit.
 static oserr_t
-__FollowTableEntry(
+__DecodeTableEntry(
     _In_  const DMAIOMMUPageTable_t* table,
     _In_  uint64_t                   entry,
     _In_  unsigned int               level,
@@ -486,26 +493,44 @@ __FollowTableEntry(
     uint64_t                         offset;
 
     if (!unit->Format->IsTable(entry, level)) {
-        ERROR("__FollowTableEntry: entry %llx at %llx is not a table",
+        ERROR("__DecodeTableEntry: entry %llx at %llx is not a table",
               (unsigned long long)entry, (unsigned long long)unit->UnitAddress);
-        return __FailTable(table, OS_EUNKNOWN);
+        return OS_EUNKNOWN;
     }
 
     physical = unit->Format->GetAddress(entry);
     if (physical < memory->Allocation.PhysicalBase) {
-        ERROR("__FollowTableEntry: table %llx is below the arena at %llx",
+        ERROR("__DecodeTableEntry: table %llx is below the arena at %llx",
               (unsigned long long)physical, (unsigned long long)unit->UnitAddress);
-        return __FailTable(table, OS_EUNKNOWN);
+        return OS_EUNKNOWN;
     }
 
     offset = physical - memory->Allocation.PhysicalBase;
     if (offset > memory->Allocation.Length - DMA_IOMMU_PAGE_SIZE) {
-        ERROR("__FollowTableEntry: table %llx is above the arena at %llx",
+        ERROR("__DecodeTableEntry: table %llx is above the arena at %llx",
               (unsigned long long)physical, (unsigned long long)unit->UnitAddress);
-        return __FailTable(table, OS_EUNKNOWN);
+        return OS_EUNKNOWN;
     }
 
     *tableOut = (volatile uint64_t*)(memory->Mapping + offset);
+    return OS_EOK;
+}
+
+// Like __DecodeTableEntry, but a damaged entry fails the unit. The calls that
+// write and clear leaves use it, as they cannot go on with a damaged table.
+static oserr_t
+__FollowTableEntry(
+    _In_  const DMAIOMMUPageTable_t* table,
+    _In_  uint64_t                   entry,
+    _In_  unsigned int               level,
+    _Out_ volatile uint64_t**        tableOut)
+{
+    oserr_t status;
+
+    status = __DecodeTableEntry(table, entry, level, tableOut);
+    if (status != OS_EOK) {
+        return __FailTable(table, status);
+    }
     return OS_EOK;
 }
 
@@ -582,7 +607,11 @@ DMAIOMMUPageTableWriteLeaves(
                 return OS_EEXISTS;
             }
 
-            *leaf = format->EncodeLeaf(config->Extents[index].Address + extentOffset, config->Direction);
+            *leaf = format->EncodeLeaf(
+                config->Extents[index].Address + extentOffset,
+                config->Direction,
+                config->Kind
+            );
             __FlushEntries(table, leaf, sizeof(*leaf));
             mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;
         }
@@ -618,5 +647,43 @@ DMAIOMMUPageTableClearLeaves(
         __FlushEntries(table, leaf, sizeof(*leaf));
         mapping->InstalledBytes -= DMA_IOMMU_PAGE_SIZE;
     }
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUPageTableReadLeaf(
+    _In_  const DMAIOMMUPageTable_t* table,
+    _In_  uint64_t                   deviceAddress,
+    _Out_ uint64_t*                  entryOut)
+{
+    const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    volatile uint64_t*               current = table->Root.VirtualAddress;
+    uint64_t                         entry;
+    unsigned int                     level;
+    oserr_t                          status;
+
+    *entryOut = DMA_IOMMU_PAGE_TABLE_EMPTY;
+    if (deviceAddress > unit->AddressLimit) {
+        WARNING("DMAIOMMUPageTableReadLeaf: device address %llx is above the address limit %llx at %llx",
+                (unsigned long long)deviceAddress, (unsigned long long)unit->AddressLimit,
+                (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    // Walk from the root to the leaf table. An empty entry on the way means
+    // no table was ever linked for this address, so no leaf is installed.
+    for (level = 0; level + 1U < unit->Format->Levels; level++) {
+        entry = current[(deviceAddress >> __LevelShift(unit->Format, level)) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+        if (entry == DMA_IOMMU_PAGE_TABLE_EMPTY) {
+            return OS_EOK;
+        }
+
+        status = __DecodeTableEntry(table, entry, level, &current);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    *entryOut = current[(deviceAddress >> DMA_IOMMU_PAGE_SHIFT) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
     return OS_EOK;
 }
