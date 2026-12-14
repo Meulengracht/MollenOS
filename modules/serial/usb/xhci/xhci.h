@@ -61,6 +61,10 @@ PACKED_ATYPESTRUCT(volatile, XhciCapabilityRegisters, {
     reg32_t  HccParams2;
 });
 
+// The first 32-bit capability register holds CAPLENGTH in bits 7:0 and
+// HCIVERSION in bits 31:16 (0x0120 is xHCI 1.20).
+#define XHCI_CAPLENGTH(n)                ((n) & 0xFF)
+#define XHCI_HCIVERSION(n)               (((n) >> 16) & 0xFFFF)
 #define XHCI_HCSPARAMS1_MAXSLOTS(n)      ((n) & 0xFF)
 #define XHCI_HCSPARAMS1_MAXINTRS(n)      (((n) >> 8) & 0x7FF)
 #define XHCI_HCSPARAMS1_MAXPORTS(n)      (((n) >> 24) & 0xFF)

@@ -27,6 +27,7 @@
 #define DWC3_GSNPSID_OFFSET       0x120U
 #define DWC3_GSNPSID_MASK         0xffff0000U
 #define DWC3_GSNPSID_VALUE        0x55330000U
+#define DWC3_GCTL_OFFSET          0x110U
 #define DWC3_GHWPARAMS0_OFFSET    0x140U
 #define DWC3_GHWPARAMS0_MODE_MASK 0x3U
 #define DWC3_GHWPARAMS0_MODE_HOST 1U
@@ -170,6 +171,37 @@ Dwc3Prepare(
     }
 
     *length = DWC3_XHCI_LENGTH;
+    return OS_EOK;
+}
+
+oserr_t
+Dwc3LogIdentity(
+    _In_ uuid_t      deviceId,
+    _In_ DeviceIo_t* registers)
+{
+    uint32_t identity;
+    uint32_t control;
+
+    if (registers->Type != DeviceIoMemoryBased ||
+        registers->Access.Memory.Length < DWC3_GLOBAL_BASE + DWC3_GLOBAL_LENGTH) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Two reads, no write. GSNPSID names the core and its release (0x5533 is
+    // DWC_usb3, 0x3331 DWC_usb31, 0x3332 DWC_usb32 in the upper half), and
+    // GCTL bits 13:12 (PRTCAPDIR) say whether firmware left it in host mode.
+    identity = (uint32_t)DeviceIoRead(
+        registers,
+        DWC3_GLOBAL_BASE + DWC3_GSNPSID_OFFSET,
+        4
+    );
+    control = (uint32_t)DeviceIoRead(
+        registers,
+        DWC3_GLOBAL_BASE + DWC3_GCTL_OFFSET,
+        4
+    );
+    DEBUG("XHCI %u: DWC3 core GSNPSID 0x%08x, GCTL 0x%08x (read only, as firmware left them)",
+          deviceId, identity, control);
     return OS_EOK;
 }
 

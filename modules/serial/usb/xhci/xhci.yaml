@@ -12,3 +12,7 @@ driver:
   type:
     - class: 0xC0003
     - subclass: 0x300000
+
+  acpi-ids:
+    - PNP0D10
+    - PNP0D15

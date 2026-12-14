@@ -56,6 +56,22 @@ Dwc3Prepare(
     _Out_   size_t*                       length);
 
 /**
+ * @brief Read the DWC3 identity (GSNPSID) and the global control register
+ * (GCTL) once and log them in one debug line. Writes nothing and refuses
+ * nothing because of the values. It is meant for a DWC3 core that firmware
+ * set up and that the driver runs as a plain xHCI controller.
+ * @param deviceId Device ID used in the log line.
+ * @param registers Mapped register window of the whole core.
+ * @return OS_EOK when the registers were read, or OS_ENOTSUPPORTED when the
+ *         window is not memory or too short to hold the DWC3 global registers.
+ *         Nothing is read then.
+ */
+extern oserr_t
+Dwc3LogIdentity(
+    _In_ uuid_t      deviceId,
+    _In_ DeviceIo_t* registers);
+
+/**
  * @brief Restore changed wrapper settings after xHCI and its interrupts stop.
  * @param integration State whose mapping and provider activation remain live.
  * @return IO status; failure leaves state intact and requires retry before unmapping.
