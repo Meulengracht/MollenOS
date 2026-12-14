@@ -434,7 +434,17 @@ __VerifyCSWStatus(
         return USBTRANSFERCODE_INVALID;
     }
 
-    // Sanitize status
+    // Status 1 (command failed) is not a transport fault. It is how the
+    // device reports CHECK CONDITION, for example a unit attention after a
+    // reset or a drive without a medium. The device holds sense data that
+    // tells why. Nothing is logged here: the caller sees the failure with
+    // the status block (CSW) still in device->StatusBlock, and must send
+    // REQUEST SENSE next to read and clear the sense data.
+    if (csw->Status == MSD_CSW_FAIL) {
+        return USBTRANSFERCODE_INVALID;
+    }
+
+    // Any other value is not defined by the bulk-only specification
     if (csw->Status != MSD_CSW_OK) {
         ERROR("CSW: Status is invalid: 0x%x", csw->Status);
         return USBTRANSFERCODE_INVALID;
@@ -490,7 +500,7 @@ __SendCommand(
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         ERROR("Failed to send the CBW command, transfer-code %u/%u", oserr, transferCode);
         if (transferCode == USBTRANSFERCODE_STALL) {
-            ERROR("Performing a recovery-reset on device.");
+            TRACE("__SendCommand: performing a recovery-reset on the device");
             if (__ResetRecovery(device, BULK_RESET_ALL) != OS_EOK) {
                 ERROR("Failed to reset device, it is now unusable.");
             }
@@ -532,17 +542,19 @@ __ReadData(
             &transferCode,
             bytesRead
     );
-    // Sanitize for any transport errors
-    // The host shall accept the data received.
-    // The host shall clear the Bulk-In pipe.
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
+    // A STALL in the data stage is how the device ends a command early, for
+    // example when it fails the command (CHECK CONDITION). It is not logged
+    // here. The host shall accept the data received and clear the Bulk-In
+    // pipe. The caller then reads the status block (CSW), which tells how the
+    // command ended. __ResetRecovery logs its own failure, and the failure is
+    // passed on.
+    if (oserr == OS_EOK && transferCode == USBTRANSFERCODE_STALL) {
+        TRACE("__ReadData: data stage stalled, clearing bulk-in");
+        oserr = __ResetRecovery(device, BULK_RESET_IN);
+    } else if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         ERROR("Data-stage failed with status %u/%u, cleaning up bulk-in", oserr, transferCode);
-        if (transferCode == USBTRANSFERCODE_STALL) {
-            __ResetRecovery(device, BULK_RESET_IN);
-        } else {
-            // Fatal error
-            __ResetRecovery(device, BULK_RESET_ALL);
-        }
+        // Fatal error
+        __ResetRecovery(device, BULK_RESET_ALL);
     }
     *transferCodeOut = transferCode;
     return oserr;
@@ -585,16 +597,17 @@ __WriteData(
         return oserr;
     }
 
-    // Sanitize for any transport errors
-    // The host shall accept the data received.
-    // The host shall clear the Bulk-In pipe.
-    if (transferCode != USBTRANSFERCODE_SUCCESS) {
+    // A STALL in the data stage is how the device ends a command early. It
+    // is not logged here. The host shall clear the Bulk-Out pipe, and the
+    // caller then reads the status block (CSW), which tells how the command
+    // ended. __ResetRecovery logs its own failure, and the failure is passed
+    // on.
+    if (transferCode == USBTRANSFERCODE_STALL) {
+        TRACE("__WriteData: data stage stalled, clearing bulk-out");
+        oserr = __ResetRecovery(device, BULK_RESET_OUT);
+    } else if (transferCode != USBTRANSFERCODE_SUCCESS) {
         ERROR("Data-stage failed with status %u/%u, cleaning up bulk-out", oserr, transferCode);
-        if (transferCode == USBTRANSFERCODE_STALL) {
-            __ResetRecovery(device, BULK_RESET_OUT);
-        } else {
-            __ResetRecovery(device, BULK_RESET_ALL);
-        }
+        __ResetRecovery(device, BULK_RESET_ALL);
     }
     *transferCodeOut = transferCode;
     return oserr;

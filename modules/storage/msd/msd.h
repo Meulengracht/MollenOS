@@ -158,7 +158,10 @@ typedef struct MSDDevice {
  * @brief Creates and initializes a USB mass storage device.
  *
  * @param usbDevice USB device with its interface and endpoint descriptors.
- * @return The initialized device, or NULL on failure.
+ * @return The initialized device, or NULL on failure. On failure usbDevice
+ *         is freed, nothing is registered with filed, and the reason has
+ *         been logged. A drive without a medium is logged only at debug
+ *         level (see MSDDeviceStart).
  */
 extern MSDDevice_t*
 MSDDeviceCreate(
@@ -183,7 +186,7 @@ MSDDeviceRegisterStorage(
  *
  * @param msdDevice Device to destroy.
  * @param reason Why the disk is removed. SYS_STORAGE_UNREGISTER_REASON_DISK_GONE
- *               when the device was detached or did not start, and
+ *               when the device was detached, and
  *               SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING when the driver
  *               unloads with the device still attached.
  * @return OS_EOK on success.
@@ -206,8 +209,16 @@ MSDDeviceInitialize(
 /**
  * @brief Waits for the disk to become ready and reads its capabilities.
  *
+ * Sends INQUIRY, then TEST UNIT READY (bulk-only) or REQUEST SENSE (CB and
+ * CBI) until the unit is ready, then READ CAPACITY. After a command fails,
+ * the sense data decides: a unit attention is tried again at once, a unit
+ * that is becoming ready is tried again after 100 ms (30 tries in all), and
+ * a drive without a medium ends the start. A start prints at most one
+ * warning or error line, and nothing for a try that is followed by another.
+ *
  * @param device Device with its transport operations and command buffers ready.
- * @return OS_EOK on success, or an error from device setup.
+ * @return OS_EOK on success. OS_ENOENT when the drive has no medium, which is
+ *         logged only at debug level. Any other error has been logged once.
  */
 extern oserr_t
 MSDDeviceStart(

@@ -81,7 +81,6 @@ void ctt_driver_register_device_invocation(struct gracht_message* message, const
 {
     UsbDevice_t* usbDevice;
     MSDDevice_t* msdDevice;
-    uuid_t       deviceId;
 
     usbDevice = (UsbDevice_t*)from_sys_device(device);
     if (usbDevice == NULL) {
@@ -89,13 +88,11 @@ void ctt_driver_register_device_invocation(struct gracht_message* message, const
         return;
     }
 
-    // MSDDeviceCreate may free usbDevice when it fails, 
-    // so keep the ID for the log.
-    deviceId  = usbDevice->Base.Id;
-
+    // MSDDeviceCreate frees usbDevice and logs why when it fails. A drive
+    // without a medium is not a fault and is logged only at debug level, so
+    // nothing is logged here.
     msdDevice = MSDDeviceCreate(usbDevice);
     if (msdDevice == NULL) {
-        ERROR("ctt_driver_register_device_invocation failed to create MSD device %u", deviceId);
         return;
     }
 

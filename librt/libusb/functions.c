@@ -558,13 +558,22 @@ ParseConfigurationDescriptor(
             usb_interface_descriptor_t* interface = (usb_interface_descriptor_t*)pointer;
             currentInterface = &configuration->interfaces[interface->NumInterface];
             
-            // Grow the settings array if this alternate setting does not fit.
+            // Grow the settings array of this interface if the alternate setting
+            // does not fit. Many SuperSpeed storage devices have a second setting
+            // for UAS. The new settings start empty, so freeing them is safe.
             if ((interface->AlternativeSetting + 1) > currentInterface->settings_count) {
-                int newCount = interface->AlternativeSetting + 1;
-                configuration->interfaces[i].settings_count = newCount;
-                configuration->interfaces[i].settings = realloc(
-                    configuration->interfaces[i].settings, newCount * 
-                        sizeof(usb_device_interface_setting_t));
+                usb_device_interface_setting_t* settings;
+                int                             newCount = interface->AlternativeSetting + 1;
+
+                settings = realloc(currentInterface->settings,
+                    newCount * sizeof(usb_device_interface_setting_t));
+                if (!settings) {
+                    return;
+                }
+                memset(&settings[currentInterface->settings_count], 0,
+                    (newCount - currentInterface->settings_count) * sizeof(usb_device_interface_setting_t));
+                currentInterface->settings       = settings;
+                currentInterface->settings_count = newCount;
             }
             
             currentSetting = &currentInterface->settings[interface->AlternativeSetting];

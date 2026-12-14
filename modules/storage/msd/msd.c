@@ -218,6 +218,39 @@ __GetDeviceConfiguration(
     UsbFreeConfigDescriptor(&configuration);
 }
 
+// Frees the reusable buffers, the endpoint copies, the USB device
+// description and the device itself. It does not tell filed, so the caller
+// unregisters the disk first if it was registered.
+static void
+__FreeDevice(
+        _In_ MSDDevice_t* msdDevice)
+{
+    oserr_t oserr;
+
+    if (msdDevice->CommandBlock != NULL) {
+        oserr = BufferPoolFree(UsbRetrievePool(), (void*)msdDevice->CommandBlock);
+        if (oserr != OS_EOK) {
+            WARNING("[msd] failed to free the command block of device %u: %u",
+                    msdDevice->Device->Base.Id, oserr);
+        }
+    }
+    if (msdDevice->StatusBlock != NULL) {
+        oserr = BufferPoolFree(UsbRetrievePool(), (void*)msdDevice->StatusBlock);
+        if (oserr != OS_EOK) {
+            WARNING("[msd] failed to free the status block of device %u: %u",
+                    msdDevice->Device->Base.Id, oserr);
+        }
+    }
+
+    // The endpoint copies made by __GetDeviceConfiguration
+    free(msdDevice->In);
+    free(msdDevice->Out);
+    free(msdDevice->Interrupt);
+
+    free(msdDevice->Device);
+    free(msdDevice);
+}
+
 MSDDevice_t*
 MSDDeviceCreate(
         _In_ UsbDevice_t* usbDevice)
@@ -230,6 +263,8 @@ MSDDeviceCreate(
     // Allocate new resources
     msdDevice = (MSDDevice_t*)malloc(sizeof(MSDDevice_t));
     if (!msdDevice) {
+        ERROR("MSDDeviceCreate: failed to allocate device %u", usbDevice->Base.Id);
+        free(usbDevice);
         return NULL;
     }
     memset(msdDevice, 0, sizeof(MSDDevice_t));
@@ -277,15 +312,18 @@ MSDDeviceCreate(
         goto Error;
     }
 
+    // MSDDeviceStart logs its own failures, and a drive without a medium
+    // only at debug level. Nothing more is logged here, so a device that does
+    // not start prints at most one warning or error line.
     if (MSDDeviceStart(msdDevice) != OS_EOK) {
-        ERROR("Failed to initialize the device");
         goto Error;
     }
     return msdDevice;
 
 Error:
-    // The device did not start, so it is not used again.
-    MSDDeviceDestroy(msdDevice, SYS_STORAGE_UNREGISTER_REASON_DISK_GONE);
+    // The device did not start, so it is not used again. It was never
+    // registered with filed, so it is only freed.
+    __FreeDevice(msdDevice);
     return NULL;
 }
 
@@ -320,16 +358,6 @@ MSDDeviceDestroy(
     // Flush existing requests?
     // @todo
 
-    // Free reusable buffers
-    if (msdDevice->CommandBlock != NULL) {
-        BufferPoolFree(UsbRetrievePool(), (void*)msdDevice->CommandBlock);
-    }
-    if (msdDevice->StatusBlock != NULL) {
-        BufferPoolFree(UsbRetrievePool(), (void*)msdDevice->StatusBlock);
-    }
-
-    // Free data allocated
-    free(msdDevice->Device);
-    free(msdDevice);
+    __FreeDevice(msdDevice);
     return OS_EOK;
 }

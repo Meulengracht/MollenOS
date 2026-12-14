@@ -44,6 +44,29 @@
 // does not implement (additional sense code 0x20).
 #define __SENSE_KEY_ILLEGAL_REQUEST 0x5
 
+// Sense key of a unit that cannot be used yet. The additional sense code
+// tells why: 0x04 with qualifier 0x01 means the unit is becoming ready (for
+// example while a disk spins up), and 0x3A means there is no medium in the
+// drive (any qualifier).
+#define __SENSE_KEY_NOT_READY            0x2
+#define __SENSE_CODE_NOT_READY           0x04
+#define __SENSE_QUALIFIER_BECOMING_READY 0x01
+#define __SENSE_CODE_MEDIUM_NOT_PRESENT  0x3A
+
+// Sense key the device reports once after a reset, or after its medium may
+// have changed. The command itself was not wrong and can be sent again.
+#define __SENSE_KEY_UNIT_ATTENTION 0x6
+
+// A command during the device start is sent at most this many times. A unit
+// that is becoming ready is given 100 ms between two tries, so it has about
+// three seconds. A unit attention is answered with a new try at once.
+#define __START_TRIES          30
+#define __START_RETRY_DELAY_MS 100
+
+// Floppy drives on the CB and CBI transports are asked for sense data at
+// most this many times, with the same delay between two tries.
+#define __UFI_READY_TRIES 3
+
 extern MSDOperations_t BulkOperations;
 extern MSDOperations_t UfiOperations;
 static const MSDOperations_t* g_protocolOperations[ProtocolCount] = {
@@ -161,6 +184,56 @@ MSDQueryMaximumLUNCount(
     return OS_EOK;
 }
 
+// Whether the last bulk-only command ended with a valid CSW that reports a
+// failed command. Only then does the device hold sense data for it. A phase
+// error, a CSW with a bad signature or tag, or a transfer error is not a
+// rejected command.
+static bool
+__CommandFailedInStatus(
+        _In_ MSDDevice_t* device)
+{
+    const MsdCommandStatus_t* status = device->StatusBlock;
+
+    return device->Protocol == ProtocolBulk &&
+           status->Signature == MSD_CSW_OK_SIGNATURE &&
+           (status->Tag & 0xFFFFFF00) == MSD_TAG_SIGNATURE &&
+           status->Status == MSD_CSW_FAIL;
+}
+
+// Reads the status block after the data stage of a bulk-only command was
+// stalled. The transport has cleared the stalled pipe already. The device
+// stalls the data stage when it ends a command early, and the status block
+// tells why. A status block that says the command passed does not make the
+// missing data valid, so that case is reported as a STALL and logged.
+static oserr_t
+__GetStatusAfterStall(
+        _In_  MSDDevice_t*          device,
+        _In_  uint8_t               scsiCommand,
+        _Out_ enum USBTransferCode* transferCodeOut)
+{
+    enum USBTransferCode transferCode;
+    oserr_t              oserr;
+
+    oserr = device->Operations->GetStatus(device, &transferCode);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    if (transferCode == USBTRANSFERCODE_SUCCESS) {
+        ERROR("__ExecuteCommand: data stage of command 0x%x stalled, but the command passed", scsiCommand);
+        transferCode = USBTRANSFERCODE_STALL;
+    }
+    *transferCodeOut = transferCode;
+    return OS_EOK;
+}
+
+// Sends one command, moves its data and reads its status.
+//
+// Logging: when this returns with a failure, the failure has been logged
+// already, by the transport or here. The one exception is a command that the
+// device failed in a valid status block (__CommandFailedInStatus). That is
+// an answer, not a fault, and nothing is logged for it. The caller decides
+// what it means, and must send REQUEST SENSE next to read the reason.
 static oserr_t
 __ExecuteCommand(
         _In_ MSDDevice_t*           device,
@@ -199,8 +272,9 @@ __ExecuteCommand(
             dataLength,
             &transferCode
     );
+    // The transport has logged the failure
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
-        ERROR("__ExecuteCommand: failed to send the CBW command, transfer-code %u/%u", oserr, transferCode);
+        TRACE("__ExecuteCommand: failed to send the CBW command, transfer-code %u/%u", oserr, transferCode);
         *transferCodeOut = transferCode;
         return oserr;
     }
@@ -232,10 +306,18 @@ __ExecuteCommand(
         }
         TRACE("__ExecuteCommand: bytes-transferred: 0x%llx", bytesTransferred);
 
+        // The transport has logged the failure
         if (transferCode != USBTRANSFERCODE_SUCCESS && transferCode != USBTRANSFERCODE_STALL) {
-            ERROR("__ExecuteCommand: failed to transfer data, skipping status stage");
+            TRACE("__ExecuteCommand: failed to transfer data, skipping status stage");
             *transferCodeOut = transferCode;
             return OS_EOK;
+        }
+
+        // A bulk-only device stalls the data stage when it ends the command
+        // early, for example to report CHECK CONDITION. The data is not sent
+        // again, so the status block is read next.
+        if (transferCode == USBTRANSFERCODE_STALL && device->Protocol == ProtocolBulk) {
+            return __GetStatusAfterStall(device, scsiCommand, transferCodeOut);
         }
 
         if (transferCode == USBTRANSFERCODE_STALL) {
@@ -256,7 +338,8 @@ __ExecuteCommand(
 
 // Sends REQUEST SENSE and copies the sense data into senseOut. After a
 // failed command this must be the next command, because the device keeps
-// the sense data of the failure only until the next command arrives.
+// the sense data of the failure only until the next command arrives. Every
+// failure is logged once before this returns.
 static oserr_t
 __ReadSense(
         _In_  MSDDevice_t* device,
@@ -287,10 +370,14 @@ __ReadSense(
             sizeof(ScsiSense_t),
             &transferCode
     );
+    // __ExecuteCommand has logged every failure except a sense command that
+    // the device itself failed.
     if (oserr != OS_EOK) {
-        ERROR("__ReadSense: failed to send the sense command: %u", oserr);
+        TRACE("__ReadSense: failed to send the sense command: %u", oserr);
     } else if (transferCode != USBTRANSFERCODE_SUCCESS) {
-        ERROR("__ReadSense: sense command failed, transfer-code %u", transferCode);
+        if (__CommandFailedInStatus(device)) {
+            ERROR("__ReadSense: the device failed the sense command");
+        }
         oserr = OS_EDEVFAULT;
     } else {
         memcpy(senseOut, senseBlock, sizeof(ScsiSense_t));
@@ -332,61 +419,172 @@ __DecodeSense(
     return OS_EPROTOCOL;
 }
 
+// Reads why the last command failed, after the device failed it in a valid
+// status block. Sends REQUEST SENSE and decodes the sense key, the
+// additional sense code and its qualifier. Every failure is logged once
+// before this returns.
 static oserr_t
-__RequestSenseReady(
-        MSDDevice_t* device)
+__ReadFailureSense(
+        _In_  MSDDevice_t* device,
+        _In_  uint8_t      scsiCommand,
+        _Out_ uint8_t*     keyOut,
+        _Out_ uint8_t*     codeOut,
+        _Out_ uint8_t*     qualifierOut)
 {
-    ScsiSense_t          sense;
-    int                  responseCode;
-    enum USBTransferCode transferCode;
-    oserr_t              oserr;
+    ScsiSense_t sense;
+    oserr_t     oserr;
 
-    TRACE("MsdPrepareDevice()");
-
-    // Don't use test-unit-ready for UFI
-    if (device->Protocol != ProtocolCB && device->Protocol != ProtocolCBI) {
-        oserr = __ExecuteCommand(
-                device,
-                STORAGE_OPERATION_READ,
-                SCSI_TEST_UNIT_READY,
-                0,
-                0,
-                0,
-                0,
-                &transferCode
-        );
-        if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
-            ERROR("MsdPrepareDevice: Failed to perform test-unit-ready command");
-            device->IsReady = 0;
-            return oserr;
-        }
-    }
-
-    // Now request the sense-status
     oserr = __ReadSense(device, &sense);
     if (oserr != OS_EOK) {
-        ERROR("MsdPrepareDevice: failed to perform sense command");
-        device->IsReady = 0;
         return oserr;
     }
 
-    // Extract sense-codes and key
-    responseCode = SCSI_SENSE_RESPONSECODE(sense.ResponseStatus);
-
-    // Must be either 0x70, 0x71, 0x72, 0x73
-    if (responseCode >= 0x70 && responseCode <= 0x73) {
-        TRACE("Sense Status: %s", g_senseKeys[SCSI_SENSE_KEY(sense.Flags)]);
-    } else {
-        ERROR("Invalid Response Code: 0x%x", responseCode);
-        device->IsReady = 0;
-        return OS_EUNKNOWN;
+    oserr = __DecodeSense(&sense, keyOut, codeOut, qualifierOut);
+    if (oserr != OS_EOK) {
+        ERROR("MSD device %u: command 0x%x failed, unknown sense response code 0x%x",
+              device->Descriptor.DeviceID, scsiCommand, SCSI_SENSE_RESPONSECODE(sense.ResponseStatus));
+        return OS_EDEVFAULT;
     }
-
-    // Mark ready and return
-    device->IsReady = 1;
     return OS_EOK;
 }
 
+// Sends one command during the device start, and sends it again while the
+// sense data says that a new try can succeed. The device answers a failed
+// command with sense data, which decides what happens next:
+//  - UNIT ATTENTION (key 0x6): the unit was reset, or its medium may have
+//    changed. The command is sent again at once.
+//  - NOT READY, becoming ready (key 0x2, code 0x04, qualifier 0x01): the
+//    command is sent again after __START_RETRY_DELAY_MS.
+//  - NOT READY, medium not present (key 0x2, code 0x3A): the drive has no
+//    medium. Nothing is logged, the caller decides.
+//  - Anything else is a failure, and one error line names the sense key,
+//    the code and the qualifier.
+// Nothing is logged for a try that is followed by another try.
+//
+// Returns OS_EOK when the command passed, OS_ENOENT when the drive has no
+// medium, OS_ETIMEOUT when the command did not pass in __START_TRIES tries,
+// and another error for any other failure. Every result except OS_EOK and
+// OS_ENOENT has been logged once.
+static oserr_t
+__SendStartCommand(
+        _In_ MSDDevice_t* device,
+        _In_ uint8_t      scsiCommand,
+        _In_ uuid_t       bufferHandle,
+        _In_ size_t       bufferOffset,
+        _In_ size_t       dataLength)
+{
+    enum USBTransferCode transferCode;
+    uint8_t              senseKey = 0;
+    uint8_t              senseCode = 0;
+    uint8_t              senseQualifier = 0;
+    oserr_t              oserr;
+    int                  tries;
+
+    for (tries = 0; tries < __START_TRIES; tries++) {
+        oserr = __ExecuteCommand(
+                device,
+                STORAGE_OPERATION_READ,
+                scsiCommand,
+                0,
+                bufferHandle,
+                bufferOffset,
+                dataLength,
+                &transferCode
+        );
+        if (oserr != OS_EOK) {
+            return oserr;
+        }
+        if (transferCode == USBTRANSFERCODE_SUCCESS) {
+            return OS_EOK;
+        }
+
+        // Only a command that the device failed in a valid status block has
+        // sense data. __ExecuteCommand has logged every other failure.
+        if (!__CommandFailedInStatus(device)) {
+            return OS_EDEVFAULT;
+        }
+
+        oserr = __ReadFailureSense(device, scsiCommand, &senseKey, &senseCode, &senseQualifier);
+        if (oserr != OS_EOK) {
+            return oserr;
+        }
+        TRACE("__SendStartCommand: command 0x%x failed, sense key 0x%x, code 0x%x/0x%x",
+              scsiCommand, senseKey, senseCode, senseQualifier);
+
+        if (senseKey == __SENSE_KEY_UNIT_ATTENTION) {
+            continue;
+        }
+
+        if (senseKey == __SENSE_KEY_NOT_READY && senseCode == __SENSE_CODE_MEDIUM_NOT_PRESENT) {
+            return OS_ENOENT;
+        }
+
+        if (senseKey == __SENSE_KEY_NOT_READY &&
+            senseCode == __SENSE_CODE_NOT_READY &&
+            senseQualifier == __SENSE_QUALIFIER_BECOMING_READY) {
+            if (thrd_sleep(&(struct timespec) { .tv_nsec = __START_RETRY_DELAY_MS * NSEC_PER_MSEC }, NULL)
+                    != thrd_success) {
+                ERROR("MSD device %u: failed to wait for the unit to become ready",
+                      device->Descriptor.DeviceID);
+                return OS_EUNKNOWN;
+            }
+            continue;
+        }
+
+        ERROR("MSD device %u: command 0x%x failed: %s (sense key 0x%x, code 0x%x/0x%x)",
+              device->Descriptor.DeviceID, scsiCommand, g_senseKeys[senseKey],
+              senseKey, senseCode, senseQualifier);
+        return OS_EDEVFAULT;
+    }
+
+    ERROR("MSD device %u: command 0x%x did not pass in %i tries (last sense key 0x%x, code 0x%x/0x%x)",
+          device->Descriptor.DeviceID, scsiCommand, __START_TRIES, senseKey, senseCode, senseQualifier);
+    return OS_ETIMEOUT;
+}
+
+// The UFI command set of the CB and CBI transports has no status stage that
+// reports a failed command, so floppy drives are not asked with TEST UNIT
+// READY. They are asked for sense data instead, and sense data with a valid
+// response code means the drive answers. Nothing is logged for a try that
+// is followed by another try.
+static oserr_t
+__WaitReadyUfi(
+        _In_ MSDDevice_t* device)
+{
+    ScsiSense_t sense;
+    int         responseCode = 0;
+    oserr_t     oserr;
+    int         tries;
+
+    for (tries = 0; tries < __UFI_READY_TRIES; tries++) {
+        oserr = __ReadSense(device, &sense);
+        if (oserr != OS_EOK) {
+            return oserr;
+        }
+
+        // Must be either 0x70, 0x71, 0x72, 0x73
+        responseCode = SCSI_SENSE_RESPONSECODE(sense.ResponseStatus);
+        if (responseCode >= __SENSE_FIXED_CURRENT && responseCode <= __SENSE_DESCRIPTOR_DEFERRED) {
+            TRACE("Sense Status: %s", g_senseKeys[SCSI_SENSE_KEY(sense.Flags)]);
+            return OS_EOK;
+        }
+
+        if (thrd_sleep(&(struct timespec) { .tv_nsec = __START_RETRY_DELAY_MS * NSEC_PER_MSEC }, NULL)
+                != thrd_success) {
+            ERROR("MSD device %u: failed to wait for the drive to answer", device->Descriptor.DeviceID);
+            return OS_EUNKNOWN;
+        }
+    }
+
+    ERROR("MSD device %u: invalid sense response code 0x%x after %i tries",
+          device->Descriptor.DeviceID, responseCode, __UFI_READY_TRIES);
+    return OS_ETIMEOUT;
+}
+
+// Reads the number of sectors and the sector size. READ CAPACITY (10)
+// answers 0xFFFFFFFF as the last sector when the disk has more sectors than
+// it can describe, and READ CAPACITY (16) is sent then. Results are those of
+// __SendStartCommand.
 static oserr_t
 __ReadCapabilities(
         _In_ MSDDevice_t* device)
@@ -394,7 +592,7 @@ __ReadCapabilities(
     StorageDescriptor_t* descriptor = &device->Descriptor;
     uint32_t*            capabilitesPointer = NULL;
     oserr_t              oserr;
-    enum USBTransferCode transferCode;
+    oserr_t              freeStatus;
 
     oserr = BufferPoolAllocate(
             UsbRetrievePool(),
@@ -406,73 +604,55 @@ __ReadCapabilities(
         return oserr;
     }
 
-    oserr = __ExecuteCommand(
+    oserr = __SendStartCommand(
             device,
-            STORAGE_OPERATION_READ,
             SCSI_READ_CAPACITY,
-            0,
             BufferPoolHandle(UsbRetrievePool()),
             BufferPoolOffset(UsbRetrievePool(), capabilitesPointer),
-            8,
-            &transferCode
+            8
     );
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
-        BufferPoolFree(UsbRetrievePool(), (void*)capabilitesPointer);
-        return oserr;
-    }
-
-    // If the size equals max, then we need to use extended
-    // capabilities
-    if (capabilitesPointer[0] == 0xFFFFFFFF) {
+    if (oserr == OS_EOK && capabilitesPointer[0] == 0xFFFFFFFF) {
         ScsiExtendedCaps_t* extendedCaps = (ScsiExtendedCaps_t*)capabilitesPointer;
 
         // Perform extended-caps read command
-        oserr = __ExecuteCommand(
+        oserr = __SendStartCommand(
                 device,
-                STORAGE_OPERATION_READ,
                 SCSI_READ_CAPACITY_16,
-                0,
                 BufferPoolHandle(UsbRetrievePool()),
                 BufferPoolOffset(UsbRetrievePool(), capabilitesPointer),
-                sizeof(ScsiExtendedCaps_t),
-                &transferCode
+                sizeof(ScsiExtendedCaps_t)
         );
-        if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
-            BufferPoolFree(UsbRetrievePool(), (void*)capabilitesPointer);
-            return oserr;
+        if (oserr == OS_EOK) {
+            // Capabilities are returned in reverse byte-order
+            descriptor->SectorCount = rev64(extendedCaps->SectorCount) + 1;
+            descriptor->SectorSize = rev32(extendedCaps->SectorSize);
+            device->IsExtended = 1;
         }
-
+    } else if (oserr == OS_EOK) {
         // Capabilities are returned in reverse byte-order
-        descriptor->SectorCount = rev64(extendedCaps->SectorCount) + 1;
-        descriptor->SectorSize = rev32(extendedCaps->SectorSize);
-        TRACE("__ReadCapabilities: sectorCount=%llu, sectorSize=%u", descriptor->SectorCount,
-              descriptor->SectorSize);
-        device->IsExtended = 1;
-        BufferPoolFree(UsbRetrievePool(), (void*)capabilitesPointer);
-        return OS_EOK;
+        descriptor->SectorCount = (uint64_t)rev32(capabilitesPointer[0]) + 1;
+        descriptor->SectorSize = rev32(capabilitesPointer[1]);
     }
+    TRACE("__ReadCapabilities: result %u, sectorCount=%llu, sectorSize=%u",
+          oserr, descriptor->SectorCount, descriptor->SectorSize);
 
-    // Capabilities are returned in reverse byte-order
-    descriptor->SectorCount = (uint64_t)rev32(capabilitesPointer[0]) + 1;
-    descriptor->SectorSize = rev32(capabilitesPointer[1]);
-    TRACE("__ReadCapabilities: sectorCount=%llu, sectorSize=%u",
-          descriptor->SectorCount, descriptor->SectorSize);
-    BufferPoolFree(UsbRetrievePool(), (void*)capabilitesPointer);
-    return OS_EOK;
+    freeStatus = BufferPoolFree(UsbRetrievePool(), (void*)capabilitesPointer);
+    if (freeStatus != OS_EOK) {
+        WARNING("__ReadCapabilities: failed to free the capacity buffer: %u", freeStatus);
+    }
+    return oserr;
 }
 
-oserr_t
-MSDDeviceStart(
+// Brings the unit up in the order the devices expect: INQUIRY first, then
+// TEST UNIT READY until the unit is ready, then READ CAPACITY. Results are
+// those of __SendStartCommand.
+static oserr_t
+__StartUnit(
         _In_ MSDDevice_t* device)
 {
-    enum USBTransferCode transferCode;
-    ScsiInquiry_t*       inquiryData = NULL;
-    int                  i;
-    oserr_t              oserr;
-
-    // How many iterations of device-ready?
-    // Floppys need a lot longer to spin up
-    i = (device->Protocol != ProtocolCB && device->Protocol != ProtocolCBI) ? 30 : 3;
+    ScsiInquiry_t* inquiryData = NULL;
+    oserr_t        oserr;
+    oserr_t        freeStatus;
 
     oserr = BufferPoolAllocate(
             UsbRetrievePool(),
@@ -481,45 +661,50 @@ MSDDeviceStart(
     );
     if (oserr != OS_EOK) {
         ERROR("MSDDeviceStart: failed to allocate buffer");
-        return OS_EUNKNOWN;
-    }
-
-    oserr = __ExecuteCommand(
-            device,
-            STORAGE_OPERATION_READ,
-            SCSI_INQUIRY,
-            0,
-            BufferPoolHandle(UsbRetrievePool()),
-            BufferPoolOffset(UsbRetrievePool(), inquiryData),
-            sizeof(ScsiInquiry_t),
-            &transferCode
-    );
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
-        ERROR("MSDDeviceStart: failed to perform the inquiry command on device: %u", transferCode);
-        BufferPoolFree(UsbRetrievePool(), (void*)inquiryData);
         return oserr;
     }
 
-    // Perform the Test-Unit Ready command
-    while (device->IsReady == 0 && i != 0) {
-        __RequestSenseReady(device);
-        if (device->IsReady == 1) {
-            break; 
-        }
-        thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
-        i--;
+    // The inquiry data itself is not used.
+    oserr = __SendStartCommand(
+            device,
+            SCSI_INQUIRY,
+            BufferPoolHandle(UsbRetrievePool()),
+            BufferPoolOffset(UsbRetrievePool(), inquiryData),
+            sizeof(ScsiInquiry_t)
+    );
+    freeStatus = BufferPoolFree(UsbRetrievePool(), (void*)inquiryData);
+    if (freeStatus != OS_EOK) {
+        WARNING("MSDDeviceStart: failed to free the inquiry buffer: %u", freeStatus);
+    }
+    if (oserr != OS_EOK) {
+        return oserr;
     }
 
-    // Sanitize the resulting ready state, we need it 
-    // ready otherwise we can't use it
-    if (!device->IsReady) {
-        ERROR("MSDDeviceStart: failed to ready device");
-        BufferPoolFree(UsbRetrievePool(), (void*)inquiryData);
-        return OS_EUNKNOWN;
+    if (device->Protocol == ProtocolBulk) {
+        oserr = __SendStartCommand(device, SCSI_TEST_UNIT_READY, 0, 0, 0);
+    } else {
+        oserr = __WaitReadyUfi(device);
+    }
+    if (oserr != OS_EOK) {
+        return oserr;
     }
 
-    BufferPoolFree(UsbRetrievePool(), (void*)inquiryData);
+    device->IsReady = 1;
     return __ReadCapabilities(device);
+}
+
+oserr_t
+MSDDeviceStart(
+        _In_ MSDDevice_t* device)
+{
+    oserr_t oserr;
+
+    oserr = __StartUnit(device);
+    if (oserr == OS_ENOENT) {
+        DEBUG("MSD device %u: no medium, the drive is not used (a medium inserted later is not detected)",
+              device->Descriptor.DeviceID);
+    }
+    return oserr;
 }
 
 static void
@@ -540,6 +725,29 @@ __SelectScsiTransferCommand(
         *commandOut         = (direction == STORAGE_OPERATION_READ) ? SCSI_READ_16 : SCSI_WRITE_16;
         *maxSectorsCountOut = UINT32_MAX;
     }
+}
+
+// Logs one line for a read or write that the device failed in its status
+// block, with the sense key, code and qualifier. __ReadFailureSense logs its
+// own failure, so nothing more is logged then.
+static void
+__LogFailedTransfer(
+        _In_ MSDDevice_t* device,
+        _In_ uint8_t      scsiCommand)
+{
+    uint8_t senseKey;
+    uint8_t senseCode;
+    uint8_t senseQualifier;
+    oserr_t oserr;
+
+    oserr = __ReadFailureSense(device, scsiCommand, &senseKey, &senseCode, &senseQualifier);
+    if (oserr != OS_EOK) {
+        return;
+    }
+
+    ERROR("MSD device %u: command 0x%x failed: %s (sense key 0x%x, code 0x%x/0x%x)",
+          device->Descriptor.DeviceID, scsiCommand, g_senseKeys[senseKey],
+          senseKey, senseCode, senseQualifier);
 }
 
 static oserr_t
@@ -595,6 +803,12 @@ __TransferSectors(
             &transferCode
     );
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
+        // __ExecuteCommand has logged every failure except a command that
+        // the device failed in its status block. The sense data tells why,
+        // and reading it is logged once.
+        if (oserr == OS_EOK && __CommandFailedInStatus(device)) {
+            __LogFailedTransfer(device, command);
+        }
         if (sectorsTransferred) {
             *sectorsTransferred = 0;
         }
@@ -668,22 +882,6 @@ ctt_storage_transfer_invocation(
     );
     OSHandleDestroy(&attachment);
     ctt_storage_transfer_response(message, status, sectorsTransferred);
-}
-
-// Whether the last bulk-only command ended with a valid CSW that reports a
-// failed command. Only then does the device hold sense data for it. A phase
-// error, a CSW with a bad signature or tag, or a transfer error is not a
-// rejected command.
-static bool
-__CommandFailedInStatus(
-        _In_ MSDDevice_t* device)
-{
-    const MsdCommandStatus_t* status = device->StatusBlock;
-
-    return device->Protocol == ProtocolBulk &&
-           status->Signature == MSD_CSW_OK_SIGNATURE &&
-           (status->Tag & 0xFFFFFF00) == MSD_TAG_SIGNATURE &&
-           status->Status == MSD_CSW_FAIL;
 }
 
 // Sends SYNCHRONIZE CACHE (10) for the whole medium, without a data phase.
