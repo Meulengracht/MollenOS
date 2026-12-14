@@ -1,0 +1,222 @@
+/**
+ * Copyright 2026, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Display protocol
+ * - Attaching the contract to a server, authenticating requests, sending
+ *   events and handling disconnects.
+ */
+
+#include <os/syslog.h>
+#include <string.h>
+#include "protocol_private.h"
+
+/**
+ * The generated handlers get no context, so a module serves one display
+ * contract, and the binding is kept here.
+ */
+static struct __DisplayBinding {
+    gracht_server_t*       Server;
+    struct DisplayService* Service;
+    DisplayAuthenticateFn  Authenticate;
+} g_binding;
+
+oserr_t
+DisplayAuthenticateVali(
+    _In_  const struct gracht_message* message,
+    _Out_ struct DisplayCaller*        callerOut)
+{
+#ifdef MOLLENOS
+    const struct gracht_security_context* security;
+
+    security = gracht_server_get_security_context(message);
+    if (security == NULL || !security->principal) {
+        return OS_EPERMISSIONS;
+    }
+    if (security->source != GRACHT_SECURITY_KERNEL) {
+        return OS_EPERMISSIONS;
+    }
+    callerOut->Principal = security->principal;
+    callerOut->Endpoint = (uint64_t)message->client;
+    return OS_EOK;
+#else
+    // Host sockets have other credentials. The host tests pass their own
+    // function, so this one never reads them as Vali identities.
+    (void)message;
+    (void)callerOut;
+    return OS_EPERMISSIONS;
+#endif
+}
+
+static void
+__SendPresented(
+    _In_ uint64_t                       endpoint,
+    _In_ uint32_t                       output,
+    _In_ const struct DisplayObjectRef* image,
+    _In_ uint64_t                       sequence,
+    _In_ uint64_t                       time)
+{
+    struct ctt_displayobjectref wire = __DisplayObjectToWire(image);
+    int                         result;
+
+    if (g_binding.Server == NULL) {
+        WARNING("display: presented of list %llu dropped, no server is attached",
+                (unsigned long long)sequence);
+        return;
+    }
+    result = ctt_display_event_presented_single(
+        g_binding.Server,
+        (gracht_conn_t)endpoint,
+        output,
+        &wire,
+        sequence,
+        time
+    );
+    if (result != 0) {
+        ERROR("display: sending presented of list %llu failed: %i", (unsigned long long)sequence, result);
+    }
+}
+
+static void
+__SendReleased(
+    _In_ uint64_t                       endpoint,
+    _In_ const struct DisplayObjectRef* image)
+{
+    struct ctt_displayobjectref wire = __DisplayObjectToWire(image);
+    int                         result;
+
+    if (g_binding.Server == NULL) {
+        WARNING("display: released of image %u dropped, no server is attached", image->Slot);
+        return;
+    }
+    result = ctt_display_event_released_single(g_binding.Server, (gracht_conn_t)endpoint, &wire);
+    if (result != 0) {
+        ERROR("display: sending released of image %u failed: %i", image->Slot, result);
+    }
+}
+
+static void
+__SendOutputChanged(
+    _In_ uint64_t                endpoint,
+    _In_ uint32_t                output,
+    _In_ enum DisplayOutputState state)
+{
+    int result;
+
+    if (g_binding.Server == NULL) {
+        WARNING("display: output_changed of output %u dropped, no server is attached", output);
+        return;
+    }
+    result = ctt_display_event_output_changed_single(
+        g_binding.Server,
+        (gracht_conn_t)endpoint,
+        output,
+        (enum ctt_displayoutputstate)state
+    );
+    if (result != 0) {
+        ERROR("display: sending output_changed of output %u failed: %i", output, result);
+    }
+}
+
+static const struct DisplayEventOps g_events = {
+    .Presented     = __SendPresented,
+    .Released      = __SendReleased,
+    .OutputChanged = __SendOutputChanged
+};
+
+const struct DisplayEventOps*
+DisplayProtocolEvents(void)
+{
+    return &g_events;
+}
+
+oserr_t
+DisplayProtocolAttach(
+    _In_ gracht_server_t*       server,
+    _In_ struct DisplayService* service,
+    _In_ DisplayAuthenticateFn  authenticate)
+{
+    int result;
+
+    if (g_binding.Server != NULL) {
+        return OS_EBUSY;
+    }
+    if (authenticate == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    result = gracht_server_register_protocol(server, &ctt_display_server_protocol);
+    if (result != 0) {
+        ERROR("display: registering the display contract failed: %i", result);
+        return OS_EUNKNOWN;
+    }
+    g_binding.Server = server;
+    g_binding.Service = service;
+    g_binding.Authenticate = authenticate;
+    return OS_EOK;
+}
+
+oserr_t
+DisplayProtocolDetach(
+    _In_ gracht_server_t* server)
+{
+    if (g_binding.Server == NULL || g_binding.Server != server) {
+        return OS_ENOENT;
+    }
+    gracht_server_unregister_protocol(server, &ctt_display_server_protocol);
+    memset(&g_binding, 0, sizeof(g_binding));
+    return OS_EOK;
+}
+
+void
+DisplayProtocolDisconnected(
+    _In_ gracht_conn_t client)
+{
+    oserr_t status;
+
+    if (g_binding.Service == NULL) {
+        return;
+    }
+
+    // A session that could not turn its outputs off stays closing. The
+    // module retries it through DisplayServiceCollect.
+    status = DisplayServiceDisconnect(g_binding.Service, (uint64_t)client);
+    if (status != OS_EOK) {
+        ERROR("display: ending the sessions of connection %llu failed: %u",
+              (unsigned long long)client, status);
+    }
+}
+
+oserr_t
+DisplayRequestBegin(
+    _In_  const struct gracht_message* message,
+    _Out_ struct DisplayRequest*       requestOut)
+{
+    struct DisplayCaller caller = { 0 };
+    oserr_t              status;
+
+    if (g_binding.Server == NULL || g_binding.Server != message->server) {
+        return OS_EPERMISSIONS;
+    }
+    status = g_binding.Authenticate(message, &caller);
+    if (status != OS_EOK || !caller.Principal) {
+        return OS_EPERMISSIONS;
+    }
+    if (caller.Endpoint != (uint64_t)message->client) {
+        return OS_EPERMISSIONS;
+    }
+    requestOut->Service = g_binding.Service;
+    requestOut->Caller = caller;
+    return OS_EOK;
+}

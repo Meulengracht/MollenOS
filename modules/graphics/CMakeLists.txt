@@ -1,4 +1,5 @@
 add_subdirectory(common)
+add_subdirectory(display-common)
 add_subdirectory(shm)
 add_subdirectory(v3d)
 add_subdirectory(v3d/hardware)
