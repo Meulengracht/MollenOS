@@ -20,8 +20,8 @@
 #define __MODULE "FIRM"
 
 #include <debug.h>
-#include <devicetree.h>
-#include <firmware.h>
+#include <firmware/dt/devicetree.h>
+#include <firmware/firmware.h>
 #include <string.h>
 
 #ifdef __OSCONFIG_ACPI_SUPPORT

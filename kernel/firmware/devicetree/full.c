@@ -18,7 +18,7 @@
  */
 
 #include <arch/utils.h>
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 
 static DeviceTree_t* g_deviceTree;
 

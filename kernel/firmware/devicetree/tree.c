@@ -18,7 +18,7 @@
  */
 
 #include <fdt/reader.h>
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include <heap.h>
 #include <string.h>
 
