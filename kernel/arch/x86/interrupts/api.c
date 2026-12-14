@@ -122,6 +122,19 @@ ArchInterruptCreatePciMessageController(
     return OS_ENOTSUPPORTED;
 }
 
+oserr_t
+ArchInterruptGetPciDoorbellPage(
+    _In_  uint32_t  segment,
+    _In_  uint16_t  requesterId,
+    _Out_ uint64_t* doorbellPageOut)
+{
+    // On x86 every function uses the platform controller, which the kernel
+    // does not map into DMA domains.
+    (void)doorbellPageOut;
+    TRACE("ArchInterruptGetPciDoorbellPage: %u:%04x has no doorbell to map on x86", segment, requesterId);
+    return OS_ENOTSUPPORTED;
+}
+
 static inline uuid_t
 __GetBspCoreId(void)
 {
@@ -309,21 +322,21 @@ oserr_t
 InterruptValidateFixedLine(
     _In_ int line)
 {
-    // InterruptResolve applies ACPI interrupt overrides to every line, so it
-    // could reserve a different line than the one a fixed source names. Until
-    // it can keep an exact controller and line, refuse fixed device lines.
-    (void)line;
-    return OS_ENOTSUPPORTED;
-}
-
-void InterruptSetMode(
-        _In_ int mode)
-{
-    // I don't know if we're supposed to be able to switch on the fly. The issue is that we've initialized
-    // interrupts before trying to set PIC or APIC mode at acpi. I guess we should assume we can always set
-    // APIC mode if there is any APIC present.
-    // @todo should we be able to switch interrupt-mode on demand?
-    _CRT_UNUSED(mode);
+    // A fixed x86 device line is the number firmware gives: an ISA IRQ (0 to
+    // 15) or a GSI, before any MADT interrupt source override. The ACPI bus
+    // hands the GSIV of a descriptor on as it is. InterruptResolve applies
+    // the override when the line is reserved, so the pin the line ends on may
+    // differ from it. This check runs once with that number (__ReserveGroup)
+    // and once with the overridden pin (__ResolveGsiv in ic.c), so it applies
+    // no override itself. The caller checks that an I/O APIC owns the line.
+    // An override that moves an ISA IRQ to a pin of another I/O APIC is
+    // refused there, as the controller of the number and of the pin differ.
+    // Every line must have a physical vector (INTERRUPT_PHYSICAL_BASE plus
+    // the line, below INTERRUPT_PHYSICAL_END).
+    if (line < 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
 }
 
 oserr_t

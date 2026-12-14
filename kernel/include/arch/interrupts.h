@@ -36,15 +36,6 @@ KERNELAPI oserr_t KERNELABI
 PlatformInterruptInitialize(void);
 
 /**
- * @brief Specifies the current interrupt mode. This is currently used on X86 in conjunction with acpi.
- *
- * @param[In] mode 0 = Pic, 1 = Apic
- */
-KERNELAPI void KERNELABI
-InterruptSetMode(
-    _In_ int mode);
-
-/**
  *
  * @param deviceInterrupt
  * @param flags
@@ -82,6 +73,40 @@ InterruptResolve(
 KERNELAPI oserr_t KERNELABI
 InterruptValidateFixedLine(
     _In_ int line);
+
+/**
+ * @brief Turns an ACPI GSIV (Global System Interrupt Vector) with the trigger
+ * and polarity of its resource descriptor into the interrupt line and the
+ * ACPI conform flags the kernel uses, or refuses it.
+ *
+ * InterruptLineSourceResolve calls this for an identity of the GSIV kind
+ * (docs/acpi-device-bus-design.md, D18). It is the only place where the
+ * architecture's rules for ACPI interrupts are applied:
+ *   AArch64  the line is the GSIV, which must be a GIC SPI or extended SPI
+ *            that has a slot in the interrupt table. The GIC only knows
+ *            level high and rising edge, so active low is refused.
+ *   x86      the GSIV is an ISA IRQ or a GSI. A MADT interrupt source
+ *            override for it gives the line and the trigger and polarity.
+ * The caller has already checked the flags, and still checks that a
+ * controller owns the line.
+ *
+ * @param gsiv         The GSIV of the descriptor.
+ * @param acpiFlags    INTERRUPT_ACPICONFORM_* flags of the descriptor. Only
+ *                     known bits, with INTERRUPT_ACPICONFORM_PRESENT and
+ *                     INTERRUPT_ACPICONFORM_FIXED set.
+ * @param lineOut      Receives the line. Unchanged on failure.
+ * @param acpiFlagsOut Receives the flags to use for the line. Unchanged on
+ *                     failure.
+ * @return OS_EOK. OS_EINVALPARAMS when the GSIV can't be a device line on
+ *         this architecture. OS_ENOTSUPPORTED when the trigger and polarity
+ *         can't be used on this architecture.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchInterruptResolveGsiv(
+    _In_  uint32_t      gsiv,
+    _In_  unsigned int  acpiFlags,
+    _Out_ int*          lineOut,
+    _Out_ unsigned int* acpiFlagsOut);
 
 /**
  * Set up, enable, or disable a controller route without changing its handler.
@@ -164,6 +189,38 @@ ArchInterruptCreatePciMessageController(
     _In_  uint32_t segment,
     _In_  uint16_t requesterId,
     _Out_ uuid_t*  idOut);
+
+/**
+ * @brief Find the doorbell page that a PCI function writes its message
+ * interrupts to, on an architecture where each function has a controller of
+ * its own.
+ *
+ * A message interrupt is a DMA write to the doorbell register of an interrupt
+ * controller. When an IOMMU translates the function's DMA, the doorbell must
+ * be mapped in the function's DMA domain, and ScDmaDomainCreate asks this hook
+ * which page to map. On generic AArch64 the page is the one of the GICv3 ITS
+ * that ArchInterruptCreatePciMessageController picks for the function: the
+ * same IORT route and the first ready unit of its group, so both hooks always
+ * agree. Other architectures answer OS_ENOTSUPPORTED.
+ *
+ * Only reads data that is fixed once the interrupt controllers are up, and
+ * takes no lock. Call it from thread context.
+ *
+ * @param segment         PCI segment group of the function, 0 to 0xFFFF.
+ * @param requesterId     Requester ID of the function: the bus number in bits
+ *                        15:8, the device number in bits 7:3 and the function
+ *                        number in bits 2:0.
+ * @param doorbellPageOut Receives the physical address of the 4 KiB page
+ *                        that holds the doorbell register. Unchanged on
+ *                        failure.
+ * @return OS_EOK with the page. OS_ENOTSUPPORTED when the function's messages
+ *         reach no doorbell that the kernel knows, and so need no mapping.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchInterruptGetPciDoorbellPage(
+    _In_  uint32_t  segment,
+    _In_  uint16_t  requesterId,
+    _Out_ uint64_t* doorbellPageOut);
 
 
 #endif //!__VALI_ARCH_INTERRUPT_H__

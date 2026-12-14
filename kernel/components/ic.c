@@ -36,6 +36,13 @@
 #include <spinlock.h>
 #include <string.h>
 
+// The INTERRUPT_ACPICONFORM_* flags an identity of the GSIV kind may carry,
+// and the ones it must carry: every ACPI interrupt descriptor describes a
+// line that exists (PRESENT) and that firmware fixed to the device (FIXED).
+#define __ACPICONFORM_KNOWN (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_TRIGGERMODE | \
+    INTERRUPT_ACPICONFORM_POLARITY | INTERRUPT_ACPICONFORM_SHAREABLE | INTERRUPT_ACPICONFORM_FIXED)
+#define __ACPICONFORM_REQUIRED (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED)
+
 static Spinlock_t   g_controllerLock = OS_SPINLOCK_INIT;
 static uuid_t       g_messageControllerIdGen;
 
@@ -592,6 +599,51 @@ InterruptLineSourceValidate(
     return OS_EOK;
 }
 
+// Resolves the GSIV kind: the architecture hook turns the GSIV into a line,
+// then the controller that owns the line is the answer. The hook is the only
+// place with architecture rules (docs/acpi-device-bus-design.md, D18).
+static oserr_t
+__ResolveGsiv(
+    _In_  const InterruptLineSourceIdentity_t* query,
+    _Out_ uuid_t*                              idOut)
+{
+    SystemInterruptController_t* controller;
+    unsigned int                 acpiFlags;
+    int                          line;
+    oserr_t                      status;
+
+    // A GSIV line is always a fixed line from firmware. Unknown bits would
+    // mean something this kernel does not know about.
+    if ((query->AcpiConform & ~__ACPICONFORM_KNOWN) != 0 ||
+        (query->AcpiConform & __ACPICONFORM_REQUIRED) != __ACPICONFORM_REQUIRED) {
+        WARNING("InterruptLineSourceResolve: GSIV %u has invalid flags 0x%x", query->Line, query->AcpiConform);
+        return OS_EINVALPARAMS;
+    }
+
+    status = ArchInterruptResolveGsiv(query->Line, query->AcpiConform, &line, &acpiFlags);
+    if (status != OS_EOK) {
+        WARNING("InterruptLineSourceResolve: GSIV %u with flags 0x%x is refused: %u",
+                query->Line, query->AcpiConform, status);
+        return status;
+    }
+
+    controller = GetInterruptControllerByLine(line);
+    if (controller == NULL) {
+        TRACE("InterruptLineSourceResolve: no controller owns line %d of GSIV %u", line, query->Line);
+        return OS_ENOTSUPPORTED;
+    }
+
+    status = InterruptLineSourceValidate(controller->Id, line);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    *idOut = controller->Id;
+    TRACE("InterruptLineSourceResolve: GSIV %u is line %d (flags 0x%x) of controller %u",
+          query->Line, line, acpiFlags, *idOut);
+    return OS_EOK;
+}
+
 oserr_t
 InterruptLineSourceResolve(
     _In_  const InterruptLineSourceIdentity_t* query,
@@ -602,9 +654,21 @@ InterruptLineSourceResolve(
     if (query == NULL || idOut == NULL) {
         return OS_EINVALPARAMS;
     }
-    
-    if (query->Version != 1 || query->Reserved != 0 || query->FirmwareController == 0) {
-        WARNING("InterruptLineSourceResolve: invalid identity version %u, controller %u", query->Version, query->FirmwareController);
+
+    // Version 1 only knows the Device Tree kind, and its Kind field was
+    // reserved, so it must stay zero.
+    if ((query->Version != 1 && query->Version != 2) ||
+        (query->Version == 1 && query->Kind != InterruptLineSourceDeviceTree)) {
+        WARNING("InterruptLineSourceResolve: invalid identity version %u, kind %u", query->Version, query->Kind);
+        return OS_EINVALPARAMS;
+    }
+
+    if (query->Kind == InterruptLineSourceGsiv) {
+        return __ResolveGsiv(query, idOut);
+    }
+
+    if (query->Kind != InterruptLineSourceDeviceTree || query->FirmwareController == 0) {
+        WARNING("InterruptLineSourceResolve: invalid identity kind %u, controller %u", query->Kind, query->FirmwareController);
         return OS_EINVALPARAMS;
     }
 

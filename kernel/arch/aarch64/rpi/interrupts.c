@@ -67,3 +67,16 @@ ArchInterruptCreatePciMessageController(
           segment, requesterId);
     return OS_ENOTSUPPORTED;
 }
+
+oserr_t
+ArchInterruptGetPciDoorbellPage(
+    _In_  uint32_t  segment,
+    _In_  uint16_t  requesterId,
+    _Out_ uint64_t* doorbellPageOut)
+{
+    // The Pi has no ITS. The MSI controllers of its hosts are not mapped
+    // into DMA domains.
+    (void)doorbellPageOut;
+    TRACE("ArchInterruptGetPciDoorbellPage: %u:%04x has no doorbell to map on RPi", segment, requesterId);
+    return OS_ENOTSUPPORTED;
+}
