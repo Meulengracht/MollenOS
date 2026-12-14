@@ -434,9 +434,9 @@ __VerifyCSWStatus(
         return USBTRANSFERCODE_INVALID;
     }
 
-    // Status 1 (command failed) is not a transport fault. It is how the
-    // device reports CHECK CONDITION, for example a unit attention after a
-    // reset or a drive without a medium. The device holds sense data that
+    // Status 1 (command failed) is how the device reports CHECK CONDITION,
+    // for example a unit attention after a reset or a drive without a
+    // medium. The transport worked. The device holds sense data that
     // tells why. Nothing is logged here: the caller sees the failure with
     // the status block (CSW) still in device->StatusBlock, and must send
     // REQUEST SENSE next to read and clear the sense data.

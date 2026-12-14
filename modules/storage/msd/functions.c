@@ -232,8 +232,9 @@ __GetStatusAfterStall(
 // Logging: when this returns with a failure, the failure has been logged
 // already, by the transport or here. The one exception is a command that the
 // device failed in a valid status block (__CommandFailedInStatus). That is
-// an answer, not a fault, and nothing is logged for it. The caller decides
-// what it means, and must send REQUEST SENSE next to read the reason.
+// a normal answer of the device, and nothing is logged for it. The caller
+// decides what it means, and must send REQUEST SENSE next to read the
+// reason.
 static oserr_t
 __ExecuteCommand(
         _In_ MSDDevice_t*           device,

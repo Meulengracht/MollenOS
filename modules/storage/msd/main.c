@@ -89,8 +89,7 @@ void ctt_driver_register_device_invocation(struct gracht_message* message, const
     }
 
     // MSDDeviceCreate frees usbDevice and logs why when it fails. A drive
-    // without a medium is not a fault and is logged only at debug level, so
-    // nothing is logged here.
+    // without a medium is logged only at debug level. Nothing is logged here.
     msdDevice = MSDDeviceCreate(usbDevice);
     if (msdDevice == NULL) {
         return;

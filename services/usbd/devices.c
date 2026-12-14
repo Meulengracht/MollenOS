@@ -80,6 +80,54 @@ GetMaxPacketSizeControl(
 }
 
 /**
+ * @brief Sets the packet size of the device's control endpoint from the
+ * bMaxPacketSize0 field of its device descriptor.
+ *
+ * The field means different things at different speeds:
+ * - SuperSpeed and SuperSpeedPlus: the size is 2^value bytes. The size must be
+ *   512, so the only valid value is 9.
+ * - Low, full and high speed: the value is the size in bytes. It must be 8, 16,
+ *   32 or 64.
+ *
+ * The controller driver puts this size into the control endpoint's context,
+ * and a real xHCI controller refuses the Address Device command when the size
+ * does not fit the speed.
+ *
+ * @param device The device to update. device->Base.speed must be set.
+ * @param descriptorValue The bMaxPacketSize0 field of the device descriptor.
+ * @return OS_EOK on success, or OS_EINVALPARAMS if the value is not valid for
+ *         the speed. device->Base.device_mps is unchanged on failure.
+ */
+static oserr_t
+__SetControlPacketSize(
+    _In_ UsbPortDevice_t* device,
+    _In_ uint8_t          descriptorValue)
+{
+    uint16_t packetSize;
+    bool     valid;
+
+    if (device->Base.speed == USBSPEED_SUPER || device->Base.speed == USBSPEED_SUPER_PLUS) {
+        // 2^9 = 512 is the only size allowed at these speeds.
+        valid      = descriptorValue == 9;
+        packetSize = 512;
+    } else {
+        valid = descriptorValue == 8 || descriptorValue == 16 ||
+                descriptorValue == 32 || descriptorValue == 64;
+        packetSize = descriptorValue;
+    }
+
+    if (!valid) {
+        ERROR("[usb] hub address %u port %u: invalid bMaxPacketSize0 %u in device descriptor for speed %u",
+              device->Base.hub_address, device->Base.port_address,
+              descriptorValue, device->Base.speed);
+        return OS_EINVALPARAMS;
+    }
+
+    device->Base.device_mps = packetSize;
+    return OS_EOK;
+}
+
+/**
  * @brief Get the description for a USB class, or the vendor-specific description
  * if the class is unknown.
  */
@@ -184,6 +232,7 @@ static enum USBTransferCode __GetDeviceDescriptor(
 {
     usb_device_descriptor_t deviceDescriptor;
     enum USBTransferCode     transferStatus;
+    oserr_t                  oserr;
 
     transferStatus = UsbGetDeviceDescriptor(&device->Base, &deviceDescriptor);
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
@@ -204,7 +253,10 @@ static enum USBTransferCode __GetDeviceDescriptor(
         deviceDescriptor.StringIndexSerialNumber);
 
     // Update information from the device descriptor
-    device->Base.device_mps   = deviceDescriptor.MaxPacketSize;
+    oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
+    if (oserr != OS_EOK) {
+        return USBTRANSFERCODE_INVALID;
+    }
     device->ManufactorerIndex = deviceDescriptor.StringIndexManufactor;
     device->ProductIndex      = deviceDescriptor.StringIndexProduct;
     device->SerialIndex       = deviceDescriptor.StringIndexSerialNumber;
@@ -302,6 +354,7 @@ __QueryInitialDeviceDescriptor(
 {
     usb_device_descriptor_t deviceDescriptor = { 0 };
     enum USBTransferCode    status;
+    oserr_t                 oserr;
     const uint8_t*          bytes = (const uint8_t*)&deviceDescriptor;
 
     // Read the first 8 bytes of the device descriptor to get the control endpoint's
@@ -315,10 +368,18 @@ __QueryInitialDeviceDescriptor(
             8,
             &deviceDescriptor
     );
-    if (status == USBTRANSFERCODE_SUCCESS) {
-        TRACE("USB EP0 descriptor bytes: %02x %02x %02x %02x %02x %02x %02x %02x",
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]);
-        device->Base.device_mps = deviceDescriptor.MaxPacketSize;
+    if (status != USBTRANSFERCODE_SUCCESS) {
+        return status;
+    }
+
+    TRACE("USB EP0 descriptor bytes: %02x %02x %02x %02x %02x %02x %02x %02x",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]);
+
+    // The address step gives this size to the controller, so it must be
+    // valid for the speed before SET_ADDRESS is sent.
+    oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
+    if (oserr != OS_EOK) {
+        return USBTRANSFERCODE_INVALID;
     }
     return status;
 }
