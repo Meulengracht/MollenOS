@@ -519,20 +519,15 @@ FdtWalkResources(
     );
 }
 
-oserr_t
-FdtFindResources(
-    _In_  const struct FdtTree* tree,
-    _In_  uint32_t              phandle,
-    _Out_ struct FdtResources*  resources)
+// Finds the first entry of the phandle index, which is sorted by phandle,
+// that holds the given phandle. Returns PhandleCount when no node has it.
+static size_t
+__PhandleIndexFind(
+    _In_ const struct FdtTree* tree,
+    _In_ uint32_t              phandle)
 {
-    const struct FdtResources* result;
-    size_t                     low = 0;
-    size_t                     high = tree->PhandleCount;
-
-    if (!phandle) {
-        FDT_DECODE_ERROR("FdtFindResources: phandle 0 is invalid (%u)", OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
+    size_t low = 0;
+    size_t high = tree->PhandleCount;
 
     while (low < high) {
         size_t middle = low + (high - low) / 2;
@@ -544,18 +539,60 @@ FdtFindResources(
     }
 
     if (low == tree->PhandleCount || tree->PhandleIndex[low]->Resources.Phandle != phandle) {
+        return tree->PhandleCount;
+    }
+    return low;
+}
+
+int
+FdtPhandleIsDisabled(
+    _In_ const struct FdtTree* tree,
+    _In_ uint32_t              phandle)
+{
+    const struct FdtResources* result;
+    size_t                     index;
+
+    if (!phandle) {
+        return 0;
+    }
+
+    index = __PhandleIndexFind(tree, phandle);
+    if (index == tree->PhandleCount) {
+        return 0;
+    }
+
+    result = &tree->PhandleIndex[index]->Resources;
+    return result->Disabled || result->ParentDisabled;
+}
+
+oserr_t
+FdtFindResources(
+    _In_  const struct FdtTree* tree,
+    _In_  uint32_t              phandle,
+    _Out_ struct FdtResources*  resources)
+{
+    const struct FdtResources* result;
+    size_t                     index;
+
+    if (!phandle) {
+        FDT_DECODE_ERROR("FdtFindResources: phandle 0 is invalid (%u)", OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    index = __PhandleIndexFind(tree, phandle);
+    if (index == tree->PhandleCount) {
         FDT_DECODE_WARNING("FdtFindResources: phandle %u was not found (%u)", phandle, OS_ENOENT);
         return OS_ENOENT;
     }
     
-    if (low + 1 < tree->PhandleCount && tree->PhandleIndex[low + 1]->Resources.Phandle == phandle) {
+    if (index + 1 < tree->PhandleCount && tree->PhandleIndex[index + 1]->Resources.Phandle == phandle) {
         FDT_DECODE_ERROR("FdtFindResources: nodes %u and %u have duplicate phandle %u (%u)",
-                         tree->PhandleIndex[low]->Resources.NodeOffset,
-                         tree->PhandleIndex[low + 1]->Resources.NodeOffset, phandle, OS_EINVALPARAMS);
+                         tree->PhandleIndex[index]->Resources.NodeOffset,
+                         tree->PhandleIndex[index + 1]->Resources.NodeOffset, phandle, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
     
-    result = &tree->PhandleIndex[low]->Resources;
+    result = &tree->PhandleIndex[index]->Resources;
     if (result->Malformed || result->ParentMalformed) {
         FDT_DECODE_ERROR("FdtFindResources: phandle %u node %u or its parent is malformed (%u)",
                          phandle, result->NodeOffset, OS_EINVALPARAMS);

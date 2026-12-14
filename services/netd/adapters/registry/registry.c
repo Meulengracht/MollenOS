@@ -713,17 +713,32 @@ __WaitForWork(
     struct ioset_event events[NET_ADAPTER_LIMIT + 2];
     int                count;
     struct timespec    until;
-    struct timespec    wait = { .tv_nsec = NET_ADAPTER_WORKER_WAIT_MILLISECONDS * NSEC_PER_MSEC };
+    struct timespec*   untilPointer = &until;
+    uint64_t           untilNanoseconds;
     TRACE("WaitForWork: %s", busy ? "immediate reschedule" : "waiting for work");
     
     // Client traffic and API calls wake ioset_wait right away. The short sleep
     // only drives retry timers and periodic polls when traffic is idle.
-    timespec_get(&until, TIME_UTC);
-    if (!busy) {
-        timespec_add(&until, &wait, &until);
+    // ioset_wait takes a time on the monotonic clock.
+    untilNanoseconds = NetworkAdapterRegistryMonotonicNanoseconds();
+    if (untilNanoseconds == 0) {
+        // The clock could not be read (the helper returns 0 then). A busy
+        // worker still polls again at once, with a deadline that has passed.
+        // An idle worker waits without an end: traffic and API calls still
+        // wake it, and it never spins.
+        WARNING_ONCE(netd_registry_clock, "__WaitForWork: the monotonic clock cannot be read, "
+                     "idle waits have no end");
+        untilNanoseconds = 1;
+        if (!busy) {
+            untilPointer = NULL;
+        }
+    } else if (!busy) {
+        untilNanoseconds += (uint64_t)NET_ADAPTER_WORKER_WAIT_MILLISECONDS * NSEC_PER_MSEC;
     }
+    until.tv_sec = (time_t)(untilNanoseconds / NSEC_PER_SEC);
+    until.tv_nsec = (long)(untilNanoseconds % NSEC_PER_SEC);
     
-    count = ioset_wait(g_eventSet, events, NET_ADAPTER_LIMIT + 2, &until);
+    count = ioset_wait(g_eventSet, events, NET_ADAPTER_LIMIT + 2, untilPointer);
     for (int i = 0; i < count; ++i) {
         // Drain the wake signal so the next ioset_wait sleeps normally.
         if (events[i].data.iod == g_wake) {

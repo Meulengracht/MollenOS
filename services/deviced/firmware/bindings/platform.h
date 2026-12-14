@@ -39,9 +39,12 @@
  * @param device Receives a self-contained description on success, unchanged on
  *               failure. Registry identity, name ownership and Pending are left
  *               unset for the caller to supply when publishing the device.
- * @return OS_EOK, OS_ENOENT for a disabled/unidentified node or unavailable
- *         interrupt controller, OS_ENOTSUPPORTED for unsupported bindings or
- *         descriptor capacity, or OS_EINVALPARAMS for malformed firmware.
+ * @return OS_EOK, OS_ENOENT for a disabled/unidentified node or an interrupt
+ *         controller phandle that no node has, OS_ENOTSUPPORTED for
+ *         unsupported bindings, descriptor capacity or an interrupt
+ *         controller that is disabled, or OS_EINVALPARAMS for malformed
+ *         firmware. The caller leaves out a node that is not supported and
+ *         keeps the rest of the tree.
  */
 __EXTERN oserr_t
 FdtDescribePlatformDevice(

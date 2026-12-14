@@ -167,6 +167,27 @@ FdtFindResources(
     _Out_ struct FdtResources*  resources);
 
 /**
+ * @brief Tell whether a numeric device-tree ID names a node that is disabled.
+ *
+ * FdtFindResources returns OS_ENOENT both when no node has the ID and when
+ * the node, or a node above it, is disabled. A caller that must treat the
+ * two differently asks here. An ID no node has is an error in the tree. An
+ * ID of a disabled node is not: a board tree keeps the blocks it does not
+ * use disabled, and an overlay can enable a device without the controller
+ * that the device refers to.
+ *
+ * @param tree Parsed firmware tree.
+ * @param phandle Numeric ID to look up.
+ * @return Nonzero if a node has this ID and that node or one of its parents
+ *         is disabled. Zero if the node is enabled, if no node has the ID,
+ *         or if the ID is 0.
+ */
+__EXTERN int
+FdtPhandleIsDisabled(
+    _In_ const struct FdtTree* tree,
+    _In_ uint32_t              phandle);
+
+/**
  * @brief Read one register range as it is written in the device tree.
  *
  * A node's "reg" property is a sequence of address-and-size pairs. The

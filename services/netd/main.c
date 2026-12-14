@@ -27,7 +27,7 @@
  *
  * ServiceInitialize runs once on a job of the service framework. The
  * sys_device events run on the Gracht server loop, so a device removal reports
- * Removed to the adapter hooks on that job. See docs/threading.md.
+ * Removed to the adapter hooks on that job.
  */
 
 //#define __TRACE

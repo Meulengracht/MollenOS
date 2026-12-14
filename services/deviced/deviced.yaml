@@ -5,7 +5,7 @@ service:
     - firmware-access
     - ramdisk-access
     - deviceio-management
-    - interrupt-control
+    - interrupt-host
 
   # Service API path registered at startup. Clients use this path to connect.
   path: /service/device

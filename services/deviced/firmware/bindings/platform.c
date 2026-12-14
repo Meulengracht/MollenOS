@@ -195,6 +195,7 @@ __ReadPlatformInterrupts(
     uint32_t            length = node->InterruptsExtendedLength;
     uint32_t            inherited = 0;
     uint32_t            offset = 0;
+    uint32_t            controller;
     struct FdtResources resources;
     const uint8_t*      arguments;
     oserr_t             status;
@@ -240,6 +241,23 @@ __ReadPlatformInterrupts(
             &resources,
             &arguments
         );
+        if (status == OS_ENOENT) {
+            // OS_ENOENT means the entry itself was read, but its controller
+            // is missing or disabled. offset still points at the entry,
+            // which starts with the phandle of its controller unless the
+            // controller is inherited.
+            controller = inherited ? inherited : FdtReadBe32(cells + offset);
+            if (FdtPhandleIsDisabled(tree, controller)) {
+                // The tree is well formed, but no interrupt of this node can
+                // arrive while its controller is disabled. Only this node is
+                // unusable, so report it as unsupported. The caller then
+                // leaves this node out and keeps every other device.
+                WARNING("__ReadPlatformInterrupts: node %u uses interrupt controller %u, "
+                    "which is disabled (%u)",
+                    node->NodeOffset, controller, OS_ENOTSUPPORTED);
+                return OS_ENOTSUPPORTED;
+            }
+        }
         if (status != OS_EOK) {
             ERROR("__ReadPlatformInterrupts: node %u has an invalid interrupt "
                 "reference at byte %u (%u)",
