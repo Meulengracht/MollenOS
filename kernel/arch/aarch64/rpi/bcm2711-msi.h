@@ -21,7 +21,7 @@
 #ifndef __VALI_AARCH64_RPI_BCM2711_MSI_H__
 #define __VALI_AARCH64_RPI_BCM2711_MSI_H__
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include "msi-firmware.h"
 
 // One pending bit per message; all 32 messages share one GIC parent interrupt.

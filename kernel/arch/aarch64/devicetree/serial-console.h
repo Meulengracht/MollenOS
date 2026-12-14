@@ -22,7 +22,7 @@
 #ifndef __ARM64_DT_SERIAL_CONSOLE_H__
 #define __ARM64_DT_SERIAL_CONSOLE_H__
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 
 /**
  * @brief The serial port picked as the kernel console.

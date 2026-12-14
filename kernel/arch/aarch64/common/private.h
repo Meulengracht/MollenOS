@@ -20,7 +20,7 @@
 #define __VALI_AARCH64_PRIVATE_H__
 
 #include <arch/aarch64/arch.h>
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include <vboot/vboot.h>
 
 #include "abi.h"

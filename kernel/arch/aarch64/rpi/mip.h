@@ -21,7 +21,7 @@
 #ifndef __VALI_AARCH64_RPI_MIP_H__
 #define __VALI_AARCH64_RPI_MIP_H__
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 
 #include "msi-firmware.h"
 #include "../common/private.h"

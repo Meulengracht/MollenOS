@@ -20,7 +20,7 @@
 #ifndef __VALI_AARCH64_RPI_POWER_H__
 #define __VALI_AARCH64_RPI_POWER_H__
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 
 /**
  * @brief Finds the power management block of a BCM2835 family SoC

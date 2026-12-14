@@ -22,7 +22,7 @@
  * build it on its own.
  */
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include <string.h>
 
 #include "serial-console.h"

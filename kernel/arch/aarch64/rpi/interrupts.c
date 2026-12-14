@@ -22,7 +22,7 @@
 #include <arch/interrupts.h>
 #include <component/ic.h>
 #include <debug.h>
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 #include <interrupts/interrupts.h>
 
 #include "../common/platform.h"

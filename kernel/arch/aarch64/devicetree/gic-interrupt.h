@@ -22,7 +22,7 @@
 #ifndef __ARM64_DT_GIC_INTERRUPT_H__
 #define __ARM64_DT_GIC_INTERRUPT_H__
 
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 
 /**
  * @brief One interrupt decoded from a GIC interrupt specifier.
