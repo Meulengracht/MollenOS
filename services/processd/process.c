@@ -779,18 +779,29 @@ PmCreateServiceProcess(
     return status;
 }
 
-static void
+// Sets ts to the time ms milliseconds from now on the monotonic clock, which
+// the usched waits take. Returns OS_EUNKNOWN, with ts unchanged, when the
+// clock cannot be read.
+static oserr_t
 __get_timestamp_from_now(
     _In_  unsigned int     ms,
     _Out_ struct timespec* ts)
 {
-    timespec_get(ts, TIME_UTC);
+    struct timespec now;
+
+    if (timespec_get(&now, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        return OS_EUNKNOWN;
+    }
+    
+    *ts = now;
+    
     ts->tv_sec += ms / 1000;
     ts->tv_nsec += NSEC_PER_MSEC * (ms % 1000);
     if (ts->tv_nsec >= NSEC_PER_SEC) {
         ts->tv_sec++;
         ts->tv_nsec -= NSEC_PER_SEC;
     }
+    return OS_EOK;
 }
 
 oserr_t
@@ -829,9 +840,15 @@ PmJoinProcess(
         return oserr;
     }
 
+    // Without a clock the join could end at any time, or never. Report the
+    // failure to the caller instead of waiting.
+    if (__get_timestamp_from_now(timeout, &until) != OS_EOK) {
+        WARNING_ONCE(processd_join_clock, "PmJoinProcess cannot read the monotonic clock, joins fail");
+        PmReleaseProcess(target);
+        return OS_EUNKNOWN;
+    }
+
     usched_mtx_lock(&target->mutex);
-    __get_timestamp_from_now(timeout, &until);
-    
     while (target->state == ProcessState_RUNNING) {
         status = usched_cnd_timedwait(&target->condition, &target->mutex, &until);
         if (status != 0 && target->state == ProcessState_RUNNING) {
@@ -930,7 +947,14 @@ PmRemoveExitedProcesses(void)
     struct __ExitPassContext sweep = { 0 };
     int                i;
 
-    timespec_get(&sweep.Now, TIME_UTC);
+    // Exit deadlines are times on the monotonic clock (__get_timestamp_from_now).
+    // Without a clock no deadline counts as passed in this pass: Now stays
+    // zero. A process whose primary thread is gone is still removed.
+    if (timespec_get(&sweep.Now, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        WARNING_ONCE(processd_sweep_clock, "PmRemoveExitedProcesses cannot read the monotonic clock, "
+                     "exit deadlines are not checked");
+        sweep.Now = (struct timespec) { 0 };
+    }
 
     // Collect and remove under the registry lock, so a lookup either finds a
     // TERMINATING process or none. The watcher state is updated under the same
@@ -972,7 +996,15 @@ __ExitWatcher(
     _CRT_UNUSED(cancellationToken);
 
     do {
-        __get_timestamp_from_now(PROCESS_EXIT_POLL_MS, &until);
+        // Without a clock the job cannot sleep, and this loop would never
+        // yield. Stop, and let the next PmTerminateProcess queue a new watcher.
+        if (__get_timestamp_from_now(PROCESS_EXIT_POLL_MS, &until) != OS_EOK) {
+            WARNING_ONCE(processd_watcher_clock, "__ExitWatcher cannot read the monotonic clock");
+            usched_mtx_lock(&g_processesLock);
+            g_exitWatcher = ExitWatcherState_IDLE;
+            usched_mtx_unlock(&g_processesLock);
+            return;
+        }
         if (usched_job_sleep(&until) != 0) {
             // Without the sleep this loop would never yield. Stop, and let
             // the next PmTerminateProcess queue a new watcher.
@@ -1050,7 +1082,14 @@ PmTerminateProcess(
 
     process->state     = ProcessState_TERMINATING;
     process->exit_code = exitCode;
-    __get_timestamp_from_now(PROCESS_EXIT_TIMEOUT_MS, &process->exit_deadline);
+    // Without a clock the process gets no exit deadline. Its record then
+    // stays until its primary thread is gone, and is never removed while the
+    // process may still run.
+    if (__get_timestamp_from_now(PROCESS_EXIT_TIMEOUT_MS, &process->exit_deadline) != OS_EOK) {
+        WARNING_ONCE(processd_exit_clock, "PmTerminateProcess cannot read the monotonic clock, "
+                     "exit deadlines are not set");
+        process->exit_deadline = (struct timespec) { .tv_sec = (time_t)INT64_MAX, .tv_nsec = 0 };
+    }
 
     // Joiners wake up now, with the exit code above.
     usched_cnd_notify_all(&process->condition);

@@ -81,8 +81,8 @@ __AwaitStep(
         return OS_ECONNABORTED;
     }
 
-    // RequestWait takes a UTC time point.
-    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+    // RequestWait takes a time on the monotonic clock.
+    if (timespec_get(&deadline, TIME_MONOTONIC) != TIME_MONOTONIC) {
         ERROR("powerd: the %s step could not read the clock", step);
         RequestAbandon(context, step);
         return OS_EUNKNOWN;
