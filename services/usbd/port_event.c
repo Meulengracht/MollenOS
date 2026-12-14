@@ -69,10 +69,11 @@ UsbCorePortEvent(
 
     // Create or remove a device only when the connection state changes.
     if (portDescriptor.Connected == 1 && port->Connected == 0) {
-        // Device setup updates the port status after reset.
+        // Device setup updates the port status after reset. It logs the step
+        // that failed itself, so a failure gives one line on the screen.
         oserr = UsbCoreDevicesCreate(controller, hub, port);
         if (oserr != OS_EOK) {
-            WARNING("USB: port %u event failed (%u)", portAddress, oserr);
+            TRACE("USB: port %u event failed (%u)", portAddress, oserr);
         }
     } else if (portDescriptor.Connected == 0 && port->Connected == 1) {
         // The device pointer is no longer valid after device removal.

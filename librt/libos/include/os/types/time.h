@@ -39,9 +39,13 @@ enum OSClockSource {
 };
 
 /**
- * @brief Timestamps are fixed places in time. It's equivalent to the
- * timespec of C, however it describes the absolute place in time, with
- * the epoch of January 1, 2000.
+ * @brief Timestamps are fixed places in time, like the timespec of C. The
+ * epoch depends on the clock: boot for OSTimeSource_MONOTONIC, and
+ * January 1, 2000 for OSTimeSource_UTC.
+ *
+ * Every deadline passed to a sleep or a wait, in the kernel and in the
+ * libraries, is a timestamp on OSTimeSource_MONOTONIC. The UTC clock jumps
+ * when it is set from the RTC, so it is only used for the date.
  */
 typedef struct OSTimestamp {
     int64_t Seconds;

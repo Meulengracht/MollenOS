@@ -20,7 +20,7 @@
 
 #include <ddk/video.h>
 #include <os/syslog.h>
-#include <stdatomic.h>
+#include <os/usched/mutex.h>
 #include <stdio.h>
 #include "console.h"
 #include "fb.h"
@@ -46,12 +46,14 @@ enum __ConsoleState {
 
 /**
  * @brief The console of syslogd. Framebuffer and Grid are only used by the
- * log reader job. State may be changed from any thread.
+ * log reader job. DrawLock is held for each draw on the framebuffer and for
+ * each change of State, so a change waits for a running draw to end.
  */
 typedef struct __Console {
-    Framebuffer_t                Framebuffer;
-    TextGrid_t                   Grid;
-    _Atomic(enum __ConsoleState) State;
+    Framebuffer_t       Framebuffer;
+    TextGrid_t          Grid;
+    struct usched_mtx   DrawLock;
+    enum __ConsoleState State;
 } __Console_t;
 
 // Names match the ones the kernel prints on serial. Both tables are indexed
@@ -71,6 +73,13 @@ static const uint32_t g_levelColors[] = {
 };
 
 static __Console_t g_console = { 0 };
+
+void
+ConsoleStartup(void)
+{
+    usched_mtx_init(&g_console.DrawLock, USCHED_MUTEX_PLAIN);
+    g_console.State = __CONSOLE_STATE_SHOWING;
+}
 
 oserr_t
 ConsoleInitialize(void)
@@ -117,8 +126,13 @@ ConsoleInitialize(void)
         return status;
     }
 
-    FramebufferClear(&g_console.Framebuffer);
-    atomic_store(&g_console.State, __CONSOLE_STATE_SHOWING);
+    // An inhibit may have come before the framebuffer was mapped. The screen
+    // then belongs to someone else, and the uninhibit clears it later.
+    usched_mtx_lock(&g_console.DrawLock);
+    if (g_console.State != __CONSOLE_STATE_INHIBITED) {
+        FramebufferClear(&g_console.Framebuffer);
+    }
+    usched_mtx_unlock(&g_console.DrawLock);
     return OS_EOK;
 }
 
@@ -168,36 +182,41 @@ ConsoleShowDropped(
 void
 ConsoleDraw(void)
 {
-    enum __ConsoleState state = atomic_load(&g_console.State);
-
-    if (state == __CONSOLE_STATE_INHIBITED) {
+    // The lock is held for the whole draw. An inhibit that comes meanwhile
+    // waits for it, and its caller is answered only after the draw ended.
+    usched_mtx_lock(&g_console.DrawLock);
+    if (g_console.State == __CONSOLE_STATE_INHIBITED) {
+        usched_mtx_unlock(&g_console.DrawLock);
         return;
     }
 
-    // If an inhibit comes in between the load and the exchange, the exchange
-    // fails and nothing is drawn.
-    if (state == __CONSOLE_STATE_REDRAW) {
-        if (!atomic_compare_exchange_strong(&g_console.State, &state, __CONSOLE_STATE_SHOWING)) {
-            return;
-        }
+    if (g_console.State == __CONSOLE_STATE_REDRAW) {
+        g_console.State = __CONSOLE_STATE_SHOWING;
         FramebufferClear(&g_console.Framebuffer);
         TextGridMarkAllDirty(&g_console.Grid);
     }
     FramebufferDrawGrid(&g_console.Framebuffer, &g_console.Grid);
+    usched_mtx_unlock(&g_console.DrawLock);
 }
 
 void
 ConsoleInhibit(void)
 {
-    atomic_store(&g_console.State, __CONSOLE_STATE_INHIBITED);
+    // Taking the lock waits for a running draw to end. Every draw after this
+    // one sees the inhibited state and draws nothing.
+    usched_mtx_lock(&g_console.DrawLock);
+    g_console.State = __CONSOLE_STATE_INHIBITED;
+    usched_mtx_unlock(&g_console.DrawLock);
 }
 
 void
 ConsoleUninhibit(void)
 {
-    enum __ConsoleState expected = __CONSOLE_STATE_INHIBITED;
-
     // Only an inhibited console needs a redraw. A console that is showing
     // already keeps doing so.
-    atomic_compare_exchange_strong(&g_console.State, &expected, __CONSOLE_STATE_REDRAW);
+    usched_mtx_lock(&g_console.DrawLock);
+    if (g_console.State == __CONSOLE_STATE_INHIBITED) {
+        g_console.State = __CONSOLE_STATE_REDRAW;
+    }
+    usched_mtx_unlock(&g_console.DrawLock);
 }

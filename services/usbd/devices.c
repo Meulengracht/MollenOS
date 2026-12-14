@@ -96,7 +96,8 @@ GetMaxPacketSizeControl(
  * @param device The device to update. device->Base.speed must be set.
  * @param descriptorValue The bMaxPacketSize0 field of the device descriptor.
  * @return OS_EOK on success, or OS_EINVALPARAMS if the value is not valid for
- *         the speed. device->Base.device_mps is unchanged on failure.
+ *         the speed. device->Base.device_mps is unchanged on failure. The
+ *         caller logs the failure with the step that read the value.
  */
 static oserr_t
 __SetControlPacketSize(
@@ -117,14 +118,63 @@ __SetControlPacketSize(
     }
 
     if (!valid) {
-        ERROR("[usb] hub address %u port %u: invalid bMaxPacketSize0 %u in device descriptor for speed %u",
-              device->Base.hub_address, device->Base.port_address,
-              descriptorValue, device->Base.speed);
         return OS_EINVALPARAMS;
     }
 
     device->Base.device_mps = packetSize;
     return OS_EOK;
+}
+
+/**
+ * @brief Gives a short name for a USB speed, for log lines.
+ */
+static const char*
+__SpeedName(
+    _In_ enum USBSpeed speed)
+{
+    switch (speed) {
+        case USBSPEED_LOW:        return "low-speed";
+        case USBSPEED_FULL:       return "full-speed";
+        case USBSPEED_HIGH:       return "high-speed";
+        case USBSPEED_SUPER:      return "super-speed";
+        case USBSPEED_SUPER_PLUS: return "super-speed-plus";
+        default:                  return "unknown-speed";
+    }
+}
+
+/**
+ * @brief Gives a short reason for a failed transfer, for the error line of the
+ * enumeration step that made the request.
+ */
+static const char*
+__TransferCodeName(
+    _In_ enum USBTransferCode code)
+{
+    switch (code) {
+        case USBTRANSFERCODE_SUCCESS:            return "success";
+        case USBTRANSFERCODE_CANCELLED:          return "transfer cancelled";
+        case USBTRANSFERCODE_NOBANDWIDTH:        return "no bandwidth";
+        case USBTRANSFERCODE_STALL:              return "device stalled the request";
+        case USBTRANSFERCODE_NORESPONSE:         return "no response from the device";
+        case USBTRANSFERCODE_DATATOGGLEMISMATCH: return "data toggle mismatch";
+        case USBTRANSFERCODE_BUFFERERROR:        return "buffer error";
+        case USBTRANSFERCODE_NAK:                return "device answered NAK";
+        case USBTRANSFERCODE_BABBLE:             return "babble";
+        case USBTRANSFERCODE_TIMEOUT:            return "no answer from the controller within 5 seconds";
+        default:                                 return "transfer failed in the controller";
+    }
+}
+
+/**
+ * @brief Tells if a failed request is worth one more try. A request that ran
+ * out of time is not tried again: the controller did not answer within the
+ * time limit, and a second try would only double the wait.
+ */
+static bool
+__ShouldRetry(
+    _In_ enum USBTransferCode code)
+{
+    return code != USBTRANSFERCODE_SUCCESS && code != USBTRANSFERCODE_TIMEOUT;
 }
 
 /**
@@ -227,19 +277,27 @@ __LoadDeviceDriver(
     return device->DeviceId == UUID_INVALID ? OS_EUNKNOWN : OS_EOK;
 }
 
-static enum USBTransferCode __GetDeviceDescriptor(
-        _In_ UsbPortDevice_t* device)
+/**
+ * @brief Reads the full 18-byte device descriptor and takes the identity of
+ * the device from it. Logs one error line on failure.
+ */
+static oserr_t
+__GetDeviceDescriptor(
+    _In_ UsbPortDevice_t* device)
 {
     usb_device_descriptor_t deviceDescriptor;
-    enum USBTransferCode     transferStatus;
-    oserr_t                  oserr;
+    enum USBTransferCode    transferStatus;
+    oserr_t                 oserr;
 
     transferStatus = UsbGetDeviceDescriptor(&device->Base, &deviceDescriptor);
-    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+    if (__ShouldRetry(transferStatus)) {
         transferStatus = UsbGetDeviceDescriptor(&device->Base, &deviceDescriptor);
-        if (transferStatus != USBTRANSFERCODE_SUCCESS) {
-            return transferStatus;
-        }
+    }
+    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+        ERROR("[usb] [%u:%u] enumeration stopped at device descriptor: %s",
+              device->Base.hub_address, device->Base.port_address,
+              __TransferCodeName(transferStatus));
+        return OS_EUNKNOWN;
     }
 
     // Debug Information
@@ -255,7 +313,10 @@ static enum USBTransferCode __GetDeviceDescriptor(
     // Update information from the device descriptor
     oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
     if (oserr != OS_EOK) {
-        return USBTRANSFERCODE_INVALID;
+        ERROR("[usb] [%u:%u] enumeration stopped at device descriptor: bMaxPacketSize0 %u is not valid at %s",
+              device->Base.hub_address, device->Base.port_address,
+              deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.speed));
+        return oserr;
     }
     device->ManufactorerIndex = deviceDescriptor.StringIndexManufactor;
     device->ProductIndex      = deviceDescriptor.StringIndexProduct;
@@ -264,7 +325,7 @@ static enum USBTransferCode __GetDeviceDescriptor(
     device->ProductId         = deviceDescriptor.ProductId;
     device->Class             = deviceDescriptor.Class;
     device->Subclass          = deviceDescriptor.Subclass;
-    return transferStatus;
+    return OS_EOK;
 }
 
 // TODO: Read the supported language list before requesting strings.
@@ -285,9 +346,9 @@ __GetDeviceString(
 
     TRACE("USB string request: address=%u index=%u language=%04x attempt=1",
         device->Base.device_address, stringIndex, USB_LANGUAGE_ENGLISH);
-    
+
     transferStatus = UsbGetStringDescriptor(&device->Base, USB_LANGUAGE_ENGLISH, stringIndex, stringOut);
-    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+    if (__ShouldRetry(transferStatus)) {
         TRACE("USB string request: address=%u index=%u language=%04x attempt=2 previous=%u",
             device->Base.device_address, stringIndex, USB_LANGUAGE_ENGLISH, transferStatus);
         transferStatus = UsbGetStringDescriptor(&device->Base, USB_LANGUAGE_ENGLISH, stringIndex, stringOut);
@@ -297,60 +358,99 @@ __GetDeviceString(
     return transferStatus;
 }
 
-static enum USBTransferCode __GetDeviceIdentification(
-        _In_ UsbPortDevice_t* device)
+/**
+ * @brief Reads the manufacturer, product and serial strings. Logs one error
+ * line, naming the string index, on failure.
+ */
+static oserr_t
+__GetDeviceIdentification(
+    _In_ UsbPortDevice_t* device)
 {
+    struct {
+        uint8_t     Index;
+        mstring_t** String;
+    } strings[3] = {
+        { device->ManufactorerIndex, &device->Manufacturer },
+        { device->ProductIndex,      &device->Product },
+        { device->SerialIndex,       &device->Serial }
+    };
     enum USBTransferCode transferStatus;
 
-    transferStatus = __GetDeviceString(device, device->ManufactorerIndex, &device->Manufacturer);
-    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
-        return transferStatus;
+    for (int i = 0; i < 3; i++) {
+        transferStatus = __GetDeviceString(device, strings[i].Index, strings[i].String);
+        if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+            ERROR("[usb] [%u:%u] enumeration stopped at string descriptor %u: %s",
+                  device->Base.hub_address, device->Base.port_address,
+                  strings[i].Index, __TransferCodeName(transferStatus));
+            return OS_EUNKNOWN;
+        }
     }
-
-    transferStatus = __GetDeviceString(device, device->ProductIndex, &device->Product);
-    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
-        return transferStatus;
-    }
-    return __GetDeviceString(device, device->SerialIndex, &device->Serial);
+    return OS_EOK;
 }
 
-static enum USBTransferCode __GetConfiguration(
-        _In_ UsbPortDevice_t* device)
+/**
+ * @brief Reads the configuration descriptor. When the device class is 0, the
+ * class and subclass of the first interface are used instead. Logs one error
+ * line on failure.
+ */
+static oserr_t
+__GetConfiguration(
+    _In_ UsbPortDevice_t* device)
 {
     usb_device_configuration_t configuration;
-    enum USBTransferCode        transferStatus;
+    enum USBTransferCode       transferStatus;
 
     transferStatus = UsbGetActiveConfigDescriptor(&device->Base, &configuration);
-    if (transferStatus == USBTRANSFERCODE_SUCCESS) {
-        TRACE("__GetConfiguration current configuration=%u", configuration.base.ConfigurationValue);
-        device->DefaultConfiguration = configuration.base.ConfigurationValue;
-
-        // If the device class is 0, use the class and subclass of the first interface.
-        if (device->Class == USB_CLASS_INTERFACE) {
-            device->Class    = configuration.interfaces[0].settings[0].base.Class;
-            device->Subclass = configuration.interfaces[0].settings[0].base.Subclass;
-        }
-        UsbFreeConfigDescriptor(&configuration);
+    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+        ERROR("[usb] [%u:%u] enumeration stopped at configuration descriptor: %s",
+              device->Base.hub_address, device->Base.port_address,
+              __TransferCodeName(transferStatus));
+        return OS_EUNKNOWN;
     }
-    return transferStatus;
+
+    TRACE("__GetConfiguration current configuration=%u", configuration.base.ConfigurationValue);
+    device->DefaultConfiguration = configuration.base.ConfigurationValue;
+
+    // If the device class is 0, use the class and subclass of the first interface.
+    if (device->Class == USB_CLASS_INTERFACE) {
+        device->Class    = configuration.interfaces[0].settings[0].base.Class;
+        device->Subclass = configuration.interfaces[0].settings[0].base.Subclass;
+    }
+    UsbFreeConfigDescriptor(&configuration);
+    return OS_EOK;
 }
 
-static enum USBTransferCode
+/**
+ * @brief Selects the configuration read by __GetConfiguration with
+ * SET_CONFIGURATION. Logs one error line on failure.
+ */
+static oserr_t
 __SetDefaultConfiguration(
-        _In_ UsbPortDevice_t* device)
+    _In_ UsbPortDevice_t* device)
 {
     enum USBTransferCode transferStatus;
 
     transferStatus = UsbSetConfiguration(&device->Base, device->DefaultConfiguration);
-    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+    if (__ShouldRetry(transferStatus)) {
         transferStatus = UsbSetConfiguration(&device->Base, device->DefaultConfiguration);
     }
-    return transferStatus;
+    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+        ERROR("[usb] [%u:%u] enumeration stopped at SET_CONFIGURATION %u: %s",
+              device->Base.hub_address, device->Base.port_address,
+              device->DefaultConfiguration, __TransferCodeName(transferStatus));
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
 }
 
-static enum USBTransferCode
+/**
+ * @brief Reads the first 8 bytes of the device descriptor at address zero, to
+ * learn the control packet size before SET_ADDRESS. Only used below
+ * SuperSpeed. Logs one error line on failure.
+ */
+static oserr_t
 __QueryInitialDeviceDescriptor(
-        _In_ UsbPortDevice_t* device)
+    _In_ UsbPortDevice_t* device)
 {
     usb_device_descriptor_t deviceDescriptor = { 0 };
     enum USBTransferCode    status;
@@ -369,7 +469,10 @@ __QueryInitialDeviceDescriptor(
             &deviceDescriptor
     );
     if (status != USBTRANSFERCODE_SUCCESS) {
-        return status;
+        ERROR("[usb] [%u:%u] enumeration stopped at 8-byte device descriptor: %s",
+              device->Base.hub_address, device->Base.port_address,
+              __TransferCodeName(status));
+        return OS_EUNKNOWN;
     }
 
     TRACE("USB EP0 descriptor bytes: %02x %02x %02x %02x %02x %02x %02x %02x",
@@ -379,9 +482,48 @@ __QueryInitialDeviceDescriptor(
     // valid for the speed before SET_ADDRESS is sent.
     oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
     if (oserr != OS_EOK) {
-        return USBTRANSFERCODE_INVALID;
+        ERROR("[usb] [%u:%u] enumeration stopped at 8-byte device descriptor: bMaxPacketSize0 %u is not valid at %s",
+              device->Base.hub_address, device->Base.port_address,
+              deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.speed));
+        return oserr;
     }
-    return status;
+    return OS_EOK;
+}
+
+/**
+ * @brief Resets the port the device is on and checks that the device is still
+ * connected and the port enabled afterwards. Logs one error line on failure.
+ *
+ * @param step Name of the reset for the error line, "first port reset" or
+ *        "second port reset".
+ * @param portDescriptorOut Receives the port status after the reset.
+ */
+static oserr_t
+__ResetPort(
+    _In_  UsbHub_t*            usbHub,
+    _In_  UsbPortDevice_t*     device,
+    _In_  const char*          step,
+    _Out_ USBPortDescriptor_t* portDescriptorOut)
+{
+    oserr_t oserr;
+
+    oserr = UsbHubResetPort(usbHub->DriverId, usbHub->DeviceId, device->Base.port_address, portDescriptorOut);
+    if (oserr != OS_EOK) {
+        ERROR("[usb] [%u:%u] enumeration stopped at %s: %s (error %u)",
+              device->Base.hub_address, device->Base.port_address, step,
+              oserr == OS_ETIMEOUT ? "no answer from the hub driver within 10 seconds" : "reset failed",
+              oserr);
+        return oserr;
+    }
+
+    // The device must still be connected and enabled after reset.
+    if (portDescriptorOut->Connected != 1 || portDescriptorOut->Enabled != 1) {
+        ERROR("[usb] [%u:%u] enumeration stopped at %s: port connected %u enabled %u after the reset",
+              device->Base.hub_address, device->Base.port_address, step,
+              portDescriptorOut->Connected, portDescriptorOut->Enabled);
+        return OS_ENOENT;
+    }
+    return OS_EOK;
 }
 
 static oserr_t
@@ -408,7 +550,7 @@ __ClearEnumerationRecovery(
         pending->Pending = false;
         return OS_EOK;
     }
-    
+
     status = UsbHubDisablePort(pending->HubDriverId, pending->HubDeviceId, pending->PortAddress);
     if (status == OS_EOK) {
         pending->Pending = false;
@@ -419,6 +561,28 @@ __ClearEnumerationRecovery(
     return status;
 }
 
+/**
+ * @brief Enumerates the device on a port that has just been connected.
+ *
+ * The steps run in this order:
+ *  1. Reset the port. The device answers at address zero afterwards.
+ *  2. Below SuperSpeed only: read the first 8 bytes of the device descriptor
+ *     to learn the control packet size, then reset the port again. This is the
+ *     order older devices expect. SuperSpeed devices always use 512 bytes, so
+ *     they skip both, like Linux does (its "old scheme" for SuperSpeed). A
+ *     second reset of a USB 3 port is a hot reset, which is not needed there.
+ *  3. Reserve an address and send SET_ADDRESS. An xHCI controller turns this
+ *     into its Address Device command.
+ *  4. Read the full device descriptor, the strings and the configuration
+ *     descriptor, and select the configuration.
+ *  5. Register the device with deviced, which loads the class driver.
+ *
+ * Every step either finishes or logs one error line that names the port
+ * ([hub address:port]), the step and the reason. Every request has a time
+ * limit (see UsbExecutePacket and UsbHubResetPort), so a step that gets no
+ * answer ends in an error line instead of waiting forever. On success one
+ * debug line describes the device.
+ */
 oserr_t
 UsbCoreDevicesCreate(
     _In_ UsbController_t* usbController,
@@ -431,10 +595,12 @@ UsbCoreDevicesCreate(
     UsbPortDevice_t*     device;
     int                  reservedAddress = 0;
 
-    TRACE("[usb] [%u:%u] setting up", usbHub->PortAddress, usbPort->Address);
+    TRACE("[usb] [%u:%u] setting up", usbHub->DeviceAddress, usbPort->Address);
 
     // The port must not already have a connected device.
     if (usbPort->Connected && usbPort->Device != NULL) {
+        ERROR("[usb] [%u:%u] enumeration stopped at setup: the port already has a device",
+              usbHub->DeviceAddress, usbPort->Address);
         return OS_EUNKNOWN;
     }
 
@@ -448,6 +614,8 @@ UsbCoreDevicesCreate(
     // Allocate and clear the device state.
     device = (UsbPortDevice_t*)malloc(sizeof(UsbPortDevice_t));
     if (!device) {
+        ERROR("[usb] [%u:%u] enumeration stopped at setup: out of memory",
+              usbHub->DeviceAddress, usbPort->Address);
         return OS_EOOM;
     }
     memset(device, 0, sizeof(UsbPortDevice_t));
@@ -465,6 +633,7 @@ UsbCoreDevicesCreate(
     device->Base.speed                = usbPort->Speed;
     device->Base.device_mps           = GetMaxPacketSizeControl(usbPort->Speed);
     device->Base.configuration_length = 0;
+    device->DeviceId                  = UUID_INVALID;
 
     // Record the port before reset can yield or fail. Clear Pending after the
     // SET_ADDRESS recovery delay. On failure, disable the port before the next
@@ -477,119 +646,118 @@ UsbCoreDevicesCreate(
     };
 
     // Initialize the port by resetting it
-    TRACE("[usb] [%u:%u] first reset begin", usbHub->PortAddress, usbPort->Address);
-    if (UsbHubResetPort(usbHub->DriverId, usbHub->DeviceId, usbPort->Address, &portDescriptor) != OS_EOK) {
-        ERROR("UsbCoreDevicesCreate: [%u:%u] failed to initialize usb-device [1st-reset]",
-              usbHub->PortAddress, usbPort->Address);
+    oserr = __ResetPort(usbHub, device, "first port reset", &portDescriptor);
+    if (oserr != OS_EOK) {
         goto device_error;
     }
     TRACE("[usb] [%u:%u] first reset complete: connected=%u enabled=%u speed=%u",
-        usbHub->PortAddress, usbPort->Address,
+        usbHub->DeviceAddress, usbPort->Address,
         portDescriptor.Connected, portDescriptor.Enabled, portDescriptor.Speed);
-
-    // The device must still be connected and enabled after reset.
-    if (portDescriptor.Connected != 1 || portDescriptor.Enabled != 1) {
-        goto device_error;
-    }
 
     // Update port
     usbPort->Connected = 1;
     usbPort->Enabled   = 1;
     usbPort->Speed     = portDescriptor.Speed;
-    
+
     device->Base.speed = usbPort->Speed;
     device->Base.device_mps = GetMaxPacketSizeControl(usbPort->Speed);
 
     // Wait 100 ms after reset. Devices have stalled when accessed sooner.
     thrd_sleep(&(struct timespec) { .tv_nsec = 100 * NSEC_PER_MSEC }, NULL);
 
-    // The first request after an initial reset must be the Device Descriptor
-    // request with a length less than or equal to max packet size.
-    TRACE("[usb] [%u:%u] initial descriptor begin", usbHub->PortAddress, usbPort->Address);
-    usbStatus = __QueryInitialDeviceDescriptor(device);
-    TRACE("[usb] [%u:%u] initial descriptor complete: status=%u packet-size=%u",
-        usbHub->PortAddress, usbPort->Address, usbStatus, device->Base.device_mps);
-    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("UsbCoreDevicesCreate: [%u:%u] failed to initialize usb-device [query-initial-dd]: %u",
-              usbHub->PortAddress, usbPort->Address, usbStatus);
-        goto device_error;
-    }
+    if (device->Base.speed != USBSPEED_SUPER && device->Base.speed != USBSPEED_SUPER_PLUS) {
+        // The first request after an initial reset must be the Device Descriptor
+        // request with a length less than or equal to max packet size.
+        oserr = __QueryInitialDeviceDescriptor(device);
+        if (oserr != OS_EOK) {
+            goto device_error;
+        }
 
-    // Reset again after reading the initial descriptor bytes, then set the
-    // address before requesting the full 18-byte descriptor.
-    TRACE("[usb] [%u:%u] second reset begin", usbHub->PortAddress, usbPort->Address);
-    oserr = UsbHubResetPort(usbHub->DriverId, usbHub->DeviceId, usbPort->Address, &portDescriptor);
-    if (oserr != OS_EOK) {
-        ERROR("UsbCoreDevicesCreate: [%u:%u] failed to initialize usb-device [2nd-reset]",
-              usbHub->PortAddress, usbPort->Address);
-        goto device_error;
+        // Reset again after reading the initial descriptor bytes, then set the
+        // address before requesting the full 18-byte descriptor.
+        oserr = __ResetPort(usbHub, device, "second port reset", &portDescriptor);
+        if (oserr != OS_EOK) {
+            goto device_error;
+        }
+
+        // USB 2.0 gives a device 10 ms to recover from a reset before it must
+        // answer SET_ADDRESS (TRSTRCY). Linux waits 50 ms, and so do we.
+        thrd_sleep(&(struct timespec) { .tv_nsec = 50 * NSEC_PER_MSEC }, NULL);
     }
 
     // Allocate a device-address
-    if (UsbCoreControllerReserveAddress(usbController, &reservedAddress) != OS_EOK) {
-        ERROR("(UsbReserveAddress %u) Failed to setup port %u:%u",
-              usbController->Device, usbHub->PortAddress, usbPort->Address);
+    oserr = UsbCoreControllerReserveAddress(usbController, &reservedAddress);
+    if (oserr != OS_EOK) {
+        ERROR("[usb] [%u:%u] enumeration stopped at address reservation: no free address (error %u)",
+              usbHub->DeviceAddress, usbPort->Address, oserr);
         goto device_error;
     }
 
     // Set device address for the new device
     TRACE("[usb] [%u:%u] new device address => %i",
-          usbHub->PortAddress, usbPort->Address, reservedAddress);
+          usbHub->DeviceAddress, usbPort->Address, reservedAddress);
     usbStatus = UsbSetAddress(&device->Base, reservedAddress);
-    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
+    if (__ShouldRetry(usbStatus)) {
         usbStatus = UsbSetAddress(&device->Base, reservedAddress);
-        if (usbStatus != USBTRANSFERCODE_SUCCESS) {
-            ERROR("[usb] [%u:%u] UsbSetAddress failed - %u",
-                  usbHub->PortAddress, usbPort->Address, (size_t)usbStatus);
-            goto device_error;
-        }
     }
-    
+    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
+        ERROR("[usb] [%u:%u] enumeration stopped at SET_ADDRESS %i: %s",
+              usbHub->DeviceAddress, usbPort->Address, reservedAddress,
+              __TransferCodeName(usbStatus));
+        goto device_error;
+    }
+
     // Allow 10 ms for the device to recover after SET_ADDRESS.
     device->Base.device_address = reservedAddress;
     thrd_sleep(&(struct timespec) { .tv_nsec = 10 * NSEC_PER_MSEC }, NULL);
     usbController->EnumerationRecovery.Pending = false;
 
-    usbStatus = __GetDeviceDescriptor(device);
-    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("[usb] [%u:%u] __GetDeviceDescriptor failed", usbHub->PortAddress, usbPort->Address);
+    oserr = __GetDeviceDescriptor(device);
+    if (oserr != OS_EOK) {
         goto device_error;
     }
 
-    usbStatus = __GetDeviceIdentification(device);
-    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("[usb] [%u:%u] __GetDeviceIdentification failed", usbHub->PortAddress, usbPort->Address);
+    oserr = __GetDeviceIdentification(device);
+    if (oserr != OS_EOK) {
         goto device_error;
     }
 
-    usbStatus = __GetConfiguration(device);
-    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("[usb] [%u:%u] __GetConfiguration failed", usbHub->PortAddress, usbPort->Address);
+    oserr = __GetConfiguration(device);
+    if (oserr != OS_EOK) {
         goto device_error;
     }
 
-    usbStatus = __SetDefaultConfiguration(device);
-    if (usbStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("[usb] [%u:%u] __SetDefaultConfiguration failed", usbHub->PortAddress, usbPort->Address);
+    oserr = __SetDefaultConfiguration(device);
+    if (oserr != OS_EOK) {
         goto device_error;
     }
-    
-    TRACE("[usb] [%u:%u] setup success", usbHub->PortAddress, usbPort->Address);
+
+    TRACE("[usb] [%u:%u] setup success", usbHub->DeviceAddress, usbPort->Address);
     oserr = __LoadDeviceDriver(usbController, device);
-    if (oserr == OS_EOK) {
-        return OS_EOK;
+    if (oserr != OS_EOK) {
+        ERROR("[usb] [%u:%u] enumeration stopped at driver registration: deviced did not register the device",
+              usbHub->DeviceAddress, usbPort->Address);
+        goto device_error;
     }
 
-    // All errors are handled here
+    // The class driver is chosen by deviced, so usbd only knows the device id
+    // it registered. The class is the interface class when the device class is 0.
+    DEBUG("[usb] [%u:%u] %s device %04x:%04x class %02x at address %u, registered as device %u",
+          usbHub->DeviceAddress, usbPort->Address, __SpeedName(device->Base.speed),
+          device->VendorId, device->ProductId, device->Class,
+          device->Base.device_address, device->DeviceId);
+    return OS_EOK;
+
+    // All errors are handled here. The failed step has already logged its line.
 device_error:
-    TRACE("[usb] [%u:%u] setup failed", usbHub->PortAddress, usbPort->Address);
-    
+    TRACE("[usb] [%u:%u] setup failed", usbHub->DeviceAddress, usbPort->Address);
+
     // SET_ADDRESS may have reached the device even if the response failed.
     // Disable the port before its address is reused or another port is reset.
     // This is also required if descriptor reads, configuration, or driver
     // registration fail after the address was assigned.
     usbController->EnumerationRecovery.Pending = true;
-    
+
     (void)__ClearEnumerationRecovery(usbController);
     if (reservedAddress != 0 && device->Base.device_address == 0) {
         UsbCoreControllerReleaseAddress(usbController, reservedAddress);

@@ -40,8 +40,8 @@ extern gracht_server_t* __crt_get_module_server(void);
 
 static list_t g_devices = LIST_INIT;
 
-HidDevice_t*
-HidDeviceGet(
+HIDDevice_t*
+HIDDeviceGet(
         _In_ uuid_t deviceId)
 {
     return list_find_value(&g_devices, (void*)(uintptr_t)deviceId);
@@ -86,7 +86,7 @@ DestroyElement(
         _In_ element_t* Element,
         _In_ void*      Context)
 {
-    HidDeviceDestroy(Element->value);
+    HIDDeviceDestroy(Element->value);
 }
 
 void
@@ -106,9 +106,9 @@ OnRegister(
 void ctt_driver_register_device_invocation(struct gracht_message* message, const struct sys_device* device)
 {
     UsbDevice_t* usbDevice = (UsbDevice_t*)from_sys_device(device);
-    HidDevice_t* hidDevice;
+    HIDDevice_t* hidDevice;
 
-    hidDevice = HidDeviceCreate(usbDevice);
+    hidDevice = HIDDeviceCreate(usbDevice);
     if (!hidDevice) {
         ERROR("ctt_driver_register_device_invocation failed to create HID device");
         return;
@@ -119,13 +119,13 @@ void ctt_driver_register_device_invocation(struct gracht_message* message, const
 oserr_t OnUnregister(
     _In_ Device_t* device)
 {
-    HidDevice_t* hidDevice = HidDeviceGet(device->Id);
+    HIDDevice_t* hidDevice = HIDDeviceGet(device->Id);
     if (hidDevice == NULL) {
         return OS_ENOENT;
     }
 
     list_remove(&g_devices, &hidDevice->Header);
-    HidDeviceDestroy(hidDevice);
+    HIDDeviceDestroy(hidDevice);
     return OS_EOK;
 }
 
@@ -139,7 +139,7 @@ void ctt_driver_get_device_protocols_invocation(struct gracht_message* message, 
 void ctt_input_stat_invocation(struct gracht_message* message, const uuid_t deviceId)
 {
     struct UsbHidReportCollectionItem* item;
-    HidDevice_t*                       hidDevice = HidDeviceGet(deviceId);
+    HIDDevice_t*                       hidDevice = HIDDeviceGet(deviceId);
     if (!hidDevice || !hidDevice->Collection) {
         ctt_input_event_stats_single(__crt_get_module_server(), message->client, deviceId, CTT_INPUT_TYPE_INVALID);
         return;
@@ -162,30 +162,21 @@ __OnTransferStatus(
     _In_ const enum ctt_usb_transfer_status status,
     _In_ const size_t                       dataIndex)
 {
-    HidDevice_t* hidDevice = NULL;
+    HIDDevice_t* hidDevice = NULL;
     TRACE("__OnTransferStatus(transferId %p, status %u, dataIndex %" PRIuIN ")",
           (void*)transferId, status, dataIndex);
 
     foreach(element, &g_devices) {
-        HidDevice_t* i = element->value;
+        HIDDevice_t* i = element->value;
         if (i->TransferId == transferId) {
             hidDevice = i;
             break;
         }
     }
 
+    // HidInterrupt also clears a stall of the interrupt endpoint.
     if (hidDevice) {
-        if (status == CTT_USB_TRANSFER_STATUS_STALL) {
-            WARNING("__OnTransferStatus stall, trying to fix");
-            // we must clear stall condition and reset endpoint
-            UsbClearFeature(&hidDevice->Base->DeviceContext, USBPACKET_DIRECTION_ENDPOINT,
-                            USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address), USB_FEATURE_HALT);
-            UsbEndpointReset(&hidDevice->Base->DeviceContext,
-                             USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address));
-            UsbTransferResetPeriodic(&hidDevice->Base->DeviceContext, hidDevice->TransferId);
-        } else {
-            HidInterrupt(hidDevice, to_usbcode(status), dataIndex);
-        }
+        HidInterrupt(hidDevice, to_usbcode(status), dataIndex);
     }
 }
 
@@ -196,7 +187,7 @@ void ctt_driver_ioctl_invocation(
         _In_ const uint8_t*         out,
         _In_ const uint32_t         out_count)
 {
-    HidDevice_t* device = HidDeviceGet(deviceId);
+    HIDDevice_t* device = HIDDeviceGet(deviceId);
     if (device == NULL) {
         ctt_driver_ioctl_response(message, NULL, 0, OS_ENOENT);
         return;

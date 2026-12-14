@@ -18,8 +18,9 @@
  * - Shows kernel log messages on the boot framebuffer. Messages are written
  *   to a text grid, and ConsoleDraw draws the rows that changed.
  * - Only the log reader job calls ConsoleShow* and ConsoleDraw. Inhibit and
- *   uninhibit come from protocol calls, which may run on another thread, so
- *   they only change an atomic state that ConsoleDraw reads.
+ *   uninhibit come from protocol calls, which run as other jobs and maybe on
+ *   another thread. A lock is held for each draw and for each change of the
+ *   state, so an inhibit waits for a draw that is running.
  */
 
 #ifndef __SYSLOGD_CONSOLE_H__
@@ -29,8 +30,16 @@
 #include <os/types/syslog.h>
 
 /**
- * @brief Maps the boot framebuffer and clears it. Needs the boot-video
- * capability.
+ * @brief Prepares the lock and the state of the console. Call it once at
+ * startup, before the syslog protocol is registered, so that an inhibit that
+ * comes before ConsoleInitialize finds them ready.
+ */
+__EXTERN void
+ConsoleStartup(void);
+
+/**
+ * @brief Maps the boot framebuffer and clears it, unless the console is
+ * inhibited. Needs the boot-video capability.
  *
  * @return OS_EOK on success, OS_ENOTSUPPORTED when text cannot be drawn in the
  *         boot video mode (nothing is mapped then), or the error
@@ -70,7 +79,9 @@ ConsoleDraw(void);
 
 /**
  * @brief Stops drawing, for example while another program shows something on
- * the screen. Messages are still written to the text grid.
+ * the screen. Messages are still written to the text grid. Returns after a
+ * draw that is running has ended. No draw starts after that until
+ * ConsoleUninhibit. The caller may block for the length of one draw.
  */
 __EXTERN void
 ConsoleInhibit(void);

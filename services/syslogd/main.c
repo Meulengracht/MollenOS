@@ -89,12 +89,14 @@ __StartSerialOutput(void)
 
 /**
  * Flow:
- * 1. Register the protocols, so the service answers calls even when there is
+ * 1. Prepare the console's lock and state, so an inhibit that comes before
+ *    the framebuffer is mapped is kept, and nothing is drawn after it.
+ * 2. Register the protocols, so the service answers calls even when there is
  *    nothing to draw on, and gets the events of deviced and serial ports.
- * 2. Start the serial output. It must not depend on the framebuffer, since
+ * 3. Start the serial output. It must not depend on the framebuffer, since
  *    boards without one still have a serial port.
- * 3. Map the framebuffer. When this fails, nothing is drawn.
- * 4. Start the reader, which shows the whole kernel log from the oldest
+ * 4. Map the framebuffer. When this fails, nothing is drawn.
+ * 5. Start the reader, which shows the whole kernel log from the oldest
  *    message on, and then keeps up with new ones.
  */
 static void
@@ -153,6 +155,9 @@ void ServiceInitialize(
     oserr_t status;
     int     result;
 
+    // The console's lock must be ready before the first inhibit can arrive.
+    ConsoleStartup();
+
     result = gracht_server_register_protocol(startupOptions->Server, &sys_log_server_protocol);
     if (result != 0) {
         ERROR("syslogd: failed to register the syslog protocol: %i", result);
@@ -205,10 +210,17 @@ void sys_log_report_progress_invocation(struct gracht_message* message, const ch
     _CRT_UNUSED(progress);
 }
 
+// The answer is sent only after ConsoleInhibit returned, which is after a
+// running draw ended. The caller may then use the screen.
 void sys_log_inhibit_invocation(struct gracht_message* message)
 {
-    _CRT_UNUSED(message);
+    int result;
+
     ConsoleInhibit();
+    result = sys_log_inhibit_response(message, OS_EOK);
+    if (result != 0) {
+        ERROR("syslogd: failed to answer an inhibit: %i", result);
+    }
 }
 
 void sys_log_uninhibit_invocation(struct gracht_message* message)

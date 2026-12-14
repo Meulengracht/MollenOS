@@ -200,7 +200,7 @@ static void __HandleInputUsageGenericPc(
 }
 
 static void __HandleInputItem(
-        _In_ HidDevice_t*                  hidDevice,
+        _In_ HIDDevice_t*                  hidDevice,
         _In_ UsbHidReportCollectionItem_t* collectionItem,
         _In_ size_t                        dataIndex)
 {
@@ -225,7 +225,10 @@ static void __HandleInputItem(
         hidDevice->Buffer == NULL ||
         hidDevice->ReportLength == 0 ||
         hidDevice->ReportLength > hidDevice->BufferSize - dataIndex) {
-        WARNING("HID report does not fit in the transfer buffer");
+        // This can only happen for reports longer than one packet, which the
+        // driver warned about once when the device started. A line here would
+        // repeat for every report.
+        TRACE("HID report does not fit in the transfer buffer");
         return;
     }
 
@@ -286,10 +289,20 @@ static void __HandleInputItem(
                             (uint32_t)(value != 0 ? value : oldValue) : (uint32_t)usage;
                     uint8_t keycode = __KeyboardKeyCode(keyUsage);
                     uint16_t modifiers = __KeyboardModifier(keyUsage);
+
+                    // The line of the first report names the first key in it.
+                    if (hidDevice->InputState == HID_INPUT_WAITING &&
+                        hidDevice->FirstKeyUsage == 0 && value != 0) {
+                        hidDevice->FirstKeyUsage = keyUsage;
+                    }
+
                     if (keycode != VK_INVALID) {
                         if (value == 0) {
                             modifiers |= VK_MODIFIER_RELEASED;
                         }
+                        TRACE("HID %u: key 0x%x %s, usage 0x%x, modifiers 0x%x",
+                              hidDevice->Base->Base.Id, keycode, value != 0 ? "down" : "up",
+                              keyUsage, modifiers);
                         ctt_input_event_button_event_all(__crt_get_module_server(),
                                 hidDevice->Base->Base.Id, keycode, modifiers);
                     }
@@ -327,6 +340,8 @@ static void __HandleInputItem(
                             button = (uint8_t)(VK_RBUTTON + usage - 2);
                         }
                         uint16_t modifiers = value ? 0 : VK_MODIFIER_RELEASED;
+                        TRACE("HID %u: button 0x%x %s", hidDevice->Base->Base.Id, button,
+                              value != 0 ? "down" : "up");
                         ctt_input_event_button_event_all(__crt_get_module_server(),
                             hidDevice->Base->Base.Id, button, modifiers);
                     } break;
@@ -367,6 +382,9 @@ static void __HandleInputItem(
     if (collectionItem->InputType == CTT_INPUT_TYPE_MOUSE &&
         (context.EventData.PointerEvent.rel_x || context.EventData.PointerEvent.rel_y ||
          context.EventData.PointerEvent.rel_z)) {
+        TRACE("HID %u: pointer x=%i, y=%i, z=%i", hidDevice->Base->Base.Id,
+              context.EventData.PointerEvent.rel_x, context.EventData.PointerEvent.rel_y,
+              context.EventData.PointerEvent.rel_z);
         ctt_input_event_cursor_event_all(__crt_get_module_server(), hidDevice->Base->Base.Id, 0,
                                    context.EventData.PointerEvent.rel_x,
                                    context.EventData.PointerEvent.rel_y,
@@ -376,7 +394,7 @@ static void __HandleInputItem(
 
 int
 HidHandleReportEvent(
-        _In_ HidDevice_t*              hidDevice,
+        _In_ HIDDevice_t*              hidDevice,
         _In_ UsbHidReportCollection_t* reportCollection,
         _In_ size_t                    dataIndex)
 {

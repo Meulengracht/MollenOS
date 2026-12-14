@@ -31,9 +31,12 @@
 
 DECL_STRUCT(UsbDevice);
 
-/* USB constants and flags. */
+// USB constants and flags.
 #define USB_DEVICE_CLASS     0x0000CABB
 #define USB_TRANSACTIONCOUNT 3
+
+// Time limit of a control request made with UsbExecutePacket, in milliseconds.
+#define USB_CONTROL_TIMEOUT_MS 5000
 
 enum USBTransferCode {
     USBTRANSFERCODE_INVALID,
@@ -49,7 +52,10 @@ enum USBTransferCode {
     USBTRANSFERCODE_DATATOGGLEMISMATCH,
     USBTRANSFERCODE_BUFFERERROR,
     USBTRANSFERCODE_NAK,
-    USBTRANSFERCODE_BABBLE // CRC/Bitstuffing
+    USBTRANSFERCODE_BABBLE, // CRC/Bitstuffing
+
+    // Client Error Codes. These never cross the controller protocol.
+    USBTRANSFERCODE_TIMEOUT // No answer before the time limit of the request
 };
 
 enum USBControllerKind {
@@ -242,7 +248,8 @@ UsbTransferDequeuePeriodic(
         _In_ uuid_t                transferId);
 
 /**
- * @brief Reset a hub port and return its status after the reset.
+ * @brief Reset a hub port and return its status after the reset. The hub
+ * driver must answer within 10 seconds, otherwise the call returns OS_ETIMEOUT.
  *
  * @param hubDriverId
  * @param deviceId
@@ -258,7 +265,8 @@ UsbHubResetPort(
         _In_ USBPortDescriptor_t* portDescriptor);
 
 /**
- * @brief Query the status of a hub port.
+ * @brief Query the status of a hub port. The hub driver must answer within
+ * 10 seconds, otherwise the call returns OS_ETIMEOUT.
  *
  * @param hubDriverId
  * @param deviceId
@@ -279,7 +287,8 @@ UsbHubQueryPort(
  * @param hubDriverId Driver serving the hub.
  * @param deviceId Hub device identifier.
  * @param portAddress Port index on the hub, using the same numbering as reset.
- * @return OS_EOK when the port is disabled, otherwise a transport or device error.
+ * @return OS_EOK when the port is disabled, OS_ETIMEOUT when the hub driver did
+ *         not answer within 10 seconds, otherwise a transport or device error.
  */
 __EXTERN oserr_t
 UsbHubDisablePort(
@@ -369,9 +378,22 @@ UsbSetFeature(
 	_In_ uint16_t              Index, 
     _In_ uint16_t              Feature);
 
-/* UsbExecutePacket
- * Executes a custom packet with or without a data-stage. Use this for vendor-specific
- * control requests. */
+/**
+ * @brief Executes a control request with or without a data stage. Use this for
+ * class and vendor-specific requests.
+ *
+ * The request has a time limit of USB_CONTROL_TIMEOUT_MS. When the controller
+ * gives no answer in time, the transfer is cancelled through the controller's
+ * dequeue call and the function returns USBTRANSFERCODE_TIMEOUT. If the
+ * controller does not confirm the cancel either, the transfer buffer is kept
+ * out of the pool, because the controller may still write into it.
+ *
+ * A failed request is not logged here. The caller logs it with the request it
+ * was making, so one failure gives one log line.
+ *
+ * @return USBTRANSFERCODE_SUCCESS, the controller's transfer code, or
+ *         USBTRANSFERCODE_TIMEOUT when there was no answer in time.
+ */
 extern enum USBTransferCode
 UsbExecutePacket(
         _In_ usb_device_context_t* deviceContext,
@@ -485,8 +507,11 @@ UsbQueryController(
 
 
 /**
- * @brief Detach a USB device from the given controller.
- * 
+ * @brief Detach a USB device from the given controller. This is also sent for
+ * a device that never got an address, so the controller can free what it set
+ * up for the device's first request. The controller driver must answer within
+ * 5 seconds. A missing answer is only traced, as the caller cannot act on it.
+ *
  * @param controllerId Controller device ID to send in the detach request.
  * @param device USB device context containing the controller driver ID.
  * @return None.

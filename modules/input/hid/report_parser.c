@@ -24,6 +24,7 @@
 
 #include "hid.h"
 #include <ddk/utils.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include <ctt_input_service_server.h>
@@ -54,7 +55,7 @@ static UsbHidReportCollection_t* __CreateCollection(
     return collection;
 }
 
-void __CreateCollectionChild(
+static oserr_t __CreateCollectionChild(
     _In_ UsbHidReportCollection_t*  reportCollection,
     _In_ UsbHidReportGlobalStats_t* globalStats,
     _In_ uint8_t                    inputType,
@@ -67,7 +68,7 @@ void __CreateCollectionChild(
     child = (UsbHidReportCollectionItem_t*)malloc(sizeof(UsbHidReportCollectionItem_t));
     if (!child) {
         ERROR("__CreateCollectionChild child was null");
-        return;
+        return OS_EOOM;
     }
 
     child->CollectionType = collectionType;
@@ -89,6 +90,7 @@ void __CreateCollectionChild(
         }
         currentChild->Link = child;
     }
+    return OS_EOK;
 }
 
 void __ParseGlobalStateTag(
@@ -270,7 +272,23 @@ static void __ParseReportTagMainCollection(
         _In_ struct ReportParserContext* context)
 {
     UsbHidReportCollection_t* collection;
+    UsbHidReportCollection_t* parent;
+    UsbHidReportGlobalStats_t rootGlobals = { 0 };
+    UsbHidReportItemStats_t   rootItems = { 0 };
+    oserr_t                   oserr;
     TRACE("__ParseReportTagMainCollection()");
+
+    // A descriptor can have several top-level collections, for example a
+    // pointer and a consumer control. They all become children of one root
+    // collection, which has no usage of its own. It is created with the first
+    // top-level collection.
+    if (context->RootCollection == NULL) {
+        context->RootCollection = __CreateCollection(&rootGlobals, &rootItems);
+        if (context->RootCollection == NULL) {
+            ERROR("__ParseReportTagMainCollection root collection is null");
+            return;
+        }
+    }
 
     collection = __CreateCollection(&context->GlobalStats, &context->ItemStats);
     if (!collection) {
@@ -278,16 +296,20 @@ static void __ParseReportTagMainCollection(
         return;
     }
 
-    if (!context->CurrentCollection) {
-        context->CurrentCollection = collection;
-    }
-    else {
-        collection->Parent = context->CurrentCollection;
-        __CreateCollectionChild(context->CurrentCollection, &context->GlobalStats, context->InputType,
-                HID_TYPE_COLLECTION, collection);
-        context->CurrentCollection = collection;
+    parent = context->CurrentCollection;
+    if (parent == NULL) {
+        parent = context->RootCollection;
     }
 
+    oserr = __CreateCollectionChild(parent, &context->GlobalStats, context->InputType,
+            HID_TYPE_COLLECTION, collection);
+    if (oserr != OS_EOK) {
+        ERROR("__ParseReportTagMainCollection failed to add the collection: %u", oserr);
+        free(collection);
+        return;
+    }
+    collection->Parent = parent;
+    context->CurrentCollection = collection;
     context->ParseDepth++;
 }
 
@@ -296,11 +318,14 @@ static void __ParseReportTagMainCollectionEnd(
 {
     TRACE("__ParseReportTypeMain()");
     if (context->CurrentCollection != NULL) {
-        // If we finish with root collection, no more!
-        if (context->CurrentCollection->Parent == NULL) {
-            context->RootCollection = context->CurrentCollection;
+        // The end of a top-level collection leaves the parser outside of any
+        // collection, where main items other than a collection are skipped.
+        if (context->CurrentCollection->Parent == context->RootCollection) {
+            context->CurrentCollection = NULL;
         }
-        context->CurrentCollection = context->CurrentCollection->Parent;
+        else {
+            context->CurrentCollection = context->CurrentCollection->Parent;
+        }
     }
 
     // Note the current depth
@@ -378,8 +403,12 @@ static void __ParseReportTagInput(
     }
 
     // Append it as a child note now that we aren't a child
-    __CreateCollectionChild(context->CurrentCollection, &context->GlobalStats, context->InputType,
-            HID_TYPE_INPUT, inputItem);
+    if (__CreateCollectionChild(context->CurrentCollection, &context->GlobalStats, context->InputType,
+            HID_TYPE_INPUT, inputItem) != OS_EOK) {
+        ERROR("__ParseReportTagInput failed to add the input item");
+        free(inputItem);
+        return;
+    }
 
     // Adjust BitOffset now to past this item
     // and also sanitize current length, make sure we store the longest report
@@ -560,7 +589,7 @@ static void __ParsePacket(
 
 size_t
 HidParseReportDescriptor(
-    _In_ HidDevice_t*   hidDevice,
+    _In_ HIDDevice_t*   hidDevice,
     _In_ const uint8_t* descriptor,
     _In_ size_t         descriptorLength)
 {
@@ -627,23 +656,27 @@ HidParseReportDescriptor(
         __ParsePacket(&context, type, tag, packet, packetLength);
     }
 
+    // The root collection holds every collection that was created, also when
+    // the descriptor ended inside a collection.
     if (parseFailed) {
-        UsbHidReportCollection_t* collection = context.RootCollection;
-        if (collection == NULL) {
-            collection = context.CurrentCollection;
-            while (collection != NULL && collection->Parent != NULL) {
-                collection = collection->Parent;
-            }
-        }
-        if (collection != NULL) {
-            HidCollectionDestroy(collection);
+        if (context.RootCollection != NULL) {
+            HidCollectionDestroy(context.RootCollection);
         }
         return 0;
     }
 
+    // Count the input reports. Items before the first report ID use
+    // BitOffset, the others use the offset of their report ID.
+    hidDevice->InputReportCount = context.BitOffset != 0 ? 1 : 0;
+    for (i = 0; i < 256; i++) {
+        if (context.ReportBitOffsets[i] != 0) {
+            hidDevice->InputReportCount++;
+        }
+    }
+
     // Store the collection in the device
     // and return the calculated number of maximum bytes reports can use
-    hidDevice->Collection = (context.RootCollection == NULL) ? context.CurrentCollection : context.RootCollection;
+    hidDevice->Collection = context.RootCollection;
     if (context.ReportIdsUsed) {
         return DIVUP(context.LongestReport, 8) + 1;
     }
@@ -685,9 +718,113 @@ HidCollectionDestroy(
     return OS_EOK;
 }
 
+// What a top-level collection is, by its usage page and usage. The names in
+// g_collectionNames are indexed by this enum.
+enum __CollectionKind {
+    __COLLECTION_KEYBOARD,
+    __COLLECTION_POINTER,
+    __COLLECTION_CONSUMER_CONTROL,
+    __COLLECTION_OTHER
+};
+
+static const char* g_collectionNames[] = {
+    "keyboard",
+    "pointer",
+    "consumer control",
+    "other"
+};
+
+static enum __CollectionKind
+__CollectionKind(
+    _In_ const UsbHidReportCollection_t* collection)
+{
+    if (collection->UsagePage == HID_USAGE_PAGE_GENERIC_PC) {
+        switch (collection->Usage) {
+            case HID_REPORT_USAGE_KEYBOARD:
+            case HID_REPORT_USAGE_KEYPAD:
+                return __COLLECTION_KEYBOARD;
+            case HID_REPORT_USAGE_POINTER:
+            case HID_REPORT_USAGE_MOUSE:
+                return __COLLECTION_POINTER;
+            default:
+                break;
+        }
+    } else if (collection->UsagePage == HID_REPORT_USAGE_PAGE_CONSUMER &&
+             collection->Usage == HID_REPORT_USAGE_CONSUMER_CONTROL) {
+        return __COLLECTION_CONSUMER_CONTROL;
+    }
+    return __COLLECTION_OTHER;
+}
+
+void
+HidDescribeCollections(
+    _In_  HIDDevice_t* hidDevice,
+    _Out_ char*        text,
+    _In_  size_t       size)
+{
+    UsbHidReportCollectionItem_t* item = NULL;
+    size_t                        used = 0;
+    int                           written;
+
+    text[0] = '\0';
+    if (hidDevice->Collection != NULL) {
+        item = hidDevice->Collection->Childs;
+    }
+
+    // The children of the root are the top-level collections. Each one adds
+    // its name, joined by " + ". snprintf stops at the end of text.
+    for (; item != NULL && used < size; item = item->Link) {
+        const UsbHidReportCollection_t* collection;
+        enum __CollectionKind           kind;
+        const char*                     separator = used != 0 ? " + " : "";
+
+        if (item->CollectionType != HID_TYPE_COLLECTION) {
+            continue;
+        }
+
+        collection = (const UsbHidReportCollection_t*)item->ItemPointer;
+        kind = __CollectionKind(collection);
+        if (kind != __COLLECTION_OTHER) {
+            written = snprintf(&text[used], size - used, "%s%s", separator, g_collectionNames[kind]);
+        } else {
+            written = snprintf(&text[used], size - used, "%s%s (0x%x:0x%x)", separator,
+                               g_collectionNames[kind], (unsigned int)collection->UsagePage,
+                               (unsigned int)collection->Usage);
+        }
+
+        if (written < 0) {
+            break;
+        }
+        used += (size_t)written;
+    }
+
+    if (text[0] == '\0') {
+        snprintf(text, size, "no collections");
+    }
+}
+
+int
+HidIsKeyboard(
+    _In_ HIDDevice_t* hidDevice)
+{
+    UsbHidReportCollectionItem_t* item;
+
+    if (hidDevice->Collection == NULL) {
+        return 0;
+    }
+
+    for (item = hidDevice->Collection->Childs; item != NULL; item = item->Link) {
+        if (item->CollectionType == HID_TYPE_COLLECTION &&
+            __CollectionKind((const UsbHidReportCollection_t*)item->ItemPointer) == __COLLECTION_KEYBOARD) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 oserr_t
 HidCollectionCleanup(
-    _In_ HidDevice_t* hidDevice)
+    _In_ HIDDevice_t* hidDevice)
 {
     if (!hidDevice) {
         return OS_EINVALPARAMS;

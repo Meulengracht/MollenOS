@@ -116,7 +116,7 @@ static inline int __IsSupportedInterface(
 }
 
 static inline void __GetDeviceProtocol(
-    _In_ HidDevice_t*                    hidDevice,
+    _In_ HIDDevice_t*                    hidDevice,
     _In_ usb_device_interface_setting_t* interface)
 {
     TRACE("__GetDeviceProtocol(hidDevice=0x%" PRIxIN ", interface=0x%" PRIxIN ")",
@@ -136,7 +136,7 @@ static inline void __GetDeviceProtocol(
 }
 
 static int __SelectInterface(
-    _In_ HidDevice_t*                    hidDevice,
+    _In_ HIDDevice_t*                    hidDevice,
     _In_ usb_device_interface_setting_t* interface)
 {
     enum USBTransferCode status;
@@ -164,7 +164,7 @@ static int __SelectInterface(
 }
 
 static void __GetDeviceConfiguration(
-    _In_ HidDevice_t* hidDevice)
+    _In_ HIDDevice_t* hidDevice)
 {
     usb_device_configuration_t configuration;
     enum USBTransferCode        status;
@@ -214,21 +214,43 @@ static void __GetDeviceConfiguration(
     UsbFreeConfigDescriptor(&configuration);
 }
 
-HidDevice_t*
-HidDeviceCreate(
+// Logs the start line of a device. The line names the USB device, the
+// interface the driver uses, what the report descriptor says the device is,
+// and its input reports. It is the only line of a device that starts well.
+static void
+__LogDeviceStart(
+    _In_ HIDDevice_t* hidDevice)
+{
+    char collections[96];
+
+    HidDescribeCollections(hidDevice, &collections[0], sizeof(collections));
+    DEBUG("HID %u: usb %04x:%04x interface %u, %s, %u report%s, up to %" PRIuIN " bytes",
+          hidDevice->Base->Base.Id,
+          hidDevice->Base->Base.VendorId,
+          hidDevice->Base->Base.ProductId,
+          hidDevice->InterfaceId,
+          &collections[0],
+          hidDevice->InputReportCount,
+          hidDevice->InputReportCount == 1 ? "" : "s",
+          hidDevice->ReportLength
+    );
+}
+
+HIDDevice_t*
+HIDDeviceCreate(
     _In_ UsbDevice_t* usbDevice)
 {
-    HidDevice_t* hidDevice;
+    HIDDevice_t* hidDevice;
     oserr_t      oserr;
 
-    TRACE("HidDeviceCreate(usbDevice=0x%" PRIxIN ")", usbDevice);
+    TRACE("HIDDeviceCreate(usbDevice=0x%" PRIxIN ")", usbDevice);
 
-    hidDevice = (HidDevice_t*)malloc(sizeof(HidDevice_t));
+    hidDevice = (HIDDevice_t*)malloc(sizeof(HIDDevice_t));
     if (!hidDevice) {
         return NULL;
     }
 
-    memset(hidDevice, 0, sizeof(HidDevice_t));
+    memset(hidDevice, 0, sizeof(HIDDevice_t));
     ELEMENT_INIT(&hidDevice->Header, (uintptr_t)usbDevice->Base.Id, hidDevice);
     hidDevice->Base       = usbDevice;
     hidDevice->TransferId = UUID_INVALID;
@@ -237,64 +259,88 @@ HidDeviceCreate(
     
     // Make sure we at-least found an interrupt endpoint
     if (!hidDevice->Interrupt) {
-        ERROR("HidDeviceCreate HID endpoint (in, interrupt) did not exist");
+        ERROR("HIDDeviceCreate HID endpoint (in, interrupt) did not exist");
         goto error_exit;
     }
 
+    // The host controller driver fills the buffer one packet slot at a time
+    // and starts over at the beginning when the next slot would pass the
+    // end of the transfer. A packet is the endpoint's maximum packet size
+    // times its transactions per microframe. The transfer covers a whole
+    // number of slots, so every slot can take a full packet.
+    hidDevice->PacketSize = (size_t)USB_ENDPOINT_MPS(hidDevice->Interrupt) *
+            (USB_ENDPOINT_BANDWIDTH(hidDevice->Interrupt));
+    if (hidDevice->PacketSize == 0 || hidDevice->PacketSize > HID_INTERRUPT_BUFFER_SIZE) {
+        ERROR("HIDDeviceCreate packet size %" PRIuIN " of the interrupt endpoint is not supported",
+              hidDevice->PacketSize);
+        goto error_exit;
+    }
+    hidDevice->TransferLength = HID_INTERRUPT_BUFFER_SIZE -
+            (HID_INTERRUPT_BUFFER_SIZE % hidDevice->PacketSize);
+
     // Setup device
     if (HidSetupGeneric(hidDevice) != OS_EOK) {
-        ERROR("HidDeviceCreate failed to setup the generic hid device");
+        ERROR("HIDDeviceCreate failed to setup the generic hid device");
         goto error_exit;
+    }
+
+    // Each report is read from one packet slot. A report that is longer than
+    // a packet arrives in several packets, which this driver does not join.
+    if (hidDevice->ReportLength > hidDevice->PacketSize) {
+        WARNING("HID %u: reports of up to %" PRIuIN " bytes are longer than the %" PRIuIN
+                "-byte packets of the interrupt endpoint, longer reports are read wrongly",
+                hidDevice->Base->Base.Id, hidDevice->ReportLength, hidDevice->PacketSize);
     }
 
     // Reset interrupt ep
     if (UsbEndpointReset(&hidDevice->Base->DeviceContext,
             USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address)) != OS_EOK) {
-        ERROR("HidDeviceCreate failed to reset endpoint (interrupt)");
+        ERROR("HIDDeviceCreate failed to reset endpoint (interrupt)");
         goto error_exit;
     }
 
     // Allocate a ringbuffer for use
-    if (BufferPoolAllocate(UsbRetrievePool(), 0x400, (void**)&hidDevice->Buffer) != OS_EOK) {
-        ERROR("HidDeviceCreate failed to allocate reusable buffer (interrupt-buffer)");
+    if (BufferPoolAllocate(UsbRetrievePool(), HID_INTERRUPT_BUFFER_SIZE, (void**)&hidDevice->Buffer) != OS_EOK) {
+        ERROR("HIDDeviceCreate failed to allocate reusable buffer (interrupt-buffer)");
         goto error_exit;
     }
-    hidDevice->BufferSize = 0x400;
+    hidDevice->BufferSize = HID_INTERRUPT_BUFFER_SIZE;
 
     // Subscripe to the usb controller for events
     __SubscribeToController(usbDevice->DeviceContext.controller_driver_id);
 
     // Install interrupt pipe
     UsbTransferInitialize(
-            &hidDevice->Transfer,
-            &hidDevice->Base->DeviceContext,
-            hidDevice->Interrupt,
-            USBTRANSFER_TYPE_INTERRUPT,
-            USBTRANSFER_DIRECTION_IN,
-            0,
-            BufferPoolHandle(UsbRetrievePool()),
-            BufferPoolOffset(UsbRetrievePool(), hidDevice->Buffer),
-            0x400
+        &hidDevice->Transfer,
+        &hidDevice->Base->DeviceContext,
+        hidDevice->Interrupt,
+        USBTRANSFER_TYPE_INTERRUPT,
+        USBTRANSFER_DIRECTION_IN,
+        0,
+        BufferPoolHandle(UsbRetrievePool()),
+        BufferPoolOffset(UsbRetrievePool(), hidDevice->Buffer),
+        hidDevice->TransferLength
     );
 
     oserr = UsbTransferQueuePeriodic(&hidDevice->Base->DeviceContext, &hidDevice->Transfer, &hidDevice->TransferId);
     if (oserr != OS_EOK) {
-        ERROR("HidDeviceCreate failed to install interrupt transfer: %u", oserr);
+        ERROR("HIDDeviceCreate failed to install interrupt transfer: %u", oserr);
         goto error_exit;
     }
 
+    __LogDeviceStart(hidDevice);
     return hidDevice;
 
 error_exit:
     if (hidDevice != NULL) {
-        HidDeviceDestroy(hidDevice);
+        HIDDeviceDestroy(hidDevice);
     }
     return NULL;
 }
 
 void
-HidDeviceDestroy(
-    _In_ HidDevice_t* hidDevice)
+HIDDeviceDestroy(
+    _In_ HIDDevice_t* hidDevice)
 {
     // Destroy the interrupt channel
     if (hidDevice->TransferId != UUID_INVALID) {
@@ -311,13 +357,93 @@ HidDeviceDestroy(
     free(hidDevice);
 }
 
+// Logs the first failed report transfer of a device. Later failures are only
+// counted, as they could come with every poll of the endpoint.
+static void
+__LogTransferFailure(
+    _In_ HIDDevice_t*         hidDevice,
+    _In_ enum USBTransferCode transferStatus)
+{
+    hidDevice->FailedTransfers++;
+    if (hidDevice->FailedTransfers == 1) {
+        WARNING("HID %u: a report transfer failed with code %u, later failures are not logged",
+                hidDevice->Base->Base.Id, transferStatus);
+    }
+}
+
+// A stalled interrupt endpoint delivers no more reports until the halt is
+// cleared on the device, the endpoint is reset on the host controller and
+// the periodic transfer is started again, in that order.
+static void
+__RecoverStall(
+    _In_ HIDDevice_t* hidDevice)
+{
+    uint8_t              endpoint = USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address);
+    enum USBTransferCode status;
+    oserr_t              oserr;
+
+    status = UsbClearFeature(
+        &hidDevice->Base->DeviceContext,
+        USBPACKET_DIRECTION_ENDPOINT,
+        endpoint,
+        USB_FEATURE_HALT
+    );
+    if (status != USBTRANSFERCODE_SUCCESS) {
+        ERROR("HID %u: clearing the halt of the interrupt endpoint failed with code %u",
+              hidDevice->Base->Base.Id, status);
+        return;
+    }
+
+    oserr = UsbEndpointReset(&hidDevice->Base->DeviceContext, endpoint);
+    if (oserr != OS_EOK) {
+        ERROR("HID %u: resetting the interrupt endpoint failed: %u", hidDevice->Base->Base.Id, oserr);
+        return;
+    }
+
+    oserr = UsbTransferResetPeriodic(
+        &hidDevice->Base->DeviceContext,
+        hidDevice->TransferId
+    );
+    if (oserr != OS_EOK) {
+        ERROR("HID %u: restarting the interrupt transfer failed: %u", hidDevice->Base->Base.Id, oserr);
+    }
+}
+
+// Logs the line of the first input report of a device, once. For a keyboard
+// it names the first key usage the report holds.
+static void
+__LogFirstReport(
+    _In_ HIDDevice_t* hidDevice)
+{
+    if (!HidIsKeyboard(hidDevice)) {
+        DEBUG("HID %u: first input report, %" PRIuIN " bytes",
+              hidDevice->Base->Base.Id, hidDevice->ReportLength);
+    }
+    else if (hidDevice->FirstKeyUsage != 0) {
+        DEBUG("HID %u: first input report, %" PRIuIN " bytes, key usage 0x%x",
+              hidDevice->Base->Base.Id, hidDevice->ReportLength, hidDevice->FirstKeyUsage);
+    }
+    else {
+        DEBUG("HID %u: first input report, %" PRIuIN " bytes, no key",
+              hidDevice->Base->Base.Id, hidDevice->ReportLength);
+    }
+}
+
 void
 HidInterrupt(
-    _In_ HidDevice_t*        hidDevice,
+    _In_ HIDDevice_t*        hidDevice,
     _In_ enum USBTransferCode transferStatus,
     _In_ size_t              dataIndex)
 {
-    if (!hidDevice->Collection || transferStatus != USBTRANSFERCODE_SUCCESS) {
+    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+        __LogTransferFailure(hidDevice, transferStatus);
+        if (transferStatus == USBTRANSFERCODE_STALL) {
+            __RecoverStall(hidDevice);
+        }
+        return;
+    }
+
+    if (!hidDevice->Collection) {
         return;
     }
 
@@ -329,4 +455,9 @@ HidInterrupt(
     // Store previous index
     hidDevice->PreviousDataIndex = dataIndex;
     hidDevice->PreviousDataValid = 1;
+
+    if (hidDevice->InputState == HID_INPUT_WAITING) {
+        __LogFirstReport(hidDevice);
+        hidDevice->InputState = HID_INPUT_STARTED;
+    }
 }

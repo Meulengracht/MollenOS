@@ -31,7 +31,7 @@ static oserr_t
 __FindHidDescriptor(
     _In_  const uint8_t*      configuration,
     _In_  size_t              capacity,
-    _In_  const HidDevice_t*  hidDevice,
+    _In_  const HIDDevice_t*  hidDevice,
     _Out_ UsbHidDescriptor_t* hidDescriptor)
 {
     const uint8_t*  descriptor;
@@ -94,7 +94,7 @@ __FindHidDescriptor(
 
 static oserr_t
 __FillHidDescriptor(
-    _In_  HidDevice_t*        hidDevice,
+    _In_  HIDDevice_t*        hidDevice,
     _Out_ UsbHidDescriptor_t* hidDescriptor)
 {
     enum USBTransferCode status;
@@ -135,7 +135,7 @@ __FillHidDescriptor(
 }
 
 static oserr_t __FillReportDescriptor(
-    _In_ HidDevice_t* hidDevice,
+    _In_ HIDDevice_t* hidDevice,
     _In_ uint8_t      reportType,
     _In_ uint16_t     reportLength,
     _In_ uint8_t*     reportBuffer)
@@ -162,10 +162,10 @@ static oserr_t __FillReportDescriptor(
 
 oserr_t
 HidGetProtocol(
-        _In_ HidDevice_t* hidDevice,
+        _In_ HIDDevice_t* hidDevice,
         _In_ uint8_t*     protocol)
 {
-    TRACE("HidSetProtocol(hidDevice=0x%" PRIxIN ", protocol=%i)", hidDevice, protocol);
+    TRACE("HidGetProtocol(hidDevice=0x%" PRIxIN ")", hidDevice);
     if (UsbExecutePacket(&hidDevice->Base->DeviceContext,
                          USBPACKET_DIRECTION_INTERFACE | USBPACKET_DIRECTION_CLASS | USBPACKET_DIRECTION_IN,
                          HID_GET_PROTOCOL, 0, 0,
@@ -179,7 +179,7 @@ HidGetProtocol(
 
 oserr_t
 HidSetProtocol(
-    _In_ HidDevice_t* hidDevice,
+    _In_ HIDDevice_t* hidDevice,
     _In_ uint8_t      protocol)
 {
     TRACE("HidSetProtocol(hidDevice=0x%" PRIxIN ", protocol=%i)", hidDevice, protocol);
@@ -196,7 +196,7 @@ HidSetProtocol(
 
 oserr_t
 HidSetIdle(
-    _In_ HidDevice_t* hidDevice,
+    _In_ HIDDevice_t* hidDevice,
     _In_ uint8_t      reportId,
     _In_ uint8_t      duration)
 {
@@ -217,7 +217,7 @@ HidSetIdle(
 
 oserr_t
 HidSetupGeneric(
-    _In_ HidDevice_t* hidDevice)
+    _In_ HIDDevice_t* hidDevice)
 {
     UsbHidDescriptor_t hidDescriptor;
     uint8_t*           reportDescriptor = NULL;
@@ -240,31 +240,36 @@ HidSetupGeneric(
         return OS_EINVALPARAMS;
     }
 
-    // Switch to report protocol
+    // Switch to report protocol.
+    // A device that refuses GET_PROTOCOL still gets SET_PROTOCOL. One that
+    // refuses SET_PROTOCOL is kept, and its reports are read with the report
+    // descriptor.
     if (hidDevice->CurrentProtocol == HID_DEVICE_PROTOCOL_BOOT) {
-        uint8_t currentProtocol;
+        uint8_t currentProtocol = HID_DEVICE_PROTOCOL_BOOT;
         osStatus = HidGetProtocol(hidDevice, &currentProtocol);
         if (osStatus != OS_EOK) {
-            ERROR("HidSetupGeneric failed to get the current hid device protocol");
-            return osStatus;
+            TRACE("HidSetupGeneric GET_PROTOCOL was refused: %u", osStatus);
+            currentProtocol = HID_DEVICE_PROTOCOL_BOOT;
         }
 
         if (currentProtocol != HID_DEVICE_PROTOCOL_REPORT) {
             osStatus = HidSetProtocol(hidDevice, HID_DEVICE_PROTOCOL_REPORT);
             if (osStatus != OS_EOK) {
-                ERROR("HidSetupGeneric failed to set the hid device into report protocol");
-                return osStatus;
+                WARNING("HID %u: the device refused SET_PROTOCOL (report), its reports are read as they come",
+                        hidDevice->Base->Base.Id);
             }
         }
         hidDevice->CurrentProtocol = HID_DEVICE_PROTOCOL_REPORT;
     }
 
-    // Put the device into idle-state
+    // Put the device into idle-state, so it only sends a report when its
+    // input changes. The request is optional for a pointer, and many refuse
+    // it, so a refusal is only traced.
     // We might have to set Duration to 500 ms for keyboards, but has to be tested
     // time is calculated in 4ms resolution, so 500ms = Duration = 125
     osStatus = HidSetIdle(hidDevice, 0, 0);
     if (osStatus != OS_EOK) {
-        WARNING("HidSetupGeneric SetIdle failed, it might be unsupported by the HID");
+        TRACE("HidSetupGeneric SET_IDLE was refused: %u", osStatus);
     }
 
     reportDescriptor = (uint8_t*)malloc(hidDescriptor.ClassDescriptorLength);

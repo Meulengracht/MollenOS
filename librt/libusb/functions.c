@@ -34,16 +34,152 @@
 #include "os/services/process.h"
 #include <os/shm.h>
 #include <os/handle.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 
 #include <ctt_usbhost_service_client.h>
 #include <ctt_usbhub_service_client.h>
 
+// Time limits, in milliseconds, of the requests to hub and controller drivers.
+// A port reset of a root hub port takes at most about 2.6 seconds in the xHCI
+// driver. An external hub needs a few control requests for one reset.
+#define USB_HUB_REQUEST_TIMEOUT_MS  10000
+#define USB_DETACH_TIMEOUT_MS       5000
+
+// After a control request runs out of time, the cancel request and the late
+// answer of the cancelled transfer each get this long.
+#define USB_CANCEL_TIMEOUT_MS       2000
+
+/**
+ * @brief Tells the caller of __QueueTransfer if the controller is done with
+ * the transfer buffer. The buffer may be freed or reused only when it is
+ * released.
+ */
+enum __TransferBufferState {
+    TRANSFER_BUFFER_RELEASED,
+    TRANSFER_BUFFER_IN_USE
+};
+
 static _Atomic(uuid_t) TransferIdGenerator      = 1;
 static const size_t    LIBUSB_SHAREDBUFFER_SIZE = 0x2000;
 static BufferPool_t*   g_dmaPool                = NULL;
 static OSHandle_t      g_shmHandle;
+
+/**
+ * @brief Waits for the answer to a request sent to a hub or controller driver.
+ * The program's event loop receives the answer on another job.
+ *
+ * @param context The sent request.
+ * @param timeoutMs The longest time to wait, in milliseconds.
+ * @return OS_EOK when the answer can be read, OS_ETIMEOUT when no answer came
+ *         in time, or OS_EUNKNOWN when the wait failed. After OS_ETIMEOUT the
+ *         request is still tracked, so the caller can wait again or abandon
+ *         it. After OS_EUNKNOWN the request has been abandoned.
+ */
+static oserr_t
+__AwaitAnswer(
+    _In_ struct gracht_message_context* context,
+    _In_ uint32_t                       timeoutMs)
+{
+    if (gracht_client_await_timeout(GetGrachtClient(), context, GRACHT_AWAIT_ASYNC, timeoutMs) == 0) {
+        return OS_EOK;
+    }
+
+    if (errno == ETIMEDOUT) {
+        return OS_ETIMEOUT;
+    }
+
+    // If waiter allocation failed, the client still tracks the request.
+    // Remove it locally. A later remote completion does not make reuse safe.
+    (void)gracht_client_abandon(GetGrachtClient(), context);
+    return OS_EUNKNOWN;
+}
+
+/**
+ * @brief Waits for the answer to a request to a hub or controller driver that
+ * holds nothing of this program, so it can simply be forgotten on timeout.
+ *
+ * @param context The sent request.
+ * @param timeoutMs The longest time to wait, in milliseconds.
+ * @return OS_EOK when the answer can be read, otherwise OS_ETIMEOUT or
+ *         OS_EUNKNOWN. On failure the request has been abandoned, so the IPC
+ *         client drops a late answer.
+ */
+static oserr_t
+__AwaitAnswerOrForget(
+    _In_ struct gracht_message_context* context,
+    _In_ uint32_t                       timeoutMs)
+{
+    oserr_t status;
+
+    status = __AwaitAnswer(context, timeoutMs);
+    if (status == OS_ETIMEOUT) {
+        (void)gracht_client_abandon(GetGrachtClient(), context);
+    }
+    return status;
+}
+
+/**
+ * @brief Cancels a transfer whose answer did not come in time, and waits for
+ * the controller to answer the cancelled transfer.
+ *
+ * The cancel goes through the controller's dequeue call, the same path as any
+ * other cancelled transfer. The controller answers the transfer itself once
+ * it has stopped the endpoint and retired the transfer. Only then is the
+ * transfer buffer free again.
+ *
+ * @param device The device the transfer was queued for.
+ * @param context The queue request of the transfer. It is abandoned on return.
+ * @param transferID The transfer identifier sent with the queue request.
+ * @return TRANSFER_BUFFER_RELEASED when the controller answered the cancelled
+ *         transfer, otherwise TRANSFER_BUFFER_IN_USE.
+ */
+static enum __TransferBufferState
+__CancelTransfer(
+    _In_ usb_device_context_t*          device,
+    _In_ struct gracht_message_context* context,
+    _In_ uuid_t                         transferID)
+{
+    struct vali_link_message cancel = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
+    oserr_t                  cancelStatus;
+    oserr_t                  status;
+
+    // Every path below abandons the queue request, so its late answer is
+    // dropped by the IPC client.
+    if (ctt_usbhost_dequeue(GetGrachtClient(), &cancel.base, OSProcessCurrentID(),
+            device->controller_device_id, transferID) != 0) {
+        TRACE("__CancelTransfer: transfer %u: the cancel request could not be sent", transferID);
+        (void)gracht_client_abandon(GetGrachtClient(), context);
+        return TRANSFER_BUFFER_IN_USE;
+    }
+
+    status = __AwaitAnswerOrForget(&cancel.base, USB_CANCEL_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        TRACE("__CancelTransfer: transfer %u: no answer to the cancel request (%u)", transferID, status);
+        (void)gracht_client_abandon(GetGrachtClient(), context);
+        return TRANSFER_BUFFER_IN_USE;
+    }
+
+    if (ctt_usbhost_dequeue_result(GetGrachtClient(), &cancel.base, &cancelStatus) != 0) {
+        TRACE("__CancelTransfer: transfer %u: the cancel answer could not be read", transferID);
+        (void)gracht_client_abandon(GetGrachtClient(), context);
+        return TRANSFER_BUFFER_IN_USE;
+    }
+    TRACE("__CancelTransfer: transfer %u: cancel answered with %u", transferID, cancelStatus);
+
+    // The transfer may also have finished just before the cancel arrived. In
+    // both cases the controller sends the answer of the queue request, which
+    // shows that the controller no longer uses the buffer. The answer itself
+    // is dropped: the caller reports a timeout either way.
+    status = __AwaitAnswerOrForget(context, USB_CANCEL_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        TRACE("__CancelTransfer: transfer %u: the cancelled transfer was not answered (%u)", transferID, status);
+        return TRANSFER_BUFFER_IN_USE;
+    }
+    (void)gracht_client_abandon(GetGrachtClient(), context);
+    return TRANSFER_BUFFER_RELEASED;
+}
 
 oserr_t
 UsbInitialize(void)
@@ -127,14 +263,33 @@ UsbTransferInitialize(
     transfer->PeriodicInterval        = endpointInterval;
 }
 
+/**
+ * @brief Queues a transfer with the controller driver and waits for its answer.
+ *
+ * @param device The device to queue the transfer for.
+ * @param transfer The transfer description.
+ * @param transferID The identifier of the transfer, used to cancel it.
+ * @param periodic Queue a periodic transfer instead of a control or bulk one.
+ * @param timeoutMs The longest wait for the answer in milliseconds, or 0 to
+ *        wait without a limit. A transfer that runs out of time is cancelled.
+ * @param resultOut Receives the transfer code. USBTRANSFERCODE_TIMEOUT when
+ *        the answer did not come in time.
+ * @param bytesOut Receives the number of bytes transferred.
+ * @param bufferStateOut Receives TRANSFER_BUFFER_IN_USE when the controller may
+ *        still access the transfer buffer, otherwise TRANSFER_BUFFER_RELEASED.
+ * @return OS_EOK when the controller answered, OS_ETIMEOUT when it did not
+ *         answer in time, or another error from the request.
+ */
 static oserr_t
 __QueueTransfer(
-    _In_  usb_device_context_t* device,
-    _In_  USBTransfer_t*        transfer,
-    _In_  uuid_t                transferID,
-    _In_  bool                  periodic,
-    _Out_ enum USBTransferCode* resultOut,
-    _Out_ size_t*               bytesOut)
+    _In_  usb_device_context_t*       device,
+    _In_  USBTransfer_t*              transfer,
+    _In_  uuid_t                      transferID,
+    _In_  bool                        periodic,
+    _In_  uint32_t                    timeoutMs,
+    _Out_ enum USBTransferCode*       resultOut,
+    _Out_ size_t*                     bytesOut,
+    _Out_ enum __TransferBufferState* bufferStateOut)
 {
     struct vali_link_message     msg = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
     struct ctt_usb_transfer      description;
@@ -147,6 +302,7 @@ __QueueTransfer(
     // reset output values
     *resultOut = USBTRANSFERCODE_INVALID;
     *bytesOut = 0;
+    *bufferStateOut = TRANSFER_BUFFER_RELEASED;
 
     if (!__USBTransferFieldsValid(transfer)) {
         return OS_EINVALPARAMS;
@@ -190,7 +346,17 @@ __QueueTransfer(
         goto cleanup;
     }
 
-    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (timeoutMs == 0) {
+        status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    } else {
+        status = __AwaitAnswer(&msg.base, timeoutMs);
+        if (status == OS_ETIMEOUT) {
+            // __CancelTransfer abandons the request, so no answer is read here.
+            *resultOut = USBTRANSFERCODE_TIMEOUT;
+            *bufferStateOut = __CancelTransfer(device, &msg.base, transferID);
+            goto cleanup;
+        }
+    }
     if (status != OS_EOK) {
         goto cleanup;
     }
@@ -232,15 +398,20 @@ UsbTransferQueue(
     _Out_ enum USBTransferCode* transferResultOut,
     _Out_ size_t*               bytesTransferredOut)
 {
-    uuid_t transferID = atomic_fetch_add(&TransferIdGenerator, 1);
+    uuid_t                     transferID = atomic_fetch_add(&TransferIdGenerator, 1);
+    enum __TransferBufferState bufferState;
 
+    // Without a time limit the controller always answers before this returns,
+    // so the buffer state needs no check.
     return __QueueTransfer(
         deviceContext,
         transfer,
         transferID,
         false,
+        0,
         transferResultOut,
-        bytesTransferredOut
+        bytesTransferredOut,
+        &bufferState
     );
 }
 
@@ -250,10 +421,11 @@ UsbTransferQueuePeriodic(
     _In_  USBTransfer_t*        transfer,
     _Out_ uuid_t*               transferIdOut)
 {
-    uuid_t               transferID = atomic_fetch_add(&TransferIdGenerator, 1);
-    enum USBTransferCode result;
-    size_t               completed;
-    oserr_t              status;
+    uuid_t                     transferID = atomic_fetch_add(&TransferIdGenerator, 1);
+    enum USBTransferCode       result;
+    enum __TransferBufferState bufferState;
+    size_t                     completed;
+    oserr_t                    status;
 
     *transferIdOut = UUID_INVALID;
 
@@ -262,8 +434,10 @@ UsbTransferQueuePeriodic(
         transfer,
         transferID,
         true,
+        0,
         &result,
-        &completed
+        &completed,
+        &bufferState
     );
     if (status == OS_EOK) {
         *transferIdOut = transferID;
@@ -317,11 +491,9 @@ UsbHubResetPort(
         return OS_EUNKNOWN;
     }
     
-    if (gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0) {
-        // If waiter allocation fails, the client still tracks the request.
-        // Remove it locally. A later remote completion does not make reuse safe.
-        (void)gracht_client_abandon(GetGrachtClient(), &msg.base);
-        return OS_EUNKNOWN;
+    status = __AwaitAnswerOrForget(&msg.base, USB_HUB_REQUEST_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        return status;
     }
     
     if (ctt_usbhub_reset_port_result(GetGrachtClient(), &msg.base, &status,
@@ -352,11 +524,9 @@ UsbHubQueryPort(
         return OS_EUNKNOWN;
     }
 
-    if (gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0) {
-        // If waiter allocation fails, the client still tracks the request.
-        // Remove it locally. A later remote completion does not make reuse safe.
-        (void)gracht_client_abandon(GetGrachtClient(), &msg.base);
-        return OS_EUNKNOWN;
+    status = __AwaitAnswerOrForget(&msg.base, USB_HUB_REQUEST_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        return status;
     }
     
     if (ctt_usbhub_query_port_result(GetGrachtClient(), &msg.base, &status,
@@ -398,18 +568,20 @@ UsbExecutePacket(
     _In_ uint16_t              length,
     _In_ void*                 buffer)
 {
-    enum USBTransferCode transferStatus = USBTRANSFERCODE_INVALID;
-    size_t               bytesTransferred = 0;
-    size_t               bytesReceived = 0;
-    uint8_t              dataDirection;
-    void*                dmaStorage;
-    usb_packet_t*        packet;
-    USBTransfer_t        transfer;
-    oserr_t              oserr;
+    enum USBTransferCode       transferStatus = USBTRANSFERCODE_INVALID;
+    enum __TransferBufferState bufferState;
+    size_t                     bytesTransferred = 0;
+    size_t                     bytesReceived = 0;
+    uint8_t                    dataDirection;
+    void*                      dmaStorage;
+    usb_packet_t*              packet;
+    USBTransfer_t              transfer;
+    uuid_t                     transferID;
+    oserr_t                    oserr;
 
     oserr = BufferPoolAllocate(g_dmaPool, sizeof(usb_packet_t) + length, &dmaStorage);
     if (oserr != OS_EOK) {
-        ERROR("UsbExecutePacket: failed to allocate a transfer buffer");
+        TRACE("UsbExecutePacket: failed to allocate a transfer buffer");
         return USBTRANSFERCODE_INVALID;
     }
 
@@ -449,9 +621,30 @@ UsbExecutePacket(
     );
 
     // Submit the transfer before copying received data and freeing the buffer.
-    oserr = UsbTransferQueue(deviceContext, &transfer, &transferStatus, &bytesTransferred);
+    // The caller logs a failure together with the request it was making.
+    transferID = atomic_fetch_add(&TransferIdGenerator, 1);
+    oserr = __QueueTransfer(
+            deviceContext,
+            &transfer,
+            transferID,
+            false,
+            USB_CONTROL_TIMEOUT_MS,
+            &transferStatus,
+            &bytesTransferred,
+            &bufferState
+    );
     if (oserr != OS_EOK || transferStatus != USBTRANSFERCODE_SUCCESS) {
-        ERROR("UsbExecutePacket: transfer failed, os error %u, transfer code %u", oserr, transferStatus);
+        TRACE("UsbExecutePacket: transfer %u failed, os error %u, transfer code %u",
+            transferID, oserr, transferStatus);
+    }
+
+    // When the controller did not confirm the cancel of a transfer that ran
+    // out of time, it may still write into the buffer. Leave the buffer out
+    // of the pool for good rather than hand it to the next request.
+    if (bufferState == TRANSFER_BUFFER_IN_USE) {
+        TRACE("UsbExecutePacket: transfer %u: buffer of %u bytes kept out of the pool",
+            transferID, (unsigned int)(sizeof(usb_packet_t) + length));
+        return USBTRANSFERCODE_TIMEOUT;
     }
 
     // An OS error means the reply cannot be trusted, even when its transfer
@@ -550,10 +743,20 @@ ParseConfigurationDescriptor(
         }
     }
     
-    while (bytesLeft) {
+    // Every descriptor starts with its length and type. Stop at a length that
+    // cannot hold those two bytes or runs past the end. The device may send
+    // fewer bytes than wTotalLength says, and UsbExecutePacket zeroes the rest,
+    // so a zero length would otherwise loop here forever.
+    while (bytesLeft >= 2) {
         uint8_t length = *pointer;
         uint8_t type   = *(pointer + 1);
-        
+
+        if (length < 2 || length > bytesLeft) {
+            TRACE("ParseConfigurationDescriptor: descriptor of length %u with %u bytes left, parsing stopped",
+                length, bytesLeft);
+            break;
+        }
+
         if (length == sizeof(usb_interface_descriptor_t) && type == USB_DESCRIPTOR_INTERFACE) {
             usb_interface_descriptor_t* interface = (usb_interface_descriptor_t*)pointer;
             currentInterface = &configuration->interfaces[interface->NumInterface];
@@ -807,19 +1010,30 @@ UsbDetachDevice(
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
     oserr_t                  detachStatus;
 
-    if (device->device_address == 0) {
-        return;
-    }
-
     // Remove the device from the controller before releasing its USB address
-    // or destroying the device object in the service.
-    ctt_usbhost_device_detach(GetGrachtClient(), &msg.base,
+    // or destroying the device object in the service. This is also done for a
+    // device that never got an address: an xHCI controller already holds a
+    // slot for it after the first request, and the slot must be freed so the
+    // port can be enumerated again.
+    if (ctt_usbhost_device_detach(GetGrachtClient(), &msg.base,
             controllerId,
             device->hub_address,
             device->port_address,
-            device->device_address);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    ctt_usbhost_device_detach_result(GetGrachtClient(), &msg.base, &detachStatus);
+            device->device_address) != 0) {
+        TRACE("UsbDetachDevice: the detach request could not be sent");
+        return;
+    }
+
+    if (__AwaitAnswerOrForget(&msg.base, USB_DETACH_TIMEOUT_MS) != OS_EOK) {
+        TRACE("UsbDetachDevice: no answer to the detach request");
+        return;
+    }
+
+    if (ctt_usbhost_device_detach_result(GetGrachtClient(), &msg.base, &detachStatus) != 0) {
+        TRACE("UsbDetachDevice: the detach answer could not be read");
+        return;
+    }
+    TRACE("UsbDetachDevice: detach answered with %u", detachStatus);
 }
 
 oserr_t
@@ -836,11 +1050,9 @@ UsbHubDisablePort(
         return OS_EUNKNOWN;
     }
     
-    if (gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0) {
-        // If waiter allocation fails, the client still tracks the request.
-        // Remove it locally. A later remote completion does not make reuse safe.
-        (void)gracht_client_abandon(GetGrachtClient(), &msg.base);
-        return OS_EUNKNOWN;
+    status = __AwaitAnswerOrForget(&msg.base, USB_HUB_REQUEST_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        return status;
     }
 
     if (ctt_usbhub_disable_port_result(GetGrachtClient(), &msg.base, &status) != 0) {

@@ -21,9 +21,9 @@
 #include <ddk/ddkdefs.h>
 #include <os/types/interrupt_bus.h>
 
-// Bus operations must run outside interrupt context. Attaching groups and
-// managing bus handlers require INTERRUPT_CONTROL and DEVICEIO_MANAGEMENT.
-// Resolving controllers and sources requires only INTERRUPT_CONTROL.
+// Bus operations must run outside interrupt context. Every call in this file
+// requires INTERRUPT_HOST ("interrupt-host" in a manifest), which only the
+// device manager holds. Drivers get controller IDs and sources from the bus.
 //
 // The bus configures interrupt delivery and can supply a callback to acknowledge
 // upstream hardware. The kernel links it when the driver binds its handler and
@@ -48,10 +48,11 @@ _CODE_BEGIN
 /**
  * @brief Find the message controller for a firmware identity.
  * The controller ID stays valid until reboot and selects the interrupt route.
- * Device access is checked separately. This call reserves no vectors, creates
- * no bus handler and leaves the hardware unchanged. For a PCI function
- * identity, the first call may make the kernel create the function's
- * controller (a GICv3 ITS device record). Later calls return the same ID.
+ * Requires INTERRUPT_HOST. Device access is checked separately. This call
+ * reserves no vectors, creates no bus handler and leaves the hardware
+ * unchanged. For a PCI function identity, the first call may make the kernel
+ * create the function's controller (a GICv3 ITS device record). Later calls
+ * return the same ID.
  *
  * @param query Platform, PCI host or PCI function identity.
  * @param idOut Controller ID, unchanged on failure. No close operation is needed.
@@ -65,7 +66,7 @@ DeviceInterruptMessageControllerResolve(
 
 /**
  * @brief Verify a firmware line source against the active kernel controller.
- * Requires INTERRUPT_CONTROL. The returned ID selects the controller. Device
+ * Requires INTERRUPT_HOST. The returned ID selects the controller. Device
  * access is checked separately, and this call leaves the source unchanged.
  * Only ARM GIC SPIs are currently supported. If the architecture is unsupported
  * or the controller and line do not match, the call fails without choosing

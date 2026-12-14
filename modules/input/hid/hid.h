@@ -132,6 +132,9 @@
 #define HID_REPORT_USAGE_R_Z                0x35
 #define HID_REPORT_USAGE_WHEEL              0x36
 
+// Usage of a consumer control collection on the consumer page (0xC).
+#define HID_REPORT_USAGE_CONSUMER_CONTROL   0x1
+
 /**
  * UsbHidDescriptor
  * A descriptor containing the setup of the HID device and it's physical layout.
@@ -238,7 +241,27 @@ typedef struct UsbHidReportCollection {
 #define HID_DEVICE_PROTOCOL_BOOT   0
 #define HID_DEVICE_PROTOCOL_REPORT 1
 
-typedef struct HidDevice {
+// Size of the interrupt buffer that holds the reports of a device.
+#define HID_INTERRUPT_BUFFER_SIZE 0x400
+
+/**
+ * @brief Whether the first input report of a device has arrived. The driver
+ * logs one line when it does, and nothing for later reports.
+ */
+enum HIDInputState {
+    HID_INPUT_WAITING, // No input report has arrived yet.
+    HID_INPUT_STARTED  // The first report arrived and its line was logged.
+};
+
+/**
+ * @brief One USB HID interface that the driver serves.
+ *
+ * Collection is the root of the parsed report descriptor. Its children are
+ * the top-level collections of the descriptor. Buffer holds the reports, one
+ * per packet slot of PacketSize bytes. The transfer uses the first
+ * TransferLength bytes of it, a multiple of PacketSize.
+ */
+typedef struct HIDDevice {
     UsbDevice_t*  Base;
     element_t     Header;
     USBTransfer_t Transfer;
@@ -247,29 +270,35 @@ typedef struct HidDevice {
     UsbHidReportCollection_t*  Collection;
     uintptr_t*                 Buffer;
     size_t                     BufferSize;
+    size_t                     TransferLength;
+    size_t                     PacketSize;
     size_t                     PreviousDataIndex;
     int                        PreviousDataValid;
     size_t                     ReportLength;
-    
+    uint32_t                   InputReportCount;
+    enum HIDInputState         InputState;
+    uint32_t                   FirstKeyUsage;
+    unsigned int               FailedTransfers;
+
     uint8_t                    InterfaceId;
     uint8_t                    InterfaceSetting;
     uint8_t                    CurrentProtocol;
     usb_endpoint_descriptor_t* Interrupt;
-} HidDevice_t;
+} HIDDevice_t;
 
-/* HidDeviceCreate
+/* HIDDeviceCreate
  * Initializes a new hid-device from the given usb-device */
 __EXTERN
-HidDevice_t*
-HidDeviceCreate(
+HIDDevice_t*
+HIDDeviceCreate(
     _In_ UsbDevice_t *usbDevice);
 
-/* HidDeviceDestroy
+/* HIDDeviceDestroy
  * Destroys an existing hid device instance and cleans up
  * any resources related to it */
 __EXTERN void
-HidDeviceDestroy(
-    _In_ HidDevice_t *hidDevice);
+HIDDeviceDestroy(
+    _In_ HIDDevice_t *hidDevice);
 
 /**
  *
@@ -278,7 +307,7 @@ HidDeviceDestroy(
  */
 __EXTERN oserr_t
 HidSetupGeneric(
-    _In_ HidDevice_t *hidDevice);
+    _In_ HIDDevice_t *hidDevice);
 
 /**
  *
@@ -288,7 +317,7 @@ HidSetupGeneric(
  */
 __EXTERN oserr_t
 HidGetProtocol(
-        _In_ HidDevice_t* hidDevice,
+        _In_ HIDDevice_t* hidDevice,
         _In_ uint8_t*     protocol);
 
 /**
@@ -299,7 +328,7 @@ HidGetProtocol(
  */
 __EXTERN oserr_t
 HidSetProtocol(
-    _In_ HidDevice_t* hidDevice,
+    _In_ HIDDevice_t* hidDevice,
     _In_ uint8_t      protocol);
 
 /* HidSetIdle
@@ -310,7 +339,7 @@ HidSetProtocol(
 __EXTERN
 oserr_t
 HidSetIdle(
-    _In_ HidDevice_t* hidDevice,
+    _In_ HIDDevice_t* hidDevice,
     _In_ uint8_t      reportId,
     _In_ uint8_t      duration);
 
@@ -320,16 +349,44 @@ HidSetIdle(
 __EXTERN
 size_t
 HidParseReportDescriptor(
-    _In_ HidDevice_t *hidDevice,
+    _In_ HIDDevice_t *hidDevice,
     _In_ const uint8_t *descriptor,
     _In_ size_t descriptorLength);
+
+/**
+ * @brief Writes what the device is, by the usages of the top-level collections
+ * of its report descriptor, for example "keyboard" or "pointer + consumer
+ * control". A collection that is not a keyboard, a pointer or a consumer
+ * control is written as "other" with its usage page and usage.
+ *
+ * @param hidDevice Device whose report descriptor was parsed.
+ * @param text Receives the description. Always ends with a zero byte, and is
+ *             cut off when it does not fit.
+ * @param size Size of text in bytes. Must be at least 1.
+ */
+__EXTERN void
+HidDescribeCollections(
+    _In_  HIDDevice_t* hidDevice,
+    _Out_ char*        text,
+    _In_  size_t       size);
+
+/**
+ * @brief Tells whether a top-level collection of the device is a keyboard or a
+ * keypad.
+ *
+ * @param hidDevice Device whose report descriptor was parsed.
+ * @return 1 for a keyboard, else 0.
+ */
+__EXTERN int
+HidIsKeyboard(
+    _In_ HIDDevice_t* hidDevice);
 
 /* HidParseReport
  * Recursive report-parser that applies the given report-data
  * to the parsed report collection. */
 __EXTERN int
 HidHandleReportEvent(
-    _In_ HidDevice_t *hidDevice,
+    _In_ HIDDevice_t *hidDevice,
     _In_ UsbHidReportCollection_t *reportCollection,
     _In_ size_t dataIndex);
 
@@ -337,14 +394,21 @@ HidHandleReportEvent(
  * Cleans up any resources allocated by the collection parser. */
 __EXTERN oserr_t
 HidCollectionCleanup(
-    _In_ HidDevice_t *hidDevice);
+    _In_ HIDDevice_t *hidDevice);
 
-/* HidInterrupt
- * Should be called from the primary driver OnInterrupt
- * Performs the report-parsing and post-interrupt stuff */
+/**
+ * @brief Handles one completed packet of the interrupt transfer. A good packet
+ * is parsed as a report, and the first report of the device is logged once.
+ * The first failed packet is logged, later ones are only counted. A stall
+ * clears the halt of the endpoint and starts the transfer again.
+ *
+ * @param hidDevice Device that owns the transfer.
+ * @param transferStatus Result of the packet.
+ * @param dataIndex Offset of the packet's slot in the interrupt buffer.
+ */
 __EXTERN void
 HidInterrupt(
-    _In_ HidDevice_t *hidDevice,
+    _In_ HIDDevice_t *hidDevice,
     _In_ enum USBTransferCode transferStatus,
     _In_ size_t dataIndex);
 
