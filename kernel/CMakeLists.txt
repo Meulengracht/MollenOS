@@ -53,20 +53,16 @@ add_executable (vali-core
     capabilities.c
     debug.c
     deviceio.c
-    firmware.c
     ipc.c
     machine.c
 )
 
 # add all subprojects after defining the vali-core target
 # so dependencies gets properly added
-if (VALI_BUILD_FEATURE_ACPI)
-    add_subdirectory(acpi)
-endif ()
 add_subdirectory(api)
 add_subdirectory(arch)
 add_subdirectory(components)
-add_subdirectory(devicetree)
+add_subdirectory(firmware)
 add_subdirectory(handles)
 add_subdirectory(interrupts)
 add_subdirectory(memory)
