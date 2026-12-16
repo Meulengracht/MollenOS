@@ -18,6 +18,7 @@ set(SRCS
         strspn.c
         strstr.c
         strtok.c
+        stpcpy.c
         strxfrm.c
 )
 add_libk_target(libk-str ${SRCS})

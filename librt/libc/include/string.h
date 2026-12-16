@@ -70,6 +70,14 @@ CRTDECL(char*, strcpy(
     _In_ char *to,
     _In_ const char *from));
 
+/* stpcpy
+ * Copies the null-terminated byte string pointed to by src, including the null terminator,
+ * to the character array whose first element is pointed to by dest, and returns a pointer
+ * to the terminating null character in dest. */
+CRTDECL(char*, stpcpy(
+    _In_ char *to,
+    _In_ const char *from));
+
 /* strcpy_s 
  * Same as (1), except that it may clobber the rest of the destination array with unspecified 
  * values and that the following errors are detected at runtime and call the currently installed 
