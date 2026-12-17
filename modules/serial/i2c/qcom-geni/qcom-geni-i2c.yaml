@@ -1,0 +1,13 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Access the engine registers, and install the fast interrupt handler.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
+
+  # The I2C controllers in the GENI serial engines of Qualcomm SoCs that
+  # ACPI describes, such as the six of the Snapdragon X2 Elite. 
+  # The driver reads no register until a client
+  # asks for a transfer, so binding every one of them costs nothing.
+  acpi-ids:
+    - QCOM0F10

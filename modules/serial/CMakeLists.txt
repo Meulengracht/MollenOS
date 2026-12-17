@@ -8,3 +8,6 @@ add_subdirectory(usb/hub)
 
 # build uart modules
 add_subdirectory(uart/pl011)
+
+# build i2c modules
+add_subdirectory(i2c/qcom-geni)

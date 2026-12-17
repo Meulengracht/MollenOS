@@ -1,0 +1,92 @@
+/**
+ * I2C Controller Contract
+ * The driver of an I2C controller implements this contract, for example the
+ * driver of the Qualcomm GENI serial engines (modules/serial/i2c/qcom-geni).
+ * Other drivers call it directly on that driver, the way the HID driver calls
+ * the USB host controller driver. deviced is not on the path of a transfer.
+ * A client learns the controller's device and its driver from the bus (the
+ * connections of its own ACPI device, stage N3 of docs/acpi-input-design.md).
+ *
+ * deviceId is the controller's device, as given to the driver by deviced.
+ * address is the 7-bit address of the target device on the bus (0x08 to
+ * 0x77). 10-bit addresses are not supported.
+ *
+ * One call is one transaction on the bus. It starts with a START condition
+ * and ends with a STOP condition, and nothing else uses the bus in between.
+ * It holds up to two messages, in this order:
+ * - a write of writeData, when writeData is not empty,
+ * - a read of readLength bytes, when readLength is not 0.
+ * When both are given, the read follows the write with a repeated START, and
+ * no STOP comes between them. That is the form a register read takes, for
+ * example a HID over I2C device that is given a 2-byte register and then
+ * read. A call with neither is refused.
+ *
+ * Written bytes travel inside the call, at most WRITE_BYTES of them. Read
+ * bytes travel in a shared memory buffer of the client, described by
+ * readBuffer in the same way as the buffer of a USB transfer (contracts/
+ * usbhost.gr). The driver needs write access to it, and it must be at least
+ * readLength bytes long. readBuffer is ignored when readLength is 0. A read
+ * can be up to READ_BYTES long, which covers a HID report descriptor read in
+ * one message. Messages of the IPC layer are at most 2048 bytes, so a read of
+ * that size cannot come back inside the answer.
+ *
+ * The driver serves one transaction at a time per controller. A second call
+ * waits until the first has finished. Each message has a time limit of its
+ * own in the driver (at least 300 ms, more for long messages), and a
+ * transaction that runs out of time is stopped on the bus before the answer
+ * is sent. A client that stops waiting for the answer must not use readBuffer
+ * again before the answer arrives.
+ *
+ * The answer:
+ * - result is OS_EOK when the transaction reached the bus. status then tells
+ *   how it ended. read is the number of bytes placed in readBuffer, the full
+ *   readLength only for SUCCESS. written is the length of writeData for
+ *   SUCCESS, the number of bytes the controller reports it sent for
+ *   DATA_NACK (the refused byte may count), and 0 otherwise.
+ * - OS_EINVALPARAMS: an address outside 0x08 to 0x77, no message, a message
+ *   longer than its limit, or a readBuffer that does not fit readLength.
+ * - OS_ENOENT: the driver does not serve deviceId.
+ * - OS_ENOTSUPPORTED: the controller can't be used. Its driver found it
+ *   unusable at the first transaction and logged why once.
+ * - OS_ETIMEOUT: the controller's setup at its first transaction is still
+ *   waiting for the bus. A later call may succeed.
+ * - OS_ECANCELLED: the driver stops the controller.
+ * - OS_EDEVFAULT: the controller did not stop after an error, and the
+ *   driver refuses every later transaction on it.
+ * - Another error: readBuffer could not be mapped or written.
+ */
+
+import "../types"
+
+namespace ctt
+
+// Size limits of one call, in bytes.
+enum i2c_limit {
+    WRITE_BYTES = 1024,
+    READ_BYTES = 4096
+}
+
+// How a transaction that reached the bus ended.
+// SUCCESS:          every byte was written and read.
+// ADDRESS_NACK:     no device answered the address. Nothing was written.
+// DATA_NACK:        the device refused a written byte.
+// TIMEOUT:          a message did not finish within its time limit, for
+//                   example because a device held the clock line low.
+// BUS_ERROR:        a START or STOP came at a point where the protocol does
+//                   not allow one, for example from noise on the lines.
+// ARBITRATION_LOST: another controller drove the bus, or the clock line
+//                   could not be driven.
+enum i2c_status {
+    SUCCESS = 0,
+    ADDRESS_NACK = 1,
+    DATA_NACK = 2,
+    TIMEOUT = 3,
+    BUS_ERROR = 4,
+    ARBITRATION_LOST = 5
+}
+
+service i2c : message {
+    // Run one transaction: write writeData, then read readLength bytes into
+    // readBuffer after a repeated START. See the top of this file.
+    func transfer(uuid_t deviceId, uint16 address, uint8[] writeData, uint32 readLength, shm_transfer readBuffer) : (oserr_t result, i2c_status status, uint32 written, uint32 read) = 1;
+}
