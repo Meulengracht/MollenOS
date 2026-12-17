@@ -18,6 +18,8 @@
 #define __TRACE
 
 #include <ctype.h>
+#include <stdio.h>
+#include <string.h>
 #include <ddk/convert.h>
 #include <ddk/utils.h>
 #include <ds/guid.h>
@@ -244,6 +246,89 @@ VFSStorageRegisterAndSetupPartition(
     return OS_EOK;
 }
 
+// Whether a serial can name the directory /storage/<serial>: after leading
+// and trailing spaces are removed it is not empty, not "." or "..", and has
+// no '/' and no control character. Removes those spaces in place.
+static bool
+__SerialIsValid(
+        _InOut_ char* serial)
+{
+    size_t length;
+    size_t start = 0;
+    size_t i;
+
+    length = strlen(serial);
+    while (length > 0 && serial[length - 1] == ' ') {
+        length--;
+    }
+    while (start < length && serial[start] == ' ') {
+        start++;
+    }
+    memmove(serial, serial + start, length - start);
+    serial[length - start] = '\0';
+
+    if (serial[0] == '\0' || !strcmp(serial, ".") || !strcmp(serial, "..")) {
+        return false;
+    }
+    for (i = 0; serial[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)serial[i];
+        if (c == '/' || c < 0x20 || c == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Gives a device-backed storage the name of its directory /storage/<name>.
+// The name is the serial the driver reports. A storage whose serial cannot
+// name a directory (see __SerialIsValid), or whose serial another
+// listed storage already uses, is named disk-<driver ID>-<device ID>
+// instead. filed looks disks up by that pair, so the name is unique among
+// the disks it holds, and it stays the same while the disk is registered.
+// The name replaces Stats.Serial, so every path and log line of the storage
+// uses it. For comparison, Linux never names a disk by its serial: the
+// kernel names it in order of discovery (sdX) and udev adds stable links by
+// path and by id.
+static void
+__ChooseStorageName(
+        _In_ struct VFSStorage* storage)
+{
+    const char* reason = NULL;
+    element_t*  i;
+
+    // Under the disk list lock, so two disks with one serial that register
+    // at the same time cannot both keep it.
+    usched_mtx_lock(&g_diskLock);
+    if (!__SerialIsValid(&storage->Stats.Serial[0])) {
+        reason = "its serial cannot name a directory";
+    } else {
+        _foreach(i, &g_disks) {
+            struct VFSStorage* other = i->value;
+            if (other != storage && !strcmp(&other->Stats.Serial[0], &storage->Stats.Serial[0])) {
+                reason = "another storage has the same serial";
+                break;
+            }
+        }
+    }
+
+    if (reason != NULL) {
+        snprintf(
+            &storage->Stats.Serial[0],
+            sizeof(storage->Stats.Serial),
+            "disk-%u-%u",
+            storage->Protocol.Storage.Device.DriverID,
+            storage->Protocol.Storage.Device.DeviceID
+        );
+    }
+    usched_mtx_unlock(&g_diskLock);
+
+    if (reason != NULL) {
+        DEBUG("sys_storage_register_invocation driver %u device %u is named %s, as %s",
+              storage->Protocol.Storage.Device.DriverID, storage->Protocol.Storage.Device.DeviceID,
+              &storage->Stats.Serial[0], reason);
+    }
+}
+
 static oserr_t
 __StorageMount(
         _In_ struct VFSStorage* storage)
@@ -398,7 +483,8 @@ __LogPartitionSummary(
 // 1. Check the arguments and create the storage object.
 // 2. List the disk, unless the driver already registered the same device ID.
 // 3. Send the result to the driver.
-// 4. Query the disk, create /storage/<Serial> and parse the partitions.
+// 4. Query the disk, choose its name (__ChooseStorageName), create
+//    /storage/<name> and parse the partitions.
 // Every return before step 3 sends its own result, so each request gets
 // exactly one answer. The result only says the disk was accepted. A failure
 // in step 4 is logged here and never reaches the driver.
@@ -495,6 +581,7 @@ void sys_storage_register_invocation(struct gracht_message* message,
     }
 
     // Next thing is mounting the storage device as a folder
+    __ChooseStorageName(storage);
     oserr = __StorageMount(storage);
     if (oserr != OS_EOK) {
         ERROR("__StorageSetup mounting storage device failed: %u", oserr);
