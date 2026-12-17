@@ -6,7 +6,8 @@ endif ()
 
 # build storage modules
 add_subdirectory(hid-common)
-add_subdirectory(hid)
+add_subdirectory(hid-usb)
+add_subdirectory(hid-i2c)
 
 # if ps2 has been requested
 if (VALI_BUILD_FEATURE_PS2)

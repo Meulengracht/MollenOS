@@ -1,0 +1,14 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Install the fast interrupt handler. The device is reached through the
+  # I2C controller's driver, so no register range is mapped.
+  capabilities:
+    - interrupt-control
+
+  # HID over I2C devices (decision I4 of docs/acpi-input-design.md). The
+  # ACPI bus matches the _HID and every _CID, so the Zenbook's keyboard
+  # (QTEC0001), touchpad (ASUF1209) and ECAP (QTEC0003) all bind through
+  # their _CID PNP0C50.
+  acpi-ids:
+    - PNP0C50
+    - ACPI0C50
