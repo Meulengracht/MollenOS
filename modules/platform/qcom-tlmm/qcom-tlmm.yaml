@@ -1,0 +1,22 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The TLMM, the GPIO and pin controller of the Snapdragon X2 Elite, as the
+  # ACPI tables of the Asus Zenbook A16 describe it (\_SB.GIO0). The driver
+  # serves no GPIO line. It tells deviced which GIC line carries a GpioInt
+  # pin, and sets up the PDC pin of that line while a driver uses it
+  # (docs/acpi-input-design.md, stage N4, I8, I9 and I13).
+  acpi-ids:
+    - QCOM0F0C
+
+  # Map the PDC, the only block the driver writes.
+  capabilities:
+    - deviceio-access
+
+  # The PDC (Power Domain Controller) of the Snapdragon X2 Elite. No ACPI
+  # table names it, its address comes from Linux's glymur.dtsi. deviced
+  # registers it and hands it to the driver after the ranges of _CRS. It
+  # covers the IRQ_CFG registers (0x110 on) and the version register at
+  # 0x1000 (route.h).
+  register-windows:
+    - address: 0xB220000
+      length: 0x2000
