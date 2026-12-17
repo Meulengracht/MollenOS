@@ -165,17 +165,17 @@ MSDCommandName(
 
 oserr_t
 MSDTransferQueue(
-        _In_  MSDDevice_t*          device,
-        _In_  USBTransfer_t*        transfer,
-        _Out_ enum USBTransferCode* transferCodeOut,
-        _Out_ size_t*               bytesTransferredOut)
+    _In_  MSDDevice_t*          device,
+    _In_  USBTransfer_t*        transfer,
+    _Out_ enum USBTransferCode* transferCodeOut,
+    _Out_ size_t*               bytesTransferredOut)
 {
     return UsbTransferQueue(
-            &device->Device->DeviceContext,
-            transfer,
-            device->TransferTimeoutMs,
-            transferCodeOut,
-            bytesTransferredOut
+        &device->Device->DeviceContext,
+        transfer,
+        device->TransferTimeoutMs,
+        transferCodeOut,
+        bytesTransferredOut
     );
 }
 

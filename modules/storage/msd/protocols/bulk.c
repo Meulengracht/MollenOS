@@ -28,6 +28,8 @@
 
 #include <usb/usb.h>
 #include <ddk/utils.h>
+#include <stdio.h>
+#include <string.h>
 #include "../msd.h"
 
 // The bulk-only reset is sent again while the device answers it with NAK,
@@ -102,9 +104,11 @@ __ClearAndResetEndpoint(
         return OS_EUNKNOWN;
     }
     
+    // The direction bit stays in the address, so a controller can tell bulk
+    // IN 0x81 from bulk OUT 0x01.
     oserr = UsbEndpointReset(
-            &device->Device->DeviceContext,
-            USB_ENDPOINT_ADDRESS(endpoint->Address)
+        &device->Device->DeviceContext,
+        (uint8_t)(endpoint->Address & (USB_ENDPOINT_ADDRESS_IN | 0x0F))
     );
     if (oserr != OS_EOK) {
         failureOut->Request = in ? "the controller's reset of bulk-in" : "the controller's reset of bulk-out";
@@ -153,15 +157,15 @@ __ResetRecovery(
 // reset recovery that failed afterwards, if any (recoveryFailure may be NULL).
 static void
 __LogStageFailure(
-        _In_ MSDDevice_t*                    device,
-        _In_ const char*                     stage,
-        _In_ oserr_t                         oserr,
-        _In_ enum USBTransferCode            transferCode,
-        _In_ const struct __RecoveryFailure* recoveryFailure)
+    _In_ MSDDevice_t*                    device,
+    _In_ const char*                     stage,
+    _In_ oserr_t                         oserr,
+    _In_ enum USBTransferCode            transferCode,
+    _In_ const struct __RecoveryFailure* recoveryFailure)
 {
     const char* command = device->CommandBlock != NULL ?
             MSDCommandName(device->CommandBlock->CommandBytes[0]) : "command";
-    char        result[160];
+    char        result[256];
 
     MSDTransferDescribe(device, oserr, transferCode, &result[0], sizeof(result));
     if (recoveryFailure != NULL) {
@@ -452,8 +456,8 @@ __Initialize(
 
     // Reset data toggles for bulk-endpoints
     oserr = UsbEndpointReset(
-            &device->Device->DeviceContext,
-            USB_ENDPOINT_ADDRESS(device->In->Address)
+        &device->Device->DeviceContext,
+        (uint8_t)(device->In->Address & (USB_ENDPOINT_ADDRESS_IN | 0x0F))
     );
     if (oserr != OS_EOK) {
         ERROR("MSD device %u: the controller's reset of bulk-in failed: %u", device->Device->Base.Id, oserr);
@@ -461,8 +465,8 @@ __Initialize(
     }
 
     oserr = UsbEndpointReset(
-            &device->Device->DeviceContext,
-            USB_ENDPOINT_ADDRESS(device->Out->Address)
+        &device->Device->DeviceContext,
+        (uint8_t)(device->Out->Address & (USB_ENDPOINT_ADDRESS_IN | 0x0F))
     );
     if (oserr != OS_EOK) {
         ERROR("MSD device %u: the controller's reset of bulk-out failed: %u", device->Device->Base.Id, oserr);
@@ -573,10 +577,10 @@ __SendCommand(
     );
 
     oserr = MSDTransferQueue(
-            device,
-            &CommandStage,
-            &transferCode,
-            &bytesTransferred
+        device,
+        &CommandStage,
+        &transferCode,
+        &bytesTransferred
     );
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         // A device that stalls the command block needs the full reset
@@ -617,22 +621,22 @@ __ReadData(
     TRACE("__ReadData(length=%u)", dataLength);
 
     UsbTransferInitialize(
-            &dataStage,
-            &device->Device->DeviceContext,
-            device->In,
-            USBTRANSFER_TYPE_BULK,
-            USBTRANSFER_DIRECTION_IN,
-            0,
-            bufferHandle,
-            bufferOffset,
-            dataLength
+        &dataStage,
+        &device->Device->DeviceContext,
+        device->In,
+        USBTRANSFER_TYPE_BULK,
+        USBTRANSFER_DIRECTION_IN,
+        0,
+        bufferHandle,
+        bufferOffset,
+        dataLength
     );
 
     oserr = MSDTransferQueue(
-            device,
-            &dataStage,
-            &transferCode,
-            bytesRead
+        device,
+        &dataStage,
+        &transferCode,
+        bytesRead
     );
     // A STALL in the data stage is how the device ends a command early, for
     // example when it fails the command (CHECK CONDITION). It is not logged
@@ -676,22 +680,22 @@ __WriteData(
 
     // Perform the data-stage
     UsbTransferInitialize(
-            &DataStage,
-            &device->Device->DeviceContext,
-            device->Out,
-            USBTRANSFER_TYPE_BULK,
-            USBTRANSFER_DIRECTION_OUT,
-            0,
-            bufferHandle,
-            bufferOffset,
-            dataLength
+        &DataStage,
+        &device->Device->DeviceContext,
+        device->Out,
+        USBTRANSFER_TYPE_BULK,
+        USBTRANSFER_DIRECTION_OUT,
+        0,
+        bufferHandle,
+        bufferOffset,
+        dataLength
     );
 
     oserr = MSDTransferQueue(
-            device,
-            &DataStage,
-            &transferCode,
-            bytesWrittenOut
+        device,
+        &DataStage,
+        &transferCode,
+        bytesWrittenOut
     );
     if (oserr != OS_EOK) {
         __LogStageFailure(device, "data stage", oserr, transferCode, NULL);
@@ -742,10 +746,10 @@ __ReceiveStatus(
     );
 
     return MSDTransferQueue(
-            device,
-            &statusStage,
-            transferCodeOut,
-            bytesTransferredOut
+        device,
+        &statusStage,
+        transferCodeOut,
+        bytesTransferredOut
     );
 }
 

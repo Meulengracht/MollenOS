@@ -263,10 +263,10 @@ MSDCommandName(
  */
 extern oserr_t
 MSDTransferQueue(
-        _In_  MSDDevice_t*          device,
-        _In_  USBTransfer_t*        transfer,
-        _Out_ enum USBTransferCode* transferCodeOut,
-        _Out_ size_t*               bytesTransferredOut);
+    _In_  MSDDevice_t*          device,
+    _In_  USBTransfer_t*        transfer,
+    _Out_ enum USBTransferCode* transferCodeOut,
+    _Out_ size_t*               bytesTransferredOut);
 
 /**
  * @brief Describes the result of a bulk transfer in a few words for a log

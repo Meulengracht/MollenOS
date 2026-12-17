@@ -373,10 +373,10 @@ UsbManagerGetToggle(
     _In_ USBAddress_t*           address)
 {
     struct USBManagerEndpointToggle* endpoint = hashtable_get(
-            &controller->Endpoints,
-            &(struct USBManagerEndpointToggle) {
-                    .Address = (((uint32_t)address->DeviceAddress << 8) | address->EndpointAddress)
-            }
+        &controller->Endpoints,
+        &(struct USBManagerEndpointToggle) {
+            .Address = (((uint32_t)address->DeviceAddress << 8) | (address->EndpointAddress & 0x0F))
+        }
     );
     if (endpoint != NULL) {
         return endpoint->Toggle;
@@ -391,11 +391,11 @@ UsbManagerSetToggle(
     _In_ int                     toggle)
 {
     hashtable_set(
-            &controller->Endpoints,
-            &(struct USBManagerEndpointToggle) {
-                    .Address = (((uint32_t)address->DeviceAddress << 8) | address->EndpointAddress),
-                    .Toggle = toggle
-            }
+        &controller->Endpoints,
+        &(struct USBManagerEndpointToggle) {
+            .Address = (((uint32_t)address->DeviceAddress << 8) | (address->EndpointAddress & 0x0F)),
+            .Toggle = toggle
+        }
     );
 }
 
