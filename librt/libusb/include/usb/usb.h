@@ -423,7 +423,10 @@ UsbExecutePacket(
 
 /* UsbEndpointReset
  * Resets the data for the given endpoint. This includes the data-toggles.
- * This function is unavailable for control-endpoints. The controller driver
+ * This function is unavailable for control-endpoints. The address may keep
+ * its direction bit (USB_ENDPOINT_ADDRESS_IN), so an xHCI controller can tell
+ * bulk IN 0x81 from bulk OUT 0x01. Without it an xHCI controller resets the
+ * halted endpoint of that number, or the first one it finds. The controller driver
  * must answer within USB_CONTROL_TIMEOUT_MS, otherwise the call returns
  * OS_ETIMEOUT. */
 extern oserr_t

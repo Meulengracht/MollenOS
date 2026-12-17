@@ -234,6 +234,32 @@ DMABufferSegments(
     _Out_ uint32_t*               countOut));
 
 /**
+ * @brief Returns the ID of the shared memory behind an allocation, so the
+ * driver can share the buffer with another process. Makes no kernel call.
+ *
+ * A driver makes a grant token for the ID (OSGrantTokenCreate) and sends the
+ * token to the other process, which attaches it and maps the same pages. A
+ * display driver shares a scanout image this way, as its memory must come
+ * from DMAAllocate to be physically contiguous.
+ *
+ * Rules for the driver:
+ * - Every process maps the pages with the caching mode of the device pool
+ *   they come from, as this driver does. On ARM64 the pool is uncached, so
+ *   reads through any mapping are slow.
+ * - Revoke every token and wait until the other process is done with the
+ *   memory before DMAFree. DMAFree ends only this driver's use. The kernel
+ *   keeps the pages, and the device pool stays that much smaller, for as
+ *   long as another process still holds the memory.
+ * - Never release or detach the ID itself. DMAFree does that.
+ *
+ * @param buffer Live allocation. Cleanup must not have started.
+ * @return The ID of the shared memory, valid until DMAFree succeeds.
+ */
+DDKDECL(uuid_t,
+DMABufferStorageId(
+    _In_ const struct DMABuffer* buffer));
+
+/**
  * @brief Releases an allocation. The driver must stop all hardware use of it first.
  * The device mapping is released before the CPU view. If this fails, the buffer is
  * kept so the call can be retried, even after a partial cleanup. Do not use the

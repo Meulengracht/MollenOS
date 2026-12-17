@@ -51,13 +51,18 @@ typedef enum Capabilities {
     // for devices, and to create, bind and attach bus handlers. Resolving a
     // PCI function can make the kernel create a controller for it. Only the
     // device manager holds it. Includes CAPABILITY_INTERRUPT_CONTROL.
-    CAPABILITY_INTERRUPT_HOST            = (0x00000400U | CAPABILITY_INTERRUPT_CONTROL)
+    CAPABILITY_INTERRUPT_HOST            = (0x00000400U | CAPABILITY_INTERRUPT_CONTROL),
+    // Grant the capability to open a control session on a display module,
+    // which changes what the screens show. A display module checks it when
+    // a client opens such a session. The kernel does not check it.
+    CAPABILITY_DISPLAY_CONTROL           = 0x00000800U
 } Capabilities_t;
 
 // All defined capability bits. Unknown bits must not become latent privileges.
 #define CAPABILITY_ALL (CAPABILITY_GRANT_CAPABILITY | CAPABILITY_FIRMWARE_ACCESS | \
     CAPABILITY_RAMDISK_ACCESS | CAPABILITY_DEVICEIO_MANAGEMENT | \
     CAPABILITY_INTERRUPT_HOST | CAPABILITY_MEMORYSPACE_MANAGEMENT | \
-    CAPABILITY_SYSLOG_READ | CAPABILITY_BOOT_VIDEO | CAPABILITY_POWER_CONTROL)
+    CAPABILITY_SYSLOG_READ | CAPABILITY_BOOT_VIDEO | CAPABILITY_POWER_CONTROL | \
+    CAPABILITY_DISPLAY_CONTROL)
 
 #endif //!__OS_TYPES_CAPABILITIES_H__

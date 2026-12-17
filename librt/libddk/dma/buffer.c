@@ -54,9 +54,10 @@ DMAAllocate(
     }
 
     // Allocate the local buffer object before entering the kernel. The SHM
-    // attachment is embedded directly because this memory is never shared on
-    // its own. Wrapping it in an OSHandle would cost another heap allocation
-    // and registry entry.
+    // attachment is embedded directly, as only this file uses it. A driver
+    // that shares the memory gets its ID through DMABufferStorageId. Wrapping
+    // the attachment in an OSHandle would cost another heap allocation and
+    // registry entry.
     buffer = calloc(1, sizeof(struct DMABuffer));
     if (buffer == NULL) {
         return OS_EOOM;
@@ -146,6 +147,13 @@ DMABufferSize(
     _In_ const struct DMABuffer* buffer)
 {
     return buffer->Storage.Length;
+}
+
+uuid_t
+DMABufferStorageId(
+    _In_ const struct DMABuffer* buffer)
+{
+    return buffer->Storage.ID;
 }
 
 const struct DMASegment*

@@ -110,7 +110,7 @@ ScTimeSleep(
     OSTimestamp_t remaining;
     OSTimestamp_t now;
     oserr_t       oserr;
-    oserr_t       copyStatus;
+    oserr_t       statusCopy;
 
     if (deadline == NULL) {
         return OS_EINVALPARAMS;
@@ -140,10 +140,11 @@ ScTimeSleep(
     } else {
         OSTimestampSubtract(&remaining, &deadlineCopy, &now);
     }
-    copyStatus = MemorySpaceCopyToUser(remainingOut, &remaining, sizeof(OSTimestamp_t));
-    if (copyStatus != OS_EOK) {
-        ERROR("ScTimeSleep: writing the remaining time failed: %u", copyStatus);
-        return copyStatus;
+
+    statusCopy = MemorySpaceCopyToUser(remainingOut, &remaining, sizeof(OSTimestamp_t));
+    if (statusCopy != OS_EOK) {
+        ERROR("ScTimeSleep: writing the remaining time failed: %u", statusCopy);
+        return statusCopy;
     }
     return oserr;
 }

@@ -60,7 +60,7 @@ typedef struct OSTimestamp {
  * @param timestamp The timestamp that should be checked.
  * @return true if the timestamp is zero, otherwise false.
  */
-static inline bool OSTimestampIsZero(OSTimestamp_t* timestamp) {
+static inline bool OSTimestampIsZero(const OSTimestamp_t* timestamp) {
     return timestamp->Seconds == 0 && timestamp->Nanoseconds == 0;
 }
 
@@ -69,7 +69,7 @@ static inline bool OSTimestampIsZero(OSTimestamp_t* timestamp) {
  * @param dest The destination where the cloned timestamp should be stored.
  * @param src The timestamp that should be cloned.
  */
-static inline void OSTimestampCopy(OSTimestamp_t* dest, OSTimestamp_t* src) {
+static inline void OSTimestampCopy(OSTimestamp_t* dest, const OSTimestamp_t* src) {
     dest->Seconds = src->Seconds;
     dest->Nanoseconds = src->Nanoseconds;
 }
@@ -149,13 +149,16 @@ static inline void OSTimestampAddTs(OSTimestamp_t* result, OSTimestamp_t* a, int
  *         0  if a == b.
  *         -1 if a < b.
  */
-static inline int OSTimestampCompare(OSTimestamp_t* a, OSTimestamp_t* b) {
-    OSTimestampNormalize(a);
-    OSTimestampNormalize(b);
+static inline int OSTimestampCompare(const OSTimestamp_t* a, const OSTimestamp_t* b) {
+    OSTimestamp_t a1 = *a;
+    OSTimestamp_t b1 = *b;
 
-    if (a->Seconds == b->Seconds && a->Nanoseconds == b->Nanoseconds) {
+    OSTimestampNormalize(&a1);
+    OSTimestampNormalize(&b1);
+
+    if (a1.Seconds == b1.Seconds && a1.Nanoseconds == b1.Nanoseconds) {
         return 0;
-    } else if ((a->Seconds > b->Seconds) || (a->Seconds == b->Seconds && a->Nanoseconds > b->Nanoseconds)) {
+    } else if ((a1.Seconds > b1.Seconds) || (a1.Seconds == b1.Seconds && a1.Nanoseconds > b1.Nanoseconds)) {
         return 1;
     }
     return -1;

@@ -46,6 +46,7 @@ static struct {
     { "boot-video",              CAPABILITY_BOOT_VIDEO },
     { "power-control",           CAPABILITY_POWER_CONTROL },
     { "interrupt-host",          CAPABILITY_INTERRUPT_HOST },
+    { "display-control",         CAPABILITY_DISPLAY_CONTROL },
 };
 
 Capabilities_t
