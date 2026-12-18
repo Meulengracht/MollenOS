@@ -16,7 +16,7 @@
  *
  * IOMMU Boot Unit List
  * Keeps one record per IOMMU unit that discovery added, starts the units in
- * the iommu-worker thread, and then polls the started units by index on that
+ * the iommu thread, and then polls the started units by index on that
  * same thread. Progress of the start is kept in the shared start state of
  * start.c.
  */
@@ -39,7 +39,7 @@ typedef struct __BootUnit {
 } __BootUnit_t;
 
 // The records are added on the boot core during discovery, before any other
-// thread exists. After that only the iommu-worker thread writes their State.
+// thread exists. After that only the iommu thread writes their State.
 // g_bootUnitCount does not change once discovery is done, so it needs no lock.
 static __BootUnit_t g_bootUnits[DMA_IOMMU_MAX_UNITS];
 static uint32_t     g_bootUnitCount;
@@ -113,15 +113,16 @@ __StartWaitingUnits(void)
     }
 }
 
-// Entry of the iommu-worker thread. Finish is called after every unit record
+// Entry of the iommu thread. Finish is called after every unit record
 // is written, so a caller that sees the finished state in DMAIOMMUStartWait
 // also sees which units started. When at least one unit started, this thread
-// stays alive and polls the started units for faults; otherwise it exits.
+// stays alive and polls the started units for faults. Otherwise it exits.
 static void
 __RunWorker(
     _In_ void* argument)
 {
-    oserr_t status;
+    OSTimestamp_t deadline;
+    oserr_t       status;
 
     _CRT_UNUSED(argument);
 
@@ -137,7 +138,24 @@ __RunWorker(
     }
 
     DEBUG("__RunWorker: the IOMMU fault worker polls the started units");
-    DMAIOMMUFaultWorkerRun();
+    for (;;) {
+        // SchedulerSleep takes a deadline on the monotonic clock, which a
+        // change of the wall clock does not move.
+        SystemTimerGetMonotonicTime(&deadline);
+        OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
+
+        // OS_EOK: the thread slept until the deadline. OS_EINTERRUPTED: the
+        // thread was woken early. A round is safe at any time, so both go on
+        // with the round. SchedulerSleep only fails for a NULL deadline, which
+        // cannot happen here. Such a failure is logged, and the round still
+        // runs so faults keep being reported.
+        status = SchedulerSleep(&deadline);
+        if (status != OS_EOK && status != OS_EINTERRUPTED) {
+            ERROR("DMAIOMMUFaultWorkerRun: sleeping between two rounds failed: %u", status);
+        }
+
+        DMAIOMMUProcessFaults();
+    }
 }
 
 void
@@ -162,7 +180,7 @@ DMAIOMMUBootUnitsStart(void)
     }
 
     status = ThreadCreate(
-        "iommu-worker",
+        "iommu",
         __RunWorker,
         NULL,
         THREADING_KERNELMODE,
@@ -172,7 +190,7 @@ DMAIOMMUBootUnitsStart(void)
         &thread
     );
     if (status != OS_EOK) {
-        ERROR("DMAIOMMUBootUnitsStart: creating the iommu-worker thread failed, no IOMMU unit will be started: %u",
+        ERROR("DMAIOMMUBootUnitsStart: creating the iommu thread failed, no IOMMU unit will be started: %u",
               status);
 
         // No thread will finish start, so finish it here. Otherwise every

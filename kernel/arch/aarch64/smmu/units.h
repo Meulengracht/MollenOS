@@ -110,7 +110,7 @@ ArmSMMUUnitsResolvePci(
  *
  * Every unit the device maps stream IDs to must be an MMU-500 that is not
  * started, and every one of those stream IDs must pass it untranslated
- * (mmu500/firmware-state.h has the rule). A unit is read at most once per
+ * (mmu500/fwstate.h has the rule). A unit is read at most once per
  * boot, at the first question that needs it, and its state is kept, also
  * when it can't be used. The units are checked in the order of the IORT, and
  * the first stream that fails ends the check. May block: the questions are

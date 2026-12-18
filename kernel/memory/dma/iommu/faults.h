@@ -14,12 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * IOMMU fault worker, shared by every architecture. After the iommu-worker
- * thread finishes starting the boot units, it calls DMAIOMMUFaultWorkerRun
- * to read the fault records of every started IOMMU unit every 100 ms with
- * DMAIOMMUBootUnitsPoll. It passes device faults on to the DMA manager, and
- * blocks the devices behind a unit that has failed. See
- * docs/iommu-patch-4b.md (B7).
+ * IOMMU fault worker, shared by every architecture. After the iommu
+ * thread finishes starting the boot units, it reads the fault records of every 
+ * started IOMMU unit every 100 ms with DMAIOMMUBootUnitsPoll. It passes device 
+ * faults on to the DMA manager, and blocks the devices behind a unit that has failed.
  */
 
 #ifndef __DMA_IOMMU_FAULTS_H__
@@ -38,20 +36,9 @@
 #define DMA_IOMMU_FAULT_BATCH 16U
 
 /**
- * @brief Polls every started IOMMU unit for faults on the calling thread forever.
- *
- * Call once from the iommu-worker thread, with no lock held, after at least
- * one IOMMU unit has started. The loop sleeps for
- * DMA_IOMMU_FAULT_POLL_PERIOD_NS and then runs DMAIOMMUFaultWorkerRound,
- * again and again, and never returns.
- */
-KERNELABI void KERNELAPI
-DMAIOMMUFaultWorkerRun(void);
-
-/**
  * @brief Runs one round of the fault worker over unit indexes 0 to DMA_IOMMU_MAX_UNITS - 1.
  *
- * Call only from the iommu-worker thread, with no lock held. The worker keeps
+ * Call only from the iommu thread, with no lock held. The worker keeps
  * its per-unit state without a lock, so two rounds must never run at the same
  * time. For each unit that the worker still polls:
  * - DMAIOMMUBootUnitsPoll reads up to DMA_IOMMU_FAULT_BATCH records. An index
@@ -71,6 +58,6 @@ DMAIOMMUFaultWorkerRun(void);
  *   never polled again.
  */
 KERNELABI void KERNELAPI
-DMAIOMMUFaultWorkerRound(void);
+DMAIOMMUProcessFaults(void);
 
 #endif //!__DMA_IOMMU_FAULTS_H__

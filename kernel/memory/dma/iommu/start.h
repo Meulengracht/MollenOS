@@ -16,7 +16,7 @@
  *
  * Boot-time start of IOMMU units, shared by every architecture. The boot
  * unit list (boot-units.c) calls DMAIOMMUStartBegin before it hands
- * unit start to the iommu-worker thread. That thread calls DMAIOMMUStartFinish
+ * unit start to the iommu thread. That thread calls DMAIOMMUStartFinish
  * once every unit has been handled. Callers that need a started unit wait in
  * DMAIOMMUStartWait (<dma/iommu.h>).
  * See docs/iommu-patch-4b.md (B2, "The wait").

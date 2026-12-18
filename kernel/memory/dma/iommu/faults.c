@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * IOMMU fault worker, shared by every architecture. The iommu-worker thread
+ * IOMMU fault worker, shared by every architecture. The iommu thread
  * enters DMAIOMMUFaultWorkerRun after starting the boot units, polls each
  * started unit through DMAIOMMUBootUnitsPoll, passes device faults on to the
  * DMA manager and blocks the devices behind a unit that has failed.
@@ -54,7 +54,7 @@ typedef struct __IOMMUFaultUnit {
     uint64_t                   DroppedCount;
 } __IOMMUFaultUnit_t;
 
-// Only the iommu-worker thread reads and writes these records, one round at a
+// Only the iommu thread reads and writes these records, one round at a
 // time, so they need no lock.
 static __IOMMUFaultUnit_t g_faultUnits[DMA_IOMMU_MAX_UNITS];
 
@@ -230,7 +230,7 @@ __PollUnit(
 }
 
 void
-DMAIOMMUFaultWorkerRound(void)
+DMAIOMMUProcessFaults(void)
 {
     DMAManager_t* manager;
 
@@ -248,30 +248,4 @@ DMAIOMMUFaultWorkerRound(void)
     }
 
     DMAManagerRelease(&manager);
-}
-
-void
-DMAIOMMUFaultWorkerRun(void)
-{
-    OSTimestamp_t deadline;
-    oserr_t       status;
-
-    for (;;) {
-        // SchedulerSleep takes a deadline on the monotonic clock, which a
-        // change of the wall clock does not move.
-        SystemTimerGetMonotonicTime(&deadline);
-        OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);
-
-        // OS_EOK: the thread slept until the deadline. OS_EINTERRUPTED: the
-        // thread was woken early. A round is safe at any time, so both go on
-        // with the round. SchedulerSleep only fails for a NULL deadline, which
-        // cannot happen here. Such a failure is logged, and the round still
-        // runs so faults keep being reported.
-        status = SchedulerSleep(&deadline);
-        if (status != OS_EOK && status != OS_EINTERRUPTED) {
-            ERROR("DMAIOMMUFaultWorkerRun: sleeping between two rounds failed: %u", status);
-        }
-
-        DMAIOMMUFaultWorkerRound();
-    }
 }

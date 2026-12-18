@@ -18,7 +18,7 @@
  * The IOMMU units that the kernel starts at boot, shared by every
  * architecture. ArchIommuDiscover adds each unit that passed the start rules
  * of its architecture. DMAIOMMUBootUnitsStart then starts them in the
- * iommu-worker kernel thread, and the same thread polls the started units by
+ * iommu kernel thread, and the same thread polls the started units by
  * index for faults. The architecture asks the list whether a unit waits or has
  * started when it answers the route questions (<dma/iommu.h>).
  */
@@ -30,7 +30,7 @@
 #include <dma/iommu.h>
 
 // State of one unit in the list. Every unit starts as Waiting when it is
-// added, and only the iommu-worker thread moves it on.
+// added, and only the iommu thread moves it on.
 enum DMAIOMMUBootUnitState {
     DMAIOMMUBootUnitWaiting,    // Added by discovery. The worker thread has not handled it yet.
     DMAIOMMUBootUnitStarted,    // Its Start call succeeded. The unit translates DMA.
@@ -45,7 +45,7 @@ enum DMAIOMMUBootUnitState {
  * never removed.
  */
 typedef struct DMAIOMMUBootUnitOps {
-    // Starts the unit. Called once from the iommu-worker thread.
+    // Starts the unit. Called once from the iommu thread.
     oserr_t (*Start)(void* unit);
     // Reads up to capacity fault records. Same contract as the backend poll.
     oserr_t (*Poll)(void* unit, struct DMAIOMMUFault* faults,

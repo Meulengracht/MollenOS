@@ -18,13 +18,23 @@
  * rules, probes the units that pass them and adds those to the shared boot
  * unit list (memory/dma/iommu/boot-units.c), which starts and polls them.
  * For each unit of the discovery table it keeps the index the list gave it.
+ *
+ * It also answers whether a named component may use direct DMA through an
+ * MMU-500 that is not started (D20 of docs/acpi-device-bus-design.md). The
+ * state of such a unit is read once, at the first question that needs it,
+ * and kept for the boot (mmu500/fwstate.c).
  */
 
 #include <debug.h>
+#include <dma/iommu/boot-units.h>
+#include <heap.h>
+#include <mutex.h>
+#include <string.h>
 
-#include "../../../memory/dma/iommu/boot-units.h"
 #include "../acpi/iort.h"
+#include "../common/device.h"
 #include "discovery-private.h"
+#include "mmu500/fwstate.h"
 #include "units.h"
 #include "v3/smmuv3.h"
 
@@ -40,6 +50,14 @@
 // does not change after that.
 static ArmSMMUDiscovery_t* g_discovery;
 static uint32_t            g_bootIndexes[ARM_SMMU_MAX_UNITS];
+
+// The firmware state of each MMU-500 of the discovery table that a question
+// about a named component needed, or NULL while it was not needed. A unit is
+// read at most once per boot, whatever the result, and the state never
+// changes afterwards. g_firmwareStateLock serializes the questions, so two
+// of them never read a unit at the same time.
+static SMMU500FirmwareState_t* g_firmwareStates[ARM_SMMU_MAX_UNITS];
+static Mutex_t                 g_firmwareStateLock = OS_MUTEX_INIT(MUTEX_FLAG_PLAIN);
 
 // Every unit of the discovery table must fit in the shared boot unit list,
 // so adding a unit that passed the start rules never fails for lack of room.
@@ -364,4 +382,164 @@ ArmSMMUUnitsResolvePci(
     routeOut->HardwareID = route.Requesters[0];
     routeOut->AddressLimit = route.AddressLimit < unitLimit ? route.AddressLimit : unitLimit;
     return OS_EOK;
+}
+
+// Returns the firmware state of an MMU-500 of the discovery table, reading
+// the unit on the first call. A line before the first register read names
+// the unit and the device that asked, at warning level so the screen shows
+// it: a unit that hangs the machine on the read leaves that line last. A
+// second line says how the read ended. Returns NULL only when there was no
+// memory for the state, and then no register was read. Call with
+// g_firmwareStateLock held.
+static const SMMU500FirmwareState_t*
+__FirmwareState(
+    _In_ uint32_t    unitIndex,
+    _In_ const char* path)
+{
+    const ArmSMMUDescription_t* description = &g_discovery->Units[unitIndex];
+    SMMU500FirmwareState_t*     state;
+    uintptr_t                   registers;
+
+    if (g_firmwareStates[unitIndex] != NULL) {
+        return g_firmwareStates[unitIndex];
+    }
+
+    state = kmalloc(sizeof(SMMU500FirmwareState_t));
+    if (state == NULL) {
+        ERROR("smmu: no memory to read the MMU-500 at 0x%llx for %s",
+              (unsigned long long)description->RegisterBase, path);
+        return NULL;
+    }
+
+    WARNING("smmu: reading MMU-500 at 0x%llx (read-only) for %s",
+            (unsigned long long)description->RegisterBase, path);
+    registers = Arm64MapDevice(description->RegisterBase, description->RegisterLength);
+    if (registers == 0) {
+        memset(state, 0, sizeof(SMMU500FirmwareState_t));
+        state->Kind = SMMU500FirmwareUnitUnreadable;
+        state->Failure = "its register window could not be mapped";
+    } else {
+        SMMU500FirmwareStateRead(registers, description->RegisterLength, state);
+    }
+
+    if (state->Kind == SMMU500FirmwareUnitRead) {
+        WARNING("smmu: read MMU-500 at 0x%llx: sCR0 0x%x, sIDR0 0x%x, sIDR1 0x%x, revision 0x%x, "
+                "%u of %u slots read, %u banks",
+                (unsigned long long)description->RegisterBase, state->Control, state->Id0, state->Id1,
+                state->Id7 & 0xFFU, state->SlotsRead, state->SlotCount, state->BankCount);
+    } else {
+        WARNING("smmu: read MMU-500 at 0x%llx: it can't be used: %s",
+                (unsigned long long)description->RegisterBase, state->Failure);
+    }
+    g_firmwareStates[unitIndex] = state;
+    return state;
+}
+
+// Checks every stream ID that one unit receives from the device. Returns
+// OS_EOK when every one passes untranslated, with one line for the unit.
+// Otherwise OS_ENOTSUPPORTED with one line that names the first stream that
+// fails and why. Call with g_firmwareStateLock held.
+static oserr_t
+__CheckUnitStreams(
+    _In_ uint32_t                    unitIndex,
+    _In_ const char*                 path,
+    _In_ const ArmSMMUDeviceRoute_t* route)
+{
+    const ArmSMMUDescription_t*   description = &g_discovery->Units[unitIndex];
+    const SMMU500FirmwareState_t* state;
+    enum SMMU500StreamVerdict     verdict = SMMU500StreamUnitUnreadable;
+    enum SMMU500StreamVerdict     firstVerdict = SMMU500StreamUnitUnreadable;
+    uint32_t                      firstSlot = UINT32_MAX;
+    uint32_t                      firstBank = UINT32_MAX;
+    uint32_t                      slot;
+    uint32_t                      bank;
+
+    // Translated DMA for named components is not built, so a unit that is
+    // started, or an SMMUv3 that never is, gives no route.
+    if (description->Kind != ArmSMMU500 || g_bootIndexes[unitIndex] != __ARM_SMMU_NO_BOOT_INDEX) {
+        WARNING("smmu: %s: no DMA route, its streams go to an SMMU at 0x%llx that is not a stopped MMU-500",
+                path, (unsigned long long)description->RegisterBase);
+        return OS_ENOTSUPPORTED;
+    }
+
+    state = __FirmwareState(unitIndex, path);
+    if (state == NULL) {
+        return OS_EOOM;
+    }
+    if (state->Kind != SMMU500FirmwareUnitRead) {
+        WARNING("smmu: %s: no DMA route, the MMU-500 at 0x%llx can't be judged: %s",
+                path, (unsigned long long)description->RegisterBase, state->Failure);
+        return OS_ENOTSUPPORTED;
+    }
+
+    for (uint32_t i = 0; i < route->RequesterCount; i++) {
+        verdict = SMMU500FirmwareStreamCheck(state, route->Requesters[i], &slot, &bank);
+        if (!SMMU500StreamVerdictIsDirect(verdict)) {
+            WARNING("smmu: %s: no DMA route, stream 0x%x on the MMU-500 at 0x%llx %s (slot %d, bank %d)",
+                    path, route->Requesters[i], (unsigned long long)description->RegisterBase,
+                    SMMU500StreamVerdictText(verdict), (int)slot, (int)bank);
+            return OS_ENOTSUPPORTED;
+        }
+        if (i == 0) {
+            firstVerdict = verdict;
+            firstSlot = slot;
+            firstBank = bank;
+        }
+    }
+
+    // The line names the first stream, which is enough for a photo.
+    WARNING("smmu: %s: the MMU-500 at 0x%llx passes its streams untranslated (count %u), stream 0x%x %s "
+            "(slot %d, bank %d)",
+            path, (unsigned long long)description->RegisterBase, route->RequesterCount, route->Requesters[0],
+            SMMU500StreamVerdictText(firstVerdict), (int)firstSlot, (int)firstBank);
+    return OS_EOK;
+}
+
+oserr_t
+ArmSMMUUnitsCheckNamedComponent(
+    _In_ const char* path)
+{
+    ArmSMMUDeviceRoute_t route;
+    uint32_t             units = 0;
+    oserr_t              status = OS_EOK;
+
+    if (path == NULL) {
+        ERROR("ArmSMMUUnitsCheckNamedComponent: missing path");
+        return OS_EINVALPARAMS;
+    }
+
+    if (g_discovery == NULL) {
+        WARNING("smmu: %s: no DMA route, the SMMU units of the IORT were not decoded", path);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The units are checked in the order of the discovery table, and the
+    // first stream that fails ends the check. A unit behind that one is then
+    // not read.
+    MutexLock(&g_firmwareStateLock);
+    for (uint32_t unit = 0; unit < g_discovery->UnitCount; unit++) {
+        status = ArmSMMUResolveAcpiDeviceOnUnit(g_discovery, path, unit, &route);
+        if (status == OS_ENOENT) {
+            status = OS_EOK;
+            continue;
+        }
+        if (status != OS_EOK) {
+            WARNING("smmu: %s: no DMA route, its IORT mappings can't be used (%u)", path, status);
+            status = OS_ENOTSUPPORTED;
+            break;
+        }
+
+        units++;
+        status = __CheckUnitStreams(unit, path, &route);
+        if (status != OS_EOK) {
+            break;
+        }
+    }
+
+    if (status == OS_EOK && units == 0) {
+        WARNING("smmu: %s: no DMA route, no IORT mapping of it leads to an SMMU unit", path);
+        status = OS_ENOTSUPPORTED;
+    }
+    MutexUnlock(&g_firmwareStateLock);
+    return status;
 }

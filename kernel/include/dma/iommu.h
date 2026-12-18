@@ -130,7 +130,7 @@ ArchIommuResolveAcpiDevice(
  *
  * Call once on the boot core, right before the bootstrapper is spawned. When
  * at least one unit waits, this begins the shared start state and creates the
- * iommu-worker kernel thread, which starts the units beside early userspace.
+ * iommu kernel thread, which starts the units beside early userspace.
  * Callers that need a started unit wait with DMAIOMMUStartWait. Does nothing
  * when no unit waits.
  *

@@ -32,19 +32,22 @@ add_kernel_library (vali-core-memory ""
 
     dma/address.c
     dma/direct.c
-    dma/unit.c
     dma/translated.c
     dma/iova.c
-    dma/iommu-start.c
-    dma/iommu-faults.c
+    dma/iommu/boot-units.c
     dma/iommu/deadline.c
+    dma/iommu/faults.c
+    dma/iommu/mapping.c
     dma/iommu/memory.c
     dma/iommu/page-table.c
+    dma/iommu/start.c
+    dma/iommu/unit.c
     dma/iommu/unit-base.c
 
     dma/manager.c
     dma/domain.c
     dma/domain_layout.c
+    dma/doorbell.c
     dma/connection.c
     dma/binding.c
     dma/region_operation.c

@@ -25,7 +25,7 @@
 #include <os/osdefs.h>
 #include <firmware/dt/devicetree.h>
 
-DECL_STRUCT(ArmSMMUDiscovery);
+#include "../discovery-private.h"
 
 /**
  * @brief Scratch record for one enabled SMMU node found in the Device Tree.
