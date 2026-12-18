@@ -11,7 +11,7 @@
 
 // The SCTLR_EL1 baseline is defined once, with the kernel's AArch64 ABI
 // constants, so the boot CPU and the secondary CPUs start from the same value.
-#include "../../../kernel/arch/aarch64/common/abi.h"
+#include "../../../kernel/arch/aarch64/cpu/include/arm64/abi.h"
 
 .text
 .balign 4096

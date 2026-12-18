@@ -21,7 +21,7 @@
 
 #include <Uefi.h>
 #include <vboot/vboot.h>
-#include "../../../../kernel/arch/aarch64/common/abi.h"
+#include "../../../../kernel/arch/aarch64/cpu/include/arm64/abi.h"
 
 // Keep the kernel, and everything it reads after the handoff, inside the
 // initial TTBR0 identity map. The kernel defines where that map ends. This
