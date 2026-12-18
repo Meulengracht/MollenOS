@@ -85,13 +85,14 @@ DomainAllocateAddress(
 
 oserr_t
 DomainUpdateAddress(
-    _In_ Socket_t*              Socket,
-    _In_ const struct sockaddr* Address)
+    _In_ struct gracht_message* message,
+    _In_ Socket_t*              socket,
+    _In_ const struct sockaddr* address)
 {
-    if (!Socket->Domain) {
+    if (!socket->Domain) {
         return OS_EINVALPARAMS;
     }
-    return Socket->Domain->Ops.Bind(Socket, Address);
+    return socket->Domain->Ops.Bind(message, socket, address);
 }
 
 void
@@ -178,4 +179,50 @@ DomainGetAddress(
         return OS_EINVALPARAMS;
     }
     return Socket->Domain->Ops.GetAddress(Socket, Source, Address);
+}
+
+bool
+DomainHandlesEvents(
+    _In_ Socket_t* socket)
+{
+    return socket->Domain != NULL && socket->Domain->Ops.Events != NULL;
+}
+
+oserr_t
+DomainEvents(
+    _In_ Socket_t*    socket,
+    _In_ unsigned int events)
+{
+    if (!DomainHandlesEvents(socket)) {
+        return OS_EINVALPARAMS;
+    }
+    return socket->Domain->Ops.Events(socket, events);
+}
+
+oserr_t
+DomainGetOption(
+    _In_  Socket_t*    socket,
+    _In_  int          protocol,
+    _In_  unsigned int option,
+    _In_  void*        data,
+    _Out_ socklen_t*   lengthOut)
+{
+    if (!socket->Domain || !socket->Domain->Ops.GetOption) {
+        return OS_ENOTSUPPORTED;
+    }
+    return socket->Domain->Ops.GetOption(socket, protocol, option, data, lengthOut);
+}
+
+oserr_t
+DomainSetOption(
+    _In_ Socket_t*    socket,
+    _In_ int          protocol,
+    _In_ unsigned int option,
+    _In_ const void*  data,
+    _In_ socklen_t    length)
+{
+    if (!socket->Domain || !socket->Domain->Ops.SetOption) {
+        return OS_ENOTSUPPORTED;
+    }
+    return socket->Domain->Ops.SetOption(socket, protocol, option, data, length);
 }

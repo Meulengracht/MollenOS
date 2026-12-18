@@ -52,9 +52,9 @@
 
 #include "core.h"
 #include "command-queue.h"
-#include "../util/gate.h"
-#include "../util/testhook.h"
-#include "../util/scheduler.h"
+#include "../base/util/gate.h"
+#include "../base/util/testhook.h"
+#include "../base/util/scheduler.h"
 
 /**
  * @brief Where the stack is in its life, as the worker sees it. Admission of
@@ -239,6 +239,16 @@ oserr_t
 NetCoreRemoveInterface(
     _In_ NetCore_t*            core,
     _In_ const NetInterface_t* entry);
+
+/**
+ * @brief Calls OnPassEnd of every module that has it, in the order the modules
+ * were added (modules.c). A pass that ran at least one item calls it after
+ * the last one.
+ */
+void
+NetCoreEndModulePass(
+    _In_ NetCore_t* core,
+    _In_ uint64_t   now);
 
 /**
  * @brief Tells every module that an interface changed. The modules are called

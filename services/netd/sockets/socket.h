@@ -54,10 +54,14 @@ typedef struct QueuedPacket {
     void*  Data;
 } QueuedPacket_t;
 
+// One shared pipe of a socket. Capacity is the ring capacity that netd gave
+// the stream when it made it. The stack compares it with the shared header,
+// which the clients can write (stack/inet/inet.h).
 typedef struct SocketPipe {
     OSHandle_t      SHM;
     SHMTransfer_t   Transfer;
     streambuffer_t* Stream;
+    size_t          Capacity;
 } SocketPipe_t;
 
 typedef struct SocketWorkQueue {
@@ -101,7 +105,9 @@ typedef struct Socket {
 // This protects socket and domain lifetimes in addition to per-socket state.
 
 /**
- * @brief Creates a socket with default options, buffers and a temporary address.
+ * @brief Creates a socket with default options, its domain and its buffers.
+ * The domain address is allocated by the caller afterwards, with
+ * DomainAllocateAddress, once the socket can receive I/O set events.
  *
  * @param Domain The socket domain.
  * @param Registration Netd's handle-service registration.
@@ -120,12 +126,14 @@ SocketCreateImpl(
 
 /**
  * @brief Disconnects and frees a socket when Options is SYS_CLOSE_OPTIONS_DESTROY.
- * Closing only the read or write side is not supported yet.
+ * Closing only the read or write side is not supported yet. The socket must
+ * not be in the socket tree or in the socket set of the manager.
  *
  * @param Socket The socket to close.
  * @param Options The requested close operation.
- * @return OS_EOK if destroyed, OS_ENOTSUPPORTED for a partial close, or
- *         OS_EINVALPARAMS if Options is invalid.
+ * @return OS_EOK if destroyed, OS_EINPROGRESS if the domain still uses the
+ *         socket and it is kept (see SocketDisconnectImpl), OS_ENOTSUPPORTED
+ *         for a partial close, or OS_EINVALPARAMS if Options is invalid.
  */
 oserr_t
 SocketShutdownImpl(
@@ -139,20 +147,45 @@ SocketShutdownImpl(
  * @param ConnectionCount Maximum queued connection requests. Must be nonnegative.
  * @return OS_EOK on success, or OS_EINVALPARAMS if ConnectionCount is negative.
  */
+/**
+ * @brief Disconnects a socket from its peer and its domain, the first step of
+ * destroying it. Pending connect and accept requests are answered.
+ *
+ * @param Socket The socket to disconnect.
+ * @return OS_EOK when the socket can be freed with SocketDestroyImpl, or
+ *         OS_EINPROGRESS when its domain still uses the pipes. The domain then
+ *         destroys the socket through the manager once it is done with them.
+ */
+oserr_t
+SocketDisconnectImpl(
+    _In_ Socket_t* Socket);
+
+/**
+ * @brief Frees a socket after SocketDisconnectImpl returned OS_EOK: its domain,
+ * its pipes and its references.
+ *
+ * @param Socket The socket to free.
+ */
+void
+SocketDestroyImpl(
+    _In_ Socket_t* Socket);
+
 oserr_t
 SocketListenImpl(
     _In_ Socket_t* Socket,
     _In_ int       ConnectionCount);
 
 /**
- * @brief Sets a protocol option. Not implemented yet.
+ * @brief Sets a protocol option through the domain of the socket. Only the
+ * Internet domain has options to set, SO_BROADCAST at the SOL_SOCKET level.
  *
  * @param Socket The socket to configure.
  * @param Protocol The protocol the option belongs to.
  * @param Option The option to set.
  * @param Data The option value.
  * @param DataLength Number of bytes in Data.
- * @return OS_ENOTSUPPORTED.
+ * @return OS_EOK, the error of the domain for a value it refuses, or
+ *         OS_ENOTSUPPORTED for a domain or an option without support.
  */
 oserr_t
 SetSocketOptionImpl(
@@ -163,14 +196,16 @@ SetSocketOptionImpl(
     _In_ socklen_t        DataLength);
 
 /**
- * @brief Reads a protocol option. Not implemented yet.
+ * @brief Reads a protocol option through the domain of the socket. Only the
+ * Internet domain has options, SO_ERROR and SO_BROADCAST at the SOL_SOCKET
+ * level.
  *
  * @param Socket The socket to query.
  * @param Protocol The protocol the option belongs to.
  * @param Option The option to read.
- * @param Data Buffer for the option value.
+ * @param Data Buffer for the option value, at least sizeof(int) bytes.
  * @param DataLengthOut Receives the value's length when supported.
- * @return OS_ENOTSUPPORTED. The output arguments are unchanged.
+ * @return OS_EOK, or OS_ENOTSUPPORTED with the output arguments unchanged.
  */
 oserr_t
 GetSocketOptionImpl(

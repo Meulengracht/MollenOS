@@ -6,12 +6,14 @@ packet descriptors use the `ctt_netadapter` contract; frame bytes travel through
 registered shared-memory pools.
 
 These documents describe the current implementation. Local sockets carry data
-between processes. Internet socket creation still returns `OS_ENOTSUPPORTED`.
-The packet stack worker installs the adapter hooks and answers ARP and
-ICMP echo requests for the IPv4 addresses of its interfaces. An interface gets
-no address by itself, since there is no DHCP client, and UDP, TCP and IPv6 are
-not implemented. An adapter reaching `RUNNING` therefore does not imply working
-TCP/IP sockets.
+between processes. The packet stack worker installs the adapter hooks and
+answers ARP and ICMP echo requests for the IPv4 addresses of its interfaces.
+AF_INET datagram sockets carry UDP over IPv4: the Internet socket layer of the
+stack reads and writes the shared pipes of a socket, and the socket manager
+opens, binds, connects and closes the socket through it. Other Internet
+socket types are refused. The DHCP client of the stack gives every Ethernet
+interface its IPv4 address and routes. TCP and IPv6 are not implemented. An adapter reaching `RUNNING` therefore
+does not imply working TCP/IP sockets.
 
 | Document | Contents |
 | --- | --- |
@@ -29,6 +31,19 @@ The [packet core design](packet-core-design.md) specifies its first stage,
 including storage, byte access, checksums, adapter integration and host tests.
 The [protocol module interface](protocol-module-design.md) describes how a
 protocol connects to the stack, and why it is one interface.
+The [direct transmit build design](tx-direct-build-design.md) describes how
+frames are written straight into the adapter slot and why slots are no longer
+cleared. It is implemented. The [Internet sockets design](inet-sockets-design.md)
+describes how the stack worker reads and writes the pipes of Internet sockets,
+and how bind, connect and close reach it. The [DHCPv4 client design](dhcp-client-design.md)
+describes how an interface gets its address and routes at runtime, and the
+limited broadcast support of the stack that the client needs. The
+[interface configuration design](configuration-design.md) moves the client
+out of the stack, on top of a narrow control interface, and groups the stack
+directories into layers. The
+[SO_BROADCAST note](broadcast-design.md) describes how the stack tells
+broadcasts, the limited one and the directed broadcast of a subnet, from
+unicast, and when it sends and accepts them.
 
 ## Source layout
 
@@ -80,51 +95,84 @@ drivers.
 | [manager.c](../sockets/manager.c) | Socket RPC handlers, socket registry and notification worker. |
 | [socket.c](../sockets/socket.c), [socket.h](../sockets/socket.h) | Socket objects, shared send/receive pipes and cleanup. |
 | [domains/domains.c](../sockets/domains/domains.c), [domains/local.c](../sockets/domains/local.c) | Domain dispatch and local socket communication. |
+| [domains/internet.c](../sockets/domains/internet.c) | AF_INET datagram sockets on the Internet socket layer of the stack: opening and closing them there, the deferred replies of bind and connect, the hooks of the layer, the addresses, `SO_ERROR` and `SO_BROADCAST`. |
 
 ### stack
 
-The directories of the stack are listed from the lowest layer to the highest.
-The paths are relative to `stack/`.
+The stack directories are grouped into six layers from lowest to highest:
+`base/`, `routing/`, `wire/`, `core/`, `protocols/` and `api/`. Paths below are
+relative to `stack/`.
 
 | Source | Responsibility |
 | --- | --- |
-| [types/netaddr.h](../stack/types/netaddr.h) | IPv4 and IPv6 address values with their comparison, validity, scope and zone rules. |
-| [types/ifref.h](../stack/types/ifref.h), [types/linkdefs.h](../stack/types/linkdefs.h) | Interface and binding reference values with their comparison, and the link framing, the hardware address size and the Ethernet header size. |
-| [types/ipdefs.h](../stack/types/ipdefs.h) | The header sizes of IPv4 and IPv6. |
-| [util/nettime.h](../stack/util/nettime.h), [util/ring.h](../stack/util/ring.h), [util/timer.h](../stack/util/timer.h), [util/scheduler.h](../stack/util/scheduler.h) | Time values, single producer queue, timer queue and bounded work scheduler. |
-| [util/slot.h](../stack/util/slot.h), [util/indexlist.h](../stack/util/indexlist.h) | Shared helpers for tables of records: slot and generation references, the slot table that keeps them together with the records, the free list that the slot table is built on and that tables whose records keep their own generation use directly, and lists of record indices. |
-| [util/cacheline.h](../stack/util/cacheline.h) | The size of a cache line. |
-| [util/gate.h](../stack/util/gate.h) | The gate that lets a shutdown wait for the threads that are still inside an object. |
-| [util/testhook.h](../stack/util/testhook.h) | The pause hooks that host tests use to stop a thread at a chosen place. They exist only when `NET_CORE_TEST_HOOKS` is defined. |
-| [packet/packet.h](../stack/packet/packet.h), [packet/packet.c](../stack/packet/packet.c) | Packet descriptors: references, reading, importing, cloning and releasing. |
-| [packet/context.c](../stack/packet/context.c), [packet/builder.c](../stack/packet/builder.c), [packet/metadata.c](../stack/packet/metadata.c) | The packet context, building packets, and what is known about a packet besides its bytes. |
-| [packet/storage.h](../stack/packet/storage.h), [packet/storage.c](../stack/packet/storage.c) | Storage pools and the return of external storage to its backend. |
-| [packet/cursor.h](../stack/packet/cursor.h), [packet/checksum.h](../stack/packet/checksum.h) | Checked reads and the Internet checksum. |
-| [link/ethernet.h](../stack/link/ethernet.h), [link/ethernet.c](../stack/link/ethernet.c) | Ethernet II decoding, EtherType dispatch, and the frame builder that puts the Ethernet header and the padding around the frames that ARP and IPv4 send. |
-| [tables/interface.h](../stack/tables/interface.h), [tables/route.h](../stack/tables/route.h), [tables/address.h](../stack/tables/address.h) | Logical interfaces and adapter bindings, static routes and path selection, interface addresses and source selection. |
-| [output/output.h](../stack/output/output.h), [output/output.c](../stack/output/output.c) | IP output requests and the engine that keeps them through every wait. |
-| [output/output-select.c](../stack/output/output-select.c), [output/output-attempt.c](../stack/output/output-attempt.c), [output/output-private.h](../stack/output/output-private.h) | Path and source selection with the path MTU, one attempt to send a request, which also commits or parks it, and the types the three output files share. |
-| [output/neighbor.h](../stack/output/neighbor.h), [output/neighbor.c](../stack/output/neighbor.c) | The neighbor cache that a resolution protocol such as ARP fills: entries and their states, resolving next hops for the output engine, retries, expiry, eviction and flushing. |
-| [core/module.h](../stack/core/module.h) | The interface between the stack and a protocol module: what the stack offers, and what a module offers to the stack. |
-| [ipv4/arp.h](../stack/ipv4/arp.h), [ipv4/arp.c](../stack/ipv4/arp.c) | ARP for IPv4 over Ethernet: the message format, answering requests, the rules for which senders are learned, sending requests for the neighbor cache, and the IPv4 resolver of the output engine. |
-| [ipv4/ipv4.h](../stack/ipv4/ipv4.h), [ipv4/ipv4.c](../stack/ipv4/ipv4.c) | IPv4 receive checks, dispatch by protocol number, and the frame builder of the output engine, which writes the IPv4 header. |
-| [ipv4/icmp.h](../stack/ipv4/icmp.h), [ipv4/icmp.c](../stack/ipv4/icmp.c) | ICMP echo reply. |
-| [operations/operation.h](../stack/operations/operation.h), [operations/engine.c](../stack/operations/engine.c), [operations/operation.c](../stack/operations/operation.c) | Socket operations that end later than the call that started them. engine.c holds the engine with its lock, adding it to the stack as a module (`NetOpAdd`), quiescing and the statistics. operation.c holds the limits, the lists, and submit, cancel and complete. Nothing in netd adds the engine yet. It is built so the target compiler keeps checking it until a transport adds it. |
-| [operations/endpoint.c](../stack/operations/endpoint.c), [operations/passes.c](../stack/operations/passes.c), [operations/operations-private.h](../stack/operations/operations-private.h) | Endpoints, clients and resuming delivery, the passes the stack worker runs, and the records these files share. |
-| [bridge/bridge.h](../stack/bridge/bridge.h), [bridge/bridge.c](../stack/bridge/bridge.c) | Bridge to the adapter hooks: creation, the hook table for the adapter registry, shutdown and statistics. |
-| [bridge/ports.c](../stack/bridge/ports.c), [bridge/rx.c](../stack/bridge/rx.c), [bridge/tx.c](../stack/bridge/tx.c), [bridge/egress.c](../stack/bridge/egress.c), [bridge/tx-results.c](../stack/bridge/tx-results.c) | The port table and adapter state events, received buffers and their return, transmit records and admission, handing frames to the adapter, and transmit results. [bridge/bridge-private.h](../stack/bridge/bridge-private.h) lists what each file holds and has the records they share. |
-| [core/core.h](../stack/core/core.h), [core/core.c](../stack/core/core.c) | The stack object: creation, shutdown, command submission, the services for protocol modules and the bridge that the runtime connects to the adapter registry. |
-| [core/pass.c](../stack/core/pass.c), [core/ingress.c](../stack/core/ingress.c), [core/lifecycle.c](../stack/core/lifecycle.c), [core/command-handlers.c](../stack/core/command-handlers.c), [core/modules.c](../stack/core/modules.c) | The bounded pass and the order of its work sources, the receive path, the code that brings the interface table in line with adapter events, the worker commands, and the protocol modules with their timers and their own work. [core/core-private.h](../stack/core/core-private.h) lists what each file holds and has the state they share. |
-| [core/command.h](../stack/core/command.h), [core/command-queue.h](../stack/core/command-queue.h) | The worker commands, and the queue that carries them to the worker. |
-| [runtime/protocols.h](../stack/runtime/protocols.h), [runtime/protocols.c](../stack/runtime/protocols.c) | Which protocol modules a stack has, and their limits. |
-| [runtime/runtime.h](../stack/runtime/runtime.h), [runtime/runtime.c](../stack/runtime/runtime.c) | The runtime that starts and stops the stack and its worker thread. |
-| [runtime/worker.c](../stack/runtime/worker.c), [runtime/config.c](../stack/runtime/config.c), [runtime/backend.c](../stack/runtime/backend.c) | The worker loop with its clock, wait and latency reports, the fixed limits of the stack, and the bridge backend on the adapter registry. [runtime/runtime-private.h](../stack/runtime/runtime-private.h) lists what each file holds and has the state of the runtime. |
+| [base/types/netaddr.h](../stack/base/types/netaddr.h) | IPv4 and IPv6 address values with their comparison, validity, scope and zone rules. |
+| [base/types/ifref.h](../stack/base/types/ifref.h), [base/types/linkdefs.h](../stack/base/types/linkdefs.h) | Interface and binding reference values with their comparison, plus link framing, hardware address size and Ethernet header size. |
+| [base/types/ipdefs.h](../stack/base/types/ipdefs.h) | Header sizes of IPv4 and IPv6. |
+| [base/util/nettime.h](../stack/base/util/nettime.h), [base/util/random.h](../stack/base/util/random.h), [base/util/ring.h](../stack/base/util/ring.h), [base/util/timer.h](../stack/base/util/timer.h), [base/util/scheduler.h](../stack/base/util/scheduler.h) | Time values, random callback type, single producer queue, timer queue and bounded work scheduler. |
+| [base/util/slot.h](../stack/base/util/slot.h), [base/util/indexlist.h](../stack/base/util/indexlist.h) | Shared helpers for tables of records: slot and generation references, slot tables, free lists and record index lists. |
+| [base/util/cacheline.h](../stack/base/util/cacheline.h) | Cache line size. |
+| [base/util/gate.h](../stack/base/util/gate.h) | Shutdown gate that waits for threads still inside an object. |
+| [base/util/testhook.h](../stack/base/util/testhook.h) | Pause hooks that host tests use when `NET_CORE_TEST_HOOKS` is defined. |
+| [base/packet/packet.h](../stack/base/packet/packet.h), [base/packet/packet.c](../stack/base/packet/packet.c) | Packet descriptors: references, reading, importing, cloning and releasing. |
+| [base/packet/context.c](../stack/base/packet/context.c), [base/packet/builder.c](../stack/base/packet/builder.c), [base/packet/metadata.c](../stack/base/packet/metadata.c) | Packet context, packet building and per-packet metadata. |
+| [base/packet/storage.h](../stack/base/packet/storage.h), [base/packet/storage.c](../stack/base/packet/storage.c) | Storage pools and returning external storage to its backend. |
+| [base/packet/cursor.h](../stack/base/packet/cursor.h), [base/packet/checksum.h](../stack/base/packet/checksum.h) | Checked reads and the Internet checksum. |
+| [base/packet/frame.h](../stack/base/packet/frame.h) | Frame written straight into an adapter slot. The bridge hands one out with `NetBridgeTxBegin`, see the [direct transmit build design](tx-direct-build-design.md). |
+| [routing/tables/interface.h](../stack/routing/tables/interface.h), [routing/tables/route.h](../stack/routing/tables/route.h), [routing/tables/address.h](../stack/routing/tables/address.h) | Logical interfaces and adapter bindings, static routes and path selection, interface addresses and source selection. |
+| [routing/output/output.h](../stack/routing/output/output.h), [routing/output/output.c](../stack/routing/output/output.c) | IP output requests and the engine that tracks them through every wait. |
+| [routing/output/output-select.c](../stack/routing/output/output-select.c), [routing/output/output-attempt.c](../stack/routing/output/output-attempt.c), [routing/output/output-private.h](../stack/routing/output/output-private.h) | Path and source selection with path MTU, transmit attempts and shared output types. |
+| [routing/output/neighbor.h](../stack/routing/output/neighbor.h), [routing/output/neighbor.c](../stack/routing/output/neighbor.c) | Neighbor cache filled by ARP: entry states, next-hop resolution, retries, expiry, eviction and flushing. |
+| [wire/link/ethernet.h](../stack/wire/link/ethernet.h), [wire/link/ethernet.c](../stack/wire/link/ethernet.c) | Ethernet II decoding, EtherType dispatch and Ethernet header writing. The driver pads short frames. |
+| [wire/bridge/bridge.h](../stack/wire/bridge/bridge.h), [wire/bridge/bridge.c](../stack/wire/bridge/bridge.c) | Bridge to the adapter hooks: creation, registry hook table, shutdown and counters. |
+| [wire/bridge/ports.c](../stack/wire/bridge/ports.c), [wire/bridge/rx.c](../stack/wire/bridge/rx.c), [wire/bridge/tx.c](../stack/wire/bridge/tx.c), [wire/bridge/tx-results.c](../stack/wire/bridge/tx-results.c) | Adapter port table, receive buffer queue and return, transmit slots and completion results. [wire/bridge/bridge-private.h](../stack/wire/bridge/bridge-private.h) holds shared bridge records. |
+| [core/module.h](../stack/core/module.h) | Protocol module interface: what the stack offers (`NetModuleServices_t`) and what a module offers (`NetModule_t`). |
+| [core/core.h](../stack/core/core.h), [core/core.c](../stack/core/core.c) | Stack object: creation, shutdown, command submission, module services and bridge access. |
+| [core/pass.c](../stack/core/pass.c), [core/ingress.c](../stack/core/ingress.c), [core/lifecycle.c](../stack/core/lifecycle.c), [core/command-handlers.c](../stack/core/command-handlers.c), [core/modules.c](../stack/core/modules.c) | Bounded worker passes, receive path, interface lifecycle updates (including adding 255.255.255.255/32 per Ethernet interface), worker commands and module dispatch. [core/core-private.h](../stack/core/core-private.h) holds shared state. |
+| [core/command.h](../stack/core/command.h), [core/command-queue.h](../stack/core/command-queue.h) | Worker commands for other threads and the queue that carries them to the worker. |
+| [protocols/ipv4/arp.h](../stack/protocols/ipv4/arp.h), [protocols/ipv4/arp.c](../stack/protocols/ipv4/arp.c) | ARP for IPv4 over Ethernet: message codec, replies, sender learning and output engine resolver. |
+| [protocols/ipv4/ipv4.h](../stack/protocols/ipv4/ipv4.h), [protocols/ipv4/ipv4.c](../stack/protocols/ipv4/ipv4.c) | IPv4 receive checks, protocol dispatch and output frame builder. |
+| [protocols/ipv4/icmp.h](../stack/protocols/ipv4/icmp.h), [protocols/ipv4/icmp.c](../stack/protocols/ipv4/icmp.c) | ICMP echo reply and rate-limited destination unreachable errors. |
+| [protocols/transport/ports.h](../stack/protocols/transport/ports.h), [protocols/transport/ports.c](../stack/protocols/transport/ports.c) | Transport port table: conflict rules, ephemeral ports and socket lookup. |
+| [protocols/udp/udp.h](../stack/protocols/udp/udp.h), [protocols/udp/udp.c](../stack/protocols/udp/udp.c), [protocols/udp/udp-private.h](../stack/protocols/udp/udp-private.h) | UDP socket records, bind, connect, close and broadcast option state. |
+| [protocols/udp/send.c](../stack/protocols/udp/send.c) | UDP datagram construction, checksums, pinned interface sends and submission to output. |
+| [protocols/udp/receive.c](../stack/protocols/udp/receive.c) | UDP length and checksum checks, socket lookup and ICMP port unreachable on misses. |
+| [api/operations/operation.h](../stack/api/operations/operation.h), [api/operations/engine.c](../stack/api/operations/engine.c), [api/operations/operation.c](../stack/api/operations/operation.c) | Asynchronous socket operations (`NetOpAdd`), lock, quotas and completion handling. |
+| [api/operations/endpoint.c](../stack/api/operations/endpoint.c), [api/operations/passes.c](../stack/api/operations/passes.c), [api/operations/operations-private.h](../stack/api/operations/operations-private.h) | Endpoints, clients, worker passes and shared operation records. |
+| [api/inet/inet.h](../stack/api/inet/inet.h) | Public Internet socket interface for `sockets/`. Names nothing else in the stack. |
+| [api/inet/inet-module.h](../stack/api/inet/inet-module.h), [api/inet/inet.c](../stack/api/inet/inet.c), [api/inet/control.c](../stack/api/inet/control.c) | Internet socket module (`NetInetAdd`), socket lifecycle, bind, connect and options. |
+| [api/inet/send.c](../stack/api/inet/send.c), [api/inet/receive.c](../stack/api/inet/receive.c), [api/inet/inet-private.h](../stack/api/inet/inet-private.h) | Send and receive pipe transfers and socket notifications. |
+| [api/control/control.h](../stack/api/control/control.h), [api/control/control-module.h](../stack/api/control/control-module.h), [api/control/control.c](../stack/api/control/control.c) | Narrow worker-side configuration interface (`NetControlAdd`, `NetControlSetHooks`, table writes, timers and random values) for `ifconfig/`. See [configuration-design.md](configuration-design.md). |
+
+### ifconfig
+
+Interface configuration sits on top of the stack, using `stack/api/control/control.h`
+and `stack/protocols/udp/udp.h`.
+
+| Source | Responsibility |
+| --- | --- |
+| [ifconfig.h](../ifconfig/ifconfig.h), [ifconfig.c](../ifconfig/ifconfig.c), [ifconfig-private.h](../ifconfig/ifconfig-private.h) | Interface policy (setting Ethernet adapters administratively up and running DHCPv4), control hooks and per-interface state queries. |
+| [dhcp.c](../ifconfig/dhcp.c) | Connects one pure DHCP client core per interface slot to `control.h`, the shared UDP socket on 0.0.0.0:68 and the 1472-byte reply copy buffer. |
+| [dhcp/client.h](../ifconfig/dhcp/client.h), [dhcp/client.c](../ifconfig/dhcp/client.c), [dhcp/client-private.h](../ifconfig/dhcp/client-private.h) | Pure DHCPv4 client core driven by bytes, timestamps and `NetDhcpClientCallbacks_t`. Includes only `stack/base/types`. |
+| [dhcp/lease.c](../ifconfig/dhcp/lease.c), [dhcp/message.c](../ifconfig/dhcp/message.c) | Lease validation, timestamp math and BOOTP/DHCP wire codec on raw byte buffers. |
+
+### runtime
+
+The runtime lives outside `stack/` and owns the worker thread, monotonic clock,
+protocol assembly and `ifconfig` lifecycle.
+
+| Source | Responsibility |
+| --- | --- |
+| [protocols.h](../runtime/protocols.h), [protocols.c](../runtime/protocols.c) | Protocol module list (`NetProtocolsAdd`) and fixed protocol limits. |
+| [random.h](../runtime/random.h), [random.c](../runtime/random.c) | Placeholder PRNG seeded from monotonic and wall time until Vali has a kernel entropy source. |
+| [runtime.h](../runtime/runtime.h), [runtime.c](../runtime/runtime.c) | Starts and stops the stack, `ifconfig`, the worker job and adapter hooks. Frees `ifconfig` only after `NetCoreDestroy` succeeds. |
+| [worker.c](../runtime/worker.c), [config.c](../runtime/config.c), [backend.c](../runtime/backend.c), [runtime-private.h](../runtime/runtime-private.h) | Worker loop, clock, wait handling, stack limits and adapter registry backend. |
 
 ### Outside netd
 
 | Source | Responsibility |
 | --- | --- |
 | [ddk/byteorder.h](../../../librt/libddk/include/ddk/byteorder.h) | Reading and writing numbers in network byte order. The header is part of the DDK, since the drivers use the same helpers. |
+| [ds/streambuffer.h](../../../librt/libds/include/ds/streambuffer.h) | The streambuffers that the pipes of a socket are. `streambuffer_packet_spans` gives the place of packet bytes in the ring, so the stack copies payloads between a pipe and a frame without a buffer in between. |
 | [netadapter.gr](../../../protocols/contracts/netadapter.gr) | Driver contract, wire structures and replay rules. |
 | [Virtio network driver](../../../modules/virtio/net/docs/README.md) | Driver architecture, contract implementation and flows back to netd. |
 | [CMakeLists.txt](../CMakeLists.txt), [test targets](../../../testing/CMakeLists.txt) | Production source list and optional regression suites. |
@@ -133,57 +181,48 @@ When changing a protocol or packet lifetime, update the corresponding flow and
 recovery rules here. The contract defines wire behavior; these documents explain
 how netd implements and uses it.
 
-## Include rules
+## Include rules and table writers
 
-A directory includes headers from its own directory and from the directories
-its row names, never from any other. The directories of the stack form layers,
-and a layer never includes a layer above it. The stack rows leave out the
-`stack/` prefix.
+Every directory in netd includes headers from its own folder and from the entries
+in its row below. Inside `stack/`, the six layer folders enforce a strict order:
+`base`, `routing`, `wire`, `core`, `protocols`, `api`. Lower layers never include
+higher ones. Stack rows omit the `stack/` prefix.
 
 | Directory | May include from |
 | --- | --- |
-| `types`, `util` | Nothing else in netd. |
-| `packet` | `types`, `util` |
-| `link` | `types`, `util`, `packet` |
-| `tables` | `types`, `util`, `packet` |
-| `output` | `types`, `util`, `packet`, `tables` |
-| `core/module.h` | `types`, `util`, `packet`, `link`, `tables`, `output` |
-| `ipv4` | `types`, `util`, `packet`, `link`, `tables`, `output`, `core/module.h` |
-| `operations` | `types`, `util`, `packet`, `tables`, `core/module.h` |
-| `bridge` | `types`, `util`, `packet`, `tables`, and `adapters/registry`. |
-| `core` | `types`, `util`, `packet`, `link`, `tables`, `output`, `core/module.h`, `bridge` |
-| `runtime` | Every stack directory above except `operations`, and `adapters/registry`. |
-| `sockets` | Nothing else in netd. |
+| `base/types`, `base/util` | Nothing else in netd. |
+| `base/packet` | `base/types`, `base/util` |
+| `routing/tables` | `base/types`, `base/util`, `base/packet` |
+| `routing/output` | `base/types`, `base/util`, `base/packet`, `routing/tables` |
+| `wire/link` | `base/types`, `base/util`, `base/packet` |
+| `wire/bridge` | `base/types`, `base/util`, `base/packet`, `routing/tables`, `adapters/registry` |
+| `core/module.h` | `base/types`, `base/util`, `base/packet`, `wire/link`, `routing/tables`, `routing/output` |
+| `core` | `base/types`, `base/util`, `base/packet`, `wire/link`, `routing/tables`, `routing/output`, `wire/bridge`, `core/module.h` |
+| `protocols/ipv4` | `base/types`, `base/util`, `base/packet`, `wire/link`, `routing/tables`, `routing/output`, `core/module.h` |
+| `protocols/transport` | `base/types`, `base/util` |
+| `protocols/udp` | `base/types`, `base/util`, `base/packet`, `routing/tables`, `routing/output`, `protocols/ipv4`, `protocols/transport`, `core/module.h` |
+| `api/operations` | `base/types`, `base/util`, `base/packet`, `routing/tables`, `core/module.h` |
+| `api/inet/inet.h` | Nothing else in netd. |
+| `api/inet` | `base/types`, `base/util`, `base/packet`, `routing/tables`, `routing/output`, `protocols/ipv4`, `protocols/transport`, `protocols/udp`, `api/operations`, `core/module.h`, `api/inet/inet.h` |
+| `api/control` | `core/module.h`, `api/control/control.h` |
+| `ifconfig/dhcp` | `stack/base/types` |
+| `ifconfig` | `stack/base/types`, `ifconfig/dhcp`, `stack/api/control/control.h`, `stack/protocols/udp/udp.h`, `stack/base/packet/packet.h` |
+| `runtime` | Every stack directory except `protocols/transport`, plus `ifconfig` and `adapters/registry`. |
+| `sockets` | `stack/api/inet/inet.h` |
 | `adapters/session` | Nothing else in netd. |
 | `adapters/registry` | `adapters/session` |
-| `main.c` | `adapters/registry`, `stack/runtime`, `sockets` |
+| `main.c` | `adapters/registry`, `runtime`, `sockets` |
 
-`tables` holds only the interface, address and route tables. `output` holds the
-IP output engine and the neighbor cache, which both build on those tables.
+Three headers act as narrow boundaries. `stack/core/module.h` lets protocols and
+the operation engine talk to the stack without seeing `core.h` or the bridge.
+`stack/api/inet/inet.h` is the sole stack header `sockets/` can include, hiding
+UDP, operations and packets behind plain types. `stack/api/control/control.h`
+gives `ifconfig/` interface events, timers, random values and table write calls
+without handing out `NetModuleServices_t` or letting `ifconfig/` register as a
+protocol module.
 
-`core/module.h` is the interface between the stack and a protocol module. It is
-one header with a rule of its own, so that `ipv4` and `operations` can include
-it without including the rest of `core`.
-
-`core` holds the stack object. It does not name a protocol and reaches the
-adapter registry only through the bridge. `runtime` is the one directory that
-names the protocol modules in `ipv4` and calls the registry.
-
-The stack in `core` does not know the socket operation engine. The engine is a
-protocol module, and whoever needs it adds it through the module services.
-
-The `types` directory holds the plain values that several layers carry:
-interface and binding references, address values, the link framing and the
-hardware address size. This is how a packet carries the binding it arrived on
-without the packet code seeing the interface table.
-
-The session core in `adapters/session` does not know the registry, and the
-registry does not know the stack. Only the bridge and the runtime include the
-registry.
-
-The socket manager in `sockets` shares no code with the stack yet. It
-includes no header from the other directories, and only `main.c` includes one
-of its headers.
-
-`testing/net/core_test.py` checks these rules before it builds the tests. It
-also fails on an include that names a directory and finds no file there.
+`testing/net/core_test.py` checks both these include rules and the table-writer
+rule before compiling any test. Only `stack/routing/tables/`, `stack/core/` and
+`stack/api/control/` may call `NetAddressTableAdd`, `NetAddressTableRemove`,
+`NetAddressTableSetLifetimes`, `NetRouteTableAdd`, `NetRouteTableRemove` or
+`NetInterfaceTableSetAdminState`. Protocol modules only read those tables.

@@ -272,6 +272,13 @@ ProcessSocketPacket(
         // A later connect must not change this packet's destination.
         TargetSocket = NetworkManagerSocketGetUnsafe(Packet->destination);
     }
+
+    // The destination comes from the client and may name any socket. Only a
+    // local socket may be written here. The stack worker is the only writer
+    // of the receive pipe of an Internet socket.
+    if (TargetSocket != NULL && TargetSocket->DomainType != AF_LOCAL) {
+        return NULL;
+    }
     return TargetSocket;
 }
 
@@ -472,8 +479,10 @@ DomainLocalFreeAddress(
     }
 }
 
+// On success the bind is answered here, and on failure by the caller.
 static oserr_t
 DomainLocalBind(
+    _In_ struct gracht_message* message,
     _In_ Socket_t*              Socket,
     _In_ const struct sockaddr* Address)
 {
@@ -503,6 +512,11 @@ DomainLocalBind(
     PreviousBuffer = (char*)Socket->Domain->Record->Header.key;
     Socket->Domain->Record->Header.key = newAddress;
     free(PreviousBuffer);
+    
+    Socket->Configuration.Bound = 1;
+    if (sys_socket_bind_response(message, OS_EOK) != 0) {
+        ERROR("[domain] [local] [bind] the reply to socket %u failed", Socket->Handle.ID);
+    }
     return OS_EOK;
 }
 
@@ -822,6 +836,9 @@ DomainLocalCreate(
     Domain->Ops.Pair            = DomainLocalPair;
     Domain->Ops.GetAddress      = DomainLocalGetAddress;
     Domain->Ops.Destroy         = DomainLocalDestroy;
+    Domain->Ops.Events          = NULL;
+    Domain->Ops.GetOption       = NULL;
+    Domain->Ops.SetOption       = NULL;
     
     Domain->ConnectedSocket = UUID_INVALID;
     Domain->Record          = NULL;

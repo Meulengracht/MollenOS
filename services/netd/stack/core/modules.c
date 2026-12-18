@@ -17,9 +17,9 @@
  *
  * The side of the stack in the protocol module interface (see module.h):
  * what the stack offers to a module, adding a module, and handing a module its
- * interface events, its timers and its own work. The timers are the timer work
- * source of the pass, and the work of the modules is the module source (see
- * pass.c).
+ * interface events, its timers, its own work and the end of every pass. The
+ * timers are the timer work source of the pass, and the work of the modules
+ * is the module source (see pass.c).
  *
  * Which protocol modules a stack gets is decided in runtime/protocols.c.
  */
@@ -92,6 +92,19 @@ __WakeWorker(
     NetCoreWakeWorker(context);
 }
 
+// See NetModuleServices_t.Random.
+static uint32_t
+__Random(
+    _In_ void* context)
+{
+    NetCore_t* core = context;
+
+    if (core->Config.Random == NULL) {
+        return 0;
+    }
+    return core->Config.Random(core->Config.RandomContext);
+}
+
 void
 NetCoreGetServices(
     _In_  NetCore_t*           core,
@@ -107,6 +120,7 @@ NetCoreGetServices(
     servicesOut->SendLinkFrame = __SendLinkFrame;
     servicesOut->AddModule = __AddModule;
     servicesOut->WakeWorker = __WakeWorker;
+    servicesOut->Random = __Random;
 }
 
 /**
@@ -170,6 +184,20 @@ NetCoreNotifyInterface(
     for (i = 0; i < core->ModuleCount; i++) {
         if (core->Modules[i].OnInterfaceEvent != NULL) {
             core->Modules[i].OnInterfaceEvent(core->Modules[i].Context, now, &event);
+        }
+    }
+}
+
+void
+NetCoreEndModulePass(
+    _In_ NetCore_t* core,
+    _In_ uint64_t   now)
+{
+    uint32_t i;
+
+    for (i = 0; i < core->ModuleCount; i++) {
+        if (core->Modules[i].OnPassEnd != NULL) {
+            core->Modules[i].OnPassEnd(core->Modules[i].Context, now);
         }
     }
 }

@@ -33,9 +33,57 @@ XhciEndpointGet(
     _In_ XhciController_t* controller,
     _In_ USBAddress_t*     address)
 {
+    XhciEndpoint_t* first = NULL;
+    USBAddress_t    number = *address;
+    uint8_t         inIndex;
+
+    // A reset request may carry the direction bit (0x80, USB_ENDPOINT_ADDRESS_IN)
+    // of the endpoint address. Then only the endpoint of that direction
+    // matches: IN n has Device Context Index 2n + 1, OUT n has 2n.
+    number.EndpointAddress = address->EndpointAddress & 0x0F;
+    if (address->EndpointAddress & 0x80) {
+        inIndex = (uint8_t)(number.EndpointAddress * 2 + 1);
+        foreach(node, &controller->XhciEndpoints) {
+            XhciEndpoint_t* endpoint = node->value;
+            if (__AddressEqual(&endpoint->Address, &number) && endpoint->DeviceContextIndex == inIndex) {
+                return endpoint;
+            }
+        }
+        return NULL;
+    }
+
+    // Without the direction bit a bulk OUT 0x01 and a bulk IN 0x81 both
+    // match. A reset after a STALL is meant for the halted one, so a halted
+    // match is taken first.
     foreach(node, &controller->XhciEndpoints) {
         XhciEndpoint_t* endpoint = node->value;
-        if (__AddressEqual(&endpoint->Address, address)) {
+        if (!__AddressEqual(&endpoint->Address, &number)) {
+            continue;
+        }
+
+        if (endpoint->State == XHCI_ENDPOINT_HALTED) {
+            return endpoint;
+        }
+        
+        if (first == NULL) {
+            first = endpoint;
+        }
+    }
+    return first;
+}
+
+XhciEndpoint_t*
+XhciEndpointGetForTransfer(
+    _In_ XhciController_t*     controller,
+    _In_ UsbManagerTransfer_t* transfer)
+{
+    uint8_t dci = __EndpointToDeviceContextIndex(transfer);
+
+    // The Device Context Index carries the direction, so OUT 0x01 and IN 0x81
+    // of one device get endpoints of their own (DCI 2 and 3).
+    foreach(node, &controller->XhciEndpoints) {
+        XhciEndpoint_t* endpoint = node->value;
+        if (__AddressEqual(&endpoint->Address, &transfer->Address) && endpoint->DeviceContextIndex == dci) {
             return endpoint;
         }
     }
@@ -47,7 +95,7 @@ XhciEndpointGetOrCreate(
     _In_ XhciController_t*     controller,
     _In_ UsbManagerTransfer_t* transfer)
 {
-    XhciEndpoint_t* endpoint = XhciEndpointGet(controller, &transfer->Address);
+    XhciEndpoint_t* endpoint = XhciEndpointGetForTransfer(controller, transfer);
     oserr_t         oserr;
 
     if (endpoint != NULL) {

@@ -130,8 +130,30 @@ NetCoreRemoveInterface(
     return OS_EOK;
 }
 
+// Adds the 255.255.255.255/32 route of a new Ethernet interface. The route has
+// no next hop, so a limited broadcast goes out on the interface itself. Output
+// selection still refuses such a send unless the socket allows broadcast. The
+// route is removed with the interface, like every other route.
+static oserr_t
+__AddBroadcastRoute(
+    _In_ NetCore_t*               core,
+    _In_ const NetInterfaceRef_t* ref)
+{
+    static const uint8_t limitedBroadcast[NET_IPV4_SIZE] = { 255, 255, 255, 255 };
+    NetRoute_t           route;
+
+    memset(&route, 0, sizeof(route));
+    NetAddressFromIpv4(limitedBroadcast, &route.Destination);
+    route.PrefixLength = 32;
+    route.Interface = *ref;
+    return NetRouteTableAdd(core->Routes, &route);
+}
+
 // Creates the logical interface of a device and port that is seen for the first
 // time. The interface starts without an adapter, and the caller attaches one.
+// It gets its limited broadcast route. If that route cannot be added, the
+// interface is removed again, so an Ethernet interface never exists without
+// it. The next event of the port entry then tries again.
 static oserr_t
 __AddInterface(
     _In_  NetCore_t*                       core,
@@ -141,6 +163,7 @@ __AddInterface(
     NetInterfaceConfig_t config;
     NetInterfaceRef_t    ref;
     oserr_t              oserr;
+    oserr_t              removeOserr;
 
     memset(&config, 0, sizeof(config));
     config.Kind = NET_INTERFACE_KIND_ADAPTER;
@@ -152,6 +175,18 @@ __AddInterface(
     oserr = NetInterfaceTableAdd(core->Interfaces, &config, &ref);
     if (oserr != OS_EOK) {
         ERROR("NET-CORE: adding the interface of device %u port %u failed: %u", event->Device, event->Port, oserr);
+        return oserr;
+    }
+
+    oserr = __AddBroadcastRoute(core, &ref);
+    if (oserr != OS_EOK) {
+        ERROR("NET-CORE: adding the broadcast route of device %u port %u failed: %u",
+              event->Device, event->Port, oserr);
+        removeOserr = NetInterfaceTableRemove(core->Interfaces, &ref);
+        if (removeOserr != OS_EOK) {
+            ERROR("NET-CORE: removing the interface of device %u port %u without its broadcast route failed: %u",
+                  event->Device, event->Port, removeOserr);
+        }
         return oserr;
     }
     core->Stats.InterfacesAdded++;
@@ -223,8 +258,49 @@ __AttachInstance(
     return OS_EOK;
 }
 
+// Tells if the attached adapter of an interface can carry frames: it runs
+// and has carrier. The administrative state is left out, since a module
+// changes it itself and needs no event for it.
+static bool
+__LinkIsUp(
+    _In_ const NetInterface_t* entry)
+{
+    return entry->Binding.InstanceId != 0 &&
+           entry->Binding.CarrierUp &&
+           entry->Binding.AdapterState == NET_INTERFACE_ADAPTER_RUNNING;
+}
+
+// Tells the modules that the link of an interface came up or went down, if
+// the event changed it. entry is the interface as it was before the event.
+// The entry is read again for the new state. This runs once per lifecycle
+// event, never per packet.
+static void
+__NotifyLinkChange(
+    _In_ NetCore_t*            core,
+    _In_ const NetInterface_t* entry)
+{
+    NetInterface_t updated;
+    oserr_t        oserr;
+
+    oserr = NetInterfaceTableGet(core->Interfaces, &entry->Self, &updated);
+    if (oserr != OS_EOK) {
+        ERROR("NET-CORE: reading device %u port %u after its adapter state changed failed: %u",
+              entry->Config.Device, entry->Config.Port, oserr);
+        return;
+    }
+    if (__LinkIsUp(entry) == __LinkIsUp(&updated)) {
+        return;
+    }
+    NetCoreNotifyInterface(
+        core,
+        __LinkIsUp(&updated) ? NET_INTERFACE_EVENT_LINK_UP : NET_INTERFACE_EVENT_LINK_DOWN,
+        &updated
+    );
+}
+
 // Copies the adapter state and the carrier of an event to the attached
-// binding. entry is the interface as it was before the event.
+// binding, and tells the modules when the link came up or went down. entry
+// is the interface as it was before the event.
 static void
 __UpdateBindingState(
     _In_ NetCore_t*                       core,
@@ -254,10 +330,13 @@ __UpdateBindingState(
         __CheckTransmitSlots(core, event);
     }
 
+    // A carrier that could not be updated still leaves the adapter state
+    // changed, so the modules are told about the link either way.
     oserr = NetInterfaceTableSetCarrier(core->Interfaces, &binding, event->CarrierUp);
     if (oserr != OS_EOK) {
         ERROR("NET-CORE: updating the carrier of device %u port %u failed: %u", event->Device, event->Port, oserr);
     }
+    __NotifyLinkChange(core, entry);
 }
 
 /**

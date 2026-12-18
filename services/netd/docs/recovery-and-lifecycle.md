@@ -239,7 +239,6 @@ Boot suites are opt-in: `VALI_NET_TESTS`, `VALI_NET_ADAPTER_TESTS` and
 `VALI_VIRTIO_NET_TESTS` default to off. The two adapter boot suites are mutually
 exclusive because they install the same netd hook table. The packet stack
 installs that table as well, so a build with one of the two suites does not start
-the stack (see [main.c](../main.c)). `VALI_NET_STATIC_IPV4_TEST` needs the stack
-and cannot be combined with either of them. Local socket tests can
+the stack (see [main.c](../main.c)). Local socket tests can
 be enabled independently. These suites exercise different boundaries; a passing
 core test does not establish working DMA or end-to-end Internet sockets.

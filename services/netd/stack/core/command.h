@@ -30,8 +30,8 @@
 #ifndef __NETD_CORE_COMMAND_H__
 #define __NETD_CORE_COMMAND_H__
 
-#include "../tables/address.h"
-#include "../tables/route.h"
+#include "../routing/tables/address.h"
+#include "../routing/tables/route.h"
 
 struct NetCore;
 

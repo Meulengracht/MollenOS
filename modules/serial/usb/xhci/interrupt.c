@@ -94,7 +94,10 @@ OnFastInterrupt(
     XhciController_t*           controller = (XhciController_t*)INTERRUPT_RESOURCE(ResourceTable, 0);
     uintptr_t                   registerBase = INTERRUPT_IOSPACE(ResourceTable, 0)->Access.Memory.VirtualBase;
     XhciCapabilityRegisters_t*  capRegisters = (XhciCapabilityRegisters_t*)registerBase;
-    XhciOperationalRegisters_t* opRegisters = (XhciOperationalRegisters_t*)(registerBase + capRegisters->CapLength);
+    // CAPLENGTH is the low byte of the first 32-bit register. Read the whole
+    // register, as some platforms only accept 32-bit reads of the block.
+    XhciOperationalRegisters_t* opRegisters = (XhciOperationalRegisters_t*)(registerBase +
+        XHCI_CAPLENGTH(*(volatile reg32_t*)registerBase));
     XhciRuntimeRegisters_t*     runtimeRegisters = (XhciRuntimeRegisters_t*)(registerBase + (capRegisters->RuntimeOffset & ~0x1FUL));
     XhciInterrupterRegisters_t* interrupterRegisters = (XhciInterrupterRegisters_t*)((uintptr_t)runtimeRegisters + 0x20);
     
@@ -125,7 +128,7 @@ OnFastInterrupt(
 
 void
 HciInterruptCallback(
-        _In_ UsbManagerController_t* baseController)
+    _In_ UsbManagerController_t* baseController)
 {
     XhciController_t* controller = (XhciController_t*)baseController;
     reg32_t           interruptStatus;

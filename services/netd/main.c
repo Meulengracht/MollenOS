@@ -46,7 +46,7 @@
 
 #include "adapters/registry/registry.h"
 #include "sockets/manager.h"
-#include "stack/runtime/runtime.h"
+#include "runtime/runtime.h"
 
 static void
 __SubscribeToDeviceService(void)

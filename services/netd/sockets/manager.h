@@ -31,6 +31,7 @@
 #include <inet/socket.h>
 
 struct sys_shm_transfer;
+struct NetInet;
 struct sys_grant_token;
 struct sys_socket_info;
 typedef struct Socket Socket_t;
@@ -44,6 +45,18 @@ void NetworkManagerSocketWaitForCredit(Socket_t* sender, Socket_t* receiver);
 
 oserr_t
 NetworkManagerInitialize(void);
+
+/**
+ * @brief Connects the Internet sockets to the Internet socket layer of the
+ * packet stack (stack/inet/inet.h). Call it once, after the runtime of the
+ * stack has started and before AF_INET sockets are created. Without it, they
+ * are refused with OS_ENOTSUPPORTED.
+ *
+ * @return OS_EOK, or the error of DomainInternetSetLayer.
+ */
+oserr_t
+NetworkManagerSetInet(
+    _In_ struct NetInet* inet);
 
 oserr_t
 NetworkManagerSocketCreate(
@@ -76,8 +89,13 @@ NetworkManagerSocketShutdown(
     _In_ uuid_t Handle,
     _In_ int    Options);
 
+/**
+ * @brief Binds a socket. On success the domain replies to message, now or
+ * when the bind has ended. On failure the caller replies.
+ */
 oserr_t
 NetworkManagerSocketBind(
+    _In_ struct gracht_message* message,
     _In_ uuid_t                 Handle,
     _In_ const struct sockaddr* Address);
 

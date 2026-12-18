@@ -173,7 +173,21 @@ HandleSocketEventLocked(
     _In_ struct ioset_event* event)
 {
     Socket_t* socket = NetworkManagerSocketGetUnsafe(event->data.handle);
+    oserr_t   status;
+
     if (!socket) {
+        return;
+    }
+
+    // An Internet socket is served by the packet stack, so its events go to
+    // its domain instead of the send queue below. The domain may free the
+    // socket, which is not used after the call.
+    if (DomainHandlesEvents(socket)) {
+        status = DomainEvents(socket, event->events);
+        if (status != OS_EOK) {
+            ERROR("[socket_monitor] events 0x%x of socket %u failed: %u",
+                  event->events, event->data.handle, status);
+        }
         return;
     }
 
@@ -326,19 +340,39 @@ NetworkManagerSocketCreateLocked(
         return oserr;
     }
     
-    // Add it to the handle set
-    event.events = IOSETOUT | IOSETCREDIT;
+    // Add it to the handle set. A domain that handles its own events gets the
+    // results and the release of the stack on IOSETCTL and IOSETSYN. The
+    // others get IOSETCREDIT when a full receive pipe has room again.
+    event.events = DomainHandlesEvents(socket) ?
+        (IOSETOUT | IOSETCTL | IOSETSYN) : (IOSETOUT | IOSETCREDIT);
     event.data.handle = (uuid_t)(uintptr_t)socket->Header.key;
     oserr = OSNotificationQueueCtrl(
             &g_socketSet, IOSET_ADD,
             &socket->Handle, &event);
     if (oserr != OS_EOK) {
-        SocketShutdownImpl(socket, SYS_CLOSE_OPTIONS_DESTROY);
+        // The domain has not opened anything yet, so the socket goes at once.
+        if (SocketShutdownImpl(socket, SYS_CLOSE_OPTIONS_DESTROY) != OS_EOK) {
+            ERROR("[net_manager] [create] freeing a socket that did not join the socket set failed");
+        }
         return oserr;
     }
     
     rb_tree_append(&g_sockets, &socket->Header);
-    *HandleOut           = (uuid_t)(uintptr_t)socket->Header.key;
+
+    // The address comes last. For an Internet socket this step opens the
+    // socket in the stack. The stack reports the release of the socket with
+    // IOSETSYN on its handle, so the handle must be in the set before, or the
+    // socket could never be freed. A failure takes the normal destroy path.
+    oserr = DomainAllocateAddress(socket);
+    if (oserr != OS_EOK) {
+        WARNING("[net_manager] [create] allocating the address of socket %u failed: %u", socket->Handle.ID, oserr);
+        if (NetworkManagerSocketShutdownLocked(socket->Handle.ID, SYS_CLOSE_OPTIONS_DESTROY) != OS_EOK) {
+            ERROR("[net_manager] [create] removing socket %u failed", event.data.handle);
+        }
+        return oserr;
+    }
+
+    *HandleOut = (uuid_t)(uintptr_t)socket->Header.key;
     __ToSysSHMTransfer(&socket->Send.Transfer, SendBufferOut);
     __ToSysSHMTransfer(&socket->Receive.Transfer, RecvBufferOut);
     TRACE("[net_manager] [create] => %u", *HandleOut);
@@ -603,30 +637,44 @@ NetworkManagerSocketShutdownLocked(
         ERROR("[net_manager] [shutdown] invalid handle %u", Handle);
         return OS_ENOENT;
     }
-    
-    // Before initiating the actual destruction, remove it from our handle list.
-    if (Options == SYS_CLOSE_OPTIONS_DESTROY) {
-        // The execution lock prevents other socket operations from using this
-        // socket during removal and destruction, including through peer lookups.
-        if (!rb_tree_remove(&g_sockets, (void*)(uintptr_t)Handle)) {
-            return OS_ENOENT;
-        }
 
-        RemoveSocketWork(socket);
-        WakeReceiveWaiters(socket);
-        NotifyRunnableSockets();
-
-        oserr = OSNotificationQueueCtrl(
-                &g_socketSet,
-                IOSET_DEL,
-                &socket->Handle,
-                NULL
-        );
-        if (oserr != OS_EOK) {
-            ERROR("[net_manager] [shutdown] failed to remove handle %u from socket set", Handle);
-        }
+    if (Options != SYS_CLOSE_OPTIONS_DESTROY) {
+        return SocketShutdownImpl(socket, Options);
     }
-    return SocketShutdownImpl(socket, Options);
+
+    // The execution lock prevents other socket operations from using this
+    // socket during removal and destruction, including through peer lookups.
+    if (!rb_tree_remove(&g_sockets, (void*)(uintptr_t)Handle)) {
+        return OS_ENOENT;
+    }
+
+    RemoveSocketWork(socket);
+    WakeReceiveWaiters(socket);
+    NotifyRunnableSockets();
+
+    // A domain whose pipes are still in use, an Internet socket until the
+    // stack has released it, keeps the socket. It goes back into the tree,
+    // stays in the set for the event that ends the wait, and the domain calls
+    // this again then.
+    if (SocketDisconnectImpl(socket) == OS_EINPROGRESS) {
+        if (rb_tree_append(&g_sockets, &socket->Header) != 0) {
+            ERROR("[net_manager] [shutdown] socket %u could not be kept", Handle);
+        }
+        TRACE("[net_manager] [shutdown] socket %u waits for its domain", Handle);
+        return OS_EOK;
+    }
+
+    oserr = OSNotificationQueueCtrl(
+        &g_socketSet,
+        IOSET_DEL,
+        &socket->Handle,
+        NULL
+    );
+    if (oserr != OS_EOK) {
+        ERROR("[net_manager] [shutdown] failed to remove handle %u from socket set", Handle);
+    }
+    SocketDestroyImpl(socket);
+    return OS_EOK;
 }
 
 oserr_t
@@ -660,8 +708,10 @@ void sys_socket_close_invocation(struct gracht_message* message, const uuid_t ha
     sys_socket_close_response(message, status);
 }
 
+// On success, the domain sends the reply when the bind has ended.
 static oserr_t
 NetworkManagerSocketBindLocked(
+        _In_ struct gracht_message* message,
         _In_ uuid_t                 Handle,
         _In_ const struct sockaddr* Address)
 {
@@ -675,20 +725,20 @@ NetworkManagerSocketBindLocked(
         ERROR("[net_manager] [bind] invalid handle %u", Handle);
         return OS_ENOENT;
     }
-    
+
+    // A connect binds the socket, so a socket that is connected or connecting
+    // is bound already. POSIX bind gives EINVAL for a bound socket.
     if (Socket->Configuration.Connecting || Socket->Configuration.Connected) {
-        return OS_EINPROGRESS;
+        return OS_EINVALPARAMS;
     }
     
-    Status = DomainUpdateAddress(Socket, Address);
-    if (Status == OS_EOK) {
-        Socket->Configuration.Bound = 1;
-    }
+    Status = DomainUpdateAddress(message, Socket, Address);
     return Status;
 }
 
 oserr_t
 NetworkManagerSocketBind(
+        _In_ struct gracht_message* message,
         _In_ uuid_t                 Handle,
         _In_ const struct sockaddr* Address)
 {
@@ -697,7 +747,7 @@ NetworkManagerSocketBind(
     if (mtx_lock(&g_socketExecution) != thrd_success) {
         return OS_EUNKNOWN;
     }
-    status = NetworkManagerSocketBindLocked(Handle, Address);
+    status = NetworkManagerSocketBindLocked(message, Handle, Address);
     mtx_unlock(&g_socketExecution);
     return status;
 }
@@ -712,11 +762,13 @@ void sys_socket_bind_invocation(struct gracht_message* message, const uuid_t han
     if (status == OS_EOK) {
         status = __SocketAddressValidate(address, address_count);
         if (status == OS_EOK) {
-            status = NetworkManagerSocketBind(resource, (const struct sockaddr*)address);
+            status = NetworkManagerSocketBind(message, resource, (const struct sockaddr*)address);
         }
         mtx_unlock(&g_socketExecution);
     }
-    sys_socket_bind_response(message, status);
+    if (status != OS_EOK) {
+        sys_socket_bind_response(message, status);
+    }
 }
 
 // On success, the domain sends the reply when the operation completes.
@@ -726,9 +778,10 @@ NetworkManagerSocketConnectLocked(
         _In_ uuid_t                 handle,
         _In_ const struct sockaddr* address)
 {
-    Socket_t*  socket;
-    oserr_t status;
-    ERROR("[net_manager] [connect] %u", handle);
+    Socket_t* socket;
+    oserr_t   status;
+
+    TRACE("[net_manager] [connect] %u", handle);
     
     socket = NetworkManagerSocketGetUnsafe(handle);
     if (!socket) {
@@ -742,19 +795,23 @@ NetworkManagerSocketConnectLocked(
         return OS_ENOTSUPPORTED;
     }
     
-    // Connection-based sockets can connect only once. Connectionless protocols
-    // allow repeated connect calls to change the peer, or AF_UNSPEC to clear it,
-    // but that is not supported here yet.
-    if (socket->Type == SOCK_STREAM || socket->Type == SOCK_SEQPACKET) {
-        if (socket->Configuration.Connecting) {
-            return OS_EINPROGRESS;
-        }
-        
-        if (socket->Configuration.Connected) {
-            return OS_EISCONNECTED;
-        }
-    } else if (socket->Type != SOCK_DGRAM) {
+    // No socket may start a second connect while one is already in progress.
+    // Connection-based sockets can connect only once. SOCK_DGRAM sockets allow
+    // repeated connect calls after a previous connect completes to change the
+    // peer (AF_UNSPEC peer clearing is not supported yet).
+    if (socket->Type != SOCK_STREAM &&
+        socket->Type != SOCK_SEQPACKET &&
+        socket->Type != SOCK_DGRAM) {
         return OS_ENOTSUPPORTED;
+    }
+
+    if (socket->Configuration.Connecting) {
+        return OS_EINPROGRESS;
+    }
+
+    if (socket->Configuration.Connected &&
+        (socket->Type == SOCK_STREAM || socket->Type == SOCK_SEQPACKET)) {
+        return OS_EISCONNECTED;
     }
 
     socket->Configuration.Connecting = 1;
@@ -932,6 +989,13 @@ NetworkManagerSocketPairLocked(
         return OS_ENOTSUPPORTED;
     }
     
+    // The domain of the first socket pairs them, so both must be of it.
+    if (Socket1->DomainType != Socket2->DomainType) {
+        ERROR("[net_manager] [pair] the sockets are of the domains %i and %i",
+            Socket1->DomainType, Socket2->DomainType);
+        return OS_EINVALPARAMS;
+    }
+
     if (Socket1->Configuration.Connected || Socket2->Configuration.Connected) {
         ERROR("[net_manager] [pair] either Socket1/2 was marked connected (%u, %u)", 
             Socket1->Configuration.Connected, Socket2->Configuration.Connected);
@@ -1165,6 +1229,20 @@ void sys_socket_get_address_invocation(struct gracht_message* message,
         (uint8_t*)&address,
         status == OS_EOK ? address.__ss_len : 0
     );
+}
+
+oserr_t
+NetworkManagerSetInet(
+    _In_ struct NetInet* inet)
+{
+    oserr_t status;
+
+    if (mtx_lock(&g_socketExecution) != thrd_success) {
+        return OS_EUNKNOWN;
+    }
+    status = DomainInternetSetLayer(inet);
+    mtx_unlock(&g_socketExecution);
+    return status;
 }
 
 Socket_t*

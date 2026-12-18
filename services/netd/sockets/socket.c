@@ -37,16 +37,25 @@
 #include "domains/domains.h"
 #include "socket.h"
 
-// TODO send pipe should have STREAMBUFFER_MULTIPLE_WRITERS only
-// TODO recv pipe should have STREAMBUFFER_MULTIPLE_READERS only
-static void
+// Each pipe has one side in netd and one side in the clients. netd reads a
+// send pipe and writes a receive pipe from one thread only: the socket monitor
+// for a local socket, and the stack worker for an Internet socket. The clients
+// can have many threads and processes on their side. So only the client side
+// is marked as multiple, and netd never waits for another reader of a send
+// pipe or another writer of a receive pipe before it commits.
+// Returns the capacity the ring was given.
+static size_t
 InitializeStreambuffer(
     _In_ streambuffer_t* Stream,
-    _In_ size_t          HeaderSize)
+    _In_ size_t          HeaderSize,
+    _In_ bool            Send)
 {
     size_t       ActualBufferSize = SOCKET_DEFAULT_BUFFER_SIZE - HeaderSize - sizeof(streambuffer_t);
-    unsigned int BufferOptions    = STREAMBUFFER_MULTIPLE_READERS | STREAMBUFFER_MULTIPLE_WRITERS | STREAMBUFFER_GLOBAL;
+    unsigned int BufferOptions    = STREAMBUFFER_GLOBAL;
+
+    BufferOptions |= Send ? STREAMBUFFER_MULTIPLE_WRITERS : STREAMBUFFER_MULTIPLE_READERS;
     streambuffer_construct(Stream, ActualBufferSize, BufferOptions);
+    return ActualBufferSize;
 }
 
 static oserr_t
@@ -78,7 +87,7 @@ CreateSocketPipe(
         headerSize = sizeof(*state);
         Pipe->Stream = __SocketSendStream(state);
     }
-    InitializeStreambuffer(Pipe->Stream, headerSize);
+    Pipe->Capacity = InitializeStreambuffer(Pipe->Stream, headerSize, Send);
     
     oserr = __SHMTransferCreate(
         Pipe->SHM.ID,
@@ -169,16 +178,6 @@ SocketCreateImpl(
         return oserr;
     }
 
-    oserr = DomainAllocateAddress(socket);
-    if (oserr != OS_EOK) {
-        ERROR("Failed to initialize the socket domain address");
-        DomainDestroy(socket->Domain);
-        OSHandleDestroy(&osHandle);
-        mtx_destroy(&socket->SyncObject);
-        free(socket);
-        return oserr;
-    }
-
     oserr = CreateSocketPipe(&socket->Receive, false);
     if (oserr != OS_EOK) {
         ERROR("Failed to initialize the socket receive pipe");
@@ -223,12 +222,38 @@ SocketShutdownImpl(
             return OS_EINVALPARAMS;
     }
 
+    if (SocketDisconnectImpl(Socket) == OS_EINPROGRESS) {
+        return OS_EINPROGRESS;
+    }
+    SocketDestroyImpl(Socket);
+    return OS_EOK;
+}
+
+oserr_t
+SocketDisconnectImpl(
+    _In_ Socket_t* Socket)
+{
+    oserr_t status;
+
     mtx_lock(&Socket->SyncObject);
     // A final close also cancels pending accept/connect requests on a passive
     // socket. Disconnection therefore runs even when no peer is connected.
-    DomainDisconnect(Socket);
+    // OS_ENOTCONNECTED from a local socket without a peer is normal.
+    status = DomainDisconnect(Socket);
     mtx_unlock(&Socket->SyncObject);
+    if (status == OS_EINPROGRESS) {
+        return OS_EINPROGRESS;
+    }
+    if (status != OS_EOK && status != OS_ENOTCONNECTED) {
+        WARNING("[socket] disconnecting socket %u failed: %u", Socket->Handle.ID, status);
+    }
+    return OS_EOK;
+}
 
+void
+SocketDestroyImpl(
+    _In_ Socket_t* Socket)
+{
     mtx_destroy(&Socket->SyncObject);
     free(Socket->QueuedPacket.Data);
     
@@ -240,7 +265,6 @@ SocketShutdownImpl(
     }
     OSHandleDestroy(&Socket->References.Initial);
     free(Socket);
-    return OS_EOK;
 }
 
 oserr_t
@@ -265,7 +289,7 @@ SetSocketOptionImpl(
     _In_ const void*      Data,
     _In_ socklen_t        DataLength)
 {
-    return OS_ENOTSUPPORTED;
+    return DomainSetOption(Socket, Protocol, Option, Data, DataLength);
 }
     
 oserr_t
@@ -276,7 +300,7 @@ GetSocketOptionImpl(
     _In_  void*            Data,
     _Out_ socklen_t*       DataLengthOut)
 {
-    return OS_ENOTSUPPORTED;
+    return DomainGetOption(Socket, Protocol, Option, Data, DataLengthOut);
 }
 
 streambuffer_t*

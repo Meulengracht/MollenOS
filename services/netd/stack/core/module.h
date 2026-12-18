@@ -41,12 +41,13 @@
 #ifndef __NETD_CORE_MODULE_H__
 #define __NETD_CORE_MODULE_H__
 
-#include "../tables/address.h"
-#include "../output/output.h"
-#include "../tables/route.h"
-#include "../link/ethernet.h"
-#include "../util/timer.h"
-#include "../util/scheduler.h"
+#include "../routing/tables/address.h"
+#include "../routing/output/output.h"
+#include "../routing/tables/route.h"
+#include "../wire/link/ethernet.h"
+#include "../base/util/random.h"
+#include "../base/util/timer.h"
+#include "../base/util/scheduler.h"
 
 /**
  * @brief What happened to a logical interface.
@@ -60,13 +61,20 @@ enum NetInterfaceEventKind {
     // The adapter is gone. The interface stays, with its configuration.
     NET_INTERFACE_EVENT_DETACHED,
     // The interface is gone, with its addresses and routes.
-    NET_INTERFACE_EVENT_REMOVED
+    NET_INTERFACE_EVENT_REMOVED,
+    // The attached adapter now runs and has carrier, so frames can move once
+    // the interface is administratively up. Address configuration, such as
+    // DHCP, starts here.
+    NET_INTERFACE_EVENT_LINK_UP,
+    // The attached adapter stopped running or lost its carrier. A detach
+    // gives DETACHED instead, which also means that no frame can move.
+    NET_INTERFACE_EVENT_LINK_DOWN
 };
 
 /**
  * @brief One change of a logical interface. Interface is a copy of the entry:
- * as it is after the change for ADDED, ATTACHED and DETACHED, and as it was
- * just before the removal for REMOVED.
+ * as it is after the change for ADDED, ATTACHED, DETACHED, LINK_UP and
+ * LINK_DOWN, and as it was just before the removal for REMOVED.
  */
 typedef struct NetInterfaceEvent {
     enum NetInterfaceEventKind Kind;
@@ -102,6 +110,12 @@ typedef struct NetModule {
     // turns in it, one item at a time. Work that is due at a known time uses
     // the timer queue instead.
     NetSchedulerSource_t Work;
+    // Called once at the end of every pass of the worker that ran at least one
+    // work item, after the last one, in the order the modules were added. It
+    // is for work that is best done once for all items of a pass, such as
+    // telling a socket about all the datagrams it received in the pass. It
+    // must not add work that the pass would have to run.
+    void                 (*OnPassEnd)(void* context, uint64_t now);
     // Called once, when the shutdown of the stack starts. The module must
     // refuse new work from then on, cancel its waits and release the packets
     // and timers it holds.
@@ -127,7 +141,7 @@ typedef struct NetModuleServices {
     NetAddressTable_t*   Addresses;
     NetOutput_t*         Output;
     NetTimerQueue_t*     Timers;
-    // The context of the three functions below.
+    // The context of the four functions below.
     void*                CoreContext;
     // Sends one link frame on an adapter binding: an Ethernet II header and
     // the message that linkFrame names. It is for protocols that are not
@@ -152,6 +166,10 @@ typedef struct NetModuleServices {
     // Any thread may call it. A failed wake-up is not reported, since the
     // worker also wakes up on a bounded timeout.
     void                 (*WakeWorker)(void* context);
+    // Returns a 32-bit random value for ephemeral ports, transaction IDs and
+    // timer jitter. Returns 0 if the stack configuration supplied no random
+    // callback. Stack worker only.
+    NetRandomFn_t        Random;
 } NetModuleServices_t;
 
 #endif //!__NETD_CORE_MODULE_H__

@@ -8,28 +8,39 @@
 flowchart TB
     APP[Application and socket runtime] -->|sys_socket control RPC| SM
     APP <-->|Shared send and receive pipes| LOCAL
+    APP <-->|Shared send and receive pipes| STACK
     DEV[Device service] -->|Protocol discovery and removal| REG
     subgraph NETD[netd process]
         SM[Socket manager] --> LOCAL[Local socket domain]
-        SM --> INET[Internet domain: unsupported]
+        SM --> INET[Internet domain: AF_INET UDP]
+        IFCFG[Interface configuration: ifconfig and DHCP core] -->|control.h and udp.h| STACK
+        INET -->|Control and pipe handoff| STACK[Packet stack worker: base, routing, wire, core, protocols, api]
+        STACK <--> HOOK[In-process frame consumer hooks]
         REG[Adapter registry and worker] --> CORE[Per-port session core]
         CORE --> BUF[TX and RX pool manager]
         CORE --> IPC[Per-port Gracht client]
-        HOOK[In-process frame consumer hooks] <--> REG
+        HOOK <--> REG
     end
     IPC <-->|ctt_netadapter metadata| DRIVER[Network controller driver]
     BUF <-->|Shared Ethernet frame storage| DRIVER
     DRIVER <--> NIC[Network hardware]
 ```
 
-The socket manager and adapter manager are separate subsystems. There is currently
-no implemented Internet domain connecting them. The adapter hooks are an
-in-process interface for a frame consumer, not a public socket RPC or a separate
-network stack process. The IPC and Virtio test workloads install these hooks;
-[service startup](../main.c) installs the runtime of the stack with its protocol
-modules. The stack answers ARP requests and ICMP echo requests for the IPv4
-addresses of its interfaces. UDP, TCP and IPv6 remain unimplemented, and an
-interface gets no address by itself, since there is no DHCP client yet.
+The socket manager and adapter manager stay separate inside netd, joined by the
+in-process packet stack. Frame consumers plug into the adapter hooks directly.
+Both the IPC and Virtio test suites rely on that path instead of the socket RPC
+layer. At startup, [main.c](../main.c) calls [runtime/runtime.c](../runtime/runtime.c)
+to build the layered stack (`stack/base`, `stack/routing`, `stack/wire`,
+`stack/core`, `stack/protocols`, `stack/api`), add ARP, IPv4, ICMP, UDP, the
+operation engine, the Internet socket layer (`stack/api/inet/`) and the control
+module (`stack/api/control/`), and then attach interface configuration in
+[ifconfig/](../ifconfig/ifconfig.h) on top of `control.h` and `udp.h`. `ifconfig`
+brings each Ethernet adapter up and drives a pure DHCPv4 client core
+(`ifconfig/dhcp/`) to install IPv4 addresses and routes at runtime. `AF_INET`
+datagram (`SOCK_DGRAM`) sockets live in [internet.c](../sockets/domains/internet.c)
+on top of `stack/api/inet/inet.h`. The stack worker reads each socket's send pipe
+and writes its receive pipe directly, while bind and connect run asynchronously
+on the worker with deferred Gracht replies. TCP and IPv6 remain unimplemented.
 
 The device service reports the device UUID and driver endpoint. netd creates one
 session per device port. The controller driver implements hardware queues,
@@ -47,8 +58,12 @@ it can read, write or reuse that storage.
 
 Socket payloads use shared stream buffers created by [socket.c](../sockets/socket.c).
 The client-side pipe and notification code is in [libos/services/net.c](../../../librt/libos/services/net.c).
-The socket RPC returns the socket handle and two SHM handles. The socket monitor
-transfers outgoing local data into the destination socket's receive pipe.
+The socket RPC returns the socket handle and two SHM handles. For local
+sockets, the socket monitor transfers outgoing data into the destination
+socket's receive pipe. For `AF_INET` UDP sockets,
+[internet.c](../sockets/domains/internet.c) passes both pipe mappings to
+`stack/api/inet/inet.h` so the stack worker reads outgoing datagrams from the send
+pipe and writes received datagrams directly into the receive pipe.
 
 Adapter payloads use different SHM pools. Gracht messages contain pool handles,
 packet offsets, lengths and identifiers, not Ethernet frame bytes. Queue zero
@@ -71,11 +86,18 @@ peer lookups and destruction. Code takes it before a socket's `SyncObject`.
 Recursion is needed because accepting a local connection creates and pairs a
 socket through manager functions.
 
-The `SocketMonitor` thread waits on an OS notification queue. `IOSETOUT` makes a
-sender runnable; `IOSETCREDIT` wakes senders waiting for space in a receiver.
-Queue links are embedded in socket objects, and duplicate notifications do not
-allocate more work entries. Each monitor pass handles bounded work and posts a
-new notification if runnable sockets remain.
+The `SocketMonitor` thread waits on an OS notification queue. For local
+sockets, `IOSETOUT` makes a sender runnable and `IOSETCREDIT` wakes senders
+waiting for space in a receiver. Queue links are embedded in socket objects,
+and duplicate notifications do not allocate more work entries. Each monitor
+pass handles bounded work and posts a new notification if runnable sockets
+remain. For `AF_INET` datagram sockets, the monitor forwards `IOSETOUT`,
+`IOSETCTL` (completed bind or connect results) and `IOSETSYN` (stack release
+during teardown) to `DomainEvents` in
+[internet.c](../sockets/domains/internet.c). Bind and connect defer their
+Gracht replies and run asynchronously on the stack worker. The stack worker
+posts `IOSETIN` directly on the socket handle when datagrams arrive in the
+receive pipe.
 
 Local stream, datagram and sequenced-packet transfers use nonblocking pipe
 operations inside netd. A full destination pipe queues the unfinished data on the
@@ -153,12 +175,17 @@ must synchronize any transfer of the token to another thread.
 ## Current implementation limits
 
 - `AF_LOCAL` supports stream, datagram and sequenced-packet data paths.
-  [Internet](../sockets/domains/internet.c), [Bluetooth](../sockets/domains/bt.c) and
-  [unspecified](../sockets/domains/unspec.c) domain constructors return
-  `OS_ENOTSUPPORTED`.
-- Socket option get/set and directional socket shutdown are unsupported.
-  `DESTROY` performs socket destruction. Local connection backlog enforcement
-  still has a TODO in `HandleLocalConnectionRequest`.
+- `AF_INET` supports UDP datagram (`SOCK_DGRAM`) sockets in
+  [internet.c](../sockets/domains/internet.c) on top of `stack/api/inet/inet.h`.
+  `AF_INET` stream and other socket types, `AF_INET6`,
+  [Bluetooth](../sockets/domains/bt.c) and [unspecified](../sockets/domains/unspec.c)
+  domains remain unsupported.
+- `getsockopt` (`SO_ERROR`, `SO_BROADCAST`) and `setsockopt` (`SO_BROADCAST`)
+  are supported on `AF_INET` sockets. Other socket options and directional
+  socket shutdown remain unsupported. `DESTROY` performs socket destruction.
+  Local connection backlog enforcement still has a TODO in
+  `HandleLocalConnectionRequest`.
+- TCP and IPv6 remain unimplemented in the packet stack.
 - Adapter startup asks for the checksum offloads the driver offers
   (`NetAdapterConfig_t.Features`) and configures unicast plus broadcast
   filtering. ABI 3 defines one TX checksum per frame and RX checksum results.

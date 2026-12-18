@@ -21,8 +21,9 @@
  * work that becomes ready at a known time, one that gives that time. The part
  * of the stack that a kind of work belongs to fills in its source. This file
  * decides the order of the sources, how many items of each one a pass may run,
- * and which source ends a pass when it comes due. It also runs the pass and
- * keeps its latency counters.
+ * and which source ends a pass when it comes due. It also runs the pass, ends
+ * it with the OnPassEnd function of the modules, and keeps its latency
+ * counters.
  */
 
 #include "core-private.h"
@@ -115,18 +116,19 @@ NetCoreRunPass(
 {
     NetSchedulerPassResult_t result;
     uint64_t                 start = NetCoreReadClock(core);
+    uint64_t                 end;
     uint64_t                 elapsed;
 
     NetSchedulerRunPass(&core->Scheduler, &result);
 
-    // The pass may have removed an interface or returned the last received
-    // buffer of a gone instance, which lets the bridge reuse a port entry.
-    NetBridgeReleaseDrainedPorts(core->Bridge);
-
-    // Passes that did nothing are not measured, since an idle pass says nothing
-    // about how long work items take.
+    // A pass that did nothing has nothing to end and is not measured, since an
+    // idle pass says nothing about how long work items take. Otherwise the
+    // modules finish what they collected over the items of the pass, and the
+    // time at the end serves both.
     if (result.TotalItems != 0) {
-        elapsed = NetCoreReadClock(core) - start;
+        end = NetCoreReadClock(core);
+        NetCoreEndModulePass(core, end);
+        elapsed = end - start;
         core->Stats.Passes++;
         if (elapsed > core->Stats.PassMaxNanoseconds) {
             core->Stats.PassMaxNanoseconds = elapsed;
@@ -135,6 +137,10 @@ NetCoreRunPass(
             core->Stats.PassOverruns++;
         }
     }
+
+    // The pass may have removed an interface or returned the last received
+    // buffer of a gone instance, which lets the bridge reuse a port entry.
+    NetBridgeReleaseDrainedPorts(core->Bridge);
     return result.MoreWork;
 }
 

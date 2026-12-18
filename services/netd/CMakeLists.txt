@@ -37,11 +37,36 @@ add_service_target(netd ""
     sockets/manager.c
     sockets/socket.c
 
-    stack/bridge/bridge.c
-    stack/bridge/ports.c
-    stack/bridge/rx.c
-    stack/bridge/tx.c
-    stack/bridge/tx-results.c
+    ifconfig/ifconfig.c
+    ifconfig/dhcp.c
+    ifconfig/dhcp/client.c
+    ifconfig/dhcp/lease.c
+    ifconfig/dhcp/message.c
+
+    stack/api/control/control.c
+    stack/api/inet/control.c
+    stack/api/inet/inet.c
+    stack/api/inet/receive.c
+    stack/api/inet/send.c
+    stack/api/operations/endpoint.c
+    stack/api/operations/engine.c
+    stack/api/operations/operation.c
+    stack/api/operations/passes.c
+
+    stack/base/packet/builder.c
+    stack/base/packet/checksum.c
+    stack/base/packet/context.c
+    stack/base/packet/cursor.c
+    stack/base/packet/frame.c
+    stack/base/packet/metadata.c
+    stack/base/packet/packet.c
+    stack/base/packet/storage.c
+    stack/base/types/netaddr.c
+    stack/base/util/indexlist.c
+    stack/base/util/ring.c
+    stack/base/util/scheduler.c
+    stack/base/util/slot.c
+    stack/base/util/timer.c
 
     stack/core/command-handlers.c
     stack/core/command-queue.c
@@ -51,50 +76,35 @@ add_service_target(netd ""
     stack/core/modules.c
     stack/core/pass.c
 
-    stack/ipv4/arp.c
-    stack/ipv4/icmp.c
-    stack/ipv4/ipv4.c
+    stack/protocols/ipv4/arp.c
+    stack/protocols/ipv4/icmp.c
+    stack/protocols/ipv4/ipv4.c
+    stack/protocols/transport/ports.c
+    stack/protocols/udp/receive.c
+    stack/protocols/udp/send.c
+    stack/protocols/udp/udp.c
 
-    stack/link/ethernet.c
+    stack/routing/output/neighbor.c
+    stack/routing/output/output.c
+    stack/routing/output/output-attempt.c
+    stack/routing/output/output-select.c
+    stack/routing/tables/address.c
+    stack/routing/tables/interface.c
+    stack/routing/tables/route.c
 
-    # Nothing in netd adds the operation engine yet. It is built so the target
-    # compiler keeps checking it.
-    stack/operations/endpoint.c
-    stack/operations/engine.c
-    stack/operations/operation.c
-    stack/operations/passes.c
+    stack/wire/bridge/bridge.c
+    stack/wire/bridge/ports.c
+    stack/wire/bridge/rx.c
+    stack/wire/bridge/tx.c
+    stack/wire/bridge/tx-results.c
+    stack/wire/link/ethernet.c
 
-    stack/output/neighbor.c
-    stack/output/output.c
-    stack/output/output-attempt.c
-    stack/output/output-select.c
-
-    stack/packet/builder.c
-    stack/packet/checksum.c
-    stack/packet/context.c
-    stack/packet/cursor.c
-    stack/packet/frame.c
-    stack/packet/metadata.c
-    stack/packet/packet.c
-    stack/packet/storage.c
-
-    stack/runtime/backend.c
-    stack/runtime/config.c
-    stack/runtime/protocols.c
-    stack/runtime/runtime.c
-    stack/runtime/worker.c
-
-    stack/tables/address.c
-    stack/tables/interface.c
-    stack/tables/route.c
-
-    stack/types/netaddr.c
-
-    stack/util/indexlist.c
-    stack/util/ring.c
-    stack/util/scheduler.c
-    stack/util/slot.c
-    stack/util/timer.c
+    runtime/backend.c
+    runtime/config.c
+    runtime/protocols.c
+    runtime/random.c
+    runtime/runtime.c
+    runtime/worker.c
 
     main.c
 )
@@ -145,16 +155,21 @@ else ()
                 "${VALI_PATH_DEPLOY_SYSTEM_SRV}/netadapter_fake.yaml")
 endif ()
 
-# netd has no DHCP client yet. The ping test needs an address, so trusted test
-# images can give the first interface a fixed one. See testing/net/static_ipv4.c.
-option(VALI_NET_STATIC_IPV4_TEST "Give the first network interface the address 10.0.2.15/24 (trusted test images only)" OFF)
-if (VALI_NET_STATIC_IPV4_TEST AND (VALI_NET_ADAPTER_TESTS OR VALI_VIRTIO_NET_TESTS))
-    message(FATAL_ERROR "The fixed IPv4 address needs the packet stack, which a build with an adapter test suite does not start")
-endif ()
-if (VALI_NET_STATIC_IPV4_TEST)
-    target_compile_definitions(netd PRIVATE VALI_NET_STATIC_IPV4_TEST)
-    target_include_directories(netd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_sources(netd PRIVATE ../../testing/net/static_ipv4.c)
+# The guest side of the UDP socket test (testing/net/udp_boot.py). It exists
+# only in images with the socket tests. The runner gives the guest its address
+# through the DHCP client of netd.
+if (VALI_NET_TESTS)
+    add_service_target(udptest "" ../../testing/net/udp_guest.c)
+    add_dependencies(udptest service_clients)
+    add_custom_target(udptest_deploy ALL
+        COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:udptest>" "${VALI_PATH_DEPLOY_SYSTEM_SRV}"
+        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_SOURCE_DIR}/testing/net/udptest.yaml" "${VALI_PATH_DEPLOY_SYSTEM_SRV}"
+        DEPENDS udptest
+        VERBATIM
+    )
+else ()
+    file(REMOVE "${VALI_PATH_DEPLOY_SYSTEM_SRV}/udptest.dll"
+                "${VALI_PATH_DEPLOY_SYSTEM_SRV}/udptest.yaml")
 endif ()
 
 if (VALI_VIRTIO_NET_TESTS)

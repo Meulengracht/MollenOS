@@ -36,12 +36,12 @@
 #ifndef __NETD_CORE_CORE_H__
 #define __NETD_CORE_CORE_H__
 
-#include "../bridge/bridge.h"
+#include "../wire/bridge/bridge.h"
 #include "command.h"
 // The module interface also brings the timer queue (util/timer.h) and the
 // Ethernet dispatcher (link/ethernet.h) that the stack object holds.
 #include "module.h"
-#include "../output/output.h"
+#include "../routing/output/output.h"
 
 typedef struct NetCore NetCore_t;
 
@@ -61,6 +61,10 @@ typedef struct NetCore NetCore_t;
  * wakes the thread that runs the stack, with WakeContext as its context. Any
  * thread may call it, and it may be NULL when the caller runs the passes
  * itself. The bridge calls it from its hooks too.
+ *
+ * Random supplies 32-bit random values for protocol modules (ephemeral ports,
+ * transaction IDs and delays), with RandomContext as its context. It is
+ * optional and may be NULL, in which case NetModuleServices_t.Random returns 0.
  *
  * LinkFrameResult receives the transmit results of link frames that did not
  * come from the IP output engine, with LinkFrameResultContext as its context.
@@ -85,6 +89,8 @@ typedef struct NetCoreConfig {
     void*                       ClockContext;
     oserr_t                     (*Wake)(void* context);
     void*                       WakeContext;
+    NetRandomFn_t               Random;
+    void*                       RandomContext;
     NetBridgeTxResultFunction_t LinkFrameResult;
     void*                       LinkFrameResultContext;
     NetOutputConfig_t           Output;
@@ -127,7 +133,7 @@ typedef struct NetCoreStats {
 } NetCoreStats_t;
 
 // The most modules a stack can hold.
-#define NET_CORE_MAX_MODULES 8
+#define NET_CORE_MAX_MODULES 16
 
 /**
  * @brief Creates a stack. Nothing is connected to the adapter registry yet.

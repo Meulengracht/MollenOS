@@ -31,7 +31,7 @@
 #define __NETD_CORE_COMMAND_QUEUE_H__
 
 #include "command.h"
-#include "../util/cacheline.h"
+#include "../base/util/cacheline.h"
 #include <stddef.h>
 #include <stdatomic.h>
 
