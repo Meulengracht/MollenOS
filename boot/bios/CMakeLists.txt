@@ -61,6 +61,16 @@ add_custom_command(OUTPUT "${VALI_PATH_DEPLOY}/stage2.sys"
     DEPENDS stage2/stage2.asm
 )
 
+add_custom_target(ap ALL DEPENDS "${VALI_PATH_DEPLOY}/ap.sys")
+add_custom_command(OUTPUT "${VALI_PATH_DEPLOY}/ap.sys"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${VALI_PATH_DEPLOY}"
+    COMMAND "${CMAKE_ASM_NASM_COMPILER}" -f bin -D${VALI_ARCH} -D__${VALI_ARCH}__ ${NASM_FEATURE_FLAGS} -o "${VALI_PATH_DEPLOY}/ap.sys" ap.asm
+    VERBATIM
+    COMMENT "Compiling trampoline code"
+    DEPENDS ap.asm
+)
+
 # setup bootloader output
 install(
     FILES 

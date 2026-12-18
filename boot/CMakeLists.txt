@@ -37,6 +37,8 @@ option (BOOTLOADER_BIOS "Enable BIOS bootloader (amd64 and i386 only)" ${BOOTLOA
 option (BOOTLOADER_UEFI "Enable UEFI bootloader" ${BOOTLOADER_UEFI_DEFAULT})
 option (BOOTLOADER_RPI  "Enable Raspberry Pi bootloader (aarch64 with VALI_PLATFORM=rpi only)" ${BOOTLOADER_RPI_DEFAULT})
 
+option (VALI_UEFI_DIAGNOSTICS "Show the diagnostics pages in the UEFI loader before it boots" OFF)
+
 # Stop on combinations that cannot be built, instead of silently changing them.
 if (BOOTLOADER_BIOS AND NOT (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386"))
     message(FATAL_ERROR "BOOTLOADER_BIOS requires VALI_ARCH=amd64 or i386 (got VALI_ARCH=${VALI_ARCH})")
@@ -50,19 +52,6 @@ if (NOT BOOTLOADER_BIOS AND NOT BOOTLOADER_UEFI AND NOT BOOTLOADER_RPI)
         "BOOTLOADER_UEFI or BOOTLOADER_RPI")
 endif ()
 message(STATUS "Bootloaders: BIOS=${BOOTLOADER_BIOS} UEFI=${BOOTLOADER_UEFI} RPI=${BOOTLOADER_RPI}")
-
-# Only compile the x86 trampoline code on amd64 and i386
-if (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386")
-    add_custom_target(ap ALL DEPENDS "${VALI_PATH_DEPLOY}/ap.sys")
-    add_custom_command(OUTPUT "${VALI_PATH_DEPLOY}/ap.sys"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${VALI_PATH_DEPLOY}"
-        COMMAND "${CMAKE_ASM_NASM_COMPILER}" -f bin -D${VALI_ARCH} -D__${VALI_ARCH}__ ${NASM_FEATURE_FLAGS} -o "${VALI_PATH_DEPLOY}/ap.sys" ap.asm
-        VERBATIM
-        COMMENT "Compiling trampoline code"
-        DEPENDS ap.asm
-    )
-endif ()
 
 if (BOOTLOADER_BIOS)
     add_subdirectory(bios)
@@ -80,6 +69,7 @@ if (BOOTLOADER_UEFI)
                 -DEDK_NASM_EXECUTABLE:FILEPATH=${CMAKE_ASM_NASM_COMPILER}
                 -DCMAKE_INSTALL_PREFIX:PATH=${VALI_PATH_BOOT_ASSETS}
                 -DVALI_ARCH=${VALI_ARCH}
+                -DVALI_UEFI_DIAGNOSTICS=${VALI_UEFI_DIAGNOSTICS}
 
     )
 endif ()
