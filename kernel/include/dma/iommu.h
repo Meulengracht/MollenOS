@@ -27,13 +27,18 @@
 #include <os/osdefs.h>
 #include <os/types/firmware.h>
 
-// Private to the DMA layer, see memory/dma/backend.h.
+// Private to the DMA layer, see <dma/iommu/backend.h>.
 struct DMAIOMMUUnit;
 struct DMAIOMMUFault;
 
 // The highest number of IOMMU units that the shared boot unit list holds.
 // The fault worker keeps one record for each index.
 #define DMA_IOMMU_MAX_UNITS 8U
+
+// How long DMAIOMMUStartWait waits for unit start, counted from the call to
+// DMAIOMMUStartBegin. Every hardware wait in unit start has its own 100 ms
+// limit, so running out of this time points to a kernel fault in unit start.
+#define DMA_IOMMU_START_TIMEOUT_NS (10ULL * NSEC_PER_SEC)
 
 /**
  * @brief The started IOMMU unit that translates the DMA of one PCI function.
@@ -69,8 +74,8 @@ ArchIommuDiscover(void);
 /**
  * @brief Finds the started IOMMU unit that translates the DMA of one PCI function.
  *
- * Never blocks. Call DMAIOMMUStartWait (memory/dma/iommu-start.h) first, or
- * a unit that is still starting is reported as not started.
+ * Never blocks. Call DMAIOMMUStartWait first, or a unit that is still
+ * starting is reported as not started.
  *
  * @param segment     PCI segment group of the function.
  * @param requesterId PCI requester ID of the function: the bus number in bits
@@ -119,5 +124,38 @@ KERNELABI oserr_t KERNELAPI
 ArchIommuResolveAcpiDevice(
     _In_  const char*           path,
     _Out_ OSFirmwareDmaRoute_t* routeOut);
+
+/**
+ * @brief Begins the boot-time start of the units in the boot unit list.
+ *
+ * Call once on the boot core, right before the bootstrapper is spawned. When
+ * at least one unit waits, this begins the shared start state and creates the
+ * iommu-worker kernel thread, which starts the units beside early userspace.
+ * Callers that need a started unit wait with DMAIOMMUStartWait. Does nothing
+ * when no unit waits.
+ *
+ * The worker thread starts each waiting unit through its Start call and
+ * records the result. It finishes the start state after every record is
+ * written, and then polls the started units for faults on the same thread. If
+ * no unit started, the thread exits. Failures are logged, the units involved
+ * stay unstarted, and the boot always continues.
+ */
+KERNELABI void KERNELAPI
+DMAIOMMUBootUnitsStart(void);
+
+/**
+ * @brief Waits until unit start has finished or the shared deadline has passed.
+ *
+ * Call from thread context, with no spinlock held. Every caller uses the same
+ * deadline, so a unit start that hangs delays the system once and not once
+ * per caller. A start that finishes after the deadline still counts. Later
+ * calls then return OS_EOK.
+ *
+ * @return OS_EOK if no unit start was begun or start has finished.
+ *         OS_ETIMEOUT if start was still running when the deadline passed.
+ *         An error from FutexWait if waiting failed.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAIOMMUStartWait(void);
 
 #endif //!__DMA_IOMMU_H__

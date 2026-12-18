@@ -24,8 +24,8 @@
 #ifndef __ARM_SMMUV3_H__
 #define __ARM_SMMUV3_H__
 
+#include <dma/iommu/backend.h>
 #include "../description.h"
-#include "../../../../memory/dma/backend.h"
 
 DECL_STRUCT(SMMUv3Unit);
 

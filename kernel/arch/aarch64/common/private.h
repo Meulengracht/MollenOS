@@ -204,13 +204,9 @@ Arm64RamKernelAddress(
     return (uintptr_t)physical;
 }
 
-// Default device pool size (16 MiB), sized in whole 2 MiB ARM64_BLOCK_SIZE
-// blocks. It is used when the boot loader marks no pool of its own. The V3D
-// GPU of the Raspberry Pi needs one uncached block of 4 MiB for its page
-// table, next to what the other drivers use. The same size applies to every
-// ARM64 platform, ACPI ones included.
-#define ARM64_DEVICE_POOL_SIZE   0x1000000ULL
-
+// Device pool size and placement. The size differs between platforms. Each
+// platform answers it with Arm64PlatformDevicePoolSize (platform.h), and the
+// size is used when the boot loader marks no pool of its own.
 // Device Tree platforms place the pool inside the firmware's DMA windows.
 // ACPI platforms give none, so the pool goes below 2 GiB, else below 4 GiB,
 // else in the lowest RAM that fits (g_acpiPoolSteps in device-pool.c).

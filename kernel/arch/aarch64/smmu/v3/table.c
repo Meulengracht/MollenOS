@@ -134,10 +134,10 @@ SMMUv3SpaceDestroy(
 
     // Require all device connections and mapping reservations to be gone first
     // so hardware is never left walking a freed page-table tree.
-    if (space->HasConnection || space->Table.MappingCount != 0) {
-        ERROR("SMMUv3SpaceDestroy: VMID %u at %llx is still in use, %u mappings, connection %u",
+    if (space->Connection != NULL || space->Table.MappingCount != 0) {
+        ERROR("SMMUv3SpaceDestroy: VMID %u at %llx is still in use, %u mappings, connection %p",
               space->VMID, unit->Description.RegisterBase, space->Table.MappingCount,
-              (uint32_t)space->HasConnection);
+              (void*)space->Connection);
         DMAIOMMUUnitBaseFail(&unit->Base, OS_EBUSY);
         return;
     }

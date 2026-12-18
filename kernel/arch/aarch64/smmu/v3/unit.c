@@ -171,14 +171,22 @@ __ProbeHardware(
         return status;
     }
 
-    // The stage 2 table format handles up to 48-bit addresses (4 levels from
-    // level 0 for 40..48 bits, 3 levels from level 1 for 32..39 bits), so
-    // 52-bit hardware runs at 48.
+    // The stage 2 table format handles up to 48-bit addresses, so 52-bit
+    // hardware runs at 48. Device addresses are as wide as the output
+    // addresses. ArmSMMUStage2FormatGet picks the walk the architecture allows
+    // for that size: 3 levels from level 1 for 32..39 bits, 3 levels from
+    // level 1 with a root of 2 or 8 joined pages for 40 and 42 bits, and
+    // 4 levels from level 0 for 44 and 48 bits.
     unit->AddressEncoding = outputAddressEncoding > 5U ? 5U : outputAddressEncoding;
     unit->AddressBits = addressBits[unit->AddressEncoding];
     unit->Stage2.AddressLimit = (1ULL << unit->AddressBits) - 1ULL;
     unit->Stage2.PhysicalLimit = unit->Stage2.AddressLimit;
-    unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->AddressBits);
+    unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->AddressBits, unit->AddressBits);
+    if (unit->Stage2.Format == NULL) {
+        ERROR("__ProbeHardware: no stage 2 table format for %u address bits at %llx",
+              unit->AddressBits, unit->Description.RegisterBase);
+        return OS_ENOTSUPPORTED;
+    }
     unit->VMIDCount = (id0 & SMMUV3_IDR0_VMID16) != 0 ? 65536U : 256U;
     unit->ATSSupported = (id0 & SMMUV3_IDR0_ATS) != 0;
     return OS_EOK;
@@ -303,8 +311,11 @@ SMMUv3UnitCreate(
     }
 
     *unitOut = unit;
-    TRACE("SMMUv3UnitCreate: probed unit at %llx, %u SID bits, %u address bits, %u VMIDs",
-          description->RegisterBase, unit->SIDBits, unit->AddressBits, unit->VMIDCount);
+    TRACE("SMMUv3UnitCreate: probed unit at %llx, %u SID bits, %u address bits, %u VMIDs, "
+          "stage 2 walk of %u levels from level %u with a root of %u pages",
+          description->RegisterBase, unit->SIDBits, unit->AddressBits, unit->VMIDCount,
+          unit->Stage2.Format->Levels, ArmSMMUStage2RootLevel(unit->Stage2.Format),
+          1U << unit->Stage2.Format->RootPageShift);
     return OS_EOK;
 }
 
@@ -635,27 +646,20 @@ SMMUv3UnitGetBackend(
     return unit == NULL ? NULL : unit->Base.Backend;
 }
 
-// Arguments of one SMMUv3UnitPoll call, passed through DMAIOMMUUnitBasePoll to
-// __PollLocked. Count receives the number of records written to Faults.
-typedef struct __SMMUv3PollRequest {
-    SMMUv3Unit_t*    Unit;
-    DMAIOMMUFault_t* Faults;
-    uint32_t         Capacity;
-    uint32_t         Count;
-} __SMMUv3PollRequest_t;
-
 // Drain the event queue once startup has enabled it, or check global errors
 // if startup failed before that. Entered with the unit mutex held.
 static oserr_t
 __PollLocked(
-    _In_ void* context)
+    _In_  void*            context,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
 {
-    __SMMUv3PollRequest_t* request = context;
-    SMMUv3Unit_t*          unit = request->Unit;
-    oserr_t                status;
+    SMMUv3Unit_t* unit = context;
+    oserr_t       status;
 
     if (unit->StartProgress >= SMMUv3EventEnableIssued) {
-        return SMMUv3FaultDrain(unit, request->Faults, request->Capacity, &request->Count);
+        return SMMUv3FaultDrain(unit, faults, capacity, countOut);
     }
 
     status = SMMUv3FaultCheck(unit);
@@ -672,26 +676,15 @@ SMMUv3UnitPoll(
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut)
 {
-    __SMMUv3PollRequest_t request;
-    oserr_t               status;
-
-    if (countOut != NULL) {
-        *countOut = 0;
-    }
-
-    if (unit == NULL || faults == NULL || countOut == NULL || capacity == 0) {
-        ERROR("SMMUv3UnitPoll: invalid arguments, unit %p, faults %p, capacity %u",
-              (void*)unit, (void*)faults, capacity);
+    if (unit == NULL) {
+        if (countOut != NULL) {
+            *countOut = 0;
+        }
+        ERROR("SMMUv3UnitPoll: missing unit");
         return OS_EINVALPARAMS;
     }
 
-    request.Unit = unit;
-    request.Faults = faults;
-    request.Capacity = capacity;
-    request.Count = 0;
-    status = DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, &request);
-    *countOut = request.Count;
-    return status;
+    return DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, unit, faults, capacity, countOut);
 }
 
 // Wait for any register writes that startup issued before teardown began.

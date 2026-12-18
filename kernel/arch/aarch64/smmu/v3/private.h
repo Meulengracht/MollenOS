@@ -26,16 +26,17 @@
 #ifndef __ARM_SMMUV3_PRIVATE_H__
 #define __ARM_SMMUV3_PRIVATE_H__
 
+#include <dma/iommu/deadline.h>
+#include <dma/iommu/mapping.h>
+#include <dma/iommu/memory.h>
+#include <dma/iommu/page-table.h>
+#include <dma/iommu/unit-base.h>
 #include <ds/list.h>
 #include <ds/sparse_array.h>
 #include <stdatomic.h>
 
 #include "smmuv3.h"
 #include "../stage2-format.h"
-#include "../../../../memory/dma/iommu/deadline.h"
-#include "../../../../memory/dma/iommu/memory.h"
-#include "../../../../memory/dma/iommu/page-table.h"
-#include "../../../../memory/dma/iommu/unit-base.h"
 #include "registers.h"
 
 // Upper bound on Stream IDs attached in one connection call, keeping stack
@@ -186,45 +187,37 @@ struct SMMUv3Unit {
     SMMUv3CommandBatch_t      ShutdownBatch;
 };
 
+typedef struct SMMUv3Connection SMMUv3Connection_t;
+
 /**
  * @brief One isolated stage-2 DMA address space on an SMMUv3 unit.
  *
- * Each space owns a unique non-zero hardware VMID that tags its TLB entries.
+ * Each space holds a unique non-zero hardware VMID that tags its TLB entries.
  * Table holds the root page table, all lower-level directory pages, and the
- * count of prepared mappings. HasConnection is true while a set of device
- * Stream IDs is prepared or connected for this space.
+ * count of prepared mappings. Connection is the one Stream ID connection of
+ * the space, from SMMUv3HardwareIDsPrepare until SMMUv3HardwareIDsDestroy, or
+ * NULL while the space has none.
  */
 typedef struct SMMUv3Space {
-    element_t            Link;
-    SMMUv3Unit_t*        Unit;
-    uint32_t             VMID;
-    DMAIOMMUPageTable_t  Table;
-    bool                 HasConnection;
+    element_t           Link;
+    SMMUv3Unit_t*       Unit;
+    uint32_t            VMID;
+    DMAIOMMUPageTable_t Table;
+    SMMUv3Connection_t* Connection;
 } SMMUv3Space_t;
-
-// Tracks install and removal progress for one DMA mapping so timed-out calls
-// can resume safely without redoing completed steps.
-enum SMMUv3MappingPhase {
-    SMMUv3MappingPrepared,
-    SMMUv3MappingInstalling,
-    SMMUv3MappingInstalled,
-    SMMUv3MappingWaitInstall,
-    SMMUv3MappingClearLeaves,
-    SMMUv3MappingInvalidate,
-    SMMUv3MappingRemoved
-};
 
 /**
  * @brief Per-mapping state for installing and removing a stage-2 DMA range.
  *
- * Stage2 holds the pre-allocated directory pages and how many bytes currently
- * have leaf entries written. Batch tracks the TLB invalidation that follows
- * leaf writes or clears.
+ * Base is the state the shared mapping steps keep (dma/iommu/mapping.c): the
+ * reserved table pages, how many bytes have leaf entries, and how far install
+ * or remove got. Batch holds the VMID TLB invalidation those steps run after
+ * leaves are written or cleared. A batch that timed out keeps its contents, so
+ * a later remove call waits for it and never submits it twice.
  */
 typedef struct SMMUv3Mapping {
-    DMAIOMMUPageTableMapping_t Stage2;
-    enum SMMUv3MappingPhase    Phase;
-    SMMUv3CommandBatch_t       Batch;
+    DMAIOMMUTableMapping_t Base;
+    SMMUv3CommandBatch_t   Batch;
 } SMMUv3Mapping_t;
 
 // Tracks binding and unbinding a group of device Stream IDs to a space.
@@ -251,14 +244,14 @@ enum SMMUv3ConnectionPhase {
  * partial or timed-out Connect and Disconnect calls. Index identifies the SID
  * currently being updated, and Batch saves that step's pending invalidation.
  */
-typedef struct SMMUv3Connection {
+struct SMMUv3Connection {
     SMMUv3Space_t*             Space;
     uint32_t                   Count;
     uint32_t                   Index;
     enum SMMUv3ConnectionPhase Phase;
     SMMUv3CommandBatch_t       Batch;
     uint32_t                   HardwareIDs[];
-} SMMUv3Connection_t;
+};
 
 /**
  * @brief Submits a command batch once and waits until its final CMD_SYNC finishes.

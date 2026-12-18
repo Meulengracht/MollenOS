@@ -353,7 +353,7 @@ SMMU500FaultCheck(
     const char*                   reason;
 
     // A failed unit stays failed, so there is nothing more to decide.
-    if (unit->Base.CompletionUnreliable) {
+    if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
         return OS_ECANCELLED;
     }
 
@@ -410,7 +410,7 @@ SMMU500FaultCheckAll(
         return status;
     }
 
-    for (uint32_t bank = 0; bank < unit->ContextCount && !unit->Base.CompletionUnreliable; bank++) {
+    for (uint32_t bank = 0; bank < unit->ContextCount && !DMAIOMMUUnitBaseIsUnreliable(&unit->Base); bank++) {
         __CheckContextFault(unit, bank);
     }
     return DMAIOMMUUnitCheck(unit->Base.Backend);

@@ -34,15 +34,6 @@
 
 #include "private.h"
 
-// Arguments of one VTDUnitPoll call, passed through DMAIOMMUUnitBasePoll to
-// __PollLocked. Count receives the number of records written to Faults.
-typedef struct __VTDPollRequest {
-    VTDUnit_t*       Unit;
-    DMAIOMMUFault_t* Faults;
-    uint32_t         Capacity;
-    uint32_t         Count;
-} __VTDPollRequest_t;
-
 // One fault record as read from its register, before it is freed.
 typedef struct __VTDFaultRecord {
     uint64_t Address;
@@ -222,11 +213,14 @@ __ReadRecords(
 // the fault interrupt and cleared the old records.
 static oserr_t
 __ReadFaults(
-    _In_ __VTDPollRequest_t* request)
+    _In_  VTDUnit_t*       unit,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
 {
-    VTDUnit_t* unit = request->Unit;
-    uint32_t   faultStatus;
-    oserr_t    status;
+    uint32_t faultStatus;
+    uint32_t count = 0;
+    oserr_t  status;
 
     // A queue error fails the unit, as SMMUv3UnitPoll does for a global error.
     // The records are still read after a failure, so they show up in the log.
@@ -243,19 +237,20 @@ __ReadFaults(
     faultStatus = __VTDRead32(unit->Base.Registers, VTD_FAULT_STATUS);
     if ((faultStatus & VTD_FAULT_STATUS_OVERFLOW) != 0) {
         __VTDWrite32(unit->Base.Registers, VTD_FAULT_STATUS, VTD_FAULT_STATUS_OVERFLOW);
-        __FillLostReports(faultStatus, &request->Faults[0]);
-        request->Count = 1;
+        __FillLostReports(faultStatus, &faults[0]);
+        count = 1;
     }
 
     // PPF is set while any record holds a fault.
     if ((faultStatus & VTD_FAULT_STATUS_PENDING) != 0) {
-        request->Count += __ReadRecords(
+        count += __ReadRecords(
             unit,
             faultStatus,
-            &request->Faults[request->Count],
-            request->Capacity - request->Count
+            &faults[count],
+            capacity - count
         );
     }
+    *countOut = count;
     return DMAIOMMUUnitCheck(unit->Base.Backend);
 }
 
@@ -265,15 +260,17 @@ __ReadFaults(
 // mutex held.
 static oserr_t
 __PollLocked(
-    _In_ void* context)
+    _In_  void*            context,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
 {
-    __VTDPollRequest_t* request = context;
-    VTDUnit_t*          unit = request->Unit;
+    VTDUnit_t* unit = context;
 
     if (unit->StartProgress < VTDFaultsCleared) {
         return DMAIOMMUUnitCheck(unit->Base.Backend);
     }
-    return __ReadFaults(request);
+    return __ReadFaults(unit, faults, capacity, countOut);
 }
 
 oserr_t
@@ -283,24 +280,13 @@ VTDUnitPoll(
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut)
 {
-    __VTDPollRequest_t request;
-    oserr_t            status;
-
-    if (countOut != NULL) {
-        *countOut = 0;
-    }
-
-    if (unit == NULL || faults == NULL || countOut == NULL || capacity == 0) {
-        ERROR("VTDUnitPoll: invalid arguments, unit %p, faults %p, capacity %u",
-              (void*)unit, (void*)faults, capacity);
+    if (unit == NULL) {
+        if (countOut != NULL) {
+            *countOut = 0;
+        }
+        ERROR("VTDUnitPoll: missing unit");
         return OS_EINVALPARAMS;
     }
 
-    request.Unit = unit;
-    request.Faults = faults;
-    request.Capacity = capacity;
-    request.Count = 0;
-    status = DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, &request);
-    *countOut = request.Count;
-    return status;
+    return DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, unit, faults, capacity, countOut);
 }

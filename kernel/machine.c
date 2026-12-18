@@ -47,8 +47,6 @@
 #include <threading.h>
 #include <userevent.h>
 
-#include "memory/dma/iommu/boot-units.h"
-
 #if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
 #include <arch/output.h>
 #include <log.h>

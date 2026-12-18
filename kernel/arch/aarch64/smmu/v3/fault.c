@@ -41,12 +41,12 @@ SMMUv3FaultCheck(
     errors = __SMMUv3Read32(unit->Base.Registers, SMMUV3_GERROR) ^
              __SMMUv3Read32(unit->Base.Registers, SMMUV3_GERRORN);
     if (errors != 0) {
-        if (!unit->Base.CompletionUnreliable) {
+        if (!DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
             ERROR("SMMUv3FaultCheck: global error at %llx: %x", unit->Description.RegisterBase, errors);
         }
         DMAIOMMUUnitBaseFail(&unit->Base, OS_EDEVFAULT);
     }
-    return unit->Base.CompletionUnreliable ? OS_ECANCELLED : OS_EOK;
+    return DMAIOMMUUnitBaseIsUnreliable(&unit->Base) ? OS_ECANCELLED : OS_EOK;
 }
 
 // Optional fields of an event record. Section 7.3 of the specification defines

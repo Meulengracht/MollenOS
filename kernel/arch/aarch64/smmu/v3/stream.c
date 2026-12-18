@@ -339,7 +339,7 @@ SMMUv3HardwareIDsPrepare(
     //    records, and nothing has been allocated yet that would need undoing.
     // 3. Allocate the connection and the missing L2 pages.
     // 4. Mark the SIDs reserved in their records.
-    if (space->HasConnection) {
+    if (space->Connection != NULL) {
         WARNING("SMMUv3HardwareIDsPrepare: VMID %u at %llx already has a connection",
                 space->VMID, unit->Description.RegisterBase);
         return OS_EBUSY;
@@ -390,7 +390,7 @@ SMMUv3HardwareIDsPrepare(
         return __RollbackPrepare(unit, connection, newSlots, newSlotCount, status);
     }
 
-    space->HasConnection = true;
+    space->Connection = connection;
     *connectionOut = connection;
     TRACE("SMMUv3HardwareIDsPrepare: reserved %u SIDs for VMID %u at %llx",
           hardwareIDCount, space->VMID, unit->Description.RegisterBase);
@@ -437,6 +437,13 @@ __WriteTranslationFields(
     // read it until V is turned back on later. Keep V clear while writing the
     // translation settings: S2S=0 disables transaction stalling, S2R=1 logs
     // faults to the event ring, and ATS/hardware dirty-access flags stay off.
+    // S2T0SZ gives the device address width and S2SL0 the start level of the
+    // walk. Together they tell the hardware the size of the root: a level 1
+    // start at 40 bits (S2T0SZ 24, S2SL0 1) reads a root of 2 joined pages,
+    // and at 42 bits a root of 8 pages. S2TTB holds the physical address of
+    // the root, which the page table builder aligned to the root's size.
+    // S2PS is the output size of the unit, so S2TTB and every page address
+    // the tables hold are inside it.
     control = (64U - unit->AddressBits) |
               ((2U - ArmSMMUStage2RootLevel(unit->Stage2.Format)) << SMMUV3_VTCR_SL0_SHIFT) |
               SMMUV3_VTCR_OUTER_SHARED | (unit->AddressEncoding << SMMUV3_VTCR_PS_SHIFT);
@@ -750,7 +757,7 @@ SMMUv3HardwareIDsDestroy(
     // Only connections that never connected or finished disconnecting may free
     // their SID reservations.
     if ((connection->Phase != SMMUv3ConnectionPrepared && connection->Phase != SMMUv3ConnectionDisconnected) ||
-        connection->Space != space || !space->HasConnection) {
+        connection->Space != space || space->Connection != connection) {
         ERROR("SMMUv3HardwareIDsDestroy: connection for VMID %u at %llx is active or belongs to another space, phase %u",
               space->VMID, unit->Description.RegisterBase, (uint32_t)connection->Phase);
         DMAIOMMUUnitBaseFail(&unit->Base, OS_EBUSY);
@@ -765,6 +772,6 @@ SMMUv3HardwareIDsDestroy(
         ERROR("SMMUv3HardwareIDsDestroy: releasing the SIDs of VMID %u at %llx failed: %u",
               space->VMID, unit->Description.RegisterBase, status);
     }
-    space->HasConnection = false;
+    space->Connection = NULL;
     kfree(connection);
 }

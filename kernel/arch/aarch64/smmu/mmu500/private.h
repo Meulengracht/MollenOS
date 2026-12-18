@@ -23,15 +23,17 @@
 #ifndef __ARM_SMMU500_PRIVATE_H__
 #define __ARM_SMMU500_PRIVATE_H__
 
-#include "smmu500.h"
-#include "../stage2-format.h"
-#include "../../../../memory/dma/iommu/deadline.h"
-#include "../../../../memory/dma/iommu/memory.h"
-#include "../../../../memory/dma/iommu/page-table.h"
-#include "../../../../memory/dma/iommu/unit-base.h"
-#include "registers.h"
+#include <dma/iommu/deadline.h>
+#include <dma/iommu/mapping.h>
+#include <dma/iommu/memory.h>
+#include <dma/iommu/page-table.h>
+#include <dma/iommu/unit-base.h>
 #include <ds/list.h>
 #include <stdatomic.h>
+
+#include "smmu500.h"
+#include "../stage2-format.h"
+#include "registers.h"
 
 // Upper bound on context banks and stream match slots per controller, matching
 // the fixed 128-slot limits in the SMMU description and MMU-500 architecture.
@@ -76,6 +78,7 @@ typedef struct SMMU500Sync {
 } SMMU500Sync_t;
 
 DECL_STRUCT(SMMU500Space);
+typedef struct SMMU500Connection SMMU500Connection_t;
 
 // Tracks whether a hardware context bank slot is currently assigned to a space.
 typedef struct SMMU500Context {
@@ -176,7 +179,7 @@ struct SMMU500Space {
     SMMU500Unit_t*              Unit;            // Parent MMU-500 unit.
     uint32_t                    Bank;            // Assigned hardware context bank index.
     DMAIOMMUPageTable_t         Table;           // Stage-2 page table for this space.
-    bool                        HasConnection;   // True while a hardware ID connection is attached.
+    SMMU500Connection_t*        Connection;      // Active Stream ID connection, or NULL while none exists.
     enum SMMU500ContextProgress ContextProgress; // Current enable/disable state of Bank.
     SMMU500Sync_t               ContextSync;     // Saved TLB sync for enabling or disabling Bank.
 };
@@ -196,28 +199,18 @@ __SMMU500SpaceVMID(
     return space->Bank + 1U;
 }
 
-// Resumable lifecycle state for one DMA mapping in a space.
-enum SMMU500MappingPhase {
-    SMMU500MappingPrepared,    // Spare table pages reserved; no leaf entries written.
-    SMMU500MappingInstalling,  // Leaf entries are being written or synced.
-    SMMU500MappingInstalled,   // Leaf entries written and VMID TLB sync finished.
-    SMMU500MappingWaitInstall, // Removing: waiting for a pending install sync first.
-    SMMU500MappingClearLeaves, // Removing: clearing leaf entries in page tables.
-    SMMU500MappingInvalidate,  // Removing: waiting for post-clear VMID TLB sync.
-    SMMU500MappingRemoved      // Leaf entries cleared and TLB flushed.
-};
-
 /**
  * @brief Per-mapping state for one MMU-500 DMA mapping.
  *
- * Stage2 holds the pre-allocated directory pages and tracks how many bytes of
- * leaf entries have been written. Sync saves the VMID invalidation ticket for
- * both installation and removal retries.
+ * Base is the state the shared mapping steps keep (dma/iommu/mapping.c): the
+ * reserved table pages, how many bytes have leaf entries, and how far install
+ * or remove got. Sync holds the VMID TLB invalidation and its ticket, which
+ * those steps run after leaves are written or cleared. The ticket stays set
+ * after a timeout, so a later remove call finishes the same sync.
  */
 typedef struct SMMU500Mapping {
-    DMAIOMMUPageTableMapping_t Stage2;
-    enum SMMU500MappingPhase   Phase;
-    SMMU500Sync_t              Sync;
+    DMAIOMMUTableMapping_t Base;
+    SMMU500Sync_t          Sync;
 } SMMU500Mapping_t;
 
 // Resumable lifecycle state for connecting a space's device Stream IDs.
@@ -239,7 +232,7 @@ enum SMMU500ConnectionPhase {
  * Routes pairs each device Stream ID (SID) with the hardware stream slot index
  * reserved during Prepare. NextRoute saves progress across timeout retries.
  */
-typedef struct SMMU500Connection {
+struct SMMU500Connection {
     SMMU500Space_t*             Space;
     uint32_t                    RouteCount;
     uint32_t                    NextRoute;
@@ -249,7 +242,7 @@ typedef struct SMMU500Connection {
         uint32_t SID;
         uint32_t Slot;
     } Routes[];
-} SMMU500Connection_t;
+};
 
 /**
  * @brief Waits until any active global TLB sync on the unit finishes.

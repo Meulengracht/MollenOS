@@ -23,8 +23,8 @@
 #ifndef __ARM_SMMU500_H__
 #define __ARM_SMMU500_H__
 
+#include <dma/iommu/backend.h>
 #include "../description.h"
-#include "../../../../memory/dma/backend.h"
 
 // Opaque handle representing one probed or running MMU-500 controller.
 DECL_STRUCT(SMMU500Unit);

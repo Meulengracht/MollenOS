@@ -27,12 +27,13 @@
 #ifndef __VTD_PRIVATE_H__
 #define __VTD_PRIVATE_H__
 
+#include <dma/iommu/deadline.h>
+#include <dma/iommu/mapping.h>
+#include <dma/iommu/memory.h>
+#include <dma/iommu/page-table.h>
+#include <dma/iommu/unit-base.h>
+
 #include "vtd.h"
-#include "../../../../memory/dma/iommu/deadline.h"
-#include "../../../../memory/dma/iommu/mapping.h"
-#include "../../../../memory/dma/iommu/memory.h"
-#include "../../../../memory/dma/iommu/page-table.h"
-#include "../../../../memory/dma/iommu/unit-base.h"
 #include "registers.h"
 
 // Size of the table memory pool of one unit, 2 MiB (docs/iommu-patch-5b.md,

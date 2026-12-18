@@ -26,8 +26,8 @@
 #ifndef __VTD_H__
 #define __VTD_H__
 
+#include <dma/iommu/backend.h>
 #include <os/osdefs.h>
-#include "../../../../memory/dma/backend.h"
 
 DECL_STRUCT(VTDUnit);
 

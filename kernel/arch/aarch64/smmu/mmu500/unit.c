@@ -27,15 +27,6 @@
 #include <limits.h>
 #include <string.h>
 
-// Arguments of one SMMU500UnitPoll call, passed through DMAIOMMUUnitBasePoll to
-// __PollLocked. Count receives the number of records written to Faults.
-typedef struct __SMMU500PollRequest {
-    SMMU500Unit_t*   Unit;
-    DMAIOMMUFault_t* Faults;
-    uint32_t         Capacity;
-    uint32_t         Count;
-} __SMMU500PollRequest_t;
-
 // Generic DMA IOMMU operations registered for each MMU-500 unit.
 static const DMAIOMMUBackendOps_t g_operations = {
     .CreateSpace = SMMU500SpaceCreate,
@@ -135,6 +126,7 @@ __ReadHardwareLayout(
     uint32_t              input = idr2 & 15U;             // IDR2.IAS [3:0].
     uint32_t              output = (idr2 >> 4) & 15U;     // IDR2.OAS [7:4].
     uint32_t              pageIndex = (idr1 >> 28) & 7U;  // IDR1.NUMPAGENDXB [30:28]: global space pages = 2^(pageIndex+1).
+    uint32_t              limit;
 
     // IDR1 bit 31 (PAGESIZE) selects 64 KiB register pages (shift 16) vs 4 KiB (shift 12).
     unit->PageShift = (idr1 & (1U << 31)) != 0 ? 16U : 12U;
@@ -170,11 +162,30 @@ __ReadHardwareLayout(
     unit->SIDMask = (1U << sidBits) - 1U;
     unit->InputBits = addressBits[input];
     unit->OutputEncoding = output;
+
+    // A level 0 start is not allowed with 40 or 42 output bits. Device
+    // addresses are then kept as wide as the output addresses, so a unit with
+    // 48 input and 40 output bits translates 40-bit device addresses.
+    limit = ArmSMMUStage2InputBitsLimit(addressBits[output]);
+    if (unit->InputBits > limit) {
+        TRACE("__ReadHardwareLayout: using %u of %u input address bits at %llx, the output size is %u bits",
+              limit, unit->InputBits, unit->Description.RegisterBase, addressBits[output]);
+        unit->InputBits = limit;
+    }
+
     unit->Stage2.AddressLimit = (1ULL << unit->InputBits) - 1ULL;
     unit->Stage2.PhysicalLimit = (1ULL << addressBits[output]) - 1ULL;
-    // Walks above 39 bits require 4 levels starting at level 0. Walks up to 39
-    // bits use 3 levels starting at level 1.
-    unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->InputBits);
+
+    // ArmSMMUStage2FormatGet picks the walk the architecture allows: 3 levels
+    // from level 1 up to 39 bits, 3 levels from level 1 with a root of 2 or 8
+    // joined pages for 40 or 42 bits when the output size is 40 or 42 bits,
+    // and otherwise 4 levels from level 0.
+    unit->Stage2.Format = ArmSMMUStage2FormatGet(unit->InputBits, addressBits[output]);
+    if (unit->Stage2.Format == NULL) {
+        ERROR("__ReadHardwareLayout: no stage 2 table format for %u input and %u output bits at %llx",
+              unit->InputBits, addressBits[output], unit->Description.RegisterBase);
+        return OS_ENOTSUPPORTED;
+    }
     return OS_EOK;
 }
 
@@ -598,16 +609,12 @@ SMMU500UnitGetBackend(
 // Fault poll callback run inside DMAIOMMUUnitBasePoll with the unit mutex held.
 static oserr_t
 __PollLocked(
-    _In_ void* context)
+    _In_  void*            context,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
 {
-    __SMMU500PollRequest_t* request = context;
-
-    return SMMU500FaultPoll(
-        request->Unit,
-        request->Faults,
-        request->Capacity,
-        &request->Count
-    );
+    return SMMU500FaultPoll(context, faults, capacity, countOut);
 }
 
 oserr_t
@@ -617,27 +624,15 @@ SMMU500UnitPoll(
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut)
 {
-    __SMMU500PollRequest_t request;
-    oserr_t                status;
-
-    if (countOut != NULL) {
-        *countOut = 0;
-    }
-
-    if (unit == NULL || faults == NULL || countOut == NULL || capacity == 0) {
-        ERROR("SMMU500UnitPoll: invalid arguments, unit %p, faults %p, capacity %u",
-              (void*)unit, (void*)faults, capacity);
+    if (unit == NULL) {
+        if (countOut != NULL) {
+            *countOut = 0;
+        }
+        ERROR("SMMU500UnitPoll: missing unit");
         return OS_EINVALPARAMS;
     }
 
-    request.Unit = unit;
-    request.Faults = faults;
-    request.Capacity = capacity;
-    request.Count = 0;
-    
-    status = DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, &request);
-    *countOut = request.Count;
-    return status;
+    return DMAIOMMUUnitBasePoll(&unit->Base, __PollLocked, unit, faults, capacity, countOut);
 }
 
 // Switch remaining stream slots to fault mode, resuming from CloseIndex if a

@@ -190,7 +190,7 @@ VTDQueueCheck(
 {
     uint32_t faultStatus;
 
-    if (unit->Base.CompletionUnreliable) {
+    if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
         return OS_ECANCELLED;
     }
 

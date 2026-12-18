@@ -142,11 +142,11 @@ SMMU500SpaceDestroy(
 
     // Require every mapping, stream connection, and active context bank to be
     // torn down before freeing shared page-table pages.
-    if (unit->Base.CompletionUnreliable || space->HasConnection || space->Table.MappingCount != 0 ||
+    if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base) || space->Connection != NULL || space->Table.MappingCount != 0 ||
         (space->ContextProgress != SMMU500ContextUnused && space->ContextProgress != SMMU500ContextDisabled)) {
-        ERROR("SMMU500SpaceDestroy: bank %u at %llx is still in use, %u mappings, connection %u, context phase %u",
+        ERROR("SMMU500SpaceDestroy: bank %u at %llx is still in use, %u mappings, connection %p, context phase %u",
               space->Bank, unit->Description.RegisterBase, space->Table.MappingCount,
-              (uint32_t)space->HasConnection, (uint32_t)space->ContextProgress);
+              (void*)space->Connection, (uint32_t)space->ContextProgress);
         __TableFailure(unit, "SMMU500SpaceDestroy", "live space destruction", OS_EBUSY);
         return;
     }
@@ -332,7 +332,7 @@ SMMU500MappingDestroy(
 
     // Once completion is unreliable the unit may still walk the table pages of
     // this mapping, whatever its phase, so they must never go back to the pool.
-    if (space->Unit->Base.CompletionUnreliable) {
+    if (DMAIOMMUUnitBaseIsUnreliable(&space->Unit->Base)) {
         ERROR("SMMU500MappingDestroy: mapping of bank %u at %llx is kept, unit completion is unreliable, phase %u",
               space->Bank, space->Unit->Description.RegisterBase, (uint32_t)mapping->Base.Phase);
         __TableFailure(space->Unit, "SMMU500MappingDestroy", "live mapping destruction", OS_EBUSY);

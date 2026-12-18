@@ -25,7 +25,7 @@
 #include <os/osdefs.h>
 #include <os/types/dma.h>
 #include <os/types/dma_attachment.h>
-#include <devicetree.h>
+#include <firmware/dt/devicetree.h>
 
 #include "description.h"
 

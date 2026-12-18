@@ -18,7 +18,7 @@
  * describes, decides which of them may be started, and adds those to the
  * shared boot unit list (memory/dma/iommu/boot-units.h), which starts them.
  * Answers the route questions of dma/iommu.h from the decoded IORT and the
- * unit states in that list. See docs/iommu-patch-4b.md (B2 and B3).
+ * unit states in that list.
  */
 
 #ifndef __ARM_SMMU_UNITS_H__
@@ -103,5 +103,30 @@ ArmSMMUUnitsResolvePci(
     _In_  uint32_t         segment,
     _In_  uint16_t         requesterId,
     _Out_ DMAIOMMURoute_t* routeOut);
+
+/**
+ * @brief Tells whether a named component may use direct DMA through the
+ * MMU-500 units its IORT mappings lead to, units that Vali does not start.
+ *
+ * Every unit the device maps stream IDs to must be an MMU-500 that is not
+ * started, and every one of those stream IDs must pass it untranslated
+ * (mmu500/firmware-state.h has the rule). A unit is read at most once per
+ * boot, at the first question that needs it, and its state is kept, also
+ * when it can't be used. The units are checked in the order of the IORT, and
+ * the first stream that fails ends the check. May block: the questions are
+ * serialized, and a unit is read inside the first one.
+ *
+ * Every answer is logged: one line per unit that passes, or one line that
+ * names the stream and the reason that fails. The first read of a unit is
+ * logged before its first register read and after its last.
+ *
+ * @param path Absolute ACPI path of the device, NUL terminated.
+ * @return OS_EOK when every stream passes untranslated. OS_EINVALPARAMS for a
+ *         NULL path. OS_EOOM when there was no memory to keep a unit's state.
+ *         OS_ENOTSUPPORTED otherwise.
+ */
+KERNELABI oserr_t KERNELAPI
+ArmSMMUUnitsCheckNamedComponent(
+    _In_ const char* path);
 
 #endif //!__ARM_SMMU_UNITS_H__

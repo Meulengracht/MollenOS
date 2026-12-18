@@ -75,7 +75,7 @@ __FinishSync(
 
     // A unit failed through the generic DMA layer can still finish cleanup,
     // so only abort here when completion itself became unreliable.
-    if (status != OS_EOK && unit->Base.CompletionUnreliable) {
+    if (status != OS_EOK && DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
         return OS_ECANCELLED;
     }
 
@@ -210,6 +210,9 @@ SMMU500SyncRun(
 // - Bits [7:6]:   SL0 starting walk level (2 - root level: 2 for level 0, 1 for level 1).
 // - Bits [5:0]:   T0SZ = 64 - InputBits (device input address width).
 // - Bits [11:8]:  Match the CPU pool's cache policy (write-back when cached).
+// T0SZ and SL0 together give the size of the root that CB_TTBR0 points to. A
+// level 1 start with 40 input bits reads a root of 2 joined pages, and with
+// 42 bits a root of 8 pages (see ArmSMMUStage2FormatGet).
 static uint32_t
 __BuildTranslationControl(
     _In_ SMMU500Unit_t* unit)
@@ -385,7 +388,7 @@ __PollBeforeDisable(
 
     if (status != OS_EOK) {
         WARNING("__PollBeforeDisable: cleanup on failed unit at %llx", unit->Description.RegisterBase);
-        if (unit->Base.CompletionUnreliable) {
+        if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base)) {
             return OS_ECANCELLED;
         }
     }

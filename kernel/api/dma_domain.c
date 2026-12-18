@@ -36,7 +36,6 @@
 
 #include "../memory/dma/domain.h"
 #include "../memory/dma/domain_layout.h"
-#include "../memory/dma/iommu-start.h"
 
 // Working memory of one DmaDomainCreate call. It is too large for the kernel
 // stack, so it is allocated for the call.

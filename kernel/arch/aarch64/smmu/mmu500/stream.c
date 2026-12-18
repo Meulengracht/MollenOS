@@ -157,7 +157,7 @@ SMMU500HardwareIDsPrepare(
         return OS_ENOTSUPPORTED;
     }
 
-    if (*connectionOut != NULL || space->HasConnection) {
+    if (*connectionOut != NULL || space->Connection != NULL) {
         WARNING("SMMU500HardwareIDsPrepare: bank %u at %llx already has a connection",
                 space->Bank, unit->Description.RegisterBase);
         return OS_EBUSY;
@@ -189,7 +189,7 @@ SMMU500HardwareIDsPrepare(
     connection->RouteCount = hardwareIDCount;
     __ReserveSlots(unit, connection, hardwareIDs);
 
-    space->HasConnection = true;
+    space->Connection = connection;
     *connectionOut = connection;
     TRACE("SMMU500HardwareIDsPrepare: reserved %u SIDs for bank %u", hardwareIDCount, space->Bank);
     return OS_EOK;
@@ -447,7 +447,7 @@ SMMU500HardwareIDsDestroy(
     SMMU500Unit_t*       unit = space->Unit;
     SMMU500Connection_t* connection = connectionContext;
 
-    if (unit->Base.CompletionUnreliable || connection->Space != space || !space->HasConnection ||
+    if (DMAIOMMUUnitBaseIsUnreliable(&unit->Base) || connection->Space != space || space->Connection != connection ||
         (connection->Phase != SMMU500ConnectionPrepared && connection->Phase != SMMU500ConnectionDisconnected)) {
         ERROR("SMMU500HardwareIDsDestroy: destroying a live or failed connection at %llx, phase %u",
               unit->Description.RegisterBase, (uint32_t)connection->Phase);
@@ -464,7 +464,7 @@ SMMU500HardwareIDsDestroy(
         memset(&unit->Slots[connection->Routes[index].Slot], 0, sizeof(*unit->Slots));
     }
 
-    space->HasConnection = false;
+    space->Connection = NULL;
     TRACE("SMMU500HardwareIDsDestroy: released %u routes for bank %u at %llx",
           connection->RouteCount, space->Bank, unit->Description.RegisterBase);
     kfree(connection);
