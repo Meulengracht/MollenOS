@@ -30,7 +30,7 @@
 #ifndef __ARM_SMMU500_REGISTERS_H__
 #define __ARM_SMMU500_REGISTERS_H__
 
-#include "../mmio.h"
+#include <arm64/mmio.h>
 #include <os/osdefs.h>
 
 // Global Register Space 0 (GR0) offsets, relative to the unit's register base.
@@ -180,8 +180,8 @@
 #define SMMU500_FSR_W1C             0x800001FEU
 
 // Host tests swap out MMIO reads, writes, and barriers at compile time for an
-// in-memory hardware model. Production builds call the shared SMMU helpers in
-// ../mmio.h directly without a runtime dispatch branch.
+// in-memory hardware model. Production builds call the shared MMIO helpers in
+// <arm64/mmio.h> directly without a runtime dispatch branch.
 #ifdef SMMU500_TEST
 uint32_t SMMU500TestRead32(uintptr_t base, unsigned int offset);
 uint64_t SMMU500TestRead64(uintptr_t base, unsigned int offset);
@@ -194,11 +194,11 @@ void SMMU500TestBarrier(void);
 #define __SMMU500Write64 SMMU500TestWrite64
 #define __SMMU500Barrier SMMU500TestBarrier
 #else
-#define __SMMU500Read32 __ArmSMMURead32
-#define __SMMU500Read64 __ArmSMMURead64
-#define __SMMU500Write32 __ArmSMMUWrite32
-#define __SMMU500Write64 __ArmSMMUWrite64
-#define __SMMU500Barrier __ArmSMMUBarrier
+#define __SMMU500Read32 Arm64MmioRead32
+#define __SMMU500Read64 Arm64MmioRead64
+#define __SMMU500Write32 Arm64MmioWrite32
+#define __SMMU500Write64 Arm64MmioWrite64
+#define __SMMU500Barrier Arm64MmioBarrier
 #endif
 
 #endif //!__ARM_SMMU500_REGISTERS_H__

@@ -323,6 +323,17 @@ CpuCoreId(
         _In_ SystemCpuCore_t* cpuCore);
 
 /**
+ * @brief Stores the hardware core ID inside a core record during startup.
+ *
+ * @param cpuCore Core to update. NULL does nothing.
+ * @param coreId  Hardware core ID to store.
+ */
+KERNELAPI void KERNELABI
+CpuCoreSetId(
+        _In_ SystemCpuCore_t* cpuCore,
+        _In_ uuid_t           coreId);
+
+/**
  * @brief Replaces the stored core state and its status bits.
  *
  * @param cpuCore Core to update. NULL does nothing.

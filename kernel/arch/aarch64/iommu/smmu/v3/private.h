@@ -35,8 +35,8 @@
 #include <ds/sparse_array.h>
 #include <stdatomic.h>
 
-#include "smmuv3.h"
-#include "../stage2-format.h"
+#include <arm64/smmuv3.h>
+#include <arm64/stage2-format.h>
 #include "registers.h"
 
 // Upper bound on Stream IDs attached in one connection call, keeping stack

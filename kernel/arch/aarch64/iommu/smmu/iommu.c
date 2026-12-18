@@ -36,7 +36,7 @@
 
 #if defined(VALI_ARM64_SMMU)
 #include <firmware/acpi/path.h>
-#include "../../acpi/iort.h"
+#include <arm64/iort.h>
 #include "units.h"
 #endif
 
@@ -192,4 +192,18 @@ ArchIommuResolveAcpiDevice(
     routeOut->Status = OS_ENOTSUPPORTED;
     return OS_EOK;
 #endif
+}
+
+oserr_t
+ArchIommuResolveDeviceTree(
+    _In_  uint32_t         phandle,
+    _Out_ DMAIOMMURoute_t* routeOut)
+{
+    if (routeOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    (void)phandle;
+    TRACE("ArchIommuResolveDeviceTree: phandle 0x%x has no Device Tree IOMMU in this build", phandle);
+    return OS_ENOTSUPPORTED;
 }

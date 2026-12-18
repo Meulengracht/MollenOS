@@ -31,8 +31,8 @@
 #include <ds/list.h>
 #include <stdatomic.h>
 
-#include "smmu500.h"
-#include "../stage2-format.h"
+#include <arm64/smmu500.h>
+#include <arm64/stage2-format.h>
 #include "registers.h"
 
 // Upper bound on context banks and stream match slots per controller, matching

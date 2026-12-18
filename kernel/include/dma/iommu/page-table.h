@@ -16,14 +16,14 @@
  *
  * IOMMU Page Table Builder Interface
  * Builds the page tables of one DMA address space for an IOMMU whose tables
- * are 4 KiB pages of 512 entries of 64 bits. Only the root may be larger: a
- * format can ask for a root of 2, 4, 8 or 16 pages placed one after the other.
- * The backend supplies the table format: the number of levels, the size of
- * the root and the bits of an entry. This code walks the
- * tables, reserves every table page a mapping may need before anything is
- * written, and writes and clears leaf entries so that an interrupted call can
- * be resumed. Each backend runs its own barriers and TLB invalidations around
- * these calls.
+ * are 4 KiB pages of 512 entries of 64 bits or 1024 entries of 32 bits. Only
+ * the root may be larger: a format can ask for a root of 2, 4, 8 or 16 pages
+ * placed one after the other. The backend supplies the table format: the
+ * number of levels, entry width, index bits per level, size of the root and the
+ * bits of an entry. This code walks the tables, reserves every table page a
+ * mapping may need before anything is written, and writes and clears leaf
+ * entries so that an interrupted call can be resumed. Each backend runs its
+ * own barriers and TLB invalidations around these calls.
  */
 
 #ifndef __DMA_IOMMU_PAGE_TABLE_H__
@@ -34,18 +34,22 @@
 #include <dma/iommu/backend.h>
 #include <dma/iommu/memory.h>
 
-// Geometry of every format. A table is one 4 KiB page holding 512 entries of
-// 64 bits. Each level of the walk takes 9 bits of the device address, and the
-// low 12 bits are the byte offset inside the mapped page.
-#define DMA_IOMMU_PAGE_SHIFT            12U
-#define DMA_IOMMU_PAGE_SIZE             4096U
-#define DMA_IOMMU_PAGE_TABLE_ENTRIES    512U
-#define DMA_IOMMU_PAGE_TABLE_LEVEL_BITS 9U
+// Default geometry for 64-bit formats, and the supported level-bit bounds.
+// 9 bits select 512 entries of 8 bytes per 4 KiB page. 10 bits select 1024
+// entries of 4 bytes per 4 KiB page.
+#define DMA_IOMMU_PAGE_SHIFT                12U
+#define DMA_IOMMU_PAGE_SIZE                 4096U
+#define DMA_IOMMU_PAGE_TABLE_ENTRIES        512U
+#define DMA_IOMMU_PAGE_TABLE_LEVEL_BITS     9U
+#define DMA_IOMMU_PAGE_TABLE_MIN_LEVEL_BITS 9U
+#define DMA_IOMMU_PAGE_TABLE_MAX_LEVEL_BITS 10U
+#define DMA_IOMMU_PAGE_TABLE_MAX_LEAF_SIZES 2U
 
-// The fewest and the most levels a format can have. 3 levels translate 39
-// bits of device address, 4 levels 48 bits, 5 levels 57 bits and 6 levels
-// all 64 bits.
-#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 3U
+// The fewest and the most levels a format can have. With 9 bits per level, 3
+// levels translate 39 bits of device address, 4 levels 48 bits, 5 levels 57
+// bits and 6 levels all 64 bits. With 10 bits per level, 2 levels translate
+// 32 bits (4 GiB).
+#define DMA_IOMMU_PAGE_TABLE_MIN_LEVELS 2U
 #define DMA_IOMMU_PAGE_TABLE_MAX_LEVELS 6U
 
 // The largest root a format can ask for, as a shift of the page count: a
@@ -61,21 +65,17 @@
  * @brief How one kind of IOMMU lays out its 4 KiB page tables.
  *
  * The builder does the walk and manages the table pages. The format decides
- * the bits of an entry. Levels counts the tables from the root to the leaf
- * table, 3 to 6. The root has depth 0 and the leaf table has depth Levels - 1.
- * The entry used at depth d is (address >> (12 + 9 * (Levels - 1 - d))) & 511.
- * So a 4-level walk indexes the root with address bits [47:39], and a 3-level
- * walk with bits [38:30].
+ * the entry width, bits per level and bits of an entry. Levels counts the
+ * tables from the root to the leaf table, 2 to 6. The root has depth 0 and the
+ * leaf table has depth Levels - 1. EntrySize is 8 bytes (or 0 for default 8)
+ * with LevelBits 9 (or 0 for default 9), or EntrySize 4 with LevelBits 10.
+ * The entry used at depth d is
+ * (address >> (12 + LevelBits * (Levels - 1 - d))) & ((1 << LevelBits) - 1).
  *
  * RootPageShift sets the size of the root, 0 to 4. The root is
  * 2^RootPageShift pages of 4 KiB placed one after the other, and the hardware
- * reads them as one table of 512 * 2^RootPageShift entries. The root index
- * then takes RootPageShift more address bits: the entry used at depth 0 is
- * (address >> (12 + 9 * (Levels - 1))) & (512 * 2^RootPageShift - 1). For
- * example, a 3-level walk with a root of 2 pages indexes the root with
- * address bits [39:30] and translates 40-bit addresses. Every table below
- * the root stays one page. A format that leaves RootPageShift at 0 has a
- * root of one page.
+ * reads them as one table of (1 << LevelBits) * 2^RootPageShift entries. The
+ * root index then takes RootPageShift more address bits.
  *
  * All callbacks are pure. They read no memory and keep no state.
  *
@@ -88,6 +88,12 @@
  * device writes memory) allows writes only, and DMABidirectional allows both.
  * kind decides the memory type of the page: cached normal memory for
  * DMAIOMMUPageRam, uncached device memory for DMAIOMMUPageDeviceRegister.
+ *
+ * LeafSizeCount and LeafSizes optionally name up to two larger contiguous
+ * page sizes (strictly descending powers of two, between 8 KiB and one full
+ * leaf table). When LeafSizeCount is nonzero, EncodeLeafSized is required and
+ * receives the chosen hint size for aligned contiguous runs within an extent,
+ * or DMA_IOMMU_PAGE_SIZE otherwise. Every 4 KiB leaf entry is still written.
  *
  * IsTable returns true when entry, found at depth level, links a next table.
  * GetAddress returns the physical address of the table that entry links.
@@ -102,6 +108,12 @@ typedef struct DMAIOMMUPageTableFormat {
     bool         (*IsTable)(uint64_t entry, unsigned int level);
     uint64_t     (*GetAddress)(uint64_t entry);
     unsigned int RootPageShift;
+    uint32_t     EntrySize;
+    uint32_t     LevelBits;
+    uint32_t     LeafSizeCount;
+    uint64_t     LeafSizes[DMA_IOMMU_PAGE_TABLE_MAX_LEAF_SIZES];
+    uint64_t     (*EncodeLeafSized)(uint64_t pageAddress, uint64_t pageSize,
+                                    enum DMADirection direction, enum DMAIOMMUPageKind kind);
 } DMAIOMMUPageTableFormat_t;
 
 /**
@@ -134,8 +146,8 @@ typedef struct DMAIOMMUPageTableFormat {
  * - the whole zeroed root (4 KiB << RootPageShift, in one call), when
  *   DMAIOMMUPageTableCreate succeeds,
  * - a zeroed table page (4 KiB), just before it is linked,
- * - the parent entry that links that table page (8 bytes),
- * - each leaf entry that is written or cleared (8 bytes).
+ * - the parent entry that links that table page (entrySize bytes),
+ * - each leaf entry that is written or cleared (entrySize bytes).
  * Flush must write those bytes from the CPU caches to memory before it
  * returns. It has no return value, so it must not fail. With Flush set to
  * NULL, the builder writes the same entries and calls Barrier at the same
@@ -198,13 +210,13 @@ typedef oserr_t (*DMAIOMMUPageTablePoll_t)(void* context);
  * @brief Allocates the root table of a new DMA address space.
  *
  * Hold the unit mutex. Pass a zeroed table and a unit whose Format, limits and
- * hooks are set. The format must have 3 to 6 levels, a RootPageShift of 0 to
- * DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT and all four callbacks. The walk
- * must also cover the unit's AddressLimit. A walk with Levels levels
- * translates 12 + 9 * Levels + RootPageShift address bits (with a one-page
- * root: 39 for 3 levels, 48 for 4, 57 for 5, and every 64-bit address for 6),
- * so AddressLimit may be at most 2^(12 + 9 * Levels + RootPageShift) - 1. A
- * higher limit would let two device addresses use the same entries.
+ * hooks are set. The format must have 2 to 6 levels, a RootPageShift of 0 to
+ * DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT, valid EntrySize and LevelBits
+ * values and all required callbacks. The walk must also cover the unit's
+ * AddressLimit. A walk with Levels levels translates
+ * 12 + LevelBits * Levels + RootPageShift address bits, so AddressLimit may
+ * be at most 2^(12 + LevelBits * Levels + RootPageShift) - 1. A higher limit
+ * would let two device addresses use the same entries.
  *
  * The root is allocated from the table memory pool as one block of
  * 4 KiB << RootPageShift bytes, and its physical address is aligned to that

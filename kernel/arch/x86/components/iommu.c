@@ -64,3 +64,17 @@ ArchIommuResolveAcpiDevice(
     routeOut->AddressLimit = UINT64_MAX;
     return OS_EOK;
 }
+
+oserr_t
+ArchIommuResolveDeviceTree(
+    _In_  uint32_t         phandle,
+    _Out_ DMAIOMMURoute_t* routeOut)
+{
+    if (routeOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    (void)phandle;
+    TRACE("ArchIommuResolveDeviceTree: phandle 0x%x has no IOMMU support on x86", phandle);
+    return OS_ENOTSUPPORTED;
+}

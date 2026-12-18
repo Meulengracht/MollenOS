@@ -25,6 +25,7 @@
 #define __DMA_IOMMU_H__
 
 #include <os/osdefs.h>
+#include <os/types/dma.h>
 #include <os/types/firmware.h>
 
 // Private to the DMA layer, see <dma/iommu/backend.h>.
@@ -41,19 +42,20 @@ struct DMAIOMMUFault;
 #define DMA_IOMMU_START_TIMEOUT_NS (10ULL * NSEC_PER_SEC)
 
 /**
- * @brief The started IOMMU unit that translates the DMA of one PCI function.
+ * @brief The started IOMMU unit that translates the DMA of one requester.
  *
  * Unit stays valid until shutdown, because a started unit is never destroyed.
- * HardwareID is the ID that the unit sees on the function's DMA requests. On
- * Arm it is the stream ID that the IORT maps the PCI requester ID to. Where
- * the unit sees the PCI requester ID itself, it is that ID.
- * AddressLimit is the highest device address (inclusive) that both the unit
- * and the firmware route accept for this function.
+ * HardwareID is the ID that the unit sees on the requester's DMA traffic. On
+ * Arm it is the stream ID that the IORT maps the PCI requester ID to, or zero
+ * on a BCM2712 unit. AddressLimit is the highest device address (inclusive)
+ * that both the unit and the firmware route accept. CachePolicy tells whether
+ * CPU cache maintenance is needed around DMA.
  */
 typedef struct DMAIOMMURoute {
-    struct DMAIOMMUUnit* Unit;
-    uint32_t             HardwareID;
-    uint64_t             AddressLimit;
+    struct DMAIOMMUUnit*      Unit;
+    uint32_t                  HardwareID;
+    uint64_t                  AddressLimit;
+    enum SHMDeviceCachePolicy CachePolicy;
 } DMAIOMMURoute_t;
 
 /**
@@ -92,6 +94,23 @@ KERNELABI oserr_t KERNELAPI
 ArchIommuResolvePci(
     _In_  uint32_t         segment,
     _In_  uint16_t         requesterId,
+    _Out_ DMAIOMMURoute_t* routeOut);
+
+/**
+ * @brief Finds the started IOMMU unit that translates a Device Tree node.
+ *
+ * Never blocks. Call DMAIOMMUStartWait first, or a unit that is still
+ * starting is reported as not started.
+ *
+ * @param phandle  Valid Device Tree phandle of the consumer node.
+ * @param routeOut Receives the route and cache policy on success.
+ * @return OS_EOK on success, OS_EINVALPARAMS if phandle or routeOut is invalid,
+ *         OS_ENOENT if no IOMMU translates the node, or OS_ENOTSUPPORTED if the
+ *         unit is not started or Device Tree IOMMUs are not supported.
+ */
+KERNELABI oserr_t KERNELAPI
+ArchIommuResolveDeviceTree(
+    _In_  uint32_t         phandle,
     _Out_ DMAIOMMURoute_t* routeOut);
 
 /**

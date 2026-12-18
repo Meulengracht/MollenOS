@@ -31,12 +31,13 @@
 #include <mutex.h>
 #include <string.h>
 
-#include "../../acpi/iort.h"
-#include "../../common/device.h"
-#include "discovery-private.h"
-#include "mmu500/fwstate.h"
+#include <arm64/iort.h>
+#include <arm64/memory.h>
+#include <arm64/smmu-discovery.h>
+#include <arm64/smmu-table.h>
+#include <arm64/smmu500-fwstate.h>
+#include <arm64/smmuv3.h>
 #include "units.h"
-#include "v3/smmuv3.h"
 
 // Boot unit list index of a discovery table unit that was not added to the
 // list: a start rule failed, probing failed or adding failed. The unit stays
@@ -381,6 +382,7 @@ ArmSMMUUnitsResolvePci(
     routeOut->Unit = backend;
     routeOut->HardwareID = route.Requesters[0];
     routeOut->AddressLimit = route.AddressLimit < unitLimit ? route.AddressLimit : unitLimit;
+    routeOut->CachePolicy = route.CachePolicy;
     return OS_EOK;
 }
 

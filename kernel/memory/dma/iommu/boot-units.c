@@ -21,8 +21,10 @@
  * start.c.
  */
 
+#include <component/timer.h>
 #include <debug.h>
 #include <dma/iommu/boot-units.h>
+#include <scheduler.h>
 #include <stdatomic.h>
 #include <threading.h>
 

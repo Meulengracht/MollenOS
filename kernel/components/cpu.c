@@ -464,6 +464,17 @@ CpuCoreId(
 }
 
 void
+CpuCoreSetId(
+        _In_ SystemCpuCore_t* cpuCore,
+        _In_ uuid_t           coreId)
+{
+    if (!cpuCore) {
+        return;
+    }
+    cpuCore->Id = coreId;
+}
+
+void
 CpuCoreSetState(
         _In_ SystemCpuCore_t* cpuCore,
         _In_ SystemCpuState_t cpuState)

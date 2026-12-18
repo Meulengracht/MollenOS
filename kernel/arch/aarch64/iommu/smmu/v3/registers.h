@@ -29,7 +29,7 @@
 #ifndef __ARM_SMMUV3_REGISTERS_H__
 #define __ARM_SMMUV3_REGISTERS_H__
 
-#include "../mmio.h"
+#include <arm64/mmio.h>
 #include <os/osdefs.h>
 
 // Total MMIO register window size across Page 0 and Page 1 (128 KiB).
@@ -186,7 +186,7 @@
 
 // Host unit tests compile with SMMUV3_TEST to redirect MMIO reads, writes, and
 // memory barriers to an in-memory software register model. Production kernel
-// builds have no runtime dispatch and call the shared MMIO helpers in ../mmio.h.
+// builds have no runtime dispatch and call the shared MMIO helpers in <arm64/mmio.h>.
 #ifdef SMMUV3_TEST
 uint32_t SMMUv3TestRead32(uintptr_t base, unsigned int offset);
 void SMMUv3TestWrite32(uintptr_t base, unsigned int offset, uint32_t value);
@@ -197,10 +197,10 @@ void SMMUv3TestBarrier(void);
 #define __SMMUv3Write64 SMMUv3TestWrite64
 #define __SMMUv3Barrier SMMUv3TestBarrier
 #else
-#define __SMMUv3Read32 __ArmSMMURead32
-#define __SMMUv3Write32 __ArmSMMUWrite32
-#define __SMMUv3Write64 __ArmSMMUWrite64
-#define __SMMUv3Barrier __ArmSMMUBarrier
+#define __SMMUv3Read32 Arm64MmioRead32
+#define __SMMUv3Write32 Arm64MmioWrite32
+#define __SMMUv3Write64 Arm64MmioWrite64
+#define __SMMUv3Barrier Arm64MmioBarrier
 #endif
 
 #endif //!__ARM_SMMUV3_REGISTERS_H__

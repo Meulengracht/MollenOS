@@ -21,7 +21,7 @@
  * This file has no write.
  */
 
-#include "fwstate.h"
+#include <arm64/smmu500-fwstate.h>
 #include "registers.h"
 #include <string.h>
 
