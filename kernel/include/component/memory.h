@@ -252,6 +252,9 @@ SystemMemoryInitializeDeviceRegion(
  * @brief Allocate contiguous pages from the reserved device memory pool.
  *
  * Rounds length up to whole BlockSize pages and fills allocation on success.
+ * Requests of 1 MiB or more are taken from the high end of the pool and
+ * smaller requests from the low end so large contiguous buffers stay apart
+ * from small driver allocations.
  *
  * @param systemMemory Memory component with an initialized device pool.
  * @param length       Requested byte count.

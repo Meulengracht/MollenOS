@@ -21,7 +21,7 @@
  */
 
 #include "discovery-private.h"
-#include "../acpi/iort.h"
+#include "../../acpi/iort.h"
 #include <debug.h>
 #include <heap.h>
 #include <string.h>

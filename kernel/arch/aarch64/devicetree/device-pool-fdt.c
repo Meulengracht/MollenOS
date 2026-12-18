@@ -754,8 +754,10 @@ Arm64FindDevicePool(
         status = SystemMemoryFitDeviceRegionInRanges(
             boot, size, alignment, g_scan.Common, g_scan.Count, &pool.Base, &pool.Length
         );
-        if (status != OS_EOK) {
+        if (status == OS_ENOENT) {
             g_scan.Reason = "no RAM reachable by every DMA route fits the pool";
+        } else if (status != OS_EOK) {
+            g_scan.Reason = "the pool search failed";
         }
     }
 

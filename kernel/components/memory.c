@@ -24,6 +24,12 @@
 #include <component/memory.h>
 #include <string.h>
 
+// Allocations of at least 1 MiB are taken from the high end of the device
+// pool, while smaller buffers (rings, descriptors, bounce buffers) are taken
+// from the low end. Keeping large runs away from small driver churn reduces
+// fragmentation for scanout images, GPU page tables and IOMMU table arenas.
+#define __DEVICE_LARGE_ALLOCATION_BYTES 0x100000U
+
 void
 SystemMemoryConstruct(
     _In_ SystemMemory_t* systemMemory,
@@ -253,13 +259,23 @@ SystemMemoryAllocateDevice(
     }
     
     SpinlockAcquireIrq(&region->Lock);
-    status = MemoryStackPopContiguous(
-        &region->Stack,
-        length,
-        alignment,
-        boundary,
-        &base
-    );
+    if (length >= __DEVICE_LARGE_ALLOCATION_BYTES) {
+        status = MemoryStackPopContiguousHigh(
+            &region->Stack,
+            length,
+            alignment,
+            boundary,
+            &base
+        );
+    } else {
+        status = MemoryStackPopContiguous(
+            &region->Stack,
+            length,
+            alignment,
+            boundary,
+            &base
+        );
+    }
     SpinlockReleaseIrq(&region->Lock);
     if (status != OS_EOK) {
         return status;

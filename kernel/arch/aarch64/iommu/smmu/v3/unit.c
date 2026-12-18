@@ -22,7 +22,7 @@
  */
 
 #include "private.h"
-#include "../../common/device.h"
+#include "../../../common/device.h"
 #include <debug.h>
 #include <heap.h>
 #include <limits.h>

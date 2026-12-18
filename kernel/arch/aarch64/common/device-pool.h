@@ -32,6 +32,10 @@
  * mapped with CPU caching. Later, MmuGetDevicePool and Arm64SelectedDevicePool
  * both read this saved result.
  *
+ * A pool the boot loader marked in the memory map (VBootMemoryType_DevicePool)
+ * is used with its own length when it fits the placement rules. Otherwise the
+ * pool gets the size of Arm64PlatformDevicePoolSize (platform.h).
+ *
  * Logging is not available yet when this runs. If selection fails, this saves
  * the error and failure reason so MmuGetDevicePool can print them once logging
  * is up.

@@ -34,4 +34,25 @@ __EXTERN oserr_t
 Arm64PlatformInterruptInitialize(
     _In_ uint32_t interruptCount);
 
+/**
+ * @brief Return the size of the device pool that the kernel sets aside.
+ *
+ * The device pool is uncached RAM from which drivers get physically
+ * contiguous memory that their devices can reach. Each platform gives its own
+ * size, and the build selects the file that answers. The generic platform
+ * (common/device-pool-size.c) answers 16 MiB. The Raspberry Pi platform
+ * (rpi/device-pool-size.c) answers 48 MiB.
+ *
+ * The size is only used when the boot loader marked no pool of its own
+ * (VBootMemoryType_DevicePool). A pool the loader marked keeps its own length.
+ *
+ * Called by Arm64PrepareDevicePool on the boot CPU before the MMU and logging
+ * are up, so it must only return a constant.
+ *
+ * @return Pool size in bytes. Nonzero and a whole number of 2 MiB
+ *         ARM64_BLOCK_SIZE blocks.
+ */
+__EXTERN size_t
+Arm64PlatformDevicePoolSize(void);
+
 #endif

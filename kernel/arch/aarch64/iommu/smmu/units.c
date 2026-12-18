@@ -31,8 +31,8 @@
 #include <mutex.h>
 #include <string.h>
 
-#include "../acpi/iort.h"
-#include "../common/device.h"
+#include "../../acpi/iort.h"
+#include "../../common/device.h"
 #include "discovery-private.h"
 #include "mmu500/fwstate.h"
 #include "units.h"

@@ -37,22 +37,21 @@ set (AARCH64_SOURCES
 
     devicetree/gic-interrupt.c
 
-    smmu/discovery.c
-    smmu/iommu.c
-    smmu/stage2-format.c
-    smmu/v3/unit.c
-    smmu/v3/queue.c
-    smmu/v3/fault.c
-    smmu/v3/table.c
-    smmu/v3/stream.c
-    smmu/mmu500/unit.c
-    smmu/mmu500/context.c
-    smmu/mmu500/fault.c
-    smmu/mmu500/table.c
-    smmu/mmu500/stream.c
-    smmu/devicetree.c
-    smmu/devicetree-route.c
-    smmu/devicetree-unit.c
+    iommu/smmu/discovery.c
+    iommu/smmu/stage2-format.c
+    iommu/smmu/v3/unit.c
+    iommu/smmu/v3/queue.c
+    iommu/smmu/v3/fault.c
+    iommu/smmu/v3/table.c
+    iommu/smmu/v3/stream.c
+    iommu/smmu/mmu500/unit.c
+    iommu/smmu/mmu500/context.c
+    iommu/smmu/mmu500/fault.c
+    iommu/smmu/mmu500/table.c
+    iommu/smmu/mmu500/stream.c
+    iommu/smmu/devicetree/discover.c
+    iommu/smmu/devicetree/route.c
+    iommu/smmu/devicetree/unit.c
 )
 
 # RPi uses device-tree discovery and adds its SoC interrupt controllers. The
@@ -68,7 +67,10 @@ if (VALI_PLATFORM STREQUAL "rpi")
         rpi/mip-firmware.c
         rpi/bcm2711-msi.c
         rpi/bcm2711-msi-firmware.c
+        rpi/brcm-l2.c
+        rpi/brcm-l2-firmware.c
         rpi/power.c
+        rpi/device-pool-size.c
     )
 else ()
     # Only generic builds have interrupt table slots for LPIs (arch.h), so the
@@ -76,7 +78,8 @@ else ()
     # The ITS units raise LPIs, so they are built next to them. RPi builds
     # have no ITS.
     list (APPEND AARCH64_SOURCES common/platform.c common/power-psci.c common/gicv3-lpi.c
-        common/its.c common/its-commands.c common/its-device.c)
+        common/its.c common/its-commands.c common/its-device.c common/device-pool-size.c
+        iommu/smmu/iommu.c)
 endif ()
 
 if (VALI_BUILD_FEATURE_ACPI)
@@ -93,7 +96,7 @@ if (VALI_BUILD_FEATURE_ACPI)
         acpi/its-pci.c
         acpi/pci-dma.c
         
-        smmu/iort.c
+        iommu/smmu/iort.c
     )
 endif ()
 
@@ -116,7 +119,7 @@ if (VALI_PLATFORM STREQUAL "generic" AND VALI_BUILD_FEATURE_ACPI)
     set (VALI_ARM64_SMMU_NORMAL_BOOT ON)
     # The read-only check of an MMU-500 that is not started (D20 of
     # docs/acpi-device-bus-design.md) answers for units.c only.
-    list(APPEND AARCH64_SOURCES smmu/units.c smmu/mmu500/firmware-state.c)
+    list(APPEND AARCH64_SOURCES iommu/smmu/units.c iommu/smmu/mmu500/fwstate.c)
 endif ()
 
 add_kernel_library(vali-aarch64 "" ${AARCH64_SOURCES})

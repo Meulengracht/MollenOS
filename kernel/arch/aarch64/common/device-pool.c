@@ -18,6 +18,7 @@
  */
 
 #include "device-pool.h"
+#include "platform.h"
 #include "private.h"
 #include "../devicetree/device-pool-fdt.h"
 #include <debug.h>
@@ -68,14 +69,16 @@ static const struct __AcpiPoolStep g_acpiPoolSteps[] = {
     { ARM64_MEMORY_MASK_32,  DevicePoolBelow4GiB }
 };
 
-// Finds the free RAM entry with the lowest address that holds the pool, so a
-// pool above 4 GiB stays as low as it can. The entries are tried from the
-// lowest base upwards, and the shared search is asked for a fit inside each
-// one in turn. Within the entry it still takes the highest fit. The memory
-// map must have passed Arm64ValidateBootMemory, so no entry wraps around.
+// Finds the free RAM entry with the lowest address that holds a pool of
+// poolSize bytes, so a pool above 4 GiB stays as low as it can. The entries
+// are tried from the lowest base upwards, and the shared search is asked for
+// a fit inside each one in turn. Within the entry it still takes the highest
+// fit. The memory map must have passed Arm64ValidateBootMemory, so no entry
+// wraps around.
 static oserr_t
 __FitLowestEntry(
     _In_    const struct VBoot*   boot,
+    _In_    size_t                poolSize,
     _InOut_ PlatformDevicePool_t* pool)
 {
     const struct VBootMemoryEntry* entries = (const void*)(uintptr_t)boot->Memory.Entries;
@@ -109,7 +112,7 @@ __FitLowestEntry(
         range.Limit = next->PhysicalBase + next->Length - 1;
         status = SystemMemoryFitDeviceRegionInRanges(
             boot,
-            ARM64_DEVICE_POOL_SIZE,
+            poolSize,
             ARM64_BLOCK_SIZE,
             &range,
             1,
@@ -124,11 +127,13 @@ __FitLowestEntry(
     }
 }
 
-// Tries the ACPI placement in order: the steps of g_acpiPoolSteps, then the
-// lowest free RAM entry that fits. On failure, reason names all of them.
+// Tries the ACPI placement of a pool of poolSize bytes in order: the steps of
+// g_acpiPoolSteps, then the lowest free RAM entry that fits. On failure,
+// reason names all of them.
 static oserr_t
 __FitAcpiPool(
     _In_    const struct VBoot*   boot,
+    _In_    size_t                poolSize,
     _InOut_ PlatformDevicePool_t* pool)
 {
     oserr_t status;
@@ -138,7 +143,7 @@ __FitAcpiPool(
 
         status = SystemMemoryFitDeviceRegion(
             boot,
-            ARM64_DEVICE_POOL_SIZE,
+            poolSize,
             step->Limit,
             ARM64_BLOCK_SIZE,
             &pool->Base,
@@ -154,7 +159,7 @@ __FitAcpiPool(
         }
     }
 
-    status = __FitLowestEntry(boot, pool);
+    status = __FitLowestEntry(boot, poolSize, pool);
     if (status == OS_EOK) {
         g_poolPlacement = DevicePoolLowestRam;
         return OS_EOK;
@@ -194,6 +199,7 @@ Arm64PrepareDevicePool(
     // ARM64 devices are often non-coherent with CPU caches, so the pool is
     // always mapped as uncached Normal RAM.
     PlatformDevicePool_t pool = { .Cached = false };
+    size_t               poolSize;
 
     g_pool = pool;
     g_poolReason = "";
@@ -205,10 +211,14 @@ Arm64PrepareDevicePool(
         return g_poolStatus;
     }
 
+    // The platform gives the size. A pool the boot loader marked in the
+    // memory map is still taken first, with its own length.
+    poolSize = Arm64PlatformDevicePoolSize();
+
 #if defined(__OSCONFIG_DEVICETREE_SUPPORT)
     g_poolStatus = Arm64FindDevicePool(
         boot,
-        ARM64_DEVICE_POOL_SIZE,
+        poolSize,
         ARM64_BLOCK_SIZE,
         &pool,
         &g_poolReason,
@@ -219,7 +229,7 @@ Arm64PrepareDevicePool(
     }
 #else
     // ACPI platforms give no DMA windows, see g_acpiPoolSteps.
-    g_poolStatus = __FitAcpiPool(boot, &pool);
+    g_poolStatus = __FitAcpiPool(boot, poolSize, &pool);
 #endif
     if (g_poolStatus != OS_EOK) {
         g_poolPlacement = DevicePoolNotPlaced;

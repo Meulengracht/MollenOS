@@ -36,7 +36,7 @@
 
 #if defined(VALI_ARM64_SMMU)
 #include <firmware/acpi/path.h>
-#include "../acpi/iort.h"
+#include "../../acpi/iort.h"
 #include "units.h"
 #endif
 

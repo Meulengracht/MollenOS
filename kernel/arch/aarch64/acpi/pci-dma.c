@@ -22,7 +22,7 @@
 
 #include "iort.h"
 #include "tables.h"
-#include "../smmu/units.h"
+#include "../iommu/smmu/units.h"
 
 // Reads the address limit and the kind of DMA of the root of a segment from
 // the ACPI tables. Direct DMA is used when the IORT allows it. Translated DMA

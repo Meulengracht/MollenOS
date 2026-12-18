@@ -26,8 +26,8 @@
 #include <string.h>
 
 #include "private.h"
-#include "../../common/private.h"
-#include "../../devicetree/gic-interrupt.h"
+#include "../../../common/private.h"
+#include "../../../devicetree/gic-interrupt.h"
 
 // SMMUv3 controllers expose two back-to-back 64 KiB register pages (Page 0 and
 // Page 1), totaling 128 KiB.

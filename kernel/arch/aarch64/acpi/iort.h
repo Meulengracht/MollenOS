@@ -21,7 +21,7 @@
 #include <os/osdefs.h>
 #include <os/types/dma.h>
 
-#include "../smmu/description.h"
+#include "../iommu/smmu/description.h"
 #include "../common/its.h"
 
 /**
