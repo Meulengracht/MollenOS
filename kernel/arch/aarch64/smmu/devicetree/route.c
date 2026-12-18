@@ -23,7 +23,7 @@
 #include <fdt/reader.h>
 #include <string.h>
 
-#include "devicetree-private.h"
+#include "private.h"
 
 // Reads a cell-count property (#address-cells or #size-cells) that tells how
 // many 32-bit integers encode an address or length, falling back to

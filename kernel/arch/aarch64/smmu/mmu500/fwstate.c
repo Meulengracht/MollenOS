@@ -15,13 +15,13 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The read-only check of an MMU-500 that Vali does not start
- * (docs/acpi-device-bus-design.md, D20). See firmware-state.h for the rule.
+ * (docs/acpi-device-bus-design.md, D20). See fwstate.h for the rule.
  * Every register access goes through the read macros of registers.h, so the
  * host tests run this file against a register model that counts writes.
  * This file has no write.
  */
 
-#include "firmware-state.h"
+#include "fwstate.h"
 #include "registers.h"
 #include <string.h>
 

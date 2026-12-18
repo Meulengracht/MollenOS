@@ -182,6 +182,27 @@ __AppendInterruptController(
     *link = controller;
 }
 
+// Copies the first system line and the line count of a controller. Returns 0
+// for message and local controllers, which own no lines.
+static int
+__GetLineRange(
+    _In_  const SystemInterruptController_t* controller,
+    _Out_ int*                               firstLineOut,
+    _Out_ int*                               lineCountOut)
+{
+    if (controller->Type == SystemInterruptControllerLine) {
+        *firstLineOut = controller->Line.InterruptLineBase;
+        *lineCountOut = controller->Line.NumberOfInterruptLines;
+        return 1;
+    }
+    if (controller->Type == SystemInterruptControllerCascade) {
+        *firstLineOut = controller->Cascade.InterruptLineBase;
+        *lineCountOut = controller->Cascade.NumberOfInterruptLines;
+        return 1;
+    }
+    return 0;
+}
+
 oserr_t
 CreateInterruptController(
     _In_ uuid_t    id,
@@ -219,6 +240,117 @@ CreateInterruptController(
     SpinlockAcquireIrq(&g_controllerLock);
     __AppendInterruptController(controller);
     SpinlockReleaseIrq(&g_controllerLock);
+    return OS_EOK;
+}
+
+// Checks a new cascade controller against every controller that owns lines.
+// A Device Tree line identity finds a cascade controller by its ID, so no
+// other line or cascade controller may have it. No two controllers may own
+// the same system line. Returns OS_EEXISTS or OS_EBUSY and copies the ID of
+// the controller in the way to conflictOut. Must be called with
+// g_controllerLock held.
+static oserr_t
+__CheckCascadeConflicts(
+    _In_  const SystemInterruptController_t* cascade,
+    _Out_ uuid_t*                            conflictOut)
+{
+    SystemInterruptController_t* controller;
+    int                          cascadeFirst = cascade->Cascade.InterruptLineBase;
+    int                          cascadeLast = cascadeFirst + cascade->Cascade.NumberOfInterruptLines - 1;
+    int                          first;
+    int                          count;
+
+    for (controller = GetMachine()->InterruptController; controller != NULL; controller = controller->Link) {
+        if (!__GetLineRange(controller, &first, &count)) {
+            continue;
+        }
+
+        if (controller->Id == cascade->Id) {
+            *conflictOut = controller->Id;
+            return OS_EEXISTS;
+        }
+
+        // Both ranges were checked when they were created, so their last
+        // lines fit in an int.
+        if (first <= cascadeLast && cascadeFirst <= first + count - 1) {
+            *conflictOut = controller->Id;
+            return OS_EBUSY;
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+CreateInterruptCascadeController(
+    _In_ uuid_t                                   id,
+    _In_ int                                      interruptLineBase,
+    _In_ int                                      numberOfInterrupts,
+    _In_ const struct InterruptCascadeOperations* operations,
+    _In_ void*                                    context)
+{
+    SystemInterruptController_t* controller;
+    uuid_t                       conflict = UUID_INVALID;
+    oserr_t                      status;
+
+    TRACE("CreateInterruptCascadeController(id=%u, line=%d, count=%d)",
+          id, interruptLineBase, numberOfInterrupts);
+    if (InterruptGetActiveStatus()) {
+        WARNING("CreateInterruptCascadeController: controller %u is created in interrupt context", id);
+        return OS_EINVALPARAMS;
+    }
+
+    // A device tree phandle is never zero, and Device Tree line identities
+    // with controller zero are refused.
+    if (id == UUID_INVALID) {
+        WARNING("CreateInterruptCascadeController: controller ID 0 is invalid");
+        return OS_EINVALPARAMS;
+    }
+
+    if (interruptLineBase < 0 || numberOfInterrupts <= 0 ||
+        numberOfInterrupts - 1 > INT_MAX - interruptLineBase) {
+        WARNING("CreateInterruptCascadeController: controller %u has invalid line range %d, count %d",
+                id, interruptLineBase, numberOfInterrupts);
+        return OS_EINVALPARAMS;
+    }
+
+    if (operations == NULL || operations->Resolve == NULL ||
+        operations->SetEnabled == NULL || operations->Release == NULL) {
+        WARNING("CreateInterruptCascadeController: controller %u is missing an operation", id);
+        return OS_EINVALPARAMS;
+    }
+
+    controller = kmalloc(sizeof(*controller));
+    if (controller == NULL) {
+        ERROR("CreateInterruptCascadeController: allocation failed for controller %u", id);
+        return OS_EOOM;
+    }
+    memset(controller, 0, sizeof(*controller));
+    controller->Id = id;
+    controller->Type = SystemInterruptControllerCascade;
+    controller->Cascade.InterruptLineBase = interruptLineBase;
+    controller->Cascade.NumberOfInterruptLines = numberOfInterrupts;
+    controller->Cascade.Operations = *operations;
+    controller->Cascade.Context = context;
+
+    SpinlockAcquireIrq(&g_controllerLock);
+    status = __CheckCascadeConflicts(controller, &conflict);
+    if (status == OS_EOK) {
+        __AppendInterruptController(controller);
+    }
+    SpinlockReleaseIrq(&g_controllerLock);
+
+    if (status != OS_EOK) {
+        if (status == OS_EEXISTS) {
+            WARNING("CreateInterruptCascadeController: controller %u exists already", id);
+        } else {
+            WARNING("CreateInterruptCascadeController: lines %d to %d of controller %u are owned by controller %u",
+                    interruptLineBase, interruptLineBase + numberOfInterrupts - 1, id, conflict);
+        }
+        kfree(controller);
+        return status;
+    }
+    TRACE("CreateInterruptCascadeController: controller %u owns lines %d to %d",
+          id, interruptLineBase, interruptLineBase + numberOfInterrupts - 1);
     return OS_EOK;
 }
 
@@ -299,12 +431,14 @@ GetPinOffsetByLine(
     _In_ int interruptLine)
 {
     SystemInterruptController_t* controller;
+    int                          first;
+    int                          count;
 
     controller = GetInterruptControllerByLine(interruptLine);
-    if (controller == NULL) {
+    if (controller == NULL || !__GetLineRange(controller, &first, &count)) {
         return INTERRUPT_NONE;
     }
-    return interruptLine - controller->Line.InterruptLineBase;
+    return interruptLine - first;
 }
 
 SystemInterruptController_t*
@@ -312,6 +446,8 @@ GetInterruptControllerByLine(
     _In_ int interruptLine)
 {
     SystemInterruptController_t* controller;
+    int                          first;
+    int                          count;
 
     if (interruptLine < 0) {
         return NULL;
@@ -320,15 +456,14 @@ GetInterruptControllerByLine(
     SpinlockAcquireIrq(&g_controllerLock);
     for (controller = GetMachine()->InterruptController; controller != NULL; controller = controller->Link) {
 
-        // Only line controllers can own a system interrupt line.
-        if (controller->Type != SystemInterruptControllerLine) {
+        // Only line and cascade controllers can own a system interrupt line.
+        if (!__GetLineRange(controller, &first, &count)) {
             continue;
         }
 
         // Subtract only after the lower-bound check to avoid overflowing the
         // exclusive upper bound when the last supported line is INT_MAX.
-        if (interruptLine >= controller->Line.InterruptLineBase &&
-            (interruptLine - controller->Line.InterruptLineBase) < controller->Line.NumberOfInterruptLines) {
+        if (interruptLine >= first && (interruptLine - first) < count) {
             break;
         }
     }
@@ -572,17 +707,35 @@ InterruptMessageControllerResolve(
     return OS_ENOTSUPPORTED;
 }
 
-oserr_t
-InterruptLineSourceValidate(
+static SystemInterruptController_t*
+__FindCascadeController(
+    _In_ uuid_t id)
+{
+    SystemInterruptController_t* controller;
+
+    SpinlockAcquireIrq(&g_controllerLock);
+    for (controller = GetMachine()->InterruptController; controller != NULL; controller = controller->Link) {
+        if (controller->Type == SystemInterruptControllerCascade && controller->Id == id) {
+            break;
+        }
+    }
+    SpinlockReleaseIrq(&g_controllerLock);
+    return controller;
+}
+
+// Checks a system line against the line controller the caller named. The
+// architecture decides which lines can be fixed device sources.
+static oserr_t
+__ValidateLineControllerLine(
     _In_ uuid_t controllerId,
     _In_ int    line)
 {
     SystemInterruptController_t* controller;
     oserr_t                      status;
 
-    // The architecture decides which lines can be fixed device sources. Repeat
-    // the check at allocation: callers can submit a resolved line directly,
-    // and a controller's registered range can include CPU-local lines.
+    // Repeat the architecture check at allocation: callers can submit a
+    // resolved line directly, and a controller's registered range can include
+    // CPU-local lines.
     status = InterruptValidateFixedLine(line);
     if (status != OS_EOK) {
         WARNING("InterruptLineSourceValidate: line %d cannot be a fixed device line: %u", line, status);
@@ -590,12 +743,56 @@ InterruptLineSourceValidate(
     }
 
     // Allocation already has a kernel identity. Do not reinterpret it as a
-    // firmware identity or silently substitute another controller for this line.
+    // firmware identity or silently substitute another controller for this
+    // line. A line of a cascade controller is never named by its system line.
     controller = GetInterruptControllerByLine(line);
-    if (controller == NULL || controller->Id != controllerId) {
-        TRACE("InterruptLineSourceValidate: controller %u does not own line %d", controllerId, line);
+    if (controller == NULL || controller->Type != SystemInterruptControllerLine || controller->Id != controllerId) {
+        TRACE("InterruptLineSourceValidate: line controller %u does not own line %d", controllerId, line);
         return OS_ENOTSUPPORTED;
     }
+    return OS_EOK;
+}
+
+// Turns a line of a cascade controller, counted from 0, into its system line.
+// The architecture check (InterruptValidateFixedLine) does not apply. It
+// knows the lines of the architecture's own controller, such as the GIC, and
+// the cascade controller has a range of lines of its own.
+static oserr_t
+__ValidateCascadeLine(
+    _In_  const SystemInterruptController_t* controller,
+    _In_  int                                line,
+    _Out_ int*                               systemLineOut)
+{
+    if (line < 0 || line >= controller->Cascade.NumberOfInterruptLines) {
+        WARNING("InterruptLineSourceValidate: cascade controller %u has no line %d, it has %d lines",
+                controller->Id, line, controller->Cascade.NumberOfInterruptLines);
+        return OS_EINVALPARAMS;
+    }
+    *systemLineOut = controller->Cascade.InterruptLineBase + line;
+    return OS_EOK;
+}
+
+oserr_t
+InterruptLineSourceValidate(
+    _In_  uuid_t controllerId,
+    _In_  int    line,
+    _Out_ int*   systemLineOut)
+{
+    SystemInterruptController_t* cascade;
+    oserr_t                      status;
+
+    // Controllers live until shutdown, so the cascade controller can be read
+    // after the lookup has dropped the component lock.
+    cascade = __FindCascadeController(controllerId);
+    if (cascade != NULL) {
+        return __ValidateCascadeLine(cascade, line, systemLineOut);
+    }
+
+    status = __ValidateLineControllerLine(controllerId, line);
+    if (status != OS_EOK) {
+        return status;
+    }
+    *systemLineOut = line;
     return OS_EOK;
 }
 
@@ -633,7 +830,8 @@ __ResolveGsiv(
         return OS_ENOTSUPPORTED;
     }
 
-    status = InterruptLineSourceValidate(controller->Id, line);
+    // A GSIV is a system line, so only a line controller can own it.
+    status = __ValidateLineControllerLine(controller->Id, line);
     if (status != OS_EOK) {
         return status;
     }
@@ -649,6 +847,7 @@ InterruptLineSourceResolve(
     _In_  const InterruptLineSourceIdentity_t* query,
     _Out_ uuid_t*                              idOut)
 {
+    int     systemLine;
     oserr_t status;
 
     if (query == NULL || idOut == NULL) {
@@ -672,18 +871,20 @@ InterruptLineSourceResolve(
         return OS_EINVALPARAMS;
     }
 
-    // Line controllers are registered with their firmware identity as kernel
-    // ID (for example a device tree phandle), so the firmware controller is
-    // also the kernel controller. Keep that translation here,
+    // Line and cascade controllers are registered with their firmware identity
+    // as kernel ID (for example a device tree phandle), so the firmware
+    // controller is also the kernel controller. Keep that translation here,
     // allocation only sees kernel IDs. A line above INT_MAX becomes negative,
-    // which the architecture check refuses.
-    status = InterruptLineSourceValidate(query->FirmwareController, (int)query->Line);
+    // which the architecture check and the cascade check refuse. The system
+    // line is only checked here. The caller names the line again when it
+    // reserves it, and the reservation translates it once more.
+    status = InterruptLineSourceValidate(query->FirmwareController, (int)query->Line, &systemLine);
     if (status != OS_EOK) {
         return status;
     }
 
     *idOut = query->FirmwareController;
-    TRACE("InterruptLineSourceResolve: controller %u, line %u", *idOut, query->Line);
+    TRACE("InterruptLineSourceResolve: controller %u, line %u, system line %d", *idOut, query->Line, systemLine);
     return OS_EOK;
 }
 
@@ -750,16 +951,40 @@ InterruptControllerResolve(
     _In_    unsigned int                   flags,
     _Out_   InterruptControllerResource_t* resource)
 {
-    oserr_t status;
+    SystemInterruptController_t* cascade = NULL;
+    SystemInterruptController_t* controller;
+    int                          line;
+    oserr_t                      status;
 
     TRACE("InterruptControllerResolve(line=%d, pin=%d, flags=0x%x)",
           descriptor->Line, descriptor->Pin, flags);
     memset(resource, 0, sizeof(*resource));
-    status = InterruptResolve(descriptor, flags, &resource->TableIndex);
-    if (status != OS_EOK) {
-        ERROR("InterruptControllerResolve: InterruptResolve line %d, flags 0x%x failed: %u",
-              descriptor->Line, flags, status);
-        return status;
+
+    // A cascade controller gives the table slots of its own lines. Software
+    // interrupts and every other line get theirs from the architecture.
+    // Messages never come here (InterruptControllerAllocateMessage).
+    if (!(flags & INTERRUPT_SOFT)) {
+        controller = GetInterruptControllerByLine(descriptor->Line);
+        if (controller != NULL && controller->Type == SystemInterruptControllerCascade) {
+            cascade = controller;
+        }
+    }
+
+    if (cascade != NULL) {
+        line = descriptor->Line - cascade->Cascade.InterruptLineBase;
+        status = cascade->Cascade.Operations.Resolve(cascade->Cascade.Context, line, &resource->TableIndex);
+        if (status != OS_EOK) {
+            ERROR("InterruptControllerResolve: Resolve cascade controller %u, line %d failed: %u",
+                  cascade->Id, line, status);
+            return status;
+        }
+    } else {
+        status = InterruptResolve(descriptor, flags, &resource->TableIndex);
+        if (status != OS_EOK) {
+            ERROR("InterruptControllerResolve: InterruptResolve line %d, flags 0x%x failed: %u",
+                  descriptor->Line, flags, status);
+            return status;
+        }
     }
 
     resource->Flags = flags;
@@ -769,6 +994,8 @@ InterruptControllerResolve(
     resource->AcpiConform = descriptor->AcpiConform;
     if (flags & INTERRUPT_SOFT) {
         resource->Controller = &g_localController;
+    } else if (cascade != NULL) {
+        resource->Controller = cascade;
     } else {
         resource->Controller = GetInterruptControllerByLine(descriptor->Line);
         if (resource->Controller == NULL) {
@@ -825,6 +1052,31 @@ InterruptControllerAllocateMessage(
     return OS_EOK;
 }
 
+// The line of a resource of a cascade controller, counted from the
+// controller's first line.
+static int
+__CascadeLine(
+    _In_ const InterruptControllerResource_t* resource)
+{
+    return resource->Line - resource->Controller->Cascade.InterruptLineBase;
+}
+
+static oserr_t
+__SetCascadeLineEnabled(
+    _In_ const InterruptControllerResource_t* resource,
+    _In_ int                                  enable)
+{
+    const SystemInterruptCascadeController_t* cascade = &resource->Controller->Cascade;
+    oserr_t                                   status;
+
+    status = cascade->Operations.SetEnabled(cascade->Context, __CascadeLine(resource), enable);
+    if (status != OS_EOK) {
+        ERROR("InterruptControllerSetEnabled: SetEnabled cascade controller %u, line %d, enable %d failed: %u",
+              resource->Controller->Id, __CascadeLine(resource), enable, status);
+    }
+    return status;
+}
+
 oserr_t
 InterruptControllerSetEnabled(
     _In_ const InterruptControllerResource_t* resource,
@@ -835,6 +1087,9 @@ InterruptControllerSetEnabled(
 
     TRACE("InterruptControllerSetEnabled(type=%u, controller=%u, index=%u, enable=%d)",
           resource->Controller->Type, resource->Controller->Id, resource->TableIndex, enable);
+    if (resource->Controller->Type == SystemInterruptControllerCascade) {
+        return __SetCascadeLineEnabled(resource, enable);
+    }
     if (resource->Controller->Type != SystemInterruptControllerMessage) {
         status = InterruptConfigure(resource, enable);
         if (status != OS_EOK) {
@@ -852,6 +1107,23 @@ InterruptControllerSetEnabled(
     return status;
 }
 
+// Only messages can be retired (InterruptRelease refuses it for every other
+// reservation), so a cascade line is always released.
+static oserr_t
+__ReleaseCascadeLine(
+    _In_ const InterruptControllerResource_t* resource)
+{
+    const SystemInterruptCascadeController_t* cascade = &resource->Controller->Cascade;
+    oserr_t                                   status;
+
+    status = cascade->Operations.Release(cascade->Context, __CascadeLine(resource));
+    if (status != OS_EOK) {
+        ERROR("InterruptControllerRelease: Release cascade controller %u, line %d failed: %u",
+              resource->Controller->Id, __CascadeLine(resource), status);
+    }
+    return status;
+}
+
 oserr_t
 InterruptControllerRelease(
     _In_ const InterruptControllerResource_t* resource,
@@ -862,6 +1134,9 @@ InterruptControllerRelease(
 
     TRACE("InterruptControllerRelease(type=%u, controller=%u, index=%u, retire=%d)",
           resource->Controller->Type, resource->Controller->Id, resource->TableIndex, retire);
+    if (resource->Controller->Type == SystemInterruptControllerCascade) {
+        return __ReleaseCascadeLine(resource);
+    }
     if (resource->Controller->Type != SystemInterruptControllerMessage) {
         return OS_EOK;
     }

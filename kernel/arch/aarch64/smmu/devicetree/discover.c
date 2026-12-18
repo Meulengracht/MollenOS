@@ -19,7 +19,7 @@
  * Unit parsing lives in devicetree-unit.c and route parsing in devicetree-route.c.
  */
 
-#include "devicetree-private.h"
+#include "private.h"
 #include <heap.h>
 #include <debug.h>
 #include <log.h>
