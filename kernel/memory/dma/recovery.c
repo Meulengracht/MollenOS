@@ -254,12 +254,31 @@ DMARecoveryCancel(
     }
 }
 
+// Hold group->Lock. A blocked group needs a cancel pass while a pass is still
+// running, or when the last pass failed or never ran. Blocking sets the
+// cancellation error to OS_EBUSY, so a group that was just blocked always
+// needs one. A blocked group whose last pass finished without error does not,
+// and neither does a group whose stop has already been confirmed.
+static bool
+__CancelPassNeededLocked(
+    _In_ DMARecoveryGroup_t* group)
+{
+    return group->Access.State == DMARecoveryBlocked &&
+        (group->Stop.Phase != DMARecoveryStopIdle || group->Stop.CancellationError != OS_EOK);
+}
+
 // Hold manager->Lock. A unit failed. Blocks the recovery group of every
-// attached device on that unit and adds each group to groups, skipping groups
-// that are already in the list. This covers all attachments and not only the
-// ones in the domain that reported the failure. The unit may fail between the
-// health checks of two domains in the caller's loop, so going through all
-// attachments here avoids missing one.
+// attached device on that unit. Each group that still needs a cancel pass is
+// added to groups, unless it is already in the list. This covers all
+// attachments and not only the ones in the domain that reported the failure.
+// The unit may fail between the health checks of two domains in the caller's
+// loop, so going through all attachments here avoids missing one.
+//
+// A failed unit stays failed, and its attachments stay until deviced has
+// stopped the hosts. Every later pass finds the same groups again. A group
+// that an earlier pass already handled is left out. Cancelling it again finds
+// nothing new, and the end of that cancel pass would wake deviced. Its next
+// event read would run this pass again, and so on without end.
 static void
 __BlockGroupsOfUnitLocked(
     _In_    DMAManager_t*        manager,
@@ -271,6 +290,7 @@ __BlockGroupsOfUnitLocked(
         DMAAttachment_t*    attachment = member->value;
         DMARecoveryGroup_t* group;
         uint32_t            index;
+        bool                cancelNeeded;
 
         if (attachment->Domain == NULL || attachment->Domain->Unit != unit) {
             continue;
@@ -286,7 +306,13 @@ __BlockGroupsOfUnitLocked(
 
         assert(*count < DMA_MANAGER_MAX_ATTACHMENTS);
         DMARecoveryBlockLocked(manager, group);
-        groups[(*count)++] = group;
+
+        MutexLock(&group->Lock);
+        cancelNeeded = __CancelPassNeededLocked(group);
+        MutexUnlock(&group->Lock);
+        if (cancelNeeded) {
+            groups[(*count)++] = group;
+        }
     }
 }
 
@@ -421,7 +447,8 @@ DMARecoveryBlockFailedUnits(
     if (count != 0) {
         // Notify even if every reference or cancellation failed. The stop events
         // are already queued, so polling still sees them, and the next event
-        // read retries the cancellation.
+        // read retries the cancellation. A pass that found no group to cancel
+        // queued no event and notifies no one.
         DMAManagerNotifyEvents(manager, __func__);
     }
 
@@ -462,8 +489,7 @@ __ReadBlockedGroupProgress(
     _Out_ bool*               drainedOut)
 {
     MutexLock(&group->Lock);
-    *retryOut = group->Access.State == DMARecoveryBlocked &&
-        (group->Stop.Phase != DMARecoveryStopIdle || group->Stop.CancellationError != OS_EOK);
+    *retryOut = __CancelPassNeededLocked(group);
     *drainedOut = group->Access.State == DMARecoveryBlocked && group->Access.Operations == 0;
     MutexUnlock(&group->Lock);
 }

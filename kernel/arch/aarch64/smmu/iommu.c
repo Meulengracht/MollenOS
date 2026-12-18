@@ -18,17 +18,25 @@
  * discovery decodes the IORT, probes the SMMU units that may be started and
  * adds them to the shared boot unit list (smmu/units.c). The shared list
  * starts them and polls them for faults (memory/dma/iommu/boot-units.c). A
- * PCI function behind a started unit has a route. The build sets
- * VALI_ARM64_SMMU for every generic build with ACPI support. Raspberry Pi
- * builds and builds of the native SMMUv3 boot test do not have it. In those
- * builds discovery adds no unit and no PCI function has a route.
+ * PCI function behind a started unit has a route. A named component behind
+ * an MMU-500 that is not started has a direct route when firmware left all
+ * its streams untranslated (smmu/units.c).
+ *
+ * The build sets VALI_ARM64_SMMU for every generic build with ACPI support
+ * (kernel/arch/aarch64/CMakeLists.txt), and only for those. So this file
+ * checks VALI_ARM64_SMMU alone, for the SMMU units and for the IORT. Raspberry
+ * Pi builds have neither. There discovery adds no unit, no PCI function has
+ * a route and there are no ACPI namespace devices.
  */
 
 #include <debug.h>
 #include <dma/iommu.h>
+#include <os/types/acpi_pci.h>
+#include <string.h>
 
 #if defined(VALI_ARM64_SMMU)
-#include "../../../acpi/pci.h"
+#include <firmware/acpi/path.h>
+#include "../acpi/iort.h"
 #include "units.h"
 #endif
 
@@ -68,26 +76,120 @@ ArchIommuResolvePci(
 #endif
 }
 
-oserr_t
-ArchIommuGetPciWindows(
-    _In_  uint32_t                 segment,
-    _In_  uint8_t                  bus,
-    _Out_ struct PciAddressWindow* windows,
-    _In_  uint32_t                 capacity,
-    _Out_ uint32_t*                countOut)
+#if defined(VALI_ARM64_SMMU)
+// Finds the IORT named component of a padded path. The IORT usually writes
+// short names without their '_' padding, so each node path is padded before
+// it is compared. A node path that can't be padded matches nothing.
+static const ArmIortNode_t*
+__FindNamedComponent(
+    _In_ const ArmIortCatalogue_t* catalogue,
+    _In_ const char*               path)
 {
-    if (windows == NULL || countOut == NULL) {
-        ERROR("ArchIommuGetPciWindows: missing output for %u:%02x", segment, bus);
+    char    candidate[ACPI_PATH_NORMALIZED_MAX];
+    oserr_t status;
+
+    for (uint32_t i = 0; i < ArmIortGetNodeCount(catalogue); i++) {
+        const ArmIortNode_t* node = ArmIortGetNode(catalogue, i);
+
+        if (node->Type != ArmIortNamedComponent || node->AcpiPath == NULL) {
+            continue;
+        }
+
+        status = AcpiPathNormalize(node->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));
+        if (status != OS_EOK) {
+            TRACE("__FindNamedComponent: IORT path %s can't be compared: %u", node->AcpiPath, status);
+            continue;
+        }
+
+        if (!strcmp(candidate, path)) {
+            return node;
+        }
+    }
+    return NULL;
+}
+
+// Checks whether a mapping of a named component sends its DMA to an SMMU.
+// Mappings that carry the interrupts of an SMMU or a PMCG are not DMA, and
+// mappings to an ITS group only carry message interrupts.
+static bool
+__MapsToSmmu(
+    _In_ const ArmIortCatalogue_t* catalogue,
+    _In_ const ArmIortNode_t*      node)
+{
+    for (uint32_t i = 0; i < node->MappingCount; i++) {
+        const ArmIortMapping_t* mapping = &node->Mappings[i];
+        const ArmIortNode_t*    target = ArmIortGetNode(catalogue, mapping->TargetIndex);
+
+        if (mapping->IsOwnInterruptMapping) {
+            continue;
+        }
+        if (target->Type == ArmIortSmmu || target->Type == ArmIortSmmuV3) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+oserr_t
+ArchIommuResolveAcpiDevice(
+    _In_  const char*           path,
+    _Out_ OSFirmwareDmaRoute_t* routeOut)
+{
+#if defined(VALI_ARM64_SMMU)
+    const ArmIortCatalogue_t* catalogue;
+    const ArmIortNode_t*      node;
+    oserr_t                   status;
+#endif
+
+    if (path == NULL || routeOut == NULL) {
+        ERROR("ArchIommuResolveAcpiDevice: missing path or route output");
         return OS_EINVALPARAMS;
     }
+    memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));
 
 #if defined(VALI_ARM64_SMMU)
-    // SMMU units in normal boots come from the ACPI IORT, so the PCI roots
-    // behind them are ACPI roots.
-    return AcpiPciGetMemoryWindows(segment, bus, windows, capacity, countOut);
+    // A system without an IORT names no device, so none has a route.
+    status = ArmIortGetCatalogue(&catalogue);
+    if (status != OS_EOK) {
+        TRACE("ArchIommuResolveAcpiDevice: %s: no IORT catalogue: %u", path, status);
+        routeOut->Status = OS_ENOENT;
+        return OS_EOK;
+    }
+
+    node = __FindNamedComponent(catalogue, path);
+    if (node == NULL) {
+        routeOut->Status = OS_ENOENT;
+        return OS_EOK;
+    }
+
+    if (node->DmaStatus != OS_EOK) {
+        WARNING("ArchIommuResolveAcpiDevice: %s: the IORT node gives no usable DMA: %u", path, node->DmaStatus);
+        routeOut->Status = OS_ENOTSUPPORTED;
+        return OS_EOK;
+    }
+
+    // Translated DMA for named components is not built. Behind an MMU-500
+    // that Vali does not start, the device may still use direct DMA when
+    // firmware left every one of its streams untranslated
+    // (docs/acpi-device-bus-design.md, D20). units.c reads such a unit once
+    // and logs its answer.
+    if (__MapsToSmmu(catalogue, node)) {
+        status = ArmSMMUUnitsCheckNamedComponent(path);
+        if (status != OS_EOK) {
+            routeOut->Status = OS_ENOTSUPPORTED;
+            return OS_EOK;
+        }
+    }
+
+    routeOut->Status = OS_EOK;
+    routeOut->Flags = ACPI_PCI_DMA_DIRECT;
+    routeOut->TableCoherent = node->CachePolicy == SHMDeviceCacheCoherent ? 1 : 0;
+    routeOut->AddressLimit = node->AddressLimit;
+    return OS_EOK;
 #else
-    _CRT_UNUSED(capacity);
-    TRACE("ArchIommuGetPciWindows: %u:%02x has no started SMMU unit in this build", segment, bus);
-    return OS_ENOTSUPPORTED;
+    // Device Tree builds have no ACPI namespace devices.
+    routeOut->Status = OS_ENOTSUPPORTED;
+    return OS_EOK;
 #endif
 }

@@ -25,7 +25,7 @@
 #include <memoryspace.h>
 #include <string.h>
 
-#include "memory.h"
+#include <dma/iommu/memory.h>
 
 // A pool holds at most DMA_IOMMU_MEMORY_MAX_PAGES pages (see memory.h), so
 // UINT16_MAX can never be a real block page count and safely marks interior

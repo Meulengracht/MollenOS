@@ -21,6 +21,7 @@
 #include <debug.h>
 #include <heap.h>
 #include <string.h>
+#include <firmware/acpi/path.h>
 
 #include "discovery-private.h"
 
@@ -334,12 +335,16 @@ __AppendRangeRequesters(
 /**
  * Collects every SMMU stream ID for one named ACPI or Device Tree device into
  * routeOut. Succeeds only when all SMMU mappings are valid and fit together.
- * Returns OS_ENOENT if the device has only interrupt routes and no SMMU route.
+ * With unitIndex ARM_SMMU_ANY_UNIT every mapping must lead to the same unit.
+ * Otherwise only the mappings to that unit are collected, and the mappings
+ * to other units must still be valid. Returns OS_ENOENT if no SMMU mapping
+ * is left (the device has only interrupt routes, or none to that unit).
  */
 static oserr_t
 __ResolveNamedRoute(
     _In_  const ArmSMMUDiscovery_t* discovery,
     _In_  const ArmSMMUSource_t*    source,
+    _In_  uint32_t                  unitIndex,
     _Out_ ArmSMMUDeviceRoute_t*     routeOut)
 {
     ArmSMMUDeviceRoute_t result = { 0 };
@@ -363,6 +368,10 @@ __ResolveNamedRoute(
             return range->Status;
         }
 
+        if (unitIndex != ARM_SMMU_ANY_UNIT && range->UnitIndex != unitIndex) {
+            continue;
+        }
+
         status = __AppendRangeRequesters(discovery, range, &result);
         if (status != OS_EOK) {
             WARNING("__ResolveNamedRoute: adding mapping %u failed: %u", i, status);
@@ -381,25 +390,93 @@ __ResolveNamedRoute(
     return OS_EOK;
 }
 
-oserr_t
-ArmSMMUResolveAcpiDevice(
+// Finds the IORT source of an ACPI path. Returns OS_EINVALPARAMS for a path
+// that is not valid, OS_ENOENT when no source has the path.
+static oserr_t
+__FindAcpiSource(
     _In_  const ArmSMMUDiscovery_t* discovery,
     _In_  const char*               absolutePath,
-    _Out_ ArmSMMUDeviceRoute_t*     routeOut)
+    _Out_ const ArmSMMUSource_t**   sourceOut)
 {
+    char    wanted[ACPI_PATH_NORMALIZED_MAX];
+    char    candidate[ACPI_PATH_NORMALIZED_MAX];
+    oserr_t status;
+
     // ACPI namespace paths always start at the root backslash.
-    if (discovery == NULL || absolutePath == NULL || routeOut == NULL || absolutePath[0] != '\\') {
+    if (discovery == NULL || absolutePath == NULL || absolutePath[0] != '\\') {
+        return OS_EINVALPARAMS;
+    }
+
+    // The IORT usually leaves the '_' padding out of short names
+    // ("\_SB.USB3"), and ACPICA always writes it ("\_SB_.USB3"). Both sides
+    // are padded before they are compared, so either spelling finds the node.
+    status = AcpiPathNormalize(absolutePath, ACPI_PATH_NORMALIZED_MAX, wanted, sizeof(wanted));
+    if (status != OS_EOK) {
         return OS_EINVALPARAMS;
     }
 
     for (uint32_t i = 0; i < discovery->SourceCount; i++) {
         const ArmSMMUSource_t* source = &discovery->Sources[i];
 
-        if (source->AcpiPath != NULL && !strcmp(source->AcpiPath, absolutePath)) {
-            return __ResolveNamedRoute(discovery, source, routeOut);
+        if (source->AcpiPath == NULL) {
+            continue;
+        }
+
+        // The IORT reader has checked the path already. A path that is too
+        // long to pad here can't be the one asked for, as that one fitted.
+        status = AcpiPathNormalize(source->AcpiPath, SIZE_MAX, candidate, sizeof(candidate));
+        if (status != OS_EOK) {
+            TRACE("ArmSMMUResolveAcpiDevice: IORT path %s can't be compared: %u", source->AcpiPath, status);
+            continue;
+        }
+
+        if (!strcmp(candidate, wanted)) {
+            *sourceOut = source;
+            return OS_EOK;
         }
     }
     return OS_ENOENT;
+}
+
+oserr_t
+ArmSMMUResolveAcpiDevice(
+    _In_  const ArmSMMUDiscovery_t* discovery,
+    _In_  const char*               absolutePath,
+    _Out_ ArmSMMUDeviceRoute_t*     routeOut)
+{
+    const ArmSMMUSource_t* source;
+    oserr_t                status;
+
+    if (routeOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = __FindAcpiSource(discovery, absolutePath, &source);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __ResolveNamedRoute(discovery, source, ARM_SMMU_ANY_UNIT, routeOut);
+}
+
+oserr_t
+ArmSMMUResolveAcpiDeviceOnUnit(
+    _In_  const ArmSMMUDiscovery_t* discovery,
+    _In_  const char*               absolutePath,
+    _In_  uint32_t                  unitIndex,
+    _Out_ ArmSMMUDeviceRoute_t*     routeOut)
+{
+    const ArmSMMUSource_t* source;
+    oserr_t                status;
+
+    if (routeOut == NULL || discovery == NULL || unitIndex >= discovery->UnitCount) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = __FindAcpiSource(discovery, absolutePath, &source);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __ResolveNamedRoute(discovery, source, unitIndex, routeOut);
 }
 
 /**
@@ -437,7 +514,7 @@ ArmSMMUResolveDeviceTreeDevice(
 
     for (uint32_t i = 0; i < discovery->SourceCount; i++) {
         if (discovery->Sources[i].DeviceTreeDevice == device) {
-            return __ResolveNamedRoute(discovery, &discovery->Sources[i], routeOut);
+            return __ResolveNamedRoute(discovery, &discovery->Sources[i], ARM_SMMU_ANY_UNIT, routeOut);
         }
     }
     return OS_ENOENT;

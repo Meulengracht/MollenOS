@@ -21,8 +21,10 @@
  * On ARM, stage-2 tables translate a device's DMA address directly into a
  * physical RAM address. A 48-bit address is walked across up to four 4 KiB
  * levels (levels 0 through 3), where each 4 KiB table holds 512 64-bit entries
- * indexed by 9 bits of the address. Individual controllers may cap the address
- * width below 48 bits during hardware probing. The shared page table builder
+ * indexed by 9 bits of the address. A walk that starts at level 1 may join up
+ * to 16 root pages into one table, so that it covers 40 to 43 bits. Individual
+ * controllers may cap the address width below 48 bits during hardware
+ * probing. The shared page table builder
  * (memory/dma/iommu/page-table.c) handles that geometry and the walk, and
  * stage2-format.c turns these bits into its table format. Register layouts and
  * TLB invalidations live in each backend driver.
@@ -34,6 +36,21 @@
 // The 4 KiB granule has levels 0 to 3, and level 3 holds the page entries. A
 // walk with fewer than 4 levels starts at a higher level number.
 #define ARM_SMMU_S2_LEVEL_COUNT       4U
+
+// Input address bits that a walk translates with a root of one page: 48 from
+// level 0 and 39 from level 1.
+#define ARM_SMMU_S2_LEVEL0_INPUT_BITS 48U
+#define ARM_SMMU_S2_LEVEL1_INPUT_BITS 39U
+
+// The output (physical) address sizes where a stage 2 walk with the 4 KiB
+// granule must not start at level 0. The walk starts at level 1 and joins
+// root pages instead (see stage2-format.h).
+#define ARM_SMMU_S2_NO_LEVEL0_OUTPUT_BITS_40 40U
+#define ARM_SMMU_S2_NO_LEVEL0_OUTPUT_BITS_42 42U
+
+// A stage 2 walk may join at most 16 root tables (pages) into one, so the
+// root page shift of the shared builder is at most 4.
+#define ARM_SMMU_S2_MAX_ROOT_PAGE_SHIFT 4U
 
 // Highest device address a 4-level walk translates, and the bits [47:12] of
 // a descriptor that hold the physical address of a table or a page.

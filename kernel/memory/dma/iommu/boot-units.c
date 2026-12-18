@@ -16,18 +16,18 @@
  *
  * IOMMU Boot Unit List
  * Keeps one record per IOMMU unit that discovery added, starts the units in
- * the iommu-start thread, and polls a started unit by index for the fault
- * worker. Progress of the start is kept in the shared start state of
- * memory/dma/iommu-start.c.
+ * the iommu-worker thread, and then polls the started units by index on that
+ * same thread. Progress of the start is kept in the shared start state of
+ * start.c.
  */
 
 #include <debug.h>
+#include <dma/iommu/boot-units.h>
 #include <stdatomic.h>
 #include <threading.h>
 
-#include "../iommu-faults.h"
-#include "../iommu-start.h"
-#include "boot-units.h"
+#include "faults.h"
+#include "start.h"
 
 // One unit in the list. Ops and Unit are written once by DMAIOMMUBootUnitsAdd
 // and do not change after that. State is atomic, because a route lookup may
@@ -39,7 +39,7 @@ typedef struct __BootUnit {
 } __BootUnit_t;
 
 // The records are added on the boot core during discovery, before any other
-// thread exists. After that only the iommu-start thread writes their State.
+// thread exists. After that only the iommu-worker thread writes their State.
 // g_bootUnitCount does not change once discovery is done, so it needs no lock.
 static __BootUnit_t g_bootUnits[DMA_IOMMU_MAX_UNITS];
 static uint32_t     g_bootUnitCount;
@@ -113,12 +113,12 @@ __StartWaitingUnits(void)
     }
 }
 
-// Entry of the iommu-start thread. Finish is called after every unit record
-// is written. A caller that sees the finished state in the start wait then
-// also sees which units started. The fault worker is started last and only
-// when a unit started, because only a started unit has records to read.
+// Entry of the iommu-worker thread. Finish is called after every unit record
+// is written, so a caller that sees the finished state in DMAIOMMUStartWait
+// also sees which units started. When at least one unit started, this thread
+// stays alive and polls the started units for faults; otherwise it exits.
 static void
-__StartUnits(
+__RunWorker(
     _In_ void* argument)
 {
     oserr_t status;
@@ -128,24 +128,16 @@ __StartUnits(
     __StartWaitingUnits();
     status = DMAIOMMUStartFinish();
     if (status != OS_EOK) {
-        ERROR("__StartUnits: recording that unit start finished failed: %u", status);
+        ERROR("__RunWorker: recording that unit start finished failed: %u", status);
     }
 
     if (!__AnyUnitIn(DMAIOMMUBootUnitStarted)) {
-        TRACE("__StartUnits: no IOMMU unit started, the fault worker is not needed");
+        TRACE("__RunWorker: no IOMMU unit started, the fault worker is not needed");
         return;
     }
 
-    // Without the worker, device faults and unit failures are not reported.
-    // The mapping and connection paths still see a failed unit while they
-    // wait for it, so the boot continues.
-    status = DMAIOMMUFaultWorkerStart();
-    if (status != OS_EOK) {
-        ERROR("__StartUnits: starting the IOMMU fault worker failed, faults of started units are not reported: %u",
-              status);
-        return;
-    }
-    DEBUG("__StartUnits: the IOMMU fault worker polls the started units");
+    DEBUG("__RunWorker: the IOMMU fault worker polls the started units");
+    DMAIOMMUFaultWorkerRun();
 }
 
 void
@@ -170,8 +162,8 @@ DMAIOMMUBootUnitsStart(void)
     }
 
     status = ThreadCreate(
-        "iommu-start",
-        __StartUnits,
+        "iommu-worker",
+        __RunWorker,
         NULL,
         THREADING_KERNELMODE,
         UUID_INVALID,
@@ -180,7 +172,7 @@ DMAIOMMUBootUnitsStart(void)
         &thread
     );
     if (status != OS_EOK) {
-        ERROR("DMAIOMMUBootUnitsStart: creating the iommu-start thread failed, no IOMMU unit will be started: %u",
+        ERROR("DMAIOMMUBootUnitsStart: creating the iommu-worker thread failed, no IOMMU unit will be started: %u",
               status);
 
         // No thread will finish start, so finish it here. Otherwise every

@@ -18,9 +18,11 @@
 #ifndef __DMA_PRIVATE_H__
 #define __DMA_PRIVATE_H__
 
-#include "backend.h"
+#include <dma/iommu/backend.h>
 #include <mutex.h>
 #include <stdatomic.h>
+
+#include "iova.h"
 
 enum DMAAddressSpaceMode {
     DMAAddressSpaceDirect,
@@ -105,6 +107,35 @@ struct DMAAddressMapping {
 };
 
 /**
+ * @brief Creates a translated address space with an IOVA allocator and a top-level table.
+ *
+ * All devices in a domain share one address space. The space holds the device
+ * addresses (IOVAs) those devices can use and the page tables that translate them
+ * into physical memory. No device hardware ID is routed to the new table yet.
+ *
+ * The granule size in config must match the unit's granularity, and its Bounds
+ * must fit within AddressLimit. Reserved IOVA ranges follow the rules of
+ * DMAIOVAAllocatorCreate and are copied during this call. An attachment added
+ * later must keep a reference to this space until its hardware ID is
+ * disconnected and the hardware has finished all table lookups.
+ *
+ * @param unit     Live unit that stays valid throughout this call.
+ * @param config   IOVA allocator settings, kept unchanged until this returns.
+ * @param spaceOut Address of a NULL pointer that receives the space with one
+ *                 reference on success. Unchanged on error.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid inputs, OS_EBUSY if
+ *         *spaceOut is not NULL, OS_ECANCELLED if the unit has failed,
+ *         OS_EOVERFLOW for a count or size overflow, or an allocator or backend
+ *         error. If the backend fails while the unit also fails, the backend
+ *         error is returned.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAAddressSpaceCreateTranslated(
+    _In_    DMAIOMMUUnit_t*          unit,
+    _In_    const DMAIOVAConfig_t*   config,
+    _InOut_ struct DMAAddressSpace** spaceOut);
+
+/**
  * @brief Build the segments for a direct space, once the common code has checked the arguments.
  *
  * The common code adds the mapping's space reference before calling this and
@@ -124,7 +155,7 @@ DMADirectMappingPrepare(
 /**
  * Reserves one range of device addresses and prepares the backend mapping. It
  * follows the same reference and output rules as DMADirectMappingPrepare, and
- * it copies the extents.
+ * it copies the extents. kind is what every page of the extents holds.
  */
 KERNELABI oserr_t KERNELAPI
 DMATranslatedMappingPrepare(
@@ -134,7 +165,40 @@ DMATranslatedMappingPrepare(
     _In_    uint64_t                         addressLimit,
     _In_    enum DMADirection                direction,
     _In_    const struct DMAMapRequirements* requirements,
+    _In_    enum DMAIOMMUPageKind            kind,
     _InOut_ struct DMAAddressMapping**       mappingOut);
+
+// The size of the device register page that DMAAddressMappingPrepareRegisterPage
+// maps. A space whose granule is larger refuses it.
+#define DMA_REGISTER_PAGE_SIZE 0x1000ULL
+
+/**
+ * @brief Prepare a mapping of one 4 KiB page of device registers in a translated space.
+ *
+ * Only kernel code calls this, for a page that the kernel itself found, such
+ * as the doorbell of an interrupt controller. No system call can name the
+ * page, so the DMA calls never become a way to reach device registers. The
+ * page is mapped as device memory (DMAIOMMUPageDeviceRegister). The mapping is
+ * installed and released with DMAAddressMappingInstall and
+ * DMAAddressMappingRelease, as a buffer mapping is, and holds its own space
+ * reference until it is released.
+ *
+ * @param space        Translated space. Hold a reference until the call returns.
+ * @param physicalPage Physical address of the page, 4 KiB aligned.
+ * @param addressLimit Highest device address the mapping may use, inclusive.
+ * @param direction    DMAFromDevice for a page that devices only write.
+ * @param mappingOut   Address of a NULL pointer. Receives the Prepared mapping.
+ * @return OS_EOK, OS_EINVALPARAMS for a NULL argument, an invalid direction or
+ *         a space that does not translate, OS_EBUSY if *mappingOut is not NULL, or an error of
+ *         DMATranslatedMappingPrepare. *mappingOut is unchanged on failure.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAAddressMappingPrepareRegisterPage(
+    _In_    struct DMAAddressSpace*    space,
+    _In_    uint64_t                   physicalPage,
+    _In_    uint64_t                   addressLimit,
+    _In_    enum DMADirection          direction,
+    _InOut_ struct DMAAddressMapping** mappingOut);
 
 /** Installs the mapping once. Checks the unit's health while holding its mutex and updates State. */
 KERNELABI oserr_t KERNELAPI

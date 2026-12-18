@@ -26,7 +26,7 @@
 #include <assert.h>
 #include <heap.h>
 #include <limits.h>
-#include "private.h"
+#include "../private.h"
 
 // Smallest memory block (granule) the IOMMU can map: 4 KiB.
 #define __DMA_IOMMU_MIN_GRANULE 4096ULL

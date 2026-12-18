@@ -20,8 +20,7 @@
  */
 
 #include <debug.h>
-
-#include "unit-base.h"
+#include <dma/iommu/unit-base.h>
 
 oserr_t
 DMAIOMMUUnitBaseInitialize(
@@ -78,12 +77,25 @@ DMAIOMMUUnitBaseStart(
 
 oserr_t
 DMAIOMMUUnitBasePoll(
-    _In_ DMAIOMMUUnitBase_t*    base,
-    _In_ DMAIOMMUUnitBaseStep_t poll,
-    _In_ void*                  unit)
+    _In_  DMAIOMMUUnitBase_t*    base,
+    _In_  DMAIOMMUUnitBasePoll_t poll,
+    _In_  void*                  unit,
+    _Out_ DMAIOMMUFault_t*       faults,
+    _In_  uint32_t               capacity,
+    _Out_ uint32_t*              countOut)
 {
     enum DMAIOMMUUnitBaseState state;
     oserr_t                    status;
+
+    if (countOut != NULL) {
+        *countOut = 0;
+    }
+
+    if (base == NULL || poll == NULL || faults == NULL || countOut == NULL || capacity == 0) {
+        ERROR("DMAIOMMUUnitBasePoll: invalid arguments, base %p, faults %p, capacity %u",
+              (void*)base, (void*)faults, capacity);
+        return OS_EINVALPARAMS;
+    }
 
     DMAIOMMUUnitLock(base->Backend);
     state = atomic_load(&base->State);
@@ -94,7 +106,7 @@ DMAIOMMUUnitBasePoll(
 
     // Still let poll inspect and clear faults after a failed start, while
     // converting a clean poll result into OS_EBUSY so the unit stays unusable.
-    status = poll(unit);
+    status = poll(unit, faults, capacity, countOut);
     if (status == OS_EOK && state == DMAIOMMUUnitBaseStartFailed) {
         status = OS_EBUSY;
     }
@@ -124,7 +136,7 @@ DMAIOMMUUnitBaseDestroy(
 
     // Hardware may still be reading page tables or queues when completions fail
     // or the memory pool is broken, so keep all control memory allocated.
-    if (base->CompletionUnreliable || base->Memory.State == DMAIOMMUMemoryFailed) {
+    if (DMAIOMMUUnitBaseIsUnreliable(base) || base->Memory.State == DMAIOMMUMemoryFailed) {
         ERROR("DMAIOMMUUnitBaseDestroy: unit %llx is pinned because hardware completion cannot be trusted",
               (unsigned long long)base->RegisterBase);
         DMAIOMMUUnitUnlock(base->Backend);
@@ -152,7 +164,7 @@ DMAIOMMUUnitBaseFail(
     _In_ DMAIOMMUUnitBase_t* base,
     _In_ oserr_t             status)
 {
-    base->CompletionUnreliable = true;
+    base->Completion = DMAIOMMUCompletionUnreliable;
     DMAIOMMUUnitFail(base->Backend, status);
     return status;
 }

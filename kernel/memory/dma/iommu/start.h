@@ -15,22 +15,18 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Boot-time start of IOMMU units, shared by every architecture. The boot
- * unit list (iommu/boot-units.c) calls DMAIOMMUStartBegin before it hands
- * unit start to a kernel thread. That thread calls DMAIOMMUStartFinish once
- * every unit has been handled. Callers that need a started unit wait in
- * DMAIOMMUStartWait.
+ * unit list (boot-units.c) calls DMAIOMMUStartBegin before it hands
+ * unit start to the iommu-worker thread. That thread calls DMAIOMMUStartFinish
+ * once every unit has been handled. Callers that need a started unit wait in
+ * DMAIOMMUStartWait (<dma/iommu.h>).
  * See docs/iommu-patch-4b.md (B2, "The wait").
  */
 
 #ifndef __DMA_IOMMU_START_H__
 #define __DMA_IOMMU_START_H__
 
+#include <dma/iommu.h>
 #include <os/osdefs.h>
-
-// How long DMAIOMMUStartWait waits for unit start, counted from the call to
-// DMAIOMMUStartBegin. Every hardware wait in unit start has its own 100 ms
-// limit, so running out of this time points to a kernel fault in unit start.
-#define DMA_IOMMU_START_TIMEOUT_NS (10ULL * NSEC_PER_SEC)
 
 /**
  * @brief Records that unit start has begun and fixes the shared deadline.
@@ -59,20 +55,5 @@ DMAIOMMUStartBegin(void);
  */
 KERNELABI oserr_t KERNELAPI
 DMAIOMMUStartFinish(void);
-
-/**
- * @brief Waits until unit start has finished or the shared deadline has passed.
- *
- * Call from thread context, with no spinlock held. Every caller uses the same
- * deadline, so a unit start that hangs delays the system once and not once
- * per caller. A start that finishes after the deadline still counts. Later
- * calls then return OS_EOK.
- *
- * @return OS_EOK if no unit start was begun or start has finished.
- *         OS_ETIMEOUT if start was still running when the deadline passed.
- *         An error from FutexWait if waiting failed.
- */
-KERNELABI oserr_t KERNELAPI
-DMAIOMMUStartWait(void);
 
 #endif //!__DMA_IOMMU_START_H__

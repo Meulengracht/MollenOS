@@ -26,7 +26,7 @@
 #include <limits.h>
 #include <string.h>
 
-#include "page-table.h"
+#include <dma/iommu/page-table.h>
 
 // Tracks one allocated 4 KiB table page. Using one heap record per page lets
 // __LinkSparePage move a page from a mapping's SparePages list directly into
@@ -72,6 +72,28 @@ __LevelShift(
     return DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth);
 }
 
+// Returns the mask that keeps the entry index at depth after the shift. Every
+// table below the root has 512 entries. The root has 512 entries per page, so
+// a root of 2^RootPageShift pages takes RootPageShift more address bits.
+static uint64_t
+__IndexMask(
+    _In_ const DMAIOMMUPageTableFormat_t* format,
+    _In_ unsigned int                     depth)
+{
+    if (depth == 0) {
+        return ((uint64_t)DMA_IOMMU_PAGE_TABLE_ENTRIES << format->RootPageShift) - 1U;
+    }
+    return DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U;
+}
+
+// Returns the size of the root in bytes: 2^RootPageShift pages of 4 KiB.
+static size_t
+__RootSize(
+    _In_ const DMAIOMMUPageTableFormat_t* format)
+{
+    return (size_t)DMA_IOMMU_PAGE_SIZE << format->RootPageShift;
+}
+
 // Frees every page in pages back to the table memory pool. If returning a
 // page fails, that page stays in the list and the unit is marked failed so
 // the pool can never be reused.
@@ -103,8 +125,9 @@ __FreePages(
     return OS_EOK;
 }
 
-// Checks that the unit has a format the builder can walk: 3 to 6 levels, all
-// four entry callbacks, and enough levels for the unit's AddressLimit.
+// Checks that the unit has a format the builder can walk: 3 to 6 levels, a
+// root of at most 16 pages, all four entry callbacks, and a walk that covers
+// the unit's AddressLimit.
 static oserr_t
 __ValidateFormat(
     _In_ const DMAIOMMUPageTableConfig_t* unit)
@@ -123,6 +146,13 @@ __ValidateFormat(
         return OS_EINVALPARAMS;
     }
 
+    if (format->RootPageShift > DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT) {
+        ERROR("__ValidateFormat: root page shift %u at %llx is above the most supported, %u",
+              format->RootPageShift, (unsigned long long)unit->UnitAddress,
+              DMA_IOMMU_PAGE_TABLE_MAX_ROOT_PAGE_SHIFT);
+        return OS_EINVALPARAMS;
+    }
+
     if (format->EncodeTable == NULL || format->EncodeLeaf == NULL ||
         format->IsTable == NULL || format->GetAddress == NULL) {
         ERROR("__ValidateFormat: table format at %llx is missing a callback", (unsigned long long)unit->UnitAddress);
@@ -130,14 +160,17 @@ __ValidateFormat(
     }
 
     // A walk with Levels levels covers the 12 offset bits plus 9 bits per
-    // level. A device address above that would wrap around in the root table
-    // and use the same entries as a lower address. 6 levels cover 66 bits,
-    // more than a uint64_t holds, so the shift is only done below 64 bits.
-    coveredBits = DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * format->Levels;
+    // level, and a root of 2^RootPageShift pages adds RootPageShift bits. A
+    // device address above that would wrap around in the root table and use
+    // the same entries as a lower address. 6 levels cover 66 bits, more than
+    // a uint64_t holds, so the shift is only done below 64 bits.
+    coveredBits = DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * format->Levels +
+                  format->RootPageShift;
     if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {
-        ERROR("__ValidateFormat: address limit %llx at %llx needs more than the %u bits of %u table levels",
+        ERROR("__ValidateFormat: address limit %llx at %llx needs more than the %u bits of %u table levels "
+              "and a root of %u pages",
               (unsigned long long)unit->AddressLimit, (unsigned long long)unit->UnitAddress,
-              coveredBits, format->Levels);
+              coveredBits, format->Levels, 1U << format->RootPageShift);
         return OS_EINVALPARAMS;
     }
     return OS_EOK;
@@ -148,6 +181,7 @@ DMAIOMMUPageTableCreate(
     _In_ DMAIOMMUPageTable_t*             table,
     _In_ const DMAIOMMUPageTableConfig_t* unit)
 {
+    size_t  rootSize;
     oserr_t status;
 
     table->Unit = unit;
@@ -158,10 +192,14 @@ DMAIOMMUPageTableCreate(
         return status;
     }
 
+    // A root of several pages is one contiguous block, aligned to its own
+    // size, because the hardware reads it as one table from a single base
+    // address. A one-page root is 4 KiB and 4 KiB aligned, as every table.
+    rootSize = __RootSize(unit->Format);
     status = DMAIOMMUMemoryAllocate(
         unit->Memory,
-        DMA_IOMMU_PAGE_SIZE,
-        DMA_IOMMU_PAGE_SIZE,
+        rootSize,
+        rootSize,
         &table->Root
     );
     if (status != OS_EOK) {
@@ -175,8 +213,9 @@ DMAIOMMUPageTableCreate(
 
     // The pool zeroed the root, so every entry is empty. A unit whose walks
     // do not see the CPU caches must read those zeros from memory once the
-    // backend hands the root to the hardware.
-    __FlushEntries(table, table->Root.VirtualAddress, DMA_IOMMU_PAGE_SIZE);
+    // backend hands the root to the hardware. That covers every page of a
+    // root of several pages.
+    __FlushEntries(table, table->Root.VirtualAddress, rootSize);
     return OS_EOK;
 }
 
@@ -192,6 +231,8 @@ DMAIOMMUPageTableDestroy(
         return status;
     }
 
+    // The root block records its own length, so a root of several pages goes
+    // back to the pool in this one call.
     status = DMAIOMMUMemoryFree(unit->Memory, &table->Root);
     if (status != OS_EOK) {
         ERROR("DMAIOMMUPageTableDestroy: freeing root table at %llx failed: %u",
@@ -298,7 +339,10 @@ __ValidateMapping(
 // Counts the maximum number of table pages this mapping might need if none of
 // the tables below the root exist yet. At each depth above the leaf table,
 // (last >> shift) - (start >> shift) + 1 gives the number of distinct entries
-// the range crosses, and each of them may need one table page below it.
+// the range crosses, and each of them may need one table page below it. The
+// root is never counted, as DMAIOMMUPageTableCreate allocated it whole. Its
+// size does not change the count either: the root index only has more bits,
+// and every entry it crosses still links one page.
 static uint64_t
 __CountTablePages(
     _In_ const DMAIOMMUPageTableConfig_t* unit,
@@ -552,7 +596,7 @@ __FindLeaf(
     oserr_t                          status;
 
     for (depth = 0; depth < format->Levels - 1U; depth++) {
-        entry = &current[(address >> __LevelShift(format, depth)) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+        entry = &current[(address >> __LevelShift(format, depth)) & __IndexMask(format, depth)];
 
         if (*entry == DMA_IOMMU_PAGE_TABLE_EMPTY && install) {
             status = __LinkSparePage(table, mapping, entry, depth);
@@ -673,7 +717,7 @@ DMAIOMMUPageTableReadLeaf(
     // Walk from the root to the leaf table. An empty entry on the way means
     // no table was ever linked for this address, so no leaf is installed.
     for (level = 0; level + 1U < unit->Format->Levels; level++) {
-        entry = current[(deviceAddress >> __LevelShift(unit->Format, level)) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+        entry = current[(deviceAddress >> __LevelShift(unit->Format, level)) & __IndexMask(unit->Format, level)];
         if (entry == DMA_IOMMU_PAGE_TABLE_EMPTY) {
             return OS_EOK;
         }

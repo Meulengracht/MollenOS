@@ -22,7 +22,7 @@
 
 #include <debug.h>
 
-#include "mapping.h"
+#include <dma/iommu/mapping.h>
 
 // Context of the poll callback that the page table builder runs before each
 // leaf entry is written or cleared.

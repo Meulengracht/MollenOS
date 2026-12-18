@@ -22,7 +22,7 @@
 #include <component/timer.h>
 #include <debug.h>
 
-#include "deadline.h"
+#include <dma/iommu/deadline.h>
 
 oserr_t
 DMAIOMMUDeadlineBegin(

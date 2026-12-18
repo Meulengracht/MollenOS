@@ -121,7 +121,8 @@ DMAManagerSnapshotEvents(
 
     // A previous event read or cancellation pass may have failed, so check the
     // domains again here. If that still fails, log it and carry on, because
-    // the event copy below must not be affected.
+    // the event copy below must not be affected. Groups that are already
+    // handled are skipped, so with nothing new this wakes no one.
     propagationStatus = DMARecoveryBlockFailedUnits(manager);
     if (propagationStatus != OS_EOK) {
         ERROR("DMAManagerSnapshotEvents: failure propagation failed: %u", propagationStatus);

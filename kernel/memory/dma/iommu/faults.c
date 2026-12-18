@@ -14,30 +14,20 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * IOMMU fault worker, shared by every architecture. The iommu-faults thread
- * polls each started unit through DMAIOMMUBootUnitsPoll, passes device faults on
- * to the DMA manager and blocks the devices behind a unit that has failed.
+ * IOMMU fault worker, shared by every architecture. The iommu-worker thread
+ * enters DMAIOMMUFaultWorkerRun after starting the boot units, polls each
+ * started unit through DMAIOMMUBootUnitsPoll, passes device faults on to the
+ * DMA manager and blocks the devices behind a unit that has failed.
  */
 
 #include <component/timer.h>
 #include <debug.h>
 #include <dma/iommu.h>
+#include <dma/iommu/boot-units.h>
 #include <scheduler.h>
-#include <stdatomic.h>
-#include <threading.h>
 
-#include "attachment_private.h"
-#include "iommu-faults.h"
-#include "iommu/boot-units.h"
-
-// Whether the iommu-faults thread was created, kept in g_workerState.
-// NONE:    no thread exists. This is the value at boot, and again after a
-//          failed ThreadCreate.
-// RUNNING: the thread was created and runs until shutdown.
-enum __IOMMUFaultWorkerState {
-    __IOMMU_FAULT_WORKER_NONE = 0,
-    __IOMMU_FAULT_WORKER_RUNNING
-};
+#include "../attachment_private.h"
+#include "faults.h"
 
 // What the worker does with one unit index.
 // POLLING: the index is polled every round. This is the value at boot. An
@@ -64,10 +54,7 @@ typedef struct __IOMMUFaultUnit {
     uint64_t                   DroppedCount;
 } __IOMMUFaultUnit_t;
 
-// Holds an enum __IOMMUFaultWorkerState.
-static _Atomic(int) g_workerState = __IOMMU_FAULT_WORKER_NONE;
-
-// Only the iommu-faults thread reads and writes these records, one round at a
+// Only the iommu-worker thread reads and writes these records, one round at a
 // time, so they need no lock.
 static __IOMMUFaultUnit_t g_faultUnits[DMA_IOMMU_MAX_UNITS];
 
@@ -263,15 +250,11 @@ DMAIOMMUFaultWorkerRound(void)
     DMAManagerRelease(&manager);
 }
 
-// Entry of the iommu-faults thread. It never returns.
-static void
-__FaultWorker(
-    _In_ void* argument)
+void
+DMAIOMMUFaultWorkerRun(void)
 {
     OSTimestamp_t deadline;
     oserr_t       status;
-
-    _CRT_UNUSED(argument);
 
     for (;;) {
         // SchedulerSleep takes a deadline on the monotonic clock, which a
@@ -286,40 +269,9 @@ __FaultWorker(
         // runs so faults keep being reported.
         status = SchedulerSleep(&deadline);
         if (status != OS_EOK && status != OS_EINTERRUPTED) {
-            ERROR("__FaultWorker: sleeping between two rounds failed: %u", status);
+            ERROR("DMAIOMMUFaultWorkerRun: sleeping between two rounds failed: %u", status);
         }
 
         DMAIOMMUFaultWorkerRound();
     }
-}
-
-oserr_t
-DMAIOMMUFaultWorkerStart(void)
-{
-    int     expected = __IOMMU_FAULT_WORKER_NONE;
-    uuid_t  thread;
-    oserr_t status;
-
-    if (!atomic_compare_exchange_strong(&g_workerState, &expected, __IOMMU_FAULT_WORKER_RUNNING)) {
-        ERROR("DMAIOMMUFaultWorkerStart: the IOMMU fault worker is already running");
-        return OS_EBUSY;
-    }
-
-    status = ThreadCreate(
-        "iommu-faults",
-        __FaultWorker,
-        NULL,
-        THREADING_KERNELMODE,
-        UUID_INVALID,
-        0,
-        0,
-        &thread
-    );
-    if (status != OS_EOK) {
-        // No thread exists, so a later call may try again.
-        atomic_store(&g_workerState, __IOMMU_FAULT_WORKER_NONE);
-        ERROR("DMAIOMMUFaultWorkerStart: creating the iommu-faults thread failed: %u", status);
-        return status;
-    }
-    return OS_EOK;
 }

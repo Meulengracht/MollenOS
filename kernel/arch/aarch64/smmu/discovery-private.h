@@ -35,6 +35,10 @@
 #define ARM_SMMU_MAX_RANGES   256U
 #define ARM_SMMU_MAX_HELD_IDS 256U
 
+// The unit index that asks for the mappings of a named device to every unit
+// together (__ResolveNamedRoute in discovery.c).
+#define ARM_SMMU_ANY_UNIT     UINT32_MAX
+
 /**
  * @brief One rule mapping a device's requester IDs onto an SMMU stream ID range.
  *

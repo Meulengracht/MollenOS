@@ -29,7 +29,15 @@ extern void __cxa_module_tls_thread_finit(void);
 CRTDECL(void, __cxa_tls_thread_cleanup(void *Dso));
 CRTDECL(void, __cxa_tls_module_cleanup(void *Dso));
 CRTDECL(int,  __tls_prepare_modules(void));
-extern void dllmain(int action);
+
+// Weak default hook for DLLs that do not define their own lifecycle handler.
+// A library that provides a strong dllmain overrides this stub at link time.
+__attribute__((weak)) void
+dllmain(int action)
+{
+    _CRT_UNUSED(action);
+}
+
 extern void *__dso_handle;
 
 void

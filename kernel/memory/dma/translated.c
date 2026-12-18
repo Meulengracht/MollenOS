@@ -268,11 +268,12 @@ __ValidateExtents(
 // fills in the segment once the IOVA range is known.
 static oserr_t
 __CreateMappingRecord(
-    _In_  struct DMAAddressSpace*   space,
-    _In_  const SHMSG_t*            extents,
-    _In_  int                       extentCount,
-    _In_  uint64_t                  length,
-    _In_  enum DMADirection         direction,
+    _In_  struct DMAAddressSpace*    space,
+    _In_  const SHMSG_t*             extents,
+    _In_  int                        extentCount,
+    _In_  uint64_t                   length,
+    _In_  enum DMADirection          direction,
+    _In_  enum DMAIOMMUPageKind      kind,
     _Out_ struct DMAAddressMapping** mappingOut)
 {
     struct DMAAddressMapping* mapping;
@@ -311,6 +312,7 @@ __CreateMappingRecord(
     memcpy(translated->Extents, extents, extentBytes);
     translated->Config.Length = length;
     translated->Config.Direction = direction;
+    translated->Config.Kind = kind;
     translated->Config.Extents = translated->Extents;
     translated->Config.ExtentCount = extentCount;
 
@@ -409,6 +411,7 @@ DMATranslatedMappingPrepare(
     _In_    uint64_t                         addressLimit,
     _In_    enum DMADirection                direction,
     _In_    const struct DMAMapRequirements* requirements,
+    _In_    enum DMAIOMMUPageKind            kind,
     _InOut_ struct DMAAddressMapping**       mappingOut)
 {
     struct DMAAddressMapping* mapping;
@@ -454,6 +457,7 @@ DMATranslatedMappingPrepare(
         extentCount,
         request.Length,
         direction,
+        kind,
         &mapping
     );
     if (status != OS_EOK) {
