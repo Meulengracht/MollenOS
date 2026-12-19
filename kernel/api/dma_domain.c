@@ -46,11 +46,12 @@
 // DoorbellPages and DoorbellPageCount: the distinct doorbell pages that the
 // requesters write their message interrupts to.
 typedef struct __DomainCreateWork {
-    OSDmaDomainParameters_t Parameters;
-    uint32_t                HardwareIDs[DMA_DOMAIN_MAX_MEMBERS];
-    DMADomainLayout_t       Layout;
-    uint64_t                DoorbellPages[DMA_DOMAIN_MAX_MEMBERS];
-    uint32_t                DoorbellPageCount;
+    OSDmaDomainParameters_t   Parameters;
+    uint32_t                  HardwareIDs[DMA_DOMAIN_MAX_MEMBERS];
+    enum SHMDeviceCachePolicy CachePolicy;
+    DMADomainLayout_t         Layout;
+    uint64_t                  DoorbellPages[DMA_DOMAIN_MAX_MEMBERS];
+    uint32_t                  DoorbellPageCount;
 } __DomainCreateWork_t;
 
 // Checks the parts of a create request that the domain code does not check
@@ -62,9 +63,20 @@ static oserr_t
 __ValidateCreateParameters(
     _In_ const OSDmaDomainParameters_t* parameters)
 {
+    uint32_t expectedKind;
+
     if (parameters->Version != DMA_ATTACHMENT_VERSION || parameters->Flags != 0 ||
         parameters->RequesterCount == 0 || parameters->RequesterCount > DMA_DOMAIN_MAX_MEMBERS ||
         parameters->DeviceCount == 0 || parameters->DeviceCount > DMA_DOMAIN_MAX_MEMBERS) {
+        return OS_EINVALPARAMS;
+    }
+
+    expectedKind = parameters->Requesters[0].Kind;
+    if (expectedKind != DMA_REQUESTER_PCI && expectedKind != DMA_REQUESTER_DEVICE_TREE) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (expectedKind == DMA_REQUESTER_DEVICE_TREE && parameters->WindowCount != 0) {
         return OS_EINVALPARAMS;
     }
 
@@ -79,8 +91,18 @@ __ValidateCreateParameters(
             continue;
         }
 
-        if (requester->Kind != DMA_REQUESTER_PCI || requester->Reserved != 0 || requester->Id > UINT16_MAX) {
+        if (requester->Kind != expectedKind || requester->Reserved != 0) {
             return OS_EINVALPARAMS;
+        }
+
+        if (requester->Kind == DMA_REQUESTER_PCI) {
+            if (requester->Id > UINT16_MAX) {
+                return OS_EINVALPARAMS;
+            }
+        } else {
+            if (requester->Segment != 0 || requester->Id == 0 || requester->Id == UINT32_MAX) {
+                return OS_EINVALPARAMS;
+            }
         }
 
         for (uint32_t j = 0; j < i; j++) {
@@ -203,6 +225,7 @@ __ResolveRequesters(
 {
     const OSDmaDomainParameters_t* parameters = &work->Parameters;
     DMAIOMMUUnit_t*                unit = NULL;
+    enum SHMDeviceCachePolicy      cachePolicy = SHMDeviceCacheUnknown;
     uint64_t                       limit = parameters->AddressLimit;
     oserr_t                        status;
 
@@ -210,11 +233,22 @@ __ResolveRequesters(
         const OSDmaRequester_t* requester = &parameters->Requesters[i];
         DMAIOMMURoute_t         route;
 
-        status = ArchIommuResolvePci(requester->Segment, (uint16_t)requester->Id, &route);
+        if (requester->Kind == DMA_REQUESTER_PCI) {
+            status = ArchIommuResolvePci(requester->Segment, (uint16_t)requester->Id, &route);
+        } else {
+            status = ArchIommuResolveDeviceTree(requester->Id, &route);
+        }
         if (status != OS_EOK) {
-            WARNING("__ResolveRequesters: %u:%04x has no usable IOMMU route: %u",
-                    requester->Segment, requester->Id, status);
+            WARNING("__ResolveRequesters: kind %u requester %u:%x has no usable IOMMU route: %u",
+                    requester->Kind, requester->Segment, requester->Id, status);
             return status;
+        }
+
+        if (route.CachePolicy != SHMDeviceCacheCoherent &&
+            route.CachePolicy != SHMDeviceCacheNonCoherent) {
+            WARNING("__ResolveRequesters: kind %u requester %u:%x has unknown cache policy %u",
+                    requester->Kind, requester->Segment, requester->Id, (uint32_t)route.CachePolicy);
+            return OS_ENOTSUPPORTED;
         }
 
         if (unit != NULL && route.Unit != unit) {
@@ -223,13 +257,22 @@ __ResolveRequesters(
             return OS_ENOTSUPPORTED;
         }
 
+        if (cachePolicy != SHMDeviceCacheUnknown && route.CachePolicy != cachePolicy) {
+            WARNING("__ResolveRequesters: kind %u requester %u:%x cache policy %u disagrees with %u",
+                    requester->Kind, requester->Segment, requester->Id,
+                    (uint32_t)route.CachePolicy, (uint32_t)cachePolicy);
+            return OS_ENOTSUPPORTED;
+        }
+
         unit = route.Unit;
+        cachePolicy = route.CachePolicy;
         work->HardwareIDs[i] = route.HardwareID;
         if (route.AddressLimit < limit) {
             limit = route.AddressLimit;
         }
     }
 
+    work->CachePolicy = cachePolicy;
     *unitOut = unit;
     *limitOut = limit;
     return OS_EOK;
@@ -264,6 +307,10 @@ __FindDoorbellPages(
 
     for (uint32_t i = 0; i < parameters->RequesterCount; i++) {
         const OSDmaRequester_t* requester = &parameters->Requesters[i];
+
+        if (requester->Kind != DMA_REQUESTER_PCI) {
+            continue;
+        }
 
         status = ArchInterruptGetPciDoorbellPage(requester->Segment, (uint16_t)requester->Id, &page);
         if (status == OS_ENOTSUPPORTED) {
@@ -443,7 +490,7 @@ ScDmaDomainCreate(
         .ID = id.Value,
         .Host = work->Parameters.Host,
         .RequesterGroup = work->Layout.RequesterGroup,
-        .CachePolicy = SHMDeviceCacheCoherent,
+        .CachePolicy = work->CachePolicy,
         .AddressLimit = work->Layout.AddressLimit,
         .HardwareIDs = &work->HardwareIDs[0],
         .HardwareIDCount = work->Parameters.RequesterCount,

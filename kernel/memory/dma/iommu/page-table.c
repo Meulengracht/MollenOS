@@ -46,6 +46,77 @@ __FailTable(
     return status;
 }
 
+// Returns the entry width in bytes (4 or 8). Zero defaults to 8 so
+// existing 64-bit formats do not need to set EntrySize.
+static uint32_t
+__FormatEntrySize(
+    _In_ const DMAIOMMUPageTableFormat_t* format)
+{
+    return format->EntrySize == 0 ? 8U : format->EntrySize;
+}
+
+// Returns the number of device address bits indexed by each table level (9 or
+// 10). Zero defaults to 9 for 512-entry 64-bit tables.
+static unsigned int
+__FormatLevelBits(
+    _In_ const DMAIOMMUPageTableFormat_t* format)
+{
+    return format->LevelBits == 0 ? DMA_IOMMU_PAGE_TABLE_LEVEL_BITS : format->LevelBits;
+}
+
+// Returns the number of entries in one 4 KiB table page for format.
+static uint64_t
+__FormatLevelEntries(
+    _In_ const DMAIOMMUPageTableFormat_t* format)
+{
+    return 1ULL << __FormatLevelBits(format);
+}
+
+// Reads entry index from a table page whose entries are entrySize bytes wide.
+static uint64_t
+__ReadEntry(
+    _In_ const volatile void* table,
+    _In_ uint32_t             entrySize,
+    _In_ uint64_t             index)
+{
+    if (entrySize == 4U) {
+        return ((const volatile uint32_t*)table)[index];
+    }
+    return ((const volatile uint64_t*)table)[index];
+}
+
+// Returns the CPU pointer to entry index inside table for flushing.
+static volatile void*
+__EntryPointer(
+    _In_ volatile void* table,
+    _In_ uint32_t       entrySize,
+    _In_ uint64_t       index)
+{
+    return (volatile uint8_t*)table + index * entrySize;
+}
+
+// Writes one entry of entrySize bytes into table at index.
+static oserr_t
+__WriteEntry(
+    _In_ const DMAIOMMUPageTable_t* table,
+    _In_ volatile void*             tableBase,
+    _In_ uint32_t                   entrySize,
+    _In_ uint64_t                   index,
+    _In_ uint64_t                   value)
+{
+    if (entrySize == 4U) {
+        if ((value >> 32) != 0) {
+            ERROR("__WriteEntry: encoded value %llx overflows 32-bit entry at %llx",
+                  (unsigned long long)value, (unsigned long long)table->Unit->UnitAddress);
+            return __FailTable(table, OS_EUNKNOWN);
+        }
+        ((volatile uint32_t*)tableBase)[index] = (uint32_t)value;
+        return OS_EOK;
+    }
+    ((volatile uint64_t*)tableBase)[index] = value;
+    return OS_EOK;
+}
+
 // Passes a range of table memory the builder has just written to the unit's
 // Flush hook. Units with coherent table walks have no hook.
 static void
@@ -62,28 +133,30 @@ __FlushEntries(
 }
 
 // Returns the right shift that turns a device address into the entry index at
-// depth (0 for the root). Every level below takes 9 more address bits, and the
-// leaf table at depth Levels - 1 uses the bits just above the 12-bit offset.
+// depth (0 for the root). Every level below takes LevelBits more address bits,
+// and the leaf table at depth Levels - 1 uses the bits just above the 12-bit offset.
 static unsigned int
 __LevelShift(
     _In_ const DMAIOMMUPageTableFormat_t* format,
     _In_ unsigned int                     depth)
 {
-    return DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * (format->Levels - 1U - depth);
+    return DMA_IOMMU_PAGE_SHIFT + __FormatLevelBits(format) * (format->Levels - 1U - depth);
 }
 
 // Returns the mask that keeps the entry index at depth after the shift. Every
-// table below the root has 512 entries. The root has 512 entries per page, so
-// a root of 2^RootPageShift pages takes RootPageShift more address bits.
+// table below the root has 2^LevelBits entries. The root has 2^RootPageShift
+// pages, so its index takes RootPageShift more address bits.
 static uint64_t
 __IndexMask(
     _In_ const DMAIOMMUPageTableFormat_t* format,
     _In_ unsigned int                     depth)
 {
+    uint64_t entries = __FormatLevelEntries(format);
+
     if (depth == 0) {
-        return ((uint64_t)DMA_IOMMU_PAGE_TABLE_ENTRIES << format->RootPageShift) - 1U;
+        return (entries << format->RootPageShift) - 1U;
     }
-    return DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U;
+    return entries - 1U;
 }
 
 // Returns the size of the root in bytes: 2^RootPageShift pages of 4 KiB.
@@ -125,15 +198,28 @@ __FreePages(
     return OS_EOK;
 }
 
-// Checks that the unit has a format the builder can walk: 3 to 6 levels, a
-// root of at most 16 pages, all four entry callbacks, and a walk that covers
-// the unit's AddressLimit.
+// Checks that a value is a non-zero power of two.
+static bool
+__IsPowerOfTwo(
+    _In_ uint64_t value)
+{
+    return value != 0 && (value & (value - 1ULL)) == 0;
+}
+
+// Checks that the unit has a format the builder can walk: 2 to 6 levels, a
+// matching EntrySize/LevelBits pair filling 4 KiB pages, a root of at most 16
+// pages, valid optional large-leaf hint sizes, all required entry callbacks,
+// and a walk that covers the unit's AddressLimit.
 static oserr_t
 __ValidateFormat(
     _In_ const DMAIOMMUPageTableConfig_t* unit)
 {
     const DMAIOMMUPageTableFormat_t* format = unit->Format;
+    uint32_t                         entrySize;
+    unsigned int                     levelBits;
     unsigned int                     coveredBits;
+    uint64_t                         tableReach;
+    uint64_t                         previousSize;
 
     if (format == NULL) {
         ERROR("__ValidateFormat: unit at %llx has no table format", (unsigned long long)unit->UnitAddress);
@@ -143,6 +229,28 @@ __ValidateFormat(
     if (format->Levels < DMA_IOMMU_PAGE_TABLE_MIN_LEVELS || format->Levels > DMA_IOMMU_PAGE_TABLE_MAX_LEVELS) {
         ERROR("__ValidateFormat: %u table levels at %llx are not supported",
               format->Levels, (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    if (format->EntrySize != 0 && format->EntrySize != 4U && format->EntrySize != 8U) {
+        ERROR("__ValidateFormat: entry size %u at %llx is not supported",
+              format->EntrySize, (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    if (format->LevelBits != 0 &&
+        (format->LevelBits < DMA_IOMMU_PAGE_TABLE_MIN_LEVEL_BITS ||
+         format->LevelBits > DMA_IOMMU_PAGE_TABLE_MAX_LEVEL_BITS)) {
+        ERROR("__ValidateFormat: %u index bits per level at %llx are not supported",
+              format->LevelBits, (unsigned long long)unit->UnitAddress);
+        return OS_EINVALPARAMS;
+    }
+
+    entrySize = __FormatEntrySize(format);
+    levelBits = __FormatLevelBits(format);
+    if ((size_t)DMA_IOMMU_PAGE_SIZE != ((size_t)1U << levelBits) * entrySize) {
+        ERROR("__ValidateFormat: %u-byte entries with %u index bits at %llx do not match one %u-byte table page",
+              entrySize, levelBits, (unsigned long long)unit->UnitAddress, DMA_IOMMU_PAGE_SIZE);
         return OS_EINVALPARAMS;
     }
 
@@ -159,12 +267,39 @@ __ValidateFormat(
         return OS_EINVALPARAMS;
     }
 
-    // A walk with Levels levels covers the 12 offset bits plus 9 bits per
+    if (format->LeafSizeCount > DMA_IOMMU_PAGE_TABLE_MAX_LEAF_SIZES) {
+        ERROR("__ValidateFormat: leaf size count %u at %llx exceeds %u",
+              format->LeafSizeCount, (unsigned long long)unit->UnitAddress,
+              DMA_IOMMU_PAGE_TABLE_MAX_LEAF_SIZES);
+        return OS_EINVALPARAMS;
+    }
+
+    if (format->LeafSizeCount != 0) {
+        if (format->EncodeLeafSized == NULL) {
+            ERROR("__ValidateFormat: leaf size hints at %llx require EncodeLeafSized",
+                  (unsigned long long)unit->UnitAddress);
+            return OS_EINVALPARAMS;
+        }
+        tableReach = (uint64_t)DMA_IOMMU_PAGE_SIZE << levelBits;
+        previousSize = UINT64_MAX;
+        for (uint32_t i = 0; i < format->LeafSizeCount; i++) {
+            uint64_t leafSize = format->LeafSizes[i];
+
+            if (!__IsPowerOfTwo(leafSize) || leafSize <= DMA_IOMMU_PAGE_SIZE ||
+                leafSize > tableReach || leafSize >= previousSize) {
+                ERROR("__ValidateFormat: invalid leaf hint size %llu at index %u at %llx",
+                      (unsigned long long)leafSize, i, (unsigned long long)unit->UnitAddress);
+                return OS_EINVALPARAMS;
+            }
+            previousSize = leafSize;
+        }
+    }
+
+    // A walk with Levels levels covers the 12 offset bits plus LevelBits per
     // level, and a root of 2^RootPageShift pages adds RootPageShift bits. A
     // device address above that would wrap around in the root table and use
-    // the same entries as a lower address. 6 levels cover 66 bits, more than
-    // a uint64_t holds, so the shift is only done below 64 bits.
-    coveredBits = DMA_IOMMU_PAGE_SHIFT + DMA_IOMMU_PAGE_TABLE_LEVEL_BITS * format->Levels +
+    // the same entries as a lower address.
+    coveredBits = DMA_IOMMU_PAGE_SHIFT + levelBits * format->Levels +
                   format->RootPageShift;
     if (coveredBits < 64U && (unit->AddressLimit >> coveredBits) != 0) {
         ERROR("__ValidateFormat: address limit %llx at %llx needs more than the %u bits of %u table levels "
@@ -481,17 +616,22 @@ DMAIOMMUPageTableMappingRelease(
 }
 
 // Moves one pre-allocated table page from mapping->SparePages to table->Pages
-// and links its physical address into the empty entry at depth level. Once
-// linked, the page stays on table->Pages until DMAIOMMUPageTableDestroy runs.
+// and links its physical address into empty entryIndex inside parentTable at
+// depth level. Once linked, the page stays on table->Pages until
+// DMAIOMMUPageTableDestroy runs.
 static oserr_t
 __LinkSparePage(
     _In_ DMAIOMMUPageTable_t*        table,
     _In_ DMAIOMMUPageTableMapping_t* mapping,
-    _In_ volatile uint64_t*          entry,
+    _In_ volatile void*              parentTable,
+    _In_ uint64_t                    entryIndex,
     _In_ unsigned int                level)
 {
     const DMAIOMMUPageTableConfig_t* unit = table->Unit;
+    uint32_t                         entrySize = __FormatEntrySize(unit->Format);
     __TablePage_t*                   page;
+    uint64_t                         encoded;
+    oserr_t                          status;
 
     if (mapping->SparePages.head == NULL) {
         ERROR("__LinkSparePage: no spare pages left at %llx", (unsigned long long)unit->UnitAddress);
@@ -515,8 +655,12 @@ __LinkSparePage(
     // before the entry write.
     __FlushEntries(table, page->Block.VirtualAddress, DMA_IOMMU_PAGE_SIZE);
     unit->Barrier();
-    *entry = unit->Format->EncodeTable(page->Block.PhysicalAddress, level);
-    __FlushEntries(table, entry, sizeof(*entry));
+    encoded = unit->Format->EncodeTable(page->Block.PhysicalAddress, level);
+    status = __WriteEntry(table, parentTable, entrySize, entryIndex, encoded);
+    if (status != OS_EOK) {
+        return status;
+    }
+    __FlushEntries(table, __EntryPointer(parentTable, entrySize, entryIndex), entrySize);
     return OS_EOK;
 }
 
@@ -529,7 +673,7 @@ __DecodeTableEntry(
     _In_  const DMAIOMMUPageTable_t* table,
     _In_  uint64_t                   entry,
     _In_  unsigned int               level,
-    _Out_ volatile uint64_t**        tableOut)
+    _Out_ volatile void**            tableOut)
 {
     const DMAIOMMUPageTableConfig_t* unit = table->Unit;
     const DMAIOMMUMemory_t*          memory = unit->Memory;
@@ -556,7 +700,7 @@ __DecodeTableEntry(
         return OS_EUNKNOWN;
     }
 
-    *tableOut = (volatile uint64_t*)(memory->Mapping + offset);
+    *tableOut = (volatile void*)(memory->Mapping + offset);
     return OS_EOK;
 }
 
@@ -567,7 +711,7 @@ __FollowTableEntry(
     _In_  const DMAIOMMUPageTable_t* table,
     _In_  uint64_t                   entry,
     _In_  unsigned int               level,
-    _Out_ volatile uint64_t**        tableOut)
+    _Out_ volatile void**            tableOut)
 {
     oserr_t status;
 
@@ -578,41 +722,75 @@ __FollowTableEntry(
     return OS_EOK;
 }
 
-// Walks from Root down to the leaf entry for address. Set install to true
-// during writes so missing tables are filled from SparePages, and false during
-// clears so a missing table is reported as table damage.
+// Walks from Root down to the leaf table and index for address. Set install to
+// true during writes so missing tables are filled from SparePages, and false
+// during clears so a missing table is reported as table damage.
 static oserr_t
 __FindLeaf(
     _In_  DMAIOMMUPageTable_t*        table,
     _In_  DMAIOMMUPageTableMapping_t* mapping,
     _In_  uint64_t                    address,
     _In_  bool                        install,
-    _Out_ volatile uint64_t**         leafOut)
+    _Out_ volatile void**             leafTableOut,
+    _Out_ uint64_t*                   leafIndexOut)
 {
     const DMAIOMMUPageTableFormat_t* format = table->Unit->Format;
-    volatile uint64_t*               current = table->Root.VirtualAddress;
-    volatile uint64_t*               entry;
+    uint32_t                         entrySize = __FormatEntrySize(format);
+    uint64_t                         levelMask = __FormatLevelEntries(format) - 1U;
+    volatile void*                   current = table->Root.VirtualAddress;
+    uint64_t                         index;
+    uint64_t                         entry;
     unsigned int                     depth;
     oserr_t                          status;
 
     for (depth = 0; depth < format->Levels - 1U; depth++) {
-        entry = &current[(address >> __LevelShift(format, depth)) & __IndexMask(format, depth)];
+        index = (address >> __LevelShift(format, depth)) & __IndexMask(format, depth);
+        entry = __ReadEntry(current, entrySize, index);
 
-        if (*entry == DMA_IOMMU_PAGE_TABLE_EMPTY && install) {
-            status = __LinkSparePage(table, mapping, entry, depth);
+        if (entry == DMA_IOMMU_PAGE_TABLE_EMPTY && install) {
+            status = __LinkSparePage(table, mapping, current, index, depth);
             if (status != OS_EOK) {
                 return status;
             }
+            entry = __ReadEntry(current, entrySize, index);
         }
 
-        status = __FollowTableEntry(table, *entry, depth, &current);
+        status = __FollowTableEntry(table, entry, depth, &current);
         if (status != OS_EOK) {
             return status;
         }
     }
 
-    *leafOut = &current[(address >> DMA_IOMMU_PAGE_SHIFT) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+    *leafTableOut = current;
+    *leafIndexOut = (address >> DMA_IOMMU_PAGE_SHIFT) & levelMask;
     return OS_EOK;
+}
+
+// Chooses the largest contiguous page size hint covering the current 4 KiB
+// page inside an extent. Both the device range and physical range for that
+// aligned run must match in low offset bits and fit inside the extent.
+static uint64_t
+__SelectLeafSize(
+    _In_ const DMAIOMMUPageTableFormat_t* format,
+    _In_ uint64_t                         extentDeviceBase,
+    _In_ uint64_t                         extentPhysicalBase,
+    _In_ uint64_t                         extentLength,
+    _In_ uint64_t                         extentOffset)
+{
+    uint64_t deviceAddress = extentDeviceBase + extentOffset;
+    uint64_t physicalAddress = extentPhysicalBase + extentOffset;
+
+    for (uint32_t i = 0; i < format->LeafSizeCount; i++) {
+        uint64_t size = format->LeafSizes[i];
+        uint64_t offsetInRun = deviceAddress & (size - 1ULL);
+
+        if ((physicalAddress & (size - 1ULL)) == offsetInRun &&
+            extentOffset >= offsetInRun &&
+            extentLength - (extentOffset - offsetInRun) >= size) {
+            return size;
+        }
+    }
+    return DMA_IOMMU_PAGE_SIZE;
 }
 
 oserr_t
@@ -624,8 +802,14 @@ DMAIOMMUPageTableWriteLeaves(
 {
     const DMAIOMMUPageTableFormat_t* format = table->Unit->Format;
     const DMAIOMMUMappingConfig_t*   config = mapping->Config;
-    volatile uint64_t*               leaf;
+    uint32_t                         entrySize = __FormatEntrySize(format);
+    volatile void*                   leafTable;
+    uint64_t                         leafIndex;
+    uint64_t                         extentDeviceBase = config->DeviceAddress;
     uint64_t                         deviceAddress;
+    uint64_t                         physicalAddress;
+    uint64_t                         leafSize;
+    uint64_t                         encoded;
     uint64_t                         extentOffset;
     int                              index;
     oserr_t                          status;
@@ -640,25 +824,47 @@ DMAIOMMUPageTableWriteLeaves(
             }
 
             deviceAddress = config->DeviceAddress + mapping->InstalledBytes;
-            status = __FindLeaf(table, mapping, deviceAddress, true, &leaf);
+            status = __FindLeaf(table, mapping, deviceAddress, true, &leafTable, &leafIndex);
             if (status != OS_EOK) {
                 return status;
             }
 
-            if (*leaf != DMA_IOMMU_PAGE_TABLE_EMPTY) {
+            if (__ReadEntry(leafTable, entrySize, leafIndex) != DMA_IOMMU_PAGE_TABLE_EMPTY) {
                 ERROR("DMAIOMMUPageTableWriteLeaves: device address %llx is already mapped at %llx",
                       (unsigned long long)deviceAddress, (unsigned long long)table->Unit->UnitAddress);
                 return OS_EEXISTS;
             }
 
-            *leaf = format->EncodeLeaf(
-                config->Extents[index].Address + extentOffset,
-                config->Direction,
-                config->Kind
-            );
-            __FlushEntries(table, leaf, sizeof(*leaf));
+            physicalAddress = config->Extents[index].Address + extentOffset;
+            if (format->EncodeLeafSized != NULL) {
+                leafSize = __SelectLeafSize(
+                    format,
+                    extentDeviceBase,
+                    config->Extents[index].Address,
+                    config->Extents[index].Length,
+                    extentOffset
+                );
+                encoded = format->EncodeLeafSized(
+                    physicalAddress,
+                    leafSize,
+                    config->Direction,
+                    config->Kind
+                );
+            } else {
+                encoded = format->EncodeLeaf(
+                    physicalAddress,
+                    config->Direction,
+                    config->Kind
+                );
+            }
+            status = __WriteEntry(table, leafTable, entrySize, leafIndex, encoded);
+            if (status != OS_EOK) {
+                return status;
+            }
+            __FlushEntries(table, __EntryPointer(leafTable, entrySize, leafIndex), entrySize);
             mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;
         }
+        extentDeviceBase += config->Extents[index].Length;
     }
     return OS_EOK;
 }
@@ -670,9 +876,11 @@ DMAIOMMUPageTableClearLeaves(
     _In_ DMAIOMMUPageTablePoll_t     poll,
     _In_ void*                       pollContext)
 {
-    volatile uint64_t* leaf;
-    uint64_t           deviceAddress;
-    oserr_t            status;
+    uint32_t       entrySize = __FormatEntrySize(table->Unit->Format);
+    volatile void* leafTable;
+    uint64_t       leafIndex;
+    uint64_t       deviceAddress;
+    oserr_t        status;
 
     // Clear from the end of the written range down to zero so an interrupted
     // unmap leaves a contiguous prefix that a later retry can finish cleanly.
@@ -683,12 +891,15 @@ DMAIOMMUPageTableClearLeaves(
         }
 
         deviceAddress = mapping->Config->DeviceAddress + mapping->InstalledBytes - DMA_IOMMU_PAGE_SIZE;
-        status = __FindLeaf(table, mapping, deviceAddress, false, &leaf);
+        status = __FindLeaf(table, mapping, deviceAddress, false, &leafTable, &leafIndex);
         if (status != OS_EOK) {
             return status;
         }
-        *leaf = DMA_IOMMU_PAGE_TABLE_EMPTY;
-        __FlushEntries(table, leaf, sizeof(*leaf));
+        status = __WriteEntry(table, leafTable, entrySize, leafIndex, DMA_IOMMU_PAGE_TABLE_EMPTY);
+        if (status != OS_EOK) {
+            return status;
+        }
+        __FlushEntries(table, __EntryPointer(leafTable, entrySize, leafIndex), entrySize);
         mapping->InstalledBytes -= DMA_IOMMU_PAGE_SIZE;
     }
     return OS_EOK;
@@ -701,7 +912,9 @@ DMAIOMMUPageTableReadLeaf(
     _Out_ uint64_t*                  entryOut)
 {
     const DMAIOMMUPageTableConfig_t* unit = table->Unit;
-    volatile uint64_t*               current = table->Root.VirtualAddress;
+    uint32_t                         entrySize = __FormatEntrySize(unit->Format);
+    uint64_t                         levelMask = __FormatLevelEntries(unit->Format) - 1U;
+    volatile void*                   current = table->Root.VirtualAddress;
     uint64_t                         entry;
     unsigned int                     level;
     oserr_t                          status;
@@ -717,7 +930,11 @@ DMAIOMMUPageTableReadLeaf(
     // Walk from the root to the leaf table. An empty entry on the way means
     // no table was ever linked for this address, so no leaf is installed.
     for (level = 0; level + 1U < unit->Format->Levels; level++) {
-        entry = current[(deviceAddress >> __LevelShift(unit->Format, level)) & __IndexMask(unit->Format, level)];
+        entry = __ReadEntry(
+            current,
+            entrySize,
+            (deviceAddress >> __LevelShift(unit->Format, level)) & __IndexMask(unit->Format, level)
+        );
         if (entry == DMA_IOMMU_PAGE_TABLE_EMPTY) {
             return OS_EOK;
         }
@@ -728,6 +945,6 @@ DMAIOMMUPageTableReadLeaf(
         }
     }
 
-    *entryOut = current[(deviceAddress >> DMA_IOMMU_PAGE_SHIFT) & (DMA_IOMMU_PAGE_TABLE_ENTRIES - 1U)];
+    *entryOut = __ReadEntry(current, entrySize, (deviceAddress >> DMA_IOMMU_PAGE_SHIFT) & levelMask);
     return OS_EOK;
 }

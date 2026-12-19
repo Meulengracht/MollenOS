@@ -322,6 +322,50 @@ SHMDeviceAllocate(
     _InOut_ SHMDeviceMapping_t**          mappingOut);
 
 /**
+ * @brief Create zeroed storage that a device shares with the CPU, with the CPU
+ * cache policy the device needs.
+ *
+ * The storage is ordinary memory: its pages do not have to be contiguous and
+ * do not come from the device pool. It is created in the calling process and
+ * mapped there, and grant tokens can share it with other processes. No device
+ * mapping is created. Map the storage for the device afterwards, for example
+ * with a persistent mapping, which follows the storage's cache policy.
+ *
+ * The CPU cache policy comes from the context:
+ *   - SHMDeviceCacheNonCoherent: the device does not see the CPU cache, so
+ *     every CPU mapping of the storage is uncached (SHMCpuCacheUncached). Its
+ *     device mappings then need no cache work, at the price of slow CPU reads.
+ *   - SHMDeviceCacheCoherent: the device sees the CPU cache, so the storage is
+ *     ordinary cached memory (SHMCpuCacheCached).
+ * A context with any other policy is refused. Such a context cannot be opened.
+ * A context behind an IOMMU has the policy of its translated domain, which
+ * describes the device's own accesses in the same way.
+ *
+ * The bound context is the whole permission check. A context whose binding no
+ * longer accepts work (stopped or being stopped) does not get a valid Submit
+ * token, so it cannot create storage.
+ *
+ * Release the storage with SHMDetach.
+ *
+ * @param operation Context Submit token. Keep it until the result is copied
+ *                  out or failure cleanup is done.
+ * @param context Context. Hold a reference until the call returns.
+ * @param size Nonzero number of bytes. The storage covers whole pages.
+ * @param bufferOut Receives the buffer handle, including the CPU pointer.
+ *                  Unchanged on failure.
+ * @return OS_EOK on success. OS_EINVALPARAMS for NULL arguments, a zero or
+ *         too large size, or an invalid token. OS_ENOTSUPPORTED for a context
+ *         without a known cache policy. Errors from SHMCreateStorage are
+ *         returned as they are. Nothing stays allocated on failure.
+ */
+KERNELABI oserr_t KERNELAPI
+SHMDeviceCreateStorage(
+    _In_  SHMDeviceOperation_t* operation,
+    _In_  SHMDeviceContext_t*   context,
+    _In_  size_t                size,
+    _Out_ SHMHandle_t*          bufferOut);
+
+/**
  * @brief Prepare a streaming mapping for a device transfer.
  *
  * Reserves the range for the device and makes earlier CPU writes visible to it.

@@ -91,7 +91,7 @@ MSAllocationCreate(
     allocation->Length      = pageCount * pageSize;
     allocation->Flags       = flags;
     allocation->References  = 1;
-    allocation->CloneOf     = NULL;
+    allocation->CloneSource = (struct MSCloneSource) { .ContextID = UUID_INVALID };
     allocation->SHM = (struct MSRestrictedMapping) { 0 };
     MSContextAddAllocation(context, allocation);
 
@@ -173,16 +173,17 @@ MSAllocationFree(
         _In_  struct MSContext*     context,
         _In_  vaddr_t               address,
         _In_  size_t                length,
-        _Out_ struct MSAllocation** clonedFrom)
+        _Out_ struct MSCloneSource* cloneSourceOut)
 {
     struct MSAllocation* allocation = NULL;
     size_t               pageSize = GetMemorySpacePageSize();
     size_t               alignedLength = length;
     oserr_t              oserr;
 
-    if (context == NULL || address == 0 || length == 0 || clonedFrom == NULL) {
+    if (context == NULL || address == 0 || length == 0 || cloneSourceOut == NULL) {
         return OS_EINVALPARAMS;
     }
+    *cloneSourceOut = (struct MSCloneSource) { .ContextID = UUID_INVALID };
 
     // The address must be on a page boundary.
     if (address & (pageSize - 1)) {
@@ -213,11 +214,11 @@ MSAllocationFree(
     size_t count = alignedLength / pageSize;
     bitmap_set(&allocation->Pages, (int)block, (int)count);
 
-    // Return the source allocation for a clone.
-    *clonedFrom = allocation->CloneOf;
-
-    // Remove the allocation when all pages have been freed.
+    // Remove the allocation when all pages have been freed. Only then does a
+    // clone give its source reference back, so hand the source to the caller.
+    // A partial free keeps the record and its reference.
     if (bitmap_bits_clear_count(&allocation->Pages) == 0) {
+        *cloneSourceOut = allocation->CloneSource;
         list_remove(&context->Allocations, &allocation->Header);
         __MSAllocationDelete(allocation);
         oserr = OS_EOK;
@@ -232,13 +233,13 @@ exit:
 
 oserr_t
 MSAllocationLink(
-        _In_ struct MSContext*    context,
-        _In_ vaddr_t              address,
-        _In_ struct MSAllocation* link)
+        _In_ struct MSContext*           context,
+        _In_ vaddr_t                     address,
+        _In_ const struct MSCloneSource* source)
 {
     struct MSAllocation* allocation;
 
-    if (context == NULL) {
+    if (context == NULL || source == NULL) {
         return OS_EINVALPARAMS;
     }
 
@@ -249,9 +250,61 @@ MSAllocationLink(
         return OS_ENOENT;
     }
 
-    allocation->CloneOf = link;
+    allocation->CloneSource = *source;
     MutexUnlock(&context->SyncObject);
     return OS_EOK;
+}
+
+oserr_t
+MSCloneSourceRelease(
+    _In_ const struct MSCloneSource* source)
+{
+    struct MSContext*    context;
+    struct MSAllocation* allocation;
+    oserr_t              status;
+    oserr_t              releaseStatus;
+
+    if (source == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (source->ContextID == UUID_INVALID) {
+        return OS_EOK;
+    }
+
+    // The context reference keeps the allocation list alive while it is used.
+    // A context that is gone, or being destroyed, cannot be acquired. Its
+    // allocations went with it, so nothing is left to give back.
+    status = AcquireGlobalHandle(source->ContextID, HandleTypeMSContext, (void**)&context);
+    if (status == OS_ENOENT) {
+        TRACE("MSCloneSourceRelease: source context %u is gone", source->ContextID);
+        return OS_EOK;
+    }
+    if (status != OS_EOK) {
+        ERROR("MSCloneSourceRelease: AcquireGlobalHandle context %u failed: %u", source->ContextID, status);
+        return status;
+    }
+
+    // The owner's own reference is never dropped here. A source with only
+    // that reference left means the record and the counts disagree.
+    MutexLock(&context->SyncObject);
+    allocation = __FindAllocation(context, source->Address);
+    if (allocation == NULL || allocation->References <= 1) {
+        status = OS_ENOENT;
+    } else {
+        allocation->References--;
+    }
+    MutexUnlock(&context->SyncObject);
+    if (status != OS_EOK) {
+        ERROR("MSCloneSourceRelease: context %u has no cloned allocation at 0x%" PRIxIN,
+              source->ContextID, source->Address);
+    }
+
+    releaseStatus = ReleaseGlobalHandle(source->ContextID);
+    if (releaseStatus != OS_EOK && releaseStatus != OS_EINCOMPLETE) {
+        ERROR("MSCloneSourceRelease: ReleaseGlobalHandle context %u failed: %u", source->ContextID, releaseStatus);
+    }
+    return status;
 }
 
 oserr_t

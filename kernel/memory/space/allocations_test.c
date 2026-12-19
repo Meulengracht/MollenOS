@@ -81,7 +81,7 @@ void TestMSAllocationCreate_Happy(void** state)
         .Length = 0x1000,
         .Flags = 0,
         .References = 1,
-        .CloneOf = NULL
+        .CloneSource = { .ContextID = UUID_INVALID }
     };
 
     oserr = MSAllocationCreate(
@@ -117,7 +117,7 @@ void TestMSAllocationCreate_NonPageAlignedLengthHappy(void** state)
             .Length = 0x2000,
             .Flags = 0,
             .References = 1,
-            .CloneOf = NULL
+            .CloneSource = { .ContextID = UUID_INVALID }
     };
 
     oserr = MSAllocationCreate(
@@ -281,7 +281,7 @@ void TestMSAllocationFree_Simple(void** state)
     MemorySpace_t memorySpace = {
             .GroupGlobalHandleID = 1
     };
-    struct MSAllocation* clonedFrom;
+    struct MSCloneSource cloneSource;
     oserr_t oserr;
 
     (void)state;
@@ -302,12 +302,12 @@ void TestMSAllocationFree_Simple(void** state)
             &g_testContext.MSContext,
             0x1000,
             0x1000,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EOK);
     assert_int_equal(g_testContext.MutexLockCalls, 1);
     assert_int_equal(g_testContext.MutexUnlockCalls, 1);
-    assert_null(clonedFrom);
+    assert_int_equal(cloneSource.ContextID, UUID_INVALID);
 }
 
 void TestMSAllocationFree_PartialFree(void** state)
@@ -315,7 +315,8 @@ void TestMSAllocationFree_PartialFree(void** state)
     MemorySpace_t memorySpace = {
             .GroupGlobalHandleID = 1
     };
-    struct MSAllocation* clonedFrom;
+    struct MSCloneSource cloneSource;
+    struct MSAllocation* allocation;
     oserr_t oserr;
 
     (void)state;
@@ -335,30 +336,30 @@ void TestMSAllocationFree_PartialFree(void** state)
             &g_testContext.MSContext,
             0x2000,
             0xA00,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EINCOMPLETE);
     assert_int_equal(g_testContext.MutexLockCalls, 1);
     assert_int_equal(g_testContext.MutexUnlockCalls, 1);
-    assert_null(clonedFrom);
+    assert_int_equal(cloneSource.ContextID, UUID_INVALID);
 
     // Only the freed page must be marked in the bitmap.
-    clonedFrom = (struct MSAllocation*)g_testContext.MSContext.Allocations.head;
-    assert_int_equal(bitmap_bits_set(&clonedFrom->Pages, 1, 1), 1);
-    assert_int_equal(bitmap_bits_clear(&clonedFrom->Pages, 0, 1), 1);
-    assert_int_equal(bitmap_bits_clear(&clonedFrom->Pages, 2, 2), 1);
+    allocation = (struct MSAllocation*)g_testContext.MSContext.Allocations.head;
+    assert_int_equal(bitmap_bits_set(&allocation->Pages, 1, 1), 1);
+    assert_int_equal(bitmap_bits_clear(&allocation->Pages, 0, 1), 1);
+    assert_int_equal(bitmap_bits_clear(&allocation->Pages, 2, 2), 1);
 
     // Free the entire allocation
     oserr = MSAllocationFree(
             &g_testContext.MSContext,
             0x1000,
             0x4000,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EOK);
     assert_int_equal(g_testContext.MutexLockCalls, 2);
     assert_int_equal(g_testContext.MutexUnlockCalls, 2);
-    assert_null(clonedFrom);
+    assert_int_equal(cloneSource.ContextID, UUID_INVALID);
 }
 
 void TestMSAllocationFree_MultipleReferencesSimple(void** state)
@@ -366,7 +367,7 @@ void TestMSAllocationFree_MultipleReferencesSimple(void** state)
     MemorySpace_t memorySpace = {
             .GroupGlobalHandleID = 1
     };
-    struct MSAllocation* clonedFrom;
+    struct MSCloneSource cloneSource;
     struct MSAllocation* allocation;
     oserr_t oserr;
 
@@ -393,7 +394,7 @@ void TestMSAllocationFree_MultipleReferencesSimple(void** state)
             &g_testContext.MSContext,
             0x1000,
             0x800,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_ELINKS);
     assert_int_equal(g_testContext.MutexLockCalls, 2);
@@ -407,7 +408,7 @@ void TestMSAllocationFree_MultipleReferencesSimple(void** state)
             &g_testContext.MSContext,
             0x1000,
             0x2000,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EOK);
     assert_int_equal(g_testContext.MutexLockCalls, 4);
@@ -416,7 +417,7 @@ void TestMSAllocationFree_MultipleReferencesSimple(void** state)
 
 void TestMSAllocationFree_InvalidParams(void** state)
 {
-    struct MSAllocation* clonedFrom;
+    struct MSCloneSource cloneSource;
     oserr_t oserr;
 
     (void)state;
@@ -425,7 +426,7 @@ void TestMSAllocationFree_InvalidParams(void** state)
             NULL,
             0,
             0,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EINVALPARAMS);
     assert_int_equal(g_testContext.MutexLockCalls, 0);
@@ -435,7 +436,7 @@ void TestMSAllocationFree_InvalidParams(void** state)
             &g_testContext.MSContext,
             0,
             0x1000,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EINVALPARAMS);
     assert_int_equal(g_testContext.MutexLockCalls, 0);
@@ -445,7 +446,7 @@ void TestMSAllocationFree_InvalidParams(void** state)
             &g_testContext.MSContext,
             0x100,
             0,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EINVALPARAMS);
     assert_int_equal(g_testContext.MutexLockCalls, 0);
@@ -464,7 +465,7 @@ void TestMSAllocationFree_InvalidParams(void** state)
 
 void TestMSAllocationFree_InvalidAddress(void** state)
 {
-    struct MSAllocation* clonedFrom;
+    struct MSCloneSource cloneSource;
     oserr_t oserr;
 
     (void)state;
@@ -473,7 +474,7 @@ void TestMSAllocationFree_InvalidAddress(void** state)
             &g_testContext.MSContext,
             0x1234,
             0x1000,
-            &clonedFrom
+            &cloneSource
     );
     assert_int_equal(oserr, OS_EINVALPARAMS);
     assert_int_equal(g_testContext.MutexLockCalls, 0);
@@ -485,7 +486,8 @@ void TestMSAllocationLink_Happy(void** state)
     MemorySpace_t memorySpace = {
             .GroupGlobalHandleID = 1
     };
-    struct MSAllocation allocation;
+    struct MSCloneSource source = { .ContextID = 2, .Address = 0x5000 };
+    struct MSAllocation* allocation;
     oserr_t oserr;
 
     (void)state;
@@ -500,11 +502,15 @@ void TestMSAllocationLink_Happy(void** state)
     );
     assert_int_equal(oserr, OS_EOK);
 
-    // must increase ref count on the allocation
-    oserr = MSAllocationLink(__MSContextGet(&memorySpace), 0x1000, &allocation);
+    // The clone's allocation records where its source is.
+    oserr = MSAllocationLink(__MSContextGet(&memorySpace), 0x1000, &source);
     assert_int_equal(oserr, OS_EOK);
     assert_int_equal(g_testContext.MutexLockCalls, 1);
     assert_int_equal(g_testContext.MutexUnlockCalls, 1);
+    allocation = MSAllocationLookup(__MSContextGet(&memorySpace), 0x1000);
+    assert_non_null(allocation);
+    assert_int_equal(allocation->CloneSource.ContextID, 2);
+    assert_int_equal(allocation->CloneSource.Address, 0x5000);
 
     // cleanup allocations made
     list_clear(&g_testContext.MSContext.Allocations, __CleanupAllocation, NULL);
@@ -531,7 +537,11 @@ void TestMSAllocationLink_InvalidAddress(void** state)
     (void)state;
 
     // The context has no allocation at this address.
-    oserr = MSAllocationLink(__MSContextGet(&memorySpace), 0x1000, NULL);
+    oserr = MSAllocationLink(
+            __MSContextGet(&memorySpace),
+            0x1000,
+            &(struct MSCloneSource) { .ContextID = 2, .Address = 0x5000 }
+    );
     assert_int_equal(oserr, OS_ENOENT);
     assert_int_equal(g_testContext.MutexLockCalls, 1);
     assert_int_equal(g_testContext.MutexUnlockCalls, 1);
@@ -576,7 +586,7 @@ void MSContextAddAllocation(struct MSContext* context, struct MSAllocation* allo
         assert_int_equal(allocation->Length, g_testContext.Expected->Length);
         assert_int_equal(allocation->Flags, g_testContext.Expected->Flags);
         assert_int_equal(allocation->References, g_testContext.Expected->References);
-        assert_ptr_equal(allocation->CloneOf, g_testContext.Expected->CloneOf);
+        assert_int_equal(allocation->CloneSource.ContextID, g_testContext.Expected->CloneSource.ContextID);
     }
 }
 
@@ -596,6 +606,21 @@ void* kmalloc(size_t size) {
 
 void kfree(void* memp) {
     return test_free(memp);
+}
+
+oserr_t
+AcquireGlobalHandle(
+    _In_  uuid_t       handleId,
+    _In_  HandleType_t handleType,
+    _Out_ void**       resourceOut)
+{
+    // Clone sources are given back with the real handle table in
+    // shm_restricted_test.c. These tests never give one back.
+    (void)handleId;
+    (void)handleType;
+    (void)resourceOut;
+    fail_msg("Unexpected clone source release");
+    return OS_EUNKNOWN;
 }
 
 oserr_t

@@ -209,7 +209,12 @@ InterruptReleasePenaltyLocked(
     }
 }
 
-static void
+// Releases the penalty of every retired entry and frees those that have no
+// InterruptGet references left. Never waits. Returns OS_EBUSY, with nothing
+// changed, when a CPU is inside a handler, as the handler can still use a
+// retired entry. Returns OS_EOK when the reclaim ran. Entries that still have
+// references then stay on the list without their penalty.
+static oserr_t
 InterruptReclaimRetired(void)
 {
     SystemInterrupt_t* retired;
@@ -219,13 +224,15 @@ InterruptReclaimRetired(void)
 
     // Never reclaim an entry while an interrupt handler can still reference it.
     if (atomic_load(&g_interruptReaders) != 0) {
-        return;
+        return OS_EBUSY;
     }
 
+    // A handler can start between the check above and taking the lock, so
+    // check again under the lock.
     SpinlockAcquireIrq(&g_interruptTableLock);
     if (atomic_load(&g_interruptReaders) != 0) {
         SpinlockReleaseIrq(&g_interruptTableLock);
-        return;
+        return OS_EBUSY;
     }
 
     // Keep descriptors on the retired list while InterruptGet references exist.
@@ -259,6 +266,7 @@ InterruptReclaimRetired(void)
         kfree(reclaimable);
         reclaimable = next;
     }
+    return OS_EOK;
 }
 
 oserr_t
@@ -697,8 +705,13 @@ __ReserveInterrupt(
 
     TRACE("__ReserveInterrupt(line=%d, flags=0x%x, controller=%p, ordinal=%u)",
           descriptor->Line, flags, controller, ordinal);
-    // Free retired entries before reserving another interrupt.
-    InterruptReclaimRetired();
+    // Free retired entries before reserving another interrupt. Do not wait for
+    // running handlers here, as a reservation may run where waiting is wrong.
+    // If the reclaim backs off, the slot check below decides on its own.
+    status = InterruptReclaimRetired();
+    if (status != OS_EOK) {
+        TRACE("__ReserveInterrupt: a handler is running, retired entries are kept");
+    }
 
     entry = kmalloc(sizeof(SystemInterrupt_t));
     if (entry == NULL) {
@@ -902,6 +915,10 @@ InterruptReserve(
 }
 
 // Start one update and keep the entry allocated while the table lock is released.
+// Reap means the kernel cleans up after a process that ended
+// (InterruptReleaseProcess). It is the same flag in __ReleaseInterrupt and
+// InterruptDetachBusHandler. A reap skips the check that the caller holds the
+// reservation, as the janitor thread runs in no process.
 static oserr_t
 __BeginInterruptUpdate(
     _In_  uuid_t              id,
@@ -937,14 +954,6 @@ __BeginInterruptUpdate(
         SpinlockReleaseIrq(&g_interruptTableLock);
         TRACE("__BeginInterruptUpdate: id %u not found for the current owner", id);
         return OS_ENOENT;
-    }
-    
-    // Reaping requires the process to have exited. Keep its process ID in the
-    // entry, as a cleanup retry may run on another thread or service process.
-    if (reap && ((entry->Flags & INTERRUPT_KERNEL) ||
-        LookupGlobalHandle(entry->Owner, HandleTypeMSContext) != NULL)) {
-        SpinlockReleaseIrq(&g_interruptTableLock);
-        return OS_EBUSY;
     }
 
     // Only one update may run at a time.
@@ -987,16 +996,24 @@ __EndInterruptUpdate(
     InterruptPut(entry);
 }
 
+// Waits until no CPU runs a device handler or bus callback, then reclaims the
+// retired entries. Stop new calls to the affected handler before calling this.
+// Must be called outside interrupt context to avoid waiting for ourselves.
 static void
 __SynchronizeInterrupts(void)
 {
-    // Stop new calls to the affected handler before waiting here. Another CPU
-    // may still be running the device handler or bus callback.
-    // Must be called outside interrupt context to avoid waiting for ourselves.
-    while (atomic_load(&g_interruptReaders) != 0) {
-        ArchThreadYield();
-    }
-    InterruptReclaimRetired();
+    oserr_t status;
+
+    // One pass is not enough. A handler can start on another CPU after the
+    // wait and before the reclaim takes the table lock. The reclaim then backs
+    // off, and the slot of a just released entry would keep its penalty. Wait
+    // and try again until the reclaim has run.
+    do {
+        while (atomic_load(&g_interruptReaders) != 0) {
+            ArchThreadYield();
+        }
+        status = InterruptReclaimRetired();
+    } while (status == OS_EBUSY);
 }
 
 oserr_t
@@ -1290,8 +1307,14 @@ error:
 
 /**
  * @brief Release one reservation while other enabled handlers keep running.
- * Entries removed by a handler stay on the retired list until dispatch exits.
- * Calls outside interrupt context wait so their resources can be freed on return.
+ * The removed entry goes on the retired list. A call outside interrupt context
+ * waits until a reclaim has run, so on return the slot's penalty is released
+ * and the entry is freed. An entry that still has InterruptGet references is
+ * freed by a reclaim after its last InterruptPut. A kernel source that
+ * releases itself from its own handler cannot wait. Its entry and penalty
+ * stay until a later reclaim.
+ * A reap (see __BeginInterruptUpdate) may also release a bound or enabled
+ * reservation, and removes the bindings itself.
  */
 static oserr_t
 __ReleaseInterrupt(
@@ -1318,8 +1341,9 @@ __ReleaseInterrupt(
             return OS_EINVALPARAMS;
         }
 
-        // A live owner must stop and unbind before retiring its message. For
-        // a dead owner, this function performs those steps on the retry path.
+        // A live owner must stop and unbind before retiring its message. When
+        // the kernel cleans up after a process that ended, this function does
+        // those steps itself.
         if (!reap && (entry->Bound || atomic_load(&entry->Enabled))) {
             WARNING("InterruptRelease: id %u cannot retire a bound or enabled reservation", id);
             __EndInterruptUpdate(entry);
@@ -1433,8 +1457,46 @@ InterruptReap(
     _In_ int    retire)
 {
     // Use the normal release order to disable, wait for handlers, and clean up.
-    // The reap flag allows cleanup after a process exits, including its bindings.
+    // Only InterruptReleaseProcess reaps, while the process's pages still exist.
     return __ReleaseInterrupt(id, retire, 1);
+}
+
+oserr_t
+InterruptDetachBusHandler(
+    _In_  uuid_t id,
+    _Out_ int*   detachedOut)
+{
+    SystemInterrupt_t* entry;
+    oserr_t            status;
+
+    TRACE("InterruptDetachBusHandler(id=%u)", id);
+    *detachedOut = 0;
+    if (InterruptGetActiveStatus()) {
+        WARNING("InterruptDetachBusHandler: id %u cannot detach in interrupt context", id);
+        return OS_EINVALPARAMS;
+    }
+
+    // The bus process has ended, so this is a reap: the caller is the kernel
+    // and not the process that holds the reservation.
+    status = __BeginInterruptUpdate(id, 1, &entry);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Stop hardware delivery, so a level line without a running handler
+    // cannot fire again and again.
+    SpinlockAcquireIrq(&g_interruptTableLock);
+    status = __SetInterruptEnabledLocked(entry, 0);
+    SpinlockReleaseIrq(&g_interruptTableLock);
+
+    // Wait even if the controller refused. The caller has closed the group's
+    // shared enable flag, so no new call starts, and after this wait no CPU
+    // runs the callback any more.
+    __SynchronizeInterrupts();
+    entry->BusHandler = NULL;
+    *detachedOut = 1;
+    __EndInterruptUpdate(entry);
+    return status;
 }
 
 oserr_t
@@ -1478,12 +1540,19 @@ void
 InterruptPut(
         _In_ SystemInterrupt_t* Interrupt)
 {
+    oserr_t status;
+
     if (Interrupt == NULL) {
         return;
     }
 
+    // This can run in interrupt context, so it never waits. If the reclaim
+    // backs off, the next reclaim frees the entry.
     atomic_fetch_sub(&Interrupt->References, 1);
-    InterruptReclaimRetired();
+    status = InterruptReclaimRetired();
+    if (status != OS_EOK) {
+        TRACE("InterruptPut: a handler is running, retired entries are kept");
+    }
 }
 
 void

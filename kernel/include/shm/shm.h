@@ -21,6 +21,21 @@
 #include <os/types/shm.h>
 
 /**
+ * @brief The CPU cache policy of a buffer.
+ *
+ * The policy is chosen when the buffer is created and never changes. Every CPU
+ * mapping of the buffer follows it: the creator's mapping, mappings made by other
+ * processes and kernel mappings.
+ */
+enum SHMCpuCachePolicy {
+    // CPU mappings use the cache. Ordinary SHM uses this policy.
+    SHMCpuCacheCached,
+    // CPU mappings bypass the cache (MAPPING_NOCACHE). This is for ordinary
+    // pages shared with a device that does not see the CPU cache.
+    SHMCpuCacheUncached
+};
+
+/**
  * @brief Create a page-aligned memory region of <Capacity> bytes.
  * Only <Length> bytes are committed directly to memory.
  * @param shm           [In]  Configuration details of the new shared memory buffer.
@@ -54,6 +69,40 @@ SHMCreateDeviceBuffer(
     _In_  size_t       alignment,
     _In_  size_t       boundary,
     _Out_ SHMHandle_t* handle);
+
+/**
+ * @brief Create zeroed storage from ordinary pages with a fixed CPU cache policy.
+ *
+ * The pages do not have to be physically contiguous. All of them are allocated
+ * here, and the buffer never gets pages later. The buffer can be read and
+ * written, and it can be shared through grant tokens, like a buffer from
+ * SHMCreate with SHM_COMMIT | SHM_CLEAN. It is mapped into the calling process.
+ *
+ * With SHMCpuCacheUncached the pages are handed over in this order:
+ *   1. Allocate the pages.
+ *   2. Clean and invalidate the CPU data cache for them. This removes cache
+ *      lines that an earlier user of the pages left behind.
+ *   3. Map them into the calling process with MAPPING_NOCACHE and zero them
+ *      through that mapping, so the zeroing leaves no cache line behind.
+ * No cache line of the pages is present when this returns. Every other
+ * mapping of the buffer is uncached as well. When the last reference is gone,
+ * the pages are cleaned and invalidated again before they are freed.
+ *
+ * With SHMCpuCacheCached the buffer is ordinary cached SHM and no cache work
+ * is done.
+ *
+ * @param size Nonzero number of bytes. The buffer covers whole pages.
+ * @param cpuCache CPU cache policy of the buffer.
+ * @param handle Receives the buffer handle, including the CPU pointer.
+ * @return OS_EOK on success. OS_EINVALPARAMS for invalid arguments. OS_EOOM if
+ *         the pages or the buffer cannot be allocated, or a mapping error.
+ *         Nothing stays allocated on failure.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMCreateStorage(
+    _In_  size_t                 size,
+    _In_  enum SHMCpuCachePolicy cpuCache,
+    _Out_ SHMHandle_t*           handle);
 
 /**
  * @brief
