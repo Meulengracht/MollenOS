@@ -40,7 +40,12 @@ extern gracht_server_t* __crt_get_module_server(void);
 
 // A client that hands over a buffer the driver can't map would do so on
 // every call, so only the first failure is logged.
-static enum GeniFailureLog g_mapLog = GENI_FAILURE_NOT_LOGGED;
+enum __MapFailureLog {
+    __MAP_FAILURE_NOT_LOGGED = 0,
+    __MAP_FAILURE_LOGGED
+};
+
+static enum __MapFailureLog g_mapLog = __MAP_FAILURE_NOT_LOGGED;
 
 static enum ctt_i2c_status
 __ToContractStatus(
@@ -117,10 +122,10 @@ ctt_i2c_transfer_invocation(
     status = __CheckCall(address, writeData_count, readLength);
     if (status == OS_EOK && readLength != 0) {
         status = __MapReadBuffer(readBuffer, readLength, &mapping);
-        if (status != OS_EOK && g_mapLog == GENI_FAILURE_NOT_LOGGED) {
+        if (status != OS_EOK && g_mapLog == __MAP_FAILURE_NOT_LOGGED) {
             ERROR("geni-i2c %u: mapping the client's read buffer failed (%u), later failures are not logged",
                   deviceId, status);
-            g_mapLog = GENI_FAILURE_LOGGED;
+            g_mapLog = __MAP_FAILURE_LOGGED;
         }
     }
 

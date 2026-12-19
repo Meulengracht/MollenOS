@@ -107,7 +107,7 @@ ctt_driver_get_device_protocols_invocation(
 {
     int result;
 
-    if (!GeniControllerServes(deviceId)) {
+    if (!GeniControllerWaitReady(deviceId)) {
         return;
     }
 
