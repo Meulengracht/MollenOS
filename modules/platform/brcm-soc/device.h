@@ -19,8 +19,8 @@
  * reach a block.
  */
 
-#ifndef __BRCMSTB_GPIO_DEVICE_H__
-#define __BRCMSTB_GPIO_DEVICE_H__
+#ifndef __BRCM_SOC_DEVICE_H__
+#define __BRCM_SOC_DEVICE_H__
 
 #include <os/osdefs.h>
 
@@ -85,4 +85,4 @@ GioDeviceLockServing(
 __EXTERN void
 GioDeviceUnlock(void);
 
-#endif //!__BRCMSTB_GPIO_DEVICE_H__
+#endif //!__BRCM_SOC_DEVICE_H__

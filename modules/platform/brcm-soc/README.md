@@ -1,16 +1,26 @@
-# Broadcom STB GPIO driver
+# Broadcom SoC driver
+
+This module is the driver for the register blocks of the Broadcom SoC of the
+Raspberry Pi 4 and 5 (BCM2711, BCM2712). deviced registers each block with it
+as a device of its own, the same way it does for the blocks of the RP1 chip
+(`modules/platform/rp1`). Today the module serves one kind of block, the GPIO
+blocks of the BCM2712. Other blocks of the SoC will be added to this module
+when they move out of deviced. Before 2026-12-20 the module was named
+`brcmstb-gpio`.
+
+## GPIO blocks
 
 The BCM2712 of the Raspberry Pi 5 and the Compute Module 5 has two GPIO blocks
 of the Broadcom set-top-box kind (`brcm,brcmstb-gpio`): `gio` at
 `gpio@7d508500` and the always-on `gio_aon` at `gpio@7d517c00`. Board lines
 such as `SD_PWR_ON` (the SD card power switch) and `SD_IOVDD_SEL` sit on
-`gio_aon`. This driver offers the lines of each block to deviced through the
+`gio_aon`. The driver offers the lines of each block to deviced through the
 GPIO contract (`protocols/contracts/gpio.gr`). deviced then switches them for
 the regulators of other devices, as it does with the firmware's GPIO expander
 on a Raspberry Pi 4. Why the CM5 needs it is in
 [docs/bcm2712-gpio-and-pins.md](../../../docs/bcm2712-gpio-and-pins.md).
 
-The manifest `brcmstb-gpio.yaml` matches the compatible and asks only for
+The manifest `brcm-soc.yaml` matches the compatible and asks only for
 `deviceio-access`. It has no `controller-compatibles`: each block has
 `gpio-controller` in its own node, so deviced uses that node.
 
@@ -22,7 +32,7 @@ The manifest `brcmstb-gpio.yaml` matches the compatible and asks only for
 | `device.c`, `device.h` | GPIO-specific setup, range check, restore, and logging callbacks for the shared controller host in `modules/platform/common/controller-host.c`. |
 | `gio.c`, `gio.h` | The bank layout from the firmware node, and the line requests on the registers. |
 
-## Registers
+## GPIO block registers
 
 The layout follows Linux's `drivers/gpio/gpio-brcmstb.c`. Bank b starts at
 b * 0x20 in the register window:
@@ -78,8 +88,8 @@ and a GPIO block does none. `DevicePrepare` already gives access to the
 registers, and `DeviceControllerEnable` only needs a prepared device. On the
 BCM2712 every peripheral has a DMA route, so deviced refuses `DeviceStart`
 with `OS_ECANCELLED` (12) for a driver that never opened a DMA context. The
-first Compute Module 5 run failed exactly there:
-`BRCMSTB-GPIO 15: starting the device failed: 12`.
+first Compute Module 5 run failed exactly there. Its log line, with the old
+prefix of the module, was `BRCMSTB-GPIO 15: starting the device failed: 12`.
 
 Teardown, from `OnUnregister` or `OnUnload`, runs the other way:
 
@@ -103,7 +113,7 @@ request while it handles one of the driver's calls.
 
 ## Logging
 
-`BRCMSTB-GPIO <device id>: serving 2 banks of GPIO lines` when a block is set
+`BRCM-SOC <device id>: serving 2 banks of GPIO lines` when a block is set
 up, and an ERROR line for every failed step or refused request, naming the
 line or register.
 

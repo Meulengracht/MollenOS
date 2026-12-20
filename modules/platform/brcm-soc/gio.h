@@ -18,8 +18,8 @@
  * as gio and gio_aon of the BCM2712. See gio.c.
  */
 
-#ifndef __BRCMSTB_GPIO_GIO_H__
-#define __BRCMSTB_GPIO_GIO_H__
+#ifndef __BRCM_SOC_GIO_H__
+#define __BRCM_SOC_GIO_H__
 
 #include <ddk/devices/firmware-node.h>
 #include <ddk/io.h>
@@ -125,4 +125,4 @@ GioGetValue(
     _In_  uint32_t    line,
     _Out_ uint32_t*   value);
 
-#endif //!__BRCMSTB_GPIO_GIO_H__
+#endif //!__BRCM_SOC_GIO_H__

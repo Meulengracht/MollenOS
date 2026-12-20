@@ -14,9 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Broadcom STB GPIO module: the module entry points, the driver contract
- * handlers that deviced calls, and the GPIO controller requests. Device
- * setup and teardown are in device.c, the register accesses in gio.c.
+ * Broadcom SoC module: the module entry points, the driver contract
+ * handlers that deviced calls, and the GPIO controller requests. The module
+ * is the driver for the register blocks of the BCM2711 and BCM2712 (the SoC
+ * of the Raspberry Pi 4 and 5). Today it serves only the GPIO blocks of the
+ * BCM2712 ("brcm,brcmstb-gpio"). Device setup and teardown are in device.c,
+ * the register accesses in gio.c.
  *
  * Every GPIO handler has the same shape: take the service lock and find the
  * block, run the request if the block serves, release the lock, then send
@@ -46,7 +49,7 @@ OnLoad(void)
 
     // deviced registers and unregisters devices through the driver
     // protocol. The gpio contract follows once a block is set up.
-    return PlatformControllerRegisterDriverProtocol("BRCMSTB-GPIO", &ctt_driver_server_protocol);
+    return PlatformControllerRegisterDriverProtocol("BRCM-SOC", &ctt_driver_server_protocol);
 }
 
 void
@@ -80,7 +83,7 @@ ctt_driver_register_device_invocation(
 
     // Only platform devices with the manifest's compatible match this driver.
     if (description->content_type != SYS_DEVICE_CONTENT_PLATFORM) {
-        ERROR("BRCMSTB-GPIO: device of content type %u is not a platform device",
+        ERROR("BRCM-SOC: device of content type %u is not a platform device",
               (unsigned int)description->content_type);
         return;
     }
@@ -114,7 +117,7 @@ ctt_driver_ioctl_invocation(
 
     result = ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);
     if (result) {
-        ERROR("BRCMSTB-GPIO: sending the ioctl answer failed: %i", result);
+        ERROR("BRCM-SOC: sending the ioctl answer failed: %i", result);
     }
 }
 
@@ -127,7 +130,7 @@ __LogUnsentAnswer(
     _In_ int         result)
 {
     if (result != 0) {
-        ERROR("BRCMSTB-GPIO %u: sending the %s answer failed: %i", deviceId, answer, result);
+        ERROR("BRCM-SOC %u: sending the %s answer failed: %i", deviceId, answer, result);
     }
 }
 

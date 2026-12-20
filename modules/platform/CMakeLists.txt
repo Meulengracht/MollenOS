@@ -5,7 +5,7 @@ if (NOT DEFINED VALI_BUILD)
 endif ()
 
 add_subdirectory(common)
-add_subdirectory(brcmstb-gpio)
+add_subdirectory(brcm-soc)
 add_subdirectory(qcom-tlmm)
 add_subdirectory(rp1)
 add_subdirectory(rpi-firmware)

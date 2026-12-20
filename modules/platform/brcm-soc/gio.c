@@ -60,19 +60,19 @@ GioDescribe(
 
     widths = DeviceFirmwareNodeProperty(node, "brcm,gpio-bank-widths", &length);
     if (widths == NULL) {
-        ERROR("BRCMSTB-GPIO %u: the firmware node has no brcm,gpio-bank-widths", block->DeviceId);
+        ERROR("BRCM-SOC %u: the firmware node has no brcm,gpio-bank-widths", block->DeviceId);
         return OS_ENOTSUPPORTED;
     }
 
     if (length == 0 || (length % 4) != 0) {
-        ERROR("BRCMSTB-GPIO %u: brcm,gpio-bank-widths has length %u, expected a multiple of 4",
+        ERROR("BRCM-SOC %u: brcm,gpio-bank-widths has length %u, expected a multiple of 4",
               block->DeviceId, length);
         return OS_EINVALPARAMS;
     }
 
     count = length / 4;
     if (count > GIO_MAX_BANKS) {
-        ERROR("BRCMSTB-GPIO %u: the block has %u banks, at most %u are supported",
+        ERROR("BRCM-SOC %u: the block has %u banks, at most %u are supported",
               block->DeviceId, count, GIO_MAX_BANKS);
         return OS_ENOTSUPPORTED;
     }
@@ -84,7 +84,7 @@ GioDescribe(
         parsed[i] = ((uint32_t)cell[0] << 24) | ((uint32_t)cell[1] << 16) |
                     ((uint32_t)cell[2] << 8) | (uint32_t)cell[3];
         if (parsed[i] == 0 || parsed[i] > GIO_LINES_PER_BANK) {
-            ERROR("BRCMSTB-GPIO %u: bank %u has width %u, expected 1 to %u",
+            ERROR("BRCM-SOC %u: bank %u has width %u, expected 1 to %u",
                   block->DeviceId, i, parsed[i], GIO_LINES_PER_BANK);
             return OS_EINVALPARAMS;
         }
@@ -103,7 +103,7 @@ GioAttach(
     size_t needed = (size_t)block->BankCount * GIO_BANK_SIZE;
 
     if (registers->Type != DeviceIoMemoryBased || registers->Access.Memory.Length < needed) {
-        ERROR("BRCMSTB-GPIO %u: the device needs a memory register window of %zu bytes (type %u, length %zu)",
+        ERROR("BRCM-SOC %u: the device needs a memory register window of %zu bytes (type %u, length %zu)",
               block->DeviceId, needed, registers->Type,
               registers->Type == DeviceIoMemoryBased ? registers->Access.Memory.Length : 0);
         return OS_ENOTSUPPORTED;
@@ -126,7 +126,7 @@ __Locate(
     uint32_t lineBit = line % GIO_LINES_PER_BANK;
 
     if (lineBank >= block->BankCount || lineBit >= block->BankWidths[lineBank]) {
-        ERROR("BRCMSTB-GPIO %u: line %u is not a line of this block", block->DeviceId, line);
+        ERROR("BRCM-SOC %u: line %u is not a line of this block", block->DeviceId, line);
         return OS_EINVALPARAMS;
     }
 
@@ -164,7 +164,7 @@ __WriteBit(
 
     oserr = DeviceIoWrite(block->Registers, (bank * GIO_BANK_SIZE) + reg, value, __REGISTER_WIDTH);
     if (oserr != OS_EOK) {
-        ERROR("BRCMSTB-GPIO %u: writing register 0x%x of bank %u failed: %u", block->DeviceId, reg, bank, oserr);
+        ERROR("BRCM-SOC %u: writing register 0x%x of bank %u failed: %u", block->DeviceId, reg, bank, oserr);
         return oserr;
     }
     return OS_EOK;
@@ -225,7 +225,7 @@ GioSetValue(
     // The GPIO contract says a set fails on an input. deviced sets the
     // direction of a line before it changes its level.
     if (__Read(block, bank, GIO_REGISTER_IODIR) & (1U << bit)) {
-        ERROR("BRCMSTB-GPIO %u: line %u is an input, its level cannot be set", block->DeviceId, line);
+        ERROR("BRCM-SOC %u: line %u is an input, its level cannot be set", block->DeviceId, line);
         return OS_EPERMISSIONS;
     }
     return __WriteBit(block, bank, GIO_REGISTER_DATA, bit, value);

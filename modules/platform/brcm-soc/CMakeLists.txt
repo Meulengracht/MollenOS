@@ -1,7 +1,7 @@
 if (NOT DEFINED VALI_BUILD)
     cmake_minimum_required(VERSION 3.13.4)
     include(../../../cmake/SetupEnvironment.cmake)
-    project(ValiModule_BrcmstbGpio)
+    project(ValiModule_BrcmSoc)
 endif ()
 
 enable_language(C)
@@ -22,15 +22,16 @@ set (ADDITONAL_SOURCES
 )
 set_source_files_properties (${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE)
 
-# The Broadcom STB GPIO driver: the GPIO blocks of the BCM2712, offered to
-# deviced as GPIO controllers.
-add_module_target(brcmstb-gpio ""
+# The driver for the register blocks of the Broadcom SoC of the Raspberry Pi 4
+# and 5 (BCM2711, BCM2712). Today it serves the GPIO blocks of the BCM2712 and
+# offers them to deviced as GPIO controllers.
+add_module_target(brcm-soc ""
     ${ADDITONAL_SOURCES}
 
     device.c
     gio.c
     main.c
 )
-add_dependencies(brcmstb-gpio contract_servers)
-target_link_libraries(brcmstb-gpio PRIVATE platform-common)
-deploy_file_to_initrd(brcmstb-gpio "modules" brcmstb-gpio.yaml)
+add_dependencies(brcm-soc contract_servers)
+target_link_libraries(brcm-soc PRIVATE platform-common)
+deploy_file_to_initrd(brcm-soc "modules" brcm-soc.yaml)

@@ -14,8 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Broadcom STB GPIO device list: GPIO-specific hooks on top of the shared
+ * Broadcom SoC device list: GPIO-specific hooks on top of the shared
  * platform controller host (modules/platform/common/controller-host.c).
+ * Every device on the list is a GPIO block of the BCM2712, the only kind of
+ * block the module serves today.
  *
  * The shared host manages the device list, the two-lock serving boundary,
  * setup and teardown order, protocol registration, and controller enable or
@@ -55,7 +57,7 @@ __GioDescribe(
 
     oserr = DeviceFirmwareNodeRead(block->DeviceId, &node);
     if (oserr != OS_EOK) {
-        ERROR("BRCMSTB-GPIO %u: reading the firmware node failed: %u", block->DeviceId, oserr);
+        ERROR("BRCM-SOC %u: reading the firmware node failed: %u", block->DeviceId, oserr);
         return oserr;
     }
 
@@ -75,12 +77,12 @@ __GioSelectRanges(
 
     oserr = DeviceGetResources(deviceId, &resources);
     if (oserr != OS_EOK) {
-        ERROR("BRCMSTB-GPIO %u: reading the device resources failed: %u", deviceId, oserr);
+        ERROR("BRCM-SOC %u: reading the device resources failed: %u", deviceId, oserr);
         return oserr;
     }
 
     if (resources.Count < 1) {
-        ERROR("BRCMSTB-GPIO %u: the device has no register window", deviceId);
+        ERROR("BRCM-SOC %u: the device has no register window", deviceId);
         return OS_ENOTSUPPORTED;
     }
 
@@ -112,7 +114,7 @@ __GioOnStarted(
 {
     GioBlock_t* block = device->State;
 
-    NOTICE("BRCMSTB-GPIO %u: serving %u banks of GPIO lines", device->DeviceId, block->BankCount);
+    NOTICE("BRCM-SOC %u: serving %u banks of GPIO lines", device->DeviceId, block->BankCount);
 }
 
 static const PlatformControllerOperations_t g_gioOperations = {
@@ -128,7 +130,7 @@ GioDeviceInitialize(void)
 {
     PlatformControllerHostInitialize(
         &g_host,
-        "BRCMSTB-GPIO",
+        "BRCM-SOC",
         sizeof(GioBlock_t),
         DEVICE_CONTROLLER_GPIO,
         &ctt_gpio_server_protocol,
