@@ -24,7 +24,9 @@
  * lifetime of deviced.
  */
 
+#include <firmware/acpi/acpica.h>
 #include <firmware/acpi/devices.h>
+#include <firmware/acpi/events.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/pci.h>
 #include <firmware/acpi/sci.h>

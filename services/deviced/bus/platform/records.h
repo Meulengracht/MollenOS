@@ -36,11 +36,11 @@
 #include <core/interrupt-leases.h>
 #include <core/publication.h>
 #include <dependency/consumer/consumer.h>
+#include <dependency/owners/regulator.h>
 #include <firmware/bindings/dependencies.h>
 #include <firmware/tree/tree.h>
 #include <dma-types.h>
 
-struct PlatformRegulator;
 struct PlatformPinController;
 struct PlatformPowerManager;
 
@@ -134,6 +134,8 @@ enum PlatformBusState {
  * PinControllers lists the pin state owners registered at the same time for
  * pin controllers without a driver (owners/pins.c). PowerManagers lists the
  * owners of the V3D power domain and reset on the pm nodes (owners/pm.c).
+ * DvpBlocks lists the owners of the HDMI resets and clock gates on the dvp
+ * nodes (owners/dvp.c).
  */
 struct PlatformBus {
     struct FdtTree*               Tree;
@@ -143,9 +145,11 @@ struct PlatformBus {
     atomic_uint                   References;
     struct usched_mtx             Lock;
     enum PlatformBusState         State;
-    struct PlatformRegulator*     Regulators;
+    struct DmRegulatorList        Regulators;
     struct PlatformPinController* PinControllers;
     struct PlatformPowerManager*  PowerManagers;
+    struct PlatformDvpBlock*      DvpBlocks;
+    struct DmWaitingBusListener   WaitingListener;
 };
 
 #endif //!__DEVICED_PLATFORM_RECORDS_H__

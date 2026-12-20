@@ -33,6 +33,14 @@
  * The answer gives the GSIV as the line, which is the line on AArch64. On
  * x86 a MADT override can move an ISA IRQ to another pin, and the kernel
  * refuses fixed lines there until stage A4.
+ *
+ * The lines past the Interrupt descriptors are the GpioInt connections, in
+ * their order (stage N3 of docs/acpi-input-design.md). Such a line exists
+ * once the GPIO controller's driver gave its pin a line of its own
+ * (connections.c), and is then an ordinary GSIV line with the flags the bus
+ * chose for it. Before the line is attached for the device's driver, the
+ * GPIO controller's driver sets up the hardware between pin and line, and
+ * it undoes that after the line is released.
  */
 
 #include <bus/acpi/device.h>
@@ -59,16 +67,47 @@ __ResolveController(
     return DeviceInterruptLineSourceResolve(&identity, controller);
 }
 
+// Finds the line of an index: an Interrupt descriptor of _CRS, or a routed
+// GpioInt pin, whose route is returned too. A GpioInt pin without a route
+// has no line.
+static oserr_t
+__FindLine(
+    _In_  struct AcpiBusDevice*  device,
+    _In_  uint32_t               index,
+    _Out_ struct AcpiInterrupt*  line,
+    _Out_ struct AcpiBusRoute**  route)
+{
+    const struct AcpiResources* resources = &device->Node->Resources;
+    struct AcpiBusRoute*        routed;
+
+    *route = NULL;
+    if (index < resources->InterruptCount) {
+        *line = resources->Interrupts[index];
+        return OS_EOK;
+    }
+
+    routed = AcpiConnectionsRoutedLine(device, index);
+    if (routed == NULL) {
+        return OS_ENOTSUPPORTED;
+    }
+    line->Gsiv = routed->Gsiv;
+    line->AcpiConform = routed->AcpiConform;
+    line->WakeCapable = 0;
+    *route = routed;
+    return OS_EOK;
+}
+
 oserr_t
 AcpiInterruptQuery(
     _In_    struct AcpiBusDevice* device,
     _InOut_ void*                 buffer,
     _In_    size_t                length)
 {
-    const struct AcpiResources*        resources = &device->Node->Resources;
     struct DeviceInterruptSourceQuery* query = buffer;
     struct DeviceInterruptSourceQuery  result = { 0 };
-    const struct AcpiInterrupt*        interrupt;
+    struct AcpiInterrupt               line;
+    struct AcpiInterrupt*              interrupt = &line;
+    struct AcpiBusRoute*               route;
     oserr_t                            status;
 
     if (query == NULL || length != sizeof(*query)) {
@@ -83,15 +122,15 @@ AcpiInterruptQuery(
         return OS_EINVALPARAMS;
     }
 
-    if (query->Index >= resources->InterruptCount) {
-        WARNING("acpi: %s has %u interrupt lines, line %u was asked for",
-                device->Node->Description.Path, resources->InterruptCount, query->Index);
+    if (__FindLine(device, query->Index, &line, &route) != OS_EOK) {
+        WARNING("acpi: %s has no interrupt line %u (%u lines, %u of them GpioInt pins)",
+                device->Node->Description.Path, query->Index, AcpiBusDeviceLineCount(device),
+                device->RouteCount);
         return OS_ENOTSUPPORTED;
     }
 
     // The answer is written only when every step worked, so a failed query
     // leaves the request as it was.
-    interrupt = &resources->Interrupts[query->Index];
     status = __ResolveController(interrupt, &result.ControllerID);
     if (status != OS_EOK) {
         ERROR("acpi: line %u of %s (GSIV %u, flags 0x%x) is refused by the kernel (%u)",
@@ -118,7 +157,7 @@ __InterruptLines(
 {
     struct DmInterruptLines lines = {
         .Leases = device->Leases,
-        .Count = device->Node->Resources.InterruptCount,
+        .Count = AcpiBusDeviceLineCount(device),
         .DeviceId = *device->DeviceId,
         .Bus = "acpi",
         .Name = device->Node->Description.Path
@@ -129,8 +168,11 @@ __InterruptLines(
 // Steps:
 // 1. Check that the index has a line, then the leases (DmInterruptLeaseCheck).
 // 2. Ask the kernel for the controller of the line.
-// 3. Attach the line to the allocation with the flags of the descriptor and
+// 3. For a routed GpioInt pin, have the GPIO controller's driver set up the
+//    hardware between pin and line.
+// 4. Attach the line to the allocation with the flags of the descriptor and
 //    record the lease (DmInterruptLeaseAttach, which cleans up on failure).
+//    A failed attach undoes step 3.
 // The checks run before the attach, so a refused request changes nothing.
 // Step 2 sits between the two shared calls because only this bus knows how
 // to name its line, and the kernel is asked only for an allowed request.
@@ -141,13 +183,15 @@ __Reserve(
     _In_    uuid_t                                     principal,
     _In_    const struct DeviceInterruptSourceRequest* request)
 {
-    const struct AcpiInterrupt* interrupt;
-    struct DmInterruptLine      line = { 0 };
-    oserr_t                     status;
+    struct AcpiInterrupt   interrupt;
+    struct AcpiBusRoute*   route;
+    struct DmInterruptLine line = { 0 };
+    oserr_t                status;
+    oserr_t                undo;
 
-    if (request->Index >= lines->Count) {
-        WARNING("acpi: %s has %u interrupt lines, line %u was reserved",
-                device->Node->Description.Path, lines->Count, request->Index);
+    if (request->Index >= lines->Count || __FindLine(device, request->Index, &interrupt, &route) != OS_EOK) {
+        WARNING("acpi: %s has no interrupt line %u to reserve (%u lines)",
+                device->Node->Description.Path, request->Index, lines->Count);
         return OS_EINVALPARAMS;
     }
 
@@ -156,16 +200,71 @@ __Reserve(
         return status;
     }
 
-    interrupt = &device->Node->Resources.Interrupts[request->Index];
-    status = __ResolveController(interrupt, &line.ControllerId);
+    status = __ResolveController(&interrupt, &line.ControllerId);
     if (status != OS_EOK) {
         ERROR("acpi: line %u of %s (GSIV %u, flags 0x%x) is refused by the kernel (%u)",
-              request->Index, device->Node->Description.Path, interrupt->Gsiv, interrupt->AcpiConform, status);
+              request->Index, device->Node->Description.Path, interrupt.Gsiv, interrupt.AcpiConform, status);
         return status;
     }
-    line.Line = interrupt->Gsiv;
-    line.Flags = interrupt->AcpiConform;
-    return DmInterruptLeaseAttach(lines, principal, request, &line);
+
+    if (route != NULL) {
+        status = AcpiConnectionsConnectLine(device, route);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    line.Line = interrupt.Gsiv;
+    line.Flags = interrupt.AcpiConform;
+    status = DmInterruptLeaseAttach(lines, principal, request, &line);
+    if (status != OS_EOK && route != NULL) {
+        undo = AcpiConnectionsDisconnectLine(device, route);
+        if (undo != OS_EOK) {
+            ERROR("acpi: line %u of %s stays connected after its attach failed (%u)",
+                  request->Index, device->Node->Description.Path, undo);
+        }
+    }
+    return status;
+}
+
+// Releases a lease, then has the GPIO controller's driver undo the hardware
+// of a routed line once no lease of the line is left. A lease whose release
+// the kernel refused keeps its line connected.
+static oserr_t
+__Release(
+    _In_    struct AcpiBusDevice*                      device,
+    _InOut_ struct DmInterruptLines*                   lines,
+    _In_    uuid_t                                     principal,
+    _In_    const struct DeviceInterruptSourceRequest* request)
+{
+    struct AcpiInterrupt interrupt;
+    struct AcpiBusRoute* route = NULL;
+    uint32_t             index = UINT32_MAX;
+    oserr_t              status;
+
+    // The request names the allocation. The line is the one of its lease.
+    for (uint32_t i = 0; i < lines->Count; i++) {
+        if (lines->Leases[i].State != DmInterruptLeaseFree && lines->Leases[i].Allocation == request->Allocation &&
+            lines->Leases[i].Principal == principal) {
+            index = i;
+            break;
+        }
+    }
+
+    status = DmInterruptLeaseControl(lines, principal, request);
+    if (status != OS_EOK || index == UINT32_MAX || lines->Leases[index].State != DmInterruptLeaseFree) {
+        return status;
+    }
+
+    if (__FindLine(device, index, &interrupt, &route) == OS_EOK && route != NULL &&
+        route->Line != AcpiRouteLineIdle) {
+        // The line is released either way. A failed disconnect is logged
+        // once and leaves the pin in the unknown state. The next reservation
+        // then disconnects it again before it connects it
+        // (AcpiConnectionsConnectLine), so the controller counts it once.
+        (void)AcpiConnectionsDisconnectLine(device, route);
+    }
+    return OS_EOK;
 }
 
 // Steps:
@@ -192,6 +291,9 @@ AcpiInterruptControl(
 
     if (request->Operation == DeviceInterruptSourceReserve) {
         return __Reserve(device, &lines, principal, request);
+    }
+    if (request->Operation == DeviceInterruptSourceRelease) {
+        return __Release(device, &lines, principal, request);
     }
     return DmInterruptLeaseControl(&lines, principal, request);
 }

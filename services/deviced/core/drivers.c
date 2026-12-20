@@ -442,6 +442,37 @@ DmDriverControllerManifest(
     return status;
 }
 
+oserr_t
+DmDriverRegisterWindows(
+    _In_  uuid_t                        driverHandle,
+    _Out_ struct DriverRegisterWindows* windows)
+{
+    oserr_t status = OS_ENOENT;
+
+    if (windows == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (driverHandle == UUID_INVALID) {
+        return OS_ENOENT;
+    }
+
+    // As DmDriverControllerManifest: only this lock is held while the list
+    // is read, and the configuration of a listed driver never changes.
+    usched_mtx_lock(&g_startedDriversLock);
+    foreach (i, &g_startedDrivers) {
+        struct __DmDriver* driver = i->value;
+
+        if (driverHandle == driver->Handle) {
+            *windows = driver->Configuration->RegisterWindows;
+            status = OS_EOK;
+            break;
+        }
+    }
+    usched_mtx_unlock(&g_startedDriversLock);
+    return status;
+}
+
 int
 DmDriverAnyMatches(
     _In_ const struct DriverIdentification* identification)

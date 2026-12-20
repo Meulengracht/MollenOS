@@ -671,6 +671,7 @@ __PciDescribeDma(
     // the root go along, so the domain can keep them out of its addresses.
     if (configured.RouteKind == DmDmaRouteKindTranslated) {
         result.AddressLimit = configured.AddressLimit;
+        result.RequesterKind = DmDmaRequesterPci;
         result.Segment = device->Host->Identification.Segment;
         result.RequesterId = __PciRequesterId(device);
         result.RootWindowCount = configured.RootWindowCount;

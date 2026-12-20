@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Requests from deviced to a GPIO or clock controller driver, each with a
- * deadline. This is the one way the GPIO lines (gpio.c) and the clock owner
- * (clock-owner.c) reach a controller driver. Each request:
+ * Requests from deviced to a GPIO controller, clock controller or platform
+ * firmware driver, each with a deadline. This is the one way the GPIO lines
+ * (gpio.c), the clock owner (clock-owner.c) and the firmware requests
+ * (firmware.c) reach a controller driver. Each request:
  * 1. refuses a controller that has ended, with OS_ENOTCONNECTED, and sends
  *    nothing,
  * 2. sends the request and waits for the answer,
@@ -39,9 +40,28 @@
  * leaves a wide margin for a busy driver process. The bound matters because
  * deviced waits with the dependency lock and the lock of a bus held, and
  * often the DMA lock too, so every device request in deviced waits as long as
- * this call does.
+ * this call does. The firmware display stop has its own, longer deadline
+ * below.
  */
 #define DM_CONTROLLER_CALL_DEADLINE_MS 100
+
+/**
+ * Longest time deviced waits for the answer to a firmware display stop
+ * request (DmControllerFirmwareStopDisplay). Every other request waits
+ * DM_CONTROLLER_CALL_DEADLINE_MS.
+ * A Raspberry Pi firmware that has a picture up can take much longer than
+ * 100 ms to answer the stop: on a Pi 4 with a screen (2026-12-20) it gave no
+ * answer within 20 ms and then nothing for at least 240 ms more. The firmware
+ * driver gives the firmware 3 seconds (RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US),
+ * as Linux does for every firmware call. The extra 500 ms here cover IPC and
+ * scheduling of the driver.
+ * The dependency lock, the lock of the platform bus and the DMA lock stay
+ * held for the whole wait, so every other device request in deviced may wait
+ * up to this long. That is accepted because the display driver sends the stop
+ * once when it starts, and a slow answer comes only when the firmware has a
+ * picture to take down.
+ */
+#define DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS 3500
 
 /**
  * How often the answer is checked while waiting. The job sleeps between
@@ -67,7 +87,8 @@ struct DmController;
 // OS_ECONNABORTED when the request could not be sent or the transport reports
 // the request as failed. deviced treats this as a gone driver, and the
 // controller ends.
-// OS_ETIMEOUT when no answer arrived within DM_CONTROLLER_CALL_DEADLINE_MS.
+// OS_ETIMEOUT when no answer arrived within DM_CONTROLLER_CALL_DEADLINE_MS,
+// or within DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS for the display stop.
 // The request is abandoned, and a late answer is dropped.
 // OS_EPROTOCOL when the answer could not be decoded.
 // Output values are written only when the driver answered OS_EOK.
@@ -108,5 +129,69 @@ DmControllerClockGetRate(
     _In_  struct DmController* controller,
     _In_  uint32_t             clock,
     _Out_ uint64_t*            rate);
+
+// minimum is the lowest acceptable rate in Hz. rate receives the rate the
+// clock has afterwards, as the driver answered it.
+__EXTERN oserr_t
+DmControllerClockSetMinRate(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             clock,
+    _In_  uint64_t             minimum,
+    _Out_ uint64_t*            rate);
+
+// Asks the platform firmware to stop driving the display. controller must
+// have DEVICE_CONTROLLER_FIRMWARE enabled. Waits up to
+// DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS for the answer.
+__EXTERN oserr_t
+DmControllerFirmwareStopDisplay(
+    _In_ struct DmController* controller);
+
+// Asks how the interrupt of a GpioInt pin reaches the CPU (stage N3 of
+// docs/acpi-input-design.md). flags holds the DEVICE_CONNECTION_GPIO_*
+// bits of the pin. On OS_EOK, kind is the route (1, direct) and
+// resourceIndex the interrupt resource of the controller's device that
+// carries the pin. OS_ENOTSUPPORTED from the driver means no route.
+__EXTERN oserr_t
+DmControllerGpioInterruptRoute(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             pin,
+    _In_  uint32_t             flags,
+    _Out_ uint32_t*            kind,
+    _Out_ uint32_t*            resourceIndex);
+
+// Has the driver set up the hardware between a routed pin and its line.
+// line is the GSIV the consumer gets.
+__EXTERN oserr_t
+DmControllerGpioInterruptConnect(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             pin,
+    _In_ uint32_t             flags,
+    _In_ uint32_t             line);
+
+// Pin bias values matching ctt_pin_bias in contracts/pins.gr.
+#define DM_PIN_BIAS_UNCHANGED 0U
+#define DM_PIN_BIAS_NONE      1U
+#define DM_PIN_BIAS_PULL_UP   2U
+#define DM_PIN_BIAS_PULL_DOWN 3U
+
+// Undoes DmControllerGpioInterruptConnect.
+__EXTERN oserr_t
+DmControllerGpioInterruptDisconnect(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             pin);
+
+// Applies one pin function and bias setting through contracts/pins.gr.
+__EXTERN oserr_t
+DmControllerPinsApply(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin,
+    _In_ const char*          function,
+    _In_ uint32_t             bias);
+
+// Restores the saved register values of one pin through contracts/pins.gr.
+__EXTERN oserr_t
+DmControllerPinsRestore(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin);
 
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_CALLS_H__

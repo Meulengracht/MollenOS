@@ -21,6 +21,7 @@
 #ifndef __DEVICED_RP1_CHILD_H__
 #define __DEVICED_RP1_CHILD_H__
 
+#include <ddk/devices/ethernet.h>
 #include <device-bus.h>
 #include <os/types/device.h>
 
@@ -32,11 +33,14 @@ struct Rp1Child;
 extern const DmDeviceBusOperations_t g_rp1ChildBusOperations;
 
 /**
- * @brief Query a child's resources and Ethernet configuration, prepare it or reset its PHY.
- * 
+ * @brief Answer a request of a child's driver: its resources, its firmware
+ * node description and its Ethernet configuration here, and every request
+ * that reaches its dependencies through DmConsumerRequest
+ * (dependency/consumer/consumer.h), with the rules of this bus.
+ *
  * @param child Child kept alive by a resource reference. The caller must hold Bus->Lock.
  * @param principal Transport-verified driver process.
- * @param request Resource or configuration query, device stage or PHY reset.
+ * @param request Any request but the interrupt requests.
  * @param buffer Request/result storage.
  * @param length Size of the request buffer.
  * @return OS_EOK on success or the request error. Resources created before an
@@ -72,6 +76,31 @@ Rp1ChildDependenciesCollect(
  */
 __EXTERN int
 Rp1ChildHoldsDependencies(
+    _In_ const struct Rp1Child* child);
+
+/**
+ * @brief Tell whether a child works as a controller whose clocks, pin states
+ * or GPIO lines other devices still hold. The bus cannot be removed while
+ * one does, because those devices need the controller's driver until they
+ * have stopped. An ended controller counts as well while its users have not
+ * left. Takes the dependency lock itself.
+ *
+ * @param child Inventory entry. The caller holds the bus lock.
+ * @return Nonzero while the child's controller has users.
+ */
+__EXTERN int
+Rp1ChildControllerInUse(
+    _In_ const struct Rp1Child* child);
+
+/**
+ * @brief Tell whether a child is the Ethernet MAC of RP1 (the GEM). Needs no
+ * lock. The firmware description of a child does not change.
+ *
+ * @param child Inventory entry.
+ * @return Nonzero for the MAC.
+ */
+__EXTERN int
+Rp1ChildIsEthernet(
     _In_ const struct Rp1Child* child);
 
 /**

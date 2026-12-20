@@ -116,4 +116,52 @@ __EXTERN void
 DmGpioRemoveUser(
     _In_ uint32_t controller);
 
+// The GPIO interrupt routes of the ACPI device bus (stage N3 of
+// docs/acpi-input-design.md, I8). A controller is named by the namespace
+// path of its device (padded segments), a pin by the number of a GpioInt
+// descriptor, and flags holds the DEVICE_CONNECTION_GPIO_* bits of that
+// descriptor (ddk/devices/connections.h). The same local errors as above
+// apply, with the path in place of the node.
+
+/**
+ * @brief Ask the controller's driver how the interrupt of a pin reaches the
+ * CPU. Changes no hardware.
+ *
+ * @param resourceIndex Receives the interrupt resource of the controller's
+ *                      device that carries the pin. Unchanged on failure.
+ * @return OS_EOK for a pin with a line of its own. OS_ENOTSUPPORTED when
+ *         the pin has none, also for a route kind deviced does not know.
+ */
+__EXTERN oserr_t
+DmGpioInterruptRouteAcpi(
+    _In_  const char* controller,
+    _In_  uint32_t    pin,
+    _In_  uint32_t    flags,
+    _Out_ uint32_t*   resourceIndex);
+
+/**
+ * @brief Have the controller's driver set up the hardware between a routed
+ * pin and line, the GSIV the consumer gets. A connected pin counts as a
+ * user of the controller, so DeviceControllerDisable for GPIO fails with
+ * OS_EBUSY until it is disconnected.
+ */
+__EXTERN oserr_t
+DmGpioInterruptConnectAcpi(
+    _In_ const char* controller,
+    _In_ uint32_t    pin,
+    _In_ uint32_t    flags,
+    _In_ uint32_t    line);
+
+/**
+ * @brief Have the controller's driver undo DmGpioInterruptConnectAcpi. The
+ * pin stops counting as a user when the driver answered OS_EOK, when it
+ * answered that the pin is not connected (OS_ENOENT, a retry), and when the
+ * controller has ended, as nothing can be undone then. The last two return
+ * OS_ENOTCONNECTED.
+ */
+__EXTERN oserr_t
+DmGpioInterruptDisconnectAcpi(
+    _In_ const char* controller,
+    _In_ uint32_t    pin);
+
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_GPIO_H__

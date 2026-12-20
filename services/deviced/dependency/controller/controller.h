@@ -14,20 +14,31 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Devices that work as GPIO or clock controllers for other devices. See
- * controller.c, and gpio.h for the GPIO lines such a controller offers.
+ * Devices that work as GPIO or clock controllers for other devices, or as
+ * the way to the platform firmware. See controller.c, gpio.h for the GPIO
+ * lines such a controller offers, and firmware.h for the firmware requests.
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__
 #define __DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__
 
+#include <ddk/devices/controller.h>
 #include <dependency/consumer/consumer.h>
 #include <os/types/device.h>
 
+// Every kind that a device of the firmware tree may name in a controller
+// request. The I2C kind is for devices of the ACPI device bus only.
+#define DM_CONTROLLER_TREE_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | \
+                                  DEVICE_CONTROLLER_FIRMWARE | DEVICE_CONTROLLER_PINS)
+
+// Every kind that a controller request may name, on any bus.
+#define DM_CONTROLLER_KNOWN_KINDS (DM_CONTROLLER_TREE_KINDS | DEVICE_CONTROLLER_I2C)
+
 /**
  * @brief Handle OSIOCTLREQUEST_CONTROLLER_ENABLE and OSIOCTLREQUEST_CONTROLLER_DISABLE.
- * After a successful enable, the caller has its bus release the devices that
- * waited for the new owners (PlatformWaitingRelease for the platform bus).
+ * DmConsumerRequest (consumer/requests.c) calls this for a device of any bus.
+ * After a successful enable, it has the bus release the devices that waited
+ * for the new owners.
  *
  * @param consumer Controller's device.
  * @param deviceId Registry ID of the controller's device. The contracts take
@@ -59,6 +70,17 @@ DmControllerEnd(
     _InOut_ struct DmDependencyConsumer* consumer);
 
 /**
+ * @brief Check whether any consumer still uses a clock or GPIO line of this
+ * device's controller. Expects the dependency lock to be held.
+ *
+ * @param consumer Device whose controller is checked.
+ * @return Nonzero when the device has a controller with active users, 0 otherwise.
+ */
+__EXTERN int
+DmControllerInUse(
+    _In_ const struct DmDependencyConsumer* consumer);
+
+/**
  * @brief Free ended controller records that no other device uses any more.
  * The records of every bus are checked.
  */
@@ -67,10 +89,11 @@ DmControllerCollect(void);
 
 /**
  * @brief Check whether a driver serves a device that works as a GPIO or clock
- * controller for other devices. A system shutdown stops such a driver after
- * the drivers that do not, because the devices of those drivers may use its
- * GPIO lines and clocks, also through the supplies that deviced switches with
- * them. A controller that has ended does not count.
+ * controller for other devices, or as the way to the platform firmware. A
+ * system shutdown stops such a driver after the drivers that do not, because
+ * the devices of those drivers may use its GPIO lines and clocks, also through
+ * the supplies that deviced switches with them, and may ask the firmware for
+ * something. A controller that has ended does not count.
  *
  * @param driverHandle Endpoint of the driver, as the device registry keeps it.
  * @return Nonzero when a working controller's requests go to this driver.
@@ -78,5 +101,58 @@ DmControllerCollect(void);
 __EXTERN int
 DmControllerServedBy(
     _In_ uuid_t driverHandle);
+
+/**
+ * @brief Handle OSIOCTLREQUEST_CONTROLLER_ENABLE and
+ * OSIOCTLREQUEST_CONTROLLER_DISABLE for a device of the ACPI device bus
+ * (stage N3 of docs/acpi-input-design.md). The record is keyed by the
+ * device's namespace path, which the connections of other devices name in
+ * their _CRS. Only DEVICE_CONTROLLER_GPIO and DEVICE_CONTROLLER_I2C are
+ * accepted. After a successful enable, the bus releases the devices that
+ * waited for this controller.
+ *
+ * @param consumer The device's record. Only its Controller and Name are
+ *                 used. Name is the path, for the shared log lines.
+ * @param path     The device's path (\_SB_.GIO0). Kept by the bus for the
+ *                 lifetime of deviced.
+ * @param deviceId Registry ID of the device.
+ * @param principal Verified process identity, already checked as the
+ *                 device's driver. The bus has checked that it prepared
+ *                 the device.
+ * @param request  One of the two controller requests.
+ * @param buffer   DeviceControllerRequest.
+ * @param length   Exact wire size.
+ * @return OS_EOK, OS_EINVALPARAMS for a bad buffer or mask, OS_ENOTSUPPORTED
+ *         for a kind the ACPI bus can't use, OS_EEXISTS for a kind already
+ *         enabled, OS_EBUSY to disable GPIO while a pin is connected, or
+ *         OS_ENOENT to disable a kind that is not enabled.
+ */
+__EXTERN oserr_t
+DmControllerControlAcpi(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    const char*                  path,
+    _In_    uuid_t                       deviceId,
+    _In_    uuid_t                       principal,
+    _In_    enum OSIOCtlRequest          request,
+    _In_    void*                        buffer,
+    _In_    size_t                       length);
+
+/**
+ * @brief Find the working controller of one kind for an ACPI path, and
+ * tell where its requests go. The connections request of the ACPI bus
+ * hands both IDs to the drivers of the devices wired to it.
+ *
+ * @param path         Namespace path with padded segments.
+ * @param kind         DEVICE_CONTROLLER_GPIO or DEVICE_CONTROLLER_I2C.
+ * @param deviceId     Receives the controller's device ID.
+ * @param driverHandle Receives the endpoint of its driver.
+ * @return OS_EOK, or OS_ENOENT when no working controller has the kind.
+ */
+__EXTERN oserr_t
+DmControllerAcpiTarget(
+    _In_  const char* path,
+    _In_  uint32_t    kind,
+    _Out_ uuid_t*     deviceId,
+    _Out_ uuid_t*     driverHandle);
 
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__

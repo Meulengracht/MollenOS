@@ -16,13 +16,15 @@
  *
  * The record of one controller's device, shared by the files that work
  * on it: controller.c (enabling, disabling and ending a controller),
- * clock-owner.c (its clock owner) and gpio.c (its GPIO lines).
+ * clock-owner.c (its clock owner), gpio.c (its GPIO lines) and firmware.c
+ * (its requests to the platform firmware).
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__
 #define __DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__
 
 #include <firmware/bindings/controllers.h>
+#include <firmware/bindings/pins.h>
 
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/calls.h>
@@ -85,22 +87,43 @@ enum DmControllerState {
 };
 
 /**
- * @brief Record of a device that works as a GPIO and or clock controller.
+ * @brief Record of a device that works as a GPIO controller, a clock
+ * controller or the way to the platform firmware, or any mix of them.
  * Next links every record of the machine (controller.c). Consumer is the
  * controller's device, whose record points back here while this one exists.
  * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
  * DmControllerWorking and only ever changes to DmControllerEnded.
+ * AcpiPath is the namespace path of a device of the ACPI device bus, which
+ * keys its record (DmControllerFindAcpi), and NULL for a Device Tree device.
+ * The ACPI bus keeps the string for the lifetime of deviced.
  * The record stays at one address, because owner registrations point into it.
  */
+/**
+ * @brief One applied or partially restored pin-state token of a controller.
+ * AppliedCount tracks how many entries from State.Pins[0] are still applied
+ * on the driver. A record with Users == 0 and AppliedCount != 0 is waiting
+ * to finish restoring.
+ */
+struct DmControllerPinState {
+    struct DmControllerPinState* Next;
+    uint32_t                     Node;
+    uint32_t                     Users;
+    uint32_t                     AppliedCount;
+    struct FdtPinState           State;
+};
+
 struct DmController {
     struct DmController*          Next;
     struct DmDependencyConsumer*  Consumer;
+    const char*                   AcpiPath;
     struct DmControllerTarget     Target;
     uuid_t                        Principal;
     uint32_t                      Kinds;
     enum DmControllerState        State;
     uint32_t                      GpioNode;
     uint32_t                      GpioUsers;
+    uint32_t                      PinsNode;
+    struct DmControllerPinState*  PinStates;
     uint32_t                      ClockNodeCount;
     struct DmControllerClockNode  ClockNodes[DM_CONTROLLER_MAX_CLOCK_NODES];
     struct DmControllerClockState Clocks[DM_CONTROLLER_MAX_CLOCKS];
@@ -131,6 +154,31 @@ DmControllerEndIfDriverLost(
 __EXTERN struct DmController*
 DmGpioFindController(
     _In_ uint32_t gpioNode);
+
+/**
+ * @brief Find the controller that serves requests to the platform firmware:
+ * the one working controller with DEVICE_CONTROLLER_FIRMWARE enabled. An
+ * ended controller is skipped. It has no users that must leave, and a new
+ * device may take the kind over while the ended record is still kept for its
+ * clock users.
+ *
+ * @return The controller, or NULL when no working controller has the kind.
+ */
+__EXTERN struct DmController*
+DmFirmwareFindController(void);
+
+/**
+ * @brief Find the controller of an ACPI device that has one of kinds
+ * enabled. An ended controller is found as well.
+ *
+ * @param path Namespace path with padded segments.
+ * @param kind Any mix of DEVICE_CONTROLLER_GPIO and DEVICE_CONTROLLER_I2C.
+ * @return The controller, or NULL when no device of that path enabled it.
+ */
+__EXTERN struct DmController*
+DmControllerFindAcpi(
+    _In_ const char* path,
+    _In_ uint32_t    kind);
 
 /**
  * @brief Walk the controller records of every bus.
@@ -171,6 +219,30 @@ DmControllerClocksRegister(
  */
 __EXTERN oserr_t
 DmControllerClocksUnregister(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Register a pin-state owner for nodes->PinsNode.
+ *
+ * @param controller Controller without a registered pin node.
+ * @param nodes      Controller nodes found in the firmware tree.
+ * @return OS_EOK, or the registration error.
+ */
+__EXTERN oserr_t
+DmControllerPinsRegister(
+    _In_ struct DmController*             controller,
+    _In_ const struct FdtControllerNodes* nodes);
+
+/**
+ * @brief Unregister the pin-state owner of a controller.
+ * Refuses with OS_EBUSY while any consumer still holds a pin state.
+ * Restores and frees any pending states with zero users before unregistering.
+ *
+ * @param controller Controller whose pin node is unregistered.
+ * @return OS_EOK, OS_EBUSY, or the restore/unregister error.
+ */
+__EXTERN oserr_t
+DmControllerPinsUnregister(
     _In_ struct DmController* controller);
 
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__

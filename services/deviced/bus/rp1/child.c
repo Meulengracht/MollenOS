@@ -31,6 +31,8 @@
 #include <bus/pci/host.h>
 #include <ddk/types/interrupt-source.h>
 #include <ddk/utils.h>
+#include <dependency/controller/controller.h>
+#include <dependency/owners.h>
 #include <stdatomic.h>
 
 static oserr_t
@@ -66,6 +68,16 @@ __Rp1BusRelease(
     struct Rp1Child*  child = context;
     struct Rp1Bus*    bus = child->Bus;
     struct PciDevice* parent = bus->Parent;
+
+    // The child is gone from the registry. If it worked as a controller, end
+    // that now. No more requests go to its driver, and the devices that use
+    // its clocks get OS_ENOTCONNECTED at once. The record stays on the child
+    // until its last user has left.
+    usched_mtx_lock(&bus->Lock);
+    DmDependencyLock();
+    DmControllerEnd(&child->Consumer);
+    DmDependencyUnlock();
+    usched_mtx_unlock(&bus->Lock);
 
     // Decrease the child count before releasing the parent. Neither object may
     // be accessed afterwards. Leave the child list for attachment cleanup, since
@@ -251,9 +263,9 @@ __Rp1QueryInterruptSupport(
     return OS_EOK;
 }
 
-// Runs a resource, stage, clock rate, firmware node or Ethernet request under
-// the bus lock and logs a failure. OS_ENOTSUPPORTED and OS_EBUSY are normal
-// answers and only traced.
+// Runs every request but the interrupt requests under the bus lock and logs
+// a failure. OS_ENOTSUPPORTED and OS_EBUSY are normal answers and only
+// traced.
 static oserr_t
 __Rp1ResourceRequest(
     _In_    struct Rp1Child*    child,
@@ -309,10 +321,9 @@ __Rp1InterruptRequest(
     return status;
 }
 
-// Sorts a bus control request to its handler. Resource, stage, clock rate,
-// firmware node and Ethernet requests take the bus lock in
-// __Rp1ResourceRequest. Interrupt requests take the same lock in their own
-// handlers.
+// Sorts a bus control request to its handler. Interrupt requests take the
+// bus lock in their own handlers. Every other request takes it in
+// __Rp1ResourceRequest, which also answers a request the bus does not know.
 static oserr_t
 __Rp1BusControl(
     _In_    void*               context,
@@ -327,14 +338,6 @@ __Rp1BusControl(
           child->DeviceId, principal, request, length);
 
     switch (request) {
-        case OSIOCTLREQUEST_DEVICE_RESOURCES:
-        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
-        case OSIOCTLREQUEST_ETHERNET_CONFIG:
-        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
-        case OSIOCTLREQUEST_CLOCK_RATE:
-        case OSIOCTLREQUEST_FIRMWARE_NODE:
-            return __Rp1ResourceRequest(child, principal, request, buffer, length);
-
         // The query logs its own failures.
         case OSIOCTLREQUEST_INTERRUPT_QUERY:
             return __Rp1QueryInterruptSupport(context, buffer, length);
@@ -342,9 +345,9 @@ __Rp1BusControl(
         case OSIOCTLREQUEST_INTERRUPT_CONTROL:
             return __Rp1InterruptRequest(child, principal, buffer, length);
 
+        // Every other request, the ones the bus does not know included.
         default:
-            TRACE("__Rp1BusControl: device %u unsupported request 0x%x", child->DeviceId, request);
-            return OS_ENOTSUPPORTED;
+            return __Rp1ResourceRequest(child, principal, request, buffer, length);
     }
 }
 

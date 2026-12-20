@@ -61,8 +61,18 @@ enum DmDmaRouteKind {
     DmDmaRouteKindDirect,
     // Device addresses pass an IOMMU unit, which translates them through a DMA
     // domain. The kernel chooses the addresses, so the description has no
-    // ranges. Segment and RequesterId name the device to the IOMMU.
+    // ranges. RequesterKind, Segment and RequesterId name the device to the IOMMU.
     DmDmaRouteKindTranslated
+};
+
+/**
+ * @brief Identifies what kind of firmware requester ID a translated route carries.
+ */
+enum DmDmaRequesterKind {
+    // PCI requester identified by Segment and BDF RequesterId.
+    DmDmaRequesterPci,
+    // Device Tree platform requester identified by its node phandle (Segment 0).
+    DmDmaRequesterDeviceTree
 };
 
 /**
@@ -74,18 +84,19 @@ enum DmDmaRouteKind {
  * and the reachable RAM ranges (Map).
  *
  * A direct route has at least one range in Map and leaves Segment,
- * RequesterId and RootWindowCount at 0. A translated route has no ranges. Its
- * Segment is the PCI segment group of the device, and RequesterId is the ID
- * the device puts on its DMA requests: the bus number in bits 15:8, the device
- * number in bits 7:3 and the function number in bits 2:0. The first
- * RootWindowCount entries of RootWindows are the memory windows of the PCI
- * root above the device, in bus addresses, without port I/O windows. The
- * kernel keeps them out of the device addresses of the device's DMA domain.
+ * RequesterId and RootWindowCount at 0. A translated PCI route has no ranges,
+ * sets RequesterKind to DmDmaRequesterPci, places the PCI segment group in
+ * Segment and the BDF requester ID in RequesterId, and copies the memory
+ * windows of its PCI root into RootWindows. A translated Device Tree route
+ * has no ranges or root windows, sets RequesterKind to
+ * DmDmaRequesterDeviceTree, leaves Segment at 0, and places the node phandle
+ * in RequesterId.
  */
 typedef struct DmDmaDescription {
     uuid_t                  DeviceId;
     uuid_t                  HostId;
     enum DmDmaRouteKind     RouteKind;
+    enum DmDmaRequesterKind RequesterKind;
     uint32_t                Segment;
     uint32_t                RequesterId;
     uint64_t                AddressLimit;

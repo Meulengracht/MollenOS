@@ -14,8 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding for the GPIO and clock controllers behind a controller's device.
- * Everything here reads the device tree only. No hardware is touched.
+ * Firmware decoding for the GPIO and clock controllers behind a controller's
+ * device, and for its way to the platform firmware. Everything here reads the
+ * device tree only. No hardware is touched.
  */
 
 #ifndef __FIRMWARE_CONTROLLERS_H__
@@ -89,12 +90,14 @@ struct FdtClockRoute {
 struct FdtControllerNodes {
     uint32_t             GpioNode;
     uint32_t             ClockNode;
+    uint32_t             PinsNode;
     uint32_t             RouteCount;
     struct FdtClockRoute Routes[FDT_CONTROLLER_MAX_ROUTES];
 };
 
 /**
- * @brief Find the GPIO controller and clock controllers that sit behind a device.
+ * @brief Find the GPIO controller and clock controllers that sit behind a
+ * device, and check that the platform firmware sits behind it.
  *
  * A client node is an enabled node whose "mboxes" property names the device.
  * A candidate child is an enabled direct child of a client node. When the
@@ -106,18 +109,21 @@ struct FdtControllerNodes {
  * route is resolved: a route applies to the one enabled node with its
  * compatible and "#clock-cells" equal to 1. A route whose compatible matches
  * no such node is skipped.
+ * Firmware: the device has at least one client node. No node is recorded.
  *
  * The caller must hold a tree reference during this call.
  *
  * @param tree Parsed firmware tree.
  * @param node Node offset of the controller's device.
- * @param kinds DEVICE_CONTROLLER_GPIO, DEVICE_CONTROLLER_CLOCK or both. Only the
+ * @param kinds Any mix of DEVICE_CONTROLLER_GPIO, DEVICE_CONTROLLER_CLOCK,
+ *              DEVICE_CONTROLLER_FIRMWARE and DEVICE_CONTROLLER_PINS. Only the
  *              requested kinds are decoded.
  * @param rules Controller rules from the manifest of the device's driver, or
  *              NULL for none. Routes are used only for DEVICE_CONTROLLER_CLOCK.
  * @param nodes Receives the nodes on success. Unchanged on failure.
  * @return OS_EOK when every requested kind found a controller.
- *         OS_ENOENT when a requested kind has no enabled controller.
+ *         OS_ENOENT when a requested kind has no enabled controller, or the
+ *         device has no client node for DEVICE_CONTROLLER_FIRMWARE.
  *         OS_EINVALPARAMS for a missing or malformed node or property, or
  *         rules whose lists are missing.
  *         OS_ENOTSUPPORTED for a binding deviced cannot use, such as a

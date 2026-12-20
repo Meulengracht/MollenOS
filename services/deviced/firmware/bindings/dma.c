@@ -574,3 +574,57 @@ FdtPlatformDma(
     *map = result;
     return OS_EOK;
 }
+
+oserr_t
+FdtPlatformTranslatedDma(
+    _In_  const struct FdtTree*  tree,
+    _In_  uint32_t               node,
+    _Out_ uint32_t*              phandleOut,
+    _Out_ enum DmDmaCachePolicy* cachePolicyOut)
+{
+    const struct FdtResources* resource;
+    uint32_t                   length;
+    bool                       hasIommu;
+
+    if (tree == NULL || phandleOut == NULL || cachePolicyOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    resource = FdtTreeNode(tree, node);
+    if (resource == NULL) {
+        ERROR("FdtPlatformTranslatedDma: node %u does not exist", node);
+        return OS_ENOENT;
+    }
+
+    hasIommu = FdtProperty(&resource->View, "iommus", &length) != NULL ||
+               FdtProperty(&resource->View, "iommu-map", &length) != NULL;
+    if (!hasIommu) {
+        return OS_ENOENT;
+    }
+
+    if (resource->Disabled || resource->ParentDisabled) {
+        return OS_ENOENT;
+    }
+
+    if (resource->Malformed || resource->ParentMalformed) {
+        ERROR("FdtPlatformTranslatedDma: node %u or parent is malformed", node);
+        return OS_EINVALPARAMS;
+    }
+
+    if (__DmaNodeIsPci(resource) ||
+        FdtProperty(&resource->View, "dma-parent", &length) != NULL ||
+        FdtProperty(&resource->View, "memory-region", &length) != NULL) {
+        ERROR("FdtPlatformTranslatedDma: node %u has unsupported translated properties", node);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (resource->Phandle == 0 || resource->Phandle == UINT32_MAX) {
+        ERROR("FdtPlatformTranslatedDma: node %u lacks a valid phandle for IOMMU routing", node);
+        return OS_ENOTSUPPORTED;
+    }
+
+    *phandleOut = resource->Phandle;
+    *cachePolicyOut = FdtProperty(&resource->View, "dma-coherent", &length) != NULL ?
+                      DmDmaCacheCoherent : DmDmaCacheNonCoherent;
+    return OS_EOK;
+}

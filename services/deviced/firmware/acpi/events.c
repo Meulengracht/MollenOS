@@ -24,7 +24,7 @@
  * there.
  */
 
-#include <firmware/acpi/namespace.h>
+#include <firmware/acpi/events.h>
 #include <os/syslog.h>
 
 /**

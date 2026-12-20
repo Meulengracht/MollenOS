@@ -172,3 +172,95 @@ DmGpioRemoveUser(
     }
     gpio->GpioUsers--;
 }
+
+/******************************************************************************
+ * Interrupt routes of the ACPI device bus.
+ *****************************************************************************/
+
+// The route kind of a pin with a line of its own (gpio_route DIRECT in
+// contracts/gpio.gr).
+#define __ROUTE_DIRECT 1U
+
+oserr_t
+DmGpioInterruptRouteAcpi(
+    _In_  const char* controller,
+    _In_  uint32_t    pin,
+    _In_  uint32_t    flags,
+    _Out_ uint32_t*   resourceIndex)
+{
+    struct DmController* gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    uint32_t             kind;
+    uint32_t             index;
+    oserr_t              status;
+
+    if (gpio == NULL) {
+        return OS_ENOENT;
+    }
+
+    status = DmControllerGpioInterruptRoute(gpio, pin, flags, &kind, &index);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (kind != __ROUTE_DIRECT) {
+        WARNING("DmGpioInterruptRouteAcpi: %s answered the route kind %u for pin %u, which deviced does not know",
+                controller, kind, pin);
+        return OS_ENOTSUPPORTED;
+    }
+    *resourceIndex = index;
+    return OS_EOK;
+}
+
+oserr_t
+DmGpioInterruptConnectAcpi(
+    _In_ const char* controller,
+    _In_ uint32_t    pin,
+    _In_ uint32_t    flags,
+    _In_ uint32_t    line)
+{
+    struct DmController* gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    oserr_t              status;
+
+    if (gpio == NULL) {
+        return OS_ENOENT;
+    }
+
+    if (gpio->GpioUsers == UINT32_MAX) {
+        ERROR("DmGpioInterruptConnectAcpi: GPIO controller %s has too many users", controller);
+        return OS_EOVERFLOW;
+    }
+
+    status = DmControllerGpioInterruptConnect(gpio, pin, flags, line);
+    if (status != OS_EOK) {
+        return status;
+    }
+    gpio->GpioUsers++;
+    return OS_EOK;
+}
+
+oserr_t
+DmGpioInterruptDisconnectAcpi(
+    _In_ const char* controller,
+    _In_ uint32_t    pin)
+{
+    struct DmController* gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    oserr_t              status;
+
+    if (gpio == NULL || gpio->GpioUsers == 0) {
+        ERROR("DmGpioInterruptDisconnectAcpi: GPIO controller %s has no connected pin %u", controller, pin);
+        return OS_ENOENT;
+    }
+
+    // OS_ENOENT from the driver: the pin is not connected there (gpio.gr).
+    // That is the answer to a retry after a disconnect whose answer was lost,
+    // so the pin stops counting as a user like after OS_EOK.
+    status = DmControllerGpioInterruptDisconnect(gpio, pin);
+    if (status == OS_ENOENT) {
+        status = OS_ENOTCONNECTED;
+    }
+    if (status != OS_EOK && status != OS_ENOTCONNECTED) {
+        return status;
+    }
+    gpio->GpioUsers--;
+    return status;
+}

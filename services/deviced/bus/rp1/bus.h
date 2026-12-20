@@ -35,9 +35,6 @@
 struct PciDevice;
 struct DmPublicationGroup;
 struct Rp1Runtime;
-struct Rp1Ethernet;
-struct Rp1Clocks;
-struct Rp1Pins;
 
 /**
  * @brief Registered memory resources and DMA users of one RP1 child.
@@ -51,6 +48,20 @@ struct Rp1ChildResources {
 };
 
 /**
+ * @brief Whether a published child may be given to its driver. See
+ * waiting.c. Protected by Rp1Bus.Lock.
+ */
+enum Rp1ChildBinding {
+    // The driver may be bound. A zeroed child starts here.
+    Rp1ChildBindingAllowed = 0,
+    // A dependency of the child's plan has no owner yet, or the GPIO
+    // controller of the MAC's PHY reset line does not work yet, so the child
+    // is published without a driver. Rp1WaitingRelease moves it back to
+    // Rp1ChildBindingAllowed once nothing is missing (Rp1WaitingCheck).
+    Rp1ChildBindingWaiting
+};
+
+/**
  * @brief One hardware block inside RP1 and its device-manager state.
  * Firmware contains names and other data that point into the device tree.
  * The child stays with Bus until bus destruction. Each resource reference keeps
@@ -61,9 +72,13 @@ struct Rp1ChildResources {
  * Consumer holds the dependencies of the child and whether its driver has
  * prepared it (dependency/consumer/consumer.h). Only the UARTs and the
  * Ethernet MAC have a plan. Every other child keeps what the firmware set up,
- * and its preparation holds no token. Ethernet is the saved state of the PHY
- * reset line of the Ethernet MAC, see ethernet.c. Both are protected by the
- * bus lock.
+ * and its preparation holds no token. Consumer.Controller is set while the
+ * child works as a controller for other devices. The clock block and the
+ * GPIO block do, once the rp1 driver enables them. Consumer.PhyReset tells
+ * how far the Ethernet MAC has used the reset line of its PHY since it was
+ * last stopped. It stays DmPhyResetIdle for every other child. Binding tells
+ * whether the child waits for an owner before its driver may be bound.
+ * Both are protected by the bus lock.
  */
 struct Rp1Child {
     struct Rp1Child*            Next;
@@ -72,7 +87,7 @@ struct Rp1Child {
     struct FdtRp1Device         Firmware;
     struct Rp1ChildResources    Resources;
     struct DmDependencyConsumer Consumer;
-    struct Rp1Ethernet*         Ethernet;
+    enum Rp1ChildBinding        Binding;
 };
 
 /**
@@ -111,10 +126,11 @@ enum Rp1BusState {
 
 struct Rp1Bus {
     // Protects State, Runtime and every child's Resources, Consumer and
-    // Ethernet. When both are needed, take the PCI lock before this lock.
-    // Child requests take this lock, and the dependency lock after it for a
-    // stage, clock rate or PHY reset request (dependency/owners.h). They must
-    // not enter PCI or registry locking paths while holding it. PCI access may
+    // Binding. When both are needed, take the PCI lock before this lock.
+    // Child requests take this lock, and the dependency lock after it for
+    // the requests that DmConsumerRequest handles (dependency/owners.h). They must not enter PCI or registry locking
+    // paths while holding it, except for the driver lookup of a controller
+    // enable, which takes the registry lock for a moment. PCI access may
     // take the host's configuration lock last during setup or cleanup.
     struct usched_mtx Lock;
 
@@ -140,11 +156,9 @@ struct Rp1Bus {
     // RP1_CHIP_ID_C0). 0 until then. Children are prepared only on C0.
     uint32_t           ChipId;
 
-    // The owners of the clock block and of the pin states of the GPIO block
-    // (clocks.c and pins.c). NULL when the firmware describes no such block.
-    // The dependency lock protects what they point to.
-    struct Rp1Clocks*  Clocks;
-    struct Rp1Pins*    Pins;
+    // Registered when the bus is created, so a controller enabled on another
+    // bus releases the waiting children of this one (waiting.c).
+    struct DmWaitingBusListener WaitingListener;
 };
 
 /**
@@ -193,7 +207,9 @@ Rp1BusIsShuttingDown(
 /**
  * @brief Adds device-manager entries for RP1's firmware-described hardware blocks.
  * Each entry is placed below the RP1 PCI device. PCI prepares DMA and interrupts
- * separately after all entries are added, then enables driver binding.
+ * separately after all entries are added, then enables driver binding. A child
+ * that Rp1WaitingCheck holds back is left out of that, and waits until
+ * Rp1WaitingRelease hands it to its driver (waiting.c).
  * If preparation fails, the descriptions stay registered for retry.
  * If adding an entry fails, the group keeps the entries already added so PCI
  * can remove them. Each saved child ID is cleared after successful removal.
@@ -237,14 +253,19 @@ Rp1BusCreate(
  * Published IDs and resource references must be cleared first. The group needs
  * the stored IDs while removing entries, even after the registry releases its
  * resource reference. Release callbacks leave the list allocated.
+ * Every child that works as a controller has its controller ended before
+ * any child releases its dependencies, and the list is kept while a device
+ * of another bus still holds a clock, a pin state or a GPIO line of such a
+ * controller.
  *
  * @param bus List to release. NULL is allowed.
  *            The caller must prevent publication, registry entry removal and
  *            new resource references during this call. Hold the PCI lock if a
- *            runtime exists. This function takes bus->Lock.
- * @return OS_EOK after freeing the list (or for NULL), OS_EBUSY without freeing
- *         anything while IDs or resource references remain. The caller must
- *         keep the parent alive and retry before continuing cleanup.
+ *            runtime exists. This function takes bus->Lock and the
+ *            dependency lock.
+ * @return OS_EOK after freeing the list (or for NULL), OS_EBUSY while IDs,
+ *         resource references or users of a controller remain. The caller
+ *         must keep the parent alive and retry before continuing cleanup.
  */
 __EXTERN oserr_t
 Rp1BusDestroy(

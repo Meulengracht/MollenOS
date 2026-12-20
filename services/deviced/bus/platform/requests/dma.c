@@ -40,8 +40,33 @@ __PlatformDescribeDmaLocked(
     _In_  struct PlatformEntry* entry,
     _Out_ DmDmaDescription_t*   description)
 {
-    DmDmaDescription_t result = { 0 };
-    oserr_t            status;
+    DmDmaDescription_t    result = { 0 };
+    uint32_t              phandle = 0;
+    enum DmDmaCachePolicy cachePolicy = DmDmaCacheUnknown;
+    oserr_t               status;
+
+    status = FdtPlatformTranslatedDma(
+        entry->Bus->Tree,
+        entry->Firmware.FirmwareNode,
+        &phandle,
+        &cachePolicy
+    );
+    if (status == OS_EOK) {
+        result.HostId = entry->Bus->DeviceId;
+        result.RouteKind = DmDmaRouteKindTranslated;
+        result.RequesterKind = DmDmaRequesterDeviceTree;
+        result.Segment = 0;
+        result.RequesterId = phandle;
+        result.AddressLimit = UINT64_MAX;
+        result.CachePolicy = cachePolicy;
+        *description = result;
+        return OS_EOK;
+    }
+    if (status != OS_ENOENT) {
+        ERROR("__PlatformDescribeDmaLocked: node %u FdtPlatformTranslatedDma failed: %u",
+              entry->Firmware.FirmwareNode, status);
+        return status;
+    }
 
     status = FdtPlatformDma(entry->Bus->Tree, entry->Firmware.FirmwareNode, &result.Map);
     if (status != OS_EOK) {
@@ -101,6 +126,13 @@ __LogDmaRanges(
 {
     const DmDmaMap_t* map = &description->Map;
     uint32_t          i;
+
+    if (description->RouteKind == DmDmaRouteKindTranslated) {
+        NOTICE("Platform: device %u (node %u) uses translated DMA (phandle %u, %s)",
+               entry->DeviceId, entry->Firmware.FirmwareNode, description->RequesterId,
+               description->CachePolicy == DmDmaCacheCoherent ? "coherent" : "non-coherent");
+        return;
+    }
 
     if (map->Count == 0) {
         NOTICE("Platform: device %u (node %u) has no DMA range", entry->DeviceId, entry->Firmware.FirmwareNode);

@@ -14,23 +14,33 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The stage requests of a platform device: DevicePrepare, DeviceStart and
- * DeviceStop, and the reset of a prepared device.
+ * What the platform bus adds to the dependency requests of its devices, and
+ * the release of a device's dependencies when it goes away.
  *
- * The dependency layer acquires and releases the dependencies of a device
- * (dependency/consumer/prepare.c). This file adds what only the platform bus
- * knows: the DMA grants and interrupt leases that still use a device, and the
- * Ethernet MACs that the bus cannot bring up.
+ * The dependency layer handles the stage, reset, clock, supply, PHY reset
+ * and controller requests of a device (DmConsumerRequest in
+ * dependency/consumer/requests.c). This file adds what only the platform bus
+ * knows (PlatformRequestRules): the DMA grants and interrupt leases that
+ * still use a device, the Ethernet MACs that the bus cannot bring up, the
+ * kinds of controller a device may work as, and the release of its waiting
+ * devices.
  */
 
+#include <ddk/devices/controller.h>
 #include <ddk/utils.h>
 #include <dependency/consumer/consumer.h>
+#include <dependency/controller/controller.h>
 
 #include <bus/platform/records.h>
+#include <bus/platform/lifecycle/waiting.h>
 #include <bus/platform/requests/dma.h>
 #include <bus/platform/requests/ethernet.h>
 #include <bus/platform/requests/interrupts.h>
 #include <bus/platform/requests/prepare.h>
+
+// The kinds of controller a platform device may work as: every kind that a
+// device of the firmware tree can have.
+#define PLATFORM_CONTROLLER_KINDS DM_CONTROLLER_TREE_KINDS
 
 // The CheckIdle entry of the platform bus, see struct DmConsumerStageChecks.
 // DMA and IRQ users may still need clocks or power after the driver stops
@@ -78,45 +88,31 @@ PlatformIsRuntimeBusy(
     return PlatformInterruptsInUse(entry, NULL);
 }
 
-oserr_t
-PlatformDeviceSetStage(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    enum DeviceStage      stage)
+// The ReleaseWaiting entry of the platform bus, see struct
+// DmConsumerRequestRules. The caller holds the bus lock and the dependency
+// lock.
+static void
+__RulesReleaseWaiting(
+    _In_ void* bus)
 {
-    const struct DmConsumerStageChecks checks = {
-        .CheckIdle = __StageCheckIdle,
-        .CheckPrepare = __StageCheckPrepare,
-        .Context = entry
-    };
-
-    // DmConsumerSetStage logs its own failures.
-    return DmConsumerSetStage(&entry->Consumer, principal, stage, &checks);
+    PlatformWaitingRelease(bus);
 }
 
-oserr_t
-PlatformDeviceReset(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    const void*           buffer,
-    _In_    size_t                length)
+void
+PlatformRequestRules(
+    _In_  struct PlatformEntry*          entry,
+    _Out_ struct DmConsumerRequestRules* rules)
 {
-    oserr_t status;
+    rules->Stage.CheckIdle = __StageCheckIdle;
+    rules->Stage.CheckPrepare = __StageCheckPrepare;
+    rules->Stage.Context = entry;
+    rules->ControllerKinds = PLATFORM_CONTROLLER_KINDS;
 
-    if (buffer == NULL || length != sizeof(uint32_t) || *(const uint32_t*)buffer != 0) {
-        ERROR("PlatformDeviceReset: node %u reset request has an invalid argument (length %zu) (%u)",
-              entry->Firmware.FirmwareNode, length, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    // No idle check on purpose: a device keeps its DMA context and its
-    // interrupt lines over a reset. The stop path keeps its own check.
-    status = DmConsumerReset(&entry->Consumer, principal);
-    if (status != OS_EOK) {
-        WARNING("PlatformDeviceReset: node %u reset failed (%u)", entry->Firmware.FirmwareNode, status);
-        return status;
-    }
-    return OS_EOK;
+    // The bus refuses every request of its devices while it is removed
+    // (__PlatformControl in device.c), so no request gets this far then.
+    rules->IsShuttingDown = NULL;
+    rules->ReleaseWaiting = __RulesReleaseWaiting;
+    rules->Bus = entry->Bus;
 }
 
 void
@@ -128,21 +124,25 @@ PlatformPreparationEnd(
     // The driver's supply choices end with the device.
     DmConsumerSupplyChoicesClear(&entry->Consumer);
 
-    if (entry->Consumer.Preparation == NULL) {
-        return;
+    if (entry->Consumer.Preparation != NULL) {
+        // DMA and interrupt users keep clocks and supplies in use, so a
+        // device that still has them keeps its dependencies. Bus removal
+        // reports it.
+        if (PlatformDmaInUse(entry) || PlatformInterruptsInUse(entry, NULL)) {
+            WARNING("PlatformPreparationEnd: node %u is released with DMA or interrupts in use",
+                    entry->Firmware.FirmwareNode);
+            return;
+        }
+
+        status = DmConsumerRelease(&entry->Consumer);
+        if (status != OS_EOK) {
+            ERROR("PlatformPreparationEnd: node %u dependencies could not be released (%u)",
+                  entry->Firmware.FirmwareNode, status);
+            return;
+        }
     }
 
-    // DMA and interrupt users keep clocks and supplies in use, so a device
-    // that still has them keeps its dependencies. Bus removal reports it.
-    if (PlatformDmaInUse(entry) || PlatformInterruptsInUse(entry, NULL)) {
-        WARNING("PlatformPreparationEnd: node %u is released with DMA or interrupts in use",
-                entry->Firmware.FirmwareNode);
-        return;
-    }
-
-    status = DmConsumerRelease(&entry->Consumer);
-    if (status != OS_EOK) {
-        ERROR("PlatformPreparationEnd: node %u dependencies could not be released (%u)",
-              entry->Firmware.FirmwareNode, status);
-    }
+    // A MAC stays a user of the reset line of its PHY until its clocks are
+    // released. The line keeps the level of the last pulse.
+    DmPhyResetRelease(&entry->Consumer);
 }

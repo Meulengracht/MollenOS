@@ -15,9 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * What deviced checks for a PL011 UART inside RP1 before it is prepared. The
- * UART clock (clk_uart) and the pin function of its lines are set up by the
- * clock owner and the pin state owner (clocks.c and pins.c) when the
- * dependency layer prepares the device. For the files in bus/rp1 only.
+ * rp1 driver starts the UART clock (clk_uart) through the clock owner of the
+ * clock block, and sets the pin function of its lines through the pin owner
+ * of the GPIO block, when the dependency layer prepares the device. For the
+ * files in bus/rp1 only.
  */
 
 #ifndef __RP1_SERIAL_H__

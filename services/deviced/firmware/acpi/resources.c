@@ -33,12 +33,16 @@
  *        interrupts extended interrupt descriptors that the device uses and
  *                   that name no other interrupt controller (no resource
  *                   source), and legacy IRQ descriptors on x86.
- *        connections GpioInt, GpioIo and I2C, SPI and UART serial buses.
+ *        connections GpioInt, GpioIo and I2C, SPI and UART serial buses,
+ *                   with the trigger, polarity, pull and addressing mode.
  *        unsupported everything else, producer descriptors included.
  *      A descriptor with a length or interrupt count of 0 describes nothing
  *      and is passed by.
+ *   4. The controller path of each connection is resolved to the padded
+ *      absolute path of its object, so the bus can find the controller.
  */
 
+#include <firmware/acpi/acpica.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/resources.h>
 #include <os/syslog.h>
@@ -99,6 +103,7 @@ __Reserve(
  */
 struct __Decode {
     struct AcpiResources* Resources;
+    ACPI_HANDLE           Handle;
     const char*           Path;
     uint32_t              InterruptCapacity;
     uint32_t              ConnectionCapacity;
@@ -331,6 +336,27 @@ __AddGpio(
     if (descriptor->PinTableLength != 0 && descriptor->PinTable != NULL) {
         connection->FirstPin = descriptor->PinTable[0];
     }
+    connection->Pull = descriptor->PinConfig;
+    if (descriptor->Shareable == ACPI_SHARED) {
+        connection->Flags |= DEVICE_CONNECTION_GPIO_SHARED;
+    }
+
+    // Trigger, polarity and wake only mean something for an interrupt. A
+    // GpioIo descriptor has its I/O restriction in their place.
+    if (kind != AcpiConnectionGpioInterrupt) {
+        return;
+    }
+    if (descriptor->Triggering == ACPI_LEVEL_SENSITIVE) {
+        connection->Flags |= DEVICE_CONNECTION_GPIO_LEVEL;
+    }
+    if (descriptor->Polarity == ACPI_ACTIVE_LOW) {
+        connection->Flags |= DEVICE_CONNECTION_GPIO_ACTIVE_LOW;
+    } else if (descriptor->Polarity == ACPI_ACTIVE_BOTH) {
+        connection->Flags |= DEVICE_CONNECTION_GPIO_ACTIVE_BOTH;
+    }
+    if (descriptor->WakeCapable == ACPI_WAKE_CAPABLE) {
+        connection->Flags |= DEVICE_CONNECTION_GPIO_WAKE;
+    }
 }
 
 static void
@@ -347,6 +373,9 @@ __AddSerialBus(
             if (connection != NULL) {
                 connection->Address = resource->Data.I2cSerialBus.SlaveAddress;
                 connection->Speed = resource->Data.I2cSerialBus.ConnectionSpeed;
+                if (resource->Data.I2cSerialBus.AccessMode == ACPI_I2C_10BIT_MODE) {
+                    connection->Flags |= DEVICE_CONNECTION_I2C_10BIT;
+                }
             }
             return;
         case ACPI_RESOURCE_SERIAL_TYPE_SPI:
@@ -535,6 +564,45 @@ __DecodeTemplate(
 }
 
 /******************************************************************************
+ * The controllers of the connections.
+ *****************************************************************************/
+
+// Writes the absolute path with padded segments of the object that a
+// connection's controller path names. The descriptor may write the path
+// relative to the device (GIO0, ^GIO0) and without padding (\_SB.GIO0),
+// while the bus finds the controller by the padded path of a published
+// device. A path that names no object leaves ControllerPath empty, with one
+// trace line, and the device then waits for that controller for good.
+static void
+__ResolveController(
+    _In_    const struct __Decode* decode,
+    _InOut_ struct AcpiConnection* connection)
+{
+    ACPI_HANDLE controller;
+    ACPI_BUFFER name = { sizeof(connection->ControllerPath), connection->ControllerPath };
+    ACPI_STATUS status;
+
+    connection->ControllerPath[0] = '\0';
+    if (connection->Controller[0] == '\0') {
+        return;
+    }
+
+    status = AcpiGetHandle(decode->Handle, connection->Controller, &controller);
+    if (ACPI_FAILURE(status)) {
+        NOTICE("acpi: %s names the controller %s, which is no object (%s)",
+               decode->Path, connection->Controller, AcpiFormatException(status));
+        return;
+    }
+
+    status = AcpiGetName(controller, ACPI_FULL_PATHNAME, &name);
+    if (ACPI_FAILURE(status)) {
+        NOTICE("acpi: the path of the controller %s of %s does not fit (%s)",
+               connection->Controller, decode->Path, AcpiFormatException(status));
+        connection->ControllerPath[0] = '\0';
+    }
+}
+
+/******************************************************************************
  * The calls of resources.h.
  *****************************************************************************/
 
@@ -556,7 +624,7 @@ AcpiResourcesRead(
     _In_  const char*           path,
     _Out_ struct AcpiResources* resources)
 {
-    struct __Decode decode = { .Resources = resources, .Path = path, .Status = OS_EOK };
+    struct __Decode decode = { .Resources = resources, .Handle = handle, .Path = path, .Status = OS_EOK };
     ACPI_BUFFER     buffer = { ACPI_ALLOCATE_BUFFER, NULL };
     ACPI_OBJECT*    object;
     ACPI_HANDLE     method;
@@ -592,6 +660,10 @@ AcpiResourcesRead(
     if (ACPI_FAILURE(status)) {
         __SetFailure(resources, AcpiResourcesRefused, status);
         return OS_EOK;
+    }
+
+    for (uint32_t i = 0; i < resources->ConnectionCount; i++) {
+        __ResolveController(&decode, &resources->Connections[i]);
     }
 
     if (decode.RangesLeftOut != 0) {

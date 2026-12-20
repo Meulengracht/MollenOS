@@ -19,6 +19,7 @@
 
 #include <ddk/firmware.h>
 #include <firmware/acpi/acpica.h>
+#include <firmware/acpi/events.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/sleep.h>
 #include <os/syslog.h>

@@ -640,6 +640,28 @@ DmConsumerPreparedClockRate(
 }
 
 oserr_t
+DmConsumerPreparedClockSetMinRate(
+    _In_  struct DmDependencyConsumer* consumer,
+    _In_  uuid_t                       principal,
+    _In_  uint32_t                     index,
+    _In_  uint64_t                     minimum,
+    _Out_ uint64_t*                    rate)
+{
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
+
+    status = __PreparedDependencyFind(consumer, principal, index, FdtPlatformClock, &prepared);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (prepared->Owner->Operations->ClockSetMinRate == NULL) {
+        return OS_ENOTSUPPORTED;
+    }
+    return prepared->Owner->Operations->ClockSetMinRate(prepared->Owner->Context, prepared->Token, minimum, rate);
+}
+
+oserr_t
 DmConsumerPreparedSupplySwitch(
     _In_ struct DmDependencyConsumer* consumer,
     _In_ uuid_t                       principal,

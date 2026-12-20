@@ -16,10 +16,11 @@
  *
  * The device operations of a platform device, which the device manager calls
  * for each request to the device. __PlatformControl takes the bus lock and
- * sorts a request to the file that handles it: ethernet.c, interrupts.c or
- * prepare.c in this folder, or the clock, supply and controller requests of
- * the dependency layer (services/deviced/dependency), which run with the
- * dependency lock held as well. The device's resources and its firmware node
+ * sorts a request to the file that handles it: display.c or interrupts.c in
+ * this folder, or DmConsumerRequest of the dependency layer
+ * (dependency/consumer/requests.c) for every request that reaches the
+ * device's dependencies, with the rules of this bus (prepare.c). The
+ * device's resources, its Ethernet configuration and its firmware node
  * description are answered here. PlatformBusPublish (lifecycle/bus.c)
  * registers every device with these operations.
  */
@@ -35,10 +36,9 @@
 #include <dependency/owners.h>
 
 #include <bus/platform/records.h>
-#include <bus/platform/lifecycle/waiting.h>
 #include <bus/platform/requests/device.h>
+#include <bus/platform/requests/display.h>
 #include <bus/platform/requests/dma.h>
-#include <bus/platform/requests/ethernet.h>
 #include <bus/platform/requests/interrupts.h>
 #include <bus/platform/requests/prepare.h>
 
@@ -201,57 +201,31 @@ __PlatformEthernetConfig(
     return status;
 }
 
-// Checks the buffer of a stage request and passes the stage on to
-// PlatformDeviceSetStage.
+// Tells the firmware driver to stop driving the display. The request goes
+// through the controller layer, so the dependency lock is held for it.
+// Afterwards, controllers that ended and have no users left are freed.
 static oserr_t
-__PlatformSetStage(
+__PlatformDisplayStop(
     _InOut_ struct PlatformEntry* entry,
     _In_    uuid_t                principal,
     _In_    const void*           buffer,
     _In_    size_t                length)
 {
-    if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-        ERROR("__PlatformSetStage: node %u has invalid stage buffer %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-    return PlatformDeviceSetStage(
-        entry,
-        principal,
-        *(const enum DeviceStage*)buffer
-    );
-}
-
-// Passes a controller request on to the dependency layer. When a device
-// has become a controller, the devices that only waited for its owners can
-// go to their drivers.
-static oserr_t
-__PlatformController(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    enum OSIOCtlRequest   request,
-    _In_    void*                 buffer,
-    _In_    size_t                length)
-{
     oserr_t status;
 
-    // DmControllerControl logs its own failures.
-    status = DmControllerControl(&entry->Consumer, entry->DeviceId, principal, request, buffer, length);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
-        PlatformWaitingRelease(entry->Bus);
-    }
-    return OS_EOK;
+    // PlatformDisplayStopFirmware logs its own failures.
+    DmDependencyLock();
+    status = PlatformDisplayStopFirmware(entry, principal, buffer, length);
+    DmControllerCollect();
+    DmDependencyUnlock();
+    return status;
 }
 
-// Runs a request that reaches the dependency layer: a stage change, a device
-// reset, a clock, supply or controller request, or a PHY reset, which checks
-// the stage. The
-// dependency lock is held for the request. Afterwards, controllers that
-// ended and have no users left are freed.
+// Passes a request that reaches the device's dependencies on to the
+// dependency layer, with the rules of the platform bus: a stage change, a
+// device reset, a clock rate read or minimum rate request, a supply or
+// controller request, or a PHY reset. DmConsumerRequest takes the dependency
+// lock, and answers OS_ENOTSUPPORTED for a request it does not know.
 static oserr_t
 __PlatformDependencyRequest(
     _InOut_ struct PlatformEntry* entry,
@@ -260,36 +234,10 @@ __PlatformDependencyRequest(
     _InOut_ void*                 buffer,
     _In_    size_t                length)
 {
-    oserr_t status;
+    struct DmConsumerRequestRules rules;
 
-    DmDependencyLock();
-    switch (request) {
-        case OSIOCTLREQUEST_SUPPLY_CONTROL:
-            status = DmConsumerSupplyControl(&entry->Consumer, principal, buffer, length);
-            break;
-        case OSIOCTLREQUEST_CLOCK_RATE:
-            status = DmConsumerClockRate(&entry->Consumer, principal, buffer, length);
-            break;
-        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
-            status = PlatformEthernetReset(entry, principal, buffer, length);
-            break;
-        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
-            status = __PlatformSetStage(entry, principal, buffer, length);
-            break;
-        case OSIOCTLREQUEST_DEVICE_RESET:
-            status = PlatformDeviceReset(entry, principal, buffer, length);
-            break;
-        // The two controller requests.
-        default:
-            status = __PlatformController(entry, principal, request, buffer, length);
-            break;
-    }
-
-    // Preparing or stopping a device may have ended a controller whose driver
-    // stopped answering. Free such records once their last user is gone.
-    DmControllerCollect();
-    DmDependencyUnlock();
-    return status;
+    PlatformRequestRules(entry, &rules);
+    return DmConsumerRequest(&entry->Consumer, entry->DeviceId, principal, request, buffer, length, &rules);
 }
 
 // Sorts a request to its handler. Call with the bus lock held. Each handler
@@ -314,18 +262,12 @@ __PlatformRequest(
             return PlatformInterruptQuery(entry, buffer, length);
         case OSIOCTLREQUEST_INTERRUPT_CONTROL:
             return PlatformInterruptControl(entry, principal, buffer, length);
-        case OSIOCTLREQUEST_SUPPLY_CONTROL:
-        case OSIOCTLREQUEST_CLOCK_RATE:
-        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
-        case OSIOCTLREQUEST_DEVICE_SET_STAGE:
-        case OSIOCTLREQUEST_DEVICE_RESET:
-        case OSIOCTLREQUEST_CONTROLLER_ENABLE:
-        case OSIOCTLREQUEST_CONTROLLER_DISABLE:
-            return __PlatformDependencyRequest(entry, principal, request, buffer, length);
+        // Only this bus has the display scaler that may ask for it.
+        case OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE:
+            return __PlatformDisplayStop(entry, principal, buffer, length);
+        // Every other request, the ones the bus does not know included.
         default:
-            TRACE("__PlatformRequest: node %u request %u is not supported",
-                  entry->Firmware.FirmwareNode, request);
-            return OS_ENOTSUPPORTED;
+            return __PlatformDependencyRequest(entry, principal, request, buffer, length);
     }
 }
 

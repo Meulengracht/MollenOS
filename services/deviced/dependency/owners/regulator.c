@@ -62,8 +62,7 @@
 #include <dependency/controller/gpio.h>
 #include <dependency/owners.h>
 
-#include <bus/platform/records.h>
-#include <bus/platform/owners/regulator.h>
+#include <dependency/owners/regulator.h>
 #include <time-point.h>
 
 /**
@@ -71,26 +70,26 @@
  * it has driven the enable line. The direction of the line is set by the
  * first switch, so an assumed state means the line was never touched.
  */
-enum PlatformRegulatorOutput {
+enum DmRegulatorOutput {
     // Believed off from the firmware description. The line was never driven.
-    PlatformRegulatorOutputAssumedOff,
+    DmRegulatorOutputAssumedOff,
     // Believed on: "regulator-boot-on", "regulator-always-on" or no enable
     // line at all. The line was never driven.
-    PlatformRegulatorOutputAssumedOn,
+    DmRegulatorOutputAssumedOn,
     // deviced set the line's direction and drove it to the off level.
-    PlatformRegulatorOutputDrivenOff,
+    DmRegulatorOutputDrivenOff,
     // deviced set the line's direction and drove it to the on level.
-    PlatformRegulatorOutputDrivenOn
+    DmRegulatorOutputDrivenOn
 };
 
 /**
  * @brief Whether deviced has selected the voltage of a GPIO regulator.
  */
-enum PlatformRegulatorSelector {
+enum DmRegulatorSelector {
     // The selector line was never driven. Its level decides the voltage.
-    PlatformRegulatorSelectorUntouched,
+    DmRegulatorSelectorUntouched,
     // deviced set the line's direction and level. Microvolts is the voltage.
-    PlatformRegulatorSelectorDriven
+    DmRegulatorSelectorDriven
 };
 
 /**
@@ -98,32 +97,32 @@ enum PlatformRegulatorSelector {
  * "off-on-delay-us" property asks for a minimum time between that moment and
  * the next switch-on.
  */
-enum PlatformRegulatorOffTime {
+enum DmRegulatorOffTime {
     // deviced has not driven the line off, so no delay applies.
-    PlatformRegulatorOffTimeNone,
+    DmRegulatorOffTimeNone,
     // OffAt holds the time the line went off. The delay counts from there.
-    PlatformRegulatorOffTimeKnown,
+    DmRegulatorOffTimeKnown,
     // The line went off, but the clock could not be read at that moment.
     // The next switch-on waits the whole delay.
-    PlatformRegulatorOffTimeUnknown
+    DmRegulatorOffTimeUnknown
 };
 
 /**
  * @brief Owner state of one regulator. See the file description.
- * Microvolts is valid while SelectorState is PlatformRegulatorSelectorDriven.
- * OffAt is valid while OffTime is PlatformRegulatorOffTimeKnown.
+ * Microvolts is valid while SelectorState is DmRegulatorSelectorDriven.
+ * OffAt is valid while OffTime is DmRegulatorOffTimeKnown.
  */
-struct PlatformRegulator {
-    struct PlatformRegulator*      Next;
+struct DmRegulator {
+    struct DmRegulator*      Next;
     uint32_t                       Node;
     const char*                    Name;
     struct FdtRegulator            Description;
     uint32_t                       Users;
     uint32_t                       OnRequests;
-    enum PlatformRegulatorOutput   OutputState;
-    enum PlatformRegulatorSelector SelectorState;
+    enum DmRegulatorOutput   OutputState;
+    enum DmRegulatorSelector SelectorState;
     uint32_t                       Microvolts;
-    enum PlatformRegulatorOffTime  OffTime;
+    enum DmRegulatorOffTime  OffTime;
     struct timespec                OffAt;
 };
 
@@ -131,14 +130,14 @@ struct PlatformRegulator {
  * @brief One device's token for a regulator. On is set while this device asks
  * for the supply to be on.
  */
-struct PlatformRegulatorToken {
-    struct PlatformRegulator* Regulator;
+struct DmRegulatorToken {
+    struct DmRegulator* Regulator;
     int                       On;
 };
 
 static oserr_t
 __RegulatorWaitUntil(
-    _In_ struct PlatformRegulator* regulator,
+    _In_ struct DmRegulator* regulator,
     _In_ const struct timespec*    deadline)
 {
     struct timespec now;
@@ -162,7 +161,7 @@ __RegulatorWaitUntil(
 
 static oserr_t
 __RegulatorWaitUs(
-    _In_ struct PlatformRegulator* regulator,
+    _In_ struct DmRegulator* regulator,
     _In_ uint32_t                  microseconds)
 {
     struct timespec deadline;
@@ -180,7 +179,7 @@ __RegulatorWaitUs(
 
 static oserr_t
 __RegulatorDriveLine(
-    _In_ struct PlatformRegulator*      regulator,
+    _In_ struct DmRegulator*      regulator,
     _In_ const struct FdtRegulatorLine* line,
     _In_ int                            directionSet,
     _In_ uint32_t                       value)
@@ -211,35 +210,35 @@ __RegulatorDriveLine(
 
 static int
 __RegulatorOutputIsOn(
-    _In_ const struct PlatformRegulator* regulator)
+    _In_ const struct DmRegulator* regulator)
 {
-    return regulator->OutputState == PlatformRegulatorOutputAssumedOn ||
-           regulator->OutputState == PlatformRegulatorOutputDrivenOn;
+    return regulator->OutputState == DmRegulatorOutputAssumedOn ||
+           regulator->OutputState == DmRegulatorOutputDrivenOn;
 }
 
 static int
 __RegulatorOutputIsDriven(
-    _In_ const struct PlatformRegulator* regulator)
+    _In_ const struct DmRegulator* regulator)
 {
-    return regulator->OutputState == PlatformRegulatorOutputDrivenOff ||
-           regulator->OutputState == PlatformRegulatorOutputDrivenOn;
+    return regulator->OutputState == DmRegulatorOutputDrivenOff ||
+           regulator->OutputState == DmRegulatorOutputDrivenOn;
 }
 
 // Waits out what is left of the minimum off time ("off-on-delay-us") before
 // the output may come back.
 static oserr_t
 __RegulatorWaitOffOnDelay(
-    _In_ struct PlatformRegulator* regulator)
+    _In_ struct DmRegulator* regulator)
 {
     struct timespec ready;
 
     switch (regulator->OffTime) {
-        case PlatformRegulatorOffTimeNone:
+        case DmRegulatorOffTimeNone:
             return OS_EOK;
-        case PlatformRegulatorOffTimeUnknown:
+        case DmRegulatorOffTimeUnknown:
             // Any part of the delay may have passed. Wait all of it.
             return __RegulatorWaitUs(regulator, regulator->Description.OffOnDelayUs);
-        case PlatformRegulatorOffTimeKnown:
+        case DmRegulatorOffTimeKnown:
             ready = regulator->OffAt;
             DmTimeAddUs(&ready, regulator->Description.OffOnDelayUs);
             return __RegulatorWaitUntil(regulator, &ready);
@@ -249,7 +248,7 @@ __RegulatorWaitOffOnDelay(
 
 static oserr_t
 __RegulatorSetOutput(
-    _In_ struct PlatformRegulator* regulator,
+    _In_ struct DmRegulator* regulator,
     _In_ int                       on)
 {
     const struct FdtRegulator* description = &regulator->Description;
@@ -280,21 +279,21 @@ __RegulatorSetOutput(
         // The line is off, so the switch has succeeded whatever the clock
         // says. An error here would leave the caller's on-request counted
         // for an output that is off.
-        regulator->OutputState = PlatformRegulatorOutputDrivenOff;
+        regulator->OutputState = DmRegulatorOutputDrivenOff;
         if (timespec_get(&regulator->OffAt, TIME_MONOTONIC) != TIME_MONOTONIC) {
             WARNING("__RegulatorSetOutput: regulator %s went off at an unknown time, the clock could not be read",
                     regulator->Name);
-            regulator->OffTime = PlatformRegulatorOffTimeUnknown;
+            regulator->OffTime = DmRegulatorOffTimeUnknown;
             return OS_EOK;
         }
-        regulator->OffTime = PlatformRegulatorOffTimeKnown;
+        regulator->OffTime = DmRegulatorOffTimeKnown;
         return OS_EOK;
     }
 
     // A regulator that was already on, for example after "regulator-boot-on",
     // needs no start-up time. One that just came up gets it before any user
     // relies on the output.
-    regulator->OutputState = PlatformRegulatorOutputDrivenOn;
+    regulator->OutputState = DmRegulatorOutputDrivenOn;
     if (wasOn) {
         return OS_EOK;
     }
@@ -317,7 +316,7 @@ __RegulatorSetOutput(
 
 static int
 __RegulatorCanSwitchOff(
-    _In_ const struct PlatformRegulator* regulator)
+    _In_ const struct DmRegulator* regulator)
 {
     return regulator->Description.Enable.Present && !regulator->Description.AlwaysOn;
 }
@@ -327,7 +326,7 @@ __RegulatorAccepts(
     _In_ void*                               context,
     _In_ const struct FdtPlatformDependency* dependency)
 {
-    struct PlatformRegulator* regulator = context;
+    struct DmRegulator* regulator = context;
 
     // The supply works only once requests for its lines reach a driver. So a
     // waiting device is released exactly when its regulators can work.
@@ -349,7 +348,7 @@ __RegulatorAccepts(
 
 static void
 __RegulatorRemoveGpioUsers(
-    _In_ struct PlatformRegulator* regulator)
+    _In_ struct DmRegulator* regulator)
 {
     if (regulator->Description.Enable.Present) {
         DmGpioRemoveUser(regulator->Description.Enable.Line.Controller);
@@ -361,7 +360,7 @@ __RegulatorRemoveGpioUsers(
 
 static oserr_t
 __RegulatorAddGpioUsers(
-    _In_ struct PlatformRegulator* regulator)
+    _In_ struct DmRegulator* regulator)
 {
     oserr_t status;
 
@@ -394,8 +393,8 @@ __RegulatorAcquire(
     _In_  const struct FdtPlatformDependency* dependency,
     _Out_ void**                              token)
 {
-    struct PlatformRegulator*      regulator = context;
-    struct PlatformRegulatorToken* regulatorToken;
+    struct DmRegulator*      regulator = context;
+    struct DmRegulatorToken* regulatorToken;
     oserr_t                        status;
 
     if (!__RegulatorAccepts(context, dependency)) {
@@ -408,7 +407,7 @@ __RegulatorAcquire(
         return OS_EOVERFLOW;
     }
 
-    regulatorToken = calloc(1, sizeof(struct PlatformRegulatorToken));
+    regulatorToken = calloc(1, sizeof(struct DmRegulatorToken));
     if (regulatorToken == NULL) {
         ERROR("__RegulatorAcquire: regulator %s could not allocate a token (%u)", regulator->Name, OS_EOOM);
         return OS_EOOM;
@@ -434,8 +433,8 @@ __RegulatorAcquire(
 // Takes back a token's request for the supply to be on, if it has one.
 static void
 __RegulatorDropOnRequest(
-    _In_ struct PlatformRegulator*      regulator,
-    _In_ struct PlatformRegulatorToken* regulatorToken)
+    _In_ struct DmRegulator*      regulator,
+    _In_ struct DmRegulatorToken* regulatorToken)
 {
     if (!regulatorToken->On) {
         return;
@@ -449,8 +448,8 @@ __RegulatorRelease(
     _In_ void* context,
     _In_ void* token)
 {
-    struct PlatformRegulator*      regulator = context;
-    struct PlatformRegulatorToken* regulatorToken = token;
+    struct DmRegulator*      regulator = context;
+    struct DmRegulatorToken* regulatorToken = token;
     oserr_t                        status;
 
     // The last device that asked for the supply takes its request back. Its
@@ -479,8 +478,8 @@ __RegulatorRelease(
 
 static oserr_t
 __RegulatorSwitchOn(
-    _In_ struct PlatformRegulator*      regulator,
-    _In_ struct PlatformRegulatorToken* regulatorToken)
+    _In_ struct DmRegulator*      regulator,
+    _In_ struct DmRegulatorToken* regulatorToken)
 {
     oserr_t status;
 
@@ -497,7 +496,7 @@ __RegulatorSwitchOn(
     // never set. A boot-on regulator is believed on, but its line is
     // still unconfigured until the first switch.
     if (regulator->Description.Enable.Present &&
-        regulator->OutputState != PlatformRegulatorOutputDrivenOn) {
+        regulator->OutputState != DmRegulatorOutputDrivenOn) {
         status = __RegulatorSetOutput(regulator, 1);
         if (status != OS_EOK) {
             return status;
@@ -510,8 +509,8 @@ __RegulatorSwitchOn(
 
 static oserr_t
 __RegulatorSwitchOff(
-    _In_ struct PlatformRegulator*      regulator,
-    _In_ struct PlatformRegulatorToken* regulatorToken)
+    _In_ struct DmRegulator*      regulator,
+    _In_ struct DmRegulatorToken* regulatorToken)
 {
     oserr_t status;
 
@@ -531,7 +530,7 @@ __RegulatorSwitchOff(
 
     // The same rule as for switching on: skip only a line that deviced has
     // already driven to the off level.
-    if (regulator->OutputState != PlatformRegulatorOutputDrivenOff) {
+    if (regulator->OutputState != DmRegulatorOutputDrivenOff) {
         status = __RegulatorSetOutput(regulator, 0);
         if (status != OS_EOK) {
             return status;
@@ -560,7 +559,7 @@ __RegulatorVoltage(
     _In_  void*     token,
     _Out_ uint32_t* microvolts)
 {
-    struct PlatformRegulator*  regulator = context;
+    struct DmRegulator*  regulator = context;
     const struct FdtRegulator* description = &regulator->Description;
     uint32_t                   level;
     uint32_t                   value;
@@ -576,7 +575,7 @@ __RegulatorVoltage(
         return OS_EOK;
     }
 
-    if (regulator->SelectorState == PlatformRegulatorSelectorDriven) {
+    if (regulator->SelectorState == DmRegulatorSelectorDriven) {
         *microvolts = regulator->Microvolts;
         return OS_EOK;
     }
@@ -613,7 +612,7 @@ __RegulatorSetVoltage(
     _In_ uint32_t minimum,
     _In_ uint32_t maximum)
 {
-    struct PlatformRegulator*       regulator = context;
+    struct DmRegulator*       regulator = context;
     const struct FdtRegulator*      description = &regulator->Description;
     const struct FdtRegulatorState* chosen = NULL;
     oserr_t                         status;
@@ -650,7 +649,7 @@ __RegulatorSetVoltage(
         return OS_ENOTSUPPORTED;
     }
 
-    if (regulator->SelectorState == PlatformRegulatorSelectorDriven &&
+    if (regulator->SelectorState == DmRegulatorSelectorDriven &&
         regulator->Microvolts == chosen->Microvolts) {
         return OS_EOK;
     }
@@ -658,7 +657,7 @@ __RegulatorSetVoltage(
     status = __RegulatorDriveLine(
         regulator,
         &description->Selector,
-        regulator->SelectorState == PlatformRegulatorSelectorDriven,
+        regulator->SelectorState == DmRegulatorSelectorDriven,
         chosen->Value ^ (uint32_t)description->Selector.ActiveLow
     );
     if (status != OS_EOK) {
@@ -667,7 +666,7 @@ __RegulatorSetVoltage(
         return status;
     }
 
-    regulator->SelectorState = PlatformRegulatorSelectorDriven;
+    regulator->SelectorState = DmRegulatorSelectorDriven;
     regulator->Microvolts = chosen->Microvolts;
     return __RegulatorWaitUs(regulator, description->SettlingTimeUs);
 }
@@ -686,8 +685,9 @@ static const struct DmDependencyOperations g_regulatorOperations = {
  * error that must stop bus creation, which is only an allocation failure.
  */
 struct __RegulatorWalk {
-    struct PlatformBus* Bus;
-    oserr_t             Status;
+    struct FdtTree*         Tree;
+    struct DmRegulatorList* List;
+    oserr_t                 Status;
 };
 
 static void
@@ -698,7 +698,7 @@ __RegulatorVisit(
 {
     struct __RegulatorWalk*    walk = context;
     const struct FdtResources* node = &nodes[depth];
-    struct PlatformRegulator*  regulator;
+    struct DmRegulator*  regulator;
     struct FdtRegulator        description;
     oserr_t                    status;
 
@@ -708,13 +708,13 @@ __RegulatorVisit(
 
     // An unsupported regulator gets no owner. Devices that need it keep
     // waiting, which is safer than switching half of what firmware describes.
-    status = FdtRegulatorDescribe(walk->Bus->Tree, node->NodeOffset, &description);
+    status = FdtRegulatorDescribe(walk->Tree, node->NodeOffset, &description);
     if (status != OS_EOK) {
         WARNING("Platform: regulator %s is not supported and gets no owner (%u)", node->Name, status);
         return;
     }
 
-    regulator = calloc(1, sizeof(struct PlatformRegulator));
+    regulator = calloc(1, sizeof(struct DmRegulator));
     if (regulator == NULL) {
         ERROR("__RegulatorVisit: regulator %s could not be allocated (%u)", node->Name, OS_EOOM);
         walk->Status = OS_EOOM;
@@ -724,20 +724,18 @@ __RegulatorVisit(
     regulator->Node = node->NodeOffset;
     regulator->Name = node->Name;
     regulator->Description = description;
-    regulator->OutputState = PlatformRegulatorOutputAssumedOff;
+    regulator->OutputState = DmRegulatorOutputAssumedOff;
     if (description.AlwaysOn || description.BootOn || !description.Enable.Present) {
-        regulator->OutputState = PlatformRegulatorOutputAssumedOn;
+        regulator->OutputState = DmRegulatorOutputAssumedOn;
     }
 
-    usched_mtx_lock(&walk->Bus->Lock);
     DmDependencyLock();
     status = DmDependencyRegister(node->NodeOffset, &g_regulatorOperations, regulator);
-    DmDependencyUnlock();
     if (status == OS_EOK) {
-        regulator->Next = walk->Bus->Regulators;
-        walk->Bus->Regulators = regulator;
+        regulator->Next = walk->List->Head;
+        walk->List->Head = regulator;
     }
-    usched_mtx_unlock(&walk->Bus->Lock);
+    DmDependencyUnlock();
 
     if (status != OS_EOK) {
         ERROR("__RegulatorVisit: regulator %s could not be registered (%u)", node->Name, status);
@@ -751,45 +749,46 @@ __RegulatorVisit(
 }
 
 oserr_t
-PlatformRegulatorsRegister(
-    _In_ struct PlatformBus* bus)
+DmRegulatorsRegister(
+    _In_    struct FdtTree*         tree,
+    _InOut_ struct DmRegulatorList* list)
 {
-    struct __RegulatorWalk walk = { .Bus = bus, .Status = OS_EOK };
+    struct __RegulatorWalk walk = { .Tree = tree, .List = list, .Status = OS_EOK };
     oserr_t                status;
 
-    status = FdtWalkResources(bus->Tree, __RegulatorVisit, &walk);
+    status = FdtWalkResources(tree, __RegulatorVisit, &walk);
     if (status != OS_EOK) {
-        ERROR("PlatformRegulatorsRegister: tree walk failed (%u)", status);
+        ERROR("DmRegulatorsRegister: tree walk failed (%u)", status);
         return status;
     }
     return walk.Status;
 }
 
 oserr_t
-PlatformRegulatorsRemove(
-    _In_ struct PlatformBus* bus)
+DmRegulatorsRemove(
+    _InOut_ struct DmRegulatorList* list)
 {
-    struct PlatformRegulator* regulator;
-    oserr_t                   status;
+    struct DmRegulator* regulator;
+    oserr_t             status;
 
     // Check every regulator first, so a busy one leaves all of them in place.
-    for (regulator = bus->Regulators; regulator != NULL; regulator = regulator->Next) {
+    for (regulator = list->Head; regulator != NULL; regulator = regulator->Next) {
         if (regulator->Users != 0) {
-            TRACE("PlatformRegulatorsRemove: regulator %s still has %u users",
+            TRACE("DmRegulatorsRemove: regulator %s still has %u users",
                   regulator->Name, regulator->Users);
             return OS_EBUSY;
         }
     }
 
-    while (bus->Regulators != NULL) {
-        regulator = bus->Regulators;
+    while (list->Head != NULL) {
+        regulator = list->Head;
         status = DmDependencyUnregister(regulator->Node);
         if (status != OS_EOK) {
-            ERROR("PlatformRegulatorsRemove: regulator %s could not be unregistered (%u)",
+            ERROR("DmRegulatorsRemove: regulator %s could not be unregistered (%u)",
                   regulator->Name, status);
             return status;
         }
-        bus->Regulators = regulator->Next;
+        list->Head = regulator->Next;
         free(regulator);
     }
     return OS_EOK;

@@ -16,9 +16,9 @@
  *
  * Firmware nodes that the platform bus does not publish, because the kernel
  * or another bus handles them: memory, interrupt controllers, the timer,
- * PSCI, the console, PCI hosts and the power controllers that deviced
- * programs itself. collect.c asks PlatformNodeIsManaged for every node it
- * walks.
+ * PSCI, the console, PCI hosts, and the power controllers and HDMI reset and
+ * clock blocks that deviced programs itself. collect.c asks
+ * PlatformNodeIsManaged for every node it walks.
  */
 
 #include <bus/platform/lifecycle/managed-nodes.h>
@@ -49,6 +49,14 @@ static const char* const g_broadcomCompatibles[] = {
     // The kernel owns these interrupt controllers.
     "brcm,bcm2836-l1-intc",
     "brcm,bcm2712-mip",
+    // The kernel owns the L2 interrupt controllers too
+    // (kernel/arch/aarch64/rpi/brcm-l2.c). A driver must not map their
+    // registers. These are all the names Linux's irq-brcmstb-l2.c matches.
+    "brcm,l2-intc",
+    "brcm,hif-spi-l2-intc",
+    "brcm,upg-aux-aon-l2-intc",
+    "brcm,bcm7271-l2-intc",
+    "brcm,bcm2711-l2-intc",
     // PCI host drivers currently program these reset controllers directly.
     "brcm,bcm7216-pcie-sata-rescal",
     "brcm,brcmstb-reset",
@@ -56,6 +64,13 @@ static const char* const g_broadcomCompatibles[] = {
     // A driver must not map the same registers.
     "brcm,bcm2711-pm",
     "brcm,bcm2712-pm",
+    // deviced's dvp owner (owners/dvp.c) programs the HDMI resets and clock
+    // gates of this block. A driver must not map the same registers.
+    "brcm,brcm2711-dvp",
+    // Kernel BCM2712 IOMMU units and their shared cache controller. Exposing
+    // these registers to drivers would let a driver disable translation.
+    "brcm,bcm2712-iommu",
+    "brcm,bcm2712-iommuc",
     NULL
 };
 

@@ -51,9 +51,13 @@ Rp1RuntimeStop(
 /**
  * @brief Block new subscriptions before removing the publication group. Existing
  * subscriptions must be released before this call can block new requests.
+ * A child that works as a controller whose clocks other devices still hold
+ * keeps the bus as well. Takes the dependency lock for that check.
  *
  * @param bus Attached bus, with the PCI lock and bus->Lock held in that order.
- * @return OS_EBUSY while a child still owns a subscription, otherwise OS_EOK.
+ * @return OS_EBUSY while a child still owns a subscription, holds clocks, pin
+ *         states or DMA references, or works as a controller that is in use.
+ *         Otherwise OS_EOK.
  */
 __EXTERN oserr_t
 Rp1RuntimePrepareRemoval(

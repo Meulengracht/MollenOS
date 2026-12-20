@@ -19,7 +19,9 @@
  * Every clock controller node behind an enabled controller gets one dependency
  * owner. Its operations forward to the controller driver through the clock
  * controller contract. They count the users of each clock, so a clock that
- * deviced started is stopped again when its last user is gone.
+ * deviced started is stopped again when its last user is gone. Rates are not
+ * counted: a minimum rate request only ever raises a clock, so the owner
+ * keeps no record of it and nothing lowers the clock again.
  */
 
 #include <ddk/utils.h>
@@ -190,11 +192,32 @@ __ClockRate(
     return OS_EOK;
 }
 
+static oserr_t
+__ClockSetMinRate(
+    _In_  void*     context,
+    _In_  void*     token,
+    _In_  uint64_t  minimum,
+    _Out_ uint64_t* rate)
+{
+    struct DmControllerClockNode*  node = context;
+    struct DmControllerClockState* state = token;
+    oserr_t                        status;
+
+    // An ended controller answers OS_ENOTCONNECTED from the request layer.
+    // The driver's OS_ENOTSUPPORTED is a failed request, as for the rate read.
+    status = DmControllerClockSetMinRate(node->Controller, state->Clock, minimum, rate);
+    if (status != OS_EOK) {
+        return DmOwnerDriverResult(status);
+    }
+    return OS_EOK;
+}
+
 static const struct DmDependencyOperations g_controllerClockOperations = {
     .Acquire = __ClockAcquire,
     .Release = __ClockRelease,
     .Accepts = __ClockAccepts,
-    .ClockRate = __ClockRate
+    .ClockRate = __ClockRate,
+    .ClockSetMinRate = __ClockSetMinRate
 };
 
 oserr_t

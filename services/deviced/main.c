@@ -27,8 +27,12 @@
 #include <bus/pci/discovery.h>
 #include <bus/pci/host.h>
 #include <bus/legacy/fixed.h>
+#ifdef __OSCONFIG_RPI
 #include <bus/rp1/rp1.h>
+#endif
+#ifdef __OSCONFIG_DEVICETREE_SUPPORT
 #include <bus/platform/platform.h>
+#endif
 #ifdef __OSCONFIG_ACPI_SUPPORT
 #include <bus/acpi/bus.h>
 #endif
@@ -37,7 +41,9 @@
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/tables.h>
 #endif
+#ifdef __OSCONFIG_DEVICETREE_SUPPORT
 #include <firmware/tree/shared-tree.h>
+#endif
 #include "devices.h"
 #include "drivers.h"
 #include <ddk/service.h>
@@ -51,9 +57,11 @@
 #include <sys_device_service_server.h>
 #include <ctt_driver_service_client.h>
 
+#ifdef __OSCONFIG_RPI
 static const struct PciFunctionHandler* const g_pciFunctionHandlers[] = {
     &g_rp1PciHandler
 };
+#endif
 
 /**
  * @brief One step of device startup. Run stores the result of the step, and
@@ -220,7 +228,11 @@ ServiceInitialize(
     }
 
     // Initialize device tracking and driver discovery before enumerating buses.
+#ifdef __OSCONFIG_RPI
     PciInitialize(g_pciFunctionHandlers, SIZEOF_ARRAY(g_pciFunctionHandlers));
+#else
+    PciInitialize(NULL, 0);
+#endif
     DmDevicesInitialize();
     DmDependencyInitialize();
     oserr = DmDmaInitialize();

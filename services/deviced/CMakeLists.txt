@@ -19,6 +19,8 @@ set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/ctt_driver_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_gpio_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_clock_service_client.c
+    ${CMAKE_BINARY_DIR}/protocols/ctt_pins_service_client.c
+    ${CMAKE_BINARY_DIR}/protocols/ctt_firmware_service_client.c
 )
 set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
 
@@ -30,9 +32,13 @@ target_link_libraries(deviced PRIVATE
     deviced-firmware
     deviced-legacy
     deviced-pci
-    deviced-rp1
-    deviced-platform
 )
+if (VALI_BUILD_FEATURE_RPI)
+    target_link_libraries(deviced PRIVATE deviced-rp1)
+endif ()
+if (VALI_BUILD_FEATURE_DEVICETREE)
+    target_link_libraries(deviced PRIVATE deviced-platform)
+endif ()
 if (VALI_BUILD_FEATURE_ACPI)
     target_link_libraries(deviced PRIVATE deviced-acpi deviced-acpi-bus libacpi-user)
 endif ()

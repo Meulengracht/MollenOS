@@ -14,7 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Requests from deviced to a GPIO or clock controller driver, each with a deadline.
+ * Requests from deviced to a GPIO controller, clock controller or platform
+ * firmware driver, each with a deadline.
  *
  * Callers hold the dependency lock, the lock of a bus and usually the DMA
  * lock while a request is out. That is why a controller driver must never call deviced
@@ -23,6 +24,7 @@
  * this rule, hangs or died without deviced noticing.
  */
 
+#include <ddk/devices/connections.h>
 #include <ddk/utils.h>
 #include <gracht/client.h>
 #include <gracht/link/vali.h>
@@ -36,7 +38,9 @@
 #include <time-point.h>
 
 #include <ctt_clock_service_client.h>
+#include <ctt_firmware_service_client.h>
 #include <ctt_gpio_service_client.h>
+#include <ctt_pins_service_client.h>
 
 // gpio.h defines the line directions for code that must not see the contract.
 // They are sent as the contract's values, so both must be equal.
@@ -45,15 +49,32 @@ _Static_assert(DM_GPIO_INPUT == CTT_GPIO_DIRECTION_INPUT,
 _Static_assert(DM_GPIO_OUTPUT == CTT_GPIO_DIRECTION_OUTPUT,
                "DM_GPIO_OUTPUT must equal CTT_GPIO_DIRECTION_OUTPUT");
 
+// The ACPI bus passes the flags of a GpioInt connection as they are kept
+// (ddk/devices/connections.h), which must be the contract's values.
+_Static_assert(DEVICE_CONNECTION_GPIO_LEVEL == CTT_GPIO_INTERRUPT_FLAGS_LEVEL &&
+               DEVICE_CONNECTION_GPIO_ACTIVE_LOW == CTT_GPIO_INTERRUPT_FLAGS_ACTIVE_LOW &&
+               DEVICE_CONNECTION_GPIO_ACTIVE_BOTH == CTT_GPIO_INTERRUPT_FLAGS_ACTIVE_BOTH &&
+               DEVICE_CONNECTION_GPIO_SHARED == CTT_GPIO_INTERRUPT_FLAGS_SHARED &&
+               DEVICE_CONNECTION_GPIO_WAKE == CTT_GPIO_INTERRUPT_FLAGS_WAKE,
+               "the GpioInt flags must equal ctt_gpio_interrupt_flags");
+
+_Static_assert(DM_PIN_BIAS_UNCHANGED == CTT_PIN_BIAS_UNCHANGED &&
+               DM_PIN_BIAS_NONE == CTT_PIN_BIAS_NONE &&
+               DM_PIN_BIAS_PULL_UP == CTT_PIN_BIAS_PULL_UP &&
+               DM_PIN_BIAS_PULL_DOWN == CTT_PIN_BIAS_PULL_DOWN,
+               "the pin bias values must equal ctt_pin_bias");
+
+// Waits up to deadlineMs milliseconds from now for the answer.
 static oserr_t
 __ControllerWait(
     _In_ struct gracht_message_context* context,
-    _In_ const char*                    request)
+    _In_ const char*                    request,
+    _In_ uint32_t                       deadlineMs)
 {
     struct timespec deadline;
 
     // RequestWait takes a time on the monotonic clock.
-    if (DmTimeFromNow(DM_CONTROLLER_CALL_DEADLINE_MS * DM_USEC_PER_MSEC, &deadline) != TIME_MONOTONIC) {
+    if (DmTimeFromNow((uint64_t)deadlineMs * DM_USEC_PER_MSEC, &deadline) != TIME_MONOTONIC) {
         ERROR("__ControllerWait: %s could not read the clock", request);
         RequestAbandon(context, request);
         return OS_EUNKNOWN;
@@ -62,10 +83,30 @@ __ControllerWait(
 }
 
 // Both halves of a request share these two steps. The request name and the
-// line or clock number only serve the log line.
+// line or clock number only serve the log line. deadlineMs is the longest
+// wait for the answer, in milliseconds.
 //
 // A request that could not be sent never gets an answer. It is reported as
 // OS_ECONNABORTED, which deviced reads as a driver that is gone.
+static oserr_t
+__ControllerAwaitWithin(
+    _In_ int                              sent,
+    _In_ struct gracht_message_context*   context,
+    _In_ const struct DmControllerTarget* target,
+    _In_ const char*                      request,
+    _In_ uint32_t                         number,
+    _In_ uint32_t                         deadlineMs)
+{
+    if (sent != 0) {
+        WARNING("__ControllerAwaitWithin: %s %u for device %u could not be sent (%i)",
+                request, number, target->DeviceId, sent);
+        return OS_ECONNABORTED;
+    }
+    return __ControllerWait(context, request, deadlineMs);
+}
+
+// The two steps with the deadline that every request but the display stop
+// uses, DM_CONTROLLER_CALL_DEADLINE_MS.
 static oserr_t
 __ControllerAwait(
     _In_ int                              sent,
@@ -74,12 +115,7 @@ __ControllerAwait(
     _In_ const char*                      request,
     _In_ uint32_t                         number)
 {
-    if (sent != 0) {
-        WARNING("__ControllerAwait: %s %u for device %u could not be sent (%i)",
-                request, number, target->DeviceId, sent);
-        return OS_ECONNABORTED;
-    }
-    return __ControllerWait(context, request);
+    return __ControllerAwaitWithin(sent, context, target, request, number, DM_CONTROLLER_CALL_DEADLINE_MS);
 }
 
 // An answer that arrived but does not decode is a protocol error of the
@@ -268,6 +304,155 @@ __SendClockGetRate(
     return result;
 }
 
+static oserr_t
+__SendClockSetMinRate(
+    _In_  const struct DmControllerTarget* target,
+    _In_  uint32_t                         clock,
+    _In_  uint64_t                         minimum,
+    _Out_ uint64_t*                        rate)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    uint64_t                 hertz;
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_clock_set_min_rate(GetGrachtClient(), &msg.base, target->DeviceId, clock, minimum);
+    status = __ControllerAwait(sent, &msg.base, target, "clock set_min_rate", clock);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_clock_set_min_rate_result(GetGrachtClient(), &msg.base, &result, &hertz);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "clock set_min_rate", clock);
+    }
+
+    if (result == OS_EOK) {
+        *rate = hertz;
+    }
+    return result;
+}
+
+// The firmware request names no line or clock. The log lines of the shared
+// steps show 0 in their place. The firmware may take long to answer the stop
+// while it has a picture up, so this request waits
+// DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS (see calls.h).
+static oserr_t
+__SendFirmwareStopDisplay(
+    _In_ const struct DmControllerTarget* target)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_firmware_stop_display(GetGrachtClient(), &msg.base, target->DeviceId);
+    status = __ControllerAwaitWithin(
+        sent,
+        &msg.base,
+        target,
+        "firmware stop_display",
+        0,
+        DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_firmware_stop_display_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "firmware stop_display", 0);
+    }
+    return result;
+}
+
+static oserr_t
+__SendGpioInterruptRoute(
+    _In_  const struct DmControllerTarget* target,
+    _In_  uint32_t                         pin,
+    _In_  uint32_t                         flags,
+    _Out_ uint32_t*                        kind,
+    _Out_ uint32_t*                        resourceIndex)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    enum ctt_gpio_route      route;
+    uint32_t                 index;
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_gpio_interrupt_route(GetGrachtClient(), &msg.base, target->DeviceId, pin, flags);
+    status = __ControllerAwait(sent, &msg.base, target, "gpio interrupt_route", pin);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_gpio_interrupt_route_result(GetGrachtClient(), &msg.base, &result, &route, &index);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "gpio interrupt_route", pin);
+    }
+
+    if (result == OS_EOK) {
+        *kind = (uint32_t)route;
+        *resourceIndex = index;
+    }
+    return result;
+}
+
+static oserr_t
+__SendGpioInterruptConnect(
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         pin,
+    _In_ uint32_t                         flags,
+    _In_ uint32_t                         line)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_gpio_interrupt_connect(GetGrachtClient(), &msg.base, target->DeviceId, pin, flags, line);
+    status = __ControllerAwait(sent, &msg.base, target, "gpio interrupt_connect", pin);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_gpio_interrupt_connect_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "gpio interrupt_connect", pin);
+    }
+    return result;
+}
+
+static oserr_t
+__SendGpioInterruptDisconnect(
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         pin)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_gpio_interrupt_disconnect(GetGrachtClient(), &msg.base, target->DeviceId, pin);
+    status = __ControllerAwait(sent, &msg.base, target, "gpio interrupt_disconnect", pin);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_gpio_interrupt_disconnect_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "gpio interrupt_disconnect", pin);
+    }
+    return result;
+}
+
 // The first step of every request: an ended controller gets no request.
 static oserr_t
 __ControllerReachable(
@@ -379,5 +564,182 @@ DmControllerClockGetRate(
     }
 
     status = __SendClockGetRate(&controller->Target, clock, rate);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerClockSetMinRate(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             clock,
+    _In_  uint64_t             minimum,
+    _Out_ uint64_t*            rate)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendClockSetMinRate(&controller->Target, clock, minimum, rate);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerFirmwareStopDisplay(
+    _In_ struct DmController* controller)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendFirmwareStopDisplay(&controller->Target);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerGpioInterruptRoute(
+    _In_  struct DmController* controller,
+    _In_  uint32_t             pin,
+    _In_  uint32_t             flags,
+    _Out_ uint32_t*            kind,
+    _Out_ uint32_t*            resourceIndex)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendGpioInterruptRoute(&controller->Target, pin, flags, kind, resourceIndex);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerGpioInterruptConnect(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             pin,
+    _In_ uint32_t             flags,
+    _In_ uint32_t             line)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendGpioInterruptConnect(&controller->Target, pin, flags, line);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerGpioInterruptDisconnect(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             pin)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendGpioInterruptDisconnect(&controller->Target, pin);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+static oserr_t
+__SendPinsApply(
+    _In_ const struct DmControllerTarget* target,
+    _In_ const char*                      pin,
+    _In_ const char*                      function,
+    _In_ uint32_t                         bias)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_pins_apply(
+        GetGrachtClient(),
+        &msg.base,
+        target->DeviceId,
+        pin,
+        function,
+        (enum ctt_pin_bias)bias
+    );
+    status = __ControllerAwait(sent, &msg.base, target, "pins apply", 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_pins_apply_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "pins apply", 0);
+    }
+    return result;
+}
+
+static oserr_t
+__SendPinsRestore(
+    _In_ const struct DmControllerTarget* target,
+    _In_ const char*                      pin)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_pins_restore(GetGrachtClient(), &msg.base, target->DeviceId, pin);
+    status = __ControllerAwait(sent, &msg.base, target, "pins restore", 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_pins_restore_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "pins restore", 0);
+    }
+    return result;
+}
+
+oserr_t
+DmControllerPinsApply(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin,
+    _In_ const char*          function,
+    _In_ uint32_t             bias)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendPinsApply(&controller->Target, pin, function, bias);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerPinsRestore(
+    _In_ struct DmController* controller,
+    _In_ const char*          pin)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendPinsRestore(&controller->Target, pin);
     return DmControllerEndIfDriverLost(controller, status);
 }

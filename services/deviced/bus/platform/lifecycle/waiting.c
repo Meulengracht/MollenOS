@@ -32,9 +32,7 @@
  */
 
 #include <ddk/utils.h>
-#include <devices.h>
 #include <drivers.h>
-#include <os/usched/job.h>
 #include <string.h>
 
 #include <dependency/consumer/consumer.h>
@@ -43,30 +41,12 @@
 #include <bus/platform/records.h>
 #include <bus/platform/lifecycle/waiting.h>
 
-static void
-__PlatformBindWaiting(
-    _In_ void* argument,
-    _In_ void* cancellationToken)
-{
-    uuid_t  deviceId = (uuid_t)(uintptr_t)argument;
-    oserr_t status;
-
-    _CRT_UNUSED(cancellationToken);
-
-    // Runs without any lock held. Binding takes the DMA and registry locks
-    // and may start the driver.
-    status = DmDeviceEnableDriverBinding(deviceId);
-    if (status != OS_EOK) {
-        WARNING("__PlatformBindWaiting: device %u could not be bound (%u)", deviceId, status);
-    }
-}
-
 void
 PlatformWaitingRelease(
     _In_ struct PlatformBus* bus)
 {
     struct PlatformEntry* entry;
-    uuid_t                job;
+    oserr_t               status;
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         if (entry->Binding != PlatformBindingWaiting ||
@@ -84,17 +64,32 @@ PlatformWaitingRelease(
         // The job is the only thing that binds the device. Without it the
         // device keeps waiting, so the next release tries again and
         // PlatformWaitingReport still counts it.
-        job = usched_job_queue(__PlatformBindWaiting, (void*)(uintptr_t)entry->DeviceId);
-        if (job == UUID_INVALID) {
-            ERROR("PlatformWaitingRelease: device %u binding job could not be queued, the device keeps waiting",
-                  entry->DeviceId);
+        status = DmWaitingBindDevice(
+            entry->DeviceId,
+            "Platform",
+            entry->Firmware.Base.Identification.Description
+        );
+        if (status != OS_EOK) {
             continue;
         }
 
         entry->Binding = PlatformBindingAllowed;
-        NOTICE("Platform: %s has every dependency owner, binding its driver",
-               entry->Firmware.Base.Identification.Description);
     }
+}
+
+void
+PlatformWaitingReleaseCallback(
+    _In_ void* context)
+{
+    struct PlatformBus* bus = context;
+
+    usched_mtx_lock(&bus->Lock);
+    if (bus->State != PlatformBusRemoving) {
+        DmDependencyLock();
+        PlatformWaitingRelease(bus);
+        DmDependencyUnlock();
+    }
+    usched_mtx_unlock(&bus->Lock);
 }
 
 void

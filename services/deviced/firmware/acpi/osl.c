@@ -21,6 +21,7 @@
  * both.
  */
 
+#include <firmware/acpi/acpica.h>
 #include <firmware/acpi/namespace.h>
 #include <os/syslog.h>
 #include <string.h>

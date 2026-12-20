@@ -177,6 +177,25 @@ struct DmDependencyOperations {
         _Out_ uint64_t* rate);
 
     /**
+     * @brief Optional. Make an acquired clock run at minimum Hz or faster.
+     * A clock that already runs at minimum or faster is left as it is. A
+     * slower clock is set to minimum. The owner never makes the clock slower,
+     * and keeps no record of the request: nothing lowers the clock later.
+     *
+     * @param context Hardware state owned by the registered driver.
+     * @param token Token from Acquire for an FdtPlatformClock dependency.
+     * @param minimum Lowest acceptable rate in Hz, never zero.
+     * @param rate Receives the rate in Hz the clock has afterwards, on
+     *             success.
+     * @return OS_EOK, or a driver error.
+     */
+    oserr_t (*ClockSetMinRate)(
+        _In_  void*     context,
+        _In_  void*     token,
+        _In_  uint64_t  minimum,
+        _Out_ uint64_t* rate);
+
+    /**
      * @brief Optional. Switch an acquired supply on or off for one token.
      * Acquire only reserves a supply and leaves its state alone. DevicePrepare
      * then calls this with enable set, unless the driver runs the supply

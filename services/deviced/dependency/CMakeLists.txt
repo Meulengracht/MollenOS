@@ -3,18 +3,24 @@
 # owners.c     the registry of dependency owners and the dependency lock.
 # consumer/    what one device needs: its plan, its preparation, and the
 #              clock and supply requests of its driver.
-# controller/  devices whose drivers switch GPIO lines or clocks for others.
+# controller/  devices whose drivers switch GPIO lines or clocks for others,
+#              or pass requests on to the platform firmware.
 add_library(deviced-dependency STATIC
     owners.c
+    owners/regulator.c
     consumer/clock.c
+    consumer/phy-reset.c
     consumer/plan.c
     consumer/prepare.c
+    consumer/requests.c
     consumer/supply.c
     consumer/waiting.c
     controller/calls.c
     controller/clock-owner.c
     controller/controller.c
+    controller/firmware.c
     controller/gpio.c
+    controller/pins-owner.c
 )
 
 target_link_libraries(deviced-dependency PRIVATE
@@ -28,5 +34,5 @@ target_link_libraries(deviced-dependency PRIVATE
     c
 )
 
-# Requests to GPIO and clock controller drivers use the generated contract clients.
+# Requests to GPIO, clock and firmware drivers use the generated contract clients.
 add_dependencies(deviced-dependency contract_clients)

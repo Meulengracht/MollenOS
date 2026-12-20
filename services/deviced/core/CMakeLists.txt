@@ -25,10 +25,3 @@ target_link_libraries(deviced-core PRIVATE
     vafs
 )
 add_dependencies(deviced-core service_servers contract_clients)
-
-# In builds with ACPI support shutdown.c asks the namespace code
-# (firmware/acpi/namespace.h) to prepare a power-off. That header includes
-# the ACPICA headers.
-if (VALI_BUILD_FEATURE_ACPI)
-    target_link_libraries(deviced-core PRIVATE libacpi-user)
-endif ()

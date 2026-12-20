@@ -29,13 +29,16 @@
 #define __FIRMWARE_ACPI_RESOURCES_H__
 
 #include <ddk/devices/acpi.h>
+#include <ddk/devices/connections.h>
 #include <ddk/devices/resources.h>
 #include <os/osdefs.h>
 
-// The most memory and port ranges kept for one device. A driver gets them
-// all in one struct DeviceResources, which has room for this many. Further
+// The most memory and port ranges kept for one ACPI device. Kept at 8 even
+// though DeviceResources now holds 12 for Raspberry Pi HDMI nodes. Further
 // ranges are counted as unsupported.
-#define ACPI_RESOURCES_MAX_RANGES DEVICE_MAX_REGISTERS
+#define ACPI_RESOURCES_MAX_RANGES 8
+_Static_assert(ACPI_RESOURCES_MAX_RANGES <= DEVICE_MAX_REGISTERS,
+               "ACPI ranges must fit in DeviceResources");
 
 /**
  * What a range of a device describes.
@@ -75,8 +78,9 @@ struct AcpiInterrupt {
 };
 
 /**
- * What a connection descriptor points at (D19). Connections are kept, not
- * acted on, until stage B6.
+ * What a connection descriptor points at (D19). The bus makes a device with
+ * an I2C or GpioInt connection wait for that controller (stage N3 of
+ * docs/acpi-input-design.md, I6) and answers the connections to its driver.
  */
 enum AcpiConnectionKind {
     // GpioInt: a GPIO pin used as an interrupt.
@@ -95,10 +99,16 @@ enum AcpiConnectionKind {
  * @brief One connection of the device to another device: GPIO pins or a
  * serial bus. Controller is the namespace path of the GPIO or bus controller
  * as the descriptor writes it (its resource source), or empty when the
- * descriptor names none or the path does not fit.
+ * descriptor names none or the path does not fit. ControllerPath is the same
+ * object as an absolute path with padded segments (\_SB_.GIO0), the form a
+ * published device's Path has, or empty when the descriptor's path names no
+ * object. The bus finds the controller's device by it.
  *   GPIO       FirstPin is the first pin of the pin table and PinCount the
- *              number of pins. Address and Speed are 0.
+ *              number of pins. Flags holds the DEVICE_CONNECTION_GPIO_*
+ *              bits of ddk/devices/connections.h and Pull the PinConfig
+ *              byte. Address and Speed are 0.
  *   I2C        Address is the device address and Speed the bus speed in Hz.
+ *              Flags holds DEVICE_CONNECTION_I2C_10BIT for a 10-bit address.
  *   SPI        Address is the chip select and Speed the bus speed in Hz.
  *   UART       Speed is the baud rate. Address is 0.
  */
@@ -106,9 +116,12 @@ struct AcpiConnection {
     enum AcpiConnectionKind Kind;
     uint32_t                FirstPin;
     uint32_t                PinCount;
+    uint32_t                Flags;
+    uint32_t                Pull;
     uint32_t                Address;
     uint32_t                Speed;
     char                    Controller[ACPI_DEVICE_MAX_PATH];
+    char                    ControllerPath[ACPI_DEVICE_MAX_PATH];
 };
 
 /**

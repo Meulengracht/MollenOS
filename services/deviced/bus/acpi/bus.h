@@ -82,4 +82,33 @@ AcpiBusListsId(
     _In_ const char* const* ids,
     _In_ uint32_t           count);
 
+struct AcpiBusDevice;
+struct AcpiNode;
+
+/**
+ * @brief The number of devices of the walk, published or not. Zero before
+ * the walk. connections.c walks the devices with it.
+ */
+__EXTERN uint32_t
+AcpiBusDeviceCount(void);
+
+/**
+ * @brief The context of device index of the walk.
+ *
+ * @return The context, or NULL when the device is not published.
+ */
+__EXTERN struct AcpiBusDevice*
+AcpiBusDeviceAt(
+    _In_ uint32_t index);
+
+/**
+ * @brief Finds a published or kernel-managed device by its path.
+ *
+ * @param path Namespace path with padded segments.
+ * @return The device in the list of the walk, or NULL.
+ */
+__EXTERN const struct AcpiNode*
+AcpiBusFindNode(
+    _In_ const char* path);
+
 #endif //!__DEVICED_BUS_ACPI_BUS_H__

@@ -14,17 +14,21 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Devices that work as GPIO or clock controllers for other devices.
+ * Devices that work as GPIO or clock controllers for other devices, or as
+ * the way to the platform firmware.
  *
- * A driver enables its device as a GPIO controller, a clock controller or
- * both. deviced then finds the controller nodes behind the device in the
- * firmware tree, limited and extended by the driver's manifest
- * ("controller-compatibles" and "clock-routes"), and:
+ * A driver enables its device as a GPIO controller, a clock controller, the
+ * way to the firmware, or any mix of them. deviced then finds the controller
+ * nodes behind the device in the firmware tree, limited and extended by the
+ * driver's manifest ("controller-compatibles" and "clock-routes"), and:
  * - registers a clock dependency owner for every clock controller node, which
  *   forwards to the driver through the clock controller contract
  *   (clock-owner.c),
  * - forwards GPIO line requests from inside deviced to the driver through
- *   the GPIO controller contract (gpio.h and gpio.c).
+ *   the GPIO controller contract (gpio.h and gpio.c),
+ * - forwards the firmware requests of other drivers, once their bus has
+ *   checked them, through the platform firmware contract (firmware.h and
+ *   firmware.c). One device of the machine at a time has this kind.
  *
  * The bus of the controller's device then hands the devices that waited for
  * these owners to their drivers.
@@ -39,6 +43,7 @@
 #include <drivers.h>
 #include <firmware/bindings/controllers.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
@@ -59,6 +64,27 @@ DmControllerNext(
     _In_ struct DmController* previous)
 {
     return previous == NULL ? g_controllers : previous->Next;
+}
+
+int
+DmControllerInUse(
+    _In_ const struct DmDependencyConsumer* consumer)
+{
+    const struct DmController* controller = consumer->Controller;
+    uint32_t                   users;
+
+    if (controller == NULL) {
+        return 0;
+    }
+
+    users = controller->GpioUsers;
+    if (controller->PinsNode != FDT_CONTROLLER_NONE) {
+        users += DmDependencyUsers(controller->PinsNode);
+    }
+    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
+        users += DmDependencyUsers(controller->ClockNodes[i].Node);
+    }
+    return users != 0;
 }
 
 int
@@ -124,6 +150,9 @@ __ControllerUsers(
 {
     uint32_t users = controller->GpioUsers;
 
+    if (controller->PinsNode != FDT_CONTROLLER_NONE) {
+        users += DmDependencyUsers(controller->PinsNode);
+    }
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
         users += DmDependencyUsers(controller->ClockNodes[i].Node);
     }
@@ -148,6 +177,15 @@ __ControllerFree(
               consumer->Node, controller->ClockNodeCount, status);
         consumer->Controller = controller;
         __ControllerEnd(controller, "its clock nodes could not be unregistered");
+        return status;
+    }
+
+    status = DmControllerPinsUnregister(controller);
+    if (status != OS_EOK) {
+        ERROR("__ControllerFree: node %u keeps its controller record, pin node %u is still registered (%u)",
+              consumer->Node, controller->PinsNode, status);
+        consumer->Controller = controller;
+        __ControllerEnd(controller, "its pin node could not be unregistered");
         return status;
     }
 
@@ -245,7 +283,8 @@ __ControllerCheckExisting(
 
 // Finds the driver endpoint, reads the controller rules from its manifest
 // and finds the controller nodes for kinds. Refuses a GPIO node that
-// another device enables already. Changes nothing.
+// another device enables already, and the firmware kind while another
+// device has it. Changes nothing.
 static oserr_t
 __ControllerFindNodes(
     _In_  struct DmDependencyConsumer* consumer,
@@ -302,6 +341,14 @@ __ControllerFindNodes(
               nodes->GpioNode, OS_EEXISTS);
         return OS_EEXISTS;
     }
+
+    // Firmware requests must always reach the same driver, so a second
+    // device cannot take them while the first one serves them.
+    if ((kinds & DEVICE_CONTROLLER_FIRMWARE) && DmFirmwareFindController() != NULL) {
+        ERROR("__ControllerFindNodes: node %u cannot serve firmware requests, another device already does (%u)",
+              consumer->Node, OS_EEXISTS);
+        return OS_EEXISTS;
+    }
     return OS_EOK;
 }
 
@@ -328,6 +375,7 @@ __ControllerCreate(
     controller->Target.DeviceId = deviceId;
     controller->Principal = principal;
     controller->GpioNode = FDT_CONTROLLER_NONE;
+    controller->PinsNode = FDT_CONTROLLER_NONE;
     controller->Next = g_controllers;
     g_controllers = controller;
     return controller;
@@ -338,7 +386,8 @@ __ControllerCreate(
 // 2. Free an ended record and refuse enabled kinds (__ControllerCheckExisting).
 // 3. Find the controller nodes (__ControllerFindNodes).
 // 4. Create a record when there is none (__ControllerCreate).
-// 5. Register clock nodes, record the GPIO node and the kinds.
+// 5. Register clock nodes, record the GPIO node and the kinds. The firmware
+//    kind needs only its bit in Kinds.
 // Every check runs before a record is created. The caller releases the
 // devices that waited for these controllers once this has returned, so
 // they are released only after the controller is fully recorded.
@@ -398,15 +447,37 @@ __ControllerEnable(
         }
     }
 
+    if (kinds & DEVICE_CONTROLLER_PINS) {
+        status = DmControllerPinsRegister(controller, &nodes);
+        if (status != OS_EOK) {
+            if (kinds & DEVICE_CONTROLLER_CLOCK) {
+                freeStatus = DmControllerClocksUnregister(controller);
+                if (freeStatus != OS_EOK) {
+                    ERROR("__ControllerEnable: node %u clock nodes could not be rolled back (%u)",
+                          consumer->Node, freeStatus);
+                }
+            }
+            if (created) {
+                freeStatus = __ControllerFree(controller);
+                if (freeStatus != OS_EOK) {
+                    ERROR("__ControllerEnable: node %u controller record could not be freed (%u)",
+                          consumer->Node, freeStatus);
+                }
+            }
+            return status;
+        }
+    }
+
     if (kinds & DEVICE_CONTROLLER_GPIO) {
         controller->GpioNode = nodes.GpioNode;
     }
 
     controller->Kinds |= kinds;
     consumer->Controller = controller;
-    NOTICE("Platform: %s works as a controller (gpio node %u, %u clock nodes)",
+    NOTICE("Platform: %s works as a controller (gpio node %u, %u clock nodes, firmware requests %s)",
            consumer->Name,
-           controller->GpioNode, controller->ClockNodeCount);
+           controller->GpioNode, controller->ClockNodeCount,
+           (controller->Kinds & DEVICE_CONTROLLER_FIRMWARE) ? "yes" : "no");
     return OS_EOK;
 }
 
@@ -442,8 +513,25 @@ __ControllerDisable(
         return OS_EBUSY;
     }
 
+    if ((kinds & DEVICE_CONTROLLER_PINS) && controller->PinsNode != FDT_CONTROLLER_NONE) {
+        uint32_t pinUsers = DmDependencyUsers(controller->PinsNode);
+
+        if (pinUsers != 0) {
+            WARNING("__ControllerDisable: node %u still has %u pin users (%u)",
+                    consumer->Node, pinUsers, OS_EBUSY);
+            return OS_EBUSY;
+        }
+    }
+
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
         status = DmControllerClocksUnregister(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_PINS) {
+        status = DmControllerPinsUnregister(controller);
         if (status != OS_EOK) {
             return status;
         }
@@ -481,7 +569,7 @@ DmControllerControl(
         return OS_EINVALPARAMS;
     }
 
-    if (body->Kinds == 0 || (body->Kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)) != 0) {
+    if (body->Kinds == 0 || (body->Kinds & ~DM_CONTROLLER_TREE_KINDS) != 0) {
         ERROR("DmControllerControl: node %u has an invalid kinds mask 0x%x (%u)",
               consumer->Node, body->Kinds, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
@@ -531,4 +619,137 @@ DmControllerCollect(void)
                     controller->Consumer->Node, status);
         }
     }
+}
+
+/******************************************************************************
+ * Controllers of the ACPI device bus (stage N3 of docs/acpi-input-design.md).
+ *****************************************************************************/
+
+// The kinds a device of the ACPI device bus may enable. Clocks and the
+// firmware have no ACPI description that deviced could use.
+#define __CONTROLLER_ACPI_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C)
+
+struct DmController*
+DmControllerFindAcpi(
+    _In_ const char* path,
+    _In_ uint32_t    kind)
+{
+    struct DmController* controller;
+
+    for (controller = g_controllers; controller != NULL; controller = controller->Next) {
+        if (controller->AcpiPath != NULL && (controller->Kinds & kind) != 0 &&
+            strcmp(controller->AcpiPath, path) == 0) {
+            return controller;
+        }
+    }
+    return NULL;
+}
+
+// Steps:
+// 1. Free an ended record and refuse enabled kinds (__ControllerCheckExisting).
+// 2. Refuse a kind that another device enabled for the same path. Two
+//    devices never have one path, so this only catches a record that was
+//    not freed.
+// 3. Find the driver endpoint and create a record when there is none.
+// 4. Record the kinds.
+// The bus checks that the device is prepared before it calls this, and
+// releases the devices that waited for the controller after it returned.
+static oserr_t
+__ControllerEnableAcpi(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    const char*                  path,
+    _In_    uuid_t                       deviceId,
+    _In_    uuid_t                       principal,
+    _In_    uint32_t                     kinds)
+{
+    struct DmController* controller = consumer->Controller;
+    struct DmController* other;
+    uuid_t               driverHandle;
+    oserr_t              status;
+
+    status = __ControllerCheckExisting(consumer, &controller, kinds);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    other = DmControllerFindAcpi(path, kinds);
+    if (other != NULL && other != controller && other->State == DmControllerWorking) {
+        ERROR("__ControllerEnableAcpi: %s already has a controller of kinds 0x%x (%u)",
+              path, other->Kinds & kinds, OS_EEXISTS);
+        return OS_EEXISTS;
+    }
+
+    if (controller == NULL) {
+        status = DmDeviceGetDriver(deviceId, principal, &driverHandle);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableAcpi: %s driver endpoint lookup failed (%u)", path, status);
+            return status;
+        }
+
+        controller = __ControllerCreate(consumer, deviceId, principal, driverHandle);
+        if (controller == NULL) {
+            return OS_EOOM;
+        }
+        controller->AcpiPath = path;
+    }
+
+    controller->Kinds |= kinds;
+    consumer->Controller = controller;
+    NOTICE("acpi: %s works as a controller (gpio %s, i2c %s)", path,
+           (controller->Kinds & DEVICE_CONTROLLER_GPIO) ? "yes" : "no",
+           (controller->Kinds & DEVICE_CONTROLLER_I2C) ? "yes" : "no");
+    return OS_EOK;
+}
+
+oserr_t
+DmControllerControlAcpi(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    const char*                  path,
+    _In_    uuid_t                       deviceId,
+    _In_    uuid_t                       principal,
+    _In_    enum OSIOCtlRequest          request,
+    _In_    void*                        buffer,
+    _In_    size_t                       length)
+{
+    struct DeviceControllerRequest* body = buffer;
+
+    if (buffer == NULL || length != sizeof(struct DeviceControllerRequest)) {
+        ERROR("DmControllerControlAcpi: %s has invalid buffer %p length %zu (%u)",
+              path, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    if (body->Kinds == 0 || (body->Kinds & ~DM_CONTROLLER_KNOWN_KINDS) != 0) {
+        ERROR("DmControllerControlAcpi: %s has an invalid kinds mask 0x%x (%u)",
+              path, body->Kinds, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    if ((body->Kinds & ~__CONTROLLER_ACPI_KINDS) != 0) {
+        ERROR("DmControllerControlAcpi: %s can't work as a controller of kinds 0x%x on the ACPI bus (%u)",
+              path, body->Kinds & ~__CONTROLLER_ACPI_KINDS, OS_ENOTSUPPORTED);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
+        return __ControllerEnableAcpi(consumer, path, deviceId, principal, body->Kinds);
+    }
+    return __ControllerDisable(consumer, principal, body->Kinds);
+}
+
+oserr_t
+DmControllerAcpiTarget(
+    _In_  const char* path,
+    _In_  uint32_t    kind,
+    _Out_ uuid_t*     deviceId,
+    _Out_ uuid_t*     driverHandle)
+{
+    struct DmController* controller = DmControllerFindAcpi(path, kind);
+
+    if (controller == NULL || controller->State != DmControllerWorking) {
+        return OS_ENOENT;
+    }
+    *deviceId = controller->Target.DeviceId;
+    *driverHandle = controller->Target.DriverHandle;
+    return OS_EOK;
 }

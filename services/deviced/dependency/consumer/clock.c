@@ -14,7 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Clock requests from the driver of a device.
+ * Clock requests from the driver of a device: the rate read and the minimum
+ * rate request.
  *
  * A driver names a clock by its position in the device's "clocks" property.
  * The position is resolved to an entry of the device's dependency plan, and
@@ -126,6 +127,56 @@ DmConsumerClockRate(
     if (status != OS_EOK) {
         WARNING("DmConsumerClockRate: node %u clock %u could not be read (%u)",
                 consumer->Node, request->Index, status);
+        return status;
+    }
+    request->Rate = rate;
+    return OS_EOK;
+}
+
+oserr_t
+DmConsumerClockMinRate(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       principal,
+    _InOut_ void*                        buffer,
+    _In_    size_t                       length)
+{
+    struct DeviceClockRequest*   request = buffer;
+    struct FdtPlatformDependency clock;
+    uint32_t                     index;
+    uint64_t                     rate;
+    oserr_t                      status;
+
+    // Rate is the asked rate here. Zero asks for nothing.
+    if (buffer == NULL || length != sizeof(struct DeviceClockRequest) ||
+        request->Reserved != 0 || request->Rate == 0) {
+        ERROR("DmConsumerClockMinRate: node %u has an invalid request %p length %zu (%u)",
+              consumer->Node, buffer, length, OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    status = DmConsumerRequirePreparedBy(consumer, principal, "clock minimum rate request");
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __ClockEntryFind(consumer, request->Index, &index, &clock);
+    if (status != OS_EOK) {
+        WARNING("DmConsumerClockMinRate: node %u has no clock %u (%u)",
+                consumer->Node, request->Index, status);
+        return status;
+    }
+
+    // A fixed clock has no owner, and its rate cannot change.
+    if (clock.Fixed) {
+        WARNING("DmConsumerClockMinRate: node %u clock %u is a fixed clock (%u)",
+                consumer->Node, request->Index, OS_ENOTSUPPORTED);
+        return OS_ENOTSUPPORTED;
+    }
+
+    status = DmConsumerPreparedClockSetMinRate(consumer, principal, index, request->Rate, &rate);
+    if (status != OS_EOK) {
+        WARNING("DmConsumerClockMinRate: node %u clock %u could not be raised to %llu Hz (%u)",
+                consumer->Node, request->Index, (unsigned long long)request->Rate, status);
         return status;
     }
     request->Rate = rate;

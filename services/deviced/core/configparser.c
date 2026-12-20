@@ -71,6 +71,10 @@
  *       clock: 51
  *       controller-clock: 12
  *
+ *   register-windows:        # fixed register ranges no firmware table names
+ *     - address: 0xB220000
+ *       length: 0x2000
+ *
  * "compatibles", "acpi-ids", "controller-compatibles" and "clock-routes" may
  * each appear once, and the three lists of names must not be empty. An ACPI ID
  * is 1 to ACPI_DEVICE_MAX_ID - 1 visible ASCII characters (a _HID is 7 or 8,
@@ -80,6 +84,13 @@
  * controller. A clock route needs all three keys exactly once, and its numbers
  * must parse in full. At most DRIVER_MAX_CONTROLLER_COMPATIBLES controller
  * compatibles and DRIVER_MAX_CLOCK_ROUTES routes are accepted.
+ * "register-windows" may appear once and must not be empty. A window needs
+ * "address" and "length" exactly once, both must parse in full, the length
+ * must not be 0 and the window must not run past the end of the address
+ * space. At most DRIVER_MAX_REGISTER_WINDOWS windows are accepted. deviced
+ * registers them for the driver's device (stage N4 of
+ * docs/acpi-input-design.md). Only the ACPI device bus does that, so the
+ * key needs "acpi-ids".
  */
 enum state {
     STATE_START,    // Before the stream starts.
@@ -113,6 +124,11 @@ enum state {
     STATE_CLOCKROUTE_CLOCK,          // Clock cell consumers use.
     STATE_CLOCKROUTE_CONTROLLERCLOCK, // Clock number of the driver.
 
+    STATE_WINDOWS,         // Sequence of register window mappings.
+    STATE_WINDOW,          // Keys within a register window mapping.
+    STATE_WINDOW_ADDRESS,  // Physical address of the window.
+    STATE_WINDOW_LENGTH,   // Length of the window.
+
     STATE_COMPATIBLES_LIST,
     STATE_COMPATIBLES,
 
@@ -134,6 +150,12 @@ enum state {
 // Controller keys of the driver mapping, recorded in __ParserState.ControllerKeys.
 #define __CONTROLLER_KEY_COMPATIBLES  0x1U
 #define __CONTROLLER_KEY_CLOCK_ROUTES 0x2U
+#define __CONTROLLER_KEY_WINDOWS      0x4U
+
+// Keys of one register window, recorded in __ParserState.WindowKeys.
+#define __WINDOW_KEY_ADDRESS 0x1U
+#define __WINDOW_KEY_LENGTH  0x2U
+#define __WINDOW_KEYS_ALL    (__WINDOW_KEY_ADDRESS | __WINDOW_KEY_LENGTH)
 
 /**
  * @brief YAML parsing position and the configuration being assembled.
@@ -141,7 +163,8 @@ enum state {
  * are added to Driver's lists when their YAML mappings end. A clock route is
  * built in Driver.ClockRoutes[Driver.ClockRouteCount], and the count grows
  * when its mapping ends. RouteKeys holds the __ROUTE_KEY_* bits of the keys
- * the route under construction has. ControllerKeys holds the __CONTROLLER_KEY_*
+ * the route under construction has, and WindowKeys the __WINDOW_KEY_* bits
+ * of the register window under construction, which is built the same way. ControllerKeys holds the __CONTROLLER_KEY_*
  * bits of the controller keys seen, so a second one is refused.
  */
 struct __ParserState {
@@ -150,6 +173,7 @@ struct __ParserState {
     struct DriverVendor*       Vendor;
     struct DriverResource*     Resource;
     uint32_t                   RouteKeys;
+    uint32_t                   WindowKeys;
     uint32_t                   ControllerKeys;
 };
 
@@ -405,6 +429,13 @@ __ConsumeDriverKey(
                 }
                 s->ControllerKeys |= __CONTROLLER_KEY_CLOCK_ROUTES;
                 s->State = STATE_CLOCKROUTES;
+            } else if (strcmp(value, "register-windows") == 0) {
+                if (s->ControllerKeys & __CONTROLLER_KEY_WINDOWS) {
+                    ERROR("__ConsumeDriverKey: duplicate register-windows list");
+                    return -1;
+                }
+                s->ControllerKeys |= __CONTROLLER_KEY_WINDOWS;
+                s->State = STATE_WINDOWS;
             } else {
                 ERROR("__ConsumeDriverKey: unexpected key: %s", value);
                 return -1;
@@ -844,6 +875,144 @@ __ConsumeClockRoutes(
     }
 }
 
+// Parses one number of a register window in full: an address or a length of
+// up to 64 bits, never negative.
+static int
+__ParseWindowNumber(
+    _In_  const char* value,
+    _Out_ uint64_t*   number)
+{
+    unsigned long long result;
+    char*              end;
+
+    if (strchr(value, '-') != NULL) {
+        ERROR("__ParseWindowNumber: invalid register window number %s", value);
+        return -1;
+    }
+
+    // A value too large for 64 bits saturates to the largest one, which is
+    // no usable address or length either, so it is refused as well.
+    errno = 0;
+    result = strtoull(value, &end, 0);
+    if (end == value || *end != '\0' || errno != 0 || result == ULLONG_MAX) {
+        ERROR("__ParseWindowNumber: invalid register window number %s", value);
+        return -1;
+    }
+    *number = (uint64_t)result;
+    return 0;
+}
+
+// Checks the window under construction once its mapping has ended: both
+// keys given, a length that is not 0 and no wrap past the end of the
+// address space.
+static int
+__CheckWindow(
+    _In_ const struct __ParserState* s)
+{
+    const struct DriverRegisterWindow* window = &s->Driver.RegisterWindows.Windows[s->Driver.RegisterWindows.Count];
+
+    if (s->WindowKeys != __WINDOW_KEYS_ALL) {
+        ERROR("__CheckWindow: register window %u lacks address or length", s->Driver.RegisterWindows.Count);
+        return -1;
+    }
+    if (window->Length == 0 || window->Length - 1 > UINT64_MAX - window->Address) {
+        ERROR("__CheckWindow: register window %u at 0x%llx of 0x%llx bytes is empty or wraps",
+              s->Driver.RegisterWindows.Count, (unsigned long long)window->Address,
+              (unsigned long long)window->Length);
+        return -1;
+    }
+    return 0;
+}
+
+// The "register-windows" list. Each window is built in place and counts once
+// its mapping has ended with both keys, each given once.
+static int
+__ConsumeWindows(
+    _InOut_ struct __ParserState* s,
+    _In_    const yaml_event_t*   event)
+{
+    struct DriverRegisterWindow* window = &s->Driver.RegisterWindows.Windows[s->Driver.RegisterWindows.Count];
+    char*                        value;
+    uint32_t                     key;
+
+    switch (s->State) {
+        case STATE_WINDOWS:
+            switch (event->type) {
+                case YAML_SEQUENCE_START_EVENT:
+                    return 0;
+
+                case YAML_MAPPING_START_EVENT:
+                    if (s->Driver.RegisterWindows.Count == DRIVER_MAX_REGISTER_WINDOWS) {
+                        ERROR("__ConsumeWindows: more than %u register windows",
+                              (uint32_t)DRIVER_MAX_REGISTER_WINDOWS);
+                        return -1;
+                    }
+                    memset(window, 0, sizeof(*window));
+                    s->WindowKeys = 0;
+                    s->State = STATE_WINDOW;
+                    return 0;
+
+                case YAML_SEQUENCE_END_EVENT:
+                    if (s->Driver.RegisterWindows.Count == 0) {
+                        ERROR("__ConsumeWindows: register-windows is empty");
+                        return -1;
+                    }
+                    s->State = STATE_DRIVERKEY;
+                    return 0;
+
+                default:
+                    return __UnexpectedEvent(s, event);
+            }
+
+        case STATE_WINDOW:
+            switch (event->type) {
+                case YAML_MAPPING_END_EVENT:
+                    if (__CheckWindow(s) != 0) {
+                        return -1;
+                    }
+                    s->Driver.RegisterWindows.Count++;
+                    s->State = STATE_WINDOWS;
+                    return 0;
+
+                case YAML_SCALAR_EVENT:
+                    value = (char*)event->data.scalar.value;
+                    if (strcmp(value, "address") == 0) {
+                        key = __WINDOW_KEY_ADDRESS;
+                        s->State = STATE_WINDOW_ADDRESS;
+                    } else if (strcmp(value, "length") == 0) {
+                        key = __WINDOW_KEY_LENGTH;
+                        s->State = STATE_WINDOW_LENGTH;
+                    } else {
+                        ERROR("__ConsumeWindows: unexpected register window key: %s", value);
+                        return -1;
+                    }
+                    if (s->WindowKeys & key) {
+                        ERROR("__ConsumeWindows: register window %u repeats the key %s",
+                              s->Driver.RegisterWindows.Count, value);
+                        return -1;
+                    }
+                    s->WindowKeys |= key;
+                    return 0;
+
+                default:
+                    return __UnexpectedEvent(s, event);
+            }
+
+        default:
+            // STATE_WINDOW_ADDRESS or STATE_WINDOW_LENGTH.
+            if (event->type != YAML_SCALAR_EVENT) {
+                ERROR("__ConsumeWindows: register window number must be a scalar, event %d", event->type);
+                return -1;
+            }
+            if (__ParseWindowNumber((const char*)event->data.scalar.value,
+                                    s->State == STATE_WINDOW_ADDRESS ? &window->Address : &window->Length) != 0) {
+                return -1;
+            }
+            s->State = STATE_WINDOW;
+            return 0;
+    }
+}
+
 // The "compatibles" list. It must be a non-empty sequence of strings.
 static int
 __ConsumeCompatibles(
@@ -1056,6 +1225,12 @@ __ConsumeEvent(
         case STATE_CLOCKROUTE_CONTROLLERCLOCK:
             return __ConsumeClockRoutes(s, event);
 
+        case STATE_WINDOWS:
+        case STATE_WINDOW:
+        case STATE_WINDOW_ADDRESS:
+        case STATE_WINDOW_LENGTH:
+            return __ConsumeWindows(s, event);
+
         case STATE_COMPATIBLES_LIST:
         case STATE_COMPATIBLES:
             return __ConsumeCompatibles(s, event);
@@ -1200,6 +1375,16 @@ DmDriverConfigParseYaml(
     } while (state.State != STATE_STOP);
 
     yaml_parser_delete(&parser);
+
+    // Only the ACPI device bus hands register windows over (stage N4 of
+    // docs/acpi-input-design.md). A driver that would get them on another
+    // bus would wait for a window that never comes, so the manifest is
+    // refused instead.
+    if (state.Driver.RegisterWindows.Count != 0 && state.Driver.AcpiIds.count == 0) {
+        ERROR("DmDriverConfigParseYaml: register-windows needs acpi-ids, only the ACPI device bus hands them over");
+        __CleanupParserState(&state);
+        return OS_EINVALPARAMS;
+    }
 
     // Transfer the completed lists to the caller's configuration storage.
     memcpy(driverConfig, &state.Driver, sizeof(struct DriverConfiguration));

@@ -111,6 +111,18 @@ __DmaDescriptionIsValid(
                  description->CachePolicy == DmDmaCacheNonCoherent);
 
         case DmDmaRouteKindTranslated:
+            if (description->RequesterKind == DmDmaRequesterDeviceTree) {
+                return description->Map.Count == 0 &&
+                    description->RootWindowCount == 0 &&
+                    description->Segment == 0 &&
+                    description->RequesterId != 0 &&
+                    description->RequesterId != UINT32_MAX &&
+                    (description->CachePolicy == DmDmaCacheCoherent ||
+                     description->CachePolicy == DmDmaCacheNonCoherent);
+            }
+            if (description->RequesterKind != DmDmaRequesterPci) {
+                return false;
+            }
             return description->Map.Count == 0 &&
                 description->RootWindowCount <= DM_DMA_MAX_ROOT_WINDOWS &&
                 description->CachePolicy == DmDmaCacheCoherent &&
@@ -252,7 +264,8 @@ __CreateDmaDomain(
     parameters.RequesterCount = 1;
     parameters.DeviceCount = 1;
     parameters.AddressLimit = description->AddressLimit;
-    parameters.Requesters[0].Kind = DMA_REQUESTER_PCI;
+    parameters.Requesters[0].Kind = description->RequesterKind == DmDmaRequesterDeviceTree ?
+                                    DMA_REQUESTER_DEVICE_TREE : DMA_REQUESTER_PCI;
     parameters.Requesters[0].Segment = description->Segment;
     parameters.Requesters[0].Id = description->RequesterId;
     parameters.Devices[0] = entry->Device;
@@ -719,6 +732,7 @@ __SameDmaDescription(
     // windows, so a route with other windows is another route.
     if (left->DeviceId != right->DeviceId || left->HostId != right->HostId ||
         left->RouteKind != right->RouteKind ||
+        left->RequesterKind != right->RequesterKind ||
         left->Segment != right->Segment || left->RequesterId != right->RequesterId ||
         left->AddressLimit != right->AddressLimit || left->CachePolicy != right->CachePolicy ||
         left->Map.Count != right->Map.Count || left->Map.Count > DM_DMA_MAX_RANGES ||

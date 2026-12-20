@@ -24,12 +24,22 @@ add_library(deviced-firmware STATIC
     bindings/gic.c
     bindings/gpio.c
     bindings/pci.c
+    bindings/pins.c
     bindings/platform.c
     bindings/regulators.c
-    boards/bcm.c
-    boards/bcm2712-pins.c
-    boards/rp1.c
 )
+
+if (VALI_BUILD_FEATURE_RPI)
+    target_sources(deviced-firmware PRIVATE
+        boards/bcm.c
+        boards/bcm2712-pins.c
+        boards/rp1.c
+    )
+else ()
+    target_sources(deviced-firmware PRIVATE
+        boards/none.c
+    )
+endif ()
 
 # Only this target consumes vali-fdt's parser source.
 target_link_libraries(deviced-firmware PRIVATE

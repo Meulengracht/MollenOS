@@ -152,6 +152,7 @@ __CollectDevice(
     entry->Consumer.Tree = walk->Bus->Tree;
     entry->Consumer.Node = device.FirmwareNode;
     entry->Consumer.Name = device.Base.Identification.Description;
+    entry->Consumer.BusName = "Platform";
 
     // A bus node is never prepared, so only devices get a dependency plan.
     // A plan that does not decode is kept as such, and stops nothing here.

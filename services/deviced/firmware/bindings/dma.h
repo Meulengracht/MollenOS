@@ -116,4 +116,26 @@ FdtPlatformDma(
     _In_  uint32_t              node,
     _Out_ FdtDmaMap_t*          map);
 
+/**
+ * @brief Query whether a platform node uses an IOMMU translation path.
+ *
+ * Checks only @p node itself for "iommus" or "iommu-map". Nodes without either
+ * property return OS_ENOENT so callers fall through to FdtPlatformDma for
+ * direct DMA path validation and range collection.
+ *
+ * @param tree           Parsed firmware tree with a reference held by the caller.
+ * @param node           Structure offset of the platform device node.
+ * @param phandleOut     Receives the node's phandle on success.
+ * @param cachePolicyOut Receives coherent or non-coherent policy on success.
+ * @return OS_EOK if @p node uses an IOMMU route, OS_ENOENT if @p node has no
+ *         IOMMU property or is disabled, OS_EINVALPARAMS for invalid input or a
+ *         malformed node, or OS_ENOTSUPPORTED if the translated route cannot be used.
+ */
+oserr_t
+FdtPlatformTranslatedDma(
+    _In_  const struct FdtTree*  tree,
+    _In_  uint32_t               node,
+    _Out_ uint32_t*              phandleOut,
+    _Out_ enum DmDmaCachePolicy* cachePolicyOut);
+
 #endif

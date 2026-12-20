@@ -38,6 +38,14 @@ PlatformWaitingRelease(
     _In_ struct PlatformBus* bus);
 
 /**
+ * @brief Cross-bus listener callback that locks bus->Lock and the dependency
+ * lock before calling PlatformWaitingRelease. Skips buses being removed.
+ */
+__EXTERN void
+PlatformWaitingReleaseCallback(
+    _In_ void* context);
+
+/**
  * @brief Log the devices that wait for dependency owners and that a known
  * driver matches. Call it once the driver configurations are known. Logs one
  * NOTICE line per such device and one summary line. Takes Bus->Lock and the

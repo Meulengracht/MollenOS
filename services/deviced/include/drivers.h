@@ -28,6 +28,7 @@
 #include <ds/mstring.h>
 #include <ds/list.h>
 #include <os/types/capabilities.h>
+#include <driver-windows.h>
 
 struct DriverProduct {
     element_t ListHeader;
@@ -98,7 +99,8 @@ struct DriverControllerManifest {
  * Resources, including the product lists and the strings. Compatibles holds
  * the key "compatibles" (Device Tree), AcpiIds the key "acpi-ids" (ACPI _HID
  * and _CID strings), both as struct DriverCompatible. Controller holds the
- * keys "controller-compatibles" and "clock-routes".
+ * keys "controller-compatibles" and "clock-routes", RegisterWindows the key
+ * "register-windows".
  */
 struct DriverConfiguration {
     Capabilities_t                  Capabilities;
@@ -109,6 +111,7 @@ struct DriverConfiguration {
     list_t                          AcpiIds;
     list_t                          Resources;
     struct DriverControllerManifest Controller;
+    struct DriverRegisterWindows    RegisterWindows;
 };
 
 /**

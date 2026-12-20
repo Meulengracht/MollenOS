@@ -18,9 +18,10 @@
  * docs/acpi-device-bus-design.md). The device manager only passes requests
  * from the driver bound to the device. __AcpiControl takes the device lock
  * and sorts a request to its handler: the resources and the stage are
- * answered here, the interrupt requests in interrupts.c. Everything is
- * answered from what the walk kept from _CRS. Other requests are not
- * supported. The DMA description is the route bus.c worked out (dma.c).
+ * answered here, the interrupt requests in interrupts.c, the connections and
+ * the controller requests in connections.c. Everything is answered from what
+ * the walk kept from _CRS. Other requests are not supported. The DMA
+ * description is the route bus.c worked out (dma.c).
  *
  * The devices of the bus are never removed, as deviced does not handle
  * namespace changes yet (stage B5). So a reference needs no counting.
@@ -29,6 +30,7 @@
 #include <bus/acpi/device.h>
 #include <core/io.h>
 #include <ddk/utils.h>
+#include <devices.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,14 +43,26 @@ AcpiBusDeviceInitialize(
     _In_  const struct AcpiNode* node,
     _In_  const uuid_t*          deviceId)
 {
-    uint32_t count = node->Resources.InterruptCount;
+    uint32_t count;
+    oserr_t  status;
 
     device->Node = node;
     device->DeviceId = deviceId;
+    device->Stage = AcpiBusStageStopped;
+    device->Binding = AcpiBusBindingAllowed;
+    device->Consumer.Name = node->Description.Path;
     usched_mtx_init(&device->Lock, USCHED_MUTEX_PLAIN);
     for (uint32_t i = 0; i < ACPI_RESOURCES_MAX_RANGES; i++) {
         device->Io[i].Id = UUID_INVALID;
     }
+
+    // A GpioInt connection is one more interrupt line, so the routes are
+    // counted before the leases.
+    status = AcpiConnectionsInitialize(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+    count = AcpiBusDeviceLineCount(device);
 
     if (count == 0) {
         device->Leases = NULL;
@@ -114,13 +128,120 @@ __CreateIo(
     return status;
 }
 
-// OSIOCTLREQUEST_DEVICE_RESOURCES. Creates the I/O space of each kept range
-// and copies the list to buffer. Spaces made before a failure are kept, and
-// a later request goes on from there, as on the platform bus. The ACPI bus
-// has no PCI parent, so ParentPci stays zero.
+// Removes the register windows of the manifest that were registered for the
+// device. The driver has released its mappings before it stops the device.
+// A failure is logged, and the windows stay for the next attempt.
+static oserr_t
+__RemoveWindows(
+    _InOut_ struct AcpiBusDevice* device)
+{
+    oserr_t status;
+
+    if (device->WindowCount == 0) {
+        return OS_EOK;
+    }
+    status = DmIoDestroy(device->Windows, device->WindowCount);
+    if (status != OS_EOK) {
+        ERROR("acpi: the register windows of %s could not be removed (%u)", device->Node->Description.Path, status);
+        return status;
+    }
+    device->WindowCount = 0;
+    return OS_EOK;
+}
+
+// Tells whether the windows registered for the device are those of a
+// manifest, in the same order.
+static int
+__WindowsMatch(
+    _In_ const struct AcpiBusDevice*         device,
+    _In_ const struct DriverRegisterWindows* windows)
+{
+    if (device->WindowCount != windows->Count) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < windows->Count; i++) {
+        if (device->Windows[i].Access.Memory.PhysicalBase != windows->Windows[i].Address ||
+            device->Windows[i].Access.Memory.Length != windows->Windows[i].Length) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Registers the register windows that the manifest of the device's driver
+// declares (stage N4 of docs/acpi-input-design.md, decision 2). They are
+// registered once and kept while the driver keeps the device. The kernel
+// refuses a window over RAM or over a range another registration has, and
+// that error is passed on with one line. Windows of an earlier driver with
+// another manifest are removed first.
+static oserr_t
+__RegisterWindows(
+    _InOut_ struct AcpiBusDevice* device,
+    _In_    uuid_t                principal,
+    _In_    uint32_t              rangeCount)
+{
+    struct DriverRegisterWindows windows;
+    uuid_t                       driverHandle;
+    oserr_t                      status;
+
+    status = DmDeviceGetDriver(*device->DeviceId, principal, &driverHandle);
+    if (status != OS_EOK) {
+        ERROR("acpi: the driver of %s could not be found for its resources (%u)", device->Node->Description.Path,
+              status);
+        return status;
+    }
+
+    status = DmDriverRegisterWindows(driverHandle, &windows);
+    if (status != OS_EOK) {
+        ERROR("acpi: the manifest of the driver of %s could not be read (%u)", device->Node->Description.Path,
+              status);
+        return status;
+    }
+
+    if (windows.Count > ACPI_RESOURCES_MAX_RANGES - rangeCount) {
+        ERROR("acpi: %s has %u ranges, the %u register windows of its driver do not fit", device->Node->Description.Path,
+              rangeCount, windows.Count);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (__WindowsMatch(device, &windows)) {
+        return OS_EOK;
+    }
+
+    status = __RemoveWindows(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    for (uint32_t i = 0; i < windows.Count; i++) {
+        status = DmIoCreateMemory(&device->Windows[i], windows.Windows[i].Address, windows.Windows[i].Length);
+        if (status != OS_EOK) {
+            if (device->WindowLog == AcpiBusWindowLogQuiet) {
+                ERROR("acpi: the register window 0x%llx+0x%llx of the driver of %s was refused (%u), "
+                      "later refusals are not logged", (unsigned long long)windows.Windows[i].Address,
+                      (unsigned long long)windows.Windows[i].Length, device->Node->Description.Path, status);
+                device->WindowLog = AcpiBusWindowLogRefusalShown;
+            }
+            // The windows before it go again, so a retry starts clean.
+            device->WindowCount = i;
+            (void)__RemoveWindows(device);
+            return status;
+        }
+    }
+    device->WindowCount = windows.Count;
+    return OS_EOK;
+}
+
+// OSIOCTLREQUEST_DEVICE_RESOURCES. Creates the I/O space of each kept range,
+// then registers the register windows of the driver's manifest, and copies
+// the list to buffer: the ranges of _CRS first, then the windows in manifest
+// order. Spaces made before a failure are kept, and a later request goes on
+// from there, as on the platform bus. The ACPI bus has no PCI parent, so
+// ParentPci stays zero.
 static oserr_t
 __AcpiResources(
     _InOut_ struct AcpiBusDevice* device,
+    _In_    uuid_t                principal,
     _Out_   void*                 buffer,
     _In_    size_t                length)
 {
@@ -146,25 +267,33 @@ __AcpiResources(
         }
     }
 
-    answer.Count = resources->RangeCount;
+    status = __RegisterWindows(device, principal, resources->RangeCount);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    answer.Count = resources->RangeCount + device->WindowCount;
     memcpy(answer.Registers, device->Io, resources->RangeCount * sizeof(DeviceIo_t));
+    memcpy(&answer.Registers[resources->RangeCount], device->Windows, device->WindowCount * sizeof(DeviceIo_t));
     *(struct DeviceResources*)buffer = answer;
     return OS_EOK;
 }
 
 // OSIOCTLREQUEST_DEVICE_SET_STAGE. The bus has nothing to switch: it runs no
 // _PS0 or _PS3 (D22), and the registers of an ACPI device are reachable as
-// firmware left them. So the stage is only checked. The device manager
-// already refuses DeviceStart, which lets a device do DMA, to a driver
-// without a DMA binding (DmHandleIoctl). Drivers call DeviceSetStage on
-// every bus, so answering it here keeps them free of ACPI cases.
+// firmware left them. So the stage is only checked and recorded, and a
+// device that works as a controller for others can't be stopped. The device
+// manager already refuses DeviceStart, which lets a device do DMA, to a
+// driver without a DMA binding (DmHandleIoctl). Drivers call DeviceSetStage
+// on every bus, so answering it here keeps them free of ACPI cases.
 static oserr_t
 __AcpiSetStage(
-    _In_ const struct AcpiBusDevice* device,
-    _In_ const void*                 buffer,
-    _In_ size_t                      length)
+    _InOut_ struct AcpiBusDevice* device,
+    _In_    const void*           buffer,
+    _In_    size_t                length)
 {
     enum DeviceStage stage;
+    oserr_t          status;
 
     if (buffer == NULL || length != sizeof(enum DeviceStage)) {
         ERROR("acpi: %s got a stage buffer %p of length %zu", device->Node->Description.Path, buffer, length);
@@ -177,7 +306,27 @@ __AcpiSetStage(
         return OS_EINVALPARAMS;
     }
 
+    if (stage == DeviceStop && device->Consumer.Controller != NULL) {
+        WARNING("acpi: %s still works as a controller, it can't be stopped (%u)",
+                device->Node->Description.Path, OS_EBUSY);
+        return OS_EBUSY;
+    }
+
+    // A stopped driver gives its register windows back. A driver that dies
+    // leaves them registered, and the next driver of the device reuses them.
+    if (stage == DeviceStop) {
+        status = __RemoveWindows(device);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
     TRACE("acpi: %s moves to stage %u", device->Node->Description.Path, stage);
+    switch (stage) {
+        case DevicePrepare: device->Stage = AcpiBusStagePrepared; break;
+        case DeviceStart:   device->Stage = AcpiBusStageStarted; break;
+        default:            device->Stage = AcpiBusStageStopped; break;
+    }
     return OS_EOK;
 }
 
@@ -196,7 +345,7 @@ __AcpiControl(
     usched_mtx_lock(&device->Lock);
     switch (request) {
         case OSIOCTLREQUEST_DEVICE_RESOURCES:
-            status = __AcpiResources(device, buffer, length);
+            status = __AcpiResources(device, principal, buffer, length);
             break;
         case OSIOCTLREQUEST_INTERRUPT_QUERY:
             status = AcpiInterruptQuery(device, buffer, length);
@@ -206,6 +355,13 @@ __AcpiControl(
             break;
         case OSIOCTLREQUEST_DEVICE_SET_STAGE:
             status = __AcpiSetStage(device, buffer, length);
+            break;
+        case OSIOCTLREQUEST_DEVICE_CONNECTIONS:
+            status = AcpiConnectionsQuery(device, buffer, length);
+            break;
+        case OSIOCTLREQUEST_CONTROLLER_ENABLE:
+        case OSIOCTLREQUEST_CONTROLLER_DISABLE:
+            status = AcpiConnectionsController(device, principal, request, buffer, length);
             break;
         default:
             TRACE("acpi: %s does not support request %u", device->Node->Description.Path, request);

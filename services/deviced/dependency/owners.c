@@ -26,6 +26,7 @@
 #include <os/usched/mutex.h>
 #include <stdlib.h>
 
+#include <dependency/consumer/consumer.h>
 #include <dependency/owners.h>
 
 // The owners of every bus, and the lock declared in owners.h.
@@ -36,6 +37,7 @@ void
 DmDependencyInitialize(void)
 {
     usched_mtx_init(&g_dependencyLock, USCHED_MUTEX_PLAIN);
+    DmWaitingInitialize();
 }
 
 void

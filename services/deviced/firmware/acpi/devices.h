@@ -91,6 +91,24 @@ enum AcpiNodeCoherency {
 };
 
 /**
+ * Whether the walk read a value that only some devices have: the HID
+ * descriptor register of a HID over I2C device (_DSM) or the bus speed
+ * table of a Qualcomm I2C controller (CLKD), stage N3 of
+ * docs/acpi-input-design.md (I7, I11).
+ */
+enum AcpiValueState {
+    // The device is not of the kind that has the value. Nothing was run.
+    AcpiValueNotRead,
+    // The value was read and is kept.
+    AcpiValueRead,
+    // The device has no such object.
+    AcpiValueMissing,
+    // The object failed or its answer has the wrong form. The walk logged
+    // one warning.
+    AcpiValueFailed
+};
+
+/**
  * @brief One device of the namespace, as the walk found it.
  * Description holds the identity in the form it is published in. Its Base is
  * zero apart from Length. Ids is empty (IdLength 0) without a _HID, and Path
@@ -128,6 +146,16 @@ struct AcpiNode {
     // Set when the device or a device above it has _DMA, which limits the
     // addresses its DMA may use. The bus does not support it (stage B3).
     int                    HasDmaObject;
+    // The HID descriptor register from the HID over I2C _DSM, read for a
+    // published device that lists PNP0C50 or ACPI0C50 (I7). Valid when
+    // HidDescriptorState is AcpiValueRead.
+    enum AcpiValueState    HidDescriptorState;
+    uint32_t               HidDescriptorAddress;
+    // The rows of CLKD, read for a published device that lists QCOM0F10
+    // (I11). Valid when I2cClockState is AcpiValueRead.
+    enum AcpiValueState    I2cClockState;
+    uint32_t               I2cClockCount;
+    struct DeviceI2cClock  I2cClocks[DEVICE_CONNECTIONS_MAX_I2C_CLOCKS];
 };
 
 /**

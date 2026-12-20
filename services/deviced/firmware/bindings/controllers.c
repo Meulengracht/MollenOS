@@ -14,8 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding for the GPIO and clock controllers behind a controller's device.
- * Only standard bindings are used: "mboxes", "gpio-controller" and
+ * Firmware decoding for the GPIO and clock controllers behind a controller's
+ * device, and for the client node through which a device reaches the platform
+ * firmware. Only standard bindings are used: "mboxes", "gpio-controller" and
  * "#clock-cells". Board knowledge comes from the controller compatibles and
  * clock routes of the driver manifest, which the caller passes in.
  */
@@ -452,6 +453,67 @@ __FindClockNodes(
     return OS_EOK;
 }
 
+// A device reaches the platform firmware through a client node: on a
+// Raspberry Pi the firmware node names the mailbox in "mboxes". Which client
+// node it is does not matter here, as the driver of the device talks to the
+// firmware on its own. Nothing is recorded in the result.
+static oserr_t
+__FindFirmwareClient(
+    _In_ uint32_t                          node,
+    _In_ const struct __ControllerClients* clients)
+{
+    if (clients->Count == 0) {
+        WARNING("__FindFirmwareClient: node %u has no client node, so no firmware behind it", node);
+        return OS_ENOENT;
+    }
+    return OS_EOK;
+}
+
+struct __ControllerPinsSearch {
+    uint32_t Node;
+    int      HasChild;
+};
+
+static void
+__FindPinsChild(
+    _In_    const struct FdtResources* nodes,
+    _In_    int                        depth,
+    _InOut_ void*                      context)
+{
+    struct __ControllerPinsSearch* search = context;
+
+    if (nodes[depth].NodeOffset != search->Node) {
+        search->HasChild = 1;
+    }
+}
+
+static oserr_t
+__FindPinsNode(
+    _In_    const struct FdtTree*       tree,
+    _In_    uint32_t                    node,
+    _InOut_ struct FdtControllerNodes*  result)
+{
+    struct __ControllerPinsSearch search = {
+        .Node = node,
+        .HasChild = 0
+    };
+    oserr_t status;
+
+    status = FdtVisitSubtree(tree, node, __FindPinsChild, &search);
+    if (status != OS_EOK) {
+        ERROR("__FindPinsNode: node %u subtree could not be walked (%u)", node, status);
+        return status;
+    }
+
+    if (!search.HasChild) {
+        TRACE("__FindPinsNode: node %u has no child pin-state nodes", node);
+        return OS_ENOENT;
+    }
+
+    result->PinsNode = node;
+    return OS_EOK;
+}
+
 oserr_t
 FdtFindControllerNodes(
     _In_     const struct FdtTree*            tree,
@@ -463,7 +525,8 @@ FdtFindControllerNodes(
     const struct FdtResources* device = FdtTreeNode(tree, node);
     struct FdtControllerNodes  result = {
         .GpioNode = FDT_CONTROLLER_NONE,
-        .ClockNode = FDT_CONTROLLER_NONE
+        .ClockNode = FDT_CONTROLLER_NONE,
+        .PinsNode = FDT_CONTROLLER_NONE
     };
     struct __ControllerClients clients = {
         .Tree = tree,
@@ -472,7 +535,7 @@ FdtFindControllerNodes(
     };
     oserr_t                    status;
 
-    if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)) != 0) {
+    if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE | DEVICE_CONTROLLER_PINS)) != 0) {
         ERROR("FdtFindControllerNodes: node %u has an invalid kinds mask 0x%x", node, kinds);
         return OS_EINVALPARAMS;
     }
@@ -506,7 +569,8 @@ FdtFindControllerNodes(
         return clients.Status;
     }
 
-    // The GPIO controller first, then the clock controller and its routes.
+    // The GPIO controller first, then the clock controller and its routes,
+    // then the way to the firmware.
     if (kinds & DEVICE_CONTROLLER_GPIO) {
         status = __FindGpioNode(tree, node, device, &clients, rules, &result);
         if (status != OS_EOK) {
@@ -516,6 +580,20 @@ FdtFindControllerNodes(
 
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
         status = __FindClockNodes(tree, node, device, &clients, rules, &result);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_FIRMWARE) {
+        status = __FindFirmwareClient(node, &clients);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_PINS) {
+        status = __FindPinsNode(tree, node, &result);
         if (status != OS_EOK) {
             return status;
         }

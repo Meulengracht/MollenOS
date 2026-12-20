@@ -15,18 +15,78 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  * 
  * Copies RP1 firmware descriptions into records owned by the device manager.
- * 
+ * A child whose dependencies do not all have an owner yet is published
+ * without a driver, see waiting.c.
+ *
  */
 
 //#define __TRACE
 
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
+#include <bus/rp1/waiting.h>
 #include <bus/pci/device.h>
 #include <core/publication.h>
 #include <ddk/devices/platform.h>
 #include <ddk/utils.h>
+#include <dependency/consumer/consumer.h>
+#include <dependency/owners.h>
 #include <string.h>
+
+// Decides under the bus lock whether the child waits for a dependency owner
+// or for the controller of its PHY reset line before it goes to a driver,
+// and marks it. Returns 1 when it waits. The mark is set before publication,
+// so a controller enable from then on sees it and releases the child
+// (waiting.c). A child that waits is named in a NOTICE line with the first
+// thing it waits for, since only the UARTs and the Ethernet MAC can wait and
+// each of them has a driver.
+static int
+__Rp1PublishMarkWaiting(
+    _InOut_ struct Rp1Child* child)
+{
+    int waiting;
+
+    usched_mtx_lock(&child->Bus->Lock);
+    child->Binding = Rp1ChildBindingAllowed;
+
+    // The check asks the owners and the GPIO controllers, which the
+    // dependency lock protects.
+    DmDependencyLock();
+    if (Rp1WaitingCheck(child, DmWaitingLogNotice)) {
+        child->Binding = Rp1ChildBindingWaiting;
+    }
+    DmDependencyUnlock();
+    waiting = child->Binding == Rp1ChildBindingWaiting;
+    usched_mtx_unlock(&child->Bus->Lock);
+    return waiting;
+}
+
+// Lets the group bind a waiting child whose owner registered between the
+// check and the publication. That release skipped this child, which had no
+// ID yet. A child that still waits is left as it is.
+static oserr_t
+__Rp1PublishLateBinding(
+    _InOut_ struct DmPublicationGroup* group,
+    _In_    struct Rp1Child*           child)
+{
+    int     waiting;
+    oserr_t status;
+
+    usched_mtx_lock(&child->Bus->Lock);
+    waiting = child->Binding == Rp1ChildBindingWaiting;
+    usched_mtx_unlock(&child->Bus->Lock);
+    if (waiting) {
+        return OS_EOK;
+    }
+
+    status = DmPublicationAllowBinding(group, child->DeviceId);
+    if (status != OS_EOK) {
+        ERROR("__Rp1PublishLateBinding: node %u could not be marked for binding (%u)",
+              child->Firmware.NodeOffset, status);
+        return status;
+    }
+    return OS_EOK;
+}
 
 static oserr_t
 __Rp1PublishChild(
@@ -37,6 +97,7 @@ __Rp1PublishChild(
     DmDeviceRegistration_t     registration = { .Kind = DmDeviceDescriptionPlatform };
     PlatformDevice_t           device = { 0 };
     const struct FdtRp1Device* firmware = &child->Firmware;
+    int                        waiting;
     oserr_t                    status;
     unsigned int               i;
 
@@ -78,17 +139,26 @@ __Rp1PublishChild(
     
     // Defer driver binding until the PCI code has added every device record.
     // If an addition fails, the records can be removed before drivers start.
+    // A child that waits for an owner is left out of that binding.
     registration.Description = &device.Base;
     registration.Bus.Operations = &g_rp1ChildBusOperations;
     registration.Bus.Context = child;
+    waiting = __Rp1PublishMarkWaiting(child);
 
-    status = DmPublicationAddCopy(group, &registration, firmware->Name, 1, &child->DeviceId);
+    status = DmPublicationAddCopy(group, &registration, firmware->Name, !waiting, &child->DeviceId);
     if (status != OS_EOK) {
         ERROR("__Rp1PublishChild: node %u registration failed (%u)",
               firmware->NodeOffset, status);
         return status;
     }
     TRACE("__Rp1PublishChild: node %u described; driver binding deferred", firmware->NodeOffset);
+
+    // A child that waited at the check may have got its last owner before it
+    // had an ID. A child that did not wait is bound by the group with the
+    // rest of the bus.
+    if (waiting) {
+        return __Rp1PublishLateBinding(group, child);
+    }
     return OS_EOK;
 }
 

@@ -101,9 +101,12 @@ __BrcmL2Trigger(
     _In_  const struct FdtResources* resources,
     _Out_ uint32_t*                  trigger)
 {
-    // Check the level-high variants first: bcm2711-l2-intc also lists the
-    // generic brcm,l2-intc fallback string, and Linux's irq-brcmstb-l2.c
-    // drives both bcm7271 and bcm2711 banks as level interrupts.
+    // Check the level-high variants first, as bcm2711-l2-intc nodes also list
+    // the generic brcm,l2-intc name. Linux's irq-brcmstb-l2.c drives bcm7271
+    // banks as level interrupts. The Raspberry Pi kernel tree drives bcm2711
+    // banks as level interrupts too, and so does Vali's kernel
+    // (kernel/arch/aarch64/rpi/brcm-l2-firmware.c). Mainline Linux has no
+    // entry for bcm2711 and drives it as brcm,l2-intc, with edge interrupts.
     if (FdtCompatible(&resources->View, "brcm,bcm7271-l2-intc") ||
         FdtCompatible(&resources->View, "brcm,bcm2711-l2-intc")) {
         *trigger = FdtGicTriggerLevelHigh;

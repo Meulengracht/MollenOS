@@ -37,9 +37,3 @@ target_link_libraries(deviced-pci PRIVATE
     libos-api
     c
 )
-
-# In builds with ACPI support acpi-query.c asks the namespace code
-# (firmware/acpi/namespace.h), which includes the ACPICA headers.
-if (VALI_BUILD_FEATURE_ACPI)
-    target_link_libraries(deviced-pci PRIVATE libacpi-user)
-endif ()

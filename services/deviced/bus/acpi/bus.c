@@ -44,6 +44,13 @@
  * After publication the bus works out the DMA route of each published
  * device (dma.c), logs one trace line per device ("acpi: dma ...") and one
  * summary line, and then enables binding.
+ *
+ * A device whose connections name an I2C controller, or a GpioInt pin whose
+ * route is not known yet, waits for its controllers (stage N3 of
+ * docs/acpi-input-design.md, I6). It is published without binding. The
+ * screen gets one line with the number of waiting devices and their names,
+ * and the serial port one line per device with the controllers it waits
+ * for. connections.c binds it once they are there.
  */
 
 #include <bus/acpi/bus.h>
@@ -603,6 +610,42 @@ __LogResourceFailures(void)
     }
 }
 
+// Logs one warning for the devices whose HID over I2C _DSM can't be used,
+// and one for those whose CLKD can't be used, each with the count and the
+// first device. The walk gave each device a trace line with the reason, so
+// a firmware that has the same fault on many devices costs the screen one
+// line, not one per device.
+static void
+__LogValueFailures(void)
+{
+    const char* firstHid = NULL;
+    const char* firstClock = NULL;
+    uint32_t    hid = 0;
+    uint32_t    clock = 0;
+
+    for (uint32_t i = 0; i < g_acpiBus.Nodes.Count; i++) {
+        const struct AcpiNode* node = &g_acpiBus.Nodes.Nodes[i];
+
+        if (node->HidDescriptorState == AcpiValueMissing || node->HidDescriptorState == AcpiValueFailed) {
+            firstHid = hid == 0 ? node->Description.Path : firstHid;
+            hid++;
+        }
+        if (node->I2cClockState == AcpiValueMissing || node->I2cClockState == AcpiValueFailed) {
+            firstClock = clock == 0 ? node->Description.Path : firstClock;
+            clock++;
+        }
+    }
+
+    if (hid != 0) {
+        WARNING("acpi: the HID _DSM of %u %s can't be used, the first is %s, see the serial port", hid,
+                hid == 1 ? "device" : "devices", firstHid);
+    }
+    if (clock != 0) {
+        WARNING("acpi: CLKD of %u %s can't be used, the first is %s, see the serial port", clock,
+                clock == 1 ? "device" : "devices", firstClock);
+    }
+}
+
 // Logs the summary line of the resources, the last line of the bus.
 static void
 __LogResourceSummary(void)
@@ -725,15 +768,31 @@ __PublishNode(
         ERROR("acpi: %s could not be published (%u)", description.Path, status);
         return;
     }
+}
 
-    if (node->Role != AcpiNodePublished) {
+// Marks a published node for binding, unless it waits for its controllers,
+// in which case connections.c binds it later. A kernel-managed node is never
+// marked. Runs once every node is published, as a GpioInt pin that another
+// device names too changes whether a device waits.
+static void
+__AllowNode(
+    _In_ uint32_t index)
+{
+    oserr_t status;
+
+    if (g_acpiBus.Nodes.Nodes[index].Role != AcpiNodePublished || g_acpiBus.DeviceIds[index] == UUID_INVALID) {
+        return;
+    }
+
+    if (AcpiConnectionsMustWait(&g_acpiBus.Devices[index])) {
         return;
     }
 
     // The device stays published without a driver when this fails.
     status = DmPublicationAllowBinding(&g_acpiBus.Publication, g_acpiBus.DeviceIds[index]);
     if (status != OS_EOK) {
-        ERROR("acpi: %s could not be marked for binding, it gets no driver (%u)", description.Path, status);
+        ERROR("acpi: %s could not be marked for binding, it gets no driver (%u)",
+              g_acpiBus.Nodes.Nodes[index].Description.Path, status);
     }
 }
 
@@ -757,6 +816,13 @@ __Publish(void)
         }
     }
 
+    // A GpioInt pin that two devices name gets no line for either. That is
+    // settled before the waits, so such a device does not wait for its route.
+    AcpiConnectionsRefuseSharedPins();
+    for (uint32_t i = 0; i < g_acpiBus.Nodes.Count; i++) {
+        __AllowNode(i);
+    }
+
     status = DmPublicationFinish(&g_acpiBus.Publication);
     if (status != OS_EOK) {
         ERROR("acpi: the publication of the bus could not be finished (%u)", status);
@@ -765,19 +831,71 @@ __Publish(void)
     return OS_EOK;
 }
 
-// The number of devices a driver may be bound to: published and not kernel
-// managed. A device whose binding mark failed has its own error line.
+// The number of devices a driver may be bound to now: published, not
+// kernel managed and not waiting for a controller. A device whose binding
+// mark failed has its own error line.
 static uint32_t
 __CountBindable(void)
 {
     uint32_t count = 0;
 
     for (uint32_t i = 0; i < g_acpiBus.Nodes.Count; i++) {
-        if (g_acpiBus.Nodes.Nodes[i].Role == AcpiNodePublished && g_acpiBus.DeviceIds[i] != UUID_INVALID) {
+        if (g_acpiBus.Nodes.Nodes[i].Role == AcpiNodePublished && g_acpiBus.DeviceIds[i] != UUID_INVALID &&
+            g_acpiBus.Devices[i].Binding != AcpiBusBindingWaiting) {
             count++;
         }
     }
     return count;
+}
+
+// The length of the names in the screen line of waiting devices. Names past
+// it are counted as "+N", and the serial port has them all.
+#define __WAITING_NAMES_LENGTH 100
+
+// Logs the devices that wait for their controllers. The serial port gets one
+// line per device with what it waits for ("acpi: wait \_SB_.ECKB for
+// IC20,GIO0"). The screen gets one line with the count and the short names
+// that fit, in walk order ("acpi: 9 devices wait for controllers: SDC2 ECKB
+// ..."). Each waiting device is named once, and nothing repeats while it
+// waits.
+static void
+__LogWaiting(void)
+{
+    char     controllers[ACPI_DEVICE_MAX_PATH];
+    char     names[__WAITING_NAMES_LENGTH + 1] = "";
+    size_t   used = 0;
+    uint32_t count = 0;
+    uint32_t left = 0;
+    int      written;
+
+    for (uint32_t i = 0; i < g_acpiBus.Nodes.Count; i++) {
+        const char* path = g_acpiBus.Nodes.Nodes[i].Description.Path;
+
+        if (g_acpiBus.DeviceIds[i] == UUID_INVALID || g_acpiBus.Devices[i].Binding != AcpiBusBindingWaiting) {
+            continue;
+        }
+        AcpiConnectionsDescribeWaits(&g_acpiBus.Devices[i], controllers, sizeof(controllers));
+        NOTICE("acpi: wait %s for %s", path, controllers);
+
+        count++;
+        written = snprintf(&names[used], sizeof(names) - used, " %s", __ShortPath(path));
+        if (left != 0 || written < 0 || (size_t)written >= sizeof(names) - used) {
+            names[used] = '\0';
+            left++;
+            continue;
+        }
+        used += (size_t)written;
+    }
+
+    if (count == 0) {
+        return;
+    }
+    if (left != 0) {
+        DEBUG("acpi: %u %s for controllers:%s +%u", count, count == 1 ? "device waits" : "devices wait", names,
+              left);
+    } else {
+        DEBUG("acpi: %u %s for controllers:%s", count, count == 1 ? "device waits" : "devices wait", names);
+    }
 }
 
 static void
@@ -981,6 +1099,7 @@ AcpiBusEnumerate(
     __LogKernelManaged();
     __LogSummary();
     __LogResourceFailures();
+    __LogValueFailures();
     __LogResourceSummary();
     if (status != OS_EOK) {
         __Fail(status, result);
@@ -989,6 +1108,7 @@ AcpiBusEnumerate(
 
     __ResolveDma();
     __LogDma();
+    __LogWaiting();
     __FinishBinding(__EnableBinding(), result);
 }
 
@@ -1016,4 +1136,33 @@ AcpiBusListsId(
         }
     }
     return AcpiBusIdNotListed;
+}
+
+uint32_t
+AcpiBusDeviceCount(void)
+{
+    // The arrays exist once the walk has listed the devices.
+    return g_acpiBus.DeviceIds != NULL ? g_acpiBus.Nodes.Count : 0;
+}
+
+struct AcpiBusDevice*
+AcpiBusDeviceAt(
+    _In_ uint32_t index)
+{
+    if (index >= AcpiBusDeviceCount() || g_acpiBus.DeviceIds[index] == UUID_INVALID) {
+        return NULL;
+    }
+    return &g_acpiBus.Devices[index];
+}
+
+const struct AcpiNode*
+AcpiBusFindNode(
+    _In_ const char* path)
+{
+    for (uint32_t i = 0; i < AcpiBusDeviceCount(); i++) {
+        if (g_acpiBus.DeviceIds[i] != UUID_INVALID && !strcmp(g_acpiBus.Nodes.Nodes[i].Description.Path, path)) {
+            return &g_acpiBus.Nodes.Nodes[i];
+        }
+    }
+    return NULL;
 }

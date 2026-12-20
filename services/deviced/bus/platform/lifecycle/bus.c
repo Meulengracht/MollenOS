@@ -28,14 +28,15 @@
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
+#include <dependency/owners/regulator.h>
 
 #include <bus/platform/records.h>
 #include <bus/platform/lifecycle/collect.h>
 #include <bus/platform/requests/device.h>
 #include <bus/platform/requests/prepare.h>
+#include <bus/platform/owners/dvp.h>
 #include <bus/platform/owners/pins.h>
 #include <bus/platform/owners/pm.h>
-#include <bus/platform/owners/regulator.h>
 #include <bus/platform/lifecycle/waiting.h>
 
 oserr_t
@@ -82,7 +83,7 @@ PlatformBusCreate(
     // Regulators must have owners before publication decides which devices
     // wait. Unsupported regulators are logged and skipped. Only a failed
     // allocation stops the bus.
-    status = PlatformRegulatorsRegister(bus);
+    status = DmRegulatorsRegister(bus->Tree, &bus->Regulators);
     if (status != OS_EOK) {
         ERROR("PlatformBusCreate: tree %p regulator registration failed (%u)", tree, status);
         cleanup = PlatformBusDestroy(bus);
@@ -119,7 +120,23 @@ PlatformBusCreate(
         }
         return status;
     }
+
+    // The HDMI resets and clock gates of the dvp nodes get their owner here
+    // too, for the same reason. Registration only reads the tree. Only a
+    // failed allocation stops the bus.
+    status = PlatformDvpBlocksRegister(bus);
+    if (status != OS_EOK) {
+        ERROR("PlatformBusCreate: tree %p dvp block registration failed (%u)", tree, status);
+        cleanup = PlatformBusDestroy(bus);
+        if (cleanup != OS_EOK) {
+            ERROR("PlatformBusCreate: tree %p partial bus could not be destroyed and is leaked (%u)",
+                  tree, cleanup);
+        }
+        return status;
+    }
     
+    DmWaitingRegisterBus(&bus->WaitingListener, PlatformWaitingReleaseCallback, bus);
+
     *busOut = bus;
     return OS_EOK;
 }
@@ -396,12 +413,12 @@ PlatformBusDestroy(
         }
     }
 
-    // The bus registered the regulator, pin state and pm owners itself.
+    // The bus registered the regulator, pin state, pm and dvp owners itself.
     // Remove them once no device holds one. Only a prepared device holds either, and
     // the check above has already refused those, so neither removal is
     // expected to be busy. The clock owners of the bus's controllers went
     // with their records above. Owners of other buses stay registered.
-    status = PlatformRegulatorsRemove(bus);
+    status = DmRegulatorsRemove(&bus->Regulators);
     if (status != OS_EOK) {
         TRACE("PlatformBusDestroy: bus %u regulators are still in use (%u)", bus->DeviceId, status);
         DmDependencyUnlock();
@@ -427,9 +444,19 @@ PlatformBusDestroy(
         return status;
     }
 
+    // A dvp owner unmaps its registers here too, with the same retry.
+    status = PlatformDvpBlocksRemove(bus);
+    if (status != OS_EOK) {
+        TRACE("PlatformBusDestroy: bus %u dvp blocks could not be removed (%u)", bus->DeviceId, status);
+        DmDependencyUnlock();
+        usched_mtx_unlock(&bus->Lock);
+        return status;
+    }
+
     bus->State = PlatformBusRemoving;
     DmDependencyUnlock();
     usched_mtx_unlock(&bus->Lock);
+    DmWaitingUnregisterBus(&bus->WaitingListener);
     
     status = DmPublicationRemove(&bus->Publication);
     if (status != OS_EOK) {

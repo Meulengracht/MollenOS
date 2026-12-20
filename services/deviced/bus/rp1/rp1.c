@@ -23,15 +23,16 @@
 #include <bus/rp1/rp1.h>
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
-#include <bus/rp1/clocks.h>
-#include <bus/rp1/pins.h>
 #include <bus/rp1/registers.h>
 #include <bus/rp1/runtime.h>
+#include <bus/rp1/waiting.h>
 #include <bus/pci/device.h>
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/host.h>
 #include <core/dma.h>
 #include <ddk/utils.h>
+#include <dependency/controller/controller.h>
+#include <dependency/owners.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -105,10 +106,10 @@ __Rp1CollectRanges(
     return OS_EOK;
 }
 
-// Gives every child its dependency record, and registers the owners of the
-// clock block and of the pin states of the GPIO block. The UARTs and the
-// Ethernet MAC find their clocks and pin states through them when their
-// drivers prepare them. Changes no hardware.
+// Gives every child its dependency record. The clocks, pin states and GPIO
+// lines that the UARTs and the Ethernet MAC need get their owners later,
+// when the rp1 driver enables the clock block and the GPIO block as
+// controllers. Changes no hardware.
 static oserr_t
 __Rp1CollectDependencies(
     _InOut_ struct Rp1Bus* bus)
@@ -121,18 +122,6 @@ __Rp1CollectDependencies(
         if (status != OS_EOK) {
             return status;
         }
-    }
-
-    status = Rp1ClocksRegister(bus);
-    if (status != OS_EOK) {
-        ERROR("__Rp1CollectDependencies: the clock owner could not be registered (%u)", status);
-        return status;
-    }
-
-    status = Rp1PinsRegister(bus);
-    if (status != OS_EOK) {
-        ERROR("__Rp1CollectDependencies: the pin state owner could not be registered (%u)", status);
-        return status;
     }
     return OS_EOK;
 }
@@ -214,6 +203,8 @@ Rp1BusCreate(
         goto error;
     }
     
+    DmWaitingRegisterBus(&bus->WaitingListener, Rp1WaitingReleaseCallback, bus);
+
     *busOut = bus;
     TRACE("Rp1BusCreate: created %u children", bus->ChildCount);
     return OS_EOK;
@@ -224,6 +215,53 @@ error:
     if (cleanupStatus != OS_EOK) {
         ERROR("Rp1BusCreate: partial inventory cleanup failed (%u)", cleanupStatus);
     }
+    return status;
+}
+
+// Ends the controller of every child that works as one, the clock block and
+// the GPIO block, so no request goes to their driver any more. A record whose
+// clocks, pin states or GPIO lines are still held stays on its child, ended,
+// until the users have left. The registry has normally ended them already,
+// when it released the children (child.c).
+static void
+__Rp1EndControllers(
+    _InOut_ struct Rp1Bus* bus)
+{
+    struct Rp1Child* child;
+
+    usched_mtx_lock(&bus->Lock);
+    DmDependencyLock();
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        DmControllerEnd(&child->Consumer);
+    }
+    DmDependencyUnlock();
+    usched_mtx_unlock(&bus->Lock);
+}
+
+// Frees the ended controller records that have no users left, and refuses
+// while a child still has one. A record points into its child, so the
+// children must stay until every record is gone. The users that remain are
+// devices of another bus, as the children of this bus have released theirs.
+static oserr_t
+__Rp1CheckControllersFreed(
+    _InOut_ struct Rp1Bus* bus)
+{
+    struct Rp1Child* child;
+    oserr_t          status = OS_EOK;
+
+    usched_mtx_lock(&bus->Lock);
+    DmDependencyLock();
+    DmControllerCollect();
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        if (child->Consumer.Controller != NULL) {
+            WARNING("__Rp1CheckControllersFreed: child node %u keeps its controller, other devices still use it (%u)",
+                    child->Firmware.NodeOffset, OS_EBUSY);
+            status = OS_EBUSY;
+            break;
+        }
+    }
+    DmDependencyUnlock();
+    usched_mtx_unlock(&bus->Lock);
     return status;
 }
 
@@ -263,11 +301,13 @@ Rp1BusDestroy(
         return status;
     }
 
-    // Every child gives back its clocks and pin states before the owners go,
-    // and the owners go before the children, because they point into the
-    // firmware description of the clock and GPIO children. A step that fails
-    // keeps the inventory, and a repeated call does the finished steps again
-    // without effect.
+    // Steps, each of which keeps the inventory when it fails. A repeated call
+    // does the finished steps again without effect.
+    // 1. End the controllers of the children, so the releases below send
+    //    nothing to the rp1 driver.
+    // 2. Every child gives back its clocks, pin states and PHY reset line.
+    // 3. The controller records are freed. They point into the children.
+    __Rp1EndControllers(bus);
     for (child = bus->Children; child != NULL; child = child->Next) {
         status = Rp1ChildResourcesDestroy(child);
         if (status != OS_EOK) {
@@ -277,17 +317,12 @@ Rp1BusDestroy(
         }
     }
 
-    status = Rp1PinsRemove(bus);
+    status = __Rp1CheckControllersFreed(bus);
     if (status != OS_EOK) {
-        ERROR("Rp1BusDestroy: bus %p pin state owner could not be removed (%u)", bus, status);
         return status;
     }
 
-    status = Rp1ClocksRemove(bus);
-    if (status != OS_EOK) {
-        ERROR("Rp1BusDestroy: bus %p clock owner could not be removed (%u)", bus, status);
-        return status;
-    }
+    DmWaitingUnregisterBus(&bus->WaitingListener);
 
     while (bus->Children != NULL) {
         child = bus->Children;

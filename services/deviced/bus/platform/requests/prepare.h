@@ -14,53 +14,37 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The stage requests of a platform device: DevicePrepare, DeviceStart and
- * DeviceStop, and the reset of a prepared device. See prepare.c.
+ * What the platform bus adds to the dependency requests of its devices, and
+ * the release of a device's dependencies when it goes away. See prepare.c.
  */
 
 #ifndef __DEVICED_PLATFORM_REQUESTS_PREPARE_H__
 #define __DEVICED_PLATFORM_REQUESTS_PREPARE_H__
 
+#include <dependency/consumer/consumer.h>
+
 #include <bus/platform/records.h>
 
 /**
- * @brief Prepare, start or stop a device for its verified driver process.
- * Repeating a completed stage succeeds without requesting resources again.
- * Needs the dependency lock as well as Bus->Lock.
+ * @brief Fill in what the platform bus adds to the dependency requests of a
+ * device, for DmConsumerRequest:
+ * - A stop, or a prepare that first releases an earlier preparation, is
+ *   refused with OS_EBUSY while DMA or an interrupt still uses the device.
+ * - A prepare is refused for an Ethernet MAC that the bus cannot bring up
+ *   (PlatformEthernetCheckPrepare).
+ * - A device may work as a controller of every kind that a device of the
+ *   firmware tree can have.
+ * - After a controller enable, the waiting devices of the bus are checked
+ *   (PlatformWaitingRelease).
+ * Needs no lock.
  *
- * @param entry Native device.
- * @param principal Verified nonzero process identity.
- * @param stage Stop requires a halted engine, and interrupts and DMA that are
- *              no longer in use.
- * @return OS_EOK, OS_EBUSY while interrupts or DMA are still in use, or the
- *         error of an owner or of validation. A dependency whose release fails
- *         keeps its token for retry.
+ * @param entry Native device. It must outlive the use of rules.
+ * @param rules Receives the rules.
  */
-__EXTERN oserr_t
-PlatformDeviceSetStage(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    enum DeviceStage      stage);
-
-/**
- * @brief Handle OSIOCTLREQUEST_DEVICE_RESET: release the reset lines of the
- * device's own node and acquire them again (DmConsumerReset). DMA and
- * interrupts in use do not stop it. Needs the dependency lock as well as
- * Bus->Lock.
- *
- * @param entry Native device.
- * @param principal Verified nonzero process identity.
- * @param buffer One uint32_t that must be zero.
- * @param length Must be sizeof(uint32_t).
- * @return OS_EOK, OS_EINVALPARAMS for a bad argument, or the result of
- *         DmConsumerReset.
- */
-__EXTERN oserr_t
-PlatformDeviceReset(
-    _InOut_ struct PlatformEntry* entry,
-    _In_    uuid_t                principal,
-    _In_    const void*           buffer,
-    _In_    size_t                length);
+__EXTERN void
+PlatformRequestRules(
+    _In_  struct PlatformEntry*          entry,
+    _Out_ struct DmConsumerRequestRules* rules);
 
 /**
  * @brief Check whether device setup or interrupt allocations prevent removal.
@@ -76,7 +60,8 @@ PlatformIsRuntimeBusy(
  * @brief Release a device's dependencies and supply choices because the
  * device leaves the registry, for example when its driver never called
  * DeviceStop. A device that still has DMA or interrupt users keeps its
- * dependencies, and the bus stays busy.
+ * dependencies, and the bus stays busy. A MAC also stops being a user of the
+ * reset line of its PHY.
  * Needs the dependency lock as well as Bus->Lock.
  *
  * @param entry Device that is going away.
