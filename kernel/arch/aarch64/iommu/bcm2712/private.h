@@ -38,13 +38,15 @@ enum BCM2712IommuFoundState {
     BCM2712IommuFoundTranslating
 };
 
-// Lifecycle of hardware programming under Vali.
+// Lifecycle of hardware programming under Vali. Once a unit leaves Read,
+// translation stays on for good.
 enum BCM2712IommuUnitState {
-    BCM2712IommuUnitUnread = 0,
-    BCM2712IommuUnitRead,
-    BCM2712IommuUnitTranslating,
-    BCM2712IommuUnitBlocking,
-    BCM2712IommuUnitRefused
+    BCM2712IommuUnitUnread = 0,  // Start has not run yet.
+    BCM2712IommuUnitRead,        // Start read the registers. Nothing written.
+    BCM2712IommuUnitTranslating, // A space is connected.
+    BCM2712IommuUnitBlocking,    // Translation on, and no connect has finished
+                                 // since the first connect or the last disconnect.
+    BCM2712IommuUnitRefused      // Start refused the unit. Never written.
 };
 
 // Range vs full TLB invalidation mode.
@@ -72,6 +74,10 @@ enum BCM2712ConnectionPhase {
     BCM2712ConnectionDisconnectingTlb,
     BCM2712ConnectionDisconnected
 };
+
+// Number of sticky fault flags in CTRL (PT_INVALID, WRITE_VIOLATION and
+// CAP_EXCEEDED). Each one has a count in FaultLogCounts, see fault.c.
+#define BCM2712_FAULT_KIND_COUNT 3U
 
 typedef struct BCM2712Space BCM2712Space_t;
 
@@ -111,6 +117,7 @@ struct BCM2712IommuUnit {
     enum BCM2712IommuUnitState  HardwareState;
     uint64_t                    PhysicalLimit;
     uint32_t                    PendingFaults;
+    uint64_t                    FaultLogCounts[BCM2712_FAULT_KIND_COUNT];
     uint32_t                    LastFaultCtrl;
     uint32_t                    LastVioAddr;
     uint32_t                    ConsecutiveTimeouts;

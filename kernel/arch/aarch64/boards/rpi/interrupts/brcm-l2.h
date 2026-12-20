@@ -29,10 +29,11 @@
 
 #include <firmware/dt/devicetree.h>
 
-// Lines of one controller. Each line has one bit in every register.
+// Most lines one controller can have. Each line has one bit in every
+// register. A controller with fewer lines reads 0 in mask status for a line
+// it does not have, see PresentLines in brcm-l2.c.
 #define BRCM_L2_LINE_COUNT 32U
-// Selects every line in a mask or clear write, and is the mask status that
-// shows every line masked.
+// Selects every line in a mask or clear write.
 #define BRCM_L2_ALL_LINES  UINT32_MAX
 // Controllers that fit in the cascade table slots (INTERRUPT_CASCADE_BASE),
 // 32 slots each.

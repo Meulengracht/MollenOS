@@ -73,11 +73,13 @@ typedef struct BCM2712IommuDescription {
     BCM2712IommuSibling_t Siblings[BCM2712_IOMMU_MAX_SIBLINGS];
 } BCM2712IommuDescription_t;
 
-// Discovery status for one DT unit node.
+// Discovery status for one DT unit node. Only an Eligible unit is started.
 enum BCM2712IommuNodeStatus {
-    BCM2712IommuNodeEligible,
-    BCM2712IommuNodeSkipped,
-    BCM2712IommuNodeUnsupported
+    BCM2712IommuNodeEligible,    // Exactly one device can use the unit.
+    BCM2712IommuNodeSkipped,     // No device uses the unit, or it is out of scope (iommu5).
+    BCM2712IommuNodeUnsupported, // The unit node or its bus cannot be used.
+    BCM2712IommuNodeManyUsers    // More than one device can use the unit. One unit
+                                 // serves one domain, so none of them gets DMA.
 };
 
 /**

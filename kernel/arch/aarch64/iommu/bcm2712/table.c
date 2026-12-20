@@ -154,15 +154,15 @@ __FlushCacheWithTimeout(
     return OS_EOK;
 }
 
+// Every caller runs after the first connect has turned translation on, so the
+// unit must read back with ENABLE set.
 static oserr_t
 __StartFullTlbClear(
     _In_ BCM2712IommuUnit_t* unit)
 {
-    bool    requireEnabled = unit->HardwareState == BCM2712IommuUnitTranslating ||
-                             unit->HardwareState == BCM2712IommuUnitBlocking;
     oserr_t status;
 
-    status = BCM2712CheckCtrl(unit, requireEnabled, NULL);
+    status = BCM2712CheckCtrl(unit, true, NULL);
     if (status != OS_EOK) {
         return status;
     }
@@ -544,6 +544,66 @@ BCM2712HardwareIDsPrepare(
     return OS_EOK;
 }
 
+// First write to a unit that Start only read. Sets up the unit for the 4 GiB
+// window and turns translation on with the blocking table, which maps
+// nothing. Call with the unit mutex held and HardwareState Read.
+//
+// The unit is off only between the reset write and the enable write at the
+// end, and nothing in between can wait or fail. A unit that is off passes
+// every device address straight to memory, so the design never lets a call
+// return with the unit off (a blocked route never becomes bypass). The shared
+// cache is flushed later, after the space's table is in PT_PA_BASE. If that
+// flush times out, the unit is still translating.
+//
+// Translation is turned on without TLB_CLEAR. The connect steps that follow
+// flush the shared cache and clear the TLB before the connect succeeds.
+static oserr_t
+__EnableWithBlockingTable(
+    _In_ BCM2712IommuUnit_t* unit)
+{
+    uint32_t blockingPpn = (uint32_t)(unit->BlockingTable.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT);
+    uint32_t defaultPpn = (uint32_t)(unit->DefaultPage.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT);
+    uint32_t misc;
+    oserr_t  status;
+
+    // Save fault flags that were set before this write, so the next Poll
+    // reports them. The reset write below clears them in the unit.
+    status = BCM2712CheckCtrl(unit, false, NULL);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Reset: translation off, sticky flags and counters cleared. Then
+    // two-level mode, the 4 GiB window from address 0 with no bypass range,
+    // the blocking table and the default page for refused accesses.
+    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_CTRL, BCM2712_CTRL_RESET);
+    __BCM2712Barrier();
+
+    misc = __BCM2712Read32(unit->Base.Registers, BCM2712_REG_MISC);
+    __BCM2712Write32(
+        unit->Base.Registers,
+        BCM2712_REG_MISC,
+        misc & ~BCM2712_MISC_SINGLE_TABLE
+    );
+    __BCM2712Barrier();
+
+    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_ADDR_CAP, BCM2712_ADDR_CAP_4G);
+    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_BYPASS_START, 0);
+    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_BYPASS_END, 0);
+    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, blockingPpn);
+    __BCM2712Write32(
+        unit->Base.Registers,
+        BCM2712_REG_ILLEGAL_ADR,
+        BCM2712_ILLEGAL_ADR_ENABLE | defaultPpn
+    );
+    __BCM2712Barrier();
+
+    __BCM2712Write32(unit->Base.Registers, BCM2712_REG_CTRL, BCM2712_CTRL_OPERATING);
+    __BCM2712Barrier();
+    unit->HardwareState = BCM2712IommuUnitBlocking;
+    return OS_EOK;
+}
+
 oserr_t
 BCM2712HardwareIDsConnect(
     _In_ void*    spaceContext,
@@ -569,46 +629,20 @@ BCM2712HardwareIDsConnect(
         uint32_t rootPpn = (uint32_t)(space->Table.Root.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT);
 
         if (unit->HardwareState == BCM2712IommuUnitRead) {
-            uint32_t defaultPpn = (uint32_t)(unit->DefaultPage.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT);
-            uint32_t misc;
-
-            // First connection: latch any pre-existing sticky flags, reset unit
-            // into two-level 4 GiB mode without bypass, set PT_PA_BASE and
-            // ILLEGAL_ADR, flush shared cache, then enable with TLB clear.
-            status = BCM2712CheckCtrl(unit, false, NULL);
+            status = __EnableWithBlockingTable(unit);
             if (status != OS_EOK) {
                 return status;
             }
-
-            __BCM2712Write32(unit->Base.Registers, BCM2712_REG_CTRL, BCM2712_CTRL_RESET);
-            __BCM2712Barrier();
-
-            misc = __BCM2712Read32(unit->Base.Registers, BCM2712_REG_MISC);
-            __BCM2712Write32(
-                unit->Base.Registers,
-                BCM2712_REG_MISC,
-                misc & ~BCM2712_MISC_SINGLE_TABLE
-            );
-            __BCM2712Barrier();
-
-            __BCM2712Write32(unit->Base.Registers, BCM2712_REG_ADDR_CAP, BCM2712_ADDR_CAP_4G);
-            __BCM2712Write32(unit->Base.Registers, BCM2712_REG_BYPASS_START, 0);
-            __BCM2712Write32(unit->Base.Registers, BCM2712_REG_BYPASS_END, 0);
-            __BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, rootPpn);
-            __BCM2712Write32(
-                unit->Base.Registers,
-                BCM2712_REG_ILLEGAL_ADR,
-                BCM2712_ILLEGAL_ADR_ENABLE | defaultPpn
-            );
-            __BCM2712Barrier();
-        } else {
-            status = BCM2712CheckCtrl(unit, true, NULL);
-            if (status != OS_EOK) {
-                return status;
-            }
-            __BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, rootPpn);
-            __BCM2712Barrier();
         }
+
+        // From here on translation is on. Every later step only changes which
+        // table the unit walks, so no return below can leave the unit off.
+        status = BCM2712CheckCtrl(unit, true, NULL);
+        if (status != OS_EOK) {
+            return status;
+        }
+        __BCM2712Write32(unit->Base.Registers, BCM2712_REG_PT_PA_BASE, rootPpn);
+        __BCM2712Barrier();
         connection->Phase = BCM2712ConnectionCacheFlush;
     }
 
@@ -661,13 +695,15 @@ BCM2712HardwareIDsDisconnect(
         return OS_EOK;
     }
 
+    // A connection past Prepared has gone through the first connect, which
+    // turned translation on. So the unit must read back with ENABLE set in
+    // every step below, also when the connect itself timed out. Disconnect
+    // ends with translation on and the blocking table, the same state a
+    // failed or unfinished connect leaves once it is disconnected.
     if (connection->Phase <= BCM2712ConnectionConnected) {
         uint32_t blockingPpn = (uint32_t)(unit->BlockingTable.PhysicalAddress >> DMA_IOMMU_PAGE_SHIFT);
-        bool     requireEnabled = unit->HardwareState == BCM2712IommuUnitTranslating ||
-                                  unit->HardwareState == BCM2712IommuUnitBlocking ||
-                                  connection->Phase >= BCM2712ConnectionTlbClearWait;
 
-        status = BCM2712CheckCtrl(unit, requireEnabled, NULL);
+        status = BCM2712CheckCtrl(unit, true, NULL);
         if (status != OS_EOK) {
             return status;
         }
@@ -680,15 +716,12 @@ BCM2712HardwareIDsDisconnect(
     }
 
     if (connection->Phase == BCM2712ConnectionDisconnectingCache) {
-        bool requireEnabled = unit->HardwareState == BCM2712IommuUnitTranslating ||
-                              unit->HardwareState == BCM2712IommuUnitBlocking;
-
         status = __FlushCacheWithTimeout(unit, &deadline);
         if (status != OS_EOK) {
             return status;
         }
 
-        status = BCM2712CheckCtrl(unit, requireEnabled, NULL);
+        status = BCM2712CheckCtrl(unit, true, NULL);
         if (status != OS_EOK) {
             return status;
         }

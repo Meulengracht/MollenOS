@@ -89,6 +89,10 @@ struct __BrcmL2Controller {
     // Table slot of line 0, which is also its system line. Line n uses
     // FirstSlot + n.
     uint32_t                        FirstSlot;
+    // One bit per line the controller has, read from mask status after the
+    // start masked every line. A line the block does not have reads 0 there
+    // and ignores writes. Set once at start, then only read.
+    uint32_t                        PresentLines;
     // Makes a change of EnabledLines and the matching mask write one step,
     // and the check and unmask after a handler of the level flow another.
     // Without it, a disable on another CPU could be undone by that unmask.
@@ -196,10 +200,12 @@ __BrcmL2Interrupt(
     (void)functions;
 
     // A masked line can still be pending. Leave it alone until its owner
-    // enables it again.
+    // enables it again. A line the controller does not have reads 0 in mask
+    // status, so it would look unmasked. It can't be reserved and has no
+    // handler, so a status bit for it is dropped here.
     status = __BrcmL2Read(controller, BRCM_L2_STATUS);
     mask = __BrcmL2Read(controller, controller->Layout->MaskStatus);
-    pending = status & ~mask;
+    pending = status & ~mask & controller->PresentLines;
     if (pending == 0) {
         __BrcmL2ReportEmpty(controller, status, mask);
         return IRQSTATUS_NOT_HANDLED;
@@ -234,6 +240,15 @@ __BrcmL2Resolve(
 
     if (line < 0 || line >= (int)BRCM_L2_LINE_COUNT) {
         ERROR("BRCM L2 %u: line %d does not exist", controller->Phandle, line);
+        return OS_EINVALPARAMS;
+    }
+
+    // A driver's request for a line reaches the controller here first. A
+    // line the controller does not have can't be masked, so it is refused
+    // before it gets a slot. Enable and release only see lines that passed.
+    if (!(controller->PresentLines & (1U << line))) {
+        ERROR("BRCM L2 %u: line %d is not one of the controller's lines (lines 0x%08x)",
+              controller->Phandle, line, controller->PresentLines);
         return OS_EINVALPARAMS;
     }
 
@@ -295,7 +310,22 @@ static const struct InterruptCascadeOperations g_brcmL2Operations = {
     .Release = __BrcmL2Release
 };
 
-// Masks every line and checks that the mask status shows it. Returns the mask
+// Counts the set bits of a line set. Used for the start line only.
+static uint32_t
+__BrcmL2CountLines(
+    _In_ uint32_t lines)
+{
+    uint32_t count = 0;
+
+    while (lines != 0) {
+        lines &= lines - 1;
+        count++;
+    }
+    return count;
+}
+
+// Masks every line, clears the pending ones, and reads mask status back to
+// learn which lines the controller has (PresentLines). Returns the mask
 // status found before, which is what the firmware left.
 static oserr_t
 __BrcmL2MaskAll(
@@ -314,14 +344,20 @@ __BrcmL2MaskAll(
         __BrcmL2Write(controller, controller->Layout->Clear, BRCM_L2_ALL_LINES);
     }
 
-    // The parent is enabled next. Without every line masked, a line with no
-    // handler could raise it.
+    // Not every controller has 32 lines. A line the block does not have
+    // reads 0 in mask status and ignores the write, so the read now shows
+    // the lines it has, and each of them is masked. The boards of
+    // 2026-12-19 read 0xfff, 0xffff, 0x7fffff, 0xf, 0x3 and 0xffffffff.
+    // Linux reads nothing back. The read stays as a check that the block
+    // answers: when no line took the mask, this is not the block the tree
+    // names or the writes do not land, and the parent must not be enabled.
     mask = __BrcmL2Read(controller, controller->Layout->MaskStatus);
-    if (mask != BRCM_L2_ALL_LINES) {
-        WARNING("BRCM L2 %s: refused, mask status reads 0x%08x after masking every line (0x%08x before)",
-                name, mask, *firmwareMaskOut);
+    if (mask == 0) {
+        WARNING("BRCM L2 %s: refused, no line reads masked after masking every line (mask status 0x%08x before)",
+                name, *firmwareMaskOut);
         return OS_EUNKNOWN;
     }
+    controller->PresentLines = mask;
     return OS_EOK;
 }
 
@@ -415,11 +451,12 @@ __BrcmL2Start(
     }
 
     DEBUG("BRCM L2 %s: started, phandle %u, address 0x%llx, parent interrupt %u (%s), layout %s, flow %s, "
-          "first slot %u, mask status at start 0x%08x",
+          "first slot %u, lines 0x%08x (%u), mask status at start 0x%08x",
           description->Node->Name, description->Phandle, description->RegisterBase,
           description->ParentInterrupt,
           (description->ParentFlags & INTERRUPT_ACPICONFORM_TRIGGERMODE) ? "level high" : "rising edge",
-          controller->Layout->Name, g_brcmL2FlowNames[controller->Flow], firstSlot, firmwareMask);
+          controller->Layout->Name, g_brcmL2FlowNames[controller->Flow], firstSlot,
+          controller->PresentLines, __BrcmL2CountLines(controller->PresentLines), firmwareMask);
     return OS_EOK;
 
 disable:

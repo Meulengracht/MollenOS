@@ -329,6 +329,40 @@ __WindowOverlapsAny(
     return false;
 }
 
+// The enabled devices with a usable route to one unit, counted during pass 3.
+// The first two are kept by node so the log line can name them.
+typedef struct __BCM2712UnitUsers {
+    uint32_t                Count;
+    const DeviceTreeNode_t* First;
+    const DeviceTreeNode_t* Second;
+} __BCM2712UnitUsers_t;
+
+static void
+__AddUnitUser(
+    _InOut_ __BCM2712UnitUsers_t*  users,
+    _In_    const DeviceTreeNode_t* device)
+{
+    if (users->Count == 0) {
+        users->First = device;
+    } else if (users->Count == 1U) {
+        users->Second = device;
+    }
+    users->Count++;
+}
+
+// One line for a unit that is not started because more than one device can
+// use it. It names the unit, its first two users and how many there are.
+static void
+__LogManyUsers(
+    _In_ const DeviceTreeNode_t*     unitNode,
+    _In_ const __BCM2712UnitUsers_t* users)
+{
+    WARNING("BCM2712 DT: IOMMU %s is not started, it has %u users (%s, %s%s). One unit serves one "
+            "domain, so these devices get no DMA",
+            unitNode->Name, users->Count, users->First->Name, users->Second->Name,
+            users->Count > 2U ? " and more" : "");
+}
+
 oserr_t
 BCM2712IommuDiscoverTree(
     _In_  const DeviceTree_t*      tree,
@@ -336,7 +370,7 @@ BCM2712IommuDiscoverTree(
 {
     const DeviceTreeNode_t* cacheNodes[BCM2712_IOMMU_MAX_CACHES] = { 0 };
     const DeviceTreeNode_t* unitNodes[BCM2712_IOMMU_MAX_UNITS] = { 0 };
-    bool                    unitHasConsumer[BCM2712_IOMMU_MAX_UNITS] = { 0 };
+    __BCM2712UnitUsers_t    unitUsers[BCM2712_IOMMU_MAX_UNITS] = { 0 };
     const DeviceTreeNode_t* node;
 
     if (tree == NULL || tree->Root == NULL || discoveryOut == NULL) {
@@ -520,14 +554,26 @@ BCM2712IommuDiscoverTree(
 
         if (routeStatus == OS_EOK &&
             discoveryOut->Units[unitIndex].Status == BCM2712IommuNodeEligible) {
-            unitHasConsumer[unitIndex] = true;
+            __AddUnitUser(&unitUsers[unitIndex], node);
         }
     }
 
-    // Do not start eligible units that have no valid consumer devices.
+    // Start a unit only when exactly one device can use it. A unit with no
+    // user is never touched (design section 6.5, step 4). A unit has one page
+    // table and one hardware ID, so it serves one domain (section 6.4), and
+    // deviced creates one domain per device. A unit with more users (iommu2
+    // in the shipped trees) waits for shared domains (section 15). Its users
+    // get OS_ENOTSUPPORTED below, and deviced publishes them without DMA.
     for (uint32_t i = 0; i < discoveryOut->UnitCount; i++) {
-        if (discoveryOut->Units[i].Status == BCM2712IommuNodeEligible && !unitHasConsumer[i]) {
+        if (discoveryOut->Units[i].Status != BCM2712IommuNodeEligible) {
+            continue;
+        }
+
+        if (unitUsers[i].Count == 0) {
             discoveryOut->Units[i].Status = BCM2712IommuNodeSkipped;
+        } else if (unitUsers[i].Count > 1U) {
+            __LogManyUsers(unitNodes[i], &unitUsers[i]);
+            discoveryOut->Units[i].Status = BCM2712IommuNodeManyUsers;
         }
     }
 

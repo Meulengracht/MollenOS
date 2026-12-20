@@ -79,9 +79,9 @@ BCM2712IommuCacheReadCtrl(
         return OS_ENOTSUPPORTED;
     }
 
-    SpinlockAcquireIrq(&cache->Lock);
+    SpinlockAcquire(&cache->Lock);
     value = __BCM2712CacheRead32(cache->Registers, BCM2712_CACHE_REG_CTRL);
-    SpinlockReleaseIrq(&cache->Lock);
+    SpinlockRelease(&cache->Lock);
 
     if (value == UINT32_MAX) {
         WARNING("BCM2712IommuCacheReadCtrl: cache at 0x%llx read all ones",
@@ -111,7 +111,14 @@ BCM2712IommuCacheFlush(
 
     // Multiple IOMMU units share one iommuc control word, so serialize flushes.
     // Writing ENABLE | FLUSH turns the cache on if it was idle and drops stale entries.
-    SpinlockAcquireIrq(&cache->Lock);
+    //
+    // The wait below can last until the caller's deadline, up to
+    // DMA_IOMMU_WAIT_MAX_NS (100 ms), so it must not run with interrupts off.
+    // Every caller holds its unit's mutex, so this never runs in interrupt
+    // context and no interrupt handler takes this lock. The plain spinlock is
+    // only needed between units that share the cache, and the holder never
+    // sleeps while it holds it.
+    SpinlockAcquire(&cache->Lock);
     __BCM2712CacheWrite32(
         cache->Registers,
         BCM2712_CACHE_REG_CTRL,
@@ -131,6 +138,6 @@ BCM2712IommuCacheFlush(
             break;
         }
     }
-    SpinlockReleaseIrq(&cache->Lock);
+    SpinlockRelease(&cache->Lock);
     return status;
 }

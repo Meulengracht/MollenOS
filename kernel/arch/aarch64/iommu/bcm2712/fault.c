@@ -24,13 +24,60 @@
 typedef struct __BCM2712FaultBit {
     uint32_t               Bit;
     enum DMAIOMMUFaultKind Kind;
+    const char*            Name;
 } __BCM2712FaultBit_t;
 
 static const __BCM2712FaultBit_t g_faultBits[] = {
-    { BCM2712_CTRL_PT_INVALID,      DMAIOMMUFaultNoMapping },
-    { BCM2712_CTRL_WRITE_VIOLATION, DMAIOMMUFaultPermission },
-    { BCM2712_CTRL_CAP_EXCEEDED,    DMAIOMMUFaultAddressRange }
+    { BCM2712_CTRL_PT_INVALID,      DMAIOMMUFaultNoMapping,    "PT_INVALID" },
+    { BCM2712_CTRL_WRITE_VIOLATION, DMAIOMMUFaultPermission,   "WRITE_VIOLATION" },
+    { BCM2712_CTRL_CAP_EXCEEDED,    DMAIOMMUFaultAddressRange, "CAP_EXCEEDED" }
 };
+
+_Static_assert(sizeof(g_faultBits) / sizeof(g_faultBits[0]) == BCM2712_FAULT_KIND_COUNT,
+               "every sticky fault flag needs a log count");
+
+// Adds one to the count of each fault kind in newFaults and logs a kind when
+// its new count is a power of two (1, 2, 4, 8 and so on). That is the same
+// rule DMAManagerReportFault uses for the faults of a domain. A count stops
+// at UINT64_MAX.
+//
+// A fault kind is counted once each time its flag is newly saved, which is at
+// most once per Poll, because only Poll clears PendingFaults. So the first
+// fault of each kind is always logged with its VIO_ADDR, and a device that
+// keeps faulting gives a line each time its count doubles. After translation
+// turns on, the scaler keeps reading the firmware's framebuffer, which has no
+// mapping, until the display module takes over (design section 5.4). Without
+// this limit that gives a line every 100 ms.
+// The count is in the line, so the number of faults that were only counted
+// can still be worked out.
+static void
+__LogNewFaults(
+    _In_ BCM2712IommuUnit_t* unit,
+    _In_ uint32_t            newFaults,
+    _In_ uint32_t            ctrl,
+    _In_ uint32_t            vioAddr)
+{
+    for (uint32_t i = 0; i < BCM2712_FAULT_KIND_COUNT; i++) {
+        uint64_t count;
+
+        if ((newFaults & g_faultBits[i].Bit) == 0) {
+            continue;
+        }
+
+        if (unit->FaultLogCounts[i] != UINT64_MAX) {
+            unit->FaultLogCounts[i]++;
+        }
+
+        count = unit->FaultLogCounts[i];
+        if ((count & (count - 1)) != 0) {
+            continue;
+        }
+
+        WARNING("BCM2712CheckCtrl: unit 0x%llx latched %s fault %llu of this unit (CTRL=0x%x VIO_ADDR=0x%x)",
+                (unsigned long long)unit->Description.RegisterBase, g_faultBits[i].Name,
+                (unsigned long long)count, ctrl, vioAddr);
+    }
+}
 
 oserr_t
 BCM2712CheckCtrl(
@@ -40,6 +87,7 @@ BCM2712CheckCtrl(
 {
     uint32_t ctrl;
     uint32_t sticky;
+    uint32_t newFaults;
     uint32_t vioAddr;
 
     if (ctrlOut != NULL) {
@@ -65,9 +113,9 @@ BCM2712CheckCtrl(
     sticky = ctrl & BCM2712_CTRL_STICKY_FAULTS;
     if (sticky != 0) {
         vioAddr = __BCM2712Read32(unit->Base.Registers, BCM2712_REG_VIO_ADDR);
-        if ((sticky & ~unit->PendingFaults) != 0) {
-            WARNING("BCM2712CheckCtrl: unit 0x%llx latched fault CTRL=0x%x VIO_ADDR=0x%x",
-                    (unsigned long long)unit->Description.RegisterBase, ctrl, vioAddr);
+        newFaults = sticky & ~unit->PendingFaults;
+        if (newFaults != 0) {
+            __LogNewFaults(unit, newFaults, ctrl, vioAddr);
         }
         unit->PendingFaults |= sticky;
         unit->LastFaultCtrl = ctrl;
