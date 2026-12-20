@@ -1,16 +1,28 @@
 # Standard configuration file for drivers in the OS
 driver:
   # The register blocks of the Broadcom SoC of the Raspberry Pi 4 and 5
-  # (BCM2711, BCM2712). Today these are the Broadcom STB GPIO blocks gio and
-  # gio_aon of the BCM2712 (Raspberry Pi 5, Compute Module 5). The driver
-  # offers their lines to deviced, which drives them for regulators such as
-  # the SD card supply.
+  # (BCM2711, BCM2712). deviced registers each block as a device of its own.
+  # The driver serves:
+  # - the Broadcom STB GPIO blocks gio and gio_aon of the BCM2712 (Raspberry
+  #   Pi 5, Compute Module 5). It offers their lines to deviced, which drives
+  #   them for regulators such as the SD card supply.
+  # - the HDMI dvp block of the BCM2711 and BCM2712. It offers its six reset
+  #   lines and its two clock gates to deviced, which switches them for the
+  #   HDMI devices.
+  # - the power management (pm) block of the BCM2711 and BCM2712. It offers
+  #   the V3D power domain and the V3D reset to deviced, which switches them
+  #   for the GPU.
   compatibles:
     - brcm,brcmstb-gpio
+    - brcm,brcm2711-dvp
+    - brcm,bcm2711-pm
+    - brcm,bcm2712-pm
 
-  # Access the GPIO registers.
+  # Access the GPIO, dvp and pm registers.
   capabilities:
     - deviceio-access
 
-  # No controller-compatibles: each block has "gpio-controller" in its own
-  # node, so deviced uses that node as the GPIO controller.
+  # No controller-compatibles: each GPIO block has "gpio-controller" in its
+  # own node, the dvp node has "#reset-cells" and "#clock-cells" itself, and
+  # the pm node has "#power-domain-cells" and "#reset-cells" itself, so
+  # deviced uses the node of each block as the controller.

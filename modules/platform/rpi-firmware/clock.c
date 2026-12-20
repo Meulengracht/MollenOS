@@ -241,13 +241,5 @@ RpiClockSetMinRate(
     usched_mtx_lock(&firmware->CallLock);
     oserr = __SetMinRate(firmware, clock, (uint32_t)minimum, rateOut);
     usched_mtx_unlock(&firmware->CallLock);
-    {
-        // TEMPORARY board capture (run 4 of 2026-12-20), not part of the driver.
-        bool    enabled = false;
-        oserr_t stateStatus = RpiClockGetEnabled(firmware, clock, &enabled);
-
-        NOTICE("snap [rate request] firmware clock %u: %s (status %u) after a minimum of %llu Hz (status %u)",
-            clock, enabled ? "on" : "off", stateStatus, (unsigned long long)minimum, oserr);
-    }
     return oserr;
 }

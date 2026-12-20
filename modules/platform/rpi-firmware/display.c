@@ -60,28 +60,6 @@ __DisplayStopAccepted(
     }
 }
 
-// TEMPORARY board capture (run 4 of 2026-12-20), not part of the driver.
-// Logs whether firmware clocks 4 (core), 13 (HDMI) and 14 (pixel BVB) are on
-// and their rates.
-static void
-__CaptureClocks(
-    _In_ RpiFirmware_t* firmware,
-    _In_ const char*    label)
-{
-    static const uint32_t clocks[] = { 4U, 13U, 14U };
-
-    for (uint32_t i = 0; i < 3U; i++) {
-        bool     enabled = false;
-        uint64_t rate = 0;
-        oserr_t  stateStatus = RpiClockGetEnabled(firmware, clocks[i], &enabled);
-        oserr_t  rateStatus = RpiClockGetRate(firmware, clocks[i], &rate);
-
-        NOTICE("snap [%s] firmware clock %u: %s (status %u), %llu Hz (status %u)",
-            label, clocks[i], enabled ? "on" : "off", stateStatus,
-            (unsigned long long)rate, rateStatus);
-    }
-}
-
 oserr_t
 RpiFirmwareStopDisplay(
     _In_ RpiFirmware_t* firmware)
@@ -104,7 +82,6 @@ RpiFirmwareStopDisplay(
     // mailbox.h). CallLock stays held for the whole wait, so other GPIO and
     // clock requests wait behind it. The time is taken after the lock, so
     // the NOTICE line below shows how long the firmware itself took.
-    __CaptureClocks(firmware, "firmware live");
     usched_mtx_lock(&firmware->CallLock);
     startUs = DDKGetTimeUs(OSTimeSource_MONOTONIC);
     oserr = RpiPropertyCall(
@@ -136,6 +113,5 @@ RpiFirmwareStopDisplay(
         }
     }
     usched_mtx_unlock(&firmware->CallLock);
-    __CaptureClocks(firmware, "after firmware stop");
     return oserr;
 }
