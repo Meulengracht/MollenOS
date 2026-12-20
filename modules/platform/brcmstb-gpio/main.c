@@ -23,12 +23,13 @@
  * the answer. A block that is unknown or does not serve gives OS_ENOENT.
  *
  * deviced waits for each answer with its platform bus lock held, so the GPIO
- * handlers must never call deviced. They reach only g_serviceLock of
- * device.c, the mapped registers (DeviceIoRead and DeviceIoWrite are plain
+ * handlers must never call deviced. They reach only the service lock of the
+ * shared controller host, the mapped registers (DeviceIoRead and DeviceIoWrite are plain
  * loads and stores), logging, and the gracht answer, which is sent without
  * waiting.
  */
 
+#include <controller-host.h>
 #include <ddk/devices/device.h>
 #include <ddk/utils.h>
 #include <ioset.h>
@@ -38,23 +39,14 @@
 
 #include "device.h"
 
-extern gracht_server_t* __crt_get_module_server(void);
-
 oserr_t
 OnLoad(void)
 {
-    int result;
-
     GioDeviceInitialize();
 
     // deviced registers and unregisters devices through the driver
     // protocol. The gpio contract follows once a block is set up.
-    result = gracht_server_register_protocol(__crt_get_module_server(), &ctt_driver_server_protocol);
-    if (result) {
-        ERROR("BRCMSTB-GPIO: registering the driver protocol failed: %i", result);
-        return OS_EUNKNOWN;
-    }
-    return OS_EOK;
+    return PlatformControllerRegisterDriverProtocol("BRCMSTB-GPIO", &ctt_driver_server_protocol);
 }
 
 void
@@ -208,4 +200,52 @@ ctt_gpio_get_value_invocation(
 
     result = ctt_gpio_get_value_response(message, oserr, value);
     __LogUnsentAnswer(deviceId, "GPIO read", result);
+}
+
+// The STB GPIO blocks are described by the Device Tree and the driver
+// uses no interrupts, so deviced never routes a pin through it. The three
+// interrupt calls of the contract answer OS_ENOTSUPPORTED.
+void
+ctt_gpio_interrupt_route_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         pin,
+    _In_ const uint32_t         flags)
+{
+    int result;
+    (void)pin;
+    (void)flags;
+
+    result = ctt_gpio_interrupt_route_response(message, OS_ENOTSUPPORTED, CTT_GPIO_ROUTE_DIRECT, 0);
+    __LogUnsentAnswer(deviceId, "GPIO interrupt route", result);
+}
+
+void
+ctt_gpio_interrupt_connect_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         pin,
+    _In_ const uint32_t         flags,
+    _In_ const uint32_t         line)
+{
+    int result;
+    (void)pin;
+    (void)flags;
+    (void)line;
+
+    result = ctt_gpio_interrupt_connect_response(message, OS_ENOTSUPPORTED);
+    __LogUnsentAnswer(deviceId, "GPIO interrupt connect", result);
+}
+
+void
+ctt_gpio_interrupt_disconnect_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         pin)
+{
+    int result;
+    (void)pin;
+
+    result = ctt_gpio_interrupt_disconnect_response(message, OS_ENOTSUPPORTED);
+    __LogUnsentAnswer(deviceId, "GPIO interrupt disconnect", result);
 }

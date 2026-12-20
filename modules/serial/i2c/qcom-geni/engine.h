@@ -167,7 +167,8 @@ enum GeniMessageResult {
 /**
  * @brief One message of Length bytes. A write sends Source, a read fills
  * Target. Moved counts the bytes moved through the FIFO so far. BusLength is
- * SE_GENI_M_GP_LENGTH after a NACK on a written byte.
+ * SE_GENI_M_GP_LENGTH after a NACK on a written byte. Reasons gathers the
+ * GENI_M_FAILURE_REASONS events seen since the command started.
  */
 typedef struct GeniMessage {
     enum GeniMessageKind   Kind;
@@ -176,6 +177,7 @@ typedef struct GeniMessage {
     uint32_t               Length;
     uint32_t               Moved;
     uint32_t               BusLength;
+    uint32_t               Reasons;
     enum GeniMessageState  State;
     enum GeniMessageResult Result;
 } GeniMessage_t;

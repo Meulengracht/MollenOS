@@ -247,6 +247,7 @@ GeniEngineStart(
 
     message->Moved = 0;
     message->BusLength = 0;
+    message->Reasons = 0;
     message->Result = GENI_RESULT_SUCCESS;
     message->State = GENI_MESSAGE_IDLE;
 
@@ -378,15 +379,22 @@ __DrainRx(
 // known reason. Here both are a bus error, so a failed command never reads as
 // a success. On an error the TX watermark goes off, as in Linux's error
 // branch, so no more bytes are asked for.
+//
+// The reason events are not turned on, but an event that is (a watermark)
+// can bring the status in before CMD_FAILURE is set, and the fast handler
+// clears all it took. So the reasons are gathered over the command and read
+// together with CMD_FAILURE.
 static void
 __NoteFailure(
     _InOut_ GeniEngine_t*  engine,
     _InOut_ GeniMessage_t* message,
     _In_    uint32_t       events)
 {
+    message->Reasons |= events & GENI_M_FAILURE_REASONS;
     if (!(events & GENI_M_CMD_FAILURE) || message->Result != GENI_RESULT_SUCCESS) {
         return;
     }
+    events |= message->Reasons;
 
     if (events & GENI_M_GP_IRQ_1) {
         message->BusLength = __Read(engine, SE_GENI_M_GP_LENGTH);

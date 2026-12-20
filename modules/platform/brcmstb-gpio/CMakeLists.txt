@@ -32,4 +32,5 @@ add_module_target(brcmstb-gpio ""
     main.c
 )
 add_dependencies(brcmstb-gpio contract_servers)
+target_link_libraries(brcmstb-gpio PRIVATE platform-common)
 deploy_file_to_initrd(brcmstb-gpio "modules" brcmstb-gpio.yaml)

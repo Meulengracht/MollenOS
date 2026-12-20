@@ -19,7 +19,7 @@ The manifest `brcmstb-gpio.yaml` matches the compatible and asks only for
 | File | Job |
 | --- | --- |
 | `main.c` | Module entry points, the driver contract handlers, and the three GPIO requests from deviced, each run under the service lock. |
-| `device.c`, `device.h` | Device list, serving state, setup and teardown order, controller enable and disable, and the service lock. |
+| `device.c`, `device.h` | GPIO-specific setup, range check, restore, and logging callbacks for the shared controller host in `modules/platform/common/controller-host.c`. |
 | `gio.c`, `gio.h` | The bank layout from the firmware node, and the line requests on the registers. |
 
 ## Registers
@@ -93,11 +93,13 @@ Each step runs once. A failed step keeps the block on the list, and the next
 unregistration starts at that step. There is no cleanup job as in the
 firmware driver, because deviced asks again when it removes the device.
 
-Locks: `g_lock` serializes registration, teardown and unload, which call
-deviced. `g_serviceLock` protects the device list and the serving state. A
-GPIO request holds it while it runs, so two requests never change a register
-at the same time. It is never held across a call to deviced, since deviced may
-send a request while it handles one of the driver's calls.
+The shared host (`modules/platform/common/controller-host.c`) runs this order
+and manages the device list, the protocol registration, and the two locks.
+`Lock` serializes registration, teardown and unload, which call deviced.
+`ServiceLock` protects the device list and the serving state. A GPIO request
+holds it while it runs, so two requests never change a register at the same
+time. It is never held across a call to deviced, since deviced may send a
+request while it handles one of the driver's calls.
 
 ## Logging
 

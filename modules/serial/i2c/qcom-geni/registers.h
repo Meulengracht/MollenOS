@@ -163,6 +163,8 @@
 // an abort, and the FIFO events. The general purpose events (GP_IRQ_0 to 5)
 // are not turned on. Like Linux, the driver reads them from the status only
 // when CMD_FAILURE is set, to tell why the command failed.
+#define GENI_M_FAILURE_REASONS (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_GP_IRQ_0 | GENI_M_GP_IRQ_1 | \
+                                GENI_M_GP_IRQ_2 | GENI_M_GP_IRQ_3 | GENI_M_GP_IRQ_4 | GENI_M_GP_IRQ_5)
 #define GENI_M_WATERMARKS (GENI_M_RX_FIFO_WATERMARK | GENI_M_TX_FIFO_WATERMARK)
 #define GENI_M_EVENTS (GENI_M_CMD_DONE | GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | \
                        GENI_M_CMD_CANCEL_DONE | GENI_M_CMD_ABORT_DONE | GENI_M_RX_FIFO_WATERMARK | \

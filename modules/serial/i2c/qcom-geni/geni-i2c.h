@@ -108,6 +108,16 @@ enum GeniEngineState {
 };
 
 /**
+ * @brief Whether a job tears the controller down. Only one may: a second
+ * teardown that comes while the first waits or gives resources back is
+ * refused.
+ */
+enum GeniTeardownState {
+    GENI_TEARDOWN_NONE,
+    GENI_TEARDOWN_RUNNING
+};
+
+/**
  * @brief Whether a transfer holds the bus of a controller.
  */
 enum GeniBusState {
@@ -133,7 +143,8 @@ enum GeniBusState {
  * Activities counts the jobs that use the controller: the start, the
  * transfers inside the driver and the interrupt setup job. Waiting counts the
  * transfers that wait for the bus. EventDescriptor is the interrupt's event
- * descriptor for the event work, or -1. TeardownPass marks the controllers
+ * descriptor for the event work, or -1. Teardown says whether a job tears the
+ * controller down. TeardownPass marks the controllers
  * GeniControllersReleaseAll has tried. Changed is signaled whenever the
  * state, the bus, a message or an activity changes. Logged holds
  * GENI_LOGGED_* bits.
@@ -149,6 +160,7 @@ typedef struct GeniController {
     uint32_t                 Activities;
     uint32_t                 Waiting;
     int                      EventDescriptor;
+    enum GeniTeardownState   Teardown;
     uint32_t                 TeardownPass;
     uint32_t                 Logged;
     DeviceIo_t               Registers;
@@ -198,7 +210,8 @@ GeniControllerRegister(
  * @brief Stop a controller and free it. A running transfer is stopped on the
  * bus and answered with OS_ECANCELLED. The teardown waits a bounded time for
  * the jobs that use the controller.
- * @return OS_EOK, OS_ENOENT for an unknown device, OS_ETIMEOUT when a job
+ * @return OS_EOK, OS_ENOENT for an unknown device, OS_EBUSY while another
+ *         job tears it down, OS_ETIMEOUT when a job
  *         still used the controller after the time limit, or the error of
  *         the teardown step that failed. In both last cases the controller
  *         stays listed with what it holds, and a later call goes on.

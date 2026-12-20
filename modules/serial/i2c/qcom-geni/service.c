@@ -25,6 +25,7 @@
 #include <ddk/utils.h>
 #include <gracht/server.h>
 #include <os/convert/grants.h>
+#include <stdatomic.h>
 
 #include <ctt_i2c_service_server.h>
 
@@ -38,14 +39,18 @@ extern gracht_server_t* __crt_get_module_server(void);
 #define __ADDRESS_FIRST 0x08U
 #define __ADDRESS_LAST  0x77U
 
+// Lines that could repeat with every call are logged once for the module.
 // A client that hands over a buffer the driver can't map would do so on
-// every call, so only the first failure is logged.
-enum __MapFailureLog {
-    __MAP_FAILURE_NOT_LOGGED = 0,
-    __MAP_FAILURE_LOGGED
+// every call. An answer can't be sent to a client that stopped waiting,
+// which happens in normal use. Calls run as jobs of their own, so the marks
+// are atomic.
+enum __OnceLog {
+    __ONCE_NOT_LOGGED = 0,
+    __ONCE_LOGGED
 };
 
-static enum __MapFailureLog g_mapLog = __MAP_FAILURE_NOT_LOGGED;
+static _Atomic(enum __OnceLog) g_mapLog = __ONCE_NOT_LOGGED;
+static _Atomic(enum __OnceLog) g_answerLog = __ONCE_NOT_LOGGED;
 
 static enum ctt_i2c_status
 __ToContractStatus(
@@ -122,10 +127,9 @@ ctt_i2c_transfer_invocation(
     status = __CheckCall(address, writeData_count, readLength);
     if (status == OS_EOK && readLength != 0) {
         status = __MapReadBuffer(readBuffer, readLength, &mapping);
-        if (status != OS_EOK && g_mapLog == __MAP_FAILURE_NOT_LOGGED) {
+        if (status != OS_EOK && atomic_exchange(&g_mapLog, __ONCE_LOGGED) == __ONCE_NOT_LOGGED) {
             ERROR("geni-i2c %u: mapping the client's read buffer failed (%u), later failures are not logged",
                   deviceId, status);
-            g_mapLog = __MAP_FAILURE_LOGGED;
         }
     }
 
@@ -151,8 +155,9 @@ ctt_i2c_transfer_invocation(
         transfer.Written,
         transfer.Read
     );
-    if (result) {
-        ERROR("geni-i2c %u: sending the transfer answer failed: %i", deviceId, result);
+    if (result && atomic_exchange(&g_answerLog, __ONCE_LOGGED) == __ONCE_NOT_LOGGED) {
+        ERROR("geni-i2c %u: sending the transfer answer failed (%i), later failures are not logged",
+              deviceId, result);
     }
 }
 

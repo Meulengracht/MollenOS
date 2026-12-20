@@ -314,6 +314,12 @@ __ReleaseInterrupt(
         return status;
     }
 
+    // The descriptor is closed, and a new controller may get its number. A
+    // controller that a later step keeps listed must not take its events.
+    usched_mtx_lock(&g_lock);
+    controller->EventDescriptor = -1;
+    usched_mtx_unlock(&g_lock);
+
     if (__EngineWasSetUp(controller)) {
         status = GeniEngineRestore(&controller->Engine);
         if (status != OS_EOK) {
@@ -483,9 +489,15 @@ __TeardownController(
 {
     oserr_t status;
 
+    if (controller->Teardown == GENI_TEARDOWN_RUNNING) {
+        return OS_EBUSY;
+    }
+    controller->Teardown = GENI_TEARDOWN_RUNNING;
+
     if (controller->State != GENI_CONTROLLER_RELEASING) {
         status = __StopActivities(controller);
         if (status != OS_EOK) {
+            controller->Teardown = GENI_TEARDOWN_NONE;
             return status;
         }
     }
@@ -496,6 +508,7 @@ __TeardownController(
     status = __ReleaseResources(controller);
     usched_mtx_lock(&g_lock);
     if (status != OS_EOK) {
+        controller->Teardown = GENI_TEARDOWN_NONE;
         return status;
     }
 
@@ -566,11 +579,16 @@ __StopMessage(
 
 // Whether a message needs its command stopped. A command that still
 // runs (a timeout, or a stop of the controller), and one that ended with an
-// error, except a NACK on the address, after which the engine is idle.
+// error, except a NACK on the address, after which the engine is idle. This
+// is the rule of Linux's geni_i2c_rx_one_msg and geni_i2c_tx_one_msg. A
+// message whose command was never written has nothing to stop.
 static bool
 __CommandNeedsStop(
     _In_ const GeniMessage_t* message)
 {
+    if (message->State == GENI_MESSAGE_IDLE) {
+        return false;
+    }
     if (message->State == GENI_MESSAGE_RUNNING) {
         return true;
     }
@@ -870,8 +888,10 @@ __CountMessage(
 
 // Runs the messages of a transfer in order. The read follows the write with
 // a repeated START, as the write keeps the bus. A failed message ends the
-// transfer, and so does a stop of the controller between the messages. The
-// caller holds the bus.
+// transfer. A stop of the controller that comes after the write still starts
+// the read: the write ended without a STOP, and only a command ends the
+// transaction on the bus. __WaitMessage sees the stop at once, and the cancel
+// of the read sends the STOP. The caller holds the bus.
 static oserr_t
 __RunTransfer(
     _InOut_ GeniController_t* controller,
@@ -896,11 +916,6 @@ __RunTransfer(
     }
 
     for (i = 0; i < count; i++) {
-        if (controller->State != GENI_CONTROLLER_READY) {
-            status = OS_ECANCELLED;
-            break;
-        }
-
         status = __RunMessage(controller, &messages[i], transfer->Address,
                               i + 1 < count ? GENI_BUS_KEEP : GENI_BUS_STOP);
         __CountMessage(transfer, &messages[i]);
@@ -1053,9 +1068,10 @@ GeniControllerRegister(
     }
     __EndActivity(controller);
 
-    // A failed start gives back what it took. A teardown that came during
-    // the start does that itself.
-    if (status != OS_EOK && controller->State == GENI_CONTROLLER_STOPPING && controller->Activities == 0) {
+    // A failed start gives back what it took. The teardown waits for a job
+    // that still waits for the start (GeniControllerWaitReady), and refuses
+    // when a teardown that came during the start runs already.
+    if (status != OS_EOK) {
         (void)__TeardownController(controller);
     }
     usched_mtx_unlock(&g_lock);
@@ -1113,9 +1129,14 @@ GeniControllersHandleEvent(
 {
     element_t* element;
     uint32_t   events;
+    oserr_t    status = OS_ENOENT;
 
     // By the time a queued event is handled, its controller may be gone or
-    // its descriptor closed. Such an event is not ours any more.
+    // its descriptor closed. Such an event is not ours any more. A
+    // controller whose teardown removes the interrupt, without g_lock, still
+    // has the descriptor: the event is ours, but its descriptor is left
+    // alone. A working controller with the same descriptor number comes
+    // first.
     usched_mtx_lock(&g_lock);
     _foreach(element, &g_controllers) {
         GeniController_t* controller = element->value;
@@ -1124,11 +1145,9 @@ GeniControllersHandleEvent(
             continue;
         }
 
-        // The teardown job removes the interrupt without g_lock. The event
-        // is ours, but its descriptor is left alone.
         if (controller->State == GENI_CONTROLLER_RELEASING) {
-            usched_mtx_unlock(&g_lock);
-            return OS_EOK;
+            status = OS_EOK;
+            continue;
         }
 
         events = GeniInterruptTakeEvents(&controller->Interrupt, controller->DeviceId);
@@ -1141,7 +1160,7 @@ GeniControllersHandleEvent(
         return OS_EOK;
     }
     usched_mtx_unlock(&g_lock);
-    return OS_ENOENT;
+    return status;
 }
 
 bool
