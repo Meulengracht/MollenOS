@@ -1,0 +1,20 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Blocks of the RP1 I/O chip of the Raspberry Pi 5 and the Compute Module
+  # 5. deviced registers each block as a device of its own. The driver
+  # serves the clock block and offers its clocks to deviced, which starts
+  # them for the RP1 UARTs and the Ethernet controller. It also serves the
+  # GPIO block, whose lines and pin states deviced sets for the same devices
+  # and for the PHY reset of the Ethernet controller.
+  compatibles:
+    - raspberrypi,rp1-clocks
+    - raspberrypi,rp1-gpio
+
+  # Access the clock, GPIO and pad registers.
+  capabilities:
+    - deviceio-access
+
+  # No controller-compatibles and no clock-routes: the clock node has
+  # "#clock-cells" itself, and the GPIO node has "gpio-controller" and its
+  # pin states as child nodes, so deviced uses the node of each block as the
+  # controller.
