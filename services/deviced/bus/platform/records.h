@@ -19,7 +19,7 @@
  * part of the bus declares its functions in a header of its own, next to the
  * source that implements them, in one of three folders: lifecycle/ (the bus
  * itself), requests/ (requests from a driver about its own device) and
- * owners/ (the regulator, pin state and pm owners). The dependencies of a device
+ * owners/ (the pin state owners). The dependencies of a device
  * and the devices that work as controllers for others are handled by the
  * dependency layer in services/deviced/dependency, for every bus.
  */
@@ -42,7 +42,6 @@
 #include <dma-types.h>
 
 struct PlatformPinController;
-struct PlatformPowerManager;
 
 /**
  * @brief Whether a device may be given to a driver.
@@ -132,10 +131,7 @@ enum PlatformBusState {
  * release their references and resources. Regulators lists the supply owners
  * registered for the tree's regulator nodes when the bus was created.
  * PinControllers lists the pin state owners registered at the same time for
- * pin controllers without a driver (owners/pins.c). PowerManagers lists the
- * owners of the V3D power domain and reset on the pm nodes (owners/pm.c).
- * DvpBlocks lists the owners of the HDMI resets and clock gates on the dvp
- * nodes (owners/dvp.c).
+ * pin controllers without a driver (owners/pins.c).
  */
 struct PlatformBus {
     struct FdtTree*               Tree;
@@ -147,8 +143,6 @@ struct PlatformBus {
     enum PlatformBusState         State;
     struct DmRegulatorList        Regulators;
     struct PlatformPinController* PinControllers;
-    struct PlatformPowerManager*  PowerManagers;
-    struct PlatformDvpBlock*      DvpBlocks;
     struct DmWaitingBusListener   WaitingListener;
 };
 

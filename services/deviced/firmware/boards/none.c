@@ -14,10 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Empty PCI board hooks for builds without Raspberry Pi board decoders.
+ * Empty PCI and platform board hooks for builds without Raspberry Pi board
+ * decoders.
  */
 
 #include <firmware/bindings/pci.h>
+#include <firmware/bindings/platform.h>
 
 static int
 __NoBoardHostType(
@@ -64,4 +66,27 @@ const struct FdtPciBoardHooks g_fdtPciBoardHooks = {
     .HostSettings = __NoBoardHostSettings,
     .IsMsiController = __NoBoardIsMsiController,
     .MsiController = __NoBoardMsiController
+};
+
+static uint64_t
+__NoBoardMinimumRangeLength(
+    _In_ const struct FdtNode* node,
+    _In_ const char*           rangeName)
+{
+    _CRT_UNUSED(node);
+    _CRT_UNUSED(rangeName);
+    return 0;
+}
+
+static int
+__NoBoardClocksAreDependencies(
+    _In_ const struct FdtNode* node)
+{
+    _CRT_UNUSED(node);
+    return 1;
+}
+
+const struct FdtPlatformBoardHooks g_fdtPlatformBoardHooks = {
+    .MinimumRangeLength = __NoBoardMinimumRangeLength,
+    .ClocksAreDependencies = __NoBoardClocksAreDependencies
 };

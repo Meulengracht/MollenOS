@@ -16,8 +16,10 @@
  *
  * The record of one controller's device, shared by the files that work
  * on it: controller.c (enabling, disabling and ending a controller),
- * clock-owner.c (its clock owner), gpio.c (its GPIO lines) and firmware.c
- * (its requests to the platform firmware).
+ * clock-owner.c (its clock owner), pins-owner.c (its pin-state owner),
+ * switch-owner.c with reset-owner.c and power-domain-owner.c (its reset and
+ * power domain owners), gpio.c (its GPIO lines) and firmware.c (its requests
+ * to the platform firmware).
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__
@@ -34,6 +36,10 @@
 
 // Distinct clocks of one clock controller that can be in use at the same time.
 #define DM_CONTROLLER_MAX_CLOCKS      16
+
+// Distinct reset lines, or distinct power domains, of one controller that can
+// be in use at the same time.
+#define DM_CONTROLLER_MAX_SWITCHES    16
 
 /**
  * @brief Context of one clock dependency owner registration.
@@ -76,6 +82,50 @@ struct DmControllerClockState {
 };
 
 /**
+ * @brief Whether the slot of one reset line or power domain is in use.
+ */
+enum DmControllerSwitchSlot {
+    // No user. Users is zero. A zeroed controller has only free slots. The
+    // first acquire of a number takes a free slot, and the last release
+    // returns it here.
+    DmControllerSwitchFree = 0,
+    // In use. deviced switched the number on for its first user (a reset line
+    // deasserted, a power domain enabled), and switches it off again after
+    // its last.
+    DmControllerSwitchOn
+};
+
+/**
+ * @brief Use count of one reset line or power domain of the driver, shared
+ * by every consumer token. Users is zero exactly when State is
+ * DmControllerSwitchFree.
+ */
+struct DmControllerSwitch {
+    uint32_t                    Number;
+    uint32_t                    Users;
+    enum DmControllerSwitchSlot State;
+};
+
+struct DmController;
+
+/**
+ * @brief The reset lines or the power domains of one controller, and the
+ * owner that counts their users (switch-owner.c). Kind is the dependency
+ * kind the owner registers for, Name names a number in log lines, such as
+ * "reset line", and Switch sends one number on or off to the driver. Node is
+ * the registered controller node, or FDT_CONTROLLER_NONE while the kind is
+ * not enabled.
+ */
+struct DmControllerSwitchSet {
+    struct DmController*           Controller;
+    enum FdtPlatformDependencyKind Kind;
+    const char*                    Name;
+    oserr_t                      (*Switch)(struct DmController* controller, uint32_t number, int on);
+    uint32_t                       Node;
+    struct DmControllerSwitch      Switches[DM_CONTROLLER_MAX_SWITCHES];
+};
+
+/**
  * @brief Whether a controller's device still takes requests.
  */
 enum DmControllerState {
@@ -88,7 +138,8 @@ enum DmControllerState {
 
 /**
  * @brief Record of a device that works as a GPIO controller, a clock
- * controller or the way to the platform firmware, or any mix of them.
+ * controller, a pin controller, a reset controller or the way to the
+ * platform firmware, or any mix of them.
  * Next links every record of the machine (controller.c). Consumer is the
  * controller's device, whose record points back here while this one exists.
  * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
@@ -96,6 +147,9 @@ enum DmControllerState {
  * AcpiPath is the namespace path of a device of the ACPI device bus, which
  * keys its record (DmControllerFindAcpi), and NULL for a Device Tree device.
  * The ACPI bus keeps the string for the lifetime of deviced.
+ * GpioNode, PinsNode, Resets.Node and PowerDomains.Node are
+ * FDT_CONTROLLER_NONE while their kind is not enabled. ClockNodeCount is zero
+ * then.
  * The record stays at one address, because owner registrations point into it.
  */
 /**
@@ -127,6 +181,8 @@ struct DmController {
     uint32_t                      ClockNodeCount;
     struct DmControllerClockNode  ClockNodes[DM_CONTROLLER_MAX_CLOCK_NODES];
     struct DmControllerClockState Clocks[DM_CONTROLLER_MAX_CLOCKS];
+    struct DmControllerSwitchSet  Resets;
+    struct DmControllerSwitchSet  PowerDomains;
 };
 
 /**
@@ -243,6 +299,115 @@ DmControllerPinsRegister(
  */
 __EXTERN oserr_t
 DmControllerPinsUnregister(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Set up the switch set of a new controller record. Nothing is
+ * registered.
+ *
+ * @param set        Switch set inside controller.
+ * @param controller Controller the set belongs to.
+ * @param kind       Dependency kind the owner registers for.
+ * @param name       Name of one number in log lines, such as "reset line".
+ * @param switchOn   Sends one number on (nonzero) or off (zero) to the driver.
+ */
+__EXTERN void
+DmControllerSwitchesInitialize(
+    _Out_ struct DmControllerSwitchSet* set,
+    _In_  struct DmController*          controller,
+    _In_  enum FdtPlatformDependencyKind kind,
+    _In_  const char*                   name,
+    _In_  oserr_t                     (*switchOn)(struct DmController* controller, uint32_t number, int on));
+
+/**
+ * @brief Register the owner of a switch set for a controller node.
+ *
+ * @param set  Switch set without a registered node.
+ * @param node Controller node found in the firmware tree.
+ * @return OS_EOK, or the registration error.
+ */
+__EXTERN oserr_t
+DmControllerSwitchesRegister(
+    _In_ struct DmControllerSwitchSet* set,
+    _In_ uint32_t                      node);
+
+/**
+ * @brief Unregister the owner of a switch set. Refuses with OS_EBUSY while
+ * any consumer still holds one of its numbers, and changes nothing then. The
+ * registration points into the controller record, so the record must not be
+ * freed while Node is not FDT_CONTROLLER_NONE.
+ *
+ * @param set Switch set whose node is unregistered.
+ * @return OS_EOK when the set has no registered node any more, OS_EBUSY, or
+ *         the unregister error.
+ */
+__EXTERN oserr_t
+DmControllerSwitchesUnregister(
+    _In_ struct DmControllerSwitchSet* set);
+
+/**
+ * @brief Count the tokens of a switch set that are not released yet.
+ *
+ * @param set Switch set of a controller.
+ * @return The number of tokens, or 0 when the set has no registered node.
+ */
+__EXTERN uint32_t
+DmControllerSwitchesUsers(
+    _In_ const struct DmControllerSwitchSet* set);
+
+/**
+ * @brief Set up the reset lines of a new controller record (reset-owner.c).
+ */
+__EXTERN void
+DmControllerResetsInitialize(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Register a reset owner for nodes->ResetNode.
+ *
+ * @param controller Controller without a registered reset node.
+ * @param nodes      Controller nodes found in the firmware tree.
+ * @return OS_EOK, or the registration error.
+ */
+__EXTERN oserr_t
+DmControllerResetsRegister(
+    _In_ struct DmController*             controller,
+    _In_ const struct FdtControllerNodes* nodes);
+
+/**
+ * @brief Unregister the reset owner of a controller, see
+ * DmControllerSwitchesUnregister.
+ */
+__EXTERN oserr_t
+DmControllerResetsUnregister(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Set up the power domains of a new controller record
+ * (power-domain-owner.c).
+ */
+__EXTERN void
+DmControllerPowerDomainsInitialize(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Register a power domain owner for nodes->PowerDomainNode.
+ *
+ * @param controller Controller without a registered power domain node.
+ * @param nodes      Controller nodes found in the firmware tree.
+ * @return OS_EOK, or the registration error.
+ */
+__EXTERN oserr_t
+DmControllerPowerDomainsRegister(
+    _In_ struct DmController*             controller,
+    _In_ const struct FdtControllerNodes* nodes);
+
+/**
+ * @brief Unregister the power domain owner of a controller, see
+ * DmControllerSwitchesUnregister.
+ */
+__EXTERN oserr_t
+DmControllerPowerDomainsUnregister(
     _In_ struct DmController* controller);
 
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__

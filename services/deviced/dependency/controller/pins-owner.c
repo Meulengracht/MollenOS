@@ -247,7 +247,7 @@ DmControllerPinsRegister(
 {
     oserr_t status;
 
-    status = DmDependencyRegister(nodes->PinsNode, &g_controllerPinOperations, controller);
+    status = DmDependencyRegister(nodes->PinsNode, FdtPlatformPins, &g_controllerPinOperations, controller);
     if (status != OS_EOK) {
         ERROR("DmControllerPinsRegister: pin node %u could not be registered (%u)",
               nodes->PinsNode, status);
@@ -270,7 +270,7 @@ DmControllerPinsUnregister(
         return OS_EOK;
     }
 
-    users = DmDependencyUsers(node);
+    users = DmDependencyUsers(node, FdtPlatformPins);
     if (users != 0) {
         WARNING("DmControllerPinsUnregister: pin node %u still has %u users (%u)",
                 node, users, OS_EBUSY);
@@ -287,7 +287,7 @@ DmControllerPinsUnregister(
         __FreePinState(controller, state);
     }
 
-    status = DmDependencyUnregister(node);
+    status = DmDependencyUnregister(node, FdtPlatformPins);
     if (status != OS_EOK && status != OS_ENOENT) {
         ERROR("DmControllerPinsUnregister: pin node %u could not be unregistered (%u)", node, status);
         return status;

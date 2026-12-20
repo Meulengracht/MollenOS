@@ -21,6 +21,7 @@
 #include <firmware/bindings/dependencies.h>
 #include <firmware/bindings/ethernet.h>
 #include <firmware/bindings/gpio.h>
+#include <firmware/bindings/platform.h>
 #include <firmware/tree/decode-log.h>
 #include <ddk/utils.h>
 #include <string.h>
@@ -500,18 +501,22 @@ __PlatformRecordDependencies(
         return status;
     }
 
-    status = __PlatformReferences(
-        tree,
-        resource,
-        "clocks",
-        "#clock-cells",
-        FdtPlatformClock,
-        plan
-    );
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u clocks rejected (%u)",
-                         resource->NodeOffset, status);
-        return status;
+    // A board may know that the "clocks" of a node are not the node's own
+    // dependencies (g_fdtPlatformBoardHooks). Its other kinds are planned.
+    if (g_fdtPlatformBoardHooks.ClocksAreDependencies(&resource->View)) {
+        status = __PlatformReferences(
+            tree,
+            resource,
+            "clocks",
+            "#clock-cells",
+            FdtPlatformClock,
+            plan
+        );
+        if (status != OS_EOK) {
+            FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u clocks rejected (%u)",
+                             resource->NodeOffset, status);
+            return status;
+        }
     }
 
     status = __PlatformReferences(

@@ -730,7 +730,7 @@ __RegulatorVisit(
     }
 
     DmDependencyLock();
-    status = DmDependencyRegister(node->NodeOffset, &g_regulatorOperations, regulator);
+    status = DmDependencyRegister(node->NodeOffset, FdtPlatformSupply, &g_regulatorOperations, regulator);
     if (status == OS_EOK) {
         regulator->Next = walk->List->Head;
         walk->List->Head = regulator;
@@ -782,7 +782,7 @@ DmRegulatorsRemove(
 
     while (list->Head != NULL) {
         regulator = list->Head;
-        status = DmDependencyUnregister(regulator->Node);
+        status = DmDependencyUnregister(regulator->Node, FdtPlatformSupply);
         if (status != OS_EOK) {
             ERROR("DmRegulatorsRemove: regulator %s could not be unregistered (%u)",
                   regulator->Name, status);

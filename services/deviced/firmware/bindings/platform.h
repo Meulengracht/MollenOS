@@ -23,6 +23,49 @@
 #include <ddk/devices/platform.h>
 
 /**
+ * @brief What deviced knows about a board's tree that the tree does not say
+ * itself: a register range that is given too short (used by platform.c), and
+ * a node whose "clocks" are not its own dependencies (used by
+ * dependencies.c). The decoders name no vendor, so a fact about one board's
+ * tree is reached through this table. firmware/boards/bcm.c holds the
+ * Broadcom one, and firmware/boards/none.c one that knows nothing. Neither
+ * rule touches a register.
+ */
+struct FdtPlatformBoardHooks {
+    /**
+     * @brief The length a named register range must have at least, when the
+     * tree gives it too short. The decoder grows a shorter range to this
+     * length, within the 4 KiB page in which the tree's range ends, and never
+     * moves its base. No register is read for this.
+     *
+     * @param node      Node whose "compatible" names should be checked.
+     * @param rangeName Entry of "reg-names" for the range.
+     * @return The minimum length in bytes, or 0 when the board knows nothing
+     *         about this range.
+     */
+    uint64_t (*MinimumRangeLength)(
+        _In_ const struct FdtNode* node,
+        _In_ const char*           rangeName);
+
+    /**
+     * @brief Whether the "clocks" property of a node lists dependencies of
+     * the node itself. When it does not, the dependency plan of the node
+     * leaves its clocks out. Its power domains, supplies, resets and pin
+     * states are planned as before.
+     *
+     * @param node Node whose "compatible" names should be checked.
+     * @return Nonzero when the clocks are the node's own dependencies, which
+     *         is the answer for every node the board knows nothing about.
+     */
+    int (*ClocksAreDependencies)(
+        _In_ const struct FdtNode* node);
+};
+
+// The tree knowledge of the boards this service supports.
+// Defined in firmware/boards/bcm.c, or firmware/boards/none.c without them.
+extern const struct FdtPlatformBoardHooks g_fdtPlatformBoardHooks;
+
+/**
  * @brief Describe one enabled native platform node using its cached parent path.
  * Validates the compatible strings, complete register ranges and interrupt
  * references. Register addresses are translated to CPU physical addresses.

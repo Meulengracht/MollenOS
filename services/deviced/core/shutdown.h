@@ -49,10 +49,11 @@ struct gracht_security_context;
  * 1. A driver goes before the driver of any device above one of its devices
  *    in the device registry (the ParentId links, DmDevicesDriverLinks). So
  *    USB devices stop before their USB host controller.
- * 2. A driver that serves no GPIO or clock controller goes before a driver
- *    that does (DmControllerServedBy), unless its device is above the
- *    controller's device. The devices of the first may use the GPIO lines,
- *    clocks and supplies of the second.
+ * 2. A driver that serves no controller (GPIO, clock, pin, reset or the
+ *    platform firmware) goes before a driver that does
+ *    (DmControllerServedBy), unless its device is above the controller's
+ *    device. The devices of the first may use the GPIO lines, clocks, pin
+ *    states, reset lines and supplies of the second.
  * 3. Between drivers with no such order, the one that started last goes
  *    first.
  *

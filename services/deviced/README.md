@@ -162,7 +162,7 @@ the same device tree. `owners.h` has the locking rule of the folder.
 
 | Files | What they hold |
 |---|---|
-| `owners.c` | The owners that have registered for a node, for the whole machine, and the dependency lock. `owners.h` declares this list and the operations an owner provides. |
+| `owners.c` | The owners that have registered for a node and a kind of dependency, for the whole machine, and the dependency lock. One node can have an owner for each kind, for example a clock owner and a reset owner. `owners.h` declares this list and the operations an owner provides. |
 | `owners/regulator.c` | The supply owners of `regulator-fixed` and `regulator-gpio` nodes. They change the hardware through the internal GPIO line interface. |
 | `consumer/consumer.h` | The record of one device's dependencies. A bus keeps one inside its own record of the device. |
 | `consumer/plan.c` | The dependencies of a device, decoded once. |
@@ -171,9 +171,9 @@ the same device tree. `owners.h` has the locking rule of the folder.
 | `consumer/clock.c`, `consumer/supply.c` | What a driver asks about the clocks and supplies of its own device. |
 | `consumer/requests.c` | `DmConsumerRequest`: the one handler for the requests of a driver that reach its device's dependencies (stage, device reset, clock, supply, controller and PHY reset requests). The platform bus and the RP1 bus both call it, each with its own rules. |
 | `consumer/phy-reset.c` | The reset pulse of an Ethernet PHY, sent as GPIO requests to the controller of the reset line, and the check that makes a MAC wait for that controller. |
-| `controller/controller.c` | A device that works as a GPIO, clock or pin controller for others. `record.h` is its record, for this folder only. `DmControllerInUse` reports whether a controller still has active users. |
-| `controller/clock-owner.c`, `controller/gpio.c`, `controller/pins-owner.c` | The clock owner, the GPIO lines and the pin-state owner that such a controller offers inside deviced. They change the hardware. |
-| `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines, the clock owner and the pin-state owner reach the driver only through it. |
+| `controller/controller.c` | A device that works as a GPIO, clock, pin or reset controller for others. `record.h` is its record, for this folder only. `DmControllerInUse` reports whether a controller still has active users. |
+| `controller/clock-owner.c`, `controller/gpio.c`, `controller/pins-owner.c`, `controller/reset-owner.c` | The clock owner, the GPIO lines, the pin-state owner and the reset owner that such a controller offers inside deviced. They change the hardware through the controller's driver. |
+| `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines, the clock owner, the pin-state owner and the reset owner reach the driver only through it. |
 
 `bus/platform/` handles the devices that the device tree describes directly.
 Code outside the folder includes only `platform.h`. `records.h` holds the
@@ -190,7 +190,6 @@ sources sit in three folders by role.
 | `requests/prepare.c` | The rules the bus gives `DmConsumerRequest`: the DMA and interrupt users that must be gone before a stop, the MACs it cannot bring up, the controller kinds it allows, and the release of its waiting devices. |
 | `requests/ethernet.c`, `requests/interrupts.c`, `requests/dma.c` | What a driver asks about the Ethernet port, interrupts and DMA of its own device. |
 | `owners/pins.c` | The pin state owners of the BCM2712 pin controllers. They change no hardware. |
-| `owners/pm.c` | The owners of the V3D power domain and reset on the pm nodes of the BCM2711 and BCM2712. They change the hardware. |
 
 `bus/rp1/` handles the RP1, a PCI function that holds platform devices.
 
@@ -207,10 +206,37 @@ sources sit in three folders by role.
 | `runtime.c`, `runtime-pci.c`, `runtime-source.c` | Starts and stops the chip, its MSI-X messages and the interrupt source of each child. |
 | `interrupt.c`, `completion.c` | The interrupt controller inside the RP1, and the acknowledge that ends a level interrupt of a child. |
 | `dma.c` | DMA address rules. |
-| `ethernet.c` | The checks of the Ethernet port's device tree node, and the reset pulse for its PHY. |
 
 `bus/legacy/fixed.c` adds the PS/2 controller of a PC, which no bus reports.
 It is a startup step of its own.
+
+## Where chip register code lives
+
+deviced decides what to switch for a device. Writing the registers of a chip
+belongs in a driver module. The rule:
+
+- An owner inside deviced may combine what controllers offer, or change
+  nothing. `dependency/owners/regulator.c` switches supplies through the
+  lines of a GPIO controller and maps no register. `bus/platform/owners/pins.c`
+  only accepts the BCM2712 pin states that stay as the boot firmware set them.
+- Code that maps the registers of a device and writes them is a driver module
+  under `modules/platform`, such as `rp1` or `brcm-soc`.
+- Exceptions, because deviced needs them to find devices at all: the PCI host
+  bridges (with the PCI configuration of the functions behind them), the RP1
+  bus function, and the ACPI SCI (with the registers that AML reaches through
+  ACPICA, since the AML interpreter runs in deviced).
+
+Every step of the plan decided on 2026-12-20 is built. The HDMI dvp block
+and the pm block moved into `modules/platform/brcm-soc`. The driver serves
+the dvp block through the reset contract and the clock contract (`clock.gr`,
+for its two clock gates), and the pm block through the power domain contract
+(`power_domain.gr`) and the reset contract. deviced has no code for either
+block any more. `bus/platform/owners` holds only `pins.c`, which writes
+nothing. What deviced still knows about the Pi 4 trees, a range that the tree
+gives too short and the clocks of the pm node, sits in
+`firmware/boards/bcm.c` and touches no register. Section 7 of
+[docs/rp1-controllers-design.md](../../docs/rp1-controllers-design.md) has the
+details.
 
 ## Words
 
@@ -283,5 +309,5 @@ Startup enters each bus through one function: `PciRecoverAndRepublish` in
 - [docs/rp1-controllers-design.md](../../docs/rp1-controllers-design.md): a proposal to serve the RP1 clocks, GPIO lines and pin states through owners.
 - [docs/bcm2712-pcie.md](../../docs/bcm2712-pcie.md): the PCI host of the Raspberry Pi 5.
 - [modules/platform/rpi-firmware/README.md](../../modules/platform/rpi-firmware/README.md): the firmware driver that deviced uses as a GPIO and clock controller.
-- [modules/platform/brcmstb-gpio/README.md](../../modules/platform/brcmstb-gpio/README.md): the BCM2712 GPIO block driver that deviced uses as a GPIO controller.
+- [modules/platform/brcm-soc/README.md](../../modules/platform/brcm-soc/README.md): the driver for the blocks of the BCM2711 and BCM2712. Today it serves the BCM2712 GPIO blocks, which deviced uses as GPIO controllers.
 - [docs/bcm2712-gpio-and-pins.md](../../docs/bcm2712-gpio-and-pins.md): the eMMC host of a Compute Module 5, its GPIO line and its pin states.

@@ -14,8 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Requests from deviced to a GPIO controller, clock controller or platform
- * firmware driver, each with a deadline.
+ * Requests from deviced to a GPIO, clock, pin, reset or power domain
+ * controller driver, or to a platform firmware driver, each with a deadline.
  *
  * Callers hold the dependency lock, the lock of a bus and usually the DMA
  * lock while a request is out. That is why a controller driver must never call deviced
@@ -41,6 +41,8 @@
 #include <ctt_firmware_service_client.h>
 #include <ctt_gpio_service_client.h>
 #include <ctt_pins_service_client.h>
+#include <ctt_power_domain_service_client.h>
+#include <ctt_reset_service_client.h>
 
 // gpio.h defines the line directions for code that must not see the contract.
 // They are sent as the contract's values, so both must be equal.
@@ -741,5 +743,127 @@ DmControllerPinsRestore(
     }
 
     status = __SendPinsRestore(&controller->Target, pin);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+static oserr_t
+__SendResetAssert(
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         line)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_reset_assert(GetGrachtClient(), &msg.base, target->DeviceId, line);
+    status = __ControllerAwait(sent, &msg.base, target, "reset assert", line);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_reset_assert_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "reset assert", line);
+    }
+    return result;
+}
+
+static oserr_t
+__SendResetDeassert(
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         line)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_reset_deassert(GetGrachtClient(), &msg.base, target->DeviceId, line);
+    status = __ControllerAwait(sent, &msg.base, target, "reset deassert", line);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_reset_deassert_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "reset deassert", line);
+    }
+    return result;
+}
+
+oserr_t
+DmControllerResetAssert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendResetAssert(&controller->Target, line);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+oserr_t
+DmControllerResetDeassert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendResetDeassert(&controller->Target, line);
+    return DmControllerEndIfDriverLost(controller, status);
+}
+
+static oserr_t
+__SendPowerDomainSetEnabled(
+    _In_ const struct DmControllerTarget* target,
+    _In_ uint32_t                         domain,
+    _In_ int                              enabled)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(target->DriverHandle);
+    oserr_t                  result;
+    oserr_t                  status;
+    int                      sent;
+    int                      decoded;
+
+    sent = ctt_power_domain_set_enabled(GetGrachtClient(), &msg.base, target->DeviceId, domain, enabled ? 1 : 0);
+    status = __ControllerAwait(sent, &msg.base, target, "power domain set_enabled", domain);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    decoded = ctt_power_domain_set_enabled_result(GetGrachtClient(), &msg.base, &result);
+    if (decoded != 0) {
+        return __ControllerUndecoded(target, "power domain set_enabled", domain);
+    }
+    return result;
+}
+
+oserr_t
+DmControllerPowerDomainSetEnabled(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             domain,
+    _In_ int                  enabled)
+{
+    oserr_t status;
+
+    status = __ControllerReachable(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __SendPowerDomainSetEnabled(&controller->Target, domain, enabled);
     return DmControllerEndIfDriverLost(controller, status);
 }

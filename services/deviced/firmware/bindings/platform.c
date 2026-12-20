@@ -21,6 +21,74 @@
 #include <ddk/utils.h>
 #include <string.h>
 
+// The page size of the rule for a grown register range, see __BoardRangeLength.
+#define __RANGE_PAGE_SIZE 0x1000ULL
+
+// Finds entry index of the "reg-names" list of a node. Returns NULL when the
+// node has no list or the list has no such entry.
+static const char*
+__RegisterName(
+    _In_ const struct FdtResources* node,
+    _In_ uint32_t                   index)
+{
+    const char* names;
+    uint32_t    length;
+    uint32_t    offset = 0;
+
+    names = (const char*)FdtProperty(&node->View, "reg-names", &length);
+    if (names == NULL || length == 0 || names[length - 1] != '\0') {
+        return NULL;
+    }
+
+    while (offset < length) {
+        if (index == 0) {
+            return names + offset;
+        }
+        offset += (uint32_t)strlen(names + offset) + 1;
+        index--;
+    }
+    return NULL;
+}
+
+// Returns the length to publish for register range index of a node: the
+// tree's length, or the longer one the board code asks for
+// (g_fdtPlatformBoardHooks). A grown range keeps its base and must end in the
+// 4 KiB page in which the tree's range ends. Anything else is refused and
+// logged, and the tree's length is used. base and length are the tree's
+// values, before translation.
+static uint64_t
+__BoardRangeLength(
+    _In_ const struct FdtResources* node,
+    _In_ uint32_t                   index,
+    _In_ uint64_t                   base,
+    _In_ uint64_t                   length)
+{
+    const char* name = __RegisterName(node, index);
+    uint64_t    minimum;
+
+    if (name == NULL) {
+        return length;
+    }
+
+    minimum = g_fdtPlatformBoardHooks.MinimumRangeLength(&node->View, name);
+    if (minimum <= length) {
+        return length;
+    }
+
+    if (minimum - 1 > UINT64_MAX - base ||
+        (base + length - 1) / __RANGE_PAGE_SIZE != (base + minimum - 1) / __RANGE_PAGE_SIZE) {
+        ERROR("__BoardRangeLength: node %u range %s at 0x%llx would grow from 0x%llx to 0x%llx bytes, "
+              "past the page it ends in, the tree's length is used (%u)",
+              node->NodeOffset, name, (unsigned long long)base, (unsigned long long)length,
+              (unsigned long long)minimum, OS_EINVALPARAMS);
+        return length;
+    }
+
+    TRACE("__BoardRangeLength: node %u range %s grows from 0x%llx to 0x%llx bytes",
+          node->NodeOffset, name, (unsigned long long)length, (unsigned long long)minimum);
+    return minimum;
+}
+
 static oserr_t
 __ReadPlatformRegisters(
     _In_    const struct FdtResources* nodes,
@@ -77,6 +145,9 @@ __ReadPlatformRegisters(
                 node->NodeOffset, i, OS_EINVALPARAMS);
             return OS_EINVALPARAMS;
         }
+
+        // A board may know that the tree gives a range too short.
+        length = __BoardRangeLength(node, i, base, length);
         
         if (!FdtTranslateAddress(nodes, depth - 1, length, &base, 0)) {
             ERROR("__ReadPlatformRegisters: node %u register %u address could not be "

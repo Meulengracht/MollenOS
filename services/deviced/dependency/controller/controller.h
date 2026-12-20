@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Devices that work as GPIO or clock controllers for other devices, or as
- * the way to the platform firmware. See controller.c, gpio.h for the GPIO
- * lines such a controller offers, and firmware.h for the firmware requests.
+ * Devices that work as GPIO, clock, pin, reset or power domain controllers
+ * for other devices, or as the way to the platform firmware. See
+ * controller.c, gpio.h for the GPIO lines such a controller offers, and
+ * firmware.h for the firmware requests.
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__
@@ -29,7 +30,8 @@
 // Every kind that a device of the firmware tree may name in a controller
 // request. The I2C kind is for devices of the ACPI device bus only.
 #define DM_CONTROLLER_TREE_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | \
-                                  DEVICE_CONTROLLER_FIRMWARE | DEVICE_CONTROLLER_PINS)
+                                  DEVICE_CONTROLLER_FIRMWARE | DEVICE_CONTROLLER_PINS | \
+                                  DEVICE_CONTROLLER_RESET | DEVICE_CONTROLLER_POWER_DOMAIN)
 
 // Every kind that a controller request may name, on any bus.
 #define DM_CONTROLLER_KNOWN_KINDS (DM_CONTROLLER_TREE_KINDS | DEVICE_CONTROLLER_I2C)
@@ -70,8 +72,9 @@ DmControllerEnd(
     _InOut_ struct DmDependencyConsumer* consumer);
 
 /**
- * @brief Check whether any consumer still uses a clock or GPIO line of this
- * device's controller. Expects the dependency lock to be held.
+ * @brief Check whether any consumer still uses a clock, GPIO line, pin state,
+ * reset line or power domain of this device's controller. Expects the dependency lock to
+ * be held.
  *
  * @param consumer Device whose controller is checked.
  * @return Nonzero when the device has a controller with active users, 0 otherwise.
@@ -88,11 +91,12 @@ __EXTERN void
 DmControllerCollect(void);
 
 /**
- * @brief Check whether a driver serves a device that works as a GPIO or clock
- * controller for other devices, or as the way to the platform firmware. A
- * system shutdown stops such a driver after the drivers that do not, because
- * the devices of those drivers may use its GPIO lines and clocks, also through
- * the supplies that deviced switches with them, and may ask the firmware for
+ * @brief Check whether a driver serves a device that works as a controller
+ * for other devices (GPIO, clock, pin, reset or power domain), or as the way
+ * to the platform firmware. A system shutdown stops such a driver after the
+ * drivers that do not, because the devices of those drivers may use its GPIO
+ * lines, clocks, pin states, reset lines and power domains, also through the
+ * supplies that deviced switches with them, and may ask the firmware for
  * something. A controller that has ended does not count.
  *
  * @param driverHandle Endpoint of the driver, as the device registry keeps it.

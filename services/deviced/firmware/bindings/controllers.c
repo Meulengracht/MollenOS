@@ -14,11 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding for the GPIO and clock controllers behind a controller's
- * device, and for the client node through which a device reaches the platform
- * firmware. Only standard bindings are used: "mboxes", "gpio-controller" and
- * "#clock-cells". Board knowledge comes from the controller compatibles and
- * clock routes of the driver manifest, which the caller passes in.
+ * Firmware decoding for the GPIO, clock, reset, power domain and pin
+ * controllers behind a controller's device, and for the client node through
+ * which a device reaches the platform firmware. Only standard bindings are
+ * used: "mboxes", "gpio-controller", "#clock-cells", "#reset-cells" and
+ * "#power-domain-cells". Board knowledge comes from the controller
+ * compatibles and clock routes of the driver manifest, which the caller
+ * passes in.
  */
 
 #include <firmware/bindings/controllers.h>
@@ -69,30 +71,34 @@ struct __ControllerRouteNode {
     uint32_t    Count;
 };
 
+// Checks a clock, reset or power domain controller node. cellsProperty is
+// "#clock-cells", "#reset-cells" or "#power-domain-cells", and the node must
+// have it with the value 1.
 static oserr_t
-__ControllerClockNode(
-    _In_ const struct FdtResources* node)
+__ControllerOneCellNode(
+    _In_ const struct FdtResources* node,
+    _In_ const char*                cellsProperty)
 {
     uint32_t cells;
     oserr_t  status;
 
     if (node->Malformed || node->ParentMalformed) {
-        ERROR("__ControllerClockNode: node %u is malformed", node->NodeOffset);
+        ERROR("__ControllerOneCellNode: node %u is malformed", node->NodeOffset);
         return OS_EINVALPARAMS;
     }
 
-    status = FdtScalar(&node->View, "#clock-cells", &cells);
+    status = FdtScalar(&node->View, cellsProperty, &cells);
     if (status != OS_EOK) {
-        ERROR("__ControllerClockNode: node %u has a missing or malformed #clock-cells (%u)",
-              node->NodeOffset, status);
+        ERROR("__ControllerOneCellNode: node %u has a missing or malformed %s (%u)",
+              node->NodeOffset, cellsProperty, status);
         return OS_EINVALPARAMS;
     }
 
-    // One cell selects a clock of the controller. That number goes to the
-    // driver unchanged.
+    // One cell selects a clock, a reset line or a power domain of the
+    // controller. That number goes to the driver unchanged.
     if (cells != 1) {
-        ERROR("__ControllerClockNode: node %u uses %u clock cells, only 1 is supported",
-              node->NodeOffset, cells);
+        ERROR("__ControllerOneCellNode: node %u has %s %u, only 1 is supported",
+              node->NodeOffset, cellsProperty, cells);
         return OS_ENOTSUPPORTED;
     }
     return OS_EOK;
@@ -398,9 +404,50 @@ __FindGpioNode(
     return OS_EOK;
 }
 
-// Finds the clock controller node of a device by the same rule as for GPIO,
-// and resolves the clock routes of the driver manifest. A device needs a
-// clock node or a route. result may be partly filled on failure.
+// Finds the clock, reset or power domain controller node of a device by the
+// same rule as for GPIO: the device's own node when it has cellsProperty,
+// otherwise the child of a client node that has it. cellsProperty is
+// "#clock-cells", "#reset-cells" or "#power-domain-cells". The node found must use one cell. found is
+// FDT_CONTROLLER_NONE when no node has the property, and may be set on
+// failure.
+static oserr_t
+__FindOneCellNode(
+    _In_     const struct FdtTree*             tree,
+    _In_     uint32_t                          node,
+    _In_     const struct FdtResources*        device,
+    _In_     const struct __ControllerClients* clients,
+    _In_Opt_ const struct FdtControllerRules*  rules,
+    _In_     const char*                       cellsProperty,
+    _Out_    uint32_t*                         found)
+{
+    uint32_t length;
+    oserr_t  status;
+
+    if (FdtProperty(&device->View, cellsProperty, &length) != NULL) {
+        *found = node;
+    } else {
+        status = __FindClientChild(tree, clients, rules, cellsProperty, found);
+        if (status != OS_EOK) {
+            ERROR("__FindOneCellNode: node %u lookup of a child with %s failed (%u)",
+                  node, cellsProperty, status);
+            return status;
+        }
+    }
+
+    if (*found != FDT_CONTROLLER_NONE) {
+        status = __ControllerOneCellNode(FdtTreeNode(tree, *found), cellsProperty);
+        if (status != OS_EOK) {
+            ERROR("__FindOneCellNode: node %u controller %u is unusable (%u)",
+                  node, *found, status);
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Finds the clock controller node of a device (__FindOneCellNode), and
+// resolves the clock routes of the driver manifest. A device needs a clock
+// node or a route. result may be partly filled on failure.
 static oserr_t
 __FindClockNodes(
     _In_     const struct FdtTree*             tree,
@@ -410,28 +457,12 @@ __FindClockNodes(
     _In_Opt_ const struct FdtControllerRules*  rules,
     _InOut_  struct FdtControllerNodes*        result)
 {
-    uint32_t length;
-    oserr_t  status;
+    oserr_t status;
 
-    // The same rule as for GPIO: the device's own node first, then a
-    // child of a client node.
-    if (FdtProperty(&device->View, "#clock-cells", &length) != NULL) {
-        result->ClockNode = node;
-    } else {
-        status = __FindClientChild(tree, clients, rules, "#clock-cells", &result->ClockNode);
-        if (status != OS_EOK) {
-            ERROR("__FindClockNodes: node %u clock controller lookup failed (%u)", node, status);
-            return status;
-        }
-    }
-
-    if (result->ClockNode != FDT_CONTROLLER_NONE) {
-        status = __ControllerClockNode(FdtTreeNode(tree, result->ClockNode));
-        if (status != OS_EOK) {
-            ERROR("__FindClockNodes: node %u clock controller %u is unusable (%u)",
-                  node, result->ClockNode, status);
-            return status;
-        }
+    status = __FindOneCellNode(tree, node, device, clients, rules, "#clock-cells", &result->ClockNode);
+    if (status != OS_EOK) {
+        ERROR("__FindClockNodes: node %u clock controller lookup failed (%u)", node, status);
+        return status;
     }
 
     status = __ResolveRoutes(
@@ -448,6 +479,59 @@ __FindClockNodes(
 
     if (result->ClockNode == FDT_CONTROLLER_NONE && result->RouteCount == 0) {
         WARNING("__FindClockNodes: node %u has no clock controller behind it", node);
+        return OS_ENOENT;
+    }
+    return OS_EOK;
+}
+
+// Finds the reset controller node of a device (__FindOneCellNode). Reset
+// lines have no routes, so a device needs the node itself.
+static oserr_t
+__FindResetNode(
+    _In_     const struct FdtTree*             tree,
+    _In_     uint32_t                          node,
+    _In_     const struct FdtResources*        device,
+    _In_     const struct __ControllerClients* clients,
+    _In_Opt_ const struct FdtControllerRules*  rules,
+    _InOut_  struct FdtControllerNodes*        result)
+{
+    oserr_t status;
+
+    status = __FindOneCellNode(tree, node, device, clients, rules, "#reset-cells", &result->ResetNode);
+    if (status != OS_EOK) {
+        ERROR("__FindResetNode: node %u reset controller lookup failed (%u)", node, status);
+        return status;
+    }
+
+    if (result->ResetNode == FDT_CONTROLLER_NONE) {
+        WARNING("__FindResetNode: node %u has no reset controller behind it", node);
+        return OS_ENOENT;
+    }
+    return OS_EOK;
+}
+
+// Finds the power domain controller node of a device (__FindOneCellNode).
+// Power domains have no routes, so a device needs the node itself.
+static oserr_t
+__FindPowerDomainNode(
+    _In_     const struct FdtTree*             tree,
+    _In_     uint32_t                          node,
+    _In_     const struct FdtResources*        device,
+    _In_     const struct __ControllerClients* clients,
+    _In_Opt_ const struct FdtControllerRules*  rules,
+    _InOut_  struct FdtControllerNodes*        result)
+{
+    oserr_t status;
+
+    status = __FindOneCellNode(tree, node, device, clients, rules, "#power-domain-cells",
+                               &result->PowerDomainNode);
+    if (status != OS_EOK) {
+        ERROR("__FindPowerDomainNode: node %u power domain controller lookup failed (%u)", node, status);
+        return status;
+    }
+
+    if (result->PowerDomainNode == FDT_CONTROLLER_NONE) {
+        WARNING("__FindPowerDomainNode: node %u has no power domain controller behind it", node);
         return OS_ENOENT;
     }
     return OS_EOK;
@@ -526,6 +610,8 @@ FdtFindControllerNodes(
     struct FdtControllerNodes  result = {
         .GpioNode = FDT_CONTROLLER_NONE,
         .ClockNode = FDT_CONTROLLER_NONE,
+        .ResetNode = FDT_CONTROLLER_NONE,
+        .PowerDomainNode = FDT_CONTROLLER_NONE,
         .PinsNode = FDT_CONTROLLER_NONE
     };
     struct __ControllerClients clients = {
@@ -535,7 +621,9 @@ FdtFindControllerNodes(
     };
     oserr_t                    status;
 
-    if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE | DEVICE_CONTROLLER_PINS)) != 0) {
+    if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE |
+                                 DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_RESET |
+                                 DEVICE_CONTROLLER_POWER_DOMAIN)) != 0) {
         ERROR("FdtFindControllerNodes: node %u has an invalid kinds mask 0x%x", node, kinds);
         return OS_EINVALPARAMS;
     }
@@ -570,7 +658,8 @@ FdtFindControllerNodes(
     }
 
     // The GPIO controller first, then the clock controller and its routes,
-    // then the way to the firmware.
+    // then the way to the firmware, the pin controller, the reset controller
+    // and the power domain controller.
     if (kinds & DEVICE_CONTROLLER_GPIO) {
         status = __FindGpioNode(tree, node, device, &clients, rules, &result);
         if (status != OS_EOK) {
@@ -594,6 +683,20 @@ FdtFindControllerNodes(
 
     if (kinds & DEVICE_CONTROLLER_PINS) {
         status = __FindPinsNode(tree, node, &result);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_RESET) {
+        status = __FindResetNode(tree, node, device, &clients, rules, &result);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_POWER_DOMAIN) {
+        status = __FindPowerDomainNode(tree, node, device, &clients, rules, &result);
         if (status != OS_EOK) {
             return status;
         }

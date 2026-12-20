@@ -24,8 +24,9 @@
  * - Dependency: something a device needs before its driver can use it, such
  *   as a clock, a supply or a reset line. The firmware decoder lists them in
  *   the device's dependency plan (firmware/bindings/dependencies.h).
- * - Owner: the code that switches the dependencies of one firmware node. It
- *   registers a table of operations for that node.
+ * - Owner: the code that switches one kind of dependency of one firmware
+ *   node, such as its clocks or its reset lines. It registers a table of
+ *   operations for that node and that kind.
  * - Token: what an owner's Acquire returns for one device's use of one
  *   dependency. Release takes it back.
  * - Users: the number of tokens of an owner, a clock or a regulator that are
@@ -250,71 +251,90 @@ struct DmDependencyOperations {
 };
 
 /**
- * @brief One registered owner: the firmware node it handles and its operations.
+ * @brief One registered owner: the firmware node and the kind of dependency
+ * it handles, and its operations. A node and a kind have at most one owner,
+ * but one node may have an owner for each kind. The HDMI dvp block of a
+ * Raspberry Pi is an example: it has reset lines and clocks, and each kind
+ * may be served by its own owner.
  * Users counts the tokens that Acquire returned and Release has not consumed
  * yet. The owner must stay registered until this count reaches zero.
  */
 struct DmDependencyOwner {
     struct DmDependencyOwner*            Next;
     uint32_t                             Node;
+    enum FdtPlatformDependencyKind       Kind;
     uint32_t                             Users;
     const struct DmDependencyOperations* Operations;
     void*                                Context;
 };
 
 /**
- * @brief Find the owner that handles one dependency entry.
+ * @brief Find the owner that handles one dependency entry. The owner is
+ * looked up by the node and the kind of the entry.
  *
- * @param dependency Plan entry with node and selector.
- * @return The owner, or NULL when the node has none or the owner's Accepts
- *         callback rejects the selector.
+ * @param dependency Plan entry with node, kind and selector.
+ * @return The owner, or NULL when the node has no owner of that kind or the
+ *         owner's Accepts callback rejects the selector.
  */
 __EXTERN struct DmDependencyOwner*
 DmDependencyFindOwner(
     _In_ const struct FdtPlatformDependency* dependency);
 
 /**
- * @brief Count the tokens of one node's owner that are not released yet.
+ * @brief Count the tokens of the owner of one node and one kind that are not
+ * released yet.
  *
  * @param hostNode Registered node offset.
- * @return The number of tokens not yet released, or zero when the node has no owner.
+ * @param kind     Kind of dependency the owner was registered for.
+ * @return The number of tokens not yet released, or zero when the node has no
+ *         owner of that kind.
  */
 __EXTERN uint32_t
 DmDependencyUsers(
-    _In_ uint32_t hostNode);
+    _In_ uint32_t                       hostNode,
+    _In_ enum FdtPlatformDependencyKind kind);
 
 /**
- * @brief Register the owner of one hardware dependency node.
- * Registration acquires nothing. The caller has checked that hostNode is an
- * enabled node of the firmware tree and that operations has Acquire and
- * Release set. Devices that wait for this owner are not released here: the
- * caller has its bus release them once all of its registrations are done
- * (PlatformWaitingRelease for the platform bus), so no device is released on
- * a registration that is rolled back.
+ * @brief Register the owner of one kind of dependency of one hardware node.
+ * An owner that serves two kinds of one node registers once for each kind,
+ * with the same operations and context. Registration acquires nothing. The
+ * caller has checked that hostNode is an enabled node of the firmware tree
+ * and that operations has Acquire and Release set. Devices that wait for
+ * this owner are not released here: the caller has its bus release them once
+ * all of its registrations are done (PlatformWaitingRelease for the platform
+ * bus), so no device is released on a registration that is rolled back.
  *
  * @param hostNode Firmware node offset of the dependency node. This is the
  *                 offset itself, not a phandle and not a device ID.
+ * @param kind Kind of dependency this owner handles on the node. Only plan
+ *             entries of this kind find the owner.
  * @param operations Operations of the owner. Must stay valid until the owner
  *                   is unregistered.
  * @param context Passed to every operation of the owner.
- * @return OS_EOK, OS_EEXISTS when the node already has an owner, or OS_EOOM.
+ * @return OS_EOK, OS_EEXISTS when the node already has an owner of that
+ *         kind, or OS_EOOM.
  */
 __EXTERN oserr_t
 DmDependencyRegister(
     _In_ uint32_t                             hostNode,
+    _In_ enum FdtPlatformDependencyKind       kind,
     _In_ const struct DmDependencyOperations* operations,
     _In_ void*                                context);
 
 /**
- * @brief Remove the owner of a dependency node once all of its tokens are
- * released. The caller frees the owner's context only after this succeeded.
+ * @brief Remove the owner of one kind of a dependency node once all of its
+ * tokens are released. An owner of another kind on the same node stays. The
+ * caller frees the owner's context only after every registration that uses
+ * it is removed.
  *
  * @param hostNode Firmware node offset the owner was registered for.
+ * @param kind     Kind the owner was registered for.
  * @return OS_EOK when removed, OS_EBUSY while devices still hold tokens, or
- *         OS_ENOENT when the node has no owner.
+ *         OS_ENOENT when the node has no owner of that kind.
  */
 __EXTERN oserr_t
 DmDependencyUnregister(
-    _In_ uint32_t hostNode);
+    _In_ uint32_t                       hostNode,
+    _In_ enum FdtPlatformDependencyKind kind);
 
 #endif //!__DEVICED_DEPENDENCY_OWNERS_H__

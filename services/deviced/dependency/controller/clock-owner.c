@@ -250,6 +250,7 @@ DmControllerClocksRegister(
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
         status = DmDependencyRegister(
             controller->ClockNodes[i].Node,
+            FdtPlatformClock,
             &g_controllerClockOperations,
             &controller->ClockNodes[i]
         );
@@ -287,7 +288,7 @@ DmControllerClocksUnregister(
     // which is why this is a warning.
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
         node = controller->ClockNodes[i].Node;
-        users = DmDependencyUsers(node);
+        users = DmDependencyUsers(node, FdtPlatformClock);
         if (users != 0) {
             WARNING("DmControllerClocksUnregister: clock node %u still has %u users (%u)",
                     node, users, OS_EBUSY);
@@ -300,7 +301,7 @@ DmControllerClocksUnregister(
     // registered, also when a node fails.
     while (controller->ClockNodeCount != 0) {
         node = controller->ClockNodes[controller->ClockNodeCount - 1].Node;
-        status = DmDependencyUnregister(node);
+        status = DmDependencyUnregister(node, FdtPlatformClock);
         if (status != OS_EOK && status != OS_ENOENT) {
             ERROR("DmControllerClocksUnregister: clock node %u could not be unregistered (%u)",
                   node, status);

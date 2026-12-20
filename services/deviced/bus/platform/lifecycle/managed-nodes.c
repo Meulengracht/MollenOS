@@ -16,9 +16,8 @@
  *
  * Firmware nodes that the platform bus does not publish, because the kernel
  * or another bus handles them: memory, interrupt controllers, the timer,
- * PSCI, the console, PCI hosts, and the power controllers and HDMI reset and
- * clock blocks that deviced programs itself. collect.c asks
- * PlatformNodeIsManaged for every node it walks.
+ * PSCI, the console and PCI hosts. collect.c asks PlatformNodeIsManaged for
+ * every node it walks.
  */
 
 #include <bus/platform/lifecycle/managed-nodes.h>
@@ -60,13 +59,6 @@ static const char* const g_broadcomCompatibles[] = {
     // PCI host drivers currently program these reset controllers directly.
     "brcm,bcm7216-pcie-sata-rescal",
     "brcm,brcmstb-reset",
-    // deviced's pm owner (owners/pm.c) programs these power controllers.
-    // A driver must not map the same registers.
-    "brcm,bcm2711-pm",
-    "brcm,bcm2712-pm",
-    // deviced's dvp owner (owners/dvp.c) programs the HDMI resets and clock
-    // gates of this block. A driver must not map the same registers.
-    "brcm,brcm2711-dvp",
     // Kernel BCM2712 IOMMU units and their shared cache controller. Exposing
     // these registers to drivers would let a driver disable translation.
     "brcm,bcm2712-iommu",

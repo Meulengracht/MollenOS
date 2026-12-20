@@ -14,16 +14,24 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Devices that work as GPIO or clock controllers for other devices, or as
- * the way to the platform firmware.
+ * Devices that work as GPIO, clock, pin, reset or power domain controllers
+ * for other devices, or as the way to the platform firmware.
  *
- * A driver enables its device as a GPIO controller, a clock controller, the
- * way to the firmware, or any mix of them. deviced then finds the controller
- * nodes behind the device in the firmware tree, limited and extended by the
- * driver's manifest ("controller-compatibles" and "clock-routes"), and:
+ * A driver enables its device as a GPIO controller, a clock controller, a pin
+ * controller, a reset controller, a power domain controller, the way to the
+ * firmware, or any mix of them. deviced then finds the controller nodes behind the device in the
+ * firmware tree, limited and extended by the driver's manifest
+ * ("controller-compatibles" and "clock-routes"), and:
  * - registers a clock dependency owner for every clock controller node, which
  *   forwards to the driver through the clock controller contract
  *   (clock-owner.c),
+ * - registers a pin-state owner for the pin controller node, which forwards
+ *   through the pin controller contract (pins-owner.c),
+ * - registers a reset owner for the reset controller node, which forwards
+ *   through the reset controller contract (reset-owner.c),
+ * - registers a power domain owner for the power domain controller node,
+ *   which forwards through the power domain controller contract
+ *   (power-domain-owner.c). Both count their users in switch-owner.c,
  * - forwards GPIO line requests from inside deviced to the driver through
  *   the GPIO controller contract (gpio.h and gpio.c),
  * - forwards the firmware requests of other drivers, once their bus has
@@ -79,10 +87,12 @@ DmControllerInUse(
 
     users = controller->GpioUsers;
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
-        users += DmDependencyUsers(controller->PinsNode);
+        users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
     }
+    users += DmControllerSwitchesUsers(&controller->Resets);
+    users += DmControllerSwitchesUsers(&controller->PowerDomains);
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        users += DmDependencyUsers(controller->ClockNodes[i].Node);
+        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);
     }
     return users != 0;
 }
@@ -151,18 +161,20 @@ __ControllerUsers(
     uint32_t users = controller->GpioUsers;
 
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
-        users += DmDependencyUsers(controller->PinsNode);
+        users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
     }
+    users += DmControllerSwitchesUsers(&controller->Resets);
+    users += DmControllerSwitchesUsers(&controller->PowerDomains);
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        users += DmDependencyUsers(controller->ClockNodes[i].Node);
+        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);
     }
     return users;
 }
 
-// Frees a controller record once none of its clock nodes is registered.
-// A registration points into the record. When one stays registered, the
-// record is kept on its device as an ended controller. No request is sent
-// for an ended controller, and DmControllerCollect frees it
+// Frees a controller record once none of its clock, pin, reset and power
+// domain nodes is registered. A registration points into the record. When one stays
+// registered, the record is kept on its device as an ended controller. No
+// request is sent for an ended controller, and DmControllerCollect frees it
 // once its last user has left.
 static oserr_t
 __ControllerFree(
@@ -186,6 +198,24 @@ __ControllerFree(
               consumer->Node, controller->PinsNode, status);
         consumer->Controller = controller;
         __ControllerEnd(controller, "its pin node could not be unregistered");
+        return status;
+    }
+
+    status = DmControllerResetsUnregister(controller);
+    if (status != OS_EOK) {
+        ERROR("__ControllerFree: node %u keeps its controller record, reset node %u is still registered (%u)",
+              consumer->Node, controller->Resets.Node, status);
+        consumer->Controller = controller;
+        __ControllerEnd(controller, "its reset node could not be unregistered");
+        return status;
+    }
+
+    status = DmControllerPowerDomainsUnregister(controller);
+    if (status != OS_EOK) {
+        ERROR("__ControllerFree: node %u keeps its controller record, power domain node %u is still registered (%u)",
+              consumer->Node, controller->PowerDomains.Node, status);
+        consumer->Controller = controller;
+        __ControllerEnd(controller, "its power domain node could not be unregistered");
         return status;
     }
 
@@ -376,9 +406,67 @@ __ControllerCreate(
     controller->Principal = principal;
     controller->GpioNode = FDT_CONTROLLER_NONE;
     controller->PinsNode = FDT_CONTROLLER_NONE;
+    DmControllerResetsInitialize(controller);
+    DmControllerPowerDomainsInitialize(controller);
     controller->Next = g_controllers;
     g_controllers = controller;
     return controller;
+}
+
+// Undoes the owner registrations of an enable that failed part way, last
+// registered first. registered holds the kinds whose owners this call
+// registered. A record that this call created goes away again. A failed
+// registration has undone itself, so nothing of it points into the record.
+// __ControllerFree checks that every registration is gone and keeps the
+// record otherwise.
+static void
+__ControllerEnableUndo(
+    _In_ struct DmDependencyConsumer* consumer,
+    _In_ struct DmController*         controller,
+    _In_ uint32_t                     registered,
+    _In_ int                          created)
+{
+    oserr_t status;
+
+    if (registered & DEVICE_CONTROLLER_POWER_DOMAIN) {
+        status = DmControllerPowerDomainsUnregister(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u power domain node could not be rolled back (%u)",
+                  consumer->Node, status);
+        }
+    }
+
+    if (registered & DEVICE_CONTROLLER_RESET) {
+        status = DmControllerResetsUnregister(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u reset node could not be rolled back (%u)",
+                  consumer->Node, status);
+        }
+    }
+
+    if (registered & DEVICE_CONTROLLER_PINS) {
+        status = DmControllerPinsUnregister(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u pin node could not be rolled back (%u)",
+                  consumer->Node, status);
+        }
+    }
+
+    if (registered & DEVICE_CONTROLLER_CLOCK) {
+        status = DmControllerClocksUnregister(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u clock nodes could not be rolled back (%u)",
+                  consumer->Node, status);
+        }
+    }
+
+    if (created) {
+        status = __ControllerFree(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u controller record could not be freed (%u)",
+                  consumer->Node, status);
+        }
+    }
 }
 
 // Steps:
@@ -386,8 +474,10 @@ __ControllerCreate(
 // 2. Free an ended record and refuse enabled kinds (__ControllerCheckExisting).
 // 3. Find the controller nodes (__ControllerFindNodes).
 // 4. Create a record when there is none (__ControllerCreate).
-// 5. Register clock nodes, record the GPIO node and the kinds. The firmware
-//    kind needs only its bit in Kinds.
+// 5. Register the clock nodes, the pin node, the reset node and the power
+//    domain node, record the GPIO node and the kinds. The firmware kind needs only its bit in Kinds.
+//    A failed registration undoes the ones before it
+//    (__ControllerEnableUndo).
 // Every check runs before a record is created. The caller releases the
 // devices that waited for these controllers once this has returned, so
 // they are released only after the controller is fully recorded.
@@ -401,9 +491,9 @@ __ControllerEnable(
     struct DmController*      controller = consumer->Controller;
     struct FdtControllerNodes nodes;
     uuid_t                    driverHandle;
+    uint32_t                  registered = 0;
     int                       created = 0;
     oserr_t                   status;
-    oserr_t                   freeStatus;
 
     // The controller's device must stay prepared while other devices use it.
     // Preparation also proves the caller is the process that drives it.
@@ -433,39 +523,37 @@ __ControllerEnable(
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
         status = DmControllerClocksRegister(controller, &nodes);
         if (status != OS_EOK) {
-            // A record made for this call goes away again. The failed
-            // registration has undone itself, so nothing points into it.
-            // __ControllerFree checks that and keeps the record otherwise.
-            if (created) {
-                freeStatus = __ControllerFree(controller);
-                if (freeStatus != OS_EOK) {
-                    ERROR("__ControllerEnable: node %u controller record could not be freed (%u)",
-                          consumer->Node, freeStatus);
-                }
-            }
+            __ControllerEnableUndo(consumer, controller, registered, created);
             return status;
         }
+        registered |= DEVICE_CONTROLLER_CLOCK;
     }
 
     if (kinds & DEVICE_CONTROLLER_PINS) {
         status = DmControllerPinsRegister(controller, &nodes);
         if (status != OS_EOK) {
-            if (kinds & DEVICE_CONTROLLER_CLOCK) {
-                freeStatus = DmControllerClocksUnregister(controller);
-                if (freeStatus != OS_EOK) {
-                    ERROR("__ControllerEnable: node %u clock nodes could not be rolled back (%u)",
-                          consumer->Node, freeStatus);
-                }
-            }
-            if (created) {
-                freeStatus = __ControllerFree(controller);
-                if (freeStatus != OS_EOK) {
-                    ERROR("__ControllerEnable: node %u controller record could not be freed (%u)",
-                          consumer->Node, freeStatus);
-                }
-            }
+            __ControllerEnableUndo(consumer, controller, registered, created);
             return status;
         }
+        registered |= DEVICE_CONTROLLER_PINS;
+    }
+
+    if (kinds & DEVICE_CONTROLLER_RESET) {
+        status = DmControllerResetsRegister(controller, &nodes);
+        if (status != OS_EOK) {
+            __ControllerEnableUndo(consumer, controller, registered, created);
+            return status;
+        }
+        registered |= DEVICE_CONTROLLER_RESET;
+    }
+
+    if (kinds & DEVICE_CONTROLLER_POWER_DOMAIN) {
+        status = DmControllerPowerDomainsRegister(controller, &nodes);
+        if (status != OS_EOK) {
+            __ControllerEnableUndo(consumer, controller, registered, created);
+            return status;
+        }
+        registered |= DEVICE_CONTROLLER_POWER_DOMAIN;
     }
 
     if (kinds & DEVICE_CONTROLLER_GPIO) {
@@ -474,9 +562,11 @@ __ControllerEnable(
 
     controller->Kinds |= kinds;
     consumer->Controller = controller;
-    NOTICE("Platform: %s works as a controller (gpio node %u, %u clock nodes, firmware requests %s)",
+    NOTICE("Platform: %s works as a controller (gpio node %u, %u clock nodes, pin node %u, reset node %u, "
+           "power domain node %u, firmware requests %s)",
            consumer->Name,
-           controller->GpioNode, controller->ClockNodeCount,
+           controller->GpioNode, controller->ClockNodeCount, controller->PinsNode, controller->Resets.Node,
+           controller->PowerDomains.Node,
            (controller->Kinds & DEVICE_CONTROLLER_FIRMWARE) ? "yes" : "no");
     return OS_EOK;
 }
@@ -502,11 +592,11 @@ __ControllerDisable(
         return OS_EPERMISSIONS;
     }
 
-    // A busy kind must leave the other kind enabled as well, so both are
-    // checked before anything changes. The GPIO users are checked here. The
-    // clock users are checked by DmControllerClocksUnregister, which
-    // changes nothing when a clock is still held and is the only step below
-    // that can fail.
+    // A busy kind must leave the other kinds enabled as well, so all of them
+    // are checked before anything changes. The GPIO, pin, reset and power
+    // domain users are checked here. The clock users are checked by
+    // DmControllerClocksUnregister, which changes nothing when a clock is
+    // still held.
     if ((kinds & DEVICE_CONTROLLER_GPIO) && controller->GpioUsers != 0) {
         WARNING("__ControllerDisable: node %u still has %u GPIO users (%u)",
                 consumer->Node, controller->GpioUsers, OS_EBUSY);
@@ -514,13 +604,25 @@ __ControllerDisable(
     }
 
     if ((kinds & DEVICE_CONTROLLER_PINS) && controller->PinsNode != FDT_CONTROLLER_NONE) {
-        uint32_t pinUsers = DmDependencyUsers(controller->PinsNode);
+        uint32_t pinUsers = DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
 
         if (pinUsers != 0) {
             WARNING("__ControllerDisable: node %u still has %u pin users (%u)",
                     consumer->Node, pinUsers, OS_EBUSY);
             return OS_EBUSY;
         }
+    }
+
+    if ((kinds & DEVICE_CONTROLLER_RESET) && DmControllerSwitchesUsers(&controller->Resets) != 0) {
+        WARNING("__ControllerDisable: node %u still has %u reset users (%u)",
+                consumer->Node, DmControllerSwitchesUsers(&controller->Resets), OS_EBUSY);
+        return OS_EBUSY;
+    }
+
+    if ((kinds & DEVICE_CONTROLLER_POWER_DOMAIN) && DmControllerSwitchesUsers(&controller->PowerDomains) != 0) {
+        WARNING("__ControllerDisable: node %u still has %u power domain users (%u)",
+                consumer->Node, DmControllerSwitchesUsers(&controller->PowerDomains), OS_EBUSY);
+        return OS_EBUSY;
     }
 
     if (kinds & DEVICE_CONTROLLER_CLOCK) {
@@ -532,6 +634,20 @@ __ControllerDisable(
 
     if (kinds & DEVICE_CONTROLLER_PINS) {
         status = DmControllerPinsUnregister(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_RESET) {
+        status = DmControllerResetsUnregister(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    if (kinds & DEVICE_CONTROLLER_POWER_DOMAIN) {
+        status = DmControllerPowerDomainsUnregister(controller);
         if (status != OS_EOK) {
             return status;
         }
@@ -625,8 +741,9 @@ DmControllerCollect(void)
  * Controllers of the ACPI device bus (stage N3 of docs/acpi-input-design.md).
  *****************************************************************************/
 
-// The kinds a device of the ACPI device bus may enable. Clocks and the
-// firmware have no ACPI description that deviced could use.
+// The kinds a device of the ACPI device bus may enable. Clocks, pin states,
+// reset lines, power domains and the firmware have no ACPI description that
+// deviced could use.
 #define __CONTROLLER_ACPI_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_I2C)
 
 struct DmController*

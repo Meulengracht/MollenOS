@@ -20,6 +20,9 @@
  * match of the two host types, their link settings, and the MIP, which is the
  * BCM2712's MSI controller. FdtResolvePciDependencies reads the reset controls
  * and the clock of a host for the host drivers in bus/pci/hosts/broadcom.
+ * firmware/bindings/platform.c and dependencies.c reach it through
+ * g_fdtPlatformBoardHooks for two facts about the Raspberry Pi 4 trees: a
+ * register range they give too short, and the clocks of the pm node.
  */
 
 //#define __TRACE
@@ -29,6 +32,7 @@
 
 #include <firmware/boards/bcm.h>
 #include <firmware/bindings/dependencies.h>
+#include <firmware/bindings/platform.h>
 #include <firmware/tree/tree.h>
 
 // The compatible name of the Broadcom MIP, the block of the BCM2712 that
@@ -480,4 +484,45 @@ const struct FdtPciBoardHooks g_fdtPciBoardHooks = {
     .HostSettings = __BcmHostSettings,
     .IsMsiController = __BcmIsMip,
     .MsiController = __BcmMipController
+};
+
+// The identity register of the BCM2711 V3D bus bridge sits at offset 0x20 of
+// the "rpivid_asb" range of the pm node, and reads 0x62726467 ("brdg"). The
+// Raspberry Pi 4 trees give that range 0x20 bytes, so the register lies just
+// past its end, in the same 4 KiB page. The pm block of the brcm-soc module
+// reads it before it powers the GPU on.
+#define __BCM2711_BRIDGE_RANGE_LENGTH 0x24U
+
+static uint64_t
+__BcmMinimumRangeLength(
+    _In_ const struct FdtNode* node,
+    _In_ const char*           rangeName)
+{
+    if (FdtCompatible(node, "brcm,bcm2711-pm") && strcmp(rangeName, "rpivid_asb") == 0) {
+        return __BCM2711_BRIDGE_RANGE_LENGTH;
+    }
+    return 0;
+}
+
+// The "clocks" of the BCM2711 pm node belong to its power domains (v3d,
+// peri_image, h264, isp). The node itself needs none of them. Linux's
+// drivers/pmdomain/bcm/bcm2835-power.c looks a clock up for each domain by
+// the domain's name (devm_clk_get_optional in bcm2835_init_power_domain) and
+// switches it around the bridge steps of that domain (bcm2835_asb_power_on,
+// bcm2835_asb_power_off). The pm block of the brcm-soc module serves only the
+// V3D domain, and the V3D node holds its clock (firmware clock 5) through its
+// own plan. Vali has no driver for the cprman clocks 29, 23 and 22, so as its
+// own dependencies the node would wait for owners that never come. The rule
+// goes away when Vali has a cprman driver or the module serves the image
+// domains.
+static int
+__BcmClocksAreDependencies(
+    _In_ const struct FdtNode* node)
+{
+    return !FdtCompatible(node, "brcm,bcm2711-pm");
+}
+
+const struct FdtPlatformBoardHooks g_fdtPlatformBoardHooks = {
+    .MinimumRangeLength = __BcmMinimumRangeLength,
+    .ClocksAreDependencies = __BcmClocksAreDependencies
 };

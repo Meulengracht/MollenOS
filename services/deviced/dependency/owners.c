@@ -16,10 +16,13 @@
  *
  * Dependency owners.
  *
- * An owner registers its operations for one firmware node, such as a clock
- * controller or a regulator. DevicePrepare (consumer/prepare.c) then finds
- * the owner of every entry in a device's dependency plan here. One list
- * holds the owners of the whole machine, and the dependency lock protects it.
+ * An owner registers its operations for one firmware node and one kind of
+ * dependency, such as the clocks of a clock controller or the supply of a
+ * regulator. DevicePrepare (consumer/prepare.c) then finds the owner of every
+ * entry in a device's dependency plan here, by the node and the kind of the
+ * entry. One node can have an owner for each kind: a block with clocks and
+ * reset lines can have its clock owner and its reset owner. One list holds
+ * the owners of the whole machine, and the dependency lock protects it.
  */
 
 #include <ddk/utils.h>
@@ -53,15 +56,16 @@ DmDependencyUnlock(void)
 }
 
 static struct DmDependencyOwner*
-__FindNodeOwner(
-    _In_ uint32_t node)
+__FindOwner(
+    _In_ uint32_t                       node,
+    _In_ enum FdtPlatformDependencyKind kind)
 {
     struct DmDependencyOwner* owner;
 
-    // Each controller has one entry, so the
-    // list is short enough to search by firmware node.
+    // Each controller has an entry per kind it serves, so the list is short
+    // enough to search by firmware node and kind.
     for (owner = g_owners; owner != NULL; owner = owner->Next) {
-        if (owner->Node == node) {
+        if (owner->Node == node && owner->Kind == kind) {
             return owner;
         }
     }
@@ -74,7 +78,7 @@ DmDependencyFindOwner(
 {
     struct DmDependencyOwner* owner;
 
-    owner = __FindNodeOwner(dependency->NodeOffset);
+    owner = __FindOwner(dependency->NodeOffset, dependency->Kind);
     if (owner == NULL) {
         return NULL;
     }
@@ -90,36 +94,39 @@ DmDependencyFindOwner(
 
 uint32_t
 DmDependencyUsers(
-    _In_ uint32_t hostNode)
+    _In_ uint32_t                       hostNode,
+    _In_ enum FdtPlatformDependencyKind kind)
 {
     struct DmDependencyOwner* owner;
 
-    owner = __FindNodeOwner(hostNode);
+    owner = __FindOwner(hostNode, kind);
     return owner == NULL ? 0 : owner->Users;
 }
 
 oserr_t
 DmDependencyRegister(
     _In_ uint32_t                             hostNode,
+    _In_ enum FdtPlatformDependencyKind       kind,
     _In_ const struct DmDependencyOperations* operations,
     _In_ void*                                context)
 {
     struct DmDependencyOwner* owner;
 
-    if (__FindNodeOwner(hostNode) != NULL) {
-        WARNING("DmDependencyRegister: node %u already has a dependency owner (%u)",
-                hostNode, OS_EEXISTS);
+    if (__FindOwner(hostNode, kind) != NULL) {
+        WARNING("DmDependencyRegister: node %u already has a dependency owner of kind %u (%u)",
+                hostNode, (uint32_t)kind, OS_EEXISTS);
         return OS_EEXISTS;
     }
 
     owner = calloc(1, sizeof(struct DmDependencyOwner));
     if (owner == NULL) {
-        ERROR("DmDependencyRegister: node %u could not allocate its owner record (%u)",
-              hostNode, OS_EOOM);
+        ERROR("DmDependencyRegister: node %u kind %u could not allocate its owner record (%u)",
+              hostNode, (uint32_t)kind, OS_EOOM);
         return OS_EOOM;
     }
 
     owner->Node = hostNode;
+    owner->Kind = kind;
     owner->Operations = operations;
     owner->Context = context;
     owner->Next = g_owners;
@@ -129,7 +136,8 @@ DmDependencyRegister(
 
 oserr_t
 DmDependencyUnregister(
-    _In_ uint32_t hostNode)
+    _In_ uint32_t                       hostNode,
+    _In_ enum FdtPlatformDependencyKind kind)
 {
     struct DmDependencyOwner** link;
     struct DmDependencyOwner*  owner;
@@ -138,15 +146,15 @@ DmDependencyUnregister(
     // without tracking the previous node separately.
     for (link = &g_owners; *link != NULL; link = &(*link)->Next) {
         owner = *link;
-        if (owner->Node != hostNode) {
+        if (owner->Node != hostNode || owner->Kind != kind) {
             continue;
         }
 
         // A prepared device may need its owner long after DevicePrepare
         // returns. Keep the owner registered until every token is released.
         if (owner->Users) {
-            WARNING("DmDependencyUnregister: node %u still has %u users (%u)",
-                    hostNode, owner->Users, OS_EBUSY);
+            WARNING("DmDependencyUnregister: node %u kind %u still has %u users (%u)",
+                    hostNode, (uint32_t)kind, owner->Users, OS_EBUSY);
             return OS_EBUSY;
         }
 

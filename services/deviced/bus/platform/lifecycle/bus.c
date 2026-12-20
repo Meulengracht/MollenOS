@@ -34,9 +34,7 @@
 #include <bus/platform/lifecycle/collect.h>
 #include <bus/platform/requests/device.h>
 #include <bus/platform/requests/prepare.h>
-#include <bus/platform/owners/dvp.h>
 #include <bus/platform/owners/pins.h>
-#include <bus/platform/owners/pm.h>
 #include <bus/platform/lifecycle/waiting.h>
 
 oserr_t
@@ -99,34 +97,6 @@ PlatformBusCreate(
     status = PlatformPinControllersRegister(bus);
     if (status != OS_EOK) {
         ERROR("PlatformBusCreate: tree %p pin controller registration failed (%u)", tree, status);
-        cleanup = PlatformBusDestroy(bus);
-        if (cleanup != OS_EOK) {
-            ERROR("PlatformBusCreate: tree %p partial bus could not be destroyed and is leaked (%u)",
-                  tree, cleanup);
-        }
-        return status;
-    }
-
-    // The V3D power domain and reset of the pm nodes get their owner here
-    // too, for the same reason. Registration only reads the tree. Only a
-    // failed allocation stops the bus.
-    status = PlatformPowerManagersRegister(bus);
-    if (status != OS_EOK) {
-        ERROR("PlatformBusCreate: tree %p power manager registration failed (%u)", tree, status);
-        cleanup = PlatformBusDestroy(bus);
-        if (cleanup != OS_EOK) {
-            ERROR("PlatformBusCreate: tree %p partial bus could not be destroyed and is leaked (%u)",
-                  tree, cleanup);
-        }
-        return status;
-    }
-
-    // The HDMI resets and clock gates of the dvp nodes get their owner here
-    // too, for the same reason. Registration only reads the tree. Only a
-    // failed allocation stops the bus.
-    status = PlatformDvpBlocksRegister(bus);
-    if (status != OS_EOK) {
-        ERROR("PlatformBusCreate: tree %p dvp block registration failed (%u)", tree, status);
         cleanup = PlatformBusDestroy(bus);
         if (cleanup != OS_EOK) {
             ERROR("PlatformBusCreate: tree %p partial bus could not be destroyed and is leaked (%u)",
@@ -413,7 +383,7 @@ PlatformBusDestroy(
         }
     }
 
-    // The bus registered the regulator, pin state, pm and dvp owners itself.
+    // The bus registered the regulator and pin state owners itself.
     // Remove them once no device holds one. Only a prepared device holds either, and
     // the check above has already refused those, so neither removal is
     // expected to be busy. The clock owners of the bus's controllers went
@@ -429,25 +399,6 @@ PlatformBusDestroy(
     status = PlatformPinControllersRemove(bus);
     if (status != OS_EOK) {
         TRACE("PlatformBusDestroy: bus %u pin states are still in use (%u)", bus->DeviceId, status);
-        DmDependencyUnlock();
-        usched_mtx_unlock(&bus->Lock);
-        return status;
-    }
-
-    // A pm owner also unmaps its registers here. That can fail, and the
-    // owner then stays for the next attempt.
-    status = PlatformPowerManagersRemove(bus);
-    if (status != OS_EOK) {
-        TRACE("PlatformBusDestroy: bus %u power managers could not be removed (%u)", bus->DeviceId, status);
-        DmDependencyUnlock();
-        usched_mtx_unlock(&bus->Lock);
-        return status;
-    }
-
-    // A dvp owner unmaps its registers here too, with the same retry.
-    status = PlatformDvpBlocksRemove(bus);
-    if (status != OS_EOK) {
-        TRACE("PlatformBusDestroy: bus %u dvp blocks could not be removed (%u)", bus->DeviceId, status);
         DmDependencyUnlock();
         usched_mtx_unlock(&bus->Lock);
         return status;

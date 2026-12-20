@@ -150,7 +150,7 @@ __PinsVisit(
 
     usched_mtx_lock(&walk->Bus->Lock);
     DmDependencyLock();
-    status = DmDependencyRegister(node->NodeOffset, &g_pinOperations, controller);
+    status = DmDependencyRegister(node->NodeOffset, FdtPlatformPins, &g_pinOperations, controller);
     DmDependencyUnlock();
     if (status == OS_EOK) {
         controller->Next = walk->Bus->PinControllers;
@@ -194,7 +194,7 @@ PlatformPinControllersRemove(
 
     // Check every controller first, so a busy one leaves all of them in place.
     for (controller = bus->PinControllers; controller != NULL; controller = controller->Next) {
-        if (DmDependencyUsers(controller->Node) != 0) {
+        if (DmDependencyUsers(controller->Node, FdtPlatformPins) != 0) {
             TRACE("PlatformPinControllersRemove: pin controller %s still has users", controller->Name);
             return OS_EBUSY;
         }
@@ -202,7 +202,7 @@ PlatformPinControllersRemove(
 
     while (bus->PinControllers != NULL) {
         controller = bus->PinControllers;
-        status = DmDependencyUnregister(controller->Node);
+        status = DmDependencyUnregister(controller->Node, FdtPlatformPins);
         if (status != OS_EOK) {
             ERROR("PlatformPinControllersRemove: pin controller %s could not be unregistered (%u)",
                   controller->Name, status);

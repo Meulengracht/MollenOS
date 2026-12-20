@@ -14,8 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding for the GPIO and clock controllers behind a controller's
- * device, and for its way to the platform firmware. Everything here reads the
+ * Firmware decoding for the GPIO, clock, reset, power domain and pin
+ * controllers behind a controller's device, and for its way to the platform
+ * firmware. Everything here reads the
  * device tree only. No hardware is touched.
  */
 
@@ -84,20 +85,29 @@ struct FdtClockRoute {
  * GpioNode is a validated "gpio-controller" with "#gpio-cells" equal to 2, or
  * FDT_CONTROLLER_NONE. ClockNode is a node with "#clock-cells" equal to 1, or
  * FDT_CONTROLLER_NONE. Its clock cells are passed to the driver unchanged.
+ * ResetNode is a node with "#reset-cells" equal to 1, or FDT_CONTROLLER_NONE.
+ * Its reset cells are passed to the driver unchanged as line numbers.
+ * PowerDomainNode is a node with "#power-domain-cells" equal to 1, or
+ * FDT_CONTROLLER_NONE. Its cells are passed to the driver unchanged as
+ * domain numbers.
+ * PinsNode is the device's own node when it has child pin-state nodes, or
+ * FDT_CONTROLLER_NONE.
  * Routes lists the resolved clock routes of the driver manifest: clocks of
  * other nodes that the same controller driver controls.
  */
 struct FdtControllerNodes {
     uint32_t             GpioNode;
     uint32_t             ClockNode;
+    uint32_t             ResetNode;
+    uint32_t             PowerDomainNode;
     uint32_t             PinsNode;
     uint32_t             RouteCount;
     struct FdtClockRoute Routes[FDT_CONTROLLER_MAX_ROUTES];
 };
 
 /**
- * @brief Find the GPIO controller and clock controllers that sit behind a
- * device, and check that the platform firmware sits behind it.
+ * @brief Find the GPIO, clock, reset, power domain and pin controllers that
+ * sit behind a device, and check that the platform firmware sits behind it.
  *
  * A client node is an enabled node whose "mboxes" property names the device.
  * A candidate child is an enabled direct child of a client node. When the
@@ -109,6 +119,11 @@ struct FdtControllerNodes {
  * route is resolved: a route applies to the one enabled node with its
  * compatible and "#clock-cells" equal to 1. A route whose compatible matches
  * no such node is skipped.
+ * Reset: the device's own node when it has a "#reset-cells" property.
+ * Otherwise the candidate child that has "#reset-cells". There are no reset
+ * routes.
+ * Power domain: the same rule with "#power-domain-cells".
+ * Pins: the device's own node when it has child nodes.
  * Firmware: the device has at least one client node. No node is recorded.
  *
  * The caller must hold a tree reference during this call.
@@ -116,8 +131,9 @@ struct FdtControllerNodes {
  * @param tree Parsed firmware tree.
  * @param node Node offset of the controller's device.
  * @param kinds Any mix of DEVICE_CONTROLLER_GPIO, DEVICE_CONTROLLER_CLOCK,
- *              DEVICE_CONTROLLER_FIRMWARE and DEVICE_CONTROLLER_PINS. Only the
- *              requested kinds are decoded.
+ *              DEVICE_CONTROLLER_FIRMWARE, DEVICE_CONTROLLER_PINS,
+ *              DEVICE_CONTROLLER_RESET and DEVICE_CONTROLLER_POWER_DOMAIN.
+ *              Only the requested kinds are decoded.
  * @param rules Controller rules from the manifest of the device's driver, or
  *              NULL for none. Routes are used only for DEVICE_CONTROLLER_CLOCK.
  * @param nodes Receives the nodes on success. Unchanged on failure.
@@ -127,7 +143,8 @@ struct FdtControllerNodes {
  *         OS_EINVALPARAMS for a missing or malformed node or property, or
  *         rules whose lists are missing.
  *         OS_ENOTSUPPORTED for a binding deviced cannot use, such as a
- *         "#gpio-cells" value other than 2, two candidate children with the
+ *         "#gpio-cells" value other than 2, a "#clock-cells",
+ *         "#reset-cells" or "#power-domain-cells" value other than 1, two candidate children with the
  *         same property, two enabled nodes for one route, or more than
  *         FDT_CONTROLLER_MAX_ROUTES routes or FDT_CONTROLLER_MAX_COMPATIBLES
  *         compatibles.

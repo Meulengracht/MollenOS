@@ -14,9 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Requests from deviced to a GPIO controller, clock controller or platform
- * firmware driver, each with a deadline. This is the one way the GPIO lines
- * (gpio.c), the clock owner (clock-owner.c) and the firmware requests
+ * Requests from deviced to a GPIO, clock, pin, reset or power domain
+ * controller driver, or to a platform firmware driver, each with a deadline.
+ * This is the one way the GPIO lines (gpio.c), the clock owner
+ * (clock-owner.c), the pin owner (pins-owner.c), the reset and power domain
+ * owners (reset-owner.c, power-domain-owner.c) and the firmware requests
  * (firmware.c) reach a controller driver. Each request:
  * 1. refuses a controller that has ended, with OS_ENOTCONNECTED, and sends
  *    nothing,
@@ -193,5 +195,26 @@ __EXTERN oserr_t
 DmControllerPinsRestore(
     _In_ struct DmController* controller,
     _In_ const char*          pin);
+
+// Puts one reset line into reset through contracts/reset.gr. line is the
+// cell of the consumer's "resets" reference.
+__EXTERN oserr_t
+DmControllerResetAssert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line);
+
+// Lets the device on one reset line run through contracts/reset.gr.
+__EXTERN oserr_t
+DmControllerResetDeassert(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             line);
+
+// Switches one power domain on or off through contracts/power_domain.gr.
+// domain is the cell of the consumer's "power-domains" reference.
+__EXTERN oserr_t
+DmControllerPowerDomainSetEnabled(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             domain,
+    _In_ int                  enabled);
 
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_CALLS_H__
