@@ -16,8 +16,8 @@
  *
  * The device list of the driver (device.c): registering and releasing
  * mailbox devices, the cleanup job for teardowns that did not finish, and the
- * service lock that the GPIO and clock requests in service.c take to reach a
- * device.
+ * service lock that the GPIO, clock and firmware requests in service.c take
+ * to reach a device.
  */
 
 #ifndef __RPI_FIRMWARE_DEVICE_H__
@@ -91,7 +91,7 @@ RpiDeviceReleaseAll(void);
  * must be followed by one RpiDeviceUnlock. While the lock is held, the device
  * cannot stop serving and its state cannot be released.
  *
- * @param deviceId Device that deviced names in a GPIO or clock request.
+ * @param deviceId Device that deviced names in a GPIO, clock or firmware request.
  * @return State of the device, or NULL when the driver has no such device or
  *         the device does not serve requests at this time.
  */

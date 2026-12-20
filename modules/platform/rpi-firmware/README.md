@@ -9,6 +9,11 @@ clock contract (`protocols/contracts/clock.gr`). deviced then switches them
 for other devices. How deviced uses a controller driver is described in
 [docs/device-controllers.md](../../../docs/device-controllers.md).
 
+The driver also serves the platform firmware contract
+(`protocols/contracts/firmware.gr`). Its one request tells the firmware to
+stop driving the display. deviced sends it only for the driver of the display
+scaler, see "Display stop request" below.
+
 The manifest `rpi-firmware.yaml` matches the mailbox compatible and asks only
 for `deviceio-access`. The message buffer comes from the device's DMA context,
 which needs no capability.
@@ -36,11 +41,11 @@ How deviced uses these keys is described in
 | --- | --- |
 | `main.c` | Module entry points (`OnLoad`, `OnUnload`, `OnEvent`, `OnUnregister`) and the driver contract handlers. |
 | `device.c`, `device.h` | Device list, serving state, controller enable and disable, setup and teardown order, the cleanup job and the service lock. |
-| `service.c` | The six GPIO and clock requests from deviced, each run under the service lock. |
+| `service.c` | The seven GPIO and clock requests and the display stop request from deviced, each run under the service lock. |
 | `firmware.c` | DevicePrepare and DeviceStart, register window, DMA context and message page, board information. |
 | `mailbox.c` | One message out on MAIL1, its answer back on MAIL0, under a deadline. |
 | `property.c` | Writes a one-tag request into a message slot and checks the answer. |
-| `gpio.c`, `clock.c` | The GPIO and clock services. |
+| `gpio.c`, `clock.c`, `display.c` | The GPIO, clock and display services. |
 | `log.c` | Failure texts and the rate-limited error line. |
 
 ## Setup and teardown
@@ -68,12 +73,15 @@ Setup runs when deviced registers the device:
    driver writes one NOTICE line, prints the value as `not given` and goes
    on. Any other failure, such as a deadline or a broken answer, still
    stops setup.
-7. The gpio and clock protocols are registered with the module's IPC server.
+7. The gpio, clock and firmware protocols are registered with the module's
+   IPC server.
 8. The device starts serving requests.
-9. `DeviceControllerEnable(GPIO | CLOCK)`. deviced may send a request before
-   this returns, which is why the device already serves. When the device tree
-   has nothing of one kind behind the mailbox (`OS_ENOENT`), each kind is
-   tried on its own. The missing one is logged and the other is kept.
+9. `DeviceControllerEnable(GPIO | CLOCK | FIRMWARE)`. deviced may send a
+   request before this returns, which is why the device already serves. When
+   the device tree has nothing of one kind behind the mailbox (`OS_ENOENT`),
+   each kind is tried on its own. A missing one is logged and the others are
+   kept. The firmware kind needs only the firmware node, which names the
+   mailbox in `mboxes`.
 
 Teardown undoes this, and each step runs once:
 
@@ -120,9 +128,23 @@ firmware's `CallLock`.
 Each call that serves a GPIO or clock request has 20 ms
 (`RPI_MAILBOX_CALL_DEADLINE_US`) from its start to the answer, both waits
 together. A property call normally takes well under a millisecond, and a few
-milliseconds for a clock change. deviced gives each request 100 ms
-(`DM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO direction takes two
-calls, so the worst case is 40 ms and 60 ms are left for IPC and scheduling.
+milliseconds for a clock change. deviced gives each of these requests 100 ms
+(`DM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO direction and raising a
+clock rate take two calls each, so the worst case is 40 ms and 60 ms are
+left for IPC and scheduling.
+
+The display stop call has 3 seconds (`RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US`),
+and deviced waits 3500 ms for that request
+(`DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS`). On a Pi 4 with a screen on HDMI1
+(2026-12-20) the firmware had a picture up and did not answer the stop
+within 20 ms. It then answered nothing for at least 240 ms more, so the next
+two clock requests (the SD card's and the display's) timed out too. With no
+screen at boot the same call was answered within 20 ms. Linux (branch
+rpi-6.12.y) waits 3 seconds for every firmware call and does not retry.
+While the stop waits, the service lock and `CallLock` are held, so every
+other request to this driver waits until the stop has its answer. An
+answered stop writes one NOTICE line with the time the firmware took, for
+example `RPI-FW 7: the firmware answered display stop tag 0x00030066 after 250 ms`.
 
 The calls of setup (step 6 above) have one second each
 (`RPI_MAILBOX_SETUP_DEADLINE_US`). No request of deviced waits for setup, so
@@ -130,8 +152,8 @@ the 100 ms do not limit them. Right after boot the firmware can be slow: on
 the Compute Module 5 the first call got no answer within 20 ms in two boots
 (2026-12-13 and 2026-12-14). The driver then gave the device up, no firmware
 clock had an owner, and the V3D module and the scaler never started. Linux
-waits one second for every firmware call (`rpi_firmware_transaction` in
-`drivers/firmware/raspberrypi.c`).
+(branch rpi-6.12.y) waits 3 seconds for every firmware call
+(`rpi_firmware_transaction` in `drivers/firmware/raspberrypi.c`).
 
 The status is read every 10 us with a busy wait for the first 1 ms of a call.
 After that the job sleeps 1 ms between reads, so a slow firmware does not hold
@@ -165,11 +187,12 @@ If all 64 slots wait, calls fail at once with `OS_EBUSY`.
 | Buffer code 0x80000001, the firmware could not parse the request | `OS_EDEVFAULT` |
 | Any other buffer code | `OS_EPROTOCOL` |
 | Tag code bit 31 clear on a clock or information tag | `OS_EPROTOCOL` |
-| Answer length longer than the value buffer (reading it would go past the buffer) | `OS_EPROTOCOL` |
+| Answer length longer than the value buffer (reading it would go past the buffer), on any tag but display stop | `OS_EPROTOCOL` |
 | `gpio` field of a GPIO answer not 0 after the call | `OS_EDEVFAULT` |
 | Clock state with bit 1 set, the firmware has no such clock | `OS_ENOENT` |
 | Clock answer for another clock id | `OS_EPROTOCOL` |
-| Line above 7, clock id outside 1 to 16, level above 1, unknown direction | `OS_EINVALPARAMS`, nothing is sent |
+| Rate in a set clock rate answer below the asked rate | `OS_EDEVFAULT` |
+| Line above 7, clock id outside 1 to 16, level above 1, unknown direction, minimum rate of 0 or above 0xFFFFFFFF | `OS_EINVALPARAMS`, nothing is sent |
 | Request for a device that is not serving | `OS_ENOENT` |
 
 No firmware call gives `OS_ENOTSUPPORTED`. deviced and the drivers above it
@@ -177,7 +200,7 @@ read that code as "the operation does not exist", for example an SD card
 supply that is always on. A tag the firmware did not answer says nothing like
 that, so it is `OS_EPROTOCOL`.
 
-Three things are not failures, because Linux does not treat them as such:
+Four things are not failures, because Linux does not treat them as such:
 
 - Tag code bit 31 clear on a GPIO tag. Linux checks only the buffer code after
   a property call and never reads the tag code. Its GPIO expander driver then
@@ -202,6 +225,8 @@ Three things are not failures, because Linux does not treat them as such:
   their request values. The length is shown once per tag in a NOTICE (trace
   level) line, `tag 0x... answered with N bytes, M expected`. That line only
   comes when bit 31 is set.
+- Tag code bit 31 clear, or an answer length longer than the empty value
+  buffer, on the display stop tag. See "Display stop request" below.
 - A set clock state answer that shows the old state. Linux reads no state
   back, and its clock driver notes that the firmware does not really stop a
   clock that is switched off. It is shown once in a NOTICE line.
@@ -216,6 +241,47 @@ a clock the firmware does not have, and the rate tag cannot tell the two
 apart. The clock contract allows 0 for a stopped clock. The clock state tag
 does tell a missing clock (bit 1), and gives `OS_ENOENT` for it.
 
+## Display stop request
+
+On a Raspberry Pi the firmware drives the display from boot on. Before
+Vali's display driver programs the scaler, the pixel valves and HDMI, the
+firmware must stop. deviced forwards the display driver's
+`DeviceDisplayStopFirmware` (`ddk/devices/display.h`) to this driver only
+for the driver of a prepared scaler (`brcm,bcm2711-hvs` or
+`brcm,bcm2712-hvs`).
+
+The driver sends tag 0x00030066 (`RPI_FIRMWARE_NOTIFY_DISPLAY_DONE` in Linux)
+with an empty value buffer: one call, under `CallLock`, with the 3 second
+deadline of the display stop (see "Deadline and polling" above). Only the
+buffer code decides: 0x80000000 is success.
+The driver reads no value from the answer and keeps no record, so the request
+is safe to repeat.
+
+This is what Linux does. `vc4_drm_bind` (`drivers/gpu/drm/vc4/vc4_drv.c`)
+sends the tag with no buffer and a size of 0, and only warns when it fails.
+`rpi_firmware_property_list` (`drivers/firmware/raspberrypi.c`) checks the
+transport and the buffer code, and reads neither the tag code nor the length
+the tag answers with.
+
+The first board runs (2026-12-19) answered the tag with buffer code success
+in two ways that the clock tags would refuse:
+
+- Pi 4: bit 31 of the tag code clear (tag code 0), as for set GPIO config.
+- CM5: bit 31 set and an answer length of 4 bytes, while the request has
+  room for none. The driver reads nothing past the empty value buffer.
+
+Both count as accepted. Each is shown once in a WARNING line:
+`RPI-FW 7: display stop tag 0x00030066 has tag code 0x00000000 (bit 31 clear), accepted as only the buffer code decides`
+or
+`RPI-FW 29: display stop tag 0x00030066 answered 4 bytes with room for 0, accepted as only the buffer code decides`.
+
+A firmware that refuses the tag (buffer code 0x80000001) fails the request
+with `OS_EDEVFAULT`, and one error line says "refused":
+`RPI-FW 12: display stop tag 0x00030066 refused: firmware could not parse the request (0x80000001), error 24, 0 repeats not logged`.
+Any other buffer code and a transport failure, such as the deadline, give the
+same line with "failed". Whether to go on without the tag is the display
+driver's choice.
+
 ## GPIO and clock requests
 
 GPIO lines 0 to 7 are firmware GPIOs 128 to 135. The requests follow Linux's
@@ -226,6 +292,24 @@ request each. Clock numbers are the firmware clock ids, passed through, so
 clock 12 is EMMC2. A request for clock 12 can also stand for cprman clock 51,
 through the manifest's clock route.
 
+A minimum rate request (`set_min_rate`) makes a clock run at the asked rate or
+faster, and never slower. The driver reads the rate first. When the clock
+already runs at the asked rate or faster, nothing is written and the request
+returns that rate. Otherwise the driver sends set clock rate with the asked
+rate and returns the rate in the answer. That rate must be the asked rate or
+more, or the request fails with `OS_EDEVFAULT`. Linux does not read that
+answer, but the display driver relies on the clock being fast enough. Both
+calls run under one hold of `CallLock`, so no other request changes the clock
+between them. The firmware takes a rate as one 32-bit word, so a rate above
+0xFFFFFFFF is refused. The rate tags have no "does not exist" bit: a clock the
+firmware does not have reads 0, and the set then fails with `OS_EDEVFAULT`.
+
+Nothing lowers a raised clock again. The driver keeps no record of who asked
+for which rate, because the rule "only ever raise" needs none. The cost is
+that a clock stays fast until the next boot, also after the device that asked
+for it has stopped. Linux asks for these rates with `clk_set_min_rate` on the
+firmware clocks of the scaler and of HDMI.
+
 The value buffer sizes and pre-filled fields match Linux:
 
 | Tag | Value buffer | Pre-filled |
@@ -235,8 +319,10 @@ The value buffer sizes and pre-filled fields match Linux:
 | Get GPIO state (0x00030041) | 8 bytes | gpio, state 0 |
 | Set GPIO state (0x00038041) | 8 bytes | gpio, level |
 | Get clock state, set clock state, get clock rate | 12 bytes | clock id, state (or 0), disable_turbo 0 |
+| Set clock rate (0x00038002) | 12 bytes | clock id, asked rate in Hz, disable_turbo 0 |
 | Firmware revision, board model, board revision | 4 bytes | 0 |
 | ARM memory | 8 bytes | 0 |
+| Notify display done (0x00030066) | 0 bytes | nothing |
 
 The request code word of every tag is 0, as in Linux. Linux leaves the words
 it does not set as they happen to be on its stack. The driver clears them.
@@ -271,13 +357,29 @@ Only real hardware can show:
   defined` at boot, so lines 4 and 6 may not switch at all.
 - What the firmware answers to switching a clock off, see the NOTICE line
   "answered state ... after switching it off".
+- What the firmware answers to a set clock rate request: whether the answer
+  holds the asked rate, a rounded rate or the old rate, and whether a clock
+  it does not have answers 0. Look for the error line "clock rate below the
+  asked rate".
 - That clock changes and GPIO changes finish within the 20 ms deadline.
-- How long the firmware can leave the first call of a boot unanswered. One
-  second is Linux's value. The two slow boots only show that it was more
-  than 20 ms, and that the answer was there when the cleanup job looked
-  about one second later.
+- How long the firmware can leave the first call of a boot unanswered. The
+  two slow boots only show that it was more than 20 ms, and that the answer
+  was there when the cleanup job looked about one second later. Linux
+  (rpi-6.12.y) waits 3 seconds for every call.
 - Whether setting a level on an input line fails, as the GPIO contract says.
   The driver sends it as Linux does and reports what the firmware answers.
+- What the firmware does after it accepts the display stop tag: whether it
+  stops the pixel valve and HDMI, whether it frees its framebuffer, and how
+  long it takes to answer when it has a picture up. On 2026-12-20 a Pi 4
+  with a screen on HDMI1 took more than 20 ms. The NOTICE line "the firmware
+  answered display stop tag ... after N ms" now shows the time, up to the
+  3 second deadline. Linux checks none of this. The answers themselves were
+  seen on 2026-12-19: the
+  Pi 4 left bit 31 of the tag code clear, and the CM5 set it with an answer
+  length of 4 bytes. Both answered with buffer code success. QEMU's `raspi4b`
+  machine does not implement the tag. It is expected to mark it answered with
+  length 0, as it does for the GPIO tags (not checked), so on QEMU the
+  request would succeed and change nothing.
 
 ## Tests
 
@@ -293,11 +395,18 @@ request bytes of every tag, the answer checks, short answers that succeed by
 their fields, the board's GPIO answer without bit 31 (with the `gpio` field
 cleared and left, for all four GPIO tags, and the note written once), clock
 and information tags that still need bit 31, the QEMU-style GPIO answer, the
-GPIO and clock services,
+GPIO and clock services, the minimum rate request (kept, raised, a rate
+below the asked one, an answer for another clock, an unknown clock, at most
+two calls and the deadline of each), the display stop request (its exact
+words, both board answers accepted with one note each, a refused tag, an
+unknown buffer code, an answer after 2 seconds that is accepted with the
+time in its NOTICE line, no answer before the 3 second deadline, GPIO and
+clock requests that still end after 20 ms, a repeated request, and a clock
+tag that still fails without bit 31 afterwards),
 board tags the firmware refuses (skipped, unless it is the firmware revision),
 the setup order and every setup failure, teardown retries, and two requests
 at once. Every call that reaches deviced asserts if it is made while a request
 is handled. The runner also checks that each header compiles alone, compiles
 every source for i386, AMD64 and AArch64 with `/usr/local/valicc/bin/clang`
-(`VALI_CLANG` overrides it), and checks that 30 source mutations each fail an
+(`VALI_CLANG` overrides it), and checks that 60 source mutations each fail an
 assertion.

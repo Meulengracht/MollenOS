@@ -20,16 +20,19 @@ set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/ctt_driver_service_server.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_gpio_service_server.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_clock_service_server.c
+    ${CMAKE_BINARY_DIR}/protocols/ctt_firmware_service_server.c
 )
 set_source_files_properties (${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE)
 
 # The Raspberry Pi firmware driver: the mailbox transport, the property
-# layer, and the GPIO expander and firmware clocks it offers to deviced.
+# layer, the GPIO expander and firmware clocks it offers to deviced, and the
+# display stop request that deviced forwards for the scaler's driver.
 add_module_target(rpi-firmware ""
     ${ADDITONAL_SOURCES}
 
     clock.c
     device.c
+    display.c
     firmware.c
     gpio.c
     log.c

@@ -15,19 +15,20 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Raspberry Pi firmware device list: registration and teardown of mailbox
- * devices, their serving state, the GPIO and clock controllers they enable in
- * deviced, and the cleanup job. The GPIO and clock controller requests from
- * deviced are handled in service.c.
+ * devices, their serving state, the GPIO controller, clock controller and
+ * firmware requests they enable in deviced, and the cleanup job. The
+ * requests from deviced are handled in service.c.
  *
  * Setup of a device, in this order:
  * 1. RpiFirmwareSetup (firmware.c): DevicePrepare, register window, DMA
  *    context, message page, DeviceStart, board information in the log.
- * 2. The gpio and clock contracts are registered with the module's IPC
- *    server (once per module).
+ * 2. The gpio, clock and firmware contracts are registered with the module's
+ *    IPC server (once per module).
  * 3. The device starts serving: requests for it reach the services.
- * 4. DeviceControllerEnable for GPIO and clock. deviced may send requests
- *    before this returns, which is why step 3 comes first. A kind the device
- *    tree has nothing of (OS_ENOENT) is logged and left out.
+ * 4. DeviceControllerEnable for GPIO, clock and firmware requests. deviced
+ *    may send requests before this returns, which is why step 3 comes first.
+ *    A kind the device tree has nothing of (OS_ENOENT) is logged and left
+ *    out.
  *
  * Teardown runs the other way, and each step is done once:
  * 1. DeviceControllerDisable for the enabled kinds. OS_EBUSY means another
@@ -41,13 +42,17 @@
  * - g_lock serializes registration, unregistration, cleanup and unload.
  *   These call deviced and may hold the lock for a long time.
  * - g_serviceLock protects g_devices and the State of each device.
- *   A GPIO or clock request holds it while it runs (RpiDeviceLockServing
+ *   A GPIO, clock or firmware request holds it while it runs (RpiDeviceLockServing
  *   and RpiDeviceUnlock, called from service.c), so stopping to serve
  *   waits for a running request. It is never held across a call to deviced,
  *   because deviced may send a request while it handles our call (during
  *   DeviceControllerEnable) and that request needs this lock.
  * - The firmware's CallLock serializes property calls. Order: g_lock, then
  *   g_serviceLock, then CallLock.
+ * - A display stop holds g_serviceLock and CallLock for up to 3 seconds
+ *   (RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US). Every other request, and
+ *   stopping to serve, waits that long. A GPIO or clock request holds them
+ *   for at most two calls of 20 ms.
  */
 
 #include <ddk/devices/controller.h>
@@ -59,6 +64,7 @@
 #include <stdlib.h>
 
 #include <ctt_clock_service_server.h>
+#include <ctt_firmware_service_server.h>
 #include <ctt_gpio_service_server.h>
 
 #include "device.h"
@@ -70,7 +76,7 @@ extern gracht_server_t* __crt_get_module_server(void);
 // did not finish.
 #define __CLEANUP_INTERVAL_S 1
 
-#define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK)
+#define __CONTROLLER_KINDS (DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE)
 
 /**
  * @brief Where one registered device is in its life. Each state says whether
@@ -219,11 +225,16 @@ static const char*
 __KindName(
     _In_ uint32_t kind)
 {
-    return kind == DEVICE_CONTROLLER_GPIO ? "GPIO" : "clock";
+    switch (kind) {
+        case DEVICE_CONTROLLER_GPIO:     return "GPIO controller";
+        case DEVICE_CONTROLLER_CLOCK:    return "clock controller";
+        case DEVICE_CONTROLLER_FIRMWARE: return "firmware client";
+        default:                         return "unknown kind";
+    }
 }
 
-// Enables one kind on its own, after enabling both together found nothing
-// of one of them. OS_ENOENT is logged and is not a failure.
+// Enables one kind on its own, after enabling all kinds together found
+// nothing of one of them. OS_ENOENT is logged and is not a failure.
 static oserr_t
 __EnableKind(
     _In_ struct __FirmwareDevice* device,
@@ -238,10 +249,10 @@ __EnableKind(
         return OS_EOK;
     }
     if (oserr == OS_ENOENT) {
-        NOTICE("RPI-FW %u: the device tree has no %s controller behind this device", deviceId, __KindName(kind));
+        NOTICE("RPI-FW %u: the device tree has no %s behind this device", deviceId, __KindName(kind));
         return OS_EOK;
     }
-    ERROR("RPI-FW %u: enabling the %s controller failed: %u", deviceId, __KindName(kind), oserr);
+    ERROR("RPI-FW %u: enabling the %s kind failed: %u", deviceId, __KindName(kind), oserr);
     return oserr;
 }
 
@@ -258,7 +269,7 @@ __EnableControllers(
         return OS_EOK;
     }
     if (oserr != OS_ENOENT) {
-        ERROR("RPI-FW %u: enabling the GPIO and clock controllers failed: %u", deviceId, oserr);
+        ERROR("RPI-FW %u: enabling the GPIO, clock and firmware kinds failed: %u", deviceId, oserr);
         return oserr;
     }
 
@@ -268,12 +279,19 @@ __EnableControllers(
     if (oserr != OS_EOK) {
         return oserr;
     }
+    
     oserr = __EnableKind(device, DEVICE_CONTROLLER_CLOCK);
     if (oserr != OS_EOK) {
         return oserr;
     }
+
+    oserr = __EnableKind(device, DEVICE_CONTROLLER_FIRMWARE);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    
     if (device->EnabledKinds == 0) {
-        ERROR("RPI-FW %u: the device tree has neither GPIO nor clock controllers behind this device", deviceId);
+        ERROR("RPI-FW %u: the device tree has no controller and no firmware client behind this device", deviceId);
         return OS_ENOENT;
     }
     return OS_EOK;
@@ -329,6 +347,12 @@ __RegisterProtocols(void)
         ERROR("RPI-FW: registering the clock controller protocol failed: %i", result);
         return OS_EUNKNOWN;
     }
+
+    result = gracht_server_register_protocol(__crt_get_module_server(), &ctt_firmware_server_protocol);
+    if (result) {
+        ERROR("RPI-FW: registering the platform firmware protocol failed: %i", result);
+        return OS_EUNKNOWN;
+    }
     g_protocolsRegistered = true;
     return OS_EOK;
 }
@@ -354,9 +378,10 @@ __StartDevice(
     if (oserr != OS_EOK) {
         return oserr;
     }
-    NOTICE("RPI-FW %u: serving%s%s", device->Firmware.DeviceId,
+    NOTICE("RPI-FW %u: serving%s%s%s", device->Firmware.DeviceId,
         (device->EnabledKinds & DEVICE_CONTROLLER_GPIO) ? " GPIO lines" : "",
-        (device->EnabledKinds & DEVICE_CONTROLLER_CLOCK) ? " clocks" : "");
+        (device->EnabledKinds & DEVICE_CONTROLLER_CLOCK) ? " clocks" : "",
+        (device->EnabledKinds & DEVICE_CONTROLLER_FIRMWARE) ? " firmware requests" : "");
     return OS_EOK;
 }
 

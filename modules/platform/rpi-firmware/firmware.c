@@ -140,20 +140,6 @@ enum __QueryNeed {
     __QueryOptional
 };
 
-// Tells whether the firmware read the message and answered it, but did not
-// answer this tag. Firmware for BCM2712 (Raspberry Pi 5, Compute Module 5)
-// has dropped several tags, such as get board model and get board revision,
-// and answers them with buffer code 0x80000001 ("could not parse the
-// request"). Older firmware leaves an unknown tag without bit 31 in its tag
-// code. Transport failures (deadlines, a wrong answer word, no free slot)
-// are not refusals.
-static bool
-__FirmwareRefusedTag(
-    _In_ const RpiFailure_t* failure)
-{
-    return failure->Reason == RpiFailureParseError || failure->Reason == RpiFailureNotAnswered;
-}
-
 // Runs one information request. CallLock must be held. Returns OS_ENOENT,
 // after one NOTICE line, when an optional request was refused by the
 // firmware. Every other failure is logged as an error and returned. These
@@ -183,7 +169,7 @@ __QueryWords(
         &failure
     );
     if (oserr != OS_EOK) {
-        if (need == __QueryOptional && __FirmwareRefusedTag(&failure)) {
+        if (need == __QueryOptional && RpiPropertyTagRefused(&failure)) {
             NOTICE("RPI-FW %u: the firmware does not answer %s (tag 0x%08x, %s 0x%x), going on without it",
                 firmware->DeviceId, action, tag, RpiFailureText(failure.Reason), failure.Detail);
             return OS_ENOENT;

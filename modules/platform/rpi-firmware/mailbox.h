@@ -72,22 +72,35 @@
 // At most this many slots are used, one bit each in WaitingSlots.
 #define RPI_MAILBOX_MAX_SLOTS     64U
 
-// Deadline of one call that serves a GPIO or clock request, in microseconds,
-// from the start of the call to the answer. A firmware property call
+// Deadline of one call that serves a GPIO or clock request, in
+// microseconds, from the start of the call to the answer. A firmware property call
 // normally finishes well within a millisecond, a clock change within a few.
 // deviced gives each GPIO or clock request
-// PLATFORM_CONTROLLER_CALL_DEADLINE_MS (100 ms), and setting a GPIO
-// direction takes two calls. Two calls of 20 ms take 40 ms, which leaves
-// 60 ms for IPC and for scheduling the driver.
+// DM_CONTROLLER_CALL_DEADLINE_MS (100 ms). Setting a GPIO direction
+// and raising a clock rate take two calls each. Two calls of 20 ms take
+// 40 ms, which leaves 60 ms for IPC and for scheduling the driver.
 #define RPI_MAILBOX_CALL_DEADLINE_US 20000U
+
+// Deadline of the one call that tells the firmware to stop driving the
+// display, in microseconds. This is the only request with a longer deadline.
+// On a Pi 4 with a screen on HDMI1 (2026-12-20) the firmware had a picture
+// up and did not answer this call within 20 ms. It then answered nothing for
+// at least 240 ms more, so the next two clock requests timed out as well.
+// With no screen at boot the same call was answered within 20 ms. Linux
+// (branch rpi-6.12.y, rpi_firmware_transaction in
+// drivers/firmware/raspberrypi.c) waits 3 seconds for every firmware call
+// and does not retry. deviced waits DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS
+// (3500 ms) for this request. While the call waits, CallLock and the service
+// lock are held, so every other request to this driver waits too.
+#define RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US 3000000U
 
 // Deadline of one call during setup, in microseconds. No request of deviced
 // waits for setup, so the 100 ms above do not limit it. Right after boot the
 // firmware can be slow: on the Compute Module 5 it left the first call
 // without an answer for more than 20 ms in two boots, and the driver then
-// gave the device up, so no firmware clock had an owner. Linux waits one
-// second for every firmware call (rpi_firmware_transaction in
-// drivers/firmware/raspberrypi.c).
+// gave the device up, so no firmware clock had an owner. Linux (branch
+// rpi-6.12.y) waits 3 seconds for every firmware call
+// (rpi_firmware_transaction in drivers/firmware/raspberrypi.c).
 #define RPI_MAILBOX_SETUP_DEADLINE_US 1000000U
 
 // Polling: in the first RPI_MAILBOX_BUSY_PHASE_US of a call the status is
@@ -179,7 +192,9 @@ RpiMailboxTakeSlot(
  * @param slot Slot from RpiMailboxTakeSlot.
  * @param deadlineUs Longest time the call may take, in microseconds, from
  *                   its start to the answer: RPI_MAILBOX_CALL_DEADLINE_US
- *                   for a request, RPI_MAILBOX_SETUP_DEADLINE_US in setup.
+ *                   for a GPIO or clock request,
+ *                   RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US for the display
+ *                   stop, RPI_MAILBOX_SETUP_DEADLINE_US in setup.
  * @param failureOut What went wrong, when the call fails.
  * @return OS_EOK when the answer for this slot came.
  *         OS_ETIMEOUT when MAIL1 stayed full (nothing was sent) or the

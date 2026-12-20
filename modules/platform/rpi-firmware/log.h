@@ -18,8 +18,8 @@
  *
  * The mailbox and property layers return an oserr_t and fill in an
  * RpiFailure_t that says what exactly went wrong. Only the layer that knows
- * which request it served (the GPIO and clock services and the board
- * information at setup) writes the error line, so each failed request gives
+ * which request it served (the GPIO, clock and display services and the
+ * board information at setup) writes the error line, so each failed request gives
  * one line. deviced may repeat a failing request often, for example while a
  * clock stays unusable, so a line that repeats the previous one is held back
  * for RPI_LOG_REPEAT_INTERVAL_US and counted.
@@ -46,11 +46,13 @@
  *   RpiFailureBufferCode      OS_EPROTOCOL
  *   RpiFailureNotAnswered     OS_EPROTOCOL, for the clock and information
  *                             tags only
- *   RpiFailureLongAnswer      OS_EPROTOCOL
+ *   RpiFailureLongAnswer      OS_EPROTOCOL, except for the display stop
+ *                             tag
  *   RpiFailureGpioStatus      OS_EDEVFAULT
  *   RpiFailureClockMismatch   OS_EPROTOCOL
  *   RpiFailureClockMissing    OS_ENOENT
- * Three more things look like failures but are none. They are notes, see
+ *   RpiFailureRateTooLow      OS_EDEVFAULT
+ * Four more things look like failures but are none. They are notes, see
  * enum RpiLogNote below.
  */
 enum RpiFailureReason {
@@ -73,10 +75,11 @@ enum RpiFailureReason {
     // Bit 31 of the tag code is clear: the firmware did not mark the tag as
     // answered. It is OS_EPROTOCOL and not OS_ENOTSUPPORTED, because the
     // layers above read OS_ENOTSUPPORTED as "this operation does not exist".
-    // Only the clock and information tags fail this way. For a GPIO tag it
-    // is RpiNoteTagNotAnswered.
+    // Only the clock and information tags fail this way. For a GPIO tag and
+    // the display stop tag it is RpiNoteTagNotAnswered.
     RpiFailureNotAnswered,
-    // The answer is longer than the value buffer, so it was cut off.
+    // The answer is longer than the value buffer, so it was cut off. For the
+    // display stop tag it is RpiNoteLongAnswer.
     RpiFailureLongAnswer,
     // The gpio field of the answer is not 0: the firmware did not clear it.
     // It still holds the line number when the firmware did not handle the
@@ -85,19 +88,26 @@ enum RpiFailureReason {
     // The answer names another clock than the request.
     RpiFailureClockMismatch,
     // The firmware says the clock does not exist (bit 1 of the state).
-    RpiFailureClockMissing
+    RpiFailureClockMissing,
+    // After a set rate request the firmware answered a rate below the asked
+    // one. Detail holds the answered rate. A clock the firmware does not
+    // have answers 0 here, because the rate tags have no "does not exist"
+    // bit.
+    RpiFailureRateTooLow
 };
 
 /**
  * Things that are worth one line on hardware but are no failures. Linux
- * accepts all three. Each is written once per tag (RpiLogFirstTime), and the
+ * accepts all four. Each is written once per tag (RpiLogFirstTime), and the
  * request goes on.
  */
 enum RpiLogNote {
-    // A GPIO tag came back with bit 31 of the tag code clear. The GPIO tags
-    // accept it (AcceptUnanswered in property.h), as Linux never reads the
-    // tag code: the real firmware leaves the tag code of set GPIO config at
-    // 0. The gpio field of the answer decides.
+    // A GPIO tag or the display stop tag came back with bit 31 of the tag
+    // code clear. Linux never reads the tag code. The real firmware of a
+    // Pi 4 leaves it at 0 for set GPIO config and for display stop. The GPIO
+    // tags accept it (AcceptUnanswered in property.h) and the gpio field of
+    // the answer decides. The display stop service accepts it because the
+    // buffer code was success (display.c).
     RpiNoteTagNotAnswered,
     // The answer length is shorter than the fields the driver reads. Linux
     // does not check the length. The fields decide whether the request
@@ -106,13 +116,18 @@ enum RpiLogNote {
     // A set clock state answer shows the old state. Linux reads no state
     // back, and its clock driver says the firmware does not really stop a
     // clock that is switched off.
-    RpiNoteClockUnchanged
+    RpiNoteClockUnchanged,
+    // The display stop tag came back with an answer length longer than its
+    // empty value buffer. The real firmware of a CM5 answers 4 bytes. Linux
+    // reads no answer length, so the display stop service accepts it because
+    // the buffer code was success (display.c). The value is not read.
+    RpiNoteLongAnswer
 };
 
 /**
  * @brief What went wrong in a firmware call. Detail is the word that showed
  * the problem: the MAIL0 value, the buffer code, the answer length, the gpio
- * field or the clock state. It is 0 when no word applies.
+ * field, the clock state or the clock rate. It is 0 when no word applies.
  */
 typedef struct RpiFailure {
     enum RpiFailureReason Reason;

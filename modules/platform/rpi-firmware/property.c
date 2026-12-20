@@ -105,6 +105,13 @@ RpiPropertyRead(
     return OS_EOK;
 }
 
+bool
+RpiPropertyTagRefused(
+    _In_ const RpiFailure_t* failure)
+{
+    return failure->Reason == RpiFailureParseError || failure->Reason == RpiFailureNotAnswered;
+}
+
 oserr_t
 RpiPropertyCall(
     _In_  RpiMailbox_t*         mailbox,

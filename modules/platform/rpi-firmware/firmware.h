@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * State of one firmware mailbox device, its setup and its release
- * (firmware.c), and the GPIO and clock services on top of it (gpio.c and
- * clock.c).
+ * (firmware.c), and the GPIO, clock and display services on top of it
+ * (gpio.c, clock.c and display.c).
  */
 
 #ifndef __RPI_FIRMWARE_FIRMWARE_H__
@@ -80,7 +80,8 @@ typedef struct RpiFirmware {
     struct DMABuffer*     Buffer;
     // Valid from RpiFirmwareStageMailbox on.
     RpiMailbox_t          Mailbox;
-    // Serializes property calls: one message at a time.
+    // Serializes property calls: one message at a time. A display stop holds
+    // it for up to RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US (3 seconds).
     struct usched_mtx     CallLock;
     // Repeat check for the failure lines of GPIO, clock and setup calls.
     RpiLogLimit_t         LogLimit;
@@ -127,7 +128,7 @@ RpiFirmwareSetup(
  * firmware may still write into it. The read mailbox is drained first, and
  * OS_EBUSY is returned while a slot still waits.
  *
- * The caller must make sure no GPIO or clock request uses the device.
+ * The caller must make sure no GPIO, clock or display request uses the device.
  *
  * @param firmware Device state.
  * @return OS_EOK when everything is released, or the error of the first step
@@ -138,8 +139,9 @@ RpiFirmwareRelease(
     _In_ RpiFirmware_t* firmware);
 
 /**
- * GPIO and clock services. Each takes CallLock for the whole request, writes
- * one rate-limited error line when it fails, and never calls deviced.
+ * GPIO, clock and display services. Each takes CallLock for the whole
+ * request, writes one rate-limited error line when it fails, and never calls
+ * deviced.
  *
  * Errors common to all of them:
  *   OS_EINVALPARAMS: a line, clock, level or direction out of range. Nothing
@@ -230,5 +232,47 @@ RpiClockGetRate(
     _In_  RpiFirmware_t* firmware,
     _In_  uint32_t       clock,
     _Out_ uint64_t*      rateOut);
+
+/**
+ * @brief Make a firmware clock run at minimum Hz or faster. The rate is read
+ * first. A clock that already runs at minimum or faster is left as it is, and
+ * nothing is written. A slower clock is set to minimum, and the rate in the
+ * firmware's answer must then be minimum or more. The call never makes a
+ * clock slower, and the driver keeps no record of it: a raised clock stays
+ * fast until the next boot or until the firmware changes it.
+ * At most two firmware calls are made, the rate read and the rate set.
+ * @param clock Firmware clock id, RPI_CLOCK_FIRST_ID to RPI_CLOCK_LAST_ID.
+ * @param minimum Lowest acceptable rate in Hz, 1 to UINT32_MAX. The firmware
+ *                takes a rate as one 32-bit word.
+ * @param rateOut Receives the rate the clock has afterwards on OS_EOK.
+ * @return OS_EOK, the common errors (OS_EINVALPARAMS also for a minimum of 0
+ *         or above UINT32_MAX), OS_EPROTOCOL when an answer names another
+ *         clock, or OS_EDEVFAULT when the answered rate after a set is below
+ *         minimum. A clock the firmware does not have gives OS_EDEVFAULT
+ *         too, since the rate tags answer 0 for it and cannot say more.
+ */
+__EXTERN oserr_t
+RpiClockSetMinRate(
+    _In_  RpiFirmware_t* firmware,
+    _In_  uint32_t       clock,
+    _In_  uint64_t       minimum,
+    _Out_ uint64_t*      rateOut);
+
+/**
+ * @brief Tell the firmware to stop driving the display: one call with tag
+ * RPI_TAG_NOTIFY_DISPLAY_DONE and no value words, with its own deadline of 3
+ * seconds (RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US, see mailbox.h for why).
+ * CallLock is held for the whole wait, so every other request to the device
+ * waits behind it. An answered stop writes one NOTICE line with the time the
+ * firmware took. The driver keeps no record of it, so the request is safe to
+ * repeat. What the firmware does on the tag is not documented.
+ * @return OS_EOK when the firmware answered the tag, or the common errors. A
+ *         firmware that refuses the tag gives OS_EDEVFAULT (it could not
+ *         parse the request) or OS_EPROTOCOL (bit 31 of the tag code clear),
+ *         and its log line says "refused".
+ */
+__EXTERN oserr_t
+RpiFirmwareStopDisplay(
+    _In_ RpiFirmware_t* firmware);
 
 #endif //!__RPI_FIRMWARE_FIRMWARE_H__

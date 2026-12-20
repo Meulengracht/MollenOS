@@ -1,7 +1,8 @@
 # Standard configuration file for drivers in the OS
 driver:
-  # The VideoCore mailbox. The driver talks to the firmware through it and
-  # offers the firmware's GPIO expander and clocks to deviced.
+  # The VideoCore mailbox. The driver talks to the firmware through it,
+  # offers the firmware's GPIO expander and clocks to deviced, and passes the
+  # display stop request that deviced forwards on to the firmware.
   compatibles:
     - brcm,bcm2835-mbox
 

@@ -14,7 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * GPIO and clock controller requests from deviced.
+ * GPIO and clock controller requests and platform firmware requests from
+ * deviced.
  *
  * Every handler has the same shape: take the service lock and find the
  * device, run the request if the device serves, release the lock, then send
@@ -22,7 +23,12 @@
  *
  * deviced waits for each answer with its platform bus lock held, so these
  * handlers must never call deviced: such a call would hang until deviced's
- * 100 ms deadline. Everything they reach was checked for that:
+ * deadline for the request. That is 100 ms for a GPIO or clock request. The
+ * display stop is the one request that may take longer: the firmware gets up
+ * to 3 seconds to answer it, and deviced waits up to 3500 ms (see mailbox.h).
+ * While it waits, the service lock and CallLock are held, so every other
+ * request to this driver waits until the display stop has its answer.
+ * Everything the handlers reach was checked for that:
  * - g_serviceLock and the firmware's CallLock. Neither is held by anything
  *   that calls deviced (see Locking at the top of device.c).
  * - The mailbox registers, mapped at setup. Accesses are plain loads and
@@ -40,6 +46,7 @@
 #include <ddk/utils.h>
 
 #include <ctt_clock_service_server.h>
+#include <ctt_firmware_service_server.h>
 #include <ctt_gpio_service_server.h>
 
 #include "firmware.h"
@@ -126,6 +133,54 @@ ctt_gpio_get_value_invocation(
     __LogUnsentAnswer(deviceId, "GPIO read", result);
 }
 
+// The firmware GPIO expander has no interrupts, and it is described by the
+// Device Tree, so deviced never routes a pin through it. The three
+// interrupt calls of the contract answer OS_ENOTSUPPORTED.
+void
+ctt_gpio_interrupt_route_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         pin,
+    _In_ const uint32_t         flags)
+{
+    int result;
+    (void)pin;
+    (void)flags;
+
+    result = ctt_gpio_interrupt_route_response(message, OS_ENOTSUPPORTED, CTT_GPIO_ROUTE_DIRECT, 0);
+    __LogUnsentAnswer(deviceId, "GPIO interrupt route", result);
+}
+
+void
+ctt_gpio_interrupt_connect_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         pin,
+    _In_ const uint32_t         flags,
+    _In_ const uint32_t         line)
+{
+    int result;
+    (void)pin;
+    (void)flags;
+    (void)line;
+
+    result = ctt_gpio_interrupt_connect_response(message, OS_ENOTSUPPORTED);
+    __LogUnsentAnswer(deviceId, "GPIO interrupt connect", result);
+}
+
+void
+ctt_gpio_interrupt_disconnect_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         pin)
+{
+    int result;
+    (void)pin;
+
+    result = ctt_gpio_interrupt_disconnect_response(message, OS_ENOTSUPPORTED);
+    __LogUnsentAnswer(deviceId, "GPIO interrupt disconnect", result);
+}
+
 void
 ctt_clock_get_enabled_invocation(
     _In_ struct gracht_message* message,
@@ -187,4 +242,45 @@ ctt_clock_get_rate_invocation(
 
     result = ctt_clock_get_rate_response(message, oserr, rate);
     __LogUnsentAnswer(deviceId, "clock rate", result);
+}
+
+void
+ctt_clock_set_min_rate_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId,
+    _In_ const uint32_t         clock,
+    _In_ const uint64_t         rate)
+{
+    RpiFirmware_t* firmware;
+    uint64_t       rateAfter = 0;
+    oserr_t        oserr = OS_ENOENT;
+    int            result;
+
+    firmware = RpiDeviceLockServing(deviceId);
+    if (firmware != NULL) {
+        oserr = RpiClockSetMinRate(firmware, clock, rate, &rateAfter);
+    }
+    RpiDeviceUnlock();
+
+    result = ctt_clock_set_min_rate_response(message, oserr, rateAfter);
+    __LogUnsentAnswer(deviceId, "clock minimum rate", result);
+}
+
+void
+ctt_firmware_stop_display_invocation(
+    _In_ struct gracht_message* message,
+    _In_ const uuid_t           deviceId)
+{
+    RpiFirmware_t* firmware;
+    oserr_t        oserr = OS_ENOENT;
+    int            result;
+
+    firmware = RpiDeviceLockServing(deviceId);
+    if (firmware != NULL) {
+        oserr = RpiFirmwareStopDisplay(firmware);
+    }
+    RpiDeviceUnlock();
+
+    result = ctt_firmware_stop_display_response(message, oserr);
+    __LogUnsentAnswer(deviceId, "display stop", result);
 }

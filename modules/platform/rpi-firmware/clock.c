@@ -56,7 +56,7 @@ __Call(
     _In_ uint32_t              clock)
 {
     RpiFailure_t failure = { RpiFailureNone, 0 };
-    bool         stateTag = request->Tag != RPI_TAG_GET_CLOCK_RATE;
+    bool         stateTag = request->Tag == RPI_TAG_GET_CLOCK_STATE || request->Tag == RPI_TAG_SET_CLOCK_STATE;
     oserr_t      oserr;
 
     request->ValueWords = __CLOCK_WORDS;
@@ -172,4 +172,82 @@ RpiClockGetRate(
     }
     *rateOut = request.Value[__VALUE_RATE];
     return OS_EOK;
+}
+
+// Reads the rate, and sets it only when the clock runs slower than minimum.
+// That is two firmware calls at most, 40 ms with RPI_MAILBOX_CALL_DEADLINE_US,
+// which fits deviced's 100 ms for the request. CallLock must be held, so no
+// other request changes the clock between the read and the set.
+static oserr_t
+__SetMinRate(
+    _In_  RpiFirmware_t* firmware,
+    _In_  uint32_t       clock,
+    _In_  uint32_t       minimum,
+    _Out_ uint64_t*      rateOut)
+{
+    RpiPropertyRequest_t request = { .Tag = RPI_TAG_GET_CLOCK_RATE };
+    RpiFailure_t         failure;
+    oserr_t              oserr;
+
+    oserr = __Call(firmware, &request, "reading the rate of clock", clock);
+    if (oserr != OS_EOK) {
+        // __Call logs the failure.
+        return oserr;
+    }
+
+    // Fast enough already. Nothing is written, and the clock keeps its rate.
+    if (request.Value[__VALUE_RATE] >= minimum) {
+        *rateOut = request.Value[__VALUE_RATE];
+        return OS_EOK;
+    }
+
+    request = (RpiPropertyRequest_t) { .Tag = RPI_TAG_SET_CLOCK_RATE };
+    request.Value[__VALUE_RATE] = minimum;
+    oserr = __Call(firmware, &request, "raising the rate of clock", clock);
+    if (oserr != OS_EOK) {
+        // __Call logs the failure.
+        return oserr;
+    }
+
+    // The answer carries the rate the firmware set. Linux does not read it.
+    // Here it decides, because the caller relies on the clock running at
+    // the asked rate or faster. A clock the firmware does not have ends here
+    // as well, with rate 0.
+    if (request.Value[__VALUE_RATE] < minimum) {
+        failure = (RpiFailure_t) { RpiFailureRateTooLow, request.Value[__VALUE_RATE] };
+        RpiLogFailure(&firmware->LogLimit, firmware->DeviceId, request.Tag, "raising the rate of clock", clock,
+            OS_EDEVFAULT, &failure);
+        return OS_EDEVFAULT;
+    }
+    *rateOut = request.Value[__VALUE_RATE];
+    return OS_EOK;
+}
+
+oserr_t
+RpiClockSetMinRate(
+    _In_  RpiFirmware_t* firmware,
+    _In_  uint32_t       clock,
+    _In_  uint64_t       minimum,
+    _Out_ uint64_t*      rateOut)
+{
+    oserr_t oserr;
+
+    // The firmware takes a rate as one 32-bit word. A minimum of 0 asks for
+    // nothing, so it is a broken request.
+    if (!__ValidClock(clock) || minimum == 0 || minimum > UINT32_MAX) {
+        return OS_EINVALPARAMS;
+    }
+
+    usched_mtx_lock(&firmware->CallLock);
+    oserr = __SetMinRate(firmware, clock, (uint32_t)minimum, rateOut);
+    usched_mtx_unlock(&firmware->CallLock);
+    {
+        // TEMPORARY board capture (run 4 of 2026-12-20), not part of the driver.
+        bool    enabled = false;
+        oserr_t stateStatus = RpiClockGetEnabled(firmware, clock, &enabled);
+
+        NOTICE("snap [rate request] firmware clock %u: %s (status %u) after a minimum of %llu Hz (status %u)",
+            clock, enabled ? "on" : "off", stateStatus, (unsigned long long)minimum, oserr);
+    }
+    return oserr;
 }

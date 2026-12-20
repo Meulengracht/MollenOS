@@ -41,6 +41,7 @@ RpiFailureText(
         case RpiFailureGpioStatus:     return "firmware did not clear the gpio field";
         case RpiFailureClockMismatch:  return "answer names another clock";
         case RpiFailureClockMissing:   return "firmware has no such clock";
+        case RpiFailureRateTooLow:     return "clock rate below the asked rate";
         default:                       return "unknown failure";
     }
 }

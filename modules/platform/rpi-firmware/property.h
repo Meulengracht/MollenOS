@@ -26,7 +26,8 @@
  *   0x10 tag code: 0 in a request. In the answer bit 31 is set when the
  *        firmware handled the tag, and bits 0-30 hold the answer length.
  *        The real firmware of a Pi 4 left this word at 0 for set GPIO
- *        config, while it set bit 31 for the clock and information tags.
+ *        config and display stop, while it set bit 31 for the clock and
+ *        information tags.
  *        Linux never reads this word, see RpiPropertyRequest_t.
  *   0x14 value buffer: the request values, overwritten by the answer
  *   ...  end tag, a 0 word
@@ -52,11 +53,15 @@
 
 // Clock tags. Values: {clock id, state} for both state tags, where bit 0 of
 // the state is "on" and bit 1 is "does not exist". {clock id, rate in Hz}
-// for the rate. Linux's clock driver sends a third word, disable_turbo, as 0
-// with every clock tag, so the driver does the same.
+// for both rate tags. A set rate request carries the asked rate, and its
+// answer carries the rate the firmware set. Linux's clock driver sends a
+// third word, disable_turbo (named "skip setting turbo" by the firmware), as
+// 0 with every clock tag, so the driver does the same. It only matters when
+// the ARM clock is set.
 #define RPI_TAG_GET_CLOCK_STATE       0x00030001U
 #define RPI_TAG_GET_CLOCK_RATE        0x00030002U
 #define RPI_TAG_SET_CLOCK_STATE       0x00038001U
+#define RPI_TAG_SET_CLOCK_RATE        0x00038002U
 
 // GPIO expander tags. Values: {gpio, state} for both state tags, and
 // {gpio, direction, polarity, term_en, term_pull_up} for get config, with
@@ -67,6 +72,14 @@
 #define RPI_TAG_SET_GPIO_STATE        0x00038041U
 #define RPI_TAG_GET_GPIO_CONFIG       0x00030043U
 #define RPI_TAG_SET_GPIO_CONFIG       0x00038043U
+
+// Display tag, sent with no value words: tells the firmware to stop driving
+// the display (RPI_FIRMWARE_NOTIFY_DISPLAY_DONE in Linux). Linux's display
+// driver sends it with an empty value buffer before it programs the display
+// itself, and reads nothing from the answer. The display service decides by
+// the buffer code alone (display.c), so the tag code and the answer length
+// that RpiPropertyRead checks do not fail it.
+#define RPI_TAG_NOTIFY_DISPLAY_DONE   0x00030066U
 
 // Buffer codes and the "answered" bit of the tag code.
 #define RPI_PROPERTY_CODE_REQUEST     0x00000000U
@@ -102,7 +115,8 @@ typedef struct RpiPropertyRequest {
     // Tag id, one of RPI_TAG_*.
     uint32_t Tag;
     // Words in the value buffer, request values and room for the answer.
-    // 1 to RPI_PROPERTY_MAX_VALUE_WORDS.
+    // 0 to RPI_PROPERTY_MAX_VALUE_WORDS. A tag with no values, such as
+    // RPI_TAG_NOTIFY_DISPLAY_DONE, sends an empty value buffer.
     uint32_t ValueWords;
     // Words of the answer the caller reads. A shorter answer length is
     // noted once per tag, but is not an error: Linux checks no lengths, and
@@ -159,6 +173,21 @@ RpiPropertyRead(
     _Out_ RpiFailure_t*         failureOut);
 
 /**
+ * @brief Tell whether the firmware read the message and answered it, but did
+ * not answer its tag. Firmware for BCM2712 (Raspberry Pi 5, Compute Module 5)
+ * has dropped several tags, such as get board model and get board revision,
+ * and answers them with buffer code 0x80000001 ("could not parse the
+ * request"). Older firmware leaves an unknown tag without bit 31 in its tag
+ * code. Transport failures (deadlines, a wrong answer word, no free slot)
+ * are not refusals.
+ * @param failure What went wrong in a failed RpiPropertyCall.
+ * @return true for RpiFailureParseError and RpiFailureNotAnswered.
+ */
+__EXTERN bool
+RpiPropertyTagRefused(
+    _In_ const RpiFailure_t* failure);
+
+/**
  * @brief Run one property request: take a slot, write the request, send it
  * and wait for the answer, then check the answer. An answer length shorter
  * than AnswerWords is written once per tag as a NOTICE (trace level) line,
@@ -171,7 +200,8 @@ RpiPropertyRead(
  * @param request Request in, answer out.
  * @param deadlineUs Longest time the call may take, in microseconds:
  *                   RPI_MAILBOX_CALL_DEADLINE_US for a GPIO or clock
- *                   request, RPI_MAILBOX_SETUP_DEADLINE_US in setup.
+ *                   request, RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US for the
+ *                   display stop, RPI_MAILBOX_SETUP_DEADLINE_US in setup.
  * @param failureOut What went wrong, when this fails.
  * @return OS_EOK, or an error from RpiMailboxTakeSlot, RpiMailboxCall or
  *         RpiPropertyRead.

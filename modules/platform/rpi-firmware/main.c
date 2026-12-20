@@ -16,7 +16,7 @@
  *
  * Raspberry Pi firmware module: the module entry points and the driver
  * contract handlers that deviced calls. Device setup and teardown are in
- * device.c, and the GPIO and clock controller requests in service.c.
+ * device.c, and the GPIO, clock and firmware requests in service.c.
  */
 
 #include <ddk/devices/device.h>
