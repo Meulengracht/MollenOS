@@ -165,7 +165,7 @@ __HandleGeneralProtectionFault(
     // A port access can fault because this core's TSS still holds an old copy
     // of the process's I/O map, when another thread of the process acquired
     // the port on a different core. Copy the map and run the instruction again
-    // (io-fault.c).
+    // (tss.c).
     memorySpace = ThreadMemorySpace(thread);
     if (memorySpace != NULL &&
         TssUpdateOnFault(context, CpuCorePlatformBlock(core), (uint8_t*)memorySpace->PlatformData.TssIoMap)) {
