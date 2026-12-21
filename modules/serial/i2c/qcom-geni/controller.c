@@ -77,12 +77,12 @@
 // first transfer.
 #define __CONNECT_LIMIT_US 2000000U
 
-// How long a transfer waits for another transfer to free the bus, and how
-// many may wait at once. A transfer that holds the bus ends within its
-// limits (the interrupt setup, its messages, a cancel and an abort), so the
-// longest answer is this wait plus the longest transfer. See contracts/i2c.gr.
+// How long a transfer waits for another transfer to free the bus. How many
+// may wait at once is in geni-i2c.h (GENI_WAITING_LIMIT). A transfer that
+// holds the bus ends within its limits (the interrupt setup, its messages, a
+// cancel and an abort), so the longest answer is this wait plus the longest
+// transfer. See contracts/i2c.gr.
 #define __BUS_WAIT_LIMIT_US 4000000U
-#define __WAITING_LIMIT     8U
 
 // How long the teardown and the protocol answer wait for the jobs that use a
 // controller. Transfers end within about 5 s. The start and the interrupt
@@ -933,12 +933,53 @@ __RunTransfer(
     return status;
 }
 
-// Waits for the bus, at most __BUS_WAIT_LIMIT_US. Returns OS_EOK with the
-// bus taken, OS_EBUSY after the limit, OS_ECANCELLED when the controller
-// stops.
+// Counts the transfers of one caller that wait for the bus. g_lock must be
+// held.
+static uint32_t
+__CountWaiting(
+    _In_ const GeniController_t* controller,
+    _In_ uint64_t                caller)
+{
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = 0; i < controller->Waiting; i++) {
+        if (controller->WaitingCallers[i] == caller) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// Removes one waiting transfer of a caller. The entries of one caller are
+// alike, so the first one found goes, and the last entry takes its place.
+// Each waiting transfer adds one entry for its caller before it waits and
+// removes one when it stops waiting, so an entry of the caller is always
+// there. g_lock must be held.
+static void
+__StopWaiting(
+    _InOut_ GeniController_t* controller,
+    _In_    uint64_t          caller)
+{
+    uint32_t i;
+
+    for (i = 0; i < controller->Waiting; i++) {
+        if (controller->WaitingCallers[i] == caller) {
+            controller->Waiting--;
+            controller->WaitingCallers[i] = controller->WaitingCallers[controller->Waiting];
+            return;
+        }
+    }
+}
+
+// Waits for the bus, at most __BUS_WAIT_LIMIT_US. While it waits, the
+// transfer is one of the controller's waiting transfers, under its caller.
+// Returns OS_EOK with the bus taken, OS_EBUSY after the limit, OS_ECANCELLED
+// when the controller stops.
 static oserr_t
 __TakeBus(
-    _InOut_ GeniController_t* controller)
+    _InOut_ GeniController_t* controller,
+    _In_    uint64_t          caller)
 {
     struct timespec deadline;
     oserr_t         status;
@@ -948,14 +989,16 @@ __TakeBus(
         return status;
     }
 
-    controller->Waiting++;
+    // Every way out of the wait passes __StopWaiting below: the bus is
+    // free, the limit ran out, or the controller stops.
+    controller->WaitingCallers[controller->Waiting++] = caller;
     while (controller->Bus == GENI_BUS_BUSY && controller->State == GENI_CONTROLLER_READY) {
         if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Bus == GENI_BUS_BUSY) {
             status = OS_EBUSY;
             break;
         }
     }
-    controller->Waiting--;
+    __StopWaiting(controller, caller);
 
     if (status == OS_EOK && controller->State != GENI_CONTROLLER_READY) {
         status = OS_ECANCELLED;
@@ -986,14 +1029,16 @@ GeniControllerTransfer(
     }
 
     // Each waiting call holds a receive buffer of the module's IPC server,
-    // so the queue of one controller is kept short.
-    if (controller->Waiting >= __WAITING_LIMIT) {
+    // so the queue of one controller is kept short. One caller may take
+    // only part of it, so other clients of the bus still get a place.
+    if (controller->Waiting >= GENI_WAITING_LIMIT ||
+        __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER) {
         usched_mtx_unlock(&g_lock);
         return OS_EBUSY;
     }
 
     controller->Activities++;
-    status = __TakeBus(controller);
+    status = __TakeBus(controller, transfer->Caller);
     if (status == OS_EOK) {
         status = __BringUpEngine(controller);
         if (status == OS_EOK) {

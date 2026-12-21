@@ -22,8 +22,8 @@
  *
  * Locking: one module lock protects the controller list and these fields of
  * every controller: State, EngineState, Bus, Activities, Waiting,
- * EventDescriptor, Logged, Engine and the event work of Interrupt
- * (GeniInterruptTakeEvents). No job holds the lock while it waits for
+ * WaitingCallers, EventDescriptor, Logged, Engine and the event work of
+ * Interrupt (GeniInterruptTakeEvents). No job holds the lock while it waits for
  * another process, as the answers of deviced reach the module through its
  * event loop, which takes the lock for every interrupt event. Three jobs
  * write a controller without the lock, each while it is the only job that
@@ -136,13 +136,21 @@ enum GeniBusState {
 #define GENI_LOGGED_WAIT             0x40U
 #define GENI_LOGGED_RESTORE          0x80U
 
+// How many transfers may wait for the bus of one controller, and how many of
+// them may come from one caller. The transfer that holds the bus is not one
+// of them. See contracts/i2c.gr.
+#define GENI_WAITING_LIMIT      8U
+#define GENI_WAITING_PER_CALLER 4U
+
 /**
  * @brief One I2C controller. Header is keyed by the deviced device ID. Path is
  * the ACPI path for the log. Registers is the mapped range that
  * Engine.Registers points to. Timing is the SCL timing from timing.c.
  * Activities counts the jobs that use the controller: the start, the
  * transfers inside the driver and the interrupt setup job. Waiting counts the
- * transfers that wait for the bus. EventDescriptor is the interrupt's event
+ * transfers that wait for the bus. The first Waiting entries of
+ * WaitingCallers hold the caller of each of them, in no order.
+ * EventDescriptor is the interrupt's event
  * descriptor for the event work, or -1. Teardown says whether a job tears the
  * controller down. TeardownPass marks the controllers
  * GeniControllersReleaseAll has tried. Changed is signaled whenever the
@@ -159,6 +167,7 @@ typedef struct GeniController {
     enum GeniBusState        Bus;
     uint32_t                 Activities;
     uint32_t                 Waiting;
+    uint64_t                 WaitingCallers[GENI_WAITING_LIMIT];
     int                      EventDescriptor;
     enum GeniTeardownState   Teardown;
     uint32_t                 TeardownPass;
@@ -172,10 +181,13 @@ typedef struct GeniController {
 
 /**
  * @brief One transaction: a write, a read, or a write followed by a read
- * with a repeated START. The caller fills Address, the data pointers and the
- * lengths. The driver fills Result, Written and Read.
+ * with a repeated START. The caller fills Caller, Address, the data pointers
+ * and the lengths. Caller is the principal of the process that sent the
+ * call, or 0 when its message carried no credentials. The driver fills
+ * Result, Written and Read.
  */
 typedef struct GeniTransfer {
+    uint64_t               Caller;
     uint32_t               Address;
     const uint8_t*         WriteData;
     uint32_t               WriteLength;
@@ -237,8 +249,9 @@ GeniControllersReleaseAll(void);
  *                 limits, with at least one message.
  * @return OS_EOK when the transaction ran to its end on the bus
  *         (transfer->Result says how it ended). OS_ENOENT for a device the
- *         driver does not serve. OS_EBUSY when too many transfers wait for
- *         the bus, or the bus stayed busy past the wait limit.
+ *         driver does not serve. OS_EBUSY when GENI_WAITING_LIMIT transfers
+ *         wait for the bus, or GENI_WAITING_PER_CALLER of transfer->Caller,
+ *         or the bus stayed busy past the wait limit.
  *         OS_ENOTSUPPORTED for a refused engine. OS_EDEVFAULT for an engine
  *         whose setup or interrupt failed, or that did not stop a command.
  *         OS_ETIMEOUT while the bus has not answered the interrupt setup.

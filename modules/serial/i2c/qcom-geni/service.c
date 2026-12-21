@@ -22,6 +22,7 @@
  * bytes come inside the call.
  */
 
+#include <ddk/service-caller.h>
 #include <ddk/utils.h>
 #include <gracht/server.h>
 #include <os/convert/grants.h>
@@ -87,6 +88,23 @@ __CheckCall(
     return OS_EOK;
 }
 
+// Gives the caller of a call: the principal the kernel put on its message.
+// A message without credentials gives 0, so all such callers count as one
+// caller in the controller's queue. Who may call at all is not decided yet
+// (I18 of docs/acpi-input-design.md), so they are not refused.
+static uint64_t
+__CallerOf(
+    _In_ const struct gracht_message* message)
+{
+    const struct gracht_security_context* security;
+
+    security = gracht_server_get_security_context(message);
+    if (!ServiceIsAuthenticatedCaller(security)) {
+        return 0;
+    }
+    return security->principal;
+}
+
 // Maps the client's read buffer for writing. The buffer must hold at least
 // readLength bytes.
 static oserr_t
@@ -134,6 +152,7 @@ ctt_i2c_transfer_invocation(
     }
 
     if (status == OS_EOK) {
+        transfer.Caller = __CallerOf(message);
         transfer.Address = address;
         transfer.WriteData = writeData;
         transfer.WriteLength = writeData_count;
