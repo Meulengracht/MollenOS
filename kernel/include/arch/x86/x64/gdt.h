@@ -181,6 +181,20 @@ TssUpdateIo(
         _In_ uint8_t*                ioMap);
 
 /**
+ * @brief Compares the I/O permission map of the given core's TSS with the map of a memory space.
+ * The kernel memory space uses the map of the boot core's TSS itself, so the same pointer
+ * counts as equal. Iomap given must be length GDT_IOMAP_SIZE.
+ *
+ * @param[In] coreBlock
+ * @param[In] ioMap
+ * @return true if at least one byte differs, false if the two maps are equal.
+ */
+KERNELAPI bool KERNELABI
+TssIoNeedsUpdate(
+        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ const uint8_t*          ioMap);
+
+/**
  * @brief Enables the given port in the given io-map, also updates the change into the
  * current tss for the given cpu to reflect the port-ownership instantly
  *

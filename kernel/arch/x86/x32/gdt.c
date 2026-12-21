@@ -172,6 +172,26 @@ TssUpdateIo(
     memcpy(&tssDescriptor->IoMap[0], ioMap, GDT_IOMAP_SIZE);
 }
 
+bool
+TssIoNeedsUpdate(
+        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ const uint8_t*          ioMap)
+{
+    TssDescriptor_t* tssDescriptor;
+    assert(coreBlock != NULL);
+    assert(ioMap != NULL);
+
+    tssDescriptor = coreBlock->Tss;
+    assert(tssDescriptor != NULL);
+
+    // The kernel memory space points at the map of the boot core's TSS, so on
+    // the boot core both pointers name the same bytes.
+    if (ioMap == &tssDescriptor->IoMap[0]) {
+        return false;
+    }
+    return memcmp(&tssDescriptor->IoMap[0], ioMap, GDT_IOMAP_SIZE) != 0;
+}
+
 void
 TssEnableIo(
         _In_ PlatformCpuCoreBlock_t* coreBlock,

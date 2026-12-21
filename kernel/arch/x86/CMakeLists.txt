@@ -61,6 +61,7 @@ add_kernel_library(vali-x86 ""
         interrupts/exceptions.c
         interrupts/gsiv.c
         interrupts/init.c
+        interrupts/tss.c
         interrupts/apic/apichandlers.c
         interrupts/apic/apichelpers.c
         interrupts/apic/apicinit.c

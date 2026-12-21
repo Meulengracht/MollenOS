@@ -33,6 +33,7 @@
 
 extern oserr_t ThreadingFpuException(Thread_t *thread);
 extern reg_t   __getcr2(void);
+extern bool    TssUpdateOnFault(Context_t* context, PlatformCpuCoreBlock_t* coreBlock, uint8_t* ioMap);
 
 static void
 HardFault(
@@ -154,9 +155,21 @@ static bool
 __HandleGeneralProtectionFault(
         _In_ Context_t* context)
 {
-    Thread_t* thread = CpuCoreCurrentThread(CpuCoreCurrent());
+    SystemCpuCore_t* core   = CpuCoreCurrent();
+    Thread_t*        thread = CpuCoreCurrentThread(core);
+    MemorySpace_t*   memorySpace;
     if (thread == NULL) {
         return false;
+    }
+
+    // A port access can fault because this core's TSS still holds an old copy
+    // of the process's I/O map, when another thread of the process acquired
+    // the port on a different core. Copy the map and run the instruction again
+    // (io-fault.c).
+    memorySpace = ThreadMemorySpace(thread);
+    if (memorySpace != NULL &&
+        TssUpdateOnFault(context, CpuCorePlatformBlock(core), (uint8_t*)memorySpace->PlatformData.TssIoMap)) {
+        return true;
     }
 
     ERROR("%s: FAULT: 0x%" PRIxIN ", 0x%" PRIxIN ", 0x%" PRIxIN,
