@@ -1,11 +1,12 @@
 add_subdirectory(common)
 add_subdirectory(display-common)
 add_subdirectory(shm)
-add_subdirectory(v3d)
-add_subdirectory(v3d/hardware)
 
 # The V3D module drives the GPU of the Raspberry Pi 4 and 5, so only the
 # Raspberry Pi images have it.
 if (VALI_PLATFORM STREQUAL "rpi")
+    add_subdirectory(v3d)
+    add_subdirectory(v3d/hardware)
     add_subdirectory(v3d/module)
+    add_subdirectory(bcm-display)
 endif ()

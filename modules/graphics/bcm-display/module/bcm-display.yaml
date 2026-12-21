@@ -1,0 +1,18 @@
+# Driver manifest for the native Raspberry Pi 4 and 5 display driver.
+driver:
+  # Binds the scaler, HDMI0 pixel valve and HDMI0 encoder on BCM2711 (Pi 4)
+  # and BCM2712 (Pi 5 / CM5). Stage 4 drives only HDMI0 so the shared HD
+  # register block is never registered twice. The nodes stay disabled in the
+  # stock firmware trees and are enabled by vali-display-pi4 / vali-display-pi5.
+  compatibles:
+    - brcm,bcm2711-hvs
+    - brcm,bcm2711-pixelvalve2
+    - brcm,bcm2711-hdmi0
+    - brcm,bcm2712-hvs
+    - brcm,bcm2712-pixelvalve0
+    - brcm,bcm2712-hdmi0
+
+  # Map display register blocks and install the Pixel Valve frame interrupt.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
