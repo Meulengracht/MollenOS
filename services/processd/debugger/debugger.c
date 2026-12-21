@@ -112,6 +112,22 @@ HandleProcessCrashReport(
         return OS_EINVALPARAMS;
     }
 
+#if defined(__aarch64__)
+    // Preserve the architectural exception details before reporting stack
+    // candidates. A program counter alone cannot identify an abort's cause.
+    ERROR("ARM64 crash: ESR=0x%llx FAR=0x%llx PSTATE=0x%llx SP=0x%llx",
+        (unsigned long long)crashContext->ErrorCode,
+        (unsigned long long)crashContext->FaultAddress,
+        (unsigned long long)crashContext->Pstate,
+        (unsigned long long)crashContext->UserSp);
+    ERROR("ARM64 registers: X0=0x%llx X1=0x%llx X8=0x%llx X12=0x%llx LR=0x%llx",
+        (unsigned long long)crashContext->X[0],
+        (unsigned long long)crashContext->X[1],
+        (unsigned long long)crashContext->X[8],
+        (unsigned long long)crashContext->X[12],
+        (unsigned long long)crashContext->X[30]);
+#endif
+
     crashAddress = CONTEXT_IP(crashContext);
     programName  = process->load_context->RootModule;
 

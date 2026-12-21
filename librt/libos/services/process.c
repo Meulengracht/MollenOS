@@ -44,6 +44,7 @@ typedef struct OSProcessOptions {
     struct InheritanceOptions InheritanceOptions;
     UInteger64_t              MemoryLimit;
     Capabilities_t            Capabilities;
+    bool                      ExitEvent;
     uint32_t                  EnvironmentBlockLength;
 } OSProcessOptions_t;
 
@@ -61,6 +62,7 @@ __OSProcessOptionsConstruct(
     options->InheritanceOptions.StdErrHandle = STDERR_FILENO;
     options->MemoryLimit.QuadPart = 0;
     options->Capabilities = 0;
+    options->ExitEvent = false;
 
     // Calculated before passed on to protocol
     options->EnvironmentBlockLength = 0;
@@ -146,6 +148,14 @@ OSProcessOptionsSetCapabilities(
     _In_ Capabilities_t      capabilities)
 {
     options->Capabilities = capabilities;
+}
+
+void
+OSProcessOptionsSetExitEvent(
+    _In_ OSProcessOptions_t* options,
+    _In_ bool                enabled)
+{
+    options->ExitEvent = enabled;
 }
 
 static oserr_t
@@ -259,6 +269,7 @@ __to_sys_process_configuration(
     out->inherit_block_length = inheritBlockLength;
     out->environ_block_length = in->EnvironmentBlockLength;
     out->capabilities = (uint32_t)in->Capabilities;
+    out->exit_event = in->ExitEvent ? 1 : 0;
 }
 
 oserr_t

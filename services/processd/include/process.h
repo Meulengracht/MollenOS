@@ -63,14 +63,47 @@ enum ProcessState {
 #define PROCESS_EXIT_POLL_MS    100
 #define PROCESS_EXIT_TIMEOUT_MS 30000
 
+/**
+ * @brief Whether the spawner of a process asked for the child_exited event
+ * (exit_event in process_configuration).
+ * NONE:      No event is sent when the process is gone.
+ * REQUESTED: PmRemoveExitedProcesses sends one child_exited event to the
+ *            client that sent the spawn request, when it removes the process
+ *            from the process table.
+ */
+enum ProcessExitEvent {
+    ProcessExitEvent_NONE,
+    ProcessExitEvent_REQUESTED
+};
+
+/**
+ * @brief How a process ended, as far as processd knows. The child_exited
+ * event carries it as its crashed field.
+ * EXIT:  The process reported its exit code, and no crash report came.
+ * CRASH: The process sent a crash report (report_crash). The C library sends
+ *        one for every fatal signal, a signal from another process included,
+ *        and then reports EXIT_FAILURE as its exit code.
+ */
+enum ProcessEnding {
+    ProcessEnding_EXIT,
+    ProcessEnding_CRASH
+};
+
+/**
+ * ExitEvent:       Whether the spawner asked for the child_exited event.
+ * ExitEventClient: The client that sent the spawn request. Only used when
+ *                  ExitEvent is ProcessExitEvent_REQUESTED.
+ */
 struct ProcessOptions {
-    uuid_t         Scope;
-    UInteger64_t   MemoryLimit;
-    Capabilities_t Capabilities;
-    const char*    WorkingDirectory;
-    uint32_t       InheritationBlockLength;
-    uint32_t       EnvironmentBlockLength;
-    const void*    DataBuffer;
+    uuid_t                Scope;
+    UInteger64_t          MemoryLimit;
+    Capabilities_t        Capabilities;
+    const char*           WorkingDirectory;
+    uint32_t              InheritationBlockLength;
+    uint32_t              EnvironmentBlockLength;
+    const void*           DataBuffer;
+    enum ProcessExitEvent ExitEvent;
+    gracht_conn_t         ExitEventClient;
 };
 
 struct ProcessStartupData {
@@ -90,6 +123,9 @@ typedef struct Process {
     struct PEImageLoadContext* load_context;
     int                        exit_code;
     struct timespec            exit_deadline;
+    enum ProcessEnding         ending;
+    enum ProcessExitEvent      exit_event;
+    gracht_conn_t              exit_event_client;
     struct ProcessStartupData  startup_data;
 
     mstring_t* name;
@@ -245,9 +281,25 @@ PmReferenceProcessByHandle(
     _Out_ Process_t** processOut);
 
 /**
+ * @brief Records that the process sent a crash report. The child_exited
+ * event of the process then has its crashed field set.
+ * @param process Referenced process.
+ */
+extern void
+PmMarkProcessCrashed(
+    _In_ Process_t* process);
+
+/**
  * @brief Removes TERMINATING processes whose primary thread is gone, or whose
  * PROCESS_EXIT_TIMEOUT_MS has passed, from the process table. Each removed
  * process becomes EXITED and is freed once its last reference is released.
+ * A removed process whose spawner asked for it gets its child_exited event
+ * sent here, once, as the process leaves the table on no other path.
+ * Only processes that reported their exit (PmTerminateProcess) are checked.
+ * A process that ends without that report stays RUNNING in the table for
+ * ever and gets no event: for example when the kernel ends its primary thread
+ * because the signal stack cannot be written, when it fails before the C
+ * library knows its process ID, or when its report to processd fails.
  * The exit watcher job runs this every PROCESS_EXIT_POLL_MS while any process
  * is TERMINATING, and stops when this returns 0.
  * @return The number of processes that are still TERMINATING.

@@ -17,6 +17,7 @@
 
 //#define __TRACE
 
+#include <errno.h>
 #include <os/convert/grants.h>
 #include <ddk/utils.h>
 #include <os/context.h>
@@ -55,6 +56,36 @@ __from_sys_process_configuration(
     out->InheritationBlockLength = in->inherit_block_length;
     out->EnvironmentBlockLength = in->environ_block_length;
     out->DataBuffer = NULL;
+    out->ExitEvent = in->exit_event ? ProcessExitEvent_REQUESTED : ProcessExitEvent_NONE;
+    out->ExitEventClient = GRACHT_CONN_INVALID;
+}
+
+// The child_exited event is sent to the client that sent the spawn request,
+// long after the request has been answered. gracht only sends an event to a
+// client it has registered, so the client is registered here, before the child
+// exists. A spawn that asks for the event fails when the client cannot be
+// registered, so the spawner never waits for an event that cannot come. The
+// registration is never removed, also not when the spawner ends: it is one
+// small entry per IPC context of a spawner.
+static oserr_t
+__RegisterExitEventClient(
+    _In_ struct gracht_message* message,
+    _In_ struct ProcessOptions* options)
+{
+    int status;
+
+    if (options->ExitEvent != ProcessExitEvent_REQUESTED) {
+        return OS_EOK;
+    }
+
+    status = gracht_server_register_client(message);
+    if (status != 0) {
+        ERROR("__RegisterExitEventClient failed to register client %i for its exit event: %i",
+              message->client, errno);
+        return errno == ENOMEM ? OS_EOOM : OS_EUNKNOWN;
+    }
+    options->ExitEventClient = message->client;
+    return OS_EOK;
 }
 
 static oserr_t
@@ -126,6 +157,11 @@ __SpawnProcess(
     
     caller = gracht_server_get_security_context(message);
     oserr = PmAuthorizeSpawn(caller, options.Capabilities);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    oserr = __RegisterExitEventClient(message, &options);
     if (oserr != OS_EOK) {
         return oserr;
     }
@@ -321,6 +357,10 @@ void sys_process_report_crash_invocation(struct gracht_message* message, const u
         return;
     }
 
+    // Mark the crash before the report is written. The crashed thread waits
+    // for this answer before it ends, so the mark is there before the exit
+    // watcher can find the process gone.
+    PmMarkProcessCrashed(process);
     oserr = HandleProcessCrashReport(
             process,
             threadId,

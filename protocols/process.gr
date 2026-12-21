@@ -32,6 +32,11 @@ struct process_configuration {
     uint         environ_block_length;
     shm_transfer data_buffer;
     uint         capabilities;
+
+    // The spawner asks for one child_exited event when this child is gone.
+    // processd sends it to the client that sent the spawn request, and to no
+    // other client.
+    bool         exit_event;
 }
 
 service process : message {
@@ -50,6 +55,21 @@ service process : message {
     func get_modules(uuid_t handle) : (uintptr_t[] modules, int count) = 11;
     
     func report_crash(uuid_t threadId, uuid_t processId, uint8[] crashContext, int reason) : (oserr_t result) = 12;
+
+    // Sent once to the spawner of a child that was spawned with exit_event
+    // set, when the child is gone: it reported its exit and its primary
+    // thread has ended, or it still ran PROCESS_EXIT_TIMEOUT_MS (30 seconds)
+    // after it reported its exit and processd removed it anyway. handle and
+    // principal are the ones the spawn answered with. exitCode is the first
+    // exit code the child reported. crashed is set when the child sent a
+    // crash report before it was gone, which includes a child that ended on
+    // a fatal signal from another process. The event can reach the spawner
+    // before the answer to the spawn request, when the child ends at once.
+    // It is not sent for a process that ends without reporting its exit, for
+    // example when the kernel ends its primary thread because its signal
+    // stack cannot be written, or when it fails before the C library knows
+    // its process ID: processd never learns that such a process has ended.
+    event child_exited : (uuid_t handle, uint64 principal, int exitCode, bool crashed) = 13;
 }
 
 service library : message {

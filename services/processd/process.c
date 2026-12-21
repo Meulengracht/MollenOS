@@ -20,6 +20,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <sys_process_service.h>
+#include <sys_process_service_server.h>
 #include <limits.h>
 #include <ds/mstring.h>
 #include <ds/hashtable.h>
@@ -93,6 +94,8 @@ static uint64_t process_hash(const void* element);
 static int      process_cmp(const void* element1, const void* element2);
 static uint64_t processhistory_hash(const void* element);
 static int      processhistory_cmp(const void* element1, const void* element2);
+
+extern gracht_server_t* __crt_get_service_server(void);
 
 static void
 DestroyProcess(
@@ -427,6 +430,9 @@ __ProcessNew(
     process->state = ProcessState_RUNNING;
     process->load_context = loadContext;
     process->references = 1;
+    process->ending = ProcessEnding_EXIT;
+    process->exit_event = procOpts->ExitEvent;
+    process->exit_event_client = procOpts->ExitEventClient;
 
     usched_mtx_init(&process->mutex, USCHED_MUTEX_PLAIN);
     usched_cnd_init(&process->condition);
@@ -941,6 +947,45 @@ __CollectExitedProcess(
     }
 }
 
+void
+PmMarkProcessCrashed(
+    _In_ Process_t* process)
+{
+    usched_mtx_lock(&process->mutex);
+    process->ending = ProcessEnding_CRASH;
+    usched_mtx_unlock(&process->mutex);
+}
+
+// Sends the child_exited event of a process that has left the process table,
+// when its spawner asked for it. The process is EXITED, so nothing changes the
+// fields read here. A spawner that has ended has no IPC context any more, and
+// the send fails at once. That is logged and changes nothing else, because
+// the event is only for the spawner. The send has no deadline: while a living
+// spawner's IPC buffer is full it waits, and the exit watcher waits with it.
+static void
+__SendExitEvent(
+    _In_ Process_t* process)
+{
+    int status;
+
+    if (process->exit_event != ProcessExitEvent_REQUESTED) {
+        return;
+    }
+
+    status = sys_process_event_child_exited_single(
+        __crt_get_service_server(),
+        process->exit_event_client,
+        process->handle.ID,
+        (uint64_t)process->load_context->SecurityGroupID,
+        process->exit_code,
+        process->ending == ProcessEnding_CRASH ? 1 : 0
+    );
+    if (status != 0) {
+        WARNING("__SendExitEvent failed to send the exit event of process %u to client %i: %i",
+                process->handle.ID, process->exit_event_client, errno);
+    }
+}
+
 int
 PmRemoveExitedProcesses(void)
 {
@@ -972,13 +1017,16 @@ PmRemoveExitedProcesses(void)
     }
     usched_mtx_unlock(&g_processesLock);
 
-    // Release the reference of the process table outside the registry lock,
-    // because the last release takes it again in DestroyProcess.
+    // Send the exit events and release the reference of the process table
+    // outside the registry lock, because the last release takes it again in
+    // DestroyProcess. Each process is collected by one pass only, as the pass
+    // removes it from the table, so its event is sent once.
     for (i = 0; i < sweep.Count; i++) {
         TRACE("PmRemoveExitedProcesses process %u is gone", sweep.Exited[i]->handle.ID);
         usched_mtx_lock(&sweep.Exited[i]->mutex);
         sweep.Exited[i]->state = ProcessState_EXITED;
         usched_mtx_unlock(&sweep.Exited[i]->mutex);
+        __SendExitEvent(sweep.Exited[i]);
         PmReleaseProcess(sweep.Exited[i]);
     }
     return sweep.Remaining;

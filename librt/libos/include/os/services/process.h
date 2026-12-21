@@ -272,6 +272,21 @@ OSProcessOptionsSetCapabilities(
     _In_ OSProcessOptions_t* options,
     _In_ Capabilities_t      capabilities));
 
+/**
+ * @brief Asks processd for one child_exited event (protocols/process.gr) when
+ * the child is gone. Defaults to false. processd sends the event to the
+ * client that sends the spawn request, which is the runtime's client
+ * (GetGrachtClient). Register the events of the sys_process protocol on that
+ * client to receive it. The event can arrive before OSProcessSpawn returns,
+ * when the child ends at once.
+ * @param options Process options to update.
+ * @param enabled true to ask for the event.
+ */
+CRTDECL(void,
+OSProcessOptionsSetExitEvent(
+    _In_ OSProcessOptions_t* options,
+    _In_ bool                enabled));
+
 _CODE_END
 
 #endif //!__OS_SERVICES_PROCESS_H__

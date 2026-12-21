@@ -307,6 +307,10 @@ __SpawnServices(void)
     procOpts.EnvironmentBlockLength = strlen(g_svcFlatEnvironment) + 2; // two terminating zeroes
     procOpts.DataBuffer = (const void*)g_svcFlatEnvironment;
 
+    // processd is the spawner of the services, and asks for no exit events.
+    procOpts.ExitEvent = ProcessExitEvent_NONE;
+    procOpts.ExitEventClient = GRACHT_CONN_INVALID;
+
     // TODO: resolve by dependencies. do exactly like we do with PE images
     hashtable_enumerate(&g_services, __SpawnService, &procOpts);
 }
