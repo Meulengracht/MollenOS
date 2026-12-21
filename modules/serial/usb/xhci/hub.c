@@ -61,9 +61,12 @@ HCIConfigureHub(
         return OS_EBUSY;
     }
 
+    // A device whose detach was given up may still carry the address that
+    // usbd gave to this hub.
     foreach(node, &controller->Devices) {
-        if (((XhciDevice_t*)node->value)->UsbAddress == hubAddress) {
-            hub = node->value;
+        XhciDevice_t* device = node->value;
+        if (device->UsbAddress == hubAddress && device->State != XHCI_DEVICE_DETACH_FAILED) {
+            hub = device;
             break;
         }
     }

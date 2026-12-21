@@ -17,6 +17,7 @@
 
 //#define __TRACE
 
+#include <ddk/devices/acpi.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
 #include <ddk/utils.h>
@@ -28,7 +29,64 @@
 #include <threads.h>
 #include "xhci.h"
 
+// The _HID of the DWC_usb31 host controller of Snapdragon X2 Elite laptops.
+// It binds through its _CID PNP0D15 and runs the plain xHCI path. For this
+// _HID only, the driver logs two DWC3 identity registers once, read only.
+#define XHCI_ACPI_HID_QUALCOMM_DWC3 "QCOM0FEE"
+
 irqstatus_t OnFastInterrupt(InterruptFunctionTable_t*, InterruptResourceTable_t*);
+
+/**
+ * @brief Returns the ACPI description of a device that the ACPI device bus
+ * published, or NULL for any other kind of device (PCI, Device Tree).
+ */
+static const AcpiDevice_t*
+__AcpiDescription(
+    _In_ const Device_t* device)
+{
+    const AcpiDevice_t* acpi = (const AcpiDevice_t*)device;
+
+    if (device->Length != sizeof(AcpiDevice_t) || !AcpiDeviceValidate(acpi)) {
+        return NULL;
+    }
+    return acpi;
+}
+
+/**
+ * @brief Logs what the driver is about to read on a controller that ACPI
+ * describes, before the first register read.
+ *
+ * The block of such a controller only answers when firmware left its clocks
+ * on, and a read of a block without clocks can stop the machine without any
+ * further log line. The first line names the device and its register base, so
+ * a hang right after it points at the block. For the Qualcomm DWC3 host, the
+ * DWC3 identity registers are then read once and logged. Their values change
+ * nothing: the controller is run as a plain xHCI controller (D25 of
+ * docs/acpi-device-bus-design.md).
+ */
+static void
+__AcpiAnnounce(
+    _In_ XhciController_t*   controller,
+    _In_ const AcpiDevice_t* acpi)
+{
+    oserr_t status;
+
+    DEBUG("XHCI %u: %s registers at 0x%llx (0x%zx bytes), reading them now",
+          acpi->Base.Id, acpi->Path,
+          (unsigned long long)controller->RegisterIo.Access.Memory.PhysicalBase,
+          controller->RegisterIo.Access.Memory.Length);
+
+    // Ids starts with the _HID. A _CID with the same name does not count.
+    if (strcmp(acpi->Ids, XHCI_ACPI_HID_QUALCOMM_DWC3) != 0) {
+        return;
+    }
+
+    status = Dwc3LogIdentity(acpi->Base.Id, &controller->RegisterIo);
+    if (status != OS_EOK) {
+        DEBUG("XHCI %u: the register range is too short for the DWC3 registers, they are not read",
+              acpi->Base.Id);
+    }
+}
 
 oserr_t
 XhciHalt(
@@ -164,7 +222,8 @@ static oserr_t
 __SetupController(
         _In_ XhciController_t* controller)
 {
-    oserr_t oserr;
+    unsigned int version;
+    oserr_t      oserr;
 
     controller->HcsParams1 = READ_VOLATILE(controller->CapRegisters->HcsParams1);
     controller->HcsParams2 = READ_VOLATILE(controller->CapRegisters->HcsParams2);
@@ -173,6 +232,13 @@ __SetupController(
     controller->Base.PortCount = XHCI_HCSPARAMS1_MAXPORTS(controller->HcsParams1);
     controller->ScratchpadCount = XHCI_HCSPARAMS2_MAXSCRATCHPADS(controller->HcsParams2);
     controller->ContextSize = (controller->HccParams1 & XHCI_HCCPARAMS1_CSZ) ? 64 : 32;
+
+    // One identity line per controller. HCIVERSION 0x0120 prints as 1.20.
+    version = XHCI_HCIVERSION(READ_VOLATILE(*(volatile reg32_t*)controller->CapRegisters));
+    DEBUG("XHCI %u: xHCI %x.%02x, %u slots, %u ports, %u interrupters, %zu-byte contexts",
+          controller->Base.Device->Id, version >> 8, version & 0xFF,
+          (unsigned int)controller->SlotCount, (unsigned int)controller->Base.PortCount,
+          (unsigned int)XHCI_HCSPARAMS1_MAXINTRS(controller->HcsParams1), controller->ContextSize);
 
     if (controller->Base.PortCount == 0) {
         ERROR("XHCI-Failure: unsupported port count %u", (unsigned int)controller->Base.PortCount);
@@ -267,8 +333,10 @@ HCIControllerCreate(
 {
     XhciController_t*      controller;
     struct DeviceResources resources;
+    const AcpiDevice_t*    acpi;
     uintptr_t              base;
     size_t                 length;
+    uint32_t               capability;
     uint32_t               operational;
     uint32_t               runtime;
     uint32_t               doorbells;
@@ -325,6 +393,12 @@ HCIControllerCreate(
     base = controller->RegisterIo.Access.Memory.VirtualBase;
     length = controller->RegisterIo.Access.Memory.Length;
 
+    // A Device Tree "snps,dwc3" node gets the RP1 profile, which also limits
+    // the xHCI window to the part below the DWC3 global registers. An ACPI
+    // device never takes that path (Dwc3IsDevice only accepts Device Tree
+    // descriptions). Its whole first memory range is the xHCI window, as
+    // Linux's xhci-plat uses it, and only xHCI registers are written.
+    acpi = __AcpiDescription(device);
     if (Dwc3IsDevice(device)) {
         status = Dwc3Prepare(
             &controller->Dwc3,
@@ -336,6 +410,8 @@ HCIControllerCreate(
             ERROR("XHCI %u: setting up the DWC3 integration failed: %u", device->Id, status);
             goto error;
         }
+    } else if (acpi != NULL) {
+        __AcpiAnnounce(controller, acpi);
     }
 
     controller->RegisterLength = length;
@@ -346,8 +422,12 @@ HCIControllerCreate(
     }
     
     controller->CapRegisters = (XhciCapabilityRegisters_t*)base;
-    
-    operational = READ_VOLATILE(controller->CapRegisters->CapLength);
+
+    // CAPLENGTH and HCIVERSION share the first register. Read it as one
+    // 32-bit register, as Linux does, since some platforms only accept 32-bit
+    // reads of the block.
+    capability = READ_VOLATILE(*(volatile reg32_t*)base);
+    operational = XHCI_CAPLENGTH(capability);
     runtime = READ_VOLATILE(controller->CapRegisters->RuntimeOffset) & ~0x1fU;
     doorbells = READ_VOLATILE(controller->CapRegisters->DoorbellOffset) & ~3U;
     ports = XHCI_HCSPARAMS1_MAXPORTS(READ_VOLATILE(controller->CapRegisters->HcsParams1));

@@ -106,6 +106,14 @@ PACKED_ATYPESTRUCT(volatile, XhciOperationalRegisters, {
 #define XHCI_OP_CONFIG_MAXSLOTS(n)       ((n) & 0xFF)
 #define XHCI_OP_CRCR_RING_CYCLE          (1 << 0)
 
+// Command Ring Control (CRCR, xHCI 5.4.5) bits in its low dword. Command
+// Abort (CA) stops the command ring after the command that runs now, which
+// then completes with Command Aborted. Command Ring Running (CRR) reads 1
+// while the ring runs. While CRR is 1 the controller ignores writes to the
+// ring pointer and the cycle bit, so only the abort takes effect.
+#define XHCI_OP_CRCR_COMMAND_ABORT       (1 << 2)
+#define XHCI_OP_CRCR_RING_RUNNING        (1 << 3)
+
 /*
  * Root-port registers. StatusControl contains the connection, enable and change
  * bits used by the driver. The remaining members preserve the hardware layout.
@@ -132,7 +140,13 @@ PACKED_ATYPESTRUCT(volatile, XhciPortRegisters, {
                                           XHCI_PORT_STATUS_RESET_CHANGE | \
                                           XHCI_PORT_STATUS_LINK_CHANGE | \
                                           XHCI_PORT_STATUS_CONFIG_ERROR)
-#define XHCI_PORT_STATUS_RW_MASK         (XHCI_PORT_STATUS_POWER | XHCI_PORT_STATUS_RESET)
+
+// State bits to write back unchanged when PORTSC is written. Port Reset (PR)
+// is not one of them: it is write-one-to-set, and writing back a 1 read while
+// a reset runs would start the reset again. Linux leaves it out for the same
+// reason (xhci_port_state_to_neutral). A reset is started only by OR-ing
+// XHCI_PORT_STATUS_RESET into the written value.
+#define XHCI_PORT_STATUS_RW_MASK         (XHCI_PORT_STATUS_POWER)
 
 /*
  * Runtime registers contain the microframe counter and interrupter register
@@ -200,6 +214,7 @@ typedef XhciTransferRequestBlock_t XhciTrb_t;
 #define XHCI_TRB_TYPE_STOP_ENDPOINT      15
 #define XHCI_TRB_TYPE_SET_TR_DEQUEUE     16
 #define XHCI_TRB_TYPE_DISABLE_SLOT       10
+#define XHCI_TRB_TYPE_NOOP_COMMAND       23
 #define XHCI_TRB_TYPE_TRANSFER_EVENT     32
 #define XHCI_TRB_TYPE_COMMAND_COMPLETION 33
 #define XHCI_TRB_TYPE_PORT_STATUS_CHANGE 34
@@ -208,6 +223,16 @@ typedef XhciTransferRequestBlock_t XhciTrb_t;
 #define XHCI_TRB_TRANSFER_LENGTH(n)       ((n) & 0xFFFFFF)
 #define XHCI_TRB_COMPLETION_SUCCESS      1
 #define XHCI_TRB_COMPLETION_SHORT_PACKET 13
+
+// Completion codes of the command ring (xHCI 6.4.5). A command for a slot
+// that is not enabled ends with Slot Not Enabled Error. A command on a
+// context in the wrong state ends with Context State Error. After a Command
+// Abort the command that ran ends with Command Aborted, and a Command Ring
+// Stopped event names the command the ring stopped at.
+#define XHCI_TRB_COMPLETION_SLOT_NOT_ENABLED     11
+#define XHCI_TRB_COMPLETION_CONTEXT_STATE_ERROR  19
+#define XHCI_TRB_COMPLETION_COMMAND_RING_STOPPED 24
+#define XHCI_TRB_COMPLETION_COMMAND_ABORTED      25
 #define XHCI_TRB_SLOT_ID(n)              (((n) >> 24) & 0xFF)
 #define XHCI_TRB_ENDPOINT_ID(n)          (((n) >> 16) & 0x1F)
 #define XHCI_TRB_ADDRESS_BSR             (1 << 9)
@@ -370,7 +395,11 @@ enum XhciEndpointState {
     XHCI_ENDPOINT_REBUILD_PENDING,
     // Hardware is stopped. Complete DMA and fail every pending transfer.
     XHCI_ENDPOINT_RETIRE_PENDING,
-    XHCI_ENDPOINT_FAILED
+    XHCI_ENDPOINT_FAILED,
+    /* A reset of an endpoint that is not halted waits for its Stop Endpoint
+     * (when it ran) and its Configure Endpoint with the drop and the add flag,
+     * which sets the data toggle or sequence number back to 0. */
+    XHCI_ENDPOINT_TOGGLE_RESET_PENDING
 };
 
 typedef struct XhciEndpoint {
@@ -390,7 +419,28 @@ typedef struct XhciEndpoint {
     enum XhciEndpointState State;
     uint16_t               ConfiguredMaxPacketSize;
     uint8_t                ConfiguredInterval;
+
+    /* The rest of the metadata the endpoint context was built from. A reset
+     * of an endpoint that is not halted builds the same context again. */
+    enum USBTransferType   ConfiguredType;
+    enum USBSpeed          ConfiguredSpeed;
+    uint8_t                ConfiguredBandwith;
+
+    /* XHCI_ENDPOINT_REPORT_* bits of the lines this endpoint has printed.
+     * The only one is the line for a refused reset, printed at most once
+     * per endpoint, as a client may ask again after each failed transfer. */
+    uint8_t                Reports;
 } XhciEndpoint_t;
+
+// The endpoint printed that a reset of it was refused.
+#define XHCI_ENDPOINT_REPORT_RESET_REFUSED  (1 << 0)
+
+// Endpoint context fields (xHCI 6.2.3): the endpoint state in dword 0 bits
+// 2:0.
+#define XHCI_EP_CONTEXT_STATE(dword0)      ((dword0) & 0x7)
+#define XHCI_EP_CONTEXT_STATE_RUNNING      1
+#define XHCI_EP_CONTEXT_STATE_HALTED       2
+#define XHCI_EP_CONTEXT_STATE_STOPPED      3
 
 enum XhciDeviceState {
     XHCI_DEVICE_ENABLE_PENDING,
@@ -401,8 +451,22 @@ enum XhciDeviceState {
     XHCI_DEVICE_DETACHING,
     // Disable Slot succeeded. Retry releasing the remaining software resources.
     XHCI_DEVICE_RELEASE_PENDING,
-    XHCI_DEVICE_FAILED
+    XHCI_DEVICE_FAILED,
+    /* Disable Slot failed XHCI_DISABLE_SLOT_ATTEMPTS times and the detach was
+     * given up. The controller may still use the slot, so the slot stays
+     * reserved in the controller's Slots table, and the contexts and rings
+     * stay allocated until the controller is torn down or given up. Lookups
+     * by address skip the device, so a new device on the same port gets a
+     * record of its own. */
+    XHCI_DEVICE_DETACH_FAILED
 };
+
+// A detach tries Disable Slot this many times in all, one attempt per tick
+// of the one second monitor, before it gives up. Linux tries once
+// (xhci_disable_slot) and frees the device's memory whatever the result.
+// The driver keeps the memory, as it cannot tell whether the controller
+// still uses the contexts.
+#define XHCI_DISABLE_SLOT_ATTEMPTS 3
 
 /**
  * Device enumeration state and DMA contexts for one attached USB device.
@@ -426,6 +490,13 @@ typedef struct XhciDevice {
     /* Highest Device Context Index configured so far. Used for the slot
      * context's Context Entries field in later Configure Endpoint commands. */
     uint8_t               ContextEntries;
+
+    /* XHCI_DEVICE_REPORT_* bits of the error lines this device has printed.
+     * A command of the device that keeps timing out prints one line. */
+    uint8_t               Reports;
+
+    // The Disable Slot commands of the detach that have failed so far.
+    uint8_t               DisableSlotFailures;
 
     XhciEndpoint_t*       DefaultEndpoint;
     // Device Context Index zero is the slot context, never an endpoint.
@@ -458,14 +529,51 @@ enum XhciCommandType {
     XHCI_COMMAND_RESET_ENDPOINT,
     XHCI_COMMAND_STOP_ENDPOINT,
     XHCI_COMMAND_SET_TR_DEQUEUE,
-    XHCI_COMMAND_DISABLE_SLOT
+    XHCI_COMMAND_DISABLE_SLOT,
+    /* The command got no completion in time and was aborted. Its waiter has
+     * been told already. The ring entry stays in use until the controller
+     * completes the aborted TRB (Command Aborted, or Success after the TRB
+     * was turned into a No Op) or stops the ring past it. */
+    XHCI_COMMAND_TIMED_OUT,
+    /* Disable Slot for a slot that a timed-out Enable Slot enabled after all
+     * (its Success arrived after the abort). No device waits for it, so its
+     * completion only frees the entry. */
+    XHCI_COMMAND_DISABLE_ABANDONED_SLOT
 };
 
 typedef struct XhciCommand {
     enum XhciCommandType Type;
     XhciDevice_t*        Device;
     XhciEndpoint_t*      Endpoint;
+    // The type the command had before it timed out (Type is then
+    // XHCI_COMMAND_TIMED_OUT), for a completion that arrives after the abort.
+    enum XhciCommandType AbortedType;
 } XhciCommand_t;
+
+// A command that is current for this many monitor ticks (one per second) gets
+// no more time: the command ring is aborted. The command became current at
+// most one tick before the first tick that saw it, so it got between 5 and 6
+// seconds. Linux uses 5 seconds (XHCI_CMD_DEFAULT_TIMEOUT).
+#define XHCI_COMMAND_TIMEOUT_TICKS 5
+
+// After an abort, the controller completes the aborted command and reports
+// Command Ring Stopped. Linux waits 2 seconds for that before it restarts the
+// ring itself. The doorbell is rung again on this tick when it has not come.
+#define XHCI_COMMAND_RESTART_TICKS 2
+
+// The longest wait for Command Ring Running to clear after Command Abort is
+// written, as Linux waits (xHCI 4.6.1.2): 500 checks 10 ms apart.
+#define XHCI_COMMAND_ABORT_CHECKS   500
+#define XHCI_COMMAND_ABORT_CHECK_MS 10
+
+// The device printed that one of its commands timed out.
+#define XHCI_DEVICE_REPORT_COMMAND_TIMEOUT (1 << 0)
+
+// CommandWatchIndex while the command ring is empty.
+#define XHCI_COMMAND_WATCH_NONE 0xFFFF
+
+// The command ring index of an event pointer that is not a TRB of the ring.
+#define XHCI_COMMAND_INDEX_NONE 0xFFFF
 
 enum XhciControllerState {
     XHCI_CONTROLLER_RUNNING,
@@ -495,6 +603,8 @@ typedef struct XhciController {
 
     // Hardware slot IDs are eight bits. Zero is reserved. Entries point to the
     // device until Disable Slot completes or controller teardown releases it.
+    // A device whose detach was given up keeps its entry, so its slot is
+    // never given to another device.
     XhciDevice_t* Slots[256];
 
     XhciCapabilityRegisters_t*  CapRegisters;
@@ -531,6 +641,15 @@ typedef struct XhciController {
      */
     XhciRing_t    CommandRing;
     XhciCommand_t Commands[XHCI_COMMAND_RING_ENTRIES];
+
+    /* The time limit of the command the controller works on. The controller
+     * runs commands in ring order, so that is always the command at the
+     * command ring's DequeueIndex. CommandWatchIndex is the ring index the
+     * one second monitor last saw there, and CommandWatchTicks counts the
+     * ticks it has seen it since. XHCI_COMMAND_WATCH_NONE means the ring was
+     * empty at the last tick. */
+    uint16_t      CommandWatchIndex;
+    unsigned int  CommandWatchTicks;
 
     struct DMABuffer*           EventRingDMA;
     uint64_t                    EventRingDeviceAddress;
@@ -571,6 +690,17 @@ extern oserr_t XhciRingEnqueue(_In_ XhciRing_t* ring, _In_ const XhciTrb_t* trb,
 extern void    XhciRingRelease(_In_ XhciRing_t* ring, _In_ uint16_t trbCount);
 
 extern XhciEndpoint_t* XhciEndpointGet(_In_ XhciController_t* controller, _In_ USBAddress_t* address);
+
+/**
+ * @brief Finds the endpoint of a transfer, matched by hub, port, endpoint
+ * number and direction (the Device Context Index).
+ * @return The endpoint, or NULL when none has been created for it yet.
+ */
+extern XhciEndpoint_t*
+XhciEndpointGetForTransfer(
+    _In_ XhciController_t*     controller,
+    _In_ UsbManagerTransfer_t* transfer);
+
 extern XhciEndpoint_t* XhciEndpointGetOrCreate(_In_ XhciController_t* controller, _In_ UsbManagerTransfer_t* transfer);
 extern oserr_t         XhciEndpointDestroyAll(_In_ XhciController_t* controller);
 extern oserr_t         XhciEndpointDestroyDevice(_In_ XhciController_t* controller, _In_ XhciDevice_t* device);
@@ -620,7 +750,7 @@ XhciCommandSubmit(
     _In_ XhciTrb_t* trb);
 
 /**
- * @brief Record a hub command result and report the hardware slot context.
+ * @brief Record a hub command result for the waiter in HCIConfigureHub.
  * @param controller Controller that delivered the completion.
  * @param device Hub being configured.
  * @param completionCode Hardware command completion code.

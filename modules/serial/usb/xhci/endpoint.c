@@ -16,6 +16,16 @@ __AddressEqual(
             left->EndpointAddress == right->EndpointAddress;
 }
 
+// Whether the endpoint belongs to a device whose detach was given up. The
+// lookups by address skip such an endpoint: its device keeps it until the
+// controller is torn down, while a new device may use the same address.
+static bool
+__EndpointDetachFailed(
+    _In_ XhciEndpoint_t* endpoint)
+{
+    return endpoint->Device != NULL && endpoint->Device->State == XHCI_DEVICE_DETACH_FAILED;
+}
+
 static uint8_t
 __EndpointToDeviceContextIndex(
     _In_ UsbManagerTransfer_t* transfer)
@@ -45,7 +55,8 @@ XhciEndpointGet(
         inIndex = (uint8_t)(number.EndpointAddress * 2 + 1);
         foreach(node, &controller->XhciEndpoints) {
             XhciEndpoint_t* endpoint = node->value;
-            if (__AddressEqual(&endpoint->Address, &number) && endpoint->DeviceContextIndex == inIndex) {
+            if (__AddressEqual(&endpoint->Address, &number) && endpoint->DeviceContextIndex == inIndex &&
+                !__EndpointDetachFailed(endpoint)) {
                 return endpoint;
             }
         }
@@ -57,7 +68,7 @@ XhciEndpointGet(
     // match is taken first.
     foreach(node, &controller->XhciEndpoints) {
         XhciEndpoint_t* endpoint = node->value;
-        if (!__AddressEqual(&endpoint->Address, &number)) {
+        if (!__AddressEqual(&endpoint->Address, &number) || __EndpointDetachFailed(endpoint)) {
             continue;
         }
 
@@ -83,7 +94,8 @@ XhciEndpointGetForTransfer(
     // of one device get endpoints of their own (DCI 2 and 3).
     foreach(node, &controller->XhciEndpoints) {
         XhciEndpoint_t* endpoint = node->value;
-        if (__AddressEqual(&endpoint->Address, &transfer->Address) && endpoint->DeviceContextIndex == dci) {
+        if (__AddressEqual(&endpoint->Address, &transfer->Address) && endpoint->DeviceContextIndex == dci &&
+            !__EndpointDetachFailed(endpoint)) {
             return endpoint;
         }
     }

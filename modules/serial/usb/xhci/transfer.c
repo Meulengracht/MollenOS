@@ -80,6 +80,50 @@ __DescriptorNext(
     );
 }
 
+// TD Size field of a Normal TRB (xHCI 4.11.2.4), bits 21:17 of the status
+// dword: the number of packets of the TD that are left after this TRB, at
+// most 31. The last TRB of a TD has 0.
+#define __TRB_STATUS_TD_SIZE(n) (((uint32_t)(n) & 0x1F) << 17)
+#define __TRB_TD_SIZE_MAX       31
+
+// Computes the TD Size of the Normal TRB of an element, the same way Linux
+// does (xhci_td_remainder for xHCI 1.0 and later): the packets of the whole
+// TD minus the packets the TD has moved once this TRB is done. A controller
+// may use it to plan the packets of the TD, so a TD of several TRBs must not
+// say 0 before its last TRB.
+static uint32_t
+__TransferDescriptorSize(
+    _In_ UsbManagerTransfer_t* transfer,
+    _In_ int                   elementIndex)
+{
+    uint64_t total = 0;
+    uint64_t done = 0;
+    uint64_t packets;
+    uint64_t donePackets;
+    int      i;
+
+    if (elementIndex == transfer->ElementCount - 1 || transfer->MaxPacketSize == 0) {
+        return 0;
+    }
+
+    // A transfer queued in several passes starts its TD at the first element
+    // that has not completed yet.
+    for (i = __Transfer_IsAsync(transfer) ? transfer->TData.Async.ElementsCompleted : 0;
+         i < transfer->ElementCount; i++) {
+        total += transfer->Elements[i].Length;
+        if (i <= elementIndex) {
+            done += transfer->Elements[i].Length;
+        }
+    }
+
+    packets = DIVUP(total, transfer->MaxPacketSize);
+    donePackets = done / transfer->MaxPacketSize;
+    if (donePackets >= packets) {
+        return 0;
+    }
+    return __TRB_STATUS_TD_SIZE(MIN(packets - donePackets, __TRB_TD_SIZE_MAX));
+}
+
 static void
 __BuildTrb(
     _In_  UsbManagerTransfer_t* transfer,
@@ -140,6 +184,7 @@ __BuildTrb(
 
     trbOut->Control = XHCI_TRB_CONTROL_TYPE(XHCI_TRB_TYPE_NORMAL) |
             XHCI_TRB_CONTROL_ISP | (isLast ? XHCI_TRB_CONTROL_IOC : XHCI_TRB_CONTROL_CHAIN);
+    trbOut->Status |= __TransferDescriptorSize(transfer, elementIndex);
 }
 
 /** Walk device segments in order, using the same splits for counting and filling. */
@@ -202,10 +247,14 @@ __BuildTransferElements(
         remaining -= chunk;
 
         // Control data ends at wLength; its Status stage supplies the handshake.
-        // Other transfers keep their existing zero-length packet behavior.
-        if (remaining == 0 && transfer->Type != USBTRANSFER_TYPE_CONTROL &&
-            (transfer->Type == USBTRANSFER_TYPE_ISOC ||
-            (transfer->Direction == USBTRANSFER_DIRECTION_OUT && chunk == transfer->MaxPacketSize))) {
+        // Bulk transfers get no zero-length packet either, as Linux sends one
+        // only when the driver asks for it (URB_ZERO_PACKET). A bulk-only mass
+        // storage device would take it as the next command block, for example
+        // after a data stage of exactly one 512-byte sector. Isochronous and
+        // interrupt transfers keep their existing zero-length element.
+        if (remaining == 0 && (transfer->Type == USBTRANSFER_TYPE_ISOC ||
+            (transfer->Type == USBTRANSFER_TYPE_INTERRUPT &&
+             transfer->Direction == USBTRANSFER_DIRECTION_OUT && chunk == transfer->MaxPacketSize))) {
             if (count == INT_MAX) {
                 return OS_EOVERFLOW;
             }
@@ -463,6 +512,9 @@ XhciTransferHandleEvent(
     index = (uint16_t)(offset / sizeof(XhciTrb_t));
     eventDescriptor = endpoint->TRBOwners[index];
     if (eventDescriptor == NULL) {
+        // An event for a TRB that no transfer owns is dropped. A successful
+        // one is expected after a short packet, as xHCI 1.0 and later also
+        // report the last TRB of the TD.
         return false;
     }
     
@@ -688,6 +740,7 @@ HCITransferQueue(
             case XHCI_ENDPOINT_STOP_PENDING:
             case XHCI_ENDPOINT_DEQUEUE_PENDING:
             case XHCI_ENDPOINT_REBUILD_PENDING:
+            case XHCI_ENDPOINT_TOGGLE_RESET_PENDING:
                 UsbManagerWaitTransfer(&controller->Base, transfer);
                 return OS_EOK;
             case XHCI_ENDPOINT_RETIRE_PENDING:
@@ -781,6 +834,7 @@ HCITransferDequeue(
 
     if (!transfer->Dma.HardwareActive &&
         (transfer->RootElement == NULL || transfer->State == USBTRANSFER_STATE_STALLED)) {
+        // The controller never had this transfer, or no longer has it.
         transfer->ResultCode = USBTRANSFERCODE_CANCELLED;
         transfer->State = USBTRANSFER_STATE_CLEANUP;
         UsbManagerQueueTransferWork(&controller->Base, transfer);
@@ -788,7 +842,7 @@ HCITransferDequeue(
         return OS_EOK;
     }
 
-    endpoint = XhciEndpointGet(controller, &transfer->Address);
+    endpoint = XhciEndpointGetForTransfer(controller, transfer);
     if (endpoint == NULL || transfer->RootElement == NULL) {
         return OS_ENOENT;
     }
