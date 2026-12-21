@@ -102,7 +102,7 @@ __OnProtocolDevice(
     _In_ void*            context,
     _In_ const uuid_t     deviceId,
     _In_ const uuid_t     driverId,
-    _In_ const uint8_t    protocolId)
+    _In_ const uint16_t   protocolId)
 {
     _CRT_UNUSED(client);
     _CRT_UNUSED(context);

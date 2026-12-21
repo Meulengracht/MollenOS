@@ -117,8 +117,6 @@ ctt_driver_get_device_protocols_invocation(
     Pl011Port_t* port;
     int          result = 0;
 
-    // The driver contract carries the protocol ID in 8 bits, so only the
-    // low byte of the generated ID is sent.
     port = Pl011PortLock(deviceId);
     if (port != NULL) {
         result = ctt_driver_event_device_protocol_single(
@@ -126,7 +124,7 @@ ctt_driver_get_device_protocols_invocation(
             message->client,
             deviceId,
             "serial",
-            (uint8_t)(SERVICE_CTT_SERIAL_ID & 0xFF)
+            SERVICE_CTT_SERIAL_ID
         );
     }
     Pl011PortUnlock();

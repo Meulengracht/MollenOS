@@ -45,10 +45,6 @@
 #include <ctt_serial_service_client.h>
 #include <sys_device_service_client.h>
 
-// deviced and the driver contract carry protocol IDs in 8 bits, so a serial
-// port is reported with the low byte of the contract ID.
-#define __SERIAL_PROTOCOL_ID ((uint8_t)(SERVICE_CTT_SERIAL_ID & 0xFF))
-
 // How long the job sleeps when the log has no new messages, in microseconds.
 // The same interval as the console reader in reader.c.
 #define __SERIAL_POLL_US (25 * 1000)
@@ -203,14 +199,14 @@ SerialOutputFormatRecord(
 
 void
 SerialOutputPortFound(
-    _In_ uuid_t  deviceId,
-    _In_ uuid_t  driverId,
-    _In_ uint8_t protocolId)
+    _In_ uuid_t   deviceId,
+    _In_ uuid_t   driverId,
+    _In_ uint16_t protocolId)
 {
     enum SerialOutputState state;
     uuid_t                 portInUse;
 
-    if (protocolId != __SERIAL_PROTOCOL_ID) {
+    if (protocolId != SERVICE_CTT_SERIAL_ID) {
         return;
     }
 
@@ -320,7 +316,7 @@ __AskForPorts(void)
     struct vali_link_message context = VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
     int                      result;
 
-    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &context.base, __SERIAL_PROTOCOL_ID);
+    result = sys_device_get_devices_by_protocol(GetGrachtClient(), &context.base, SERVICE_CTT_SERIAL_ID);
     if (result != 0) {
         ERROR("syslogd: asking for the serial ports failed: %i", result);
         return OS_EUNKNOWN;

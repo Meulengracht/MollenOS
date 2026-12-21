@@ -111,14 +111,12 @@ ctt_driver_get_device_protocols_invocation(
         return;
     }
 
-    // The driver contract carries the protocol ID in 8 bits, so only the
-    // low byte of the generated ID is sent.
     result = ctt_driver_event_device_protocol_single(
         __crt_get_module_server(),
         message->client,
         deviceId,
         "i2c",
-        (uint8_t)(SERVICE_CTT_I2C_ID & 0xFF)
+        SERVICE_CTT_I2C_ID
     );
     if (result) {
         ERROR("geni-i2c %u: sending the protocol event failed: %i", deviceId, result);

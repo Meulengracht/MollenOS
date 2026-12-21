@@ -81,11 +81,9 @@
 
 extern gracht_server_t* __crt_get_module_server(void);
 
-// Name and ID of the protocol the module announces to deviced. The driver
-// contract carries the ID in 8 bits, so only the low byte of the generated ID
-// is sent.
+// Name of the protocol the module announces to deviced. The ID it announces
+// is the service ID of the graphics contract, SERVICE_CTT_GRAPHICS_ID.
 #define __PROTOCOL_NAME "graphics"
-#define __PROTOCOL_ID   ((uint8_t)(SERVICE_CTT_GRAPHICS_ID & 0xFF))
 
 // How long unload waits for accepted jobs before the core can be destroyed:
 // at most __UNLOAD_STEPS worker steps of one timer period each, 5 s in all.
@@ -325,7 +323,7 @@ __AnnounceProtocol(
         __crt_get_module_server(),
         deviceId,
         __PROTOCOL_NAME,
-        __PROTOCOL_ID
+        SERVICE_CTT_GRAPHICS_ID
     );
     if (result) {
         ERROR("V3D %u: announcing the graphics protocol to deviced failed: %i", deviceId, result);
@@ -632,7 +630,7 @@ ctt_driver_get_device_protocols_invocation(
         message->client,
         deviceId,
         __PROTOCOL_NAME,
-        __PROTOCOL_ID
+        SERVICE_CTT_GRAPHICS_ID
     );
     if (result) {
         ERROR("V3D %u: answering the protocol query failed: %i", deviceId, result);

@@ -87,13 +87,14 @@ SerialOutputJob(
  *
  * @param deviceId Device of the port.
  * @param driverId Driver that runs the port.
- * @param protocolId Protocol ID of the event, the low byte of the contract ID.
+ * @param protocolId Protocol ID of the event, the service ID of the contract
+ *                   the device serves (SERVICE_CTT_SERIAL_ID for a serial port).
  */
 __EXTERN void
 SerialOutputPortFound(
-    _In_ uuid_t  deviceId,
-    _In_ uuid_t  driverId,
-    _In_ uint8_t protocolId);
+    _In_ uuid_t   deviceId,
+    _In_ uuid_t   driverId,
+    _In_ uint16_t protocolId);
 
 /**
  * @brief Stops using a port that was removed. The output waits for another
