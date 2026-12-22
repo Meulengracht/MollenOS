@@ -160,10 +160,30 @@ __SendOutputChanged(
     }
 }
 
+static void
+__SendRenderSourceReady(
+    _In_ uint64_t                       endpoint,
+    _In_ const struct DisplayObjectRef* image,
+    _In_ oserr_t                        status)
+{
+    struct ctt_displayobjectref wire = __DisplayObjectToWire(image);
+    int                         result;
+
+    if (g_binding.Server == NULL) {
+        WARNING("display: render_source_ready of image %u dropped, no server is attached", image->Slot);
+        return;
+    }
+    result = ctt_display_event_render_source_ready_single(g_binding.Server, (gracht_conn_t)endpoint, &wire, status);
+    if (result != 0) {
+        ERROR("display: sending render_source_ready of image %u failed: %i", image->Slot, result);
+    }
+}
+
 static const struct DisplayEventOps g_events = {
-    .Presented     = __SendPresented,
-    .Released      = __SendReleased,
-    .OutputChanged = __SendOutputChanged
+    .Presented         = __SendPresented,
+    .Released          = __SendReleased,
+    .OutputChanged     = __SendOutputChanged,
+    .RenderSourceReady = __SendRenderSourceReady
 };
 
 const struct DisplayEventOps*

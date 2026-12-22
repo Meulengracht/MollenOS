@@ -23,14 +23,21 @@ struct GraphicsContextSlot {
     uint32_t               PendingJobs;
 };
 
-/** Session storage is preallocated. Closing never needs another allocation. */
+/**
+ * Session storage is preallocated. Closing never needs another allocation.
+ * Handle: The session handle the module made at open. A repeated open answers
+ *         with its token, and a closed handle names the session by its
+ *         resource ID. Its token is revoked when the session has closed. A
+ *         free slot has no handle, so State tells whether Handle is valid.
+ */
 struct GraphicsSessionSlot {
-    enum GraphicsSlotState      State;
-    uint64_t                    Generation;
-    struct GraphicsCaller       Caller;
-    uint64_t                    LastCreationId;
-    uint32_t                    ContextCount;
-    struct GraphicsContextSlot* Contexts;
+    enum GraphicsSlotState          State;
+    uint64_t                        Generation;
+    struct GraphicsCaller           Caller;
+    struct GraphicsSessionHandle    Handle;
+    uint64_t                        LastCreationId;
+    uint32_t                        ContextCount;
+    struct GraphicsContextSlot*     Contexts;
     struct GraphicsSessionResources Resources;
 };
 
@@ -41,14 +48,15 @@ struct GraphicsSessionSlot {
  *                   a deadline never counts as passed before it really has.
  */
 struct GraphicsService {
-    struct GraphicsDeviceInfo   Info;
-    struct GraphicsBackend      Backend;
-    struct GraphicsSessionSlot* Sessions;
-    struct GraphicsContextSlot* ContextStorage;
-    uint64_t                    NextObjectGeneration;
-    bool                        Stopping;
-    uint64_t                    LastProgressTime;
-    struct GraphicsResourceStorage Resources;
+    struct GraphicsDeviceInfo       Info;
+    struct GraphicsBackend          Backend;
+    struct GraphicsSessionHandleOps SessionHandles;
+    struct GraphicsSessionSlot*     Sessions;
+    struct GraphicsContextSlot*     ContextStorage;
+    uint64_t                        NextObjectGeneration;
+    bool                            Stopping;
+    uint64_t                        LastProgressTime;
+    struct GraphicsResourceStorage  Resources;
 };
 
 /**
@@ -68,6 +76,8 @@ GraphicsFindSession(
 
 /**
  * @brief Close a resolved session while preserving failed cleanup for retry.
+ * Once nothing of the session is left, it revokes the token of the session
+ * handle, once.
  * @param service Live core on its serialized executor.
  * @param session Active or closing table entry, previously authenticated.
  * @return OS_EOK after all contexts are released, or first backend error.
@@ -154,6 +164,21 @@ __GraphicsHasClientViews(
     _In_    const struct GraphicsService* service)
 {
     return service->Backend.Storage != NULL && service->Backend.Storage->ClientViews != NULL;
+}
+
+/**
+ * @brief Tell whether the service keeps progress records (feature bit 4).
+ * A record is made at a session's first import, and its read-only token comes
+ * from the client view callbacks, so both callbacks are needed.
+ * @param service Core with its backend set.
+ * @return True when the storage table has an Import callback and client view
+ *         callbacks.
+ */
+static inline bool
+__GraphicsHasProgressRecords(
+    _In_    const struct GraphicsService* service)
+{
+    return __GraphicsHasClientViews(service) && service->Backend.Storage->Import != NULL;
 }
 
 #endif

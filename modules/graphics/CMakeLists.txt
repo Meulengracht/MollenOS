@@ -1,5 +1,6 @@
 add_subdirectory(common)
 add_subdirectory(display-common)
+add_subdirectory(session-handle)
 add_subdirectory(shm)
 
 # The V3D module drives the GPU of the Raspberry Pi 4 and 5, so only the

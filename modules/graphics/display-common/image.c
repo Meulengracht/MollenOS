@@ -15,12 +15,14 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Display images
- * - Creating and releasing images, the checks of their descriptions, and
- *   the count of lists that show an image. Storage is freed only when that
- *   count is zero and the client no longer holds the image.
+ * - Creating, sharing and releasing images, the checks of their
+ *   descriptions, and the count of lists that show an image. Storage is
+ *   freed only when that count is zero, the client no longer holds the image
+ *   and its shared token is revoked.
  */
 
 #include <os/syslog.h>
+#include <string.h>
 #include "private.h"
 
 void
@@ -186,9 +188,42 @@ __FindFreeImage(
 }
 
 /**
+ * @brief Asks the backend to revoke the shared token of an image, if it has
+ * one. On failure the token stays recorded, and DisplayCollectImages tries
+ * again.
+ * @return OS_EOK when there was no token or the revoke succeeded, otherwise
+ *         the backend error (logged).
+ */
+static oserr_t
+__UnshareImage(
+    _In_ struct DisplayService*     service,
+    _In_ struct DisplaySessionSlot* session,
+    _In_ struct DisplayImageSlot*   image)
+{
+    oserr_t status;
+
+    if (image->Share != DisplayImageShared) {
+        return OS_EOK;
+    }
+    status = service->Backend.Ops->UnshareImage(service->Backend.Device, &image->Storage, &image->SharedToken);
+    if (status != OS_EOK) {
+        ERROR("display: revoking the shared token of image %u of session %u failed: %u",
+              (uint32_t)(image - session->Images) + 1, (uint32_t)(session - service->Sessions) + 1, status);
+        return status;
+    }
+
+    // The service has no use for the token any more, and its secret should
+    // not stay in memory.
+    image->Share = DisplayImageNotShared;
+    memset(&image->SharedToken, 0, sizeof(image->SharedToken));
+    return OS_EOK;
+}
+
+/**
  * @brief Asks the backend to free the storage of a released image that
- * scanout does not read. On failure the image stays released, and
- * DisplayCollectImages tries again.
+ * scanout does not read. The shared token is revoked first, because freed
+ * storage must not stay reachable through a token. On failure the image
+ * stays released, and DisplayCollectImages tries again.
  * @return OS_EOK or the backend error (logged).
  */
 static oserr_t
@@ -199,6 +234,10 @@ __DestroyStorage(
 {
     oserr_t status;
 
+    status = __UnshareImage(service, session, image);
+    if (status != OS_EOK) {
+        return status;
+    }
     status = service->Backend.Ops->DestroyImage(service->Backend.Device, &image->Storage);
     if (status != OS_EOK) {
         ERROR("display: freeing the storage of image %u of session %u failed: %u",
@@ -207,7 +246,10 @@ __DestroyStorage(
         return status;
     }
 
-    // The generation stays, so the old reference never names a new image.
+    // The render source ends with the storage, because a held present of a
+    // released image reads it until the present is given or dropped. The
+    // generation stays, so the old reference never names a new image.
+    DisplayRenderSourceEnd(service, image);
     image->State = DisplayImageFree;
     image->Storage.Storage = NULL;
     session->ImageCount--;
@@ -286,6 +328,8 @@ DisplayImageCreate(
     image->Description = *description;
     image->CreationId = creationId;
     image->ScanoutUses = 0;
+    image->Share = DisplayImageNotShared;
+    image->Render = (struct DisplayRenderSource) { .State = DisplayRenderSourceNone };
     image->Generation = service->NextObjectGeneration++;
     session->ImageCount++;
 
@@ -320,6 +364,16 @@ DisplayReleaseImageSlot(
     oserr_t status;
 
     image->State = DisplayImageReleased;
+
+    // The shared token goes at once, also while scanout still reads the
+    // image, so the graphics service cannot attach a released image. A
+    // failure is logged by __UnshareImage with the image and the session.
+    // Collect then revokes the token and frees the storage, which must not
+    // go while the token works.
+    status = __UnshareImage(service, session, image);
+    if (status != OS_EOK) {
+        return;
+    }
     if (image->ScanoutUses != 0) {
         return;
     }
@@ -351,6 +405,46 @@ DisplayImageRelease(
         return status;
     }
     DisplayReleaseImageSlot(service, session, image);
+    return OS_EOK;
+}
+
+oserr_t
+DisplayImageShare(
+    _In_  struct DisplayService*          service,
+    _In_  const struct DisplayCaller*     caller,
+    _In_  const struct DisplaySessionRef* sessionRef,
+    _In_  const struct DisplayObjectRef*  imageRef,
+    _Out_ GrantToken_t*                   tokenOut)
+{
+    struct DisplaySessionSlot* session;
+    struct DisplayImageSlot*   image;
+    GrantToken_t               token;
+    oserr_t                    status;
+
+    status = DisplayFindControlSession(service, caller, sessionRef, &session);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = DisplayFindImage(service, session, imageRef, &image);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // One shared token per image. A repeat gets the same token, so a lost
+    // answer is recovered without a second token the service would have to
+    // revoke as well.
+    if (image->Share == DisplayImageShared) {
+        *tokenOut = image->SharedToken;
+        return OS_EOK;
+    }
+    status = service->Backend.Ops->ShareImage(service->Backend.Device, &image->Storage, &token);
+    if (status != OS_EOK) {
+        ERROR("display: the backend could not share image %u: %u", imageRef->Slot, status);
+        return status;
+    }
+    image->SharedToken = token;
+    image->Share = DisplayImageShared;
+    *tokenOut = token;
     return OS_EOK;
 }
 
@@ -403,7 +497,18 @@ DisplayCollectImages(
 
     for (i = 0; i < service->Info.MaxImagesPerSession; i++) {
         image = &session->Images[i];
-        if (image->State != DisplayImageReleased || image->ScanoutUses != 0) {
+        if (image->State != DisplayImageReleased) {
+            continue;
+        }
+
+        // A released image loses its shared token also while scanout still
+        // reads it. __DestroyStorage below revokes it too, so this only
+        // matters for an image that is still on the screen.
+        if (image->ScanoutUses != 0) {
+            status = __UnshareImage(service, session, image);
+            if (status != OS_EOK && firstError == OS_EOK) {
+                firstError = status;
+            }
             continue;
         }
         status = __DestroyStorage(service, session, image);

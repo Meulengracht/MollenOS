@@ -20,6 +20,10 @@
  * - Each list of an output has a sequence. The backend reports the sequence
  *   of the list the hardware took. Every older list of that output is then
  *   no longer read, and only then do its images count one use less.
+ * - A held present (present_rendered while the jobs that render its image
+ *   still run) is a list the backend does not have yet. It gets its sequence
+ *   only when it is given to the backend, so the sequences keep no gap.
+ *   render.c decides when that happens. This file keeps the lists.
  */
 
 #include <os/syslog.h>
@@ -204,6 +208,7 @@ DisplayStateCheck(
 
 /**
  * @brief Tells whether an output has a list the hardware has not taken yet.
+ * A held present counts too: it takes the place of such a list.
  */
 static bool
 __HasPendingList(
@@ -212,7 +217,8 @@ __HasPendingList(
     uint32_t i;
 
     for (i = 0; i < output->ListCount; i++) {
-        if (output->Lists[i].State == DisplayListPending) {
+        if (output->Lists[i].State == DisplayListPending ||
+            output->Lists[i].State == DisplayListWaitingRender) {
             return true;
         }
     }
@@ -243,6 +249,9 @@ __AddList(
 
     *entry = *list;
     entry->State = DisplayListPending;
+    entry->RenderPoint = 0;
+    entry->Deadline = 0;
+    entry->Changes = 0;
     output->LastSequence = list->Sequence;
     output->ListCount++;
     if (entry->Image != NULL) {
@@ -313,18 +322,13 @@ DisplayStateApply(
     return __ApplyList(service, output, &list);
 }
 
-/**
- * @brief Answers a present whose request ID is not above the last one of
- * the session.
- * @return OS_EOK for a repeat of the last present, OS_EPROTOCOL for a repeat
- *         with other values, or OS_ENOENT for an older ID.
- */
-static oserr_t
-__RepeatPresent(
+oserr_t
+DisplayRepeatPresent(
     _In_ const struct DisplaySessionSlot* session,
     _In_ uint32_t                         output,
     _In_ const struct DisplayObjectRef*   image,
-    _In_ uint64_t                         requestId)
+    _In_ uint64_t                         requestId,
+    _In_ uint64_t                         renderPoint)
 {
     const struct DisplayPresentRecord* last = &session->LastPresent;
 
@@ -332,7 +336,8 @@ __RepeatPresent(
         return OS_ENOENT;
     }
     if (output != last->Output || image->Slot != last->Image.Slot ||
-        image->Generation != last->Image.Generation || image->Type != last->Image.Type) {
+        image->Generation != last->Image.Generation || image->Type != last->Image.Type ||
+        renderPoint != last->RenderPoint) {
         return OS_EPROTOCOL;
     }
     return OS_EOK;
@@ -352,35 +357,18 @@ __NewestList(
 }
 
 oserr_t
-DisplayImagePresent(
-    _In_ struct DisplayService*          service,
-    _In_ const struct DisplayCaller*     caller,
-    _In_ const struct DisplaySessionRef* sessionRef,
-    _In_ uint32_t                        output,
-    _In_ const struct DisplayObjectRef*  imageRef,
-    _In_ uint64_t                        requestId)
+DisplayPresentCheck(
+    _In_  struct DisplayService*         service,
+    _In_  struct DisplaySessionSlot*     session,
+    _In_  uint32_t                       output,
+    _In_  const struct DisplayObjectRef* imageRef,
+    _Out_ struct DisplayList*            listOut)
 {
-    struct DisplaySessionSlot* session;
-    struct DisplayImageSlot*   image;
-    struct DisplayOutputSlot*  slot;
-    struct DisplayList*        newest;
-    struct DisplayList         list;
-    struct DisplayScanout      scanout;
-    oserr_t                    status;
+    struct DisplayImageSlot*  image;
+    struct DisplayOutputSlot* slot;
+    struct DisplayList*       newest;
+    oserr_t                   status;
 
-    status = DisplayFindControlSession(service, caller, sessionRef, &session);
-    if (status != OS_EOK) {
-        return status;
-    }
-    if (!requestId) {
-        return OS_EINVALPARAMS;
-    }
-
-    // A repeat is answered before the other checks: the image may be
-    // released by now, and the present was done all the same.
-    if (requestId <= session->LastPresent.RequestId) {
-        return __RepeatPresent(session, output, imageRef, requestId);
-    }
     if (output >= service->Info.OutputCount) {
         return OS_ENOENT;
     }
@@ -403,23 +391,184 @@ DisplayImagePresent(
         return status;
     }
 
-    list.Session = session;
-    list.Image = image;
-    list.ModeIndex = newest->ModeIndex;
-    list.Mode = newest->Mode;
-    list.Sequence = slot->LastSequence + 1;
-    __FillScanout(&list, &scanout);
-    status = service->Backend.Ops->Present(service->Backend.Device, output, &scanout, list.Sequence);
-    if (status != OS_EOK) {
-        ERROR("display: the backend could not present list %llu on output %u: %u",
-              (unsigned long long)list.Sequence, output, status);
-        return status;
-    }
-    __AddList(slot, &list);
+    listOut->Session = session;
+    listOut->Image = image;
+    listOut->ModeIndex = newest->ModeIndex;
+    listOut->Mode = newest->Mode;
+    return OS_EOK;
+}
+
+/**
+ * @brief Records a present the service took, so a repeat finds it.
+ */
+static void
+__RecordPresent(
+    _In_ struct DisplaySessionSlot*     session,
+    _In_ uint32_t                       output,
+    _In_ const struct DisplayObjectRef* imageRef,
+    _In_ uint64_t                       requestId,
+    _In_ uint64_t                       renderPoint)
+{
     session->LastPresent.RequestId = requestId;
     session->LastPresent.Output = output;
     session->LastPresent.Image = *imageRef;
+    session->LastPresent.RenderPoint = renderPoint;
+}
+
+oserr_t
+DisplayPresentGive(
+    _In_ struct DisplayService*         service,
+    _In_ uint32_t                       output,
+    _In_ struct DisplayList*            list,
+    _In_ const struct DisplayObjectRef* imageRef,
+    _In_ uint64_t                       requestId,
+    _In_ uint64_t                       renderPoint)
+{
+    struct DisplayOutputSlot* slot = &service->Outputs[output];
+    struct DisplayScanout     scanout;
+    oserr_t                   status;
+
+    list->Sequence = slot->LastSequence + 1;
+    __FillScanout(list, &scanout);
+    status = service->Backend.Ops->Present(service->Backend.Device, output, &scanout, list->Sequence);
+    if (status != OS_EOK) {
+        ERROR("display: the backend could not present list %llu on output %u: %u",
+              (unsigned long long)list->Sequence, output, status);
+        return status;
+    }
+    __AddList(slot, list);
+    __RecordPresent(list->Session, output, imageRef, requestId, renderPoint);
     return OS_EOK;
+}
+
+void
+DisplayPresentHold(
+    _In_ struct DisplayService*         service,
+    _In_ uint32_t                       output,
+    _In_ const struct DisplayList*      list,
+    _In_ const struct DisplayObjectRef* imageRef,
+    _In_ uint64_t                       requestId,
+    _In_ uint64_t                       renderPoint,
+    _In_ uint32_t                       changes)
+{
+    struct DisplayOutputSlot* slot = &service->Outputs[output];
+    struct DisplayList*       entry = &slot->Lists[slot->ListCount];
+
+    // No sequence and no backend call yet: the list gets both when it is
+    // given. The image counts the use now, so release_image cannot free the
+    // storage of a present that is still to be shown. DisplayPresentCheck
+    // made sure no other client list waits, so there is room.
+    *entry = *list;
+    entry->State = DisplayListWaitingRender;
+    entry->Sequence = 0;
+    entry->RenderPoint = renderPoint;
+    entry->Deadline = 0;
+    entry->Changes = changes;
+    slot->ListCount++;
+    DisplayImageUseBegin(entry->Image);
+    __RecordPresent(entry->Session, output, imageRef, requestId, renderPoint);
+}
+
+struct DisplayList*
+DisplayHeldList(
+    _In_ struct DisplayOutputSlot* output)
+{
+    struct DisplayList* newest = __NewestList(output);
+
+    if (newest == NULL || newest->State != DisplayListWaitingRender) {
+        return NULL;
+    }
+    return newest;
+}
+
+void
+DisplayDropHeldList(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output)
+{
+    struct DisplayOutputSlot*  slot = &service->Outputs[output];
+    struct DisplaySessionSlot* session;
+    struct DisplayImageSlot*   image;
+
+    if (DisplayHeldList(slot) == NULL) {
+        return;
+    }
+
+    // The list leaves the output before the use ends, because the end of the
+    // last use may free the image and its render source.
+    slot->ListCount--;
+    session = slot->Lists[slot->ListCount].Session;
+    image = slot->Lists[slot->ListCount].Image;
+    DisplayImageUseEnd(service, session, image);
+}
+
+oserr_t
+DisplayGiveHeldList(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output)
+{
+    struct DisplayOutputSlot* slot = &service->Outputs[output];
+    struct DisplayList*       held = DisplayHeldList(slot);
+    struct DisplayScanout     scanout;
+    uint64_t                  sequence;
+    oserr_t                   status;
+
+    if (held == NULL) {
+        return OS_EOK;
+    }
+
+    // The sequence is taken only now, as __ApplyList does, so the numbers of
+    // the output keep no gap when the backend refuses the list.
+    sequence = slot->LastSequence + 1;
+    __FillScanout(held, &scanout);
+    status = service->Backend.Ops->Present(service->Backend.Device, output, &scanout, sequence);
+    if (status != OS_EOK) {
+        ERROR("display: the backend could not present held list %llu of image %u of session %u on output %u: %u",
+              (unsigned long long)sequence, (uint32_t)(held->Image - held->Session->Images) + 1,
+              (uint32_t)(held->Session - service->Sessions) + 1, output, status);
+        DisplayDropHeldList(service, output);
+        return status;
+    }
+    held->State = DisplayListPending;
+    held->Sequence = sequence;
+    held->RenderPoint = 0;
+    held->Deadline = 0;
+    held->Changes = 0;
+    slot->LastSequence = sequence;
+    return OS_EOK;
+}
+
+oserr_t
+DisplayImagePresent(
+    _In_ struct DisplayService*          service,
+    _In_ const struct DisplayCaller*     caller,
+    _In_ const struct DisplaySessionRef* sessionRef,
+    _In_ uint32_t                        output,
+    _In_ const struct DisplayObjectRef*  imageRef,
+    _In_ uint64_t                        requestId)
+{
+    struct DisplaySessionSlot* session;
+    struct DisplayList         list;
+    oserr_t                    status;
+
+    status = DisplayFindControlSession(service, caller, sessionRef, &session);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (!requestId) {
+        return OS_EINVALPARAMS;
+    }
+
+    // A repeat is answered before the other checks: the image may be
+    // released by now, and the present was done all the same.
+    if (requestId <= session->LastPresent.RequestId) {
+        return DisplayRepeatPresent(session, output, imageRef, requestId, 0);
+    }
+    status = DisplayPresentCheck(service, session, output, imageRef, &list);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return DisplayPresentGive(service, output, &list, imageRef, requestId, 0);
 }
 
 oserr_t
@@ -427,10 +576,21 @@ DisplayTurnOffSessionOutputs(
     _In_ struct DisplayService*     service,
     _In_ struct DisplaySessionSlot* session)
 {
+    struct DisplayList* held;
     struct DisplayList* newest;
     struct DisplayList  list = { 0 };
     oserr_t             status;
     uint32_t            i;
+
+    // Held presents go first, on every output, before any backend call that
+    // can fail. A session that stays closing after a failure then has no
+    // present left that the worker could still give to the hardware.
+    for (i = 0; i < service->Info.OutputCount; i++) {
+        held = DisplayHeldList(&service->Outputs[i]);
+        if (held != NULL && held->Session == session) {
+            DisplayDropHeldList(service, i);
+        }
+    }
 
     // Only a control session ever gives lists, so only its outputs can show
     // its images. A list the hardware has not taken yet counts too: it may
@@ -490,6 +650,8 @@ DisplayServiceListTaken(
         return OS_ENOENT;
     }
 
+    // Only a list the backend has can be taken. A held present has no
+    // sequence yet and is never matched.
     slot = &service->Outputs[output];
     for (taken = 0; taken < slot->ListCount; taken++) {
         if (slot->Lists[taken].Sequence == sequence && slot->Lists[taken].State == DisplayListPending) {

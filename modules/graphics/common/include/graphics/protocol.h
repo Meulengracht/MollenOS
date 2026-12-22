@@ -71,6 +71,21 @@ GraphicsProtocolDisconnected(
     _In_ gracht_conn_t client);
 
 /**
+ * @brief End the session of a closed session handle
+ *        (GraphicsServiceSessionHandleClosed), then free the wait requests
+ *        kept for it. The module calls it for each resource ID the kernel
+ *        reports, on the serialized executor.
+ * @param server The attached server.
+ * @param resourceId An ID the kernel reported, never one from a message.
+ * @return OS_ENOENT for a different or unattached server, otherwise the result
+ *         of GraphicsServiceSessionHandleClosed.
+ */
+oserr_t
+GraphicsProtocolSessionHandleClosed(
+    _In_ gracht_server_t* server,
+    _In_ uuid_t           resourceId);
+
+/**
  * @brief Translate Vali kernel receive credentials into a core identity.
  * @param message Request supplied by the Vali IPC link.
  * @param callerOut Receives principal and endpoint on success.

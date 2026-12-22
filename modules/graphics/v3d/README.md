@@ -315,7 +315,15 @@ views, so the storage states `GraphicsClientViewAccessCallsNotNeeded` and the
 service reports feature bit 3 of the device description (see the graphics
 README, "Views without access calls"). `GraphicsV3dStorageSetUp` in
 `memory.c` sets the storage, the job forms and that value together, so they
-cannot disagree, and the module logs the forms once at bring-up. A session job gets device uses only on the mappings
+cannot disagree, and the module logs the forms once at bring-up. The storage
+table also keeps the library's Import callback, so the service reports
+feature bit 5 and a client can import a display image (`import_buffer`, see
+the graphics README, "Imported buffers"). Bind maps imported storage like the
+library's own. Its cache policy comes from the process that made it, which
+the service cannot check, so only storage that needs no cache work should be
+imported. Display images on the Raspberry Pi 4 come from the uncached device
+pool. On the Raspberry Pi 5 they take the policy of the scaler's DMA context,
+which no board run has checked yet. A session job gets device uses only on the mappings
 its lists and tile ranges name, and the GPU reaches its other buffers
 without one. Before the GPU starts a job, the library begins one use on each
 mapping the job names, without waiting. When a client holds conflicting CPU
@@ -366,10 +374,12 @@ drives one GPU.
 | `module/platform.c` | The variant from the compatible list, the register blocks, the device stages, the DMA context, the backend, the undo, and the power cycle function. |
 | `module/interrupt.c` | The fast handler, the setup of each interrupt line, and taking the collected bits. |
 | `module/service.c` | The core, the extension and both protocols, and the worker step. |
+| `module/session_handle.c` | The session handle calls for the core, and the end of the session of a closed handle. The rest of the handle service is `modules/graphics/session-handle`. |
 | `module/main.c` | OnLoad, OnUnload, OnEvent, the driver contract, the interrupt event, the worker job and the locks. |
 
-`platform.c`, `interrupt.c` and `service.c` hold every decision and call only
-DDK functions and the graphics libraries. The host harness builds them
+`platform.c`, `interrupt.c`, `service.c` and `session_handle.c` hold every
+decision and call only DDK functions, the graphics libraries and the
+session-handle library. The host harness builds them
 unchanged (`graphics-v3d-module-*` in `testing/graphics`). `main.c` holds what
 needs the module runtime.
 
@@ -400,9 +410,10 @@ that no GPU answers, the hub is released, DeviceStop runs and the module
 stops. core0 is never mapped or read. The same happens for a GPU of another
 version than the compatible names. On QEMU's `raspi4b` machine the module
 does not get that far. The bus bridge of the GPU reads zero there too, so
-deviced's pm owner refuses the reset and DevicePrepare fails with
-`OS_EDEVFAULT` (24). Step 1 logs that and the module stops with nothing held.
-A boot on 2026-12-05 showed exactly this (BUILDING.md, "V3D module").
+the pm block of the `brcm-soc` driver refuses the reset and DevicePrepare
+fails with `OS_EDEVFAULT` (24). Step 1 logs that and the module stops with
+nothing held. A boot on 2026-12-05 showed exactly this (BUILDING.md, "V3D
+module").
 
 The worker then calls the timer step until the library reports Running or
 Failed. On Running it creates the core and the extension and attaches both
@@ -434,15 +445,33 @@ it is woken. Each pass (`V3dDeviceStep`) hands the collected bits to the
 library, calls `GraphicsProtocolProgress`, and when the timer step is due,
 hands in the bits that came meanwhile and calls `GraphicsV3dBackendTimer`.
 
+### Session handles
+
+A session ends when its client is gone, also without `close` (see "Session
+handles" in `modules/graphics/README.md`). The worker starts the handle
+service (`V3dSessionHandlesStart`) once the library reports Running, right
+before the graphics service, because the first `open` needs it. A handle
+service that cannot start stops the device, as every `open` would fail.
+
+The cleanup job waits for closed handles without a lock. For the IDs it reads
+it takes `g_lock` and calls `GraphicsProtocolSessionHandleClosed`. A session
+whose jobs still run stays closing (one notice line), and a later worker step
+frees it.
+
+Unload ends the worker first. Then it tells the handle service to stop, joins
+the cleanup job without `g_lock`, which the job needs, and closes the handle
+service. Only then does the graphics service stop. From the stop on, `open`
+answers `OS_EBUSY`.
+
 ### Reset
 
 The power cycle function is one `DeviceReset`. deviced releases the reset of
-the V3D node, which the pm owner turns into holding the GPU in reset, and
-then takes it again with the clock running. Nothing else of the device
-changes: the clock, the register mappings, the interrupt lines, the DMA
-context and the stage stay. deviced does not ask whether DMA or interrupt
-lines are in use for a reset, so the backend keeps both. A reset does not
-end in DeviceStart, because the stage never changed.
+the V3D node, which the pm block of the `brcm-soc` driver turns into holding
+the GPU in reset, and then takes it again with the clock running. Nothing
+else of the device changes: the clock, the register mappings, the interrupt
+lines, the DMA context and the stage stay. deviced does not ask whether DMA
+or interrupt lines are in use for a reset, so the backend keeps both. A
+reset does not end in DeviceStart, because the stage never changed.
 
 A reset that fails part way may leave the GPU held in reset. deviced then
 accepts only another `DeviceReset` or `DeviceStop` for the device. The
@@ -463,8 +492,8 @@ module gets that from a rule, and the host test `graphics-v3d-module-reset`
 in `testing/graphics` checks it.
 
 The module runtime runs each Gracht request as its own usched job, calls
-OnEvent from the job that reads the module's I/O set, and runs the worker as
-one more job. The module keeps the one execution unit a process starts with,
+OnEvent from the job that reads the module's I/O set, and runs the worker and
+the cleanup job of the session handles as two more jobs. The module keeps the one execution unit a process starts with,
 so no two jobs run at the same time. A job runs until it waits on a usched
 lock or condition, sleeps, or waits for a reply from another process.
 
@@ -491,15 +520,11 @@ register is touched, that the power cycle is not entered again, and that
 everything the requests did takes effect after the reset.
 
 The module lock covers the module's own entries: registration, the worker
-step, the protocol query and unload. OnEvent takes only the event lock, see
+step, the end of a session by its handle, the protocol query and unload. OnEvent takes only the event lock, see
 "Interrupts and the worker".
 
 Raising the number of execution units breaks this rule. Request jobs would
 then run at the same time as the worker and as each other.
-
-## What a hardware module must still do
-
-- Recovery after the death of a client process.
 
 ## Not in version 1
 

@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Display service
- * - Creating and destroying the service, disconnects and the retry of work
- *   that failed before.
+ * - Creating and destroying the service, disconnects, closed session handles
+ *   and the retry of work that failed before.
  */
 
 #include <os/syslog.h>
@@ -45,6 +45,12 @@ __ValidInfo(
     if (!info->Formats || (info->Formats & ~DISPLAY_KNOWN_FORMATS) != 0) {
         return false;
     }
+
+    // display-common sets the feature bits from the backend, so a module
+    // cannot report a feature the library does not serve.
+    if (info->Features != 0) {
+        return false;
+    }
     return info->MaxImageBytes != 0 && info->StrideAlignment != 0;
 }
 
@@ -52,21 +58,40 @@ static bool
 __ValidBackend(
     _In_ const struct DisplayBackend* backend)
 {
-    const struct DisplayBackendOps* ops = backend->Ops;
+    const struct DisplayBackendOps*      ops = backend->Ops;
+    const struct DisplayRenderSourceOps* sources = backend->RenderSources;
 
     if (ops == NULL) {
         return false;
     }
-    return ops->DescribeOutput != NULL && ops->DescribeMode != NULL &&
-        ops->CreateImage != NULL && ops->DestroyImage != NULL &&
-        ops->Apply != NULL && ops->Present != NULL;
+    if (ops->DescribeOutput == NULL || ops->DescribeMode == NULL ||
+        ops->CreateImage == NULL || ops->DestroyImage == NULL ||
+        ops->ShareImage == NULL || ops->UnshareImage == NULL ||
+        ops->Apply == NULL || ops->Present == NULL) {
+        return false;
+    }
+
+    // The render source calls are optional, but they come as a whole.
+    if (sources == NULL) {
+        return true;
+    }
+    return sources->Attach != NULL && sources->Read != NULL && sources->Destroy != NULL &&
+           sources->PresentHeld != NULL;
+}
+
+static bool
+__ValidSessionHandles(
+    _In_ const struct DisplaySessionHandleOps* handles)
+{
+    return handles != NULL && handles->Create != NULL && handles->Revoke != NULL;
 }
 
 static bool
 __ValidEvents(
     _In_ const struct DisplayEventOps* events)
 {
-    return events->Presented != NULL && events->Released != NULL && events->OutputChanged != NULL;
+    return events->Presented != NULL && events->Released != NULL && events->OutputChanged != NULL &&
+        events->RenderSourceReady != NULL;
 }
 
 static void
@@ -81,18 +106,19 @@ __FreeService(
 
 oserr_t
 DisplayServiceCreate(
-    _In_  const struct DisplayDeviceInfo*   info,
-    _In_  const struct DisplayBackend*      backend,
-    _In_  const struct DisplayControlCheck* control,
-    _In_  const struct DisplayEventOps*     events,
-    _Out_ struct DisplayService**           serviceOut)
+    _In_  const struct DisplayDeviceInfo*       info,
+    _In_  const struct DisplayBackend*          backend,
+    _In_  const struct DisplayControlCheck*     control,
+    _In_  const struct DisplaySessionHandleOps* handles,
+    _In_  const struct DisplayEventOps*         events,
+    _Out_ struct DisplayService**               serviceOut)
 {
     struct DisplayService* service;
     size_t                 imageCount;
     uint32_t               i;
 
     if (!__ValidInfo(info) || !__ValidBackend(backend) || control->Check == NULL ||
-        !__ValidEvents(events)) {
+        !__ValidSessionHandles(handles) || !__ValidEvents(events)) {
         ERROR("display: the service was given invalid limits or callbacks");
         return OS_EINVALPARAMS;
     }
@@ -117,8 +143,12 @@ DisplayServiceCreate(
 
     service->State = DisplayServiceRunning;
     service->Info = *info;
+    if (backend->RenderSources != NULL) {
+        service->Info.Features |= DISPLAY_FEATURE_RENDER_WAIT;
+    }
     service->Backend = *backend;
     service->Control = *control;
+    service->SessionHandles = *handles;
     service->Events = *events;
     service->NextObjectGeneration = 1;
     for (i = 0; i < info->MaxSessions; i++) {
@@ -189,6 +219,36 @@ DisplayServiceDisconnect(
         }
     }
     return firstError;
+}
+
+oserr_t
+DisplayServiceSessionHandleClosed(
+    _In_ struct DisplayService* service,
+    _In_ uuid_t                 resourceId)
+{
+    struct DisplaySessionSlot* session;
+    uint32_t                   i;
+
+    for (i = 0; i < service->Info.MaxSessions; i++) {
+        session = &service->Sessions[i];
+        if (session->State != DisplaySessionStateOpen && session->State != DisplaySessionStateClosing) {
+            continue;
+        }
+        if (session->Handle.ResourceId != resourceId) {
+            continue;
+        }
+
+        // The client is gone, so no event goes out, as on a disconnect. A
+        // closing session tries again to turn its outputs off, as collect
+        // would, and stays closing when that fails. DisplayCloseSessionSlot
+        // logs that failure.
+        NOTICE("display: session %u ends, its client closed the session handle", i + 1);
+        return DisplayCloseSessionSlot(service, session);
+    }
+
+    // A client that closed its session before its handle is the normal case,
+    // so this is no error.
+    return OS_ENOENT;
 }
 
 oserr_t

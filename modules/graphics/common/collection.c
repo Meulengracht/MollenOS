@@ -1,5 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "private.h"
+#include <string.h>
 
 static oserr_t
 __CollectBuffer(
@@ -42,6 +43,11 @@ __CollectBuffer(
     session->Resources.Bytes -= buffer->Size;
     buffer->Storage = NULL;
     buffer->Size = 0;
+
+    // The token of an imported buffer is not needed once its storage is gone,
+    // and its secret should not stay in memory.
+    buffer->Origin = GraphicsBufferCreated;
+    memset(&buffer->Import, 0, sizeof(buffer->Import));
     return OS_EOK;
 }
 
@@ -127,5 +133,12 @@ GraphicsCloseResources(
         }
     }
     // A buffer stays charged while a job or a bound mapping still uses it.
-    return session->Resources.Bytes == 0 ? OS_EOK : OS_EBUSY;
+    if (session->Resources.Bytes != 0) {
+        return OS_EBUSY;
+    }
+
+    // Every job has ended, so the progress record can show its final state.
+    // The tokens this session got as a reader go too, so its slot is freed
+    // only once no token of it works any more.
+    return GraphicsCloseProgress(service, session);
 }

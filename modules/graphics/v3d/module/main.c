@@ -28,14 +28,17 @@
  *    the 10 ms timer step is due. Once the library reports Running, that step
  *    attaches the graphics service, and the worker announces the graphics
  *    protocol to deviced.
- * 4. OnUnload stops the worker, stops the service, undoes the start steps
- *    and closes the event.
+ * 4. OnUnload stops the worker, ends the cleanup job of the session handles,
+ *    stops the service, undoes the start steps and closes the event.
  *
  * Jobs and locks:
  * The module runtime runs every Gracht request as its own usched job, calls
  * OnEvent from the job that reads the module's I/O set, and runs the worker
- * as one more job. The module keeps the one execution unit a process starts
- * with, so no two jobs run at the same time, and a job runs until it waits.
+ * and the cleanup job of the session handles as two more jobs. The cleanup
+ * job (modules/graphics/session-handle) waits for closed session handles
+ * without a lock, and ends their sessions in the graphics core. The module
+ * keeps the one execution unit a process starts with, so no two jobs run at
+ * the same time, and a job runs until it waits.
  * The graphics core, the extension and the hardware library rely on this
  * rule:
  * - A graphics request never waits inside them. Their SHM and DMA calls, the
@@ -51,8 +54,9 @@
  * Locks:
  * - g_lock guards g_device. Everything that enters platform.c, service.c,
  *   the graphics core, the extension or the hardware library from this file
- *   holds it: registration, the worker step, the protocol query and unload.
- *   It is held across calls to deviced (the start steps and the power cycle).
+ *   holds it: registration, the worker step, the protocol query, the end of
+ *   a session by its handle, and unload. It is held across calls to deviced
+ *   (the start steps and the power cycle).
  * - g_event guards the interrupt event and the wake-up of the worker.
  *   OnEvent takes only this lock. The job that reads the I/O set also
  *   receives deviced's replies, so it must never wait for g_lock, which may
@@ -75,6 +79,7 @@
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>
 #include <os/usched/usched.h>
+#include <session_handle/service.h>
 #include <stdlib.h>
 
 #include "device.h"
@@ -477,6 +482,7 @@ OnLoad(void)
     usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
     usched_mtx_init(&g_event.Lock, USCHED_MUTEX_PLAIN);
     usched_cnd_init(&g_event.Wakeup);
+    g_device.ModuleLock = &g_lock;
 
     // deviced uses the driver contract to hand over the device. The graphics
     // protocols are attached once the GPU is up (service.c).
@@ -545,6 +551,23 @@ OnUnload(void)
         }
         g_worker = UUID_INVALID;
     }
+
+    // The cleanup job of the session handles calls the graphics core and
+    // reads the registration, so it ends first, then the registration goes,
+    // and only then does the service stop (the top of
+    // modules/graphics/session-handle/service.c). The job takes g_lock, so
+    // the join runs without it.
+    if (g_device.CleanupJob != UUID_INVALID) {
+        usched_mtx_lock(&g_lock);
+        SessionHandleServiceStop(&g_device.SessionHandles);
+        usched_mtx_unlock(&g_lock);
+        if (usched_job_join(g_device.CleanupJob, &exitCode) != 0) {
+            ERROR("V3D: waiting for the cleanup job of the session handles to end failed: %i", errno);
+            return;
+        }
+        g_device.CleanupJob = UUID_INVALID;
+    }
+    SessionHandleServiceClose(&g_device.SessionHandles);
 
     usched_mtx_lock(&g_lock);
     if (g_device.Platform == NULL) {

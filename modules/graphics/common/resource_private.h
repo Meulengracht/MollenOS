@@ -5,6 +5,7 @@
 #include <graphics/job.h>
 #include <graphics/wait.h>
 #include <os/buffer_access.h>
+#include <ddk/graphics/progress-record.h>
 
 struct GraphicsSessionSlot;
 struct GraphicsContextSlot;
@@ -57,6 +58,31 @@ struct GraphicsBufferClientView {
 };
 
 /**
+ * Where the storage of a buffer came from.
+ * Created: create_buffer made it, zeroed, in the service.
+ * Imported: import_buffer attached storage that another process shared
+ *           through a grant token. The buffer has no client view.
+ */
+enum GraphicsBufferOrigin {
+    GraphicsBufferCreated = 0,
+    GraphicsBufferImported
+};
+
+/**
+ * The token an imported buffer was attached from. A repeated import is
+ * compared with it, a second import of the same export ID is refused by it,
+ * and open_progress finds the buffer of a display image through it. Kept
+ * while the buffer has storage, and cleared when the
+ * storage is destroyed, so the secret does not stay in memory.
+ * ExportGlobalHandleID: The kernel record of the token export.
+ * Secret: The 16 secret bytes of the token.
+ */
+struct GraphicsBufferImport {
+    uuid_t  ExportGlobalHandleID;
+    uint8_t Secret[16];
+};
+
+/**
  * Public lifetime is independent of accepted jobs and deferred CPU cleanup.
  * PendingJobs: Accepted list jobs that name this buffer, directly or through
  *              its mapping. Session jobs are counted by the mapping's serial
@@ -65,9 +91,13 @@ struct GraphicsBufferClientView {
  *          most one bound mapping, so this is the one BoundMappings counts.
  * Cpu.State: Changed only through GraphicsSetCpuState, which keeps the
  *            session's CpuIntervals count.
+ * Origin, Import: Where the storage came from, and for an imported buffer the
+ *                 token it was attached from. Valid while Storage is set.
  */
 struct GraphicsBufferSlot {
     bool Public;
+    enum GraphicsBufferOrigin Origin;
+    struct GraphicsBufferImport Import;
     uint64_t Generation;
     uint64_t CreationId;
     uint64_t Size;
@@ -238,6 +268,74 @@ struct GraphicsWaitSlot {
     struct GraphicsWaitAnswer  Answer;
 };
 
+enum GraphicsProgressReaderState {
+    GraphicsProgressReaderNone,
+    // A read-only token exists. Its receiver can attach it until Revoke succeeds.
+    GraphicsProgressReaderExported
+};
+
+/**
+ * The token of a progress record that one reader session got with
+ * open_progress. A record has one entry for each session slot of the
+ * service, at the index of the reader's slot, so each reader has its own
+ * token and no reader can take the place of another.
+ * Token: The read-only token from the client view callbacks. The reader
+ *        gets it again on a repeat, and Revoke gets it back. A reader's
+ *        session slot is freed only after every one of its tokens was
+ *        revoked, so the entry always belongs to the session that holds the
+ *        slot now.
+ */
+struct GraphicsProgressReader {
+    enum GraphicsProgressReaderState State;
+    GrantToken_t                     Token;
+};
+
+enum GraphicsProgressSlotState {
+    GraphicsProgressSlotNone,
+    // The storage exists and the service writes the record.
+    GraphicsProgressSlotLive,
+    // The final state is written. Reader tokens, CPU access and the storage
+    // are let go of in that order, and a failed step is tried again.
+    GraphicsProgressSlotEnding
+};
+
+/**
+ * Whether a fault of a record was logged: "EndedThrough would shrink", or a
+ * failed wake of the record's readers. Each is logged once for each record,
+ * because it could otherwise repeat on every progress pass.
+ */
+enum GraphicsProgressFaultLog {
+    GraphicsProgressFaultNotLogged,
+    GraphicsProgressFaultLogged
+};
+
+/**
+ * The progress record of one session (R1 of docs/display-render-wait-design.md).
+ * Made at the session's first import, and kept until the session closes.
+ * Storage: Storage from the storage callbacks, one record rounded up to a page.
+ * Record: The service's pointer into Storage from BeginCpu, for writing. The
+ *         CPU access stays open for the whole life of the record. NULL once
+ *         EndCpu succeeded.
+ * RecordState, Changes, AcceptedThrough, EndedThrough: The values last
+ *     stored in the record. The service compares with them and never reads the shared page
+ *     back, which is uncached on the Raspberry Pi.
+ * ShrinkLog: Whether a smaller EndedThrough was already logged.
+ * WakeLog: Whether a failed wake of the readers was already logged.
+ * Readers: Service-wide MaxSessions entries, one for each reader session slot.
+ */
+struct GraphicsSessionProgress {
+    enum GraphicsProgressSlotState State;
+    void*                          Storage;
+    GraphicsProgressRecord_t*      Record;
+    enum GraphicsProgressState     RecordState;
+    uint32_t                       Changes;
+    uint64_t                       AcceptedThrough;
+    uint64_t                       EndedThrough;
+    enum GraphicsProgressFaultLog  ShrinkLog;
+    enum GraphicsProgressFaultLog  WakeLog;
+    struct GraphicsProgressReader* Readers;
+};
+
 /**
  * Bounded per-session tables and independent monotonic request sequences.
  * SessionReservation: libos reservation that only session jobs publish on,
@@ -255,6 +353,8 @@ struct GraphicsWaitSlot {
  * unbound, so no stamp of an earlier session remains to compare with.
  * CpuIntervals: Buffers of the session whose CPU interval is not Idle. A
  *               session job is refused while it is nonzero.
+ * Progress: The session's progress record. Its Readers array stays assigned
+ *           to the slot for the life of the service.
  */
 struct GraphicsSessionResources {
     struct GraphicsBufferSlot* Buffers;
@@ -272,6 +372,7 @@ struct GraphicsSessionResources {
     uint64_t SessionJobsAccepted;
     uint64_t SessionJobsEnded;
     uint32_t CpuIntervals;
+    struct GraphicsSessionProgress Progress;
 };
 
 /**
@@ -282,6 +383,8 @@ struct GraphicsSessionResources {
  * PrepareAccesses and PublishRequests: Scratch for the one admission that runs
  * at a time on the serialized executor. MaxJobAccesses entries each.
  * Waits: The wait table of all sessions. A wait index points into it.
+ * ProgressReaders: MaxSessions reader entries for each session's progress
+ *                  record. NULL when the service has no progress records.
  */
 struct GraphicsResourceStorage {
     struct GraphicsBufferSlot*      Buffers;
@@ -295,6 +398,7 @@ struct GraphicsResourceStorage {
     OSBufferDependency_t*           JobBufferDependencies;
     struct GraphicsResolvedAccess*  PrepareAccesses;
     OSBufferAccessRequest_t*        PublishRequests;
+    struct GraphicsProgressReader*  ProgressReaders;
     void*                           PoolStorage;
     OSFencePool_t                   Pool;
 };
@@ -506,6 +610,97 @@ GraphicsCheckWaits(
  */
 void
 GraphicsEndWaitsWithoutReply(
+    _InOut_ struct GraphicsService*     service,
+    _InOut_ struct GraphicsSessionSlot* session);
+
+/**
+ * @brief Compute the request ID up to which every job of a session has ended.
+ * One scan of the job table, with the same idea of pending as wait_jobs: a
+ * job is pending until it is Complete, whatever its result.
+ * @param service Serialized core.
+ * @param session Session table entry.
+ * @return The request ID just below the lowest pending job, or
+ *         LastSubmissionId when no job is pending. wait_jobs answers OS_EOK
+ *         for a request ID exactly when it is at or below this value.
+ */
+uint64_t
+GraphicsJobsEndedThrough(
+    _In_    const struct GraphicsService*     service,
+    _In_    const struct GraphicsSessionSlot* session);
+
+/**
+ * @brief Find the live import of a token in any session of the service.
+ * An import is live while its buffer has storage, also after the client
+ * released the buffer and a job or a mapping still keeps it. Only the export
+ * ID is compared. The caller compares the secret where it matters.
+ * @param service Serialized core.
+ * @param exportId ExportGlobalHandleID of the token.
+ * @param sessionOut Receives the importing session. Unchanged on failure.
+ * @param bufferOut Receives the buffer slot. Unchanged on failure.
+ * @return OS_EOK, or OS_ENOENT when no buffer with storage was imported from
+ *         that export.
+ */
+oserr_t
+GraphicsFindImport(
+    _In_    struct GraphicsService*      service,
+    _In_    uuid_t                       exportId,
+    _Out_   struct GraphicsSessionSlot** sessionOut,
+    _Out_   struct GraphicsBufferSlot**  bufferOut);
+
+/**
+ * @brief Make the progress record of a session before its first import.
+ * Does nothing when the session has a record, or when the service has no
+ * progress records (no feature bit 4). The record starts Open with the
+ * session's current values.
+ * @param service Serialized core.
+ * @param session Active session that is about to import a buffer.
+ * @return OS_EOK, or the error of Create or BeginCpu with nothing left behind.
+ */
+oserr_t
+GraphicsProgressRecordMake(
+    _InOut_ struct GraphicsService*     service,
+    _InOut_ struct GraphicsSessionSlot* session);
+
+/**
+ * @brief Store the session's newest accepted request ID and the request ID up
+ *        to which every job ended in its record, when they changed. Each
+ *        value is stored with release order, then Changes grows by one with
+ *        release order. Does nothing for a session without a live record.
+ * Admission calls this before it answers an accepted job, and progress after
+ * each pass. Nothing else changes which jobs are pending.
+ * @param service Serialized core.
+ * @param session Session table entry, possibly free or closing.
+ */
+void
+GraphicsProgressRecordUpdate(
+    _In_    struct GraphicsService*     service,
+    _InOut_ struct GraphicsSessionSlot* session);
+
+/**
+ * @brief Mark every live record Stopped. GraphicsServiceDestroy calls this
+ *        once it has set Stopping. Stopped is final: a session that closes
+ *        later keeps it.
+ * @param service Stopping core.
+ */
+void
+GraphicsProgressRecordsStop(
+    _InOut_ struct GraphicsService* service);
+
+/**
+ * @brief Let go of everything a closing session holds for progress records:
+ *        the tokens it got as a reader of any record, then its own record.
+ * Its own record gets its final values and the state Closed (Stopped in a
+ * stopping service) first, then the reader tokens of every session are
+ * revoked, CPU access ends and the storage is destroyed. The caller calls
+ * this only when every job of the session has ended.
+ * @param service Serialized core.
+ * @param session Closing session without pending jobs.
+ * @return OS_EOK when nothing is left, or the first Revoke, EndCpu or Destroy
+ *         error. The failed step and the steps after it are tried again on
+ *         the next call.
+ */
+oserr_t
+GraphicsCloseProgress(
     _InOut_ struct GraphicsService*     service,
     _InOut_ struct GraphicsSessionSlot* session);
 

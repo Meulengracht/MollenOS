@@ -94,6 +94,12 @@ GraphicsBufferExportClientView(
         return status;
     }
 
+    // An imported buffer belongs to the process that shared it. The client
+    // maps the token it was given, so the service hands out no second one.
+    if (buffer->Origin == GraphicsBufferImported) {
+        return OS_ENOTSUPPORTED;
+    }
+
     // One client view per buffer. A repeated request gets the token it was given
     // before, so a lost reply is recovered without a new kernel export.
     if (buffer->ClientView.State == GraphicsClientViewExported) {

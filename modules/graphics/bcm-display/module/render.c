@@ -18,8 +18,10 @@
  * that render into display images (docs/display-render-wait-design.md, R4).
  * - Attach, Read, Destroy and PresentHeld are the render source calls of
  *   display-common. They run on its executor and never wait.
- * - The setup job does the work that waits. For each source it finds the
- *   graphics driver through deviced, opens the module's graphics session,
+ * - The setup job does the work that waits. Before its first search it
+ *   asks deviced for its device events (sys_device_subscribe), as deviced
+ *   can send events only to a client that asked. For each source it finds
+ *   the graphics driver through deviced, opens the module's graphics session,
  *   asks for the record with open_progress, attaches the record token and
  *   maps the record read-only. Then it reports to display-common under the
  *   module lock.
@@ -31,6 +33,8 @@
  *   wait, so requests of the display contract are served meanwhile.
  * - Render.Lock is held only for short steps that do not wait. The setup job
  *   never holds it while it waits for an answer or takes the module lock.
+ * - Every release of a mapped record tells the render wait job first
+ *   (__ReleaseRecord), so the job never waits on a record that is gone.
  */
 
 #include <ctt_graphics_service_client.h>
@@ -40,6 +44,7 @@
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/convert/grants.h>
+#include <os/handle.h>
 #include <os/services/lookup.h>
 #include <os/shm.h>
 #include <os/time.h>
@@ -135,12 +140,42 @@ __AwaitAnswer(
 }
 
 /**
+ * @brief Asks deviced to send the module its device events, unless it was
+ * asked before. deviced sends an event only to a client it knows, and this
+ * request is how it gets to know the module. Without it deviced cannot send
+ * the protocol_device events that answer __FindDriver.
+ * @return OS_EOK when deviced was asked now or earlier, or OS_EPROTOCOL
+ *         (logged) when the request could not be sent. The setup of the
+ *         next source then sends it again.
+ */
+static oserr_t
+__AskForDeviceEvents(
+    _In_ struct BcmDisplayDevice*             device,
+    _In_ const struct BcmDisplayRenderSource* source)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetDevice());
+    int                      result;
+
+    if (device->Render.DeviceEvents == BcmDisplayDeviceEventsAsked) {
+        return OS_EOK;
+    }
+
+    result = sys_device_subscribe(GetGrachtClient(), &msg.base);
+    if (result != 0) {
+        ERROR(__SOURCE_FORMAT "asking deviced for its device events failed: %i", __SOURCE_ARGS(source), result);
+        return OS_EPROTOCOL;
+    }
+    device->Render.DeviceEvents = BcmDisplayDeviceEventsAsked;
+    return OS_EOK;
+}
+
+/**
  * @brief Asks deviced for the drivers of the graphics protocol and waits
  * until the event that names the source's graphics device comes, at most
  * BCM_DISPLAY_GRAPHICS_LOOKUP_TIMEOUT_NS.
  * @return OS_EOK and the driver, OS_ENOENT when no driver was named in time,
  *         OS_ECANCELLED when the module unloads, or the error of the clock
- *         or the send. Every failure is logged.
+ *         or of a send. Every failure is logged.
  */
 static oserr_t
 __FindDriver(
@@ -155,6 +190,11 @@ __FindDriver(
     uuid_t                     driverId;
     oserr_t                    status;
     int                        result;
+
+    status = __AskForDeviceEvents(device, source);
+    if (status != OS_EOK) {
+        return status;
+    }
 
     status = __DeadlineAfter(BCM_DISPLAY_GRAPHICS_LOOKUP_TIMEOUT_NS, &deadline);
     if (status != OS_EOK) {
@@ -231,10 +271,122 @@ __SessionEntry(
 }
 
 /**
+ * @brief Whether the entry holds this session of this driver already.
+ */
+static bool
+__SameSession(
+    _In_ const struct BcmDisplayGraphicsSession* session,
+    _In_ uuid_t                                  driverId,
+    _In_ const struct ctt_graphicssessionref*    reference)
+{
+    return session->State == BcmDisplayGraphicsSessionOpen && session->DriverId == driverId &&
+           session->DeviceGeneration == reference->DeviceGeneration && session->Slot == reference->Slot &&
+           session->Generation == reference->Generation;
+}
+
+/**
+ * @brief Closes the session handle of an entry and marks the entry free. The
+ * graphics service then ends the session if it is still open. A failure is
+ * logged. Does nothing for a free entry.
+ */
+static void
+__CloseSessionHandle(
+    _In_ struct BcmDisplayGraphicsSession* session)
+{
+    oserr_t status;
+
+    if (session->State != BcmDisplayGraphicsSessionOpen) {
+        return;
+    }
+    session->State = BcmDisplayGraphicsSessionFree;
+    status = OSHandleRelease(&session->Handle);
+    if (status != OS_EOK) {
+        ERROR("bcm-display: closing the handle of the session with graphics driver %u (graphics device %u) "
+              "failed: %u", session->DriverId, session->DeviceId, status);
+    }
+}
+
+/**
+ * @brief Sends close to a graphics driver and waits for its answer. Every
+ * failure is logged.
+ */
+static void
+__CloseSession(
+    _In_ uuid_t                               driverId,
+    _In_ uuid_t                               graphicsDeviceId,
+    _In_ const struct ctt_graphicssessionref* reference)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(driverId);
+    oserr_t                  status = OS_EOK;
+    int                      result;
+
+    result = ctt_graphics_close(GetGrachtClient(), &msg.base, reference);
+    if (result != 0) {
+        ERROR("bcm-display: sending close to graphics driver %u (graphics device %u) failed: %i",
+              driverId, graphicsDeviceId, result);
+        return;
+    }
+    status = __AwaitAnswer(&msg.base, "graphics close");
+    if (status != OS_EOK) {
+        ERROR("bcm-display: graphics driver %u (graphics device %u) did not answer close: %u",
+              driverId, graphicsDeviceId, status);
+        return;
+    }
+    result = ctt_graphics_close_result(GetGrachtClient(), &msg.base, &status);
+    if (result != 0) {
+        ERROR("bcm-display: reading the answer to close from graphics driver %u failed: %i", driverId, result);
+        return;
+    }
+    if (status != OS_EOK) {
+        ERROR("bcm-display: graphics driver %u (graphics device %u) refused the close: %u",
+              driverId, graphicsDeviceId, status);
+    }
+}
+
+/**
+ * @brief Imports the token of the session handle from the reply of open. A
+ * session whose handle cannot be imported would stay in the graphics service
+ * after the module ended, so it is closed again.
+ * @return OS_EOK and the handle, or the error of the conversion or of the
+ *         import (logged).
+ */
+static oserr_t
+__ImportSessionHandle(
+    _In_  const struct BcmDisplayRenderSource* source,
+    _In_  uuid_t                               driverId,
+    _In_  const struct ctt_graphicssessionref* reference,
+    _In_  const struct sys_grant_token*        wireToken,
+    _Out_ OSHandle_t*                          handleOut)
+{
+    GrantToken_t token;
+    oserr_t      status;
+
+    status = __FromSysGrantToken(wireToken, &token);
+    if (status != OS_EOK) {
+        ERROR(__SOURCE_FORMAT "converting the session token (export %u) of graphics driver %u failed: %u",
+              __SOURCE_ARGS(source), wireToken->export_id, driverId, status);
+        __CloseSession(driverId, source->GraphicsDeviceId, reference);
+        return status;
+    }
+    status = OSHandleImport(&token, handleOut);
+    if (status != OS_EOK) {
+        ERROR(__SOURCE_FORMAT "importing the session token (export %u) of graphics driver %u failed: %u",
+              __SOURCE_ARGS(source), token.ExportGlobalHandleID, driverId, status);
+        __CloseSession(driverId, source->GraphicsDeviceId, reference);
+        return status;
+    }
+    return OS_EOK;
+}
+
+/**
  * @brief Opens the module's graphics session with the graphics device. The
  * service gives each caller one session and answers a repeated open with the
  * same session, so this also finds the session of an earlier attach. After
  * a restart of the service it opens a new one.
+ * open also returns the token of the session handle. A new session needs its
+ * import, and the handle of an earlier session of the device is closed
+ * first. A repeated open returns the token that was imported already, so it
+ * is not looked at.
  * @return OS_EOK and the session, or the first error (logged).
  */
 static oserr_t
@@ -246,6 +398,7 @@ __OpenSession(
 {
     struct vali_link_message          msg = VALI_MSG_INIT_HANDLE(driverId);
     struct ctt_graphicssessionref     reference = { 0 };
+    struct sys_grant_token            handleToken = { 0 };
     struct BcmDisplayGraphicsSession* session;
     oserr_t                           status = OS_EOK;
     int                               result;
@@ -269,13 +422,23 @@ __OpenSession(
         ERROR(__SOURCE_FORMAT "graphics driver %u did not answer open: %u", __SOURCE_ARGS(source), driverId, status);
         return status;
     }
-    result = ctt_graphics_open_result(GetGrachtClient(), &msg.base, &status, &reference);
+    result = ctt_graphics_open_result(GetGrachtClient(), &msg.base, &status, &reference, &handleToken);
     if (result != 0) {
         ERROR(__SOURCE_FORMAT "reading the answer to open failed: %i", __SOURCE_ARGS(source), result);
         return OS_EPROTOCOL;
     }
     if (status != OS_EOK) {
         ERROR(__SOURCE_FORMAT "graphics driver %u refused the session: %u", __SOURCE_ARGS(source), driverId, status);
+        return status;
+    }
+
+    if (__SameSession(session, driverId, &reference)) {
+        *sessionOut = session;
+        return OS_EOK;
+    }
+    __CloseSessionHandle(session);
+    status = __ImportSessionHandle(source, driverId, &reference, &handleToken, &session->Handle);
+    if (status != OS_EOK) {
         return status;
     }
 
@@ -356,15 +519,21 @@ __OpenProgress(
 
 /**
  * @brief Releases the attachment of the record token, which also removes
- * the mapping. A failure is logged and leaves the attachment behind, as
+ * the mapping. The render wait job must not wait on a record that is gone,
+ * so it is told first (BcmDisplayRenderWaitForget), while the record is
+ * still mapped. A failure is logged and leaves the attachment behind, as
  * nothing can retry it.
  */
 static void
 __ReleaseRecord(
+    _In_ struct BcmDisplayDevice*       device,
     _In_ struct BcmDisplayRenderSource* source)
 {
     oserr_t status;
 
+    if (source->Record != NULL) {
+        BcmDisplayRenderWaitForget(device, source);
+    }
     source->Record = NULL;
     status = SHMRelease(&source->RecordHandle);
     if (status != OS_EOK) {
@@ -381,6 +550,7 @@ __ReleaseRecord(
  */
 static oserr_t
 __MapRecord(
+    _In_    struct BcmDisplayDevice*       device,
     _InOut_ struct BcmDisplayRenderSource* source,
     _In_    const struct sys_grant_token*  wireRecord,
     _In_    uint64_t                       generation)
@@ -409,13 +579,13 @@ __MapRecord(
     status = SHMMap(&source->RecordHandle, 0, sizeof(GraphicsProgressRecord_t), SHM_ACCESS_READ);
     if (status != OS_EOK) {
         ERROR(__SOURCE_FORMAT "mapping the progress record failed: %u", __SOURCE_ARGS(source), status);
-        __ReleaseRecord(source);
+        __ReleaseRecord(device, source);
         return status;
     }
     record = SHMBuffer(&source->RecordHandle);
     if (record == NULL) {
         ERROR(__SOURCE_FORMAT "the progress record has no address after the mapping", __SOURCE_ARGS(source));
-        __ReleaseRecord(source);
+        __ReleaseRecord(device, source);
         return OS_EUNKNOWN;
     }
 
@@ -424,13 +594,13 @@ __MapRecord(
     if (record->Version != GRAPHICS_PROGRESS_RECORD_VERSION) {
         ERROR(__SOURCE_FORMAT "the progress record has layout version %u, the module reads version %u",
               __SOURCE_ARGS(source), record->Version, GRAPHICS_PROGRESS_RECORD_VERSION);
-        __ReleaseRecord(source);
+        __ReleaseRecord(device, source);
         return OS_ENOTSUPPORTED;
     }
     if (record->SessionGeneration != generation) {
         ERROR(__SOURCE_FORMAT "the progress record follows session generation %llu, open_progress named %llu",
               __SOURCE_ARGS(source), (unsigned long long)record->SessionGeneration, (unsigned long long)generation);
-        __ReleaseRecord(source);
+        __ReleaseRecord(device, source);
         return OS_EPROTOCOL;
     }
     source->Record = record;
@@ -480,7 +650,7 @@ __SetUp(
     if (status != OS_EOK) {
         return status;
     }
-    return __MapRecord(source, &wireRecord, generation);
+    return __MapRecord(device, source, &wireRecord, generation);
 }
 
 /**
@@ -506,7 +676,7 @@ __Report(
         WARNING(__SOURCE_FORMAT "the display service has stopped, the render source is dropped",
                 __SOURCE_ARGS(source));
         if (source->Record != NULL) {
-            __ReleaseRecord(source);
+            __ReleaseRecord(device, source);
         }
         free(source);
         return;
@@ -553,6 +723,7 @@ BcmDisplayRenderInitialize(
     device->Render.Search = BcmDisplaySearchIdle;
     device->Render.SearchDeviceId = UUID_INVALID;
     device->Render.FoundDriverId = UUID_INVALID;
+    device->Render.DeviceEvents = BcmDisplayDeviceEventsNotAsked;
 }
 
 bool
@@ -645,15 +816,11 @@ BcmDisplayRenderCloseSessions(
 {
     for (uint32_t i = 0; i < BCM_DISPLAY_GRAPHICS_SESSIONS; i++) {
         struct BcmDisplayGraphicsSession* session = &device->Render.Sessions[i];
-        struct vali_link_message          msg;
         struct ctt_graphicssessionref     reference;
-        oserr_t                           status = OS_EOK;
-        int                               result;
 
         if (session->State != BcmDisplayGraphicsSessionOpen) {
             continue;
         }
-        msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(session->DriverId);
         reference = (struct ctt_graphicssessionref) {
             .DeviceGeneration = session->DeviceGeneration,
             .Slot = session->Slot,
@@ -663,29 +830,10 @@ BcmDisplayRenderCloseSessions(
         // The module does not come back, so the entry is forgotten either
         // way. The service revokes the record tokens of the session, and
         // the mappings the module made stay valid until they are released.
-        session->State = BcmDisplayGraphicsSessionFree;
-        result = ctt_graphics_close(GetGrachtClient(), &msg.base, &reference);
-        if (result != 0) {
-            ERROR("bcm-display: sending close to graphics driver %u (graphics device %u) failed: %i",
-                  session->DriverId, session->DeviceId, result);
-            continue;
-        }
-        status = __AwaitAnswer(&msg.base, "graphics close");
-        if (status != OS_EOK) {
-            ERROR("bcm-display: graphics driver %u (graphics device %u) did not answer close: %u",
-                  session->DriverId, session->DeviceId, status);
-            continue;
-        }
-        result = ctt_graphics_close_result(GetGrachtClient(), &msg.base, &status);
-        if (result != 0) {
-            ERROR("bcm-display: reading the answer to close from graphics driver %u failed: %i",
-                  session->DriverId, result);
-            continue;
-        }
-        if (status != OS_EOK) {
-            ERROR("bcm-display: graphics driver %u (graphics device %u) refused the close: %u",
-                  session->DriverId, session->DeviceId, status);
-        }
+        // The handle goes after the close. After a failed close its end
+        // tells the service to end the session.
+        __CloseSession(session->DriverId, session->DeviceId, &reference);
+        __CloseSessionHandle(session);
     }
 }
 
@@ -767,10 +915,10 @@ __Destroy(
     _In_ void* context,
     _In_ void* sourceContext)
 {
+    struct BcmDisplayDevice*       device = context;
     struct BcmDisplayRenderSource* source = sourceContext;
 
-    (void)context;
-    __ReleaseRecord(source);
+    __ReleaseRecord(device, source);
     free(source);
 }
 
@@ -780,8 +928,9 @@ __PresentHeld(
 {
     struct BcmDisplayDevice* device = context;
 
-    // The worker checks the held present on its next run, and keeps its
-    // poll running while the present waits (BcmDisplayServiceNeedsPoll).
+    // The worker checks the held present on its next run. Its step starts
+    // the render wait job, which wakes it again when the present's record
+    // changes or its deadline passes (render_wait.c).
     if (device->WakeWorker != NULL) {
         device->WakeWorker();
     }

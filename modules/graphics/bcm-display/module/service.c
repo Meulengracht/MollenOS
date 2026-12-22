@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * bcm-display service glue connecting display-common to the BCM2711/BCM2712
- * hardware backend, the scanout storage allocator and the render source
- * calls of render.c.
+ * hardware backend, the scanout storage allocator, the render source calls
+ * of render.c and the session handle calls of session_handle.c.
  */
 
 #include <ddk/utils.h>
@@ -333,8 +333,9 @@ BcmDisplayServiceStart(
         .RenderSources = BcmDisplayRenderSourceOps(),
         .Device = device
     };
-    oserr_t status;
-    oserr_t undoStatus;
+    struct DisplaySessionHandleOps handles = BcmDisplaySessionHandleCalls(device);
+    oserr_t                        status;
+    oserr_t                        undoStatus;
 
     device->Output.ActiveSlotIdx = -1;
     device->Output.PendingSlotIdx = -1;
@@ -345,6 +346,7 @@ BcmDisplayServiceStart(
         &info,
         &backend,
         DisplayCapabilityControlCheck(),
+        &handles,
         DisplayProtocolEvents(),
         &device->Display
     );
@@ -602,6 +604,10 @@ BcmDisplayServiceStep(
         WARNING_ONCE(bcm_display_collect,
                      "bcm-display: DisplayServiceCollect reported %u", status);
     }
+
+    // The step may have read a record, given a held present or found a new
+    // one, so the render wait job looks at what is held now.
+    BcmDisplayRenderWaitStepped(device);
 }
 
 bool
@@ -617,8 +623,13 @@ BcmDisplayServiceNeedsPoll(
         return false;
     }
 
-    // The worker polls a held present every BCM_DISPLAY_POLL_PERIOD_NS until
-    // its jobs ended or its deadline passed. The deadline is 2 seconds away,
-    // so the period always comes first.
-    return DisplayServiceRenderWaiting(device->Display, &wait);
+    // While the render wait job works, it wakes the worker when a held
+    // present's record changes or its deadline passes, so no poll is needed.
+    // After a failed futex call the worker polls a held present every
+    // BCM_DISPLAY_POLL_PERIOD_NS until its jobs ended or its deadline passed.
+    // The deadline is 2 seconds away, so the period always comes first.
+    if (!DisplayServiceRenderWaiting(device->Display, &wait)) {
+        return false;
+    }
+    return !BcmDisplayRenderWaitWorks(device);
 }

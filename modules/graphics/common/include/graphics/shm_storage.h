@@ -18,6 +18,13 @@ struct DMAContext;
  * OS_EBUSY while a client holds conflicting CPU access through its client view.
  * The table includes client view callbacks. Export creates a reusable token for the
  * whole storage, bound to the receiver's security group. Revoke revokes it.
+ * The table also imports storage from a grant token of another process
+ * (Import): it attaches the token and maps all of it for reading and writing
+ * for the life of the buffer. The token must have read and write access and
+ * cover whole pages. Destroy releases the attachment. The other process
+ * keeps its storage, and the kernel keeps the pages while any mapping of
+ * them exists. An imported storage has the CPU cache policy the other
+ * process gave it, which the service cannot see.
  * The device argument is ignored. Link graphics-shm.
  *
  * Create of this table makes plain SHM with the cache policy of ordinary

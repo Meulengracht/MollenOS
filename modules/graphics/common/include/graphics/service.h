@@ -38,14 +38,19 @@ struct GraphicsService;
  *             reusing it after restarting this core would revive old references.
  * @param backend Context/storage/job callbacks valid through successful destroy.
  *                Storage->ClientViewAccessCalls must be a value of its enum.
+ * @param handles The session handle calls, with Create and Revoke set, copied.
+ *                Every session gets a handle, so a service without them is
+ *                not created. Their context stays valid through successful
+ *                destroy.
  * @param serviceOut Receives the created service on success.
  * @return OS_EOK, OS_EINVALPARAMS or OS_EOOM.
  */
 oserr_t
 GraphicsServiceCreate(
-    _In_    const struct GraphicsDeviceInfo* info,
-    _In_    const struct GraphicsBackend*    backend,
-    _Out_   struct GraphicsService**         serviceOut);
+    _In_    const struct GraphicsDeviceInfo*       info,
+    _In_    const struct GraphicsBackend*          backend,
+    _In_    const struct GraphicsSessionHandleOps* handles,
+    _Out_   struct GraphicsService**               serviceOut);
 
 /**
  * @brief Close all sessions and free the core after backend cleanup succeeds.
@@ -73,7 +78,8 @@ GraphicsServiceDescribe(
  *         GRAPHICS_FEATURE_MAPPINGS when it also has memory callbacks,
  *         GRAPHICS_FEATURE_CLIENT_VIEWS when its storage has client view
  *         callbacks, and with that GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME when
- *         the storage states GraphicsClientViewAccessCallsNotNeeded.
+ *         the storage states GraphicsClientViewAccessCallsNotNeeded, and
+ *         GRAPHICS_FEATURE_IMPORT when the storage has an Import callback.
  */
 uint64_t
 GraphicsServiceFeatures(
@@ -81,13 +87,18 @@ GraphicsServiceFeatures(
 
 /**
  * @brief Open or find the caller's active session after version negotiation.
+ * A new session gets its session handle last, so a refused open makes none
+ * and a failed Create leaves no session. A repeated open returns the same
+ * session and the same token.
  * @param service Live service.
  * @param caller Identity authenticated by the receiving transport.
  * @param deviceId Requested device in this service.
  * @param version Required common version.
  * @param features Required bits. Each one must be in GraphicsServiceFeatures.
  * @param sessionOut Receives a session reference on success.
- * @return OS_EOK, OS_ENOENT, OS_ENOTSUPPORTED, OS_EBUSY or OS_EPERMISSIONS.
+ * @param tokenOut Receives the token of the session handle on success.
+ * @return OS_EOK, OS_ENOENT, OS_ENOTSUPPORTED, OS_EBUSY, OS_EPERMISSIONS or the
+ *         error of the module's Create (logged).
  */
 oserr_t
 GraphicsSessionOpen(
@@ -96,7 +107,8 @@ GraphicsSessionOpen(
     _In_    uuid_t                       deviceId,
     _In_    uint32_t                     version,
     _In_    uint64_t                     features,
-    _Out_   struct GraphicsSessionRef*   sessionOut);
+    _Out_   struct GraphicsSessionRef*   sessionOut,
+    _Out_   GrantToken_t*                tokenOut);
 
 /**
  * @brief Query an authenticated session, including one awaiting cleanup.
@@ -137,6 +149,27 @@ oserr_t
 GraphicsServiceDisconnect(
     _InOut_ struct GraphicsService* service,
     _In_    uint64_t                endpoint);
+
+/**
+ * @brief Reported by the module: the kernel reported that the last reference
+ *        to this session handle resource is gone, because the client closed
+ *        its handle or its process ended. Ends the session of the handle as
+ *        GraphicsServiceDisconnect ends one: it is marked closing, its waits
+ *        end without a reply, and it is collected. A module whose protocol is
+ *        attached calls GraphicsProtocolSessionHandleClosed instead, which
+ *        also frees the kept wait requests.
+ * @param service Live service, called from its executor.
+ * @param resourceId An ID the kernel reported, never one from a message.
+ * @return OS_EOK when the session ended, OS_ENOENT (not logged) when no active
+ *         or closing session has the handle, which is the normal case for a
+ *         client that closed its session first, OS_EBUSY while accepted jobs
+ *         drain, or a backend cleanup error. On the last two the session
+ *         stays closing, and GraphicsServiceCollect retries it.
+ */
+oserr_t
+GraphicsServiceSessionHandleClosed(
+    _InOut_ struct GraphicsService* service,
+    _In_    uuid_t                  resourceId);
 
 /**
  * @brief Retry closing sessions without depending on the departed client.

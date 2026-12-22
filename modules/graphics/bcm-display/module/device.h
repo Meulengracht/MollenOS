@@ -15,11 +15,13 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * bcm-display module: state records and internal interfaces shared across
- * storage.c, interrupt.c, platform.c, service.c, render.c and main.c.
+ * storage.c, interrupt.c, platform.c, service.c, render.c, render_wait.c and
+ * main.c.
  *
  * Locking: every function declared here runs under the module lock in main.c,
  * except BcmDisplayPvFastInterrupt, which runs in the kernel interrupt context,
- * and the functions of render.c, which say which lock they take.
+ * and the functions of render.c and render_wait.c, which say which lock they
+ * take.
  */
 
 #ifndef __BCM_DISPLAY_MODULE_DEVICE_H__
@@ -37,7 +39,10 @@
 #include <os/types/handle.h>
 #include <os/usched/cond.h>
 #include <os/usched/mutex.h>
+#include <session_handle/service.h>
 #include <stdatomic.h>
+
+#include "record_futex.h"
 
 // Firmware device nodes assigned to this driver. All three must be registered
 // before hardware bring-up starts.
@@ -259,9 +264,9 @@ struct BcmDisplayIoWindows {
 };
 
 // The graphics contract the render sources use (protocols/contracts/graphics.gr).
-// The module asks for version 1 and feature bit 4, the progress records, when
+// The module asks for version 2 and feature bit 4, the progress records, when
 // it opens its graphics session, so a service without them refuses the open.
-#define BCM_DISPLAY_GRAPHICS_VERSION          1U
+#define BCM_DISPLAY_GRAPHICS_VERSION          2U
 #define BCM_DISPLAY_GRAPHICS_FEATURE_PROGRESS (UINT64_C(1) << 4)
 
 // How long the setup job waits for deviced to name the driver of a graphics
@@ -331,7 +336,19 @@ enum BcmDisplaySearchState {
     BcmDisplaySearchFound
 };
 
-// Whether an entry of the graphics session table holds an open session.
+// Whether deviced was asked to send the module its device events.
+// NotAsked: The request was not sent yet, or it could not be sent. deviced
+//           does not know the module as a client, so it cannot send the
+//           protocol_device events that answer a search.
+// Asked: The request was sent. It is sent once and holds until the module
+//        ends.
+enum BcmDisplayDeviceEventsState {
+    BcmDisplayDeviceEventsNotAsked = 0,
+    BcmDisplayDeviceEventsAsked
+};
+
+// Whether an entry of the graphics session table holds an open session, and
+// with it the session handle the module imported.
 enum BcmDisplayGraphicsSessionState {
     BcmDisplayGraphicsSessionFree = 0,
     BcmDisplayGraphicsSessionOpen
@@ -341,7 +358,9 @@ enum BcmDisplayGraphicsSessionState {
 // service gives each caller one session, so the module opens one for each
 // device and keeps it until it unloads. DeviceGeneration, Slot and
 // Generation are the fields of the session reference (GraphicsSessionRef in
-// graphics_types.gr).
+// graphics_types.gr). Handle is the session handle imported from the token of
+// open. The graphics service ends the session when it is closed, also by the
+// end of the module's process.
 struct BcmDisplayGraphicsSession {
     enum BcmDisplayGraphicsSessionState State;
     uuid_t                              DeviceId;
@@ -349,6 +368,7 @@ struct BcmDisplayGraphicsSession {
     uint64_t                            DeviceGeneration;
     uint32_t                            Slot;
     uint64_t                            Generation;
+    OSHandle_t                          Handle;
 };
 
 // The state of the setup job (render.c).
@@ -358,6 +378,7 @@ struct BcmDisplayGraphicsSession {
 // Changed: Signalled when a source is queued, a search ends or the job must
 //          stop.
 // QueueHead, QueueTail: The queued sources, the oldest first.
+// DeviceEvents: Only the setup job touches it, so Lock does not guard it.
 // Sessions: Only the setup job and the unload touch them, never at the same
 //           time, so Lock does not guard them.
 struct BcmDisplayRenderSetup {
@@ -369,12 +390,65 @@ struct BcmDisplayRenderSetup {
     enum BcmDisplaySearchState       Search;
     uuid_t                           SearchDeviceId;
     uuid_t                           FoundDriverId;
+    enum BcmDisplayDeviceEventsState DeviceEvents;
     struct BcmDisplayGraphicsSession Sessions[BCM_DISPLAY_GRAPHICS_SESSIONS];
+};
+
+// Where the render wait job is in its life (render_wait.c, R8 of
+// docs/display-render-wait-design.md).
+// Idle: No held present needs a wait. The job sleeps on Changed until the
+//       worker ran with a present held.
+// Looking: The worker ran with a present held, or the job must look again.
+//          The job reads the held present from display-common under
+//          ModuleLock.
+// Waiting: The job waits on the Changes word of Source, without a lock,
+//          until the word changes or is woken, or until Deadline.
+// Failed: A futex call failed. The job waits for nothing more until the
+//         unload, and the worker polls held presents every
+//         BCM_DISPLAY_POLL_PERIOD_NS, as it did before the job existed.
+// Stopping: The unload asked the job to end.
+enum BcmDisplayRenderWaitState {
+    BcmDisplayRenderWaitIdle = 0,
+    BcmDisplayRenderWaitLooking,
+    BcmDisplayRenderWaitWaiting,
+    BcmDisplayRenderWaitFailed,
+    BcmDisplayRenderWaitStopping
+};
+
+// Whether the render wait job logged the first wait that a wake of a record
+// ended. The line shows in a board log that the futex path ran.
+enum BcmDisplayRecordWakeNote {
+    BcmDisplayRecordWakeNotLogged = 0,
+    BcmDisplayRecordWakeLogged
+};
+
+// The state of the render wait job (render_wait.c).
+// Changed: Signalled under ModuleLock when the worker ran with a present
+//          held, or when the unload stops the job. The job waits on it with
+//          ModuleLock as its mutex.
+// State, Deadline, WakeNote: Guarded by ModuleLock.
+// Source: The render source whose record the job waits on, while Waiting.
+//         The job sets it under ModuleLock. BcmDisplayRenderWaitForget clears
+//         it before the record is released. That call runs on display-common's
+//         executor, which does not always hold ModuleLock. The module has one
+//         execution unit and a job runs until it waits (main.c), so the two
+//         never run at the same time.
+// Deadline: The deadline of the wait, monotonic time in nanoseconds.
+struct BcmDisplayRenderWaitJob {
+    struct usched_cnd                    Changed;
+    enum BcmDisplayRenderWaitState       State;
+    const struct BcmDisplayRenderSource* Source;
+    uint64_t                             Deadline;
+    enum BcmDisplayRecordWakeNote        WakeNote;
 };
 
 // Module state for the single BCM2711 or BCM2712 display pipeline.
 // ModuleLock: The module lock of main.c. The setup job takes it to report a
-//             render source to display-common.
+//             render source to display-common, the render wait job to read
+//             the held present, and the cleanup job of the session handles
+//             to end a session.
+// SessionHandles: The handle service of the session handles
+//                 (session_handle/service.h).
 struct BcmDisplayDevice {
     PlatformDevice_t*                Nodes[BcmDisplayNodeCount];
     enum BcmDisplaySoC               SoC;
@@ -397,6 +471,8 @@ struct BcmDisplayDevice {
     struct BcmDisplayOutputState     Output;
     struct usched_mtx*               ModuleLock;
     struct BcmDisplayRenderSetup     Render;
+    struct BcmDisplayRenderWaitJob   RenderWait;
+    struct SessionHandleService      SessionHandles;
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -582,11 +658,40 @@ BcmDisplayServiceStep(
  * @brief Tells the worker whether it must run again after
  * BCM_DISPLAY_POLL_PERIOD_NS without a wake-up: while the scaler has not
  * taken a list, and while display-common holds a present that waits for
- * rendering (DisplayServiceRenderWaiting).
+ * rendering (DisplayServiceRenderWaiting) and the render wait job does not
+ * work (BcmDisplayRenderWaitWorks).
  */
 __EXTERN bool
 BcmDisplayServiceNeedsPoll(
     _In_ struct BcmDisplayDevice* device);
+
+/////////////////////////////////////////////////////////////////////////////
+// session_handle.c
+
+/**
+ * @brief The session handle calls the module gives display-common
+ * (struct DisplaySessionHandleOps), with device as their context. Create
+ * and Revoke are SessionHandleCreate and SessionHandleRevoke of
+ * session_handle/service.h. Both run on display-common's executor and do
+ * not wait.
+ */
+__EXTERN struct DisplaySessionHandleOps
+BcmDisplaySessionHandleCalls(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Starts the handle service of the session handles
+ * (SessionHandleServiceStart) with ModuleLock as its lock. For each closed
+ * handle its cleanup job calls DisplayServiceSessionHandleClosed. Called by
+ * main.c before BcmDisplayServiceStart, with ModuleLock held. main.c stops
+ * and closes SessionHandles itself.
+ * @param jobOut Receives the cleanup job, which main.c joins at the unload.
+ * @return OS_EOK, or the first error (logged).
+ */
+__EXTERN oserr_t
+BcmDisplaySessionHandlesStart(
+    _In_  struct BcmDisplayDevice* device,
+    _Out_ uuid_t*                  jobOut);
 
 /////////////////////////////////////////////////////////////////////////////
 // render.c
@@ -661,6 +766,80 @@ BcmDisplayRenderStop(
  */
 __EXTERN void
 BcmDisplayRenderCloseSessions(
+    _In_ struct BcmDisplayDevice* device);
+
+/////////////////////////////////////////////////////////////////////////////
+// render_wait.c
+
+/**
+ * @brief Sets up the condition and the state of the render wait job. Called
+ * once by OnLoad, before the job is queued.
+ */
+__EXTERN void
+BcmDisplayRenderWaitInitialize(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief The body of the render wait job. It sleeps until the worker ran
+ * with a present held, and then waits for that present's record
+ * (BcmDisplayRenderWaitNext), until BcmDisplayRenderWaitStop. Takes no lock
+ * when it is called.
+ */
+__EXTERN void
+BcmDisplayRenderWaitJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken);
+
+/**
+ * @brief One look of the render wait job, when its state is Looking. It
+ * reads the held present with the earliest deadline from display-common
+ * (DisplayServiceRenderWaiting) under ModuleLock. A deadline of zero wakes
+ * the worker at once. Otherwise it waits without a lock on the Changes word
+ * of the present's record, with the Changes value display-common read last,
+ * until that deadline. Then it wakes the worker, unless the module itself
+ * asked it to look again. Called without a lock.
+ */
+__EXTERN void
+BcmDisplayRenderWaitNext(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Called by the worker under ModuleLock after each step. When a
+ * present is held, an idle job starts to look. When the job waits for a
+ * present that display-common no longer reports as the earliest one, the
+ * worker wakes the record's word so the job looks again.
+ */
+__EXTERN void
+BcmDisplayRenderWaitStepped(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Tells whether the render wait job replaces the worker's poll of
+ * held presents: it neither failed nor stopped. Called under ModuleLock.
+ */
+__EXTERN bool
+BcmDisplayRenderWaitWorks(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Called before the record of a render source is released. When the
+ * job waits on that record, it forgets the source and the record's word is
+ * woken, so the job looks again and never waits on a record that is gone.
+ * Runs on display-common's executor and takes no lock (see struct
+ * BcmDisplayRenderWaitJob).
+ */
+__EXTERN void
+BcmDisplayRenderWaitForget(
+    _In_ struct BcmDisplayDevice*             device,
+    _In_ const struct BcmDisplayRenderSource* source);
+
+/**
+ * @brief Tells the render wait job to end. Takes ModuleLock, wakes the word
+ * the job waits on, and wakes the job when it sleeps. The unload joins the
+ * job after this call.
+ */
+__EXTERN void
+BcmDisplayRenderWaitStop(
     _In_ struct BcmDisplayDevice* device);
 
 #endif //!__BCM_DISPLAY_MODULE_DEVICE_H__

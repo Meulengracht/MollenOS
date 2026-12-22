@@ -176,14 +176,16 @@ DisplaySessionOpen(
     _In_  uuid_t                      deviceId,
     _In_  uint32_t                    version,
     _In_  uint32_t                    flags,
-    _Out_ struct DisplaySessionRef*   sessionOut)
+    _Out_ struct DisplaySessionRef*   sessionOut,
+    _Out_ GrantToken_t*               tokenOut)
 {
-    enum DisplaySessionAccess  access = __AccessFromFlags(flags);
-    struct DisplaySessionSlot* session;
-    oserr_t                    controlStatus;
-    oserr_t                    status;
-    uint32_t                   ownIndex;
-    uint32_t                   freeIndex;
+    enum DisplaySessionAccess   access = __AccessFromFlags(flags);
+    struct DisplaySessionSlot*  session;
+    struct DisplaySessionHandle handle;
+    oserr_t                     controlStatus;
+    oserr_t                     status;
+    uint32_t                    ownIndex;
+    uint32_t                    freeIndex;
 
     if (!caller->Principal) {
         return OS_EPERMISSIONS;
@@ -191,7 +193,10 @@ DisplaySessionOpen(
     if (deviceId != service->Info.DeviceId) {
         return OS_ENOENT;
     }
-    if (version != DISPLAY_COMMON_VERSION || (flags & ~DISPLAY_OPEN_CONTROL) != 0) {
+    // Every version up to the one this library speaks works. The session
+    // keeps the version, and the calls a version lacks refuse it later.
+    if (version < DISPLAY_FIRST_VERSION || version > DISPLAY_COMMON_VERSION ||
+        (flags & ~DISPLAY_OPEN_CONTROL) != 0) {
         return OS_ENOTSUPPORTED;
     }
     if (service->State != DisplayServiceRunning) {
@@ -199,17 +204,24 @@ DisplaySessionOpen(
     }
 
     // An open that repeats the caller's open returns the same session, so a
-    // lost reply costs no slot. Another kind of session needs a close first.
+    // lost reply costs no slot. Another kind of session, or another version,
+    // needs a close first.
+    // The repeat also returns the same token. The module closed its own
+    // reference of the resource at the first open, so it cannot make a second
+    // token. A client that lost the reply imports the token now. A client
+    // that imported it already holds the handle, and a second import of the
+    // used token fails with no harm.
     controlStatus = __ScanSessions(service, caller, &ownIndex, &freeIndex);
     if (ownIndex != service->Info.MaxSessions) {
         session = &service->Sessions[ownIndex];
         if (session->State == DisplaySessionStateClosing) {
             return OS_EBUSY;
         }
-        if (session->Access != access) {
+        if (session->Access != access || session->Version != version) {
             return OS_EPROTOCOL;
         }
         __SessionReference(service, ownIndex, sessionOut);
+        *tokenOut = session->Handle.Token;
         return OS_EOK;
     }
 
@@ -228,15 +240,52 @@ DisplaySessionOpen(
         return OS_EBUSY;
     }
 
+    // The handle comes last, so a refused open leaves no resource behind, and
+    // a failed one leaves no session.
+    status = service->SessionHandles.Create(service->SessionHandles.Context, caller->Principal, &handle);
+    if (status != OS_EOK) {
+        ERROR("display: making the session handle of caller %llu failed: %u",
+              (unsigned long long)caller->Principal, status);
+        return status;
+    }
+
     session = &service->Sessions[freeIndex];
     session->Generation++;
     session->Caller = *caller;
     session->Access = access;
+    session->Version = version;
+    session->Handle = handle;
     session->LastCreationId = 0;
     session->LastPresent.RequestId = 0;
+    session->LastPresent.RenderPoint = 0;
     session->State = DisplaySessionStateOpen;
     __SessionReference(service, freeIndex, sessionOut);
+    *tokenOut = handle.Token;
     return OS_EOK;
+}
+
+/**
+ * @brief Revokes the token of the session's handle. Called once, when the
+ * session leaves the closing state. A token the client never imported lets
+ * go of the resource, and the kernel reports its ID later. That ID then
+ * names no session and is ignored. A token the client imported is used up,
+ * and its revoke changes nothing for the client.
+ */
+static void
+__RevokeSessionToken(
+    _In_ struct DisplayService*     service,
+    _In_ struct DisplaySessionSlot* session)
+{
+    oserr_t status;
+
+    status = service->SessionHandles.Revoke(service->SessionHandles.Context, &session->Handle);
+    if (status != OS_EOK) {
+        // The kernel disables the token when the module's process ends. A
+        // client that imports it before then gets a handle that names no
+        // session.
+        ERROR("display: revoking the session token of session %u failed: %u",
+              (uint32_t)(session - service->Sessions) + 1, status);
+    }
 }
 
 oserr_t
@@ -265,6 +314,7 @@ DisplayCloseSessionSlot(
             DisplayReleaseImageSlot(service, session, &session->Images[i]);
         }
     }
+    __RevokeSessionToken(service, session);
 
     // Images that scanout still reads keep the slot until their storage is
     // freed. The generation stays in the slot, so the old reference never

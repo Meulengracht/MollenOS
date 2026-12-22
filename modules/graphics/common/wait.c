@@ -54,11 +54,23 @@ __TargetResolves(
 }
 
 /**
+ * @brief Tell whether a job table entry holds a job that has not ended.
+ * A job has ended once it is Complete, whatever its result, and a Free entry
+ * holds no job. A job in Finishing has stopped on the hardware, but its
+ * completion is not published yet, so it is still pending.
+ */
+static bool
+__JobPending(
+    _In_    const struct GraphicsJobSlot* job)
+{
+    return job->State != GraphicsJobFree && job->State != GraphicsJobComplete;
+}
+
+/**
  * @brief Tell whether a job accepted with a request ID at or below requestId
  *        has not ended yet. One scan of the session's job table.
- * A job has ended once it is Complete, whatever its result, and a Free entry
- * holds no job. Request IDs grow with each accepted job, so they also tell
- * which jobs were accepted before a given one.
+ * Request IDs grow with each accepted job, so they also tell which jobs were
+ * accepted before a given one.
  */
 static bool
 __JobsPending(
@@ -71,7 +83,7 @@ __JobsPending(
 
     for (i = 0; i < service->Info.Resources.MaxJobs; i++) {
         job = &session->Resources.Jobs[i];
-        if (job->State == GraphicsJobFree || job->State == GraphicsJobComplete) {
+        if (!__JobPending(job)) {
             continue;
         }
         if (job->RequestId <= requestId) {
@@ -79,6 +91,32 @@ __JobsPending(
         }
     }
     return false;
+}
+
+uint64_t
+GraphicsJobsEndedThrough(
+    _In_    const struct GraphicsService*     service,
+    _In_    const struct GraphicsSessionSlot* session)
+{
+    const struct GraphicsJobSlot* job;
+    uint64_t                      lowest = 0;
+    uint32_t                      i;
+
+    // The same scan as __JobsPending, but for the lowest pending request ID.
+    // Request IDs are never zero, so zero means that no job is pending.
+    for (i = 0; i < service->Info.Resources.MaxJobs; i++) {
+        job = &session->Resources.Jobs[i];
+        if (!__JobPending(job)) {
+            continue;
+        }
+        if (lowest == 0 || job->RequestId < lowest) {
+            lowest = job->RequestId;
+        }
+    }
+    if (lowest == 0) {
+        return session->Resources.LastSubmissionId;
+    }
+    return lowest - 1;
 }
 
 /**

@@ -26,6 +26,9 @@
  * - Detach the V3D protocol, then the common protocol, destroy the core, and
  *   only then free the extension. Jobs the core still holds may use the
  *   extension's hardware record until the core is destroyed.
+ * - The handle service of the session handles starts before the core, as the
+ *   first open needs it, and ends before the core is destroyed
+ *   (session_handle.c).
  */
 
 #include <ddk/utils.h>
@@ -47,15 +50,16 @@ __CreateCore(
     _In_ struct V3dDevice* device,
     _In_ uint64_t          now)
 {
-    struct GraphicsDeviceInfo info = {
+    struct GraphicsDeviceInfo       info = {
         .DeviceId = __DeviceId(device),
         .Backend = GraphicsBackendV3d,
         .MaxSessions = V3D_MAX_SESSIONS,
         .MaxContextsPerSession = V3D_MAX_CONTEXTS,
         .Resources = V3dResourceLimits()
     };
-    struct GraphicsBackend callbacks;
-    oserr_t                status;
+    struct GraphicsSessionHandleOps handles = V3dSessionHandleCalls(device);
+    struct GraphicsBackend          callbacks;
+    oserr_t                         status;
 
     // The generation must differ for every core created in this boot, also
     // when the module is started again for the same device. The monotonic
@@ -63,7 +67,7 @@ __CreateCore(
     // is such a value.
     info.DeviceGeneration = now;
     callbacks = GraphicsV3dBackendCallbacks(device->Backend);
-    status = GraphicsServiceCreate(&info, &callbacks, &device->Graphics);
+    status = GraphicsServiceCreate(&info, &callbacks, &handles, &device->Graphics);
     if (status != OS_EOK) {
         ERROR("V3D %u: creating the graphics core failed: %u", __DeviceId(device), status);
         return status;
@@ -268,6 +272,31 @@ __Progress(
     }
 }
 
+/**
+ * @brief Start the handle service of the session handles, then the graphics
+ * service. When the graphics service fails, the handle service is only told
+ * to stop: its cleanup job needs the module lock, which the caller holds, to
+ * see that, so the unload joins it.
+ */
+static oserr_t
+__StartServing(
+    _In_ struct V3dDevice* device,
+    _In_ uint64_t          now)
+{
+    oserr_t status;
+
+    status = V3dSessionHandlesStart(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = V3dServiceStart(device, now);
+    if (status != OS_EOK) {
+        SessionHandleServiceStop(&device->SessionHandles);
+        return status;
+    }
+    return OS_EOK;
+}
+
 static void
 __FinishBringUp(
     _In_ struct V3dDevice* device,
@@ -281,7 +310,7 @@ __FinishBringUp(
     }
 
     if (state == GraphicsV3dDeviceRunning) {
-        status = V3dServiceStart(device, now);
+        status = __StartServing(device, now);
         if (status == OS_EOK) {
             NOTICE("V3D %u: %s is up and serves the graphics protocols", __DeviceId(device),
                 device->Variant->Name);

@@ -31,7 +31,8 @@ struct GraphicsClientView {
  * @param buffer Public buffer reference in the same session.
  * @param access Read only, or read and write.
  * @param clientViewOut Receives the token and the buffer size. Unchanged on error.
- * @return OS_EOK, OS_ENOTSUPPORTED without client view callbacks, OS_EBUSY while the
+ * @return OS_EOK, OS_ENOTSUPPORTED without client view callbacks or for an
+ *         imported buffer (the client maps the token it imported), OS_EBUSY while the
  *         session closes, OS_EINVALPARAMS for an unknown access, a reference
  *         or authentication error, or the backend Export error. A buffer has
  *         at most one client view. A later call with the same access returns the same

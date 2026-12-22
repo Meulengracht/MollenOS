@@ -15,12 +15,22 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * bcm-display module: entry points, driver contract handlers, interrupt event
- * descriptor, worker job, setup job and locks. Follows the single-execution-unit
- * locking model documented in modules/graphics/v3d/module/main.c.
+ * descriptor, worker job, setup job, render wait job and locks. Follows the
+ * single-execution-unit locking model documented in
+ * modules/graphics/v3d/module/main.c.
  *
  * The worker runs BcmDisplayServiceStep when it is woken (frame interrupt,
- * a new list, a held present) and every BCM_DISPLAY_POLL_PERIOD_NS while the
- * scaler has not taken a list or a present waits for rendering.
+ * a new list, a held present, the render wait job) and every
+ * BCM_DISPLAY_POLL_PERIOD_NS while the scaler has not taken a list. It also
+ * polls a present that waits for rendering, but only after the render wait
+ * job failed.
+ *
+ * The render wait job (render_wait.c) waits on the progress record of a held
+ * present with an asynchronous futex wait and wakes the worker when the
+ * record changes or the present's deadline passes. It takes g_lock only to
+ * read the held present, never while it waits. The unload stops it, which
+ * wakes the futex word it waits on, and joins it before the setup job ends
+ * and before the display service stops, as the job reads the service.
  *
  * The setup job (render.c) sets up the render sources of display images. It
  * calls deviced and the graphics service, and waits for their answers
@@ -28,6 +38,13 @@
  * The protocol_device events of deviced arrive on the job that reads the
  * module's I/O set, so their handler takes only the setup job's own lock,
  * never g_lock, which a job that waits for a reply may hold.
+ *
+ * The cleanup job of the session handles (session_handle.c and
+ * modules/graphics/session-handle) starts with the display service and waits
+ * on its queue without g_lock. For the IDs of closed session handles it takes
+ * g_lock and ends their sessions in display-common. The unload stops it,
+ * joins it and destroys its registration before the display service stops,
+ * as modules/graphics/session-handle/service.c describes.
  */
 
 #define __TRACE
@@ -81,6 +98,8 @@ static struct usched_mtx g_lock;
 static struct __Event    g_event = { .Descriptor = -1 };
 static uuid_t            g_worker = UUID_INVALID;
 static uuid_t            g_setup = UUID_INVALID;
+static uuid_t            g_renderWait = UUID_INVALID;
+static uuid_t            g_sessionCleanup = UUID_INVALID;
 
 static void
 __FreeDescription(
@@ -329,13 +348,36 @@ __AllNodesPresent(void)
     return true;
 }
 
+/**
+ * @brief Undoes the platform start after the handle service or the display
+ * service failed to start, and stops the device. A display service that was
+ * created and could not be destroyed keeps the platform, and the unload
+ * tries again.
+ */
+static void
+__UndoPlatformStart(void)
+{
+    oserr_t status;
+
+    if (g_device.ServiceStep == BcmDisplayServiceNone) {
+        status = BcmDisplayPlatformStop(&g_device);
+        if (status != OS_EOK) {
+            ERROR("bcm-display: stopping platform after service failure failed: %u", status);
+        }
+        if (g_device.StartStep == BcmDisplayStartNone) {
+            __CloseEvent();
+            g_device.EventDescriptor = -1;
+        }
+    }
+    g_device.Stage = BcmDisplayDeviceStopped;
+}
+
 static void
 __StartIfReady(void)
 {
     uint64_t now;
     uuid_t   hvsId;
     oserr_t  status;
-    oserr_t  undoStatus;
 
     if (g_device.Stage != BcmDisplayDeviceCollecting || !__AllNodesPresent()) {
         return;
@@ -369,19 +411,19 @@ __StartIfReady(void)
         return;
     }
 
+    // The handle service comes first: the first open needs its registration.
+    status = BcmDisplaySessionHandlesStart(&g_device, &g_sessionCleanup);
+    if (status != OS_EOK) {
+        __UndoPlatformStart();
+        return;
+    }
+
     status = BcmDisplayServiceStart(&g_device, now);
     if (status != OS_EOK) {
-        if (g_device.ServiceStep == BcmDisplayServiceNone) {
-            undoStatus = BcmDisplayPlatformStop(&g_device);
-            if (undoStatus != OS_EOK) {
-                ERROR("bcm-display: stopping platform after service failure failed: %u", undoStatus);
-            }
-            if (g_device.StartStep == BcmDisplayStartNone) {
-                __CloseEvent();
-                g_device.EventDescriptor = -1;
-            }
-        }
-        g_device.Stage = BcmDisplayDeviceStopped;
+        // The job ends when it runs next. It needs g_lock to see the stop,
+        // so the unload joins it and closes the registration.
+        SessionHandleServiceStop(&g_device.SessionHandles);
+        __UndoPlatformStart();
         return;
     }
 
@@ -464,6 +506,7 @@ OnLoad(void)
     usched_cnd_init(&g_event.Wakeup);
     g_device.ModuleLock = &g_lock;
     BcmDisplayRenderInitialize(&g_device);
+    BcmDisplayRenderWaitInitialize(&g_device);
 
     result = gracht_server_register_protocol(__crt_get_module_server(), &ctt_driver_server_protocol);
     if (result != 0) {
@@ -471,6 +514,8 @@ OnLoad(void)
         return OS_EUNKNOWN;
     }
 
+    // This only names the handlers of deviced's events to the client. The
+    // setup job asks deviced to send them before its first search (render.c).
     result = sys_device_client_register(GetGrachtClient(), &g_deviceEvents);
     if (result != 0) {
         ERROR("bcm-display: registering for deviced events failed: %i", result);
@@ -486,6 +531,12 @@ OnLoad(void)
     g_setup = usched_job_queue(BcmDisplayRenderSetupJob, &g_device);
     if (g_setup == UUID_INVALID) {
         ERROR("bcm-display: queueing render source setup job failed");
+        return OS_EOOM;
+    }
+
+    g_renderWait = usched_job_queue(BcmDisplayRenderWaitJob, &g_device);
+    if (g_renderWait == UUID_INVALID) {
+        ERROR("bcm-display: queueing render wait job failed");
         return OS_EOOM;
     }
     return OS_EOK;
@@ -532,6 +583,19 @@ OnUnload(void)
         g_worker = UUID_INVALID;
     }
 
+    // Stopping the render wait job wakes the futex word it waits on, while
+    // the record is still mapped, so the join does not wait for the held
+    // present's deadline. The job reads the display service, so it ends
+    // before the service stops.
+    if (g_renderWait != UUID_INVALID) {
+        BcmDisplayRenderWaitStop(&g_device);
+        if (usched_job_join(g_renderWait, &exitCode) != 0) {
+            ERROR("bcm-display: joining render wait job failed: %i", errno);
+            return;
+        }
+        g_renderWait = UUID_INVALID;
+    }
+
     // The setup job reports its queued sources as cancelled and ends. A wait
     // for deviced ends at once, a wait for the graphics service within
     // BCM_DISPLAY_GRAPHICS_CALL_TIMEOUT_MS. The job needs the display service
@@ -546,6 +610,22 @@ OnUnload(void)
     }
     sys_device_client_unregister(GetGrachtClient());
     BcmDisplayRenderCloseSessions(&g_device);
+
+    // The cleanup job of the session handles calls display-common and reads
+    // the registration, so it ends first, then the registration goes, and
+    // only then does the display service stop (the top of
+    // modules/graphics/session-handle/service.c).
+    if (g_sessionCleanup != UUID_INVALID) {
+        usched_mtx_lock(&g_lock);
+        SessionHandleServiceStop(&g_device.SessionHandles);
+        usched_mtx_unlock(&g_lock);
+        if (usched_job_join(g_sessionCleanup, &exitCode) != 0) {
+            ERROR("bcm-display: joining the cleanup job of the session handles failed: %i", errno);
+            return;
+        }
+        g_sessionCleanup = UUID_INVALID;
+    }
+    SessionHandleServiceClose(&g_device.SessionHandles);
 
     usched_mtx_lock(&g_lock);
     __StopService();

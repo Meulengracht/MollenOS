@@ -1,4 +1,5 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+#include <os/syslog.h>
 #include "private.h"
 #include <stdlib.h>
 
@@ -18,9 +19,10 @@ __ValidLimits(
 
 oserr_t
 GraphicsServiceCreate(
-    _In_    const struct GraphicsDeviceInfo* info,
-    _In_    const struct GraphicsBackend*    backend,
-    _Out_   struct GraphicsService**         serviceOut)
+    _In_    const struct GraphicsDeviceInfo*       info,
+    _In_    const struct GraphicsBackend*          backend,
+    _In_    const struct GraphicsSessionHandleOps* handles,
+    _Out_   struct GraphicsService**               serviceOut)
 {
     struct GraphicsService* service;
     size_t                  contextCount;
@@ -33,6 +35,11 @@ GraphicsServiceCreate(
 
     if (backend->Contexts == NULL || backend->Contexts->Create == NULL ||
         backend->Contexts->Destroy == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Every session has a handle, or it would never end with its client.
+    if (handles == NULL || handles->Create == NULL || handles->Revoke == NULL) {
         return OS_EINVALPARAMS;
     }
 
@@ -67,6 +74,7 @@ GraphicsServiceCreate(
 
     service->Info = *info;
     service->Backend = *backend;
+    service->SessionHandles = *handles;
     service->NextObjectGeneration = 1;
     for (i = 0; i < info->MaxSessions; i++) {
         service->Sessions[i].Contexts =
@@ -117,6 +125,16 @@ GraphicsServiceFeatures(
             features |= GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME;
         }
     }
+
+    if (service->Backend.Storage != NULL && service->Backend.Storage->Import != NULL) {
+        features |= GRAPHICS_FEATURE_IMPORT;
+    }
+
+    // Progress records are made at import and shared through a client view
+    // token, so bit 4 comes only with bit 5 and client views.
+    if (__GraphicsHasProgressRecords(service)) {
+        features |= GRAPHICS_FEATURE_PROGRESS;
+    }
     return features;
 }
 
@@ -144,6 +162,20 @@ GraphicsServiceCollect(
     return firstError;
 }
 
+/**
+ * @brief Mark a session closing whose client is gone. No more work of it is
+ * accepted, and no reply can reach the client any more. Collect then frees
+ * what the session holds.
+ */
+static void
+__MarkClientGone(
+    _InOut_ struct GraphicsService*     service,
+    _InOut_ struct GraphicsSessionSlot* session)
+{
+    session->State = GraphicsSlotClosing;
+    GraphicsEndWaitsWithoutReply(service, session);
+}
+
 oserr_t
 GraphicsServiceDisconnect(
     _InOut_ struct GraphicsService* service,
@@ -157,12 +189,39 @@ GraphicsServiceDisconnect(
     for (i = 0; i < service->Info.MaxSessions; i++) {
         session = &service->Sessions[i];
         if (session->State != GraphicsSlotFree && session->Caller.Endpoint == endpoint) {
-            session->State = GraphicsSlotClosing;
-            // No reply can reach this endpoint any more.
-            GraphicsEndWaitsWithoutReply(service, session);
+            __MarkClientGone(service, session);
         }
     }
     return GraphicsServiceCollect(service);
+}
+
+oserr_t
+GraphicsServiceSessionHandleClosed(
+    _InOut_ struct GraphicsService* service,
+    _In_    uuid_t                  resourceId)
+{
+    struct GraphicsSessionSlot* session;
+    uint32_t                    i;
+    oserr_t                     status;
+
+    for (i = 0; i < service->Info.MaxSessions; i++) {
+        session = &service->Sessions[i];
+        if (session->State == GraphicsSlotFree || session->Handle.ResourceId != resourceId) {
+            continue;
+        }
+
+        NOTICE("graphics: session %u ends, its client closed the session handle", i + 1);
+        __MarkClientGone(service, session);
+        status = GraphicsServiceCollect(service);
+
+        // Collect returns the first error of any session. The caller asked
+        // about this one.
+        return session->State == GraphicsSlotFree ? OS_EOK : status;
+    }
+
+    // A client that closed its session before its handle is the normal case,
+    // so this is no error.
+    return OS_ENOENT;
 }
 
 oserr_t
@@ -179,6 +238,10 @@ GraphicsServiceDestroy(
     // for go on until they have drained.
     service->Stopping = true;
     GraphicsServiceEndWaits(service);
+
+    // Readers of a progress record learn that jobs may never end now. A
+    // retried destroy marks nothing new, as Stopped is already set.
+    GraphicsProgressRecordsStop(service);
     for (i = 0; i < service->Info.MaxSessions; i++) {
         if (service->Sessions[i].State != GraphicsSlotFree) {
             service->Sessions[i].State = GraphicsSlotClosing;

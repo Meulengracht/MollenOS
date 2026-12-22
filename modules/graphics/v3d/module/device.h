@@ -24,15 +24,20 @@
  * - interrupt.c: the fast interrupt handler and its registration.
  * - service.c: the graphics core, the V3D extension and their protocols
  *   (step 8), and the worker step that hands interrupts and time to them.
+ * - session_handle.c: the module's part of the session handles, which end a
+ *   session when its client is gone.
  * - main.c: the module entry points, the driver contract, the interrupt
  *   event, the worker job and the locks.
- * platform.c, interrupt.c and service.c hold every decision. They call only
- * DDK functions and the graphics libraries, so the host harness in
- * testing/graphics builds them unchanged. main.c holds what needs the module
+ * platform.c, interrupt.c, service.c and session_handle.c hold every
+ * decision. They call only DDK functions, the graphics libraries and the
+ * session-handle library, so the host harness in testing/graphics builds
+ * them unchanged. main.c holds what needs the module
  * runtime.
  *
  * Who calls what: every function here runs with the module lock held (see
- * main.c), except V3dFastInterrupt, which the kernel runs.
+ * main.c), except V3dFastInterrupt, which the kernel runs, and the calls of
+ * V3dSessionHandleCalls, which the graphics core makes while it serves a
+ * request.
  */
 
 #ifndef __V3D_MODULE_DEVICE_H__
@@ -45,6 +50,8 @@
 #include <graphics/v3d_protocol.h>
 #include <graphics/v3d_backend.h>
 #include <os/osdefs.h>
+#include <os/usched/mutex.h>
+#include <session_handle/service.h>
 #include <stdatomic.h>
 
 // Position of each register block among the device resources. deviced lists
@@ -216,6 +223,12 @@ struct V3dInterrupt {
  * ProgressStatus: What the last progress call of the core returned. A
  *                 failure is logged only when it changes, because progress
  *                 runs every 10 ms.
+ * ModuleLock: The module lock of main.c. The cleanup job of the session
+ *             handles takes it to end a session.
+ * SessionHandles: The handle service of the session handles
+ *                 (session_handle/service.h).
+ * CleanupJob: The cleanup job of the session handles, which the unload joins.
+ *             UUID_INVALID (zero) while there is none.
  */
 struct V3dDevice {
     PlatformDevice_t*                Platform;
@@ -236,6 +249,9 @@ struct V3dDevice {
     struct GraphicsV3d*              Extension;
     uint64_t                         NextTimer;
     oserr_t                          ProgressStatus;
+    struct usched_mtx*               ModuleLock;
+    struct SessionHandleService      SessionHandles;
+    uuid_t                           CleanupJob;
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -372,9 +388,12 @@ V3dInterruptTake(
  *           came meanwhile and run the library's timer step, which may run
  *           the power cycle.
  *        4. While the device is BringingUp: once the library reports Running,
- *           create and attach the service (V3dServiceStart). Once it reports
- *           Failed, or the service cannot be attached, undo everything and
- *           stop the device.
+ *           start the handle service of the session handles
+ *           (V3dSessionHandlesStart), then create and attach the service
+ *           (V3dServiceStart). Once it reports Failed, or one of the two
+ *           cannot be started, undo everything and stop the device. A handle
+ *           service that runs then is only told to stop. The unload joins its
+ *           job and closes it.
  *        Does nothing unless the device is BringingUp or Serving.
  * @param now Current monotonic time in nanoseconds.
  */
@@ -407,6 +426,34 @@ V3dServiceStart(
  */
 __EXTERN oserr_t
 V3dServiceStop(
+    _In_ struct V3dDevice* device);
+
+/////////////////////////////////////////////////////////////////////////////
+// session_handle.c
+
+/**
+ * @brief The session handle calls the module gives the graphics core (struct
+ *        GraphicsSessionHandleOps), with device as their context. Create and
+ *        Revoke are SessionHandleCreate and SessionHandleRevoke of
+ *        session_handle/service.h. The core makes them while it serves a
+ *        request, and they do not wait.
+ */
+__EXTERN struct GraphicsSessionHandleOps
+V3dSessionHandleCalls(
+    _In_ struct V3dDevice* device);
+
+/**
+ * @brief Start the handle service of the session handles
+ *        (SessionHandleServiceStart) with ModuleLock as its lock. For each
+ *        closed handle its cleanup job calls
+ *        GraphicsProtocolSessionHandleClosed. Called by the worker step
+ *        before V3dServiceStart. CleanupJob receives the job. main.c stops
+ *        and closes SessionHandles itself.
+ * @param device The device, with ModuleLock set.
+ * @return OS_EOK, or the first error (logged), with nothing left behind.
+ */
+__EXTERN oserr_t
+V3dSessionHandlesStart(
     _In_ struct V3dDevice* device);
 
 #endif //!__V3D_MODULE_DEVICE_H__

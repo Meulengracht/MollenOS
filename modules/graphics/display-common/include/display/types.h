@@ -27,8 +27,29 @@
 #include <os/types/capabilities.h>
 #include <os/types/grants.h>
 
-// The contract version that open accepts.
-#define DISPLAY_COMMON_VERSION 1U
+// The versions of the contract that open accepts: every version from
+// DISPLAY_FIRST_VERSION to DISPLAY_COMMON_VERSION. get_device reports
+// DISPLAY_COMMON_VERSION. Version 2 adds the wait on rendering
+// (attach_render_source, present_rendered and render_source_ready).
+// Version 3 adds the token of the session handle to the reply of open. The
+// reply carries it for every version, so a client must be built with the
+// contract of version 3 to read it.
+#define DISPLAY_FIRST_VERSION 1U
+#define DISPLAY_RENDER_WAIT_VERSION 2U
+#define DISPLAY_SESSION_HANDLE_VERSION 3U
+#define DISPLAY_COMMON_VERSION 3U
+
+// Bit 0 of DisplayDeviceInfo.Features: the device can wait on rendering.
+// display-common sets it when the backend has render source calls
+// (struct DisplayRenderSourceOps).
+#define DISPLAY_FEATURE_RENDER_WAIT (1ULL << 0)
+
+// How long a held present waits for rendering, in nanoseconds (Q3 of the
+// render wait design). The time counts from the first
+// DisplayServiceRenderProgress that sees the present. Vali's V3D backend needs
+// two equal readings 500 ms apart to find a hung job and then a reset, so a
+// shorter time would show images that a reset was still going to finish.
+#define DISPLAY_RENDER_DEADLINE_NS 2000000000ULL
 
 // Upper limits of the tables. A module may configure smaller limits in
 // struct DisplayDeviceInfo. All tables are allocated when the service is
@@ -113,11 +134,15 @@ struct DisplayObjectRef {
  * them. See DisplayDeviceInfo in display_types.gr for each field.
  * DeviceId and DeviceGeneration are never zero. DeviceGeneration must differ
  * for each service the module creates in one boot.
+ * Features: Zero in the info a module passes to DisplayServiceCreate.
+ *           display-common sets the bits from the backend it was given
+ *           (DISPLAY_FEATURE_RENDER_WAIT).
  */
 struct DisplayDeviceInfo {
     uuid_t                  DeviceId;
     uint64_t                DeviceGeneration;
     enum DisplayBackendKind Backend;
+    uint64_t                Features;
     uint32_t                MaxSessions;
     uint32_t                OutputCount;
     uint32_t                MaxImagesPerSession;
@@ -174,6 +199,52 @@ struct DisplayImageStorage {
     void*        Storage;
     GrantToken_t Token;
     uint64_t     Size;
+};
+
+/**
+ * Names one image for the render source calls of a module. The module keeps
+ * it as it got it and passes it back to DisplayServiceRenderSourceDone.
+ * SessionSlot and ImageSlot start at 1. Generation is the generation of the
+ * image, which no other image of the service ever has.
+ */
+struct DisplayImageKey {
+    uint32_t SessionSlot;
+    uint32_t ImageSlot;
+    uint64_t Generation;
+};
+
+/**
+ * The state of the graphics session that a render source follows. The
+ * values are those of enum GraphicsProgressState
+ * (ddk/graphics/progress-record.h), so a module can copy the record's value.
+ * Open: The session takes jobs.
+ * Closed: The session closed after every one of its jobs ended.
+ * Stopped: The graphics service stopped. Pending jobs may never end.
+ */
+enum DisplayRenderSessionState {
+    DisplayRenderSessionOpen = 1,
+    DisplayRenderSessionClosed = 2,
+    DisplayRenderSessionStopped = 3
+};
+
+/**
+ * One reading of a render source: the progress record of the graphics
+ * session that imported an image. The fields are those of the record.
+ * Changes: Grows by one after each change of the record. Stage 5 of the
+ *          render wait design waits on it.
+ * State: A value of enum DisplayRenderSessionState. Any other value counts
+ *        as a session whose jobs may never end.
+ * SessionGeneration: The generation of the importing session. It never
+ *                    changes for one record.
+ * AcceptedThrough: The request ID of the newest job the session accepted.
+ * EndedThrough: Every job with a request ID at or below it has ended.
+ */
+struct DisplayRenderProgress {
+    uint32_t Changes;
+    uint32_t State;
+    uint64_t SessionGeneration;
+    uint64_t AcceptedThrough;
+    uint64_t EndedThrough;
 };
 
 #endif //!__DISPLAY_TYPES_H__

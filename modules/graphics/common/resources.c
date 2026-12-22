@@ -433,6 +433,27 @@ __InitializeWaits(
     return status;
 }
 
+/**
+ * Each session's progress record has one reader entry for every session slot
+ * of the service. Without progress records the array stays empty.
+ */
+static oserr_t
+__InitializeProgressReaders(
+    _InOut_ struct GraphicsService* service)
+{
+    oserr_t status = OS_EOK;
+
+    if (!__GraphicsHasProgressRecords(service)) {
+        return OS_EOK;
+    }
+    service->Resources.ProgressReaders = __AllocateArray(
+        (size_t)service->Info.MaxSessions * service->Info.MaxSessions,
+        sizeof(*service->Resources.ProgressReaders),
+        &status
+    );
+    return status;
+}
+
 static void
 __AssignSessionTables(
     _InOut_ struct GraphicsService* service)
@@ -456,6 +477,12 @@ __AssignSessionTables(
             i,
             __GraphicsWaitCapacity(service),
             sizeof(*resources->Waits)
+        );
+        resources->Progress.Readers = __Slice(
+            service->Resources.ProgressReaders,
+            i,
+            service->Info.MaxSessions,
+            sizeof(*resources->Progress.Readers)
         );
     }
 }
@@ -497,6 +524,10 @@ GraphicsResourcesInitialize(
     if (status != OS_EOK) {
         return status;
     }
+    status = __InitializeProgressReaders(service);
+    if (status != OS_EOK) {
+        return status;
+    }
     __AssignSessionTables(service);
     return OS_EOK;
 }
@@ -517,6 +548,7 @@ GraphicsResourcesDestroy(
     for (i = 0; i < service->Info.MaxSessions; i++) {
         free(service->Sessions[i].Resources.SessionReservationStorage);
     }
+    free(storage->ProgressReaders);
     free(storage->PoolStorage);
     free(storage->PublishRequests);
     free(storage->PrepareAccesses);

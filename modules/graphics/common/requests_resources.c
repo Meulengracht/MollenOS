@@ -1,6 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "protocol_private.h"
 #include <graphics/job.h>
+#include <os/convert/grants.h>
 
 void
 ctt_graphics_get_resource_limits_invocation(
@@ -75,6 +76,66 @@ ctt_graphics_create_buffer_invocation(
         response.Type = buffer.Type;
     }
     ctt_graphics_create_buffer_response(message, status, &response);
+}
+
+/**
+ * @brief Authenticate the request, check the wire token and import it.
+ * @param bufferOut Receives the wire reference. Unchanged on error.
+ * @param sizeOut Receives the buffer size. Unchanged on error.
+ * @return OS_EOK, or the first error, with nothing written to the outputs.
+ */
+static oserr_t
+__ImportBuffer(
+    _In_    const struct gracht_message*         message,
+    _In_    const struct ctt_graphicssessionref* sessionRef,
+    _In_    uint64_t                             creationId,
+    _In_    const struct sys_grant_token*        wireToken,
+    _Out_   struct ctt_graphicsobjectref*        bufferOut,
+    _Out_   uint64_t*                            sizeOut)
+{
+    struct GraphicsRequest    request;
+    struct GraphicsSessionRef session = __GraphicsSessionFromWire(sessionRef);
+    struct GraphicsObjectRef  buffer;
+    GrantToken_t              token;
+    uint64_t                  size;
+    oserr_t                   status;
+
+    status = GraphicsRequestBegin(message, &request);
+    if (status != OS_EOK) {
+        return status;
+    }
+    // The conversion checks the token fields. The kernel checks the secret
+    // and the receiver when the storage attaches the token.
+    status = __FromSysGrantToken(wireToken, &token);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = GraphicsBufferImport(request.Service, &request.Caller, &session, creationId, &token, &buffer, &size);
+    if (status != OS_EOK) {
+        return status;
+    }
+    *bufferOut = __GraphicsObjectToWire(&buffer);
+    *sizeOut = size;
+    return OS_EOK;
+}
+
+void
+ctt_graphics_import_buffer_invocation(
+    _In_    struct gracht_message*               message,
+    _In_    const struct ctt_graphicssessionref* sessionRef,
+    _In_    const uint64_t                       creationId,
+    _In_    const struct sys_grant_token*        token)
+{
+    struct ctt_graphicsobjectref response = { 0 };
+    uint64_t                     size = 0;
+    oserr_t                      status;
+
+    status = __ImportBuffer(message, sessionRef, creationId, token, &response, &size);
+
+    // A lost reply does not undo the import. The client gets the same buffer
+    // again by repeating the request with the same creation ID and token. An
+    // error reply carries a zero reference and a zero size.
+    ctt_graphics_import_buffer_response(message, status, &response, size);
 }
 
 void

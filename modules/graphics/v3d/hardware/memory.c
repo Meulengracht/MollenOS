@@ -233,10 +233,11 @@ void
 GraphicsV3dStorageSetUp(
     _In_ struct GraphicsV3dBackend* backend)
 {
-    // Only the creation needs the device. Destroy, CPU access and client
-    // views work the same on every SHM storage, so they stay those of the
-    // library. Bind maps the storage for the GPU before any job uses it, and
-    // the core destroys the storage only after Unbind has unmapped it.
+    // Only the creation needs the device. Destroy, CPU access, client views
+    // and the import of another process's storage (Import) work the same on
+    // every SHM storage, so they stay those of the library. Bind maps the
+    // storage for the GPU before any job uses it, imported storage included,
+    // and the core destroys the storage only after Unbind has unmapped it.
     backend->Storage = *GraphicsShmStorageOperations();
     backend->Storage.Create = __CreateStorage;
 
@@ -248,6 +249,13 @@ GraphicsV3dStorageSetUp(
     // the GPU does not see the CPU cache, as on the Raspberry Pi, and cached
     // only when the GPU does. So the job forms are set here, next to the
     // storage, and storage of another kind must not offer session jobs.
+    // Imported storage has the cache policy its owner gave it, which the
+    // service cannot see. graphics.gr therefore tells clients to import only
+    // storage that needs no cache work, such as display images. On the
+    // Raspberry Pi 4 they come from the device pool, which is uncached. On
+    // the Raspberry Pi 5 they get the policy of the scaler's DMA context,
+    // uncached when the scaler does not see the CPU cache. That has not been
+    // checked on a board yet.
     backend->Forms = GraphicsV3dListAndSessionJobs;
 
     // For the same reason a client's view of this storage needs no cache

@@ -30,6 +30,8 @@ and [the roadmap](../../docs/graphics-roadmap.md).
 | `common/progress.c` | Context ordering, dependency polling and release, backend start/poll and final publication. |
 | `common/completion.c`, `collection.c` | Stable completion references and deferred resource release. |
 | `common/wait.c` | Wait table: registration, deadlines, early ends and handing over answers. |
+| `common/progress_record.c` | Progress records of importing sessions and `open_progress`. |
+| `session-handle/service.c` | The kernel handle service behind the session handles, used by the V3D and the bcm-display module: cleanup queue, registration, cleanup job, and making a handle and revoking its token. |
 | `common/protocol.c`, `requests*.c` | Gracht authentication, conversions and common replies. |
 | `common/wait_replies.c` | Wait requests kept for a late reply, and sending those replies. |
 | `common/include/graphics/execution.h` | Storage, job and GPU memory callbacks; proposed recovery interface. |
@@ -56,6 +58,9 @@ The test protocol is built and registered only by the host harness.
    optional and need storage callbacks. Supply them to enable GPU mappings.
    Client view callbacks are optional too. They sit in the storage table, because
    only storage that the kernel can share can supply them.
+   Session handle calls are required (`struct GraphicsSessionHandleOps`): the
+   core asks for one handle for each session (see "Session handles"). A
+   service without them is not created.
 3. Bind one receiving link through `GraphicsProtocolAttach`. Use
    `GraphicsAuthenticateVali` on Vali: request fields never supply the principal.
    Attach also allocates the storage for kept wait requests.
@@ -68,10 +73,12 @@ The test protocol is built and registered only by the host harness.
    be. Completion polls and waits do not advance work. Call
    `GraphicsServiceCollect` to retry cleanup after a resource release failure.
    Without an attached protocol, call `GraphicsServiceProgress(service, now)`.
-6. Forward transport disconnects through `GraphicsProtocolDisconnected`. It also
-   frees the client's kept wait requests without a reply. Native
-   module/process-death notifications must also reach `GraphicsServiceDisconnect`;
-   verified delivery of those notifications on Vali remains integration work.
+6. Give the resource ID of each closed session handle, which the kernel
+   reports, to `GraphicsProtocolSessionHandleClosed`. This is how a module on
+   Vali learns that a client is gone, as gracht gives a server no notice of it
+   on the Vali link. A transport that has such a notice forwards it through
+   `GraphicsProtocolDisconnected`. Both end the client's sessions the same way
+   and free its kept wait requests without a reply.
 7. Stop request dispatch, detach protocols and destroy the core at shutdown.
    Detach answers every pending wait with `OS_ECANCELLED`, so detach before
    destroy. `OS_EBUSY` from destroy means accepted work remains. Backend errors
@@ -81,6 +88,41 @@ The test protocol is built and registered only by the host harness.
 The generated callbacks permit one attached graphics service per module process.
 The core itself has no globals. The host uses Linux connection credentials through
 a separate adapter; these are never interpreted as Vali kernel credentials.
+
+## Session handles
+
+Every session is tied to a kernel handle that its client holds, so a session
+ends when its client is gone (stage 4 of
+[the session end design](../../docs/display-session-end-design.md)). The
+display module does the same for its sessions.
+
+1. `GraphicsSessionOpen` asks the module for a handle last (`Create`), after
+   every check and after a free slot was found. The module makes a resource
+   with the kernel's handle service calls and a single-use grant token for the
+   caller's security group, and closes its own reference. A failed `Create` is
+   logged and is the answer of `open`, and no session exists.
+2. The slot keeps the resource ID and the token. The reply of `open` carries
+   the token (contract version 2). A repeated `open` returns the same token. A
+   token that cannot be encoded closes the session again.
+3. The client imports the token (`OSHandleImport`) and keeps the handle until
+   after `close`.
+4. When the client closes the handle, or its process ends, the kernel reports
+   the resource ID to the module, which calls
+   `GraphicsProtocolSessionHandleClosed`. The session is marked closing, its
+   waits end without a reply, and it is collected, as on a disconnect. While
+   accepted jobs run the answer is `OS_EBUSY`, and progress frees the session
+   when they have ended. An ID that no session has answers `OS_ENOENT`, which
+   is normal for a client that closed its session before its handle.
+5. The token is revoked once, when the session has closed, whatever closed it.
+   A failed revoke is logged and not tried again.
+
+`session-handle/service.c` is the module's half: the cleanup queue, the
+registration, the cleanup job and the order of start, stop and close, which
+the top of that file explains. Both modules link it and add only their lock
+and the call that ends a session (`struct SessionHandleConfig`).
+
+A principal that a token cannot name (zero, or above `UINT32_MAX`) gets no
+session.
 
 ## Buffer and job lifecycle
 
@@ -415,7 +457,10 @@ operations are additive. Feature bit 0 reports managed buffers and stable
 completion references. Feature bit 1 reports GPU mappings (operations 14 to 16).
 Feature bit 2 reports client views (operation 18, `export_buffer_view`).
 Feature bit 3 comes only with bit 2. It says that a client may use its views
-without CPU access calls (see "Views without access calls").
+without CPU access calls (see "Views without access calls"). Feature bit 4
+reports progress records (operation 22, `open_progress`, see "Progress
+records"). It comes only with bits 2 and 5. Feature bit 5 reports imported
+buffers (operation 23, `import_buffer`, see "Imported buffers").
 `get_resource_limits` reports the buffer and job table limits, and
 `get_job_limits` (operation 17) reports the limits on the lists of one job.
 `wait_completion` (operation 19), `wait_buffer` (operation 20) and `wait_jobs`
@@ -548,7 +593,7 @@ generation it saw. These events end it early:
 | --- | --- | --- |
 | The completion's or the buffer's public reference is released. | `OS_ENOENT` | It is the answer a new wait on that reference gets. A wait on jobs has no reference, so this does not end it. |
 | The client closes the session. | `OS_ENOENT` | Close drops every public reference first, so the same rule applies. The waits end at once, also while close returns `OS_EBUSY` for draining jobs. |
-| The client disconnects. | No reply | Nothing can reach the client. The wait entry and the kept request are still freed. A wait that had finished but was not answered yet loses its reply too, so a new client with the same endpoint never gets it. |
+| The client disconnects, or its session handle is closed. | No reply | Nothing can reach the client. The wait entry and the kept request are still freed. A wait that had finished but was not answered yet loses its reply too, so a new client with the same endpoint never gets it. |
 | The service stops: protocol detach or core destroy. | `OS_ECANCELLED` | The service stops answering waits. The client cannot wait again here. After a destroy attempt that returned `OS_EBUSY`, a new wait gets `OS_ECANCELLED` at once and nothing is registered. |
 
 All of these differ from `OS_EOK` and `OS_ETIMEOUT`, so a client can tell an
@@ -569,8 +614,8 @@ is a wait index:
    free, which only happens when the index rule is broken, the handler undoes
    the registration with `GraphicsWaitDrop` and replies with the error, so no
    wait entry is lost.
-3. Progress, release of a completion or a buffer, session close, disconnect and
-   detach can end waits. After each of them, `GraphicsWaitRepliesAnswer` goes
+3. Progress, release of a completion or a buffer, session close, disconnect, a
+   closed session handle and detach can end waits. After each of them, `GraphicsWaitRepliesAnswer` goes
    over the kept requests and calls `GraphicsWaitTake` for each index. That
    call hands over the answer of a finished wait and frees the core's entry in
    one step. The protocol layer then sends the reply, unless the core marked
@@ -850,3 +895,215 @@ no cache work for each buffer. That is correct only when the device sees the
 CPU cache or every CPU mapping of the buffers is uncached, because ending CPU
 access does no cache work. The backend still flushes the GPU's own caches
 around the job, which costs the same for any number of buffers.
+
+## Imported buffers
+
+`import_buffer` (operation 23) attaches storage that another process made and
+shared through a grant token as a buffer of the session. The first user is
+the display module: a client asks it for a shared token of a display image
+(`share_image` in `display.gr`), imports that token here, maps the buffer for
+the GPU and renders into the image. Stage 1 of
+`docs/display-render-wait-design.md` built it as mechanism N10 of
+`docs/display-driver-design.md`.
+
+The storage table states that it can import with its optional `Import`
+callback (`struct GraphicsStorageOps` in `execution.h`), and the core reports
+feature bit 5 (`GRAPHICS_FEATURE_IMPORT`) from it. Without the callback the
+core answers `OS_ENOTSUPPORTED`. The plain SHM table and the V3D hardware
+library's copy of it have the callback. Import attaches the token
+(`SHMAttachToken`), maps all of it for reading and writing, and returns a
+storage record of the same kind as created storage. Every other callback
+works on it unchanged: Bind maps it for the GPU, BeginCpu opens the service's
+own CPU access on it, and Destroy releases the attachment and leaves the
+other process's storage alone.
+
+`GraphicsBufferImport` (`buffer.c`) runs the rules, in this order:
+
+1. The session must be active, the service running and the creation ID not
+   zero.
+2. An ID at or below the last buffer creation ID is a retry. Created and
+   imported buffers share that sequence. A retry with the same token, the
+   same export ID and secret, returns the same buffer and size and attaches
+   nothing, so it also works after the exporter revoked the token. Another
+   token, or the ID of a created buffer, gives `OS_EPROTOCOL`. A
+   `create_buffer` with the ID of an imported buffer gives `OS_EPROTOCOL`
+   too.
+3. The token must be an SHM token with a length from 1 to `MaxBufferBytes`,
+   otherwise `OS_EINVALPARAMS`. The core checks this before any kernel call.
+4. A token has one live import in the whole service. When any session,
+   this one included, has a buffer with storage that was imported from a
+   token with the same export ID, the import gives `OS_EBUSY`
+   (`GraphicsFindImport`). The secret is not compared for this rule. A
+   released buffer still counts while a job or a mapping keeps its storage.
+   Once collection destroyed that storage, the token can be imported again.
+   `create_mapping` answers a second mapping of a buffer with `OS_EBUSY` in
+   the same way. A display image then has one importing session, and
+   `open_progress` has one answer.
+5. The imported bytes count against `MaxSessionBytes`, and the buffer takes
+   a slot of the buffer table. The service makes no storage for them, but a
+   mapping of them takes GPU addresses, and the session limit shares those
+   out between sessions. A full table or session gives `OS_EBUSY`.
+6. With feature bit 4 the session's progress record is made now, if it has
+   none yet (see "Progress records" below). A failure gives the error of the
+   storage callback.
+7. Import checks what only the storage knows: the token's offset and length
+   must be whole pages (`OS_EINVALPARAMS`), and the token must allow reading
+   and writing (`OS_EPERMISSIONS`). Both checks run before the attach. Then
+   the kernel checks the token itself: its receiver, its secret and whether
+   it was revoked. A failed map releases the attachment again.
+
+A failed import uses up no ID and no slot. A progress record made in step 6
+stays with the session. The buffer keeps the token's export ID and secret
+(`struct GraphicsBufferImport` in `resource_private.h`) while it has storage.
+Retries compare them, the rule of step 4 and `open_progress` find the buffer
+of a display image through them. Collection clears them when it destroys the
+storage, so the secret does not stay in memory.
+
+An imported buffer has no client view. `export_buffer_view` answers
+`OS_ENOTSUPPORTED`, because the client maps the token it was given. Release,
+session close and disconnect let go of the attachment once no job and no
+mapping uses it, as for a created buffer. When the exporter revokes the
+token, the attachment stays: the kernel keeps the pages until the service
+lets go of them, so a job can never reach freed memory.
+
+Imported storage has the CPU cache policy its owner gave it, which the
+service cannot see. A session job does no cache work for it, as for every
+buffer it does not name. `graphics.gr` therefore tells clients to import only
+storage that needs no cache work. Display images on the Raspberry Pi 4 come
+from the device pool, which is uncached. On the Raspberry Pi 5 they get the
+policy of the scaler's DMA context, which has not been checked on a board. A
+list job that names the imported buffer begins a device use of it, which does
+the cache work if any is needed.
+
+`testing/graphics` checks the rules: `graphics-import` (the core and the SHM
+storage, with an exporter in its own security group),
+`graphics-protocol-client-views` (the wire), `graphics-v3d-hardware-storage`
+(the V3D library binds imported storage and a job uses it) and
+`graphics-displaytest-gpu` (the board test program's GPU part).
+`graphics-progress-record` checks the rule of step 4.
+`testing/graphics/import_mutations.py` builds 26 faults and checks that the
+tests see each one. `testing/graphics/progress_mutations.py` covers the rule
+of step 4 together with the progress records.
+
+## Progress records
+
+Stage 2 of `docs/display-render-wait-design.md` (R1 and R2) lets another
+process, the display module, see how far the jobs of a session have come,
+without a message for each job. Stage 5 (R8) wakes a reader that waits on
+the record. The core reports feature
+bit 4 (`GRAPHICS_FEATURE_PROGRESS`) when the storage table has an `Import`
+callback and client view callbacks (`__GraphicsHasProgressRecords` in
+`private.h`). The plain SHM table and the V3D hardware library have both.
+
+### The record
+
+The record is one page of storage from the storage table's `Create`, made
+just before the session's first import (`GraphicsProgressRecordMake` in
+`progress_record.c`). On the Raspberry Pi it is device storage from the GPU's
+DMA context, so every CPU mapping of it is uncached. The service opens CPU
+access on it with `BeginCpu` once and keeps it open for the life of the
+record. Its layout is `GraphicsProgressRecord_t` in
+`ddk/graphics/progress-record.h`, which a reader includes:
+
+| Field | Meaning |
+| --- | --- |
+| `Version` | 1 (`GRAPHICS_PROGRESS_RECORD_VERSION`). |
+| `Changes` | Grows by one after each change of the fields below. The futex word that readers wait on (see "Waking the readers" below). |
+| `State` | `GraphicsProgressOpen`, `GraphicsProgressClosed` or `GraphicsProgressStopped`. |
+| `SessionGeneration` | The generation of the importing session. |
+| `AcceptedThrough` | The request ID of the newest accepted job. |
+| `EndedThrough` | No job at or below it is pending: the request ID just below the lowest pending job, or `AcceptedThrough` when none is pending. Only grows. |
+
+`GraphicsProgressRecordUpdate` stores the values. Admission calls it in
+`__RecordJob`, after `LastSubmissionId` changed and before the submit is
+answered. Progress calls it for every session after collection, next to the
+check of waits, so the record and the waits read the same job table.
+`GraphicsJobsEndedThrough` (`wait.c`) computes `EndedThrough` with the same
+idea of a pending job as `wait_jobs` (`__JobPending`): a job is pending until
+it is Complete, so a job held in Finishing is still pending, and a failed job
+has ended. `wait_jobs` answers `OS_EOK` for a request ID exactly when it is at
+or below `EndedThrough`. Nothing else changes which jobs are pending.
+
+Each changed value is stored with release order, `AcceptedThrough` first,
+and then `Changes` grows by one with release order. An update that changes
+nothing counts no change. The service keeps the last stored values, the
+state and the change count in the session (`struct GraphicsSessionProgress`
+in `resource_private.h`), so it never reads the uncached page back. A smaller
+`EndedThrough` would point at a fault of the core. It is not stored, and it
+is logged once for each record.
+
+### Waking the readers
+
+Stage 5 (R8) lets a reader sleep until a job ends, instead of reading the
+record on a timer. After a counted change in which `EndedThrough` or `State`
+moved, `__CountChange` wakes every futex waiter on `Changes`, after the
+values and `Changes` were stored. That is one wake system call for each
+progress pass that ends a job, and one for `Stopped` and for the final state
+of a closed session. A change of `AcceptedThrough` alone is counted and wakes
+nobody, because no reader waits for a job to be accepted, so a submit costs
+no system call. The end of a record that shows nothing new, as when `Stopped`
+was stored before and no job ended since, wakes nobody either.
+
+The wake uses a shared futex, without `FUTEX_FLAG_PRIVATE`. The kernel finds
+a shared futex by the physical address of its page (`__GetFutexKey` in
+`kernel/sync/futex.c`), so the wake reaches a reader that waits on its own
+read-only mapping. Readers cannot write the record, so the service cannot
+know whether one waits, and always wakes. `OS_ENOENT`, no waiter queued, is
+the normal answer and is not logged. Any other failure is logged once for
+each record (`WakeLog` in `struct GraphicsSessionProgress`) and changes
+nothing else: the record holds the new values, and a waiting reader finds
+them at its own deadline. The wake is the one system call the core makes
+for the record, and it does not block.
+
+The record lives until the session has closed:
+
+1. Live from the first import on. A release of every imported buffer does
+   not end it.
+2. When the service stops (`GraphicsServiceDestroy`), every live record
+   becomes `Stopped` at once, while jobs may still be pending. A retried
+   destroy counts no new change. `Stopped` is final.
+3. When a closing session has no job left and no storage charged
+   (`GraphicsCloseResources`), `GraphicsCloseProgress` stores the final
+   values and `Closed`, or keeps `Stopped` in a stopping service, then
+   revokes every reader token, ends CPU access and destroys the storage. A
+   failed step is tried again on the next collection, and the session stays
+   closing meanwhile.
+
+### open_progress
+
+`GraphicsOpenProgress` (`progress_record.c`, wire operation 22) runs these
+rules in order: the session lookup and its authentication, `OS_ENOTSUPPORTED`
+without bit 4, `OS_EBUSY` for a closing session or a stopping service, then
+`OS_ENOENT` when no session has a live import of the token's export ID or
+when the secret differs. A live import is the one of rule 4 of "Imported
+buffers". The reply is a token from the client view callbacks' `Export` with
+`GraphicsClientViewRead` and the caller's principal as receiver: a token for
+the whole page, for reading only, that only the caller's security group can
+attach. The reply also holds the importing session's generation.
+
+Each record has one reader entry for every session slot of the service
+(`struct GraphicsProgressReader`, `ProgressReaders` in
+`GraphicsResourceStorage`). A reader's entry sits at the index of its own
+session slot, so every reader session gets a token of its own and no session
+can take the place of another. A repeat by the same session returns the
+same token without a new export. The close or disconnect of the reader's
+session revokes its tokens on every record (`GraphicsCloseProgress`), and its
+slot is freed only after every revoke succeeded. The end of a record revokes
+every token for it. A reader keeps mappings it made before a revoke, and the
+kernel keeps the page while they exist.
+
+What it protects and what not: a reader gets its view from the service and
+cannot write it, so no client can hand a reader a record of its own making.
+The import is found by the export ID, and the secret must match, but the
+kernel gives every grant token the same secret today (the TODO in
+`kernel/handles/grants.c`). Until that changes, any session that knows or
+guesses an export ID gets a read-only view of the request IDs and the state
+of the importing session. The record holds nothing else.
+
+`testing/graphics` checks the rules: `graphics-progress-record` (the record
+against `wait_jobs` after every submit and tick, the life of the record and
+of its tokens, `open_progress` and the rule of one live import, with readers
+that attach their tokens in their own security group) and
+`graphics-protocol-client-views` (`open_progress` through the generated code).
+`testing/graphics/progress_mutations.py` builds 29 faults and checks that the
+tests see each one.

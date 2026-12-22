@@ -126,6 +126,24 @@ GraphicsProtocolDisconnected(
     }
 }
 
+oserr_t
+GraphicsProtocolSessionHandleClosed(
+    _In_ gracht_server_t* server,
+    _In_ uuid_t           resourceId)
+{
+    oserr_t status;
+
+    if (g_binding.Server == NULL || g_binding.Server != server) {
+        return OS_ENOENT;
+    }
+    status = GraphicsServiceSessionHandleClosed(g_binding.Service, resourceId);
+
+    // The core ended the client's waits without a reply. This frees the
+    // requests kept for them, also while the session still closes.
+    GraphicsWaitRepliesAnswer();
+    return status;
+}
+
 struct GraphicsService*
 GraphicsProtocolService(
     _In_ const gracht_server_t* server)

@@ -1,7 +1,8 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * What the two files of the SHM storage library share.
- * - storage.c: the storage callbacks, and the creation of plain SHM storage.
+ * - storage.c: the storage callbacks, the creation of plain SHM storage and
+ *   the import of storage from a grant token.
  * - device_storage.c: the creation of storage through a device's DMA
  *   context, for a backend that has one.
  * Both kinds of storage are ordinary SHM and use the same record, so every
@@ -30,8 +31,10 @@ enum GraphicsShmBufferState {
  * One buffer's SHM storage. The mapping and the access session have different
  * lifetimes. Ending CPU access never unmaps the bytes.
  * Handle: The service's attachment. It is mapped for the life of the buffer.
+ *         For imported storage it is the attachment of the token.
  * Access: The service's reusable kernel CPU access session, opened on first use.
- * Size: Size of the buffer in bytes, as given to Create.
+ * Size: Size of the buffer in bytes, as given to Create, or the token length
+ *       for imported storage.
  * Capacity: Size of the SHM storage, Size rounded up to whole pages. A client
  *           view token covers all of it, because CPU mappings cover whole
  *           pages.

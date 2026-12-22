@@ -318,8 +318,11 @@ GraphicsServiceProgress(
     }
 
     // Waits are checked also after an error above. A job that ended still
-    // has a valid answer, and a passed deadline has still passed.
+    // has a valid answer, and a passed deadline has still passed. The
+    // progress record of each session gets the same answer as its waits,
+    // because both read the job table as this pass left it.
     for (i = 0; i < service->Info.MaxSessions; i++) {
+        GraphicsProgressRecordUpdate(service, &service->Sessions[i]);
         GraphicsCheckWaits(service, &service->Sessions[i]);
     }
     return firstError;

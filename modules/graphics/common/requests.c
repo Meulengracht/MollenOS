@@ -1,4 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
+#include <os/convert/grants.h>
+#include <os/syslog.h>
 #include "protocol_private.h"
 
 void
@@ -31,6 +33,56 @@ ctt_graphics_get_device_invocation(
     ctt_graphics_get_device_response(message, status, &response);
 }
 
+/**
+ * @brief Open the session and copy the reference and the token of the
+ * session handle to the wire.
+ * @return OS_EOK, or the first error with nothing written to the outputs.
+ */
+static oserr_t
+__OpenSession(
+    _In_    const struct gracht_message*   message,
+    _In_    uuid_t                         deviceId,
+    _In_    uint32_t                       version,
+    _In_    uint64_t                       features,
+    _Out_   struct ctt_graphicssessionref* sessionOut,
+    _Out_   struct sys_grant_token*        tokenOut)
+{
+    struct GraphicsRequest    request;
+    struct GraphicsSessionRef session;
+    struct sys_grant_token    wireToken;
+    GrantToken_t              token;
+    oserr_t                   status;
+    oserr_t                   closeStatus;
+
+    status = GraphicsRequestBegin(message, &request);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = GraphicsSessionOpen(
+        request.Service, &request.Caller, deviceId, version, features, &session, &token
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A session whose token cannot reach the client would never end with its
+    // client, so it is closed again. A repeated open makes a new session.
+    status = __ToSysGrantToken(&token, &wireToken);
+    if (status != OS_EOK) {
+        ERROR("graphics: the session token of session %u could not be encoded: %u", session.Slot, status);
+        closeStatus = GraphicsSessionClose(request.Service, &request.Caller, &session);
+        if (closeStatus != OS_EOK) {
+            ERROR("graphics: closing session %u after the failed encoding failed: %u", session.Slot, closeStatus);
+        }
+        return status;
+    }
+    sessionOut->DeviceGeneration = session.DeviceGeneration;
+    sessionOut->Slot = session.Slot;
+    sessionOut->Generation = session.Generation;
+    *tokenOut = wireToken;
+    return OS_EOK;
+}
+
 void
 ctt_graphics_open_invocation(
     _In_    struct gracht_message* message,
@@ -38,25 +90,18 @@ ctt_graphics_open_invocation(
     _In_    uint32_t               version,
     _In_    uint64_t               features)
 {
-    struct GraphicsRequest       request;
-    struct GraphicsSessionRef    session;
-    struct ctt_graphicssessionref response = { 0 };
-    oserr_t                      status;
+    struct ctt_graphicssessionref session = { 0 };
+    struct sys_grant_token        token = { 0 };
+    oserr_t                       status;
 
-    status = GraphicsRequestBegin(message, &request);
-    if (status == OS_EOK) {
-        status = GraphicsSessionOpen(
-            request.Service, &request.Caller, deviceId, version, features, &session
-        );
-    }
-    if (status == OS_EOK) {
-        response.DeviceGeneration = session.DeviceGeneration;
-        response.Slot = session.Slot;
-        response.Generation = session.Generation;
-    }
+    TRACE("graphics: open of device %u arrived", deviceId);
+    status = __OpenSession(message, deviceId, version, features, &session, &token);
+    TRACE("graphics: open of device %u answers %u", deviceId, status);
+
     // A failed response send does not undo an open. An identical open recovers
-    // the same session, which also keeps reply loss from exhausting the table.
-    ctt_graphics_open_response(message, status, &response);
+    // the same session and token, which also keeps reply loss from exhausting
+    // the table.
+    ctt_graphics_open_response(message, status, &session, &token);
 }
 
 void

@@ -595,6 +595,10 @@ __RecordJob(
     job->State = GraphicsJobWaiting;
     GraphicsJobAddUses(job);
     session->Resources.LastSubmissionId = request->RequestId;
+
+    // The record shows the job before the client gets the answer, so a
+    // reader never sees a request ID the client knows but the record does not.
+    GraphicsProgressRecordUpdate(service, session);
 }
 
 /**

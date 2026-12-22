@@ -26,8 +26,11 @@
 
 // Lists an output can have at once: the one the hardware shows, one a client
 // gave and the hardware has not taken yet, and the list that turns the output
-// off when the control session ends. apply_state and present refuse a second
-// list from a client with OS_EBUSY, so no other list is ever added.
+// off when the control session ends. apply_state, present and
+// present_rendered refuse a second list from a client with OS_EBUSY, so no
+// other list is ever added. A held present takes the place of the client's
+// list that was not taken yet, and it is dropped before the list that turns
+// the output off is added.
 #define DISPLAY_OUTPUT_LISTS 3U
 
 enum DisplayServiceState {
@@ -39,8 +42,9 @@ enum DisplayServiceState {
 /**
  * Free: The slot holds nothing.
  * Open: The client uses the session.
- * Closing: A close or disconnect could not turn an output off. Only close
- *          resolves the reference. DisplayServiceCollect retries.
+ * Closing: A close, a disconnect or a closed session handle could not turn
+ *          an output off. Only close resolves the reference.
+ *          DisplayServiceCollect retries.
  * Draining: The session ended, but images of it still have storage, because
  *           scanout reads them or the backend could not free them. The
  *           reference no longer resolves, and the slot is not reused.
@@ -72,10 +76,70 @@ enum DisplayImageState {
 };
 
 /**
+ * Whether an image has a shared token (share_image).
+ * DisplayImageNotShared: No shared token exists.
+ * DisplayImageShared: The backend made the token, and any process can attach
+ *                     it until UnshareImage succeeds. The storage is not
+ *                     freed meanwhile.
+ */
+enum DisplayImageShareState {
+    DisplayImageNotShared,
+    DisplayImageShared
+};
+
+/**
+ * The render source of an image (attach_render_source).
+ * DisplayRenderSourceNone: No attach was asked for.
+ * DisplayRenderSourceAttaching: The backend's Attach succeeded, and the
+ *                               module has not reported the result yet.
+ * DisplayRenderSourceReady: The module reported a source. present_rendered
+ *                           reads it.
+ * DisplayRenderSourceFailed: The attach failed, or the source reported
+ *                            another session generation. A new attach may
+ *                            start.
+ */
+enum DisplayRenderSourceState {
+    DisplayRenderSourceNone,
+    DisplayRenderSourceAttaching,
+    DisplayRenderSourceReady,
+    DisplayRenderSourceFailed
+};
+
+/**
+ * Whether the image's one warning of a present shown before its jobs ended
+ * was logged (the deadline rule, R7 of the render wait design).
+ */
+enum DisplayRenderWarning {
+    DisplayRenderNotWarned,
+    DisplayRenderWarned
+};
+
+/**
+ * The render source of one image.
+ * GraphicsDeviceId: The device of the attach. A repeat must name the same.
+ * Source: The module's source while State is Ready, otherwise NULL.
+ * SessionGeneration: The importing session's generation the module reported.
+ *                    Every reading must report the same.
+ */
+struct DisplayRenderSource {
+    enum DisplayRenderSourceState State;
+    uuid_t                        GraphicsDeviceId;
+    void*                         Source;
+    uint64_t                      SessionGeneration;
+    enum DisplayRenderWarning     Warning;
+};
+
+/**
  * One image.
  * CreationId: The ID of the create that made it, for repeated creates.
- * ScanoutUses: Lists of any output that show the image and that the hardware
- *              may still read. The storage is freed only at zero.
+ * ScanoutUses: Lists of any output that show the image or are held to show
+ *              it, and that the hardware may still read. The storage is
+ *              freed only at zero.
+ * Share, SharedToken: The shared token of the image and whether it exists. A
+ *                     repeated share_image answers with the same token, and
+ *                     release revokes it.
+ * Render: The render source. It ends when the storage is freed, because a
+ *         held present of a released image still reads it.
  */
 struct DisplayImageSlot {
     enum DisplayImageState         State;
@@ -84,29 +148,43 @@ struct DisplayImageSlot {
     struct DisplayImageDescription Description;
     struct DisplayImageStorage     Storage;
     uint32_t                       ScanoutUses;
+    enum DisplayImageShareState    Share;
+    GrantToken_t                   SharedToken;
+    struct DisplayRenderSource     Render;
 };
 
 /**
- * The last present of a session, for a repeated request.
+ * The last present of a session, for a repeated request. present and
+ * present_rendered share it.
  * RequestId: Zero until the session presented something.
+ * RenderPoint: The render point of present_rendered, zero for present.
  */
 struct DisplayPresentRecord {
     uint64_t                RequestId;
     uint32_t                Output;
     struct DisplayObjectRef Image;
+    uint64_t                RenderPoint;
 };
 
 /**
  * One session. All tables are allocated with the service.
+ * Version: The contract version the client named in open.
  * Images: MaxImagesPerSession entries of the service's image storage.
  * ImageCount: Entries that are not free.
  * LastCreationId: The largest creation ID of a successful create.
+ * Handle: The session handle the module made at open. A repeated open
+ *         answers with its token, and a closed handle names the session by
+ *         its resource ID. Its token is revoked when the session ends. Only
+ *         an open or closing session has a handle, so the slot's state tells
+ *         whether Handle is valid.
  */
 struct DisplaySessionSlot {
     enum DisplaySessionState    State;
     enum DisplaySessionAccess   Access;
+    uint32_t                    Version;
     uint64_t                    Generation;
     struct DisplayCaller        Caller;
+    struct DisplaySessionHandle Handle;
     uint64_t                    LastCreationId;
     struct DisplayPresentRecord LastPresent;
     struct DisplayImageSlot*    Images;
@@ -114,20 +192,31 @@ struct DisplaySessionSlot {
 };
 
 /**
+ * WaitingRender: A held present. The backend does not have it yet, and it
+ *                has no sequence yet. It is always the newest list of its
+ *                output.
  * Pending: Given to the hardware, not taken yet.
  * Active: The hardware took it. It is the oldest list of the output.
  */
 enum DisplayListState {
+    DisplayListWaitingRender,
     DisplayListPending,
     DisplayListActive
 };
 
 /**
- * One list given to the hardware.
+ * One list of an output.
+ * Sequence: Zero while the list is held. Set when the backend gets it.
  * Session and Image: The image the list shows, and its session. Both are
  *                    NULL for a list that turns the output off.
  * ModeIndex and Mode: The mode of the list. Zero for a list that turns the
  *                     output off.
+ * RenderPoint: For a held list, the request ID of the graphics job it waits
+ *              for. Zero otherwise.
+ * Deadline: For a held list, the time after which it is shown anyway. Zero
+ *           until DisplayServiceRenderProgress first saw the list.
+ * Changes: For a held list, the Changes value of the last reading of the
+ *          image's render source.
  */
 struct DisplayList {
     enum DisplayListState      State;
@@ -136,6 +225,9 @@ struct DisplayList {
     struct DisplayImageSlot*   Image;
     uint32_t                   ModeIndex;
     struct DisplayMode         Mode;
+    uint64_t                   RenderPoint;
+    uint64_t                   Deadline;
+    uint32_t                   Changes;
 };
 
 /**
@@ -156,15 +248,16 @@ struct DisplayOutputSlot {
  *                       Zero after the last value, which stops new images.
  */
 struct DisplayService {
-    enum DisplayServiceState   State;
-    struct DisplayDeviceInfo   Info;
-    struct DisplayBackend      Backend;
-    struct DisplayControlCheck Control;
-    struct DisplayEventOps     Events;
-    struct DisplaySessionSlot* Sessions;
-    struct DisplayImageSlot*   ImageStorage;
-    struct DisplayOutputSlot*  Outputs;
-    uint64_t                   NextObjectGeneration;
+    enum DisplayServiceState       State;
+    struct DisplayDeviceInfo       Info;
+    struct DisplayBackend          Backend;
+    struct DisplayControlCheck     Control;
+    struct DisplaySessionHandleOps SessionHandles;
+    struct DisplayEventOps         Events;
+    struct DisplaySessionSlot*     Sessions;
+    struct DisplayImageSlot*       ImageStorage;
+    struct DisplayOutputSlot*      Outputs;
+    uint64_t                       NextObjectGeneration;
 };
 
 /**
@@ -194,9 +287,10 @@ DisplayFindControlSession(
 
 /**
  * @brief Ends a session: turns off the outputs that show its images, then
- * releases its images.
+ * releases its images and revokes the token of its session handle.
  * @return OS_EOK, or the backend error of turning an output off. The
- *         session is closing then, and nothing else changed.
+ *         session is closing then, and nothing else changed. A failed
+ *         revoke is logged, and the session ends all the same.
  */
 oserr_t
 DisplayCloseSessionSlot(
@@ -248,9 +342,9 @@ DisplayCheckImageForMode(
     _In_ const struct DisplayMode*      mode);
 
 /**
- * @brief Drops the client's reference of an image. Frees the storage when
- * scanout does not read it. A failed free is logged and left for
- * DisplayServiceCollect.
+ * @brief Drops the client's reference of an image. Revokes its shared token,
+ * and frees the storage when scanout does not read it. A failed revoke or
+ * free is logged and left for DisplayServiceCollect.
  */
 void
 DisplayReleaseImageSlot(
@@ -276,8 +370,9 @@ DisplayImageUseEnd(
     _In_ struct DisplayImageSlot*   image);
 
 /**
- * @brief Frees the storage of released images that scanout no longer reads,
- * and frees a draining session whose images are all gone.
+ * @brief Revokes the shared tokens of released images where an earlier
+ * revoke failed, frees the storage of released images that scanout no
+ * longer reads, and frees a draining session whose images are all gone.
  * @return OS_EOK or the first error of the backend.
  */
 oserr_t
@@ -286,14 +381,110 @@ DisplayCollectImages(
     _In_ struct DisplaySessionSlot* session);
 
 /**
- * @brief Gives the hardware a list that turns off every output whose newest
- * list shows an image of the session.
+ * @brief Drops the held presents of the session first, then gives the
+ * hardware a list that turns off every output whose newest list shows an
+ * image of the session.
  * @return OS_EOK or the first backend error. Outputs turned off before the
- *         error keep their new list.
+ *         error keep their new list. Held presents are dropped either way.
  */
 oserr_t
 DisplayTurnOffSessionOutputs(
     _In_ struct DisplayService*     service,
     _In_ struct DisplaySessionSlot* session);
+
+/**
+ * @brief Answers a present whose request ID is not above the last one of
+ * the session. present and present_rendered share it.
+ * @return OS_EOK for a repeat of the last present, OS_EPROTOCOL for a repeat
+ *         with other values, or OS_ENOENT for an older ID.
+ */
+oserr_t
+DisplayRepeatPresent(
+    _In_ const struct DisplaySessionSlot* session,
+    _In_ uint32_t                         output,
+    _In_ const struct DisplayObjectRef*   image,
+    _In_ uint64_t                         requestId,
+    _In_ uint64_t                         renderPoint);
+
+/**
+ * @brief The checks of a new present that present and present_rendered
+ * share: the output, the image, no list of the output waiting, and an image
+ * that fits the mode the output shows.
+ * @param listOut Receives the list that shows the image in that mode. Its
+ *                state, sequence and render fields are not set.
+ * @return OS_EOK or an error as present in display.gr.
+ */
+oserr_t
+DisplayPresentCheck(
+    _In_  struct DisplayService*         service,
+    _In_  struct DisplaySessionSlot*     session,
+    _In_  uint32_t                       output,
+    _In_  const struct DisplayObjectRef* imageRef,
+    _Out_ struct DisplayList*            listOut);
+
+/**
+ * @brief Gives a checked list to the backend's Present, records it as the
+ * newest of the output, and records the present in the session.
+ * @return OS_EOK or the backend error (logged). Nothing changes on failure.
+ */
+oserr_t
+DisplayPresentGive(
+    _In_ struct DisplayService*         service,
+    _In_ uint32_t                       output,
+    _In_ struct DisplayList*            list,
+    _In_ const struct DisplayObjectRef* imageRef,
+    _In_ uint64_t                       requestId,
+    _In_ uint64_t                       renderPoint);
+
+/**
+ * @brief Records a checked list as a held present of the output, and the
+ * present in the session. The image counts one more use at once.
+ */
+void
+DisplayPresentHold(
+    _In_ struct DisplayService*         service,
+    _In_ uint32_t                       output,
+    _In_ const struct DisplayList*      list,
+    _In_ const struct DisplayObjectRef* imageRef,
+    _In_ uint64_t                       requestId,
+    _In_ uint64_t                       renderPoint,
+    _In_ uint32_t                       changes);
+
+/**
+ * @brief The held present of an output, or NULL when it has none.
+ */
+struct DisplayList*
+DisplayHeldList(
+    _In_ struct DisplayOutputSlot* output);
+
+/**
+ * @brief Gives the held present of an output to the backend's Present with
+ * the next sequence. A present the backend refuses is dropped as in
+ * DisplayDropHeldList.
+ * @return OS_EOK, or the backend error (logged).
+ */
+oserr_t
+DisplayGiveHeldList(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output);
+
+/**
+ * @brief Removes the held present of an output and ends its image use. That
+ * sends released to an open session when no other list shows the image, or
+ * frees the storage of a released image.
+ */
+void
+DisplayDropHeldList(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output);
+
+/**
+ * @brief Ends the render source of an image that is freed: calls the
+ * backend's Destroy for a ready source and clears the state.
+ */
+void
+DisplayRenderSourceEnd(
+    _In_ struct DisplayService*   service,
+    _In_ struct DisplayImageSlot* image);
 
 #endif //!__DISPLAY_PRIVATE_H__

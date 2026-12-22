@@ -2,6 +2,7 @@
 #include "private.h"
 #include <os/grants.h>
 #include <os/memory.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
 /**
@@ -235,6 +236,71 @@ __RevokeClientView(
     return OSGrantTokenRevoke(token->ControlHandleID);
 }
 
+/**
+ * @brief Attach and map the storage of another process from a grant token.
+ * The record is the same as for storage this library creates, so every
+ * other callback works on it. Destroy releases the attachment, which leaves
+ * the other process's storage alone. The token must cover whole pages: CPU
+ * mappings and device mappings cover whole pages, and a page partly outside
+ * the token could not be mapped at all. The service maps the storage for
+ * reading and writing, as it does with its own, so it can begin CPU access
+ * and the device can be mapped in both directions. The core has checked the
+ * resource type and the length against its limits.
+ * @return OS_EOK, OS_EINVALPARAMS for an offset or a length that is not whole
+ *         pages, OS_EPERMISSIONS for a token without read and write access,
+ *         OS_EOOM, or the error of SHMAttachToken or SHMMap.
+ */
+static oserr_t
+__Import(
+    _In_    void*               device,
+    _In_    const GrantToken_t* token,
+    _Out_   void**              storageOut)
+{
+    struct GraphicsShmBuffer* buffer;
+    size_t                    pageSize = MemoryPageSize();
+    unsigned int              scope = GrantTokenScopeRead | GrantTokenScopeWrite;
+    oserr_t                   status;
+    oserr_t                   undo;
+
+    (void)device;
+    if ((token->Options.Data.SHM.Offset % pageSize) != 0 || (token->Options.Data.SHM.Length % pageSize) != 0) {
+        return OS_EINVALPARAMS;
+    }
+    if (((unsigned int)token->Options.Scope & scope) != scope) {
+        return OS_EPERMISSIONS;
+    }
+    status = GraphicsShmBufferAllocate(token->Options.Data.SHM.Length, &buffer);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Offsets of a token attachment count from the start of the token, so
+    // the mapping starts at zero and covers the whole token.
+    status = SHMAttachToken(token, &buffer->Handle);
+    if (status != OS_EOK) {
+        ERROR("graphics-shm: attaching the token of export %u failed (%u)",
+              (uint32_t)token->ExportGlobalHandleID, status);
+        free(buffer);
+        return status;
+    }
+    status = SHMMap(&buffer->Handle, 0, buffer->Capacity, SHM_ACCESS_READ | SHM_ACCESS_WRITE);
+    if (status != OS_EOK) {
+        ERROR("graphics-shm: mapping %zu bytes of the token of export %u failed (%u)",
+              buffer->Capacity, (uint32_t)token->ExportGlobalHandleID, status);
+        undo = SHMRelease(&buffer->Handle);
+        if (undo != OS_EOK) {
+            // The attachment stays until the process ends. Nothing refers to
+            // it any more, so it holds the pages and nothing else.
+            ERROR("graphics-shm: releasing the attachment of export %u after a failed map failed (%u)",
+                  (uint32_t)token->ExportGlobalHandleID, undo);
+        }
+        free(buffer);
+        return status;
+    }
+    *storageOut = buffer;
+    return OS_EOK;
+}
+
 static const struct GraphicsClientViewOps g_shmClientViews = {
     .Export = __ExportClientView,
     .Revoke = __RevokeClientView
@@ -250,7 +316,8 @@ static const struct GraphicsStorageOps g_shmStorage = {
     // not see the CPU cache gets its bytes only through the cache work of a
     // device use, which waits for the client's CPU access to end. So the
     // client's views need the access calls.
-    .ClientViewAccessCalls = GraphicsClientViewAccessCallsNeeded
+    .ClientViewAccessCalls = GraphicsClientViewAccessCallsNeeded,
+    .Import = __Import
 };
 
 const struct GraphicsStorageOps*

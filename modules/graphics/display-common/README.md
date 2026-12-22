@@ -5,9 +5,15 @@ display-common serves the display contract
 device. It holds the sessions, the outputs and their modes, the images, the
 checks of a state, and the lists given to the hardware. It has no hardware
 code. A display module links it and supplies a backend: the calls that reach
-the hardware, and the reports that come back from it. No module links it yet.
+the hardware, and the reports that come back from it. `bcm-display` is the
+first module that links it.
 The design is in [the display driver design](../../../docs/display-driver-design.md),
-sections 6, 8 and 12 (mechanisms N5 and N6).
+sections 6, 8 and 12 (mechanisms N5 and N6). The wait on rendering is in
+[the render wait design](../../../docs/display-render-wait-design.md)
+(mechanisms R4 to R7). The session handle, which ends the session of a client
+that is gone, is in
+[the session end design](../../../docs/display-session-end-design.md)
+(mechanisms E2 and E3).
 
 It is the display side of the split the graphics modules use: a common part
 with no hardware (this library, like `modules/graphics/common`), hardware
@@ -18,14 +24,15 @@ libraries, and a module that links them.
 | File | What it holds |
 | --- | --- |
 | `include/display/types.h` | The native forms of the contract's values, and the limits (`DISPLAY_MAX_*`). |
-| `include/display/backend.h` | The backend calls, the control check and the event senders. |
-| `include/display/service.h` | The calls of the service, one for each contract call, and the two backend reports. |
+| `include/display/backend.h` | The backend calls, the render source calls, the session handle calls, the control check and the event senders. |
+| `include/display/service.h` | The calls of the service, one for each contract call, and the reports of the backend and the module's worker. |
 | `include/display/protocol.h` | Attaching the contract to a Gracht server, the disconnect callback and the Vali authentication. |
 | `private.h` | The tables of sessions, images and outputs. |
-| `service.c` | Creating and destroying the service, disconnects, and retrying work that failed. |
-| `session.c` | Opening, finding and closing sessions, and the one control session. |
-| `image.c` | Creating and releasing images, the checks of an image description, and the count of lists that show an image. |
-| `state.c` | Output and mode queries, `check_state`, `apply_state`, `present`, and the reports of the backend. |
+| `service.c` | Creating and destroying the service, disconnects, closed session handles, and retrying work that failed. |
+| `session.c` | Opening, finding and closing sessions, the one control session, and the session handle of each session. |
+| `image.c` | Creating, sharing and releasing images, the checks of an image description, and the count of lists that show an image. |
+| `state.c` | Output and mode queries, `check_state`, `apply_state`, `present`, the lists of each output (held presents included), and the reports of the backend. |
+| `render.c` | `attach_render_source`, `present_rendered`, and the reports that finish them: the module's report of an attach, and the worker's check of held presents. |
 | `protocol.c` | The binding to the server, authentication, the capability control check and the event senders. |
 | `requests.c` | The Gracht handlers. They copy the wire values and call the service. |
 
@@ -39,35 +46,73 @@ display-common takes no lock.
    (`DISPLAY_FORMAT_BIT`), `StrideAlignment` the stride alignment of the
    scaler.
 2. Create the service with `DisplayServiceCreate`, giving it the backend,
-   the control check (`DisplayCapabilityControlCheck()`) and
-   `DisplayProtocolEvents()`.
+   the control check (`DisplayCapabilityControlCheck()`), the session handle
+   calls and `DisplayProtocolEvents()`.
 3. Attach the contract with `DisplayProtocolAttach` and
    `DisplayAuthenticateVali`, and set `DisplayProtocolDisconnected` as the
    server's disconnect callback.
 4. When the hardware takes a list (the frame interrupt), call
    `DisplayServiceListTaken` with the list's sequence and the frame time.
    When a monitor is plugged in or out, call `DisplayServiceOutputChanged`.
-5. After backend progress, call `DisplayServiceCollect` to retry work that
+5. A module with render source calls also calls
+   `DisplayServiceRenderProgress` with the monotonic time from its worker,
+   before `DisplayServiceCollect`. When `PresentHeld` is called, it wakes
+   the worker. While `DisplayServiceRenderWaiting` answers true, the worker
+   keeps a timer and calls it again. When an attach that `Attach` started
+   has ended, it calls `DisplayServiceRenderSourceDone` on the executor.
+6. When the kernel reports the resource ID of a closed session handle
+   (`OSHandleReadCleanup`), call `DisplayServiceSessionHandleClosed` with it
+   on the executor.
+7. After backend progress, call `DisplayServiceCollect` to retry work that
    failed before.
-6. At the end, `DisplayProtocolDetach`, then `DisplayServiceDestroy` until it
+8. At the end, `DisplayProtocolDetach`, then `DisplayServiceDestroy` until it
    stops answering `OS_EBUSY`.
 
 ## The backend
 
-`struct DisplayBackendOps` in `backend.h` has six calls:
+`struct DisplayBackendOps` in `backend.h` has eight calls:
 
 - `DescribeOutput` and `DescribeMode` answer from the backend's own state.
   They never touch the hardware, because `check_state` uses them.
 - `CreateImage` makes storage the scaler can read, of at least the size
   display-common asks for, and a grant token for it that only the caller
   may attach. `DestroyImage` revokes the token and frees the storage.
-  display-common calls it only when scanout no longer reads the storage.
+  display-common calls it only when scanout no longer reads the storage and
+  the shared token of the image is revoked.
+- `ShareImage` makes a second grant token for the storage of an image, for
+  reading and writing, that any process can attach (receiver Any during
+  bring-up, Q14 of the display driver design). The graphics service imports
+  it, so the GPU can render into the image. `UnshareImage` revokes it.
+  display-common keeps the token and asks for at most one per image.
 - `Apply` gives the hardware a new list for an output: a mode and one image,
   or nothing to turn the output off. `Present` gives a new list that shows
   another image in the mode the output has.
 
 Each list has a sequence number, which grows by one for each list of an
 output. The backend reports the sequence of the list the hardware took.
+
+`struct DisplayBackend` also has `RenderSources`, the render source calls
+(`struct DisplayRenderSourceOps`). They are optional. A backend without
+them has no feature bit 0, and `attach_render_source` and
+`present_rendered` answer `OS_ENOTSUPPORTED`. A backend with them must set
+all four:
+
+- `Attach` records that an image should get a render source: the progress
+  record of the graphics session that imported the image's shared token. It
+  gets the image's key, the graphics device and the shared token, and must
+  not wait. The module does the work that waits outside the executor (find
+  the graphics driver, `open_progress`, attach and map the record) and then
+  reports the result with `DisplayServiceRenderSourceDone`.
+- `Read` gives the current values of a source: the change count, the state,
+  the generation of the importing session, `AcceptedThrough` and
+  `EndedThrough`. It reads mapped memory and does not wait.
+- `Destroy` unmaps a source. display-common calls it once for each source,
+  when the image's storage is freed, when the source failed, or at once for
+  a report about an image that is gone.
+- `PresentHeld` tells the module that `present_rendered` held a present.
+  Nothing else tells the module of it, and the first check of a held present
+  is the one that starts its deadline, so the module wakes its worker. It
+  must not wait. bcm-display added it in stage 4 of the render wait design.
 
 The control check (`struct DisplayControlCheck`) decides who may open a
 control session. The module supplies it. Its answer is the answer to
@@ -77,8 +122,52 @@ control session. The module supplies it. Its answer is the answer to
 `OS_EPERMISSIONS` to any other caller. `DisplayAuthenticateVali` puts the
 capabilities the kernel reported for the sender into
 `DisplayCaller.Capabilities`. The check trusts that field, so a module that
-uses the check must also authenticate with `DisplayAuthenticateVali`. No
-manifest gives the capability yet.
+uses the check must also authenticate with `DisplayAuthenticateVali`. The
+manifest of the display board test (`testing/target/displaytest`) gives the
+capability.
+
+## The session handle
+
+Every session is tied to a handle that its client holds, so the session
+ends when the client is gone (`docs/display-session-end-design.md`). The
+module supplies the calls (`struct DisplaySessionHandleOps`), as
+display-common makes no OS call itself. `DisplayServiceCreate` refuses a
+service without both:
+
+- `Create` makes a resource of the module's registration with the kernel's
+  handle service, a single-use grant token of it that only the caller's
+  security group can import, and closes the module's own first reference.
+  The token then holds the resource until the client imports it.
+- `Revoke` revokes the token. A token the client never imported lets go of
+  the resource. A token the client imported is used up, and the revoke
+  frees only the token: the client's handle stays.
+
+The rules:
+
+- A new session gets its handle at `open`, after every check, so a refused
+  open makes none. A failed `Create` fails the open, is logged, and leaves no
+  session. The session slot keeps the resource ID and the token.
+- The reply of `open` carries the token. A repeated open returns the same
+  session and the same token. The module closed its own reference of the
+  resource at the first open, so it cannot make a second token. A client
+  that lost the reply imports the token then. For a client that imported it
+  already, a second import fails with `OS_ECANCELLED` and its handle stays.
+- A token that cannot be encoded for the reply closes its session again
+  (`requests.c`), as that session would never end with its client.
+- The token is revoked once, when the session ends: `close`, a disconnect,
+  a closed handle and the end of the service. A session that stays closing
+  keeps its token until the close succeeds. A failed revoke is logged, and
+  the kernel disables the token when the module's process ends.
+- When the client closes the handle, or its process ends, the kernel
+  reports the resource ID to the module, and the module calls
+  `DisplayServiceSessionHandleClosed`. It ends the open or closing session
+  with that ID as `DisplayServiceDisconnect` ends one: held presents are
+  dropped, the outputs go off, the images are released, the token is
+  revoked, and the client gets no event. A closing session tries again to
+  turn its outputs off and stays closing when that fails. An ID that no open
+  or closing session has answers `OS_ENOENT` and logs nothing: a client that
+  closed its session before its handle is the normal case, and so is the ID
+  of a token that `close` revoked before the client imported it.
 
 ## Rules display-common keeps
 
@@ -109,15 +198,88 @@ manifest gives the capability yet.
   `DisplayServiceCollect` after a disconnect, tries again.
 - A session that ended while scanout still reads its images keeps its slot
   until the storage is freed.
+- `share_image` gives each image one shared token, and a repeat gives the
+  same token. Only a control session may ask. `release_image`, `close` and a
+  disconnect revoke the token at once, also while scanout still reads the
+  image. A revoke that fails is logged, and `DisplayServiceCollect` tries
+  again. The storage is never freed while its shared token works.
 
-Waiting for rendering before an image is shown (mechanism N15) is not part
-of version 1. A later version adds it, with a feature bit in
-`DisplayDeviceInfo.Features` and a higher version in `open`.
+`share_image` (operation 14) is stage 1 of the render wait design. It is
+part of version 1 and needs no feature bit, because every display-common
+service has it: `DisplayServiceCreate` refuses a backend without
+`ShareImage` and `UnshareImage`.
+
+## Versions and the wait on rendering
+
+`open` accepts every version from 1 (`DISPLAY_FIRST_VERSION`) to 3
+(`DISPLAY_COMMON_VERSION`), and `get_device` reports 3 as `CommonVersion`.
+Version 3 adds the token of the session handle to the reply of `open`. The
+reply has it for every version, so a client must be built with the contract
+of version 3 to read the reply.
+The session keeps the version its client named. A repeated open with another
+version answers `OS_EPROTOCOL`, as one with other flags does. Version 1
+clients work as before. Only a session of version 2 may call
+`attach_render_source` (15) and `present_rendered` (16), and only such a
+session can get the event `render_source_ready` (17). A session of version 1
+gets `OS_ENOTSUPPORTED` from both calls. Bit 0 of `Features`
+(`DISPLAY_FEATURE_RENDER_WAIT`) is set when the backend has render source
+calls. Without it both calls answer `OS_ENOTSUPPORTED` in every session. A
+module leaves `Features` zero: `DisplayServiceCreate` refuses another value.
+
+The rules (stage 3 of the render wait design):
+
+- An image gets a render source with `attach_render_source`, after
+  `share_image`. Only a control session may ask, and the image must have its
+  shared token. The call starts `Attach` and answers. The result comes as
+  `render_source_ready`. A repeat for the same device while the attach runs
+  or after it succeeded answers `OS_EOK` and starts nothing. Another device
+  answers `OS_EPROTOCOL`. After a failed attach the image can be attached
+  again.
+- `present_rendered` reads the source in the request: one call of `Read`, no
+  system call. Render point zero shows the image as `present` does and needs
+  no source. A point at or below `EndedThrough` is shown at once. A point
+  above `AcceptedThrough` answers `OS_EINVALPARAMS`. A session state other
+  than Open (Closed, Stopped or unknown) shows the image at once, as its
+  jobs may never end. Otherwise the present is held and answered, and the
+  module hears of it through `PresentHeld`.
+- No request waits. A held present is a list in the state
+  `DisplayListWaitingRender`. It counts as the output's list that was not
+  taken yet, so `present`, `present_rendered` and `apply_state` on the output
+  answer `OS_EBUSY` meanwhile. Its image counts one more use at once, so
+  `release_image` does not free the storage. It has no sequence: it gets the
+  next one only when it is given to the backend, so the sequences keep no
+  gap. `DisplayServiceListTaken` never matches it. A repeat of the held
+  present answers `OS_EOK`.
+- `DisplayServiceRenderProgress(now)` checks every held present. It gives it
+  to the backend's `Present` when `EndedThrough` reached the point, when the
+  state is not Open, or when 2 seconds (`DISPLAY_RENDER_DEADLINE_NS`) passed
+  since the first call that saw it. display-common learns the time only
+  there, so the deadline counts from that call. A present shown before its
+  jobs ended logs one warning for each image.
+- A source whose reading names another session generation than the attach
+  reported is broken. It is logged, every held present of the image is given
+  at once, the source is destroyed, and the image has no source until a new
+  attach.
+- A held present that the backend refuses is dropped and logged. The image
+  use ends, which sends `released` when no other list shows the image.
+- `close`, a disconnect and the end of the service drop the session's held
+  presents first, before any list that turns an output off. They never reach
+  the backend.
+- A held present of an image the client released is shown when ready, gets
+  no `presented`, and keeps the storage and the source until a later list is
+  taken.
+- `DisplayServiceRenderWaiting` tells the worker whether a present is held,
+  the earliest deadline (zero for a present no check has seen yet) and the
+  source and change count of that present. A later stage (R8) waits on the
+  record's change count with it.
 
 ## Tests
 
 The host tests are in `testing/graphics/display`. They build this library,
 the real Gracht runtime and the generated code of the contract, with a test
 backend, and call the service through the generated client code over
-sockets. BUILDING.md describes the runs under "Display contract and
-display-common".
+sockets. `display-renders` covers the wait on rendering with a fake render
+source in the test backend. `display-handles` covers the session handle with
+the fake handles of `handles.c`, which answer as the kernel's handle service
+does. BUILDING.md describes the runs under "Display contract and
+display-common" and "Display session handles".

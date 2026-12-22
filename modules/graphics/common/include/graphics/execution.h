@@ -80,6 +80,19 @@ enum GraphicsClientViewAccessCalls {
  * ClientViewAccessCalls tells clients whether their views need CPU access
  * calls, see enum GraphicsClientViewAccessCalls. It matters only together with
  * ClientViews.
+ *
+ * Import is optional. It attaches storage that another process made and
+ * shared through a grant token, such as a display image, and returns a
+ * storage object that every other callback of the table accepts, Bind of the
+ * memory callbacks included. Destroy lets go of the attachment, and the
+ * other process keeps its storage. The core has checked that the token is an
+ * SHM token with a length from 1 to MaxBufferBytes. Import checks what only
+ * the storage knows, such as whole pages, and leaves nothing behind on
+ * failure. Success fills storageOut with the storage object. The buffer's
+ * size is the token length. The storage is not zeroed: it holds what the
+ * other process wrote. Without Import the
+ * core answers import requests with OS_ENOTSUPPORTED and reports no feature
+ * bit 5 (GRAPHICS_FEATURE_IMPORT).
  */
 struct GraphicsStorageOps {
     oserr_t (*Create)(
@@ -101,6 +114,10 @@ struct GraphicsStorageOps {
         _InOut_ void* storage);
     const struct GraphicsClientViewOps* ClientViews;
     enum GraphicsClientViewAccessCalls  ClientViewAccessCalls;
+    oserr_t (*Import)(
+        _In_    void*               device,
+        _In_    const GrantToken_t* token,
+        _Out_   void**              storageOut);
 };
 
 /**

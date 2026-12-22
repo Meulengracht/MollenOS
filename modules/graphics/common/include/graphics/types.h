@@ -21,7 +21,7 @@
 
 #include <os/osdefs.h>
 
-#define GRAPHICS_COMMON_VERSION 1U
+#define GRAPHICS_COMMON_VERSION 2U
 #define GRAPHICS_MAX_SESSIONS 64U
 #define GRAPHICS_MAX_CONTEXTS 64U
 // Mesa's V3D driver makes one buffer for every texture, shader and piece of a
@@ -46,6 +46,15 @@
 // sake of the CPU cache. The storage states it, see enum
 // GraphicsClientViewAccessCalls in execution.h.
 #define GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME UINT64_C(8)
+// The service keeps a progress record for each session that imports a buffer,
+// and another session can get a read-only token for it (open_progress). It
+// comes with bit 5 when the storage table also has client view callbacks,
+// which make the record's token (see graphics/progress_record.h).
+#define GRAPHICS_FEATURE_PROGRESS UINT64_C(16)
+// A client can import storage that another process shared through a grant
+// token as a buffer of its session (import_buffer). The storage table states
+// it with its Import callback, see execution.h.
+#define GRAPHICS_FEATURE_IMPORT UINT64_C(32)
 
 enum GraphicsBackendKind {
     GraphicsBackendTest = 1,

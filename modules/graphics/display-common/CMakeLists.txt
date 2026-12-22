@@ -21,6 +21,7 @@ add_library(display-common STATIC
     session.c
     image.c
     state.c
+    render.c
     protocol.c
     requests.c
     ${DISPLAY_SERVER_SOURCES}
