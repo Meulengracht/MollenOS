@@ -37,15 +37,23 @@ CRTDECL(const uintptr_t*, __crt_base_libraries(void));
 
 char** __crt_argv(int* argcOut) {
     char** argv = NULL;
+    char*  line;
     int    argc = 0;
 
     if (__crt_cmdline() != NULL && strlen(__crt_cmdline()) != 0) {
-        argc = __crt_parse_cmdline(__crt_cmdline(), NULL);
-        argv = (char**)calloc(sizeof(char*), argc + 1);
-        if (argv == NULL) {
+        line = strdup(__crt_cmdline());
+        if (line == NULL) {
             return NULL;
         }
-        __crt_parse_cmdline(__crt_cmdline(), argv);
+
+        argc = __crt_parse_cmdline(line, NULL);
+        argv = (char**)calloc(sizeof(char*), argc + 1);
+        if (argv == NULL) {
+            free(line);
+            return NULL;
+        }
+
+        __crt_parse_cmdline(line, argv);
     }
 
     *argcOut = argc;
