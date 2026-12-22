@@ -14,74 +14,85 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * RP1 device list: RP1-specific block discovery and hooks on top of the
- * shared platform controller host (modules/platform/common/controller-host.c).
+ * The RP1 driver: the RP1 block table, its setup hooks and chip functions
+ * for the shared platform controller host
+ * (modules/platform/common/controller-host.c), and the module itself
+ * (PLATFORM_CONTROLLER_MODULE). The register work is in clocks.c and gpio.c.
  *
- * deviced registers each RP1 block as a device of its own. The driver reads
- * the node of the device and picks the kind of block by its compatible
- * (g_blockTypes). A node whose compatible names no known kind is refused.
- * Today the only kind is the clock block, "raspberrypi,rp1-clocks".
+ * deviced registers each RP1 block as a device of its own. The host picks
+ * the kind of block by the compatible list deviced sends with the device
+ * (g_blockTypes). A device whose compatibles name no known kind is refused.
+ * The clock block reads its node for the rates the tree assigns.
+ * The kinds are the clock block, "raspberrypi,rp1-clocks", and the GPIO and
+ * pin block, "raspberrypi,rp1-gpio".
  *
  * The shared host manages the device list, the two-lock serving boundary,
  * setup and teardown order, protocol registration, and controller enable or
- * disable calls. There is no DeviceStart because a clock block does no DMA.
+ * disable calls. Its contract adapters take the clock, GPIO and pin requests
+ * of deviced and call the chip functions of a block's tables under the
+ * host's service lock. There is no DeviceStart because neither block does
+ * DMA.
  */
 
-#include <controller-host.h>
-#include <ddk/devices/controller.h>
+#include <controller-module.h>
+#include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
-#include <string.h>
 
-#include <ctt_clock_service_server.h>
-#include <ctt_gpio_service_server.h>
-#include <ctt_pins_service_server.h>
-
-#include "device.h"
+#include "clocks.h"
+#include "gpio.h"
 #include "registers.h"
 
 /**
- * @brief The kinds of RP1 block the driver serves, as indexes into
- * g_blockTypes.
+ * @brief The kinds of RP1 block the driver serves.
  */
 enum __Rp1BlockKind {
     __Rp1BlockClocks,
-    __Rp1BlockGpio,
-    __Rp1BlockKindCount
+    __Rp1BlockGpio
 };
 
-struct __Rp1State;
+// Reads the resources of a block. Every block of the driver lives inside
+// RP1, so its parent must be the RP1 PCI device. The register offsets of
+// clocks.c and gpio.c are only right there.
+static oserr_t
+__ReadResources(
+    _In_  PlatformControllerDevice_t* device,
+    _Out_ struct DeviceResources*     resources)
+{
+    oserr_t oserr;
 
-/**
- * @brief What differs between the kinds of RP1 block.
- * Compatible selects the kind. ControllerKinds and Protocol are assigned on
- * the host device record once matched.
- */
-struct __Rp1BlockType {
-    enum __Rp1BlockKind Kind;
-    const char*         Compatible;
-    uint32_t            ControllerKinds;
-    gracht_protocol_t*  Protocols[2];
-    uint32_t            ProtocolCount;
-    oserr_t           (*Describe)(PlatformControllerDevice_t* device, struct __Rp1State* state, const DeviceFirmwareNode_t* node);
-    oserr_t           (*SelectRanges)(PlatformControllerDevice_t* device, struct __Rp1State* state, const struct DeviceResources* resources);
-    void              (*Check)(PlatformControllerDevice_t* device, struct __Rp1State* state);
-    oserr_t           (*Restore)(struct __Rp1State* state);
-};
+    oserr = DeviceGetResources(device->DeviceId, resources);
+    if (oserr != OS_EOK) {
+        ERROR("RP1 %u: reading the device resources failed: %u", device->DeviceId, oserr);
+        return oserr;
+    }
 
-/**
- * @brief Per-device state stored in PlatformControllerDevice_t.State.
- * Type is NULL until the firmware node matches a known block kind.
- */
-struct __Rp1State {
-    const struct __Rp1BlockType* Type;
-    union {
-        Rp1ClockBlock_t Clocks;
-        Rp1GpioBlock_t  Gpio;
-    } Block;
-};
+    if (resources->ParentPci.VendorId != RP1_PCI_VENDOR_ID || resources->ParentPci.ProductId != RP1_PCI_DEVICE_ID) {
+        ERROR("RP1 %u: the parent PCI device is %04x:%04x, the driver needs RP1 (%04x:%04x)",
+              device->DeviceId, resources->ParentPci.VendorId, resources->ParentPci.ProductId,
+              RP1_PCI_VENDOR_ID, RP1_PCI_DEVICE_ID);
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
 
-static PlatformControllerHost_t g_host;
+// Reads the firmware node of a block, for the properties its Describe
+// needs. The block type was found from the description deviced sent with
+// register_device, without the node.
+static oserr_t
+__ReadNode(
+    _In_  PlatformControllerDevice_t* device,
+    _Out_ DeviceFirmwareNode_t*       node)
+{
+    oserr_t oserr;
+
+    oserr = DeviceFirmwareNodeRead(device->DeviceId, node);
+    if (oserr != OS_EOK) {
+        ERROR("RP1 %u: reading the firmware node failed: %u", device->DeviceId, oserr);
+        return oserr;
+    }
+    return OS_EOK;
+}
 
 /////////////////////////////////////////////////////////////////////////////
 // The clock block.
@@ -89,354 +100,284 @@ static PlatformControllerHost_t g_host;
 static oserr_t
 __ClocksDescribe(
     _In_ PlatformControllerDevice_t* device,
-    _In_ struct __Rp1State*          state,
-    _In_ const DeviceFirmwareNode_t* node)
+    _In_ const void*                 context)
 {
-    Rp1ClocksInitialize(&state->Block.Clocks, device->DeviceId);
-    return Rp1ClocksDescribe(&state->Block.Clocks, node);
-}
+    Rp1ClockBlock_t*     block = device->State;
+    DeviceFirmwareNode_t node;
+    oserr_t              oserr;
 
-static oserr_t
-__ClocksSelectRanges(
-    _In_ PlatformControllerDevice_t*   device,
-    _In_ struct __Rp1State*            state,
-    _In_ const struct DeviceResources* resources)
-{
-    oserr_t oserr;
-
-    if (resources->Count < 1) {
-        ERROR("RP1 %u: the clock block has no register range", device->DeviceId);
-        return OS_ENOTSUPPORTED;
-    }
-
-    oserr = Rp1ClocksCheckRange(&state->Block.Clocks, &resources->Registers[0]);
+    (void)context;
+    Rp1ClocksInitialize(block, device->DeviceId);
+    oserr = __ReadNode(device, &node);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
-    device->Ranges[0] = resources->Registers[0];
+    oserr = Rp1ClocksDescribe(block, &node);
+    DeviceFirmwareNodeDestroy(&node);
+    return oserr;
+}
+
+static oserr_t
+__ClocksSelectRanges(
+    _In_ PlatformControllerDevice_t* device)
+{
+    Rp1ClockBlock_t*       block = device->State;
+    struct DeviceResources resources;
+    oserr_t                oserr;
+
+    oserr = __ReadResources(device, &resources);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    if (resources.Count < 1) {
+        ERROR("RP1 %u: the clock block has no register range", device->DeviceId);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The range is checked before it is mapped so a short one is never acquired.
+    oserr = Rp1ClocksCheckRange(block, &resources.Registers[0]);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    device->Ranges[0] = resources.Registers[0];
     device->RangeCount = 1;
     return OS_EOK;
 }
 
-static void
+// Reads registers only. A failed check refuses parts of the block and is
+// logged. The block still serves the rest.
+static oserr_t
 __ClocksCheck(
-    _In_ PlatformControllerDevice_t* device,
-    _In_ struct __Rp1State*          state)
+    _In_ PlatformControllerDevice_t* device)
 {
-    Rp1ClocksCheck(&state->Block.Clocks, &device->Ranges[0]);
+    Rp1ClockBlock_t* block = device->State;
+
+    Rp1ClocksCheck(block, &device->Ranges[0]);
     NOTICE("RP1 %u: serving the clock block, %u of %u clocks can be used",
-           device->DeviceId, Rp1ClocksReadyCount(&state->Block.Clocks), RP1_CLOCK_ROWS);
+           device->DeviceId, Rp1ClocksReadyCount(block), RP1_CLOCK_ROWS);
+    return OS_EOK;
 }
 
+// Puts back the clocks deviced started, while the registers stay mapped.
 static oserr_t
 __ClocksRestore(
-    _In_ struct __Rp1State* state)
+    _In_ PlatformControllerDevice_t* device)
 {
-    return Rp1ClocksRestoreAll(&state->Block.Clocks);
+    return Rp1ClocksRestoreAll(device->State);
 }
+
+/////////////////////////////////////////////////////////////////////////////
+// The GPIO and pin block.
 
 static oserr_t
 __GpioDescribe(
     _In_ PlatformControllerDevice_t* device,
-    _In_ struct __Rp1State*          state,
-    _In_ const DeviceFirmwareNode_t* node)
+    _In_ const void*                 context)
 {
-    (void)node;
-    Rp1GpioInitialize(&state->Block.Gpio, device->DeviceId);
+    (void)context;
+    Rp1GpioInitialize(device->State, device->DeviceId);
     return OS_EOK;
 }
 
 static oserr_t
 __GpioSelectRanges(
-    _In_ PlatformControllerDevice_t*   device,
-    _In_ struct __Rp1State*            state,
-    _In_ const struct DeviceResources* resources)
+    _In_ PlatformControllerDevice_t* device)
 {
-    oserr_t oserr;
+    Rp1GpioBlock_t*        block = device->State;
+    struct DeviceResources resources;
+    oserr_t                oserr;
 
-    oserr = Rp1GpioCheckRanges(&state->Block.Gpio, resources);
+    oserr = __ReadResources(device, &resources);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    // The ranges are checked before any is mapped so a short one is never acquired.
+    oserr = Rp1GpioCheckRanges(block, &resources);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
     for (uint32_t i = 0; i < RP1_GPIO_RANGE_COUNT; i++) {
-        device->Ranges[i] = resources->Registers[i];
+        device->Ranges[i] = resources.Registers[i];
     }
     device->RangeCount = RP1_GPIO_RANGE_COUNT;
     return OS_EOK;
 }
 
-static void
+static oserr_t
 __GpioCheck(
-    _In_ PlatformControllerDevice_t* device,
-    _In_ struct __Rp1State*          state)
+    _In_ PlatformControllerDevice_t* device)
 {
     Rp1GpioAttach(
-        &state->Block.Gpio,
+        device->State,
         &device->Ranges[RP1_GPIO_CONTROL_RANGE],
         &device->Ranges[RP1_GPIO_RIO_RANGE],
         &device->Ranges[RP1_GPIO_PADS_RANGE]
     );
     NOTICE("RP1 %u: serving the GPIO and pin block (%u lines)", device->DeviceId, RP1_GPIO_COUNT);
+    return OS_EOK;
 }
 
+// Puts back the pins deviced applied, while the registers stay mapped.
 static oserr_t
 __GpioRestore(
-    _In_ struct __Rp1State* state)
+    _In_ PlatformControllerDevice_t* device)
 {
-    return Rp1GpioRestoreAll(&state->Block.Gpio);
+    return Rp1GpioRestoreAll(device->State);
 }
 
-static const struct __Rp1BlockType g_blockTypes[__Rp1BlockKindCount] = {
-    [__Rp1BlockClocks] = {
+// The clock requests of clock.gr.
+static oserr_t
+__ClocksGetEnabled(
+    _In_  void*    state,
+    _In_  uint32_t clock,
+    _Out_ bool*    enabledOut)
+{
+    return Rp1ClocksGetEnabled(state, clock, enabledOut);
+}
+
+static oserr_t
+__ClocksSetEnabled(
+    _In_ void*    state,
+    _In_ uint32_t clock,
+    _In_ bool     enabled)
+{
+    return Rp1ClocksSetEnabled(state, clock, enabled);
+}
+
+static oserr_t
+__ClocksGetRate(
+    _In_  void*     state,
+    _In_  uint32_t  clock,
+    _Out_ uint64_t* rateOut)
+{
+    return Rp1ClocksGetRate(state, clock, rateOut);
+}
+
+static oserr_t
+__ClocksSetMinRate(
+    _In_  void*     state,
+    _In_  uint32_t  clock,
+    _In_  uint64_t  minimum,
+    _Out_ uint64_t* rateOut)
+{
+    return Rp1ClocksSetMinRate(state, clock, minimum, rateOut);
+}
+
+static const PlatformClockOperations_t g_clockOperations = {
+    PLATFORM_CLOCK_PROTOCOL,
+    .GetEnabled = __ClocksGetEnabled,
+    .SetEnabled = __ClocksSetEnabled,
+    .GetRate = __ClocksGetRate,
+    .SetMinRate = __ClocksSetMinRate
+};
+
+// The line requests of gpio.gr. The block has no interrupt lines of its own
+// for deviced, so the interrupt calls answer OS_ENOTSUPPORTED.
+static oserr_t
+__GpioSetDirection(
+    _In_ void*    state,
+    _In_ uint32_t line,
+    _In_ bool     output,
+    _In_ uint32_t value)
+{
+    return Rp1GpioSetDirection(state, line, output ? 1 : 0, value);
+}
+
+static oserr_t
+__GpioSetValue(
+    _In_ void*    state,
+    _In_ uint32_t line,
+    _In_ uint32_t value)
+{
+    return Rp1GpioSetValue(state, line, value);
+}
+
+static oserr_t
+__GpioGetValue(
+    _In_  void*     state,
+    _In_  uint32_t  line,
+    _Out_ uint32_t* valueOut)
+{
+    return Rp1GpioGetValue(state, line, valueOut);
+}
+
+static const PlatformGpioOperations_t g_gpioOperations = {
+    PLATFORM_GPIO_PROTOCOL,
+    .SetDirection = __GpioSetDirection,
+    .SetValue = __GpioSetValue,
+    .GetValue = __GpioGetValue
+};
+
+// The pin requests of pins.gr. enum Rp1PinBias has the order of the
+// contract's bias.
+_Static_assert((int)Rp1PinBiasUnchanged == (int)PlatformPinBiasUnchanged &&
+               (int)Rp1PinBiasNone == (int)PlatformPinBiasNone &&
+               (int)Rp1PinBiasPullUp == (int)PlatformPinBiasPullUp &&
+               (int)Rp1PinBiasPullDown == (int)PlatformPinBiasPullDown,
+               "the RP1 pin bias must match the contract's");
+
+static oserr_t
+__PinsApply(
+    _In_ void*                state,
+    _In_ const char*          pin,
+    _In_ const char*          function,
+    _In_ enum PlatformPinBias bias)
+{
+    return Rp1PinsApply(state, pin, function, (enum Rp1PinBias)bias);
+}
+
+static oserr_t
+__PinsRestore(
+    _In_ void*       state,
+    _In_ const char* pin)
+{
+    return Rp1PinsRestore(state, pin);
+}
+
+static const PlatformPinsOperations_t g_pinsOperations = {
+    PLATFORM_PINS_PROTOCOL,
+    .Apply = __PinsApply,
+    .Restore = __PinsRestore
+};
+
+static const PlatformControllerBlockType_t g_blockTypes[] = {
+    {
         .Kind = __Rp1BlockClocks,
         .Compatible = "raspberrypi,rp1-clocks",
-        .ControllerKinds = DEVICE_CONTROLLER_CLOCK,
-        .Protocols = { &ctt_clock_server_protocol },
-        .ProtocolCount = 1,
-        .Describe = __ClocksDescribe,
-        .SelectRanges = __ClocksSelectRanges,
-        .Check = __ClocksCheck,
-        .Restore = __ClocksRestore
+        .StateSize = sizeof(Rp1ClockBlock_t),
+        .Operations = {
+            .Describe = __ClocksDescribe,
+            .SelectRanges = __ClocksSelectRanges,
+            .Check = __ClocksCheck,
+            .Restore = __ClocksRestore
+        },
+        .Clock = &g_clockOperations
     },
-    [__Rp1BlockGpio] = {
+    {
         .Kind = __Rp1BlockGpio,
         .Compatible = "raspberrypi,rp1-gpio",
-        .ControllerKinds = DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS,
-        .Protocols = { &ctt_gpio_server_protocol, &ctt_pins_server_protocol },
-        .ProtocolCount = 2,
-        .Describe = __GpioDescribe,
-        .SelectRanges = __GpioSelectRanges,
-        .Check = __GpioCheck,
-        .Restore = __GpioRestore
+        .StateSize = sizeof(Rp1GpioBlock_t),
+        .Operations = {
+            .Describe = __GpioDescribe,
+            .SelectRanges = __GpioSelectRanges,
+            .Check = __GpioCheck,
+            .Restore = __GpioRestore
+        },
+        .Gpio = &g_gpioOperations,
+        .Pins = &g_pinsOperations
     }
 };
 
-/////////////////////////////////////////////////////////////////////////////
-// Host callbacks.
-
-// Finds the kind of block by the "compatible" list of the node. The first
-// entry of the list that names a known kind decides.
-static oserr_t
-__FindBlockType(
-    _In_  uuid_t                        deviceId,
-    _In_  const DeviceFirmwareNode_t*   node,
-    _Out_ const struct __Rp1BlockType** typeOut)
-{
-    const char* list;
-    uint32_t    length;
-    uint32_t    offset = 0;
-
-    list = (const char*)DeviceFirmwareNodeProperty(node, "compatible", &length);
-    if (list == NULL || length == 0 || list[length - 1] != '\0') {
-        ERROR("RP1 %u: the firmware node has no readable compatible list", deviceId);
-        return OS_ENOTSUPPORTED;
-    }
-
-    while (offset < length) {
-        const char* entry = list + offset;
-
-        for (uint32_t i = 0; i < __Rp1BlockKindCount; i++) {
-            if (strcmp(entry, g_blockTypes[i].Compatible) == 0) {
-                *typeOut = &g_blockTypes[i];
-                return OS_EOK;
-            }
-        }
-        offset += (uint32_t)strlen(entry) + 1;
-    }
-
-    ERROR("RP1 %u: the device is no RP1 block this driver knows (first compatible %s)", deviceId, list);
-    return OS_ENOTSUPPORTED;
-}
-
-static oserr_t
-__Rp1Describe(
-    _In_ PlatformControllerDevice_t* device,
-    _In_ void*                       context)
-{
-    struct __Rp1State*           state = device->State;
-    const struct __Rp1BlockType* type;
-    DeviceFirmwareNode_t         node;
-    oserr_t                      oserr;
-
-    (void)context;
-
-    oserr = DeviceFirmwareNodeRead(device->DeviceId, &node);
-    if (oserr != OS_EOK) {
-        ERROR("RP1 %u: reading the firmware node failed: %u", device->DeviceId, oserr);
-        return oserr;
-    }
-
-    oserr = __FindBlockType(device->DeviceId, &node, &type);
-    if (oserr != OS_EOK) {
-        DeviceFirmwareNodeDestroy(&node);
-        return oserr;
-    }
-
-    oserr = type->Describe(device, state, &node);
-    DeviceFirmwareNodeDestroy(&node);
-    if (oserr != OS_EOK) {
-        ERROR("RP1 %u: the firmware node of the %s block cannot be used: %u",
-              device->DeviceId, type->Compatible, oserr);
-        return oserr;
-    }
-
-    // Teardown runs Restore only once Type is set, and Describe has initialized
-    // the state that Restore reads.
-    state->Type = type;
-    device->ControllerKinds = type->ControllerKinds;
-    for (uint32_t i = 0; i < type->ProtocolCount; i++) {
-        oserr = PlatformControllerDeviceAddProtocol(device, type->Protocols[i]);
-        if (oserr != OS_EOK) {
-            return oserr;
-        }
-    }
-    return OS_EOK;
-}
-
-static oserr_t
-__Rp1SelectRanges(
-    _In_ PlatformControllerDevice_t* device)
-{
-    struct __Rp1State*     state = device->State;
-    struct DeviceResources resources;
-    oserr_t                oserr;
-
-    oserr = DeviceGetResources(device->DeviceId, &resources);
-    if (oserr != OS_EOK) {
-        ERROR("RP1 %u: reading the device resources failed: %u", device->DeviceId, oserr);
-        return oserr;
-    }
-
-    // Every block of the driver lives inside RP1, so its parent must be the
-    // RP1 PCI device. The register offsets of clocks.c are only right there.
-    if (resources.ParentPci.VendorId != RP1_PCI_VENDOR_ID || resources.ParentPci.ProductId != RP1_PCI_DEVICE_ID) {
-        ERROR("RP1 %u: the parent PCI device is %04x:%04x, the driver needs RP1 (%04x:%04x)",
-              device->DeviceId, resources.ParentPci.VendorId, resources.ParentPci.ProductId,
-              RP1_PCI_VENDOR_ID, RP1_PCI_DEVICE_ID);
-        return OS_ENOTSUPPORTED;
-    }
-
-    // The ranges are checked before any is mapped so a short one is never acquired.
-    return state->Type->SelectRanges(device, state, &resources);
-}
-
-static void
-__Rp1PostAcquire(
-    _In_ PlatformControllerDevice_t* device)
-{
-    struct __Rp1State* state = device->State;
-
-    // Reads registers only. A failed check refuses parts of the block and
-    // is logged; the block still serves the rest.
-    state->Type->Check(device, state);
-}
-
-static oserr_t
-__Rp1Restore(
-    _In_ PlatformControllerDevice_t* device)
-{
-    struct __Rp1State* state = device->State;
-    oserr_t            oserr;
-
-    // The registers are put back while still mapped. A block whose node was
-    // never matched has changed nothing.
-    if (state->Type == NULL) {
-        return OS_EOK;
-    }
-
-    oserr = state->Type->Restore(state);
-    if (oserr != OS_EOK) {
-        ERROR("RP1 %u: putting the registers back failed: %u", device->DeviceId, oserr);
-        return oserr;
-    }
-    return OS_EOK;
-}
-
-static const PlatformControllerOperations_t g_rp1Operations = {
-    .Describe = __Rp1Describe,
-    .SelectRanges = __Rp1SelectRanges,
-    .PostAcquire = __Rp1PostAcquire,
-    .Restore = __Rp1Restore,
-    .OnStarted = NULL
+static const PlatformControllerModule_t g_module = {
+    .LogTag = "RP1",
+    .Types = g_blockTypes,
+    .TypeCount = sizeof(g_blockTypes) / sizeof(g_blockTypes[0]),
+    .Description = PlatformControllerDescriptionPlatform
 };
 
-/////////////////////////////////////////////////////////////////////////////
-// Entry points for main.c and service.c.
-
-void
-Rp1DeviceInitialize(void)
-{
-    PlatformControllerHostInitialize(
-        &g_host,
-        "RP1",
-        sizeof(struct __Rp1State),
-        0,
-        NULL,
-        &g_rp1Operations);
-}
-
-void
-Rp1DeviceRegister(
-    _In_ uuid_t deviceId)
-{
-    PlatformControllerRegister(&g_host, deviceId, NULL);
-}
-
-oserr_t
-Rp1DeviceUnregister(
-    _In_ uuid_t deviceId)
-{
-    return PlatformControllerUnregister(&g_host, deviceId);
-}
-
-void
-Rp1DeviceReleaseAll(void)
-{
-    PlatformControllerReleaseAll(&g_host);
-}
-
-Rp1ClockBlock_t*
-Rp1DeviceLockClocks(
-    _In_ uuid_t deviceId)
-{
-    PlatformControllerDevice_t* device;
-    struct __Rp1State*          state;
-
-    device = PlatformControllerLockServing(&g_host, deviceId);
-    if (device == NULL) {
-        return NULL;
-    }
-
-    state = device->State;
-    if (state->Type == NULL || state->Type->Kind != __Rp1BlockClocks) {
-        return NULL;
-    }
-    return &state->Block.Clocks;
-}
-
-Rp1GpioBlock_t*
-Rp1DeviceLockGpio(
-    _In_ uuid_t deviceId)
-{
-    PlatformControllerDevice_t* device;
-    struct __Rp1State*          state;
-
-    device = PlatformControllerLockServing(&g_host, deviceId);
-    if (device == NULL) {
-        return NULL;
-    }
-
-    state = device->State;
-    if (state->Type == NULL || state->Type->Kind != __Rp1BlockGpio) {
-        return NULL;
-    }
-    return &state->Block.Gpio;
-}
-
-void
-Rp1DeviceUnlock(void)
-{
-    PlatformControllerUnlock(&g_host);
-}
+PLATFORM_CONTROLLER_MODULE(g_module)

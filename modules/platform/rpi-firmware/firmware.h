@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * State of one firmware mailbox device, its setup and its release
- * (firmware.c), and the GPIO, clock and display services on top of it
- * (gpio.c, clock.c and display.c).
+ * State of one firmware mailbox device, the steps of its setup and teardown
+ * that the shared controller host calls through device.c (firmware.c), and
+ * the GPIO, clock and display services on top of it (gpio.c, clock.c and
+ * display.c).
  */
 
 #ifndef __RPI_FIRMWARE_FIRMWARE_H__
@@ -43,53 +44,41 @@
 #define RPI_FIRMWARE_PAGE_SIZE 4096U
 
 /**
- * @brief How far RpiFirmwareSetup came for a device. The stages are ordered,
- * and each one includes the stages before it. RpiFirmwareRelease steps back
- * down through them, so it can be called again after a step failed.
+ * @brief Whether the mailbox transport of a device can be used.
  */
-enum RpiFirmwareStage {
-    // Nothing is set up, or everything was released.
-    RpiFirmwareStageNone,
-    // DevicePrepare succeeded and DeviceStop has not.
-    RpiFirmwareStagePrepared,
-    // The register window is acquired and mapped.
-    RpiFirmwareStageRegisters,
+enum RpiFirmwareMailboxState {
+    // No message page, or it was freed. Mailbox is not valid.
+    RpiFirmwareMailboxNone = 0,
     // The message page is allocated and RpiMailboxInitialize succeeded, so
     // Mailbox is valid.
-    RpiFirmwareStageMailbox,
-    // DeviceStart succeeded.
-    RpiFirmwareStageStarted
+    RpiFirmwareMailboxReady
 };
 
 /**
- * @brief One mailbox device and what setup has done for it.
+ * @brief One mailbox device and what its setup has done.
  *
- * Stage says which setup steps succeeded, so RpiFirmwareRelease undoes each
- * exactly once, and can be called again after a failure. Dma and Buffer are
- * tracked by their own pointers, because a failed DMAOpen may still leave a
- * context to close. Mailbox, LogLimit, Notes and every property call are used
- * under CallLock only. ReleaseLimit is used by RpiFirmwareRelease only.
+ * The shared controller host prepares, maps, starts and stops the device.
+ * This state holds the rest. Dma and Buffer are tracked by their own
+ * pointers, because a failed DMAOpen may still leave a context to close.
+ * Mailbox, LogLimit, Notes and every property call are used under CallLock
+ * only.
  */
 typedef struct RpiFirmware {
-    uuid_t                DeviceId;
-    enum RpiFirmwareStage Stage;
-    DeviceIo_t            Registers;
+    uuid_t                       DeviceId;
+    enum RpiFirmwareMailboxState MailboxState;
     // DMA context. May be a cleanup-only context after a failed DMAOpen.
-    struct DMAContext*    Dma;
+    struct DMAContext*           Dma;
     // The message page, shared with the firmware for its whole life.
-    struct DMABuffer*     Buffer;
-    // Valid from RpiFirmwareStageMailbox on.
-    RpiMailbox_t          Mailbox;
+    struct DMABuffer*            Buffer;
+    // Valid while MailboxState is RpiFirmwareMailboxReady.
+    RpiMailbox_t                 Mailbox;
     // Serializes property calls: one message at a time. A display stop holds
     // it for up to RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US (3 seconds).
-    struct usched_mtx     CallLock;
+    struct usched_mtx            CallLock;
     // Repeat check for the failure lines of GPIO, clock and setup calls.
-    RpiLogLimit_t         LogLimit;
+    RpiLogLimit_t                LogLimit;
     // Notes already written once, such as a short answer length.
-    RpiLogNotes_t         Notes;
-    // Repeat check for the failure lines of RpiFirmwareRelease, which the
-    // cleanup job retries once a second.
-    RpiLogLimit_t         ReleaseLimit;
+    RpiLogNotes_t                Notes;
 } RpiFirmware_t;
 
 /**
@@ -103,26 +92,54 @@ RpiFirmwareInitialize(
     _In_ uuid_t         deviceId);
 
 /**
- * @brief Set up the device and log the board information.
+ * @brief Find the register window of the mailbox among the resources of the
+ * device. The device must be prepared. Nothing is mapped.
  *
- * Order: DevicePrepare, the register window (memory, at least
- * RPI_MAILBOX_WINDOW_SIZE bytes), DMA context, message page, mailbox
- * transport, DeviceStart, then the firmware revision, board model, board
- * revision and ARM memory. The page is allocated before DeviceStart, which
- * lets the firmware reach memory.
- *
- * @param firmware State from RpiFirmwareInitialize.
- * @return OS_EOK, or the error of the step that failed. What succeeded stays
- *         set up, and RpiFirmwareRelease undoes it.
+ * @param firmware  State from RpiFirmwareInitialize.
+ * @param windowOut Receives the first register window of the device on
+ *                  OS_EOK: a memory window of at least
+ *                  RPI_MAILBOX_WINDOW_SIZE bytes.
+ * @return OS_EOK, the error of DeviceGetResources, or OS_ENOTSUPPORTED for a
+ *         device without such a window.
  */
 __EXTERN oserr_t
-RpiFirmwareSetup(
+RpiFirmwareFindWindow(
+    _In_  RpiFirmware_t* firmware,
+    _Out_ DeviceIo_t*    windowOut);
+
+/**
+ * @brief Open the DMA context, allocate the message page and set up the
+ * mailbox transport on it. Runs before DeviceStart, which lets the firmware
+ * reach the page.
+ *
+ * @param firmware  State from RpiFirmwareInitialize.
+ * @param registers The mapped register window. It must stay mapped until
+ *                  RpiFirmwareCloseMessagePage succeeded.
+ * @return OS_EOK, or the error of the step that failed. What succeeded stays
+ *         set up, and RpiFirmwareCloseMessagePage undoes it.
+ */
+__EXTERN oserr_t
+RpiFirmwareOpenMessagePage(
+    _In_ RpiFirmware_t* firmware,
+    _In_ DeviceIo_t*    registers);
+
+/**
+ * @brief Read the firmware revision, board model, board revision and ARM
+ * memory, and log them. Runs after DeviceStart. The firmware revision proves
+ * that the transport works, so any failure of it fails the call. A board tag
+ * the firmware refuses is left out.
+ *
+ * @param firmware Device state with a ready mailbox.
+ * @return OS_EOK, or the error of the call that failed.
+ */
+__EXTERN oserr_t
+RpiFirmwareLogBoard(
     _In_ RpiFirmware_t* firmware);
 
 /**
- * @brief Undo setup: free the message page, close the DMA context, release
- * the register window, then DeviceStop. Each step runs once. After a failure
- * the steps that succeeded are not repeated, so the call can be retried.
+ * @brief Free the message page, then close the DMA context. Each step runs
+ * once and is skipped when there is nothing to undo, also after an
+ * RpiFirmwareOpenMessagePage that failed part of the way.
  *
  * The page is kept while a message slot waits for a late answer, because the
  * firmware may still write into it. The read mailbox is drained first, and
@@ -131,11 +148,11 @@ RpiFirmwareSetup(
  * The caller must make sure no GPIO, clock or display request uses the device.
  *
  * @param firmware Device state.
- * @return OS_EOK when everything is released, or the error of the first step
- *         that failed.
+ * @return OS_EOK when both are released, or the error of the first step that
+ *         failed.
  */
 __EXTERN oserr_t
-RpiFirmwareRelease(
+RpiFirmwareCloseMessagePage(
     _In_ RpiFirmware_t* firmware);
 
 /**

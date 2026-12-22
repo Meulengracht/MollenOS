@@ -39,10 +39,8 @@ How deviced uses these keys is described in
 
 | File | Job |
 | --- | --- |
-| `main.c` | Module entry points (`OnLoad`, `OnUnload`, `OnEvent`, `OnUnregister`) and the driver contract handlers. |
-| `device.c`, `device.h` | Device list, serving state, controller enable and disable, setup and teardown order, the cleanup job and the service lock. |
-| `service.c` | The seven GPIO and clock requests and the display stop request from deviced, each run under the service lock. |
-| `firmware.c` | DevicePrepare and DeviceStart, register window, DMA context and message page, board information. |
+| `device.c` | The block type of the mailbox device, its hooks and its GPIO, clock and firmware tables of chip functions for the shared controller host in `modules/platform/common`, and `PLATFORM_CONTROLLER_MODULE`. The host keeps the device list, the serving state, the setup and teardown order, the controller enable and disable and the serve lock of each device, and supplies the module entry points, the driver contract handlers and the request handlers. |
+| `firmware.c` | The register window, the DMA context and message page, and the board information, as steps the host calls. |
 | `mailbox.c` | One message out on MAIL1, its answer back on MAIL0, under a deadline. |
 | `property.c` | Writes a one-tag request into a message slot and checks the answer. |
 | `gpio.c`, `clock.c`, `display.c` | The GPIO, clock and display services. |
@@ -50,7 +48,11 @@ How deviced uses these keys is described in
 
 ## Setup and teardown
 
-Setup runs when deviced registers the device:
+Setup runs when deviced registers the device. The shared controller host
+(`modules/platform/common/controller-host.c`) runs the steps in this order.
+The driver's block type selects two options of the host:
+`PlatformControllerStartDma` (steps 3 to 5) and
+`PlatformControllerEnableEachKind` (step 9).
 
 1. `DevicePrepare`.
 2. `DeviceGetResources`. The first window must be memory and at least 0x40
@@ -83,20 +85,27 @@ Setup runs when deviced registers the device:
    kept. The firmware kind needs only the firmware node, which names the
    mailbox in `mboxes`.
 
-Teardown undoes this, and each step runs once:
+Teardown runs when the module stops (`OnUnload`, from the driver contract's
+`stop` or from `exit`), and after a failed setup. It undoes this, and each
+step runs once:
 
 1. `DeviceControllerDisable` for the enabled kinds. `OS_EBUSY` means another
-   device still holds a clock or a line. The device then keeps serving, stays
-   on the device list, and a cleanup job tries again once a second.
-   `OS_ENOENT` means deviced already ended the controller by itself, for
-   example because it removed the device or found the driver gone. Nothing is
-   left to disable then, so the driver treats it as done and goes on with the
-   next step.
+   device still holds a clock or a line. The device then keeps serving and
+   stays on the device list. `OS_ENOENT` means deviced already ended the
+   controller by itself, for example because it removed the device or found
+   the driver gone. Nothing is left to disable then, so the driver treats it
+   as done and goes on with the next step.
 2. The device stops serving. A running request finishes first.
 3. The page is freed, the DMA context closed, the register window released,
    then `DeviceStop`. The page stays while the firmware still owes an answer
-   (see below), since it may still write into it. A step that fails is tried
-   again by the cleanup job, starting from that step.
+   (see below), since it may still write into it.
+
+A step that fails is logged and ends the teardown, and the device keeps what
+was not released. Nothing tries again, except that the module stop makes one
+more attempt for a device whose setup failed and whose teardown did not
+finish: a setup whose first call ran into its deadline keeps the page, and
+the stop frees it when the late answer has come by then. The driver contract
+has no call that removes a single device.
 
 A failed setup goes through the same teardown, so only what was set up is
 released. A cleanup-only DMA context from a failed `DMAOpen` is closed too.
@@ -141,8 +150,9 @@ within 20 ms. It then answered nothing for at least 240 ms more, so the next
 two clock requests (the SD card's and the display's) timed out too. With no
 screen at boot the same call was answered within 20 ms. Linux (branch
 rpi-6.12.y) waits 3 seconds for every firmware call and does not retry.
-While the stop waits, the service lock and `CallLock` are held, so every
-other request to this driver waits until the stop has its answer. An
+While the stop waits, the mailbox device's serve lock and `CallLock` are
+held, so every other request to this device waits until the stop has its
+answer. The driver has this one device. An
 answered stop writes one NOTICE line with the time the firmware took, for
 example `RPI-FW 7: the firmware answered display stop tag 0x00030066 after 250 ms`.
 
@@ -327,10 +337,11 @@ The value buffer sizes and pre-filled fields match Linux:
 The request code word of every tag is 0, as in Linux. Linux leaves the words
 it does not set as they happen to be on its stack. The driver clears them.
 
-The handlers never call deviced, since deviced waits for their answer with
-its bus lock held. They use only the two locks, the mapped registers, the
-page through the CPU address taken at setup, the time helpers, logging and
-the gracht answer. The comment at the top of `service.c` lists this.
+The chip functions behind the requests never call deviced, since deviced
+waits for the answer with its bus lock held. They use only the two locks,
+the mapped registers, the page through the CPU address taken at setup, the
+time helpers and logging. The host's adapter sends the gracht answer. The
+comment at the top of `device.c` lists this.
 
 ## QEMU and hardware
 
@@ -364,7 +375,8 @@ Only real hardware can show:
 - That clock changes and GPIO changes finish within the 20 ms deadline.
 - How long the firmware can leave the first call of a boot unanswered. The
   two slow boots only show that it was more than 20 ms, and that the answer
-  was there when the cleanup job looked about one second later. Linux
+  was there when the cleanup job of that time looked about one second later.
+  Linux
   (rpi-6.12.y) waits 3 seconds for every call.
 - Whether setting a level on an input line fails, as the GPIO contract says.
   The driver sends it as Linux does and reports what the firmware answers.
@@ -404,9 +416,10 @@ time in its NOTICE line, no answer before the 3 second deadline, GPIO and
 clock requests that still end after 20 ms, a repeated request, and a clock
 tag that still fails without bit 31 afterwards),
 board tags the firmware refuses (skipped, unless it is the firmware revision),
-the setup order and every setup failure, teardown retries, and two requests
-at once. Every call that reaches deviced asserts if it is made while a request
+the setup order and every setup failure, the teardown at the module stop
+with each step that can fail, and two requests at once. Every call that reaches deviced asserts if it is made while a request
 is handled. The runner also checks that each header compiles alone, compiles
 every source for i386, AMD64 and AArch64 with `/usr/local/valicc/bin/clang`
-(`VALI_CLANG` overrides it), and checks that 60 source mutations each fail an
-assertion.
+(`VALI_CLANG` overrides it), and checks that 63 source mutations each fail an
+assertion. Some of them change the shared host, which the runner copies next
+to the module.

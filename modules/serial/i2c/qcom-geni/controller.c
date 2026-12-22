@@ -24,7 +24,9 @@
  *    requires it before DeviceControllerEnable.
  * 2. Map the register range.
  * 3. Reserve the engine's interrupt with the bus. No handler yet.
- * 4. Take the bus speed: the CLKD row the ACPI bus hands over (timing.c).
+ * 4. Take the bus speed: the driver evaluates CLKD of its device through
+ *    deviced and takes its 400 kHz row (timing.c). This is the only
+ *    evaluation, and it comes before any register read.
  * 5. DeviceControllerEnable(DEVICE_CONTROLLER_I2C), so deviced lets the
  *    devices that name this controller in _CRS go to their drivers.
  * There is no DeviceStart: the driver moves every byte through the FIFOs and

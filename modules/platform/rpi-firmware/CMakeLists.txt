@@ -37,9 +37,8 @@ add_module_target(rpi-firmware ""
     gpio.c
     log.c
     mailbox.c
-    main.c
     property.c
-    service.c
 )
 add_dependencies(rpi-firmware contract_servers)
+target_link_libraries(rpi-firmware PRIVATE platform-common)
 deploy_file_to_initrd(rpi-firmware "modules" rpi-firmware.yaml)

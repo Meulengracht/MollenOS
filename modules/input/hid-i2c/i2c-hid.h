@@ -26,8 +26,8 @@
  *   main.c       The module entry points and the driver contract.
  *
  * The protocol is Microsoft's "HID over I2C" version 1.00. The device has a 30-byte
- * HID descriptor at a register that firmware names (the _DSM, which the ACPI
- * bus reads). Registers are 16 bits wide and sent low byte first. While the
+ * HID descriptor at a register that firmware names (the _DSM, which the
+ * driver has deviced evaluate). Registers are 16 bits wide and sent low byte first. While the
  * device has an input report it holds its interrupt pin asserted. The host
  * then reads the report without writing a register first.
  *
@@ -351,7 +351,7 @@ enum I2CHidResetEnd {
  * Header is keyed by DeviceId. Path is the device's ACPI path. Name names the
  * device in log lines: the path, and its vendor and product once the HID
  * descriptor was read. DescriptorRegister is the HID descriptor register
- * from the bus. InterruptIndex is the bus's index of its interrupt line.
+ * that the device's _DSM answered. InterruptIndex is the bus's index of its interrupt line.
  * State is the part of the HID core. Pending counts the interrupts the
  * worker has not read after yet. Input tells whether reports still flow.
  * Teardown and TeardownStatus tell whether a teardown runs or failed, and

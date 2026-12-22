@@ -14,13 +14,21 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * TLMM device list: setup and teardown of a TLMM, its serving state and the
- * GPIO controller it enables in deviced. The route rule and the PDC writes
- * are in route.c.
+ * Qualcomm TLMM driver (QCOM0F0C), stage N4 of docs/acpi-input-design.md:
+ * the block type of a TLMM, its setup hooks and its three interrupt requests
+ * for the shared platform controller host
+ * (modules/platform/common/controller-host.c), and the module itself
+ * (PLATFORM_CONTROLLER_MODULE). The driver only tells deviced which GIC line
+ * carries a GpioInt pin, and sets up the PDC pin of that line while a driver
+ * uses it. It serves no GPIO line: the GPIO table has no line functions, so
+ * set_direction, set_value and get_value answer OS_ENOTSUPPORTED, as reading
+ * or changing a line would touch a TLMM register. The route rule and the PDC
+ * writes are in route.c.
  *
- * Setup of a TLMM, in this order:
- * 1. DevicePrepare. The bus switches nothing for an ACPI device, but a
- *    controller's device must be prepared.
+ * The host runs the setup of a TLMM in this order:
+ * 1. The namespace path is kept for the log, then DevicePrepare. The bus
+ *    switches nothing for an ACPI device, but a controller's device must be
+ *    prepared.
  * 2. DeviceConnectionsQuery for the number of interrupt resources of the
  *    device, which the route rule needs.
  * 3. The start line, which names the PDC and its address before the first
@@ -30,9 +38,10 @@
  *    The manifest declares it ("register-windows"), and deviced registers it
  *    and hands it over after the ranges of _CRS. The driver finds it by its
  *    address and never registers device I/O itself. A PDC that can't be
- *    used leaves every pin without a line, and the TLMM still serves, so the
- *    devices that wait for it are released and their drivers log why they
- *    get no interrupt.
+ *    found or mapped (PlatformControllerRangesOptional) or has an unknown
+ *    version leaves every pin without a line, and the TLMM still serves, so
+ *    the devices that wait for it are released and their drivers log why
+ *    they get no interrupt.
  * 4. The gpio contract is registered with the module's IPC server (once).
  * 5. The TLMM starts serving.
  * 6. DeviceControllerEnable for GPIO. deviced asks for routes from a job
@@ -57,74 +66,62 @@
  * connects the pin again, which writes its type and enable once more. See
  * docs/acpi-input-design.md, "As built in N4".
  *
- * Teardown runs the other way, and each step is done once:
- * 0. A TLMM with a connected pin refuses to go with OS_EBUSY.
+ * Teardown runs when the module stops, and after a failed setup:
+ * 0. A TLMM with a connected pin refuses to go with OS_EBUSY (CanStop).
  * 1. DeviceControllerDisable. OS_EBUSY means deviced still has a pin
  *    connected. The TLMM then keeps serving. OS_ENOENT means deviced ended
  *    the controller already.
- * 2. The TLMM stops serving.
+ * 2. The TLMM stops serving, and the PDC layout is forgotten.
  * 3. DeviceIoRelease of the PDC window, then DeviceStop, after which deviced
  *    removes the window again.
  *
- * Locking: g_lock serializes registration, unregistration and unload,
- * which call deviced. g_serviceLock protects the list and the serving
- * state, and a request from deviced holds it while it runs. It is never
- * held across a call to deviced. Order: g_lock, then g_serviceLock.
+ * Locking: the host's Lock serializes registration and the module stop,
+ * which call deviced. The host's ServiceLock protects the list and the
+ * serving state, and a request from deviced holds it while it runs (the
+ * host's GPIO adapter takes it). It is never held across a call to deviced,
+ * and the requests never call deviced. Order: Lock, then ServiceLock.
  */
 
+#include <controller-module.h>
 #include <ddk/devices/acpi.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
 #include <os/usched/mutex.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <ctt_gpio_service_server.h>
 
-#include "device.h"
 #include "route.h"
-
-extern gracht_server_t* __crt_get_module_server(void);
 
 _Static_assert(TLMM_MAX_RESOURCES <= DEVICE_CONNECTIONS_MAX_LINES,
                "the bus must hand over the GSIV of every resource the driver uses");
 
-// The most TLMMs the driver serves. A Snapdragon has one.
-#define __MAX_DEVICES 4
+// route.c reads the pin flags with its own names for these bits.
+_Static_assert(CTT_GPIO_INTERRUPT_FLAGS_LEVEL == 0x1, "the level flag must match route.c");
+_Static_assert(CTT_GPIO_INTERRUPT_FLAGS_ACTIVE_LOW == 0x2, "the active low flag must match route.c");
+_Static_assert(CTT_GPIO_INTERRUPT_FLAGS_ACTIVE_BOTH == 0x4, "the active both flag must match route.c");
+
+// The driver serves one kind of device, the TLMM.
+#define __TLMM_KIND 0U
 
 /**
- * @brief What setup has done for a TLMM, and what teardown must undo. Each
- * stage includes the ones before it.
+ * @brief Whether g_pdcLock is set up. The first Describe sets it up, under
+ * the host's Lock and before any TLMM serves.
  */
-enum __TlmmStage {
-    // The slot is free.
-    __TlmmStageNone = 0,
-    // Listed, nothing to undo.
-    __TlmmStageListed,
-    // DevicePrepare succeeded.
-    __TlmmStagePrepared,
-    // The PDC window is mapped.
-    __TlmmStagePdcMapped
+enum __TlmmPdcLockState {
+    __TlmmPdcLockNone = 0,
+    __TlmmPdcLockReady
 };
 
-/**
- * @brief Whether requests from deviced reach a TLMM.
- */
-enum __TlmmServeState {
-    __TlmmServeOff = 0,
-    __TlmmServeOn
-};
-
-/**
- * @brief Whether deviced uses the TLMM as a GPIO controller.
- */
-enum __TlmmControllerState {
-    __TlmmControllerOff = 0,
-    __TlmmControllerOn
-};
+// The PDC is one block of the SoC, at TLMM_PDC_BASE for every TLMM. The
+// host serializes the requests of one TLMM only, so this lock keeps the
+// read-modify-write of an IRQ_CFG register whole when two TLMMs connect or
+// disconnect at the same time. Order: the device's ServeLock, then this.
+static struct usched_mtx       g_pdcLock;
+static enum __TlmmPdcLockState g_pdcLockState;
 
 /**
  * @brief Whether the PDC pin of an interrupt resource is enabled by this
@@ -146,86 +143,35 @@ enum __TlmmPinLog {
 };
 
 /**
- * @brief One TLMM. ResourceCount is the number of interrupt resources of
- * its ACPI device, at most TLMM_MAX_RESOURCES, and Gsivs their lines as the
- * bus answered them. Pins, PdcPins and PinLog have one entry per resource:
- * whether deviced connected the pin that resource carries, its PDC pin, and
- * whether a refusal was logged.
+ * @brief One TLMM, kept as the State of its host record. ResourceCount is
+ * the number of interrupt resources of its ACPI device, at most
+ * TLMM_MAX_RESOURCES, and Gsivs their lines as the bus answered them. Pins,
+ * PdcPins and PinLog have one entry per resource: whether deviced connected
+ * the pin that resource carries, its PDC pin, and whether a refusal was
+ * logged.
  */
 struct __TlmmDevice {
-    uuid_t                     DeviceId;
-    char                       Path[ACPI_DEVICE_MAX_PATH];
-    uint32_t                   ResourceCount;
-    uint32_t                   Gsivs[TLMM_MAX_RESOURCES];
-    TLMMPdc_t                  Pdc;
-    enum __TlmmStage           Stage;
-    enum __TlmmServeState      Serve;
-    enum __TlmmControllerState Controller;
-    enum __TlmmPinState        Pins[TLMM_MAX_RESOURCES];
-    uint32_t                   PdcPins[TLMM_MAX_RESOURCES];
-    enum __TlmmPinLog          PinLog[TLMM_MAX_RESOURCES];
+    char                Path[ACPI_DEVICE_MAX_PATH];
+    uint32_t            ResourceCount;
+    uint32_t            Gsivs[TLMM_MAX_RESOURCES];
+    TLMMPdc_t           Pdc;
+    enum __TlmmPinState Pins[TLMM_MAX_RESOURCES];
+    uint32_t            PdcPins[TLMM_MAX_RESOURCES];
+    enum __TlmmPinLog   PinLog[TLMM_MAX_RESOURCES];
 };
-
-static struct __TlmmDevice g_devices[__MAX_DEVICES];
-static struct usched_mtx   g_lock;
-static struct usched_mtx   g_serviceLock;
-static bool                g_protocolRegistered;
-
-/////////////////////////////////////////////////////////////////////////////
-// The list. g_lock or g_serviceLock must be held.
-
-static struct __TlmmDevice*
-__FindDevice(
-    _In_ uuid_t deviceId)
-{
-    for (int i = 0; i < __MAX_DEVICES; i++) {
-        if (g_devices[i].Stage != __TlmmStageNone && g_devices[i].DeviceId == deviceId) {
-            return &g_devices[i];
-        }
-    }
-    return NULL;
-}
-
-static void
-__SetServe(
-    _In_ struct __TlmmDevice*  device,
-    _In_ enum __TlmmServeState serve)
-{
-    usched_mtx_lock(&g_serviceLock);
-    device->Serve = serve;
-    usched_mtx_unlock(&g_serviceLock);
-}
-
-// Takes g_serviceLock and finds a TLMM that serves. The lock is held on
-// return also when NULL is returned.
-static struct __TlmmDevice*
-__LockServing(
-    _In_ uuid_t deviceId)
-{
-    struct __TlmmDevice* device;
-
-    usched_mtx_lock(&g_serviceLock);
-    device = __FindDevice(deviceId);
-    if (device == NULL || device->Serve != __TlmmServeOn) {
-        return NULL;
-    }
-    return device;
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// Setup and teardown. g_lock must be held.
 
 // Reads the interrupt resources of the device from the bus: their number
 // and the GSIV of each. Nothing is read from the hardware. Resources past
 // TLMM_MAX_RESOURCES are not used.
 static oserr_t
 __ReadResources(
+    _In_ uuid_t               deviceId,
     _In_ struct __TlmmDevice* device)
 {
     struct DeviceConnectionsRequest answer;
     oserr_t                         oserr;
 
-    oserr = DeviceConnectionsQuery(device->DeviceId, DEVICE_CONNECTIONS_DEVICE, &answer);
+    oserr = DeviceConnectionsQuery(deviceId, DEVICE_CONNECTIONS_DEVICE, &answer);
     if (oserr != OS_EOK) {
         ERROR("qcom-tlmm: %s: reading the interrupt resources failed: %u", device->Path, oserr);
         return oserr;
@@ -287,12 +233,14 @@ __PinRoute(
 // the manifest after the ranges of _CRS.
 static oserr_t
 __FindPdcWindow(
-    _In_ struct __TlmmDevice* device)
+    _In_  uuid_t                     deviceId,
+    _In_  const struct __TlmmDevice* device,
+    _Out_ DeviceIo_t*                windowOut)
 {
     struct DeviceResources resources;
     oserr_t                oserr;
 
-    oserr = DeviceGetResources(device->DeviceId, &resources);
+    oserr = DeviceGetResources(deviceId, &resources);
     if (oserr != OS_EOK) {
         ERROR("qcom-tlmm: %s: reading the device resources failed: %u, no pin gets a line", device->Path, oserr);
         return oserr;
@@ -303,7 +251,7 @@ __FindPdcWindow(
 
         if (io->Type == DeviceIoMemoryBased && io->Access.Memory.PhysicalBase == TLMM_PDC_BASE &&
             io->Access.Memory.Length >= TLMM_PDC_LENGTH) {
-            device->Pdc.Registers = *io;
+            *windowOut = *io;
             return OS_EOK;
         }
     }
@@ -312,272 +260,141 @@ __FindPdcWindow(
     return OS_ENOENT;
 }
 
-// Step 3 of the setup. A PDC that can't be found, mapped or has an unknown
-// version is logged and leaves the layout unknown or refused, and setup goes
-// on, see the top of this file.
-static void
-__OpenPdc(
-    _In_ struct __TlmmDevice* device)
+/////////////////////////////////////////////////////////////////////////////
+// Host hooks. The host holds its Lock for each of them.
+
+// Step 1 of the setup: the path the driver contract handler passed as the
+// context, for the log. The first TLMM also sets up the PDC lock.
+static oserr_t
+__TlmmDescribe(
+    _In_ PlatformControllerDevice_t* record,
+    _In_ const void*                 context)
 {
-    oserr_t oserr;
+    struct __TlmmDevice* device = record->State;
+
+    if (g_pdcLockState == __TlmmPdcLockNone) {
+        usched_mtx_init(&g_pdcLock, USCHED_MUTEX_PLAIN);
+        g_pdcLockState = __TlmmPdcLockReady;
+    }
+    snprintf(device->Path, sizeof(device->Path), "%s", (const char*)context);
+    return OS_EOK;
+}
+
+// Steps 2 and 3 of the setup, up to the mapping. A PDC window that can't be
+// found is logged and leaves the TLMM without ranges, and setup goes on.
+static oserr_t
+__TlmmSelectRanges(
+    _In_ PlatformControllerDevice_t* record)
+{
+    struct __TlmmDevice* device = record->State;
+    oserr_t              oserr;
+
+    oserr = __ReadResources(record->DeviceId, device);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
 
     DEBUG("qcom-tlmm: %s: %u interrupt resources, %u routable, PDC registers at 0x%x, reading them now",
           device->Path, device->ResourceCount, __RoutableCount(device), TLMM_PDC_BASE);
 
-    oserr = __FindPdcWindow(device);
+    oserr = __FindPdcWindow(record->DeviceId, device, &record->Ranges[0]);
     if (oserr != OS_EOK) {
-        return;
+        return OS_EOK;
     }
-
-    oserr = DeviceIoAcquire(&device->Pdc.Registers);
-    if (oserr != OS_EOK) {
-        ERROR("qcom-tlmm: %s: mapping the PDC window failed: %u, no pin gets a line", device->Path, oserr);
-        return;
-    }
-    device->Stage = __TlmmStagePdcMapped;
-
-    // TLMMPdcIdentify logs a version it does not know.
-    (void)TLMMPdcIdentify(&device->Pdc, device->Path);
+    record->RangeCount = 1;
+    return OS_EOK;
 }
 
+// The rest of step 3: the version of a mapped PDC is read once. A PDC that
+// is not mapped or has an unknown version leaves the layout unknown or
+// refused, and setup goes on.
 static oserr_t
-__RegisterProtocol(void)
+__TlmmCheck(
+    _In_ PlatformControllerDevice_t* record)
 {
-    int result;
+    struct __TlmmDevice* device = record->State;
 
-    if (g_protocolRegistered) {
+    if (record->RangesAcquired == 0) {
         return OS_EOK;
     }
 
-    result = gracht_server_register_protocol(__crt_get_module_server(), &ctt_gpio_server_protocol);
-    if (result) {
-        ERROR("qcom-tlmm: registering the GPIO controller protocol failed: %i", result);
-        return OS_EUNKNOWN;
-    }
-    g_protocolRegistered = true;
+    // The PDC writes use this copy of the mapped window. The host releases
+    // its own in teardown, after Restore has forgotten the layout.
+    device->Pdc.Registers = record->Ranges[0];
+
+    // TLMMPdcIdentify logs a version it does not know.
+    (void)TLMMPdcIdentify(&device->Pdc, device->Path);
     return OS_EOK;
 }
 
+// Step 0 of the teardown. The host holds its ServiceLock, so no request
+// changes the pins while this counts them.
 static oserr_t
-__StartDevice(
-    _In_ struct __TlmmDevice* device)
+__TlmmCanStop(
+    _In_ PlatformControllerDevice_t* record)
 {
-    oserr_t oserr;
-
-    oserr = DeviceSetStage(device->DeviceId, DevicePrepare);
-    if (oserr != OS_EOK) {
-        ERROR("qcom-tlmm: %s: preparing the device failed: %u", device->Path, oserr);
-        return oserr;
-    }
-    device->Stage = __TlmmStagePrepared;
-
-    oserr = __ReadResources(device);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    __OpenPdc(device);
-
-    oserr = __RegisterProtocol();
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    __SetServe(device, __TlmmServeOn);
-    oserr = DeviceControllerEnable(device->DeviceId, DEVICE_CONTROLLER_GPIO);
-    if (oserr != OS_EOK) {
-        ERROR("qcom-tlmm: %s: enabling the GPIO controller failed: %u", device->Path, oserr);
-        return oserr;
-    }
-    device->Controller = __TlmmControllerOn;
-    return OS_EOK;
-}
-
-static oserr_t
-__StopDevice(
-    _In_ struct __TlmmDevice* device)
-{
-    oserr_t oserr;
+    struct __TlmmDevice* device = record->State;
 
     // A connected pin still drives the line of a driver. deviced disconnects
     // it when that driver releases the line, and only then may the TLMM go.
     if (__ConnectedCount(device) != 0) {
         return OS_EBUSY;
     }
-
-    if (device->Controller == __TlmmControllerOn) {
-        oserr = DeviceControllerDisable(device->DeviceId, DEVICE_CONTROLLER_GPIO);
-        if (oserr != OS_EOK && oserr != OS_ENOENT) {
-            return oserr;
-        }
-        device->Controller = __TlmmControllerOff;
-    }
-
-    __SetServe(device, __TlmmServeOff);
-
-    if (device->Stage >= __TlmmStagePdcMapped) {
-        oserr = DeviceIoRelease(&device->Pdc.Registers);
-        if (oserr != OS_EOK) {
-            ERROR("qcom-tlmm: %s: releasing the PDC window failed: %u", device->Path, oserr);
-            return oserr;
-        }
-        device->Pdc.Layout = TLMMPdcLayoutUnknown;
-        device->Stage = __TlmmStagePrepared;
-    }
-
-    if (device->Stage >= __TlmmStagePrepared) {
-        oserr = DeviceSetStage(device->DeviceId, DeviceStop);
-        if (oserr != OS_EOK) {
-            ERROR("qcom-tlmm: %s: stopping the device failed: %u", device->Path, oserr);
-            return oserr;
-        }
-        device->Stage = __TlmmStageListed;
-    }
     return OS_EOK;
 }
 
-// Tears a TLMM down and frees its slot, or keeps it when a step fails.
+// The TLMM no longer serves. Without a layout nothing writes the PDC, which
+// the host unmaps next.
 static oserr_t
-__ReleaseDevice(
-    _In_ struct __TlmmDevice* device)
+__TlmmRestore(
+    _In_ PlatformControllerDevice_t* record)
 {
-    oserr_t oserr;
+    struct __TlmmDevice* device = record->State;
 
-    // One line per attempt, for every step that can fail. A step that logs
-    // its own error (the PDC window, DeviceStop) adds this one line.
-    oserr = __StopDevice(device);
-    if (oserr != OS_EOK) {
-        WARNING("qcom-tlmm: %s: teardown did not finish (%u, %u pins connected), the TLMM keeps serving",
-                device->Path, oserr, __ConnectedCount(device));
-        return oserr;
-    }
-
-    usched_mtx_lock(&g_serviceLock);
-    memset(device, 0, sizeof(*device));
-    usched_mtx_unlock(&g_serviceLock);
+    device->Pdc.Layout = TLMMPdcLayoutUnknown;
     return OS_EOK;
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// Entry points for main.c.
+// The interrupt requests of gpio.gr. The host's GPIO adapter runs each with
+// its ServiceLock held, for a TLMM that serves.
 
-void
-TlmmDeviceInitialize(void)
-{
-    usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
-    usched_mtx_init(&g_serviceLock, USCHED_MUTEX_PLAIN);
-}
-
-void
-TlmmDeviceRegister(
-    _In_ uuid_t      deviceId,
-    _In_ const char* path)
-{
-    struct __TlmmDevice* device = NULL;
-    oserr_t              oserr;
-
-    usched_mtx_lock(&g_lock);
-    if (__FindDevice(deviceId) != NULL) {
-        WARNING("qcom-tlmm: %s: device %u is already registered", path, deviceId);
-        usched_mtx_unlock(&g_lock);
-        return;
-    }
-
-    usched_mtx_lock(&g_serviceLock);
-    for (int i = 0; i < __MAX_DEVICES; i++) {
-        if (g_devices[i].Stage == __TlmmStageNone) {
-            device = &g_devices[i];
-            memset(device, 0, sizeof(*device));
-            device->DeviceId = deviceId;
-            snprintf(device->Path, sizeof(device->Path), "%s", path);
-            device->Stage = __TlmmStageListed;
-            break;
-        }
-    }
-    usched_mtx_unlock(&g_serviceLock);
-    if (device == NULL) {
-        ERROR("qcom-tlmm: %s: the driver serves at most %u TLMMs", path, __MAX_DEVICES);
-        usched_mtx_unlock(&g_lock);
-        return;
-    }
-
-    oserr = __StartDevice(device);
-    if (oserr != OS_EOK) {
-        (void)__ReleaseDevice(device);
-    }
-    usched_mtx_unlock(&g_lock);
-}
-
-oserr_t
-TlmmDeviceUnregister(
-    _In_ uuid_t deviceId)
-{
-    struct __TlmmDevice* device;
-    oserr_t              oserr;
-
-    usched_mtx_lock(&g_lock);
-    device = __FindDevice(deviceId);
-    if (device == NULL) {
-        usched_mtx_unlock(&g_lock);
-        return OS_ENOENT;
-    }
-    oserr = __ReleaseDevice(device);
-    usched_mtx_unlock(&g_lock);
-    return oserr;
-}
-
-void
-TlmmDeviceReleaseAll(void)
-{
-    usched_mtx_lock(&g_lock);
-    for (int i = 0; i < __MAX_DEVICES; i++) {
-        if (g_devices[i].Stage != __TlmmStageNone) {
-            (void)__ReleaseDevice(&g_devices[i]);
-        }
-    }
-    usched_mtx_unlock(&g_lock);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// The requests of deviced. Each holds g_serviceLock while it runs.
-
-oserr_t
-TlmmDeviceRoute(
-    _In_  uuid_t    deviceId,
+// interrupt_route: the interrupt resource that carries a pin. The flags do
+// not matter for the route. OS_ENOTSUPPORTED for a pin without a line of its
+// own, or when the PDC can't be used.
+static oserr_t
+__TlmmRoute(
+    _In_  void*     state,
     _In_  uint32_t  pin,
+    _In_  uint32_t  flags,
     _Out_ uint32_t* resourceIndex)
 {
-    struct __TlmmDevice* device;
+    struct __TlmmDevice* device = state;
     uint32_t             pdcPin;
-    oserr_t              oserr = OS_ENOENT;
+
+    (void)flags;
 
     // A pin only has a route when the connect for it can work later: a
     // usable PDC and a PDC pin for the line of its resource.
-    device = __LockServing(deviceId);
-    if (device != NULL) {
-        oserr = __PinRoute(device, pin, resourceIndex, &pdcPin);
-    }
-    usched_mtx_unlock(&g_serviceLock);
-    return oserr;
+    return __PinRoute(device, pin, resourceIndex, &pdcPin);
 }
 
-oserr_t
-TlmmDeviceConnect(
-    _In_ uuid_t   deviceId,
+// interrupt_connect: programs the PDC pin that drives line for the pin's
+// trigger and enables it. OS_EEXISTS for a pin that is connected already,
+// OS_ENOTSUPPORTED for a pin or line without a PDC pin, OS_EINVALPARAMS for
+// a line that is not the one of the pin's resource, or the error of the
+// write.
+static oserr_t
+__TlmmConnect(
+    _In_ void*    state,
     _In_ uint32_t pin,
     _In_ uint32_t flags,
     _In_ uint32_t line)
 {
-    struct __TlmmDevice* device;
+    struct __TlmmDevice* device = state;
     uint32_t             resource;
     uint32_t             pdcPin;
-    oserr_t              oserr = OS_ENOENT;
-
-    device = __LockServing(deviceId);
-    if (device == NULL) {
-        usched_mtx_unlock(&g_serviceLock);
-        return oserr;
-    }
+    oserr_t              oserr;
 
     // The PDC pin comes from pin alone. line must be the GSIV of the pin's
     // resource, so a caller can't type and enable a PDC pin that belongs to
@@ -595,7 +412,9 @@ TlmmDeviceConnect(
     } else if (device->Pins[resource] == __TlmmPinConnected) {
         oserr = OS_EEXISTS;
     } else {
+        usched_mtx_lock(&g_pdcLock);
         oserr = TLMMPdcConnect(&device->Pdc, pdcPin, flags);
+        usched_mtx_unlock(&g_pdcLock);
         if (oserr == OS_EOK) {
             device->Pins[resource] = __TlmmPinConnected;
             device->PdcPins[resource] = pdcPin;
@@ -603,34 +422,65 @@ TlmmDeviceConnect(
                    line, pdcPin, flags);
         }
     }
-    usched_mtx_unlock(&g_serviceLock);
     return oserr;
 }
 
-oserr_t
-TlmmDeviceDisconnect(
-    _In_ uuid_t   deviceId,
+// interrupt_disconnect: clears the enable of a connected pin. OS_ENOENT for
+// a pin that is not connected, or the error of the write.
+static oserr_t
+__TlmmDisconnect(
+    _In_ void*    state,
     _In_ uint32_t pin)
 {
-    struct __TlmmDevice* device;
+    struct __TlmmDevice* device = state;
     uint32_t             resource;
-    oserr_t              oserr = OS_ENOENT;
-
-    device = __LockServing(deviceId);
-    if (device == NULL) {
-        usched_mtx_unlock(&g_serviceLock);
-        return oserr;
-    }
+    oserr_t              oserr;
 
     if (TLMMRouteResource(pin, device->ResourceCount, &resource) != OS_EOK ||
         device->Pins[resource] != __TlmmPinConnected) {
         oserr = OS_ENOENT;
     } else {
+        usched_mtx_lock(&g_pdcLock);
         oserr = TLMMPdcDisconnect(&device->Pdc, device->PdcPins[resource]);
+        usched_mtx_unlock(&g_pdcLock);
         if (oserr == OS_EOK) {
             device->Pins[resource] = __TlmmPinIdle;
         }
     }
-    usched_mtx_unlock(&g_serviceLock);
     return oserr;
 }
+
+// No line function: the driver touches no TLMM register, so it reads and
+// changes no line.
+static const PlatformGpioOperations_t g_gpioOperations = {
+    PLATFORM_GPIO_PROTOCOL,
+    .InterruptRoute = __TlmmRoute,
+    .InterruptConnect = __TlmmConnect,
+    .InterruptDisconnect = __TlmmDisconnect
+};
+
+static const PlatformControllerBlockType_t g_blockTypes[] = {
+    {
+        .Kind = __TLMM_KIND,
+        .AcpiId = "QCOM0F0C",
+        .StateSize = sizeof(struct __TlmmDevice),
+        .RangeMode = PlatformControllerRangesOptional,
+        .Operations = {
+            .Describe = __TlmmDescribe,
+            .SelectRanges = __TlmmSelectRanges,
+            .Check = __TlmmCheck,
+            .CanStop = __TlmmCanStop,
+            .Restore = __TlmmRestore
+        },
+        .Gpio = &g_gpioOperations
+    }
+};
+
+static const PlatformControllerModule_t g_module = {
+    .LogTag = "qcom-tlmm",
+    .Types = g_blockTypes,
+    .TypeCount = sizeof(g_blockTypes) / sizeof(g_blockTypes[0]),
+    .Description = PlatformControllerDescriptionAcpi
+};
+
+PLATFORM_CONTROLLER_MODULE(g_module)

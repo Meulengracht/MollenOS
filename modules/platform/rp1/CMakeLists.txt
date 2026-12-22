@@ -32,8 +32,6 @@ add_module_target(rp1 ""
     clocks.c
     device.c
     gpio.c
-    main.c
-    service.c
     steps.c
 )
 add_dependencies(rp1 contract_servers)

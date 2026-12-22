@@ -20,7 +20,10 @@
  * 1. DevicePrepare. deviced starts the port's reference clock and gives its
  *    pins the UART function. No register may be touched before this.
  * 2. Map the register window and read the reference clock rate. A port the
- *    ACPI device bus describes has no clock, and runs at a fixed rate.
+ *    ACPI device bus describes has no clock, and runs at a fixed rate. A
+ *    Device Tree port finds its reference clock by the name "uartclk" in
+ *    "clock-names", as the PL011 binding names it. A node without
+ *    "clock-names" uses clock 0.
  * 3. Turn the port off and mask it, so the interrupt cannot fire early.
  * 4. Install the interrupt.
  * 5. Start the port with the default line settings.
@@ -38,6 +41,7 @@
  */
 
 #include <ddk/devices/clock.h>
+#include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
 #include <os/usched/mutex.h>
@@ -57,6 +61,44 @@ __FindPort(
     return list_find_value(&g_ports, (void*)(uintptr_t)deviceId);
 }
 
+// The name of the reference clock (UARTCLK) in "clock-names". Its rate is
+// what the baud rate divides.
+#define PL011_REFERENCE_CLOCK_NAME "uartclk"
+
+// Finds the position of the reference clock in the "clocks" of a Device Tree
+// port: the position of "uartclk" in "clock-names", or 0 when the node has
+// no "clock-names". A node that names its clocks but not "uartclk" is refused.
+static oserr_t
+__ReferenceClockIndex(
+    _In_  Pl011Port_t* port,
+    _Out_ uint32_t*    index)
+{
+    DeviceFirmwareNode_t node;
+    uint32_t             count;
+    oserr_t              status;
+
+    status = DeviceFirmwareNodeRead(port->DeviceId, &node);
+    if (status != OS_EOK) {
+        ERROR("PL011 %u: reading the firmware node failed: %u", port->DeviceId, status);
+        return status;
+    }
+
+    if (DeviceFirmwareNodeProperty(&node, "clock-names", NULL) == NULL) {
+        DeviceFirmwareNodeDestroy(&node);
+        *index = 0;
+        return OS_EOK;
+    }
+
+    status = DeviceFirmwareNodeStringIndex(&node, "clock-names", PL011_REFERENCE_CLOCK_NAME, index, &count);
+    DeviceFirmwareNodeDestroy(&node);
+    if (status != OS_EOK) {
+        ERROR("PL011 %u: clock-names has no usable \"%s\" entry: %u",
+            port->DeviceId, PL011_REFERENCE_CLOCK_NAME, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 // Moves the port from PL011_PORT_NEW to PL011_PORT_MAPPED: prepare the
 // device, map its register window and read its clock rate.
 static oserr_t
@@ -65,6 +107,7 @@ __MapPort(
 {
     struct DeviceResources resources;
     DeviceIo_t*            window;
+    uint32_t               clockIndex;
     oserr_t                status;
 
     status = DeviceSetStage(port->DeviceId, DevicePrepare);
@@ -108,8 +151,13 @@ __MapPort(
         return OS_EOK;
     }
 
-    // Clock 0 is the reference clock (UARTCLK) that the baud rate divides.
-    status = DeviceClockGetRate(port->DeviceId, 0, &port->Hardware.ClockRate);
+    // __ReferenceClockIndex logs its own failures.
+    status = __ReferenceClockIndex(port, &clockIndex);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = DeviceClockGetRate(port->DeviceId, clockIndex, &port->Hardware.ClockRate);
     if (status != OS_EOK) {
         ERROR("PL011 %u: reading the reference clock rate failed: %u", port->DeviceId, status);
         return status;

@@ -3,8 +3,9 @@
 This module is the driver for the register blocks of the Broadcom SoC of the
 Raspberry Pi 4 and 5 (BCM2711, BCM2712). deviced registers each block with it
 as a device of its own, the same way it does for the blocks of the RP1 chip
-(`modules/platform/rp1`). The driver reads the node of each device and picks
-the kind of block by its compatible (`g_blockTypes` in `device.c`). It serves
+(`modules/platform/rp1`). The driver picks the kind of block by the
+compatible list deviced sends with each device (`g_blockTypes` in
+`device.c`). It serves
 three kinds: the GPIO blocks of the BCM2712, the HDMI dvp blocks of the
 BCM2711 and BCM2712, and the V3D power domain and reset of the pm block of
 both chips. A node with any other compatible is refused. Before 2026-12-20
@@ -33,9 +34,7 @@ each block.
 
 | File | Job |
 | --- | --- |
-| `main.c` | Module entry points and the driver contract handlers. |
-| `device.c`, `device.h` | The block table, and the setup, range check, restore and logging callbacks of each kind of block for the shared controller host in `modules/platform/common/controller-host.c`. The lookups that give a request only a block of its own kind. |
-| `service.c` | The GPIO requests for a GPIO block, the reset and clock requests for a dvp block, and the power domain and reset requests for a pm block, each run under the service lock. |
+| `device.c` | The block table, the setup, range check, restore and logging hooks of each kind of block, and its tables of chip functions: GPIO for a GPIO block, reset and clock for a dvp block, power domain and reset for a pm block. Then `PLATFORM_CONTROLLER_MODULE`. The shared controller host in `modules/platform/common` supplies the module entry points, the driver contract handlers and the request handlers, which run each chip function under the block's serve lock. A request of a contract the block has no table for answers `OS_ENOTSUPPORTED`. |
 | `gio.c`, `gio.h` | The bank layout of a GPIO block from the firmware node, and the line requests on its registers. |
 | `dvp.c`, `dvp.h` | The reset lines and clock gates of a dvp block on its registers, and the rate of its parent clock. |
 | `pm.c`, `pm.h` | The V3D power domain and reset of a pm block: the GRAFX register and, on the BCM2711, the GPU's bus bridge. |
@@ -189,7 +188,9 @@ in `boards/bcm.c`), so the node is handed to this driver without them.
 
 Setup runs when deviced registers a block:
 
-1. `DeviceFirmwareNodeRead`, and the kind of block from the compatible. A
+1. The kind of block from the compatible list of the description deviced
+   sends (the block table `g_blockTypes` in `device.c`, searched by the
+   shared host), then `DeviceFirmwareNodeRead` for a GPIO or pm block. A
    compatible the driver does not know stops setup here. For a GPIO block,
    a missing or bad `brcm,gpio-bank-widths` stops setup here too, before
    anything is prepared.
@@ -219,26 +220,32 @@ with `OS_ECANCELLED` (12) for a driver that never opened a DMA context. The
 first Compute Module 5 run failed exactly there. Its log line, with the old
 prefix of the module, was `BRCMSTB-GPIO 15: starting the device failed: 12`.
 
-Teardown, from `OnUnregister` or `OnUnload`, runs the other way:
+Teardown runs when the module stops (`OnUnload`, from the driver contract's
+`stop` or from `exit`), and after a failed setup. It runs the other way:
 
 1. `DeviceControllerDisable` with the kinds it enabled. `OS_EBUSY` means a
    device still uses a line or a clock, so the block keeps serving and
-   stays registered. `OS_ENOENT` means
-   deviced already ended the controller, which counts as done.
+   stays listed. `OS_ENOENT` means deviced already ended the controller,
+   which counts as done.
 2. The block stops serving. A running request finishes first.
 3. `DeviceIoRelease`, then `DeviceStop`, which undoes `DevicePrepare`.
 
-Each step runs once. A failed step keeps the block on the list, and the next
-unregistration starts at that step. There is no cleanup job as in the
-firmware driver, because deviced asks again when it removes the device.
+Each step runs once. A failed step is logged and ends the teardown of that
+block, which keeps what was not released, and the next block is torn down.
+Nothing tries again, except that the module stop makes one more attempt for
+a block whose setup failed and whose teardown did not finish. The driver
+contract has no call that removes a single device.
 
 The shared host (`modules/platform/common/controller-host.c`) runs this order
-and manages the device list, the protocol registration, and the two locks.
-`Lock` serializes registration, teardown and unload, which call deviced.
-`ServiceLock` protects the device list and the serving state. A request
-holds it while it runs, so two requests never change a register at the same
-time. It is never held across a call to deviced, since deviced may send a
-request while it handles one of the driver's calls.
+and manages the device list, the protocol registration, and the locks.
+`Lock` serializes registration and the module stop, which call deviced.
+`ListLock` protects the device list and is held only to find a device. Each
+block has its own `ServeLock`, which a request of that block holds while it
+runs, so two requests never change a register of one block at the same
+time, while a request to another block goes on. No two blocks share a
+register or any driver state. No lock is held across a call to deviced,
+since deviced may send a request while it handles one of the driver's
+calls.
 
 ## Logging
 
@@ -252,6 +259,7 @@ step or refused request, naming the line, clock or register.
 
 ## Tests
 
-`python3 testing/brcmstb_gpio_test.py --mutation-check`,
-`python3 testing/brcm_soc_dvp_test.py --mutation-check` and
-`python3 testing/brcm_soc_pm_test.py --mutation-check`, see BUILDING.md.
+`python3 testing/brcm_soc_dvp_test.py --mutation-check` (the dvp block, the
+block table and the GPIO block next to it) and
+`python3 testing/brcm_soc_pm_test.py --mutation-check` (the pm blocks), see
+BUILDING.md.

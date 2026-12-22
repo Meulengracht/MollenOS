@@ -14,10 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Setup and release of one firmware mailbox device: DevicePrepare and
- * DeviceStart, register window, DMA context and message page, and the board
- * information the firmware reports. These steps call deviced, so they run
- * only from registration and teardown, never from a GPIO or clock request.
+ * The setup and teardown steps of one firmware mailbox device that the
+ * shared controller host calls through device.c: finding the register
+ * window, the DMA context and message page, and the board information the
+ * firmware reports. The host prepares, maps, starts and stops the device.
+ * These steps call deviced, so they run only from registration and teardown,
+ * never from a GPIO or clock request.
  */
 
 #include <ddk/devices/resources.h>
@@ -46,9 +48,10 @@ RpiFirmwareInitialize(
     usched_mtx_init(&firmware->CallLock, USCHED_MUTEX_PLAIN);
 }
 
-static oserr_t
-__AcquireRegisters(
-    _In_ RpiFirmware_t* firmware)
+oserr_t
+RpiFirmwareFindWindow(
+    _In_  RpiFirmware_t* firmware,
+    _Out_ DeviceIo_t*    windowOut)
 {
     struct DeviceResources resources;
     DeviceIo_t*            window;
@@ -72,19 +75,14 @@ __AcquireRegisters(
         return OS_ENOTSUPPORTED;
     }
 
-    firmware->Registers = *window;
-    oserr = DeviceIoAcquire(&firmware->Registers);
-    if (oserr != OS_EOK) {
-        ERROR("RPI-FW %u: acquiring the register window failed: %u", firmware->DeviceId, oserr);
-        return oserr;
-    }
-    firmware->Stage = RpiFirmwareStageRegisters;
+    *windowOut = *window;
     return OS_EOK;
 }
 
-static oserr_t
-__AllocateMessagePage(
-    _In_ RpiFirmware_t* firmware)
+oserr_t
+RpiFirmwareOpenMessagePage(
+    _In_ RpiFirmware_t* firmware,
+    _In_ DeviceIo_t*    registers)
 {
     struct DMARequirements   requirements = {
         .Length = RPI_FIRMWARE_PAGE_SIZE,
@@ -97,7 +95,7 @@ __AllocateMessagePage(
     oserr_t                  oserr;
 
     // A failed open may still hand back a context that only exists for
-    // cleanup. It is kept, and RpiFirmwareRelease closes it.
+    // cleanup. It is kept, and RpiFirmwareCloseMessagePage closes it.
     oserr = DMAOpen(firmware->DeviceId, __DMA_ADDRESS_LIMIT, &firmware->Dma);
     if (oserr != OS_EOK) {
         ERROR("RPI-FW %u: opening the DMA context failed: %u", firmware->DeviceId, oserr);
@@ -119,7 +117,7 @@ __AllocateMessagePage(
 
     oserr = RpiMailboxInitialize(
         &firmware->Mailbox,
-        &firmware->Registers,
+        registers,
         DMABufferData(firmware->Buffer),
         RPI_FIRMWARE_PAGE_SIZE,
         segments[0].Address
@@ -127,7 +125,7 @@ __AllocateMessagePage(
     if (oserr != OS_EOK) {
         return oserr;
     }
-    firmware->Stage = RpiFirmwareStageMailbox;
+    firmware->MailboxState = RpiFirmwareMailboxReady;
     return OS_EOK;
 }
 
@@ -264,67 +262,15 @@ __LogBoard(
 }
 
 oserr_t
-RpiFirmwareSetup(
+RpiFirmwareLogBoard(
     _In_ RpiFirmware_t* firmware)
 {
     oserr_t oserr;
-
-    oserr = DeviceSetStage(firmware->DeviceId, DevicePrepare);
-    if (oserr != OS_EOK) {
-        ERROR("RPI-FW %u: preparing the device failed: %u", firmware->DeviceId, oserr);
-        return oserr;
-    }
-    firmware->Stage = RpiFirmwareStagePrepared;
-
-    oserr = __AcquireRegisters(firmware);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    // The page exists before DeviceStart, which lets the firmware reach
-    // memory through the device's DMA description.
-    oserr = __AllocateMessagePage(firmware);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    oserr = DeviceSetStage(firmware->DeviceId, DeviceStart);
-    if (oserr != OS_EOK) {
-        ERROR("RPI-FW %u: starting the device failed: %u", firmware->DeviceId, oserr);
-        return oserr;
-    }
-    firmware->Stage = RpiFirmwareStageStarted;
 
     usched_mtx_lock(&firmware->CallLock);
     oserr = __LogBoard(firmware);
     usched_mtx_unlock(&firmware->CallLock);
     return oserr;
-}
-
-// Release steps, to tell their failure lines apart.
-enum __ReleaseStep {
-    __ReleaseStepAnswerOwed = 1,
-    __ReleaseStepFree,
-    __ReleaseStepClose,
-    __ReleaseStepRegisters,
-    __ReleaseStepStop
-};
-
-// Writes the line for a failed release step. The cleanup job tries again
-// once a second, so the same failure is written again only after
-// RPI_LOG_REPEAT_INTERVAL_US.
-static void
-__LogReleaseFailure(
-    _In_ RpiFirmware_t*     firmware,
-    _In_ enum __ReleaseStep step,
-    _In_ const char*        text,
-    _In_ oserr_t            oserr)
-{
-    uint32_t heldBack;
-
-    if (RpiLogShouldWrite(&firmware->ReleaseLimit, 0, step, (uint32_t)oserr, &heldBack)) {
-        ERROR("RPI-FW %u: %s: %u, %u repeats not logged", firmware->DeviceId, text, oserr, heldBack);
-    }
 }
 
 static oserr_t
@@ -341,40 +287,36 @@ __FreeMessagePage(
     // A call that timed out leaves its slot to the firmware until the answer
     // comes. Look for answers that came since, and keep the page while any
     // slot still waits.
-    if (firmware->Stage >= RpiFirmwareStageMailbox) {
+    if (firmware->MailboxState == RpiFirmwareMailboxReady) {
         usched_mtx_lock(&firmware->CallLock);
         RpiMailboxDrain(&firmware->Mailbox);
         answerOwed = RpiMailboxHasWaitingSlots(&firmware->Mailbox);
         usched_mtx_unlock(&firmware->CallLock);
         if (answerOwed) {
-            __LogReleaseFailure(firmware, __ReleaseStepAnswerOwed,
-                "the firmware still owes an answer, keeping the message page", OS_EBUSY);
+            ERROR("RPI-FW %u: the firmware still owes an answer, keeping the message page", firmware->DeviceId);
             return OS_EBUSY;
         }
     }
 
     oserr = DMAFree(&firmware->Buffer);
     if (oserr != OS_EOK) {
-        __LogReleaseFailure(firmware, __ReleaseStepFree, "freeing the message page failed", oserr);
+        ERROR("RPI-FW %u: freeing the message page failed: %u", firmware->DeviceId, oserr);
         return oserr;
     }
 
-    // Without the page there is no mailbox transport and no started device
-    // left to undo. The register window and DevicePrepare still are.
-    if (firmware->Stage > RpiFirmwareStageRegisters) {
-        firmware->Stage = RpiFirmwareStageRegisters;
-    }
+    // Without the page there is no mailbox transport left.
+    firmware->MailboxState = RpiFirmwareMailboxNone;
     return OS_EOK;
 }
 
 oserr_t
-RpiFirmwareRelease(
+RpiFirmwareCloseMessagePage(
     _In_ RpiFirmware_t* firmware)
 {
     oserr_t oserr;
 
-    // Each step lowers Stage or clears its own pointer when it succeeds, so a
-    // retry starts at the step that failed.
+    // Each step clears its own pointer when it succeeds, so a step that
+    // already ran is not repeated.
     oserr = __FreeMessagePage(firmware);
     if (oserr != OS_EOK) {
         return oserr;
@@ -383,29 +325,9 @@ RpiFirmwareRelease(
     if (firmware->Dma != NULL) {
         oserr = DMAClose(&firmware->Dma);
         if (oserr != OS_EOK) {
-            __LogReleaseFailure(firmware, __ReleaseStepClose, "closing the DMA context failed", oserr);
+            ERROR("RPI-FW %u: closing the DMA context failed: %u", firmware->DeviceId, oserr);
             return oserr;
         }
-    }
-
-    if (firmware->Stage >= RpiFirmwareStageRegisters) {
-        oserr = DeviceIoRelease(&firmware->Registers);
-        if (oserr != OS_EOK) {
-            __LogReleaseFailure(firmware, __ReleaseStepRegisters, "releasing the register window failed", oserr);
-            return oserr;
-        }
-        firmware->Stage = RpiFirmwareStagePrepared;
-    }
-
-    // DeviceStop also undoes a DevicePrepare that was never followed by a
-    // successful DeviceStart.
-    if (firmware->Stage >= RpiFirmwareStagePrepared) {
-        oserr = DeviceSetStage(firmware->DeviceId, DeviceStop);
-        if (oserr != OS_EOK) {
-            __LogReleaseFailure(firmware, __ReleaseStepStop, "stopping the device failed", oserr);
-            return oserr;
-        }
-        firmware->Stage = RpiFirmwareStageNone;
     }
     return OS_EOK;
 }

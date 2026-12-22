@@ -17,9 +17,11 @@
  * I2C HID devices: start, stop, and the worker that reads the reports.
  *
  * Start of a device, in this order:
- * 1. Ask the bus for the connections (I4): the HID descriptor register, the
- *    I2C connection with the controller's driver, and the interrupt line: a
- *    GpioInt pin with a route, else an Interrupt descriptor. A device
+ * 1. Ask the bus for the connections (I4), and have deviced evaluate the
+ *    device's HID over I2C _DSM for the HID descriptor register: the
+ *    register, the I2C connection with the controller's driver, and the
+ *    interrupt line: a GpioInt pin with a route, else an Interrupt
+ *    descriptor. A device
  *    without a line is refused (I14), and so are a level line (I10, see
  *    interrupt.h), a line the bus shares, and an address the contract does
  *    not take. Nothing is asked of the device or the bus before these checks
@@ -59,6 +61,7 @@
  * buffer, the HID core state and DeviceStop.
  */
 
+#include <ddk/devices/acpi-evaluate.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/device.h>
 #include <ddk/devices/resources.h>
@@ -187,9 +190,79 @@ __TakeI2cConnection(
     return OS_EOK;
 }
 
+// The HID over I2C _DSM (Microsoft's "HID over I2C protocol specification",
+// and i2c_hid_acpi_get_descriptor in Linux): UUID
+// 3cdff6f7-4267-4555-ad05-b30a3d8938de, revision 1, function 1 answers the
+// register of the HID descriptor. The UUID is written in the byte order of
+// ToUUID: the first three groups little endian, the last two as written.
+static const uint8_t g_hidDsmUuid[16] = {
+    0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45,
+    0xAD, 0x05, 0xB3, 0x0A, 0x3D, 0x89, 0x38, 0xDE
+};
+#define __HID_DSM_REVISION 1U
+#define __HID_DSM_FUNCTION 1U
+
+// Has deviced evaluate the HID over I2C _DSM of the device and takes the
+// register of the HID descriptor from its answer, which must be an integer
+// of at most 16 bits. Runs in the start job before any transfer and before
+// the interrupt line is reserved. The evaluation may wait up to its deadline
+// (5 seconds). A device without a usable answer is refused with one line
+// that names the answer: OS_ENOTSUPPORTED for an answer about the _DSM
+// itself, the error of the request otherwise.
+static oserr_t
+__ReadDescriptorRegister(
+    _InOut_ I2CHidDevice_t* device)
+{
+    DeviceAcpiCall_t* call;
+    DeviceAcpiValue_t result;
+    uint64_t          value;
+    oserr_t           status;
+
+    // The request is about 1 KiB, too much for the stack of the start job.
+    call = malloc(sizeof(DeviceAcpiCall_t));
+    if (call == NULL) {
+        ERROR("HID %u: %s: no memory to evaluate its _DSM, the device is not used", device->DeviceId,
+              device->Name);
+        return OS_EOOM;
+    }
+
+    status = DeviceAcpiEvaluateDsm(device->DeviceId, g_hidDsmUuid, __HID_DSM_REVISION, __HID_DSM_FUNCTION, call,
+                                   &result);
+    switch (status) {
+        case OS_EOK:
+            break;
+        case OS_ENOENT:
+            ERROR("HID %u: %s: it has no _DSM, so the register of its HID descriptor is not known, "
+                  "the device is not used", device->DeviceId, device->Name);
+            free(call);
+            return OS_ENOTSUPPORTED;
+        case OS_EDEVFAULT:
+            ERROR("HID %u: %s: its HID _DSM failed (deviced logs the AML error), so the register of its HID "
+                  "descriptor is not known, the device is not used", device->DeviceId, device->Name);
+            free(call);
+            return OS_ENOTSUPPORTED;
+        default:
+            ERROR("HID %u: %s: evaluating its HID _DSM failed (%u), the device is not used", device->DeviceId,
+                  device->Name, status);
+            free(call);
+            return status;
+    }
+
+    status = DeviceAcpiValueInteger(&result, &value);
+    if (status != OS_EOK || value > UINT16_MAX) {
+        ERROR("HID %u: %s: its HID _DSM answered no 16-bit register (value type %u), the device is not used",
+              device->DeviceId, device->Name, result.Type);
+        free(call);
+        return OS_ENOTSUPPORTED;
+    }
+    device->DescriptorRegister = (uint16_t)value;
+    free(call);
+    return OS_EOK;
+}
+
 // Steps:
-// 1. The device part: the HID descriptor register from the _DSM, and the
-//    number of connections and Interrupt descriptors.
+// 1. The device part: the number of connections and Interrupt descriptors,
+//    then the HID descriptor register from the _DSM.
 // 2. Each connection in _CRS order. The first I2C connection is the device's
 //    bus, later ones are left alone. The first GpioInt pin with a route is
 //    its interrupt.
@@ -214,14 +287,14 @@ __ReadConnections(
         return status;
     }
 
-    if (!(answer.Flags & DEVICE_CONNECTIONS_HID_DESCRIPTOR) || answer.HidDescriptorAddress > UINT16_MAX) {
-        ERROR("HID %u: %s: the bus has no HID descriptor register for it (its _DSM gave none), "
-              "the device is not used", device->DeviceId, device->Name);
-        return OS_ENOTSUPPORTED;
-    }
-    device->DescriptorRegister = (uint16_t)answer.HidDescriptorAddress;
     connections = answer.ConnectionCount;
     interrupts = answer.InterruptCount;
+
+    // Logs its own refusal.
+    status = __ReadDescriptorRegister(device);
+    if (status != OS_EOK) {
+        return status;
+    }
 
     for (uint32_t i = 0; i < connections; i++) {
         status = DeviceConnectionsQuery(device->DeviceId, i, &answer);

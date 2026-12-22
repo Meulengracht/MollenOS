@@ -289,14 +289,17 @@ GeniControllerWaitReady(
 
 /**
  * @brief Give the SCL timing of a controller: the 400 kHz row of its CLKD
- * package from the ACPI bus (decision I11), or the 400 kHz row of system's
- * table for a 19.2 MHz source clock when CLKD has no usable row. A row that
- * is passed by gives one debug line.
+ * package (decision I11), which the driver evaluates through deviced, or
+ * the 400 kHz row of system's table for a 19.2 MHz source clock when the
+ * device has no CLKD, CLKD fails, times out or has another form, or has no
+ * usable row. Each such case gives one debug line. May wait up to the
+ * deadline of an evaluation (5 seconds), so it runs in the start only.
  *
  * @param deviceId Device of the controller.
  * @param path     Its ACPI path, for the log.
  * @param timing   Receives the timing.
- * @return OS_EOK, or the error of the connections request.
+ * @return OS_EOK, OS_EOOM, or the error of the request when deviced or the
+ *         transport refused it (OS_EPERMISSIONS, OS_EPROTOCOL and the like).
  */
 __EXTERN oserr_t
 GeniTimingQuery(

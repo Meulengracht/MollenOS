@@ -35,9 +35,7 @@ add_module_target(brcm-soc ""
     device.c
     dvp.c
     gio.c
-    main.c
     pm.c
-    service.c
 )
 add_dependencies(brcm-soc contract_servers)
 target_link_libraries(brcm-soc PRIVATE platform-common)
