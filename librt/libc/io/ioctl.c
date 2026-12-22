@@ -22,8 +22,8 @@
 
 int ioctl(int iod, unsigned long request, ...)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
-    oserr_t      status;
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
+    oserr_t         status;
     va_list         args;
     
     if (!handle) {
@@ -32,6 +32,7 @@ int ioctl(int iod, unsigned long request, ...)
     }
 
     if (!handle->Ops->ioctl) {
+        stdio_handle_release(handle);
         errno = ENOTSUP;
         return -1;
     }
@@ -39,6 +40,7 @@ int ioctl(int iod, unsigned long request, ...)
     va_start(args, request);
     status = handle->Ops->ioctl(handle, (int)request, args);
     va_end(args);
+    stdio_handle_release(handle);
     if (status == OS_ENOTSUPPORTED) {
         errno = EBADF;
         return -1;

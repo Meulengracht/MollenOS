@@ -25,7 +25,7 @@ int chsize(
     _In_ int  fd,
     _In_ long size)
 {
-    stdio_handle_t* handle = stdio_handle_get(fd);
+    stdio_handle_t* handle = stdio_handle_acquire(fd);
     oserr_t         oserr;
 
     if (handle == NULL) {
@@ -35,10 +35,12 @@ int chsize(
 
     if (handle->Ops->resize) {
         oserr = handle->Ops->resize(handle, size);
+        stdio_handle_release(handle);
         if (oserr != OS_EOK) {
             return OsErrToErrNo(oserr);
         }
     } else {
+        stdio_handle_release(handle);
         errno = ENOTSUP;
         return -1;
     }

@@ -48,6 +48,8 @@ int socketpair(int domain, int type, int protocol, int* iods)
 {
     stdio_handle_t* io_object1;
     stdio_handle_t* io_object2;
+    OSHandle_t      handle1;
+    OSHandle_t      handle2;
     int             status;
 
     if (!iods) {
@@ -71,16 +73,24 @@ int socketpair(int domain, int type, int protocol, int* iods)
         return -1;
     }
 
-    io_object1 = stdio_handle_get(iods[0]);
-    io_object2 = stdio_handle_get(iods[1]);
+    // netd only needs the IDs of the sockets, so the uses are given back before
+    // the wait for the answer.
+    io_object1 = stdio_handle_acquire(iods[0]);
+    io_object2 = stdio_handle_acquire(iods[1]);
     if (io_object1 == NULL || io_object2 == NULL) {
+        stdio_handle_release(io_object1);
+        stdio_handle_release(io_object2);
         _set_errno(EBADF);
         status = -1;
     } else {
+        handle1 = io_object1->OSHandle;
+        handle2 = io_object2->OSHandle;
+        stdio_handle_release(io_object1);
+        stdio_handle_release(io_object2);
         status = OsErrToErrNo(
                 OSSocketPair(
-                        &io_object1->OSHandle,
-                        &io_object2->OSHandle
+                        &handle1,
+                        &handle2
                 )
         );
     }

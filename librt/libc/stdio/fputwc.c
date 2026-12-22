@@ -27,21 +27,26 @@ wint_t fputwc(
     _In_ FILE*   stream)
 {
     stdio_handle_t* handle;
+    unsigned int    xtFlags;
     if (!stream) {
         _set_errno(EINVAL);
         return WEOF;
     }
     
-    handle = stdio_handle_get(stream->IOD);
+    handle = stdio_handle_acquire(stream->IOD);
     if (!handle) {
         _set_errno(EBADFD);
         return WEOF;
     }
 
+    // Only the mode is needed. The writes below look the descriptor up again.
+    xtFlags = handle->XTFlags;
+    stdio_handle_release(handle);
+
     /* If this is a real file stream (and not some temporary one for
        sprintf-like functions), check whether it is opened in text mode.
        In this case, we have to perform an implicit conversion to ANSI. */
-    if (!__FILE_IsStrange(stream) && handle->XTFlags & __IO_TEXTMODE) {
+    if (!__FILE_IsStrange(stream) && xtFlags & __IO_TEXTMODE) {
         /* Convert to multibyte in text mode */
         char mbc[MB_LEN_MAX];
         int mb_return;

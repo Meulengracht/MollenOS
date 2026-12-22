@@ -34,6 +34,8 @@ struct __mmap_item {
     // In the event that the fd gets closed while having mmap
     // mappings around, we must also keep track of this handle,
     // so we can properly expose of it once there are no more.
+    // This is a plain copy without a reference of its own. A file mapping stays
+    // valid after a close, because OSFileViewCreate took a reference for its view.
     OSHandle_t OSHandle;
 
     // Also keep the io descriptor, so we can verify whether
@@ -247,20 +249,27 @@ __mmap_file(
         _In_ off_t  offset)
 {
     stdio_handle_t* handle;
+    OSHandle_t      osHandle;
     oserr_t         oserr;
     void*           mapping;
 
-    handle = stdio_handle_get(iod);
+    handle = stdio_handle_acquire(iod);
     if (stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         errno = EBADFD;
         return NULL;
     }
+
+    // The file view only needs the ID of the file, and takes its own reference
+    // before it waits for data. The call fails if the file is closed before that.
+    osHandle = handle->OSHandle;
+    stdio_handle_release(handle);
 
     // TODO: when we support MAP_FIXED then we can use this parameter
     _CRT_UNUSED(addr);
 
     oserr = OSFileViewCreate(
-            &handle->OSHandle,
+            &osHandle,
             __mmap_fileview_flags(flags, prot),
             offset,
             length,
@@ -271,7 +280,7 @@ __mmap_file(
         return NULL;
     }
 
-    __add_mmap(&handle->OSHandle, iod, (uintptr_t)mapping, length);
+    __add_mmap(&osHandle, iod, (uintptr_t)mapping, length);
     return mapping;
 }
 
@@ -332,7 +341,7 @@ munmap(
         return -1;
     }
 
-    if (mi->OriginalIOD) {
+    if (mi->OriginalIOD != -1) {
         // Fileview mapping
         oserr = OSFileViewUnmap(addr, length);
     } else {
@@ -389,6 +398,7 @@ msync(
     usched_mtx_lock(&g_mmapsLock);
     mi = __get_mmap_from_addr(addr);
     if (mi == NULL) {
+        usched_mtx_unlock(&g_mmapsLock);
         errno = ENOENT;
         return -1;
     }

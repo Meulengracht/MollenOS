@@ -23,8 +23,9 @@
 
 int getpeername(int iod, struct sockaddr* address_out, socklen_t* address_length_out)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
-    oserr_t oserr;
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
+    OSHandle_t      osHandle;
+    oserr_t         oserr;
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
@@ -34,9 +35,15 @@ int getpeername(int iod, struct sockaddr* address_out, socklen_t* address_length
     }
 
     if (stdio_handle_signature(handle) != NET_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
+
+    // netd only needs the ID of the socket. The use is given back before the wait
+    // for the answer, so a close on another thread can still end that wait.
+    osHandle = handle->OSHandle;
+    stdio_handle_release(handle);
 
     if (!address_out || !address_length_out) {
         _set_errno(EINVAL);
@@ -44,7 +51,7 @@ int getpeername(int iod, struct sockaddr* address_out, socklen_t* address_length
     }
 
     oserr = OSSocketAddress(
-            &handle->OSHandle,
+            &osHandle,
             SOCKET_ADDRESS_PEER,
             address_out,
             *address_length_out

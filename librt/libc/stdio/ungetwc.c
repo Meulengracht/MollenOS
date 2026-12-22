@@ -27,6 +27,7 @@ wint_t ungetwc(
     _In_ FILE*  file)
 {
     stdio_handle_t* handle;
+    unsigned int    xtFlags;
     wchar_t         mwc = wc;
 
     if (wc == WEOF) {
@@ -39,7 +40,7 @@ wint_t ungetwc(
     }
 
     flockfile(file);
-    handle = stdio_handle_get(file->IOD);
+    handle = stdio_handle_acquire(file->IOD);
     if (!handle) {
         // The stream's descriptor is not open. fgetwc reports the same.
         funlockfile(file);
@@ -47,7 +48,11 @@ wint_t ungetwc(
         return WEOF;
     }
 
-    if ((handle->XTFlags & __IO_UTF) || !(handle->XTFlags & __IO_TEXTMODE)) {
+    // Only the mode is needed, as the character goes back to the stream buffer.
+    xtFlags = handle->XTFlags;
+    stdio_handle_release(handle);
+
+    if ((xtFlags & __IO_UTF) || !(xtFlags & __IO_TEXTMODE)) {
         unsigned char *pp = (unsigned char *)&mwc;
         int i;
 

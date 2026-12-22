@@ -21,9 +21,10 @@
 
 int dup(int iod)
 {
-    stdio_handle_t* objectToCopy = stdio_handle_get(iod);
+    stdio_handle_t* objectToCopy = stdio_handle_acquire(iod);
     stdio_handle_t* duplicatedObject;
     int             status;
+    int             copy;
 
     if (objectToCopy == NULL) {
         errno = (EBADFD);
@@ -32,8 +33,12 @@ int dup(int iod)
 
     // So duplicated handles we never inherit unless specifically requested
     status = stdio_handle_clone(objectToCopy, &duplicatedObject);
+    stdio_handle_release(objectToCopy);
     if (status) {
         return status;
     }
-    return stdio_handle_iod(duplicatedObject);
+
+    copy = stdio_handle_iod(duplicatedObject);
+    stdio_handle_release(duplicatedObject);
+    return copy;
 }

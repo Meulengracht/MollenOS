@@ -39,7 +39,8 @@
 
 int listen(int iod, int backlog)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
+    oserr_t         oserr;
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
@@ -49,11 +50,14 @@ int listen(int iod, int backlog)
     }
 
     if (stdio_handle_signature(handle) != NET_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
 
-    return OsErrToErrNo(
-            OSSocketListen(&handle->OSHandle, backlog)
-    );
+    // OSSocketListen reads the type of the socket from its local state, so the use
+    // is held for the whole call. netd answers a listen at once.
+    oserr = OSSocketListen(&handle->OSHandle, backlog);
+    stdio_handle_release(handle);
+    return OsErrToErrNo(oserr);
 }

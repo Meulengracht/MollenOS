@@ -26,8 +26,9 @@ long long lseeki64(
 	_In_ long long  offset, 
 	_In_ int        whence)
 {
-    stdio_handle_t* handle   = stdio_handle_get(fd);
+    stdio_handle_t* handle   = stdio_handle_acquire(fd);
 	long long       position = 0;
+	oserr_t         oserr;
 
     if (handle == NULL) {
         _set_errno(EBADFD);
@@ -35,16 +36,20 @@ long long lseeki64(
     }
 
 	if (whence < 0 || whence > 2) {
+		stdio_handle_release(handle);
 		_set_errno(EINVAL);
 		return -1;
 	}
 
     if (!handle->Ops->seek) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSUP);
         return -1;
     }
 	
-	if (handle->Ops->seek(handle, whence, offset, &position)) {
+	oserr = handle->Ops->seek(handle, whence, offset, &position);
+	stdio_handle_release(handle);
+	if (oserr != OS_EOK) {
 		return -1;
 	}
 	return position;

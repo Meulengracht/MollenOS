@@ -67,11 +67,13 @@
 
 int accept(int iod, struct sockaddr* address, socklen_t* address_length)
 {
-    stdio_handle_t* source = stdio_handle_get(iod);
+    stdio_handle_t* source = stdio_handle_acquire(iod);
     stdio_handle_t* handle;
+    OSHandle_t      sourceHandle;
     OSHandle_t      osHandle;
     oserr_t         oserr;
     int             status;
+    int             newIod;
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
@@ -81,12 +83,19 @@ int accept(int iod, struct sockaddr* address, socklen_t* address_length)
     }
 
     if (stdio_handle_signature(source) != NET_SIGNATURE) {
+        stdio_handle_release(source);
         _set_errno(ENOTSOCK);
         return -1;
     }
 
+    // netd only needs the ID of the socket. The use is given back before the wait
+    // for a connection. A close on another thread then drops the last reference to
+    // the socket, and netd ends the wait with an error.
+    sourceHandle = source->OSHandle;
+    stdio_handle_release(source);
+
     oserr = OSSocketAccept(
-        &source->OSHandle,
+        &sourceHandle,
         address,
         address_length,
         &osHandle
@@ -117,5 +126,8 @@ int accept(int iod, struct sockaddr* address, socklen_t* address_length)
     
     stdio_handle_set_shared(handle);
     stdio_handle_set_handle(handle, &osHandle);
-    return stdio_handle_iod(handle);
+
+    newIod = stdio_handle_iod(handle);
+    stdio_handle_release(handle);
+    return newIod;
 }

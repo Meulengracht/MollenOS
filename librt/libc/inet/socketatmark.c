@@ -28,7 +28,7 @@
 
 int sockatmark(int iod)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
@@ -38,9 +38,11 @@ int sockatmark(int iod)
     }
 
     if (stdio_handle_signature(handle) != NET_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
+    stdio_handle_release(handle);
     _set_errno(ENOSYS);
     return -1;
 }

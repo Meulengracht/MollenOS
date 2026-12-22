@@ -23,6 +23,7 @@
 #include <internal/_file.h>
 #include <io.h>
 #include <ioctl.h>
+#include <os/syslog.h>
 #include <string.h>
 
 struct MemoryStream {
@@ -84,6 +85,7 @@ FILE* open_memstream(char** ptr, size_t* sizeloc)
 {
     struct MemoryStream* memoryStream;
     stdio_handle_t*      object;
+    FILE*                stream;
     int                  status;
 
     if (ptr == NULL || sizeloc == NULL) {
@@ -111,11 +113,16 @@ FILE* open_memstream(char** ptr, size_t* sizeloc)
 
     status = stdio_handle_set_buffered(object, NULL, _IOWR, _IOFBF);
     if (status) {
-        stdio_handle_delete(object);
-        __memstream_delete(memoryStream);
+        // The close method frees the memory stream.
+        if (stdio_handle_close(object)) {
+            ERROR("open_memstream: closing the unfinished stream failed: errno %i", errno);
+        }
         return NULL;
     }
-    return stdio_handle_stream(object);
+
+    stream = stdio_handle_stream(object);
+    stdio_handle_release(object);
+    return stream;
 }
 
 static oserr_t

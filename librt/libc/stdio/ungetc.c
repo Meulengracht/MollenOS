@@ -60,6 +60,7 @@ int ungetc(
     }
     *(file->Current) = (char)(character & 0xFF);
     clearerr(file);
+    funlockfile(file);
     return character;
 
 eof:

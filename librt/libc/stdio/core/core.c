@@ -23,12 +23,14 @@
 #include <os/handle.h>
 #include <os/syslog.h>
 #include <os/mollenos.h>
+#include <os/spinlock.h>
 #include <ds/hashtable.h>
 #include <errno.h>
 #include <internal/_io.h>
 #include <internal/_utils.h>
 #include <io.h>
 #include "private.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,12 +38,36 @@
 static uint64_t stdio_hash(const void* element);
 static int      stdio_cmp(const void* element1, const void* element2);
 
-static hashtable_t g_stdioObjects = { 0 };
-
-hashtable_t* IODescriptors(void)
-{
-    return &g_stdioObjects;
-}
+// The table of open descriptors. g_stdioObjectsLock must be held for every
+// access after StdioInitialize, also for a lookup, because adding or removing
+// an entry moves other entries and can replace the storage of the table.
+//
+// It is a spinlock, as lookups run before the userspace scheduler is up and a
+// lookup must never switch to another job. Hold it for the table operation
+// only. Code that runs with the lock held must not flush, close, log or call
+// any function that takes a descriptor number, as these look the descriptor up
+// and would wait for the lock forever. Growing or shrinking the table
+// allocates memory with the lock held. That is safe, as malloc and free use no
+// descriptors.
+//
+// The lock protects the table, not the handles in it. A handle stays in memory
+// while its use count (Uses) is above 0. The entry in the table counts as one
+// use. A use is only taken with the lock held and the entry in the table, so a
+// handle whose entry is gone gets no new users and its count reaches 0 once.
+// Giving a use back needs no lock. The thread that gives back the last one
+// cleans the handle up, which must happen without the lock.
+//
+// stdio_handle_get takes no use and is for the start-up code only (see private.h).
+//
+// A signal handler runs on the thread it interrupts. If that thread is inside
+// the lock and the handler uses a descriptor, the handler waits for the lock
+// forever. An exit() from a thread other than the primary one is such a case:
+// it sends SIGEXIT to the primary thread, and the handler there closes every
+// descriptor. The window is one table operation. This is accepted (2026-12-22),
+// as the lock of malloc has the same weakness. Such a hang shows as a process
+// that stops at its exit with one core busy.
+static hashtable_t g_stdioObjects     = { 0 };
+static spinlock_t  g_stdioObjectsLock = _SPN_INITIALIZER_NP;
 
 extern stdio_ops_t g_fmemOps;
 extern stdio_ops_t g_memstreamOps;
@@ -159,6 +185,8 @@ StdioConfigureStandardHandles(void)
     // inherits no stdio gets NULL_SIGNATURE descriptors, whose operations drop
     // writes and read end of file. If the process wants to get output it must
     // reopen the stdout/stderr handles.
+    // The process has only one thread here, so the use from the creation is
+    // given back at once and the use of the table keeps each handle.
     stdoutHandle = stdio_handle_get(STDOUT_FILENO);
     if (!stdoutHandle) {
         status = stdio_handle_create(
@@ -170,6 +198,7 @@ StdioConfigureStandardHandles(void)
                 &stdoutHandle
         );
         assert(status == 0);
+        stdio_handle_release(stdoutHandle);
     }
 
     stdinHandle = stdio_handle_get(STDIN_FILENO);
@@ -183,6 +212,7 @@ StdioConfigureStandardHandles(void)
                 &stdinHandle
         );
         assert(status == 0);
+        stdio_handle_release(stdinHandle);
     }
 
     stderrHandle = stdio_handle_get(STDERR_FILENO);
@@ -196,6 +226,7 @@ StdioConfigureStandardHandles(void)
                 &stderrHandle
         );
         assert(status == 0);
+        stdio_handle_release(stderrHandle);
     }
 
     stdio_handle_set_buffered(stdoutHandle, NULL, _IOWR, _IOLBF); // we buffer stdout as default
@@ -203,15 +234,87 @@ StdioConfigureStandardHandles(void)
     stdio_handle_set_buffered(stderrHandle, NULL, _IOWR, _IONBF);
 }
 
+void
+stdio_handle_enumerate(
+        _In_ hashtable_enumfn callback,
+        _In_ void*            context)
+{
+    spinlock_acquire(&g_stdioObjectsLock);
+    hashtable_enumerate(&g_stdioObjects, callback, context);
+    spinlock_release(&g_stdioObjectsLock);
+}
+
+/**
+ * @brief Finds the handle with the lowest descriptor number above after that
+ * matches. handle stays NULL when there is none.
+ */
+struct __handle_find_context {
+    int                  after;
+    stdio_handle_matchfn match;
+    unsigned int         flags;
+    stdio_handle_t*      handle;
+};
+
+// Called with g_stdioObjectsLock held.
+static void
+__find_entry(
+        _In_ int         index,
+        _In_ const void* element,
+        _In_ void*       userContext)
+{
+    const struct stdio_object_entry* entry = element;
+    struct __handle_find_context*    context = userContext;
+    _CRT_UNUSED(index);
+
+    if (entry->id <= context->after || !context->match(entry->handle, context->flags)) {
+        return;
+    }
+
+    if (context->handle == NULL || entry->id < context->handle->IOD) {
+        context->handle = entry->handle;
+    }
+}
+
+stdio_handle_t*
+stdio_handle_find(
+        _In_ int                  after,
+        _In_ stdio_handle_matchfn match,
+        _In_ unsigned int         flags)
+{
+    struct __handle_find_context context = {
+            .after  = after,
+            .match  = match,
+            .flags  = flags,
+            .handle = NULL
+    };
+
+    // The use is taken in the same hold of the lock as the search, while the
+    // entry of the handle is still in the table.
+    spinlock_acquire(&g_stdioObjectsLock);
+    hashtable_enumerate(&g_stdioObjects, __find_entry, &context);
+    if (context.handle != NULL) {
+        atomic_fetch_add(&context.handle->Uses, 1);
+    }
+    spinlock_release(&g_stdioObjectsLock);
+    return context.handle;
+}
+
 // The descriptors are closed at exit in two steps. First the handles to close
-// are collected while the table is enumerated, then they are closed one by
-// one. A close removes its entry from g_stdioObjects, and a removal can shrink
-// the table and free its storage, so no close may run from inside
-// hashtable_enumerate.
+// are collected while the table is enumerated, each with a use, then they are
+// closed one by one. A close removes its entry from g_stdioObjects, which takes
+// g_stdioObjectsLock and can shrink the table and free its storage, so no
+// close may run from inside stdio_handle_enumerate.
+//
+// Other threads can still run and close descriptors at the same time. The close
+// therefore goes by handle, as the number can belong to a new descriptor. The
+// exit never waits for the uses of other threads. A handle that one of them
+// still uses, for example in a recv that waits, is not cleaned up here. The
+// kernel releases what is left when the process ends.
 
 /**
  * @brief Collects the handles that __close_io_descriptors closes. The handles
- * array has room for capacity entries, and count says how many are stored.
+ * array has room for capacity entries, and count says how many are stored. Each
+ * stored handle has a use.
  */
 struct __iod_collect_context {
     unsigned int     excludeFlags;
@@ -220,50 +323,39 @@ struct __iod_collect_context {
     int              count;
 };
 
-/**
- * @brief Finds the open descriptor with the lowest number above after that is
- * not excluded. handle stays NULL when there is none.
- */
-struct __iod_find_context {
-    unsigned int    excludeFlags;
-    int             after;
-    stdio_handle_t* handle;
-};
-
 // A descriptor is closed unless it carries one of the excluded flags.
-static int
+static bool
 __should_close(
-        _In_ stdio_handle_t* handle,
-        _In_ unsigned int    excludeFlags)
+        _In_ const stdio_handle_t* handle,
+        _In_ unsigned int          excludeFlags)
 {
-    if (handle == NULL) {
-        return 0;
-    }
     return !(excludeFlags && (handle->XTFlags & excludeFlags));
 }
 
-// A buffered stream is closed through fclose, which frees the stream and then
-// closes the descriptor. Other descriptors are closed directly. A successful
-// close frees the handle, so the descriptor number is read first. A failed
-// close leaves the descriptor open and is logged.
+// Closes a handle that the exit has collected, and gives its use back. A
+// buffered stream is flushed and closed with it. A failed close leaves the
+// descriptor open and is logged. EBADFD is no failure, as it means that another
+// thread closed the descriptor in the meantime.
 static void
 __close_handle(
         _In_ stdio_handle_t* handle)
 {
-    int iod = handle->IOD;
-    int status;
+    FILE* stream = stdio_handle_stream(handle);
+    int   iod = handle->IOD;
+    int   status;
 
-    if (handle->Stream) {
-        status = fclose(handle->Stream);
+    if (stream != NULL) {
+        status = stdio_handle_close_stream(handle, stream);
     } else {
-        status = close(iod);
+        status = stdio_handle_close(handle);
     }
 
-    if (status != 0) {
+    if (status != 0 && errno != EBADFD) {
         WARNING("__close_io_descriptors: closing descriptor %i failed: errno %i", iod, errno);
     }
 }
 
+// Called with g_stdioObjectsLock held.
 static void
 __collect_entry(
         _In_ int         index,
@@ -278,29 +370,15 @@ __collect_entry(
         return;
     }
 
-    // The table cannot change during the enumeration, so it never holds more
-    // entries than the count the list was sized from.
-    assert(context->count < context->capacity);
-    context->handles[context->count++] = entry->handle;
-}
-
-static void
-__find_entry(
-        _In_ int         index,
-        _In_ const void* element,
-        _In_ void*       userContext)
-{
-    const struct stdio_object_entry* entry = element;
-    struct __iod_find_context*       context = userContext;
-    _CRT_UNUSED(index);
-
-    if (!__should_close(entry->handle, context->excludeFlags) || entry->id <= context->after) {
+    // Another thread can open descriptors after the list was sized. The ones
+    // that do not fit are left open.
+    if (context->count == context->capacity) {
         return;
     }
 
-    if (context->handle == NULL || entry->id < context->handle->IOD) {
-        context->handle = entry->handle;
-    }
+    // The use keeps the handle until __close_handle gives it back.
+    atomic_fetch_add(&entry->handle->Uses, 1);
+    context->handles[context->count++] = entry->handle;
 }
 
 // Closes the descriptors one at a time without a list. It is used when the
@@ -312,23 +390,13 @@ static int
 __close_io_descriptors_without_list(
         _In_ unsigned int excludeFlags)
 {
-    struct __iod_find_context context = {
-            .excludeFlags = excludeFlags,
-            .after        = -1
-    };
-    int filesClosed = 0;
+    stdio_handle_t* handle;
+    int             after = -1;
+    int             filesClosed = 0;
 
-    while (1) {
-        context.handle = NULL;
-        LOCK_FILES();
-        hashtable_enumerate(&g_stdioObjects, __find_entry, &context);
-        UNLOCK_FILES();
-        if (context.handle == NULL) {
-            break;
-        }
-
-        context.after = context.handle->IOD;
-        __close_handle(context.handle);
+    while ((handle = stdio_handle_find(after, __should_close, excludeFlags)) != NULL) {
+        after = handle->IOD;
+        __close_handle(handle);
         filesClosed++;
     }
     return filesClosed;
@@ -348,27 +416,25 @@ __close_io_descriptors(
         .count        = 0
     };
 
-    LOCK_FILES();
-    if (g_stdioObjects.element_count == 0) {
-        UNLOCK_FILES();
+    // The lock is not held while the list is allocated, so the table can
+    // change before the handles are collected.
+    spinlock_acquire(&g_stdioObjectsLock);
+    context.capacity = (int)g_stdioObjects.element_count;
+    spinlock_release(&g_stdioObjectsLock);
+    if (context.capacity == 0) {
         return 0;
     }
 
-    context.capacity = (int)g_stdioObjects.element_count;
-    context.handles = malloc(sizeof(stdio_handle_t*) * g_stdioObjects.element_count);
+    context.handles = malloc(sizeof(stdio_handle_t*) * context.capacity);
     if (context.handles == NULL) {
-        UNLOCK_FILES();
         ERROR("__close_io_descriptors: no memory for the list of %i descriptors, closing them one by one",
               context.capacity);
         return __close_io_descriptors_without_list(excludeFlags);
     }
 
-    hashtable_enumerate(&g_stdioObjects, __collect_entry, &context);
-    UNLOCK_FILES();
-
-    // The file lock is not held across close() and fclose(), and neither of
-    // them takes it. Each handle is still open here, because closing one
-    // descriptor never closes another.
+    // A close takes g_stdioObjectsLock, so it is not held while the collected
+    // handles are closed.
+    stdio_handle_enumerate(__collect_entry, &context);
     for (int i = 0; i < context.count; i++) {
         __close_handle(context.handles[i]);
     }
@@ -396,6 +462,8 @@ __oflags_to_xtflags(
     return xtflags;
 }
 
+// Creates a handle with two uses: one for the table entry that the caller adds,
+// and one for the creator of the descriptor.
 static stdio_handle_t*
 __descriptor_new(
         _In_  int          iod,
@@ -420,7 +488,30 @@ __descriptor_new(
     handle->Peek[0] = '\n';
     handle->Peek[1] = '\n';
     handle->Peek[2] = '\n';
+    atomic_init(&handle->Uses, 2);
     return handle;
+}
+
+// Adds the handle to the table. The entry uses up one use, which the caller must
+// have counted already. hashtable_set returns NULL for a new entry and
+// also when the table could not grow, so the entry is looked up to tell the two
+// apart. Both run under one hold of g_stdioObjectsLock, so another thread cannot
+// close the descriptor in between and make a stored handle look like a failure.
+static int
+__descriptor_store(
+        _In_ stdio_handle_t* handle)
+{
+    struct stdio_object_entry entry = {
+            .id     = handle->IOD,
+            .handle = handle
+    };
+    int stored;
+
+    spinlock_acquire(&g_stdioObjectsLock);
+    hashtable_set(&g_stdioObjects, &entry);
+    stored = hashtable_get(&g_stdioObjects, &entry) != NULL;
+    spinlock_release(&g_stdioObjectsLock);
+    return stored ? 0 : -1;
 }
 
 int stdio_handle_create(
@@ -455,14 +546,8 @@ int stdio_handle_create(
         return -1;
     }
 
-    hashtable_set(
-            &g_stdioObjects,
-            &(struct stdio_object_entry) {
-            .id = allocatedIOD,
-            .handle = handle
-        }
-    );
-    if (stdio_handle_get(allocatedIOD) == NULL) {
+    if (__descriptor_store(handle)) {
+        ERROR("stdio_handle_create: no memory to add descriptor %i to the table", allocatedIOD);
         stdio_bitmap_free(allocatedIOD);
         free(handle);
         _set_errno(ENOMEM);
@@ -470,6 +555,204 @@ int stdio_handle_create(
     }
     *handleOut = handle;
     return EOK;
+}
+
+// Takes the entry of a descriptor out of the table and returns its handle. The
+// use of the entry passes to the caller. Only one thread gets the handle when
+// several close the same descriptor, the others get NULL. When expected is set,
+// the entry must belong to that handle, as the number can be in use again for
+// another one. The number stays reserved.
+static stdio_handle_t*
+__descriptor_remove(
+        _In_ int                   iod,
+        _In_ const stdio_handle_t* expected)
+{
+    struct stdio_object_entry  key = { .id = iod };
+    struct stdio_object_entry* entry;
+    stdio_handle_t*            handle = NULL;
+
+    spinlock_acquire(&g_stdioObjectsLock);
+    entry = hashtable_get(&g_stdioObjects, &key);
+    if (entry != NULL && (expected == NULL || entry->handle == expected)) {
+        handle = entry->handle;
+        hashtable_remove(&g_stdioObjects, &key);
+    }
+    spinlock_release(&g_stdioObjectsLock);
+    return handle;
+}
+
+void
+stdio_stream_delete(
+        _In_ FILE* stream)
+{
+    free(stream->_tmpfname);
+    if (stream->Flags & _IOMYBUF) {
+        free(stream->Base);
+    }
+    free(stream);
+}
+
+// Frees the stream of a handle that has no uses left, if fclose was called on it.
+// The walks of fflush(NULL) and the exit only use a stream with a use on its
+// handle, so none of them has it, or its lock, any more. A stream that was not
+// closed still belongs to the program, for example after close(fileno(stream)).
+static void
+__descriptor_free_stream(
+        _In_ stdio_handle_t* handle)
+{
+    if (handle->Stream != NULL && (handle->Stream->Flags & _IOCLOSED)) {
+        stdio_stream_delete(handle->Stream);
+        handle->Stream = NULL;
+    }
+}
+
+// Frees a handle that has no uses left. The OS handle of a shared descriptor
+// must be released before this. The close method then frees what belongs to this
+// descriptor copy only, such as the staging buffer of a file. It does not get
+// STDIO_CLOSE_FULL, because other copies may still use the OS handle.
+static void
+__descriptor_destroy(
+        _In_ stdio_handle_t* handle)
+{
+    int options = 0;
+
+    // Persistent descriptors must not release their operation context, so
+    // only request a full close for other descriptors.
+    if (!handle->Shared && !(handle->XTFlags & __IO_PERSISTANT)) {
+        options |= STDIO_CLOSE_FULL;
+    }
+
+    // If the implementation has a close method, we invoke that to
+    // do any neccessary cleanup.
+    if (handle->Ops->close) {
+        handle->Ops->close(handle, options);
+    }
+
+    // If an OS handle is in use, we free that for the underlying system.
+    if (!handle->Shared && handle->OSHandle.ID != UUID_INVALID) {
+        OSHandleDestroy(&handle->OSHandle);
+    }
+    __descriptor_free_stream(handle);
+    free(handle);
+}
+
+// Finishes a close after __descriptor_remove. The caller gives back uses at
+// once: the one of the entry, and its own if it has one.
+//
+// If others still use the handle, the number is free from here on, and the last
+// of them cleans up in stdio_handle_release. Otherwise the clean up runs here.
+// The number is then freed last, because a failed release of the OS handle puts
+// the entry back under the same number.
+static int
+__descriptor_close(
+        _In_ stdio_handle_t* handle,
+        _In_ int             uses)
+{
+    int     iod = handle->IOD;
+    oserr_t oserr = OS_EOK;
+
+    if (atomic_fetch_sub(&handle->Uses, uses) != uses) {
+        stdio_bitmap_free(iod);
+        return 0;
+    }
+
+    // Shared descriptors use a registered handle across local aliases. A
+    // failed final release keeps the descriptor available for a close retry;
+    // in particular, a failed SHM unmap must not discard the attachment state.
+    if (handle->Shared) {
+        oserr = OSHandleRelease(&handle->OSHandle);
+        if (oserr != OS_EOK) {
+            // The stream is gone after an fclose, also when the close fails.
+            __descriptor_free_stream(handle);
+            atomic_store(&handle->Uses, 1);
+            if (__descriptor_store(handle) == 0) {
+                return OsErrToErrNo(oserr);
+            }
+
+            // Without an entry nobody can retry. The OS handle stays open until
+            // the process ends, and the rest is freed below.
+            ERROR("__descriptor_close: no memory to keep descriptor %i after its release failed: %u",
+                  iod, oserr);
+        }
+    }
+    __descriptor_destroy(handle);
+    stdio_bitmap_free(iod);
+
+    // The clean up can change errno, so it is set last.
+    return oserr == OS_EOK ? 0 : OsErrToErrNo(oserr);
+}
+
+int
+stdio_handle_close(
+        _In_ stdio_handle_t* handle)
+{
+    if (__descriptor_remove(handle->IOD, handle) == NULL) {
+        stdio_handle_release(handle);
+        _set_errno(EBADFD);
+        return -1;
+    }
+    return __descriptor_close(handle, 2);
+}
+
+int
+stdio_handle_close_iod(
+        _In_ int iod)
+{
+    stdio_handle_t* handle;
+
+    handle = __descriptor_remove(iod, NULL);
+    if (handle == NULL) {
+        _set_errno(EBADFD);
+        return -1;
+    }
+    return __descriptor_close(handle, 1);
+}
+
+stdio_handle_t*
+stdio_handle_acquire(
+        _In_ int iod)
+{
+    struct stdio_object_entry* entry;
+    stdio_handle_t*            handle = NULL;
+
+    // The use is taken before the lock is released. After that another thread
+    // can remove the entry and give back its use.
+    spinlock_acquire(&g_stdioObjectsLock);
+    entry = hashtable_get(&g_stdioObjects, &(struct stdio_object_entry) { .id = iod });
+    if (entry != NULL) {
+        handle = entry->handle;
+        atomic_fetch_add(&handle->Uses, 1);
+    }
+    spinlock_release(&g_stdioObjectsLock);
+    return handle;
+}
+
+void
+stdio_handle_release(
+        _In_ stdio_handle_t* handle)
+{
+    oserr_t oserr;
+    int     error;
+
+    if (handle == NULL || atomic_fetch_sub(&handle->Uses, 1) != 1) {
+        return;
+    }
+
+    // The descriptor was closed while this caller used it, and its number may
+    // belong to another handle by now. The caller has set errno for its own
+    // result, so the clean up must not change it.
+    error = errno;
+    if (handle->Shared) {
+        oserr = OSHandleRelease(&handle->OSHandle);
+        if (oserr != OS_EOK) {
+            // close() has already returned, so nobody can retry. The OS handle
+            // stays open until the process ends.
+            ERROR("stdio_handle_release: releasing the OS handle of closed descriptor %i failed: %u",
+                  handle->IOD, oserr);
+        }
+    }
+    __descriptor_destroy(handle);
+    _set_errno(error);
 }
 
 int
@@ -507,7 +790,9 @@ stdio_handle_clone(
     if (handle->OSHandle.ID != UUID_INVALID) {
         oserr = OSHandlesAcquire(&handle->OSHandle);
         if (oserr != OS_EOK) {
-            stdio_handle_delete(duplicated);
+            if (stdio_handle_close(duplicated)) {
+                ERROR("stdio_handle_clone: closing the unfinished copy failed: errno %i", errno);
+            }
             return OsErrToErrNo(oserr);
         }
         stdio_handle_set_handle(duplicated, &handle->OSHandle);
@@ -572,24 +857,8 @@ int stdio_handle_set_buffered(
     stream->_tmpfname  = NULL;
     
     // associate the stream object
-    handle->Stream = stream;
+    stdio_handle_set_stream(handle, stream);
     return 0;
-}
-
-void stdio_handle_delete(stdio_handle_t* handle)
-{
-    if (!handle) {
-        return;
-    }
-
-    hashtable_remove(
-        &g_stdioObjects,
-        &(struct stdio_object_entry) {
-            .id = handle->IOD
-        }
-    );
-    stdio_bitmap_free(handle->IOD);
-    free(handle);
 }
 
 int stdio_handle_activity(stdio_handle_t* handle , int activity)
@@ -623,14 +892,30 @@ stdio_handle_signature(
     return handle->Signature;
 }
 
+void
+stdio_handle_set_stream(
+        _In_ stdio_handle_t* handle,
+        _In_ FILE*           stream)
+{
+    spinlock_acquire(&g_stdioObjectsLock);
+    handle->Stream = stream;
+    spinlock_release(&g_stdioObjectsLock);
+}
+
 FILE*
 stdio_handle_stream(
         _In_ stdio_handle_t* handle)
 {
+    FILE* stream;
+
     if (!handle) {
         return NULL;
     }
-    return handle->Stream;
+
+    spinlock_acquire(&g_stdioObjectsLock);
+    stream = handle->Stream;
+    spinlock_release(&g_stdioObjectsLock);
+    return stream;
 }
 
 int
@@ -646,14 +931,25 @@ stdio_handle_iod(
 stdio_handle_t* stdio_handle_get(int iod)
 {
     struct stdio_object_entry* result;
+    stdio_handle_t*            handle = NULL;
 
+    // The entry is read before the lock is released, as it can move or be
+    // freed after that.
+    spinlock_acquire(&g_stdioObjectsLock);
     result = hashtable_get(&g_stdioObjects, &(struct stdio_object_entry) { .id = iod });
     if (result != NULL) {
-        return result->handle;
+        handle = result->handle;
     }
-    return NULL;
+    spinlock_release(&g_stdioObjectsLock);
+    return handle;
 }
 
+// Returns the stream of a standard descriptor, for stdin, stdout and stderr. The
+// use on the handle is given back before the return, as the caller has no way to
+// do it. So the stream is like any FILE* of the program: it must not be used after
+// another thread calls fclose on it. After a close of the number alone the stream
+// is still valid memory, but its reads and writes fail or, when the number is used
+// again, reach the new descriptor.
 FILE* __get_std_handle(int n)
 {
     // Only allow direct lookup of STD* descriptors
@@ -661,10 +957,10 @@ FILE* __get_std_handle(int n)
         case STDOUT_FILENO:
         case STDIN_FILENO:
         case STDERR_FILENO: {
-            stdio_handle_t* handle = stdio_handle_get(n);
-            if (handle != NULL) {
-                return handle->Stream;
-            }
+            stdio_handle_t* handle = stdio_handle_acquire(n);
+            FILE*           stream = stdio_handle_stream(handle);
+            stdio_handle_release(handle);
+            return stream;
         } break;
         default: {
             break;
@@ -673,18 +969,21 @@ FILE* __get_std_handle(int n)
     return NULL;
 }
 
-hashtable_t* stdio_get_handles(void)
-{
-    return &g_stdioObjects;
-}
-
+// Returns the ID of the OS handle under a descriptor. The ID has no reference of its
+// own. After another thread closed the last descriptor of the handle, calls that use
+// the ID fail, as the process has no such handle any more. The kernel does not give
+// the same ID to a new handle, so the ID never reaches another resource.
 uuid_t GetNativeHandle(int iod)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
+    uuid_t          id;
+
     if (!handle) {
         return UUID_INVALID;
     }
-    return handle->OSHandle.ID;
+    id = handle->OSHandle.ID;
+    stdio_handle_release(handle);
+    return id;
 }
 
 static uint64_t stdio_hash(const void* element)
@@ -713,7 +1012,8 @@ void __CleanupSTDIO(void)
 
 void StdioInitialize(void)
 {
-    // initialize the hashtable of handles
+    // initialize the hashtable of handles. The process has only one thread
+    // here, so g_stdioObjectsLock is not needed yet.
     hashtable_construct(
         &g_stdioObjects,
         0,

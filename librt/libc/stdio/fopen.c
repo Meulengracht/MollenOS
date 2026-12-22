@@ -22,26 +22,6 @@
 #include <errno.h>
 #include <string.h>
 
-static uint16_t
-__stream_flags(
-        _In_ int oflags)
-{
-    uint16_t flags = 0;
-
-    if (oflags & O_RDWR) {
-        flags |= _IORD | _IOWR;
-    } else if (oflags & O_RDONLY) {
-        flags |= _IORD;
-    } else if (oflags & O_WRONLY) {
-        flags |= _IOWR;
-    }
-
-    if (!(oflags & O_APPEND)) {
-        flags |= _IOAPPEND;
-    }
-    return flags;
-}
-
 /**
 "r"    read: Open file for input operations. The file must exist.
 "w"    write: Create an empty file for output operations. If a file with the same name already exists, its contents are discarded and the file is treated as a new empty file.
@@ -55,6 +35,7 @@ __stream_flags(
 FILE* fdopen(int fd, const char *mode)
 {
     stdio_handle_t* handle;
+    FILE*           stream;
     int             flags;
     int             res;
 
@@ -71,7 +52,7 @@ FILE* fdopen(int fd, const char *mode)
         return NULL;
     }
     
-    handle = stdio_handle_get(fd);
+    handle = stdio_handle_acquire(fd);
     if (!handle) {
         _set_errno(EBADFD);
         return NULL;
@@ -80,13 +61,17 @@ FILE* fdopen(int fd, const char *mode)
     res = stdio_handle_set_buffered(
             handle,
             NULL,
-            __stream_flags(flags),
+            _fstreamflags(flags),
             _IOFBF
     );
     if (res) {
+        stdio_handle_release(handle);
         return NULL;
     }
-    return stdio_handle_stream(handle);
+
+    stream = stdio_handle_stream(handle);
+    stdio_handle_release(handle);
+    return stream;
 }
 
 FILE *fopen(const char* filename, const char* mode)

@@ -23,7 +23,8 @@
 
 int getsockopt(int iod, int protocol, int option, void* data, socklen_t* length_out)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
+    OSHandle_t      osHandle;
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
@@ -33,13 +34,19 @@ int getsockopt(int iod, int protocol, int option, void* data, socklen_t* length_
     }
 
     if (stdio_handle_signature(handle) != NET_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
 
+    // netd only needs the ID of the socket. The use is given back before the wait
+    // for the answer, so a close on another thread can still end that wait.
+    osHandle = handle->OSHandle;
+    stdio_handle_release(handle);
+
     return OsErrToErrNo(
             OSSocketOption(
-                    &handle->OSHandle,
+                    &osHandle,
                     protocol,
                     option,
                     data,

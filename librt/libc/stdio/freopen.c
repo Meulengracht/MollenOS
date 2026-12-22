@@ -20,7 +20,9 @@
 #include <internal/_io.h>
 #include <io.h>
 #include <os/services/file.h>
+#include <os/syslog.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <os/mollenos.h>
 
 FILE* freopen(
@@ -44,10 +46,35 @@ FILE* freopen(
         return NULL;
     }
 
-	// Ok, if filename is not null we must open a new file
     flockfile(stream);
+
+	// Write what is left in the buffer while the old file is still open. Without a
+	// filename the file stays, but its new access can be read-only. The C standard
+	// ignores a failure to close the old file, so a failed write only gets logged.
+	if ((stream->Flags & _IOMOD) && fflush(stream)) {
+		WARNING("freopen: flushing descriptor %i failed: errno %i", stream->IOD, errno);
+	}
+
+	// Ok, if filename is not null we must open a new file
 	if (filename != NULL) {
-		close(stream->IOD);
+		// The stream lives on, so it is taken away from the old handle first.
+		// Otherwise a close that fails leaves two handles with the same stream.
+		handle = stdio_handle_acquire(stream->IOD);
+		if (handle != NULL) {
+			if (stdio_handle_stream(handle) == stream) {
+				stdio_handle_set_stream(handle, NULL);
+			}
+			if (stdio_handle_close(handle)) {
+				WARNING("freopen: closing descriptor %i failed: errno %i", stream->IOD, errno);
+			}
+		}
+
+		// The number can belong to a new descriptor from here on. If the new file
+		// cannot be opened, the stream stays closed: it refuses reads, writes and
+		// seeks, and has nothing left to flush. The program still has to call
+		// fclose, which frees it.
+		stream->IOD = -1;
+		stream->Flags &= ~(_IORW | _IOAPPEND | _IOMOD);
 
 		// Open a new file descriptor
 		fd = open(filename, flags, 0755);
@@ -55,8 +82,15 @@ FILE* freopen(
             funlockfile(stream);
 			return NULL;
 		}
-		handle = stdio_handle_get(fd);
-		stdio_handle_set_buffered(handle, stream, _IORW, _IOFBF);
+
+		// The stream starts over without a buffer and gets a new one on its next
+		// use. A buffer from setvbuf belongs to the program and is not freed.
+		if (stream->Flags & _IOMYBUF) {
+			free(stream->Base);
+		}
+		handle = stdio_handle_acquire(fd);
+		stdio_handle_set_buffered(handle, stream, _fstreamflags(flags), _IOFBF);
+		stdio_handle_release(handle);
 	} else {
 		if (mode != NULL) {
 			oserr_t status;

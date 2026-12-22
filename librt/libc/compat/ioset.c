@@ -87,6 +87,7 @@ int ioset(int flags)
     oserr_t         oserr;
     OSHandle_t      handle;
     int             status;
+    int             iod;
 
     ios = __ioset_new();
     if (ios == NULL) {
@@ -115,13 +116,22 @@ int ioset(int flags)
     }
 
     stdio_handle_set_handle(object, &handle);
-    return stdio_handle_iod(object);
+
+    iod = stdio_handle_iod(object);
+    stdio_handle_release(object);
+    return iod;
 }
 
-int ioset_ctrl(int evt_iod, int op, int iod, struct ioset_event* event)
+// Runs an operation of ioset_ctrl. The caller holds a use on both handles, which
+// may be NULL.
+static int
+__ioset_ctrl(
+        _In_ stdio_handle_t*     setObject,
+        _In_ stdio_handle_t*     ioObject,
+        _In_ int                 op,
+        _In_ int                 iod,
+        _In_ struct ioset_event* event)
 {
-    stdio_handle_t*    setObject = stdio_handle_get(evt_iod);
-    stdio_handle_t*    ioObject  = stdio_handle_get(iod);
     struct IOSet*      ios;
     struct IOSetEntry* entry;
     oserr_t            oserr;
@@ -200,9 +210,24 @@ int ioset_ctrl(int evt_iod, int op, int iod, struct ioset_event* event)
     return -1;
 }
 
+int ioset_ctrl(int evt_iod, int op, int iod, struct ioset_event* event)
+{
+    stdio_handle_t* setObject = stdio_handle_acquire(evt_iod);
+    stdio_handle_t* ioObject  = stdio_handle_acquire(iod);
+    int             status;
+
+    // The entries of the set belong to its handle, so the uses are held for the
+    // whole call. The kernel does not wait in these operations.
+    status = __ioset_ctrl(setObject, ioObject, op, iod, event);
+    stdio_handle_release(ioObject);
+    stdio_handle_release(setObject);
+    return status;
+}
+
 int ioset_wait(int set_iod, struct ioset_event* events, int max_events, const struct timespec* until)
 {
-    stdio_handle_t*    setObject = stdio_handle_get(set_iod);
+    stdio_handle_t*    setObject = stdio_handle_acquire(set_iod);
+    OSHandle_t         osHandle;
     int                numEvents;
     struct IOSet*      ios;
     struct IOSetEntry* entry;
@@ -213,6 +238,7 @@ int ioset_wait(int set_iod, struct ioset_event* events, int max_events, const st
     TRACE("[ioset] [wait] %i, %i", set_iod, max_events);
     
     if (!setObject || stdio_handle_signature(setObject) != IOSET_SIGNATURE) {
+        stdio_handle_release(setObject);
         _set_errno(EBADF);
         return -1;
     }
@@ -234,11 +260,17 @@ int ioset_wait(int set_iod, struct ioset_event* events, int max_events, const st
         entry = entry->link;
     }
 
+    // The entries were the last thing that belongs to the handle. The kernel only
+    // needs the ID of the set. The use is given back before the wait, so a close
+    // on another thread can still end the wait of a job.
+    osHandle = setObject->OSHandle;
+    stdio_handle_release(setObject);
+
     if (asyncContext) {
         OSAsyncContextInitialize(asyncContext);
     }
     oserr = OSNotificationQueueWait(
-            &setObject->OSHandle,
+            &osHandle,
             &events[0],
             max_events,
             i,

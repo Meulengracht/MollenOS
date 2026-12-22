@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <io.h>
 #include <internal/_io.h>
+#include <internal/_file.h>
 #include <os/services/file.h>
 
 static int
@@ -216,4 +217,26 @@ _fopts(
         mFlags |= __FILE_BINARY;
     }
     return mFlags;
+}
+
+uint16_t
+_fstreamflags(
+    _In_ int oflags)
+{
+    uint16_t flags = 0;
+
+    if (oflags & O_RDWR) {
+        flags |= _IORD | _IOWR;
+    } else if (oflags & O_RDONLY) {
+        flags |= _IORD;
+    } else if (oflags & O_WRONLY) {
+        flags |= _IOWR;
+    }
+
+    // __FILE_CanSeek reads this flag as "can seek", so it is set for the modes
+    // that do not append.
+    if (!(oflags & O_APPEND)) {
+        flags |= _IOAPPEND;
+    }
+    return flags;
 }

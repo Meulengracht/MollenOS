@@ -24,15 +24,18 @@
 #include <internal/_io.h>
 #include <io.h>
 
+// The use on the handle is held for the whole call. After the lookup the number is
+// not used again, as it can belong to another descriptor when this one is closed.
 int write(int fd, const void* buffer, unsigned int length)
 {
-    stdio_handle_t* handle       = stdio_handle_get(fd);
+    stdio_handle_t* handle       = stdio_handle_acquire(fd);
+    long long       position;
     size_t          bytesWritten = 0;
     int             res;
     oserr_t         oserr;
     TRACE("write(fd=%i, buffer=0x%" PRIxIN ", length=%u)", fd, buffer, length);
 
-    // stdio_handle_get returns NULL for a descriptor that is not open. Report
+    // stdio_handle_acquire returns NULL for a descriptor that is not open. Report
     // it the same way read() does.
     if (!handle) {
         errno = EBADFD;
@@ -40,6 +43,7 @@ int write(int fd, const void* buffer, unsigned int length)
     }
 
     if (!handle->Ops->write) {
+        stdio_handle_release(handle);
         errno = ENOTSUP;
         return -1;
     }
@@ -51,9 +55,12 @@ int write(int fd, const void* buffer, unsigned int length)
         goto exit;
     }
 
-    // If appending, go to EOF
-    if (handle->XTFlags & __IO_APPEND) {
-        lseek(fd, 0, SEEK_END);
+    // If appending, go to EOF. Pipes are always appended to and cannot seek.
+    if ((handle->XTFlags & __IO_APPEND) && handle->Ops->seek) {
+        oserr = handle->Ops->seek(handle, SEEK_END, 0, &position);
+        if (oserr != OS_EOK) {
+            WARNING("write: seeking to the end of descriptor %i failed: %u", fd, oserr);
+        }
     }
 
     // If we aren't in text mode, raw write the data without any text-processing
@@ -65,6 +72,7 @@ int write(int fd, const void* buffer, unsigned int length)
     }
 
 exit:
+    stdio_handle_release(handle);
     TRACE("write return=%i (errno %i)", res, errno);
     return res;
 }

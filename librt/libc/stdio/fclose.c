@@ -18,44 +18,75 @@
  *
  */
 
-#include <io.h>
+#include <errno.h>
 #include <internal/_io.h>
 #include <internal/_file.h>
-#include <stdlib.h>
-#include <string.h>
 
-static void
-__FILE_Delete(
-        _In_ FILE *stream)
+// Closes a stream whose lock the caller holds, and its descriptor. The lock and
+// the use on handle are given back in every case. handle is the open descriptor
+// of the stream, or NULL if there is none.
+//
+// A stream that is attached to its handle is only marked here. fflush(NULL) and
+// the exit can be working on it at this moment, and they have a use on the handle.
+// So the last use frees the stream together with the handle. The lock is released
+// before the use, and a walk waits for the lock only while it has a use. Nobody
+// can hold or wait for the lock when the stream is freed.
+static int
+__close_locked_stream(
+        _In_ FILE*           stream,
+        _In_ stdio_handle_t* handle)
 {
-    free(stream->_tmpfname);
-    if (stream->Flags & _IOMYBUF) {
-        free(stream->Base);
+    bool attached;
+
+    // The exit and another thread can close the same stream. The first one marked
+    // it, and the last use of its handle frees it.
+    if (stream->Flags & _IOCLOSED) {
+        funlockfile(stream);
+        stdio_handle_release(handle);
+        _set_errno(EBADFD);
+        return -1;
     }
-    free(stream);
+
+    if ((stream->Flags & _IOMOD) && fflush(stream)) {
+        funlockfile(stream);
+        stdio_handle_release(handle);
+        return -1;
+    }
+
+    // Protect the underlying IO descriptor from further use of the stream.
+    attached = stdio_handle_stream(handle) == stream;
+    if (attached) {
+        stream->Flags |= _IOCLOSED;
+    }
+    stream->IOD = -1;
+    funlockfile(stream);
+
+    // A stream without a handle was closed with close(fileno(stream)) before. If
+    // the handle has another stream, fdopen was called twice. Neither can be found
+    // through a handle, so the stream is freed here.
+    if (!attached) {
+        stdio_stream_delete(stream);
+    }
+
+    if (handle == NULL) {
+        _set_errno(EBADFD);
+        return -1;
+    }
+    return stdio_handle_close(handle);
 }
 
 int fclose(FILE *stream)
 {
-	int iod;
-
     // Everything done during close is for a locked operation
-	flockfile(stream);
-	if (stream->Flags & _IOMOD) {
-        if (fflush(stream)) {
-            funlockfile(stream);
-            return -1;
-        }
-	}
+    flockfile(stream);
+    return __close_locked_stream(stream, stdio_handle_acquire(stream->IOD));
+}
 
-    // After flushing, we now clean up the stream. We start
-    // out by protecting the underlying IO descriptor by zeroing
-    // it, but then unlock the stream
-    iod = stream->IOD;
-    stream->IOD = -1;
-    funlockfile(stream);
-    __FILE_Delete(stream);
-
-    // Now close the underlying file-descriptor
-	return close(iod);
+int
+stdio_handle_close_stream(
+        _In_ stdio_handle_t* handle,
+        _In_ FILE*           stream)
+{
+    flockfile(stream);
+    return __close_locked_stream(stream, handle);
 }

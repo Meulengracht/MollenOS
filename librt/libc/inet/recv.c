@@ -52,9 +52,13 @@
 #include <os/services/net.h>
 #include <os/mollenos.h>
 
+// The use on the handle is held while the call waits, because the data is read
+// from memory that belongs to the socket. A close on another thread does not end
+// the wait. The socket then stays open until data arrives or the process ends,
+// which is accepted and the same as on Linux.
 intmax_t recvmsg(int iod, struct msghdr* msg_hdr, int flags)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle;
     size_t          bytesRecv;
     oserr_t         oserr;
 
@@ -65,17 +69,20 @@ intmax_t recvmsg(int iod, struct msghdr* msg_hdr, int flags)
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
+    handle = stdio_handle_acquire(iod);
     if (handle == NULL) {
         _set_errno(EBADF);
         return -1;
     }
 
     if (stdio_handle_signature(handle) != NET_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
 
     oserr = OSSocketRecv(&handle->OSHandle, msg_hdr, flags, &bytesRecv);
+    stdio_handle_release(handle);
     if (oserr != OS_EOK) {
         return (intmax_t)OsErrToErrNo(oserr);
     }

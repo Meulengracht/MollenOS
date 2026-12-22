@@ -21,6 +21,7 @@
 #include <internal/_file.h>
 #include <io.h>
 #include <ioctl.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +96,7 @@ FILE* fmemopen(void *buf, size_t size, const char *mode)
     int                  flags;
     struct MemoryStream* memoryStream;
     stdio_handle_t*      object;
+    FILE*                stream;
     int                  status;
 
     if (size == 0 || mode == NULL) {
@@ -127,11 +129,16 @@ FILE* fmemopen(void *buf, size_t size, const char *mode)
 
     status = stdio_handle_set_buffered(object, NULL, _IORW, _IOFBF);
     if (status) {
-        stdio_handle_delete(object);
-        __memstream_delete(memoryStream);
+        // The close method frees the memory stream.
+        if (stdio_handle_close(object)) {
+            ERROR("fmemopen: closing the unfinished stream failed: errno %i", errno);
+        }
         return NULL;
     }
-    return stdio_handle_stream(object);
+
+    stream = stdio_handle_stream(object);
+    stdio_handle_release(object);
+    return stream;
 }
 
 static oserr_t

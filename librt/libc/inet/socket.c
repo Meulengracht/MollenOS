@@ -40,6 +40,7 @@ int socket(int domain, int type, int protocol)
     OSHandle_t      osHandle;
     oserr_t         oserr;
     int             status;
+    int             iod;
 
     oserr = OSSocketOpen(domain, type, protocol, &osHandle);
     if (oserr != OS_EOK) {
@@ -61,7 +62,10 @@ int socket(int domain, int type, int protocol)
     
     stdio_handle_set_shared(handle);
     stdio_handle_set_handle(handle, &osHandle);
-    return stdio_handle_iod(handle);
+
+    iod = stdio_handle_iod(handle);
+    stdio_handle_release(handle);
+    return iod;
 }
 
 // read() on a socket is recv() without flags. The status of OSSocketRecv is

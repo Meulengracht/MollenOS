@@ -19,6 +19,7 @@
 #include <internal/_io.h>
 #include <os/grants.h>
 #include <os/types/file.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #include "private.h"
@@ -29,6 +30,8 @@ struct __export_resource {
     GrantTokenOptions_t Options;
 };
 
+// Called with the descriptor table locked. Each selected handle gets a use, which
+// CRTWriteInheritanceBlock gives back.
 static void
 __SelectInheritedFile(
     _In_ int         index,
@@ -44,10 +47,12 @@ __SelectInheritedFile(
     // priority descriptors must never enter the application's inheritance list.
     if (handle->IOD > STDERR_FILENO &&
         !(handle->XTFlags & (__IO_NOINHERIT | __IO_PRIORITY))) {
+        atomic_fetch_add(&handle->Uses, 1);
         selected[handle->IOD] = handle;
     }
 }
 
+// The selected handle has a use, which CRTWriteInheritanceBlock gives back.
 static oserr_t
 __SelectStandardFile(
     _InOut_ stdio_handle_t** selected,
@@ -60,17 +65,22 @@ __SelectStandardFile(
         return OS_EINVALPARAMS;
     }
 
-    handle = stdio_handle_get(source);
+    handle = stdio_handle_acquire(source);
     if (handle == NULL) {
         return OS_ENOENT;
     }
 
     if (handle->XTFlags & __IO_PRIORITY) {
+        stdio_handle_release(handle);
         return OS_ENOTSUPPORTED;
     }
 
     // Preserve the existing no-inherit selection policy, even for stdio.
-    selected[destination] = (handle->XTFlags & __IO_NOINHERIT) ? NULL : handle;
+    if (handle->XTFlags & __IO_NOINHERIT) {
+        stdio_handle_release(handle);
+        return OS_EOK;
+    }
+    selected[destination] = handle;
     return OS_EOK;
 }
 
@@ -96,7 +106,7 @@ __SelectInheritedFiles(
     }
 
     if (options->Flags & PROCESS_INHERIT_FILES) {
-        hashtable_enumerate(IODescriptors(), __SelectInheritedFile, selected);
+        stdio_handle_enumerate(__SelectInheritedFile, selected);
     }
 
     for (int i = 0; i < 3; i++) {
@@ -123,6 +133,21 @@ CRTReleaseInheritanceBlock(
     }
     free(exported->controls);
     memset(exported, 0, sizeof(struct inheritance_export));
+}
+
+// Gives back the uses of the selection. Entries without a handle are skipped.
+static void
+__ReleaseSelectedFiles(
+    _In_ stdio_handle_t** selected)
+{
+    if (selected == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < INTERNAL_MAXFILES; i++) {
+        stdio_handle_release(selected[i]);
+    }
+    free(selected);
 }
 
 static uint32_t
@@ -287,7 +312,9 @@ CRTWriteInheritanceBlock(
     exported.length = wire.index;
 
 cleanup:
-    free(selected);
+    // The tokens refer to the resources by now, so the handles are not needed
+    // any more.
+    __ReleaseSelectedFiles(selected);
     free(resources);
     sys_process_inheritance_input_destroy(&input);
 

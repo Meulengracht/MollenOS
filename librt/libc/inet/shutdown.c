@@ -40,7 +40,8 @@ __ToOSSocketShutdownType(int how)
 
 int shutdown(int iod, int how)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle;
+    OSHandle_t      osHandle;
 
     if (how <= 0 || how > SHUT_RDWR) {
         _set_errno(EINVAL);
@@ -49,19 +50,26 @@ int shutdown(int iod, int how)
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
     // descriptor of another kind is not a socket (ENOTSOCK).
+    handle = stdio_handle_acquire(iod);
     if (handle == NULL) {
         _set_errno(EBADF);
         return -1;
     }
 
     if (stdio_handle_signature(handle) != NET_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
 
+    // netd only needs the ID of the socket. The use is given back before the wait
+    // for the answer, so a close on another thread can still end that wait.
+    osHandle = handle->OSHandle;
+    stdio_handle_release(handle);
+
     return OsErrToErrNo(
         OSSocketShutdown(
-            &handle->OSHandle,
+            &osHandle,
             __ToOSSocketShutdownType(how)
         )
     );

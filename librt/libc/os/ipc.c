@@ -39,10 +39,12 @@ struct IPCContext {
 
 static oserr_t __ipc_read(stdio_handle_t*, void*, size_t, size_t*);
 static oserr_t __ipc_ioctl(stdio_handle_t*, int, va_list);
+static void    __ipc_close(stdio_handle_t*, int);
 
 stdio_ops_t g_ipcOps = {
         .read = __ipc_read,
-        .ioctl = __ipc_ioctl
+        .ioctl = __ipc_ioctl,
+        .close = __ipc_close
 };
 
 static struct IPCContext*
@@ -72,6 +74,7 @@ int ipcontext(unsigned int len, IPCAddress_t* addr)
 {
     stdio_handle_t*    object;
     int                status;
+    int                iod;
     oserr_t            oserr;
     OSHandle_t         osHandle;
     struct IPCContext* ipc;
@@ -108,12 +111,16 @@ int ipcontext(unsigned int len, IPCAddress_t* addr)
     }
 
     stdio_handle_set_handle(object, &osHandle);
-    return stdio_handle_iod(object);
+
+    iod = stdio_handle_iod(object);
+    stdio_handle_release(object);
+    return iod;
 }
 
 int ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, const struct timespec* deadline)
 {
-    stdio_handle_t*   handle = stdio_handle_get(iod);
+    stdio_handle_t*   handle = stdio_handle_acquire(iod);
+    OSHandle_t        osHandle;
     OSAsyncContext_t* asyncContext = __tls_current()->async_context;
 
     // A descriptor that is not open is a bad descriptor (EBADF). An open
@@ -125,16 +132,22 @@ int ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, cons
     }
 
     if (stdio_handle_signature(handle) != IPC_SIGNATURE) {
+        stdio_handle_release(handle);
         _set_errno(ENOTSOCK);
         return -1;
     }
+
+    // The kernel only needs the ID of the sender and takes its own references. The
+    // use is given back before the wait for room in the receiver's context.
+    osHandle = handle->OSHandle;
+    stdio_handle_release(handle);
 
     if (asyncContext) {
         OSAsyncContextInitialize(asyncContext);
     }
     return OsErrToErrNo(
         IPCContextSend(
-            &handle->OSHandle,
+            &osHandle,
             addr,
             data,
             len,
@@ -147,10 +160,14 @@ int ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, cons
     );
 }
 
+// The use on the handle is held while the call waits, because the message is read
+// from memory that belongs to the context. A close on another thread does not end
+// the wait. The context then stays open until a message arrives or the deadline
+// passes.
 int iprecv(int iod, void* buffer, unsigned int len, int flags, const struct timespec* deadline,
            IPCMessageContext_t* msgContext)
 {
-    stdio_handle_t*    handle = stdio_handle_get(iod);
+    stdio_handle_t*    handle = stdio_handle_acquire(iod);
     size_t             bytesRead = 0;
     oserr_t            oserr;
     int                status = -1;
@@ -201,6 +218,7 @@ int iprecv(int iod, void* buffer, unsigned int len, int flags, const struct time
     status = (int)bytesRead;
 
 exit:
+    stdio_handle_release(handle);
     return status;
 }
 
@@ -260,4 +278,14 @@ __ipc_ioctl(stdio_handle_t* handle, int request, va_list args)
         return OS_EOK;
     }
     return OS_ENOTSUPPORTED;
+}
+
+// The context belongs to the descriptor that ipcontext created. Copies made by
+// dup() have none, and are not closed with STDIO_CLOSE_FULL either.
+static void
+__ipc_close(stdio_handle_t* handle, int options)
+{
+    if (options & STDIO_CLOSE_FULL) {
+        __ipccontext_delete(handle->OpsContext);
+    }
 }

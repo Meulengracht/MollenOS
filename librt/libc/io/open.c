@@ -94,6 +94,7 @@ int open(const char* file, int flags, ...)
 {
     int             status;
     oserr_t         osStatus;
+    int             iod;
     stdio_handle_t* object;
     OSHandle_t      handle;
     unsigned int    mode = 0;
@@ -150,7 +151,10 @@ int open(const char* file, int flags, ...)
             object->XTFlags |= detectedMode;
         }
     }
-    return stdio_handle_iod(object);
+
+    iod = stdio_handle_iod(object);
+    stdio_handle_release(object);
+    return iod;
 }
 
 /**

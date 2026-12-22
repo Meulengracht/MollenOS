@@ -16,8 +16,10 @@
  */
 
 #include <os/convert/inheritance.h>
+#include <errno.h>
 #include <internal/_io.h>
 #include <os/handle.h>
+#include <os/syslog.h>
 #include <os/types/file.h>
 #include <stdlib.h>
 
@@ -213,11 +215,15 @@ CRTReadInheritanceBlock(
 
         status = OSHandlesAcquire(&resources[resource].Handle);
         if (status != OS_EOK) {
-            stdio_handle_delete(descriptor);
+            if (stdio_handle_close(descriptor)) {
+                ERROR("CRTReadInheritanceBlock: closing descriptor %u failed: errno %i",
+                      output.descriptors[i].descriptor, errno);
+            }
             goto cleanup;
         }
 
         stdio_handle_set_handle(descriptor, &resources[resource].Handle);
+        stdio_handle_release(descriptor);
         created++;
     }
     status = OS_EOK;
@@ -225,9 +231,10 @@ CRTReadInheritanceBlock(
 cleanup:
     if (status != OS_EOK) {
         for (uint32_t i = 0; i < created; i++) {
-            descriptor = stdio_handle_get((int)output.descriptors[i].descriptor);
-            OSHandleDestroy(&descriptor->OSHandle);
-            stdio_handle_delete(descriptor);
+            if (stdio_handle_close_iod((int)output.descriptors[i].descriptor)) {
+                ERROR("CRTReadInheritanceBlock: closing descriptor %u failed: errno %i",
+                      output.descriptors[i].descriptor, errno);
+            }
         }
     }
 

@@ -26,6 +26,7 @@
 wint_t fgetwc(FILE *stream)
 {
 	stdio_handle_t* handle;
+    unsigned int    xtFlags;
     wint_t          result;
     int             ch;
     
@@ -34,13 +35,17 @@ wint_t fgetwc(FILE *stream)
         return WEOF;
     }
 
-    handle = stdio_handle_get(stream->IOD);
+    handle = stdio_handle_acquire(stream->IOD);
     if (!handle) {
         _set_errno(EBADFD);
         return WEOF;
     }
 
-    if ((handle->XTFlags & __IO_UTF) || !(handle->XTFlags & __IO_TEXTMODE)) {
+    // Only the mode is needed. The reads below look the descriptor up again.
+    xtFlags = handle->XTFlags;
+    stdio_handle_release(handle);
+
+    if ((xtFlags & __IO_UTF) || !(xtFlags & __IO_TEXTMODE)) {
         for (char* p = (char *)&result; (wint_t *)p < &result + 1; p++) {
             ch = fgetc(stream);
             if (ch == EOF) {

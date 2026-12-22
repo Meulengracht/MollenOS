@@ -65,11 +65,61 @@ CRTInheritedLocalFlags(
     _In_ unsigned int flags);
 
 /**
- * @brief Retrieves the hashtable of IO descriptors.
- * @return A pointer to the hashtable of io-descriptors.
+ * @brief Looks up the handle of a descriptor without taking a use on it. Only the
+ * start-up code may call this: StdioConfigureStandardHandles and
+ * CRTReadInheritanceBlock. They run before the process has a second thread, so
+ * nobody can close the descriptor and free the handle while it is used. Everybody
+ * else must use stdio_handle_acquire. The lookup takes the descriptor table lock,
+ * so callers must not hold it.
+ *
+ * @param iod The io-descriptor to lookup.
+ * @return The handle, or NULL if the descriptor is not open.
  */
-extern hashtable_t*
-IODescriptors(void);
+extern stdio_handle_t*
+stdio_handle_get(
+    _In_ int iod);
+
+/**
+ * @brief Calls a function for every open descriptor. The element is a
+ * struct stdio_object_entry.
+ *
+ * The table lock is held during the whole call. The callback may only read the
+ * entry and its handle, and store what it needs in the context. To keep a handle
+ * after the call it must take a use, by adding one to Uses. It must not
+ * flush, close, log or call any function that takes a descriptor number. Do
+ * that work after this function has returned.
+ *
+ * @param callback Function to call for each entry, in no particular order.
+ * @param context Passed on to the callback.
+ */
+extern void
+stdio_handle_enumerate(
+    _In_ hashtable_enumfn callback,
+    _In_ void*            context);
+
+/**
+ * @brief Decides whether stdio_handle_find may return a handle. Called with the
+ * table lock held, so the rules for callbacks of stdio_handle_enumerate apply.
+ */
+typedef bool (*stdio_handle_matchfn)(const stdio_handle_t* handle, unsigned int flags);
+
+/**
+ * @brief Finds the open descriptor with the lowest number above after that
+ * matches, and takes a use on its handle. With the number of the last result as
+ * after, repeated calls visit every descriptor at most once, also while others
+ * open and close descriptors. The caller must not hold the table lock.
+ *
+ * @param after Number to start above. Use -1 for the first descriptor.
+ * @param match Function that says whether a handle matches.
+ * @param flags Passed on to match.
+ * @return The handle, or NULL if there is none. Give the use back with
+ *         stdio_handle_release.
+ */
+extern stdio_handle_t*
+stdio_handle_find(
+    _In_ int                  after,
+    _In_ stdio_handle_matchfn match,
+    _In_ unsigned int         flags);
 
 /**
  * @brief Converts a signature to their respective implementation

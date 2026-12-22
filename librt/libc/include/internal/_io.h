@@ -61,12 +61,17 @@ typedef struct StdioOperations {
  * the descriptor share one registered OS handle. Each copy holds a local handle
  * reference, and close releases that reference instead of closing the operation
  * context. Copies of descriptors without Shared are marked __IO_PERSISTANT.
+ *
+ * Uses counts who needs the handle to stay in memory: one use for the entry in
+ * the descriptor table, and one for each stdio_handle_acquire that was not
+ * given back yet. The handle is cleaned up and freed when it reaches 0.
  */
 typedef struct StdioDescriptor {
     int          IOD;
     unsigned int Signature;
     unsigned int XTFlags;
     bool         Shared;
+    _Atomic(int) Uses;
     OSHandle_t   OSHandle;
     stdio_ops_t* Ops;
     void*        OpsContext;
@@ -104,8 +109,11 @@ extern int __fmode_to_flags(const char* mode, int* flagsOut);
  * @param xtFlags The WX_* flags the handle should be created with.
  * @param ops     The underlying stdio operations.
  * @param opsCtx  The context that should be passed to operations.
- * @param handleOut Where the resulting handle should be stored.
- * @return
+ * @param handleOut Where the resulting handle should be stored. The caller has a
+ * use on it, and must give it back with stdio_handle_release once the handle is
+ * set up. Read the descriptor number before that. If the set up fails, call
+ * stdio_handle_close instead.
+ * @return 0 on success, otherwise -1 with errno set.
  */
 extern int
 stdio_handle_create(
@@ -117,18 +125,58 @@ stdio_handle_create(
         _Out_ stdio_handle_t** handleOut);
 
 /**
- * @brief Destroys any resources associated with the stdio handle object.
- * @param handle The stdio handle to delete.
+ * @brief Looks up a descriptor and takes a use on its handle. The handle stays
+ * in memory until the use is given back with stdio_handle_release, also when
+ * another thread closes the descriptor. The lookup takes the descriptor table
+ * lock, so callers must not hold it.
+ * @param iod The io-descriptor to lookup.
+ * @return The handle, or NULL if the descriptor is not open.
+ */
+extern stdio_handle_t*
+stdio_handle_acquire(
+        _In_ int iod);
+
+/**
+ * @brief Gives back a use of a handle. The caller must not touch the handle
+ * after this. If the descriptor was closed and this was the last use, the OS
+ * handle is released and the handle is freed here. errno is not changed.
+ * Callers must not hold the descriptor table lock.
+ * @param handle The handle to give back. May be NULL.
  */
 extern void
-stdio_handle_delete(
+stdio_handle_release(
         _In_ stdio_handle_t* handle);
+
+/**
+ * @brief Closes the descriptor of a handle and gives back the caller's use, also
+ * on failure. If the number belongs to another handle by now, that one is left
+ * alone. Callers must not hold the descriptor table lock.
+ * @param handle The handle to close. The caller must have a use on it.
+ * @return 0 on success, otherwise -1 with errno set. EBADFD means that the
+ * descriptor was closed already. After any other error the descriptor is open
+ * again, so the close can be retried.
+ */
+extern int
+stdio_handle_close(
+        _In_ stdio_handle_t* handle);
+
+/**
+ * @brief Closes a descriptor by its number. This is close() without the public
+ * name. When several threads close the same number, one of them closes it and
+ * the others get EBADFD. Callers must not hold the descriptor table lock.
+ * @param iod The io-descriptor to close.
+ * @return See stdio_handle_close.
+ */
+extern int
+stdio_handle_close_iod(
+        _In_ int iod);
 
 /**
  * @brief Creates a new descriptor for the same OS handle. The operation context
  * is not copied, so the new descriptor starts with a NULL context.
  * @param handle The descriptor to duplicate.
- * @param handleOut Receives the new descriptor.
+ * @param handleOut Receives the new descriptor. The caller has a use on it, and
+ * must give it back with stdio_handle_release.
  * @return 0 on success, otherwise -1 with errno set.
  */
 extern int
@@ -155,11 +203,13 @@ extern void stdio_handle_set_shared(
     _In_ stdio_handle_t* handle);
 
 /**
- * @brief
- * @param handle
- * @param stream
- * @param flags
- * @return
+ * @brief Attaches a stream to a handle. From then on fflush(NULL) and the exit
+ * find the stream through the handle.
+ * @param handle The handle. The caller must have a use on it.
+ * @param stream The stream to set up again and attach, or NULL to allocate one.
+ * @param flags The _IO* flags of the stream.
+ * @param bufferMode _IONBF, _IOLBF or _IOFBF.
+ * @return 0 on success, EBADFD without a handle, or -1 without memory.
  */
 extern int
 stdio_handle_set_buffered(
@@ -200,7 +250,20 @@ stdio_handle_signature(
         _In_ stdio_handle_t* handle);
 
 /**
- * @brief Returns the FILE stream associated with this stdio handle.
+ * @brief Replaces the stream of a handle. The old stream is not freed. Takes the
+ * descriptor table lock, as fflush(NULL) and the exit look at the stream of every
+ * open descriptor.
+ * @param handle The handle. The caller must have a use on it.
+ * @param stream The new stream, or NULL to leave the handle without one.
+ */
+extern void
+stdio_handle_set_stream(
+        _In_ stdio_handle_t* handle,
+        _In_ FILE*           stream);
+
+/**
+ * @brief Returns the FILE stream associated with this stdio handle. Takes the
+ * descriptor table lock, so callers must not hold it.
  * @param handle The stdio handle to retrieve the asssociated FILE stream from.
  * @return The retrieved FILE stream. NULL if the handle is not buffered.
  */
@@ -218,13 +281,27 @@ stdio_handle_iod(
         _In_ stdio_handle_t* handle);
 
 /**
- * Retrievs the stdio handle object from the io-descriptor.
- * @param iod The io-descriptor to lookup.
- * @return The stdio_handle_t object.
+ * @brief Flushes and closes the stream of a handle like fclose, and closes the
+ * descriptor. It gives back the caller's use, also on failure. The stream is
+ * freed together with the handle, when the last use is given back.
+ * @param handle The handle. The caller must have a use on it.
+ * @param stream The stream of the handle, from stdio_handle_stream.
+ * @return 0 on success, otherwise -1 with errno set. EBADFD means that another
+ * thread closed the stream or the descriptor. If the flush fails, both stay open.
  */
-extern stdio_handle_t*
-stdio_handle_get(
-        _In_ int iod);
+extern int
+stdio_handle_close_stream(
+        _In_ stdio_handle_t* handle,
+        _In_ FILE*           stream);
+
+/**
+ * @brief Frees a stream and the memory that belongs to it. The caller must be the
+ * last one to use the stream, and must not hold its lock.
+ * @param stream The stream to free.
+ */
+extern void
+stdio_stream_delete(
+        _In_ FILE* stream);
 
 // io-buffer interface
 extern void    io_buffer_ensure(FILE* stream);
@@ -240,13 +317,17 @@ extern void stdio_bitmap_free(int fd);
 extern unsigned int _faccess(int oflags);
 extern unsigned int _fperms(unsigned int mode);
 extern unsigned int _fopts(int oflags);
+
+/**
+ * @brief Converts O_* flags to the _IO* flags of a new stream. fdopen and freopen
+ * both use it, so a mode gives the same reads, writes and seeks in both.
+ * @param oflags The O_* flags, from __fmode_to_flags.
+ * @return The _IO* flags.
+ */
+extern uint16_t     _fstreamflags(int oflags);
+
 extern int          streamout(FILE *stream, const char *format, va_list argptr);
 extern int          wstreamout(FILE *stream, const wchar_t *format, va_list argptr);
-
-// Must be reentrancy spinlocks (critical sections)
-// TODO: implement this
-#define LOCK_FILES() do { } while(0)
-#define UNLOCK_FILES() do { } while(0)
 
 struct InheritanceOptions {
     unsigned int Flags;

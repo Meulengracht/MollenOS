@@ -19,12 +19,14 @@
 
 #include <assert.h>
 #include <ds/hashtable.h>
+#include <errno.h>
 #include <internal/_io.h>
 #include <internal/_file.h>
 #include <io.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 
-extern hashtable_t* stdio_get_handles(void);
+#include "private.h"
 
 // Default buffer size of streams on files. Every fill or flush of the buffer
 // is one request to the file system, which passes through filed, the file
@@ -45,13 +47,17 @@ __io_buffer_default_size(
     _In_ FILE* stream)
 {
     stdio_handle_t* handle;
+    unsigned int    signature;
 
     if (__FILE_IsStrange(stream)) {
         return BUFSIZ;
     }
 
-    handle = stdio_handle_get(stream->IOD);
-    if (handle != NULL && stdio_handle_signature(handle) == FILE_SIGNATURE) {
+    // stdio_handle_signature returns 0 for a descriptor that is not open.
+    handle = stdio_handle_acquire(stream->IOD);
+    signature = stdio_handle_signature(handle);
+    stdio_handle_release(handle);
+    if (signature == FILE_SIGNATURE) {
         return FILE_STREAM_BUFFER_SIZE;
     }
     return BUFSIZ;
@@ -124,37 +130,46 @@ io_buffer_flush(
     return OS_EOK;
 }
 
-static void
-__flush_entry(
-        _In_ int         index,
-        _In_ const void* element,
-        _In_ void*       userContext)
+// Says whether io_buffer_flush_all flushes the stream of a handle. Called with
+// the descriptor table locked, so the stream cannot be freed here. The flush
+// itself writes to the descriptor, and that write looks the descriptor up, so it
+// must run later.
+static bool
+__should_flush(
+        _In_ const stdio_handle_t* handle,
+        _In_ unsigned int          flags)
 {
-    const struct stdio_object_entry* entry  = element;
-    stdio_handle_t*                  object = entry->handle;
-    uint16_t                         flags  = *((uint16_t*)userContext);
-    _CRT_UNUSED(index);
-
     // Only descriptors opened as a FILE have a stream. Others, such as I/O
     // sets, events, sockets and IPC links, have no stream and nothing to flush.
     // exit() flushes all descriptors, so a NULL stream here crashed every
     // process that held one of them when it exited.
-    if (object->Stream != NULL && (object->Stream->Flags & flags)) {
-        fflush(object->Stream);
-    }
+    return handle->Stream != NULL && (handle->Stream->Flags & flags) != 0;
 }
 
+// Flushes the streams one at a time, in the order of their descriptor numbers.
+// Each round finds the next stream with the descriptor table locked and flushes
+// it with the lock released. The use on the handle keeps the stream in memory
+// until the flush is done, also when another thread calls fclose on it. A stream
+// whose flush fails keeps its flags, but its number is passed by, so it is tried
+// only once.
 void
 io_buffer_flush_all(
         _In_ uint16_t flags)
 {
-    LOCK_FILES();
-    hashtable_enumerate(
-            stdio_get_handles(),
-            __flush_entry,
-            &flags
-    );
-    UNLOCK_FILES();
+    stdio_handle_t* handle;
+    FILE*           stream;
+    int             after = -1;
+
+    while ((handle = stdio_handle_find(after, __should_flush, flags)) != NULL) {
+        after = handle->IOD;
+
+        // freopen can take the stream away from the handle in the meantime.
+        stream = stdio_handle_stream(handle);
+        if (stream != NULL && fflush(stream) != 0) {
+            WARNING("io_buffer_flush_all: flushing descriptor %i failed: errno %i", after, errno);
+        }
+        stdio_handle_release(handle);
+    }
 }
 
 void flockfile(FILE* stream)

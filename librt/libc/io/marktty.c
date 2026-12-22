@@ -24,11 +24,12 @@
 
 int marktty(int iod)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
     if (!handle) {
         errno = EBADF;
         return -1;
     }
     handle->XTFlags |= __IO_TTY;
+    stdio_handle_release(handle);
     return 0;
 }

@@ -22,7 +22,8 @@
 
 int isatty(int fd)
 {
-    stdio_handle_t* handle = stdio_handle_get(fd);
+    stdio_handle_t* handle = stdio_handle_acquire(fd);
+    int             result;
 
     // A descriptor that is not open is not a terminal. isatty answers 0 and
     // sets errno, as marktty does for the same case. Returning EBADF itself
@@ -31,5 +32,8 @@ int isatty(int fd)
         errno = EBADF;
         return 0;
     }
-    return (handle->XTFlags & __IO_TTY) != 0;
+
+    result = (handle->XTFlags & __IO_TTY) != 0;
+    stdio_handle_release(handle);
+    return result;
 }

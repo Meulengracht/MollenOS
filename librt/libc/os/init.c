@@ -69,11 +69,12 @@ static uuid_t     g_processId       = UUID_INVALID;
 static void
 __mark_iod_priority(int iod)
 {
-    stdio_handle_t* handle = stdio_handle_get(iod);
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
     if (!handle) {
         return;
     }
     stdio_handle_set_flags(handle, __IO_PRIORITY);
+    stdio_handle_release(handle);
 }
 
 static void

@@ -106,6 +106,7 @@ int pipe(long size, int flags)
     OSHandle_t      osHandle;
     oserr_t         oserr;
     int             status;
+    int             iod;
     
     if (__check_unsupported(flags)) {
         return -1;
@@ -131,7 +132,10 @@ int pipe(long size, int flags)
 
     stdio_handle_set_shared(object);
     stdio_handle_set_handle(object, &osHandle);
-    return stdio_handle_iod(object);
+
+    iod = stdio_handle_iod(object);
+    stdio_handle_release(object);
+    return iod;
 }
 
 static oserr_t

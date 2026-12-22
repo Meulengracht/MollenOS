@@ -67,6 +67,7 @@ int eventd(unsigned int initialValue, unsigned int flags)
     stdio_handle_t* object;
     struct Event*   event;
     int             status;
+    int             iod;
     OSHandle_t      handle;
     oserr_t         oserr;
 
@@ -110,7 +111,10 @@ int eventd(unsigned int initialValue, unsigned int flags)
     }
 
     stdio_handle_set_handle(object, &handle);
-    return stdio_handle_iod(object);
+
+    iod = stdio_handle_iod(object);
+    stdio_handle_release(object);
+    return iod;
 }
 
 static oserr_t

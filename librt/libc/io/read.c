@@ -417,9 +417,12 @@ __read_as_text_or_wide(stdio_handle_t* handle, char* buf, unsigned int count)
     return (int)bytesRead;
 }
 
+// The use on the handle is held for the whole call. The operations use memory of
+// the handle while they wait, and the text modes use the handle again after that.
 int read(int fd, void* buffer, unsigned int len)
 {
-    stdio_handle_t* handle = stdio_handle_get(fd);
+    stdio_handle_t* handle = stdio_handle_acquire(fd);
+    int             bytesRead;
     TRACE("read(int fd=%i, buffer=0x%" PRIxIN ", len=%u)", fd, buffer, len);
 
     if (!handle) {
@@ -428,22 +431,25 @@ int read(int fd, void* buffer, unsigned int len)
     }
 
     if (!handle->Ops->read) {
+        stdio_handle_release(handle);
         errno = ENOTSUP;
         return -1;
     }
 
     if (len == 0) {
+        stdio_handle_release(handle);
         return 0;
     }
 
-    // handle binary mode
     if (!(handle->XTFlags & __IO_TEXTMODE)) {
-        return __read_as_binary(handle, buffer, len);
+        // handle binary mode
+        bytesRead = __read_as_binary(handle, buffer, len);
+    } else if ((handle->XTFlags & __IO_UTF) == __IO_UTF) {
+        // we are reading UTF8
+        bytesRead = __read_as_utf8(handle, (wchar_t*)buffer, len);
+    } else {
+        bytesRead = __read_as_text_or_wide(handle, buffer, len);
     }
-
-    // Determine if we are reading UTF8
-    if ((handle->XTFlags & __IO_UTF) == __IO_UTF) {
-        return __read_as_utf8(handle, (wchar_t*)buffer, len);
-    }
-    return __read_as_text_or_wide(handle, buffer, len);
+    stdio_handle_release(handle);
+    return bytesRead;
 }
