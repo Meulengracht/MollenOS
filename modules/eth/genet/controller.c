@@ -36,6 +36,13 @@
 // The Pi 4 device tree gives GENET one register window.
 #define GENET_REGISTER_WINDOW_COUNT 1U
 
+// The PHY sits below the MDIO node of GENET, two levels below the MAC
+// (ethernet@7d580000, mdio@e14, ethernet-phy@1 on the Pi 4).
+static const EthernetFirmwareRules_t g_firmwareRules = {
+    .Depth = 2,
+    .MdioCompatible = GENET_MDIO_COMPATIBLE
+};
+
 static const struct EthernetOperations g_operations = {
     .Prepare = GenetQueuesPrepare,
     .Start = GenetQueuesStart,
@@ -121,7 +128,7 @@ __MapDevice(
     oserr_t                status;
 
     ETHERNET_LOG("GENET init: firmware configuration device=%u", deviceId);
-    status = DeviceEthernetGetConfiguration(deviceId, &controller->Configuration);
+    status = EthernetFirmwareRead(deviceId, &g_firmwareRules, &controller->Configuration);
     if (status != OS_EOK) {
         ERROR("GENET %u: reading the firmware Ethernet configuration failed: %u", deviceId, status);
         return status;
@@ -132,9 +139,9 @@ __MapDevice(
         controller->Configuration.PhyNode, controller->Configuration.MdioNode,
         controller->Configuration.MdioOffset, controller->Configuration.MdioLength,
         controller->Configuration.MaxSpeed);
-    ETHERNET_LOG("GENET reset: GPIO-present=%u controller=%u pin=%u flags=0x%x assert-us=%u deassert-us=%u",
-        controller->Configuration.Reset.GpioPresent, controller->Configuration.Reset.Controller,
-        controller->Configuration.Reset.Pin, controller->Configuration.Reset.Flags,
+    ETHERNET_LOG("GENET reset: source=%u node=%u property=%s assert-us=%u deassert-us=%u",
+        controller->Configuration.Reset.Source, controller->Configuration.Reset.Line.NodeIndex,
+        controller->Configuration.Reset.Source != EthernetResetNone ? controller->Configuration.Reset.Line.Property : "none",
         controller->Configuration.Reset.AssertUs, controller->Configuration.Reset.DeassertUs);
 
     // The platform code turns on clocks and power and takes the device out of
@@ -222,8 +229,9 @@ __ResetMac(
 }
 
 /**
- * Reset the PHY through firmware, then find and configure it over MDIO.
- * Requires a reset MAC, since the MDIO block is part of it.
+ * Pulse the PHY's reset line, when the firmware names one, then find and
+ * configure the PHY over MDIO. Requires a reset MAC, since the MDIO block is
+ * part of it.
  */
 static oserr_t
 __StartPhy(
@@ -232,10 +240,11 @@ __StartPhy(
     uuid_t  deviceId = controller->Device->Id;
     oserr_t status;
 
-    ETHERNET_LOG("GENET init: firmware PHY reset");
-    status = DeviceEthernetResetPhy(deviceId);
+    // The device is prepared, which the line request needs. The pulse logs
+    // its own failure, with the device and the line.
+    ETHERNET_LOG("GENET init: PHY reset");
+    status = EthernetFirmwareResetPhy(&controller->Configuration);
     if (status != OS_EOK) {
-        ERROR("GENET %u: resetting the PHY through firmware failed: %u", deviceId, status);
         return status;
     }
 

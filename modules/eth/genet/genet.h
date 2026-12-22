@@ -91,7 +91,7 @@ struct GenetController {
     EthernetDevice_t                   Adapter;
     Device_t*                          Device;
     DeviceIo_t                         Registers;
-    struct DeviceEthernetConfiguration Configuration;
+    EthernetFirmware_t                 Configuration;
     uint8_t                            Mac[GENET_MAC_ADDRESS_SIZE];
     enum GenetState                    State;
     GenetWrapper_t                     Wrapper;

@@ -171,9 +171,9 @@ __PhyNegotiate(
 
 oserr_t
 PhyInitialize(
-    _InOut_ PhyDevice_t*                              phy,
-    _In_    MdioBus_t*                                bus,
-    _In_    const struct DeviceEthernetConfiguration* configuration)
+    _InOut_ PhyDevice_t*              phy,
+    _In_    MdioBus_t*                bus,
+    _In_    const EthernetFirmware_t* configuration)
 {
     uint32_t identity;
     oserr_t  status;
@@ -188,13 +188,13 @@ PhyInitialize(
     phy->Mode = configuration->Mode;
     phy->MaxSpeed = configuration->MaxSpeed;
 
-    // Version 1 supplies the interface mode, PHY address and speed limit.
+    // The firmware supplies the interface mode, PHY address and speed limit.
     // Only copper 10/100/1000 modes are implemented. Zero means no firmware cap.
-    if (configuration->Version != 1 || configuration->PhyAddress != bus->Address) {
+    if (configuration->PhyAddress != bus->Address) {
         return OS_EINVALPARAMS;
     }
 
-    if (phy->Mode < DeviceEthernetMii || phy->Mode > DeviceEthernetRgmiiTxId) {
+    if (phy->Mode < EthernetPhyModeMii || phy->Mode > EthernetPhyModeRgmiiTxId) {
         return OS_ENOTSUPPORTED;
     }
 
@@ -203,7 +203,7 @@ PhyInitialize(
     }
 
     // MII and RMII cannot carry a gigabit link, even if the PHY supports it.
-    if ((phy->Mode == DeviceEthernetMii || phy->Mode == DeviceEthernetRmii) &&
+    if ((phy->Mode == EthernetPhyModeMii || phy->Mode == EthernetPhyModeRmii) &&
         (!phy->MaxSpeed || phy->MaxSpeed > 100)) {
         phy->MaxSpeed = 100;
     }
@@ -222,7 +222,7 @@ PhyInitialize(
 
     // RGMII requires model-specific delay setup. A generic PHY must not be
     // accepted when we cannot verify those delay registers.
-    if (phy->Mode >= DeviceEthernetRgmii &&
+    if (phy->Mode >= EthernetPhyModeRgmii &&
         identity != PHY_BCM54210E && identity != PHY_BCM54213PE) {
         ERROR("PhyInitialize: unsupported RGMII PHY 0x%08x at address %u", identity, bus->Address);
         return OS_ENOTSUPPORTED;

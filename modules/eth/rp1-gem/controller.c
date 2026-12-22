@@ -37,6 +37,14 @@
 // RP1 gives the GEM one register window.
 #define RP1_GEM_REGISTER_WINDOW_COUNT 1U
 
+// The PHY sits directly below the GEM, which is its MDIO bus
+// (ethernet@100000 and ethernet-phy@1 on the Pi 5). No MDIO node sits
+// between them.
+static const EthernetFirmwareRules_t g_firmwareRules = {
+    .Depth = 1,
+    .MdioCompatible = NULL
+};
+
 // Receive slots the client must have posted before the common code starts
 // the queues. A frame that arrives while no slot is posted is dropped.
 #define RP1_GEM_MIN_RX_SLOTS 4U
@@ -134,8 +142,9 @@ __ReadMac(
 }
 
 /**
- * Read what firmware says about the wiring and the AXI settings. This touches
- * no hardware, so it runs before the platform device is prepared.
+ * Read what firmware says about the wiring, the AXI settings and which
+ * clock is pclk. This touches no hardware, so it runs before the platform
+ * device is prepared.
  */
 static oserr_t
 __ReadFirmware(
@@ -143,10 +152,11 @@ __ReadFirmware(
 {
     DeviceFirmwareNode_t node;
     uuid_t               deviceId = controller->Device->Id;
+    uint32_t             count;
     oserr_t              status;
 
     ETHERNET_LOG("RP1 GEM init: firmware configuration device=%u", deviceId);
-    status = DeviceEthernetGetConfiguration(deviceId, &controller->Configuration);
+    status = EthernetFirmwareRead(deviceId, &g_firmwareRules, &controller->Configuration);
     if (status != OS_EOK) {
         ERROR("RP1 GEM %u: reading the firmware Ethernet configuration failed: %u", deviceId, status);
         return status;
@@ -160,9 +170,9 @@ __ReadFirmware(
     // The PHY adds both RGMII clock delays on every board that uses RP1, and
     // the MAC setup relies on that. Any other mode needs MAC delay settings
     // this driver does not have.
-    if (controller->Configuration.Mode != DeviceEthernetRgmiiId) {
+    if (controller->Configuration.Mode != EthernetPhyModeRgmiiId) {
         ERROR("RP1 GEM %u: PHY mode %u is not supported, only rgmii-id (%u) is",
-            deviceId, controller->Configuration.Mode, DeviceEthernetRgmiiId);
+            deviceId, controller->Configuration.Mode, EthernetPhyModeRgmiiId);
         return OS_ENOTSUPPORTED;
     }
 
@@ -181,9 +191,18 @@ __ReadFirmware(
     }
 
     status = Rp1GemAxiDecode(&node, &controller->Axi);
+    if (status != OS_EOK) {
+        DeviceFirmwareNodeDestroy(&node);
+        ERROR("RP1 GEM %u: decoding the AXI settings failed: %u", deviceId, status);
+        return status;
+    }
+
+    // The clocks are found by name, as the binding names them, so the order
+    // of "clocks" in the tree does not matter.
+    status = DeviceFirmwareNodeStringIndex(&node, "clock-names", RP1_GEM_PCLK_NAME, &controller->PclkIndex, &count);
     DeviceFirmwareNodeDestroy(&node);
     if (status != OS_EOK) {
-        ERROR("RP1 GEM %u: decoding the AXI settings failed: %u", deviceId, status);
+        ERROR("RP1 GEM %u: clock-names has no usable \"%s\" entry: %u", deviceId, RP1_GEM_PCLK_NAME, status);
         return status;
     }
 
@@ -215,7 +234,7 @@ __MapDevice(
     }
     controller->State = RP1_GEM_STATE_PREPARED;
 
-    status = DeviceClockGetRate(deviceId, RP1_GEM_PCLK_INDEX, &pclkHz);
+    status = DeviceClockGetRate(deviceId, controller->PclkIndex, &pclkHz);
     if (status != OS_EOK) {
         ERROR("RP1 GEM %u: reading the pclk rate failed: %u", deviceId, status);
         return status;
@@ -289,8 +308,9 @@ __ResetMac(
 }
 
 /**
- * Reset the PHY through deviced, then find and configure it over MDIO.
- * Requires a set up GEM, since the MDIO port is part of it.
+ * Pulse the PHY's reset line, when the firmware names one, then find and
+ * configure the PHY over MDIO. Requires a set up GEM, since the MDIO port is
+ * part of it.
  */
 static oserr_t
 __StartPhy(
@@ -299,10 +319,11 @@ __StartPhy(
     uuid_t  deviceId = controller->Device->Id;
     oserr_t status;
 
+    // The device is prepared, which the line request needs. The pulse logs
+    // its own failure, with the device and the line.
     ETHERNET_LOG("RP1 GEM init: PHY reset");
-    status = DeviceEthernetResetPhy(deviceId);
+    status = EthernetFirmwareResetPhy(&controller->Configuration);
     if (status != OS_EOK) {
-        ERROR("RP1 GEM %u: resetting the PHY through deviced failed: %u", deviceId, status);
         return status;
     }
 

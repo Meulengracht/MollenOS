@@ -147,11 +147,11 @@ __BroadcomDelays(
 
     // Firmware's interface mode specifies which delays the PHY must insert.
     // Plain RGMII leaves both disabled because the board or MAC supplies them.
-    if (phy->Mode == DeviceEthernetRgmiiId || phy->Mode == DeviceEthernetRgmiiRxId) {
+    if (phy->Mode == EthernetPhyModeRgmiiId || phy->Mode == EthernetPhyModeRgmiiRxId) {
         receive = BCM_RX_DELAY;
     }
 
-    if (phy->Mode == DeviceEthernetRgmiiId || phy->Mode == DeviceEthernetRgmiiTxId) {
+    if (phy->Mode == EthernetPhyModeRgmiiId || phy->Mode == EthernetPhyModeRgmiiTxId) {
         transmit = BCM_TX_DELAY;
     }
 

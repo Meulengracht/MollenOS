@@ -654,6 +654,13 @@ __SendStream(
             break;
         }
         bytesSent += bytes_streamed;
+
+        // A short write (MSG_DONTWAIT on a nearly full pipe) cuts this iovec.
+        // Bytes of a later iovec would follow the cut, and the receiver would
+        // get a stream with a hole in it. So stop here.
+        if (bytes_streamed < iov->iov_len) {
+            break;
+        }
     }
 
     oserr = OSNotificationQueuePost(handle,IOSETOUT);

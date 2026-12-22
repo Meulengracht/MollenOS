@@ -19,7 +19,7 @@
 #ifndef __ETHERNET_PHY_H__
 #define __ETHERNET_PHY_H__
 
-#include <ddk/devices/ethernet.h>
+#include "firmware.h"
 
 #include "mdio.h"
 
@@ -116,9 +116,9 @@ typedef struct PhyDevice {
  */
 __EXTERN oserr_t
 PhyInitialize(
-    _InOut_ PhyDevice_t*                              phy,
-    _In_    MdioBus_t*                                bus,
-    _In_    const struct DeviceEthernetConfiguration* configuration);
+    _InOut_ PhyDevice_t*              phy,
+    _In_    MdioBus_t*                bus,
+    _In_    const EthernetFirmware_t* configuration);
 
 /**
  * @brief Read current negotiated speed and duplex without changing MAC state.

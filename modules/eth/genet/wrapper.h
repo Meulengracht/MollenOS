@@ -24,11 +24,15 @@
 #define __GENET_WRAPPER_H__
 
 #include <ddk/devices/resources.h>
-#include <ddk/devices/ethernet.h>
 #include <stdbool.h>
+
+#include "../common/firmware.h"
 
 // Device tree compatible string of the one integration this driver supports.
 #define GENET_COMPATIBLE_BCM2711 "brcm,bcm2711-genet-v5"
+
+// Device tree compatible of the MDIO node between GENET and its PHY.
+#define GENET_MDIO_COMPATIBLE "brcm,genet-mdio-v5"
 
 // Time the wrapper reset line is held, and the time the MAC gets after the
 // line is released before its registers are used.
@@ -110,9 +114,9 @@ GenetWrapperMatchesDevice(
  */
 __EXTERN oserr_t
 GenetWrapperConfigurePhy(
-    _InOut_ GenetWrapper_t*                           wrapper,
-    _In_    DeviceIo_t*                               registers,
-    _In_    const struct DeviceEthernetConfiguration* configuration);
+    _InOut_ GenetWrapper_t*           wrapper,
+    _In_    DeviceIo_t*               registers,
+    _In_    const EthernetFirmware_t* configuration);
 
 /**
  * @brief Put the original wrapper settings back. Call it after the MAC and DMA

@@ -7,6 +7,8 @@ set_source_files_properties(${GENERATED_SOURCES} PROPERTIES GENERATED TRUE)
 
 add_library(eth-common STATIC
     ${GENERATED_SOURCES}
+    firmware.c
+    firmware-reset.c
     mdio.c
     phy.c
     phy-broadcom.c

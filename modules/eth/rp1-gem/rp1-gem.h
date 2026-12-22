@@ -40,10 +40,10 @@
 #ifndef __RP1_GEM_H__
 #define __RP1_GEM_H__
 
-#include <ddk/devices/ethernet.h>
 #include <ddk/devices/resources.h>
 
 #include "../common/diagnostics.h"
+#include "../common/firmware.h"
 #include "../common/netadapter.h"
 #include "axi.h"
 #include "diagnostics.h"
@@ -59,8 +59,8 @@
 // Firmware compatible string this driver supports.
 #define RP1_GEM_COMPATIBLE "raspberrypi,rp1-gem"
 
-// Position of pclk in the firmware "clocks" list. Its rate sets the MDC divider.
-#define RP1_GEM_PCLK_INDEX 0U
+// The name of the clock in "clock-names" whose rate sets the MDC divider.
+#define RP1_GEM_PCLK_NAME "pclk"
 
 /**
  * Controller lifetime, protected by the adapter lock. Creation advances from
@@ -94,8 +94,9 @@ enum Rp1GemState {
  * device description, which the module frees after the controller is
  * destroyed. Registers is the mapped register window. Configuration is what
  * firmware said about the PHY and its wiring, Axi the AXI settings from the
- * firmware node, and Mac the address in use. MdcDivider is the NCFGR.CLK
- * value picked from the pclk rate. Hardware is what the GEM was built with.
+ * firmware node, and Mac the address in use. PclkIndex is the position of
+ * pclk in the node's "clock-names", and so in its "clocks". MdcDivider is the
+ * NCFGR.CLK value picked from the pclk rate. Hardware is what the GEM was built with.
  * Mdio and Bus give the common PHY code access to the management bus. Phy.Bus
  * is set when PHY initialization begins, including failed attempts. Cleanup
  * clears it after attempting PhyStop, once the queues have stopped.
@@ -109,9 +110,10 @@ struct Rp1GemController {
     EthernetDevice_t                   Adapter;
     Device_t*                          Device;
     DeviceIo_t                         Registers;
-    struct DeviceEthernetConfiguration Configuration;
+    EthernetFirmware_t                 Configuration;
     Rp1GemAxi_t                        Axi;
     uint8_t                            Mac[RP1_GEM_MAC_ADDRESS_SIZE];
+    uint32_t                           PclkIndex;
     uint32_t                           MdcDivider;
     enum Rp1GemState                   State;
     Rp1GemHardware_t                   Hardware;

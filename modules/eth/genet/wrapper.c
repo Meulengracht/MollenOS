@@ -74,9 +74,9 @@ __WriteRegisterAndVerify(
 
 oserr_t
 GenetWrapperConfigurePhy(
-    _InOut_ GenetWrapper_t*                           wrapper,
-    _In_    DeviceIo_t*                               registers,
-    _In_    const struct DeviceEthernetConfiguration* configuration)
+    _InOut_ GenetWrapper_t*           wrapper,
+    _In_    DeviceIo_t*               registers,
+    _In_    const EthernetFirmware_t* configuration)
 {
     uint32_t revision;
     uint32_t oob;
@@ -96,9 +96,8 @@ GenetWrapperConfigurePhy(
         return OS_ENOTSUPPORTED;
     }
 
-    if (configuration->Version != 1 || configuration->Mode != DeviceEthernetRgmiiRxId) {
-        ERROR("GENET wrapper: configuration version %u with PHY mode %u is not supported, only rgmii-rxid is",
-            configuration->Version, configuration->Mode);
+    if (configuration->Mode != EthernetPhyModeRgmiiRxId) {
+        ERROR("GENET wrapper: PHY mode %u is not supported, only rgmii-rxid is", configuration->Mode);
         return OS_ENOTSUPPORTED;
     }
 
