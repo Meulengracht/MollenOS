@@ -17,7 +17,9 @@
  * Fixed interrupt sources of a platform device, the interrupts that its
  * firmware node lists. The driver queries a source, then reserves, enables,
  * disables and releases it. A reserved source keeps the device's
- * dependencies acquired until the kernel attachment is closed.
+ * dependencies acquired until the kernel attachment is closed. When the
+ * driver's process ends, PlatformInterruptsRelease releases the sources it
+ * left reserved.
  *
  * The leases themselves are kept by the code that the ACPI device bus shares
  * (core/interrupt-leases.c). This file finds the line of a source, makes the
@@ -252,6 +254,32 @@ PlatformInterruptControl(
         return __PlatformInterruptReserve(entry, &lines, principal, request);
     }
     return DmInterruptLeaseControl(&lines, principal, request);
+}
+
+void
+PlatformInterruptsRelease(
+    _InOut_ struct PlatformEntry* entry)
+{
+    struct DmInterruptLines             lines = __PlatformInterruptLines(entry);
+    struct DeviceInterruptSourceRequest request;
+    oserr_t                             status;
+
+    for (uint32_t i = 0; i < lines.Count; i++) {
+        if (!DmInterruptLeaseInUse(&lines.Leases[i])) {
+            continue;
+        }
+
+        // A release names the allocation and always uses index 0. The lease
+        // is found by its allocation and checked against its own process.
+        request.Operation = DeviceInterruptSourceRelease;
+        request.Allocation = lines.Leases[i].Allocation;
+        request.Index = 0;
+        status = DmInterruptLeaseControl(&lines, lines.Leases[i].Principal, &request);
+        if (status != OS_EOK) {
+            ERROR("PlatformInterruptsRelease: node %u source %u allocation %u of process %u stays leased (%u)",
+                  entry->Firmware.FirmwareNode, i, request.Allocation, lines.Leases[i].Principal, status);
+        }
+    }
 }
 
 int

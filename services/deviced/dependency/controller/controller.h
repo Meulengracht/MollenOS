@@ -40,7 +40,10 @@
  * @brief Handle OSIOCTLREQUEST_CONTROLLER_ENABLE and OSIOCTLREQUEST_CONTROLLER_DISABLE.
  * DmConsumerRequest (consumer/requests.c) calls this for a device of any bus.
  * After a successful enable, it has the bus release the devices that waited
- * for the new owners.
+ * for the new owners. Needs the dependency lock. A disable of the pin kind
+ * gives the lock back while it restores pin states that a failed rollback
+ * left applied (controller/record.h), so the caller must hold no other lock
+ * then: no bus lock and no operation lock.
  *
  * @param consumer Controller's device.
  * @param deviceId Registry ID of the controller's device. The contracts take
@@ -63,7 +66,8 @@ DmControllerControl(
 /**
  * @brief End a device's controller because the device is going away.
  * Later requests fail with OS_ENOTCONNECTED. The record is freed once no other
- * device uses it.
+ * device uses it and no call to its driver is in flight. Needs the
+ * dependency lock.
  *
  * @param consumer Device whose controller ends. Nothing happens without one.
  */
@@ -113,7 +117,8 @@ DmControllerServedBy(
  * device's namespace path, which the connections of other devices name in
  * their _CRS. Only DEVICE_CONTROLLER_GPIO and DEVICE_CONTROLLER_I2C are
  * accepted. After a successful enable, the bus releases the devices that
- * waited for this controller.
+ * waited for this controller. Needs the dependency lock. Sends no request to
+ * a driver.
  *
  * @param consumer The device's record. Only its Controller and Name are
  *                 used. Name is the path, for the shared log lines.

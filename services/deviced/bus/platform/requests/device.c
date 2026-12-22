@@ -15,19 +15,20 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The device operations of a platform device, which the device manager calls
- * for each request to the device. __PlatformControl takes the bus lock and
- * sorts a request to the file that handles it: display.c or interrupts.c in
+ * for each request to the device. __PlatformControl marks the device busy,
+ * runs the request without the bus lock (see the locking rule in
+ * dependency/consumer/consumer.h) and sorts it to the file that handles it:
+ * display.c or interrupts.c in
  * this folder, or DmConsumerRequest of the dependency layer
  * (dependency/consumer/requests.c) for every request that reaches the
  * device's dependencies, with the rules of this bus (prepare.c). The
- * device's resources, its Ethernet configuration and its firmware node
- * description are answered here. PlatformBusPublish (lifecycle/bus.c)
+ * device's resources and its firmware node description are answered here. __PlatformDriverLost undoes what a driver
+ * left behind when its process ended. PlatformBusPublish (lifecycle/bus.c)
  * registers every device with these operations.
  */
 
 #include <ddk/utils.h>
 #include <core/io.h>
-#include <firmware/bindings/ethernet.h>
 #include <firmware/tree/node.h>
 #include <string.h>
 
@@ -67,24 +68,94 @@ __PlatformAddReference(
     return status;
 }
 
+// The bus check of the release (DmConsumerBusCheckFn). A device leaves the
+// registry also while its bus is being removed, so the release is never
+// refused.
+static oserr_t
+__PlatformCheckRelease(
+    _In_ void* context)
+{
+    _CRT_UNUSED(context);
+    return OS_EOK;
+}
+
+// Steps:
+// 1. Mark the device busy, as a request does, so the release can change it
+//    without the bus lock while bus removal sees it as in use.
+// 2. End its controller, so no more requests go to its driver.
+// 3. Release what a driver that never called DeviceStop left prepared. That
+//    may send requests to controller drivers, so no lock is held for it.
+// 4. Mark the device idle again.
 static void
 __PlatformRelease(
     _In_ void* context)
 {
     struct PlatformEntry* entry = context;
+    struct PlatformBus*   bus = entry->Bus;
+    oserr_t               status;
 
-    // The device is gone from the registry. If it worked as a GPIO or clock
-    // controller, end that now, so no more requests go to its driver. Then
-    // release what a driver that never called DeviceStop left prepared.
-    usched_mtx_lock(&entry->Bus->Lock);
-    DmDependencyLock();
-    DmControllerEnd(&entry->Consumer);
-    PlatformPreparationEnd(entry);
-    DmDependencyUnlock();
-    usched_mtx_unlock(&entry->Bus->Lock);
+    // The registry calls this only after every request of the device has
+    // returned, and a request marks the device idle before it returns.
+    usched_mtx_lock(&bus->Lock);
+    if (DmConsumerIsBusy(&entry->Consumer)) {
+        ERROR("__PlatformRelease: node %u is released while a request runs",
+              entry->Firmware.FirmwareNode);
+    }
+    usched_mtx_unlock(&bus->Lock);
+
+    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);
+    if (status != OS_EOK) {
+        ERROR("__PlatformRelease: node %u could not be marked busy (%u)", entry->Firmware.FirmwareNode, status);
+    } else {
+        DmDependencyLock();
+        DmControllerEnd(&entry->Consumer);
+        DmDependencyUnlock();
+        PlatformPreparationEnd(entry);
+        DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);
+    }
 
     // Saved IDs and I/O handles stay with the bus until PlatformBusDestroy succeeds.
-    atomic_fetch_sub(&entry->Bus->References, 1);
+    atomic_fetch_sub(&bus->References, 1);
+}
+
+// DriverLost: the process of the device's driver has ended. Undoes what
+// that driver set up, and leaves the device registered with its I/O handles.
+// Steps:
+// 1. Mark the device busy, as a request does, so the cleanup can change it
+//    without the bus lock while bus removal sees it as in use. The bus check
+//    of the release is used, so the cleanup also runs during bus removal.
+// 2. End its controller, so no more requests go to the ended driver.
+// 3. Release its interrupt leases. The kernel has already removed the
+//    interrupt groups of the ended process.
+// 4. Release its dependencies and its supply choices
+//    (PlatformPreparationEnd). The leases go first, because the
+//    dependencies are kept while an interrupt still uses the device. The
+//    device manager has released the DMA references of the driver already.
+// 5. Mark the device idle again.
+// Steps 3 and 4 may send requests to controller drivers, so no lock is held
+// for them. A step that fails is logged by the code that runs it, and the
+// next step still runs.
+static void
+__PlatformDriverLost(
+    _In_ void* context)
+{
+    struct PlatformEntry* entry = context;
+    struct PlatformBus*   bus = entry->Bus;
+    oserr_t               status;
+
+    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckRelease, entry);
+    if (status != OS_EOK) {
+        ERROR("__PlatformDriverLost: node %u could not be marked busy, its driver's setup stays (%u)",
+              entry->Firmware.FirmwareNode, status);
+        return;
+    }
+
+    DmDependencyLock();
+    DmControllerEnd(&entry->Consumer);
+    DmDependencyUnlock();
+    PlatformInterruptsRelease(entry);
+    PlatformPreparationEnd(entry);
+    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);
 }
 
 // Creates the memory handles of the device's register ranges and copies
@@ -148,18 +219,14 @@ __PlatformFirmwareNode(
         return OS_EINVALPARAMS;
     }
 
-    if (request->Reserved != 0) {
-        ERROR("__PlatformFirmwareNode: node %u request has reserved value 0x%x (%u)",
-              entry->Firmware.FirmwareNode, request->Reserved, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
     // The answer goes back in the same buffer. Clear what the driver sent,
-    // so bytes past the copied window are zero.
+    // so bytes past the copied window are zero. FdtNodeDescriptionRead
+    // refuses a depth above DEVICE_FIRMWARE_NODE_MAX_DEPTH.
     memset(&request->Data[0], 0, sizeof(request->Data));
     status = FdtNodeDescriptionRead(
         entry->Bus->Tree,
         entry->Firmware.FirmwareNode,
+        request->Depth,
         request->Offset,
         &request->Data[0],
         sizeof(request->Data),
@@ -167,43 +234,16 @@ __PlatformFirmwareNode(
         &request->Count
     );
     if (status != OS_EOK) {
-        ERROR("__PlatformFirmwareNode: node %u description at offset %u could not be read (%u)",
-              entry->Firmware.FirmwareNode, request->Offset, status);
-    }
-    return status;
-}
-
-// Reads the Ethernet configuration from firmware. This changes no hardware,
-// so drivers can query the wiring before preparing the device.
-static oserr_t
-__PlatformEthernetConfig(
-    _In_  struct PlatformEntry* entry,
-    _Out_ void*                 buffer,
-    _In_  size_t                length)
-{
-    oserr_t status;
-
-    if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
-        ERROR("__PlatformEthernetConfig: node %u has invalid Ethernet buffer %p length %zu (%u)",
-              entry->Firmware.FirmwareNode, buffer, length, OS_EINVALPARAMS);
-        return OS_EINVALPARAMS;
-    }
-
-    status = FdtEthernetConfiguration(
-        entry->Bus->Tree,
-        entry->Firmware.FirmwareNode,
-        buffer
-    );
-    if (status != OS_EOK) {
-        ERROR("__PlatformEthernetConfig: node %u Ethernet configuration could not be read (%u)",
-              entry->Firmware.FirmwareNode, status);
+        ERROR("__PlatformFirmwareNode: node %u description at depth %u and offset %u could not be read (%u)",
+              entry->Firmware.FirmwareNode, request->Depth, request->Offset, status);
     }
     return status;
 }
 
 // Tells the firmware driver to stop driving the display. The request goes
-// through the controller layer, so the dependency lock is held for it.
-// Afterwards, controllers that ended and have no users left are freed.
+// through the controller layer, which takes the locks it needs and holds
+// none of the dependency lock across the wait. Afterwards, controllers that
+// ended and have nothing left that uses them are freed.
 static oserr_t
 __PlatformDisplayStop(
     _InOut_ struct PlatformEntry* entry,
@@ -214,8 +254,8 @@ __PlatformDisplayStop(
     oserr_t status;
 
     // PlatformDisplayStopFirmware logs its own failures.
-    DmDependencyLock();
     status = PlatformDisplayStopFirmware(entry, principal, buffer, length);
+    DmDependencyLock();
     DmControllerCollect();
     DmDependencyUnlock();
     return status;
@@ -223,8 +263,8 @@ __PlatformDisplayStop(
 
 // Passes a request that reaches the device's dependencies on to the
 // dependency layer, with the rules of the platform bus: a stage change, a
-// device reset, a clock rate read or minimum rate request, a supply or
-// controller request, or a PHY reset. DmConsumerRequest takes the dependency
+// device reset, a clock rate read or minimum rate request, a supply,
+// controller or GPIO line request. DmConsumerRequest takes the dependency
 // lock, and answers OS_ENOTSUPPORTED for a request it does not know.
 static oserr_t
 __PlatformDependencyRequest(
@@ -240,8 +280,9 @@ __PlatformDependencyRequest(
     return DmConsumerRequest(&entry->Consumer, entry->DeviceId, principal, request, buffer, length, &rules);
 }
 
-// Sorts a request to its handler. Call with the bus lock held. Each handler
-// checks its own buffer size before reading the contents.
+// Sorts a request to its handler. Call with the device busy and without the
+// bus lock. Each handler checks its own buffer size before reading the
+// contents.
 static oserr_t
 __PlatformRequest(
     _InOut_ struct PlatformEntry* entry,
@@ -253,9 +294,7 @@ __PlatformRequest(
     switch (request) {
         case OSIOCTLREQUEST_DEVICE_RESOURCES:
             return __PlatformResources(entry, buffer, length);
-        case OSIOCTLREQUEST_ETHERNET_CONFIG:
-            return __PlatformEthernetConfig(entry, buffer, length);
-        // Like the Ethernet configuration, this reads firmware data only.
+        // Reads firmware data only, so it needs no prepared device.
         case OSIOCTLREQUEST_FIRMWARE_NODE:
             return __PlatformFirmwareNode(entry, buffer, length);
         case OSIOCTLREQUEST_INTERRUPT_QUERY:
@@ -271,8 +310,28 @@ __PlatformRequest(
     }
 }
 
-// Runs a device request under the bus lock. Requests are refused while the
-// bus is being removed.
+// The bus check of the request gate (DmConsumerBusCheckFn). Requests are
+// refused once the bus is being removed. Called with the bus lock held.
+static oserr_t
+__PlatformCheckBus(
+    _In_ void* context)
+{
+    struct PlatformEntry* entry = context;
+
+    if (entry->Bus->State == PlatformBusRemoving) {
+        TRACE("__PlatformCheckBus: node %u bus %u request rejected during removal",
+              entry->Firmware.FirmwareNode, entry->Bus->DeviceId);
+        return OS_EBUSY;
+    }
+    return OS_EOK;
+}
+
+// Runs a device request with the device marked busy and without the bus
+// lock, so a request that waits for a controller driver holds up no other
+// device of the bus. A second request for the same device waits until the
+// first has ended. Every request of the device goes through this gate,
+// including the ones that only read firmware data, so two requests of one
+// device never run at the same time.
 static oserr_t
 __PlatformControl(
     _In_    void*               context,
@@ -285,17 +344,15 @@ __PlatformControl(
     struct PlatformBus*   bus = entry->Bus;
     oserr_t               status;
 
-    // Hold the bus lock while reading or changing saved device state. Requests
-    // must be serialized with each other and with publication and removal.
-    usched_mtx_lock(&bus->Lock);
-    if (bus->State == PlatformBusRemoving) {
-        TRACE("__PlatformControl: node %u bus %u request %u rejected during removal",
-              entry->Firmware.FirmwareNode, bus->DeviceId, request);
-        status = OS_EBUSY;
-    } else {
-        status = __PlatformRequest(entry, principal, request, buffer, length);
+    // DmConsumerRequestBegin logs nothing for a waiting request, and
+    // __PlatformCheckBus traces a refusal.
+    status = DmConsumerRequestBegin(&entry->Consumer, &bus->Lock, &bus->Idle, __PlatformCheckBus, entry);
+    if (status != OS_EOK) {
+        return status;
     }
-    usched_mtx_unlock(&bus->Lock);
+
+    status = __PlatformRequest(entry, principal, request, buffer, length);
+    DmConsumerRequestEnd(&entry->Consumer, &bus->Lock, &bus->Idle);
     return status;
 }
 
@@ -305,5 +362,6 @@ const DmDeviceBusOperations_t g_platformDeviceOperations = {
     .ReleaseDma = PlatformReleaseDma,
     .AddReference = __PlatformAddReference,
     .Release = __PlatformRelease,
-    .Control = __PlatformControl
+    .Control = __PlatformControl,
+    .DriverLost = __PlatformDriverLost
 };

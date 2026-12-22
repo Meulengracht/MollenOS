@@ -20,7 +20,6 @@ add_library(deviced-firmware STATIC
     bindings/controllers.c
     bindings/dependencies.c
     bindings/dma.c
-    bindings/ethernet.c
     bindings/gic.c
     bindings/gpio.c
     bindings/pci.c

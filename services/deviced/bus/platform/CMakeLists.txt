@@ -16,7 +16,6 @@ add_library(deviced-platform STATIC
     requests/device.c
     requests/display.c
     requests/dma.c
-    requests/ethernet.c
     requests/interrupts.c
     requests/prepare.c
 )

@@ -14,14 +14,18 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Builds the packed description of one device node. See node.h.
+ * Builds the packed description of one device node, or of the node and the
+ * nodes below it. See node.h.
  *
  * The description is never stored. Each request builds it twice: once to
- * learn its length and child count, which the header carries, and once to
- * copy the requested window. Both runs walk the same unchanging tree, so they
- * produce the same bytes.
+ * learn its length and its count of children or of nodes, which the header
+ * carries, and once to copy the requested window. Both runs walk the same
+ * unchanging tree, so they produce the same bytes. Only the requested window
+ * is written to memory, so a description of up to 32 KiB never needs more
+ * than the 1 KiB chunk of the request.
  */
 
+#include <firmware/tree/decode-log.h>
 #include <firmware/tree/node.h>
 #include <ddk/utils.h>
 #include <string.h>
@@ -50,6 +54,33 @@ struct __NodeChildren {
     struct __NodeWriter* Writer;
     int                  Depth;
     uint32_t             Count;
+};
+
+/**
+ * @brief State of one walk over the node set of a device (FdtNodeSetVisit).
+ * Base is the tree depth of the device's own node, or -1 before the first
+ * visit. Depth is the deepest level below the device's node that is
+ * visited. Indexes[level] is the index of the last node visited at that
+ * level, where the next node one level deeper finds its parent. Count is the
+ * number of nodes visited so far. Status is the first failure, which ends the
+ * walk.
+ */
+struct __NodeSetWalk {
+    FdtNodeSetFn Visit;
+    void*        Context;
+    int          Base;
+    uint32_t     Depth;
+    uint32_t     Indexes[DEVICE_FIRMWARE_NODE_MAX_DEPTH + 1];
+    uint32_t     Count;
+    oserr_t      Status;
+};
+
+/**
+ * @brief Where __EmitSetNode writes the nodes of a version 2 description.
+ */
+struct __NodeEmit {
+    const struct FdtTree* Tree;
+    struct __NodeWriter*  Writer;
 };
 
 static void
@@ -180,10 +211,191 @@ __EmitNode(
     return OS_EOK;
 }
 
+// Visits one node of the subtree for FdtNodeSetVisit. Nodes deeper than the
+// asked depth are passed over, and so is every node once one has failed.
+static void
+__NodeSetVisit(
+    _In_    const struct FdtResources* nodes,
+    _In_    int                        depth,
+    _InOut_ void*                      context)
+{
+    struct __NodeSetWalk*      walk = context;
+    const struct FdtResources* node = &nodes[depth];
+    uint32_t                   level;
+    uint32_t                   parent;
+    oserr_t                    status;
+
+    if (walk->Status != OS_EOK) {
+        return;
+    }
+
+    // The first visit is the device's own node, at level 0.
+    if (walk->Base < 0) {
+        walk->Base = depth;
+    }
+    level = (uint32_t)(depth - walk->Base);
+    if (level > walk->Depth) {
+        return;
+    }
+
+    // Cell counts that could not be read would give the children of the
+    // node wrong "reg" sizes, so the whole set is refused, the same way a
+    // malformed device node is.
+    if (node->Malformed) {
+        FDT_DECODE_ERROR("__NodeSetVisit: node %u (%s), %u levels below the device, is malformed",
+                         node->NodeOffset, node->Name, level);
+        walk->Status = OS_EINVALPARAMS;
+        return;
+    }
+
+    parent = level == 0 ? DEVICE_FIRMWARE_NODE_NO_PARENT : walk->Indexes[level - 1];
+    status = walk->Visit(node, level, walk->Count, parent, walk->Context);
+    if (status != OS_EOK) {
+        walk->Status = status;
+        return;
+    }
+    walk->Indexes[level] = walk->Count++;
+}
+
+oserr_t
+FdtNodeSetVisit(
+    _In_      const struct FdtTree* tree,
+    _In_      uint32_t              node,
+    _In_      uint32_t              depth,
+    _In_      FdtNodeSetFn          visit,
+    _In_      void*                 context,
+    _Out_Opt_ uint32_t*             nodeCount)
+{
+    struct __NodeSetWalk walk = {
+        .Visit = visit,
+        .Context = context,
+        .Base = -1,
+        .Depth = depth,
+        .Status = OS_EOK
+    };
+    oserr_t status;
+
+    if (visit == NULL || depth > DEVICE_FIRMWARE_NODE_MAX_DEPTH) {
+        FDT_DECODE_ERROR("FdtNodeSetVisit: node %u has no visitor or asks for depth %u, the limit is %u",
+                         node, depth, DEVICE_FIRMWARE_NODE_MAX_DEPTH);
+        return OS_EINVALPARAMS;
+    }
+
+    status = FdtVisitSubtree(tree, node, __NodeSetVisit, &walk);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("FdtNodeSetVisit: node %u subtree could not be visited (%u)", node, status);
+        return status;
+    }
+
+    // The visitor, or __NodeSetVisit for a malformed node, logged the node
+    // that failed.
+    if (walk.Status != OS_EOK) {
+        return walk.Status;
+    }
+    if (nodeCount != NULL) {
+        *nodeCount = walk.Count;
+    }
+    return OS_EOK;
+}
+
+// Writes one node of a version 2 description: its record, its name and its
+// own version 1 description, which is measured first, as the record carries
+// its length.
+static oserr_t
+__EmitSetNode(
+    _In_ const struct FdtResources* node,
+    _In_ uint32_t                   level,
+    _In_ uint32_t                   index,
+    _In_ uint32_t                   parent,
+    _In_ void*                      context)
+{
+    struct __NodeEmit*                  emit = context;
+    struct DeviceFirmwareTreeNodeHeader record;
+    struct __NodeWriter                 measure = { 0 };
+    uint32_t                            childCount;
+    uint32_t                            written;
+    oserr_t                             status;
+
+    _CRT_UNUSED(index);
+
+    status = __EmitNode(emit->Tree, node, 0, 0, &measure, &childCount);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A disabled node is described too, with the enabled flag clear, so a
+    // driver can tell a disabled node from a missing one. A node below a
+    // disabled node counts as disabled. The device's own node is enabled, or
+    // the request was refused before this run.
+    record.Parent = parent;
+    record.Depth = level;
+    record.Flags = 0;
+    if (!node->Disabled && !node->ParentDisabled) {
+        record.Flags |= DEVICE_FIRMWARE_NODE_ENABLED;
+    }
+    if (node->Reg != NULL) {
+        record.Flags |= DEVICE_FIRMWARE_NODE_HAS_REG;
+    }
+    record.NameLength = (uint32_t)strlen(node->Name) + 1;
+    record.Length = (uint32_t)measure.Position;
+
+    __Emit(emit->Writer, &record, sizeof(record));
+    __EmitPadded(emit->Writer, node->Name, record.NameLength);
+    return __EmitNode(emit->Tree, node, record.Length, childCount, emit->Writer, &written);
+}
+
+// Writes a version 2 description: the header, then the node set of the
+// device down to depth levels, as FdtNodeSetVisit walks it.
+static oserr_t
+__EmitSet(
+    _In_    const struct FdtTree*      tree,
+    _In_    const struct FdtResources* device,
+    _In_    uint32_t                   depth,
+    _In_    uint32_t                   length,
+    _In_    uint32_t                   nodeCount,
+    _InOut_ struct __NodeWriter*       writer,
+    _Out_   uint32_t*                  nodesFound)
+{
+    struct DeviceFirmwareTreeHeader header = {
+        .Version = DEVICE_FIRMWARE_TREE_VERSION,
+        .Length = length,
+        .Depth = depth,
+        .NodeCount = nodeCount
+    };
+    struct __NodeEmit emit = {
+        .Tree = tree,
+        .Writer = writer
+    };
+
+    // FdtNodeSetVisit logs its own failures and those of the nodes.
+    __Emit(writer, &header, sizeof(header));
+    return FdtNodeSetVisit(tree, device->NodeOffset, depth, __EmitSetNode, &emit, nodesFound);
+}
+
+// Writes the description that the depth asks for: version 1 for depth 0, and
+// version 2 for a deeper set. count is the child count of version 1 or the
+// node count of version 2, and countFound receives the count found.
+static oserr_t
+__EmitDescription(
+    _In_    const struct FdtTree*      tree,
+    _In_    const struct FdtResources* device,
+    _In_    uint32_t                   depth,
+    _In_    uint32_t                   length,
+    _In_    uint32_t                   count,
+    _InOut_ struct __NodeWriter*       writer,
+    _Out_   uint32_t*                  countFound)
+{
+    if (depth == 0) {
+        return __EmitNode(tree, device, length, count, writer, countFound);
+    }
+    return __EmitSet(tree, device, depth, length, count, writer, countFound);
+}
+
 oserr_t
 FdtNodeDescriptionRead(
     _In_  const struct FdtTree* tree,
     _In_  uint32_t              node,
+    _In_  uint32_t              depth,
     _In_  uint32_t              offset,
     _Out_ uint8_t*              buffer,
     _In_  uint32_t              capacity,
@@ -197,7 +409,7 @@ FdtNodeDescriptionRead(
         .Buffer = buffer,
         .Capacity = capacity
     };
-    uint32_t                   childCount;
+    uint32_t                   found;
     uint32_t                   written;
     oserr_t                    status;
 
@@ -216,15 +428,17 @@ FdtNodeDescriptionRead(
         return OS_ENOENT;
     }
 
-    // First run: the length and the number of children. Nothing is copied.
-    status = __EmitNode(tree, device, 0, 0, &measure, &childCount);
+    // First run: the length, and the number of children or of nodes. Nothing
+    // is copied. FdtNodeSetVisit refuses a depth above the limit.
+    status = __EmitDescription(tree, device, depth, 0, 0, &measure, &found);
     if (status != OS_EOK) {
         return status;
     }
 
+    // The whole description fits, or none of it is handed out.
     if (measure.Position > DEVICE_FIRMWARE_NODE_MAX_LENGTH) {
-        ERROR("FdtNodeDescriptionRead: node %u description has %llu bytes, the limit is %u",
-              node, (unsigned long long)measure.Position, DEVICE_FIRMWARE_NODE_MAX_LENGTH);
+        ERROR("FdtNodeDescriptionRead: node %u (%s) description at depth %u has %llu bytes, the limit is %u",
+              node, device->Name, depth, (unsigned long long)measure.Position, DEVICE_FIRMWARE_NODE_MAX_LENGTH);
         return OS_ENOTSUPPORTED;
     }
 
@@ -236,7 +450,7 @@ FdtNodeDescriptionRead(
 
     // Second run: the same bytes, now with the header filled in, and the
     // requested window copied out.
-    status = __EmitNode(tree, device, (uint32_t)measure.Position, childCount, &window, &written);
+    status = __EmitDescription(tree, device, depth, (uint32_t)measure.Position, found, &window, &written);
     if (status != OS_EOK) {
         return status;
     }

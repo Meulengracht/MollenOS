@@ -24,6 +24,7 @@
 #include <dependency/controller/calls.h>
 #include <dependency/controller/firmware.h>
 #include <dependency/controller/record.h>
+#include <dependency/owners.h>
 
 struct DmController*
 DmFirmwareFindController(void)
@@ -41,12 +42,34 @@ DmFirmwareFindController(void)
 oserr_t
 DmFirmwareStopDisplay(void)
 {
-    struct DmController* controller = DmFirmwareFindController();
+    struct DmController* controller;
+    oserr_t              status;
+
+    DmDependencyLock();
+    controller = DmFirmwareFindController();
 
     // No driver to send the request to. The caller logs the failure with
     // the device that asked.
     if (controller == NULL) {
+        DmDependencyUnlock();
         return OS_ENOTCONNECTED;
     }
-    return DmControllerFirmwareStopDisplay(controller);
+
+    // The asking device holds no user of the firmware controller, and the
+    // stop may take seconds. Count it as a call in flight, so the record
+    // stays even if its device goes away meanwhile.
+    status = DmControllerCallBegin(controller);
+    DmDependencyUnlock();
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    usched_mtx_lock(&controller->OperationLock);
+    status = DmControllerFirmwareStopDisplay(controller);
+    usched_mtx_unlock(&controller->OperationLock);
+
+    DmDependencyLock();
+    DmControllerCallEnd(controller);
+    DmDependencyUnlock();
+    return status;
 }

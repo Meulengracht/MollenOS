@@ -178,7 +178,7 @@ __KindName(
         case FdtPlatformClock:  return "clock";
         case FdtPlatformReset:  return "reset";
         case FdtPlatformPins:   return "pin state";
-        case FdtPlatformPhy:    return "phy";
+        case FdtPlatformGpio:   return "GPIO line";
     }
     return "dependency";
 }

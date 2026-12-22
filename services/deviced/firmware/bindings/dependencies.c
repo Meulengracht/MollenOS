@@ -19,67 +19,13 @@
  */
 
 #include <firmware/bindings/dependencies.h>
-#include <firmware/bindings/ethernet.h>
 #include <firmware/bindings/gpio.h>
 #include <firmware/bindings/platform.h>
 #include <firmware/tree/decode-log.h>
+#include <firmware/tree/node.h>
 #include <ddk/utils.h>
 #include <string.h>
 #include <stdio.h>
-
-// GPIO line properties that only report a state to the device's driver, such
-// as a switch the driver reads. Nothing must be set up for them before the
-// driver starts, so the plan accepts them on any node once every reference
-// decodes, and acquires nothing for them.
-static const char* const g_platformInputLines[] = {
-    "cd-gpios", // card detect switch of an SD slot (mmc-controller binding)
-    "wp-gpios"  // write protect switch of an SD slot (mmc-controller binding)
-};
-
-static int
-__PlatformIsInputLine(
-    _In_ const char* name)
-{
-    for (size_t i = 0; i < sizeof(g_platformInputLines) / sizeof(g_platformInputLines[0]); i++) {
-        if (!strcmp(name, g_platformInputLines[i])) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static oserr_t
-__PlatformInputLine(
-    _In_ const struct FdtTree*      tree,
-    _In_ const struct FdtResources* node,
-    _In_ const char*                property)
-{
-    struct FdtGpioLine line;
-    uint32_t           index = 0;
-    oserr_t            status;
-
-    // Every entry must name a usable GPIO controller, so the driver can rely
-    // on the layout (handle, line, flags) when it reads the property itself.
-    // The entries are read until the first index that has none.
-    status = FdtGpioReference(tree, node->NodeOffset, property, index, &line);
-    while (status == OS_EOK) {
-        index++;
-        status = FdtGpioReference(tree, node->NodeOffset, property, index, &line);
-    }
-
-    if (status != OS_ENOENT) {
-        FDT_DECODE_ERROR("__PlatformInputLine: node %u property %s entry %u does not decode (%u)",
-                         node->NodeOffset, property, index, status);
-        return status;
-    }
-
-    // An empty property names no line at all.
-    if (index == 0) {
-        FDT_DECODE_ERROR("__PlatformInputLine: node %u property %s names no line", node->NodeOffset, property);
-        return OS_EINVALPARAMS;
-    }
-    return OS_EOK;
-}
 
 static int
 __PlatformHasManagedProperties(
@@ -415,59 +361,6 @@ __PlatformPins(
     return OS_EOK;
 }
 
-// Refuses a node with a GPIO or PHY property that needs a driver. Reset
-// lines of a validated Ethernet MAC or PHY are allowed, and input lines only
-// have to decode. Returns OS_ENOTSUPPORTED for a property that needs a driver.
-static oserr_t
-__PlatformCheckProperties(
-    _In_ const struct FdtTree*      tree,
-    _In_ const struct FdtResources* resource,
-    _In_ int                        ethernetPhy,
-    _In_ int                        hasEthernet)
-{
-    oserr_t status;
-
-    // GPIO-controlled resets, enables, and legacy PHY references require a
-    // driver that understands their binding before the device can start.
-    for (size_t i = 0; i < resource->View.PropertyCount; i++) {
-        const char* name = resource->View.Properties[i].Name;
-        size_t      nameLength = strlen(name);
-
-        // The Ethernet parser has checked these reset descriptions. Reject
-        // other GPIO uses until their setup is supported.
-        if (ethernetPhy && !strcmp(name, "reset-gpios")) {
-            continue;
-        }
-
-        if (hasEthernet && (!strcmp(name, "phy-handle") || !strcmp(name, "phy-reset-gpios"))) {
-            continue;
-        }
-
-        // A line the driver only reads needs no setup. Its references must
-        // still decode.
-        if (__PlatformIsInputLine(name)) {
-            status = __PlatformInputLine(tree, resource, name);
-            if (status != OS_EOK) {
-                return status;
-            }
-            continue;
-        }
-
-        if (!strcmp(name, "gpios") || !strcmp(name, "phy-handle") || !strcmp(name, "usb-phy")) {
-            FDT_DECODE_ERROR("__PlatformCheckProperties: node %u property %s needs a driver",
-                             resource->NodeOffset, name);
-            return OS_ENOTSUPPORTED;
-        }
-        
-        if (nameLength >= 6 && !strcmp(name + nameLength - 6, "-gpios")) {
-            FDT_DECODE_ERROR("__PlatformCheckProperties: node %u property %s needs a driver",
-                             resource->NodeOffset, name);
-            return OS_ENOTSUPPORTED;
-        }
-    }
-    return OS_EOK;
-}
-
 // Records the dependencies of one node in the order runtime setup uses them.
 // The plan keeps the entries added before a failure.
 static oserr_t
@@ -539,20 +432,6 @@ __PlatformRecordDependencies(
                          resource->NodeOffset, status);
         return status;
     }
-
-    status = __PlatformReferences(
-        tree,
-        resource,
-        "phys",
-        "#phy-cells",
-        FdtPlatformPhy,
-        plan
-    );
-    if (status != OS_EOK) {
-        FDT_DECODE_ERROR("__PlatformRecordDependencies: node %u phys rejected (%u)",
-                         resource->NodeOffset, status);
-        return status;
-    }
     return OS_EOK;
 }
 
@@ -560,14 +439,8 @@ static oserr_t
 __PlatformNodeDependencies(
     _In_    const struct FdtTree*           tree,
     _In_    const struct FdtResources*      resource,
-    _InOut_ struct FdtPlatformDependencies* plan,
-    _In_    int                            ethernetPhy)
+    _InOut_ struct FdtPlatformDependencies* plan)
 {
-    struct DeviceEthernetConfiguration ethernet;
-    uint32_t                           length;
-    oserr_t                            status;
-    int                                hasEthernet = 0;
-
     if (resource == NULL || resource->Malformed || resource->ParentMalformed) {
         FDT_DECODE_ERROR("__PlatformNodeDependencies: node is missing or malformed");
         return OS_EINVALPARAMS;
@@ -578,57 +451,170 @@ __PlatformNodeDependencies(
         return OS_ENOENT;
     }
     
-    if (FdtProperty(&resource->View, "assigned-clocks", &length) != NULL ||
-        FdtProperty(&resource->View, "assigned-clock-parents", &length) != NULL ||
-        FdtProperty(&resource->View, "assigned-clock-rates", &length) != NULL) {
-        FDT_DECODE_ERROR("__PlatformNodeDependencies: node %u needs assigned-clock setup",
-                         resource->NodeOffset);
-        return OS_ENOTSUPPORTED;
-    }
+    // Some properties name things that only the device's driver knows how
+    // to use, and the plan holds no entry for them. The driver handles them
+    // or leaves them alone:
+    // - "phys", "usb-phy" and "phy-handle": the PHYs of the device, such as
+    //   the PHY of an Ethernet MAC, which its driver reads from its own
+    //   firmware node.
+    // - "assigned-clocks", "assigned-clock-rates" and
+    //   "assigned-clock-parents": clock rates and parents that the firmware
+    //   suggests for the device.
+    return __PlatformRecordDependencies(tree, resource, plan);
+}
 
-    // Before accepting Ethernet properties below, validate the full MAC/PHY
-    // layout, including reset and MDIO support. A phy-handle alone is insufficient.
-    if (FdtProperty(&resource->View, "phy-handle", &length) != NULL) {
-        status = FdtEthernetConfiguration(tree, resource->NodeOffset, &ethernet);
-        if (status != OS_EOK) {
-            return status;
+/**
+ * @brief State of the walk over the GPIO lines of one device
+ * (__PlatformGpioLines). Device is the device's own node.
+ */
+struct __PlatformGpioWalk {
+    const struct FdtTree*           Tree;
+    uint32_t                        Device;
+    struct FdtPlatformDependencies* Plan;
+};
+
+// Tells whether a property names GPIO lines with phandles: "gpios", or a
+// name that ends in "-gpios".
+static int
+__PlatformIsGpioProperty(
+    _In_ const char* name)
+{
+    size_t length = strlen(name);
+
+    return !strcmp(name, "gpios") || (length > 6 && !strcmp(name + length - 6, "-gpios"));
+}
+
+// Tells whether node is the device's node or a node below it.
+static int
+__PlatformInSubtree(
+    _In_ const struct FdtTree* tree,
+    _In_ uint32_t              device,
+    _In_ uint32_t              node)
+{
+    const struct FdtResources* resource = FdtTreeNode(tree, node);
+
+    while (resource != NULL) {
+        if (resource->NodeOffset == device) {
+            return 1;
         }
-        hasEthernet = 1;
+        resource = FdtTreeParent(tree, resource->NodeOffset);
     }
+    return 0;
+}
 
-    // Check every property for a binding that needs a driver, then record
-    // the dependencies. The Ethernet MDIO and PHY nodes come last.
-    status = __PlatformCheckProperties(tree, resource, ethernetPhy, hasEthernet);
-    if (status != OS_EOK) {
-        return status;
-    }
+// Adds one entry for each line of a GPIO property. A line whose controller
+// is the device's node or a node below it gets no entry, as the device would
+// wait for itself. Every entry must decode, and an empty property names no
+// line, which is an error.
+static oserr_t
+__PlatformGpioProperty(
+    _InOut_ struct __PlatformGpioWalk* walk,
+    _In_    uint32_t                   node,
+    _In_    const char*                property)
+{
+    struct FdtPlatformDependency dependency;
+    struct FdtGpioLine           line;
+    uint32_t                     index = 0;
+    oserr_t                      status;
 
-    status = __PlatformRecordDependencies(tree, resource, plan);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    if (hasEthernet) {
-        // Platform setup also handles the MDIO and PHY nodes' dependencies.
-        // The MAC's Ethernet interface handles MDIO transactions and the
-        // validated PHY reset line.
-        if (ethernet.MdioNode != resource->NodeOffset) {
-            status = __PlatformNodeDependencies(
-                tree,
-                FdtTreeNode(tree, ethernet.MdioNode),
-                plan,
-                0
-            );
+    status = FdtGpioReference(walk->Tree, node, property, index, &line);
+    while (status == OS_EOK) {
+        if (!__PlatformInSubtree(walk->Tree, walk->Device, line.Controller)) {
+            memset(&dependency, 0, sizeof(struct FdtPlatformDependency));
+            dependency.Kind = FdtPlatformGpio;
+            dependency.NodeOffset = line.Controller;
+            dependency.ArgumentCount = 2;
+            dependency.Arguments[0] = line.Line;
+            dependency.Arguments[1] = line.Flags;
+            dependency.Consumer = node;
+            dependency.Property = property;
+            status = __PlatformDependencyAppend(walk->Plan, &dependency);
             if (status != OS_EOK) {
+                FDT_DECODE_ERROR("__PlatformGpioProperty: node %u property %s line %u could not be recorded (%u)",
+                                 node, property, index, status);
                 return status;
             }
         }
-        return __PlatformNodeDependencies(
-            tree,
-            FdtTreeNode(tree, ethernet.PhyNode),
-            plan,
-            1
-        );
+        index++;
+        status = FdtGpioReference(walk->Tree, node, property, index, &line);
+    }
+
+    if (status != OS_ENOENT) {
+        FDT_DECODE_ERROR("__PlatformGpioProperty: node %u property %s entry %u does not decode (%u)",
+                         node, property, index, status);
+        return status;
+    }
+
+    if (index == 0) {
+        FDT_DECODE_ERROR("__PlatformGpioProperty: node %u property %s names no line", node, property);
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+// The FdtNodeSetFn of __PlatformGpioLines: records the GPIO lines of one node
+// of the device's node set. A disabled node names no line. The "gpios" of a
+// "gpio-hog" node holds lines of its parent controller without a phandle, so
+// it is no reference to decode.
+static oserr_t
+__PlatformGpioNode(
+    _In_ const struct FdtResources* node,
+    _In_ uint32_t                   level,
+    _In_ uint32_t                   index,
+    _In_ uint32_t                   parent,
+    _In_ void*                      context)
+{
+    struct __PlatformGpioWalk* walk = context;
+    uint32_t                   length;
+    oserr_t                    status;
+
+    _CRT_UNUSED(level);
+    _CRT_UNUSED(index);
+    _CRT_UNUSED(parent);
+
+    if (node->Disabled || node->ParentDisabled || FdtProperty(&node->View, "gpio-hog", &length) != NULL) {
+        return OS_EOK;
+    }
+
+    for (size_t i = 0; i < node->View.PropertyCount; i++) {
+        const char* name = node->View.Properties[i].Name;
+
+        if (!__PlatformIsGpioProperty(name)) {
+            continue;
+        }
+
+        status = __PlatformGpioProperty(walk, node->NodeOffset, name);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Adds a GPIO line entry for every line that the device's own node and the
+// nodes below it name, down to the depth a driver can read
+// (DEVICE_FIRMWARE_NODE_MAX_DEPTH), so the device waits for the controllers
+// of the lines its driver may set (OSIOCTLREQUEST_GPIO_LINE). The entries
+// come after every other entry of the plan. Call after the device's own node
+// was decoded, which checked that it is enabled and well formed.
+static oserr_t
+__PlatformGpioLines(
+    _In_    const struct FdtTree*           tree,
+    _In_    const struct FdtResources*      device,
+    _InOut_ struct FdtPlatformDependencies* plan)
+{
+    struct __PlatformGpioWalk walk = {
+        .Tree = tree,
+        .Device = device->NodeOffset,
+        .Plan = plan
+    };
+    oserr_t                   status;
+
+    // FdtNodeSetVisit and the visitor log the node that failed.
+    status = FdtNodeSetVisit(tree, device->NodeOffset, DEVICE_FIRMWARE_NODE_MAX_DEPTH, __PlatformGpioNode, &walk, NULL);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformGpioLines: node %u GPIO lines rejected (%u)", device->NodeOffset, status);
+        return status;
     }
     return OS_EOK;
 }
@@ -643,19 +629,22 @@ FdtPlatformLocalDependencies(
     oserr_t                        status;
 
     // The parent bus must already be prepared, as it is for RP1 children.
-    // Decode this device and its linked Ethernet nodes without adding bus requirements.
-    status = __PlatformNodeDependencies(
-        tree,
-        FdtTreeNode(tree, node),
-        &result,
-        0
-    );
-    if (status == OS_EOK) {
-        // Return the plan only after the full parse succeeds. Entries from a
-        // failed parse would allow the caller to prepare only part of the device.
-        *dependencies = result;
+    // Decode this device without adding bus requirements, then the GPIO
+    // lines of the device and its nodes.
+    status = __PlatformNodeDependencies(tree, FdtTreeNode(tree, node), &result);
+    if (status != OS_EOK) {
+        return status;
     }
-    return status;
+
+    status = __PlatformGpioLines(tree, FdtTreeNode(tree, node), &result);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Return the plan only after the full parse succeeds. Entries from a
+    // failed parse would allow the caller to prepare only part of the device.
+    *dependencies = result;
+    return OS_EOK;
 }
 
 oserr_t
@@ -668,6 +657,7 @@ FdtPlatformDependencies(
     const struct FdtResources*     resource = FdtTreeNode(tree, node);
     struct FdtPlatformDependencies ldeps = { 0 };
     uint32_t                       count = 0;
+    oserr_t                        status;
 
     if (resource == NULL) {
         FDT_DECODE_ERROR("FdtPlatformDependencies: node %u does not exist", node);
@@ -689,12 +679,18 @@ FdtPlatformDependencies(
     // Simple-bus parents can also require power or clocks. List their dependencies
     // first so runtime setup enables them before the child's dependencies.
     while (count) {
-        oserr_t status = __PlatformNodeDependencies(tree, parentNodes[--count], &ldeps, 0);
+        status = __PlatformNodeDependencies(tree, parentNodes[--count], &ldeps);
         if (status != OS_EOK) {
             FDT_DECODE_ERROR("FdtPlatformDependencies: node %u rejected at tree depth %u (%u)",
                              node, count, status);
             return status;
         }
+    }
+
+    // The GPIO lines of the device and the nodes below it come last.
+    status = __PlatformGpioLines(tree, FdtTreeNode(tree, node), &ldeps);
+    if (status != OS_EOK) {
+        return status;
     }
 
     // Every level must succeed before the caller receives the dependency list.

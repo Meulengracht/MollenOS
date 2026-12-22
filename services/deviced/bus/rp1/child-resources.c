@@ -15,21 +15,22 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The requests of an RP1 child device (Rp1ChildResourceControl). Its
- * register resources, firmware node description and Ethernet configuration
- * are answered here. Every request that reaches its dependencies goes to
- * DmConsumerRequest (dependency/consumer/requests.c), as on the platform
- * bus: its stage, clocks, supplies and reset, the reset of the PHY of the
- * Ethernet MAC, and the controller requests of the clock block and the GPIO
- * block. This file adds the rules of the RP1 bus to those requests
- * (__Rp1RequestRules). Rp1ChildResourcesDestroy releases the registered
- * resources once every user of the child has stopped.
+ * register resources and firmware node description are answered here.
+ * Every request that reaches its dependencies goes to DmConsumerRequest
+ * (dependency/consumer/requests.c), as on the platform bus: its stage,
+ * clocks, supplies and reset, its GPIO lines, and the controller requests of
+ * the clock block and the GPIO block. This file adds the rules of the RP1
+ * bus to those requests (__Rp1RequestRules). Rp1ChildResourcesDestroy releases the registered
+ * resources once every user of the child has stopped. Rp1ChildPreparationEnd
+ * releases what a driver prepared once the process of that driver ended.
  *
- * Only the UARTs and the Ethernet MAC have a dependency plan: their clocks
- * and pin states. The rp1 driver switches both, once it has enabled the
- * clock block as a clock controller and the GPIO block as a GPIO and pin
- * controller (dependency/controller/clock-owner.c and pins-owner.c forward
- * to it). The reset pulse of the Ethernet PHY goes to the same driver as
- * GPIO requests (dependency/consumer/phy-reset.c). Every other child keeps
+ * Every child has a dependency plan, decoded from its own node: its clocks,
+ * supplies, pin states and GPIO lines. The rp1 driver switches the clocks
+ * and pin states, once it has enabled the clock block as a clock controller
+ * and the GPIO block as a GPIO and pin controller
+ * (dependency/controller/clock-owner.c and pins-owner.c forward to it). The
+ * MAC's driver sets the reset line of its PHY itself, with the GPIO line
+ * request, which goes to the same driver. A child whose plan is empty keeps
  * what the firmware set up, so its preparation acquires nothing and only
  * records which process prepared it.
  */
@@ -38,18 +39,15 @@
 #include <bus/rp1/child.h>
 #include <bus/rp1/registers.h>
 #include <bus/rp1/runtime.h>
-#include <bus/rp1/serial.h>
 #include <bus/rp1/waiting.h>
 #include <bus/pci/device.h>
 #include <core/io.h>
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
-#include <firmware/bindings/ethernet.h>
 #include <firmware/tree/node.h>
 #include <ddk/devices/controller.h>
 #include <ddk/utils.h>
-#include <fdt/reader.h>
 #include <string.h>
 
 // The kinds of controller an RP1 child may work as: the clock block is a
@@ -57,10 +55,6 @@
 // firmware kind and the I2C kind are refused. No RP1 block talks to the
 // platform firmware, and deviced uses no I2C controller of RP1.
 #define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS)
-
-// The Ethernet MAC names four clocks: pclk, hclk, tsu_clk and tx_clk, in
-// that order. pclk and hclk are both clk_sys.
-#define RP1_ETHERNET_CLOCK_COUNT 4U
 
 // Copies one window of the child's firmware node description to the driver.
 // This reads firmware data only, so it is allowed before DevicePrepare, the
@@ -80,18 +74,14 @@ __Rp1FirmwareNodeRequest(
         return OS_EINVALPARAMS;
     }
 
-    if (request->Reserved != 0) {
-        ERROR("__Rp1FirmwareNodeRequest: device %u request has reserved value 0x%x",
-              child->DeviceId, request->Reserved);
-        return OS_EINVALPARAMS;
-    }
-
     // The answer goes back in the same buffer. Clear what the driver sent,
-    // so bytes past the copied window are zero.
+    // so bytes past the copied window are zero. FdtNodeDescriptionRead
+    // refuses a depth above DEVICE_FIRMWARE_NODE_MAX_DEPTH.
     memset(&request->Data[0], 0, sizeof(request->Data));
     status = FdtNodeDescriptionRead(
         child->Bus->Host->Tree,
         child->Firmware.NodeOffset,
+        request->Depth,
         request->Offset,
         &request->Data[0],
         sizeof(request->Data),
@@ -99,42 +89,26 @@ __Rp1FirmwareNodeRequest(
         &request->Count
     );
     if (status != OS_EOK) {
-        ERROR("__Rp1FirmwareNodeRequest: device %u node %u description at offset %u could not be read (%u)",
-              child->DeviceId, child->Firmware.NodeOffset, request->Offset, status);
+        ERROR("__Rp1FirmwareNodeRequest: device %u node %u description at depth %u and offset %u could not be "
+              "read (%u)", child->DeviceId, child->Firmware.NodeOffset, request->Depth, request->Offset, status);
     }
     return status;
 }
 
-// Answers an Ethernet configuration query from the firmware description.
-// Allowed before Ethernet is prepared, since clock setup needs the same
-// wiring information.
-static oserr_t
-__Rp1EthernetConfigRequest(
-    _In_  struct Rp1Child* child,
-    _Out_ void*            buffer,
-    _In_  size_t           length)
-{
-    if (buffer == NULL || length != sizeof(struct DeviceEthernetConfiguration)) {
-        return OS_EINVALPARAMS;
-    }
-    return FdtEthernetConfiguration(child->Bus->Host->Tree, child->Firmware.NodeOffset, buffer);
-}
-
-// A board name may come before the name of the MAC in the compatible list.
-int
-Rp1ChildIsEthernet(
-    _In_ const struct Rp1Child* child)
-{
-    return FdtStringListContains(child->Firmware.Compatible, child->Firmware.CompatibleLength, "raspberrypi,rp1-gem");
-}
-
-// Tells whether deviced sets up the dependencies of a child: its clocks and
-// pin states. That is the case for the UARTs and the Ethernet MAC.
+// Tells whether the plan of a child holds an entry that an owner serves,
+// such as a clock of the clock block or a pin state of the GPIO block. A plan
+// that is empty, or holds only fixed entries such as the crystal of the clock
+// block, makes a preparation that holds nothing.
 static int
-__Rp1ChildHasPlan(
+__Rp1ChildHasOwnedEntries(
     _In_ const struct Rp1Child* child)
 {
-    return Rp1ChildIsEthernet(child) || Rp1SerialIsDevice(child);
+    for (uint32_t i = 0; i < child->Consumer.PlanCount; i++) {
+        if (!child->Consumer.Plan[i].Fixed) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 oserr_t
@@ -150,9 +124,6 @@ Rp1ChildDependenciesCollect(
     child->Consumer.Name = child->Firmware.Name;
     child->Consumer.BusName = "RP1";
     child->Consumer.PlanScope = DmConsumerPlanOwnNode;
-    if (!__Rp1ChildHasPlan(child)) {
-        return OS_EOK;
-    }
 
     // A plan that does not decode is kept as such. DevicePrepare reports it.
     status = DmConsumerPlanCollect(&child->Consumer);
@@ -168,7 +139,7 @@ int
 Rp1ChildHoldsDependencies(
     _In_ const struct Rp1Child* child)
 {
-    return child->Consumer.PlanCount != 0 && child->Consumer.Preparation != NULL;
+    return __Rp1ChildHasOwnedEntries(child) && child->Consumer.Preparation != NULL;
 }
 
 int
@@ -188,8 +159,10 @@ Rp1ChildRequirePrepared(
     _In_ const struct Rp1Child* child,
     _In_ uuid_t                 principal)
 {
-    // Other RP1 children need no preparation for DMA or interrupts.
-    if (!__Rp1ChildHasPlan(child)) {
+    // A child whose plan has no entry that an owner serves holds nothing that
+    // a DMA or interrupt reference could keep in use, so it needs no
+    // preparation for them.
+    if (!__Rp1ChildHasOwnedEntries(child)) {
         return OS_EOK;
     }
 
@@ -200,10 +173,7 @@ Rp1ChildRequirePrepared(
         return OS_EBUSY;
     }
 
-    // A MAC whose PHY reset failed counts as not prepared until its driver
-    // stops it.
-    if (!Rp1BusIsSetUp(child->Bus) || !DmConsumerIsPrepared(&child->Consumer) ||
-        DmPhyResetHasFailed(&child->Consumer)) {
+    if (!Rp1BusIsSetUp(child->Bus) || !DmConsumerIsPrepared(&child->Consumer)) {
         TRACE("Rp1ChildRequirePrepared: device %u is not prepared", child->DeviceId);
         return OS_EBUSY;
     }
@@ -233,136 +203,60 @@ __Rp1ChildInUse(
 // The CheckIdle entry of the RP1 bus, see struct DmConsumerStageChecks. The
 // driver must release its DMA buffers and interrupt sources before the
 // clocks can be restored, or a late interrupt would reach a device without
-// a clock. A child without a plan has no clock that could be taken away.
+// a clock. A child whose plan names no owned entry has nothing to take away.
+// Runs from the child's request, without the dependency lock. The DMA
+// references and the sources of the runtime are kept under the bus lock, so
+// the check takes it.
 static oserr_t
 __StageCheckIdle(
     _In_ void*            context,
     _In_ enum DeviceStage stage)
 {
     struct Rp1Child* child = context;
+    oserr_t          status = OS_EOK;
 
-    if (child->Consumer.PlanCount == 0) {
+    if (!__Rp1ChildHasOwnedEntries(child)) {
         return OS_EOK;
     }
 
+    usched_mtx_lock(&child->Bus->Lock);
     if (__Rp1ChildInUse(child)) {
         WARNING("__StageCheckIdle: device %u stage %u still holds %u DMA references or an interrupt source (%u)",
                 child->DeviceId, stage, child->Resources.DmaReferences, OS_EBUSY);
-        return OS_EBUSY;
+        status = OS_EBUSY;
     }
-    return OS_EOK;
+    usched_mtx_unlock(&child->Bus->Lock);
+    return status;
 }
 
-// Checks that the MAC names the four clocks of C0, by name, order and ID,
-// all from one clock controller. The MAC driver and the clock rate answers
-// rely on that layout, and nothing else checks it. The dependency plan also
-// holds the MAC's other dependencies, such as the pin state of the PHY
-// interrupt line on a Compute Module 5 (eth0_irq_pins), so only the clock
-// entries are counted. They keep the order of the "clocks" property.
-// Changes nothing.
-static oserr_t
-__Rp1EthernetCheckClocks(
-    _In_ const struct Rp1Child* child)
-{
-    static const uint32_t               clocks[] = { RP1_CLOCK_ID_SYS, RP1_CLOCK_ID_SYS, RP1_CLOCK_ID_ETH_TSU, RP1_CLOCK_ID_ETH };
-    static const char                   names[] = "pclk\0hclk\0tsu_clk\0tx_clk";
-    const struct FdtPlatformDependency* found[RP1_ETHERNET_CLOCK_COUNT];
-    const struct FdtPlatformDependency* plan = child->Consumer.Plan;
-    const struct FdtResources*          node;
-    uint32_t                            count = 0;
-    uint32_t                            i;
-
-    node = FdtTreeNode(child->Bus->Host->Tree, child->Firmware.NodeOffset);
-    if (node == NULL) {
-        ERROR("__Rp1EthernetCheckClocks: device %u node %u is not in the device tree",
-              child->DeviceId, child->Firmware.NodeOffset);
-        return OS_ENOENT;
-    }
-
-    for (i = 0; i < child->Consumer.PlanCount; i++) {
-        if (plan[i].Kind != FdtPlatformClock) {
-            continue;
-        }
-
-        if (count == RP1_ETHERNET_CLOCK_COUNT) {
-            WARNING("__Rp1EthernetCheckClocks: node %u has more than %u clock references",
-                    node->NodeOffset, RP1_ETHERNET_CLOCK_COUNT);
-            return OS_ENOTSUPPORTED;
-        }
-        found[count++] = &plan[i];
-    }
-
-    if (count != RP1_ETHERNET_CLOCK_COUNT) {
-        WARNING("__Rp1EthernetCheckClocks: node %u has %u clock references, %u are supported",
-                node->NodeOffset, count, RP1_ETHERNET_CLOCK_COUNT);
-        return OS_ENOTSUPPORTED;
-    }
-
-    if (node->ClockNamesLength != sizeof(names) || memcmp(node->ClockNames, names, sizeof(names))) {
-        WARNING("__Rp1EthernetCheckClocks: node %u clock names (%u bytes) are not pclk, hclk, tsu_clk, tx_clk",
-                node->NodeOffset, node->ClockNamesLength);
-        return OS_ENOTSUPPORTED;
-    }
-
-    for (i = 0; i < RP1_ETHERNET_CLOCK_COUNT; i++) {
-        if (found[i]->ArgumentCount != 1 || found[i]->Arguments[0] != clocks[i]) {
-            WARNING("__Rp1EthernetCheckClocks: node %u clock %u has %u arguments (first %u), expected clock ID %u",
-                    node->NodeOffset, i, found[i]->ArgumentCount,
-                    found[i]->ArgumentCount != 0 ? found[i]->Arguments[0] : 0, clocks[i]);
-            return OS_ENOTSUPPORTED;
-        }
-
-        if (found[i]->NodeOffset != found[0]->NodeOffset) {
-            WARNING("__Rp1EthernetCheckClocks: node %u clock %u comes from node %u, clock 0 from node %u",
-                    node->NodeOffset, i, found[i]->NodeOffset, found[0]->NodeOffset);
-            return OS_ENOTSUPPORTED;
-        }
-    }
-    return OS_EOK;
-}
-
-// The CheckPrepare entry of the RP1 bus. deviced knows the firmware layout
-// of the clocks only for C0, and the firmware description of a UART or MAC
-// must have the layout its driver relies on. The chip ID is read when the
-// runtime starts, which happens before any child is prepared.
+// The CheckPrepare entry of the RP1 bus. A child is prepared on C0 only, the
+// chip the rp1 driver serves. The chip ID is read when the
+// runtime starts, which happens before any child is prepared. The clocks a
+// child names are checked by the plan decoder (their "#clock-cells") and by
+// the rp1 driver, which refuses a clock it does not serve.
 static oserr_t
 __StageCheckPrepare(
     _In_ void* context)
 {
     struct Rp1Child* child = context;
 
-    if (!__Rp1ChildHasPlan(child)) {
-        return OS_EOK;
-    }
-
     if (child->Bus->ChipId != RP1_CHIP_ID_C0) {
         WARNING("__StageCheckPrepare: device %u RP1 chip ID 0x%x is not supported, 0x%x (C0) is",
                 child->DeviceId, child->Bus->ChipId, RP1_CHIP_ID_C0);
         return OS_ENOTSUPPORTED;
     }
-
-    if (Rp1ChildIsEthernet(child)) {
-        return __Rp1EthernetCheckClocks(child);
-    }
-    return Rp1SerialCheckPrepare(child);
+    return OS_EOK;
 }
 
 // The IsShuttingDown entry of the RP1 bus, see struct DmConsumerRequestRules.
-// The caller holds the bus lock.
+// Called from a child's request without the bus lock. The state of the bus
+// does not change while one of its children is busy: Rp1RuntimePrepareRemoval
+// and Rp1RuntimeStop refuse then, and a runtime start begins with a stop.
 static int
 __Rp1RulesIsShuttingDown(
     _In_ void* bus)
 {
     return Rp1BusIsShuttingDown(bus);
-}
-
-// The ReleaseWaiting entry of the RP1 bus. The caller holds the bus lock and
-// the dependency lock.
-static void
-__Rp1RulesReleaseWaiting(
-    _In_ void* bus)
-{
-    Rp1WaitingRelease(bus);
 }
 
 // Fills in what the RP1 bus adds to the dependency requests of a child: its
@@ -378,7 +272,10 @@ __Rp1RequestRules(
     rules->Stage.Context = child;
     rules->ControllerKinds = RP1_CONTROLLER_KINDS;
     rules->IsShuttingDown = __Rp1RulesIsShuttingDown;
-    rules->ReleaseWaiting = __Rp1RulesReleaseWaiting;
+
+    // Takes the bus lock and the dependency lock itself, and skips a bus
+    // that is shutting down.
+    rules->ReleaseWaiting = Rp1WaitingReleaseCallback;
     rules->Bus = child->Bus;
 }
 
@@ -441,8 +338,7 @@ __Rp1ChildResourcesRequest(
 
 // Answers the requests that read the child's description here, and passes
 // every other request on to DmConsumerRequest with the rules of this bus.
-// Call with the bus lock held. Only the MAC has a PHY, so a PHY reset for
-// any other child is refused here.
+// Call with the child busy and without the bus lock.
 oserr_t
 Rp1ChildResourceControl(
     _InOut_ struct Rp1Child*    child,
@@ -453,32 +349,15 @@ Rp1ChildResourceControl(
 {
     struct DmConsumerRequestRules rules;
 
-    // Resource and stage requests stay available while removal is prepared,
-    // so a driver can still stop its device and release its setup.
-    // DmConsumerRequest refuses the requests that set something up once the
-    // bus is shutting down.
-    if (!Rp1BusIsSetUp(child->Bus)) {
-        WARNING("Rp1ChildResourceControl: device %u bus is not ready for request 0x%x",
-                child->DeviceId, request);
-        return OS_EBUSY;
-    }
-
+    // The request gate refused the request already if the bus is not set up
+    // (__Rp1CheckBus in child.c). DmConsumerRequest refuses the requests that
+    // set something up once the bus is shutting down.
     switch (request) {
-        case OSIOCTLREQUEST_ETHERNET_CONFIG:
-            return __Rp1EthernetConfigRequest(child, buffer, length);
-
         case OSIOCTLREQUEST_FIRMWARE_NODE:
             return __Rp1FirmwareNodeRequest(child, buffer, length);
 
         case OSIOCTLREQUEST_DEVICE_RESOURCES:
             return __Rp1ChildResourcesRequest(child, buffer, length);
-
-        case OSIOCTLREQUEST_ETHERNET_PHY_RESET:
-            if (!Rp1ChildIsEthernet(child)) {
-                TRACE("Rp1ChildResourceControl: device %u has no PHY to reset", child->DeviceId);
-                return OS_ENOTSUPPORTED;
-            }
-            break;
 
         default:
             break;
@@ -490,39 +369,78 @@ Rp1ChildResourceControl(
     return DmConsumerRequest(&child->Consumer, child->DeviceId, principal, request, buffer, length, &rules);
 }
 
+void
+Rp1ChildPreparationEnd(
+    _InOut_ struct Rp1Child* child)
+{
+    uint32_t references;
+    int      inUse;
+    oserr_t  status;
+
+    // The driver's supply choices end with the driver.
+    DmConsumerSupplyChoicesClear(&child->Consumer);
+
+    if (child->Consumer.Preparation != NULL) {
+        // DMA and interrupt users keep the clocks in use, so a child that
+        // still has them keeps its dependencies. A child whose plan names no
+        // owned entry has nothing to take away. The DMA references and the
+        // sources are kept under the bus lock.
+        usched_mtx_lock(&child->Bus->Lock);
+        inUse = __Rp1ChildHasOwnedEntries(child) && __Rp1ChildInUse(child);
+        references = child->Resources.DmaReferences;
+        usched_mtx_unlock(&child->Bus->Lock);
+        if (inUse) {
+            ERROR("Rp1ChildPreparationEnd: device %u keeps its dependencies, it still holds %u DMA references "
+                  "or an interrupt source", child->DeviceId, references);
+            return;
+        }
+
+        // The releases may send requests to the rp1 driver, so no lock is
+        // held for them.
+        status = DmConsumerRelease(&child->Consumer);
+        if (status != OS_EOK) {
+            ERROR("Rp1ChildPreparationEnd: device %u dependencies could not be released (%u)",
+                  child->DeviceId, status);
+            return;
+        }
+    }
+}
+
 oserr_t
 Rp1ChildResourcesDestroy(
     _InOut_ struct Rp1Child* child)
 {
     oserr_t status;
 
+    // The bus is destroyed only after the registry removed every child, and
+    // a request marks its child idle before it returns. A busy child here is
+    // a broken caller. Keep the child, so nothing a request uses is freed.
+    if (DmConsumerIsBusy(&child->Consumer)) {
+        ERROR("Rp1ChildResourcesDestroy: device %u has a request running", child->DeviceId);
+        return OS_EBUSY;
+    }
+
     // Before destroying the child's public handles, give back the clocks, pin
-    // states and PHY reset line of a driver that never called DeviceStop. A
+    // states and GPIO lines of a driver that never called DeviceStop. A
     // child that still has DMA or interrupt users keeps them, and so does one
     // whose release fails. Keep the child then, so that the call can be
     // repeated.
     if (child->Consumer.Preparation != NULL) {
-        if (child->Consumer.PlanCount != 0 && __Rp1ChildInUse(child)) {
+        if (__Rp1ChildHasOwnedEntries(child) && __Rp1ChildInUse(child)) {
             WARNING("Rp1ChildResourcesDestroy: device %u still holds %u DMA references or an interrupt source",
                     child->DeviceId, child->Resources.DmaReferences);
             return OS_EBUSY;
         }
 
-        DmDependencyLock();
+        // The releases may send requests to the rp1 driver, so no lock is
+        // held for them. No request of the child runs any more.
         status = DmConsumerRelease(&child->Consumer);
-        DmDependencyUnlock();
         if (status != OS_EOK) {
             ERROR("Rp1ChildResourcesDestroy: device %u dependencies could not be released (%u)",
                   child->DeviceId, status);
             return status;
         }
     }
-
-    // The line keeps the level of the last pulse. Only the use of its GPIO
-    // controller ends.
-    DmDependencyLock();
-    DmPhyResetRelease(&child->Consumer);
-    DmDependencyUnlock();
 
     DmConsumerPlanFree(&child->Consumer);
     status = DmIoDestroy(child->Resources.Published.Registers, DEVICE_MAX_REGISTERS);

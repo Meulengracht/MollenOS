@@ -32,12 +32,18 @@
  * a destroyed registration out of its registry at once, so the next access
  * can register the same page again.
  *
+ * Once the caller of the namespace load gave up while AML still runs, every
+ * access is refused (AcpiNamespaceLoadAbandoned). The PCI step can then
+ * register hosts at any time, and the ports of a legacy host may not be in
+ * the port map of the AML thread yet (the port window rule in sci.c).
+ *
  * Device I/O is always mapped as Device memory, whatever cache bits the
  * firmware memory map gives the ECAM window.
  */
 
 #include <bus/pci/config.h>
 #include <ddk/io.h>
+#include <firmware/acpi/namespace.h>
 #include <firmware/acpi/pci.h>
 #include <ddk/pci/mcfg.h>
 #include <os/syslog.h>
@@ -71,6 +77,18 @@ enum __McfgState {
 
 static ACPI_TABLE_HEADER* g_pciMcfg;
 static enum __McfgState   g_pciMcfgState = __McfgNotRead;
+
+/**
+ * Whether the refusal after an abandoned namespace load was logged. Only
+ * the first refusal is logged, as AML may access many registers after it.
+ * Only the AML thread reads and writes it.
+ */
+enum __RefusalLogState {
+    __RefusalNotLogged,
+    __RefusalLogged
+};
+
+static enum __RefusalLogState g_abandonedRefusal = __RefusalNotLogged;
 
 void
 AcpiPciInitializeConfig(void)
@@ -356,6 +374,29 @@ AcpiPciConfig(
 
     if (reg >= __PCI_FUNCTION_CONFIG_SIZE || bytes > __PCI_FUNCTION_CONFIG_SIZE - reg || (reg & (bytes - 1))) {
         return AE_BAD_PARAMETER;
+    }
+
+    // After the caller of the namespace load gave up, the namespace is
+    // failed and no PCI root comes from it, while the PCI step goes on. It
+    // may register a legacy host whose ports were acquired on the main unit
+    // while this thread was running, so the port map of this thread does
+    // not hold them yet. An access of its own would take the ports or the
+    // ECAM page away from the host. So nothing is accessed.
+    // One window stays open: an access that passed this check just before
+    // the caller gave up can still find a host registered after it. That
+    // needs the main unit to give up on the load and set up the host while
+    // this thread runs the few instructions up to PciFindHost without being
+    // switched out, as a switch reloads the port map. If it happens, the
+    // port access faults and the kernel copies the new map in and runs the
+    // access again (kernel/arch/x86/interrupts/tss.c).
+    if (AcpiNamespaceLoadAbandoned()) {
+        if (g_abandonedRefusal == __RefusalNotLogged) {
+            g_abandonedRefusal = __RefusalLogged;
+            WARNING("ACPI PCI: %u:%u:%u.%u register 0x%x: the namespace load was abandoned, PCI configuration "
+                    "access is refused from now on: %s",
+                    id->Segment, id->Bus, id->Device, id->Function, reg, AcpiFormatException(AE_ACCESS));
+        }
+        return AE_ACCESS;
     }
 
     // 1. Through the PCI host that covers the bus, when one is registered.

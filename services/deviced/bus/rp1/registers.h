@@ -79,14 +79,4 @@
 #define RP1_TRIGGER_RISING_EDGE 1
 #define RP1_TRIGGER_LEVEL_HIGH  4
 
-// Clock IDs that a device tree uses to name the clocks of the RP1 clock block
-// ("raspberrypi,rp1-clocks"), from the Linux device tree header for RP1
-// clocks (RP1_CLK_SYS, RP1_CLK_UART, RP1_CLK_ETH and RP1_CLK_ETH_TSU). The
-// rp1 driver (modules/platform/rp1) runs these clocks. deviced only checks
-// that a UART and the Ethernet MAC name the clocks it expects.
-#define RP1_CLOCK_ID_SYS          12
-#define RP1_CLOCK_ID_UART         15
-#define RP1_CLOCK_ID_ETH          16
-#define RP1_CLOCK_ID_ETH_TSU      29
-
 #endif //!__DEVICED_RP1_REGISTERS_H__

@@ -20,6 +20,34 @@
  * switch-owner.c with reset-owner.c and power-domain-owner.c (its reset and
  * power domain owners), gpio.c (its GPIO lines) and firmware.c (its requests
  * to the platform firmware).
+ *
+ * Locking rule of a record:
+ * - OperationLock is held across one operation on the controller: an owner
+ *   operation (acquire, release, rate, switch), one GPIO line request, one
+ *   interrupt route request or the display stop. Every request to the
+ *   controller's driver is made with it held, and with no dependency lock
+ *   and no bus lock held. It protects the state that the owners of the
+ *   controller keep: the clock slots, the reset and power domain switch
+ *   sets and the pin states. Two devices that acquire the same clock at
+ *   the same time therefore cause one probe and one switch-on.
+ * - The dependency lock protects the list of records, State, Kinds, the
+ *   registrations, GpioUsers and CallsInFlight. Code that holds
+ *   OperationLock takes it only for short sections, so the lock order is
+ *   OperationLock before the dependency lock. State only ever moves from
+ *   DmControllerWorking to DmControllerEnded. An operation reads it with
+ *   DmControllerIsWorking, so a controller that ends while a request is
+ *   out is seen at the next check.
+ * - A record is freed only when nothing uses it and no call is in flight:
+ *   no owner of its nodes has users or reservations (DmDependencyUsers),
+ *   GpioUsers is zero and CallsInFlight is zero. DmControllerCollect and a
+ *   new enable free an ended record by this rule. A disable of the last
+ *   kinds frees a working record, and refuses with OS_EBUSY while any of
+ *   these counts is nonzero. Code that calls the driver gives up the
+ *   dependency lock for the call, so it must be counted first. A device
+ *   that holds a token or a GPIO user is counted already. Every other
+ *   caller raises CallsInFlight (DmControllerCallBegin) in the dependency
+ *   lock section that finds the record, and lowers it again afterwards
+ *   (DmControllerCallEnd).
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONTROLLER_RECORD_H__
@@ -27,6 +55,7 @@
 
 #include <firmware/bindings/controllers.h>
 #include <firmware/bindings/pins.h>
+#include <os/usched/mutex.h>
 
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/calls.h>
@@ -150,6 +179,12 @@ enum DmControllerState {
  * GpioNode, PinsNode, Resets.Node and PowerDomains.Node are
  * FDT_CONTROLLER_NONE while their kind is not enabled. ClockNodeCount is zero
  * then.
+ * GpioUsers counts the devices that use GPIO lines of the controller: a
+ * prepared device whose plan names a line of it (the GPIO line owner of
+ * gpio.c), a regulator, a connected
+ * interrupt pin of the ACPI bus. CallsInFlight counts the requests to the driver that are out
+ * and that no user covers (see the locking rule at the top of this file).
+ * OperationLock is held across one operation on the controller.
  * The record stays at one address, because owner registrations point into it.
  */
 /**
@@ -174,6 +209,8 @@ struct DmController {
     uuid_t                        Principal;
     uint32_t                      Kinds;
     enum DmControllerState        State;
+    struct usched_mtx             OperationLock;
+    uint32_t                      CallsInFlight;
     uint32_t                      GpioNode;
     uint32_t                      GpioUsers;
     uint32_t                      PinsNode;
@@ -189,7 +226,8 @@ struct DmController {
  * @brief End a controller when a request to it found its driver gone.
  * OS_ECONNABORTED means the request could not reach the driver. The
  * controller ends then, and later requests fail without being sent. Only
- * the request layer in calls.c calls this.
+ * the request layer in calls.c calls this, with OperationLock held. Takes
+ * the dependency lock itself to change State.
  *
  * @param controller Controller the request was sent for.
  * @param status Result of the request.
@@ -201,6 +239,44 @@ DmControllerEndIfDriverLost(
     _In_ oserr_t              status);
 
 /**
+ * @brief Tell whether a controller still takes requests. Takes the dependency
+ * lock itself, so call it without that lock, for example with OperationLock
+ * held.
+ *
+ * @param controller Controller to check, kept alive by the caller.
+ * @return Nonzero while State is DmControllerWorking.
+ */
+__EXTERN int
+DmControllerIsWorking(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Count a request to the driver that no user covers, so the record is
+ * not freed while it is out. Needs the dependency lock: call it in the same
+ * section that found the record. The caller gives the dependency lock back,
+ * takes OperationLock for the request, and calls DmControllerCallEnd once
+ * the request has returned.
+ *
+ * @param controller Controller the request goes to.
+ * @return OS_EOK, or OS_EOVERFLOW when the count is full. Nothing is counted
+ *         then.
+ */
+__EXTERN oserr_t
+DmControllerCallBegin(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Take back what DmControllerCallBegin counted. Needs the dependency
+ * lock. The record may be freed once the lock is given back, so the caller
+ * must not touch it afterwards.
+ *
+ * @param controller Controller the request went to.
+ */
+__EXTERN void
+DmControllerCallEnd(
+    _In_ struct DmController* controller);
+
+/**
  * @brief Find the controller that has GPIO enabled for a node. A controller
  * that has ended is found as well, since its users may still have to leave.
  *
@@ -210,6 +286,42 @@ DmControllerEndIfDriverLost(
 __EXTERN struct DmController*
 DmGpioFindController(
     _In_ uint32_t gpioNode);
+
+/**
+ * @brief Register the GPIO line owner of a controller for its GPIO node, the
+ * owner of the FdtPlatformGpio entries of dependency plans that name lines of
+ * the node. Its Acquire makes the device a GPIO user of the controller and
+ * its Release takes that back. Neither changes hardware or calls the driver.
+ *
+ * @param controller Controller whose GPIO kind is being enabled.
+ * @param gpioNode   GPIO node found in the firmware tree.
+ * @return OS_EOK, or the registration error.
+ */
+__EXTERN oserr_t
+DmGpioLinesRegister(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             gpioNode);
+
+/**
+ * @brief Unregister the GPIO line owner of a controller. Refuses with OS_EBUSY
+ * while a device holds or reserves a line entry of the node, and changes
+ * nothing then. Nothing happens for a controller without a GPIO node.
+ *
+ * @param controller Controller whose GPIO kind is being disabled or freed.
+ * @return OS_EOK, OS_EBUSY, or the unregistration error.
+ */
+__EXTERN oserr_t
+DmGpioLinesUnregister(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief The users of the GPIO line owner of a controller: the tokens of
+ * devices that are prepared and the reservations of prepares that are still
+ * running. Zero for a controller without a GPIO node.
+ */
+__EXTERN uint32_t
+DmGpioLinesUsers(
+    _In_ const struct DmController* controller);
 
 /**
  * @brief Find the controller that serves requests to the platform firmware:
@@ -290,15 +402,43 @@ DmControllerPinsRegister(
     _In_ const struct FdtControllerNodes* nodes);
 
 /**
- * @brief Unregister the pin-state owner of a controller.
- * Refuses with OS_EBUSY while any consumer still holds a pin state.
- * Restores and frees any pending states with zero users before unregistering.
+ * @brief Unregister the pin-state owner of a controller. Needs the
+ * dependency lock. Refuses with OS_EBUSY while any consumer still holds or
+ * has reserved a pin state, and while a working controller still has pins
+ * applied by a state that a failed rollback left behind
+ * (DmControllerPinsRestorePending restores those). The states of an ended
+ * controller are freed without a request.
  *
  * @param controller Controller whose pin node is unregistered.
- * @return OS_EOK, OS_EBUSY, or the restore/unregister error.
+ * @return OS_EOK, OS_EBUSY, or the unregister error.
  */
 __EXTERN oserr_t
 DmControllerPinsUnregister(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Tell whether a controller has pin states that a failed rollback
+ * left applied. Needs the dependency lock. Answers 0 while the pin node has
+ * users or reservations, because their operations own the list then.
+ *
+ * @param controller Controller to check.
+ * @return Nonzero when DmControllerPinsRestorePending has work to do.
+ */
+__EXTERN int
+DmControllerPinsHasPending(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief Restore and free the pin states without users that a failed
+ * rollback left applied. Sends requests to the driver: hold OperationLock,
+ * not the dependency lock, and keep the record counted
+ * (DmControllerCallBegin).
+ *
+ * @param controller Controller whose states are restored.
+ * @return OS_EOK, or the error of a restore. The state stays then.
+ */
+__EXTERN oserr_t
+DmControllerPinsRestorePending(
     _In_ struct DmController* controller);
 
 /**

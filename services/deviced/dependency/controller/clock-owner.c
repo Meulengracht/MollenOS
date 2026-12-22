@@ -22,6 +22,11 @@
  * deviced started is stopped again when its last user is gone. Rates are not
  * counted: a minimum rate request only ever raises a clock, so the owner
  * keeps no record of it and nothing lowers the clock again.
+ *
+ * Every operation holds the controller's OperationLock, which protects the
+ * clock slots (record.h). The first-user check, the probe, the switch-on and
+ * the count therefore stay one unit, and two devices that acquire the same
+ * clock at the same time cause one probe and one switch-on.
  */
 
 #include <ddk/utils.h>
@@ -57,6 +62,24 @@ __ClockState(
     return unused;
 }
 
+// Tells whether a clock node handles the clock a dependency names. A routed
+// node handles only the clock its manifest route names. Needs no lock.
+static int
+__ClockSelects(
+    _In_ const struct DmControllerClockNode* node,
+    _In_ const struct FdtPlatformDependency* dependency)
+{
+    if (dependency->ArgumentCount != 1) {
+        return 0;
+    }
+    if (node->Routed) {
+        return dependency->Arguments[0] == node->SourceClock;
+    }
+    return 1;
+}
+
+// The owner's Accepts. DmDependencyFindOwner calls it with the dependency
+// lock held, which protects State.
 static int
 __ClockAccepts(
     _In_ void*                               context,
@@ -64,35 +87,30 @@ __ClockAccepts(
 {
     struct DmControllerClockNode* node = context;
 
-    if (node->Controller->State == DmControllerEnded || dependency->ArgumentCount != 1) {
+    if (node->Controller->State == DmControllerEnded) {
         return 0;
     }
-
-    // A routed node handles only the clock its manifest route names.
-    if (node->Routed) {
-        return dependency->Arguments[0] == node->SourceClock;
-    }
-    return 1;
+    return __ClockSelects(node, dependency);
 }
 
+// The acquire of a clock. Needs OperationLock, see __ClockAcquire.
 static oserr_t
-__ClockAcquire(
-    _In_  void*                               context,
+__ClockAcquireLocked(
+    _In_  struct DmControllerClockNode*       node,
     _In_  const struct FdtPlatformDependency* dependency,
     _Out_ void**                              token)
 {
-    struct DmControllerClockNode*  node = context;
     struct DmController*           controller = node->Controller;
     struct DmControllerClockState* state;
     uint32_t                       clock;
     int                            enabled;
     oserr_t                        status;
 
-    if (controller->State == DmControllerEnded) {
+    if (!DmControllerIsWorking(controller)) {
         return OS_ENOTCONNECTED;
     }
 
-    if (!__ClockAccepts(context, dependency)) {
+    if (!__ClockSelects(node, dependency)) {
         ERROR("__ClockAcquire: clock node %u does not handle this clock", node->Node);
         return OS_ENOTSUPPORTED;
     }
@@ -142,26 +160,40 @@ __ClockAcquire(
 }
 
 static oserr_t
-__ClockRelease(
-    _In_ void* context,
-    _In_ void* token)
+__ClockAcquire(
+    _In_  void*                               context,
+    _In_  const struct FdtPlatformDependency* dependency,
+    _Out_ void**                              token)
 {
-    struct DmControllerClockNode*  node = context;
-    struct DmController*           controller = node->Controller;
-    struct DmControllerClockState* state = token;
-    oserr_t                        status;
+    struct DmControllerClockNode* node = context;
+    oserr_t                       status;
+
+    usched_mtx_lock(&node->Controller->OperationLock);
+    status = __ClockAcquireLocked(node, dependency, token);
+    usched_mtx_unlock(&node->Controller->OperationLock);
+    return status;
+}
+
+// The release of a clock. Needs OperationLock, see __ClockRelease.
+static oserr_t
+__ClockReleaseLocked(
+    _In_ struct DmControllerClockNode*  node,
+    _In_ struct DmControllerClockState* state)
+{
+    struct DmController* controller = node->Controller;
+    oserr_t              status;
 
     // Leave the clock as the first user found it. A clock that was running
     // before deviced touched it keeps running.
     if (state->Users == 1 && state->State == DmControllerClockStarted &&
-        controller->State == DmControllerWorking) {
+        DmControllerIsWorking(controller)) {
         // The release passes the driver's code on unchanged. It only decides
         // whether the token stays for a retry.
         status = DmControllerClockSetEnabled(controller, state->Clock, 0);
 
         // A gone driver cannot stop the clock any more. Finish the release so
         // the consumer can stop. Other errors keep the token for a retry.
-        if (status != OS_EOK && controller->State == DmControllerWorking) {
+        if (status != OS_EOK && DmControllerIsWorking(controller)) {
             ERROR("__ClockRelease: clock %u could not be stopped (%u)", state->Clock, status);
             return status;
         }
@@ -175,6 +207,20 @@ __ClockRelease(
 }
 
 static oserr_t
+__ClockRelease(
+    _In_ void* context,
+    _In_ void* token)
+{
+    struct DmControllerClockNode* node = context;
+    oserr_t                       status;
+
+    usched_mtx_lock(&node->Controller->OperationLock);
+    status = __ClockReleaseLocked(node, token);
+    usched_mtx_unlock(&node->Controller->OperationLock);
+    return status;
+}
+
+static oserr_t
 __ClockRate(
     _In_  void*     context,
     _In_  void*     token,
@@ -185,7 +231,9 @@ __ClockRate(
     oserr_t                        status;
 
     // An ended controller answers OS_ENOTCONNECTED from the request layer.
+    usched_mtx_lock(&node->Controller->OperationLock);
     status = DmControllerClockGetRate(node->Controller, state->Clock, rate);
+    usched_mtx_unlock(&node->Controller->OperationLock);
     if (status != OS_EOK) {
         return DmOwnerDriverResult(status);
     }
@@ -205,7 +253,9 @@ __ClockSetMinRate(
 
     // An ended controller answers OS_ENOTCONNECTED from the request layer.
     // The driver's OS_ENOTSUPPORTED is a failed request, as for the rate read.
+    usched_mtx_lock(&node->Controller->OperationLock);
     status = DmControllerClockSetMinRate(node->Controller, state->Clock, minimum, rate);
+    usched_mtx_unlock(&node->Controller->OperationLock);
     if (status != OS_EOK) {
         return DmOwnerDriverResult(status);
     }

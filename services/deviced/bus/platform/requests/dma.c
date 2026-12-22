@@ -160,6 +160,17 @@ PlatformPrepareDma(
     oserr_t                 status;
 
     usched_mtx_lock(&bus->Lock);
+
+    // A request of the device runs and may change its preparation without
+    // the bus lock (see the locking rule in dependency/consumer/consumer.h).
+    // DmDmaBind calls this with the DMA lock held, so it must not wait for
+    // the request. The driver binds again once its request has answered.
+    if (DmConsumerIsBusy(&entry->Consumer)) {
+        TRACE("PlatformPrepareDma: node %u has a request running (%u)", entry->Firmware.FirmwareNode, OS_EBUSY);
+        usched_mtx_unlock(&bus->Lock);
+        return OS_EBUSY;
+    }
+
     if (bus->State == PlatformBusRemoving || !DmConsumerIsPrepared(&entry->Consumer) || bus->DeviceId == UUID_INVALID) {
         TRACE("PlatformPrepareDma: node %u bus %u is removing or not ready for DMA",
               entry->Firmware.FirmwareNode, bus->DeviceId);

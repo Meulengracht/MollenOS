@@ -42,7 +42,15 @@ enum DmDeviceState {
     DmDeviceDriverRequested,
     // Removal has started and the device never leaves this state. New requests
     // and leases are turned away while existing ones finish and drain.
-    DmDeviceRemoving
+    DmDeviceRemoving,
+    // The process of the driver has ended, and DmDeviceDriverLost undoes what
+    // it left behind. New requests, DMA binds and driver lookups are turned
+    // away as in removal. The device goes back to DmDeviceNoDriver once the
+    // cleanup is done, or stays in removal when that started meanwhile. When
+    // a request of the ended driver never returns, the cleanup stops and the
+    // device stays in this state with its driver set, and only its removal
+    // ends it.
+    DmDeviceDriverEnded
 };
 
 /**
@@ -97,11 +105,13 @@ DmDeviceFindLocked(
 /**
  * @brief Increments ActiveRequests on a device so it stays valid outside the lock.
  * Takes and releases g_dmDevicesLock internally, and leaves deviceOut unchanged
- * if the call fails. Fails with OS_EBUSY once device removal has started.
+ * if the call fails. Fails with OS_EBUSY once device removal, or the cleanup
+ * after the exit of its driver (DmDeviceDriverEnded), has started.
  *
  * @param deviceId Registered device ID.
  * @param deviceOut Receives the device pointer, valid until DmDeviceRequestRelease.
- * @return OS_EOK on success, OS_ENOENT if missing, OS_EBUSY if removing, or
+ * @return OS_EOK on success, OS_ENOENT if missing, OS_EBUSY if removing or
+ *         its driver has ended, or
  *         OS_EOVERFLOW if ActiveRequests would wrap.
  */
 __EXTERN oserr_t
@@ -121,11 +131,31 @@ DmDeviceRequestRelease(
     _In_ DmDevice_t* device);
 
 /**
+ * @brief Checks that principal is the driver assigned to a device.
+ * Takes and releases g_dmDevicesLock internally and needs no other lock. The
+ * driver of a device is set once, and cleared only by DmDeviceDriverLost after
+ * the driver's process has ended and its last request has returned. Removal
+ * and that cleanup can still start after a passed check, and
+ * DmDeviceRequestAcquire checks for both again.
+ *
+ * @param deviceId Registered device ID.
+ * @param principal Sender identity supplied by the kernel. All 64 bits are compared.
+ * @return OS_EOK, OS_ENOENT if the device is missing, OS_EBUSY if its removal
+ *         or the cleanup after its driver's exit has started, or
+ *         OS_EPERMISSIONS if principal is 0 or not its driver.
+ */
+__EXTERN oserr_t
+DmDeviceCheckDriver(
+    _In_ uuid_t   deviceId,
+    _In_ uint64_t principal);
+
+/**
  * @brief Runs a device control (ioctl) request from a driver on the bus of the device.
  * Only the driver assigned to the device may send requests. A request that
  * turns DMA on (bus mastering, or the DeviceStart stage) also needs a live DMA
- * binding for that driver. Takes the DMA lock for the whole call and keeps the
- * device alive with a request count while the bus runs the request.
+ * binding for that driver, and runs under the DMA lock from the binding check
+ * until the bus has run it. Every other request runs without the DMA lock.
+ * The device is kept alive with a request count while the bus runs the request.
  *
  * @param principal Sender identity supplied by the kernel, never read from the request.
  * @param deviceId Registered device the request is for.
@@ -148,7 +178,8 @@ DmHandleIoctl(
 /**
  * @brief Reads or writes one configuration register of a device for its driver.
  * Only the driver assigned to the device may send requests. The bus checks the
- * register offset and the width. Takes the DMA lock for the whole call.
+ * register offset and the width. Runs without the DMA lock, because no bus
+ * lets a register write turn DMA on.
  *
  * @param principal Sender identity supplied by the kernel, never read from the request.
  * @param deviceId Registered device the register belongs to.
@@ -185,7 +216,7 @@ __EXTERN void
 DmHandleRegisterProtocol(
     _In_ uuid_t      deviceID,
     _In_ const char* protocolName,
-    _In_ uint8_t     protocolID);
+    _In_ uint16_t    protocolID);
 
 /**
  * @brief Sends the sender of a message one event for each device whose driver
@@ -197,7 +228,7 @@ DmHandleRegisterProtocol(
 __EXTERN void
 DmHandleGetDevicesByProtocol(
     _In_ struct gracht_message* message,
-    _In_ uint8_t                protocolID);
+    _In_ uint16_t               protocolID);
 
 /**
  * @brief Called by DmDevicesDriverLinks for each pair of drivers where the

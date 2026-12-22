@@ -16,17 +16,17 @@
  *
  * Holds RP1 children back from their drivers until every dependency of their
  * plan has an owner, as the platform bus does for its devices
- * (bus/platform/lifecycle/waiting.c), and the Ethernet MAC also until the
- * GPIO controller of its PHY reset line works.
+ * (bus/platform/lifecycle/waiting.c).
  *
- * Only the UARTs and the Ethernet MAC have a plan. Their clocks get an owner
- * when the rp1 driver (modules/platform/rp1) enables the clock block as a
- * clock controller, and their pin states when it enables the GPIO block as a
- * pin controller. The MAC also waits for the GPIO controller of its PHY
- * reset line, which on the bundled trees is the same GPIO block. Until then
- * a UART or the MAC is published but not matched with a driver, which would
- * only fail its DevicePrepare or its first PHY reset. Rp1BusPublish decides
- * whether a child waits (publish.c). After each successful controller enable
+ * Every child has the plan of its own node. Its clocks get an owner when the
+ * rp1 driver (modules/platform/rp1) enables the clock block as a clock
+ * controller, and its pin states when it enables the GPIO block as a pin
+ * controller. The reset line of the MAC's PHY is a GPIO line entry of its
+ * plan, on the same GPIO block in the bundled trees, so the MAC also waits
+ * for the block's GPIO kind. Until then such a child is published but not
+ * matched with a driver, which would only fail its DevicePrepare.
+ * Rp1BusPublish decides whether a child waits (publish.c), with
+ * DmConsumerWaitingCheck. After each successful controller enable
  * on this bus or on another one, Rp1WaitingRelease checks the waiting
  * children and binds the ones that now have everything, from a separate job.
  * A child whose owner never appears stays published and unbound for the life
@@ -42,25 +42,6 @@
 #include <bus/rp1/child.h>
 #include <bus/rp1/waiting.h>
 
-int
-Rp1WaitingCheck(
-    _In_ struct Rp1Child*  child,
-    _In_ enum DmWaitingLog log)
-{
-    // The plan first, so a single log line names a missing owner of the plan
-    // before the reset line.
-    if (DmConsumerWaitingCheck(&child->Consumer, log)) {
-        return 1;
-    }
-
-    // Only the MAC has a PHY, so only its node is read as an Ethernet
-    // description.
-    if (!Rp1ChildIsEthernet(child)) {
-        return 0;
-    }
-    return DmPhyResetWaits(&child->Consumer, log);
-}
-
 void
 Rp1WaitingRelease(
     _In_ struct Rp1Bus* bus)
@@ -69,7 +50,7 @@ Rp1WaitingRelease(
     oserr_t          status;
 
     for (child = bus->Children; child != NULL; child = child->Next) {
-        if (child->Binding != Rp1ChildBindingWaiting || Rp1WaitingCheck(child, DmWaitingLogNone)) {
+        if (child->Binding != Rp1ChildBindingWaiting || DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNone)) {
             continue;
         }
 

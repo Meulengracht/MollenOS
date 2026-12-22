@@ -591,3 +591,36 @@ Rp1RuntimeControl(
     }
     return __Rp1ReleaseSource(child, principal, request, source);
 }
+
+void
+Rp1RuntimeReleaseChildSources(
+    _InOut_ struct Rp1Child* child)
+{
+    struct DeviceInterruptSourceRequest request;
+    struct Rp1Source*                   source;
+    uuid_t                              principal;
+    oserr_t                             status;
+
+    if (child->Bus->Runtime == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < child->Firmware.InterruptCount; i++) {
+        source = __Rp1ChildSource(child, i);
+        if (source->Owner != child) {
+            continue;
+        }
+
+        // A release names the allocation and always uses index 0. The
+        // source is found by its allocation and checked against its process.
+        principal = source->Principal;
+        request.Operation = DeviceInterruptSourceRelease;
+        request.Allocation = source->Allocation;
+        request.Index = 0;
+        status = Rp1RuntimeControl(child, principal, &request);
+        if (status != OS_EOK) {
+            ERROR("Rp1RuntimeReleaseChildSources: device %u source index %u allocation %u of process %u "
+                  "stays reserved (%u)", child->DeviceId, i, request.Allocation, principal, status);
+        }
+    }
+}

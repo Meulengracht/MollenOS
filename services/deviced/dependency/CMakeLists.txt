@@ -2,7 +2,7 @@
 # role:
 # owners.c     the registry of dependency owners and the dependency lock.
 # consumer/    what one device needs: its plan, its preparation, and the
-#              clock and supply requests of its driver.
+#              clock, supply and GPIO line requests of its driver.
 # controller/  devices whose drivers switch GPIO lines, clocks, pin states,
 #              reset lines or power domains for others, or pass requests on
 #              to the platform firmware.
@@ -10,7 +10,7 @@ add_library(deviced-dependency STATIC
     owners.c
     owners/regulator.c
     consumer/clock.c
-    consumer/phy-reset.c
+    consumer/gpio-line.c
     consumer/plan.c
     consumer/prepare.c
     consumer/requests.c

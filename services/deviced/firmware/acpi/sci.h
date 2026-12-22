@@ -293,8 +293,12 @@ AcpiSciEventTake(
     _In_ struct AcpiSciEvent* event);
 
 /**
- * @brief Prepares the SCI and starts the SCI job, before AcpiEnableSubsystem
- * (sci.c). Only for a FADT that is not hardware-reduced, on x86.
+ * @brief Prepares the SCI and starts the SCI job (sci.c). Only for a FADT
+ * that is not hardware-reduced, on x86. AcpiNamespaceStart calls it on the
+ * startup job, on the main unit, before the AML thread exists and so before
+ * AcpiEnableSubsystem. It reads only the FADT, which the table step parsed,
+ * and calls no other ACPICA code. The port window rule in sci.c says why it
+ * runs there.
  *
  * Steps: check that every event block is in I/O ports; register and acquire
  * one window per block; fill the shared page and read the enable values

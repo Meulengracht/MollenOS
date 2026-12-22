@@ -20,6 +20,11 @@
  * each pin setting to the controller driver through contracts/pins.gr. Users
  * are counted per pin-state node, and each pin name may belong to only one
  * active or pending state at a time.
+ *
+ * The owner operations hold the controller's OperationLock, which protects
+ * the list of pin states (record.h). Code that holds only the dependency
+ * lock touches the list only while the pin node has no users and no
+ * reservations, because no operation runs then.
  */
 
 #include <ddk/utils.h>
@@ -82,6 +87,9 @@ __HasPinConflict(
     return 0;
 }
 
+// Restores the applied pins of a state, last applied first. Needs
+// OperationLock and not the dependency lock. An ended controller gets no
+// request: its pins count as restored.
 static oserr_t
 __RestoreApplied(
     _InOut_ struct DmController*         controller,
@@ -89,11 +97,11 @@ __RestoreApplied(
 {
     oserr_t status;
 
-    while (state->AppliedCount != 0 && controller->State == DmControllerWorking) {
+    while (state->AppliedCount != 0 && DmControllerIsWorking(controller)) {
         const struct FdtPinSetting* setting = &state->State.Pins[state->AppliedCount - 1U];
 
         status = DmControllerPinsRestore(controller, setting->Pin);
-        if (status != OS_EOK && controller->State == DmControllerWorking) {
+        if (status != OS_EOK && DmControllerIsWorking(controller)) {
             ERROR("__RestoreApplied: pin \"%s\" of state %u could not be restored (%u)",
                   setting->Pin, state->Node, status);
             return status;
@@ -101,7 +109,7 @@ __RestoreApplied(
         state->AppliedCount--;
     }
 
-    if (controller->State != DmControllerWorking) {
+    if (!DmControllerIsWorking(controller)) {
         state->AppliedCount = 0;
     }
     return OS_EOK;
@@ -121,24 +129,24 @@ __CtrlPinsAccepts(
     return dependency->Kind == FdtPlatformPins && dependency->ArgumentCount == 1;
 }
 
+// The acquire of a pin state. Needs OperationLock, see __CtrlPinsAcquire.
 static oserr_t
-__CtrlPinsAcquire(
-    _In_  void*                               context,
+__PinsAcquireLocked(
+    _In_  struct DmController*                controller,
     _In_  const struct FdtPlatformDependency* dependency,
     _Out_ void**                              token)
 {
-    struct DmController*         controller = context;
     struct DmControllerPinState* state;
     struct FdtPinState           decoded;
     uint32_t                     stateNode;
     oserr_t                      status;
     oserr_t                      cleanup;
 
-    if (controller->State == DmControllerEnded) {
+    if (!DmControllerIsWorking(controller)) {
         return OS_ENOTCONNECTED;
     }
 
-    if (!__CtrlPinsAccepts(context, dependency)) {
+    if (dependency->Kind != FdtPlatformPins || dependency->ArgumentCount != 1) {
         ERROR("__PinsAcquire: pin node %u does not handle this dependency", controller->PinsNode);
         return OS_ENOTSUPPORTED;
     }
@@ -211,6 +219,23 @@ __CtrlPinsAcquire(
     return OS_EOK;
 }
 
+// The owner's Acquire. The whole acquire runs under OperationLock, so two
+// devices that name the same state apply it once.
+static oserr_t
+__CtrlPinsAcquire(
+    _In_  void*                               context,
+    _In_  const struct FdtPlatformDependency* dependency,
+    _Out_ void**                              token)
+{
+    struct DmController* controller = context;
+    oserr_t              status;
+
+    usched_mtx_lock(&controller->OperationLock);
+    status = __PinsAcquireLocked(controller, dependency, token);
+    usched_mtx_unlock(&controller->OperationLock);
+    return status;
+}
+
 static oserr_t
 __CtrlPinsRelease(
     _In_ void* context,
@@ -218,20 +243,19 @@ __CtrlPinsRelease(
 {
     struct DmController*         controller = context;
     struct DmControllerPinState* state = token;
-    oserr_t                      status;
+    oserr_t                      status = OS_EOK;
 
+    usched_mtx_lock(&controller->OperationLock);
     if (state->Users > 1) {
         state->Users--;
-        return OS_EOK;
+    } else {
+        status = __RestoreApplied(controller, state);
+        if (status == OS_EOK) {
+            __FreePinState(controller, state);
+        }
     }
-
-    status = __RestoreApplied(controller, state);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    __FreePinState(controller, state);
-    return OS_EOK;
+    usched_mtx_unlock(&controller->OperationLock);
+    return status;
 }
 
 static const struct DmDependencyOperations g_controllerPinOperations = {
@@ -277,14 +301,20 @@ DmControllerPinsUnregister(
         return OS_EBUSY;
     }
 
-    while (controller->PinStates != NULL) {
-        struct DmControllerPinState* state = controller->PinStates;
-
-        status = __RestoreApplied(controller, state);
-        if (status != OS_EOK) {
-            return status;
+    // A working controller restores its applied pins first, without the
+    // dependency lock (DmControllerPinsRestorePending). One that still has
+    // some applied keeps its pin node. An ended controller gets no request,
+    // so its states only go.
+    for (struct DmControllerPinState* state = controller->PinStates; state != NULL; state = state->Next) {
+        if (state->AppliedCount != 0 && controller->State == DmControllerWorking) {
+            WARNING("DmControllerPinsUnregister: pin node %u state %u still has %u pins applied (%u)",
+                    node, state->Node, state->AppliedCount, OS_EBUSY);
+            return OS_EBUSY;
         }
-        __FreePinState(controller, state);
+    }
+
+    while (controller->PinStates != NULL) {
+        __FreePinState(controller, controller->PinStates);
     }
 
     status = DmDependencyUnregister(node, FdtPlatformPins);
@@ -297,5 +327,46 @@ DmControllerPinsUnregister(
         WARNING("DmControllerPinsUnregister: pin node %u was not registered", node);
     }
     controller->PinsNode = FDT_CONTROLLER_NONE;
+    return OS_EOK;
+}
+
+int
+DmControllerPinsHasPending(
+    _In_ struct DmController* controller)
+{
+    if (controller->PinsNode == FDT_CONTROLLER_NONE ||
+        DmDependencyUsers(controller->PinsNode, FdtPlatformPins) != 0) {
+        return 0;
+    }
+
+    for (struct DmControllerPinState* state = controller->PinStates; state != NULL; state = state->Next) {
+        if (state->AppliedCount != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+oserr_t
+DmControllerPinsRestorePending(
+    _In_ struct DmController* controller)
+{
+    struct DmControllerPinState* state = controller->PinStates;
+    struct DmControllerPinState* next;
+    oserr_t                      status;
+
+    // Only states without users are left in the list by a failed rollback.
+    // A state that a device holds is restored by its release.
+    while (state != NULL) {
+        next = state->Next;
+        if (state->Users == 0) {
+            status = __RestoreApplied(controller, state);
+            if (status != OS_EOK) {
+                return status;
+            }
+            __FreePinState(controller, state);
+        }
+        state = next;
+    }
     return OS_EOK;
 }

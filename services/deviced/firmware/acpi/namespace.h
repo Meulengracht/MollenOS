@@ -20,10 +20,11 @@
  *
  * ACPICA waits on semaphores, sleeps and runs methods that can take a long
  * time. So one job, the AML thread, makes every ACPICA call after the table
- * step (tables.c). Other code puts a request on a queue and waits for the
- * answer. Deferred work from ACPICA (AcpiOsExecute, for notify handlers and
- * GPE methods) goes on a second queue that the same thread runs between
- * requests. The one exception is ACPICA's SCI handler on x86, which runs on
+ * step (tables.c). It runs on an execution unit of its own. Other code puts
+ * a request on a queue and waits for the answer, at most until the deadline
+ * of that kind of request (namespace.c), and then gets OS_ETIMEOUT. Deferred
+ * work from ACPICA (AcpiOsExecute, for notify handlers and GPE methods) goes
+ * on a second queue that the same thread runs between requests. The one exception is ACPICA's SCI handler on x86, which runs on
  * the SCI job (sci.c), as ACPICA runs it at interrupt level next to the
  * interpreter. It only takes ACPICA's GPE and hardware locks and queues its
  * methods for the AML thread.
@@ -39,19 +40,21 @@
  * @brief Loads the ACPI namespace on the AML thread. A startup step that runs
  * after AcpiTablesStart and before the PCI step.
  *
- * The first call starts the AML thread and asks it to set up the namespace:
- * PCI configuration access from the MCFG, the SystemMemory handler,
+ * The first call prepares the SCI on x86 (sci.c), starts the AML thread
+ * and asks it to set up the namespace: PCI configuration access from the MCFG, the SystemMemory handler,
  * AcpiLoadTables, the _OSI strings, AcpiEnableSubsystem, the notify and
  * event handlers, AcpiInitializeObjects (which runs _INI and _REG), the
  * platform _OSC and the scan of the PCI roots. A method that fails does not
  * stop the setup. The step logs one summary line with the number of
  * namespace devices and of _INI and _STA methods that failed. Later calls
  * report the result of the first call, as the namespace is loaded once.
+ * A load that outlasts its deadline fails with OS_ETIMEOUT and is not tried
+ * again: the AML thread may still be running it.
  *
  * @param result Caller-provided storage. Complete when the namespace is
  *               loaded or the system has no ACPI tables. Failed when the table
- *               step failed or a setup step before the PCI scan failed. The
- *               failure is logged.
+ *               step failed, a setup step before the PCI scan failed or the
+ *               load outlasted its deadline. The failure is logged.
  */
 __EXTERN void
 AcpiNamespaceStart(
@@ -67,8 +70,9 @@ AcpiNamespaceStart(
  * @param query  The request.
  * @param result Receives the answer. Must be zero-initialized.
  * @return OS_EOK. OS_ENOENT when the item does not exist or the namespace is
- *         not loaded. OS_EINVALPARAMS for a bad query, or another error of
- *         the namespace lookup.
+ *         not loaded. OS_EINVALPARAMS for a bad query. OS_ETIMEOUT when the
+ *         answer did not come before the deadline, and result is then left
+ *         as it was. Another error of the namespace lookup.
  */
 __EXTERN oserr_t
 AcpiNamespacePciQuery(
@@ -82,7 +86,8 @@ AcpiNamespacePciQuery(
  *
  * @return OS_EOK, also when there is no namespace or no \_S5 and so nothing
  *         to prepare. OS_EUNKNOWN when ACPICA failed or the request could not
- *         be queued. Failures are logged.
+ *         be queued. OS_ETIMEOUT when _PTS did not finish before the deadline.
+ *         Failures are logged.
  */
 __EXTERN oserr_t
 AcpiNamespacePowerOffPrepare(void);
@@ -109,6 +114,16 @@ AcpiDevicesCollect(
  */
 __EXTERN int
 AcpiAmlThreadIsCurrent(void);
+
+/**
+ * @brief Tells whether the caller of the namespace load gave up while the
+ * AML thread still ran the load (namespace.c). The namespace is failed then.
+ * pci-config.c asks before every PCI configuration access of AML.
+ *
+ * @return 1 when the load was abandoned, 0 otherwise.
+ */
+__EXTERN int
+AcpiNamespaceLoadAbandoned(void);
 
 /**
  * @brief Installs the _OSI strings deviced answers yes to (osl.c). Called on

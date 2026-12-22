@@ -140,6 +140,17 @@ PciMsixUpdateCommand(
     _In_    uint16_t             command);
 
 /**
+ * @brief Read the kernel allocation that a reservation was made for. Used to
+ * release the reservation of a driver whose process has ended.
+ *
+ * @param state Active reservation, read under the PCI lock.
+ * @return The allocation given with the reservation.
+ */
+__EXTERN uuid_t
+PciMsixGetAllocation(
+    _In_ const struct PciMsixState* state);
+
+/**
  * @brief Validate a live device's MSI-X layout without mapping or changing it.
  *
  * @param device PCI function with published BARs, protected by the PCI lock.

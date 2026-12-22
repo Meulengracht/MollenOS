@@ -610,42 +610,6 @@ __LogResourceFailures(void)
     }
 }
 
-// Logs one warning for the devices whose HID over I2C _DSM can't be used,
-// and one for those whose CLKD can't be used, each with the count and the
-// first device. The walk gave each device a trace line with the reason, so
-// a firmware that has the same fault on many devices costs the screen one
-// line, not one per device.
-static void
-__LogValueFailures(void)
-{
-    const char* firstHid = NULL;
-    const char* firstClock = NULL;
-    uint32_t    hid = 0;
-    uint32_t    clock = 0;
-
-    for (uint32_t i = 0; i < g_acpiBus.Nodes.Count; i++) {
-        const struct AcpiNode* node = &g_acpiBus.Nodes.Nodes[i];
-
-        if (node->HidDescriptorState == AcpiValueMissing || node->HidDescriptorState == AcpiValueFailed) {
-            firstHid = hid == 0 ? node->Description.Path : firstHid;
-            hid++;
-        }
-        if (node->I2cClockState == AcpiValueMissing || node->I2cClockState == AcpiValueFailed) {
-            firstClock = clock == 0 ? node->Description.Path : firstClock;
-            clock++;
-        }
-    }
-
-    if (hid != 0) {
-        WARNING("acpi: the HID _DSM of %u %s can't be used, the first is %s, see the serial port", hid,
-                hid == 1 ? "device" : "devices", firstHid);
-    }
-    if (clock != 0) {
-        WARNING("acpi: CLKD of %u %s can't be used, the first is %s, see the serial port", clock,
-                clock == 1 ? "device" : "devices", firstClock);
-    }
-}
-
 // Logs the summary line of the resources, the last line of the bus.
 static void
 __LogResourceSummary(void)
@@ -1099,7 +1063,6 @@ AcpiBusEnumerate(
     __LogKernelManaged();
     __LogSummary();
     __LogResourceFailures();
-    __LogValueFailures();
     __LogResourceSummary();
     if (status != OS_EOK) {
         __Fail(status, result);

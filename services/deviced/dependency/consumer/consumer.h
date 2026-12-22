@@ -19,30 +19,66 @@
  * clocks, supplies or other dependencies. Its bus puts this record inside
  * its own record of the device, and passes it to the functions below.
  *
- * The record holds five things:
+ * The record holds four things:
  * - The dependency plan, decoded once from the firmware tree (plan.c).
  * - The preparation: the tokens that DevicePrepare acquired (prepare.c).
  * - The supplies that the device's driver runs itself (supply.c).
  * - The controller record, while the device works as a GPIO or clock
  *   controller for other devices (controller/controller.c).
- * - The use of the reset line of its PHY, for an Ethernet MAC (phy-reset.c).
  *
  * The requests of a device's driver that reach these reach them through
  * DmConsumerRequest (requests.c), on every bus.
  *
- * The lock of the device's bus protects the record. The functions that also
- * reach an owner need the dependency lock as well, see the locking rule in
- * dependency/owners.h. Each function below says which locks it needs.
+ * Locking rule of the record, for the platform bus and the RP1 bus:
+ *
+ * A request of the device's driver first marks the device busy
+ * (DmConsumerRequestBegin), with the bus lock held, and then runs without
+ * the bus lock. At the end it marks the device idle again
+ * (DmConsumerRequestEnd). A second request for a busy device waits until the
+ * device is idle, so two requests of one device never run at the same time,
+ * and a slow request of one device does not hold up the other devices of
+ * its bus.
+ *
+ * The fields of a device that a request changes are changed only by the
+ * request that marked the device busy. These are the preparation and the
+ * supply choices of this record, and the bus's own fields
+ * of the device: its I/O handles and its interrupt leases or sources. Code
+ * outside a request that reads them holds the bus lock, and either finds the
+ * device idle, waits until it is idle (only another request does that), or
+ * gives up with OS_EBUSY. Controller is the one exception: the dependency
+ * lock protects it, because DmControllerCollect may clear it from the request
+ * of any device (controller/controller.c).
+ *
+ * Bus-wide state stays under the bus lock: the device list, the state of the
+ * bus, the waiting bindings and the DMA reference counts. The bus lock is
+ * taken for short sections only, with no request to a driver and no sleep
+ * inside. A bus lock is never taken while the dependency lock is held.
+ *
+ * The functions that reach an owner run with the device busy and without
+ * the bus lock and the dependency lock. They take the dependency lock only
+ * for short sections: to find an owner and reserve one of its users, and to
+ * count its users down after a release (see the locking rule in
+ * dependency/owners.h). The owner operations, with their requests to
+ * drivers and their waits, run without it. While one of them is out, only
+ * the other requests of this device and the operations on the same
+ * controller or regulator list wait for it.
+ *
+ * The ACPI device bus does not use the busy state. It runs each request of a
+ * device under a lock of that device (bus/acpi/device.c).
+ *
+ * Each function below says which locks it needs. "The device is busy" means
+ * that the caller is the request that marked it busy.
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONSUMER_H__
 #define __DEVICED_DEPENDENCY_CONSUMER_H__
 
-#include <ddk/devices/ethernet.h>
 #include <ddk/devices/resources.h>
 #include <firmware/bindings/dependencies.h>
 #include <firmware/tree/tree.h>
 #include <os/types/device.h>
+#include <os/usched/cond.h>
+#include <os/usched/mutex.h>
 
 struct DmPreparation;
 struct DmController;
@@ -64,32 +100,15 @@ enum DmConsumerPlanScope {
 };
 
 /**
- * @brief How far a device has used the reset line of its PHY since it was
- * last stopped. The PHY is the chip that drives the Ethernet cable.
+ * @brief Whether a request of the device's driver runs. See the locking rule
+ * at the top of this file.
  */
-enum DmPhyResetState {
-    // The device is not a user of the line's GPIO controller. A zeroed
-    // record starts here. The first pulse leaves it, and DmPhyResetRelease
-    // returns here.
-    DmPhyResetIdle = 0,
-    // The device is a user of the line's GPIO controller, and every pulse
-    // since the first one completed. The line is an output at the released
-    // level.
-    DmPhyResetPulsed,
-    // The device is a user of the line's GPIO controller, and the last pulse
-    // stopped part way. The PHY may still be held in reset. The device
-    // counts as not prepared until its driver stops it.
-    DmPhyResetFailed
-};
-
-/**
- * @brief What deviced keeps about the reset line of one device's PHY.
- * Controller is the firmware node of the line's GPIO controller, and is
- * valid in every state except DmPhyResetIdle.
- */
-struct DmPhyResetLine {
-    enum DmPhyResetState State;
-    uint32_t             Controller;
+enum DmConsumerRequestState {
+    // No request runs. A zeroed record starts here.
+    DmConsumerIdle = 0,
+    // A request runs. It marked the device busy and changes the fields of
+    // the device without the bus lock.
+    DmConsumerBusy
 };
 
 /**
@@ -133,11 +152,76 @@ struct DmDependencyConsumer {
     uint32_t                      SupplyManaged;
     uuid_t                        SupplyPrincipal;
 
-    // phy-reset.c: the device's use of the reset line of its PHY. Only an
-    // Ethernet MAC whose firmware node names such a line ever leaves
-    // DmPhyResetIdle.
-    struct DmPhyResetLine         PhyReset;
+    // requests.c: whether a request of the device's driver runs. Changed
+    // only with the bus lock held, by DmConsumerRequestBegin and
+    // DmConsumerRequestEnd.
+    enum DmConsumerRequestState   RequestState;
 };
+
+/**
+ * @brief Tell whether the bus still takes a request for one of its devices.
+ * DmConsumerRequestBegin calls it with the bus lock held, before it marks the
+ * device busy and again after every wait, because the bus may have started
+ * its removal meanwhile.
+ *
+ * @param context The context given to DmConsumerRequestBegin.
+ * @return OS_EOK, or the error that the request fails with. The function
+ *         logs why it refuses.
+ */
+typedef oserr_t (*DmConsumerBusCheckFn)(
+    _In_ void* context);
+
+/**
+ * @brief Start a request of the device's driver by marking the device busy.
+ * Takes the bus lock itself, and gives it back before it returns.
+ *
+ * While another request of the device runs, this waits on busIdle, with no
+ * time limit, until that request has marked the device idle. Only the
+ * device's own driver sends its requests, so only that driver can make a
+ * request wait. A request that turns DMA on arrives with the DMA lock held
+ * (DmHandleIoctl in core/devices.c), and keeps holding it during this wait.
+ *
+ * @param consumer The device. Its bus must stay alive for the whole request,
+ *                 which core's request count on the device makes sure of.
+ * @param busLock The lock of the device's bus.
+ * @param busIdle The condition of the bus that DmConsumerRequestEnd signals.
+ * @param checkBus Asked before the device is marked busy and after every wait.
+ * @param context Passed to checkBus.
+ * @return OS_EOK when the device is busy, or the error of checkBus. The
+ *         caller must call DmConsumerRequestEnd after OS_EOK, on every path.
+ */
+__EXTERN oserr_t
+DmConsumerRequestBegin(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    struct usched_mtx*           busLock,
+    _In_    struct usched_cnd*           busIdle,
+    _In_    DmConsumerBusCheckFn         checkBus,
+    _In_    void*                        context);
+
+/**
+ * @brief End a request that DmConsumerRequestBegin started: mark the device
+ * idle and wake every request that waits on the bus. Takes the bus lock
+ * itself, and gives it back before it returns.
+ *
+ * @param consumer The device, marked busy by the caller.
+ * @param busLock The lock of the device's bus.
+ * @param busIdle The condition of the bus that waiting requests wait on.
+ */
+__EXTERN void
+DmConsumerRequestEnd(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    struct usched_mtx*           busLock,
+    _In_    struct usched_cnd*           busIdle);
+
+/**
+ * @brief Tell whether a request of the device runs. Hold the bus lock.
+ *
+ * @param consumer Device to check.
+ * @return Nonzero while the device is busy.
+ */
+__EXTERN int
+DmConsumerIsBusy(
+    _In_ const struct DmDependencyConsumer* consumer);
 
 /**
  * @brief Decode the dependency plan of a device and keep it on the device.
@@ -271,6 +355,11 @@ struct DmConsumerStageChecks {
      * preparation, while the bus still has users of the device. Those users
      * may need the device's clocks and supplies until they are done. The
      * check logs what is still in use. Required.
+     * Called from the request that marked the device busy, without the
+     * dependency lock. The users are counted under the bus lock, so the
+     * check takes the bus lock itself. While the device is busy no new user
+     * can come (the bus's PrepareDma answers OS_EBUSY then), so a check that
+     * passes stays true until the dependencies are released.
      *
      * @param context Context of the checks.
      * @param stage DevicePrepare or DeviceStop, for the log line.
@@ -301,6 +390,10 @@ struct DmConsumerStageChecks {
  * that the device is prepared. Repeating a completed stage succeeds without
  * asking the owners again.
  *
+ * Call with the device busy, and without the bus lock and the dependency
+ * lock. Takes the dependency lock for short sections only, so the owners
+ * and checks->CheckIdle run without it.
+ *
  * @param consumer Device whose stage changes.
  * @param principal Verified nonzero process identity.
  * @param stage DevicePrepare, DeviceStart or DeviceStop.
@@ -321,7 +414,10 @@ DmConsumerSetStage(
 /**
  * @brief Release every dependency a device holds, in reverse plan order. The
  * device stops being prepared before the first release. Used when a device
- * leaves the registry without DeviceStop.
+ * leaves the registry without DeviceStop. Call with the device busy, and
+ * without the bus lock and the dependency lock: the owners may send requests
+ * to drivers. After each release the owner's Users is counted down under the
+ * dependency lock.
  *
  * @param consumer Device with a preparation (Preparation is not NULL).
  * @return OS_EOK when nothing is held any more. An owner's error when a
@@ -337,8 +433,8 @@ DmConsumerRelease(
  * reset entries of the device's own node change. Resets that a parent bus or
  * a linked node names stay held. Each is released through its owner, in
  * the reverse of the order DevicePrepare acquired them, and then acquired
- * again in that order. Power domains, supplies, clocks, pin states and PHYs
- * stay held. The bus is not asked whether DMA or interrupts are in use, so a
+ * again in that order. Power domains, supplies, clocks, pin states and GPIO
+ * lines stay held. The bus is not asked whether DMA or interrupts are in use, so a
  * device keeps them over a reset.
  *
  * Failures:
@@ -350,7 +446,11 @@ DmConsumerRelease(
  * another reset or DeviceStop. Another reset releases every reset entry that
  * still holds a token and then acquires every released one. DeviceStop skips
  * released entries, so no token is released twice.
- * Needs the dependency lock as well as the lock of the consumer's bus.
+ * An entry is acquired again from the owner that DmDependencyFindOwner finds
+ * then, as the owner may have gone while the entry was released. Without an
+ * owner the acquire fails with OS_ENOTSUPPORTED.
+ * Call with the device busy, and without the bus lock and the dependency
+ * lock, as for DmConsumerSetStage.
  *
  * @param consumer Device to reset.
  * @param principal Verified nonzero process identity.
@@ -366,7 +466,7 @@ DmConsumerReset(
 
 /**
  * @brief Check whether all device dependencies are ready.
- * Needs only the lock of the consumer's bus.
+ * Needs the device to be busy, or the bus lock with the device idle.
  *
  * @param consumer Device to check.
  * @return Nonzero when preparation completed successfully.
@@ -377,7 +477,7 @@ DmConsumerIsPrepared(
 
 /**
  * @brief Check whether a device completed preparation for one process.
- * Needs only the lock of the consumer's bus.
+ * Needs the device to be busy, or the bus lock with the device idle.
  *
  * @param consumer Device to check.
  * @param principal Process that must have prepared the device.
@@ -391,7 +491,7 @@ DmConsumerIsPreparedBy(
 /**
  * @brief Check that a device is prepared by one process, for a request that
  * needs it. Logs one line that names the request when it is not.
- * Needs only the lock of the consumer's bus.
+ * Needs the device to be busy, or the bus lock with the device idle.
  *
  * @param consumer Device to check.
  * @param principal Process that must have prepared the device.
@@ -410,6 +510,8 @@ DmConsumerRequirePreparedBy(
  * The five functions below share these rules:
  * index is the entry's position in the device's dependency plan, as returned
  * by FdtPlatformDependencies. The device must be prepared by principal.
+ * Call with the device busy, and without the bus lock and the dependency
+ * lock. The owner takes its own operation lock.
  *
  * @return OS_EOK, OS_EBUSY before preparation, OS_EPERMISSIONS for another
  *         principal, OS_EINVALPARAMS for an index of another kind,
@@ -523,7 +625,7 @@ DmConsumerSupplyControl(
  * @brief Keep the supply choices (DeviceSupplyManage) of a device only for
  * the process that made them. Choices of an earlier driver of the device do
  * not carry over, so they are forgotten when principal is another process.
- * Needs only the lock of the consumer's bus.
+ * Needs the device to be busy, or the bus lock with the device idle.
  *
  * @param consumer Device whose choices are checked.
  * @param principal Process that now drives the device.
@@ -536,99 +638,13 @@ DmConsumerSupplyChoicesFor(
 /**
  * @brief Forget the supply choices of a device and the process that made
  * them, because the device goes away.
- * Needs only the lock of the consumer's bus.
+ * Needs the device to be busy, or the bus lock with the device idle.
  *
  * @param consumer Device whose choices end.
  */
 __EXTERN void
 DmConsumerSupplyChoicesClear(
     _InOut_ struct DmDependencyConsumer* consumer);
-
-/**
- * The PHY reset line (phy-reset.c).
- *
- * The firmware node of an Ethernet MAC may name the reset line of its PHY as
- * a line of a GPIO controller (struct DeviceEthernetReset). deviced sends
- * the reset pulse as GPIO requests to the driver of that controller
- * (dependency/controller/gpio.h), so it writes no register of the line
- * itself. Nothing here depends on the bus of the MAC.
- */
-
-/**
- * @brief Pulse the reset line of a device's PHY: set the line to an output
- * at the asserted level, wait reset->AssertUs, set the released level, and
- * wait reset->DeassertUs so the PHY is ready for MDIO, the management bus of
- * the PHY. Bit 0 of reset->Flags tells that the line is active low, so the
- * asserted level is 0.
- *
- * The first pulse makes the device a user of the line's GPIO controller
- * (DmGpioAddUser), so the controller cannot be disabled under it. It stays a
- * user until DmPhyResetRelease.
- *
- * Takes the dependency lock for each GPIO request and gives it back before
- * each wait, so other devices are not held up for the length of the pulse.
- * Call with the lock of the device's bus held and the dependency lock not
- * held.
- *
- * @param consumer Device whose PHY is reset. Its PhyReset must not be in
- *                 DmPhyResetFailed.
- * @param reset    Reset line from the firmware node of the MAC, with
- *                 GpioPresent set. Every call for a device must name the same
- *                 line.
- * @return OS_EOK. The error of DmGpioAddUser when the first pulse found no
- *         working GPIO controller, with nothing changed. The error of a GPIO
- *         request (OS_ENOTSUPPORTED from the driver becomes OS_EDEVFAULT) or
- *         of a wait, with the line in DmPhyResetFailed.
- */
-__EXTERN oserr_t
-DmPhyResetPulse(
-    _InOut_ struct DmDependencyConsumer*      consumer,
-    _In_    const struct DeviceEthernetReset* reset);
-
-/**
- * @brief End a device's use of its PHY reset line: it stops being a user of
- * the line's GPIO controller (DmGpioRemoveUser), which works after the
- * controller has ended as well. The line itself is left as it is. The GPIO
- * contract has no call that gives a line back, so the line stays an output
- * at the released level. Nothing happens in DmPhyResetIdle.
- *
- * @param consumer Device whose use of the line ends. Its PhyReset ends in
- *                 DmPhyResetIdle.
- */
-__EXTERN void
-DmPhyResetRelease(
-    _InOut_ struct DmDependencyConsumer* consumer);
-
-/**
- * @brief Tell whether the last PHY reset pulse of a device failed.
- * Needs only the lock of the consumer's bus.
- *
- * @param consumer Device to check.
- * @return Nonzero in DmPhyResetFailed.
- */
-__EXTERN int
-DmPhyResetHasFailed(
-    _In_ const struct DmDependencyConsumer* consumer);
-
-/**
- * @brief Decide whether an Ethernet MAC must wait before it is given to a
- * driver, because the GPIO controller of its PHY reset line does not work
- * yet. Its driver would fail the first PHY reset otherwise. The bus calls
- * this for a MAC only, next to DmConsumerWaitingCheck.
- *
- * The Ethernet description of the node is decoded quietly. A MAC whose
- * description does not decode, or names no reset line, does not wait. Its
- * driver gets the decoding error when it asks for the reset.
- *
- * @param consumer The MAC. Its Tree, Node, Name and BusName are used.
- * @param log DmWaitingLogNone, or the level of one line that names the
- *            controller.
- * @return Nonzero when the MAC must wait.
- */
-__EXTERN int
-DmPhyResetWaits(
-    _In_ const struct DmDependencyConsumer* consumer,
-    _In_ enum DmWaitingLog                  log);
 
 /**
  * @brief What a bus adds to the dependency requests of its devices
@@ -650,6 +666,9 @@ struct DmConsumerRequestRules {
      * supply request. Every other request answers OS_EBUSY. Optional, NULL
      * for a bus that refuses the requests of its devices itself while it
      * goes away.
+     * Called without the bus lock and the dependency lock, from the request
+     * that marked the device busy. The state of a bus does not change while
+     * one of its devices is busy, so it can be read then.
      *
      * @param bus The Bus entry below.
      * @return Nonzero while the bus shuts down.
@@ -659,9 +678,10 @@ struct DmConsumerRequestRules {
 
     /**
      * @brief Check the waiting devices of the bus, and give the ones that
-     * wait for nothing any more to their drivers from a job. Called with the
-     * lock of the bus and the dependency lock held, after a device of the
-     * bus has become a controller. Required.
+     * wait for nothing any more to their drivers from a job. Called after a
+     * device of the bus has become a controller, from that device's request,
+     * without the bus lock and the dependency lock. Takes both itself, in
+     * that order, and skips a bus that is going away. Required.
      *
      * @param bus The Bus entry below.
      */
@@ -678,24 +698,22 @@ struct DmConsumerRequestRules {
  * dependencies. Every bus whose devices have a dependency plan passes these
  * requests here, so a device answers them the same way on each bus:
  *
- * - OSIOCTLREQUEST_DEVICE_SET_STAGE: DmConsumerSetStage. A stop also ends
- *   the device's use of its PHY reset line.
+ * - OSIOCTLREQUEST_DEVICE_SET_STAGE: DmConsumerSetStage.
  * - OSIOCTLREQUEST_DEVICE_RESET: DmConsumerReset.
  * - OSIOCTLREQUEST_CLOCK_RATE and OSIOCTLREQUEST_CLOCK_MIN_RATE.
  * - OSIOCTLREQUEST_SUPPLY_CONTROL.
  * - OSIOCTLREQUEST_CONTROLLER_ENABLE and OSIOCTLREQUEST_CONTROLLER_DISABLE:
  *   DmControllerControl. After an enable, the waiting devices of every bus
  *   are checked again.
- * - OSIOCTLREQUEST_ETHERNET_PHY_RESET: one pulse on the reset line that the
- *   device's firmware node names (DmPhyResetPulse). OS_EOK without a pulse
- *   for a MAC that names no line. The bus passes this on for a MAC only.
+ * - OSIOCTLREQUEST_GPIO_LINE: DmConsumerGpioLine.
  *
- * A device whose last PHY reset failed answers OS_EBUSY to every request
- * but a stop, a prepare (which stops it first) and the controller requests.
- *
- * Call with the lock of the device's bus held, and the dependency lock not
- * held. The dependency lock is taken here. Controllers that ended and have
- * no users left are freed before it is given back (DmControllerCollect).
+ * Call with the device busy (DmConsumerRequestBegin), and without the bus
+ * lock and the dependency lock. The requests to owners and drivers run
+ * without the dependency lock, which is taken only for short sections.
+ * Afterwards, controllers that ended and that nothing uses any more are
+ * freed (DmControllerCollect) in one more short section. The waiting
+ * devices are released after it is given back, because their release takes
+ * the bus lock.
  *
  * @param consumer The device.
  * @param deviceId Registry ID of the device.
@@ -705,7 +723,8 @@ struct DmConsumerRequestRules {
  * @param buffer The request's buffer. Each request checks its own size.
  * @param length Size of buffer in bytes.
  * @param rules What the device's bus adds.
- * @return The result of the request, OS_EBUSY as described above, or
+ * @return The result of the request, OS_EBUSY while the bus shuts down for
+ *         a request that would set something up, or
  *         OS_ENOTSUPPORTED for any other request and for a controller kind
  *         that the bus does not allow.
  */
@@ -715,6 +734,68 @@ DmConsumerRequest(
     _In_    uuid_t                               deviceId,
     _In_    uuid_t                               principal,
     _In_    enum OSIOCtlRequest                  request,
+    _InOut_ void*                                buffer,
+    _In_    size_t                               length,
+    _In_    const struct DmConsumerRequestRules* rules);
+
+/**
+ * GPIO lines of a driver (gpio-line.c).
+ *
+ * A driver sets and reads the GPIO lines that its device's own node, or a
+ * node below it, names in a "gpios" or "-gpios" property, such as the reset
+ * line of a PHY. The plan holds a GPIO line entry for each such line
+ * (FdtPlatformGpio), so a prepared device is a GPIO user of every controller
+ * whose lines it may set, and its requests need no accounting of their own.
+ * The driver does its own timing. A line keeps the last level it was set to
+ * after the device stops, as the GPIO contract has no call that gives a line
+ * back.
+ */
+
+/**
+ * @brief Check that a device is prepared by one process and holds the GPIO
+ * line entry of its plan that one property entry names: node and property
+ * name the entry, controller and line the decoded line. A line without an
+ * entry, because its controller is the device or a node below it, or because
+ * it is the "gpios" of a "gpio-hog" node, is not the device's to set.
+ *
+ * @param consumer The device. Busy, and called without the dependency lock.
+ * @return OS_EOK. The errors of DmConsumerRequirePreparedBy. OS_EPERMISSIONS
+ *         for a line without an entry, with one log line.
+ */
+__EXTERN oserr_t
+DmConsumerPreparedGpioLine(
+    _In_ struct DmDependencyConsumer* consumer,
+    _In_ uuid_t                       principal,
+    _In_ uint32_t                     node,
+    _In_ const char*                  property,
+    _In_ uint32_t                     controller,
+    _In_ uint32_t                     line);
+
+/**
+ * @brief Handle OSIOCTLREQUEST_GPIO_LINE: make a line an output at a level,
+ * set its level, or read it. Levels are asserted and released, and the
+ * active-low flag of the line's reference is applied here.
+ *
+ * Call with the device busy and without the bus lock and the dependency
+ * lock, as DmConsumerRequest is called. The request to the GPIO controller
+ * holds only that controller's operation lock (controller/gpio.h).
+ *
+ * @param consumer The device.
+ * @param deviceId Registry ID of the device, for the log.
+ * @param principal Verified process identity, already checked as the
+ *                  device's driver.
+ * @param buffer DeviceGpioLineRequest from ddk/devices/gpio-line.h. The level
+ *               of a read is written back into it.
+ * @param length Exact wire size.
+ * @param rules What the device's bus adds. A bus that shuts down refuses the
+ *              request with OS_EBUSY.
+ * @return See ddk/devices/gpio-line.h.
+ */
+__EXTERN oserr_t
+DmConsumerGpioLine(
+    _InOut_ struct DmDependencyConsumer*         consumer,
+    _In_    uuid_t                               deviceId,
+    _In_    uuid_t                               principal,
     _InOut_ void*                                buffer,
     _In_    size_t                               length,
     _In_    const struct DmConsumerRequestRules* rules);

@@ -33,8 +33,10 @@
 #include <ddk/utils.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
+#include <os/usched/job.h>
 #include <os/usched/mutex.h>
 #include <os/device.h>
+#include <time-point.h>
 
 #include "device-private.h"
 #include "dma-private.h"
@@ -49,6 +51,12 @@ struct __DmDeviceProtocol {
     element_t Header;
     char*     Name;
 };
+
+// How long the cleanup after a driver's exit waits for the requests of the
+// driver to return, and for its DMA lease to be released, and how often it
+// looks again. The idle event of a DMA binding is read within a second.
+#define __DRIVER_LOST_WAIT_MS  30000U
+#define __DRIVER_LOST_POLL_MS  50U
 
 struct usched_mtx g_dmDevicesLock;
 static list_t g_devices      = LIST_INIT;
@@ -166,7 +174,8 @@ DmDevicesRegister(
     usched_mtx_lock(&g_dmDevicesLock);
 
     device = DmDeviceFindLocked(deviceId);
-    if (device == NULL || device->State == DmDeviceRemoving || !(device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
+    if (device == NULL || device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded ||
+        !(device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER)) {
         TRACE("DmDevicesRegister: device %u is not available for binding", deviceId);
         usched_mtx_unlock(&g_dmDevicesLock);
         usched_mtx_unlock(&g_dmDmaLock);
@@ -231,7 +240,7 @@ DmDeviceGetDriver(
 
     usched_mtx_lock(&g_dmDevicesLock);
     device = DmDeviceFindLocked(deviceId);
-    if (device == NULL || device->State == DmDeviceRemoving) {
+    if (device == NULL || device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
         status = OS_ENOENT;
     } else if (principal == 0 || device->DriverId == UUID_INVALID ||
                device->DriverPrincipal != principal) {
@@ -243,10 +252,33 @@ DmDeviceGetDriver(
     return status;
 }
 
+oserr_t
+DmDeviceCheckDriver(
+    _In_ uuid_t   deviceId,
+    _In_ uint64_t principal)
+{
+    DmDevice_t* device;
+    oserr_t     status = OS_EOK;
+
+    // The full 64-bit principal is compared. A caller whose low 32 bits match
+    // the driver is still another process.
+    usched_mtx_lock(&g_dmDevicesLock);
+    device = DmDeviceFindLocked(deviceId);
+    if (device == NULL) {
+        status = OS_ENOENT;
+    } else if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
+        status = OS_EBUSY;
+    } else if (principal == 0 || device->DriverId == UUID_INVALID || device->DriverPrincipal != principal) {
+        status = OS_EPERMISSIONS;
+    }
+    usched_mtx_unlock(&g_dmDevicesLock);
+    return status;
+}
+
 void
 DmHandleGetDevicesByProtocol(
     _In_ struct gracht_message* message,
-    _In_ uint8_t                protocolID)
+    _In_ uint16_t               protocolID)
 {
     int status;
     TRACE("DmHandleGetDevicesByProtocol(protocol=%u)", protocolID);
@@ -255,13 +287,13 @@ DmHandleGetDevicesByProtocol(
     foreach (node, &g_devices) {
         DmDevice_t* device = node->value;
 
-        if (device->State == DmDeviceRemoving) {
+        if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
             continue;
         }
 
         foreach (protoNode, &device->Protocols) {
             struct __DmDeviceProtocol* protocol = protoNode->value;
-            uint8_t                    id = (uint8_t)(uintptr_t)protocol->Header.key;
+            uint16_t                   id = (uint16_t)(uintptr_t)protocol->Header.key;
 
             if (id == protocolID) {
                 status = sys_device_event_protocol_device_single(
@@ -301,8 +333,8 @@ DmDeviceRequestAcquire(
         return OS_ENOENT;
     }
 
-    if (device->State == DmDeviceRemoving) {
-        TRACE("DmDeviceRequestAcquire: device %u is being removed", deviceId);
+    if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
+        TRACE("DmDeviceRequestAcquire: device %u is being removed or its driver has ended", deviceId);
         usched_mtx_unlock(&g_dmDevicesLock);
         return OS_EBUSY;
     }
@@ -330,8 +362,38 @@ DmDeviceRequestRelease(
     usched_mtx_unlock(&g_dmDevicesLock);
 }
 
-oserr_t
-DmHandleIoctl(
+// Tells whether a request turns DMA on. Bus control with bus mastering set and
+// the DeviceStart stage let the device reach memory, so only these two need a
+// live DMA binding. Fails with OS_EINVALPARAMS when the buffer of one of the
+// two has the wrong size. Every other request is answered with false.
+static oserr_t
+__RequestTurnsDmaOn(
+    _In_  enum OSIOCtlRequest request,
+    _In_  const void*         buffer,
+    _In_  size_t              length,
+    _Out_ bool*               turnsDmaOnOut)
+{
+    *turnsDmaOnOut = false;
+    if (request == OSIOCTLREQUEST_BUS_CONTROL) {
+        if (buffer == NULL || length < sizeof(struct OSIOCtlBusControl)) {
+            return OS_EINVALPARAMS;
+        }
+        *turnsDmaOnOut = (((const struct OSIOCtlBusControl*)buffer)->Flags &
+                          DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE) != 0;
+    } else if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
+        if (buffer == NULL || length != sizeof(enum DeviceStage)) {
+            return OS_EINVALPARAMS;
+        }
+        *turnsDmaOnOut = *(const enum DeviceStage*)buffer == DeviceStart;
+    }
+    return OS_EOK;
+}
+
+// Runs a request on the bus of the device. The device is kept alive with a
+// request count instead of the registry lock, because that lock must not be
+// held during a syscall or a bus callback.
+static oserr_t
+__RunBusControl(
     _In_    uint64_t            principal,
     _In_    uuid_t              deviceId,
     _In_    enum OSIOCtlRequest request,
@@ -341,55 +403,10 @@ DmHandleIoctl(
     DmDevice_t*                    device;
     const DmDeviceBusOperations_t* operations;
     oserr_t                        status;
-    bool                           enableDma = false;
 
-    // The driver check, the DMA permission check and the hardware write all run
-    // under the DMA lock, so recovery cannot change things halfway through. The
-    // device is kept alive with a request count instead of the registry mutex,
-    // because that mutex must not be held during a syscall or a bus callback.
-    usched_mtx_lock(&g_dmDmaLock);
-    status = DmDmaCheckControlLocked(deviceId, principal, false);
-    if (status != OS_EOK) {
-        goto done;
-    }
-
-    if (principal > UINT32_MAX) {
-        status = OS_EOVERFLOW;
-        goto done;
-    }
-
-    status = DmDmaDrainEventsLocked();
-    if (status != OS_EOK) {
-        // Even if the DMA manager is lost, the assigned driver must still be
-        // able to stop its hardware and release interrupts. Turning DMA on is
-        // checked separately below.
-        WARNING("DmHandleIoctl: device %u event drain failed: %u", deviceId, status);
-    }
-
-    if (request == OSIOCTLREQUEST_BUS_CONTROL) {
-        if (buffer == NULL || length < sizeof(struct OSIOCtlBusControl)) {
-            status = OS_EINVALPARAMS;
-            goto done;
-        }
-        enableDma = (((struct OSIOCtlBusControl*)buffer)->Flags &
-                     DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE) != 0;
-    } else if (request == OSIOCTLREQUEST_DEVICE_SET_STAGE) {
-        if (buffer == NULL || length != sizeof(enum DeviceStage)) {
-            status = OS_EINVALPARAMS;
-            goto done;
-        }
-        enableDma = *(enum DeviceStage*)buffer == DeviceStart;
-    }
-    if (enableDma) {
-        status = DmDmaCheckControlLocked(deviceId, principal, true);
-        if (status != OS_EOK) {
-            goto done;
-        }
-    }
-    
     status = DmDeviceRequestAcquire(deviceId, &device);
     if (status != OS_EOK) {
-        goto done;
+        return status;
     }
 
     operations = device->Bus.Operations;
@@ -399,6 +416,87 @@ DmHandleIoctl(
         status = OS_ENOTSUPPORTED;
     }
     DmDeviceRequestRelease(device);
+    return status;
+}
+
+// Runs a request that turns DMA on. The binding check and the hardware write
+// both run under the DMA lock, so DMA recovery cannot stop the host or retire
+// the binding in between. The lock stays held while the bus runs the request.
+static oserr_t
+__RunDmaBusControl(
+    _In_    uint64_t            principal,
+    _In_    uuid_t              deviceId,
+    _In_    enum OSIOCtlRequest request,
+    _InOut_ void*               buffer,
+    _In_    size_t              length)
+{
+    oserr_t status;
+
+    usched_mtx_lock(&g_dmDmaLock);
+
+    // Read the pending kernel events first, so an idle binding is retired
+    // before it is checked. A failed read is only logged here: a lost DMA
+    // manager makes the binding check below refuse the request.
+    status = DmDmaDrainEventsLocked();
+    if (status != OS_EOK) {
+        WARNING("__RunDmaBusControl: device %u event drain failed: %u", deviceId, status);
+    }
+
+    // Checks the driver again, now under the DMA lock, and then its binding.
+    status = DmDmaCheckControlLocked(deviceId, principal);
+    if (status != OS_EOK) {
+        usched_mtx_unlock(&g_dmDmaLock);
+        return status;
+    }
+
+    status = __RunBusControl(principal, deviceId, request, buffer, length);
+    usched_mtx_unlock(&g_dmDmaLock);
+    return status;
+}
+
+oserr_t
+DmHandleIoctl(
+    _In_    uint64_t            principal,
+    _In_    uuid_t              deviceId,
+    _In_    enum OSIOCtlRequest request,
+    _InOut_ void*               buffer,
+    _In_    size_t              length)
+{
+    oserr_t status;
+    bool    turnsDmaOn;
+
+    // Only the driver of the device may send it requests. The driver of a
+    // device is set once, and cleared only by DmDeviceDriverLost. That cleanup
+    // first turns new requests away (DmDeviceDriverEnded), then waits for
+    // every counted request. So a request that passed this check either takes
+    // its request count before the cleanup starts, and the cleanup waits for
+    // its bus callback, or is refused when it takes the count. Removal is
+    // checked again at the same point.
+    status = DmDeviceCheckDriver(deviceId, principal);
+    if (status != OS_EOK) {
+        goto done;
+    }
+
+    if (principal > UINT32_MAX) {
+        status = OS_EOVERFLOW;
+        goto done;
+    }
+
+    status = __RequestTurnsDmaOn(request, buffer, length, &turnsDmaOn);
+    if (status != OS_EOK) {
+        goto done;
+    }
+
+    // A request that turns DMA on runs under the DMA lock. Every other request
+    // runs without it, so a bus that waits for a controller driver only holds
+    // up requests that need the same bus or dependency locks. Such a request
+    // reads nothing that DMA recovery changes: recovery changes the DMA records
+    // of deviced, and the bus state it touches is guarded by the bus's own lock.
+    if (turnsDmaOn) {
+        status = __RunDmaBusControl(principal, deviceId, request, buffer, length);
+    } else {
+        status = __RunBusControl(principal, deviceId, request, buffer, length);
+    }
 
 done:
     // OS_ENOENT (nothing of that kind, such as a device without GPIO lines)
@@ -410,7 +508,6 @@ done:
         WARNING("DmHandleIoctl: device %u caller %llu request 0x%x failed: %u",
                 deviceId, (unsigned long long)principal, request, status);
     }
-    usched_mtx_unlock(&g_dmDmaLock);
     return status;
 }
 
@@ -434,8 +531,12 @@ DmHandleIoctl2(
 
     *valueOut = value;
 
-    usched_mtx_lock(&g_dmDmaLock);
-    status = DmDmaCheckControlLocked(deviceId, principal, false);
+    // Register access runs without the DMA lock, because it cannot turn DMA
+    // on. Only the PCI bus offers it, and that bus refuses every raw write
+    // below offset 0x40, where the command register with the bus master bit
+    // lives. Bus mastering is turned on only by bus control or the DeviceStart
+    // stage, which DmHandleIoctl runs under the DMA lock.
+    status = DmDeviceCheckDriver(deviceId, principal);
     if (status != OS_EOK) {
         goto done;
     }
@@ -470,7 +571,6 @@ done:
         WARNING("DmHandleIoctl2: device %u caller %llu register 0x%x failed: %u",
                 deviceId, (unsigned long long)principal, command, status);
     }
-    usched_mtx_unlock(&g_dmDmaLock);
     return status;
 }
 
@@ -478,7 +578,7 @@ done:
 static oserr_t
 __AddProtocolToDevice(
     _In_ const char*        protocolName,
-    _In_ uint8_t            protocolID,
+    _In_ uint16_t           protocolID,
     _In_ DmDevice_t* device)
 {
     struct __DmDeviceProtocol* protocol;
@@ -486,7 +586,7 @@ __AddProtocolToDevice(
     // Protocol IDs must be unique within a device.
     foreach (node, &device->Protocols) {
         protocol = node->value;
-        if ((uint8_t)(uintptr_t)protocol->Header.key == protocolID) {
+        if ((uint16_t)(uintptr_t)protocol->Header.key == protocolID) {
             return OS_EEXISTS;
         }
     }
@@ -515,7 +615,7 @@ void
 DmHandleRegisterProtocol(
     _In_ uuid_t      deviceID,
     _In_ const char* protocolName,
-    _In_ uint8_t     protocolID)
+    _In_ uint16_t    protocolID)
 {
     DmDevice_t* device;
     oserr_t            oserr;
@@ -526,7 +626,8 @@ DmHandleRegisterProtocol(
     usched_mtx_lock(&g_dmDevicesLock);
 
     device = DmDeviceFindLocked(deviceID);
-    if (device == NULL || device->State == DmDeviceRemoving || device->DriverId == UUID_INVALID) {
+    if (device == NULL || device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded ||
+        device->DriverId == UUID_INVALID) {
         TRACE("DmHandleRegisterProtocol: device %u has no active driver", deviceID);
         usched_mtx_unlock(&g_dmDevicesLock);
         return;
@@ -573,7 +674,7 @@ __TryLocateDriver(
 
     usched_mtx_lock(&g_dmDevicesLock);
     device = DmDeviceFindLocked(deviceId);
-    if (device == NULL || device->State == DmDeviceRemoving) {
+    if (device == NULL || device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
         usched_mtx_unlock(&g_dmDevicesLock);
         return;
     }
@@ -635,6 +736,221 @@ __TryLocateDriver(
     }
 }
 
+// The name of a description kind for the log lines of DmDeviceDriverLost.
+static const char*
+__DescriptionKindName(
+    _In_ DmDeviceDescriptionKind_t kind)
+{
+    switch (kind) {
+        case DmDeviceDescriptionGeneric:  return "generic";
+        case DmDeviceDescriptionBus:      return "bus";
+        case DmDeviceDescriptionUsb:      return "usb";
+        case DmDeviceDescriptionPlatform: return "platform";
+        case DmDeviceDescriptionAcpi:     return "acpi";
+    }
+    return "unknown";
+}
+
+// Sleeps one poll interval of the cleanup after a driver's exit. Returns
+// OS_EOK, or OS_EUNKNOWN when the clock or the sleep failed, which the
+// caller logs and treats as the end of its wait.
+static oserr_t
+__DriverLostSleep(
+    _In_ uuid_t deviceId)
+{
+    struct timespec deadline;
+    int             status;
+
+    status = DmTimeFromNow((uint64_t)__DRIVER_LOST_POLL_MS * DM_USEC_PER_MSEC, &deadline);
+    if (status != TIME_MONOTONIC) {
+        ERROR("DmDeviceDriverLost: device %u cannot read the monotonic clock (%i)", deviceId, status);
+        return OS_EUNKNOWN;
+    }
+
+    status = usched_job_sleep(&deadline);
+    if (status != 0) {
+        ERROR("DmDeviceDriverLost: device %u cannot sleep (%i)", deviceId, status);
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
+// Step 2 of DmDeviceDriverLost: waits until only the cleanup's own request
+// count is left. Returns OS_EOK, or OS_ETIMEOUT with the number of requests
+// still running in *runningOut.
+static oserr_t
+__WaitForDriverRequests(
+    _In_  DmDevice_t*   device,
+    _In_  uuid_t        deviceId,
+    _Out_ unsigned int* runningOut)
+{
+    unsigned int waited;
+    unsigned int running;
+
+    for (waited = 0;; waited += __DRIVER_LOST_POLL_MS) {
+        usched_mtx_lock(&g_dmDevicesLock);
+        running = device->ActiveRequests - 1;
+        usched_mtx_unlock(&g_dmDevicesLock);
+
+        *runningOut = running;
+        if (running == 0) {
+            return OS_EOK;
+        }
+        if (waited >= __DRIVER_LOST_WAIT_MS || __DriverLostSleep(deviceId) != OS_EOK) {
+            return OS_ETIMEOUT;
+        }
+    }
+}
+
+// Step 3 of DmDeviceDriverLost: waits until the DMA lease of the driver is
+// released and its binding is cleared. Returns OS_EOK, or the last answer of
+// DmDmaForgetDriver when the bound is reached or the answer cannot change.
+static oserr_t
+__WaitForDriverDma(
+    _In_ uuid_t   deviceId,
+    _In_ uint64_t principal)
+{
+    unsigned int waited;
+    oserr_t      status;
+
+    for (waited = 0;; waited += __DRIVER_LOST_POLL_MS) {
+        status = DmDmaForgetDriver(deviceId, principal);
+        if (status == OS_EOK) {
+            return OS_EOK;
+        }
+
+        // Only a lease that is still held, or an event read that was
+        // interrupted, can change by waiting. A DMA manager that is gone
+        // never releases the lease.
+        if (status != OS_EBUSY && status != OS_EINTERRUPTED) {
+            return status;
+        }
+        if (waited >= __DRIVER_LOST_WAIT_MS || __DriverLostSleep(deviceId) != OS_EOK) {
+            return status;
+        }
+    }
+}
+
+oserr_t
+DmDeviceDriverLost(
+    _In_ uuid_t   deviceId,
+    _In_ uint64_t principal)
+{
+    const DmDeviceBusOperations_t* operations;
+    DmDevice_t*                    device;
+    DmDeviceDescriptionKind_t      kind;
+    list_t                         protocols;
+    struct __DmDeviceProtocol*     protocol;
+    unsigned int                   running;
+    oserr_t                        requestStatus;
+    oserr_t                        dmaStatus;
+    TRACE("DmDeviceDriverLost(device=%u)", deviceId);
+
+    // Step 1. A device that was only queued for the driver has nothing to
+    // undo, and may be matched again.
+    usched_mtx_lock(&g_dmDevicesLock);
+    device = DmDeviceFindLocked(deviceId);
+    if (device == NULL) {
+        usched_mtx_unlock(&g_dmDevicesLock);
+        TRACE("DmDeviceDriverLost: device %u is gone", deviceId);
+        return OS_ENOENT;
+    }
+
+    if (device->DriverId == UUID_INVALID) {
+        if (device->State == DmDeviceDriverRequested) {
+            device->State = DmDeviceNoDriver;
+        }
+        usched_mtx_unlock(&g_dmDevicesLock);
+        NOTICE("DmDeviceDriverLost: device %u was only queued for the driver and may get another one", deviceId);
+        return OS_ENOENT;
+    }
+
+    if (device->DriverPrincipal != principal) {
+        usched_mtx_unlock(&g_dmDevicesLock);
+        WARNING("DmDeviceDriverLost: device %u is served by another driver", deviceId);
+        return OS_EPERMISSIONS;
+    }
+
+    if (device->ActiveRequests == UINT_MAX) {
+        usched_mtx_unlock(&g_dmDevicesLock);
+        ERROR("DmDeviceDriverLost: device %u has no room for the cleanup's request count", deviceId);
+        return OS_EOVERFLOW;
+    }
+
+    // A removal that has started already keeps its state. It waits for the
+    // request count taken here and retries.
+    if (device->State != DmDeviceRemoving) {
+        device->State = DmDeviceDriverEnded;
+    }
+    device->ActiveRequests++;
+    kind = device->Kind;
+    usched_mtx_unlock(&g_dmDevicesLock);
+
+    // Step 2. A request that never returns may still run a bus callback of
+    // the ended driver, so nothing of its binding is undone. The device keeps
+    // refusing requests, binds and driver lookups until it is removed.
+    requestStatus = __WaitForDriverRequests(device, deviceId, &running);
+    if (requestStatus != OS_EOK) {
+        ERROR("DmDeviceDriverLost: device %u still runs %u requests of its driver after %u ms, "
+              "it stays bound to the ended driver until it is removed",
+              deviceId, running, __DRIVER_LOST_WAIT_MS);
+        DmDeviceRequestRelease(device);
+        return OS_ETIMEOUT;
+    }
+
+    // Step 3. The DMA record is left as it is when the lease stays. A host
+    // that cannot stop its hardware keeps the lease on purpose, as DMA
+    // recovery logs, so no driver can bind the device until it is removed.
+    dmaStatus = __WaitForDriverDma(deviceId, principal);
+    if (dmaStatus == OS_ENOTSUPPORTED) {
+        WARNING("DmDeviceDriverLost: device %u keeps the DMA lease of its driver, its host cannot stop DMA",
+                deviceId);
+    } else if (dmaStatus != OS_EOK) {
+        ERROR("DmDeviceDriverLost: device %u still holds the DMA lease of its driver after %u ms: %u",
+              deviceId, __DRIVER_LOST_WAIT_MS, dmaStatus);
+    }
+
+    // Step 4, with no lock held. The request count keeps Bus.Context alive.
+    operations = device->Bus.Operations;
+    if (operations != NULL && operations->DriverLost != NULL) {
+        operations->DriverLost(device->Bus.Context);
+    }
+
+    // Step 5, under the locks DmDevicesRegister sets the driver under.
+    list_construct(&protocols);
+    usched_mtx_lock(&g_dmDmaLock);
+    usched_mtx_lock(&g_dmDevicesLock);
+    while (device->Protocols.head != NULL) {
+        protocol = device->Protocols.head->value;
+        list_remove(&device->Protocols, &protocol->Header);
+        list_append(&protocols, &protocol->Header);
+    }
+    device->DriverId = UUID_INVALID;
+    device->DriverPrincipal = 0;
+    if (device->State == DmDeviceDriverEnded) {
+        device->State = DmDeviceNoDriver;
+    }
+    device->ActiveRequests--;
+    usched_mtx_unlock(&g_dmDevicesLock);
+    usched_mtx_unlock(&g_dmDmaLock);
+
+    // The device may be freed by a removal from here on. Only the copies are
+    // touched.
+    while (protocols.head != NULL) {
+        protocol = protocols.head->value;
+        list_remove(&protocols, &protocol->Header);
+        free(protocol->Name);
+        free(protocol);
+    }
+
+    NOTICE("DmDeviceDriverLost: device %u (%s) is unbound: requests %s, DMA lease %s, bus state %s",
+           deviceId, __DescriptionKindName(kind),
+           "returned",
+           dmaStatus == OS_EOK ? "released" : (dmaStatus == OS_ENOTSUPPORTED ? "kept" : "still held"),
+           operations != NULL && operations->DriverLost != NULL ? "released" : "none");
+    return OS_EOK;
+}
+
 int
 DmDeviceIsBindable(
     _In_ uuid_t deviceId)
@@ -646,7 +962,7 @@ DmDeviceIsBindable(
 
     device = DmDeviceFindLocked(deviceId);
     bindable = device != NULL && device->State != DmDeviceRemoving &&
-        (device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER);
+        device->State != DmDeviceDriverEnded && (device->Flags & DEVICE_REGISTER_FLAG_LOADDRIVER);
 
     usched_mtx_unlock(&g_dmDevicesLock);
     return bindable;

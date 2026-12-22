@@ -34,12 +34,12 @@
 #include <string.h>
 
 // Decides under the bus lock whether the child waits for a dependency owner
-// or for the controller of its PHY reset line before it goes to a driver,
-// and marks it. Returns 1 when it waits. The mark is set before publication,
-// so a controller enable from then on sees it and releases the child
-// (waiting.c). A child that waits is named in a NOTICE line with the first
-// thing it waits for, since only the UARTs and the Ethernet MAC can wait and
-// each of them has a driver.
+// before it goes to a driver, and marks it. Returns 1 when it waits. The mark
+// is set before publication, so a controller enable from then on sees it and
+// releases the child (waiting.c). A child that waits is named in a NOTICE
+// line with the first thing it waits for. On the bundled trees these are
+// the children that name a clock or a pin state of the rp1 driver's blocks,
+// and they are all released once it has enabled them.
 static int
 __Rp1PublishMarkWaiting(
     _InOut_ struct Rp1Child* child)
@@ -49,10 +49,10 @@ __Rp1PublishMarkWaiting(
     usched_mtx_lock(&child->Bus->Lock);
     child->Binding = Rp1ChildBindingAllowed;
 
-    // The check asks the owners and the GPIO controllers, which the
-    // dependency lock protects.
+    // A child waits while a dependency of its plan has no owner. The check
+    // asks the owners, which the dependency lock protects.
     DmDependencyLock();
-    if (Rp1WaitingCheck(child, DmWaitingLogNotice)) {
+    if (DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNotice)) {
         child->Binding = Rp1ChildBindingWaiting;
     }
     DmDependencyUnlock();

@@ -39,13 +39,15 @@
 
 #include "drivers-private.h"
 
-// FAILED marks a driver whose process could not be started. It is never
-// started again, and no device is queued for it.
+// FAILED marks a driver whose process could not be started. EXITED marks a
+// driver whose process has ended (the child_exited event of processd). Neither
+// is started again, and no device is queued for either.
 enum DmDriverState {
     DmDriverState_NOTLOADED,
     DmDriverState_LOADING,
     DmDriverState_AVAILABLE,
-    DmDriverState_FAILED
+    DmDriverState_FAILED,
+    DmDriverState_EXITED
 };
 
 /**
@@ -54,6 +56,10 @@ enum DmDriverState {
  * reported its endpoint (DmDriverState_AVAILABLE). From then on Handle and
  * Configuration never change and the entry is never freed, so
  * DmDriverControllerManifest can read them under g_startedDriversLock alone.
+ * The entry stays in g_startedDrivers after the process has ended. State only
+ * changes to DmDriverState_EXITED then, under g_driversLock and
+ * g_startedDriversLock both, so the lookups by handle can read it under
+ * g_startedDriversLock alone.
  */
 struct __DmDriver {
     element_t                   ListHeader;
@@ -80,7 +86,8 @@ static uuid_t            g_driverId = 1;
 
 // Drivers that reported their endpoint, for lookups by handle. The lock is
 // never held while another lock is taken, so it may be taken under the DMA
-// lock and a bus lock, where g_driversLock must not be taken.
+// lock and a bus lock, where g_driversLock must not be taken. A driver whose
+// process has ended stays listed, and the lookups leave it out.
 static struct usched_mtx g_startedDriversLock;
 static list_t            g_startedDrivers = LIST_INIT;
 
@@ -214,6 +221,9 @@ __SpawnDriver(
 
     OSProcessOptionsSetArguments(options, args);
     OSProcessOptionsSetCapabilities(options, driver->Configuration->Capabilities);
+
+    // processd tells deviced when the process is gone (DmHandleDriverExit).
+    OSProcessOptionsSetExitEvent(options, true);
 
     TRACE("__SpawnDriver: requested capabilities=0x%x", driver->Configuration->Capabilities);
     
@@ -354,10 +364,17 @@ DmDriverFind(
               deviceId, identification->FirmwareIds, selected->Path, best);
     }
 
-    // A driver that could not be started will never take the device. Queueing
-    // it would leave the device waiting for good.
+    // A driver that could not be started, or whose process has ended, will
+    // never take the device. Queueing it would leave the device waiting for
+    // good. An ended driver is not started again.
     if (selected->State == DmDriverState_FAILED) {
         WARNING("DmDriverFind: driver %u for device %u could not be started earlier",
+                selected->Id, deviceId);
+        usched_mtx_unlock(&g_driversLock);
+        return OS_ENOENT;
+    }
+    if (selected->State == DmDriverState_EXITED) {
+        WARNING("DmDriverFind: driver %u for device %u has ended and is not started again",
                 selected->Id, deviceId);
         usched_mtx_unlock(&g_driversLock);
         return OS_ENOENT;
@@ -427,12 +444,13 @@ DmDriverControllerManifest(
     }
 
     // Only this lock is held while the list is read. Handle and the
-    // configuration of a listed driver never change.
+    // configuration of a listed driver never change. A driver that has ended
+    // serves no controller any more.
     usched_mtx_lock(&g_startedDriversLock);
     foreach (i, &g_startedDrivers) {
         struct __DmDriver* driver = i->value;
 
-        if (driver->Handle == driverHandle) {
+        if (driver->Handle == driverHandle && driver->State != DmDriverState_EXITED) {
             *manifest = driver->Configuration->Controller;
             status = OS_EOK;
             break;
@@ -458,12 +476,13 @@ DmDriverRegisterWindows(
     }
 
     // As DmDriverControllerManifest: only this lock is held while the list
-    // is read, and the configuration of a listed driver never changes.
+    // is read, the configuration of a listed driver never changes, and a
+    // driver that has ended is left out.
     usched_mtx_lock(&g_startedDriversLock);
     foreach (i, &g_startedDrivers) {
         struct __DmDriver* driver = i->value;
 
-        if (driverHandle == driver->Handle) {
+        if (driverHandle == driver->Handle && driver->State != DmDriverState_EXITED) {
             *windows = driver->Configuration->RegisterWindows;
             status = OS_EOK;
             break;
@@ -642,9 +661,15 @@ DmDriversListStarted(
     *countOut = 0;
 
     // Handle and Path of a listed driver never change, and the entry is never
-    // freed, so copying them under this lock alone is enough.
+    // freed, so copying them under this lock alone is enough. A driver whose
+    // process has ended is left out: it is not asked to stop.
     usched_mtx_lock(&g_startedDriversLock);
-    count = (uint32_t)list_count(&g_startedDrivers);
+    count = 0;
+    foreach (i, &g_startedDrivers) {
+        if (((struct __DmDriver*)i->value)->State != DmDriverState_EXITED) {
+            count++;
+        }
+    }
     if (count == 0) {
         usched_mtx_unlock(&g_startedDriversLock);
         return OS_EOK;
@@ -659,6 +684,9 @@ DmDriversListStarted(
 
     foreach (i, &g_startedDrivers) {
         driver = i->value;
+        if (driver->State == DmDriverState_EXITED) {
+            continue;
+        }
         drivers[index].Id     = driver->Id;
         drivers[index].Handle = driver->Handle;
         drivers[index].Path   = driver->Path;
@@ -669,4 +697,198 @@ DmDriversListStarted(
     *driversOut = drivers;
     *countOut = count;
     return OS_EOK;
+}
+
+/**
+ * @brief The child_exited event of one driver process, carried from the client
+ * pump to the job that handles it.
+ */
+struct __DriverExit {
+    uuid_t   Process;
+    uint64_t Principal;
+    int      ExitCode;
+    bool     Crashed;
+};
+
+// Requires g_driversLock. Returns the driver whose spawn answered with this
+// process handle, or NULL.
+static struct __DmDriver*
+__GetDriverByProcess(
+    _In_ uuid_t process)
+{
+    struct __DmDriver* driver;
+
+    foreach (i, &g_drivers) {
+        driver = i->value;
+        if (driver->Process == process) {
+            return driver;
+        }
+    }
+    return NULL;
+}
+
+// Requires g_driversLock. Takes the devices queued for or bound to the driver
+// off its list, and returns their IDs in an array the caller frees. The list
+// holds every device the driver was given (__NotifyDevices keeps them), so it
+// is the list of its devices. Returns OS_EOOM when the copy could not be
+// allocated, and the list is then left as it is.
+static oserr_t
+__TakeDriverDevices(
+    _In_  struct __DmDriver* driver,
+    _Out_ uuid_t**           devicesOut,
+    _Out_ uint32_t*          countOut)
+{
+    struct __PendingDriverDevice* device;
+    uuid_t*                       devices;
+    uint32_t                      count;
+    uint32_t                      index = 0;
+
+    *devicesOut = NULL;
+    *countOut = 0;
+
+    usched_mtx_lock(&driver->DevicesLock);
+    count = (uint32_t)list_count(&driver->Devices);
+    if (count == 0) {
+        usched_mtx_unlock(&driver->DevicesLock);
+        return OS_EOK;
+    }
+
+    devices = malloc(count * sizeof(uuid_t));
+    if (devices == NULL) {
+        usched_mtx_unlock(&driver->DevicesLock);
+        return OS_EOOM;
+    }
+
+    while (driver->Devices.head != NULL) {
+        device = driver->Devices.head->value;
+        list_remove(&driver->Devices, &device->ListHeader);
+        devices[index++] = device->Id;
+        free(device);
+    }
+    usched_mtx_unlock(&driver->DevicesLock);
+
+    *devicesOut = devices;
+    *countOut = count;
+    return OS_EOK;
+}
+
+// The job of one driver exit. It runs on its own, so the client pump that
+// received the event never waits for it. An event that arrives before the
+// answer to the spawn request waits here for g_driversLock, which DmDriverFind
+// holds across the spawn until the process and principal are stored.
+static void
+__DriverExitJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    struct __DriverExit* driverExit = argument;
+    struct __DmDriver*   driver;
+    enum DmShutdownState shutdown;
+    uuid_t*              devices = NULL;
+    uint32_t             count = 0;
+    uuid_t               driverId;
+    mstring_t*           path;
+    oserr_t              status;
+    _CRT_UNUSED(cancellationToken);
+
+    usched_mtx_lock(&g_driversLock);
+    driver = __GetDriverByProcess(driverExit->Process);
+    if (driver == NULL) {
+        usched_mtx_unlock(&g_driversLock);
+        WARNING("__DriverExitJob: process %u ended, but deviced started no driver with it", driverExit->Process);
+        free(driverExit);
+        return;
+    }
+
+    if (driver->Principal != driverExit->Principal) {
+        usched_mtx_unlock(&g_driversLock);
+        WARNING("__DriverExitJob: process %u of driver %u ended with another principal than its spawn gave",
+                driverExit->Process, driver->Id);
+        free(driverExit);
+        return;
+    }
+
+    // A second event for the same process changes nothing.
+    if (driver->State == DmDriverState_EXITED) {
+        usched_mtx_unlock(&g_driversLock);
+        TRACE("__DriverExitJob: driver %u has ended before", driver->Id);
+        free(driverExit);
+        return;
+    }
+
+    // The state is read by the lookups by handle under the lock of the
+    // started drivers alone, so it changes under both locks.
+    usched_mtx_lock(&g_startedDriversLock);
+    driver->State = DmDriverState_EXITED;
+    usched_mtx_unlock(&g_startedDriversLock);
+
+    status = __TakeDriverDevices(driver, &devices, &count);
+    if (status != OS_EOK) {
+        ERROR("__DriverExitJob: the devices of driver %u could not be copied, they keep the driver: %u",
+              driver->Id, status);
+    }
+    driverId = driver->Id;
+    path = driver->Path;
+    shutdown = g_shutdownState;
+    usched_mtx_unlock(&g_driversLock);
+
+    if (driverExit->ExitCode == 0 && !driverExit->Crashed) {
+        NOTICE("__DriverExitJob: driver %u (%ms) process %u ended with exit code 0, %u devices",
+               driverId, path, driverExit->Process, count);
+    } else {
+        ERROR("__DriverExitJob: driver %u (%ms) process %u ended with exit code %i%s, %u devices",
+              driverId, path, driverExit->Process, driverExit->ExitCode,
+              driverExit->Crashed ? " after a crash" : "", count);
+    }
+
+    // The drivers are stopped for a system shutdown, and stay idle after it.
+    // The machine turns off next, so the devices are left as they are.
+    if (shutdown != DmShutdownNone) {
+        NOTICE("__DriverExitJob: driver %u ended during the system shutdown, its devices are left as they are",
+               driverId);
+        free(devices);
+        free(driverExit);
+        return;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        // DmDeviceDriverLost logs a request that never returned itself, with
+        // the number of requests.
+        status = DmDeviceDriverLost(devices[i], driverExit->Principal);
+        if (status != OS_EOK && status != OS_ENOENT && status != OS_ETIMEOUT) {
+            WARNING("__DriverExitJob: device %u of driver %u was not cleaned up: %u",
+                    devices[i], driverId, status);
+        }
+    }
+    free(devices);
+    free(driverExit);
+}
+
+void
+DmHandleDriverExit(
+    _In_ uuid_t   process,
+    _In_ uint64_t principal,
+    _In_ int      exitCode,
+    _In_ bool     crashed)
+{
+    struct __DriverExit* driverExit;
+    uuid_t               job;
+
+    driverExit = malloc(sizeof(struct __DriverExit));
+    if (driverExit == NULL) {
+        ERROR("DmHandleDriverExit: process %u ended, but its exit could not be recorded", process);
+        return;
+    }
+
+    driverExit->Process = process;
+    driverExit->Principal = principal;
+    driverExit->ExitCode = exitCode;
+    driverExit->Crashed = crashed;
+
+    job = usched_job_queue(__DriverExitJob, driverExit);
+    if (job == UUID_INVALID) {
+        ERROR("DmHandleDriverExit: process %u ended, but the job that cleans up after it could not be queued",
+              process);
+        free(driverExit);
+    }
 }

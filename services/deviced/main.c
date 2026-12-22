@@ -55,6 +55,7 @@
 #include <time-point.h>
 
 #include <sys_device_service_server.h>
+#include <sys_process_service_client.h>
 #include <ctt_driver_service_client.h>
 
 #ifdef __OSCONFIG_RPI
@@ -223,6 +224,17 @@ ServiceInitialize(
     if (status != 0) {
         ERROR(
             "ServiceInitialize: driver client protocol registration failed (%i)",
+            status
+        );
+    }
+
+    // Register the exit event of the driver processes. processd sends it to
+    // the client that spawned them, which is this one. It is registered before
+    // the first driver is spawned.
+    status = sys_process_client_register(GetGrachtClient(), &g_dmProcessEvents);
+    if (status != 0) {
+        ERROR(
+            "ServiceInitialize: process client protocol registration failed (%i)",
             status
         );
     }

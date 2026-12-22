@@ -39,10 +39,15 @@
  * - SelectorState says whether deviced has selected a voltage on the selector
  *   line of a GPIO regulator.
  *
- * Every callback runs with the dependency lock held, and the lock of the
- * consumer's bus as well. Delays are waited out with those locks held, which
- * blocks other device requests for as long as the firmware description asks.
- * The bundled trees use at most 5 ms.
+ * Locks: every callback but Accepts runs without the dependency lock and
+ * without a bus lock, and holds the operation lock of the regulator's list
+ * (struct DmRegulatorList) for the whole operation, its GPIO requests and
+ * delays included. Only operations on regulators of the same list wait for
+ * each other. The GPIO requests take the GPIO controller's operation lock
+ * themselves (controller/gpio.h), and the GPIO user counts are changed in
+ * short sections under the dependency lock. Accepts is called by
+ * DmDependencyFindOwner with the dependency lock held. The bundled trees ask
+ * for delays of at most 5 ms.
  *
  * Error codes: OS_ENOTSUPPORTED from a switch-off, a voltage read or a
  * voltage selection means only what docs/device-supplies.md says. The
@@ -114,6 +119,7 @@ enum DmRegulatorOffTime {
  */
 struct DmRegulator {
     struct DmRegulator*      Next;
+    struct DmRegulatorList*  List;
     uint32_t                       Node;
     const char*                    Name;
     struct FdtRegulator            Description;
@@ -387,17 +393,22 @@ __RegulatorAddGpioUsers(
     return OS_EOK;
 }
 
+// The acquire of a regulator. Needs the list's operation lock, see
+// __RegulatorAcquire.
 static oserr_t
-__RegulatorAcquire(
-    _In_  void*                               context,
+__RegulatorAcquireLocked(
+    _In_  struct DmRegulator*                 regulator,
     _In_  const struct FdtPlatformDependency* dependency,
     _Out_ void**                              token)
 {
-    struct DmRegulator*      regulator = context;
     struct DmRegulatorToken* regulatorToken;
-    oserr_t                        status;
+    int                      accepted;
+    oserr_t                  status;
 
-    if (!__RegulatorAccepts(context, dependency)) {
+    DmDependencyLock();
+    accepted = __RegulatorAccepts(regulator, dependency);
+    DmDependencyUnlock();
+    if (!accepted) {
         ERROR("__RegulatorAcquire: regulator %s cannot be used yet", regulator->Name);
         return OS_ENOTSUPPORTED;
     }
@@ -415,7 +426,9 @@ __RegulatorAcquire(
 
     // The first user keeps the GPIO controllers enabled for every later one.
     if (regulator->Users == 0) {
+        DmDependencyLock();
         status = __RegulatorAddGpioUsers(regulator);
+        DmDependencyUnlock();
         if (status != OS_EOK) {
             free(regulatorToken);
             return status;
@@ -428,6 +441,21 @@ __RegulatorAcquire(
     regulator->Users++;
     *token = regulatorToken;
     return OS_EOK;
+}
+
+static oserr_t
+__RegulatorAcquire(
+    _In_  void*                               context,
+    _In_  const struct FdtPlatformDependency* dependency,
+    _Out_ void**                              token)
+{
+    struct DmRegulator* regulator = context;
+    oserr_t             status;
+
+    usched_mtx_lock(&regulator->List->OperationLock);
+    status = __RegulatorAcquireLocked(regulator, dependency, token);
+    usched_mtx_unlock(&regulator->List->OperationLock);
+    return status;
 }
 
 // Takes back a token's request for the supply to be on, if it has one.
@@ -443,14 +471,15 @@ __RegulatorDropOnRequest(
     regulator->OnRequests--;
 }
 
+// The release of a regulator token. Needs the list's operation lock, see
+// __RegulatorRelease.
 static oserr_t
-__RegulatorRelease(
-    _In_ void* context,
-    _In_ void* token)
+__RegulatorReleaseLocked(
+    _In_ struct DmRegulator*      regulator,
+    _In_ struct DmRegulatorToken* regulatorToken)
 {
-    struct DmRegulator*      regulator = context;
-    struct DmRegulatorToken* regulatorToken = token;
-    oserr_t                        status;
+    int     ready;
+    oserr_t status;
 
     // The last device that asked for the supply takes its request back. Its
     // output goes off unless the regulator must stay on.
@@ -459,7 +488,10 @@ __RegulatorRelease(
         if (status != OS_EOK) {
             // A gone GPIO controller can no longer switch anything. Finish the
             // release so the device can stop. Other errors keep the token.
-            if (DmGpioIsReady(regulator->Description.Enable.Line.Controller)) {
+            DmDependencyLock();
+            ready = DmGpioIsReady(regulator->Description.Enable.Line.Controller);
+            DmDependencyUnlock();
+            if (ready) {
                 return status;
             }
             WARNING("__RegulatorRelease: regulator %s is released without switching it off", regulator->Name);
@@ -470,10 +502,26 @@ __RegulatorRelease(
 
     regulator->Users--;
     if (regulator->Users == 0) {
+        DmDependencyLock();
         __RegulatorRemoveGpioUsers(regulator);
+        DmDependencyUnlock();
     }
     free(regulatorToken);
     return OS_EOK;
+}
+
+static oserr_t
+__RegulatorRelease(
+    _In_ void* context,
+    _In_ void* token)
+{
+    struct DmRegulator* regulator = context;
+    oserr_t             status;
+
+    usched_mtx_lock(&regulator->List->OperationLock);
+    status = __RegulatorReleaseLocked(regulator, token);
+    usched_mtx_unlock(&regulator->List->OperationLock);
+    return status;
 }
 
 static oserr_t
@@ -547,19 +595,26 @@ __RegulatorSwitch(
     _In_ void* token,
     _In_ int   enable)
 {
+    struct DmRegulator* regulator = context;
+    oserr_t             status;
+
+    usched_mtx_lock(&regulator->List->OperationLock);
     if (enable) {
-        return __RegulatorSwitchOn(context, token);
+        status = __RegulatorSwitchOn(regulator, token);
+    } else {
+        status = __RegulatorSwitchOff(regulator, token);
     }
-    return __RegulatorSwitchOff(context, token);
+    usched_mtx_unlock(&regulator->List->OperationLock);
+    return status;
 }
 
+// The voltage read. Needs the list's operation lock, see __RegulatorVoltage.
 static oserr_t
-__RegulatorVoltage(
-    _In_  void*     context,
-    _In_  void*     token,
-    _Out_ uint32_t* microvolts)
+__RegulatorVoltageLocked(
+    _In_  struct DmRegulator* regulator,
+    _In_  void*               token,
+    _Out_ uint32_t*           microvolts)
 {
-    struct DmRegulator*  regulator = context;
     const struct FdtRegulator* description = &regulator->Description;
     uint32_t                   level;
     uint32_t                   value;
@@ -606,13 +661,29 @@ __RegulatorVoltage(
 }
 
 static oserr_t
-__RegulatorSetVoltage(
-    _In_ void*    context,
-    _In_ void*    token,
-    _In_ uint32_t minimum,
-    _In_ uint32_t maximum)
+__RegulatorVoltage(
+    _In_  void*     context,
+    _In_  void*     token,
+    _Out_ uint32_t* microvolts)
 {
-    struct DmRegulator*       regulator = context;
+    struct DmRegulator* regulator = context;
+    oserr_t             status;
+
+    usched_mtx_lock(&regulator->List->OperationLock);
+    status = __RegulatorVoltageLocked(regulator, token, microvolts);
+    usched_mtx_unlock(&regulator->List->OperationLock);
+    return status;
+}
+
+// The voltage selection. Needs the list's operation lock, see
+// __RegulatorSetVoltage.
+static oserr_t
+__RegulatorSetVoltageLocked(
+    _In_ struct DmRegulator* regulator,
+    _In_ void*               token,
+    _In_ uint32_t            minimum,
+    _In_ uint32_t            maximum)
+{
     const struct FdtRegulator*      description = &regulator->Description;
     const struct FdtRegulatorState* chosen = NULL;
     oserr_t                         status;
@@ -671,6 +742,22 @@ __RegulatorSetVoltage(
     return __RegulatorWaitUs(regulator, description->SettlingTimeUs);
 }
 
+static oserr_t
+__RegulatorSetVoltage(
+    _In_ void*    context,
+    _In_ void*    token,
+    _In_ uint32_t minimum,
+    _In_ uint32_t maximum)
+{
+    struct DmRegulator* regulator = context;
+    oserr_t             status;
+
+    usched_mtx_lock(&regulator->List->OperationLock);
+    status = __RegulatorSetVoltageLocked(regulator, token, minimum, maximum);
+    usched_mtx_unlock(&regulator->List->OperationLock);
+    return status;
+}
+
 static const struct DmDependencyOperations g_regulatorOperations = {
     .Acquire = __RegulatorAcquire,
     .Release = __RegulatorRelease,
@@ -684,6 +771,10 @@ static const struct DmDependencyOperations g_regulatorOperations = {
  * @brief State of the regulator registration walk. Status holds the first
  * error that must stop bus creation, which is only an allocation failure.
  */
+// Every list that DmRegulatorsRegister set up and DmRegulatorsRemove has not
+// emptied, for DmRegulatorDrivesLine. The dependency lock protects it.
+static struct DmRegulatorList* g_regulatorLists;
+
 struct __RegulatorWalk {
     struct FdtTree*         Tree;
     struct DmRegulatorList* List;
@@ -721,6 +812,7 @@ __RegulatorVisit(
         return;
     }
 
+    regulator->List = walk->List;
     regulator->Node = node->NodeOffset;
     regulator->Name = node->Name;
     regulator->Description = description;
@@ -756,6 +848,15 @@ DmRegulatorsRegister(
     struct __RegulatorWalk walk = { .Tree = tree, .List = list, .Status = OS_EOK };
     oserr_t                status;
 
+    usched_mtx_init(&list->OperationLock, USCHED_MUTEX_PLAIN);
+
+    // The list is linked before its regulators register, so a line is known
+    // as a regulator's from the moment the regulator has an owner.
+    DmDependencyLock();
+    list->Next = g_regulatorLists;
+    g_regulatorLists = list;
+    DmDependencyUnlock();
+
     status = FdtWalkResources(tree, __RegulatorVisit, &walk);
     if (status != OS_EOK) {
         ERROR("DmRegulatorsRegister: tree walk failed (%u)", status);
@@ -772,10 +873,13 @@ DmRegulatorsRemove(
     oserr_t             status;
 
     // Check every regulator first, so a busy one leaves all of them in place.
+    // The owner's count is the one to ask: it includes the reservations of
+    // acquires that are still out, and the dependency lock protects it.
     for (regulator = list->Head; regulator != NULL; regulator = regulator->Next) {
-        if (regulator->Users != 0) {
-            TRACE("DmRegulatorsRemove: regulator %s still has %u users",
-                  regulator->Name, regulator->Users);
+        uint32_t users = DmDependencyUsers(regulator->Node, FdtPlatformSupply);
+
+        if (users != 0) {
+            TRACE("DmRegulatorsRemove: regulator %s still has %u users", regulator->Name, users);
             return OS_EBUSY;
         }
     }
@@ -791,5 +895,43 @@ DmRegulatorsRemove(
         list->Head = regulator->Next;
         free(regulator);
     }
+
+    // The list is empty now, and its owner may free it.
+    for (struct DmRegulatorList** link = &g_regulatorLists; *link != NULL; link = &(*link)->Next) {
+        if (*link == list) {
+            *link = list->Next;
+            break;
+        }
+    }
     return OS_EOK;
+}
+
+// Tells whether one line of a regulator is the given controller line.
+static int
+__RegulatorLineIs(
+    _In_ const struct FdtRegulatorLine* regulatorLine,
+    _In_ uint32_t                       controller,
+    _In_ uint32_t                       line)
+{
+    return regulatorLine->Present && regulatorLine->Line.Controller == controller &&
+           regulatorLine->Line.Line == line;
+}
+
+int
+DmRegulatorDrivesLine(
+    _In_ uint32_t controller,
+    _In_ uint32_t line)
+{
+    struct DmRegulatorList* list;
+    struct DmRegulator*     regulator;
+
+    for (list = g_regulatorLists; list != NULL; list = list->Next) {
+        for (regulator = list->Head; regulator != NULL; regulator = regulator->Next) {
+            if (__RegulatorLineIs(&regulator->Description.Enable, controller, line) ||
+                __RegulatorLineIs(&regulator->Description.Selector, controller, line)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }

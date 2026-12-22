@@ -136,6 +136,43 @@ DmDeviceEnableDriverBinding(
     _In_ uuid_t deviceId);
 
 /**
+ * @brief Undoes what a driver left behind on one of its devices after the
+ * driver's process has ended, and leaves the device without a driver. Runs
+ * from the job that handles the driver's exit (drivers.c), with no lock held.
+ * The steps, in this order:
+ * 1. The device turns new requests, DMA binds and driver lookups away
+ *    (DmDeviceDriverEnded). An extra request count keeps the entry alive.
+ * 2. Every request of the driver that runs inside deviced returns first.
+ * 3. The DMA lease of the driver is released once the kernel's idle event has
+ *    been read, and the saved binding is cleared (DmDmaForgetDriver).
+ * 4. The bus undoes what it keeps for the driver (DriverLost in device-bus.h).
+ * 5. The protocols, the driver and the principal of the device are cleared,
+ *    under the DMA lock and the registry lock that DmDevicesRegister takes,
+ *    and the device goes back to DmDeviceNoDriver.
+ * Steps 2 and 3 wait with a bound. When the bound of step 2 is reached, a
+ * request of the ended driver may still run a bus callback, so the cleanup
+ * stops there: the device stays DmDeviceDriverEnded with its driver, its
+ * protocols, its DMA record and its bus state, and only its removal ends
+ * that. When the bound of step 3 is reached, an error names the device and
+ * the cleanup goes on. A lease on a host
+ * that cannot stop its hardware is kept without a wait, with a warning, as
+ * DMA recovery keeps the bus guards of such a host. A device that was
+ * only queued for the driver (DmDeviceDriverRequested without a driver) goes
+ * back to DmDeviceNoDriver and nothing else is done.
+ *
+ * @param deviceId Device that was queued for or bound to the driver.
+ * @param principal Principal of the driver whose process has ended.
+ * @return OS_EOK when the device was cleaned up and is unbound, OS_ENOENT when
+ *         the device is gone or was only queued, OS_EPERMISSIONS when another
+ *         driver serves it, OS_EOVERFLOW when its request count is full, or
+ *         OS_ETIMEOUT when a request of the driver never returned.
+ */
+extern oserr_t
+DmDeviceDriverLost(
+    _In_ uuid_t   deviceId,
+    _In_ uint64_t principal);
+
+/**
  * @brief Checks whether a registered device may be matched with a driver.
  *
  * @param deviceId The ID of the device to check.

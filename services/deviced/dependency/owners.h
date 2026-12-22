@@ -30,7 +30,12 @@
  * - Token: what an owner's Acquire returns for one device's use of one
  *   dependency. Release takes it back.
  * - Users: the number of tokens of an owner, a clock or a regulator that are
- *   not released yet.
+ *   not released yet. For an owner it also counts the reservations of
+ *   acquires that are still running (see the locking rule below).
+ * - Operation lock: the lock that one controller record or one list of
+ *   regulators holds across one operation, its requests to drivers and its
+ *   waits included. Only the operations of the same controller or the same
+ *   regulator list wait for each other.
  * - Prepared: the state of a device after DevicePrepare acquired every
  *   dependency of its plan. The device keeps its tokens until DeviceStop.
  * - Waiting: a device that is not given to a driver yet, because one of its
@@ -45,24 +50,54 @@
 /**
  * Locking rule of the dependency layer (services/deviced/dependency). Every
  * function declared in that folder expects the dependency lock to be held,
- * unless its documentation says "Needs no lock." or "Needs only the lock of
- * the consumer's bus."
+ * unless its documentation says "Needs no lock." or names the other locks it
+ * needs.
  *
- * The lock protects what devices share: the registered owners and their user
- * counts, the controller records with their clocks and GPIO users, and the
- * state an owner keeps for its hardware. The record of one consumer
- * (consumer/consumer.h) belongs to that device, and the lock of its bus
- * protects it.
+ * No request to a controller driver and no sleep happens with the
+ * dependency lock or a bus lock held. Nor with the DMA lock: a request that
+ * turns DMA on holds it, and makes no such request.
+ *
+ * The dependency lock is held only for short sections. It protects the
+ * list of owners and each owner's Users, the list of controller records,
+ * the State, Kinds and registrations of a record, its GpioUsers and
+ * CallsInFlight (controller/record.h), the bookkeeping of waiting devices,
+ * and the Controller field of a consumer. The state an owner keeps for its
+ * hardware, such as the slots of a clock or the output of a regulator, is
+ * protected by the owner's operation lock instead. The record of one
+ * consumer (consumer/consumer.h) belongs to that device: the request that
+ * marked the device busy changes it, see the locking rule in
+ * consumer/consumer.h.
+ *
+ * An owner operation runs without the dependency lock. So that the owner
+ * stays registered meanwhile, the caller raises the owner's Users under the
+ * dependency lock before it calls Acquire (a reservation). The reservation
+ * becomes the token's user when Acquire succeeds, and is taken back under
+ * the lock when it fails. After a successful Release, the caller lowers
+ * Users under the lock. An owner is unregistered only while Users is zero.
  *
  * Lock order, as the code takes the locks:
  * 1. The DMA lock (core/dma.c), then the lock of one bus, then the
- *    dependency lock.
- * 2. Nothing that holds the dependency lock takes the lock of a bus.
- * 3. The driver list lock (core/drivers.c) is never taken while the
- *    dependency lock is held.
+ *    dependency lock. A device request holds the lock of its bus only for
+ *    short sections. It holds the DMA
+ *    lock only when it turns DMA on (bus mastering or the DeviceStart stage,
+ *    see DmHandleIoctl). Such a request makes no controller request, but it
+ *    may wait for its device to be idle and for the bus lock while it holds
+ *    the DMA lock.
+ * 2. A busy device (consumer/consumer.h) or the lock of one ACPI device,
+ *    then the operation lock of a regulator list, then the operation lock of
+ *    a controller record, then the dependency lock. No bus lock is held
+ *    when an operation lock is taken. An operation of one controller never
+ *    calls another controller, and an operation of a regulator list calls
+ *    only GPIO controllers.
+ * 3. Nothing is taken while the dependency lock is held, except the lock of
+ *    the started drivers (core/drivers.c) for the driver lookup of a
+ *    controller enable, and the device registry lock (g_dmDevicesLock in
+ *    core/devices.c) for the driver of a device (DmDeviceGetDriver). No other
+ *    lock is ever taken while one of these two is held.
  * 4. Requests to a controller driver (controller/calls.h) are made with the
- *    dependency lock held, so every request has a deadline and a controller
- *    driver must never call deviced while it handles one. See
+ *    operation lock of that controller held, so every request has a
+ *    deadline, and a controller driver must never call deviced in a way
+ *    that needs the same locks while it handles one. See
  *    docs/device-controllers.md.
  */
 
@@ -74,8 +109,10 @@ __EXTERN void
 DmDependencyInitialize(void);
 
 /**
- * @brief Take the dependency lock. The caller may hold the DMA lock and the
- * lock of one bus, and must not hold the dependency lock already.
+ * @brief Take the dependency lock. The caller may hold the lock of one bus,
+ * the DMA lock and operation locks before it, and must not hold the
+ * dependency lock already. Give it back before any request to a driver and
+ * before any sleep.
  */
 __EXTERN void
 DmDependencyLock(void);
@@ -112,10 +149,13 @@ DmOwnerDriverResult(
  * Release consumes the token only on success. Errors leave it valid for retry.
  * The callbacks handle resources shared between tokens. For example, a clock
  * must stay enabled until its last user releases it.
- * Callbacks run under the dependency lock. They may block, and they may call
- * the functions that expect that lock, such as DmGpio* in controller/gpio.h.
- * They must not take the lock of a bus, nor a lock that calls back into a
- * bus. Context and the
+ * Callbacks other than Accepts run without the dependency lock and without a
+ * bus lock. They may block, and they hold the owner's own operation lock
+ * while they change its state or call a driver. They take the dependency
+ * lock only for short sections, and must not take the lock of a bus, nor a
+ * lock that calls back into a bus. The caller has reserved one user of the
+ * owner before Acquire, so the owner stays registered while it runs. Context
+ * and the
  * operations table must remain valid until registration ends. Firmware code
  * interprets property bytes before passing validated selectors to callbacks.
  *
@@ -155,6 +195,8 @@ struct DmDependencyOperations {
      * controller. A selector it does not handle counts as having no owner: the
      * consumer is held back from its driver, and DevicePrepare fails with
      * OS_ENOTSUPPORTED. NULL means every selector of the node is handled.
+     * Called with the dependency lock held: it must not block, and must not
+     * call a driver.
      *
      * @param context Hardware state owned by the registered driver.
      * @param dependency Validated hardware node and resource selector.
@@ -257,7 +299,9 @@ struct DmDependencyOperations {
  * Raspberry Pi is an example: it has reset lines and clocks, and each kind
  * may be served by its own owner.
  * Users counts the tokens that Acquire returned and Release has not consumed
- * yet. The owner must stay registered until this count reaches zero.
+ * yet, and the reservations of acquires that are still running. The owner
+ * must stay registered until this count reaches zero. The dependency lock
+ * protects it.
  */
 struct DmDependencyOwner {
     struct DmDependencyOwner*            Next;
@@ -282,7 +326,7 @@ DmDependencyFindOwner(
 
 /**
  * @brief Count the tokens of the owner of one node and one kind that are not
- * released yet.
+ * released yet, with the reservations of acquires that are still running.
  *
  * @param hostNode Registered node offset.
  * @param kind     Kind of dependency the owner was registered for.

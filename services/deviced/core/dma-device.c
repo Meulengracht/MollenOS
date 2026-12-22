@@ -116,8 +116,10 @@ __DevicePrepareDma(
 
     // Check the full 64-bit principal first. It is only narrowed to 32 bits
     // later, because the existing bus interface takes a smaller ID. The caller
-    // already holds g_dmDmaLock, so the assignment cannot change under us. Our
-    // request keeps the device entry alive until it turns into a lease.
+    // already holds g_dmDmaLock, and the assignment is only cleared by
+    // DmDeviceDriverLost under that lock once every request has returned, so
+    // it cannot change under us. Our request keeps the device entry alive
+    // until it turns into a lease.
     usched_mtx_lock(&g_dmDevicesLock);
     if (device->DriverId == UUID_INVALID || device->DriverPrincipal != principal) {
         usched_mtx_unlock(&g_dmDevicesLock);
@@ -167,8 +169,8 @@ __DevicePrepareDma(
     // Swap our temporary request for a DMA lease under the lock. If removal
     // started during PrepareDma, undo the bus preparation and keep *leaseOut NULL.
     usched_mtx_lock(&g_dmDevicesLock);
-    if (device->State == DmDeviceRemoving) {
-        WARNING("__DevicePrepareDma: device %u removal started during preparation", deviceId);
+    if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
+        WARNING("__DevicePrepareDma: device %u removal or driver cleanup started during preparation", deviceId);
         status = OS_EBUSY;
     } else if (device->DmaLeases == UINT_MAX) {
         WARNING("__DevicePrepareDma: lease count overflow for device %u", deviceId);

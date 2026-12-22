@@ -15,9 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The dependency plan of a platform device: the power domains, supplies,
- * clocks, resets, pin states and PHYs that its firmware node and its parent
- * buses name. Everything here reads the device tree only. No hardware is
- * touched.
+ * clocks, resets and pin states that its firmware node and its parent
+ * buses name, and the GPIO lines that its node and the nodes below it name.
+ * Everything here reads the device tree only. No hardware is touched.
  */
 
 #ifndef __FIRMWARE_DEPENDENCIES_H__
@@ -34,7 +34,14 @@ enum FdtPlatformDependencyKind {
     FdtPlatformClock,
     FdtPlatformReset,
     FdtPlatformPins,
-    FdtPlatformPhy
+    // A GPIO line that the device's driver sets or reads itself
+    // (OSIOCTLREQUEST_GPIO_LINE). The entry only makes the device wait for
+    // the line's GPIO controller and keeps the device a user of it while it
+    // is prepared. Acquiring it changes no hardware. NodeOffset is the GPIO
+    // controller, Arguments holds the line and the flags cell, Consumer is
+    // the node that names the line and Property the "gpios" or "-gpios"
+    // property it is named in.
+    FdtPlatformGpio
 };
 
 /**
@@ -44,7 +51,8 @@ enum FdtPlatformDependencyKind {
  * validated resources that need no runtime callback.
  *
  * Consumer is the node whose property named this requirement. It is the
- * device itself, or a parent bus or linked node such as an Ethernet PHY.
+ * device itself, a parent bus, or for a GPIO line a node below the device,
+ * such as an Ethernet PHY.
  * Property is that property's name, for example "vmmc-supply" or "clocks",
  * or NULL for a pin state. It points into the tree or to a constant string,
  * and stays valid while the caller holds a tree reference. Drivers select their own supplies by this name and their own
@@ -75,8 +83,19 @@ struct FdtPlatformDependencies {
  *
  * The caller must hold a tree reference during this call. Decoding leaves
  * registers and clocks unchanged and takes no references to runtime devices.
- * Assigned-clock programming is unsupported. Every dependency node must exist
- * and be enabled. An empty list means firmware specifies no external dependencies.
+ * "phys", "usb-phy", "phy-handle" and the assigned-clock properties get no
+ * entry: the device's driver handles them or leaves them alone. Every
+ * dependency node must exist and be enabled. An empty list means firmware specifies no external dependencies.
+ *
+ * The GPIO lines come from the "gpios" and "-gpios" properties of the device's
+ * own node and of the enabled nodes below it, down to
+ * DEVICE_FIRMWARE_NODE_MAX_DEPTH levels, the nodes a driver can read
+ * (FdtNodeSetVisit). They come after every other entry. A line is left out
+ * when its controller is the device's node or a node below it, as the device
+ * would wait for itself, and so is a "gpio-hog" node, whose "gpios" names
+ * lines of its parent without a phandle. The reset line of an Ethernet PHY
+ * ("phy-reset-gpios" of the MAC, "reset-gpios" of the PHY) is an entry like
+ * any other line, and the MAC driver pulses it itself.
  *
  * @param tree Parsed tree with a reference held by the caller.
  * @param node Structure offset of the native device.

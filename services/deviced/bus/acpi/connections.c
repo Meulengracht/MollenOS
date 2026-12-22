@@ -36,12 +36,14 @@
  *                     for nothing any more. The job starts without a lock,
  *                     once the enable request of the controller's driver
  *                     has returned, so that driver can answer. It then
- *                     takes the lock of one device and the dependency lock
- *                     while it updates that device, and the route request
- *                     to the GPIO driver (up to 100 ms per pin) runs with
- *                     both held. That relies on the rule of every GPIO
- *                     driver: its handlers never call deviced (contracts/
- *                     gpio.gr), so the request can't wait for these locks.
+ *                     takes the lock of one device while it updates that
+ *                     device. The route request to the GPIO driver (up to
+ *                     100 ms per pin) runs with that lock and the GPIO
+ *                     controller's operation lock held, and without the
+ *                     dependency lock. That relies on the rule of every
+ *                     GPIO driver: its handlers never call deviced
+ *                     (contracts/gpio.gr), so the request can't wait for
+ *                     these locks.
  *   Routes (I8, I10)  A routed pin is the interrupt resource of the GPIO
  *                     controller's device that its driver names. The line
  *                     the kernel gets takes the GSIV of that resource and
@@ -49,14 +51,19 @@
  *                     __RoutedLineFlags. A pin without
  *                     a route gets no line, with one log line (I14). A pin
  *                     that two devices name gets no line for either, as
- *                     its PDC pin can't be shared (__RefuseSharedPins).
+ *                     its PDC pin can't be shared
+ *                     (AcpiConnectionsRefuseSharedPins). A device that names
+ *                     its own pin in several routes keeps the first route,
+ *                     and its later routes for the pin get no line.
  *   The request       OSIOCTLREQUEST_DEVICE_CONNECTIONS answers one
  *                     connection, with the controller's device and driver
- *                     once it is enabled, and the device's _DSM and CLKD
- *                     values.
+ *                     once it is enabled, and the GSIVs of the Interrupt
+ *                     descriptors of _CRS.
  *
- * Locks: the device lock, then the dependency lock, as everywhere in
- * deviced. The job takes the lock of one device at a time.
+ * Locks: the device lock, then the operation lock of a GPIO controller, then
+ * the dependency lock, as everywhere in deviced. The dependency lock is held
+ * only for short sections and never across a request to a driver. The job
+ * takes the lock of one device at a time.
  */
 
 #include <bus/acpi/bus.h>
@@ -110,7 +117,8 @@ __RoutedPinFlags(
 }
 
 // A routed line is never shareable, whatever the pin says: two devices
-// can't share one routed pin (__RefuseSharedPins), so the line has one user.
+// can't share one routed pin, and a device gets one route per pin
+// (AcpiConnectionsRefuseSharedPins), so the line has one user.
 static uint32_t
 __RoutedLineFlags(
     _In_ const struct AcpiConnection* connection)
@@ -278,12 +286,62 @@ __RefusePin(
           pin->ControllerPath, pin->FirstPin, count, owner->Node->Description.Path, other != NULL ? other : "-");
 }
 
+// The number of routes of one device that name a pin.
+static uint32_t
+__RoutesNamingPin(
+    _In_ const struct AcpiBusDevice*  device,
+    _In_ const struct AcpiConnection* pin)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < device->RouteCount; i++) {
+        count += __SamePin(pin, __RouteConnection(device, &device->Routes[i]));
+    }
+    return count;
+}
+
+// The number of devices that name a pin. A device that names the pin in
+// several routes of its own _CRS counts once, as that is still one user of
+// the pin.
+static uint32_t
+__DevicesNamingPin(
+    _In_ const struct AcpiConnection* pin)
+{
+    struct AcpiBusDevice* device;
+    uint32_t              count = 0;
+
+    for (uint32_t i = 0; i < AcpiBusDeviceCount(); i++) {
+        device = AcpiBusDeviceAt(i);
+        if (device == NULL) {
+            continue;
+        }
+        count += __RoutesNamingPin(device, pin) != 0;
+    }
+    return count;
+}
+
+// Tells whether a route of a device names a pin that an earlier route of
+// the same device names already.
+static int
+__NamedEarlier(
+    _In_ const struct AcpiBusDevice* device,
+    _In_ uint32_t                    index)
+{
+    const struct AcpiConnection* pin = __RouteConnection(device, &device->Routes[index]);
+
+    for (uint32_t i = 0; i < index; i++) {
+        if (__SamePin(pin, __RouteConnection(device, &device->Routes[i]))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void
 AcpiConnectionsRefuseSharedPins(void)
 {
-    struct AcpiBusDevice* device;
-    struct AcpiBusDevice* other;
-    uint32_t              names;
+    struct AcpiBusDevice*        device;
+    const struct AcpiConnection* pin;
 
     for (uint32_t i = 0; i < AcpiBusDeviceCount(); i++) {
         device = AcpiBusDeviceAt(i);
@@ -295,17 +353,23 @@ AcpiConnectionsRefuseSharedPins(void)
                 continue;
             }
 
-            // Count the routes of every device that name the same pin.
-            names = 0;
-            for (uint32_t k = 0; k < AcpiBusDeviceCount(); k++) {
-                other = AcpiBusDeviceAt(k);
-                for (uint32_t r = 0; other != NULL && r < other->RouteCount; r++) {
-                    names += __SamePin(__RouteConnection(device, &device->Routes[j]),
-                                       __RouteConnection(other, &other->Routes[r]));
-                }
-            }
-            if (names > 1) {
+            // Two or more devices name the pin: no device gets a line for
+            // it, the repeats of each device included.
+            pin = __RouteConnection(device, &device->Routes[j]);
+            if (__DevicesNamingPin(pin) > 1) {
                 __RefusePin(device, &device->Routes[j]);
+                continue;
+            }
+
+            // Only this device names the pin. Its first route for the pin
+            // keeps it, and the later ones are refused. The pin has one
+            // interrupt line and one configuration. A second route would
+            // connect the same pin again, and its release would cut the line
+            // of the first. Nothing is logged, as the device's own table
+            // names the pin this way.
+            if (__NamedEarlier(device, j)) {
+                device->Routes[j].State = AcpiRouteRefused;
+                device->Routes[j].Status = OS_EEXISTS;
             }
         }
     }
@@ -445,17 +509,8 @@ AcpiConnectionsQuery(
     answer.Index = request->Index;
     answer.ConnectionCount = node->Resources.ConnectionCount;
     answer.InterruptCount = node->Resources.InterruptCount;
-    if (node->HidDescriptorState == AcpiValueRead) {
-        answer.Flags |= DEVICE_CONNECTIONS_HID_DESCRIPTOR;
-        answer.HidDescriptorAddress = node->HidDescriptorAddress;
-    }
     for (uint32_t i = 0; i < node->Resources.InterruptCount && i < DEVICE_CONNECTIONS_MAX_LINES; i++) {
         answer.Gsivs[i] = node->Resources.Interrupts[i].Gsiv;
-    }
-    if (node->I2cClockState == AcpiValueRead) {
-        answer.Flags |= DEVICE_CONNECTIONS_I2C_CLOCKS;
-        answer.I2cClockCount = node->I2cClockCount;
-        memcpy(answer.I2cClocks, node->I2cClocks, node->I2cClockCount * sizeof(struct DeviceI2cClock));
     }
 
     if (request->Index != DEVICE_CONNECTIONS_DEVICE) {
@@ -507,10 +562,9 @@ AcpiConnectionsConnectLine(
         }
     }
 
-    DmDependencyLock();
+    // The request takes the locks it needs and holds none across the wait.
     status = DmGpioInterruptConnectAcpi(connection->ControllerPath, connection->FirstPin,
                                         __RoutedPinFlags(connection), route->Gsiv);
-    DmDependencyUnlock();
     if (status != OS_EOK) {
         // A driver that retries its reservation gets one line.
         if (route->Log == AcpiRouteLogQuiet) {
@@ -532,9 +586,7 @@ AcpiConnectionsDisconnectLine(
     const struct AcpiConnection* connection = __RouteConnection(device, route);
     oserr_t                      status;
 
-    DmDependencyLock();
     status = DmGpioInterruptDisconnectAcpi(connection->ControllerPath, connection->FirstPin);
-    DmDependencyUnlock();
     if (status != OS_EOK && status != OS_ENOTCONNECTED) {
         if (route->Log == AcpiRouteLogQuiet) {
             ERROR("acpi: %s pin 0x%x of %s could not be disconnected (%u)", connection->ControllerPath,
@@ -585,8 +637,8 @@ enum __RouteAnswer {
 
 // Asks the GPIO controller for the route of one pin and records the answer.
 // Only the driver's OS_ENOTSUPPORTED, and a resource the controller's device
-// does not have, refuse the route for good. The dependency lock must be
-// held.
+// does not have, refuse the route for good. Call without the dependency
+// lock: the request to the driver takes the locks it needs.
 static enum __RouteAnswer
 __AskRoute(
     _In_    struct AcpiBusDevice* device,
@@ -595,9 +647,13 @@ __AskRoute(
     const struct AcpiConnection* connection = __RouteConnection(device, route);
     const struct AcpiNode*       controller;
     uint32_t                     resource;
+    int                          waits;
     oserr_t                      status;
 
-    if (DmWaitingForController(connection->ControllerPath, DEVICE_CONTROLLER_GPIO)) {
+    DmDependencyLock();
+    waits = DmWaitingForController(connection->ControllerPath, DEVICE_CONTROLLER_GPIO);
+    DmDependencyUnlock();
+    if (waits) {
         return __RouteNotAsked;
     }
 
@@ -632,7 +688,8 @@ __AskRoute(
 //   acpi: \_SB_.ECKB has its controllers, binding its driver
 // at debug level while it still waits, so the screen shows it. The line of
 // the release goes to the screen too when the device had a line there, and
-// to the serial port only otherwise. The dependency lock must be held.
+// to the serial port only otherwise. Call with the device's lock and without
+// the dependency lock, which the route requests take themselves.
 static int
 __UpdateDevice(
     _InOut_ struct AcpiBusDevice* device)
@@ -668,7 +725,9 @@ __UpdateDevice(
         }
     }
 
+    DmDependencyLock();
     first = __FirstWait(device);
+    DmDependencyUnlock();
     if (first != UINT32_MAX) {
         connection = &device->Node->Resources.Connections[first];
         if (changed) {
@@ -690,11 +749,12 @@ __UpdateDevice(
 }
 
 // The job that releases waiting devices after a controller was enabled.
-// It starts without a lock. Each device is handled under its own lock and
-// the dependency lock, and the route requests to the GPIO driver run with
-// both held, which is safe because a GPIO driver's handlers never call
-// deviced. Binding starts after both are given back, as it may start the
-// driver. Two jobs may run at once: each device is updated under its lock,
+// It starts without a lock. Each device is handled under its own lock. The
+// route requests to the GPIO driver run with that lock and the operation
+// lock of the GPIO controller, and the dependency lock is taken only for
+// short checks. That is safe because a GPIO driver's handlers never call
+// deviced. Binding starts after the device's lock is given back, as it may
+// start the driver. Two jobs may run at once: each device is updated under its lock,
 // and a device that one job released is passed by the other.
 static void
 __ReleaseWaiting(
@@ -719,9 +779,7 @@ __ReleaseWaiting(
             usched_mtx_unlock(&device->Lock);
             continue;
         }
-        DmDependencyLock();
         waits = __UpdateDevice(device);
-        DmDependencyUnlock();
         if (!waits) {
             device->Binding = AcpiBusBindingAllowed;
         }

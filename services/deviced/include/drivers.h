@@ -176,8 +176,8 @@ DmDriverAnyMatches(
  * The endpoint is the one a device record holds for its assigned driver
  * (DmDeviceGetDriver). Only drivers that reported their endpoint are found.
  * Takes only a lock that is never held while another lock is taken, so it may
- * be called with the DMA lock and a bus lock held. The manifest of a started
- * driver never changes, so the copy stays correct.
+ * be called with a bus lock and the dependency lock held. The manifest of a
+ * started driver never changes, so the copy stays correct.
  *
  * @param driverHandle Service endpoint of the driver.
  * @param manifest Receives the copy. Unchanged on failure.
@@ -202,5 +202,13 @@ DmDriversInitialize(void);
  */
 struct ctt_driver_client_events;
 extern const struct ctt_driver_client_events g_dmDriverEvents;
+
+/**
+ * The events processd sends to deviced: the exit of a driver process.
+ * ServiceInitialize registers the table on deviced's client, which is the
+ * client that spawns the drivers.
+ */
+struct sys_process_client_events;
+extern const struct sys_process_client_events g_dmProcessEvents;
 
 #endif //!__DEVICED_DRIVERS_H__

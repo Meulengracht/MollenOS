@@ -25,8 +25,9 @@
 /**
  * @brief Handle OSIOCTLREQUEST_DISPLAY_STOP_FIRMWARE: tell the platform
  * firmware to stop driving the display, for the driver of a display scaler.
- * The dependency lock must be held, as the request goes to the firmware
- * driver through the controller layer.
+ * Call with the device busy, and without Bus->Lock and the dependency lock.
+ * The request goes to the firmware driver through the controller layer
+ * (DmFirmwareStopDisplay), which takes the locks it needs itself.
  *
  * @param entry Device that asks. Only a scaler may ask.
  * @param principal Verified process identity, already checked as the device's driver.

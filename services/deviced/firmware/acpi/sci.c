@@ -25,6 +25,13 @@
  * handler is written to run at interrupt level next to the interpreter. It
  * only takes ACPICA's GPE and hardware locks and queues GPE methods with
  * AcpiOsExecute, which still run on the AML thread.
+ *
+ * AcpiSciPrepare runs on the startup job, on the main unit of deviced,
+ * before the AML thread exists. It only reads the FADT, which the table step
+ * has parsed. So the ports of the event blocks are acquired as the port
+ * window rule below asks. The SCI event and its I/O set are created on the
+ * main unit too: libc's table of descriptors has no lock, so the AML thread
+ * never creates, closes or looks up a libc descriptor.
  */
 
 #include <ddk/interrupts/interrupt.h>
@@ -289,6 +296,29 @@ __AddBlock(
  * @brief Registers and acquires the window of every block, then reads the
  * enable values that firmware left into Shadow. No fast handler runs yet.
  *
+ * The port window rule of deviced. On x86 the kernel keeps one map of the
+ * I/O ports a process may use. Acquiring a window updates that map and the
+ * map of the processor that acquires it, and every other processor loads
+ * the map only when it switches to a thread of deviced. The kernel also
+ * copies a stale map in when a port access faults and runs the access again
+ * (kernel/arch/x86/interrupts/tss.c). deviced still keeps to this rule,
+ * so it never depends on that fault:
+ *
+ *   A port window is acquired either by the execution unit that uses it, or
+ *   while the other unit that will use it is asleep in the kernel. A unit
+ *   reloads the port map only when its thread is switched in.
+ *
+ * deviced has two units: the main unit (every job but one) and the AML
+ * thread (namespace.c). These windows are used by both: by the SCI job on
+ * the main unit and by AML through AcpiSciPortAccess. They are acquired on
+ * the main unit before the AML thread is created, so its kernel thread
+ * loads the map with them when it first runs. The SCI job on the main unit
+ * touches no other port: ACPICA's SCI handler reads and writes only the PM1
+ * and GPE registers of these blocks (deviced installs no GPE block devices
+ * and no SCI handlers of its own), and the other port windows of AML are
+ * acquired and used on the AML thread (osvaliuxf.c). The ports of the
+ * legacy PCI host follow the rule through pci-config.c.
+ *
  * @param windowCount Receives the number of windows registered and acquired,
  *                    also on failure, for __ReleaseWindows.
  * @return OS_EOK, or the error of the registration (logged).
@@ -431,9 +461,10 @@ failure:
 oserr_t
 AcpiSciPrepare(void)
 {
-    uint32_t windows = 0;
-    oserr_t  status;
-    int      result;
+    struct usched_job_parameters parameters;
+    uint32_t                     windows = 0;
+    oserr_t                      status;
+    int                          result;
 
     if (g_sci.State != __SciNotPrepared) {
         return g_sci.State == __SciReady ? OS_EOK : OS_ENOTSUPPORTED;
@@ -495,14 +526,19 @@ AcpiSciPrepare(void)
     }
 
     // The state must be Ready before the job runs: from here ACPICA's port
-    // accesses to the blocks go through the protocol.
+    // accesses to the blocks go through the protocol. The SCI job runs
+    // ACPICA's SCI handler, so it gets the stack of the jobs that run ACPICA
+    // (ACPI_JOB_STACK_BYTES). It stays on the main unit.
     g_sci.JobState = __SciJobWaiting;
     g_sci.State = __SciReady;
-    g_sci.Job = usched_job_queue(__SciJob, NULL);
+    usched_job_parameters_init(&parameters);
+    parameters.stack_size = ACPI_JOB_STACK_BYTES;
+    g_sci.Job = usched_job_queue3(__SciJob, NULL, &parameters);
     if (g_sci.Job == UUID_INVALID) {
         // The interrupt stays: the fast handler keeps the line quiet by
         // masking, and the blocks must keep going through the protocol.
-        ERROR("acpi: SCI: starting the SCI job failed, ACPI events stay masked");
+        ERROR("acpi: SCI: starting the SCI job with a %u KiB stack failed, ACPI events stay masked",
+              ACPI_JOB_STACK_BYTES / 1024U);
         g_sci.JobState = __SciJobStopped;
         return OS_EOK;
     }

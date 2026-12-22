@@ -14,9 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * RP1 children that wait for a dependency owner, or for the GPIO controller
- * of a PHY reset line, before they are given to a driver. See waiting.c. For
- * the files in bus/rp1 only.
+ * RP1 children that wait for a dependency owner before they are given to a
+ * driver. See waiting.c. For the files in bus/rp1 only.
  */
 
 #ifndef __DEVICED_RP1_WAITING_H__
@@ -29,32 +28,12 @@ struct Rp1Bus;
 struct Rp1Child;
 
 /**
- * @brief Decide whether a child must wait before it is given to its driver.
- * A child waits while a dependency of its plan has no owner
- * (DmConsumerWaitingCheck), and the Ethernet MAC also while the GPIO
- * controller of its PHY reset line is not working (DmPhyResetWaits). The
- * plan holds no entry for that line, but the first PHY reset of the MAC's
- * driver would fail without it. A reset line that does not decode makes no
- * child wait. The PHY reset request reports the error. Needs the dependency
- * lock as well as the bus lock.
- *
- * @param child Published or about to be published child.
- * @param log   DmWaitingLogNone, or the level of one line that names what
- *              the child waits for.
- * @return Nonzero when the child must wait.
- */
-int
-Rp1WaitingCheck(
-    _In_ struct Rp1Child*  child,
-    _In_ enum DmWaitingLog log);
-
-/**
  * @brief Hand the waiting children of a bus to their drivers once nothing is
  * missing. Queues a job per child that enables driver binding, then sets the
  * child's Binding to Rp1ChildBindingAllowed. Binding cannot run here, because
- * the caller holds the bus lock and the DMA lock, and binding takes the DMA
- * and registry locks and may start the driver. A child whose job could not be
- * queued keeps waiting, and the next call tries again.
+ * the caller holds the bus lock and the dependency lock. Binding takes the
+ * DMA and registry locks and may start the driver. A child whose job could
+ * not be queued keeps waiting, and the next call tries again.
  * Needs the dependency lock as well as the bus lock.
  *
  * @param bus Bus whose waiting children are checked.
@@ -64,8 +43,11 @@ Rp1WaitingRelease(
     _In_ struct Rp1Bus* bus);
 
 /**
- * @brief Cross-bus listener callback that locks bus->Lock and the dependency
- * lock before calling Rp1WaitingRelease. Skips buses that are shutting down.
+ * @brief Lock bus->Lock and the dependency lock, then call
+ * Rp1WaitingRelease. Skips a bus that is shutting down. Used as the
+ * cross-bus listener callback of the bus and as the ReleaseWaiting entry of
+ * its request rules, after a controller enable of one of its own children.
+ * Takes both locks itself, so the caller holds neither.
  */
 void
 Rp1WaitingReleaseCallback(

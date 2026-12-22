@@ -61,6 +61,16 @@ DmConsumerPlanCollect(
     consumer->Plan = NULL;
     consumer->PlanCount = 0;
     consumer->PlanStatus = status;
+
+    // Walking the nodes below the device for its GPIO lines takes memory. A
+    // failed allocation says nothing about the firmware tree, so it fails
+    // the collection the way a failed store of the entries does.
+    if (status == OS_EOOM) {
+        ERROR("DmConsumerPlanCollect: node %u plan could not be decoded for lack of memory (%u)",
+              consumer->Node, status);
+        return OS_EOOM;
+    }
+
     if (status != OS_EOK) {
         TRACE("DmConsumerPlanCollect: node %u has a plan that does not decode (%u)",
               consumer->Node, status);

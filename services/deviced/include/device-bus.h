@@ -174,6 +174,34 @@ typedef struct DmDeviceBusOperations {
      */
     void (*ReleaseDma)(
         _In_ void* context);
+
+    /**
+     * @brief Undoes what the driver of a device left behind when its process
+     * has ended (DmDeviceDriverLost in core/devices.c). The device stays
+     * registered and keeps its resources and I/O handles. Only what the
+     * driver set up is undone: the
+     * preparation (clocks, supplies, resets, power domains, pin states), the
+     * supply choices, the controller record, interrupt
+     * leases and sources, bus mastering and the memory and I/O decoding of the
+     * device, message interrupts and register windows, as far as the bus keeps
+     * them. The kernel has already released the interrupt groups of the dead
+     * process, so a release that answers that the interrupt is gone counts as
+     * done.
+     *
+     * Called once per device, by the job that handles the driver's exit, after
+     * every request of the driver has returned and its DMA lease is released.
+     * No new request of the device is accepted meanwhile. No core lock, no bus
+     * lock and no dependency lock is held by the caller, so the bus takes its
+     * own locks and may wait for its device to be idle and call controller
+     * drivers. The device manager keeps context alive for the call.
+     *
+     * It cannot fail the cleanup: it logs each thing it could not release and
+     * goes on with the next one. NULL means the bus keeps nothing per driver.
+     *
+     * @param context Bus-specific state of the device.
+     */
+    void (*DriverLost)(
+        _In_ void* context);
 } DmDeviceBusOperations_t;
 
 typedef struct DmDeviceBus {

@@ -20,8 +20,11 @@
  * and sorts a request to its handler: the resources and the stage are
  * answered here, the interrupt requests in interrupts.c, the connections and
  * the controller requests in connections.c. Everything is answered from what
- * the walk kept from _CRS. Other requests are not supported. The DMA
- * description is the route bus.c worked out (dma.c).
+ * the walk kept from _CRS. The one exception is an evaluation of an object
+ * of the device (__AcpiEvaluate), which waits for the AML thread without
+ * the device lock. Other requests are not supported. The DMA
+ * description is the route bus.c worked out (dma.c). __AcpiDriverLost undoes
+ * what a driver left behind when its process ended.
  *
  * The devices of the bus are never removed, as deviced does not handle
  * namespace changes yet (stage B5). So a reference needs no counting.
@@ -29,7 +32,10 @@
 
 #include <bus/acpi/device.h>
 #include <core/io.h>
+#include <firmware/acpi/evaluate.h>
 #include <ddk/utils.h>
+#include <dependency/controller/controller.h>
+#include <dependency/owners.h>
 #include <devices.h>
 #include <stdlib.h>
 #include <string.h>
@@ -312,8 +318,8 @@ __AcpiSetStage(
         return OS_EBUSY;
     }
 
-    // A stopped driver gives its register windows back. A driver that dies
-    // leaves them registered, and the next driver of the device reuses them.
+    // A stopped driver gives its register windows back. When the process of
+    // the driver ends, __AcpiDriverLost removes them.
     if (stage == DeviceStop) {
         status = __RemoveWindows(device);
         if (status != OS_EOK) {
@@ -330,7 +336,68 @@ __AcpiSetStage(
     return OS_EOK;
 }
 
-// Runs a device request under the device lock.
+/**
+ * @brief OSIOCTLREQUEST_ACPI_EVALUATE: evaluates one object of the device
+ * for its driver (ddk/devices/acpi-evaluate.h).
+ *
+ * The wait for the AML thread can last up to its deadline, and an address
+ * space handler that a later stage adds (GPIO, for example) may send a
+ * request to the bus from inside the method. So the device lock is only
+ * held to mark the evaluation as running and to clear the mark, never
+ * during the wait. What the evaluation reads of the device, the handle and
+ * the path of its node, does not change after the walk. The mark lets one
+ * evaluation per device run at a time. It is cleared when the wait ends,
+ * also when the deadline passed, so a later request queues behind the one
+ * the AML thread still runs.
+ *
+ * @param device The device. The device manager only passes requests of the
+ *               driver bound to it.
+ * @param buffer A struct DeviceAcpiEvaluateRequest, answered in place.
+ * @param length The size of the buffer.
+ * @return OS_EOK, OS_EINVALPARAMS for a bad buffer, OS_EBUSY while another
+ *         evaluation of the device runs, or the error of the check or of
+ *         the evaluation (firmware/acpi/evaluate.h).
+ */
+static oserr_t
+__AcpiEvaluate(
+    _InOut_ struct AcpiBusDevice* device,
+    _InOut_ void*                 buffer,
+    _In_    size_t                length)
+{
+    const char* path = device->Node->Description.Path;
+    oserr_t     status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceAcpiEvaluateRequest)) {
+        ERROR("acpi: %s got an evaluation buffer %p of length %zu", path, buffer, length);
+        return OS_EINVALPARAMS;
+    }
+
+    // Logs its own refusal.
+    status = AcpiEvaluateCheckRequest(path, buffer);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    usched_mtx_lock(&device->Lock);
+    if (device->Evaluation == AcpiBusEvaluationRunning) {
+        usched_mtx_unlock(&device->Lock);
+        WARNING("acpi: %s already runs an evaluation for its driver (%u)", path, OS_EBUSY);
+        return OS_EBUSY;
+    }
+    device->Evaluation = AcpiBusEvaluationRunning;
+    usched_mtx_unlock(&device->Lock);
+
+    // The AML thread logs a failure with its reason.
+    status = AcpiNamespaceEvaluate(device->Node->Handle, path, buffer);
+
+    usched_mtx_lock(&device->Lock);
+    device->Evaluation = AcpiBusEvaluationIdle;
+    usched_mtx_unlock(&device->Lock);
+    return status;
+}
+
+// Runs a device request under the device lock. An evaluation runs without
+// it (__AcpiEvaluate).
 static oserr_t
 __AcpiControl(
     _In_    void*               context,
@@ -341,6 +408,10 @@ __AcpiControl(
 {
     struct AcpiBusDevice* device = context;
     oserr_t               status;
+
+    if (request == OSIOCTLREQUEST_ACPI_EVALUATE) {
+        return __AcpiEvaluate(device, buffer, length);
+    }
 
     usched_mtx_lock(&device->Lock);
     switch (request) {
@@ -404,10 +475,52 @@ __AcpiPrepareDma(
     return status;
 }
 
+// DriverLost: the process of the device's driver has ended. Undoes what that
+// driver set up, and leaves the device published with the I/O space of its
+// _CRS ranges for its next driver.
+// Steps:
+// 1. End its controller record, so no more requests go to the ended driver.
+// 2. Release its interrupt lines and disconnect the GpioInt pins they used
+//    (AcpiInterruptsRelease). The kernel has already removed the interrupt
+//    groups of the ended process.
+// 3. Remove the register windows of the driver's manifest.
+// 4. Move the device back to the stopped stage. The bus switches nothing
+//    for a stage, so this only records that no driver prepared it.
+// Everything runs under the device lock, as a request does. A step that
+// fails is logged, and the next step still runs.
+static void
+__AcpiDriverLost(
+    _In_ void* context)
+{
+    struct AcpiBusDevice* device = context;
+    oserr_t               status;
+
+    usched_mtx_lock(&device->Lock);
+    DmDependencyLock();
+    DmControllerEnd(&device->Consumer);
+    DmDependencyUnlock();
+
+    AcpiInterruptsRelease(device);
+
+    // The driver can no longer use its mappings of the windows.
+    // __RemoveWindows logs its own failure, and the windows then stay
+    // recorded. A next driver with the same manifest uses them again, and
+    // one with another manifest removes them first.
+    status = __RemoveWindows(device);
+    if (status != OS_EOK) {
+        ERROR("acpi: %s keeps the register windows of its ended driver (%u)", device->Node->Description.Path,
+              status);
+    }
+
+    device->Stage = AcpiBusStageStopped;
+    usched_mtx_unlock(&device->Lock);
+}
+
 const DmDeviceBusOperations_t g_acpiDeviceOperations = {
     .AddReference = __AcpiAddReference,
     .Release = __AcpiRelease,
     .Control = __AcpiControl,
     .DescribeDma = __AcpiDescribeDma,
-    .PrepareDma = __AcpiPrepareDma
+    .PrepareDma = __AcpiPrepareDma,
+    .DriverLost = __AcpiDriverLost
 };

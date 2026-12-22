@@ -613,6 +613,54 @@ done:
 }
 
 oserr_t
+DmDmaForgetDriver(
+    _In_ uuid_t   device,
+    _In_ uint64_t principal)
+{
+    DmDmaAttachment_t* entry;
+    oserr_t            status;
+
+    usched_mtx_lock(&g_dmDmaLock);
+
+    // The kernel queues the idle event of the binding when the dead process's
+    // handle is gone. Reading it here releases the lease through
+    // __ReleaseIdleLeases, as the recovery job would within a second.
+    entry = __FindDmaDevice(device);
+    if (entry != NULL && entry->Binding.Lease != NULL) {
+        status = DmDmaDrainEventsLocked();
+        if (status != OS_EOK) {
+            usched_mtx_unlock(&g_dmDmaLock);
+            return status;
+        }
+    }
+
+    if (entry == NULL) {
+        usched_mtx_unlock(&g_dmDmaLock);
+        return OS_EOK;
+    }
+
+    // A driver that ended with DMA open makes the kernel ask for a stop of
+    // the whole host. A host whose bus cannot stop its hardware keeps its bus
+    // guards, the lease included, until its devices are removed, so waiting
+    // cannot help then.
+    if (entry->Binding.Lease != NULL) {
+        status = entry->Host != NULL && entry->Host->State == DmDmaHostStopUnsupported ?
+            OS_ENOTSUPPORTED : OS_EBUSY;
+        usched_mtx_unlock(&g_dmDmaLock);
+        return status;
+    }
+
+    if (entry->Binding.Principal == principal) {
+        entry->Binding.Principal = 0;
+        entry->Binding.RequestId = 0;
+        entry->Binding.Result = (OSDmaBindingResult_t) { 0 };
+        entry->Binding.Idle = false;
+    }
+    usched_mtx_unlock(&g_dmDmaLock);
+    return OS_EOK;
+}
+
+oserr_t
 DmDmaCheckAssignmentLocked(
     _In_ uuid_t   device,
     _In_ uint64_t principal)
@@ -650,34 +698,16 @@ __DmaHostCanStart(
 oserr_t
 DmDmaCheckControlLocked(
     _In_ uuid_t   device,
-    _In_ uint64_t principal,
-    _In_ bool     enableDma)
+    _In_ uint64_t principal)
 {
-    DmDevice_t*           registered;
     DmDmaAttachment_t*    entry;
     OSDmaBindParameters_t request;
     OSDmaBindingResult_t  result;
     oserr_t               status;
 
-    usched_mtx_lock(&g_dmDevicesLock);
-    registered = DmDeviceFindLocked(device);
-    if (registered == NULL) {
-        usched_mtx_unlock(&g_dmDevicesLock);
-        return OS_ENOENT;
-    }
-    if (registered->State == DmDeviceRemoving) {
-        usched_mtx_unlock(&g_dmDevicesLock);
-        return OS_EBUSY;
-    }
-
-    if (principal == 0 || registered->DriverId == UUID_INVALID || registered->DriverPrincipal != principal) {
-        usched_mtx_unlock(&g_dmDevicesLock);
-        return OS_EPERMISSIONS;
-    }
-    usched_mtx_unlock(&g_dmDevicesLock);
-    
-    if (!enableDma) {
-        return OS_EOK;
+    status = DmDeviceCheckDriver(device, principal);
+    if (status != OS_EOK) {
+        return status;
     }
 
     entry = __FindDmaDevice(device);
@@ -793,7 +823,7 @@ DmDmaBind(
     }
 
     usched_mtx_lock(&g_dmDmaLock);
-    status = DmDmaCheckControlLocked(device, principal, false);
+    status = DmDeviceCheckDriver(device, principal);
     if (status != OS_EOK) {
         WARNING("DmDmaBind: device %u caller %llu is not assigned: %u",
                 device, (unsigned long long)principal, status);

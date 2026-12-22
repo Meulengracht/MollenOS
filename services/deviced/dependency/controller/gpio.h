@@ -23,8 +23,15 @@
  * for that node. Values are wire levels, 0 or 1. Callers apply the active-low
  * flag from the firmware reference themselves.
  *
- * Every function must be called with the dependency lock held. That is the
- * normal case, because dependency owner callbacks already run under it. The
+ * Locks: DmGpioIsReady, DmGpioAddUser and DmGpioRemoveUser need the
+ * dependency lock. The functions that send a request to the driver
+ * (DmGpioSetDirection, DmGpioSetValue, DmGpioGetValue and the ACPI ones)
+ * must be called without it and without a bus lock: they take the
+ * dependency lock to find the controller and give it back, then hold the
+ * controller's operation lock for the request (controller/record.h). The
+ * caller of DmGpioSetDirection, DmGpioSetValue or DmGpioGetValue must be a
+ * GPIO user of the controller (DmGpioAddUser), which keeps the controller's
+ * record while the request is out. The ACPI requests count themselves. A
  * driver call waits up to DM_CONTROLLER_CALL_DEADLINE_MS.
  */
 

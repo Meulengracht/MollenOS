@@ -357,8 +357,12 @@ __PreparePowerOff(void)
 #ifdef __OSCONFIG_ACPI_SUPPORT
     oserr_t oserr;
 
+    // A _PTS that outlasts its deadline keeps running on the AML thread.
+    // The power-off goes on without waiting for it.
     oserr = AcpiNamespacePowerOffPrepare();
-    if (oserr != OS_EOK) {
+    if (oserr == OS_ETIMEOUT) {
+        ERROR("DmShutdown: _PTS did not finish in time, the power-off goes on without it");
+    } else if (oserr != OS_EOK) {
         ERROR("DmShutdown: preparing the ACPI power-off failed: %u", oserr);
     }
     return oserr;

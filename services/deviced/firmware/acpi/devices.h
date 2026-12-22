@@ -91,32 +91,16 @@ enum AcpiNodeCoherency {
 };
 
 /**
- * Whether the walk read a value that only some devices have: the HID
- * descriptor register of a HID over I2C device (_DSM) or the bus speed
- * table of a Qualcomm I2C controller (CLKD), stage N3 of
- * docs/acpi-input-design.md (I7, I11).
- */
-enum AcpiValueState {
-    // The device is not of the kind that has the value. Nothing was run.
-    AcpiValueNotRead,
-    // The value was read and is kept.
-    AcpiValueRead,
-    // The device has no such object.
-    AcpiValueMissing,
-    // The object failed or its answer has the wrong form. The walk logged
-    // one warning.
-    AcpiValueFailed
-};
-
-/**
  * @brief One device of the namespace, as the walk found it.
  * Description holds the identity in the form it is published in. Its Base is
  * zero apart from Length. Ids is empty (IdLength 0) without a _HID, and Path
  * is empty for AcpiNodeRefused when the path does not fit.
  * Parent is the index of the nearest device above it in the namespace, and
  * Owner the index of the nearest device above it that has a _HID. Both are
- * ACPI_NODE_NONE at the top. Handle is the ACPICA handle (ACPI_HANDLE), for
- * requests on the AML thread in later stages. Nothing else may use it.
+ * ACPI_NODE_NONE at the top. Handle is the ACPICA handle (ACPI_HANDLE). Only
+ * the evaluation of an object of the device for its driver uses it, on the
+ * AML thread (evaluate.h), after checking that Description.Path still names
+ * it.
  * Resources is read during the walk and does not change afterwards, so the
  * bus may read it from any thread. Coherency and HasDmaObject are read for
  * every device whose _STA does not hide its children, so its children can
@@ -146,16 +130,6 @@ struct AcpiNode {
     // Set when the device or a device above it has _DMA, which limits the
     // addresses its DMA may use. The bus does not support it (stage B3).
     int                    HasDmaObject;
-    // The HID descriptor register from the HID over I2C _DSM, read for a
-    // published device that lists PNP0C50 or ACPI0C50 (I7). Valid when
-    // HidDescriptorState is AcpiValueRead.
-    enum AcpiValueState    HidDescriptorState;
-    uint32_t               HidDescriptorAddress;
-    // The rows of CLKD, read for a published device that lists QCOM0F10
-    // (I11). Valid when I2cClockState is AcpiValueRead.
-    enum AcpiValueState    I2cClockState;
-    uint32_t               I2cClockCount;
-    struct DeviceI2cClock  I2cClocks[DEVICE_CONNECTIONS_MAX_I2C_CLOCKS];
 };
 
 /**
@@ -171,13 +145,16 @@ struct AcpiNodeList {
 
 /**
  * @brief Walks the namespace on the AML thread and lists every device with
- * the role the bus gives it. Waits for the answer.
+ * the role the bus gives it. Waits for the answer, at most until the
+ * deadline of the device list (namespace.c).
  *
  * @param list Receives the list. Must be zero-initialized. Release it with
  *             AcpiNodeListDestroy, also after a failure.
  * @return OS_EOK. OS_ENOENT when the system has no namespace (no ACPI
- *         tables). OS_EOOM when the list could not grow. The error of the
- *         namespace step when it failed. Every error is logged.
+ *         tables). OS_EOOM when the list could not grow. OS_ETIMEOUT when
+ *         the walk did not finish before the deadline. The list is then left
+ *         empty. The error of the namespace step when it failed. Every error
+ *         is logged.
  */
 __EXTERN oserr_t
 AcpiNamespaceListDevices(

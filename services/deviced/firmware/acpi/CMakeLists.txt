@@ -3,6 +3,7 @@
 # table manager, and namespace.c loads the namespace on the AML thread.
 add_library(deviced-acpi STATIC
     devices.c
+    evaluate.c
     events.c
     namespace.c
     osl.c

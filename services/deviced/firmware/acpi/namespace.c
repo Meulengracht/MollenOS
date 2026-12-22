@@ -16,26 +16,81 @@
  *
  * The AML thread and the namespace setup in deviced. See namespace.h.
  *
- * The AML thread is a C11 thread (a job of the userspace scheduler on Vali).
- * It owns two queues, both guarded by one lock and one condition variable:
- *   requests  from other jobs. The caller waits until its request is done.
+ * The AML thread is a detached job of the userspace scheduler: it runs on an
+ * execution unit of its own (a kernel thread), so a method that spins in
+ * AcpiOsStall or waits for a long time holds up only this thread, not the
+ * jobs of deviced on the main unit. It owns two queues, both guarded by one
+ * lock and one condition variable:
+ *   requests  from other jobs. The caller waits until its request is done,
+ *             or until the deadline of its kind of request has passed.
  *   work      from ACPICA itself (AcpiOsExecute), run between requests.
  * The thread is started by the first AcpiNamespaceStart and runs for the
  * lifetime of deviced.
+ *
+ * A request lives on the heap and holds its input and its result. A caller
+ * whose deadline passes stops waiting: it frees a request that has not
+ * started, and marks a running one abandoned, which the AML thread frees
+ * when it finishes it. So the AML thread never writes to memory of a caller
+ * that gave up.
  */
 
 #include <firmware/acpi/acpica.h>
 #include <firmware/acpi/devices.h>
+#include <firmware/acpi/evaluate.h>
 #include <firmware/acpi/events.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/pci.h>
 #include <firmware/acpi/sci.h>
 #include <firmware/acpi/sleep.h>
 #include <firmware/acpi/tables.h>
+#include <errno.h>
 #include <os/syslog.h>
+#include <os/usched/job.h>
+#include <os/usched/usched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
+#include <time.h>
+
+// How long a caller waits for each kind of request before it gives up with
+// OS_ETIMEOUT. ACPICA ends a While loop of AML by itself after 30 seconds
+// (ACPI_MAX_LOOP_TIMEOUT). A method can also wait without a time limit, on
+// an AML mutex or event or in an operation region access, and only these
+// deadlines end that wait for the caller.
+//   Namespace load  runs _INI and _REG of every device, _OSC, the PCI links
+//                   and the scan of the PCI roots. 120 seconds are four times
+//                   ACPICA's loop limit, so the setup still finishes when a
+//                   few loops run into that limit. Firmware that needs longer
+//                   can't be used.
+//   PCI query       runs a few short methods (_PRT, or _CRS of a root or of a
+//                   link device). It normally takes milliseconds.
+//   Device list     runs _STA and reads the identity of every device of the
+//                   namespace, and _CRS of some. A laptop has
+//                   hundreds of devices, many behind the embedded controller.
+//   Power-off       runs _PTS and turns the GPEs off, after every driver has
+//   preparation     stopped. The power-off goes on without it, so it gets
+//                   only a few seconds.
+//   Evaluation      runs one object of a device for its driver (evaluate.c).
+//                   A driver's _DSM or vendor method is short. The time
+//                   counts from when the request was queued, so it also
+//                   covers a wait behind an earlier request.
+// The host tests build this file with shorter deadlines, so these can be
+// replaced at build time.
+#ifndef __AML_LOAD_DEADLINE_MS
+#define __AML_LOAD_DEADLINE_MS 120000U
+#endif
+#ifndef __AML_PCI_QUERY_DEADLINE_MS
+#define __AML_PCI_QUERY_DEADLINE_MS 10000U
+#endif
+#ifndef __AML_DEVICE_LIST_DEADLINE_MS
+#define __AML_DEVICE_LIST_DEADLINE_MS 30000U
+#endif
+#ifndef __AML_POWER_OFF_DEADLINE_MS
+#define __AML_POWER_OFF_DEADLINE_MS 5000U
+#endif
+#ifndef __AML_EVALUATE_DEADLINE_MS
+#define __AML_EVALUATE_DEADLINE_MS 5000U
+#endif
 
 /**
  * What a request asks the AML thread to do.
@@ -48,30 +103,69 @@ enum __AmlOperation {
     // List the namespace devices for the ACPI device bus (AcpiDevicesCollect).
     __AmlOperationListDevices,
     // Run _PTS and turn the ACPI events off before S5 (AcpiSleepPowerOffPrepare).
-    __AmlOperationPowerOffPrepare
+    __AmlOperationPowerOffPrepare,
+    // Evaluate one object of a device for its driver (AcpiEvaluateRun).
+    __AmlOperationEvaluate
 };
 
 /**
- * Where a request is. The caller waits until it is done.
+ * The name of each kind of request for the log, and how long its caller
+ * waits for it (see the deadlines above).
+ */
+struct __AmlRequestKind {
+    const char* Name;
+    uint32_t    DeadlineMs;
+};
+
+static const struct __AmlRequestKind g_requestKinds[] = {
+    [__AmlOperationLoadNamespace]   = { "namespace load", __AML_LOAD_DEADLINE_MS },
+    [__AmlOperationPciQuery]        = { "PCI query", __AML_PCI_QUERY_DEADLINE_MS },
+    [__AmlOperationListDevices]     = { "device list", __AML_DEVICE_LIST_DEADLINE_MS },
+    [__AmlOperationPowerOffPrepare] = { "power-off preparation", __AML_POWER_OFF_DEADLINE_MS },
+    [__AmlOperationEvaluate]        = { "evaluation", __AML_EVALUATE_DEADLINE_MS }
+};
+
+/**
+ * Where a request is. The lock of the AML thread guards it.
+ *   Queued     On the request queue. A caller that gives up takes it off
+ *              the queue and frees it, so it never runs.
+ *   Running    The AML thread runs it.
+ *   Done       The AML thread finished it. The caller takes the result and
+ *              frees the request.
+ *   Abandoned  The caller gave up while it ran. The AML thread frees it,
+ *              with its result, when it finishes it.
  */
 enum __AmlRequestState {
     __AmlRequestQueued,
-    __AmlRequestDone
+    __AmlRequestRunning,
+    __AmlRequestDone,
+    __AmlRequestAbandoned
 };
 
 /**
- * One request to the AML thread. The caller fills Operation and the input,
- * queues it and waits until State is done, then reads Status and the output.
- * The request lives on the caller's stack.
+ * One request to the AML thread. It lives on the heap and holds a copy of
+ * the input and the result, so the AML thread never reads or writes memory
+ * of the caller. The caller copies the result out under the lock once State
+ * is done.
+ *   SciStatus  Input of the namespace load: what AcpiSciPrepare answered.
+ *   PciQuery   Input of the PCI query. PciResult is its result.
+ *   Devices    Result of the device list. The caller takes the nodes over.
+ *   Evaluation Input and result of an evaluation. The caller takes the
+ *              result only when Status is OS_EOK.
+ *   Started    When the AML thread took the request, on the monotonic clock.
+ *              Only used for the log.
  */
 struct __AmlRequest {
-    enum __AmlOperation        Operation;
-    const struct AcpiPciQuery* PciQuery;
-    union AcpiPciResult*       PciResult;
-    struct AcpiNodeList*       Devices;
-    oserr_t                    Status;
-    enum __AmlRequestState     State;
-    struct __AmlRequest*       Next;
+    enum __AmlOperation    Operation;
+    oserr_t                SciStatus;
+    struct AcpiPciQuery    PciQuery;
+    union AcpiPciResult    PciResult;
+    struct AcpiNodeList    Devices;
+    struct AcpiEvaluation  Evaluation;
+    oserr_t                Status;
+    enum __AmlRequestState State;
+    struct timespec        Started;
+    struct __AmlRequest*   Next;
 };
 
 /**
@@ -87,6 +181,18 @@ enum __AmlThreadState {
     __AmlThreadNotStarted,
     __AmlThreadRunning,
     __AmlThreadFailed
+};
+
+/**
+ * What became of the namespace load request. Abandoned means its caller
+ * gave up while the AML thread still ran it. The namespace is failed then,
+ * and pci-config.c refuses PCI configuration access from AML (see
+ * AcpiNamespaceLoadAbandoned).
+ */
+enum __AmlLoadState {
+    __AmlLoadNotFinished,
+    __AmlLoadFinished,
+    __AmlLoadAbandoned
 };
 
 enum __NamespaceState {
@@ -106,9 +212,12 @@ struct __MethodFailures {
     uint32_t Other;
 };
 
+// Job is the job ID of the AML thread. It is stored under Lock, which the
+// thread takes before it does anything, so the thread never reads it before
+// it is set. Lock also guards the queues, WorkRunning and Load.
 static struct {
     enum __AmlThreadState State;
-    thrd_t                Thread;
+    uuid_t                Job;
     mtx_t                 Lock;
     cnd_t                 Signal;
     struct __AmlRequest*  RequestHead;
@@ -116,7 +225,8 @@ static struct {
     struct __AmlWork*     WorkHead;
     struct __AmlWork*     WorkTail;
     uint32_t              WorkRunning;
-} g_aml = { .State = __AmlThreadNotStarted };
+    enum __AmlLoadState   Load;
+} g_aml = { .State = __AmlThreadNotStarted, .Job = UUID_INVALID, .Load = __AmlLoadNotFinished };
 
 static enum __NamespaceState   g_namespaceState = __NamespaceNotLoaded;
 static oserr_t                 g_namespaceFailure = OS_EOK;
@@ -236,8 +346,10 @@ __LogSummary(void)
  *
  * 2. PCI configuration access from the MCFG and the SystemMemory handler,
  *    as AML may touch both while tables load and in _INI and _REG. On a
- *    FADT that is not hardware-reduced, the SCI (sci.c): it takes the PM1
- *    and GPE event blocks before AML can touch their ports.
+ *    FADT that is not hardware-reduced, AcpiNamespaceStart has already
+ *    prepared the SCI (sci.c) on the main unit, before it queued this
+ *    request: the SCI took the PM1 and GPE event blocks before AML can touch
+ *    their ports.
  * 3. AcpiLoadTables, the _OSI strings, AcpiEnableSubsystem. With the SCI
  *    prepared, ACPICA enters ACPI mode and installs its SCI handler and its
  *    global lock handler. Without it, the handlers are left out and the
@@ -254,14 +366,16 @@ __LogSummary(void)
  * Without the SCI nothing enables a GPE or a fixed event, so the SCI line
  * stays quiet.
  *
+ * @param sciStatus What AcpiSciPrepare answered. OS_EOK when the SCI is
+ *                  ready, any other value when the events stay off.
  * @return OS_EOK, or OS_ENOTSUPPORTED when a step up to 5 failed. The error
  *         is logged.
  */
 static oserr_t
-__LoadNamespace(void)
+__LoadNamespace(
+    _In_ oserr_t sciStatus)
 {
     ACPI_STATUS status;
-    oserr_t     sciStatus;
 
     // Count failing methods from the start, so methods that run while the
     // tables load are counted too.
@@ -272,13 +386,6 @@ __LoadNamespace(void)
     }
 
     AcpiPciInitializeConfig();
-
-    // A failure is logged by AcpiSciPrepare with the reason, and the events
-    // stay off.
-    sciStatus = OS_ENOTSUPPORTED;
-    if (!AcpiGbl_ReducedHardware) {
-        sciStatus = AcpiSciPrepare();
-    }
 
     // Install the SystemMemory handler of the OS layer before the tables are
     // loaded. AcpiLoadTables keeps a handler that is already installed. On
@@ -359,22 +466,135 @@ __LoadNamespace(void)
  * The AML thread and its queues.
  *****************************************************************************/
 
+// Reads the monotonic clock into time. A failure is logged and leaves time
+// at zero, which only makes the times in the log lines wrong.
+static void
+__ReadClock(
+    _Out_ struct timespec* time)
+{
+    if (timespec_get(time, TIME_MONOTONIC) != TIME_MONOTONIC) {
+        ERROR("acpi: reading the monotonic clock failed");
+        time->tv_sec = 0;
+        time->tv_nsec = 0;
+    }
+}
+
+// Returns the milliseconds from start until now on the monotonic clock.
+static uint64_t
+__MillisecondsSince(
+    _In_ const struct timespec* start)
+{
+    struct timespec now;
+    int64_t         nanoseconds;
+
+    __ReadClock(&now);
+    nanoseconds = (int64_t)(now.tv_sec - start->tv_sec) * 1000000000LL + (now.tv_nsec - start->tv_nsec);
+    if (nanoseconds < 0) {
+        return 0;
+    }
+    return (uint64_t)nanoseconds / 1000000ULL;
+}
+
+// Allocates a request of the given kind, with every input and result zeroed.
+// Returns NULL when there is no memory, which is logged.
+static struct __AmlRequest*
+__CreateRequest(
+    _In_ enum __AmlOperation operation)
+{
+    struct __AmlRequest* request;
+
+    request = calloc(1, sizeof(struct __AmlRequest));
+    if (request == NULL) {
+        ERROR("acpi: no memory for a %s request", g_requestKinds[operation].Name);
+        return NULL;
+    }
+    request->Operation = operation;
+    return request;
+}
+
+// Frees a request and the result it still holds. Nodes of a device list that
+// the caller took over are no longer in the request.
+static void
+__FreeRequest(
+    _In_ struct __AmlRequest* request)
+{
+    if (request->Operation == __AmlOperationListDevices) {
+        AcpiNodeListDestroy(&request->Devices);
+    }
+    free(request);
+}
+
+// Copies the result of a finished request to the caller's storage. The nodes
+// of a device list move to the caller, so freeing the request keeps them.
+// Called with the lock held.
+static void
+__TakeResult(
+    _InOut_ struct __AmlRequest* request,
+    _Out_   void*                output)
+{
+    switch (request->Operation) {
+        case __AmlOperationPciQuery:
+            *(union AcpiPciResult*)output = request->PciResult;
+            return;
+        case __AmlOperationListDevices:
+            *(struct AcpiNodeList*)output = request->Devices;
+            memset(&request->Devices, 0, sizeof(request->Devices));
+            return;
+        case __AmlOperationEvaluate:
+            // A failed evaluation leaves the caller's request as it was.
+            if (request->Status == OS_EOK) {
+                *(struct DeviceAcpiEvaluateRequest*)output = request->Evaluation.Call;
+            }
+            return;
+        case __AmlOperationLoadNamespace:
+        case __AmlOperationPowerOffPrepare:
+            return;
+    }
+}
+
+// Takes a request that has not started off the request queue. Called with
+// the lock held.
+static void
+__RemoveQueued(
+    _In_ struct __AmlRequest* request)
+{
+    struct __AmlRequest** link = &g_aml.RequestHead;
+    struct __AmlRequest*  previous = NULL;
+
+    while (*link != NULL && *link != request) {
+        previous = *link;
+        link = &(*link)->Next;
+    }
+    if (*link == NULL) {
+        ERROR("acpi: a queued %s request is not on the queue", g_requestKinds[request->Operation].Name);
+        return;
+    }
+    *link = request->Next;
+    if (g_aml.RequestTail == request) {
+        g_aml.RequestTail = previous;
+    }
+    request->Next = NULL;
+}
+
 static void
 __RunRequest(
     _InOut_ struct __AmlRequest* request)
 {
     switch (request->Operation) {
         case __AmlOperationLoadNamespace:
-            request->Status = __LoadNamespace();
+            request->Status = __LoadNamespace(request->SciStatus);
             return;
         case __AmlOperationPciQuery:
-            request->Status = AcpiPciQuery(request->PciQuery, request->PciResult);
+            request->Status = AcpiPciQuery(&request->PciQuery, &request->PciResult);
             return;
         case __AmlOperationListDevices:
-            request->Status = AcpiDevicesCollect(request->Devices);
+            request->Status = AcpiDevicesCollect(&request->Devices);
             return;
         case __AmlOperationPowerOffPrepare:
             request->Status = AcpiSleepPowerOffPrepare();
+            return;
+        case __AmlOperationEvaluate:
+            request->Status = AcpiEvaluateRun(&request->Evaluation);
             return;
     }
     ERROR("acpi: the AML thread got an unknown request %u", request->Operation);
@@ -416,19 +636,48 @@ __RunOneWork(void)
     }
 }
 
-static int
+// Ends a request the AML thread has run. A request whose caller gave up is
+// freed here with its result. Otherwise it is marked done and its caller is
+// woken, and from then on the caller owns it. Called with the lock held.
+static void
+__FinishRequest(
+    _In_ struct __AmlRequest* request)
+{
+    int status;
+
+    if (request->State == __AmlRequestAbandoned) {
+        WARNING("acpi: the %s finished after %llu ms, after its caller gave up, and its result is dropped (%u)",
+                g_requestKinds[request->Operation].Name,
+                (unsigned long long)__MillisecondsSince(&request->Started), request->Status);
+        __FreeRequest(request);
+        return;
+    }
+
+    if (request->Operation == __AmlOperationLoadNamespace) {
+        g_aml.Load = __AmlLoadFinished;
+    }
+    request->State = __AmlRequestDone;
+    status = cnd_broadcast(&g_aml.Signal);
+    if (status != thrd_success) {
+        ERROR("acpi: waking the AML waiters failed (%i)", status);
+    }
+}
+
+static void
 __AmlThread(
-    _In_ void* argument)
+    _In_ void* argument,
+    _In_ void* cancellationToken)
 {
     struct __AmlRequest* request;
     int                  status;
 
     _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
 
     status = mtx_lock(&g_aml.Lock);
     if (status != thrd_success) {
         ERROR("acpi: the AML thread could not take its lock (%i) and stops", status);
-        return status;
+        return;
     }
 
     for (;;) {
@@ -451,6 +700,12 @@ __AmlThread(
         if (g_aml.RequestHead == NULL) {
             g_aml.RequestTail = NULL;
         }
+        request->Next = NULL;
+
+        // From here the caller can no longer take the request off the queue.
+        // If it gives up, it marks the request abandoned instead.
+        request->State = __AmlRequestRunning;
+        __ReadClock(&request->Started);
 
         status = mtx_unlock(&g_aml.Lock);
         if (status != thrd_success) {
@@ -463,20 +718,18 @@ __AmlThread(
         if (status != thrd_success) {
             ERROR("acpi: taking the AML lock failed (%i)", status);
         }
-
-        // Once State is done and the lock is dropped, the caller may return
-        // and its request is gone.
-        request->State = __AmlRequestDone;
-        status = cnd_broadcast(&g_aml.Signal);
-        if (status != thrd_success) {
-            ERROR("acpi: waking the AML waiters failed (%i)", status);
-        }
+        __FinishRequest(request);
     }
-    return 0;
 }
 
 /**
  * @brief Creates the lock, the condition variable and the AML thread.
+ *
+ * The thread is a detached job with ACPI_JOB_STACK_BYTES of stack. Being
+ * detached, it runs on an execution unit of its own, so AML that spins or
+ * waits holds up only this thread. Its kernel thread loads the port map of
+ * deviced when it is first switched in, so it sees the ports of the SCI,
+ * which AcpiNamespaceStart acquired before (the port window rule in sci.c).
  *
  * @return OS_EOK, or OS_EUNKNOWN when one of them could not be created. The
  *         error is logged, and the thread is never started again.
@@ -484,7 +737,8 @@ __AmlThread(
 static oserr_t
 __StartAmlThread(void)
 {
-    int status;
+    struct usched_job_parameters parameters;
+    int                          status;
 
     status = mtx_init(&g_aml.Lock, mtx_plain);
     if (status != thrd_success) {
@@ -501,35 +755,121 @@ __StartAmlThread(void)
         return OS_EUNKNOWN;
     }
 
-    // The state is set before the thread starts, so work that ACPICA queues
-    // from the thread's first request is accepted.
-    g_aml.State = __AmlThreadRunning;
-    status = thrd_create(&g_aml.Thread, __AmlThread, NULL);
+    usched_job_parameters_init(&parameters);
+    usched_job_parameters_set_detached(&parameters, true);
+    parameters.stack_size = ACPI_JOB_STACK_BYTES;
+
+    // The lock is held while the job is queued and its ID stored. The job
+    // takes the lock first, so it can't read Job before it is set. The state
+    // is set before the job starts, so work that ACPICA queues from the
+    // job's first request is accepted.
+    status = mtx_lock(&g_aml.Lock);
     if (status != thrd_success) {
-        ERROR("acpi: starting the AML thread failed (%i)", status);
+        ERROR("acpi: taking the AML lock to start the AML thread failed (%i)", status);
         g_aml.State = __AmlThreadFailed;
         cnd_destroy(&g_aml.Signal);
         mtx_destroy(&g_aml.Lock);
         return OS_EUNKNOWN;
     }
+    g_aml.State = __AmlThreadRunning;
+    g_aml.Job = usched_job_queue3(__AmlThread, NULL, &parameters);
+    if (g_aml.Job == UUID_INVALID) {
+        ERROR("acpi: starting the AML thread with a %u KiB stack on its own execution unit failed",
+              ACPI_JOB_STACK_BYTES / 1024U);
+        g_aml.State = __AmlThreadFailed;
+        status = mtx_unlock(&g_aml.Lock);
+        if (status != thrd_success) {
+            ERROR("acpi: releasing the AML lock after a failed start failed (%i)", status);
+        }
+        cnd_destroy(&g_aml.Signal);
+        mtx_destroy(&g_aml.Lock);
+        return OS_EUNKNOWN;
+    }
+
+    status = mtx_unlock(&g_aml.Lock);
+    if (status != thrd_success) {
+        ERROR("acpi: releasing the AML lock after starting the AML thread failed (%i)", status);
+    }
     return OS_EOK;
 }
 
+// Gives up on a request whose deadline passed or whose wait failed. A request
+// that has not started is taken off the queue and freed here, so it never
+// runs. A running one is marked abandoned, and the AML thread frees it when
+// it finishes. Called with the lock held, and drops it.
+static void
+__GiveUpRequest(
+    _In_ struct __AmlRequest* request)
+{
+    const struct __AmlRequestKind* kind = &g_requestKinds[request->Operation];
+    uint64_t                       ranMs;
+    int                            status;
+
+    if (request->State == __AmlRequestQueued) {
+        __RemoveQueued(request);
+        status = mtx_unlock(&g_aml.Lock);
+        if (status != thrd_success) {
+            ERROR("acpi: releasing the AML lock after the %s failed (%i)", kind->Name, status);
+        }
+        ERROR("acpi: the %s did not start within %u ms, the AML thread is still busy with an earlier request",
+              kind->Name, kind->DeadlineMs);
+        __FreeRequest(request);
+        return;
+    }
+
+    request->State = __AmlRequestAbandoned;
+    if (request->Operation == __AmlOperationLoadNamespace) {
+        g_aml.Load = __AmlLoadAbandoned;
+    }
+    ranMs = __MillisecondsSince(&request->Started);
+    status = mtx_unlock(&g_aml.Lock);
+    if (status != thrd_success) {
+        ERROR("acpi: releasing the AML lock after the %s failed (%i)", kind->Name, status);
+    }
+    ERROR("acpi: the %s did not finish within %u ms (it ran for %llu ms), its caller gives up",
+          kind->Name, kind->DeadlineMs, (unsigned long long)ranMs);
+}
+
 /**
- * @brief Queues a request for the AML thread and waits until it is done.
+ * @brief Queues a request for the AML thread and waits until it is done, at
+ * most until the deadline of its kind (g_requestKinds).
  *
- * @param request The request, with Operation and its input filled in.
- * @return The Status of the request, or OS_EUNKNOWN when the request could
- *         not be queued. The error is logged.
+ * The request is owned by this call from here on. When the request is done,
+ * its result is copied to output and it is freed. When the deadline passes,
+ * the request is left behind as __GiveUpRequest describes, and output is not
+ * touched, then or later.
+ *
+ * @param request The request from __CreateRequest, with its input filled in.
+ * @param output  Where the result goes: a union AcpiPciResult for the PCI
+ *                query, a struct AcpiNodeList for the device list, a struct
+ *                DeviceAcpiEvaluateRequest for an evaluation, NULL for the
+ *                others.
+ * @return The Status of the request. OS_ETIMEOUT when the deadline passed.
+ *         OS_EUNKNOWN when the request could not be queued or the wait
+ *         failed. Errors of this call are logged.
  */
 static oserr_t
 __SubmitRequest(
-    _InOut_ struct __AmlRequest* request)
+    _In_  struct __AmlRequest* request,
+    _Out_ void*                output)
 {
-    int status;
+    const struct __AmlRequestKind* kind = &g_requestKinds[request->Operation];
+    struct timespec                deadline;
+    oserr_t                        result;
+    int                            status;
 
     if (g_aml.State != __AmlThreadRunning) {
-        ERROR("acpi: the AML thread is not running, request %u refused", request->Operation);
+        ERROR("acpi: the AML thread is not running, the %s is refused", kind->Name);
+        __FreeRequest(request);
+        return OS_EUNKNOWN;
+    }
+
+    // The deadline is on the monotonic clock, as every wait of usched takes
+    // it. usched_cnd_timedwait is used for the same reason: the C11
+    // cnd_timedwait takes a wall clock time.
+    if (usched_deadline_after_us((uint64_t)kind->DeadlineMs * 1000U, &deadline) != 0) {
+        ERROR("acpi: reading the clock for the deadline of the %s failed (errno %i)", kind->Name, errno);
+        __FreeRequest(request);
         return OS_EUNKNOWN;
     }
 
@@ -538,7 +878,8 @@ __SubmitRequest(
 
     status = mtx_lock(&g_aml.Lock);
     if (status != thrd_success) {
-        ERROR("acpi: taking the AML lock for request %u failed (%i)", request->Operation, status);
+        ERROR("acpi: taking the AML lock for the %s failed (%i)", kind->Name, status);
+        __FreeRequest(request);
         return OS_EUNKNOWN;
     }
 
@@ -554,20 +895,33 @@ __SubmitRequest(
         ERROR("acpi: waking the AML thread failed (%i)", status);
     }
 
-    // The thread still holds a pointer to the request until State is done,
-    // so the wait goes on even when waiting fails.
+    // State is checked again after every wake, so a request that finished
+    // right at its deadline still counts as done.
     while (request->State != __AmlRequestDone) {
-        status = cnd_wait(&g_aml.Signal, &g_aml.Lock);
-        if (status != thrd_success) {
-            ERROR("acpi: waiting for request %u failed (%i)", request->Operation, status);
+        if (usched_cnd_timedwait(&g_aml.Signal, &g_aml.Lock, &deadline) == 0) {
+            continue;
         }
+        if (request->State == __AmlRequestDone) {
+            break;
+        }
+        if (errno == ETIME) {
+            result = OS_ETIMEOUT;
+        } else {
+            ERROR("acpi: waiting for the %s failed (errno %i)", kind->Name, errno);
+            result = OS_EUNKNOWN;
+        }
+        __GiveUpRequest(request);
+        return result;
     }
 
+    __TakeResult(request, output);
+    result = request->Status;
     status = mtx_unlock(&g_aml.Lock);
     if (status != thrd_success) {
-        ERROR("acpi: releasing the AML lock after request %u failed (%i)", request->Operation, status);
+        ERROR("acpi: releasing the AML lock after the %s failed (%i)", kind->Name, status);
     }
-    return request->Status;
+    __FreeRequest(request);
+    return result;
 }
 
 ACPI_STATUS
@@ -641,7 +995,7 @@ AcpiAmlWaitWork(void)
     // ACPICA calls this from inside the interpreter, on the AML thread, for
     // example while it removes a handler. That thread can't wait for itself,
     // so it runs the queued work here.
-    if (thrd_equal(thrd_current(), g_aml.Thread)) {
+    if (usched_job_current() == g_aml.Job) {
         while (g_aml.WorkHead != NULL) {
             __RunOneWork();
         }
@@ -669,8 +1023,9 @@ void
 AcpiNamespaceStart(
     _Out_ struct DmStartupResult* result)
 {
-    struct __AmlRequest request = { .Operation = __AmlOperationLoadNamespace };
-    oserr_t             status;
+    struct __AmlRequest* request;
+    oserr_t              sciStatus = OS_ENOTSUPPORTED;
+    oserr_t              status;
 
     switch (g_namespaceState) {
         case __NamespaceLoaded:
@@ -703,9 +1058,28 @@ AcpiNamespaceStart(
         return;
     }
 
+    // The SCI is prepared here, on the main unit, before the AML thread
+    // exists: it acquires the ports of the PM1 and GPE event blocks, which
+    // the SCI job on this unit and AML on the AML thread both use (the port
+    // window rule in sci.c). It only reads the FADT, which the table step
+    // has parsed. A failure is logged by AcpiSciPrepare with the reason, and
+    // the load then leaves the events off.
+    if (!AcpiGbl_ReducedHardware) {
+        sciStatus = AcpiSciPrepare();
+    }
+
+    // A timed out load is not tried again. The AML thread may still be
+    // running it, so a new request would wait behind it, and ACPICA can't
+    // load a namespace twice.
     status = __StartAmlThread();
     if (status == OS_EOK) {
-        status = __SubmitRequest(&request);
+        request = __CreateRequest(__AmlOperationLoadNamespace);
+        if (request == NULL) {
+            status = OS_EOOM;
+        } else {
+            request->SciStatus = sciStatus;
+            status = __SubmitRequest(request, NULL);
+        }
     }
     if (status != OS_EOK) {
         ERROR("AcpiNamespaceStart: the namespace could not be loaded (%u)", status);
@@ -725,7 +1099,7 @@ AcpiNamespacePciQuery(
     _In_  const struct AcpiPciQuery* query,
     _Out_ union AcpiPciResult*       result)
 {
-    struct __AmlRequest request = { .Operation = __AmlOperationPciQuery };
+    struct __AmlRequest* request;
 
     if (query == NULL || result == NULL) {
         return OS_EINVALPARAMS;
@@ -737,16 +1111,19 @@ AcpiNamespacePciQuery(
         return OS_ENOENT;
     }
 
-    request.PciQuery = query;
-    request.PciResult = result;
-    return __SubmitRequest(&request);
+    request = __CreateRequest(__AmlOperationPciQuery);
+    if (request == NULL) {
+        return OS_EOOM;
+    }
+    request->PciQuery = *query;
+    return __SubmitRequest(request, result);
 }
 
 oserr_t
 AcpiNamespaceListDevices(
     _Out_ struct AcpiNodeList* list)
 {
-    struct __AmlRequest request = { .Operation = __AmlOperationListDevices };
+    struct __AmlRequest* request;
 
     if (list == NULL) {
         return OS_EINVALPARAMS;
@@ -767,14 +1144,51 @@ AcpiNamespaceListDevices(
             return OS_EINCOMPLETE;
     }
 
-    request.Devices = list;
-    return __SubmitRequest(&request);
+    request = __CreateRequest(__AmlOperationListDevices);
+    if (request == NULL) {
+        return OS_EOOM;
+    }
+    return __SubmitRequest(request, list);
+}
+
+oserr_t
+AcpiNamespaceEvaluate(
+    _In_    void*                             device,
+    _In_    const char*                       path,
+    _InOut_ struct DeviceAcpiEvaluateRequest* call)
+{
+    struct __AmlRequest* request;
+
+    if (device == NULL || path == NULL || call == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // The bus only has devices when the namespace was loaded.
+    if (g_namespaceState != __NamespaceLoaded) {
+        return OS_ENOENT;
+    }
+
+    if (strlen(path) >= sizeof(request->Evaluation.Path)) {
+        ERROR("AcpiNamespaceEvaluate: the path %s is too long", path);
+        return OS_EINVALPARAMS;
+    }
+
+    // The request holds its own copy of the input. The caller's request is
+    // only written by __TakeResult, once the evaluation is done.
+    request = __CreateRequest(__AmlOperationEvaluate);
+    if (request == NULL) {
+        return OS_EOOM;
+    }
+    request->Evaluation.Device = device;
+    strcpy(request->Evaluation.Path, path);
+    request->Evaluation.Call = *call;
+    return __SubmitRequest(request, call);
 }
 
 oserr_t
 AcpiNamespacePowerOffPrepare(void)
 {
-    struct __AmlRequest request = { .Operation = __AmlOperationPowerOffPrepare };
+    struct __AmlRequest* request;
 
     // Without a loaded namespace there is no _PTS to run and no \_S5 values
     // were given, so the kernel refuses the power-off itself.
@@ -782,11 +1196,40 @@ AcpiNamespacePowerOffPrepare(void)
         DEBUG("AcpiNamespacePowerOffPrepare: no namespace, nothing to prepare");
         return OS_EOK;
     }
-    return __SubmitRequest(&request);
+
+    request = __CreateRequest(__AmlOperationPowerOffPrepare);
+    if (request == NULL) {
+        return OS_EOOM;
+    }
+    return __SubmitRequest(request, NULL);
+}
+
+int
+AcpiNamespaceLoadAbandoned(void)
+{
+    enum __AmlLoadState load;
+    int                 status;
+
+    // Without the AML thread there is no load, and no lock to take.
+    if (g_aml.State != __AmlThreadRunning) {
+        return 0;
+    }
+
+    status = mtx_lock(&g_aml.Lock);
+    if (status != thrd_success) {
+        ERROR("acpi: taking the AML lock to read the state of the load failed (%i)", status);
+        return 0;
+    }
+    load = g_aml.Load;
+    status = mtx_unlock(&g_aml.Lock);
+    if (status != thrd_success) {
+        ERROR("acpi: releasing the AML lock after reading the state of the load failed (%i)", status);
+    }
+    return load == __AmlLoadAbandoned;
 }
 
 int
 AcpiAmlThreadIsCurrent(void)
 {
-    return g_aml.State == __AmlThreadRunning && thrd_equal(thrd_current(), g_aml.Thread);
+    return g_aml.State == __AmlThreadRunning && usched_job_current() == g_aml.Job;
 }

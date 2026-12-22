@@ -28,10 +28,17 @@
  * DmConsumerReset resets a prepared device by releasing only its reset
  * entries and acquiring them again. See its documentation in consumer.h for
  * what a failure leaves behind.
+ *
+ * Owner operations send requests to drivers, so they run without the
+ * dependency lock. The user count of an owner is raised under that lock
+ * before its Acquire is called (a reservation), so the owner stays
+ * registered while the call is out. It comes down again under the lock when
+ * the acquire fails, or after a release has succeeded.
  */
 
 #include <ddk/utils.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <dependency/consumer/consumer.h>
 #include <dependency/owners.h>
@@ -127,7 +134,11 @@ DmConsumerRelease(
             // available until its children have been released.
             return status;
         }
+
+        // The token is gone, so the owner may be unregistered from now on.
+        DmDependencyLock();
         prepared->Owner->Users--;
+        DmDependencyUnlock();
         preparation->Count--;
     }
 
@@ -153,40 +164,79 @@ __PrepareFailed(
     return status;
 }
 
-// Finds the owner of every dependency that is not fixed and checks that its
-// user count can grow. Leaves NULL for fixed entries. Changes nothing else.
+// Takes back the reservations of plan entries first to end - 1, the ones
+// whose Acquire was not called or failed. Fixed entries have no owner.
+// Takes the dependency lock itself.
+static void
+__PrepareTakeBackReservations(
+    _In_ struct DmDependencyOwner** owners,
+    _In_ uint32_t                   first,
+    _In_ uint32_t                   end)
+{
+    DmDependencyLock();
+    for (uint32_t i = first; i < end; i++) {
+        if (owners[i] != NULL) {
+            owners[i]->Users--;
+        }
+    }
+    DmDependencyUnlock();
+}
+
+// Finds the owner of every dependency that is not fixed and reserves one
+// user of it, all under the dependency lock. A reserved owner stays
+// registered while its Acquire runs without the lock. Leaves NULL for fixed
+// entries. On failure nothing stays reserved.
 static oserr_t
-__PrepareFindOwners(
+__PrepareReserveOwners(
     _In_  struct DmDependencyConsumer* consumer,
     _Out_ struct DmDependencyOwner**   owners)
 {
+    oserr_t  status = OS_EOK;
+    uint32_t i;
+
     // Every dependency that is not fixed must have an owner before hardware
     // changes. If an owner has not registered yet, preparation can be retried
-    // after it has.
-    for (uint32_t i = 0; i < consumer->PlanCount; i++) {
+    // after it has. Several entries can have the same owner, so each
+    // reservation is checked against the count as it is by then.
+    DmDependencyLock();
+    for (i = 0; i < consumer->PlanCount; i++) {
         if (consumer->Plan[i].Fixed) {
             continue;
         }
 
         owners[i] = DmDependencyFindOwner(&consumer->Plan[i]);
         if (owners[i] == NULL) {
-            WARNING("__PrepareFindOwners: node %u dependency %u node %u has no owner (%u)",
+            WARNING("__PrepareReserveOwners: node %u dependency %u node %u has no owner (%u)",
                     consumer->Node, i, consumer->Plan[i].NodeOffset, OS_ENOTSUPPORTED);
-            return OS_ENOTSUPPORTED;
+            status = OS_ENOTSUPPORTED;
+            break;
         }
 
         if (owners[i]->Users == UINT32_MAX) {
-            ERROR("__PrepareFindOwners: node %u dependency %u node %u user count overflow (%u)",
+            ERROR("__PrepareReserveOwners: node %u dependency %u node %u user count overflow (%u)",
                   consumer->Node, i, owners[i]->Node, OS_EOVERFLOW);
-            return OS_EOVERFLOW;
+            owners[i] = NULL;
+            status = OS_EOVERFLOW;
+            break;
+        }
+        owners[i]->Users++;
+    }
+    DmDependencyUnlock();
+
+    if (status != OS_EOK) {
+        __PrepareTakeBackReservations(owners, 0, i);
+        for (uint32_t j = 0; j < consumer->PlanCount; j++) {
+            owners[j] = NULL;
         }
     }
-    return OS_EOK;
+    return status;
 }
 
 // Acquires plan entry index from owner and adds its token to preparation.
-// Switches a supply on unless the driver manages it. On failure, the tokens
-// acquired so far stay in preparation for the caller to release.
+// The owner's user is reserved already. Switches a supply on unless the
+// driver manages it. On failure, the tokens acquired so far stay in
+// preparation for the caller to release, this entry's included when only
+// the switch-on failed. Runs without the dependency lock.
 static oserr_t
 __PrepareAcquire(
     _InOut_ struct DmDependencyConsumer* consumer,
@@ -202,14 +252,6 @@ __PrepareAcquire(
     prepared->Owner = owner;
     prepared->PlanIndex = index;
     prepared->State = __PreparedDependencyHeld;
-    // Several entries can have the same owner. Earlier entries in this
-    // loop may have increased its user count since the initial checks.
-    if (owner->Users == UINT32_MAX) {
-        ERROR("__PrepareAcquire: node %u dependency %u node %u user count overflow (%u)",
-              consumer->Node, index, owner->Node, OS_EOVERFLOW);
-        return OS_EOVERFLOW;
-    }
-
     status = owner->Operations->Acquire(
         owner->Context,
         &consumer->Plan[index],
@@ -221,8 +263,8 @@ __PrepareAcquire(
         return status;
     }
     // Count only acquired dependencies, so cleanup never passes a token
-    // from a failed Acquire to Release.
-    owner->Users++;
+    // from a failed Acquire to Release. The reservation becomes the token's
+    // user.
     preparation->Count++;
 
     // A supply is only reserved by Acquire. Switch it on unless the
@@ -242,12 +284,15 @@ __PrepareAcquire(
 
 // Steps:
 // 1. Check the plan, the supply choices and the rule of the bus.
-// 2. Find an owner for each dependency (__PrepareFindOwners).
+// 2. Find an owner for each dependency and reserve one user of it, under the
+//    dependency lock (__PrepareReserveOwners).
 // 3. Record the preparation in consumer.
-// 4. Acquire each dependency in plan order (__PrepareAcquire).
+// 4. Acquire each dependency in plan order, without the dependency lock
+//    (__PrepareAcquire).
 // Every check runs before hardware changes. The plan lists parents first,
-// so a parent is acquired before its children. A failure in step 4 releases
-// what was acquired.
+// so a parent is acquired before its children. A failure in step 4 takes
+// back the reservations of the entries not acquired and releases what was
+// acquired.
 static oserr_t
 __PrepareDependencies(
     _InOut_ struct DmDependencyConsumer*        consumer,
@@ -270,6 +315,7 @@ __PrepareDependencies(
 
     // Supplies the driver runs itself, chosen with DeviceSupplyManage. A
     // choice made by an earlier driver of this device does not carry over.
+    // The bus also clears the choices when the process of a driver ends.
     DmConsumerSupplyChoicesFor(consumer, principal);
     managed = consumer->SupplyManaged;
 
@@ -282,7 +328,7 @@ __PrepareDependencies(
         }
     }
 
-    status = __PrepareFindOwners(consumer, owners);
+    status = __PrepareReserveOwners(consumer, owners);
     if (status != OS_EOK) {
         return status;
     }
@@ -291,6 +337,7 @@ __PrepareDependencies(
     if (preparation == NULL) {
         ERROR("__PrepareDependencies: node %u could not allocate its preparation state (%u)",
               consumer->Node, OS_EOOM);
+        __PrepareTakeBackReservations(owners, 0, consumer->PlanCount);
         return OS_EOOM;
     }
 
@@ -302,12 +349,18 @@ __PrepareDependencies(
     // The firmware plan lists parents first. Fixed entries need no owner.
     // Each acquired dependency adds a token to release during cleanup.
     for (uint32_t i = 0; i < consumer->PlanCount; i++) {
+        uint32_t held = preparation->Count;
+
         if (owners[i] == NULL) {
             continue;
         }
 
         status = __PrepareAcquire(consumer, preparation, owners[i], i, managed);
         if (status != OS_EOK) {
+            // An entry whose Acquire failed holds no token, so its reservation
+            // goes back with those of the entries after it. One whose
+            // switch-on failed holds a token, which the release gives back.
+            __PrepareTakeBackReservations(owners, preparation->Count > held ? i + 1 : i, consumer->PlanCount);
             return __PrepareFailed(consumer, status);
         }
     }
@@ -361,6 +414,7 @@ DmConsumerSetStage(
     _In_    enum DeviceStage                    stage,
     _In_    const struct DmConsumerStageChecks* checks)
 {
+    int     worksAsController;
     oserr_t status;
 
     if (principal == UUID_INVALID) {
@@ -398,8 +452,11 @@ DmConsumerSetStage(
 
     // A device that works as a GPIO or clock controller must stay prepared
     // while other devices may send it requests. The driver disables its
-    // controller kinds first.
-    if (consumer->Controller != NULL) {
+    // controller kinds first. The dependency lock protects the field.
+    DmDependencyLock();
+    worksAsController = consumer->Controller != NULL;
+    DmDependencyUnlock();
+    if (worksAsController) {
         WARNING("DmConsumerSetStage: node %u stage %u while it works as a controller (%u)",
                 consumer->Node, stage, OS_EBUSY);
         return OS_EBUSY;
@@ -408,7 +465,8 @@ DmConsumerSetStage(
     // Before stopping or preparing again, the users that the bus knows of,
     // such as DMA and interrupts, must finish cleanup. They may still need
     // clocks or power after the driver stops its engine. The check logs what
-    // is still in use.
+    // is still in use. A controller record is never set by another request,
+    // and the device is busy, so nothing checked so far changes meanwhile.
     if (consumer->Preparation != NULL) {
         status = checks->CheckIdle(checks->Context, stage);
         if (status != OS_EOK) {
@@ -473,7 +531,9 @@ __ResetRelease(
                   consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);
             return status;
         }
+        DmDependencyLock();
         prepared->Owner->Users--;
+        DmDependencyUnlock();
         prepared->Token = NULL;
         prepared->State = __PreparedDependencyReleased;
     }
@@ -492,6 +552,7 @@ __ResetAcquire(
     _InOut_ struct DmPreparation*        preparation)
 {
     struct __PreparedDependency* prepared;
+    struct DmDependencyOwner*    owner;
     void*                        token;
     oserr_t                      status;
 
@@ -502,11 +563,28 @@ __ResetAcquire(
             continue;
         }
 
-        if (prepared->Owner->Users == UINT32_MAX) {
+        // A released entry no longer counts as a user of its owner, so the
+        // owner may have been unregistered meanwhile. Find it again and
+        // reserve the user under the dependency lock, before the owner is
+        // called without it. A failed acquire takes the reservation back.
+        DmDependencyLock();
+        owner = DmDependencyFindOwner(&consumer->Plan[prepared->PlanIndex]);
+        if (owner == NULL) {
+            DmDependencyUnlock();
+            ERROR("__ResetAcquire: node %u reset %u node %u has no owner any more (%u)",
+                  consumer->Node, prepared->PlanIndex, consumer->Plan[prepared->PlanIndex].NodeOffset,
+                  OS_ENOTSUPPORTED);
+            return OS_ENOTSUPPORTED;
+        }
+        if (owner->Users == UINT32_MAX) {
+            DmDependencyUnlock();
             ERROR("__ResetAcquire: node %u reset %u node %u user count overflow (%u)",
-                  consumer->Node, prepared->PlanIndex, prepared->Owner->Node, OS_EOVERFLOW);
+                  consumer->Node, prepared->PlanIndex, owner->Node, OS_EOVERFLOW);
             return OS_EOVERFLOW;
         }
+        owner->Users++;
+        prepared->Owner = owner;
+        DmDependencyUnlock();
 
         status = prepared->Owner->Operations->Acquire(
             prepared->Owner->Context,
@@ -516,9 +594,11 @@ __ResetAcquire(
         if (status != OS_EOK) {
             ERROR("__ResetAcquire: node %u reset %u node %u could not be acquired again (%u)",
                   consumer->Node, prepared->PlanIndex, prepared->Owner->Node, status);
+            DmDependencyLock();
+            prepared->Owner->Users--;
+            DmDependencyUnlock();
             return status;
         }
-        prepared->Owner->Users++;
         prepared->Token = token;
         prepared->State = __PreparedDependencyHeld;
     }
@@ -616,6 +696,40 @@ __PreparedDependencyFind(
     // Fixed entries need no owner, so they have no token and no operations.
     TRACE("__PreparedDependencyFind: node %u dependency %u is fixed", consumer->Node, index);
     return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+DmConsumerPreparedGpioLine(
+    _In_ struct DmDependencyConsumer* consumer,
+    _In_ uuid_t                       principal,
+    _In_ uint32_t                     node,
+    _In_ const char*                  property,
+    _In_ uint32_t                     controller,
+    _In_ uint32_t                     line)
+{
+    struct __PreparedDependency* prepared;
+    oserr_t                      status;
+
+    status = DmConsumerRequirePreparedBy(consumer, principal, "GPIO line request");
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // A prepared device has a plan, and its entries never change. The entry
+    // is found by the node and property that name the line, and by the line.
+    for (uint32_t i = 0; i < consumer->PlanCount; i++) {
+        const struct FdtPlatformDependency* entry = &consumer->Plan[i];
+
+        if (entry->Kind != FdtPlatformGpio || entry->Consumer != node || entry->NodeOffset != controller ||
+            entry->Arguments[0] != line || strcmp(entry->Property, property) != 0) {
+            continue;
+        }
+        return __PreparedDependencyFind(consumer, principal, i, FdtPlatformGpio, &prepared);
+    }
+
+    ERROR("DmConsumerPreparedGpioLine: node %u line %u of controller %u (%s of node %u) is no dependency of the "
+          "device (%u)", consumer->Node, line, controller, property, node, OS_EPERMISSIONS);
+    return OS_EPERMISSIONS;
 }
 
 oserr_t

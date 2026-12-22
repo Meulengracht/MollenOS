@@ -26,6 +26,7 @@
 #include <os/notification_queue.h>
 #include <os/time.h>
 #include <os/usched/job.h>
+#include "device-private.h"
 #include "dma-private.h"
 
 static OSHandle_t g_dmaEventQueue;
@@ -70,6 +71,27 @@ __FindEventAttachment(
     return NULL;
 }
 
+// Needs g_dmDmaLock. Tells whether the principal saved with a binding is no
+// longer the driver of its device: the device is gone, or its driver was
+// cleared by DmDeviceDriverLost after the driver's process ended. The saved
+// principal of a driver that is still bound, or whose cleanup has not reached
+// its last step, is the driver of the device, so it is kept. The registry
+// lock is taken under the DMA lock, as everywhere, and nothing is taken under
+// it.
+static bool
+__BindingDriverGone(
+    _In_ const DmDmaAttachment_t* entry)
+{
+    DmDevice_t* device;
+    bool        gone;
+
+    usched_mtx_lock(&g_dmDevicesLock);
+    device = DmDeviceFindLocked(entry->Device);
+    gone = device == NULL || device->DriverPrincipal != entry->Binding.Principal;
+    usched_mtx_unlock(&g_dmDevicesLock);
+    return gone;
+}
+
 static void
 __ReleaseIdleLeases(void)
 {
@@ -83,6 +105,15 @@ __ReleaseIdleLeases(void)
         DmDmaLeaseRelease(&entry->Binding.Lease);
         entry->Binding.Result = (OSDmaBindingResult_t) { 0 };
         entry->Binding.Idle = false;
+
+        // The cleanup after a driver's exit gave up on this lease or was told
+        // it is kept (DmDmaForgetDriver), and has unbound the device since.
+        // Nothing is held any more, so the saved binding of the ended driver
+        // must not refuse the next one (DmDmaCheckAssignmentLocked).
+        if (entry->Binding.Principal != 0 && __BindingDriverGone(entry)) {
+            entry->Binding.Principal = 0;
+            entry->Binding.RequestId = 0;
+        }
     }
 }
 
@@ -102,7 +133,8 @@ DmDmaDrainEventsLocked(void)
     }
 
     // Limit how much one call reads, in case a broken kernel keeps returning
-    // the same event. The next wakeup or control call can read another batch.
+    // the same event. The next wakeup of the recovery job, or the next caller
+    // that reads events, reads another batch.
     for (batches = 0; batches < DMA_MANAGER_MAX_ATTACHMENTS / DMA_MANAGER_MAX_EVENTS; batches++) {
         status = DMAManagerReadEvents(
             g_dmDmaState.Manager,
@@ -334,7 +366,10 @@ __DmaRecoveryJob(
             // The kernel keeps handing out events it has already given us, even
             // after a successful read. Sleeping for a second stops us from
             // spinning on full or partial batches and on duplicate events.
-            // Control calls can still read events while we sleep.
+            // While we sleep, events are still read by dma_bind, by a device
+            // request that turns DMA on and by device removal. Other device
+            // requests do not read them, so an idle binding may wait up to
+            // this second before its lease is released.
             wakeAt.tv_sec = now.Seconds + 1;
             wakeAt.tv_nsec = now.Nanoseconds;
             if (usched_job_sleep(&wakeAt) != 0) {

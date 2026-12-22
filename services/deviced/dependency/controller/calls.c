@@ -17,11 +17,16 @@
  * Requests from deviced to a GPIO, clock, pin, reset or power domain
  * controller driver, or to a platform firmware driver, each with a deadline.
  *
- * Callers hold the dependency lock, the lock of a bus and usually the DMA
- * lock while a request is out. That is why a controller driver must never call deviced
- * while it handles one of these requests: deviced cannot answer it until the
- * request returns. The deadline bounds the damage of a driver that breaks
- * this rule, hangs or died without deviced noticing.
+ * Callers hold the operation lock of the controller while a request is out
+ * (record.h), and neither the dependency lock nor a bus lock. A device
+ * request makes it with its device marked busy. The release of a device that
+ * leaves the registry marks the device busy in the same way. A device
+ * request that turns DMA on makes no such request, so the DMA lock is never
+ * held here. Who waits while a request is out is listed in calls.h. A
+ * controller driver must not send deviced a request that waits for one of
+ * those while it handles a request: deviced would answer it only after the
+ * deadline. The deadline bounds the damage of a driver that breaks this
+ * rule, hangs or died without deviced noticing.
  */
 
 #include <ddk/devices/connections.h>
@@ -456,11 +461,12 @@ __SendGpioInterruptDisconnect(
 }
 
 // The first step of every request: an ended controller gets no request.
+// State is read under the dependency lock, which the caller does not hold.
 static oserr_t
 __ControllerReachable(
-    _In_ const struct DmController* controller)
+    _In_ struct DmController* controller)
 {
-    if (controller->State == DmControllerEnded) {
+    if (!DmControllerIsWorking(controller)) {
         return OS_ENOTCONNECTED;
     }
     return OS_EOK;

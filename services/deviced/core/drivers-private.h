@@ -101,6 +101,34 @@ DmHandleNotify(
     _In_ uuid_t   driverHandle);
 
 /**
+ * @brief Handle the child_exited event of a process (protocols/process.gr).
+ * deviced asks for it when it starts a driver. Called from the client pump,
+ * so it only queues a job, which does the work:
+ * - It finds the driver by its process handle under the driver list lock and
+ *   checks the principal. An event for a process that is no driver, or with
+ *   another principal, is logged as a warning and dropped. A second event of
+ *   the same process changes nothing.
+ * - The driver becomes DmDriverState_EXITED and is never started again.
+ * - It logs one line: NOTICE for exit code 0 without a crash, ERROR otherwise.
+ * - Each device of the driver gets DmDeviceDriverLost, which leaves it
+ *   without a driver. During a system shutdown the devices are left as they
+ *   are.
+ * An event that arrives before the answer to the spawn waits for the driver
+ * list lock, which DmDriverFind holds until the process handle is stored.
+ *
+ * @param process Process handle the spawn answered with.
+ * @param principal Principal the spawn answered with.
+ * @param exitCode The first exit code the process reported.
+ * @param crashed Whether the process sent a crash report.
+ */
+__EXTERN void
+DmHandleDriverExit(
+    _In_ uuid_t   process,
+    _In_ uint64_t principal,
+    _In_ int      exitCode,
+    _In_ bool     crashed);
+
+/**
  * @brief Where deviced is in a system shutdown (sys_device shutdown).
  */
 enum DmShutdownState {

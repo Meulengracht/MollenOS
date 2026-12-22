@@ -100,14 +100,20 @@ Rp1RuntimePrepareRemoval(
 {
     struct Rp1Child* child;
 
-    // Before removal, the drivers of the Ethernet MAC and the UARTs must give
-    // back their clocks and pin states, and all DMA references must be
-    // released. The MAC stops being a user of its PHY reset line in the same
-    // stop that gives back its clocks. The clock block and the GPIO block
+    // Before removal, the drivers of the children must give back their
+    // clocks and pin states, and all DMA references must be
+    // released. The clock block and the GPIO block
     // must keep working as controllers while other devices hold their
     // clocks, pin states or GPIO lines. Keep requests available until that
-    // cleanup is done, even if the device has stopped.
+    // cleanup is done, even if the device has stopped. A child whose request
+    // runs may be part way through such a setup, and the state of the bus
+    // must not change under that request, so it keeps the bus as well.
     for (child = bus->Children; child != NULL; child = child->Next) {
+        if (DmConsumerIsBusy(&child->Consumer)) {
+            TRACE("Rp1RuntimePrepareRemoval: node %u has a request running", child->Firmware.NodeOffset);
+            return OS_EBUSY;
+        }
+
         if (Rp1ChildHoldsDependencies(child) || child->Resources.DmaReferences != 0) {
             return OS_EBUSY;
         }

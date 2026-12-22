@@ -24,6 +24,7 @@
 #include <dependency/controller/calls.h>
 #include <dependency/controller/record.h>
 #include <dependency/controller/gpio.h>
+#include <dependency/owners.h>
 
 struct DmController*
 DmGpioFindController(
@@ -40,7 +41,7 @@ DmGpioFindController(
 }
 
 // Finds the GPIO controller of a node. A request to it then goes through
-// calls.h, which refuses an ended controller.
+// calls.h, which refuses an ended controller. Needs the dependency lock.
 static oserr_t
 __GpioController(
     _In_  uint32_t              gpioNode,
@@ -53,6 +54,22 @@ __GpioController(
     }
     *controllerOut = controller;
     return OS_EOK;
+}
+
+// Finds the GPIO controller of a node under the dependency lock and gives
+// the lock back. The caller is a GPIO user of the controller, so the record
+// stays after the lock is given back.
+static oserr_t
+__GpioControllerOfUser(
+    _In_  uint32_t              gpioNode,
+    _Out_ struct DmController** controllerOut)
+{
+    oserr_t status;
+
+    DmDependencyLock();
+    status = __GpioController(gpioNode, controllerOut);
+    DmDependencyUnlock();
+    return status;
 }
 
 oserr_t
@@ -70,11 +87,15 @@ DmGpioSetDirection(
         return OS_EINVALPARAMS;
     }
 
-    status = __GpioController(controller, &gpio);
+    status = __GpioControllerOfUser(controller, &gpio);
     if (status != OS_EOK) {
         return status;
     }
-    return DmControllerGpioSetDirection(gpio, line, direction, value);
+
+    usched_mtx_lock(&gpio->OperationLock);
+    status = DmControllerGpioSetDirection(gpio, line, direction, value);
+    usched_mtx_unlock(&gpio->OperationLock);
+    return status;
 }
 
 oserr_t
@@ -90,11 +111,15 @@ DmGpioSetValue(
         return OS_EINVALPARAMS;
     }
 
-    status = __GpioController(controller, &gpio);
+    status = __GpioControllerOfUser(controller, &gpio);
     if (status != OS_EOK) {
         return status;
     }
-    return DmControllerGpioSetValue(gpio, line, value);
+
+    usched_mtx_lock(&gpio->OperationLock);
+    status = DmControllerGpioSetValue(gpio, line, value);
+    usched_mtx_unlock(&gpio->OperationLock);
+    return status;
 }
 
 oserr_t
@@ -107,12 +132,14 @@ DmGpioGetValue(
     uint32_t             level;
     oserr_t              status;
 
-    status = __GpioController(controller, &gpio);
+    status = __GpioControllerOfUser(controller, &gpio);
     if (status != OS_EOK) {
         return status;
     }
 
+    usched_mtx_lock(&gpio->OperationLock);
     status = DmControllerGpioGetValue(gpio, line, &level);
+    usched_mtx_unlock(&gpio->OperationLock);
     if (status != OS_EOK) {
         return status;
     }
@@ -174,12 +201,175 @@ DmGpioRemoveUser(
 }
 
 /******************************************************************************
+ * The GPIO line owner: the GPIO line entries (FdtPlatformGpio) of the
+ * dependency plans that name lines of the controller.
+ *****************************************************************************/
+
+// The owner's Accepts. DmDependencyFindOwner calls it with the dependency
+// lock held, which protects State. An ended controller accepts nothing, so
+// a device that names its lines waits again.
+static int
+__GpioLinesAccepts(
+    _In_ void*                               context,
+    _In_ const struct FdtPlatformDependency* dependency)
+{
+    struct DmController* controller = context;
+
+    return controller->State == DmControllerWorking && dependency->Kind == FdtPlatformGpio;
+}
+
+// Makes the device a GPIO user of the controller, which keeps the record
+// while the device is prepared and lets its driver's line requests reach the
+// controller. Changes no hardware. The token is the record.
+static oserr_t
+__GpioLinesAcquire(
+    _In_  void*                               context,
+    _In_  const struct FdtPlatformDependency* dependency,
+    _Out_ void**                              token)
+{
+    struct DmController* controller = context;
+    oserr_t              status = OS_EOK;
+
+    _CRT_UNUSED(dependency);
+
+    DmDependencyLock();
+    if (controller->State != DmControllerWorking) {
+        status = OS_ENOTCONNECTED;
+    } else if (controller->GpioUsers == UINT32_MAX) {
+        ERROR("__GpioLinesAcquire: GPIO controller node %u has too many users (%u)",
+              controller->GpioNode, OS_EOVERFLOW);
+        status = OS_EOVERFLOW;
+    } else {
+        controller->GpioUsers++;
+    }
+    DmDependencyUnlock();
+
+    if (status == OS_EOK) {
+        *token = controller;
+    }
+    return status;
+}
+
+// Takes the device's GPIO use back. It works for an ended controller as
+// well, so a device can always stop. The line keeps the level it has.
+static oserr_t
+__GpioLinesRelease(
+    _In_ void* context,
+    _In_ void* token)
+{
+    struct DmController* controller = context;
+
+    _CRT_UNUSED(token);
+
+    DmDependencyLock();
+    if (controller->GpioUsers == 0) {
+        ERROR("__GpioLinesRelease: GPIO controller node %u has no user to remove", controller->GpioNode);
+    } else {
+        controller->GpioUsers--;
+    }
+    DmDependencyUnlock();
+    return OS_EOK;
+}
+
+static const struct DmDependencyOperations g_gpioLineOperations = {
+    .Acquire = __GpioLinesAcquire,
+    .Release = __GpioLinesRelease,
+    .Accepts = __GpioLinesAccepts
+};
+
+oserr_t
+DmGpioLinesRegister(
+    _In_ struct DmController* controller,
+    _In_ uint32_t             gpioNode)
+{
+    oserr_t status;
+
+    status = DmDependencyRegister(gpioNode, FdtPlatformGpio, &g_gpioLineOperations, controller);
+    if (status != OS_EOK) {
+        ERROR("DmGpioLinesRegister: GPIO node %u could not be registered for its lines (%u)", gpioNode, status);
+    }
+    return status;
+}
+
+uint32_t
+DmGpioLinesUsers(
+    _In_ const struct DmController* controller)
+{
+    if (controller->GpioNode == FDT_CONTROLLER_NONE) {
+        return 0;
+    }
+    return DmDependencyUsers(controller->GpioNode, FdtPlatformGpio);
+}
+
+oserr_t
+DmGpioLinesUnregister(
+    _In_ struct DmController* controller)
+{
+    uint32_t users;
+    oserr_t  status;
+
+    if (controller->GpioNode == FDT_CONTROLLER_NONE) {
+        return OS_EOK;
+    }
+
+    // The registration points into the controller record, so a node that
+    // still has users must keep both.
+    users = DmGpioLinesUsers(controller);
+    if (users != 0) {
+        WARNING("DmGpioLinesUnregister: GPIO node %u still has %u users of its lines (%u)",
+                controller->GpioNode, users, OS_EBUSY);
+        return OS_EBUSY;
+    }
+
+    status = DmDependencyUnregister(controller->GpioNode, FdtPlatformGpio);
+    if (status != OS_EOK && status != OS_ENOENT) {
+        ERROR("DmGpioLinesUnregister: GPIO node %u could not be unregistered for its lines (%u)",
+              controller->GpioNode, status);
+        return status;
+    }
+
+    // OS_ENOENT means the node has no registration, so nothing points into
+    // the record for it.
+    if (status == OS_ENOENT) {
+        WARNING("DmGpioLinesUnregister: GPIO node %u was not registered for its lines", controller->GpioNode);
+    }
+    return OS_EOK;
+}
+
+/******************************************************************************
  * Interrupt routes of the ACPI device bus.
  *****************************************************************************/
 
 // The route kind of a pin with a line of its own (gpio_route DIRECT in
 // contracts/gpio.gr).
 #define __ROUTE_DIRECT 1U
+
+// Finds the GPIO controller of an ACPI path and counts the request that is
+// about to go to it as a call in flight, under the dependency lock. The
+// lock is given back on return.
+static oserr_t
+__GpioAcpiCallBegin(
+    _In_  const char*           controller,
+    _Out_ struct DmController** gpioOut)
+{
+    struct DmController* gpio;
+    oserr_t              status;
+
+    DmDependencyLock();
+    gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    if (gpio == NULL) {
+        DmDependencyUnlock();
+        return OS_ENOENT;
+    }
+
+    status = DmControllerCallBegin(gpio);
+    DmDependencyUnlock();
+    if (status != OS_EOK) {
+        return status;
+    }
+    *gpioOut = gpio;
+    return OS_EOK;
+}
 
 oserr_t
 DmGpioInterruptRouteAcpi(
@@ -188,16 +378,24 @@ DmGpioInterruptRouteAcpi(
     _In_  uint32_t    flags,
     _Out_ uint32_t*   resourceIndex)
 {
-    struct DmController* gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    struct DmController* gpio;
     uint32_t             kind;
     uint32_t             index;
     oserr_t              status;
 
-    if (gpio == NULL) {
-        return OS_ENOENT;
+    // The query holds no user of the controller, so it is counted as a call
+    // in flight until it has returned, on every path.
+    status = __GpioAcpiCallBegin(controller, &gpio);
+    if (status != OS_EOK) {
+        return status;
     }
 
+    usched_mtx_lock(&gpio->OperationLock);
     status = DmControllerGpioInterruptRoute(gpio, pin, flags, &kind, &index);
+    usched_mtx_unlock(&gpio->OperationLock);
+    DmDependencyLock();
+    DmControllerCallEnd(gpio);
+    DmDependencyUnlock();
     if (status != OS_EOK) {
         return status;
     }
@@ -218,24 +416,32 @@ DmGpioInterruptConnectAcpi(
     _In_ uint32_t    flags,
     _In_ uint32_t    line)
 {
-    struct DmController* gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    struct DmController* gpio;
     oserr_t              status;
 
-    if (gpio == NULL) {
-        return OS_ENOENT;
-    }
-
-    if (gpio->GpioUsers == UINT32_MAX) {
-        ERROR("DmGpioInterruptConnectAcpi: GPIO controller %s has too many users", controller);
-        return OS_EOVERFLOW;
-    }
-
-    status = DmControllerGpioInterruptConnect(gpio, pin, flags, line);
+    // The pin becomes a GPIO user only once the driver has connected it, so
+    // the request is counted as a call in flight until then, on every path.
+    status = __GpioAcpiCallBegin(controller, &gpio);
     if (status != OS_EOK) {
         return status;
     }
-    gpio->GpioUsers++;
-    return OS_EOK;
+
+    usched_mtx_lock(&gpio->OperationLock);
+    status = DmControllerGpioInterruptConnect(gpio, pin, flags, line);
+    usched_mtx_unlock(&gpio->OperationLock);
+
+    DmDependencyLock();
+    if (status == OS_EOK) {
+        if (gpio->GpioUsers == UINT32_MAX) {
+            ERROR("DmGpioInterruptConnectAcpi: GPIO controller %s has too many users", controller);
+            status = OS_EOVERFLOW;
+        } else {
+            gpio->GpioUsers++;
+        }
+    }
+    DmControllerCallEnd(gpio);
+    DmDependencyUnlock();
+    return status;
 }
 
 oserr_t
@@ -243,24 +449,34 @@ DmGpioInterruptDisconnectAcpi(
     _In_ const char* controller,
     _In_ uint32_t    pin)
 {
-    struct DmController* gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
+    struct DmController* gpio;
     oserr_t              status;
 
+    DmDependencyLock();
+    gpio = DmControllerFindAcpi(controller, DEVICE_CONTROLLER_GPIO);
     if (gpio == NULL || gpio->GpioUsers == 0) {
+        DmDependencyUnlock();
         ERROR("DmGpioInterruptDisconnectAcpi: GPIO controller %s has no connected pin %u", controller, pin);
         return OS_ENOENT;
     }
+    DmDependencyUnlock();
 
-    // OS_ENOENT from the driver: the pin is not connected there (gpio.gr).
-    // That is the answer to a retry after a disconnect whose answer was lost,
-    // so the pin stops counting as a user like after OS_EOK.
+    // The connected pin is a GPIO user, so the record stays while the
+    // request is out. OS_ENOENT from the driver: the pin is not connected
+    // there (gpio.gr). That is the answer to a retry after a disconnect whose
+    // answer was lost, so the pin stops counting as a user like after OS_EOK.
+    usched_mtx_lock(&gpio->OperationLock);
     status = DmControllerGpioInterruptDisconnect(gpio, pin);
+    usched_mtx_unlock(&gpio->OperationLock);
     if (status == OS_ENOENT) {
         status = OS_ENOTCONNECTED;
     }
     if (status != OS_EOK && status != OS_ENOTCONNECTED) {
         return status;
     }
+
+    DmDependencyLock();
     gpio->GpioUsers--;
+    DmDependencyUnlock();
     return status;
 }

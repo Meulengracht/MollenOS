@@ -903,3 +903,10 @@ PciMsixUpdateCommand(
         state->Setup = PciMsixCommandChanged;
     }
 }
+
+uuid_t
+PciMsixGetAllocation(
+    _In_ const struct PciMsixState* state)
+{
+    return state->Allocation;
+}

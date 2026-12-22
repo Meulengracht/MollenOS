@@ -29,6 +29,7 @@
 
 #include <ddk/devices/platform.h>
 #include <ddk/devices/resources.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 #include <stdatomic.h>
 
@@ -56,8 +57,11 @@ enum PlatformBinding {
 
 /**
  * @brief Published firmware node and its runtime state. The fields are grouped
- * by the file that writes them. Hold Bus->Lock when accessing them, except for
- * the two groups that do not change after collection.
+ * by the file that writes them. The two groups that do not change after
+ * collection need no lock. The request of the device changes Consumer,
+ * Resources and Interrupts while it holds the device busy, without Bus->Lock.
+ * Binding and DmaReferences are changed under Bus->Lock. See the locking
+ * rule below.
  */
 struct PlatformEntry {
     // lifecycle/collect.c, when the bus collects the device. They do not
@@ -100,35 +104,56 @@ enum PlatformBusState {
     // Devices can be published, prepared and used.
     PlatformBusActive,
     // PlatformBusDestroy has started. New references and requests are
-    // refused, because the device records may be freed.
+    // refused, because the device records may be freed. Destroy moves here
+    // only while no request of a device runs.
     PlatformBusRemoving
 };
 
 /**
- * Locking rule of the platform bus. Every function declared in
- * bus/platform expects Bus->Lock to be held, unless its documentation says
- * "Takes Bus->Lock itself." (then the caller must not hold it) or "Needs no
- * lock." The suffix Locked marks only the form that expects the lock, where
- * a function also exists in a form that takes the lock itself.
+ * Locking rule of the platform bus. A request of a device's driver marks the
+ * device busy and runs without Bus->Lock, as the locking rule in
+ * dependency/consumer/consumer.h describes. The functions in requests/ that
+ * handle a request say "Call with the device busy". Every other function
+ * declared in bus/platform expects Bus->Lock to be held, unless its
+ * documentation says "Takes Bus->Lock itself." (then the caller must not
+ * hold it) or "Needs no lock." The suffix Locked marks only the form that
+ * expects the lock, where a function also exists in a form that takes the
+ * lock itself.
+ *
+ * Bus->Lock protects State, the device list, every device's Binding and
+ * DmaReferences, and the busy state of every device (Consumer.RequestState).
+ * It is held for short sections only, with no request to a driver and no
+ * sleep inside. Idle is the condition that a request waits on while another
+ * request of its device runs.
  *
  * Lock order, as the code takes the locks:
- * 1. The DMA lock (core/dma.c) is taken before Bus->Lock.
+ * 1. The DMA lock (core/dma.c) is taken before Bus->Lock. A device request
+ *    holds it only when it turns DMA on (the DeviceStart stage), and then
+ *    also while it waits for its device to be idle.
  * 2. The driver list lock (core/drivers.c) is never taken while Bus->Lock is
  *    held.
- * 3. The dependency lock (dependency/owners.h) is taken after Bus->Lock.
- *    The functions of the dependency layer expect it, and so do the
+ * 3. The dependency lock (dependency/owners.h) is taken after Bus->Lock, and
+ *    Bus->Lock is never taken while the dependency lock is held. The
  *    functions of this bus that say "Needs the dependency lock as well as
- *    Bus->Lock."
- * 4. Requests to a controller driver (dependency/controller/calls.h) are
- *    made with Bus->Lock and the dependency lock held, often under the DMA
- *    lock too, so every request has a deadline and a controller driver must
- *    never call deviced while it handles one.
+ *    Bus->Lock." expect both.
+ * 4. Requests to a controller driver (dependency/controller/calls.h) and
+ *    waits are made with neither Bus->Lock nor the dependency lock held,
+ *    only the operation lock of that controller or of a regulator list. Of
+ *    the requests of this bus, only those of the device whose request makes
+ *    the call, and those that use the same controller or regulator list,
+ *    wait for it. Other devices of the bus are served. The release of a
+ *    device that leaves the registry (__PlatformRelease), and the cleanup
+ *    after its driver's process ended (__PlatformDriverLost), mark the
+ *    device busy in the same way as a request, so they too run without
+ *    Bus->Lock.
  */
 
 /**
  * @brief Platform device records, publication group and firmware tree.
- * Lock protects runtime state. References counts active device users. Before destruction, these users must
- * release their references and resources. Regulators lists the supply owners
+ * Lock protects runtime state, and Idle wakes the requests that wait for a
+ * busy device (see the locking rule above). References counts active device
+ * users. Before destruction, these users must release their references and
+ * resources. Regulators lists the supply owners
  * registered for the tree's regulator nodes when the bus was created.
  * PinControllers lists the pin state owners registered at the same time for
  * pin controllers without a driver (owners/pins.c).
@@ -140,6 +165,7 @@ struct PlatformBus {
     uuid_t                        DeviceId;
     atomic_uint                   References;
     struct usched_mtx             Lock;
+    struct usched_cnd             Idle;
     enum PlatformBusState         State;
     struct DmRegulatorList        Regulators;
     struct PlatformPinController* PinControllers;

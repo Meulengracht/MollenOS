@@ -41,6 +41,9 @@
  * chose for it. Before the line is attached for the device's driver, the
  * GPIO controller's driver sets up the hardware between pin and line, and
  * it undoes that after the line is released.
+ *
+ * When the process of the driver ends, AcpiInterruptsRelease releases the
+ * lines it left reserved and the pins they connected.
  */
 
 #include <bus/acpi/device.h>
@@ -296,4 +299,50 @@ AcpiInterruptControl(
         return __Release(device, &lines, principal, request);
     }
     return DmInterruptLeaseControl(&lines, principal, request);
+}
+
+void
+AcpiInterruptsRelease(
+    _InOut_ struct AcpiBusDevice* device)
+{
+    struct DeviceInterruptSourceRequest request;
+    uint32_t                            count = AcpiBusDeviceLineCount(device);
+    uint32_t                            first = device->Node->Resources.InterruptCount;
+    uuid_t                              principal;
+    oserr_t                             status;
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (!DmInterruptLeaseInUse(&device->Leases[i])) {
+            continue;
+        }
+
+        // A release names the allocation and always uses index 0. The lease
+        // is found by its allocation and checked against its own process.
+        principal = device->Leases[i].Principal;
+        request.Operation = DeviceInterruptSourceRelease;
+        request.Allocation = device->Leases[i].Allocation;
+        request.Index = 0;
+        status = AcpiInterruptControl(device, principal, &request, sizeof(request));
+        if (status != OS_EOK) {
+            ERROR("acpi: line %u of %s, allocation %u of process %u, stays reserved (%u)",
+                  i, device->Node->Description.Path, request.Allocation, principal, status);
+        }
+    }
+
+    // A pin whose disconnect failed is in the unknown state. The next
+    // reservation would disconnect it first, but the device may get no other
+    // driver, so it is disconnected now. A line that is still leased keeps
+    // its pin.
+    for (uint32_t r = 0; r < device->RouteCount; r++) {
+        if (device->Routes[r].Line == AcpiRouteLineIdle || DmInterruptLeaseInUse(&device->Leases[first + r])) {
+            continue;
+        }
+
+        // The disconnect logs a failure only once per route, so the cleanup
+        // adds its own line.
+        status = AcpiConnectionsDisconnectLine(device, &device->Routes[r]);
+        if (status != OS_EOK) {
+            ERROR("acpi: route %u of %s stays connected (%u)", r, device->Node->Description.Path, status);
+        }
+    }
 }

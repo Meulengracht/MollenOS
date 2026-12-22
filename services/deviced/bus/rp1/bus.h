@@ -24,6 +24,7 @@
 #define __DEVICED_RP1_BUS_H__
 
 #include <ddk/devices/resources.h>
+#include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 #include <stdatomic.h>
 
@@ -54,10 +55,10 @@ struct Rp1ChildResources {
 enum Rp1ChildBinding {
     // The driver may be bound. A zeroed child starts here.
     Rp1ChildBindingAllowed = 0,
-    // A dependency of the child's plan has no owner yet, or the GPIO
-    // controller of the MAC's PHY reset line does not work yet, so the child
-    // is published without a driver. Rp1WaitingRelease moves it back to
-    // Rp1ChildBindingAllowed once nothing is missing (Rp1WaitingCheck).
+    // A dependency of the child's plan has no owner yet, so the child is
+    // published without a driver. Rp1WaitingRelease moves it back to
+    // Rp1ChildBindingAllowed once nothing is missing
+    // (DmConsumerWaitingCheck).
     Rp1ChildBindingWaiting
 };
 
@@ -70,15 +71,17 @@ enum Rp1ChildBinding {
  * that the bus and host stay alive for the duration of the access.
  *
  * Consumer holds the dependencies of the child and whether its driver has
- * prepared it (dependency/consumer/consumer.h). Only the UARTs and the
- * Ethernet MAC have a plan. Every other child keeps what the firmware set up,
+ * prepared it (dependency/consumer/consumer.h). Every child has the plan of
+ * its own node. A child whose plan is empty keeps what the firmware set up,
  * and its preparation holds no token. Consumer.Controller is set while the
  * child works as a controller for other devices. The clock block and the
- * GPIO block do, once the rp1 driver enables them. Consumer.PhyReset tells
- * how far the Ethernet MAC has used the reset line of its PHY since it was
- * last stopped. It stays DmPhyResetIdle for every other child. Binding tells
+ * GPIO block do, once the rp1 driver enables them. Binding tells
  * whether the child waits for an owner before its driver may be bound.
- * Both are protected by the bus lock.
+ *
+ * A request of the child's driver marks the child busy and changes Consumer
+ * and Resources.Published without the bus lock (see the locking rule in
+ * dependency/consumer/consumer.h). Binding, Resources.DmaReferences and the
+ * busy state itself are protected by the bus lock.
  */
 struct Rp1Child {
     struct Rp1Child*            Next;
@@ -125,14 +128,24 @@ enum Rp1BusState {
 };
 
 struct Rp1Bus {
-    // Protects State, Runtime and every child's Resources, Consumer and
-    // Binding. When both are needed, take the PCI lock before this lock.
-    // Child requests take this lock, and the dependency lock after it for
-    // the requests that DmConsumerRequest handles (dependency/owners.h). They must not enter PCI or registry locking
-    // paths while holding it, except for the driver lookup of a controller
-    // enable, which takes the registry lock for a moment. PCI access may
-    // take the host's configuration lock last during setup or cleanup.
+    // Protects State, Runtime with its sources, and every child's Binding,
+    // Resources.DmaReferences and busy state (Consumer.RequestState). It is
+    // held for short sections only, with no request to a driver and no
+    // sleep inside. When both are needed, take the PCI lock before this
+    // lock. A child request marks its child busy under this lock and then
+    // runs without it, taking it again only for short sections: the
+    // interrupt requests, which use the shared runtime, and the stage
+    // checks. The requests that DmConsumerRequest handles take the
+    // dependency lock for short sections only, never while this lock is
+    // held, and send their requests to controller drivers with neither lock
+    // held (dependency/owners.h). No request enters PCI locking paths. PCI
+    // access may take the host's configuration lock last during setup or
+    // cleanup.
     struct usched_mtx Lock;
+
+    // Signalled when a child stops being busy. A request for a busy child
+    // waits on it with Lock.
+    struct usched_cnd Idle;
 
     // Description supplied by the PCI host. Do not free it when releasing the bus.
     const struct FdtPciHost* Host;
@@ -179,7 +192,8 @@ Rp1BusAcceptsRequests(
  * @brief Tell whether the runtime has finished setup and its stop has not
  * started. This is wider than Rp1BusAcceptsRequests: it stays true while
  * removal is prepared, so interrupt queries, resource requests and DeviceStop
- * keep working until the runtime is stopped. Hold bus->Lock.
+ * keep working until the runtime is stopped. Hold bus->Lock, or be the
+ * request of a busy child: the state does not change while a child is busy.
  *
  * @param bus The RP1 bus.
  * @return Non-zero in Rp1BusRunning and Rp1BusRemoving.
@@ -192,7 +206,9 @@ Rp1BusIsSetUp(
 }
 
 /**
- * @brief Tell whether removal of the runtime has begun. Hold bus->Lock.
+ * @brief Tell whether removal of the runtime has begun. Hold bus->Lock, or be
+ * the request of a busy child: the state does not change while a child is
+ * busy.
  *
  * @param bus The RP1 bus.
  * @return Non-zero in Rp1BusRemoving and Rp1BusStopping.
@@ -208,7 +224,7 @@ Rp1BusIsShuttingDown(
  * @brief Adds device-manager entries for RP1's firmware-described hardware blocks.
  * Each entry is placed below the RP1 PCI device. PCI prepares DMA and interrupts
  * separately after all entries are added, then enables driver binding. A child
- * that Rp1WaitingCheck holds back is left out of that, and waits until
+ * that waits for an owner of its plan is left out of that, and waits until
  * Rp1WaitingRelease hands it to its driver (waiting.c).
  * If preparation fails, the descriptions stay registered for retry.
  * If adding an entry fails, the group keeps the entries already added so PCI

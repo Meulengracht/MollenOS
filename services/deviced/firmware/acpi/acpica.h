@@ -25,4 +25,13 @@
 #include <acpi.h>
 #include <acvaliu.h>
 
+// Stack of the two jobs that run ACPICA code: the AML thread (namespace.c)
+// and the SCI job (sci.c), which runs ACPICA's SCI handler. A job stack has
+// no guard page, so a call chain that needs more than the stack overwrites
+// the memory below it without any error. The default job stack is 16 KiB.
+// The interpreter nests several frames for every method call and every
+// nested object it parses, and AML can call methods many levels deep, so
+// both jobs get the stack that the startup job of deviced gets (main.c).
+#define ACPI_JOB_STACK_BYTES (64U * 1024U)
+
 #endif //!__FIRMWARE_ACPI_ACPICA_H__

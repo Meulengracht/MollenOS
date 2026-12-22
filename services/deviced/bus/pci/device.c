@@ -655,14 +655,18 @@ __PciDescribeDma(
 
     // Copy the host's configured DMA ranges and cache rules without turning on
     // bus mastering or changing the PCI command register.
-    // PCI host numbers only make sense inside the PCI code. Recovery and stop
-    // requests use the root device's registry ID, which is the same kind of ID
-    // for every bus.
-    if (device->Host->RootDevice == NULL || device->Host->RootDevice->DeviceId == UUID_INVALID) {
+    // HostId names the recovery group of the function, which is the function
+    // itself: its own bus master bit stops all of its DMA, so one function is
+    // stopped without touching the others on the PCI host (__PciStopDma).
+    // Functions that share a requester ID never get here on a translated
+    // host, as __PciReadDmaRoute refuses them, and on a direct host the
+    // requester ID is not used. It is a registry ID, which is the same kind of
+    // ID for every bus.
+    if (device->DeviceId == UUID_INVALID) {
         return OS_EBUSY;
     }
 
-    result.HostId = device->Host->RootDevice->DeviceId;
+    result.HostId = device->DeviceId;
     result.RouteKind = configured.RouteKind;
     result.CachePolicy = configured.CachePolicy;
 
@@ -703,13 +707,158 @@ __PciPrepareDma(
     return __PciDescribeDma(context, description);
 }
 
+// Stops and releases the MSI or MSI-X reservation that a driver left, with
+// the allocation saved in the reservation: Disable, then Release, as the
+// driver's own release would send them. Release restores the saved message
+// registers, the MSI-X table and the command bits the reservation changed.
+// Only the configuration space of the function is written. The kernel
+// allocation belongs to the driver's process and has already been removed
+// with it, and nothing here asks the kernel. Call inside the PCI critical
+// section. A failure is logged, and the reservation stays for a retry.
+static void
+__PciReleaseMessageInterrupts(
+    _In_ PciDevice_t*                device,
+    _In_ struct PciConfigOperations* access)
+{
+    struct PciInterruptRequest request = { 0 };
+    oserr_t                    status;
+
+    if (device->Msix != NULL) {
+        request.Strategy = INTERRUPT_STRATEGY_MSIX;
+        request.Allocation = PciMsixGetAllocation(device->Msix);
+        request.Operation = PciInterruptDisable;
+        status = PciMsixDeviceControl(device, &request);
+        if (status == OS_EOK) {
+            request.Operation = PciInterruptRelease;
+            status = PciMsixDeviceControl(device, &request);
+        }
+        if (status != OS_EOK) {
+            ERROR("__PciReleaseMessageInterrupts: MSI-X allocation %u of %u:%u:%u.%u stays reserved (%u)",
+                request.Allocation, device->Host->Identification.Segment, device->Bus, device->Slot,
+                device->Function, status);
+        }
+    }
+
+    if (device->Msi.Stage != PciMsiUnused) {
+        request.Strategy = INTERRUPT_STRATEGY_MSI;
+        request.Allocation = device->Msi.Allocation;
+        request.Operation = PciInterruptDisable;
+        status = PciMsiControl(access, &device->Msi, &request);
+        if (status == OS_EOK) {
+            request.Operation = PciInterruptRelease;
+            status = PciMsiControl(access, &device->Msi, &request);
+        }
+        if (status != OS_EOK) {
+            ERROR("__PciReleaseMessageInterrupts: MSI allocation %u of %u:%u:%u.%u stays reserved (%u)",
+                request.Allocation, device->Host->Identification.Segment, device->Bus, device->Slot,
+                device->Function, status);
+        }
+    }
+}
+
+// DriverLost: the process of the function's driver has ended. The BARs and
+// the published I/O handles stay with the function for its next driver.
+// Steps:
+// 1. Turn off bus mastering and the memory and I/O decoding in the command
+//    register, so the function can no longer write memory or send message
+//    interrupts. While MSI-X is reserved, memory decoding stays on until the
+//    table is restored, and the release then turns it off.
+// 2. Release the MSI or MSI-X reservation, so a later driver may write the
+//    configuration space again (__PciIoctlDevice).
+// Both run in the PCI critical section, as every configuration write does.
+// A failed step is logged, and the next one still runs.
+static void
+__PciDriverLost(
+    _In_ void* context)
+{
+    PciDevice_t*               device = context;
+    struct OSIOCtlBusControl   stopped = { 0 };
+    struct PciConfigOperations access = {
+        device,
+        __PciMsiRead,
+        __PciMsiWrite
+    };
+    oserr_t                    status;
+    int                        msiReserved;
+    int                        msixReserved;
+
+    PciCriticalSectionEnter();
+    msiReserved = device->Msi.Stage != PciMsiUnused;
+    msixReserved = device->Msix != NULL;
+    status = __PciSetBusControl(device, &stopped);
+    if (status != OS_EOK) {
+        ERROR("__PciDriverLost: bus mastering and decoding of %u:%u:%u.%u stay as the driver left them (%u)",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);
+    }
+    __PciReleaseMessageInterrupts(device, &access);
+
+    // One line names what was undone. testing/interrupt_qemu_test.py reads it.
+    NOTICE("__PciDriverLost: %u:%u:%u.%u bus mastering %s, MSI %s, MSI-X %s",
+        device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+        status == OS_EOK ? "off" : "unchanged",
+        !msiReserved ? "unused" : (device->Msi.Stage == PciMsiUnused ? "released" : "reserved"),
+        !msixReserved ? "unused" : (device->Msix == NULL ? "released" : "reserved"));
+    PciCriticalSectionLeave();
+}
+
+// StopDma: the function is the host of its own recovery group (see
+// __PciDescribeDma), so turning its bus mastering off stops all DMA of the
+// group. The bit is read back, and OS_EOK means it reads clear. Nothing turns
+// it on again but the bus control or the start stage of a later driver, and
+// DMA recovery keeps a stopped host stopped until its devices are removed, so
+// no later driver can bind the function: it may still hold the programming of
+// the driver that ended. Other command bits are kept. The MSI-X release
+// restores only memory decoding and the INTx bit, never bus mastering.
+// A function that deviced serves itself (a function handler, such as RP1) is
+// the host of the devices behind it. Nothing would turn its bus mastering on
+// again, so it answers OS_ENOTSUPPORTED, as do bridges and the host root,
+// which are never the host of a DMA route.
+static oserr_t
+__PciStopDma(
+    _In_ void* context)
+{
+    PciDevice_t* device = context;
+    uint16_t     settings;
+
+    if (device == device->Host->RootDevice || device->IsBridge || device->Handler != NULL) {
+        WARNING("__PciStopDma: %u:%u:%u.%u cannot be stopped by turning its bus mastering off",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return OS_ENOTSUPPORTED;
+    }
+
+    PciCriticalSectionEnter();
+    settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+    if (settings == 0xFFFF) {
+        PciCriticalSectionLeave();
+        ERROR("__PciStopDma: command register of %u:%u:%u.%u could not be read",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return OS_EDEVFAULT;
+    }
+
+    PciWrite16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET,
+        settings & (uint16_t)~PCI_COMMAND_BUSMASTER);
+    settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+    PciCriticalSectionLeave();
+    if (settings == 0xFFFF || (settings & PCI_COMMAND_BUSMASTER)) {
+        ERROR("__PciStopDma: bus mastering of %u:%u:%u.%u is still on, command 0x%x",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, settings);
+        return OS_EDEVFAULT;
+    }
+
+    NOTICE("__PciStopDma: %u:%u:%u.%u bus mastering off, its DMA is stopped",
+        device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+    return OS_EOK;
+}
+
 const DmDeviceBusOperations_t g_pciDeviceBusOperations = {
     .DescribeDma = __PciDescribeDma,
     .PrepareDma = __PciPrepareDma,
     .AddReference = __PciBusAddReference,
     .Release = __PciBusRelease,
     .Control = __PciBusControl,
-    .AccessRegister = __PciBusAccessRegister
+    .AccessRegister = __PciBusAccessRegister,
+    .StopDma = __PciStopDma,
+    .DriverLost = __PciDriverLost
 };
 
 int

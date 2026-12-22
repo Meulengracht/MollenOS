@@ -38,14 +38,30 @@
 /**
  * Longest time deviced waits for one answer from a controller driver.
  * Raspberry Pi firmware property calls through the mailbox complete in well
- * under a millisecond to a few milliseconds, including clock changes. 100 ms
- * leaves a wide margin for a busy driver process. The bound matters because
- * deviced waits with the dependency lock and the lock of a bus held, and
- * often the DMA lock too, so every device request in deviced waits as long as
- * this call does. The firmware display stop has its own, longer deadline
- * below.
+ * under a millisecond to a few milliseconds, including clock changes. The
+ * wait is much longer than that, because the answer also needs the driver
+ * process to get its turn. With 100 ms a Pi 4 boot failed on 2026-12-21: the
+ * firmware driver answered a clock state request too late while the network,
+ * USB hub, SD host and V3D drivers started at the same time and the trace
+ * log kept the serial line busy, so DevicePrepare of the scaler failed and
+ * the display never started. 1000 ms leaves a wide margin for such a boot.
+ * Linux waits 3 seconds for every firmware call (rpi_firmware_transaction).
+ * The bound matters because deviced holds the controller's operation lock
+ * while it waits (record.h), and these wait as long as the call does:
+ * - The other requests of the device that made the call, which wait until
+ *   the device is idle again (dependency/consumer/consumer.h).
+ * - Every other operation on the same controller: an acquire, release or
+ *   rate request of its clocks, reset lines, power domains or pin states, a
+ *   GPIO line request, an interrupt route or connect, the display stop, and
+ *   the pin restore of a disable of that controller.
+ * - When the call is a GPIO request of a regulator, every operation on a
+ *   regulator of the same list (owners/regulator.c).
+ * The dependency lock and the bus locks are not held, so requests of other
+ * devices that use other controllers, and every request that needs no
+ * controller, are served meanwhile.
+ * The firmware display stop has its own, longer deadline below.
  */
-#define DM_CONTROLLER_CALL_DEADLINE_MS 100
+#define DM_CONTROLLER_CALL_DEADLINE_MS 1000
 
 /**
  * Longest time deviced waits for the answer to a firmware display stop
@@ -57,11 +73,10 @@
  * driver gives the firmware 3 seconds (RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US),
  * as Linux does for every firmware call. The extra 500 ms here cover IPC and
  * scheduling of the driver.
- * The dependency lock, the lock of the platform bus and the DMA lock stay
- * held for the whole wait, so every other device request in deviced may wait
- * up to this long. That is accepted because the display driver sends the stop
- * once when it starts, and a slow answer comes only when the firmware has a
- * picture to take down.
+ * The dependency lock stays held for the whole wait, so everything that
+ * DM_CONTROLLER_CALL_DEADLINE_MS lists may wait up to this long. That is
+ * accepted because the display driver sends the stop once when it starts,
+ * and a slow answer comes only when the firmware has a picture to take down.
  */
 #define DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS 3500
 
@@ -83,7 +98,9 @@ struct DmControllerTarget {
 struct DmController;
 
 // Every function below sends one request to the driver of controller and
-// waits for its answer. The dependency lock must be held.
+// waits for its answer. Hold the controller's OperationLock (record.h), and
+// neither the dependency lock nor a bus lock. The caller keeps the record
+// alive as a user or a call in flight.
 // It returns the driver's own result, or one of these local errors:
 // OS_ENOTCONNECTED when the controller has ended. Nothing is sent.
 // OS_ECONNABORTED when the request could not be sent or the transport reports

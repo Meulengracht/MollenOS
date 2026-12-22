@@ -107,7 +107,7 @@ __Rp1CollectRanges(
 }
 
 // Gives every child its dependency record. The clocks, pin states and GPIO
-// lines that the UARTs and the Ethernet MAC need get their owners later,
+// lines that the children name get their owners later,
 // when the rp1 driver enables the clock block and the GPIO block as
 // controllers. Changes no hardware.
 static oserr_t
@@ -171,6 +171,7 @@ Rp1BusCreate(
     }
     bus->Host = host;
     usched_mtx_init(&bus->Lock, USCHED_MUTEX_PLAIN);
+    usched_cnd_init(&bus->Idle);
     atomic_init(&bus->HostBusReferences, 0);
 
     // Keep the complete PCI address list. Each child's register addresses must
@@ -305,7 +306,7 @@ Rp1BusDestroy(
     // does the finished steps again without effect.
     // 1. End the controllers of the children, so the releases below send
     //    nothing to the rp1 driver.
-    // 2. Every child gives back its clocks, pin states and PHY reset line.
+    // 2. Every child gives back its clocks, pin states and GPIO lines.
     // 3. The controller records are freed. They point into the children.
     __Rp1EndControllers(bus);
     for (child = bus->Children; child != NULL; child = child->Next) {
@@ -444,8 +445,9 @@ __Rp1PrepareHardware(
     oserr_t        status;
 
     // Publishing registers the whole host before we get here. The same check
-    // also covers startup retries that run later, after a recovery event.
-    status = DmDmaBeginHostStart(PciHostGetRootDeviceId(bus->Parent->Host));
+    // also covers startup retries that run later, after a recovery event. The
+    // DMA host of the children is the RP1 function (__Rp1BusDescribeDma).
+    status = DmDmaBeginHostStart(bus->Parent->DeviceId);
     if (status != OS_EOK) {
         WARNING("__Rp1PrepareHardware: host DMA admission failed: %u", status);
         __DmStartupFromStatus(status, result);

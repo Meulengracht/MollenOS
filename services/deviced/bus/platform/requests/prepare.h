@@ -30,12 +30,11 @@
  * device, for DmConsumerRequest:
  * - A stop, or a prepare that first releases an earlier preparation, is
  *   refused with OS_EBUSY while DMA or an interrupt still uses the device.
- * - A prepare is refused for an Ethernet MAC that the bus cannot bring up
- *   (PlatformEthernetCheckPrepare).
  * - A device may work as a controller of every kind that a device of the
  *   firmware tree can have.
  * - After a controller enable, the waiting devices of the bus are checked
- *   (PlatformWaitingRelease).
+ *   (PlatformWaitingReleaseCallback, which takes Bus->Lock and the
+ *   dependency lock itself).
  * Needs no lock.
  *
  * @param entry Native device. It must outlive the use of rules.
@@ -48,6 +47,8 @@ PlatformRequestRules(
 
 /**
  * @brief Check whether device setup or interrupt allocations prevent removal.
+ * Needs the dependency lock as well as Bus->Lock, and the device must be idle
+ * (PlatformBusDestroy checks that first).
  *
  * @param entry Device to check.
  * @return Nonzero while device setup state or interrupt allocations exist.
@@ -59,10 +60,14 @@ PlatformIsRuntimeBusy(
 /**
  * @brief Release a device's dependencies and supply choices because the
  * device leaves the registry, for example when its driver never called
- * DeviceStop. A device that still has DMA or interrupt users keeps its
- * dependencies, and the bus stays busy. A MAC also stops being a user of the
- * reset line of its PHY.
- * Needs the dependency lock as well as Bus->Lock.
+ * DeviceStop, or because the process of its driver has ended. A device that
+ * still has DMA or interrupt users keeps its dependencies, and the bus stays
+ * busy.
+ * Call with the device marked busy by the release (__PlatformRelease) or by
+ * the cleanup after its driver (__PlatformDriverLost), and without Bus->Lock
+ * and the dependency lock: the release of a dependency may
+ * send requests to controller drivers. Takes Bus->Lock itself for the check
+ * of the DMA and interrupt users.
  *
  * @param entry Device that is going away.
  */

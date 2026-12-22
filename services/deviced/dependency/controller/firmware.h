@@ -19,8 +19,10 @@
  *
  * A request goes to the driver of the one device that enabled
  * DEVICE_CONTROLLER_FIRMWARE, through the platform firmware contract
- * (contracts/firmware.gr). Every function must be called with the dependency
- * lock held. The display stop waits up to
+ * (contracts/firmware.gr). Every function must be called without the
+ * dependency lock and without a bus lock. It finds the controller under the
+ * dependency lock, counts the request as a call in flight, and holds the
+ * controller's operation lock for the request. The display stop waits up to
  * DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS (3500 ms) for the driver's answer,
  * see calls.h for why it is longer than the other requests.
  */

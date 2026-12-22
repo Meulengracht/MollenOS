@@ -21,7 +21,9 @@
  * lines and connections.c its connections, the routes of its GpioInt pins
  * and its waits for the controllers its connections name (stage N3 of
  * docs/acpi-input-design.md). They read the resources that the walk kept
- * from _CRS (firmware/acpi/resources.h) and never call ACPICA.
+ * from _CRS (firmware/acpi/resources.h) and never call ACPICA. device.c
+ * also hands the evaluation of an object of the device to the AML thread
+ * (firmware/acpi/evaluate.h).
  *
  * Only built in builds with ACPI support.
  */
@@ -125,6 +127,16 @@ enum AcpiBusRequestLog {
 };
 
 /**
+ * Whether an evaluation of the device's driver runs on the AML thread
+ * (OSIOCTLREQUEST_ACPI_EVALUATE). One runs at a time per device. A second
+ * request while one runs is answered OS_EBUSY.
+ */
+enum AcpiBusEvaluation {
+    AcpiBusEvaluationIdle = 0,
+    AcpiBusEvaluationRunning
+};
+
+/**
  * @brief The route of one GpioInt connection of a device. Connection is its
  * index in the kept connections. The routes keep the order of the GpioInt
  * connections, and route r is interrupt line InterruptCount + r of the
@@ -159,7 +171,8 @@ struct AcpiBusRoute {
  * I2C controller for others. It has no dependency plan. Windows holds the
  * WindowCount register windows of the bound driver's manifest that deviced
  * registered for it ("register-windows"), handed over after the ranges of
- * _CRS. Lock protects everything that changes after publication.
+ * _CRS. Evaluation says whether an evaluation for the driver runs. Lock
+ * protects everything that changes after publication.
  */
 struct AcpiBusDevice {
     const struct AcpiNode*      Node;
@@ -179,6 +192,7 @@ struct AcpiBusDevice {
     enum AcpiBusWindowLog       WindowLog;
     uint32_t                    WindowCount;
     DeviceIo_t                  Windows[DRIVER_MAX_REGISTER_WINDOWS];
+    enum AcpiBusEvaluation      Evaluation;
 };
 
 /**
@@ -254,6 +268,24 @@ AcpiInterruptControl(
     _In_    size_t                length);
 
 /**
+ * @brief Releases the interrupt lines that a driver left reserved when its
+ * process ended (interrupts.c). Each lease is released as the driver would
+ * release it, with the process that holds it (AcpiInterruptControl), which
+ * also disconnects the routed GpioInt pin of the line. The kernel has
+ * already removed the interrupt groups of the ended process, and its answer
+ * that the group is gone (OS_ENOENT) counts as released. Then a routed pin
+ * whose earlier disconnect failed, and that no lease holds any more, is
+ * disconnected. A lease whose release fails keeps its line and its pin, is
+ * logged, and the next lease is released anyway. Called with the device
+ * lock held.
+ *
+ * @param device The device whose driver ended.
+ */
+__EXTERN void
+AcpiInterruptsRelease(
+    _InOut_ struct AcpiBusDevice* device);
+
+/**
  * @brief Prepares the routes of a device's GpioInt connections, all not
  * asked yet (connections.c). Called by AcpiBusDeviceInitialize.
  *
@@ -284,7 +316,10 @@ AcpiConnectionsMustWait(
  * names on the same GPIO controller (connections.c). A routed pin has one
  * PDC pin, and a disconnect by one driver would cut the line of the other,
  * so neither device gets a line for it. One debug line per such pin names
- * the devices. Called once, after every device is published and before the
+ * two of the devices. A device that names its own pin in several routes,
+ * while no other device names it, counts once: its first route for the pin
+ * stays, and its later routes for the pin are refused (OS_EEXISTS) without
+ * a log line. Called once, after every device is published and before the
  * waits are decided.
  */
 __EXTERN void

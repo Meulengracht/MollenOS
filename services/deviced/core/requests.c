@@ -27,6 +27,7 @@
 #include <devices.h>
 
 #include <sys_device_service_server.h>
+#include <sys_process_service_client.h>
 #include <ctt_driver_service_client.h>
 
 #include "device-private.h"
@@ -257,7 +258,7 @@ sys_device_shutdown_invocation(
 void
 sys_device_get_devices_by_protocol_invocation(
     _In_ struct gracht_message* message,
-    _In_ const uint8_t          protocolId)
+    _In_ const uint16_t         protocolId)
 {
     TRACE("sys_device_get_devices_by_protocol_invocation(protocol=%u)", protocolId);
     DmHandleGetDevicesByProtocol(message, protocolId);
@@ -269,7 +270,7 @@ __OnDeviceProtocol(
     _In_ void*            context,
     _In_ const uuid_t     deviceId,
     _In_ const char*      protocolName,
-    _In_ const uint8_t    protocolId)
+    _In_ const uint16_t   protocolId)
 {
     TRACE("__OnDeviceProtocol(device=%u, protocol=%u, name=%s)",
           deviceId, protocolId, protocolName);
@@ -280,6 +281,28 @@ __OnDeviceProtocol(
 
 const struct ctt_driver_client_events g_dmDriverEvents = {
     .device_protocol = __OnDeviceProtocol
+};
+
+// processd sends this once for each driver process deviced started, when the
+// process is gone. It runs on the client pump, so DmHandleDriverExit only
+// queues the work.
+static void
+__OnChildExited(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     handle,
+    _In_ const uint64_t   principal,
+    _In_ const int        exitCode,
+    _In_ const uint8_t    crashed)
+{
+    TRACE("__OnChildExited(process=%u, exitCode=%i, crashed=%u)", handle, exitCode, crashed);
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    DmHandleDriverExit(handle, principal, exitCode, crashed != 0);
+}
+
+const struct sys_process_client_events g_dmProcessEvents = {
+    .child_exited = __OnChildExited
 };
 
 void

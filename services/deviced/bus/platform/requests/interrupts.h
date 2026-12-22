@@ -24,6 +24,7 @@
 
 /**
  * @brief Query fixed sources after checking their controllers with the kernel.
+ * Call with the device busy and without Bus->Lock.
  *
  * @param entry Prepared device.
  * @param buffer DeviceInterruptSourceQuery selecting one firmware index. Updated on success.
@@ -38,6 +39,8 @@ PlatformInterruptQuery(
 
 /**
  * @brief Reserve, enable, disable or release a fixed interrupt source.
+ * Call with the device busy and without Bus->Lock. The leases of a device
+ * are changed only here.
  *
  * @param entry Device containing the source list.
  * @param principal Verified process identity, never read from the request body.
@@ -55,7 +58,24 @@ PlatformInterruptControl(
     _In_    size_t                length);
 
 /**
+ * @brief Release every lease of a device whose driver process has ended.
+ * Each lease is released as its driver would release it, with the process
+ * that holds it (DmInterruptLeaseControl), so the kernel attachment is
+ * closed before the lease is cleared. The kernel has already removed the
+ * interrupt groups of the ended process, and its answer that the group is
+ * gone (OS_ENOENT) counts as released. A lease whose release fails stays,
+ * is logged, and the next lease is released anyway.
+ * Call with the device busy and without Bus->Lock.
+ *
+ * @param entry Device whose driver ended.
+ */
+__EXTERN void
+PlatformInterruptsRelease(
+    _InOut_ struct PlatformEntry* entry);
+
+/**
  * @brief Tell whether an interrupt source of a device still has a lease.
+ * Call with the device busy, or with Bus->Lock held and the device idle.
  *
  * @param entry Device to check.
  * @param index Receives the first source with a lease when the answer is

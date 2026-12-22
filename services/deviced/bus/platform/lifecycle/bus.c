@@ -62,6 +62,7 @@ PlatformBusCreate(
 
     atomic_init(&bus->References, 0);
     usched_mtx_init(&bus->Lock, USCHED_MUTEX_PLAIN);
+    usched_cnd_init(&bus->Idle);
     FdtTreeAddReference(tree);
     bus->Tree = tree;
     
@@ -355,6 +356,19 @@ PlatformBusDestroy(
     // with the dependency layer, so its lock is held for all of it.
     usched_mtx_lock(&bus->Lock);
     DmDependencyLock();
+
+    // A running request changes its device without the bus lock, and may be
+    // part way through a prepare or a controller enable. Removal waits for
+    // it like for any other use of the device: OS_EBUSY, and a later retry.
+    for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
+        if (DmConsumerIsBusy(&entry->Consumer)) {
+            TRACE("PlatformBusDestroy: bus %u node %u has a request running",
+                  bus->DeviceId, entry->Firmware.FirmwareNode);
+            DmDependencyUnlock();
+            usched_mtx_unlock(&bus->Lock);
+            return OS_EBUSY;
+        }
+    }
 
     // Devices that work as GPIO or clock controllers registered owners of
     // their own. End those first. A controller still in use keeps the bus.

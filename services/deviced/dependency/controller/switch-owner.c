@@ -39,6 +39,10 @@
  * A number is switched off only after deviced switched it on. A reset line
  * or power domain that the boot firmware left on stays that way until its
  * first user comes, because nothing asks the driver before that.
+ *
+ * Every operation holds the controller's OperationLock, which protects the
+ * slots of both sets (record.h), so the first-user check, the switch and the
+ * count stay one unit.
  */
 
 #include <ddk/utils.h>
@@ -76,6 +80,17 @@ __SwitchSlot(
     return unused;
 }
 
+// Tells whether a dependency names a number of this set. Needs no lock.
+static int
+__SwitchSelects(
+    _In_ const struct DmControllerSwitchSet* set,
+    _In_ const struct FdtPlatformDependency* dependency)
+{
+    return dependency->Kind == set->Kind && dependency->ArgumentCount == 1;
+}
+
+// The owner's Accepts. DmDependencyFindOwner calls it with the dependency
+// lock held, which protects State.
 static int
 __SwitchAccepts(
     _In_ void*                               context,
@@ -86,25 +101,25 @@ __SwitchAccepts(
     if (set->Controller->State != DmControllerWorking) {
         return 0;
     }
-    return dependency->Kind == set->Kind && dependency->ArgumentCount == 1;
+    return __SwitchSelects(set, dependency);
 }
 
+// The acquire of a number. Needs OperationLock, see __SwitchAcquire.
 static oserr_t
-__SwitchAcquire(
-    _In_  void*                               context,
+__SwitchAcquireLocked(
+    _In_  struct DmControllerSwitchSet*       set,
     _In_  const struct FdtPlatformDependency* dependency,
     _Out_ void**                              token)
 {
-    struct DmControllerSwitchSet* set = context;
-    struct DmControllerSwitch*    slot;
-    uint32_t                      number;
-    oserr_t                       status;
+    struct DmControllerSwitch* slot;
+    uint32_t                   number;
+    oserr_t                    status;
 
-    if (set->Controller->State == DmControllerEnded) {
+    if (!DmControllerIsWorking(set->Controller)) {
         return OS_ENOTCONNECTED;
     }
 
-    if (!__SwitchAccepts(context, dependency)) {
+    if (!__SwitchSelects(set, dependency)) {
         ERROR("__SwitchAcquire: node %u does not handle this dependency as a %s", set->Node, set->Name);
         return OS_ENOTSUPPORTED;
     }
@@ -145,16 +160,30 @@ __SwitchAcquire(
 }
 
 static oserr_t
-__SwitchRelease(
-    _In_ void* context,
-    _In_ void* token)
+__SwitchAcquire(
+    _In_  void*                               context,
+    _In_  const struct FdtPlatformDependency* dependency,
+    _Out_ void**                              token)
 {
     struct DmControllerSwitchSet* set = context;
-    struct DmControllerSwitch*    slot = token;
     oserr_t                       status;
 
+    usched_mtx_lock(&set->Controller->OperationLock);
+    status = __SwitchAcquireLocked(set, dependency, token);
+    usched_mtx_unlock(&set->Controller->OperationLock);
+    return status;
+}
+
+// The release of a number. Needs OperationLock, see __SwitchRelease.
+static oserr_t
+__SwitchReleaseLocked(
+    _In_ struct DmControllerSwitchSet* set,
+    _In_ struct DmControllerSwitch*    slot)
+{
+    oserr_t status;
+
     // The last user switches the number off again.
-    if (slot->Users == 1 && set->Controller->State == DmControllerWorking) {
+    if (slot->Users == 1 && DmControllerIsWorking(set->Controller)) {
         // The release passes the driver's code on unchanged. It only decides
         // whether the token stays for a retry.
         status = set->Switch(set->Controller, slot->Number, 0);
@@ -162,7 +191,7 @@ __SwitchRelease(
         // A gone driver cannot switch the number off any more. Finish the
         // release so the consumer can stop. Other errors keep the token for
         // a retry.
-        if (status != OS_EOK && set->Controller->State == DmControllerWorking) {
+        if (status != OS_EOK && DmControllerIsWorking(set->Controller)) {
             ERROR("__SwitchRelease: node %u %s %u could not be switched off (%u)",
                   set->Node, set->Name, slot->Number, status);
             return status;
@@ -174,6 +203,20 @@ __SwitchRelease(
         slot->State = DmControllerSwitchFree;
     }
     return OS_EOK;
+}
+
+static oserr_t
+__SwitchRelease(
+    _In_ void* context,
+    _In_ void* token)
+{
+    struct DmControllerSwitchSet* set = context;
+    oserr_t                       status;
+
+    usched_mtx_lock(&set->Controller->OperationLock);
+    status = __SwitchReleaseLocked(set, token);
+    usched_mtx_unlock(&set->Controller->OperationLock);
+    return status;
 }
 
 static const struct DmDependencyOperations g_controllerSwitchOperations = {

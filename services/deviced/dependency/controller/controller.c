@@ -41,8 +41,10 @@
  * The bus of the controller's device then hands the devices that waited for
  * these owners to their drivers.
  *
- * Every function here runs with the dependency lock held. Requests to the
- * driver wait for the answer with that lock held, see calls.c.
+ * Every function here runs with the dependency lock held, and sends no
+ * request to a driver, with one exception: the disable of the pin kind
+ * gives the lock back to restore pin states that a failed rollback left
+ * applied (__ControllerRestorePins). See the locking rule in record.h.
  */
 
 #include <ddk/devices/controller.h>
@@ -85,7 +87,7 @@ DmControllerInUse(
         return 0;
     }
 
-    users = controller->GpioUsers;
+    users = controller->GpioUsers + DmGpioLinesUsers(controller);
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
     }
@@ -146,19 +148,62 @@ DmControllerEndIfDriverLost(
     _In_ oserr_t              status)
 {
     // A request that could not reach the driver means the driver is gone.
-    // deviced has no other notice of driver exit, so end the controller now
-    // and fail later requests without trying to send them.
+    // The exit event of the driver's process ends the controller as well
+    // (DriverLost of the bus, which calls DmControllerEnd), but a request may
+    // fail before that event has been handled. So end the controller now and
+    // fail later requests without trying to send them. The caller holds
+    // OperationLock and is counted as a user or a call in flight, so the
+    // record stays while State changes under the dependency lock.
     if (status == OS_ECONNABORTED) {
+        DmDependencyLock();
         __ControllerEnd(controller, "its driver stopped answering");
+        DmDependencyUnlock();
     }
     return status;
+}
+
+int
+DmControllerIsWorking(
+    _In_ struct DmController* controller)
+{
+    int working;
+
+    DmDependencyLock();
+    working = controller->State == DmControllerWorking;
+    DmDependencyUnlock();
+    return working;
+}
+
+oserr_t
+DmControllerCallBegin(
+    _In_ struct DmController* controller)
+{
+    if (controller->CallsInFlight == UINT32_MAX) {
+        ERROR("DmControllerCallBegin: node %u has too many requests in flight (%u)",
+              controller->Consumer->Node, OS_EOVERFLOW);
+        return OS_EOVERFLOW;
+    }
+    controller->CallsInFlight++;
+    return OS_EOK;
+}
+
+void
+DmControllerCallEnd(
+    _In_ struct DmController* controller)
+{
+    if (controller->CallsInFlight == 0) {
+        ERROR("DmControllerCallEnd: node %u has no request in flight to take back",
+              controller->Consumer->Node);
+        return;
+    }
+    controller->CallsInFlight--;
 }
 
 static uint32_t
 __ControllerUsers(
     _In_ struct DmController* controller)
 {
-    uint32_t users = controller->GpioUsers;
+    uint32_t users = controller->GpioUsers + DmGpioLinesUsers(controller);
 
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
@@ -169,6 +214,17 @@ __ControllerUsers(
         users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);
     }
     return users;
+}
+
+// The rule for freeing an ended record (record.h): nothing uses it (no owner
+// of its nodes has users or reservations, no GPIO user) and no call is in
+// flight. Needs the dependency lock.
+static int
+__ControllerCanBeFreed(
+    _In_ struct DmController* controller)
+{
+    return controller->State == DmControllerEnded && __ControllerUsers(controller) == 0 &&
+           controller->CallsInFlight == 0;
 }
 
 // Frees a controller record once none of its clock, pin, reset and power
@@ -219,6 +275,15 @@ __ControllerFree(
         return status;
     }
 
+    status = DmGpioLinesUnregister(controller);
+    if (status != OS_EOK) {
+        ERROR("__ControllerFree: node %u keeps its controller record, GPIO node %u is still registered (%u)",
+              consumer->Node, controller->GpioNode, status);
+        consumer->Controller = controller;
+        __ControllerEnd(controller, "its GPIO node could not be unregistered");
+        return status;
+    }
+
     consumer->Controller = NULL;
     __ControllerUnlink(controller);
     free(controller);
@@ -248,7 +313,7 @@ __ControllerManifest(
 
     // The rules come from the manifest of the driver the device record
     // names, never from the request. The lookup takes a lock of its own that
-    // is safe to take with a bus lock and the dependency lock held.
+    // is safe to take with the dependency lock held.
     status = DmDriverControllerManifest(driverHandle, keys);
     if (status != OS_EOK) {
         ERROR("__ControllerManifest: node %u driver %u manifest could not be read (%u)",
@@ -288,10 +353,11 @@ __ControllerCheckExisting(
 {
     oserr_t status;
 
-    // An ended record is replaced, but only once nothing uses it.
+    // An ended record is replaced, but only once nothing uses it and no call
+    // to its driver is in flight.
     if (*controller != NULL && (*controller)->State == DmControllerEnded) {
-        if (__ControllerUsers(*controller) != 0) {
-            WARNING("__ControllerCheckExisting: node %u still has users of its ended controller (%u)",
+        if (!__ControllerCanBeFreed(*controller)) {
+            WARNING("__ControllerCheckExisting: node %u still has users or calls in flight on its ended controller (%u)",
                     consumer->Node, OS_EBUSY);
             return OS_EBUSY;
         }
@@ -400,6 +466,7 @@ __ControllerCreate(
         return NULL;
     }
 
+    usched_mtx_init(&controller->OperationLock, USCHED_MUTEX_PLAIN);
     controller->Consumer = consumer;
     controller->Target.DriverHandle = driverHandle;
     controller->Target.DeviceId = deviceId;
@@ -427,6 +494,16 @@ __ControllerEnableUndo(
     _In_ int                          created)
 {
     oserr_t status;
+
+    if (registered & DEVICE_CONTROLLER_GPIO) {
+        status = DmGpioLinesUnregister(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u GPIO node could not be rolled back (%u)",
+                  consumer->Node, status);
+        } else {
+            controller->GpioNode = FDT_CONTROLLER_NONE;
+        }
+    }
 
     if (registered & DEVICE_CONTROLLER_POWER_DOMAIN) {
         status = DmControllerPowerDomainsUnregister(controller);
@@ -474,8 +551,9 @@ __ControllerEnableUndo(
 // 2. Free an ended record and refuse enabled kinds (__ControllerCheckExisting).
 // 3. Find the controller nodes (__ControllerFindNodes).
 // 4. Create a record when there is none (__ControllerCreate).
-// 5. Register the clock nodes, the pin node, the reset node and the power
-//    domain node, record the GPIO node and the kinds. The firmware kind needs only its bit in Kinds.
+// 5. Register the clock nodes, the pin node, the reset node, the power
+//    domain node and the GPIO node, and record the kinds. The firmware kind
+//    needs only its bit in Kinds.
 //    A failed registration undoes the ones before it
 //    (__ControllerEnableUndo).
 // Every check runs before a record is created. The caller releases the
@@ -556,8 +634,16 @@ __ControllerEnable(
         registered |= DEVICE_CONTROLLER_POWER_DOMAIN;
     }
 
+    // The GPIO line owner is registered last. Devices that name lines of the
+    // node wait for it, and are released once this enable has returned.
     if (kinds & DEVICE_CONTROLLER_GPIO) {
+        status = DmGpioLinesRegister(controller, nodes.GpioNode);
+        if (status != OS_EOK) {
+            __ControllerEnableUndo(consumer, controller, registered, created);
+            return status;
+        }
         controller->GpioNode = nodes.GpioNode;
+        registered |= DEVICE_CONTROLLER_GPIO;
     }
 
     controller->Kinds |= kinds;
@@ -569,6 +655,31 @@ __ControllerEnable(
            controller->PowerDomains.Node,
            (controller->Kinds & DEVICE_CONTROLLER_FIRMWARE) ? "yes" : "no");
     return OS_EOK;
+}
+
+// Restores the pin states that a failed rollback left applied, before the
+// pin kind is disabled. That sends requests to the driver, so the dependency
+// lock is given back for them, and the record is counted as a call in flight
+// so it stays meanwhile. The caller checks the users again afterwards: a
+// device may have reserved a pin state while the lock was given back.
+static oserr_t
+__ControllerRestorePins(
+    _In_ struct DmController* controller)
+{
+    oserr_t status;
+
+    status = DmControllerCallBegin(controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    DmDependencyUnlock();
+    usched_mtx_lock(&controller->OperationLock);
+    status = DmControllerPinsRestorePending(controller);
+    usched_mtx_unlock(&controller->OperationLock);
+    DmDependencyLock();
+    DmControllerCallEnd(controller);
+    return status;
 }
 
 static oserr_t
@@ -592,14 +703,33 @@ __ControllerDisable(
         return OS_EPERMISSIONS;
     }
 
+    // Pin states that a failed rollback left applied are restored first,
+    // without the dependency lock. The checks below run after it, as the
+    // record may have changed meanwhile.
+    if ((kinds & DEVICE_CONTROLLER_PINS) && DmControllerPinsHasPending(controller)) {
+        status = __ControllerRestorePins(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    // A call to the driver that no user covers, such as an interrupt route
+    // query, still reads the record, which the last disable frees.
+    if (controller->CallsInFlight != 0) {
+        WARNING("__ControllerDisable: node %u has %u calls in flight (%u)",
+                consumer->Node, controller->CallsInFlight, OS_EBUSY);
+        return OS_EBUSY;
+    }
+
     // A busy kind must leave the other kinds enabled as well, so all of them
     // are checked before anything changes. The GPIO, pin, reset and power
     // domain users are checked here. The clock users are checked by
     // DmControllerClocksUnregister, which changes nothing when a clock is
     // still held.
-    if ((kinds & DEVICE_CONTROLLER_GPIO) && controller->GpioUsers != 0) {
-        WARNING("__ControllerDisable: node %u still has %u GPIO users (%u)",
-                consumer->Node, controller->GpioUsers, OS_EBUSY);
+    if ((kinds & DEVICE_CONTROLLER_GPIO) &&
+        (controller->GpioUsers != 0 || DmGpioLinesUsers(controller) != 0)) {
+        WARNING("__ControllerDisable: node %u still has %u GPIO users and %u users of its lines (%u)",
+                consumer->Node, controller->GpioUsers, DmGpioLinesUsers(controller), OS_EBUSY);
         return OS_EBUSY;
     }
 
@@ -654,6 +784,10 @@ __ControllerDisable(
     }
 
     if (kinds & DEVICE_CONTROLLER_GPIO) {
+        status = DmGpioLinesUnregister(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
         controller->GpioNode = FDT_CONTROLLER_NONE;
     }
 
@@ -709,7 +843,7 @@ DmControllerEnd(
         return;
     }
 
-    __ControllerEnd(consumer->Controller, "its device is removed");
+    __ControllerEnd(consumer->Controller, "its device is removed or its driver has ended");
     DmControllerCollect();
 }
 
@@ -723,7 +857,7 @@ DmControllerCollect(void)
     // A record that is freed leaves the list, so its successor is read first.
     for (controller = g_controllers; controller != NULL; controller = next) {
         next = controller->Next;
-        if (controller->State != DmControllerEnded || __ControllerUsers(controller) != 0) {
+        if (!__ControllerCanBeFreed(controller)) {
             continue;
         }
 

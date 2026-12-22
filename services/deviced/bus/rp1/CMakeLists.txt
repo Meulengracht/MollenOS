@@ -9,7 +9,6 @@ add_library(deviced-rp1 STATIC
     runtime-pci.c
     runtime-source.c
     runtime.c
-    serial.c
     waiting.c
 )
 

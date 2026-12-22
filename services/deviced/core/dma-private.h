@@ -52,10 +52,13 @@ enum DmDmaHostState {
 
 /**
  * @brief DMA registration and recovery state for one host.
- * All fields are protected by g_dmDmaLock. Device is the root device's registry
- * ID, not a host number that only the bus understands. New DMA work is only
- * allowed in the Ready state. Once a stop has been requested the host stays
- * blocked until its devices are removed, even after the stop has finished.
+ * All fields are protected by g_dmDmaLock. Device is the registry ID that the
+ * bus reports as HostId in its DMA description, not a host number that only
+ * the bus understands. It names one recovery group: a PCI function on its own,
+ * the RP1 function for its children, or the bus device of a platform or ACPI
+ * bus for all of its devices. New DMA work is only allowed in the Ready state.
+ * Once a stop has been requested the host stays blocked until its devices are
+ * removed, even after the stop has finished.
  */
 typedef struct DmDmaHost {
     struct DmDmaHost*   Next;
@@ -69,9 +72,11 @@ typedef struct DmDmaHost {
 
 /**
  * @brief The last binding request for a device, and the lease that keeps its bus alive.
- * RequestId and Principal are kept when the binding goes idle. Result and Lease
- * only describe the current generation. Idle is remembered until any host stop
- * that is needed has finished.
+ * RequestId and Principal are kept when the binding goes idle, so the driver
+ * cannot reopen a retired request and no other driver can bind. They are
+ * cleared only once the process of the driver has ended and its lease is gone
+ * (DmDmaForgetDriver). Result and Lease only describe the current generation.
+ * Idle is remembered until any host stop that is needed has finished.
  */
 typedef struct DmDmaBinding {
     uint64_t             Principal;
@@ -143,6 +148,8 @@ DmDmaDrainEventsLocked(void);
 
 /** 
  * @brief Fail if a different principal has already bound this device. Needs g_dmDmaLock.
+ * The saved principal stays until DmDmaForgetDriver clears it after the exit
+ * of that driver.
  */
 __EXTERN oserr_t
 DmDmaCheckAssignmentLocked(
@@ -150,13 +157,23 @@ DmDmaCheckAssignmentLocked(
     _In_ uint64_t principal);
 
 /**
- * @brief Check the driver assignment and, if enableDma is set, the live binding. Needs g_dmDmaLock.
+ * @brief Check that a request may turn DMA on for a device. Needs g_dmDmaLock.
+ * The caller must be the driver of the device (DmDeviceCheckDriver) and hold a
+ * live DMA binding for it, on a host that has not been stopped. The binding is
+ * asked of the kernel again, because a saved grant does not prove the driver
+ * still holds it. Keep the lock held until the bus has run the request, so
+ * DMA recovery cannot retire the binding in between.
+ *
+ * @param device Registered device the request is for.
+ * @param principal Sender identity supplied by the kernel.
+ * @return OS_EOK, the error of DmDeviceCheckDriver, OS_ENOTSUPPORTED when the
+ *         device has no DMA route, OS_ECANCELLED when the binding is missing,
+ *         retired or blocked, or the kernel's error from the binding check.
  */
 __EXTERN oserr_t
 DmDmaCheckControlLocked(
     _In_ uuid_t   device,
-    _In_ uint64_t principal,
-    _In_ bool     enableDma);
+    _In_ uint64_t principal);
 
 /**
  * @brief Subscribe to kernel events. Call once while the manager starts, before any registration.
@@ -205,6 +222,29 @@ DmDmaGatherDomainWindows(
     _InOut_ OSDmaDomainParameters_t*  parameters);
 
 /**
+ * @brief One step of the DMA cleanup after the process of a device's driver
+ * has ended (DmDeviceDriverLost). Reads the pending kernel events, which
+ * releases the lease of a binding that went idle through the existing path
+ * (DmDmaLeaseRelease, with the bus's ReleaseDma). When the device holds no
+ * lease any more, the saved principal, request ID and result of the binding
+ * are cleared, so DmDmaCheckAssignmentLocked accepts the next driver. Takes
+ * g_dmDmaLock. The caller retries with a bound while OS_EBUSY is returned.
+ *
+ * @param device Registered device whose driver has ended.
+ * @param principal Principal of the driver that has ended. A binding saved for
+ *                  another principal is left as it is.
+ * @return OS_EOK when no lease is held (or the device has no DMA record),
+ *         OS_EBUSY while the lease is still held, OS_ENOTSUPPORTED when the
+ *         lease stays because the host cannot stop its hardware
+ *         (DmDmaHostStopUnsupported), or the error of the event read. The
+ *         saved binding is kept unless OS_EOK is returned.
+ */
+__EXTERN oserr_t
+DmDmaForgetDriver(
+    _In_ uuid_t   device,
+    _In_ uint64_t principal);
+
+/**
  * @brief Remove the kernel's DMA state for a device once its removal has started.
  * On error the record is kept, so the removal can be tried again. The DMA
  * domain of a translated route is destroyed after its attachment is removed.
@@ -219,7 +259,8 @@ DmDmaRemoveDevice(
  * @brief Stop all DMA below a registered host, using the bus's own stop callback.
  * This takes a temporary request on the host, so it also works while the host is
  * being removed. If the bus has no stop callback, this returns OS_ENOTSUPPORTED.
- * No bus in the tree can do a full stop yet.
+ * Only the PCI bus can stop, and only a host that is one PCI function, by
+ * turning its bus mastering off (__PciStopDma).
  */
 __EXTERN oserr_t
 DmDeviceStopDma(

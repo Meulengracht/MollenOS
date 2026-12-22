@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The requests of a device's driver that reach the dependencies of the
- * device: its stage, its reset, its clocks and supplies, the reset of the
- * PHY of an Ethernet MAC, and the two controller requests.
+ * device: its stage, its reset, its clocks and supplies, its GPIO lines, and
+ * the two controller requests.
  *
  * Every bus whose devices have a dependency plan passes these requests to
  * DmConsumerRequest, so a device answers them the same way on each bus. What
@@ -24,23 +24,22 @@
  * checks, the kinds of controller its devices may work as, whether it is
  * shutting down, and how it releases its waiting devices.
  *
- * Two states refuse requests here, each with OS_EBUSY:
- * - A bus that is shutting down serves only the requests that give something
- *   back or change nothing: DeviceStop, a controller disable, a clock rate
- *   read and a supply request.
- * - A device whose last PHY reset failed counts as not prepared. It can be
- *   stopped, and prepared again, which stops it first.
+ * The request gate (DmConsumerRequestBegin and DmConsumerRequestEnd) marks a
+ * device busy while one request of its driver runs, so that request can run
+ * without the bus lock. See the locking rule in consumer.h.
+ *
+ * A bus that is shutting down refuses requests here with OS_EBUSY. It serves
+ * only the requests that give something back or change nothing: DeviceStop,
+ * a controller disable, a clock rate read and a supply request.
  */
 
 //#define __TRACE
 
 #include <ddk/devices/controller.h>
-#include <ddk/devices/ethernet.h>
 #include <ddk/utils.h>
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
-#include <firmware/bindings/ethernet.h>
 
 // Refuses a request while the bus of the device shuts down. A bus without
 // the rule never shuts down under its devices.
@@ -59,24 +58,6 @@ __RequireRunningBus(
     return OS_EBUSY;
 }
 
-// Refuses a request for a device whose last PHY reset failed. Its PHY may
-// still be held in reset, so the device counts as not prepared until its
-// driver stops it.
-static oserr_t
-__RequireWorkingPhy(
-    _In_ const struct DmDependencyConsumer* consumer,
-    _In_ uuid_t                             deviceId,
-    _In_ const char*                        request)
-{
-    if (!DmPhyResetHasFailed(consumer)) {
-        return OS_EOK;
-    }
-
-    TRACE("__RequireWorkingPhy: device %u %s after a failed PHY reset (%u)",
-          deviceId, request, OS_EBUSY);
-    return OS_EBUSY;
-}
-
 // Checks the argument of a request that carries one reserved word, which
 // must be zero.
 static oserr_t
@@ -91,27 +72,6 @@ __CheckReservedWord(
               consumer->Node, request, buffer, length, OS_EINVALPARAMS);
         return OS_EINVALPARAMS;
     }
-    return OS_EOK;
-}
-
-// Stops a device: releases its dependencies, and then ends its use of the
-// reset line of its PHY. A device stays a user of that line until its clocks
-// are released. A failed release keeps what is left for the next stop.
-static oserr_t
-__RequestStop(
-    _InOut_ struct DmDependencyConsumer*         consumer,
-    _In_    uuid_t                               principal,
-    _In_    const struct DmConsumerRequestRules* rules)
-{
-    oserr_t status;
-
-    // DmConsumerSetStage logs its own failures.
-    status = DmConsumerSetStage(consumer, principal, DeviceStop, &rules->Stage);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    DmPhyResetRelease(consumer);
     return OS_EOK;
 }
 
@@ -136,32 +96,15 @@ __RequestStage(
     }
 
     stage = *(const enum DeviceStage*)buffer;
-    if (stage == DeviceStop) {
-        return __RequestStop(consumer, principal, rules);
-    }
-
-    status = __RequireRunningBus(rules, deviceId, "stage request");
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // A failed PHY reset left the device unusable. It cannot start, and a
-    // new prepare first undoes the old one, the reset line included.
-    if (DmPhyResetHasFailed(consumer)) {
-        if (stage == DeviceStart) {
-            TRACE("__RequestStage: device %u start after a failed PHY reset (%u)", deviceId, OS_EBUSY);
-            return OS_EBUSY;
-        }
-
-        if (stage == DevicePrepare) {
-            status = __RequestStop(consumer, principal, rules);
-            if (status != OS_EOK) {
-                return status;
-            }
+    if (stage != DeviceStop) {
+        status = __RequireRunningBus(rules, deviceId, "stage request");
+        if (status != OS_EOK) {
+            return status;
         }
     }
 
-    // DmConsumerSetStage logs its own failures.
+    // DmConsumerSetStage logs its own failures. A failed stop keeps what is
+    // left for the next stop.
     return DmConsumerSetStage(consumer, principal, stage, &rules->Stage);
 }
 
@@ -188,11 +131,6 @@ __RequestDeviceReset(
         return status;
     }
 
-    status = __RequireWorkingPhy(consumer, deviceId, "device reset");
-    if (status != OS_EOK) {
-        return status;
-    }
-
     // No idle check on purpose: a device keeps its DMA context and its
     // interrupt lines over a reset. The stop path keeps its own check.
     status = DmConsumerReset(consumer, principal);
@@ -201,27 +139,6 @@ __RequestDeviceReset(
         return status;
     }
     return OS_EOK;
-}
-
-// Handles a clock rate read. The answer comes from the owner of the clock,
-// or from the firmware description of a fixed clock.
-static oserr_t
-__RequestClockRate(
-    _InOut_ struct DmDependencyConsumer* consumer,
-    _In_    uuid_t                       deviceId,
-    _In_    uuid_t                       principal,
-    _InOut_ void*                        buffer,
-    _In_    size_t                       length)
-{
-    oserr_t status;
-
-    status = __RequireWorkingPhy(consumer, deviceId, "clock rate request");
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // DmConsumerClockRate logs its own failures.
-    return DmConsumerClockRate(consumer, principal, buffer, length);
 }
 
 // Handles a minimum clock rate request, which may make a clock faster.
@@ -241,42 +158,15 @@ __RequestClockMinRate(
         return status;
     }
 
-    status = __RequireWorkingPhy(consumer, deviceId, "minimum clock rate request");
-    if (status != OS_EOK) {
-        return status;
-    }
-
     // DmConsumerClockMinRate logs its own failures.
     return DmConsumerClockMinRate(consumer, principal, buffer, length);
-}
-
-// Handles a supply request. It stays available while the bus shuts down, so
-// a driver that runs a supply itself can still switch it off.
-static oserr_t
-__RequestSupply(
-    _InOut_ struct DmDependencyConsumer* consumer,
-    _In_    uuid_t                       deviceId,
-    _In_    uuid_t                       principal,
-    _InOut_ void*                        buffer,
-    _In_    size_t                       length)
-{
-    oserr_t status;
-
-    status = __RequireWorkingPhy(consumer, deviceId, "supply request");
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // DmConsumerSupplyControl logs its own failures.
-    return DmConsumerSupplyControl(consumer, principal, buffer, length);
 }
 
 // Handles DeviceControllerEnable and DeviceControllerDisable. A kind that the
 // bus does not allow is refused before the controller layer is asked. An
 // enable is refused while the bus shuts down. A disable is not, so a driver
-// can still give its controller back. After a successful enable, the devices
-// that waited for the new owners go to their drivers: first the ones of this
-// bus, then the ones of every other bus, from a job of their own.
+// can still give its controller back. DmConsumerRequest releases the devices
+// that waited for the new owners after a successful enable.
 static oserr_t
 __RequestController(
     _InOut_ struct DmDependencyConsumer*         consumer,
@@ -313,78 +203,19 @@ __RequestController(
         }
     }
 
-    // DmControllerControl logs its own failures.
+    // DmControllerControl logs its own failures. It needs the dependency
+    // lock, and gives it back only for the requests to the driver that a
+    // disable may make.
+    DmDependencyLock();
     status = DmControllerControl(consumer, deviceId, principal, request, buffer, length);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Both releases only queue jobs, so no waiting device is bound before
-    // this request has answered.
-    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
-        rules->ReleaseWaiting(rules->Bus);
-        DmWaitingNotifyOtherBuses(rules->Bus);
-    }
-    return OS_EOK;
+    DmDependencyUnlock();
+    return status;
 }
 
-// Pulses the reset line of the PHY of a prepared Ethernet MAC for its
-// driver. The line is the one the firmware node of the MAC names, on any
-// GPIO controller that works. Call without the dependency lock:
-// DmPhyResetPulse takes it for each GPIO request and not across its waits.
+// Sorts a request to its handler. Runs without the dependency lock: each
+// handler takes it for the short sections that need it.
 static oserr_t
-__RequestPhyReset(
-    _InOut_ struct DmDependencyConsumer*         consumer,
-    _In_    uuid_t                               deviceId,
-    _In_    uuid_t                               principal,
-    _In_    const void*                          buffer,
-    _In_    size_t                               length,
-    _In_    const struct DmConsumerRequestRules* rules)
-{
-    struct DeviceEthernetConfiguration configuration;
-    oserr_t                            status;
-
-    status = __RequireRunningBus(rules, deviceId, "PHY reset");
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = __CheckReservedWord(consumer, "PHY reset", buffer, length);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // DmConsumerRequirePreparedBy logs why a request is refused.
-    status = DmConsumerRequirePreparedBy(consumer, principal, "PHY reset");
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = __RequireWorkingPhy(consumer, deviceId, "PHY reset");
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = FdtEthernetConfiguration(consumer->Tree, consumer->Node, &configuration);
-    if (status != OS_EOK) {
-        ERROR("__RequestPhyReset: node %u Ethernet configuration could not be read (%u)",
-              consumer->Node, status);
-        return status;
-    }
-
-    // A MAC without a reset line has nothing to pulse. This is a normal setup.
-    if (!configuration.Reset.GpioPresent) {
-        TRACE("__RequestPhyReset: device %u has no PHY reset line", deviceId);
-        return OS_EOK;
-    }
-
-    // DmPhyResetPulse logs its own failures.
-    return DmPhyResetPulse(consumer, &configuration.Reset);
-}
-
-// Sorts a request that runs with the dependency lock held to its handler.
-static oserr_t
-__RequestLocked(
+__RequestDependencies(
     _InOut_ struct DmDependencyConsumer*         consumer,
     _In_    uuid_t                               deviceId,
     _In_    uuid_t                               principal,
@@ -399,16 +230,25 @@ __RequestLocked(
         case OSIOCTLREQUEST_DEVICE_RESET:
             return __RequestDeviceReset(consumer, deviceId, principal, buffer, length, rules);
         case OSIOCTLREQUEST_CLOCK_RATE:
-            return __RequestClockRate(consumer, deviceId, principal, buffer, length);
+            // The answer comes from the owner of the clock, or from the
+            // firmware description of a fixed clock. DmConsumerClockRate
+            // logs its own failures.
+            return DmConsumerClockRate(consumer, principal, buffer, length);
         case OSIOCTLREQUEST_CLOCK_MIN_RATE:
             return __RequestClockMinRate(consumer, deviceId, principal, buffer, length, rules);
         case OSIOCTLREQUEST_SUPPLY_CONTROL:
-            return __RequestSupply(consumer, deviceId, principal, buffer, length);
+            // Stays available while the bus shuts down, so a driver that runs
+            // a supply itself can still switch it off. DmConsumerSupplyControl
+            // logs its own failures.
+            return DmConsumerSupplyControl(consumer, principal, buffer, length);
         case OSIOCTLREQUEST_CONTROLLER_ENABLE:
         case OSIOCTLREQUEST_CONTROLLER_DISABLE:
             return __RequestController(consumer, deviceId, principal, request, buffer, length, rules);
+        case OSIOCTLREQUEST_GPIO_LINE:
+            // DmConsumerGpioLine logs its own failures.
+            return DmConsumerGpioLine(consumer, deviceId, principal, buffer, length, rules);
         default:
-            TRACE("__RequestLocked: device %u request 0x%x is not supported", deviceId, request);
+            TRACE("__RequestDependencies: device %u request 0x%x is not supported", deviceId, request);
             return OS_ENOTSUPPORTED;
     }
 }
@@ -425,18 +265,86 @@ DmConsumerRequest(
 {
     oserr_t status;
 
-    // The pulse of a PHY reset waits for milliseconds. It takes the
-    // dependency lock itself, only around each GPIO request.
-    if (request == OSIOCTLREQUEST_ETHERNET_PHY_RESET) {
-        return __RequestPhyReset(consumer, deviceId, principal, buffer, length, rules);
-    }
-
+    // The requests to owners and drivers run without the dependency lock.
     // Preparing or stopping a device may have ended a controller whose
-    // driver stopped answering. Such a record is freed once its last user is
-    // gone, so every request collects them before the lock is given back.
+    // driver stopped answering. Such a record is freed once nothing uses it,
+    // so every request collects them afterwards, in a short section under
+    // the dependency lock. Collecting sends no request to a driver.
+    status = __RequestDependencies(consumer, deviceId, principal, request, buffer, length, rules);
     DmDependencyLock();
-    status = __RequestLocked(consumer, deviceId, principal, request, buffer, length, rules);
     DmControllerCollect();
     DmDependencyUnlock();
+
+    // After an enable, the devices that waited for the new owners go to their
+    // drivers: first the ones of this bus, then the ones of every other bus,
+    // from a job of their own. The release of this bus takes the bus lock and
+    // then the dependency lock, so it runs only after the dependency lock is
+    // given back. Both releases only queue jobs, so no waiting device is
+    // bound before this request has answered.
+    if (status == OS_EOK && request == OSIOCTLREQUEST_CONTROLLER_ENABLE) {
+        rules->ReleaseWaiting(rules->Bus);
+        DmWaitingNotifyOtherBuses(rules->Bus);
+    }
     return status;
+}
+
+oserr_t
+DmConsumerRequestBegin(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    struct usched_mtx*           busLock,
+    _In_    struct usched_cnd*           busIdle,
+    _In_    DmConsumerBusCheckFn         checkBus,
+    _In_    void*                        context)
+{
+    oserr_t status;
+
+    usched_mtx_lock(busLock);
+    for (;;) {
+        // The bus may have started its removal while this request waited,
+        // so it is asked again after every wait. checkBus logs a refusal.
+        status = checkBus(context);
+        if (status != OS_EOK) {
+            usched_mtx_unlock(busLock);
+            return status;
+        }
+
+        if (consumer->RequestState == DmConsumerIdle) {
+            break;
+        }
+
+        // Another request of the same driver runs for this device. Wait until
+        // it marks the device idle. usched_cnd_wait gives the bus lock back
+        // while it waits, and takes it again before it returns.
+        TRACE("DmConsumerRequestBegin: node %u waits for the request that runs", consumer->Node);
+        usched_cnd_wait(busIdle, busLock);
+    }
+
+    consumer->RequestState = DmConsumerBusy;
+    usched_mtx_unlock(busLock);
+    return OS_EOK;
+}
+
+void
+DmConsumerRequestEnd(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    struct usched_mtx*           busLock,
+    _In_    struct usched_cnd*           busIdle)
+{
+    usched_mtx_lock(busLock);
+    if (consumer->RequestState != DmConsumerBusy) {
+        ERROR("DmConsumerRequestEnd: node %u ends a request but was not busy", consumer->Node);
+    }
+    consumer->RequestState = DmConsumerIdle;
+
+    // Requests of other devices of the bus wait on the same condition, so
+    // all of them are woken. Each checks its own device again.
+    usched_cnd_notify_all(busIdle);
+    usched_mtx_unlock(busLock);
+}
+
+int
+DmConsumerIsBusy(
+    _In_ const struct DmDependencyConsumer* consumer)
+{
+    return consumer->RequestState == DmConsumerBusy;
 }
