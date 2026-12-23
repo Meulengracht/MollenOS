@@ -176,7 +176,7 @@ RpiClockGetRate(
 
 // Reads the rate, and sets it only when the clock runs slower than minimum.
 // That is two firmware calls at most, 40 ms with RPI_MAILBOX_CALL_DEADLINE_US,
-// which fits deviced's 100 ms for the request. CallLock must be held, so no
+// which fits deviced's 1000 ms for the request. CallLock must be held, so no
 // other request changes the clock between the read and the set.
 static oserr_t
 __SetMinRate(

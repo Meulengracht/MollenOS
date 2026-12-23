@@ -76,9 +76,9 @@
 // microseconds, from the start of the call to the answer. A firmware property call
 // normally finishes well within a millisecond, a clock change within a few.
 // deviced gives each GPIO or clock request
-// DM_CONTROLLER_CALL_DEADLINE_MS (100 ms). Setting a GPIO direction
+// DM_CONTROLLER_CALL_DEADLINE_MS (1000 ms). Setting a GPIO direction
 // and raising a clock rate take two calls each. Two calls of 20 ms take
-// 40 ms, which leaves 60 ms for IPC and for scheduling the driver.
+// 40 ms, which leaves 960 ms for IPC and for scheduling the driver.
 #define RPI_MAILBOX_CALL_DEADLINE_US 20000U
 
 // Deadline of the one call that tells the firmware to stop driving the
@@ -90,12 +90,12 @@
 // (branch rpi-6.12.y, rpi_firmware_transaction in
 // drivers/firmware/raspberrypi.c) waits 3 seconds for every firmware call
 // and does not retry. deviced waits DM_CONTROLLER_DISPLAY_STOP_DEADLINE_MS
-// (3500 ms) for this request. While the call waits, CallLock and the service
-// lock are held, so every other request to this driver waits too.
+// (3500 ms) for this request. While the call waits, CallLock and the device's
+// ServeLock are held, so every other request to this driver waits too.
 #define RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US 3000000U
 
 // Deadline of one call during setup, in microseconds. No request of deviced
-// waits for setup, so the 100 ms above do not limit it. Right after boot the
+// waits for setup, so the 1000 ms above do not limit it. Right after boot the
 // firmware can be slow: on the Compute Module 5 it left the first call
 // without an answer for more than 20 ms in two boots, and the driver then
 // gave the device up, so no firmware clock had an owner. Linux (branch

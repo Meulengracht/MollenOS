@@ -137,9 +137,9 @@ firmware's `CallLock`.
 Each call that serves a GPIO or clock request has 20 ms
 (`RPI_MAILBOX_CALL_DEADLINE_US`) from its start to the answer, both waits
 together. A property call normally takes well under a millisecond, and a few
-milliseconds for a clock change. deviced gives each of these requests 100 ms
+milliseconds for a clock change. deviced gives each of these requests 1000 ms
 (`DM_CONTROLLER_CALL_DEADLINE_MS`). Setting a GPIO direction and raising a
-clock rate take two calls each, so the worst case is 40 ms and 60 ms are
+clock rate take two calls each, so the worst case is 40 ms and 960 ms are
 left for IPC and scheduling.
 
 The display stop call has 3 seconds (`RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US`),
@@ -158,7 +158,7 @@ example `RPI-FW 7: the firmware answered display stop tag 0x00030066 after 250 m
 
 The calls of setup (step 6 above) have one second each
 (`RPI_MAILBOX_SETUP_DEADLINE_US`). No request of deviced waits for setup, so
-the 100 ms do not limit them. Right after boot the firmware can be slow: on
+the 1000 ms do not limit them. Right after boot the firmware can be slow: on
 the Compute Module 5 the first call got no answer within 20 ms in two boots
 (2026-12-13 and 2026-12-14). The driver then gave the device up, no firmware
 clock had an owner, and the V3D module and the scaler never started. Linux

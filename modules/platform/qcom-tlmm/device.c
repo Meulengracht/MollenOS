@@ -52,9 +52,9 @@
  * Who decides about a pin: deviced asks for a route, and connects the pin
  * when a driver reserves its line. The PDC pin is the one of the line of
  * the pin's resource, as the bus gave the resources at start. A connect
- * whose line is another GSIV is refused. Only deviced can reach the gpio
- * contract of this driver: it learns the endpoint from deviced, and the
- * other GPIO drivers of the tree do not check their caller either.
+ * whose line is another GSIV is refused. Only deviced is meant to call the
+ * gpio contract of this driver, but nothing here enforces that: the host's
+ * GPIO adapter does not check who sends a request, for any GPIO driver.
  *
  * A driver that starts again (after a crash) begins with every pin idle.
  * PDC enables that an earlier run set stay set, as the PDC also serves pins
@@ -76,10 +76,11 @@
  *    removes the window again.
  *
  * Locking: the host's Lock serializes registration and the module stop,
- * which call deviced. The host's ServiceLock protects the list and the
- * serving state, and a request from deviced holds it while it runs (the
- * host's GPIO adapter takes it). It is never held across a call to deviced,
- * and the requests never call deviced. Order: Lock, then ServiceLock.
+ * which call deviced. The host's ListLock protects the list. The ServeLock
+ * of a TLMM protects its serving state, and a request from deviced holds it
+ * while it runs (the host's GPIO adapter takes it). Neither is held across a
+ * call to deviced, and the requests never call deviced. Order: Lock, then
+ * ListLock or ServeLock, which are never held together.
  */
 
 #include <controller-module.h>
@@ -327,8 +328,8 @@ __TlmmCheck(
     return OS_EOK;
 }
 
-// Step 0 of the teardown. The host holds its ServiceLock, so no request
-// changes the pins while this counts them.
+// Step 0 of the teardown. The host holds the ServeLock of the TLMM, so no
+// request changes the pins while this counts them.
 static oserr_t
 __TlmmCanStop(
     _In_ PlatformControllerDevice_t* record)
@@ -357,7 +358,7 @@ __TlmmRestore(
 
 /////////////////////////////////////////////////////////////////////////////
 // The interrupt requests of gpio.gr. The host's GPIO adapter runs each with
-// its ServiceLock held, for a TLMM that serves.
+// the ServeLock of the TLMM held, once the TLMM serves.
 
 // interrupt_route: the interrupt resource that carries a pin. The flags do
 // not matter for the route. OS_ENOTSUPPORTED for a pin without a line of its

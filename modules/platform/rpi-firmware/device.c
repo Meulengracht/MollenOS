@@ -52,27 +52,28 @@
  * Locking:
  * - The host's Lock serializes registration and the module stop. These call
  *   deviced and may hold the lock for a long time.
- * - The host's ServiceLock protects the device list and the serving state.
- *   A GPIO, clock or firmware request holds it while it runs (the
- *   contract adapters of the host take it), so stopping to serve waits for
- *   a running request. It is never held across
- *   a call to deviced, because deviced may send a request while it handles
+ * - The host's ListLock protects the device list, for short sections only.
+ * - The device's ServeLock protects its serving state. A GPIO, clock or
+ *   firmware request holds it while it runs (the contract adapters of the
+ *   host take it), so stopping to serve waits for a running request. It is
+ *   never held across a call to deviced, because deviced may send a request while it handles
  *   our call (during DeviceControllerEnable) and that request needs this
  *   lock.
  * - The firmware's CallLock serializes property calls. Order: Lock, then
- *   ServiceLock, then CallLock.
- * - A display stop holds ServiceLock and CallLock for up to 3 seconds
+ *   ServeLock, then CallLock.
+ * - A display stop holds ServeLock and CallLock for up to 3 seconds
  *   (RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US). Every other request, and
  *   stopping to serve, waits that long. A GPIO or clock request holds them
  *   for at most two calls of 20 ms.
  *
  * Requests: the contract adapters of the host call the chip functions of the
- * tables below with ServiceLock held. deviced waits for each answer with its
- * platform bus lock held, so a chip function must never call deviced: such a
- * call would hang until deviced's deadline for the request, 100 ms for a
- * GPIO or clock request and 3500 ms for the display stop (see mailbox.h).
+ * tables below with ServeLock held. deviced waits for each answer with the
+ * operation lock of the controller held, so a chip function must never call
+ * deviced: such a call can hang until deviced's deadline for the request,
+ * 1000 ms for a GPIO or clock request and 3500 ms for the display stop (see
+ * mailbox.h).
  * Everything the chip functions reach was checked for that:
- * - ServiceLock and the firmware's CallLock. Neither is held by anything
+ * - ServeLock and the firmware's CallLock. Neither is held by anything
  *   that calls deviced.
  * - The mailbox registers, mapped at setup. Accesses are plain loads and
  *   stores (DeviceIoRead and DeviceIoWrite), no system calls.
