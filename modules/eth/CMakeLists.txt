@@ -5,5 +5,7 @@ if (NOT DEFINED VALI_BUILD)
 endif ()
 
 add_subdirectory(common)
+add_subdirectory(e1000e)
 add_subdirectory(genet)
 add_subdirectory(rp1-gem)
+add_subdirectory(usb-cdc)

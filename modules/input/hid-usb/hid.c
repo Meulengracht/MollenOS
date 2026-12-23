@@ -145,15 +145,10 @@ static int __SelectInterface(
         return 1;
     }
 
-    status = UsbExecutePacket(
+    status = UsbSetInterface(
             &hidDevice->Base->DeviceContext,
-            USBPACKET_DIRECTION_INTERFACE,
-            USBPACKET_TYPE_SET_INTERFACE,
-            interface->base.AlternativeSetting,
-            0,
             interface->base.NumInterface,
-            0,
-            NULL
+            interface->base.AlternativeSetting
     );
     if (status != USBTRANSFERCODE_SUCCESS) {
         ERROR("__SelectInterface failed to select interface %u setting %u: %u",

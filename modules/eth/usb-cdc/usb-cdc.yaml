@@ -1,0 +1,13 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # The driver has no hardware of its own. The USB host controller driver
+  # moves the frames, and the driver talks to it over RPC.
+  capabilities: []
+
+  # USB devices of the communications class (0x02). That is the class of the
+  # device, or of its first interface when the device names none. The driver
+  # reads the descriptors and leaves what is not an Ethernet adapter alone,
+  # for example a serial adapter.
+  type:
+    - class: 0xCABB
+    - subclass: 0x20000

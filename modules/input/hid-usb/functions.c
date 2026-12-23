@@ -160,7 +160,7 @@ __FillHidDescriptor(
         &hidDevice->Base->DeviceContext,
         USBPACKET_DIRECTION_IN,
         USBPACKET_TYPE_GET_DESC,
-        0,
+        hidDevice->Base->DeviceContext.configuration_index,
         USB_DESCRIPTOR_CONFIG,
         0,
         (uint16_t)length,

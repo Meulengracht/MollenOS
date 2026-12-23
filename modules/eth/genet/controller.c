@@ -237,8 +237,14 @@ static oserr_t
 __StartPhy(
     _InOut_ GenetController_t* controller)
 {
-    uuid_t  deviceId = controller->Device->Id;
-    oserr_t status;
+    PhyConfiguration_t configuration = {
+        .Mode = controller->Configuration.Mode,
+        .Address = controller->Configuration.PhyAddress,
+        .MaxSpeed = controller->Configuration.MaxSpeed,
+        .ResetMode = PhyResetModeSoftware
+    };
+    uuid_t             deviceId = controller->Device->Id;
+    oserr_t            status;
 
     // The device is prepared, which the line request needs. The pulse logs
     // its own failure, with the device and the line.
@@ -266,7 +272,7 @@ __StartPhy(
     status = PhyInitialize(
         &controller->Phy,
         &controller->Bus,
-        &controller->Configuration
+        &configuration
     );
     if (status != OS_EOK) {
         ERROR("GENET %u: setting up the PHY at address %u failed: %u",
