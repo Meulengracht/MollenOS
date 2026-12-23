@@ -20,10 +20,14 @@
  *   runtime.c    NetworkRuntimeStart and NetworkRuntimeStop: the order in
  *                which the stack, the worker and the hooks are started and
  *                stopped
- *   worker.c     the worker loop: the clock, the wait for work and the
- *                latency reports
+ *   worker.c     the worker loop: the clock, the service of the adapter
+ *                ports, the wait for work and the latency reports
+ *   latency.c    the rule that decides when a latency report is due, with a
+ *                header of its own (latency.h)
  *   config.c     the fixed limits of the stack and its configuration
  *   backend.c    the backend of the bridge on the real adapter registry
+ *   interfaces.c the query for an interface, which other jobs hand to the
+ *                worker and wait for
  *
  * protocols.c is in this directory too and has its own header. It says which
  * protocol modules the stack gets.
@@ -62,9 +66,10 @@ enum NetworkRuntimeState {
 };
 
 /**
- * @brief The one runtime of netd. Core and the events exist from a successful
- * NetworkRuntimeStart until NetworkRuntimeStop has freed them, and so does
- * Inet, the Internet socket layer that the stack holds. State is read
+ * @brief The one runtime of netd. Core exists from a successful
+ * NetworkRuntimeStart until NetworkRuntimeStop has freed it, and so does
+ * Inet, the Internet socket layer that the stack holds. The events exist from
+ * the first start until netd exits. State is read
  * by the worker and by the thread that starts and stops the runtime, so it is
  * an atomic. LastClock and Random are used by the stack worker once the worker
  * runs.
@@ -75,7 +80,8 @@ typedef struct NetworkRuntime {
     NetIfconfig_t* Ifconfig;
     uuid_t         Job;
     // The event set the worker waits on, and the event in it that wakes the
-    // worker. Both are -1 while they do not exist.
+    // worker. The set also holds the client of each port of the adapter
+    // registry. Both are -1 until the first start.
     int         EventSet;
     int         Wake;
     atomic_int  State;
@@ -84,9 +90,10 @@ typedef struct NetworkRuntime {
 } NetworkRuntime_t;
 
 /**
- * @brief The worker loop. It runs passes until the state says
- * NETWORK_RUNTIME_STOPPING, then runs the shutdown of the stack until the
- * stack is idle, and sets NETWORK_RUNTIME_DRAINED (worker.c).
+ * @brief The worker loop. Each round services the ports of the adapter registry
+ * and runs a pass. When the state says NETWORK_RUNTIME_STOPPING, the round runs
+ * the shutdown of the stack in place of the pass, until the stack is idle. The
+ * loop then sets NETWORK_RUNTIME_DRAINED and ends (worker.c).
  *
  * @param context The runtime.
  * @param cancellationToken Not used.
@@ -136,5 +143,16 @@ void
 NetworkRuntimeGetBackend(
     _In_  NetworkRuntime_t*   runtime,
     _Out_ NetBridgeBackend_t* backendOut);
+
+/**
+ * @brief Has the worker read an interface and waits for the answer. The runtime
+ * must be running. See NetworkRuntimeNextInterface for the parameters and the
+ * errors (interfaces.c).
+ */
+oserr_t
+NetworkRuntimeQueryInterface(
+    _In_  NetworkRuntime_t*       runtime,
+    _In_  uint32_t                afterZone,
+    _Out_ NetworkInterfaceInfo_t* infoOut);
 
 #endif //!__NETD_RUNTIME_RUNTIME_PRIVATE_H__

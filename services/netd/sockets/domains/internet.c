@@ -364,9 +364,7 @@ __InternetOpen(
         return OS_ENOTSUPPORTED;
     }
 
-    // The engine client is 0 for every socket. Sockets can be shared between
-    // processes, and the layer sets no limit per client.
-    oserr = NetInetSocketOpen(g_inet, NET_INET_SOCKET_DATAGRAM, 0, socket->Handle.ID, &send, &receive, &domain->Ref);
+    oserr = NetInetSocketOpen(g_inet, NET_INET_SOCKET_DATAGRAM, socket->Handle.ID, &send, &receive, &domain->Ref);
     if (oserr == OS_EBUSY) {
         // Every socket record of the stack is in use (ENOBUFS).
         return OS_EBUFFER;
@@ -376,14 +374,6 @@ __InternetOpen(
     }
     domain->State = INTERNET_SOCKET_OPEN;
     return OS_EOK;
-}
-
-// The stack keeps the address of a socket and drops it with the socket.
-static void
-__InternetFreeAddress(
-    _In_ Socket_t* socket)
-{
-    _CRT_UNUSED(socket);
 }
 
 // Starts socket teardown once the final reference is gone. Answers any pending
@@ -569,14 +559,6 @@ __InternetSend(
     return OS_ENOTSUPPORTED;
 }
 
-static oserr_t
-__InternetReceive(
-    _In_ Socket_t* socket)
-{
-    _CRT_UNUSED(socket);
-    return OS_ENOTSUPPORTED;
-}
-
 oserr_t
 DomainInternetSetLayer(
     _In_ struct NetInet* inet)
@@ -630,13 +612,11 @@ DomainInternetCreate(
     // handle has joined the socket set (IOSET_ADD), since the stack reports
     // the end of the socket on that handle.
     domain->Ops.AddressAllocate = __InternetOpen;
-    domain->Ops.AddressFree     = __InternetFreeAddress;
     domain->Ops.Bind            = __InternetBind;
     domain->Ops.Connect         = __InternetConnect;
     domain->Ops.Disconnect      = __InternetDisconnect;
     domain->Ops.Accept          = __InternetAccept;
     domain->Ops.Send            = __InternetSend;
-    domain->Ops.Receive         = __InternetReceive;
     domain->Ops.Pair            = __InternetPair;
     domain->Ops.GetAddress      = __InternetGetAddress;
     domain->Ops.Destroy         = __InternetDestroy;

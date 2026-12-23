@@ -288,10 +288,10 @@ __HandleMessageRequest(
     if (control) {
         entry->AwaitReply = result == 0;
     }
-    // If sending failed, the message might still have reached the driver. The
-    // scheduler's retry timers resend it later with the same batch, run, or
-    // registration ID so the driver can spot duplicates. The fresh Gracht
-    // message ID only routes the reply.
+    // A request whose send failed did not reach the driver. The scheduler's retry
+    // timers send it later, as they do when a reply is lost. The batch, run, or
+    // registration ID stays the same, so the driver can spot duplicates. The
+    // fresh Gracht message ID only routes the reply.
     if (result != 0) {
         WARNING("NET-ADAPTER: device %u port %u: sending request %u failed: %i, it is sent again",
                 entry->Device, entry->Port, (uint32_t)request->Operation, result);

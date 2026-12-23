@@ -25,25 +25,58 @@
  * The cache does the parts that do not depend on the protocol:
  *   - It gives the IP output engine the link address of a next hop. If the
  *     address is not known yet, it has the protocol send a request and reports
- *     OS_EINPROGRESS. The output engine keeps the packet and tries again when
- *     the cache tells it that something changed (NetOutputNeighborChanged).
- *   - It sends a request again when no answer came, gives up after a number of
- *     tries, and forgets an address after some time.
+ *     OS_EINPROGRESS. The packet then waits in the cache, as a finished frame on
+ *     the entry of its next hop.
+ *   - It sends a request again when no answer came, and gives up after a number
+ *     of tries.
+ *   - It checks an address that was learned some time ago when a packet uses it
+ *     again, and forgets an address that no packet uses.
  *   - It drops the entries of an interface, or all entries, when told to.
  *
  * The protocol decides what is learned. It reads and checks its own messages,
  * and hands the cache the addresses it learned from them.
  *
  * Every entry is keyed by the interface and the address, and is in one of
- * three states:
- *   INCOMPLETE   A request was sent and no answer has arrived.
- *   REACHABLE    The link address is known.
+ * five states:
+ *   INCOMPLETE   A request was sent to every host on the link and no answer
+ *                has arrived.
+ *   REACHABLE    The link address was learned a short time ago.
+ *   STALE        The link address was learned longer ago and may be out of
+ *                date. No packet has used it since then.
+ *   PROBING      A packet used a STALE entry. A request was sent to the known
+ *                link address alone, to check that the neighbor still has it.
  *   UNREACHABLE  Nobody answered. The entry is kept for a short time, so that
  *                packets to the address fail at once and no new request is
  *                sent for each of them.
  *
- * The cache has a fixed number of entries. When it is full, the REACHABLE
- * entry that would be forgotten first makes room for a new one.
+ * Packets are sent to the known link address in REACHABLE, STALE and PROBING,
+ * so an address that is in use never makes a packet wait again while its
+ * neighbor answers. Everything the protocol learns about a neighbor makes its
+ * entry REACHABLE. A PROBING entry whose neighbor does not answer is removed,
+ * and the next packet starts over with a request to every host.
+ *
+ * A frame only waits on an INCOMPLETE entry, and at most
+ * NET_NEIGHBOR_MAX_WAITING wait on each. When there are that many, the oldest
+ * one makes room for the new one. Every frame that the cache takes leaves it
+ * exactly once:
+ *   - The answer arrives. The frames are sent in the same call, oldest first
+ *     (NetOutputSendWaiting).
+ *   - The last request got no answer, or the entry is dropped with its
+ *     interface. The frames end with OS_EHOSTUNREACHABLE.
+ *   - The whole cache is flushed at shutdown. The frames end with OS_ECANCELLED.
+ *   - The next request gets no timer. The frames end with OS_EBUSY.
+ *   - A newer frame takes the place of the oldest one. The oldest goes back to
+ *     the caller of NetNeighborCacheQueueFrame, which ends it.
+ * The cache takes all frames off an entry before it sends or ends the first.
+ *
+ * The cache has a fixed number of entries. When it is full, one entry makes
+ * room for a new one. The first of these that exists is taken:
+ *   1. The STALE entry that no packet has used for the longest time.
+ *   2. The UNREACHABLE entry that would be removed first.
+ *   3. The REACHABLE entry that would become STALE first.
+ *   4. The PROBING entry whose next retry comes first.
+ * An INCOMPLETE entry is never taken, because a packet waits for it. This also
+ * keeps the frames that wait on it.
  *
  * Every entry has one timer while it exists. The timer events carry the number
  * of the protocol module that holds the cache, since the stack hands an event
@@ -59,18 +92,29 @@
 #include "output.h"
 #include "../../base/util/timer.h"
 
+// The most frames that wait for the link address of one neighbor. A datagram
+// socket may have this many datagrams under way, so a client that sends that
+// many to a new host loses none of them.
+#define NET_NEIGHBOR_MAX_WAITING 4
+
 /**
- * @brief Limits of a cache. All must be nonzero.
+ * @brief Limits of a cache. All but StaleNanoseconds must be nonzero.
  */
 typedef struct NetNeighborConfig {
     // The number of entries.
     uint32_t MaxNeighbors;
-    // How many requests are sent for one address before the cache gives up.
+    // How many requests are sent for one address before the cache gives up. A
+    // check of a known address sends as many.
     uint32_t MaxRequests;
     // The time between two requests for one address.
     uint64_t RetryNanoseconds;
-    // A known address is forgotten after this time.
+    // A known address is used without a check for this time after it was
+    // learned. Then its entry becomes STALE.
     uint64_t ReachableNanoseconds;
+    // A STALE entry that no packet uses is removed after this time. With zero
+    // it is removed at once, so an address is forgotten when its reachable
+    // time ends.
+    uint64_t StaleNanoseconds;
     // An address that did not answer is asked for again after this time at
     // the earliest.
     uint64_t UnreachableNanoseconds;
@@ -81,7 +125,10 @@ typedef struct NetNeighborConfig {
  * The protocol looks up the interface, its adapter and the source address
  * every time, since they may have changed since the last request.
  *
- * @param now Time of the request, in monotonic nanoseconds.
+ * @param now             Time of the request, in monotonic nanoseconds.
+ * @param linkDestination Link address the request is sent to, NET_MAC_SIZE
+ *        bytes. This is the broadcast address while the link address of the
+ *        neighbor is not known, and the known link address for a check.
  * @return OS_EOK if the request was handed to the adapter. OS_ENOENT or
  *         OS_ENOTCONNECTED if no request can be sent from this interface
  *         until something changes there: the interface is gone, has no
@@ -92,7 +139,8 @@ typedef oserr_t (*NetNeighborSendRequest_t)(
     _In_ void*                    context,
     _In_ uint64_t                 now,
     _In_ const NetInterfaceRef_t* interfaceRef,
-    _In_ const NetAddress_t*      address);
+    _In_ const NetAddress_t*      address,
+    _In_ const uint8_t*           linkDestination);
 
 /**
  * @brief What the protocol gives a new cache.
@@ -101,8 +149,8 @@ typedef struct NetNeighborCacheSetup {
     NetNeighborConfig_t      Config;
     // The timer queue of the stack. Must outlive the cache.
     NetTimerQueue_t*         Timers;
-    // The output engine that is told about changes, or NULL. Must outlive the
-    // cache.
+    // The output engine that sends and ends the waiting frames. Must outlive the
+    // cache. With NULL no frame can wait.
     NetOutput_t*             Output;
     // Sends the requests of the protocol, with Context as its context.
     NetNeighborSendRequest_t SendRequest;
@@ -111,11 +159,11 @@ typedef struct NetNeighborCacheSetup {
 
 /**
  * @brief Counters of a cache. Resolved counts the addresses that were learned
- * for an entry that existed and was not REACHABLE, and Unanswered the
- * addresses that nobody answered for. Refused counts the neighbors that could
- * not be remembered, because the cache was full of entries that cannot make
- * room or no timer was free. Evicted counts the entries that made room for
- * another.
+ * for an entry that existed without a link address, and Unanswered the
+ * addresses that nobody answered for, also when the address was known and only
+ * checked. Refused counts the neighbors that could not be remembered, because
+ * the cache was full of entries that cannot make room or no timer was free.
+ * Evicted counts the entries that made room for another.
  */
 typedef struct NetNeighborStats {
     uint64_t Resolved;
@@ -138,9 +186,9 @@ NetNeighborCacheCreate(
     _Out_ NetNeighborCache_t**           cacheOut);
 
 /**
- * @brief Frees a cache. Timers that are still scheduled are not cancelled, so
- * the cache must be flushed first while the timer queue still exists. NULL is
- * allowed.
+ * @brief Frees a cache. Timers that are still scheduled are not cancelled and
+ * waiting frames are not ended, so the cache must be flushed first while the
+ * timer queue still exists. NULL is allowed.
  */
 __EXTERN void
 NetNeighborCacheDestroy(
@@ -158,18 +206,17 @@ NetNeighborCacheSetModule(
     _In_ uint32_t            module);
 
 /**
- * @brief Gives the link address of an address on an interface. This is the
- * body of a NetOutputResolve_t. A miss adds an INCOMPLETE entry and sends the
- * first request.
+ * @brief Gives the link address of an address on an interface. A miss adds an
+ * INCOMPLETE entry and sends the first request. The first call that finds a
+ * STALE entry gets its link address at once and starts the check of it.
  *
  * @param address Address to resolve. Addresses are compared as whole values,
  *        so the protocol must hand over the same value for the same address.
  * @return OS_EOK with the neighbor if the address is known. OS_EINPROGRESS if
- *         a request is on its way, in which case the output engine is told
- *         when the answer arrives or the cache gives up. OS_EHOSTUNREACHABLE
- *         if nobody answered, or no request can be sent from the interface.
- *         OS_EBUSY if the cache is full and no entry can make room, or no
- *         timer is free.
+ *         a request is on its way, in which case a frame may wait for the
+ *         answer (NetNeighborCacheQueueFrame). OS_EHOSTUNREACHABLE if nobody
+ *         answered, or no request can be sent from the interface. OS_EBUSY if
+ *         the cache is full and no entry can make room, or no timer is free.
  */
 __EXTERN oserr_t
 NetNeighborCacheResolve(
@@ -180,11 +227,30 @@ NetNeighborCacheResolve(
     _Out_ NetNeighbor_t*           neighborOut);
 
 /**
+ * @brief Lets a finished frame wait for the link address of a neighbor. The
+ * caller has just got OS_EINPROGRESS from NetNeighborCacheResolve for the same
+ * interface and address. The top of this file lists how the wait ends.
+ *
+ * @param frame      Frame to keep. On success its packet belongs to the cache.
+ * @param droppedOut Receives the oldest frame of the entry if it had to make
+ *                   room. The caller must end it (NetOutputEndWaiting). Its
+ *                   packet reference is invalid if no frame was dropped.
+ * @return OS_EOK, OS_ENOENT if the address has no entry or its entry is not
+ *         INCOMPLETE, or OS_ENOTSUPPORTED for a cache without an output engine.
+ *         On failure the frame stays with the caller and nothing changed.
+ */
+__EXTERN oserr_t
+NetNeighborCacheQueueFrame(
+    _In_  NetNeighborCache_t*            cache,
+    _In_  const NetInterfaceRef_t*       interfaceRef,
+    _In_  const NetAddress_t*            address,
+    _In_  const NetOutputWaitingFrame_t* frame,
+    _Out_ NetOutputWaitingFrame_t*       droppedOut);
+
+/**
  * @brief Records the link address of a neighbor that the protocol learned. An
  * entry that exists is always brought up to date and becomes REACHABLE. The
- * output engine is told when the entry was not REACHABLE before, when its link
- * address changed, or when the entry had to be removed. A new entry is not
- * reported.
+ * frames that wait for the address are sent before this returns.
  *
  * @param linkAddress Link address of the neighbor, NET_MAC_SIZE bytes.
  * @param mayAdd      Whether a new entry is made when none exists. The
@@ -202,8 +268,8 @@ NetNeighborCacheLearn(
 
 /**
  * @brief Handles an expired timer of the cache: sends a request again, gives
- * up on an address or forgets an entry. An event whose entry is gone is
- * ignored.
+ * up on an address, makes an entry STALE or removes it. An event whose entry is
+ * gone is ignored.
  *
  * @param event An event that the stack handed to the module of the cache.
  */
@@ -214,9 +280,8 @@ NetNeighborCacheOnTimer(
     _In_ const NetTimerEvent_t* event);
 
 /**
- * @brief Drops every entry of one interface and cancels their timers. The
- * output engine is not told. Requests that wait for one of the entries notice
- * the change of the interface themselves.
+ * @brief Drops every entry of one interface and cancels their timers. Frames
+ * that wait for one of the entries end with OS_EHOSTUNREACHABLE.
  */
 __EXTERN void
 NetNeighborCacheFlushInterface(
@@ -225,7 +290,7 @@ NetNeighborCacheFlushInterface(
 
 /**
  * @brief Drops every entry and cancels every timer of the cache, for the
- * shutdown of its module. The output engine is not told.
+ * shutdown of its module. Waiting frames end with OS_ECANCELLED.
  */
 __EXTERN void
 NetNeighborCacheFlushAll(

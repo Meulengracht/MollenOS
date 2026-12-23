@@ -26,15 +26,16 @@
  *     a request arrived on.
  *   - It decides which senders of received messages are remembered, and hands
  *     them to its neighbor cache (output/neighbor.h).
- *   - It is the IPv4 neighbor resolver of the IP output engine. The cache
- *     answers, and asks this module to send a request when an address is not
- *     known yet. The limited broadcast address 255.255.255.255 needs no
- *     request: it always maps to the Ethernet broadcast address.
+ *   - It gives its cache to the IP output engine, which looks up the link
+ *     address of every IPv4 next hop there. The cache asks this module to send
+ *     a request when an address is not known yet.
  *
  * The cache keeps the learned addresses, sends a request again when no reply
- * came, gives up after a number of tries and forgets an address after some
- * time. The entries of an interface are dropped when its adapter is detached
- * or the interface is removed.
+ * came and gives up after a number of tries. An address that was learned some
+ * time ago stays in use and is checked with a request to its known link address
+ * alone. An address that no packet uses is forgotten. The entries of an
+ * interface are dropped when its adapter is detached or the interface is
+ * removed.
  *
  * The module is a protocol module of the stack (see core/module.h). NetArpAdd
  * creates it and adds it. The stack then calls it for ARP frames, timers and
@@ -77,10 +78,8 @@ typedef struct NetArpStats {
     uint64_t RequestsSent;
     uint64_t RepliesSent;
     uint64_t TransmitFailures;
-    // Next hops of 255.255.255.255 that were given the Ethernet broadcast
-    // address without asking the cache.
-    uint64_t Broadcasts;
-    // Addresses that were learned, and addresses that nobody answered for.
+    // Addresses that were learned, and addresses that nobody answered for,
+    // also when the address was known and only checked.
     uint64_t Resolved;
     uint64_t Unanswered;
     // A neighbor that could not be remembered, because the cache was full of
@@ -94,15 +93,15 @@ typedef struct NetArpStats {
 typedef struct NetArp NetArp_t;
 
 /**
- * @brief Creates the module, adds it to the stack and makes it the neighbor
- * resolver of IPv4 in the output engine.
+ * @brief Creates the module, adds it to the stack and gives its neighbor cache
+ * to the output engine for IPv4.
  *
  * @param services What the stack offers (see NetCoreGetServices).
  * @param arpOut   Receives the module, for statistics. The stack frees it.
  * @return OS_EOK, OS_EINVALPARAMS for a missing argument or a zero limit,
  *         OS_EOOM, the error of AddModule (for example OS_EEXISTS if ARP
  *         frames already have a handler), or OS_EEXISTS if IPv4 already has a
- *         resolver. After an error the stack must be destroyed, because it may
+ *         neighbor cache. After an error the stack must be destroyed, because it may
  *         already hold the module.
  */
 __EXTERN oserr_t

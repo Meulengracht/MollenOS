@@ -21,6 +21,10 @@
  * batches, and sends ACKs until the driver confirms it retired completed work.
  * Has no IPC dependencies because the registry (registry/transport.c) sends
  * whatever NetAdapterNextRequest returns.
+ *
+ * NetAdapterNextDeadline tells the registry worker how long it may sleep. Every
+ * time that is compared with now in this file must be covered there too, or the
+ * work behind it waits until the worker wakes for another reason.
  */
 
 #include <ddk/utils.h>
@@ -209,6 +213,19 @@ __RetryBatchRequest(
     return OS_EOK;
 }
 
+/**
+ * @brief Tells if the driver has not yet confirmed that it retired work we
+ * finished processing.
+ */
+static bool
+__HasUnconfirmedWork(
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ const NetBufferStats_t*    stats)
+{
+    return adapter->Window.Admitted > adapter->Window.Retired ||
+           stats->ProcessedCompletion > stats->AcknowledgedCompletion;
+}
+
 /** 
  * @brief Send a standalone ACK when the driver has not yet confirmed retiring
  * work we finished processing. Uses its own retry timer so it never stalls
@@ -221,16 +238,9 @@ __PrepareACK(
     _Out_   const NetAdapterRequest_t** requestOut,
     _InOut_ const NetBufferStats_t*     stats)
 {
-    bool    unconfirmed = false;
     oserr_t oserr;
-    
-    if (adapter->Window.Admitted > adapter->Window.Retired) {
-        unconfirmed = true;
-    } else if (stats->ProcessedCompletion > stats->AcknowledgedCompletion) {
-        unconfirmed = true;
-    }
 
-    if (!unconfirmed || now < adapter->Ack.Deadline) {
+    if (!__HasUnconfirmedWork(adapter, stats) || now < adapter->Ack.Deadline) {
         return OS_ENOENT;
     }
     
@@ -263,8 +273,8 @@ __PrepareACK(
 
 static bool
 __HasDrainCompleted(
-    _In_ NetAdapterSession_t*    adapter,
-    _In_ const NetBufferStats_t* stats)
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ const NetBufferStats_t*    stats)
 {
     return adapter->Drain.State == ADAPTER_DRAIN_ENDED &&
            stats->ProcessedCompletion >= adapter->Drain.Through;
@@ -278,6 +288,28 @@ __DrainInProgress(
     return adapter->Drain.State != ADAPTER_DRAIN_IDLE && now >= adapter->Drain.Deadline;
 }
 
+/**
+ * @brief Time of the next periodic poll, in case the last event was lost and no
+ * later one shows the gap. A lost TX completion holds a TX slot, so the poll
+ * comes early while the driver holds TX packets. It also comes early while
+ * completions are known to be missing, because one drain only fetches BatchSize
+ * records. With only RX buffers at the driver the port is idle and the poll is
+ * rare. Returns NET_ADAPTER_DEADLINE_NONE if the driver holds no packets.
+ */
+static uint64_t
+__DrainPollTime(
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ const NetBufferStats_t*    stats)
+{
+    if (!stats->TxOutstanding && !stats->RxOutstanding) {
+        return NET_ADAPTER_DEADLINE_NONE;
+    }
+    if (stats->TxOutstanding || adapter->Window.Highest > stats->ProcessedCompletion) {
+        return adapter->Drain.NextPoll;
+    }
+    return adapter->Drain.NextIdlePoll;
+}
+
 static bool
 __CanStartDrain(
     _In_ NetAdapterSession_t*    adapter,
@@ -286,8 +318,8 @@ __CanStartDrain(
 {
     // Start a drain right away if completions appear missing (Drain.Needed), or
     // periodically poll while packets are in flight in case an event was lost.
-    return (adapter->Drain.State == ADAPTER_DRAIN_IDLE && (adapter->Drain.Needed ||
-           ((stats->TxOutstanding || stats->RxOutstanding) && now >= adapter->Drain.NextPoll)));
+    return adapter->Drain.State == ADAPTER_DRAIN_IDLE &&
+           (adapter->Drain.Needed || now >= __DrainPollTime(adapter, stats));
 }
 
 /** 
@@ -307,7 +339,7 @@ __PrepareDrainRequest(
     if (__HasDrainCompleted(adapter, stats)) {
         adapter->Drain.State = ADAPTER_DRAIN_IDLE;
         adapter->Drain.Attempts = 0;
-        adapter->Drain.NextPoll = __NetAdapterDeadline(now, adapter->Config.PollMilliseconds);
+        __NetAdapterRestartPolls(adapter, now);
     }
 
     if (adapter->Buffers == NULL) {
@@ -341,6 +373,14 @@ __PrepareDrainRequest(
         }
         
         __UpdateSentACK(adapter, &adapter->Control.Output);
+
+        // A drain that is still open was not finished before its deadline, so
+        // sending it again is part of a recovery.
+        if (adapter->Drain.Needed || adapter->Drain.State != ADAPTER_DRAIN_IDLE) {
+            adapter->Drain.Reason = ADAPTER_DRAIN_RECOVERY;
+        } else {
+            adapter->Drain.Reason = ADAPTER_DRAIN_POLL;
+        }
         adapter->Drain.State = ADAPTER_DRAIN_SENT;
         adapter->Drain.Needed = false;
         adapter->Drain.SeenThrough = adapter->Drain.After;
@@ -483,7 +523,7 @@ __BeginRequest(
 
 static bool
 __IsAdapterDead(
-    _In_ NetAdapterSession_t* adapter)
+    _In_ const NetAdapterSession_t* adapter)
 {
     return adapter->State == NET_ADAPTER_QUARANTINED || 
            adapter->State == NET_ADAPTER_CLOSED ||
@@ -492,7 +532,7 @@ __IsAdapterDead(
 
 static bool
 __IsAdapterStoppable(
-    _In_ NetAdapterSession_t* adapter)
+    _In_ const NetAdapterSession_t* adapter)
 {
     return adapter->State == NET_ADAPTER_RUNNING || adapter->State == NET_ADAPTER_PRIME;
 }
@@ -520,8 +560,7 @@ NetAdapterNextRequest(
     }
     *requestOut = NULL;
 
-    // Quarantined, closed, and failed adapters emit no new requests until
-    // recovered externally via NetAdapterRetry.
+    // Quarantined, closed, and failed adapters emit no new requests.
     if (__IsAdapterDead(adapter)) {
         return OS_ENOENT;
     }
@@ -647,6 +686,13 @@ NetAdapterNextRequest(
         if (status == OS_EOK) {
             adapter->Window.PreferRx = 
                 (*requestOut)->Operation != SERVICE_CTT_NETADAPTER_POST_RX_BATCH_ID;
+
+            // The first TX packets at the driver start the poll interval for TX.
+            // More TX that follows does not move the poll.
+            if (!stats.TxOutstanding &&
+                (*requestOut)->Operation == SERVICE_CTT_NETADAPTER_SUBMIT_TX_BATCH_ID) {
+                adapter->Drain.NextPoll = __NetAdapterDeadline(now, adapter->Config.PollMilliseconds);
+            }
         } else if (status != OS_ENOENT && status != OS_EBUSY) {
             ERROR("NET-ADAPTER: device %u port %u: building the next batch failed: %u",
                   adapter->Device, adapter->Port, status);
@@ -655,4 +701,133 @@ NetAdapterNextRequest(
         return status == OS_EBUSY ? OS_ENOENT : status;
     }
     return OS_ENOENT;
+}
+
+/**
+ * @brief Tells if the scheduler can start a stop, a setup step or a query right
+ * now. A pending control request comes first, so nothing new starts then.
+ */
+static bool
+__HasStepToStart(
+    _In_ const NetAdapterSession_t* adapter)
+{
+    if (adapter->Intent.Stop != ADAPTER_STOP_NONE && __IsAdapterStoppable(adapter)) {
+        return true;
+    }
+
+    if (adapter->Control.Pending) {
+        return false;
+    }
+
+    switch (adapter->State) {
+        case NET_ADAPTER_INFO:
+        case NET_ADAPTER_OPEN:
+        case NET_ADAPTER_REGISTER_TX:
+        case NET_ADAPTER_REGISTER_RX:
+        case NET_ADAPTER_CONFIGURE:
+        case NET_ADAPTER_PREPARE:
+            return true;
+        case NET_ADAPTER_RUNNING:
+        case NET_ADAPTER_STOPPED:
+            return adapter->Intent.CountersNeeded || adapter->Intent.LinkNeeded;
+        default:
+            // PRIME and STOPPING go on with an event of the driver.
+            return false;
+    }
+}
+
+/**
+ * @brief Time at which a session that was asked to close has work. An unanswered
+ * CLOSE is sent again at its deadline. Without a session ID the request that is
+ * pending has to end first. In every other case the next step is due at once.
+ */
+static uint64_t
+__CloseDeadline(
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ uint64_t                   now)
+{
+    if (adapter->Control.Pending && (!adapter->Session.id ||
+        adapter->Control.Request.Operation == SERVICE_CTT_NETADAPTER_CLOSE_ID)) {
+        return adapter->Control.Deadline;
+    }
+    return now;
+}
+
+static uint64_t
+__DrainDeadline(
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ const NetBufferStats_t*    stats,
+    _In_ uint64_t                   now)
+{
+    // Without pools there is nothing to drain.
+    if (adapter->Buffers == NULL) {
+        return NET_ADAPTER_DEADLINE_NONE;
+    }
+    if (__HasDrainCompleted(adapter, stats)) {
+        return now;
+    }
+    if (adapter->Drain.State != ADAPTER_DRAIN_IDLE) {
+        return adapter->Drain.Deadline;
+    }
+    if (adapter->Drain.Needed) {
+        return now;
+    }
+    return __DrainPollTime(adapter, stats);
+}
+
+static uint64_t
+__EarlierOf(
+    _In_ uint64_t left,
+    _In_ uint64_t right)
+{
+    return left < right ? left : right;
+}
+
+uint64_t
+NetAdapterNextDeadline(
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ uint64_t                   now)
+{
+    NetBufferStats_t stats = { 0 };
+    uint64_t         deadline = NET_ADAPTER_DEADLINE_NONE;
+
+    if (adapter == NULL || __IsAdapterDead(adapter)) {
+        return NET_ADAPTER_DEADLINE_NONE;
+    }
+
+    // A close stops all other traffic, so no other time counts.
+    if (adapter->Intent.CloseRequested) {
+        return __CloseDeadline(adapter, now);
+    }
+
+    if (__HasStepToStart(adapter)) {
+        return now;
+    }
+
+    if (adapter->Control.Pending) {
+        deadline = adapter->Control.Deadline;
+    }
+
+    for (uint32_t i = 0; i < adapter->Window.Size; ++i) {
+        if (adapter->Window.Batches[i].State == ADAPTER_BATCH_SENT) {
+            deadline = __EarlierOf(deadline, adapter->Window.Batches[i].Deadline);
+        }
+    }
+
+    if (adapter->Buffers) {
+        NetBuffersGetStats(adapter->Buffers, &stats);
+    }
+    if (__HasUnconfirmedWork(adapter, &stats)) {
+        deadline = __EarlierOf(deadline, adapter->Ack.Deadline);
+    }
+    deadline = __EarlierOf(deadline, __DrainDeadline(adapter, &stats, now));
+
+    // The refill delay after refused RX buffers. RetryAt keeps its value after
+    // that. A time that has passed was already used by the scheduler, and a
+    // refill that is still missing then waits for an event.
+    if ((adapter->State == NET_ADAPTER_RUNNING || adapter->State == NET_ADAPTER_PRIME) &&
+        adapter->Rx.RetryAt > now) {
+        deadline = __EarlierOf(deadline, adapter->Rx.RetryAt);
+    }
+    return deadline;
 }

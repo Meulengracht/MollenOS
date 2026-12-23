@@ -16,10 +16,9 @@
  *
  *
  * The protocol modules of the stack: ARP, IPv4 and ICMP (see ipv4/), UDP (see
- * udp/), the Internet sockets with their operation engine (see inet/), and the
- * control module through which interfaces are configured (see control/). This
- * file is the one place that says which modules a stack has and with which
- * limits.
+ * udp/), TCP (see tcp/), the Internet sockets (see inet/), and the control
+ * module through which interfaces are configured (see control/). This file is
+ * the one place that says which modules a stack has and with which limits.
  *
  * Each module adds itself to the stack through the module interface (see
  * core/module.h). The stack then calls the modules, and frees them when it is
@@ -34,7 +33,7 @@
 #include "../stack/protocols/ipv4/icmp.h"
 #include "../stack/protocols/ipv4/ipv4.h"
 #include "../stack/protocols/udp/udp.h"
-#include "../stack/api/operations/operation.h"
+#include "../stack/protocols/tcp/tcp.h"
 #include "../stack/api/inet/inet-module.h"
 #include "../stack/api/control/control-module.h"
 
@@ -43,13 +42,13 @@
  * stack frees them, so the pointers are valid until the stack is destroyed.
  */
 typedef struct NetProtocolModules {
-    NetArp_t*      Arp;
-    NetIpv4_t*     Ipv4;
-    NetIcmp_t*     Icmp;
-    NetUdp_t*      Udp;
-    NetOpEngine_t* Operations;
-    NetInet_t*     Inet;
-    NetControl_t*  Control;
+    NetArp_t*     Arp;
+    NetIpv4_t*    Ipv4;
+    NetIcmp_t*    Icmp;
+    NetUdp_t*     Udp;
+    NetTcp_t*     Tcp;
+    NetInet_t*    Inet;
+    NetControl_t* Control;
 } NetProtocolModules_t;
 
 /**

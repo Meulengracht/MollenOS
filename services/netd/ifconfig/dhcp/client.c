@@ -20,7 +20,14 @@
  *
  * A state that sends (SELECTING, REQUESTING, RENEWING and REBINDING) sends
  * its first message when it is entered, and then again each time its timer
- * fires, until a reply or the end of the state moves the client on.
+ * fires, until a reply or the end of the state moves the client on. REBOOTING
+ * does the same, but holds its first message back for a moment.
+ *
+ * An installed lease can outlast its states. After a check that no server
+ * answered, the client looks for a new lease in SELECTING and REQUESTING while
+ * the old one stays installed. The one timer then fires for the next message or
+ * for the end of the old lease, whichever comes first. T1 and T2 only count in
+ * BOUND and RENEWING, so the old lease starts no second exchange.
  */
 
 #include "client-private.h"
@@ -44,6 +51,22 @@
 // Number of REQUEST attempts in REQUESTING before falling back to DISCOVER
 // (about one minute with backoff).
 #define __REQUEST_ATTEMPTS 4
+
+// Number of REQUEST attempts in REBOOTING before falling back to DISCOVER. A
+// server that does not know the client stays silent (RFC 2131 section 4.3.2),
+// so waiting longer rarely helps.
+#define __CHECK_ATTEMPTS 2
+
+// How long REBOOTING waits after LINK_UP before its first REQUEST. Each LINK_UP
+// starts the wait again, so a link that goes up and down all the time gets at
+// most one REQUEST per second.
+#define __CHECK_HOLD NET_DHCP_NANOSECONDS_PER_SECOND
+
+// How long INIT waits after a NAK: 1 second, then twice as long for each further
+// NAK without a lease in between, up to 64 seconds. It keeps a server that
+// offers an address and then refuses it from being asked at network speed.
+#define __FIRST_NAK_SECONDS 1
+#define __MAX_NAK_SECONDS   64
 
 // RENEWING and REBINDING send again after half the time that is left, but
 // never sooner than after 60 seconds (RFC 2131 section 4.4.5).
@@ -104,7 +127,7 @@ __StartTimer(
 }
 
 // The delay before the next DISCOVER or REQUEST of SELECTING and REQUESTING,
-// after client->Sends messages of the state were sent.
+// after client->Sends messages of the state were sent. REBOOTING waits the same.
 static uint64_t
 __RetransmitDelay(
     _In_ NetDhcpClient_t* client)
@@ -145,8 +168,48 @@ __RenewDeadline(
     return wait < end - now ? now + wait : end;
 }
 
+// Returns deadline, or the end of the installed lease if that comes first. The
+// states that can have an old lease use it, so the lease is removed on time.
+static uint64_t
+__NoLaterThanLease(
+    _In_ const NetDhcpClient_t* client,
+    _In_ uint64_t               deadline)
+{
+    if (NetDhcpClientHasLease(client) && client->Lease.ExpiresAt < deadline) {
+        return client->Lease.ExpiresAt;
+    }
+    return deadline;
+}
+
+// Returns the delay before a client starts again after a NAK. client->NakCount
+// already counts that NAK.
+static uint64_t
+__NakDelay(
+    _In_ const NetDhcpClient_t* client)
+{
+    uint64_t seconds = __FIRST_NAK_SECONDS;
+    uint32_t i;
+
+    for (i = 1; i < client->NakCount && seconds < __MAX_NAK_SECONDS; i++) {
+        seconds *= 2;
+    }
+    return seconds * NET_DHCP_NANOSECONDS_PER_SECOND;
+}
+
+// Schedules T1 of the installed lease, or nothing for an infinite lease.
+static void
+__ScheduleRenewal(
+    _InOut_ NetDhcpClient_t* client)
+{
+    if (client->Lease.RenewAt == NET_DHCP_TIME_NONE) {
+        __StopTimer(client);
+        return;
+    }
+    __StartTimer(client, client->Lease.RenewAt);
+}
+
 // Schedules the next step of a client from its state: the next message of a
-// state that sends, T1 for BOUND, or nothing for an infinite lease.
+// state that sends, or T1 for BOUND.
 static void
 __ScheduleNext(
     _InOut_ NetDhcpClient_t* client,
@@ -155,14 +218,11 @@ __ScheduleNext(
     switch (client->State) {
         case NET_DHCP_STATE_SELECTING:
         case NET_DHCP_STATE_REQUESTING:
-            __StartTimer(client, now + __RetransmitDelay(client));
+        case NET_DHCP_STATE_REBOOTING:
+            __StartTimer(client, __NoLaterThanLease(client, now + __RetransmitDelay(client)));
             break;
         case NET_DHCP_STATE_BOUND:
-            if (client->Lease.RenewAt == NET_DHCP_TIME_NONE) {
-                __StopTimer(client);
-                break;
-            }
-            __StartTimer(client, client->Lease.RenewAt);
+            __ScheduleRenewal(client);
             break;
         case NET_DHCP_STATE_RENEWING:
             __StartTimer(client, __RenewDeadline(now, client->Lease.RebindAt));
@@ -210,6 +270,14 @@ __MakeMessage(
         case NET_DHCP_STATE_REBINDING:
             messageOut->Type = NET_DHCP_MESSAGE_REQUEST;
             messageOut->ClientAddress = client->Lease.Address;
+            return OS_EOK;
+        case NET_DHCP_STATE_REBOOTING:
+            // The address may be wrong on this link, so it goes into option 50
+            // and not into ciaddr. No server is named, so each server of the
+            // link may answer (RFC 2131 section 4.3.2).
+            messageOut->Type = NET_DHCP_MESSAGE_REQUEST;
+            messageOut->ReplyMode = NET_DHCP_REPLY_BROADCAST;
+            messageOut->RequestedAddress = client->Lease.Address;
             return OS_EOK;
         default:
             return OS_EINVALPARAMS;
@@ -263,6 +331,7 @@ __Send(
         client->Callbacks.Context,
         &destination,
         NET_DHCP_SERVER_PORT,
+        &message.ClientAddress,
         buffer,
         length,
         now
@@ -275,6 +344,7 @@ __Send(
     if (message.Type == NET_DHCP_MESSAGE_DISCOVER) {
         client->Stats->DiscoversSent++;
     } else {
+        client->RequestStart = now;
         client->Stats->RequestsSent++;
     }
 }
@@ -304,14 +374,13 @@ __EnterSendingState(
 {
     client->State = state;
     client->Sends = 0;
-    client->RequestStart = now;
     __Send(client, now);
     __ScheduleNext(client, now);
 }
 
-// Resets a client to INIT without a lease. If the link is up, restarts
-// discovery immediately when delay is zero or after delay otherwise. If the
-// link is down, waits for LINK_UP.
+// Ends the exchange of a client and moves it to INIT. If the link is up,
+// restarts discovery immediately when delay is zero or after delay otherwise. If
+// the link is down, waits for LINK_UP. An installed lease stays installed.
 static void
 __Restart(
     _InOut_ NetDhcpClient_t* client,
@@ -325,28 +394,43 @@ __Restart(
         return;
     }
     if (delay != 0) {
-        __StartTimer(client, now + delay);
+        __StartTimer(client, __NoLaterThanLease(client, now + delay));
         return;
     }
     __NewExchange(client, now);
     __EnterSendingState(client, NET_DHCP_STATE_SELECTING, now);
 }
 
+// Starts the check of an installed lease after LINK_UP. The first REQUEST goes
+// out when the timer fires. The new transaction ID already keeps out replies to
+// an exchange from before the link went down.
+static void
+__StartCheck(
+    _InOut_ NetDhcpClient_t* client,
+    _In_    uint64_t         now)
+{
+    __NewExchange(client, now);
+    client->State = NET_DHCP_STATE_REBOOTING;
+    client->Sends = 0;
+    __StartTimer(client, __NoLaterThanLease(client, now + __CHECK_HOLD));
+}
+
 /**
  * Leases.
  */
 
-// Removes the lease of a client and starts again at once.
+// Removes the lease of a client and starts again after delay (see __Restart).
 static void
 __LoseLease(
     _InOut_ NetDhcpClient_t* client,
-    _In_    uint64_t         now)
+    _In_    uint64_t         now,
+    _In_    uint64_t         delay)
 {
     TRACE("NET-DHCP: lost lease " __IPV4_FORMAT, __IPV4_ARGS(&client->Lease.Address));
     client->Callbacks.RemoveLease(client->Callbacks.Context);
     memset(&client->Lease, 0, sizeof(client->Lease));
     client->Stats->LeasesLost++;
-    __Restart(client, now, 0);
+    __Restart(client, now, delay);
 }
 
 // Returns true if the new lease keeps the same address, prefix length, and
@@ -411,6 +495,7 @@ __ApplyLease(
     client->Stats->LeasesApplied++;
     client->State = NET_DHCP_STATE_BOUND;
     client->Sends = 0;
+    client->NakCount = 0;
     __ScheduleNext(client, now);
 }
 
@@ -427,13 +512,20 @@ __Drop(
 }
 
 // Validates an OFFER in SELECTING and transitions to REQUESTING for that offer.
+// The offer must describe a lease that the ACK could give. Otherwise a bad
+// server that answers first would keep the client from a good one.
 static void
 __TakeOffer(
     _InOut_ NetDhcpClient_t*      client,
     _In_    const NetDhcpReply_t* reply,
     _In_    uint64_t              now)
 {
-    if (!NetDhcpIsHostAddress(&reply->YourAddress) || !NetDhcpIsHostAddress(&reply->Server)) {
+    NetDhcpLease_t lease;
+    oserr_t        oserr;
+
+    oserr = NetDhcpMakeLease(reply, now, &lease);
+    if (oserr != OS_EOK) {
+        TRACE("NET-DHCP: ignored an unusable offer: %u", oserr);
         __Drop(client->Stats, NET_DHCP_DROP_UNUSABLE);
         return;
     }
@@ -445,8 +537,8 @@ __TakeOffer(
     __EnterSendingState(client, NET_DHCP_STATE_REQUESTING, now);
 }
 
-// Takes an ACK in REQUESTING, RENEWING or REBINDING. The lease counts from
-// the first REQUEST of the state.
+// Takes an ACK in REQUESTING, RENEWING, REBINDING or REBOOTING. The lease counts
+// from the last REQUEST that was sent.
 static void
 __TakeAck(
     _InOut_ NetDhcpClient_t*      client,
@@ -458,11 +550,26 @@ __TakeAck(
 
     oserr = NetDhcpMakeLease(reply, client->RequestStart, &lease);
     if (oserr != OS_EOK) {
+        TRACE("NET-DHCP: ignored an unusable ACK: %u", oserr);
         __Drop(client->Stats, NET_DHCP_DROP_UNUSABLE);
         return;
     }
+    if (reply->SubnetMask.Family == NET_FAMILY_NONE) {
+        WARNING("NET-DHCP: the lease of " __IPV4_FORMAT " has no subnet mask, so its class gives the prefix",
+                __IPV4_ARGS(&lease.Address));
+    }
     client->Stats->Accepted++;
     __ApplyLease(client, &lease, now);
+}
+
+// Counts a NAK that the client acts on.
+static void
+__CountNak(
+    _InOut_ NetDhcpClient_t* client)
+{
+    client->Stats->Accepted++;
+    client->Stats->NaksReceived++;
+    client->NakCount++;
 }
 
 // Acts on a reply that belongs to this client, by its current state.
@@ -489,23 +596,24 @@ __TakeReply(
                 return;
             }
             if (reply->Type == NET_DHCP_MESSAGE_NAK) {
+                // The server refused its own offer. That says nothing about an
+                // old lease, which stays installed.
                 TRACE("NET-DHCP: got a NAK for the requested offer");
-                client->Stats->Accepted++;
-                client->Stats->NaksReceived++;
-                __Restart(client, now, 0);
+                __CountNak(client);
+                __Restart(client, now, __NakDelay(client));
                 return;
             }
             break;
         case NET_DHCP_STATE_RENEWING:
         case NET_DHCP_STATE_REBINDING:
+        case NET_DHCP_STATE_REBOOTING:
             if (reply->Type == NET_DHCP_MESSAGE_ACK) {
                 __TakeAck(client, reply, now);
                 return;
             }
             if (reply->Type == NET_DHCP_MESSAGE_NAK) {
-                client->Stats->Accepted++;
-                client->Stats->NaksReceived++;
-                __LoseLease(client, now);
+                __CountNak(client);
+                __LoseLease(client, now, __NakDelay(client));
                 return;
             }
             break;
@@ -584,6 +692,10 @@ NetDhcpClientOnLinkUp(
         return;
     }
     client->Link = NET_DHCP_LINK_UP;
+    if (NetDhcpClientHasLease(client)) {
+        __StartCheck(client, now);
+        return;
+    }
     if (client->State == NET_DHCP_STATE_INIT) {
         __StartTimer(client, now + __RandomMilliseconds(client, __START_DELAY_MILLISECONDS));
     }
@@ -597,11 +709,19 @@ NetDhcpClientOnLinkDown(
         return;
     }
     client->Link = NET_DHCP_LINK_DOWN;
+    if (client->State == NET_DHCP_STATE_BOUND || client->State == NET_DHCP_STATE_RENEWING ||
+        client->State == NET_DHCP_STATE_REBINDING) {
+        return;
+    }
+    client->Sends = 0;
     if (NetDhcpClientHasLease(client)) {
+        // The check or the search for a new lease ends here. BOUND lets the
+        // lease run on to its end, and the next LINK_UP checks it again.
+        client->State = NET_DHCP_STATE_BOUND;
+        __ScheduleRenewal(client);
         return;
     }
     client->State = NET_DHCP_STATE_INIT;
-    client->Sends = 0;
     __StopTimer(client);
 }
 
@@ -611,6 +731,10 @@ NetDhcpClientOnTimer(
     _In_    uint64_t         now)
 {
     if (client == NULL || client->State == NET_DHCP_STATE_NONE) {
+        return;
+    }
+    if (NetDhcpClientHasLease(client) && now >= client->Lease.ExpiresAt) {
+        __LoseLease(client, now, 0);
         return;
     }
 
@@ -649,8 +773,14 @@ NetDhcpClientOnTimer(
             __ScheduleNext(client, now);
             break;
         case NET_DHCP_STATE_REBINDING:
-            if (now >= client->Lease.ExpiresAt) {
-                __LoseLease(client, now);
+            __Send(client, now);
+            __ScheduleNext(client, now);
+            break;
+        case NET_DHCP_STATE_REBOOTING:
+            if (client->Sends >= __CHECK_ATTEMPTS) {
+                // The old lease stays installed until a new one replaces it.
+                TRACE("NET-DHCP: got no answer to the check of a lease, restarting discovery");
+                __Restart(client, now, 0);
                 break;
             }
             __Send(client, now);
@@ -719,9 +849,7 @@ NetDhcpClientHasLease(
     if (client == NULL) {
         return false;
     }
-    return client->State == NET_DHCP_STATE_BOUND ||
-           client->State == NET_DHCP_STATE_RENEWING ||
-           client->State == NET_DHCP_STATE_REBINDING;
+    return client->Lease.Address.Family != NET_FAMILY_NONE;
 }
 
 void

@@ -42,12 +42,14 @@
  * the route and source address and writes the IPv4 header. This module writes
  * the UDP header into the frame and requests checksum calculation. Payloads
  * come either from a sealed packet (NetUdpSocketSend) or from caller memory
- * spans (NetUdpSocketSendBytes), such as a socket pipe. Spans are copied
- * directly into the transmit frame if the output engine can send immediately.
- * If the datagram must wait, the spans are copied into a packet before the call
- * returns, so caller memory is never read afterward. Drivers without checksum
- * offload get the checksum computed in software by netd (see
- * NetFrameSetChecksum). Datagrams exceeding the path MTU are rejected by the
+ * spans (NetUdpSocketSendBytes), such as a socket pipe. The bytes are copied
+ * into a frame before the call returns, so caller memory is never read
+ * afterward. If the link address of the next hop is not known yet, the finished
+ * frame waits on the neighbor entry (neighbor.h). At most four frames wait for
+ * one neighbor. A fifth takes the place of the oldest, which ends with OS_EBUSY.
+ * The module keeps no record of a datagram and only counts those that have not
+ * ended. Drivers without checksum offload get the checksum computed in software
+ * by netd (see NetFrameSetChecksum). Datagrams exceeding the path MTU are rejected by the
  * output engine with OS_EMSGSIZE. UDP does not fragment. A socket with a
  * specific local address, bound or connected, always sends from that address.
  *
@@ -62,13 +64,15 @@
  * NetUdpSocketSendBytesOn. On an interface without an address, a pinned
  * limited broadcast from a socket bound to 0.0.0.0 uses 0.0.0.0 as its source
  * address, as RFC 1122 (3.2.1.3) allows for a host that is still learning its
- * own address.
+ * own address. The caller can also ask for that source on an interface with an
+ * address (NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED). The DHCP client does so
+ * while it checks an old address.
  *
  * Closing: Closing a socket removes its port table entry immediately, so no
- * further datagrams are delivered to it. If datagrams remain in flight in the
- * output engine, the socket record stays allocated until the final completion
- * callback returns. Completions for a closing socket are not forwarded to the
- * caller because its handler context may already be freed.
+ * further datagrams are delivered to it. Its record is free at once, also while
+ * datagrams of it are under way. Those still leave, but nobody is told how they
+ * ended. The result of a datagram names the slot and the generation of its
+ * socket, so a new socket in the same slot does not get it.
  *
  * This is a protocol module of the stack (see core/module.h). Only the stack
  * worker may call these functions, and socket callbacks run on the worker and
@@ -151,16 +155,26 @@ typedef void (*NetUdpReceive_t)(
     _In_    const NetUdpDatagram_t* datagram);
 
 /**
- * @brief Called once when a datagram accepted by NetUdpSocketSend finishes.
- * A status of OS_EOK means the adapter finished reading the frame, not that
- * the peer received it. The callback may submit another send.
+ * @brief Called once when a datagram accepted by NetUdpSocketSend finishes,
+ * unless its socket was closed before. A status of OS_EOK means the adapter
+ * finished reading the frame, not that the peer received it. OS_EBUSY means that
+ * the datagram waited for its neighbor and was dropped for want of room.
  *
- * @param cookie Value passed to NetUdpSocketSend.
+ * The function may run inside a send, also one of another socket. It must
+ * therefore not send, and not open or close a socket. It marks work, and the
+ * work does that later.
  */
 typedef void (*NetUdpSendCompleted_t)(
-    _In_ void*    context,
-    _In_ uint64_t cookie,
-    _In_ oserr_t  status);
+    _In_ void*   context,
+    _In_ oserr_t status);
+
+/**
+ * @brief Called when a send that found no room may be tried again: after every
+ * datagram that ended, whichever socket sent it, also if that socket was closed
+ * meanwhile. The rules of NetUdpSendCompleted_t apply.
+ */
+typedef void (*NetUdpRoom_t)(
+    _In_ void* context);
 
 /**
  * @brief Callbacks invoked for a UDP socket. Both Receive and SendCompleted
@@ -204,21 +218,15 @@ enum NetUdpBroadcast {
  * @brief Settings of the module.
  */
 typedef struct NetUdpConfig {
-    // The most sockets that can exist at once, closing ones included. Each
-    // socket has at most one entry in the port table, so this is also the
-    // size of the port table. Must be nonzero.
+    // The most sockets that can exist at once. Each socket has at most one
+    // entry in the port table, so this is also the size of the port table. Must
+    // be nonzero.
     uint32_t MaxSockets;
-    // The most datagrams that wait in the output engine at once, for all
-    // sockets together. Must be nonzero.
-    uint32_t MaxSends;
     // Ephemeral port range for the port table. Ephemeral ports draw random
     // starting points from NetModuleServices_t.Random. See NetPortConfig_t for
     // the range rules.
     uint16_t EphemeralFirst;
     uint16_t EphemeralLast;
-    // The account of the output engine that the datagrams are charged to (see
-    // NetOutputRequest_t).
-    uint64_t Account;
     // The time to live of the datagrams. Must be nonzero.
     uint8_t  HopLimit;
 } NetUdpConfig_t;
@@ -226,8 +234,9 @@ typedef struct NetUdpConfig {
 /**
  * @brief Counters. Received counts every datagram IPv4 handed over, and equals
  * Delivered plus the sum of Dropped. SendsAccepted counts the datagrams the
- * output engine took, and each of those ends in SendsCompleted or SendsFailed.
- * Sockets and SendsInFlight are the numbers at the time of the call.
+ * output engine took, and each of those ends in SendsCompleted or SendsFailed,
+ * also if its socket was closed meanwhile. Sockets and SendsInFlight are the
+ * numbers at the time of the call (see NetUdpGetSendsInFlight).
  */
 typedef struct NetUdpStats {
     uint64_t Received;
@@ -236,8 +245,8 @@ typedef struct NetUdpStats {
     // Payloads that a Receive function returned without taking them.
     uint64_t ReceiveLeaks;
     uint64_t SendsAccepted;
-    // Datagrams that passed the checks of NetUdpSocketSend but were not
-    // taken: no send record was free, or the output engine refused them.
+    // Datagrams that passed the checks of NetUdpSocketSend, but that the output
+    // engine refused or had no room for.
     uint64_t SendsRefused;
     uint64_t SendsCompleted;
     uint64_t SendsFailed;
@@ -343,17 +352,17 @@ NetUdpSocketConnect(
  * @param payload     Sealed packet with the bytes after the UDP header. On
  *                    success the module takes it over and clears the
  *                    reference. On failure it stays with the caller.
- * @param cookie      Handed back to the SendCompleted function.
  * @param now         Time of the call, in monotonic nanoseconds.
- * @return OS_EOK if the datagram was accepted, OS_EINVALPARAMS for a missing
+ * @return OS_EOK if the datagram was accepted, whether it left or waits for the
+ *         link address of its next hop. OS_EINVALPARAMS for a missing
  *         argument, a malformed or unspecified destination or a zero port,
  *         OS_EAFNOSUPPORT for a destination that is not IPv4, OS_ENOENT for a
  *         stale reference or a payload that was released already,
  *         OS_ENOTCONNECTED after the module was quiesced or for an
  *         unconnected socket without a destination,
  *         OS_EISCONNECTED for a connected socket with a destination, OS_EBUSY
- *         if MaxSends datagrams wait already, the error of the implicit bind,
- *         or the error of NetOutputSubmit, for example OS_EMSGSIZE for a
+ *         if there is no room to send or to wait now, the error of the implicit
+ *         bind, or the error of NetOutputSend, for example OS_EMSGSIZE for a
  *         datagram larger than the MTU, or OS_EPERMISSIONS for a broadcast
  *         address without NetUdpSocketSetBroadcast.
  */
@@ -364,26 +373,20 @@ NetUdpSocketSend(
     _In_    const NetAddress_t*      destination,
     _In_    uint16_t                 port,
     _InOut_ NetPacketRef_t*          payload,
-    _In_    uint64_t                 cookie,
     _In_    uint64_t                 now);
 
 /**
  * @brief Sends one datagram from payload spans in caller memory, ordered from
  * spans[0] through spans[spanCount - 1]. Follows the rules of NetUdpSocketSend.
- * Spans are read only during this call: bytes go directly into the transmit
- * frame when the output engine sends immediately, or into a copied packet when
- * the datagram must wait. Caller memory may be reused as soon as this returns.
- * A datagram copied directly into a frame cannot be rebuilt if the adapter
- * fails to send it. Its completion callback reports that failure status
- * directly.
+ * Spans are read only during this call, so caller memory may be reused as soon
+ * as it returns.
  *
  * @param spans     Payload spans, or NULL when spanCount is zero.
  * @param spanCount At most NET_UDP_MAX_SPANS. Zero sends an empty datagram.
  * @return The same statuses as NetUdpSocketSend, except packet-reference
  *         errors. OS_EINVALPARAMS also covers too many spans or a nonzero
  *         span with NULL Data. OS_EMSGSIZE also covers payloads exceeding
- *         NET_UDP_MAX_PAYLOAD bytes. OS_EBUSY also covers a packet context
- *         without room to copy a queued datagram.
+ *         NET_UDP_MAX_PAYLOAD bytes.
  */
 __EXTERN oserr_t
 NetUdpSocketSendBytes(
@@ -393,7 +396,6 @@ NetUdpSocketSendBytes(
     _In_ uint16_t                 port,
     _In_ const NetUdpSpan_t*      spans,
     _In_ uint32_t                 spanCount,
-    _In_ uint64_t                 cookie,
     _In_ uint64_t                 now);
 
 /**
@@ -405,23 +407,28 @@ NetUdpSocketSendBytes(
  * address, or from 0.0.0.0 if the interface has none and the socket is bound
  * to 0.0.0.0.
  *
- * @param interface Interface through which the datagram must be sent.
+ * @param interface         Interface through which the datagram must be sent.
+ * @param unspecifiedSource NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED to send from
+ *                          0.0.0.0 also if the interface has an address. Only
+ *                          a socket bound to 0.0.0.0 that sends to
+ *                          255.255.255.255 may ask for it. Every other send
+ *                          passes NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK.
  * @return The same statuses as NetUdpSocketSendBytes. OS_EINVALPARAMS also
- *         covers a missing or invalid interface, and
- *         output-engine errors also cover a removed interface (OS_ENOENT) or
+ *         covers a missing or invalid interface and a datagram that may not
+ *         leave from 0.0.0.0 but asks for it, and output-engine errors also cover a removed interface (OS_ENOENT) or
  *         missing route.
  */
 __EXTERN oserr_t
 NetUdpSocketSendBytesOn(
-    _In_ NetUdp_t*                udp,
-    _In_ const NetUdpSocketRef_t* ref,
-    _In_ const NetInterfaceRef_t* interface,
-    _In_ const NetAddress_t*      destination,
-    _In_ uint16_t                 port,
-    _In_ const NetUdpSpan_t*      spans,
-    _In_ uint32_t                 spanCount,
-    _In_ uint64_t                 cookie,
-    _In_ uint64_t                 now);
+    _In_ NetUdp_t*                       udp,
+    _In_ const NetUdpSocketRef_t*        ref,
+    _In_ const NetInterfaceRef_t*        interface,
+    _In_ enum NetOutputUnspecifiedSource unspecifiedSource,
+    _In_ const NetAddress_t*             destination,
+    _In_ uint16_t                        port,
+    _In_ const NetUdpSpan_t*             spans,
+    _In_ uint32_t                        spanCount,
+    _In_ uint64_t                        now);
 
 /**
  * @brief Enables or disables sending to broadcast addresses on a socket
@@ -439,10 +446,10 @@ NetUdpSocketSetBroadcast(
     _In_ enum NetUdpBroadcast     broadcast);
 
 /**
- * @brief Closes a socket. Its reference becomes stale and its port is freed
- * immediately. Datagrams already queued in the output engine still complete,
- * without invoking SendCompleted. The socket record is freed once the final
- * completion arrives.
+ * @brief Closes a socket. Its reference becomes stale, and its port and its
+ * record are free immediately. Datagrams of it that are under way still leave,
+ * without a call of SendCompleted. NetUdpGetSendsInFlight counts them until they
+ * end.
  *
  * @return OS_EOK, OS_EINVALPARAMS for a missing argument, or OS_ENOENT for a
  *         stale reference.
@@ -465,6 +472,31 @@ NetUdpSocketGetTuple(
     _In_  NetUdp_t*                udp,
     _In_  const NetUdpSocketRef_t* ref,
     _Out_ NetPortTuple_t*          tupleOut);
+
+/**
+ * @brief Sets the function that is told when a send may be tried again. The
+ * module has one, for the Internet socket layer. Call it before the first socket
+ * is opened.
+ *
+ * @param function The function.
+ * @param context  Passed to the function. It must stay valid for as long as the
+ *                 module exists.
+ */
+__EXTERN void
+NetUdpSetRoomFunction(
+    _In_ NetUdp_t*    udp,
+    _In_ NetUdpRoom_t function,
+    _In_ void*        context);
+
+/**
+ * @brief Returns the number of datagrams that were accepted and have not ended,
+ * of all sockets and also of closed ones. The function of NetUdpSetRoomFunction
+ * is called at the end of each, so a sender that found no room can wait for that
+ * call while the number is not zero.
+ */
+__EXTERN uint32_t
+NetUdpGetSendsInFlight(
+    _In_ const NetUdp_t* udp);
 
 /**
  * @brief Copies out the counters of the module.

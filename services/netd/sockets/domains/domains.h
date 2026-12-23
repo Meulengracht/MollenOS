@@ -37,13 +37,11 @@ typedef struct Socket Socket_t;
 typedef struct SocketDomain SocketDomain_t;
 
 typedef oserr_t (*DomainAllocateAddressFn)(Socket_t*);
-typedef void    (*DomainFreeAddressFn)(Socket_t*);
 typedef oserr_t (*DomainBindFn)(struct gracht_message*, Socket_t*, const struct sockaddr*);
 typedef oserr_t (*DomainConnectFn)(struct gracht_message*, Socket_t*, const struct sockaddr*);
 typedef oserr_t (*DomainDisconnectFn)(Socket_t*);
 typedef oserr_t (*DomainAcceptFn)(struct gracht_message*, Socket_t*);
 typedef oserr_t (*DomainSendFn)(Socket_t*);
-typedef oserr_t (*DomainReceiveFn)(Socket_t*);
 typedef oserr_t (*DomainPairFn)(Socket_t*, Socket_t*);
 typedef oserr_t (*DomainGetAddressFn)(Socket_t*, int, struct sockaddr*);
 typedef void    (*DomainDestroyFn)(SocketDomain_t*);
@@ -53,13 +51,11 @@ typedef oserr_t (*DomainSetOptionFn)(Socket_t*, int, unsigned int, const void*, 
 
 typedef struct SocketDomainOps {
     DomainAllocateAddressFn  AddressAllocate;
-    DomainFreeAddressFn      AddressFree;
     DomainBindFn             Bind;
     DomainConnectFn          Connect;
     DomainDisconnectFn       Disconnect;
     DomainAcceptFn           Accept;
     DomainSendFn             Send;
-    DomainReceiveFn          Receive;
     DomainPairFn             Pair;
     DomainGetAddressFn       GetAddress;
     DomainDestroyFn          Destroy;
@@ -94,10 +90,6 @@ DomainUpdateAddress(
     _In_ Socket_t*              socket,
     _In_ const struct sockaddr* address);
 
-void
-DomainFreeAddress(
-    _In_ Socket_t* Socket);
-
 oserr_t
 DomainConnect(
     _In_ struct gracht_message* message,
@@ -120,10 +112,6 @@ DomainPair(
 
 oserr_t
 DomainSend(
-    _In_ Socket_t* Socket);
-
-oserr_t
-DomainReceive(
     _In_ Socket_t* Socket);
 
 oserr_t

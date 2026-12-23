@@ -130,6 +130,7 @@ NetAdapterConfigInitializeDefault(
         .RetryMilliseconds = NET_ADAPTER_RETRY_MILLISECONDS_DEFAULT,
         .RetryLimit = NET_ADAPTER_RETRY_LIMIT_DEFAULT,
         .PollMilliseconds = NET_ADAPTER_POLL_MILLISECONDS_DEFAULT,
+        .IdlePollMilliseconds = NET_ADAPTER_IDLE_POLL_MILLISECONDS_DEFAULT,
         .RxRetainedSlots = NET_ADAPTER_RX_RETAINED_SLOTS_DEFAULT,
         .RxCopySlots = NET_ADAPTER_RX_COPY_SLOTS_DEFAULT,
         .BatchWindow = NET_ADAPTER_BATCH_WINDOW_DEFAULT,
@@ -158,7 +159,7 @@ __VerifyConfigurationValues(
         return false;
     }
 
-    if (config->PollMilliseconds == 0) {
+    if (config->PollMilliseconds == 0 || config->IdlePollMilliseconds == 0) {
         return false;
     }
 
@@ -422,40 +423,6 @@ NetAdapterStart(
     return OS_EOK;
 }
 
-oserr_t
-NetAdapterRetry(
-    _In_ NetAdapterSession_t* adapter)
-{
-    if (!adapter) {
-        return OS_EINVALPARAMS;
-    }
-    
-    if (adapter->State == NET_ADAPTER_FAILED && !adapter->Session.id && !adapter->Buffers) {
-        // Failed before opening a session, so no pools were registered with the
-        // driver. Restart from GET_INFO with a fresh serial so late replies fail match.
-        NetAdapterSetState(adapter, NET_ADAPTER_INFO);
-        adapter->Control.Pending = false;
-        adapter->Intent.CloseRequested = false;
-        adapter->Intent.Stop = ADAPTER_STOP_NONE;
-        return OS_EOK;
-    }
-    
-    if (adapter->State != NET_ADAPTER_QUARANTINED || !adapter->Control.Pending) {
-        return OS_EINVALPARAMS;
-    }
-    
-    // Re-enter OPEN or CLOSING with the saved request intact so the driver sees
-    // the exact same operation and serial on retry.
-    if (adapter->Control.Request.Operation == SERVICE_CTT_NETADAPTER_OPEN_ID) {
-        NetAdapterSetState(adapter, NET_ADAPTER_OPEN);
-    } else {
-        NetAdapterSetState(adapter, NET_ADAPTER_CLOSING);
-    }
-    adapter->Control.Attempts = 0;
-    adapter->Control.Deadline = 0;
-    return OS_EOK;
-}
-
 void
 NetAdapterSnapshot(
     _In_  const NetAdapterSession_t* adapter,
@@ -498,6 +465,12 @@ NetAdapterSetProtocolError(
     _In_ NetAdapterSession_t* adapter)
 {
     if (!adapter) {
+        return;
+    }
+
+    // The driver can end while the transport still waits for a reply. The reply
+    // that could not be read then belongs to a session that is closed already.
+    if (adapter->State == NET_ADAPTER_CLOSED) {
         return;
     }
 
@@ -606,7 +579,7 @@ void
 NetAdapterReclaimClosedBuffers(
     _In_ NetAdapterSession_t* adapter)
 {
-    // Buffers stay alive until the driver confirms the close.
+    // Buffers stay alive until the driver confirms the close or has ended.
     if (adapter->State != NET_ADAPTER_CLOSED) {
         return;
     }
@@ -661,8 +634,8 @@ __CancelWorkerLeases(
 }
 
 /** 
- * @brief Finish closing after a successful CLOSE reply from the driver.
- * Because the driver confirmed it stopped accessing shared memory, any worker
+ * @brief Finish closing once nothing can access the shared memory any more:
+ * after a successful CLOSE reply, or after the driver has ended. Any worker
  * leases still queued or prepared are cancelled and released. Packets held by
  * callers (kept RX packets or TX packets being built) stay valid until returned.
  */
@@ -692,6 +665,36 @@ __HandleClose(
     adapter->Drain.Needed = false;
     NetAdapterSetState(adapter, NET_ADAPTER_CLOSED);
     NetAdapterReclaimClosedBuffers(adapter);
+    return OS_EOK;
+}
+
+oserr_t
+NetAdapterDriverEnded(
+    _In_ NetAdapterSession_t* adapter)
+{
+    oserr_t oserr;
+
+    if (adapter == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Both states are only reached without a driver that uses the pools.
+    if (adapter->State == NET_ADAPTER_CLOSED || adapter->State == NET_ADAPTER_FAILED) {
+        return OS_EOK;
+    }
+
+    // No reply can arrive any more, also not for an OPEN or CLOSE that was
+    // never settled. Without a pending request a late reply is ignored.
+    adapter->Control.Pending = false;
+    adapter->Intent.CloseRequested = true;
+
+    // The steps are logged by __HandleClose when they fail. The pools then stay
+    // allocated, as the records that say who uses them cannot be trusted.
+    oserr = __HandleClose(adapter);
+    if (oserr != OS_EOK) {
+        NetAdapterQuarantine(adapter, oserr);
+        return oserr;
+    }
     return OS_EOK;
 }
 
@@ -825,8 +828,8 @@ NetAdapterHandleRequest(
         return OS_ENOENT;
     }
     
-    // Reject out-of-range status codes. For OPEN, quarantine the adapter so a
-    // retry can resolve a session the driver might have created.
+    // Reject out-of-range status codes. For OPEN, quarantine the adapter, since
+    // the driver might have created a session.
     op = adapter->Control.Request.Operation;
     if (!OSERR_VALID(reply->Status)) {
         ERROR("NET-ADAPTER: device %u port %u: the reply to request %u has status %u, which is not a status code",
@@ -840,7 +843,7 @@ NetAdapterHandleRequest(
     }
     
     // A failed CLOSE cannot prove the driver stopped touching shared buffers.
-    // Quarantine the adapter for an explicit retry instead of freeing memory.
+    // Quarantine the adapter instead of freeing memory.
     if (reply->Status != OS_EOK) {
         ERROR("NET-ADAPTER: device %u port %u: the driver refused request %u with %u",
               adapter->Device, adapter->Port, (uint32_t)op, reply->Status);
@@ -889,6 +892,12 @@ NetAdapterHandleRequest(
             if (status != OS_EOK) {
                 break;
             }
+
+            // The registry can only match events to the session once it has
+            // stored the identity of this reply. A link change that the driver
+            // sent before that was dropped, so ask for the link once. The
+            // request goes out when the session is RUNNING.
+            adapter->Intent.LinkNeeded = true;
             NetAdapterSetState(adapter, NET_ADAPTER_REGISTER_TX);
             break;
         case SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID:
@@ -915,8 +924,7 @@ NetAdapterHandleRequest(
             break;
         case SERVICE_CTT_NETADAPTER_START_RUN_ID:
             NetAdapterSetState(adapter, NET_ADAPTER_RUNNING);
-            // Arm the periodic completion poll timer for active traffic.
-            adapter->Drain.NextPoll = __NetAdapterDeadline(now, adapter->Config.PollMilliseconds);
+            __NetAdapterRestartPolls(adapter, now);
             break;
         case SERVICE_CTT_NETADAPTER_STOP_RUN_ID: {
             NetBufferStats_t stats;

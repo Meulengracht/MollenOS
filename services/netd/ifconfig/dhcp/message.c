@@ -24,6 +24,7 @@
 
 #include "client-private.h"
 #include <ddk/byteorder.h>
+#include <ddk/utils.h>
 #include <string.h>
 
 // Where the fixed fields are, in bytes from the start of the message.
@@ -169,9 +170,39 @@ __TakeAddresses(
     return OS_EOK;
 }
 
+// Stores one of the options that a lease can do without: the router, the DNS
+// servers, T1 or T2. An option of a wrong size is ignored, as if the server had
+// not sent it.
+static void
+__TakeOptionalOption(
+    _InOut_ NetDhcpReply_t* reply,
+    _In_    uint8_t         code,
+    _In_    const uint8_t*  value,
+    _In_    uint32_t        size)
+{
+    uint32_t count;
+    oserr_t  oserr = OS_EOK;
+
+    if (code == __OPTION_ROUTER) {
+        // The first router is the one the default route goes through.
+        oserr = __TakeAddresses(value, size, &reply->Router, 1, &count);
+    } else if (code == __OPTION_DNS_SERVER) {
+        oserr = __TakeAddresses(value, size, reply->DnsServers, NET_DHCP_MAX_DNS_SERVERS, &reply->DnsServerCount);
+    } else if (size != sizeof(uint32_t)) {
+        oserr = OS_EPROTOCOL;
+    } else if (code == __OPTION_RENEWAL_TIME) {
+        reply->RenewSeconds = DDKReadBe32(value);
+    } else {
+        reply->RebindSeconds = DDKReadBe32(value);
+    }
+    if (oserr != OS_EOK) {
+        TRACE("NET-DHCP: ignored option %u with a size of %u bytes: %u", code, size, oserr);
+    }
+}
+
 // Stores one parsed DHCP option in reply, ignoring unsupported options.
-// Returns OS_EOK, or OS_EPROTOCOL for an invalid option size or unknown
-// message type.
+// Returns OS_EOK, or OS_EPROTOCOL for an unknown message type or an invalid
+// size of an option that a lease needs.
 static oserr_t
 __TakeOption(
     _InOut_ NetDhcpReply_t* reply,
@@ -179,8 +210,6 @@ __TakeOption(
     _In_    const uint8_t*  value,
     _In_    uint32_t        size)
 {
-    uint32_t count;
-
     switch (code) {
         case __OPTION_MESSAGE_TYPE:
             if (size != 1 || value[0] == NET_DHCP_MESSAGE_NONE || value[0] > NET_DHCP_MESSAGE_MAX) {
@@ -196,25 +225,17 @@ __TakeOption(
             }
             NetAddressFromIpv4(value, code == __OPTION_SERVER ? &reply->Server : &reply->SubnetMask);
             return OS_EOK;
-        case __OPTION_ROUTER:
-            // The first router is the one the default route goes through.
-            return __TakeAddresses(value, size, &reply->Router, 1, &count);
-        case __OPTION_DNS_SERVER:
-            return __TakeAddresses(value, size, reply->DnsServers, NET_DHCP_MAX_DNS_SERVERS,
-                                   &reply->DnsServerCount);
         case __OPTION_LEASE_TIME:
-        case __OPTION_RENEWAL_TIME:
-        case __OPTION_REBINDING_TIME:
             if (size != sizeof(uint32_t)) {
                 return OS_EPROTOCOL;
             }
-            if (code == __OPTION_LEASE_TIME) {
-                reply->LeaseSeconds = DDKReadBe32(value);
-            } else if (code == __OPTION_RENEWAL_TIME) {
-                reply->RenewSeconds = DDKReadBe32(value);
-            } else {
-                reply->RebindSeconds = DDKReadBe32(value);
-            }
+            reply->LeaseSeconds = DDKReadBe32(value);
+            return OS_EOK;
+        case __OPTION_ROUTER:
+        case __OPTION_DNS_SERVER:
+        case __OPTION_RENEWAL_TIME:
+        case __OPTION_REBINDING_TIME:
+            __TakeOptionalOption(reply, code, value, size);
             return OS_EOK;
         default:
             return OS_EOK;

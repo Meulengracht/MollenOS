@@ -18,32 +18,60 @@
  * Runtime of the stack worker: connects the worker to the adapter registry,
  * supplies the monotonic clock and decides when the worker sleeps.
  *
- * Starting the runtime installs the hooks of the adapter registry, which has
- * only one set. A build with an adapter acceptance suite therefore does not
- * start the runtime (see main.c).
+ * The stack worker of the runtime also services the ports of the adapter
+ * registry, so nothing talks to the drivers before NetworkRuntimeStart. The
+ * registry has only one set of hooks. A build with an adapter acceptance suite
+ * starts the runtime and leaves NetworkRuntimeConnectAdapters out (see main.c).
  */
 
 #ifndef __NETD_RUNTIME_RUNTIME_H__
 #define __NETD_RUNTIME_RUNTIME_H__
 
 #include <os/osdefs.h>
+#include "../ifconfig/ifconfig.h"
 #include "../stack/api/inet/inet.h"
 
 /**
- * @brief Creates the stack, installs the registry hooks and starts the stack
- * worker on its own execution unit. The adapter registry must be initialized.
+ * @brief One interface and its configuration, as they were at Time.
+ */
+typedef struct NetworkInterfaceInfo {
+    NetInterface_t         Interface;
+    NetIfconfigInterface_t Config;
+    // The stack clock in nanoseconds when the values were read. The times of
+    // the lease in Config are on the same clock.
+    uint64_t               Time;
+} NetworkInterfaceInfo_t;
+
+/**
+ * @brief Creates the stack and starts the stack worker on its own execution
+ * unit. The first call also initializes the adapter registry, whose ports the
+ * worker services. The stack learns of no adapter until
+ * NetworkRuntimeConnectAdapters is called.
  *
  * @return OS_EOK, OS_EEXISTS if already running, or the error of the part that
- *         failed. Nothing stays installed on failure.
+ *         failed. No stack and no worker stay behind on failure. A registry that
+ *         was initialized stays, and a later call uses it.
  */
 __EXTERN oserr_t
 NetworkRuntimeStart(void);
+
+/**
+ * @brief Installs the hooks of the stack in the adapter registry. Every adapter
+ * that is present is reported to the stack during this call. Call it after each
+ * NetworkRuntimeStart that succeeded.
+ *
+ * @return OS_EOK, or OS_ENOTSUPPORTED while the runtime is not running.
+ */
+__EXTERN oserr_t
+NetworkRuntimeConnectAdapters(void);
 
 /**
  * @brief Shuts the runtime down. Admission stops, queued transmits are
  * cancelled, and the worker runs until every receive buffer is back with its
  * adapter and every accepted transmit has its result. Then the hooks are
  * removed and the stack is freed. docs/threading.md describes the steps.
+ * Nobody services the ports of the adapter registry after that, until the
+ * runtime is started again.
  *
  * This call waits for the worker for a bounded time. If the worker is not done
  * by then, everything stays in place and the call returns OS_EBUSY. The same
@@ -68,5 +96,24 @@ NetworkRuntimeStop(void);
  */
 __EXTERN NetInet_t*
 NetworkRuntimeGetInet(void);
+
+/**
+ * @brief Gets the interface with the lowest zone above afterZone (see
+ * NetIfconfigNextInterface). The stack worker reads the values, and the call
+ * waits for it for at most 5 seconds. Any job may call this except the stack
+ * worker. The wait stops only the calling job.
+ *
+ * @param infoOut Receives the interface. Unchanged on failure.
+ * @return OS_EOK, OS_EINVALPARAMS for a missing argument, OS_ENOENT if no
+ *         interface has a higher zone, OS_ENOTSUPPORTED while the runtime is
+ *         not running, OS_EOOM, OS_ETIMEOUT if the worker did not answer in
+ *         time, OS_EUNKNOWN if the clock could not be read, or the error of
+ *         NetCoreSubmit: OS_EBUSY for a full command queue and
+ *         OS_ENOTCONNECTED for a stack that is shutting down.
+ */
+__EXTERN oserr_t
+NetworkRuntimeNextInterface(
+    _In_  uint32_t                afterZone,
+    _Out_ NetworkInterfaceInfo_t* infoOut);
 
 #endif //!__NETD_RUNTIME_RUNTIME_H__

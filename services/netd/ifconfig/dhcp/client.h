@@ -53,8 +53,8 @@
 enum NetDhcpState {
     // The client is not running for an interface.
     NET_DHCP_STATE_NONE = 0,
-    // The interface has no lease. The client waits for the link, and then
-    // for the start delay.
+    // The client sends nothing. It waits for the link, or for the delay before
+    // the next DISCOVER.
     NET_DHCP_STATE_INIT,
     // DISCOVER was sent, and the client waits for an OFFER.
     NET_DHCP_STATE_SELECTING,
@@ -65,7 +65,11 @@ enum NetDhcpState {
     // After T1: REQUEST unicast to the server of the lease, until T2.
     NET_DHCP_STATE_RENEWING,
     // After T2: REQUEST broadcast to any server, until the lease ends.
-    NET_DHCP_STATE_REBINDING
+    NET_DHCP_STATE_REBINDING,
+    // The link came up while the interface had a lease. REQUEST is broadcast
+    // to ask if the address is still right on this link (INIT-REBOOT in RFC
+    // 2131 section 3.2). The lease stays installed meanwhile.
+    NET_DHCP_STATE_REBOOTING
 };
 
 /**
@@ -102,6 +106,10 @@ typedef struct NetDhcpLease {
     // family is NET_FAMILY_NONE when the server named no router, and the
     // interface then has no default route.
     NetAddress_t Router;
+    // The router that the server named, if it is no address a host can have.
+    // The lease is then taken without a router. The family is NET_FAMILY_NONE
+    // in every other case.
+    NetAddress_t IgnoredRouter;
     NetAddress_t DnsServers[NET_DHCP_MAX_DNS_SERVERS];
     uint32_t     DnsServerCount;
     uint64_t     RenewAt;
@@ -110,8 +118,10 @@ typedef struct NetDhcpLease {
 } NetDhcpLease_t;
 
 /**
- * @brief What the client knows about one interface. Lease is only filled in
- * the states BOUND, RENEWING and REBINDING, and is zero in the others.
+ * @brief What the client knows about one interface. Lease is the installed
+ * lease, and zero if there is none. The states BOUND, RENEWING, REBINDING and
+ * REBOOTING always have one. INIT, SELECTING and REQUESTING can still have the
+ * old lease after a check that no server answered.
  */
 typedef struct NetDhcpInterfaceInfo {
     enum NetDhcpState State;
@@ -124,8 +134,9 @@ typedef struct NetDhcpInterfaceInfo {
  */
 enum NetDhcpDrop {
     // Not a DHCP reply: too short, a wrong op, htype, hlen or magic cookie, an
-    // option of a wrong size or one that runs past the end, no end option or
-    // no message type.
+    // option that runs past the end, no end option or no message type. A
+    // message type, server, subnet mask or lease time option of a wrong size
+    // also counts here.
     NET_DHCP_DROP_MALFORMED = 0,
     // Not for this client: the interface runs no client, or the source port,
     // the transaction ID or the link address (chaddr) is not the one of the
@@ -136,8 +147,8 @@ enum NetDhcpDrop {
     // selected offer.
     NET_DHCP_DROP_UNEXPECTED,
     // An OFFER or ACK with unusable fields: missing server identifier,
-    // non-unicast offered address, missing lease time, invalid T1/T2 ordering,
-    // or an all-zero (0.0.0.0) or non-contiguous subnet mask.
+    // non-unicast offered address, missing lease time, or an all-zero
+    // (0.0.0.0) or non-contiguous subnet mask.
     NET_DHCP_DROP_UNUSABLE,
     // The stack failed to read a message that it holds. This is a fault of
     // the stack itself and is logged as an error.
@@ -179,12 +190,16 @@ typedef struct NetDhcpStats {
 typedef struct NetDhcpClientCallbacks {
     void*    Context;
     // Sends a DHCP message to destination:destinationPort pinned to this
-    // interface. Returns OS_EOK if accepted, or an error counted in
-    // SendsRefused.
+    // interface. clientAddress is the ciaddr field of the message, with the
+    // family NET_FAMILY_NONE if that field is zero. The message must then leave
+    // from 0.0.0.0, also if a lease is installed (RFC 2131 section 4.1).
+    // Otherwise it leaves from clientAddress, the address of the installed
+    // lease. Returns OS_EOK if accepted, or an error counted in SendsRefused.
     oserr_t  (*Send)(
         _In_ void*               context,
         _In_ const NetAddress_t* destination,
         _In_ uint16_t            destinationPort,
+        _In_ const NetAddress_t* clientAddress,
         _In_ const uint8_t*      data,
         _In_ uint32_t            length,
         _In_ uint64_t            now);
@@ -229,15 +244,18 @@ typedef struct NetDhcpClient {
     uint32_t                 TransactionId;
     uint64_t                 ExchangeStart;
     // The messages sent in this state, for the retransmission delay and the
-    // limit of REQUESTING.
+    // limits of REQUESTING and REBOOTING.
     uint32_t                 Sends;
-    // When the first REQUEST of the state was sent. A lease counts from here
+    // The NAKs since the last lease was applied, for the restart delay.
+    uint32_t                 NakCount;
+    // When the last REQUEST was sent. The lease of an ACK counts from here
     // (RFC 2131 section 4.4.1).
     uint64_t                 RequestStart;
     // The offer that REQUESTING asks for.
     NetAddress_t             OfferedAddress;
     NetAddress_t             OfferServer;
-    // The applied lease in the states BOUND, RENEWING and REBINDING.
+    // The installed lease. It is all zero if there is none, so the family of
+    // its address tells if the client has a lease.
     NetDhcpLease_t           Lease;
 } NetDhcpClient_t;
 
@@ -265,8 +283,11 @@ NetDhcpClientStop(
     _InOut_ NetDhcpClient_t* client);
 
 /**
- * @brief Reports that the interface link came up. In INIT, schedules the
- * start delay before sending DISCOVER. Active leases are preserved.
+ * @brief Reports that the interface link came up. Without a lease, INIT
+ * schedules the start delay before sending DISCOVER. With a lease, the client
+ * asks the servers of the link if the address is still right (REBOOTING), since
+ * the interface may be on another network now. The lease stays installed until
+ * a server refuses or replaces it, or until it ends.
  */
 __EXTERN void
 NetDhcpClientOnLinkUp(
@@ -274,8 +295,9 @@ NetDhcpClientOnLinkUp(
     _In_    uint64_t         now);
 
 /**
- * @brief Reports that the interface link went down or detached. Stops an
- * in-progress discovery or request; active leases are preserved until expiry.
+ * @brief Reports that the interface link went down or detached. Stops a
+ * discovery, a request or a check that is in progress. An installed lease is
+ * kept until it ends.
  */
 __EXTERN void
 NetDhcpClientOnLinkDown(
@@ -312,15 +334,15 @@ NetDhcpClientDropUnmatched(
     _In_    uint32_t        length);
 
 /**
- * @brief Returns true if the client currently holds a lease (BOUND, RENEWING
- * or REBINDING).
+ * @brief Returns true if the client has an installed lease, in any state (see
+ * NetDhcpInterfaceInfo_t).
  */
 __EXTERN bool
 NetDhcpClientHasLease(
     _In_ const NetDhcpClient_t* client);
 
 /**
- * @brief Copies the current state and active lease (if any) of the client.
+ * @brief Copies the current state and installed lease (if any) of the client.
  */
 __EXTERN void
 NetDhcpClientGetInfo(

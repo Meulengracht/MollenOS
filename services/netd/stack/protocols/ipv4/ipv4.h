@@ -28,7 +28,7 @@
  * header tells the protocols above if a packet was a broadcast (Delivery).
  * UDP delivers it to a socket, and ICMP answers no echo request to it. A
  * packet that fails a check is counted by reason and dropped. A packet that
- * passes is handed to the handler of its protocol (ICMP and UDP, later TCP).
+ * passes is handed to the handler of its protocol (ICMP, UDP and TCP).
  * This host does not forward packets, and it does not put fragments together
  * yet, so a fragment is dropped.
  *

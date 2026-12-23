@@ -23,10 +23,18 @@
 #include "ifconfig-private.h"
 #include "../stack/base/packet/packet.h"
 #include <ddk/utils.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 _Static_assert(NET_DHCP_TIME_NONE == NET_TIME_NONE, "NET_DHCP_TIME_NONE must match NET_TIME_NONE");
+
+#define __NANOSECONDS_PER_SECOND 1000000000ULL
+
+// A missing offer is logged once this many DISCOVERs went out without one, and
+// then again after each interval for as long as none comes.
+#define __NO_OFFER_DISCOVERS    4
+#define __NO_OFFER_LOG_INTERVAL (300 * __NANOSECONDS_PER_SECOND)
 
 // The bytes of an IPv4 address for a log message.
 #define __IPV4_FORMAT        "%u.%u.%u.%u"
@@ -61,6 +69,73 @@ __ClearSlot(
     memset(slot, 0, sizeof(*slot));
     slot->Dhcp = dhcp;
     slot->Slot = index;
+}
+
+/**
+ * Log lines of the life of a lease.
+ */
+
+// Logs a lease that was just installed. The core counts the lease time from
+// the last REQUEST it sent, so that time is subtracted again here.
+static void
+__LogBoundLease(
+    _In_ const NetIfconfigDhcpSlot_t* slot,
+    _In_ const NetDhcpLease_t*        lease)
+{
+    char     router[sizeof("255.255.255.255")] = "none";
+    char     duration[sizeof("4294967295 seconds")] = "without end";
+    char     dns[sizeof(", dns") + NET_DHCP_MAX_DNS_SERVERS * sizeof(" 255.255.255.255")] = "";
+    size_t   length;
+    uint32_t i;
+
+    if (lease->Router.Family == NET_FAMILY_IPV4) {
+        snprintf(router, sizeof(router), __IPV4_FORMAT, __IPV4_ARGS(&lease->Router));
+    }
+    if (lease->ExpiresAt != NET_DHCP_TIME_NONE) {
+        snprintf(duration, sizeof(duration), "%u seconds",
+                 (uint32_t)((lease->ExpiresAt - slot->Client.RequestStart) / __NANOSECONDS_PER_SECOND));
+    }
+    // The line names the DNS servers only if the lease has some.
+    if (lease->DnsServerCount != 0) {
+        length = (size_t)snprintf(dns, sizeof(dns), ", dns");
+        for (i = 0; i < lease->DnsServerCount; i++) {
+            length += (size_t)snprintf(&dns[length], sizeof(dns) - length, " " __IPV4_FORMAT,
+                                       __IPV4_ARGS(&lease->DnsServers[i]));
+        }
+    }
+    DEBUG("NET-DHCP: device %u port %u got the address " __IPV4_FORMAT "/%u, router %s, lease %s%s",
+          slot->Device, slot->Port, __IPV4_ARGS(&lease->Address), lease->PrefixLength, router, duration, dns);
+    if (lease->IgnoredRouter.Family == NET_FAMILY_IPV4) {
+        WARNING("NET-DHCP: device %u port %u ignored the router " __IPV4_FORMAT " of its lease, which no host can have",
+                slot->Device, slot->Port, __IPV4_ARGS(&lease->IgnoredRouter));
+    }
+}
+
+// Logs that an interface has lost its lease, and why.
+static void
+__LogLostLease(
+    _In_ const NetIfconfigDhcpSlot_t* slot,
+    _In_ const NetDhcpLease_t*        lease,
+    _In_ const char*                  reason)
+{
+    DEBUG("NET-DHCP: device %u port %u lost the address " __IPV4_FORMAT "/%u: %s",
+          slot->Device, slot->Port, __IPV4_ARGS(&lease->Address), lease->PrefixLength, reason);
+}
+
+// Logs that no server has made an offer. The core counts the messages of its
+// state in Sends, which in SELECTING are the DISCOVERs without an offer.
+static void
+__LogMissingOffer(
+    _InOut_ NetIfconfigDhcpSlot_t* slot,
+    _In_    uint64_t               now)
+{
+    if (slot->Client.State != NET_DHCP_STATE_SELECTING || slot->Client.Sends < __NO_OFFER_DISCOVERS ||
+        now < slot->NextNoOfferLog) {
+        return;
+    }
+    slot->NextNoOfferLog = now + __NO_OFFER_LOG_INTERVAL;
+    DEBUG("NET-DHCP: device %u port %u has no offer after %u DISCOVER messages",
+          slot->Device, slot->Port, slot->Client.Sends);
 }
 
 /**
@@ -187,6 +262,8 @@ __InstallLease(
     slot->InstalledLease = *lease;
     slot->AddressRef = addressRef;
     slot->LeaseState = NET_IFCONFIG_LEASE_INSTALLED;
+    slot->NextNoOfferLog = 0;
+    __LogBoundLease(slot, lease);
     return OS_EOK;
 }
 
@@ -244,35 +321,45 @@ __StartTimer(
     return OS_EOK;
 }
 
+// Sends a message of the client core. A message without a client address
+// (ciaddr) leaves from 0.0.0.0, although an old lease can still be installed. A
+// server on a new network could drop a broadcast from an address of another
+// network. A message with one leaves from the address of the lease, which is the
+// address that the output engine finds on the interface.
 static oserr_t
 __Send(
     _In_ void*               context,
     _In_ const NetAddress_t* destination,
     _In_ uint16_t            destinationPort,
+    _In_ const NetAddress_t* clientAddress,
     _In_ const uint8_t*      data,
     _In_ uint32_t            length,
     _In_ uint64_t            now)
 {
-    NetIfconfigDhcpSlot_t* slot = context;
-    NetIfconfigDhcp_t*     dhcp = slot->Dhcp;
-    NetUdpSpan_t           span;
-    oserr_t                oserr;
+    NetIfconfigDhcpSlot_t*          slot = context;
+    NetIfconfigDhcp_t*              dhcp = slot->Dhcp;
+    enum NetOutputUnspecifiedSource unspecifiedSource = NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK;
+    NetUdpSpan_t                    span;
+    oserr_t                         oserr;
 
     oserr = __OpenSocket(dhcp);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
+    if (clientAddress->Family == NET_FAMILY_NONE) {
+        unspecifiedSource = NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED;
+    }
     span = (NetUdpSpan_t) { .Data = data, .Length = length };
     oserr = NetUdpSocketSendBytesOn(
         dhcp->Udp,
         &dhcp->Socket,
         &slot->Interface,
+        unspecifiedSource,
         destination,
         destinationPort,
         &span,
         1,
-        slot->Slot,
         now
     );
     if (oserr != OS_EOK) {
@@ -306,6 +393,9 @@ __ApplyLease(
             return oserr;
         }
         slot->InstalledLease = *lease;
+        // A server answered, also if the client had to look for one with an
+        // old lease still installed.
+        slot->NextNoOfferLog = 0;
         return OS_EOK;
     }
     return __InstallLease(slot, lease);
@@ -368,16 +458,47 @@ __GetLinkAddress(
 
 static void
 __OnSendCompleted(
-    _In_ void*    context,
-    _In_ uint64_t cookie,
-    _In_ oserr_t  status)
+    _In_ void*   context,
+    _In_ oserr_t status)
 {
     NetIfconfigDhcp_t* dhcp = context;
 
     if (status != OS_EOK) {
-        TRACE("NET-DHCP: the message of interface slot %llu failed: %u", (unsigned long long)cookie, status);
+        TRACE("NET-DHCP: a message was accepted, but it was not sent: %u", status);
         dhcp->Stats.SendsFailed++;
     }
+}
+
+// Gives a reply to the client of an interface. If the reply costs the interface
+// its lease, the loss is logged. A lease that a new one replaced is not lost.
+static void
+__HandleReply(
+    _In_ NetIfconfigDhcpSlot_t* slot,
+    _In_ uint64_t               now,
+    _In_ uint16_t               sourcePort,
+    _In_ uint32_t               length)
+{
+    NetIfconfigDhcp_t*         dhcp = slot->Dhcp;
+    enum NetIfconfigLeaseState before = slot->LeaseState;
+    enum NetDhcpState          state = slot->Client.State;
+    NetDhcpLease_t             lease = slot->InstalledLease;
+    uint64_t                   naks = dhcp->Stats.NaksReceived;
+    const char*                reason = "the renewed lease could not be applied";
+
+    NetDhcpClientOnReply(&slot->Client, now, sourcePort, dhcp->ReplyBuffer, length);
+    if (before != NET_IFCONFIG_LEASE_INSTALLED || slot->LeaseState == NET_IFCONFIG_LEASE_INSTALLED) {
+        return;
+    }
+
+    // The counter tells a refusal by the server from a new lease that could
+    // not be applied.
+    if (dhcp->Stats.NaksReceived != naks) {
+        reason = "the server refused it (NAK)";
+        if (state == NET_DHCP_STATE_REBOOTING) {
+            reason = "the server refused it in the check after the link came up (NAK)";
+        }
+    }
+    __LogLostLease(slot, &lease, reason);
 }
 
 // Copies the UDP payload out into the shared buffer and releases the packet
@@ -426,7 +547,7 @@ __Receive(
         NetDhcpClientDropUnmatched(&dhcp->Stats, dhcp->ReplyBuffer, length);
         return;
     }
-    NetDhcpClientOnReply(&slot->Client, now, datagram->SourcePort, dhcp->ReplyBuffer, length);
+    __HandleReply(slot, now, datagram->SourcePort, length);
 }
 
 // Opens the shared socket on 0.0.0.0:68, if it is not open. Every message is a
@@ -560,6 +681,8 @@ NetIfconfigDhcpStartInterface(
         return oserr;
     }
     slot->Interface = entry->Self;
+    slot->Device = entry->Config.Device;
+    slot->Port = entry->Config.Port;
     TRACE("NET-DHCP: device %u port %u waits for its link", entry->Config.Device, entry->Config.Port);
     return OS_EOK;
 }
@@ -604,6 +727,9 @@ NetIfconfigDhcpOnRemoved(
     // The stack removed the address and the routes with the interface, so only
     // the slot and its timer are left.
     TRACE("NET-DHCP: interface slot %u was removed", slot->Slot);
+    if (slot->LeaseState == NET_IFCONFIG_LEASE_INSTALLED) {
+        __LogLostLease(slot, &slot->InstalledLease, "the interface was removed");
+    }
     NetDhcpClientStop(&slot->Client);
     __ClearSlot(slot);
 }
@@ -615,7 +741,9 @@ NetIfconfigDhcpOnTimer(
     _In_    uint64_t           targetId,
     _In_    uint64_t           targetGeneration)
 {
-    NetIfconfigDhcpSlot_t* slot;
+    NetIfconfigDhcpSlot_t*     slot;
+    enum NetIfconfigLeaseState before;
+    NetDhcpLease_t             lease;
 
     if (targetId >= dhcp->MaxInterfaces) {
         return;
@@ -628,7 +756,15 @@ NetIfconfigDhcpOnTimer(
 
     // The timer queue removed the timer before it handed out the event.
     memset(&slot->Timer, 0, sizeof(NetTimerRef_t));
+    before = slot->LeaseState;
+    lease = slot->InstalledLease;
     NetDhcpClientOnTimer(&slot->Client, now);
+
+    // The timer only takes a lease away when it has ended.
+    if (before == NET_IFCONFIG_LEASE_INSTALLED && slot->LeaseState != NET_IFCONFIG_LEASE_INSTALLED) {
+        __LogLostLease(slot, &lease, "it expired");
+    }
+    __LogMissingOffer(slot, now);
 }
 
 void

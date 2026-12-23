@@ -25,16 +25,20 @@
  *   registry.c        the table of ports, the hooks and their replay, the
  *                     entry lookups, attaching a driver, the entry states,
  *                     discovery and removal of devices, the upkeep of ports,
- *                     the worker and NetworkAdapterRegistryInitialize
+ *                     the service of all ports, the next deadline and
+ *                     NetworkAdapterRegistryInitialize
  *   registry-lock.c   the registry lock, the clock that times it, and its
  *                     statistics (NetworkAdapterRegistryGetLockStats)
  *   registry-calls.c  the public calls that act on the session of one port:
- *                     the TX and RX packet calls, snapshot, start, stop,
- *                     close and retry
+ *                     the TX and RX packet calls, snapshot, start, stop
+ *                     and close
  *   client.c          creating and destroying the Gracht client of a port,
  *                     and the handlers of the events the driver sends
  *   transport.c       the transport loop of one port: reading replies to
  *                     control requests and sending the next requests
+ *
+ * The registry worker is the stack worker while it services the ports, see
+ * NetworkAdapterRegistryServicePorts. The registry has no thread of its own.
  *
  * The registry keeps the table of ports under one lock (g_lock in
  * registry-lock.c). Transport and adapter callbacks already run with that
@@ -56,17 +60,21 @@
 #include "../session/session-private.h"
 #include <gracht/link/vali.h>
 
-// Maximum number of adapter ports the registry can hold at once.
-#define NET_ADAPTER_LIMIT 16
-
 // Max incoming messages or outgoing requests handled per port on one worker pass.
 #define NET_ADAPTER_WORK_BUDGET 16
 
 // Delay in milliseconds before retrying attachment to a discovered device.
 #define NET_ADAPTER_ATTACH_RETRY_MILLISECONDS 1000
 
-// Longest time in milliseconds the worker sleeps before checking retry timers.
-#define NET_ADAPTER_WORKER_WAIT_MILLISECONDS 10
+// Delay in milliseconds before a new session is opened for a port whose session
+// failed. The first failure waits the minimum. Each further failure doubles the
+// delay, up to the maximum.
+#define NET_ADAPTER_REATTACH_MIN_MILLISECONDS 1000
+#define NET_ADAPTER_REATTACH_MAX_MILLISECONDS 30000
+
+// How long in milliseconds a session must be RUNNING without a break before the
+// next failure of the port waits the minimum delay again.
+#define NET_ADAPTER_REATTACH_RESET_MILLISECONDS 60000
 
 /**
  * @brief Where a registry entry is in its life. Adapter is set in the three
@@ -79,23 +87,31 @@
  * CLOSED. A port that is gone goes to REMOVING, and once the close has
  * finished to WAITING_FOR_DRIVER if a driver was announced in the meantime, or
  * else to FREE.
+ *
+ * A session can also end by itself, when the driver reports a fault or the
+ * session core fails the session. The ATTACHED entry then takes the path of a
+ * replaced driver, with its own driver as the one that waits. If the driver
+ * says that it has no such device, the entry goes to REMOVING instead.
  */
 enum AdapterEntryState {
     // The slot describes no port and can be given to a new one.
     ADAPTER_ENTRY_FREE = 0,
     // A driver was announced for the port (PendingDriver). The worker attaches
-    // it on its next pass, or after the retry delay if attaching failed.
+    // it on its next pass, or once AttachAfter is reached. That is the retry
+    // delay if attaching failed, or the reattach delay if a session failed.
     // InstanceId is zero for a new port. When the driver replaces an earlier
     // one, InstanceId is still the instance of the session that was closed.
     ADAPTER_ENTRY_WAITING_FOR_DRIVER,
     // A driver is attached and its session is in use.
     ADAPTER_ENTRY_ATTACHED,
-    // The session is closing after NetworkAdapterRegistryClose, or because
-    // another driver takes over the port. The entry keeps its instance
+    // The session is closing after NetworkAdapterRegistryClose, because another
+    // driver takes over the port, or because the session failed and the same
+    // driver gets a new one. The entry keeps its instance
     // afterwards, so the consumer can keep what it configured for the port.
     ADAPTER_ENTRY_CLOSING,
-    // The port is gone and its session is closing. Its device was removed, or
-    // a replacement driver has fewer ports. The consumer was told once through
+    // The port is gone and its session is closing. Its device was removed, a
+    // replacement driver has fewer ports, or its driver answered GET_INFO with
+    // OS_ENOENT. The consumer was told once through
     // the Removed hook. The entry loses its instance once the close has
     // finished. A later close or driver change leaves the entry in this state.
     ADAPTER_ENTRY_REMOVING,
@@ -113,7 +129,7 @@ struct AdapterEntry {
     NetAdapterSession_t*          Adapter;
 
     // Instance of the current session, or of the last one while the entry is
-    // CLOSED or waits for a replacement driver. Zero before the first session.
+    // CLOSED or waits for a driver. Zero before the first session.
     uint64_t                      InstanceId;
     uuid_t                        Device;
     uuid_t                        Driver;
@@ -133,14 +149,42 @@ struct AdapterEntry {
     uint8_t                       Operation;
     struct ctt_netadapter_session Session;
 
+    // Count of driver events that were dropped because they named another
+    // session. Only the first one is logged. It starts again at each attach.
+    uint32_t                      DroppedEvents;
+
+    // Count of driver events that were dropped because the port had no session
+    // yet. Only the first one is logged, at trace level. It is separate from
+    // DroppedEvents, so that these events cannot hide the warning.
+    uint32_t                      EarlyEvents;
+
     // Driver to attach once the entry has no session. Set in
     // WAITING_FOR_DRIVER, and in CLOSING or REMOVING when a driver was
-    // announced while the session closes. Zero otherwise.
+    // announced while the session closes or the session failed. Zero otherwise.
     uuid_t                        PendingDriver;
 
-    // Earliest monotonic timestamp (ms) before retrying a failed local attach.
+    // Earliest monotonic time (ms) of the next attach. Set after a failed local
+    // attach and after a failed session. Zero when the attach need not wait.
     uint64_t                      AttachAfter;
+
+    // Delay (ms) that followed the last failed session of this driver, or zero
+    // if there is none to remember. The next failure waits twice as long. The
+    // delay is kept across sessions. It goes back to zero when a session has
+    // been RUNNING for NET_ADAPTER_REATTACH_RESET_MILLISECONDS, or when another
+    // driver is announced.
+    uint64_t                      ReattachDelay;
+
+    // Monotonic time (ms) when the worker saw the session become RUNNING. Only
+    // valid while LastState is NET_ADAPTER_RUNNING.
+    uint64_t                      RunningSince;
+
+    // Adapter state that the worker saw on its last pass.
     enum NetAdapterState          LastState;
+
+    // Status and speed of the last log line about the link, so that each change
+    // is logged once.
+    enum ctt_netadapter_link_status LoggedLinkStatus;
+    uint64_t                        LoggedLinkSpeed;
 };
 
 /** 
@@ -264,22 +308,42 @@ __EXTERN void
 NetworkAdapterRegistryUnlock(void);
 
 /**
- * @brief Take the registry lock for the registry worker. Returns the time the
- * lock was taken, which the worker passes to
+ * @brief Take the registry lock for a short look of the registry worker at the
+ * table of ports. No clock is read and nothing is counted. Give the lock back
+ * with NetworkAdapterRegistryUnlock.
+ *
+ * @return true if the lock was free, or false if the worker had to wait for it.
+ */
+__EXTERN bool
+NetworkAdapterRegistryLockScan(void);
+
+/**
+ * @brief Take the registry lock for the registry worker to service one port.
+ * Returns the time the lock was taken, which the worker passes to
  * NetworkAdapterRegistryUnlockWorker.
  *
+ * Reading the clock is a system call. If the lock is free, the last clock
+ * reading of the worker is used as the start, so the few steps since then count
+ * as part of the section. The clock is read only after a wait for the lock,
+ * because the wait must not count, or if there is no earlier reading.
+ *
+ * @param lastReading Last time the worker read, in nanoseconds, or zero. Must be
+ *                    zero if the worker waited for the lock since then.
  * @return Monotonic time in nanoseconds when the lock was taken.
  */
 __EXTERN uint64_t
-NetworkAdapterRegistryLockWorker(void);
+NetworkAdapterRegistryLockWorker(
+    _In_ uint64_t lastReading);
 
 /**
  * @brief Give back the lock that NetworkAdapterRegistryLockWorker took, and
  * add the time it was held to the worker section counters in g_lockStats.
  *
  * @param acquiredAt Time returned by NetworkAdapterRegistryLockWorker.
+ * @return Monotonic time in nanoseconds at the end of the section. The worker
+ *         passes it to its next NetworkAdapterRegistryLockWorker call.
  */
-__EXTERN void
+__EXTERN uint64_t
 NetworkAdapterRegistryUnlockWorker(
     _In_ uint64_t acquiredAt);
 
@@ -297,7 +361,7 @@ NetworkAdapterRegistryMonotonicNanoseconds(void);
  * On success, the caller must later destroy the client with NetAdapterClientDestroy.
  * On failure, all partially created resources are cleaned up.
  *
- * @param eventSet I/O set descriptor polled by the worker thread.
+ * @param eventSet I/O set descriptor that the worker waits on.
  * @param entry The registry entry of the port. Its events are delivered for this
  *              entry as long as entry->Client is the new client.
  * @param clientOut Receives the connected Gracht client on success.

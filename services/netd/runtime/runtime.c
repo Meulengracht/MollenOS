@@ -113,7 +113,8 @@ __CloseEvents(
  */
 
 // Creates the event set the worker waits on and the wake event in it. On
-// failure the caller closes what was created (__CloseEvents).
+// failure the caller closes what was created (__CloseEvents). The registry adds
+// the clients of the ports to the set later.
 static oserr_t
 __CreateEvents(
     _In_ NetworkRuntime_t* runtime)
@@ -134,6 +135,35 @@ __CreateEvents(
                    &(struct ioset_event) { .events = IOSETSYN, .data.iod = runtime->Wake }) < 0) {
         ERROR("NET-RUNTIME: failed to add the wake event of the stack worker to its event set");
         return OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
+// Creates the events of the worker and gives them to the adapter registry. Only
+// the first start does this. From then on the registry and its ports use both
+// descriptors, so they stay open until netd exits, and a later start of the
+// runtime uses the same ones. A failure leaves nothing open.
+static oserr_t
+__PrepareEvents(
+    _In_ NetworkRuntime_t* runtime)
+{
+    oserr_t oserr;
+
+    if (runtime->EventSet >= 0) {
+        return OS_EOK;
+    }
+
+    oserr = __CreateEvents(runtime);
+    if (oserr != OS_EOK) {
+        __CloseEvents(runtime);
+        return oserr;
+    }
+
+    oserr = NetworkAdapterRegistryInitialize(runtime->EventSet, runtime->Wake);
+    if (oserr != OS_EOK) {
+        ERROR("NET-RUNTIME: failed to initialize the adapter registry: %u", oserr);
+        __CloseEvents(runtime);
+        return oserr;
     }
     return OS_EOK;
 }
@@ -176,18 +206,6 @@ __StartWorker(
     return OS_EOK;
 }
 
-// Installs the hooks of the bridge in the adapter registry. This reports
-// every adapter that is present, through hooks that run on this job.
-static void
-__InstallHooks(
-    _In_ NetworkRuntime_t* runtime)
-{
-    NetworkAdapterRegistryHooks_t hooks;
-
-    NetBridgeGetAdapterHooks(NetCoreGetBridge(runtime->Core), &hooks);
-    NetworkAdapterRegistrySetHooks(&hooks);
-}
-
 oserr_t
 NetworkRuntimeStart(void)
 {
@@ -198,14 +216,14 @@ NetworkRuntimeStart(void)
         return OS_EEXISTS;
     }
 
-    // The steps up to the start of the worker can fail. A failure goes to one
-    // exit, which frees what the steps before it made. The hooks come last, so
-    // the hook side only sees a stack whose worker runs.
-    oserr = __CreateEvents(runtime);
+    // The registry comes before the worker, which services its ports.
+    oserr = __PrepareEvents(runtime);
     if (oserr != OS_EOK) {
-        goto failed;
+        return oserr;
     }
 
+    // Each of these steps can fail. A failure goes to one exit, which frees the
+    // stack. The events stay for the next start.
     oserr = __CreateStack(runtime);
     if (oserr != OS_EOK) {
         goto failed;
@@ -216,16 +234,33 @@ NetworkRuntimeStart(void)
         goto failed;
     }
 
-    __InstallHooks(runtime);
     atomic_store(&runtime->State, NETWORK_RUNTIME_RUNNING);
     return OS_EOK;
 
 failed:
-    // The worker never ran and the hooks were never installed, so nothing
-    // outside this function has seen the stack or the events.
+    // The worker never ran, so nothing outside this function has seen the stack.
     __DestroyUnstartedCore(runtime);
-    __CloseEvents(runtime);
     return oserr;
+}
+
+oserr_t
+NetworkRuntimeConnectAdapters(void)
+{
+    NetworkRuntime_t*             runtime = &g_runtime;
+    NetworkAdapterRegistryHooks_t hooks;
+
+    // Core is written before the state says RUNNING. The hook side therefore
+    // only sees a stack whose worker runs.
+    if (atomic_load(&runtime->State) != NETWORK_RUNTIME_RUNNING) {
+        ERROR("NET-RUNTIME: the adapters cannot be connected, the stack is not running");
+        return OS_ENOTSUPPORTED;
+    }
+
+    // This reports every adapter that is present, through hooks that run on
+    // this job.
+    NetBridgeGetAdapterHooks(NetCoreGetBridge(runtime->Core), &hooks);
+    NetworkAdapterRegistrySetHooks(&hooks);
+    return OS_EOK;
 }
 
 /**
@@ -292,8 +327,9 @@ __JoinAndUnhook(
     return OS_EOK;
 }
 
-// Frees the stack and the events once the worker and the hooks are gone. A
-// stack that cannot be freed stays as it is, and a later call tries again.
+// Frees the stack once the worker and the hooks are gone. A stack that cannot
+// be freed stays as it is, and a later call tries again. The events stay open,
+// see __PrepareEvents.
 static oserr_t
 __FreeStack(
     _In_ NetworkRuntime_t* runtime)
@@ -309,7 +345,6 @@ __FreeStack(
     runtime->Ifconfig = NULL;
     runtime->Core = NULL;
     runtime->Inet = NULL;
-    __CloseEvents(runtime);
     atomic_store(&runtime->State, NETWORK_RUNTIME_STOPPED);
     return OS_EOK;
 }
@@ -347,4 +382,20 @@ NetworkRuntimeGetInet(void)
         return NULL;
     }
     return g_runtime.Inet;
+}
+
+oserr_t
+NetworkRuntimeNextInterface(
+    _In_  uint32_t                afterZone,
+    _Out_ NetworkInterfaceInfo_t* infoOut)
+{
+    if (infoOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Core and Ifconfig are written before the state says RUNNING, as Inet is.
+    if (atomic_load(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {
+        return OS_ENOTSUPPORTED;
+    }
+    return NetworkRuntimeQueryInterface(&g_runtime, afterZone, infoOut);
 }

@@ -76,18 +76,42 @@ NetBridgeTxSplitCookie(
  * Admission and the records.
  */
 
-// Tells if a frame of the given class may take a record. An interface can only
-// hold its own share, so one that cannot send does not use up the records of
-// the others. Data frames also leave the control reserve alone, and control
-// frames only need a free record.
+// Tells if an interface has a place left for a data frame of a sender. One place
+// is kept for each of the other senders that has no data frame there. The sender
+// itself needs no such place: if it has no frame yet, the place that was kept for
+// it is still free.
+static bool
+__HasDataPlace(
+    _In_ NetBridge_t*        bridge,
+    _In_ uint32_t            interfaceSlot,
+    _In_ enum NetFrameSender sender)
+{
+    const uint32_t* inUse = bridge->TxDataInUse[interfaceSlot];
+    uint32_t        unavailable = 0;
+    uint32_t        i;
+
+    for (i = NET_FRAME_SENDER_NONE + 1; i < NET_FRAME_SENDER_END; i++) {
+        unavailable += inUse[i];
+        if (inUse[i] == 0 && i != (uint32_t)sender) {
+            unavailable++;
+        }
+    }
+    return unavailable < bridge->Config.TxPerInterface;
+}
+
+// Tells if a frame of the given class and sender may take a record. An interface
+// can only hold its own share, so one that cannot send does not use up the
+// records of the others. Data frames also leave the control reserve alone, and
+// control frames only need a free record.
 static bool
 __HasRoom(
     _In_ NetBridge_t*        bridge,
     _In_ uint32_t            interfaceSlot,
-    _In_ enum NetPacketClass packetClass)
+    _In_ enum NetPacketClass packetClass,
+    _In_ enum NetFrameSender sender)
 {
     if (packetClass == NET_PACKET_CLASS_DATA) {
-        return bridge->TxDataInUse[interfaceSlot] < bridge->Config.TxPerInterface &&
+        return __HasDataPlace(bridge, interfaceSlot, sender) &&
                bridge->TxFreeCount > bridge->Config.TxControlReserve;
     }
     return bridge->TxControlInUse[interfaceSlot] < bridge->Config.TxControlReserve &&
@@ -164,7 +188,8 @@ static uint32_t
 __TakeRecord(
     _In_ NetBridge_t*           bridge,
     _In_ const NetBindingRef_t* binding,
-    _In_ enum NetPacketClass    packetClass)
+    _In_ enum NetPacketClass    packetClass,
+    _In_ enum NetFrameSender    sender)
 {
     NetBridgeTxRecord_t* record;
     uint32_t             interfaceSlot = binding->Interface.Slot;
@@ -178,6 +203,7 @@ __TakeRecord(
     record->State = NET_BRIDGE_TX_BUILDING;
     record->Binding = *binding;
     record->Class = packetClass;
+    record->Sender = sender;
     memset(&record->Completion, 0, sizeof(record->Completion));
     record->RetryAt = 0;
     atomic_store_explicit(
@@ -188,7 +214,7 @@ __TakeRecord(
 
     bridge->TxInUse++;
     if (packetClass == NET_PACKET_CLASS_DATA) {
-        bridge->TxDataInUse[interfaceSlot]++;
+        bridge->TxDataInUse[interfaceSlot][sender]++;
     } else {
         bridge->TxControlInUse[interfaceSlot]++;
     }
@@ -209,7 +235,7 @@ NetBridgeTxFree(
 
     bridge->TxInUse--;
     if (record->Class == NET_PACKET_CLASS_DATA) {
-        bridge->TxDataInUse[interfaceSlot]--;
+        bridge->TxDataInUse[interfaceSlot][record->Sender]--;
     } else {
         bridge->TxControlInUse[interfaceSlot]--;
     }
@@ -319,6 +345,7 @@ NetBridgeTxBegin(
     _In_  NetBridge_t*           bridge,
     _In_  const NetBindingRef_t* binding,
     _In_  enum NetPacketClass    packetClass,
+    _In_  enum NetFrameSender    sender,
     _Out_ NetFrame_t*            frameOut)
 {
     NetBridgeTxRecord_t* record;
@@ -351,6 +378,13 @@ NetBridgeTxBegin(
         return OS_EINVALPARAMS;
     }
 
+    // The sender indexes the counts of the data frames.
+    if (packetClass == NET_PACKET_CLASS_DATA &&
+        (sender == NET_FRAME_SENDER_NONE || (uint32_t)sender >= NET_FRAME_SENDER_END)) {
+        ERROR("NET-BRIDGE: refusing a data frame that names no sender (%u)", (uint32_t)sender);
+        return OS_EINVALPARAMS;
+    }
+
     // A frame that is still open here was left behind by its sender, which
     // must commit or abort before it returns. Its adapter slot is given back
     // so that the slot is not lost.
@@ -361,7 +395,7 @@ NetBridgeTxBegin(
         __AbortOpenFrame(bridge);
     }
 
-    if (!__HasRoom(bridge, interfaceSlot, packetClass)) {
+    if (!__HasRoom(bridge, interfaceSlot, packetClass, sender)) {
         return OS_EBUSY;
     }
 
@@ -381,7 +415,7 @@ NetBridgeTxBegin(
         return oserr;
     }
 
-    recordIndex = __TakeRecord(bridge, binding, packetClass);
+    recordIndex = __TakeRecord(bridge, binding, packetClass, sender);
     bridge->TxOpenRecord = recordIndex;
 
     // The frame may fill the slot, but not pass what the interface allows.

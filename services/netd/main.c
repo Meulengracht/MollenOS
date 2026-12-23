@@ -20,14 +20,15 @@
  * Network service (netd)
  *
  * The entry points of the service. ServiceInitialize starts the socket
- * manager, the adapter registry and the runtime of the packet stack, in that
- * order, gives the Internet socket layer of the stack to the socket manager,
+ * manager and the runtime of the packet stack, in that order. The runtime
+ * brings up the adapter registry. ServiceInitialize then connects the stack to
+ * the adapters, gives the Internet socket layer to the socket manager,
  * subscribes to the device service and asks it for the network adapters that
  * exist. The sys_device events below add and remove adapters.
  *
  * ServiceInitialize runs once on a job of the service framework. The
- * sys_device events run on the Gracht server loop, so a device removal reports
- * Removed to the adapter hooks on that job.
+ * sys_device events run on the Gracht server loop, so a device removal calls
+ * the Removed, Transmitted and State hooks of the adapters on that job.
  */
 
 //#define __TRACE
@@ -39,6 +40,7 @@
 #include <stdlib.h>
 
 // server interfaces
+#include <sys_netconfig_service_server.h>
 #include <sys_socket_service_server.h>
 
 // client interfaces
@@ -66,32 +68,38 @@ __DiscoverAdapters(void)
     );
 }
 
-// Starts the packet stack, which installs its hooks in the adapter registry.
-// The registry has one set of hooks. A build with one of the adapter acceptance
-// suites leaves the stack out, because the suite installs hooks of its own and
-// would take them from the stack.
+// Starts the packet stack and connects it to the adapters. The adapter registry
+// has one set of hooks. In a build with one of the adapter acceptance suites the
+// suite installs hooks of its own, so the stack is not connected. It still runs,
+// because its worker services the ports, but it gets no interface.
 static oserr_t
 __StartPacketStack(void)
 {
+    oserr_t oserr;
+
+    oserr = NetworkRuntimeStart();
+    if (oserr != OS_EOK) {
+        ERROR("[netd] failed to start the network runtime: %u", oserr);
+        return oserr;
+    }
+
 #if defined(VALI_NET_ADAPTER_TESTS) || defined(VALI_VIRTIO_NET_TESTS)
-    WARNING("[netd] the packet stack is not started, an adapter acceptance suite uses the adapter hooks");
+    WARNING("[netd] the packet stack has no adapters, an adapter acceptance suite uses the adapter hooks");
     return OS_EOK;
 #else
-    return NetworkRuntimeStart();
+    return NetworkRuntimeConnectAdapters();
 #endif
 }
 
 // Gives the Internet socket layer of the running stack to the socket manager.
-// A build with an adapter acceptance suite has no stack, and its AF_INET
-// sockets are refused.
 static oserr_t
 __ConnectInternetSockets(void)
 {
     NetInet_t* inet = NetworkRuntimeGetInet();
 
     if (inet == NULL) {
-        WARNING("[netd] the packet stack is not running, Internet sockets are refused");
-        return OS_EOK;
+        ERROR("[netd] the packet stack is not running and has no Internet sockets");
+        return OS_ENOTSUPPORTED;
     }
     return NetworkManagerSetInet(inet);
 }
@@ -124,7 +132,10 @@ __OnDeviceUpdate(
     _CRT_UNUSED(client);
     _CRT_UNUSED(context);
 
-    // We only care about network adapter disconnection events
+    // We only care about network adapter disconnection events. deviced sends one
+    // when the driver of the device has ended or the device was removed, and its
+    // DMA has stopped. So the registry may free the memory that it shared with the
+    // driver.
     if (connected) {
         return;
     }
@@ -145,6 +156,10 @@ void ServiceInitialize(
         startupOptions->Server,
         &sys_socket_server_protocol
     );
+    gracht_server_register_protocol(
+        startupOptions->Server,
+        &sys_netconfig_server_protocol
+    );
 
     // Register supported client interfaces
     if (sys_device_client_register(GetGrachtClient(), &g_deviceEvents)) {
@@ -155,11 +170,6 @@ void ServiceInitialize(
     // Initialize the subsystems
     if (NetworkManagerInitialize() != OS_EOK) {
         ERROR("[netd] failed to initialize network manager");
-        exit(-1);
-    }
-
-    if (NetworkAdapterRegistryInitialize() != OS_EOK) {
-        ERROR("[netd] failed to initialize network adapters");
         exit(-1);
     }
 

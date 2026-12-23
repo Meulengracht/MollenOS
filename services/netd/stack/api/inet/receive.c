@@ -15,8 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Receiving into the receive pipes of the Internet sockets. Everything here
- * runs on the stack worker.
+ * Receiving into the receive pipes of the datagram sockets, and the
+ * notifications for both kinds of sockets. Everything here runs on the stack
+ * worker. stream.c receives for the stream sockets.
  *
  * A received datagram is written as one packet: a struct packethdr, the
  * source as an AF_INET struct sockaddr_in and the payload, which the client
@@ -29,7 +30,7 @@
  *
  * Ending the packet wakes a client that sleeps in a read of the pipe. A client
  * that waits in an I/O set learns of new datagrams from the Notify hook, which
- * the layer calls at the end of the pass, once per socket for all datagrams it
+ * the layer calls at the end of the pass, once per socket for everything it
  * received in the pass (NetInetNotifyReceived).
  */
 

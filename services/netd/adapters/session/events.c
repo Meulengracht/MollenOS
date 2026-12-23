@@ -505,7 +505,13 @@ __HandleDrainEnd(
     adapter->Drain.Through = event->Through;
     adapter->Drain.Highest = event->Highest;
     adapter->Drain.State = ADAPTER_DRAIN_ENDED;
-    adapter->Intent.LinkNeeded = true;
+
+    // What lost a completion can have lost a link change as well. A periodic
+    // poll gives no such hint, and asking for the link after each of them would
+    // make the driver read its link registers all the time.
+    if (adapter->Drain.Reason == ADAPTER_DRAIN_RECOVERY) {
+        adapter->Intent.LinkNeeded = true;
+    }
     return OS_EOK;
 }
 

@@ -16,8 +16,7 @@
  *
  *
  * The public registry calls that act on the session of one port: the TX and
- * RX packet calls, the snapshot, starting and stopping, closing and retrying a
- * port.
+ * RX packet calls, the snapshot, starting and stopping, and closing a port.
  *
  * Each call checks that the registry is initialized, takes the registry lock,
  * finds the port or the session of the given instance, passes the request to
@@ -256,39 +255,6 @@ NetworkAdapterRegistryClose(
     NetworkAdapterRegistryUnlock();
     
     // Notify the worker thread of the state change.
-    NetworkAdapterRegistryWakeWorker();
-    return status;
-}
-
-oserr_t
-NetworkAdapterRegistryRetry(
-    _In_ uuid_t   device,
-    _In_ uint32_t port)
-{
-    struct AdapterEntry* entry;
-    oserr_t              status = OS_ENOENT;
-    TRACE("NetworkAdapterRegistryRetry: device=%u port=%u", device, port);
-
-    if (!NetworkAdapterRegistryIsInitialized()) {
-        return OS_ENOTSUPPORTED;
-    }
-    
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindPortLocked(device, port);
-    if (entry) {
-        if (entry->Adapter) {
-            status = NetAdapterRetry(entry->Adapter);
-        } else {
-            TRACE("NetworkAdapterRegistryRetry: adapter not yet allocated device=%u port=%u",
-                  device, port);
-            status = OS_EBUSY;
-        }
-    } else {
-        TRACE("NetworkAdapterRegistryRetry: port not found device=%u port=%u", device, port);
-    }
-    NetworkAdapterRegistryUnlock();
-    
-    // Notify the worker thread of the request.
     NetworkAdapterRegistryWakeWorker();
     return status;
 }

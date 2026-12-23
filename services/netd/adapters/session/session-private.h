@@ -200,6 +200,17 @@ enum AdapterDrainState {
 };
 
 /**
+ * @brief Why the active or last drain was started.
+ */
+enum AdapterDrainReason {
+    // The poll interval passed. Nothing pointed to a lost event.
+    ADAPTER_DRAIN_POLL = 0,
+    // Completions were missing, a stop needed them, or the drain before this one
+    // was not finished in time. Other events of the driver can be lost as well.
+    ADAPTER_DRAIN_RECOVERY
+};
+
+/**
  * @brief Tracks an active completion drain request.
  *
  * A drain asks the driver to resend completion records after sequence After
@@ -213,16 +224,18 @@ enum AdapterDrainState {
  * then starts as soon as none is running.
  */
 struct AdapterDrain {
-    uint64_t               Id;          // Request ID of the active or last drain.
-    uint64_t               After;       // Ask for completions strictly newer than this sequence.
-    uint64_t               Through;     // Final sequence covered by this drain, from the end marker.
-    uint64_t               SeenThrough; // Highest sequence seen in completion chunks for this drain.
-    uint64_t               Highest;     // Driver's newest completion sequence when the drain ended.
-    uint64_t               Deadline;    // Monotonic timestamp (ms) when this drain times out and retries.
-    uint64_t               NextPoll;    // Earliest time (ms) for the next periodic poll while packets are active.
-    uint32_t               Attempts;    // Retry counter for the current drain.
-    enum AdapterDrainState State;
-    bool                   Needed;      // True when missing completions or stop logic require a new drain.
+    uint64_t                Id;           // Request ID of the active or last drain.
+    uint64_t                After;        // Ask for completions strictly newer than this sequence.
+    uint64_t                Through;      // Final sequence covered by this drain, from the end marker.
+    uint64_t                SeenThrough;  // Highest sequence seen in completion chunks for this drain.
+    uint64_t                Highest;      // Driver's newest completion sequence when the drain ended.
+    uint64_t                Deadline;     // Monotonic timestamp (ms) when this drain times out and retries.
+    uint64_t                NextPoll;     // Time (ms) of the next poll while the driver holds TX packets.
+    uint64_t                NextIdlePoll; // Time (ms) of the next poll while the driver only holds RX buffers.
+    uint32_t                Attempts;     // Retry counter for the current drain.
+    enum AdapterDrainState  State;
+    enum AdapterDrainReason Reason;       // Why the active or last drain was started.
+    bool                    Needed;       // True when missing completions or stop logic require a new drain.
 };
 
 /**
@@ -249,7 +262,7 @@ struct AdapterIntent {
     uint64_t              StopBarrier;    // Last completion sequence the driver will emit for the stopping run.
     enum AdapterStopState Stop;           // How far the stop of the current run has come.
     bool                  CloseRequested; // Caller or transport asked to close the session.
-    bool                  LinkNeeded;     // Need to query fresh link state after a drain or event.
+    bool                  LinkNeeded;     // Need to query the link, after the session opened or a recovery drain ended.
     bool                  CountersNeeded; // Caller asked for fresh hardware traffic counters.
 };
 
@@ -306,6 +319,23 @@ __NetAdapterDeadline(
     _In_ uint32_t interval)
 {
     return now > UINT64_MAX - interval ? UINT64_MAX : now + interval;
+}
+
+/**
+ * @brief Start both intervals of the periodic completion poll again. Called when
+ * a run starts and when a drain is over. Which of the two times counts depends
+ * on the packets the driver holds, see __DrainPollTime in request-scheduler.c.
+ *
+ * @param adapter Adapter to update.
+ * @param now Current monotonic time in milliseconds.
+ */
+static inline void
+__NetAdapterRestartPolls(
+    _In_ NetAdapterSession_t* adapter,
+    _In_ uint64_t             now)
+{
+    adapter->Drain.NextPoll = __NetAdapterDeadline(now, adapter->Config.PollMilliseconds);
+    adapter->Drain.NextIdlePoll = __NetAdapterDeadline(now, adapter->Config.IdlePollMilliseconds);
 }
 
 /**
@@ -407,9 +437,9 @@ NetAdapterMarkFailed(
  *
  * The driver may have a session that netd does not know, or may still use the
  * shared buffers of one that netd tried to close. The session therefore sends
- * nothing more and keeps its buffers until NetAdapterRetry settles the
- * pending request. The quarantine is logged with the pending request. The
- * caller logs what went wrong before it calls this.
+ * nothing more and keeps its buffers until the driver has ended
+ * (NetAdapterDriverEnded). The quarantine is logged with the last control
+ * request. The caller logs what went wrong before it calls this.
  *
  * @param adapter Adapter to quarantine.
  * @param status Error code to record.

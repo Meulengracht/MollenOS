@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Private UDP socket and send records, plus helpers shared by the UDP source files.
+ * Private UDP socket records, plus helpers shared by the UDP source files.
  */
 
 #ifndef __NETD_UDP_UDP_PRIVATE_H__
@@ -41,47 +41,16 @@ enum NetUdpState {
 };
 
 /**
- * @brief Lifecycle state of a UDP socket slot. Free slots hold no socket.
- * Closing sockets were closed by the caller while datagrams remain in flight
- * in the output engine. Only open sockets resolve from a reference.
- */
-enum NetUdpSocketState {
-    NET_UDP_SOCKET_FREE = 0,
-    NET_UDP_SOCKET_OPEN,
-    NET_UDP_SOCKET_CLOSING
-};
-
-/**
- * @brief State of one UDP socket. Port is NET_PORT_REF_INVALID while unbound
- * and references its port-table entry once bound. SendsInFlight counts
- * datagrams currently held by the output engine.
+ * @brief State of one open UDP socket. The slot table knows which records hold
+ * a socket. Port is NET_PORT_REF_INVALID while unbound and references its
+ * port-table entry once bound.
  */
 typedef struct NetUdpSocket {
-    enum NetUdpSocketState State;
-    NetUdpHandlers_t       Handlers;
-    NetPortRef_t           Port;
-    uint32_t               SendsInFlight;
+    NetUdpHandlers_t     Handlers;
+    NetPortRef_t         Port;
     // Whether the socket may send to broadcast addresses (SO_BROADCAST).
-    enum NetUdpBroadcast   Broadcast;
+    enum NetUdpBroadcast Broadcast;
 } NetUdpSocket_t;
-
-/**
- * @brief Tracks one datagram in flight in the output engine. Source and
- * destination ports are stored here so __WriteSegment can write the UDP header
- * for each transmit attempt. Socket is the slot index of the sending socket.
- * Spans and SpanCount point to caller memory only during the NetOutputSubmit
- * call in NetUdpSocketSendBytes, and are cleared immediately afterward.
- * NextFree links free records in the free list.
- */
-typedef struct NetUdpSend {
-    uint32_t            Socket;
-    uint16_t            SourcePort;
-    uint16_t            DestinationPort;
-    uint64_t            Cookie;
-    const NetUdpSpan_t* Spans;
-    uint32_t            SpanCount;
-    uint32_t            NextFree;
-} NetUdpSend_t;
 
 /**
  * @brief Payload source for one datagram: either a sealed packet or spans of
@@ -93,6 +62,16 @@ typedef struct NetUdpPayload {
     uint32_t            SpanCount;
 } NetUdpPayload_t;
 
+/**
+ * @brief What __WriteSegment writes a datagram from. It only lives during the
+ * NetOutputSend call, and so does the payload.
+ */
+typedef struct NetUdpSend {
+    uint16_t               SourcePort;
+    uint16_t               DestinationPort;
+    const NetUdpPayload_t* Payload;
+} NetUdpSend_t;
+
 struct NetUdp {
     NetModuleServices_t Services;
     NetUdpConfig_t      Config;
@@ -102,11 +81,13 @@ struct NetUdp {
     // Slot allocation table and its backing array of socket records.
     NetSlotTable_t      Slots;
     NetUdpSocket_t*     Sockets;
-    // Pool of MaxSends send records and its free list.
-    NetUdpSend_t*       Sends;
-    NetSlotFreeList_t   FreeSends;
-    // Total datagrams across all sockets currently held by the output engine.
+    // The datagrams that NetOutputSend took and that have not ended, also those
+    // of closed sockets. Each still gets one call of __OnSendCompleted. The
+    // module is idle when this is zero.
     uint32_t            SendsInFlight;
+    // See NetUdpSetRoomFunction. NULL without one.
+    NetUdpRoom_t        RoomFunction;
+    void*               RoomContext;
     NetUdpStats_t       Stats;
 };
 
@@ -128,20 +109,12 @@ NetUdpReleasePacket(
     _In_    const char*     what);
 
 /**
- * @brief Resolves a reference only while its socket is open.
+ * @brief Resolves a reference to an open socket, or to NULL if it is stale.
  */
 NetUdpSocket_t*
 NetUdpResolveSocket(
     _In_ NetUdp_t*                udp,
     _In_ const NetUdpSocketRef_t* ref);
-
-/**
- * @brief Returns a closed socket slot to the slot table.
- */
-void
-NetUdpFreeSocket(
-    _In_ NetUdp_t* udp,
-    _In_ uint32_t  slot);
 
 /**
  * @brief Adds a bound entry for a socket, choosing an ephemeral port if needed.

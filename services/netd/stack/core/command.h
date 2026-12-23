@@ -19,9 +19,10 @@
  *
  * Interface, route and timer state belongs to the stack worker. Configuration
  * code runs on other threads, so it describes what it wants as a command and
- * submits it. Socket operations use operations/operation.h instead. The worker
- * takes the commands in order, runs them between packet handlers, and reports
- * the result to the completion function of the command, on the worker thread.
+ * submits it. Internet sockets use the calls of api/inet/inet.h instead. The
+ * worker takes the commands in order, runs them between packet handlers, and
+ * reports the result to the completion function of the command, on the worker
+ * thread.
  *
  * This header holds the commands themselves. The queue that carries them to
  * the worker is in command-queue.h, which only the stack includes.
@@ -50,10 +51,10 @@ enum NetCommandType {
     // driver replacement.
     NET_COMMAND_REMOVE_INTERFACE,
     // Run a function on the worker and report when it returns. This is for
-    // short work that needs worker state. A socket operation that outlives the
-    // call (connect, send, receive) is not a command. It is an operation of the
-    // operation engine (operations/operation.h), which keeps its socket alive,
-    // charges its resources and reports its own completion.
+    // short work that needs worker state. A bind, connect or listen of an
+    // Internet socket is not a command. It waits in the request slot of its
+    // socket (api/inet/inet-private.h), as a connect can last much longer than
+    // one call.
     NET_COMMAND_CALL
 };
 

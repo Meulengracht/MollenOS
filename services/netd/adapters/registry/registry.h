@@ -17,10 +17,11 @@
  *
  * Public netd adapter registry, hooks, and packet APIs.
  * 
- * netd keeps a table of every network adapter port it has discovered. A single
- * worker thread handles all communication with the drivers and most state
- * changes, one step at a time. Because of that, the functions here take the
- * registry lock, record what the caller wants, and wake the worker thread. See
+ * netd keeps a table of every network adapter port it has discovered. The stack
+ * worker handles all communication with the drivers and most state changes, one
+ * step at a time, in NetworkAdapterRegistryServicePorts. While it runs that
+ * function it is called the registry worker here. The other functions take the
+ * registry lock, record what the caller wants, and wake the worker. See
  * docs/threading.md for the threads that call in and for the hooks.
  *
  * Each session gets a unique, non-repeating instance ID when its driver
@@ -30,12 +31,20 @@
  * was closed, or whose driver is being replaced, keeps the ID of its last
  * session until the next driver attaches and gets a new one. If the port goes
  * away before that, the Removed hook reports the ID that was kept.
+ *
+ * A session that fails, or whose driver reports a fault, is closed. The same
+ * driver then gets a new session after a delay. That session has a new instance
+ * ID, just as after a driver replacement.
  */
 
 #ifndef __NETD_ADAPTER_REGISTRY_H__
 #define __NETD_ADAPTER_REGISTRY_H__
 
 #include "../session/session.h"
+
+// Maximum number of adapter ports the registry can hold at once. Each port with
+// a session has one descriptor in the event set of the worker.
+#define NET_ADAPTER_LIMIT 16
 
 /** 
  * @brief Hooks installed by the network stack to receive adapter events. The
@@ -85,9 +94,10 @@ typedef struct NetworkAdapterRegistryHooks {
                   const NetAdapterStatus_t* status);
     
     /**
-     * @brief Report that a port is gone, because its device was removed or a
-     * replacement driver has fewer ports. A driver replacement or restart
-     * keeps the port and is not reported here.
+     * @brief Report that a port is gone, because its device was removed, a
+     * replacement driver has fewer ports, or its driver says that it has no such
+     * device. A driver replacement or restart keeps the port and is not reported
+     * here.
      *
      * Each instance is reported once, also when the removal of its device
      * arrives more than once. Installing hooks repeats the report for a
@@ -110,12 +120,52 @@ typedef struct NetworkAdapterRegistryHooks {
 } NetworkAdapterRegistryHooks_t;
 
 /** 
- * @brief Initialize the global adapter registry and start its worker thread.
- * Call this once during netd startup. Resources stay alive until netd exits.
- * @return OS_EOK on success, OS_EEXISTS if already initialized, or an OS error.
+ * @brief Initialize the global adapter registry. The runtime calls this once,
+ * before the stack worker starts. Both descriptors must stay open until netd
+ * exits, because the ports use them for as long as they exist.
+ *
+ * The Gracht client of each port is in eventSet while the port has a session.
+ * Only NetworkAdapterRegistryServicePorts adds and removes clients, so the set
+ * never changes while the worker waits on it.
+ *
+ * @param eventSet I/O set descriptor that the stack worker waits on.
+ * @param wake Reset event in that set. The registry signals it when a call
+ *             leaves work for the worker.
+ * @return OS_EOK on success, OS_EEXISTS if already initialized, or
+ *         OS_EINVALPARAMS if a descriptor is not valid.
  */
 __EXTERN oserr_t
-NetworkAdapterRegistryInitialize(void);
+NetworkAdapterRegistryInitialize(
+    _In_ int eventSet,
+    _In_ int wake);
+
+/**
+ * @brief Service every port that has work once: attach a waiting driver, read
+ * the messages of the driver, send the next requests and advance the state of
+ * the port. Hooks run inside this call. Only the stack worker may call it, and
+ * never from a hook.
+ *
+ * @param now Current monotonic time in nanoseconds.
+ * @return true if a port used up its work budget. It may have more to do, so
+ *         call this again without a sleep.
+ */
+__EXTERN bool
+NetworkAdapterRegistryServicePorts(
+    _In_ uint64_t now);
+
+/**
+ * @brief Find the earliest time at which a port has work without a driver message
+ * or a call. The worker must not sleep longer than that. Only the stack worker
+ * may call this.
+ *
+ * @param now Current monotonic time in nanoseconds.
+ * @return Monotonic time in nanoseconds. A time that has passed means there is
+ *         work now. NET_ADAPTER_DEADLINE_NONE means that every port only waits
+ *         for events.
+ */
+__EXTERN uint64_t
+NetworkAdapterRegistryNextDeadline(
+    _In_ uint64_t now);
 
 /**
  * @brief Register a newly discovered network adapter device and its driver.
@@ -130,10 +180,16 @@ NetworkAdapterRegistryDiscover(
     _In_ uuid_t driver);
 
 /**
- * @brief Remove a network adapter device and ask its open ports to close.
- * Any driver waiting to attach to this device is dropped right away. Active
- * ports close in the background, and their buffers are only freed once the
- * driver confirms it has stopped using them.
+ * @brief Remove a network adapter device that can no longer be used.
+ * Call this only when the driver of the device has ended or the device is gone,
+ * and its DMA has ended. The device_update event of deviced says both.
+ *
+ * Any driver waiting to attach to this device is dropped right away. Each port
+ * is reported as removed and its session closes at once, also a quarantined
+ * one. The shared memory is freed then, or once the consumer has returned the
+ * last packet it holds. Hooks run on the thread of the caller, for each port in
+ * this order: Removed, Transmitted with OS_ECANCELLED for every frame without a
+ * result, and State with CLOSED.
  * @param device UUID of the device being removed.
  */
 __EXTERN void
@@ -163,10 +219,11 @@ NetworkAdapterRegistrySetHooks(
  * Taken counts every time a caller other than the registry worker took the
  * lock. Contended is how many of those found the lock taken and had to wait,
  * and the two Wait fields are the total and the longest of those waits. Worker
- * sections are the stretches in which the worker held the lock. On each pass
- * it takes the lock once for every registry slot, also a free one, so a pass
- * adds one section for each slot (NET_ADAPTER_LIMIT in registry-private.h)
- * and one section is bounded by the work of one port.
+ * sections are the stretches in which the worker held the lock to service a
+ * port. A pass adds one section for each port it services, and one section is
+ * bounded by the work of one port. The worker also takes the lock for a short
+ * look for work, and for the next deadline before it sleeps. These looks are not
+ * counted.
  */
 typedef struct NetworkAdapterRegistryLockStats {
     uint64_t Taken;
@@ -338,23 +395,6 @@ NetworkAdapterRegistrySetRunning(
  */
 __EXTERN oserr_t
 NetworkAdapterRegistryClose(
-    _In_ uuid_t   device,
-    _In_ uint32_t port);
-
-/**
- * @brief Retry a port stuck in NET_ADAPTER_QUARANTINED or a recoverable failure.
- * For a quarantined port, the unanswered OPEN or CLOSE request is sent again
- * with the same session and buffer IDs. Retrying does not reset the hardware
- * or prove it stopped using earlier buffers. If the port failed before any
- * session opened, retry restarts capability discovery from the beginning.
- *
- * @param device Network device UUID.
- * @param port Port index on the device.
- * @return OS_EOK if recovery started, OS_EBUSY if still attaching, OS_ENOENT if
- *         unknown, or OS_EINVALPARAMS if the current state cannot be retried.
- */
-__EXTERN oserr_t
-NetworkAdapterRegistryRetry(
     _In_ uuid_t   device,
     _In_ uint32_t port);
 

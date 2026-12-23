@@ -18,15 +18,21 @@
  * The worker loop of the runtime: the clock, the wait for work and the
  * latency reports.
  *
- * The worker sleeps on a reset event. The event stays set until the worker
- * reads it, so a wake-up sent just before the worker starts to wait is not
- * lost. Several wake-ups before one read count as one. Callers wake the worker
- * every time they add work and never skip it because the worker seems awake.
- * That keeps the wait simple: there is no case where a skipped wake-up could
- * leave work behind. docs/threading.md lists who wakes the worker.
+ * Each round of the loop services the ports of the adapter registry, which
+ * talks to the drivers, and then runs one pass of the stack.
+ *
+ * The worker sleeps on one event set. It holds a reset event and the Gracht
+ * client of each port, so a driver message ends the sleep too. The reset event
+ * stays set until the worker reads it, so a wake-up sent just before the worker
+ * starts to wait is not lost. Several wake-ups before one read count as one.
+ * Callers wake the worker every time they add work and never skip it because the
+ * worker seems awake. That keeps the wait simple: there is no case where a
+ * skipped wake-up could leave work behind. docs/threading.md lists who wakes the
+ * worker.
  */
 
 #include "runtime-private.h"
+#include "latency.h"
 #include "../adapters/registry/registry.h"
 #include <ddk/utils.h>
 #include <io.h>
@@ -36,6 +42,13 @@
 // A signal that fails to reach the worker is found by this bounded wait. It is
 // a recovery interval only and is never used to time protocol work.
 #define __RECOVERY_WAIT_NANOSECONDS 100000000ULL
+
+// The most events one wait can report: the wake event, and the client of each
+// port.
+#define __WAIT_EVENTS (NET_ADAPTER_LIMIT + 1)
+
+_Static_assert(NET_ADAPTER_DEADLINE_NONE == NET_TIME_NONE,
+               "the registry and the stack must use the same value for no deadline");
 
 /**
  * Clock and wake event.
@@ -70,40 +83,59 @@ NetworkRuntimeWakeWorker(
     return write(runtime->Wake, &one, sizeof(one)) == (int)sizeof(one) ? OS_EOK : OS_EUNKNOWN;
 }
 
-// Waits until the deadline, a wake-up or the recovery interval, whichever comes
-// first. The wake event is read when it was signaled, which resets it.
+// Gives the time at which the stack or a port has work without an event,
+// whichever comes first.
+static uint64_t
+__NextDeadline(
+    _In_ NetworkRuntime_t* runtime,
+    _In_ uint64_t          now)
+{
+    uint64_t stack = NetCoreGetNextDeadline(runtime->Core);
+    uint64_t ports = NetworkAdapterRegistryNextDeadline(now);
+
+    return ports < stack ? ports : stack;
+}
+
+// Waits until the deadline, a wake-up, a driver message or the recovery
+// interval, whichever comes first. The wake event is read when it was signaled,
+// which resets it. The messages are left for the next service of the ports.
+//
+// A deadline that has passed does not sleep. The events that are there are
+// still collected. A wake event that stays set would only cost another round.
 static void
 __Wait(
     _In_ NetworkRuntime_t* runtime,
     _In_ uint64_t          now,
     _In_ uint64_t          deadline)
 {
-    struct ioset_event events[2];
+    struct ioset_event events[__WAIT_EVENTS];
     struct timespec    until;
-    uint64_t           waitNanoseconds = __RECOVERY_WAIT_NANOSECONDS;
+    struct timespec*   untilPointer = &until;
     uint64_t           untilNanoseconds;
     int                count;
     int                i;
-
-    if (deadline != NET_TIME_NONE) {
-        waitNanoseconds = deadline > now ? deadline - now : 0;
-        if (waitNanoseconds > __RECOVERY_WAIT_NANOSECONDS) {
-            waitNanoseconds = __RECOVERY_WAIT_NANOSECONDS;
-        }
-    }
-    if (waitNanoseconds == 0) {
-        return;
-    }
 
     // ioset_wait takes the end of the wait as a time on the monotonic clock,
     // not as a duration. now is a reading of that clock
     // (NetworkRuntimeReadClock), so the end is counted from it and the clock
     // is not read again here.
-    untilNanoseconds = now + waitNanoseconds;
+    untilNanoseconds = now + __RECOVERY_WAIT_NANOSECONDS;
+    if (deadline <= now) {
+        // One nanosecond has always passed, also without a clock.
+        untilNanoseconds = 1;
+    } else if (now == 0) {
+        // The clock could never be read. The worker waits without an end:
+        // wake-ups and messages still end the wait, and it never spins.
+        WARNING_ONCE(netd_runtime_clock, "NET-RUNTIME: the monotonic clock cannot be read, idle waits have no end");
+        untilPointer = NULL;
+    } else if (deadline < untilNanoseconds) {
+        untilNanoseconds = deadline;
+    }
     until.tv_sec = (time_t)(untilNanoseconds / NSEC_PER_SEC);
     until.tv_nsec = (long)(untilNanoseconds % NSEC_PER_SEC);
 
-    count = ioset_wait(runtime->EventSet, events, 2, &until);
+    // A wait that reaches its end reports no events.
+    count = ioset_wait(runtime->EventSet, events, __WAIT_EVENTS, untilPointer);
     for (i = 0; i < count; i++) {
         if (events[i].data.iod == runtime->Wake) {
             unsigned int value;
@@ -138,43 +170,36 @@ __ReportWakeFailures(
     }
 }
 
-// What the last latency report saw, so a report only follows new worst cases.
-typedef struct __LatencyReport {
-    uint64_t Time;
-    uint64_t LockWaitMax;
-    uint64_t TimerLateMax;
-    uint64_t PassOverruns;
-} __LatencyReport_t;
-
-// Reports at most once per second when a worker pass ran over its budget, or a
-// call waited for the adapter registry lock or a timer ran later than one
-// pass budget, and the case is worse than the one reported before. The three
-// numbers belong together: a long lock wait in one work item is what delays the
-// timers and the other interfaces behind it.
+// Reports the latency of the worker when it got worse. latency.h says what
+// counts as worse, and limits the reports to one per second. The numbers belong
+// together: a long lock wait in one work item is what delays the timers and the
+// other interfaces behind it. The report is written between two passes, so the
+// time it takes is not part of any measured pass.
 static void
 __ReportLatency(
-    _In_    NetworkRuntime_t*  runtime,
-    _In_    uint64_t           now,
-    _InOut_ __LatencyReport_t* last)
+    _In_    NetworkRuntime_t*       runtime,
+    _In_    uint64_t                now,
+    _InOut_ NetworkLatencySample_t* last)
 {
     NetworkAdapterRegistryLockStats_t lock;
     NetCoreStats_t                    stats;
+    NetworkLatencySample_t            current;
     uint64_t                          budget = NET_SCHEDULER_DEFAULT_MAX_PASS_NANOSECONDS;
     bool                              worse;
 
-    if (now - last->Time < NSEC_PER_SEC) {
+    if (!NetworkLatencyCheckIsDue(last, now)) {
         return;
     }
-    last->Time = now;
     NetCoreGetStats(runtime->Core, &stats);
     NetworkAdapterRegistryGetLockStats(&lock);
 
-    worse = (lock.WaitMaxNanoseconds > budget && lock.WaitMaxNanoseconds > last->LockWaitMax) ||
-            (stats.TimerLateMaxNanoseconds > budget && stats.TimerLateMaxNanoseconds > last->TimerLateMax) ||
-            stats.PassOverruns > last->PassOverruns;
-    last->LockWaitMax = lock.WaitMaxNanoseconds;
-    last->TimerLateMax = stats.TimerLateMaxNanoseconds;
-    last->PassOverruns = stats.PassOverruns;
+    current.Time = now;
+    current.PassMax = stats.PassMaxNanoseconds;
+    current.LockWaitMax = lock.WaitMaxNanoseconds;
+    current.TimerLateMax = stats.TimerLateMaxNanoseconds;
+    current.PassOverruns = stats.PassOverruns;
+    worse = NetworkLatencyIsWorse(last, &current, budget);
+    *last = current;
     if (!worse) {
         return;
     }
@@ -199,16 +224,20 @@ NetworkRuntimeWorkerMain(
     _In_ void* context,
     _In_ void* cancellationToken)
 {
-    NetworkRuntime_t* runtime = context;
-    uint64_t          lastReport = 0;
-    uint64_t          lastCount = 0;
-    __LatencyReport_t latency = { 0 };
+    NetworkRuntime_t*      runtime = context;
+    uint64_t               lastReport = 0;
+    uint64_t               lastCount = 0;
+    NetworkLatencySample_t latency = { 0 };
+    uint64_t               now;
 
     (void)cancellationToken;
     TRACE("NET-RUNTIME: stack worker starting");
+    now = NetworkRuntimeReadClock(runtime);
     for (;;) {
-        uint64_t now = NetworkRuntimeReadClock(runtime);
-        bool     busy = false;
+        // The ports come first. The frames and results that the drivers report
+        // are then handled by the pass of the same round. This also goes on
+        // during a shutdown, which waits for results from the drivers.
+        bool busy = NetworkAdapterRegistryServicePorts(now);
 
         if (atomic_load(&runtime->State) == NETWORK_RUNTIME_STOPPING) {
             // Shutdown is resumable. The worker keeps calling it while it waits
@@ -218,15 +247,19 @@ NetworkRuntimeWorkerMain(
                 break;
             }
         } else {
-            busy = NetCoreRunPass(runtime->Core);
+            busy |= NetCoreRunPass(runtime->Core);
         }
 
+        // The clock is read once here, for the reports, the wait and, without a
+        // wait, the next service of the ports. The pass takes time, so a reading
+        // from before it would be out of date.
+        now = NetworkRuntimeReadClock(runtime);
         __ReportWakeFailures(runtime, now, &lastReport, &lastCount);
         __ReportLatency(runtime, now, &latency);
         if (!busy) {
-            // The time at the top of the loop is out of date after the pass, so
-            // the remaining wait is computed from a fresh reading.
-            __Wait(runtime, NetworkRuntimeReadClock(runtime), NetCoreGetNextDeadline(runtime->Core));
+            __Wait(runtime, now, __NextDeadline(runtime, now));
+            // The ports need the time after the sleep.
+            now = NetworkRuntimeReadClock(runtime);
         }
     }
     atomic_store(&runtime->State, NETWORK_RUNTIME_DRAINED);

@@ -142,7 +142,6 @@ SocketCreateImpl(
     }
     
     memset(socket, 0, sizeof(Socket_t));
-    socket->PendingPackets      = 0;
     socket->DomainType          = Domain;
     socket->Type                = Type;
     socket->Protocol            = Protocol;

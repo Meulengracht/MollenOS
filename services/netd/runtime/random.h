@@ -18,14 +18,14 @@
  * The random numbers of the stack. A placeholder until Vali has a kernel
  * entropy source.
  *
- * The ephemeral ports of UDP come from here, and the initial sequence numbers
- * of TCP will too. RFC 6056 and RFC 9293 ask that other hosts cannot guess
- * them. These numbers do not meet that. They come from splitmix64, a small
- * generator by Sebastiano Vigna, over a counter that is seeded once from the
- * clock. Anyone who can guess when netd started, or who sees a few of its
- * ports, can predict the next ones. The source must be replaced by a kernel
- * entropy source once one exists. libc rand() is not used, since its state is
- * shared with every other user in the process.
+ * The ephemeral ports of UDP and TCP come from here, and so does the key of
+ * the initial sequence numbers of TCP. RFC 6056 and RFC 9293 ask that other
+ * hosts cannot guess them. These numbers do not meet that. They come from
+ * splitmix64, a small generator by Sebastiano Vigna, over a counter that is
+ * seeded once from the clock. Anyone who can guess when netd started, or who
+ * sees a few of its ports, can predict the next ones. The source must be
+ * replaced by a kernel entropy source once one exists. libc rand() is not
+ * used, since its state is shared with every other user in the process.
  *
  * Nothing here takes a lock. A NetRandom_t is used by the stack worker only.
  */

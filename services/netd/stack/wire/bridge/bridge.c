@@ -154,6 +154,13 @@ __IsValidConfig(
               config->TxPerInterface, config->TxRecords - config->TxControlReserve);
         return false;
     }
+
+    // Every sender has a place kept for it on each interface.
+    if (config->TxPerInterface < NET_FRAME_SENDER_COUNT) {
+        ERROR("NET-BRIDGE: %u transmit records per interface leaves no place for each of the %u senders",
+              config->TxPerInterface, NET_FRAME_SENDER_COUNT);
+        return false;
+    }
     return __IsValidBackend(&config->Backend);
 }
 

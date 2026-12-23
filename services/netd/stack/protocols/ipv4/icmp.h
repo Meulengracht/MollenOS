@@ -36,13 +36,14 @@
  * datagrams to closed ports does not turn into a flood of errors.
  *
  * The replies and the errors are sent as data packets, not as control packets.
- * A flood can therefore not use up the reserve that ARP needs. All of them are
- * charged to one account of the output engine, which limits how many can wait
- * at the same time. A message that would pass that limit is not sent.
+ * A flood can therefore not use up the reserve that ARP needs, and the bridge
+ * keeps a place for UDP and TCP. At most four messages wait for the link address
+ * of one neighbor. A fifth takes the place of the oldest. A message that finds no
+ * room is not sent.
  *
  * The module is a protocol module of the stack (see core/module.h). It
  * receives through the IPv4 module and takes part in the shutdown, since the
- * output engine reports the end of every message to it. Only the stack worker
+ * end of every message is reported to it. Only the stack worker
  * may call these functions.
  */
 
@@ -86,9 +87,6 @@ enum NetIcmpSuppress {
 typedef struct NetIcmpConfig {
     // The time to live of the replies and errors. Must be nonzero.
     uint8_t  HopLimit;
-    // The account of the output engine that the replies and errors are
-    // charged to (see NetOutputRequest_t).
-    uint64_t Account;
     // The rate limit of the errors, a token bucket. One token is added every
     // 1/ErrorsPerSecond seconds, up to ErrorBurst tokens, and each error takes
     // one. The bucket starts full. ErrorsPerSecond must be from 1 to
@@ -180,7 +178,7 @@ NetIcmpAdd(
  *         or the rate limit kept it back, OS_EINVALPARAMS for a missing
  *         argument, a code that is too large or a packet without its network
  *         layer range, or the error of the packet layer or of
- *         NetOutputSubmit. Every result but OS_EINVALPARAMS is counted, so a
+ *         NetOutputSend. Every result but OS_EINVALPARAMS is counted, so a
  *         transport need not count it again.
  */
 __EXTERN oserr_t

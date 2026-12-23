@@ -315,6 +315,16 @@ HandleSocketPacketData(
                 return OS_EOK;
             }
 
+            // The clients can write the header of the ring, so compare the length
+            // with the capacity that netd gave the ring. libds puts a size_t length
+            // in front of each packet. A longer packet is dropped. The error ends
+            // this pass, and the socket monitor logs it.
+            if (bytesRead > Socket->Send.Capacity - sizeof(size_t)) {
+                TRACE("[socket] [local] [send_packet] packet of %" PRIuIN " bytes is too large for the pipe", bytesRead);
+                streambuffer_read_packet_end(&packetCtx);
+                return OS_EPROTOCOL;
+            }
+
             // Read the entire packet in one go, then process the data. Due to possible
             // alterations in the data, like having to add an address that was not provided
             // we would like to allocate extra space for the address
@@ -390,14 +400,6 @@ DomainLocalSend(
     return LocalTypeHandlers[Socket->Type](Socket);
 }
 
-static oserr_t
-DomainLocalReceive(
-    _In_ Socket_t* Socket)
-{
-    TRACE("DomainLocalReceive()");
-    return OS_ENOTSUPPORTED;
-}
-
 static void
 __SetConnectedSocket(
     _In_ Socket_t* socket,
@@ -466,17 +468,6 @@ DestroyAddressRecord(
     list_remove(&AddressRegister, &Record->Header);
     free(Record->Header.key);
     free(Record);
-}
-
-static void
-DomainLocalFreeAddress(
-    _In_ Socket_t* Socket)
-{
-    TRACE("DomainLocalFreeAddress()");
-    if (Socket->Domain->Record) {
-        DestroyAddressRecord(Socket->Domain->Record);
-        Socket->Domain->Record = NULL;
-    }
 }
 
 // On success the bind is answered here, and on failure by the caller.
@@ -781,32 +772,10 @@ DomainLocalAccept(
 }
 
 static void
-RejectConnectionRequest(
-    _In_ element_t* Element,
-    _In_ void*      Context)
-{
-    
-}
-
-static void
-RejectAcceptRequest(
-    _In_ element_t* Element,
-    _In_ void*      Context)
-{
-    
-}
-
-static void
 DomainLocalDestroy(
     _In_ SocketDomain_t* Domain)
 {
     TRACE("DomainLocalDestroy()");
-    
-    // Go through connection requests and reject them
-    //list_clear(&Socket->ConnectionRequests, RejectConnectionRequest, NULL);
-
-    // Go through accept requests and reject them
-    //list_clear(&Socket->AcceptRequests, RejectAcceptRequest, NULL);
     
     if (Domain->Record) {
         DestroyAddressRecord(Domain->Record);
@@ -826,13 +795,11 @@ DomainLocalCreate(
     
     // Setup operations
     Domain->Ops.AddressAllocate = DomainLocalAllocateAddress;
-    Domain->Ops.AddressFree     = DomainLocalFreeAddress;
     Domain->Ops.Bind            = DomainLocalBind;
     Domain->Ops.Connect         = DomainLocalConnect;
     Domain->Ops.Disconnect      = DomainLocalDisconnect;
     Domain->Ops.Accept          = DomainLocalAccept;
     Domain->Ops.Send            = DomainLocalSend;
-    Domain->Ops.Receive         = DomainLocalReceive;
     Domain->Ops.Pair            = DomainLocalPair;
     Domain->Ops.GetAddress      = DomainLocalGetAddress;
     Domain->Ops.Destroy         = DomainLocalDestroy;

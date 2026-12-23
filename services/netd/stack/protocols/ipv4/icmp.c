@@ -19,8 +19,8 @@
  *
  * Both kinds of message take the same path out. The module makes a private
  * packet with the message (__MakeEchoReply, __MakeUnreachable), computes the
- * checksum and seals it (__FinishMessage), and hands it to the output engine
- * (__SendMessage). The cookie of the request says which kind it was, so the
+ * checksum and seals it (__FinishMessage), and sends it through the output
+ * engine (__SendMessage). The completion cookie says which kind it was, so the
  * completion counts it in the right place.
  */
 
@@ -65,8 +65,8 @@
 #define __IPV4_FRAGMENT_OFFSET  0x1FFF
 
 /**
- * @brief The kinds of message the module sends. The cookie of an output
- * request holds one, so its completion is counted for the right kind.
+ * @brief The kinds of message the module sends. The completion cookie of a
+ * message holds one, so its end is counted for the right kind.
  */
 enum __IcmpMessageKind {
     __MESSAGE_ECHO_REPLY = 0,
@@ -76,8 +76,8 @@ enum __IcmpMessageKind {
 struct NetIcmp {
     NetModuleServices_t Services;
     NetIcmpConfig_t     Config;
-    // The replies and errors that the output engine took and has not
-    // reported the end of yet. The module is idle when this is zero. It is
+    // The replies and errors that were sent and whose end has not been
+    // reported yet. The module is idle when this is zero. It is
     // counted apart from the statistics, so the shutdown does not depend on
     // them.
     uint32_t            PendingMessages;
@@ -201,7 +201,8 @@ __MakeEchoReply(
 }
 
 // Reports the end of one reply or error. The cookie is the kind of the
-// message. See NetOutputCompletion_t.
+// message. It can run inside the send of another message, so it only counts.
+// See NetOutputPacketCompletion_t.
 static void
 __OnMessageCompleted(
     _In_ void*    context,
@@ -227,11 +228,26 @@ __OnMessageCompleted(
     }
 }
 
+// Appends a finished message to its frame. The context is the packet of the
+// message. See NetOutputWriteSegment_t.
+static oserr_t
+__WriteSegment(
+    _In_    void*                        context,
+    _In_    uint64_t                     now,
+    _In_    NetPacketContext_t*          packets,
+    _In_    const NetOutputFrameInput_t* input,
+    _InOut_ NetFrame_t*                  frame)
+{
+    const NetPacketRef_t* message = context;
+
+    // The output engine logs a failure.
+    return NetFrameAppendPacket(packets, frame, message, 0, input->SegmentLength);
+}
+
 // Sends a finished message back to the sender of a received datagram, through
 // the interface it arrived on. The source is the address the datagram was
-// sent to, when that address is assigned to the interface. The message is
-// taken over: the output engine holds it on success, and it is released here
-// on failure.
+// sent to, when that address is assigned to the interface. The frame gets a copy
+// of the message, which is always released here.
 static oserr_t
 __SendMessage(
     _In_    NetIcmp_t*             icmp,
@@ -240,34 +256,45 @@ __SendMessage(
     _InOut_ NetPacketRef_t*        message,
     _In_    enum __IcmpMessageKind kind)
 {
-    NetOutputRequest_t request;
-    NetOutputRef_t     requestRef;
-    oserr_t            oserr;
+    NetOutputPacket_t packet;
+    uint32_t          length;
+    oserr_t           oserr;
 
-    memset(&request, 0, sizeof(request));
-    request.Target.Destination = header->Source;
-    request.Target.HasSource = NetAddressTableIsAssignedTo(icmp->Services.Addresses, &header->Destination,
-                                                          &header->Interface, now);
-    request.Target.Source = header->Destination;
-    request.Target.HasInterface = true;
-    request.Target.Interface = header->Interface;
-    request.Protocol = NET_IP_PROTOCOL_ICMP;
-    request.Ip.HopLimit = icmp->Config.HopLimit;
-    request.Account = icmp->Config.Account;
-    request.Completion = __OnMessageCompleted;
-    request.CompletionContext = icmp;
-    request.Cookie = kind;
-
-    oserr = NetOutputSubmit(icmp->Services.Output, &request, message, now, &requestRef);
+    oserr = NetPacketGetLength(icmp->Services.Packets, message, &length);
     if (oserr != OS_EOK) {
-        // A refusal is normal: the account limit is reached, there is no
-        // route back, or the sender did not answer ARP a moment ago.
-        __Release(icmp, message, "an ICMP message that was not accepted");
+        ERROR("NET-ICMP: reading the length of an ICMP message failed: %u", oserr);
+        __Release(icmp, message, "an ICMP message without a length");
         return oserr;
     }
 
-    // The engine reports the end of an accepted message exactly once with
-    // __OnMessageCompleted, and never from inside NetOutputSubmit.
+    memset(&packet, 0, sizeof(packet));
+    packet.Target.Destination = header->Source;
+    packet.Target.HasSource = NetAddressTableIsAssignedTo(icmp->Services.Addresses, &header->Destination,
+                                                         &header->Interface, now);
+    packet.Target.Source = header->Destination;
+    packet.Target.HasInterface = true;
+    packet.Target.Interface = header->Interface;
+    packet.Protocol = NET_IP_PROTOCOL_ICMP;
+    packet.Ip.HopLimit = icmp->Config.HopLimit;
+    packet.WriteSegment = __WriteSegment;
+    packet.WriteSegmentContext = message;
+    packet.SegmentLength = length;
+    packet.Sender = NET_FRAME_SENDER_ICMP;
+    packet.Completion.Function = __OnMessageCompleted;
+    packet.Completion.Context = icmp;
+    packet.Completion.Cookie = kind;
+
+    oserr = NetOutputSend(icmp->Services.Output, &packet, now);
+    __Release(icmp, message, "an ICMP message after its send");
+    if (oserr != OS_EOK && oserr != OS_EINPROGRESS) {
+        // A refusal is normal: there is no room or no route back, or the
+        // sender did not answer ARP a moment ago.
+        return oserr;
+    }
+
+    // __OnMessageCompleted reports the end of this message exactly once, and
+    // not before the send has returned. It may have run in the send for an older
+    // message, which was counted before.
     icmp->PendingMessages++;
     return OS_EOK;
 }
@@ -555,9 +582,8 @@ NetIcmpSendUnreachable(
  * The module.
  */
 
-// Tells if the output engine has reported the end of every message. Until
-// then it still calls __OnMessageCompleted with this module. See
-// NetModule_t.IsIdle.
+// Tells if the end of every message was reported. Until then
+// __OnMessageCompleted can still run with this module. See NetModule_t.IsIdle.
 static bool
 __IsIdle(
     _In_ void* context)
@@ -611,7 +637,7 @@ NetIcmpAdd(
     icmp->ErrorCredit = icmp->ErrorCapacity;
 
     // The module receives through IPv4, so it lists no EtherType. The
-    // messages that wait are ended by the output engine when the stack shuts
+    // messages that wait for a neighbor are ended by ARP when the stack shuts
     // down, so there is nothing to quiesce here.
     memset(&module, 0, sizeof(module));
     module.Name = "icmp";

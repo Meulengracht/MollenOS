@@ -37,22 +37,6 @@ NetIndexListAppend(
 }
 
 void
-NetIndexListPrepend(
-    _In_ NetIndexList_t* list,
-    _In_ NetIndexLink_t* links,
-    _In_ uint32_t        index)
-{
-    links[index].Previous = NET_SLOT_NONE;
-    links[index].Next = list->Head;
-    if (list->Head == NET_SLOT_NONE) {
-        list->Tail = index;
-    } else {
-        links[list->Head].Previous = index;
-    }
-    list->Head = index;
-}
-
-void
 NetIndexListRemove(
     _In_ NetIndexList_t* list,
     _In_ NetIndexLink_t* links,

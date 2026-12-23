@@ -49,13 +49,9 @@ typedef struct NetCore NetCore_t;
  * @brief Everything a stack needs. Packets, Bridge and the capacities are
  * allocated once, by NetCoreCreate. MaxInterfaces is at most Bridge.MaxPorts.
  *
- * Bridge holds the limits of the bridge and the registry it calls, and Output
- * the limits of the IP output engine. The stack connects the two parts
- * itself, so it overwrites Bridge.Wake and Bridge.WakeContext, and the frame
- * functions of the engine: Output.BeginFrame, Output.CommitFrame,
- * Output.AbortFrame and Output.FrameContext. The caller leaves those empty. The
- * neighbor and IP modules set their functions on the engine when they are
- * added.
+ * Bridge holds the limits of the bridge and the registry it calls. The stack
+ * connects the bridge to its worker, so it overwrites Bridge.Wake and
+ * Bridge.WakeContext. The caller leaves those empty.
  *
  * Now reads the clock of the stack, with ClockContext as its context. Wake
  * wakes the thread that runs the stack, with WakeContext as its context. Any
@@ -68,7 +64,7 @@ typedef struct NetCore NetCore_t;
  *
  * LinkFrameResult receives the transmit results of link frames that did not
  * come from the IP output engine, with LinkFrameResultContext as its context.
- * The results of IP output requests go to the output engine.
+ * The result of an IP packet goes to the completion that its sender named.
  */
 typedef struct NetCoreConfig {
     NetPacketConfig_t           Packets;
@@ -93,7 +89,6 @@ typedef struct NetCoreConfig {
     void*                       RandomContext;
     NetBridgeTxResultFunction_t LinkFrameResult;
     void*                       LinkFrameResultContext;
-    NetOutputConfig_t           Output;
 } NetCoreConfig_t;
 
 /**

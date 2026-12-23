@@ -206,15 +206,15 @@ RunSocketWorkLocked(void)
 {
     for (int i = 0; i < NETWORK_MANAGER_MONITOR_MAX_EVENTS && g_runnable.Head; i++) {
         Socket_t* socket = g_runnable.Head;
+        oserr_t   status;
+
         RemoveSocketWork(socket);
         mtx_lock(&socket->SyncObject);
-        if (!atomic_load(&socket->PendingPackets)) {
-            oserr_t status = DomainSend(socket);
-            if (status == OS_EINPROGRESS) {
-                AppendSocketWork(&g_runnable, socket);
-            } else if (status != OS_EOK) {
-                ERROR("[socket_monitor] failed to send message: %u", status);
-            }
+        status = DomainSend(socket);
+        if (status == OS_EINPROGRESS) {
+            AppendSocketWork(&g_runnable, socket);
+        } else if (status != OS_EOK) {
+            ERROR("[socket_monitor] failed to send message: %u", status);
         }
         mtx_unlock(&socket->SyncObject);
     }
@@ -225,8 +225,7 @@ RunSocketWorkLocked(void)
 
 // socket_monitor thread:
 // 1. Acquire a transfer buffer for protocol headers + payload size
-//    1.1 If out of buffers, create a pending state and set PendingPackets to 1
-//    1.2 Exit
+//    1.1 If out of buffers, exit
 // 2. Read payload data into buffer
 // 3. Add to packet queue
 static int
@@ -865,7 +864,7 @@ NetworkManagerSocketAcceptLocked(
 {
     Socket_t* socket;
     
-    ERROR("[net_manager] [accept] %u", handle);
+    TRACE("[net_manager] [accept] %u", handle);
     
     socket = NetworkManagerSocketGetUnsafe(handle);
     if (!socket) {

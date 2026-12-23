@@ -22,8 +22,10 @@
  * NetworkAdapterRegistryLock and give it back with
  * NetworkAdapterRegistryUnlock. The registry worker uses
  * NetworkAdapterRegistryLockWorker and NetworkAdapterRegistryUnlockWorker
- * instead, so its hold time is measured. g_lockStats counts the waits and hold
- * times, and is only changed or read with g_lock held.
+ * to service a port, so its hold time is measured. When it only looks for the
+ * next work it uses NetworkAdapterRegistryLockScan, which measures nothing.
+ * g_lockStats counts the waits and hold times, and is only changed or read with
+ * g_lock held.
  *
  * Only the registry files call these functions. The lock is not recursive,
  * so a function that already holds it must not take it again.
@@ -80,18 +82,34 @@ NetworkAdapterRegistryUnlock(void)
     usched_mtx_unlock(&g_lock);
 }
 
-uint64_t
-NetworkAdapterRegistryLockWorker(void)
+bool
+NetworkAdapterRegistryLockScan(void)
 {
+    if (usched_mtx_trylock(&g_lock) == 0) {
+        return true;
+    }
+    usched_mtx_lock(&g_lock);
+    return false;
+}
+
+uint64_t
+NetworkAdapterRegistryLockWorker(
+    _In_ uint64_t lastReading)
+{
+    if (lastReading != 0 && usched_mtx_trylock(&g_lock) == 0) {
+        return lastReading;
+    }
+
     usched_mtx_lock(&g_lock);
     return NetworkAdapterRegistryMonotonicNanoseconds();
 }
 
-void
+uint64_t
 NetworkAdapterRegistryUnlockWorker(
     _In_ uint64_t acquiredAt)
 {
-    uint64_t held = NetworkAdapterRegistryMonotonicNanoseconds() - acquiredAt;
+    uint64_t releasedAt = NetworkAdapterRegistryMonotonicNanoseconds();
+    uint64_t held = releasedAt - acquiredAt;
 
     g_lockStats.WorkerSections++;
     g_lockStats.WorkerHoldTotalNanoseconds += held;
@@ -99,6 +117,7 @@ NetworkAdapterRegistryUnlockWorker(
         g_lockStats.WorkerHoldMaxNanoseconds = held;
     }
     usched_mtx_unlock(&g_lock);
+    return releasedAt;
 }
 
 void

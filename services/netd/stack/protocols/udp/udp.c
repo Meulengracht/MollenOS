@@ -32,29 +32,13 @@ NetUdpReleasePacket(
     NetPacketDiscard(udp->Services.Packets, packet, "NET-UDP", what);
 }
 
-// Resolves a reference to an open socket. Stale references and closing sockets
-// resolve to NULL.
+// Resolves a reference to an open socket. A stale reference resolves to NULL.
 NetUdpSocket_t*
 NetUdpResolveSocket(
     _In_ NetUdp_t*                udp,
     _In_ const NetUdpSocketRef_t* ref)
 {
-    NetUdpSocket_t* socket = NetSlotTableResolve(&udp->Slots, ref->Slot, ref->Generation);
-
-    if (socket == NULL || socket->State != NET_UDP_SOCKET_OPEN) {
-        return NULL;
-    }
-    return socket;
-}
-
-// Releases a socket slot back to the slot table so existing references become
-// stale. NetUdpSocketOpen reinitializes every field on reuse.
-void
-NetUdpFreeSocket(
-    _In_ NetUdp_t* udp,
-    _In_ uint32_t  slot)
-{
-    NetSlotTableRelease(&udp->Slots, slot);
+    return NetSlotTableResolve(&udp->Slots, ref->Slot, ref->Generation);
 }
 
 // Validates that address is a specified IPv4 address. Returns OS_EINVALPARAMS
@@ -157,7 +141,6 @@ NetUdpSocketOpen(
 
     socket = &udp->Sockets[slot];
     memset(socket, 0, sizeof(NetUdpSocket_t));
-    socket->State = NET_UDP_SOCKET_OPEN;
     socket->Handlers = *handlers;
     refOut->Slot = slot;
     refOut->Generation = generation;
@@ -327,13 +310,10 @@ NetUdpSocketClose(
         }
     }
 
-    if (socket->SendsInFlight == 0) {
-        NetUdpFreeSocket(udp, ref->Slot);
-        return OS_EOK;
-    }
-    // Wait for the output engine to invoke __OnSendCompleted for every
-    // in-flight datagram. The final completion frees the socket record.
-    socket->State = NET_UDP_SOCKET_CLOSING;
+    // The release gives the slot its next generation, so the results of the
+    // datagrams that are still under way no longer find a socket. They stay in
+    // the count until they end, since they keep their places until then.
+    NetSlotTableRelease(&udp->Slots, ref->Slot);
     return OS_EOK;
 }
 
@@ -372,9 +352,9 @@ NetUdpSocketGetTuple(
  * The module.
  */
 
-// Rejects new sockets and datagrams from now on. Datagrams already queued in
-// the output engine are finished when the engine quiesces, and completion
-// callbacks still run for open sockets. See NetModule_t.Quiesce.
+// Rejects new sockets and datagrams from now on. ARP quiesces before UDP and
+// ends the datagrams that wait for a neighbor. The others end with their
+// transmit result, which open sockets still get. See NetModule_t.Quiesce.
 static void
 __Quiesce(
     _In_ void* context)
@@ -383,9 +363,9 @@ __Quiesce(
     udp->State = NET_UDP_STATE_QUIESCED;
 }
 
-// Returns true once the output engine has completed every in-flight datagram.
-// Until then the engine can still invoke __OnSendCompleted on this module.
-// See NetModule_t.IsIdle.
+// Returns true once every datagram has ended, also those of closed sockets.
+// Until then __OnSendCompleted can still run with this module. See
+// NetModule_t.IsIdle.
 static bool
 __IsIdle(
     _In_ void* context)
@@ -402,7 +382,6 @@ __Destroy(
 
     NetPortTableDestroy(udp->Ports);
     NetSlotTableDestroy(&udp->Slots);
-    free(udp->Sends);
     free(udp);
 }
 
@@ -421,8 +400,7 @@ __CreateTables(
         .Random = udp->Services.Random,
         .RandomContext = udp->Services.CoreContext
     };
-    uint32_t i;
-    oserr_t  oserr;
+    oserr_t oserr;
 
     // The port table validates capacity, ephemeral range, and random source.
     oserr = NetPortTableCreate(&ports, &udp->Ports);
@@ -436,16 +414,6 @@ __CreateTables(
         return oserr;
     }
     udp->Sockets = udp->Slots.Records;
-
-    udp->Sends = calloc(config->MaxSends, sizeof(NetUdpSend_t));
-    if (udp->Sends == NULL) {
-        ERROR("NET-UDP: failed to allocate %u send records", config->MaxSends);
-        return OS_EOOM;
-    }
-    NET_SLOT_FREE_LIST_INIT(&udp->FreeSends, "udp send", udp->Sends, NextFree);
-    for (i = config->MaxSends; i > 0; i--) {
-        NetSlotFreeListPut(&udp->FreeSends, i - 1);
-    }
     return OS_EOK;
 }
 
@@ -462,7 +430,7 @@ NetUdpAdd(
     oserr_t     oserr;
 
     if (services == NULL || ipv4 == NULL || icmp == NULL || config == NULL || udpOut == NULL ||
-        config->MaxSends == 0 || config->HopLimit == 0) {
+        config->HopLimit == 0) {
         return OS_EINVALPARAMS;
     }
 
@@ -505,6 +473,23 @@ NetUdpAdd(
     }
     *udpOut = udp;
     return OS_EOK;
+}
+
+void
+NetUdpSetRoomFunction(
+    _In_ NetUdp_t*    udp,
+    _In_ NetUdpRoom_t function,
+    _In_ void*        context)
+{
+    udp->RoomFunction = function;
+    udp->RoomContext = context;
+}
+
+uint32_t
+NetUdpGetSendsInFlight(
+    _In_ const NetUdp_t* udp)
+{
+    return udp->SendsInFlight;
 }
 
 void

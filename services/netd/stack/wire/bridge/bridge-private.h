@@ -165,6 +165,9 @@ typedef struct NetBridgeTxRecord {
     enum NetBridgeTxState   State;
     NetBindingRef_t         Binding;
     enum NetPacketClass     Class;
+    // The sender that a data frame is counted for. Not used for a control
+    // frame.
+    enum NetFrameSender     Sender;
     // Where the result goes, as the caller of NetBridgeTxCommit named it. It
     // is set by a commit that works, so only a SUBMITTED record has one.
     NetBridgeTxCompletion_t Completion;
@@ -315,8 +318,10 @@ struct NetBridge {
     // The arrays below have one element per interface slot, which is the slot
     // of NetInterfaceRef_t and not the index of a port entry.
     //
-    // Records in use per interface slot, for data and for control frames.
-    uint32_t                    TxDataInUse[NET_BRIDGE_MAX_INTERFACES];
+    // Records in use per interface slot. Those of data frames are also counted
+    // per sender (enum NetFrameSender). Only tx.c changes the counts, when it
+    // takes and when it frees a record.
+    uint32_t                    TxDataInUse[NET_BRIDGE_MAX_INTERFACES][NET_FRAME_SENDER_END];
     uint32_t                    TxControlInUse[NET_BRIDGE_MAX_INTERFACES];
     uint32_t                    TxCancelPending;
     // The record of the frame that is being written, or

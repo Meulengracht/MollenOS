@@ -42,12 +42,6 @@
 #define __ARP_OFFSET_TARGET_LINK     18
 #define __ARP_OFFSET_TARGET_ADDRESS  24
 
-// The generation of the neighbor that the limited broadcast address resolves
-// to. The neighbor cache starts its own generations at 1 (see neighbor.c), and
-// the broadcast mapping never changes, so one fixed value is enough.
-#define __BROADCAST_GENERATION 0
-
-static const uint8_t g_broadcastLink[NET_MAC_SIZE] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 static const uint8_t g_unknownLink[NET_MAC_SIZE] = { 0 };
 
 // Whether the module takes new work. A module never leaves QUIESCED.
@@ -130,14 +124,18 @@ __Send(
 }
 
 // Sends a request for an address on an interface. See NetNeighborSendRequest_t.
-// The interface, its binding and the source address are looked up every time,
-// since they may have changed since the last request.
+// Only the Ethernet destination tells a check of a known link address from the
+// first question. The target link address in the message is zero in both, since
+// it is what the request asks for (RFC 826). The interface, its binding and the
+// source address are looked up every time, since they may have changed since the
+// last request.
 static oserr_t
 __SendRequest(
     _In_ void*                    context,
     _In_ uint64_t                 now,
     _In_ const NetInterfaceRef_t* interfaceRef,
-    _In_ const NetAddress_t*      address)
+    _In_ const NetAddress_t*      address,
+    _In_ const uint8_t*           linkDestination)
 {
     NetArp_t*         arp = context;
     NetInterface_t    interface;
@@ -158,7 +156,7 @@ __SendRequest(
         return oserr;
     }
 
-    oserr = __Send(arp, &binding, g_broadcastLink, __ARP_OPERATION_REQUEST, interface.Config.Mac,
+    oserr = __Send(arp, &binding, linkDestination, __ARP_OPERATION_REQUEST, interface.Config.Mac,
                    source.Value.Address.Bytes, g_unknownLink, address->Bytes);
     if (oserr != OS_EOK) {
         return oserr;
@@ -336,51 +334,6 @@ __Receive(
 }
 
 /**
- * Resolving for the output engine.
- */
-
-// Gives the link address of a next hop. See NetOutputResolve_t.
-// Returns OS_ENOTCONNECTED after the module was quiesced, OS_EOK with the
-// Ethernet broadcast address for 255.255.255.255, OS_ENOTSUPPORTED for any
-// other address that is not unicast IPv4, and otherwise the result of
-// NetNeighborCacheResolve.
-static oserr_t
-__Resolve(
-    _In_  void*                    context,
-    _In_  uint64_t                 now,
-    _In_  const NetInterfaceRef_t* interfaceRef,
-    _In_  const NetAddress_t*      nextHop,
-    _Out_ NetNeighbor_t*           neighborOut)
-{
-    NetArp_t*    arp = context;
-    NetAddress_t address;
-
-    if (arp->State != ARP_RUNNING) {
-        return OS_ENOTCONNECTED;
-    }
-    if (nextHop->Family != NET_FAMILY_IPV4 || !NetAddressIsUnicast(nextHop)) {
-        // The limited broadcast reaches every host on the link, so its link
-        // address is the Ethernet broadcast address (RFC 894). The mapping
-        // never changes, so the neighbor has a fixed generation. It is
-        // checked here, after the unicast test failed, so a unicast next hop
-        // pays nothing for it.
-        if (NetAddressIsLimitedBroadcast(nextHop)) {
-            memcpy(neighborOut->LinkAddress, g_broadcastLink, NET_MAC_SIZE);
-            neighborOut->Generation = __BROADCAST_GENERATION;
-            arp->Stats.Broadcasts++;
-            return OS_EOK;
-        }
-        return OS_ENOTSUPPORTED;
-    }
-
-    // The cache compares whole address values. The value is made from the
-    // four address bytes alone, the same way as the sender of a received
-    // message, so both name the same entry.
-    NetAddressFromIpv4(nextHop->Bytes, &address);
-    return NetNeighborCacheResolve(arp->Cache, now, interfaceRef, &address, neighborOut);
-}
-
-/**
  * Timers, interface events and the lifetime of the module.
  */
 
@@ -397,10 +350,11 @@ __OnTimer(
     NetNeighborCacheOnTimer(arp->Cache, now, event);
 }
 
-// Drops the entries of an interface whose adapter or which itself is gone.
-// The link behind a new adapter may hold other hosts, so nothing that was
-// learned through the old one is kept. Senders that waited for one of the
-// entries notice the change of the interface themselves.
+// Drops the entries of an interface whose link went down, whose adapter is gone
+// or which itself is gone. The next link may hold other hosts, and one of them
+// may even have the IPv4 address of the old gateway, so nothing that was learned
+// through the old link is kept. Frames that wait for one of the entries end with
+// OS_EHOSTUNREACHABLE.
 static void
 __OnInterfaceEvent(
     _In_ void*                      context,
@@ -409,7 +363,8 @@ __OnInterfaceEvent(
 {
     NetArp_t* arp = context;
 
-    if (event->Kind != NET_INTERFACE_EVENT_DETACHED && event->Kind != NET_INTERFACE_EVENT_REMOVED) {
+    if (event->Kind != NET_INTERFACE_EVENT_LINK_DOWN && event->Kind != NET_INTERFACE_EVENT_DETACHED &&
+        event->Kind != NET_INTERFACE_EVENT_REMOVED) {
         return;
     }
     NetNeighborCacheFlushInterface(arp->Cache, &event->Interface.Self);
@@ -524,9 +479,9 @@ NetArpAdd(
 
     // From here on the stack frees the module. A failure below is reported,
     // and the module stays with the stack.
-    oserr = NetOutputSetResolver(services->Output, NET_FAMILY_IPV4, __Resolve, arp);
+    oserr = NetOutputSetNeighbors(services->Output, NET_FAMILY_IPV4, arp->Cache);
     if (oserr != OS_EOK) {
-        ERROR("NET-ARP: setting the IPv4 neighbor resolver failed: %u", oserr);
+        ERROR("NET-ARP: setting the IPv4 neighbor cache failed: %u", oserr);
         return oserr;
     }
     *arpOut = arp;

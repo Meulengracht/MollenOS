@@ -66,21 +66,20 @@ __Now(
     return scheduler->Config.Now(scheduler->Config.ClockContext);
 }
 
-// Runs one item of a source if it has one ready. Returns true if an item ran.
+// Runs one item of a source if it has one ready. now is the time of the round.
+// Returns true if an item ran.
 static bool
 __RunSource(
     _In_    NetScheduler_t*           scheduler,
     _In_    uint32_t                  index,
+    _In_    uint64_t                  now,
     _InOut_ NetSchedulerPassResult_t* result)
 {
     const NetSchedulerSource_t* source = &scheduler->Config.Sources[index];
-    uint64_t                    now;
 
     if (source->HasWork == NULL) {
         return false;
     }
-
-    now = __Now(scheduler);
     if (!source->HasWork(source->Context, now)) {
         return false;
     }
@@ -90,14 +89,15 @@ __RunSource(
     return true;
 }
 
-// Tells if a source has work right now.
+// Tells if a source has work at time now.
 static bool
 __HasWork(
     _In_ const NetScheduler_t* scheduler,
-    _In_ uint32_t              index)
+    _In_ uint32_t              index,
+    _In_ uint64_t              now)
 {
     const NetSchedulerSource_t* source = &scheduler->Config.Sources[index];
-    return source->HasWork != NULL && source->HasWork(source->Context, __Now(scheduler));
+    return source->HasWork != NULL && source->HasWork(source->Context, now);
 }
 
 void
@@ -106,7 +106,7 @@ NetSchedulerRunPass(
     _Out_ NetSchedulerPassResult_t* resultOut)
 {
     const NetSchedulerConfig_t* config = &scheduler->Config;
-    uint64_t                    start;
+    uint64_t                    now;
     uint64_t                    end;
     uint64_t                    deadline;
     uint32_t                    round;
@@ -118,15 +118,15 @@ NetSchedulerRunPass(
     // The pass ends at its time budget, or earlier if a source that asked for
     // it (a timer) comes due before that, so its work is not held back by a
     // long pass.
-    start = __Now(scheduler);
-    end = config->MaxPassNanoseconds < NET_TIME_NONE - start ? start + config->MaxPassNanoseconds
-                                                             : NET_TIME_NONE - 1;
+    now = __Now(scheduler);
+    end = config->MaxPassNanoseconds < NET_TIME_NONE - now ? now + config->MaxPassNanoseconds
+                                                           : NET_TIME_NONE - 1;
     for (i = 0; i < config->SourceCount; i++) {
         if (!config->Sources[i].DeadlineEndsPass) {
             continue;
         }
         deadline = config->Sources[i].NextDeadline(config->Sources[i].Context);
-        if (deadline != NET_TIME_NONE && deadline > start && deadline < end) {
+        if (deadline != NET_TIME_NONE && deadline > now && deadline < end) {
             end = deadline;
         }
     }
@@ -138,23 +138,37 @@ NetSchedulerRunPass(
     // pass, and it bounds the work that is not covered by the budget to one
     // item per source. Later rounds only continue while the item limit and the
     // time budget allow it, and each source stops at its quota.
-    for (round = 0, progress = true; progress; round++) {
+    //
+    // Reading the clock is a system call, so it is read once per round and all
+    // sources of the round get that time. The time budget is checked only
+    // before a round starts. A round that has started runs to its end, so a pass
+    // can go over its time budget by at most one round.
+    for (round = 0, progress = true; progress && resultOut->TotalItems < config->MaxItems; round++) {
+        if (round > 0) {
+            now = __Now(scheduler);
+            if (now >= end) {
+                break;
+            }
+        }
+
         progress = false;
         for (i = 0; i < config->SourceCount; i++) {
             if (resultOut->Items[i] >= config->Sources[i].Quota) {
                 continue;
             }
-            if (round > 0 && (resultOut->TotalItems >= config->MaxItems || __Now(scheduler) >= end)) {
+            if (round > 0 && resultOut->TotalItems >= config->MaxItems) {
                 break;
             }
-            if (__RunSource(scheduler, i, resultOut)) {
+            if (__RunSource(scheduler, i, now, resultOut)) {
                 progress = true;
             }
         }
     }
 
+    // This uses the last time read, so a source that came due after it is not
+    // counted. The caller finds that one through NetSchedulerGetNextDeadline.
     for (i = 0; i < config->SourceCount && !resultOut->MoreWork; i++) {
-        resultOut->MoreWork = __HasWork(scheduler, i);
+        resultOut->MoreWork = __HasWork(scheduler, i, now);
     }
 }
 

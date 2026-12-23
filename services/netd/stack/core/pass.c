@@ -42,7 +42,6 @@ enum __Work {
     WORK_COMMAND,
     WORK_MODULE,
     WORK_INGRESS,
-    WORK_OUTPUT,
     WORK_TIMER,
     WORK_COUNT
 };
@@ -77,7 +76,6 @@ __FillWorkConfig(
     NetCoreGetCommandSource(core, &workOut->Sources[WORK_COMMAND]);
     NetCoreGetModuleWorkSource(core, &workOut->Sources[WORK_MODULE]);
     NetCoreGetIngressSource(core, &workOut->Sources[WORK_INGRESS]);
-    NetOutputGetWorkSource(core->Output, &workOut->Sources[WORK_OUTPUT]);
     NetCoreGetTimerSource(core, &workOut->Sources[WORK_TIMER]);
 
     for (i = 0; i < WORK_COUNT; i++) {

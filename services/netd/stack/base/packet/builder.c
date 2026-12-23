@@ -586,60 +586,6 @@ NetPacketPrependCopy(
 }
 
 oserr_t
-NetPacketAppendRange(
-    _In_ NetPacketContext_t*   context,
-    _In_ const NetPacketRef_t* packetRef,
-    _In_ const NetPacketRef_t* sourceRef,
-    _In_ uint32_t              offset,
-    _In_ uint32_t              length)
-{
-    NetPacketSlice_t slices[NET_PACKET_MAX_SLICES];
-    NetPacket_t*     packet;
-    NetPacket_t*     source;
-    uint32_t         count;
-    oserr_t          oserr;
-
-    oserr = NetPacketResolveInState(context, packetRef, NET_PACKET_BUILDING, &packet);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    oserr = NetPacketResolveInState(context, sourceRef, NET_PACKET_SEALED, &source);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    if (!NetRangeFits(source->Length, offset, length)) {
-        return OS_EBUFFER;
-    }
-
-    if (length == 0) {
-        return OS_EOK;
-    }
-
-    count = NetPacketExtractSlices(source, offset, length, slices);
-    if (packet->SliceCount + count > NET_PACKET_MAX_SLICES) {
-        return OS_EBUFFER;
-    }
-
-    oserr = __CheckGrowth(context, packet, length);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    oserr = NetPacketCheckReferences(context, slices, count);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-
-    NetPacketAddReferences(context, slices, count);
-    memcpy(&packet->Slices[packet->SliceCount], slices, count * sizeof(NetPacketSlice_t));
-    packet->SliceCount += count;
-    packet->Length += length;
-    return OS_EOK;
-}
-
-oserr_t
 NetPacketWrite(
     _In_ NetPacketContext_t*   context,
     _In_ const NetPacketRef_t* packetRef,

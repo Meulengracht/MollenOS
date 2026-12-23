@@ -19,11 +19,7 @@
  */
 
 #include "client-private.h"
-#include <ddk/utils.h>
 #include <string.h>
-
-#define __IPV4_FORMAT        "%u.%u.%u.%u"
-#define __IPV4_ARGS(address) (address)->Bytes[0], (address)->Bytes[1], (address)->Bytes[2], (address)->Bytes[3]
 
 // Converts a non-zero, contiguous IPv4 subnet mask to a prefix length.
 // Returns OS_EPROTOCOL for an all-zero mask (0.0.0.0) or a mask with
@@ -68,17 +64,17 @@ __PrefixOfClass(
 }
 
 // Returns true if address is a unicast, non-loopback IPv4 address.
-bool
-NetDhcpIsHostAddress(
+static bool
+__IsHostAddress(
     _In_ const NetAddress_t* address)
 {
     return address->Family == NET_FAMILY_IPV4 && NetAddressIsUnicast(address) && !NetAddressIsLoopback(address);
 }
 
 // Fills in the times of a lease that started at start. T1 and T2 default to
-// half and seven eighths of the lease (RFC 2131 section 4.4.5). Returns
-// OS_EOK, or OS_EPROTOCOL for T1 after T2 or T2 after the end of the lease.
-static oserr_t
+// half and seven eighths of the lease (RFC 2131 section 4.4.5). Both defaults
+// are also used for T1 after T2 or T2 after the end of the lease.
+static void
 __MakeLeaseTimes(
     _In_    const NetDhcpReply_t* reply,
     _In_    uint64_t              start,
@@ -92,10 +88,11 @@ __MakeLeaseTimes(
         lease->RenewAt = NET_DHCP_TIME_NONE;
         lease->RebindAt = NET_DHCP_TIME_NONE;
         lease->ExpiresAt = NET_DHCP_TIME_NONE;
-        return OS_EOK;
+        return;
     }
     if (renew > rebind || rebind > seconds) {
-        return OS_EPROTOCOL;
+        renew = seconds / 2;
+        rebind = seconds * 7 / 8;
     }
 
     // start is far below 2^63 nanoseconds, and 2^32 seconds are below 2^62,
@@ -103,12 +100,8 @@ __MakeLeaseTimes(
     lease->RenewAt = start + renew * NET_DHCP_NANOSECONDS_PER_SECOND;
     lease->RebindAt = start + rebind * NET_DHCP_NANOSECONDS_PER_SECOND;
     lease->ExpiresAt = start + seconds * NET_DHCP_NANOSECONDS_PER_SECOND;
-    return OS_EOK;
 }
 
-// Validates a DHCP ACK and computes lease timestamps relative to the first
-// REQUEST time (start). Returns OS_EOK, or OS_EPROTOCOL for an unusable ACK
-// (see NET_DHCP_DROP_UNUSABLE).
 oserr_t
 NetDhcpMakeLease(
     _In_  const NetDhcpReply_t* reply,
@@ -118,32 +111,29 @@ NetDhcpMakeLease(
     oserr_t oserr;
 
     memset(leaseOut, 0, sizeof(*leaseOut));
-    if (reply->LeaseSeconds == 0 || !NetDhcpIsHostAddress(&reply->YourAddress) ||
-        !NetDhcpIsHostAddress(&reply->Server)) {
-        return OS_EPROTOCOL;
-    }
-    if (reply->Router.Family != NET_FAMILY_NONE && !NetDhcpIsHostAddress(&reply->Router)) {
+    if (reply->LeaseSeconds == 0 || !__IsHostAddress(&reply->YourAddress) ||
+        !__IsHostAddress(&reply->Server)) {
         return OS_EPROTOCOL;
     }
 
     if (reply->SubnetMask.Family != NET_FAMILY_NONE) {
         oserr = __PrefixOfMask(&reply->SubnetMask, &leaseOut->PrefixLength);
     } else {
-        WARNING("NET-DHCP: the lease of " __IPV4_FORMAT " has no subnet mask, so its class gives the prefix",
-                __IPV4_ARGS(&reply->YourAddress));
         oserr = __PrefixOfClass(&reply->YourAddress, &leaseOut->PrefixLength);
     }
     if (oserr != OS_EOK) {
         return oserr;
     }
-    oserr = __MakeLeaseTimes(reply, start, leaseOut);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
+    __MakeLeaseTimes(reply, start, leaseOut);
 
     leaseOut->Address = reply->YourAddress;
     leaseOut->Server = reply->Server;
-    leaseOut->Router = reply->Router;
+    if (reply->Router.Family != NET_FAMILY_NONE && !__IsHostAddress(&reply->Router)) {
+        // The connecting layer logs it, since this also runs for every OFFER.
+        leaseOut->IgnoredRouter = reply->Router;
+    } else {
+        leaseOut->Router = reply->Router;
+    }
     memcpy(leaseOut->DnsServers, reply->DnsServers, sizeof(leaseOut->DnsServers));
     leaseOut->DnsServerCount = reply->DnsServerCount;
     return OS_EOK;

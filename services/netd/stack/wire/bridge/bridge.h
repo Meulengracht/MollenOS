@@ -112,9 +112,11 @@ typedef struct NetBridgeTxCompletion {
  *
  * RxRecords and TxRecords must be powers of two. MaxPorts is at most
  * NET_BRIDGE_MAX_PORTS. TxPerInterface is the most records that data frames of
- * one interface can hold at the same time. TxControlReserve is the number of
- * records that data frames never take, and also the most records the control
- * frames of one interface can hold. A frame that cannot be admitted gets
+ * one interface can hold at the same time. It must be at least
+ * NET_FRAME_SENDER_COUNT, since every sender has a place kept for it (see
+ * NetBridgeTxBegin). TxControlReserve is the number of records that data frames
+ * never take, and also the most records the control frames of one interface can
+ * hold. A frame that cannot be admitted gets
  * OS_EBUSY. RetryNanoseconds is the delay before a failed cancel of an adapter
  * slot or a temporary release failure is tried again. See docs/packet-core-design.md for how to
  * size these values.
@@ -394,6 +396,18 @@ NetBridgeGetReturnSource(
  * when this is called, its sender left it behind. That frame is aborted,
  * logged and counted in TxBuildLeaks, and the call goes on.
  *
+ * Data frames share the places of their interface (TxPerInterface). For each
+ * sender that has no data frame on the interface one place is kept free, and
+ * no other sender gets it. A sender that finds no place therefore holds one
+ * already. That place is free again when its record is: after the result was
+ * delivered, or after the adapter slot of a frame that was given up was
+ * cancelled. A cancel that is tried again keeps the place, and its end is
+ * reported to nobody.
+ *
+ * A sender that holds no place can still get OS_EBUSY, because the adapter is
+ * full or because the frames of other interfaces hold all records. TxRecords
+ * must be large enough to avoid the second case.
+ *
  * The frame may hold as many bytes as the adapter slot has room for, but no
  * more than the MTU of the interface plus the Ethernet header. An append that
  * passes that limit fails with OS_EBUFFER.
@@ -401,19 +415,23 @@ NetBridgeGetReturnSource(
  * @param binding     Adapter binding to send on. It is checked against the
  *                    interface table here.
  * @param packetClass Admission class of the frame.
+ * @param sender      The protocol that a data frame is counted for. It is not
+ *                    read for a control frame.
  * @param frameOut    Receives the empty frame. It is closed on failure.
- * @return OS_EOK, OS_EBUSY if the interface has used its share of records,
+ * @return OS_EOK, OS_EBUSY if the interface has no place left for the sender,
  *         only the control reserve is left or the adapter has no free slot,
  *         OS_ENOENT if the interface is gone or the binding was detached or
  *         replaced, OS_ENOTCONNECTED if the bridge is stopped or faulted or
  *         the interface cannot send now, OS_EINVALPARAMS for a bad binding or
- *         class, or another error of the adapter. Nothing is held on failure.
+ *         class or a data frame without a sender, or another error of the
+ *         adapter. Nothing is held on failure.
  */
 __EXTERN oserr_t
 NetBridgeTxBegin(
     _In_  NetBridge_t*           bridge,
     _In_  const NetBindingRef_t* binding,
     _In_  enum NetPacketClass    packetClass,
+    _In_  enum NetFrameSender    sender,
     _Out_ NetFrame_t*            frameOut);
 
 /**

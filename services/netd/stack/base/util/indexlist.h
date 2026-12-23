@@ -70,16 +70,6 @@ NetIndexListInit(
 }
 
 /**
- * @return true if the list holds no record.
- */
-static inline bool
-NetIndexListIsEmpty(
-    _In_ const NetIndexList_t* list)
-{
-    return list->Head == NET_SLOT_NONE;
-}
-
-/**
  * @brief Adds a record at the end of a list.
  *
  * @param links Link array of the list.
@@ -88,19 +78,6 @@ NetIndexListIsEmpty(
  */
 __EXTERN void
 NetIndexListAppend(
-    _In_ NetIndexList_t* list,
-    _In_ NetIndexLink_t* links,
-    _In_ uint32_t        index);
-
-/**
- * @brief Adds a record at the start of a list.
- *
- * @param links Link array of the list.
- * @param index Record to add. It must not be in a list that uses this link
- *              array.
- */
-__EXTERN void
-NetIndexListPrepend(
     _In_ NetIndexList_t* list,
     _In_ NetIndexLink_t* links,
     _In_ uint32_t        index);

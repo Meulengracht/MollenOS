@@ -31,8 +31,8 @@ in-process packet stack. Frame consumers plug into the adapter hooks directly.
 Both the IPC and Virtio test suites rely on that path instead of the socket RPC
 layer. At startup, [main.c](../main.c) calls [runtime/runtime.c](../runtime/runtime.c)
 to build the layered stack (`stack/base`, `stack/routing`, `stack/wire`,
-`stack/core`, `stack/protocols`, `stack/api`), add ARP, IPv4, ICMP, UDP, the
-operation engine, the Internet socket layer (`stack/api/inet/`) and the control
+`stack/core`, `stack/protocols`, `stack/api`), add ARP, IPv4, ICMP, UDP, TCP,
+the Internet socket layer (`stack/api/inet/`) and the control
 module (`stack/api/control/`), and then attach interface configuration in
 [ifconfig/](../ifconfig/ifconfig.h) on top of `control.h` and `udp.h`. `ifconfig`
 brings each Ethernet adapter up and drives a pure DHCPv4 client core
@@ -40,7 +40,8 @@ brings each Ethernet adapter up and drives a pure DHCPv4 client core
 datagram (`SOCK_DGRAM`) sockets live in [internet.c](../sockets/domains/internet.c)
 on top of `stack/api/inet/inet.h`. The stack worker reads each socket's send pipe
 and writes its receive pipe directly, while bind and connect run asynchronously
-on the worker with deferred Gracht replies. TCP and IPv6 remain unimplemented.
+on the worker with deferred Gracht replies. The layer has stream sockets on TCP,
+but no client can open one yet. IPv6 is not implemented.
 
 The device service reports the device UUID and driver endpoint. netd creates one
 session per device port. The controller driver implements hardware queues,
@@ -52,7 +53,8 @@ it can read, write or reuse that storage.
 | Interface | Direction | Purpose |
 | --- | --- | --- |
 | [sys_socket](../../../protocols/net.gr) | Socket clients to netd | Create, pair, bind, listen, connect, accept, query and close sockets. |
-| [sys_device](../../../protocols/device.gr) | netd to device service; events back to netd | Subscribe to device changes and discover `SERVICE_CTT_NETADAPTER_ID`. |
+| [sys_netconfig](../../../protocols/netconfig.gr) | Any client to netd | Read the configuration of each network interface: state, address, router, DNS servers and lease time. It changes nothing. |
+| [sys_device](../../../protocols/device.gr) | netd to device service; events back to netd | Subscribe to device changes and discover `SERVICE_CTT_NETADAPTER_ID`. A `device_update` with connected false removes the ports of a device. |
 | [ctt_netadapter](../../../protocols/contracts/netadapter.gr) | netd to controller; replies/events back to netd | Capabilities, sessions, pool registration, run control, batch submission and completion recovery. |
 | `NetworkAdapterRegistry*` | Other code inside netd | Transmit frames, install callbacks, return packets and request lifecycle changes. |
 
@@ -111,8 +113,8 @@ ports. Each port has a dedicated Gracht client, but there is no worker thread
 per port. The shared registry lock (`g_lock` in
 [registry-lock.c](../adapters/registry/registry-lock.c)) serializes public API calls,
 transport polling, session state changes and callbacks. The worker takes it
-once for each registry slot, also a free one, and releases it before the next
-slot, and the lock is handed to waiting callers in order. A caller, for example the stack worker
+once to find the ports with work and once for each of those ports, and releases
+it before the next port. The lock is handed to waiting callers in order. A caller, for example the stack worker
 transmitting a frame, therefore waits for the work of one port at most. That
 work is limited by `NET_ADAPTER_WORK_BUDGET` messages and requests, plus the
 consumer callbacks they trigger. A driver attach, which creates a Gracht client
@@ -129,9 +131,9 @@ not mean a remote stop or close has completed.
 On each pass the worker attempts pending attachments, polls attached ports and
 checks cleanup. A transport poll processes up to 16 incoming messages and emits
 up to 16 requests for that port. It does not block waiting for an RPC reply. The
-worker waits on client descriptors and an explicit wake event; a 10 ms maximum
-idle wait also gives timers and attachment retries a chance to run. Exhausting a
-work budget causes an immediate next pass. Retry deadlines use monotonic time.
+worker waits on client descriptors and an explicit wake event. It sleeps until
+the next deadline of a port, and at most 1000 ms. Exhausting a work budget
+causes an immediate next pass. Retry deadlines use monotonic time.
 
 The core `NetAdapter*` API has no internal locks. Its callers must serialize all
 access. Host tests can drive it directly without the service or Gracht transport.
@@ -177,9 +179,9 @@ must synchronize any transfer of the token to another thread.
 - `AF_LOCAL` supports stream, datagram and sequenced-packet data paths.
 - `AF_INET` supports UDP datagram (`SOCK_DGRAM`) sockets in
   [internet.c](../sockets/domains/internet.c) on top of `stack/api/inet/inet.h`.
-  `AF_INET` stream and other socket types, `AF_INET6`,
-  [Bluetooth](../sockets/domains/bt.c) and [unspecified](../sockets/domains/unspec.c)
-  domains remain unsupported.
+  `AF_INET` stream and other socket types, `AF_INET6`, `AF_BLUETOOTH` and
+  `AF_UNSPEC` remain unsupported. `DomainCreate` in
+  [domains.c](../sockets/domains/domains.c) refuses the last two.
 - `getsockopt` (`SO_ERROR`, `SO_BROADCAST`) and `setsockopt` (`SO_BROADCAST`)
   are supported on `AF_INET` sockets. Other socket options and directional
   socket shutdown remain unsupported. `DESTROY` performs socket destruction.

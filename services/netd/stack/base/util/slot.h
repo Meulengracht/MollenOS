@@ -141,9 +141,7 @@ NetSlotFreeListInit(
 /**
  * @brief Puts a slot on the list without changing its generation. This is for
  * the setup of a table, which gives every record its first generation itself.
- * A slot that held a record goes back through NetSlotFreeListRelease, unless
- * the table advances the generation itself because it allows fewer
- * generations than a uint64_t (the output engine, output/output.c).
+ * A slot that held a record goes back through NetSlotFreeListRelease.
  *
  * @param slot Slot to add. It must not be on a list.
  */

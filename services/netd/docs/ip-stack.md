@@ -21,7 +21,7 @@ on IPC, scheduling, cache traffic and the driver.
 | Existing code | Consequence for the design |
 | --- | --- |
 | [Internet domain](../sockets/domains/internet.c) implements `AF_INET` UDP datagram sockets on `stack/inet/inet.h`. | `AF_INET` `SOCK_DGRAM` sockets use the stack worker directly for send and receive pipes, with deferred Gracht replies for bind and connect plus `SO_ERROR` and `SO_BROADCAST` options. Keep the local domain unchanged while adding TCP, IPv6, and native async socket queues later. |
-| [Service startup](../main.c) installs the hooks of the stack. | The runtime supplies the ingress bridge and connects ARP, IPv4 receive checks, ICMP echo and destination unreachable (`ipv4/`), UDP over IPv4 (`udp/`), the Internet socket layer (`inet/`) and the DHCPv4 client (`dhcp/`), which configures Ethernet interfaces with IPv4 addresses and routes at runtime. TCP, IPv6, native async socket queues and multi-worker scaling remain future work. |
+| [Service startup](../main.c) installs the hooks of the stack. | The runtime supplies the ingress bridge and connects ARP, IPv4 receive checks, ICMP echo and destination unreachable (`ipv4/`), UDP over IPv4 (`udp/`), TCP over IPv4 (`tcp/`), the Internet socket layer (`inet/`) and the DHCPv4 client (`dhcp/`), which configures Ethernet interfaces with IPv4 addresses and routes at runtime. TCP has no sockets yet and only answers segments that reach no connection with a reset. TCP sockets, IPv6, native async socket queues and multi-worker scaling remain future work. |
 | [Adapter hooks](../adapters/registry/registry.h) execute with the registry lock held. | Hooks enqueue bounded work and return. Protocol processing and packet release happen outside the hook. |
 | [Adapter registry](../adapters/registry/registry.c) uses one worker and `g_lock` across ports. | Use it for initial integration. Replace packet-path serialization as a separate scaling change. |
 | [Socket manager](../sockets/manager.c) holds `g_socketExecution` across socket operations. | Route Internet operations to workers with a safe object-lifetime handoff. Adding threads behind this mutex will not remove serialization. |
@@ -240,17 +240,26 @@ after actual access has stopped. Shutdown-write sequences FIN after accepted
 bytes, and shutdown-read has a defined discard policy. Socket destruction is
 separate from both.
 
-The current operation engine lets Cancel return `OS_EINPROGRESS` while an
-accepted transmit still has access to its buffers. It keeps the endpoint and
-resource charges until `NetOpComplete`. Output cancellation removes waits before
-commit and waits for the driver result after commit. It never resubmits a
-cancelled request after a binding change.
+The Internet socket layer of today has no Cancel call. A socket holds one bind,
+connect or listen at a time, and only a close drops it. The record and the pipes
+stay until nothing in the stack uses them, and `Released` reports that. (Until
+2026-12-23 an operation engine had a Cancel. See section 3 of
+[inet-sockets-design.md](inet-sockets-design.md).) A packet that was handed to
+IP output cannot be cancelled either. A socket may close while its packets are
+under way. They still leave, and their results are recognized as old.
 
-Output finalization runs after choosing the source and path. A transport creates
-a separate sealed segment for its source-dependent checksum and can share the
-original immutable payload. Reselection repeats finalization. A connected
-transport pins its source address. The PMTU hook receives that source and the
-selected path, and per-send IP attributes travel with the request.
+IP output is one call, `NetOutputSend`
+([output.h](../stack/routing/output/output.h)). It chooses the source and path,
+looks up the link address, and writes the frame straight into an adapter slot.
+The transport writes its segment into that frame with the chosen source in the
+checksum. If the link address is still being asked for, the finished frame waits
+in a packet block on the neighbor entry, at most 4 per neighbor. Output keeps no
+record of a packet. A connected transport pins its source address. A limited
+broadcast that names its interface can require 0.0.0.0 instead
+(`UnspecifiedSource`), which the DHCP client uses while it checks an old address.
+The path MTU function receives that source and the selected path, and the IP
+attributes travel with the packet. (Until 2026-12-23 output kept a request for
+each packet, which could wait, choose again and be cancelled.)
 
 Use a client-session generation and nonwrapping request IDs to reject stale
 submissions and completions. Do not replay a send into a new netd session after a
@@ -303,8 +312,8 @@ validated ingress, socket admission and egress without adding per-layer IPC.
 
 | Area | Initial usable host implementation |
 | --- | --- |
-| Ethernet and interfaces | Frame validation, MTU, unicast/broadcast and required multicast reception. Loopback bypasses hardware while using the same IP and transport logic. |
-| IPv4 | Header length and checksum validation, local delivery, bounded option parsing, route lookup, TTL handling, fragmentation/reassembly and ICMP errors/echo. ARP resolution includes retries, expiry and address-conflict handling. Use the host behavior in [RFC 1122](https://www.rfc-editor.org/rfc/rfc1122.html) with its applicable updates. |
+| Ethernet and interfaces | Frame validation, MTU, unicast/broadcast and required multicast reception. Loopback bypasses hardware while using the same IP and transport logic. It does not exist yet, so output selection refuses 127.0.0.0/8 and `::1` with `OS_ENETUNREACH`, as a destination and as a source, and no such packet reaches the default route. |
+| IPv4 | Header length and checksum validation, local delivery, bounded option parsing, route lookup, TTL handling, fragmentation/reassembly and ICMP errors/echo. ARP resolution includes retries, expiry and address-conflict handling. A learned address stays in use after its reachable time of 60 seconds. The next packet that uses it starts a check, which asks the known link address directly while packets keep going there. An address that no packet uses is forgotten ten minutes later. Use the host behavior in [RFC 1122](https://www.rfc-editor.org/rfc/rfc1122.html) with its applicable updates. |
 | IPv6 packets | Header and extension-chain validation, scoped addresses, fragmentation/reassembly and ICMPv6. Enforce minimum-link-MTU rules and packet-size behavior from [RFC 8200](https://www.rfc-editor.org/rfc/rfc8200.html). |
 | IPv6 neighbors | Router solicitation/advertisement, neighbor solicitation/advertisement, neighbor reachability, redirects with validation and router lifetimes. Implement [RFC 4861](https://www.rfc-editor.org/rfc/rfc4861.html). |
 | IPv6 addresses | Link-local configuration, DAD, SLAAC, preferred/valid lifetimes and deprecation follow [RFC 4862](https://www.rfc-editor.org/rfc/rfc4862.html). Multiple addresses per interface are normal. |
@@ -424,8 +433,8 @@ references, not implementation dependencies.
 A worker timer queue tracks absolute monotonic deadlines. Start with a heap and
 measure its cost before introducing a timing wheel. Sleep until work or the next
 deadline, with a race-free wake protocol. Fine-grained TCP pacing may require
-runtime timer improvements, and must not inherit the adapter worker's 10 ms idle
-poll as its scheduling resolution.
+runtime timer improvements, and must not depend on when the adapter worker
+wakes. That worker sleeps until the next deadline of a port.
 
 Use per-flow egress queues with deficit round-robin byte accounting. Reserve
 bounded progress for ARP/ND, TCP ACKs and teardown, while rate-limiting this control

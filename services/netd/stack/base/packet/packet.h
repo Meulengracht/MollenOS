@@ -27,7 +27,10 @@
  *
  * Packets are in one of two states. A BUILDING packet can be changed, and its
  * bytes cannot be read through cursors. A SEALED packet is immutable, can be
- * cloned and can be read. Sealing is one way.
+ * cloned and can be read. Sealing is one way. While a frame is written into a
+ * packet (NetFrameOpenPacket in frame.h), the packet can be neither changed nor
+ * read by the functions below. NetFrameSealPacket seals it, and
+ * NetPacketRelease gives it up.
  *
  * An operation that fails leaves its inputs as they were.
  *
@@ -178,9 +181,9 @@ typedef struct NetPacketLayerRange {
 } NetPacketLayerRange_t;
 
 /**
- * @brief Result of verifying a checksum. Received frames start with UNKNOWN.
- * What the adapter reported is kept apart, in NetPacketReceiveChecksum_t, and
- * the protocol that checks a checksum records the result here.
+ * @brief Result of verifying a checksum. Received frames start with UNKNOWN,
+ * and no function sets another result today. What the adapter reported is kept
+ * apart, in NetPacketReceiveChecksum_t.
  */
 enum NetChecksumVerdict {
     NET_CHECKSUM_UNKNOWN = 0,
@@ -382,19 +385,6 @@ NetPacketPrependCopy(
     _In_ uint32_t              length);
 
 /**
- * @brief Appends a range of a sealed packet to a builder without copying, by
- * adding one slice reference per source slice. The appended bytes stay
- * immutable. A builder cannot be its own source.
- */
-__EXTERN oserr_t
-NetPacketAppendRange(
-    _In_ NetPacketContext_t*   context,
-    _In_ const NetPacketRef_t* packetRef,
-    _In_ const NetPacketRef_t* sourceRef,
-    _In_ uint32_t              offset,
-    _In_ uint32_t              length);
-
-/**
  * @brief Overwrites bytes inside a builder. Every affected block must be
  * writable and used by this packet only, otherwise OS_EPERMISSIONS is returned
  * before the first byte is written. There is no copy on write.
@@ -568,16 +558,6 @@ NetPacketSetLayer(
     _In_ enum NetPacketLayer   layer,
     _In_ uint32_t              offset,
     _In_ uint32_t              length);
-
-__EXTERN oserr_t
-NetPacketSetChecksum(
-    _In_ NetPacketContext_t*     context,
-    _In_ const NetPacketRef_t*   packetRef,
-    _In_ enum NetPacketLayer     layer,
-    _In_ enum NetChecksumVerdict verdict,
-    _In_ uint32_t                offset,
-    _In_ uint32_t                length,
-    _In_ uint8_t                 protocol);
 
 /**
  * @brief Records the checksum result the adapter reported for a received

@@ -19,11 +19,9 @@
  * layer with NetInetAdd, and the host tests read its counters. The socket
  * manager uses inet.h and never this header, since it names the stack.
  *
- * The layer is a protocol module (core/module.h). It configures its hooks and
- * bind and connect handlers on the socket operation engine
- * (operations/operation.h) supplied to NetInetAdd. The engine keeps each
- * socket alive while a bind or connect of it waits, and its Released hook is
- * where a socket ends.
+ * The layer is a protocol module (core/module.h). A bind, a connect, a listen or
+ * a close waits in the record of its socket until the worker serves the socket.
+ * The shutdown of the stack closes every socket that is still open.
  */
 
 #ifndef __NETD_INET_INET_MODULE_H__
@@ -31,15 +29,15 @@
 
 #include "inet.h"
 #include "../../core/module.h"
-#include "../operations/operation.h"
+#include "../../protocols/tcp/tcp.h"
 #include "../../protocols/udp/udp.h"
 
 /**
  * @brief Settings of the layer.
  */
 typedef struct NetInetConfig {
-    // Maximum number of concurrent sockets, including closing ones. Between 1
-    // and NET_INET_MAX_SOCKETS.
+    // Maximum number of concurrent sockets, including closing ones and incoming
+    // connections. Between 1 and NET_INET_MAX_SOCKETS.
     uint32_t MaxSockets;
     // Maximum number of datagrams per socket in flight in UDP at once. Must be
     // nonzero.
@@ -61,8 +59,8 @@ enum NetInetSendDrop {
     // missing route, oversized payload, or non-IPv4 destination). The error is
     // saved for NetInetSocketTakeError.
     NET_INET_SEND_DROP_REFUSED,
-    // UDP had no send capacity and the socket had no in-flight datagram whose
-    // completion could trigger a retry.
+    // There was no room to send, and UDP had no datagram under way whose end
+    // could trigger a retry.
     NET_INET_SEND_DROP_NO_ROOM,
     // The socket had no underlying UDP socket and opening one failed.
     NET_INET_SEND_DROP_NO_SOCKET,
@@ -85,9 +83,12 @@ enum NetInetReceiveDrop {
 
 /**
  * @brief Counters of the layer. SendsAccepted counts the datagrams UDP took,
- * and each ends in SendsCompleted or SendsFailed. SendsHeld counts the times a
- * datagram stayed in its pipe to wait for room. Sockets is the number of
- * socket records in use at the time of the call.
+ * and each ends in SendsCompleted or SendsFailed, unless its socket is closed
+ * first. SendsHeld counts the times a datagram stayed in its pipe to wait for
+ * room. Notifications counts the RECEIVED events of both kinds of sockets.
+ * Sockets is the number of socket records in use at the time of the call. The
+ * Stream counters are for stream sockets only. The bytes and segments of a
+ * connection are counted by TCP (NetTcpStats_t).
  */
 typedef struct NetInetStats {
     uint64_t SendsAccepted;
@@ -99,29 +100,42 @@ typedef struct NetInetStats {
     uint64_t ReceiveDropped[NET_INET_RECEIVE_DROP_COUNT];
     uint64_t Notifications;
     uint64_t BrokenPipes;
+    // Incoming connections that the layer took from TCP, and those it refused
+    // at once because it had no room for them.
+    uint64_t StreamIncoming;
+    uint64_t StreamIncomingRefused;
+    // Connections that an error ended while the socket was open. A handshake
+    // that failed is not counted.
+    uint64_t StreamAborted;
+    // Sockets that were closed with unread bytes or broken pipes, which resets
+    // the connection.
+    uint64_t StreamClosedWithReset;
+    // Bytes that arrived after the client shut down its receive side.
+    uint64_t StreamBytesDiscarded;
     uint32_t Sockets;
 } NetInetStats_t;
 
 /**
- * @brief Creates the layer, configures its hooks and bind/connect handlers on
- * engine, and adds the layer to the stack. Add engine to the stack beforehand
- * (via NetOpAdd) so the engine quiesces before this layer during shutdown.
- * Call it like NetCoreAddModule, before the worker starts.
+ * @brief Creates the layer and adds it to the stack. Add tcp to the stack
+ * beforehand, so it quiesces before this layer during shutdown. The layer gives
+ * up its closing stream sockets when it quiesces, and TCP must not call their
+ * functions any more by then. Call it like NetCoreAddModule, before the worker
+ * starts.
  *
  * @param services What the stack offers (see NetCoreGetServices).
- * @param udp      The UDP module the sockets use.
- * @param engine   Operation engine created without hooks for this layer.
+ * @param udp      The UDP module the datagram sockets use.
+ * @param tcp      The TCP module the stream sockets use.
  * @param config   Settings. The layer keeps a copy.
  * @param inetOut  Receives the layer. The stack frees it.
  * @return OS_EOK, OS_EINVALPARAMS for a missing argument or a setting out of
- *         its range, OS_EOOM, or the error of NetOpSetHooks, NetOpSetHandlers
- *         or AddModule. After an error the stack must be destroyed.
+ *         its range, OS_EOOM, or the error of AddModule. After an error the
+ *         stack must be destroyed.
  */
 __EXTERN oserr_t
 NetInetAdd(
     _In_  const NetModuleServices_t* services,
     _In_  NetUdp_t*                  udp,
-    _In_  NetOpEngine_t*             engine,
+    _In_  NetTcp_t*                  tcp,
     _In_  const NetInetConfig_t*     config,
     _Out_ NetInet_t**                inetOut);
 

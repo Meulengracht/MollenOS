@@ -81,8 +81,16 @@
 // Default maximum number of request sends, including the first send.
 #define NET_ADAPTER_RETRY_LIMIT_DEFAULT 3
 
-// Default interval between asynchronous status polls, in milliseconds.
+// Default interval between completion polls while the driver holds TX packets,
+// in milliseconds.
 #define NET_ADAPTER_POLL_MILLISECONDS_DEFAULT 100
+
+// Default interval between completion polls while the driver only holds RX
+// buffers, in milliseconds. That is the normal state of a port without traffic.
+#define NET_ADAPTER_IDLE_POLL_MILLISECONDS_DEFAULT 2000
+
+// Returned by NetAdapterNextDeadline when the session only waits for events.
+#define NET_ADAPTER_DEADLINE_NONE UINT64_MAX
 
 // Default maximum number of RX pool slots consumers may retain at once. The
 // adapter also keeps a quarter of the RX slots for the driver, see
@@ -124,8 +132,8 @@ typedef struct NetAdapterSession NetAdapterSession_t;
  *   FAILED      - Unrecoverable error where no driver session or shared buffer
  *                 is left active (or after a close completed on failure).
  *   QUARANTINED - An OPEN or CLOSE outcome is unknown, so the driver may still
- *                 access shared memory. Buffers stay allocated until a retry
- *                 resolves the request.
+ *                 access shared memory. Buffers stay allocated until the
+ *                 driver has ended (see NetAdapterDriverEnded).
  */
 enum NetAdapterState {
     NET_ADAPTER_INFO,
@@ -171,7 +179,8 @@ typedef struct NetAdapterConfig {
     uint64_t MemoryBudget;       // Total byte cap for shared packet buffers and adapter tables. Must be nonzero.
     uint32_t RetryMilliseconds;  // Wait time in milliseconds before resending an unanswered request. Must be nonzero.
     uint32_t RetryLimit;         // Total send attempts per request before giving up. Must be nonzero.
-    uint32_t PollMilliseconds;   // Interval in milliseconds between status polls while packets are active. Must be nonzero.
+    uint32_t PollMilliseconds;   // Interval in milliseconds between completion polls while the driver holds TX packets. Must be nonzero.
+    uint32_t IdlePollMilliseconds; // Interval in milliseconds between completion polls while it only holds RX buffers. Must be nonzero.
     uint32_t RxRetainedSlots;    // Max RX pool buffers the consumer may hold at once. Zero forces immediate copy or lending.
     uint32_t RxCopySlots;        // Backup RX copy buffers allocated at startup for when RxRetainedSlots is full. Zero disables copies.
     uint32_t BatchWindow;        // Max batches allowed with the driver at once (1..NET_ADAPTER_WINDOW_MAX, capped by driver limit).
@@ -275,8 +284,8 @@ typedef struct NetAdapterStatus {
  * @brief Event callbacks, invoked synchronously from inside the NetAdapter*
  * call that caused the event, on the thread of its caller. Most events come
  * from the transport poll of the registry worker, but NetAdapterStart and
- * NetAdapterRetry report a state change on the thread that calls them. The
- * registry holds its lock around every such call (see docs/threading.md).
+ * NetAdapterDriverEnded report on the thread that calls them. The registry
+ * holds its lock around every such call (see docs/threading.md).
  *
  * Callbacks must never block or call back into this API.
  *
@@ -541,8 +550,8 @@ NetAdapterDestroy(
  * misrouted replies from touching the session state.
  *
  * If an OPEN or CLOSE reply is malformed or fails, the adapter enters
- * QUARANTINED and keeps the saved request so a retry can resend it with the
- * same identity. That avoids leaking a session the driver might have created.
+ * QUARANTINED. It keeps its shared memory, because the driver might have a
+ * session that uses it.
  * 
  * @param adapter Adapter waiting for the reply.
  * @param driver Source driver UUID.
@@ -590,6 +599,25 @@ NetAdapterNextRequest(
     _In_  NetAdapterSession_t*        adapter,
     _In_  uint64_t                    now,
     _Out_ const NetAdapterRequest_t** requestOut);
+
+/**
+ * @brief Return the earliest time at which NetAdapterNextRequest has work to do
+ * without a new event, reply or call. The worker may sleep until then.
+ *
+ * Call it after NetAdapterNextRequest has returned that nothing is due. Queued
+ * packets that wait for a free batch slot are not counted, because an event of
+ * the driver frees the slot.
+ *
+ * @param adapter Adapter to look at.
+ * @param now Current monotonic time in milliseconds.
+ * @return Monotonic time in milliseconds. A time that is not after now means the
+ *         session has work at once. NET_ADAPTER_DEADLINE_NONE means the session
+ *         only waits for events, or adapter is null.
+ */
+__EXTERN uint64_t
+NetAdapterNextDeadline(
+    _In_ const NetAdapterSession_t* adapter,
+    _In_ uint64_t                   now);
 
 /**
  * @brief Validate and apply an unsolicited driver event (batch admission,
@@ -716,7 +744,8 @@ NetAdapterStart(
  * New TX is rejected right away. If an OPEN request is still waiting for a
  * reply, the scheduler resolves it first (resending with the same serial if
  * needed) because the driver may already have opened a session. Shared buffers
- * are only freed after the driver confirms the close. Null is ignored.
+ * are only freed after the driver confirms the close or has ended. Null is
+ * ignored.
  * 
  * @param adapter Adapter to close.
  */
@@ -725,20 +754,26 @@ NetAdapterClose(
     _In_ NetAdapterSession_t* adapter);
 
 /** 
- * @brief Retry a failed or quarantined adapter.
+ * @brief Close an adapter whose driver has ended or whose device was removed.
  *
- * In QUARANTINED, the pending OPEN or CLOSE request is resent with its original
- * serial and parameters so the driver recognizes it as a repeat. In FAILED with
- * no open session or allocated pools, startup restarts from GET_INFO. Retrying
- * does not reset the driver or make an unknown device state safe, it only gives
- * the driver another chance to answer.
+ * Call this only when the driver no longer serves the device and the DMA of the
+ * device has ended. After a removal the process of the driver may still run.
+ * The end of the DMA proves what a successful CLOSE reply proves: nothing
+ * accesses the shared memory any more. The adapter goes to CLOSED at once from
+ * every state, QUARANTINED included, without a message to the driver.
+ *
+ * Every frame that was queued or was with the driver gets its Transmitted call
+ * with OS_ECANCELLED, and then State reports CLOSED. The shared memory is freed
+ * as after any close: once the callers have returned the RX packets they kept
+ * and the TX packets they were building.
  * 
- * @param adapter Failed or quarantined adapter.
- * @return OS_EOK when retry is scheduled, or OS_EINVALPARAMS if null or in a
- *         state that cannot be retried.
+ * @param adapter Adapter to close.
+ * @return OS_EOK when the adapter is CLOSED or FAILED, OS_EINVALPARAMS if
+ *         adapter is null, or an error if the pools could not be retired. The
+ *         adapter is then QUARANTINED and keeps its shared memory.
  */
 __EXTERN oserr_t
-NetAdapterRetry(
+NetAdapterDriverEnded(
     _In_ NetAdapterSession_t* adapter);
 
 /** 
@@ -795,8 +830,8 @@ NetAdapterSetState(
  *
  * If the pending request is OPEN or CLOSE, the adapter moves to QUARANTINED
  * because the driver may still hold a session or access shared memory. Any other
- * pending request fails normally. Null is ignored. Do not call this for a normal
- * error code returned inside a valid driver reply.
+ * pending request fails normally. A CLOSED adapter stays CLOSED. Null is ignored.
+ * Do not call this for a normal error code returned inside a valid driver reply.
  * 
  * @param adapter Adapter reporting the protocol error.
  */

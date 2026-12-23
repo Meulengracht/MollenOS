@@ -53,8 +53,9 @@ NetAdapterClientCreate(
         return status;
     }
     
-    // Use a 1 ms send timeout so the single worker thread never blocks on IPC.
-    gracht_link_vali_set_send_timeout(link, 1);
+    // A send to a driver without room fails at once. The session sends a lost message
+    // again, so a queue in the runtime would only add old copies of it.
+    gracht_link_vali_set_send_mode(link, GRACHT_LINK_VALI_SEND_NO_WAIT);
 
     gracht_client_configuration_init(&config);
     gracht_client_configuration_set_link(&config, (struct gracht_link*)link);
@@ -141,11 +142,13 @@ NetAdapterClientDestroy(
 }
 
 // Returns the entry an event of client is for. context is the entry the client
-// was created for. The registry lock must be held.
+// was created for, and operation is the id of the event. The registry lock must
+// be held.
 static struct AdapterEntry*
 __FindSession(
     _In_ gracht_client_t*                     client,
     _In_ void*                                context,
+    _In_ uint8_t                              operation,
     _In_ const struct ctt_netadapter_session* session)
 {
     struct AdapterEntry* entry = context;
@@ -156,7 +159,27 @@ __FindSession(
     }
 
     // Drop events whose session ID or generation does not match the active port.
+    // Log the first one only, so a driver that keeps using an old session cannot
+    // fill the log.
     if (entry->Session.id != session->id || entry->Session.generation != session->generation) {
+        if (entry->Session.id == 0 && entry->Session.generation == 0) {
+            // The identity is zero until the reply to OPEN is applied, and the
+            // events of a poll are handled before its reply. A driver that reports
+            // its link right after that reply gets here, which is normal. The
+            // session asks for the link once it is open.
+            if (entry->EarlyEvents++ == 0) {
+                TRACE("NET-ADAPTER: device %u port %u: event %u for session %llu generation %llu was dropped, "
+                      "the port has no session yet",
+                      entry->Device, entry->Port, (uint32_t)operation,
+                      (unsigned long long)session->id, (unsigned long long)session->generation);
+            }
+        } else if (entry->DroppedEvents++ == 0) {
+            WARNING("NET-ADAPTER: device %u port %u: event %u for session %llu generation %llu was dropped, "
+                    "the port has session %llu generation %llu",
+                    entry->Device, entry->Port, (uint32_t)operation,
+                    (unsigned long long)session->id, (unsigned long long)session->generation,
+                    (unsigned long long)entry->Session.id, (unsigned long long)entry->Session.generation);
+        }
         return NULL;
     }
     return entry;
@@ -204,7 +227,12 @@ __OnBatchAdmitted(
         const uint32_t                         count,
         const struct ctt_netadapter_progress*  progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, context, session);
+    struct AdapterEntry* entry = __FindSession(
+        client,
+        context,
+        SERVICE_CTT_NETADAPTER_EVENT_BATCH_ADMITTED_ID,
+        session
+    );
     NetAdapterEvent_t    event;
     if (!entry) {
         return;
@@ -242,7 +270,12 @@ __OnCompletions(
         const uint32_t                          count,
         const struct ctt_netadapter_progress*   progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, context, session);
+    struct AdapterEntry* entry = __FindSession(
+        client,
+        context,
+        SERVICE_CTT_NETADAPTER_EVENT_COMPLETIONS_ID,
+        session
+    );
     NetAdapterEvent_t    event;
     
     if (!entry) {
@@ -280,7 +313,12 @@ __OnDrainEnd(
         const uint64_t                        highest,
         const struct ctt_netadapter_progress* progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, context, session);
+    struct AdapterEntry* entry = __FindSession(
+        client,
+        context,
+        SERVICE_CTT_NETADAPTER_EVENT_DRAIN_END_ID,
+        session
+    );
     NetAdapterEvent_t    event;
     
     if (!entry) {
@@ -310,7 +348,12 @@ __OnAckProgress(
         const oserr_t                         status,
         const struct ctt_netadapter_progress* progress)
 {
-    struct AdapterEntry* entry = __FindSession(client, context, session);
+    struct AdapterEntry* entry = __FindSession(
+        client,
+        context,
+        SERVICE_CTT_NETADAPTER_EVENT_ACK_PROGRESS_ID,
+        session
+    );
     NetAdapterEvent_t    event;
     
     if (!entry) {
@@ -334,7 +377,12 @@ __OnLinkChanged(
         const struct ctt_netadapter_session* session,
         const struct ctt_netadapter_link*    link)
 {
-    struct AdapterEntry* entry = __FindSession(client, context, session);
+    struct AdapterEntry* entry = __FindSession(
+        client,
+        context,
+        SERVICE_CTT_NETADAPTER_EVENT_LINK_CHANGED_ID,
+        session
+    );
     oserr_t              oserr;
 
     if (!entry) {
@@ -358,16 +406,24 @@ __OnFault(
         const struct ctt_netadapter_session* session,
         const struct ctt_netadapter_fault*   fault)
 {
-    struct AdapterEntry* entry = __FindSession(client, context, session);
+    struct AdapterEntry* entry = __FindSession(
+        client,
+        context,
+        SERVICE_CTT_NETADAPTER_EVENT_FAULT_ID,
+        session
+    );
 
     if (!entry) {
         return;
     }
 
-    // Driver reported a fatal fault on this session. Start an orderly close.
+    // Driver reported a fatal fault on this session. Start an orderly close and
+    // keep the status as the last error. The worker opens a new session once
+    // this one is closed (see __ReattachFailedSession in registry.c).
     ERROR("NET-ADAPTER: device %u port %u: the driver reported fault %u in operation %u, batch %llu, "
           "closing the session",
           entry->Device, entry->Port, fault->status, fault->operation_id, (unsigned long long)fault->batch_id);
+    entry->Adapter->LastError = fault->status;
     NetAdapterClose(entry->Adapter);
 }
 

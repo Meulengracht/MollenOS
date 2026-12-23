@@ -94,6 +94,23 @@ NetIfconfigGetInterface(
     _Out_ NetIfconfigInterface_t*  infoOut);
 
 /**
+ * @brief Copies the entry and the configuration of the interface with the
+ * lowest zone (NetInterface_t.ZoneId) above afterZone. A zone is never zero and
+ * never reused, so a caller that starts with 0 and continues with the last zone
+ * sees every interface once. An interface whose setup failed is found too, with
+ * the mode NET_IFCONFIG_MODE_NONE. Stack worker only.
+ *
+ * @return OS_EOK, OS_EINVALPARAMS for a missing argument, or OS_ENOENT if no
+ *         interface has a higher zone.
+ */
+__EXTERN oserr_t
+NetIfconfigNextInterface(
+    _In_  NetIfconfig_t*          ifconfig,
+    _In_  uint32_t                afterZone,
+    _Out_ NetInterface_t*         interfaceOut,
+    _Out_ NetIfconfigInterface_t* configOut);
+
+/**
  * @brief Copies out the DHCP client counters. Stack worker only.
  */
 __EXTERN void

@@ -147,34 +147,6 @@ NetPacketSetLayer(
 }
 
 oserr_t
-NetPacketSetChecksum(
-    _In_ NetPacketContext_t*     context,
-    _In_ const NetPacketRef_t*   packetRef,
-    _In_ enum NetPacketLayer     layer,
-    _In_ enum NetChecksumVerdict verdict,
-    _In_ uint32_t                offset,
-    _In_ uint32_t                length,
-    _In_ uint8_t                 protocol)
-{
-    NetPacket_t* packet;
-    oserr_t      oserr = NetPacketResolveInState(context, packetRef, NET_PACKET_SEALED, &packet);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    if ((unsigned)layer >= NET_PACKET_LAYER_COUNT) {
-        return OS_EINVALPARAMS;
-    }
-    if (!NetRangeFits(packet->Length, offset, length)) {
-        return OS_EBUFFER;
-    }
-    packet->Metadata.Checksums[layer].Verdict = verdict;
-    packet->Metadata.Checksums[layer].Offset = offset;
-    packet->Metadata.Checksums[layer].Length = length;
-    packet->Metadata.Checksums[layer].Protocol = protocol;
-    return OS_EOK;
-}
-
-oserr_t
 NetPacketSetReceiveChecksum(
     _In_ NetPacketContext_t*               context,
     _In_ const NetPacketRef_t*             packetRef,

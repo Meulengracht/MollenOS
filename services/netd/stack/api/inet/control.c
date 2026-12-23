@@ -15,9 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Control operations of the Internet socket layer: bind and connect through
- * the operation engine, lazy UDP socket open, published local and peer
- * addresses, and socket options (SO_BROADCAST and SO_ERROR).
+ * Control operations of the Internet socket layer: the request slot for bind,
+ * connect and listen, lazy UDP socket open, published local and peer addresses,
+ * and socket options (SO_BROADCAST and SO_ERROR). See inet-private.h for the
+ * states of the slot.
  */
 
 #include "inet-private.h"
@@ -85,8 +86,8 @@ __SocketFromPacked(
 }
 
 // Packs an IPv4 address and a port into the value that is published. The
-// side of a socket that is not bound or not connected is all zeros in the
-// tuple of UDP, so it packs to zero. A bound side always has a port, so it
+// side of a socket that is not bound or not connected is all zeros in its
+// tuple, so it packs to zero. A bound side always has a port, so it
 // never packs to zero.
 static uint64_t
 __Pack(
@@ -94,6 +95,21 @@ __Pack(
     _In_ uint16_t            port)
 {
     return ((uint64_t)DDKReadBe32(address->Bytes) << 16) | port;
+}
+
+void
+NetInetStoreAddresses(
+    _In_ NetInetRecord_t*      record,
+    _In_ const NetPortTuple_t* tuple)
+{
+    // Each address is one atomic, and a reader asks for one of them, so it
+    // always sees a whole address. A request publishes before its result is
+    // stored with release ordering. A caller that took the result therefore
+    // reads the new address.
+    atomic_store_explicit(&record->PublishedLocal, __Pack(&tuple->LocalAddress, tuple->LocalPort),
+                          memory_order_release);
+    atomic_store_explicit(&record->PublishedPeer, __Pack(&tuple->RemoteAddress, tuple->RemotePort),
+                          memory_order_release);
 }
 
 void
@@ -110,15 +126,7 @@ NetInetPublishAddresses(
         ERROR("NET-INET: reading the addresses of socket %u failed: %u", (uint32_t)(record - inet->Records), oserr);
         return;
     }
-
-    // Each address is one atomic, and a reader asks for one of them, so it
-    // always sees a whole address. A bind or connect publishes here, in its
-    // Start handler, before its result is stored with release ordering. A
-    // caller that took the result therefore reads the new address.
-    atomic_store_explicit(&record->PublishedLocal, __Pack(&tuple.LocalAddress, tuple.LocalPort),
-                          memory_order_release);
-    atomic_store_explicit(&record->PublishedPeer, __Pack(&tuple.RemoteAddress, tuple.RemotePort),
-                          memory_order_release);
+    NetInetStoreAddresses(record, &tuple);
 }
 
 /**
@@ -140,8 +148,8 @@ NetInetEnsureUdpSocket(
     }
     oserr = NetUdpSocketOpen(inet->Udp, &handlers, &record->Udp.Socket);
     if (oserr != OS_EOK) {
-        // UDP has a record for every socket of the layer and every closed one
-        // with datagrams in flight, so only a quiesced module refuses.
+        // UDP has a record for every socket of the layer, so only a quiesced
+        // module refuses.
         ERROR("NET-INET: opening the UDP socket of socket %u failed: %u", (uint32_t)(record - inet->Records), oserr);
         return oserr;
     }
@@ -162,7 +170,8 @@ NetInetApplyBroadcast(
     // A relaxed load is enough. The client gets the reply to its setsockopt
     // before it writes a datagram, and the datagram reaches the worker
     // through the atomic exchange of the ready mask, after the store. A bind
-    // or connect reaches it through the lock of the operation engine.
+    // or connect reaches it through the QUEUED state of the request slot, which
+    // is stored with release ordering.
     wanted = (enum NetInetBroadcast)atomic_load_explicit(&record->Broadcast, memory_order_relaxed);
     if (wanted == record->Udp.Broadcast) {
         return OS_EOK;
@@ -184,22 +193,20 @@ NetInetApplyBroadcast(
 }
 
 /**
- * Bind and connect through the operation engine.
+ * Bind, connect and listen: the worker side of the request slot.
  */
 
-oserr_t
-NetInetStartAddressOperation(
-    _In_  void*                 context,
-    _In_  uint64_t              now,
-    _In_  const NetOperation_t* operation,
-    _Out_ uint32_t*             transferredOut)
+// Runs the bind or the connect of a datagram socket. Both end at once. Returns
+// the result of UDP.
+static oserr_t
+__StartDatagramRequest(
+    _In_ NetInet_t*       inet,
+    _In_ NetInetRecord_t* record,
+    _In_ uint64_t         now)
 {
-    NetInet_t*            inet = context;
-    NetInetRecord_t*      record = &inet->Records[operation->EndpointKey];
-    const NetOpAddress_t* address;
-    oserr_t               oserr;
+    const NetInetRequest_t* request = &record->Request;
+    oserr_t                 oserr;
 
-    *transferredOut = 0;
     oserr = NetInetEnsureUdpSocket(inet, record);
     if (oserr != OS_EOK) {
         return oserr;
@@ -210,12 +217,10 @@ NetInetStartAddressOperation(
         return oserr;
     }
 
-    if (operation->Request.Type == NET_OP_BIND) {
-        address = &operation->Request.Data.Bind;
-        oserr = NetUdpSocketBind(inet->Udp, &record->Udp.Socket, &address->Address, address->Port);
+    if (request->Type == NET_INET_REQUEST_BIND) {
+        oserr = NetUdpSocketBind(inet->Udp, &record->Udp.Socket, &request->Address, request->Port);
     } else {
-        address = &operation->Request.Data.Connect;
-        oserr = NetUdpSocketConnect(inet->Udp, &record->Udp.Socket, &address->Address, address->Port, now);
+        oserr = NetUdpSocketConnect(inet->Udp, &record->Udp.Socket, &request->Address, request->Port, now);
     }
     if (oserr == OS_EOK) {
         NetInetPublishAddresses(inet, record);
@@ -223,39 +228,102 @@ NetInetStartAddressOperation(
     return oserr;
 }
 
-oserr_t
-NetInetOnOperationDelivered(
-    _In_ void*                    context,
-    _In_ const NetOpCompletion_t* completion)
+void
+NetInetRunRequest(
+    _In_ NetInet_t*       inet,
+    _In_ NetInetRecord_t* record,
+    _In_ uint64_t         now)
 {
-    NetInet_t*       inet = context;
-    NetInetRecord_t* record = &inet->Records[completion->EndpointKey];
+    oserr_t oserr;
 
-    record->ResultRequestId = completion->RequestId;
-    record->ResultStatus = completion->Status;
-    atomic_store_explicit(&record->ResultState, NET_INET_RESULT_READY, memory_order_release);
-    if (inet->Hooks.Notify != NULL) {
-        inet->Hooks.Notify(inet->Hooks.Context, record->Key, NET_INET_EVENT_RESULT);
+    // The acquire load makes the request that the caller wrote visible.
+    if (atomic_load_explicit(&record->Request.State, memory_order_acquire) != NET_INET_REQUEST_QUEUED) {
+        return;
     }
+
+    if (record->Kind == NET_INET_SOCKET_STREAM) {
+        oserr = NetInetStreamStart(inet, record, now);
+    } else {
+        oserr = __StartDatagramRequest(inet, record, now);
+    }
+    if (oserr == OS_EINPROGRESS) {
+        // TCP never reports the end of the handshake from inside its connect
+        // call, so the result cannot come before this store. A caller only
+        // compares the state, so the store may be relaxed.
+        atomic_store_explicit(&record->Request.State, NET_INET_REQUEST_PENDING, memory_order_relaxed);
+        return;
+    }
+    NetInetDeliverResult(inet, record, oserr, NET_INET_EVENT_RESULT);
+}
+
+void
+NetInetDeliverResult(
+    _In_ NetInet_t*        inet,
+    _In_ NetInetRecord_t*  record,
+    _In_ oserr_t           status,
+    _In_ enum NetInetEvent event)
+{
+    // The caller can close the socket at any moment, and its handshake can end
+    // before the worker closes the TCP socket. Nobody waits for the result then,
+    // and the slot ends with the record.
+    if (atomic_load_explicit(&record->State, memory_order_relaxed) != NET_INET_RECORD_OPEN) {
+        return;
+    }
+
+    record->Request.Status = status;
+    atomic_store_explicit(&record->Request.State, NET_INET_REQUEST_READY, memory_order_release);
+    if (inet->Hooks.Notify != NULL) {
+        inet->Hooks.Notify(inet->Hooks.Context, record->Key, event);
+    }
+}
+
+/**
+ * Bind, connect and listen: the caller side of the request slot.
+ */
+
+// Takes the request slot of a socket for a new request. The caller fills it in
+// and calls __QueueRequest. Returns OS_EOK, or OS_EBUSY while another request
+// has the slot or its result was not taken.
+static oserr_t
+__TakeRequest(
+    _In_ NetInetRecord_t*        record,
+    _In_ enum NetInetRequestType type,
+    _In_ uint64_t                requestId)
+{
+    int expected = NET_INET_REQUEST_IDLE;
+
+    if (!atomic_compare_exchange_strong(&record->Request.State, &expected, NET_INET_REQUEST_PREPARING)) {
+        return OS_EBUSY;
+    }
+    record->Request.Type = type;
+    record->Request.Id = requestId;
     return OS_EOK;
 }
 
-// Submits a bind or a connect for a socket. The result slot is taken first,
-// so a second request is refused before it reaches the engine.
+// Hands a request to the worker once every field is written. QUEUED is stored
+// before the mark, so the worker that takes the mark finds the request.
+static void
+__QueueRequest(
+    _In_ NetInet_t*       inet,
+    _In_ NetInetRecord_t* record)
+{
+    atomic_store_explicit(&record->Request.State, NET_INET_REQUEST_QUEUED, memory_order_release);
+    NetInetMarkSocket(inet, &inet->ReadyMask, (uint32_t)(record - inet->Records));
+}
+
+// Requests a bind or a connect for a socket.
 static oserr_t
-__SubmitAddressOperation(
+__RequestAddress(
     _In_ NetInet_t*                inet,
     _In_ const NetInetSocketRef_t* ref,
-    _In_ enum NetOpType            type,
+    _In_ enum NetInetRequestType   type,
     _In_ uint64_t                  requestId,
     _In_ const struct sockaddr*    address,
     _In_ socklen_t                 length)
 {
-    NetOpRequest_t   request = { .Type = type, .RequestId = requestId };
     NetInetRecord_t* record;
-    NetOpAddress_t   value;
-    NetOpRef_t       operation;
-    int              expected = NET_INET_RESULT_IDLE;
+    NetAddress_t     value;
+    uint16_t         port;
     oserr_t          oserr;
 
     if (address == NULL) {
@@ -265,25 +333,20 @@ __SubmitAddressOperation(
     if (oserr != OS_EOK) {
         return oserr;
     }
-    oserr = __AddressFromSocket(address, length, &value.Address, &value.Port);
+    // The address is checked before the slot is taken, so a refused request has
+    // nothing to give back.
+    oserr = __AddressFromSocket(address, length, &value, &port);
     if (oserr != OS_EOK) {
         return oserr;
-    }
-    if (!atomic_compare_exchange_strong(&record->ResultState, &expected, NET_INET_RESULT_WAITING)) {
-        return OS_EBUSY;
     }
 
-    if (type == NET_OP_BIND) {
-        request.Data.Bind = value;
-    } else {
-        request.Data.Connect = value;
-    }
-    oserr = NetOpSubmit(inet->Engine, &record->Endpoint, &request, &operation);
+    oserr = __TakeRequest(record, type, requestId);
     if (oserr != OS_EOK) {
-        // No completion follows a refused submit, so the slot is free again.
-        atomic_store_explicit(&record->ResultState, NET_INET_RESULT_IDLE, memory_order_release);
         return oserr;
     }
+    record->Request.Address = value;
+    record->Request.Port = port;
+    __QueueRequest(inet, record);
     return OS_EOK;
 }
 
@@ -295,7 +358,7 @@ NetInetSocketBind(
     _In_ const struct sockaddr*    address,
     _In_ socklen_t                 length)
 {
-    return __SubmitAddressOperation(inet, ref, NET_OP_BIND, requestId, address, length);
+    return __RequestAddress(inet, ref, NET_INET_REQUEST_BIND, requestId, address, length);
 }
 
 oserr_t
@@ -306,7 +369,33 @@ NetInetSocketConnect(
     _In_ const struct sockaddr*    address,
     _In_ socklen_t                 length)
 {
-    return __SubmitAddressOperation(inet, ref, NET_OP_CONNECT, requestId, address, length);
+    return __RequestAddress(inet, ref, NET_INET_REQUEST_CONNECT, requestId, address, length);
+}
+
+oserr_t
+NetInetSocketListen(
+    _In_ NetInet_t*                inet,
+    _In_ const NetInetSocketRef_t* ref,
+    _In_ uint64_t                  requestId,
+    _In_ uint32_t                  backlog)
+{
+    NetInetRecord_t* record;
+    oserr_t          oserr;
+
+    oserr = NetInetResolveRecord(inet, ref, &record);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    if (record->Kind != NET_INET_SOCKET_STREAM) {
+        return OS_ENOTSUPPORTED;
+    }
+    oserr = __TakeRequest(record, NET_INET_REQUEST_LISTEN, requestId);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    record->Request.Backlog = backlog;
+    __QueueRequest(inet, record);
+    return OS_EOK;
 }
 
 oserr_t
@@ -326,12 +415,12 @@ NetInetSocketTakeResult(
     if (oserr != OS_EOK) {
         return oserr;
     }
-    if (atomic_load_explicit(&record->ResultState, memory_order_acquire) != NET_INET_RESULT_READY) {
+    if (atomic_load_explicit(&record->Request.State, memory_order_acquire) != NET_INET_REQUEST_READY) {
         return OS_ENOENT;
     }
-    *requestIdOut = record->ResultRequestId;
-    *statusOut = record->ResultStatus;
-    atomic_store_explicit(&record->ResultState, NET_INET_RESULT_IDLE, memory_order_release);
+    *requestIdOut = record->Request.Id;
+    *statusOut = record->Request.Status;
+    atomic_store_explicit(&record->Request.State, NET_INET_REQUEST_IDLE, memory_order_release);
     return OS_EOK;
 }
 

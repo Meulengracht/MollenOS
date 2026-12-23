@@ -33,7 +33,9 @@ typedef struct __FilterContext {
 } __FilterContext_t;
 
 // Chooses the source address that an interface gives for a target. A source
-// that the target insists on is the only one that can be chosen.
+// that the target insists on is the only one that can be chosen. An interface
+// has no source for a target that requires 0.0.0.0, whatever addresses it has.
+// Returns OS_EOK, or OS_ENOENT if the interface has no source for the target.
 static oserr_t
 __SelectSource(
     _In_  NetAddressTable_t*       addresses,
@@ -42,6 +44,9 @@ __SelectSource(
     _In_  uint64_t                 now,
     _Out_ NetAddressEntry_t*       sourceOut)
 {
+    if (target->UnspecifiedSource == NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED) {
+        return OS_ENOENT;
+    }
     return NetAddressTableSelectSource(
         addresses,
         interfaceRef,
@@ -52,12 +57,12 @@ __SelectSource(
     );
 }
 
-// Tells if a target may leave from the unspecified address 0.0.0.0 when its
-// interface has no address that fits. RFC 1122 section 3.2.1.3 allows that
-// source only while a host learns its own address. Such a sender pins the
-// interface, asks for no source address and sends to the limited broadcast
-// address 255.255.255.255. Every other target needs an address of its
-// interface.
+// Tells if a target may leave from the unspecified address 0.0.0.0. It does so
+// when its interface has no address that fits, or when it requires 0.0.0.0. RFC
+// 1122 section 3.2.1.3 allows that source only while a host learns its own
+// address. Such a sender pins the interface, asks for no source address and
+// sends to the limited broadcast address 255.255.255.255. Every other target
+// needs an address of its interface.
 static bool
 __MayUseUnspecifiedSource(
     _In_ const NetOutputTarget_t* target)
@@ -68,7 +73,7 @@ __MayUseUnspecifiedSource(
 // A route is only usable if it leaves through the interface that the target
 // insists on, and if that interface can give a source address for the
 // destination. A target that may leave from 0.0.0.0 also fits an interface
-// without an address.
+// that has no source for it.
 static bool
 __InterfaceFits(
     _In_ void*                 context,
@@ -139,6 +144,17 @@ __MayDeliver(
     return delivery == NET_OUTPUT_DELIVERY_UNICAST || target->Broadcast == NET_OUTPUT_BROADCAST_ALLOWED;
 }
 
+// Tells if a target names a loopback address. Such an address never leaves the
+// host, neither as the destination nor as the source (RFC 1122 section
+// 3.2.1.3).
+static bool
+__IsLoopbackTarget(
+    _In_ const NetOutputTarget_t* target)
+{
+    return NetAddressIsLoopback(&target->Destination) ||
+           (target->HasSource && NetAddressIsLoopback(&target->Source));
+}
+
 oserr_t
 NetOutputSelectChoice(
     _In_  NetRouteTable_t*         routes,
@@ -160,8 +176,21 @@ NetOutputSelectChoice(
         return OS_EINVALPARAMS;
     }
 
+    // Only a pinned limited broadcast may require 0.0.0.0 as its source.
+    if (target->UnspecifiedSource == NET_OUTPUT_UNSPECIFIED_SOURCE_REQUIRED &&
+        !__MayUseUnspecifiedSource(target)) {
+        return OS_EINVALPARAMS;
+    }
+
+    // There is no loopback delivery yet, so no path leads to a loopback
+    // address. A default route would match it, so it is refused before the
+    // routes are read.
+    if (__IsLoopbackTarget(target)) {
+        return OS_ENETUNREACH;
+    }
+
     // A source that the caller insists on has to exist at all, otherwise the
-    // request can never be sent, however the routes look.
+    // packet can never be sent, however the routes look.
     if (target->HasSource) {
         oserr = NetAddressTableFindLocal(addresses, &target->Source, &local);
         if (oserr != OS_EOK) {
@@ -187,8 +216,8 @@ NetOutputSelectChoice(
         }
         // No address entry stands behind 0.0.0.0, so SourceRef stays invalid
         // and no lifetime can change the choice. An address that is added
-        // later changes the generation of the address table, and a waiting
-        // request then chooses again and takes it.
+        // later changes the generation of the address table, and the next
+        // packet takes it, unless that packet requires 0.0.0.0.
         __StartChoice(addresses, &path, NET_OUTPUT_DELIVERY_LIMITED_BROADCAST, choiceOut);
         choiceOut->Source.Family = NET_FAMILY_IPV4;
         choiceOut->SourceChange = NET_TIME_NONE;

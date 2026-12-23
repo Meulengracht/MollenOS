@@ -54,7 +54,9 @@ __SendLinkFrame(
     oserr_t                 oserr;
     oserr_t                 abortStatus;
 
-    oserr = NetBridgeTxBegin(core->Bridge, binding, packetClass, &frame);
+    // Link frames are control frames, which are not counted per sender. The
+    // bridge refuses a link frame of the data class.
+    oserr = NetBridgeTxBegin(core->Bridge, binding, packetClass, NET_FRAME_SENDER_NONE, &frame);
     if (oserr != OS_EOK) {
         return oserr;
     }

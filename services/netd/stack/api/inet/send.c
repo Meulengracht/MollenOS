@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Sending from the send pipes of the Internet sockets. Everything here runs on
- * the stack worker.
+ * Sending from the send pipes of the datagram sockets. Everything here runs on
+ * the stack worker. stream.c sends for the stream sockets.
  *
  * A packet in a send pipe is a struct packethdr, an address of addresslen
  * bytes, control data of controllen bytes and payloadlen bytes of payload, as
@@ -25,15 +25,38 @@
  * client cannot change them after the check. The payload stays in the pipe:
  * its one or two spans (streambuffer_packet_spans) go to
  * NetUdpSocketSendBytes, which copies it straight into the adapter slot, or
- * into a packet if the datagram has to wait. The packet is ended right after,
- * which gives the space back to the client.
+ * into the frame that waits for the link address of the next hop. The packet is
+ * ended right after, which gives the space back to the client.
  *
- * Room. A socket has at most SendsPerSocket datagrams in UDP. When it has
+ * Room. A socket has at most SendsPerSocket datagrams under way. When it has
  * that many, or UDP has no room, the datagram that was taken stays in the
- * pipe, not ended, and the socket waits in WaitMask. The end of any datagram
- * marks the waiting sockets ready again, since room in UDP is shared by all
- * sockets. A socket without a datagram in flight has no end to wait for, so
- * its datagram is dropped instead.
+ * pipe, not ended, and the socket waits in WaitMask. The end of any datagram of
+ * UDP marks the waiting sockets ready again, since the room is shared by all
+ * UDP sockets, that of the DHCP client included. A datagram of a closed socket
+ * counts as well, because it keeps its place until it ends.
+ *
+ * Why a waiting socket is always woken. It only waits while UDP counts a
+ * datagram, and UDP only counts those that NetOutputSend took: the bridge has the
+ * frame, or it waits on a neighbor entry. Each of them ends in exactly one
+ * completion:
+ *   - The bridge runs it with the transmit result.
+ *   - The neighbor cache runs it when nobody answers, when the link or the
+ *     interface is lost, and at shutdown.
+ *   - A later send runs it when it drops the oldest frame of a full queue.
+ *   - Output runs it when an answer arrives and the frame finds no room.
+ * A send that returned an error is never counted.
+ *
+ * A frame that the adapter has gets no result from a lost link alone. The result
+ * comes from the driver, or from the session when it closes or its driver ends.
+ * Some drivers keep their frames until the link is back, so the wait can last
+ * that long. It lasts until the driver ends if the driver never settles its
+ * session (NET_ADAPTER_QUARANTINED). After a fault of the bridge no result comes
+ * and no frame leaves any more, so a waiting socket stays as it is.
+ *
+ * With nothing under way there is nothing to wait for, and the datagram is
+ * dropped. That happens when the adapter has no free slot or the neighbor cache
+ * is full. It also covers a place in the bridge that a failed cancel keeps: no
+ * datagram counts for it, so no socket waits for it.
  */
 
 #include "inet-private.h"
@@ -195,15 +218,14 @@ __SendDatagram(
         datagram->Port,
         payload,
         (uint32_t)count,
-        0,
         now
     );
     NetInetPublishAddresses(inet, record);
     return oserr;
 }
 
-// Holds a datagram in the send pipe until an in-flight send completes and
-// frees capacity. If the datagram was already held, keeps the existing state.
+// Holds a datagram in the send pipe until NetInetOnUdpRoom marks the socket
+// ready again. If the datagram was already held, keeps the existing state.
 static void
 __Hold(
     _In_ NetInet_t*               inet,
@@ -278,7 +300,8 @@ __SendOne(
 
     oserr = __SendDatagram(inet, record, &datagram, now);
     if (oserr == OS_EBUSY) {
-        if (record->Udp.SendsInFlight == 0) {
+        // Any datagram of UDP will do, since its end wakes every waiting socket.
+        if (NetUdpGetSendsInFlight(inet->Udp) == 0) {
             __Drop(inet, record, &datagram, NET_INET_SEND_DROP_NO_ROOM, oserr);
             return true;
         }
@@ -308,10 +331,6 @@ NetInetSendFromPipe(
     NetInetRecord_t* record = &inet->Records[slot];
     uint32_t         i;
 
-    // A bit of a socket that was released since it was set.
-    if (atomic_load_explicit(&record->State, memory_order_acquire) != NET_INET_RECORD_OPEN) {
-        return;
-    }
     if (!NetInetPipeIsUsable(inet, record, &record->Send)) {
         return;
     }
@@ -329,9 +348,8 @@ NetInetSendFromPipe(
 
 void
 NetInetOnSendCompleted(
-    _In_ void*    context,
-    _In_ uint64_t cookie,
-    _In_ oserr_t  status)
+    _In_ void*   context,
+    _In_ oserr_t status)
 {
     NetInetRecord_t* record = context;
     NetInet_t*       inet = record->Inet;
@@ -340,11 +358,22 @@ NetInetOnSendCompleted(
     if (status == OS_EOK) {
         inet->Stats.SendsCompleted++;
     } else {
-        // The client send call already returned, so store the failure for
-        // NetInetSocketTakeError.
         inet->Stats.SendsFailed++;
-        atomic_store(&record->LastError, status);
+        // The client send call already returned, so store the failure for
+        // NetInetSocketTakeError. A datagram that lost its place to a newer one
+        // while both waited for a neighbor is only counted. Nothing is wrong
+        // with the socket or its peer then.
+        if (status != OS_EBUSY) {
+            atomic_store(&record->LastError, status);
+        }
     }
+}
+
+void
+NetInetOnUdpRoom(
+    _In_ void* context)
+{
+    NetInet_t* inet = context;
 
     // Room in UDP is shared by every socket, so every waiting socket tries
     // again.

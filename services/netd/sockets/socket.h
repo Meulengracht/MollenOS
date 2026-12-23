@@ -78,7 +78,6 @@ typedef struct Socket {
     rb_leaf_t             Header;
     OSHandle_t            Handle;
     SocketReferences_t    References;
-    _Atomic(int)          PendingPackets;
     int                   DomainType;
     int                   Type;
     int                   Protocol;

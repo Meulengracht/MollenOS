@@ -8,6 +8,7 @@ include_directories (
 
 set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/ctt_netadapter_service_client.c
+    ${CMAKE_BINARY_DIR}/protocols/sys_netconfig_service_server.c
     ${CMAKE_BINARY_DIR}/protocols/sys_socket_service_server.c
 )
 set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
@@ -29,11 +30,9 @@ add_service_target(netd ""
     adapters/registry/client.c
     adapters/registry/transport.c
 
-    sockets/domains/bt.c
     sockets/domains/domains.c
     sockets/domains/internet.c
     sockets/domains/local.c
-    sockets/domains/unspec.c
     sockets/manager.c
     sockets/socket.c
 
@@ -48,15 +47,11 @@ add_service_target(netd ""
     stack/api/inet/inet.c
     stack/api/inet/receive.c
     stack/api/inet/send.c
-    stack/api/operations/endpoint.c
-    stack/api/operations/engine.c
-    stack/api/operations/operation.c
-    stack/api/operations/passes.c
+    stack/api/inet/stream.c
 
     stack/base/packet/builder.c
     stack/base/packet/checksum.c
     stack/base/packet/context.c
-    stack/base/packet/cursor.c
     stack/base/packet/frame.c
     stack/base/packet/metadata.c
     stack/base/packet/packet.c
@@ -79,6 +74,13 @@ add_service_target(netd ""
     stack/protocols/ipv4/arp.c
     stack/protocols/ipv4/icmp.c
     stack/protocols/ipv4/ipv4.c
+    stack/protocols/tcp/assembly.c
+    stack/protocols/tcp/congestion.c
+    stack/protocols/tcp/input.c
+    stack/protocols/tcp/options.c
+    stack/protocols/tcp/output.c
+    stack/protocols/tcp/tcp.c
+    stack/protocols/tcp/timer.c
     stack/protocols/transport/ports.c
     stack/protocols/udp/receive.c
     stack/protocols/udp/send.c
@@ -86,8 +88,8 @@ add_service_target(netd ""
 
     stack/routing/output/neighbor.c
     stack/routing/output/output.c
-    stack/routing/output/output-attempt.c
     stack/routing/output/output-select.c
+    stack/routing/output/output-send.c
     stack/routing/tables/address.c
     stack/routing/tables/interface.c
     stack/routing/tables/route.c
@@ -101,12 +103,15 @@ add_service_target(netd ""
 
     runtime/backend.c
     runtime/config.c
+    runtime/interfaces.c
+    runtime/latency.c
     runtime/protocols.c
     runtime/random.c
     runtime/runtime.c
     runtime/worker.c
 
     main.c
+    netconfig.c
 )
 add_dependencies(netd service_servers contract_clients)
 deploy_file_to_initrd(netd "services" netd.yaml)

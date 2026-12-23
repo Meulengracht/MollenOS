@@ -47,11 +47,18 @@ typedef struct NetIfconfigDhcpSlot {
     NetIfconfigDhcp_t*         Dhcp;
     uint32_t                   Slot;
     NetInterfaceRef_t          Interface;
+    // The hardware the interface stands for. The log names an interface by it.
+    uuid_t                     Device;
+    uint32_t                   Port;
     NetTimerRef_t              Timer;
     NetDhcpClient_t            Client;
     enum NetIfconfigLeaseState LeaseState;
     NetDhcpLease_t             InstalledLease;
     NetAddressRef_t            AddressRef;
+    // Earliest monotonic time in nanoseconds of the next log line about missing
+    // offers. Zero if none was logged since a server last gave or extended a
+    // lease.
+    uint64_t                   NextNoOfferLog;
 } NetIfconfigDhcpSlot_t;
 
 /**

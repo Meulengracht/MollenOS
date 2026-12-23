@@ -28,30 +28,27 @@
  * Sending.
  */
 
-// Appends the payload of a datagram to its frame, either from a sealed packet
-// or from caller memory spans during NetOutputSubmit.
+// Appends the payload of a datagram to its frame, either from the sealed packet
+// or from the memory spans of the caller.
 static oserr_t
 __WritePayload(
-    _In_    const NetUdpSend_t*          send,
-    _In_    NetPacketContext_t*          packets,
-    _In_    const NetOutputFrameInput_t* input,
-    _InOut_ NetFrame_t*                  frame)
+    _In_    const NetUdpPayload_t* payload,
+    _In_    NetPacketContext_t*    packets,
+    _In_    uint32_t               length,
+    _InOut_ NetFrame_t*            frame)
 {
     uint32_t i;
     oserr_t  oserr;
 
-    if (NetPacketRefIsValid(&input->Payload)) {
-        return NetFrameAppendPacket(packets, frame, &input->Payload, 0, input->SegmentLength - NET_UDP_HEADER_SIZE);
+    if (payload->Packet != NULL) {
+        return NetFrameAppendPacket(packets, frame, payload->Packet, 0, length);
     }
 
-    // Spans are valid only while NetOutputSubmit executes. They are cleared
-    // immediately afterward, so any unexpected late build appends zero bytes
-    // and is rejected by the engine's length check.
-    for (i = 0; i < send->SpanCount; i++) {
-        if (send->Spans[i].Length == 0) {
+    for (i = 0; i < payload->SpanCount; i++) {
+        if (payload->Spans[i].Length == 0) {
             continue;
         }
-        oserr = NetFrameAppend(frame, send->Spans[i].Data, send->Spans[i].Length);
+        oserr = NetFrameAppend(frame, payload->Spans[i].Data, payload->Spans[i].Length);
         if (oserr != OS_EOK) {
             return oserr;
         }
@@ -60,7 +57,7 @@ __WritePayload(
 }
 
 // Appends the UDP header and payload to a transmit frame. The checksum field
-// is preloaded with the folded pseudo-header sum for this attempt's source and
+// is preloaded with the folded pseudo-header sum for the chosen source and
 // destination, and the adapter (or netd in software) finishes the checksum. A
 // computed zero is stored as 0xFFFF (RFC 768). See NetOutputWriteSegment_t.
 static oserr_t
@@ -103,7 +100,7 @@ __WriteSegment(
         return oserr;
     }
 
-    oserr = __WritePayload(send, packets, input, frame);
+    oserr = __WritePayload(send->Payload, packets, input->SegmentLength - NET_UDP_HEADER_SIZE, frame);
     if (oserr != OS_EOK) {
         ERROR("NET-UDP: writing the payload of a datagram failed: %u", oserr);
         return oserr;
@@ -111,48 +108,36 @@ __WriteSegment(
     return OS_EOK;
 }
 
-// Copies caller payload spans into a sealed packet when the datagram must wait
-// in the output engine. See NetOutputStash_t. Releases the packet on failure.
-static oserr_t
-__StashSpans(
-    _In_  void*               context,
-    _In_  NetPacketContext_t* packets,
-    _Out_ NetPacketRef_t*     payloadOut)
+// The completion cookie of a datagram: the socket slot in the low half, and the
+// low 32 bits of the generation of the socket in the high half. A slot would
+// have to be used 2^32 times while one datagram is under way before an old
+// cookie could match a new socket.
+static uint64_t
+__MakeCookie(
+    _In_ const NetUdpSocketRef_t* ref)
 {
-    const NetUdpSend_t* send = context;
-    NetPacketRef_t      packet = NET_PACKET_REF_INVALID;
-    uint32_t            i;
-    oserr_t             oserr;
-
-    oserr = NetPacketCreate(packets, 0, &packet);
-    if (oserr != OS_EOK) {
-        // OS_EBUSY while the packet layer has no descriptor. The output
-        // engine logs the stash failure.
-        return oserr;
-    }
-    for (i = 0; i < send->SpanCount; i++) {
-        if (send->Spans[i].Length == 0) {
-            continue;
-        }
-        oserr = NetPacketAppendCopy(packets, &packet, send->Spans[i].Data, send->Spans[i].Length);
-        if (oserr != OS_EOK) {
-            NetPacketDiscard(packets, &packet, "NET-UDP", "a datagram that could not be kept");
-            return oserr;
-        }
-    }
-    oserr = NetPacketSeal(packets, &packet);
-    if (oserr != OS_EOK) {
-        ERROR("NET-UDP: sealing the copy of a datagram failed: %u", oserr);
-        NetPacketDiscard(packets, &packet, "NET-UDP", "a datagram that could not be kept");
-        return oserr;
-    }
-    *payloadOut = packet;
-    return OS_EOK;
+    return (ref->Generation << 32) | ref->Slot;
 }
 
-// Handles completion of a datagram accepted by the output engine. Cookie is
-// the send-record index. The engine invokes this exactly once per accepted
-// datagram. See NetOutputCompletion_t.
+// Finds the socket that a datagram was sent from, or NULL if it was closed
+// since. Its slot may have a new socket by now, which has another generation.
+static NetUdpSocket_t*
+__FindSender(
+    _In_ NetUdp_t* udp,
+    _In_ uint64_t  cookie)
+{
+    uint32_t slot = (uint32_t)cookie;
+    uint32_t generation = (uint32_t)(cookie >> 32);
+
+    if (!NetSlotTableIsUsed(&udp->Slots, slot) || (uint32_t)udp->Slots.Status[slot].Generation != generation) {
+        return NULL;
+    }
+    return &udp->Sockets[slot];
+}
+
+// Reports the end of a datagram that NetOutputSend took. It runs exactly once
+// for each of them, and it can run inside the send of another datagram. See
+// NetOutputPacketCompletion_t.
 static void
 __OnSendCompleted(
     _In_ void*    context,
@@ -160,27 +145,23 @@ __OnSendCompleted(
     _In_ oserr_t  status)
 {
     NetUdp_t*       udp = context;
-    NetUdpSend_t*   send = &udp->Sends[cookie];
-    uint32_t        slot = send->Socket;
-    uint64_t        callerCookie = send->Cookie;
-    NetUdpSocket_t* socket = &udp->Sockets[slot];
+    NetUdpSocket_t* socket = __FindSender(udp, cookie);
 
-    NetSlotFreeListPut(&udp->FreeSends, (uint32_t)cookie);
     udp->SendsInFlight--;
-    socket->SendsInFlight--;
     if (status == OS_EOK) {
         udp->Stats.SendsCompleted++;
     } else {
         udp->Stats.SendsFailed++;
     }
 
-    // Update counts before calling back so the handler may send or close.
-    if (socket->State == NET_UDP_SOCKET_OPEN) {
-        socket->Handlers.SendCompleted(socket->Handlers.Context, callerCookie, status);
-        return;
+    if (socket != NULL) {
+        socket->Handlers.SendCompleted(socket->Handlers.Context, status);
     }
-    if (socket->SendsInFlight == 0) {
-        NetUdpFreeSocket(udp, slot);
+
+    // A datagram of a closed socket held its place until now as well, so every
+    // end is reported.
+    if (udp->RoomFunction != NULL) {
+        udp->RoomFunction(udp->RoomContext);
     }
 }
 
@@ -244,31 +225,32 @@ __GetPayloadLength(
     return OS_EOK;
 }
 
-// Submits one datagram from a packet or caller spans to the output engine.
+// Sends one datagram from a packet or caller spans through the output engine,
+// which reads both only during this call. A datagram that waits for the link
+// address of its next hop is accepted like one that has left.
 // Interface pins egress to one interface when non-NULL; otherwise the output
-// engine chooses the interface.
+// engine chooses the interface. UnspecifiedSource is passed on to the output
+// engine, which checks if the datagram may leave from 0.0.0.0.
 static oserr_t
 __SendDatagram(
-    _In_     NetUdp_t*                udp,
-    _In_     const NetUdpSocketRef_t* ref,
-    _In_Opt_ const NetInterfaceRef_t* interface,
-    _In_     const NetAddress_t*      destination,
-    _In_     uint16_t                 port,
-    _In_     const NetUdpPayload_t*   payload,
-    _In_     uint64_t                 cookie,
-    _In_     uint64_t                 now)
+    _In_     NetUdp_t*                       udp,
+    _In_     const NetUdpSocketRef_t*        ref,
+    _In_Opt_ const NetInterfaceRef_t*        interface,
+    _In_     enum NetOutputUnspecifiedSource unspecifiedSource,
+    _In_     const NetAddress_t*             destination,
+    _In_     uint16_t                        port,
+    _In_     const NetUdpPayload_t*          payload,
+    _In_     uint64_t                        now)
 {
     static const NetAddress_t wildcard = { .Family = NET_FAMILY_IPV4 };
-    NetOutputRequest_t        request;
-    NetOutputRef_t            requestRef;
+    NetOutputPacket_t         packet;
     NetPortEntry_t            entry;
     const NetPortEntry_t*     bound = NULL;
     NetUdpSocket_t*           socket;
-    NetUdpSend_t*             send;
+    NetUdpSend_t              send;
     NetAddress_t              target;
     uint16_t                  targetPort;
     uint32_t                  length;
-    uint32_t                  index;
     oserr_t                   oserr;
 
     if (udp->State != NET_UDP_STATE_RUNNING) {
@@ -309,60 +291,44 @@ __SendDatagram(
         }
     }
 
-    if (!NetSlotFreeListTake(&udp->FreeSends, &index)) {
-        udp->Stats.SendsRefused++;
-        return OS_EBUSY;
-    }
-    send = &udp->Sends[index];
-    send->Socket = ref->Slot;
-    send->SourcePort = entry.Tuple.LocalPort;
-    send->DestinationPort = targetPort;
-    send->Cookie = cookie;
-    send->Spans = payload->Spans;
-    send->SpanCount = payload->SpanCount;
+    send.SourcePort = entry.Tuple.LocalPort;
+    send.DestinationPort = targetPort;
+    send.Payload = payload;
 
     // A socket with a specific local address always sends from that address.
-    // Span-based sends pass NULL for the packet and supply __StashSpans so the
-    // engine copies the payload if the datagram must wait.
-    memset(&request, 0, sizeof(request));
-    request.Target.Destination = target;
-    request.Target.HasSource = !NetAddressIsUnspecified(&entry.Tuple.LocalAddress);
-    request.Target.Source = entry.Tuple.LocalAddress;
+    memset(&packet, 0, sizeof(packet));
+    packet.Target.Destination = target;
+    packet.Target.HasSource = !NetAddressIsUnspecified(&entry.Tuple.LocalAddress);
+    packet.Target.Source = entry.Tuple.LocalAddress;
+    packet.Target.UnspecifiedSource = unspecifiedSource;
     // Every send follows the SO_BROADCAST setting of the socket, and the output
     // engine rejects a broadcast that it does not allow with OS_EPERMISSIONS
     // (EACCES). A pinned interface only limits the routes the engine may use.
-    request.Target.Broadcast = NetUdpGetBroadcastPermission(socket);
+    packet.Target.Broadcast = NetUdpGetBroadcastPermission(socket);
     if (interface != NULL) {
-        request.Target.HasInterface = true;
-        request.Target.Interface = *interface;
+        packet.Target.HasInterface = true;
+        packet.Target.Interface = *interface;
     }
-    request.Protocol = NET_IP_PROTOCOL_UDP;
-    request.Ip.HopLimit = udp->Config.HopLimit;
-    request.WriteSegment = __WriteSegment;
-    request.WriteSegmentContext = send;
-    request.SegmentLength = NET_UDP_HEADER_SIZE + length;
-    request.Stash = payload->Packet == NULL ? __StashSpans : NULL;
-    request.Account = udp->Config.Account;
-    request.Completion = __OnSendCompleted;
-    request.CompletionContext = udp;
-    request.Cookie = index;
+    packet.Protocol = NET_IP_PROTOCOL_UDP;
+    packet.Ip.HopLimit = udp->Config.HopLimit;
+    packet.WriteSegment = __WriteSegment;
+    packet.WriteSegmentContext = &send;
+    packet.SegmentLength = NET_UDP_HEADER_SIZE + length;
+    packet.Sender = NET_FRAME_SENDER_UDP;
+    packet.Completion.Function = __OnSendCompleted;
+    packet.Completion.Context = udp;
+    packet.Completion.Cookie = __MakeCookie(ref);
 
-    oserr = NetOutputSubmit(udp->Services.Output, &request, payload->Packet, now, &requestRef);
-
-    // The engine never reads caller spans after NetOutputSubmit returns.
-    send->Spans = NULL;
-    send->SpanCount = 0;
-    if (oserr != OS_EOK) {
-        // The output engine does not invoke the completion callback for a
-        // rejected request, so free the send record immediately.
-        NetSlotFreeListPut(&udp->FreeSends, index);
+    oserr = NetOutputSend(udp->Services.Output, &packet, now);
+    if (oserr != OS_EOK && oserr != OS_EINPROGRESS) {
+        // Nothing was kept, and no completion follows.
         udp->Stats.SendsRefused++;
         return oserr;
     }
 
-    // The output engine calls __OnSendCompleted asynchronously exactly once
-    // for every accepted request.
-    socket->SendsInFlight++;
+    // The completion of this datagram comes later. The send may have run the
+    // completion of an older one, whose place it took. That one was counted by
+    // its own send, so the count never passes zero.
     udp->SendsInFlight++;
     udp->Stats.SendsAccepted++;
     return OS_EOK;
@@ -375,30 +341,38 @@ NetUdpSocketSend(
     _In_    const NetAddress_t*      destination,
     _In_    uint16_t                 port,
     _InOut_ NetPacketRef_t*          payload,
-    _In_    uint64_t                 cookie,
     _In_    uint64_t                 now)
 {
     NetUdpPayload_t datagram = { .Packet = payload };
+    oserr_t         oserr;
 
     if (udp == NULL || ref == NULL || payload == NULL || !NetPacketRefIsValid(payload)) {
         return OS_EINVALPARAMS;
     }
-    return __SendDatagram(udp, ref, NULL, destination, port, &datagram, cookie, now);
+    oserr = __SendDatagram(udp, ref, NULL, NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK, destination, port, &datagram,
+                           now);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    // The frame has its own copy of the bytes.
+    NetUdpReleasePacket(udp, payload, "the payload of a sent datagram");
+    return OS_EOK;
 }
 
-// Validates payload spans and submits the datagram. See NetUdpSocketSendBytes
+// Validates payload spans and sends the datagram. See NetUdpSocketSendBytes
 // and NetUdpSocketSendBytesOn.
 static oserr_t
 __SendBytes(
-    _In_     NetUdp_t*                udp,
-    _In_     const NetUdpSocketRef_t* ref,
-    _In_Opt_ const NetInterfaceRef_t* interface,
-    _In_     const NetAddress_t*      destination,
-    _In_     uint16_t                 port,
-    _In_     const NetUdpSpan_t*      spans,
-    _In_     uint32_t                 spanCount,
-    _In_     uint64_t                 cookie,
-    _In_     uint64_t                 now)
+    _In_     NetUdp_t*                       udp,
+    _In_     const NetUdpSocketRef_t*        ref,
+    _In_Opt_ const NetInterfaceRef_t*        interface,
+    _In_     enum NetOutputUnspecifiedSource unspecifiedSource,
+    _In_     const NetAddress_t*             destination,
+    _In_     uint16_t                        port,
+    _In_     const NetUdpSpan_t*             spans,
+    _In_     uint32_t                        spanCount,
+    _In_     uint64_t                        now)
 {
     NetUdpPayload_t datagram = { .Spans = spans, .SpanCount = spanCount };
     uint32_t       length = 0;
@@ -418,7 +392,7 @@ __SendBytes(
         }
         length += spans[i].Length;
     }
-    return __SendDatagram(udp, ref, interface, destination, port, &datagram, cookie, now);
+    return __SendDatagram(udp, ref, interface, unspecifiedSource, destination, port, &datagram, now);
 }
 
 oserr_t
@@ -429,27 +403,27 @@ NetUdpSocketSendBytes(
     _In_ uint16_t                 port,
     _In_ const NetUdpSpan_t*      spans,
     _In_ uint32_t                 spanCount,
-    _In_ uint64_t                 cookie,
     _In_ uint64_t                 now)
 {
-    return __SendBytes(udp, ref, NULL, destination, port, spans, spanCount, cookie, now);
+    return __SendBytes(udp, ref, NULL, NET_OUTPUT_UNSPECIFIED_SOURCE_FALLBACK, destination, port, spans, spanCount,
+                       now);
 }
 
 oserr_t
 NetUdpSocketSendBytesOn(
-    _In_ NetUdp_t*                udp,
-    _In_ const NetUdpSocketRef_t* ref,
-    _In_ const NetInterfaceRef_t* interface,
-    _In_ const NetAddress_t*      destination,
-    _In_ uint16_t                 port,
-    _In_ const NetUdpSpan_t*      spans,
-    _In_ uint32_t                 spanCount,
-    _In_ uint64_t                 cookie,
-    _In_ uint64_t                 now)
+    _In_ NetUdp_t*                       udp,
+    _In_ const NetUdpSocketRef_t*        ref,
+    _In_ const NetInterfaceRef_t*        interface,
+    _In_ enum NetOutputUnspecifiedSource unspecifiedSource,
+    _In_ const NetAddress_t*             destination,
+    _In_ uint16_t                        port,
+    _In_ const NetUdpSpan_t*             spans,
+    _In_ uint32_t                        spanCount,
+    _In_ uint64_t                        now)
 {
     if (interface == NULL || !NetInterfaceRefIsValid(interface)) {
         return OS_EINVALPARAMS;
     }
-    return __SendBytes(udp, ref, interface, destination, port, spans, spanCount, cookie, now);
+    return __SendBytes(udp, ref, interface, unspecifiedSource, destination, port, spans, spanCount, now);
 }
 

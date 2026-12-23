@@ -34,7 +34,10 @@ enum NetIfconfigState {
 };
 
 /**
- * @brief Per-interface policy record stored by interface slot.
+ * @brief Per-interface policy record stored by interface slot. Interface is set
+ * for every Ethernet interface, also when its setup failed and Mode is
+ * NET_IFCONFIG_MODE_NONE. It can be stale then, since the slot of such an
+ * interface is not cleared when the interface is removed.
  */
 typedef struct NetIfconfigSlot {
     enum NetIfconfigMode Mode;
@@ -94,6 +97,10 @@ __OnAdded(
         memset(slot, 0, sizeof(*slot));
     }
 
+    // The reference is kept before anything can fail, so an interface whose
+    // setup failed is still listed (NetIfconfigNextInterface).
+    slot->Interface = entry->Self;
+
     oserr = NetControlSetAdminState(ifconfig->Control, &entry->Self, true);
     if (oserr != OS_EOK) {
         ERROR("NET-IFCONFIG: setting device %u port %u up failed: %u",
@@ -109,7 +116,6 @@ __OnAdded(
     }
 
     slot->Mode = NET_IFCONFIG_MODE_DHCP;
-    slot->Interface = entry->Self;
 }
 
 /**
@@ -286,6 +292,58 @@ NetIfconfigGetInterface(
         }
     }
     return OS_EOK;
+}
+
+oserr_t
+NetIfconfigNextInterface(
+    _In_  NetIfconfig_t*          ifconfig,
+    _In_  uint32_t                afterZone,
+    _Out_ NetInterface_t*         interfaceOut,
+    _Out_ NetIfconfigInterface_t* configOut)
+{
+    const NetIfconfigSlot_t* found = NULL;
+    NetInterface_t           entry;
+    uint32_t                 i;
+    oserr_t                  oserr;
+
+    if (ifconfig == NULL || interfaceOut == NULL || configOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    for (i = 0; i < ifconfig->MaxInterfaces; i++) {
+        const NetIfconfigSlot_t* slot = &ifconfig->Slots[i];
+
+        if (!NetInterfaceRefIsValid(&slot->Interface)) {
+            continue;
+        }
+        oserr = NetControlGetInterface(ifconfig->Control, &slot->Interface, &entry);
+        if (oserr == OS_ENOENT) {
+            // The interface was removed (see NetIfconfigSlot_t).
+            continue;
+        }
+        if (oserr != OS_EOK) {
+            ERROR("NET-IFCONFIG: reading the interface of slot %u failed: %u", i, oserr);
+            return oserr;
+        }
+        if (entry.ZoneId > afterZone && (found == NULL || entry.ZoneId < interfaceOut->ZoneId)) {
+            found = slot;
+            *interfaceOut = entry;
+        }
+    }
+    if (found == NULL) {
+        return OS_ENOENT;
+    }
+
+    memset(configOut, 0, sizeof(*configOut));
+    if (found->Mode == NET_IFCONFIG_MODE_NONE) {
+        return OS_EOK;
+    }
+    oserr = NetIfconfigGetInterface(ifconfig, &found->Interface, configOut);
+    if (oserr != OS_EOK) {
+        ERROR("NET-IFCONFIG: reading the configuration of device %u port %u failed: %u",
+              interfaceOut->Config.Device, interfaceOut->Config.Port, oserr);
+    }
+    return oserr;
 }
 
 void

@@ -103,7 +103,7 @@ typedef struct NetModule {
     // Called at once when an interface changes.
     void                 (*OnInterfaceEvent)(void* context, uint64_t now, const NetInterfaceEvent_t* event);
     // For a module that has work of its own, which other threads can add at
-    // any time, such as the socket operation engine. The module fills in
+    // any time, such as the Internet socket layer. The module fills in
     // Context, HasWork and RunOne like any work source (see util/scheduler.h),
     // or leaves both functions NULL. The stack reads nothing else of it. The
     // pass gives the modules one slot, and the modules that have work take
@@ -113,8 +113,9 @@ typedef struct NetModule {
     // Called once at the end of every pass of the worker that ran at least one
     // work item, after the last one, in the order the modules were added. It
     // is for work that is best done once for all items of a pass, such as
-    // telling a socket about all the datagrams it received in the pass. It
-    // must not add work that the pass would have to run.
+    // telling a socket about all the datagrams it received in the pass. TCP
+    // sends its acknowledgments here, once per connection for all segments of
+    // the pass. OnPassEnd must not add work that the pass would have to run.
     void                 (*OnPassEnd)(void* context, uint64_t now);
     // Called once, when the shutdown of the stack starts. The module must
     // refuse new work from then on, cancel its waits and release the packets
@@ -147,7 +148,9 @@ typedef struct NetModuleServices {
     // the message that linkFrame names. It is for protocols that are not
     // carried in IP, such as ARP. The stack writes the frame straight into a
     // transmit slot of the adapter and copies the message, so nothing of the
-    // caller is kept. OS_EBUSY means the adapter has no room now. OS_ENOENT
+    // caller is kept. packetClass must be NET_PACKET_CLASS_CONTROL. A data frame
+    // needs a sender and is refused with OS_EINVALPARAMS.
+    // OS_EBUSY means the adapter has no room now. OS_ENOENT
     // and OS_ENOTCONNECTED mean the binding is gone or cannot send. Nothing
     // was sent on any failure. The module is not told the transmit result.
     oserr_t              (*SendLinkFrame)(void* context, const NetBindingRef_t* binding,

@@ -39,7 +39,8 @@ NetPacketResolve(
 
     packet = &context->Packets[ref->Slot];
     if (packet->Generation != ref->Generation ||
-        (packet->State != NET_PACKET_BUILDING && packet->State != NET_PACKET_SEALED)) {
+        (packet->State != NET_PACKET_BUILDING && packet->State != NET_PACKET_FRAME_OPEN &&
+         packet->State != NET_PACKET_SEALED)) {
         return OS_ENOENT;
     }
     *packetOut = packet;

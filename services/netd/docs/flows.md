@@ -148,6 +148,14 @@ Link-down leaves the administrative run state separate, but prevents new TX
 build/submit operations. It does not prove that outstanding descriptors completed
 or that their storage can be freed.
 
+The registry can match an event to a session only after it has applied the open
+reply, and it handles the events of a poll before the reply. A `link_changed` that
+follows the open reply directly can therefore be dropped. That is only logged
+at trace level. netd asks once for the link with `get_link` when the session
+reaches `RUNNING`, so it learns that change. Later it asks only after a drain that recovered from lost
+events. If a single `link_changed` is lost and no completion with it, the link
+stays wrong until the next change or the next such drain.
+
 Source: [client.c](../adapters/registry/client.c), [session.c](../adapters/session/session.c).
 
 ## Create and connect local sockets

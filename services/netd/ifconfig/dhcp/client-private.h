@@ -18,7 +18,7 @@
  * Private types and helpers shared by the pure DHCP client core files:
  *
  *   client.c   state machine, retransmission timers and reply handling
- *   lease.c    validating ACK fields and computing lease timestamps
+ *   lease.c    validating OFFER and ACK fields and computing lease timestamps
  *   message.c  wire format: writing DISCOVER/REQUEST and reading reply bytes
  *
  * Code outside the client core uses client.h and never this header.
@@ -91,7 +91,8 @@ typedef struct NetDhcpOutgoing {
  * @brief The values of one received reply that the client uses. An address
  * that the reply did not carry has the family NET_FAMILY_NONE, and a time
  * that it did not carry is zero. Zero is never a valid lease time, T1 or T2
- * from a server.
+ * from a server. A router, DNS, T1 or T2 option of a wrong size counts as not
+ * carried, since a lease can do without them.
  */
 typedef struct NetDhcpReply {
     enum NetDhcpMessageType Type;
@@ -112,16 +113,18 @@ typedef struct NetDhcpReply {
 } NetDhcpReply_t;
 
 /**
- * @brief Returns true if address is a unicast, non-loopback IPv4 address
- * usable on a host.
- */
-bool
-NetDhcpIsHostAddress(
-    _In_ const NetAddress_t* address);
-
-/**
- * @brief Converts a DHCP reply into a validated lease and calculates its
- * absolute renewal, rebinding and expiry times.
+ * @brief Makes a lease from an OFFER or an ACK (lease.c). The address, the
+ * server, the lease time and the subnet mask must be usable. A router that no
+ * host can have is left out of the lease (see NetDhcpLease_t.IgnoredRouter),
+ * and T1 and T2 that do not fit the lease are replaced by their defaults.
+ *
+ * @param reply    The reply of the server.
+ * @param start    When the REQUEST was sent, in monotonic nanoseconds. The
+ *                 times of the lease count from here. For an OFFER, which is
+ *                 only checked, any time will do.
+ * @param leaseOut Receives the lease on success.
+ * @return OS_EOK, or OS_EPROTOCOL for an unusable reply (see
+ *         NET_DHCP_DROP_UNUSABLE).
  */
 oserr_t
 NetDhcpMakeLease(

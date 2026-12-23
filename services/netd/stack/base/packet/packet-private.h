@@ -23,10 +23,11 @@
  *   builder.c   building packets
  *   metadata.c  class, state, origin, layers and checksum results
  *   storage.c   storage pools and the return of external storage
- *   cursor.c, checksum.c   reading and summing the bytes of a packet
+ *   checksum.c  summing the bytes of a packet
+ *   frame.c     frames, also those that are written into a packet block
  *
- * Code outside the packet layer must use packet.h, storage.h and cursor.h and
- * never include this file. Host tests include it to inspect state and to place
+ * Code outside the packet layer must use packet.h and storage.h and never
+ * include this file. Host tests include it to inspect state and to place
  * generations and counts near their limits.
  *
  * Every operation that can fail follows the same order. First it validates its
@@ -47,6 +48,10 @@
 enum NetPacketState {
     NET_PACKET_FREE = 0,
     NET_PACKET_BUILDING,
+    // A frame is being written into the only block of the packet (see
+    // NetFrameOpenPacket). The packet has one empty slice until
+    // NetFrameSealPacket, and the builder functions refuse it.
+    NET_PACKET_FRAME_OPEN,
     NET_PACKET_SEALED,
     // The generation was used up. The descriptor is never reused.
     NET_PACKET_RETIRED

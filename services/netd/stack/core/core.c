@@ -77,25 +77,11 @@ NetCoreWakeWorker(
 }
 
 /**
- * The path of an output frame to the bridge and of its result back.
+ * The path of an output frame to the bridge.
  */
 
-// Gets the transmit result of a frame of the output engine and hands it to
-// the engine, which decides whether the request is finished or tries again.
-// See NetBridgeTxResultFunction_t.
-static void
-__OnOutputFrameSent(
-    _In_ void*    context,
-    _In_ uint64_t cookie,
-    _In_ oserr_t  status)
-{
-    NetCore_t* core = context;
-    NetOutputOnTransmitted(core->Output, cookie, status, NetCoreReadClock(core));
-}
-
-// The three frame functions of the output engine. They hand its frames to
-// the bridge, and the commit names the function above as the place the result
-// goes. See NetOutputBeginFrame_t, NetOutputCommitFrame_t and
+// The three frame functions of the output engine. They hand its frames to the
+// bridge. See NetOutputBeginFrame_t, NetOutputCommitPacket_t and
 // NetOutputAbortFrame_t. The link frames of protocol modules reach the bridge
 // through modules.c.
 static oserr_t
@@ -103,23 +89,28 @@ __OutputBeginFrame(
     _In_  void*                  context,
     _In_  const NetBindingRef_t* binding,
     _In_  enum NetPacketClass    packetClass,
+    _In_  enum NetFrameSender    sender,
     _Out_ NetFrame_t*            frameOut)
 {
     NetCore_t* core = context;
-    return NetBridgeTxBegin(core->Bridge, binding, packetClass, frameOut);
+    return NetBridgeTxBegin(core->Bridge, binding, packetClass, sender, frameOut);
 }
 
+// Hands a frame of NetOutputSend to the bridge, together with the completion of
+// its packet. The bridge runs the completion with the transmit result. A frame
+// that it refuses ends here, its completion stays with the output engine, and
+// the engine gets the error. See NetOutputCommitPacket_t.
 static oserr_t
-__OutputCommitFrame(
-    _In_    void*       context,
-    _InOut_ NetFrame_t* frame,
-    _In_    uint64_t    cookie)
+__OutputCommitPacket(
+    _In_    void*                              context,
+    _InOut_ NetFrame_t*                        frame,
+    _In_    const NetOutputPacketCompletion_t* packetCompletion)
 {
     NetCore_t*              core = context;
     NetBridgeTxCompletion_t completion = {
-        .Function = __OnOutputFrameSent,
-        .Context = core,
-        .Cookie = cookie
+        .Function = packetCompletion->Function,
+        .Context = packetCompletion->Context,
+        .Cookie = packetCompletion->Cookie
     };
     return NetBridgeTxCommit(core->Bridge, frame, &completion);
 }
@@ -134,10 +125,10 @@ __OutputAbortFrame(
 }
 
 // Tells if the stack holds nothing right now: no record in the bridge, no
-// request in the output engine, no packet or storage block in the packet
-// layer, and no command waiting. Packets that a protocol module still holds
-// count too, since they may be read. This says nothing about the submit gate,
-// so another thread can still add a command afterwards.
+// packet or storage block in the packet layer, and no command waiting. Packets
+// that a protocol module still holds count too, since they may be read. This
+// says nothing about the submit gate, so another thread can still add a command
+// afterwards.
 static bool
 __HoldsNothing(
     _In_ NetCore_t* core)
@@ -154,7 +145,6 @@ __HoldsNothing(
 
     NetPacketGetStats(core->Packets, &stats);
     return NetBridgeIsIdle(core->Bridge) &&
-           NetOutputIsIdle(core->Output) &&
            !NetCommandQueueHasPending(&core->Commands) &&
            stats.PacketsInUse == 0 &&
            stats.InternalBlocksInUse == 0 &&
@@ -195,12 +185,7 @@ __Teardown(
 
     NetCommandQueueDestroy(&core->Commands);
     NetTimerQueueDestroy(core->Timers);
-    if (core->Output != NULL) {
-        oserr = NetOutputDestroy(core->Output);
-        if (oserr != OS_EOK) {
-            ERROR("NET-CORE: the output engine still holds requests at teardown: %u", oserr);
-        }
-    }
+    NetOutputDestroy(core->Output);
     NetAddressTableDestroy(core->Addresses);
     NetRouteTableDestroy(core->Routes);
     NetInterfaceTableDestroy(core->Interfaces);
@@ -286,20 +271,21 @@ __CreateBridge(
     return OS_EOK;
 }
 
-// Creates the IP output engine. The stack supplies its frame functions,
-// which begin, commit and abort a frame in the bridge. The neighbor and IP modules set their own
-// functions on the engine when they are added.
+// Creates the IP output engine. The stack supplies its frame functions, which
+// begin, commit and abort a frame in the bridge. The IP modules set the builder
+// and the neighbor cache of their address family when they are added.
 static oserr_t
 __CreateOutputEngine(
     _In_ NetCore_t* core)
 {
-    NetOutputConfig_t outputConfig = core->Config.Output;
-    oserr_t           oserr;
+    const NetOutputConfig_t outputConfig = {
+        .BeginFrame = __OutputBeginFrame,
+        .CommitPacket = __OutputCommitPacket,
+        .AbortFrame = __OutputAbortFrame,
+        .FrameContext = core
+    };
+    oserr_t                 oserr;
 
-    outputConfig.BeginFrame = __OutputBeginFrame;
-    outputConfig.CommitFrame = __OutputCommitFrame;
-    outputConfig.AbortFrame = __OutputAbortFrame;
-    outputConfig.FrameContext = core;
     oserr = NetOutputCreate(
         core->Interfaces,
         core->Routes,
@@ -543,8 +529,9 @@ NetCoreShutdown(
 
     // The output engine and the protocol modules stop taking new work and give
     // up what they hold. This happens once, on the first call. The engine goes
-    // first, so the modules still get the end of every request they submitted.
-    // The modules report when they are done through IsIdle.
+    // first, so no module sends a packet while it gives up its own. The modules
+    // still get the end of every packet that they sent, and report when they are
+    // done through IsIdle.
     if (core->State == NET_CORE_RUNNING) {
         core->State = NET_CORE_SHUTTING_DOWN;
         NetOutputQuiesce(core->Output);

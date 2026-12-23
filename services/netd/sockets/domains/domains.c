@@ -32,10 +32,8 @@ typedef struct SocketDomain {
 } SocketDomain_t;
 
 // Supported domains
-extern oserr_t DomainUnspecCreate(SocketDomain_t**);
 extern oserr_t DomainLocalCreate(SocketDomain_t**);
 extern oserr_t DomainInternetCreate(int, SocketDomain_t**);
-extern oserr_t DomainBluetoothCreate(SocketDomain_t**);
 
 oserr_t
 DomainCreate(
@@ -43,9 +41,6 @@ DomainCreate(
     _In_ SocketDomain_t** DomainOut)
 {
     switch (DomainType) {
-        case AF_UNSPEC: {
-            return DomainUnspecCreate(DomainOut);
-        } break;
         case AF_LOCAL: {
             return DomainLocalCreate(DomainOut);
         } break;
@@ -53,8 +48,10 @@ DomainCreate(
         case AF_INET6: {
             return DomainInternetCreate(DomainType, DomainOut);
         } break;
+        case AF_UNSPEC:
         case AF_BLUETOOTH: {
-            return DomainBluetoothCreate(DomainOut);
+            // Known address families without an implementation.
+            return OS_ENOTSUPPORTED;
         } break;
         
         default:
@@ -93,16 +90,6 @@ DomainUpdateAddress(
         return OS_EINVALPARAMS;
     }
     return socket->Domain->Ops.Bind(message, socket, address);
-}
-
-void
-DomainFreeAddress(
-    _In_ Socket_t* Socket)
-{
-    if (!Socket->Domain) {
-        return;
-    }
-    Socket->Domain->Ops.AddressFree(Socket);
 }
 
 oserr_t
@@ -157,16 +144,6 @@ DomainSend(
         return OS_EINVALPARAMS;
     }
     return Socket->Domain->Ops.Send(Socket);
-}
-
-oserr_t
-DomainReceive(
-    _In_ Socket_t* Socket)
-{
-    if (!Socket->Domain) {
-        return OS_EINVALPARAMS;
-    }
-    return Socket->Domain->Ops.Receive(Socket);
 }
 
 oserr_t

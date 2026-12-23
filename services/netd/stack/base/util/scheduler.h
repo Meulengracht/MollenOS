@@ -28,8 +28,13 @@
  * rest. A pass is made of rounds that run at most one item of each ready
  * source, in the order of the list. The first round is exempt from the budget
  * and gives every ready source one item. Further rounds run only while the
- * budget allows, so the whole pass stays within its item and time limits, plus
- * at most one item per source.
+ * budget allows. The item limit is checked before every item, so only the first
+ * round can go over it, by at most one item per source. The time limit is
+ * checked before every further round, and a round that has started runs to its
+ * end, so a pass can go over its time limit by at most one round.
+ *
+ * The clock is read once per round, because a read is a system call. All
+ * callbacks of a round get the same time, which can be as old as the round.
  */
 
 #ifndef __NETD_UTIL_SCHEDULER_H__
@@ -51,18 +56,19 @@
  */
 typedef struct NetSchedulerSource {
     void*    Context;
-    // Tells if an item can run at time now.
+    // Tells if an item can run at time now, the time at which the round started.
     bool     (*HasWork)(void* context, uint64_t now);
-    // Processes one item. Only called after HasWork returned true.
+    // Processes one item. Only called after HasWork returned true, with the
+    // same time.
     void     (*RunOne)(void* context, uint64_t now);
     // Optional. Gives the time at which the source will have work although it
     // has none now, or NET_TIME_NONE.
     uint64_t (*NextDeadline)(void* context);
     // The largest number of items of this source that one pass may run.
     uint32_t Quota;
-    // Makes a pass stop as soon as NextDeadline of this source comes due, so
-    // its work is not held back by the rest of a long pass. It is meant for
-    // timers and needs NextDeadline.
+    // Makes a pass start no further round once NextDeadline of this source has
+    // come due, so its work is not held back by the rest of a long pass. It is
+    // meant for timers and needs NextDeadline.
     bool     DeadlineEndsPass;
 } NetSchedulerSource_t;
 
@@ -78,7 +84,8 @@ typedef struct NetSchedulerConfig {
     void*                ClockContext;
     uint64_t             (*Now)(void* context);
     // MaxItems and MaxPassNanoseconds limit one pass. They stop further
-    // rounds, but the first round still gives every ready source one item.
+    // rounds, but the first round still gives every ready source one item. The
+    // time is only checked between rounds.
     uint32_t             MaxItems;
     uint64_t             MaxPassNanoseconds;
 } NetSchedulerConfig_t;
