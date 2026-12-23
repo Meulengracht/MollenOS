@@ -189,6 +189,7 @@ XhciRun(
         _In_ XhciController_t* controller)
 {
     reg32_t command;
+    reg32_t moderation;
     int     fault;
 
     TRACE("XhciRun()");
@@ -205,6 +206,16 @@ XhciRun(
             controller->EventRingDeviceAddress | XHCI_INTERRUPTER_ERDP_BUSY);
     WRITE_VOLATILE_LOW_HIGH(controller->InterrupterRegisters->EventRingSegmentTableBaseAddress,
             controller->ErstDeviceAddress);
+
+    // Without this write the interrupt rate is whatever the controller
+    // starts with. The value it had is logged, as it differs between
+    // controllers and tells how late completions came before.
+    moderation = READ_VOLATILE(controller->InterrupterRegisters->Moderation);
+    WRITE_VOLATILE(controller->InterrupterRegisters->Moderation,
+            XHCI_INTERRUPTER_MODERATION_INTERVAL(XHCI_MODERATION_INTERVAL_250NS));
+    DEBUG("XHCI %u: interrupt moderation set to %u units of 250 ns, it was %u",
+          controller->Base.Device->Id, XHCI_MODERATION_INTERVAL_250NS,
+          XHCI_INTERRUPTER_MODERATION_INTERVAL(moderation));
     WRITE_VOLATILE(controller->InterrupterRegisters->Management, XHCI_INTERRUPTER_MANAGEMENT_ENABLE);
 
     command = READ_VOLATILE(controller->OpRegisters->UsbCommand);

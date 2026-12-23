@@ -132,14 +132,35 @@ PACKED_ATYPESTRUCT(volatile, XhciPortRegisters, {
 #define XHCI_PORT_STATUS_SPEED(n)        (((n) >> 10) & 0xF)
 #define XHCI_PORT_STATUS_CONNECT_CHANGE  (1 << 17)
 #define XHCI_PORT_STATUS_ENABLE_CHANGE   (1 << 18)
+#define XHCI_PORT_STATUS_WARM_RESET_CHANGE (1 << 19)
 #define XHCI_PORT_STATUS_RESET_CHANGE    (1 << 21)
 #define XHCI_PORT_STATUS_LINK_CHANGE     (1 << 22)
 #define XHCI_PORT_STATUS_CONFIG_ERROR    (1 << 23)
 #define XHCI_PORT_STATUS_CHANGE_BITS     (XHCI_PORT_STATUS_CONNECT_CHANGE | \
                                           XHCI_PORT_STATUS_ENABLE_CHANGE | \
+                                          XHCI_PORT_STATUS_WARM_RESET_CHANGE | \
                                           XHCI_PORT_STATUS_RESET_CHANGE | \
                                           XHCI_PORT_STATUS_LINK_CHANGE | \
                                           XHCI_PORT_STATUS_CONFIG_ERROR)
+
+// The state of the link of a port (PLS, bits 5 to 8). Only a USB 3 port can
+// be in the two states named here: Inactive, where the link has failed, and
+// Compliance Mode, a test mode a link can fall into. A reset over the link
+// (Port Reset) does not end them. Only a warm reset does, which sets the
+// link up from the start. The values are the ones of Linux (XDEV_INACTIVE
+// and XDEV_COMP_MODE in drivers/usb/host/xhci-port.h).
+#define XHCI_PORT_STATUS_LINK_STATE(n)   (((n) >> 5) & 0xF)
+#define XHCI_PORT_LINK_INACTIVE          6
+#define XHCI_PORT_LINK_COMPLIANCE        10
+
+// Warm Port Reset (WPR). Writing a 1 starts a warm reset of a USB 3 port.
+// The bit always reads as 0. Port Reset shows the reset while it runs, and
+// the warm reset change is set when it is done. Linux: PORT_WR.
+#define XHCI_PORT_STATUS_WARM_RESET      (1U << 31)
+
+// The time a warm reset gets before the driver first looks at the port, in
+// milliseconds. Linux waits as long (HUB_BH_RESET_TIME).
+#define XHCI_PORT_WARM_RESET_FIRST_WAIT_MS 50
 
 // State bits to write back unchanged when PORTSC is written. Port Reset (PR)
 // is not one of them: it is write-one-to-set, and writing back a 1 read while
@@ -176,6 +197,15 @@ PACKED_ATYPESTRUCT(volatile, XhciInterrupterRegisters, {
 
 #define XHCI_INTERRUPTER_MANAGEMENT_PENDING  (1 << 0)
 #define XHCI_INTERRUPTER_MANAGEMENT_ENABLE   (1 << 1)
+
+// Interrupter Moderation register (xHCI 5.5.2.2). Bits 15:0 hold the
+// shortest time between two interrupts in units of 250 ns, bits 31:16 a
+// down counter that the controller runs itself.
+// The driver asks for 40 microseconds, the value Linux uses
+// (xhci->imod_interval = 40000 ns): completions that fall into one interval
+// share one interrupt, and none is reported more than 40 microseconds late.
+#define XHCI_INTERRUPTER_MODERATION_INTERVAL(n) ((n) & 0xFFFF)
+#define XHCI_MODERATION_INTERVAL_250NS          160
 #define XHCI_INTERRUPTER_ERDP_BUSY           (1 << 3)
 
 PACKED_TYPESTRUCT(XhciTransferRequestBlock, {
@@ -233,6 +263,11 @@ typedef XhciTransferRequestBlock_t XhciTrb_t;
 #define XHCI_TRB_COMPLETION_CONTEXT_STATE_ERROR  19
 #define XHCI_TRB_COMPLETION_COMMAND_RING_STOPPED 24
 #define XHCI_TRB_COMPLETION_COMMAND_ABORTED      25
+// Transfer events that a Stop Endpoint command causes for the transfer the
+// controller was working on (xHCI 4.6.9). They do not end that transfer.
+#define XHCI_TRB_COMPLETION_STOPPED                26
+#define XHCI_TRB_COMPLETION_STOPPED_LENGTH_INVALID 27
+#define XHCI_TRB_COMPLETION_STOPPED_SHORT_PACKET   28
 #define XHCI_TRB_SLOT_ID(n)              (((n) >> 24) & 0xFF)
 #define XHCI_TRB_ENDPOINT_ID(n)          (((n) >> 16) & 0x1F)
 #define XHCI_TRB_ADDRESS_BSR             (1 << 9)
@@ -586,6 +621,18 @@ enum XhciControllerState {
  * Base holds the common USB manager state used by the transaction manager and
  * scheduler APIs.
  */
+// Whether a transfer tells the controller about itself at once. During a
+// batch of transfers (HCITransferBatchBegin) the doorbell write is held back
+// and made once at the end.
+enum XhciDoorbellMode {
+    // Every submitted transfer writes the doorbell of its endpoint.
+    XHCI_DOORBELL_WRITE_AT_ONCE,
+    // A batch is open and no transfer of it has been submitted yet.
+    XHCI_DOORBELL_HELD,
+    // A batch is open and the doorbell below is owed.
+    XHCI_DOORBELL_HELD_AND_OWED
+};
+
 typedef struct XhciController {
     UsbManagerController_t   Base;
     DeviceIo_t               RegisterIo;
@@ -650,6 +697,13 @@ typedef struct XhciController {
      * empty at the last tick. */
     uint16_t      CommandWatchIndex;
     unsigned int  CommandWatchTicks;
+
+    /* The doorbell write that a batch of transfers holds back: the slot and
+     * the Device Context Index of the endpoint. Only valid in
+     * XHCI_DOORBELL_HELD_AND_OWED. */
+    enum XhciDoorbellMode DoorbellMode;
+    uint8_t               OwedDoorbellSlot;
+    uint8_t               OwedDoorbellTarget;
 
     struct DMABuffer*           EventRingDMA;
     uint64_t                    EventRingDeviceAddress;

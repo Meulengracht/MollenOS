@@ -200,7 +200,9 @@ __BuildTransferElements(
     enum TransferElementType      ackType = TRANSFERELEMENT_TYPE_IN;
     uint32_t                      remaining = length;
     uint32_t                      segmentIndex = 0;
-    uint64_t                      offset = 0;
+    // A slot of a pipe starts inside its mapping. Every other transfer
+    // starts at the first byte, as its mapping covers exactly its bytes.
+    uint64_t                      offset = transfer->Dma.MappingOffset;
     uint64_t                      address;
     uint32_t                      chunk;
     int                           count = 0;
@@ -210,7 +212,7 @@ __BuildTransferElements(
             return OS_EINVALPARAMS;
         }
         remaining -= sizeof(usb_packet_t);
-        offset = sizeof(usb_packet_t);
+        offset += sizeof(usb_packet_t);
         if (elements != NULL) {
             elements[count].Type = TRANSFERELEMENT_TYPE_SETUP;
             elements[count].Length = sizeof(usb_packet_t);
@@ -400,6 +402,77 @@ XhciTransferCompleteSoftware(
     UsbManagerQueueTransferWork(&controller->Base, transfer);
 }
 
+static void
+__WriteDoorbell(
+    _In_ XhciController_t* controller,
+    _In_ uint8_t           slotId,
+    _In_ uint8_t           target)
+{
+    // The TRBs must be in memory before the controller is told to read them.
+    dma_mb();
+    WRITE_VOLATILE(controller->Doorbells[slotId], target);
+}
+
+// Tells the controller that an endpoint has new TRBs. Inside a batch
+// (HCITransferBatchBegin) the write is held back, so the transfers of one
+// endpoint share one write. A transfer for another endpoint than the one
+// that is owed sends the owed write first.
+static void
+__RingDoorbell(
+    _In_ XhciController_t* controller,
+    _In_ uint8_t           slotId,
+    _In_ uint8_t           target)
+{
+    if (controller->DoorbellMode == XHCI_DOORBELL_WRITE_AT_ONCE) {
+        __WriteDoorbell(controller, slotId, target);
+        return;
+    }
+
+    if (controller->DoorbellMode == XHCI_DOORBELL_HELD_AND_OWED &&
+        (controller->OwedDoorbellSlot != slotId || controller->OwedDoorbellTarget != target)) {
+        __WriteDoorbell(controller, controller->OwedDoorbellSlot, controller->OwedDoorbellTarget);
+    }
+    controller->DoorbellMode       = XHCI_DOORBELL_HELD_AND_OWED;
+    controller->OwedDoorbellSlot   = slotId;
+    controller->OwedDoorbellTarget = target;
+}
+
+void
+HCITransferBatchBegin(
+    _In_ UsbManagerController_t* controllerBase)
+{
+    XhciController_t* controller = (XhciController_t*)controllerBase;
+
+    if (controller->DoorbellMode == XHCI_DOORBELL_WRITE_AT_ONCE) {
+        controller->DoorbellMode = XHCI_DOORBELL_HELD;
+    }
+}
+
+void
+HCITransferBatchEnd(
+    _In_ UsbManagerController_t* controllerBase)
+{
+    XhciController_t* controller = (XhciController_t*)controllerBase;
+
+    if (controller->DoorbellMode == XHCI_DOORBELL_HELD_AND_OWED) {
+        __WriteDoorbell(controller, controller->OwedDoorbellSlot, controller->OwedDoorbellTarget);
+    }
+    controller->DoorbellMode = XHCI_DOORBELL_WRITE_AT_ONCE;
+}
+
+oserr_t
+HCIPipeSlotLimit(
+    _In_  UsbManagerController_t* controller,
+    _Out_ uint32_t*               slotLimitOut)
+{
+    _CRT_UNUSED(controller);
+
+    // A slot of a pipe lies within one memory page and takes one TRB. One
+    // entry of the ring is its link TRB.
+    *slotLimitOut = XHCI_RING_TRB_COUNT - 1;
+    return OS_EOK;
+}
+
 oserr_t
 XhciTransferSubmit(
     _In_ XhciController_t*     controller,
@@ -427,7 +500,7 @@ XhciTransferSubmit(
     if (!transfer->Dma.DeviceOwned) {
         status = DMABeginTransfer(
             transfer->Dma.Mapping,
-            0,
+            transfer->Dma.MappingOffset,
             transfer->Dma.Length,
             SHMWaitNonBlocking,
             NULL
@@ -465,8 +538,7 @@ XhciTransferSubmit(
     }
 
     endpoint->CurrentTd = transfer->RootElement;
-    dma_mb();
-    WRITE_VOLATILE(controller->Doorbells[endpoint->SlotId], endpoint->DeviceContextIndex);
+    __RingDoorbell(controller, endpoint->SlotId, endpoint->DeviceContextIndex);
     return OS_EOK;
 }
 
@@ -500,6 +572,16 @@ XhciTransferHandleEvent(
     }
     endpoint = device->Endpoints[endpointId];
     if (endpoint == NULL || address < endpoint->TransferRing.DeviceBase) {
+        return false;
+    }
+
+    // A Stop Endpoint command makes the controller report the transfer it
+    // was working on with one of the three stopped codes. That transfer has
+    // not ended and the endpoint is not halted: the command that stopped it
+    // goes on to rebuild the ring, which queues the transfer again or
+    // returns it as cancelled.
+    if (code == XHCI_TRB_COMPLETION_STOPPED || code == XHCI_TRB_COMPLETION_STOPPED_LENGTH_INVALID ||
+        code == XHCI_TRB_COMPLETION_STOPPED_SHORT_PACKET) {
         return false;
     }
 

@@ -679,3 +679,29 @@ HCITransferQueueIsochronous(
     __DispatchTransfer(controller, transfer);
     return OS_EOK;
 }
+
+// This driver has no pipes: open_pipe answers OS_ENOTSUPPORTED.
+oserr_t
+HCIPipeSlotLimit(
+    _In_  UsbManagerController_t* controller,
+    _Out_ uint32_t*               slotLimitOut)
+{
+    _CRT_UNUSED(controller);
+    *slotLimitOut = 0;
+    return OS_ENOTSUPPORTED;
+}
+
+// Batches only exist for pipes, so there is nothing to hold back here.
+void
+HCITransferBatchBegin(
+    _In_ UsbManagerController_t* controller)
+{
+    _CRT_UNUSED(controller);
+}
+
+void
+HCITransferBatchEnd(
+    _In_ UsbManagerController_t* controller)
+{
+    _CRT_UNUSED(controller);
+}

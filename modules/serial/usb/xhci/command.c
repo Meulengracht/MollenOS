@@ -863,7 +863,8 @@ XhciEndpointCancelTransfer(
 {
     XhciTransferMarkCancelled(controller, transfer);
 
-    if (endpoint->State == XHCI_ENDPOINT_STOP_PENDING ||
+    if (endpoint->State == XHCI_ENDPOINT_RESET_PENDING ||
+        endpoint->State == XHCI_ENDPOINT_STOP_PENDING ||
         endpoint->State == XHCI_ENDPOINT_DEQUEUE_PENDING ||
         endpoint->State == XHCI_ENDPOINT_REBUILD_PENDING ||
         endpoint->State == XHCI_ENDPOINT_RETIRE_PENDING ||
@@ -874,6 +875,13 @@ XhciEndpointCancelTransfer(
         return OS_EOK;
     }
 
+    // A halted endpoint refuses Stop Endpoint (Context State Error). Reset
+    // Endpoint takes it to the stopped state as well, and the same Set TR
+    // Dequeue Pointer and rebuild follow. A client cancels on a halted
+    // endpoint when it takes back the transfers that waited behind a stall.
+    if (endpoint->State == XHCI_ENDPOINT_HALTED) {
+        return __SubmitResetEndpoint(controller, endpoint);
+    }
     return __SubmitStopEndpoint(controller, endpoint);
 }
 
@@ -972,6 +980,12 @@ __BuildEndpointContext(
             maxBurst = transfer->TData.Periodic.Bandwith;
         }
         esitPayload = (uint32_t)transfer->MaxPacketSize * (transfer->TData.Periodic.Bandwith + 1);
+    } else if (transfer->Type == USBTRANSFER_TYPE_BULK && transfer->Speed >= USBSPEED_SUPER) {
+        // A SuperSpeed bulk endpoint may move several packets in one burst.
+        // The count comes from the endpoint companion descriptor, which only
+        // the client of a pipe passes on. Linux sets the same field
+        // (xhci_get_endpoint_max_burst).
+        maxBurst = transfer->MaxBurst;
     }
 
     epContext[0] = XHCI_EP_CONTEXT_INTERVAL(
