@@ -18,6 +18,7 @@ add_library(usb-common STATIC
     transfer/transfer.c
     transfer/dma.c
     transfer/bounce.c
+    transfer/pipe.c
 )
 add_dependencies(usb-common contract_servers)
 target_link_libraries(usb-common PUBLIC gracht libds libddk c librt)

@@ -116,6 +116,7 @@ UsbManagerCreateController(
     controller->Device = device;
     controller->Kind = kind;
     list_construct(&controller->TransactionList);
+    list_construct(&controller->Pipes);
     list_construct(&controller->ReadyTransfers);
     list_construct(&controller->WaitingTransfers);
     hashtable_construct(
@@ -297,6 +298,8 @@ __CheckController(
     if (controller->State.Phase == USB_CONTROLLER_READY) {
         controller->State.OperationsInFlight++;
         HciTimerCallback(controller);
+        // A results event of a pipe that could not be sent is tried again here.
+        UsbPipesSendResults(controller);
         controller->State.OperationsInFlight--;
     }
 }
@@ -454,6 +457,10 @@ void ctt_usbhost_device_detach_invocation(
         return;
     }
 
+    // The pipes of the device take no more requests from here on, and their
+    // slots come back to their client with OS_ENOENT.
+    UsbPipesDeviceDetached(controller, &address);
+
     err = HCIDeviceDetach(controller, &address);
     ctt_usbhost_device_detach_response(message, err);
 }
@@ -521,6 +528,15 @@ UsbManagerClearTransfers(
         transfer = controller->TransactionList.head->value;
         if (transfer->Submitting) {
             return;
+        }
+
+        // A slot of a pipe takes its whole pipe with it, which removes every
+        // slot of that pipe from the list.
+        if (transfer->Pipe != NULL) {
+            if (UsbPipeDestroyForTransfer(controller, transfer) != OS_EOK) {
+                return;
+            }
+            continue;
         }
 
         transfer->ResultCode = USBTRANSFERCODE_CANCELLED;
@@ -618,6 +634,12 @@ __ProcessCleanup(
                 transfer
         );
         transfer->RootElement = NULL;
+    }
+
+    // A slot of a pipe goes back to its pipe and keeps its transfer record.
+    if (transfer->Pipe != NULL) {
+        UsbPipeTransferRetired(transfer);
+        return ITERATOR_CONTINUE;
     }
 
     // A partially completed transfer may have been queued again. Only remove
@@ -915,6 +937,14 @@ __CheckTransfer(
     }
 
     transfer->RootElement = NULL;
+
+    // A slot of a pipe goes back to its pipe with its result and keeps its
+    // transfer record for the next request.
+    if (transfer->Pipe != NULL) {
+        UsbPipeTransferEnded(transfer);
+        return ITERATOR_CONTINUE;
+    }
+
     if (__FinalizeTransfer(transfer) == OS_EOK) {
         return ITERATOR_REMOVE;
     }
@@ -1022,7 +1052,11 @@ UsbManagerProcessTransfers(
         UsbManagerIterateTransfers(controller, __ProcessTransfer, NULL);
         __QueueWaitingTransfers(controller);
     }
-    
+
+    // The transfers of pipes that ended in this pass leave in one event per
+    // pipe.
+    UsbPipesSendResults(controller);
+
     controller->State.OperationsInFlight--;
     controller->State.ProcessingTransfers = false;
 }

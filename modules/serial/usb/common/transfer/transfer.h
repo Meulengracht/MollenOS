@@ -28,6 +28,7 @@
 #include <ds/list.h>
 
 #include "bounce.h"
+#include "pipe.h"
 
 #define __XPAGE(_a) ((_a) & ~((uintptr_t)0xFFF))
 #define __XPAGEOFFSET(_a) ((_a) & 0xFFF)
@@ -135,6 +136,15 @@ typedef struct UsbManagerTransfer {
     int                          ChainLength;
     bool                         Submitting; // An RPC is using this transfer across a yielding call.
 
+    // Set when the transfer is one slot of a pipe (pipe.h), NULL for every
+    // other transfer. A slot transfer is kept between its uses. The manager
+    // hands its end to the pipe and never answers or destroys it.
+    struct UsbManagerPipe*              Pipe;
+    uint32_t                     PipeSlot;
+    // bMaxBurst of a SuperSpeed bulk endpoint, for the endpoint setup. 0 when
+    // the client gave none.
+    uint8_t                      MaxBurst;
+
     // HCI descriptors kept between periodic submissions.
     // HCITransferFinalize releases them when the transfer is cancelled.
     struct UsbTransferWork  Work;
@@ -180,6 +190,9 @@ typedef struct UsbManagerTransfer {
         uint32_t                         SegmentCount;
         size_t                           BufferOffset;
         uint32_t                         BufferLength;
+        // First byte of this submission inside Mapping. Only a slot of a
+        // pipe uses a part of its mapping, so this is 0 for other transfers.
+        uint32_t                         MappingOffset;
         uint32_t                         Length;
         size_t                           Completed;
         uint32_t                         ReleaseEpoch;

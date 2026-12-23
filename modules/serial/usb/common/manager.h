@@ -72,6 +72,9 @@ typedef struct UsbManagerController {
     DeviceIo_t*         IoBase;
     UsbScheduler_t*     Scheduler;
 
+    // The open pipes of the controller (transfer/pipe.h).
+    list_t       Pipes;
+
     hashtable_t  Endpoints;
     list_t       TransactionList;
     list_t       ReadyTransfers;

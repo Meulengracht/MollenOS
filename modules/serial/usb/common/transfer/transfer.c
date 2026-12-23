@@ -331,7 +331,9 @@ void ctt_usbhost_reset_periodic_invocation(struct gracht_message* message, const
     if (controller != NULL) {
         foreach(node, &controller->TransactionList) {
             UsbManagerTransfer_t* itr = (UsbManagerTransfer_t*)node->value;
-            if (itr->DeferredMessage[0].client == message->client &&
+            // A slot of a pipe has no transfer ID and is only reached
+            // through its pipe.
+            if (itr->Pipe == NULL && itr->DeferredMessage[0].client == message->client &&
                 itr->ID == transferId) {
                 transfer = itr;
                 break;
@@ -376,7 +378,9 @@ void ctt_usbhost_dequeue_invocation(struct gracht_message* message, const uuid_t
     if (controller) {
         foreach(node, &controller->TransactionList) {
             UsbManagerTransfer_t* itr = (UsbManagerTransfer_t*)node->value;
-            if (itr->DeferredMessage[0].client == message->client &&
+            // A slot of a pipe has no transfer ID and is only reached
+            // through its pipe.
+            if (itr->Pipe == NULL && itr->DeferredMessage[0].client == message->client &&
                 itr->ID == transferId) {
                 transfer = itr;
                 break;

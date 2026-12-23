@@ -190,6 +190,41 @@ HCITransferDequeue(
     _In_ UsbManagerTransfer_t* transfer);
 
 /**
+ * @brief Tells whether the driver has pipes (transfer/pipe.h), and how many
+ * transfers of one slot each an endpoint can hold at once.
+ *
+ * @param controller   The controller the pipe would belong to.
+ * @param slotLimitOut Receives the number of slots.
+ * @return OS_EOK, or OS_ENOTSUPPORTED in a driver without pipes.
+ */
+extern oserr_t
+HCIPipeSlotLimit(
+    _In_  UsbManagerController_t* controller,
+    _Out_ uint32_t*               slotLimitOut);
+
+/**
+ * @brief Starts a batch of HCITransferQueue calls. Until HCITransferBatchEnd
+ * the driver may hold back the step that tells the controller about new
+ * transfers, which is the doorbell write on xHCI, and do it once for all of
+ * them. A driver without such a step does nothing here.
+ *
+ * @param controller The controller of the transfers.
+ */
+extern void
+HCITransferBatchBegin(
+    _In_ UsbManagerController_t* controller);
+
+/**
+ * @brief Ends the batch that HCITransferBatchBegin started, and tells the
+ * controller about the transfers queued in it.
+ *
+ * @param controller The controller of the transfers.
+ */
+extern void
+HCITransferBatchEnd(
+    _In_ UsbManagerController_t* controller);
+
+/**
  * @brief Configure a USB hub and wait for completion.
  *
  * @param controller The controller managing the hub.
