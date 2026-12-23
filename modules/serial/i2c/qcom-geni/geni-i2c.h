@@ -17,13 +17,16 @@
  * Qualcomm GENI I2C driver (stage N5 of docs/acpi-input-design.md): the
  * controller record and the functions the module's files call on each other.
  * controller.c starts and stops controllers and runs transfers. engine.c
- * does the register work, interrupt.c the fast handler. service.c answers
- * the I2C contract (contracts/i2c.gr), timing.c gives the bus speed.
+ * does the register work, interrupt.c the fast handler, and timing.c gives the
+ * bus speed. The shared I2C library (modules/serial/i2c/common) answers the
+ * I2C contract (contracts/i2c.gr) and lets one transfer at a time through to a
+ * controller.
  *
  * Locking: one module lock protects the controller list and these fields of
- * every controller: State, EngineState, Bus, Activities, Waiting,
- * WaitingCallers, EventDescriptor, Logged, Engine and the event work of
- * Interrupt (GeniInterruptTakeEvents). No job holds the lock while it waits for
+ * every controller: State, EngineState, Activities, EventDescriptor, Logged,
+ * Engine and the event work of Interrupt (GeniInterruptTakeEvents). Contract
+ * belongs to the I2C library and its lock, which may be taken while this one
+ * is held, never the other way round. No job holds the lock while it waits for
  * another process, as the answers of deviced reach the module through its
  * event loop, which takes the lock for every interrupt event. Three jobs
  * write a controller without the lock, each while it is the only job that
@@ -36,7 +39,8 @@
  *   registers, while State is GENI_CONTROLLER_RELEASING.
  * Each of them counts as an activity until it is done, except the teardown
  * job, which waits until every activity has ended before it starts. Waits on
- * Changed let go of the lock.
+ * Changed let go of the lock. A transfer holds the lock but for its waits. The
+ * I2C library counts it, and the teardown waits for the library as well.
  */
 
 #ifndef __GENI_I2C_H__
@@ -46,6 +50,8 @@
 #include <ds/list.h>
 #include <os/osdefs.h>
 #include <os/usched/cond.h>
+
+#include <i2c-controller.h>
 
 #include "engine.h"
 #include "interrupt.h"
@@ -117,14 +123,6 @@ enum GeniTeardownState {
     GENI_TEARDOWN_RUNNING
 };
 
-/**
- * @brief Whether a transfer holds the bus of a controller.
- */
-enum GeniBusState {
-    GENI_BUS_FREE,
-    GENI_BUS_BUSY
-};
-
 // Lines of a controller that are logged once, as bits of
 // GeniController_t.Logged. Each of them could repeat with every transfer.
 #define GENI_LOGGED_FAILED_TRANSFER  0x01U
@@ -136,26 +134,17 @@ enum GeniBusState {
 #define GENI_LOGGED_WAIT             0x40U
 #define GENI_LOGGED_RESTORE          0x80U
 
-// How many transfers may wait for the bus of one controller, and how many of
-// them may come from one caller. The transfer that holds the bus is not one
-// of them. See contracts/i2c.gr.
-#define GENI_WAITING_LIMIT      8U
-#define GENI_WAITING_PER_CALLER 4U
-
 /**
  * @brief One I2C controller. Header is keyed by the deviced device ID. Path is
  * the ACPI path for the log. Registers is the mapped range that
  * Engine.Registers points to. Timing is the SCL timing from timing.c.
- * Activities counts the jobs that use the controller: the start, the
- * transfers inside the driver and the interrupt setup job. Waiting counts the
- * transfers that wait for the bus. The first Waiting entries of
- * WaitingCallers hold the caller of each of them, in no order.
- * EventDescriptor is the interrupt's event
- * descriptor for the event work, or -1. Teardown says whether a job tears the
- * controller down. TeardownPass marks the controllers
- * GeniControllersReleaseAll has tried. Changed is signaled whenever the
- * state, the bus, a message or an activity changes. Logged holds
- * GENI_LOGGED_* bits.
+ * Contract is the controller's record in the shared I2C library. Activities
+ * counts the jobs that use the controller, besides the transfers: the start,
+ * a wait for the start and the interrupt setup job. EventDescriptor is the
+ * interrupt's event descriptor for the event work, or -1. Teardown says whether
+ * a job tears the controller down. TeardownPass marks the controllers
+ * GeniControllersReleaseAll has tried. Changed is signaled whenever the state,
+ * a message or an activity changes. Logged holds GENI_LOGGED_* bits.
  */
 typedef struct GeniController {
     element_t                Header;
@@ -164,10 +153,8 @@ typedef struct GeniController {
     enum GeniControllerState State;
     enum GeniResourceStep    Resources;
     enum GeniEngineState     EngineState;
-    enum GeniBusState        Bus;
+    I2CController_t          Contract;
     uint32_t                 Activities;
-    uint32_t                 Waiting;
-    uint64_t                 WaitingCallers[GENI_WAITING_LIMIT];
     int                      EventDescriptor;
     enum GeniTeardownState   Teardown;
     uint32_t                 TeardownPass;
@@ -178,25 +165,6 @@ typedef struct GeniController {
     GeniInterrupt_t          Interrupt;
     struct usched_cnd        Changed;
 } GeniController_t;
-
-/**
- * @brief One transaction: a write, a read, or a write followed by a read
- * with a repeated START. The caller fills Caller, Address, the data pointers
- * and the lengths. Caller is the principal of the process that sent the
- * call, or 0 when its message carried no credentials. The driver fills
- * Result, Written and Read.
- */
-typedef struct GeniTransfer {
-    uint64_t               Caller;
-    uint32_t               Address;
-    const uint8_t*         WriteData;
-    uint32_t               WriteLength;
-    uint8_t*               ReadData;
-    uint32_t               ReadLength;
-    enum GeniMessageResult Result;
-    uint32_t               Written;
-    uint32_t               Read;
-} GeniTransfer_t;
 
 /**
  * @brief Set up the module lock. Call once, before anything else.
@@ -241,32 +209,6 @@ __EXTERN void
 GeniControllersReleaseAll(void);
 
 /**
- * @brief Run one transaction on a controller. Waits a bounded time while
- * another transfer holds the bus. The first transfer of a controller reads
- * its identity, sets it up and turns on its interrupt.
- * @param deviceId Device of the controller.
- * @param transfer The transaction. Lengths must be within the contract's
- *                 limits, with at least one message.
- * @return OS_EOK when the transaction ran to its end on the bus
- *         (transfer->Result says how it ended). OS_ENOENT for a device the
- *         driver does not serve. OS_EBUSY when GENI_WAITING_LIMIT transfers
- *         wait for the bus, or GENI_WAITING_PER_CALLER of transfer->Caller,
- *         or the bus stayed busy past the wait limit.
- *         OS_ENOTSUPPORTED for a refused engine. OS_EDEVFAULT for an engine
- *         whose setup or interrupt failed, or that did not stop a command.
- *         OS_ETIMEOUT while the bus has not answered the interrupt setup.
- *         OS_ECANCELLED when the controller stops before the transaction
- *         ended (Written and Read tell what reached the bus). The error of a
- *         register write that started a command, or OS_EUNKNOWN when the
- *         clock can't be read. Every path answers within the time limits of
- *         controller.c.
- */
-__EXTERN oserr_t
-GeniControllerTransfer(
-    _In_    uuid_t          deviceId,
-    _InOut_ GeniTransfer_t* transfer);
-
-/**
  * @brief Handle an I/O set event if it belongs to a controller's interrupt.
  * @param descriptor Descriptor of the event.
  * @return OS_EOK when it belongs to a controller, OS_ENOENT when it is not
@@ -306,12 +248,5 @@ GeniTimingQuery(
     _In_  uuid_t        deviceId,
     _In_  const char*   path,
     _Out_ GeniTiming_t* timing);
-
-/**
- * @brief Register the I2C contract with the module's IPC server.
- * @return OS_EOK, or OS_EUNKNOWN when gracht refused the protocol.
- */
-__EXTERN oserr_t
-GeniServiceRegister(void);
 
 #endif //!__GENI_I2C_H__

@@ -15,10 +15,10 @@ add_module_target(qcom-geni-i2c "" ${GENERATED_SOURCES}
     engine.c
     interrupt.c
     main.c
-    service.c
     timing.c
 )
 add_dependencies(qcom-geni-i2c contract_servers service_clients)
 target_include_directories(qcom-geni-i2c PRIVATE ${CMAKE_BINARY_DIR}/protocols)
+target_link_libraries(qcom-geni-i2c PRIVATE i2c-common)
 
 deploy_file_to_initrd(qcom-geni-i2c "modules" qcom-geni-i2c.yaml)

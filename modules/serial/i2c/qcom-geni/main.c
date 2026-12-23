@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Qualcomm GENI I2C module: the module entry points and the driver contract
- * handlers that deviced calls. Controllers are in controller.c, the I2C
- * contract in service.c.
+ * handlers that deviced calls. Controllers are in controller.c. The shared I2C
+ * library (modules/serial/i2c/common) serves the I2C contract.
  */
 
 #include <ddk/devices/device.h>
@@ -48,7 +48,7 @@ OnLoad(void)
         ERROR("geni-i2c: registering the driver protocol failed: %i", result);
         return OS_EUNKNOWN;
     }
-    return GeniServiceRegister();
+    return I2CServiceRegister("geni-i2c");
 }
 
 void

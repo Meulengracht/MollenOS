@@ -38,8 +38,9 @@
  * refused for good. Otherwise the engine is set up, and a job of its own
  * turns on the interrupt through the bus.
  *
- * Teardown: stop the transfers and wait, a bounded time, for every job that
- * uses the controller, then turn the engine's events off. Then, without the
+ * Teardown: take the controller from the shared I2C library, which waits for
+ * the transfers, and wait for every other job that uses the controller, all
+ * within one time limit. Then turn the engine's events off. Then, without the
  * module lock, give the resources back in the opposite order of the start:
  * let deviced go of the controller kind, remove the interrupt and put back
  * the registers the driver changed, unmap, DeviceStop.
@@ -78,13 +79,6 @@
 // How long a transfer waits for the bus to answer the interrupt setup of the
 // first transfer.
 #define __CONNECT_LIMIT_US 2000000U
-
-// How long a transfer waits for another transfer to free the bus. How many
-// may wait at once is in geni-i2c.h (GENI_WAITING_LIMIT). A transfer that
-// holds the bus ends within its limits (the interrupt setup, its messages, a
-// cancel and an abort), so the longest answer is this wait plus the longest
-// transfer. See contracts/i2c.gr.
-#define __BUS_WAIT_LIMIT_US 4000000U
 
 // How long the teardown and the protocol answer wait for the jobs that use a
 // controller. Transfers end within about 5 s. The start and the interrupt
@@ -437,10 +431,22 @@ __ActivityName(
     return "a transfer";
 }
 
+// The job that the teardown waited for may still write the record, so the
+// record is kept as it is. A later teardown waits again. g_lock must be held.
+static oserr_t
+__KeepBusyController(
+    _In_ const GeniController_t* controller)
+{
+    ERROR("geni-i2c: %s: teardown waited %u ms for %s, the controller is kept with its resources",
+          controller->Path, __TEARDOWN_LIMIT_US / 1000U, __ActivityName(controller));
+    return OS_ETIMEOUT;
+}
+
 // Stops the transfers and waits for every job that uses the controller, at
 // most __TEARDOWN_LIMIT_US. A running transfer sees the state, stops its
-// command and leaves. A transfer that waits for the interrupt setup leaves
-// at once. Then the engine's events go off. g_lock must be held.
+// command and leaves. A transfer that waits for the bus or for the interrupt
+// setup leaves at once. Then the engine's events go off. g_lock must be held,
+// and is let go while the shared I2C library waits for the transfers.
 static oserr_t
 __StopActivities(
     _InOut_ GeniController_t* controller)
@@ -456,13 +462,17 @@ __StopActivities(
         return status;
     }
 
+    // A running transfer takes g_lock.
+    usched_mtx_unlock(&g_lock);
+    status = I2CControllerRemove(&controller->Contract, &deadline);
+    usched_mtx_lock(&g_lock);
+    if (status != OS_EOK) {
+        return __KeepBusyController(controller);
+    }
+
     while (controller->Activities != 0) {
         if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Activities != 0) {
-            // The job may still write the record, so it is kept as it is. A
-            // later teardown waits again.
-            ERROR("geni-i2c: %s: teardown waited %u ms for %s, the controller is kept with its resources",
-                  controller->Path, __TEARDOWN_LIMIT_US / 1000U, __ActivityName(controller));
-            return OS_ETIMEOUT;
+            return __KeepBusyController(controller);
         }
     }
 
@@ -820,8 +830,7 @@ __ReadIdentity(
 
 // Brings the engine up at the first transfer: reads its identity, sets it up
 // and starts the job that turns on its interrupt, then waits for that job.
-// Later transfers only wait for the job, or see the engine's state. The
-// caller holds the bus.
+// Later transfers only wait for the job, or see the engine's state.
 static oserr_t
 __BringUpEngine(
     _InOut_ GeniController_t* controller)
@@ -866,193 +875,110 @@ __BringUpEngine(
     return __WaitConnected(controller);
 }
 
-// Sets the counts of a message into the transfer. Bytes in the transmit FIFO
-// are not on the bus yet, so only two write counts are known: all of them
-// after success, and what the engine reports after a NACK on data. A read
-// counts the bytes that came out of the receive FIFO.
-static void
+// Counts the bytes a message moved. Bytes in the transmit FIFO are not on the
+// bus yet, so only two write counts are known: all of them after success, and
+// what the engine reports after a NACK on data. A read counts the bytes that
+// came out of the receive FIFO.
+static uint32_t
 __CountMessage(
-    _InOut_ GeniTransfer_t*      transfer,
-    _In_    const GeniMessage_t* message)
+    _In_ const GeniMessage_t* message)
 {
     if (message->Kind == GENI_MESSAGE_READ) {
-        transfer->Read = message->Moved;
-        return;
+        return message->Moved;
     }
 
-    transfer->Written = 0;
     if (message->Result == GENI_RESULT_SUCCESS && message->State == GENI_MESSAGE_FINISHED) {
-        transfer->Written = message->Moved;
-    } else if (message->Result == GENI_RESULT_DATA_NACK) {
-        transfer->Written = message->BusLength < message->Length ? message->BusLength : message->Length;
+        return message->Moved;
+    }
+    if (message->Result == GENI_RESULT_DATA_NACK) {
+        return message->BusLength < message->Length ? message->BusLength : message->Length;
+    }
+    return 0;
+}
+
+static enum ctt_i2c_status
+__ToContractStatus(
+    _In_ enum GeniMessageResult result)
+{
+    switch (result) {
+        case GENI_RESULT_SUCCESS: return CTT_I2C_STATUS_SUCCESS;
+        case GENI_RESULT_ADDRESS_NACK: return CTT_I2C_STATUS_ADDRESS_NACK;
+        case GENI_RESULT_DATA_NACK: return CTT_I2C_STATUS_DATA_NACK;
+        case GENI_RESULT_TIMEOUT: return CTT_I2C_STATUS_TIMEOUT;
+        case GENI_RESULT_ARBITRATION_LOST: return CTT_I2C_STATUS_ARBITRATION_LOST;
+        default: return CTT_I2C_STATUS_BUS_ERROR;
     }
 }
 
-// Runs the messages of a transfer in order. The read follows the write with
-// a repeated START, as the write keeps the bus. A failed message ends the
-// transfer. A stop of the controller that comes after the write still starts
-// the read: the write ended without a STOP, and only a command ends the
-// transaction on the bus. __WaitMessage sees the stop at once, and the cancel
-// of the read sends the STOP. The caller holds the bus.
+// Runs the messages of a transfer in order. Each one but the last keeps the
+// bus, so the next follows with a repeated START. A failed message ends the
+// transfer. A stop of the controller that comes between two messages still
+// starts the next one: the bus is held without a STOP, and only a command ends
+// the transaction on it. __WaitMessage sees the stop at once, and the cancel
+// of that message sends the STOP.
 static oserr_t
 __RunTransfer(
     _InOut_ GeniController_t* controller,
-    _InOut_ GeniTransfer_t*   transfer)
+    _InOut_ I2CTransfer_t*    transfer)
 {
-    GeniMessage_t messages[2];
-    uint32_t      count = 0;
-    uint32_t      i;
-    oserr_t       status = OS_EOK;
+    GeniMessage_t          messages[CTT_I2C_LIMIT_MESSAGES];
+    enum GeniMessageResult result = GENI_RESULT_SUCCESS;
+    uint32_t               address = 0;
+    uint32_t               i;
+    oserr_t                status = OS_EOK;
 
     memset(messages, 0, sizeof(messages));
-    if (transfer->WriteLength != 0) {
-        messages[count].Kind = GENI_MESSAGE_WRITE;
-        messages[count].Source = transfer->WriteData;
-        messages[count++].Length = transfer->WriteLength;
+    for (i = 0; i < transfer->Count; i++) {
+        messages[i].Kind = transfer->Messages[i].Direction == CTT_I2C_DIRECTION_READ ?
+                           GENI_MESSAGE_READ : GENI_MESSAGE_WRITE;
+        messages[i].Source = transfer->Messages[i].Source;
+        messages[i].Target = transfer->Messages[i].Target;
+        messages[i].Length = transfer->Messages[i].Length;
     }
 
-    if (transfer->ReadLength != 0) {
-        messages[count].Kind = GENI_MESSAGE_READ;
-        messages[count].Target = transfer->ReadData;
-        messages[count++].Length = transfer->ReadLength;
-    }
-
-    for (i = 0; i < count; i++) {
-        status = __RunMessage(controller, &messages[i], transfer->Address,
-                              i + 1 < count ? GENI_BUS_KEEP : GENI_BUS_STOP);
-        __CountMessage(transfer, &messages[i]);
-        transfer->Result = messages[i].Result;
-        if (status != OS_EOK || messages[i].Result != GENI_RESULT_SUCCESS) {
+    for (i = 0; i < transfer->Count; i++) {
+        address = transfer->Messages[i].Address;
+        status = __RunMessage(controller, &messages[i], address,
+                              i + 1 < transfer->Count ? GENI_BUS_KEEP : GENI_BUS_STOP);
+        transfer->Messages[i].Moved = __CountMessage(&messages[i]);
+        result = messages[i].Result;
+        if (status != OS_EOK || result != GENI_RESULT_SUCCESS) {
             break;
         }
+        transfer->Completed++;
     }
+    transfer->Status = __ToContractStatus(result);
 
-    if (status == OS_EOK && transfer->Result != GENI_RESULT_SUCCESS &&
+    if (status == OS_EOK && result != GENI_RESULT_SUCCESS &&
         __FirstTime(controller, GENI_LOGGED_FAILED_TRANSFER)) {
         DEBUG("geni-i2c: %s address 0x%x: %s (the first failed transfer, later ones are not logged)",
-              controller->Path, transfer->Address, __ResultName(transfer->Result));
+              controller->Path, address, __ResultName(result));
     }
     return status;
 }
 
-// Counts the transfers of one caller that wait for the bus. g_lock must be
-// held.
-static uint32_t
-__CountWaiting(
-    _In_ const GeniController_t* controller,
-    _In_ uint64_t                caller)
-{
-    uint32_t count = 0;
-    uint32_t i;
-
-    for (i = 0; i < controller->Waiting; i++) {
-        if (controller->WaitingCallers[i] == caller) {
-            count++;
-        }
-    }
-    return count;
-}
-
-// Removes one waiting transfer of a caller. The entries of one caller are
-// alike, so the first one found goes, and the last entry takes its place.
-// Each waiting transfer adds one entry for its caller before it waits and
-// removes one when it stops waiting, so an entry of the caller is always
-// there. g_lock must be held.
-static void
-__StopWaiting(
-    _InOut_ GeniController_t* controller,
-    _In_    uint64_t          caller)
-{
-    uint32_t i;
-
-    for (i = 0; i < controller->Waiting; i++) {
-        if (controller->WaitingCallers[i] == caller) {
-            controller->Waiting--;
-            controller->WaitingCallers[i] = controller->WaitingCallers[controller->Waiting];
-            return;
-        }
-    }
-}
-
-// Waits for the bus, at most __BUS_WAIT_LIMIT_US. While it waits, the
-// transfer is one of the controller's waiting transfers, under its caller.
-// Returns OS_EOK with the bus taken, OS_EBUSY after the limit, OS_ECANCELLED
-// when the controller stops.
+// Runs a transfer for the shared I2C library, which lets one transfer at a
+// time through and keeps the controller until it returns.
 static oserr_t
-__TakeBus(
-    _InOut_ GeniController_t* controller,
-    _In_    uint64_t          caller)
+__Transfer(
+    _In_    void*          context,
+    _InOut_ I2CTransfer_t* transfer)
 {
-    struct timespec deadline;
-    oserr_t         status;
-
-    status = __Deadline(controller, __BUS_WAIT_LIMIT_US, &deadline);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // Every way out of the wait passes __StopWaiting below: the bus is
-    // free, the limit ran out, or the controller stops.
-    controller->WaitingCallers[controller->Waiting++] = caller;
-    while (controller->Bus == GENI_BUS_BUSY && controller->State == GENI_CONTROLLER_READY) {
-        if (__Wait(controller, &deadline) == OS_ETIMEOUT && controller->Bus == GENI_BUS_BUSY) {
-            status = OS_EBUSY;
-            break;
-        }
-    }
-    __StopWaiting(controller, caller);
-
-    if (status == OS_EOK && controller->State != GENI_CONTROLLER_READY) {
-        status = OS_ECANCELLED;
-    }
-    if (status == OS_EOK) {
-        controller->Bus = GENI_BUS_BUSY;
-    }
-    return status;
-}
-
-oserr_t
-GeniControllerTransfer(
-    _In_    uuid_t          deviceId,
-    _InOut_ GeniTransfer_t* transfer)
-{
-    GeniController_t* controller;
+    GeniController_t* controller = context;
     oserr_t           status;
 
-    transfer->Result = GENI_RESULT_SUCCESS;
-    transfer->Written = 0;
-    transfer->Read = 0;
-
     usched_mtx_lock(&g_lock);
-    controller = __FindController(deviceId);
-    if (controller == NULL || controller->State != GENI_CONTROLLER_READY) {
+    if (controller->State != GENI_CONTROLLER_READY) {
         usched_mtx_unlock(&g_lock);
-        return OS_ENOENT;
+        return OS_ECANCELLED;
     }
 
-    // Each waiting call holds a receive buffer of the module's IPC server,
-    // so the queue of one controller is kept short. One caller may take
-    // only part of it, so other clients of the bus still get a place.
-    if (controller->Waiting >= GENI_WAITING_LIMIT ||
-        __CountWaiting(controller, transfer->Caller) >= GENI_WAITING_PER_CALLER) {
-        usched_mtx_unlock(&g_lock);
-        return OS_EBUSY;
-    }
-
-    controller->Activities++;
-    status = __TakeBus(controller, transfer->Caller);
+    status = __BringUpEngine(controller);
     if (status == OS_EOK) {
-        status = __BringUpEngine(controller);
-        if (status == OS_EOK) {
-            status = __RunTransfer(controller, transfer);
-        }
-        controller->Bus = GENI_BUS_FREE;
+        status = __RunTransfer(controller, transfer);
     }
-
-    TRACE("geni-i2c: %s address 0x%x: wrote %u of %u, read %u of %u, %s (%u)", controller->Path,
-          transfer->Address, transfer->Written, transfer->WriteLength, transfer->Read,
-          transfer->ReadLength, __ResultName(transfer->Result), status);
-    __EndActivity(controller);
+    TRACE("geni-i2c: %s: %u messages, the first to address 0x%x, status %u (%u)", controller->Path,
+          transfer->Count, transfer->Messages[0].Address, transfer->Status, status);
     usched_mtx_unlock(&g_lock);
     return status;
 }
@@ -1112,6 +1038,9 @@ GeniControllerRegister(
     usched_mtx_lock(&g_lock);
     if (controller->State == GENI_CONTROLLER_STARTING) {
         controller->State = status == OS_EOK ? GENI_CONTROLLER_READY : GENI_CONTROLLER_STOPPING;
+        if (controller->State == GENI_CONTROLLER_READY) {
+            I2CControllerAdd(&controller->Contract, deviceId, controller->Path, __Transfer, controller);
+        }
     }
     __EndActivity(controller);
 

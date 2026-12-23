@@ -1,0 +1,12 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Access the controller registers. The driver polls and takes no interrupt.
+  capabilities:
+    - deviceio-access
+
+  # The BSC I2C controllers behind the DDC lines of the HDMI ports: ddc0 and
+  # ddc1 of the Raspberry Pi 4 (BCM2711) and of the Raspberry Pi 5 and Compute
+  # Module 5 (BCM2712).
+  compatibles:
+    - brcm,bcm2711-hdmi-i2c
+    - brcm,brcmstb-i2c
