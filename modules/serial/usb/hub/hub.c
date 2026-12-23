@@ -161,6 +161,14 @@ static oserr_t __GetSuperSpeedHubDescriptor(
         return OS_EDEVFAULT;
     }
 
+    // A packet to a SuperSpeed device names each port on its way with four
+    // bits, so a hub with more ports cannot be routed through.
+    if (descriptor.NumberOfPorts > HUB_SS_PORTS_MAX) {
+        ERROR("USB hub %u: a SuperSpeed hub with %u ports is not supported, the most is %u",
+              hubDevice->Base->Base.Id, descriptor.NumberOfPorts, HUB_SS_PORTS_MAX);
+        return OS_ENOTSUPPORTED;
+    }
+
     // Calculate descriptor length
     hubDevice->DescriptorLength = 10 + DIVUP(descriptor.NumberOfPorts, 8);
     hubDevice->PortCount = descriptor.NumberOfPorts;
@@ -213,6 +221,8 @@ static HubDevice_t* __CreateHubDevice(
     hubDevice->TransferId = UUID_INVALID;
     hubDevice->Events.Job = UUID_INVALID;
     hubDevice->Base = usbDevice;
+    hubDevice->Kind = usbDevice->DeviceContext.speed >= USBSPEED_SUPER ?
+            HUB_KIND_SUPERSPEED : HUB_KIND_USB2;
     return hubDevice;
 }
 
@@ -331,6 +341,9 @@ HubDeviceCreate(
         goto error_exit;
     }
 
+    DEBUG("USB hub %u: usb %04x:%04x %s hub with %u ports",
+          usbDevice->Base.Id, usbDevice->Base.VendorId, usbDevice->Base.ProductId,
+          hubDevice->Kind == HUB_KIND_SUPERSPEED ? "SuperSpeed" : "USB 2", hubDevice->PortCount);
     return hubDevice;
 
 error_exit:
@@ -456,12 +469,93 @@ static void __HandlePortOverCurrentEvent(
     __EnumerateSinglePort(hubDevice, portIndex);
 }
 
+// Clears the change bits of a port that need no handling of their own. A
+// hub reports a change until it is cleared, so one that is left set would
+// make the status endpoint answer every poll.
+static void
+__ClearPortChanges(
+    _In_ HubDevice_t* hubDevice,
+    _In_ uint8_t      portIndex,
+    _In_ uint16_t     change)
+{
+    uint8_t      features[HUB_PORT_CHANGE_FEATURES_MAX];
+    unsigned int count = HubPortChangesToClear(hubDevice->Kind, change, &features[0]);
+    oserr_t      oserr;
+
+    for (unsigned int i = 0; i < count; i++) {
+        oserr = HubPortClearChange(hubDevice, portIndex, features[i]);
+        if (oserr != OS_EOK) {
+            ERROR("USB hub %u: clearing change feature %u of port %u failed: %u",
+                  hubDevice->Base->Base.Id, features[i], portIndex, oserr);
+        }
+    }
+}
+
+// The link partners of a SuperSpeed port could not agree on a configuration.
+// The hub has given the link up. This is logged once per port.
+static void
+__ReportConfigError(
+    _In_ HubDevice_t* hubDevice,
+    _In_ uint8_t      portIndex)
+{
+    uint16_t bit = (uint16_t)(1U << (portIndex % 16));
+
+    if (!(hubDevice->ConfigErrorsLogged & bit)) {
+        hubDevice->ConfigErrorsLogged |= bit;
+        WARNING("USB hub %u: the link of port %u could not be set up (config error), "
+                "later ones on this port are not logged", hubDevice->Base->Base.Id, portIndex);
+    }
+}
+
+/**
+ * @brief Handles a SuperSpeed port whose link failed while it was in use
+ * (SS.Inactive or Compliance Mode).
+ *
+ * The device on the port no longer answers, so the USB stack is told that it
+ * is gone. A warm reset then sets the link up again. If a device is there
+ * afterwards, the USB stack enumerates it through a normal port event. Linux
+ * handles such a port the same way (port_event).
+ */
+static void
+__RecoverLink(
+    _In_ HubDevice_t* hubDevice,
+    _In_ uint8_t      portIndex)
+{
+    oserr_t oserr;
+
+    WARNING("USB hub %u: the link of port %u failed, its device is removed and the port gets a warm reset",
+            hubDevice->Base->Base.Id, portIndex);
+    oserr = UsbPortError(hubDevice->Base->Base.Id, portIndex);
+    if (oserr != OS_EOK) {
+        ERROR("USB hub %u: reporting the failed port %u to the USB stack failed: %u",
+              hubDevice->Base->Base.Id, portIndex, oserr);
+    }
+
+    // HubResetPort picks the warm reset by the state of the link.
+    oserr = HubResetPort(hubDevice, portIndex);
+    if (oserr == OS_ENOENT) {
+        // The port is empty now. A new device shows as a connection change.
+        return;
+    }
+    if (oserr != OS_EOK) {
+        ERROR("USB hub %u: the warm reset of port %u failed: %u", hubDevice->Base->Base.Id, portIndex, oserr);
+        return;
+    }
+
+    oserr = UsbEventPort(hubDevice->Base->Base.Id, portIndex);
+    if (oserr != OS_EOK) {
+        ERROR("USB hub %u: reporting port %u to the USB stack after its warm reset failed: %u",
+              hubDevice->Base->Base.Id, portIndex, oserr);
+    }
+}
+
 void
 HubInterrupt(
     _In_ HubDevice_t*   hubDevice,
     _In_ const uint8_t* changeMap)
 {
-    PortStatus_t portStatus;
+    struct HubPortState portState;
+    PortStatus_t        portStatus;
     TRACE("HubInterrupt(hubDevice=0x%" PRIxIN ")", hubDevice);
 
     // If the first bit is set - there was an hub event
@@ -501,11 +595,20 @@ HubInterrupt(
                     __HandlePortOverCurrentEvent(hubDevice, i);
                 }
             }
-            if (portStatus.Change & HUB_PORT_CHANGE_SUSPEND) {
-                HubPortClearChange(hubDevice, i, HUB_FEATURE_C_PORT_SUSPEND);
+
+            // The other changes only have to be cleared. Which bits a hub
+            // has depends on its kind.
+            __ClearPortChanges(hubDevice, i, portStatus.Change);
+            if (hubDevice->Kind != HUB_KIND_SUPERSPEED) {
+                continue;
             }
-            if (portStatus.Change & HUB_PORT_CHANGE_RESET) {
-                HubPortClearChange(hubDevice, i, HUB_FEATURE_C_PORT_RESET);
+
+            if (portStatus.Change & HUB_SS_PORT_CHANGE_CONFIG_ERROR) {
+                __ReportConfigError(hubDevice, i);
+            }
+            HubPortStateDecode(hubDevice->Kind, portStatus.Status, &portState);
+            if (HubPortNeedsWarmReset(hubDevice->Kind, &portState)) {
+                __RecoverLink(hubDevice, i);
             }
         }
     }

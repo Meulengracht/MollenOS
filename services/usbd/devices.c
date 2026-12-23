@@ -318,13 +318,14 @@ __GetDeviceDescriptor(
               deviceDescriptor.MaxPacketSize, __SpeedName(device->Base.speed));
         return oserr;
     }
-    device->ManufactorerIndex = deviceDescriptor.StringIndexManufactor;
-    device->ProductIndex      = deviceDescriptor.StringIndexProduct;
-    device->SerialIndex       = deviceDescriptor.StringIndexSerialNumber;
-    device->VendorId          = deviceDescriptor.VendorId;
-    device->ProductId         = deviceDescriptor.ProductId;
-    device->Class             = deviceDescriptor.Class;
-    device->Subclass          = deviceDescriptor.Subclass;
+    device->ManufactorerIndex  = deviceDescriptor.StringIndexManufactor;
+    device->ProductIndex       = deviceDescriptor.StringIndexProduct;
+    device->SerialIndex        = deviceDescriptor.StringIndexSerialNumber;
+    device->VendorId           = deviceDescriptor.VendorId;
+    device->ProductId          = deviceDescriptor.ProductId;
+    device->Class              = deviceDescriptor.Class;
+    device->Subclass           = deviceDescriptor.Subclass;
+    device->ConfigurationCount = deviceDescriptor.ConfigurationCount;
     return OS_EOK;
 }
 
@@ -388,10 +389,63 @@ __GetDeviceIdentification(
     return OS_EOK;
 }
 
+// Configurations a device may list before the choice stops reading. Devices
+// with more than three are rare.
+#define USB_CONFIGURATION_CHOICE_MAX 8
+
 /**
- * @brief Reads the configuration descriptor. When the device class is 0, the
- * class and subclass of the first interface are used instead. Logs one error
- * line on failure.
+ * @brief Reads the configurations of a device that has more than one and
+ * returns the position of the one to select (UsbCoreChooseConfiguration).
+ * A configuration that cannot be read is left out with one warning line. When
+ * none can be read the answer is 0, and the read in __GetConfiguration
+ * reports the error.
+ */
+static uint8_t
+__ChooseConfiguration(
+    _In_ UsbPortDevice_t* device)
+{
+    UsbConfigurationSummary_t  summaries[USB_CONFIGURATION_CHOICE_MAX];
+    usb_device_configuration_t configuration;
+    enum USBTransferCode       transferStatus;
+    int                        summaryCount = 0;
+    uint8_t                    chosen;
+    uint8_t                    i;
+
+    for (i = 0; i < device->ConfigurationCount && summaryCount < USB_CONFIGURATION_CHOICE_MAX; i++) {
+        UsbConfigurationSummary_t* summary = &summaries[summaryCount];
+
+        transferStatus = UsbGetConfigDescriptor(&device->Base, i, &configuration);
+        if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+            WARNING("[usb] [%u:%u] configuration %u of %u could not be read and is left out: %s",
+                    device->Base.hub_address, device->Base.port_address,
+                    i, device->ConfigurationCount, __TransferCodeName(transferStatus));
+            continue;
+        }
+
+        *summary = (UsbConfigurationSummary_t) {
+            .Index          = i,
+            .InterfaceCount = configuration.base.NumInterfaces
+        };
+        if (configuration.base.NumInterfaces != 0) {
+            summary->Class    = configuration.interfaces[0].settings[0].base.Class;
+            summary->Subclass = configuration.interfaces[0].settings[0].base.Subclass;
+            summary->Protocol = configuration.interfaces[0].settings[0].base.Protocol;
+        }
+        UsbFreeConfigDescriptor(&configuration);
+        summaryCount++;
+    }
+
+    chosen = UsbCoreChooseConfiguration(device->Class, summaries, summaryCount);
+    DEBUG("[usb] [%u:%u] device %04x:%04x has %u configurations, number %u is selected",
+          device->Base.hub_address, device->Base.port_address,
+          device->VendorId, device->ProductId, device->ConfigurationCount, chosen);
+    return chosen;
+}
+
+/**
+ * @brief Chooses the configuration of the device and reads its descriptor.
+ * When the device class is 0, the class and subclass of the first interface
+ * are used instead. Logs one error line on failure.
  */
 static oserr_t
 __GetConfiguration(
@@ -399,6 +453,15 @@ __GetConfiguration(
 {
     usb_device_configuration_t configuration;
     enum USBTransferCode       transferStatus;
+
+    // A device with one configuration needs no choice. The length is cleared
+    // after the choice, because reading position 0 stored the length of that
+    // configuration and another one may have been picked.
+    device->Base.configuration_index = 0;
+    if (device->ConfigurationCount > 1) {
+        device->Base.configuration_index = __ChooseConfiguration(device);
+    }
+    device->Base.configuration_length = 0;
 
     transferStatus = UsbGetActiveConfigDescriptor(&device->Base, &configuration);
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
@@ -412,7 +475,7 @@ __GetConfiguration(
     device->DefaultConfiguration = configuration.base.ConfigurationValue;
 
     // If the device class is 0, use the class and subclass of the first interface.
-    if (device->Class == USB_CLASS_INTERFACE) {
+    if (device->Class == USB_CLASS_INTERFACE && configuration.base.NumInterfaces != 0) {
         device->Class    = configuration.interfaces[0].settings[0].base.Class;
         device->Subclass = configuration.interfaces[0].settings[0].base.Subclass;
     }

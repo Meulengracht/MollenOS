@@ -10,6 +10,7 @@ add_module_target(usbhub ""
     events.c
     hub.c
     main.c
+    port-status.c
 )
 add_dependencies(usbhub contract_servers)
 target_link_libraries(usbhub PRIVATE libusb)

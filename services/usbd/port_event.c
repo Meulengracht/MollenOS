@@ -101,6 +101,7 @@ UsbCorePortError(
     UsbController_t* controller;
     UsbHub_t*        hub;
     UsbPort_t*       port;
+    oserr_t          oserr;
 
     TRACE("UsbCorePortError(deviceId=%u, portAddress=%u)", hubDeviceId, portAddress);
 
@@ -118,7 +119,21 @@ UsbCorePortError(
     }
 
     port = UsbCoreHubsGetPort(hub, portAddress);
-    if (port && port->Device) {
-        UsbCoreDevicesDestroy(controller, port);
+    if (!port) {
+        ERROR("UsbCorePortError failed to retrieve port instance");
+        return;
     }
+
+    if (port->Device) {
+        oserr = UsbCoreDevicesDestroy(controller, port);
+        if (oserr != OS_EOK) {
+            WARNING("USB: port %u error handling failed (%u)", portAddress, oserr);
+        }
+    }
+
+    // The hub gave the port up, so nothing is attached to it as far as the
+    // USB stack knows. A later port event that finds a device on the port
+    // then sets it up as a new connection.
+    port->Enabled   = 0;
+    port->Connected = 0;
 }

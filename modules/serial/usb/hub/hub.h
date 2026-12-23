@@ -167,6 +167,85 @@ PACKED_TYPESTRUCT(PortStatus, {
 #define HUB_PORT_CHANGE_OVERCURRENT 0x8 // Over-Current Indicator has changed.
 #define HUB_PORT_CHANGE_RESET       0x10 // Reset complete.
 
+/**
+ * The port of a SuperSpeed hub has another status word. Connected, enabled,
+ * over-current and reset are the bits above. Bits 5 to 8 hold the state of
+ * the link, bit 9 says that the port has power (on a USB 2 hub bit 9 means
+ * "low speed"), and bits 10 to 12 hold the speed, where 0 is 5 Gbit/s. The
+ * values are the ones of Linux (include/uapi/linux/usb/ch11.h).
+ */
+#define HUB_SS_PORT_STATUS_LINK_STATE(status) (((status) >> 5) & 0xF)
+#define HUB_SS_PORT_STATUS_POWER              0x200
+
+// More change bits of a SuperSpeed port.
+#define HUB_SS_PORT_CHANGE_BH_RESET     0x20 // A warm reset has finished.
+#define HUB_SS_PORT_CHANGE_LINK_STATE   0x40 // The link changed its state.
+#define HUB_SS_PORT_CHANGE_CONFIG_ERROR 0x80 // The link partners could not agree on a configuration.
+
+// Features of a SuperSpeed port. PORT_LINK_STATE takes the new state in the
+// high byte of wIndex, above the port number.
+#define HUB_FEATURE_PORT_LINK_STATE     5
+#define HUB_FEATURE_C_PORT_LINK_STATE   25
+#define HUB_FEATURE_C_PORT_CONFIG_ERROR 26
+#define HUB_FEATURE_BH_PORT_RESET       28
+#define HUB_FEATURE_C_BH_PORT_RESET     29
+
+// A route string names a port with four bits, so a SuperSpeed hub can have
+// at most this many ports (Linux: USB_SS_MAXPORTS).
+#define HUB_SS_PORTS_MAX 15
+
+// Most features one set of port change bits can ask to be cleared.
+#define HUB_PORT_CHANGE_FEATURES_MAX 8
+
+/**
+ * @brief The two kinds of hub. A hub that was enumerated at SuperSpeed or
+ * above is a SuperSpeed hub. Its port status, its reset and the way a port
+ * is disabled differ from a USB 2 hub.
+ */
+enum HubKind {
+    // Low, full and high speed.
+    HUB_KIND_USB2,
+    // 5 Gbit/s and above.
+    HUB_KIND_SUPERSPEED
+};
+
+/**
+ * @brief State of the link of a SuperSpeed port, as bits 5 to 8 of its
+ * status word hold it. A USB 2 port has no link state and reads as U0.
+ */
+enum HubLinkState {
+    HUB_LINK_U0 = 0,
+    HUB_LINK_U1 = 1,
+    HUB_LINK_U2 = 2,
+    // Suspended. Also the state a port is put in to disable it.
+    HUB_LINK_U3 = 3,
+    HUB_LINK_SS_DISABLED = 4,
+    HUB_LINK_RX_DETECT = 5,
+    // The link failed. Only a warm reset brings it back.
+    HUB_LINK_SS_INACTIVE = 6,
+    HUB_LINK_POLLING = 7,
+    HUB_LINK_RECOVERY = 8,
+    HUB_LINK_HOT_RESET = 9,
+    // A test mode a link can fall into. Only a warm reset ends it.
+    HUB_LINK_COMPLIANCE = 10,
+    HUB_LINK_LOOPBACK = 11
+};
+
+/**
+ * @brief What the status word of a port says, the same for both kinds of
+ * hub. See HubPortStateDecode.
+ */
+struct HubPortState {
+    bool              Connected;
+    bool              Enabled;
+    bool              Powered;
+    bool              Resetting;
+    bool              OverCurrent;
+    // Speed of the device on the port. Only valid when one is connected.
+    enum USBSpeed     Speed;
+    enum HubLinkState Link;
+};
+
 enum HubEventsState {
     HUB_EVENTS_INITIAL_SCAN,
     HUB_EVENTS_RUNNING,
@@ -184,6 +263,10 @@ typedef struct HubEvents {
 typedef struct HubDevice {
     UsbDevice_t*  Base;
     element_t     Header;
+    // Set when the hub is created and never changed.
+    enum HubKind  Kind;
+    // One bit per port: a failed link setup has been logged for it.
+    uint16_t      ConfigErrorsLogged;
     USBTransfer_t Transfer;
     uuid_t        TransferId;
     HubEvents_t   Events;
@@ -293,6 +376,65 @@ __EXTERN oserr_t
 HubResetPort(
         _In_ HubDevice_t*  hubDevice,
         _In_ uint8_t       portIndex);
+
+/**
+ * @brief Disables a port, so the device on it no longer answers.
+ *
+ * A USB 2 hub clears the enable of the port. A SuperSpeed hub has no such
+ * request. Its port is suspended (link state U3), which keeps the device
+ * quiet and still shows when the cable is pulled. Linux does the same
+ * (hub_port_disable).
+ *
+ * @return OS_EOK when the hub took the request, otherwise OS_EDEVFAULT.
+ */
+__EXTERN oserr_t
+HubDisablePort(
+        _In_ HubDevice_t*  hubDevice,
+        _In_ uint8_t       portIndex);
+
+/**
+ * @brief Reads the status word of a port. Makes no request.
+ * @param kind The kind of hub the status comes from.
+ * @param status The status word of the port.
+ * @param state Receives what the word says. A port of a SuperSpeed hub
+ *              reports USBSPEED_SUPER for its device. Higher speeds are not
+ *              told apart.
+ */
+__EXTERN void
+HubPortStateDecode(
+        _In_  enum HubKind         kind,
+        _In_  uint16_t             status,
+        _Out_ struct HubPortState* state);
+
+/**
+ * @brief Whether only a warm reset can bring the port back: a SuperSpeed
+ * port whose link is in SS.Inactive or in Compliance Mode. This is the rule
+ * of Linux (hub_port_warm_reset_required). Never true for a USB 2 hub.
+ */
+__EXTERN bool
+HubPortNeedsWarmReset(
+        _In_ enum HubKind               kind,
+        _In_ const struct HubPortState* state);
+
+/**
+ * @brief Lists the features to clear for the change bits of a port that need
+ * no handling of their own. A hub reports a change until it is cleared, so
+ * each of them must be cleared once.
+ *
+ * The connection change and the over-current change are left out. HubInterrupt
+ * handles them itself.
+ *
+ * @param kind The kind of hub the change word comes from.
+ * @param change The change word of the port.
+ * @param features Receives the feature selectors, HUB_PORT_CHANGE_FEATURES_MAX
+ *                 entries at least.
+ * @return Number of features written.
+ */
+__EXTERN unsigned int
+HubPortChangesToClear(
+        _In_  enum HubKind kind,
+        _In_  uint16_t     change,
+        _Out_ uint8_t*     features);
 
 __EXTERN void
 HubInterrupt(

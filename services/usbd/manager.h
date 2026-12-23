@@ -51,9 +51,22 @@ typedef struct UsbPortDevice {
     uint8_t              Class;
     uint8_t              Subclass;
     uint8_t              Protocol;
-    uint8_t              DefaultConfiguration;
+    uint8_t              ConfigurationCount;   // bNumConfigurations of the device descriptor
+    uint8_t              DefaultConfiguration; // bConfigurationValue of the selected configuration
     uuid_t               DeviceId;
 } UsbPortDevice_t;
+
+/**
+ * @brief What the choice between the configurations of a device looks at.
+ * One entry describes one configuration that could be read.
+ */
+typedef struct UsbConfigurationSummary {
+    uint8_t Index;          // Position of the configuration in the device, from 0
+    uint8_t InterfaceCount; // bNumInterfaces. The three fields below are 0 when it is 0.
+    uint8_t Class;          // bInterfaceClass of the first interface
+    uint8_t Subclass;       // bInterfaceSubClass of the first interface
+    uint8_t Protocol;       // bInterfaceProtocol of the first interface
+} UsbConfigurationSummary_t;
 
 typedef struct UsbPort {
     uint8_t          Address;
@@ -149,6 +162,32 @@ __EXTERN void UsbCoreHubsCleanup(void);
 
 /** Removes all registered controllers and their associated USB state. */
 __EXTERN void UsbCoreControllersCleanup(void);
+
+/**
+ * @brief Picks the configuration to select on a device that has several.
+ *
+ * The rule, in this order:
+ * 1. The first configuration of the device is passed over when its first
+ *    interface is RNDIS or ActiveSync. Vali has no driver for either
+ *    protocol.
+ * 2. The first remaining configuration whose first interface is not vendor
+ *    specific is taken, unless the device class itself is vendor specific.
+ * 3. Otherwise the first remaining configuration is taken.
+ * 4. When nothing remains, the first entry is taken.
+ *
+ * Linux uses the same rule (usb_choose_configuration).
+ *
+ * @param deviceClass  bDeviceClass of the device descriptor.
+ * @param summaries    The configurations that could be read, in the order of
+ *                     the device.
+ * @param summaryCount Number of entries in summaries.
+ * @return The Index of the chosen entry, or 0 when summaries is empty.
+ */
+__EXTERN uint8_t
+UsbCoreChooseConfiguration(
+        _In_ uint8_t                          deviceClass,
+        _In_ const UsbConfigurationSummary_t* summaries,
+        _In_ int                              summaryCount);
 
 /**
  * Creates and enumerates a device connected to a hub port.

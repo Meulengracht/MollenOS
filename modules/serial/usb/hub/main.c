@@ -159,16 +159,20 @@ __OnTransferStatus(
     }
 }
 
+// Describes a port for the USB stack. The status word is read by the kind of
+// the hub: bit 9 of it means "low speed" on a USB 2 hub and "has power" on a
+// SuperSpeed hub.
 static inline void __PortStatusToDescriptor(
-        _In_ PortStatus_t*          portStatus,
+        _In_ HubDevice_t*         hubDevice,
+        _In_ PortStatus_t*        portStatus,
         _In_ USBPortDescriptor_t* descriptor)
 {
-    if (portStatus->Status & HUB_PORT_STATUS_CONNECTED)      { descriptor->Connected = 1; }
-    if (portStatus->Status & HUB_PORT_STATUS_ENABLED)        { descriptor->Enabled = 1; }
+    struct HubPortState state;
 
-    if (portStatus->Status & HUB_PORT_STATUS_LOWSPEED)       { descriptor->Speed = USBSPEED_LOW; }
-    else if (portStatus->Status & HUB_PORT_STATUS_HIGHSPEED) { descriptor->Speed = USBSPEED_HIGH; }
-    else                                                     { descriptor->Speed = USBSPEED_FULL; }
+    HubPortStateDecode(hubDevice->Kind, portStatus->Status, &state);
+    descriptor->Connected = state.Connected ? 1 : 0;
+    descriptor->Enabled   = state.Enabled ? 1 : 0;
+    descriptor->Speed     = state.Speed;
 }
 
 void ctt_usbhub_query_port_invocation(struct gracht_message* message, const uuid_t deviceId, const uint8_t portId)
@@ -185,7 +189,7 @@ void ctt_usbhub_query_port_invocation(struct gracht_message* message, const uuid
     }
 
     osStatus = HubGetPortStatus(hubDevice, portId, &portStatus);
-    __PortStatusToDescriptor(&portStatus, &portDescriptor);
+    __PortStatusToDescriptor(hubDevice, &portStatus, &portDescriptor);
 respond:
     ctt_usbhub_query_port_response(message, osStatus, (uint8_t*)&portDescriptor, sizeof(USBPortDescriptor_t));
 }
@@ -209,7 +213,7 @@ void ctt_usbhub_reset_port_invocation(struct gracht_message* message, const uuid
     }
 
     osStatus = HubGetPortStatus(hubDevice, portId, &portStatus);
-    __PortStatusToDescriptor(&portStatus, &portDescriptor);
+    __PortStatusToDescriptor(hubDevice, &portStatus, &portDescriptor);
 respond:
     ctt_usbhub_reset_port_response(message, osStatus, (uint8_t*)&portDescriptor, sizeof(USBPortDescriptor_t));
 }
@@ -242,14 +246,15 @@ ctt_usbhub_disable_port_invocation(
     oserr_t             status = OS_ENOENT;
 
     if (hub != NULL) {
-        // The port must be disabled before usbd can use the default address again.
-        // Clear PORT_ENABLE and read back the status. If this fails, usbd
-        // handles recovery.
-        status = HubPortClearChange(hub, portId, HUB_FEATURE_PORT_ENABLE);
-        if (status == OS_EOK) {
+        // The port must be disabled before usbd can use the default address
+        // again. If this fails, usbd handles recovery. A USB 2 port shows
+        // that it is disabled in its status. A SuperSpeed port is suspended
+        // and stays enabled, so there is nothing to read back.
+        status = HubDisablePort(hub, portId);
+        if (status == OS_EOK && hub->Kind != HUB_KIND_SUPERSPEED) {
             status = HubGetPortStatus(hub, portId, &portStatus);
             if (status == OS_EOK) {
-                __PortStatusToDescriptor(&portStatus, &descriptor);
+                __PortStatusToDescriptor(hub, &portStatus, &descriptor);
                 if (descriptor.Enabled) {
                     status = OS_EBUSY;
                 }

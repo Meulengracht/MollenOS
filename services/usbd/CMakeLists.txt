@@ -18,6 +18,7 @@ add_service_target(usbd ""
         port_event.c
         controllers.c
         hubs.c
+        configuration.c
         devices.c
         main.c
 )

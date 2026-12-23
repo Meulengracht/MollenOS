@@ -56,6 +56,45 @@ struct usb_transfer {
     shm_transfer           buffer;
 }
 
+// A pipe binds one bulk endpoint to one memory pool. The pool is cut into
+// slot_count slots of slot_size bytes, starting at the first byte of the
+// buffer, and every slot must lie within one memory page. The host controller
+// driver maps each slot for its controller once, when the pipe is opened.
+// After that a transfer is named by its slot index.
+struct usb_pipe {
+    uint8                  hub_address;
+    uint8                  port_address;
+    uint8                  device_address;
+    uint8                  endpoint_address;
+    usb_transfer_direction direction;
+    usb_speed              speed;
+    uint16                 max_packet_size;
+    // bMaxBurst of the SuperSpeed endpoint companion descriptor: the number
+    // of packets per burst minus one. 0 below SuperSpeed.
+    uint8                  max_burst;
+    shm_transfer           pool;
+    uint32                 slot_size;
+    uint32                 slot_count;
+}
+
+// One transfer of a pipe: length bytes that start offset bytes into the slot.
+struct usb_pipe_request {
+    uint32 slot;
+    uint32 offset;
+    uint32 length;
+}
+
+// The end of one transfer of a pipe. status says whether the request reached
+// the controller at all: OS_EOK when it did, in which case result and length
+// (the bytes moved) describe the transfer. Any other status means the
+// request was refused or the device is gone, and length is 0.
+struct usb_pipe_result {
+    uint32              slot;
+    oserr_t             status;
+    usb_transfer_status result;
+    uint32              length;
+}
+
 service usbhost : message {
     func queue(uuid_t processId, uuid_t deviceId, uuid_t transferId, usb_transfer transfer) : (oserr_t status, usb_transfer_status result, ulong bytesTransferred) = 1;
     func queue_periodic(uuid_t processId, uuid_t deviceId, uuid_t transferId, usb_transfer transfer) : (oserr_t result) = 2;
@@ -66,4 +105,34 @@ service usbhost : message {
     func device_detach(uuid_t controllerDeviceId, uint8 hubAddress, uint8 portAddress, uint8 deviceAddress) : (oserr_t result) = 8;
 
     event transfer_status : (uuid_t transferId, usb_transfer_status status, ulong dataIndex) = 6;
+
+    // Pipes: bulk transfers on a pool that is mapped once. Only the client
+    // that opened a pipe may use it. Not every host controller driver has
+    // pipes: open_pipe answers OS_ENOTSUPPORTED on those that have none.
+
+    // Attaches the pool, maps every slot and answers with the ID of the pipe.
+    // slotLimit is the number of slots the controller can hold at once.
+    func open_pipe(uuid_t deviceId, usb_pipe pipe) : (oserr_t status, uint32 pipeId, uint32 slotLimit) = 9;
+
+    // Queues one transfer per request, at most 32 per message. There is no
+    // answer: every request ends in exactly one usb_pipe_result, unless a
+    // flush takes its slot back first. A slot that is queued must not be
+    // named again before its result has arrived.
+    func submit_pipe(uuid_t deviceId, uint32 pipeId, usb_pipe_request[] requests) : () = 10;
+
+    // Takes every queued slot back from the controller. The answer comes when
+    // no slot of the pipe is with the controller and the device access of
+    // every slot has ended. Slots that were taken back get no result, and
+    // results that were not sent yet are dropped. round is the new round
+    // number of the pipe.
+    func flush_pipe(uuid_t deviceId, uint32 pipeId) : (oserr_t status, uint32 round) = 11;
+
+    // Unmaps every slot and releases the pool. Answers OS_EBUSY while a slot
+    // is queued. OS_EOK means the driver can no longer reach the pool.
+    func close_pipe(uuid_t deviceId, uint32 pipeId) : (oserr_t status) = 12;
+
+    // Results of a pipe, at most 32 per event, in the order the transfers
+    // ended. round is the round the results belong to. Each successful flush
+    // raises it by one, so a client drops an event with an older round.
+    event pipe_results : (uint32 pipeId, uint32 round, usb_pipe_result[] results) = 13;
 }

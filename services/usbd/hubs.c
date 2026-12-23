@@ -40,6 +40,16 @@ static void     __HubFreeEntry(int index, const void* element, void* userContext
 
 static hashtable_t g_hubs;
 
+// SET_HUB_DEPTH, a class request to a SuperSpeed hub, with the depth in
+// wValue (Linux: HUB_SET_DEPTH in include/uapi/linux/usb/ch11.h).
+#define USB_HUB_REQUEST_SET_DEPTH 12
+
+// A packet to a SuperSpeed device carries its way as a route string: four
+// bits per hub, each naming the port to take. That allows 15 ports per hub
+// and five hubs in a row, so the deepest hub has depth 4.
+#define USB_HUB_SUPERSPEED_PORTS_MAX 15
+#define USB_HUB_DEPTH_MAX            4
+
 void UsbCoreHubsInitialize(void)
 {
     hashtable_construct(&g_hubs, 0, sizeof(struct UsbHub), hub_hash, hub_cmp);
@@ -215,6 +225,95 @@ static int hub_cmp(const void* element1, const void* element2)
     return hub1->DeviceId == hub2->DeviceId ? 0 : 1;
 }
 
+// Finds the USB device that a registered hub is, on the port of its parent
+// hub. Returns NULL for a root hub and for a hub whose parent is not known.
+static UsbPortDevice_t*
+__FindHubDevice(
+    _In_ const UsbHub_t* hub)
+{
+    UsbHub_t* parentHub;
+
+    if (hub->ParentHubDeviceId == hub->DeviceId) {
+        return NULL;
+    }
+
+    parentHub = hashtable_get(&g_hubs, &(struct UsbHub) { .DeviceId = hub->ParentHubDeviceId });
+    if (parentHub == NULL) {
+        return NULL;
+    }
+
+    for (int i = 0; i < USB_MAX_PORTS; i++) {
+        if (parentHub->Ports[i] && parentHub->Ports[i]->Device &&
+            parentHub->Ports[i]->Device->DeviceId == hub->DeviceId) {
+            return parentHub->Ports[i]->Device;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief Counts the hubs between a hub and the root port it hangs on. A hub
+ * on a root port has depth 0, a hub behind that one depth 1.
+ * @return OS_EOK, OS_ENOENT when a hub above is not registered, or
+ *         OS_ENOTSUPPORTED when the hub is deeper than a route string can
+ *         name.
+ */
+static oserr_t
+__GetHubDepth(
+    _In_  const UsbHub_t* hub,
+    _Out_ uint8_t*        depthOut)
+{
+    const UsbHub_t* above;
+    uint8_t         depth = 0;
+
+    *depthOut = 0;
+    above = hashtable_get(&g_hubs, &(struct UsbHub) { .DeviceId = hub->ParentHubDeviceId });
+
+    // A root hub names itself as its parent.
+    while (above != NULL && above->ParentHubDeviceId != above->DeviceId) {
+        if (depth == USB_HUB_DEPTH_MAX) {
+            return OS_ENOTSUPPORTED;
+        }
+        depth++;
+        above = hashtable_get(&g_hubs, &(struct UsbHub) { .DeviceId = above->ParentHubDeviceId });
+    }
+    if (above == NULL) {
+        return OS_ENOENT;
+    }
+
+    *depthOut = depth;
+    return OS_EOK;
+}
+
+/**
+ * @brief Tells a SuperSpeed hub its depth with SET_HUB_DEPTH.
+ *
+ * The hub uses the depth to find its own four bits in the route string of a
+ * packet. Without it a hub that is not on a root port sends packets out of
+ * the wrong port. Linux sends the request to every SuperSpeed hub, from its
+ * hub driver (hub_activate). Here usbd sends it, as only usbd knows where a
+ * hub sits in the tree.
+ */
+static oserr_t
+__SetHubDepth(
+    _In_ const UsbHub_t*  hub,
+    _In_ UsbPortDevice_t* hubDevice,
+    _In_ uint8_t          depth)
+{
+    enum USBTransferCode transferStatus;
+
+    transferStatus = UsbExecutePacket(&hubDevice->Base, USBPACKET_DIRECTION_CLASS,
+                                      USB_HUB_REQUEST_SET_DEPTH, depth, 0, 0, 0, NULL);
+    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+        ERROR("USB: SuperSpeed hub %u did not take its depth %u (code %u), the hub is not used",
+              hub->DeviceId, depth, transferStatus);
+        return OS_EDEVFAULT;
+    }
+
+    DEBUG("USB: SuperSpeed hub %u is at depth %u", hub->DeviceId, depth);
+    return OS_EOK;
+}
+
 oserr_t
 UsbCoreHubsRegisterAndConfigure(
     _In_ uuid_t   parentHubDeviceId,
@@ -226,8 +325,11 @@ UsbCoreHubsRegisterAndConfigure(
     oserr_t                  osStatus;
     oserr_t                  controllerStatus;
     UsbHub_t*                hub;
+    UsbPortDevice_t*         hubDevice;
     UsbController_t*         controller;
     struct vali_link_message msg;
+    bool                     isSuperSpeed;
+    uint8_t                  depth = 0;
 
     // The registration reply must follow hardware completion. The hub driver
     // starts its interrupt pipe and port-power requests only after this reply.
@@ -244,6 +346,28 @@ UsbCoreHubsRegisterAndConfigure(
     if (hub->DeviceAddress == 0) {
         osStatus = OS_ENOENT;
         goto error;
+    }
+
+    // A hub that was enumerated at SuperSpeed or above routes by the route
+    // string, which names a port with four bits.
+    hubDevice = __FindHubDevice(hub);
+    isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed >= USBSPEED_SUPER;
+    if (isSuperSpeed && portCount > USB_HUB_SUPERSPEED_PORTS_MAX) {
+        ERROR("USB: SuperSpeed hub %u has %i ports, the most is %i, the hub is not used",
+              deviceId, portCount, USB_HUB_SUPERSPEED_PORTS_MAX);
+        osStatus = OS_ENOTSUPPORTED;
+        goto error;
+    }
+
+    // The depth is worked out before anything is sent, so a hub that sits
+    // too deep is refused without touching it.
+    if (isSuperSpeed) {
+        osStatus = __GetHubDepth(hub, &depth);
+        if (osStatus != OS_EOK) {
+            ERROR("USB: the depth of SuperSpeed hub %u cannot be worked out (%u), the hub is not used",
+                  deviceId, osStatus);
+            goto error;
+        }
     }
 
     controller = UsbCoreControllerGet(hub->ControllerDeviceId);
@@ -273,6 +397,15 @@ UsbCoreHubsRegisterAndConfigure(
     if (controllerStatus != OS_EOK) {
         osStatus = controllerStatus;
         goto error;
+    }
+
+    // The hub driver powers the ports only after this registration has
+    // answered, so no device is set up through a hub without its depth.
+    if (isSuperSpeed) {
+        osStatus = __SetHubDepth(hub, hubDevice, depth);
+        if (osStatus != OS_EOK) {
+            goto error;
+        }
     }
     return OS_EOK;
 
