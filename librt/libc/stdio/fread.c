@@ -96,7 +96,7 @@ fread(void *vptr, size_t size, size_t count, FILE *stream)
 
     // Always pre-read from the internal buffer. Even when streams are unbuffered
     // we have a small ungetc buffer which needs to be emptied first.
-    bytesRead = __preread_buffer(stream, vptr, (int)rcnt);
+    bytesRead = __preread_buffer(stream, vptr, (int)MIN(rcnt, INT_MAX));
     if (bytesRead) {
         TRACE("fread: read %i bytes from internal buffer", bytesRead);
         cread += bytesRead;
@@ -109,8 +109,10 @@ fread(void *vptr, size_t size, size_t count, FILE *stream)
     // return 0 to indicate it's empty.
     if (__FILE_BufferBytesForReading(stream) == 0) {
         if (fflush(stream)) {
+            // The flush has set the error flag when the write failed. The bytes
+            // from the internal buffer were still read.
             funlockfile(stream);
-            return -1;
+            return cread / size;
         }
     }
 
@@ -131,9 +133,9 @@ fread(void *vptr, size_t size, size_t count, FILE *stream)
 		// If buffer is empty and the data fits into the buffer, then we fill that instead
 		if (__FILE_IsBuffered(stream) && chunkSize < stream->BufferSize) {
             TRACE("fread: filling read buffer of size %i", stream->BufferSize);
-			int ret = read(stream->IOD, stream->Base, stream->BufferSize);
-            if (ret > 0) {
-                stream->BytesValid = ret;
+			bytesRead = read(stream->IOD, stream->Base, stream->BufferSize);
+            if (bytesRead > 0) {
+                stream->BytesValid = bytesRead;
                 stream->Current = stream->Base;
                 bytesRead = MIN(stream->BytesValid, chunkSize);
                 if (bytesRead > 0) {

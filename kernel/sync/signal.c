@@ -99,7 +99,7 @@ __DeliverSignal(
     Thread_t*  thread = context;
     irqstate_t irqState;
 
-    // The message carries a global reference until this callback completes.
+    // The caller passes on a global reference, which is released at the end.
     // A stopped thread must not be queued again. A never-started thread will
     // process its pending signal when it first returns toward userspace.
     irqState = InterruptDisable();
@@ -111,6 +111,23 @@ __DeliverSignal(
     ReleaseGlobalHandle(thread->Handle);
 }
 
+// The callback of the message stored in the thread. It runs on the target core.
+// The order matters: first set the state to IDLE, then look at the signals.
+// SignalSend does the opposite. It queues the signal first and looks at the
+// state second. A sender that still finds SENT has therefore queued its signal
+// before this callback looks, and does not need a message. A sender that comes
+// later finds IDLE and sends the message again. With the state set to IDLE
+// after the delivery, a signal queued in between would get no callback.
+static void
+__DeliverSignalMessage(
+    _In_ void* context)
+{
+    Thread_t* thread = context;
+
+    atomic_store(&thread->Signaling.MessageState, ThreadSignalMessage_IDLE);
+    __DeliverSignal(thread);
+}
+
 oserr_t
 SignalSend(
     _In_ uuid_t threadId,
@@ -119,6 +136,8 @@ SignalSend(
 {
     Thread_t*      target;
     uuid_t         targetCore;
+    int            messageState = ThreadSignalMessage_IDLE;
+    irqstate_t     irqState;
     oserr_t        oserr;
     ThreadSignal_t signalInfo = {
         .Signal   = signal,
@@ -155,20 +174,44 @@ SignalSend(
 
     targetCore = SchedulerObjectGetAffinity(target->SchedulerObject);
     if (targetCore == ArchGetProcessorCoreId()) {
+        // No message is used here, so MessageState must stay as it is. The
+        // message may be in the queue of this core. If the state said IDLE, the
+        // next sender would queue it a second time and damage that queue.
         __DeliverSignal(target);
         return OS_EOK;
     }
 
-    // TxuMessageSend queues the callback before sending the interrupt. Even
-    // when interrupt delivery reports an error, the queued callback still
-    // holds this reference and must be the one to release it.
-    return TxuMessageSend(
+    // The signal is in the queue before the state is looked at. This order
+    // matters, see __DeliverSignalMessage. If the state is SENT, the callback
+    // has not looked at the queue yet and will find this signal there. That
+    // callback has the reference of the sender that sent the message, so this
+    // sender releases its own.
+    //
+    // Interrupts stay off from the swap until the message is queued. A sender
+    // that is switched out in between would leave the state at SENT with no
+    // message in any queue, and later signals would get no callback until it
+    // runs again.
+    irqState = InterruptDisable();
+    if (!atomic_compare_exchange_strong(
+            &target->Signaling.MessageState,
+            &messageState,
+            ThreadSignalMessage_SENT)) {
+        InterruptRestoreState(irqState);
+        ReleaseGlobalHandle(threadId);
+        return OS_EOK;
+    }
+
+    // The message is queued before the interrupt is sent. Even when the
+    // interrupt reports an error, the queued callback still holds this
+    // reference and must be the one to release it.
+    oserr = TxuMessageSendStored(
         targetCore,
-        CpuFunctionCustom,
-        __DeliverSignal,
-        target,
-        1
+        &target->Signaling.Message,
+        __DeliverSignalMessage,
+        target
     );
+    InterruptRestoreState(irqState);
+    return oserr;
 }
 
 void

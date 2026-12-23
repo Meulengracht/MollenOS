@@ -65,7 +65,14 @@ ArchProcessorSendInterrupt(
         _In_ uuid_t interruptId);
 
 /**
- * @brief Enters idle mode for the current processor core.
+ * @brief Halts the calling core until its next interrupt.
+ *
+ * Call with interrupts disabled. The hook enables them itself, and an interrupt
+ * that is already pending, or arrives at any time during the call, ends the
+ * halt. So the caller can check for work with interrupts disabled and then halt
+ * without missing an interrupt in between. Returns with interrupts enabled, and
+ * the interrupt that ended the halt has been handled by then. Only
+ * CpuCoreIdleStep calls this.
  */
 KERNELAPI void KERNELABI
 ArchProcessorIdle(void);
@@ -94,17 +101,6 @@ ArchProcessorHalt(void);
 KERNELAPI oserr_t KERNELABI
 ArchSystemPower(
     _In_ enum OSSystemPowerKind kind);
-
-/**
- * @brief Flushes the instruction cache for the processor.
- *
- * @param Start
- * @param Length
- */
-KERNELAPI void KERNELABI
-CpuFlushInstructionCache(
-    _In_Opt_ void*  Start, 
-    _In_Opt_ size_t Length);
 
 /**
  * @brief Invalidates a memory area in the memory cache.

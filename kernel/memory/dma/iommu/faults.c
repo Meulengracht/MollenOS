@@ -14,10 +14,11 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * IOMMU fault worker, shared by every architecture. The iommu thread
- * enters DMAIOMMUFaultWorkerRun after starting the boot units, polls each
- * started unit through DMAIOMMUBootUnitsPoll, passes device faults on to the
- * DMA manager and blocks the devices behind a unit that has failed.
+ * IOMMU fault worker, shared by every architecture. Once the boot units are
+ * started, the iommu thread (__RunWorker in boot-units.c) calls
+ * DMAIOMMUProcessFaults every 100 ms. Each call polls the started units
+ * through DMAIOMMUBootUnitsPoll, passes device faults on to the DMA manager
+ * and blocks the devices behind a unit that has failed.
  */
 
 #include <component/timer.h>

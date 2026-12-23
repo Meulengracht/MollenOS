@@ -765,6 +765,13 @@ MmuCloneVirtualSpace(
     return OS_EOK;
 }
 
+// Changes the port's bit in the process's I/O map, and in the TSS of the
+// calling core when coreId names it. The TSS of the other cores is left as
+// it is. A thread of the same process that runs on another core sees a grant
+// through a general protection fault (TssUpdateOnFault in
+// interrupts/tss.c). After a release, that thread keeps the port until its
+// core next switches a thread in. The header of interrupts/tss.c says why
+// that is accepted.
 oserr_t
 SetDirectIoAccess(
         _In_ uuid_t         coreId,
@@ -1143,6 +1150,19 @@ MmuLoadKernel(
     memory_paging_init(g_kernelcr3, stackPhysical, stackVirtual);
 
     return OS_EOK;
+}
+
+// An x86 CPU sees writes to memory that holds instructions, also when they are
+// made through another mapping or by another CPU. There is nothing to do.
+void
+ArchMmuSyncCode(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ vaddr_t        address,
+    _In_ size_t         length)
+{
+    _CRT_UNUSED(memorySpace);
+    _CRT_UNUSED(address);
+    _CRT_UNUSED(length);
 }
 
 #if defined(__clang__)

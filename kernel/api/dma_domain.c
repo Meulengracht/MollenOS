@@ -19,7 +19,8 @@
  * destroys it. The kernel finds the IOMMU unit and the hardware ID of every
  * requester, and picks the address settings of the domain (B5). The device
  * manager passes the memory windows of the PCI roots, which the address
- * settings keep out of use. The kernel also maps the interrupt doorbell that
+ * settings keep out of use. The device addresses that the IOMMU unit never
+ * translates are kept out too. The kernel also maps the interrupt doorbell that
  * each requester writes its message interrupts to. The architecture names
  * the doorbell pages, so no caller can make a domain map a page of its choice.
  */
@@ -36,6 +37,11 @@
 
 #include "../memory/dma/domain.h"
 #include "../memory/dma/domain_layout.h"
+
+// The parts of a PCI requester ID: the bus number starts at bit 8, and the low
+// byte holds the device number (bits 7:3) and the function number (bits 2:0).
+#define __PCI_REQUESTER_BUS_SHIFT     8
+#define __PCI_REQUESTER_FUNCTION_MASK 0xFFU
 
 // Working memory of one DmaDomainCreate call. It is too large for the kernel
 // stack, so it is allocated for the call.
@@ -56,65 +62,172 @@ typedef struct __DomainCreateWork {
 
 // Checks the parts of a create request that the domain code does not check
 // itself. Duplicate or invalid devices and an invalid host are refused when
-// the domain is created. The memory windows are checked by
-// __ValidateWindows. Unused entries must be zero, so a later version can give
-// them a meaning.
+// the domain is created. The requesters are checked by __ValidateRequesters
+// and the memory windows by __ValidateWindows. Unused entries must be zero, so
+// a later version can give them a meaning.
 static oserr_t
 __ValidateCreateParameters(
     _In_ const OSDmaDomainParameters_t* parameters)
 {
-    uint32_t expectedKind;
-
     if (parameters->Version != DMA_ATTACHMENT_VERSION || parameters->Flags != 0 ||
         parameters->RequesterCount == 0 || parameters->RequesterCount > DMA_DOMAIN_MAX_MEMBERS ||
         parameters->DeviceCount == 0 || parameters->DeviceCount > DMA_DOMAIN_MAX_MEMBERS) {
         return OS_EINVALPARAMS;
     }
 
-    expectedKind = parameters->Requesters[0].Kind;
-    if (expectedKind != DMA_REQUESTER_PCI && expectedKind != DMA_REQUESTER_DEVICE_TREE) {
+    if (parameters->Requesters[0].Kind == DMA_REQUESTER_DEVICE_TREE && parameters->WindowCount != 0) {
         return OS_EINVALPARAMS;
-    }
-
-    if (expectedKind == DMA_REQUESTER_DEVICE_TREE && parameters->WindowCount != 0) {
-        return OS_EINVALPARAMS;
-    }
-
-    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
-        const OSDmaRequester_t* requester = &parameters->Requesters[i];
-
-        if (i >= parameters->RequesterCount) {
-            if (requester->Kind != 0 || requester->Segment != 0 ||
-                requester->Id != 0 || requester->Reserved != 0) {
-                return OS_EINVALPARAMS;
-            }
-            continue;
-        }
-
-        if (requester->Kind != expectedKind || requester->Reserved != 0) {
-            return OS_EINVALPARAMS;
-        }
-
-        if (requester->Kind == DMA_REQUESTER_PCI) {
-            if (requester->Id > UINT16_MAX) {
-                return OS_EINVALPARAMS;
-            }
-        } else {
-            if (requester->Segment != 0 || requester->Id == 0 || requester->Id == UINT32_MAX) {
-                return OS_EINVALPARAMS;
-            }
-        }
-
-        for (uint32_t j = 0; j < i; j++) {
-            if (parameters->Requesters[j].Segment == requester->Segment &&
-                parameters->Requesters[j].Id == requester->Id) {
-                return OS_EINVALPARAMS;
-            }
-        }
     }
 
     for (uint32_t i = parameters->DeviceCount; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
         if (parameters->Devices[i] != 0) {
+            return OS_EINVALPARAMS;
+        }
+    }
+    return OS_EOK;
+}
+
+// Tells whether a requester carries no PCI path: the root bus, the length and
+// every step are zero.
+static bool
+__PciPathIsEmpty(
+    _In_ const OSDmaRequester_t* requester)
+{
+    if (requester->RootBus != 0 || requester->PathLength != 0) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < DMA_PCI_PATH_MAX; i++) {
+        if (requester->Path[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns why the path of a PCI requester is refused, or NULL if it is valid.
+// The kernel does not know the bridges, so it can only check that the path
+// fits the requester ID. The last step is the function itself. A function
+// with one step has no bridge above it, so it is on the root bus. A function
+// behind a bridge is on another bus.
+static const char*
+__PciPathProblem(
+    _In_ const OSDmaRequester_t* requester)
+{
+    uint32_t bus = requester->Id >> __PCI_REQUESTER_BUS_SHIFT;
+    uint32_t function = requester->Id & __PCI_REQUESTER_FUNCTION_MASK;
+
+    if (requester->PathLength == 0) {
+        return "it has no path";
+    }
+
+    if (requester->PathLength > DMA_PCI_PATH_MAX) {
+        return "its path is too long";
+    }
+
+    for (uint32_t i = requester->PathLength; i < DMA_PCI_PATH_MAX; i++) {
+        if (requester->Path[i] != 0) {
+            return "an unused path step is not zero";
+        }
+    }
+
+    if (requester->Path[requester->PathLength - 1] != function) {
+        return "its path does not end at the function";
+    }
+
+    if (requester->PathLength == 1 && requester->RootBus != bus) {
+        return "its path has no bridge but starts on another bus";
+    }
+
+    if (requester->PathLength > 1 && requester->RootBus == bus) {
+        return "its path has a bridge but starts on the bus of the function";
+    }
+    return NULL;
+}
+
+// Returns why the requester at index is refused, or NULL if it is valid.
+// Entries from RequesterCount on are unused and must be zero. All used entries
+// have the kind of the first one. A PCI requester has a 16-bit requester ID
+// and a path. A Device Tree requester has a valid phandle, no segment and no
+// path. An entry with the segment and ID of an earlier one is refused.
+static const char*
+__RequesterProblem(
+    _In_ const OSDmaDomainParameters_t* parameters,
+    _In_ uint32_t                       index)
+{
+    const OSDmaRequester_t* requester = &parameters->Requesters[index];
+    const char*             problem;
+
+    if (requester->Reserved[0] != 0 || requester->Reserved[1] != 0) {
+        return "a reserved byte is not zero";
+    }
+
+    if (index >= parameters->RequesterCount) {
+        if (requester->Kind != 0 || requester->Segment != 0 ||
+            requester->Id != 0 || !__PciPathIsEmpty(requester)) {
+            return "an unused entry is not zero";
+        }
+        return NULL;
+    }
+
+    if (requester->Kind != DMA_REQUESTER_PCI && requester->Kind != DMA_REQUESTER_DEVICE_TREE) {
+        return "its kind is unknown";
+    }
+
+    if (requester->Kind != parameters->Requesters[0].Kind) {
+        return "its kind differs from the first requester";
+    }
+
+    if (requester->Kind == DMA_REQUESTER_PCI) {
+        if (requester->Id > UINT16_MAX) {
+            return "its requester ID is wider than 16 bits";
+        }
+
+        problem = __PciPathProblem(requester);
+        if (problem != NULL) {
+            return problem;
+        }
+    } else {
+        if (requester->Segment != 0) {
+            return "a Device Tree node cannot have a segment";
+        }
+
+        if (requester->Id == 0 || requester->Id == UINT32_MAX) {
+            return "its phandle is invalid";
+        }
+
+        if (!__PciPathIsEmpty(requester)) {
+            return "a Device Tree node cannot have a PCI path";
+        }
+    }
+
+    for (uint32_t i = 0; i < index; i++) {
+        if (parameters->Requesters[i].Segment == requester->Segment &&
+            parameters->Requesters[i].Id == requester->Id) {
+            return "it repeats an earlier entry";
+        }
+    }
+    return NULL;
+}
+
+// Checks every requester entry of a create request, the unused ones included.
+// Call after __ValidateCreateParameters, which checks RequesterCount. A
+// refused requester is logged here, with one line that names the entry and the
+// reason.
+static oserr_t
+__ValidateRequesters(
+    _In_ const OSDmaDomainParameters_t* parameters,
+    _In_ uuid_t                         managerID)
+{
+    for (uint32_t i = 0; i < DMA_DOMAIN_MAX_MEMBERS; i++) {
+        const OSDmaRequester_t* requester = &parameters->Requesters[i];
+        const char*             problem = __RequesterProblem(parameters, i);
+
+        if (problem != NULL) {
+            ERROR("__ValidateRequesters: requester %u of manager %u is refused, %s: kind %u, segment %u, "
+                  "ID 0x%x, root bus 0x%x, path of %u steps",
+                  i, managerID, problem, requester->Kind, requester->Segment, requester->Id,
+                  requester->RootBus, requester->PathLength);
             return OS_EINVALPARAMS;
         }
     }
@@ -234,7 +347,7 @@ __ResolveRequesters(
         DMAIOMMURoute_t         route;
 
         if (requester->Kind == DMA_REQUESTER_PCI) {
-            status = ArchIommuResolvePci(requester->Segment, (uint16_t)requester->Id, &route);
+            status = ArchIommuResolvePci(requester, &route);
         } else {
             status = ArchIommuResolveDeviceTree(requester->Id, &route);
         }
@@ -389,14 +502,16 @@ ScDmaDomainCreate(
     _In_  const OSDmaDomainParameters_t* userParameters,
     _Out_ OSDmaDomainId_t*               domainOut)
 {
-    DMAManager_t*               manager = NULL;
-    DMATranslatedDomain_t*      domain = NULL;
-    __DomainCreateWork_t*       work;
-    DMATranslatedDomainConfig_t config;
-    DMAIOMMUUnit_t*             unit;
-    OSDmaDomainId_t             id = { 0 };
-    uint64_t                    limit;
-    oserr_t                     status;
+    DMAManager_t*                  manager = NULL;
+    DMATranslatedDomain_t*         domain = NULL;
+    __DomainCreateWork_t*          work;
+    DMATranslatedDomainConfig_t    config;
+    DMAIOMMUUnit_t*                unit;
+    const DMAIOMMUReservedRange_t* unitRanges;
+    uint32_t                       unitRangeCount;
+    OSDmaDomainId_t                id = { 0 };
+    uint64_t                       limit;
+    oserr_t                        status;
     TRACE("ScDmaDomainCreate(manager=%u)", managerID);
 
     // 1. Copy the request once and check it, the memory windows included, and
@@ -406,7 +521,7 @@ ScDmaDomainCreate(
     // 3. Resolve every requester to a unit and a hardware ID, and find the
     //    doorbell page each requester writes its message interrupts to.
     // 4. Create the domain with the address settings of B5, which keep the
-    //    passed memory windows out of use.
+    //    passed memory windows and the reserved ranges of the unit out of use.
     // 5. Map the doorbell pages, before any device can write through the
     //    domain.
     // 6. Connect it, so the unit translates for its hardware IDs.
@@ -442,6 +557,12 @@ ScDmaDomainCreate(
         goto exit;
     }
 
+    // __ValidateRequesters logs the entry that it refuses.
+    status = __ValidateRequesters(&work->Parameters, managerID);
+    if (status != OS_EOK) {
+        goto exit;
+    }
+
     // __ValidateWindows logs the count or the entry that it refuses.
     status = __ValidateWindows(&work->Parameters, managerID);
     if (status != OS_EOK) {
@@ -473,11 +594,20 @@ ScDmaDomainCreate(
         goto exit;
     }
 
+    status = DMAIOMMUUnitGetReservedRanges(unit, &unitRanges, &unitRangeCount);
+    if (status != OS_EOK) {
+        ERROR("ScDmaDomainCreate: DMAIOMMUUnitGetReservedRanges domain %llu failed: %u",
+              (unsigned long long)id.Value, status);
+        goto exit;
+    }
+
     status = DMADomainLayoutBuild(
         id.Value,
         limit,
         &work->Parameters.Windows[0],
         work->Parameters.WindowCount,
+        unitRanges,
+        unitRangeCount,
         &work->Layout
     );
     if (status != OS_EOK) {

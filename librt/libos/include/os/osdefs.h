@@ -120,6 +120,8 @@ typedef enum oserr {
     OS_EMSGSIZE,            // Message is larger than the path allows
     OS_EAFNOSUPPORT,        // Address family is not supported
     OS_EWOULDBLOCK,         // Operation would block and blocking was not allowed
+    OS_ECONNRESET,          // Connection was reset by the peer
+    OS_EPIPE,               // The connection can no longer send
     
     __OS_ECOUNT
 } oserr_t;

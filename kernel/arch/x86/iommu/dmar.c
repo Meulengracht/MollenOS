@@ -783,3 +783,28 @@ X86DmarCountReservedMemory(
     *countOut = count;
     return OS_EOK;
 }
+
+oserr_t
+X86DmarCountNamespaceDevices(
+    _In_  const X86DmarCatalogue_t* catalogue,
+    _In_  uint32_t                  unitIndex,
+    _Out_ uint32_t*                 countOut)
+{
+    const X86DmarUnit_t* unit;
+    uint32_t             count = 0;
+
+    if (catalogue == NULL || countOut == NULL ||
+        catalogue->State != X86DmarCatalogueDecoded || unitIndex >= catalogue->UnitCount) {
+        return OS_EINVALPARAMS;
+    }
+
+    unit = &catalogue->Units[unitIndex];
+    for (uint32_t i = 0; i < unit->DeviceCount; i++) {
+        if (catalogue->Devices[unit->FirstDevice + i].Type == X86DmarDeviceNamespace) {
+            count++;
+        }
+    }
+
+    *countOut = count;
+    return OS_EOK;
+}

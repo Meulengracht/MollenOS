@@ -18,7 +18,9 @@
  * A VT-d unit is an IOMMU: it sits between PCI devices and memory and
  * translates the addresses that devices use for DMA through page tables that
  * the kernel writes. This header has the calls that create, start, poll and
- * destroy one unit. No boot code calls them yet.
+ * destroy one unit, and the call that reads what firmware left running in it.
+ * The x86 unit list (../units.c) makes these calls, in builds with
+ * VALI_X86_IOMMU.
  *
  * Built for AMD64 only (docs/iommu-patch-5a.md, C6).
  */
@@ -51,6 +53,41 @@ typedef struct VTDDescription {
     uint8_t  HostAddressWidth;
 } VTDDescription_t;
 
+// What firmware left running in a VT-d unit.
+enum VTDFirmwareState {
+    VTDFirmwareIdle,        // Nothing is on. The unit may be started.
+    VTDFirmwareInUse,       // The queue, interrupt remapping or the
+                            // protected memory regions are on.
+                            // Translation is off.
+    VTDFirmwareTranslating  // Translation is on.
+};
+
+/**
+ * @brief Reads what firmware left running in a VT-d unit.
+ *
+ * Maps the register window and reads the global status register and the
+ * protected memory enable register. It writes no register, so it can be called
+ * for any unit of the DMAR table, also for one that VTDUnitCreate refuses.
+ * Call it before the kernel starts the unit. Afterwards the registers show
+ * what the kernel turned on.
+ *
+ * The register mapping stays in place for as long as the kernel runs (see
+ * X86MapDevice). VTDUnitCreate maps the window again, so call this once for
+ * each unit.
+ *
+ * @param description Firmware description of the unit.
+ * @param stateOut    Receives the state on success. Unchanged on failure.
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL arguments or a register
+ *         window or address width that can't be right, OS_EOOM if the window
+ *         could not be mapped, or OS_ENOTSUPPORTED if the global status
+ *         register reads as all ones, which means that no unit answers. Every
+ *         failure is logged.
+ */
+KERNELABI oserr_t KERNELAPI
+VTDReadFirmwareState(
+    _In_  const VTDDescription_t* description,
+    _Out_ enum VTDFirmwareState*  stateOut);
+
 /**
  * @brief Probes a VT-d unit and creates its software record.
  *
@@ -69,7 +106,8 @@ typedef struct VTDDescription {
  * A unit that can walk both table depths gets 4 level tables.
  *
  * Firmware may have left the unit running. Create does not check that.
- * VTDUnitStart does.
+ * VTDReadFirmwareState tells it before the unit is created, and VTDUnitStart
+ * refuses such a unit.
  *
  * Pass *unitOut as NULL. On failure, *unitOut stays NULL. The register mapping
  * stays in place for as long as the kernel runs (see X86MapDevice).

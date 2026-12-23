@@ -67,9 +67,17 @@ OSSystemQuery(
 
 /**
  * @brief Flushes a range of hardware cache lines.
+ *
+ * A program that writes code into its own memory must call this with
+ * CACHE_INSTRUCTION before it runs the code. Otherwise the CPU may run what the
+ * memory held before. The whole range must be mapped memory of the calling
+ * process that is in use: a page that was reserved but never touched makes the
+ * call fail. The range must also lie inside one allocation. Nothing is flushed
+ * when the call fails.
+ *
  * @param Cache Cache class to flush, such as CACHE_INSTRUCTION or CACHE_MEMORY.
  * @param Start Start address of the range to flush.
- * @param Length Length of the range in bytes.
+ * @param Length Length of the range in bytes. Must not be zero for CACHE_INSTRUCTION.
  * @return OS_EOK on success; otherwise, an error code.
  */
 CRTDECL(oserr_t,

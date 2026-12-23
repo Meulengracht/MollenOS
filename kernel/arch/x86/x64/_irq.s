@@ -31,6 +31,7 @@ global __clflush
 global __cli
 global __sti
 global __hlt
+global __sti_hlt
 global __getflags
 global __getcr2
 
@@ -75,6 +76,15 @@ __sti:
 __hlt:
 	hlt
 	ret 
+
+; void __sti_hlt(void)
+; Enables interrupts and halts the cpu until the next interrupt. Call with
+; interrupts disabled. The cpu holds interrupts back for one instruction after
+; sti, so a pending one is taken in the hlt and ends it. Put nothing in between
+__sti_hlt:
+	sti
+	hlt
+	ret
 
 ; uint32_t __getflags(void)
 ; Gets Rflags

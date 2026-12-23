@@ -44,6 +44,7 @@ static struct gracht_link_vali* g_serverLink = NULL;
 
 extern void   __crt_initialize(thread_storage_t* threadStorage, int isPhoenix);
 extern char** __crt_argv(int* argcOut);
+extern void   __crt_client_read_message(void);
 
 int
 __crt_get_server_iod(void)
@@ -159,7 +160,7 @@ __StartGrachtServer(
         num_events = ioset_wait(config.set_descriptor, &events[0], 32, NULL);
         for (int i = 0; i < num_events; i++) {
             if (events[i].data.iod == gracht_client_iod(GetGrachtClient())) {
-                gracht_client_wait_message(GetGrachtClient(), NULL, 0);
+                __crt_client_read_message();
             } else {
                 gracht_server_handle_event(g_server, events[i].data.iod, events[i].events);
             }

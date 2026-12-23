@@ -22,11 +22,13 @@ if (VALI_BUILD_FEATURE_ACPI)
 endif ()
 
 # The x86 IOMMU code is built for AMD64 only.
-# i386 keeps the stub hooks in components/iommu.c.
+# i386 keeps the stub hooks in components/iommu.c. AMD64 always compiles
+# iommu/units.c, but the hooks only call it with VALI_X86_IOMMU.
 set(X86_IOMMU_SOURCES)
 if ("${VALI_ARCH}" STREQUAL "amd64")
     list(APPEND X86_IOMMU_SOURCES
         iommu/dmar.c
+        iommu/units.c
         iommu/vtd/context.c
         iommu/vtd/fault.c
         iommu/vtd/queue.c
@@ -72,3 +74,7 @@ add_kernel_library(vali-x86 ""
 
         idt_stubs.c
 )
+
+if (VALI_X86_IOMMU AND "${VALI_ARCH}" STREQUAL "amd64")
+    target_compile_definitions(vali-x86 PRIVATE VALI_X86_IOMMU)
+endif ()

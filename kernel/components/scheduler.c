@@ -29,6 +29,7 @@
 #include <assert.h>
 #include <arch/thread.h>
 #include <arch/utils.h>
+#include <component/cpu.h>
 #include <component/domain.h>
 #include <component/timer.h>
 #include <debug.h>
@@ -54,6 +55,13 @@
 #define STATE_BLOCKED  5
 #define STATE_RUNNING  6
 
+// The state of a thread in the scheduler, and its place in the queues of its core.
+// WakeMessage carries a wake to that core when another core sends it. One message
+// is enough: the sender moves the object to STATE_QUEUEING first, and no other
+// wake is accepted until __QueueForScheduler on its core has ended that state.
+// With its own message a wake never fails for lack of one, however many threads
+// are woken at once.
+//
 // all timing units are in nanoseconds
 typedef struct SchedulerObject {
     element_t               Header;
@@ -69,6 +77,8 @@ typedef struct SchedulerObject {
     list_t*                 WaitQueueHandle;
     OSTimestamp_t           WakeUpTime;
     oserr_t                 TimeoutReason;
+
+    TxuMessage_t            WakeMessage;
 } SchedulerObject_t;
 
 static struct Transition {
@@ -276,7 +286,7 @@ __QueueObjectImmediately(
         }
         return OS_EOK;
     } else {
-        return TxuMessageSend(object->CoreId, CpuFunctionCustom, __QueueOnCoreFunction, object, 1);
+        return TxuMessageSendStored(object->CoreId, &object->WakeMessage, __QueueOnCoreFunction, object);
     }
 }
 

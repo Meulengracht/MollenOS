@@ -59,19 +59,21 @@ ArchIommuDiscover(void)
 
 oserr_t
 ArchIommuResolvePci(
-    _In_  uint32_t         segment,
-    _In_  uint16_t         requesterId,
-    _Out_ DMAIOMMURoute_t* routeOut)
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMURoute_t*        routeOut)
 {
-    if (routeOut == NULL) {
-        ERROR("ArchIommuResolvePci: missing route output for %u:%04x", segment, requesterId);
+    if (requester == NULL || routeOut == NULL) {
+        ERROR("ArchIommuResolvePci: missing requester or route output");
         return OS_EINVALPARAMS;
     }
 
+    // The IORT maps requester IDs to stream IDs without naming any bridge, so
+    // the path of the function is not used.
 #if defined(VALI_ARM64_SMMU)
-    return ArmSMMUUnitsResolvePci(segment, requesterId, routeOut);
+    return ArmSMMUUnitsResolvePci(requester->Segment, (uint16_t)requester->Id, routeOut);
 #else
-    TRACE("ArchIommuResolvePci: %u:%04x has no started SMMU unit in this build", segment, requesterId);
+    TRACE("ArchIommuResolvePci: %u:%04x has no started SMMU unit in this build",
+          requester->Segment, requester->Id);
     return OS_ENOTSUPPORTED;
 #endif
 }

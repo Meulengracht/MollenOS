@@ -301,4 +301,24 @@ X86DmarCountReservedMemory(
     _In_  uint32_t                  unitIndex,
     _Out_ uint32_t*                 countOut);
 
+/**
+ * @brief Counts the device entries of one unit that name an ACPI namespace
+ * device.
+ *
+ * Such a device is not a PCI function, but its DMA passes the unit. Only the
+ * entries of the unit itself count. Entries of other units and of reserved
+ * memory do not.
+ *
+ * @param catalogue A decoded catalogue.
+ * @param unitIndex The index of the unit in catalogue->Units.
+ * @param countOut  Receives the number of namespace device entries.
+ * @return OS_EOK, or OS_EINVALPARAMS for a NULL pointer, a unit index that is
+ *         not below UnitCount or a catalogue that is not decoded.
+ */
+KERNELAPI oserr_t KERNELABI
+X86DmarCountNamespaceDevices(
+    _In_  const X86DmarCatalogue_t* catalogue,
+    _In_  uint32_t                  unitIndex,
+    _Out_ uint32_t*                 countOut);
+
 #endif //!__X86_IOMMU_DMAR_H__

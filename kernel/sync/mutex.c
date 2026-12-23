@@ -125,6 +125,18 @@ __SlowLock(
         // thread took the mutex before this waiter could lock it.
         __SetFlags(mutex, MUTEX_FLAG_PENDING);
 
+        // MutexUnlock frees the mutex first and then reads the flag. If it read
+        // the flag before we set it, it wakes nobody. Try the lock once more now
+        // that the flag is set, or this thread could sleep on a free mutex.
+        if (__TryQuickLock(mutex, &owner) == OS_EOK) {
+            // Nobody else waits, so no unlock would clear the flag. It would
+            // only send every later unlock through the spinlock.
+            if (list_front(&mutex->BlockQueue) == NULL) {
+                __ClearFlags(mutex, MUTEX_FLAG_PENDING);
+            }
+            break;
+        }
+
         // block task and then reenable interrupts
         oserr = SchedulerBlock(&mutex->BlockQueue, deadline);
         if (oserr == OS_EOK) {
@@ -177,6 +189,7 @@ MutexDestruct(
     _In_ Mutex_t* mutex)
 {
     element_t* waiter;
+    irqstate_t intStatus;
 
     assert(mutex != NULL);
 
@@ -186,6 +199,8 @@ MutexDestruct(
     __ClearFlags(mutex, MUTEX_FLAG_PENDING);
     atomic_store(&mutex->Owner, UUID_INVALID);
 
+    // Interrupts are off for the same reason as in MutexUnlock.
+    intStatus = InterruptDisable();
     SpinlockAcquire(&mutex->Lock);
     waiter = list_front(&mutex->BlockQueue);
     while (waiter) {
@@ -194,6 +209,7 @@ MutexDestruct(
         waiter = list_front(&mutex->BlockQueue);
     }
     SpinlockRelease(&mutex->Lock);
+    InterruptRestoreState(intStatus);
 }
 
 oserr_t
@@ -235,6 +251,7 @@ MutexUnlock(
 {
     element_t* waiter;
     uuid_t     owner;
+    irqstate_t intStatus;
 
     if (!mutex) {
         return;
@@ -257,6 +274,10 @@ MutexUnlock(
     if (!__HasFlags(mutex, MUTEX_FLAG_PENDING))
         return;
 
+    // Keep interrupts off while we hold the spinlock. A waiter in __SlowLock
+    // spins on it with interrupts off. If we were preempted here, a waiter on
+    // the same core would never let us run again to release it.
+    intStatus = InterruptDisable();
     SpinlockAcquire(&mutex->Lock);
     waiter = list_front(&mutex->BlockQueue);
     if (waiter) {
@@ -268,4 +289,5 @@ MutexUnlock(
         }
     }
     SpinlockRelease(&mutex->Lock);
+    InterruptRestoreState(intStatus);
 }

@@ -21,9 +21,10 @@
  * placed one after the other. The backend supplies the table format: the
  * number of levels, entry width, index bits per level, size of the root and the
  * bits of an entry. This code walks the tables, reserves every table page a
- * mapping may need before anything is written, and writes and clears leaf
- * entries so that an interrupted call can be resumed. Each backend runs its
- * own barriers and TLB invalidations around these calls.
+ * mapping may need before anything is written, returns the pages that were not
+ * needed once the mapping is written, and writes and clears leaf entries so
+ * that an interrupted call can be resumed. Each backend runs its own barriers
+ * and TLB invalidations around these calls.
  */
 
 #ifndef __DMA_IOMMU_PAGE_TABLE_H__
@@ -187,9 +188,11 @@ typedef struct DMAIOMMUPageTable {
  * @brief Page table state of one mapping, embedded in a backend mapping record.
  *
  * SparePages holds the table pages set aside when the mapping was reserved, so
- * later leaf writes never run out of memory. InstalledBytes counts how many
+ * later leaf writes never run out of memory. It is empty once every leaf is
+ * written, because the write then returns the pages it did not need to the
+ * pool. A write that stopped early keeps them. InstalledBytes counts how many
  * bytes from the start of the mapping have leaf entries written. A stopped
- * write or clear can then be rolled back or retried.
+ * write can then be rolled back, and a stopped clear can be retried.
  */
 typedef struct DMAIOMMUPageTableMapping {
     const DMAIOMMUMappingConfig_t* Config;
@@ -257,7 +260,8 @@ DMAIOMMUPageTableDestroy(
  * address limits, transfer direction, page kind and the physical extents first. Then
  * reserves enough 4 KiB table pages for the worst case, where none of the
  * tables below the root exist yet. Later writes move pages from SparePages
- * into the table and never allocate.
+ * into the table and never allocate. DMAIOMMUPageTableWriteLeaves returns the
+ * pages that are left to the pool when it has written every leaf.
  *
  * On error nothing is counted in MappingCount and SparePages is empty, unless
  * returning the pages that were already reserved failed. Then the unit is
@@ -279,11 +283,13 @@ DMAIOMMUPageTableMappingReserve(
     _In_ DMAIOMMUPageTableMapping_t*    mapping);
 
 /**
- * @brief Returns the unused spare pages of a mapping and drops its reservation.
+ * @brief Returns the spare pages a mapping still holds and drops its reservation.
  *
  * Hold the unit mutex. Every leaf entry of this mapping must already be
- * cleared. On error the unit is marked failed and the remaining pages stay in
- * SparePages, so the caller must keep mapping allocated.
+ * cleared. A mapping holds spare pages here when it was never written, or when
+ * its write stopped early or could not return them. On error the unit is marked
+ * failed and the remaining pages stay in SparePages, so the caller must keep
+ * mapping allocated.
  *
  * @param table   Page table where the mapping was reserved.
  * @param mapping Mapping to release.
@@ -316,13 +322,25 @@ DMAIOMMUPageTableMappingHoldsPages(
  * (and passed to Flush, if the unit has one). The backend must still run its
  * barrier and TLB invalidation before the hardware uses them.
  *
+ * When every leaf is written, the pages left in SparePages go back to the
+ * table memory pool. The linked tables stay until DMAIOMMUPageTableDestroy, so
+ * the mapping can be cleared, and written to the same table again, without
+ * them. A write that stops early keeps its spare pages. It cannot be continued:
+ * clear the mapping before it is written again or released.
+ *
+ * If returning a spare page fails, the unit is marked failed and the remaining
+ * pages stay in SparePages. Every leaf is written at that point and
+ * InstalledBytes covers the whole mapping, so the caller must clear it like
+ * any other failed write.
+ *
  * @param table       Target page table.
  * @param mapping     Reserved mapping to install.
  * @param poll        Callback run before each leaf write.
  * @param pollContext Pointer passed to poll.
  * @return OS_EOK on success, OS_EEXISTS if a page is already mapped, any
- *         status other than OS_EOK from poll, or OS_EUNKNOWN when the tables
- *         are damaged (which marks the unit failed).
+ *         status other than OS_EOK from poll, OS_EUNKNOWN when the tables are
+ *         damaged (which marks the unit failed), or the error from returning
+ *         a spare page (which also marks the unit failed).
  */
 KERNELABI oserr_t KERNELAPI
 DMAIOMMUPageTableWriteLeaves(

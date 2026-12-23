@@ -417,15 +417,22 @@ SetFileSizeFromFd(
         _In_ int    fileDescriptor,
         _In_ size_t size)
 {
-    stdio_handle_t* handle = stdio_handle_get(fileDescriptor);
+    stdio_handle_t* handle = stdio_handle_acquire(fileDescriptor);
+    uuid_t          fileHandle;
     UInteger64_t    value;
 
     if (stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         return OS_EINVALPARAMS;
     }
 
+    // filed only needs the ID of the file, so the use is given back before the
+    // wait for the answer.
+    fileHandle = handle->OSHandle.ID;
+    stdio_handle_release(handle);
+
     value.QuadPart = size;
-    return OSSetFileSize(handle->OSHandle.ID, &value);
+    return OSSetFileSize(fileHandle, &value);
 }
 
 oserr_t
@@ -477,19 +484,26 @@ ChangeFileHandleAccessFromFd(
         _In_ unsigned int access)
 {
     struct vali_link_message msg    = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    stdio_handle_t*          handle = stdio_handle_get(fileDescriptor);
+    stdio_handle_t*          handle = stdio_handle_acquire(fileDescriptor);
+    uuid_t                   fileHandle;
     oserr_t                  oserr;
     int                      status;
 
     if (stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         return OS_EINVALPARAMS;
     }
+
+    // filed only needs the ID of the file, so the use is given back before the
+    // wait for the answer.
+    fileHandle = handle->OSHandle.ID;
+    stdio_handle_release(handle);
 
     status = sys_file_set_access(
             GetGrachtClient(),
             &msg.base,
             __crt_process_id(),
-            handle->OSHandle.ID,
+            fileHandle,
             access
     );
     if (status) {
@@ -530,19 +544,26 @@ GetFilePathFromFd(
     _In_ size_t maxLength)
 {
     struct vali_link_message msg    = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    stdio_handle_t*          handle = stdio_handle_get(fileDescriptor);
+    stdio_handle_t*          handle = stdio_handle_acquire(fileDescriptor);
+    uuid_t                   fileHandle;
     oserr_t                  oserr;
     int                      status;
 
     if (stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         return OS_EINVALPARAMS;
     }
+
+    // filed only needs the ID of the file, so the use is given back before the
+    // wait for the answer.
+    fileHandle = handle->OSHandle.ID;
+    stdio_handle_release(handle);
     
     status = sys_file_get_path(
             GetGrachtClient(),
             &msg.base,
             __crt_process_id(),
-            handle->OSHandle.ID
+            fileHandle
     );
     if (status) {
         return OS_EPROTOCOL;
@@ -592,20 +613,27 @@ GetStorageInformationFromFd(
         _In_ OSStorageDescriptor_t* descriptor)
 {
     struct vali_link_message   msg    = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    stdio_handle_t*            handle = stdio_handle_get(fileDescriptor);
+    stdio_handle_t*            handle = stdio_handle_acquire(fileDescriptor);
+    uuid_t                     fileHandle;
     oserr_t                    oserr;
     int                        status;
     struct sys_disk_descriptor gdescriptor;
 
     if (descriptor == NULL || stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         return OS_EINVALPARAMS;
     }
+
+    // filed only needs the ID of the file, so the use is given back before the
+    // wait for the answer.
+    fileHandle = handle->OSHandle.ID;
+    stdio_handle_release(handle);
 
     status = sys_file_ststat(
             GetGrachtClient(),
             &msg.base,
             __crt_process_id(),
-            handle->OSHandle.ID
+            fileHandle
     );
     if (status) {
         return OS_EPROTOCOL;
@@ -661,20 +689,27 @@ GetFileSystemInformationFromFd(
         _In_ OSFileSystemDescriptor_t* descriptor)
 {
     struct vali_link_message         msg    = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    stdio_handle_t*                  handle = stdio_handle_get(fileDescriptor);
+    stdio_handle_t*                  handle = stdio_handle_acquire(fileDescriptor);
+    uuid_t                           fileHandle;
     oserr_t                          oserr;
     int                              status;
     struct sys_filesystem_descriptor gdescriptor;
 
     if (descriptor == NULL || stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         return OS_EINVALPARAMS;
     }
+
+    // filed only needs the ID of the file, so the use is given back before the
+    // wait for the answer.
+    fileHandle = handle->OSHandle.ID;
+    stdio_handle_release(handle);
     
     status = sys_file_fsstat(
             GetGrachtClient(),
             &msg.base,
             __crt_process_id(),
-            handle->OSHandle.ID
+            fileHandle
     );
     if (status) {
         return OS_EPROTOCOL;
@@ -730,20 +765,27 @@ GetFileInformationFromFd(
         _In_ OSFileDescriptor_t* descriptor)
 {
     struct vali_link_message   msg    = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    stdio_handle_t*            handle = stdio_handle_get(fileDescriptor);
+    stdio_handle_t*            handle = stdio_handle_acquire(fileDescriptor);
+    uuid_t                     fileHandle;
     oserr_t                    oserr;
     int                        status;
     struct sys_file_descriptor gdescriptor;
 
     if (descriptor == NULL || stdio_handle_signature(handle) != FILE_SIGNATURE) {
+        stdio_handle_release(handle);
         return OS_EINVALPARAMS;
     }
+
+    // filed only needs the ID of the file, so the use is given back before the
+    // wait for the answer.
+    fileHandle = handle->OSHandle.ID;
+    stdio_handle_release(handle);
 
     status = sys_file_fstat(
             GetGrachtClient(),
             &msg.base,
             __crt_process_id(),
-            handle->OSHandle.ID
+            fileHandle
     );
     if (status) {
         return OS_EPROTOCOL;

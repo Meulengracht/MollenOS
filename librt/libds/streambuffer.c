@@ -44,6 +44,12 @@
 #define STREAMBUFFER_HAS_MULTIPLE_WRITERS(stream) ((stream)->options & STREAMBUFFER_MULTIPLE_WRITERS)
 #define STREAMBUFFER_WAIT_FLAGS(stream)           (((stream)->options & STREAMBUFFER_GLOBAL) ? FUTEX_FLAG_WAIT : (FUTEX_FLAG_WAIT | FUTEX_FLAG_PRIVATE))
 #define STREAMBUFFER_WAKE_FLAGS(stream)           (((stream)->options & STREAMBUFFER_GLOBAL) ? FUTEX_FLAG_WAKE : (FUTEX_FLAG_WAKE | FUTEX_FLAG_PRIVATE))
+#define STREAMBUFFER_IS_ENDED(stream)             ((atomic_load(&(stream)->options) & STREAMBUFFER_ENDED) != 0)
+
+// Parts of a wait word (see streambuffer_t). STREAMBUFFER_WAIT_SLEEPER is set
+// while a thread may sleep on the word. Every wake adds STREAMBUFFER_WAIT_STEP.
+#define STREAMBUFFER_WAIT_SLEEPER 0x1
+#define STREAMBUFFER_WAIT_STEP    0x2
 
 typedef struct sb_packethdr {
     size_t packet_len;
@@ -59,8 +65,8 @@ streambuffer_dump(
         atomic_load(&stream->producer_index), atomic_load(&stream->producer_comitted_index));
     dstrace("[dump] consumer_index %u, consumer_comitted_index %u",
         atomic_load(&stream->consumer_index), atomic_load(&stream->consumer_comitted_index));
-    dstrace("[dump] producer_count %u, consumer_count %u",
-        atomic_load(&stream->producer_count), atomic_load(&stream->consumer_count));
+    dstrace("[dump] producer_wait_word 0x%x, consumer_wait_word 0x%x",
+        atomic_load(&stream->producer_wait_word), atomic_load(&stream->consumer_wait_word));
 }
 
 void
@@ -188,6 +194,105 @@ bytes_readable(
     return distance <= capacity ? distance : 0;
 }
 
+// Sleeps until the other side of the stream changes the index at
+// watched_index, or until the stream is ended. seen_index is the value the
+// caller read from watched_index before it decided to wait.
+//
+// The sleeper sets the sleeper bit of its wait word first and looks at the
+// stream again after that. A waker changes the index or ends the stream first
+// and reads the wait word after that. So either the sleeper sees the change
+// here, or the waker sees the bit and changes the word, and the kernel then
+// refuses the sleep because the word no longer holds the expected value.
+//
+// Returns OS_EOK when the caller must look at the stream again, or the result
+// of the wait. The bit may stay set when no sleep happens, which costs one wake
+// call later.
+static oserr_t
+__WaitForOtherSide(
+    _In_ streambuffer_t*            stream,
+    _In_ _Atomic(int)*              wait_word,
+    _In_ _Atomic(unsigned int)*     watched_index,
+    _In_ unsigned int               seen_index,
+    _In_ streambuffer_rw_options_t* options)
+{
+    OSFutexParameters_t parameters;
+    int                 expected;
+
+    expected = atomic_fetch_or(wait_word, STREAMBUFFER_WAIT_SLEEPER) | STREAMBUFFER_WAIT_SLEEPER;
+    if (atomic_load(watched_index) != seen_index || STREAMBUFFER_IS_ENDED(stream)) {
+        return OS_EOK;
+    }
+
+    parameters.Futex0    = wait_word;
+    parameters.Expected0 = expected;
+    parameters.Deadline  = options->deadline;
+    parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
+    return dswait(&parameters, options->async_context);
+}
+
+// Wakes every thread that sleeps on wait_word. The caller must have changed
+// the index the sleepers watch, or ended the stream, before this call. While
+// the sleeper bit is clear this is one load. Otherwise the bit is cleared and
+// the number in the word is moved on, so a sleeper that announced itself
+// before the change cannot go to sleep on the old value.
+static void
+__WakeSleepers(
+    _In_ streambuffer_t* stream,
+    _In_ _Atomic(int)*   wait_word)
+{
+    OSFutexParameters_t parameters;
+    int                 word = atomic_load(wait_word);
+    int                 next;
+
+    while (word & STREAMBUFFER_WAIT_SLEEPER) {
+        // Unsigned arithmetic, so the number may roll over without overflow of
+        // a signed value.
+        next = (int)(((unsigned int)word & ~(unsigned int)STREAMBUFFER_WAIT_SLEEPER) + (unsigned int)STREAMBUFFER_WAIT_STEP);
+        if (atomic_compare_exchange_weak(wait_word, &word, next)) {
+            // The count of threads to wake goes in Expected0.
+            parameters.Futex0    = wait_word;
+            parameters.Expected0 = INT_MAX;
+            parameters.Flags     = STREAMBUFFER_WAKE_FLAGS(stream);
+            dswake(&parameters);
+            return;
+        }
+    }
+}
+
+// Fills in the place of length bytes of the ring that start offset bytes after
+// the ring position index. Returns 0 for a length of zero, else 1, or 2 when the
+// bytes wrap around the end of the ring. The caller checks that the bytes fit.
+static int
+__RingSpans(
+    _In_  streambuffer_t*     stream,
+    _In_  unsigned int        index,
+    _In_  size_t              offset,
+    _In_  size_t              length,
+    _Out_ streambuffer_span_t spans[2])
+{
+    size_t start;
+    size_t first;
+
+    if (length == 0) {
+        return 0;
+    }
+
+    // The start stays inside the ring whatever the shared index holds.
+    start = (index % stream->capacity + offset) % stream->capacity;
+    first = MIN(length, stream->capacity - start);
+
+    // What does not fit before the end of the ring continues at its start.
+    spans[0].data = &stream->buffer[start];
+    spans[0].length = first;
+    if (first == length) {
+        return 1;
+    }
+
+    spans[1].data = &stream->buffer[0];
+    spans[1].length = length - first;
+    return 2;
+}
+
 static void
 streambuffer_try_truncate(
     _In_ streambuffer_t* stream,
@@ -260,14 +365,20 @@ streambuffer_stream_out(
         _In_ size_t                     length,
         _In_ streambuffer_rw_options_t* options)
 {
-    const uint8_t*      casted_ptr    = (const uint8_t*)buffer;
-    size_t              bytes_written = 0;
-    OSFutexParameters_t parameters;
-    oserr_t             oserr;
+    const uint8_t*            casted_ptr       = (const uint8_t*)buffer;
+    size_t                    bytes_written    = 0;
+    streambuffer_rw_options_t blocking_options = { 0 };
+    oserr_t                   oserr;
     dstrace("[streambuffer_stream_out] 0x%" PRIxIN ", length %" PRIuIN ", options 0x%x",
         buffer, length, options);
     //streambuffer_dump(stream);
     
+    // A null options pointer means a blocking call without flags, deadline
+    // or async context.
+    if (options == NULL) {
+        options = &blocking_options;
+    }
+
     // Has the streambuffer been disabled?
     if (stream->options & STREAMBUFFER_DISABLED) {
         return 0;
@@ -280,6 +391,11 @@ streambuffer_stream_out(
 
     // Make sure we write all the bytes
     while (bytes_written < length) {
+        // An ended stream takes no more bytes, so stop with what was written.
+        if (STREAMBUFFER_IS_ENDED(stream)) {
+            break;
+        }
+
         // when we check, we must check how many bytes are actually allocated, not committed
         // as we have to take into account current writers. The read index however
         // we have to only take into account how many bytes are actually read
@@ -294,12 +410,8 @@ streambuffer_stream_out(
                 break;
             }
             
-            parameters.Futex0    = (atomic_int*)&stream->consumer_comitted_index;
-            parameters.Expected0 = (int)read_index;
-            parameters.Deadline  = options->deadline;
-            parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
-            atomic_fetch_add(&stream->producer_count, 1);
-            oserr = dswait(&parameters, options->async_context);
+            oserr = __WaitForOtherSide(stream, &stream->producer_wait_word,
+                &stream->consumer_comitted_index, read_index, options);
             if (oserr == OS_ETIMEOUT) {
                 // The deadline passed. Waiting again would return at once and
                 // keep the loop spinning.
@@ -308,8 +420,10 @@ streambuffer_stream_out(
             continue; // Start over
         }
         
-        // Handle overwrite, empty the queue by the needed amount of bytes
-        if (bytes_available < (length - bytes_written)) {
+        // Handle overwrite, empty the queue by the needed amount of bytes. A
+        // stream without overwrite never drops unread bytes: a partial write
+        // writes what fits and goes around the loop for the rest.
+        if (bytes_available < (length - bytes_written) && STREAMBUFFER_CAN_OVERWRITE(stream)) {
             streambuffer_try_truncate(stream, options->flags, (length - bytes_written));
             continue;
         }
@@ -335,12 +449,7 @@ streambuffer_stream_out(
         }
 
         atomic_store(&stream->producer_comitted_index, __AdvanceIndex(stream->capacity, write_index, bytes_comitted));
-        parameters.Expected0 = atomic_exchange(&stream->consumer_count, 0);
-        if (parameters.Expected0 != 0) {
-            parameters.Futex0 = (atomic_int*)&stream->producer_comitted_index;
-            parameters.Flags  = STREAMBUFFER_WAKE_FLAGS(stream);
-            dswake(&parameters);
-        }
+        __WakeSleepers(stream, &stream->consumer_wait_word);
     }
     return bytes_written;
 }
@@ -352,12 +461,18 @@ streambuffer_write_packet_start(
         _In_ streambuffer_rw_options_t* options,
         _In_ streambuffer_packet_ctx_t* packetCtx)
 {
-    size_t              bytes_allocated = 0;
-    OSFutexParameters_t parameters;
-    oserr_t             oserr;
-    size_t              adjusted_length;
-    sb_packethdr_t      header = { .packet_len = length };
+    size_t                    bytes_allocated  = 0;
+    streambuffer_rw_options_t blocking_options = { 0 };
+    oserr_t                   oserr;
+    size_t                    adjusted_length;
+    sb_packethdr_t            header = { .packet_len = length };
     
+    // A null options pointer means a blocking call without flags, deadline
+    // or async context.
+    if (options == NULL) {
+        options = &blocking_options;
+    }
+
     // Has the streambuffer been disabled?
     if (stream->options & STREAMBUFFER_DISABLED) {
         return 0;
@@ -372,6 +487,11 @@ streambuffer_write_packet_start(
     
     // Make sure we write all the bytes in one go
     while (!bytes_allocated) {
+        // An ended stream takes no more packets.
+        if (STREAMBUFFER_IS_ENDED(stream)) {
+            break;
+        }
+
         // when we check, we must check how many bytes are actually allocated, not committed
         // as we have to take into account current writers. The read index however
         // we have to only take into account how many bytes are actually read
@@ -386,13 +506,8 @@ streambuffer_write_packet_start(
                 break;
             }
             
-            parameters.Futex0    = (atomic_int*)&stream->consumer_comitted_index;
-            parameters.Expected0 = (int)read_index;
-            parameters.Deadline  = options->deadline;
-            parameters.Flags     = (stream->options & STREAMBUFFER_GLOBAL) ? FUTEX_FLAG_WAIT :
-                                    FUTEX_FLAG_WAIT | FUTEX_FLAG_PRIVATE;
-            atomic_fetch_add(&stream->producer_count, 1);
-            oserr = dswait(&parameters, options->async_context);
+            oserr = __WaitForOtherSide(stream, &stream->producer_wait_word,
+                &stream->consumer_comitted_index, read_index, options);
             if (oserr == OS_ETIMEOUT) {
                 // The deadline passed. Waiting again would return at once and
                 // keep the loop spinning.
@@ -452,7 +567,6 @@ streambuffer_write_packet_end(
         _In_ streambuffer_packet_ctx_t* packetCtx)
 {
     streambuffer_t*     stream = packetCtx->_stream;
-    OSFutexParameters_t parameters;
     size_t              adjusted_length;
     
     // Synchronize with other producers, we must wait for our turn to increament
@@ -471,12 +585,7 @@ streambuffer_write_packet_end(
         &stream->producer_comitted_index,
         __AdvanceIndex(stream->capacity, packetCtx->_base, adjusted_length)
     );
-    parameters.Expected0 = atomic_exchange(&stream->consumer_count, 0);
-    if (parameters.Expected0 != 0) {
-        parameters.Futex0 = (atomic_int*)&stream->producer_comitted_index;
-        parameters.Flags = STREAMBUFFER_WAKE_FLAGS(stream);
-        dswake(&parameters);
-    }
+    __WakeSleepers(stream, &stream->consumer_wait_word);
 }
 
 size_t
@@ -486,14 +595,20 @@ streambuffer_stream_in(
         _In_ size_t                     length,
         _In_ streambuffer_rw_options_t* options)
 {
-    uint8_t*          casted_ptr = (uint8_t*)buffer;
-    size_t              bytes_read = 0;
-    OSFutexParameters_t parameters;
-    oserr_t             oserr;
+    uint8_t*                  casted_ptr       = (uint8_t*)buffer;
+    size_t                    bytes_read       = 0;
+    streambuffer_rw_options_t blocking_options = { 0 };
+    oserr_t                   oserr;
     dstrace("[streambuffer_stream_in] 0x%" PRIxIN ", length %" PRIuIN ", options 0x%x",
         buffer, length, options);
     //streambuffer_dump(stream);
     
+    // A null options pointer means a blocking call without flags, deadline
+    // or async context.
+    if (options == NULL) {
+        options = &blocking_options;
+    }
+
     // Has the streambuffer been disabled?
     if (stream->options & STREAMBUFFER_DISABLED) {
         return 0;
@@ -501,6 +616,10 @@ streambuffer_stream_in(
 
     // Make sure there are bytes to read
     while (bytes_read < length) {
+        // Read the end flag before the indices. Every byte was committed before
+        // the stream was ended, so the indices read after the flag hold them all.
+        int          ended           = STREAMBUFFER_IS_ENDED(stream);
+
         // when we check, we must check how many bytes are actually allocated, not currently comitted
         // as we have to take into account current readers. The write-index however
         // we have to only take into account how many bytes are actually comitted
@@ -510,17 +629,17 @@ streambuffer_stream_in(
             bytes_readable(stream->capacity, read_index, write_index), 
             length - bytes_read);
         size_t       bytes_comitted  = bytes_available;
-        if (!STREAMBUFFER_CAN_READ(options->flags, bytes_available, (length - bytes_read))) {
-            if (!STREAMBUFFER_CAN_BLOCK(options->flags)) {
+
+        // No more bytes come to an ended stream, so the bytes that are left are
+        // taken even when they are fewer than asked for.
+        if (!STREAMBUFFER_CAN_READ(options->flags, bytes_available, (length - bytes_read)) &&
+            !(ended && bytes_available != 0)) {
+            if (ended || !STREAMBUFFER_CAN_BLOCK(options->flags)) {
                 break;
             }
             
-            parameters.Futex0    = (atomic_int*)&stream->producer_comitted_index;
-            parameters.Expected0 = (int)write_index;
-            parameters.Deadline  = options->deadline;
-            parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
-            atomic_fetch_add(&stream->consumer_count, 1);
-            oserr = dswait(&parameters, options->async_context);
+            oserr = __WaitForOtherSide(stream, &stream->consumer_wait_word,
+                &stream->producer_comitted_index, write_index, options);
             if (oserr == OS_ETIMEOUT) {
                 // The deadline passed. Waiting again would return at once and
                 // keep the loop spinning.
@@ -561,12 +680,7 @@ streambuffer_stream_in(
         }
 
         atomic_store(&stream->consumer_comitted_index, __AdvanceIndex(stream->capacity, read_index, bytes_comitted));
-        parameters.Expected0 = atomic_exchange(&stream->producer_count, 0);
-        if (parameters.Expected0 != 0) {
-            parameters.Futex0 = (atomic_int*)&stream->consumer_comitted_index;
-            parameters.Flags  = STREAMBUFFER_WAKE_FLAGS(stream);
-            dswake(&parameters);
-        }
+        __WakeSleepers(stream, &stream->producer_wait_word);
         break;
     }
     return bytes_read;
@@ -578,12 +692,18 @@ streambuffer_read_packet_start(
         _In_ streambuffer_rw_options_t* options,
         _In_ streambuffer_packet_ctx_t* packetCtx)
 {
-    size_t              bytes_read = 0;
-    sb_packethdr_t      header;
-    OSFutexParameters_t parameters;
-    oserr_t             oserr;
+    size_t                    bytes_read       = 0;
+    streambuffer_rw_options_t blocking_options = { 0 };
+    sb_packethdr_t            header;
+    oserr_t                   oserr;
     //streambuffer_dump(stream);
     
+    // A null options pointer means a blocking call without flags, deadline
+    // or async context.
+    if (options == NULL) {
+        options = &blocking_options;
+    }
+
     // Has the streambuffer been disabled?
     if (stream->options & STREAMBUFFER_DISABLED) {
         return 0;
@@ -591,6 +711,10 @@ streambuffer_read_packet_start(
 
     // Make sure there are bytes to read
     while (!bytes_read) {
+        // Read the end flag before the indices, so a packet committed before
+        // the stream was ended is seen.
+        int          ended           = STREAMBUFFER_IS_ENDED(stream);
+
         // when we check, we must check how many bytes are actually allocated, not currently comitted
         // as we have to take into account current readers. The write-index however
         // we have to only take into account how many bytes are actually comitted
@@ -602,7 +726,7 @@ streambuffer_read_packet_start(
         // Validate that it is indeed a header we are looking at, and then readjust
         // the number of bytes available, since we want to block as long as the entire packet
         // is not written into the pipe
-        if (bytes_available) {
+        if (bytes_available >= sizeof(sb_packethdr_t)) {
             streambuffer_read_packet_data(
                     &header,
                     sizeof(sb_packethdr_t),
@@ -611,21 +735,35 @@ streambuffer_read_packet_start(
                         ._state = read_index,
                     }
             );
+
+            // The writer may be another process, so the length can be any value.
+            // Refuse one that streambuffer_write_packet_start does not write. This
+            // is checked before the header size is added, as the sum can overflow.
+            if (header.packet_len == 0 || header.packet_len > (stream->capacity - sizeof(sb_packethdr_t))) {
+                // Another reader may have taken the packet while the header was
+                // read, and a writer may have used the room again. The length is
+                // only bad when the read index has not moved. This writes the same
+                // index back, so nothing is taken from the stream.
+                if (!atomic_compare_exchange_strong(&stream->consumer_index,
+                        &read_index, read_index)) {
+                    continue;
+                }
+
+                // The header stays where it is, so waiting would not help.
+                break;
+            }
             length = header.packet_len + sizeof(sb_packethdr_t);
         }
         bytes_available = MIN(bytes_available, length);
         
         if (bytes_available < length) {
-            if (!STREAMBUFFER_CAN_BLOCK(options->flags)) {
+            // No more packets come to an ended stream.
+            if (ended || !STREAMBUFFER_CAN_BLOCK(options->flags)) {
                 break;
             }
             
-            parameters.Futex0    = (atomic_int*)&stream->producer_comitted_index;
-            parameters.Expected0 = (int)write_index;
-            parameters.Deadline  = options->deadline;
-            parameters.Flags     = STREAMBUFFER_WAIT_FLAGS(stream);
-            atomic_fetch_add(&stream->consumer_count, 1);
-            oserr = dswait(&parameters, options->async_context);
+            oserr = __WaitForOtherSide(stream, &stream->consumer_wait_word,
+                &stream->producer_comitted_index, write_index, options);
             if (oserr == OS_ETIMEOUT) {
                 // The deadline passed before a whole packet arrived. Waiting
                 // again would return at once and keep the loop spinning.
@@ -680,7 +818,6 @@ void
 streambuffer_read_packet_end(
         _In_ streambuffer_packet_ctx_t* packetCtx)
 {
-    OSFutexParameters_t parameters;
     streambuffer_t*     stream = packetCtx->_stream;
 
     // Synchronize with other consumers, we must wait for our turn to increament
@@ -705,12 +842,7 @@ streambuffer_read_packet_end(
             packetCtx->_length
         )
     );
-    parameters.Expected0 = atomic_exchange(&stream->producer_count, 0);
-    if (parameters.Expected0 != 0) {
-        parameters.Futex0 = (atomic_int*)&stream->consumer_comitted_index;
-        parameters.Flags  = STREAMBUFFER_WAKE_FLAGS(stream);
-        dswake(&parameters);
-    }
+    __WakeSleepers(stream, &stream->producer_wait_word);
 }
 
 int
@@ -720,26 +852,110 @@ streambuffer_packet_spans(
         _Out_ streambuffer_span_t        spans[2])
 {
     streambuffer_t* stream = packetCtx->_stream;
-    size_t          index = packetCtx->_state % stream->capacity;
-    size_t          first = MIN(length, stream->capacity - index);
+    int             count;
 
-    if (length == 0) {
+    // The bytes start at the current position of the context. The context
+    // moves past them. A length of zero leaves the context alone.
+    count = __RingSpans(stream, packetCtx->_state, 0, length, spans);
+    if (count == 0) {
         return 0;
     }
 
-    // The bytes start at the current position of the context. What does not
-    // fit before the end of the ring continues at its start.
-    spans[0].data = &stream->buffer[index];
-    spans[0].length = first;
-    packetCtx->_state = (unsigned int)((index + first) % stream->capacity);
-    if (first == length) {
-        return 1;
+    packetCtx->_state = (unsigned int)((packetCtx->_state % stream->capacity + length) % stream->capacity);
+    return count;
+}
+
+int
+streambuffer_stream_peek_spans(
+        _In_  streambuffer_t*     stream,
+        _In_  size_t              offset,
+        _In_  size_t              length,
+        _Out_ streambuffer_span_t spans[2])
+{
+    unsigned int write_index = atomic_load(&stream->producer_comitted_index);
+    unsigned int read_index  = atomic_load(&stream->consumer_index);
+    size_t       readable    = bytes_readable(stream->capacity, read_index, write_index);
+
+    // Written so offset + length cannot overflow.
+    if (length == 0 || offset > readable || length > readable - offset) {
+        return 0;
+    }
+    return __RingSpans(stream, read_index, offset, length, spans);
+}
+
+size_t
+streambuffer_stream_consume(
+        _In_ streambuffer_t* stream,
+        _In_ size_t          length)
+{
+    unsigned int write_index = atomic_load(&stream->producer_comitted_index);
+    unsigned int read_index  = atomic_load(&stream->consumer_index);
+    size_t       removed     = MIN(bytes_readable(stream->capacity, read_index, write_index), length);
+    unsigned int next_index;
+
+    if (removed == 0) {
+        return 0;
     }
 
-    spans[1].data = &stream->buffer[0];
-    spans[1].length = length - first;
-    packetCtx->_state = (unsigned int)(length - first);
-    return 2;
+    // There is one reader, so nobody else moves the read indices. The
+    // committed index tells writers that the room is free again.
+    next_index = __AdvanceIndex(stream->capacity, read_index, removed);
+    atomic_store(&stream->consumer_index, next_index);
+    atomic_store(&stream->consumer_comitted_index, next_index);
+    __WakeSleepers(stream, &stream->producer_wait_word);
+    return removed;
+}
+
+int
+streambuffer_stream_reserve_spans(
+        _In_  streambuffer_t*     stream,
+        _In_  size_t              offset,
+        _In_  size_t              length,
+        _Out_ streambuffer_span_t spans[2])
+{
+    unsigned int write_index = atomic_load(&stream->producer_index);
+    unsigned int read_index  = atomic_load(&stream->consumer_comitted_index);
+    size_t       room        = bytes_writable(stream->capacity, read_index, write_index);
+
+    // Written so offset + length cannot overflow.
+    if (length == 0 || offset > room || length > room - offset) {
+        return 0;
+    }
+    return __RingSpans(stream, write_index, offset, length, spans);
+}
+
+size_t
+streambuffer_stream_commit(
+        _In_ streambuffer_t* stream,
+        _In_ size_t          length)
+{
+    unsigned int write_index = atomic_load(&stream->producer_index);
+    unsigned int read_index  = atomic_load(&stream->consumer_comitted_index);
+    size_t       committed   = MIN(bytes_writable(stream->capacity, read_index, write_index), length);
+    unsigned int next_index;
+
+    if (committed == 0) {
+        return 0;
+    }
+
+    // There is one writer, so nobody else moves the write indices. The
+    // committed index tells readers that the bytes are there.
+    next_index = __AdvanceIndex(stream->capacity, write_index, committed);
+    atomic_store(&stream->producer_index, next_index);
+    atomic_store(&stream->producer_comitted_index, next_index);
+    __WakeSleepers(stream, &stream->consumer_wait_word);
+    return committed;
+}
+
+void
+streambuffer_end(
+        _In_ streambuffer_t* stream)
+{
+    // Set the flag before reading the wait words. A sleeper sets its bit
+    // before it reads the flag, so one of the two sees the other.
+    atomic_fetch_or(&stream->options, STREAMBUFFER_ENDED);
+    __WakeSleepers(stream, &stream->consumer_wait_word);
+    __WakeSleepers(stream, &stream->producer_wait_word);
 }
 
 #if 0

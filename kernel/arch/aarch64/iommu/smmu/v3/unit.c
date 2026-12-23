@@ -291,10 +291,14 @@ SMMUv3UnitCreate(
         return status;
     }
 
-    config.Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE;
-    config.AddressLimit = unit->Stage2.AddressLimit;
-    config.PhysicalLimit = unit->Stage2.PhysicalLimit;
-    config.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS;
+    // An SMMU has no device addresses that it leaves untranslated, so the
+    // reserved ranges stay empty.
+    config = (DMAIOMMUUnitConfig_t) {
+        .Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE,
+        .AddressLimit = unit->Stage2.AddressLimit,
+        .PhysicalLimit = unit->Stage2.PhysicalLimit,
+        .CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS
+    };
 
     status = DMAIOMMUUnitCreate(
         &config,

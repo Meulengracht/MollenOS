@@ -489,7 +489,7 @@ VTDMappingRemove(
     _In_     void*    mapping,
     _In_     uint64_t timeoutNs);
 
-// Frees a mapping record and the table pages no other mapping uses.
+// Frees a mapping record and the reserved table pages it still holds.
 KERNELABI void KERNELAPI
 VTDMappingDestroy(
     _In_     void* space,

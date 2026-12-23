@@ -207,6 +207,78 @@ __EXTERN uint64_t ApicReadIoEntry(SystemInterruptController_t *IoApic, int Pin);
 __EXTERN void ApicWriteIoEntry(SystemInterruptController_t *IoApic, int Pin, uint64_t Data);
 
 /**
+ * @brief Takes the lock of the x86 interrupt controller registers, with local
+ * interrupts off: the select and window registers of every I/O APIC, and the
+ * IMR and ELCR registers of the legacy PIC.
+ * 
+ * ApicReadIoEntry, ApicWriteIoEntry and the entry functions below take it
+ * themselves. Never take it twice.
+ */
+KERNELAPI void KERNELABI
+ApicLock(void);
+
+/**
+ * @brief Releases the lock taken by ApicLock and restores
+ * the local interrupt state from before.
+ */
+KERNELAPI void KERNELABI
+ApicUnlock(void);
+
+/**
+ * @brief Writes a whole redirection entry if the pin is masked now, and
+ * leaves an unmasked pin as it is. The read and the write are one locked step.
+ *
+ * @param ioApic The I/O APIC of the pin.
+ * @param pin    The pin, counted from the first line of the I/O APIC.
+ * @param entry  The entry to write.
+ * @return The entry that was there before.
+ */
+KERNELAPI uint64_t KERNELABI
+ApicInstallIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin,
+    _In_ uint64_t                     entry);
+
+/**
+ * @brief Sets the mask bit of a pin's redirection entry and keeps the rest of
+ * it (vector, delivery mode, polarity, trigger, destination). Reads the
+ * register back, so the I/O APIC has taken the mask on return. Safe in
+ * interrupt context.
+ *
+ * @param ioApic The I/O APIC of the pin.
+ * @param pin    The pin, counted from the first line of the I/O APIC.
+ */
+KERNELAPI void KERNELABI
+ApicMaskIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin);
+
+/**
+ * @brief Clears the mask bit of a pin's redirection entry and keeps the rest
+ * of it. Safe in interrupt context.
+ *
+ * @param ioApic The I/O APIC of the pin.
+ * @param pin    The pin, counted from the first line of the I/O APIC.
+ */
+KERNELAPI void KERNELABI
+ApicUnmaskIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin);
+
+/**
+ * @brief Clears the remote IRR bit of a level pin on an old I/O APIC (version
+ * below 0x10), which takes no EOI from the local APIC. The entry is switched
+ * to masked edge mode and back in one locked step.
+ *
+ * @param ioApic The I/O APIC of the pin.
+ * @param pin    The pin, counted from the first line of the I/O APIC.
+ */
+KERNELAPI void KERNELABI
+ApicClearIoEntryRemoteIrr(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin);
+
+/**
  * @brief Acknowledge the reception of an interrupt
  *
  * @param[In] Gsi

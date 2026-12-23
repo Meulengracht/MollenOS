@@ -32,6 +32,20 @@
 // device, and function number, so the unit knows which address space to apply.
 DECL_STRUCT(DMAIOMMUUnit);
 
+// The most device address ranges one unit can keep out of every address space.
+#define DMA_IOMMU_MAX_RESERVED_RANGES 2U
+
+/**
+ * @brief A range of device addresses that an IOMMU unit never translates.
+ *
+ * First and Last are both part of the range. First is the first byte of a
+ * granule and Last is the last byte of a granule.
+ */
+typedef struct DMAIOMMUReservedRange {
+    uint64_t First;
+    uint64_t Last;
+} DMAIOMMUReservedRange_t;
+
 /**
  * @brief Fixed limits that a backend driver supplies before creating an IOMMU unit.
  *
@@ -45,12 +59,21 @@ DECL_STRUCT(DMAIOMMUUnit);
  * CompletionTimeoutNs is a wait budget in nanoseconds and cannot be zero. Every
  * hardware wait inside a single mapping or hardware ID connection call shares
  * this budget. It does not cap how long a thread waits to acquire the unit lock.
+ *
+ * The first ReservedRangeCount entries of ReservedRanges are device addresses
+ * that the unit never translates, for example because it treats an access there
+ * as an interrupt message. A buffer at such an address would never be reached,
+ * so no address space may hand it out. The ranges may come in any order but
+ * must not overlap, and unused entries must be zero. A unit that translates
+ * every address up to AddressLimit sets the count to 0.
  */
 typedef struct DMAIOMMUUnitConfig {
-    uint64_t Granularity;
-    uint64_t AddressLimit;
-    uint64_t PhysicalLimit;
-    uint64_t CompletionTimeoutNs;
+    uint64_t                Granularity;
+    uint64_t                AddressLimit;
+    uint64_t                PhysicalLimit;
+    uint64_t                CompletionTimeoutNs;
+    uint32_t                ReservedRangeCount;
+    DMAIOMMUReservedRange_t ReservedRanges[DMA_IOMMU_MAX_RESERVED_RANGES];
 } DMAIOMMUUnitConfig_t;
 
 // What the pages of a mapping hold. The IOMMU passes the memory type with
@@ -187,8 +210,9 @@ typedef struct DMAIOMMUBackendOps {
     // Free the mapping record using software cleanup only. Cannot fail and
     // must not allocate memory. Accepts either a mapping that was only prepared
     // or one whose RemoveMapping succeeded. Afterward the backend must hold no
-    // pointer into the mapping's storage. Private page-table pages that no
-    // other entry uses are freed here. Shared table pages stay with the space.
+    // pointer into the mapping's storage. Page-table pages that were reserved
+    // for the mapping and never linked are freed here, unless InstallMapping
+    // already returned them. Linked table pages stay with the space.
     void (*DestroyMapping)(
         _In_ void* space,
         _In_ void* mapping);
@@ -245,8 +269,8 @@ typedef struct DMAIOMMUBackendOps {
  * @param unitContext Opaque pointer passed to CreateSpace and DestroySpace.
  * @param unitOut     Pointer to a NULL slot that receives the new unit. Unchanged on error.
  * @return OS_EOK on success, OS_EINVALPARAMS for missing inputs, missing
- *         callbacks, or invalid limits, OS_EBUSY if *unitOut is not NULL, or
- *         OS_EOOM if allocation fails.
+ *         callbacks, invalid limits or an invalid list of reserved ranges,
+ *         OS_EBUSY if *unitOut is not NULL, or OS_EOOM if allocation fails.
  */
 KERNELABI oserr_t KERNELAPI
 DMAIOMMUUnitCreate(
@@ -350,6 +374,24 @@ KERNELABI oserr_t KERNELAPI
 DMAIOMMUUnitGetAddressLimit(
     _In_  DMAIOMMUUnit_t* unit,
     _Out_ uint64_t*       limitOut);
+
+/**
+ * @brief Reads the device address ranges that the unit never translates.
+ *
+ * The ranges are DMAIOMMUUnitConfig_t.ReservedRanges from DMAIOMMUUnitCreate.
+ * They never change afterwards, so no lock is taken.
+ *
+ * @param unit      IOMMU unit to inspect.
+ * @param rangesOut Receives a pointer to the ranges. They are part of the unit
+ *                  and stay valid until it is destroyed.
+ * @param countOut  Receives the number of ranges, which can be 0.
+ * @return OS_EOK, or OS_EINVALPARAMS if unit, rangesOut or countOut is NULL.
+ */
+KERNELABI oserr_t KERNELAPI
+DMAIOMMUUnitGetReservedRanges(
+    _In_  DMAIOMMUUnit_t*                 unit,
+    _Out_ const DMAIOMMUReservedRange_t** rangesOut,
+    _Out_ uint32_t*                       countOut);
 
 /**
  * @brief Frees an IOMMU unit once no address space uses it.

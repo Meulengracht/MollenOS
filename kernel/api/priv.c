@@ -439,10 +439,12 @@ __CopyAndVerifyGroupRequest(
     if (kernelRequest->Minimum == 0 || kernelRequest->Minimum > kernelRequest->Optimal) {
         return OS_EINVALPARAMS;
     }
+
     if (kernelRequest->Kind < InterruptSourceLine || kernelRequest->Kind > InterruptSourceMessage) {
         return OS_EINVALPARAMS;
     }
-    if (kernelRequest->Flags & ~INTERRUPT_EXCLUSIVE) {
+
+    if (kernelRequest->Flags & ~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)) {
         return OS_EINVALPARAMS;
     }
 

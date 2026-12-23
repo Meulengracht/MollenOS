@@ -50,8 +50,9 @@ typedef struct SystemCpuCore {
     _Atomic(MemorySynchronizationObject_t*) MemorySync;
     Thread_t*                               CurrentThread;
 
-    // A thread that was switched away from while TERMINATING. It is finished
-    // at the next outer interrupt entry, see CpuCoreDeferFinish.
+    // A thread that ended at its last switch, while its stack was still in use. It
+    // is finished at the next outer interrupt entry, or by the idle thread before
+    // the core halts. See CpuCoreDeferFinish.
     uuid_t                                  PendingFinish;
 
     Context_t*                              InterruptRegisters;

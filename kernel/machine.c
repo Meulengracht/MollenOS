@@ -280,7 +280,7 @@ InitializeMachine(
     ArchThreadYield();
 
     for (;;) {
-        ArchProcessorIdle();
+        CpuCoreIdleStep();
     }
 }
 

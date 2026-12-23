@@ -529,6 +529,7 @@ ScCreateMemorySpaceMapping(
 {
     MemorySpace_t* memorySpace = (MemorySpace_t*)LookupHandle(handle, HandleTypeMemorySpace);
     unsigned int   memoryFlags   = MAPPING_COMMIT | MAPPING_USERSPACE;
+    unsigned int   copyFlags     = MAPPING_COMMIT | MAPPING_USERSPACE | MAPPING_PERSISTENT;
     vaddr_t        copyPlacement = 0;
     int            pageCount;
     uintptr_t*     pages;
@@ -585,14 +586,19 @@ ScCreateMemorySpaceMapping(
     
     // Create a cloned copy in our own memory space, however we will set new placement and
     // access flags
-    memoryFlags = MAPPING_COMMIT | MAPPING_USERSPACE | MAPPING_PERSISTENT;
+    if (memoryFlags & MAPPING_EXECUTABLE) {
+        // The caller writes the code through this copy after the original has
+        // become executable. The flag makes the kernel sync the code when the
+        // caller removes the copy, which it does when it is done writing.
+        copyFlags |= MAPPING_XHWSYNC;
+    }
     oserr = MemorySpaceCloneMapping(
             memorySpace,
             GetCurrentMemorySpace(),
             mappingParameters->VirtualAddress,
             &copyPlacement,
             mappingParameters->Length,
-            memoryFlags,
+            copyFlags,
             MAPPING_VIRTUAL_PROCESS
     );
     if (oserr != OS_EOK) {
@@ -600,7 +606,7 @@ ScCreateMemorySpaceMapping(
         MemorySpaceUnmap(memorySpace, mappingParameters->VirtualAddress, mappingParameters->Length);
     }
     TRACE("[sc_map] local address 0x%" PRIxIN ", flags 0x%x, length 0x%" PRIxIN,
-          copyPlacement, memoryFlags, mappingParameters->Length);
+          copyPlacement, copyFlags, mappingParameters->Length);
     *addressOut = (void*)copyPlacement;
     return oserr;
 }

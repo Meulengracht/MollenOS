@@ -362,6 +362,10 @@ SyscallHandle(
     size_t                       index = CONTEXT_SC_FUNC(context);
     size_t                       returnValue;
 
+    // A thread whose exit was requested while it ran in user code does not start
+    // another system call. This call does not return for such a thread.
+    ThreadExitIfRequested();
+
     if (index >= SYSTEM_CALL_COUNT) {
         CONTEXT_SC_RET0(context) = (size_t)OS_EINVALPARAMS;
         return context;
@@ -391,6 +395,10 @@ SyscallHandle(
         (void)MarkHandle(notificationHandle, 0x8);
         ThreadExit(0);
     }
+
+    // The system call is complete and holds nothing of the kernel anymore, so
+    // this is where a thread ends if its exit was requested during the call.
+    ThreadExitIfRequested();
 
     // Set the return code for the context before exitting the syscall handler
     CONTEXT_SC_RET0(context) = returnValue;

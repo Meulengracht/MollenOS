@@ -37,6 +37,71 @@ _Static_assert(
     offsetof(struct Arm64CpuLocal, InterruptStackTop) == ARM64_LOCAL_INTERRUPT_STACK,
     "ARM64 vector dispatch stack offset");
 
+// The cache properties a code sync must respect, as one CTR_EL0 value for the
+// whole system. A sync runs on one CPU, but its instructions work on the caches
+// of all of them, and a thread can move to another CPU afterwards. So the CPU
+// with the strictest needs decides for the whole system.
+// The value is zero until the boot CPU has stored its own. Zero asks for all
+// the work with the smallest lines, so an early sync is safe on every CPU.
+static _Atomic(uint64_t) g_systemCacheType;
+
+/**
+ * @brief Combines two CTR_EL0 values into one that is safe for both CPUs.
+ *
+ * Only the fields that a code sync reads are kept.
+ */
+static uint64_t
+__CombineCacheTypes(
+    _In_ uint64_t first,
+    _In_ uint64_t second)
+{
+    uint64_t firstData = first & (ARM64_FEATURE_FIELD_MASK << ARM64_CTR_DATA_SHIFT);
+    uint64_t secondData = second & (ARM64_FEATURE_FIELD_MASK << ARM64_CTR_DATA_SHIFT);
+    uint64_t firstInstruction = first & ARM64_FEATURE_FIELD_MASK;
+    uint64_t secondInstruction = second & ARM64_FEATURE_FIELD_MASK;
+    uint64_t combined;
+
+    // IDC and DIC say that a step is not needed, so both CPUs must agree. PIPT
+    // has both policy bits set, so the policy stays PIPT only if both are PIPT.
+    combined = first & second & (ARM64_CTR_IDC | ARM64_CTR_DIC | ARM64_CTR_INSTRUCTION_POLICY);
+
+    // Stepping by the smallest line never skips a line on the other CPU.
+    combined |= firstData < secondData ? firstData : secondData;
+    combined |= firstInstruction < secondInstruction ? firstInstruction : secondInstruction;
+    return combined;
+}
+
+/**
+ * @brief Adds the cache properties of the current CPU to the system value.
+ *
+ * Runs before the CPU joins the kernel. The boot CPU waits in
+ * StartApplicationCore until each CPU has joined, and starts the first user
+ * process after that. A CPU that has not joined by then turns itself off. So
+ * the value holds every CPU that can run user code before any user code runs.
+ */
+static void
+__RecordCacheType(
+    _In_ unsigned int coreId)
+{
+    uint64_t cacheType;
+    uint64_t current;
+
+    ARM64_READ_SYSTEM(ctr_el0, cacheType);
+
+    // The boot CPU has ID 0 and comes first. It replaces the initial zero,
+    // which would otherwise stay the strictest value for good.
+    if (coreId == 0) {
+        atomic_store_explicit(&g_systemCacheType, cacheType, memory_order_release);
+        return;
+    }
+
+    // Two CPUs can get here at the same time, so retry if the value changed.
+    current = atomic_load_explicit(&g_systemCacheType, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&g_systemCacheType, &current,
+            __CombineCacheTypes(current, cacheType), memory_order_acq_rel, memory_order_relaxed)) {
+    }
+}
+
 void
 Arm64InitializeLocal(
     _In_ unsigned int coreId)
@@ -55,14 +120,17 @@ Arm64InitializeLocal(
     // operand uses a compiler-chosen 64-bit general register. ISB makes the
     // new register context visible before subsequent code uses the anchor;
     // the memory clobber prevents compiler reordering across its installation.
-    __asm__ volatile("msr tpidr_el1, %0\nisb" :: "r"(anchor) : "memory");
+    ARM64_WRITE_SYSTEM(tpidr_el1, anchor);
+    __asm__ volatile("isb" ::: "memory");
+
+    __RecordCacheType(coreId);
 
     // MRS reads feature/control registers at EL1: user code cannot assume
     // access to these ID registers, so libc asks the kernel for capabilities.
     // "=r" captures each read in a 64-bit compiler-chosen general register.
-    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(processorFeatures));
-    __asm__ volatile("mrs %0, id_aa64isar2_el1" : "=r"(instructionFeatures));
-    __asm__ volatile("mrs %0, cpacr_el1" : "=r"(control));
+    ARM64_READ_SYSTEM(id_aa64pfr0_el1, processorFeatures);
+    ARM64_READ_SYSTEM(id_aa64isar2_el1, instructionFeatures);
+    ARM64_READ_SYSTEM(cpacr_el1, control);
 
     // ID_AA64PFR0_EL1.AdvSIMD[23:20] is a signed 4-bit field: 0 means
     // Advanced SIMD, 1 adds FP16, and 0xf means absent. Testing <8 accepts
@@ -77,13 +145,14 @@ Arm64InitializeLocal(
     // ID_AA64ISAR2_EL1.MOPS[19:16]=1 advertises memory copy/set instructions;
     // zero means absent. Reject other encodings rather than assuming support.
     if (((instructionFeatures >> ARM64_ISAR2_MOPS_SHIFT) & ARM64_FEATURE_FIELD_MASK) == ARM64_ISAR2_MOPS_SUPPORTED) {
-        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
+        ARM64_READ_SYSTEM(sctlr_el1, control);
         // SCTLR_EL1.MSCEn[33]=1 permits CPY*/SET* execution at EL0. Preserve
         // unrelated MMU/cache/control bits, then synchronize the write with
         // ISB before publishing the capability. EL2/EL3 permissions must
         // already have been established by the handoff/firmware contract.
         control |= ARM64_SCTLR_MOPS_ENABLE;
-        __asm__ volatile("msr sctlr_el1, %0\nisb" :: "r"(control) : "memory");
+        ARM64_WRITE_SYSTEM(sctlr_el1, control);
+        __asm__ volatile("isb" ::: "memory");
         features |= OSSYSTEMCPUFEATURE_MOPS;
     }
 
@@ -146,9 +215,11 @@ SetMachineUmaMode(void)
 void
 ArchProcessorIdle(void)
 {
-    // The initial idle context inherits the loader's interrupt masking.
-    // Every idle entry must allow timer and IPI wakeups before sleeping.
-    __asm__ volatile("msr daifclr, %0\nwfi" :: "i"(ARM64_DAIF_IRQ) : "memory");
+    // WFI also ends for a pending interrupt while IRQs are masked, so sleep
+    // first and unmask after it. Unmasking first would let an interrupt be
+    // taken just before WFI, and the core would then sleep after it. ISB makes
+    // the core take the pending interrupt before the caller can mask IRQs again.
+    __asm__ volatile("wfi\nmsr daifclr, %0\nisb" :: "i"(ARM64_DAIF_IRQ) : "memory");
 }
 
 void
@@ -161,36 +232,78 @@ ArchProcessorHalt(void)
     }
 }
 
-void
-CpuFlushInstructionCache(
-    _In_ void*  start,
-    _In_ size_t length)
+/**
+ * @brief Tells whether the instruction cache must be invalidated as a whole.
+ *
+ * That is so when it needs an invalidation (DIC is clear) and is not PIPT on
+ * every CPU. Invalidating by address would then leave the lines that a CPU
+ * keeps for the same frame under other addresses. The kernel does not know all
+ * the addresses a frame is mapped at.
+ */
+static bool
+__InvalidatesWholeCache(
+    _In_ uint64_t cacheType)
 {
-    uint64_t  ctr;
-    uintptr_t address;
-    uintptr_t end = (uintptr_t)start + length;
-    size_t    dataLine;
-    size_t    instructionLine;
+    return !(cacheType & ARM64_CTR_DIC) &&
+        (cacheType & ARM64_CTR_INSTRUCTION_POLICY) != ARM64_CTR_POLICY_PIPT;
+}
 
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+void
+Arm64CodeSyncRange(
+    _In_ uintptr_t address,
+    _In_ size_t    length)
+{
+    uint64_t  cacheType = atomic_load_explicit(&g_systemCacheType, memory_order_acquire);
+    uintptr_t end = address + length;
+    uintptr_t current;
+    size_t    line;
 
-    // CTR.DminLine[19:16] and IminLine[3:0] encode log2(words per cache line).
-    // Clean changed data to the point of unification before invalidating the
-    // instruction cache, so instruction fetches see the newly written bytes.
-    dataLine = ARM64_CACHE_WORD_SIZE << ((ctr >> ARM64_CTR_DATA_SHIFT) & ARM64_FEATURE_FIELD_MASK);
-    instructionLine = ARM64_CACHE_WORD_SIZE << (ctr & ARM64_FEATURE_FIELD_MASK);
-
-    for (address = (uintptr_t)start & ~(dataLine - 1); address < end; address += dataLine) {
-        __asm__ volatile("dc cvau, %0" :: "r"(address) : "memory");
+    if (length == 0) {
+        return;
     }
 
-    __asm__ volatile("dsb ish" ::: "memory");
-
-    for (address = (uintptr_t)start & ~(instructionLine - 1); address < end; address += instructionLine) {
-        __asm__ volatile("ic ivau, %0" :: "r"(address) : "memory");
+    // DC CVAU writes a line out to the point of unification. That is the place
+    // in the memory system where instruction fetches and data accesses of all
+    // CPUs see the same bytes. The line size fields hold log2(words per line).
+    if (!(cacheType & ARM64_CTR_IDC)) {
+        line = ARM64_CACHE_WORD_SIZE << ((cacheType >> ARM64_CTR_DATA_SHIFT) & ARM64_FEATURE_FIELD_MASK);
+        for (current = address & ~(line - 1); current < end; current += line) {
+            ARM64_CACHE_LINE("dc cvau", current);
+        }
     }
 
-    __asm__ volatile("dsb ish\nisb" ::: "memory");
+    // Arm64CodeSyncFinish does the rest when nothing is invalidated by address.
+    if ((cacheType & ARM64_CTR_DIC) || __InvalidatesWholeCache(cacheType)) {
+        return;
+    }
+
+    // Wait for the cleans first. Otherwise a CPU could fetch the old bytes
+    // again right after its line was invalidated. IC IVAU removes one line from
+    // the instruction caches of all CPUs.
+    ARM64_CACHE_STEP("dsb ish");
+    line = ARM64_CACHE_WORD_SIZE << (cacheType & ARM64_FEATURE_FIELD_MASK);
+    for (current = address & ~(line - 1); current < end; current += line) {
+        ARM64_CACHE_LINE("ic ivau", current);
+    }
+}
+
+void
+Arm64CodeSyncFinish(void)
+{
+    uint64_t cacheType = atomic_load_explicit(&g_systemCacheType, memory_order_acquire);
+
+    // IC IALLUIS empties the instruction caches of all CPUs. The cleans of all
+    // ranges must be done before it, for the same reason as above.
+    if (__InvalidatesWholeCache(cacheType)) {
+        ARM64_CACHE_STEP("dsb ish");
+        ARM64_CACHE_STEP("ic ialluis");
+    }
+
+    // DSB waits until every CPU has done the work. ISB drops instructions this
+    // CPU has already fetched. Another CPU drops its own the next time it
+    // returns from an exception.
+    ARM64_CACHE_STEP("dsb ish");
+    ARM64_CACHE_STEP("isb");
 }
 
 void

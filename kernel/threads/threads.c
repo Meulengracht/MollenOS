@@ -60,6 +60,7 @@ static void   __AddChild(Thread_t* parent, Thread_t* child);
 static void   __RemoveChild(Thread_t* parent, Thread_t* child);
 static void   __MarkThreadReady(Thread_t* thread);
 static int    __RequestTermination(Thread_t* thread);
+static int    __CanFinishThread(Thread_t* thread, int state);
 
 void
 ThreadingEnable(
@@ -464,7 +465,8 @@ __TerminateWithChildren(
     // a thread that is still initializing, as its creator is about to queue it.
     MutexLock(&thread->SyncObject);
     state = atomic_load(&thread->State);
-    if (state == ThreadState_TERMINATING || state == ThreadState_FINISHED) {
+    if (state == ThreadState_TERMINATING || state == ThreadState_STOPPED ||
+        state == ThreadState_FINISHED) {
         MutexUnlock(&thread->SyncObject);
         return OS_EOK;
     }
@@ -478,18 +480,19 @@ __TerminateWithChildren(
         child = child->Sibling;
     }
 
-    // Once TERMINATING is set, a timer can finish the calling thread. Disable
-    // interrupts while setting that state and releasing the mutex. Child processing
-    // above may block, so it needs interrupts enabled. See lifecycle.md for the
-    // remaining case where another thread has already requested our termination.
+    // Interrupts are off while the state is set and the mutex is released. A
+    // timer cannot end the calling thread in between, because this is kernel code
+    // and the thread is not STOPPED yet. The section is kept as a second safeguard.
+    // Child processing above may block, so it needs interrupts enabled.
     irqState = InterruptDisable();
     thread->RetCode = exitCode;
     state = __RequestTermination(thread);
     MutexUnlock(&thread->SyncObject);
     InterruptRestoreState(irqState);
 
-    // A blocked target needs to become ready so the scheduler can finish it.
-    // The caller yields through ThreadExit or reaches a scheduling interrupt.
+    // A blocked target needs to become ready, so it can leave the kernel and end.
+    // If it is about to block on another core, this call may come too early.
+    // ThreadingAdvance then breaks the wait when that core switches.
     // An INITIALIZING child still needs its creator to queue it after setup.
     if (state == ThreadState_RUNNING && thread->Handle != ThreadCurrentHandle()) {
         SchedulerExpediteObject(thread->SchedulerObject);
@@ -539,13 +542,29 @@ ThreadExit(
     assert((current->Flags & THREADING_IDLE) == 0);
     (void)__TerminateWithChildren(current, exitCode);
 
-    // The thread is only flagged here, and keeps running until the scheduler
-    // switches away from it.
+    // This must be the last step. ThreadingAdvance ends a STOPPED thread at any
+    // switch, also in kernel code, so the thread may hold nothing from here on.
+    // Until now a switch only saved it, even if another thread requested its exit.
+    atomic_store(&current->State, ThreadState_STOPPED);
+
+    // The thread keeps running until the scheduler switches away from it.
     ArchThreadYield();
 
     // Catch all, the thread must not escape. If the yield returns without
     // switching, the next timer tick moves this thread off the CPU.
     for (;;) { }
+}
+
+void
+ThreadExitIfRequested(void)
+{
+    Thread_t* current = ThreadCurrentForCore(ArchGetProcessorCoreId());
+
+    // The request stored RetCode before it set TERMINATING, and ThreadExit leaves
+    // that code alone for a thread that is already marked.
+    if (atomic_load(&current->State) == ThreadState_TERMINATING) {
+        ThreadExit(current->RetCode);
+    }
 }
 
 oserr_t
@@ -563,9 +582,9 @@ ThreadJoin(
         return OS_EINVALPARAMS;
     }
 
-    // Record the reference before a scheduling interrupt can finish this thread.
-    // If that happens during the wait, ThreadingFinish releases JoinTarget because
-    // execution will never reach the cleanup at the end of this function.
+    // Take the reference and record it in one step. Once it is recorded, every
+    // path leaves through the exit label, which releases it. ThreadingFinish
+    // releases a recorded reference too, as a safeguard.
     irqState = InterruptDisable();
     oserr = AcquireGlobalHandle(threadId, HandleTypeThread, (void**)&target);
     if (oserr == OS_EOK) {
@@ -603,6 +622,13 @@ ThreadJoin(
             break;
         }
 
+        // The exit of the calling thread was requested, which also ends the wait
+        // below early. Leave, so the system call can return and the thread can end.
+        if (atomic_load(&current->State) == ThreadState_TERMINATING) {
+            oserr = OS_EINTERRUPTED;
+            break;
+        }
+
         oserr = FutexWait(NULL, &target->State, state, 0, NULL, 0, 0, NULL);
         if (oserr != OS_EOK && oserr != OS_EINTERRUPTED) {
             break;
@@ -610,8 +636,8 @@ ThreadJoin(
     }
 
 exit:
-    // Clearing the recorded target and releasing it must complete before a
-    // scheduling interrupt can make ThreadingFinish inspect this thread.
+    // Clear the recorded target and release it in one step, so ThreadingFinish
+    // can never see a reference that has already been released.
     irqState = InterruptDisable();
     threadId = atomic_exchange(&current->JoinTarget, UUID_INVALID);
     ReleaseGlobalHandle(threadId);
@@ -895,6 +921,31 @@ ThreadContext(
     return Thread->Contexts[Context];
 }
 
+// Tells whether a thread may be ended at this switch. A thread that is stopped in
+// the middle of kernel code leaves that work half done, for example a waiter taken
+// off a list but not yet queued. So a TERMINATING thread is only ended where it
+// holds nothing of the kernel. That is in user code, before it first runs, or when
+// it is about to enter user code for the first time. A STOPPED thread has said
+// itself that it is done.
+//
+// ContextActive must hold the context the thread was interrupted in. The caller
+// passes the state it has read, so all its decisions use the same value.
+static int
+__CanFinishThread(
+    _In_ Thread_t* thread,
+    _In_ int       state)
+{
+    if (state == ThreadState_STOPPED) {
+        return 1;
+    }
+    if (state != ThreadState_TERMINATING) {
+        return 0;
+    }
+    return thread->ContextActive == NULL ||
+           (thread->Flags & THREADING_TRANSITION_USERMODE) != 0 ||
+           !IS_KERNEL_CODE(CONTEXT_IP(thread->ContextActive));
+}
+
 oserr_t
 ThreadingAdvance(
     _In_  int      preemptive,
@@ -906,6 +957,7 @@ ThreadingAdvance(
     Thread_t*        nextThread;
     uuid_t           pendingFinishHandle = UUID_INVALID;
     int              signalsPending;
+    int              canFinish;
     int              state;
 
     // Is threading disabled?
@@ -915,15 +967,18 @@ ThreadingAdvance(
 
     state = atomic_load(&currentThread->State);
     currentThread->ContextActive = CpuCoreInterruptContext(core);
+    canFinish = __CanFinishThread(currentThread, state);
     
-    // Save architecture-specific state only for a thread that can run again.
-    if (state == ThreadState_RUNNING) {
+    // Save architecture-specific state only for a thread that can run again. This
+    // includes a TERMINATING thread in kernel code, which runs on until it is done.
+    if (!canFinish) {
         ArchThreadLeave(currentThread);
         
-        // A system call may have queued a wait before receiving a signal. Make
-        // that thread ready again so it can return and process its pending signals.
+        // A system call may have queued a wait before receiving a signal or an exit
+        // request. Make that thread ready again so the call can return. This is
+        // done at every switch, so a later wait of the same call ends early too.
         signalsPending = atomic_load(&currentThread->Signaling.Pending);
-        if (signalsPending) {
+        if (signalsPending || state == ThreadState_TERMINATING) {
             SchedulerExpediteObject(currentThread->SchedulerObject);
         }
     }
@@ -935,15 +990,16 @@ ThreadingAdvance(
 #endif
 
 GetNextThread:
-    if ((currentThread->Flags & THREADING_IDLE) || state == ThreadState_TERMINATING) {
-        if (state == ThreadState_TERMINATING) {
+    if ((currentThread->Flags & THREADING_IDLE) || canFinish) {
+        if (canFinish) {
             if (currentThread == CpuCoreCurrentThread(core)) {
                 // Interrupt return still runs on this thread's kernel stack
-                // after ArchThreadEnter installs the next address space, so
-                // the core finishes the thread at its next interrupt entry.
+                // after ArchThreadEnter installs the next address space. The
+                // core finishes the thread at its next interrupt entry, or in
+                // CpuCoreIdleStep if it goes idle.
                 pendingFinishHandle = currentThread->Handle;
             } else {
-                // The thread was popped from a run queue and never ran again,
+                // The thread was popped from a run queue and has not been entered,
                 // so its stack is not in use and it can be finished now.
                 ThreadingFinish(currentThread->Handle);
             }
@@ -964,6 +1020,7 @@ GetNextThread:
     
     // An empty run queue selects idle. Check every selected thread's state before
     // restoring its context, since a termination request may have arrived in queue.
+    // A TERMINATING thread that was switched out in kernel code is entered.
     if (nextThread == NULL) {
 #ifdef __OSCONFIG_DEBUG_SCHEDULER
         TRACE("[threading] [switch] selecting idle");
@@ -972,7 +1029,8 @@ GetNextThread:
     }
     else {
         state = atomic_load(&nextThread->State);
-        if (state == ThreadState_TERMINATING) {
+        canFinish = __CanFinishThread(nextThread, state);
+        if (canFinish) {
             currentThread = nextThread;
             goto GetNextThread;
         }
@@ -1032,7 +1090,7 @@ __ThreadStart(void)
 
     if (thread->Flags & THREADING_IDLE) {
         for (;;) {
-            ArchProcessorIdle();
+            CpuCoreIdleStep();
         }
     } else if (THREADING_RUNMODE(thread->Flags) == THREADING_KERNELMODE ||
              (thread->Flags & THREADING_KERNELENTRY)) {
@@ -1057,14 +1115,15 @@ ThreadingFinish(
     thread = LookupGlobalHandle(threadId, HandleTypeThread);
     assert(thread != NULL);
 
-    // Only a flagged thread may be finished. A thread that is still running
-    // or initializing would lose its stack under it.
-    assert(atomic_load(&thread->State) == ThreadState_TERMINATING);
+    // Only a thread that ThreadingAdvance has ended may be finished. A thread that
+    // is still running or initializing would lose its stack under it.
+    assert(atomic_load(&thread->State) == ThreadState_TERMINATING ||
+           atomic_load(&thread->State) == ThreadState_STOPPED);
     atomic_store(&thread->State, ThreadState_FINISHED);
     FutexWake(&thread->State, INT_MAX, 0);
 
-    // A thread ended while joining another one never reaches ThreadJoin's exit
-    // label. Release that wait's reference before releasing this thread's own one.
+    // ThreadJoin releases its reference before its thread can end, so there should
+    // be none here. If one is recorded, release it before this thread's own one.
     joinTarget = atomic_exchange(&thread->JoinTarget, UUID_INVALID);
     if (joinTarget != UUID_INVALID) {
         ReleaseGlobalHandle(joinTarget);
@@ -1288,8 +1347,8 @@ __MarkThreadReady(
 }
 
 // __RequestTermination flags a RUNNING or INITIALIZING thread as TERMINATING
-// and returns the state it replaced. A thread that is already TERMINATING or
-// FINISHED is left alone, and its state is returned. The thread's mutex must be
+// and returns the state it replaced. A thread that is already TERMINATING, STOPPED
+// or FINISHED is left alone, and its state is returned. The thread's mutex must be
 // held, which leaves only the creator able to race with this by moving the
 // thread from INITIALIZING to RUNNING.
 static int

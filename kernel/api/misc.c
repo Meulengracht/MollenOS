@@ -212,11 +212,18 @@ ScFlushHardwareCache(
     _In_Opt_ void*  Start, 
     _In_Opt_ size_t Length)
 {
+    oserr_t status;
+
     if (Cache == CACHE_INSTRUCTION) {
-        CpuFlushInstructionCache(Start, Length);
-        return OS_EOK;
-    }
-    else if (Cache == CACHE_MEMORY) {
+        // The kernel works on the memory behind the range, so it must belong
+        // to the caller.
+        status = MemorySpaceSyncUserCode(Start, Length);
+        if (status != OS_EOK) {
+            WARNING("ScFlushHardwareCache: syncing code at 0x%" PRIxIN ", 0x%" PRIxIN " bytes failed: %u",
+                    (uintptr_t)Start, Length, status);
+        }
+        return status;
+    } else if (Cache == CACHE_MEMORY) {
         CpuInvalidateMemoryCache(Start, Length);
         return OS_EOK;
     }

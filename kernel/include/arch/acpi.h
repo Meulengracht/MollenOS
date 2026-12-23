@@ -69,8 +69,13 @@ ArchAcpiSearchRootPointer(
  * Only tables and the state of the IOMMU units are read, never AML. AArch64
  * refuses a system with a VIOT, then asks the IORT for direct DMA, and for
  * translated DMA through an SMMU unit the kernel starts when the IORT refuses
- * direct DMA. x86 answers direct, coherent DMA without a limit. The _CCA and
- * _DMA objects of the root are AML, so the caller checks them.
+ * direct DMA. x86 always answers coherent DMA, and reads the Intel VT-d units
+ * of the segment in builds with VALI_X86_IOMMU. The answer is translated DMA
+ * when every unit of the segment may be started. There is no route
+ * (OS_ENOTSUPPORTED) when firmware left one of them translating, or when only
+ * some of them could be added to the list of units to start. Any other segment
+ * gets direct DMA without a limit. The _CCA and _DMA objects of the root are
+ * AML, so the caller checks them.
  *
  * @param segment  PCI segment group.
  * @param routeOut Receives the answer. Status is OS_EOK with a route, or the

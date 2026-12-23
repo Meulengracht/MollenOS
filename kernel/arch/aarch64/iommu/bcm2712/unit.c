@@ -364,6 +364,8 @@ BCM2712IommuUnitCreate(
         return status;
     }
 
+    // The unit has no device addresses that it leaves untranslated, so the
+    // reserved ranges stay empty.
     config = (DMAIOMMUUnitConfig_t) {
         .Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE,
         .AddressLimit = BCM2712_IOMMU_ADDRESS_LIMIT,

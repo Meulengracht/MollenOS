@@ -59,7 +59,9 @@ const int g_errorCodeTable[__OS_ECOUNT] = {
     ENETUNREACH,   // OS_ENETUNREACH
     EMSGSIZE,      // OS_EMSGSIZE
     EAFNOSUPPORT,  // OS_EAFNOSUPPORT
-    EAGAIN         // OS_EWOULDBLOCK
+    EAGAIN,        // OS_EWOULDBLOCK
+    ECONNRESET,    // OS_ECONNRESET
+    EPIPE          // OS_EPIPE
 };
 
 int

@@ -22,9 +22,11 @@
  * context table of the bus, whose entries name the page table and domain of
  * each device on that bus. A root table with no entries blocks every device.
  *
- * Probe reads the capability registers without writing anything. Start brings
- * up the invalidation queue and an empty root table, and turns translation on.
- * Teardown turns translation and the queue off before it frees their memory.
+ * VTDReadFirmwareState tells what firmware left running, before a unit is
+ * created. Probe reads the capability registers. Neither writes anything.
+ * Start brings up the invalidation queue and an empty root table, and turns
+ * translation on. Teardown turns translation and the queue off before it frees
+ * their memory.
  * The caller must stop all DMA through the unit before it starts or tears it
  * down.
  */
@@ -120,6 +122,59 @@ __CheckDescription(
               (uint32_t)description->HostAddressWidth, description->RegisterBase);
         return OS_EINVALPARAMS;
     }
+    return OS_EOK;
+}
+
+oserr_t
+VTDReadFirmwareState(
+    _In_  const VTDDescription_t* description,
+    _Out_ enum VTDFirmwareState*  stateOut)
+{
+    uintptr_t registers;
+    uint32_t  globalStatus;
+    uint32_t  protectedMemory;
+    oserr_t   status;
+
+    if (description == NULL || stateOut == NULL) {
+        ERROR("VTDReadFirmwareState: missing description or output pointer");
+        return OS_EINVALPARAMS;
+    }
+
+    status = __CheckDescription(description);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    registers = X86MapDevice(description->RegisterBase, description->RegisterLength);
+    if (registers == 0) {
+        ERROR("VTDReadFirmwareState: mapping registers at %llx failed", description->RegisterBase);
+        return OS_EOOM;
+    }
+
+    // A window without a unit behind it reads as all ones. The low 23 bits of
+    // the global status register are reserved and read as zero on a real unit,
+    // so this must be checked before any bit is used.
+    globalStatus = __VTDRead32(registers, VTD_GLOBAL_STATUS);
+    if (globalStatus == UINT32_MAX) {
+        ERROR("VTDReadFirmwareState: the global status register at %llx reads as all ones",
+              description->RegisterBase);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Translation comes first. With it on, the devices behind the unit depend
+    // on firmware tables, whatever else is on.
+    protectedMemory = __VTDRead32(registers, VTD_PROTECTED_MEMORY);
+    if ((globalStatus & VTD_GLOBAL_TRANSLATION) != 0) {
+        *stateOut = VTDFirmwareTranslating;
+    } else if ((globalStatus & (VTD_GLOBAL_QUEUE | VTD_GLOBAL_REMAPPING)) != 0 ||
+               (protectedMemory & (VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0) {
+        *stateOut = VTDFirmwareInUse;
+    } else {
+        *stateOut = VTDFirmwareIdle;
+    }
+
+    TRACE("VTDReadFirmwareState: unit %llx, global status %x, protected memory %x",
+          description->RegisterBase, globalStatus, protectedMemory);
     return OS_EOK;
 }
 
@@ -321,10 +376,18 @@ VTDUnitCreate(
 
     VTDTableInitialize(unit);
 
-    config.Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE;
-    config.AddressLimit = unit->AddressLimit;
-    config.PhysicalLimit = unit->PhysicalLimit;
-    config.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS;
+    // Devices must never get a buffer in the interrupt range, because the unit
+    // takes a write there as an interrupt message.
+    config = (DMAIOMMUUnitConfig_t) {
+        .Granularity = DMA_IOMMU_MEMORY_PAGE_SIZE,
+        .AddressLimit = unit->AddressLimit,
+        .PhysicalLimit = unit->PhysicalLimit,
+        .CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS,
+        .ReservedRangeCount = 1,
+        .ReservedRanges = {
+            { .First = VTD_INTERRUPT_RANGE_FIRST, .Last = VTD_INTERRUPT_RANGE_LAST }
+        }
+    };
 
     status = DMAIOMMUUnitCreate(
         &config,

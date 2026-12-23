@@ -14,9 +14,16 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Boot-time IOMMU hooks for x86 (dma/iommu.h). Intel and AMD units are not
- * supported yet, so x86 adds no unit to the shared boot unit list and no PCI
- * function has a route.
+ * Boot-time IOMMU hooks for x86 (dma/iommu.h). With VALI_X86_IOMMU, discovery
+ * decodes the ACPI DMAR table, creates the Intel VT-d units that may be started
+ * and adds them to the shared boot unit list (iommu/units.c). The shared list
+ * starts them and polls them for faults (memory/dma/iommu/boot-units.c). A PCI
+ * function behind a started unit has a route. AMD units are not supported.
+ *
+ * The build sets VALI_X86_IOMMU for AMD64 when the CMake option of the same
+ * name is on (kernel/arch/x86/CMakeLists.txt). i386 builds never have it.
+ * Without it x86 adds no unit, no PCI function has a route and every ACPI
+ * device uses direct DMA.
  */
 
 #include <debug.h>
@@ -24,25 +31,45 @@
 #include <os/types/acpi_pci.h>
 #include <string.h>
 
+#if defined(VALI_X86_IOMMU)
+#include "../iommu/units.h"
+#endif
+
 void
 ArchIommuDiscover(void)
 {
-    TRACE("ArchIommuDiscover: x86 starts no IOMMU unit");
+#if defined(VALI_X86_IOMMU)
+    oserr_t status;
+
+    // OS_ENOENT means that firmware describes no unit. For any other failure
+    // the DMAR decoder has logged the error, and this line says what follows
+    // from it. The boot continues.
+    status = X86IommuUnitsDiscover();
+    if (status != OS_EOK && status != OS_ENOENT) {
+        WARNING("ArchIommuDiscover: no IOMMU unit will be started, every PCI segment keeps direct DMA: %u",
+                status);
+    }
+#else
+    TRACE("ArchIommuDiscover: no IOMMU unit is started in this build");
+#endif
 }
 
 oserr_t
 ArchIommuResolvePci(
-    _In_  uint32_t         segment,
-    _In_  uint16_t         requesterId,
-    _Out_ DMAIOMMURoute_t* routeOut)
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMURoute_t*        routeOut)
 {
-    if (routeOut == NULL) {
-        ERROR("ArchIommuResolvePci: missing route output for %u:%04x", segment, requesterId);
+    if (requester == NULL || routeOut == NULL) {
+        ERROR("ArchIommuResolvePci: missing requester or route output");
         return OS_EINVALPARAMS;
     }
 
-    TRACE("ArchIommuResolvePci: %u:%04x has no IOMMU support on x86", segment, requesterId);
+#if defined(VALI_X86_IOMMU)
+    return X86IommuUnitsResolvePci(requester, routeOut);
+#else
+    TRACE("ArchIommuResolvePci: %u:%04x has no IOMMU support in this build", requester->Segment, requester->Id);
     return OS_ENOTSUPPORTED;
+#endif
 }
 
 oserr_t
@@ -55,9 +82,21 @@ ArchIommuResolveAcpiDevice(
         return OS_EINVALPARAMS;
     }
 
-    // x86 starts no IOMMU unit, so every device uses physical addresses, and
-    // x86 keeps device DMA coherent with the CPU caches.
     memset(routeOut, 0, sizeof(OSFirmwareDmaRoute_t));
+
+#if defined(VALI_X86_IOMMU)
+    // Discovery has logged why the devices get no route, so this is not logged
+    // for every device again.
+    if (X86IommuUnitsCheckNamespaceDevices() != OS_EOK) {
+        TRACE("ArchIommuResolveAcpiDevice: %s: no DMA route", path);
+        routeOut->Status = OS_ENOTSUPPORTED;
+        return OS_EOK;
+    }
+#endif
+
+    // No unit that the kernel starts serves an ACPI namespace device, so every
+    // device uses physical addresses. x86 keeps device DMA coherent with the
+    // CPU caches.
     routeOut->Status = OS_EOK;
     routeOut->Flags = ACPI_PCI_DMA_DIRECT;
     routeOut->TableCoherent = 1;

@@ -97,8 +97,8 @@ ScThreadJoin(
     int     resultCode;
     oserr_t result;
 
-    // ThreadJoin records the target reference in the waiting thread. If the
-    // waiter is terminated, ThreadingFinish can release it without returning here.
+    // If the exit of the waiting thread is requested, ThreadJoin releases its
+    // reference and returns OS_EINTERRUPTED. SyscallHandle then ends the thread.
     result = ThreadJoin(ThreadId, &resultCode);
     if (result == OS_EOK && ExitCode != NULL) {
         *ExitCode = resultCode;

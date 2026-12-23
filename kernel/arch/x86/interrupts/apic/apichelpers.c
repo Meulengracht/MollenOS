@@ -91,7 +91,6 @@ void ApicMaskGsi(int Gsi)
 {
     // Variables
     SystemInterruptController_t *Ic = NULL;
-    uint64_t Entry  = 0;
     int Pin         = APIC_NO_GSI;
 
     // Use the correct interrupt mode
@@ -107,10 +106,8 @@ void ApicMaskGsi(int Gsi)
         FATAL(FATAL_SCOPE_KERNEL, "Invalid Gsi %" PRIuIN "", Gsi);
     }
 
-    // Update the entry
-    Entry = ApicReadIoEntry(Ic, Pin);
-    Entry |= APIC_MASKED;
-    ApicWriteIoEntry(Ic, Pin, Entry);
+    // Update the entry in one locked step
+    ApicMaskIoEntry(Ic, Pin);
 }
 
 /* ApicUnmaskGsi
@@ -121,7 +118,6 @@ void ApicUnmaskGsi(int Gsi)
 {
     // Variables
     SystemInterruptController_t *Ic = NULL;
-    uint64_t Entry  = 0;
     int Pin         = APIC_NO_GSI;
 
     // Use the correct interrupt mode
@@ -137,10 +133,8 @@ void ApicUnmaskGsi(int Gsi)
         FATAL(FATAL_SCOPE_KERNEL, "Invalid Gsi %" PRIuIN "", Gsi);
     }
 
-    // Update the entry
-    Entry = ApicReadIoEntry(Ic, Pin);
-    Entry &= ~(APIC_MASKED);
-    ApicWriteIoEntry(Ic, Pin, Entry);
+    // Update the entry in one locked step
+    ApicUnmaskIoEntry(Ic, Pin);
 }
 
 /* Sends end of interrupt to the local
@@ -170,7 +164,6 @@ void ApicSendEoi(int Gsi, uint32_t Vector)
         // Damn, it's the DX82 ! This means we have to mark the entry
         // masked and edge in order to clear the IRR
         SystemInterruptController_t *Ic = NULL;
-        uint64_t Modified = 0, Original = 0;
         int Pin = APIC_NO_GSI;
 
         // Use the correct interrupt controller
@@ -180,16 +173,9 @@ void ApicSendEoi(int Gsi, uint32_t Vector)
             FATAL(FATAL_SCOPE_KERNEL, "Invalid Gsi %" PRIuIN "", Gsi);
         }
 
-        // We want to mask it and clear the level trigger bit
-        Modified = Original = ApicReadIoEntry(Ic, Pin);
-        Modified |= APIC_MASKED;
-        Modified &= ~(APIC_LEVEL_TRIGGER | APIC_DELIVERY_BUSY);
-        Original &= ~(APIC_DELIVERY_BUSY);
-
-        // First, we write the modified entry
-        // then we restore it, then we ACK
-        ApicWriteIoEntry(Ic, Pin, Modified);
-        ApicWriteIoEntry(Ic, Pin, Original);
+        // Write the masked edge entry, then restore it, in one locked step,
+        // then we ACK
+        ApicClearIoEntryRemoteIrr(Ic, Pin);
         
         // @todo, x2APIC requires a write of 0
         // what is differnt from apic

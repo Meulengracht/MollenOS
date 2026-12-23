@@ -31,6 +31,18 @@
 #define ARM64_FEATURE_FIELD_MASK      0xfU
 #define ARM64_CACHE_WORD_SIZE         4UL
 
+// CTR_EL0 also tells what a CPU needs before it can run code that was just
+// written. L1Ip[15:14] is the policy of the instruction cache. 0b11 (PIPT)
+// means that the cache finds a line by its physical address, so removing a line
+// through any address of a frame removes it for all of them. Any other policy
+// may keep one frame under several addresses. IDC[28] is set when written data
+// needs no clean before an instruction fetch can see it. DIC[29] is set when
+// the instruction cache needs no invalidation.
+#define ARM64_CTR_INSTRUCTION_POLICY  (3ULL << 14)
+#define ARM64_CTR_POLICY_PIPT         (3ULL << 14)
+#define ARM64_CTR_IDC                 (1ULL << 28)
+#define ARM64_CTR_DIC                 (1ULL << 29)
+
 /**
  * @brief Gives the kernel address where the CPU reaches a byte of RAM.
  *
@@ -122,8 +134,11 @@ Arm64RamKernelAddress(
 // The first 16 privileged TLS slots are reserved by the kernel's TLS ABI.
 #define ARM64_TLS_RESERVED_SLOTS      16U
 
-// System register and relax helpers. Host tests define these before including
-// this header so polling and register code can run against a software model.
+// System register, relax and cache maintenance helpers. Host tests define these
+// before including this header so polling, register and cache code can run
+// against a software model. ARM64_CACHE_LINE applies the named instruction to
+// the line that holds an address. ARM64_CACHE_STEP issues a named instruction
+// without an operand: a barrier, or an invalidation of a whole cache.
 #ifndef ARM64_READ_SYSTEM
 #define ARM64_READ_SYSTEM(name, value)  __asm__ volatile("mrs %0, " #name : "=r"(value))
 #endif
@@ -132,6 +147,12 @@ Arm64RamKernelAddress(
 #endif
 #ifndef ARM64_RELAX
 #define ARM64_RELAX()                   __asm__ volatile("yield" ::: "memory")
+#endif
+#ifndef ARM64_CACHE_LINE
+#define ARM64_CACHE_LINE(name, address) __asm__ volatile(name ", %0" :: "r"((uint64_t)(address)) : "memory")
+#endif
+#ifndef ARM64_CACHE_STEP
+#define ARM64_CACHE_STEP(name)          __asm__ volatile(name ::: "memory")
 #endif
 
 // How far a CPU has come in joining the kernel. The boot CPU and the starting
@@ -171,7 +192,9 @@ extern struct Arm64CpuLocal g_arm64CpuLocals[ARM64_CPU_COUNT];
  * Installs this CPU's kernel-local pointer in TPIDR_EL1 and prepares its
  * interrupt-handling stack. Detects supported instructions, applies the
  * required execution controls, and then publishes the features user programs
- * may use. Call on each CPU before its interrupt or scheduling paths run.
+ * may use. Also adds this CPU's cache properties to the ones Arm64CodeSyncRange
+ * and Arm64CodeSyncFinish use. Call on each CPU before its interrupt or
+ * scheduling paths run, and on the boot CPU (ID 0) before any other CPU.
  *
  * @param coreId Kernel-assigned ID of the current CPU, less than ARM64_CPU_COUNT.
  *               This selects its storage slot, not a hardware affinity value.
@@ -179,6 +202,38 @@ extern struct Arm64CpuLocal g_arm64CpuLocals[ARM64_CPU_COUNT];
 __EXTERN void
 Arm64InitializeLocal(
     _In_ unsigned int coreId);
+
+/**
+ * @brief Does the part of a code sync that works on one range of memory.
+ *
+ * A CPU fetches instructions through its instruction cache, which does not see
+ * what is written to memory. After code was written, or before memory that held
+ * something else is executed, the written data must leave the data cache and
+ * the old instructions must leave the instruction cache.
+ *
+ * Call this for every range, then Arm64CodeSyncFinish once. No range is ready
+ * to be executed before Arm64CodeSyncFinish has returned. The instructions
+ * used reach the caches of all CPUs, so no interrupt is sent to them.
+ *
+ * @param address Kernel address of the first byte. Every page of the range
+ *                must be mapped, or the kernel faults. Whole cache lines are
+ *                handled, also at the ends of the range.
+ * @param length Number of bytes. Nothing is done for zero.
+ */
+__EXTERN void
+Arm64CodeSyncRange(
+    _In_ uintptr_t address,
+    _In_ size_t    length);
+
+/**
+ * @brief Completes a code sync after the last Arm64CodeSyncRange call.
+ *
+ * Invalidates the whole instruction cache of every CPU when a CPU may keep one
+ * frame under several addresses. This happens here so it is done once, however
+ * many ranges there were. Then waits until all CPUs have finished the work.
+ */
+__EXTERN void
+Arm64CodeSyncFinish(void);
 
 /**
  * @brief Saves the current CPU's SIMD and floating-point state for a thread.

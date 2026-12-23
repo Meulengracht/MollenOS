@@ -24,9 +24,36 @@
 #include <arch/x86/apic.h>
 #include <arch/x86/cpu.h>
 #include <acpi.h>
+#include <spinlock.h>
+#include "registers.h"
 
 __EXTERN uintptr_t g_localApicBaseAddress;
 static int g_x2ApicEnabled = 0;
+
+// The lock of the x86 interrupt controller registers that several CPUs
+// change: the select and window registers of every I/O APIC, and the mask
+// (IMR) and trigger (ELCR) registers of the legacy PIC. A one-shot line is
+// masked from interrupt context (docs/interrupt-oneshot-design.md, O9), so
+// the table lock of the interrupt core no longer covers every user. Linux
+// has the same single lock, ioapic_lock. Boot setup in apicinit.c runs
+// before any line is reserved and needs none.
+static Spinlock_t g_controllerLock = OS_SPINLOCK_INIT;
+
+// The register index of the low half of a pin's redirection entry. The high
+// half is the next register.
+#define __IOAPIC_ENTRY_REGISTER(pin) (0x10U + 2U * (uint32_t)(pin))
+
+void
+ApicLock(void)
+{
+    SpinlockAcquireIrq(&g_controllerLock);
+}
+
+void
+ApicUnlock(void)
+{
+    SpinlockReleaseIrq(&g_controllerLock);
+}
 
 int ApicIsX2Apic(void) {
 	return g_x2ApicEnabled;
@@ -107,7 +134,7 @@ void ApicWriteLocal64(size_t Register, uint64_t Value) {
  * Reads and writes from and to the io apic
  * registers must always be 32 bit */
 void ApicSetIoRegister(SystemInterruptController_t *IoApic, uint32_t Register) {
-	(*(volatile uint32_t*)(IoApic->Line.MemoryAddress)) = Register;
+	__IoApicSelect(IoApic->Line.MemoryAddress, Register);
 }
 
 /* Read from io-apic registers
@@ -117,7 +144,7 @@ uint32_t ApicIoRead(SystemInterruptController_t *IoApic, uint32_t Register) {
 
 	// Select the given register and read the register
 	ApicSetIoRegister(IoApic, Register);
-	return *((volatile uint32_t*)(IoApic->Line.MemoryAddress + 0x10));
+	return __IoApicReadWindow(IoApic->Line.MemoryAddress);
 }
 
 /* Write to the io-apic registers
@@ -127,13 +154,13 @@ void ApicIoWrite(SystemInterruptController_t *IoApic, uint32_t Register, uint32_
 
 	// Write the value, then re-read it to ensure memory synchronization
 	ApicSetIoRegister(IoApic, Register);
-	*((volatile uint32_t*)(IoApic->Line.MemoryAddress + 0x10)) = Data;
-	Data = (*(volatile uint32_t*)(IoApic->Line.MemoryAddress + 0x10));
+	__IoApicWriteWindow(IoApic->Line.MemoryAddress, Data);
+	Data = __IoApicReadWindow(IoApic->Line.MemoryAddress);
 }
 
 /* Writes interrupt data to the io-apic interrupt register. It writes the data to
- * the given Pin (io-apic entry) offset. */
-void ApicWriteIoEntry(SystemInterruptController_t *IoApic, int Pin, uint64_t Data)
+ * the given Pin (io-apic entry) offset. The caller holds g_controllerLock. */
+static void __WriteIoEntry(SystemInterruptController_t *IoApic, int Pin, uint64_t Data)
 {
 	// Union this for easier 
 	// memory access becuase we do 32 bit accesses
@@ -157,8 +184,8 @@ void ApicWriteIoEntry(SystemInterruptController_t *IoApic, int Pin, uint64_t Dat
 
 /* Reads interrupt data from the io-apic
  * interrupt register. It reads the data from
- * the given Pin (io-apic entry) offset. */
-uint64_t ApicReadIoEntry(SystemInterruptController_t *IoApic, int Pin)
+ * the given Pin (io-apic entry) offset. The caller holds g_controllerLock. */
+static uint64_t __ReadIoEntry(SystemInterruptController_t *IoApic, int Pin)
 {
 	/* Union this for easier 
 	 * memory access becuase we do 32 bit accesses */
@@ -180,4 +207,99 @@ uint64_t ApicReadIoEntry(SystemInterruptController_t *IoApic, int Pin)
 
 	/* Return the full 64 bit value */
 	return Value.Full;
+}
+
+uint64_t
+ApicReadIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin)
+{
+    uint64_t entry;
+
+    ApicLock();
+    entry = __ReadIoEntry(ioApic, pin);
+    ApicUnlock();
+    return entry;
+}
+
+void
+ApicWriteIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin,
+    _In_ uint64_t                     entry)
+{
+    ApicLock();
+    __WriteIoEntry(ioApic, pin, entry);
+    ApicUnlock();
+}
+
+uint64_t
+ApicInstallIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin,
+    _In_ uint64_t                     entry)
+{
+    uint64_t existing;
+
+    // Read and write in one locked step, so a mask or unmask of the pin on
+    // another CPU can't fall between them and be lost.
+    ApicLock();
+    existing = __ReadIoEntry(ioApic, pin);
+    if (existing & APIC_MASKED) {
+        __WriteIoEntry(ioApic, pin, entry);
+    }
+    ApicUnlock();
+    return existing;
+}
+
+void
+ApicMaskIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin)
+{
+    uint32_t low;
+
+    // Only the low half holds the mask bit, beside the vector, the delivery
+    // mode, the polarity and the trigger, which all stay. ApicIoWrite reads
+    // the register back, so the mask has reached the I/O APIC on return, as
+    // Linux's io_apic_sync does.
+    ApicLock();
+    low = ApicIoRead(ioApic, __IOAPIC_ENTRY_REGISTER(pin));
+    ApicIoWrite(ioApic, __IOAPIC_ENTRY_REGISTER(pin), low | APIC_MASKED);
+    ApicUnlock();
+}
+
+void
+ApicUnmaskIoEntry(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin)
+{
+    uint32_t low;
+
+    ApicLock();
+    low = ApicIoRead(ioApic, __IOAPIC_ENTRY_REGISTER(pin));
+    ApicIoWrite(ioApic, __IOAPIC_ENTRY_REGISTER(pin), low & ~APIC_MASKED);
+    ApicUnlock();
+}
+
+void
+ApicClearIoEntryRemoteIrr(
+    _In_ SystemInterruptController_t* ioApic,
+    _In_ int                          pin)
+{
+    uint64_t original;
+    uint64_t modified;
+
+    // Old I/O APICs (version below 0x10) take no EOI from the local APIC.
+    // Switching the entry to masked edge mode and back clears its remote IRR.
+    // The entry is read and written back under the lock, so a mask or unmask
+    // of a one-shot line on another CPU is kept.
+    ApicLock();
+    original = __ReadIoEntry(ioApic, pin);
+    modified = original | APIC_MASKED;
+    modified &= ~(uint64_t)(APIC_LEVEL_TRIGGER | APIC_DELIVERY_BUSY);
+    original &= ~(uint64_t)APIC_DELIVERY_BUSY;
+    __WriteIoEntry(ioApic, pin, modified);
+    __WriteIoEntry(ioApic, pin, original);
+    ApicUnlock();
 }

@@ -209,7 +209,7 @@ CpuCoreStart(void)
     // Ensure scheduler is enabled before entering the idle loop.
     SchedulerEnable();
 	for (;;) {
-		ArchProcessorIdle();
+		CpuCoreIdleStep();
     }
 }
 
@@ -364,13 +364,30 @@ ProcessorMessageSend(
     return Executions;
 }
 
+// Finishes the thread that waits in PendingFinish, if there is one. Call with
+// interrupts disabled, when the core no longer runs on that thread's stack.
+static void
+__FinishPendingThread(
+    _In_ SystemCpuCore_t* core)
+{
+    uuid_t pendingFinish = core->PendingFinish;
+
+    if (pendingFinish == UUID_INVALID) {
+        return;
+    }
+
+    // Clear the slot first so the same scheduler reference cannot be released
+    // twice if the finish leads back here.
+    core->PendingFinish = UUID_INVALID;
+    ThreadingFinish(pendingFinish);
+}
+
 void
 CpuCoreEnterInterrupt(
     _In_ Context_t* InterruptContext,
     _In_ int        InterruptPriority)
 {
     SystemCpuCore_t* core = CpuCoreCurrent();
-    uuid_t           pendingFinish;
 
     if (!core->InterruptNesting) {
         InterruptSetActiveStatus(1);
@@ -381,14 +398,8 @@ CpuCoreEnterInterrupt(
 
     // Only an outer entry proves the preceding interrupt returned on the new
     // stack. A nested interrupt may still be using the outgoing thread's stack.
-    // Clear the slot first so the same scheduler reference cannot be released
-    // twice if interrupt handling enters here again.
     if (core->InterruptNesting == 1) {
-        pendingFinish       = core->PendingFinish;
-        core->PendingFinish = UUID_INVALID;
-        if (pendingFinish != UUID_INVALID) {
-            ThreadingFinish(pendingFinish);
-        }
+        __FinishPendingThread(core);
     }
 #ifdef __OSCONFIG_NESTED_INTERRUPTS
     InterruptEnable();
@@ -401,10 +412,39 @@ CpuCoreDeferFinish(
     _In_ uuid_t           threadHandle)
 {
     // ThreadingAdvance has selected a new thread, but the CPU still has to leave
-    // the old kernel stack. Keep its scheduler reference until a later outer entry.
+    // the old kernel stack. Keep its scheduler reference until the next outer
+    // entry, or until the idle thread runs its next step.
     assert(core == CpuCoreCurrent());
     assert(core->PendingFinish == UUID_INVALID);
     core->PendingFinish = threadHandle;
+}
+
+void
+CpuCoreIdleStep(void)
+{
+    SystemCpuCore_t* core = CpuCoreCurrent();
+
+    // Keep interrupts off from the check until the core halts. An interrupt
+    // between the two could switch to a thread that ends, and come back here
+    // after the check. The core would then sleep while that thread waits.
+    (void)InterruptDisable();
+
+    // This code runs on the idle thread's own stack, so the interrupt that
+    // switched to it has left the stack of the ended thread.
+    if (core->PendingFinish != UUID_INVALID) {
+        // The finish wakes joiners and the janitor. Waking a thread of this
+        // core from the idle thread yields at once, and the rest of the finish
+        // would then wait until the core is idle again. Mark the core as
+        // handling an interrupt, as it is when CpuCoreEnterInterrupt finishes a
+        // thread. A wake then sends an interrupt to this core, which stays
+        // pending and ends the halt below.
+        InterruptSetActiveStatus(1);
+        __FinishPendingThread(core);
+        InterruptSetActiveStatus(0);
+    }
+
+    // Halts and turns interrupts on again.
+    ArchProcessorIdle();
 }
 
 Context_t*

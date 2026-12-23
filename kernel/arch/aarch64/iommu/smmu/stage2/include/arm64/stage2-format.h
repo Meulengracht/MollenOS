@@ -29,8 +29,9 @@
 // Size of the table memory pool that each SMMUv3 and MMU-500 unit creates
 // (2 MiB, 512 pages of 4 KiB). The pool holds the stage 2 tables of every
 // address space of the unit and the unit's own tables and queues. The page
-// table builder refuses a mapping whose worst-case number of table pages is
-// larger than the pool.
+// table builder reserves the worst-case number of table pages when a mapping
+// is prepared, and refuses a mapping that needs more than the pool holds. Once
+// the mapping is installed, the pages it did not need are back in the pool.
 #define ARM_SMMU_MEMORY_POOL_SIZE (2U * 1024U * 1024U)
 
 /**

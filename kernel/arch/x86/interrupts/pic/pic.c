@@ -21,6 +21,7 @@
  */
 
 #include <arch/io.h>
+#include <arch/x86/apic.h>
 #include <arch/x86/pic.h>
 
 static int g_elcrInitialized = 0;
@@ -101,10 +102,18 @@ PicInitialize(void)
     }
 }
 
+int
+PicIsElcrPresent(void)
+{
+    return g_elcrInitialized;
+}
+
 /* PicConfigureLine
  * Configures an interrupt line by enabling it and specifying
  * an interrupt mode for the pin. The interrupt mode can only be
- * specified on ELCR systems. */
+ * specified on ELCR systems. The read, modify and write of the ELCR and the
+ * IMR run under the controller lock, as the one-shot dispatch masks a line
+ * from interrupt context on any CPU. */
 void
 PicConfigureLine(
     _In_ int        Irq,
@@ -114,6 +123,8 @@ PicConfigureLine(
     // Variables
     uint16_t Status     = 0;
     size_t Mask         = 0;
+
+    ApicLock();
 
     // Configure for either level/edge
     if (g_elcrInitialized == 1 && LevelTriggered != -1) {
@@ -155,6 +166,8 @@ PicConfigureLine(
             }
         }
     }
+
+    ApicUnlock();
 }
 
 /* PicGetConfiguration

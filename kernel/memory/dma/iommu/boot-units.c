@@ -153,7 +153,7 @@ __RunWorker(
         // runs so faults keep being reported.
         status = SchedulerSleep(&deadline);
         if (status != OS_EOK && status != OS_EINTERRUPTED) {
-            ERROR("DMAIOMMUFaultWorkerRun: sleeping between two rounds failed: %u", status);
+            ERROR("__RunWorker: sleeping between two rounds failed: %u", status);
         }
 
         DMAIOMMUProcessFaults();

@@ -66,6 +66,7 @@ static _Atomic(int)             g_moduleState   = __MODULE_RUNNING;
 
 extern void   __crt_initialize(thread_storage_t* threadStorage, int isPhoenix);
 extern char** __crt_argv(int* argcOut);
+extern void   __crt_client_read_message(void);
 
 int __crt_get_server_iod(void)
 {
@@ -248,7 +249,7 @@ __StartGrachtServer(
             }
 
             if (events[i].data.iod == gracht_client_iod(GetGrachtClient())) {
-                gracht_client_wait_message(GetGrachtClient(), NULL, 0);
+                __crt_client_read_message();
             } else {
                 // Check if the driver had any IRQs registered
                 if (OnEvent(&events[i]) == OS_EOK) {

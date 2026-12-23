@@ -68,6 +68,15 @@ PicConfigureLine(
     _In_ int Enable,
     _In_ int LevelTriggered);
 
+/**
+ * @brief Tells whether the PIC has an ELCR, the register that sets a line to
+ * level mode. Without it every PIC line is an edge line. Set by PicInitialize.
+ *
+ * @return 1 if the ELCR is present, 0 otherwise.
+ */
+KERNELAPI int KERNELABI
+PicIsElcrPresent(void);
+
 /* PicGetConfiguration
  * Retrieves the current configuration for the given Irq and
  * its current status. */

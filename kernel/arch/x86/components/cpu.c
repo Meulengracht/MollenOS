@@ -55,8 +55,8 @@
 #endif
 #define isspace(c) (((c) >= 0x09 && (c) <= 0x0D) || ((c) == 0x20))
 
-extern void __wbinvd(void);
 extern void __hlt(void);
+extern void __sti_hlt(void);
 extern void memory_invalidate_addr(uintptr_t);
 extern void memory_reload_cr3(void);
 extern void CpuEnableXSave(void);
@@ -312,7 +312,9 @@ ArchGetProcessorCoreId(void)
 void
 ArchProcessorIdle(void)
 {
-	__hlt();
+	// Interrupts must come on with the halt itself. An interrupt taken between
+	// an earlier STI and the HLT would leave the core halted after it.
+	__sti_hlt();
 }
 
 void
@@ -320,19 +322,6 @@ ArchProcessorHalt(void)
 {
 	InterruptDisable();
 	__hlt();
-}
-
-void
-CpuFlushInstructionCache(
-    _In_Opt_ void*  Start, 
-    _In_Opt_ size_t Length) 
-{
-    // Unused
-    _CRT_UNUSED(Start);
-    _CRT_UNUSED(Length);
-
-    // Invoke assembly routine
-    __wbinvd();
 }
 
 void

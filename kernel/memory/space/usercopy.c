@@ -19,7 +19,8 @@
  *
  * Memory Space Interface
  * - Copying between kernel memory and userspace memory. The user range and
- *   every page in it are checked before anything is copied.
+ *   every page in it are checked before anything is copied. The code sync that
+ *   a program asks for checks its range in the same way.
  */
 
 #include <arch/mmu.h>
@@ -123,28 +124,53 @@ __ValidateUserCopyPages(
     return OS_EOK;
 }
 
-
-static oserr_t
-__CopyUser(
-    _Out_ void*       destination,
-    _In_  const void* source,
-    _In_  size_t      length,
-    _In_  bool        toUser,
-    _In_  bool        wait)
+// Gives back what __BeginUserAccess took.
+static void
+__EndUserAccess(
+    _In_ struct MSContext*    context,
+    _In_ struct MSAllocation* allocation)
 {
-    MemorySpace_t*       space = GetCurrentMemorySpace();
+    if (allocation != NULL) {
+        MSAllocationRelease(context, allocation);
+    }
+    MutexUnlock(&context->UserCopyLock);
+}
+
+/**
+ * @brief Locks the mappings of the current process and checks a user range.
+ *
+ * On success the range stays mapped, with the same permissions, until the
+ * caller passes the returned values to __EndUserAccess. On failure nothing is
+ * held.
+ *
+ * @param space Current memory space.
+ * @param address First byte of the user range.
+ * @param length Nonzero number of bytes in the range.
+ * @param toUser Whether the range will be written, which read-only pages refuse.
+ * @param wait Whether to wait for the lock. Callers that must not block pass false.
+ * @param contextOut Receives the locked context.
+ * @param allocationOut Receives the referenced allocation, or NULL if the range
+ *                      is not tracked by one.
+ * @return OS_EOK, OS_EBUSY if the lock is taken and wait is false,
+ *         OS_EINVALPARAMS for an invalid range, or a page lookup error.
+ */
+static oserr_t
+__BeginUserAccess(
+    _In_  MemorySpace_t*        space,
+    _In_  uintptr_t             address,
+    _In_  size_t                length,
+    _In_  bool                  toUser,
+    _In_  bool                  wait,
+    _Out_ struct MSContext**    contextOut,
+    _Out_ struct MSAllocation** allocationOut)
+{
     struct MSContext*    context = __MSContextGet(space);
     struct MSAllocation* allocation;
-    uintptr_t            address = (uintptr_t)(toUser ? destination : source);
     size_t               pageSize = GetMemorySpacePageSize();
     size_t               offset = address % pageSize;
     size_t               allocationOffset;
     size_t               pageCount;
     oserr_t              status = OS_EINVALPARAMS;
-
-    if (destination == NULL || source == NULL || length == 0) {
-        return OS_EINVALPARAMS;
-    }
 
     if (context == NULL || length - 1 > UINTPTR_MAX - address) {
         return OS_EINVALPARAMS;
@@ -167,16 +193,16 @@ __CopyUser(
     allocation = MSAllocationAcquire(context, address);
     if (allocation != NULL) {
         if (!(allocation->Flags & MAPPING_USERSPACE) || address < allocation->Address) {
-            goto exit;
+            goto error;
         }
         
         allocationOffset = address - allocation->Address;
         if (allocationOffset >= allocation->Length) {
-            goto exit;
+            goto error;
         }
 
         if (length > allocation->Length - allocationOffset) {
-            goto exit;
+            goto error;
         }
     }
 
@@ -184,7 +210,7 @@ __CopyUser(
     // We do not round the length up, as that could go past UINTPTR_MAX.
     pageCount = (length - 1 + offset) / pageSize + 1;
     if (pageCount > INT32_MAX) {
-        goto exit;
+        goto error;
     }
 
     status = __ValidateUserCopyPages(
@@ -196,7 +222,46 @@ __CopyUser(
         toUser
     );
     if (status != OS_EOK) {
-        goto exit;
+        goto error;
+    }
+
+    *contextOut = context;
+    *allocationOut = allocation;
+    return OS_EOK;
+
+error:
+    __EndUserAccess(context, allocation);
+    return status;
+}
+
+static oserr_t
+__CopyUser(
+    _Out_ void*       destination,
+    _In_  const void* source,
+    _In_  size_t      length,
+    _In_  bool        toUser,
+    _In_  bool        wait)
+{
+    struct MSContext*    context;
+    struct MSAllocation* allocation;
+    uintptr_t            address = (uintptr_t)(toUser ? destination : source);
+    oserr_t              status;
+
+    if (destination == NULL || source == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = __BeginUserAccess(
+        GetCurrentMemorySpace(),
+        address,
+        length,
+        toUser,
+        wait,
+        &context,
+        &allocation
+    );
+    if (status != OS_EOK) {
+        return status;
     }
 
     // Copy through the active mappings, so the RAM keeps its original cache
@@ -207,13 +272,8 @@ __CopyUser(
     } else {
         ArchCopyFromUser(destination, source, length);
     }
-
-exit:
-    if (allocation != NULL) {
-        MSAllocationRelease(context, allocation);
-    }
-    MutexUnlock(&context->UserCopyLock);
-    return status;
+    __EndUserAccess(context, allocation);
+    return OS_EOK;
 }
 
 oserr_t
@@ -247,4 +307,38 @@ MemorySpaceTryCopyToUser(
     bool toUser = true;
     bool wait = false;
     return __CopyUser(userBuffer, kernelBuffer, length, toUser, wait);
+}
+
+oserr_t
+MemorySpaceSyncUserCode(
+    _In_ const void* userBuffer,
+    _In_ size_t      length)
+{
+    MemorySpace_t*       space = GetCurrentMemorySpace();
+    struct MSContext*    context;
+    struct MSAllocation* allocation;
+    bool                 toUser = false;
+    bool                 wait = true;
+    oserr_t              status;
+
+    if (userBuffer == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = __BeginUserAccess(
+        space,
+        (uintptr_t)userBuffer,
+        length,
+        toUser,
+        wait,
+        &context,
+        &allocation
+    );
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);
+    __EndUserAccess(context, allocation);
+    return OS_EOK;
 }

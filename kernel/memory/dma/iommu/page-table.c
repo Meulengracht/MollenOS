@@ -17,8 +17,9 @@
  * IOMMU Page Table Builder
  * Table page allocation and entry management for every IOMMU backend. Reserves
  * every table page a mapping might need up front, so writing leaf entries
- * never has to allocate memory. The backend's format decides the bits of each
- * entry (see page-table.h).
+ * never has to allocate memory. Pages the mapping turned out not to need go
+ * back to the pool once all its leaf entries are written. The backend's format
+ * decides the bits of each entry (see page-table.h).
  */
 
 #include <debug.h>
@@ -865,6 +866,17 @@ DMAIOMMUPageTableWriteLeaves(
             mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;
         }
         extentDeviceBase += config->Extents[index].Length;
+    }
+
+    // Every table this mapping needs is now linked and stays in table->Pages
+    // until DMAIOMMUPageTableDestroy. Clearing the leaves, or writing them
+    // again after a clear, needs no spare page. Return the unused ones, so
+    // other mappings of the unit can reserve them. They were never linked, so
+    // the hardware cannot be walking them. A write that stopped above keeps
+    // its spare pages until DMAIOMMUPageTableMappingRelease.
+    status = __FreePages(table, &mapping->SparePages);
+    if (status != OS_EOK) {
+        return status;
     }
     return OS_EOK;
 }

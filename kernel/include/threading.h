@@ -159,8 +159,9 @@ ThreadFork(
  *
  * Call from thread context with a writable exitCode. The target must still have
  * an ID and must be attached to a parent. The call keeps the target allocated
- * while waiting. If the waiting thread is terminated, ThreadingFinish releases
- * that reference because execution will never return through this function.
+ * while waiting, and releases that reference on every return. If the exit of the
+ * calling thread is requested, the wait ends early with OS_EINTERRUPTED, so the
+ * system call can return and the thread can end.
  *
  * Waits for FINISHED. A request to terminate the target is not enough to return
  * its exit code, since the target may still be using its kernel stack. A finished
@@ -170,7 +171,8 @@ ThreadFork(
  * @param exitCode Receives the target's exit code on success. Unchanged on error.
  * @return OS_EOK on completion, OS_EINVALPARAMS for self-join or a detached target,
  *         OS_ENOENT for a missing or INITIALIZING target, OS_EUNKNOWN for a different
- *         memory group, or an error from the handle lookup or wait.
+ *         memory group, OS_EINTERRUPTED if the exit of the calling thread was
+ *         requested, or an error from the handle lookup or wait.
  */
 KERNELAPI oserr_t KERNELABI
 ThreadJoin(
@@ -337,7 +339,8 @@ ThreadParent(
  *
  * Keep the thread referenced while using the returned space. This function checks
  * for INITIALIZING but does not check process permissions or add a space reference.
- * TERMINATING and FINISHED threads can still have a valid space until cleanup.
+ * TERMINATING, STOPPED and FINISHED threads can still have a valid space until
+ * cleanup.
  *
  * @param Thread Thread to inspect, or NULL.
  * @return The memory space, or NULL for NULL input or an INITIALIZING thread.
@@ -412,6 +415,11 @@ ThreadContext(
  * The target must be RUNNING, which includes queued or blocked threads. The CPU
  * callback keeps a reference until it has processed the request, even if the
  * thread begins terminating before that callback runs.
+ *
+ * A signal to another core uses a message stored in the thread, so it cannot
+ * fail for lack of a free message. At most one is on its way per thread. While
+ * it is, another sender only queues its signal and returns OS_EOK. The callback
+ * that is coming handles every queued signal.
  *
  * OS_EOK reports submission. For a remote core, the callback is queued before
  * its interrupt is sent. SignalSend leaves its delivery reference with that
@@ -497,9 +505,16 @@ ThreadingEnable(
  * @brief Selects the next thread and installs its context for interrupt return.
  *
  * Call on the current core from the scheduling interrupt with interrupts disabled.
- * A terminating thread taken from a run queue can finish immediately. The outgoing
- * thread must wait for the next outer interrupt entry, because the current return
- * path still uses its kernel stack. CpuCoreDeferFinish records that pending work.
+ *
+ * A thread whose exit was requested is only ended where it holds nothing of the
+ * kernel: at the end of ThreadExit, in user code, or before it first runs or first
+ * enters user code. Anywhere else it is saved, queued and entered like a running
+ * thread. Its wait is broken at every switch, so that wait returns OS_EINTERRUPTED.
+ *
+ * An ended thread taken from a run queue can finish immediately. The outgoing
+ * thread must wait, because the current return path still uses its kernel stack.
+ * CpuCoreDeferFinish records it. The core finishes it at its next outer interrupt
+ * entry, or in CpuCoreIdleStep before the core halts.
  *
  * @param preemptive Nonzero when a timer interrupted the running thread.
  * @param nanosecondsPassed Nanoseconds elapsed since the previous scheduling step.
@@ -519,6 +534,9 @@ ThreadingAdvance(
  * mutexes may block. Children are processed recursively before the current thread
  * is marked TERMINATING. An earlier request keeps its exit code and is not repeated.
  *
+ * The caller must hold no kernel lock or reference that it still has to release.
+ * As its last step the thread sets STOPPED, and any switch after that ends it.
+ *
  * The thread keeps its scheduler reference while yielding. ThreadingFinish marks
  * it FINISHED and wakes joiners once its stack is unused. If yielding returns
  * without a switch, this function waits for the next scheduling interrupt.
@@ -531,15 +549,32 @@ ThreadExit(
     _In_ int exitCode);
 
 /**
+ * @brief Ends the calling thread if its exit was requested, otherwise returns.
+ *
+ * A request from another thread does not stop kernel code in the middle. The
+ * thread ends itself here, at a point where its kernel work is complete. The
+ * exit code is the one stored by the request.
+ *
+ * SyscallHandle calls this before and after every system call. Call from a
+ * non-idle thread in thread context with interrupts enabled. The caller must hold
+ * no kernel lock or reference that it still has to release.
+ *
+ * A kernel wait loop on behalf of a system call must leave on OS_EINTERRUPTED when
+ * the exit of the calling thread is requested. Otherwise the thread never gets here.
+ */
+KERNELAPI void KERNELABI
+ThreadExitIfRequested(void);
+
+/**
  * @brief Requests exit of another thread and its attached children.
  *
  * Call from thread context, where taking mutexes may block. This kernel operation
  * checks no process relationship. Its caller must decide whether ending the target
  * is allowed. Use ThreadExit to end the calling thread itself.
  *
- * Each newly marked thread gets exitCode and enters TERMINATING. A queued or
- * blocked thread is made ready for scheduling so it can be finished. A running
- * thread continues until the scheduler switches away from it. Existing termination
+ * Each newly marked thread gets exitCode and enters TERMINATING. The wait of a
+ * blocked thread is broken. A thread in user code ends at its next switch. A thread
+ * in a system call finishes that call first and then ends. Existing termination
  * requests keep their exit codes and do not visit the child list again.
  *
  * An INITIALIZING target cannot be selected by ID. The child-list walk can mark

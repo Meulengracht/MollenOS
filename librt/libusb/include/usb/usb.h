@@ -128,6 +128,25 @@ typedef struct usb_device_configuration {
 	usb_device_interface_t* interfaces;
 } usb_device_configuration_t;
 
+/**
+ * @brief Position in the bytes of a configuration descriptor, for
+ * UsbDescriptorWalkNext.
+ */
+typedef struct usb_descriptor_walk {
+    const uint8_t* bytes;
+    size_t         length;
+    size_t         offset;
+} usb_descriptor_walk_t;
+
+/**
+ * @brief How a driver reaches a USB device: its controller, its hub and its
+ * address.
+ *
+ * configuration_index is the position of the configuration that usbd
+ * selected, counted from 0 in the order the device lists its configurations.
+ * It is not bConfigurationValue. configuration_length is the wTotalLength of
+ * that configuration, or 0 while it has not been read.
+ */
 typedef struct usb_device_context {
 	uuid_t   controller_device_id;
 	uuid_t   controller_driver_id;
@@ -136,6 +155,7 @@ typedef struct usb_device_context {
     uint8_t  hub_address;
     uint8_t  port_address;
     uint8_t  device_address;
+    uint8_t  configuration_index;
     uint16_t configuration_length;
     uint16_t device_mps;
     uint8_t  speed;
@@ -323,6 +343,121 @@ UsbSetAddress(
     _In_ int                   address);
 
 /**
+ * Pipes: bulk transfers on a pool of memory that the host controller driver
+ * maps once (the pipe calls of the usbhost contract).
+ *
+ * A pipe binds one bulk endpoint to one pool. The pool is cut into slots of
+ * one size, and a transfer is named by the index of its slot. Nothing is
+ * mapped or allocated for a transfer, and one message carries up to
+ * USB_PIPE_REQUESTS_MAX requests.
+ *
+ * The results do not come back through these calls. The host controller
+ * driver sends them in pipe_results events, which the driver receives with
+ * the pipe_results handler of the event table it registers
+ * (ctt_usbhost_client_register). Each event carries the ID of its pipe and a
+ * round number. The ID is unique in the controller driver, also across its
+ * controllers. A new pipe starts in round 0, and a driver must drop an event
+ * whose round is not the one its last UsbPipeFlush returned.
+ */
+
+// Most requests in one UsbPipeSubmit call.
+#define USB_PIPE_REQUESTS_MAX 32
+
+struct ctt_usb_pipe_request;
+
+/**
+ * @brief What UsbPipeOpen needs to know about the endpoint and the pool.
+ */
+typedef struct UsbPipeDescription {
+    uint8_t  EndpointAddress; // bEndpointAddress of a bulk endpoint, with its direction bit.
+    uint16_t MaxPacketSize;   // wMaxPacketSize of the endpoint.
+    uint8_t  MaxBurst;        // bMaxBurst of the SuperSpeed companion descriptor, else 0.
+    uuid_t   PoolHandle;      // Shared memory handle this program holds on the pool.
+    size_t   PoolOffset;      // First byte of slot 0 in that memory.
+    uint32_t SlotSize;        // Bytes per slot. Must divide the page size.
+    uint32_t SlotCount;       // Number of slots, one after the other.
+} UsbPipeDescription_t;
+
+/**
+ * @brief An open pipe. SlotLimit is the number of slots the controller can
+ * hold in transfers at once. The driver keeps the rest waiting itself.
+ */
+typedef struct UsbPipe {
+    uuid_t   ControllerDriverId;
+    uuid_t   ControllerDeviceId;
+    uint32_t ID;
+    uint32_t SlotLimit;
+} UsbPipe_t;
+
+/**
+ * @brief Opens a pipe on a bulk endpoint of the device. The host controller
+ * driver attaches the pool and maps every slot for its controller.
+ *
+ * The first byte of slot 0 must lie on a multiple of the slot size within
+ * its memory page, so that no slot crosses a page.
+ *
+ * @return OS_EOK, OS_ENOTSUPPORTED when the controller driver has no pipes,
+ *         OS_EEXISTS when the endpoint has a pipe already, or another error.
+ *         After OS_ETIMEOUT it is not known whether the pipe exists: the
+ *         caller must treat the pool as still in use by the controller.
+ */
+extern oserr_t
+UsbPipeOpen(
+    _In_  usb_device_context_t*       deviceContext,
+    _In_  const UsbPipeDescription_t* description,
+    _Out_ UsbPipe_t*                  pipeOut);
+
+/**
+ * @brief Queues one transfer per request. A request names a slot and the
+ * bytes inside it (offset and length). There is no answer to wait for.
+ *
+ * Every request ends in exactly one result in a pipe_results event, unless a
+ * flush takes its slot back first. A slot must not be named again before its
+ * result has arrived.
+ *
+ * @param count Number of requests, from 1 to USB_PIPE_REQUESTS_MAX.
+ * @return OS_EOK when the message was sent.
+ */
+extern oserr_t
+UsbPipeSubmit(
+    _In_ const UsbPipe_t*                   pipe,
+    _In_ const struct ctt_usb_pipe_request* requests,
+    _In_ uint32_t                           count);
+
+/**
+ * @brief Takes every queued slot back from the controller and waits until
+ * that is done, at most USB_CONTROL_TIMEOUT_MS.
+ *
+ * After OS_EOK no slot of the pipe is with the controller and the device
+ * access of every slot has ended. The slots that were taken back get no
+ * result, and results that were on their way must be dropped: they carry a
+ * round number below roundOut.
+ *
+ * @param roundOut The round number of the pipe after the flush.
+ * @return OS_EOK, OS_EBUSY when another flush of the pipe is not done yet,
+ *         OS_ENOENT when the controller driver no longer has the pipe (it
+ *         has then no mapping of the pool either), or OS_ETIMEOUT. After a
+ *         timeout the slots may still be with the controller.
+ */
+extern oserr_t
+UsbPipeFlush(
+    _In_  const UsbPipe_t* pipe,
+    _Out_ uint32_t*        roundOut);
+
+/**
+ * @brief Closes the pipe. The host controller driver unmaps every slot and
+ * releases the pool.
+ *
+ * @return OS_EOK when the controller driver can no longer reach the pool,
+ *         OS_ENOENT when it no longer had the pipe, which means the same,
+ *         or OS_EBUSY while a slot is queued (flush first). After any other
+ *         value the pool may still be mapped.
+ */
+extern oserr_t
+UsbPipeClose(
+    _In_ const UsbPipe_t* pipe);
+
+/**
  * UsbGetDeviceDescriptor
  * * Queries the device descriptor of an usb device on a given port.
  */
@@ -331,16 +466,74 @@ UsbGetDeviceDescriptor(
 	_In_ usb_device_context_t*    deviceContext,
     _In_ usb_device_descriptor_t* deviceDescriptor);
 
-/* UsbGetConfigDescriptor
- * Queries the configuration descriptor. Ideally this function is called twice to get
- * the full configuration descriptor. Once to retrieve the actual descriptor, and then
- * twice to retrieve the full descriptor with all information. */
+/**
+ * @brief Reads one configuration descriptor together with everything that
+ * follows it (interface, endpoint and class descriptors) as the bytes the
+ * device sent.
+ *
+ * The bytes come from the device. A caller must check every length and index
+ * in them, for example with UsbDescriptorWalkNext.
+ *
+ * @param configurationIndex Position of the configuration, counted from 0.
+ *                           This is not bConfigurationValue.
+ * @param bytesOut           The bytes, allocated with malloc. The caller
+ *                           frees them. NULL on failure.
+ * @param lengthOut          Number of bytes, the wTotalLength of the
+ *                           configuration. A device may have sent fewer, in
+ *                           which case the rest is zero.
+ */
+extern enum USBTransferCode
+UsbGetConfigDescriptorBytes(
+    _In_  usb_device_context_t* deviceContext,
+    _In_  uint8_t               configurationIndex,
+    _Out_ uint8_t**             bytesOut,
+    _Out_ uint16_t*             lengthOut);
+
+/**
+ * @brief Starts a walk over the descriptors in the given bytes.
+ */
+extern void
+UsbDescriptorWalkStart(
+    _In_ usb_descriptor_walk_t* walk,
+    _In_ const uint8_t*         bytes,
+    _In_ size_t                 length);
+
+/**
+ * @brief Returns the next descriptor and moves the walk past it.
+ *
+ * Byte 0 of a descriptor is its length and byte 1 its type. The returned
+ * descriptor lies within the bytes of the walk with its full length, so the
+ * caller only has to compare that length with the size of the structure it
+ * expects.
+ *
+ * @return The descriptor, or NULL at the end of the bytes. A descriptor
+ *         whose length is below 2 or runs past the end also ends the walk.
+ */
+extern const uint8_t*
+UsbDescriptorWalkNext(
+    _In_ usb_descriptor_walk_t* walk);
+
+/**
+ * @brief Reads the configuration at the given position and parses its
+ * interfaces, alternate settings and endpoints. Other descriptors are
+ * skipped, use UsbGetConfigDescriptorBytes for those.
+ *
+ * Interfaces are indexed by bInterfaceNumber and every interface has at least
+ * one setting, which is empty when the device did not describe it. On success
+ * the caller frees the configuration with UsbFreeConfigDescriptor.
+ *
+ * @param configurationIndex Position of the configuration, counted from 0.
+ */
 extern enum USBTransferCode
 UsbGetConfigDescriptor(
 	_In_ usb_device_context_t*       deviceContext,
 	_In_ int                         configurationIndex,
     _In_ usb_device_configuration_t* configuration);
 
+/**
+ * @brief Reads and parses the configuration that usbd selected for the
+ * device (configuration_index of the device context).
+ */
 extern enum USBTransferCode
 UsbGetActiveConfigDescriptor(
 	_In_ usb_device_context_t*       deviceContext,
@@ -350,12 +543,29 @@ extern void
 UsbFreeConfigDescriptor(
     _In_ usb_device_configuration_t* configuration);
 
-/* UsbSetConfiguration
- * Updates the configuration of an usb-device. This changes active endpoints. */
+/**
+ * @brief Selects a configuration of the device (SET_CONFIGURATION). This
+ * changes which endpoints are active.
+ *
+ * @param configurationValue bConfigurationValue of the configuration
+ *                           descriptor. This is not its position.
+ */
 extern enum USBTransferCode
 UsbSetConfiguration(
 	_In_ usb_device_context_t* deviceContext,
-    _In_ int                   configurationIndex);
+    _In_ int                   configurationValue);
+
+/**
+ * @brief Selects an alternate setting of an interface (SET_INTERFACE).
+ *
+ * @param interfaceNumber  bInterfaceNumber of the interface.
+ * @param alternateSetting bAlternateSetting to select.
+ */
+extern enum USBTransferCode
+UsbSetInterface(
+    _In_ usb_device_context_t* deviceContext,
+    _In_ uint8_t               interfaceNumber,
+    _In_ uint8_t               alternateSetting);
     
 /* UsbGetStringLanguages
  * Gets the device string language descriptors (Index 0). The retrieved string descriptors are

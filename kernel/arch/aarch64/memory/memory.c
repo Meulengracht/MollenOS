@@ -294,6 +294,52 @@ __RootForAddress(
 }
 
 /**
+ * @brief Tells whether a page descriptor lets user mode execute the page.
+ *
+ * Kernel pages and Device memory always have PAGE_UXN set, so they are never
+ * user code. Reservations keep their permission bits and are answered the same.
+ */
+static bool
+__IsUserCode(
+    _In_ uint64_t value)
+{
+    return (value & PAGE_USER) && !(value & PAGE_UXN);
+}
+
+/**
+ * @brief Does the code sync of memory inside one page frame.
+ *
+ * Works through the address of the frame in the identity window, where the
+ * kernel maps all RAM. A frame that is not RAM, such as firmware memory or the
+ * boot framebuffer, has no mapping there. Touching it would fault in the
+ * kernel, so it is skipped. The caller completes the sync with
+ * Arm64CodeSyncFinish. Takes the page table lock.
+ *
+ * @param physical Physical address of the first byte.
+ * @param length Number of bytes. The range must not leave the page.
+ */
+static void
+__SyncCodeInFrame(
+    _In_ paddr_t physical,
+    _In_ size_t  length)
+{
+    enum Arm64RangeContent content;
+    oserr_t                status;
+
+    status = Arm64GetRangeContent(physical & ~(ARM64_PAGE_SIZE - 1ULL), ARM64_PAGE_SIZE, &content);
+    if (status != OS_EOK) {
+        ERROR("__SyncCodeInFrame: Arm64GetRangeContent 0x%llx failed: %u", physical, status);
+        return;
+    }
+
+    if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {
+        WARNING("__SyncCodeInFrame: 0x%llx is executable for userspace but is not RAM", physical);
+        return;
+    }
+    Arm64CodeSyncRange(Arm64RamKernelAddress(physical), length);
+}
+
+/**
  * @brief Converts kernel mapping flags into page descriptor attributes.
  *
  * Encodes permissions and memory type, plus software-owned reservation,
@@ -882,6 +928,8 @@ ArchMmuSwitchMemorySpace(
  *
  * Creates missing tables, but never allocates data pages or overwrites existing
  * mappings or reservations. Earlier pages remain installed after a later error.
+ * Frames that user mode may execute get a code sync first, so that no CPU runs
+ * instructions it still has cached from an earlier use of the frame.
  *
  * @param space Memory space to modify; upper addresses select its kernel root.
  * @param address Page-aligned first virtual address.
@@ -901,10 +949,21 @@ ArchMmuSetVirtualPages(
     _In_  unsigned int   flags,
     _Out_ int*           updatedOut)
 {
-    oserr_t status = OS_EOK;
+    uint64_t attributes = __EncodeAttributes(flags);
+    oserr_t  status = OS_EOK;
 
     *updatedOut = 0;
-    
+
+    // Sync before the entries exist, as another thread of the process can
+    // execute a page as soon as it is mapped. A reservation has no frame yet.
+    // The page table lock is not needed for this, and it masks interrupts.
+    if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {
+        for (int i = 0; i < count; i++) {
+            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);
+        }
+        Arm64CodeSyncFinish();
+    }
+
     // Different CPUs may create tables or update entries in the same tree.
     // Serialize that work and mask local IRQs so a handler cannot interrupt
     // the lock owner and then wait for that same lock.
@@ -931,7 +990,7 @@ ArchMmuSetVirtualPages(
             break;
         }
         
-        *entry = physical[i] | __EncodeAttributes(flags);
+        *entry = physical[i] | attributes;
         (*updatedOut)++;
         address += ARM64_PAGE_SIZE;
     }
@@ -1044,11 +1103,54 @@ ArchMmuReserveVirtualPages(
 }
 
 /**
+ * @brief Does the code sync for reservations that are about to get their frames.
+ *
+ * Only the reservations know whether their pages may be executed, so each one
+ * is looked up. The page table lock is not held between this and the commit.
+ * The answer still holds then, as the only caller of the commit
+ * (MemorySpaceCommit) holds UserCopyLock, and every change of a userspace
+ * mapping takes that lock.
+ */
+static void
+__SyncReservedCode(
+    _In_ MemorySpace_t* space,
+    _In_ vaddr_t        address,
+    _In_ const paddr_t* physical,
+    _In_ int            count)
+{
+    const unsigned int userCode = MAPPING_USERSPACE | MAPPING_EXECUTABLE;
+    unsigned int       attributes;
+    int                retrieved;
+    int                synced = 0;
+    oserr_t            status;
+
+    for (int i = 0; i < count; i++) {
+        status = ArchMmuGetPageAttributes(space, address, 1, &attributes, &retrieved);
+        if (status != OS_EOK) {
+            ERROR("__SyncReservedCode: ArchMmuGetPageAttributes 0x%llx failed: %u", address, status);
+            break;
+        }
+
+        // The commit refuses a page that is committed already.
+        if ((attributes & (userCode | MAPPING_COMMIT)) == userCode) {
+            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);
+            synced++;
+        }
+        address += ARM64_PAGE_SIZE;
+    }
+
+    if (synced != 0) {
+        Arm64CodeSyncFinish();
+    }
+}
+
+/**
  * @brief Attaches supplied physical pages to existing virtual reservations.
  *
  * Despite its singular name, processes count consecutive pages. Preserves
  * each reservation's settings without allocating RAM or missing tables.
  * A committed prefix remains installed if a later entry is not a reservation.
+ * Frames that user mode may execute get a code sync first.
  *
  * @param space Memory space containing the reservations.
  * @param address Page-aligned first reserved virtual address.
@@ -1069,6 +1171,11 @@ ArchMmuCommitVirtualPage(
     oserr_t status = OS_EOK;
 
     *committedOut = 0;
+
+    // The frames can hold code already, such as pages of a shared buffer. Sync
+    // before the entries become valid, as another thread can be waiting to
+    // execute the same page.
+    __SyncReservedCode(space, address, physical, count);
 
     SpinlockAcquireIrq(&g_tableLock);
     for (int i = 0; i < count; i++) {
@@ -1149,7 +1256,10 @@ ArchMmuGetPageAttributes(
  *
  * Applies one requested flag set to existing final-level entries. Removes
  * live old translations before replacing them. Earlier updates are not undone
- * if a later entry cannot be changed.
+ * if a later entry cannot be changed. Pages that user mode may execute
+ * afterwards get a code sync first, as they can hold code that was written
+ * while they were not executable. The caller must hold UserCopyLock for
+ * userspace pages, which keeps their frames the same during the call.
  *
  * @param space Memory space to modify.
  * @param address Page-aligned first virtual address.
@@ -1170,9 +1280,15 @@ ArchMmuUpdatePageAttributes(
     // Preserve the input before attributes is reused to report old settings.
     // Otherwise pages after the first would receive its previous permissions.
     unsigned int flags = *attributes;
+    uint64_t     replacement = __EncodeAttributes(flags);
     oserr_t      status = OS_EOK;
 
     *updatedOut = 0;
+
+    // Pages without a frame are skipped by the sync.
+    if ((replacement & TABLE_VALID) && __IsUserCode(replacement) && count > 0) {
+        ArchMmuSyncCode(space, address, (size_t)count * ARM64_PAGE_SIZE);
+    }
 
     SpinlockAcquireIrq(&g_tableLock);
     for (int i = 0; i < count; i++) {
@@ -1203,7 +1319,7 @@ ArchMmuUpdatePageAttributes(
         
         // Keep the backing address but rebuild attributes from the request.
         // The replacement helper removes a live old mapping before changing it.
-        __ReplaceEntry(entry, (value & TABLE_ADDRESS) | __EncodeAttributes(flags));
+        __ReplaceEntry(entry, (value & TABLE_ADDRESS) | replacement);
         
         (*updatedOut)++;
         address += ARM64_PAGE_SIZE;
@@ -1336,6 +1452,44 @@ ArchMmuVirtualToPhysical(
     }
     SpinlockReleaseIrq(&g_tableLock);
     return status;
+}
+
+// Looks up the frame of each page and works on it through the identity window.
+// The virtual address itself is not used, as it may belong to a memory space
+// that is not active on this CPU.
+void
+ArchMmuSyncCode(
+    _In_ MemorySpace_t* space,
+    _In_ vaddr_t        address,
+    _In_ size_t         length)
+{
+    paddr_t physical;
+    size_t  step;
+    int     retrieved;
+    oserr_t status;
+
+    if (length == 0) {
+        return;
+    }
+
+    while (length != 0) {
+        step = ARM64_PAGE_SIZE - (address & (ARM64_PAGE_SIZE - 1));
+        if (step > length) {
+            step = length;
+        }
+
+        // OS_ENOENT means that the page has no frame, so there is nothing to
+        // sync. The lookup keeps the offset inside the page.
+        status = ArchMmuVirtualToPhysical(space, address, 1, &physical, &retrieved);
+        if (status == OS_EOK) {
+            __SyncCodeInFrame(physical, step);
+        } else if (status != OS_ENOENT) {
+            ERROR("ArchMmuSyncCode: ArchMmuVirtualToPhysical 0x%llx failed: %u", address, status);
+        }
+        address += step;
+        length -= step;
+    }
+    Arm64CodeSyncFinish();
 }
 
 /**

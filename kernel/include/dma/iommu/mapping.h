@@ -108,7 +108,8 @@ typedef struct DMAIOMMUTableMappingOps {
  * 1. Moves the mapping from Prepared to Installing and starts the deadline.
  * 2. Calls WaitReady, if the backend has one.
  * 3. Writes the leaf entries. Before each leaf it checks the deadline first
- *    and then calls Check.
+ *    and then calls Check. After the last leaf, the reserved table pages that
+ *    were not needed go back to the table memory pool.
  * 4. Runs the unit's barrier, so the unit sees the new entries.
  * 5. Calls Invalidate with DMAIOMMUTableMappingInvalidationNew.
  * 6. Moves the mapping to Installed.
@@ -171,7 +172,7 @@ DMAIOMMUTableMappingRemove(
     _In_ uint64_t                         timeoutNs);
 
 /**
- * @brief Returns the table pages of a mapping that was never installed or is removed.
+ * @brief Returns the unused table pages of a mapping that was never installed or is removed.
  *
  * Hold the unit mutex. A mapping in any other phase may still have leaf
  * entries the unit can walk. Then this logs an error, fails the unit through

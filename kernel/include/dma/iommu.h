@@ -26,6 +26,7 @@
 
 #include <os/osdefs.h>
 #include <os/types/dma.h>
+#include <os/types/dma_attachment.h>
 #include <os/types/firmware.h>
 
 // Private to the DMA layer, see <dma/iommu/backend.h>.
@@ -79,22 +80,27 @@ ArchIommuDiscover(void);
  * Never blocks. Call DMAIOMMUStartWait first, or a unit that is still
  * starting is reported as not started.
  *
- * @param segment     PCI segment group of the function.
- * @param requesterId PCI requester ID of the function: the bus number in bits
- *                    15:8, the device number in bits 7:3 and the function
- *                    number in bits 2:0.
- * @param routeOut    Receives the route on success. Unchanged on failure.
- * @return OS_EOK on success. OS_EINVALPARAMS if routeOut is NULL. OS_ENOENT if
- *         no IOMMU translates for the function. OS_ENOTSUPPORTED if its unit
- *         was not started, its hardware ID is held by firmware, firmware
- *         gives it more than one hardware ID, its PCI root does not keep DMA
- *         coherent with the CPU caches, or this build has no IOMMU support.
+ * The path of the requester (RootBus, PathLength and Path) names the bridges
+ * above the function, from the root bus down. Firmware on some architectures
+ * lists only a bridge, and the function behind it is found through its path.
+ * A PathLength of 0 means that the caller does not know the path. Arm finds
+ * the unit by segment and requester ID alone and ignores the path. An
+ * architecture that needs the path answers OS_ENOTSUPPORTED without one.
+ *
+ * @param requester The PCI function. Kind must be DMA_REQUESTER_PCI. Segment is
+ *                  its PCI segment group and Id its PCI requester ID.
+ * @param routeOut  Receives the route on success. Unchanged on failure.
+ * @return OS_EOK on success. OS_EINVALPARAMS if requester or routeOut is NULL.
+ *         OS_ENOENT if no IOMMU translates for the function. OS_ENOTSUPPORTED
+ *         if its unit was not started, its hardware ID is held by firmware,
+ *         firmware gives it more than one hardware ID, its PCI root does not
+ *         keep DMA coherent with the CPU caches, its path is needed but not
+ *         known, or this build has no IOMMU support.
  */
 KERNELABI oserr_t KERNELAPI
 ArchIommuResolvePci(
-    _In_  uint32_t         segment,
-    _In_  uint16_t         requesterId,
-    _Out_ DMAIOMMURoute_t* routeOut);
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMURoute_t*        routeOut);
 
 /**
  * @brief Finds the started IOMMU unit that translates a Device Tree node.
@@ -126,7 +132,11 @@ ArchIommuResolveDeviceTree(
  * its stream IDs untranslated there (D20 of
  * docs/acpi-device-bus-design.md). Any other route through an SMMU gets
  * OS_ENOTSUPPORTED in Status, as translated DMA for named components is not
- * built. On x86 every device gets direct, coherent DMA without a limit.
+ * built. On x86 every device gets direct, coherent DMA without a limit. The
+ * exception is a machine where firmware left an Intel VT-d unit translating
+ * and that unit serves an ACPI namespace device. Every device then gets
+ * OS_ENOTSUPPORTED in Status, because the kernel does not read which ACPI
+ * path the unit serves.
  * May block on AArch64: the first question about a device behind such an
  * MMU-500 reads the unit's registers once, and questions wait for each
  * other.

@@ -161,16 +161,12 @@ ArchIommuDiscover(void)
 
 oserr_t
 ArchIommuResolvePci(
-    _In_  uint32_t         segment,
-    _In_  uint16_t         requesterId,
-    _Out_ DMAIOMMURoute_t* routeOut)
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMURoute_t*        routeOut)
 {
-    if (routeOut == NULL) {
+    if (requester == NULL || routeOut == NULL) {
         return OS_EINVALPARAMS;
     }
-
-    (void)segment;
-    (void)requesterId;
     return OS_ENOTSUPPORTED;
 }
 

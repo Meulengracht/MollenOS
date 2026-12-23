@@ -335,7 +335,6 @@ OSSocketAccept(
     _Out_ OSHandle_t*      handleOut)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
-    struct Socket*           source;
     struct sockaddr_storage  peerAddress = { 0 };
     uint32_t                 peerAddressLength = sizeof(struct sockaddr_storage);
     struct sys_grant_token   reference = { 0 };
@@ -355,12 +354,11 @@ OSSocketAccept(
         return OS_ENOTSUPPORTED;
     }
 
-    // Accept is only supported on sockets that are sequential or streams
-    source = handle->Payload;
-    if (source->Type != SOCK_SEQPACKET && source->Type != SOCK_STREAM) {
-        return OS_ENOTSUPPORTED;
-    }
-
+    // Accept is only supported on sockets that are sequential or streams. netd
+    // refuses the others with OS_ENOTSUPPORTED, because they cannot listen. The
+    // type is not checked here, as another thread can close the socket and free
+    // its local state (Payload) during this call. Only the ID and Type of the
+    // handle may be used.
     if (sys_socket_accept(GetGrachtClient(), &msg.base, handle->ID) != 0) {
         return OS_EUNKNOWN;
     }

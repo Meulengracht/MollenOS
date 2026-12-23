@@ -64,7 +64,8 @@ Arm64BoardInterruptInitialize(
  * Runs on the boot CPU before the MMU, heap, locks, or logging are up.
  * The generic board tries below 2 GiB, below 4 GiB, and then the lowest free
  * RAM entry with a 16 MiB default pool. The Raspberry Pi board scans the Device
- * Tree DMA routes with a 48 MiB default pool.
+ * Tree DMA routes with the pool sizes of the board: 176 MiB on a Raspberry Pi 4,
+ * or 48 MiB when no free region holds 176 MiB, and 24 MiB on a Raspberry Pi 5.
  *
  * A pool the boot loader marked in the memory map (VBootMemoryType_DevicePool)
  * keeps its own length when it fits the board's placement rules. On error,

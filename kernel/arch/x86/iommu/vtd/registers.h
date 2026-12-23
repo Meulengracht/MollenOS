@@ -46,6 +46,7 @@
 #define VTD_ROOT_TABLE_ADDRESS     0x020U // [64] Physical address of the root table.
 #define VTD_FAULT_STATUS           0x034U // [32] Recorded faults and queue errors.
 #define VTD_FAULT_CONTROL          0x038U // [32] Masks the fault interrupt.
+#define VTD_PROTECTED_MEMORY       0x064U // [32] Turns the protected memory regions on and off.
 #define VTD_QUEUE_HEAD             0x080U // [32] Next queue entry the unit reads.
 #define VTD_QUEUE_TAIL             0x088U // [32] Entry after the last one software wrote.
 #define VTD_QUEUE_ADDRESS          0x090U // [64] Physical address and size of the queue.
@@ -138,6 +139,14 @@
 // Fault control bit IM, bit 31: masks the fault interrupt. Faults are still
 // recorded while it is set.
 #define VTD_FAULT_CONTROL_MASK     (1U << 31)
+
+// Protected memory enable bits. A unit can have two memory regions that it
+// keeps all DMA away from, also while translation is off. Firmware can use
+// them to guard memory during boot.
+// - EPM, bit 31: software asks for the regions to be on.
+// - PRS, bit 0: the regions are on. It follows EPM once the change is done.
+#define VTD_PROTECTED_MEMORY_ENABLE (1U << 31)
+#define VTD_PROTECTED_MEMORY_STATUS (1U << 0)
 
 // Fault recording registers. Each is 16 bytes, read as one 64-bit and two
 // 32-bit parts:
@@ -249,6 +258,16 @@
 #define VTD_PAGE_WRITE             (1ULL << 1)
 #define VTD_PAGE_LARGE             (1ULL << 7)
 #define VTD_PAGE_ADDRESS_MASK      0x000FFFFFFFFFF000ULL
+
+// The interrupt address range. On x86 a device sends a message interrupt (MSI)
+// by writing to an address in this range, which selects the CPU, and the data
+// it writes holds the vector. The unit takes a write to the range as an
+// interrupt request before it looks at any table. A buffer at such a device
+// address would never get the data, and every write to it would arrive as an
+// interrupt. Both ends are inclusive. QEMU's model of the unit uses the same
+// range (VTD_INTERRUPT_ADDR_FIRST and VTD_INTERRUPT_ADDR_LAST).
+#define VTD_INTERRUPT_RANGE_FIRST  0xFEE00000ULL
+#define VTD_INTERRUPT_RANGE_LAST   0xFEEFFFFFULL
 
 // Host unit tests compile with VTD_TEST to send register reads, writes and
 // barriers to a register model. Production kernel builds have no runtime

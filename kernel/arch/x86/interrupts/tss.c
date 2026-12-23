@@ -28,6 +28,15 @@
  * TssUpdateOnFault fixes that copy when the fault happens: the fault
  * handler copies the map into the TSS and returns to the faulting
  * instruction, which then runs again.
+ *
+ * Releasing a port has the opposite gap, and nothing closes it. After a
+ * release, another core that runs a thread of the same process keeps the old
+ * copy in its TSS. That thread can use the port until the core next switches
+ * a thread in. This is accepted for two reasons. The process held the port
+ * before, so the window gives it no port it was never granted. And only the
+ * owner releases its ports today: deviced does not take a port from a driver
+ * that still runs (DestroySystemDeviceIo leaves an acquired range alone).
+ * testing/x86_io_map_boot.py runs the grant direction on QEMU.
  */
 
 #define __TRACE

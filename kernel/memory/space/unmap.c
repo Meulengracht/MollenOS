@@ -123,6 +123,7 @@ MSUnmap(
     struct MSAllocation* allocation;
     vaddr_t              startAddress;
     size_t               pageOffset;
+    size_t               codeLength = 0;
     oserr_t              oserr;
     bool                 incomplete = false;
     bool                 cleared = false;
@@ -189,6 +190,14 @@ MSUnmap(
     allocation = MSAllocationLookup(context, address);
     if (allocation != NULL) {
         startAddress = allocation->Address;
+        if (allocation->Flags & MAPPING_XHWSYNC) {
+            // Read this now, as the free below can delete the record. The
+            // caller's length can go past the end of the allocation.
+            codeLength = allocation->Address + allocation->Length - address;
+            if (codeLength > length) {
+                codeLength = length;
+            }
+        }
         oserr = MSAllocationFree(
             context,
             address,
@@ -203,6 +212,13 @@ MSUnmap(
             }
             incomplete = true;
         }
+    }
+
+    // Code was written through these pages, and another mapping executes it. The
+    // writer is done now, so make the code ready to be executed. This must happen
+    // before the entries are cleared, as they tell which memory was written.
+    if (codeLength != 0) {
+        ArchMmuSyncCode(memorySpace, address, codeLength);
     }
 
     // Skip physical-page cleanup when the SHM path already cleared the mapping.

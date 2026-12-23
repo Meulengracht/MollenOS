@@ -34,6 +34,7 @@ add_library(libcrt
     crt/crtcoff.c
     crt/crtrelocs.c
 
+    client.c
     console.c
     library.c
     module.c

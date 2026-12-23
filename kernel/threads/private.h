@@ -23,9 +23,10 @@
 #ifndef __VALI_THREADING_PRIVATE_H__
 #define __VALI_THREADING_PRIVATE_H__
 
-#include "os/osdefs.h"
-#include "os/types/async.h"
-#include "arch/platform.h"
+#include <os/osdefs.h>
+#include <os/types/async.h>
+#include <arch/platform.h>
+#include <component/cpu.h>
 
 // Forward some structures we need
 DECL_STRUCT(MemorySpace);
@@ -44,17 +45,46 @@ typedef struct ThreadSignal {
     unsigned int Flags;
 } ThreadSignal_t;
 
+/**
+ * @brief Tells whether the signal message of a thread is on its way to a core.
+ * Stored in ThreadSignals_t::MessageState. A new thread is zeroed memory, so
+ * IDLE must be zero.
+ */
+enum ThreadSignalMessageState {
+    // The message is in no queue. The next sender on another core can send it.
+    ThreadSignalMessage_IDLE = 0,
+
+    // The message has been sent, and its callback has not started to look at
+    // the signals yet. It must not be sent again, as it is in a core's queue.
+    ThreadSignalMessage_SENT
+};
+
+/**
+ * @brief The signals of a thread and the message that announces them.
+ * Pending counts the entries in Signals. Bit n of Mask blocks signal n.
+ *
+ * A signal from another core needs a message to the core of the thread. The
+ * thread has its own, so a signal never fails for lack of a free one. One is
+ * enough, because its callback handles every signal in the queue.
+ */
 typedef struct ThreadSignals {
     streambuffer_t* Signals;
     _Atomic(int)    Pending;
     unsigned int    Mask;
+
+    // Only the sender that changes MessageState from IDLE to SENT may send
+    // Message. Only the callback of Message sets the state back to IDLE.
+    _Atomic(int)    MessageState;
+    TxuMessage_t    Message;
 } ThreadSignals_t;
 
 /**
  * @brief Execution state stored in Thread_t::State. Creation starts at
  * INITIALIZING, then __MarkThreadReady sets RUNNING. A termination request can
- * replace either state with TERMINATING. ThreadingFinish sets FINISHED once the
- * stack is unused. The global handle's references separately control cleanup.
+ * replace either state with TERMINATING. The thread itself sets STOPPED at the
+ * end of ThreadExit. ThreadingFinish sets FINISHED once the stack is unused. A
+ * thread that is ended in user code or before its first run skips STOPPED. The
+ * global handle's references separately control cleanup.
  * Compare named states explicitly. Their numeric values are not in time order,
  * and RUNNING is zero, so a boolean test cannot distinguish completion.
  */
@@ -62,9 +92,15 @@ enum ThreadState {
     // Normal execution, including time spent queued or blocked in a wait.
     ThreadState_RUNNING = 0,
 
-    // Exit has been requested, and the thread may still be running. The
-    // scheduler calls ThreadingFinish once it is no longer queued or using a stack.
+    // Exit has been requested, and the thread may still be running. Kernel code
+    // it is in the middle of runs to its end, across any number of switches.
+    // ThreadingAdvance only ends the thread in user code or before its first run.
     ThreadState_TERMINATING,
+
+    // The thread has reached the end of ThreadExit and holds nothing of the
+    // kernel. The next switch ends it. Its stack may still be in use until then.
+    // Only ThreadExit sets this state, and only for the calling thread.
+    ThreadState_STOPPED,
 
     // The thread cannot run again. Joiners can read RetCode. References may
     // still keep the record allocated after this state is reached.
@@ -116,16 +152,21 @@ typedef struct Thread {
 } Thread_t;
 
 /**
- * @brief Marks a TERMINATING thread FINISHED, wakes joiners and releases its
- * scheduler reference. Called only by ThreadingAdvance and CpuCoreEnterInterrupt.
+ * @brief Marks an ended thread FINISHED, wakes joiners and releases its
+ * scheduler reference. Called only by ThreadingAdvance, CpuCoreEnterInterrupt and
+ * CpuCoreIdleStep.
  *
- * Preconditions: runs in interrupt context and must not block. The thread is in
+ * Preconditions: runs with interrupts disabled on a core marked as handling an
+ * interrupt (InterruptSetActiveStatus), and must not block. With that mark a wake
+ * on an idle core cannot switch away in the middle. The thread is STOPPED or
+ * TERMINATING, and ThreadingAdvance has decided that it may be ended. It is in
  * no run queue, and its stack is no longer in use on any core. The caller passes
  * an existing scheduler reference. Do not use the thread after this call without
  * a separate reference. A final release queues cleanup on the handle janitor.
  *
- * If this thread was waiting in ThreadJoin, its JoinTarget reference is released
- * here as well. That wait will never return to perform its normal cleanup.
+ * A JoinTarget reference that is still recorded is released here as well. This is
+ * a safeguard. A thread in ThreadJoin is in kernel code, so it is not ended before
+ * ThreadJoin has released that reference itself.
  *
  * @param threadId The thread to finish.
  */

@@ -24,6 +24,7 @@
 #include <component/ic.h>
 #include <debug.h>
 #include <machine.h>
+#include "device-pool.h"
 #include "early-serial.h"
 #include "power.h"
 
@@ -79,6 +80,9 @@ ArchDeviceTreeInitialize(
     SetMachineUmaMode();
 
     RpiInitializeConsole(&description.Platform);
+
+    // The device pool was chosen before logging was up.
+    RpiDevicePoolReport();
 
     // Find and map the watchdog that resets the Raspberry Pi 4, while memory
     // can still be mapped. The power system call runs when the other cores

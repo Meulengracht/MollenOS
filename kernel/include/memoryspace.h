@@ -50,6 +50,12 @@ DECL_STRUCT(SHMView);
  * Trap pages currently support memory fault handlers in userspace. For MAPPING_TRAPPAGE
  * mappings, the kernel sends the fault to the thread as SIGSEGV with the fault address
  * as a parameter instead of handling the fault.
+ *
+ * MAPPING_XHWSYNC:
+ * Set on the mapping a program loader writes a new program through. The kernel
+ * makes the written code ready to be executed when the mapping, or a part of it,
+ * is removed. The flag is kept in the allocation record of the mapping, so it only
+ * works with MAPPING_VIRTUAL_PROCESS. The page tables do not hold it.
  */
 #define MAPPING_USERSPACE               0x00000001U  // Userspace mapping
 #define MAPPING_NOCACHE                 0x00000002U  // Disable caching for mapping
@@ -63,6 +69,7 @@ DECL_STRUCT(SHMView);
 #define MAPPING_STACK                   0x00000100U  // Memory resource is a stack and needs a guard page
 #define MAPPING_TRAPPAGE                0x00000200U  // Memory pages should trigger a trap
 #define MAPPING_DEVICE                  0x00000800U  // Device registers, not ordinary uncached RAM
+#define MAPPING_XHWSYNC                 0x00001000U  // Memory needs hardware synchronization for execution after being written
 
 #define MAPPING_PHYSICAL_FIXED          0x00000001U  // (Physical) Mappings are supplied
 #define MAPPING_PHYSICAL_CONTIGUOUS     0x00000002U  // (Physical) Mapping must be physically contiguous
@@ -382,6 +389,23 @@ MemorySpaceTryCopyToUser(
     _Out_ void*       userBuffer,
     _In_  const void* kernelBuffer,
     _In_  size_t      length);
+
+/**
+ * @brief Makes code that the current process wrote ready to be executed.
+ *
+ * The range is checked like the source of MemorySpaceCopyFromUser: it must be
+ * userspace memory of the current process, and every page must be committed RAM.
+ * Nothing is done when the check fails. See ArchMmuSyncCode for what the
+ * architecture does.
+ *
+ * @param userBuffer First byte of the code in the current memory space.
+ * @param length Nonzero number of bytes.
+ * @return OS_EOK, OS_EINVALPARAMS for an invalid range, or a page lookup error.
+ */
+KERNELAPI oserr_t KERNELABI
+MemorySpaceSyncUserCode(
+    _In_ const void* userBuffer,
+    _In_ size_t      length);
 
 /**
  * @brief Converts a virtual address range into the mapped physical range.
