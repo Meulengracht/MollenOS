@@ -41,9 +41,13 @@
  * the same time, and a job runs until it waits.
  * The graphics core, the extension and the hardware library rely on this
  * rule:
- * - A graphics request never waits inside them. Their SHM and DMA calls, the
- *   syslog write and the reply send are system calls that do not switch
- *   jobs.
+ * - A graphics request never waits inside them. Their SHM and DMA calls and
+ *   the syslog write are system calls that do not switch jobs.
+ * - A send can let other jobs run, when the ring of its receiver is full. So
+ *   no state is kept across a send: the request handlers answer after their
+ *   last use of the core, and the late reply of a wait is sent after its
+ *   place is free (modules/graphics/common/wait_replies.c). The worker sends
+ *   those late replies with g_lock held.
  * - The worker waits inside the library in one place, the power cycle, while
  *   deviced answers. Request jobs run then, and the library allows that
  *   (testing/graphics/v3d_module_reset_test.c).
@@ -617,6 +621,17 @@ OnEvent(
     usched_cnd_notify_one(&g_event.Wakeup);
     usched_mtx_unlock(&g_event.Lock);
     return OS_EOK;
+}
+
+oserr_t
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
+{
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void

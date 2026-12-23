@@ -21,6 +21,34 @@
 #include <errno.h>
 #include <internal/_io.h>
 #include <internal/_file.h>
+#include <os/syslog.h>
+
+// Writes the buffer of a stream that is about to be closed. The caller holds its
+// lock. Nobody can try the write again later, so data that cannot be written is
+// given up. Returns 0, or -1 with errno set when data was lost.
+static int
+__write_last_data(
+        _In_ FILE* stream)
+{
+    int error;
+
+    if (!(stream->Flags & _IOMOD) || fflush(stream) == 0) {
+        return 0;
+    }
+
+    // Everything was written, and only the seek back to an unread byte failed. The
+    // position does not matter any more.
+    if (!(stream->Flags & _IOMOD)) {
+        return 0;
+    }
+
+    error = errno;
+    WARNING("fclose: %i bytes of descriptor %i are lost: errno %i", stream->BytesValid, stream->IOD, error);
+    stream->Flags &= ~(_IOMOD);
+    __FILE_ResetBuffer(stream);
+    _set_errno(error);
+    return -1;
+}
 
 // Closes a stream whose lock the caller holds, and its descriptor. The lock and
 // the use on handle are given back in every case. handle is the open descriptor
@@ -44,12 +72,6 @@ __close_locked_stream(
         funlockfile(stream);
         stdio_handle_release(handle);
         _set_errno(EBADFD);
-        return -1;
-    }
-
-    if ((stream->Flags & _IOMOD) && fflush(stream)) {
-        funlockfile(stream);
-        stdio_handle_release(handle);
         return -1;
     }
 
@@ -77,9 +99,21 @@ __close_locked_stream(
 
 int fclose(FILE *stream)
 {
+    stdio_handle_t* handle;
+    int             error;
+
     // Everything done during close is for a locked operation
     flockfile(stream);
-    return __close_locked_stream(stream, stdio_handle_acquire(stream->IOD));
+    handle = stdio_handle_acquire(stream->IOD);
+    if (__write_last_data(stream)) {
+        // The stream and its descriptor are closed all the same. The lost data is
+        // the error to report.
+        error = errno;
+        (void)__close_locked_stream(stream, handle);
+        _set_errno(error);
+        return EOF;
+    }
+    return __close_locked_stream(stream, handle);
 }
 
 int
@@ -88,5 +122,8 @@ stdio_handle_close_stream(
         _In_ FILE*           stream)
 {
     flockfile(stream);
+
+    // Lost data is logged. The exit only wants to know whether the descriptor closed.
+    (void)__write_last_data(stream);
     return __close_locked_stream(stream, handle);
 }

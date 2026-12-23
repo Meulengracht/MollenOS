@@ -44,8 +44,10 @@
 // Time limits, in milliseconds, of the requests to hub and controller drivers.
 // A port reset of a root hub port takes at most about 2.6 seconds in the xHCI
 // driver. An external hub needs a few control requests for one reset.
+// A detach is answered when the controller has let go of the device. The xHCI
+// driver tries a failing command three times, with up to 6 seconds each.
 #define USB_HUB_REQUEST_TIMEOUT_MS  10000
-#define USB_DETACH_TIMEOUT_MS       5000
+#define USB_DETACH_TIMEOUT_MS       20000
 
 // After a control request runs out of time, the cancel request and the late
 // answer of the cancelled transfer each get this long.
@@ -460,12 +462,24 @@ UsbTransferResetPeriodic(
     _In_ uuid_t                transferId)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
-    oserr_t               status;
+    oserr_t                  status;
+    int                      rpcStatus;
 
-    ctt_usbhost_reset_periodic(GetGrachtClient(), &msg.base, OSProcessCurrentID(),
-                        deviceContext->controller_device_id, transferId);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    ctt_usbhost_reset_periodic_result(GetGrachtClient(), &msg.base, &status);
+    rpcStatus = ctt_usbhost_reset_periodic(GetGrachtClient(), &msg.base, OSProcessCurrentID(),
+        deviceContext->controller_device_id, transferId);
+    if (rpcStatus != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    rpcStatus = ctt_usbhost_reset_periodic_result(GetGrachtClient(), &msg.base, &status);
+    if (rpcStatus != 0) {
+        return OS_EPROTOCOL;
+    }
     return status;
 }
 
@@ -476,11 +490,23 @@ UsbTransferDequeuePeriodic(
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(deviceContext->controller_driver_id);
     oserr_t                  status;
-    
-    ctt_usbhost_dequeue(GetGrachtClient(), &msg.base, OSProcessCurrentID(),
+    int                      rpcStatus;
+
+    rpcStatus = ctt_usbhost_dequeue(GetGrachtClient(), &msg.base, OSProcessCurrentID(),
         deviceContext->controller_device_id, transferId);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    ctt_usbhost_dequeue_result(GetGrachtClient(), &msg.base, &status);
+    if (rpcStatus != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    rpcStatus = ctt_usbhost_dequeue_result(GetGrachtClient(), &msg.base, &status);
+    if (rpcStatus != 0) {
+        return OS_EPROTOCOL;
+    }
     return status;
 }
 
@@ -1318,12 +1344,13 @@ UsbSetFeature(
     return status;
 }
 
-void
+oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
     _In_ usb_device_context_t* device)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(device->controller_driver_id);
+    oserr_t                  status;
     oserr_t                  detachStatus;
 
     // Remove the device from the controller before releasing its USB address
@@ -1337,19 +1364,22 @@ UsbDetachDevice(
             device->port_address,
             device->device_address) != 0) {
         TRACE("UsbDetachDevice: the detach request could not be sent");
-        return;
+        return OS_EUNKNOWN;
     }
 
-    if (__AwaitAnswerOrForget(&msg.base, USB_DETACH_TIMEOUT_MS) != OS_EOK) {
-        TRACE("UsbDetachDevice: no answer to the detach request");
-        return;
+    // An answer that comes after the limit is dropped by the IPC client.
+    status = __AwaitAnswerOrForget(&msg.base, USB_DETACH_TIMEOUT_MS);
+    if (status != OS_EOK) {
+        TRACE("UsbDetachDevice: no answer to the detach request: %u", status);
+        return status;
     }
 
     if (ctt_usbhost_device_detach_result(GetGrachtClient(), &msg.base, &detachStatus) != 0) {
         TRACE("UsbDetachDevice: the detach answer could not be read");
-        return;
+        return OS_EUNKNOWN;
     }
     TRACE("UsbDetachDevice: detach answered with %u", detachStatus);
+    return detachStatus;
 }
 
 oserr_t

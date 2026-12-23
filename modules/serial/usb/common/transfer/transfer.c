@@ -263,7 +263,13 @@ ctt_usbhost_queue_invocation(
     usbTransfer->Submitting = true;
     oserr = HCITransferQueue(usbTransfer);
     if (oserr != OS_EOK) {
-        WARNING("USB: transfer %u submission failed (%u)", transferId, oserr);
+        // A driver that was not told of a pull yet still sends requests, so an
+        // unknown device is no warning.
+        if (oserr == OS_ENOENT) {
+            TRACE("USB: transfer %u names a device that is not there", transferId);
+        } else {
+            WARNING("USB: transfer %u submission failed (%u)", transferId, oserr);
+        }
         __DiscardTransfer(usbTransfer);
         ctt_usbhost_queue_response(message, oserr, CTT_USB_TRANSFER_STATUS_NAK, 0);
     } else {

@@ -42,4 +42,19 @@ __GrachtAwaitCompleted(
     return OS_EOK;
 }
 
+/**
+ * @brief Returns the error for an answer that a generated result call could not
+ * read. Only use it right after that call failed, as it reads errno. It is meant
+ * for calls that copy a text into a buffer of the caller.
+ * @return OS_EBUFFER when the text was longer than the buffer, otherwise OS_EPROTOCOL.
+ */
+static inline oserr_t
+__GrachtResultError(void)
+{
+    if (errno == ENOBUFS) {
+        return OS_EBUFFER;
+    }
+    return OS_EPROTOCOL;
+}
+
 #endif //!__OS_INTERNAL_GRACHT_H__

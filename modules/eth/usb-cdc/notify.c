@@ -197,7 +197,8 @@ UsbCdcNotifyStop(
 
     // After this the event loop job no longer reads the buffer.
     UsbCdcEventsLock();
-    if (notify->State == USBCDC_NOTIFY_RUNNING || notify->State == USBCDC_NOTIFY_STALLED) {
+    if (notify->State == USBCDC_NOTIFY_RUNNING || notify->State == USBCDC_NOTIFY_STALLED ||
+        notify->State == USBCDC_NOTIFY_RECOVERING) {
         transferId         = notify->TransferId;
         notify->TransferId = UUID_INVALID;
         notify->State      = USBCDC_NOTIFY_STOPPED;
@@ -226,6 +227,20 @@ UsbCdcNotifyStop(
     }
 }
 
+// Leaves USBCDC_NOTIFY_RECOVERING for the given state. Any other state was set
+// while the steps ran, by a new stall for example, and is kept.
+static void
+__EndRecovery(
+    _In_ UsbCdcNotify_t*        notify,
+    _In_ enum UsbCdcNotifyState state)
+{
+    UsbCdcEventsLock();
+    if (notify->State == USBCDC_NOTIFY_RECOVERING) {
+        notify->State = state;
+    }
+    UsbCdcEventsUnlock();
+}
+
 void
 UsbCdcNotifyRecover(
     _In_ UsbCdcNotify_t*              notify,
@@ -234,46 +249,52 @@ UsbCdcNotifyRecover(
 {
     enum USBTransferCode code;
     uuid_t               transferId;
-    bool                 stalled;
     oserr_t              status;
 
+    // The state changes before the first step. The transfer can run again
+    // before the last step has answered, and its events must be read then.
     UsbCdcEventsLock();
-    stalled    = notify->State == USBCDC_NOTIFY_STALLED;
-    transferId = notify->TransferId;
-    UsbCdcEventsUnlock();
-    if (!stalled) {
+    if (notify->State != USBCDC_NOTIFY_STALLED) {
+        UsbCdcEventsUnlock();
         return;
     }
+    notify->State = USBCDC_NOTIFY_RECOVERING;
+    transferId    = notify->TransferId;
+    UsbCdcEventsUnlock();
 
     // The halt is cleared on the device, then the endpoint is reset at the
-    // controller, then the transfer runs again. Each step that fails is
-    // tried again with the next pass of the worker.
+    // controller, then the transfer runs again. When a step fails, the next
+    // pass of the worker starts over with the first one.
     code = UsbClearFeature(deviceContext, USBPACKET_DIRECTION_ENDPOINT, endpoint->Address, USB_FEATURE_HALT);
     if (code != USBTRANSFERCODE_SUCCESS) {
         WARNING_ONCE(usbcdc_notify_halt,
             "USB CDC: clearing the halt of the interrupt endpoint failed with code %u", code);
+        __EndRecovery(notify, USBCDC_NOTIFY_STALLED);
         return;
     }
 
+    // OS_EINPROGRESS means that the endpoint is not halted at the controller and
+    // the transfer is pending. That happens when an earlier reset worked but
+    // its answer came after the time limit, so it is no failure.
     status = UsbEndpointReset(deviceContext, endpoint->Address);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && status != OS_EINPROGRESS) {
         WARNING_ONCE(usbcdc_notify_reset,
             "USB CDC: resetting the interrupt endpoint failed: %u", status);
+        __EndRecovery(notify, USBCDC_NOTIFY_STALLED);
         return;
     }
 
+    // The xHCI driver queues the stalled transfer again by itself as part of
+    // the endpoint reset, and then answers this request with OS_EBUSY. The
+    // transfer is under way in that case, so it is no failure.
     status = UsbTransferResetPeriodic(deviceContext, transferId);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && status != OS_EBUSY) {
         WARNING_ONCE(usbcdc_notify_restart,
             "USB CDC: restarting the transfer for the link reports failed: %u", status);
+        __EndRecovery(notify, USBCDC_NOTIFY_STALLED);
         return;
     }
-
-    UsbCdcEventsLock();
-    if (notify->State == USBCDC_NOTIFY_STALLED) {
-        notify->State = USBCDC_NOTIFY_RUNNING;
-    }
-    UsbCdcEventsUnlock();
+    __EndRecovery(notify, USBCDC_NOTIFY_RUNNING);
 }
 
 bool
@@ -282,7 +303,7 @@ UsbCdcNotifyHandle(
     _In_ enum USBTransferCode transferStatus,
     _In_ size_t               dataIndex)
 {
-    if (notify->State != USBCDC_NOTIFY_RUNNING) {
+    if (notify->State != USBCDC_NOTIFY_RUNNING && notify->State != USBCDC_NOTIFY_RECOVERING) {
         return false;
     }
 

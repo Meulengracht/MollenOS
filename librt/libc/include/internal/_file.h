@@ -56,6 +56,7 @@ typedef struct _FILE {
 #define _IOVRT     0x0200
 #define _IOMOD     0x0400 // Buffer was modified.
 #define _IOCLOSED  0x0800 // fclose was called, the stream is freed with its handle
+#define _IOUNGET   0x1000 // ungetc changed the buffer, it can differ from the file
 
 // Values for FILE::BufferMode are _IONBF/_IOLBF/_IOFBF
 
@@ -103,6 +104,7 @@ static inline bool __FILE_CanSeek(FILE* stream) {
 }
 
 static inline void __FILE_ResetBuffer(FILE* stream) {
+    stream->Flags &= ~(_IOUNGET);
     stream->BytesValid = 0;
     stream->Current = stream->Base;
 }

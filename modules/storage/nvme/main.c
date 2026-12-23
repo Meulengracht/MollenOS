@@ -277,27 +277,14 @@ OnEvent(
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    NvmeController_t* controller;
-    oserr_t           status;
-
-    usched_mtx_lock(&g_lock);
-    controller = list_find_value(&g_controllers, (void*)(uintptr_t)device->Id);
-    if (controller == NULL) {
-        // A kept controller cannot be released, as it may still use its memory.
-        status = OS_ENOENT;
-        if (list_find_value(&g_keptControllers, (void*)(uintptr_t)device->Id) != NULL) {
-            status = OS_EBUSY;
-        }
-        usched_mtx_unlock(&g_lock);
-        return status;
-    }
-    list_remove(&g_controllers, &controller->Header);
-    status = __RemoveController(controller);
-    usched_mtx_unlock(&g_lock);
-    return status;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void

@@ -26,6 +26,21 @@
 #include <internal/_file.h>
 #include <os/services/file.h>
 
+// Converts the first character of a mode. Every mode starts as text mode, and only
+// "b" makes it binary. So each fopen without "b" opens a text stream.
+//
+// What a text stream does (io/read.c, io/write.c, __detect_filemode in io/open.c):
+// - A read drops the CR of a CRLF.
+// - A read ends at a Ctrl-Z. The bytes that the same read got behind it are dropped,
+//   and the next read goes on after them. For a stream, one read fills the buffer.
+// - The open skips a byte order mark, and the reads then use the encoding it names.
+// - A write translates nothing.
+//
+// The stream does not know how many bytes a read dropped. On a file with CRLF line
+// ends or a Ctrl-Z, ftell, a relative fseek and a write after a read are therefore
+// off by the dropped bytes. This is known and kept on purpose for now (decided
+// 2026-12-23). A fix needs either text mode to behave as binary, or a count of the
+// dropped bytes for each fill of the buffer.
 static int
 __HandleAccess(
         _In_  const char* mode,

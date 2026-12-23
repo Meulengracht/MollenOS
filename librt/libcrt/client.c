@@ -44,6 +44,12 @@ __crt_client_read_message(void)
         // one gives the unit away. ioset_wait does not do that here. The set is
         // level-triggered and returns at once while the message is unread.
         usched_job_yield();
+    } else if (errno == ENOMEM) {
+        // Every receive buffer of the client holds an answer that its job has not
+        // read yet, so the next message stays unread. Those jobs are ready to run
+        // and free the buffers, but they also need the execution unit. This is
+        // no error, and the message is read at a later event.
+        usched_job_yield();
     } else if (errno != ENODATA && errno != ENOENT) {
         // ENODATA means that the other job has read the message already. ENOENT
         // is the answer to a request that the program gave up, which is dropped.

@@ -19,13 +19,12 @@
 #include <internal/_io.h>
 #include <internal/_file.h>
 #include <stdio.h>
+#include <string.h>
 
 int ungetc(
     _In_ int   character,
     _In_ FILE* file)
 {
-    int bytesAvailable;
-
     if (file == NULL || character == EOF) {
         errno = EINVAL;
         return EOF;
@@ -42,26 +41,38 @@ int ungetc(
     // ungetc
     io_buffer_ensure(file);
 
-    // Is there space in the buffer?
-    // TODO: is ungetc actually supposed to flush?
-    bytesAvailable = file->BufferSize - __FILE_BufferPosition(file);
-    if (!bytesAvailable) {
-        errno = ENOBUFS;
-        goto eof;
+    // Going back one replaces the byte before the current one. When the buffer has
+    // data that is not written yet, another character must not take the place of
+    // that byte in the file. So the data is written first, which empties the buffer.
+    if ((file->Flags & _IOMOD) && __FILE_BufferPosition(file) > 0 &&
+        *(file->Current - 1) != (char)(character & 0xFF)) {
+        if (fflush(file)) {
+            goto eof;
+        }
     }
 
     // We have a special case of being at the first byte of the
-    // buffer, in this case we cannot just go back one
+    // buffer, in this case we cannot just go back one. The bytes that
+    // are not read yet move one up instead, and that needs room for one more.
+    // The bytes of a modified buffer are written to the file from the start of
+    // the buffer, so they must stay where they are.
     if (__FILE_BufferPosition(file) == 0) {
-        file->Current++;
-        __FILE_UpdateBytesValid(file);
+        if ((file->Flags & _IOMOD) || file->BytesValid >= file->BufferSize) {
+            errno = ENOBUFS;
+            goto eof;
+        }
+        memmove(file->Base + 1, file->Base, file->BytesValid);
+        file->BytesValid++;
     } else {
         file->Current--;
     }
     *(file->Current) = (char)(character & 0xFF);
-    clearerr(file);
+    file->Flags |= _IOUNGET;
+
+    // The stream is not at the end any more. The error flag stays until clearerr.
+    file->Flags &= ~(_IOEOF);
     funlockfile(file);
-    return character;
+    return (unsigned char)character;
 
 eof:
     funlockfile(file);

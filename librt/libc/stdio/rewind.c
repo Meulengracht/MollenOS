@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "internal/_file.h"
 #include "stdio.h"
 
 void rewind(
@@ -22,6 +23,8 @@ void rewind(
 {
 	flockfile(file);
 	fseek(file, 0L, SEEK_SET);
-	clearerr(file);
+
+	// The seek has cleared the end of file flag, unless it failed.
+	file->Flags &= ~(_IOERR);
 	funlockfile(file);
 }

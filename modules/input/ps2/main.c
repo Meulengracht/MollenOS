@@ -595,35 +595,14 @@ void ctt_input_stat_invocation(struct gracht_message* message, const uuid_t devi
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* Device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    oserr_t Result = OS_EUNKNOWN;
-    PS2Port_t *Port;
-
-    // Select port from device-id
-    if (Ps2Controller->Ports[0].DeviceId == Device->Id) {
-        Port = &Ps2Controller->Ports[0];
-    }
-    else if (Ps2Controller->Ports[1].DeviceId == Device->Id) {
-        Port = &Ps2Controller->Ports[1];
-    }
-    else {
-        return OS_EUNKNOWN;    // Probably the controller itself
-    }
-
-    // Handle device destruction
-    if (Port->Signature == 0xAB41
-        || Port->Signature == 0xABC1) { // MF2 Keyboard Translation
-        Result = PS2KeyboardCleanup(Ps2Controller, Port->Index);
-    }
-    else if (Port->Signature == 0xAB83) { // MF2 Keyboard
-        Result = PS2KeyboardCleanup(Ps2Controller, Port->Index);
-    }
-    else if (Port->Signature != 0xFFFFFFFF) {
-        Result = PS2MouseCleanup(Ps2Controller, Port->Index);
-    }
-    return Result;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void ctt_driver_ioctl_invocation(

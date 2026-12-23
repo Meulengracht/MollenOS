@@ -229,31 +229,54 @@ __LogDeviceStart(
     );
 }
 
+// Frees a device description. from_sys_device copies every string of it.
+static void
+__FreeDescription(
+    _In_ UsbDevice_t* usbDevice)
+{
+    free(usbDevice->Base.Identification.Description);
+    free(usbDevice->Base.Identification.Manufacturer);
+    free(usbDevice->Base.Identification.Product);
+    free(usbDevice->Base.Identification.Revision);
+    free(usbDevice->Base.Identification.Serial);
+    free(usbDevice);
+}
+
 HIDDevice_t*
 HIDDeviceCreate(
     _In_ UsbDevice_t* usbDevice)
 {
     HIDDevice_t* hidDevice;
-    oserr_t      oserr;
 
     TRACE("HIDDeviceCreate(usbDevice=0x%" PRIxIN ")", usbDevice);
 
     hidDevice = (HIDDevice_t*)malloc(sizeof(HIDDevice_t));
     if (!hidDevice) {
+        ERROR("HIDDeviceCreate no memory for device %u", usbDevice->Base.Id);
+        __FreeDescription(usbDevice);
         return NULL;
     }
 
     memset(hidDevice, 0, sizeof(HIDDevice_t));
     ELEMENT_INIT(&hidDevice->Header, (uintptr_t)usbDevice->Base.Id, hidDevice);
     hidDevice->Base       = usbDevice;
+    hidDevice->RunState   = HID_DEVICE_STARTING;
     hidDevice->TransferId = UUID_INVALID;
+    return hidDevice;
+}
+
+oserr_t
+HIDDeviceSetup(
+    _In_ HIDDevice_t* hidDevice)
+{
+    oserr_t oserr;
 
     __GetDeviceConfiguration(hidDevice);
     
     // Make sure we at-least found an interrupt endpoint
     if (!hidDevice->Interrupt) {
-        ERROR("HIDDeviceCreate HID endpoint (in, interrupt) did not exist");
-        goto error_exit;
+        ERROR("HIDDeviceSetup HID endpoint (in, interrupt) did not exist");
+        return OS_ENOENT;
     }
 
     // The host controller driver fills the buffer one packet slot at a time
@@ -264,17 +287,18 @@ HIDDeviceCreate(
     hidDevice->PacketSize = (size_t)USB_ENDPOINT_MPS(hidDevice->Interrupt) *
             (USB_ENDPOINT_BANDWIDTH(hidDevice->Interrupt));
     if (hidDevice->PacketSize == 0 || hidDevice->PacketSize > HID_INTERRUPT_BUFFER_SIZE) {
-        ERROR("HIDDeviceCreate packet size %" PRIuIN " of the interrupt endpoint is not supported",
+        ERROR("HIDDeviceSetup packet size %" PRIuIN " of the interrupt endpoint is not supported",
               hidDevice->PacketSize);
-        goto error_exit;
+        return OS_ENOTSUPPORTED;
     }
     hidDevice->TransferLength = HID_INTERRUPT_BUFFER_SIZE -
             (HID_INTERRUPT_BUFFER_SIZE % hidDevice->PacketSize);
 
     // Setup device
-    if (HidSetupGeneric(hidDevice) != OS_EOK) {
-        ERROR("HIDDeviceCreate failed to setup the generic hid device");
-        goto error_exit;
+    oserr = HidSetupGeneric(hidDevice);
+    if (oserr != OS_EOK) {
+        ERROR("HIDDeviceSetup failed to setup the generic hid device");
+        return oserr;
     }
 
     // Each report is read from one packet slot. A report that is longer than
@@ -286,21 +310,29 @@ HIDDeviceCreate(
     }
 
     // Reset interrupt ep
-    if (UsbEndpointReset(&hidDevice->Base->DeviceContext,
-            USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address)) != OS_EOK) {
-        ERROR("HIDDeviceCreate failed to reset endpoint (interrupt)");
-        goto error_exit;
+    oserr = UsbEndpointReset(&hidDevice->Base->DeviceContext,
+            USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address));
+    if (oserr != OS_EOK) {
+        ERROR("HIDDeviceSetup failed to reset endpoint (interrupt)");
+        return oserr;
+    }
+
+    // A removal can come in while the steps above wait for the device. Do not
+    // start a transfer for a device that is gone.
+    if (hidDevice->RunState != HID_DEVICE_STARTING) {
+        return OS_ECANCELLED;
     }
 
     // Allocate a ringbuffer for use
-    if (BufferPoolAllocate(UsbRetrievePool(), HID_INTERRUPT_BUFFER_SIZE, (void**)&hidDevice->Buffer) != OS_EOK) {
-        ERROR("HIDDeviceCreate failed to allocate reusable buffer (interrupt-buffer)");
-        goto error_exit;
+    oserr = BufferPoolAllocate(UsbRetrievePool(), HID_INTERRUPT_BUFFER_SIZE, (void**)&hidDevice->Buffer);
+    if (oserr != OS_EOK) {
+        ERROR("HIDDeviceSetup failed to allocate reusable buffer (interrupt-buffer)");
+        return oserr;
     }
     hidDevice->BufferSize = HID_INTERRUPT_BUFFER_SIZE;
 
     // Subscripe to the usb controller for events
-    __SubscribeToController(usbDevice->DeviceContext.controller_driver_id);
+    __SubscribeToController(hidDevice->Base->DeviceContext.controller_driver_id);
 
     // Install interrupt pipe
     UsbTransferInitialize(
@@ -317,36 +349,79 @@ HIDDeviceCreate(
 
     oserr = UsbTransferQueuePeriodic(&hidDevice->Base->DeviceContext, &hidDevice->Transfer, &hidDevice->TransferId);
     if (oserr != OS_EOK) {
-        ERROR("HIDDeviceCreate failed to install interrupt transfer: %u", oserr);
-        goto error_exit;
+        ERROR("HIDDeviceSetup failed to install interrupt transfer: %u", oserr);
+        return oserr;
     }
 
     __LogDeviceStart(hidDevice);
-    return hidDevice;
+    return OS_EOK;
+}
 
-error_exit:
-    if (hidDevice != NULL) {
-        HIDDeviceDestroy(hidDevice);
+// Ends the report transfer on the controller. Returns whether the buffer of the
+// transfer may be freed.
+static bool
+__EndTransfer(
+    _In_ HIDDevice_t*            hidDevice,
+    _In_ enum DeviceRemoveReason reason)
+{
+    oserr_t oserr;
+
+    // The transfer was never started, so the controller does not know the
+    // buffer.
+    if (hidDevice->TransferId == UUID_INVALID) {
+        return true;
     }
-    return NULL;
+
+    switch (reason) {
+        case DeviceRemoveGone:
+            return true;
+        case DeviceRemoveGoneBusNotStopped:
+            DEBUG("HID %u: the report buffer is kept, as the USB controller may still write it",
+                  hidDevice->Base->Base.Id);
+            return false;
+        case DeviceRemoveLeaving:
+            break;
+    }
+
+    // Without a good answer the controller may still write into the buffer.
+    // This includes OS_ENOENT, as the xHCI driver also returns it for a transfer
+    // whose endpoint it cannot find.
+    oserr = UsbTransferDequeuePeriodic(&hidDevice->Base->DeviceContext, hidDevice->TransferId);
+    if (oserr != OS_EOK) {
+        WARNING("HID %u: ending the report transfer failed (%u), its buffer is not freed",
+                hidDevice->Base->Base.Id, oserr);
+        return false;
+    }
+    return true;
+}
+
+void
+HIDDeviceStop(
+    _In_ HIDDevice_t*            hidDevice,
+    _In_ enum DeviceRemoveReason reason)
+{
+    // The setup subscribes to the controller right after it has a buffer. A
+    // device that did not get that far has nothing to stop.
+    if (hidDevice->Buffer == NULL) {
+        return;
+    }
+
+    // A buffer that is kept stays allocated in the pool until the driver is
+    // unloaded and UsbCleanup releases the whole pool.
+    if (__EndTransfer(hidDevice, reason)) {
+        BufferPoolFree(UsbRetrievePool(), hidDevice->Buffer);
+    }
+    hidDevice->Buffer = NULL;
+    __UnsubscribeToController(hidDevice->Base->DeviceContext.controller_driver_id);
 }
 
 void
 HIDDeviceDestroy(
     _In_ HIDDevice_t* hidDevice)
 {
-    // Destroy the interrupt channel
-    if (hidDevice->TransferId != UUID_INVALID) {
-        UsbTransferDequeuePeriodic(&hidDevice->Base->DeviceContext, hidDevice->TransferId);
-    }
-
-    __UnsubscribeToController(hidDevice->Base->DeviceContext.controller_driver_id);
-
-    if (hidDevice->Buffer != NULL) {
-        BufferPoolFree(UsbRetrievePool(), hidDevice->Buffer);
-    }
     free(hidDevice->Interrupt);
     HIDStateDestroy(&hidDevice->State);
+    __FreeDescription(hidDevice->Base);
     free(hidDevice);
 }
 
@@ -364,44 +439,6 @@ __LogTransferFailure(
     }
 }
 
-// A stalled interrupt endpoint delivers no more reports until the halt is
-// cleared on the device, the endpoint is reset on the host controller and
-// the periodic transfer is started again, in that order.
-static void
-__RecoverStall(
-    _In_ HIDDevice_t* hidDevice)
-{
-    uint8_t              endpoint = USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address);
-    enum USBTransferCode status;
-    oserr_t              oserr;
-
-    status = UsbClearFeature(
-        &hidDevice->Base->DeviceContext,
-        USBPACKET_DIRECTION_ENDPOINT,
-        endpoint,
-        USB_FEATURE_HALT
-    );
-    if (status != USBTRANSFERCODE_SUCCESS) {
-        ERROR("HID %u: clearing the halt of the interrupt endpoint failed with code %u",
-              hidDevice->Base->Base.Id, status);
-        return;
-    }
-
-    oserr = UsbEndpointReset(&hidDevice->Base->DeviceContext, endpoint);
-    if (oserr != OS_EOK) {
-        ERROR("HID %u: resetting the interrupt endpoint failed: %u", hidDevice->Base->Base.Id, oserr);
-        return;
-    }
-
-    oserr = UsbTransferResetPeriodic(
-        &hidDevice->Base->DeviceContext,
-        hidDevice->TransferId
-    );
-    if (oserr != OS_EOK) {
-        ERROR("HID %u: restarting the interrupt transfer failed: %u", hidDevice->Base->Base.Id, oserr);
-    }
-}
-
 void
 HidInterrupt(
     _In_ HIDDevice_t*        hidDevice,
@@ -411,11 +448,21 @@ HidInterrupt(
     size_t  length;
     oserr_t oserr;
 
+    if (hidDevice->RunState != HID_DEVICE_READY) {
+        TRACE("HidInterrupt HID %u: the device is not ready, code %u is ignored",
+              hidDevice->Base->Base.Id, transferStatus);
+        return;
+    }
+
+    // The USB controller cancels the transfer when the device is pulled. The
+    // removal of the device follows.
+    if (transferStatus == USBTRANSFERCODE_CANCELLED) {
+        TRACE("HidInterrupt HID %u: the report transfer was cancelled", hidDevice->Base->Base.Id);
+        return;
+    }
+
     if (transferStatus != USBTRANSFERCODE_SUCCESS) {
         __LogTransferFailure(hidDevice, transferStatus);
-        if (transferStatus == USBTRANSFERCODE_STALL) {
-            __RecoverStall(hidDevice);
-        }
         return;
     }
 
@@ -439,5 +486,55 @@ HidInterrupt(
     );
     if (oserr != OS_EOK) {
         TRACE("HidInterrupt report at %" PRIuIN " was not handled: %u", dataIndex, oserr);
+    }
+}
+
+void
+HIDDeviceRecoverStall(
+    _In_ HIDDevice_t* hidDevice)
+{
+    uint8_t              endpoint = USB_ENDPOINT_ADDRESS(hidDevice->Interrupt->Address);
+    enum USBTransferCode status;
+    oserr_t              oserr;
+
+    // The endpoint delivers no more reports until the halt is cleared on both
+    // sides.
+    status = UsbClearFeature(
+        &hidDevice->Base->DeviceContext,
+        USBPACKET_DIRECTION_ENDPOINT,
+        endpoint,
+        USB_FEATURE_HALT
+    );
+    if (hidDevice->RunState != HID_DEVICE_READY) {
+        return;
+    }
+    if (status != USBTRANSFERCODE_SUCCESS) {
+        ERROR("HID %u: clearing the halt of the interrupt endpoint failed with code %u",
+              hidDevice->Base->Base.Id, status);
+        return;
+    }
+
+    oserr = UsbEndpointReset(&hidDevice->Base->DeviceContext, endpoint);
+    if (hidDevice->RunState != HID_DEVICE_READY) {
+        return;
+    }
+    if (oserr != OS_EOK) {
+        ERROR("HID %u: resetting the interrupt endpoint failed: %u", hidDevice->Base->Base.Id, oserr);
+        return;
+    }
+
+    oserr = UsbTransferResetPeriodic(
+        &hidDevice->Base->DeviceContext,
+        hidDevice->TransferId
+    );
+    if (hidDevice->RunState != HID_DEVICE_READY) {
+        return;
+    }
+
+    // The xHCI driver starts the transfer again itself once the endpoint is
+    // reset, and answers OS_EBUSY here. The other controller drivers wait for
+    // this request.
+    if (oserr != OS_EOK && oserr != OS_EBUSY) {
+        ERROR("HID %u: restarting the interrupt transfer failed: %u", hidDevice->Base->Base.Id, oserr);
     }
 }

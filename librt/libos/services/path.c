@@ -21,6 +21,7 @@
 #include <os/syslog.h>
 #include <os/services/lookup.h>
 #include <gracht/link/vali.h>
+#include <internal/_gracht.h>
 #include <internal/_utils.h>
 #include <os/mollenos.h>
 #include <os/services/process.h>
@@ -96,6 +97,35 @@ PathIsAbsolute(
     return false;
 }
 
+// Asks filed for the full form of an absolute path.
+static oserr_t
+__RequestRealPath(
+        _In_ const char* path,
+        _In_ int         followLinks,
+        _In_ char*       buffer,
+        _In_ size_t      maxLength)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
+    oserr_t                  oserr;
+    int                      status;
+
+    status = sys_file_realpath(GetGrachtClient(), &msg.base, path, followLinks);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_realpath_result(GetGrachtClient(), &msg.base, &oserr, buffer, maxLength);
+    if (status) {
+        return __GrachtResultError();
+    }
+    return oserr;
+}
+
 oserr_t
 OSGetFullPath(
         _In_ const char* path,
@@ -103,8 +133,7 @@ OSGetFullPath(
         _In_ char*       buffer,
         _In_ size_t      maxLength)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    oserr_t                  status;
+    oserr_t status;
 
     if (path == NULL || buffer == NULL || maxLength == 0) {
         return OS_EINVALPARAMS;
@@ -116,7 +145,11 @@ OSGetFullPath(
 
         // Test current working directory, we are a bit out of line here, but we reuse
         // the provided buffer :-)
-        OSGetWorkingDirectory(&buffer[0], maxLength);
+        status = OSGetWorkingDirectory(&buffer[0], maxLength);
+        if (status != OS_EOK) {
+            return status;
+        }
+
         fullPath = OSPathJoin(&buffer[0], path);
         if (GetFileInformationFromPath(fullPath, 0, &descriptor) != OS_EOK) {
             free(fullPath);
@@ -141,14 +174,10 @@ OSGetFullPath(
             return OS_ENOENT;
         }
 
-        sys_file_realpath(GetGrachtClient(), &msg.base, fullPath, followLinks);
-        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-        sys_file_realpath_result(GetGrachtClient(), &msg.base, &status, buffer, maxLength);
+        status = __RequestRealPath(fullPath, followLinks, buffer, maxLength);
         free(fullPath);
     } else {
-        sys_file_realpath(GetGrachtClient(), &msg.base, path, followLinks);
-        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-        sys_file_realpath_result(GetGrachtClient(), &msg.base, &status, buffer, maxLength);
+        status = __RequestRealPath(path, followLinks, buffer, maxLength);
     }
     return status;
 }

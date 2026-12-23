@@ -105,8 +105,16 @@ OSMakeDirectory(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_mkdir_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_mkdir_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -141,8 +149,17 @@ OSReadDirectory(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_readdir_result(GetGrachtClient(), &msg.base, &oserr, &sysEntry);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_readdir_result(GetGrachtClient(), &msg.base, &oserr, &sysEntry);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
     if (oserr == OS_EOK) {
         __ToOSDirectoryEntry(&sysEntry, entry);
     }
@@ -174,8 +191,16 @@ OSSeekFile(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_seek_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_seek_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -201,8 +226,16 @@ OSUnlinkPath(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_delete_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_delete_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -231,8 +264,16 @@ OSMoveFile(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_move_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_move_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -261,8 +302,16 @@ OSLinkPath(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_link_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_link_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -272,6 +321,7 @@ OSGetFilePosition(
         _In_ UInteger64_t* position)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
+    UInteger64_t             value;
     oserr_t                  oserr;
     int                      status;
 
@@ -289,12 +339,24 @@ OSGetFilePosition(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_get_position_result(
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_get_position_result(
             GetGrachtClient(), &msg.base, &oserr,
-            &position->u.LowPart,
-            &position->u.HighPart
+            &value.u.LowPart,
+            &value.u.HighPart
     );
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
+    if (oserr == OS_EOK) {
+        *position = value;
+    }
     return oserr;
 }
 
@@ -304,6 +366,7 @@ OSGetFileSize(
         _In_ UInteger64_t* size)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
+    UInteger64_t             value;
     oserr_t                  oserr;
     int                      status;
 
@@ -321,12 +384,24 @@ OSGetFileSize(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_get_size_result(
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_get_size_result(
             GetGrachtClient(), &msg.base, &oserr,
-            &size->u.LowPart,
-            &size->u.HighPart
+            &value.u.LowPart,
+            &value.u.HighPart
     );
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
+    if (oserr == OS_EOK) {
+        *size = value;
+    }
     return oserr;
 }
 
@@ -354,8 +429,16 @@ OSSetFileSize(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_set_size_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_set_size_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -509,8 +592,16 @@ ChangeFileHandleAccessFromFd(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_set_access_result(GetGrachtClient(), &msg.base, &oserr);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_set_access_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -532,8 +623,16 @@ GetFileLink(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_fstat_link_result(GetGrachtClient(), &msg.base, &oserr, linkPathBuffer, bufferLength);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_fstat_link_result(GetGrachtClient(), &msg.base, &oserr, linkPathBuffer, bufferLength);
+    if (status) {
+        return __GrachtResultError();
+    }
     return oserr;
 }
 
@@ -568,8 +667,16 @@ GetFilePathFromFd(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_get_path_result(GetGrachtClient(), &msg.base, &oserr, buffer, maxLength);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_get_path_result(GetGrachtClient(), &msg.base, &oserr, buffer, maxLength);
+    if (status) {
+        return __GrachtResultError();
+    }
     return oserr;
 }
 
@@ -598,8 +705,16 @@ GetStorageInformationFromPath(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_ststat_path_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_ststat_path_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
 
     if (oserr == OS_EOK) {
         from_sys_disk_descriptor(&gdescriptor, descriptor);
@@ -638,8 +753,16 @@ GetStorageInformationFromFd(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_ststat_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_ststat_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
 
     if (oserr == OS_EOK) {
         from_sys_disk_descriptor(&gdescriptor, descriptor);
@@ -673,8 +796,16 @@ GetFileSystemInformationFromPath(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_fsstat_path_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_fsstat_path_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
 
     if (oserr == OS_EOK) {
         from_sys_filesystem_descriptor(&gdescriptor, descriptor);
@@ -714,8 +845,16 @@ GetFileSystemInformationFromFd(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_fsstat_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_fsstat_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
 
     if (oserr == OS_EOK) {
         from_sys_filesystem_descriptor(&gdescriptor, descriptor);
@@ -749,8 +888,16 @@ GetFileInformationFromPath(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_fstat_path_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_fstat_path_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
 
     if (oserr == OS_EOK) {
         from_sys_file_descriptor(&gdescriptor, descriptor);
@@ -790,8 +937,16 @@ GetFileInformationFromFd(
     if (status) {
         return OS_EPROTOCOL;
     }
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_file_fstat_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_file_fstat_result(GetGrachtClient(), &msg.base, &oserr, &gdescriptor);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
 
     if (oserr == OS_EOK) {
         from_sys_file_descriptor(&gdescriptor, descriptor);

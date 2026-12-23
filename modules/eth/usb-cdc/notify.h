@@ -76,7 +76,11 @@ enum UsbCdcNotifyState {
     // The transfer is queued and reports arrive.
     USBCDC_NOTIFY_RUNNING,
     // The endpoint answered with a stall. UsbCdcNotifyRecover restarts it.
-    USBCDC_NOTIFY_STALLED
+    USBCDC_NOTIFY_STALLED,
+    // The halt is being cleared and the transfer restarted. Reports are read
+    // already, as the controller driver can queue the transfer again before
+    // the last step has answered.
+    USBCDC_NOTIFY_RECOVERING
 };
 
 typedef struct UsbCdcNotify {
@@ -136,7 +140,9 @@ UsbCdcNotifyStop(
 /**
  * @brief Restarts the endpoint after a stall: clears the halt on the device,
  * resets the endpoint at the controller and starts the transfer again. Does
- * nothing in any other state. The caller holds the adapter lock.
+ * nothing when the endpoint is not stalled. After a step that failed, or a new
+ * stall during the steps, the state is USBCDC_NOTIFY_STALLED and the next call
+ * tries again. The caller holds the adapter lock.
  */
 __EXTERN void
 UsbCdcNotifyRecover(

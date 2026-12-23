@@ -18,7 +18,7 @@
  * Keeps one record per IOMMU unit that discovery added, starts the units in
  * the iommu thread, and then polls the started units by index on that
  * same thread. Progress of the start is kept in the shared start state of
- * start.c.
+ * start.c. The power system call turns the units off through the list.
  */
 
 #include <component/timer.h>
@@ -200,6 +200,26 @@ DMAIOMMUBootUnitsStart(void)
         finishStatus = DMAIOMMUStartFinish();
         if (finishStatus != OS_EOK) {
             ERROR("DMAIOMMUBootUnitsStart: recording that unit start finished failed: %u", finishStatus);
+        }
+    }
+}
+
+// The list does not change after discovery, so the walk needs no lock. The state
+// of a unit is not looked at (see <dma/iommu.h>).
+void
+DMAIOMMUBootUnitsStop(void)
+{
+    for (uint32_t i = 0; i < g_bootUnitCount; i++) {
+        const __BootUnit_t* record = &g_bootUnits[i];
+        oserr_t             status;
+
+        if (record->Ops->Stop == NULL) {
+            continue;
+        }
+
+        status = record->Ops->Stop(record->Unit);
+        if (status != OS_EOK) {
+            ERROR("DMAIOMMUBootUnitsStop: stopping IOMMU unit %u failed: %u", i, status);
         }
     }
 }

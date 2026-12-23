@@ -20,12 +20,13 @@
  *
  * A driver describes itself in one PlatformControllerModule_t and writes
  * PLATFORM_CONTROLLER_MODULE(module) once, in its own source file. The macro
- * defines OnLoad, OnUnload and OnEvent, which libcrt's module runtime calls
- * (librt/libcrt/module.c), and the three driver contract handlers that the
- * generated ctt_driver server calls. They are defined in the driver's own
- * object, as hand-written ones would be, and each passes the call on to
- * controller-module.c. The stop request of the driver contract stays with
- * libcrt (module-dev.c), which runs OnUnload.
+ * defines OnLoad, OnUnload, OnEvent and OnDeviceRemove, which libcrt's module
+ * runtime calls (librt/libcrt/module.c and module-dev.c), and the three driver
+ * contract handlers that the generated ctt_driver server calls. They are
+ * defined in the driver's own object, as hand-written ones would be, and each
+ * passes the call on to controller-module.c. The stop and remove_device
+ * requests of the driver contract stay with libcrt (module-dev.c), which runs
+ * OnUnload and OnDeviceRemove.
  *
  * The module has one controller host (controller-host.h). The adapters of
  * the controller contracts (contract-<name>.c) reach it through
@@ -37,6 +38,7 @@
 
 #include <controller-host.h>
 #include <ctt_driver_service_server.h>
+#include <ddk/devices/device.h>
 #include <ioset.h>
 
 /**
@@ -92,6 +94,17 @@ PlatformControllerModuleUnload(void);
 __EXTERN oserr_t
 PlatformControllerModuleEvent(
     _In_ struct ioset_event* event);
+
+/**
+ * @brief OnDeviceRemove: the devices of the platform drivers are part of the
+ * board, so none is removed while the system runs.
+ *
+ * @return OS_ENOTSUPPORTED.
+ */
+__EXTERN oserr_t
+PlatformControllerModuleRemoveDevice(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason);
 
 /**
  * @brief register_device: checks the kind of the description and sets the
@@ -184,6 +197,10 @@ PlatformControllerModuleHost(void);
     oserr_t OnEvent(struct ioset_event* event)                                                         \
     {                                                                                                  \
         return PlatformControllerModuleEvent(event);                                                   \
+    }                                                                                                  \
+    oserr_t OnDeviceRemove(uuid_t deviceId, enum DeviceRemoveReason reason)                            \
+    {                                                                                                  \
+        return PlatformControllerModuleRemoveDevice(deviceId, reason);                                 \
     }                                                                                                  \
     void ctt_driver_register_device_invocation(                                                        \
         struct gracht_message* message, const struct sys_device* description)                         \

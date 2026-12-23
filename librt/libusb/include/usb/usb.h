@@ -638,7 +638,11 @@ UsbExecutePacket(
  * bulk IN 0x81 from bulk OUT 0x01. Without it an xHCI controller resets the
  * halted endpoint of that number, or the first one it finds. The controller driver
  * must answer within USB_CONTROL_TIMEOUT_MS, otherwise the call returns
- * OS_ETIMEOUT. */
+ * OS_ETIMEOUT.
+ * An xHCI controller answers OS_EINPROGRESS when the endpoint is not halted and
+ * has transfers queued. Nothing was reset, and there is nothing to recover. It
+ * answers OS_EBUSY when it cannot do the reset right now, for example while
+ * another command of the device is running. The caller can try again later. */
 extern oserr_t
 UsbEndpointReset(
 	_In_ usb_device_context_t* deviceContext, 
@@ -740,14 +744,19 @@ UsbQueryController(
 /**
  * @brief Detach a USB device from the given controller. This is also sent for
  * a device that never got an address, so the controller can free what it set
- * up for the device's first request. The controller driver must answer within
- * 5 seconds. A missing answer is only traced, as the caller cannot act on it.
+ * up for the device's first request. The controller driver answers when the
+ * detach is complete. This waits up to 20 seconds for it.
  *
  * @param controllerId Controller device ID to send in the detach request.
  * @param device USB device context containing the controller driver ID.
- * @return None.
+ * @return OS_EOK when the controller can no longer reach any memory that a
+ *         driver shared for the device. Every other value proves nothing:
+ *         OS_ENOENT when the controller did not know the device,
+ *         OS_ENOTSUPPORTED from a controller driver that cannot tell,
+ *         OS_ETIMEOUT when no answer came in time, or the error of a detach
+ *         that was given up.
  */
-DDKDECL(void,
+DDKDECL(oserr_t,
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
     _In_ usb_device_context_t* device));

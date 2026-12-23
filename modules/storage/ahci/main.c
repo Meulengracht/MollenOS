@@ -291,20 +291,14 @@ void ctt_driver_register_device_invocation(struct gracht_message* message, const
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    AhciController_t* controller = list_find_value(&controllers, (void*)(uintptr_t)device->Id);
-    oserr_t           status;
-    if (controller == NULL) {
-        return OS_ENOENT;
-    }
-    
-    status = AhciControllerDestroy(controller);
-    if (status != OS_EOK) {
-        AhciControllerScheduleCleanup(controller);
-    }
-    return status;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void ctt_driver_ioctl_invocation(

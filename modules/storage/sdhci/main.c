@@ -768,24 +768,6 @@ __RegisterDevice(
     TRACE("SDHCI %u: setup failed with %u, the device is released", deviceId, status);
 }
 
-static oserr_t
-__UnregisterDevice(
-    _In_ uuid_t deviceId)
-{
-    struct __SdhciDevice* device;
-
-    // g_lock must be held.
-    device = list_find_value(&g_devices, (void*)(uintptr_t)deviceId);
-    if (device == NULL) {
-        device = list_find_value(&g_cleanupDevices, (void*)(uintptr_t)deviceId);
-        if (device == NULL) {
-            return OS_ENOENT;
-        }
-    }
-    TRACE("SDHCI %u: unregistering", deviceId);
-    return __TearDownDevice(device);
-}
-
 /////////////////////////////////////////////////////////////////////////////
 // Module entry points and IPC handlers.
 
@@ -921,15 +903,14 @@ OnEvent(
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    oserr_t status;
-
-    usched_mtx_lock(&g_lock);
-    status = __UnregisterDevice(device->Id);
-    usched_mtx_unlock(&g_lock);
-    return status;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void

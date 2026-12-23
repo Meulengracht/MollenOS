@@ -176,6 +176,9 @@ typedef struct EdidMode {
  * module or service is only 16 KiB.
  *
  * Signal: DVI or HDMI.
+ * HdmiVideoPart: The HDMI vendor block has the part about video, which holds the
+ *                HDMI video codes. Such a monitor takes the HDMI vendor packet,
+ *                and an output sends it in every mode, as Linux does.
  * MaxTmdsClockKhz: The highest clock on the cable the monitor takes, or 0 when
  *                  the EDID gives none.
  * Name: The name of the monitor for the log, or an empty string. Characters
@@ -201,6 +204,7 @@ typedef struct EdidMode {
  */
 typedef struct EdidMonitor {
     enum EdidSignal Signal;
+    bool            HdmiVideoPart;
     uint32_t        MaxTmdsClockKhz;
     char            Name[EDID_NAME_BYTES];
     uint32_t        ModeCount;

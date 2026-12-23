@@ -16,6 +16,7 @@
 */
 
 #include <stdio.h>
+#include <io.h>
 #include <internal/_io.h>
 #include <internal/_file.h>
 #include <os/mollenos.h>
@@ -23,13 +24,13 @@
 int fflush(
 	_In_ FILE* file)
 {
-	oserr_t oserr = OS_EOK;
+	long long position = -1;
+	oserr_t   oserr;
 
 	// If fflush is called with NULL argument
 	// we need to flush all buffers present
 	if (!file) {
-        io_buffer_flush_all(_IOMOD);
-        return 0;
+        return io_buffer_flush_all(_IOMOD);
 	}
 
     flockfile(file);
@@ -38,8 +39,30 @@ int fflush(
     // here, but rather in io_buffer_flush which is some shared internal
     // flushing code.
     if (__FILE_IsBuffered(file)) {
+        // The descriptor is behind the bytes of the buffer when these were read, or
+        // once they are written. If some of them are unread, the descriptor must go
+        // back to the position of the stream, as the next write starts there. A
+        // stream that is only read does not need this.
+        if (__FILE_CanWrite(file) && __FILE_BufferBytesForReading(file) > 0) {
+            position = ftelli64(file);
+            if (position == -1) {
+                funlockfile(file);
+                return -1;
+            }
+        }
+
         if (file->Flags & _IOMOD) {
             oserr = io_buffer_flush(file);
+            if (oserr != OS_EOK) {
+                // The bytes that were not written are still in the buffer.
+                funlockfile(file);
+                return OsErrToErrNo(oserr);
+            }
+        }
+
+        if (position != -1 && lseeki64(file->IOD, position, SEEK_SET) == -1) {
+            funlockfile(file);
+            return -1;
         }
     }
 
@@ -47,5 +70,5 @@ int fflush(
     // to ensure 0 bytes are now valid.
     __FILE_ResetBuffer(file);
     funlockfile(file);
-	return OsErrToErrNo(oserr);
+	return 0;
 }

@@ -73,7 +73,8 @@ wint_t ungetwc(
         }
 
         for (len--; len >= 0; len--) {
-            if (mbs[len] != ungetc(mbs[len], file)) {
+            // A negative char could be taken for EOF.
+            if ((unsigned char)mbs[len] != ungetc((unsigned char)mbs[len], file)) {
                 funlockfile(file);
                 return WEOF;
             }

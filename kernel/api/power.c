@@ -16,8 +16,9 @@
  *
  * The power system call (SystemPower). Turns the machine off or resets it.
  * It is the last step of a shutdown (docs/system-shutdown-design.md). The
- * caller has already flushed and stopped everything that needs it, so the
- * kernel only stops the other cores and asks the platform hook to act.
+ * caller has already flushed and stopped everything that needs it. The kernel
+ * stops the other cores, turns address translation off on the IOMMU units that
+ * need it, and asks the platform hook to act.
  */
 
 #define __MODULE "SCIF"
@@ -26,6 +27,7 @@
 #include <capabilities.h>
 #include <component/cpu.h>
 #include <debug.h>
+#include <dma/iommu.h>
 #include <log.h>
 #include <memoryspace.h>
 #include <threading.h>
@@ -76,6 +78,13 @@ ScSystemPower(
     // The halted cores may hold the log lock. Panic mode prints without
     // waiting for it, and prints what has not been printed yet.
     LogEnterPanicMode();
+
+    // An IOMMU unit refuses every device access that the kernel did not map.
+    // Firmware that runs after a reset does not expect that, so translation is
+    // turned off first. The other cores are halted by now, so no call for a unit
+    // runs on another core at the same time. A failure is logged, and the power
+    // call goes on.
+    DMAIOMMUBootUnitsStop();
 
     oserr = ArchSystemPower(kind);
     ERROR("ScSystemPower: the platform could not do the %s: %u, halting", __KindName(kind), oserr);

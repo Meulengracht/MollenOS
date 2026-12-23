@@ -117,6 +117,7 @@ UsbManagerCreateController(
     controller->Kind = kind;
     list_construct(&controller->TransactionList);
     list_construct(&controller->Pipes);
+    list_construct(&controller->Detaches);
     list_construct(&controller->ReadyTransfers);
     list_construct(&controller->WaitingTransfers);
     hashtable_construct(
@@ -180,6 +181,122 @@ UsbManagerCompleteControllerInitialization(
 }
 
 void
+UsbManagerDetachEnded(
+    _In_ UsbManagerDetach_t* detach,
+    _In_ oserr_t             status)
+{
+    if (detach == NULL || detach->State != USB_DETACH_CONTROLLER) {
+        return;
+    }
+    detach->Status = status;
+    detach->State = USB_DETACH_CLEANUP;
+}
+
+// Answers a detach and frees its record.
+static void
+__AnswerDetach(
+    _In_ UsbManagerController_t* controller,
+    _In_ UsbManagerDetach_t*     detach,
+    _In_ oserr_t                 status)
+{
+    list_remove(&controller->Detaches, &detach->Header);
+    if (ctt_usbhost_device_detach_response(&detach->Message[0], status) != 0) {
+        WARNING("USB: the answer to the detach of device %u on hub %u port %u could not be sent",
+                detach->Address.DeviceAddress, detach->Address.HubAddress, detach->Address.PortAddress);
+    }
+    free(detach);
+}
+
+// Whether a transfer of the device is left on the controller. Its record
+// goes away only after its buffer is unmapped.
+static bool
+__HasTransfers(
+    _In_ UsbManagerController_t* controller,
+    _In_ const USBAddress_t*     address)
+{
+    foreach(node, &controller->TransactionList) {
+        const UsbManagerTransfer_t* transfer = node->value;
+        if (transfer->Address.HubAddress == address->HubAddress &&
+            transfer->Address.PortAddress == address->PortAddress &&
+            transfer->Address.DeviceAddress == address->DeviceAddress) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a detach whose controller driver is done can be answered now. A
+// detach that was given up proves nothing and waits for nothing. Otherwise
+// the pipes of the device are ended first, and no transfer may be left.
+static bool
+__IsDetachComplete(
+    _In_ UsbManagerController_t* controller,
+    _In_ UsbManagerDetach_t*     detach)
+{
+    if (detach->Status != OS_EOK && detach->Status != OS_ENOENT) {
+        return true;
+    }
+    if (UsbPipesDetach(controller, &detach->Address) != OS_EOK) {
+        return false;
+    }
+    return !__HasTransfers(controller, &detach->Address);
+}
+
+// Answers the detaches that are complete. Ending the pipes sends events, which
+// may let other jobs run. The state FINISHING keeps the record in the list
+// meanwhile, and the walk starts again after an answer.
+static void
+__FinishDetaches(
+    _In_ UsbManagerController_t* controller)
+{
+    element_t* node = controller->Detaches.head;
+
+    while (node != NULL) {
+        UsbManagerDetach_t* detach = node->value;
+        if (detach->State != USB_DETACH_CLEANUP) {
+            node = node->next;
+            continue;
+        }
+
+        detach->State = USB_DETACH_FINISHING;
+        if (__IsDetachComplete(controller, detach)) {
+            __AnswerDetach(controller, detach, detach->Status);
+            node = controller->Detaches.head;
+            continue;
+        }
+        detach->State = USB_DETACH_CLEANUP;
+        node = node->next;
+    }
+}
+
+// Answers the flush and close requests that wait on a pipe, and the detaches
+// that are complete. A flush holds back the detach of its device, so the
+// detaches are looked at again after every request that was answered. The rest
+// is tried again after the next pass and on the next monitor tick.
+static void
+__FinishRequests(
+    _In_ UsbManagerController_t* controller)
+{
+    (void)UsbPipesAnswerRequests(controller);
+    do {
+        __FinishDetaches(controller);
+    } while (UsbPipesAnswerRequests(controller));
+}
+
+// Ends every transfer, pipe and detach of a controller that is taken down.
+// Nothing is mapped afterwards, so a detach that still waits has its proof.
+static void
+__DestroyRequests(
+    _In_ UsbManagerController_t* controller)
+{
+    UsbManagerClearTransfers(controller);
+    UsbPipesDestroyAll(controller);
+    while (controller->Detaches.head != NULL) {
+        __AnswerDetach(controller, controller->Detaches.head->value, OS_EOK);
+    }
+}
+
+void
 UsbManagerDestroyController(
     _In_ UsbManagerController_t* controller)
 {
@@ -190,7 +307,7 @@ UsbManagerDestroyController(
     }
 
     // clear the lists
-    UsbManagerClearTransfers(controller);
+    __DestroyRequests(controller);
 
     // remove the controller indexes
     hashtable_remove(
@@ -300,6 +417,7 @@ __CheckController(
         HciTimerCallback(controller);
         // A results event of a pipe that could not be sent is tried again here.
         UsbPipesSendResults(controller);
+        __FinishRequests(controller);
         controller->State.OperationsInFlight--;
     }
 }
@@ -450,6 +568,7 @@ void ctt_usbhost_device_detach_invocation(
 {
     USBAddress_t            address = { hubAddress, portAddress, deviceAddress, 0 };
     UsbManagerController_t* controller = UsbManagerGetController(controllerDeviceId);
+    UsbManagerDetach_t*     detach;
     oserr_t                 err;
 
     if (controller == NULL) {
@@ -457,12 +576,44 @@ void ctt_usbhost_device_detach_invocation(
         return;
     }
 
+    // The answer is sent when the detach is complete, so the request is kept
+    // until then. Without memory for that the device is detached all the
+    // same, and the answer says that nothing is proven.
+    detach = malloc(sizeof(UsbManagerDetach_t) + GRACHT_MESSAGE_DEFERRABLE_SIZE(message));
+    if (detach != NULL) {
+        ELEMENT_INIT(&detach->Header, 0, detach);
+        detach->Address = address;
+        detach->State = USB_DETACH_CONTROLLER;
+        detach->Status = OS_EOK;
+        gracht_server_defer_message(message, &detach->Message[0]);
+        list_append(&controller->Detaches, &detach->Header);
+    }
+
+    controller->State.OperationsInFlight++;
+
     // The pipes of the device take no more requests from here on, and their
     // slots come back to their client with OS_ENOENT.
     UsbPipesDeviceDetached(controller, &address);
 
-    err = HCIDeviceDetach(controller, &address);
-    ctt_usbhost_device_detach_response(message, err);
+    err = HCIDeviceDetach(controller, &address, detach);
+    if (detach == NULL) {
+        ERROR("USB: no memory to report the end of the detach of device %u on hub %u port %u",
+              deviceAddress, hubAddress, portAddress);
+        if (ctt_usbhost_device_detach_response(message, OS_EOOM) != 0) {
+            WARNING("USB: the answer to the detach of device %u on hub %u port %u could not be sent",
+                    deviceAddress, hubAddress, portAddress);
+        }
+    } else if (err != OS_EOK) {
+        // The driver reports no end after an error.
+        UsbManagerDetachEnded(detach, err);
+    }
+
+    // Transfers that were not with the controller are cancelled now. The
+    // request is answered here if nothing is left to wait for. A controller
+    // that is being taken down makes no pass, but an error must not wait.
+    UsbManagerProcessTransfers(controller);
+    __FinishRequests(controller);
+    controller->State.OperationsInFlight--;
 }
 
 static void
@@ -530,10 +681,10 @@ UsbManagerClearTransfers(
             return;
         }
 
-        // A slot of a pipe takes its whole pipe with it, which removes every
-        // slot of that pipe from the list.
+        // A slot of a pipe takes its whole pipe with it, which removes the
+        // transfer of every slot of that pipe from the list.
         if (transfer->Pipe != NULL) {
-            if (UsbPipeDestroyForTransfer(controller, transfer) != OS_EOK) {
+            if (UsbPipeDetachForTransfer(controller, transfer) != OS_EOK) {
                 return;
             }
             continue;
@@ -1056,6 +1207,7 @@ UsbManagerProcessTransfers(
     // The transfers of pipes that ended in this pass leave in one event per
     // pipe.
     UsbPipesSendResults(controller);
+    __FinishRequests(controller);
 
     controller->State.OperationsInFlight--;
     controller->State.ProcessingTransfers = false;

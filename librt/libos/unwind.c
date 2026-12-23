@@ -18,6 +18,7 @@
 
 #include <os/services/lookup.h>
 #include <gracht/link/vali.h>
+#include <internal/_gracht.h>
 #include <internal/_utils.h>
 #include <os/types/process.h>
 #include <os/unwind.h>
@@ -26,25 +27,43 @@
 
 #include <sys_process_service_client.h>
 
-static void
+// Asks processd for the modules of this process. On failure the count is 0.
+static oserr_t
 ProcessGetLibraryHandles(
     _In_  Handle_t* ModuleList,
     _Out_ int*      ModuleCountOut)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
     uint32_t                 moduleCount = PROCESS_MAXMODULES;
+    int                      count;
+    oserr_t                  oserr;
+    int                      status;
 
     // Initialize it to 0
     *ModuleCountOut = 0;
     
-    sys_process_get_modules(GetGrachtClient(), &msg.base, __crt_process_id());
-    gracht_client_await(GetGrachtClient(), &msg.base, 0);
-    (void)sys_process_get_modules_result(
+    status = sys_process_get_modules(GetGrachtClient(), &msg.base, __crt_process_id());
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, 0);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_get_modules_result(
         GetGrachtClient(), &msg.base,
         (uintptr_t*)ModuleList,
         &moduleCount,
-        ModuleCountOut
+        &count
     );
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+
+    *ModuleCountOut = count;
+    return OS_EOK;
 }
 
 oserr_t
@@ -54,12 +73,17 @@ UnwindGetSection(
 {
     Handle_t ModuleList[PROCESS_MAXMODULES] = { 0 };
     int      ModuleCount;
+    oserr_t  oserr;
     
     if (__crt_is_phoenix()) {
         return OS_ENOENT;
     }
     
-    ProcessGetLibraryHandles(ModuleList, &ModuleCount);
+    oserr = ProcessGetLibraryHandles(ModuleList, &ModuleCount);
+    if (oserr != OS_EOK) {
+        ERROR("UnwindGetSection: failed to get the modules of the process: %u", oserr);
+        return oserr;
+    }
 
     // Foreach module, get section headers
     for (unsigned i = 0; i < ModuleCount; i++) {

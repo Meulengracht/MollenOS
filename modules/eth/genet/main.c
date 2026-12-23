@@ -353,17 +353,12 @@ ctt_driver_ioctl_invocation(
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    oserr_t status = OS_ENOENT;
-
-    // If the teardown fails here, the controller leaves GENET_STATE_READY and
-    // the poll worker keeps trying.
-    EthernetLock();
-    if (g_controller && g_controller->Device->Id == device->Id) {
-        status = __Destroy();
-    }
-    EthernetUnlock();
-    return status;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }

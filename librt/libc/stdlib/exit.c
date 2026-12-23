@@ -31,6 +31,7 @@
 #include <internal/_utils.h>
 #include <internal/_tls.h>
 #include <os/services/process.h>
+#include <os/syslog.h>
 #include <os/threads.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -364,6 +365,19 @@ int atexit(void (*fn)(void)) {
     return __cxa_atexit((void (*)(void*))fn, NULL, __dso_handle);
 }
 
+// Tells processd the exit code. The process ends whatever the answer is, so a
+// failure is only logged. The log line needs no service and no memory, but it must
+// be written before the C library is cleaned up.
+static void
+__report_exit_code(
+        _In_ int exitCode)
+{
+    oserr_t oserr = OSProcessTerminate(exitCode);
+    if (oserr != OS_EOK) {
+        ERROR("exit: processd was not told the exit code %i: %u", exitCode, oserr);
+    }
+}
+
 void exit(int exitCode)
 {
     int ec = exitCode;
@@ -392,7 +406,7 @@ void exit(int exitCode)
     }
 
     // important here that we use the gracht client BEFORE cleaning up the entire C runtime
-    OSProcessTerminate(exitCode);
+    __report_exit_code(exitCode);
 
     // Otherwise, we are the main thread, which means we will go ahead and do primary
     // program cleanup, the moment we get killed, the rest of threads will be aborted
@@ -444,7 +458,7 @@ void quick_exit(int exitCode)
 
     // important here that we use the gracht client 
     // BEFORE cleaning up the entire C runtime
-    OSProcessTerminate(exitCode);
+    __report_exit_code(exitCode);
 
     // Only the at_quick_exit handlers are run, objects with thread, automatic
     // and static storage duration are intentionally not destroyed.
@@ -482,7 +496,7 @@ void _Exit(int exitCode)
         ThreadsFastExit(ec);
     }
 
-    OSProcessTerminate(exitCode);
+    __report_exit_code(exitCode);
     ThreadsFastExit(ec);
 }
 

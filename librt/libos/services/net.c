@@ -320,10 +320,22 @@ OSSocketPair(
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
     oserr_t                  oserr;
+    int                      status;
 
-    sys_socket_pair(GetGrachtClient(), &msg.base, sock0->ID, sock1->ID);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_socket_pair_result(GetGrachtClient(), &msg.base, &oserr);
+    status = sys_socket_pair(GetGrachtClient(), &msg.base, sock0->ID, sock1->ID);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_socket_pair_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -401,7 +413,8 @@ OSSocketBind(
     _In_ socklen_t              addressLength)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
-    oserr_t                  oserr = OS_EPROTOCOL;
+    oserr_t                  oserr;
+    int                      status;
 
     if (handle == NULL) {
         return OS_EINVALPARAMS;
@@ -412,15 +425,26 @@ OSSocketBind(
         return OS_ENOTSUPPORTED;
     }
 
-    sys_socket_bind(
+    status = sys_socket_bind(
         GetGrachtClient(),
         &msg.base,
         handle->ID,
         (const uint8_t*)address,
         addressLength
     );
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_socket_bind_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_socket_bind_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -431,7 +455,8 @@ OSSocketConnect(
     _In_ socklen_t              addressLength)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
-    oserr_t                  oserr = OS_EPROTOCOL;
+    oserr_t                  oserr;
+    int                      status;
 
     if (handle == NULL) {
         return OS_EINVALPARAMS;
@@ -442,15 +467,26 @@ OSSocketConnect(
         return OS_ENOTSUPPORTED;
     }
 
-    sys_socket_connect(
+    status = sys_socket_connect(
         GetGrachtClient(),
         &msg.base,
         handle->ID,
         (const uint8_t*)address,
         addressLength
     );
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_socket_connect_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_socket_connect_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -462,7 +498,8 @@ OSSocketAddress(
     _In_ socklen_t        addressMaxSize)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
-    oserr_t                  oserr = OS_EPROTOCOL;
+    oserr_t                  oserr;
+    int                      status;
     uint32_t                 decodedLength = addressMaxSize;
 
     if (handle == NULL) {
@@ -474,14 +511,28 @@ OSSocketAddress(
         return OS_ENOTSUPPORTED;
     }
 
-    sys_socket_get_address(GetGrachtClient(), &msg.base, handle->ID, type);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_socket_get_address_result(
+    status = sys_socket_get_address(GetGrachtClient(), &msg.base, handle->ID, type);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_socket_get_address_result(
         GetGrachtClient(), &msg.base,
         &oserr,
         (uint8_t*)address,
         &decodedLength
     );
+
+    // An address that is longer than the buffer is cut off (ENOBUFS). That is no
+    // error: the answer was read, and the buffer holds the first part.
+    if (status != 0 && errno != ENOBUFS) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -492,7 +543,8 @@ OSSocketListen(
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
     struct Socket*           socket;
-    oserr_t                  oserr = OS_EPROTOCOL;
+    oserr_t                  oserr;
+    int                      status;
 
     if (handle == NULL) {
         return OS_EINVALPARAMS;
@@ -507,9 +559,20 @@ OSSocketListen(
         return OS_ENOTSUPPORTED;
     }
 
-    sys_socket_listen(GetGrachtClient(), &msg.base, handle->ID, queueSize);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_socket_listen_result(GetGrachtClient(), &msg.base, &oserr);
+    status = sys_socket_listen(GetGrachtClient(), &msg.base, handle->ID, queueSize);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_socket_listen_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -522,7 +585,8 @@ OSSocketSetOption(
     _In_ socklen_t   length)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
-    oserr_t                  oserr = OS_EPROTOCOL;
+    oserr_t                  oserr;
+    int                      status;
 
     if (handle == NULL) {
         return OS_EINVALPARAMS;
@@ -532,10 +596,21 @@ OSSocketSetOption(
         return OS_ENOTSUPPORTED;
     }
 
-    sys_socket_set_option(GetGrachtClient(), &msg.base, handle->ID,
-                          protocol, option, data, length, length);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_socket_set_option_result(GetGrachtClient(), &msg.base, &oserr);
+    status = sys_socket_set_option(GetGrachtClient(), &msg.base, handle->ID,
+                                   protocol, option, data, length, length);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_socket_set_option_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -548,7 +623,8 @@ OSSocketOption(
         _InOut_ socklen_t*  length)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
-    oserr_t                  oserr = OS_EPROTOCOL;
+    oserr_t                  oserr;
+    int                      status;
     int                      sizeOfData;
     uint32_t                 decodedLength;
 
@@ -560,16 +636,28 @@ OSSocketOption(
         return OS_ENOTSUPPORTED;
     }
 
-    sys_socket_get_option(GetGrachtClient(), &msg.base, handle->ID, protocol, option);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    status = sys_socket_get_option(GetGrachtClient(), &msg.base, handle->ID, protocol, option);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
     decodedLength = (uint32_t)*length;
-    sys_socket_get_option_result(
+    status = sys_socket_get_option_result(
         GetGrachtClient(), &msg.base,
         &oserr,
         data,
         &decodedLength,
         &sizeOfData
     );
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+
     if (oserr == OS_EOK) {
         if (sizeOfData < 0 || (uint32_t)sizeOfData != decodedLength) {
             return OS_EPROTOCOL;

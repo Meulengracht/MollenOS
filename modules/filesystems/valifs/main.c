@@ -22,6 +22,7 @@
 #include <ddk/service.h>
 #include <fs/common.h>
 #include <gracht/link/vali.h>
+#include <internal/_gracht.h>
 #include <internal/_utils.h>
 #include <os/handle.h>
 #include <os/services/process.h>
@@ -607,16 +608,24 @@ static int __ValiFS_GetSize(
         struct sys_file_descriptor descriptor;
         oserr_t                    oserr;
         
-        sys_file_fstat(
-            GetGrachtClient(), &msg.base,
-            OSProcessCurrentID(),
-            context->Storage.Storage.File.HandleID
-        );
-        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-        sys_file_fstat_result(GetGrachtClient(), &msg.base, &oserr, &descriptor);
+        if (sys_file_fstat(
+                GetGrachtClient(), &msg.base,
+                OSProcessCurrentID(),
+                context->Storage.Storage.File.HandleID
+        ) != 0) {
+            return OsErrToErrNo(OS_EUNKNOWN);
+        }
+
+        oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
         if (oserr != OS_EOK) {
-            errno = OsErrToErrNo(oserr);
-            return -1;
+            return OsErrToErrNo(oserr);
+        }
+
+        if (sys_file_fstat_result(GetGrachtClient(), &msg.base, &oserr, &descriptor) != 0) {
+            return OsErrToErrNo(OS_EPROTOCOL);
+        }
+        if (oserr != OS_EOK) {
+            return OsErrToErrNo(oserr);
         }
         
         // File images need their exact byte size, including a partial sector.

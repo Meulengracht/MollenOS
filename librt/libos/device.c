@@ -20,6 +20,7 @@
 #include <os/device.h>
 #include <os/mollenos.h>
 #include <gracht/link/vali.h>
+#include <internal/_gracht.h>
 #include <internal/_utils.h>
 
 #include <ctt_driver_service_client.h>
@@ -104,15 +105,22 @@ OSDeviceIOCtl2(
         length
     );
     if (status) {
-        return OsErrToErrNo(status);
+        return OS_EPROTOCOL;
     }
 
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    ctt_driver_ioctl_result(
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = ctt_driver_ioctl_result(
         GetGrachtClient(), &msg.base,
         u8,
         &decodedLength,
         &oserr
     );
+    if (status) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }

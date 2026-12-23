@@ -74,10 +74,14 @@ OnEvent(
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    return Pl011PortUnregister(device->Id);
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void

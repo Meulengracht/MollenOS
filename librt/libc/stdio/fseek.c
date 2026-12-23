@@ -68,16 +68,28 @@ int fseeki64(
 	_In_ long long  offset, 
 	_In_ int        whence)
 {
-	int ret;
+	stdio_handle_t* handle;
+	bool            appending = false;
+	int             ret;
 
 	// Lock access to stream
 	flockfile(file);
 
-    // Ensure that we support the stream mode on this stream
+    // Ensure that we support the stream mode on this stream. The flag is also clear
+    // for append mode, which can seek. The reads start at the new position then, and
+    // the writes still go to the end of the file.
     if (!__FILE_CanSeek(file)) {
-        funlockfile(file);
-        errno = EACCES;
-        return -1;
+        handle = stdio_handle_acquire(file->IOD);
+        if (handle != NULL) {
+            appending = (handle->XTFlags & __IO_APPEND) != 0;
+            stdio_handle_release(handle);
+        }
+
+        if (!appending) {
+            funlockfile(file);
+            errno = EACCES;
+            return -1;
+        }
     }
 
     // If the stream is open in binary mode, the new position is exactly offset bytes measured from the
@@ -96,107 +108,54 @@ int fseeki64(
         }
     }
 
-    // When seeking we need to calculate the next position. Is the position within
-    // the bounds of the current stream buffer? Or is it outside?
-    if (__FILE_IsBuffered(file)) {
-        // In all cases we must know the current position, as we must be able
-        // to return the current position.
-        long long base = lseeki64(file->IOD, 0, SEEK_CUR);
-        long long current = base + __FILE_BufferPosition(file);
-        long long limit = base + file->BufferSize;
-        if (base == -1) {
-            funlockfile(file);
-            return -1;
-        }
-
-        // If we are seeking inside the parameters of the stream buffer,
-        // then we can avoid another seek call to the VFS. If we seek outside
-        // we need to maybe flush the buffer, or reset the streambuffer
-        if (whence == SEEK_CUR) {
-            if ((current + offset) < base || (current + offset) >= limit) {
-                ret = fflush(file);
-                if (ret) {
-                    funlockfile(file);
-                    return ret;
-                }
-                ret = (lseeki64(file->IOD, offset, whence) == -1) ? -1 : 0;
-            } else {
-                // we are seeking inside, just update Current to point to
-                // the right offset, and skip doing a seek.
-                file->Current += offset;
-                ret = 0;
-            }
-        } else if (whence == SEEK_SET) {
-            if (offset < base || offset >= limit) {
-                ret = fflush(file);
-                if (ret) {
-                    funlockfile(file);
-                    return ret;
-                }
-                ret = (lseeki64(file->IOD, offset, whence) == -1) ? -1 : 0;
-            } else {
-                // we are seeking inside, just update Current to point to
-                // the right offset, and skip doing a seek.
-                file->Current = file->Base + (offset - base);
-                ret = 0;
-            }
-        } else if (whence == SEEK_END) {
-            // Ironically, wanting to seek the end of the file requires us to do so
-            // in any case. We may however end up restoring the previous position.
-            long long end = lseeki64(file->IOD, 0, SEEK_END);
-            if (end == -1) {
-                funlockfile(file);
-                return -1;
-            }
-
-            if ((end + offset) < base || (end + offset) >= limit) {
-                // We were searching outside the buffer, before we restore
-                // we should now check whether a flush was required.
-                if (file->Flags & _IOMOD) {
-                    // The buffer had been modified, this unfortunately means
-                    // we need to restore position, flush the buffer and seek again.
-                    // This is our worst-case scenario. But we only do so for the write-case
-                    // as read-case is just a buffer reset, we don't require any writing to
-                    // the underlying IOD.
-                    ret = (int)lseeki64(file->IOD, base, SEEK_SET);
-                    if (ret == -1) {
-                        funlockfile(file);
-                        return ret;
-                    }
-                }
-
-                // Flush the buffer, and then seek to the correct position, as requested.
-                ret = fflush(file);
-                if (ret) {
-                    funlockfile(file);
-                    return ret;
-                }
-                ret = (lseeki64(file->IOD, offset, whence) == -1) ? -1 : 0;
-            } else {
-                // If we are seeking inside the stream buffer, then we *must* reset the
-                // underlying seek pointer, by restoring the original position
-                ret = (int)lseeki64(file->IOD, base, SEEK_SET);
-                if (ret == -1) {
-                    funlockfile(file);
-                    return ret;
-                }
-                file->Current += file->BytesValid + offset;
-                ret = 0;
-            }
-        } else {
-            funlockfile(file);
-            errno = EINVAL;
-            return -1;
-        }
-    } else {
-        // clear the ungetc buffer
-        __FILE_ResetBuffer(file);
-        ret = (lseeki64(file->IOD, offset, whence) == -1) ? -1 : 0;
+    // A move from the current position to a byte that is in the buffer needs no
+    // seek of the descriptor. The position behind the last byte counts as well.
+    // After an ungetc the buffer must be dropped, as a seek ends the effect of it. An
+    // unbuffered stream has only such characters in its buffer. Unwritten data in append
+    // mode must be written before a move, or the next write would replace some of it.
+    if (whence == SEEK_CUR && !(file->Flags & _IOUNGET) && !(appending && (file->Flags & _IOMOD)) &&
+        offset >= -(long long)__FILE_BufferPosition(file) &&
+        offset <= file->BytesValid - __FILE_BufferPosition(file)) {
+        file->Current += offset;
+        file->Flags &= ~(_IOEOF);
+        funlockfile(file);
+        return 0;
     }
 
-    clearerr(file);
+    // The descriptor is not at the position of the stream, so the new position
+    // is computed from the start of the file.
+    if (whence == SEEK_CUR) {
+        long long position = ftelli64(file);
+        if (position == -1) {
+            funlockfile(file);
+            return -1;
+        }
+        offset += position;
+        whence = SEEK_SET;
+    }
+
+    // Written data must be in the file before the descriptor moves. It can also
+    // move the end of the file.
+    if (file->Flags & _IOMOD) {
+        ret = fflush(file);
+        if (ret) {
+            funlockfile(file);
+            return ret;
+        }
+    }
+
+    // The buffer is kept when the seek fails, so the stream stays where it was.
+    ret = (lseeki64(file->IOD, offset, whence) == -1) ? -1 : 0;
+    if (ret) {
+        funlockfile(file);
+        return ret;
+    }
+    __FILE_ResetBuffer(file);
+
+    // A seek does not clear the error flag. Only clearerr and rewind do.
+    file->Flags &= ~(_IOEOF);
 	funlockfile(file);
-	return ret;
+	return 0;
 }
 
 int fseek(

@@ -322,36 +322,6 @@ __ctt_driver_register_device_invocation(
     }
 }
 
-static oserr_t
-__OnUnregister(
-    _In_ Device_t* device)
-{
-    VirtioBlkDevice_t* blockDevice;
-    oserr_t status;
-    TRACE("OnUnregister(device=%u)", device->Id);
-
-    blockDevice = list_find_value(
-        &g_devices,
-        (void*)(uintptr_t)device->Id
-    );
-
-    if (blockDevice == NULL) {
-        blockDevice = list_find_value(&g_cleanupDevices, (void*)(uintptr_t)device->Id);
-        if (blockDevice == NULL) {
-            return OS_ENOENT;
-        }
-        list_remove(&g_cleanupDevices, &blockDevice->Header);
-    } else {
-        list_remove(&g_devices, &blockDevice->Header);
-    }
-    
-    status = VirtioBlkDeviceDestroy(blockDevice);
-    if (status != OS_EOK) {
-        VirtioBlkDeferDestroy(blockDevice);
-    }
-    return status;
-}
-
 static void
 __ctt_driver_ioctl_invocation(
     _In_ struct gracht_message* message,
@@ -507,16 +477,14 @@ OnEvent(
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* device)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    oserr_t status;
-
-    // Service calls can yield. Keep the device and DMA state locked until done.
-    usched_mtx_lock(&g_lock);
-    status = __OnUnregister(device);
-    usched_mtx_unlock(&g_lock);
-    return status;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void

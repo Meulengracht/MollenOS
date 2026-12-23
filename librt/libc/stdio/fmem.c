@@ -26,9 +26,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The memory of a stream. Buffer has room for Capacity bytes, and the first Length
+// of them are the contents. Reads end at Length, and writes at Capacity. No byte
+// outside of the buffer is ever touched. Cleanup says that the stream allocated the
+// buffer. Otherwise it belongs to the caller of fmemopen.
 struct MemoryStream {
     void*  Buffer;
     size_t Capacity;
+    size_t Length;
     size_t Position;
     bool   Cleanup;
 };
@@ -49,10 +54,29 @@ stdio_ops_t g_fmemOps = {
     .close = __memstream_close
 };
 
+// Sets the contents and the position that a stream starts with. "r" takes the whole
+// buffer as contents, "w" starts empty, and "a" goes on at the first zero byte.
+static void
+__memstream_start(
+        _In_ struct MemoryStream* memoryStream,
+        _In_ int                  flags)
+{
+    if (flags & O_APPEND) {
+        memoryStream->Length = strnlen(memoryStream->Buffer, memoryStream->Capacity);
+        memoryStream->Position = memoryStream->Length;
+    } else if (flags & O_TRUNC) {
+        memoryStream->Length = 0;
+        ((char*)memoryStream->Buffer)[0] = 0;
+    } else {
+        memoryStream->Length = memoryStream->Capacity;
+    }
+}
+
 static struct MemoryStream*
 __memstream_new(
         _In_ void*  buffer,
-        _In_ size_t length)
+        _In_ size_t length,
+        _In_ int    flags)
 {
     struct MemoryStream* memoryStream;
 
@@ -62,7 +86,7 @@ __memstream_new(
     }
 
     if (buffer == NULL) {
-        memoryStream->Buffer = malloc(length);
+        memoryStream->Buffer = calloc(1, length);
         if (memoryStream->Buffer == NULL) {
             free(memoryStream);
             return NULL;
@@ -74,6 +98,7 @@ __memstream_new(
     }
     memoryStream->Capacity = length;
     memoryStream->Position = 0;
+    __memstream_start(memoryStream, flags);
     return memoryStream;
 }
 
@@ -109,7 +134,7 @@ FILE* fmemopen(void *buf, size_t size, const char *mode)
         return NULL;
     }
 
-    memoryStream = __memstream_new(buf, size);
+    memoryStream = __memstream_new(buf, size, flags);
     if (memoryStream == NULL) {
         return NULL;
     }
@@ -127,7 +152,7 @@ FILE* fmemopen(void *buf, size_t size, const char *mode)
         return NULL;
     }
 
-    status = stdio_handle_set_buffered(object, NULL, _IORW, _IOFBF);
+    status = stdio_handle_set_buffered(object, NULL, _fstreamflags(flags), _IOFBF);
     if (status) {
         // The close method frees the memory stream.
         if (stdio_handle_close(object)) {
@@ -141,6 +166,17 @@ FILE* fmemopen(void *buf, size_t size, const char *mode)
     return stream;
 }
 
+// Returns how many bytes are left to read. A seek can go behind the contents.
+static size_t
+__memstream_unread(
+        _In_ struct MemoryStream* memoryStream)
+{
+    if (memoryStream->Position >= memoryStream->Length) {
+        return 0;
+    }
+    return memoryStream->Length - memoryStream->Position;
+}
+
 static oserr_t
 __memstream_read(
         _In_  stdio_handle_t* handle,
@@ -149,7 +185,7 @@ __memstream_read(
         _Out_ size_t*         bytesRead)
 {
     struct MemoryStream* memoryStream = handle->OpsContext;
-    size_t               bytesToRead = memoryStream->Capacity - memoryStream->Position;
+    size_t               bytesToRead = __memstream_unread(memoryStream);
 
     // clamp to smallest size
     if (length < bytesToRead) {
@@ -178,13 +214,12 @@ __memstream_write(
     struct MemoryStream* memoryStream = handle->OpsContext;
     size_t               bytesToWrite = memoryStream->Capacity - memoryStream->Position;
 
-    // There must always be space available for a zero byte at end of buffer
     if (bytesToWrite < 1) {
-        return OS_ENOENT;
+        return OS_EBUFFER;
     }
 
     // Clamp to smallest size
-    if ((length + 1) < bytesToWrite) {
+    if (length < bytesToWrite) {
         bytesToWrite = length;
     }
 
@@ -196,29 +231,35 @@ __memstream_write(
     );
     memoryStream->Position += bytesToWrite;
 
-    // Ensure the terminating zero
-    ((char*)memoryStream->Buffer)[memoryStream->Position] = 0;
+    // Longer contents get a terminating zero. Contents that fill the buffer have no
+    // room for one.
+    if (memoryStream->Position > memoryStream->Length) {
+        memoryStream->Length = memoryStream->Position;
+        if (memoryStream->Length < memoryStream->Capacity) {
+            ((char*)memoryStream->Buffer)[memoryStream->Length] = 0;
+        }
+    }
     *bytesWritten = bytesToWrite;
     return OS_EOK;
 }
 
+// Changes the size of the contents. The buffer can belong to the caller of fmemopen,
+// so it never grows. Everything behind the contents that remain becomes zero.
 static oserr_t
 __memstream_resize(
         _In_ stdio_handle_t* handle,
         _In_ long long       size)
 {
     struct MemoryStream* memoryStream = handle->OpsContext;
-    char*                replacementBuffer;
+    size_t               kept;
 
-    replacementBuffer = malloc((size_t)size);
-    if (replacementBuffer == NULL) {
-        return OS_EOOM;
+    if (size < 0 || (unsigned long long)size > memoryStream->Capacity) {
+        return OS_EINVALPARAMS;
     }
 
-    memcpy(replacementBuffer, memoryStream->Buffer, size - 1);
-    replacementBuffer[size - 1] = 0;
-    free(memoryStream->Buffer);
-    memoryStream->Buffer = replacementBuffer;
+    kept = (size_t)size < memoryStream->Length ? (size_t)size : memoryStream->Length;
+    memset((char*)memoryStream->Buffer + kept, 0, memoryStream->Capacity - kept);
+    memoryStream->Length = (size_t)size;
     return OS_EOK;
 }
 
@@ -235,15 +276,13 @@ __memstream_seek(
     if (origin == SEEK_CUR) {
         position = (off64_t)memoryStream->Position + offset;
     } else if (origin == SEEK_END) {
-        position = (off64_t)memoryStream->Capacity + offset;
+        position = (off64_t)memoryStream->Length + offset;
     } else {
         position = offset;
     }
 
-    if (position < 0) {
-        position = 0;
-    } else if (position > (off64_t)memoryStream->Capacity) {
-        position = (off64_t)memoryStream->Capacity;
+    if (position < 0 || position > (off64_t)memoryStream->Capacity) {
+        return OS_EINVALPARAMS;
     }
 
     memoryStream->Position = (size_t)position;
@@ -261,7 +300,7 @@ __memstream_ioctl(
     if ((unsigned int)request == FIONREAD) {
         int* bytesAvailableOut = va_arg(args, int*);
         if (bytesAvailableOut) {
-            size_t bytesAvailable = memoryStream->Capacity - memoryStream->Position;
+            size_t bytesAvailable = __memstream_unread(memoryStream);
             *bytesAvailableOut = (int)bytesAvailable;
         }
         return OS_EOK;

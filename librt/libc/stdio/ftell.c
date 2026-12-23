@@ -18,6 +18,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <internal/_file.h>
+#include <internal/_io.h>
 #include <io.h>
 #include <stdio.h>
 
@@ -33,12 +34,44 @@ long long telli64(
 	return lseeki64(fd, 0, SEEK_CUR);
 }
 
+// Returns whether every write to the descriptor goes to the end of the file.
+static bool
+__IsAppending(
+        _In_ int iod)
+{
+    stdio_handle_t* handle = stdio_handle_acquire(iod);
+    bool            result;
+
+    if (handle == NULL) {
+        return false;
+    }
+    result = (handle->XTFlags & __IO_APPEND) != 0;
+    stdio_handle_release(handle);
+    return result;
+}
+
+// Computes the position of a stream from base, the position of its
+// descriptor. Written data starts at that position, as the buffer is not in the
+// file yet. Data that was read ends there, so the unread bytes are taken off.
+// An unbuffered stream only has characters that were pushed back.
+//
+// The result is wrong when the reads of a text stream dropped bytes, see
+// __HandleAccess in core/utils.c.
 static long long
-__BufferedPosition(
+__StreamPosition(
         _In_ FILE*     stream,
         _In_ long long base)
 {
-    return base + __FILE_BufferPosition(stream);
+    long long position;
+
+    if (stream->Flags & _IOMOD) {
+        return base + __FILE_BufferPosition(stream);
+    }
+
+    // A character that was pushed back before the first byte of the file counts
+    // as an unread byte, too.
+    position = base - __FILE_BufferBytesForReading(stream);
+    return position < 0 ? 0 : position;
 }
 
 long long
@@ -54,17 +87,19 @@ ftelli64(
 	
 	flockfile(stream);
 
-	position = telli64(stream->IOD);
+	// Written data of a descriptor in append mode goes to the end of the file, wherever
+	// the descriptor is. The write moves it there, so it can be moved already.
+	if ((stream->Flags & _IOMOD) && __IsAppending(stream->IOD)) {
+		position = lseeki64(stream->IOD, 0, SEEK_END);
+	} else {
+		position = telli64(stream->IOD);
+	}
 	if (position == -1) {
 		funlockfile(stream);
 		return -1;
 	}
 
-    // If the stream is buffered, we need to correct for buffer
-    // position.
-    if (__FILE_IsBuffered(stream)) {
-        position = __BufferedPosition(stream, position);
-    }
+    position = __StreamPosition(stream, position);
     funlockfile(stream);
     return position;
 }

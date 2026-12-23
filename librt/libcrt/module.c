@@ -67,6 +67,10 @@ static _Atomic(int)             g_moduleState   = __MODULE_RUNNING;
 extern void   __crt_initialize(thread_storage_t* threadStorage, int isPhoenix);
 extern char** __crt_argv(int* argcOut);
 extern void   __crt_client_read_message(void);
+extern int    __crt_server_wait(int setDescriptor, int serverDescriptor,
+                                struct ioset_event* events, int maxEvents);
+extern void   __crt_server_handle_event(gracht_server_t* server, int setDescriptor, int serverDescriptor,
+                                        const struct ioset_event* event);
 
 int __crt_get_server_iod(void)
 {
@@ -237,7 +241,7 @@ __StartGrachtServer(
     );
 
     while (usched_is_cancelled(cancellationToken) == false) {
-        int num_events = ioset_wait(config.set_descriptor, &events[0], 8, NULL);
+        int num_events = __crt_server_wait(config.set_descriptor, __crt_get_server_iod(), &events[0], 8);
         for (int i = 0; i < num_events; i++) {
             // A stopped driver has released what its requests and events
             // use. The loop ends without reading the event. Events that keep
@@ -255,7 +259,7 @@ __StartGrachtServer(
                 if (OnEvent(&events[i]) == OS_EOK) {
                     continue;
                 }
-                gracht_server_handle_event(g_server, events[i].data.iod, events[i].events);
+                __crt_server_handle_event(g_server, config.set_descriptor, __crt_get_server_iod(), &events[i]);
             }
         }
     }

@@ -25,6 +25,7 @@
 #include <io.h>
 #include <os/syslog.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "private.h"
 
@@ -96,11 +97,17 @@ void io_buffer_ensure(FILE* stream)
     io_buffer_allocate(stream);
 }
 
+// Writes the buffer of a modified stream to its descriptor. A descriptor can take
+// fewer bytes than it was given, so the rest is written until nothing is left. When
+// a write fails, the bytes that were not written move to the start of the buffer.
+// The descriptor is behind the bytes it took, so the next flush goes on there.
 oserr_t
 io_buffer_flush(
     _In_ FILE* file)
 {
+    int written = 0;
     int bytesWritten;
+    int position;
 
     if (__FILE_IsStrange(file)) {
         return OS_ENOTSUPPORTED;
@@ -117,15 +124,23 @@ io_buffer_flush(
     }
 
     // Do the actual flushing of the underlying IOD.
-    bytesWritten = write(file->IOD, file->Base, (unsigned int)file->BytesValid);
-    if (bytesWritten >= 0) {
-        // Mark the stream as unmodified as long as there wasn't an error
-        file->Flags &= ~(_IOMOD);
-    } else {
-        // Otherwise, there was an i/o error with the underlying implementation.
-        file->Flags |= _IOERR;
-        return OS_EDEVFAULT;
+    while (written < file->BytesValid) {
+        bytesWritten = write(file->IOD, file->Base + written, (unsigned int)(file->BytesValid - written));
+        if (bytesWritten <= 0) {
+            // There was an i/o error with the underlying implementation, or it
+            // takes no more bytes. Trying again could go on forever.
+            position = __FILE_BufferPosition(file) - written;
+            file->Flags |= _IOERR;
+            file->BytesValid -= written;
+            memmove(file->Base, file->Base + written, file->BytesValid);
+            file->Current = file->Base + (position > 0 ? position : 0);
+            return OS_EDEVFAULT;
+        }
+        written += bytesWritten;
     }
+
+    // Mark the stream as unmodified as long as there wasn't an error
+    file->Flags &= ~(_IOMOD);
     __FILE_ResetBuffer(file);
     return OS_EOK;
 }
@@ -151,14 +166,16 @@ __should_flush(
 // it with the lock released. The use on the handle keeps the stream in memory
 // until the flush is done, also when another thread calls fclose on it. A stream
 // whose flush fails keeps its flags, but its number is passed by, so it is tried
-// only once.
-void
+// only once. Returns 0, or -1 with the errno of the last failure when a flush failed.
+int
 io_buffer_flush_all(
         _In_ uint16_t flags)
 {
     stdio_handle_t* handle;
     FILE*           stream;
     int             after = -1;
+    int             status = 0;
+    int             error = 0;
 
     while ((handle = stdio_handle_find(after, __should_flush, flags)) != NULL) {
         after = handle->IOD;
@@ -166,10 +183,18 @@ io_buffer_flush_all(
         // freopen can take the stream away from the handle in the meantime.
         stream = stdio_handle_stream(handle);
         if (stream != NULL && fflush(stream) != 0) {
-            WARNING("io_buffer_flush_all: flushing descriptor %i failed: errno %i", after, errno);
+            status = -1;
+            error = errno;
+            WARNING("io_buffer_flush_all: flushing descriptor %i failed: errno %i", after, error);
         }
         stdio_handle_release(handle);
     }
+
+    // The log and the flushes after the failed one can change errno.
+    if (status != 0) {
+        _set_errno(error);
+    }
+    return status;
 }
 
 void flockfile(FILE* stream)

@@ -125,8 +125,6 @@ static const uint8_t g_header[__HEADER_BYTES] = {
  * ReducedBlanking: The monitor says it takes modes with a short pause between
  *                  lines.
  * PreferredWanted: The next detailed timing of block 0 is the preferred mode.
- * HdmiCodes: The HDMI vendor block has the part with the HDMI video codes, so
- *            the monitor takes them.
  */
 struct __Parser {
     const uint8_t* Blocks[EDID_MAX_BLOCKS];
@@ -134,7 +132,6 @@ struct __Parser {
     uint8_t        Revision;
     bool           ReducedBlanking;
     bool           PreferredWanted;
-    bool           HdmiCodes;
     EdidMonitor_t* Monitor;
 };
 
@@ -481,7 +478,7 @@ __ReadHdmiVideoCodes(
     if ((flags & __HDMI_FLAG_VIDEO) == 0) {
         return;
     }
-    parser->HdmiCodes = true;
+    parser->Monitor->HdmiVideoPart = true;
 
     // The flag for interlaced modes counts only next to the other one.
     if ((flags & __HDMI_FLAG_LATENCY) != 0) {
@@ -760,7 +757,7 @@ EdidParse(
     __CollectBlocks(&parser, blocks, blockCount < announced ? blockCount : announced);
     __ForEachDescriptor(&parser, __ReadFacts);
     __ReadModes(&parser);
-    EdidModesSetVideoCodes(monitorOut, parser.HdmiCodes);
+    EdidModesSetVideoCodes(monitorOut, monitorOut->HdmiVideoPart);
     EdidModesSort(monitorOut);
     return OS_EOK;
 }

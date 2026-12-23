@@ -53,6 +53,28 @@ typedef struct UsbManagerControllerState {
     bool                           Registered;
 } UsbManagerControllerState_t;
 
+enum UsbManagerDetachState {
+    // The controller driver has not reported the end of the detach.
+    USB_DETACH_CONTROLLER,
+    // The controller driver is done. Transfers and pipes are cleaned up.
+    USB_DETACH_CLEANUP,
+    // A job is cleaning up. Other jobs leave the record alone.
+    USB_DETACH_FINISHING
+};
+
+/**
+ * @brief A device_detach request that waits for its answer.
+ */
+typedef struct UsbManagerDetach {
+    element_t                  Header;
+    USBAddress_t               Address;
+    enum UsbManagerDetachState State;
+    // The result of the controller driver, valid after USB_DETACH_CONTROLLER.
+    oserr_t                    Status;
+    // The copy of the request. The storage continues after this structure.
+    struct gracht_message      Message[];
+} UsbManagerDetach_t;
+
 /**
  * @brief Common controller resources, endpoint toggles and transfer queues.
  */
@@ -74,6 +96,10 @@ typedef struct UsbManagerController {
 
     // The open pipes of the controller (transfer/pipe.h).
     list_t       Pipes;
+
+    // The device_detach requests that wait for their answer
+    // (UsbManagerDetach_t). usbd sends one at a time.
+    list_t       Detaches;
 
     hashtable_t  Endpoints;
     list_t       TransactionList;
@@ -313,6 +339,22 @@ UsbManagerSetToggle(
 extern void
 UsbManagerProcessTransfers(
     _In_ UsbManagerController_t* controller);
+
+/**
+ * @brief Report the end of a detach that HCIDeviceDetach started. This only
+ * records the result. The request is answered by the next pass of the manager
+ * (UsbManagerProcessTransfers) or by the monitor, once the transfers of the
+ * device are gone and its pipes are unmapped.
+ *
+ * @param detach The request passed to HCIDeviceDetach, or NULL.
+ * @param status OS_EOK when the controller cannot reach the device's memory
+ *        any more. An error when the detach was given up. That is answered
+ *        without waiting for the cleanup.
+ */
+extern void
+UsbManagerDetachEnded(
+    _In_ UsbManagerDetach_t* detach,
+    _In_ oserr_t             status);
 
 /**
  * @brief Queue completion or cleanup work once, without scanning active transfers.

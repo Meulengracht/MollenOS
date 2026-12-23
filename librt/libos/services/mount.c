@@ -18,6 +18,7 @@
 #include <os/convert/file.h>
 #include <ds/list.h>
 #include <gracht/link/vali.h>
+#include <internal/_gracht.h>
 #include <internal/_utils.h>
 #include <os/services/mount.h>
 #include <os/services/lookup.h>
@@ -33,9 +34,10 @@ OSMount(
         _In_ unsigned int flags)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    oserr_t                  status;
+    oserr_t                  oserr;
+    int                      status;
 
-    sys_mount_mount(
+    status = sys_mount_mount(
             GetGrachtClient(),
             &msg.base,
             OSProcessCurrentID(),
@@ -44,9 +46,20 @@ OSMount(
             type,
             flags
     );
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_mount_mount_result(GetGrachtClient(), &msg.base, &status);
-    return status;
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_mount_mount_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+    return oserr;
 }
 
 oserr_t
@@ -54,15 +67,27 @@ OSUnmount(
         _In_ const char* path)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetFile());
-    oserr_t                  status;
+    oserr_t                  oserr;
+    int                      status;
 
-    sys_mount_unmount(
+    status = sys_mount_unmount(
             GetGrachtClient(),
             &msg.base,
             OSProcessCurrentID(),
             path
     );
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_mount_unmount_result(GetGrachtClient(), &msg.base, &status);
-    return status;
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_mount_unmount_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status) {
+        return OS_EPROTOCOL;
+    }
+    return oserr;
 }

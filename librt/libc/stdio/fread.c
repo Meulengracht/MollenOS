@@ -24,6 +24,7 @@
 #include <io.h>
 #include <stdio.h>
 #include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 // Case ((_pos = (ptr - base)))
@@ -73,6 +74,15 @@ fread(void *vptr, size_t size, size_t count, FILE *stream)
 
     if (vptr == NULL || stream == NULL) {
         _set_errno(EINVAL);
+        return 0;
+    }
+
+    // The number of bytes does not fit in a size_t, and no buffer can be that large.
+    if (size != 0 && count > SIZE_MAX / size) {
+        flockfile(stream);
+        stream->Flags |= _IOERR;
+        funlockfile(stream);
+        _set_errno(EOVERFLOW);
         return 0;
     }
 

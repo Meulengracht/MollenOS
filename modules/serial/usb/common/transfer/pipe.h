@@ -39,8 +39,11 @@
  *   of every slot has ended. It raises the round number of the pipe, and
  *   every results event carries the round it belongs to.
  * - A close answers OS_EOK only when every mapping is gone and the pool is
- *   released.
- * - When the device is pulled, every slot comes back with OS_ENOENT.
+ *   released. OS_ENOENT from a flush or a close means that this driver has no
+ *   mapping of the pool. While it may have one, they answer OS_EBUSY or wait.
+ * - When the device is pulled, every slot comes back with OS_ENOENT. The
+ *   detach then unmaps the pool itself. A small record of the pipe stays until
+ *   the client flushes or closes it, so later requests get OS_ENOENT as well.
  * - Only the client that opened a pipe may use it.
  */
 
@@ -72,7 +75,12 @@ enum UsbPipeState {
     // The device was pulled. Every request is answered with OS_ENOENT.
     USB_PIPE_GONE,
     // The device was pulled and a flush waits for the slots.
-    USB_PIPE_GONE_FLUSHING
+    USB_PIPE_GONE_FLUSHING,
+    // Every mapping is gone and the pool is released. The device was pulled,
+    // was not there when the pipe was opened, or its controller stopped.
+    // Requests are answered with OS_ENOENT. The next flush or close is
+    // answered with OS_ENOENT too and frees the record.
+    USB_PIPE_DETACHED
 };
 
 enum UsbPipeSlotState {
@@ -123,9 +131,18 @@ typedef struct UsbManagerPipe {
     uint32_t  DoneHead;
     uint32_t  DoneCount;
 
-    // The flush request that waits for its answer, while the state is one of
-    // the two flushing ones. NULL otherwise.
+    // The number of results in the event that is being sent, 0 when none is.
+    // The pipe must not be freed and its results must not be dropped until the
+    // send has returned, also if it lets another job of the driver run.
+    uint32_t  SendingCount;
+
+    // The flush request that waits for its answer, NULL when none does. It
+    // waits for the queued slots and for a results event that is being sent.
     struct gracht_message* FlushMessage;
+
+    // The close request that waits for a results event that is being sent,
+    // NULL when none does.
+    struct gracht_message* CloseMessage;
 
     // USB_PIPE_REPORT_* bits of the lines this pipe has printed. A client
     // that breaks a rule may do so for every frame, and each line must come
@@ -139,6 +156,8 @@ typedef struct UsbManagerPipe {
 #define USB_PIPE_REPORT_SLOT_UNKNOWN  (1 << 1)
 // The pipe printed that a results event could not be sent.
 #define USB_PIPE_REPORT_EVENT_FAILED  (1 << 2)
+// The pipe printed that its slots or its pool could not be given back.
+#define USB_PIPE_REPORT_UNMAP_FAILED  (1 << 3)
 
 /**
  * @brief Takes the end of a slot transfer that ran on the controller. The
@@ -179,9 +198,23 @@ UsbPipesSendResults(
     _In_ UsbManagerController_t* controller);
 
 /**
+ * @brief Answers the flush and close requests that waited for a results event
+ * to leave, and a flush whose controller has stopped. Call after
+ * UsbPipesSendResults, outside a walk over the pipes, as a close frees its
+ * pipe.
+ *
+ * @param controller Controller whose pipes are checked.
+ * @return true if at least one request was answered.
+ */
+extern bool
+UsbPipesAnswerRequests(
+    _In_ UsbManagerController_t* controller);
+
+/**
  * @brief Marks the pipes of a pulled device as gone and takes back their
  * slots that are not on the hardware. The controller driver returns the ones
- * on the hardware itself. Call before HCIDeviceDetach.
+ * on the hardware itself. Call before HCIDeviceDetach, and
+ * UsbManagerProcessTransfers after it.
  *
  * @param controller Controller the device was on.
  * @param address    Hub, port and device address of the device.
@@ -192,19 +225,50 @@ UsbPipesDeviceDetached(
     _In_ const USBAddress_t*     address);
 
 /**
- * @brief Destroys the pipe of a slot transfer while the controller is taken
+ * @brief Ends the pipes of a pulled device: sends the results that wait,
+ * unmaps every slot and releases the pool. The records stay in the state
+ * USB_PIPE_DETACHED until their clients flush or close them. The controller
+ * must be done with the device. This sends events, so other jobs can run
+ * meanwhile. A results event that cannot be sent is dropped, as its client is
+ * gone.
+ *
+ * @param controller Controller the device was on.
+ * @param address    Hub, port and device address of the device.
+ * @return OS_EOK when no pipe of the device has a mapping left. OS_EBUSY when
+ *         a pipe still has one, and the call must be made again.
+ */
+extern oserr_t
+UsbPipesDetach(
+    _In_ UsbManagerController_t* controller,
+    _In_ const USBAddress_t*     address);
+
+/**
+ * @brief Ends the pipe of a slot transfer while the controller is taken
  * down: ends the device access of every slot, unmaps it and releases the
  * pool. The hardware must have stopped. The client gets one last results
- * event with OS_ENOENT for the slots that were queued.
+ * event with OS_ENOENT for the slots that were queued. The record stays in
+ * the state USB_PIPE_DETACHED.
  *
  * @param controller Controller of the pipe.
  * @param transfer   Any slot transfer of the pipe.
- * @return OS_EOK when the pipe and all its transfers are gone. On any other
- *         value the pipe is kept and the call can be made again.
+ * @return OS_EOK when all transfers of the pipe are gone. On any other value
+ *         the pipe is kept and the call can be made again.
  */
 extern oserr_t
-UsbPipeDestroyForTransfer(
+UsbPipeDetachForTransfer(
     _In_ UsbManagerController_t* controller,
     _In_ UsbManagerTransfer_t*   transfer);
+
+/**
+ * @brief Frees the pipe records that are left when the controller itself goes
+ * away. Every pipe should be in the state USB_PIPE_DETACHED. A pipe in another
+ * state is freed with one warning, as its mappings are lost. A flush or a close
+ * that waits is answered with OS_ENOENT.
+ *
+ * @param controller Controller whose transfers are all gone.
+ */
+extern void
+UsbPipesDestroyAll(
+    _In_ UsbManagerController_t* controller);
 
 #endif //!__USB_PIPE_H__

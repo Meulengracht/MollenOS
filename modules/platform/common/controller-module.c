@@ -56,6 +56,16 @@ PlatformControllerModuleEvent(
     return OS_ENOENT;
 }
 
+oserr_t
+PlatformControllerModuleRemoveDevice(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
+{
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
+}
+
 void
 PlatformControllerModuleRegisterDevice(
     _In_ struct gracht_message*   message,

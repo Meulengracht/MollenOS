@@ -54,6 +54,13 @@ int fgetc(
         }
 
         if (__FILE_IsBuffered(file)) {
+            // Bytes that were written must reach the file before the buffer is
+            // filled again.
+            if ((file->Flags & _IOMOD) && fflush(file)) {
+                funlockfile(file);
+                return EOF;
+            }
+
             // Refill the buffer from the underlying IOD, and reset stream
             // pointer
             ret = read(file->IOD, file->Base, file->BufferSize);

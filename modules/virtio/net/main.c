@@ -364,26 +364,12 @@ ctt_driver_ioctl_invocation(
 }
 
 oserr_t
-OnUnregister(
-    _In_ Device_t* descriptor)
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
 {
-    VirtioNetDevice_t* device;
-    oserr_t            status = OS_ENOENT;
-
-    VirtioNetLock();
-    device = VirtioNetFindDevice(descriptor->Id);
-    if (device == NULL) {
-        VirtioNetUnlock();
-        return status;
-    }
-
-    // Stop exposing the device even if reset fails. Keep its DMA-owned storage
-    // on the cleanup list until destruction can complete.
-    list_remove(&g_devices, &device->Header);
-    status = VirtioNetDeviceDestroy(device);
-    if (status != OS_EOK) {
-        VirtioNetRetainDevice(device);
-    }
-    VirtioNetUnlock();
-    return status;
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }

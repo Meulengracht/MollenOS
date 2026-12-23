@@ -362,12 +362,33 @@ OSProcessJoin(
         _Out_ int*   exitCodeOut)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t                  osStatus;
-    
-    sys_process_join(GetGrachtClient(), &msg.base, handle, timeout);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_join_result(GetGrachtClient(), &msg.base, &osStatus, exitCodeOut);
-    return osStatus;
+    oserr_t                  oserr;
+    int                      exitCode;
+    int                      status;
+
+    if (exitCodeOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    status = sys_process_join(GetGrachtClient(), &msg.base, handle, timeout);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_join_result(GetGrachtClient(), &msg.base, &oserr, &exitCode);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+
+    if (oserr == OS_EOK) {
+        *exitCodeOut = exitCode;
+    }
+    return oserr;
 }
 
 oserr_t
@@ -377,10 +398,22 @@ OSProcessSignal(
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
     oserr_t                  oserr;
-    
-    sys_process_signal(GetGrachtClient(), &msg.base, OSProcessCurrentID(), handle, signal);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_signal_result(GetGrachtClient(), &msg.base, &oserr);
+    int                      status;
+
+    status = sys_process_signal(GetGrachtClient(), &msg.base, OSProcessCurrentID(), handle, signal);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_signal_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
     return oserr;
 }
 
@@ -388,13 +421,28 @@ oserr_t
 OSProcessTerminate(
         _In_ int exitCode)
 {
-    struct vali_link_message msg   = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t                  oserr = OS_EOK;
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
+    oserr_t                  oserr;
+    int                      status;
 
-    if (!__crt_is_phoenix()) {
-        sys_process_terminate(GetGrachtClient(), &msg.base, __crt_process_id(), exitCode);
-        gracht_client_await(GetGrachtClient(), &msg.base, 0);
-        sys_process_terminate_result(GetGrachtClient(), &msg.base, &oserr);
+    // Phoenix is not a process of processd, so there is nobody to tell.
+    if (__crt_is_phoenix()) {
+        return OS_EOK;
+    }
+
+    status = sys_process_terminate(GetGrachtClient(), &msg.base, __crt_process_id(), exitCode);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, 0);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_terminate_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
     }
     return oserr;
 }
@@ -410,19 +458,38 @@ OSProcessTickBase(
     _Out_ clock_t* tickOut)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t               status;
-    UInteger64_t          tick;
+    oserr_t                  oserr;
+    UInteger64_t             tick;
+    int                      status;
 
     if (!tickOut) {
         return OS_EINVALPARAMS;
     }
-    
-    sys_process_get_tick_base(GetGrachtClient(), &msg.base, OSProcessCurrentID());
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_get_tick_base_result(GetGrachtClient(), &msg.base, &status, &tick.u.LowPart, &tick.u.HighPart);
-    
-    *tickOut = (clock_t)tick.QuadPart;
-    return status;
+
+    status = sys_process_get_tick_base(GetGrachtClient(), &msg.base, OSProcessCurrentID());
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_get_tick_base_result(
+        GetGrachtClient(), &msg.base,
+        &oserr,
+        &tick.u.LowPart,
+        &tick.u.HighPart
+    );
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+
+    if (oserr == OS_EOK) {
+        *tickOut = (clock_t)tick.QuadPart;
+    }
+    return oserr;
 }
 
 oserr_t
@@ -452,21 +519,35 @@ OSProcessCurrentName(
         _In_ size_t maxLength)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t               status;
+    oserr_t                  oserr;
+    int                      status;
 
-    if (buffer == NULL && maxLength == 0) {
+    if (buffer == NULL || maxLength == 0) {
         return OS_EINVALPARAMS;
     }
 
     assert(__crt_is_phoenix() == 0);
 
-    sys_process_get_name(GetGrachtClient(), &msg.base, OSProcessCurrentID());
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_get_name_result(GetGrachtClient(), &msg.base,
-                                &status,
-                                buffer,
-                                maxLength);
-    return status;
+    status = sys_process_get_name(GetGrachtClient(), &msg.base, OSProcessCurrentID());
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_get_name_result(
+        GetGrachtClient(), &msg.base,
+        &oserr,
+        buffer,
+        maxLength
+    );
+    if (status != 0) {
+        return __GrachtResultError();
+    }
+    return oserr;
 }
 
 oserr_t
@@ -476,7 +557,8 @@ OSProcessAssemblyDirectory(
         _In_ size_t maxLength)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t               status;
+    oserr_t                  oserr;
+    int                      status;
 
     if (buffer == NULL || maxLength == 0) {
         return OS_EINVALPARAMS;
@@ -487,13 +569,26 @@ OSProcessAssemblyDirectory(
         handle = OSProcessCurrentID();
     }
     
-    sys_process_get_assembly_directory(GetGrachtClient(), &msg.base, handle);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_get_assembly_directory_result(GetGrachtClient(), &msg.base,
-                                              &status,
-                                              buffer,
-                                              maxLength);
-    return status;
+    status = sys_process_get_assembly_directory(GetGrachtClient(), &msg.base, handle);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_get_assembly_directory_result(
+        GetGrachtClient(), &msg.base,
+        &oserr,
+        buffer,
+        maxLength
+    );
+    if (status != 0) {
+        return __GrachtResultError();
+    }
+    return oserr;
 }
 
 oserr_t
@@ -503,7 +598,8 @@ OSProcessWorkingDirectory(
         _In_ size_t maxLength)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t               status;
+    oserr_t                  oserr;
+    int                      status;
 
     if (buffer == NULL || maxLength == 0) {
         return OS_EINVALPARAMS;
@@ -514,13 +610,26 @@ OSProcessWorkingDirectory(
         handle = OSProcessCurrentID();
     }
 	
-    sys_process_get_working_directory(GetGrachtClient(), &msg.base, handle);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_get_working_directory_result(GetGrachtClient(), &msg.base,
-                                             &status,
-                                             buffer,
-                                             maxLength);
-    return status;
+    status = sys_process_get_working_directory(GetGrachtClient(), &msg.base, handle);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_get_working_directory_result(
+        GetGrachtClient(), &msg.base,
+        &oserr,
+        buffer,
+        maxLength
+    );
+    if (status != 0) {
+        return __GrachtResultError();
+    }
+    return oserr;
 }
 
 oserr_t
@@ -528,15 +637,27 @@ OSProcessSetWorkingDirectory(
     _In_ const char* path)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    oserr_t               status;
+    oserr_t                  oserr;
+    int                      status;
 
     if (path == NULL) {
         return OS_EINVALPARAMS;
     }
     assert(__crt_is_phoenix() == 0);
 	
-    sys_process_set_working_directory(GetGrachtClient(), &msg.base, OSProcessCurrentID(), path);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_process_set_working_directory_result(GetGrachtClient(), &msg.base, &status);
-    return status;
+    status = sys_process_set_working_directory(GetGrachtClient(), &msg.base, OSProcessCurrentID(), path);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_process_set_working_directory_result(GetGrachtClient(), &msg.base, &oserr);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+    return oserr;
 }

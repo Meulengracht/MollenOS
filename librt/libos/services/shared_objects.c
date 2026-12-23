@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <ds/hashtable.h>
 #include <errno.h>
+#include <internal/_gracht.h>
 #include <internal/_utils.h>
 #include <os/once.h>
 #include "os/services/sharedobject.h"
@@ -58,16 +59,56 @@ static void __InitializeSO(void)
     g_initialized = true;
 }
 
+// Asks the process service to load a library into this process. The outputs are
+// only written when it returns OS_EOK.
+static oserr_t
+__RequestLibraryLoad(
+    _In_  const char* path,
+    _Out_ Handle_t*   handleOut,
+    _Out_ uintptr_t*  entryAddressOut)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
+    uintptr_t                handle;
+    uintptr_t                entryAddress;
+    oserr_t                  oserr;
+    int                      status;
+
+    status = sys_library_load(GetGrachtClient(), &msg.base, __crt_process_id(), path);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_library_load_result(GetGrachtClient(), &msg.base, &oserr, &handle, &entryAddress);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+
+    // A reply without a handle is a failed load too, whatever its status says.
+    if (oserr == OS_EOK && (Handle_t)handle == HANDLE_INVALID) {
+        return OS_EUNKNOWN;
+    }
+
+    if (oserr == OS_EOK) {
+        *handleOut       = (Handle_t)handle;
+        *entryAddressOut = entryAddress;
+    }
+    return oserr;
+}
+
 Handle_t 
 OSLibraryLoad(
 	_In_ const char* SharedObject)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
     SOInitializer_t          Initializer;
     struct library_element*  library;
     struct library_element   element;
     Handle_t                 handle = HANDLE_INVALID;
-    oserr_t                  oserr  = OS_EOK;
+    oserr_t                  oserr;
     uintptr_t                entryAddress = 0;
 
     // Special case. An empty path means the program's own image as well. The
@@ -112,18 +153,7 @@ OSLibraryLoad(
         return HANDLE_INVALID;
     }
 
-    sys_library_load(GetGrachtClient(), &msg.base, __crt_process_id(), SharedObject);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_library_load_result(GetGrachtClient(), &msg.base, &oserr, (uintptr_t*)&handle, &entryAddress);
-
-    // A reply without a handle is a failed load too, whatever its status says.
-    if (oserr == OS_EOK && handle == HANDLE_INVALID) {
-        oserr = OS_EUNKNOWN;
-    }
-
-    // Only the status tells whether the load worked. The handle of a failed
-    // load must not reach the caller, where it would look like a loaded
-    // library.
+    oserr = __RequestLibraryLoad(SharedObject, &handle, &entryAddress);
     if (oserr != OS_EOK) {
         MutexUnlock(&g_librariesLock);
         free((void*)element.path);
@@ -151,12 +181,47 @@ OSLibraryLoad(
     return handle;
 }
 
+// Asks the process service for the address of a function. The output is only
+// written when it returns OS_EOK.
+static oserr_t
+__RequestFunctionAddress(
+    _In_  Handle_t    handle,
+    _In_  const char* function,
+    _Out_ uintptr_t*  addressOut)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
+    uintptr_t                address;
+    oserr_t                  oserr;
+    int                      status;
+
+    status = sys_library_get_function(GetGrachtClient(), &msg.base, __crt_process_id(), (uintptr_t)handle, function);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_library_get_function_result(GetGrachtClient(), &msg.base, &oserr, &address);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+
+    if (oserr == OS_EOK) {
+        *addressOut = address;
+    }
+    return oserr;
+}
+
 void*
 OSLibraryLookupFunction(
 	_In_ Handle_t       handle,
 	_In_ const char*    function)
 {
-    oserr_t oserr;
+    uintptr_t functionAddress;
+    oserr_t   oserr;
 
     if (handle == HANDLE_INVALID || function == NULL) {
 	    _set_errno(EINVAL);
@@ -174,12 +239,7 @@ OSLibraryLookupFunction(
 
     assert(__crt_is_phoenix() == 0);
 
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-    uintptr_t                functionAddress;
-
-    sys_library_get_function(GetGrachtClient(), &msg.base, __crt_process_id(), (uintptr_t)handle, function);
-    gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    sys_library_get_function_result(GetGrachtClient(), &msg.base, &oserr, &functionAddress);
+    oserr = __RequestFunctionAddress(handle, function, &functionAddress);
     OsErrToErrNo(oserr);
     if (oserr != OS_EOK) {
         return NULL;
@@ -192,6 +252,35 @@ struct so_enum_context {
     struct library_element* library;
 };
 
+// Asks the process service to unload a library. Returns OS_EOK when an answer was
+// read, and resultOut then holds what the service said. After any other return
+// value it is not known whether the library is still loaded.
+static oserr_t
+__RequestLibraryUnload(
+    _In_  Handle_t handle,
+    _Out_ oserr_t* resultOut)
+{
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
+    oserr_t                  oserr;
+    int                      status;
+
+    status = sys_library_unload(GetGrachtClient(), &msg.base, __crt_process_id(), (uintptr_t)handle);
+    if (status != 0) {
+        return OS_EUNKNOWN;
+    }
+
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    status = sys_library_unload_result(GetGrachtClient(), &msg.base, resultOut);
+    if (status != 0) {
+        return OS_EPROTOCOL;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 OSLibraryUnload(
 	_In_ Handle_t handle)
@@ -201,6 +290,7 @@ OSLibraryUnload(
     const char*            path;
     atomic_int*            referenceCount;
     int                    references;
+    oserr_t                requestStatus;
     oserr_t                status = OS_EOK;
 
 	if (handle == HANDLE_INVALID) {
@@ -238,22 +328,24 @@ OSLibraryUnload(
             initialize(DLL_ACTION_FINALIZE);
         }
 
-        struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetProcess());
-        sys_library_unload(GetGrachtClient(), &msg.base, __crt_process_id(), (uintptr_t)handle);
-        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-        sys_library_unload_result(GetGrachtClient(), &msg.base, &status);
-        OsErrToErrNo(status);
-
-        // The process service has dropped the handle. Remove the table entry
-        // as well, so the next load of this path asks the process service
-        // again. With the entry left in place it would answer the old handle.
-        if (status == OS_EOK) {
+        // The entry only stays when the process service refused, as the handle
+        // is still good then. Otherwise the service has dropped the handle, or
+        // may have done so when there was no answer. Remove the table entry as
+        // well, so the next load of this path asks the process service again.
+        // With the entry left in place it would answer the old handle.
+        requestStatus = __RequestLibraryUnload(handle, &status);
+        if (requestStatus != OS_EOK || status == OS_EOK) {
             path           = enumContext.library->path;
             referenceCount = enumContext.library->references;
             hashtable_remove(&g_libraries, &(struct library_element) { .path = path });
             free((void*)path);
             free(referenceCount);
         }
+
+        if (requestStatus != OS_EOK) {
+            status = requestStatus;
+        }
+        OsErrToErrNo(status);
     }
     MutexUnlock(&g_librariesLock);
     return status;

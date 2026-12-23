@@ -39,6 +39,7 @@ add_library(libcrt
     library.c
     module.c
     module-dev.c
+    server-events.c
     service.c
 )
 target_include_directories(
