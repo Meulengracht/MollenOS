@@ -20,7 +20,7 @@
  *
  * A block type points to one table for each contract it serves. The adapter
  * of a contract (contract-<name>.c) handles the requests of deviced: it finds
- * the serving device under the host's ServiceLock, takes the table of the
+ * the serving device and takes its ServeLock, takes the table of the
  * device's type, converts the arguments of the request and calls the chip
  * function with the device's State. A device of a type without the table,
  * or a table without the function, answers OS_ENOTSUPPORTED. The adapter
@@ -32,9 +32,12 @@
  * follow from the tables it sets: GPIO, clock, pins, reset, power domain
  * and firmware.
  *
- * Every chip function runs with ServiceLock held, so two requests never run
- * at the same time. It must never call deviced: deviced waits for the answer
- * with its own locks held.
+ * Every chip function runs with the ServeLock of its device held, so two
+ * requests of one device never run at the same time. Requests of different
+ * devices can, so chip state that two devices share needs a lock of its own
+ * in the driver (see controller-host.h). A chip function must never call
+ * deviced: deviced holds the operation lock of the controller while it waits
+ * for the answer.
  */
 
 #ifndef __PLATFORM_CONTROLLER_CONTRACTS_H__

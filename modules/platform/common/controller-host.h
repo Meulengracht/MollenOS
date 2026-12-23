@@ -23,7 +23,8 @@
  * is matched, the state the driver keeps for it, the options it selects, the
  * hooks of its setup and teardown, and one table of chip functions for each
  * contract it serves (controller-contracts.h). The controller kinds and the
- * contracts of a type follow from those tables.
+ * contracts of a type follow from those tables. A type whose contract has no
+ * table here does that part itself, in its Check hook.
  *
  * Which type a device gets: the table is searched with the identity list of
  * the description that deviced sends with register_device: the compatible
@@ -216,7 +217,12 @@ typedef struct PlatformControllerOperations {
     oserr_t (*OpenDma)(PlatformControllerDevice_t* device);
     // Checks the device once the ranges are mapped and, with
     // PlatformControllerStartDma, the device is started. Changes no state
-    // of the hardware. May narrow ControllerKinds. A failure ends the setup.
+    // of the hardware. May change ControllerKinds, which the host enables
+    // later: a type can leave out a kind its device does not have, and a type
+    // without a contract table for its contract sets the kind here. Such a
+    // type also registers its protocol and makes the device ready for
+    // requests here, as the host does neither for it. A failure ends the
+    // setup.
     oserr_t (*Check)(PlatformControllerDevice_t* device);
     // Runs last in the setup, after the controller is enabled.
     void    (*OnStarted)(PlatformControllerDevice_t* device);
@@ -242,7 +248,10 @@ typedef struct PlatformControllerOperations {
  * Each contract table that is set gives the type a controller kind and a
  * contract: Gpio DEVICE_CONTROLLER_GPIO, Clock DEVICE_CONTROLLER_CLOCK, Pins
  * DEVICE_CONTROLLER_PINS, Reset DEVICE_CONTROLLER_RESET, PowerDomain
- * DEVICE_CONTROLLER_POWER_DOMAIN and Firmware DEVICE_CONTROLLER_FIRMWARE.
+ * DEVICE_CONTROLLER_POWER_DOMAIN and Firmware DEVICE_CONTROLLER_FIRMWARE. The
+ * other contracts have no table. The I2C driver of the Raspberry Pi
+ * (modules/serial/i2c/brcmstb) serves one of them, with a type that sets no
+ * table, and its Check hook does what is written there.
  */
 typedef struct PlatformControllerBlockType {
     uint32_t                               Kind;
