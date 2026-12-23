@@ -17,7 +17,8 @@
  * bcm-display render sources: the progress records of the graphics sessions
  * that render into display images (docs/display-render-wait-design.md, R4).
  * - Attach, Read, Destroy and PresentHeld are the render source calls of
- *   display-common. They run on its executor and never wait.
+ *   display-common. It makes them with the module lock held, and they never
+ *   wait.
  * - The setup job does the work that waits. Before its first search it
  *   asks deviced for its device events (sys_device_subscribe), as deviced
  *   can send events only to a client that asked. For each source it finds

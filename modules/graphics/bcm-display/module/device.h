@@ -15,25 +15,29 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * bcm-display module: state records and internal interfaces shared across
- * storage.c, interrupt.c, platform.c, service.c, render.c, render_wait.c and
- * main.c.
+ * storage.c, interrupt.c, platform.c, service.c, render.c, render_wait.c,
+ * edid_read.c, detect.c and main.c.
  *
- * Locking: every function declared here runs under the module lock in main.c,
- * except BcmDisplayPvFastInterrupt, which runs in the kernel interrupt context,
- * and the functions of render.c and render_wait.c, which say which lock they
- * take.
+ * Locking: every function declared here runs under the module lock of main.c,
+ * which the requests of the display contract take as well (display/protocol.h).
+ * The exceptions are BcmDisplayPvFastInterrupt and BcmDisplayHotplugFastInterrupt,
+ * which run in the kernel interrupt context, and the functions for the hot plug
+ * lines (interrupt.c), of render.c, render_wait.c, edid_read.c and detect.c, which
+ * say which lock they take.
  */
 
 #ifndef __BCM_DISPLAY_MODULE_DEVICE_H__
 #define __BCM_DISPLAY_MODULE_DEVICE_H__
 
 #include <bcm_display/hardware.h>
+#include <bcm_display/limits.h>
 #include <ddk/devices/platform.h>
 #include <ddk/dma.h>
 #include <ddk/graphics/progress-record.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
 #include <display/protocol.h>
+#include <edid/edid.h>
 #include <os/osdefs.h>
 #include <os/types/grants.h>
 #include <os/types/handle.h>
@@ -83,25 +87,46 @@ enum BcmDisplayNodeSlot {
 #define BCM_DISPLAY_PV_INT_VFP_START  (1U << 7)
 
 // Resource table indices passed to BcmDisplayPvFastInterrupt.
+// BcmDisplayHotplugFastInterrupt has only the memory index.
 #define BCM_DISPLAY_IRQ_IO_PV       0U
 #define BCM_DISPLAY_IRQ_MEM_SHARED  0U
 
-// Fallback worker poll interval while a display list update waits for scanout.
-#define BCM_DISPLAY_POLL_PERIOD_NS UINT64_C(16000000)
+// How long the worker and the unload sleep before they try again. The worker
+// needs it only when the clock cannot be read.
+#define BCM_DISPLAY_RETRY_SLEEP_NS UINT64_C(16000000)
+
+// The worker's looks at a display list the scaler has not taken yet, counted
+// in frames of the active mode. BcmDisplayServiceFramesNs gives the times,
+// rounded down to whole milliseconds: 16 ms for one frame at 60 Hz, 33 ms at
+// 30 Hz and 41 ms at 24 Hz.
+
+// How often the worker runs without a wake-up while a list is pending.
+#define BCM_DISPLAY_POLL_FRAMES 1U
 
 // How long a display list may stay untaken before the worker reports it. A
-// working scaler takes a new list at the next frame start, which comes every
-// 16.7 ms at 60 Hz, so 200 ms is 12 frames. The worker reads the active list
-// word before it reports, so a worker that runs late never reports a list the
-// scaler did take.
-#define BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS UINT64_C(200000000)
+// working scaler takes a new list at the next frame start, so 12 frames
+// (200 ms at 60 Hz) are plenty. The worker reads the active list word before
+// it reports, so a worker that runs late never reports a list the scaler did
+// take.
+#define BCM_DISPLAY_LIST_TAKE_FRAMES 12U
 
 // How long after the first report of an untaken list the worker reads the
-// registers again. A frame at 60 Hz takes 16.7 ms, so counters that move
-// while frames run have moved by then. While a list is pending the worker
-// runs at least every BCM_DISPLAY_POLL_PERIOD_NS, so the second reading
-// comes on a later worker run and the worker never sleeps for it.
-#define BCM_DISPLAY_SECOND_SAMPLE_DELAY_NS UINT64_C(16000000)
+// registers again. Counters that move while frames run have moved by then.
+// While a list is pending the worker runs at least every
+// BCM_DISPLAY_POLL_FRAMES, so the second reading comes on a later worker run
+// and the worker never sleeps for it.
+#define BCM_DISPLAY_SECOND_SAMPLE_FRAMES 1U
+
+// How long after its last round the detection job looks at the hot plug register
+// again when a hot plug line is missing (BcmDisplayHotplugNeedsPoll).
+#define BCM_DISPLAY_HOTPLUG_POLL_NS UINT64_C(2000000000)
+
+// How long after a failed EDID read the detection job reads it once more. A monitor
+// may not answer right after it was connected.
+#define BCM_DISPLAY_SECOND_READ_NS UINT64_C(1000000000)
+
+// The longest text about a failed EDID transfer, with its end.
+#define BCM_DISPLAY_EDID_FAILURE_BYTES 128U
 
 // DMA upper address limits passed to DMAOpen.
 #define BCM_DISPLAY_BCM2711_DMA_LIMIT UINT64_MAX
@@ -146,6 +171,8 @@ struct BcmDisplayImage {
 // Every step up to InterruptsReserved can fail without writing a display
 // register, so they all run before syslogd is inhibited and before the
 // firmware is told to stop driving the display. That stop cannot be undone.
+// HotplugLines is the one step that always succeeds. The display works without
+// the lines, so a line that cannot be taken is only a warning.
 enum BcmDisplayStartStep {
     BcmDisplayStartNone = 0,
     BcmDisplayStartPrepared,
@@ -158,6 +185,7 @@ enum BcmDisplayStartStep {
     BcmDisplayStartSysLogInhibited,
     BcmDisplayStartFirmwareStopped,
     BcmDisplayStartInterruptsEnabled,
+    BcmDisplayStartHotplugLines,
     BcmDisplayStartHardwareInit
 };
 
@@ -181,8 +209,15 @@ enum BcmDisplaySysLogState {
 };
 
 // Overall lifecycle of the display device inside the module.
+// Collecting: Waits until all device nodes have been registered.
+// Detecting: The platform is started, and the detection job looks for a
+//            monitor. The display service starts when it is done.
+// Serving: The display service takes requests, and the detection job looks again
+//          after each hot plug interrupt.
+// Stopped: The start failed, or the module unloads.
 enum BcmDisplayDeviceStage {
     BcmDisplayDeviceCollecting = 0,
+    BcmDisplayDeviceDetecting,
     BcmDisplayDeviceServing,
     BcmDisplayDeviceStopped
 };
@@ -195,14 +230,14 @@ enum BcmDisplayPendingAction {
 };
 
 // How far the worker has checked a pending display list against
-// BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS.
+// BCM_DISPLAY_LIST_TAKE_FRAMES.
 // NotSeen: The list was given to the scaler and the worker has not run since.
 // Timing: The worker noted the time it first saw the list in PendingSince.
 // FirstSampleLogged: The list stayed untaken too long. The worker logged the
 //                    report with the first register reading and noted the
 //                    time in FirstSampleAt.
 // Reported: The worker logged the second register reading, taken at least
-//           BCM_DISPLAY_SECOND_SAMPLE_DELAY_NS after the first, or the
+//           BCM_DISPLAY_SECOND_SAMPLE_FRAMES after the first, or the
 //           first reading failed. Nothing more is logged for this list.
 enum BcmDisplayPendingCheck {
     BcmDisplayPendingNotSeen = 0,
@@ -229,6 +264,10 @@ enum BcmDisplayFrameWatch {
 // active struct DMAUse tokens must never be copied (ddk/dma.h).
 // FramesSinceStart counts the frame interrupts the worker has taken since
 // OutputStartedAt (monotonic time in ns).
+// ActiveMode is the mode the output was started in, with the signal and the
+// vendor packet it was started with. It is valid while FrameWatch is not Off, and
+// all zero otherwise. A list can be gone while its mode is still on, so the whole
+// description is kept and no index.
 struct BcmDisplayOutputState {
     enum BcmDisplayPendingAction PendingAction;
     int                          ActiveSlotIdx;
@@ -241,6 +280,7 @@ struct BcmDisplayOutputState {
     enum BcmDisplayFrameWatch    FrameWatch;
     uint64_t                     OutputStartedAt;
     uint64_t                     FramesSinceStart;
+    struct BcmDisplayOutputMode  ActiveMode;
     struct DMAUse                SlotUses[2];
 };
 
@@ -248,6 +288,64 @@ struct BcmDisplayOutputState {
 struct BcmDisplayInterruptShared {
     atomic_uint FrameCount;
     atomic_uint Failures;
+};
+
+// The two interrupts of HDMI0 that tell of a monitor. The firmware node names them
+// hpd-connected and hpd-removed. Neither decides anything: each only makes the
+// detection job read the hot plug register.
+enum BcmDisplayHotplugLineSlot {
+    BcmDisplayHotplugLineConnected = 0,
+    BcmDisplayHotplugLineRemoved,
+    BcmDisplayHotplugLineCount
+};
+
+// Whether the interrupts wake the detection job.
+// Missing: At least one line could not be taken, so the job polls. The other line
+//          can still wake it. Also the state after BcmDisplayHotplugLinesDisable,
+//          when there is no job.
+// Taken: Both lines are on, and the job does not poll.
+enum BcmDisplayHotplugLines {
+    BcmDisplayHotplugLinesMissing = 0,
+    BcmDisplayHotplugLinesTaken
+};
+
+// Whether the detection job reads the EDID once more after a read that failed.
+// None: No read failed, or its second read is done.
+// Waiting: The second read is due at SecondReadAt. An interrupt before that starts a
+//          round of its own, which can plan a new second read.
+enum BcmDisplaySecondRead {
+    BcmDisplaySecondReadNone = 0,
+    BcmDisplaySecondReadWaiting
+};
+
+// Memory shared with BcmDisplayHotplugFastInterrupt, one for each line.
+// Deliveries: The interrupts since the last round of the detection job.
+// Failures: The times the handler could not signal the event.
+struct BcmDisplayHotplugShared {
+    atomic_uint Deliveries;
+    atomic_uint Failures;
+};
+
+// What the detection job knows of the hot plug lines and of its rounds. The start
+// and the stop of the platform use it as well, but only while the job does not run,
+// so no lock guards it.
+// Descriptor: The event that both lines signal, or -1.
+// Round: The number of the last round. The detection at the start is round 1.
+// Last: What the last round read. The state is unknown when its read failed. The
+//       kept result can have another state while a second EDID read is due.
+// LastRoundAt: When the last round began, monotonic time in nanoseconds.
+// SecondReadAt: When the second EDID read is due, in the same time. Only valid while
+//               SecondRead is Waiting.
+struct BcmDisplayHotplugWatch {
+    int                            Descriptor;
+    enum BcmDisplayHotplugLines    Lines;
+    DeviceInterrupt_t              Interrupts[BcmDisplayHotplugLineCount];
+    struct BcmDisplayHotplugShared Shared[BcmDisplayHotplugLineCount];
+    uint32_t                       Round;
+    struct BcmDisplayHotplug       Last;
+    uint64_t                       LastRoundAt;
+    enum BcmDisplaySecondRead      SecondRead;
+    uint64_t                       SecondReadAt;
 };
 
 // Mapped register windows owned by the device record.
@@ -405,7 +503,7 @@ struct BcmDisplayRenderSetup {
 //          until the word changes or is woken, or until Deadline.
 // Failed: A futex call failed. The job waits for nothing more until the
 //         unload, and the worker polls held presents every
-//         BCM_DISPLAY_POLL_PERIOD_NS, as it did before the job existed.
+//         BCM_DISPLAY_POLL_FRAMES, as it did before the job existed.
 // Stopping: The unload asked the job to end.
 enum BcmDisplayRenderWaitState {
     BcmDisplayRenderWaitIdle = 0,
@@ -429,10 +527,9 @@ enum BcmDisplayRecordWakeNote {
 // State, Deadline, WakeNote: Guarded by ModuleLock.
 // Source: The render source whose record the job waits on, while Waiting.
 //         The job sets it under ModuleLock. BcmDisplayRenderWaitForget clears
-//         it before the record is released. That call runs on display-common's
-//         executor, which does not always hold ModuleLock. The module has one
-//         execution unit and a job runs until it waits (main.c), so the two
-//         never run at the same time.
+//         it before the record is released. display-common releases records
+//         with ModuleLock held. The setup job releases one without it only
+//         when display-common never had the source, so no wait can be on it.
 // Deadline: The deadline of the wait, monotonic time in nanoseconds.
 struct BcmDisplayRenderWaitJob {
     struct usched_cnd                    Changed;
@@ -442,13 +539,88 @@ struct BcmDisplayRenderWaitJob {
     enum BcmDisplayRecordWakeNote        WakeNote;
 };
 
+// Where the kept modes come from.
+// Fallback: The three modes of EdidGetFallback.
+// Edid: The EDID of the monitor.
+enum BcmDisplayModeList {
+    BcmDisplayModeListFallback = 0,
+    BcmDisplayModeListEdid
+};
+
+// One mode of the kept list. Preferred marks the mode the monitor asks for. A
+// list has at most one, and none when the chip cannot show it.
+struct BcmDisplayOfferedMode {
+    struct BcmDisplayTiming Timing;
+    bool                    Preferred;
+};
+
+// The list number of the fixed mode, which clients get without a detection. Every
+// detection gives its list a higher one.
+#define BCM_DISPLAY_FIXED_LIST_NUMBER 1U
+
+// How one block of an EDID was read, for the log.
+// Reads: How often the block arrived. It is read again when its content is damaged.
+// Transfers: The transfers that took, with the failed ones.
+// Check: What the EDID library says about the content of the last read.
+// LastFailure: The last transfer that failed. It is about this block when Transfers
+//              and Reads differ.
+struct BcmDisplayEdidBlock {
+    uint32_t            Reads;
+    uint32_t            Transfers;
+    enum EdidBlockCheck Check;
+    char                LastFailure[BCM_DISPLAY_EDID_FAILURE_BYTES];
+};
+
+// How an EDID was read (edid_read.c). BcmDisplayEdidLog writes it to the log.
+// ControllerId, ControllerDriver: The I2C controller and the endpoint of its driver.
+// AnnouncedBlocks: The blocks the monitor says it has. 0 when block 0 is not usable.
+// BlockCount: The blocks that arrived, also of a read that failed later.
+struct BcmDisplayEdidReport {
+    uuid_t                     ControllerId;
+    uuid_t                     ControllerDriver;
+    uint32_t                   AnnouncedBlocks;
+    uint32_t                   BlockCount;
+    struct BcmDisplayEdidBlock Blocks[EDID_MAX_BLOCKS];
+};
+
+// What the detection keeps of the monitor (detect.c).
+// Hotplug: The hot plug state and the register word it is from. A later round can
+//          change it alone. The other fields are then those of the last monitor.
+// Blocks, BlockCount: The EDID as it was read, block 0 first. BlockCount is 0
+//                     when no EDID could be read or parsed, and Blocks may then hold
+//                     parts of one.
+// List: Where Modes come from.
+// ListNumber: The number clients name the list by. It is never zero, and no two
+//             lists of one run of the module have the same.
+// Signal: How a monitor with this list is driven.
+// VendorPacket: The monitor takes the HDMI vendor packet, in every mode.
+// Modes, ModeCount: The modes the chip can show, in the order of the EDID
+//                   library. The index of a mode is the one clients use.
+struct BcmDisplayDetection {
+    struct BcmDisplayHotplug     Hotplug;
+    uint32_t                     BlockCount;
+    uint8_t                      Blocks[EDID_MAX_BLOCKS * EDID_BLOCK_BYTES];
+    enum BcmDisplayModeList      List;
+    uint32_t                     ListNumber;
+    enum BcmDisplaySignal        Signal;
+    bool                         VendorPacket;
+    uint32_t                     ModeCount;
+    struct BcmDisplayOfferedMode Modes[EDID_MAX_MODES];
+};
+
 // Module state for the single BCM2711 or BCM2712 display pipeline.
-// ModuleLock: The module lock of main.c. The setup job takes it to report a
-//             render source to display-common, the render wait job to read
-//             the held present, and the cleanup job of the session handles
-//             to end a session.
+// ModuleLock: The module lock of main.c. Every request of the display contract
+//             takes it, and so does the worker. The setup job takes it to
+//             report a render source to display-common, the render wait job to
+//             read the held present, and the cleanup job of the session
+//             handles to end a session. The comment at g_lock in main.c says
+//             how long it can be held.
 // SessionHandles: The handle service of the session handles
 //                 (session_handle/service.h).
+// Detection: The kept result of the detection, guarded by ModuleLock. Only the
+//            detection job changes it. NULL before the first look ended, and when
+//            there was no memory for it or its job could not be queued. Clients
+//            then get the fixed mode.
 struct BcmDisplayDevice {
     PlatformDevice_t*                Nodes[BcmDisplayNodeCount];
     enum BcmDisplaySoC               SoC;
@@ -461,6 +633,7 @@ struct BcmDisplayDevice {
     struct BcmDisplayIoWindows       Io;
     DeviceInterrupt_t                FrameInterrupt;
     struct BcmDisplayInterruptShared InterruptShared;
+    struct BcmDisplayHotplugWatch    Hotplug;
     struct DMAContext*               Dma;
     enum BcmDisplayImageBacking      Backing;
     struct BcmDisplayHw*             Hw;
@@ -473,6 +646,7 @@ struct BcmDisplayDevice {
     struct BcmDisplayRenderSetup     Render;
     struct BcmDisplayRenderWaitJob   RenderWait;
     struct SessionHandleService      SessionHandles;
+    struct BcmDisplayDetection*      Detection;
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -591,6 +765,54 @@ __EXTERN uint32_t
 BcmDisplayInterruptTake(
     _In_ struct BcmDisplayDevice* device);
 
+/**
+ * @brief Fast interrupt handler of both hot plug lines. Adds one to the counter of
+ * its line and signals the hot plug event. Touches no register, no globals, no
+ * library calls and no string literals.
+ */
+__EXTERN irqstatus_t
+BcmDisplayHotplugFastInterrupt(
+    _In_ InterruptFunctionTable_t* table,
+    _In_ void*                     context);
+
+/**
+ * @brief Finds the two hot plug lines of HDMI0 by name in its firmware node,
+ * reserves each and turns it on. Called by the start of the platform, with the node
+ * prepared and Hotplug.Descriptor set. Whatever fails is logged as one warning and
+ * leaves Hotplug.Lines at Missing, so the detection job polls.
+ */
+__EXTERN void
+BcmDisplayHotplugLinesTake(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Turns both hot plug lines off for good. They stay reserved until
+ * BcmDisplayHotplugLinesFree. A failure is logged. Called by the start when there is
+ * no detection job that could look after an interrupt.
+ */
+__EXTERN void
+BcmDisplayHotplugLinesDisable(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Turns the hot plug lines off and gives them back. Called by the stop of
+ * the platform, before DeviceStop of HDMI0 and before the event is closed. Lines
+ * that were not taken are skipped.
+ * @return OS_EOK, or the first error (logged). A later call tries again.
+ */
+__EXTERN oserr_t
+BcmDisplayHotplugLinesFree(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
+ * @brief Takes and resets the interrupt count of one hot plug line and logs any
+ * handler errors. Called by the detection job without a lock.
+ */
+__EXTERN uint32_t
+BcmDisplayHotplugDeliveries(
+    _In_ struct BcmDisplayDevice*       device,
+    _In_ enum BcmDisplayHotplugLineSlot line);
+
 /////////////////////////////////////////////////////////////////////////////
 // platform.c
 
@@ -644,6 +866,24 @@ BcmDisplayServiceStop(
     _In_ struct BcmDisplayDevice* device);
 
 /**
+ * @brief Returns the state of the output for the clients, from the kept result of the
+ * detection. Without one the state is not known. Reads nothing but its argument.
+ */
+__EXTERN enum DisplayOutputState
+BcmDisplayServiceMonitorState(
+    _In_Opt_ const struct BcmDisplayDetection* detection);
+
+/**
+ * @brief Notes that the output is off: ends the scanout use of both list slots,
+ * drops a pending list and clears the active mode. Called after every stop of
+ * the output that succeeded, and after a failed start. Calling it for an output
+ * that is off changes nothing.
+ */
+__EXTERN void
+BcmDisplayServiceOutputOff(
+    _In_ struct BcmDisplayDevice* device);
+
+/**
  * @brief Handles collected frame interrupts, confirms active display list
  * transitions, checks the held presents with the time now
  * (DisplayServiceRenderProgress) and retries deferred display-common
@@ -655,8 +895,18 @@ BcmDisplayServiceStep(
     _In_ uint64_t                 now);
 
 /**
+ * @brief Returns how long a number of frames of the active mode takes, in
+ * nanoseconds, rounded down to whole milliseconds. While the output is off a
+ * frame counts as one at 60 Hz. The module lock must be held.
+ */
+__EXTERN uint64_t
+BcmDisplayServiceFramesNs(
+    _In_ const struct BcmDisplayDevice* device,
+    _In_ uint32_t                       frames);
+
+/**
  * @brief Tells the worker whether it must run again after
- * BCM_DISPLAY_POLL_PERIOD_NS without a wake-up: while the scaler has not
+ * BCM_DISPLAY_POLL_FRAMES without a wake-up: while the scaler has not
  * taken a list, and while display-common holds a present that waits for
  * rendering (DisplayServiceRenderWaiting) and the render wait job does not
  * work (BcmDisplayRenderWaitWorks).
@@ -666,14 +916,143 @@ BcmDisplayServiceNeedsPoll(
     _In_ struct BcmDisplayDevice* device);
 
 /////////////////////////////////////////////////////////////////////////////
+// edid_read.c
+
+/**
+ * @brief Reads the EDID of the monitor on HDMI0 through the driver of its I2C
+ * controller. A failure is logged, with the blocks that arrived. A success logs
+ * nothing, and the caller can log it with BcmDisplayEdidLog. Called on the detection
+ * job without a lock, as it waits for the I2C driver. The head of edid_read.c lists
+ * how long it can take.
+ *
+ * @param device The device, with its HDMI0 node registered.
+ * @param cancellationToken The token of the calling job. The read ends before
+ *                          its next transfer once the job is cancelled.
+ * @param blocks Receives the blocks one after the other. Its content is not
+ *               valid on failure.
+ * @param blockCountOut Receives the number of blocks, at least 1. Unchanged on
+ *                      failure. Later blocks can still be damaged, and EdidParse
+ *                      knows how to use them.
+ * @param reportOut Receives how the EDID was read, for BcmDisplayEdidLog.
+ * @return OS_EOK, or the reason why there is no EDID: OS_EPROTOCOL when the
+ *         monitor or the bus failed or block 0 is damaged, OS_EDEVFAULT when
+ *         the I2C driver failed, OS_ETIMEOUT when the read took too long,
+ *         OS_ECANCELLED when the job was cancelled, OS_ENOENT without an I2C
+ *         controller or with one whose driver has ended, or the error of
+ *         deviced, of the clock or of the shared buffer.
+ */
+__EXTERN oserr_t
+BcmDisplayEdidRead(
+    _In_  const struct BcmDisplayDevice* device,
+    _In_  const void*                    cancellationToken,
+    _Out_ uint8_t                        blocks[EDID_MAX_BLOCKS * EDID_BLOCK_BYTES],
+    _Out_ uint32_t*                      blockCountOut,
+    _Out_ struct BcmDisplayEdidReport*   reportOut);
+
+/**
+ * @brief Logs how an EDID was read: the controller, and the tries and all bytes of
+ * each block that arrived. This takes 9 lines or more for each block.
+ *
+ * @param report The report of BcmDisplayEdidRead.
+ * @param blocks The blocks of that read.
+ */
+__EXTERN void
+BcmDisplayEdidLog(
+    _In_ const struct BcmDisplayEdidReport* report,
+    _In_ const uint8_t                      blocks[EDID_MAX_BLOCKS * EDID_BLOCK_BYTES]);
+
+/////////////////////////////////////////////////////////////////////////////
+// detect.c
+
+/**
+ * @brief Finds out which monitor is connected and which modes to offer, logs
+ * it, and keeps the result in Detection. It reads the hot plug register, so
+ * BcmDisplayPlatformStart must have succeeded. Every failure is logged and
+ * ends in the fallback list. Called on the detection job without a lock. It
+ * takes ModuleLock only to exchange Detection. A cancelled job keeps nothing.
+ * This is the first round of the job. BcmDisplayHotplugRound is every later one. A
+ * monitor that gives no usable EDID gets the fallback list here, as the display waits
+ * for this round. The second read is planned (SecondRead), and a later round makes it.
+ *
+ * It calls the hardware layer (ReadHotplug) without ModuleLock. This is safe
+ * only while Stage is BcmDisplayDeviceDetecting, as nothing else calls that
+ * layer then:
+ * - The start of the platform has ended. It sets the stage as its last step.
+ * - The worker calls BcmDisplayServiceStep only in the stage Serving. The
+ *   render source, render wait and session handle jobs never call the hardware
+ *   layer.
+ * - BcmDisplayPvFastInterrupt can run. It uses its own mapping of the pixel
+ *   valve registers and touches no HDMI register and no state of the layer.
+ *   BcmDisplayHotplugFastInterrupt touches no register at all. OnEvent only wakes
+ *   the worker and this job.
+ * - A further node is ignored, as all three slots are taken. The other handlers
+ *   of the driver contract read the stage or refuse the request. The display
+ *   contract is attached when the service starts, after the detection.
+ * - The unload joins the detection job before it stops the platform and frees
+ *   the hardware layer.
+ * It must not run once the service serves. The worker and the display requests call
+ * the hardware layer then, under ModuleLock, and so does BcmDisplayHotplugRound.
+ *
+ * @param device The device.
+ * @param cancellationToken The token of the calling job.
+ */
+__EXTERN void
+BcmDisplayDetect(
+    _In_ struct BcmDisplayDevice* device,
+    _In_ const void*              cancellationToken);
+
+/**
+ * @brief One round of the detection job after the first (docs/display-hotplug-design.md,
+ * 4.2). Called without a lock while the stage is Serving.
+ * 1. It takes the interrupt counts of both hot plug lines and reads the hot plug
+ *    register.
+ * 2. With a monitor it reads the EDID, when an interrupt came since the last round,
+ *    when the state is not the kept one, or when a second read is due. A read that
+ *    fails for the first time only plans the second one (SecondRead).
+ * 3. When the state or the EDID differs from the kept result, it changes Detection and
+ *    reports it with DisplayServiceOutputChanged, once.
+ * It holds ModuleLock for the register read and for step 3, never during the EDID
+ * read. The round can take as long as that read.
+ * A round logs one line, and the EDID with its modes only when they are new. Without an
+ * interrupt, a change or a second read it logs nothing. A failed read logs its failure.
+ *
+ * @param device The device.
+ * @param cancellationToken The token of the calling job. A cancelled job drops the EDID
+ *                          it read and changes nothing.
+ * @param now The monotonic time in nanoseconds.
+ */
+__EXTERN void
+BcmDisplayHotplugRound(
+    _In_ struct BcmDisplayDevice* device,
+    _In_ const void*              cancellationToken,
+    _In_ uint64_t                 now);
+
+/**
+ * @brief Tells the detection job whether it must look again
+ * BCM_DISPLAY_HOTPLUG_POLL_NS after its last round without a wake-up. It must when a hot
+ * plug line is missing, and never beside two working lines. Called on that job without
+ * a lock.
+ */
+__EXTERN bool
+BcmDisplayHotplugNeedsPoll(
+    _In_ const struct BcmDisplayDevice* device);
+
+/**
+ * @brief Frees the kept result. Called by the unload with ModuleLock held.
+ */
+__EXTERN void
+BcmDisplayDetectionFree(
+    _In_ struct BcmDisplayDevice* device);
+
+/////////////////////////////////////////////////////////////////////////////
 // session_handle.c
 
 /**
  * @brief The session handle calls the module gives display-common
  * (struct DisplaySessionHandleOps), with device as their context. Create
  * and Revoke are SessionHandleCreate and SessionHandleRevoke of
- * session_handle/service.h. Both run on display-common's executor and do
- * not wait.
+ * session_handle/service.h. display-common calls both with ModuleLock held,
+ * and they do not wait.
  */
 __EXTERN struct DisplaySessionHandleOps
 BcmDisplaySessionHandleCalls(
@@ -825,8 +1204,7 @@ BcmDisplayRenderWaitWorks(
  * @brief Called before the record of a render source is released. When the
  * job waits on that record, it forgets the source and the record's word is
  * woken, so the job looks again and never waits on a record that is gone.
- * Runs on display-common's executor and takes no lock (see struct
- * BcmDisplayRenderWaitJob).
+ * It takes no lock (see struct BcmDisplayRenderWaitJob).
  */
 __EXTERN void
 BcmDisplayRenderWaitForget(

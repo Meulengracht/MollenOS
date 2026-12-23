@@ -31,6 +31,7 @@ static struct __DisplayBinding {
     gracht_server_t*       Server;
     struct DisplayService* Service;
     DisplayAuthenticateFn  Authenticate;
+    struct usched_mtx*     Lock;
 } g_binding;
 
 oserr_t
@@ -61,27 +62,45 @@ DisplayAuthenticateVali(
 #endif
 }
 
-// Allows a control session only for a caller that holds the display-control
-// capability. The capabilities come from the kernel through the
-// authentication of the request, never from the message.
+// Allows a session only for a caller that holds the capability. The
+// capabilities come from the kernel through the authentication of the request,
+// never from the message.
+static oserr_t
+__CheckCapability(
+    _In_ const struct DisplayCaller* caller,
+    _In_ Capabilities_t              capability,
+    _In_ const char*                 name)
+{
+    if ((caller->Capabilities & capability) != capability) {
+        WARNING("display: caller %llu has no %s capability, its open is refused",
+                (unsigned long long)caller->Principal, name);
+        return OS_EPERMISSIONS;
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __CheckControlCapability(
     _In_ void*                       context,
     _In_ const struct DisplayCaller* caller)
 {
     (void)context;
+    return __CheckCapability(caller, CAPABILITY_DISPLAY_CONTROL, "display-control");
+}
 
-    if ((caller->Capabilities & CAPABILITY_DISPLAY_CONTROL) != CAPABILITY_DISPLAY_CONTROL) {
-        WARNING("display: caller %llu has no display-control capability, control session refused",
-                (unsigned long long)caller->Principal);
-        return OS_EPERMISSIONS;
-    }
-    return OS_EOK;
+static oserr_t
+__CheckConsoleCapability(
+    _In_ void*                       context,
+    _In_ const struct DisplayCaller* caller)
+{
+    (void)context;
+    return __CheckCapability(caller, CAPABILITY_DISPLAY_CONSOLE, "display-console");
 }
 
 static const struct DisplayControlCheck g_capabilityControl = {
-    .Check   = __CheckControlCapability,
-    .Context = NULL
+    .Check        = __CheckControlCapability,
+    .CheckConsole = __CheckConsoleCapability,
+    .Context      = NULL
 };
 
 const struct DisplayControlCheck*
@@ -196,14 +215,15 @@ oserr_t
 DisplayProtocolAttach(
     _In_ gracht_server_t*       server,
     _In_ struct DisplayService* service,
-    _In_ DisplayAuthenticateFn  authenticate)
+    _In_ DisplayAuthenticateFn  authenticate,
+    _In_ struct usched_mtx*     lock)
 {
     int result;
 
     if (g_binding.Server != NULL) {
         return OS_EBUSY;
     }
-    if (authenticate == NULL) {
+    if (authenticate == NULL || lock == NULL) {
         return OS_EINVALPARAMS;
     }
     result = gracht_server_register_protocol(server, &ctt_display_server_protocol);
@@ -214,6 +234,7 @@ DisplayProtocolAttach(
     g_binding.Server = server;
     g_binding.Service = service;
     g_binding.Authenticate = authenticate;
+    g_binding.Lock = lock;
     return OS_EOK;
 }
 
@@ -233,23 +254,32 @@ void
 DisplayProtocolDisconnected(
     _In_ gracht_conn_t client)
 {
-    oserr_t status;
+    struct usched_mtx* lock = g_binding.Lock;
+    oserr_t            status = OS_EOK;
 
-    if (g_binding.Service == NULL) {
+    if (lock == NULL) {
         return;
     }
 
     // A session that could not turn its outputs off stays closing. The
-    // module retries it through DisplayServiceCollect.
-    status = DisplayServiceDisconnect(g_binding.Service, (uint64_t)client);
+    // module retries it through DisplayServiceCollect. A detach while this
+    // waited for the lock leaves no service.
+    usched_mtx_lock(lock);
+    if (g_binding.Service != NULL) {
+        status = DisplayServiceDisconnect(g_binding.Service, (uint64_t)client);
+    }
+    usched_mtx_unlock(lock);
     if (status != OS_EOK) {
         ERROR("display: ending the sessions of connection %llu failed: %u",
               (unsigned long long)client, status);
     }
 }
 
-oserr_t
-DisplayRequestBegin(
+/**
+ * @brief The checks of DisplayRequestBegin, with the module lock held.
+ */
+static oserr_t
+__CheckRequest(
     _In_  const struct gracht_message* message,
     _Out_ struct DisplayRequest*       requestOut)
 {
@@ -269,4 +299,35 @@ DisplayRequestBegin(
     requestOut->Service = g_binding.Service;
     requestOut->Caller = caller;
     return OS_EOK;
+}
+
+oserr_t
+DisplayRequestBegin(
+    _In_  const struct gracht_message* message,
+    _Out_ struct DisplayRequest*       requestOut)
+{
+    struct usched_mtx* lock = g_binding.Lock;
+    oserr_t            status;
+
+    if (lock == NULL) {
+        return OS_EPERMISSIONS;
+    }
+
+    // The checks come after the wait for the lock. A detach that ran meanwhile
+    // has cleared the binding, and its service may be gone.
+    usched_mtx_lock(lock);
+    status = __CheckRequest(message, requestOut);
+    if (status != OS_EOK) {
+        usched_mtx_unlock(lock);
+        return status;
+    }
+    requestOut->Lock = lock;
+    return OS_EOK;
+}
+
+void
+DisplayRequestEnd(
+    _In_ const struct DisplayRequest* request)
+{
+    usched_mtx_unlock(request->Lock);
 }

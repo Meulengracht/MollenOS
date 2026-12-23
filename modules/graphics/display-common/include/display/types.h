@@ -61,6 +61,17 @@
 // Flag bit 0 of open: the session may change what the outputs show.
 #define DISPLAY_OPEN_CONTROL 1U
 
+// Flag bit 1 of open: the session is the console. Its picture is shown while no
+// control session shows one. The two flags cannot be used together.
+#define DISPLAY_OPEN_CONSOLE 2U
+
+// Images the console session can have: the one it shows, and a new one of
+// another size while the old one is still on the screen.
+#define DISPLAY_CONSOLE_IMAGES 2U
+
+// Bit 0 of DisplayMode.Flags: the monitor prefers this mode.
+#define DISPLAY_MODE_PREFERRED 1U
+
 // Both formats of version 1 have 4 bytes for each pixel.
 #define DISPLAY_BYTES_PER_PIXEL 4U
 
@@ -151,13 +162,21 @@ struct DisplayDeviceInfo {
     uint32_t                StrideAlignment;
 };
 
-/** One output. Modes have the indexes 0 to ModeCount - 1. */
+/**
+ * One output. Modes have the indexes 0 to ModeCount - 1.
+ * ListNumber: The number of the list of modes. The backend gives every new list
+ *             another number, and never zero.
+ */
 struct DisplayOutputInfo {
     enum DisplayOutputState State;
     uint32_t                ModeCount;
+    uint32_t                ListNumber;
 };
 
-/** One mode of an output. RefreshRate is in millihertz. Flags is zero. */
+/**
+ * One mode of an output. RefreshRate is in millihertz. Flags is zero or
+ * DISPLAY_MODE_PREFERRED.
+ */
 struct DisplayMode {
     uint32_t Width;
     uint32_t Height;
@@ -180,12 +199,14 @@ struct DisplayImageDescription {
 };
 
 /**
- * What an output should show. For DisplayStateOff, Mode and Image are zero.
- * For DisplayStateImage, Mode is an index into the modes of the output.
+ * What an output should show. For DisplayStateOff, Mode, ListNumber and Image
+ * are zero. For DisplayStateImage, Mode is an index into the modes of the
+ * output, and ListNumber is the number of the list the index belongs to.
  */
 struct DisplayState {
     enum DisplayStateKind   Kind;
     uint32_t                Mode;
+    uint32_t                ListNumber;
     struct DisplayObjectRef Image;
 };
 

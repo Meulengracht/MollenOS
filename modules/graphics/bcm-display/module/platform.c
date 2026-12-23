@@ -16,7 +16,8 @@
  *
  * bcm-display platform bring-up and teardown: node matching, DevicePrepare,
  * register mapping, scaler probe, DMA context setup, interrupt registration,
- * syslog inhibit, firmware display handover and platform callbacks.
+ * hot plug lines, syslog inhibit, firmware display handover and platform
+ * callbacks.
  */
 
 #include <ddk/devices/clock.h>
@@ -616,6 +617,12 @@ __RunStartSteps(
     }
     device->StartStep = BcmDisplayStartInterruptsEnabled;
 
+    // This step cannot fail. Without the lines the detection job polls. They are
+    // on before the job reads the hot plug register for the first time, so a
+    // cable that moves after that read is noticed.
+    BcmDisplayHotplugLinesTake(device);
+    device->StartStep = BcmDisplayStartHotplugLines;
+
     status = device->Hw->Ops->DisableBootPipeline(device->Hw);
     if (status != OS_EOK) {
         ERROR("bcm-display %u: DisableBootPipeline failed: %u", hvsId, status);
@@ -662,12 +669,17 @@ __UndoStep(
     switch (step) {
         case BcmDisplayStartHardwareInit:
             // Stops the scaler channel, the pixel valve and the HDMI PHY,
-            // also after a failed start left the output Starting.
+            // also after an earlier stop failed.
             status = device->Hw->Ops->DisableOutput(device->Hw);
             if (status != OS_EOK) {
                 ERROR("bcm-display: DisableOutput during stop failed: %u", status);
+                return status;
             }
-            return status;
+            BcmDisplayServiceOutputOff(device);
+            return OS_EOK;
+
+        case BcmDisplayStartHotplugLines:
+            return BcmDisplayHotplugLinesFree(device);
 
         case BcmDisplayStartInterruptsEnabled:
             // BcmDisplayInterruptDestroy, the undo of InterruptsReserved,

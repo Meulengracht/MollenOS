@@ -20,8 +20,8 @@
  * - HDMI0 encoder, HD, DVP, CSC, RM and VC6 PHY blocks
  *
  * The offsets of the state dump registers (the frame count and line fields
- * of the channel status, PV0_STAT and HDMI6_RM_CONTROL) come from Linux
- * rpi-6.12.y drivers/gpu/drm/vc4/vc4_regs.h and vc4_hdmi_regs.h
+ * of the channel status, PV0_STAT and HDMI6_RM_CONTROL) and HDMI6_HOTPLUG come
+ * from Linux rpi-6.12.y drivers/gpu/drm/vc4/vc4_regs.h and vc4_hdmi_regs.h
  * (vc6_hdmi_hdmi0_fields).
  */
 
@@ -185,6 +185,9 @@
 #define HDMI6_RAM_PACKET_ENABLE        (1U << 16)
 #define HDMI6_RAM_PACKET_STATUS        0x0CCU
 
+#define HDMI6_HOTPLUG                  0x1C8U
+#define HDMI6_HOTPLUG_CONNECTED        (1U << 0)
+
 #define HDMI6_SCHEDULER_CONTROL        0x0E8U
 #define HDMI6_SCHED_MANUAL_FORMAT      (1U << 15)
 #define HDMI6_SCHED_IGNORE_VSYNC_PRED  (1U << 5)
@@ -270,6 +273,26 @@
 #define HDMI6_PHY_PLL_MISC_8           0x080U
 #define HDMI6_PHY_PLL_RESET_CTL        0x190U
 #define HDMI6_PHY_PLL_POWERUP_CTL      0x194U
+
+// Fields of the control word of one output lane (CTL_0 to CTL_2 and CTL_CK).
+#define HDMI6_PHY_LANE_EXT_CURRENT_CTL_SHIFT            28U
+#define HDMI6_PHY_LANE_FFE_ENABLE_SHIFT                 27U
+#define HDMI6_PHY_LANE_SLEW_RATE_CTL_SHIFT              26U
+#define HDMI6_PHY_LANE_FFE_POST_TAP_EN_SHIFT            25U
+#define HDMI6_PHY_LANE_LDMOS_BIAS_CTL_SHIFT             23U
+#define HDMI6_PHY_LANE_COM_MODE_LDMOS_EN_SHIFT          22U
+#define HDMI6_PHY_LANE_EDGE_SEL_SHIFT                   21U
+#define HDMI6_PHY_LANE_EXT_CURRENT_SRC_HS_EN_SHIFT      20U
+#define HDMI6_PHY_LANE_TERM_CTL_SHIFT                   18U
+#define HDMI6_PHY_LANE_EXT_CURRENT_SRC_EN_SHIFT         17U
+#define HDMI6_PHY_LANE_INT_CURRENT_SRC_EN_SHIFT         16U
+#define HDMI6_PHY_LANE_INT_CURRENT_CTL_SHIFT            12U
+#define HDMI6_PHY_LANE_INT_CURRENT_SRC_HS_EN_SHIFT      11U
+#define HDMI6_PHY_LANE_MAIN_TAP_CURRENT_SELECT_SHIFT    8U
+#define HDMI6_PHY_LANE_POST_TAP_CURRENT_SELECT_SHIFT    5U
+#define HDMI6_PHY_LANE_SLEW_CTL_SLOW_LOADING_SHIFT      3U
+#define HDMI6_PHY_LANE_SLEW_CTL_SLOW_DRIVING_SHIFT      1U
+#define HDMI6_PHY_LANE_FFE_PRE_TAP_EN_SHIFT             0U
 
 #define HDMI6_PHY_POWERUP_BG           (1U << 8)
 #define HDMI6_PHY_POWERUP_LDO          (1U << 7)

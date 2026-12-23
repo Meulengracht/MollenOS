@@ -118,7 +118,7 @@ DisplayServiceCreate(
     uint32_t               i;
 
     if (!__ValidInfo(info) || !__ValidBackend(backend) || control->Check == NULL ||
-        !__ValidSessionHandles(handles) || !__ValidEvents(events)) {
+        control->CheckConsole == NULL || !__ValidSessionHandles(handles) || !__ValidEvents(events)) {
         ERROR("display: the service was given invalid limits or callbacks");
         return OS_EINVALPARAMS;
     }
@@ -187,6 +187,15 @@ DisplayServiceCollect(
             continue;
         }
         status = DisplayCollectImages(service, session);
+        if (status != OS_EOK && firstError == OS_EOK) {
+            firstError = status;
+        }
+    }
+
+    // A console state that came while a list of its output waited is given now,
+    // when the hardware took that list.
+    for (i = 0; i < service->Info.OutputCount; i++) {
+        status = DisplayConsoleShow(service, i);
         if (status != OS_EOK && firstError == OS_EOK) {
             firstError = status;
         }

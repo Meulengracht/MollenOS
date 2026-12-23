@@ -13,7 +13,9 @@ sections 6, 8 and 12 (mechanisms N5 and N6). The wait on rendering is in
 (mechanisms R4 to R7). The session handle, which ends the session of a client
 that is gone, is in
 [the session end design](../../../docs/display-session-end-design.md)
-(mechanisms E2 and E3).
+(mechanisms E2 and E3). The console session is in
+[the console design](../../../docs/display-console-design.md) (mechanisms C1
+to C4).
 
 It is the display side of the split the graphics modules use: a common part
 with no hardware (this library, like `modules/graphics/common`), hardware
@@ -29,17 +31,26 @@ libraries, and a module that links them.
 | `include/display/protocol.h` | Attaching the contract to a Gracht server, the disconnect callback and the Vali authentication. |
 | `private.h` | The tables of sessions, images and outputs. |
 | `service.c` | Creating and destroying the service, disconnects, closed session handles, and retrying work that failed. |
-| `session.c` | Opening, finding and closing sessions, the one control session, and the session handle of each session. |
+| `session.c` | Opening, finding and closing sessions, the one control session, the one console session, and the session handle of each session. |
 | `image.c` | Creating, sharing and releasing images, the checks of an image description, and the count of lists that show an image. |
 | `state.c` | Output and mode queries, `check_state`, `apply_state`, `present`, the lists of each output (held presents included), and the reports of the backend. |
+| `console.c` | The state that the console session stores for each output, and the rule of when it is on the screen. |
 | `render.c` | `attach_render_source`, `present_rendered`, and the reports that finish them: the module's report of an attach, and the worker's check of held presents. |
-| `protocol.c` | The binding to the server, authentication, the capability control check and the event senders. |
-| `requests.c` | The Gracht handlers. They copy the wire values and call the service. |
+| `protocol.c` | The binding to the server, the module lock around each request, authentication, the capability checks and the event senders. |
+| `requests.c` | The Gracht handlers. They copy the wire values and call the service with the module lock held. |
 
 ## How a module uses it
 
-All calls must come from one serialized executor, the module's event loop.
-display-common takes no lock.
+Every call is made with the module lock held. The requests of the contract take it
+themselves, before they reach the service, and release it before they answer
+(`DisplayRequestBegin` and `DisplayRequestEnd` in `protocol.c`). The module takes it
+around its own calls. So nothing else runs in the service or in the backend while a
+request does, also while a backend call sleeps, as a mode switch does. A request that
+waited for the lock while the module detached the contract is refused.
+
+The events are sent with the lock held, so the lists and the images do not change during
+the send. A send never waits for the client. When the client's ring is full, the runtime
+keeps the event and sends it later, so the other display requests are not held up.
 
 1. Fill a `struct DisplayDeviceInfo` with the device's identity and limits.
    `Formats` holds a bit for each format the scaler reads
@@ -48,21 +59,21 @@ display-common takes no lock.
 2. Create the service with `DisplayServiceCreate`, giving it the backend,
    the control check (`DisplayCapabilityControlCheck()`), the session handle
    calls and `DisplayProtocolEvents()`.
-3. Attach the contract with `DisplayProtocolAttach` and
-   `DisplayAuthenticateVali`, and set `DisplayProtocolDisconnected` as the
-   server's disconnect callback.
+3. Attach the contract with `DisplayProtocolAttach`, `DisplayAuthenticateVali`
+   and the module lock, and set `DisplayProtocolDisconnected` as the server's
+   disconnect callback.
 4. When the hardware takes a list (the frame interrupt), call
    `DisplayServiceListTaken` with the list's sequence and the frame time.
-   When a monitor is plugged in or out, call `DisplayServiceOutputChanged`.
+   When a monitor is plugged in or out, or the list of modes of an output changed,
+   call `DisplayServiceOutputChanged`.
 5. A module with render source calls also calls
    `DisplayServiceRenderProgress` with the monotonic time from its worker,
    before `DisplayServiceCollect`. When `PresentHeld` is called, it wakes
    the worker. While `DisplayServiceRenderWaiting` answers true, the worker
    keeps a timer and calls it again. When an attach that `Attach` started
-   has ended, it calls `DisplayServiceRenderSourceDone` on the executor.
+   has ended, it calls `DisplayServiceRenderSourceDone`.
 6. When the kernel reports the resource ID of a closed session handle
-   (`OSHandleReadCleanup`), call `DisplayServiceSessionHandleClosed` with it
-   on the executor.
+   (`OSHandleReadCleanup`), call `DisplayServiceSessionHandleClosed` with it.
 7. After backend progress, call `DisplayServiceCollect` to retry work that
    failed before.
 8. At the end, `DisplayProtocolDetach`, then `DisplayServiceDestroy` until it
@@ -73,7 +84,9 @@ display-common takes no lock.
 `struct DisplayBackendOps` in `backend.h` has eight calls:
 
 - `DescribeOutput` and `DescribeMode` answer from the backend's own state.
-  They never touch the hardware, because `check_state` uses them.
+  They never touch the hardware, because `check_state` uses them. The backend
+  gives every list of modes a number that is not zero, and a new list gets
+  another one.
 - `CreateImage` makes storage the scaler can read, of at least the size
   display-common asks for, and a grant token for it that only the caller
   may attach. `DestroyImage` revokes the token and frees the storage.
@@ -86,7 +99,9 @@ display-common takes no lock.
   display-common keeps the token and asks for at most one per image.
 - `Apply` gives the hardware a new list for an output: a mode and one image,
   or nothing to turn the output off. `Present` gives a new list that shows
-  another image in the mode the output has.
+  another image in the mode the output has. An `Apply` with another mode than
+  the output has stops the output and starts it again. When the start fails, the
+  backend calls `DisplayServiceOutputStopped` and then answers with the error.
 
 Each list has a sequence number, which grows by one for each list of an
 output. The backend reports the sequence of the list the hardware took.
@@ -100,7 +115,7 @@ all four:
 - `Attach` records that an image should get a render source: the progress
   record of the graphics session that imported the image's shared token. It
   gets the image's key, the graphics device and the shared token, and must
-  not wait. The module does the work that waits outside the executor (find
+  not wait. The module does the work that waits without the module lock (find
   the graphics driver, `open_progress`, attach and map the record) and then
   reports the result with `DisplayServiceRenderSourceDone`.
 - `Read` gives the current values of a source: the change count, the state,
@@ -115,16 +130,18 @@ all four:
   must not wait. bcm-display added it in stage 4 of the render wait design.
 
 The control check (`struct DisplayControlCheck`) decides who may open a
-control session. The module supplies it. Its answer is the answer to
-`open`. display-common has one ready check, `DisplayCapabilityControlCheck`
-(mechanism N8). It allows a caller that holds the manifest capability
-`display-control` (`CAPABILITY_DISPLAY_CONTROL`) and answers
-`OS_EPERMISSIONS` to any other caller. `DisplayAuthenticateVali` puts the
+control session (`Check`) and the console session (`CheckConsole`). The module
+supplies both. The answer is the answer to `open`. display-common has them ready
+in `DisplayCapabilityControlCheck` (mechanisms N8 and C1). A control session
+needs the manifest capability `display-control` (`CAPABILITY_DISPLAY_CONTROL`),
+and the console session needs `display-console` (`CAPABILITY_DISPLAY_CONSOLE`).
+Neither one stands in for the other, and a caller without the right one gets
+`OS_EPERMISSIONS`. `DisplayAuthenticateVali` puts the
 capabilities the kernel reported for the sender into
 `DisplayCaller.Capabilities`. The check trusts that field, so a module that
 uses the check must also authenticate with `DisplayAuthenticateVali`. The
-manifest of the display board test (`testing/target/displaytest`) gives the
-capability.
+manifest of the display board test (`testing/target/displaytest`) gives
+`display-control`. No manifest gives `display-console` yet.
 
 ## The session handle
 
@@ -169,10 +186,55 @@ The rules:
   closed its session before its handle is the normal case, and so is the ID
   of a token that `close` revoked before the client imported it.
 
+## The console session
+
+A session opened with flag bit 1 is the console session. Its picture is on the
+screen while no control session decides what the output shows. It is made for the
+system log. Nothing in the system opens it yet.
+
+- One console session can exist, next to the control session. The two flags
+  together are refused with `OS_ENOTSUPPORTED`.
+- It may call `get_output`, `get_mode`, `create_image`, `release_image`,
+  `apply_state` and `close`. Every other call answers `OS_EPERMISSIONS`. It can
+  have two images (`DISPLAY_CONSOLE_IMAGES`).
+- Its `apply_state` is checked like any other and then stored for the output: the
+  mode, the number of the list of modes, and the image. The answer is `OS_EOK`
+  whether the state is shown now or later.
+- The rule is in one function, `DisplayConsoleIsDue`: a state is stored that is not
+  on the output, its session is open, and no control session decides what the
+  output shows. A control session decides from its first `apply_state` on, until
+  it ends (`ControlledBy` of the output). An output it turned off stays off.
+- `DisplayConsoleShow` gives the list of a state that is due, through `Apply`. It
+  runs when the state is stored, when a session ends, and in
+  `DisplayServiceCollect`. While a list of the output is not taken yet, the state
+  waits for the next collect.
+- When the control session ends with a picture on the screen, the list of the
+  console takes the place of the list that turns the output off. In the same mode
+  the output is not stopped.
+- The list of the console is a list of the console session with an image of that
+  session. So `presented`, `released` and the use counts work as for every list.
+- A state from an older list of modes is dropped when it would be shown, with a
+  notice in the log. What is on the screen stays. The console session applies a new
+  state after `output_changed`.
+- A failed start of a control session's mode stops the output and leaves it off.
+  The client got the error and may apply again, so that session decides about the
+  output from then on, and the console returns when it ends.
+- An error in the console session's own `apply_state` is its answer, and the state
+  is not stored. The one before stays when the output still shows it, and is
+  dropped when the output stopped.
+- An error after the answer, when a control session ended, is logged. The output
+  is off then. The state is tried again when the next control session ends, or when
+  the console session applies a state. The worker does not repeat it, as a start
+  that fails can hold the module lock for seconds.
+- A state of the console session for OFF drops the stored state. It turns the
+  output off only when that shows the console. The end of the session, and the
+  release of the image, drop the state too.
+
 ## Rules display-common keeps
 
-- At most one control session. A session without control may call
-  `get_output`, `get_mode` and `close`, and nothing else.
+- At most one control session. A read-only session may call
+  `get_output`, `get_mode` and `close`, and nothing else. The console session is
+  described above.
 - Sessions and images are named by a slot and a generation. A slot that is
   used again gets a new generation, so an old reference never names a new
   object. Repeated creates and presents with the same ID return the first
@@ -183,6 +245,14 @@ The rules:
   height within the storage. To be shown, it must also have the size of the
   mode.
 - `check_state` makes no backend call that reaches the hardware.
+- A state names the list its mode index belongs to (`ListNumber`). A state with
+  another number than the output has is refused with `OS_ENOENT`, for sessions of
+  every version. A state that turns the output off has the number 0.
+- An output that the backend reports as stopped has no list any more. Its images
+  are released, no list is pending, and a present is refused until the next
+  `apply_state`.
+- `present` and `present_rendered` are refused with `OS_EINVALPARAMS` unless the
+  newest list of the output shows an image of the same session.
 - One list from a client at a time on an output. While the hardware has not
   taken it, `apply_state` and `present` answer `OS_EBUSY`.
 - `presented` is sent when the backend reports that the hardware took the
@@ -193,7 +263,8 @@ The rules:
   the client closed its session or went away. The storage is freed exactly
   once.
 - When the control session ends, every output that shows one of its images
-  gets a list that turns it off. If the backend refuses that list, the
+  gets the list of the console, or a list that turns it off when no console state
+  can be shown. If the backend refuses that list, the
   session stays closing and keeps control. Another `close`, or
   `DisplayServiceCollect` after a disconnect, tries again.
 - A session that ended while scanout still reads its images keeps its slot
@@ -281,5 +352,7 @@ backend, and call the service through the generated client code over
 sockets. `display-renders` covers the wait on rendering with a fake render
 source in the test backend. `display-handles` covers the session handle with
 the fake handles of `handles.c`, which answer as the kernel's handle service
-does. BUILDING.md describes the runs under "Display contract and
+does. `display-console` covers the console session next to a control session, and
+`display-no-console` compares a run without one with a trace that was recorded
+before the console session existed. BUILDING.md describes the runs under "Display contract and
 display-common" and "Display session handles".

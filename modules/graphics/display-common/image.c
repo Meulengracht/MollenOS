@@ -172,14 +172,30 @@ __RepeatCreate(
     return OS_ENOENT;
 }
 
+/**
+ * @brief The number of images a session can have. The console session gets
+ * DISPLAY_CONSOLE_IMAGES, or less when the device has less for every session.
+ */
+static uint32_t
+__ImageLimit(
+    _In_ const struct DisplayService*     service,
+    _In_ const struct DisplaySessionSlot* session)
+{
+    if (session->Access == DisplaySessionConsole && service->Info.MaxImagesPerSession > DISPLAY_CONSOLE_IMAGES) {
+        return DISPLAY_CONSOLE_IMAGES;
+    }
+    return service->Info.MaxImagesPerSession;
+}
+
 static struct DisplayImageSlot*
 __FindFreeImage(
     _In_ struct DisplayService*     service,
     _In_ struct DisplaySessionSlot* session)
 {
+    uint32_t limit = __ImageLimit(service, session);
     uint32_t i;
 
-    for (i = 0; i < service->Info.MaxImagesPerSession; i++) {
+    for (i = 0; i < limit; i++) {
         if (session->Images[i].State == DisplayImageFree) {
             return &session->Images[i];
         }
@@ -284,7 +300,7 @@ DisplayImageCreate(
     uint64_t                   bytes;
     oserr_t                    status;
 
-    status = DisplayFindControlSession(service, caller, sessionRef, &session);
+    status = DisplayFindImageSession(service, caller, sessionRef, &session);
     if (status != OS_EOK) {
         return status;
     }
@@ -365,6 +381,9 @@ DisplayReleaseImageSlot(
 
     image->State = DisplayImageReleased;
 
+    // The storage can be freed below, so no console state may name the image.
+    DisplayConsoleForgetImage(service, image);
+
     // The shared token goes at once, also while scanout still reads the
     // image, so the graphics service cannot attach a released image. A
     // failure is logged by __UnshareImage with the image and the session.
@@ -396,7 +415,7 @@ DisplayImageRelease(
     struct DisplayImageSlot*   image;
     oserr_t                    status;
 
-    status = DisplayFindControlSession(service, caller, sessionRef, &session);
+    status = DisplayFindImageSession(service, caller, sessionRef, &session);
     if (status != OS_EOK) {
         return status;
     }

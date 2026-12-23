@@ -1,5 +1,6 @@
 add_subdirectory(common)
 add_subdirectory(display-common)
+add_subdirectory(edid)
 add_subdirectory(session-handle)
 add_subdirectory(shm)
 

@@ -499,14 +499,32 @@ lock or condition, sleeps, or waits for a reply from another process.
 
 A graphics request never waits inside the core, the extension or the library.
 The SHM and DMA calls they make and the syslog write are system calls that
-return at once, and they call no other service. Sending the reply does not
-switch jobs either. On the Vali link `gracht_server_respond` goes through
-`vali_link_send_client`, `gracht_vali_send` and `ipsend` to the IPC send
-system call. When the client's IPC buffer is full, that call waits in the
-kernel. `ipsend` and `IPCContextSend` never hand that wait to usched (they do
-not call `__SyscallAwaitFork`), so no other job of the module runs until the
-send returns. The module sets no send timeout, so a client that never empties
-its buffer holds the whole module there.
+return at once, and they call no other service.
+
+Sending a reply or an event never waits and does not switch jobs. On the Vali
+link `gracht_server_respond` goes through `vali_link_send_client` to
+`gracht_vali_send`. When the IPC buffer of the client is full, the runtime
+copies the message into a queue for that client, and the send returns. A job of
+the runtime sends the message when there is room. The graphics code does not
+depend on this. No state may be kept across a send:
+
+- A request handler sends its reply after its last use of the core. What it
+  needs for the reply is in its own local variables.
+- The late reply of a wait is sent from a copy of the request, after the wait
+  entry and the place of the request are free (`__AnswerKept` in
+  `modules/graphics/common/wait_replies.c`). If another job ran during the send,
+  a new wait could use both.
+- Detach refuses new requests before it sends its replies
+  (`GraphicsProtocolDetach`).
+
+`graphics-protocol-waits` in `testing/graphics` runs another job's work in the
+middle of these sends.
+
+A client that never empties its buffer holds nobody up. The worker sends late
+replies with the module lock held, and it goes on at once. The runtime keeps at
+most 48 KiB of replies and 32 KiB of events for one client. A reply beyond that
+is not kept. The send returns an error, and the client gets an error event for
+its request instead.
 
 The worker waits inside the library in one place: the power cycle, while
 deviced answers. Request jobs run then. The library allows it. While it

@@ -32,6 +32,7 @@ and [the roadmap](../../docs/graphics-roadmap.md).
 | `common/wait.c` | Wait table: registration, deadlines, early ends and handing over answers. |
 | `common/progress_record.c` | Progress records of importing sessions and `open_progress`. |
 | `session-handle/service.c` | The kernel handle service behind the session handles, used by the V3D and the bcm-display module: cleanup queue, registration, cleanup job, and making a handle and revoking its token. |
+| `edid/` | Reads the EDID of a monitor into a list of modes, for the display drivers. No hardware code. See [its README](edid/README.md). |
 | `common/protocol.c`, `requests*.c` | Gracht authentication, conversions and common replies. |
 | `common/wait_replies.c` | Wait requests kept for a late reply, and sending those replies. |
 | `common/include/graphics/execution.h` | Storage, job and GPU memory callbacks; proposed recovery interface. |
@@ -66,6 +67,9 @@ The test protocol is built and registered only by the host harness.
    Attach also allocates the storage for kept wait requests.
 4. Run requests, disconnects, progress and collection on one serialized executor.
    Callbacks must not reenter the core or wait for another request on that executor.
+   The send of a reply does not wait for the client on Vali, and no other request
+   runs meanwhile. The protocol layer does not depend on that and keeps no state
+   across a send.
 5. Call `GraphicsProtocolProgress(server, now)` on backend events and on a
    timer, independently of clients. `now` is the current monotonic time in
    nanoseconds (see "Waits"). One call advances the core and sends the replies
@@ -618,8 +622,10 @@ is a wait index:
    closed session handle and detach can end waits. After each of them, `GraphicsWaitRepliesAnswer` goes
    over the kept requests and calls `GraphicsWaitTake` for each index. That
    call hands over the answer of a finished wait and frees the core's entry in
-   one step. The protocol layer then sends the reply, unless the core marked
-   it as one without a reply, and frees the place.
+   one step. The protocol layer then copies the request, frees the place and
+   sends the reply from the copy. A reply that the core marked as not to be
+   sent only frees the place. The send comes last because it can let other
+   requests run, and one of them can get the same index.
 
 The core decides when and with what answer. The protocol layer only stores
 bytes and sends. Each answer is handed over exactly once, and each place is

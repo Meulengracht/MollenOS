@@ -65,7 +65,9 @@ A mode with an HDMI video code is announced in another way than the rest: its
 number goes in the HDMI vendor packet, and the AVI packet has 0 as its video
 code. The mode has the number in `HdmiVideoCode`. A monitor whose vendor block has
 the part with these codes takes them for all four modes, so each of the four gets
-its number, however the monitor named it. Linux does the same.
+its number, however the monitor named it. Linux does the same. `HdmiVideoPart` of
+the monitor says whether the block has that part. An output sends such a monitor the
+HDMI vendor packet in every mode.
 
 ## Rules to keep
 

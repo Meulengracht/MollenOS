@@ -14,11 +14,12 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * BCM2711 HDMI0 encoder, VC5 PHY, CSC, timings, AVI InfoFrame and FIFO
- * recenter routines for the fixed 1920x1080 @ 60 Hz RGB mode.
+ * BCM2711 HDMI0 encoder, VC5 PHY, CSC, timings, HDMI packets and FIFO
+ * recenter routines for progressive RGB modes.
  */
 
 #include <bcm_display/hardware.h>
+#include <stdio.h>
 #include <string.h>
 #include "registers.h"
 
@@ -36,11 +37,35 @@ __Failed(
     return BcmDisplayStepFailed(hw, "HDMI0", step, status);
 }
 
+/**
+ * Settings of one output lane.
+ * Preemphasis, MainDriver: Strength of the driver (HDMI5_PHY_CTL_0).
+ * ResSel: Selected resistor (HDMI5_PHY_CTL_1).
+ * TermResSel: Selected termination resistor (HDMI5_PHY_CTL_2).
+ */
 struct __Vc5LaneTuning {
     uint8_t Preemphasis;
     uint8_t MainDriver;
     uint8_t ResSel;
     uint8_t TermResSel;
+};
+
+/** Lane settings for every clock above the row before, up to MaxHz. */
+struct __Vc5LaneRow {
+    uint64_t               MaxHz;
+    struct __Vc5LaneTuning Data;
+    struct __Vc5LaneTuning Clock;
+};
+
+// The rows of Linux (vc5_hdmi_phy_settings) up to 340 MHz, where HDMI starts to
+// need scrambling. Linux gives the three data lanes the same values in each of
+// these rows. Only the row up to 165 MHz has run on a board, at 148.5 MHz.
+static const struct __Vc5LaneRow g_laneRows[] = {
+    { 50000000ULL,  { 0x0U, 0x0AU, 0x12U, 0x0U }, { 0x0U, 0x0AU, 0x18U, 0x0U } },
+    { 75000000ULL,  { 0x0U, 0x09U, 0x12U, 0x0U }, { 0x0U, 0x0CU, 0x18U, 0x3U } },
+    { 165000000ULL, { 0x0U, 0x09U, 0x12U, 0x0U }, { 0x0U, 0x0CU, 0x18U, 0x3U } },
+    { 250000000ULL, { 0x0U, 0x0FU, 0x12U, 0x1U }, { 0x0U, 0x0CU, 0x18U, 0x3U } },
+    { 340000000ULL, { 0x2U, 0x0DU, 0x12U, 0x1U }, { 0x0U, 0x0CU, 0x18U, 0xFU } }
 };
 
 static uint64_t
@@ -94,22 +119,17 @@ __CalcVcoGain(
     return 0x02U;
 }
 
-static void
-__GetLaneTuning(
-    _In_  uint64_t               tmdsHz,
-    _Out_ struct __Vc5LaneTuning* dataOut,
-    _Out_ struct __Vc5LaneTuning* clkOut)
+// Returns the lane settings for a clock, or NULL when it is above every row.
+static const struct __Vc5LaneRow*
+__FindLaneRow(
+    _In_ uint64_t tmdsHz)
 {
-    if (tmdsHz <= 50000000ULL) {
-        *dataOut = (struct __Vc5LaneTuning) { 0x0U, 0x0AU, 0x12U, 0x0U };
-        *clkOut = (struct __Vc5LaneTuning) { 0x0U, 0x0AU, 0x18U, 0x0U };
-    } else if (tmdsHz <= 165000000ULL) {
-        *dataOut = (struct __Vc5LaneTuning) { 0x0U, 0x09U, 0x12U, 0x0U };
-        *clkOut = (struct __Vc5LaneTuning) { 0x0U, 0x0CU, 0x18U, 0x3U };
-    } else {
-        *dataOut = (struct __Vc5LaneTuning) { 0x0U, 0x0FU, 0x12U, 0x1U };
-        *clkOut = (struct __Vc5LaneTuning) { 0x0U, 0x0CU, 0x18U, 0x3U };
+    for (uint32_t i = 0; i < sizeof(g_laneRows) / sizeof(g_laneRows[0]); i++) {
+        if (tmdsHz <= g_laneRows[i].MaxHz) {
+            return &g_laneRows[i];
+        }
     }
+    return NULL;
 }
 
 // Turns off the HDMI0 DVP and stops its pixel clock before the start.
@@ -149,18 +169,20 @@ Bcm2711HdmiPhyInit(
     _In_ struct BcmDisplayHw* hw,
     _In_ uint64_t             tmdsHz)
 {
-    struct __Vc5LaneTuning dataLane;
-    struct __Vc5LaneTuning clkLane;
-    uint8_t                vcoSel = 0;
-    uint8_t                vcoDiv = 0;
-    uint64_t               vcoFreq;
-    uint32_t               reg = 0;
-    uint8_t                icp;
-    oserr_t                status;
+    const struct __Vc5LaneRow* lanes = __FindLaneRow(tmdsHz);
+    uint8_t                    vcoSel = 0;
+    uint8_t                    vcoDiv = 0;
+    uint64_t                   vcoFreq;
+    uint32_t                   reg = 0;
+    uint8_t                    icp;
+    oserr_t                    status;
+
+    if (lanes == NULL) {
+        return __Failed(hw, "PHY setup (no lane settings for the clock)", OS_ENOTSUPPORTED);
+    }
 
     vcoFreq = __CalcVcoFreq(tmdsHz, &vcoSel, &vcoDiv);
     icp = vcoFreq < 3700000000ULL ? 0x1CU : 0x18U;
-    __GetLaneTuning(tmdsHz, &dataLane, &clkLane);
 
     status = Bcm2711HdmiPhyDisable(hw);
     if (status != OS_EOK) {
@@ -230,30 +252,34 @@ Bcm2711HdmiPhyInit(
     }
 
     if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Phy, HDMI5_PHY_CTL_0,
-                            ((uint32_t)dataLane.Preemphasis << 29) | ((uint32_t)dataLane.MainDriver << 24) |
-                            ((uint32_t)dataLane.Preemphasis << 21) | ((uint32_t)dataLane.MainDriver << 16) |
-                            ((uint32_t)dataLane.Preemphasis << 13) | ((uint32_t)dataLane.MainDriver << 8) |
-                            ((uint32_t)clkLane.Preemphasis << 5) | (uint32_t)clkLane.MainDriver)) {
+                            ((uint32_t)lanes->Data.Preemphasis << 29) | ((uint32_t)lanes->Data.MainDriver << 24) |
+                            ((uint32_t)lanes->Data.Preemphasis << 21) | ((uint32_t)lanes->Data.MainDriver << 16) |
+                            ((uint32_t)lanes->Data.Preemphasis << 13) | ((uint32_t)lanes->Data.MainDriver << 8) |
+                            ((uint32_t)lanes->Clock.Preemphasis << 5) | (uint32_t)lanes->Clock.MainDriver)) {
         return __Failed(hw, "PHY setup", OS_EDEVFAULT);
     }
 
+    // Linux only adds bits to this word as well and never clears the old ones.
+    // That works because every row of g_laneRows has the same resistor values,
+    // so a new mode finds its own bits. The rows of Linux above 340 MHz have
+    // other values. Such a row needs a write that clears the old fields first.
     if (!BcmDisplayRegRead(&hw->Config.Hdmi.Phy, HDMI5_PHY_CTL_1, &reg)) {
         return __Failed(hw, "PHY setup", OS_EDEVFAULT);
     }
-    reg |= ((uint32_t)dataLane.ResSel << 15) |
-           ((uint32_t)dataLane.ResSel << 10) |
-           ((uint32_t)dataLane.ResSel << 5) |
-           (uint32_t)clkLane.ResSel;
+    reg |= ((uint32_t)lanes->Data.ResSel << 15) |
+           ((uint32_t)lanes->Data.ResSel << 10) |
+           ((uint32_t)lanes->Data.ResSel << 5) |
+           (uint32_t)lanes->Clock.ResSel;
     if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Phy, HDMI5_PHY_CTL_1, reg)) {
         return __Failed(hw, "PHY setup", OS_EDEVFAULT);
     }
 
     if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Phy, HDMI5_PHY_CTL_2,
                             ((uint32_t)__CalcVcoGain(vcoFreq) << 16) |
-                            ((uint32_t)dataLane.TermResSel << 12) |
-                            ((uint32_t)dataLane.TermResSel << 8) |
-                            ((uint32_t)dataLane.TermResSel << 4) |
-                            (uint32_t)clkLane.TermResSel)) {
+                            ((uint32_t)lanes->Data.TermResSel << 12) |
+                            ((uint32_t)lanes->Data.TermResSel << 8) |
+                            ((uint32_t)lanes->Data.TermResSel << 4) |
+                            (uint32_t)lanes->Clock.TermResSel)) {
         return __Failed(hw, "PHY setup", OS_EDEVFAULT);
     }
 
@@ -370,15 +396,29 @@ Bcm2711HdmiConfigureCscAndFifo(
     return OS_EOK;
 }
 
-// Waits until the HDMI block sends the packet of the AVI slot (sending is
-// true) or has stopped sending it (sending is false). The status word has one
-// bit for each packet slot, set while the block sends the packet of that
-// slot. reachedOut is false when the bit has not changed after
+// Logs a failed packet write with the name of the packet.
+static oserr_t
+__PacketFailed(
+    _In_ struct BcmDisplayHw* hw,
+    _In_ const char*          name)
+{
+    char step[32];
+
+    snprintf(step, sizeof(step), "%s InfoFrame write", name);
+    return __Failed(hw, step, OS_EDEVFAULT);
+}
+
+// Waits until the HDMI block sends the packet of a slot (sending is true) or
+// has stopped sending it (sending is false). The status word has one bit for
+// each packet slot, set while the block sends the packet of that slot.
+// reachedOut is false when the bit has not changed after
 // __HDMI5_PACKET_TIMEOUT_MS. Linux waits as long (vc4_hdmi_stop_packet and
 // vc4_hdmi_write_infoframe).
 static oserr_t
-__WaitForAviPacket(
+__WaitForPacket(
     _In_  struct BcmDisplayHw* hw,
+    _In_  const char*          name,
+    _In_  uint32_t             slotBit,
     _In_  bool                 sending,
     _Out_ bool*                reachedOut)
 {
@@ -388,9 +428,9 @@ __WaitForAviPacket(
     *reachedOut = false;
     while (waited < __HDMI5_PACKET_TIMEOUT_MS) {
         if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_STATUS, &status)) {
-            return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
+            return __PacketFailed(hw, name);
         }
-        if (((status & (1U << BCM_DISPLAY_AVI_PACKET_ID)) != 0) == sending) {
+        if (((status & slotBit) != 0) == sending) {
             *reachedOut = true;
             return OS_EOK;
         }
@@ -402,89 +442,103 @@ __WaitForAviPacket(
     return OS_EOK;
 }
 
+// Writes one packet into its slot of the packet memory and has the HDMI block
+// send it. The slot follows from the first byte of the packet, its type. Only
+// the bit of this slot changes, so the packets of the other slots go on.
+// bytes holds the packet with zeros up to the size of the slot.
+//
+// The packet memory must not change while the block still sends the old packet
+// of the slot. Linux (vc4_hdmi_write_infoframe) waits for that and writes no
+// packet when the wait runs out. This does the same. The picture then comes up
+// without the packet.
 static oserr_t
-__WriteAviInfoFrame(
+__WritePacket(
     _In_ struct BcmDisplayHw* hw,
-    _In_ uint8_t              vic)
+    _In_ const char*          name,
+    _In_ const uint8_t        bytes[BCM_DISPLAY_HDMI_PACKET_STRIDE])
 {
-    uint8_t  buffer[BCM_DISPLAY_HDMI_PACKET_STRIDE];
-    uint32_t packetReg = BCM_DISPLAY_HDMI_PACKET_STRIDE * BCM_DISPLAY_AVI_PACKET_ID;
-    uint32_t packetEnd = packetReg + BCM_DISPLAY_HDMI_PACKET_STRIDE;
+    uint32_t slot = bytes[0] - 0x80U;
+    uint32_t slotBit = 1U << slot;
+    uint32_t offset = slot * BCM_DISPLAY_HDMI_PACKET_STRIDE;
     uint32_t config = 0;
     bool     reached = false;
     oserr_t  status;
 
-    memset(buffer, 0, sizeof(buffer));
-    BcmDisplayBuildAviInfoFrame(vic, buffer);
-
-    if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, HDMI5_RAM_PACKET_ENABLE)) {
-        return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
+    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, &config) ||
+        !BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, config & ~slotBit)) {
+        return __PacketFailed(hw, name);
     }
-
-    // The write above switched every packet slot off. The HDMI block may
-    // still send the old packet of the AVI slot, and the packet memory must
-    // not change while it does. Linux (vc4_hdmi_stop_packet) waits for the
-    // slot here and writes no InfoFrame when the wait runs out. This does the
-    // same. The picture then comes up without the InfoFrame.
-    status = __WaitForAviPacket(hw, false, &reached);
+    status = __WaitForPacket(hw, name, slotBit, false, &reached);
     if (status != OS_EOK) {
         return status;
     }
     if (!reached) {
         BcmDisplayLog(
             &hw->Config.Platform,
-            "bcm2711: HDMI0 still sends the old AVI packet after %u ms, the InfoFrame is not written",
-            __HDMI5_PACKET_TIMEOUT_MS
+            "bcm2711: HDMI0 still sends the old %s packet after %u ms, the InfoFrame is not written",
+            name, __HDMI5_PACKET_TIMEOUT_MS
         );
         return OS_EOK;
     }
 
-    for (uint32_t i = 0; i < BCM_DISPLAY_AVI_FRAME_BYTES; i += 7U) {
-        uint32_t headerWord = (uint32_t)buffer[i] |
-                              ((uint32_t)buffer[i + 1U] << 8) |
-                              ((uint32_t)buffer[i + 2U] << 16);
-        uint32_t dataWord = (uint32_t)buffer[i + 3U] |
-                            ((uint32_t)buffer[i + 4U] << 8) |
-                            ((uint32_t)buffer[i + 5U] << 16) |
-                            ((uint32_t)buffer[i + 6U] << 24);
-        if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Packet, packetReg, headerWord)) {
-            return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
+    for (uint32_t word = 0; word < BCM_DISPLAY_HDMI_PACKET_STRIDE / sizeof(uint32_t); word++) {
+        if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Packet, offset + word * (uint32_t)sizeof(uint32_t),
+                                BcmDisplayPacketWord(bytes, word))) {
+            return __PacketFailed(hw, name);
         }
-        packetReg += 4U;
-        if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Packet, packetReg, dataWord)) {
-            return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
-        }
-        packetReg += 4U;
-    }
-    while (packetReg < packetEnd) {
-        if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Packet, packetReg, 0U)) {
-            return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
-        }
-        packetReg += 4U;
     }
 
-    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, &config)) {
-        return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
-    }
-    config |= (1U << BCM_DISPLAY_AVI_PACKET_ID);
-    if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, config)) {
-        return __Failed(hw, "AVI InfoFrame write", OS_EDEVFAULT);
+    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, &config) ||
+        !BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, config | slotBit)) {
+        return __PacketFailed(hw, name);
     }
 
-    // Linux (vc4_hdmi_write_infoframe) waits here until the status word shows
-    // the packet, and only logs when it does not. This does the same.
-    status = __WaitForAviPacket(hw, true, &reached);
+    // Linux waits here until the status word shows the packet, and only logs
+    // when it does not. This does the same.
+    status = __WaitForPacket(hw, name, slotBit, true, &reached);
     if (status != OS_EOK) {
         return status;
     }
     if (!reached) {
         BcmDisplayLog(
             &hw->Config.Platform,
-            "bcm2711: HDMI0 did not send the AVI packet within %u ms, going on",
-            __HDMI5_PACKET_TIMEOUT_MS
+            "bcm2711: HDMI0 did not send the %s packet within %u ms, going on",
+            name, __HDMI5_PACKET_TIMEOUT_MS
         );
     }
     return OS_EOK;
+}
+
+// Switches every packet slot off, as the firmware or an earlier mode may have
+// left some on, and writes the packets of the mode. A DVI monitor gets none.
+// The AVI packet comes first and then the vendor packet, as in Linux. The
+// switch off must stay before the first packet: done again for the second one,
+// it would stop the first.
+static oserr_t
+__SendPackets(
+    _In_ struct BcmDisplayHw*               hw,
+    _In_ const struct BcmDisplayOutputMode* mode)
+{
+    uint8_t bytes[BCM_DISPLAY_HDMI_PACKET_STRIDE];
+    oserr_t status;
+
+    if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_RAM_PACKET_CONFIG, HDMI5_RAM_PACKET_ENABLE)) {
+        return __Failed(hw, "packet switch off", OS_EDEVFAULT);
+    }
+    if (mode->Signal != BcmDisplaySignalHdmi) {
+        return OS_EOK;
+    }
+
+    memset(bytes, 0, sizeof(bytes));
+    BcmDisplayBuildAviInfoFrame(&mode->Timing, bytes);
+    status = __WritePacket(hw, "AVI", bytes);
+    if (status != OS_EOK || !mode->VendorPacket) {
+        return status;
+    }
+
+    memset(bytes, 0, sizeof(bytes));
+    BcmDisplayBuildVendorInfoFrame(&mode->Timing, bytes);
+    return __WritePacket(hw, "vendor", bytes);
 }
 
 static oserr_t
@@ -535,14 +589,57 @@ __RecenterFifo(
     return OS_EOK;
 }
 
-oserr_t
-Bcm2711HdmiEnableVideo(
-    _In_ struct BcmDisplayHw*           hw,
-    _In_ const struct BcmDisplayTiming* mode)
+// Switches the HDMI block to HDMI or to DVI and waits until it reports the
+// change. The mode bit is cleared for DVI, as the firmware or an earlier mode
+// may have left it set. Linux (vc4_hdmi_encoder_post_crtc_enable) only warns
+// when the wait runs out and goes on. This does the same.
+static oserr_t
+__SelectSignal(
+    _In_ struct BcmDisplayHw*  hw,
+    _In_ enum BcmDisplaySignal signal)
 {
-    uint32_t vidctl = 0;
+    bool     hdmi = signal == BcmDisplaySignalHdmi;
     uint32_t sched = 0;
     uint32_t waited = 0;
+
+    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_SCHEDULER_CONTROL, &sched)) {
+        return __Failed(hw, "video start", OS_EDEVFAULT);
+    }
+    if (hdmi) {
+        sched |= HDMI5_SCHED_MODE_HDMI;
+    } else {
+        sched &= ~HDMI5_SCHED_MODE_HDMI;
+    }
+    if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_SCHEDULER_CONTROL, sched)) {
+        return __Failed(hw, "video start", OS_EDEVFAULT);
+    }
+
+    while (waited < __HDMI5_ACTIVE_TIMEOUT_MS) {
+        if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_SCHEDULER_CONTROL, &sched)) {
+            return __Failed(hw, "video start", OS_EDEVFAULT);
+        }
+        if (((sched & HDMI5_SCHED_HDMI_ACTIVE) != 0) == hdmi) {
+            return OS_EOK;
+        }
+        if (hw->Config.Platform.DelayUs != NULL) {
+            hw->Config.Platform.DelayUs(hw->Config.Platform.Context, 1000U);
+        }
+        waited++;
+    }
+    BcmDisplayLog(
+        &hw->Config.Platform,
+        "bcm2711: HDMI0 scheduler did not report %s within %u ms, going on",
+        hdmi ? "active" : "HDMI as off", __HDMI5_ACTIVE_TIMEOUT_MS
+    );
+    return OS_EOK;
+}
+
+oserr_t
+Bcm2711HdmiEnableVideo(
+    _In_ struct BcmDisplayHw*               hw,
+    _In_ const struct BcmDisplayOutputMode* mode)
+{
+    uint32_t vidctl = 0;
     oserr_t  status;
 
     if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hd, HDMI5_HD_VID_CTL, &vidctl)) {
@@ -555,10 +652,10 @@ Bcm2711HdmiEnableVideo(
               HDMI5_HD_VID_CTL_UNDERFLOW_EN |
               HDMI5_HD_VID_CTL_FRAME_RST |
               HDMI5_HD_VID_CTL_BLANK_INSERT;
-    if (!mode->VSyncPositive) {
+    if (!mode->Timing.VSyncPositive) {
         vidctl |= HDMI5_HD_VID_CTL_VSYNC_LOW;
     }
-    if (!mode->HSyncPositive) {
+    if (!mode->Timing.HSyncPositive) {
         vidctl |= HDMI5_HD_VID_CTL_HSYNC_LOW;
     }
 
@@ -581,39 +678,11 @@ Bcm2711HdmiEnableVideo(
         return __Failed(hw, "video start", OS_EDEVFAULT);
     }
 
-    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_SCHEDULER_CONTROL, &sched)) {
-        return __Failed(hw, "video start", OS_EDEVFAULT);
+    status = __SelectSignal(hw, mode->Signal);
+    if (status != OS_EOK) {
+        return status;
     }
-    sched |= HDMI5_SCHED_MODE_HDMI;
-    if (!BcmDisplayRegWrite(&hw->Config.Hdmi.Hdmi, HDMI5_SCHEDULER_CONTROL, sched)) {
-        return __Failed(hw, "video start", OS_EDEVFAULT);
-    }
-
-    while (waited < __HDMI5_ACTIVE_TIMEOUT_MS) {
-        if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_SCHEDULER_CONTROL, &sched)) {
-            return __Failed(hw, "video start", OS_EDEVFAULT);
-        }
-        
-        if ((sched & HDMI5_SCHED_HDMI_ACTIVE) != 0) {
-            break;
-        }
-
-        if (hw->Config.Platform.DelayUs != NULL) {
-            hw->Config.Platform.DelayUs(hw->Config.Platform.Context, 1000U);
-        }
-        waited++;
-    }
-    if ((sched & HDMI5_SCHED_HDMI_ACTIVE) == 0) {
-        // Linux (vc4_hdmi_encoder_post_crtc_enable) only warns here and
-        // goes on with the InfoFrame and the FIFO recenter. This does the same.
-        BcmDisplayLog(
-            &hw->Config.Platform,
-            "bcm2711: HDMI0 scheduler did not report active within %u ms, going on",
-            __HDMI5_ACTIVE_TIMEOUT_MS
-        );
-    }
-
-    status = __WriteAviInfoFrame(hw, mode->Vic);
+    status = __SendPackets(hw, mode);
     if (status != OS_EOK) {
         return status;
     }
@@ -694,5 +763,24 @@ Bcm2711HdmiDumpState(
         videoControl, clockStop, phyReset, phyPowerdown, rmControl, hotplug,
         (hotplug & HDMI5_HOTPLUG_CONNECTED) != 0 ? "connected" : "not connected"
     );
+    return OS_EOK;
+}
+
+// Reads the hot plug word. Linux reads the state the same way
+// (vc5_hdmi_hp_detect, which it uses for both SoCs).
+oserr_t
+Bcm2711HdmiReadHotplug(
+    _In_  struct BcmDisplayHw*      hw,
+    _Out_ struct BcmDisplayHotplug* hotplugOut)
+{
+    uint32_t value = 0;
+
+    if (!BcmDisplayRegRead(&hw->Config.Hdmi.Hdmi, HDMI5_HOTPLUG, &value)) {
+        return __Failed(hw, "hot plug read", OS_EDEVFAULT);
+    }
+    hotplugOut->RawValue = value;
+    hotplugOut->State = (value & HDMI5_HOTPLUG_CONNECTED) != 0
+        ? BcmDisplayMonitorConnected
+        : BcmDisplayMonitorAbsent;
     return OS_EOK;
 }

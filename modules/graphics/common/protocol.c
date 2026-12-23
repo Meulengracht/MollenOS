@@ -78,18 +78,25 @@ oserr_t
 GraphicsProtocolDetach(
     _In_ gracht_server_t* server)
 {
+    struct GraphicsService* service = g_binding.Service;
+
     if (g_binding.Server == NULL || g_binding.Server != server) {
         return OS_ENOENT;
     }
+
+    // Requests are refused from here on. A wait that is registered after the
+    // replies below would never be answered. A send does not switch jobs, but
+    // with this order it does not matter if a request runs during one.
+    memset(&g_binding, 0, sizeof(g_binding));
+    GraphicsV3dRequestsReset();
+
     // No reply can be sent after detach. End every pending wait and answer it
     // with OS_ECANCELLED while the server can still send. Jobs go on.
-    GraphicsServiceEndWaits(g_binding.Service);
+    GraphicsServiceEndWaits(service);
     GraphicsWaitRepliesAnswer();
-    GraphicsV3dRequestsReset();
     gracht_server_unregister_protocol(server, &ctt_graphics_v3d_server_protocol);
     gracht_server_unregister_protocol(server, &ctt_graphics_server_protocol);
     GraphicsWaitRepliesDestroy();
-    memset(&g_binding, 0, sizeof(g_binding));
     return OS_EOK;
 }
 

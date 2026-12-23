@@ -33,7 +33,9 @@ GraphicsProtocolAttach(
  * @brief Unregister contracts after stopping request dispatch.
  * Every pending wait is answered first with OS_ECANCELLED, and the storage for
  * kept wait requests is freed. Jobs are not touched. Detach before destroying
- * the core.
+ * the core. New requests are refused from the start of the call, so none is
+ * accepted while the replies are sent. The caller keeps its module lock over the
+ * call, so nothing attaches in between.
  * @param server The server previously attached to this module.
  * @return OS_EOK or OS_ENOENT for a different/unattached server.
  */

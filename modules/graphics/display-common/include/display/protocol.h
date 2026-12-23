@@ -25,6 +25,7 @@
 
 #include <display/service.h>
 #include <gracht/server.h>
+#include <os/usched/mutex.h>
 
 /**
  * Reads the identity of a caller from the receive credentials of a message,
@@ -47,21 +48,32 @@ DisplayProtocolEvents(void);
 /**
  * @brief Registers the display contract on the module's server.
  *
+ * Every request of the contract, and DisplayProtocolDisconnected, takes lock
+ * before it calls the service and releases it before it answers. The module
+ * takes the same lock around its own calls into the service, so nothing else
+ * runs in the service or in the backend while a request does, also while a
+ * backend call sleeps. A backend call that a request makes must not take lock.
+ *
  * @param server Server with one receiving link and no parallel workers.
  * @param service The service. It must stay valid until detach.
  * @param authenticate Reads the caller identity of a message.
+ * @param lock The module lock. It must stay valid until the last request that
+ *             waits for it has ended, also after detach.
  * @return OS_EOK, OS_EBUSY when a server is attached already,
- *         OS_EINVALPARAMS without authenticate, or OS_EUNKNOWN when Gracht
+ *         OS_EINVALPARAMS without authenticate or lock, or OS_EUNKNOWN when Gracht
  *         refused the registration.
  */
 __EXTERN oserr_t
 DisplayProtocolAttach(
     _In_ gracht_server_t*       server,
     _In_ struct DisplayService* service,
-    _In_ DisplayAuthenticateFn  authenticate);
+    _In_ DisplayAuthenticateFn  authenticate,
+    _In_ struct usched_mtx*     lock);
 
 /**
- * @brief Unregisters the contract. Call it before destroying the service.
+ * @brief Unregisters the contract. Call it before destroying the service, with
+ * the lock of DisplayProtocolAttach held. A request that waits for the lock is
+ * then refused with OS_EPERMISSIONS.
  * @return OS_EOK, or OS_ENOENT for a server that is not the attached one.
  */
 __EXTERN oserr_t
@@ -89,15 +101,17 @@ DisplayAuthenticateVali(
     _Out_ struct DisplayCaller*        callerOut);
 
 /**
- * @brief The control check of the display-control capability, for
- * DisplayServiceCreate. It allows a caller whose Capabilities hold
- * CAPABILITY_DISPLAY_CONTROL, and answers OS_EPERMISSIONS to any other
- * caller. A process gets the capability from its manifest.
+ * @brief The checks of the capabilities display-control and display-console,
+ * for DisplayServiceCreate. A control session needs a caller whose
+ * Capabilities hold CAPABILITY_DISPLAY_CONTROL, and the console session one
+ * whose Capabilities hold CAPABILITY_DISPLAY_CONSOLE. Neither one stands in for
+ * the other. Any other caller gets OS_EPERMISSIONS. A process gets the
+ * capabilities from its manifest.
  *
- * The check trusts DisplayCaller.Capabilities, so the module must attach the
+ * The checks trust DisplayCaller.Capabilities, so the module must attach the
  * contract with DisplayAuthenticateVali, which reads them from the kernel.
  *
- * @return The check. It has no context and stays valid for the whole run.
+ * @return The checks. They have no context and stay valid for the whole run.
  */
 __EXTERN const struct DisplayControlCheck*
 DisplayCapabilityControlCheck(void);

@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Display sessions
- * - Opening, finding and closing sessions, and the one control session.
+ * - Opening, finding and closing sessions, the one control session and the one
+ *   console session.
  */
 
 #include <os/syslog.h>
@@ -40,25 +41,42 @@ __SessionReference(
     reference->Generation = service->Sessions[index].Generation;
 }
 
-static enum DisplaySessionAccess
+/**
+ * @brief Reads what a session may do from the flags of open.
+ * @return OS_EOK, or OS_ENOTSUPPORTED for an unknown flag and for both flags
+ *         together.
+ */
+static oserr_t
 __AccessFromFlags(
-    _In_ uint32_t flags)
+    _In_  uint32_t                   flags,
+    _Out_ enum DisplaySessionAccess* accessOut)
 {
-    if (flags & DISPLAY_OPEN_CONTROL) {
-        return DisplaySessionControl;
+    switch (flags) {
+        case 0:
+            *accessOut = DisplaySessionReadOnly;
+            return OS_EOK;
+        case DISPLAY_OPEN_CONTROL:
+            *accessOut = DisplaySessionControl;
+            return OS_EOK;
+        case DISPLAY_OPEN_CONSOLE:
+            *accessOut = DisplaySessionConsole;
+            return OS_EOK;
+        default:
+            return OS_ENOTSUPPORTED;
     }
-    return DisplaySessionReadOnly;
 }
 
 /**
- * @brief Tells whether a session holds control of the screen. A closing
- * session still does, because its outputs are not turned off yet.
+ * @brief Tells whether a session keeps other callers from opening one with this
+ * access: control and the console go to one session each. A closing session
+ * still counts, because its outputs are not turned off yet.
  */
 static bool
-__HoldsControl(
-    _In_ const struct DisplaySessionSlot* session)
+__HoldsAccess(
+    _In_ const struct DisplaySessionSlot* session,
+    _In_ enum DisplaySessionAccess        access)
 {
-    if (session->Access != DisplaySessionControl) {
+    if (access == DisplaySessionReadOnly || session->Access != access) {
         return false;
     }
     return session->State == DisplaySessionStateOpen || session->State == DisplaySessionStateClosing;
@@ -102,7 +120,7 @@ DisplayFindSession(
 }
 
 oserr_t
-DisplayFindControlSession(
+DisplayFindImageSession(
     _In_  struct DisplayService*          service,
     _In_  const struct DisplayCaller*     caller,
     _In_  const struct DisplaySessionRef* reference,
@@ -118,6 +136,27 @@ DisplayFindControlSession(
     if (session->State != DisplaySessionStateOpen || service->State != DisplayServiceRunning) {
         return OS_EBUSY;
     }
+    if (session->Access == DisplaySessionReadOnly) {
+        return OS_EPERMISSIONS;
+    }
+    *sessionOut = session;
+    return OS_EOK;
+}
+
+oserr_t
+DisplayFindControlSession(
+    _In_  struct DisplayService*          service,
+    _In_  const struct DisplayCaller*     caller,
+    _In_  const struct DisplaySessionRef* reference,
+    _Out_ struct DisplaySessionSlot**     sessionOut)
+{
+    struct DisplaySessionSlot* session;
+    oserr_t                    status;
+
+    status = DisplayFindImageSession(service, caller, reference, &session);
+    if (status != OS_EOK) {
+        return status;
+    }
     if (session->Access != DisplaySessionControl) {
         return OS_EPERMISSIONS;
     }
@@ -127,17 +166,19 @@ DisplayFindControlSession(
 
 /**
  * @brief Looks for the caller's own session and for a free slot.
+ * @param access What the caller asks for in its open.
  * @param ownOut Receives the index of the caller's open or closing session,
  *               or MaxSessions when it has none.
  * @param freeOut Receives the index of the first free slot that can be used
  *                again, or MaxSessions when there is none.
- * @return OS_EBUSY when another session holds control, otherwise OS_EOK.
- *         Only control opens care about the first answer.
+ * @return OS_EBUSY when another session has the access and only one can have it
+ *         (control and the console), otherwise OS_EOK.
  */
 static oserr_t
 __ScanSessions(
     _In_  struct DisplayService*      service,
     _In_  const struct DisplayCaller* caller,
+    _In_  enum DisplaySessionAccess   access,
     _Out_ uint32_t*                   ownOut,
     _Out_ uint32_t*                   freeOut)
 {
@@ -162,11 +203,32 @@ __ScanSessions(
         }
         if (__SameCaller(&session->Caller, caller)) {
             *ownOut = i;
-        } else if (__HoldsControl(session)) {
+        } else if (__HoldsAccess(session, access)) {
             status = OS_EBUSY;
         }
     }
     return status;
+}
+
+/**
+ * @brief Asks the module whether the caller may open a session with this access.
+ * A read-only session needs no check.
+ */
+static oserr_t
+__CheckAccess(
+    _In_ struct DisplayService*      service,
+    _In_ const struct DisplayCaller* caller,
+    _In_ enum DisplaySessionAccess   access)
+{
+    switch (access) {
+        case DisplaySessionControl:
+            return service->Control.Check(service->Control.Context, caller);
+        case DisplaySessionConsole:
+            return service->Control.CheckConsole(service->Control.Context, caller);
+        case DisplaySessionReadOnly:
+            break;
+    }
+    return OS_EOK;
 }
 
 oserr_t
@@ -179,10 +241,10 @@ DisplaySessionOpen(
     _Out_ struct DisplaySessionRef*   sessionOut,
     _Out_ GrantToken_t*               tokenOut)
 {
-    enum DisplaySessionAccess   access = __AccessFromFlags(flags);
+    enum DisplaySessionAccess   access;
     struct DisplaySessionSlot*  session;
     struct DisplaySessionHandle handle;
-    oserr_t                     controlStatus;
+    oserr_t                     holderStatus;
     oserr_t                     status;
     uint32_t                    ownIndex;
     uint32_t                    freeIndex;
@@ -195,9 +257,12 @@ DisplaySessionOpen(
     }
     // Every version up to the one this library speaks works. The session
     // keeps the version, and the calls a version lacks refuse it later.
-    if (version < DISPLAY_FIRST_VERSION || version > DISPLAY_COMMON_VERSION ||
-        (flags & ~DISPLAY_OPEN_CONTROL) != 0) {
+    if (version < DISPLAY_FIRST_VERSION || version > DISPLAY_COMMON_VERSION) {
         return OS_ENOTSUPPORTED;
+    }
+    status = __AccessFromFlags(flags, &access);
+    if (status != OS_EOK) {
+        return status;
     }
     if (service->State != DisplayServiceRunning) {
         return OS_EBUSY;
@@ -211,7 +276,7 @@ DisplaySessionOpen(
     // token. A client that lost the reply imports the token now. A client
     // that imported it already holds the handle, and a second import of the
     // used token fails with no harm.
-    controlStatus = __ScanSessions(service, caller, &ownIndex, &freeIndex);
+    holderStatus = __ScanSessions(service, caller, access, &ownIndex, &freeIndex);
     if (ownIndex != service->Info.MaxSessions) {
         session = &service->Sessions[ownIndex];
         if (session->State == DisplaySessionStateClosing) {
@@ -226,15 +291,13 @@ DisplaySessionOpen(
     }
 
     // The module's check comes first, so a caller that may never control
-    // the screen learns nothing about other sessions.
-    if (access == DisplaySessionControl) {
-        status = service->Control.Check(service->Control.Context, caller);
-        if (status != OS_EOK) {
-            return status;
-        }
-        if (controlStatus != OS_EOK) {
-            return controlStatus;
-        }
+    // the screen or draw the console learns nothing about other sessions.
+    status = __CheckAccess(service, caller, access);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (holderStatus != OS_EOK) {
+        return holderStatus;
     }
     if (freeIndex == service->Info.MaxSessions) {
         return OS_EBUSY;
@@ -300,8 +363,8 @@ DisplayCloseSessionSlot(
     // outputs are turned off.
     session->State = DisplaySessionStateClosing;
 
-    // The outputs go off first. If that fails, the images stay held and the
-    // session can be closed again as it was.
+    // The outputs go off first, or show the console. If that fails, the images
+    // stay held and the session can be closed again as it was.
     status = DisplayTurnOffSessionOutputs(service, session);
     if (status != OS_EOK) {
         ERROR("display: session %u could not turn off its outputs: %u",

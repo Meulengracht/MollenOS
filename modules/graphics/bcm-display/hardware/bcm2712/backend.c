@@ -44,10 +44,11 @@ oserr_t Bcm2712HdmiReset(struct BcmDisplayHw*);
 oserr_t Bcm2712HdmiPhyInit(struct BcmDisplayHw*, uint64_t);
 oserr_t Bcm2712HdmiConfigureTimings(struct BcmDisplayHw*, const struct BcmDisplayTiming*);
 oserr_t Bcm2712HdmiConfigureCscAndFifo(struct BcmDisplayHw*);
-oserr_t Bcm2712HdmiEnableVideo(struct BcmDisplayHw*, const struct BcmDisplayTiming*);
+oserr_t Bcm2712HdmiEnableVideo(struct BcmDisplayHw*, const struct BcmDisplayOutputMode*);
 oserr_t Bcm2712HdmiDisableVideo(struct BcmDisplayHw*);
 oserr_t Bcm2712HdmiPowerdown(struct BcmDisplayHw*);
 oserr_t Bcm2712HdmiDumpState(struct BcmDisplayHw*, struct BcmDisplayHwState*);
+oserr_t Bcm2712HdmiReadHotplug(struct BcmDisplayHw*, struct BcmDisplayHotplug*);
 
 static oserr_t
 __RaiseClock(
@@ -128,11 +129,12 @@ __DisableBootPipeline(
     return Bcm2712HdmiPowerdown(hw);
 }
 
-// Stops what a failed __EnableOutput may have started. Every step runs even
-// when an earlier one fails, so the scaler channel stops reading the image
-// whenever its registers answer. Each step logs its own failure.
+// Stops the output, also one that a failed __EnableOutput left half started.
+// Every step runs even when an earlier one fails, so the scaler channel stops
+// reading the image whenever its registers answer. Each step logs its own
+// failure, and the first one is returned.
 static oserr_t
-__StopFailedStart(
+__StopOutput(
     _In_ struct BcmDisplayHw* hw)
 {
     oserr_t result = OS_EOK;
@@ -140,30 +142,31 @@ __StopFailedStart(
 
     Bcm2712Pv0SetFrameInterrupt(hw, false);
     status = Bcm2712Pv0StopVideo(hw);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && result == OS_EOK) {
         result = status;
     }
     status = Bcm2712HdmiDisableVideo(hw);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && result == OS_EOK) {
         result = status;
     }
     status = Bcm2712Pv0Reset(hw);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && result == OS_EOK) {
         result = status;
     }
     status = Bcm2712HvsStopChannel(hw, 0U);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && result == OS_EOK) {
         result = status;
     }
     status = Bcm2712HdmiPowerdown(hw);
-    if (status != OS_EOK) {
+    if (status != OS_EOK && result == OS_EOK) {
         result = status;
     }
 
     if (result != OS_EOK) {
         BcmDisplayLog(&hw->Config.Platform,
-                      "bcm2712: the stop after the failed start failed (%u), the scaler may still read the image",
+                      "bcm2712: a step of the output stop failed (%u), the scaler may still read the image",
                       result);
+        hw->OutputState = BcmDisplayOutputStopFailed;
         return result;
     }
     hw->OutputState = BcmDisplayOutputOff;
@@ -172,19 +175,20 @@ __StopFailedStart(
 
 static oserr_t
 __EnableOutput(
-    _In_  struct BcmDisplayHw*          hw,
-    _In_  const struct BcmDisplayPlane* plane,
-    _Out_ uint32_t*                     slotOut)
+    _In_  struct BcmDisplayHw*               hw,
+    _In_  const struct BcmDisplayOutputMode* mode,
+    _In_  const struct BcmDisplayPlane*      plane,
+    _Out_ uint32_t*                          slotOut)
 {
-    const struct BcmDisplayTiming* mode = BcmDisplayFixedMode1080p60();
+    const struct BcmDisplayTiming* timing = &mode->Timing;
     uint32_t                       slot = 0;
     oserr_t                        status;
     oserr_t                        stopStatus;
 
-    // From here on a failure must stop the hardware again (see __StopFailedStart).
-    hw->OutputState = BcmDisplayOutputStarting;
+    // From here on a failure must stop the hardware again (see __StopOutput).
+    hw->RefreshMillihertz = timing->RefreshMillihertz;
 
-    status = __RaiseClocks(hw, mode);
+    status = __RaiseClocks(hw, timing);
     if (status != OS_EOK) {
         goto failed;
     }
@@ -200,19 +204,19 @@ __EnableOutput(
     if (status != OS_EOK) {
         goto failed;
     }
-    status = Bcm2712HvsStartChannel(hw, 0U, mode->HActive, mode->VActive);
+    status = Bcm2712HvsStartChannel(hw, 0U, timing->HActive, timing->VActive);
     if (status != OS_EOK) {
         goto failed;
     }
-    status = Bcm2712HdmiPhyInit(hw, mode->PixelClockHz);
+    status = Bcm2712HdmiPhyInit(hw, timing->PixelClockHz);
     if (status != OS_EOK) {
         goto failed;
     }
-    status = Bcm2712HdmiConfigureTimings(hw, mode);
+    status = Bcm2712HdmiConfigureTimings(hw, timing);
     if (status != OS_EOK) {
         goto failed;
     }
-    status = Bcm2712Pv0Configure(hw, mode);
+    status = Bcm2712Pv0Configure(hw, timing);
     if (status != OS_EOK) {
         goto failed;
     }
@@ -243,7 +247,7 @@ failed:
     BcmDisplayLog(&hw->Config.Platform,
                   "bcm2712: output start failed (%u), stopping the scaler channel, pixel valve and HDMI PHY",
                   status);
-    stopStatus = __StopFailedStart(hw);
+    stopStatus = __StopOutput(hw);
     if (stopStatus == OS_EOK) {
         BcmDisplayLog(&hw->Config.Platform, "bcm2712: output stopped after the failed start");
     }
@@ -278,35 +282,11 @@ static oserr_t
 __DisableOutput(
     _In_ struct BcmDisplayHw* hw)
 {
-    oserr_t status;
-
-    Bcm2712Pv0SetFrameInterrupt(hw, false);
     if (hw->OutputState == BcmDisplayOutputOff) {
+        Bcm2712Pv0SetFrameInterrupt(hw, false);
         return OS_EOK;
     }
-
-    status = Bcm2712Pv0StopVideo(hw);
-    if (status != OS_EOK) {
-        return status;
-    }
-    status = Bcm2712HdmiDisableVideo(hw);
-    if (status != OS_EOK) {
-        return status;
-    }
-    status = Bcm2712Pv0Reset(hw);
-    if (status != OS_EOK) {
-        return status;
-    }
-    status = Bcm2712HvsStopChannel(hw, hw->ActiveChannel);
-    if (status != OS_EOK) {
-        return status;
-    }
-    status = Bcm2712HdmiPowerdown(hw);
-    if (status != OS_EOK) {
-        return status;
-    }
-    hw->OutputState = BcmDisplayOutputOff;
-    return OS_EOK;
+    return __StopOutput(hw);
 }
 
 static oserr_t
@@ -340,6 +320,45 @@ __DumpState(
     return Bcm2712HdmiDumpState(hw, stateOut);
 }
 
+// Asks for the HSM clock that a read of the hot plug register needs, until one
+// request succeeded.
+static oserr_t
+__AskForHsmClock(
+    _In_ struct BcmDisplayHw* hw)
+{
+    oserr_t status;
+
+    if (hw->HsmRequest == BcmDisplayHsmAsked) {
+        return OS_EOK;
+    }
+    if (hw->Config.Platform.SetMinClockRate == NULL) {
+        BcmDisplayLog(&hw->Config.Platform, "bcm2712: no way to raise the HDMI HSM clock, hot plug is not read");
+        return OS_ENOTSUPPORTED;
+    }
+
+    status = __RaiseClock(hw, BcmDisplayClockHdmiHsm, "HDMI HSM", BCM_DISPLAY_HDMI_HSM_FLOOR_HZ);
+    if (status != OS_EOK) {
+        return status;
+    }
+    hw->HsmRequest = BcmDisplayHsmAsked;
+    return OS_EOK;
+}
+
+static oserr_t
+__ReadHotplug(
+    _In_  struct BcmDisplayHw*      hw,
+    _Out_ struct BcmDisplayHotplug* hotplugOut)
+{
+    oserr_t status;
+
+    // Without a running HSM clock the read would stop the CPU.
+    status = __AskForHsmClock(hw);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return Bcm2712HdmiReadHotplug(hw, hotplugOut);
+}
+
 static void
 __Destroy(
     _In_ struct BcmDisplayHw* hw)
@@ -356,6 +375,7 @@ static const struct BcmDisplayHwOps g_bcm2712Ops = {
     .DisableOutput = __DisableOutput,
     .ReadActiveList = __ReadActiveList,
     .DumpState = __DumpState,
+    .ReadHotplug = __ReadHotplug,
     .AckFrameInterrupt = Bcm2712Pv0AckFrameInterrupt,
     .Destroy = __Destroy
 };

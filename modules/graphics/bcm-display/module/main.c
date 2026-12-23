@@ -15,13 +15,17 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * bcm-display module: entry points, driver contract handlers, interrupt event
- * descriptor, worker job, setup job, render wait job and locks. Follows the
- * single-execution-unit locking model documented in
+ * descriptor, worker job, detection job, setup job, render wait job and locks.
+ * Follows the single-execution-unit locking model documented in
  * modules/graphics/v3d/module/main.c.
+ *
+ * The requests of the display contract run as jobs of their own, one for each
+ * request. Each takes g_lock before it reaches display-common
+ * (DisplayRequestBegin in modules/graphics/display-common/protocol.c).
  *
  * The worker runs BcmDisplayServiceStep when it is woken (frame interrupt,
  * a new list, a held present, the render wait job) and every
- * BCM_DISPLAY_POLL_PERIOD_NS while the scaler has not taken a list. It also
+ * BCM_DISPLAY_POLL_FRAMES while the scaler has not taken a list. It also
  * polls a present that waits for rendering, but only after the render wait
  * job failed.
  *
@@ -31,6 +35,20 @@
  * read the held present, never while it waits. The unload stops it, which
  * wakes the futex word it waits on, and joins it before the setup job ends
  * and before the display service stops, as the job reads the service.
+ *
+ * The detection job starts when the platform is up. It looks for a monitor and
+ * reads its EDID (detect.c), which waits for the I2C driver, so it runs without
+ * g_lock and apart from the jobs that handle requests. Then it takes g_lock and
+ * starts the display service, whatever the detection found.
+ * From then on the job looks for a change of the monitor, one round at a time
+ * (BcmDisplayHotplugRound). It sleeps until a hot plug interrupt signals its event.
+ * It also wakes for the second read of an EDID after a failure, that of the first look
+ * included, so the display service never waits for a second read. When a hot plug line
+ * is missing it polls (BcmDisplayHotplugNeedsPoll). It holds g_lock for the register
+ * read and to keep and report a change, never while it reads the EDID.
+ * The unload cancels the job, wakes it and joins it first. A job that sleeps ends at
+ * once. The join can take as long as one wait for the I2C driver, 12 seconds, while the
+ * job reads an EDID.
  *
  * The setup job (render.c) sets up the render sources of display images. It
  * calls deviced and the graphics service, and waits for their answers
@@ -79,7 +97,10 @@ enum __EventState {
     __EventInIoSet
 };
 
+// An event descriptor that a fast handler signals, and the job that OnEvent wakes
+// for it. Name is used in the log.
 struct __Event {
+    const char*       Name;
     struct usched_mtx Lock;
     struct usched_cnd Wakeup;
     int               Descriptor;
@@ -89,14 +110,57 @@ struct __Event {
 
 static struct BcmDisplayDevice g_device = {
     .EventDescriptor = -1,
+    .Hotplug.Descriptor = -1,
     .Output = {
         .ActiveSlotIdx = -1,
         .PendingSlotIdx = -1
     }
 };
+
+// The monotonic time (ns) at which the start of the platform began. The display
+// service takes it as the generation of the device.
+static uint64_t          g_startedAt;
+
+// The module lock. It guards g_device, display-common and the hardware layer.
+//
+// A usched mutex blocks only the job that waits for it, so a job may hold it
+// while it sleeps. These jobs take it, and none of them is the job that reads the
+// module's I/O set. That job receives the replies of deviced, which a holder can
+// wait for, so it must never wait for this lock. OnEvent and __OnProtocolDevice,
+// which run on it, take only locks that are never held during a wait.
+// - A request of the display contract. It sleeps in a change of the mode and when
+//   it turns the output off, and it waits for deviced in the clock requests and the
+//   HDMI reset of a start.
+// - The worker job and the cleanup job of the session handles. They sleep when they
+//   turn off the output of a session that ended.
+// - A request of the driver contract. The last registered node starts the platform,
+//   which waits for deviced and syslogd.
+// - The setup job, the render wait job and the detection job. They hold it for short
+//   steps, and the detection job for the start of the display service. When the monitor
+//   changed, the detection job sends the event to the clients with the lock held, as
+//   display-common does with its events.
+// - The unload. It sleeps between its tries to stop the display service.
+//
+// A mode switch holds the lock from the stop of the old mode to the end of the start.
+// It waits at most one frame of the old mode and about 25 ms when every block answers
+// at once. When they do not, the limits are: the pixel valve stop (three frames, 125 ms
+// at 24 Hz), four waits for the packet slots (100 ms each), HDMI active (1 s), the FIFO
+// (2 ms), and the answers of deviced to three clock requests and, on the BCM2712, a
+// reset (about 1 s each). A start that fails stops the output once more.
+//
+// Behind the switch wait: every other display request, also those of clients without
+// control, the worker's look at the frame counter and at held presents, the end of a
+// session whose client is gone, the report of a render source, a question for the
+// module's protocols, and the unload. Each finds the output either on in one mode or
+// off when it gets the lock.
 static struct usched_mtx g_lock;
-static struct __Event    g_event = { .Descriptor = -1 };
+
+// g_event wakes the worker, for frame interrupts and for the module's own requests.
+// g_hotplugEvent wakes the detection job, for the hot plug lines and for the unload.
+static struct __Event    g_event = { .Name = "frame interrupt", .Descriptor = -1 };
+static struct __Event    g_hotplugEvent = { .Name = "hot plug", .Descriptor = -1 };
 static uuid_t            g_worker = UUID_INVALID;
+static uuid_t            g_detect = UUID_INVALID;
 static uuid_t            g_setup = UUID_INVALID;
 static uuid_t            g_renderWait = UUID_INVALID;
 static uuid_t            g_sessionCleanup = UUID_INVALID;
@@ -129,17 +193,25 @@ __Now(
 }
 
 static void
+__Wake(
+    _In_ struct __Event* event)
+{
+    usched_mtx_lock(&event->Lock);
+    event->WakeRequested = true;
+    usched_cnd_notify_one(&event->Wakeup);
+    usched_mtx_unlock(&event->Lock);
+}
+
+static void
 __WakeWorker(void)
 {
-    usched_mtx_lock(&g_event.Lock);
-    g_event.WakeRequested = true;
-    usched_cnd_notify_one(&g_event.Wakeup);
-    usched_mtx_unlock(&g_event.Lock);
+    __Wake(&g_event);
 }
 
 static oserr_t
 __OpenEvent(
-    _Out_ int* descriptorOut)
+    _In_  struct __Event* event,
+    _Out_ int*            descriptorOut)
 {
     int descriptor;
     int nonBlocking = 1;
@@ -147,23 +219,23 @@ __OpenEvent(
 
     descriptor = eventd(0, EVT_RESET_EVENT);
     if (descriptor < 0) {
-        ERROR("bcm-display: creating interrupt event failed: %i", errno);
+        ERROR("bcm-display: creating %s event failed: %i", event->Name, errno);
         return OS_EUNKNOWN;
     }
-    usched_mtx_lock(&g_event.Lock);
-    g_event.Descriptor = descriptor;
-    g_event.State = __EventOpen;
-    usched_mtx_unlock(&g_event.Lock);
+    usched_mtx_lock(&event->Lock);
+    event->Descriptor = descriptor;
+    event->State = __EventOpen;
+    usched_mtx_unlock(&event->Lock);
 
     result = ioctl(descriptor, FIONBIO, &nonBlocking);
     if (result != 0) {
-        ERROR("bcm-display: making interrupt event non-blocking failed: %i", result);
+        ERROR("bcm-display: making %s event non-blocking failed: %i", event->Name, result);
         return OS_EUNKNOWN;
     }
 
-    usched_mtx_lock(&g_event.Lock);
-    g_event.State = __EventInIoSet;
-    usched_mtx_unlock(&g_event.Lock);
+    usched_mtx_lock(&event->Lock);
+    event->State = __EventInIoSet;
+    usched_mtx_unlock(&event->Lock);
 
     result = ioset_ctrl(
         gracht_server_get_aio_handle(__crt_get_module_server()),
@@ -175,10 +247,10 @@ __OpenEvent(
         }
     );
     if (result != 0) {
-        ERROR("bcm-display: adding interrupt event to I/O set failed: %i", result);
-        usched_mtx_lock(&g_event.Lock);
-        g_event.State = __EventOpen;
-        usched_mtx_unlock(&g_event.Lock);
+        ERROR("bcm-display: adding %s event to I/O set failed: %i", event->Name, result);
+        usched_mtx_lock(&event->Lock);
+        event->State = __EventOpen;
+        usched_mtx_unlock(&event->Lock);
         return OS_EUNKNOWN;
     }
     *descriptorOut = descriptor;
@@ -186,18 +258,19 @@ __OpenEvent(
 }
 
 static void
-__CloseEvent(void)
+__CloseEvent(
+    _In_ struct __Event* event)
 {
     enum __EventState state;
     int               descriptor;
     int               result;
 
-    usched_mtx_lock(&g_event.Lock);
-    state = g_event.State;
-    descriptor = g_event.Descriptor;
-    g_event.State = __EventClosed;
-    g_event.Descriptor = -1;
-    usched_mtx_unlock(&g_event.Lock);
+    usched_mtx_lock(&event->Lock);
+    state = event->State;
+    descriptor = event->Descriptor;
+    event->State = __EventClosed;
+    event->Descriptor = -1;
+    usched_mtx_unlock(&event->Lock);
 
     if (state == __EventInIoSet) {
         result = ioset_ctrl(
@@ -210,40 +283,52 @@ __CloseEvent(void)
             }
         );
         if (result != 0) {
-            WARNING("bcm-display: removing interrupt event from I/O set failed: %i", result);
+            WARNING("bcm-display: removing %s event from I/O set failed: %i", event->Name, result);
         }
     }
     if (state != __EventClosed) {
         result = close(descriptor);
         if (result != 0) {
-            WARNING("bcm-display: closing interrupt event failed: %i", result);
+            WARNING("bcm-display: closing %s event failed: %i", event->Name, result);
         }
     }
 }
 
+// Closes both events. No interrupt line may use one any more.
 static void
-__TakeEventCounter(void)
+__CloseEvents(void)
+{
+    __CloseEvent(&g_event);
+    g_device.EventDescriptor = -1;
+    __CloseEvent(&g_hotplugEvent);
+    g_device.Hotplug.Descriptor = -1;
+}
+
+static void
+__TakeEventCounter(
+    _In_ struct __Event* event)
 {
     unsigned int signal;
     int          raised = 0;
 
-    if (ioctl(g_event.Descriptor, FIONREAD, &raised) != 0) {
-        WARNING("bcm-display: querying interrupt event failed: %i", errno);
+    if (ioctl(event->Descriptor, FIONREAD, &raised) != 0) {
+        WARNING("bcm-display: querying %s event failed: %i", event->Name, errno);
         return;
     }
     if (raised <= 0) {
         return;
     }
     errno = 0;
-    if (read(g_event.Descriptor, &signal, sizeof(signal)) != sizeof(signal)) {
-        WARNING("bcm-display: reading interrupt event failed: %i", errno);
+    if (read(event->Descriptor, &signal, sizeof(signal)) != sizeof(signal)) {
+        WARNING("bcm-display: reading %s event failed: %i", event->Name, errno);
     }
 }
 
 static void
 __WaitForWork(
-    _In_ bool     timed,
-    _In_ uint64_t untilNs)
+    _In_ struct __Event* event,
+    _In_ bool            timed,
+    _In_ uint64_t        untilNs)
 {
     struct timespec until;
 
@@ -252,16 +337,16 @@ __WaitForWork(
         until.tv_nsec = (long)(untilNs % NSEC_PER_SEC);
     }
 
-    usched_mtx_lock(&g_event.Lock);
-    while (!g_event.WakeRequested) {
+    usched_mtx_lock(&event->Lock);
+    while (!event->WakeRequested) {
         if (!timed) {
-            usched_cnd_wait(&g_event.Wakeup, &g_event.Lock);
-        } else if (usched_cnd_timedwait(&g_event.Wakeup, &g_event.Lock, &until) != 0) {
+            usched_cnd_wait(&event->Wakeup, &event->Lock);
+        } else if (usched_cnd_timedwait(&event->Wakeup, &event->Lock, &until) != 0) {
             break;
         }
     }
-    g_event.WakeRequested = false;
-    usched_mtx_unlock(&g_event.Lock);
+    event->WakeRequested = false;
+    usched_mtx_unlock(&event->Lock);
 }
 
 static void
@@ -292,20 +377,24 @@ __WorkerJob(
 
     (void)argument;
     while (!usched_is_cancelled(cancellationToken)) {
-        __WaitForWork(timed, nextPoll);
+        __WaitForWork(&g_event, timed, nextPoll);
+
+        // The clock is read with the lock held. The wait for the lock can take as
+        // long as a mode switch, and with a time from before the switch the step
+        // would report the new list as not taken much too early.
+        usched_mtx_lock(&g_lock);
         if (__Now(&now) != OS_EOK) {
+            usched_mtx_unlock(&g_lock);
             WARNING_ONCE(bcm_display_worker_clock, "bcm-display: worker failed to read monotonic clock");
-            if (usched_job_sleep_us(BCM_DISPLAY_POLL_PERIOD_NS / NSEC_PER_USEC) != 0) {
+            if (usched_job_sleep_us(BCM_DISPLAY_RETRY_SLEEP_NS / NSEC_PER_USEC) != 0) {
                 WARNING_ONCE(bcm_display_worker_sleep, "bcm-display: worker failed to sleep: %i", errno);
             }
             continue;
         }
-
-        usched_mtx_lock(&g_lock);
         if (g_device.Stage == BcmDisplayDeviceServing) {
             BcmDisplayServiceStep(&g_device, now);
             timed = BcmDisplayServiceNeedsPoll(&g_device);
-            nextPoll = now + BCM_DISPLAY_POLL_PERIOD_NS;
+            nextPoll = now + BcmDisplayServiceFramesNs(&g_device, BCM_DISPLAY_POLL_FRAMES);
         } else {
             timed = false;
         }
@@ -365,51 +454,18 @@ __UndoPlatformStart(void)
             ERROR("bcm-display: stopping platform after service failure failed: %u", status);
         }
         if (g_device.StartStep == BcmDisplayStartNone) {
-            __CloseEvent();
-            g_device.EventDescriptor = -1;
+            __CloseEvents();
         }
     }
     g_device.Stage = BcmDisplayDeviceStopped;
 }
 
+// Starts the display service on the started platform. Called with g_lock held.
 static void
-__StartIfReady(void)
+__StartService(void)
 {
-    uint64_t now;
-    uuid_t   hvsId;
-    oserr_t  status;
-
-    if (g_device.Stage != BcmDisplayDeviceCollecting || !__AllNodesPresent()) {
-        return;
-    }
-
-    g_device.Server = __crt_get_module_server();
-    g_device.Authenticate = DisplayAuthenticateVali;
-    g_device.WakeWorker = __WakeWorker;
-
-    status = __Now(&now);
-    if (status != OS_EOK) {
-        ERROR("bcm-display: reading monotonic clock failed: %u", status);
-        g_device.Stage = BcmDisplayDeviceStopped;
-        return;
-    }
-
-    status = __OpenEvent(&g_device.EventDescriptor);
-    if (status != OS_EOK) {
-        __CloseEvent();
-        g_device.Stage = BcmDisplayDeviceStopped;
-        return;
-    }
-
-    status = BcmDisplayPlatformStart(&g_device);
-    if (status != OS_EOK) {
-        if (g_device.StartStep < BcmDisplayStartInterruptsReserved) {
-            __CloseEvent();
-            g_device.EventDescriptor = -1;
-        }
-        g_device.Stage = BcmDisplayDeviceStopped;
-        return;
-    }
+    uuid_t  hvsId;
+    oserr_t status;
 
     // The handle service comes first: the first open needs its registration.
     status = BcmDisplaySessionHandlesStart(&g_device, &g_sessionCleanup);
@@ -418,7 +474,7 @@ __StartIfReady(void)
         return;
     }
 
-    status = BcmDisplayServiceStart(&g_device, now);
+    status = BcmDisplayServiceStart(&g_device, g_startedAt);
     if (status != OS_EOK) {
         // The job ends when it runs next. It needs g_lock to see the stop,
         // so the unload joins it and closes the registration.
@@ -429,9 +485,133 @@ __StartIfReady(void)
 
     g_device.Stage = BcmDisplayDeviceServing;
     hvsId = g_device.Nodes[BcmDisplayNodeHvs]->Base.Id;
-    NOTICE("bcm-display %u: %s HDMI0 display service ready (1920x1080 @ 60 Hz)",
+    NOTICE("bcm-display %u: %s HDMI0 display service ready",
            hvsId, g_device.SoC == BcmDisplaySoCBcm2711 ? "BCM2711" : "BCM2712");
     __AnnounceProtocol(hvsId);
+}
+
+// Sleeps until the detection job must look at the monitor again, and runs that round.
+// A wake of the unload ends it without a round.
+static void
+__RunNextHotplugRound(
+    _In_ const void* cancellationToken)
+{
+    const struct BcmDisplayHotplugWatch* watch = &g_device.Hotplug;
+    bool                                 timed = BcmDisplayHotplugNeedsPoll(&g_device);
+    uint64_t                             nextRound = watch->LastRoundAt + BCM_DISPLAY_HOTPLUG_POLL_NS;
+    uint64_t                             now;
+
+    // The second read of an EDID has its own time, also when the job polls.
+    if (watch->SecondRead == BcmDisplaySecondReadWaiting) {
+        timed = true;
+        nextRound = watch->SecondReadAt;
+    }
+    __WaitForWork(&g_hotplugEvent, timed, nextRound);
+    if (usched_is_cancelled(cancellationToken)) {
+        return;
+    }
+    if (__Now(&now) != OS_EOK) {
+        WARNING_ONCE(bcm_display_hotplug_clock, "bcm-display: hot plug round failed to read monotonic clock");
+        if (usched_job_sleep_us(BCM_DISPLAY_RETRY_SLEEP_NS / NSEC_PER_USEC) != 0) {
+            WARNING_ONCE(bcm_display_hotplug_sleep, "bcm-display: hot plug round failed to sleep: %i", errno);
+        }
+
+        // The wake may have been an interrupt, so the next try must not wait.
+        __Wake(&g_hotplugEvent);
+        return;
+    }
+
+    BcmDisplayHotplugRound(&g_device, cancellationToken, now);
+}
+
+// Looks for a monitor, starts the display service, and then looks for a change of the
+// monitor until the unload. The start does not depend on what was found, as there is
+// a list of modes for every case.
+static void
+__DetectionJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    enum BcmDisplayDeviceStage stage;
+    oserr_t                    status;
+
+    (void)argument;
+    status = __Now(&g_device.Hotplug.LastRoundAt);
+    if (status != OS_EOK) {
+        WARNING("bcm-display: reading monotonic clock failed (%u), the first hot plug times are not exact", status);
+        g_device.Hotplug.LastRoundAt = g_startedAt;
+    }
+    BcmDisplayDetect(&g_device, cancellationToken);
+
+    // The unload cancels the job before it stops the platform.
+    if (usched_is_cancelled(cancellationToken)) {
+        return;
+    }
+    usched_mtx_lock(&g_lock);
+    __StartService();
+    stage = g_device.Stage;
+    usched_mtx_unlock(&g_lock);
+
+    // A failed start of the service stops the platform, and then there is no register
+    // to look at.
+    if (stage != BcmDisplayDeviceServing) {
+        return;
+    }
+    while (!usched_is_cancelled(cancellationToken)) {
+        __RunNextHotplugRound(cancellationToken);
+    }
+}
+
+static void
+__StartIfReady(void)
+{
+    oserr_t status;
+
+    if (g_device.Stage != BcmDisplayDeviceCollecting || !__AllNodesPresent()) {
+        return;
+    }
+
+    g_device.Server = __crt_get_module_server();
+    g_device.Authenticate = DisplayAuthenticateVali;
+    g_device.WakeWorker = __WakeWorker;
+
+    status = __Now(&g_startedAt);
+    if (status != OS_EOK) {
+        ERROR("bcm-display: reading monotonic clock failed: %u", status);
+        g_device.Stage = BcmDisplayDeviceStopped;
+        return;
+    }
+
+    status = __OpenEvent(&g_event, &g_device.EventDescriptor);
+    if (status != OS_EOK) {
+        __CloseEvent(&g_event);
+        g_device.Stage = BcmDisplayDeviceStopped;
+        return;
+    }
+    status = __OpenEvent(&g_hotplugEvent, &g_device.Hotplug.Descriptor);
+    if (status != OS_EOK) {
+        WARNING("bcm-display: no event for the hot plug lines (%u), the hot plug state is polled", status);
+        __CloseEvent(&g_hotplugEvent);
+    }
+
+    status = BcmDisplayPlatformStart(&g_device);
+    if (status != OS_EOK) {
+        if (g_device.StartStep < BcmDisplayStartInterruptsReserved) {
+            __CloseEvents();
+        }
+        g_device.Stage = BcmDisplayDeviceStopped;
+        return;
+    }
+
+    g_device.Stage = BcmDisplayDeviceDetecting;
+    g_detect = usched_job_queue(__DetectionJob, NULL);
+    if (g_detect == UUID_INVALID) {
+        ERROR("bcm-display: queueing detection job failed, the display starts without looking for a monitor");
+
+        // Without the job nobody looks at the monitor after an interrupt.
+        BcmDisplayHotplugLinesDisable(&g_device);
+        __StartService();
+    }
 }
 
 static void
@@ -504,6 +684,8 @@ OnLoad(void)
     usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
     usched_mtx_init(&g_event.Lock, USCHED_MUTEX_PLAIN);
     usched_cnd_init(&g_event.Wakeup);
+    usched_mtx_init(&g_hotplugEvent.Lock, USCHED_MUTEX_PLAIN);
+    usched_cnd_init(&g_hotplugEvent.Wakeup);
     g_device.ModuleLock = &g_lock;
     BcmDisplayRenderInitialize(&g_device);
     BcmDisplayRenderWaitInitialize(&g_device);
@@ -553,7 +735,7 @@ __StopService(void)
         if (status != OS_EBUSY) {
             return;
         }
-        if (usched_job_sleep_us(BCM_DISPLAY_POLL_PERIOD_NS / NSEC_PER_USEC) != 0) {
+        if (usched_job_sleep_us(BCM_DISPLAY_RETRY_SLEEP_NS / NSEC_PER_USEC) != 0) {
             WARNING_ONCE(bcm_display_unload_sleep, "bcm-display: unload sleep failed: %i", errno);
         }
         if (__Now(&now) != OS_EOK) {
@@ -569,6 +751,29 @@ OnUnload(void)
 {
     oserr_t status;
     int     exitCode;
+
+    // A start that runs now ends first, so g_detect names its job, and no later
+    // node begins another start.
+    usched_mtx_lock(&g_lock);
+    if (g_device.Stage == BcmDisplayDeviceCollecting) {
+        g_device.Stage = BcmDisplayDeviceStopped;
+    }
+    usched_mtx_unlock(&g_lock);
+
+    // The detection job starts the display service, so it ends before anything
+    // is stopped. A job that has ended cannot be cancelled any more (ENOENT).
+    if (g_detect != UUID_INVALID) {
+        if (usched_job_cancel(g_detect) != 0 && errno != ENOENT) {
+            ERROR("bcm-display: cancelling detection job failed: %i", errno);
+            return;
+        }
+        __Wake(&g_hotplugEvent);
+        if (usched_job_join(g_detect, &exitCode) != 0) {
+            ERROR("bcm-display: joining detection job failed: %i", errno);
+            return;
+        }
+        g_detect = UUID_INVALID;
+    }
 
     if (g_worker != UUID_INVALID) {
         if (usched_job_cancel(g_worker) != 0) {
@@ -636,8 +841,7 @@ OnUnload(void)
         }
     }
     if (g_device.StartStep == BcmDisplayStartNone) {
-        __CloseEvent();
-        g_device.EventDescriptor = -1;
+        __CloseEvents();
         for (uint32_t i = 0; i < BcmDisplayNodeCount; i++) {
             if (g_device.Nodes[i] != NULL) {
                 __FreeDescription(&g_device.Nodes[i]->Base);
@@ -645,8 +849,27 @@ OnUnload(void)
             }
         }
     }
+    BcmDisplayDetectionFree(&g_device);
     g_device.Stage = BcmDisplayDeviceStopped;
     usched_mtx_unlock(&g_lock);
+}
+
+// Wakes the job of event when descriptor is its descriptor.
+static bool
+__TakeSignal(
+    _In_ struct __Event* event,
+    _In_ int             descriptor)
+{
+    usched_mtx_lock(&event->Lock);
+    if (event->State != __EventInIoSet || descriptor != event->Descriptor) {
+        usched_mtx_unlock(&event->Lock);
+        return false;
+    }
+    __TakeEventCounter(event);
+    event->WakeRequested = true;
+    usched_cnd_notify_one(&event->Wakeup);
+    usched_mtx_unlock(&event->Lock);
+    return true;
 }
 
 oserr_t
@@ -657,16 +880,21 @@ OnEvent(
         return OS_ENOENT;
     }
 
-    usched_mtx_lock(&g_event.Lock);
-    if (g_event.State != __EventInIoSet || event->data.iod != g_event.Descriptor) {
-        usched_mtx_unlock(&g_event.Lock);
-        return OS_ENOENT;
+    if (__TakeSignal(&g_event, event->data.iod) || __TakeSignal(&g_hotplugEvent, event->data.iod)) {
+        return OS_EOK;
     }
-    __TakeEventCounter();
-    g_event.WakeRequested = true;
-    usched_cnd_notify_one(&g_event.Wakeup);
-    usched_mtx_unlock(&g_event.Lock);
-    return OS_EOK;
+    return OS_ENOENT;
+}
+
+oserr_t
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
+{
+    // The devices of this driver are not removed while the system runs.
+    (void)deviceId;
+    (void)reason;
+    return OS_ENOTSUPPORTED;
 }
 
 void

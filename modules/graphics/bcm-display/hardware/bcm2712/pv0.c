@@ -32,8 +32,7 @@ __Failed(
     return BcmDisplayStepFailed(hw, "PV0", step, status);
 }
 
-#define __PV0_VIDEN_TIMEOUT_US 50000U
-#define __PV0_FIFO_DRAIN_US    20000U
+#define __PV0_FIFO_DRAIN_US 20000U
 
 oserr_t
 Bcm2712Pv0IsRunning(
@@ -75,6 +74,7 @@ oserr_t
 Bcm2712Pv0StopVideo(
     _In_ struct BcmDisplayHw* hw)
 {
+    uint32_t timeout = BcmDisplayVideoStopTimeoutUs(hw->RefreshMillihertz);
     uint32_t vctrl = 0;
     uint32_t waited = 0;
 
@@ -86,7 +86,7 @@ Bcm2712Pv0StopVideo(
         return __Failed(hw, "video stop", OS_EDEVFAULT);
     }
 
-    while (waited < __PV0_VIDEN_TIMEOUT_US) {
+    while (waited < timeout) {
         if (!BcmDisplayRegRead(&hw->Config.PixelValve, PV0_VCONTROL, &vctrl)) {
             return __Failed(hw, "video stop", OS_EDEVFAULT);
         }

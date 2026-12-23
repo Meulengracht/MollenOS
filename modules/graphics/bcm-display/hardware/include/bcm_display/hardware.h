@@ -34,8 +34,8 @@
 // Maximum linear stride alignment exposed to display-common (bytes).
 #define BCM_DISPLAY_STRIDE_ALIGNMENT 64U
 
-// Maximum single image byte size accepted in Stage 4 (16 MiB).
-#define BCM_DISPLAY_MAX_IMAGE_BYTES (16ULL * 1024ULL * 1024ULL)
+// Maximum single image byte size (32 MiB). A 3840x2160 image has 33177600 bytes.
+#define BCM_DISPLAY_MAX_IMAGE_BYTES (32ULL * 1024ULL * 1024ULL)
 
 // Word offset where the display list RAM starts in both HVS5 and HVS6.
 #define BCM_DISPLAY_SCALER_DLIST_OFFSET 0x4000U
@@ -58,17 +58,30 @@ enum BcmDisplayScalerStepping {
 
 /**
  * @brief Current state of output 0 in the hardware backend.
- * Off: The scaler channel, the pixel valve and the HDMI PHY are stopped.
- * Starting: EnableOutput has begun to change the hardware and has not
- *           finished. A failed EnableOutput stops everything again and goes
- *           back to Off. When that stop fails too, the state stays Starting
- *           and DisableOutput tries the stop again.
+ * Off: The scaler channel, the pixel valve and the HDMI PHY are stopped. A
+ *      failed EnableOutput stops everything again and ends here.
  * On: The output shows the list of the last EnableOutput or Present.
+ * StopFailed: A step of the last stop failed, in DisableOutput or after a
+ *             failed EnableOutput. The other steps ran, so parts of the output
+ *             may still run. DisableOutput tries every step again, and
+ *             EnableOutput may start the output over it.
  */
 enum BcmDisplayOutputPower {
     BcmDisplayOutputOff = 0,
-    BcmDisplayOutputStarting,
-    BcmDisplayOutputOn
+    BcmDisplayOutputOn,
+    BcmDisplayOutputStopFailed
+};
+
+/**
+ * @brief Whether ReadHotplug has the HSM clock it needs.
+ * NotAsked: The firmware was not asked for the clock yet, or the request
+ *           failed. The next ReadHotplug asks.
+ * Asked: The firmware set the clock. Nothing in the module lowers it again, so
+ *        ReadHotplug only reads the register.
+ */
+enum BcmDisplayHsmRequest {
+    BcmDisplayHsmNotAsked = 0,
+    BcmDisplayHsmAsked
 };
 
 // Size of each text part of struct BcmDisplayHwState, with the final zero.
@@ -115,6 +128,27 @@ struct BcmDisplayHwState {
     char     Encoder[BCM_DISPLAY_STATE_TEXT_BYTES];
 };
 
+/**
+ * @brief Whether a monitor is on the HDMI cable.
+ * Unknown: The state could not be read.
+ * Absent: The hot plug line is low.
+ * Connected: The hot plug line is high.
+ */
+enum BcmDisplayMonitorState {
+    BcmDisplayMonitorUnknown = 0,
+    BcmDisplayMonitorAbsent,
+    BcmDisplayMonitorConnected
+};
+
+/**
+ * @brief One reading of the hot plug register.
+ * RawValue: The whole register word, for the log.
+ */
+struct BcmDisplayHotplug {
+    enum BcmDisplayMonitorState State;
+    uint32_t                    RawValue;
+};
+
 /** @brief Register windows passed to either backend at initialization. */
 struct BcmDisplayHwConfig {
     struct BcmDisplayRegSpace    Scaler;
@@ -150,16 +184,21 @@ struct BcmDisplayHwOps {
         struct BcmDisplayHw* hw);
 
     /**
-     * @brief Enables output 0 in the fixed 1920x1080 @ 60 Hz mode showing
-     * plane. Writes the plane list to slotOut and turns on the vertical front
-     * porch interrupt. On failure it stops the scaler channel, the pixel
-     * valve and the HDMI PHY again, so nothing reads the image any more.
-     * OutputState is Off afterwards, or Starting when that stop failed too.
+     * @brief Enables output 0 in the given mode showing plane, which must
+     * have the size of the mode. The caller has checked the mode against the
+     * limits of the chip (BcmDisplayCheckTiming in limits.h). Writes the slot
+     * of the plane list to slotOut and turns on the vertical front porch
+     * interrupt. On failure it stops the scaler channel, the pixel valve and
+     * the HDMI PHY again, so nothing reads the image any more. OutputState is
+     * Off afterwards, or StopFailed when that stop failed too.
+     * An output that is on must be stopped with DisableOutput first, also for
+     * another mode. When that stop failed, the start can still be tried.
      */
     oserr_t (*EnableOutput)(
-        struct BcmDisplayHw*          hw,
-        const struct BcmDisplayPlane* plane,
-        uint32_t*                     slotOut);
+        struct BcmDisplayHw*               hw,
+        const struct BcmDisplayOutputMode* mode,
+        const struct BcmDisplayPlane*      plane,
+        uint32_t*                          slotOut);
 
     /**
      * @brief Writes a new unscaled plane list into the alternate slot and
@@ -172,7 +211,10 @@ struct BcmDisplayHwOps {
 
     /**
      * @brief Masks the frame interrupt, disables the pixel valve, HDMI video
-     * and PHY, and stops the scaler channel.
+     * and PHY, and stops the scaler channel. Every step runs, also after one
+     * that failed. Each step logs its own failure.
+     * @return OS_EOK with OutputState Off, or the error of the first step that
+     *         failed with OutputState StopFailed.
      */
     oserr_t (*DisableOutput)(
         struct BcmDisplayHw* hw);
@@ -194,6 +236,26 @@ struct BcmDisplayHwOps {
         struct BcmDisplayHw*      hw,
         struct BcmDisplayHwState* stateOut);
 
+    /**
+     * @brief Reads the hot plug register of HDMI0. Writes no register. The HDMI
+     * window must be mapped and the clocks of the HDMI0 node must be on
+     * (DevicePrepare).
+     * The first call asks the firmware for the lowest HSM clock rate. The
+     * firmware leaves that clock at 0 Hz when the board started without a
+     * monitor, and a register access then stops the CPU, also when the clock is
+     * switched on. When the request fails, the register is not read and the next
+     * call asks again. After a request that succeeded every call only reads the
+     * register (HsmRequest).
+     *
+     * @return OS_EOK, the error of the clock request, OS_ENOTSUPPORTED when the
+     *         platform has no clock request, or OS_EDEVFAULT when the register
+     *         lies outside the mapped window. Every failure is logged, and
+     *         hotplugOut is unchanged then.
+     */
+    oserr_t (*ReadHotplug)(
+        struct BcmDisplayHw*      hw,
+        struct BcmDisplayHotplug* hotplugOut);
+
     /** @brief Acknowledges any pending pixel valve frame interrupt. */
     void (*AckFrameInterrupt)(
         struct BcmDisplayHw* hw);
@@ -203,13 +265,22 @@ struct BcmDisplayHwOps {
         struct BcmDisplayHw* hw);
 };
 
+/**
+ * @brief One hardware backend.
+ * RefreshMillihertz is the refresh rate of the mode EnableOutput was last
+ * called with, or 0 before the first call. The stop of the pixel valve waits
+ * for frames of that rate.
+ * HsmRequest tells whether ReadHotplug has asked for its clock.
+ */
 struct BcmDisplayHw {
     const struct BcmDisplayHwOps* Ops;
     enum BcmDisplaySoC            SoC;
     enum BcmDisplayScalerStepping Stepping;
     enum BcmDisplayOutputPower    OutputState;
     struct BcmDisplayHwConfig     Config;
+    enum BcmDisplayHsmRequest     HsmRequest;
     uint32_t                      ActiveChannel;
+    uint32_t                      RefreshMillihertz;
     uint32_t                      ListWords;
     uint32_t                      NextSlotIndex;
     void*                         Private;

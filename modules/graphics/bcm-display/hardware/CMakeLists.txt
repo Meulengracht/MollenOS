@@ -4,6 +4,7 @@
 
 add_library(bcm-display-hardware STATIC
     common/avi.c
+    common/limits.c
     common/mode.c
     bcm2711/hvs5.c
     bcm2711/pv2.c
@@ -18,4 +19,4 @@ target_include_directories(bcm-display-hardware PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
-target_link_libraries(bcm-display-hardware PUBLIC display-common)
+target_link_libraries(bcm-display-hardware PUBLIC display-common edid)

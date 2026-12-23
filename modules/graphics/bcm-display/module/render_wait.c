@@ -21,7 +21,7 @@
  * woke the word or the present's deadline passed. The worker then checks the
  * held present (BcmDisplayServiceStep) as before. While the job works, the
  * worker does not poll held presents. After a failed futex call the job
- * stops waiting, and the worker polls every BCM_DISPLAY_POLL_PERIOD_NS again.
+ * stops waiting, and the worker polls every BCM_DISPLAY_POLL_FRAMES again.
  *
  * One round:
  * 1. The worker steps with a present held and calls
@@ -115,7 +115,8 @@ __Fail(
         return;
     }
     ERROR(__WAIT_FORMAT "%s failed: %u, the worker polls held presents every %llu ms from now on",
-          __WAIT_ARGS(name), call, status, (unsigned long long)(BCM_DISPLAY_POLL_PERIOD_NS / NSEC_PER_MSEC));
+          __WAIT_ARGS(name), call, status,
+          (unsigned long long)(BcmDisplayServiceFramesNs(device, BCM_DISPLAY_POLL_FRAMES) / NSEC_PER_MSEC));
     if (device->RenderWait.State != BcmDisplayRenderWaitStopping) {
         device->RenderWait.State = BcmDisplayRenderWaitFailed;
     }

@@ -168,11 +168,16 @@ __ReleaseKept(
  * Taking the answer frees the core's entry, and the place is freed right
  * after. Both happen here and only here, so each kept request is answered at
  * most once and freed exactly once, also when no reply may be sent.
+ * The reply is sent last, from a copy of the request. A send does not switch
+ * jobs, but nothing here depends on that. Another job could keep a new request
+ * at this index, answer the other waits or free every place at detach.
  */
 static void
 __AnswerKept(
     _In_ uint32_t waitIndex)
 {
+    _Alignas(struct gracht_message) uint8_t storage[__KEPT_REQUEST_BYTES];
+    struct gracht_message*    request = (struct gracht_message*)&storage[0];
     struct __KeptRequest*     kept = &g_replies.Requests[waitIndex];
     struct GraphicsWaitAnswer answer;
     oserr_t                   status;
@@ -191,10 +196,16 @@ __AnswerKept(
         __ReleaseKept(kept);
         return;
     }
-    if (answer.Reply == GraphicsWaitReplySend) {
-        __SendReply(kept->Message, &answer);
+    if (answer.Reply != GraphicsWaitReplySend) {
+        __ReleaseKept(kept);
+        return;
     }
+
+    // Nothing of g_replies may be used after the send, so the place is free
+    // before it.
+    gracht_server_defer_message(kept->Message, request);
     __ReleaseKept(kept);
+    __SendReply(request, &answer);
 }
 
 void
@@ -202,6 +213,8 @@ GraphicsWaitRepliesAnswer(void)
 {
     uint32_t i;
 
+    // If a detach ever ran during one of the sends, it would set the capacity to
+    // zero. So the capacity is read again for each index.
     for (i = 0; i < g_replies.Capacity; i++) {
         __AnswerKept(i);
     }

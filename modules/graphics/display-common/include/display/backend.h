@@ -17,8 +17,9 @@
  * Display backend
  * - The calls display-common makes into the hardware side of a display
  *   module, and the callbacks a module supplies for control and events.
- * - The hardware side reports back through DisplayServiceListTaken and
- *   DisplayServiceOutputChanged (display/service.h).
+ * - The hardware side reports back through DisplayServiceListTaken,
+ *   DisplayServiceOutputStopped and DisplayServiceOutputChanged
+ *   (display/service.h).
  * - A module that can wait on rendering also supplies render source calls
  *   (struct DisplayRenderSourceOps), and reports through
  *   DisplayServiceRenderSourceDone and DisplayServiceRenderProgress.
@@ -46,12 +47,16 @@ struct DisplayScanout {
 };
 
 /**
- * Backend calls. They run on the same serialized executor as display-common.
- * They must not call back into display-common and must not wait for another
- * request on that executor.
+ * Backend calls. They run with the module lock held, as display-common does
+ * (display/protocol.h). They may sleep, but they must not take that lock, must
+ * not wait for another request of the display contract, and must not call back
+ * into display-common. The one call back that is allowed is
+ * DisplayServiceOutputStopped from a failing Apply.
  *
  * DescribeOutput and DescribeMode answer from state the backend keeps. They
- * never touch the hardware, because check_state uses them.
+ * never touch the hardware, because check_state uses them. The list of modes
+ * may only change between two calls into display-common, and it then gets
+ * another ListNumber.
  *
  * CreateImage makes storage of at least size bytes that the scaler can read,
  * and a grant token for it that only receiver may attach. On failure it
@@ -69,10 +74,18 @@ struct DisplayScanout {
  * and display-common calls UnshareImage again later.
  *
  * Apply gives the hardware a new list for the output: the scanout, or nothing
- * when scanout is NULL (the output is turned off). Present gives the hardware
- * a new list that shows another image in the mode the output already has.
- * Success means the list was given to the hardware. Failure means the
- * hardware still uses the list it had. Later the backend reports through
+ * when scanout is NULL (the output is turned off). A scanout with another mode
+ * than the output has changes the mode. Present gives the hardware a new list
+ * that shows another image in the mode the output already has. The ModeIndex of
+ * that scanout can belong to a list of modes that is gone, so Present must not
+ * use it.
+ *
+ * Success means the list was given to the hardware. Failure means that the new
+ * list is not used, and that the hardware may still read the list it had. There
+ * is one exception: when Apply stopped the output for a new mode and could not
+ * start it again, no list is left. The backend then calls
+ * DisplayServiceOutputStopped before Apply returns the error.
+ * After a success the backend reports later through
  * DisplayServiceListTaken that the hardware took the list with this sequence.
  * Until then the hardware may still read the images of earlier lists.
  */
@@ -133,12 +146,12 @@ struct DisplayRenderSourceRequest {
 /**
  * Render source calls. Optional: a backend without them has no bit
  * DISPLAY_FEATURE_RENDER_WAIT, and attach_render_source and present_rendered
- * answer OS_ENOTSUPPORTED. When given, every member must be set. They run on
- * the same serialized executor as display-common and must not wait.
+ * answer OS_ENOTSUPPORTED. When given, every member must be set. They run with
+ * the module lock held, as the backend calls do, and must not wait.
  *
  * Attach records the request and returns. It must not wait for the graphics
- * service: the module does that work outside the executor, and then reports
- * the result with DisplayServiceRenderSourceDone, on the executor. On failure
+ * service: the module does that work without the module lock, and then takes the
+ * lock and reports the result with DisplayServiceRenderSourceDone. On failure
  * nothing is recorded and no report follows. display-common calls it at most
  * once for each image while an attach runs.
  *
@@ -184,12 +197,16 @@ struct DisplayBackend {
 };
 
 /**
- * Decides whether a caller may open a control session. The module supplies
- * it. Returns OS_EOK to allow it, OS_EPERMISSIONS to refuse it, or another
- * error when the check itself failed. The error is the answer to open.
+ * Decides whether a caller may open a control session (Check) or the console
+ * session (CheckConsole). The module supplies both. They return OS_EOK to allow
+ * it, OS_EPERMISSIONS to refuse it, or another error when the check itself
+ * failed. The error is the answer to open.
  */
 struct DisplayControlCheck {
     oserr_t (*Check)(
+        _In_ void*                       context,
+        _In_ const struct DisplayCaller* caller);
+    oserr_t (*CheckConsole)(
         _In_ void*                       context,
         _In_ const struct DisplayCaller* caller);
     void* Context;
@@ -214,7 +231,7 @@ struct DisplaySessionHandle {
 /**
  * Makes and ends session handles. The module supplies them, because
  * display-common makes no OS call itself. Both calls are required. They run
- * on the same serialized executor as display-common and must not wait.
+ * with the module lock held, as the backend calls do, and must not wait.
  *
  * Create makes a resource, a single-use token for it that only the security
  * group principal can import, and then closes the module's own first

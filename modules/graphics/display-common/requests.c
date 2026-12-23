@@ -15,9 +15,10 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Display requests
- * - The Gracht handlers of the display contract. Each one authenticates the
- *   request, copies the wire values, calls display-common and answers. An
- *   error answer carries zero outputs.
+ * - The Gracht handlers of the display contract. Each one takes the module
+ *   lock and authenticates the request (DisplayRequestBegin), copies the wire
+ *   values, calls display-common, releases the lock and answers. An error
+ *   answer carries zero outputs.
  * - A failed answer is logged. It undoes nothing: a repeated request finds
  *   the result again, as display.gr describes for each call.
  */
@@ -47,11 +48,14 @@ ctt_display_get_device_invocation(
     oserr_t                      status;
 
     status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        DisplayServiceDescribe(request.Service, &info);
+        DisplayRequestEnd(&request);
+    }
     if (status == OS_EOK && index != 0) {
         status = OS_ENOENT;
     }
     if (status == OS_EOK) {
-        DisplayServiceDescribe(request.Service, &info);
         response.DeviceId = info.DeviceId;
         response.DeviceGeneration = info.DeviceGeneration;
         // The highest version open accepts. Bit 0 of Features tells whether
@@ -70,31 +74,26 @@ ctt_display_get_device_invocation(
 }
 
 /**
- * @brief Opens the session and copies the reference and the token of the
- * session handle to the wire.
+ * @brief Opens the session of a request that has begun, and copies the reference
+ * and the token of the session handle to the wire.
  * @return OS_EOK, or the first error with nothing written to the outputs.
  */
 static oserr_t
 __OpenSession(
-    _In_  const struct gracht_message*  message,
+    _In_  const struct DisplayRequest*  request,
     _In_  uuid_t                        deviceId,
     _In_  uint32_t                      version,
     _In_  uint32_t                      flags,
     _Out_ struct ctt_displaysessionref* sessionOut,
     _Out_ struct sys_grant_token*       tokenOut)
 {
-    struct DisplayRequest    request;
     struct DisplaySessionRef session;
     struct sys_grant_token   wireToken;
     GrantToken_t             token;
     oserr_t                  status;
     oserr_t                  closeStatus;
 
-    status = DisplayRequestBegin(message, &request);
-    if (status != OS_EOK) {
-        return status;
-    }
-    status = DisplaySessionOpen(request.Service, &request.Caller, deviceId, version, flags, &session, &token);
+    status = DisplaySessionOpen(request->Service, &request->Caller, deviceId, version, flags, &session, &token);
     if (status != OS_EOK) {
         return status;
     }
@@ -104,7 +103,7 @@ __OpenSession(
     status = __ToSysGrantToken(&token, &wireToken);
     if (status != OS_EOK) {
         ERROR("display: the session token of session %u could not be encoded: %u", session.Slot, status);
-        closeStatus = DisplaySessionClose(request.Service, &request.Caller, &session);
+        closeStatus = DisplaySessionClose(request->Service, &request->Caller, &session);
         if (closeStatus != OS_EOK) {
             ERROR("display: closing session %u after the failed encoding failed: %u", session.Slot, closeStatus);
         }
@@ -122,11 +121,16 @@ ctt_display_open_invocation(
     _In_ const uint32_t         version,
     _In_ const uint32_t         flags)
 {
+    struct DisplayRequest        request;
     struct ctt_displaysessionref session = { 0 };
     struct sys_grant_token       token = { 0 };
     oserr_t                      status;
 
-    status = __OpenSession(message, deviceId, version, flags, &session, &token);
+    status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        status = __OpenSession(&request, deviceId, version, flags, &session, &token);
+        DisplayRequestEnd(&request);
+    }
     __CheckAnswer("open", ctt_display_open_response(message, status, &session, &token));
 }
 
@@ -142,6 +146,7 @@ ctt_display_close_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplaySessionClose(request.Service, &request.Caller, &session);
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("close", ctt_display_close_response(message, status));
 }
@@ -161,10 +166,12 @@ ctt_display_get_output_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayOutputQuery(request.Service, &request.Caller, &session, index, &info);
+        DisplayRequestEnd(&request);
     }
     if (status == OS_EOK) {
         response.State = (enum ctt_displayoutputstate)info.State;
         response.ModeCount = info.ModeCount;
+        response.ListNumber = info.ListNumber;
     }
     __CheckAnswer("get_output", ctt_display_get_output_response(message, status, &response));
 }
@@ -185,6 +192,7 @@ ctt_display_get_mode_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayModeQuery(request.Service, &request.Caller, &session, output, index, &mode);
+        DisplayRequestEnd(&request);
     }
     if (status == OS_EOK) {
         response.Width = mode.Width;
@@ -196,12 +204,13 @@ ctt_display_get_mode_invocation(
 }
 
 /**
- * @brief Creates the image and copies the reference and token to the wire.
+ * @brief Creates the image for a request that has begun, and copies the
+ * reference and token to the wire.
  * @return OS_EOK, or the first error with nothing written to the outputs.
  */
 static oserr_t
 __CreateImage(
-    _In_  const struct gracht_message*              message,
+    _In_  const struct DisplayRequest*              request,
     _In_  const struct ctt_displaysessionref*       sessionRef,
     _In_  uint64_t                                  creationId,
     _In_  const struct ctt_displayimagedescription* wireDescription,
@@ -209,7 +218,6 @@ __CreateImage(
     _Out_ struct sys_grant_token*                   tokenOut,
     _Out_ uint64_t*                                 sizeOut)
 {
-    struct DisplayRequest          request;
     struct DisplaySessionRef       session = __DisplaySessionFromWire(sessionRef);
     struct DisplayImageDescription description = __DisplayDescriptionFromWire(wireDescription);
     struct DisplayObjectRef        image;
@@ -217,13 +225,9 @@ __CreateImage(
     struct sys_grant_token         token;
     oserr_t                        status;
 
-    status = DisplayRequestBegin(message, &request);
-    if (status != OS_EOK) {
-        return status;
-    }
     status = DisplayImageCreate(
-        request.Service,
-        &request.Caller,
+        request->Service,
+        &request->Caller,
         &session,
         creationId,
         &description,
@@ -254,12 +258,17 @@ ctt_display_create_image_invocation(
     _In_ const uint64_t                            creationId,
     _In_ const struct ctt_displayimagedescription* description)
 {
+    struct DisplayRequest       request;
     struct ctt_displayobjectref image = { 0 };
     struct sys_grant_token      token = { 0 };
     uint64_t                    size = 0;
     oserr_t                     status;
 
-    status = __CreateImage(message, sessionRef, creationId, description, &image, &token, &size);
+    status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        status = __CreateImage(&request, sessionRef, creationId, description, &image, &token, &size);
+        DisplayRequestEnd(&request);
+    }
     __CheckAnswer("create_image", ctt_display_create_image_response(message, status, &image, &token, size));
 }
 
@@ -277,6 +286,7 @@ ctt_display_release_image_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayImageRelease(request.Service, &request.Caller, &session, &image);
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("release_image", ctt_display_release_image_response(message, status));
 }
@@ -296,6 +306,7 @@ ctt_display_check_state_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayStateCheck(request.Service, &request.Caller, &session, output, &state);
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("check_state", ctt_display_check_state_response(message, status));
 }
@@ -315,6 +326,7 @@ ctt_display_apply_state_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayStateApply(request.Service, &request.Caller, &session, output, &state);
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("apply_state", ctt_display_apply_state_response(message, status));
 }
@@ -335,33 +347,30 @@ ctt_display_present_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayImagePresent(request.Service, &request.Caller, &session, output, &image, requestId);
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("present", ctt_display_present_response(message, status));
 }
 
 /**
- * @brief Shares the image and copies the token to the wire.
+ * @brief Shares the image for a request that has begun, and copies the token to
+ * the wire.
  * @return OS_EOK, or the first error with nothing written to the output.
  */
 static oserr_t
 __ShareImage(
-    _In_  const struct gracht_message*        message,
+    _In_  const struct DisplayRequest*        request,
     _In_  const struct ctt_displaysessionref* sessionRef,
     _In_  const struct ctt_displayobjectref*  imageRef,
     _Out_ struct sys_grant_token*             tokenOut)
 {
-    struct DisplayRequest    request;
     struct DisplaySessionRef session = __DisplaySessionFromWire(sessionRef);
     struct DisplayObjectRef  image = __DisplayObjectFromWire(imageRef);
     struct sys_grant_token   wireToken;
     GrantToken_t             token;
     oserr_t                  status;
 
-    status = DisplayRequestBegin(message, &request);
-    if (status != OS_EOK) {
-        return status;
-    }
-    status = DisplayImageShare(request.Service, &request.Caller, &session, &image, &token);
+    status = DisplayImageShare(request->Service, &request->Caller, &session, &image, &token);
     if (status != OS_EOK) {
         return status;
     }
@@ -383,10 +392,15 @@ ctt_display_share_image_invocation(
     _In_ const struct ctt_displaysessionref* sessionRef,
     _In_ const struct ctt_displayobjectref*  imageRef)
 {
+    struct DisplayRequest  request;
     struct sys_grant_token token = { 0 };
     oserr_t                status;
 
-    status = __ShareImage(message, sessionRef, imageRef, &token);
+    status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        status = __ShareImage(&request, sessionRef, imageRef, &token);
+        DisplayRequestEnd(&request);
+    }
     __CheckAnswer("share_image", ctt_display_share_image_response(message, status, &token));
 }
 
@@ -405,6 +419,7 @@ ctt_display_attach_render_source_invocation(
     status = DisplayRequestBegin(message, &request);
     if (status == OS_EOK) {
         status = DisplayRenderSourceAttach(request.Service, &request.Caller, &session, &image, graphicsDeviceId);
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("attach_render_source", ctt_display_attach_render_source_response(message, status));
 }
@@ -434,6 +449,7 @@ ctt_display_present_rendered_invocation(
             requestId,
             renderPoint
         );
+        DisplayRequestEnd(&request);
     }
     __CheckAnswer("present_rendered", ctt_display_present_rendered_response(message, status));
 }

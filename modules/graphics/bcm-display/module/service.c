@@ -37,9 +37,18 @@ __SlotIndexFromWord(
     return -1;
 }
 
-// Milliseconds from the last output start to now. The worker reads the clock
-// before it takes the module lock, so its time can lie a little before a
-// start made while it waited. That case counts as 0 ms.
+uint64_t
+BcmDisplayServiceFramesNs(
+    _In_ const struct BcmDisplayDevice* device,
+    _In_ uint32_t                       frames)
+{
+    uint64_t ms = BcmDisplayFramesToUs(device->Output.ActiveMode.Timing.RefreshMillihertz, frames) / USEC_PER_MSEC;
+
+    return ms * NSEC_PER_MSEC;
+}
+
+// Milliseconds from the last output start to now. A time that does not lie after
+// the start counts as 0 ms.
 static uint64_t
 __MsSinceOutputStart(
     _In_ const struct BcmDisplayOutputState* outState,
@@ -74,18 +83,80 @@ __NoteOutputStart(
     outState->FrameWatch = BcmDisplayFramesWaiting;
 }
 
+static const char*
+__SignalText(
+    _In_ const struct BcmDisplayOutputMode* mode)
+{
+    if (mode->Signal == BcmDisplaySignalDvi) {
+        return "DVI";
+    }
+    return mode->VendorPacket ? "HDMI with the vendor packet" : "HDMI";
+}
+
+/**
+ * @brief Finds a mode of the list that clients see, and how to drive it. The
+ * list is the one of the kept detection. Without a detection it is the one
+ * fixed mode, driven as an HDMI monitor that does not take the vendor packet.
+ * @param modeOut Receives the mode. Unchanged when there is none.
+ * @return true, or false for an index outside the list.
+ */
+static bool
+__FindMode(
+    _In_  const struct BcmDisplayDevice* device,
+    _In_  uint32_t                       index,
+    _Out_ struct BcmDisplayOutputMode*   modeOut)
+{
+    const struct BcmDisplayDetection* detection = device->Detection;
+
+    if (detection == NULL) {
+        if (index != 0) {
+            return false;
+        }
+        modeOut->Timing = *BcmDisplayFixedMode1080p60();
+        modeOut->Signal = BcmDisplaySignalHdmi;
+        modeOut->VendorPacket = false;
+        return true;
+    }
+
+    if (index >= detection->ModeCount) {
+        return false;
+    }
+    modeOut->Timing = detection->Modes[index].Timing;
+    modeOut->Signal = detection->Signal;
+    modeOut->VendorPacket = detection->VendorPacket;
+    return true;
+}
+
+enum DisplayOutputState
+BcmDisplayServiceMonitorState(
+    _In_Opt_ const struct BcmDisplayDetection* detection)
+{
+    if (detection == NULL) {
+        return DisplayOutputUnknown;
+    }
+    switch (detection->Hotplug.State) {
+        case BcmDisplayMonitorConnected: return DisplayOutputConnected;
+        case BcmDisplayMonitorAbsent: return DisplayOutputDisconnected;
+        case BcmDisplayMonitorUnknown: break;
+    }
+    return DisplayOutputUnknown;
+}
+
 static oserr_t
 __DescribeOutput(
     _In_  void*                     context,
     _In_  uint32_t                  output,
     _Out_ struct DisplayOutputInfo* infoOut)
 {
-    (void)context;
+    const struct BcmDisplayDevice*    device = context;
+    const struct BcmDisplayDetection* detection = device->Detection;
+
     if (output != 0U) {
         return OS_ENOENT;
     }
-    infoOut->State = DisplayOutputConnected;
-    infoOut->ModeCount = 1U;
+    infoOut->State = BcmDisplayServiceMonitorState(detection);
+    infoOut->ModeCount = detection != NULL ? detection->ModeCount : 1U;
+    infoOut->ListNumber = detection != NULL ? detection->ListNumber : BCM_DISPLAY_FIXED_LIST_NUMBER;
     return OS_EOK;
 }
 
@@ -96,16 +167,19 @@ __DescribeMode(
     _In_  uint32_t            index,
     _Out_ struct DisplayMode* modeOut)
 {
-    const struct BcmDisplayTiming* mode = BcmDisplayFixedMode1080p60();
+    const struct BcmDisplayDevice* device = context;
+    struct BcmDisplayOutputMode    mode;
 
-    (void)context;
-    if (output != 0U || index != 0U) {
+    if (output != 0U || !__FindMode(device, index, &mode)) {
         return OS_ENOENT;
     }
-    modeOut->Width = mode->HActive;
-    modeOut->Height = mode->VActive;
-    modeOut->RefreshRate = mode->RefreshMillihertz;
+    modeOut->Width = mode.Timing.HActive;
+    modeOut->Height = mode.Timing.VActive;
+    modeOut->RefreshRate = mode.Timing.RefreshMillihertz;
     modeOut->Flags = 0U;
+    if (device->Detection != NULL && device->Detection->Modes[index].Preferred) {
+        modeOut->Flags = DISPLAY_MODE_PREFERRED;
+    }
     return OS_EOK;
 }
 
@@ -159,33 +233,141 @@ __UnshareImage(
     return BcmDisplayStorageUnshare(token);
 }
 
+// Compares every field of two timings. The structure has padding, so its bytes
+// cannot be compared.
+static bool
+__SameTiming(
+    _In_ const struct BcmDisplayTiming* a,
+    _In_ const struct BcmDisplayTiming* b)
+{
+    return a->HActive == b->HActive && a->HFrontPorch == b->HFrontPorch &&
+           a->HSyncWidth == b->HSyncWidth && a->HBackPorch == b->HBackPorch &&
+           a->VActive == b->VActive && a->VFrontPorch == b->VFrontPorch &&
+           a->VSyncWidth == b->VSyncWidth && a->VBackPorch == b->VBackPorch &&
+           a->PixelClockHz == b->PixelClockHz && a->RefreshMillihertz == b->RefreshMillihertz &&
+           a->Vic == b->Vic && a->HdmiVideoCode == b->HdmiVideoCode && a->Shape == b->Shape &&
+           a->HSyncPositive == b->HSyncPositive && a->VSyncPositive == b->VSyncPositive;
+}
+
+// Compares two whole mode descriptions. Two monitors can have the same timing, and one
+// of them takes DVI and the other HDMI. The output must then start again.
+static bool
+__SameMode(
+    _In_ const struct BcmDisplayOutputMode* a,
+    _In_ const struct BcmDisplayOutputMode* b)
+{
+    return __SameTiming(&a->Timing, &b->Timing) && a->Signal == b->Signal && a->VendorPacket == b->VendorPacket;
+}
+
+// Ends the scanout use of one display list slot. A failure is logged.
+static void
+__EndSlotUse(
+    _In_ struct BcmDisplayDevice* device,
+    _In_ int                      slotIdx)
+{
+    oserr_t status;
+
+    status = BcmDisplayStorageEndUse(&device->Output.SlotUses[slotIdx]);
+    if (status != OS_EOK) {
+        ERROR("bcm-display: ending the DMA use of slot %d failed: %u", slotIdx, status);
+    }
+}
+
+void
+BcmDisplayServiceOutputOff(
+    _In_ struct BcmDisplayDevice* device)
+{
+    struct BcmDisplayOutputState* outState = &device->Output;
+
+    __EndSlotUse(device, 0);
+    __EndSlotUse(device, 1);
+    outState->ActiveSlotIdx = -1;
+    outState->PendingAction = BcmDisplayPendingNone;
+    outState->PendingSlotIdx = -1;
+    outState->PendingSlotWord = 0U;
+    outState->FrameWatch = BcmDisplayFramesOff;
+    outState->ActiveMode = (struct BcmDisplayOutputMode) { 0 };
+}
+
+// Starts the output in a mode, with a list for plane, and notes the mode. An
+// output that is on is stopped first. When a step of that stop fails, the other
+// steps have run and the start is still tried, as it sets up every block again.
+// The stop and the start sleep, for the times listed at g_lock in main.c.
+static oserr_t
+__StartOutput(
+    _In_  struct BcmDisplayDevice*           device,
+    _In_  const struct BcmDisplayOutputMode* mode,
+    _In_  const struct BcmDisplayPlane*      plane,
+    _Out_ uint32_t*                          slotWordOut)
+{
+    oserr_t status;
+
+    NOTICE("bcm-display: starting the output in %ux%u @ %u mHz, %llu kHz, %s",
+           mode->Timing.HActive, mode->Timing.VActive, mode->Timing.RefreshMillihertz,
+           (unsigned long long)(mode->Timing.PixelClockHz / 1000U), __SignalText(mode));
+    if (device->Hw->OutputState != BcmDisplayOutputOff) {
+        status = device->Hw->Ops->DisableOutput(device->Hw);
+        if (status != OS_EOK) {
+            ERROR("bcm-display: stopping the output for another mode failed: %u, the start is tried", status);
+        }
+    }
+
+    // Frames of the old mode must not count as frames of the new one.
+    (void)BcmDisplayInterruptTake(device);
+
+    status = device->Hw->Ops->EnableOutput(device->Hw, mode, plane, slotWordOut);
+    if (status != OS_EOK) {
+        // The backend logged the failed step, and the caller logs the status.
+        return status;
+    }
+    device->Output.ActiveMode = *mode;
+    __NoteOutputStart(device);
+    return OS_EOK;
+}
+
+// Notes a failed start of the output. Nothing is shown any more, neither the new
+// list nor the one before, and display-common learns it, so both agree that the
+// output is off. The next Apply starts it again.
+static void
+__NoteFailedStart(
+    _In_ struct BcmDisplayDevice* device)
+{
+    oserr_t status;
+
+    // The uses end first, as display-common frees released images in the call.
+    BcmDisplayServiceOutputOff(device);
+    status = DisplayServiceOutputStopped(device->Display, 0U);
+    if (status != OS_EOK) {
+        ERROR("bcm-display: reporting the stopped output failed: %u", status);
+    }
+}
+
+/**
+ * @brief Gives the scaler a list that shows scanout.
+ * @param start The mode to start the output in, or NULL to show the picture in
+ *              the mode the output has.
+ * @return OS_EOK, or an error. After an error of a start the output is off.
+ *         After any other error the output still shows what it did.
+ */
 static oserr_t
 __SubmitScanout(
-    _In_ struct BcmDisplayDevice*     device,
-    _In_ uint32_t                     output,
-    _In_ const struct DisplayScanout* scanout,
-    _In_ uint64_t                     sequence,
-    _In_ bool                         allowEnable)
+    _In_     struct BcmDisplayDevice*           device,
+    _In_     const struct DisplayScanout*       scanout,
+    _In_     uint64_t                           sequence,
+    _In_Opt_ const struct BcmDisplayOutputMode* start)
 {
     struct BcmDisplayOutputState* outState = &device->Output;
     struct BcmDisplayImage*       image = scanout->Storage;
     struct BcmDisplayPlane        plane;
     uint32_t                      slotWord = 0;
-    bool                          outputStarted = false;
     int                           nextSlotIdx;
     oserr_t                       status;
-    oserr_t                       endStatus;
 
-    if (output != 0U || scanout->ModeIndex != 0U) {
-        return OS_ENOENT;
-    }
     if (image == NULL || scanout->Description == NULL) {
         return OS_EINVALPARAMS;
     }
-    if (outState->PendingAction != BcmDisplayPendingNone) {
-        return OS_EBUSY;
-    }
 
+    // The slot after the active one is free, as no list is pending.
     nextSlotIdx = (int)(device->Hw->NextSlotIndex & 1U);
     status = BcmDisplayStorageBeginUse(image, &outState->SlotUses[nextSlotIdx]);
     if (status != OS_EOK) {
@@ -201,32 +383,24 @@ __SubmitScanout(
         .DeviceAddress = image->DeviceAddress + scanout->Description->Offset
     };
 
-    if (device->Hw->OutputState == BcmDisplayOutputOff) {
-        if (!allowEnable) {
-            endStatus = BcmDisplayStorageEndUse(&outState->SlotUses[nextSlotIdx]);
-            if (endStatus != OS_EOK) {
-                ERROR("bcm-display: ending unused DMA token failed: %u", endStatus);
-            }
-            return OS_EBUSY;
+    if (start != NULL) {
+        status = __StartOutput(device, start, &plane, &slotWord);
+        if (status != OS_EOK) {
+            ERROR("bcm-display: starting the output failed: %u, the output is off", status);
+            __NoteFailedStart(device);
+            return status;
         }
-        status = device->Hw->Ops->EnableOutput(device->Hw, &plane, &slotWord);
-        outputStarted = true;
     } else {
         status = device->Hw->Ops->Present(device->Hw, &plane, &slotWord);
-    }
-
-    if (status != OS_EOK) {
-        ERROR("bcm-display: submitting scanout list failed: %u", status);
-        endStatus = BcmDisplayStorageEndUse(&outState->SlotUses[nextSlotIdx]);
-        if (endStatus != OS_EOK) {
-            ERROR("bcm-display: ending DMA use after submit failure failed: %u", endStatus);
+        if (status != OS_EOK) {
+            ERROR("bcm-display: submitting scanout list failed: %u", status);
+            __EndSlotUse(device, nextSlotIdx);
+            return status;
         }
-        return status;
-    }
-    if (outputStarted) {
-        __NoteOutputStart(device);
     }
 
+    // The use of the slot before stays until the scaler took this list, also
+    // after a new start (BcmDisplayServiceStep).
     outState->PendingAction = BcmDisplayPendingScanout;
     outState->PendingSlotIdx = __SlotIndexFromWord(slotWord);
     outState->PendingSlotWord = slotWord;
@@ -238,27 +412,15 @@ __SubmitScanout(
     return OS_EOK;
 }
 
+// Turns the output off. display-common hears of the taken list from the next
+// worker run, as it does for a list of the scaler.
 static oserr_t
-__Apply(
-    _In_ void*                        context,
-    _In_ uint32_t                     output,
-    _In_ const struct DisplayScanout* scanout,
-    _In_ uint64_t                     sequence)
+__TurnOff(
+    _In_ struct BcmDisplayDevice* device,
+    _In_ uint64_t                 sequence)
 {
-    struct BcmDisplayDevice*      device = context;
     struct BcmDisplayOutputState* outState = &device->Output;
     oserr_t                       status;
-    oserr_t                       endStatus;
-
-    if (output != 0U) {
-        return OS_ENOENT;
-    }
-    if (scanout != NULL) {
-        return __SubmitScanout(device, output, scanout, sequence, true);
-    }
-    if (outState->PendingAction != BcmDisplayPendingNone) {
-        return OS_EBUSY;
-    }
 
     status = device->Hw->Ops->DisableOutput(device->Hw);
     if (status != OS_EOK) {
@@ -266,17 +428,8 @@ __Apply(
         return status;
     }
 
-    for (int i = 0; i < 2; i++) {
-        endStatus = BcmDisplayStorageEndUse(&outState->SlotUses[i]);
-        if (endStatus != OS_EOK) {
-            ERROR("bcm-display: ending DMA use for slot %d on disable failed: %u", i, endStatus);
-        }
-    }
-    outState->ActiveSlotIdx = -1;
-    outState->FrameWatch = BcmDisplayFramesOff;
+    BcmDisplayServiceOutputOff(device);
     outState->PendingAction = BcmDisplayPendingDisable;
-    outState->PendingSlotIdx = -1;
-    outState->PendingSlotWord = 0U;
     outState->PendingSequence = sequence;
     if (device->WakeWorker != NULL) {
         device->WakeWorker();
@@ -284,6 +437,40 @@ __Apply(
     return OS_EOK;
 }
 
+// Shows a picture in a mode of the list, or turns the output off. The mode that
+// is on gets a new list, as a present does. A mode that differs in its timing, its
+// signal or the vendor packet needs a start, and so does an output that is off or
+// whose last stop failed.
+static oserr_t
+__Apply(
+    _In_ void*                        context,
+    _In_ uint32_t                     output,
+    _In_ const struct DisplayScanout* scanout,
+    _In_ uint64_t                     sequence)
+{
+    struct BcmDisplayDevice*    device = context;
+    struct BcmDisplayOutputMode mode;
+
+    if (output != 0U) {
+        return OS_ENOENT;
+    }
+    if (scanout != NULL && !__FindMode(device, scanout->ModeIndex, &mode)) {
+        return OS_ENOENT;
+    }
+    if (device->Output.PendingAction != BcmDisplayPendingNone) {
+        return OS_EBUSY;
+    }
+    if (scanout == NULL) {
+        return __TurnOff(device, sequence);
+    }
+    if (device->Hw->OutputState == BcmDisplayOutputOn && __SameMode(&mode, &device->Output.ActiveMode)) {
+        return __SubmitScanout(device, scanout, sequence, NULL);
+    }
+    return __SubmitScanout(device, scanout, sequence, &mode);
+}
+
+// Shows another picture in the mode the output has. The mode index of scanout is
+// not used, as it belongs to the list the mode was chosen from.
 static oserr_t
 __Present(
     _In_ void*                        context,
@@ -293,10 +480,16 @@ __Present(
 {
     struct BcmDisplayDevice* device = context;
 
+    if (output != 0U) {
+        return OS_ENOENT;
+    }
     if (scanout == NULL) {
         return OS_EINVALPARAMS;
     }
-    return __SubmitScanout(device, output, scanout, sequence, false);
+    if (device->Hw->OutputState != BcmDisplayOutputOn || device->Output.PendingAction != BcmDisplayPendingNone) {
+        return OS_EBUSY;
+    }
+    return __SubmitScanout(device, scanout, sequence, NULL);
 }
 
 static const struct DisplayBackendOps g_displayBackendOps = {
@@ -309,6 +502,27 @@ static const struct DisplayBackendOps g_displayBackendOps = {
     .Apply = __Apply,
     .Present = __Present
 };
+
+// Logs which modes the clients get. Without a kept detection it is the fixed mode.
+static void
+__LogModeList(
+    _In_ const struct BcmDisplayDevice* device)
+{
+    const struct BcmDisplayDetection* detection = device->Detection;
+    struct BcmDisplayOutputMode       first;
+
+    if (detection == NULL) {
+        WARNING("bcm-display: no result of a monitor detection is kept, the only mode is 1920x1080 @ 60 Hz");
+        return;
+    }
+    if (!__FindMode(device, 0U, &first)) {
+        ERROR("bcm-display: mode list %u is empty, clients cannot use the output", detection->ListNumber);
+        return;
+    }
+    NOTICE("bcm-display: mode list %u has %u modes, driven as %s. Mode 0 is %ux%u @ %u mHz",
+           detection->ListNumber, detection->ModeCount, __SignalText(&first),
+           first.Timing.HActive, first.Timing.VActive, first.Timing.RefreshMillihertz);
+}
 
 oserr_t
 BcmDisplayServiceStart(
@@ -341,6 +555,8 @@ BcmDisplayServiceStart(
     device->Output.PendingSlotIdx = -1;
     device->Output.PendingAction = BcmDisplayPendingNone;
     device->Output.FrameWatch = BcmDisplayFramesOff;
+    device->Output.ActiveMode = (struct BcmDisplayOutputMode) { 0 };
+    __LogModeList(device);
 
     status = DisplayServiceCreate(
         &info,
@@ -356,7 +572,7 @@ BcmDisplayServiceStart(
     }
     device->ServiceStep = BcmDisplayServiceCreated;
 
-    status = DisplayProtocolAttach(device->Server, device->Display, device->Authenticate);
+    status = DisplayProtocolAttach(device->Server, device->Display, device->Authenticate, device->ModuleLock);
     if (status != OS_EOK) {
         ERROR("bcm-display: DisplayProtocolAttach failed: %u", status);
         undoStatus = DisplayServiceDestroy(device->Display);
@@ -430,7 +646,7 @@ __CountFrames(
 }
 
 // Logs the report of a display list the scaler has not taken within
-// BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS. The first line names the list, the list
+// BCM_DISPLAY_LIST_TAKE_FRAMES. The first line names the list, the list
 // word the scaler reads and the registers both SoCs have. The next lines
 // give the frame interrupt count and the first reading of the registers that
 // move while frames run, then the backend's text about the scaler and pixel
@@ -505,9 +721,9 @@ __ReportSecondSample(
 }
 
 // Checks a display list the scaler has not taken yet. The time counts from
-// the first worker run that saw the list. After BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS
+// the first worker run that saw the list. After BCM_DISPLAY_LIST_TAKE_FRAMES
 // the worker logs the report with a first register reading, and at least
-// BCM_DISPLAY_SECOND_SAMPLE_DELAY_NS later, on a later run, one line with a
+// BCM_DISPLAY_SECOND_SAMPLE_FRAMES later, on a later run, one line with a
 // second reading. The pending list itself stays as it is, and the worker
 // keeps checking it.
 static void
@@ -523,12 +739,14 @@ __CheckPendingList(
             outState->PendingCheck = BcmDisplayPendingTiming;
             break;
         case BcmDisplayPendingTiming:
-            if (now - outState->PendingSince >= BCM_DISPLAY_LIST_TAKE_TIMEOUT_NS) {
+            if (now - outState->PendingSince >=
+                BcmDisplayServiceFramesNs(device, BCM_DISPLAY_LIST_TAKE_FRAMES)) {
                 __ReportFirstSample(device, now);
             }
             break;
         case BcmDisplayPendingFirstSampleLogged:
-            if (now - outState->FirstSampleAt >= BCM_DISPLAY_SECOND_SAMPLE_DELAY_NS) {
+            if (now - outState->FirstSampleAt >=
+                BcmDisplayServiceFramesNs(device, BCM_DISPLAY_SECOND_SAMPLE_FRAMES)) {
                 __ReportSecondSample(device, now);
             }
             break;
@@ -570,10 +788,7 @@ BcmDisplayServiceStep(
         } else if (activeList == outState->PendingSlotWord) {
             retiredSlot = outState->ActiveSlotIdx;
             if (retiredSlot >= 0 && retiredSlot != outState->PendingSlotIdx) {
-                status = BcmDisplayStorageEndUse(&outState->SlotUses[retiredSlot]);
-                if (status != OS_EOK) {
-                    ERROR("bcm-display: ending retired slot %d DMA use failed: %u", retiredSlot, status);
-                }
+                __EndSlotUse(device, retiredSlot);
             }
             outState->ActiveSlotIdx = outState->PendingSlotIdx;
             sequence = outState->PendingSequence;
@@ -626,7 +841,7 @@ BcmDisplayServiceNeedsPoll(
     // While the render wait job works, it wakes the worker when a held
     // present's record changes or its deadline passes, so no poll is needed.
     // After a failed futex call the worker polls a held present every
-    // BCM_DISPLAY_POLL_PERIOD_NS until its jobs ended or its deadline passed.
+    // BCM_DISPLAY_POLL_FRAMES until its jobs ended or its deadline passed.
     // The deadline is 2 seconds away, so the period always comes first.
     if (!DisplayServiceRenderWaiting(device->Display, &wait)) {
         return false;

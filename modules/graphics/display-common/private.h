@@ -25,13 +25,14 @@
 #include <display/service.h>
 
 // Lists an output can have at once: the one the hardware shows, one a client
-// gave and the hardware has not taken yet, and the list that turns the output
-// off when the control session ends. apply_state, present and
-// present_rendered refuse a second list from a client with OS_EBUSY, so no
-// other list is ever added. A held present takes the place of the client's
-// list that was not taken yet, and it is dropped before the list that turns
-// the output off is added.
-#define DISPLAY_OUTPUT_LISTS 3U
+// gave and the hardware has not taken yet, the list that turns the output off or
+// shows the console when the control session ends, and the list that turns the
+// output off when the console session ends right after that. apply_state, present
+// and present_rendered refuse a second list from a client with OS_EBUSY, and a
+// stored console state waits until no list is pending, so no other list is ever
+// added. A held present takes the place of the client's list that was not taken
+// yet, and it is dropped before the list for the end of the session is added.
+#define DISPLAY_OUTPUT_LISTS 4U
 
 enum DisplayServiceState {
     DisplayServiceRunning,
@@ -56,10 +57,17 @@ enum DisplaySessionState {
     DisplaySessionStateDraining
 };
 
-/** What a session may do, decided at open. */
+/**
+ * What a session may do, decided at open.
+ * ReadOnly: Read the outputs and their modes.
+ * Control: Change what the outputs show. One session at a time.
+ * Console: Make images and store the console state of an output, which is shown
+ *          while no control session shows a picture. One session at a time.
+ */
 enum DisplaySessionAccess {
     DisplaySessionReadOnly,
-    DisplaySessionControl
+    DisplaySessionControl,
+    DisplaySessionConsole
 };
 
 /**
@@ -231,14 +239,52 @@ struct DisplayList {
 };
 
 /**
+ * The console state of an output.
+ * None: No state is stored.
+ * Waiting: A state is stored, and the newest list of the output is not its list.
+ *          DisplayConsoleShow gives the list when the console may be shown.
+ * Given: The newest list of the output is the list of the stored state.
+ * Failed: A state is stored, and the hardware refused its list after the answer
+ *         to apply_state was sent. It is tried again when the next control
+ *         session ends, and not before, as a start that fails can take long.
+ */
+enum DisplayConsoleState {
+    DisplayConsoleNone,
+    DisplayConsoleWaiting,
+    DisplayConsoleGiven,
+    DisplayConsoleFailed
+};
+
+/**
+ * What the console session wants an output to show.
+ * ListNumber: The number of the list of modes the state was chosen from.
+ * List: The list that shows it: its session, its image and its mode. The
+ *       sequence and the state of the list are not set. ListNumber and List are
+ *       only valid while State is not DisplayConsoleNone.
+ */
+struct DisplayConsole {
+    enum DisplayConsoleState State;
+    uint32_t                 ListNumber;
+    struct DisplayList       List;
+};
+
+/**
  * The lists of one output, oldest first. ListCount is zero until the service
- * gave the output its first list: until then it shows what the firmware set.
+ * gave the output its first list, and again after the output stopped. The output
+ * is off then.
  * LastSequence: The sequence of the newest list. Each new list gets the next.
+ * ControlledBy: The control session that decides what the output shows, or NULL.
+ *               A session decides from its first apply_state that the hardware
+ *               got, off included, or that left the output without a list, until
+ *               it ends. The console is not shown meanwhile.
+ * Console: The console state of the output.
  */
 struct DisplayOutputSlot {
-    struct DisplayList Lists[DISPLAY_OUTPUT_LISTS];
-    uint32_t           ListCount;
-    uint64_t           LastSequence;
+    struct DisplayList         Lists[DISPLAY_OUTPUT_LISTS];
+    uint32_t                   ListCount;
+    uint64_t                   LastSequence;
+    struct DisplaySessionSlot* ControlledBy;
+    struct DisplayConsole      Console;
 };
 
 /**
@@ -273,10 +319,23 @@ DisplayFindSession(
     _Out_ struct DisplaySessionSlot**     sessionOut);
 
 /**
- * @brief Resolves an open session that may change what the outputs show.
+ * @brief Resolves an open session that may make images and apply states: the
+ * control session or the console session.
  * @return OS_EOK, an error of DisplayFindSession, OS_EBUSY for a closing
  *         session or a stopping service, or OS_EPERMISSIONS for a read-only
  *         session.
+ */
+oserr_t
+DisplayFindImageSession(
+    _In_  struct DisplayService*          service,
+    _In_  const struct DisplayCaller*     caller,
+    _In_  const struct DisplaySessionRef* reference,
+    _Out_ struct DisplaySessionSlot**     sessionOut);
+
+/**
+ * @brief Resolves an open session that may change what the outputs show.
+ * @return OS_EOK, an error of DisplayFindImageSession, or OS_EPERMISSIONS for
+ *         any session but the control session.
  */
 oserr_t
 DisplayFindControlSession(
@@ -286,8 +345,9 @@ DisplayFindControlSession(
     _Out_ struct DisplaySessionSlot**     sessionOut);
 
 /**
- * @brief Ends a session: turns off the outputs that show its images, then
- * releases its images and revokes the token of its session handle.
+ * @brief Ends a session: turns off the outputs that show its images, or gives
+ * them back to the console, then releases its images and revokes the token of
+ * its session handle.
  * @return OS_EOK, or the backend error of turning an output off. The
  *         session is closing then, and nothing else changed. A failed
  *         revoke is logged, and the session ends all the same.
@@ -381,11 +441,131 @@ DisplayCollectImages(
     _In_ struct DisplaySessionSlot* session);
 
 /**
- * @brief Drops the held presents of the session first, then gives the
- * hardware a list that turns off every output whose newest list shows an
- * image of the session.
- * @return OS_EOK or the first backend error. Outputs turned off before the
- *         error keep their new list. Held presents are dropped either way.
+ * @brief Reads the description of an output from the backend after checking the
+ * index. Reaches no hardware.
+ * @return OS_EOK, OS_ENOENT for an index out of range, or the backend error.
+ */
+oserr_t
+DisplayDescribeOutput(
+    _In_  struct DisplayService*    service,
+    _In_  uint32_t                  output,
+    _Out_ struct DisplayOutputInfo* infoOut);
+
+/**
+ * @brief The newest list of an output, or NULL when it has none.
+ */
+struct DisplayList*
+DisplayNewestList(
+    _In_ struct DisplayOutputSlot* output);
+
+/**
+ * @brief Tells whether an output has a list the hardware has not taken yet.
+ * A held present counts too: it takes the place of such a list.
+ */
+bool
+DisplayHasPendingList(
+    _In_ const struct DisplayOutputSlot* output);
+
+/**
+ * @brief Gives a list to the hardware through Apply, and records it.
+ * @param list The list. Its sequence is set here.
+ * @return OS_EOK, OS_EBUSY when the output has no room for another list, or
+ *         the backend error. Nothing changes on failure, unless the backend
+ *         reported the output as stopped (DisplayServiceOutputStopped). The
+ *         output has no list then.
+ */
+oserr_t
+DisplayApplyList(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output,
+    _In_ struct DisplayList*    list);
+
+/**
+ * @brief The apply_state of the console session. Stores the state, and shows it
+ * when the console may be shown now. A state for OFF drops the stored state, and
+ * turns the output off when it shows the console.
+ * @param list The list of the checked state. Its image is NULL for OFF.
+ * @param listNumber The number of the list of modes the state is from.
+ * @return OS_EOK, also when the state is only stored. OS_EBUSY for OFF while the
+ *         hardware has not taken the list of the console. Otherwise the backend
+ *         error: the state is not stored, and the one before stays when the
+ *         output still has a list.
+ */
+oserr_t
+DisplayConsoleApply(
+    _In_ struct DisplayService*           service,
+    _In_ const struct DisplaySessionSlot* session,
+    _In_ uint32_t                         output,
+    _In_ const struct DisplayList*        list,
+    _In_ uint32_t                         listNumber);
+
+/**
+ * @brief Tells whether the console must be put on an output: a state is stored
+ * that the output does not show, its session is open, and no control session
+ * decides what the output shows. The one rule of when the console is shown.
+ */
+bool
+DisplayConsoleIsDue(
+    _In_ const struct DisplayOutputSlot* output);
+
+/**
+ * @brief Gives the hardware the list of the stored console state. The caller
+ * checked DisplayConsoleIsDue. A state from an older list of modes is dropped.
+ * @return OS_EOK. OS_ENOENT for a dropped state. OS_EBUSY when the backend takes
+ *         no list yet, and the state then waits. Otherwise the backend error, and
+ *         the state has failed.
+ */
+oserr_t
+DisplayConsoleGive(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output);
+
+/**
+ * @brief Puts the console on an output when it is due and no list is pending.
+ * While a list is pending, the state waits for the next DisplayServiceCollect.
+ * @return OS_EOK when nothing was to be done, otherwise as DisplayConsoleGive.
+ */
+oserr_t
+DisplayConsoleShow(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output);
+
+/**
+ * @brief Notes that the newest list of an output is no longer that of the
+ * console, because another list came or the output stopped. The stored state
+ * waits then.
+ */
+void
+DisplayConsoleOffScreen(
+    _In_ struct DisplayOutputSlot* output);
+
+/**
+ * @brief Notes that a session ends. When it is the control session that decided
+ * what the output shows, the console may be shown again, also a state whose list
+ * the hardware refused before. Makes no backend call.
+ */
+void
+DisplayConsoleControlEnds(
+    _In_ struct DisplayOutputSlot*        output,
+    _In_ const struct DisplaySessionSlot* session);
+
+/**
+ * @brief Drops every console state that shows the image, because the client
+ * released it or its session ended. An output that shows it keeps it until its
+ * next list.
+ */
+void
+DisplayConsoleForgetImage(
+    _In_ struct DisplayService*         service,
+    _In_ const struct DisplayImageSlot* image);
+
+/**
+ * @brief Ends what a session does with the outputs. Drops its held presents
+ * first. Every output whose newest list shows an image of the session then gets
+ * the list of the console, when one is due, or a list that turns it off. An
+ * output that the session had turned off gets the console too.
+ * @return OS_EOK or the first backend error. Outputs that got a new list before
+ *         the error keep it. Held presents are dropped either way.
  */
 oserr_t
 DisplayTurnOffSessionOutputs(
@@ -408,8 +588,8 @@ DisplayRepeatPresent(
 
 /**
  * @brief The checks of a new present that present and present_rendered
- * share: the output, the image, no list of the output waiting, and an image
- * that fits the mode the output shows.
+ * share: the output, the image, no list of the output waiting, a picture of the
+ * same session on the output, and an image that fits the mode the output shows.
  * @param listOut Receives the list that shows the image in that mode. Its
  *                state, sequence and render fields are not set.
  * @return OS_EOK or an error as present in display.gr.

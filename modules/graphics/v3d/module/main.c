@@ -43,8 +43,9 @@
  * rule:
  * - A graphics request never waits inside them. Their SHM and DMA calls and
  *   the syslog write are system calls that do not switch jobs.
- * - A send can let other jobs run, when the ring of its receiver is full. So
- *   no state is kept across a send: the request handlers answer after their
+ * - A send never waits and does not switch jobs. When the ring of its receiver
+ *   is full, the runtime keeps the message. The code does not depend on this
+ *   and keeps no state across a send: the request handlers answer after their
  *   last use of the core, and the late reply of a wait is sent after its
  *   place is free (modules/graphics/common/wait_replies.c). The worker sends
  *   those late replies with g_lock held.

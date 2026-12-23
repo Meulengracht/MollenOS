@@ -26,21 +26,36 @@
 #include <display/protocol.h>
 #include <ctt_display_service_server.h>
 
-/** The service and the authenticated caller of one request. */
+/**
+ * The service and the authenticated caller of one request.
+ * Lock: The module lock, held from DisplayRequestBegin to DisplayRequestEnd.
+ */
 struct DisplayRequest {
     struct DisplayService* Service;
     struct DisplayCaller   Caller;
+    struct usched_mtx*     Lock;
 };
 
 /**
- * @brief Checks that a message came through the attached server and reads
- * its caller.
- * @return OS_EOK or OS_EPERMISSIONS.
+ * @brief Takes the module lock, checks that a message came through the attached
+ * server and reads its caller. The wait for the lock can take as long as a mode
+ * switch.
+ * @return OS_EOK with the lock held, which DisplayRequestEnd releases, or
+ *         OS_EPERMISSIONS with the lock released.
  */
 oserr_t
 DisplayRequestBegin(
     _In_  const struct gracht_message* message,
     _Out_ struct DisplayRequest*       requestOut);
+
+/**
+ * @brief Releases the module lock of a request. The request must not use the
+ * service after that. It is called before the answer is sent, as the send can
+ * wait for the client.
+ */
+void
+DisplayRequestEnd(
+    _In_ const struct DisplayRequest* request);
 
 static inline struct DisplaySessionRef
 __DisplaySessionFromWire(
@@ -116,6 +131,7 @@ __DisplayStateFromWire(
     struct DisplayState native = {
         .Kind = (enum DisplayStateKind)state->Kind,
         .Mode = state->Mode,
+        .ListNumber = state->ListNumber,
         .Image = __DisplayObjectFromWire(&state->Image)
     };
     return native;

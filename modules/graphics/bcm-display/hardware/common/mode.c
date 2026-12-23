@@ -14,14 +14,23 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Fixed 1920x1080 @ 60 Hz display timing, HDMI clock rate calculations and
- * the diagnostic logging helpers of the bcm-display hardware libraries.
+ * Fixed 1920x1080 @ 60 Hz display timing, the HDMI clock rates and times that
+ * follow from a mode, and the diagnostic logging helpers of the bcm-display
+ * hardware libraries.
  */
 
 #include <bcm_display/hardware.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+
+// The refresh rate BcmDisplayFramesToUs uses for an output without a mode.
+#define __DEFAULT_REFRESH_MILLIHERTZ 60000U
+
+// How long the pixel valve may take to stop. A frame at 24 Hz takes 42 ms, so
+// three frames are more than the shortest time from below 60 Hz on.
+#define __VIDEO_STOP_FRAMES 3U
+#define __VIDEO_STOP_MIN_US 50000U
 
 // Standard CEA-861 VIC 16 timing for 1920x1080p @ 60 Hz (2200x1125 total,
 // 148.5 MHz pixel clock, positive H and V sync).
@@ -37,6 +46,8 @@ static const struct BcmDisplayTiming g_mode1080p60 = {
     .PixelClockHz = 148500000ULL,
     .RefreshMillihertz = 60000U,
     .Vic = 16U,
+    .HdmiVideoCode = 0U,
+    .Shape = BcmDisplayShape16To9,
     .HSyncPositive = true,
     .VSyncPositive = true
 };
@@ -67,6 +78,26 @@ BcmDisplayHdmiBvbMinRate(
         return 150000000ULL;
     }
     return 75000000ULL;
+}
+
+uint64_t
+BcmDisplayFramesToUs(
+    _In_ uint32_t refreshMillihertz,
+    _In_ uint32_t frames)
+{
+    if (refreshMillihertz == 0) {
+        refreshMillihertz = __DEFAULT_REFRESH_MILLIHERTZ;
+    }
+    return (uint64_t)frames * 1000000000ULL / refreshMillihertz;
+}
+
+uint32_t
+BcmDisplayVideoStopTimeoutUs(
+    _In_ uint32_t refreshMillihertz)
+{
+    uint64_t timeout = BcmDisplayFramesToUs(refreshMillihertz, __VIDEO_STOP_FRAMES);
+
+    return timeout > __VIDEO_STOP_MIN_US ? (uint32_t)timeout : __VIDEO_STOP_MIN_US;
 }
 
 void

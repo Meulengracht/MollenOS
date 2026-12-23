@@ -17,8 +17,10 @@
  * Display service
  * - Sessions, outputs, images and the lists given to the hardware of one
  *   display device. It has no hardware code and parses no IPC.
- * - Every call, the backend reports included, must come from one serialized
- *   executor. display-common takes no lock around backend calls.
+ * - Every call, the backend reports included, must be made with the module lock
+ *   held, the lock given to DisplayProtocolAttach. The requests of the contract
+ *   take it themselves (protocol.c). The service takes no lock. A backend call
+ *   may sleep while the lock is held.
  * - The answers are those of protocols/contracts/display.gr. Outputs are
  *   unchanged on failure.
  */
@@ -39,7 +41,8 @@ struct DisplayService;
  * @param backend Backend calls with every member of Ops set. RenderSources
  *                is NULL, or has every member set. They must stay valid
  *                until DisplayServiceDestroy succeeded.
- * @param control The check for control sessions, with Check set.
+ * @param control The checks for control sessions and the console session, with
+ *                Check and CheckConsole set.
  * @param handles The session handle calls, with Create and Revoke set. Every
  *                session gets a handle, so a service without them is not
  *                created.
@@ -297,8 +300,26 @@ DisplayServiceListTaken(
     _In_ uint64_t               time);
 
 /**
- * @brief Reported by the backend: a monitor was plugged in or out. Sends
- * output_changed to every open session.
+ * @brief Reported by the backend: the output has stopped and reads no image any
+ * more. The backend calls it from a failing Apply (display/backend.h), where the
+ * start in a new mode failed after the old mode was stopped.
+ * Every list of the output is dropped, also one that is pending or held.
+ * Sends released for each image that no other output shows, and presented for
+ * none. Frees images the client already released. The output is then off: a
+ * present is refused, and the next apply_state starts it again. The sequence
+ * numbers of the output go on without a gap.
+ *
+ * @return OS_EOK, or OS_ENOENT (logged) for an output that does not exist.
+ */
+__EXTERN oserr_t
+DisplayServiceOutputStopped(
+    _In_ struct DisplayService* service,
+    _In_ uint32_t               output);
+
+/**
+ * @brief Reported by the backend: a monitor was plugged in or out, or the list of
+ * modes of the output changed while its state stayed the same. Sends output_changed to
+ * every open session.
  * @return OS_EOK, or OS_ENOENT (logged) for an output that does not exist.
  */
 __EXTERN oserr_t
