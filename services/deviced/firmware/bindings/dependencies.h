@@ -16,7 +16,8 @@
  *
  * The dependency plan of a platform device: the power domains, supplies,
  * clocks, resets and pin states that its firmware node and its parent
- * buses name, and the GPIO lines that its node and the nodes below it name.
+ * buses name, the I2C controller that its own node names in "ddc", and the GPIO
+ * lines that its node and the nodes below it name.
  * Everything here reads the device tree only. No hardware is touched.
  */
 
@@ -48,8 +49,8 @@ enum FdtPlatformDependencyKind {
     // hardware. NodeOffset is the I2C controller, ArgumentCount is 0,
     // Consumer is the device's own node and Property is "ddc", the property
     // of an HDMI node that names the controller for reading the monitor's
-    // description. The decoder does not read "ddc" yet, so no plan has such
-    // an entry (stage 1c of docs/display-modes-hotplug-design.md).
+    // description. The driver asks deviced for the controller with
+    // OSIOCTLREQUEST_DEVICE_CONNECTIONS.
     FdtPlatformI2c
 };
 
@@ -95,6 +96,11 @@ struct FdtPlatformDependencies {
  * "phys", "usb-phy", "phy-handle" and the assigned-clock properties get no
  * entry: the device's driver handles them or leaves them alone. Every
  * dependency node must exist and be enabled. An empty list means firmware specifies no external dependencies.
+ *
+ * An I2C controller comes from the "ddc" property of the device's own node,
+ * which must hold one handle. Its entry comes after the pin states. A "ddc" of
+ * a parent bus gives no entry, and neither does a node that names itself, as
+ * the device would wait for itself.
  *
  * The GPIO lines come from the "gpios" and "-gpios" properties of the device's
  * own node and of the enabled nodes below it, down to

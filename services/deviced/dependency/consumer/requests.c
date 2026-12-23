@@ -16,8 +16,9 @@
  *
  * The requests of a device's driver that are answered from the consumer
  * record of the device. Most of them reach its dependencies: its stage, its
- * reset, its clocks and supplies, its GPIO lines, and the two controller
- * requests. The firmware node request reads the tree node of the record.
+ * reset, its clocks and supplies, its GPIO lines, its connections, and the two
+ * controller requests. The firmware node request reads the tree node of the
+ * record.
  *
  * Every bus whose devices have a dependency plan passes these requests to
  * DmConsumerRequest, so a device answers them the same way on each bus. What
@@ -34,8 +35,8 @@
  *
  * A bus that is shutting down refuses requests here with OS_EBUSY. It serves
  * only the requests that give something back or change nothing: DeviceStop,
- * a controller disable, a clock rate read, a supply request and a firmware
- * node request.
+ * a controller disable, a clock rate read, a supply request, a connections
+ * request and a firmware node request.
  */
 
 //#define __TRACE
@@ -297,6 +298,9 @@ __RequestDependencies(
         case OSIOCTLREQUEST_GPIO_LINE:
             // DmConsumerGpioLine logs its own failures.
             return DmConsumerGpioLine(consumer, deviceId, principal, buffer, length, rules);
+        case OSIOCTLREQUEST_DEVICE_CONNECTIONS:
+            // DmConsumerConnections logs its own failures.
+            return DmConsumerConnections(consumer, buffer, length);
         case OSIOCTLREQUEST_FIRMWARE_NODE:
             return __RequestFirmwareNode(consumer, deviceId, buffer, length);
         default:

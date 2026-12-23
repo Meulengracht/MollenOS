@@ -189,6 +189,34 @@ __PlatformReferences(
     return OS_EOK;
 }
 
+// Finds the node behind a property that holds one controller handle, such as
+// "vdd-supply" or "ddc". The handle must occupy exactly four bytes.
+static oserr_t
+__PlatformSingleHandle(
+    _In_  const struct FdtTree*      tree,
+    _In_  const struct FdtResources* node,
+    _In_  const char*                property,
+    _In_  const uint8_t*             bytes,
+    _In_  uint32_t                   length,
+    _Out_ struct FdtResources*       resource)
+{
+    oserr_t status;
+
+    if (length != 4) {
+        FDT_DECODE_ERROR("__PlatformSingleHandle: node %u property %s has length %u, expected 4",
+                         node->NodeOffset, property, length);
+        return OS_EINVALPARAMS;
+    }
+
+    status = FdtFindResources(tree, FdtReadBe32(bytes), resource);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformSingleHandle: node %u property %s references an unavailable node (%u)",
+                         node->NodeOffset, property, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __PlatformSupplies(
     _In_    const struct FdtTree*           tree,
@@ -209,17 +237,9 @@ __PlatformSupplies(
             continue;
         }
         
-        // A controller handle must occupy exactly four bytes.
-        if (property->Length != 4) {
-            FDT_DECODE_ERROR("__PlatformSupplies: node %u property %s has length %u, expected 4",
-                             node->NodeOffset, property->Name, property->Length);
-            return OS_EINVALPARAMS;
-        }
-
-        status = FdtFindResources(tree, FdtReadBe32(property->Value), &resource);
+        // __PlatformSingleHandle logs its own failures.
+        status = __PlatformSingleHandle(tree, node, property->Name, property->Value, property->Length, &resource);
         if (status != OS_EOK) {
-            FDT_DECODE_ERROR("__PlatformSupplies: node %u property %s references an unknown node (%u)",
-                             node->NodeOffset, property->Name, status);
             return status;
         }
         
@@ -463,6 +483,50 @@ __PlatformNodeDependencies(
     return __PlatformRecordDependencies(tree, resource, plan);
 }
 
+// Adds an entry for the I2C controller that the device's own node names in
+// "ddc", so the device waits for the controller's driver. An HDMI node names
+// the controller that reads the monitor's description there. A node that names
+// itself gets no entry, as the device would wait for itself. Call after the
+// device's own node was decoded, which checked that it is enabled and well
+// formed.
+static oserr_t
+__PlatformDdc(
+    _In_    const struct FdtTree*           tree,
+    _In_    const struct FdtResources*      device,
+    _InOut_ struct FdtPlatformDependencies* plan)
+{
+    struct FdtPlatformDependency dependency = { .Kind = FdtPlatformI2c, .Property = "ddc" };
+    struct FdtResources          controller;
+    const uint8_t*               bytes;
+    uint32_t                     length;
+    oserr_t                      status;
+
+    bytes = FdtProperty(&device->View, "ddc", &length);
+    if (bytes == NULL) {
+        return OS_EOK;
+    }
+
+    // __PlatformSingleHandle logs its own failures.
+    status = __PlatformSingleHandle(tree, device, "ddc", bytes, length, &controller);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (controller.NodeOffset == device->NodeOffset) {
+        return OS_EOK;
+    }
+
+    dependency.NodeOffset = controller.NodeOffset;
+    dependency.Consumer = device->NodeOffset;
+    status = __PlatformDependencyAppend(plan, &dependency);
+    if (status != OS_EOK) {
+        FDT_DECODE_ERROR("__PlatformDdc: node %u could not record I2C controller %u (%u)",
+                         device->NodeOffset, controller.NodeOffset, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
 /**
  * @brief State of the walk over the GPIO lines of one device
  * (__PlatformGpioLines). Device is the device's own node.
@@ -629,9 +693,14 @@ FdtPlatformLocalDependencies(
     oserr_t                        status;
 
     // The parent bus must already be prepared, as it is for RP1 children.
-    // Decode this device without adding bus requirements, then the GPIO
-    // lines of the device and its nodes.
+    // Decode this device without adding bus requirements, then its I2C
+    // controller, then the GPIO lines of the device and its nodes.
     status = __PlatformNodeDependencies(tree, FdtTreeNode(tree, node), &result);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &result);
     if (status != OS_EOK) {
         return status;
     }
@@ -685,6 +754,13 @@ FdtPlatformDependencies(
                              node, count, status);
             return status;
         }
+    }
+
+    // The "ddc" of the device's own node only. A parent bus that names an I2C
+    // controller names it for itself, and the device does not wait for it.
+    status = __PlatformDdc(tree, FdtTreeNode(tree, node), &ldeps);
+    if (status != OS_EOK) {
+        return status;
     }
 
     // The GPIO lines of the device and the nodes below it come last.

@@ -196,10 +196,17 @@ typedef struct DmDeviceBus {
     void*                          Context;
 } DmDeviceBus_t;
 
+/**
+ * @brief What the registry needs to add a device.
+ * RegistrantPrincipal is the kernel's identity of the process that registers
+ * the device. Only that process may remove it. It is 0 for a device that
+ * deviced publishes itself, which no process can remove.
+ */
 typedef struct DmDeviceRegistration {
     Device_t*                  Description;
     DmDeviceDescriptionKind_t  Kind;
     DmDeviceBus_t              Bus;
+    uint64_t                   RegistrantPrincipal;
 } DmDeviceRegistration_t;
 
 #endif //!__DEVICED_DEVICE_BUS_H__

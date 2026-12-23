@@ -37,6 +37,7 @@
 
 #include <ctt_driver_service_client.h>
 
+#include "device-private.h"
 #include "drivers-private.h"
 
 // FAILED marks a driver whose process could not be started. EXITED marks a
@@ -319,6 +320,29 @@ DmDriverForgetDevice(
 }
 
 oserr_t
+DmDriverBeginRemoval(
+    _In_  uuid_t                  deviceId,
+    _In_  uint64_t                principal,
+    _Out_ struct DmDeviceRemoval* removalOut)
+{
+    oserr_t status;
+
+    usched_mtx_lock(&g_driversLock);
+
+    // A stopped driver reads no more messages, so the removal would only run
+    // into its time limit.
+    if (g_shutdownState != DmShutdownNone) {
+        usched_mtx_unlock(&g_driversLock);
+        NOTICE("DmDriverBeginRemoval: device %u is not removed, the system is shutting down", deviceId);
+        return OS_EBUSY;
+    }
+
+    status = DmDeviceBeginRemoval(deviceId, principal, removalOut);
+    usched_mtx_unlock(&g_driversLock);
+    return status;
+}
+
+oserr_t
 DmDriverFind(
     _In_ uuid_t                       deviceId,
     _In_ struct DriverIdentification* identification)
@@ -490,6 +514,26 @@ DmDriverRegisterWindows(
     }
     usched_mtx_unlock(&g_startedDriversLock);
     return status;
+}
+
+int
+DmDriverHasEnded(
+    _In_ uuid_t driverHandle)
+{
+    int ended = 0;
+
+    // The state only changes to ended under this lock.
+    usched_mtx_lock(&g_startedDriversLock);
+    foreach (i, &g_startedDrivers) {
+        struct __DmDriver* driver = i->value;
+
+        if (driver->Handle == driverHandle) {
+            ended = driver->State == DmDriverState_EXITED;
+            break;
+        }
+    }
+    usched_mtx_unlock(&g_startedDriversLock);
+    return ended;
 }
 
 int
@@ -853,9 +897,9 @@ __DriverExitJob(
 
     for (uint32_t i = 0; i < count; i++) {
         // DmDeviceDriverLost logs a request that never returned itself, with
-        // the number of requests.
+        // the number of requests, and a device whose removal has started.
         status = DmDeviceDriverLost(devices[i], driverExit->Principal);
-        if (status != OS_EOK && status != OS_ENOENT && status != OS_ETIMEOUT) {
+        if (status != OS_EOK && status != OS_ENOENT && status != OS_ETIMEOUT && status != OS_EBUSY) {
             WARNING("__DriverExitJob: device %u of driver %u was not cleaned up: %u",
                     devices[i], driverId, status);
         }

@@ -167,4 +167,22 @@ DmControllerAcpiTarget(
     _Out_ uuid_t*     deviceId,
     _Out_ uuid_t*     driverHandle);
 
+/**
+ * @brief Find the working I2C controller of one firmware node, and tell where
+ * its requests go. The connections request of a device tree device
+ * (consumer/connections.c) hands both IDs to the driver of the device that
+ * names the node. Needs the dependency lock.
+ *
+ * @param node         Firmware node of the controller's device.
+ * @param deviceId     Receives the controller's device ID. Unchanged on failure.
+ * @param driverHandle Receives the endpoint of its driver. Unchanged on failure.
+ * @return OS_EOK, or OS_ENOENT when no working controller has the I2C kind for
+ *         the node.
+ */
+__EXTERN oserr_t
+DmControllerI2cTarget(
+    _In_  uint32_t node,
+    _Out_ uuid_t*  deviceId,
+    _Out_ uuid_t*  driverHandle);
+
 #endif //!__DEVICED_DEPENDENCY_CONTROLLER_CONTROLLER_H__

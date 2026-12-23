@@ -56,6 +56,7 @@ sys_device_register_invocation(
     _In_ const unsigned int       flags)
 {
     Device_t* device;
+    uint64_t  principal = 0;
     uuid_t    result = UUID_INVALID;
     oserr_t   status;
     int       responseStatus;
@@ -84,7 +85,13 @@ sys_device_register_invocation(
         goto respond;
     }
 
-    status = DmDeviceCreate(device, flags, &result);
+    // The registry keeps who registered the device, as only that process may
+    // remove it. A device from a sender without credentials stays for good.
+    if (message->security.source == GRACHT_SECURITY_KERNEL) {
+        principal = message->security.principal;
+    }
+
+    status = DmDeviceCreate(device, flags, principal, &result);
     if (status != OS_EOK) {
         WARNING("sys_device_register_invocation: device registration failed: %u", status);
         // Registration takes ownership only on success.
@@ -107,12 +114,23 @@ respond:
 void
 sys_device_unregister_invocation(
     _In_ struct gracht_message* message,
-    _In_ const uuid_t           deviceId)
+    _In_ const uuid_t           deviceId,
+    _In_ const unsigned int     flags)
 {
-    int status;
-    TRACE("sys_device_unregister_invocation(device=%u): unsupported", deviceId);
+    uint64_t principal = 0;
+    oserr_t  oserr;
+    int      status;
+    TRACE("sys_device_unregister_invocation(device=%u, flags=0x%x)", deviceId, flags);
 
-    status = sys_device_unregister_response(message, OS_ENOTSUPPORTED);
+    if (message->security.source == GRACHT_SECURITY_KERNEL) {
+        principal = message->security.principal;
+    }
+
+    // The removal waits for the driver of the device. This job waits with it,
+    // while the service goes on with other requests. The removal logs its
+    // failures itself.
+    oserr = DmDeviceUnregister(deviceId, principal, flags);
+    status = sys_device_unregister_response(message, oserr);
     if (status != 0) {
         WARNING("sys_device_unregister_invocation: response for device %u failed: %i", deviceId, status);
     }

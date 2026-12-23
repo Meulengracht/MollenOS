@@ -65,6 +65,11 @@ enum DmDeviceState {
  * up before the bus is asked to prepare DMA, and down when the bus refuses or
  * the lease is released. The DMA request holds an ActiveRequests count until
  * the bus has answered.
+ *
+ * RegistrantPrincipal names the process that registered the device, or is 0 for
+ * a device that deviced published itself. A device with a registering process
+ * is in DmDeviceRemoving only while DmDeviceUnregister runs for it, or after
+ * that failed.
  */
 typedef struct DmDevice {
     element_t                 Header;
@@ -76,6 +81,7 @@ typedef struct DmDevice {
     list_t                    Protocols; // list<struct __DmDeviceProtocol>
     DmDeviceDescriptionKind_t Kind;
     DmDeviceBus_t             Bus;
+    uint64_t                  RegistrantPrincipal;
     unsigned int              ActiveRequests;
     unsigned int              DmaLeases;
 } DmDevice_t;
@@ -138,8 +144,9 @@ DmDeviceRequestRelease(
 /**
  * @brief Checks that principal is the driver assigned to a device.
  * Takes and releases g_dmDevicesLock internally and needs no other lock. The
- * driver of a device is set once, and cleared only by DmDeviceDriverLost after
- * the driver's process has ended and its last request has returned. Removal
+ * driver of a device is set once. It is cleared by DmDeviceDriverLost after the
+ * driver's process has ended, or by the removal of the device
+ * (DmDeviceUnregister), and both wait for its last request first. Removal
  * and that cleanup can still start after a passed check, and
  * DmDeviceRequestAcquire checks for both again.
  *
@@ -153,6 +160,97 @@ __EXTERN oserr_t
 DmDeviceCheckDriver(
     _In_ uuid_t   deviceId,
     _In_ uint64_t principal);
+
+/**
+ * @brief The driver of a device when its removal started, for
+ * DmDeviceUnregister. DriverId is UUID_INVALID without a driver, which is also
+ * so for a device that waits for a driver that still starts. State is the
+ * state the device had.
+ */
+struct DmDeviceRemoval {
+    uuid_t             DriverId;
+    uint64_t           DriverPrincipal;
+    enum DmDeviceState State;
+};
+
+/**
+ * @brief Removes a device that another process has registered (sys_device
+ * unregister). See core/removal.c for the steps. The call waits for the driver
+ * of the device and must be made with no lock held, from a job of its own.
+ *
+ * @param deviceId Device to remove.
+ * @param principal Sender identity supplied by the kernel, or 0 without one.
+ * @param flags DEVICE_UNREGISTER_FLAG values of the request.
+ * @return The answer to the request, as listed at unregister in
+ *         protocols/device.gr.
+ */
+__EXTERN oserr_t
+DmDeviceUnregister(
+    _In_ uuid_t       deviceId,
+    _In_ uint64_t     principal,
+    _In_ unsigned int flags);
+
+/**
+ * @brief Starts the removal of a device: checks the caller and the device, and
+ * then sets DmDeviceRemoving. A refused removal changes nothing. Takes
+ * g_dmDevicesLock internally. Call it through DmDriverBeginRemoval.
+ *
+ * @param deviceId Device to remove.
+ * @param principal Sender identity supplied by the kernel, or 0 without one.
+ * @param removalOut Receives the driver and the earlier state on success.
+ * @return OS_EOK, OS_ENOENT if the device is missing, OS_EPERMISSIONS if
+ *         principal is 0 or did not register the device, or OS_EBUSY if the
+ *         device is being removed already or has child devices.
+ */
+__EXTERN oserr_t
+DmDeviceBeginRemoval(
+    _In_  uuid_t                  deviceId,
+    _In_  uint64_t                principal,
+    _Out_ struct DmDeviceRemoval* removalOut);
+
+/**
+ * @brief What tells deviced that the DMA of a device has ended when its driver
+ * is cleared. Clients get device_update only with such a proof, as they free
+ * the memory they shared with the driver.
+ */
+enum DmDmaProof {
+    // Nothing. The device is removed, and its bus could not stop it.
+    DmDmaProofNone,
+    // The DMA lease of the driver was released. This proves nothing for a USB
+    // device, which has no lease.
+    DmDmaProofLease,
+    // The process that removes the device says that its bus has ended the DMA
+    // (DEVICE_UNREGISTER_FLAG_DMA_ENDED).
+    DmDmaProofBus
+};
+
+/**
+ * @brief Clears the driver of a device whose removal has started, with the
+ * steps 2 to 6 of DmDeviceDriverLost. When a cleanup after the driver's exit
+ * was running already, it is waited for first, and only what it left is done.
+ * Must be called with no lock held, by the removal.
+ *
+ * Clients get device_update when the proof is DmDmaProofBus, no DMA lease is
+ * left and the driver had announced a protocol.
+ *
+ * @param deviceId Device in DmDeviceRemoving.
+ * @param proof DmDmaProofBus or DmDmaProofNone.
+ * @return OS_EOK when the device has no driver and no request any more,
+ *         OS_ENOENT if the device is missing, or OS_ETIMEOUT when a request
+ *         that runs inside deviced did not return in 30 seconds.
+ */
+__EXTERN oserr_t
+DmDeviceReleaseDriver(
+    _In_ uuid_t          deviceId,
+    _In_ enum DmDmaProof proof);
+
+/**
+ * @brief Counts the registered devices. Takes g_dmDevicesLock internally.
+ *
+ * @return The number of devices, those that are being removed included.
+ */
+__EXTERN unsigned int
+DmDevicesCount(void);
 
 /**
  * @brief Runs a device control (ioctl) request from a driver on the bus of the device.

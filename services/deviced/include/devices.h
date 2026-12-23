@@ -119,6 +119,9 @@ DmDeviceDmaInUse(
  *
  * @param device The device description to add.
  * @param flags Options that control how the device is registered.
+ * @param registrantPrincipal The kernel's identity of the process that asks
+ *        for the device, or 0 when deviced adds it itself. Only that process
+ *        may remove the device (DmDeviceUnregister).
  * @param idOut Receives the new ID, or UUID_INVALID on failure.
  * @return OS_EOK if the device was added, or an error code if its description
  *         is invalid or the registry could not store it.
@@ -127,6 +130,7 @@ extern oserr_t
 DmDeviceCreate(
     _In_  Device_t*    device,
     _In_  unsigned int flags,
+    _In_  uint64_t     registrantPrincipal,
     _Out_ uuid_t*      idOut);
 
 /**
@@ -178,9 +182,9 @@ DmDeviceEnableDriverBinding(
  *    and the device goes back to DmDeviceNoDriver.
  * The event of step 5 says that DMA has ended, so it is only sent when the
  * driver holds no lease after step 3. It is not sent for a USB device, whose
- * controller may still write, or for a device without a protocol, which no
- * client knows. A lease that is released after the wait of step 3 is not
- * announced.
+ * controller may still write until the device is removed (DmDeviceUnregister),
+ * or for a device without a protocol, which no client knows. A lease that is
+ * released after the wait of step 3 is not announced.
  * Steps 2 and 3 wait with a bound. When the bound of step 2 is reached, a
  * request of the ended driver may still run a bus callback, so the cleanup
  * stops there: the device stays DmDeviceDriverEnded with its driver, its
@@ -191,13 +195,17 @@ DmDeviceEnableDriverBinding(
  * DMA recovery keeps the bus guards of such a host. A device that was
  * only queued for the driver (DmDeviceDriverRequested without a driver) goes
  * back to DmDeviceNoDriver and nothing else is done.
+ * A device that its registering process is removing is left alone, because
+ * only one cleanup may run at a time. DmDeviceUnregister runs these steps for
+ * it. Two cleanups would count each other's request in step 2 and wait for it.
  *
  * @param deviceId Device that was queued for or bound to the driver.
  * @param principal Principal of the driver whose process has ended.
  * @return OS_EOK when the device was cleaned up and is unbound, OS_ENOENT when
- *         the device is gone or was only queued, OS_EPERMISSIONS when another
- *         driver serves it, OS_EOVERFLOW when its request count is full, or
- *         OS_ETIMEOUT when a request of the driver never returned.
+ *         the device is gone or was only queued, OS_EBUSY when its registering
+ *         process is removing it, OS_EPERMISSIONS when another driver serves
+ *         it, OS_EOVERFLOW when its request count is full, or OS_ETIMEOUT when
+ *         a request of the driver never returned.
  */
 extern oserr_t
 DmDeviceDriverLost(

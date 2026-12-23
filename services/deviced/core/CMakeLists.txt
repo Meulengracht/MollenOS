@@ -10,6 +10,7 @@ add_library(deviced-core STATIC
     dma-device.c
     dma-recovery.c
     publication.c
+    removal.c
     requests.c
     shutdown.c
 )

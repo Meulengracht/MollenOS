@@ -866,6 +866,27 @@ DmControllerControl(
     return status;
 }
 
+oserr_t
+DmControllerI2cTarget(
+    _In_  uint32_t node,
+    _Out_ uuid_t*  deviceId,
+    _Out_ uuid_t*  driverHandle)
+{
+    struct DmController* controller;
+
+    // One device at most has the I2C kind for a node (DmI2cRegister). Its
+    // record stays while a device uses it, also after it has ended, and no
+    // transfer may go to it then.
+    for (controller = g_controllers; controller != NULL; controller = controller->Next) {
+        if (controller->I2cNode == node && controller->State == DmControllerWorking) {
+            *deviceId = controller->Target.DeviceId;
+            *driverHandle = controller->Target.DriverHandle;
+            return OS_EOK;
+        }
+    }
+    return OS_ENOENT;
+}
+
 void
 DmControllerEnd(
     _InOut_ struct DmDependencyConsumer* consumer)

@@ -228,11 +228,12 @@ request marks its device busy and runs without the lock of its bus.
 | `consumer/prepare.c` | `DevicePrepare`, `DeviceStart` and `DeviceStop`: acquiring and releasing the dependencies. `DmConsumerPreparationEnd` ends a preparation when the device leaves the registry or its driver has ended. |
 | `consumer/waiting.c` | Decides whether a device must wait because a dependency has no owner, marks it, and releases it with a binding job when the owners arrive. It also notifies other registered buses after a controller enable. The ACPI device bus marks and releases its own devices (`bus/acpi/connections.c`). |
 | `consumer/clock.c`, `consumer/supply.c` | What a driver asks about the clocks and supplies of its own device. |
-| `consumer/requests.c` | `DmConsumerRequest`: the one handler for the requests of a driver that are answered from the consumer record: the ones that reach its device's dependencies (stage, device reset, clock, supply, controller and GPIO line requests), and the description of its firmware node. `DmConsumerDriverLost`: the cleanup after a driver whose process ended. The platform bus and the RP1 bus both call them, each with its own rules. |
+| `consumer/requests.c` | `DmConsumerRequest`: the one handler for the requests of a driver that are answered from the consumer record: the ones that reach its device's dependencies (stage, device reset, clock, supply, controller, GPIO line and connections requests), and the description of its firmware node. `DmConsumerDriverLost`: the cleanup after a driver whose process ended. The platform bus and the RP1 bus both call them, each with its own rules. |
 | `consumer/gpio-line.c` | The GPIO line request of a driver: set or read a line that the device's own node or a node below it names. See "GPIO lines of a driver" in docs/device-controllers.md. |
+| `consumer/connections.c` | The connections request of a driver: which I2C controller the device's own node names in `ddc`, and the device and driver that serve it. See "I2C controllers" in docs/device-controllers.md. |
 | `controller/controller.c` | A device that works as a GPIO, clock, pin, reset, power domain or I2C controller for others. `record.h` is its record, for this folder only. `DmControllerInUse` reports whether a controller still has active users. |
 | `controller/clock-owner.c`, `controller/gpio.c`, `controller/pins-owner.c`, `controller/reset-owner.c` | The clock owner, the GPIO lines and the GPIO line owner, the pin-state owner and the reset owner that such a controller offers inside deviced. They change the hardware through the controller's driver. The GPIO line owner changes none: it keeps a device that names lines of the controller a user of it. |
-| `controller/i2c-owner.c` | The I2C owner of a controller from the device tree. It changes no hardware and sends no request: it keeps a device that uses the I2C controller a user of it. deviced does not read the `ddc` property of an HDMI node yet, so no device has such a dependency today. |
+| `controller/i2c-owner.c` | The I2C owner of a controller from the device tree. It changes no hardware and sends no request: it keeps a device that uses the I2C controller a user of it. An HDMI node names its controller in `ddc`. |
 | `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines, the clock owner, the pin-state owner and the reset owner reach the driver only through it. |
 
 `bus/platform/` handles the devices that the device tree describes directly.
@@ -488,10 +489,9 @@ so the announcement of a later driver cannot arrive before it. A lease that is
 released after the cleanup has waited 30 seconds for it is not announced any
 more.
 
-`DmDeviceDestroy` does not send the event. Today only a bus that failed to
-start removes its devices, before any driver can bind, and `unregister` is
-answered with `OS_ENOTSUPPORTED`. The removal of a pulled USB device is stage
-E6 of `docs/usb-ethernet-design.md`.
+The removal of a device sends the event as well, also for a USB device, when its
+bus has ended the DMA (see "When a device is removed"). `DmDeviceDestroy` does not
+send it.
 
 A driver that ends with DMA open makes the kernel close every binding of its
 recovery group and ask deviced to stop the group. A PCI function is a
@@ -531,10 +531,57 @@ Before this cleanup, the driver of a device is set once and never changes.
 Code that relies on that (the driver check of a request, the saved principal
 of a DMA binding) now relies on this: the driver is cleared only by the
 cleanup, after the process has ended and the last request of the driver has
-returned.
+returned, or by the removal of the device, which waits for the same requests.
 
 A process that ends without reporting its exit to processd sends no event,
 and its devices keep the driver (`child_exited` in `protocols/process.gr`).
+
+## When a device is removed
+
+A process can remove a device that it has registered (`sys_device.unregister`).
+usbd does that when a USB device was pulled. deviced runs these steps
+(`DmDeviceUnregister` in `core/removal.c`):
+
+1. It checks the request. The caller must be the process that registered the
+   device. The kernel supplies its identity with the message, and the record of
+   the device keeps the one of `register`. A device that deviced published itself
+   has none, so no process can remove it. A device with child devices is refused,
+   and so is every removal during a system shutdown. A refusal changes nothing.
+2. The device becomes `DmDeviceRemoving`. New requests, DMA binds and driver
+   lookups are turned away, and a second removal answers `OS_EBUSY`.
+3. It asks the driver to let the device go (`remove_device` in
+   `protocols/contracts/driver.gr`) and waits at most 10 seconds. No lock is held.
+   The driver learns whether the bus has stopped the DMA of the device. A device
+   without a driver skips this step.
+4. It clears the driver with steps 2 to 6 of `DmDeviceDriverLost`. The clients get
+   `device_update` when the caller passed `DEVICE_UNREGISTER_FLAG_DMA_ENDED`, no DMA
+   lease is left and the driver had announced a protocol. Without the flag nobody is
+   told (`enum DmDmaProof` in `core/device-private.h`).
+5. `DmDeviceDestroy` frees the record. One debug line names the driver's answer
+   and the number of devices that are left.
+
+The driver cannot refuse, as its device is gone. deviced drops the record after
+every answer and passes the answer on to the caller. The clients are told after
+every answer too, because the proof comes from the bus and not from the driver. So
+the process of the driver may still run when a client gets the event. The record
+stays in one case. A request of the driver that runs inside deviced still uses the
+record. If it does not return in 30 seconds, deviced logs an error and the device
+stays in `DmDeviceRemoving` for good.
+
+`register_device` has no answer, so the removal must not overtake it.
+`DmDriverBeginRemoval` takes the lock of the driver list, under which every
+`register_device` is sent.
+
+The ID of a removed device is never given to another one while deviced runs, as
+clients keep IDs. deviced counts them up in 32 bits. After the last one it refuses to
+add a device (`OS_EOVERFLOW`).
+
+Only one cleanup runs at a time. When the driver process ends during step 3, the
+job of that exit leaves the device alone, and the removal takes the end of the
+process as `OS_EOK`. It still waits out the 10 seconds, as nothing ends the wait
+early. When the exit job was there first, the removal waits until that job is done
+before it takes a request count of its own. Each of the two would otherwise wait
+for the count of the other.
 
 ## File names
 

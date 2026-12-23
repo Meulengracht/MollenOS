@@ -765,8 +765,8 @@ struct DmConsumerRequestRules {
     /**
      * @brief Tell whether the bus is shutting down. Its devices can then
      * still stop, disable their controllers, read a clock rate, run a
-     * supply request and read their firmware node. Every other request
-     * answers OS_EBUSY. Optional, NULL for a bus that refuses the requests
+     * supply request, and read their connections and their firmware node.
+     * Every other request answers OS_EBUSY. Optional, NULL for a bus that refuses the requests
      * of its devices itself while it goes away.
      * Called without the bus lock and the dependency lock, from the request
      * that marked the device busy. The state of a bus does not change while
@@ -828,6 +828,8 @@ struct DmConsumerRequestRules {
  *   DmControllerControl. After an enable, the waiting devices of every bus
  *   are checked again.
  * - OSIOCTLREQUEST_GPIO_LINE: DmConsumerGpioLine.
+ * - OSIOCTLREQUEST_DEVICE_CONNECTIONS: DmConsumerConnections. It needs no
+ *   prepared device.
  * - OSIOCTLREQUEST_FIRMWARE_NODE: FdtNodeDescriptionRead, for the device's
  *   own node. It needs no prepared device.
  *
@@ -953,6 +955,33 @@ DmConsumerGpioLine(
     _InOut_ void*                                buffer,
     _In_    size_t                               length,
     _In_    const struct DmConsumerRequestRules* rules);
+
+/**
+ * @brief Handle OSIOCTLREQUEST_DEVICE_CONNECTIONS (connections.c): tell a
+ * driver which I2C controllers its device's own node names. deviced forwards
+ * no transfer. The driver sends its transfers to the controller's driver
+ * itself, with the two IDs of the answer.
+ *
+ * Works before the device is prepared. A prepared device is a user of the
+ * controller, which then cannot disable its I2C kind. The controller can still
+ * end, when its driver does. Both IDs are UUID_INVALID then.
+ *
+ * Call with the device busy, and without the bus lock and the dependency
+ * lock. Takes the dependency lock for a short section.
+ *
+ * @param consumer The device.
+ * @param buffer DeviceConnectionsRequest from ddk/devices/connections.h. The
+ *               answer is written back into it. Unchanged on failure.
+ * @param length Exact wire size.
+ * @return OS_EOK, also for a device without connections. OS_EINVALPARAMS for a
+ *         bad buffer or version, OS_ENOENT for an index past the last
+ *         connection, or the decoding error of the dependency plan.
+ */
+__EXTERN oserr_t
+DmConsumerConnections(
+    _In_    const struct DmDependencyConsumer* consumer,
+    _InOut_ void*                              buffer,
+    _In_    size_t                             length);
 
 /**
  * @brief Callback invoked by cross-bus waiting notifications to check and

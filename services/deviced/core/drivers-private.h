@@ -25,6 +25,8 @@
 
 #include <drivers.h>
 
+struct DmDeviceRemoval;
+
 /**
  * @brief Adds a driver to the list of drivers that can be matched with devices.
  * Discovery must be initialized. The path is copied. On success, discovery
@@ -84,6 +86,36 @@ DmDriverFind(
 __EXTERN void
 DmDriverForgetDevice(
     _In_ uuid_t deviceId);
+
+/**
+ * @brief Starts the removal of a device (DmDeviceBeginRemoval), unless the
+ * drivers are being stopped for a system shutdown. Takes the driver list lock.
+ * Every register_device message is sent under that lock. So when this returns,
+ * a driver that has the device was told about it, and a remove_device message
+ * cannot overtake that.
+ *
+ * @param deviceId Device to remove.
+ * @param principal Sender identity supplied by the kernel, or 0 without one.
+ * @param removalOut Receives the driver and the earlier state on success.
+ * @return OS_EBUSY during a system shutdown, otherwise the result of
+ *         DmDeviceBeginRemoval.
+ */
+__EXTERN oserr_t
+DmDriverBeginRemoval(
+    _In_  uuid_t                  deviceId,
+    _In_  uint64_t                principal,
+    _Out_ struct DmDeviceRemoval* removalOut);
+
+/**
+ * @brief Tells if the process of a driver is known to have ended. Takes the
+ * lock of the started drivers.
+ *
+ * @param driverHandle Endpoint the driver reported.
+ * @return Nonzero when the driver has ended.
+ */
+__EXTERN int
+DmDriverHasEnded(
+    _In_ uuid_t driverHandle);
 
 /**
  * @brief Accept readiness only from the security group returned by spawn.
