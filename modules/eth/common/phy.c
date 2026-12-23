@@ -173,7 +173,7 @@ oserr_t
 PhyInitialize(
     _InOut_ PhyDevice_t*              phy,
     _In_    MdioBus_t*                bus,
-    _In_    const EthernetFirmware_t* configuration)
+    _In_    const PhyConfiguration_t* configuration)
 {
     uint32_t identity;
     oserr_t  status;
@@ -188,9 +188,10 @@ PhyInitialize(
     phy->Mode = configuration->Mode;
     phy->MaxSpeed = configuration->MaxSpeed;
 
-    // The firmware supplies the interface mode, PHY address and speed limit.
-    // Only copper 10/100/1000 modes are implemented. Zero means no firmware cap.
-    if (configuration->PhyAddress != bus->Address) {
+    // The MAC driver supplies the interface mode, PHY address, speed limit and
+    // reset mode. Only copper 10/100/1000 modes are implemented. Zero means no
+    // speed limit.
+    if (configuration->Address != bus->Address) {
         return OS_EINVALPARAMS;
     }
 
@@ -199,6 +200,10 @@ PhyInitialize(
     }
 
     if (phy->MaxSpeed && phy->MaxSpeed != 10 && phy->MaxSpeed != 100 && phy->MaxSpeed != 1000) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (configuration->ResetMode != PhyResetModeSoftware && configuration->ResetMode != PhyResetModeNone) {
         return OS_ENOTSUPPORTED;
     }
 
@@ -228,22 +233,27 @@ PhyInitialize(
         return OS_ENOTSUPPORTED;
     }
 
-    ETHERNET_LOG("PHY software reset: begin address=%u", bus->Address);
+    // Without a software reset the MAC driver has reset the PHY itself, and the
+    // settings it has written since must survive.
+    if (configuration->ResetMode == PhyResetModeSoftware) {
+        ETHERNET_LOG("PHY software reset: begin address=%u", bus->Address);
 
-    status = __PhyReset(bus);
-    if (status != OS_EOK) {
-        ERROR("PhyInitialize: address %u reset failed (%u)", bus->Address, status);
-        return status;
+        status = __PhyReset(bus);
+        if (status != OS_EOK) {
+            ERROR("PhyInitialize: address %u reset failed (%u)", bus->Address, status);
+            return status;
+        }
+
+        status = __PhyIdentify(bus, &identity);
+        if (status != OS_EOK || identity != phy->Id) {
+            ERROR("PhyInitialize: address %u identity check after reset failed (%u)",
+                bus->Address, status == OS_EOK ? OS_EPROTOCOL : status);
+            return status == OS_EOK ? OS_EPROTOCOL : status;
+        }
+
+        ETHERNET_LOG("PHY software reset: complete id=0x%08x", identity);
     }
 
-    status = __PhyIdentify(bus, &identity);
-    if (status != OS_EOK || identity != phy->Id) {
-        ERROR("PhyInitialize: address %u identity check after reset failed (%u)",
-            bus->Address, status == OS_EOK ? OS_EPROTOCOL : status);
-        return status == OS_EOK ? OS_EPROTOCOL : status;
-    }
-
-    ETHERNET_LOG("PHY software reset: complete id=0x%08x", identity);
     if (identity == PHY_BCM54210E || identity == PHY_BCM54213PE) {
         status = PhyBroadcomInitialize(phy);
         if (status != OS_EOK) {

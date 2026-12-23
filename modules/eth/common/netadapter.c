@@ -361,6 +361,15 @@ EthernetQueuePacket(
 }
 
 void
+EthernetQueueBatchEnd(
+    _In_ EthernetDevice_t* device)
+{
+    if (device->Operations->BatchEnd != NULL) {
+        device->Operations->BatchEnd(device);
+    }
+}
+
+void
 EthernetPoll(
     _In_ EthernetDevice_t* device)
 {

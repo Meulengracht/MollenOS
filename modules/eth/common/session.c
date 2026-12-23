@@ -918,6 +918,10 @@ __AdmitBatch(
             &batch->Packets[i]
         );
     }
+
+    // Every packet of the batch has been offered to the MAC. A MAC that
+    // gathers them sends them to its card now.
+    EthernetQueueBatchEnd(device);
     session->Progress.consumed_batch_id = batchId;
 }
 

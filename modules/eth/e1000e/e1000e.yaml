@@ -1,0 +1,87 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Access the card's registers, and install the handler of its interrupt.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
+
+  # Devices are matched by vendor and device ID only. The class is zero, as
+  # network controllers of other families use the same class.
+  type:
+    - class: 0
+    - subclass: 0
+
+  # Intel gigabit Ethernet controllers. The IDs must be the same as in
+  # family.c.
+  #   0x10d3, 0x10f6: 82574L
+  #   0x150c:         82583V
+  # The rest is the Ethernet of Intel mainboards: 0x153a, 0x153b, 0x155a, 0x1559
+  # and 0x15a0 to 0x15a3 are the I217 and I218, and all others the I219.
+  vendors:
+    - 0x8086:
+      - 0x10d3
+      - 0x10f6
+      - 0x150c
+      - 0x153a
+      - 0x153b
+      - 0x15a0
+      - 0x15a1
+      - 0x155a
+      - 0x1559
+      - 0x15a2
+      - 0x15a3
+      - 0x156f
+      - 0x1570
+      - 0x15b7
+      - 0x15b8
+      - 0x15b9
+      - 0x15d7
+      - 0x15d8
+      - 0x15e3
+      - 0x15d6
+      - 0x0d53
+      - 0x0d55
+      - 0x15bd
+      - 0x15be
+      - 0x15bb
+      - 0x15bc
+      - 0x15df
+      - 0x15e0
+      - 0x15e1
+      - 0x15e2
+      - 0x0d4e
+      - 0x0d4f
+      - 0x0d4c
+      - 0x0d4d
+      - 0x15fb
+      - 0x15fc
+      - 0x15f9
+      - 0x15fa
+      - 0x15f4
+      - 0x15f5
+      - 0x0dc5
+      - 0x0dc6
+      - 0x1a1e
+      - 0x1a1f
+      - 0x1a1c
+      - 0x1a1d
+      - 0x0dc7
+      - 0x0dc8
+      - 0x550c
+      - 0x550d
+      - 0x550a
+      - 0x550b
+      - 0x550e
+      - 0x550f
+      - 0x5510
+      - 0x5511
+      - 0x57a0
+      - 0x57a1
+      - 0x57b3
+      - 0x57b4
+      - 0x57b5
+      - 0x57b6
+      - 0x57b7
+      - 0x57b8
+      - 0x57b9
+      - 0x57ba

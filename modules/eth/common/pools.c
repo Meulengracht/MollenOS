@@ -478,6 +478,48 @@ EthernetPacketBytes(
         + slot->Packet.data_offset;
 }
 
+void
+EthernetPacketPosition(
+    _In_  const EthernetSlot_t* slot,
+    _Out_ uint32_t*             slotIndexOut,
+    _Out_ uint32_t*             offsetOut)
+{
+    // Admission checked both values against the layout of the pool.
+    *slotIndexOut = slot->Packet.id.slot_id;
+    *offsetOut = slot->Packet.data_offset;
+}
+
+oserr_t
+EthernetPoolMemory(
+    _In_  const EthernetDevice_t*    device,
+    _In_  bool                       receive,
+    _Out_ struct EthernetPoolMemory* memoryOut)
+{
+    const EthernetSession_t*      session = &device->Common->Session;
+    enum ctt_netadapter_direction direction =
+        receive ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX;
+
+    *memoryOut = (struct EthernetPoolMemory) { 0 };
+
+    // Registration allows one mapped pool per direction, so the first match
+    // is the only one. Unregistered pools keep their entry and are skipped.
+    for (uint32_t i = 0; i < session->PoolCount; i++) {
+        const EthernetPool_t* pool = &session->Pools[i];
+        if (!pool->Mapped || pool->Description.direction != direction) {
+            continue;
+        }
+
+        *memoryOut = (struct EthernetPoolMemory) {
+            .Handle = pool->Memory.ID,
+            .Offset = pool->BufferOffset,
+            .SlotSize = pool->Description.slot_size,
+            .SlotCount = pool->Description.slot_count
+        };
+        return OS_EOK;
+    }
+    return OS_ENOENT;
+}
+
 uint32_t
 EthernetPacketLength(
     _In_ const EthernetSlot_t* slot)

@@ -86,8 +86,43 @@ struct PhyLink {
 };
 
 /**
+ * @brief Whether PhyInitialize resets the PHY before it sets it up.
+ */
+enum PhyResetMode {
+    // Reset the PHY through the reset bit of its control register (BMCR), wait
+    // until the bit clears and check that the same PHY answers. This is the
+    // value of a configuration that does not name a mode.
+    PhyResetModeSoftware = 0,
+
+    // Send no reset. The PHY keeps the settings it has, apart from the ones that
+    // PhyInitialize writes itself.
+    PhyResetModeNone
+};
+
+/**
+ * @brief What a MAC driver tells the PHY layer about its PHY.
+ * Mode is how the MAC and the PHY are wired. Address is the MDIO address of
+ * the PHY (0 to 31). MaxSpeed is the highest speed to advertise in Mbit/s (10,
+ * 100 or 1000), or zero without a limit. A driver with a firmware node copies
+ * these values from its EthernetFirmware_t. Other drivers fill in what they
+ * know about their card.
+ *
+ * ResetMode says whether PhyInitialize starts with a software reset of the PHY.
+ * Most drivers use PhyResetModeSoftware. PhyResetModeNone is for a driver that
+ * has already reset the PHY itself, for example together with the chip, and has
+ * written settings since that another reset would undo.
+ */
+typedef struct PhyConfiguration {
+    enum EthernetPhyMode Mode;
+    uint32_t             Address;
+    uint32_t             MaxSpeed;
+    enum PhyResetMode    ResetMode;
+} PhyConfiguration_t;
+
+/**
  * @brief Identified PHY and the capabilities actually advertised to its partner.
- * Ready is set only after reset, model-specific setup and negotiation restart.
+ * Ready is set only after the reset (if the driver asks for one), model-specific
+ * setup and negotiation restart.
  * The MAC serializes calls and applies PhyLink to its own registers.
  */
 typedef struct PhyDevice {
@@ -107,18 +142,21 @@ typedef struct PhyDevice {
 } PhyDevice_t;
 
 /**
- * @brief Identify, reset, configure delays and start copper autonegotiation.
+ * @brief Identify the PHY, reset it if ResetMode asks for that, configure delays
+ *        and start copper autonegotiation.
  * @param phy Zero-initialized state, or a stopped PHY being initialized again.
  * @param bus Initialized MDIO endpoint with a single executor.
- * @param configuration Firmware configuration for that same endpoint.
+ * @param configuration Mode, address, speed limit and reset mode of the PHY at
+ *                      that same endpoint. Only read during the call.
  * @return OS_EOK once negotiation starts. Unknown RGMII PHYs return
  *         OS_ENOTSUPPORTED because generic negotiation cannot establish delays.
+ *         An unknown value in the configuration returns OS_ENOTSUPPORTED too.
  */
 __EXTERN oserr_t
 PhyInitialize(
     _InOut_ PhyDevice_t*              phy,
     _In_    MdioBus_t*                bus,
-    _In_    const EthernetFirmware_t* configuration);
+    _In_    const PhyConfiguration_t* configuration);
 
 /**
  * @brief Read current negotiated speed and duplex without changing MAC state.

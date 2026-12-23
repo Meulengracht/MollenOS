@@ -95,7 +95,8 @@ struct EthernetRxChecksum {
 
 /**
  * @brief Hardware operations called with the adapter lock held.
- * All callbacks are required. The callbacks must not take the adapter lock again.
+ * All callbacks but BatchEnd are required. The callbacks must not take the
+ * adapter lock again.
  */
 struct EthernetOperations {
     // Prepare may leave partial state on failure. Stop must handle that state.
@@ -112,6 +113,12 @@ struct EthernetOperations {
     oserr_t (*ReadLink)(EthernetDevice_t* device, struct PhyLink* link);
     // Process bounded work and report finished slots through EthernetComplete.
     void (*Poll)(EthernetDevice_t* device);
+    // Optional, may be NULL. Called once after the last Submit of a batch
+    // from the client, also when packets of the batch were refused. A MAC
+    // that gathers the packets of a batch hands them to its card here, for
+    // example with one doorbell write or one message. Not called for a batch
+    // that is answered from the saved results of an earlier request.
+    void (*BatchEnd)(EthernetDevice_t* device);
 };
 
 /**
@@ -130,6 +137,21 @@ struct EthernetDevice {
     void*                            Controller;
     struct DMAContext*               Dma;
     struct EthernetAdapterState*     Common;
+};
+
+/**
+ * @brief Where the mapped pool of one direction lies in shared memory. A MAC
+ * whose card is driven by another program passes this on, so that program
+ * can reach the frames without a copy. See EthernetPoolMemory.
+ */
+struct EthernetPoolMemory {
+    // Handle this program holds on the shared memory of the pool.
+    uuid_t   Handle;
+    // First byte of slot 0 in that memory.
+    size_t   Offset;
+    // Bytes per slot, and the number of slots that follow each other.
+    uint32_t SlotSize;
+    uint32_t SlotCount;
 };
 
 /**
@@ -282,6 +304,37 @@ EthernetFault(
 __EXTERN void*
 EthernetPacketBytes(
     _In_ EthernetSlot_t* slot);
+
+/**
+ * @brief Get where an accepted packet lies in its pool.
+ * @param slot Accepted packet slot protected by the adapter lock.
+ * @param slotIndexOut Receives the index of the slot in its pool.
+ * @param offsetOut Receives the bytes from the start of the slot to the
+ *                  start of the frame.
+ */
+__EXTERN void
+EthernetPacketPosition(
+    _In_  const EthernetSlot_t* slot,
+    _Out_ uint32_t*             slotIndexOut,
+    _Out_ uint32_t*             offsetOut);
+
+/**
+ * @brief Get the memory of the mapped pool of one direction.
+ *
+ * A session has at most one mapped pool per direction, and pools only change
+ * while the session is idle. What this returns therefore holds from Prepare
+ * until Stop has succeeded.
+ *
+ * @param device Registered adapter protected by the adapter lock.
+ * @param receive true for the RX pool, false for the TX pool.
+ * @param memoryOut Receives the handle and the slot layout. Zeroed on failure.
+ * @return OS_EOK, or OS_ENOENT if no pool of that direction is mapped.
+ */
+__EXTERN oserr_t
+EthernetPoolMemory(
+    _In_  const EthernetDevice_t*    device,
+    _In_  bool                       receive,
+    _Out_ struct EthernetPoolMemory* memoryOut);
 
 /**
  * @brief Get the number of slot bytes after the start of the frame. For TX

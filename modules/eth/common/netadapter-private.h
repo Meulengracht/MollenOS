@@ -288,6 +288,15 @@ EthernetQueuePacket(
     _In_ EthernetSlot_t*   slot);
 
 /**
+ * @brief Tell the MAC that the last packet of a client batch has been
+ * submitted. Does nothing for a MAC without the BatchEnd callback.
+ * @param device Adapter protected by the adapter lock.
+ */
+__EXTERN void
+EthernetQueueBatchEnd(
+    _In_ EthernetDevice_t* device);
+
+/**
  * @brief Send a fault notification after the session has been marked faulted.
  * @param device Active session protected by the adapter lock.
  * @param status Failure to report. A send failure leaves session state unchanged.
