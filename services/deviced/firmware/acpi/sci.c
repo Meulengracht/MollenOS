@@ -29,9 +29,10 @@
  * AcpiSciPrepare runs on the startup job, on the main unit of deviced,
  * before the AML thread exists. It only reads the FADT, which the table step
  * has parsed. So the ports of the event blocks are acquired as the port
- * window rule below asks. The SCI event and its I/O set are created on the
- * main unit too: libc's table of descriptors has no lock, so the AML thread
- * never creates, closes or looks up a libc descriptor.
+ * window rule below asks. The SCI event and its I/O set are created there
+ * too, as the SCI job that waits on them runs on the main unit. The AML
+ * thread has no use for a libc descriptor. It may use one: libc's table of
+ * descriptors has a lock (g_stdioObjectsLock).
  */
 
 #include <ddk/interrupts/interrupt.h>

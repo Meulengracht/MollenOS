@@ -169,6 +169,90 @@ __WalkRp1(
     return OS_EOK;
 }
 
+// Tells whether assigned RP1 memory covers a whole CPU address range. Several
+// assigned ranges may cover it together, one right after the other.
+static int
+__Rp1IsAssigned(
+    _In_ const struct __Rp1Children* walk,
+    _In_ uint64_t                    base,
+    _In_ uint64_t                    length)
+{
+    uint64_t address = base;
+    uint64_t last = base + (length - 1);
+    uint32_t i = 0;
+
+    // address is the first byte that is not known to be assigned yet.
+    while (i < walk->RangeCount) {
+        const struct FdtRp1Range* range = &walk->Ranges[i];
+
+        if (!FdtContainsRange(range->Base, range->Length, address, 1)) {
+            i++;
+            continue;
+        }
+        if (last - address <= range->Length - 1 - (address - range->Base)) {
+            return 1;
+        }
+
+        // Look for the range that goes on where this one ends.
+        address = range->Base + range->Length;
+        i = 0;
+    }
+    return 0;
+}
+
+// Checks the "ranges" property of the RP1 bus, which translates the
+// registers of every child. Each entry has two 32-bit words for the child
+// address, three for the PCI address and two for the length.
+//
+// The BARs must be where the entries say. The tree expects BAR1 at the start
+// and BAR2 right after it. With another layout a child could fall inside a BAR
+// that holds something else, and its driver would write to the wrong
+// registers. So every byte of an entry must be assigned, or no child is used.
+static oserr_t
+__Rp1CheckRanges(
+    _In_ const struct FdtResources*  rp1,
+    _In_ const struct __Rp1Children* walk)
+{
+    uint64_t physical;
+    oserr_t  status;
+
+    if (!rp1->RangesLength || rp1->RangesLength % 28) {
+        ERROR("__Rp1CheckRanges: node %u has malformed ranges", rp1->NodeOffset);
+        return OS_EINVALPARAMS;
+    }
+
+    for (uint32_t offset = 0; offset < rp1->RangesLength; offset += 28) {
+        uint64_t      child = FdtReadCells(rp1->Ranges + offset, 2);
+        FdtPciSpace_t space = FDT_PCI_SPACE_FROM_ATTRIBUTES(FdtReadBe32(rp1->Ranges + offset + 8));
+        uint64_t      target = FdtReadCells(rp1->Ranges + offset + 12, 2);
+        uint64_t      length = FdtReadCells(rp1->Ranges + offset + 20, 2);
+
+        // Reject ranges with no bytes or an end address too large for 64 bits.
+        // Only memory ranges are supported here. PCI I/O ports use a separate
+        // kind of address space.
+        if (!length || length - 1 > UINT64_MAX - child ||
+            length - 1 > UINT64_MAX - target ||
+            (space != FdtPciSpaceMemory32 && space != FdtPciSpaceMemory64)) {
+            ERROR("__Rp1CheckRanges: node %u range at byte %u is invalid", rp1->NodeOffset, offset);
+            return OS_EINVALPARAMS;
+        }
+
+        status = FdtTranslatePciAddress(walk->Host, space, target, length, &physical);
+        if (status != OS_EOK) {
+            ERROR("__Rp1CheckRanges: node %u range at byte %u has no CPU address (%u)",
+                rp1->NodeOffset, offset, status);
+            return OS_EINVALPARAMS;
+        }
+
+        if (!__Rp1IsAssigned(walk, physical, length)) {
+            ERROR("__Rp1CheckRanges: node %u range at byte %u is not covered by the BARs of the RP1",
+                rp1->NodeOffset, offset);
+            return OS_EINVALPARAMS;
+        }
+    }
+    return OS_EOK;
+}
+
 static oserr_t
 __Rp1TranslateRegister(
     _In_    const struct FdtResources* rp1,
@@ -182,28 +266,12 @@ __Rp1TranslateRegister(
 
     // Convert the child's address in two steps: RP1's "ranges" property maps it
     // to a PCI address, then the host converts that to a CPU physical address.
-    // Each "ranges" entry has two 32-bit words for the child address, three for
-    // the PCI address, and two for the length, so incomplete entries are invalid.
-    if (!rp1->RangesLength || rp1->RangesLength % 28) {
-        ERROR("__Rp1TranslateRegister: node %u has malformed ranges", rp1->NodeOffset);
-        return OS_EINVALPARAMS;
-    }
-    
+    // __Rp1CheckRanges has checked the entries.
     for (uint32_t offset = 0; offset < rp1->RangesLength; offset += 28) {
         uint64_t      child = FdtReadCells(rp1->Ranges + offset, 2);
         FdtPciSpace_t space = FDT_PCI_SPACE_FROM_ATTRIBUTES(FdtReadBe32(rp1->Ranges + offset + 8));
         uint64_t      target = FdtReadCells(rp1->Ranges + offset + 12, 2);
         uint64_t      length = FdtReadCells(rp1->Ranges + offset + 20, 2);
-        
-        // Reject ranges with no bytes or an end address too large for 64 bits.
-        // Only memory ranges are supported here; PCI I/O ports use a separate
-        // kind of address space.
-        if (!length || length - 1 > UINT64_MAX - child ||
-            length - 1 > UINT64_MAX - target ||
-            (space != FdtPciSpaceMemory32 && space != FdtPciSpaceMemory64)) {
-            ERROR("__Rp1TranslateRegister: node %u range at byte %u is invalid", rp1->NodeOffset, offset);
-            return OS_EINVALPARAMS;
-        }
         
         if (!FdtContainsRange(child, length, address, resource->Length)) {
             continue;
@@ -212,7 +280,7 @@ __Rp1TranslateRegister(
         // Exactly one range must map these child registers to CPU addresses.
         // Multiple matches would make it unclear which address to use.
         if (++matches != 1) {
-            ERROR("__Rp1TranslateRegister: node %u has ambiguous register mappings", rp1->NodeOffset);
+            WARNING("__Rp1TranslateRegister: node %u has ambiguous register mappings", rp1->NodeOffset);
             return OS_EINVALPARAMS;
         }
 
@@ -224,13 +292,13 @@ __Rp1TranslateRegister(
             &physical
         );
         if (status != OS_EOK) {
-            ERROR("__Rp1TranslateRegister: node %u PCI translation failed (%u)", rp1->NodeOffset, status);
+            WARNING("__Rp1TranslateRegister: node %u PCI translation failed (%u)", rp1->NodeOffset, status);
             return OS_EINVALPARAMS;
         }
     }
     
     if (matches != 1) {
-        ERROR("__Rp1TranslateRegister: node %u register range has no mapping", rp1->NodeOffset);
+        WARNING("__Rp1TranslateRegister: node %u register range has no mapping", rp1->NodeOffset);
         return OS_EINVALPARAMS;
     }
     
@@ -243,10 +311,12 @@ __Rp1TranslateRegister(
             return OS_EOK;
         }
     }
-    ERROR("__Rp1TranslateRegister: node %u registers are outside assigned RP1 memory", rp1->NodeOffset);
+    WARNING("__Rp1TranslateRegister: node %u registers are outside assigned RP1 memory", rp1->NodeOffset);
     return OS_EINVALPARAMS;
 }
 
+// Reads the registers and interrupts of one child. A failure says why in a
+// warning, and the caller names the child in the error line.
 static oserr_t
 __Rp1ChildResources(
     _In_  const struct FdtResources* node,
@@ -260,7 +330,7 @@ __Rp1ChildResources(
     oserr_t        status;
 
     if (node->Malformed || node->ParentMalformed) {
-        ERROR("__Rp1ChildResources: node %u has malformed parent nodes", node->NodeOffset);
+        WARNING("__Rp1ChildResources: node %u or its parent is malformed", node->NodeOffset);
         return OS_EINVALPARAMS;
     }
 
@@ -268,7 +338,7 @@ __Rp1ChildResources(
     // incomplete entries or more entries than the output array can hold.
     if (!node->RegLength || node->RegLength % 16 ||
         node->RegLength / 16 > FDT_RP1_MAX_REGISTERS) {
-        ERROR("__Rp1ChildResources: node %u register layout is invalid", node->NodeOffset);
+        WARNING("__Rp1ChildResources: node %u register layout is invalid", node->NodeOffset);
         return OS_EINVALPARAMS;
     }
     
@@ -287,7 +357,7 @@ __Rp1ChildResources(
         
         status = __Rp1TranslateRegister(rp1, walk, address, &device->Registers[i]);
         if (status != OS_EOK) {
-            ERROR("__Rp1ChildResources: node %u register %u translation failed (%u)",
+            WARNING("__Rp1ChildResources: node %u register %u translation failed (%u)",
                 node->NodeOffset, i, status);
             return status;
         }
@@ -302,7 +372,7 @@ __Rp1ChildResources(
     stride = node->InterruptsExtended != NULL ? 12 : 8;
     if ((interrupts != NULL && !length) || length % stride ||
         length / stride > FDT_RP1_MAX_INTERRUPTS) {
-        ERROR("__Rp1ChildResources: node %u interrupt layout is invalid", node->NodeOffset);
+        WARNING("__Rp1ChildResources: node %u interrupt layout is invalid", node->NodeOffset);
         return OS_EINVALPARAMS;
     }
     
@@ -366,6 +436,12 @@ __Rp1VisitChild(
     }
     if (depth == busDepth) {
         walk->Controller = rp1->Phandle;
+        return __Rp1CheckRanges(rp1, walk);
+    }
+
+    // The first walk checks the bus only. The children are read once, by the
+    // walk that hands them out.
+    if (walk->Callback == NULL) {
         return OS_EOK;
     }
 
@@ -378,16 +454,15 @@ __Rp1VisitChild(
     
     status = __Rp1ChildResources(node, rp1, walk, &device);
     if (status != OS_EOK) {
-        WARNING("__Rp1VisitChild: node %u resources rejected (%u)", node->NodeOffset, status);
-        return status;
+        // Only this child is wrong, so the walk goes on with the others.
+        ERROR("__Rp1VisitChild: child %s (%u) is left out, its resources cannot be used (%u)",
+            node->Name, node->NodeOffset, status);
+        return OS_EOK;
     }
-    
-    if (walk->Callback != NULL) {
-        // Emit children only after a complete validation pass has succeeded.
-        TRACE("__Rp1VisitChild: node %u has %u registers and %u interrupts",
-            node->NodeOffset, device.RegisterCount, device.InterruptCount);
-        walk->Callback(&device, walk->Context);
-    }
+
+    TRACE("__Rp1VisitChild: node %u has %u registers and %u interrupts",
+        node->NodeOffset, device.RegisterCount, device.InterruptCount);
+    walk->Callback(&device, walk->Context);
     return OS_EOK;
 }
 
@@ -427,9 +502,9 @@ FdtEnumerateRp1Children(
     walk.Ranges = ranges;
     walk.RangeCount = rangeCount;
 
-    // Check every RP1 child's description and convert its register addresses
-    // before calling the caller's callback. An invalid entry must not leave
-    // the caller with only part of the device list.
+    // Check the bus before calling the caller's callback: that there is one
+    // RP1 bus, its interrupt controller, its address layout and its ranges, which
+    // the BARs must cover. A bus that fails gives the caller no child at all.
     status = __WalkRp1(host, __Rp1VisitChild, &walk);
     if (status != OS_EOK) {
         WARNING("FdtEnumerateRp1Children: validation failed (%u)", status);
@@ -448,7 +523,7 @@ FdtEnumerateRp1Children(
         return status;
     }
 
-    // All checks passed; revisit cached records to emit the child descriptions.
+    // The bus can be used. Read the children and hand out the usable ones.
     walk.Callback = callback;
     walk.Context = context;
     status = __WalkRp1(host, __Rp1VisitChild, &walk);

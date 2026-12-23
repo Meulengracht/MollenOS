@@ -213,7 +213,10 @@ __PciLinkIsUp(
     return 0;
 }
 
-// Scans the bus behind a bridge. A bridge whose link is down is left alone.
+// Scans the bus behind a bridge. A bridge whose link is down is left alone,
+// unless the host reads all ones across such a link. The link is not checked
+// then, because a port can report its link as down while a device answers
+// behind it. QEMU q35 does this when it plugs PCI devices through ACPI.
 // A bridge that firmware did not number is marked, and gets its numbers once
 // the first pass over the host is done (see PciNumberPendingBridges).
 static void
@@ -228,7 +231,7 @@ __PciScanSecondaryBus(
         return;
     }
 
-    if (!__PciLinkIsUp(bridge)) {
+    if (bridge->Host->DownLinkRead == PciHostDownLinkUnknown && !__PciLinkIsUp(bridge)) {
         return;
     }
 
@@ -259,13 +262,14 @@ __PciScanSecondaryBus(
 }
 
 // Prepares a new function on a host whose DMA passes an IOMMU. Each function
-// there later gets a translated DMA domain of its own, and two things must
-// hold by then:
+// there later gets a translated DMA domain, of its own or shared with the
+// members of its function group, and two things must hold by then:
 // 1. ACS must be on wherever the function or bridge supports it. Firmware
 //    does not always set the ACS control bits, and without them DMA from a
 //    function can reach another device without passing the IOMMU. A function
-//    or bridge that is left without the bits is logged by PciDeviceEnableAcs,
-//    and PciDeviceCheckIsolation later refuses the functions that depend on it.
+//    or bridge that is left without the bits is logged by PciDeviceEnableAcs.
+//    PciDeviceGetFunctionGroup later refuses the functions below such a bridge,
+//    and puts functions of one device without the bits into a group.
 // 2. The function must send no DMA while its domain is created. Firmware may
 //    leave bus mastering on, so it is cleared on every function that is not a
 //    bridge. Its driver turns it on again once the domain exists. A bridge

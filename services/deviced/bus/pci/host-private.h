@@ -196,6 +196,8 @@ typedef struct PciHost {
     struct PciHostStatus         Status;
     int                          LegacyScan;
     enum PciIoResourcePolicy     IoResourcePolicy;
+    // Tells the scan whether it must check a link before it sends requests across.
+    enum PciHostDownLinkRead     DownLinkRead;
     int                          IsExtended;
     struct PciHostIdentification Identification;
 
@@ -204,8 +206,11 @@ typedef struct PciHost {
 
     struct PciHostResources    Resources;
     uint32_t                   AcpiRootId;
-    // The kernel read the DMA rules at boot. A failure is stored here instead of
-    // in the window data, so it does not stop the host from being used.
+    // The result of reading the DMA rules of the root, which happens once at
+    // boot. A failure is stored here instead of in the window data, so it does
+    // not stop the host from being used. It is final, as the rules are never
+    // read again. PciHostGetAcpiDma answers OS_ENOTSUPPORTED for every failure,
+    // so that no caller tries again.
     uint32_t                   AcpiDmaStatus;
     AcpiPciDma_t               AcpiDma;
     const struct FdtPciHost*   Firmware;
@@ -233,9 +238,9 @@ __PciHostSetState(
  *
  * Only an ACPI root can report this. The kernel's answer is stored in AcpiDma
  * and AcpiDmaStatus before the host is scanned. A root that reports
- * ACPI_PCI_DMA_TRANSLATED needs a translated DMA domain for each function
- * before that function may use DMA. Hosts without an ACPI root, and roots
- * whose answer failed, are not translated.
+ * ACPI_PCI_DMA_TRANSLATED needs a translated DMA domain for each function, or
+ * for its function group, before that function may use DMA. Hosts without an
+ * ACPI root, and roots whose answer failed, are not translated.
  *
  * @param host Host whose stored ACPI answer is read.
  * @return Non-zero for a translated host, 0 otherwise.
@@ -252,7 +257,7 @@ PciHostIsTranslated(
  * @brief Copies the ACPI root information and CPU windows into a host.
  * The host must not have any windows yet. The DMA status is copied even when DMA
  * is not available, so the host can still be used for configuration access and
- * interrupts.
+ * interrupts. A copied failure stays for the lifetime of the host.
  *
  * @param host The unregistered host. The copied windows are freed when the host
  *             is torn down.
@@ -333,6 +338,10 @@ PciFindHost(
 
 /**
  * @brief Lock the PCI critical section before accessing shared host or device data.
+ * The caller may hold the DMA lock. Never take the DMA lock, call the DMA
+ * service, or add or remove a device inside the section (see
+ * DmDmaBeginHostStart in core/dma.h for the lock order). A call that only takes
+ * the device registry lock, such as DmDeviceDmaInUse, is allowed.
  */
 __EXTERN void
 PciCriticalSectionEnter(void);

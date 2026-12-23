@@ -36,21 +36,36 @@ DmDmaInitialize(void);
  * @brief Start shared hardware for a host without racing against recovery.
  * Recovery is the part of the DMA service that stops a host after a DMA fault.
  * DmPublicationPrepareDma must have finished for the host's devices. On success
- * the lock of the DMA service stays held until DmDmaEndHostStart is called on
- * the same thread. Take bus locks only inside this scope. Do not call other
- * functions of the DMA service from inside it.
+ * the lock of the DMA service (the DMA lock) stays held until
+ * DmDmaEndHostStart is called on the same thread. Do not call other functions
+ * of the DMA service from inside this scope.
  *
- * @param host Device ID of the host's root device.
- * @return OS_EOK with the lock held, OS_ECANCELLED when the DMA service is not
- *         ready, the host is unknown, a stop of the host has been requested or
- *         its root device is being removed, or the error of reading pending
- *         kernel events. The lock is not held on failure.
+ * Lock order: the DMA lock comes first, then the PCI critical section, then the
+ * lock of one bus. The DMA service calls the buses with the DMA lock held, to
+ * describe, prepare and stop DMA, and they take their own locks there. So call
+ * this function without the PCI critical section and without a bus lock, and
+ * take those locks inside the scope. A caller that holds one of them already
+ * could wait forever for a job that holds the DMA lock and waits for that lock.
+ * The device registry lock comes after all of these. A bus that holds its lock
+ * may ask the registry whether DMA is in use (DmDeviceDmaInUse).
+ *
+ * @param host Device ID of the DMA host: the ID that the devices name as HostId
+ *             in their DMA descriptions. For a PCI function with devices behind
+ *             it, that is the function itself.
+ * @return OS_EOK with the lock held. OS_ECANCELLED when the DMA service is not
+ *         ready, a stop of the host has been requested or its root device is
+ *         being removed. OS_ENOTSUPPORTED when the service is ready and no
+ *         device with a DMA route names the host. Otherwise the error of
+ *         reading pending kernel events. The lock is not held on failure.
  */
 __EXTERN oserr_t
 DmDmaBeginHostStart(
     _In_ uuid_t host);
 
-/** @brief Finish a successful DmDmaBeginHostStart. Release your bus locks first. */
+/**
+ * @brief Finish a successful DmDmaBeginHostStart. Leave the PCI critical section
+ * and release your bus locks first.
+ */
 __EXTERN void
 DmDmaEndHostStart(void);
 

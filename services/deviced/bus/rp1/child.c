@@ -21,8 +21,8 @@
  * these operations. A control request marks the child busy and runs without
  * the bus lock (see the locking rule in dependency/consumer/consumer.h). The
  * interrupt requests take the bus lock again for the shared RP1 runtime.
- * __Rp1BusDriverLost undoes what a driver left behind when its process
- * ended.
+ * __Rp1BusDriverLost has the dependency layer undo what a driver left behind
+ * when its process ended.
  */
 
 //#define __TRACE
@@ -135,8 +135,7 @@ __Rp1BusDescribeDma(
     }
 
     // The RP1 firmware ranges and parent PCI host are known before the shared
-    // RP1 runtime starts. Read them here without incrementing DmaReferences or
-    // preparing the Ethernet MAC.
+    // RP1 runtime starts, so the child needs no preparation for this.
     // Every child DMAs through the RP1 PCI function with its requester ID, so
     // the children are one recovery group named by the RP1 function's registry
     // ID. The PCI bus cannot stop that group (__PciStopDma), so a stop of it
@@ -173,8 +172,10 @@ __Rp1BusPrepareDma(
         return status;
     }
 
-    // Hold the bus lock across the readiness check and DmaReferences increment
-    // so a concurrent stop cannot shut off Ethernet clocks in between.
+    // The bus lock keeps the busy state and the state of the bus from changing
+    // during the checks. The device manager has counted a lease already, so a
+    // stop that marks the child busy after this grant sees it
+    // (DmDeviceDmaInUse) and leaves the clocks on.
     usched_mtx_lock(&child->Bus->Lock);
 
     // A request of the child runs and may change its preparation without the
@@ -201,31 +202,10 @@ __Rp1BusPrepareDma(
         return status;
     }
 
-    if (child->Resources.DmaReferences == UINT32_MAX) {
-        ERROR("__Rp1BusPrepareDma: child %u DMA reference count overflow",
-              child->Firmware.NodeOffset);
-        usched_mtx_unlock(&child->Bus->Lock);
-        return OS_EOVERFLOW;
-    }
-
-    child->Resources.DmaReferences++;
     usched_mtx_unlock(&child->Bus->Lock);
     
     *description = result;
     return OS_EOK;
-}
-
-static void
-__Rp1BusReleaseDma(
-    _In_ void* context)
-{
-    struct Rp1Child* child = context;
-
-    // Call once for each successful PrepareDma. Releasing the final reference
-    // allows a later Ethernet stop. This call does not change hardware.
-    usched_mtx_lock(&child->Bus->Lock);
-    child->Resources.DmaReferences--;
-    usched_mtx_unlock(&child->Bus->Lock);
 }
 
 static oserr_t
@@ -420,60 +400,19 @@ __Rp1BusControl(
     return status;
 }
 
-// The bus check of the cleanup after a driver (DmConsumerBusCheckFn). What
-// the ended driver left is released in every state of the bus, so the
-// cleanup is never refused.
-static oserr_t
-__Rp1CheckDriverLost(
-    _In_ void* context)
-{
-    _CRT_UNUSED(context);
-    return OS_EOK;
-}
-
-// DriverLost: the process of the child's driver has ended. Undoes what that
-// driver set up, and leaves the child registered with its resources.
-// Steps:
-// 1. Mark the child busy, as a request does, so the cleanup can change it
-//    without the bus lock while the removal of the runtime sees it as in use.
-// 2. End its controller, so no more requests go to the ended driver.
-// 3. Release its interrupt sources under the bus lock, as an interrupt
-//    request does, because the runtime is shared by every child. The kernel
-//    has already removed the interrupt groups of the ended process.
-// 4. Release its supply choices, its dependencies and its use of the PHY
-//    reset line (Rp1ChildPreparationEnd). The sources go first, because the
-//    dependencies are kept while an interrupt still uses the child. The
-//    device manager has released the DMA references of the driver already.
-// 5. Mark the child idle again.
-// Step 4 may send requests to the rp1 driver, so no lock is held for it. A
-// step that fails is logged by the code that runs it, and the next step
-// still runs.
+// DriverLost: the process of the child's driver has ended. The dependency
+// layer undoes what that driver set up, with the rules of this bus
+// (DmConsumerDriverLost), and logs what it could not undo. The child stays
+// registered with its resources.
 static void
 __Rp1BusDriverLost(
     _In_ void* context)
 {
-    struct Rp1Child* child = context;
-    struct Rp1Bus*   bus = child->Bus;
-    oserr_t          status;
+    struct Rp1Child*              child = context;
+    struct DmConsumerRequestRules rules;
 
-    status = DmConsumerRequestBegin(&child->Consumer, &bus->Lock, &bus->Idle, __Rp1CheckDriverLost, child);
-    if (status != OS_EOK) {
-        ERROR("__Rp1BusDriverLost: device %u could not be marked busy, its driver's setup stays (%u)",
-              child->DeviceId, status);
-        return;
-    }
-
-    // No more requests go to the ended driver.
-    DmDependencyLock();
-    DmControllerEnd(&child->Consumer);
-    DmDependencyUnlock();
-
-    usched_mtx_lock(&bus->Lock);
-    Rp1RuntimeReleaseChildSources(child);
-    usched_mtx_unlock(&bus->Lock);
-
-    Rp1ChildPreparationEnd(child);
-    DmConsumerRequestEnd(&child->Consumer, &bus->Lock, &bus->Idle);
+    Rp1RequestRules(child, &rules);
+    DmConsumerDriverLost(&child->Consumer, &rules);
 }
 
 // RP1 child devices expose control requests and DMA queries, with no direct
@@ -483,7 +422,6 @@ const DmDeviceBusOperations_t g_rp1ChildBusOperations = {
     .Release = __Rp1BusRelease,
     .DescribeDma = __Rp1BusDescribeDma,
     .PrepareDma = __Rp1BusPrepareDma,
-    .ReleaseDma = __Rp1BusReleaseDma,
     .Control = __Rp1BusControl,
     .DriverLost = __Rp1BusDriverLost
 };

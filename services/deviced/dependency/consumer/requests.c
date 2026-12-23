@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The requests of a device's driver that reach the dependencies of the
- * device: its stage, its reset, its clocks and supplies, its GPIO lines, and
- * the two controller requests.
+ * The requests of a device's driver that are answered from the consumer
+ * record of the device. Most of them reach its dependencies: its stage, its
+ * reset, its clocks and supplies, its GPIO lines, and the two controller
+ * requests. The firmware node request reads the tree node of the record.
  *
  * Every bus whose devices have a dependency plan passes these requests to
  * DmConsumerRequest, so a device answers them the same way on each bus. What
@@ -28,9 +29,13 @@
  * device busy while one request of its driver runs, so that request can run
  * without the bus lock. See the locking rule in consumer.h.
  *
+ * DmConsumerDriverLost is the cleanup after the process of a device's driver
+ * has ended. It goes through the same gate.
+ *
  * A bus that is shutting down refuses requests here with OS_EBUSY. It serves
  * only the requests that give something back or change nothing: DeviceStop,
- * a controller disable, a clock rate read and a supply request.
+ * a controller disable, a clock rate read, a supply request and a firmware
+ * node request.
  */
 
 //#define __TRACE
@@ -40,6 +45,8 @@
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
+#include <firmware/tree/node.h>
+#include <string.h>
 
 // Refuses a request while the bus of the device shuts down. A bus without
 // the rule never shuts down under its devices.
@@ -212,6 +219,49 @@ __RequestController(
     return status;
 }
 
+// Copies one window of the description of the device's own firmware node to
+// the driver, with the nodes below it down to the depth the driver asks for.
+// The request names no node, so a driver can't read outside its own node. This
+// reads firmware data only, so it needs no prepared device and no lock, and is
+// served while the bus shuts down. The driver decodes the bindings itself.
+static oserr_t
+__RequestFirmwareNode(
+    _In_    const struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                             deviceId,
+    _InOut_ void*                              buffer,
+    _In_    size_t                             length)
+{
+    struct DeviceFirmwareNodeRequest* request = buffer;
+    oserr_t                           status;
+
+    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {
+        ERROR("__RequestFirmwareNode: device %u node %u has an invalid buffer %p length %zu, expected %zu (%u)",
+              deviceId, consumer->Node, buffer, length, sizeof(struct DeviceFirmwareNodeRequest),
+              OS_EINVALPARAMS);
+        return OS_EINVALPARAMS;
+    }
+
+    // The answer goes back in the same buffer. Clear what the driver sent,
+    // so bytes past the copied window are zero. FdtNodeDescriptionRead
+    // refuses a depth above DEVICE_FIRMWARE_NODE_MAX_DEPTH.
+    memset(&request->Data[0], 0, sizeof(request->Data));
+    status = FdtNodeDescriptionRead(
+        consumer->Tree,
+        consumer->Node,
+        request->Depth,
+        request->Offset,
+        &request->Data[0],
+        sizeof(request->Data),
+        &request->Length,
+        &request->Count
+    );
+    if (status != OS_EOK) {
+        ERROR("__RequestFirmwareNode: device %u node %u description at depth %u and offset %u could not be "
+              "read (%u)", deviceId, consumer->Node, request->Depth, request->Offset, status);
+    }
+    return status;
+}
+
 // Sorts a request to its handler. Runs without the dependency lock: each
 // handler takes it for the short sections that need it.
 static oserr_t
@@ -247,6 +297,8 @@ __RequestDependencies(
         case OSIOCTLREQUEST_GPIO_LINE:
             // DmConsumerGpioLine logs its own failures.
             return DmConsumerGpioLine(consumer, deviceId, principal, buffer, length, rules);
+        case OSIOCTLREQUEST_FIRMWARE_NODE:
+            return __RequestFirmwareNode(consumer, deviceId, buffer, length);
         default:
             TRACE("__RequestDependencies: device %u request 0x%x is not supported", deviceId, request);
             return OS_ENOTSUPPORTED;
@@ -301,11 +353,14 @@ DmConsumerRequestBegin(
     usched_mtx_lock(busLock);
     for (;;) {
         // The bus may have started its removal while this request waited,
-        // so it is asked again after every wait. checkBus logs a refusal.
-        status = checkBus(context);
-        if (status != OS_EOK) {
-            usched_mtx_unlock(busLock);
-            return status;
+        // so it is asked again after every wait. checkBus logs a refusal. A
+        // cleanup has no check, as it must run in every state of the bus.
+        if (checkBus != NULL) {
+            status = checkBus(context);
+            if (status != OS_EOK) {
+                usched_mtx_unlock(busLock);
+                return status;
+            }
         }
 
         if (consumer->RequestState == DmConsumerIdle) {
@@ -347,4 +402,30 @@ DmConsumerIsBusy(
     _In_ const struct DmDependencyConsumer* consumer)
 {
     return consumer->RequestState == DmConsumerBusy;
+}
+
+void
+DmConsumerDriverLost(
+    _InOut_ struct DmDependencyConsumer*         consumer,
+    _In_    const struct DmConsumerRequestRules* rules)
+{
+    oserr_t status;
+
+    status = DmConsumerRequestBegin(consumer, rules->Lock, rules->Idle, NULL, NULL);
+    if (status != OS_EOK) {
+        ERROR("DmConsumerDriverLost: node %u could not be marked busy, its driver's setup stays (%u)",
+              consumer->Node, status);
+        return;
+    }
+
+    // No more requests go to the ended driver.
+    DmDependencyLock();
+    DmControllerEnd(consumer);
+    DmDependencyUnlock();
+
+    // Both log what they could not release. The interrupts go first, because
+    // the preparation is kept while one of them still uses the device.
+    rules->ReleaseInterrupts(rules->Stage.Context);
+    DmConsumerPreparationEnd(consumer, &rules->Stage);
+    DmConsumerRequestEnd(consumer, rules->Lock, rules->Idle);
 }

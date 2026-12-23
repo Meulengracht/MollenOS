@@ -151,9 +151,10 @@ AcpiPciSetInterruptModel(void);
  * before the PCI roots are scanned.
  *
  * Every present device with a _PRT is read in namespace order. A route to a
- * GSI counts as one use of that GSI. A link that has a current IRQ (its _CRS
- * names one that its _PRS lists) counts as one use of it. A link without one
- * gets the least used IRQ of its _PRS through _SRS. A link or _PRT that fails
+ * GSI takes no part in the choice. A link that has a current IRQ (its _CRS
+ * names one that its _PRS lists) keeps it. A link without one gets the IRQ of
+ * its _PRS with the lowest penalty through _SRS, as Linux's
+ * drivers/acpi/pci_link.c picks it (see pci-routing.c). A link or _PRT that fails
  * is logged, and the devices behind it get no interrupt. x86 only: elsewhere
  * it does nothing.
  */

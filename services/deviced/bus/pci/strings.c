@@ -19,808 +19,251 @@
 
 #include <bus/pci/strings.h>
 
+// Stands for every value of a subclass or interface. A code is eight bits wide,
+// so no code has this value.
+#define __CODE_ANY 0x100U
+
+/**
+ * @brief The name of a PCI class code, or of all codes that match. SubClass and
+ * Interface can be __CODE_ANY.
+ */
+struct __PciClassName {
+    uint8_t     Class;
+    uint16_t    SubClass;
+    uint16_t    Interface;
+    const char* Name;
+};
+
+// The first entry that matches gives the name. So an entry with __CODE_ANY
+// comes after the entries it is the fallback for, and the last entry of a
+// class names the subclasses that are not listed.
+static const struct __PciClassName g_classNames[] = {
+    // Devices defined before the PCI class code field.
+    { 0x00,       0x00,       __CODE_ANY, "Non-VGA-Compatible devices" },
+    { 0x00,       0x01,       __CODE_ANY, "VGA-Compatible Device" },
+    { 0x00,       __CODE_ANY, __CODE_ANY, "Unclassified Device" },
+
+    // Mass Storage Controller.
+    { 0x01,       0x00,       __CODE_ANY, "SCSI Bus Controller" },
+    { 0x01,       0x01,       __CODE_ANY, "IDE Controller" },
+    { 0x01,       0x02,       __CODE_ANY, "Floppy Disk Controller" },
+    { 0x01,       0x03,       __CODE_ANY, "IPI Bus Controller" },
+    { 0x01,       0x04,       __CODE_ANY, "RAID Controller" },
+    { 0x01,       0x05,       0x20,       "ATA Controller (Single DMA)" },
+    { 0x01,       0x05,       __CODE_ANY, "ATA Controller (Chained DMA)" },
+    { 0x01,       0x06,       0x00,       "Serial ATA (Vendor Specific Interface)" },
+    { 0x01,       0x06,       __CODE_ANY, "Serial ATA (AHCI 1.0)" },
+    { 0x01,       0x07,       __CODE_ANY, "Serial Attached SCSI (SAS)" },
+    { 0x01,       0x80,       __CODE_ANY, "Other Mass Storage Controller" },
+    { 0x01,       __CODE_ANY, __CODE_ANY, "Unclassified Mass Storage Controller" },
+
+    // Network Controller.
+    { 0x02,       0x00,       __CODE_ANY, "Ethernet Controller" },
+    { 0x02,       0x01,       __CODE_ANY, "Token Ring Controller" },
+    { 0x02,       0x02,       __CODE_ANY, "FDDI Controller" },
+    { 0x02,       0x03,       __CODE_ANY, "ATM Controller" },
+    { 0x02,       0x04,       __CODE_ANY, "ISDN Controller" },
+    { 0x02,       0x05,       __CODE_ANY, "WorldFip Controller" },
+    { 0x02,       0x06,       __CODE_ANY, "PICMG 2.14 Multi Computing" },
+    { 0x02,       0x80,       __CODE_ANY, "Other Network Controller" },
+    { 0x02,       __CODE_ANY, __CODE_ANY, "Unclassified Network Controller" },
+
+    // Display Controller.
+    { 0x03,       0x00,       0x00,       "VGA-Compatible Controller" },
+    { 0x03,       0x00,       __CODE_ANY, "8512-Compatible Controller" },
+    { 0x03,       0x01,       __CODE_ANY, "XGA Controller" },
+    { 0x03,       0x02,       __CODE_ANY, "3D Controller (Not VGA-Compatible)" },
+    { 0x03,       0x80,       __CODE_ANY, "Other Display Controller" },
+    { 0x03,       __CODE_ANY, __CODE_ANY, "Unclassified Display Controller" },
+
+    // Multimedia Controller.
+    { 0x04,       0x00,       __CODE_ANY, "Video Device" },
+    { 0x04,       0x01,       __CODE_ANY, "Audio Device" },
+    { 0x04,       0x02,       __CODE_ANY, "Computer Telephony Device" },
+    { 0x04,       0x03,       __CODE_ANY, "Flash Card Controller" },
+    { 0x04,       0x80,       __CODE_ANY, "Other Multimedia Device" },
+    { 0x04,       __CODE_ANY, __CODE_ANY, "Unclassified Multimedia Device" },
+
+    // Memory Controller.
+    { 0x05,       0x00,       __CODE_ANY, "RAM Controller" },
+    { 0x05,       0x01,       __CODE_ANY, "Flash Controller" },
+    { 0x05,       0x80,       __CODE_ANY, "Other Memory Controller" },
+    { 0x05,       __CODE_ANY, __CODE_ANY, "Unclassified Memory Controller" },
+
+    // Bridge Device.
+    { 0x06,       0x00,       __CODE_ANY, "Host Bridge" },
+    { 0x06,       0x01,       __CODE_ANY, "ISA Bridge" },
+    { 0x06,       0x02,       __CODE_ANY, "EISA Bridge" },
+    { 0x06,       0x03,       __CODE_ANY, "MCA Bridge" },
+    { 0x06,       0x04,       0x00,       "PCI-to-PCI Bridge" },
+    { 0x06,       0x04,       __CODE_ANY, "PCI-to-PCI Bridge (Subtractive Decode)" },
+    { 0x06,       0x05,       __CODE_ANY, "PCMCIA Bridge" },
+    { 0x06,       0x06,       __CODE_ANY, "NuBus Bridge" },
+    { 0x06,       0x07,       __CODE_ANY, "CardBus Bridge" },
+    { 0x06,       0x08,       __CODE_ANY, "RACEway Bridge" },
+    { 0x06,       0x09,       0x40,       "PCI-to-PCI Bridge (Semi-Transparent, Primary)" },
+    { 0x06,       0x09,       __CODE_ANY, "PCI-to-PCI Bridge (Semi-Transparent, Secondary)" },
+    { 0x06,       0x0A,       __CODE_ANY, "InfiniBrand-to-PCI Host Bridge" },
+    { 0x06,       0x80,       __CODE_ANY, "Other Bridge Device" },
+    { 0x06,       __CODE_ANY, __CODE_ANY, "Unclassified Bridge Device" },
+
+    // Simple Communication Controllers.
+    { 0x07,       0x00,       0x00,       "Generic XT-Compatible Serial Controller" },
+    { 0x07,       0x00,       0x01,       "16450-Compatible Serial Controller" },
+    { 0x07,       0x00,       0x02,       "16550-Compatible Serial Controller" },
+    { 0x07,       0x00,       0x03,       "16650-Compatible Serial Controller" },
+    { 0x07,       0x00,       0x04,       "16750-Compatible Serial Controller" },
+    { 0x07,       0x00,       0x05,       "16850-Compatible Serial Controller" },
+    { 0x07,       0x00,       0x06,       "16950-Compatible Serial Controller" },
+    { 0x07,       0x00,       __CODE_ANY, "Generic Serial Controller" },
+    { 0x07,       0x01,       0x00,       "Parallel Port" },
+    { 0x07,       0x01,       0x01,       "Bi-Directional Parallel Port" },
+    { 0x07,       0x01,       0x02,       "ECP 1.X Compliant Parallel Port" },
+    { 0x07,       0x01,       0x03,       "IEEE 1284 Controller" },
+    { 0x07,       0x01,       0xFE,       "IEEE 1284 Target Device" },
+    { 0x07,       0x01,       __CODE_ANY, "Unclassified Port" },
+    { 0x07,       0x02,       __CODE_ANY, "Multiport Serial Controller" },
+    { 0x07,       0x03,       0x00,       "Generic Modem" },
+    { 0x07,       0x03,       0x01,       "Hayes Compatible Modem (16450-Compatible Interface)" },
+    { 0x07,       0x03,       0x02,       "Hayes Compatible Modem (16550-Compatible Interface)" },
+    { 0x07,       0x03,       0x03,       "Hayes Compatible Modem (16650-Compatible Interface)" },
+    { 0x07,       0x03,       0x04,       "Hayes Compatible Modem (16750-Compatible Interface)" },
+    { 0x07,       0x03,       __CODE_ANY, "Unclassified Modem" },
+    { 0x07,       0x04,       __CODE_ANY, "IEEE 488.1/2 (GPIB) Controller" },
+    { 0x07,       0x05,       __CODE_ANY, "Smart Card" },
+    { 0x07,       0x80,       __CODE_ANY, "Other Communications Device" },
+    { 0x07,       __CODE_ANY, __CODE_ANY, "Unclassified Communications Device" },
+
+    // Base System Peripherals.
+    { 0x08,       0x00,       0x00,       "Generic 8259 PIC" },
+    { 0x08,       0x00,       0x01,       "ISA PIC" },
+    { 0x08,       0x00,       0x02,       "EISA PIC" },
+    { 0x08,       0x00,       0x10,       "I/O APIC Interrupt Controller" },
+    { 0x08,       0x00,       0x20,       "I/O(x) APIC Interrupt Controller" },
+    { 0x08,       0x00,       __CODE_ANY, "Unclassified ISA Device" },
+    { 0x08,       0x01,       0x00,       "Generic 8237 DMA Controller" },
+    { 0x08,       0x01,       0x01,       "ISA DMA Controller" },
+    { 0x08,       0x01,       0x02,       "EISA DMA Controller" },
+    { 0x08,       0x01,       __CODE_ANY, "Unclassified DMA Controller" },
+    { 0x08,       0x02,       0x00,       "Generic 8254 System Timer" },
+    { 0x08,       0x02,       0x01,       "ISA System Timer" },
+    { 0x08,       0x02,       0x02,       "EISA System Timer" },
+    { 0x08,       0x02,       __CODE_ANY, "Unclassified System Timer" },
+    { 0x08,       0x03,       0x00,       "Generic RTC Controller" },
+    { 0x08,       0x03,       __CODE_ANY, "ISA RTC Controller" },
+    { 0x08,       0x04,       __CODE_ANY, "Generic PCI Hot-Plug Controller" },
+    { 0x08,       0x80,       __CODE_ANY, "Other System Peripheral" },
+    { 0x08,       __CODE_ANY, __CODE_ANY, "Unclassified System Peripheral" },
+
+    // Input Devices.
+    { 0x09,       0x00,       __CODE_ANY, "Keyboard Controller" },
+    { 0x09,       0x01,       __CODE_ANY, "Digitizer" },
+    { 0x09,       0x02,       __CODE_ANY, "Mouse Controller" },
+    { 0x09,       0x03,       __CODE_ANY, "Scanner Controller" },
+    { 0x09,       0x04,       0x00,       "Gameport Controller (Generic)" },
+    { 0x09,       0x04,       __CODE_ANY, "Gameport Contrlller (Legacy)" },
+    { 0x09,       0x80,       __CODE_ANY, "Other Input Controller" },
+    { 0x09,       __CODE_ANY, __CODE_ANY, "Unclassified Input Controller" },
+
+    // Docking Stations.
+    { 0x0A,       0x00,       __CODE_ANY, "Generic Docking Station" },
+    { 0x0A,       __CODE_ANY, __CODE_ANY, "Other Docking Station" },
+
+    // Processors.
+    { 0x0B,       0x00,       __CODE_ANY, "386 Processor" },
+    { 0x0B,       0x01,       __CODE_ANY, "486 Processor" },
+    { 0x0B,       0x02,       __CODE_ANY, "Pentium Processor" },
+    { 0x0B,       0x10,       __CODE_ANY, "Alpha Processor" },
+    { 0x0B,       0x20,       __CODE_ANY, "PowerPC Processor" },
+    { 0x0B,       0x30,       __CODE_ANY, "MIPS Processor" },
+    { 0x0B,       0x40,       __CODE_ANY, "Co-Processor" },
+    { 0x0B,       __CODE_ANY, __CODE_ANY, "Unclassified Processor" },
+
+    // Serial Bus Controllers.
+    { 0x0C,       0x00,       0x00,       "IEEE 1394 Controller (FireWire)" },
+    { 0x0C,       0x00,       __CODE_ANY, "IEEE 1394 Controller (1394 OpenHCI Spec)" },
+    { 0x0C,       0x01,       __CODE_ANY, "ACCESS.bus" },
+    { 0x0C,       0x02,       __CODE_ANY, "SSA" },
+    { 0x0C,       0x03,       0x00,       "USB UHCI (Universal Host Controller)" },
+    { 0x0C,       0x03,       0x10,       "USB OHCI (Open Host Controller)" },
+    { 0x0C,       0x03,       0x20,       "USB EHCI (Intel Enhanced Host Controller)" },
+    { 0x0C,       0x03,       0x30,       "USB XHCI (Intel xHanced Host Controller)" },
+    { 0x0C,       0x03,       0x80,       "Other USB Controller" },
+    { 0x0C,       0x03,       0xFE,       "USB (Not Host Controller)" },
+    { 0x0C,       0x03,       __CODE_ANY, "Unclassified USB Controller" },
+    { 0x0C,       0x04,       __CODE_ANY, "Fibre Channel" },
+    { 0x0C,       0x05,       __CODE_ANY, "SMBus" },
+    { 0x0C,       0x06,       __CODE_ANY, "InfiniBand" },
+    { 0x0C,       0x07,       0x00,       "IPMI SMIC Interface" },
+    { 0x0C,       0x07,       0x01,       "IPMI Kybd Controller Style Interface" },
+    { 0x0C,       0x07,       0x02,       "IPMI Block Transfer Interface" },
+    { 0x0C,       0x07,       __CODE_ANY, "Unclassified IPMI Controller" },
+    { 0x0C,       0x08,       __CODE_ANY, "SERCOS Interface Standard (IEC 61491)" },
+    { 0x0C,       0x09,       __CODE_ANY, "CANbus" },
+    { 0x0C,       0x80,       __CODE_ANY, "Other Serial Bus Controllers" },
+    { 0x0C,       __CODE_ANY, __CODE_ANY, "Unclassified Serial Bus Controllers" },
+
+    // Wireless Controllers.
+    { 0x0D,       0x00,       __CODE_ANY, "iRDA Compatible Controller" },
+    { 0x0D,       0x01,       __CODE_ANY, "Consumer IR Controller" },
+    { 0x0D,       0x10,       __CODE_ANY, "RF Controller" },
+    { 0x0D,       0x11,       __CODE_ANY, "Bluetooth Controller" },
+    { 0x0D,       0x12,       __CODE_ANY, "Broadband Controller" },
+    { 0x0D,       0x20,       __CODE_ANY, "Ethernet Controller (802.11a)" },
+    { 0x0D,       0x21,       __CODE_ANY, "Ethernet Controller (802.11b)" },
+    { 0x0D,       0x80,       __CODE_ANY, "Other Wireless Controller" },
+    { 0x0D,       __CODE_ANY, __CODE_ANY, "Unclassified Wireless Controller" },
+
+    // Intelligent I/O Controllers.
+    { 0x0E,       0x00,       0x00,       "Message FIFO" },
+    { 0x0E,       0x00,       __CODE_ANY, "I20 Architecture" },
+    { 0x0E,       0x80,       __CODE_ANY, "Other Intelligent I/O Controllers" },
+    { 0x0E,       __CODE_ANY, __CODE_ANY, "Unclassified Intelligent I/O Controllers" },
+
+    // Satellite Communication Controllers.
+    { 0x0F,       0x01,       __CODE_ANY, "TV Controller" },
+    { 0x0F,       0x02,       __CODE_ANY, "Audio Controller" },
+    { 0x0F,       0x03,       __CODE_ANY, "Voice Controller" },
+    { 0x0F,       0x04,       __CODE_ANY, "Data Controller" },
+    { 0x0F,       0x80,       __CODE_ANY, "Other Communication Controller" },
+    { 0x0F,       __CODE_ANY, __CODE_ANY, "Unclassified Communication Controller" },
+
+    // Encryption/Decryption Controllers.
+    { 0x10,       0x00,       __CODE_ANY, "Network and Computing Encryption/Decryption" },
+    { 0x10,       0x10,       __CODE_ANY, "Entertainment Encryption/Decryption" },
+    { 0x10,       0x80,       __CODE_ANY, "Other Encryption/Decryption" },
+    { 0x10,       __CODE_ANY, __CODE_ANY, "Unclassified Encryption/Decryption" },
+
+    // Data Collection and Signal Processing Controllers.
+    { 0x11,       0x00,       __CODE_ANY, "DPIO Modules" },
+    { 0x11,       0x01,       __CODE_ANY, "Performance Counters" },
+    { 0x11,       0x10,       __CODE_ANY, "Communications Synchronization Plus Time and Frequency Test/Measurment" },
+    { 0x11,       0x20,       __CODE_ANY, "Management Card" },
+    { 0x11,       0x80,       __CODE_ANY, "Other Data Acquisition/Signal Processing Controller" },
+    { 0x11,       __CODE_ANY, __CODE_ANY, "Unclassified Data Acquisition/Signal Processing Controller" },
+};
+
+static int
+__CodeMatches(
+    _In_ uint16_t expected,
+    _In_ uint8_t  code)
+{
+    return expected == __CODE_ANY || expected == code;
+}
+
 const char*
 PciToString(
     _In_ uint8_t Class,
     _In_ uint8_t SubClass,
     _In_ uint8_t Interface)
 {
-    switch (Class) {
-        // Devices defined before the PCI class code field.
-        case 0: {
-            switch (SubClass) {
-                case 0: {
-                    return "Non-VGA-Compatible devices";
-                } break;
-
-                case 1: {
-                    return "VGA-Compatible Device";
-                } break;
-
-                default: {
-                    return "Unclassified Device";
-                } break;
-            }
-        } break;
-
-        // Mass Storage Controller
-        case 1: {
-            switch (SubClass) {
-                case 0: {
-                    return "SCSI Bus Controller";
-                } break;
-
-                case 1: {
-                    return "IDE Controller";
-                } break;
-
-                case 2: {
-                    return "Floppy Disk Controller";
-                } break;
-
-                case 3: {
-                    return "IPI Bus Controller";
-                } break;
-
-                case 4: {
-                    return "RAID Controller";
-                } break;
-
-                case 5: {
-                    // ATA
-                    if (Interface == 0x20) {
-                        return "ATA Controller (Single DMA)";
-                    } else {
-                        return "ATA Controller (Chained DMA)";
-                    }
-                } break;
-
-                case 6: {
-                    // AHCI
-                    if (Interface == 0x0) {
-                        return "Serial ATA (Vendor Specific Interface)";
-                    } else {
-                        return "Serial ATA (AHCI 1.0)";
-                    }
-                } break;
-
-                case 7: {
-                    return "Serial Attached SCSI (SAS)";
-                } break;
-
-                case 0x80: {
-                    return "Other Mass Storage Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Mass Storage Controller";
-                } break;
-            }
-        } break;
-
-        // Network Controller
-        case 2: {
-            switch (SubClass) {
-                case 0: {
-                    return "Ethernet Controller";
-                } break;
-
-                case 1: {
-                    return "Token Ring Controller";
-                } break;
-
-                case 2: {
-                    return "FDDI Controller";
-                } break;
-
-                case 3: {
-                    return "ATM Controller";
-                } break;
-
-                case 4: {
-                    return "ISDN Controller";
-                } break;
-
-                case 5: {
-                    return "WorldFip Controller";
-                } break;
-
-                case 6: {
-                    return "PICMG 2.14 Multi Computing";
-                } break;
-
-                case 0x80: {
-                    return "Other Network Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Network Controller";
-                } break;
-            }
-        } break;
-
-        // Display Controller
-        case 3: {
-            switch (SubClass) {
-                case 0: {
-                    if (Interface == 0x0) {
-                        return "VGA-Compatible Controller";
-                    } else {
-                        return "8512-Compatible Controller";
-                    }
-                } break;
-
-                case 1: {
-                    return "XGA Controller";
-                } break;
-
-                case 2: {
-                    return "3D Controller (Not VGA-Compatible)";
-                } break;
-
-                case 0x80: {
-                    return "Other Display Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Display Controller";
-                } break;
-            }
-        } break;
-
-        // Multimedia Controller
-        case 4: {
-            switch (SubClass) {
-                case 0: {
-                    return "Video Device";
-                } break;
-
-                case 1: {
-                    return "Audio Device";
-                } break;
-
-                case 2: {
-                    return "Computer Telephony Device";
-                } break;
-
-                case 3: {
-                    return "Flash Card Controller";
-                } break;
-
-                case 0x80: {
-                    return "Other Multimedia Device";
-                } break;
-
-                default: {
-                    return "Unclassified Multimedia Device";
-                } break;
-            }
-        } break;
-
-        // Memory Controller
-        case 5: {
-            switch (SubClass) {
-                case 0: {
-                    return "RAM Controller";
-                } break;
-
-                case 1: {
-                    return "Flash Controller";
-                } break;
-
-                case 0x80: {
-                    return "Other Memory Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Memory Controller";
-                } break;
-            }
-        } break;
-
-        // Bridge Device
-        case 6: {
-            switch (SubClass) {
-                case 0: {
-                    return "Host Bridge";
-                } break;
-
-                case 1: {
-                    return "ISA Bridge";
-                } break;
-
-                case 2: {
-                    return "EISA Bridge";
-                } break;
-
-                case 3: {
-                    return "MCA Bridge";
-                } break;
-
-                case 4: {
-                    if (Interface == 0x0) {
-                        return "PCI-to-PCI Bridge";
-                    } else {
-                        return "PCI-to-PCI Bridge (Subtractive Decode)";
-                    }
-                } break;
-
-                case 5: {
-                    return "PCMCIA Bridge";
-                } break;
-
-                case 6: {
-                    return "NuBus Bridge";
-                } break;
-
-                case 7: {
-                    return "CardBus Bridge";
-                } break;
-
-                case 8: {
-                    return "RACEway Bridge";
-                } break;
-
-                case 9: {
-                    if (Interface == 0x40) {
-                        return "PCI-to-PCI Bridge (Semi-Transparent, Primary)";
-                    } else {
-                        return "PCI-to-PCI Bridge (Semi-Transparent, Secondary)";
-                    }
-                } break;
-
-                case 10: {
-                    return "InfiniBrand-to-PCI Host Bridge";
-                } break;
-
-                case 0x80: {
-                    return "Other Bridge Device";
-                } break;
-
-                default: {
-                    return "Unclassified Bridge Device";
-                } break;
-            }
-        } break;
-
-        // Simple Communication Controllers
-        case 7: {
-            switch (SubClass) {
-                case 0: {
-                    switch (Interface) {
-                        case 0: {
-                            return "Generic XT-Compatible Serial Controller";
-                        } break;
-
-                        case 1: {
-                            return "16450-Compatible Serial Controller";
-                        } break;
-
-                        case 2: {
-                            return "16550-Compatible Serial Controller";
-                        } break;
-
-                        case 3: {
-                            return "16650-Compatible Serial Controller";
-                        } break;
-
-                        case 4: {
-                            return "16750-Compatible Serial Controller";
-                        } break;
-
-                        case 5: {
-                            return "16850-Compatible Serial Controller";
-                        } break;
-
-                        case 6: {
-                            return "16950-Compatible Serial Controller";
-                        } break;
-
-                        default: {
-                            return "Generic Serial Controller";
-                        } break;
-                    }
-                } break;
-
-                case 1: {
-                    switch (Interface) {
-                        case 0: {
-                            return "Parallel Port";
-                        } break;
-
-                        case 1: {
-                            return "Bi-Directional Parallel Port";
-                        } break;
-
-                        case 2: {
-                            return "ECP 1.X Compliant Parallel Port";
-                        } break;
-
-                        case 3: {
-                            return "IEEE 1284 Controller";
-                        } break;
-
-                        case 0xFE: {
-                            return "IEEE 1284 Target Device";
-                        } break;
-
-                        default: {
-                            return "Unclassified Port";
-                        } break;
-                    }
-                } break;
-
-                case 2: {
-                    return "Multiport Serial Controller";
-                } break;
-
-                case 3: {
-                    switch (Interface) {
-                        case 0: {
-                            return "Generic Modem";
-                        } break;
-
-                        case 1: {
-                            return "Hayes Compatible Modem (16450-Compatible Interface)";
-                        } break;
-
-                        case 2: {
-                            return "Hayes Compatible Modem (16550-Compatible Interface)";
-                        } break;
-
-                        case 3: {
-                            return "Hayes Compatible Modem (16650-Compatible Interface)";
-                        } break;
-
-                        case 4: {
-                            return "Hayes Compatible Modem (16750-Compatible Interface)";
-                        } break;
-
-                        default: {
-                            return "Unclassified Modem";
-                        } break;
-                    }
-                } break;
-
-                case 4: {
-                    return "IEEE 488.1/2 (GPIB) Controller";
-                } break;
-
-                case 5: {
-                    return "Smart Card";
-                } break;
-
-                case 0x80: {
-                    return "Other Communications Device";
-                } break;
-
-                default: {
-                    return "Unclassified Communications Device";
-                } break;
-            }
-        } break;
-
-        // Base System Peripherals
-        case 8: {
-            switch (SubClass) {
-                case 0: {
-                    switch (Interface) {
-                        case 0: {
-                            return "Generic 8259 PIC";
-                        } break;
-
-                        case 1: {
-                            return "ISA PIC";
-                        } break;
-
-                        case 2: {
-                            return "EISA PIC";
-                        } break;
-
-                        case 0x10: {
-                            return "I/O APIC Interrupt Controller";
-                        } break;
-
-                        case 0x20: {
-                            return "I/O(x) APIC Interrupt Controller";
-                        } break;
-
-                        default: {
-                            return "Unclassified ISA Device";
-                        } break;
-                    }
-                } break;
-
-                case 1: {
-                    switch (Interface) {
-                        case 0: {
-                            return "Generic 8237 DMA Controller";
-                        } break;
-
-                        case 1: {
-                            return "ISA DMA Controller";
-                        } break;
-
-                        case 2: {
-                            return "EISA DMA Controller";
-                        } break;
-
-                        default: {
-                            return "Unclassified DMA Controller";
-                        } break;
-                    }
-                } break;
-
-                case 2: {
-                    switch (Interface) {
-                        case 0: {
-                            return "Generic 8254 System Timer";
-                        } break;
-
-                        case 1: {
-                            return "ISA System Timer";
-                        } break;
-
-                        case 2: {
-                            return "EISA System Timer";
-                        } break;
-
-                        default: {
-                            return "Unclassified System Timer";
-                        } break;
-                    }
-                } break;
-
-                case 3: {
-                    if (Interface == 0x0) {
-                        return "Generic RTC Controller";
-                    } else {
-                        return "ISA RTC Controller";
-                    }
-                } break;
-
-                case 4: {
-                    return "Generic PCI Hot-Plug Controller";
-                } break;
-
-                case 0x80: {
-                    return "Other System Peripheral";
-                } break;
-
-                default: {
-                    return "Unclassified System Peripheral";
-                } break;
-            }
-        } break;
-
-        // Input Devices
-        case 9: {
-            switch (SubClass) {
-                case 0: {
-                    return "Keyboard Controller";
-                } break;
-
-                case 1: {
-                    return "Digitizer";
-                } break;
-
-                case 2: {
-                    return "Mouse Controller";
-                } break;
-
-                case 3: {
-                    return "Scanner Controller";
-                } break;
-
-                case 4: {
-                    if (Interface == 0x0) {
-                        return "Gameport Controller (Generic)";
-                    } else {
-                        return "Gameport Contrlller (Legacy)";
-                    }
-                } break;
-
-                case 0x80: {
-                    return "Other Input Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Input Controller";
-                } break;
-            }
-        } break;
-
-        // Docking Stations
-        case 10: {
-            if (SubClass == 0x0) {
-                return "Generic Docking Station";
-            } else {
-                return "Other Docking Station";
-            }
-        } break;
-
-        // Processors
-        case 11: {
-            switch (SubClass) {
-                case 0: {
-                    return "386 Processor";
-                } break;
-
-                case 1: {
-                    return "486 Processor";
-                } break;
-
-                case 2: {
-                    return "Pentium Processor";
-                } break;
-
-                case 0x10: {
-                    return "Alpha Processor";
-                } break;
-
-                case 0x20: {
-                    return "PowerPC Processor";
-                } break;
-
-                case 0x30: {
-                    return "MIPS Processor";
-                } break;
-
-                case 0x40: {
-                    return "Co-Processor";
-                } break;
-
-                default: {
-                    return "Unclassified Processor";
-                } break;
-            }
-        } break;
-
-        // Serial Bus Controllers
-        case 12: {
-            switch (SubClass) {
-                case 0: {
-                    if (Interface == 0x0) {
-                        return "IEEE 1394 Controller (FireWire)";
-                    } else {
-                        return "IEEE 1394 Controller (1394 OpenHCI Spec)";
-                    }
-                } break;
-
-                case 1: {
-                    return "ACCESS.bus";
-                } break;
-
-                case 2: {
-                    return "SSA";
-                } break;
-
-                case 3: {
-                    switch (Interface) {
-                        case 0: {
-                            return "USB UHCI (Universal Host Controller)";
-                        } break;
-
-                        case 0x10: {
-                            return "USB OHCI (Open Host Controller)";
-                        } break;
-
-                        case 0x20: {
-                            return "USB EHCI (Intel Enhanced Host Controller)";
-                        } break;
-
-                        case 0x30: {
-                            return "USB XHCI (Intel xHanced Host Controller)";
-                        } break;
-
-                        case 0x80: {
-                            return "Other USB Controller";
-                        } break;
-
-                        case 0xFE: {
-                            return "USB (Not Host Controller)";
-                        } break;
-
-                        default: {
-                            return "Unclassified USB Controller";
-                        } break;
-                    }
-                } break;
-
-                case 4: {
-                    return "Fibre Channel";
-                } break;
-
-                case 5: {
-                    return "SMBus";
-                } break;
-
-                case 6: {
-                    return "InfiniBand";
-                } break;
-
-                case 7: {
-                    switch (Interface) {
-                        case 0: {
-                            return "IPMI SMIC Interface";
-                        } break;
-
-                        case 1: {
-                            return "IPMI Kybd Controller Style Interface";
-                        } break;
-
-                        case 2: {
-                            return "IPMI Block Transfer Interface";
-                        } break;
-
-                        default: {
-                            return "Unclassified IPMI Controller";
-                        } break;
-                    }
-                } break;
-
-                case 8: {
-                    return "SERCOS Interface Standard (IEC 61491)";
-                } break;
-
-                case 9: {
-                    return "CANbus";
-                } break;
-
-                case 0x80: {
-                    return "Other Serial Bus Controllers";
-                } break;
-
-                default: {
-                    return "Unclassified Serial Bus Controllers";
-                } break;
-            }
-        } break;
-
-        // Wireless Controllers
-        case 13: {
-            switch (SubClass) {
-                case 0: {
-                    return "iRDA Compatible Controller";
-                } break;
-
-                case 1: {
-                    return "Consumer IR Controller";
-                } break;
-
-                case 0x10: {
-                    return "RF Controller";
-                } break;
-
-                case 0x11: {
-                    return "Bluetooth Controller";
-                } break;
-
-                case 0x12: {
-                    return "Broadband Controller";
-                } break;
-
-                case 0x20: {
-                    return "Ethernet Controller (802.11a)";
-                } break;
-
-                case 0x21: {
-                    return "Ethernet Controller (802.11b)";
-                } break;
-
-                case 0x80: {
-                    return "Other Wireless Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Wireless Controller";
-                } break;
-            }
-        } break;
-
-        // Intelligent I/O Controllers
-        case 14: {
-            switch (SubClass) {
-                case 0: {
-                    if (Interface == 0x0) {
-                        return "Message FIFO";
-                    } else {
-                        return "I20 Architecture";
-                    }
-                } break;
-
-                case 0x80: {
-                    return "Other Intelligent I/O Controllers";
-                } break;
-
-                default: {
-                    return "Unclassified Intelligent I/O Controllers";
-                } break;
-            }
-        } break;
-
-        // Satellite Communication Controllers
-        case 15: {
-            switch (SubClass) {
-                case 1: {
-                    return "TV Controller";
-                } break;
-
-                case 2: {
-                    return "Audio Controller";
-                } break;
-
-                case 3: {
-                    return "Voice Controller";
-                } break;
-
-                case 4: {
-                    return "Data Controller";
-                } break;
-
-                case 0x80: {
-                    return "Other Communication Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Communication Controller";
-                } break;
-            }
-        } break;
-
-        // Encryption/Decryption Controllers
-        case 16: {
-            switch (SubClass) {
-                case 0: {
-                    return "Network and Computing Encryption/Decryption";
-                } break;
-
-                case 0x10: {
-                    return "Entertainment Encryption/Decryption";
-                } break;
-
-                case 0x80: {
-                    return "Other Encryption/Decryption";
-                } break;
-
-                default: {
-                    return "Unclassified Encryption/Decryption";
-                } break;
-            }
-        } break;
-
-        // Data Collection and Signal Processing Controllers
-        case 17: {
-            switch (SubClass) {
-                case 0: {
-                    return "DPIO Modules";
-                } break;
-
-                case 1: {
-                    return "Performance Counters";
-                } break;
-
-                case 0x10: {
-                    return "Communications Synchronization Plus Time and Frequency Test/Measurment";
-                } break;
-
-                case 0x20: {
-                    return "Management Card";
-                } break;
-
-                case 0x80: {
-                    return "Other Data Acquisition/Signal Processing Controller";
-                } break;
-
-                default: {
-                    return "Unclassified Data Acquisition/Signal Processing Controller";
-                } break;
-            }
-        } break;
-
-        default: {
-            return "Unclassified Device";
-        } break;
-
+    for (size_t i = 0; i < SIZEOF_ARRAY(g_classNames); i++) {
+        const struct __PciClassName* entry = &g_classNames[i];
+
+        if (entry->Class == Class && __CodeMatches(entry->SubClass, SubClass) &&
+            __CodeMatches(entry->Interface, Interface)) {
+            return entry->Name;
+        }
     }
+    return "Unclassified Device";
 }

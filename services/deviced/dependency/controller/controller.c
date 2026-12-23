@@ -14,14 +14,15 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Devices that work as GPIO, clock, pin, reset or power domain controllers
- * for other devices, or as the way to the platform firmware.
+ * Devices that work as GPIO, clock, pin, reset, power domain or I2C
+ * controllers for other devices, or as the way to the platform firmware.
  *
  * A driver enables its device as a GPIO controller, a clock controller, a pin
- * controller, a reset controller, a power domain controller, the way to the
- * firmware, or any mix of them. deviced then finds the controller nodes behind the device in the
- * firmware tree, limited and extended by the driver's manifest
- * ("controller-compatibles" and "clock-routes"), and:
+ * controller, a reset controller, a power domain controller, an I2C
+ * controller, the way to the firmware, or any mix of them. deviced then finds
+ * the controller nodes behind the device in the firmware tree, limited and
+ * extended by the driver's manifest ("controller-compatibles" and
+ * "clock-routes"), and:
  * - registers a clock dependency owner for every clock controller node, which
  *   forwards to the driver through the clock controller contract
  *   (clock-owner.c),
@@ -32,6 +33,9 @@
  * - registers a power domain owner for the power domain controller node,
  *   which forwards through the power domain controller contract
  *   (power-domain-owner.c). Both count their users in switch-owner.c,
+ * - registers an I2C owner for the device's own node when it is an I2C
+ *   controller (i2c-owner.c). It forwards nothing, as the drivers of the
+ *   devices on the bus talk to the controller's driver themselves,
  * - forwards GPIO line requests from inside deviced to the driver through
  *   the GPIO controller contract (gpio.h and gpio.c),
  * - forwards the firmware requests of other drivers, once their bus has
@@ -76,27 +80,30 @@ DmControllerNext(
     return previous == NULL ? g_controllers : previous->Next;
 }
 
-int
-DmControllerInUse(
-    _In_ const struct DmDependencyConsumer* consumer)
+// Counts the users of every node and line of a controller.
+static uint32_t
+__ControllerUsers(
+    _In_ const struct DmController* controller)
 {
-    const struct DmController* controller = consumer->Controller;
-    uint32_t                   users;
+    uint32_t users = controller->GpioUsers + DmGpioLinesUsers(controller);
 
-    if (controller == NULL) {
-        return 0;
-    }
-
-    users = controller->GpioUsers + DmGpioLinesUsers(controller);
     if (controller->PinsNode != FDT_CONTROLLER_NONE) {
         users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
     }
     users += DmControllerSwitchesUsers(&controller->Resets);
     users += DmControllerSwitchesUsers(&controller->PowerDomains);
+    users += DmI2cUsers(controller);
     for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
         users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);
     }
-    return users != 0;
+    return users;
+}
+
+int
+DmControllerInUse(
+    _In_ const struct DmDependencyConsumer* consumer)
+{
+    return consumer->Controller != NULL && __ControllerUsers(consumer->Controller) != 0;
 }
 
 int
@@ -199,23 +206,6 @@ DmControllerCallEnd(
     controller->CallsInFlight--;
 }
 
-static uint32_t
-__ControllerUsers(
-    _In_ struct DmController* controller)
-{
-    uint32_t users = controller->GpioUsers + DmGpioLinesUsers(controller);
-
-    if (controller->PinsNode != FDT_CONTROLLER_NONE) {
-        users += DmDependencyUsers(controller->PinsNode, FdtPlatformPins);
-    }
-    users += DmControllerSwitchesUsers(&controller->Resets);
-    users += DmControllerSwitchesUsers(&controller->PowerDomains);
-    for (uint32_t i = 0; i < controller->ClockNodeCount; i++) {
-        users += DmDependencyUsers(controller->ClockNodes[i].Node, FdtPlatformClock);
-    }
-    return users;
-}
-
 // The rule for freeing an ended record (record.h): nothing uses it (no owner
 // of its nodes has users or reservations, no GPIO user) and no call is in
 // flight. Needs the dependency lock.
@@ -227,11 +217,11 @@ __ControllerCanBeFreed(
            controller->CallsInFlight == 0;
 }
 
-// Frees a controller record once none of its clock, pin, reset and power
-// domain nodes is registered. A registration points into the record. When one stays
-// registered, the record is kept on its device as an ended controller. No
-// request is sent for an ended controller, and DmControllerCollect frees it
-// once its last user has left.
+// Frees a controller record once none of its clock, pin, reset, power domain,
+// GPIO and I2C nodes is registered. A registration points into the record.
+// When one stays registered, the record is kept on its device as an ended
+// controller. No request is sent for an ended controller, and
+// DmControllerCollect frees it once its last user has left.
 static oserr_t
 __ControllerFree(
     _In_ struct DmController* controller)
@@ -281,6 +271,15 @@ __ControllerFree(
               consumer->Node, controller->GpioNode, status);
         consumer->Controller = controller;
         __ControllerEnd(controller, "its GPIO node could not be unregistered");
+        return status;
+    }
+
+    status = DmI2cUnregister(controller);
+    if (status != OS_EOK) {
+        ERROR("__ControllerFree: node %u keeps its controller record, I2C node %u is still registered (%u)",
+              consumer->Node, controller->I2cNode, status);
+        consumer->Controller = controller;
+        __ControllerEnd(controller, "its I2C node could not be unregistered");
         return status;
     }
 
@@ -473,6 +472,7 @@ __ControllerCreate(
     controller->Principal = principal;
     controller->GpioNode = FDT_CONTROLLER_NONE;
     controller->PinsNode = FDT_CONTROLLER_NONE;
+    controller->I2cNode = FDT_CONTROLLER_NONE;
     DmControllerResetsInitialize(controller);
     DmControllerPowerDomainsInitialize(controller);
     controller->Next = g_controllers;
@@ -502,6 +502,14 @@ __ControllerEnableUndo(
                   consumer->Node, status);
         } else {
             controller->GpioNode = FDT_CONTROLLER_NONE;
+        }
+    }
+
+    if (registered & DEVICE_CONTROLLER_I2C) {
+        status = DmI2cUnregister(controller);
+        if (status != OS_EOK) {
+            ERROR("__ControllerEnableUndo: node %u I2C node could not be rolled back (%u)",
+                  consumer->Node, status);
         }
     }
 
@@ -552,8 +560,8 @@ __ControllerEnableUndo(
 // 3. Find the controller nodes (__ControllerFindNodes).
 // 4. Create a record when there is none (__ControllerCreate).
 // 5. Register the clock nodes, the pin node, the reset node, the power
-//    domain node and the GPIO node, and record the kinds. The firmware kind
-//    needs only its bit in Kinds.
+//    domain node, the I2C node and the GPIO node, and record the kinds. The
+//    firmware kind needs only its bit in Kinds.
 //    A failed registration undoes the ones before it
 //    (__ControllerEnableUndo).
 // Every check runs before a record is created. The caller releases the
@@ -634,6 +642,15 @@ __ControllerEnable(
         registered |= DEVICE_CONTROLLER_POWER_DOMAIN;
     }
 
+    if (kinds & DEVICE_CONTROLLER_I2C) {
+        status = DmI2cRegister(controller, &nodes);
+        if (status != OS_EOK) {
+            __ControllerEnableUndo(consumer, controller, registered, created);
+            return status;
+        }
+        registered |= DEVICE_CONTROLLER_I2C;
+    }
+
     // The GPIO line owner is registered last. Devices that name lines of the
     // node wait for it, and are released once this enable has returned.
     if (kinds & DEVICE_CONTROLLER_GPIO) {
@@ -649,10 +666,10 @@ __ControllerEnable(
     controller->Kinds |= kinds;
     consumer->Controller = controller;
     NOTICE("Platform: %s works as a controller (gpio node %u, %u clock nodes, pin node %u, reset node %u, "
-           "power domain node %u, firmware requests %s)",
+           "power domain node %u, i2c node %u, firmware requests %s)",
            consumer->Name,
            controller->GpioNode, controller->ClockNodeCount, controller->PinsNode, controller->Resets.Node,
-           controller->PowerDomains.Node,
+           controller->PowerDomains.Node, controller->I2cNode,
            (controller->Kinds & DEVICE_CONTROLLER_FIRMWARE) ? "yes" : "no");
     return OS_EOK;
 }
@@ -722,8 +739,8 @@ __ControllerDisable(
     }
 
     // A busy kind must leave the other kinds enabled as well, so all of them
-    // are checked before anything changes. The GPIO, pin, reset and power
-    // domain users are checked here. The clock users are checked by
+    // are checked before anything changes. The GPIO, pin, reset, power domain
+    // and I2C users are checked here. The clock users are checked by
     // DmControllerClocksUnregister, which changes nothing when a clock is
     // still held.
     if ((kinds & DEVICE_CONTROLLER_GPIO) &&
@@ -752,6 +769,13 @@ __ControllerDisable(
     if ((kinds & DEVICE_CONTROLLER_POWER_DOMAIN) && DmControllerSwitchesUsers(&controller->PowerDomains) != 0) {
         WARNING("__ControllerDisable: node %u still has %u power domain users (%u)",
                 consumer->Node, DmControllerSwitchesUsers(&controller->PowerDomains), OS_EBUSY);
+        return OS_EBUSY;
+    }
+
+    // An ACPI controller has no I2C node and so no users that are counted.
+    if ((kinds & DEVICE_CONTROLLER_I2C) && DmI2cUsers(controller) != 0) {
+        WARNING("__ControllerDisable: node %u still has %u I2C users (%u)",
+                consumer->Node, DmI2cUsers(controller), OS_EBUSY);
         return OS_EBUSY;
     }
 
@@ -789,6 +813,13 @@ __ControllerDisable(
             return status;
         }
         controller->GpioNode = FDT_CONTROLLER_NONE;
+    }
+
+    if (kinds & DEVICE_CONTROLLER_I2C) {
+        status = DmI2cUnregister(controller);
+        if (status != OS_EOK) {
+            return status;
+        }
     }
 
     controller->Kinds &= ~kinds;

@@ -15,9 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * DMA settings of a platform device. deviced reads them from the device tree
- * to describe the device before its driver loads. A prepared device keeps a
- * count of DMA references, and its dependencies stay acquired while that
- * count is above zero.
+ * to describe the device before its driver loads. The device manager counts the
+ * DMA leases of a device, and the device's dependencies stay acquired while it
+ * has one (prepare.c).
  */
 
 #include <dma-types.h>
@@ -33,8 +33,7 @@
 #define __DMA_LOG_RANGES 4U
 
 // Caller must hold Bus->Lock on a registered bus that is not being removed.
-// Reads static DMA ranges from the device tree without preparing hardware or
-// bumping DmaReferences.
+// Reads static DMA ranges from the device tree without preparing hardware.
 static oserr_t
 __PlatformDescribeDmaLocked(
     _In_  struct PlatformEntry* entry,
@@ -52,6 +51,8 @@ __PlatformDescribeDmaLocked(
         &cachePolicy
     );
     if (status == OS_EOK) {
+        // The devices behind an IOMMU may share a stream, so all of them are
+        // one recovery group, named by the bus.
         result.HostId = entry->Bus->DeviceId;
         result.RouteKind = DmDmaRouteKindTranslated;
         result.RequesterKind = DmDmaRequesterDeviceTree;
@@ -75,7 +76,17 @@ __PlatformDescribeDmaLocked(
         return status;
     }
 
-    result.HostId = entry->Bus->DeviceId;
+    // The device is a recovery group of its own, so when its driver ends with
+    // DMA open, no other device of the bus loses its DMA. Devices may share a
+    // reset line or a DMA engine without the tree saying so. That is safe here.
+    // The bus cannot stop DMA, so the kernel never frees the memory of a group
+    // that had to stop. If the bus gets a StopDma, the devices that share such
+    // hardware need one common HostId here.
+    if (entry->DeviceId == UUID_INVALID) {
+        TRACE("__PlatformDescribeDmaLocked: node %u is not registered yet", entry->Firmware.FirmwareNode);
+        return OS_EBUSY;
+    }
+    result.HostId = entry->DeviceId;
     result.AddressLimit = UINT64_MAX;
     // Treat the path as non-coherent until we can check cache coherency along
     // every bridge and bus hop, even if the device tree marks this node dma-coherent.
@@ -104,7 +115,7 @@ PlatformDescribeDma(
     }
 
     // Device publication queries DMA before a driver loads or calls
-    // DevicePrepare. Skip clock and power checks and leave DmaReferences alone.
+    // DevicePrepare, so skip the clock and power checks.
     status = __PlatformDescribeDmaLocked(entry, description);
     if (status != OS_EOK) {
         WARNING("PlatformDescribeDma: node %u description failed: %u",
@@ -177,13 +188,6 @@ PlatformPrepareDma(
         usched_mtx_unlock(&bus->Lock);
         return OS_EBUSY;
     }
-    
-    if (entry->DmaReferences == UINT32_MAX) {
-        ERROR("PlatformPrepareDma: node %u DMA reference count overflow (%u)",
-              entry->Firmware.FirmwareNode, OS_EOVERFLOW);
-        usched_mtx_unlock(&bus->Lock);
-        return OS_EOVERFLOW;
-    }
 
     // Driver queries pass a process ID (principal), so verify that this process
     // already prepared the device before letting it start DMA. Internal callers
@@ -207,35 +211,8 @@ PlatformPrepareDma(
         return status;
     }
 
-    entry->DmaReferences++;
     __LogDmaRanges(entry, &result);
     *description = result;
     usched_mtx_unlock(&bus->Lock);
     return OS_EOK;
-}
-
-void
-PlatformReleaseDma(
-    _In_ void* context)
-{
-    struct PlatformEntry* entry = context;
-
-    // A release without a matching PlatformPrepareDma is a caller bug. Keep
-    // the count at zero so PlatformDmaInUse stays correct.
-    usched_mtx_lock(&entry->Bus->Lock);
-    if (entry->DmaReferences == 0) {
-        ERROR("PlatformReleaseDma: node %u released DMA without a reference",
-              entry->Firmware.FirmwareNode);
-        usched_mtx_unlock(&entry->Bus->Lock);
-        return;
-    }
-    entry->DmaReferences--;
-    usched_mtx_unlock(&entry->Bus->Lock);
-}
-
-int
-PlatformDmaInUse(
-    _In_ const struct PlatformEntry* entry)
-{
-    return entry->DmaReferences != 0;
 }

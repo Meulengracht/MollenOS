@@ -114,7 +114,7 @@ typedef struct DmDeviceBusOperations {
      * Used during device setup (such as publication) when deviced needs to know
      * which RAM ranges, parent host, address limit, and cache policy a device
      * uses before a driver loads. Do not power on hardware, prepare driver
-     * resources, or bump any active DMA reference count here. The device
+     * resources, or keep a count of DMA users here. The device
      * manager keeps context valid for the length of this call and fills in
      * description->DeviceId after it returns. Callers that need the host routing
      * to stay fixed across multiple steps must guard against host changes on
@@ -122,8 +122,7 @@ typedef struct DmDeviceBusOperations {
      *
      * @param context Bus-specific state kept alive by the in-flight request.
      * @param description Filled in with the DMA ranges, host ID, address limit,
-     *                    and cache policy when returning OS_EOK. ReleaseDma is
-     *                    never called after DescribeDma.
+     *                    and cache policy when returning OS_EOK.
      * @return OS_EOK on success, OS_ENOTSUPPORTED if the device has no DMA route,
      *         or a bus error. On failure, hardware state and reference counts
      *         stay untouched.
@@ -136,44 +135,32 @@ typedef struct DmDeviceBusOperations {
      * @brief Prepares a device for active DMA and returns its DMA settings.
      *
      * Drivers call into this path when they are ready to set up DMA buffers.
-     * Unlike DescribeDma, this may take a usage reference (paired with
-     * ReleaseDma) so the bus keeps clocks, power, or shared state active while
-     * DMA is in use. Do not allocate hardware resources, enable the device, or
-     * clear pending setup flags here. If ReleaseDma is set, you may take a busy
-     * reference on success, and if you fail you must leave no reference behind.
+     * Unlike DescribeDma, this checks that the device may use DMA now: that the
+     * bus takes new work, that the device is prepared, and by principal if the
+     * bus restricts DMA to the driver that prepared it. Do not allocate hardware
+     * resources, enable the device, or clear pending setup flags here.
      * Fill in the RAM ranges, a registered HostId, AddressLimit, and a known
-     * CachePolicy (the device manager sets DeviceId). If the bus restricts DMA
-     * setup to the driver that prepared the device, check principal before
-     * taking any reference. The bus code must also prevent a device reset while
-     * PrepareDma is running and until ReleaseDma drops the reference.
+     * CachePolicy (the device manager sets DeviceId).
+     *
+     * The bus counts nothing for a grant, and is not told when the DMA ends. The
+     * device manager has counted a lease before this call, gives it back when
+     * this fails, and otherwise keeps it until the driver's DMA has ended. While
+     * DmDeviceDmaInUse (devices.h) tells that a lease is held, the bus must not
+     * stop the device or release its clocks and supplies. To make that check
+     * safe, a bus that switches these refuses this call with OS_EBUSY while a
+     * request of the device runs.
      *
      * @param context Bus-specific state kept alive by the in-flight request.
      * @param principal Calling process ID verified by the IPC server, or
      *                  UUID_INVALID for a trusted internal call.
      * @param description Filled in with the DMA ranges, host ID, address limit,
      *                    and cache policy on success.
-     * @return OS_EOK on success, or an error with no DMA usage reference held.
+     * @return OS_EOK on success, or an error when the device may not use DMA.
      */
     oserr_t (*PrepareDma)(
         _In_  void*                    context,
         _In_  uuid_t                   principal,
         _Out_ struct DmDmaDescription* description);
-
-    /**
-     * @brief Drops the DMA usage reference taken by a successful PrepareDma.
-     *
-     * Called once for every PrepareDma that returned OS_EOK, even if the device
-     * manager could not record the lease (for example, because removal started
-     * mid-call). Runs outside the device registry lock while the active request
-     * or lease still keeps context alive. Must never fail, power down hardware
-     * directly, or call back into device removal. Callers are responsible for
-     * stopping DMA transfers before releasing their lease. Leave this NULL if
-     * PrepareDma only reads settings and takes no reference.
-     *
-     * @param context Bus-specific state from the matching PrepareDma call.
-     */
-    void (*ReleaseDma)(
-        _In_ void* context);
 
     /**
      * @brief Undoes what the driver of a device left behind when its process

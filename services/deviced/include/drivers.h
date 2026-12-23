@@ -41,13 +41,6 @@ struct DriverVendor {
     list_t    Products;
 };
 
-struct DriverResource {
-    element_t ListHeader;
-    int       Type;
-    uintptr_t Base;
-    size_t    Length;
-};
-
 struct DriverCompatible {
     element_t ListHeader;
     char*     Name;
@@ -93,10 +86,10 @@ struct DriverControllerManifest {
 };
 
 /**
- * @brief Driver matching data, resources and requested initial capabilities
- * parsed from trusted installed driver configuration.
- * The configuration owns the entries in Vendors, Compatibles, AcpiIds and
- * Resources, including the product lists and the strings. Compatibles holds
+ * @brief Driver matching data and requested initial capabilities parsed from
+ * trusted installed driver configuration.
+ * The configuration owns the entries in Vendors, Compatibles and AcpiIds,
+ * including the product lists and the strings. Compatibles holds
  * the key "compatibles" (Device Tree), AcpiIds the key "acpi-ids" (ACPI _HID
  * and _CID strings), both as struct DriverCompatible. Controller holds the
  * keys "controller-compatibles" and "clock-routes", RegisterWindows the key
@@ -109,7 +102,6 @@ struct DriverConfiguration {
     list_t                          Vendors;
     list_t                          Compatibles;
     list_t                          AcpiIds;
-    list_t                          Resources;
     struct DriverControllerManifest Controller;
     struct DriverRegisterWindows    RegisterWindows;
 };

@@ -4,8 +4,8 @@
 # consumer/    what one device needs: its plan, its preparation, and the
 #              clock, supply and GPIO line requests of its driver.
 # controller/  devices whose drivers switch GPIO lines, clocks, pin states,
-#              reset lines or power domains for others, or pass requests on
-#              to the platform firmware.
+#              reset lines or power domains for others, serve an I2C bus, or
+#              pass requests on to the platform firmware.
 add_library(deviced-dependency STATIC
     owners.c
     owners/regulator.c
@@ -21,6 +21,7 @@ add_library(deviced-dependency STATIC
     controller/controller.c
     controller/firmware.c
     controller/gpio.c
+    controller/i2c-owner.c
     controller/pins-owner.c
     controller/power-domain-owner.c
     controller/reset-owner.c

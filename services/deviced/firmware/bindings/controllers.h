@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding for the GPIO, clock, reset, power domain and pin
+ * Firmware decoding for the GPIO, clock, reset, power domain, pin and I2C
  * controllers behind a controller's device, and for its way to the platform
  * firmware. Everything here reads the
  * device tree only. No hardware is touched.
@@ -92,6 +92,8 @@ struct FdtClockRoute {
  * domain numbers.
  * PinsNode is the device's own node when it has child pin-state nodes, or
  * FDT_CONTROLLER_NONE.
+ * I2cNode is the device's own node when the I2C kind was asked for, or
+ * FDT_CONTROLLER_NONE.
  * Routes lists the resolved clock routes of the driver manifest: clocks of
  * other nodes that the same controller driver controls.
  */
@@ -101,15 +103,21 @@ struct FdtControllerNodes {
     uint32_t             ResetNode;
     uint32_t             PowerDomainNode;
     uint32_t             PinsNode;
+    uint32_t             I2cNode;
     uint32_t             RouteCount;
     struct FdtClockRoute Routes[FDT_CONTROLLER_MAX_ROUTES];
 };
 
 /**
- * @brief Find the GPIO, clock, reset, power domain and pin controllers that
- * sit behind a device, and check that the platform firmware sits behind it.
+ * @brief Find the GPIO, clock, reset, power domain, pin and I2C controllers
+ * that sit behind a device, and check that the platform firmware sits behind
+ * it.
  *
  * A client node is an enabled node whose "mboxes" property names the device.
+ * The tree is searched for client nodes only when a kind needs them. A node
+ * whose "mboxes" has an entry that does not decode, or that names a disabled
+ * mailbox, is left out with one error line, unless an earlier entry names
+ * the device. The search goes on with the other nodes.
  * A candidate child is an enabled direct child of a client node. When the
  * rules list compatibles, a candidate child must also hold one of them.
  * GPIO: the device's own node when it has a "gpio-controller" property.
@@ -124,6 +132,11 @@ struct FdtControllerNodes {
  * routes.
  * Power domain: the same rule with "#power-domain-cells".
  * Pins: the device's own node when it has child nodes.
+ * I2C: always the device's own node. No property is checked, because none is
+ * set in every tree: of the two HDMI I2C controllers, the Raspberry Pi 5 trees
+ * give theirs "#address-cells" and the Raspberry Pi 4 trees do not. Which
+ * device is an I2C controller is known from its driver, which matched the
+ * node's compatible.
  * Firmware: the device has at least one client node. No node is recorded.
  *
  * The caller must hold a tree reference during this call.
@@ -131,8 +144,9 @@ struct FdtControllerNodes {
  * @param tree Parsed firmware tree.
  * @param node Node offset of the controller's device.
  * @param kinds Any mix of DEVICE_CONTROLLER_GPIO, DEVICE_CONTROLLER_CLOCK,
- *              DEVICE_CONTROLLER_FIRMWARE, DEVICE_CONTROLLER_PINS,
- *              DEVICE_CONTROLLER_RESET and DEVICE_CONTROLLER_POWER_DOMAIN.
+ *              DEVICE_CONTROLLER_FIRMWARE, DEVICE_CONTROLLER_I2C,
+ *              DEVICE_CONTROLLER_PINS, DEVICE_CONTROLLER_RESET and
+ *              DEVICE_CONTROLLER_POWER_DOMAIN.
  *              Only the requested kinds are decoded.
  * @param rules Controller rules from the manifest of the device's driver, or
  *              NULL for none. Routes are used only for DEVICE_CONTROLLER_CLOCK.

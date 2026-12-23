@@ -19,6 +19,10 @@
  * device gets a PlatformEntry on the bus. Nodes that other bus code handles
  * (managed-nodes.c) are left out, and so are the nodes below a parent that this
  * walk did not accept.
+ *
+ * A device whose description is unsupported or malformed is left out, and the
+ * walk goes on. A malformed bus node and an allocation that fails end the walk
+ * instead, and no platform bus is created.
  */
 
 #include <firmware/tree/tree.h>
@@ -114,10 +118,18 @@ __CollectDevice(
         return;
     }
 
+    // A bus node tells how the addresses below it are translated, so nothing
+    // below a malformed one can be trusted. Any other node only describes
+    // itself. The decoder has logged what is wrong with it.
     if (status != OS_EOK) {
-        ERROR("__CollectDevice: malformed resources for node %u (%s) (%u)",
-              node->NodeOffset, node->Name, status);
-        walk->Status = status;
+        if (node->IsSimpleBus) {
+            ERROR("__CollectDevice: bus node %u (%s) is malformed (%u)",
+                  node->NodeOffset, node->Name, status);
+            walk->Status = status;
+            return;
+        }
+        WARNING("__CollectDevice: skipping malformed description for node %u (%s) (%u)",
+                node->NodeOffset, node->Name, status);
         return;
     }
 

@@ -38,31 +38,6 @@ struct DmPublicationGroup;
 struct Rp1Runtime;
 
 /**
- * @brief Registered memory resources and DMA users of one RP1 child.
- * Published stores resources already created, including partial setup after an
- * error. Before Ethernet shutdown, all DMA leases counted by DmaReferences must
- * be released.
- */
-struct Rp1ChildResources {
-    struct DeviceResources Published;
-    uint32_t               DmaReferences;
-};
-
-/**
- * @brief Whether a published child may be given to its driver. See
- * waiting.c. Protected by Rp1Bus.Lock.
- */
-enum Rp1ChildBinding {
-    // The driver may be bound. A zeroed child starts here.
-    Rp1ChildBindingAllowed = 0,
-    // A dependency of the child's plan has no owner yet, so the child is
-    // published without a driver. Rp1WaitingRelease moves it back to
-    // Rp1ChildBindingAllowed once nothing is missing
-    // (DmConsumerWaitingCheck).
-    Rp1ChildBindingWaiting
-};
-
-/**
  * @brief One hardware block inside RP1 and its device-manager state.
  * Firmware contains names and other data that point into the device tree.
  * The child stays with Bus until bus destruction. Each resource reference keeps
@@ -75,22 +50,23 @@ enum Rp1ChildBinding {
  * its own node. A child whose plan is empty keeps what the firmware set up,
  * and its preparation holds no token. Consumer.Controller is set while the
  * child works as a controller for other devices. The clock block and the
- * GPIO block do, once the rp1 driver enables them. Binding tells
+ * GPIO block do, once the rp1 driver enables them. Consumer.Binding tells
  * whether the child waits for an owner before its driver may be bound.
  *
  * A request of the child's driver marks the child busy and changes Consumer
- * and Resources.Published without the bus lock (see the locking rule in
- * dependency/consumer/consumer.h). Binding, Resources.DmaReferences and the
- * busy state itself are protected by the bus lock.
+ * and Resources without the bus lock (see the locking rule in
+ * dependency/consumer/consumer.h). Consumer.Binding and the busy state itself
+ * are protected by the bus lock. Resources holds the registered memory
+ * resources, including those created before an error. The DMA leases of the
+ * child are counted by the device manager (DmDeviceDmaInUse).
  */
 struct Rp1Child {
     struct Rp1Child*            Next;
     struct Rp1Bus*              Bus;
     uuid_t                      DeviceId;
     struct FdtRp1Device         Firmware;
-    struct Rp1ChildResources    Resources;
+    struct DeviceResources      Resources;
     struct DmDependencyConsumer Consumer;
-    enum Rp1ChildBinding        Binding;
 };
 
 /**
@@ -128,19 +104,19 @@ enum Rp1BusState {
 };
 
 struct Rp1Bus {
-    // Protects State, Runtime with its sources, and every child's Binding,
-    // Resources.DmaReferences and busy state (Consumer.RequestState). It is
-    // held for short sections only, with no request to a driver and no
-    // sleep inside. When both are needed, take the PCI lock before this
-    // lock. A child request marks its child busy under this lock and then
-    // runs without it, taking it again only for short sections: the
-    // interrupt requests, which use the shared runtime, and the stage
-    // checks. The requests that DmConsumerRequest handles take the
-    // dependency lock for short sections only, never while this lock is
-    // held, and send their requests to controller drivers with neither lock
-    // held (dependency/owners.h). No request enters PCI locking paths. PCI
-    // access may take the host's configuration lock last during setup or
-    // cleanup.
+    // Protects State, Runtime with its sources, and for every child whether it
+    // waits for an owner (Consumer.Binding) and its busy state
+    // (Consumer.RequestState). It is held for short sections only, with no
+    // request to a driver and no sleep inside. The DMA lock and the PCI
+    // lock come before this lock, in that order (core/dma.h). A child request
+    // marks its child busy under this lock and then runs without it, taking it
+    // again only for short sections: the interrupt requests, which use the
+    // shared runtime, and the stage checks. The requests that DmConsumerRequest
+    // handles take the dependency lock for short sections only, never while
+    // this lock is held, and send their requests to controller drivers with
+    // neither lock held (dependency/owners.h). No request enters PCI locking
+    // paths. PCI access may take the host's configuration lock last during
+    // setup or cleanup.
     struct usched_mtx Lock;
 
     // Signalled when a child stops being busy. A request for a busy child

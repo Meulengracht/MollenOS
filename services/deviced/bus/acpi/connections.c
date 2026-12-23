@@ -38,7 +38,8 @@
  *                     has returned, so that driver can answer. It then
  *                     takes the lock of one device while it updates that
  *                     device. The route request to the GPIO driver (up to
- *                     100 ms per pin) runs with that lock and the GPIO
+ *                     DM_CONTROLLER_CALL_DEADLINE_MS, 1000 ms, per pin)
+ *                     runs with that lock and the GPIO
  *                     controller's operation lock held, and without the
  *                     dependency lock. That relies on the rule of every
  *                     GPIO driver: its handlers never call deviced
@@ -237,7 +238,7 @@ AcpiConnectionsMustWait(
     first = __FirstWait(device);
     DmDependencyUnlock();
 
-    device->Binding = first != UINT32_MAX ? AcpiBusBindingWaiting : AcpiBusBindingAllowed;
+    device->Consumer.Binding = first != UINT32_MAX ? DmConsumerBindingWaiting : DmConsumerBindingAllowed;
     return first != UINT32_MAX;
 }
 
@@ -775,13 +776,13 @@ __ReleaseWaiting(
         }
 
         usched_mtx_lock(&device->Lock);
-        if (device->Binding != AcpiBusBindingWaiting) {
+        if (device->Consumer.Binding != DmConsumerBindingWaiting) {
             usched_mtx_unlock(&device->Lock);
             continue;
         }
         waits = __UpdateDevice(device);
         if (!waits) {
-            device->Binding = AcpiBusBindingAllowed;
+            device->Consumer.Binding = DmConsumerBindingAllowed;
         }
         usched_mtx_unlock(&device->Lock);
         if (waits) {

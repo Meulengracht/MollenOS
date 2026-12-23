@@ -54,7 +54,7 @@
 // OS_EINVALPARAMS for a value other than 0 or 1, or an unknown direction.
 // The driver's own result is passed on unchanged, OS_ENOTSUPPORTED included.
 // A dependency owner passes it on through DmOwnerDriverResult
-// (owners/dependency.h), which turns OS_ENOTSUPPORTED into OS_EDEVFAULT.
+// (dependency/owners.h), which turns OS_ENOTSUPPORTED into OS_EDEVFAULT.
 
 /**
  * @brief Set a line's direction. For DM_GPIO_OUTPUT, value is driven

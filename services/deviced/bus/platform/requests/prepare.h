@@ -26,7 +26,7 @@
 #include <bus/platform/records.h>
 
 /**
- * @brief Fill in what the platform bus adds to the dependency requests of a
+ * @brief Fill in what the platform bus adds to the shared requests of a
  * device, for DmConsumerRequest:
  * - A stop, or a prepare that first releases an earlier preparation, is
  *   refused with OS_EBUSY while DMA or an interrupt still uses the device.
@@ -35,6 +35,8 @@
  * - After a controller enable, the waiting devices of the bus are checked
  *   (PlatformWaitingReleaseCallback, which takes Bus->Lock and the
  *   dependency lock itself).
+ * - After its driver's process ended, the interrupt leases of a device are
+ *   released (PlatformInterruptsRelease).
  * Needs no lock.
  *
  * @param entry Native device. It must outlive the use of rules.
@@ -56,23 +58,5 @@ PlatformRequestRules(
 __EXTERN int
 PlatformIsRuntimeBusy(
     _In_ const struct PlatformEntry* entry);
-
-/**
- * @brief Release a device's dependencies and supply choices because the
- * device leaves the registry, for example when its driver never called
- * DeviceStop, or because the process of its driver has ended. A device that
- * still has DMA or interrupt users keeps its dependencies, and the bus stays
- * busy.
- * Call with the device marked busy by the release (__PlatformRelease) or by
- * the cleanup after its driver (__PlatformDriverLost), and without Bus->Lock
- * and the dependency lock: the release of a dependency may
- * send requests to controller drivers. Takes Bus->Lock itself for the check
- * of the DMA and interrupt users.
- *
- * @param entry Device that is going away.
- */
-__EXTERN void
-PlatformPreparationEnd(
-    _InOut_ struct PlatformEntry* entry);
 
 #endif //!__DEVICED_PLATFORM_REQUESTS_PREPARE_H__

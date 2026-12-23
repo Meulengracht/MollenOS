@@ -55,8 +55,8 @@ AcpiBusDeviceInitialize(
     device->Node = node;
     device->DeviceId = deviceId;
     device->Stage = AcpiBusStageStopped;
-    device->Binding = AcpiBusBindingAllowed;
     device->Consumer.Name = node->Description.Path;
+    device->Consumer.Binding = DmConsumerBindingAllowed;
     usched_mtx_init(&device->Lock, USCHED_MUTEX_PLAIN);
     for (uint32_t i = 0; i < ACPI_RESOURCES_MAX_RANGES; i++) {
         device->Io[i].Id = UUID_INVALID;
@@ -299,6 +299,7 @@ __AcpiSetStage(
     _In_    size_t                length)
 {
     enum DeviceStage stage;
+    int              worksAsController;
     oserr_t          status;
 
     if (buffer == NULL || length != sizeof(enum DeviceStage)) {
@@ -312,10 +313,18 @@ __AcpiSetStage(
         return OS_EINVALPARAMS;
     }
 
-    if (stage == DeviceStop && device->Consumer.Controller != NULL) {
-        WARNING("acpi: %s still works as a controller, it can't be stopped (%u)",
-                device->Node->Description.Path, OS_EBUSY);
-        return OS_EBUSY;
+    // A device that works as a controller is not stopped while other devices
+    // may send it requests. The dependency lock protects the field: a request
+    // of another device may free an ended controller record at any time.
+    if (stage == DeviceStop) {
+        DmDependencyLock();
+        worksAsController = device->Consumer.Controller != NULL;
+        DmDependencyUnlock();
+        if (worksAsController) {
+            WARNING("acpi: %s still works as a controller, it can't be stopped (%u)",
+                    device->Node->Description.Path, OS_EBUSY);
+            return OS_EBUSY;
+        }
     }
 
     // A stopped driver gives its register windows back. When the process of
@@ -444,6 +453,12 @@ __AcpiControl(
 }
 
 // DescribeDma: the route bus.c worked out. Nothing in the device changes.
+// The device is its own DMA host, so it is a recovery group of its own. When its
+// driver ends with DMA open, no other device of the bus loses its DMA. Devices
+// may share a reset line or a DMA engine without the namespace saying so. That
+// is safe here. The bus cannot stop DMA, so the kernel never frees the memory of
+// a group that had to stop. If the bus gets a StopDma, the devices that share
+// such hardware need one common host here.
 static oserr_t
 __AcpiDescribeDma(
     _In_  void*               context,
@@ -451,13 +466,13 @@ __AcpiDescribeDma(
 {
     const struct AcpiBusDevice* device = context;
 
-    return AcpiBusDmaDescribe(&device->Dma, device->HostId, description);
+    return AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, description);
 }
 
 // PrepareDma: the same description. The device manager has already checked
 // that principal is the driver bound to the device. An ACPI device has no
-// clocks or power that DMA would keep on (D22), so no reference is taken and
-// there is no ReleaseDma.
+// clocks or power that DMA would keep on (D22), so a stop does not ask whether
+// DMA is in use.
 static oserr_t
 __AcpiPrepareDma(
     _In_  void*                    context,
@@ -467,7 +482,7 @@ __AcpiPrepareDma(
     const struct AcpiBusDevice* device = context;
     oserr_t                     status;
 
-    status = AcpiBusDmaDescribe(&device->Dma, device->HostId, description);
+    status = AcpiBusDmaDescribe(&device->Dma, *device->DeviceId, description);
     if (status != OS_EOK) {
         WARNING("acpi: %s has no DMA (%s), DMA for process %u is refused", device->Node->Description.Path,
                 AcpiBusDmaRouteName(device->Dma.Route), principal);

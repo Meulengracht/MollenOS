@@ -831,6 +831,54 @@ __WaitForDriverDma(
     }
 }
 
+// Tells if the DMA of a device is known to have ended after the cleanup of its
+// ended driver. dmaStatus is the answer of the wait for the DMA lease.
+static bool
+__DmaHasEnded(
+    _In_ DmDeviceDescriptionKind_t kind,
+    _In_ oserr_t                   dmaStatus)
+{
+    // A USB device does no DMA of its own and has no lease. Its USB controller
+    // may still write into the buffers of the ended driver, because the
+    // controller's driver is not told that a client ended and keeps its pipes
+    // open (gap G17 in docs/usb-ethernet-design.md). Nothing is proven until
+    // that gap is closed.
+    if (kind == DmDeviceDescriptionUsb) {
+        return false;
+    }
+    return dmaStatus == OS_EOK;
+}
+
+// Tells every client of deviced that the device can no longer be used and that
+// its DMA has ended (device_update with connected false). The device is still
+// in the driver ended state or in removal, so no driver can bind it before the
+// event is sent. A protocol_device event of a later driver always comes after
+// it.
+static void
+__SendDeviceGone(
+    _In_ DmDevice_t* device,
+    _In_ uuid_t      deviceId)
+{
+    int status;
+
+    // The event is sent under the registry lock alone, as protocol_device is.
+    usched_mtx_lock(&g_dmDevicesLock);
+
+    // A client only knows a device from the protocols its driver announced.
+    if (device->Protocols.head == NULL) {
+        usched_mtx_unlock(&g_dmDevicesLock);
+        TRACE("DmDeviceDriverLost: device %u had no protocol, so no client knows it", deviceId);
+        return;
+    }
+
+    status = sys_device_event_device_update_all(__crt_get_service_server(), deviceId, 0);
+    if (status != 0) {
+        WARNING("DmDeviceDriverLost: telling the clients that device %u is gone failed: %i",
+                deviceId, status);
+    }
+    usched_mtx_unlock(&g_dmDevicesLock);
+}
+
 oserr_t
 DmDeviceDriverLost(
     _In_ uuid_t   deviceId,
@@ -916,7 +964,13 @@ DmDeviceDriverLost(
         operations->DriverLost(device->Bus.Context);
     }
 
-    // Step 5, under the locks DmDevicesRegister sets the driver under.
+    // Step 5. Clients may free the memory they shared with the driver once they
+    // get the event, so it needs proof that DMA has ended.
+    if (__DmaHasEnded(kind, dmaStatus)) {
+        __SendDeviceGone(device, deviceId);
+    }
+
+    // Step 6, under the locks DmDevicesRegister sets the driver under.
     list_construct(&protocols);
     usched_mtx_lock(&g_dmDmaLock);
     usched_mtx_lock(&g_dmDevicesLock);

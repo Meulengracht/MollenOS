@@ -20,6 +20,7 @@ declared in `include/device-bus.h`, and each bus has one file that fills it in:
 - `bus/pci/device.c` for a PCI function.
 - `bus/platform/requests/device.c` for a device tree node.
 - `bus/rp1/child.c` for a device inside the RP1 chip of a Raspberry Pi 5.
+- `bus/acpi/device.c` for a device of the ACPI device bus.
 
 A request about the clocks, supplies or stage of a device, or one that makes
 the device a controller, goes on from the bus to `dependency/`.
@@ -98,7 +99,7 @@ deviced runs the one AML interpreter of the system. The kernel runs no AML
 | `pci-roots.c` | The PCI roots, their bus ranges and windows, and the answer to the PCI query. |
 | `pci-dma.c` | `_CCA` and `_DMA` of a root, combined with what the kernel's tables say (`FirmwareDmaQuery`). |
 | `pci-routing.c` | `_PRT` and the link devices of PCI interrupt routes. On x86 a link that firmware set up keeps its IRQ, and every other link gets the IRQ with the lowest penalty, as Linux's `pci_link.c` picks it. |
-| `pci-config.c` | PCI configuration space for AML, through ECAM from the MCFG. Each access registers and maps one page as device I/O. Refuses every access once the caller of the namespace load gave up. |
+| `pci-config.c` | PCI configuration space for AML. An access goes through the registered PCI host that covers the bus. Without such a host it registers and maps one page of the ECAM window from the MCFG as device I/O, for that access only, and on x86 it uses the legacy ports when the MCFG does not cover the bus. Refuses every access once the caller of the namespace load gave up. |
 | `devices.c`, `devices.h` | The namespace walk of the ACPI device bus (`AcpiNamespaceListDevices` queues it on the AML thread). It reads the path, `_STA`, `_HID`, `_CID`, `_UID`, `_ADR` and `_DEP` of each device, the `_CRS` of a device that may be the SPCR or DBG2 console, and gives each device its role. `devices.h` holds no ACPICA, so the bus can include it. |
 | `evaluate.c`, `evaluate.h` | Evaluates one object of a device for the device's driver (`OSIOCTLREQUEST_ACPI_EVALUATE`, `ddk/devices/acpi-evaluate.h`). `AcpiEvaluateCheckRequest` checks the name and the packed arguments before the AML thread is asked. `AcpiNamespaceEvaluate` (`namespace.c`) queues the evaluation with a deadline of 5 seconds. On the AML thread `AcpiEvaluateRun` finds the object, runs it and packs the result. `evaluate.h` holds no ACPICA, so the bus can include it. |
 | `acpica.h` | The ACPICA headers as deviced includes them (`acpi.h` and the userspace platform header `acvaliu.h`). |
@@ -120,8 +121,9 @@ execution unit, a kernel thread of its own. On x86 a new port window reaches
 the port map of the other unit only when that unit's thread is switched in,
 so a window is acquired by the unit that uses it, or while the other unit
 sleeps (the port window rule in `sci.c`). The SCI event and its I/O set are
-created on the main unit too, as libc's table of descriptors has no lock:
-the AML thread never uses a libc descriptor. Every ACPICA call is in a file of
+created on the main unit too, where the SCI job waits on them. The AML thread
+has no use for a libc descriptor. It may use one, as libc locks its table of
+descriptors. Every ACPICA call is in a file of
 `firmware/acpi/`, and the code elsewhere only queues requests: `main.c` and
 `bus/pci/acpi-query.c` through `namespace.h`, the ACPI device bus through
 `devices.h` and `evaluate.h`. `kernel_no_aml_test.py` fails if a deviced file outside
@@ -139,9 +141,12 @@ device above them with a `_HID` and are not published. PCI roots and links,
 containers, processors, the GED and the Windows power engine plug-in are
 skipped. The SPCR or DBG2 console and the timers and interrupt controller of
 a PC are published with `ACPI_DEVICE_KERNEL_MANAGED`, and the registry never
-gives such a device to a driver. No driver is bound to any of them before
-stage B3. `testing/acpi/acpi_bus_test.py` runs the walk and the bus with the
-real ACPICA.
+gives such a device to a driver. `bus-log.c` logs what was found and
+published, with the DMA routes and the waiting devices. It only reads, and
+its header lists the lines in the order they are printed in. The other devices
+get a driver whose manifest names one of their ACPI IDs (`core/match.c`), such
+as the xHCI, PL011, PS/2 and TLMM drivers. `testing/acpi/acpi_bus_test.py`
+runs the walk and the bus with the real ACPICA.
 
 A driver of an ACPI device can ask for one object of its own device to be
 evaluated (`OSIOCTLREQUEST_ACPI_EVALUATE`, with the calls of
@@ -201,14 +206,16 @@ thread and ACPICA (`acpi_bus_evaluate.py`).
 | `publish.c` | Hands the devices of a host to the registry. |
 | `interrupts.c`, `msi.c`, `msix.c`, `msix-device.c` | Interrupt routing, MSI and MSI-X. |
 | `dma.c` | The DMA address rules of a host. |
+| `isolation.c` | The checks that decide how a function behind an IOMMU gets a translated DMA domain: the bridge rule, the ACS rule, and the group of functions that must share one domain. |
+| `acpi-query.c` | Sends the PCI code's queries about roots, interrupt routes and DMA to the AML thread. |
 | `function-handlers.c` | Functions that carry a bus of their own. The RP1 is the only one. |
-| `strings.c` | Class names for the log. |
+| `strings.c` | The table of class names, for the log and the device records. |
 
 `dependency/` holds what a device needs before its driver can use it, and the
 code that switches it. Every bus uses this folder, because all of them read
 the same device tree. `owners.h` has the locking rule of the folder: no
 request to a driver and no wait happens with the dependency lock or a bus
-lock held, and each controller or regulator list has an operation lock
+lock held, and each controller and each regulator has an operation lock
 instead. `consumer/consumer.h` has the rule for the record of one device: a
 request marks its device busy and runs without the lock of its bus.
 
@@ -218,13 +225,14 @@ request marks its device busy and runs without the lock of its bus.
 | `owners/regulator.c` | The supply owners of `regulator-fixed` and `regulator-gpio` nodes. They change the hardware through the internal GPIO line interface. |
 | `consumer/consumer.h` | The record of one device's dependencies. A bus keeps one inside its own record of the device. |
 | `consumer/plan.c` | The dependencies of a device, decoded once. |
-| `consumer/prepare.c` | `DevicePrepare`, `DeviceStart` and `DeviceStop`: acquiring and releasing the dependencies. |
-| `consumer/waiting.c` | Decides whether a device must wait because a dependency has no owner, queues the binding job when owners arrive, and notifies other registered buses after a controller enable. |
+| `consumer/prepare.c` | `DevicePrepare`, `DeviceStart` and `DeviceStop`: acquiring and releasing the dependencies. `DmConsumerPreparationEnd` ends a preparation when the device leaves the registry or its driver has ended. |
+| `consumer/waiting.c` | Decides whether a device must wait because a dependency has no owner, marks it, and releases it with a binding job when the owners arrive. It also notifies other registered buses after a controller enable. The ACPI device bus marks and releases its own devices (`bus/acpi/connections.c`). |
 | `consumer/clock.c`, `consumer/supply.c` | What a driver asks about the clocks and supplies of its own device. |
-| `consumer/requests.c` | `DmConsumerRequest`: the one handler for the requests of a driver that reach its device's dependencies (stage, device reset, clock, supply, controller and GPIO line requests). The platform bus and the RP1 bus both call it, each with its own rules. |
+| `consumer/requests.c` | `DmConsumerRequest`: the one handler for the requests of a driver that are answered from the consumer record: the ones that reach its device's dependencies (stage, device reset, clock, supply, controller and GPIO line requests), and the description of its firmware node. `DmConsumerDriverLost`: the cleanup after a driver whose process ended. The platform bus and the RP1 bus both call them, each with its own rules. |
 | `consumer/gpio-line.c` | The GPIO line request of a driver: set or read a line that the device's own node or a node below it names. See "GPIO lines of a driver" in docs/device-controllers.md. |
-| `controller/controller.c` | A device that works as a GPIO, clock, pin or reset controller for others. `record.h` is its record, for this folder only. `DmControllerInUse` reports whether a controller still has active users. |
+| `controller/controller.c` | A device that works as a GPIO, clock, pin, reset, power domain or I2C controller for others. `record.h` is its record, for this folder only. `DmControllerInUse` reports whether a controller still has active users. |
 | `controller/clock-owner.c`, `controller/gpio.c`, `controller/pins-owner.c`, `controller/reset-owner.c` | The clock owner, the GPIO lines and the GPIO line owner, the pin-state owner and the reset owner that such a controller offers inside deviced. They change the hardware through the controller's driver. The GPIO line owner changes none: it keeps a device that names lines of the controller a user of it. |
+| `controller/i2c-owner.c` | The I2C owner of a controller from the device tree. It changes no hardware and sends no request: it keeps a device that uses the I2C controller a user of it. deviced does not read the `ddc` property of an HDMI node yet, so no device has such a dependency today. |
 | `controller/calls.c` | The requests deviced sends to a controller driver, each with a deadline. The GPIO lines, the clock owner, the pin-state owner and the reset owner reach the driver only through it. |
 
 `bus/platform/` handles the devices that the device tree describes directly.
@@ -237,9 +245,9 @@ sources sit in three folders by role.
 | `lifecycle/startup.c` | The one platform bus. Startup enters here. |
 | `lifecycle/bus.c` | Creates, publishes and destroys the bus. |
 | `lifecycle/collect.c`, `lifecycle/managed-nodes.c` | One record per device node, and the nodes that are left to other code. |
-| `lifecycle/waiting.c` | Holds a device back from its driver while a dependency has no owner, and hands it over once the owner registers. |
-| `requests/device.c` | The requests for one device. It takes the bus lock, answers what only the bus knows, and passes every request that reaches the device's dependencies to `DmConsumerRequest`. |
-| `requests/prepare.c` | The rules the bus gives `DmConsumerRequest`: the DMA and interrupt users that must be gone before a stop, the controller kinds it allows, and the release of its waiting devices. |
+| `lifecycle/waiting.c` | Passes the devices of the bus to `DmConsumerWaitingRelease` after an owner registered, and logs the waiting devices that a known driver matches. |
+| `requests/device.c` | The requests for one device. It takes the bus lock, answers what only the bus knows, and passes every request that reaches the device's dependencies or reads its firmware node to `DmConsumerRequest`. |
+| `requests/prepare.c` | The rules the bus gives `DmConsumerRequest` and `DmConsumerDriverLost`: the DMA and interrupt users that must be gone before a stop, the controller kinds it allows, the release of its waiting devices, and the release of the interrupt leases of an ended driver. |
 | `requests/interrupts.c`, `requests/dma.c` | What a driver asks about the interrupts and DMA of its own device. |
 | `owners/pins.c` | The pin state owners of the BCM2712 pin controllers. They change no hardware. |
 
@@ -252,8 +260,8 @@ sources sit in three folders by role.
 | `registers.h` | The hardware constants of the chip: its PCI identity and the interrupt registers. |
 | `rp1.c` | Finds the children of the RP1 and attaches to its PCI function. |
 | `publish.c` | Registers each child with the registry. |
-| `child.c`, `child-resources.c` | The requests for one child. Its resources and firmware description are answered here. Every request that reaches its dependencies goes to `DmConsumerRequest`, with the rules of the RP1 bus. |
-| `waiting.c` | Holds a child back from its driver until every dependency of its plan has an owner. Every child has the plan of its own node. A child that names a clock, pin state or GPIO line of the clock block or the GPIO block waits for them, which the driver `modules/platform/rp1` serves as clock, GPIO and pin controllers: on the bundled trees the UARTs, the Ethernet MAC, `usb@200000` (its VBUS pin state), `adc@c8000` and `dma@188000`. |
+| `child.c`, `child-resources.c` | The requests for one child. Its resources and interrupt requests are answered here. Every other request goes to `DmConsumerRequest`, with the rules of the RP1 bus. |
+| `waiting.c` | Passes the children of the bus to `DmConsumerWaitingRelease` after an owner registered, so a child gets its driver once every dependency of its plan has an owner. Every child has the plan of its own node. A child that names a clock, pin state or GPIO line of the clock block or the GPIO block waits for them, which the driver `modules/platform/rp1` serves as clock, GPIO and pin controllers: on the bundled trees the UARTs, the Ethernet MAC, `usb@200000` (its VBUS pin state), `adc@c8000` and `dma@188000`. |
 | `runtime.c`, `runtime-pci.c`, `runtime-source.c` | Starts and stops the chip, its MSI-X messages and the interrupt source of each child. |
 | `interrupt.c`, `completion.c` | The interrupt controller inside the RP1, and the acknowledge that ends a level interrupt of a child. |
 | `dma.c` | DMA address rules. |
@@ -276,6 +284,25 @@ belongs in a driver module. The rule:
   bridges (with the PCI configuration of the functions behind them), the RP1
   bus function, and the ACPI SCI (with the registers that AML reaches through
   ACPICA, since the AML interpreter runs in deviced).
+- One more exception belongs to the PCI host bridges of the BCM2712 (Raspberry
+  Pi 5 and Compute Module 5): two small register blocks outside the bridge
+  that only these bridges use. `bcm_reset` (`brcm,brcmstb-reset`) holds the
+  reset line of each bridge, and `pcie_rescal`
+  (`brcm,bcm7216-pcie-sata-rescal`) starts the calibration of their PHY.
+  `bus/pci/hosts/broadcom` maps and writes both (`__Bcm2712BridgeReset`,
+  `BcmPciRescal`). They stay in deviced for three reasons:
+  - The RP1 sits behind one of these bridges, with the serial port and the
+    clocks of half the board. A driver process for the two blocks would have
+    to run before the bridge can start, and a board whose driver did not
+    start would have no serial port to say so.
+  - The bring-up needs the order bridge released, calibration, bridge reset
+    again, and a bridge must be left released when it stops. The reset
+    contract (`protocols/contracts/reset.gr`) asserts a line with its last
+    user and has no call that runs a calibration and waits for it.
+  - The stop of a bridge runs inside the PCI critical section, where no
+    request to a driver may be sent.
+  The BCM2711 of the Raspberry Pi 4 needs no such exception: both of its
+  resets are bits in the register block of the bridge itself.
 
 Every step of the plan decided on 2026-12-20 is built. The HDMI dvp block
 and the pm block moved into `modules/platform/brcm-soc`. The driver serves
@@ -289,6 +316,37 @@ gives too short and the clocks of the pm node, sits in
 [docs/rp1-controllers-design.md](../../docs/rp1-controllers-design.md) has the
 details.
 
+## Lock order
+
+Several jobs of deviced hold more than one lock at a time. They all take the
+locks in this order:
+
+1. The DMA lock (`g_dmDmaLock` in `core/dma.c`).
+2. The PCI critical section (`PciCriticalSectionEnter`).
+3. The waiting lock (`g_waitingLock` in `dependency/consumer/waiting.c`), the
+   list of buses that are told when a controller is enabled. A job holds it
+   while it calls each of these buses.
+4. The lock of one bus, such as the RP1 bus or the platform bus.
+5. The dependency lock (`dependency/owners.h`).
+6. The device registry lock (`g_dmDevicesLock` in `core/devices.c`).
+
+The lock of the driver list (`g_driversLock` in `core/drivers.c`) comes before all
+of them. A job may skip locks, but never goes back up the list.
+
+The registry lock comes last, so a bus may ask the registry about a device with
+its own lock held. The removal of the RP1 runtime does that to learn whether a
+child still has DMA in use (`DmDeviceDmaInUse`). The registry never calls a bus
+with its lock held.
+
+The DMA lock comes before the bus locks because the DMA service holds it
+while it asks a bus to describe, prepare or stop DMA, and the bus then takes its
+own lock. If another job held the PCI critical section and waited for the DMA
+lock, both jobs would wait forever. So the start of the RP1 takes the DMA lock
+before the critical section (`__PciPrepareAttachment` in `bus/pci/publish.c`).
+
+`dependency/owners.h` has the rules for the operation locks of controllers and
+regulators, and for the lock of an ACPI device.
+
 ## Words
 
 Host. The bridge between the CPU and a tree of PCI buses. A function is one
@@ -300,8 +358,8 @@ Publication. Handing device records to the registry. Devices are published in
 groups, and no driver is bound until the whole group is registered.
 
 Dependency. Something a device needs before its driver can use it: a clock, a
-supply, a reset line, or the controller of a GPIO line that its driver
-sets. `dependency/owners.h` defines this word and the five after it.
+supply, a reset line, the controller of a GPIO line that its driver
+sets, or an I2C controller. `dependency/owners.h` defines this word and the five after it.
 
 Owner. The code that switches the dependencies of one device tree node.
 
@@ -313,16 +371,18 @@ Token. What an owner hands out for one device's use of one dependency.
 Users. The tokens of an owner that have not been given back, and the
 reservations of acquires that still run.
 
-Operation lock. The lock that one controller record, or the regulators of one
-device tree, hold across one operation, the requests to the driver and the
-waits included. Only operations on the same controller or the same
-regulators wait for each other. See `dependency/controller/record.h`.
+Operation lock. The lock that one controller record or one regulator holds
+across one operation, the requests to the driver and the waits included. Only
+operations on the same controller or the same regulator wait for each other. See
+`dependency/controller/record.h`.
 
 Prepared. A device whose dependencies are all acquired. `DevicePrepare` does
 that and `DeviceStop` undoes it.
 
 Waiting. A device that is published but kept from its driver, because one of
-its dependencies has no owner yet.
+its dependencies has no owner yet. `Binding` in `struct DmDependencyConsumer`
+says whether a device waits, on the platform bus, the RP1 bus and the ACPI
+device bus. See `dependency/consumer/consumer.h`.
 
 Busy. A device of the platform bus or the RP1 bus whose driver has a request
 running. The request marks the device busy and runs without the lock of the
@@ -335,7 +395,7 @@ what the driver left behind (`DmDeviceDriverEnded` in
 turned away until the device is unbound. See "When a driver ends".
 
 Controller. A device whose driver switches GPIO lines or clocks for other
-devices. See [docs/device-controllers.md](../../docs/device-controllers.md).
+devices, or serves an I2C bus. See [docs/device-controllers.md](../../docs/device-controllers.md).
 
 Firmware. In this service the word means the description of the hardware that
 firmware leaves behind, which is the device tree or the ACPI tables. The driver
@@ -348,10 +408,30 @@ driver that asks about the clocks and supplies of its own device.
 `dependency/controller/clock-owner.c` and `dependency/owners/regulator.c`
 are owners, and they change the hardware.
 
-`bus/platform/owners/pins.c` is the one owner that changes no hardware. Vali has no driver
+Three owners change no hardware. The GPIO line owner
+(`dependency/controller/gpio.c`) and the I2C owner
+(`dependency/controller/i2c-owner.c`) only count the devices that use a
+controller. `bus/platform/owners/pins.c` is the third. Vali has no driver
 for the BCM2712 pin controllers, so it accepts only the pin states that may
 stay as the boot firmware set them: the pulls of the eMMC pads. See
 [docs/bcm2712-gpio-and-pins.md](../../docs/bcm2712-gpio-and-pins.md).
+
+## Who counts DMA users
+
+The registry has the only count of the DMA leases on a device (`DmaLeases` in
+`core/device-private.h`). A bus keeps no count of its own. It asks
+`DmDeviceDmaInUse` before a stop releases the clocks and supplies of a device.
+
+The count goes up before the bus is asked for DMA (`PrepareDma`), and down again
+when the bus refuses. This order matters when a driver asks for DMA and stops its
+device at the same time:
+
+- The bus grants DMA only while no request of the device runs. The lease is
+  counted by then, so a stop that starts later sees it and answers `OS_EBUSY`.
+- When the stop has marked the device busy first, the bus refuses the DMA and the
+  lease is given back. If the stop looks at the count in between, it answers
+  `OS_EBUSY` as well, before it has changed anything. The driver can send the
+  stop again.
 
 ## When a driver ends
 
@@ -371,33 +451,72 @@ which:
    driver: new requests are turned away, the requests that run inside
    deviced return, the DMA lease goes once the kernel's idle event is read,
    the bus undoes what the driver set up (`DriverLost` in
-   `include/device-bus.h`), and the driver of the device is cleared. Each
-   device logs one notice line when it is unbound.
+   `include/device-bus.h`), the clients of deviced are told that the device is
+   gone (`device_update`, see below), and the driver of the device is cleared.
+   Each device logs one notice line when it is unbound. The platform bus and the
+   RP1 bus share that cleanup (`DmConsumerDriverLost` in
+   `dependency/consumer/requests.c`): the controller of the device ends, then
+   its interrupts are released, then its clocks, supplies and other
+   dependencies.
 
-The device stays registered without a driver. A later driver refresh may bind
-another driver to it. When a request of the ended driver never returns
-inside deviced (30 seconds), its bus callback may still run, so nothing is
-undone: the device stays in the driver ended state with its driver, and keeps
-turning requests, binds and driver lookups away. Only its removal ends that.
+The device stays registered without a driver. Nothing binds a driver to it
+again: the driver refresh runs only at startup. When a request of the ended
+driver never returns inside deviced (30 seconds), its bus callback may still
+run, so nothing is undone: the device stays in the driver ended state with its
+driver, and keeps turning requests, binds and driver lookups away. Only its
+removal ends that.
+
+`device_update` with `connected` false means that clients can no longer use the
+device and that its DMA has ended. A client such as netd then frees the memory it
+shared with the driver, so deviced sends the event only with proof. What it can
+prove depends on the bus:
+
+| Device | DMA after a driver that ended with DMA open | Event |
+| --- | --- | --- |
+| PCI function | Bus mastering is turned off and read back, with or without an IOMMU. Then the lease is released. | Sent |
+| Platform or ACPI device, such as the Ethernet block of the Raspberry Pi 4 | The bus cannot stop it. The lease is kept. | Not sent |
+| Child of the RP1, such as the Ethernet block of the Raspberry Pi 5 and the CM5 | The RP1 function cannot be stopped. The lease is kept. | Not sent |
+| USB device, such as a USB Ethernet adapter | The device has no lease. Its USB controller does the DMA and is not told that the driver ended (gap G17 in `docs/usb-ethernet-design.md`). | Not sent |
+
+A device whose driver released its DMA before it ended, or never used DMA,
+holds no lease. It gets the event on every bus but USB.
+
+The event is sent once for each device, and only for a device whose driver had
+announced a protocol, as no client knows another one. It is sent under the
+registry lock, as `protocol_device` is, while the device still refuses drivers,
+so the announcement of a later driver cannot arrive before it. A lease that is
+released after the cleanup has waited 30 seconds for it is not announced any
+more.
+
+`DmDeviceDestroy` does not send the event. Today only a bus that failed to
+start removes its devices, before any driver can bind, and `unregister` is
+answered with `OS_ENOTSUPPORTED`. The removal of a pulled USB device is stage
+E6 of `docs/usb-ethernet-design.md`.
 
 A driver that ends with DMA open makes the kernel close every binding of its
-recovery group and ask deviced to stop the group. Each PCI function is a
+recovery group and ask deviced to stop the group. A PCI function is a
 recovery group of its own, so no other function of the PCI host loses its
-DMA. The PCI bus stops the group by turning the function's bus mastering off
-(`__PciStopDma`). The stop completes, the kernel cleans the group, and the
-lease and what it guards are released. The function then refuses every later
-DMA bind with `OS_ECANCELLED`, as a stopped host does, until it is removed:
-it may still hold the ring and buffer addresses of the driver that ended, and
-with its bus mastering on again it could write into memory that now belongs
-to someone else before a new driver has reset it. Nothing resets a function
-today.
+DMA. Behind an IOMMU there is one exception: functions of one PCI device that
+ACS does not separate can send requests to each other without passing the
+IOMMU, so they share one DMA domain and are one recovery group (a function
+group, `PciDeviceGetFunctionGroup`). The PCI bus stops a group by turning bus
+mastering off on every member (`__PciStopDma`). The stop completes, the kernel
+cleans the group, and the lease and what it guards are released. The functions
+then refuse every later DMA bind with `OS_ECANCELLED`, as a stopped host does,
+until they are removed: a function may still hold the ring and buffer
+addresses of the driver that ended, and with its bus mastering on again it
+could write into memory that now belongs to someone else before a new driver
+has reset it. Nothing resets a function today.
 
 The children of the RP1 share its PCI function, and so its requester ID, and
 are one recovery group named by that function. Turning its bus mastering off
 would stop every child, and nothing would turn it on again, so that group
 cannot be stopped. Its lease is kept with a warning, but only the RP1
-children are blocked. Platform and ACPI devices form one group per bus, which
-cannot be stopped either.
+children are blocked. A platform or ACPI device with a direct route is a group
+of its own. It cannot be stopped either, so it keeps its lease and refuses later
+binds, but the other devices of its bus keep their DMA. The platform devices
+behind an IOMMU stay together in one group named by the bus, because they may
+share a stream.
 
 A DMA lease that stays at the cleanup, because its host cannot stop its
 hardware or the wait ran out, may still be released later by DMA recovery.
@@ -440,5 +559,5 @@ Startup enters each bus through one function: `PciRecoverAndRepublish` in
 - [docs/rp1-controllers-design.md](../../docs/rp1-controllers-design.md): a proposal to serve the RP1 clocks, GPIO lines and pin states through owners.
 - [docs/bcm2712-pcie.md](../../docs/bcm2712-pcie.md): the PCI host of the Raspberry Pi 5.
 - [modules/platform/rpi-firmware/README.md](../../modules/platform/rpi-firmware/README.md): the firmware driver that deviced uses as a GPIO and clock controller.
-- [modules/platform/brcm-soc/README.md](../../modules/platform/brcm-soc/README.md): the driver for the blocks of the BCM2711 and BCM2712. Today it serves the BCM2712 GPIO blocks, which deviced uses as GPIO controllers.
+- [modules/platform/brcm-soc/README.md](../../modules/platform/brcm-soc/README.md): the driver for the blocks of the BCM2711 and BCM2712. It serves the GPIO blocks of the BCM2712, the reset lines and clock gates of the HDMI dvp blocks, and the V3D power domain and reset of the pm block of the BCM2711.
 - [docs/bcm2712-gpio-and-pins.md](../../docs/bcm2712-gpio-and-pins.md): the eMMC host of a Compute Module 5, its GPIO line and its pin states.

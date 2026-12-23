@@ -21,6 +21,9 @@
  *
  * Bus address 0 is a valid place for a BAR. A BAR also reads 0 after reset, so
  * only the BAR state (enum PciBarState) tells whether it was assigned.
+ *
+ * A BAR that gets no address is given up on (__GiveUpBar): its function loses
+ * the decoding of that kind, and everything else goes on.
  */
 
 #include <bus/pci/bars.h>
@@ -128,8 +131,9 @@ __BarNeedsAddress(
 }
 
 // Tells whether a BAR decodes a bus range that a new BAR must stay out of.
-// Absent BARs and BARs waiting for an address hold no range. Every other
-// state has an address, even when the BAR can't be used.
+// Absent BARs and BARs waiting for an address hold no range. Nor does an
+// unplaced BAR, as its decoding is off. Every other state has an address, even
+// when the BAR can't be used.
 int
 PciBarNeedsAddress(
     _In_ const struct PciBar* bar)
@@ -137,11 +141,25 @@ PciBarNeedsAddress(
     return __BarNeedsAddress(bar);
 }
 
+int
+PciFunctionHasUnplacedBar(
+    _In_ const struct PciBar bars[PCI_BAR_COUNT],
+    _In_ int                 io)
+{
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+        if (bars[i].State == PciBarUnplaced && (bars[i].Space == PciAddressIo) == (io != 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int
 __BarHoldsRange(
     _In_ const struct PciBar* bar)
 {
-    return bar->Size != 0 && bar->State != PciBarAbsent && !__BarNeedsAddress(bar);
+    return bar->Size != 0 && bar->State != PciBarAbsent && bar->State != PciBarUnplaced &&
+        !__BarNeedsAddress(bar);
 }
 
 // Records the used range base..limit in overlap if it overlaps the candidate
@@ -302,7 +320,7 @@ __FindBarAddress(
         }
     }
 
-    // The caller reports the windows and the occupied ranges.
+    // The caller reports it.
     return OS_EOOM;
 }
 
@@ -446,7 +464,7 @@ __ReportPlacementTree(
             continue;
         }
 
-        ERROR("PCI placement occupied %u:%u.%u BAR%u: space=%u state=%u bus=0x%llx size=0x%llx",
+        DEBUG("PCI placement occupied %u:%u.%u BAR%u: space=%u state=%u bus=0x%llx size=0x%llx",
             device->Bus, device->Slot, device->Function, i, bar->Space, bar->State,
             (unsigned long long)bar->BusAddress, (unsigned long long)bar->Size);
     }
@@ -467,13 +485,13 @@ __ReportPlacementTree(
             device->Function,
             PCI_BRIDGE_PREFETCH_BASE_OFFSET
         );
-        ERROR("PCI placement bridge %u:%u.%u: on-path=%u command=0x%04x memory=0x%08x prefetch=0x%08x",
+        DEBUG("PCI placement bridge %u:%u.%u: on-path=%u command=0x%04x memory=0x%08x prefetch=0x%08x",
             device->Bus, device->Slot, device->Function, __OnDevicePath(target, device),
             command, memory, prefetch);
         
         for (unsigned int i = 0; i < __PciBridgeWindowCount; i++) {
             struct __PciAddressRange range = __BridgeRange(device, i);
-            ERROR("PCI placement bridge window: kind=%u bus=0x%llx-0x%llx",
+            DEBUG("PCI placement bridge window: kind=%u bus=0x%llx-0x%llx",
                 i, (unsigned long long)range.Base, (unsigned long long)range.Limit);
         }
     }
@@ -492,17 +510,54 @@ __ReportBarPlacement(
     const struct PciBar*           bar = &device->Resources.Bars[index];
     const struct PciAddressWindow* window;
 
-    // Report the inputs only after placement fails. No configuration is changed.
-    ERROR("PCI placement %u:%u:%u.%u BAR%u: space=%u attributes=0x%x size=0x%llx host-windows=%zu",
+    // These lines are for debugging a BAR that found no address. No configuration
+    // is changed.
+    DEBUG("PCI placement %u:%u:%u.%u BAR%u: space=%u attributes=0x%x size=0x%llx host-windows=%zu",
         device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
         index, bar->Space, bar->Attributes, (unsigned long long)bar->Size, resources->Count);
     for (unsigned int i = 0; i < resources->Count; i++) {
         window = &resources->Windows[i];
-        ERROR("PCI placement host window %u: space=%u attributes=0x%x bus=0x%llx cpu=0x%llx size=0x%llx",
+        DEBUG("PCI placement host window %u: space=%u attributes=0x%x bus=0x%llx cpu=0x%llx size=0x%llx",
             i, window->Space, window->Attributes, (unsigned long long)window->BusBase,
             (unsigned long long)window->PhysicalBase, (unsigned long long)window->Length);
     }
     __ReportPlacementTree(device->Host->RootDevice, device);
+}
+
+// Gives up on a BAR that got no address. One command register bit turns on the
+// decoding of every BAR of a kind, so the bit goes off first: the BAR would
+// otherwise answer at whatever address it holds. Nothing turns the bit on
+// again while the BAR is unplaced (__PciSetBusControl in device.c). Returns
+// OS_EUNKNOWN when the bit cannot be turned off, which stops the host.
+static oserr_t
+__GiveUpBar(
+    _In_ PciDevice_t* device,
+    _In_ unsigned int index,
+    _In_ oserr_t      reason)
+{
+    PciHost_t*     host = device->Host;
+    struct PciBar* bar = &device->Resources.Bars[index];
+    int            io = bar->Space == PciAddressIo;
+    uint16_t       decoding = io ? PCI_COMMAND_PORTIO : PCI_COMMAND_MMIO;
+    uint16_t       command;
+    uint16_t       readback;
+
+    command = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+    if (command & decoding) {
+        command &= ~decoding;
+        PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, command);
+        readback = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+        if (readback != command) {
+            __SetConfigurationUnknown(device, index, "it has no address and its decoding could not be turned off");
+            return OS_EUNKNOWN;
+        }
+    }
+
+    bar->State = PciBarUnplaced;
+    ERROR("PCI %u:%u:%u.%u BAR%u has no address, %s decoding of the function stays off (size 0x%llx, %u)",
+        host->Identification.Segment, device->Bus, device->Slot, device->Function, index,
+        io ? "I/O" : "memory", (unsigned long long)bar->Size, reason);
+    return OS_EOK;
 }
 
 // Returns the number of the largest BAR of device that still needs a usable
@@ -537,25 +592,28 @@ __AssignDeviceBars(
     // so the largest BAR gets the lowest free address, and the smaller BARs
     // follow it with little space lost to alignment. This is the layout the
     // RP1 node in the BCM2712 trees expects (BAR1 at 0, BAR2 at 0x400000).
-    // A successful placement marks the BAR assigned, so the next pass picks
-    // the next one.
+    // A BAR leaves this loop assigned or unplaced, so the next pass picks the
+    // next one.
     for (i = __LargestUnassignedBar(device); i != PCI_BAR_COUNT; i = __LargestUnassignedBar(device)) {
         uint64_t address;
 
         status = __FindBarAddress(device, &device->Resources.Bars[i], &address);
         if (status != OS_EOK) {
             __ReportBarPlacement(device, i);
-            ERROR("PCI %u:%u:%u.%u BAR%u has no free address (%u)",
-                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, i, status);
-            return status;
+        } else {
+            // This logs why a write failed. The BAR and the command register
+            // hold their old values then, unless the host state says otherwise.
+            status = __ProgramBar(device, i, address);
+            if (device->Host->Status.State == PciHostConfigurationUnknown) {
+                return OS_EUNKNOWN;
+            }
         }
 
-        status = __ProgramBar(device, i, address);
         if (status != OS_EOK) {
-            ERROR("PCI %u:%u:%u.%u BAR%u could not be programmed at 0x%llx (%u)",
-                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, i,
-                (unsigned long long)address, status);
-            return status;
+            status = __GiveUpBar(device, i, status);
+            if (status != OS_EOK) {
+                return status;
+            }
         }
         changed = 1;
     }

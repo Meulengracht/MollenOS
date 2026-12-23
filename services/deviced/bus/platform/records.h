@@ -45,23 +45,13 @@
 struct PlatformPinController;
 
 /**
- * @brief Whether a device may be given to a driver.
- */
-enum PlatformBinding {
-    // Nothing holds the device back. Bus nodes are never bound and stay here.
-    PlatformBindingAllowed,
-    // The device is published, but held back from its driver because a
-    // dependency has no owner yet. See lifecycle/waiting.c.
-    PlatformBindingWaiting
-};
-
-/**
  * @brief Published firmware node and its runtime state. The fields are grouped
  * by the file that writes them. The two groups that do not change after
  * collection need no lock. The request of the device changes Consumer,
  * Resources and Interrupts while it holds the device busy, without Bus->Lock.
- * Binding and DmaReferences are changed under Bus->Lock. See the locking
- * rule below.
+ * Consumer.Binding is changed under Bus->Lock instead. See the locking rule
+ * below. The DMA leases of the device are counted by the device manager
+ * (DmDeviceDmaInUse).
  */
 struct PlatformEntry {
     // lifecycle/collect.c, when the bus collects the device. They do not
@@ -78,22 +68,16 @@ struct PlatformEntry {
     // dependency/consumer/consumer.h.
     struct DmDependencyConsumer   Consumer;
 
-    // lifecycle/bus.c at publication, and lifecycle/waiting.c when a waiting
-    // device is released. Binding says whether the device is held back from
-    // its driver.
+    // lifecycle/bus.c at publication.
     uuid_t                        DeviceId;
-    enum PlatformBinding          Binding;
 
     // requests/device.c: the memory-mapped I/O handles of the device.
     struct DeviceResources        Resources;
 
-    // requests/dma.c: grants from PlatformPrepareDma not released yet.
-    uint32_t                      DmaReferences;
-
     // requests/interrupts.c: one lease per interrupt source, kept by the
     // shared lease code (core/interrupt-leases.h). Stop can release the
-    // dependency tokens only after these leases and the DMA references above
-    // are released.
+    // dependency tokens only after these leases and the DMA lease of the
+    // device are released.
     struct DmInterruptLease       Interrupts[PLATFORM_DEVICE_MAX_INTERRUPTS];
 };
 
@@ -120,8 +104,9 @@ enum PlatformBusState {
  * expects the lock, where a function also exists in a form that takes the
  * lock itself.
  *
- * Bus->Lock protects State, the device list, every device's Binding and
- * DmaReferences, and the busy state of every device (Consumer.RequestState).
+ * Bus->Lock protects State, the device list, and for every device whether it
+ * waits for a dependency owner (Consumer.Binding) and its busy state
+ * (Consumer.RequestState).
  * It is held for short sections only, with no request to a driver and no
  * sleep inside. Idle is the condition that a request waits on while another
  * request of its device runs.
@@ -138,10 +123,10 @@ enum PlatformBusState {
  *    Bus->Lock." expect both.
  * 4. Requests to a controller driver (dependency/controller/calls.h) and
  *    waits are made with neither Bus->Lock nor the dependency lock held,
- *    only the operation lock of that controller or of a regulator list. Of
+ *    only the operation locks of that controller and of a regulator. Of
  *    the requests of this bus, only those of the device whose request makes
- *    the call, and those that use the same controller or regulator list,
- *    wait for it. Other devices of the bus are served. The release of a
+ *    the call, and those that use the same controller or regulator, wait
+ *    for it. Other devices of the bus are served. The release of a
  *    device that leaves the registry (__PlatformRelease), and the cleanup
  *    after its driver's process ended (__PlatformDriverLost), mark the
  *    device busy in the same way as a request, so they too run without

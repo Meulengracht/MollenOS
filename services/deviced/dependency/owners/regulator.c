@@ -40,10 +40,11 @@
  *   line of a GPIO regulator.
  *
  * Locks: every callback but Accepts runs without the dependency lock and
- * without a bus lock, and holds the operation lock of the regulator's list
- * (struct DmRegulatorList) for the whole operation, its GPIO requests and
- * delays included. Only operations on regulators of the same list wait for
- * each other. The GPIO requests take the GPIO controller's operation lock
+ * without a bus lock, and holds the regulator's own operation lock
+ * (struct DmRegulator) for the whole operation, its GPIO requests and
+ * delays included. Only operations on the same regulator wait for each
+ * other, so a GPIO driver that does not answer holds up only the supplies
+ * it switches. The GPIO requests take the GPIO controller's operation lock
  * themselves (controller/gpio.h), and the GPIO user counts are changed in
  * short sections under the dependency lock. Accepts is called by
  * DmDependencyFindOwner with the dependency lock held. The bundled trees ask
@@ -61,6 +62,7 @@
 #include <ddk/utils.h>
 #include <firmware/bindings/regulators.h>
 #include <os/usched/job.h>
+#include <os/usched/mutex.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -116,10 +118,12 @@ enum DmRegulatorOffTime {
  * @brief Owner state of one regulator. See the file description.
  * Microvolts is valid while SelectorState is DmRegulatorSelectorDriven.
  * OffAt is valid while OffTime is DmRegulatorOffTimeKnown.
+ * OperationLock protects everything from Users down. The dependency lock
+ * protects Next. Node, Name and Description never change.
  */
 struct DmRegulator {
     struct DmRegulator*      Next;
-    struct DmRegulatorList*  List;
+    struct usched_mtx              OperationLock;
     uint32_t                       Node;
     const char*                    Name;
     struct FdtRegulator            Description;
@@ -393,7 +397,7 @@ __RegulatorAddGpioUsers(
     return OS_EOK;
 }
 
-// The acquire of a regulator. Needs the list's operation lock, see
+// The acquire of a regulator. Needs the regulator's operation lock, see
 // __RegulatorAcquire.
 static oserr_t
 __RegulatorAcquireLocked(
@@ -452,9 +456,9 @@ __RegulatorAcquire(
     struct DmRegulator* regulator = context;
     oserr_t             status;
 
-    usched_mtx_lock(&regulator->List->OperationLock);
+    usched_mtx_lock(&regulator->OperationLock);
     status = __RegulatorAcquireLocked(regulator, dependency, token);
-    usched_mtx_unlock(&regulator->List->OperationLock);
+    usched_mtx_unlock(&regulator->OperationLock);
     return status;
 }
 
@@ -471,7 +475,7 @@ __RegulatorDropOnRequest(
     regulator->OnRequests--;
 }
 
-// The release of a regulator token. Needs the list's operation lock, see
+// The release of a regulator token. Needs the regulator's operation lock, see
 // __RegulatorRelease.
 static oserr_t
 __RegulatorReleaseLocked(
@@ -518,9 +522,9 @@ __RegulatorRelease(
     struct DmRegulator* regulator = context;
     oserr_t             status;
 
-    usched_mtx_lock(&regulator->List->OperationLock);
+    usched_mtx_lock(&regulator->OperationLock);
     status = __RegulatorReleaseLocked(regulator, token);
-    usched_mtx_unlock(&regulator->List->OperationLock);
+    usched_mtx_unlock(&regulator->OperationLock);
     return status;
 }
 
@@ -598,17 +602,17 @@ __RegulatorSwitch(
     struct DmRegulator* regulator = context;
     oserr_t             status;
 
-    usched_mtx_lock(&regulator->List->OperationLock);
+    usched_mtx_lock(&regulator->OperationLock);
     if (enable) {
         status = __RegulatorSwitchOn(regulator, token);
     } else {
         status = __RegulatorSwitchOff(regulator, token);
     }
-    usched_mtx_unlock(&regulator->List->OperationLock);
+    usched_mtx_unlock(&regulator->OperationLock);
     return status;
 }
 
-// The voltage read. Needs the list's operation lock, see __RegulatorVoltage.
+// The voltage read. Needs the regulator's operation lock, see __RegulatorVoltage.
 static oserr_t
 __RegulatorVoltageLocked(
     _In_  struct DmRegulator* regulator,
@@ -669,13 +673,13 @@ __RegulatorVoltage(
     struct DmRegulator* regulator = context;
     oserr_t             status;
 
-    usched_mtx_lock(&regulator->List->OperationLock);
+    usched_mtx_lock(&regulator->OperationLock);
     status = __RegulatorVoltageLocked(regulator, token, microvolts);
-    usched_mtx_unlock(&regulator->List->OperationLock);
+    usched_mtx_unlock(&regulator->OperationLock);
     return status;
 }
 
-// The voltage selection. Needs the list's operation lock, see
+// The voltage selection. Needs the regulator's operation lock, see
 // __RegulatorSetVoltage.
 static oserr_t
 __RegulatorSetVoltageLocked(
@@ -752,9 +756,9 @@ __RegulatorSetVoltage(
     struct DmRegulator* regulator = context;
     oserr_t             status;
 
-    usched_mtx_lock(&regulator->List->OperationLock);
+    usched_mtx_lock(&regulator->OperationLock);
     status = __RegulatorSetVoltageLocked(regulator, token, minimum, maximum);
-    usched_mtx_unlock(&regulator->List->OperationLock);
+    usched_mtx_unlock(&regulator->OperationLock);
     return status;
 }
 
@@ -767,14 +771,14 @@ static const struct DmDependencyOperations g_regulatorOperations = {
     .SupplySetVoltage = __RegulatorSetVoltage
 };
 
-/**
- * @brief State of the regulator registration walk. Status holds the first
- * error that must stop bus creation, which is only an allocation failure.
- */
 // Every list that DmRegulatorsRegister set up and DmRegulatorsRemove has not
 // emptied, for DmRegulatorDrivesLine. The dependency lock protects it.
 static struct DmRegulatorList* g_regulatorLists;
 
+/**
+ * @brief State of the regulator registration walk. Status holds the first
+ * error that must stop bus creation, which is only an allocation failure.
+ */
 struct __RegulatorWalk {
     struct FdtTree*         Tree;
     struct DmRegulatorList* List;
@@ -812,7 +816,7 @@ __RegulatorVisit(
         return;
     }
 
-    regulator->List = walk->List;
+    usched_mtx_init(&regulator->OperationLock, USCHED_MUTEX_PLAIN);
     regulator->Node = node->NodeOffset;
     regulator->Name = node->Name;
     regulator->Description = description;
@@ -847,8 +851,6 @@ DmRegulatorsRegister(
 {
     struct __RegulatorWalk walk = { .Tree = tree, .List = list, .Status = OS_EOK };
     oserr_t                status;
-
-    usched_mtx_init(&list->OperationLock, USCHED_MUTEX_PLAIN);
 
     // The list is linked before its regulators register, so a line is known
     // as a regulator's from the moment the regulator has an owner.

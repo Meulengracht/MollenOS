@@ -162,32 +162,6 @@ __PublishParentId(
     return OS_EOK;
 }
 
-// Decides under the bus lock whether the device waits for a dependency
-// owner before it goes to a driver, and marks it. Returns 1 when it waits.
-static int
-__PublishMarkWaiting(
-    _In_    struct PlatformBus*   bus,
-    _InOut_ struct PlatformEntry* entry)
-{
-    int waiting;
-
-    // A device whose dependencies lack an owner is published, but not given
-    // to a driver yet. Decide and mark it under the lock, so an owner that
-    // registers from now on sees the mark and releases it.
-    usched_mtx_lock(&bus->Lock);
-    entry->Binding = PlatformBindingAllowed;
-
-    // The check asks the owners, which the dependency lock protects.
-    DmDependencyLock();
-    if (DmConsumerWaitingCheck(&entry->Consumer, DmWaitingLogTrace)) {
-        entry->Binding = PlatformBindingWaiting;
-    }
-    DmDependencyUnlock();
-    waiting = entry->Binding == PlatformBindingWaiting;
-    usched_mtx_unlock(&bus->Lock);
-    return waiting;
-}
-
 // Enables binding of a waiting device whose owner registered between the
 // check and the publication. That owner's release skipped this device,
 // which had no ID yet. A device that still waits is left as it is.
@@ -196,19 +170,17 @@ __PublishLateBinding(
     _In_ struct PlatformBus*   bus,
     _In_ struct PlatformEntry* entry)
 {
-    int     waiting;
     oserr_t status;
 
-    usched_mtx_lock(&bus->Lock);
-    waiting = entry->Binding == PlatformBindingWaiting;
-    usched_mtx_unlock(&bus->Lock);
-    if (!waiting) {
-        status = DmPublicationAllowBinding(&bus->Publication, entry->DeviceId);
-        if (status != OS_EOK) {
-            ERROR("__PublishLateBinding: node %u could not be marked for binding (%u)",
-                  entry->Firmware.FirmwareNode, status);
-            return status;
-        }
+    if (DmConsumerIsWaiting(&entry->Consumer, &bus->Lock)) {
+        return OS_EOK;
+    }
+
+    status = DmPublicationAllowBinding(&bus->Publication, entry->DeviceId);
+    if (status != OS_EOK) {
+        ERROR("__PublishLateBinding: node %u could not be marked for binding (%u)",
+              entry->Firmware.FirmwareNode, status);
+        return status;
     }
     return OS_EOK;
 }
@@ -216,7 +188,7 @@ __PublishLateBinding(
 // Steps:
 // 1. Find the parent's device-manager ID (__PublishParentId).
 // 2. Copy the record with that parent and, for a device, decide whether it
-//    waits for a dependency owner (__PublishMarkWaiting).
+//    waits for a dependency owner (DmConsumerWaitingMark).
 // 3. Publish the copy.
 // 4. Enable binding when the owner arrived meanwhile (__PublishLateBinding).
 // The waiting mark is set before publication, so an owner that registers
@@ -246,7 +218,10 @@ __PublishEntry(
     if (!entry->IsBus) {
         registration.Bus.Operations = &g_platformDeviceOperations;
         registration.Bus.Context = entry;
-        waiting = __PublishMarkWaiting(bus, entry);
+
+        // Most waiting devices have no driver, so their detail is only
+        // traced. PlatformWaitingReport names the ones that have one.
+        waiting = DmConsumerWaitingMark(&entry->Consumer, &bus->Lock, DmWaitingLogTrace);
     }
     
     status = DmPublicationAddCopy(

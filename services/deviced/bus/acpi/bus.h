@@ -102,6 +102,16 @@ AcpiBusDeviceAt(
     _In_ uint32_t index);
 
 /**
+ * @brief The nearest device above device index that is published. A device
+ * whose publication failed is passed by, so its children are still published.
+ *
+ * @return The index of that device, or ACPI_NODE_NONE when there is none.
+ */
+__EXTERN uint32_t
+AcpiBusPublishedParent(
+    _In_ uint32_t index);
+
+/**
  * @brief Finds a published or kernel-managed device by its path.
  *
  * @param path Namespace path with padded segments.

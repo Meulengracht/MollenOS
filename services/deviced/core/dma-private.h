@@ -55,10 +55,12 @@ enum DmDmaHostState {
  * All fields are protected by g_dmDmaLock. Device is the registry ID that the
  * bus reports as HostId in its DMA description, not a host number that only
  * the bus understands. It names one recovery group: a PCI function on its own,
- * the RP1 function for its children, or the bus device of a platform or ACPI
- * bus for all of its devices. New DMA work is only allowed in the Ready state.
- * Once a stop has been requested the host stays blocked until its devices are
- * removed, even after the stop has finished.
+ * the lowest function of a PCI function group for all of its members, the RP1
+ * function for its children, a platform or ACPI device with a direct route on
+ * its own, or the platform bus for all of its devices with a translated route.
+ * New DMA work is only allowed in the Ready state. Once a stop has been
+ * requested the host stays blocked until its devices are removed, even after
+ * the stop has finished.
  */
 typedef struct DmDmaHost {
     struct DmDmaHost*   Next;
@@ -93,19 +95,62 @@ enum DmDmaRouteState {
 };
 
 /**
+ * @brief How far the DMA domain of a domain record has come in the kernel.
+ * NotCreated means that the kernel has no domain yet, so creating it can be
+ * tried, or tried again. Created means that the domain exists in the kernel.
+ * Refused means that the kernel turned the domain down. The devices of a
+ * refused domain get no DMA, and the kernel is not asked again.
+ */
+enum DmDmaDomainState {
+    DmDmaDomainNotCreated,
+    DmDmaDomainCreated,
+    DmDmaDomainRefused
+};
+
+/**
+ * @brief One DMA domain of translated routes, and the devices that use it.
+ * A domain is a set of device addresses in the kernel that an IOMMU translates
+ * to memory. All fields are protected by g_dmDmaLock.
+ *
+ * LowestDevice names the record: it is the lowest device ID among the device
+ * and the other members of its route. The members of a PCI function group all
+ * find the same record this way, whichever of them registers first. A device
+ * without other members names a record of its own. The recovery host cannot
+ * name the record, because the devices of a platform bus with a translated
+ * route share one host and each have their own domain.
+ *
+ * Id names the domain in the kernel and is only valid in the Created state. It
+ * is saved as soon as the domain is created, so a retried registration only
+ * registers the device into the same domain again. Creating a second domain
+ * would fail, because the first one still reserves the device's requester ID.
+ *
+ * Members counts the device records that point at this record. A device on its
+ * own is the only member. The PCI functions of a group share one record
+ * (docs/iommu-patch-5d.md). When the last member is removed, a Created domain
+ * is destroyed in the kernel and the record is freed.
+ */
+typedef struct DmDmaDomain {
+    struct DmDmaDomain*   Next;
+    uuid_t                LowestDevice;
+    enum DmDmaDomainState State;
+    OSDmaDomainId_t       Id;
+    unsigned int          Members;
+} DmDmaDomain_t;
+
+/**
  * @brief Everything deviced remembers about one device's DMA for its whole lifetime.
  * This is the saved route, the kernel's attachment ID and the binding history.
- * A Ready route with a zero ID means registration can be retried using the saved
- * description. Changed blocks any new binding until the device is removed. If
- * the first registration fails, the kernel side is cancelled, so removal can
- * simply drop a record whose ID is still zero.
+ * A Ready route with a zero ID means registration failed. It can be retried
+ * using the saved description, and until then the device has no DMA.
+ * DmPublicationPrepareDma does not try again after a permanent error, and the
+ * record then stays like this. Changed blocks any new binding until the device
+ * is removed. If the first registration fails, the kernel side is cancelled, so
+ * removal can simply drop a record whose ID is still zero.
  *
- * DomainId is only used by a translated route. It names the DMA domain that
- * deviced created in the kernel for this device, and is zero while no domain
- * exists. The ID is saved as soon as the domain is created, so a retried
- * registration only registers the device into the same domain again. Creating
- * a second domain would fail, because the first one still reserves the
- * device's requester ID. The domain is destroyed when the device is removed.
+ * Domain is the domain record of a translated route. It is set when this record
+ * is created and stays set until the device is removed, also when the kernel
+ * refused the domain and the route became Unavailable. It is NULL for a direct
+ * route and for a device that never had a route.
  */
 typedef struct DmDmaAttachment {
     struct DmDmaAttachment* Next;
@@ -113,7 +158,7 @@ typedef struct DmDmaAttachment {
     enum DmDmaRouteState    RouteState;
     DmDmaDescription_t      Description;
     OSDmaAttachmentId_t     Id;
-    OSDmaDomainId_t         DomainId;
+    DmDmaDomain_t*          Domain;
     DmDmaHost_t*            Host;
     DmDmaBinding_t          Binding;
 } DmDmaAttachment_t;
@@ -128,6 +173,11 @@ enum DmDmaManagerState {
  * @brief All DMA state in the service, protected by g_dmDmaLock.
  * When the manager is Unavailable, all records and bus leases are kept until
  * they can be removed safely.
+ *
+ * Devices lists the record of every device that was registered here.
+ * DeviceCount counts only the ones with a DMA route, which are the ones that
+ * have a host record. It is at most DMA_MANAGER_MAX_ATTACHMENTS, the size of
+ * the kernel's table.
  */
 typedef struct DmDmaState {
     enum DmDmaManagerState ManagerState;
@@ -135,6 +185,7 @@ typedef struct DmDmaState {
     unsigned int           DeviceCount;
     DmDmaAttachment_t*     Devices;
     DmDmaHost_t*           Hosts;
+    DmDmaDomain_t*         Domains;
 } DmDmaState_t;
 
 extern struct usched_mtx g_dmDmaLock;
@@ -185,9 +236,12 @@ DmDmaRecoveryInitialize(
 /**
  * @brief Register a device's fixed DMA route with the kernel, once. If the error
  * is temporary, the saved route is kept so registration can be retried.
- * A translated route first gets a DMA domain of its own. When the kernel
- * refuses that domain with OS_ENOTSUPPORTED, OS_ENOENT, OS_ETIMEOUT or
- * OS_EBUSY, the device is kept without DMA and OS_EOK is returned.
+ * A translated route first gets a DMA domain, which the members of a PCI
+ * function group share. The first member that registers creates it for all of
+ * them. When the kernel refuses that domain with OS_ENOTSUPPORTED, OS_ENOENT,
+ * OS_ETIMEOUT or OS_EBUSY, every member is kept without DMA and OS_EOK is
+ * returned for each. A device with a route gets OS_EOVERFLOW and no record when
+ * DMA_MANAGER_MAX_ATTACHMENTS devices have one already.
  */
 __EXTERN oserr_t
 DmDmaRegisterDevice(
@@ -225,7 +279,7 @@ DmDmaGatherDomainWindows(
  * @brief One step of the DMA cleanup after the process of a device's driver
  * has ended (DmDeviceDriverLost). Reads the pending kernel events, which
  * releases the lease of a binding that went idle through the existing path
- * (DmDmaLeaseRelease, with the bus's ReleaseDma). When the device holds no
+ * (DmDmaLeaseRelease). When the device holds no
  * lease any more, the saved principal, request ID and result of the binding
  * are cleared, so DmDmaCheckAssignmentLocked accepts the next driver. Takes
  * g_dmDmaLock. The caller retries with a bound while OS_EBUSY is returned.
@@ -247,9 +301,9 @@ DmDmaForgetDriver(
 /**
  * @brief Remove the kernel's DMA state for a device once its removal has started.
  * On error the record is kept, so the removal can be tried again. The DMA
- * domain of a translated route is destroyed after its attachment is removed.
- * A failed destroy is logged and does not keep the record, so the domain then
- * stays in the kernel until reboot.
+ * domain of a translated route is destroyed after the attachment of its last
+ * member is removed. A failed destroy is logged and does not keep the record,
+ * so the domain then stays in the kernel until reboot.
  */
 __EXTERN oserr_t
 DmDmaRemoveDevice(
@@ -259,8 +313,8 @@ DmDmaRemoveDevice(
  * @brief Stop all DMA below a registered host, using the bus's own stop callback.
  * This takes a temporary request on the host, so it also works while the host is
  * being removed. If the bus has no stop callback, this returns OS_ENOTSUPPORTED.
- * Only the PCI bus can stop, and only a host that is one PCI function, by
- * turning its bus mastering off (__PciStopDma).
+ * Only the PCI bus can stop, by turning bus mastering off on the function that
+ * is the host and on the other members of its function group (__PciStopDma).
  */
 __EXTERN oserr_t
 DmDeviceStopDma(
@@ -317,11 +371,12 @@ DmDeviceDescribeDma(
  * @brief Prepares DMA for a device and hands back a lease that keeps it alive.
  *
  * A lease is a hold on the device entry that stops it from being removed while
- * a driver is using DMA. This takes a temporary request on the device so the
- * entry stays valid while PrepareDma runs without the registry lock, then
- * turns that request into a lease once PrepareDma succeeds. If device removal
- * starts during the call, ReleaseDma undoes the bus preparation and
- * *leaseOut stays NULL.
+ * a driver is using DMA. It also keeps the bus from stopping the device
+ * (DmDeviceDmaInUse). The lease is counted before PrepareDma runs, so a stop
+ * can never miss it. This also takes a temporary request on the device, which
+ * keeps the entry valid while PrepareDma runs without the registry lock. If
+ * PrepareDma fails, or device removal starts during the call, the lease is
+ * given back and *leaseOut stays NULL.
  *
  * Production callers hold the DMA lifecycle mutex from preparation until the
  * route has been checked, so assignment and recovery cannot change in between.
@@ -362,9 +417,10 @@ DmDmaLeaseGetDescription(
  * @brief Releases a DMA lease and clears the caller's pointer to NULL.
  *
  * Still works after device removal has started, so retiring a binding can
- * drop its lease and let a retried removal finish. Calls the bus ReleaseDma
- * callback (if set) before lowering the device's lease count and freeing
- * the lease. Callers must stop any running DMA and free DMA buffers first.
+ * drop its lease and let a retried removal finish. Lowers the device's lease
+ * count by one and frees the lease. Once the count is zero, the bus may stop
+ * the device and release its clocks and supplies. Callers must stop any running
+ * DMA and free DMA buffers first.
  *
  * @param lease Address of the caller's lease pointer. Passing NULL or a
  *              pointer to NULL does nothing. Do not release the same slot from

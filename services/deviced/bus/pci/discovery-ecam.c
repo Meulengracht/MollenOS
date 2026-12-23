@@ -49,6 +49,7 @@ PciDiscoverEcamHost(
         },
         .Base = base,
         .IoResourcePolicy = PciIoResourceMemory,
+        .DownLinkRead = PciHostDownLinkUnknown,
         .Firmware = firmwareHost
     };
 
@@ -62,8 +63,11 @@ PciDiscoverEcamHost(
     }
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
+    // An MCFG host on a PC. I/O BARs are processor ports there, and a request
+    // that no device answers reads as all ones.
     if (firmwareHost == NULL) {
         configuration.IoResourcePolicy = PciIoResourcePorts;
+        configuration.DownLinkRead = PciHostDownLinkReadsOnes;
     }
 #endif
     

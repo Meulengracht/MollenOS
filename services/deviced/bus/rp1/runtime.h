@@ -59,7 +59,7 @@ Rp1RuntimeStop(
  *
  * @param bus Attached bus, with the PCI lock and bus->Lock held in that order.
  * @return OS_EBUSY while a child has a request running, still owns a
- *         subscription, holds clocks, pin states or DMA references, or works
+ *         subscription, holds clocks, pin states or a DMA lease, or works
  *         as a controller that is in use. Otherwise OS_EOK.
  */
 __EXTERN oserr_t

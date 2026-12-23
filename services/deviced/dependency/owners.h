@@ -32,10 +32,10 @@
  * - Users: the number of tokens of an owner, a clock or a regulator that are
  *   not released yet. For an owner it also counts the reservations of
  *   acquires that are still running (see the locking rule below).
- * - Operation lock: the lock that one controller record or one list of
- *   regulators holds across one operation, its requests to drivers and its
- *   waits included. Only the operations of the same controller or the same
- *   regulator list wait for each other.
+ * - Operation lock: the lock that one controller record or one regulator
+ *   holds across one operation, its requests to drivers and its waits
+ *   included. Only the operations of the same controller or the same
+ *   regulator wait for each other.
  * - Prepared: the state of a device after DevicePrepare acquired every
  *   dependency of its plan. The device keeps its tokens until DeviceStop.
  * - Waiting: a device that is not given to a driver yet, because one of its
@@ -76,19 +76,25 @@
  * Users under the lock. An owner is unregistered only while Users is zero.
  *
  * Lock order, as the code takes the locks:
- * 1. The DMA lock (core/dma.c), then the lock of one bus, then the
- *    dependency lock. A device request holds the lock of its bus only for
- *    short sections. It holds the DMA
- *    lock only when it turns DMA on (bus mastering or the DeviceStart stage,
- *    see DmHandleIoctl). Such a request makes no controller request, but it
- *    may wait for its device to be idle and for the bus lock while it holds
- *    the DMA lock.
+ * 1. The DMA lock (core/dma.c), then the PCI critical section, then the lock
+ *    of one bus, then the dependency lock. The PCI critical section is only
+ *    taken by the PCI bus and around the RP1 code that the PCI bus calls. See
+ *    DmDmaBeginHostStart in core/dma.h for why the DMA lock comes first.
+ *    A device request holds the lock of its bus only for short sections. It
+ *    holds the DMA lock only when it turns DMA on (bus mastering or the
+ *    DeviceStart stage, see DmHandleIoctl). Such a request makes no controller
+ *    request, but it may wait for its device to be idle and for the bus lock
+ *    while it holds the DMA lock.
+ *    The device registry lock comes after the bus lock too: the removal of
+ *    the RP1 runtime asks DmDeviceDmaInUse with the PCI critical section and
+ *    the lock of the RP1 bus held. No bus lock is taken with the registry lock
+ *    held.
  * 2. A busy device (consumer/consumer.h) or the lock of one ACPI device,
- *    then the operation lock of a regulator list, then the operation lock of
+ *    then the operation lock of a regulator, then the operation lock of
  *    a controller record, then the dependency lock. No bus lock is held
  *    when an operation lock is taken. An operation of one controller never
- *    calls another controller, and an operation of a regulator list calls
- *    only GPIO controllers.
+ *    calls another controller, and an operation of a regulator calls only
+ *    GPIO controllers. No operation takes the locks of two regulators.
  * 3. Nothing is taken while the dependency lock is held, except the lock of
  *    the started drivers (core/drivers.c) for the driver lookup of a
  *    controller enable, and the device registry lock (g_dmDevicesLock in

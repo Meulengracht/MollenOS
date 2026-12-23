@@ -22,32 +22,26 @@
 #define __DEVICED_DEPENDENCY_OWNERS_REGULATOR_H__
 
 #include <firmware/tree/tree.h>
-#include <os/usched/mutex.h>
 
 struct DmRegulator;
 
 /**
  * @brief List of regulator owners registered for one firmware tree: the
- * regulators one bus registers together. The dependency lock protects the
- * list itself. OperationLock is held across one operation on any regulator
- * of the list, its GPIO requests and its delays included, and protects the
- * state each regulator keeps (regulator.c). A regulator that switches the
- * line of a GPIO controller takes that controller's operation lock for the
- * request, after this one. Next links the lists of all buses, so the GPIO
- * line request can tell the lines that a regulator drives
- * (DmRegulatorDrivesLine). The dependency lock protects it.
+ * regulators one bus registers together. Next links the lists of all buses,
+ * so the GPIO line request can tell the lines that a regulator drives
+ * (DmRegulatorDrivesLine). The dependency lock protects both members. The
+ * state of a regulator is protected by its own operation lock (regulator.c).
  */
 struct DmRegulatorList {
     struct DmRegulatorList* Next;
     struct DmRegulator*     Head;
-    struct usched_mtx       OperationLock;
 };
 
 /**
  * @brief Register a supply owner for every supported "regulator-fixed" and
  * "regulator-gpio" node in tree. An unsupported regulator is logged and gets
  * no owner. Takes the dependency lock itself once for each registration.
- * Sets up the list's operation lock, so call it once for a list.
+ * Links list into the lists of all buses, so call it once for a list.
  *
  * @param tree Firmware tree to scan.
  * @param list Receives the registered regulator owners.

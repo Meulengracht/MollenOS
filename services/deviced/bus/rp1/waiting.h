@@ -29,11 +29,7 @@ struct Rp1Child;
 
 /**
  * @brief Hand the waiting children of a bus to their drivers once nothing is
- * missing. Queues a job per child that enables driver binding, then sets the
- * child's Binding to Rp1ChildBindingAllowed. Binding cannot run here, because
- * the caller holds the bus lock and the dependency lock. Binding takes the
- * DMA and registry locks and may start the driver. A child whose job could
- * not be queued keeps waiting, and the next call tries again.
+ * missing, with DmConsumerWaitingRelease for each child.
  * Needs the dependency lock as well as the bus lock.
  *
  * @param bus Bus whose waiting children are checked.

@@ -18,8 +18,8 @@
  * on it: controller.c (enabling, disabling and ending a controller),
  * clock-owner.c (its clock owner), pins-owner.c (its pin-state owner),
  * switch-owner.c with reset-owner.c and power-domain-owner.c (its reset and
- * power domain owners), gpio.c (its GPIO lines) and firmware.c (its requests
- * to the platform firmware).
+ * power domain owners), gpio.c (its GPIO lines), i2c-owner.c (its I2C owner)
+ * and firmware.c (its requests to the platform firmware).
  *
  * Locking rule of a record:
  * - OperationLock is held across one operation on the controller: an owner
@@ -166,28 +166,6 @@ enum DmControllerState {
 };
 
 /**
- * @brief Record of a device that works as a GPIO controller, a clock
- * controller, a pin controller, a reset controller or the way to the
- * platform firmware, or any mix of them.
- * Next links every record of the machine (controller.c). Consumer is the
- * controller's device, whose record points back here while this one exists.
- * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
- * DmControllerWorking and only ever changes to DmControllerEnded.
- * AcpiPath is the namespace path of a device of the ACPI device bus, which
- * keys its record (DmControllerFindAcpi), and NULL for a Device Tree device.
- * The ACPI bus keeps the string for the lifetime of deviced.
- * GpioNode, PinsNode, Resets.Node and PowerDomains.Node are
- * FDT_CONTROLLER_NONE while their kind is not enabled. ClockNodeCount is zero
- * then.
- * GpioUsers counts the devices that use GPIO lines of the controller: a
- * prepared device whose plan names a line of it (the GPIO line owner of
- * gpio.c), a regulator, a connected
- * interrupt pin of the ACPI bus. CallsInFlight counts the requests to the driver that are out
- * and that no user covers (see the locking rule at the top of this file).
- * OperationLock is held across one operation on the controller.
- * The record stays at one address, because owner registrations point into it.
- */
-/**
  * @brief One applied or partially restored pin-state token of a controller.
  * AppliedCount tracks how many entries from State.Pins[0] are still applied
  * on the driver. A record with Users == 0 and AppliedCount != 0 is waiting
@@ -201,6 +179,30 @@ struct DmControllerPinState {
     struct FdtPinState           State;
 };
 
+/**
+ * @brief Record of a device that works as a GPIO controller, a clock
+ * controller, a pin controller, a reset controller, a power domain
+ * controller, an I2C controller or the way to the platform firmware, or any
+ * mix of them.
+ * Next links every record of the machine (controller.c). Consumer is the
+ * controller's device, whose record points back here while this one exists.
+ * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
+ * DmControllerWorking and only ever changes to DmControllerEnded.
+ * AcpiPath is the namespace path of a device of the ACPI device bus, which
+ * keys its record (DmControllerFindAcpi), and NULL for a Device Tree device.
+ * The ACPI bus keeps the string for the lifetime of deviced.
+ * GpioNode, PinsNode, I2cNode, Resets.Node and PowerDomains.Node are
+ * FDT_CONTROLLER_NONE while their kind is not enabled. ClockNodeCount is zero
+ * then. A device of the ACPI device bus has no nodes, so they stay
+ * FDT_CONTROLLER_NONE there, also with the GPIO or I2C kind enabled.
+ * GpioUsers counts the devices that use GPIO lines of the controller: a
+ * prepared device whose plan names a line of it (the GPIO line owner of
+ * gpio.c), a regulator, a connected
+ * interrupt pin of the ACPI bus. CallsInFlight counts the requests to the driver that are out
+ * and that no user covers (see the locking rule at the top of this file).
+ * OperationLock is held across one operation on the controller.
+ * The record stays at one address, because owner registrations point into it.
+ */
 struct DmController {
     struct DmController*          Next;
     struct DmDependencyConsumer*  Consumer;
@@ -214,6 +216,7 @@ struct DmController {
     uint32_t                      GpioNode;
     uint32_t                      GpioUsers;
     uint32_t                      PinsNode;
+    uint32_t                      I2cNode;
     struct DmControllerPinState*  PinStates;
     uint32_t                      ClockNodeCount;
     struct DmControllerClockNode  ClockNodes[DM_CONTROLLER_MAX_CLOCK_NODES];
@@ -321,6 +324,43 @@ DmGpioLinesUnregister(
  */
 __EXTERN uint32_t
 DmGpioLinesUsers(
+    _In_ const struct DmController* controller);
+
+/**
+ * @brief Register the I2C owner of a controller for nodes->I2cNode, the owner
+ * of the FdtPlatformI2c entries of dependency plans that name the node. Its
+ * Acquire and Release change no hardware and send no request to the driver.
+ * A device that is prepared counts as a user of the registration.
+ *
+ * @param controller Controller without a registered I2C node.
+ * @param nodes      Controller nodes found in the firmware tree.
+ * @return OS_EOK, or the registration error.
+ */
+__EXTERN oserr_t
+DmI2cRegister(
+    _In_ struct DmController*             controller,
+    _In_ const struct FdtControllerNodes* nodes);
+
+/**
+ * @brief Unregister the I2C owner of a controller. Refuses with OS_EBUSY while
+ * a device holds or reserves an entry of the node, and changes nothing then.
+ * Nothing happens for a controller without an I2C node, which includes every
+ * controller of the ACPI device bus.
+ *
+ * @param controller Controller whose I2C kind is being disabled or freed.
+ * @return OS_EOK, OS_EBUSY, or the unregistration error.
+ */
+__EXTERN oserr_t
+DmI2cUnregister(
+    _In_ struct DmController* controller);
+
+/**
+ * @brief The users of the I2C owner of a controller: the tokens of devices
+ * that are prepared and the reservations of prepares that are still running.
+ * Zero for a controller without an I2C node.
+ */
+__EXTERN uint32_t
+DmI2cUsers(
     _In_ const struct DmController* controller);
 
 /**

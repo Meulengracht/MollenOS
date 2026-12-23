@@ -84,6 +84,31 @@ DmDeviceGetDriver(
     _Out_ uuid_t*  driverHandle);
 
 /**
+ * @brief Tells whether a driver holds a DMA lease on a device. The lease count
+ * of the registry is the only count of DMA users, so a bus asks here before it
+ * stops a device or takes its clocks and supplies away.
+ *
+ * The count is raised before the bus is asked to prepare DMA, and goes down
+ * again when the bus refuses. So the answer may be nonzero for a moment for a
+ * DMA request that then fails. A stop that is refused for this reason has
+ * changed nothing, and the driver can send it again.
+ * Mark the device busy before the call when the answer decides about a stop.
+ * The bus refuses new DMA for a busy device, so a zero answer then stays true
+ * until the device is idle, apart from requests that fail.
+ *
+ * Takes the registry lock, so it must not be called with that lock held. The
+ * caller may hold a bus lock. The registry never takes a bus lock.
+ *
+ * @param deviceId The device to look up.
+ * @return Nonzero while the device has a lease. Zero without one, and for a
+ *         device that is not registered, because a device with a lease is
+ *         never removed.
+ */
+extern int
+DmDeviceDmaInUse(
+    _In_ uuid_t deviceId);
+
+/**
  * @brief Adds a description without request callbacks, optionally finding a driver.
  * This compatibility entry point selects the kind from the description length.
  * A bus description alone does not grant access to bus operations.
@@ -146,9 +171,16 @@ DmDeviceEnableDriverBinding(
  * 3. The DMA lease of the driver is released once the kernel's idle event has
  *    been read, and the saved binding is cleared (DmDmaForgetDriver).
  * 4. The bus undoes what it keeps for the driver (DriverLost in device-bus.h).
- * 5. The protocols, the driver and the principal of the device are cleared,
+ * 5. The clients of deviced get device_update with connected false, under the
+ *    registry lock.
+ * 6. The protocols, the driver and the principal of the device are cleared,
  *    under the DMA lock and the registry lock that DmDevicesRegister takes,
  *    and the device goes back to DmDeviceNoDriver.
+ * The event of step 5 says that DMA has ended, so it is only sent when the
+ * driver holds no lease after step 3. It is not sent for a USB device, whose
+ * controller may still write, or for a device without a protocol, which no
+ * client knows. A lease that is released after the wait of step 3 is not
+ * announced.
  * Steps 2 and 3 wait with a bound. When the bound of step 2 is reached, a
  * request of the ended driver may still run a bus callback, so the cleanup
  * stops there: the device stays DmDeviceDriverEnded with its driver, its

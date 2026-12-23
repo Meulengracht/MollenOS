@@ -24,42 +24,12 @@
 
 #include <bus/rp1/bus.h>
 #include <bus/rp1/child.h>
-#include <bus/rp1/waiting.h>
 #include <bus/pci/device.h>
 #include <core/publication.h>
 #include <ddk/devices/platform.h>
 #include <ddk/utils.h>
 #include <dependency/consumer/consumer.h>
-#include <dependency/owners.h>
 #include <string.h>
-
-// Decides under the bus lock whether the child waits for a dependency owner
-// before it goes to a driver, and marks it. Returns 1 when it waits. The mark
-// is set before publication, so a controller enable from then on sees it and
-// releases the child (waiting.c). A child that waits is named in a NOTICE
-// line with the first thing it waits for. On the bundled trees these are
-// the children that name a clock or a pin state of the rp1 driver's blocks,
-// and they are all released once it has enabled them.
-static int
-__Rp1PublishMarkWaiting(
-    _InOut_ struct Rp1Child* child)
-{
-    int waiting;
-
-    usched_mtx_lock(&child->Bus->Lock);
-    child->Binding = Rp1ChildBindingAllowed;
-
-    // A child waits while a dependency of its plan has no owner. The check
-    // asks the owners, which the dependency lock protects.
-    DmDependencyLock();
-    if (DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNotice)) {
-        child->Binding = Rp1ChildBindingWaiting;
-    }
-    DmDependencyUnlock();
-    waiting = child->Binding == Rp1ChildBindingWaiting;
-    usched_mtx_unlock(&child->Bus->Lock);
-    return waiting;
-}
 
 // Lets the group bind a waiting child whose owner registered between the
 // check and the publication. That release skipped this child, which had no
@@ -69,13 +39,9 @@ __Rp1PublishLateBinding(
     _InOut_ struct DmPublicationGroup* group,
     _In_    struct Rp1Child*           child)
 {
-    int     waiting;
     oserr_t status;
 
-    usched_mtx_lock(&child->Bus->Lock);
-    waiting = child->Binding == Rp1ChildBindingWaiting;
-    usched_mtx_unlock(&child->Bus->Lock);
-    if (waiting) {
+    if (DmConsumerIsWaiting(&child->Consumer, &child->Bus->Lock)) {
         return OS_EOK;
     }
 
@@ -143,7 +109,13 @@ __Rp1PublishChild(
     registration.Description = &device.Base;
     registration.Bus.Operations = &g_rp1ChildBusOperations;
     registration.Bus.Context = child;
-    waiting = __Rp1PublishMarkWaiting(child);
+
+    // The mark is set before publication, so a controller enable from then on
+    // sees it and releases the child (waiting.c). A child that waits is named
+    // in a NOTICE line with the first thing it waits for. On the bundled trees
+    // these are the children that name a clock or a pin state of the rp1
+    // driver's blocks, and they are all released once it has enabled them.
+    waiting = DmConsumerWaitingMark(&child->Consumer, &child->Bus->Lock, DmWaitingLogNotice);
 
     status = DmPublicationAddCopy(group, &registration, firmware->Name, !waiting, &child->DeviceId);
     if (status != OS_EOK) {

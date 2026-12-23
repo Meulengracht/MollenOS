@@ -27,9 +27,9 @@
 #include <bus/rp1/runtime.h>
 #include <bus/rp1/waiting.h>
 #include <bus/pci/device.h>
+#include <bus/pci/dma.h>
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/host.h>
-#include <core/dma.h>
 #include <ddk/utils.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
@@ -334,6 +334,116 @@ Rp1BusDestroy(
     return OS_EOK;
 }
 
+// Removes one child that is not published yet and frees it. A child holds only
+// its dependency plan at this point. The bus lock keeps a release pass of
+// waiting.c, which walks the list, away from the change.
+static void
+__Rp1RemoveChild(
+    _InOut_ struct Rp1Bus*    bus,
+    _InOut_ struct Rp1Child** link)
+{
+    struct Rp1Child* child = *link;
+
+    usched_mtx_lock(&bus->Lock);
+    *link = child->Next;
+    bus->ChildCount--;
+    usched_mtx_unlock(&bus->Lock);
+
+    DmConsumerPlanFree(&child->Consumer);
+    free(child);
+}
+
+// Checks one child against the other children and the DMA of the PCI host.
+// sourceUses holds how many interrupts of the bus name each source, with one
+// entry for each of the FDT_RP1_INTERRUPT_COUNT sources of the RP1. Returns
+// nonzero when the child can be published, or logs the reason and returns zero.
+static int
+__Rp1ChildIsUsable(
+    _In_     const struct Rp1Bus*   bus,
+    _In_     const struct Rp1Child* child,
+    _In_     const unsigned int*    sourceUses,
+    _In_Opt_ const FdtDmaMap_t*     hostMap)
+{
+    FdtDmaMap_t map = { 0 };
+    oserr_t     status;
+
+    for (uint32_t i = 0; i < child->Firmware.InterruptCount; i++) {
+        uint32_t source = child->Firmware.Interrupts[i].Number;
+
+        if (source >= FDT_RP1_INTERRUPT_COUNT) {
+            ERROR("__Rp1ChildIsUsable: child %s (%u) is left out, the RP1 has no interrupt source %u",
+                  child->Firmware.Name, child->Firmware.NodeOffset, source);
+            return 0;
+        }
+        if (sourceUses[source] > 1) {
+            ERROR("__Rp1ChildIsUsable: child %s (%u) is left out, its interrupt source %u is named more than once",
+                  child->Firmware.Name, child->Firmware.NodeOffset, source);
+            return 0;
+        }
+    }
+
+    if (hostMap == NULL) {
+        return 1;
+    }
+
+    // The map is never empty after OS_EOK. FdtDmaCompose answers OS_ENOENT for
+    // an empty one.
+    status = FdtComposeRp1Dma(bus->Host, child->Firmware.NodeOffset, hostMap, &map);
+    if (status != OS_EOK || map.Count == 0) {
+        ERROR("__Rp1ChildIsUsable: child %s (%u) is left out, it has no usable DMA path (%u, %u ranges)",
+              child->Firmware.Name, child->Firmware.NodeOffset, status, map.Count);
+        return 0;
+    }
+    return 1;
+}
+
+// Leaves out the children that cannot share the RP1 with the others, before
+// any child is published:
+// - Children that name the same interrupt source. A source has one handler and
+//   one trigger type in the RP1, and nothing says which child it belongs to.
+//   So every child that names it is left out, and the source stays masked.
+// - A child that names a source the RP1 does not have.
+// - A child whose DMA path through the RP1 does not resolve.
+// A missing DMA description of the PCI host is no fault of a child. The DMA
+// paths are not checked then, and Rp1RuntimeStart refuses the whole bus.
+static void
+__Rp1LeaveOutChildren(
+    _InOut_ struct Rp1Bus* bus)
+{
+    unsigned int             sourceUses[FDT_RP1_INTERRUPT_COUNT] = { 0 };
+    struct PciDmaDescription hostDma;
+    struct Rp1Child**        link;
+    struct Rp1Child*         child;
+    oserr_t                  status;
+
+    // A number that is too high is not counted. __Rp1ChildIsUsable leaves its
+    // child out.
+    for (child = bus->Children; child != NULL; child = child->Next) {
+        for (uint32_t i = 0; i < child->Firmware.InterruptCount; i++) {
+            uint32_t source = child->Firmware.Interrupts[i].Number;
+
+            if (source < FDT_RP1_INTERRUPT_COUNT) {
+                sourceUses[source]++;
+            }
+        }
+    }
+
+    status = PciHostGetDmaDescription(bus->Parent->Host, &hostDma);
+    if (status != OS_EOK) {
+        WARNING("__Rp1LeaveOutChildren: bus %p host DMA is unavailable, no DMA path is checked (%u)",
+                bus, status);
+    }
+
+    link = &bus->Children;
+    while (*link != NULL) {
+        if (__Rp1ChildIsUsable(bus, *link, sourceUses, status == OS_EOK ? &hostDma.Map : NULL)) {
+            link = &(*link)->Next;
+        } else {
+            __Rp1RemoveChild(bus, link);
+        }
+    }
+}
+
 static int
 __Rp1Match(
     _In_ const struct PciDevice* device)
@@ -395,7 +505,9 @@ __Rp1Attach(
     // a permanent reference here would prevent the PCI device from being destroyed.
     bus->Parent = device;
     *attachmentOut = bus;
-    
+
+    __Rp1LeaveOutChildren(bus);
+
     for (child = bus->Children; child != NULL; child = child->Next) {
         TRACE("RP1 %u:%u:%u.%u child %s (%s), %u registers, %u local interrupts; activation pending MSI/DMA",
             identification->Segment, device->Bus, device->Slot, device->Function,
@@ -444,16 +556,10 @@ __Rp1PrepareHardware(
     struct Rp1Bus* bus = attachment;
     oserr_t        status;
 
-    // Publishing registers the whole host before we get here. The same check
-    // also covers startup retries that run later, after a recovery event. The
-    // DMA host of the children is the RP1 function (__Rp1BusDescribeDma).
-    status = DmDmaBeginHostStart(bus->Parent->DeviceId);
-    if (status != OS_EOK) {
-        WARNING("__Rp1PrepareHardware: host DMA admission failed: %u", status);
-        __DmStartupFromStatus(status, result);
-        return;
-    }
-
+    // The PCI code holds the lock of the DMA service and the PCI critical
+    // section here (PrepareHardware in function-handlers.h). The DMA service
+    // has allowed the RP1 function, the DMA host of the children
+    // (__Rp1BusDescribeDma), to start, on every startup retry as well.
     usched_mtx_lock(&bus->Lock);
     status = Rp1RuntimeStart(bus);
     __DmStartupFromStatus(status, result);
@@ -466,7 +572,6 @@ __Rp1PrepareHardware(
         }
     }
     usched_mtx_unlock(&bus->Lock);
-    DmDmaEndHostStart();
 }
 
 static oserr_t

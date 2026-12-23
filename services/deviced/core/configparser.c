@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Device Manager - Driver Configuration
- * Parses driver matching data, resources and capabilities from YAML.
+ * Parses driver matching data and capabilities from YAML.
  */
 
 //#define __TRACE
@@ -34,8 +34,8 @@
  * Driver configuration format, as the parser below accepts it. The file has
  * one top-level key, "driver", and every other key sits directly under it.
  * Each key may appear in any order. Numbers are read with strtol, so 0x
- * prefixes work. A class, subclass, vendor, product or resource number that
- * does not parse in full is kept as converted, with a warning.
+ * prefixes work. A class, subclass, vendor or product number that does not
+ * parse in full is kept as converted, with a warning.
  *
  * driver:
  *   capabilities:            # names known to CapabilityParse
@@ -48,7 +48,8 @@
  *   acpi-ids:                # ACPI _HID and _CID strings, at least one
  *     - PNP0303
  *
- *   type:                    # one mapping per field
+ *   type:                    # one mapping per field, never two in one,
+ *                            # and each field may be given once
  *     - class: 0
  *     - subclass: 0
  *
@@ -56,11 +57,6 @@
  *     - 0x8086:
  *       - 0x1234
  *       - 0x5678
- *
- *   resources:               # parsed and kept, nothing reads them yet
- *     - type: 1
- *       base: 0x70
- *       length: 2
  *
  *   controller-compatibles:
  *     - raspberrypi,firmware-gpio
@@ -75,22 +71,21 @@
  *     - address: 0xB220000
  *       length: 0x2000
  *
- * "compatibles", "acpi-ids", "controller-compatibles" and "clock-routes" may
- * each appear once, and the three lists of names must not be empty. An ACPI ID
- * is 1 to ACPI_DEVICE_MAX_ID - 1 visible ASCII characters (a _HID is 7 or 8,
- * a _CID string can be longer), compared with case, and may appear once in
- * the list. The two controller
- * keys are used only when the driver enables its device as a GPIO or clock
- * controller. A clock route needs all three keys exactly once, and its numbers
- * must parse in full. At most DRIVER_MAX_CONTROLLER_COMPATIBLES controller
- * compatibles and DRIVER_MAX_CLOCK_ROUTES routes are accepted.
- * "register-windows" may appear once and must not be empty. A window needs
- * "address" and "length" exactly once, both must parse in full, the length
- * must not be 0 and the window must not run past the end of the address
- * space. At most DRIVER_MAX_REGISTER_WINDOWS windows are accepted. deviced
- * registers them for the driver's device (stage N4 of
- * docs/acpi-input-design.md). Only the ACPI device bus does that, so the
- * key needs "acpi-ids".
+ * Every key of the driver mapping may appear once. "compatibles", "acpi-ids"
+ * and "controller-compatibles" must not be empty. An ACPI ID is 1 to
+ * ACPI_DEVICE_MAX_ID - 1 visible ASCII characters (a _HID is 7 or 8, a _CID
+ * string can be longer), compared with case, and may appear once in the list.
+ * The two controller keys are used only when the driver enables its device as
+ * a GPIO or clock controller. A clock route needs all three keys exactly once,
+ * and its numbers must parse in full. At most
+ * DRIVER_MAX_CONTROLLER_COMPATIBLES controller compatibles and
+ * DRIVER_MAX_CLOCK_ROUTES routes are accepted. "register-windows" must not be
+ * empty. A window needs "address" and "length" exactly once, both must parse
+ * in full, the length must not be 0 and the window must not run past the end
+ * of the address space. At most DRIVER_MAX_REGISTER_WINDOWS windows are
+ * accepted. deviced registers them for the driver's device (stage N4 of
+ * docs/acpi-input-design.md). Only the ACPI device bus does that, so the key
+ * needs "acpi-ids".
  */
 enum state {
     STATE_START,    // Before the stream starts.
@@ -98,22 +93,16 @@ enum state {
     STATE_DOCUMENT, // Before or after the top-level mapping.
     STATE_SECTION,  // Top-level mapping keys.
 
-    STATE_DRIVER,          // Before or after the driver mapping.
-    STATE_DRIVERKEY,       // Keys within the driver mapping.
-    STATE_DRIVERTYPE,      // Sequence of class and subclass mappings.
-    STATE_DRIVERVENDORS,   // Sequence of vendor mappings.
-    STATE_DRIVERRESOURCES, // Sequence of resource mappings.
+    STATE_DRIVER,        // Before or after the driver mapping.
+    STATE_DRIVERKEY,     // Keys within the driver mapping.
+    STATE_DRIVERTYPE,    // Sequence of class and subclass mappings.
+    STATE_DRIVERVENDORS, // Sequence of vendor mappings.
 
     STATE_TYPECLASS,       // Class value and its mapping end.
     STATE_TYPESUBCLASS,    // Subclass value and its mapping end.
 
     STATE_VENDOR,          // Vendor ID and product sequence boundaries.
     STATE_VENDORPRODUCT,   // Product IDs for the current vendor.
-
-    STATE_RESOURCE,       // Keys within a resource mapping.
-    STATE_RESOURCETYPE,   // Resource type value.
-    STATE_RESOURCEBASE,   // Resource base address value.
-    STATE_RESOURCELENGTH, // Resource length value.
 
     STATE_CONTROLLERCOMPATIBLES_LIST, // Start of the controller compatibles sequence.
     STATE_CONTROLLERCOMPATIBLES,      // Controller compatible strings.
@@ -141,16 +130,24 @@ enum state {
     STATE_STOP
 };
 
+// Fields of the "type" list, recorded in __ParserState.TypeKeys.
+#define __TYPE_KEY_CLASS    0x1U
+#define __TYPE_KEY_SUBCLASS 0x2U
+
 // Keys of one clock route, recorded in __ParserState.RouteKeys.
 #define __ROUTE_KEY_COMPATIBLE       0x1U
 #define __ROUTE_KEY_CLOCK            0x2U
 #define __ROUTE_KEY_CONTROLLER_CLOCK 0x4U
 #define __ROUTE_KEYS_ALL             (__ROUTE_KEY_COMPATIBLE | __ROUTE_KEY_CLOCK | __ROUTE_KEY_CONTROLLER_CLOCK)
 
-// Controller keys of the driver mapping, recorded in __ParserState.ControllerKeys.
-#define __CONTROLLER_KEY_COMPATIBLES  0x1U
-#define __CONTROLLER_KEY_CLOCK_ROUTES 0x2U
-#define __CONTROLLER_KEY_WINDOWS      0x4U
+// Keys of the driver mapping that may appear once, recorded in
+// __ParserState.SingleKeys.
+#define __SINGLE_KEY_CONTROLLER_COMPATIBLES 0x1U
+#define __SINGLE_KEY_CLOCK_ROUTES           0x2U
+#define __SINGLE_KEY_WINDOWS                0x4U
+#define __SINGLE_KEY_TYPE                   0x8U
+#define __SINGLE_KEY_CAPABILITIES           0x10U
+#define __SINGLE_KEY_VENDORS                0x20U
 
 // Keys of one register window, recorded in __ParserState.WindowKeys.
 #define __WINDOW_KEY_ADDRESS 0x1U
@@ -159,22 +156,27 @@ enum state {
 
 /**
  * @brief YAML parsing position and the configuration being assembled.
- * Vendor and Resource point to entries under construction. Completed entries
- * are added to Driver's lists when their YAML mappings end. A clock route is
- * built in Driver.ClockRoutes[Driver.ClockRouteCount], and the count grows
- * when its mapping ends. RouteKeys holds the __ROUTE_KEY_* bits of the keys
- * the route under construction has, and WindowKeys the __WINDOW_KEY_* bits
- * of the register window under construction, which is built the same way. ControllerKeys holds the __CONTROLLER_KEY_*
- * bits of the controller keys seen, so a second one is refused.
+ * Vendor points to the vendor under construction. It is added to Driver's list
+ * when its YAML mapping ends. TypeValues counts the values that the current
+ * mapping of the "type" list has given, so a second field is refused. TypeKeys
+ * holds the __TYPE_KEY_* bits of the fields the list has given, so a repeated
+ * field is refused. A clock route is built in
+ * Driver.ClockRoutes[Driver.ClockRouteCount], and the count grows when its
+ * mapping ends. RouteKeys holds the __ROUTE_KEY_* bits of the
+ * keys the route under construction has, and WindowKeys the __WINDOW_KEY_* bits
+ * of the register window under construction, which is built the same way.
+ * SingleKeys holds the __SINGLE_KEY_* bits of the keys seen that may appear
+ * once, so a second one is refused.
  */
 struct __ParserState {
     enum state                 State;
     struct DriverConfiguration Driver;
     struct DriverVendor*       Vendor;
-    struct DriverResource*     Resource;
+    uint32_t                   TypeValues;
+    uint32_t                   TypeKeys;
     uint32_t                   RouteKeys;
     uint32_t                   WindowKeys;
-    uint32_t                   ControllerKeys;
+    uint32_t                   SingleKeys;
 };
 
 static oserr_t
@@ -383,8 +385,8 @@ __ConsumeFraming(
     }
 }
 
-// A key of the driver mapping selects the state of its value. A list that
-// may appear once is refused the second time.
+// A key of the driver mapping selects the state of its value. Each key may
+// appear once and is refused the second time.
 static int
 __ConsumeDriverKey(
     _InOut_ struct __ParserState* s,
@@ -396,6 +398,11 @@ __ConsumeDriverKey(
         case YAML_SCALAR_EVENT:
             value = (char*)event->data.scalar.value;
             if (strcmp(value, "capabilities") == 0) {
+                if (s->SingleKeys & __SINGLE_KEY_CAPABILITIES) {
+                    ERROR("__ConsumeDriverKey: duplicate capabilities list");
+                    return -1;
+                }
+                s->SingleKeys |= __SINGLE_KEY_CAPABILITIES;
                 s->State = STATE_CAPABILITIES_LIST;
             } else if (strcmp(value, "compatibles") == 0) {
                 if (s->Driver.Compatibles.count != 0) {
@@ -410,31 +417,39 @@ __ConsumeDriverKey(
                 }
                 s->State = STATE_ACPIIDS_LIST;
             } else if (strcmp(value, "type") == 0) {
+                if (s->SingleKeys & __SINGLE_KEY_TYPE) {
+                    ERROR("__ConsumeDriverKey: duplicate type list");
+                    return -1;
+                }
+                s->SingleKeys |= __SINGLE_KEY_TYPE;
                 s->State = STATE_DRIVERTYPE;
             } else if (strcmp(value, "vendors") == 0) {
+                if (s->SingleKeys & __SINGLE_KEY_VENDORS) {
+                    ERROR("__ConsumeDriverKey: duplicate vendors list");
+                    return -1;
+                }
+                s->SingleKeys |= __SINGLE_KEY_VENDORS;
                 s->State = STATE_DRIVERVENDORS;
-            } else if (strcmp(value, "resources") == 0) {
-                s->State = STATE_DRIVERRESOURCES;
             } else if (strcmp(value, "controller-compatibles") == 0) {
-                if (s->ControllerKeys & __CONTROLLER_KEY_COMPATIBLES) {
+                if (s->SingleKeys & __SINGLE_KEY_CONTROLLER_COMPATIBLES) {
                     ERROR("__ConsumeDriverKey: duplicate controller-compatibles list");
                     return -1;
                 }
-                s->ControllerKeys |= __CONTROLLER_KEY_COMPATIBLES;
+                s->SingleKeys |= __SINGLE_KEY_CONTROLLER_COMPATIBLES;
                 s->State = STATE_CONTROLLERCOMPATIBLES_LIST;
             } else if (strcmp(value, "clock-routes") == 0) {
-                if (s->ControllerKeys & __CONTROLLER_KEY_CLOCK_ROUTES) {
+                if (s->SingleKeys & __SINGLE_KEY_CLOCK_ROUTES) {
                     ERROR("__ConsumeDriverKey: duplicate clock-routes list");
                     return -1;
                 }
-                s->ControllerKeys |= __CONTROLLER_KEY_CLOCK_ROUTES;
+                s->SingleKeys |= __SINGLE_KEY_CLOCK_ROUTES;
                 s->State = STATE_CLOCKROUTES;
             } else if (strcmp(value, "register-windows") == 0) {
-                if (s->ControllerKeys & __CONTROLLER_KEY_WINDOWS) {
+                if (s->SingleKeys & __SINGLE_KEY_WINDOWS) {
                     ERROR("__ConsumeDriverKey: duplicate register-windows list");
                     return -1;
                 }
-                s->ControllerKeys |= __CONTROLLER_KEY_WINDOWS;
+                s->SingleKeys |= __SINGLE_KEY_WINDOWS;
                 s->State = STATE_WINDOWS;
             } else {
                 ERROR("__ConsumeDriverKey: unexpected key: %s", value);
@@ -449,15 +464,17 @@ __ConsumeDriverKey(
     }
 }
 
-// The "type" list: one mapping per class or subclass field. A value that does
-// not parse in full is kept as converted, with a warning.
+// The "type" list: one mapping per class or subclass field. A mapping with a
+// second field and a field that the list has given before are refused. A value
+// that does not parse in full is kept as converted, with a warning.
 static int
 __ConsumeType(
     _InOut_ struct __ParserState* s,
     _In_    const yaml_event_t*   event)
 {
-    char* value;
-    char* end;
+    char*    value;
+    char*    end;
+    uint32_t key;
 
     if (s->State == STATE_DRIVERTYPE) {
         switch (event->type) {
@@ -473,13 +490,22 @@ __ConsumeType(
             case YAML_SCALAR_EVENT:
                 value = (char*)event->data.scalar.value;
                 if (strcmp(value, "class") == 0) {
+                    key = __TYPE_KEY_CLASS;
                     s->State = STATE_TYPECLASS;
                 } else if (strcmp(value, "subclass") == 0) {
+                    key = __TYPE_KEY_SUBCLASS;
                     s->State = STATE_TYPESUBCLASS;
                 } else {
                     ERROR("__ConsumeType: unexpected key: %s", value);
                     return -1;
                 }
+                if (s->TypeKeys & key) {
+                    ERROR("__ConsumeType: type mapping at line %zu repeats a field (%s), each field may be given "
+                          "once", event->start_mark.line + 1, value);
+                    return -1;
+                }
+                s->TypeKeys |= key;
+                s->TypeValues = 0;
                 return 0;
             default:
                 return __UnexpectedEvent(s, event);
@@ -490,6 +516,15 @@ __ConsumeType(
     switch (event->type) {
         case YAML_SCALAR_EVENT:
             value = (char*)event->data.scalar.value;
+
+            // The first scalar is the value of the field. Another one is the
+            // key of a second field in the same mapping.
+            if (s->TypeValues != 0) {
+                ERROR("__ConsumeType: type mapping at line %zu has a second field (%s), each field needs its "
+                      "own mapping", event->start_mark.line + 1, value);
+                return -1;
+            }
+            s->TypeValues++;
             if (s->State == STATE_TYPECLASS) {
                 s->Driver.Class = (uint32_t)strtol(value, &end, 0);
                 if (end == value || *end != '\0') {
@@ -621,99 +656,6 @@ __ConsumeVendors(
                 default:
                     return __UnexpectedEvent(s, event);
             }
-    }
-}
-
-// The "resources" list: one mapping per resource with type, base and length.
-// A resource joins the configuration when its mapping ends. Nothing reads
-// the parsed resources today.
-static int
-__ConsumeResources(
-    _InOut_ struct __ParserState* s,
-    _In_    const yaml_event_t*   event)
-{
-    char* value;
-    char* end;
-
-    switch (s->State) {
-        case STATE_DRIVERRESOURCES:
-            switch (event->type) {
-                case YAML_SEQUENCE_START_EVENT:
-                    return 0;
-
-                case YAML_MAPPING_START_EVENT:
-                    // Keep the entry separate until its mapping has been parsed.
-                    s->Resource = malloc(sizeof(struct DriverResource));
-                    if (!s->Resource) {
-                        ERROR("__ConsumeResources: failed to allocate resource at line %zu, column %zu (%u)",
-                              event->start_mark.line + 1, event->start_mark.column + 1, OS_EOOM);
-                        return -1;
-                    }
-                    memset(s->Resource, 0, sizeof(struct DriverResource));
-                    ELEMENT_INIT(&s->Resource->ListHeader, 0, s->Resource);
-                    s->State = STATE_RESOURCE;
-                    return 0;
-
-                case YAML_SEQUENCE_END_EVENT:
-                    s->State = STATE_DRIVERKEY;
-                    return 0;
-
-                default:
-                    return __UnexpectedEvent(s, event);
-            }
-
-        case STATE_RESOURCE:
-            switch (event->type) {
-                case YAML_MAPPING_END_EVENT:
-                    // The completed resource now belongs to the configuration.
-                    list_append(&s->Driver.Resources, &s->Resource->ListHeader);
-                    s->Resource = NULL;
-                    s->State = STATE_DRIVERRESOURCES;
-                    return 0;
-
-                case YAML_SCALAR_EVENT:
-                    value = (char*)event->data.scalar.value;
-                    if (strcmp(value, "type") == 0) {
-                        s->State = STATE_RESOURCETYPE;
-                    } else if (strcmp(value, "base") == 0) {
-                        s->State = STATE_RESOURCEBASE;
-                    } else if (strcmp(value, "length") == 0) {
-                        s->State = STATE_RESOURCELENGTH;
-                    } else {
-                        ERROR("__ConsumeResources: unexpected key: %s", value);
-                        return -1;
-                    }
-                    return 0;
-
-                default:
-                    return __UnexpectedEvent(s, event);
-            }
-
-        default:
-            // STATE_RESOURCETYPE, STATE_RESOURCEBASE or STATE_RESOURCELENGTH.
-            if (event->type != YAML_SCALAR_EVENT) {
-                return __UnexpectedEvent(s, event);
-            }
-
-            value = (char*)event->data.scalar.value;
-            if (s->State == STATE_RESOURCETYPE) {
-                s->Resource->Type = (int)strtol(value, &end, 0);
-                if (end == value || *end != '\0') {
-                    WARNING("__ConsumeResources: invalid resource type %s; keeping conversion result", value);
-                }
-            } else if (s->State == STATE_RESOURCEBASE) {
-                s->Resource->Base = (uintptr_t)strtoll(value, &end, 0);
-                if (end == value || *end != '\0') {
-                    WARNING("__ConsumeResources: invalid resource base %s; keeping conversion result", value);
-                }
-            } else {
-                s->Resource->Length = (size_t)strtoll(value, &end, 0);
-                if (end == value || *end != '\0') {
-                    WARNING("__ConsumeResources: invalid resource length %s; keeping conversion result", value);
-                }
-            }
-            s->State = STATE_RESOURCE;
-            return 0;
     }
 }
 
@@ -1207,13 +1149,6 @@ __ConsumeEvent(
         case STATE_VENDORPRODUCT:
             return __ConsumeVendors(s, event);
 
-        case STATE_DRIVERRESOURCES:
-        case STATE_RESOURCE:
-        case STATE_RESOURCETYPE:
-        case STATE_RESOURCEBASE:
-        case STATE_RESOURCELENGTH:
-            return __ConsumeResources(s, event);
-
         case STATE_CONTROLLERCOMPATIBLES_LIST:
         case STATE_CONTROLLERCOMPATIBLES:
             return __ConsumeControllerCompatibles(s, event);
@@ -1271,17 +1206,6 @@ __CleanupVendor(
 }
 
 static void
-__CleanupResource(
-    _In_ element_t* item,
-    _In_ void*      context)
-{
-    struct DriverResource* resource = item->value;
-
-    _CRT_UNUSED(context);
-    free(resource);
-}
-
-static void
 __CleanupCompatible(
     _In_ element_t* item,
     _In_ void*      context)
@@ -1300,11 +1224,10 @@ __CleanupDriverConfiguration(
     list_clear(&driverConfig->Compatibles, __CleanupCompatible, NULL);
     list_clear(&driverConfig->AcpiIds, __CleanupCompatible, NULL);
     list_clear(&driverConfig->Vendors, __CleanupVendor, NULL);
-    list_clear(&driverConfig->Resources, __CleanupResource, NULL);
 }
 
 // Frees everything a failed parse has built: the finished lists, and the
-// vendor or resource whose mapping had not ended yet.
+// vendor whose mapping had not ended yet.
 static void
 __CleanupParserState(
     _InOut_ struct __ParserState* state)
@@ -1313,10 +1236,6 @@ __CleanupParserState(
     if (state->Vendor != NULL) {
         __CleanupVendor(&state->Vendor->ListHeader, NULL);
         state->Vendor = NULL;
-    }
-    if (state->Resource != NULL) {
-        __CleanupResource(&state->Resource->ListHeader, NULL);
-        state->Resource = NULL;
     }
 }
 
@@ -1342,7 +1261,6 @@ DmDriverConfigParseYaml(
     list_construct(&state.Driver.Vendors);
     list_construct(&state.Driver.Compatibles);
     list_construct(&state.Driver.AcpiIds);
-    list_construct(&state.Driver.Resources);
 
     status = yaml_parser_initialize(&parser);
     if (!status) {

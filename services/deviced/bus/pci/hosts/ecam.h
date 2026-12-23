@@ -30,13 +30,15 @@ struct FdtPciHost;
 /**
  * @brief Identifies an ECAM host, its configuration space, and I/O resource policy.
  * Base is the physical address of Identification.BusStart. Each bus uses 1 MiB
- * of configuration space. Firmware is optional. If supplied, the data it
+ * of configuration space. DownLinkRead says what a read across a link that is
+ * down returns on this host. Firmware is optional. If supplied, the data it
  * references must stay mapped until host registration takes its own reference.
  */
 struct PciEcamHostConfiguration {
     struct PciHostIdentification Identification;
     uint64_t                     Base;
     enum PciIoResourcePolicy     IoResourcePolicy;
+    enum PciHostDownLinkRead     DownLinkRead;
     const struct FdtPciHost*     Firmware;
 };
 

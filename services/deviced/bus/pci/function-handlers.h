@@ -108,6 +108,13 @@ struct PciFunctionHandler {
      * Called again on publication retries, including after successful binding.
      * An already prepared attachment must leave active resources unchanged.
      *
+     * The caller holds the DMA lock (core/dma.h), taken before the PCI lock,
+     * and the DMA service has allowed the function to start as a DMA host
+     * (DmDmaBeginHostStart). So the function must be the DMA host that the
+     * devices behind it name in their DMA descriptions. When the DMA service
+     * refuses, the callback is not called and startup gets the error. The
+     * callback must not call the DMA service. It may take its own bus lock.
+     *
      * @param attachment The attachment whose children need shared resources.
      * @param result Caller-provided storage. Complete when ready for binding,
      *               retry for unfinished setup or cleanup, or failed for

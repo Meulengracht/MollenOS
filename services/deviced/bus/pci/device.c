@@ -66,6 +66,21 @@ __PciSetBusControl(
         return OS_ENOTSUPPORTED;
     }
 
+    // A BAR without an address must never answer, so decoding of its kind stays
+    // off for the function. The driver can still use the other kind.
+    if ((request->Flags & DEVICEMANAGER_IOCTL_MMIO_ENABLE) &&
+        PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {
+        WARNING("__PciSetBusControl: memory decoding refused for %u:%u:%u.%u, a memory BAR has no address",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return OS_ENOTSUPPORTED;
+    }
+    if ((request->Flags & DEVICEMANAGER_IOCTL_IO_ENABLE) &&
+        PciFunctionHasUnplacedBar(device->Resources.Bars, 1)) {
+        WARNING("__PciSetBusControl: I/O decoding refused for %u:%u:%u.%u, an I/O BAR has no address",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        return OS_ENOTSUPPORTED;
+    }
+
     // Preserve command bits that this request does not control.
     settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
 
@@ -317,8 +332,9 @@ __PciInterruptQuery(
     }
 
     // The capability can exist while its table is inaccessible. Check the
-    // BAR mapping before advertising MSI-X support.
-    if (capabilities.MsixOffset != 0) {
+    // BAR mapping before advertising MSI-X support. A reservation turns
+    // memory decoding on, so a function that must keep it off has no MSI-X.
+    if (capabilities.MsixOffset != 0 && !PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {
         status = PciMsixDeviceProbe(device);
         if (status != OS_EOK) {
             WARNING("__PciInterruptQuery: MSI-X table unavailable for %u:%u:%u.%u, capability 0x%x (%u)",
@@ -382,6 +398,14 @@ __PciInterruptOperate(
             WARNING("__PciInterruptOperate: strategy %u reservation blocked by policy or type on %u:%u:%u.%u",
                 interrupt->Strategy, device->Host->Identification.Segment,
                 device->Bus, device->Slot, device->Function);
+            return OS_ENOTSUPPORTED;
+        }
+
+        // An MSI-X reservation turns memory decoding on for its table.
+        if (interrupt->Strategy == INTERRUPT_STRATEGY_MSIX &&
+            PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {
+            WARNING("__PciInterruptOperate: MSI-X reservation refused for %u:%u:%u.%u, a memory BAR has no address",
+                device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
             return OS_ENOTSUPPORTED;
         }
     }
@@ -466,7 +490,9 @@ __PciResourcesRequest(
 }
 
 // OSIOCTLREQUEST_DEVICE_SET_STAGE: every stage enables memory decoding, and
-// DeviceStart also enables the device and bus mastering.
+// DeviceStart also enables the device and bus mastering. A function with a
+// memory BAR without an address refuses the first two. DeviceStop is accepted.
+// It leaves decoding off and turns bus mastering off.
 static oserr_t
 __PciStageRequest(
     _In_ PciDevice_t* device,
@@ -492,7 +518,9 @@ __PciStageRequest(
         return OS_EINVALPARAMS;
     }
     
-    stageControl.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
+    if (stage != DeviceStop || !PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {
+        stageControl.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
+    }
     if (stage == DeviceStart) {
         stageControl.Flags |= DEVICEMANAGER_IOCTL_ENABLE | DEVICEMANAGER_IOCTL_BUSMASTER_ENABLE;
     }
@@ -599,17 +627,77 @@ __PciRequesterId(
         device->Function;
 }
 
-// Reads the DMA route of a function from its host. Call with the PCI critical
-// section held, because the isolation check reads configuration space.
-// On a translated host the function must also pass the bridge rule and the
-// ACS rule of PciDeviceCheckIsolation, so that its requester ID reaches the
-// IOMMU unchanged and its DMA cannot reach another device first. The host root
-// device is not a PCI function and does no DMA. It is refused without the
+// Fills in the path of a function below its PCI root: the bus that the path
+// starts on, one step for each bridge above the function and a last step for
+// the function itself (DmDmaDescription_t). The kernel needs it to find the
+// IOMMU unit of the function when firmware only names a bridge above it. A
+// function with more bridges above it than a path can hold is refused with one
+// warning, and the description is unchanged.
+static oserr_t
+__PciReadDmaPath(
+    _In_    const PciDevice_t*  device,
+    _InOut_ DmDmaDescription_t* description)
+{
+    const PciDevice_t* root = device->Host->RootDevice;
+    const PciDevice_t* current;
+    unsigned int       length = 0;
+
+    for (current = device; current != root; current = current->Parent) {
+        length++;
+    }
+
+    if (length > DMA_PCI_PATH_MAX) {
+        WARNING("__PciReadDmaPath: %u:%u:%u.%u gets no translated DMA, it has %u bridges above it and "
+            "a path holds at most %u",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function,
+            length - 1, DMA_PCI_PATH_MAX - 1);
+        return OS_ENOTSUPPORTED;
+    }
+
+    // The parents lead up to the root, but the path starts there. So the steps
+    // are stored from the last one back. The final round is the topmost
+    // device, which sits on the root bus.
+    description->PathLength = (uint8_t)length;
+    for (current = device; current != root; current = current->Parent) {
+        length--;
+        description->Path[length] = (uint8_t)((current->Slot << PCI_REQUESTER_SLOT_SHIFT) | current->Function);
+        description->RootBus = (uint8_t)current->Bus;
+    }
+    return OS_EOK;
+}
+
+// Finds the functions whose DMA goes together with that of a function. On a
+// translated host these are the members of its function group, which share a
+// domain. On a direct host no IOMMU tells functions apart, and the function
+// stands for itself alone.
+static oserr_t
+__PciReadDmaGroup(
+    _In_  PciDevice_t*             device,
+    _In_  enum DmDmaRouteKind      routeKind,
+    _Out_ struct PciFunctionGroup* group)
+{
+    if (routeKind == DmDmaRouteKindTranslated) {
+        return PciDeviceGetFunctionGroup(device, group);
+    }
+
+    group->Count = 1;
+    group->Members[0] = device;
+    return OS_EOK;
+}
+
+// Reads the DMA route of a function from its host, and the function group that
+// shares the route. Call with the PCI critical section held, because the group
+// check reads configuration space.
+// On a translated host the function must also pass the rules of
+// PciDeviceGetFunctionGroup, so that its requester ID reaches the IOMMU
+// unchanged and its DMA cannot reach a device outside its group first. The host
+// root device is not a PCI function and does no DMA. It is refused without the
 // check, which would otherwise log a warning for it on every query.
 static oserr_t
 __PciReadDmaRoute(
     _In_  PciDevice_t*              device,
-    _Out_ struct PciDmaDescription* configured)
+    _Out_ struct PciDmaDescription* configured,
+    _Out_ struct PciFunctionGroup*  group)
 {
     oserr_t status;
 
@@ -621,11 +709,7 @@ __PciReadDmaRoute(
         return status;
     }
 
-    if (configured->RouteKind != DmDmaRouteKindTranslated) {
-        return OS_EOK;
-    }
-
-    if (device == device->Host->RootDevice) {
+    if (configured->RouteKind == DmDmaRouteKindTranslated && device == device->Host->RootDevice) {
         TRACE("__PciReadDmaRoute: host %u root device has no translated DMA",
             device->Host->Identification.HostId);
         return OS_ENOTSUPPORTED;
@@ -633,7 +717,37 @@ __PciReadDmaRoute(
 
     // A refused function gets one warning from the check, which names the
     // function or bridge that failed.
-    return PciDeviceCheckIsolation(device);
+    return __PciReadDmaGroup(device, configured->RouteKind, group);
+}
+
+// Fills in the recovery group of a function (HostId) and the other members of
+// its function group. HostId is the device ID of the member with the lowest
+// function number, which is the first one. A function on its own names itself.
+// It is a registry ID, which is the same kind of ID for every bus. Returns
+// OS_EBUSY while a member has no registry ID yet.
+static oserr_t
+__PciDescribeGroup(
+    _In_    const PciDevice_t*             device,
+    _In_    const struct PciFunctionGroup* group,
+    _InOut_ DmDmaDescription_t*            description)
+{
+    for (unsigned int i = 0; i < group->Count; i++) {
+        const PciDevice_t* member = group->Members[i];
+
+        if (member->DeviceId == UUID_INVALID) {
+            return OS_EBUSY;
+        }
+
+        if (member != device) {
+            description->OtherMembers[description->OtherMemberCount++] = (DmDmaMember_t) {
+                .DeviceId = member->DeviceId,
+                .RequesterId = __PciRequesterId(member)
+            };
+        }
+    }
+
+    description->HostId = group->Members[0]->DeviceId;
+    return OS_EOK;
 }
 
 static oserr_t
@@ -643,11 +757,12 @@ __PciDescribeDma(
 {
     PciDevice_t*             device = context;
     struct PciDmaDescription configured;
+    struct PciFunctionGroup  group;
     DmDmaDescription_t       result = { 0 };
     oserr_t                  status;
 
     PciCriticalSectionEnter();
-    status = __PciReadDmaRoute(device, &configured);
+    status = __PciReadDmaRoute(device, &configured, &group);
     PciCriticalSectionLeave();
     if (status != OS_EOK) {
         return status;
@@ -655,29 +770,36 @@ __PciDescribeDma(
 
     // Copy the host's configured DMA ranges and cache rules without turning on
     // bus mastering or changing the PCI command register.
-    // HostId names the recovery group of the function, which is the function
-    // itself: its own bus master bit stops all of its DMA, so one function is
-    // stopped without touching the others on the PCI host (__PciStopDma).
-    // Functions that share a requester ID never get here on a translated
-    // host, as __PciReadDmaRoute refuses them, and on a direct host the
-    // requester ID is not used. It is a registry ID, which is the same kind of
-    // ID for every bus.
-    if (device->DeviceId == UUID_INVALID) {
-        return OS_EBUSY;
+    // HostId names the recovery group of the function, which is its function
+    // group. The bus master bit of a function stops all of its DMA, so a group
+    // is stopped without touching the other functions on the PCI host
+    // (__PciStopDma). Functions that send with the requester ID of a bridge
+    // never get here on a translated host, as __PciReadDmaRoute refuses them,
+    // and on a direct host the requester ID is not used.
+    status = __PciDescribeGroup(device, &group, &result);
+    if (status != OS_EOK) {
+        return status;
     }
 
-    result.HostId = device->DeviceId;
     result.RouteKind = configured.RouteKind;
     result.CachePolicy = configured.CachePolicy;
 
     // A translated route has no ranges. The IOMMU finds the DMA domain of the
-    // function by its segment and requester ID instead. The memory windows of
-    // the root go along, so the domain can keep them out of its addresses.
+    // function by its segment and requester ID instead. The path from the root
+    // bus goes along, so the kernel can find the IOMMU unit. The memory windows
+    // of the root go along, so the domain can keep them out of its addresses.
     if (configured.RouteKind == DmDmaRouteKindTranslated) {
         result.AddressLimit = configured.AddressLimit;
         result.RequesterKind = DmDmaRequesterPci;
         result.Segment = device->Host->Identification.Segment;
         result.RequesterId = __PciRequesterId(device);
+
+        // __PciReadDmaPath logs why it refuses the function.
+        status = __PciReadDmaPath(device, &result);
+        if (status != OS_EOK) {
+            return status;
+        }
+
         result.RootWindowCount = configured.RootWindowCount;
         memcpy(
             &result.RootWindows[0],
@@ -701,8 +823,8 @@ __PciPrepareDma(
 {
     // PCI devices do not need extra clock or power references for DMA, so
     // preparing DMA returns the same route description as DescribeDma. On a
-    // translated host this repeats the isolation check on every bind. The
-    // check logs nothing for a function that passes.
+    // translated host this repeats the group check on every bind. The check
+    // logs nothing for a function that passes, alone or in a group.
     (void)principal;
     return __PciDescribeDma(context, description);
 }
@@ -801,30 +923,31 @@ __PciDriverLost(
     PciCriticalSectionLeave();
 }
 
-// StopDma: the function is the host of its own recovery group (see
-// __PciDescribeDma), so turning its bus mastering off stops all DMA of the
-// group. The bit is read back, and OS_EOK means it reads clear. Nothing turns
-// it on again but the bus control or the start stage of a later driver, and
-// DMA recovery keeps a stopped host stopped until its devices are removed, so
-// no later driver can bind the function: it may still hold the programming of
-// the driver that ended. Other command bits are kept. The MSI-X release
-// restores only memory decoding and the INTx bit, never bus mastering.
+// Tells whether the DMA of a function can be stopped at its bus master bit.
 // A function that deviced serves itself (a function handler, such as RP1) is
 // the host of the devices behind it. Nothing would turn its bus mastering on
-// again, so it answers OS_ENOTSUPPORTED, as do bridges and the host root,
-// which are never the host of a DMA route.
+// again, so it answers OS_ENOTSUPPORTED, as do bridges and the host root. A
+// refusal logs a warning.
 static oserr_t
-__PciStopDma(
-    _In_ void* context)
+__PciCheckCanStopDma(
+    _In_ PciDevice_t* device)
 {
-    PciDevice_t* device = context;
-    uint16_t     settings;
-
     if (device == device->Host->RootDevice || device->IsBridge || device->Handler != NULL) {
         WARNING("__PciStopDma: %u:%u:%u.%u cannot be stopped by turning its bus mastering off",
             device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
         return OS_ENOTSUPPORTED;
     }
+    return OS_EOK;
+}
+
+// Turns the bus mastering of one function off, which stops all of its DMA. The
+// bit is read back, and OS_EOK means it reads clear. Other command bits are
+// kept.
+static oserr_t
+__PciStopFunctionDma(
+    _In_ PciDevice_t* device)
+{
+    uint16_t settings;
 
     PciCriticalSectionEnter();
     settings = PciRead16(device->Host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
@@ -848,6 +971,64 @@ __PciStopDma(
     NOTICE("__PciStopDma: %u:%u:%u.%u bus mastering off, its DMA is stopped",
         device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
     return OS_EOK;
+}
+
+// StopDma: the function is the host of a recovery group, which is its function
+// group (see __PciDescribeDma). Turning bus mastering off on every member stops
+// all DMA of the group. Nothing turns it on again but the bus control or the
+// start stage of a later driver, and DMA recovery keeps a stopped host stopped
+// until its devices are removed, so no later driver can bind a member: it may
+// still hold the programming of the driver that ended. The MSI-X release
+// restores only memory decoding and the INTx bit, never bus mastering.
+// A group with a member that cannot be stopped is refused before anything is
+// written. A member that keeps its bit does not end the stop, so as much DMA as
+// possible is off when the error is returned. DMA recovery then tries the whole
+// group again.
+static oserr_t
+__PciStopDma(
+    _In_ void* context)
+{
+    PciDevice_t*            device = context;
+    struct PciFunctionGroup group;
+    oserr_t                 status;
+    oserr_t                 memberStatus;
+
+    // The root and a bridge are no member of a group with others, so the group
+    // is only asked for after this check.
+    status = __PciCheckCanStopDma(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    PciCriticalSectionEnter();
+    status = __PciReadDmaGroup(
+        device,
+        PciHostIsTranslated(device->Host) ? DmDmaRouteKindTranslated : DmDmaRouteKindDirect,
+        &group
+    );
+    PciCriticalSectionLeave();
+    if (status != OS_EOK) {
+        // The group was there when the route was registered, so a function no
+        // longer answers. That may pass, and the stop is tried again.
+        ERROR("__PciStopDma: function group of %u:%u:%u.%u could not be read (%u)",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, status);
+        return OS_EDEVFAULT;
+    }
+
+    for (unsigned int i = 0; i < group.Count; i++) {
+        status = __PciCheckCanStopDma(group.Members[i]);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    for (unsigned int i = 0; i < group.Count; i++) {
+        memberStatus = __PciStopFunctionDma(group.Members[i]);
+        if (memberStatus != OS_EOK) {
+            status = memberStatus;
+        }
+    }
+    return status;
 }
 
 const DmDeviceBusOperations_t g_pciDeviceBusOperations = {

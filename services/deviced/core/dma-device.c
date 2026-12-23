@@ -71,10 +71,11 @@ DmDeviceDescribeDma(
         return status;
     }
 
-    // Device removal may have started while DescribeDma ran without the lock.
-    // Only copy the result out if the device is still active.
+    // Device removal may have started while DescribeDma ran without the lock,
+    // or the process of the device's driver may have ended. Only copy the
+    // result out if the device is still active, as __DevicePrepareDma does.
     usched_mtx_lock(&g_dmDevicesLock);
-    if (device->State == DmDeviceRemoving) {
+    if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
         status = OS_EBUSY;
     } else {
         description.DeviceId = deviceId;
@@ -119,7 +120,7 @@ __DevicePrepareDma(
     // already holds g_dmDmaLock, and the assignment is only cleared by
     // DmDeviceDriverLost under that lock once every request has returned, so
     // it cannot change under us. Our request keeps the device entry alive
-    // until it turns into a lease.
+    // until the bus has answered.
     usched_mtx_lock(&g_dmDevicesLock);
     if (device->DriverId == UUID_INVALID || device->DriverPrincipal != principal) {
         usched_mtx_unlock(&g_dmDevicesLock);
@@ -151,9 +152,24 @@ __DevicePrepareDma(
         return OS_EOOM;
     }
 
-    // DmDeviceRequestAcquire already dropped g_dmDevicesLock, so the bus
-    // callback can take its own locks while ActiveRequests keeps the device
-    // alive. Hand the lease back to the caller only after DmaLeases increases.
+    // Count the lease before the bus is asked. The bus grants DMA only while no
+    // request of the device runs, and a DeviceStop looks at the count only
+    // after it has marked the device busy (DmDeviceDmaInUse). So a stop that
+    // comes after the grant always sees the lease, and never releases the
+    // clocks of a device whose driver was just allowed to use DMA.
+    usched_mtx_lock(&g_dmDevicesLock);
+    if (device->DmaLeases == UINT_MAX) {
+        usched_mtx_unlock(&g_dmDevicesLock);
+        WARNING("__DevicePrepareDma: lease count overflow for device %u", deviceId);
+        DmDeviceRequestRelease(device);
+        free(lease);
+        return OS_EOVERFLOW;
+    }
+    device->DmaLeases++;
+    usched_mtx_unlock(&g_dmDevicesLock);
+
+    // The bus callback may take its own locks, so it runs without
+    // g_dmDevicesLock. ActiveRequests keeps the device alive meanwhile.
     status = operations->PrepareDma(
         device->Bus.Context,
         (uuid_t)principal,
@@ -161,36 +177,27 @@ __DevicePrepareDma(
     );
     if (status != OS_EOK) {
         WARNING("__DevicePrepareDma: dma for device %u failed: %u", deviceId, status);
-        DmDeviceRequestRelease(device);
-        free(lease);
-        return status;
     }
 
-    // Swap our temporary request for a DMA lease under the lock. If removal
-    // started during PrepareDma, undo the bus preparation and keep *leaseOut NULL.
+    // Drop the temporary request. The lease stays only when the bus granted
+    // DMA and neither removal nor the driver cleanup started meanwhile. The
+    // bus keeps nothing for a grant, so there is nothing to undo there.
     usched_mtx_lock(&g_dmDevicesLock);
-    if (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded) {
+    if (status == OS_EOK && (device->State == DmDeviceRemoving || device->State == DmDeviceDriverEnded)) {
         WARNING("__DevicePrepareDma: device %u removal or driver cleanup started during preparation", deviceId);
         status = OS_EBUSY;
-    } else if (device->DmaLeases == UINT_MAX) {
-        WARNING("__DevicePrepareDma: lease count overflow for device %u", deviceId);
-        status = OS_EOVERFLOW;
-    } else {
-        device->DmaLeases++;
+    }
+    if (status == OS_EOK) {
         lease->Device = device;
         lease->Description.DeviceId = deviceId;
-        device->ActiveRequests--;
+    } else {
+        device->DmaLeases--;
     }
+    device->ActiveRequests--;
     usched_mtx_unlock(&g_dmDevicesLock);
 
+    // Without a lease, another thread may destroy device from here on.
     if (status != OS_EOK) {
-        // Keep ActiveRequests incremented until ReleaseDma finishes, so another
-        // thread removing the device cannot free Bus.Context in between.
-        if (operations->ReleaseDma != NULL) {
-            operations->ReleaseDma(device->Bus.Context);
-        }
-
-        DmDeviceRequestRelease(device);
         free(lease);
         return status;
     }
@@ -238,12 +245,7 @@ DmDmaLeaseRelease(
     current = *lease;
     *lease = NULL;
 
-    // DmaLeases is still nonzero, so the device entry stays alive while
-    // ReleaseDma runs.
-    if (current->Device->Bus.Operations->ReleaseDma != NULL) {
-        current->Device->Bus.Operations->ReleaseDma(current->Device->Bus.Context);
-    }
-
+    // This lease is still counted in DmaLeases, so the device entry is alive.
     usched_mtx_lock(&g_dmDevicesLock);
     TRACE("DmDmaLeaseRelease: releasing lease for device %u", current->Device->Device->Id);
     current->Device->DmaLeases--;
@@ -254,6 +256,19 @@ DmDmaLeaseRelease(
     free(current);
 }
 
+int
+DmDeviceDmaInUse(
+    _In_ uuid_t deviceId)
+{
+    DmDevice_t* device;
+    int         inUse;
+
+    usched_mtx_lock(&g_dmDevicesLock);
+    device = DmDeviceFindLocked(deviceId);
+    inUse = device != NULL && device->DmaLeases != 0;
+    usched_mtx_unlock(&g_dmDevicesLock);
+    return inUse;
+}
 
 oserr_t
 DmDeviceStopDma(

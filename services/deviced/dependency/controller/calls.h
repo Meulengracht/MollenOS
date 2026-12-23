@@ -27,7 +27,7 @@
  *    (OS_ECONNABORTED), so later requests are refused in step 1,
  * 4. returns the status unchanged. The driver's own OS_ENOTSUPPORTED is
  *    passed on too. An owner that gives that code a meaning of its own
- *    changes it with DmOwnerDriverResult (owners/dependency.h).
+ *    changes it with DmOwnerDriverResult (dependency/owners.h).
  */
 
 #ifndef __DEVICED_DEPENDENCY_CONTROLLER_CALLS_H__
@@ -54,8 +54,8 @@
  *   rate request of its clocks, reset lines, power domains or pin states, a
  *   GPIO line request, an interrupt route or connect, the display stop, and
  *   the pin restore of a disable of that controller.
- * - When the call is a GPIO request of a regulator, every operation on a
- *   regulator of the same list (owners/regulator.c).
+ * - When the call is a GPIO request of a regulator, every other operation on
+ *   that regulator (owners/regulator.c).
  * The dependency lock and the bus locks are not held, so requests of other
  * devices that use other controllers, and every request that needs no
  * controller, are served meanwhile.
@@ -73,7 +73,8 @@
  * driver gives the firmware 3 seconds (RPI_MAILBOX_DISPLAY_STOP_DEADLINE_US),
  * as Linux does for every firmware call. The extra 500 ms here cover IPC and
  * scheduling of the driver.
- * The dependency lock stays held for the whole wait, so everything that
+ * The operation lock of the firmware controller stays held for the whole
+ * wait, and neither the dependency lock nor a bus lock, so everything that
  * DM_CONTROLLER_CALL_DEADLINE_MS lists may wait up to this long. That is
  * accepted because the display driver sends the stop once when it starts,
  * and a slow answer comes only when the firmware has a picture to take down.

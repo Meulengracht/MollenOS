@@ -33,6 +33,14 @@
 // A PCI requester ID is 16 bits: bus, device and function number.
 #define DM_DMA_REQUESTER_ID_MAX 0xFFFFU
 
+// The parts of a PCI requester ID: the bus number starts at bit 8, and the low
+// byte holds the device number (bits 7:3) and the function number (bits 2:0).
+#define DM_DMA_REQUESTER_BUS_SHIFT     8
+#define DM_DMA_REQUESTER_FUNCTION_MASK 0xFFU
+
+// The functions of one PCI device have the same requester ID from this bit up.
+#define DM_DMA_REQUESTER_DEVICE_SHIFT 3
+
 struct usched_mtx g_dmDmaLock;
 DmDmaState_t      g_dmDmaState;
 
@@ -67,9 +75,11 @@ __FindDmaHost(
     return NULL;
 }
 
-// Call with g_dmDmaLock held. Takes a device record out of its host record. A
-// host record with no devices left is freed, because nothing refers to it any
-// more.
+// Call with g_dmDmaLock held. Takes a device record out of its host record and
+// gives back its place in the table (DeviceCount). A device whose route was
+// dropped has left its host already. Its removal calls this again, which must
+// not lower the count a second time. A host record with no devices left is
+// freed, because nothing refers to it any more.
 static void
 __LeaveDmaHost(
     _InOut_ DmDmaAttachment_t* entry)
@@ -78,7 +88,12 @@ __LeaveDmaHost(
     DmDmaHost_t*  host = entry->Host;
 
     entry->Host = NULL;
-    if (host == NULL || --host->Devices != 0) {
+    if (host == NULL) {
+        return;
+    }
+
+    g_dmDmaState.DeviceCount--;
+    if (--host->Devices != 0) {
         return;
     }
 
@@ -88,13 +103,213 @@ __LeaveDmaHost(
     free(host);
 }
 
+// Returns the lowest device ID among a device and the other members of its
+// route. It names the domain record of the device. The route has not been
+// checked yet, so the count is limited here to what the list can hold.
+static uuid_t
+__LowestMemberDevice(
+    _In_ const DmDmaAttachment_t* entry)
+{
+    const DmDmaDescription_t* description = &entry->Description;
+    uuid_t                    lowest = entry->Device;
+
+    for (uint32_t i = 0; i < description->OtherMemberCount && i < DM_DMA_MAX_OTHER_MEMBERS; i++) {
+        if (description->OtherMembers[i].DeviceId < lowest) {
+            lowest = description->OtherMembers[i].DeviceId;
+        }
+    }
+    return lowest;
+}
+
+static DmDmaDomain_t*
+__FindDmaDomain(
+    _In_ uuid_t lowestDevice)
+{
+    DmDmaDomain_t* domain;
+
+    for (domain = g_dmDmaState.Domains; domain != NULL; domain = domain->Next) {
+        if (domain->LowestDevice == lowestDevice) {
+            return domain;
+        }
+    }
+    return NULL;
+}
+
+// Call with g_dmDmaLock held. Puts a new device record with a translated route
+// into its domain record. The first member of a PCI function group makes the
+// record and the later members find it. A device on its own always makes one.
+static oserr_t
+__JoinDmaDomain(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    uuid_t         lowestDevice = __LowestMemberDevice(entry);
+    DmDmaDomain_t* domain = __FindDmaDomain(lowestDevice);
+
+    if (domain == NULL) {
+        domain = calloc(1, sizeof(DmDmaDomain_t));
+        if (domain == NULL) {
+            ERROR("__JoinDmaDomain: device %u domain record allocation failed", entry->Device);
+            return OS_EOOM;
+        }
+
+        domain->LowestDevice = lowestDevice;
+        domain->State = DmDmaDomainNotCreated;
+        domain->Next = g_dmDmaState.Domains;
+
+        g_dmDmaState.Domains = domain;
+    }
+    domain->Members++;
+    entry->Domain = domain;
+    return OS_EOK;
+}
+
+// Destroys the domain of a domain record in the kernel. Call it for the last
+// device of the record, once the attachment of that device is gone. A destroy
+// that fails does not keep the records. The domain then stays in the kernel
+// until reboot, and still reserves the requester ID, so a later device with the
+// same requester ID gets no DMA.
+static void
+__DestroyDmaDomain(
+    _In_ DmDmaAttachment_t* entry)
+{
+    oserr_t status;
+
+    status = DMADomainDestroy(g_dmDmaState.Manager, &entry->Domain->Id);
+    if (status != OS_EOK) {
+        ERROR("__DestroyDmaDomain: device %u domain %llu could not be destroyed and stays until reboot: %u",
+              entry->Device, (unsigned long long)entry->Domain->Id.Value, status);
+    }
+}
+
+// Call with g_dmDmaLock held. Takes a device record out of its domain record,
+// and does nothing for a device without one. The last device to leave frees the
+// domain record, and first destroys the domain if it exists in the kernel. Only
+// that destroy needs a Ready manager. Without one, OS_ECANCELLED is returned and
+// nothing is changed, so the removal can be tried again.
+static oserr_t
+__LeaveDmaDomain(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    DmDmaDomain_t** domainLink;
+    DmDmaDomain_t*  domain = entry->Domain;
+
+    if (domain == NULL) {
+        return OS_EOK;
+    }
+
+    // Other devices still use the domain.
+    if (domain->Members > 1) {
+        domain->Members--;
+        entry->Domain = NULL;
+        return OS_EOK;
+    }
+
+    if (domain->State == DmDmaDomainCreated) {
+        if (g_dmDmaState.ManagerState != DmDmaManagerReady) {
+            return OS_ECANCELLED;
+        }
+        __DestroyDmaDomain(entry);
+    }
+
+    for (domainLink = &g_dmDmaState.Domains; *domainLink != domain; domainLink = &(*domainLink)->Next) {
+    }
+    *domainLink = domain->Next;
+    entry->Domain = NULL;
+    free(domain);
+    return OS_EOK;
+}
+
+// Tells whether the path bytes from index first on are all zero.
+static bool
+__PathIsZeroFrom(
+    _In_ const DmDmaDescription_t* description,
+    _In_ uint32_t                  first)
+{
+    for (uint32_t i = first; i < DMA_PCI_PATH_MAX; i++) {
+        if (description->Path[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Tells whether a route carries no PCI path.
+static bool
+__PciPathIsEmpty(
+    _In_ const DmDmaDescription_t* description)
+{
+    return description->RootBus == 0 && description->PathLength == 0 &&
+        __PathIsZeroFrom(description, 0);
+}
+
+// Checks the PCI path of a route against its requester ID, with the same rules
+// as the kernel. The last step is the function itself. A function with one
+// step is on the root bus. A function behind a bridge is on another bus.
+static bool
+__PciPathIsValid(
+    _In_ const DmDmaDescription_t* description)
+{
+    uint32_t bus = description->RequesterId >> DM_DMA_REQUESTER_BUS_SHIFT;
+    uint32_t function = description->RequesterId & DM_DMA_REQUESTER_FUNCTION_MASK;
+
+    if (description->PathLength == 0 || description->PathLength > DMA_PCI_PATH_MAX ||
+        !__PathIsZeroFrom(description, description->PathLength) ||
+        description->Path[description->PathLength - 1] != function) {
+        return false;
+    }
+
+    if (description->PathLength == 1) {
+        return description->RootBus == bus;
+    }
+    return description->RootBus != bus;
+}
+
+// Checks the other members of a function group. The kernel creates the domain
+// from this list, so a wrong entry would put a stranger into the domain. Every
+// member is another function of the same PCI device. The requester IDs go up
+// from entry to entry, so none is there twice. The device IDs must be valid and
+// all different.
+static bool
+__OtherMembersAreValid(
+    _In_ const DmDmaDescription_t* description)
+{
+    uint32_t pciDevice = description->RequesterId >> DM_DMA_REQUESTER_DEVICE_SHIFT;
+
+    if (description->OtherMemberCount > DM_DMA_MAX_OTHER_MEMBERS) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < description->OtherMemberCount; i++) {
+        const DmDmaMember_t* member = &description->OtherMembers[i];
+
+        if (member->RequesterId >> DM_DMA_REQUESTER_DEVICE_SHIFT != pciDevice ||
+            member->RequesterId == description->RequesterId ||
+            member->DeviceId == UUID_INVALID || member->DeviceId == description->DeviceId) {
+            return false;
+        }
+
+        if (i != 0 && member->RequesterId <= description->OtherMembers[i - 1].RequesterId) {
+            return false;
+        }
+
+        for (uint32_t j = 0; j < i; j++) {
+            if (description->OtherMembers[j].DeviceId == member->DeviceId) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Checks that a saved route holds what its kind needs before the kernel is
 // called. Every route needs a host. A direct route needs 1 to DMA_MAX_RANGES
 // ranges and a known cache policy. A translated route has no ranges, because
 // the kernel picks the device addresses. It must be coherent, because the
 // kernel builds every domain as coherent, and its requester ID must fit in
 // the 16 bits of a PCI requester ID. Only a translated route carries the
-// memory windows of its PCI root.
+// memory windows of its PCI root. Only a translated PCI route carries a PCI
+// path, and it must have one. Only a translated PCI route can have other
+// members in its function group.
 static bool
 __DmaDescriptionIsValid(
     _In_ const DmDmaDescription_t* description)
@@ -107,6 +322,8 @@ __DmaDescriptionIsValid(
         case DmDmaRouteKindDirect:
             return description->Map.Count != 0 && description->Map.Count <= DMA_MAX_RANGES &&
                 description->RootWindowCount == 0 &&
+                description->OtherMemberCount == 0 &&
+                __PciPathIsEmpty(description) &&
                 (description->CachePolicy == DmDmaCacheCoherent ||
                  description->CachePolicy == DmDmaCacheNonCoherent);
 
@@ -117,6 +334,8 @@ __DmaDescriptionIsValid(
                     description->Segment == 0 &&
                     description->RequesterId != 0 &&
                     description->RequesterId != UINT32_MAX &&
+                    description->OtherMemberCount == 0 &&
+                    __PciPathIsEmpty(description) &&
                     (description->CachePolicy == DmDmaCacheCoherent ||
                      description->CachePolicy == DmDmaCacheNonCoherent);
             }
@@ -126,7 +345,9 @@ __DmaDescriptionIsValid(
             return description->Map.Count == 0 &&
                 description->RootWindowCount <= DM_DMA_MAX_ROOT_WINDOWS &&
                 description->CachePolicy == DmDmaCacheCoherent &&
-                description->RequesterId <= DM_DMA_REQUESTER_ID_MAX;
+                description->RequesterId <= DM_DMA_REQUESTER_ID_MAX &&
+                __PciPathIsValid(description) &&
+                __OtherMembersAreValid(description);
 
         default:
             return false;
@@ -245,30 +466,64 @@ DmDmaGatherDomainWindows(
     return OS_EOK;
 }
 
-// Step 1 of a translated route: create a DMA domain that holds only this
-// device and its one requester, with the memory windows of the requester's
-// PCI root. The ID is saved in the record at once, so a later retry skips
-// this step. Flags and unused entries stay zero, because the kernel refuses
-// anything else.
+// Adds one member to a domain request: its requester and its device ID. The
+// path is the one of the described device. Another function of the same PCI
+// device differs only in the last step, which is the low byte of its requester
+// ID. A Device Tree requester has no path.
+static void
+__AddDomainMember(
+    _InOut_ OSDmaDomainParameters_t*  parameters,
+    _In_    const DmDmaDescription_t* description,
+    _In_    uint32_t                  requesterId,
+    _In_    uuid_t                    device)
+{
+    OSDmaRequester_t* requester = &parameters->Requesters[parameters->RequesterCount++];
+
+    requester->Kind = description->RequesterKind == DmDmaRequesterDeviceTree ?
+                      DMA_REQUESTER_DEVICE_TREE : DMA_REQUESTER_PCI;
+    requester->Segment = description->Segment;
+    requester->Id = requesterId;
+    requester->RootBus = description->RootBus;
+    requester->PathLength = description->PathLength;
+    memcpy(&requester->Path[0], &description->Path[0], sizeof(description->Path));
+    if (description->PathLength != 0) {
+        requester->Path[description->PathLength - 1] = (uint8_t)(requesterId & DM_DMA_REQUESTER_FUNCTION_MASK);
+    }
+    parameters->Devices[parameters->DeviceCount++] = device;
+}
+
+// Step 1 of a translated route: create a DMA domain that holds this device and
+// the other members of its function group. Each member comes with its requester
+// and the PCI path of that requester. The members are added in the order of
+// their requester IDs, so the request is the same whichever member registers
+// first. The memory windows are those of the PCI root, which is the same for
+// all members. The ID and the Created state are saved in the domain record at
+// once, so a later retry and the later members skip this step. A failure leaves
+// the domain record as it was. Flags and unused entries stay zero, because the
+// kernel refuses anything else.
 static oserr_t
 __CreateDmaDomain(
     _InOut_ DmDmaAttachment_t* entry)
 {
     OSDmaDomainParameters_t   parameters = { 0 };
     const DmDmaDescription_t* description = &entry->Description;
+    const DmDmaMember_t*      others = &description->OtherMembers[0];
     OSDmaDomainId_t           domain = { 0 };
+    uint32_t                  i = 0;
     oserr_t                   status;
 
     parameters.Version = DMA_ATTACHMENT_VERSION;
     parameters.Host = description->HostId;
-    parameters.RequesterCount = 1;
-    parameters.DeviceCount = 1;
     parameters.AddressLimit = description->AddressLimit;
-    parameters.Requesters[0].Kind = description->RequesterKind == DmDmaRequesterDeviceTree ?
-                                    DMA_REQUESTER_DEVICE_TREE : DMA_REQUESTER_PCI;
-    parameters.Requesters[0].Segment = description->Segment;
-    parameters.Requesters[0].Id = description->RequesterId;
-    parameters.Devices[0] = entry->Device;
+
+    // The other members are sorted already. This device goes in between them.
+    for (; i < description->OtherMemberCount && others[i].RequesterId < description->RequesterId; i++) {
+        __AddDomainMember(&parameters, description, others[i].RequesterId, others[i].DeviceId);
+    }
+    __AddDomainMember(&parameters, description, description->RequesterId, entry->Device);
+    for (; i < description->OtherMemberCount; i++) {
+        __AddDomainMember(&parameters, description, others[i].RequesterId, others[i].DeviceId);
+    }
 
     // DmDmaGatherDomainWindows logs why it refuses the windows.
     status = DmDmaGatherDomainWindows(description, 1, &parameters);
@@ -285,28 +540,46 @@ __CreateDmaDomain(
         return status;
     }
 
-    entry->DomainId = domain;
+    entry->Domain->Id = domain;
+    entry->Domain->State = DmDmaDomainCreated;
     return OS_EOK;
 }
 
-// The kernel could not give the device a domain of its own. The device then
-// ends up as it would on a root without a DMA answer: its route becomes
-// unavailable and it leaves its host record. It is still published, and its
-// driver gets OS_ENOTSUPPORTED when it opens DMA.
+// Leaves a device as it would be on a root without a DMA answer: its route
+// becomes unavailable and it leaves its host record. It is still published, and
+// its driver gets OS_ENOTSUPPORTED when it opens DMA.
+static void
+__MakeRouteUnavailable(
+    _InOut_ DmDmaAttachment_t* entry)
+{
+    entry->RouteState = DmDmaRouteUnavailable;
+    __LeaveDmaHost(entry);
+}
+
+// The kernel refused the domain of the device, so the device gets no DMA. The
+// other members of its function group get none either. One warning covers all
+// of them, as each later member finds the refusal in the domain record.
 static void
 __DropTranslatedRoute(
     _InOut_ DmDmaAttachment_t* entry,
     _In_    oserr_t            status)
 {
-    WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for segment %u requester 0x%04x: %u",
-            entry->Device, entry->Description.Segment, entry->Description.RequesterId, status);
-    entry->RouteState = DmDmaRouteUnavailable;
-    __LeaveDmaHost(entry);
+    if (entry->Description.OtherMemberCount == 0) {
+        WARNING("__DropTranslatedRoute: device %u gets no DMA, no domain for segment %u requester 0x%04x: %u",
+                entry->Device, entry->Description.Segment, entry->Description.RequesterId, status);
+    } else {
+        WARNING("__DropTranslatedRoute: device %u and the %u other members of its function group get no DMA, "
+                "no domain for segment %u requester 0x%04x: %u",
+                entry->Device, entry->Description.OtherMemberCount, entry->Description.Segment,
+                entry->Description.RequesterId, status);
+    }
+    __MakeRouteUnavailable(entry);
 }
 
-// Step 2 of a translated route: register the device into its saved domain.
-// ResetGroup stays the host ID, as for a direct route, so stopping a host
-// works the same for both kinds. A failure keeps the domain for the next try.
+// Step 2 of a translated route: register the device into the domain of its
+// domain record. ResetGroup stays the host ID, as for a direct route, so
+// stopping a host works the same for both kinds. A failure keeps the domain for
+// the next try.
 static oserr_t
 __RegisterTranslatedAttachment(
     _InOut_ DmDmaAttachment_t* entry)
@@ -317,7 +590,7 @@ __RegisterTranslatedAttachment(
 
     parameters.Version = DMA_ATTACHMENT_VERSION;
     parameters.Device = entry->Device;
-    parameters.Domain = entry->DomainId;
+    parameters.Domain = entry->Domain->Id;
     parameters.ResetGroup = description->HostId;
     parameters.AddressLimit = description->AddressLimit;
 
@@ -328,31 +601,41 @@ __RegisterTranslatedAttachment(
     );
     if (status != OS_EOK) {
         WARNING("__RegisterTranslatedAttachment: device %u registration in domain %llu failed: %u",
-                entry->Device, (unsigned long long)entry->DomainId.Value, status);
+                entry->Device, (unsigned long long)entry->Domain->Id.Value, status);
     }
     return status;
 }
 
 // Registers a translated route in two steps (B6 in docs/iommu-patch-4b.md).
-// Step 1 creates the domain, and only runs while the record has no domain ID.
-// Step 2 registers the device into it. When the kernel refuses the domain for
-// this device, the device is kept without DMA and OS_EOK is returned, so the
-// rest of its group can still be published:
+// Step 1 creates the domain, and only runs while the domain record is in the
+// NotCreated state. Step 2 registers the device into it. When the kernel
+// refuses the domain, the domain record becomes Refused. The device is kept
+// without DMA and OS_EOK is returned, so the rest of its PCI host can still be
+// published:
 // - OS_ENOTSUPPORTED: the IOMMU unit of the requester did not start, or its
 //   route cannot be used.
 // - OS_ENOENT: no IOMMU unit translates for the requester.
 // - OS_ETIMEOUT: the IOMMU units did not finish starting in time.
 // - OS_EBUSY: another domain still reserves the requester, normally one that
 //   was left behind by a failed cleanup.
-// Any other error means nothing was created, so the next registration tries
-// step 1 again.
+// Any other error means nothing was created. The domain record then stays
+// NotCreated, so the next registration of any member tries step 1 again. A
+// member of a function group that finds the domain Refused is kept without DMA
+// too. The kernel is not asked again, and the warning is in the log already.
 static oserr_t
 __RegisterTranslatedRoute(
     _InOut_ DmDmaAttachment_t* entry)
 {
     oserr_t status;
 
-    if (entry->DomainId.Value == 0) {
+    if (entry->Domain->State == DmDmaDomainRefused) {
+        DEBUG("__RegisterTranslatedRoute: device %u gets no DMA, the domain of its function group was refused",
+              entry->Device);
+        __MakeRouteUnavailable(entry);
+        return OS_EOK;
+    }
+
+    if (entry->Domain->State == DmDmaDomainNotCreated) {
         status = __CreateDmaDomain(entry);
         switch (status) {
             case OS_EOK:
@@ -362,6 +645,7 @@ __RegisterTranslatedRoute(
             case OS_ENOENT:
             case OS_ETIMEOUT:
             case OS_EBUSY:
+                entry->Domain->State = DmDmaDomainRefused;
                 __DropTranslatedRoute(entry, status);
                 return OS_EOK;
 
@@ -461,14 +745,19 @@ DmDmaRegisterDevice(
         goto done;
     }
 
-    if (g_dmDmaState.DeviceCount == DMA_MANAGER_MAX_ATTACHMENTS) {
-        status = OS_EOVERFLOW;
-        goto done;
-    }
-
     status = DmDeviceDescribeDma(device, &description);
     if (status != OS_EOK && status != OS_ENOTSUPPORTED) {
         WARNING("DmDmaRegisterDevice: device %u description failed: %u", device, status);
+        goto done;
+    }
+
+    // The kernel's table holds attachments, and only a device with a route
+    // gets one. A device without a route is recorded even when the table is
+    // full.
+    if (status == OS_EOK && g_dmDmaState.DeviceCount == DMA_MANAGER_MAX_ATTACHMENTS) {
+        WARNING("DmDmaRegisterDevice: device %u has no place, %u devices have a DMA route already",
+                device, DMA_MANAGER_MAX_ATTACHMENTS);
+        status = OS_EOVERFLOW;
         goto done;
     }
 
@@ -500,7 +789,18 @@ DmDmaRegisterDevice(
             g_dmDmaState.Hosts = host;
         }
         host->Devices++;
+        g_dmDmaState.DeviceCount++;
         entry->Host = host;
+
+        if (description.RouteKind == DmDmaRouteKindTranslated) {
+            // __JoinDmaDomain logs the failed allocation.
+            status = __JoinDmaDomain(entry);
+            if (status != OS_EOK) {
+                __LeaveDmaHost(entry);
+                free(entry);
+                goto done;
+            }
+        }
     }
 
     // Save the route before calling the kernel. If registration fails, it is
@@ -508,7 +808,6 @@ DmDmaRegisterDevice(
     // registration is cancelled.
     entry->Next = g_dmDmaState.Devices;
     g_dmDmaState.Devices = entry;
-    g_dmDmaState.DeviceCount++;
 
     if (entry->RouteState == DmDmaRouteReady) {
         status = __RegisterDmaAttachment(entry);
@@ -519,23 +818,6 @@ DmDmaRegisterDevice(
 done:
     usched_mtx_unlock(&g_dmDmaLock);
     return status;
-}
-
-// Destroys the domain of a translated route once its attachment is gone. A
-// destroy that fails does not keep the device record. The domain then stays in
-// the kernel until reboot, and still reserves the requester ID, so a later
-// device with the same requester ID gets no DMA.
-static void
-__DestroyDmaDomain(
-    _In_ DmDmaAttachment_t* entry)
-{
-    oserr_t status;
-
-    status = DMADomainDestroy(g_dmDmaState.Manager, &entry->DomainId);
-    if (status != OS_EOK) {
-        ERROR("__DestroyDmaDomain: device %u domain %llu could not be destroyed and stays until reboot: %u",
-              entry->Device, (unsigned long long)entry->DomainId.Value, status);
-    }
 }
 
 oserr_t
@@ -594,17 +876,13 @@ DmDmaRemoveDevice(
 
     // A translated route can hold a domain without an attachment, when step 2
     // of its registration never succeeded.
-    if (entry->DomainId.Value != 0) {
-        if (g_dmDmaState.ManagerState != DmDmaManagerReady) {
-            status = OS_ECANCELLED;
-            goto done;
-        }
-        __DestroyDmaDomain(entry);
+    status = __LeaveDmaDomain(entry);
+    if (status != OS_EOK) {
+        goto done;
     }
 
     *link = entry->Next;
     __LeaveDmaHost(entry);
-    g_dmDmaState.DeviceCount--;
     free(entry);
 
 done:
@@ -757,16 +1035,22 @@ __SameDmaDescription(
     // Compare only the fields that mean something. Padding and unused range
     // slots hold no route information, so they must not make two otherwise
     // identical descriptions look different. A direct route leaves Segment,
-    // RequesterId and RootWindowCount at 0, so comparing them always is safe.
-    // The domain of a translated route was built with the saved root
-    // windows, so a route with other windows is another route.
+    // RequesterId, the PCI path, RootWindowCount and OtherMemberCount at 0, so
+    // comparing them always is safe. The domain of a translated route was built
+    // with the saved path, root windows and other members, so a route that
+    // differs in one of them is another route.
     if (left->DeviceId != right->DeviceId || left->HostId != right->HostId ||
         left->RouteKind != right->RouteKind ||
         left->RequesterKind != right->RequesterKind ||
         left->Segment != right->Segment || left->RequesterId != right->RequesterId ||
+        left->RootBus != right->RootBus || left->PathLength != right->PathLength ||
+        left->PathLength > DMA_PCI_PATH_MAX ||
+        memcmp(&left->Path[0], &right->Path[0], left->PathLength) != 0 ||
         left->AddressLimit != right->AddressLimit || left->CachePolicy != right->CachePolicy ||
         left->Map.Count != right->Map.Count || left->Map.Count > DM_DMA_MAX_RANGES ||
-        left->RootWindowCount != right->RootWindowCount || left->RootWindowCount > DM_DMA_MAX_ROOT_WINDOWS) {
+        left->RootWindowCount != right->RootWindowCount || left->RootWindowCount > DM_DMA_MAX_ROOT_WINDOWS ||
+        left->OtherMemberCount != right->OtherMemberCount ||
+        left->OtherMemberCount > DM_DMA_MAX_OTHER_MEMBERS) {
         return false;
     }
 
@@ -780,6 +1064,13 @@ __SameDmaDescription(
 
     for (uint32_t i = 0; i < left->RootWindowCount; i++) {
         if (!__SameWindow(&left->RootWindows[i], &right->RootWindows[i])) {
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i < left->OtherMemberCount; i++) {
+        if (left->OtherMembers[i].DeviceId != right->OtherMembers[i].DeviceId ||
+            left->OtherMembers[i].RequesterId != right->OtherMembers[i].RequesterId) {
             return false;
         }
     }
@@ -798,6 +1089,24 @@ __DmaBindingFlags(
         return DMA_CONTEXT_TRANSLATED;
     }
     return 0;
+}
+
+// Call with g_dmDmaLock held. The kernel lets one process bind in a domain.
+// When it refuses the driver of a function group member for that reason, this
+// names the driver that holds a binding in the group.
+static void
+__LogGroupHolder(
+    _In_ const DmDmaAttachment_t* entry)
+{
+    const DmDmaAttachment_t* member;
+
+    for (member = g_dmDmaState.Devices; member != NULL; member = member->Next) {
+        if (member->Domain == entry->Domain && member->Binding.Lease != NULL) {
+            WARNING("DmDmaBind: device %u is refused, driver %llu holds device %u of the same function group",
+                    entry->Device, (unsigned long long)member->Binding.Principal, member->Device);
+            return;
+        }
+    }
 }
 
 oserr_t
@@ -895,6 +1204,9 @@ DmDmaBind(
     );
     if (status != OS_EOK) {
         WARNING("DmDmaBind: device %u kernel binding failed: %u", device, status);
+        if (status == OS_EPERMISSIONS && entry->Description.OtherMemberCount != 0) {
+            __LogGroupHolder(entry);
+        }
         DmDmaLeaseRelease(&lease);
         goto done;
     }
@@ -932,8 +1244,20 @@ DmDmaBeginHostStart(
         return status;
     }
 
+    if (g_dmDmaState.ManagerState != DmDmaManagerReady) {
+        usched_mtx_unlock(&g_dmDmaLock);
+        return OS_ECANCELLED;
+    }
+
+    // The routes of the host's devices are registered by now, so a host
+    // without a record never gets one. Waiting for it cannot help.
     entry = __FindDmaHost(host);
-    if (g_dmDmaState.ManagerState != DmDmaManagerReady || entry == NULL || !__DmaHostCanStart(entry)) {
+    if (entry == NULL) {
+        usched_mtx_unlock(&g_dmDmaLock);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (!__DmaHostCanStart(entry)) {
         usched_mtx_unlock(&g_dmDmaLock);
         return OS_ECANCELLED;
     }

@@ -53,18 +53,6 @@ enum AcpiBusStage {
 };
 
 /**
- * Whether a published device may go to a driver (I6).
- */
-enum AcpiBusBinding {
-    // The device may get a driver, or is kernel managed and never does.
-    AcpiBusBindingAllowed = 0,
-    // A connection names an I2C controller that no driver enabled yet, or
-    // a GpioInt pin whose route is not known yet. The device stays
-    // published and unbound until connections.c releases it.
-    AcpiBusBindingWaiting
-};
-
-/**
  * Whether the screen has a line about a waiting device. A device whose
  * route line went to the screen also gets its release there, so the screen
  * never ends on a "waits for" line that is no longer true.
@@ -160,15 +148,17 @@ struct AcpiBusRoute {
  * of each kept range, created on the first resources request, with Id
  * UUID_INVALID until then. Leases has one entry per interrupt line of the
  * device, NULL when it has none. The shared lease code
- * (core/interrupt-leases.h) keeps them. Dma is the device's DMA route and
- * HostId the device ID of the bus root, the DMA host of every device of the
- * bus. bus.c writes both once, after publication and before any driver is
- * bound or any DMA route is registered, and they never change afterwards.
- * Stage is what the driver asked for last. Binding says whether the device
- * waits for a controller. Routes has RouteCount entries, one per GpioInt
- * connection, NULL when it has none, and the leases cover these lines too.
- * Consumer holds the controller record while the device works as a GPIO or
- * I2C controller for others. It has no dependency plan. Windows holds the
+ * (core/interrupt-leases.h) keeps them. Dma is the device's DMA route. bus.c
+ * writes it once, after publication and before any driver is bound or any DMA
+ * route is registered, and it never changes afterwards.
+ * Stage is what the driver asked for last. Routes has RouteCount entries, one
+ * per GpioInt connection, NULL when it has none, and the leases cover these
+ * lines too. Consumer holds the controller record while the device works as a
+ * GPIO or I2C controller for others. It has no dependency plan.
+ * Consumer.Binding says whether the device waits (I6): for an I2C controller
+ * that a connection names and no driver enabled yet, or for the route of a
+ * GpioInt pin. connections.c sets and clears it. A kernel-managed device
+ * never waits, and never gets a driver either. Windows holds the
  * WindowCount register windows of the bound driver's manifest that deviced
  * registered for it ("register-windows"), handed over after the ranges of
  * _CRS. Evaluation says whether an evaluation for the driver runs. Lock
@@ -181,9 +171,7 @@ struct AcpiBusDevice {
     DeviceIo_t                  Io[ACPI_RESOURCES_MAX_RANGES];
     struct DmInterruptLease*    Leases;
     struct AcpiBusDma           Dma;
-    uuid_t                      HostId;
     enum AcpiBusStage           Stage;
-    enum AcpiBusBinding         Binding;
     enum AcpiBusWaitLog         WaitLog;
     enum AcpiBusRequestLog      RequestLog;
     uint32_t                    RouteCount;
@@ -297,8 +285,8 @@ AcpiConnectionsInitialize(
 
 /**
  * @brief Decides whether a device that is about to be published must wait
- * for a controller before it goes to a driver (I6), and sets Binding. Takes
- * the dependency lock.
+ * for a controller before it goes to a driver (I6), and sets
+ * Consumer.Binding. Takes the dependency lock.
  *
  * The rule: a device waits while one of its I2C connections names a path
  * that no working I2C controller has, or one of its GpioInt connections has

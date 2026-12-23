@@ -24,12 +24,8 @@
 #include <bus/platform/records.h>
 
 /**
- * @brief Hand waiting devices to their drivers once nothing is missing.
- * Queues a job that enables driver binding, then sets Binding to
- * PlatformBindingAllowed. Binding cannot run here, because the caller holds
- * Bus->Lock and the dependency lock, and binding takes the DMA and registry
- * locks and may start the driver. A device whose job could not be queued
- * keeps waiting, and the next call tries again.
+ * @brief Hand the waiting devices of a bus to their drivers once nothing is
+ * missing, with DmConsumerWaitingRelease for each device.
  * Needs the dependency lock as well as Bus->Lock.
  *
  * @param bus Bus whose waiting devices are checked.

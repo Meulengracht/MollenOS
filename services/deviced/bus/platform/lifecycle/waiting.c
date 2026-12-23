@@ -14,16 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Holds platform devices back from their drivers until every dependency that
- * needs a runtime owner has one.
- *
- * A driver cannot finish DevicePrepare while a clock, supply or other
- * dependency has no owner. Handing it the device anyway only produces a failed
- * prepare and a driver that gives up. So the device stays published but is not
- * matched with a driver. When the last missing owner registers, binding is
- * enabled from a separate job. A device whose owner never appears stays
- * published and unassigned for the life of deviced. Whether a device must
- * wait is decided by DmConsumerWaitingCheck (dependency/consumer/waiting.c).
+ * Walks the platform devices that are held back from their drivers until every
+ * dependency that needs a runtime owner has one. Why a device waits, and how
+ * it is marked and released, is in dependency/consumer/waiting.c.
  *
  * Most waiting devices have no driver at all, for example the audio codec on
  * the Raspberry Pi 4. Their detail is only traced. Once the driver
@@ -46,34 +39,9 @@ PlatformWaitingRelease(
     _In_ struct PlatformBus* bus)
 {
     struct PlatformEntry* entry;
-    oserr_t               status;
 
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
-        if (entry->Binding != PlatformBindingWaiting ||
-            DmConsumerWaitingCheck(&entry->Consumer, DmWaitingLogNone)) {
-            continue;
-        }
-
-        // A device that is still being published has no ID yet. Its publisher
-        // sees the cleared flag and enables binding itself.
-        if (entry->DeviceId == UUID_INVALID) {
-            entry->Binding = PlatformBindingAllowed;
-            continue;
-        }
-
-        // The job is the only thing that binds the device. Without it the
-        // device keeps waiting, so the next release tries again and
-        // PlatformWaitingReport still counts it.
-        status = DmWaitingBindDevice(
-            entry->DeviceId,
-            "Platform",
-            entry->Firmware.Base.Identification.Description
-        );
-        if (status != OS_EOK) {
-            continue;
-        }
-
-        entry->Binding = PlatformBindingAllowed;
+        DmConsumerWaitingRelease(&entry->Consumer, entry->DeviceId);
     }
 }
 
@@ -108,7 +76,7 @@ PlatformWaitingReport(
     // takes the driver list lock, which must not be taken under Bus->Lock.
     for (entry = bus->Entries; entry != NULL; entry = entry->Next) {
         usched_mtx_lock(&bus->Lock);
-        held = entry->Binding == PlatformBindingWaiting && !entry->IsBus;
+        held = entry->Consumer.Binding == DmConsumerBindingWaiting && !entry->IsBus;
         if (held) {
             memcpy(compatibles, entry->Firmware.Compatibles, entry->Firmware.CompatibleLength);
         }
@@ -129,7 +97,7 @@ PlatformWaitingReport(
         // Log the detail again at NOTICE level, if the device still waits.
         matched++;
         usched_mtx_lock(&bus->Lock);
-        if (entry->Binding == PlatformBindingWaiting) {
+        if (entry->Consumer.Binding == DmConsumerBindingWaiting) {
             // The check asks the owners, which the dependency lock protects.
             DmDependencyLock();
             DmConsumerWaitingCheck(&entry->Consumer, DmWaitingLogNotice);

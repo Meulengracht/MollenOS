@@ -41,7 +41,16 @@ enum FdtPlatformDependencyKind {
     // controller, Arguments holds the line and the flags cell, Consumer is
     // the node that names the line and Property the "gpios" or "-gpios"
     // property it is named in.
-    FdtPlatformGpio
+    FdtPlatformGpio,
+    // The I2C controller that the device's driver sends its transfers to. The
+    // entry only makes the device wait for the controller's driver and keeps
+    // the device a user of it while it is prepared. Acquiring it changes no
+    // hardware. NodeOffset is the I2C controller, ArgumentCount is 0,
+    // Consumer is the device's own node and Property is "ddc", the property
+    // of an HDMI node that names the controller for reading the monitor's
+    // description. The decoder does not read "ddc" yet, so no plan has such
+    // an entry (stage 1c of docs/display-modes-hotplug-design.md).
+    FdtPlatformI2c
 };
 
 /**

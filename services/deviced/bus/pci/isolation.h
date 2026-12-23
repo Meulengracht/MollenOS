@@ -23,6 +23,20 @@
 
 struct PciDevice;
 
+// A PCI device has at most 8 functions, so a function group has at most 8
+// members.
+#define PCI_FUNCTION_GROUP_MAX 8U
+
+/**
+ * @brief The functions of one PCI device that share a DMA domain.
+ * Members holds Count functions, sorted by function number. A function that
+ * the IOMMU can tell apart from its siblings is alone in its group.
+ */
+struct PciFunctionGroup {
+    unsigned int      Count;
+    struct PciDevice* Members[PCI_FUNCTION_GROUP_MAX];
+};
+
 /**
  * @brief Checks that the requester ID of a PCI function reaches its host
  * root unchanged (the bridge rule).
@@ -38,9 +52,9 @@ struct PciDevice;
  * passes.
  *
  * Only configuration space is read, and nothing is logged. What a failed
- * rule means depends on the caller: PciDeviceCheckIsolation refuses the
- * function and logs a warning, while a function that cannot ask for a
- * message controller of its own just stays on its host's controller.
+ * rule means depends on the caller: PciDeviceGetFunctionGroup refuses the
+ * function and logs a warning, while a function that cannot ask for a message
+ * controller of its own just stays on its host's controller.
  * The caller must keep the function and its parent chain alive, and
  * serialize the call with the bus scan and host removal (the PCI critical
  * section).
@@ -62,10 +76,15 @@ PciDeviceCheckBridges(
     _Out_ int*               typeOut);
 
 /**
- * @brief Decides whether an IOMMU may translate the DMA of a PCI function
- * in a domain of its own.
+ * @brief Finds the functions that must share a DMA domain with a PCI function.
  *
- * Two rules decide this, in this order:
+ * Functions of one device can send requests to each other inside the device.
+ * Such a request never reaches the IOMMU, and only ACS on the function stops
+ * it. Functions without that protection cannot be kept apart, so they form one
+ * group and get one domain.
+ *
+ * Two rules decide whether the path above the function allows translation, in
+ * this order:
  * 1. The bridge rule. The requester ID of the function must reach the root
  *    unchanged. Every bridge between the function and the host root must be
  *    a PCI Express Root Port, switch Upstream Port or switch Downstream Port.
@@ -73,35 +92,57 @@ PciDeviceCheckBridges(
  *    readable PCI Express capability, can replace the requester ID and is
  *    refused. A function directly on the root bus has no bridge above it.
  * 2. The isolation rule (ACS). The DMA of the function must not reach another
- *    device without passing the IOMMU. A function of a multi-function device
- *    must have SV, RR, CR and UF on in its ACS control register. So must every
- *    Root Port and Downstream Port above it, and an Upstream Port that is part
- *    of a multi-function device. A bit that the ACS capability register does
- *    not report counts as on. A Root Port whose vendor and device ID are in
- *    the table of Root Ports in isolation.c counts as having the bits of its
- *    table entry on, and its ACS capability is not read. The table applies
- *    only to Root Ports. Any other function or port that needs the check and
- *    has no ACS capability is refused. A device is multi-function when bit 7
- *    of the header type register is set, and functions 1 to 7 always count as
- *    part of one. On a host without extended configuration space ACS cannot be
- *    read, so only a single-function device directly on the root bus passes
- *    there.
+ *    device without passing the IOMMU. Every Root Port and Downstream Port
+ *    above the function must pass the ACS check below. So must an Upstream
+ *    Port that is part of a multi-function device.
+ *
+ * The ACS check looks at four bits in the ACS control register: Source
+ * Validation (SV), Request Redirect (RR), Completion Redirect (CR) and Upstream
+ * Forwarding (UF). All four must be on. A bit that the ACS capability register
+ * does not report counts as on. A function or port without an ACS capability
+ * fails the check. A Root Port whose vendor and device ID are in the table of
+ * Root Ports in isolation.c is the exception. It counts as having the bits of
+ * its table entry on, and its ACS capability is not read. The table applies
+ * only to Root Ports.
+ *
+ * The function itself gets the ACS check only when it is part of a
+ * multi-function device. A device is multi-function when bit 7 of the header
+ * type register is set, and functions 1 to 7 always count as part of one. The
+ * result decides the group:
+ * - A single-function device, and a function that passes the check, is a group
+ *   of one.
+ * - A function that fails the check forms a group with every other function on
+ *   the same bus and device number that fails it too. A function of that device
+ *   that passes the check is not a member.
+ *
+ * On a host without extended configuration space ACS cannot be read. Only a
+ * single-function device directly on the root bus gets a group there.
+ *
+ * A device gets no group when one of the failing functions is a PCI to PCI
+ * bridge. The other functions could then reach the devices below the bridge,
+ * which are not in the group. It gets none either when the header type or the
+ * ACS registers of a function cannot be read, as nobody can tell then whether
+ * that function belongs to the group.
  *
  * Only configuration space is read. Nothing is written. The caller must keep
- * the function and its parent chain alive, and serialize the call with the
- * bus scan and host removal.
+ * the function, its parent chain and the children of its parent alive, and
+ * serialize the call with the bus scan and host removal (the PCI critical
+ * section).
  *
- * @param device Discovered PCI function whose Parent chain reaches the root
- *               device of its host. The host root device itself is refused.
- * @return OS_EOK when the function may be translated. OS_ENOTSUPPORTED when a
- *         rule refuses it. A refusal logs one warning that names the function
- *         or port that failed and why. A port that passes through the table
- *         logs one debug line that names the function, the port and its
- *         table entry.
+ * @param device   Discovered PCI function whose Parent chain reaches the root
+ *                 device of its host. The host root device itself is refused.
+ * @param groupOut Receives the group, which always contains device. Only valid
+ *                 when OS_EOK is returned.
+ * @return OS_EOK when the group may be translated in one domain. No warning is
+ *         logged then. A Root Port that passes through the table logs one debug
+ *         line that names the function, the port and its table entry.
+ *         OS_ENOTSUPPORTED when a rule refuses the function, with one warning
+ *         that names the function, bridge or port that failed and why.
  */
 __EXTERN oserr_t
-PciDeviceCheckIsolation(
-    _In_ struct PciDevice* device);
+PciDeviceGetFunctionGroup(
+    _In_  struct PciDevice*        device,
+    _Out_ struct PciFunctionGroup* groupOut);
 
 /**
  * @brief Turns on the ACS bits that isolate a PCI function.

@@ -109,12 +109,16 @@ PciHostGetIdentityDma(
  * the root (port I/O windows are left out). Either kind needs a root with
  * coherent caches.
  *
- * @return OS_EOK on success. OS_ENOTSUPPORTED if the stored rules are missing,
- *         name no kind of DMA, or need cache maintenance, or if a translated
- *         root has more than DM_DMA_MAX_ROOT_WINDOWS memory windows.
- *         OS_EINVALPARAMS if an argument, the status or the flags are
- *         invalid. The error the
- *         kernel stored during discovery is returned as is. On failure
+ * A failure stored during discovery is final. The DMA rules are read once at
+ * boot and never again, so a retry could not get another answer. Every stored
+ * failure therefore gives OS_ENOTSUPPORTED, which startup does not retry. One
+ * warning names the stored status.
+ *
+ * @return OS_EOK on success. OS_ENOTSUPPORTED if reading the rules failed
+ *         during discovery, if the stored rules are missing, name no kind of
+ *         DMA, or need cache maintenance, or if a translated root has more than
+ *         DM_DMA_MAX_ROOT_WINDOWS memory windows. OS_EINVALPARAMS if an
+ *         argument, the status or the flags are invalid. On failure
  *         description is not changed.
  */
 __EXTERN oserr_t

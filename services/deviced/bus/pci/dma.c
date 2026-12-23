@@ -102,10 +102,13 @@ PciHostGetAcpiDma(
         return OS_EINVALPARAMS;
     }
 
+    // The stored failure is final. The firmware is not asked again, so another
+    // attempt would find the same status. The caller must not see an error that
+    // asks for a retry, and only the warning names the stored status.
     if (host->AcpiDmaStatus != OS_EOK) {
         WARNING("PciHostGetAcpiDma: host %u root %u DMA policy unavailable (%u)",
                 host->Identification.HostId, host->AcpiRootId, host->AcpiDmaStatus);
-        return (oserr_t)host->AcpiDmaStatus;
+        return OS_ENOTSUPPORTED;
     }
 
     policy = &host->AcpiDma;
@@ -135,10 +138,10 @@ PciHostGetAcpiDma(
     result.CachePolicy = DmDmaCacheCoherent;
 
     // The DMA of a translated root passes an IOMMU. deviced creates a DMA
-    // domain for each device, and the kernel picks the device addresses inside
-    // it. So there are no ranges to report, only the highest address the root
-    // allows, and the memory windows of the root that the domain must keep
-    // out of its device addresses.
+    // domain for each function or function group, and the kernel picks the
+    // device addresses inside it. So there are no ranges to report, only the
+    // highest address the root allows, and the memory windows of the root that
+    // the domain must keep out of its device addresses.
     if (policy->Flags & ACPI_PCI_DMA_TRANSLATED) {
         result.RouteKind = DmDmaRouteKindTranslated;
         result.AddressLimit = policy->AddressLimit;

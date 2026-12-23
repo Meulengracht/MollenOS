@@ -22,7 +22,7 @@
  * again. The functions at the end of the file let the device's driver use one
  * prepared clock or supply, selected by its position in the plan.
  *
- * The bus of the device knows what else uses it, such as DMA grants and
+ * The bus of the device knows what else uses it, such as DMA leases and
  * interrupt sources. It passes its checks in struct DmConsumerStageChecks.
  *
  * DmConsumerReset resets a prepared device by releasing only its reset
@@ -415,6 +415,7 @@ DmConsumerSetStage(
     _In_    const struct DmConsumerStageChecks* checks)
 {
     int     worksAsController;
+    int     inUse;
     oserr_t status;
 
     if (principal == UUID_INVALID) {
@@ -464,13 +465,16 @@ DmConsumerSetStage(
 
     // Before stopping or preparing again, the users that the bus knows of,
     // such as DMA and interrupts, must finish cleanup. They may still need
-    // clocks or power after the driver stops its engine. The check logs what
-    // is still in use. A controller record is never set by another request,
-    // and the device is busy, so nothing checked so far changes meanwhile.
+    // clocks or power after the driver stops its engine. InUse logs what
+    // still uses the device. A controller record is never set by another
+    // request, and the device is busy, so nothing checked so far changes
+    // meanwhile.
     if (consumer->Preparation != NULL) {
-        status = checks->CheckIdle(checks->Context, stage);
-        if (status != OS_EOK) {
-            return status;
+        inUse = checks->InUse(checks->Context);
+        if (inUse) {
+            WARNING("DmConsumerSetStage: node %u stage %u refused, the device is still in use (%u)",
+                    consumer->Node, stage, OS_EBUSY);
+            return OS_EBUSY;
         }
 
         status = DmConsumerRelease(consumer);
@@ -488,6 +492,38 @@ DmConsumerSetStage(
         return status;
     }
     return OS_EOK;
+}
+
+void
+DmConsumerPreparationEnd(
+    _InOut_ struct DmDependencyConsumer*        consumer,
+    _In_    const struct DmConsumerStageChecks* checks)
+{
+    int     inUse;
+    oserr_t status;
+
+    // The supply choices end with the driver that made them.
+    DmConsumerSupplyChoicesClear(consumer);
+
+    if (consumer->Preparation == NULL) {
+        return;
+    }
+
+    // DMA and interrupt users may still need the clocks and supplies, so a
+    // device in use keeps its dependencies. InUse logs what still uses it.
+    inUse = checks->InUse(checks->Context);
+    if (inUse) {
+        ERROR("DmConsumerPreparationEnd: node %u keeps its dependencies, the device is still in use",
+              consumer->Node);
+        return;
+    }
+
+    // The releases may send requests to drivers, so no lock is held for them.
+    status = DmConsumerRelease(consumer);
+    if (status != OS_EOK) {
+        ERROR("DmConsumerPreparationEnd: node %u dependencies could not be released (%u)",
+              consumer->Node, status);
+    }
 }
 
 // Tells whether a prepared dependency is a reset line of the device's own

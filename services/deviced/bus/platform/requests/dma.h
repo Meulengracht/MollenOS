@@ -26,16 +26,16 @@
  * @brief Reads a platform device's DMA settings from the device tree before
  * a driver loads or clocks and power are turned on.
  *
- * Takes Bus->Lock itself. Leaves DmaReferences unchanged and touches no
- * clocks, power, or reset lines. An active registry request must keep context
- * alive for this call.
+ * Takes Bus->Lock itself. Touches no clocks, power, or reset lines. An active
+ * registry request must keep context alive for this call.
  *
  * @param context PlatformEntry on a registered bus that is not being removed.
  * @param description Filled in with the DMA ranges, host ID, address limit,
- *                    and cache policy only on success. PlatformReleaseDma is
- *                    never called after this query.
- * @return OS_EOK on success, OS_EBUSY if the bus is unregistered or removing,
- *         or a device tree lookup error.
+ *                    and cache policy only on success. The host ID is that of
+ *                    the device itself for a direct route, and that of the bus
+ *                    for a translated one.
+ * @return OS_EOK on success, OS_EBUSY if the bus is unregistered or removing
+ *         or the device is not registered, or a device tree lookup error.
  */
 __EXTERN oserr_t
 PlatformDescribeDma(
@@ -43,8 +43,10 @@ PlatformDescribeDma(
     _Out_ DmDmaDescription_t* description);
 
 /**
- * @brief Reads a platform device's DMA settings and increments DmaReferences
- * so clocks and power dependencies stay active while DMA is in use.
+ * @brief Checks that a platform device may use DMA now and reads its DMA
+ * settings. The device manager has counted a DMA lease on the device before
+ * this call. The clocks and power dependencies stay on while the lease is
+ * held, because the stop of the device asks DmDeviceDmaInUse.
  *
  * Takes Bus->Lock itself. Answers OS_EBUSY without waiting while a request
  * of the device runs, because the caller (DmDmaBind) holds the DMA lock.
@@ -56,37 +58,12 @@ PlatformDescribeDma(
  *                  UUID_INVALID for a trusted internal call.
  * @param description Filled in with the DMA settings only on success.
  * @return OS_EOK on success, OS_EBUSY while a request of the device runs or
- *         before preparation, or a permission, device tree, or reference-count
- *         overflow error. Call PlatformReleaseDma once for each
- *         PlatformPrepareDma call that succeeds.
+ *         before preparation, or a permission or device tree error.
  */
 __EXTERN oserr_t
 PlatformPrepareDma(
     _In_  void*                    context,
     _In_  uuid_t                   principal,
     _Out_ struct DmDmaDescription* description);
-
-/**
- * @brief Decrements DmaReferences by one without touching hardware.
- * Takes Bus->Lock itself. Call once for every PlatformPrepareDma call that
- * returned OS_EOK. A call when the count is already zero is logged and
- * changes nothing.
- *
- * @param context PlatformEntry from the matching PlatformPrepareDma call.
- */
-__EXTERN void
-PlatformReleaseDma(
-    _In_ void* context);
-
-/**
- * @brief Tell whether DMA grants of a device are still in use. Hold Bus->Lock.
- *
- * @param entry Device to check.
- * @return Nonzero while a PlatformPrepareDma call has no matching
- *         PlatformReleaseDma call yet.
- */
-__EXTERN int
-PlatformDmaInUse(
-    _In_ const struct PlatformEntry* entry);
 
 #endif //!__DEVICED_PLATFORM_REQUESTS_DMA_H__

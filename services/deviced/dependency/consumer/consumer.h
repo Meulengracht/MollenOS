@@ -19,12 +19,14 @@
  * clocks, supplies or other dependencies. Its bus puts this record inside
  * its own record of the device, and passes it to the functions below.
  *
- * The record holds four things:
+ * The record holds five things:
  * - The dependency plan, decoded once from the firmware tree (plan.c).
  * - The preparation: the tokens that DevicePrepare acquired (prepare.c).
  * - The supplies that the device's driver runs itself (supply.c).
  * - The controller record, while the device works as a GPIO or clock
  *   controller for other devices (controller/controller.c).
+ * - Whether the device is held back from its driver, because a dependency
+ *   has no owner yet (waiting.c).
  *
  * The requests of a device's driver that reach these reach them through
  * DmConsumerRequest (requests.c), on every bus.
@@ -50,9 +52,10 @@
  * of any device (controller/controller.c).
  *
  * Bus-wide state stays under the bus lock: the device list, the state of the
- * bus, the waiting bindings and the DMA reference counts. The bus lock is
- * taken for short sections only, with no request to a driver and no sleep
- * inside. A bus lock is never taken while the dependency lock is held.
+ * bus, and the Binding of every device, which a request never changes. The
+ * bus lock is taken for short sections only, with no request to a driver and
+ * no sleep inside. A bus lock is never taken while the dependency lock is
+ * held.
  *
  * The functions that reach an owner run with the device busy and without
  * the bus lock and the dependency lock. They take the dependency lock only
@@ -61,10 +64,11 @@
  * dependency/owners.h). The owner operations, with their requests to
  * drivers and their waits, run without it. While one of them is out, only
  * the other requests of this device and the operations on the same
- * controller or regulator list wait for it.
+ * controller or on the same regulator wait for it.
  *
  * The ACPI device bus does not use the busy state. It runs each request of a
- * device under a lock of that device (bus/acpi/device.c).
+ * device under a lock of that device (bus/acpi/device.c), and that lock
+ * protects Binding there.
  *
  * Each function below says which locks it needs. "The device is busy" means
  * that the caller is the request that marked it busy.
@@ -112,6 +116,19 @@ enum DmConsumerRequestState {
 };
 
 /**
+ * @brief Whether a published device may be given to its driver.
+ */
+enum DmConsumerBinding {
+    // Nothing holds the device back. A zeroed record starts here. A device
+    // that never gets a driver, such as a bus node, stays here too.
+    DmConsumerBindingAllowed = 0,
+    // The device is published, but held back from its driver, because a
+    // dependency has no owner yet. A device of the ACPI device bus is held
+    // back for the controller that one of its connections names.
+    DmConsumerBindingWaiting
+};
+
+/**
  * @brief The dependencies of one device. The fields are grouped by the file
  * that writes them. A zeroed record is a device without a plan, and the bus
  * sets Tree, Node, Name and PlanScope before it calls DmConsumerPlanCollect.
@@ -156,6 +173,13 @@ struct DmDependencyConsumer {
     // only with the bus lock held, by DmConsumerRequestBegin and
     // DmConsumerRequestEnd.
     enum DmConsumerRequestState   RequestState;
+
+    // waiting.c for the platform bus and the RP1 bus: whether the device is
+    // held back from its driver. Read and changed only with the bus lock held.
+    // The ACPI device bus sets it in bus/acpi/connections.c, under the lock
+    // of the device. That bus takes no lock for it while it publishes, because
+    // no driver is bound yet.
+    enum DmConsumerBinding        Binding;
 };
 
 /**
@@ -186,6 +210,8 @@ typedef oserr_t (*DmConsumerBusCheckFn)(
  * @param busLock The lock of the device's bus.
  * @param busIdle The condition of the bus that DmConsumerRequestEnd signals.
  * @param checkBus Asked before the device is marked busy and after every wait.
+ *                 NULL for a cleanup, which is never refused, also while the
+ *                 bus is being removed.
  * @param context Passed to checkBus.
  * @return OS_EOK when the device is busy, or the error of checkBus. The
  *         caller must call DmConsumerRequestEnd after OS_EOK, on every path.
@@ -327,6 +353,60 @@ DmConsumerWaitingCheck(
     _In_ enum DmWaitingLog            log);
 
 /**
+ * @brief Decide whether a device waits for a dependency owner, and save the
+ * answer in its Binding. The bus calls it before it publishes the device, so
+ * an owner that registers from then on finds the device waiting and releases
+ * it. Takes the bus lock and then the dependency lock itself. For the
+ * platform bus and the RP1 bus.
+ *
+ * @param consumer Device that is about to be published.
+ * @param busLock The lock of the device's bus.
+ * @param log Passed to DmConsumerWaitingCheck.
+ * @return Nonzero when the device waits. The bus then publishes it without
+ *         driver binding.
+ */
+__EXTERN int
+DmConsumerWaitingMark(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    struct usched_mtx*           busLock,
+    _In_    enum DmWaitingLog            log);
+
+/**
+ * @brief Tell whether a device is held back from its driver. The bus calls it
+ * after it published a device that DmConsumerWaitingMark held back, because
+ * the last owner may have registered in between. Takes the bus lock itself.
+ *
+ * @param consumer Device of the bus.
+ * @param busLock The lock of the device's bus.
+ * @return Nonzero while the device waits.
+ */
+__EXTERN int
+DmConsumerIsWaiting(
+    _In_ const struct DmDependencyConsumer* consumer,
+    _In_ struct usched_mtx*                 busLock);
+
+/**
+ * @brief Hand a waiting device to its driver when nothing is missing any
+ * more. Does nothing for a device that does not wait, and for one that still
+ * misses an owner. Needs the bus lock and the dependency lock.
+ *
+ * It queues a job that enables driver binding, and then sets Binding to
+ * DmConsumerBindingAllowed. Binding cannot run here, because it takes the DMA
+ * and registry locks and may start the driver. A device whose job could not
+ * be queued keeps waiting, and the next call tries again. That error is
+ * logged.
+ *
+ * @param consumer Device of the bus. Its Name and BusName are logged.
+ * @param deviceId Registry ID of the device, or UUID_INVALID while the bus
+ *                 is still publishing it. Then no job is queued, and the bus
+ *                 allows the binding itself once DmConsumerIsWaiting says so.
+ */
+__EXTERN void
+DmConsumerWaitingRelease(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       deviceId);
+
+/**
  * @brief Decide whether a device of the ACPI device bus must wait for the
  * controller that one of its connections names (stage N3 of
  * docs/acpi-input-design.md, I6). Such a device has no dependency plan. Its
@@ -346,28 +426,28 @@ DmWaitingForController(
 
 /**
  * @brief What a bus adds to the stage requests of its devices. The bus knows
- * what else uses a device, such as DMA grants and interrupt sources, and the
+ * what else uses a device, such as DMA leases and interrupt sources, and the
  * dependency layer does not. Context is passed to both checks.
  */
 struct DmConsumerStageChecks {
     /**
-     * @brief Refuse a stop, or a prepare that first releases an earlier
-     * preparation, while the bus still has users of the device. Those users
-     * may need the device's clocks and supplies until they are done. The
-     * check logs what is still in use. Required.
-     * Called from the request that marked the device busy, without the
-     * dependency lock. The users are counted under the bus lock, so the
-     * check takes the bus lock itself. While the device is busy no new user
-     * can come (the bus's PrepareDma answers OS_EBUSY then), so a check that
-     * passes stays true until the dependencies are released.
+     * @brief Tell whether DMA or an interrupt still uses what the preparation
+     * of the device holds. Those users may need the device's clocks and
+     * supplies until they are done, so the dependencies stay while the answer
+     * is yes. A bus answers no for a device whose preparation holds nothing
+     * that they could need. The callback logs what still uses the device, and
+     * the caller logs what it does about it. Required.
+     * Called with the device busy, and without the bus lock, the dependency
+     * lock and an operation lock. The callback may take the bus lock and the
+     * device registry lock itself, one at a time. While the device is busy no
+     * new user can come (the bus's PrepareDma answers OS_EBUSY then), so a
+     * zero answer stays true until the dependencies are released.
      *
      * @param context Context of the checks.
-     * @param stage DevicePrepare or DeviceStop, for the log line.
-     * @return OS_EOK when nothing uses the device, or OS_EBUSY.
+     * @return Nonzero while the device is in use.
      */
-    oserr_t (*CheckIdle)(
-        _In_ void*            context,
-        _In_ enum DeviceStage stage);
+    int (*InUse)(
+        _In_ void* context);
 
     /**
      * @brief Refuse a prepare for a device that the bus cannot bring up.
@@ -392,7 +472,7 @@ struct DmConsumerStageChecks {
  *
  * Call with the device busy, and without the bus lock and the dependency
  * lock. Takes the dependency lock for short sections only, so the owners
- * and checks->CheckIdle run without it.
+ * and checks->InUse run without it.
  *
  * @param consumer Device whose stage changes.
  * @param principal Verified nonzero process identity.
@@ -427,6 +507,28 @@ DmConsumerSetStage(
 __EXTERN oserr_t
 DmConsumerRelease(
     _InOut_ struct DmDependencyConsumer* consumer);
+
+/**
+ * @brief End what the driver of a device prepared, because the device leaves
+ * the registry or the process of its driver has ended: its supply choices and
+ * its dependencies, whatever process prepared them. A device that is still in
+ * use (checks->InUse) keeps its dependencies, and so does one whose release
+ * fails, from the failed token on. Both are logged as errors, and a later call
+ * tries again. Nothing happens for a device without a preparation, apart from
+ * its supply choices.
+ *
+ * Call with the device busy, and without the bus lock, the dependency lock and
+ * an operation lock: the owners may send requests to drivers. checks->InUse
+ * takes the locks it needs itself, and the dependency lock is taken for short
+ * sections only.
+ *
+ * @param consumer Device whose preparation ends.
+ * @param checks The checks of the device's bus.
+ */
+__EXTERN void
+DmConsumerPreparationEnd(
+    _InOut_ struct DmDependencyConsumer*        consumer,
+    _In_    const struct DmConsumerStageChecks* checks);
 
 /**
  * @brief Reset a prepared device for the process that prepared it. Only the
@@ -637,7 +739,7 @@ DmConsumerSupplyChoicesFor(
 
 /**
  * @brief Forget the supply choices of a device and the process that made
- * them, because the device goes away.
+ * them, because the device goes away or its driver has ended.
  * Needs the device to be busy, or the bus lock with the device idle.
  *
  * @param consumer Device whose choices end.
@@ -647,7 +749,7 @@ DmConsumerSupplyChoicesClear(
     _InOut_ struct DmDependencyConsumer* consumer);
 
 /**
- * @brief What a bus adds to the dependency requests of its devices
+ * @brief What a bus adds to the shared requests of its devices
  * (DmConsumerRequest).
  */
 struct DmConsumerRequestRules {
@@ -662,10 +764,10 @@ struct DmConsumerRequestRules {
 
     /**
      * @brief Tell whether the bus is shutting down. Its devices can then
-     * still stop, disable their controllers, read a clock rate and run a
-     * supply request. Every other request answers OS_EBUSY. Optional, NULL
-     * for a bus that refuses the requests of its devices itself while it
-     * goes away.
+     * still stop, disable their controllers, read a clock rate, run a
+     * supply request and read their firmware node. Every other request
+     * answers OS_EBUSY. Optional, NULL for a bus that refuses the requests
+     * of its devices itself while it goes away.
      * Called without the bus lock and the dependency lock, from the request
      * that marked the device busy. The state of a bus does not change while
      * one of its devices is busy, so it can be read then.
@@ -688,15 +790,35 @@ struct DmConsumerRequestRules {
     void (*ReleaseWaiting)(
         _In_ void* bus);
 
+    /**
+     * @brief Release the interrupt leases or sources of a device whose driver
+     * process has ended (DmConsumerDriverLost). One that could not be released
+     * is logged and stays, and the next one is released anyway. Required.
+     * Called with the device busy, and without the bus lock, the dependency
+     * lock and an operation lock. Takes the bus lock itself when the bus keeps
+     * the interrupts of its devices under it.
+     *
+     * @param context The Context of the stage checks above.
+     */
+    void (*ReleaseInterrupts)(
+        _In_ void* context);
+
+    // The lock of the device's bus, and the condition its requests wait on
+    // while another request of their device runs (DmConsumerRequestBegin).
+    struct usched_mtx*           Lock;
+    struct usched_cnd*           Idle;
+
     // The bus of the device, as it was given to DmWaitingRegisterBus. The
     // other buses are told about a new controller, this one is not.
     void*                        Bus;
 };
 
 /**
- * @brief Handle a request of a device's driver that reaches the device's
- * dependencies. Every bus whose devices have a dependency plan passes these
- * requests here, so a device answers them the same way on each bus:
+ * @brief Handle a request of a device's driver that is answered from the
+ * consumer record: the requests that reach the device's dependencies, and the
+ * description of its firmware node. Every bus whose devices have a dependency
+ * plan passes these requests here, so a device answers them the same way on
+ * each bus:
  *
  * - OSIOCTLREQUEST_DEVICE_SET_STAGE: DmConsumerSetStage.
  * - OSIOCTLREQUEST_DEVICE_RESET: DmConsumerReset.
@@ -706,6 +828,8 @@ struct DmConsumerRequestRules {
  *   DmControllerControl. After an enable, the waiting devices of every bus
  *   are checked again.
  * - OSIOCTLREQUEST_GPIO_LINE: DmConsumerGpioLine.
+ * - OSIOCTLREQUEST_FIRMWARE_NODE: FdtNodeDescriptionRead, for the device's
+ *   own node. It needs no prepared device.
  *
  * Call with the device busy (DmConsumerRequestBegin), and without the bus
  * lock and the dependency lock. The requests to owners and drivers run
@@ -736,6 +860,36 @@ DmConsumerRequest(
     _In_    enum OSIOCtlRequest                  request,
     _InOut_ void*                                buffer,
     _In_    size_t                               length,
+    _In_    const struct DmConsumerRequestRules* rules);
+
+/**
+ * @brief Undo what the driver of a device set up, because its process has
+ * ended. The DriverLost operation of a bus whose devices have a dependency
+ * record calls this (include/device-bus.h). The device stays registered with
+ * its resources. The steps:
+ * 1. Mark the device busy, as a request does, so the cleanup can change it
+ *    without the bus lock while the removal of the bus sees it as in use. The
+ *    bus is not asked, so the cleanup also runs while the bus is removed.
+ * 2. End its controller, so no more requests go to the ended driver.
+ * 3. Release its interrupts (rules->ReleaseInterrupts). The kernel has already
+ *    removed the interrupt groups of the ended process.
+ * 4. End its preparation (DmConsumerPreparationEnd). The interrupts go first,
+ *    because the dependencies are kept while one still uses the device. The
+ *    device manager has released the DMA lease of the driver already.
+ * 5. Mark the device idle again.
+ * A step that fails is logged by the code that runs it, and the next step
+ * still runs.
+ *
+ * Call without any lock. Takes the bus lock and the dependency lock itself for
+ * short sections, one after the other. Steps 3 and 4 may send requests to
+ * controller drivers, so neither lock is held for them.
+ *
+ * @param consumer The device.
+ * @param rules What the device's bus adds.
+ */
+__EXTERN void
+DmConsumerDriverLost(
+    _InOut_ struct DmDependencyConsumer*         consumer,
     _In_    const struct DmConsumerRequestRules* rules);
 
 /**
@@ -802,7 +956,11 @@ DmConsumerGpioLine(
 
 /**
  * @brief Callback invoked by cross-bus waiting notifications to check and
- * release waiting devices on a bus. Called with no locks held.
+ * release waiting devices on a bus. Called from a job that holds the waiting
+ * lock (g_waitingLock in waiting.c) and no other lock. That lock keeps the
+ * listener registered while the callback runs. The callback takes the lock of
+ * its bus and then the dependency lock itself, and must not register or
+ * unregister a listener.
  */
 typedef void (*DmWaitingBusReleaseFn)(
     _In_ void* context);
@@ -823,21 +981,6 @@ struct DmWaitingBusListener {
  */
 __EXTERN void
 DmWaitingInitialize(void);
-
-/**
- * @brief Queue a job that enables driver binding for a waiting device and log
- * the release. Binding runs without locks in the queued job.
- *
- * @param deviceId Registry ID of the device to bind.
- * @param busName Bus label for the log line (e.g. "Platform" or "RP1").
- * @param deviceName Device name for the log line.
- * @return OS_EOK when the job was queued, or OS_EUNKNOWN if queueing failed.
- */
-__EXTERN oserr_t
-DmWaitingBindDevice(
-    _In_ uuid_t      deviceId,
-    _In_ const char* busName,
-    _In_ const char* deviceName);
 
 /**
  * @brief Register a bus listener for cross-bus waiting-device notifications.

@@ -5,6 +5,7 @@
 # AML thread in firmware/acpi.
 add_library(deviced-acpi-bus STATIC
     bus.c
+    bus-log.c
     connections.c
     device.c
     interrupts.c

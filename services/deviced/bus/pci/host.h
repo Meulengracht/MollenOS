@@ -50,6 +50,21 @@ enum PciIoResourcePolicy {
 };
 
 /**
+ * @brief What a configuration request does when it crosses a PCI Express
+ * link that is down.
+ */
+enum PciHostDownLinkRead {
+    // Not known. The request may end in a bus error on the CPU side, so the
+    // scan checks the link of a port before it scans the bus behind it. A
+    // zeroed host starts here.
+    PciHostDownLinkUnknown = 0,
+
+    // The request reads as all ones and a write is dropped, as for a device
+    // that is not there. The scan does not check the link.
+    PciHostDownLinkReadsOnes
+};
+
+/**
  * @brief Registers a constructed PCI host without scanning its buses or adding devices.
  *
  * Call PciInitialize first. The caller must serialize discovery and teardown.

@@ -147,10 +147,17 @@ DmPublicationFinish(
 /**
  * @brief Register DMA routes for every device in the group before any driver starts.
  * Each finished entry remembers that it was registered, even when the device has
- * no usable route. If one registration fails, the earlier ones are kept so they
- * can be retried or removed later.
+ * no usable route.
+ *
+ * A permanent error costs only the device it came from. These are the errors
+ * that __DmStartupFromStatus turns into DmStartupFailed. The device gets one
+ * error line, is not asked again and gets no DMA, and the call goes on with the
+ * next device.
+ * Any other error ends the call. The entries before it are kept, so the call can
+ * be repeated or the group removed later.
  * @param group Finished publication group. Removal must not have started.
- * @return OS_EOK once every entry is handled, or the first registration error.
+ * @return OS_EOK once every entry is handled, or the first error that a later
+ *         attempt can fix.
  */
 __EXTERN oserr_t
 DmPublicationPrepareDma(

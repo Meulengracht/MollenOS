@@ -235,6 +235,7 @@ PciEcamHostCreate(
     host->Identification = configuration->Identification;
     host->IsExtended = 1;
     host->IoResourcePolicy = configuration->IoResourcePolicy;
+    host->DownLinkRead = configuration->DownLinkRead;
     host->Operations = &g_pciAcpiEcamOperations;
 
     if (configuration->Firmware != NULL) {

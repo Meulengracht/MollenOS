@@ -23,6 +23,7 @@
 #include <core/publication.h>
 #include <ddk/utils.h>
 #include <devices.h>
+#include <startup.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,6 +36,9 @@ enum __DmPublicationEntryState {
     __DmPublicationEntryRegistered = 0,
     // The DMA route of the device is registered too.
     __DmPublicationEntryDmaRegistered,
+    // The DMA route of the device can never be registered. The device gets no
+    // DMA and is not asked again, but a driver may still bind to it.
+    __DmPublicationEntryWithoutDma,
     // Driver binding is enabled. Only entries with BindingAllowed get here.
     __DmPublicationEntryBindingEnabled
 };
@@ -189,6 +193,18 @@ DmPublicationFinish(
     return OS_EOK;
 }
 
+// Tells whether a failed DMA registration would fail in the same way on every
+// later attempt. These are the errors that also end the startup of a bus.
+static int
+__DmaFailureIsPermanent(
+    _In_ oserr_t status)
+{
+    DmStartupResult_t result;
+
+    __DmStartupFromStatus(status, &result);
+    return result.Outcome == DmStartupFailed;
+}
+
 oserr_t
 DmPublicationPrepareDma(
     _InOut_ struct DmPublicationGroup* group)
@@ -200,13 +216,23 @@ DmPublicationPrepareDma(
         return OS_EBUSY;
     }
 
-    // Entries from an earlier attempt keep their registered route.
+    // Entries from an earlier attempt keep their registered route, or stay
+    // without DMA.
     for (entry = group->First; entry != NULL; entry = entry->Next) {
         if (entry->State != __DmPublicationEntryRegistered) {
             continue;
         }
 
         status = DmDmaRegisterDevice(*entry->DeviceId);
+        if (__DmaFailureIsPermanent(status)) {
+            // The fault is in the description of this one device, so the
+            // others go on. A bind of its driver gets OS_ENOTSUPPORTED, because
+            // the DMA service has no registered route for the device.
+            ERROR("DmPublicationPrepareDma: device %u gets no DMA, its route cannot be registered: %u",
+                  *entry->DeviceId, status);
+            entry->State = __DmPublicationEntryWithoutDma;
+            continue;
+        }
         if (status != OS_EOK) {
             WARNING("DmPublicationPrepareDma: device %u registration failed: %u", *entry->DeviceId, status);
             return status;

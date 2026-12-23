@@ -22,74 +22,43 @@
 #include <bus/rp1/child.h>
 #include <bus/rp1/dma.h>
 #include <bus/pci/device.h>
+#include <bus/pci/dma.h>
 #include <bus/pci/host.h>
 #include <internal/_syscalls.h>
 #include <ddk/utils.h>
+#include <devices.h>
 #include <stdlib.h>
 
 #include "runtime-private.h"
 #include <bus/rp1/registers.h>
 
+// Checks what the PCI host says about DMA. It is the same for every child. The
+// DMA path and the interrupt sources of each child were checked when the bus
+// was attached (__Rp1LeaveOutChildren in rp1.c), before any child was
+// published.
 static oserr_t
-__Rp1ValidateChildren(
+__Rp1CheckHostDma(
     _In_ struct Rp1Bus* bus)
 {
-    const struct FdtRp1Interrupt* interrupt;
-    struct PciDmaDescription      dma;
-    struct Rp1Child*              child;
-    oserr_t                       status;
-    uint8_t                       used[FDT_RP1_INTERRUPT_COUNT] = { 0 };
+    struct PciDmaDescription dma;
+    oserr_t                  status;
 
-    TRACE("__Rp1ValidateChildren(bus=%p, children=%u)", bus, bus->ChildCount);
-    for (child = bus->Children; child != NULL; child = child->Next) {
-        status = Rp1GetDmaDescription(bus->Parent, child->Firmware.NodeOffset, &dma);
-        if (status != OS_EOK) {
-            ERROR("__Rp1ValidateChildren: Rp1GetDmaDescription node %u failed: %u",
-                  child->Firmware.NodeOffset, status);
-            return status;
-        }
-        
-        // DMA requires a registered host before a child can access memory.
-        if (dma.Host.HostId == UUID_INVALID) {
-            WARNING("__Rp1ValidateChildren: node %u has no registered DMA host", child->Firmware.NodeOffset);
-            return OS_ENOTSUPPORTED;
-        }
-        
-        if (dma.CachePolicy == DmDmaCacheUnknown || dma.Map.Count == 0) {
-            WARNING("__Rp1ValidateChildren: node %u has unsupported DMA cache policy %u or empty map (%u ranges)",
-                    child->Firmware.NodeOffset, dma.CachePolicy, dma.Map.Count);
-            return OS_ENOTSUPPORTED;
-        }
-        
-        for (unsigned int i = 0; i < child->Firmware.InterruptCount; i++) {
-            interrupt = &child->Firmware.Interrupts[i];
-            
-            // Before allocating runtime state, check that the source uses the
-            // RP1 controller and its number fits the interrupt table.
-            if (interrupt->Controller != child->Firmware.Controller ||
-                interrupt->Number >= FDT_RP1_INTERRUPT_COUNT) {
-                WARNING("__Rp1ValidateChildren: node %u interrupt %u has controller %u, source %u (expected controller %u)",
-                        child->Firmware.NodeOffset, i, interrupt->Controller,
-                        interrupt->Number, child->Firmware.Controller);
-                return OS_EINVALPARAMS;
-            }
-            
-            if (interrupt->Type != RP1_TRIGGER_RISING_EDGE && interrupt->Type != RP1_TRIGGER_LEVEL_HIGH) {
-                WARNING("__Rp1ValidateChildren: node %u source %u has unsupported type %u",
-                        child->Firmware.NodeOffset, interrupt->Number, interrupt->Type);
-                return OS_ENOTSUPPORTED;
-            }
-            
-            if (used[interrupt->Number]) {
-                // Each source can be used by only one child, so two drivers cannot
-                // configure or release the same interrupt.
-                WARNING("__Rp1ValidateChildren: node %u duplicates source %u",
-                        child->Firmware.NodeOffset, interrupt->Number);
-                return OS_ENOTSUPPORTED;
-            }
-            
-            used[interrupt->Number] = 1;
-        }
+    status = PciHostGetDmaDescription(bus->Parent->Host, &dma);
+    if (status != OS_EOK) {
+        ERROR("__Rp1CheckHostDma: bus %p host DMA is unavailable: %u", bus, status);
+        return status;
+    }
+
+    // DMA requires a registered host before a child can access memory.
+    if (dma.Host.HostId == UUID_INVALID) {
+        WARNING("__Rp1CheckHostDma: bus %p has no registered DMA host", bus);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (dma.CachePolicy == DmDmaCacheUnknown || dma.Map.Count == 0) {
+        WARNING("__Rp1CheckHostDma: bus %p host has unsupported DMA cache policy %u or empty map (%u ranges)",
+                bus, dma.CachePolicy, dma.Map.Count);
+        return OS_ENOTSUPPORTED;
     }
     return OS_EOK;
 }
@@ -101,10 +70,9 @@ Rp1RuntimePrepareRemoval(
     struct Rp1Child* child;
 
     // Before removal, the drivers of the children must give back their
-    // clocks and pin states, and all DMA references must be
-    // released. The clock block and the GPIO block
-    // must keep working as controllers while other devices hold their
-    // clocks, pin states or GPIO lines. Keep requests available until that
+    // clocks and pin states, and all DMA leases must be released. The clock
+    // block and the GPIO block must keep working as controllers while other
+    // devices hold their clocks, pin states or GPIO lines. Keep requests available until that
     // cleanup is done, even if the device has stopped. A child whose request
     // runs may be part way through such a setup, and the state of the bus
     // must not change under that request, so it keeps the bus as well.
@@ -114,7 +82,7 @@ Rp1RuntimePrepareRemoval(
             return OS_EBUSY;
         }
 
-        if (Rp1ChildHoldsDependencies(child) || child->Resources.DmaReferences != 0) {
+        if (Rp1ChildHoldsDependencies(child) || DmDeviceDmaInUse(child->DeviceId)) {
             return OS_EBUSY;
         }
 
@@ -236,9 +204,9 @@ __Rp1CheckStart(
         return OS_ENOTSUPPORTED;
     }
     
-    status = __Rp1ValidateChildren(bus);
+    status = __Rp1CheckHostDma(bus);
     if (status != OS_EOK) {
-        WARNING("__Rp1CheckStart: __Rp1ValidateChildren bus %p failed: %u", bus, status);
+        WARNING("__Rp1CheckStart: __Rp1CheckHostDma bus %p failed: %u", bus, status);
         return status;
     }
     return OS_EOK;

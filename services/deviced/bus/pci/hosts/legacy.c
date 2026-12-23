@@ -178,6 +178,9 @@ PciLegacyHostCreate(
     bus->Identification.BusEnd = 255;
     bus->Operations = &g_pciLegacyOperations;
     bus->IoResourcePolicy = PciIoResourcePorts;
+    // The configuration ports only exist on a PC, where a request that no
+    // device answers reads as all ones.
+    bus->DownLinkRead = PciHostDownLinkReadsOnes;
 
     oserr = DeviceIoCreatePort(&bus->IoSpace, PCI_IO_BASE, PCI_IO_LENGTH);
     if (oserr != OS_EOK) {

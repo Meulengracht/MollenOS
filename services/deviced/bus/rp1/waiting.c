@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Holds RP1 children back from their drivers until every dependency of their
- * plan has an owner, as the platform bus does for its devices
- * (bus/platform/lifecycle/waiting.c).
+ * Walks the RP1 children that are held back from their drivers until every
+ * dependency of their plan has an owner, as the platform bus does for its
+ * devices (bus/platform/lifecycle/waiting.c). How a child is marked and
+ * released is in dependency/consumer/waiting.c.
  *
  * Every child has the plan of its own node. Its clocks get an owner when the
  * rp1 driver (modules/platform/rp1) enables the clock block as a clock
@@ -25,12 +26,9 @@
  * plan, on the same GPIO block in the bundled trees, so the MAC also waits
  * for the block's GPIO kind. Until then such a child is published but not
  * matched with a driver, which would only fail its DevicePrepare.
- * Rp1BusPublish decides whether a child waits (publish.c), with
- * DmConsumerWaitingCheck. After each successful controller enable
- * on this bus or on another one, Rp1WaitingRelease checks the waiting
- * children and binds the ones that now have everything, from a separate job.
- * A child whose owner never appears stays published and unbound for the life
- * of deviced.
+ * Rp1BusPublish marks a child that waits (publish.c). After each successful
+ * controller enable on this bus or on another one, Rp1WaitingRelease passes
+ * every child to DmConsumerWaitingRelease.
  */
 
 #include <ddk/utils.h>
@@ -47,29 +45,9 @@ Rp1WaitingRelease(
     _In_ struct Rp1Bus* bus)
 {
     struct Rp1Child* child;
-    oserr_t          status;
 
     for (child = bus->Children; child != NULL; child = child->Next) {
-        if (child->Binding != Rp1ChildBindingWaiting || DmConsumerWaitingCheck(&child->Consumer, DmWaitingLogNone)) {
-            continue;
-        }
-
-        // A child that is still being published has no ID yet. Its publisher
-        // sees the cleared state and lets the group bind it.
-        if (child->DeviceId == UUID_INVALID) {
-            child->Binding = Rp1ChildBindingAllowed;
-            continue;
-        }
-
-        // The job gets the device ID, because the bus and its children may
-        // be removed before the job runs. Without the job the child keeps
-        // waiting, and the next release tries again.
-        status = DmWaitingBindDevice(child->DeviceId, "RP1", child->Firmware.Name);
-        if (status != OS_EOK) {
-            continue;
-        }
-
-        child->Binding = Rp1ChildBindingAllowed;
+        DmConsumerWaitingRelease(&child->Consumer, child->DeviceId);
     }
 }
 

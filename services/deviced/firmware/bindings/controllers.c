@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Firmware decoding for the GPIO, clock, reset, power domain and pin
+ * Firmware decoding for the GPIO, clock, reset, power domain, pin and I2C
  * controllers behind a controller's device, and for the client node through
  * which a device reaches the platform firmware. Only standard bindings are
  * used: "mboxes", "gpio-controller", "#clock-cells", "#reset-cells" and
@@ -35,8 +35,9 @@
  * A client node is an enabled node whose "mboxes" property names the device.
  * The search visits every node of the tree. Clients collects the client
  * nodes, so the second pass can look at their direct children.
- * Status keeps the first decoding error, since the tree visitor cannot
- * return one.
+ * Status is the error of a device with too many client nodes, since the tree
+ * visitor cannot return one. A node whose "mboxes" does not decode sets no
+ * error: it is left out, and the search goes on.
  */
 struct __ControllerClients {
     const struct FdtTree* Tree;
@@ -127,6 +128,8 @@ __FindClients(
     // The node is a client of the device if any entry names it.
     mboxes = FdtProperty(&node->View, "mboxes", &length);
     while (mboxes != NULL && offset < length) {
+        // The line below reports a bad entry, so the decoder stays quiet.
+        FdtDecodeQuietBegin();
         status = FdtNextReference(
             search->Tree,
             mboxes,
@@ -137,10 +140,13 @@ __FindClients(
             &mailbox,
             &arguments
         );
+        FdtDecodeQuietEnd();
         if (status != OS_EOK) {
-            ERROR("__FindClients: node %u has an invalid mboxes entry at byte %u (%u)",
-                  node->NodeOffset, offset, status);
-            search->Status = status;
+            // Only this node is wrong, or its mailbox is disabled (OS_ENOENT).
+            // The size of the entry is unknown then, so the entries after it
+            // cannot be read either. The search goes on with the next node.
+            ERROR("__FindClients: node %s (%u) is skipped, its mboxes entry at byte %u names no usable mailbox (%u)",
+                  node->Name, node->NodeOffset, offset, status);
             return;
         }
 
@@ -157,6 +163,40 @@ __FindClients(
         search->Clients[search->Count++] = node->NodeOffset;
         return;
     }
+}
+
+// Tells whether the client nodes of a device are needed to find the kinds
+// that were asked for: for the way to the firmware, and for a controller
+// whose property the device's own node does not have. The pin and I2C
+// controllers are always the device's own node.
+static int
+__NeedsClients(
+    _In_ const struct FdtResources* device,
+    _In_ uint32_t                   kinds)
+{
+    uint32_t length;
+
+    if (kinds & DEVICE_CONTROLLER_FIRMWARE) {
+        return 1;
+    }
+
+    if ((kinds & DEVICE_CONTROLLER_GPIO) &&
+        FdtProperty(&device->View, "gpio-controller", &length) == NULL) {
+        return 1;
+    }
+
+    if ((kinds & DEVICE_CONTROLLER_CLOCK) &&
+        FdtProperty(&device->View, "#clock-cells", &length) == NULL) {
+        return 1;
+    }
+
+    if ((kinds & DEVICE_CONTROLLER_RESET) &&
+        FdtProperty(&device->View, "#reset-cells", &length) == NULL) {
+        return 1;
+    }
+
+    return (kinds & DEVICE_CONTROLLER_POWER_DOMAIN) &&
+           FdtProperty(&device->View, "#power-domain-cells", &length) == NULL;
 }
 
 static int
@@ -612,7 +652,8 @@ FdtFindControllerNodes(
         .ClockNode = FDT_CONTROLLER_NONE,
         .ResetNode = FDT_CONTROLLER_NONE,
         .PowerDomainNode = FDT_CONTROLLER_NONE,
-        .PinsNode = FDT_CONTROLLER_NONE
+        .PinsNode = FDT_CONTROLLER_NONE,
+        .I2cNode = FDT_CONTROLLER_NONE
     };
     struct __ControllerClients clients = {
         .Tree = tree,
@@ -622,7 +663,7 @@ FdtFindControllerNodes(
     oserr_t                    status;
 
     if (kinds == 0 || (kinds & ~(DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_FIRMWARE |
-                                 DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_RESET |
+                                 DEVICE_CONTROLLER_I2C | DEVICE_CONTROLLER_PINS | DEVICE_CONTROLLER_RESET |
                                  DEVICE_CONTROLLER_POWER_DOMAIN)) != 0) {
         ERROR("FdtFindControllerNodes: node %u has an invalid kinds mask 0x%x", node, kinds);
         return OS_EINVALPARAMS;
@@ -645,21 +686,24 @@ FdtFindControllerNodes(
 
     // Find the client nodes first. A controller that is not the device
     // itself is reached through one of them, and only through the device
-    // their "mboxes" names.
-    status = FdtWalkResources(tree, __FindClients, &clients);
-    if (status != OS_EOK) {
-        ERROR("FdtFindControllerNodes: node %u could not walk the tree (%u)", node, status);
-        return status;
-    }
+    // their "mboxes" names. A device that is every controller it was asked
+    // for needs none, so the "mboxes" of other nodes do not matter to it.
+    if (__NeedsClients(device, kinds)) {
+        status = FdtWalkResources(tree, __FindClients, &clients);
+        if (status != OS_EOK) {
+            ERROR("FdtFindControllerNodes: node %u could not walk the tree (%u)", node, status);
+            return status;
+        }
 
-    if (clients.Status != OS_EOK) {
-        ERROR("FdtFindControllerNodes: node %u client nodes could not be decoded (%u)", node, clients.Status);
-        return clients.Status;
+        if (clients.Status != OS_EOK) {
+            ERROR("FdtFindControllerNodes: node %u client nodes cannot be used (%u)", node, clients.Status);
+            return clients.Status;
+        }
     }
 
     // The GPIO controller first, then the clock controller and its routes,
-    // then the way to the firmware, the pin controller, the reset controller
-    // and the power domain controller.
+    // then the way to the firmware, the pin controller, the reset controller,
+    // the power domain controller and the I2C controller.
     if (kinds & DEVICE_CONTROLLER_GPIO) {
         status = __FindGpioNode(tree, node, device, &clients, rules, &result);
         if (status != OS_EOK) {
@@ -700,6 +744,12 @@ FdtFindControllerNodes(
         if (status != OS_EOK) {
             return status;
         }
+    }
+
+    // The device is the I2C controller itself. No property of the node says
+    // so in every tree (see the header), so there is nothing to look up.
+    if (kinds & DEVICE_CONTROLLER_I2C) {
+        result.I2cNode = node;
     }
 
     *nodes = result;

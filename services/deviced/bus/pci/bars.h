@@ -36,6 +36,7 @@ enum PciBarState {
     PciBarUnassigned,    // A resource exists, but has no address yet (it was probed as 0).
     PciBarAssigned,      // The bus range has a valid CPU address.
     PciBarOutsideWindow, // The host could not translate the bus range.
+    PciBarUnplaced,      // PciAssignHostBars gave up on it. The BAR holds no usable address.
     PciBarInvalid        // The BAR encoding or address range is invalid.
 };
 
@@ -188,18 +189,27 @@ PciRegisterBars(
  * used when a window starts there. The BARs of one device are placed largest
  * first (the lowest BAR number first for equal sizes), as Linux does. Device
  * trees written for Linux can depend on that order. The RP1 node of the
- * BCM2712 trees expects BAR1 at bus address 0 and BAR2 right after it. If
- * an assignment fails, the ones that succeeded before it stay in the inventory,
- * which makes it safe for startup to retry. Hosts with no firmware description
- * keep their existing resource policy. If a failed write cannot be rolled back,
- * later calls return OS_ENOTSUPPORTED without touching configuration space
- * until the host is torn down.
+ * BCM2712 trees expects BAR1 at bus address 0 and BAR2 right after it.
+ *
+ * A BAR that gets no address costs its own function only. Its state becomes
+ * PciBarUnplaced with one error line, and the memory or I/O decoding of the
+ * function is turned off, so the BAR cannot answer at the address it happens to
+ * hold. The other BARs and functions still get their addresses. Later calls
+ * leave such a BAR as it is, so startup can repeat the call.
+ * PciFunctionHasUnplacedBar tells the code that turns decoding on. A bridge
+ * without memory decoding forwards nothing, so the BARs behind it end up
+ * unplaced as well.
+ *
+ * Hosts with no firmware description keep their existing resource policy. If a
+ * BAR or the command register cannot be put back or decoding cannot be turned
+ * off, the whole host stops: later calls return OS_ENOTSUPPORTED without
+ * touching configuration space until the host is torn down.
  *
  * @param root The root device of the host. The device tree below it must be fully
  *             scanned and stable, and no drivers can be bound yet.
- * @return OS_EOK on success, OS_ENOTSUPPORTED after a failed rollback, or an
- *         error from allocation, address translation or writing to configuration
- *         space.
+ * @return OS_EOK when every BAR is placed or given up on. OS_EUNKNOWN when the
+ *         configuration of the host is no longer known, and OS_ENOTSUPPORTED
+ *         on every call after that.
  */
 __EXTERN oserr_t
 PciAssignHostBars(
@@ -216,5 +226,19 @@ PciAssignHostBars(
 __EXTERN int
 PciBarNeedsAddress(
     _In_ const struct PciBar* bar);
+
+/**
+ * @brief Tells whether PciAssignHostBars gave up on a BAR of one kind of a
+ * function. Decoding of that kind must stay off for the whole function, as one
+ * command register bit covers all BARs of the kind.
+ *
+ * @param bars The six BAR descriptions of the function.
+ * @param io Nonzero for I/O BARs, zero for memory BARs.
+ * @return Nonzero when a BAR of the kind is PciBarUnplaced.
+ */
+__EXTERN int
+PciFunctionHasUnplacedBar(
+    _In_ const struct PciBar bars[PCI_BAR_COUNT],
+    _In_ int                 io);
 
 #endif //!__PCI_BARS_INTERFACE__

@@ -115,10 +115,10 @@ AcpiBusDmaRouteName(
 /**
  * @brief Builds the DMA description the device manager registers for a
  * direct route: one range from 0 to the limit, the cache policy, and the
- * bus root as the DMA host.
+ * device itself as the DMA host.
  *
  * @param dma         The answer of AcpiBusDmaResolve.
- * @param hostId      The device ID of the bus root.
+ * @param hostId      The device ID of the DMA host, which is the device itself.
  * @param description Receives the description on success.
  * @return OS_EOK, or OS_ENOTSUPPORTED when the route is not direct.
  */

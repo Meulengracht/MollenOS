@@ -15,14 +15,14 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The requests of an RP1 child device (Rp1ChildResourceControl). Its
- * register resources and firmware node description are answered here.
- * Every request that reaches its dependencies goes to DmConsumerRequest
- * (dependency/consumer/requests.c), as on the platform bus: its stage,
- * clocks, supplies and reset, its GPIO lines, and the controller requests of
- * the clock block and the GPIO block. This file adds the rules of the RP1
- * bus to those requests (__Rp1RequestRules). Rp1ChildResourcesDestroy releases the registered
- * resources once every user of the child has stopped. Rp1ChildPreparationEnd
- * releases what a driver prepared once the process of that driver ended.
+ * register resources are answered here. Every other request goes to
+ * DmConsumerRequest (dependency/consumer/requests.c), as on the platform
+ * bus: its stage, clocks, supplies and reset, its GPIO lines, its firmware
+ * node description, and the controller requests of the clock block and the
+ * GPIO block. This file adds the rules of the RP1 bus to those requests, and
+ * to the cleanup after a driver whose process ended (Rp1RequestRules).
+ * Rp1ChildResourcesDestroy releases the registered resources once every user of
+ * the child has stopped.
  *
  * Every child has a dependency plan, decoded from its own node: its clocks,
  * supplies, pin states and GPIO lines. The rp1 driver switches the clocks
@@ -45,55 +45,15 @@
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/controller.h>
 #include <dependency/owners.h>
-#include <firmware/tree/node.h>
 #include <ddk/devices/controller.h>
 #include <ddk/utils.h>
-#include <string.h>
+#include <devices.h>
 
 // The kinds of controller an RP1 child may work as: the clock block is a
 // clock controller, and the GPIO block a GPIO and pin controller. The
 // firmware kind and the I2C kind are refused. No RP1 block talks to the
 // platform firmware, and deviced uses no I2C controller of RP1.
 #define RP1_CONTROLLER_KINDS (DEVICE_CONTROLLER_CLOCK | DEVICE_CONTROLLER_GPIO | DEVICE_CONTROLLER_PINS)
-
-// Copies one window of the child's firmware node description to the driver.
-// This reads firmware data only, so it is allowed before DevicePrepare, the
-// same as on the platform bus. The driver decodes the bindings itself.
-static oserr_t
-__Rp1FirmwareNodeRequest(
-    _In_    struct Rp1Child* child,
-    _InOut_ void*            buffer,
-    _In_    size_t           length)
-{
-    struct DeviceFirmwareNodeRequest* request = buffer;
-    oserr_t                           status;
-
-    if (buffer == NULL || length != sizeof(struct DeviceFirmwareNodeRequest)) {
-        ERROR("__Rp1FirmwareNodeRequest: device %u has invalid buffer %p length %zu, expected %zu",
-              child->DeviceId, buffer, length, sizeof(struct DeviceFirmwareNodeRequest));
-        return OS_EINVALPARAMS;
-    }
-
-    // The answer goes back in the same buffer. Clear what the driver sent,
-    // so bytes past the copied window are zero. FdtNodeDescriptionRead
-    // refuses a depth above DEVICE_FIRMWARE_NODE_MAX_DEPTH.
-    memset(&request->Data[0], 0, sizeof(request->Data));
-    status = FdtNodeDescriptionRead(
-        child->Bus->Host->Tree,
-        child->Firmware.NodeOffset,
-        request->Depth,
-        request->Offset,
-        &request->Data[0],
-        sizeof(request->Data),
-        &request->Length,
-        &request->Count
-    );
-    if (status != OS_EOK) {
-        ERROR("__Rp1FirmwareNodeRequest: device %u node %u description at depth %u and offset %u could not be "
-              "read (%u)", child->DeviceId, child->Firmware.NodeOffset, request->Depth, request->Offset, status);
-    }
-    return status;
-}
 
 // Tells whether the plan of a child holds an entry that an owner serves,
 // such as a clock of the clock block or a pin state of the GPIO block. A plan
@@ -188,45 +148,39 @@ Rp1ChildRequirePrepared(
     return OS_EOK;
 }
 
-// Tells whether DMA references or an interrupt source still use the child.
-// Disabling an interrupt leaves its reservation in place.
-static int
-__Rp1ChildInUse(
-    _In_ const struct Rp1Child* child)
-{
-    if (child->Resources.DmaReferences != 0) {
-        return 1;
-    }
-    return Rp1RuntimeChildHoldsSource(child);
-}
-
-// The CheckIdle entry of the RP1 bus, see struct DmConsumerStageChecks. The
+// The InUse entry of the RP1 bus, see struct DmConsumerStageChecks. The
 // driver must release its DMA buffers and interrupt sources before the
 // clocks can be restored, or a late interrupt would reach a device without
-// a clock. A child whose plan names no owned entry has nothing to take away.
-// Runs from the child's request, without the dependency lock. The DMA
-// references and the sources of the runtime are kept under the bus lock, so
-// the check takes it.
-static oserr_t
-__StageCheckIdle(
-    _In_ void*            context,
-    _In_ enum DeviceStage stage)
+// a clock. A child whose plan names no owned entry has nothing to take away,
+// so DMA and interrupts never keep its preparation.
+// Disabling an interrupt leaves its reservation in place. Call with the child
+// busy, or once the registry has removed it. Takes the registry lock, and then
+// the bus lock for the sources, which are part of the runtime that all
+// children share.
+static int
+__Rp1ChildInUse(
+    _In_ void* context)
 {
     struct Rp1Child* child = context;
-    oserr_t          status = OS_EOK;
+    int              holdsSource;
 
     if (!__Rp1ChildHasOwnedEntries(child)) {
-        return OS_EOK;
+        return 0;
+    }
+
+    if (DmDeviceDmaInUse(child->DeviceId)) {
+        WARNING("__Rp1ChildInUse: device %u still holds a DMA lease", child->DeviceId);
+        return 1;
     }
 
     usched_mtx_lock(&child->Bus->Lock);
-    if (__Rp1ChildInUse(child)) {
-        WARNING("__StageCheckIdle: device %u stage %u still holds %u DMA references or an interrupt source (%u)",
-                child->DeviceId, stage, child->Resources.DmaReferences, OS_EBUSY);
-        status = OS_EBUSY;
-    }
+    holdsSource = Rp1RuntimeChildHoldsSource(child);
     usched_mtx_unlock(&child->Bus->Lock);
-    return status;
+    if (holdsSource) {
+        WARNING("__Rp1ChildInUse: device %u still holds an interrupt source", child->DeviceId);
+        return 1;
+    }
+    return 0;
 }
 
 // The CheckPrepare entry of the RP1 bus. A child is prepared on C0 only, the
@@ -259,15 +213,28 @@ __Rp1RulesIsShuttingDown(
     return Rp1BusIsShuttingDown(bus);
 }
 
-// Fills in what the RP1 bus adds to the dependency requests of a child: its
-// stage checks, the kinds of controller a child may work as, the refusals
-// while the bus shuts down, and the release of its waiting children.
+// The ReleaseInterrupts entry of the RP1 bus, see struct
+// DmConsumerRequestRules. The sources are part of the runtime that all
+// children share, so they are released under the bus lock, as an interrupt
+// request does. The calls send nothing to a driver. Each source that stays is
+// logged.
 static void
-__Rp1RequestRules(
+__Rp1ReleaseInterrupts(
+    _In_ void* context)
+{
+    struct Rp1Child* child = context;
+
+    usched_mtx_lock(&child->Bus->Lock);
+    Rp1RuntimeReleaseChildSources(child);
+    usched_mtx_unlock(&child->Bus->Lock);
+}
+
+void
+Rp1RequestRules(
     _In_  struct Rp1Child*               child,
     _Out_ struct DmConsumerRequestRules* rules)
 {
-    rules->Stage.CheckIdle = __StageCheckIdle;
+    rules->Stage.InUse = __Rp1ChildInUse;
     rules->Stage.CheckPrepare = __StageCheckPrepare;
     rules->Stage.Context = child;
     rules->ControllerKinds = RP1_CONTROLLER_KINDS;
@@ -276,6 +243,9 @@ __Rp1RequestRules(
     // Takes the bus lock and the dependency lock itself, and skips a bus
     // that is shutting down.
     rules->ReleaseWaiting = Rp1WaitingReleaseCallback;
+    rules->ReleaseInterrupts = __Rp1ReleaseInterrupts;
+    rules->Lock = &child->Bus->Lock;
+    rules->Idle = &child->Bus->Idle;
     rules->Bus = child->Bus;
 }
 
@@ -288,7 +258,7 @@ __Rp1ChildResourcesRequest(
     _Out_ void*            buffer,
     _In_  size_t           length)
 {
-    struct DeviceResources*  resources = &child->Resources.Published;
+    struct DeviceResources*  resources = &child->Resources;
     const PciNativeHeader_t* parent;
     oserr_t                  status;
 
@@ -336,8 +306,8 @@ __Rp1ChildResourcesRequest(
     return OS_EOK;
 }
 
-// Answers the requests that read the child's description here, and passes
-// every other request on to DmConsumerRequest with the rules of this bus.
+// Answers the resources request here, and passes every other request on to
+// DmConsumerRequest with the rules of this bus.
 // Call with the child busy and without the bus lock.
 oserr_t
 Rp1ChildResourceControl(
@@ -352,58 +322,14 @@ Rp1ChildResourceControl(
     // The request gate refused the request already if the bus is not set up
     // (__Rp1CheckBus in child.c). DmConsumerRequest refuses the requests that
     // set something up once the bus is shutting down.
-    switch (request) {
-        case OSIOCTLREQUEST_FIRMWARE_NODE:
-            return __Rp1FirmwareNodeRequest(child, buffer, length);
-
-        case OSIOCTLREQUEST_DEVICE_RESOURCES:
-            return __Rp1ChildResourcesRequest(child, buffer, length);
-
-        default:
-            break;
+    if (request == OSIOCTLREQUEST_DEVICE_RESOURCES) {
+        return __Rp1ChildResourcesRequest(child, buffer, length);
     }
 
     // DmConsumerRequest logs its own failures, and answers OS_ENOTSUPPORTED
     // for a request it does not know.
-    __Rp1RequestRules(child, &rules);
+    Rp1RequestRules(child, &rules);
     return DmConsumerRequest(&child->Consumer, child->DeviceId, principal, request, buffer, length, &rules);
-}
-
-void
-Rp1ChildPreparationEnd(
-    _InOut_ struct Rp1Child* child)
-{
-    uint32_t references;
-    int      inUse;
-    oserr_t  status;
-
-    // The driver's supply choices end with the driver.
-    DmConsumerSupplyChoicesClear(&child->Consumer);
-
-    if (child->Consumer.Preparation != NULL) {
-        // DMA and interrupt users keep the clocks in use, so a child that
-        // still has them keeps its dependencies. A child whose plan names no
-        // owned entry has nothing to take away. The DMA references and the
-        // sources are kept under the bus lock.
-        usched_mtx_lock(&child->Bus->Lock);
-        inUse = __Rp1ChildHasOwnedEntries(child) && __Rp1ChildInUse(child);
-        references = child->Resources.DmaReferences;
-        usched_mtx_unlock(&child->Bus->Lock);
-        if (inUse) {
-            ERROR("Rp1ChildPreparationEnd: device %u keeps its dependencies, it still holds %u DMA references "
-                  "or an interrupt source", child->DeviceId, references);
-            return;
-        }
-
-        // The releases may send requests to the rp1 driver, so no lock is
-        // held for them.
-        status = DmConsumerRelease(&child->Consumer);
-        if (status != OS_EOK) {
-            ERROR("Rp1ChildPreparationEnd: device %u dependencies could not be released (%u)",
-                  child->DeviceId, status);
-            return;
-        }
-    }
 }
 
 oserr_t
@@ -426,14 +352,19 @@ Rp1ChildResourcesDestroy(
     // whose release fails. Keep the child then, so that the call can be
     // repeated.
     if (child->Consumer.Preparation != NULL) {
-        if (__Rp1ChildHasOwnedEntries(child) && __Rp1ChildInUse(child)) {
-            WARNING("Rp1ChildResourcesDestroy: device %u still holds %u DMA references or an interrupt source",
-                    child->DeviceId, child->Resources.DmaReferences);
+        if (__Rp1ChildInUse(child)) {
+            WARNING("Rp1ChildResourcesDestroy: device %u keeps its dependencies and is not destroyed",
+                    child->DeviceId);
             return OS_EBUSY;
         }
 
-        // The releases may send requests to the rp1 driver, so no lock is
-        // held for them. No request of the child runs any more.
+        // No bus lock and no dependency lock is held for the releases, and
+        // no request of the child runs any more. The PCI critical section is
+        // held, because the PCI host destroys the bus inside it
+        // (__PciDestroyDevice). That is safe: Rp1RuntimeStop refuses the
+        // removal while a child still holds a dependency that an owner
+        // serves (Rp1ChildHoldsDependencies). Only fixed entries are left
+        // here, and their release sends nothing to a driver.
         status = DmConsumerRelease(&child->Consumer);
         if (status != OS_EOK) {
             ERROR("Rp1ChildResourcesDestroy: device %u dependencies could not be released (%u)",
@@ -443,7 +374,7 @@ Rp1ChildResourcesDestroy(
     }
 
     DmConsumerPlanFree(&child->Consumer);
-    status = DmIoDestroy(child->Resources.Published.Registers, DEVICE_MAX_REGISTERS);
+    status = DmIoDestroy(child->Resources.Registers, DEVICE_MAX_REGISTERS);
     if (status != OS_EOK) {
         ERROR("Rp1ChildResourcesDestroy: device %u could not destroy registered resources (%u)",
               child->DeviceId, status);

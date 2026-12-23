@@ -26,16 +26,16 @@
 
 // Forward declarations
 struct Rp1Child;
+struct DmConsumerRequestRules;
 
 // The device operations of every RP1 child device. The context of a
 // registration that uses them is the child's struct Rp1Child.
 extern const DmDeviceBusOperations_t g_rp1ChildBusOperations;
 
 /**
- * @brief Answer a request of a child's driver: its resources and its
- * firmware node description here, and every request
- * that reaches its dependencies through DmConsumerRequest
- * (dependency/consumer/consumer.h), with the rules of this bus.
+ * @brief Answer a request of a child's driver: its resources here, and every
+ * other request through DmConsumerRequest (dependency/consumer/consumer.h),
+ * with the rules of this bus.
  *
  * @param child Child kept alive by a resource reference. The caller marked
  *              the child busy and does not hold Bus->Lock.
@@ -53,6 +53,30 @@ Rp1ChildResourceControl(
     _In_    enum OSIOCtlRequest request,
     _InOut_ void*               buffer,
     _In_    size_t              length);
+
+/**
+ * @brief Fill in what the RP1 bus adds to the shared requests of a child,
+ * for DmConsumerRequest:
+ * - A stop, or a prepare that first releases an earlier preparation, is
+ *   refused with OS_EBUSY while DMA or an interrupt still uses the child. A
+ *   child whose plan names no owned entry is never held back by them.
+ * - A child is prepared on the C0 chip only.
+ * - A child may work as a clock, GPIO or pin controller.
+ * - While the bus shuts down, only requests that give something back run.
+ * - After a controller enable, the waiting children of the bus are checked
+ *   (Rp1WaitingReleaseCallback, which takes the bus lock and the dependency
+ *   lock itself).
+ * - After its driver's process ended, the interrupt sources of a child are
+ *   released under the bus lock (Rp1RuntimeReleaseChildSources).
+ * Needs no lock.
+ *
+ * @param child The child. It must outlive the use of rules.
+ * @param rules Receives the rules.
+ */
+__EXTERN void
+Rp1RequestRules(
+    _In_  struct Rp1Child*               child,
+    _Out_ struct DmConsumerRequestRules* rules);
 
 /**
  * @brief Set up the dependency record of a child when the bus collects it.
@@ -118,30 +142,16 @@ Rp1ChildRequirePrepared(
  * which a registry that removed the child never leaves behind. Call without
  * the bus lock and the dependency lock: releasing the dependencies of a
  * driver that never called DeviceStop goes through their owners, which may
- * send requests to drivers.
+ * send requests to drivers. The PCI host calls this inside the PCI critical
+ * section when it is destroyed. Rp1RuntimeStop has refused the removal before
+ * that while a child still held a dependency that an owner serves, so nothing
+ * is sent to a driver then.
  *
  * @param child Unpublished child whose hardware has stopped.
  * @return Cleanup status. On failure, keep the remaining resources for retry.
  */
 __EXTERN oserr_t
 Rp1ChildResourcesDestroy(
-    _InOut_ struct Rp1Child* child);
-
-/**
- * @brief Release what the driver of a child prepared, because the process of
- * that driver has ended: the supply choices and the dependencies (clocks,
- * pin states and GPIO lines), whatever process prepared them. A child that
- * still holds DMA references or an interrupt source keeps its dependencies,
- * and that is logged. A failed release of a dependency is logged as well, and
- * keeps that token for a later cleanup. The registered resources stay.
- * Call with the child busy and without the bus lock and the dependency lock:
- * the releases may send requests to the rp1 driver. Takes the bus lock
- * itself for the check of the DMA and interrupt users.
- *
- * @param child The child whose driver ended.
- */
-__EXTERN void
-Rp1ChildPreparationEnd(
     _InOut_ struct Rp1Child* child);
 
 #endif //!__DEVICED_RP1_CHILD_H__

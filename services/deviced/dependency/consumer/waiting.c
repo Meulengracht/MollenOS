@@ -15,13 +15,17 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Decides whether a device must wait for a dependency owner before it is
- * given to a driver.
+ * given to a driver, and keeps that state in the consumer record of the
+ * device.
  *
  * A driver cannot finish DevicePrepare while a clock, supply or other
  * dependency has no owner. Handing it the device anyway only produces a failed
- * prepare and a driver that gives up. So the bus of the device keeps it
- * published but does not match it with a driver, and asks again when an owner
- * registers. The platform bus does that in bus/platform/lifecycle/waiting.c.
+ * prepare and a driver that gives up. So the device is published but not
+ * matched with a driver (DmConsumerWaitingMark). When an owner registers, the
+ * platform bus and the RP1 bus walk their devices and pass each one to
+ * DmConsumerWaitingRelease. It binds a device that misses nothing any more,
+ * from a separate job. A device whose owner never appears stays published and
+ * unassigned for the life of deviced.
  *
  * Most waiting devices have no driver at all, for example the audio codec on
  * the Raspberry Pi 4. Their detail is only traced, unless the caller asks
@@ -69,27 +73,6 @@ __BindWaitingDevice(
     if (status != OS_EOK) {
         WARNING("__BindWaitingDevice: device %u could not be bound (%u)", deviceId, status);
     }
-}
-
-oserr_t
-DmWaitingBindDevice(
-    _In_ uuid_t      deviceId,
-    _In_ const char* busName,
-    _In_ const char* deviceName)
-{
-    uuid_t job;
-
-    // The job is the only thing that binds the device. Without it the caller
-    // leaves the device waiting so the next release pass tries again.
-    job = usched_job_queue(__BindWaitingDevice, (void*)(uintptr_t)deviceId);
-    if (job == UUID_INVALID) {
-        ERROR("DmWaitingBindDevice: device %u binding job could not be queued, the device keeps waiting",
-              deviceId);
-        return OS_EUNKNOWN;
-    }
-
-    NOTICE("%s: %s has every dependency owner, binding its driver", busName, deviceName);
-    return OS_EOK;
 }
 
 void
@@ -169,6 +152,13 @@ DmWaitingNotifyOtherBuses(
 }
 
 static const char*
+__BusName(
+    _In_ const struct DmDependencyConsumer* consumer)
+{
+    return consumer->BusName != NULL ? consumer->BusName : "Platform";
+}
+
+static const char*
 __KindName(
     _In_ enum FdtPlatformDependencyKind kind)
 {
@@ -179,6 +169,7 @@ __KindName(
         case FdtPlatformReset:  return "reset";
         case FdtPlatformPins:   return "pin state";
         case FdtPlatformGpio:   return "GPIO line";
+        case FdtPlatformI2c:    return "I2C controller";
     }
     return "dependency";
 }
@@ -193,7 +184,7 @@ __WaitingLog(
     const struct FdtPlatformDependency* dependency = &consumer->Plan[first];
     const struct FdtResources*          node = FdtTreeNode(consumer->Tree, dependency->NodeOffset);
     const struct FdtResources*          state;
-    const char*                         busName = consumer->BusName != NULL ? consumer->BusName : "Platform";
+    const char*                         busName = __BusName(consumer);
     char                                what[96];
 
     if (dependency->Kind == FdtPlatformPins) {
@@ -253,6 +244,73 @@ DmConsumerWaitingCheck(
         __WaitingLog(consumer, first, missing, log);
     }
     return missing != 0;
+}
+
+int
+DmConsumerWaitingMark(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    struct usched_mtx*           busLock,
+    _In_    enum DmWaitingLog            log)
+{
+    int waiting;
+
+    // Decide and mark under the bus lock, so an owner that registers from now
+    // on sees the mark and releases the device.
+    usched_mtx_lock(busLock);
+
+    // The check asks the owners, which the dependency lock protects.
+    DmDependencyLock();
+    waiting = DmConsumerWaitingCheck(consumer, log);
+    DmDependencyUnlock();
+    consumer->Binding = waiting ? DmConsumerBindingWaiting : DmConsumerBindingAllowed;
+    usched_mtx_unlock(busLock);
+    return waiting;
+}
+
+int
+DmConsumerIsWaiting(
+    _In_ const struct DmDependencyConsumer* consumer,
+    _In_ struct usched_mtx*                 busLock)
+{
+    int waiting;
+
+    usched_mtx_lock(busLock);
+    waiting = consumer->Binding == DmConsumerBindingWaiting;
+    usched_mtx_unlock(busLock);
+    return waiting;
+}
+
+void
+DmConsumerWaitingRelease(
+    _InOut_ struct DmDependencyConsumer* consumer,
+    _In_    uuid_t                       deviceId)
+{
+    uuid_t job;
+
+    if (consumer->Binding != DmConsumerBindingWaiting || DmConsumerWaitingCheck(consumer, DmWaitingLogNone)) {
+        return;
+    }
+
+    // A device that is still being published has no ID yet. Its publisher
+    // sees the changed state (DmConsumerIsWaiting) and allows the binding
+    // itself.
+    if (deviceId == UUID_INVALID) {
+        consumer->Binding = DmConsumerBindingAllowed;
+        return;
+    }
+
+    // The job is the only thing that binds the device. Without it the device
+    // keeps waiting, so the next release tries again. The job gets the device
+    // ID, because the bus and its devices may be removed before it runs.
+    job = usched_job_queue(__BindWaitingDevice, (void*)(uintptr_t)deviceId);
+    if (job == UUID_INVALID) {
+        ERROR("DmConsumerWaitingRelease: device %u binding job could not be queued, the device keeps waiting",
+              deviceId);
+        return;
+    }
+
+    NOTICE("%s: %s has every dependency owner, binding its driver", __BusName(consumer), consumer->Name);
+    consumer->Binding = DmConsumerBindingAllowed;
 }
 
 int

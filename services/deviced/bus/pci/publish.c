@@ -27,6 +27,7 @@
 #include <bus/pci/discovery.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/strings.h>
+#include <core/dma.h>
 #include <core/io.h>
 #include <device-bus.h>
 #include <firmware/bindings/pci.h>
@@ -267,7 +268,17 @@ __PciRetryAttachments(
     struct DmStartupResult result;
     oserr_t                status;
 
+    // A handler turns the memory decoding of its function on itself. That must
+    // not happen while a memory BAR has no address, so the function stays
+    // without an attachment. The host and its other functions go on.
     __DmStartupFromStatus(device->AttachmentStatus, &result);
+    if (result.Outcome == DmStartupRetry && PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {
+        ERROR("__PciRetryAttachments: %u:%u:%u.%u is not attached, a memory BAR has no address",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function);
+        device->AttachmentStatus = OS_ENOTSUPPORTED;
+        result.Outcome = DmStartupFailed;
+    }
+
     if (result.Outcome == DmStartupRetry) {
         status = device->Handler->Attach(device, &device->Resources, &device->Attachment);
         device->AttachmentStatus = status;
@@ -366,16 +377,40 @@ __PciReleasePublishedIo(
     return OS_EOK;
 }
 
+// Runs the PrepareHardware callback of one function. DmDmaBeginHostStart takes
+// the DMA lock and refuses a host that must stay stopped. The function is the
+// DMA host of the devices behind it.
+// The DMA lock is taken before the PCI critical section, as everywhere: a
+// request that turns DMA on, a DMA bind and a DMA stop hold the DMA lock when
+// they enter the section. With the other order here, this job and one of those
+// could each hold the lock that the other one waits for.
+static void
+__PciPrepareAttachment(
+    _In_  PciDevice_t*            device,
+    _Out_ struct DmStartupResult* result)
+{
+    oserr_t status;
+
+    status = DmDmaBeginHostStart(device->DeviceId);
+    if (status != OS_EOK) {
+        WARNING("__PciPrepareAttachment: device %u host DMA admission failed (%u)", device->DeviceId, status);
+        __DmStartupFromStatus(status, result);
+        return;
+    }
+
+    PciCriticalSectionEnter();
+    device->Handler->PrepareHardware(device->Attachment, result);
+    PciCriticalSectionLeave();
+    DmDmaEndHostStart();
+}
+
 static void
 __PciPrepareHardware(
     _In_  PciDevice_t*            device,
     _Out_ struct DmStartupResult* result)
 {
     if (device->Attachment != NULL && device->Handler->PrepareHardware != NULL) {
-        PciCriticalSectionEnter();
-        device->Handler->PrepareHardware(device->Attachment, result);
-        PciCriticalSectionLeave();
-
+        __PciPrepareAttachment(device, result);
         if (result->Outcome != DmStartupComplete) {
             ERROR("__PciPrepareHardware: device %u at %u:%u:%u.%u not ready (%u); descriptions kept",
                 device->DeviceId, device->Host->Identification.Segment,

@@ -58,8 +58,13 @@ enum DmDeviceState {
  *
  * ActiveRequests counts in-flight operations (such as ioctls or DescribeDma)
  * that run without g_dmDevicesLock held, so the entry and its Bus.Context stay
- * valid until those calls finish. A successful PrepareDma swaps one
- * ActiveRequests count for one DmaLeases count.
+ * valid until those calls finish.
+ *
+ * DmaLeases counts the DMA leases on the device (struct DmDmaLease). It is the
+ * only count of DMA users, and the buses read it with DmDeviceDmaInUse. It goes
+ * up before the bus is asked to prepare DMA, and down when the bus refuses or
+ * the lease is released. The DMA request holds an ActiveRequests count until
+ * the bus has answered.
  */
 typedef struct DmDevice {
     element_t                 Header;

@@ -64,20 +64,23 @@ typedef void (*FdtRp1DeviceFn)(
 /**
  * @brief Find devices directly attached to the RP1 controller under this host.
  *
- * Checks all children and the controller's firmware ID before calling callback.
- * Disabled nodes are skipped. Malformed or unsupported resources cause an error
- * before any callbacks, so callers do not receive an incomplete device list.
+ * Checks the RP1 bus node and the controller's firmware ID before calling
+ * callback, so a bus that cannot be used gives no child at all. Disabled nodes
+ * are skipped. A child whose resources are malformed or unsupported is left out
+ * with one error line, and the others are handed out.
  *
  * @param host PCI host whose RP1 controller should be examined.
  * @param ranges CPU physical memory ranges assigned to this RP1 endpoint by
  *               the bus owner. Firmware descriptions alone do not assign memory.
- *               Every child register range must fit inside one assigned range.
+ *               Together they must cover the "ranges" of the RP1 bus, or no
+ *               child is handed out. A child is left out unless every
+ *               register range of it fits inside one of them.
  * @param rangeCount Number of entries in ranges; zero permits NULL.
  * @param callback Called with each device's temporary description; copy it if
  *                 needed later. Keep host->Tree alive while using its strings.
  * @param context Caller data passed to callback.
  * @return OS_EOK on success, OS_ENOENT if no RP1 controller is described, or
- *         an error for invalid, ambiguous, or unsupported resource descriptions.
+ *         an error for an invalid, ambiguous or unsupported bus description.
  */
 __EXTERN oserr_t
 FdtEnumerateRp1Children(
