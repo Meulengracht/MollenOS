@@ -17,11 +17,12 @@
  *
  * Bridge between the adapter registry and the packet layer.
  *
- * The adapter registry (adapters/) talks to the network drivers on its own
- * worker thread, and the stack runs on another. The bridge hands work between
- * them through bounded queues of record indices: received buffers and transmit
- * results go to the stack, and returned buffers go to the adapters. A frame
- * to send is written straight into a transmit slot of its adapter (see
+ * The stack worker talks to the network drivers through the adapter registry
+ * (adapters/) and then runs a pass of the stack. The registry reports through
+ * hooks, and a device removal runs them on another thread. The bridge hands work
+ * between the two through bounded queues of record indices: received buffers and
+ * transmit results go to the stack, and returned buffers go to the adapters. A
+ * frame to send is written straight into a transmit slot of its adapter (see
  * NetBridgeTxBegin), so no frame waits in the bridge.
  *
  * Rules of the hook side. The hook side is the code that runs inside the hooks
@@ -331,6 +332,32 @@ typedef struct NetBridgeRx {
 __EXTERN bool
 NetBridgeRxHasWork(
     _In_ NetBridge_t* bridge);
+
+/**
+ * @brief Tells if the list of received frames that wait for the worker has room for
+ * count more. The runtime asks this before it reads a driver message, which can
+ * report many frames at once. Frames that a protocol holds do not count, since
+ * they are no longer in the list. Nothing is changed.
+ *
+ * Only the stack worker may call this. It is the thread that empties the list, so
+ * the number of waiting frames can only grow while it looks (see
+ * NetRingGetCount). It grows when a ReceivePacket hook runs on another thread.
+ * Today only the worker runs that hook, in the message it reads after this call,
+ * and the answer is then exact. With a hook on another thread, both directions of
+ * a stale answer are safe:
+ * - The answer is true, and a hook has filled places since. The frames that find
+ *   no record are dropped by the adapter and counted in RxRefusedFull.
+ * - The answer is false for frames that the worker takes later in the same round.
+ *   The driver message waits for one more round.
+ *
+ * @param count Number of frames. The answer is always false for more than
+ *        NetBridgeConfig_t.RxRecords.
+ * @return true if count more frames fit.
+ */
+__EXTERN bool
+NetBridgeRxHasRoom(
+    _In_ NetBridge_t* bridge,
+    _In_ uint32_t     count);
 
 /**
  * @brief Takes the next received packet.

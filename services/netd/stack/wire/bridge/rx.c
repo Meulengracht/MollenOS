@@ -142,6 +142,15 @@ NetBridgeRxHasWork(
     return NetRingGetCount(&bridge->RxReady) != 0;
 }
 
+bool
+NetBridgeRxHasRoom(
+    _In_ NetBridge_t* bridge,
+    _In_ uint32_t     count)
+{
+    // The list has one place for each receive record.
+    return bridge->Config.RxRecords - NetRingGetCount(&bridge->RxReady) >= count;
+}
+
 oserr_t
 NetBridgeRxNext(
     _In_  NetBridge_t*   bridge,

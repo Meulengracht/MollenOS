@@ -31,12 +31,14 @@
 #include <string.h>
 
 // The kinds of work of the stack worker, in the order they run within a round
-// of the scheduler. Work that restores capacity (returns, transmit results)
-// and changes the configuration (lifecycle, commands) comes before the work
-// that uses them. The modules that have work of their own share one slot (see
+// of the scheduler. The messages of the drivers come first, since they bring the
+// frames, results and state changes that the other kinds handle. Work that restores
+// capacity (returns, transmit results) and changes the configuration (lifecycle,
+// commands) comes before the work that uses them. The modules that have work of their own share one slot (see
 // NetCoreGetModuleWorkSource).
 enum __Work {
-    WORK_STORAGE_RETURN = 0,
+    WORK_ADAPTER = 0,
+    WORK_STORAGE_RETURN,
     WORK_TX_RESULT,
     WORK_LIFECYCLE,
     WORK_COMMAND,
@@ -53,7 +55,8 @@ _Static_assert(WORK_COUNT <= NET_SCHEDULER_MAX_SOURCES, "the scheduler must have
  */
 
 // Fills in the scheduler configuration of the stack: the clock, the limits of
-// a pass and one source per kind of work. Every source gets the same quota.
+// a pass and one source per kind of work. Every source gets the same quota, unless
+// the configuration gave the adapter source its own.
 // The module slot is always filled in, because modules can be added after
 // this runs. It has no work while no module has.
 static void
@@ -70,6 +73,7 @@ __FillWorkConfig(
     workOut->MaxPassNanoseconds = core->Config.MaxPassNanoseconds;
 
     workOut->SourceCount = WORK_COUNT;
+    workOut->Sources[WORK_ADAPTER] = core->Config.Adapters;
     NetBridgeGetReturnSource(core->Bridge, &workOut->Sources[WORK_STORAGE_RETURN]);
     NetBridgeGetTxResultSource(core->Bridge, &workOut->Sources[WORK_TX_RESULT]);
     NetCoreGetLifecycleSource(core, &workOut->Sources[WORK_LIFECYCLE]);
@@ -79,7 +83,7 @@ __FillWorkConfig(
     NetCoreGetTimerSource(core, &workOut->Sources[WORK_TIMER]);
 
     for (i = 0; i < WORK_COUNT; i++) {
-        if (workOut->Sources[i].RunOne != NULL) {
+        if (workOut->Sources[i].RunOne != NULL && workOut->Sources[i].Quota == 0) {
             workOut->Sources[i].Quota = core->Config.SourceQuota;
         }
     }

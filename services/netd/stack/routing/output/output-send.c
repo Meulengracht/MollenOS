@@ -288,8 +288,15 @@ __SendNow(
     // The frame ends in the commit, whatever the result is.
     oserr = config->CommitPacket(config->FrameContext, &frame, &packet->Completion);
     if (oserr != OS_EOK) {
-        WARNING("NET-OUTPUT: the bridge refused a frame for interface slot %u: %u",
-                input->Choice->Path.Interface.Slot, oserr);
+        // Another thread serves the ports, so a port can stop or lose its link
+        // while the frame is written. The commit then returns OS_ENOTCONNECTED,
+        // which is normal and not logged. A bridge that faulted returns it too,
+        // but has logged the fault itself. OS_ENOENT is logged: a port is never
+        // removed while a frame is open, so it means that the frame was lost.
+        if (oserr != OS_ENOTCONNECTED) {
+            WARNING("NET-OUTPUT: the bridge refused a frame for interface slot %u: %u",
+                    input->Choice->Path.Interface.Slot, oserr);
+        }
         return oserr;
     }
     output->Stats.PacketsSent++;
@@ -517,7 +524,9 @@ __CopyWaitingFrame(
 
 // Sends a waiting frame through a control place of the bridge. The packet of
 // the frame stays with the caller. Returns OS_EOK if the bridge has the frame
-// and will run its completion.
+// and will run its completion. Each step logs its own failure, because the same
+// status can be normal in one step and a fault in another. A port that stopped,
+// lost its link or was removed is normal and is not logged.
 static oserr_t
 __SendWaitingFrame(
     _In_ NetOutput_t*                   output,
@@ -536,15 +545,33 @@ __SendWaitingFrame(
         &frame
     );
     if (oserr != OS_EOK) {
+        // The port may have been removed or replaced while the frame waited, and
+        // then BeginFrame returns OS_ENOENT.
+        if (oserr != OS_ENOTCONNECTED && oserr != OS_ENOENT) {
+            WARNING("NET-OUTPUT: beginning a frame that waited for a neighbor on interface slot %u failed: %u",
+                    waiting->Binding.Interface.Slot, oserr);
+        }
         return oserr;
     }
 
     oserr = __CopyWaitingFrame(output, waiting, linkAddress, &frame);
     if (oserr != OS_EOK) {
+        WARNING("NET-OUTPUT: copying a frame that waited for a neighbor on interface slot %u failed: %u",
+                waiting->Binding.Interface.Slot, oserr);
         __AbortFrame(output, &frame);
         return oserr;
     }
-    return config->CommitPacket(config->FrameContext, &frame, &waiting->Completion);
+
+    oserr = config->CommitPacket(config->FrameContext, &frame, &waiting->Completion);
+    if (oserr != OS_EOK) {
+        // OS_ENOENT means here that the frame was lost, see __SendNow.
+        if (oserr != OS_ENOTCONNECTED) {
+            WARNING("NET-OUTPUT: the bridge refused a frame that waited for a neighbor on interface slot %u: %u",
+                    waiting->Binding.Interface.Slot, oserr);
+        }
+        return oserr;
+    }
+    return OS_EOK;
 }
 
 void
@@ -555,13 +582,13 @@ NetOutputSendWaiting(
 {
     oserr_t oserr;
 
+    // The step that failed logs it, unless the failure is normal. The sender of
+    // the packet counts every failure in its completion.
     oserr = __SendWaitingFrame(output, frame, linkAddress);
     if (oserr != OS_EOK) {
         if (oserr == OS_EBUSY) {
             output->Stats.WaitingNoRoom++;
         }
-        WARNING("NET-OUTPUT: dropping a frame that waited for a neighbor on interface slot %u: %u",
-                frame->Binding.Interface.Slot, oserr);
         NetOutputEndWaiting(output, frame, oserr);
         return;
     }

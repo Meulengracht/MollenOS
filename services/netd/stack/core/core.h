@@ -62,6 +62,12 @@ typedef struct NetCore NetCore_t;
  * transaction IDs and delays), with RandomContext as its context. It is
  * optional and may be NULL, in which case NetModuleServices_t.Random returns 0.
  *
+ * Adapters is the work source that reads the messages of the drivers. It runs first
+ * in every round of a pass, because a message brings frames, results and state
+ * changes for the sources behind it. The caller fills in the whole source with its
+ * quota, since the stack knows nothing about the drivers. A quota of zero gives it
+ * SourceQuota. A test without drivers leaves the source empty.
+ *
  * LinkFrameResult receives the transmit results of link frames that did not
  * come from the IP output engine, with LinkFrameResultContext as its context.
  * The result of an IP packet goes to the completion that its sender named.
@@ -69,6 +75,7 @@ typedef struct NetCore NetCore_t;
 typedef struct NetCoreConfig {
     NetPacketConfig_t           Packets;
     NetBridgeConfig_t           Bridge;
+    NetSchedulerSource_t        Adapters;
     uint32_t                    MaxInterfaces;
     uint32_t                    MaxRoutes;
     uint32_t                    MaxAddresses;

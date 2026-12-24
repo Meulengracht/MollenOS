@@ -8,7 +8,7 @@ packet descriptors use the `ctt_netadapter` contract; frame bytes travel through
 registered shared-memory pools.
 
 These documents describe the current implementation. Local sockets carry data
-between processes. The packet stack worker installs the adapter hooks and
+between processes. The packet stack installs the adapter hooks and
 answers ARP and ICMP echo requests for the IPv4 addresses of its interfaces.
 AF_INET datagram sockets carry UDP over IPv4: the Internet socket layer of the
 stack reads and writes the shared pipes of a socket, and the socket manager
@@ -91,7 +91,7 @@ drivers.
 
 | Source | Responsibility |
 | --- | --- |
-| [registry.h](../adapters/registry/registry.h), [registry.c](../adapters/registry/registry.c) | Synchronized service API, port registry, adapter instance identities and adapter worker. |
+| [registry.h](../adapters/registry/registry.h), [registry.c](../adapters/registry/registry.c) | Synchronized service API, port registry, adapter instance identities, and the service of the ports that the stack worker calls. |
 | [registry-calls.c](../adapters/registry/registry-calls.c) | Public registry calls that act on the session of one port: send, the TX and RX packet calls, snapshot, start and stop, and close. |
 | [registry-lock.c](../adapters/registry/registry-lock.c) | The registry lock, its clock and its statistics. |
 | [registry-private.h](../adapters/registry/registry-private.h) | Registry entries, the registry lock and the functions the registry files share. Lists what each registry file holds. |
@@ -172,10 +172,10 @@ protocol assembly and `ifconfig` lifecycle.
 | --- | --- |
 | [protocols.h](../runtime/protocols.h), [protocols.c](../runtime/protocols.c) | Protocol module list (`NetProtocolsAdd`) and fixed protocol limits. |
 | [random.h](../runtime/random.h), [random.c](../runtime/random.c) | Placeholder PRNG seeded from monotonic and wall time until Vali has a kernel entropy source. |
-| [runtime.h](../runtime/runtime.h), [runtime.c](../runtime/runtime.c) | Starts and stops the stack, `ifconfig`, the worker job and adapter hooks. Frees `ifconfig` only after `NetCoreDestroy` succeeds. |
+| [runtime.h](../runtime/runtime.h), [runtime.c](../runtime/runtime.c) | Starts and stops the stack, `ifconfig` and the worker job, initializes the adapter registry, and installs and removes the adapter hooks. Frees `ifconfig` only after `NetCoreDestroy` succeeds. |
 | [interfaces.c](../runtime/interfaces.c) | The interface query of other jobs: hands it to the stack worker, waits at most 5 seconds and returns the answer. |
 | [latency.h](../runtime/latency.h), [latency.c](../runtime/latency.c) | The rule that decides when the worker reports its latency. Apart from the worker loop, so host tests can build it. |
-| [worker.c](../runtime/worker.c), [config.c](../runtime/config.c), [backend.c](../runtime/backend.c), [runtime-private.h](../runtime/runtime-private.h) | Worker loop, clock, wait handling, stack limits and adapter registry backend. |
+| [worker.c](../runtime/worker.c), [config.c](../runtime/config.c), [adapters.c](../runtime/adapters.c), [runtime-private.h](../runtime/runtime-private.h) | Worker loop, the work source for driver messages, clock, wait handling, stack limits and adapter registry backend. |
 
 ### Outside netd
 

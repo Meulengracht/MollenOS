@@ -18,7 +18,7 @@
  * Runtime of the stack worker: connects the worker to the adapter registry,
  * supplies the monotonic clock and decides when the worker sleeps.
  *
- * The stack worker of the runtime also services the ports of the adapter
+ * The stack worker of the runtime also talks to the drivers of the adapter
  * registry, so nothing talks to the drivers before NetworkRuntimeStart. The
  * registry has only one set of hooks. A build with an adapter acceptance suite
  * starts the runtime and leaves NetworkRuntimeConnectAdapters out (see main.c).
@@ -44,8 +44,8 @@ typedef struct NetworkInterfaceInfo {
 
 /**
  * @brief Creates the stack and starts the stack worker on its own execution
- * unit. The first call also initializes the adapter registry, whose ports the
- * worker services. The stack learns of no adapter until
+ * unit. The first call also initializes the adapter registry, whose drivers the
+ * worker talks to. The stack learns of no adapter until
  * NetworkRuntimeConnectAdapters is called.
  *
  * @return OS_EOK, OS_EEXISTS if already running, or the error of the part that
@@ -70,8 +70,7 @@ NetworkRuntimeConnectAdapters(void);
  * cancelled, and the worker runs until every receive buffer is back with its
  * adapter and every accepted transmit has its result. Then the hooks are
  * removed and the stack is freed. docs/threading.md describes the steps.
- * Nobody services the ports of the adapter registry after that, until the
- * runtime is started again.
+ * Nobody talks to the drivers after that, until the runtime is started again.
  *
  * This call waits for the worker for a bounded time. If the worker is not done
  * by then, everything stays in place and the call returns OS_EBUSY. The same

@@ -22,7 +22,7 @@
  * Has no IPC dependencies because the registry (registry/transport.c) sends
  * whatever NetAdapterNextRequest returns.
  *
- * NetAdapterNextDeadline tells the registry worker how long it may sleep. Every
+ * NetAdapterNextDeadline tells the stack worker how long it may sleep. Every
  * time that is compared with now in this file must be covered there too, or the
  * work behind it waits until the worker wakes for another reason.
  */

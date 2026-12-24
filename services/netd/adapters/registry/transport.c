@@ -15,21 +15,24 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Gracht IPC transport loop for one adapter port.
- * 
- * Polls incoming Gracht messages, decodes replies for pending control requests,
- * and sends the next requests returned by NetAdapterNextRequest
- * (request-scheduler.c).
+ * Gracht IPC transport of one adapter port.
+ *
+ * Reads one Gracht message of the driver at a time, decodes replies for pending
+ * control requests, and sends the next requests returned by
+ * NetAdapterNextRequest (request-scheduler.c). The worker reads the messages
+ * during a pass of the stack and sends the requests after it.
  */
 
 #include <ddk/utils.h>
+#include <errno.h>
+#include <ioctl.h>
 
 #include "registry-private.h"
 
 // Generated Gracht client stubs.
 #include <ctt_netadapter_service_client.h>
 
-// Poll for a reply to the currently pending control request, decode it, and
+// Look for a reply to the currently pending control request, decode it, and
 // forward it to NetAdapterHandleRequest.
 static void
 __GetMessageResult(
@@ -299,50 +302,61 @@ __HandleMessageRequest(
 }
 
 bool
-NetAdapterTransportPoll(
+NetAdapterTransportHasMessage(
+    _In_ const struct AdapterEntry* entry)
+{
+    int bytesAvailable = 0;
+
+    // The descriptor reads this from memory that it shares with the kernel, so
+    // the question costs no system call.
+    if (ioctl(entry->Endpoint, FIONREAD, &bytesAvailable) != 0) {
+        WARNING_ONCE(netadapter_message_check,
+                     "NET-ADAPTER: device %u port %u: asking for the messages of the driver failed: %i",
+                     entry->Device, entry->Port, errno);
+        return false;
+    }
+    return bytesAvailable != 0;
+}
+
+void
+NetAdapterTransportReadMessage(
     _In_ struct AdapterEntry* entry,
     _In_ uint64_t             now)
 {
-    bool busy = false;
-    
-    entry->Now = now;
-    
-    // Step 1: Drain incoming Gracht messages (replies and driver events) up to
-    // NET_ADAPTER_WORK_BUDGET so one noisy port cannot starve others.
-    for (int i = 0; i < NET_ADAPTER_WORK_BUDGET; ++i) {
-        int result = gracht_client_wait_message(entry->Client, NULL, 0);
-        if (result && errno != EPROTO && errno != ENOENT && errno != EALREADY) {
-            // Vali's connectionless iprecv returns ENODATA when the inbox is empty.
-            // Only EPIPE signals a broken connection that warrants closing.
-            if (errno == EPIPE) {
-                WARNING("NET-ADAPTER: device %u port %u: the connection to the driver broke, closing the session",
-                        entry->Device, entry->Port);
-                NetAdapterClose(entry->Adapter);
-            }
-            break;
-        }
-        // Bad or late frames are ignored. Lost replies time out and retry up
-        // to RetryLimit instead of pretending packets were rejected.
-        if (i == NET_ADAPTER_WORK_BUDGET - 1) {
-            busy = true;
-        }
-    }
-    
-    // Step 2: Check whether a pending control request has finished and advance
-    // the adapter state machine if so.
-    __GetMessageResult(entry);
+    int status;
 
-    // Step 3: Send outgoing requests produced by the scheduler, bounded by the
-    // same per-poll budget.
-    for (int i = 0; i < NET_ADAPTER_WORK_BUDGET; ++i) {
-        const NetAdapterRequest_t* request;
+    entry->Now = now;
+
+    // Bad or late messages are ignored. Lost replies time out and retry up
+    // to RetryLimit instead of pretending packets were rejected. An empty inbox
+    // gives ENODATA. Only EPIPE signals a broken connection that warrants closing.
+    status = gracht_client_wait_message(entry->Client, NULL, 0);
+    if (status != 0 && errno == EPIPE) {
+        WARNING("NET-ADAPTER: device %u port %u: the connection to the driver broke, closing the session",
+                entry->Device, entry->Port);
+        NetAdapterClose(entry->Adapter);
+    }
+
+    // The message can be the reply to the pending control request. The session
+    // gets it before the next event is read.
+    __GetMessageResult(entry);
+}
+
+bool
+NetAdapterTransportSendRequests(
+    _In_ struct AdapterEntry* entry,
+    _In_ uint64_t             now)
+{
+    const NetAdapterRequest_t* request;
+
+    entry->Now = now;
+    for (int i = 0; i < NET_ADAPTER_REQUEST_BUDGET; ++i) {
+        // The session core logs a failure and changes its state for it, so the
+        // status only says here that there is nothing to send.
         if (NetAdapterNextRequest(entry->Adapter, now, &request) != OS_EOK) {
-            break;
+            return false;
         }
         __HandleMessageRequest(entry, request);
-        if (i == NET_ADAPTER_WORK_BUDGET - 1) {
-            busy = true;
-        }
     }
-    return busy;
+    return true;
 }

@@ -21,10 +21,13 @@
  * Each call checks that the registry is initialized, takes the registry lock,
  * finds the port or the session of the given instance, passes the request to
  * the session core and gives the lock back. All of them except
- * NetworkAdapterRegistryTxAcquire then wake the registry worker, which does
- * the rest. Callers must not hold the registry lock, because it is not
- * recursive. That is why hooks and adapter callbacks, which already run with
- * the lock held, must never call these functions.
+ * NetworkAdapterRegistryTxAcquire also mark the port as changed and wake the
+ * stack worker, which does the rest at the end of its pass. A call that comes from
+ * a pass needs only the mark. The acceptance suites call from a thread of their
+ * own, so the worker is woken every time. Callers must not hold the
+ * registry lock, because it is not recursive. That is why hooks and adapter
+ * callbacks, which already run with the lock held, must never call these
+ * functions.
  */
 
 //#define __TRACE
@@ -84,6 +87,7 @@ NetworkAdapterRegistryTxSubmit(
     entry = NetworkAdapterRegistryFindSessionLocked(device, port, instance);
     if (entry) {
         status = NetAdapterTxSubmit(entry->Adapter, packet, length, cookie);
+        NetworkAdapterRegistryMarkPortLocked(entry);
     }
     NetworkAdapterRegistryUnlock();
     NetworkAdapterRegistryWakeWorker();
@@ -110,6 +114,7 @@ NetworkAdapterRegistryTxCancel(
     entry = NetworkAdapterRegistryFindSessionLocked(device, port, instance);
     if (entry) {
         status = NetAdapterTxCancel(entry->Adapter, packet);
+        NetworkAdapterRegistryMarkPortLocked(entry);
     }
     NetworkAdapterRegistryUnlock();
     NetworkAdapterRegistryWakeWorker();
@@ -138,10 +143,11 @@ NetworkAdapterRegistryRxRelease(
             entry->Adapter,
             packet
         );
+        NetworkAdapterRegistryMarkPortLocked(entry);
     }
     NetworkAdapterRegistryUnlock();
 
-    // Wake the worker so freed RX slots can be posted back to the driver.
+    // The freed RX slot is posted back to the driver at the end of the pass.
     NetworkAdapterRegistryWakeWorker();
     return status;
 }
@@ -171,6 +177,7 @@ NetworkAdapterRegistrySnapshot(
             NetAdapterSnapshot(entry->Adapter, snapshotOut);
             snapshotOut->InstanceId = entry->InstanceId;
             NetAdapterRefreshCounters(entry->Adapter);
+            NetworkAdapterRegistryMarkPortLocked(entry);
         } else {
             // Port is discovered but still waiting to attach. Report an empty
             // snapshot in NET_ADAPTER_INFO so callers get clean zeroes.
@@ -222,6 +229,7 @@ NetworkAdapterRegistrySetRunning(
             NetAdapterStop(entry->Adapter);
             status = OS_EOK;
         }
+        NetworkAdapterRegistryMarkPortLocked(entry);
     } else {
         TRACE("NetworkAdapterRegistrySetRunning: port not found device=%u port=%u", device, port);
     }
@@ -254,7 +262,7 @@ NetworkAdapterRegistryClose(
     }
     NetworkAdapterRegistryUnlock();
     
-    // Notify the worker thread of the state change.
+    // Notify the worker of the state change.
     NetworkAdapterRegistryWakeWorker();
     return status;
 }

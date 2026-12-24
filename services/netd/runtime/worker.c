@@ -18,8 +18,9 @@
  * The worker loop of the runtime: the clock, the wait for work and the
  * latency reports.
  *
- * Each round of the loop services the ports of the adapter registry, which
- * talks to the drivers, and then runs one pass of the stack.
+ * Each round of the loop runs one pass of the stack. The pass also reads the
+ * messages of the drivers (adapters.c). After the pass the round sends the requests
+ * of all ports to their drivers, so the frames of one pass leave together.
  *
  * The worker sleeps on one event set. It holds a reset event and the Gracht
  * client of each port, so a driver message ends the sleep too. The reset event
@@ -86,19 +87,18 @@ NetworkRuntimeWakeWorker(
 // Gives the time at which the stack or a port has work without an event,
 // whichever comes first.
 static uint64_t
-__NextDeadline(
-    _In_ NetworkRuntime_t* runtime,
-    _In_ uint64_t          now)
+__EarlierDeadline(
+    _In_ NetworkRuntime_t* runtime)
 {
     uint64_t stack = NetCoreGetNextDeadline(runtime->Core);
-    uint64_t ports = NetworkAdapterRegistryNextDeadline(now);
+    uint64_t ports = NetworkAdapterRegistryNextDeadline();
 
     return ports < stack ? ports : stack;
 }
 
 // Waits until the deadline, a wake-up, a driver message or the recovery
 // interval, whichever comes first. The wake event is read when it was signaled,
-// which resets it. The messages are left for the next service of the ports.
+// which resets it. The messages are left for the next pass.
 //
 // A deadline that has passed does not sleep. The events that are there are
 // still collected. A wake event that stays set would only cost another round.
@@ -228,38 +228,43 @@ NetworkRuntimeWorkerMain(
     uint64_t               lastReport = 0;
     uint64_t               lastCount = 0;
     NetworkLatencySample_t latency = { 0 };
+    bool                   busy;
+    oserr_t                oserr;
     uint64_t               now;
 
     (void)cancellationToken;
     TRACE("NET-RUNTIME: stack worker starting");
-    now = NetworkRuntimeReadClock(runtime);
     for (;;) {
-        // The ports come first. The frames and results that the drivers report
-        // are then handled by the pass of the same round. This also goes on
-        // during a shutdown, which waits for results from the drivers.
-        bool busy = NetworkAdapterRegistryServicePorts(now);
-
+        // Only a finished shutdown changes this to OS_EOK, which ends the loop.
+        oserr = OS_EBUSY;
+        busy = false;
         if (atomic_load(&runtime->State) == NETWORK_RUNTIME_STOPPING) {
             // Shutdown is resumable. The worker keeps calling it while it waits
             // for results and returned buffers, and only leaves when the stack is
-            // idle. Nothing is freed because time has passed.
-            if (NetCoreShutdown(runtime->Core) == OS_EOK) {
-                break;
-            }
+            // idle. Nothing is freed because time has passed. The passes of the
+            // shutdown read the messages of the drivers as well.
+            oserr = NetCoreShutdown(runtime->Core);
         } else {
-            busy |= NetCoreRunPass(runtime->Core);
+            busy = NetCoreRunPass(runtime->Core);
         }
 
-        // The clock is read once here, for the reports, the wait and, without a
-        // wait, the next service of the ports. The pass takes time, so a reading
-        // from before it would be out of date.
+        // The clock is read once here, for the end of the pass, the reports and
+        // the wait. The pass takes time, so a reading from before it would be out
+        // of date.
         now = NetworkRuntimeReadClock(runtime);
+
+        // The requests to the drivers go out after everything the pass did,
+        // including the acknowledgments that TCP sends at its end. The last round
+        // of a shutdown sends them too.
+        NetworkAdapterRegistryEndPass(now);
+        if (oserr == OS_EOK) {
+            break;
+        }
+
         __ReportWakeFailures(runtime, now, &lastReport, &lastCount);
         __ReportLatency(runtime, now, &latency);
         if (!busy) {
-            __Wait(runtime, now, __NextDeadline(runtime, now));
-            // The ports need the time after the sleep.
-            now = NetworkRuntimeReadClock(runtime);
+            __Wait(runtime, now, __EarlierDeadline(runtime));
         }
     }
     atomic_store(&runtime->State, NETWORK_RUNTIME_DRAINED);

@@ -18,10 +18,11 @@
  * Public netd adapter registry, hooks, and packet APIs.
  * 
  * netd keeps a table of every network adapter port it has discovered. The stack
- * worker handles all communication with the drivers and most state changes, one
- * step at a time, in NetworkAdapterRegistryServicePorts. While it runs that
- * function it is called the registry worker here. The other functions take the
- * registry lock, record what the caller wants, and wake the worker. See
+ * worker handles all communication with the drivers and most state changes. It
+ * reads their messages in NetworkAdapterRegistryRunMessage and sends requests in
+ * NetworkAdapterRegistryEndPass. While it runs one of the two it is called the
+ * registry worker here. The other functions take the registry lock, record what
+ * the caller wants, mark the port as changed, and wake the worker. See
  * docs/threading.md for the threads that call in and for the hooks.
  *
  * Each session gets a unique, non-repeating instance ID when its driver
@@ -45,6 +46,9 @@
 // Maximum number of adapter ports the registry can hold at once. Each port with
 // a session has one descriptor in the event set of the worker.
 #define NET_ADAPTER_LIMIT 16
+
+// The most driver messages one pass of the stack worker reads, over all ports.
+#define NET_ADAPTER_MESSAGE_QUOTA 16
 
 /** 
  * @brief Hooks installed by the network stack to receive adapter events. The
@@ -125,8 +129,8 @@ typedef struct NetworkAdapterRegistryHooks {
  * exits, because the ports use them for as long as they exist.
  *
  * The Gracht client of each port is in eventSet while the port has a session.
- * Only NetworkAdapterRegistryServicePorts adds and removes clients, so the set
- * never changes while the worker waits on it.
+ * Only NetworkAdapterRegistryEndPass adds and removes clients, so the set never
+ * changes while the worker waits on it.
  *
  * @param eventSet I/O set descriptor that the stack worker waits on.
  * @param wake Reset event in that set. The registry signals it when a call
@@ -140,32 +144,54 @@ NetworkAdapterRegistryInitialize(
     _In_ int wake);
 
 /**
- * @brief Service every port that has work once: attach a waiting driver, read
- * the messages of the driver, send the next requests and advance the state of
- * the port. Hooks run inside this call. Only the stack worker may call it, and
- * never from a hook.
+ * @brief Tells if a driver message waits for one of the ports. The ports take
+ * turns: the search starts behind the port whose message was read last. Takes no
+ * registry lock and makes no system call. Only the stack worker may call it.
  *
- * @param now Current monotonic time in nanoseconds.
- * @return true if a port used up its work budget. It may have more to do, so
- *         call this again without a sleep.
+ * @return true if NetworkAdapterRegistryRunMessage has a message to read.
  */
 __EXTERN bool
-NetworkAdapterRegistryServicePorts(
+NetworkAdapterRegistryHasMessage(void);
+
+/**
+ * @brief Read the driver message that NetworkAdapterRegistryHasMessage found, and
+ * hand it to the session of its port. Does nothing if it found none. The requests
+ * that follow from the message are sent by NetworkAdapterRegistryEndPass. Hooks run
+ * inside this call. One message can report up to NET_ADAPTER_BATCH_MAX received
+ * frames. Only the stack worker may call it, and never from a hook.
+ *
+ * @param now Current monotonic time in nanoseconds.
+ */
+__EXTERN void
+NetworkAdapterRegistryRunMessage(
     _In_ uint64_t now);
 
 /**
- * @brief Find the earliest time at which a port has work without a driver message
- * or a call. The worker must not sleep longer than that. Only the stack worker
- * may call this.
+ * @brief Finish a pass for the drivers. Every port that changed since its last
+ * visit, or whose deadline has come, is visited: a waiting driver is attached, the
+ * next requests are sent and the state of the port is advanced. A port with a
+ * session is visited at least once per second. Hooks run inside this call. Only
+ * the stack worker may call it, after each pass and never from a hook.
  *
  * @param now Current monotonic time in nanoseconds.
+ */
+__EXTERN void
+NetworkAdapterRegistryEndPass(
+    _In_ uint64_t now);
+
+/**
+ * @brief Give the earliest time at which NetworkAdapterRegistryEndPass has work
+ * without a driver message or a call. The worker must not sleep longer than that.
+ * Takes no lock. Only the stack worker may call this, after
+ * NetworkAdapterRegistryEndPass. A call of another thread that comes later wakes
+ * the worker.
+ *
  * @return Monotonic time in nanoseconds. A time that has passed means there is
  *         work now. NET_ADAPTER_DEADLINE_NONE means that every port only waits
  *         for events.
  */
 __EXTERN uint64_t
-NetworkAdapterRegistryNextDeadline(
-    _In_ uint64_t now);
+NetworkAdapterRegistryNextDeadline(void);
 
 /**
  * @brief Register a newly discovered network adapter device and its driver.
@@ -219,11 +245,11 @@ NetworkAdapterRegistrySetHooks(
  * Taken counts every time a caller other than the registry worker took the
  * lock. Contended is how many of those found the lock taken and had to wait,
  * and the two Wait fields are the total and the longest of those waits. Worker
- * sections are the stretches in which the worker held the lock to service a
- * port. A pass adds one section for each port it services, and one section is
- * bounded by the work of one port. The worker also takes the lock for a short
- * look for work, and for the next deadline before it sleeps. These looks are not
- * counted.
+ * sections are the stretches in which the worker held the lock to visit a port at
+ * the end of a pass. A pass adds one section for each port it visits, and one
+ * section is bounded by the work of one port. The worker also takes the lock for
+ * each driver message it reads. These are not counted here, because they are work
+ * items of the pass, whose time the stack measures.
  */
 typedef struct NetworkAdapterRegistryLockStats {
     uint64_t Taken;

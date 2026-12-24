@@ -71,7 +71,7 @@ __DiscoverAdapters(void)
 // Starts the packet stack and connects it to the adapters. The adapter registry
 // has one set of hooks. In a build with one of the adapter acceptance suites the
 // suite installs hooks of its own, so the stack is not connected. It still runs,
-// because its worker services the ports, but it gets no interface.
+// because its worker talks to the drivers, but it gets no interface.
 static oserr_t
 __StartPacketStack(void)
 {

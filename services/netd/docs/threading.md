@@ -17,8 +17,8 @@ picture. Every statement below was checked against the code it links to.
 | Registry lock | `g_lock` in [registry-lock.c](../adapters/registry/registry-lock.c). It protects the adapter registry and every adapter session. |
 | Hook | A function of the `NetworkAdapterRegistryHooks_t` table that the adapter registry calls. In production the stack installs the hooks of the bridge. |
 | Hook side | The code of the bridge that runs inside a hook. |
-| Registry worker | The job that drives the adapter sessions (`__WorkerMain` in [registry.c](../adapters/registry/registry.c)). |
-| Stack worker | The job that runs the packet stack (`NetworkRuntimeWorkerMain` in [worker.c](../runtime/worker.c)). |
+| Stack worker | The job that drives the adapter sessions and runs the packet stack (`NetworkRuntimeWorkerMain` in [worker.c](../runtime/worker.c)). |
+| Registry worker | The stack worker while it reads a driver message (`NetworkAdapterRegistryRunMessage`) or visits the ports after a pass (`NetworkAdapterRegistryEndPass`), both in [registry.c](../adapters/registry/registry.c). Until 2026-12-23 this was a job of its own. |
 | Work source | One kind of work of a worker: a function that tells if an item is ready and one that runs one item ([scheduler.h](../stack/base/util/scheduler.h)). |
 
 ## The threads of netd
@@ -28,11 +28,10 @@ picture. Every statement below was checked against the code it links to.
 | Gracht server loop | Pool job | `__crt_service_init` in [service.c](../../../librt/libcrt/service.c) | Waits on the server and client descriptors. The `sys_device` events of [main.c](../main.c) run inline here, so `NetworkAdapterRegistryDiscover` and `NetworkAdapterRegistryRemove` run on this job. |
 | `sys_socket` handlers | One pool job per message | `gracht_worker_pool_dispatch` in [dispatch_vali.c](../../../librt/libgracht/runtime/dispatch_vali.c) | The socket RPC handlers of [manager.c](../sockets/manager.c). The handlers of two messages can overlap. |
 | `sys_netconfig` handler | One pool job per message | The same | `sys_netconfig_get_interface_invocation` in [netconfig.c](../netconfig.c). It waits for the stack worker, see [How work crosses threads](#how-work-crosses-threads). |
-| Service start | Pool job | `usched_xunit_main_loop` in [service.c](../../../librt/libcrt/service.c) | `ServiceInitialize` in [main.c](../main.c). It starts the socket manager, the registry and the runtime, in that order. |
+| Service start | Pool job | `usched_xunit_main_loop` in [service.c](../../../librt/libcrt/service.c) | `ServiceInitialize` in [main.c](../main.c). It starts the socket manager and the runtime, which initializes the registry, and then connects the stack to the adapters. |
 | Socket monitor | C11 thread | `NetworkManagerInitialize` | `SocketMonitor` in [manager.c](../sockets/manager.c). It moves the data of local sockets, and hands the events of Internet sockets to their domain: sends to the stack, results of bind and connect, and the release of a closed socket. |
-| Registry worker | Detached job | `NetworkAdapterRegistryInitialize` | Attaches drivers, polls the Gracht client of each port and advances each session. |
-| Stack worker | Detached job | `NetworkRuntimeStart` | Runs passes of the stack, then its shutdown. |
-| Acceptance test thread | C11 thread | [ipc_test.c](../../../testing/netadapter/ipc_test.c), [virtio_ipc_test.c](../../../testing/netadapter/virtio_ipc_test.c), [hardware.c](../../../testing/ethernet/hardware.c) | Test builds only. Installs its own hooks and calls `NetworkAdapterRegistry*`. A build with one of the two adapter suites does not start the stack, since the registry has one set of hooks ([main.c](../main.c)). |
+| Stack worker | Detached job | `NetworkRuntimeStart` | Each round runs a pass of the stack or a step of its shutdown. The pass also reads the messages of the drivers. The round then attaches drivers, sends the requests of the sessions and advances each session that changed. |
+| Acceptance test thread | C11 thread | [ipc_test.c](../../../testing/netadapter/ipc_test.c), [virtio_ipc_test.c](../../../testing/netadapter/virtio_ipc_test.c), [hardware.c](../../../testing/ethernet/hardware.c) | Test builds only. Installs its own hooks and calls `NetworkAdapterRegistry*`. A build with one of the two adapter suites starts the stack without its hooks (`NetworkRuntimeConnectAdapters`), since the registry has one set of hooks ([main.c](../main.c)). The stack then has no interface. |
 
 `NetworkRuntimeStop` runs on whatever job calls it. Only the host tests call
 it today.
@@ -48,34 +47,40 @@ every wait, so treat each job as a thread of its own.
 
 | Object | Who touches it | Protection |
 | --- | --- | --- |
-| `g_adapters`, `g_nextInstanceId`, `g_hooks` ([registry.c](../adapters/registry/registry.c)), `g_lockStats` ([registry-lock.c](../adapters/registry/registry-lock.c)) | Every `NetworkAdapterRegistry*` function and the registry worker | Registry lock |
+| `g_adapters`, `g_nextInstanceId`, `g_hooks` ([registry.c](../adapters/registry/registry.c)), `g_lockStats` ([registry-lock.c](../adapters/registry/registry-lock.c)) | Every `NetworkAdapterRegistry*` function | Registry lock |
 | Each `NetAdapterSession_t` session (`NetAdapter*`) | The same | Registry lock. The session core has no lock of its own, see [session.h](../adapters/session/session.h). |
-| `g_eventSet` and the per-port Gracht clients | Registry worker | Only the worker waits on them |
-| `g_wake` | Any caller writes it, the registry worker reads it | Reset event, see [Wake events](#wake-events) |
-| `g_initialized` | Set once by `NetworkAdapterRegistryInitialize`, read by every call | Written before the device service is subscribed and before the stack starts |
+| `g_eventSet` and the per-port Gracht clients | Stack worker | The set is the one of the runtime. Only the worker waits on it, and only `NetworkAdapterRegistryEndPass` adds and removes clients, so the set changes only between two waits. |
+| `g_changedPorts` | Every call that leaves work for a port sets its bit, with the lock held. The stack worker clears it after a visit, with the lock held, and reads the mask without the lock. | Atomic. A caller on another thread wakes the worker after it set the bit. |
+| `g_sessionPorts`, `g_dueAt`, `g_messagePort`, `g_nextMessagePort` | Stack worker | None needed. A port in `g_sessionPorts` keeps its client until the worker itself destroys it, so the worker asks the client for messages without the lock. |
+| `g_wake` | Any caller writes it | The wake event of the runtime, see [Wake events](#wake-events) |
+| `g_initialized` | Set once by `NetworkAdapterRegistryInitialize`, read by every call | Written before the stack worker starts and before the device service is subscribed |
 
 The registry lock is a plain `usched_mtx`, so it is not recursive. A job that
 takes it twice waits for itself forever.
 
 Hold times and fairness:
 
-- The worker takes the lock once at the start of a pass to find the ports that
-  have work (`__FindPortsToService`). Free slots, `CLOSED` ports and ports that
-  wait for an attach delay have none. It then takes the lock once for each port
-  it found, in `__ServicePorts`, and gives it back before the next one. Each of
-  these is one worker section in `NetworkAdapterRegistryGetLockStats`.
-- A slot can change between the first look and its own section, so the section
-  checks the state again. Unless a port used up its work budget, the worker ends
-  a pass with one more short look at the table for the next deadline
-  (`__NextDeadline`). That look also finds work that appeared in another slot.
+- The worker takes the lock once for each driver message, inside a pass, and once
+  for each port that it visits after the pass (`__VisitPort`). It gives the lock back
+  before the next one. A visit is one worker section in
+  `NetworkAdapterRegistryGetLockStats`. A message is not timed there, because it is a
+  work item and part of the measured pass.
+- Which ports are visited needs no lock: the ones whose bit is set in
+  `g_changedPorts`, and the ones whose time in `g_dueAt` has come. A visit ends by
+  storing the next time of its port (`__EntryDeadline`), and
+  `NetworkAdapterRegistryNextDeadline` gives the earliest of them, or "now" if a bit
+  is set.
 - Unlock hands the lock straight to the oldest waiting job (`usched_mtx_unlock`
   in [mutex.c](../../../librt/libos/uthreads/mutex.c), `__usched_wait_signal`
   in [scheduler.c](../../../librt/libos/uthreads/scheduler.c)). The worker then
   queues behind that caller for its next port.
-- One worker section handles one port: at most `NET_ADAPTER_WORK_BUDGET` (16)
-  incoming messages, 16 outgoing requests, the hooks they cause, and at
-  most one driver attach. A caller waits for one such section, plus the callers
-  queued in front of it.
+- The packet calls of the stack (`TxAcquire`, `TxSubmit`, `TxCancel`,
+  `RxRelease`) run on the same job as the worker sections, so they never wait for
+  one. They can still wait for a device event of the Gracht server loop.
+- One worker section handles one port: at most `NET_ADAPTER_REQUEST_BUDGET` (16)
+  outgoing requests, the hooks they cause, and at most one driver attach. A caller
+  waits for one such section or for one driver message, plus the callers queued in
+  front of it.
 - Other holders have no such bound. `NetworkAdapterRegistrySetHooks` replays
   every port in one section, and `NetworkAdapterRegistryRemove` closes every
   port of a device.
@@ -92,15 +97,15 @@ Every place that calls a hook:
 
 | Hook | Called from | Runs on |
 | --- | --- | --- |
-| `State` | `__AttachPendingPort` (a new driver, a replacement, or the reattach after a failed session), and `NetAdapterSetState` inside the transport poll | Registry worker |
+| `State` | `__AttachPendingPort` (a new driver, a replacement, or the reattach after a failed session), and `NetAdapterSetState` while a message is read or a request is built | Stack worker |
 | `State` | `NetAdapterStart`, through `NetworkAdapterRegistrySetRunning` | The caller. In netd only the acceptance tests call it. |
 | `Transmitted`, `State` | `NetAdapterDriverEnded`, through `NetworkAdapterRegistryRemove`, after `Removed` of the same port | Gracht server loop (device event in [main.c](../main.c)) |
-| `Link` | `NetAdapterLinkChanged` inside the transport poll | Registry worker |
+| `Link` | `NetAdapterLinkChanged` while a message is read | Stack worker |
 | `Removed` | `__RemovePort` from `NetworkAdapterRegistryRemove` | Gracht server loop (device event in [main.c](../main.c)) |
-| `Removed` | `__RemovePort` from `__RemovePortsBeyond` in `__UpdatePort`, when a replacement driver has fewer ports | Registry worker |
-| `ReceivePacket` | `NetAdapterDeliverReceive` inside the transport poll | Registry worker |
-| `Transmitted` | `NetAdapterReleaseLease`: completions, `NetAdapterCancelQueued` on stop, and the close of a session | Registry worker |
-| `State`, `Link`, `Removed` | Replay in `NetworkAdapterRegistrySetHooks` (`__ReplayPort`), in that order for each port | The job that installs the hooks. In production that is the service start, through `NetworkRuntimeStart`. |
+| `Removed` | `__RemovePort` from `__RemovePortsBeyond` in `__UpdatePort`, when a replacement driver has fewer ports, and from `__UpdatePort` when the driver has no such device | Stack worker |
+| `ReceivePacket` | `NetAdapterDeliverReceive` while a message is read | Stack worker |
+| `Transmitted` | `NetAdapterReleaseLease`: completions, `NetAdapterCancelQueued` on stop, and the close of a session | Stack worker |
+| `State`, `Link`, `Removed` | Replay in `NetworkAdapterRegistrySetHooks` (`__ReplayPort`), in that order for each port | The job that installs the hooks. In production that is the service start, through `NetworkRuntimeConnectAdapters`. |
 
 `NetworkAdapterRegistryDiscover`, `Close`, `TxAcquire`, `TxSubmit`, `TxCancel`,
 `RxRelease` and `Snapshot` call no hook.
@@ -111,15 +116,20 @@ The rule that holds:
 > the same time, and a hook never runs at the same time as another
 > `NetworkAdapterRegistry*` call. The thread that runs a hook is not fixed.
 
-The stack worker gets no hook today. The four registry functions it calls
-(`RxRelease`, `TxAcquire`, `TxSubmit`, `TxCancel`) make none. A hook can
-still run on another thread between two of these calls, for example right
-after `TxSubmit` returns.
+Most hooks run on the stack worker. `ReceivePacket`, `Transmitted` and most `Link`
+and `State` hooks run in a pass, inside the work item that reads a driver message.
+The others run after the pass, inside `NetworkAdapterRegistryEndPass`. The four
+registry functions that the stack calls in a pass (`RxRelease`, `TxAcquire`,
+`TxSubmit`, `TxCancel`) make none, so no hook ever runs inside another work item. A hook can still run on another thread between two of
+these calls: the `Removed`, `Transmitted` and `State` hooks of a device removal
+do.
 
 ### Bridge
 
 The bridge ([bridge.h](../stack/wire/bridge/bridge.h), [bridge-private.h](../stack/wire/bridge/bridge-private.h))
-has two sides: the hook side and the stack worker.
+has two sides: the hook side and the stack worker. Most hooks run on the stack
+worker too, but a device removal runs them on another job, so everything below
+still holds.
 
 | Field | Written by | Read by | Protection |
 | --- | --- | --- | --- |
@@ -296,7 +306,8 @@ the same exposure on the socket monitor.
 | Field of `g_runtime` ([runtime.c](../runtime/runtime.c)) | Who touches it |
 | --- | --- |
 | `State` | Atomic. Start sets `RUNNING`. Stop sets `STOPPING`, `UNHOOKED` and `STOPPED`. The worker reads it and sets `DRAINED`. |
-| `Core`, `Job`, `EventSet`, `Wake` | Written by start before the worker is queued, and by stop after the worker is joined |
+| `Core`, `Job` | Written by start before the worker is queued, and by stop after the worker is joined |
+| `EventSet`, `Wake` | Written by the first start before the worker is queued. The registry and its ports use them too, so they stay open until netd exits, and a later start uses the same ones. |
 | `LastClock` | Stack worker only, through `NetworkRuntimeReadClock` |
 
 An interface query ([interfaces.c](../runtime/interfaces.c)) is a request record
@@ -318,21 +329,27 @@ while the worker is still releasing it.
 
 | Event | Waiter | Who signals it | Longest sleep without a signal |
 | --- | --- | --- | --- |
-| `g_wake` ([registry.c](../adapters/registry/registry.c)) | Registry worker | `Discover`, `Remove`, `TxSubmit`, `TxCancel`, `RxRelease`, `Snapshot`, `SetRunning` and `Close` of `NetworkAdapterRegistry*` | The next deadline of a port, and at most 1000 ms (`NET_ADAPTER_WORKER_IDLE_MILLISECONDS`) |
-| `g_runtime.Wake` ([worker.c](../runtime/worker.c)) | Stack worker | `NetworkRuntimeWakeWorker`: the `Wake` function of the stack configuration, which the bridge hooks and `NetCoreWakeWorker` call, and `NetworkRuntimeStop` | 100 ms (`__RECOVERY_WAIT_NANOSECONDS`), or the next deadline of the stack if that is sooner |
+| `g_runtime.Wake` ([worker.c](../runtime/worker.c)) | Stack worker | `NetworkRuntimeWakeWorker`: the `Wake` function of the stack configuration, which the bridge hooks and `NetCoreWakeWorker` call, and `NetworkRuntimeStop`. Also `Discover`, `Remove`, `TxSubmit`, `TxCancel`, `RxRelease`, `Snapshot`, `SetRunning` and `Close` of `NetworkAdapterRegistry*`, which know it as `g_wake`. | 100 ms (`__RECOVERY_WAIT_NANOSECONDS`), or the next deadline of the stack or of a port if that is sooner |
 
-Both are reset events (`eventd` with `EVT_RESET_EVENT`). A signal stays set
+It is a reset event (`eventd` with `EVT_RESET_EVENT`). A signal stays set
 until the worker reads the event, so a signal sent before the worker starts to
 wait is not lost.
 
-The registry worker sleeps until the earliest time at which a port has work
+The worker has one event set. It holds the wake event and the Gracht client of
+each port that has a session, so a driver message ends the sleep as well.
+`__AttachPendingPort` adds a client and `__FinishClose` removes it.
+
+The worker sleeps no longer than until the earliest time at which a port has work
 without an event. `NetAdapterNextDeadline` in
 [request-scheduler.c](../adapters/session/request-scheduler.c) gives the time of a
 session: a retry, an ACK, a drain, a poll or an RX refill. `__EntryDeadline` in
 [registry.c](../adapters/registry/registry.c) adds the attach delay and the time
 that clears the reattach delay. Code that compares a new time with `now` must
-add it to one of the two. The 1000 ms are a safety net for a time that was
-forgotten there. `NetworkAdapterRegistrySetHooks` and `TxAcquire` do not wake the
+add it to one of the two. A call or a message that changes a session must also mark
+its port (`NetworkAdapterRegistryMarkPortLocked`), or the worker does not look at it.
+The safety net for a time or a mark that was forgotten is a visit of every port with
+a session once per second (`NET_ADAPTER_VISIT_MILLISECONDS`).
+`NetworkAdapterRegistrySetHooks` and `TxAcquire` mark nothing and do not wake the
 worker, because they leave it nothing to do.
 
 ### Socket manager
@@ -384,21 +401,26 @@ Lock order:
 
 A received frame:
 
-1. The registry worker reads the driver event in `NetAdapterTransportPoll`,
-   with the registry lock held.
+1. The driver message ends the sleep of the stack worker. The adapter source of the
+   next pass ([adapters.c](../runtime/adapters.c)) reads it, one message per item, with
+   the registry lock held. It reads none while `RxReady` has fewer than 40 free
+   places: 39 for the most frames that one message can report, and one for the frame
+   the stack took last, whose record comes back a round later.
 2. The session calls `ReceivePacket`, which is `NetBridgeOfferRx`. It enters
    the receive gate and checks that the port entry accepts packets from this
    instance. It takes a record from `RxFree`, fills it, pushes the index to
-   `RxReady` and wakes the stack worker. With no free record it returns false,
+   `RxReady` and signals the wake event, which costs one empty round later. With
+   no free record it returns false,
    and the adapter counts a drop.
 3. The receive source of the stack worker ([ingress.c](../stack/core/ingress.c))
    takes the record, imports the buffer as a packet without copying it and
    hands the packet to the Ethernet dispatcher.
 4. When the last view of the packet is released, the packet layer queues the
    buffer for return. The return source ([rx.c](../stack/wire/bridge/rx.c)) calls
-   `NetworkAdapterRegistryRxRelease`, which takes the registry lock and wakes
-   the registry worker. The record goes back on `RxFree`.
-5. The registry worker gives the buffer back to the driver on its next pass.
+   `NetworkAdapterRegistryRxRelease`, which takes the registry lock and signals
+   the wake event. The record goes back on `RxFree`.
+5. The worker gives the buffer back to the driver after the pass, when it visits the
+   port.
 
 A transmitted frame and its result:
 
@@ -409,13 +431,13 @@ A transmitted frame and its result:
 2. The sender writes the frame into the slot through the frame object and
    calls `NetBridgeTxCommit`, all within the same work item. The commit
    publishes the `SUBMITTING` phase, calls `NetworkAdapterRegistryTxSubmit`,
-   which wakes the registry worker, and sets `SUBMITTED`. A submit that fails
+   which signals the wake event, and sets `SUBMITTED`. A submit that fails
    is reported to the sender by the return value, and its slot is cancelled.
-3. The registry worker sends the batch to the driver and later handles the
-   completion. The session calls `Transmitted`, which is
+3. After the pass the worker sends the batch to the driver, with every other frame
+   that the pass made for this port, and later it reads the completion. The session calls `Transmitted`, which is
    `NetBridgeOnTransmitted`. It checks the record, sets the result flag, pushes
-   `TxAdapterResults` and wakes the stack worker. This can happen before step
-   2 has set `SUBMITTED`.
+   `TxAdapterResults` and signals the wake event. A device removal does this on
+   another job, so it can happen before step 2 has set `SUBMITTED`.
 4. The result source ([tx-results.c](../stack/wire/bridge/tx-results.c)) hands the result
    to the completion function that the sender named in the commit, and frees
    the record. The result of an IP packet goes straight to the protocol that
@@ -556,8 +578,9 @@ A wake-up of the stack worker:
    (`NetBridgeConfig_t.Wake`), and other threads through `NetCoreWakeWorker`.
    It writes the reset event.
 2. When a pass reports more work, the worker runs the next pass at once.
-   Otherwise it waits until the event, the next deadline of the stack or
-   100 ms, whichever comes first, and reads the event to reset it.
+   Otherwise it waits until the event, a driver message, the next deadline of the
+   stack or of a port, or 100 ms, whichever comes first, and reads the event to
+   reset it. Each round visits the ports that need it after its pass.
 3. A write from a bridge hook that fails is counted in `WakeFailures` of the
    bridge and reported once a second. The 100 ms wait still finds the work.
 
@@ -580,7 +603,9 @@ The order of `NetworkRuntimeStop` ([runtime.c](../runtime/runtime.c)):
    gate) and cancels the frames that have not reached an adapter. The first
    call also tells the output engine, which refuses packets from then on, and
    then every module to quiesce. ARP ends the frames that wait for a neighbor. Each
-   call then runs passes until nothing is left to do locally.
+   call then runs passes until nothing is left to do locally. The passes read the
+   driver messages, and the worker visits the ports after each call, so results and
+   buffers still come and go.
 3. The stack is idle when the submit gate is drained, every module is idle, no
    command waits, the bridge holds no record and no packet is in use. The worker then sets `DRAINED` and returns.
 4. The caller polls the state for up to 5 seconds. If time runs out it returns
@@ -590,10 +615,14 @@ The order of `NetworkRuntimeStop` ([runtime.c](../runtime/runtime.c)):
    hook that is running. No hook runs after it returns. The state becomes
    `UNHOOKED`.
 6. The caller destroys the stack (`NetCoreDestroy`), frees `ifconfig`
-   (`NetIfconfigDestroy`) once that succeeds and closes the wake event. The
-   state becomes `STOPPED`. If the stack refuses to be freed, both the stack
+   (`NetIfconfigDestroy`) once that succeeds. The state becomes `STOPPED`. The
+   event set and the wake event stay open, because the ports still use them. If the stack refuses to be freed, both the stack
    and `ifconfig` stay alive, the call returns `OS_EBUSY` and a later call
    tries again.
+
+Nobody talks to the drivers once the worker has left, until the runtime is started
+again. A driver with an open session gets no answer in that time. Only host tests
+stop the runtime today (stage 8 of [one-worker-design.md](one-worker-design.md)).
 
 The receive gate covers only `NetBridgeOfferRx`. The other hooks can still
 publish lifecycle changes or results after the worker has left. Those are

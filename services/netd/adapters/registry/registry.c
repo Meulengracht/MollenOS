@@ -16,33 +16,39 @@
  * 
  *
  * Global adapter registry: the table of ports, the hooks and their replay,
- * attaching drivers, the entry states, device discovery and removal, and the
- * service of the ports.
+ * attaching drivers, the entry states, device discovery and removal, the
+ * messages of the drivers and the end of a pass.
  *
  * The registry has no thread of its own. The stack worker (runtime/worker.c)
- * calls NetworkAdapterRegistryServicePorts before each pass of the stack. This
- * file calls it the worker. Public functions here and in registry-calls.c take
- * the registry lock (registry-lock.c), record what the caller wants (like
- * closing a port or queueing a frame), and wake the worker. The worker runs all
- * adapter logic under that same lock: attaching drivers, polling Gracht IPC, and
- * advancing each port's state machine. Consumer callbacks run with the lock
- * held, so they must never block or call back into NetworkAdapterRegistry*.
- * They run on the worker, and also on the thread of a caller that removes a
- * device, installs hooks or starts a port.
+ * reads the driver messages as a work source of its pass, one message per item
+ * (NetworkAdapterRegistryRunMessage), and calls NetworkAdapterRegistryEndPass
+ * after each pass. This file calls it the worker. Public functions here and in
+ * registry-calls.c take the registry lock (registry-lock.c), record what the
+ * caller wants (like closing a port or queueing a frame), mark the port as changed
+ * and wake the worker. The worker runs all adapter logic under that same lock:
+ * attaching drivers, reading and sending Gracht IPC, and advancing each port's
+ * state machine. Consumer callbacks run with the lock held, so they must never
+ * block or call back into NetworkAdapterRegistry*. They run on the worker, and
+ * also on the thread of a caller that removes a device, installs hooks or starts
+ * a port.
  *
- * Each time the worker services the ports, it takes the lock once to find the
- * ones that have work. It then takes the lock once for each of them and gives it back before
- * the next. The lock is handed to waiting callers in order, so a caller waits
- * for at most the work of one port of the worker, which is limited by
- * NET_ADAPTER_WORK_BUDGET, plus the callers ahead of it. The wait of callers
- * and the hold time of the worker are measured, see
+ * Requests go out at the end of the pass only. All frames of a pass therefore
+ * leave in as few messages as possible. The end of a pass visits the ports that
+ * were marked and the ports whose deadline has come. A session is visited at
+ * least once per second, in case a change forgot its mark.
+ *
+ * The worker takes the lock once for each message and once for each visit, and
+ * gives it back before the next. The lock is handed to waiting callers in order,
+ * so a caller waits for at most one message or one visit of the worker, plus the
+ * callers ahead of it. NET_ADAPTER_REQUEST_BUDGET limits a visit. The wait of
+ * callers and the hold time of the visits are measured, see
  * NetworkAdapterRegistryGetLockStats. docs/threading.md has the whole picture.
  *
  * The worker sleeps no longer than until the next deadline of any port
  * (NetworkAdapterRegistryNextDeadline). The clients of the ports are in its event
  * set, so a driver message ends the sleep at once, and so does a caller that
  * wakes it. A public function that leaves work for the worker must therefore
- * wake it.
+ * mark the port and wake it.
  *
  * See registry-private.h for the internal registry and transport helpers, and
  * for what each file of the registry holds.
@@ -52,6 +58,7 @@
 
 #include <ddk/utils.h>
 #include <io.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <time.h>
 
@@ -67,6 +74,23 @@ static bool                          g_initialized;
 static int                           g_eventSet;
 static int                           g_wake;
 
+// The ports that changed since their last visit, with bit i for slot i. A bit is
+// changed with the registry lock held. The worker reads the mask without it.
+static atomic_uint g_changedPorts;
+
+// The fields below belong to the worker. No other thread uses them.
+// The ports with a session, with bit i for slot i. Each has a Gracht client.
+static uint32_t g_sessionPorts;
+// The time in milliseconds at which each slot is visited next without a mark, as
+// __EntryDeadline gave it at the last visit.
+static uint64_t g_dueAt[NET_ADAPTER_LIMIT];
+// The port whose message is read next, or NET_ADAPTER_LIMIT, and the slot at which
+// the search for the one after it starts.
+static uint32_t g_messagePort = NET_ADAPTER_LIMIT;
+static uint32_t g_nextMessagePort;
+
+_Static_assert(NET_ADAPTER_LIMIT <= 32, "every port needs a bit in the port masks");
+
 bool
 NetworkAdapterRegistryIsInitialized(void)
 {
@@ -80,6 +104,13 @@ NetworkAdapterRegistryWakeWorker(void)
     if (g_initialized) {
         (void)write(g_wake, &one, sizeof(one));
     }
+}
+
+void
+NetworkAdapterRegistryMarkPortLocked(
+    _In_ const struct AdapterEntry* entry)
+{
+    atomic_fetch_or(&g_changedPorts, 1U << (uint32_t)(entry - g_adapters));
 }
 
 // The callbacks below wrap the consumer's global NetworkAdapterRegistryHooks_t
@@ -374,6 +405,8 @@ __AttachPendingPort(
         .Client = client,
         .ReattachDelay = entry->ReattachDelay
     };
+    g_sessionPorts |= 1U << (uint32_t)(entry - g_adapters);
+
     // Publish the new identity before a removal or GET_INFO response can arrive.
     NetAdapterGetStatus(adapter, &adapterStatus);
     __OnState(entry, &adapterStatus);
@@ -400,6 +433,7 @@ __SetPendingDriver(
     if (entry->State == ADAPTER_ENTRY_CLOSED) {
         entry->State = ADAPTER_ENTRY_WAITING_FOR_DRIVER;
     }
+    NetworkAdapterRegistryMarkPortLocked(entry);
 }
 
 /**
@@ -442,6 +476,7 @@ __CloseSession(
     TRACE("CloseSession: device=%u port=%u instance=%llu state=%u",
           entry->Device, entry->Port, entry->InstanceId, entry->State);
     NetAdapterClose(entry->Adapter);
+    NetworkAdapterRegistryMarkPortLocked(entry);
 }
 
 void
@@ -490,6 +525,7 @@ NetworkAdapterRegistryDiscoverLocked(
                 .Port = port,
                 .PendingDriver = driver
             };
+            NetworkAdapterRegistryMarkPortLocked(entry);
             return;
         }
     }
@@ -563,7 +599,7 @@ NetworkAdapterRegistryRemoveLocked(
         // driver has ended or the device was removed. After a removal the
         // process of the driver may still run. The session does not have to ask
         // the driver for a close, and __FinishClose destroys it on the next
-        // pass. A session that cannot be closed stays QUARANTINED in its
+        // visit. A session that cannot be closed stays QUARANTINED in its
         // REMOVING entry.
         if (__EntryHasSession(entry)) {
             oserr = NetAdapterDriverEnded(entry->Adapter);
@@ -822,7 +858,7 @@ __FinishClose(
     }
 
     // OS_EBUSY is normal while callers still hold RX or TX packets. Returning
-    // the last packet wakes the worker, which tries again.
+    // the last packet marks the port, and the next visit tries again.
     oserr = NetAdapterDestroy(&entry->Adapter);
     if (oserr == OS_EBUSY) {
         return;
@@ -833,6 +869,7 @@ __FinishClose(
         return;
     }
     NetAdapterClientDestroy(g_eventSet, entry->Client);
+    g_sessionPorts &= ~(1U << (uint32_t)(entry - g_adapters));
 
     if (entry->PendingDriver) {
         nextState = ADAPTER_ENTRY_WAITING_FOR_DRIVER;
@@ -859,8 +896,8 @@ __FinishClose(
  * @brief Run the periodic work of one port that has a session: log a changed
  * adapter state, remove the port if its driver does not know the device, prepare
  * a new session if this one failed, let port 0 add and remove the other ports of
- * its device, and destroy a session that has finished closing. The transport poll
- * of the same pass has set entry->Now.
+ * its device, and destroy a session that has finished closing. The caller has set
+ * entry->Now to the time of the visit.
  */
 static void
 __UpdatePort(
@@ -877,8 +914,8 @@ __UpdatePort(
     __ReattachFailedSession(entry, &snapshot);
 
     // The GET_INFO reply of port 0 tells how many ports the device has. Both
-    // steps run on every pass and change nothing once the registry matches
-    // the count, so a port that found no free slot is added on a later pass.
+    // steps run on every visit and change nothing once the registry matches
+    // the count, so a port that found no free slot is added on a later visit.
     if (entry->Port == 0 && !__EntryIsClosing(entry) && snapshot.Info.port_count) {
         __AddPortsOfDevice(entry, snapshot.Info.port_count);
         __RemovePortsBeyond(entry->Device, snapshot.Info.port_count);
@@ -888,95 +925,11 @@ __UpdatePort(
 }
 
 /**
- * @brief Tells if the worker has something to do for an entry on this pass. An
- * entry with a session is always serviced, because a driver message can wait in
- * its client. A port that waits for its driver has work once AttachAfter is
- * reached. A FREE slot and a CLOSED port have none.
- */
-static bool
-__EntryNeedsService(
-    _In_ const struct AdapterEntry* entry,
-    _In_ uint64_t                   now)
-{
-    if (entry->State == ADAPTER_ENTRY_WAITING_FOR_DRIVER) {
-        return now >= entry->AttachAfter;
-    }
-    return __EntryHasSession(entry);
-}
-
-/**
- * @brief Finds the registry slots that need service on this pass, in one short
- * lock section.
- * @param now Time of the pass in milliseconds.
- * @param lastReading Last clock reading of the worker. Set to zero if the worker
- *                    had to wait for the lock, because the first port section
- *                    would then count that wait as its own time.
- * @return Mask with bit i set if slot i needs service.
- */
-static uint32_t
-__FindPortsToService(
-    _In_    uint64_t  now,
-    _InOut_ uint64_t* lastReading)
-{
-    uint32_t slots = 0;
-
-    if (!NetworkAdapterRegistryLockScan()) {
-        *lastReading = 0;
-    }
-    for (int i = 0; i < NET_ADAPTER_LIMIT; ++i) {
-        if (__EntryNeedsService(&g_adapters[i], now)) {
-            slots |= 1U << i;
-        }
-    }
-    NetworkAdapterRegistryUnlock();
-    return slots;
-}
-
-/**
- * @brief Services every port that has work once: attach a waiting driver, poll
- * the IPC of a session and advance the port state. The lock is taken and given
- * back for each port, so a caller that waits for it waits for the work of one
- * port. Each port is one worker section in g_lockStats.
- *
- * A caller can change a slot between the look at the table and the section of
- * the slot. The section checks the state again. Work that appears in another
- * slot meanwhile is found by __NextDeadline and serviced on the next pass.
- *
- * @param nowNanoseconds Time at the start of the pass.
- * @return true if a port hit its work budget and may have more work queued.
- */
-static bool
-__ServicePorts(
-    _In_ uint64_t nowNanoseconds)
-{
-    uint64_t now = nowNanoseconds / NSEC_PER_MSEC;
-    uint64_t lastReading = nowNanoseconds;
-    uint32_t slots = __FindPortsToService(now, &lastReading);
-    bool     busy = false;
-
-    for (int i = 0; i < NET_ADAPTER_LIMIT; ++i) {
-        uint64_t acquiredAt;
-
-        if (!(slots & (1U << i))) {
-            continue;
-        }
-
-        acquiredAt = NetworkAdapterRegistryLockWorker(lastReading);
-        __AttachPendingPort(&g_adapters[i], now);
-        if (__EntryHasSession(&g_adapters[i])) {
-            busy |= NetAdapterTransportPoll(&g_adapters[i], now);
-            __UpdatePort(&g_adapters[i]);
-        }
-        lastReading = NetworkAdapterRegistryUnlockWorker(acquiredAt);
-    }
-    return busy;
-}
-
-/**
  * @brief Earliest monotonic time (ms) at which an entry has work without a
  * driver message or a call. Covers each time that this file compares with the
- * time of the pass, and the deadlines of the session. A time that has passed
- * means there is work now.
+ * time of the pass, and the deadlines of the session. A port with a session is
+ * also visited after NET_ADAPTER_VISIT_MILLISECONDS. A time that has passed means
+ * there is work now.
  */
 static uint64_t
 __EntryDeadline(
@@ -994,6 +947,9 @@ __EntryDeadline(
     }
 
     deadline = NetAdapterNextDeadline(entry->Adapter, now);
+    if (deadline > now + NET_ADAPTER_VISIT_MILLISECONDS) {
+        deadline = now + NET_ADAPTER_VISIT_MILLISECONDS;
+    }
 
     // __UpdateReattachDelay has to see the session RUNNING at this time.
     if (entry->ReattachDelay && entry->LastState == NET_ADAPTER_RUNNING) {
@@ -1006,46 +962,125 @@ __EntryDeadline(
 }
 
 /**
- * @brief Finds the earliest deadline of all ports, in one short lock section.
- * This runs after every port was serviced, because the work of one port can
- * leave work for another one, for example when port 0 adds or removes ports.
- * @return Monotonic time in milliseconds, or NET_ADAPTER_DEADLINE_NONE if every
- *         port only waits for events.
+ * @brief Finds the next port with a driver message, starting at g_nextMessagePort.
+ * Only the worker creates and destroys sessions, so it reads the client of a port
+ * in g_sessionPorts without the lock.
+ * @return Slot of the port, or NET_ADAPTER_LIMIT if no driver sent a message.
  */
-static uint64_t
-__NextDeadline(
-    _In_ uint64_t now)
+static uint32_t
+__FindMessagePort(void)
 {
-    uint64_t earliest = NET_ADAPTER_DEADLINE_NONE;
+    for (uint32_t i = 0; i < NET_ADAPTER_LIMIT; ++i) {
+        uint32_t slot = (g_nextMessagePort + i) % NET_ADAPTER_LIMIT;
 
-    (void)NetworkAdapterRegistryLockScan();
-    for (int i = 0; i < NET_ADAPTER_LIMIT; ++i) {
-        uint64_t deadline = __EntryDeadline(&g_adapters[i], now);
-        if (deadline < earliest) {
-            earliest = deadline;
+        if ((g_sessionPorts & (1U << slot)) && NetAdapterTransportHasMessage(&g_adapters[slot])) {
+            return slot;
         }
     }
-    NetworkAdapterRegistryUnlock();
-    return earliest;
+    return NET_ADAPTER_LIMIT;
 }
 
 bool
-NetworkAdapterRegistryServicePorts(
+NetworkAdapterRegistryHasMessage(void)
+{
+    // The answer is kept, so NetworkAdapterRegistryRunMessage does not ask the
+    // clients again.
+    g_messagePort = __FindMessagePort();
+    return g_messagePort != NET_ADAPTER_LIMIT;
+}
+
+void
+NetworkAdapterRegistryRunMessage(
     _In_ uint64_t now)
 {
-    return __ServicePorts(now);
+    struct AdapterEntry* entry;
+
+    if (g_messagePort == NET_ADAPTER_LIMIT) {
+        return;
+    }
+
+    // The next message is searched from the port behind this one, so the ports
+    // take turns.
+    entry = &g_adapters[g_messagePort];
+    g_nextMessagePort = g_messagePort + 1;
+    g_messagePort = NET_ADAPTER_LIMIT;
+
+    // The requests that follow from the message are sent at the end of the pass.
+    (void)NetworkAdapterRegistryLockScan();
+    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);
+    NetworkAdapterRegistryMarkPortLocked(entry);
+    NetworkAdapterRegistryUnlock();
+}
+
+/**
+ * @brief Visits one port at the end of a pass: attach a waiting driver, send the
+ * next requests of the session and advance the port state. The visit is one
+ * worker section in g_lockStats.
+ * @param slot Slot of the port in the registry.
+ * @param now Time of the end of the pass in milliseconds.
+ * @param lastReading Last clock reading of the worker in nanoseconds.
+ * @return Clock reading at the end of the visit.
+ */
+static uint64_t
+__VisitPort(
+    _In_ uint32_t slot,
+    _In_ uint64_t now,
+    _In_ uint64_t lastReading)
+{
+    struct AdapterEntry* entry = &g_adapters[slot];
+    uint64_t             acquiredAt = NetworkAdapterRegistryLockWorker(lastReading);
+    bool                 hasMore = false;
+
+    __AttachPendingPort(entry, now);
+    if (__EntryHasSession(entry)) {
+        hasMore = NetAdapterTransportSendRequests(entry, now);
+        __UpdatePort(entry);
+    }
+
+    // The deadline covers everything that has changed up to here. The mark goes
+    // last, so a change that this visit made to its own port asks for no second
+    // one. A port with more requests than its budget is due at once.
+    g_dueAt[slot] = hasMore ? 0 : __EntryDeadline(entry, now);
+    atomic_fetch_and(&g_changedPorts, ~(1U << slot));
+    return NetworkAdapterRegistryUnlockWorker(acquiredAt);
+}
+
+void
+NetworkAdapterRegistryEndPass(
+    _In_ uint64_t now)
+{
+    uint64_t milliseconds = now / NSEC_PER_MSEC;
+    uint64_t lastReading = now;
+
+    // Only the ports that changed or are due take the lock, and it is given back
+    // for each port, so a caller that waits for it waits for the work of one. A
+    // visit can change another port, for example when port 0 adds or removes ports.
+    // The mark of a port behind it is seen here, and that of a port before it by
+    // NetworkAdapterRegistryNextDeadline.
+    for (uint32_t i = 0; i < NET_ADAPTER_LIMIT; ++i) {
+        if ((atomic_load(&g_changedPorts) & (1U << i)) || milliseconds >= g_dueAt[i]) {
+            lastReading = __VisitPort(i, milliseconds, lastReading);
+        }
+    }
 }
 
 uint64_t
-NetworkAdapterRegistryNextDeadline(
-    _In_ uint64_t now)
+NetworkAdapterRegistryNextDeadline(void)
 {
-    uint64_t deadline = __NextDeadline(now / NSEC_PER_MSEC);
+    uint64_t earliest = NET_ADAPTER_DEADLINE_NONE;
 
-    if (deadline == NET_ADAPTER_DEADLINE_NONE) {
-        return NET_ADAPTER_DEADLINE_NONE;
+    // A port that changed after its last visit has work now. Zero has always
+    // passed.
+    if (atomic_load(&g_changedPorts) != 0) {
+        return 0;
     }
-    return deadline * NSEC_PER_MSEC;
+
+    for (uint32_t i = 0; i < NET_ADAPTER_LIMIT; ++i) {
+        if (g_dueAt[i] < earliest) {
+            earliest = g_dueAt[i];
+        }
+    }
+    return earliest == NET_ADAPTER_DEADLINE_NONE ? NET_ADAPTER_DEADLINE_NONE : earliest * NSEC_PER_MSEC;
 }
 
 oserr_t
@@ -1062,6 +1097,11 @@ NetworkAdapterRegistryInitialize(
     if (eventSet < 0 || wake < 0) {
         ERROR("NetworkAdapterRegistryInitialize: invalid descriptors eventSet=%d wake=%d", eventSet, wake);
         return OS_EINVALPARAMS;
+    }
+
+    // No port exists, so no slot is due.
+    for (int i = 0; i < NET_ADAPTER_LIMIT; ++i) {
+        g_dueAt[i] = NET_ADAPTER_DEADLINE_NONE;
     }
 
     NetworkAdapterRegistryLockInitialize();

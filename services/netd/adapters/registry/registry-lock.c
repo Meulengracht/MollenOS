@@ -18,12 +18,16 @@
  * The registry lock and its statistics.
  *
  * One plain usched mutex (g_lock) protects the table of ports and every
- * adapter session. Callers that are not the registry worker take it with
+ * adapter session. The registry worker is the stack worker while it reads a driver
+ * message (NetworkAdapterRegistryRunMessage) or visits the ports at the end of a
+ * pass (NetworkAdapterRegistryEndPass). All other callers take the lock with
  * NetworkAdapterRegistryLock and give it back with
  * NetworkAdapterRegistryUnlock. The registry worker uses
  * NetworkAdapterRegistryLockWorker and NetworkAdapterRegistryUnlockWorker
- * to service a port, so its hold time is measured. When it only looks for the
- * next work it uses NetworkAdapterRegistryLockScan, which measures nothing.
+ * to visit a port, so its hold time is measured. To read a message it uses
+ * NetworkAdapterRegistryLockScan, which measures nothing, because the message is
+ * part of a pass that is measured. The packet calls of the stack run on the stack
+ * worker too, but they are no part of the registry, so they count as callers.
  * g_lockStats counts the waits and hold times, and is only changed or read with
  * g_lock held.
  *

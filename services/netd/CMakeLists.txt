@@ -101,7 +101,7 @@ add_service_target(netd ""
     stack/wire/bridge/tx-results.c
     stack/wire/link/ethernet.c
 
-    runtime/backend.c
+    runtime/adapters.c
     runtime/config.c
     runtime/interfaces.c
     runtime/latency.c

@@ -216,7 +216,7 @@ NetworkRuntimeStart(void)
         return OS_EEXISTS;
     }
 
-    // The registry comes before the worker, which services its ports.
+    // The registry comes before the worker, which talks to its drivers.
     oserr = __PrepareEvents(runtime);
     if (oserr != OS_EOK) {
         return oserr;

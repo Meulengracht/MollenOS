@@ -36,9 +36,10 @@
  * sessions and sends their requests over Gracht. Its files are listed in
  * registry-private.h.
  *
- * Each adapter runs on one worker thread, one call at a time. On each turn, the
- * scheduler (NetAdapterNextRequest) returns at most one request to send. Control
- * requests wait for a matching NetAdapterReply_t. Unsolicited updates from the
+ * The calls for an adapter run one at a time. In netd the stack worker makes most
+ * of them, when it reads a driver message, sends or returns a packet, or visits a
+ * port at the end of a pass. All of them are made with the registry lock held. On each turn, the scheduler (NetAdapterNextRequest) returns at most
+ * one request to send. Control requests wait for a matching NetAdapterReply_t. Unsolicited updates from the
  * driver, such as batch admissions, acknowledgements, and packet completions,
  * arrive as NetAdapterEvent_t values.
  *
@@ -283,7 +284,7 @@ typedef struct NetAdapterStatus {
 /**
  * @brief Event callbacks, invoked synchronously from inside the NetAdapter*
  * call that caused the event, on the thread of its caller. Most events come
- * from the transport poll of the registry worker, but NetAdapterStart and
+ * from the transport poll, which runs on the stack worker, but NetAdapterStart and
  * NetAdapterDriverEnded report on the thread that calls them. The registry
  * holds its lock around every such call (see docs/threading.md).
  *

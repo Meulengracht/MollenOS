@@ -27,6 +27,10 @@
 // Both must be powers of two.
 #define __BRIDGE_RX_RECORDS 128
 #define __BRIDGE_TX_RECORDS 256
+// The adapter source reads no driver message without room for all of its frames and
+// one more (see adapters.c). With fewer records it would never read one.
+_Static_assert(__BRIDGE_RX_RECORDS > NET_ADAPTER_BATCH_MAX,
+               "the receive records must have room for one driver message and one frame more");
 // The most transmit records the data frames of one interface may hold, and
 // the records that only control frames may use. The bridge keeps one of the 8
 // places for each of the three senders, so one that sends alone has 6. With 16
@@ -81,6 +85,7 @@ NetworkRuntimeFillConfig(
     configOut->Bridge.MaxPorts = NET_BRIDGE_MAX_PORTS;
     configOut->Bridge.RetryNanoseconds = __BRIDGE_RETRY_NANOSECONDS;
     NetworkRuntimeGetBackend(runtime, &configOut->Bridge.Backend);
+    NetworkRuntimeGetAdapterSource(runtime, &configOut->Adapters);
     configOut->MaxInterfaces = NET_BRIDGE_MAX_PORTS;
     configOut->MaxRoutes = __MAX_ROUTES;
     configOut->MaxAddresses = __MAX_ADDRESSES;

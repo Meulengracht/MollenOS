@@ -2,8 +2,11 @@
 
 [Documentation index](README.md)
 
-Status: proposal. The change itself is approved. The mechanisms in section 5 and
-the questions in section 6 wait for the owner. Nothing is built.
+Status: approved. The owner approved N1 to N14 of section 5 and answered section
+6 on 2026-12-23. Stage 1 (2026-12-23) and stage 2 (2026-12-24) are built, see "As
+built" under [stage 1](#stage-1-one-wait) and
+[stage 2](#stage-2-work-source-and-end-of-pass). Sections 2 to 4 describe the tree
+before them.
 
 netd has two detached jobs on its data path. The registry worker talks to the
 drivers, and the stack worker runs the packet stack. This document makes them
@@ -504,7 +507,7 @@ New or changed. Each needs a yes:
 | N2 | A work source for driver messages, first in the pass, one message per item, 16 per pass, the ports take turns. |
 | N3 | A field `Adapters` in `NetCoreConfig_t` that carries this source into the core. |
 | N4 | A step at the end of each pass that sends the requests of all ports that changed or are due, and visits every port once per second. It replaces the wake of the registry worker. |
-| N5 | The receive gate: no driver message is read while fewer than 39 places are free in the list of waiting frames. |
+| N5 | The receive gate: no driver message is read while fewer than 39 places are free in the list of waiting frames. Built with 40, see [stage 2](#stage-2-work-source-and-end-of-pass). |
 | N6 | A request that could not be sent is kept in the port (`Unsent`) and tried again after 10 ms or at the next message of the driver. |
 | N7 | A send that never waits. Built on 2026-12-23: the kernel does not wait without a deadline, and the port link has the mode `GRACHT_LINK_VALI_SEND_NO_WAIT` (Q1). |
 | N8 | `NetworkRuntimeCallWorker`, and device discovery and removal as worker commands. |
@@ -608,6 +611,25 @@ board run after stages 2 and 7.
 - Boots: the latency line is compared with a boot of the old tree.
 - Can be deleted: `__WaitForWork`. The way back is to restore the job.
 
+As built on 2026-12-23:
+
+- `NetworkAdapterRegistryServicePorts` and `NetworkAdapterRegistryNextDeadline`
+  replace `__WorkerMain`. The second one gives nanoseconds, like the clock of the
+  stack. `__EarlierDeadline` in `worker.c` takes the earlier of the two deadlines.
+- The runtime calls `NetworkAdapterRegistryInitialize` and gives it the event set
+  and the wake event. Both stay open after a stop, because the ports keep their
+  clients in the set. A later start uses them again.
+- `NetworkRuntimeConnectAdapters` installs the hooks. `main.c` leaves it out in a
+  build with a suite. `AF_INET` sockets are no longer refused there.
+- A deadline that has passed no longer skips the wait call. The call returns at
+  once and collects the wake event, which saves an empty round.
+- The rule for a clock that cannot be read moved from `__WaitForWork` to the wait
+  of the stack worker: a wait without an end, and no spinning.
+- The 1000 ms limit is gone already. Every round services the ports, and a round
+  comes at least every 100 ms. Stage 2 must bring its own safety net.
+- Nobody services the ports after a stop of the runtime. N14 closes that in stage
+  8.
+
 ### Stage 2: work source and end of pass
 
 - N2, N3, N4 and N5. `NetAdapterTransportPoll` is split into reading one message
@@ -618,11 +640,39 @@ board run after stages 2 and 7.
   `runtime/`, `CMakeLists.txt`.
 - Host tests: two busy ports get the same number of turns. A port with endless
   messages does not delay a due timer or another source. The gate closes at 90
-  waiting frames and opens again. Frames of one pass leave in one batch, with an
+  waiting frames (built: 89) and opens again. Frames of one pass leave in one batch, with an
   acknowledgment made in `OnPassEnd`. A port with 17 requests sends the last one
   in the next pass without a sleep.
 - Boots: also the board run of Q6.
 - Can be deleted: the loop over messages in `NetAdapterTransportPoll`.
+
+As built on 2026-12-24:
+
+- `NetworkAdapterRegistryServicePorts` is gone. `NetworkAdapterRegistryHasMessage`
+  and `NetworkAdapterRegistryRunMessage` are behind the work source, and
+  `NetworkAdapterRegistryEndPass` runs after each pass. The source itself is in
+  `runtime/adapters.c` and has a quota of 16 (`NET_ADAPTER_MESSAGE_QUOTA`).
+- `HasMessage` keeps the port it found for `RunMessage`, so the clients are asked
+  once per item. It takes no lock. The worker alone creates and destroys sessions.
+- A visit stores the next deadline of its port. The end of a pass therefore looks at
+  the ports without the lock and takes it once for each port that it visits.
+  `NetworkAdapterRegistryNextDeadline` takes no lock and no argument.
+- Everything that changes a session marks the port, not only the packet calls:
+  a message, `Discover`, `Remove`, `Close`, `SetRunning` and `Snapshot` too. The mark
+  is cleared at the end of the visit, so a visit does not ask for another one.
+- The visit once per second is part of `__EntryDeadline`.
+- A message is read without a clock reading and is not in the hold time of the lock
+  statistics. The pass measures it.
+- The reply to a control request goes to the session right after the message that
+  brought it. Before, the events of a poll came first.
+- The gate asks the bridge with `NetBridgeRxHasRoom`. It counts free places in the list
+  and no free records, as section 3.4 says. It asks for 40 places and not for the 39 of
+  N5 (`__MESSAGE_ROOM` in `runtime/adapters.c`). The frame that the stack took last is
+  out of the list, but its record comes back one round later, after the next message
+  was read. With 39, an endless flood of full messages lost one frame of nearly every
+  message. With 40 the gate closes at 89 waiting frames, and no frame is refused.
+- The hooks and the packet calls still signal the wake event on their own thread. That
+  costs one empty pass after each round with traffic, until stages 4 and 6.
 
 ### Stage 3: a send never waits
 

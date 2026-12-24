@@ -20,12 +20,13 @@
  *   runtime.c    NetworkRuntimeStart and NetworkRuntimeStop: the order in
  *                which the stack, the worker and the hooks are started and
  *                stopped
- *   worker.c     the worker loop: the clock, the service of the adapter
- *                ports, the wait for work and the latency reports
+ *   worker.c     the worker loop: the clock, the end of a pass, the wait for
+ *                work and the latency reports
  *   latency.c    the rule that decides when a latency report is due, with a
  *                header of its own (latency.h)
  *   config.c     the fixed limits of the stack and its configuration
- *   backend.c    the backend of the bridge on the real adapter registry
+ *   adapters.c   the connection to the adapter registry: the backend of the
+ *                bridge and the work source for the driver messages
  *   interfaces.c the query for an interface, which other jobs hand to the
  *                worker and wait for
  *
@@ -90,10 +91,11 @@ typedef struct NetworkRuntime {
 } NetworkRuntime_t;
 
 /**
- * @brief The worker loop. Each round services the ports of the adapter registry
- * and runs a pass. When the state says NETWORK_RUNTIME_STOPPING, the round runs
- * the shutdown of the stack in place of the pass, until the stack is idle. The
- * loop then sets NETWORK_RUNTIME_DRAINED and ends (worker.c).
+ * @brief The worker loop. Each round runs a pass, which also reads the messages of
+ * the drivers, and then sends the requests to the drivers. When the state says
+ * NETWORK_RUNTIME_STOPPING, the round runs the shutdown of the stack in place of
+ * the pass, until the stack is idle. The loop then sets NETWORK_RUNTIME_DRAINED and
+ * ends (worker.c).
  *
  * @param context The runtime.
  * @param cancellationToken Not used.
@@ -137,12 +139,23 @@ NetworkRuntimeFillConfig(
 
 /**
  * @brief Fills in the backend of the bridge with the functions of the adapter
- * registry (backend.c).
+ * registry (adapters.c).
  */
 void
 NetworkRuntimeGetBackend(
     _In_  NetworkRuntime_t*   runtime,
     _Out_ NetBridgeBackend_t* backendOut);
+
+/**
+ * @brief Fills in the work source that reads the messages of the drivers, with its
+ * quota (adapters.c). It reads none while the bridge might have no record for a
+ * frame of a full message. The source uses the stack of the runtime, so it can only run once
+ * the stack exists.
+ */
+void
+NetworkRuntimeGetAdapterSource(
+    _In_  NetworkRuntime_t*     runtime,
+    _Out_ NetSchedulerSource_t* sourceOut);
 
 /**
  * @brief Has the worker read an interface and waits for the answer. The runtime

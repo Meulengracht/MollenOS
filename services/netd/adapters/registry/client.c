@@ -90,8 +90,8 @@ NetAdapterClientCreate(
         return status;
     }
 
-    // Add the client descriptor to the worker's I/O set so incoming driver
-    // replies and events wake the worker thread right away.
+    // Add the client descriptor to the I/O set of the stack worker, so incoming
+    // driver replies and events wake it right away.
     iod = gracht_client_iod(client);
     status = ioset_ctrl(
         eventSet,
@@ -163,10 +163,10 @@ __FindSession(
     // fill the log.
     if (entry->Session.id != session->id || entry->Session.generation != session->generation) {
         if (entry->Session.id == 0 && entry->Session.generation == 0) {
-            // The identity is zero until the reply to OPEN is applied, and the
-            // events of a poll are handled before its reply. A driver that reports
-            // its link right after that reply gets here, which is normal. The
-            // session asks for the link once it is open.
+            // The identity is zero until the reply to OPEN is applied, which happens
+            // as soon as the reply is read. A driver that reports its link before
+            // it has sent that reply gets here, which is normal. The session asks
+            // for the link once it is open.
             if (entry->EarlyEvents++ == 0) {
                 TRACE("NET-ADAPTER: device %u port %u: event %u for session %llu generation %llu was dropped, "
                       "the port has no session yet",

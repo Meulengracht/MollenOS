@@ -188,7 +188,7 @@ pending. See [request-scheduler.c](../adapters/session/request-scheduler.c) and
 | Gracht frame size | At most 2048 bytes, including its 11-byte header. |
 | Retry interval / send limit | 1000 ms / 3 sends including the initial attempt. |
 | Completion recovery poll interval | 100 ms while the driver holds TX packets, 2000 ms while it only holds RX buffers. |
-| Longest sleep of the registry worker | 1000 ms. The worker normally wakes at the next deadline of a port. |
+| Longest sleep of the stack worker | 100 ms. The worker wakes earlier for a driver message, a wake-up, or the next deadline of a port or of the stack. |
 | RX pool packets held by consumers | Up to 96 requested, reduced so that a quarter of the RX slots, and at least the driver minimum and one slot, stays with the driver. |
 | RX copy slots | Up to 16 requested, capped by RX slot count; allocated at setup. |
 | Failed local attachment retry | At most once per second. |

@@ -25,8 +25,8 @@
  *   registry.c        the table of ports, the hooks and their replay, the
  *                     entry lookups, attaching a driver, the entry states,
  *                     discovery and removal of devices, the upkeep of ports,
- *                     the service of all ports, the next deadline and
- *                     NetworkAdapterRegistryInitialize
+ *                     the messages of the drivers, the end of a pass, the next
+ *                     deadline and NetworkAdapterRegistryInitialize
  *   registry-lock.c   the registry lock, the clock that times it, and its
  *                     statistics (NetworkAdapterRegistryGetLockStats)
  *   registry-calls.c  the public calls that act on the session of one port:
@@ -34,11 +34,12 @@
  *                     and close
  *   client.c          creating and destroying the Gracht client of a port,
  *                     and the handlers of the events the driver sends
- *   transport.c       the transport loop of one port: reading replies to
- *                     control requests and sending the next requests
+ *   transport.c       the transport of one port: reading one message of the
+ *                     driver and sending the next requests
  *
- * The registry worker is the stack worker while it services the ports, see
- * NetworkAdapterRegistryServicePorts. The registry has no thread of its own.
+ * The registry worker is the stack worker while it runs
+ * NetworkAdapterRegistryRunMessage or NetworkAdapterRegistryEndPass. The
+ * registry has no thread of its own.
  *
  * The registry keeps the table of ports under one lock (g_lock in
  * registry-lock.c). Transport and adapter callbacks already run with that
@@ -60,8 +61,13 @@
 #include "../session/session-private.h"
 #include <gracht/link/vali.h>
 
-// Max incoming messages or outgoing requests handled per port on one worker pass.
-#define NET_ADAPTER_WORK_BUDGET 16
+// The most requests one port sends at the end of a pass. The rest follows at the
+// end of the next pass, which starts without a sleep.
+#define NET_ADAPTER_REQUEST_BUDGET 16
+
+// Longest time in milliseconds between two visits of a port with a session. It
+// is a safety net for a call that changed a session and did not mark the port.
+#define NET_ADAPTER_VISIT_MILLISECONDS 1000
 
 // Delay in milliseconds before retrying attachment to a discovered device.
 #define NET_ADAPTER_ATTACH_RETRY_MILLISECONDS 1000
@@ -285,6 +291,19 @@ __EXTERN void
 NetworkAdapterRegistryWakeWorker(void);
 
 /**
+ * @brief Mark a port as changed. The worker visits it at the end of the pass that
+ * runs, or of the next one. Every change that can give a session or an entry
+ * something to do needs this, because the worker does not look at the other
+ * ports. Must be called with the registry lock held. A caller that is not the
+ * worker wakes it afterwards.
+ *
+ * @param entry Registry entry of the port.
+ */
+__EXTERN void
+NetworkAdapterRegistryMarkPortLocked(
+    _In_ const struct AdapterEntry* entry);
+
+/**
  * @brief Initialize the registry lock. NetworkAdapterRegistryInitialize calls
  * it once, before any other function takes the lock.
  */
@@ -308,9 +327,10 @@ __EXTERN void
 NetworkAdapterRegistryUnlock(void);
 
 /**
- * @brief Take the registry lock for a short look of the registry worker at the
- * table of ports. No clock is read and nothing is counted. Give the lock back
- * with NetworkAdapterRegistryUnlock.
+ * @brief Take the registry lock for the registry worker to read one driver
+ * message. No clock is read and nothing is counted, because the message is a work
+ * item of a pass, and the pass is measured. Give the lock back with
+ * NetworkAdapterRegistryUnlock.
  *
  * @return true if the lock was free, or false if the worker had to wait for it.
  */
@@ -318,7 +338,8 @@ __EXTERN bool
 NetworkAdapterRegistryLockScan(void);
 
 /**
- * @brief Take the registry lock for the registry worker to service one port.
+ * @brief Take the registry lock for the registry worker to visit one port at the
+ * end of a pass.
  * Returns the time the lock was taken, which the worker passes to
  * NetworkAdapterRegistryUnlockWorker.
  *
@@ -383,15 +404,43 @@ NetAdapterClientDestroy(
     _In_ int              eventSet,
     _In_ gracht_client_t* client);
 
-/** 
- * @brief Drain incoming messages for one port and send any due requests.
- * @param entry Registry entry to poll.
- * @param now Current monotonic time in milliseconds.
- * @return true if the per-poll limit (NET_ADAPTER_WORK_BUDGET) was hit and more
- *         work may still be waiting, false otherwise.
+/**
+ * @brief Tells if a message of the driver waits in the client of a port. The
+ * worker calls this without the registry lock, for a port with a session.
+ *
+ * @param entry Registry entry of the port.
+ * @return true if there is a message, or false if there is none or the client
+ *         could not be asked.
  */
 __EXTERN bool
-NetAdapterTransportPoll(
+NetAdapterTransportHasMessage(
+    _In_ const struct AdapterEntry* entry);
+
+/**
+ * @brief Read one message of the driver and hand it to the session: an event, or
+ * the reply to the pending control request. Sends nothing. Never waits for a
+ * message.
+ * Must be called with the registry lock held.
+ *
+ * @param entry Registry entry of the port. It must have a session.
+ * @param now Current monotonic time in milliseconds.
+ */
+__EXTERN void
+NetAdapterTransportReadMessage(
+    _In_ struct AdapterEntry* entry,
+    _In_ uint64_t             now);
+
+/**
+ * @brief Send the requests that the session has now, at most
+ * NET_ADAPTER_REQUEST_BUDGET.
+ * Must be called with the registry lock held.
+ *
+ * @param entry Registry entry of the port. It must have a session.
+ * @param now Current monotonic time in milliseconds.
+ * @return true if the budget was used up. The session may have more to send.
+ */
+__EXTERN bool
+NetAdapterTransportSendRequests(
     _In_ struct AdapterEntry* entry,
     _In_ uint64_t             now);
 

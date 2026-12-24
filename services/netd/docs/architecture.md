@@ -16,7 +16,7 @@ flowchart TB
         IFCFG[Interface configuration: ifconfig and DHCP core] -->|control.h and udp.h| STACK
         INET -->|Control and pipe handoff| STACK[Packet stack worker: base, routing, wire, core, protocols, api]
         STACK <--> HOOK[In-process frame consumer hooks]
-        REG[Adapter registry and worker] --> CORE[Per-port session core]
+        REG[Adapter registry] --> CORE[Per-port session core]
         CORE --> BUF[TX and RX pool manager]
         CORE --> IPC[Per-port Gracht client]
         HOOK <--> REG
@@ -108,19 +108,22 @@ This wait list is independent of adapter batch and completion limits.
 
 ### Adapter manager
 
-[registry.c](../adapters/registry/registry.c) starts one scheduler job for all adapter
-ports. Each port has a dedicated Gracht client, but there is no worker thread
-per port. The shared registry lock (`g_lock` in
+The stack worker talks to all drivers. It reads their messages as a work source of
+its pass and sends requests to them after the pass
+(`NetworkAdapterRegistryRunMessage` and `NetworkAdapterRegistryEndPass` in
+[registry.c](../adapters/registry/registry.c)). The registry has no job of its own.
+Each port has a dedicated Gracht client, and the clients are in the event set of
+that worker. The shared registry lock (`g_lock` in
 [registry-lock.c](../adapters/registry/registry-lock.c)) serializes public API calls,
-transport polling, session state changes and callbacks. The worker takes it
-once to find the ports with work and once for each of those ports, and releases
-it before the next port. The lock is handed to waiting callers in order. A caller, for example the stack worker
-transmitting a frame, therefore waits for the work of one port at most. That
-work is limited by `NET_ADAPTER_WORK_BUDGET` messages and requests, plus the
-consumer callbacks they trigger. A driver attach, which creates a Gracht client
+driver messages, session state changes and callbacks. The worker takes it once for
+each message and once for each port that it visits after the pass, and releases it
+before the next one. The lock is handed to waiting callers in order. A
+caller on another job, for example a device event, therefore waits for one message
+or one visit at most. A visit is limited by `NET_ADAPTER_REQUEST_BUDGET` requests,
+plus the consumer callbacks they trigger. A driver attach, which creates a Gracht client
 and the adapter, also runs inside one such section.
 `NetworkAdapterRegistryGetLockStats` reports the wait of callers (counted
-without a clock reading unless the lock was taken) and the longest hold of the
+without a clock reading unless the lock was taken) and the longest visit of the
 worker.
 
 Public functions perform local actions under that lock, such as reserving a TX
@@ -128,12 +131,17 @@ slot, queuing a frame or setting a stop flag. The worker sends the resulting
 protocol requests. Lifecycle API success means the request was recorded; it does
 not mean a remote stop or close has completed.
 
-On each pass the worker attempts pending attachments, polls attached ports and
-checks cleanup. A transport poll processes up to 16 incoming messages and emits
-up to 16 requests for that port. It does not block waiting for an RPC reply. The
+A pass reads up to 16 driver messages (`NET_ADAPTER_MESSAGE_QUOTA`), one at a time,
+and the ports take turns. It reads none while the bridge has room for fewer than 40
+more received frames. One message can report 39, and the record of the frame that the
+stack took last is not free yet. After the pass the
+worker visits the ports that changed or whose deadline has come: it attaches a
+waiting driver, sends up to 16 requests and checks cleanup. A port with a session is
+visited at least once per second. Nothing blocks waiting for an RPC reply. The
 worker waits on client descriptors and an explicit wake event. It sleeps until
-the next deadline of a port, and at most 1000 ms. Exhausting a work budget
-causes an immediate next pass. Retry deadlines use monotonic time.
+the next deadline of a port or of the stack, and at most 100 ms. A port with more
+requests than its budget, or a message that is left, causes an immediate next round.
+Retry deadlines use monotonic time.
 
 The core `NetAdapter*` API has no internal locks. Its callers must serialize all
 access. Host tests can drive it directly without the service or Gracht transport.
@@ -162,7 +170,7 @@ instance and waits for a replacement driver.
 
 Precondition for callbacks: return promptly and never call back into either the
 adapter core or `NetworkAdapterRegistry*`. Callbacks run synchronously with the
-registry lock held, on the registry worker or on the thread of a caller that
+registry lock held, on the stack worker or on the thread of a caller that
 removes a device, installs the hooks, starts a port or retries one (see
 [Threads and locks](threading.md)). Enqueue accepted packets or completion
 information into a bounded consumer queue, then perform further work outside the

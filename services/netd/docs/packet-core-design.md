@@ -43,7 +43,7 @@ from those pools without calling the general-purpose allocator.
 | `services/netd/stack/wire/link/ethernet.c` | Ethernet header validation, dispatch to later protocol modules, and building the Ethernet frames that the protocols send. |
 | `services/netd/stack/wire/bridge/bridge.c`, `ports.c`, `rx.c`, `tx.c`, `tx-results.c`, `bridge-private.h` | Bridge to the existing `NetworkAdapterRegistry*` interfaces and hooks, split by port events, receive, transmit records with their frames, and transmit results. |
 | `services/netd/stack/core/core.c`, `pass.c`, `ingress.c`, `lifecycle.c`, `command-handlers.c`, `modules.c`, `core-private.h` | Worker orchestration: the stack object, the pass and its work sources, receive, interface reconciliation, commands and protocol modules. |
-| `services/netd/runtime/runtime.c`, `worker.c`, `config.c`, `backend.c`, `runtime-private.h` | Starting and stopping the worker thread, its loop with the monotonic clock, OS waits and notifications, the fixed limits, and the bridge backend on the adapter registry. |
+| `services/netd/runtime/runtime.c`, `worker.c`, `config.c`, `adapters.c`, `runtime-private.h` | Starting and stopping the worker thread, its loop with the monotonic clock, OS waits and notifications, the fixed limits, the bridge backend on the adapter registry and the work source for driver messages. |
 | `testing/net/` | Production-code host tests, fault injection and fuzz entry points. |
 
 The names and API operations below are proposed local interfaces. They introduce
