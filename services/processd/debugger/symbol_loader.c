@@ -26,6 +26,7 @@
 
 #include <ddk/utils.h>
 #include <ds/hashtable.h>
+#include <errno.h>
 #include "symbols.h"
 #include <stdio.h>
 #include <malloc.h>
@@ -186,8 +187,18 @@ __LoadFile(
         return OS_ENOENT;
     }
 
-    fseek(file, 0, SEEK_END);
+    if (fseek(file, 0, SEEK_END) != 0) {
+        ERROR("__LoadFile seeking to the end of %s failed: errno %i", path, errno);
+        fclose(file);
+        return OS_EUNKNOWN;
+    }
+
     fileSize = ftell(file);
+    if (fileSize < 0) {
+        ERROR("__LoadFile reading the size of %s failed: errno %i", path, errno);
+        fclose(file);
+        return OS_EUNKNOWN;
+    }
     rewind(file);
 
     if (!fileSize) {

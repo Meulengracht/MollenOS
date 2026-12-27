@@ -960,8 +960,8 @@ PmMarkProcessCrashed(
 // when its spawner asked for it. The process is EXITED, so nothing changes the
 // fields read here. A spawner that has ended has no IPC context any more, and
 // the send fails at once. That is logged and changes nothing else, because
-// the event is only for the spawner. The send has no deadline: while a living
-// spawner's IPC buffer is full it waits, and the exit watcher waits with it.
+// the event is only for the spawner. The send never waits: while a living
+// spawner's IPC buffer is full, the runtime keeps the event and sends it later.
 static void
 __SendExitEvent(
     _In_ Process_t* process)

@@ -121,8 +121,20 @@ __LoadFile(
         goto exit;
     }
 
-    fseek(file, 0, SEEK_END);
+    if (fseek(file, 0, SEEK_END) != 0) {
+        ERROR("__LoadFile seeking to the end of %ms failed: errno %i", fullPath, errno);
+        fclose(file);
+        osStatus = OS_EUNKNOWN;
+        goto exit;
+    }
+
     fileSize = ftell(file);
+    if (fileSize < 0) {
+        ERROR("__LoadFile reading the size of %ms failed: errno %i", fullPath, errno);
+        fclose(file);
+        osStatus = OS_EUNKNOWN;
+        goto exit;
+    }
     rewind(file);
 
     TRACE("__LoadFile size %" PRIuIN, fileSize);
