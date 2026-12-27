@@ -17,6 +17,8 @@
  */
 
 #include <cjson.h>
+#include <ddk/utils.h>
+#include <errno.h>
 #include <os/usched/mutex.h>
 #include <served/state.h>
 #include <stdio.h>
@@ -26,20 +28,38 @@
 static struct State g_globalState = { 0 };
 struct usched_mtx   g_stateMutex  = { 0 };
 
+// Reads the state file. Returns OS_ENOENT only when the file does not exist, as
+// the caller starts with an empty state then.
 static oserr_t __ReadState(const char* path, void** bufferOut, size_t* bufferSize)
 {
     FILE*   stateFile = fopen(path, "r");
     oserr_t oserr     = OS_EOK;
     if (stateFile == NULL) {
-        return OS_ENOENT;
+        if (errno == ENOENT) {
+            return OS_ENOENT;
+        }
+        ERROR("__ReadState opening %s failed: errno %i", path, errno);
+        return OS_EUNKNOWN;
     }
 
-    fseek(stateFile, 0, SEEK_END);
+    if (fseek(stateFile, 0, SEEK_END) != 0) {
+        ERROR("__ReadState seeking to the end of %s failed: errno %i", path, errno);
+        oserr = OS_EUNKNOWN;
+        goto exit;
+    }
+
     long size = ftell(stateFile);
+    if (size < 0) {
+        ERROR("__ReadState reading the size of %s failed: errno %i", path, errno);
+        oserr = OS_EUNKNOWN;
+        goto exit;
+    }
     if (size == 0) {
+        ERROR("__ReadState %s is empty", path);
         oserr = OS_EINCOMPLETE;
         goto exit;
     }
+    rewind(stateFile);
 
     void* data = malloc(size);
     if (data == NULL) {
@@ -49,6 +69,8 @@ static oserr_t __ReadState(const char* path, void** bufferOut, size_t* bufferSiz
 
     size_t read = fread(data, 1, size, stateFile);
     if (read != (size_t)size) {
+        ERROR("__ReadState read %zu of the %li bytes of %s", read, size, path);
+        free(data);
         oserr = OS_EINCOMPLETE;
         goto exit;
     }
@@ -208,9 +230,13 @@ oserr_t StateLoad(void)
     __StateConstruct(&g_globalState);
 
     oserr = __ReadState("/data/served/state.json", &stateData, &stateDataLength);
-    if (oserr != OS_EOK) {
-        // Use a new state
+    if (oserr == OS_ENOENT) {
+        // Nothing was saved yet, so this is the first boot. Use a new state
         return OS_EOK;
+    } else if (oserr != OS_EOK) {
+        // The file is there. A new state would replace the list of installed
+        // applications with the next save, so the setup must not go on.
+        return oserr;
     }
 
     oserr = __ParseState(&g_globalState, stateData, stateDataLength);

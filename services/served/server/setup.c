@@ -60,8 +60,15 @@ void served_server_setup_job(void* arguments, void* cancellationToken)
 
     StateLock();
     if (State()->FirstBoot) {
-        InstallBundledApplications();
-        State()->FirstBoot = false;
+        // The applications that are installed can be used even when others are
+        // left in /data/setup. It stays a first boot then, so the next setup
+        // tries the others again.
+        oserr = InstallBundledApplications();
+        if (oserr == OS_EOK) {
+            State()->FirstBoot = false;
+        } else {
+            WARNING("served_server_setup_job not every bundled application was installed: %u", oserr);
+        }
     }
     StateUnlock();
 

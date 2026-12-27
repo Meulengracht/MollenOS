@@ -25,6 +25,7 @@
 #include <io.h>
 #include <stdlib.h>
 #include <served/application.h>
+#include <served/install.h>
 #include <served/state.h>
 #include <served/utils.h>
 #include <string.h>
@@ -194,17 +195,18 @@ __RemoveApplication(
     free(pathu8);
 }
 
-void InstallBundledApplications(void)
+oserr_t InstallBundledApplications(void)
 {
     struct DIR*    setupDir;
     struct dirent* entry;
+    int            readError;
     DEBUG("InstallBundledApplications()");
 
     setupDir = opendir("/data/setup");
     if (setupDir == NULL) {
         TRACE("InstallBundledApplications no bundled apps!");
         // directory did not exist, no bundled apps to install
-        return;
+        return OS_EOK;
     }
 
     while ((entry = readdir(setupDir)) != NULL) {
@@ -217,10 +219,20 @@ void InstallBundledApplications(void)
         mstr_delete(path);
     }
 
-    // finally remove the directory as installation has completed.
+    // readdir also returns NULL when the read failed. Only ENOENT means that
+    // there are no more entries.
+    readError = errno;
     (void)closedir(setupDir);
+    if (readError != ENOENT) {
+        ERROR("InstallBundledApplications failed to read /data/setup: errno %i, the remaining applications are kept",
+              readError);
+        return OS_EUNKNOWN;
+    }
+
+    // finally remove the directory as installation has completed.
     if (unlink("/data/setup")) {
         ERROR("InstallBundledApplications failed to remove /data/setup: %i", errno);
     }
     DEBUG("InstallBundledApplications: bundled applications has been installed");
+    return OS_EOK;
 }

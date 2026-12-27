@@ -19,10 +19,15 @@
 #ifndef __SERVED_INSTALL_H__
 #define __SERVED_INSTALL_H__
 
+#include <os/osdefs.h>
+
 /**
  * @brief The job that installs any applications upon system install. This will only run if
  * the path /data/setup exists, and will install all applications shipped with the OS.
+ * An application that cannot be installed is logged and skipped.
+ * @return OS_EOK when every entry of /data/setup was handled or there is none, or OS_EUNKNOWN
+ *         when the directory could not be read to its end. /data/setup is then kept.
  */
-extern void InstallBundledApplications(void);
+extern oserr_t InstallBundledApplications(void);
 
 #endif //!__SERVED_INSTALL_H__

@@ -29,8 +29,11 @@ struct State {
 };
 
 /**
- * @brief Attempts to load served state from storage.
- * @return
+ * @brief Loads the served state from storage. Without a state file this is the
+ * first boot, and the state is empty.
+ * @return OS_EOK when the state was loaded or there is no state file yet. On any
+ *         other error the saved state is unknown, and the caller must not go on
+ *         with the empty one.
  */
 extern oserr_t StateLoad(void);
 
