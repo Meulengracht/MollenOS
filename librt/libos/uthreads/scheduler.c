@@ -124,7 +124,7 @@ __task_destroy(
 {
     // Finalizers ran on the job stack before it returned to the scheduler.
     __tls_destroy(&job->tls);
-    free(job->stack);
+    __usched_stack_release(job->stack, job->stack_size, UschedStackRelease_REUSE);
     free(job);
 }
 

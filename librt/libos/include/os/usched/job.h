@@ -30,8 +30,16 @@ struct timespec;
 #include <os/usched/types.h>
 #include <stdbool.h>
 
+#if __BITS == 64
+#define USCHED_DEFAULT_STACK_SIZE (1024U * 1024U)
+#else
+#define USCHED_DEFAULT_STACK_SIZE (256U * 1024U)
+#endif
+
 struct usched_job_parameters {
-    // The stack size for the job. The default stack-size will be 16KB
+    // Maximum virtual stack size for the job in bytes. Pages are committed on
+    // demand, with an unmapped guard page below the stack. Defaults to
+    // USCHED_DEFAULT_STACK_SIZE (1 MiB on 64-bit, 256 KiB on 32-bit).
     unsigned int stack_size;
 
     // Detached controls whether this job runs as a part of the common

@@ -102,7 +102,7 @@ static void __remove_job_from_register(uuid_t jobID, int exitCode)
 
 void usched_job_parameters_init(struct usched_job_parameters* params)
 {
-    params->stack_size = 4096 * 4;
+    params->stack_size = USCHED_DEFAULT_STACK_SIZE;
     params->detached = false;
     params->affinity_mask = NULL;
 }
@@ -157,20 +157,20 @@ uuid_t usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job
     uuid_t             jobID;
 
     assert(params != NULL);
-    assert(params->stack_size >= 4096);
+    if (params->stack_size == 0) {
+        return UUID_INVALID;
+    }
 
     job = malloc(sizeof(struct usched_job));
     if (!job) {
         return UUID_INVALID;
     }
 
-    job->stack = malloc(params->stack_size);
-    if (!job->stack) {
+    if (__usched_stack_allocate(params->stack_size, &job->stack, &job->stack_size) != OS_EOK) {
         free(job);
         return UUID_INVALID;
     }
 
-    job->stack_size = params->stack_size;
     job->state = JobState_CREATED;
     job->next = NULL;
     job->entry = entry;
@@ -180,7 +180,7 @@ uuid_t usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job
 
     // We are not switching as we are simply prepping the tls here.
     if (__tls_initialize(&job->tls, 0)) {
-        free(job->stack);
+        __usched_stack_release(job->stack, job->stack_size, UschedStackRelease_DISCARD);
         free(job);
         return UUID_INVALID;
     }
@@ -188,7 +188,7 @@ uuid_t usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job
     job->id = __add_job_to_register(job);
     if (job->id == UUID_INVALID) {
         __tls_destroy(&job->tls);
-        free(job->stack);
+        __usched_stack_release(job->stack, job->stack_size, UschedStackRelease_DISCARD);
         free(job);
         return UUID_INVALID;
     }
@@ -205,7 +205,7 @@ uuid_t usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job
         if (__xunit_start_detached(job, params)) {
             __remove_job_from_register(job->id, 0);
             __tls_destroy(&job->tls);
-            free(job->stack);
+            __usched_stack_release(job->stack, job->stack_size, UschedStackRelease_DISCARD);
             free(job);
             return UUID_INVALID;
         }

@@ -60,6 +60,14 @@ enum job_state {
     JobState_CANCELLED = 0x10
 };
 
+enum usched_stack_release {
+    // Allow a default-sized stack to enter the LIFO cache if below the watermark.
+    UschedStackRelease_REUSE,
+
+    // Unmap the stack immediately without writing into it or caching it.
+    UschedStackRelease_DISCARD
+};
+
 struct usched_scheduler;
 
 struct usched_job {
@@ -380,5 +388,42 @@ __usched_wait_remove(
 extern struct usched_job*
 __usched_wait_signal(
     _InOut_ struct usched_wait** queue);
+
+/**
+ * @brief Allocates a demand-paged job stack with a guard page below it.
+ *
+ * Rounds requestedSize up to the platform page size. Default-sized stacks
+ * reuse entries from the LIFO cache when available. Other sizes reserve
+ * virtual address space without committing physical pages upfront.
+ *
+ * @param requestedSize Requested maximum stack size in bytes. Must be non-zero.
+ * @param stackBaseOut  Receives the lowest usable stack address on success.
+ * @param stackSizeOut  Receives the page-aligned usable stack size on success.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid size or output pointers,
+ *         or an error from MemoryAllocate.
+ */
+extern oserr_t
+__usched_stack_allocate(
+    _In_  unsigned int  requestedSize,
+    _Out_ void**        stackBaseOut,
+    _Out_ unsigned int* stackSizeOut);
+
+/**
+ * @brief Releases a job stack allocated by __usched_stack_allocate.
+ *
+ * When mode is UschedStackRelease_REUSE, a default-sized stack whose watermark
+ * page is uncommitted may be placed in the LIFO cache. Otherwise, or if the
+ * cache is full, the stack is unmapped with MemoryFree. Passing
+ * UschedStackRelease_DISCARD never reads or writes inside stackBase.
+ *
+ * @param stackBase Lowest usable stack address, or NULL.
+ * @param stackSize Page-aligned usable stack size in bytes.
+ * @param mode      Reuse policy for the released stack.
+ */
+extern void
+__usched_stack_release(
+    _In_ void*                     stackBase,
+    _In_ unsigned int              stackSize,
+    _In_ enum usched_stack_release mode);
 
 #endif //!__USCHED_PRIVATE_H__

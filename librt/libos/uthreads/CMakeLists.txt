@@ -1,12 +1,13 @@
 add_library(libos-uthreads STATIC
-        cond.c
-        deadline.c
-        job.c
-        mutex.c
-        once.c
-        rwlock.c
-        scheduler.c
-        xunit.c
+    cond.c
+    deadline.c
+    job.c
+    mutex.c
+    once.c
+    rwlock.c
+    scheduler.c
+    stack.c
+    xunit.c
 )
 target_compile_definitions(libos-uthreads PRIVATE -D__OSLIB_C_IMPLEMENTATION)
 target_link_libraries(libos-uthreads PUBLIC libddk libds libc-api)
