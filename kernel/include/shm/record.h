@@ -14,9 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Handle wrapper for shared-memory CPU sessions, DMA contexts, DMA mappings,
- * and DMA region sessions. Serializes system calls per handle and drives
- * cleanup when a handle closes or its process exits.
+ * Opaque handle wrapper for shared-memory CPU sessions, DMA contexts, DMA
+ * mappings, and DMA region sessions. Serializes system calls per handle and
+ * drives cleanup when a handle closes or its process exits.
  */
 
 #ifndef __SHM_RECORD_H__
@@ -24,14 +24,31 @@
 
 #include <os/osdefs.h>
 #include <os/types/async.h>
-#include <stdatomic.h>
 
 struct SHMAccessBeginParameters;
 struct SHMAccessEndParameters;
 DECL_STRUCT(SHMRecord);
 
 /**
+ * @brief Identifies which kernel resource a SHMRecord wraps.
+ *
+ * Allows callers across translation units to validate a handle's resource type
+ * without sharing static SHMRecordOps_t tables or cross-file predicates.
+ */
+enum SHMRecordKind {
+    SHMRecordKindCustom = 0,
+    SHMRecordKindCpuAccess,
+    SHMRecordKindCpuRegionSession,
+    SHMRecordKindDeviceContext,
+    SHMRecordKindDeviceMapping,
+    SHMRecordKindDeviceRegionSession
+};
+
+/**
  * @brief Callbacks for a kernel handle of type HandleTypeSHMAccess.
+ *
+ * Kind identifies the wrapped resource type for cross-module lookup via
+ * SHMRecordBeginKind and SHMRecordHasKind.
  *
  * Release runs when user code explicitly closes the handle. Returning an error
  * leaves the object alive so the caller can try closing it again.
@@ -39,13 +56,11 @@ DECL_STRUCT(SHMRecord);
  * reference drops, or when every thread in the process group exits. It must
  * either free the object or lock its memory range until the hardware stops.
  *
- * Both Release and Cleanup own record->Object while they run. They must set it
- * to NULL once the object is gone, and leave it set when the object survives so
- * a later retry can find it. Most resources use SHMRecordDetachObject before
- * destroying the object, so an interrupted thread never leaves record->Object
- * pointing at freed memory, and SHMRecordAttachObject afterwards to keep
- * whatever is left. A resource whose teardown can be interrupted and retried
- * leaves record->Object set until the object is unlinked, and clears it itself.
+ * Both Release and Cleanup control the record's object slot while they run.
+ * They must clear it with SHMRecordDetachObject before destroying the object,
+ * and restore whatever survives with SHMRecordAttachObject so a later retry
+ * can find it. A resource whose teardown can be interrupted and retried leaves
+ * the object set until it is unlinked, and clears it itself.
  *
  * Begin and End can be NULL if the resource does not support range access.
  * Keep Ops valid in memory for as long as the record lives.
@@ -58,6 +73,7 @@ DECL_STRUCT(SHMRecord);
  * use by hardware or a stalled wait.
  */
 typedef struct SHMRecordOps {
+    enum SHMRecordKind Kind;
     oserr_t (*Release)(SHMRecord_t*);
     oserr_t (*Cleanup)(SHMRecord_t*);
     oserr_t (*Begin)(SHMRecord_t*, const struct SHMAccessBeginParameters*, OSAsyncContext_t*);
@@ -66,54 +82,27 @@ typedef struct SHMRecordOps {
 } SHMRecordOps_t;
 
 /**
- * @brief Serializes system calls on one SHMRecord.
+ * @brief Returns the kernel handle ID backing a record.
  *
- * Only one caller moves a record from Idle to Updating at a time, so concurrent
- * syscalls on the same handle fail fast with OS_EBUSY instead of racing.
+ * @param record Record created by SHMRecordCreate.
+ * @return The HandleTypeSHMAccess UUID for record.
  */
-enum SHMRecordState {
-    // No system call or teardown holds the record right now.
-    SHMRecordIdle,
-    // Setup, teardown, or an active system call holds the record exclusively.
-    SHMRecordUpdating,
-    // The handle has been removed and can no longer be looked up.
-    SHMRecordClosed
-};
-
-/**
- * @brief Wraps a CPU access session, DMA context, or DMA mapping in a kernel handle.
- *
- * The kernel handle table controls which process can look up this record and
- * when it gets freed. State makes sure only one system call touches the record
- * at a time, returning OS_EBUSY right away when another call is already running
- * on it. PendingOperation points to any mid-flight wait or region call so
- * process-exit cleanup can cancel or finish it before running Cleanup.
- */
-typedef struct SHMRecord {
-    uuid_t                       Handle;
-    _Atomic(enum SHMRecordState) State;
-    const SHMRecordOps_t*        Ops;
-    void*                        Object;
-    void*                        PendingOperation;
-} SHMRecord_t;
+KERNELAPI uuid_t KERNELABI
+SHMRecordGetHandle(
+    _In_ const SHMRecord_t* record);
 
 /**
  * @brief Takes the object out of a record before it is destroyed.
  *
- * Clears record->Object so the record never points at an object that is being
+ * Clears the object slot so the record never points at an object that is being
  * freed. Pair this with SHMRecordAttachObject once the destroy call returns.
  *
  * @param record Record in the Updating state.
  * @return The object that was stored in the record, or NULL if it had none.
  */
-static inline void*
+KERNELAPI void* KERNELABI
 SHMRecordDetachObject(
-    _In_ SHMRecord_t* record)
-{
-    void* object = record->Object;
-    record->Object = NULL;
-    return object;
-}
+    _In_ SHMRecord_t* record);
 
 /**
  * @brief Puts back whatever is left of an object after a destroy attempt.
@@ -122,26 +111,89 @@ SHMRecordDetachObject(
  * @param object The object pointer left by the destroy call. NULL if the
  *               object was destroyed.
  */
-static inline void
+KERNELAPI void KERNELABI
 SHMRecordAttachObject(
-    _In_ SHMRecord_t* record,
-    _In_ void*        object)
-{
-    record->Object = object;
-}
+    _In_     SHMRecord_t* record,
+    _In_Opt_ void*        object);
+
+/**
+ * @brief Checks whether a record wraps a specific resource kind.
+ *
+ * @param record Record to inspect, or NULL.
+ * @param kind   Expected SHMRecordKind value.
+ * @return True if record and its Ops table are non-NULL and match kind.
+ */
+KERNELAPI bool KERNELABI
+SHMRecordHasKind(
+    _In_Opt_ const SHMRecord_t* record,
+    _In_     enum SHMRecordKind kind);
+
+/**
+ * @brief Reports whether a record is currently in the Updating state.
+ *
+ * @param record Record to inspect.
+ * @return True if State is SHMRecordUpdating.
+ */
+KERNELAPI bool KERNELABI
+SHMRecordIsUpdating(
+    _In_ const SHMRecord_t* record);
+
+/**
+ * @brief Publishes a newly constructed record by moving it from Updating to Idle.
+ *
+ * Call this only after setup and copying the handle back to user space succeed.
+ * Once published, another system call may begin using or closing the handle.
+ *
+ * @param record Record in the Updating state.
+ */
+KERNELAPI void KERNELABI
+SHMRecordPublish(
+    _In_ SHMRecord_t* record);
+
+/**
+ * @brief Returns the wrapped object pointer stored in a record.
+ *
+ * @param record Record held exclusively by the caller.
+ * @return The wrapped object pointer, or NULL if none is attached.
+ */
+KERNELAPI void* KERNELABI
+SHMRecordGetObject(
+    _In_ const SHMRecord_t* record);
+
+/**
+ * @brief Returns the in-flight operation pointer stored on a record.
+ *
+ * @param record Record held exclusively by the caller or during exit cleanup.
+ * @return The pending operation pointer, or NULL if none is attached.
+ */
+KERNELAPI void* KERNELABI
+SHMRecordGetPendingOperation(
+    _In_ const SHMRecord_t* record);
+
+/**
+ * @brief Updates the in-flight operation pointer stored on a record.
+ *
+ * @param record    Record held exclusively by the caller or during exit cleanup.
+ * @param operation Active operation token, or NULL to clear it.
+ */
+KERNELAPI void KERNELABI
+SHMRecordSetPendingOperation(
+    _In_     SHMRecord_t* record,
+    _In_Opt_ void*        operation);
 
 /**
  * @brief Creates a new record in the Updating state with its initial handle reference.
  *
- * Store your object in Object during setup, and move State to SHMRecordIdle
- * only after copying the handle ID back to user space succeeds. If setup or
- * copying fails, clean up the object and call SHMRecordRemove.
+ * Store the object in the record during setup, and call SHMRecordPublish only
+ * after copying the handle ID back to user space succeeds. If setup or copying
+ * fails, call SHMRecordCleanup and SHMRecordRemove.
  *
  * @param ops       Static callbacks for this resource type.
  * @param recordOut Receives the new record on success.
- * @return OS_EOK on success, or OS_EOOM if allocation fails.
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL arguments, or OS_EOOM
+ *         if allocation fails.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRecordCreate(
     _In_  const SHMRecordOps_t* ops,
     _Out_ SHMRecord_t**         recordOut);
@@ -155,11 +207,56 @@ SHMRecordCreate(
  * @return OS_EOK, OS_ENOENT if closed, OS_EINVALPARAMS if invalid or wrong type,
  *         or OS_EBUSY if another call is already using this record.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRecordBegin(
-    _In_  uuid_t                handle,
-    _In_  const SHMRecordOps_t* ops,
-    _Out_ SHMRecord_t**         recordOut);
+    _In_     uuid_t                handle,
+    _In_Opt_ const SHMRecordOps_t* ops,
+    _Out_    SHMRecord_t**         recordOut);
+
+/**
+ * @brief Looks up a handle by resource kind, takes a reference, and marks it Updating.
+ *
+ * Validates record->Ops->Kind against kind before transitioning the record to
+ * SHMRecordUpdating. Use this across translation units when the caller does not
+ * have access to the target resource's static SHMRecordOps_t table.
+ *
+ * @param handle    Kernel handle of type HandleTypeSHMAccess.
+ * @param kind      Expected SHMRecordKind value.
+ * @param recordOut Receives the record pointer until SHMRecordEnd or release.
+ * @return OS_EOK, OS_ENOENT if closed, OS_EINVALPARAMS if invalid or wrong kind,
+ *         or OS_EBUSY if another call is already using this record.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMRecordBeginKind(
+    _In_  uuid_t             handle,
+    _In_  enum SHMRecordKind kind,
+    _Out_ SHMRecord_t**      recordOut);
+
+/**
+ * @brief Invokes the record's Begin callback if supported.
+ *
+ * @param record     Record in the Updating state.
+ * @param parameters Access begin parameters copied from user space.
+ * @param async      Optional async context for blocking waits.
+ * @return OS_EINVALPARAMS if Ops->Begin is NULL, otherwise the callback result.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMRecordDispatchBegin(
+    _In_     SHMRecord_t*                           record,
+    _In_     const struct SHMAccessBeginParameters* parameters,
+    _In_Opt_ OSAsyncContext_t*                      async);
+
+/**
+ * @brief Invokes the record's End callback if supported.
+ *
+ * @param record     Record in the Updating state.
+ * @param parameters Access end parameters.
+ * @return OS_EINVALPARAMS if Ops->End is NULL, otherwise the callback result.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMRecordDispatchEnd(
+    _In_ SHMRecord_t*                         record,
+    _In_ const struct SHMAccessEndParameters* parameters);
 
 /**
  * @brief Returns a record to Idle and drops the reference from SHMRecordBegin.
@@ -168,10 +265,25 @@ SHMRecordBegin(
  * that worker thread calls this once it finishes. Never call this after
  * SHMRecordRemove has removed the handle.
  *
- * @param record Record returned by SHMRecordBegin.
+ * @param record Record returned by SHMRecordBegin or SHMRecordBeginKind.
  */
-void
+KERNELAPI void KERNELABI
 SHMRecordEnd(
+    _In_ SHMRecord_t* record);
+
+/**
+ * @brief Drops the call reference while keeping a pending operation attached.
+ *
+ * Call this when a system call leaves a pending operation set so that
+ * process-exit CancelOperation can finish or undo it later. Keeps the record
+ * in SHMRecordUpdating so further user system calls fail fast with OS_EBUSY,
+ * and drops only the handle reference taken by SHMRecordBegin or
+ * SHMRecordBeginKind.
+ *
+ * @param record Record in the Updating state with a non-NULL PendingOperation.
+ */
+KERNELAPI void KERNELABI
+SHMRecordLeavePending(
     _In_ SHMRecord_t* record);
 
 /**
@@ -182,7 +294,7 @@ SHMRecordEnd(
  * @param record Record currently in the Updating state.
  * @return OS_EOK or the error returned by the resource's Release callback.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRecordRelease(
     _In_ SHMRecord_t* record);
 
@@ -204,20 +316,21 @@ SHMRecordRelease(
  * @return OS_EOK if the slot was empty or Cleanup succeeded. Otherwise the
  *         error from the Cleanup callback.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMRecordCleanup(
     _In_ SHMRecord_t* record);
 
 /**
  * @brief Marks a record Closed and drops its initial handle reference.
  *
- * Call this after a failed setup or a successful SHMRecordRelease. If you also
- * entered through SHMRecordBegin, drop that separate reference with DestroyHandle.
+ * Call this after a failed setup or a successful SHMRecordRelease. If the
+ * caller also entered through SHMRecordBegin, drop that separate reference
+ * with DestroyHandleChecked.
  *
  * @param record Record in the Updating state. Do not read or write it afterward
- *               unless you still hold another handle reference.
+ *               unless the caller still holds another handle reference.
  */
-void
+KERNELAPI void KERNELABI
 SHMRecordRemove(
     _In_ SHMRecord_t* record);
 

@@ -28,7 +28,6 @@
 #include <shm/record.h>
 #include <shm/shm.h>
 #include <shm/device.h>
-#include <shm/device_region.h>
 #include <string.h>
 
 static oserr_t
@@ -70,20 +69,22 @@ static oserr_t
 __UnmapMapping(
     _In_ SHMRecord_t* record)
 {
-    SHMDeviceMapping_t*   mapping = record->Object;
+    SHMDeviceMapping_t*   mapping = SHMRecordGetObject(record);
     SHMDeviceOperation_t* operation = NULL;
     oserr_t               status;
 
     status = SHMDeviceMappingBeginOperation(record, mapping, SHMDeviceOperationRelease, &operation);
     if (status != OS_EOK) {
-        ERROR("__UnmapMapping: SHMDeviceMappingBeginOperation resource %u failed: %u", record->Handle, status);
+        ERROR("__UnmapMapping: SHMDeviceMappingBeginOperation resource %u failed: %u",
+              SHMRecordGetHandle(record), status);
         return status;
     }
 
     SHMRecordDetachObject(record);
     status = SHMDeviceUnmap(operation, &mapping);
     if (status != OS_EOK) {
-        ERROR("__UnmapMapping: SHMDeviceUnmap resource %u failed: %u", record->Handle, status);
+        ERROR("__UnmapMapping: SHMDeviceUnmap resource %u failed: %u",
+              SHMRecordGetHandle(record), status);
     }
 
     SHMRecordAttachObject(record, mapping);
@@ -104,7 +105,7 @@ __BeginMappingAccess(
     oserr_t               status;
 
     struct SHMAccessWait wait = {
-        .Blocking = parameters->Mode == SHMWaitUntilAvailable,
+        .Mode = parameters->Mode,
         .Async = async,
         .Deadline = &parameters->Deadline
     };
@@ -115,7 +116,7 @@ __BeginMappingAccess(
 
     status = SHMDeviceMappingBeginOperation(
         record,
-        record->Object,
+        SHMRecordGetObject(record),
         SHMDeviceOperationSubmit,
         &operation
     );
@@ -127,7 +128,7 @@ __BeginMappingAccess(
         case DMAAccessTransfer:
             status = SHMDeviceSyncForDevice(
                 operation,
-                record->Object,
+                SHMRecordGetObject(record),
                 parameters->Offset,
                 parameters->Length,
                 &wait
@@ -135,7 +136,8 @@ __BeginMappingAccess(
             if (status == OS_EFORKED) {
                 goto exit;
             } else if (status != OS_EOK) {
-                ERROR("__BeginMappingAccess: SHMDeviceSyncForDevice resource %u failed: %u", record->Handle, status);
+                ERROR("__BeginMappingAccess: SHMDeviceSyncForDevice resource %u failed: %u",
+                      SHMRecordGetHandle(record), status);
                 goto exit;
             }
             break;
@@ -145,11 +147,12 @@ __BeginMappingAccess(
                 goto exit;
             }
 
-            status = SHMDeviceBeginUse(operation, record->Object, &wait);
+            status = SHMDeviceBeginUse(operation, SHMRecordGetObject(record), &wait);
             if (status == OS_EFORKED) {
                 goto exit;
             } else if (status != OS_EOK) {
-                ERROR("__BeginMappingAccess: SHMDeviceBeginUse resource %u failed: %u", record->Handle, status);
+                ERROR("__BeginMappingAccess: SHMDeviceBeginUse resource %u failed: %u",
+                      SHMRecordGetHandle(record), status);
                 goto exit;
             }
             break;
@@ -160,7 +163,8 @@ __BeginMappingAccess(
 
     status = SHMDeviceOperationCheck(operation);
     if (status != OS_EOK) {
-        ERROR("__BeginMappingAccess: SHMDeviceOperationCheck resource %u failed: %u", record->Handle, status);
+        ERROR("__BeginMappingAccess: SHMDeviceOperationCheck resource %u failed: %u",
+              SHMRecordGetHandle(record), status);
     }
 
 exit:
@@ -180,7 +184,7 @@ __EndMappingAccess(
 
     status = SHMDeviceMappingBeginOperation(
         record,
-        record->Object,
+        SHMRecordGetObject(record),
         SHMDeviceOperationComplete,
         &operation
     );
@@ -192,11 +196,12 @@ __EndMappingAccess(
         case DMAAccessTransfer:
             status = SHMDeviceSyncForCpu(
                 operation,
-                record->Object,
+                SHMRecordGetObject(record),
                 parameters->Length
             );
             if (status != OS_EOK) {
-                ERROR("__EndMappingAccess: SHMDeviceSyncForCpu resource %u failed: %u", record->Handle, status);
+                ERROR("__EndMappingAccess: SHMDeviceSyncForCpu resource %u failed: %u",
+                      SHMRecordGetHandle(record), status);
             }
             break;
         case DMAAccessUse:
@@ -205,9 +210,10 @@ __EndMappingAccess(
                 break;
             }
 
-            status = SHMDeviceEndUse(operation, record->Object);
+            status = SHMDeviceEndUse(operation, SHMRecordGetObject(record));
             if (status != OS_EOK) {
-                ERROR("__EndMappingAccess: SHMDeviceEndUse resource %u failed: %u", record->Handle, status);
+                ERROR("__EndMappingAccess: SHMDeviceEndUse resource %u failed: %u",
+                      SHMRecordGetHandle(record), status);
             }
             break;
         default:
@@ -223,28 +229,20 @@ __EndMappingAccess(
 }
 
 static const SHMRecordOps_t g_contextOps = {
+    .Kind = SHMRecordKindDeviceContext,
     .Release = __ReleaseContext,
     .Cleanup = __CleanupContext,
     .CancelOperation = SHMDeviceOperationCancel
 };
 
 static const SHMRecordOps_t g_mappingOps = {
+    .Kind = SHMRecordKindDeviceMapping,
     .Release = __UnmapMapping,
     .Cleanup = __CleanupMapping,
     .Begin = __BeginMappingAccess,
     .End = __EndMappingAccess,
     .CancelOperation = SHMDeviceOperationCancel
 };
-
-// Check that a generic SHM record holds a DMA mapping before reading
-// record->Object as a SHMDeviceMapping_t pointer.
-bool
-SHMDeviceIsMappingRecord(
-    _In_ const SHMRecord_t* record)
-{
-    return record->Ops == &g_mappingOps;
-}
-
 
 oserr_t
 ScDmaOpenBound(
@@ -277,8 +275,11 @@ ScDmaOpenBound(
         goto error;
     }
 
-    record->Object = context;
-    status = MemorySpaceCopyToUser(contextOut, &record->Handle, sizeof(record->Handle));
+    SHMRecordAttachObject(record, context);
+    {
+        uuid_t handle = SHMRecordGetHandle(record);
+        status = MemorySpaceCopyToUser(contextOut, &handle, sizeof(handle));
+    }
     if (status != OS_EOK) {
         ERROR("ScDmaOpenBound: MemorySpaceCopyToUser binding %u failed: %u", binding, status);
         goto error;
@@ -293,11 +294,11 @@ ScDmaOpenBound(
     // The context is now published under the group lock, and setting the record
     // to Idle cannot fail. If the binding closes right here, cleanup will still
     // see a valid context and cancel it cleanly.
-    atomic_store(&record->State, SHMRecordIdle);
+    SHMRecordPublish(record);
     return OS_EOK;
 
 error:
-    record->Object = NULL;
+    SHMRecordAttachObject(record, NULL);
     SHMDeviceContextCancelBound(&context);
     SHMRecordRemove(record);
     return status;
@@ -311,8 +312,8 @@ __MappingResult(
 {
     const struct DMASegment* segments;
 
-    result->Handle = record->Handle;
-    segments = SHMDeviceMappingSegments(operation, record->Object, &result->SegmentCount);
+    result->Handle = SHMRecordGetHandle(record);
+    segments = SHMDeviceMappingSegments(operation, SHMRecordGetObject(record), &result->SegmentCount);
     memset(&result->InlineSegment, 0, sizeof(result->InlineSegment));
     if (result->SegmentCount == 1) {
         result->InlineSegment = segments[0];
@@ -335,7 +336,7 @@ __CreateMappingRecord(
         return status;
     }
 
-    status = SHMDeviceContextBeginOperation(parent, parent->Object, SHMDeviceOperationSubmit, &operation);
+    status = SHMDeviceContextBeginOperation(parent, SHMRecordGetObject(parent), SHMDeviceOperationSubmit, &operation);
     if (status != OS_EOK) {
         SHMRecordEnd(parent);
         return status;
@@ -362,13 +363,13 @@ __PublishMapping(
     _In_  size_t       size,
     _Out_ void*        userOut)
 {
-    SHMDeviceOperation_t* operation = parent->PendingOperation;
+    SHMDeviceOperation_t* operation = SHMRecordGetPendingOperation(parent);
     oserr_t               status;
 
     status = MemorySpaceCopyToUser(userOut, result, size);
     if (status != OS_EOK) {
         ERROR("__PublishMapping: MemorySpaceCopyToUser mapping %u result failed: %u",
-              record->Handle, status);
+              SHMRecordGetHandle(record), status);
         return status;
     }
 
@@ -380,8 +381,8 @@ __PublishMapping(
     // Trace before we publish the mapping. Once it is idle, another syscall
     // may release it at any time.
     TRACE("__PublishMapping: publishing mapping %u, context %u",
-          record->Handle, parent->Handle);
-    atomic_store(&record->State, SHMRecordIdle);
+          SHMRecordGetHandle(record), SHMRecordGetHandle(parent));
+    SHMRecordPublish(record);
 
     SHMDeviceOperationEnd(&operation);
     SHMRecordEnd(parent);
@@ -395,7 +396,7 @@ __RollbackMapping(
     _In_ SHMHandle_t* buffer,
     _In_ oserr_t      status)
 {
-    SHMDeviceOperation_t* operation = parent->PendingOperation;
+    SHMDeviceOperation_t* operation = SHMRecordGetPendingOperation(parent);
     oserr_t               cleanupStatus;
 
     // The device may already be able to use this mapping, because the failure
@@ -407,7 +408,7 @@ __RollbackMapping(
     cleanupStatus = SHMRecordCleanup(record);
     if (cleanupStatus != OS_EOK) {
         ERROR("__RollbackMapping: SHMRecordCleanup mapping %u failed: %u (original status %u)",
-              record->Handle, cleanupStatus, status);
+              SHMRecordGetHandle(record), cleanupStatus, status);
     }
 
     // The mapping holds its own reference to the buffer, so it stays alive
@@ -457,8 +458,8 @@ ScDmaAllocate(
     }
 
     status = SHMDeviceAllocate(
-        parent->PendingOperation,
-        parent->Object,
+        SHMRecordGetPendingOperation(parent),
+        SHMRecordGetObject(parent),
         &requirements,
         &result.Buffer,
         &mapping
@@ -468,9 +469,9 @@ ScDmaAllocate(
               context, requirements.Length, status);
         goto error;
     }
-    record->Object = mapping;
+    SHMRecordAttachObject(record, mapping);
 
-    __MappingResult(parent->PendingOperation, record, &result.Mapping);
+    __MappingResult(SHMRecordGetPendingOperation(parent), record, &result.Mapping);
     status = __PublishMapping(parent, record, &result, sizeof(result), resultOut);
     if (status == OS_EOK) {
         return status;
@@ -503,13 +504,13 @@ ScDmaCreateStorage(
         return status;
     }
 
-    status = SHMDeviceContextBeginOperation(parent, parent->Object, SHMDeviceOperationSubmit, &operation);
+    status = SHMDeviceContextBeginOperation(parent, SHMRecordGetObject(parent), SHMDeviceOperationSubmit, &operation);
     if (status != OS_EOK) {
         SHMRecordEnd(parent);
         return status;
     }
 
-    status = SHMDeviceCreateStorage(operation, parent->Object, length, &handle);
+    status = SHMDeviceCreateStorage(operation, SHMRecordGetObject(parent), length, &handle);
     if (status != OS_EOK) {
         ERROR("ScDmaCreateStorage: SHMDeviceCreateStorage context %u, length %zu failed: %u",
               context, length, status);
@@ -596,17 +597,22 @@ ScDmaMapShm(
         return status;
     }
 
-    status = SHMDeviceMap(
-        parent->PendingOperation,
-        parent->Object,
-        shm,
-        parameters.Offset,
-        parameters.Length,
-        parameters.Direction,
-        kind,
-        &parameters.Requirements,
-        &mapping
-    );
+    {
+        SHMDeviceMapRequest_t request = {
+            .Offset = parameters.Offset,
+            .Length = parameters.Length,
+            .Direction = parameters.Direction,
+            .Kind = kind,
+            .Requirements = &parameters.Requirements
+        };
+        status = SHMDeviceMap(
+            SHMRecordGetPendingOperation(parent),
+            SHMRecordGetObject(parent),
+            shm,
+            &request,
+            &mapping
+        );
+    }
     if (status != OS_EOK) {
         // A range too large for a translated bounce copy (OS_EBUFFER) and a
         // memory or device pool shortage (OS_EOOM) are results a driver can
@@ -633,9 +639,9 @@ ScDmaMapShm(
         }
         goto error;
     }
-    record->Object = mapping;
+    SHMRecordAttachObject(record, mapping);
 
-    __MappingResult(parent->PendingOperation, record, &result);
+    __MappingResult(SHMRecordGetPendingOperation(parent), record, &result);
     status = __PublishMapping(parent, record, &result, sizeof(result), resultOut);
     if (status == OS_EOK) {
         return status;
@@ -667,7 +673,7 @@ ScDmaGetSegments(
 
     status = SHMDeviceMappingBeginOperation(
         record,
-        record->Object,
+        SHMRecordGetObject(record),
         SHMDeviceOperationSubmit,
         &operation
     );
@@ -677,7 +683,7 @@ ScDmaGetSegments(
 
     segments = SHMDeviceMappingSegments(
         operation,
-        record->Object,
+        SHMRecordGetObject(record),
         &count
     );
     if (segments == NULL) {

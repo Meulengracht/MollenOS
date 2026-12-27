@@ -19,8 +19,8 @@
 #include <ds/list.h>
 #include <heap.h>
 #include <mutex.h>
+#include <utils/range.h>
 #include "private.h"
-#include "../shm/range.h"
 
 static void
 __MSAllocationDelete(
@@ -31,7 +31,7 @@ __MSAllocationDelete(
     }
 
     if (allocation->SHM.View != NULL) {
-        ReleaseGlobalHandle(allocation->SHM.ReferenceID);
+        ReleaseGlobalHandleChecked(allocation->SHM.ReferenceID, __func__);
     }
 
     kfree(allocation->Pages.data);
@@ -168,6 +168,27 @@ MSAllocationRelease(
     return OS_EOK;
 }
 
+// Marks the guard page of a stack as freed once all of its usable pages are.
+// The guard page is page 0 of the record. It has no page table entry, and its
+// address is never given to the caller, so the caller cannot free it. This is
+// the only place that sets bit 0 of a stack. Until then the bit must stay
+// clear, as MemorySpaceQuery reports a page with a set bit as freed, and a
+// stack overflow would no longer be told apart from any other bad access.
+// The caller must hold the SyncObject of the context.
+static void
+__FreeStackGuardPage(
+        _In_ struct MSAllocation* allocation)
+{
+    if (!(allocation->Flags & MAPPING_STACK)) {
+        return;
+    }
+
+    // Bit 0 is still clear, so one clear bit means that only the guard page is left.
+    if (bitmap_bits_clear_count(&allocation->Pages) == 1) {
+        bitmap_set(&allocation->Pages, 0, 1);
+    }
+}
+
 oserr_t
 MSAllocationFree(
         _In_  struct MSContext*     context,
@@ -190,7 +211,11 @@ MSAllocationFree(
         return OS_EINVALPARAMS;
     }
 
-    // Make sure length is page-aligned
+    // Make sure length is page-aligned. A length that wraps around when it is
+    // rounded up cannot lie inside an allocation.
+    if (length > SIZE_MAX - (pageSize - 1)) {
+        return OS_EINVALPARAMS;
+    }
     if (alignedLength & (pageSize - 1)) {
         alignedLength = (alignedLength + (pageSize - 1)) & ~(pageSize - 1);
     }
@@ -199,6 +224,24 @@ MSAllocationFree(
     allocation = __FindAllocation(context, address);
     if (allocation == NULL) {
         oserr = OS_ENOENT;
+        goto exit;
+    }
+
+    // Refuse a range that goes past the end of the allocation. The pages behind
+    // it have no bits in this record, and they can belong to another allocation.
+    if (!RangeContains(allocation->Address, allocation->Length, address, alignedLength)) {
+        WARNING("MSAllocationFree: 0x%" PRIxIN ", 0x%" PRIxIN " bytes goes past the end of the allocation",
+                address, length);
+        oserr = OS_EINVALPARAMS;
+        goto exit;
+    }
+
+    // The guard page of a stack is released together with the last usable page.
+    // Refuse a range that includes it before anything is changed. Clearing the
+    // range would stop at the guard page, as it has no page table entry.
+    if ((allocation->Flags & MAPPING_STACK) && address == allocation->Address) {
+        WARNING("MSAllocationFree: 0x%" PRIxIN " is the guard page of a stack", address);
+        oserr = OS_EINVALPARAMS;
         goto exit;
     }
 
@@ -213,6 +256,7 @@ MSAllocationFree(
     size_t block = (address - allocation->Address) / pageSize;
     size_t count = alignedLength / pageSize;
     bitmap_set(&allocation->Pages, (int)block, (int)count);
+    __FreeStackGuardPage(allocation);
 
     // Remove the allocation when all pages have been freed. Only then does a
     // clone give its source reference back, so hand the source to the caller.
@@ -342,7 +386,7 @@ MSAllocationFindSHM(
         if (address < allocation->Address && allocation->Address - address >= length) {
             continue;
         }
-        if (!__SHMRangeContains(allocation->Address, allocation->Length, address, length)) {
+        if (!RangeContains(allocation->Address, allocation->Length, address, length)) {
             status = OS_ENOTSUPPORTED;
             break;
         }

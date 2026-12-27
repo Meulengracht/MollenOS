@@ -50,7 +50,7 @@ DECL_STRUCT(SHMDeviceRegionSession);
  *         capacity, OS_ENOENT if identity is not in mapping, OS_EBUSY if
  *         mapping is closing, or OS_EOOM if allocation fails.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceRegionSessionCreate(
     _In_  SHMDeviceMapping_t*        mapping,
     _In_  const OSBufferIdentity_t* identity,
@@ -77,7 +77,7 @@ SHMDeviceRegionSessionCreate(
  * @return OS_EOK on success (including when abandoned for later cleanup), or
  *         OS_EBUSY when abandon is false and tokens or mapping cleanup are busy.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceRegionSessionDestroy(
     _In_ SHMRecord_t* record,
     _In_ bool         abandon);
@@ -101,7 +101,7 @@ SHMDeviceRegionSessionDestroy(
  *         mapping or binding stopped, OS_EPERMISSIONS if direction is wider
  *         than the mapping allows, or OS_EINVALPARAMS for bad arguments.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceRegionBegin(
     _In_ SHMRecord_t*              record,
     _In_ SHMDeviceRegionSession_t* session,
@@ -124,7 +124,7 @@ SHMDeviceRegionBegin(
  *         during the transfer, OS_EBUSY if recovery is still draining it,
  *         OS_ENOENT if unknown or mismatched generation, or OS_EINVALPARAMS.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceRegionEnd(
     _In_ SHMRecord_t*              record,
     _In_ SHMDeviceRegionSession_t* session,
@@ -142,21 +142,8 @@ SHMDeviceRegionEnd(
  * @return OS_EOK on success or when nothing is pending, or a failure status
  *         keeping the pending operation attached so cleanup can retry.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceRegionCancel(
     _In_ SHMRecord_t* record);
-
-/**
- * @brief Verify that a generic SHM handle record holds a DMA device mapping.
- *
- * System calls that accept a mapping handle use this before casting or reading
- * record->Object.
- *
- * @param record Record returned by SHMRecordBegin. May be NULL.
- * @return True when record wraps a SHMDeviceMapping, false otherwise.
- */
-KERNELABI bool KERNELAPI
-SHMDeviceIsMappingRecord(
-    _In_ const SHMRecord_t* record);
 
 #endif //!__SHM_DEVICE_REGION_H__

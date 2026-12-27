@@ -23,7 +23,8 @@
  * The build sets VALI_X86_IOMMU for AMD64 when the CMake option of the same
  * name is on (kernel/arch/x86/CMakeLists.txt). i386 builds never have it.
  * Without it x86 adds no unit, no PCI function has a route and every ACPI
- * device uses direct DMA.
+ * device uses direct DMA. VALI_X86_IOMMU_RESERVED_MEMORY changes which units
+ * discovery starts and is only used in iommu/units.c.
  */
 
 #include <debug.h>
@@ -32,7 +33,7 @@
 #include <string.h>
 
 #if defined(VALI_X86_IOMMU)
-#include "../iommu/units.h"
+#include <x86/iommu/units.h>
 #endif
 
 void
@@ -116,4 +117,26 @@ ArchIommuResolveDeviceTree(
     (void)phandle;
     TRACE("ArchIommuResolveDeviceTree: phandle 0x%x has no IOMMU support on x86", phandle);
     return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+ArchIommuGetReservedMemory(
+    _In_  const OSDmaRequester_t*  requester,
+    _Out_ DMAIOMMUReservedRange_t* ranges,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut)
+{
+    if (requester == NULL || ranges == NULL || countOut == NULL) {
+        ERROR("ArchIommuGetReservedMemory: missing requester, ranges or count output");
+        return OS_EINVALPARAMS;
+    }
+
+#if defined(VALI_X86_IOMMU)
+    return X86IommuUnitsGetReservedMemory(requester, ranges, capacity, countOut);
+#else
+    // This build starts no unit, so no device needs its memory mapped.
+    (void)capacity;
+    *countOut = 0;
+    return OS_EOK;
+#endif
 }

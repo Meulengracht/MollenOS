@@ -14,10 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * DMA manager, attachment, binding, and recovery-group interface. Handles
- * registering device attachments, handing driver binding handles to drivers,
- * tracking active DMA operations, and stopping devices cleanly on teardown or
- * hardware failure.
+ * DMA manager control-plane interface for system calls and kernel fault
+ * reporting. Handles manager creation, device attachment registration, driver
+ * binding creation, event reading, and recovery-group stop tickets. The
+ * driver-context data plane lives in <dma/binding.h>.
  */
 
 #ifndef __DMA_ATTACHMENT_H__
@@ -27,8 +27,6 @@
 
 // Forward declarations for opaque types
 DECL_STRUCT(DMAManager);
-DECL_STRUCT(DMABinding);
-DECL_STRUCT(SHMDeviceContext);
 DECL_STRUCT(DMAAttachmentRegistration);
 DECL_STRUCT(DMABindingRegistration);
 
@@ -50,7 +48,7 @@ typedef struct DMAAttachmentEventBatch {
 /**
  * @brief Allocates the DMA manager and creates its handle before enabling it.
  *
- * Requires an active security context (the process group owning the handle)
+ * Requires an active security context (the process group holding the handle)
  * and CAPABILITY_DEVICEIO_MANAGEMENT. Creation happens in two steps (prepare,
  * then publish) so the handle can be copied to user space before the manager
  * begins accepting commands. Both the global registry and managerOut hold a
@@ -64,7 +62,7 @@ typedef struct DMAAttachmentEventBatch {
  * @return OS_EOK, OS_EBUSY if a manager already exists, or a security or
  *         memory error. Failure leaves both outputs unchanged.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPrepareCreate(
     _Out_ DMAManager_t** managerOut,
     _Out_ uuid_t*        handleOut);
@@ -77,7 +75,7 @@ DMAManagerPrepareCreate(
  *         closed in the meantime. On failure, call DMAManagerCancelCreate
  *         before calling DMAManagerRelease.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPublish(
     _In_ DMAManager_t* manager);
 
@@ -91,7 +89,7 @@ DMAManagerPublish(
  *
  * @param manager Prepared manager, including one that failed during publish.
  */
-void
+KERNELAPI void KERNELABI
 DMAManagerCancelCreate(
     _In_ DMAManager_t* manager);
 
@@ -104,7 +102,7 @@ DMAManagerCancelCreate(
  * @return Handle errors, OS_EPERMISSIONS if the caller is in a different security
  *         group, OS_EBUSY if still being created, or OS_ECANCELLED if closed.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerReference(
     _In_  uuid_t         handle,
     _Out_ DMAManager_t** managerOut);
@@ -136,7 +134,7 @@ DMAManagerReferenceCurrent(void);
  *
  * @param manager Reference pointer to release. Does nothing if *manager is NULL.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAManagerRelease(
     _InOut_ DMAManager_t** manager);
 
@@ -158,7 +156,7 @@ DMAManagerRelease(
  *         OS_EOVERFLOW if IDs or event counters ran out, or OS_ECANCELLED if
  *         the manager closed. Temporary allocations are freed on failure.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPrepareAttachment(
     _In_  DMAManager_t*                      manager,
     _In_  const OSDmaAttachmentParameters_t* parameters,
@@ -175,7 +173,7 @@ DMAManagerPrepareAttachment(
  * @return OS_EOK, or an error if state changed while copying. On failure, call
  *         DMAManagerCancelAttachment to undo the update and unlock UpdateLock.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPublishAttachment(
     _InOut_ DMAAttachmentRegistration_t** registration);
 
@@ -187,7 +185,7 @@ DMAManagerPublishAttachment(
  *
  * @param registration Prepared update to discard, cleared on return. No-op if NULL.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAManagerCancelAttachment(
     _InOut_ DMAAttachmentRegistration_t** registration);
 
@@ -201,7 +199,7 @@ DMAManagerCancelAttachment(
  *         (including closed bindings whose handle references have not dropped
  *         yet), OS_EOVERFLOW, OS_EOOM, or OS_ECANCELLED.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerRemoveAttachment(
     _In_ DMAManager_t* manager,
     _In_ uint64_t      attachmentID);
@@ -219,7 +217,7 @@ DMAManagerRemoveAttachment(
  * @return OS_EOK, OS_EINVALPARAMS if capacity is 0, or OS_ECANCELLED if closed.
  *         If this fails while events are still waiting, it signals the handle again.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerSnapshotEvents(
     _In_  DMAManager_t*              manager,
     _In_  uint32_t                   capacity,
@@ -239,7 +237,7 @@ DMAManagerSnapshotEvents(
  * @param outputsCopied True only if both the event array and count copied to user space.
  * @return OS_EOK, or OS_ECANCELLED if the manager closed.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerFinishEvents(
     _In_ DMAManager_t*                    manager,
     _In_ const DMAAttachmentEventBatch_t* batch,
@@ -259,7 +257,7 @@ DMAManagerFinishEvents(
  * @return OS_EOK, or a validation, permission, state, or memory error. Failure
  *         leaves outputs unchanged and cleans up temporary allocations.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPrepareBinding(
     _In_  DMAManager_t*                manager,
     _In_  const OSDmaBindParameters_t* parameters,
@@ -275,7 +273,7 @@ DMAManagerPrepareBinding(
  *                     frees it, clears *registration, and releases UpdateLock.
  * @return OS_EOK, or OS_ECANCELLED if closed. On failure, call DMAManagerCancelBinding.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPublishBinding(
     _InOut_ DMABindingRegistration_t** registration);
 
@@ -289,119 +287,22 @@ DMAManagerPublishBinding(
  *
  * @param registration Prepared binding to cancel, cleared on return. No-op if NULL.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAManagerCancelBinding(
     _InOut_ DMABindingRegistration_t** registration);
-
-/**
- * @brief Settings for a new device context, plus the address space it will use.
- *
- * Holds the cache policy, the highest device address and one referenced
- * address space. They do not change afterwards. A direct binding creates its
- * own private space. A domain binding adds a reference to the domain's shared
- * space. The context drops its reference to AddressSpace after its last
- * mapping is gone.
- */
-typedef struct DMABindingContextConfig {
-    enum SHMDeviceCachePolicy CachePolicy;
-    uint64_t                  AddressLimit;
-    struct DMAAddressSpace*   AddressSpace;
-} DMABindingContextConfig_t;
-
-/**
- * @brief Attaches a new bound DMA context to a driver's binding handle.
- *
- * Verifies that the caller holds the binding handle, belongs to its security
- * group, and passed the exact generation. On success, it takes a binding
- * reference and counts this open as a running operation, so a stop pass waits
- * for it to finish. It also gives the caller a reference to the address space
- * in configurationOut. AddressLimit is the lower of the attachment's limit and
- * the limit the caller asked for. On failure the outputs are unchanged and the
- * counted open is undone. The address space is set up while no manager, group
- * or UpdateLock lock is held. The caller must initialize context before this
- * call, because cancellation may look at it while the open is running.
- */
-KERNELABI oserr_t KERNELAPI
-DMABindingAttachContext(
-    _In_  uuid_t                            handle,
-    _In_  const OSDmaBoundOpenParameters_t* parameters,
-    _In_  SHMDeviceContext_t*               context,
-    _Out_ DMABinding_t**                    bindingOut,
-    _Out_ DMABindingContextConfig_t*        configurationOut);
-
-/**
- * @brief Finishes opening a bound context once its handle is copied to user space.
- *
- * Rechecks that the binding is still live and lowers the active operation count
- * added by DMABindingAttachContext.
- */
-KERNELABI oserr_t KERNELAPI
-DMABindingPublishContext(
-    _In_ DMABinding_t* binding);
-
-/**
- * @brief Detaches a context from its binding and drops the context's binding reference.
- *
- * Call only when freeing the context (after all mappings are gone) or when
- * cancelling an open that failed. If the context never finished publishing,
- * this also clears the setup operation count. Drops references outside all
- * manager and group locks.
- */
-KERNELABI void KERNELAPI
-DMABindingDetachContext(
-    _InOut_ DMABinding_t**      binding,
-    _In_    SHMDeviceContext_t* context);
-
-/**
- * @brief Checks permission and counts a new DMA operation on a bound context.
- *
- * Normal operations (creating mappings, reading segments, or starting transfers)
- * require the recovery group to be live. Release operations (unmapping existing
- * mappings) are also allowed after hardware stop is confirmed, provided no
- * stop-cleanup pass is currently running. Returns OS_EOVERFLOW if the counter
- * would wrap. On success, *stoppedOut is true when hardware stop was already
- * confirmed at the time the operation was counted.
- */
-KERNELABI oserr_t KERNELAPI
-DMABindingBeginOperation(
-    _In_  DMABinding_t* binding,
-    _In_  bool          release,
-    _Out_ bool*         stoppedOut);
-
-/**
- * @brief Rechecks that a bound context is still live before committing work.
- */
-KERNELABI oserr_t KERNELAPI
-DMABindingCheckOperation(
-    _In_ DMABinding_t* binding);
-
-/**
- * @brief Lowers the active operation count for one finished operation.
- *
- * If the recovery group is blocked and this was the last active operation,
- * triggers another cancellation and event pass so a waiting stop request can
- * proceed.
- */
-KERNELABI void KERNELAPI
-DMABindingEndOperation(
-    _In_ DMABinding_t* binding);
-
-/**
- * @brief Blocks the whole recovery group and cuts off all of its bound contexts.
- *
- * Cancels contexts after dropping manager and group locks.
- */
-KERNELABI void KERNELAPI
-DMABindingRevoke(
-    _In_ DMABinding_t* binding);
 
 /**
  * @brief Blocks an attachment's recovery group from starting DMA and returns a stop ticket.
  *
  * Calling this again while the group is blocked returns the same ticket until
  * the group is cleaned and reused or reshaped. Invalid IDs leave groups unchanged.
+ *
+ * @param manager      Live manager referenced by the caller.
+ * @param attachmentID Nonzero attachment ID in this manager.
+ * @param ticketOut    Receives the stop ticket on success.
+ * @return OS_EOK, OS_EINVALPARAMS, OS_ENOENT, or OS_ECANCELLED.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerPrepareStop(
     _In_  DMAManager_t*      manager,
     _In_  uint64_t           attachmentID,
@@ -419,81 +320,14 @@ DMAManagerPrepareStop(
  * OS_EBUSY or any cleanup error. Cleanup runs outside manager and group locks.
  * Calling this again on an already finished ticket returns OS_EOK without
  * repeating work.
+ *
+ * @param manager Live manager referenced by the caller.
+ * @param ticket  Stop ticket returned by DMAManagerPrepareStop.
+ * @return OS_EOK, OS_EBUSY while operations drain or cancel runs, or an error.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAManagerCompleteStop(
     _In_ DMAManager_t*            manager,
     _In_ const OSDmaStopTicket_t* ticket);
-
-/**
- * @brief Registers a region DMA call as an active operation on a binding.
- *
- * Calls on a region session (starting a transfer or finishing one) must keep
- * the recovery group from tearing down the mapping while the syscall runs.
- * Holding the open region session keeps the mapping and its binding valid.
- *
- * When complete is false (starting new DMA work), the binding, its recovery
- * group, and any attached IOMMU unit must all be live. When complete is true
- * (finishing work that already started), the call is still allowed after the
- * group is blocked or closed, as long as stop cleanup is not currently running.
- *
- * @param binding  Binding attached to the session's device context.
- * @param complete True when finishing an existing transfer, false when starting
- *                 new work.
- * @param counted  Must be false on entry. Set to true when this call adds to
- *                 the group's active operation count, and left false on error.
- * @return OS_EOK on success, OS_EBUSY while stop cleanup is running,
- *         OS_ECANCELLED if the binding or group cannot accept the call, or an
- *         IOMMU failure or counter overflow error.
- */
-KERNELABI oserr_t KERNELAPI
-DMABindingBeginRegionOperation(
-    _In_    DMABinding_t* binding,
-    _In_    bool          complete,
-    _InOut_ bool*         counted);
-
-/**
- * @brief Removes a region operation from the group's active operation count.
- *
- * Clears *counted to false. If the recovery group is blocked waiting to stop
- * and this was the last running operation, this runs another cancel pass and
- * notifies the manager so stop cleanup can continue. Calling this when *counted
- * is already false does nothing.
- *
- * @param binding Binding passed to DMABindingBeginRegionOperation.
- * @param counted Flag tracking whether this call is currently counted.
- */
-KERNELABI void KERNELAPI
-DMABindingEndRegionOperation(
-    _In_    DMABinding_t* binding,
-    _InOut_ bool*         counted);
-
-/**
- * @brief Locks a binding's group spinlock right before flipping a region token active.
- *
- * Cache syncing runs before this call without holding any spinlock. This lock
- * then verifies that the binding, recovery group, and IOMMU unit are still
- * live at the instant the transfer is committed.
- *
- * On success, the spinlock stays held with interrupts disabled, so only fast
- * token metadata updates may run before DMABindingUnlockRegionCommit. On
- * failure, the spinlock is released and interrupts are restored.
- *
- * @param binding Binding attached to the session's device context.
- * @return OS_EOK if live (caller must call DMABindingUnlockRegionCommit), or an
- *         error if the binding, group, or IOMMU unit stopped.
- */
-KERNELABI oserr_t KERNELAPI
-DMABindingLockRegionCommit(
-    _In_ DMABinding_t* binding);
-
-/**
- * @brief Releases the spinlock taken by DMABindingLockRegionCommit and restores interrupts.
- *
- * @param binding Same binding passed to DMABindingLockRegionCommit.
- */
-KERNELABI void KERNELAPI
-DMABindingUnlockRegionCommit(
-    _In_ DMABinding_t* binding);
 
 #endif //!__DMA_ATTACHMENT_H__

@@ -104,7 +104,7 @@ typedef struct DMAIOMMUMemory {
  *         unless an internal consistency check enters DMAIOMMUMemoryFailed and
  *         returns OS_EUNKNOWN.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUMemoryInitialize(
     _In_ DMAIOMMUMemory_t* memory,
     _In_ size_t            length,
@@ -128,7 +128,7 @@ DMAIOMMUMemoryInitialize(
  *         OS_EUNKNOWN if a corrupted free list is detected (which latches
  *         DMAIOMMUMemoryFailed).
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUMemoryAllocate(
     _In_  DMAIOMMUMemory_t*      memory,
     _In_  size_t                 length,
@@ -149,7 +149,7 @@ DMAIOMMUMemoryAllocate(
  *         already freed block, OS_EBUSY if not Ready, OS_ECANCELLED if Failed,
  *         or OS_EUNKNOWN on internal metadata corruption.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUMemoryFree(
     _In_    DMAIOMMUMemory_t*      memory,
     _InOut_ DMAIOMMUMemoryBlock_t* block);
@@ -168,7 +168,7 @@ DMAIOMMUMemoryFree(
  *         blocks remain allocated, OS_ECANCELLED if Failed, or the unmap/free
  *         error on a partial teardown.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUMemoryDestroy(
     _In_ DMAIOMMUMemory_t* memory);
 

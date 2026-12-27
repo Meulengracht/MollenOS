@@ -19,9 +19,10 @@
 #include <machine.h>
 #include <os/types/memory.h>
 #include "private.h"
-#include "../space/private.h"
+#include <handles/global.h>
 #include <handles/handle.h>
 #include <shm/shm.h>
+#include <shm/view.h>
 #include <ds/streambuffer.h>
 #include <os/futex.h>
 #include <string.h>
@@ -120,7 +121,6 @@ struct __SHMResolve {
 DEFINE_TEST_CONTEXT({
     SystemMachine_t  Machine;
     MemorySpace_t    MemorySpace;
-    struct MSContext Context;
     void*            TestBuffers[16];
     int              TestBufferCount;
 

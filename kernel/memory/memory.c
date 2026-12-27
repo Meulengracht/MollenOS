@@ -43,6 +43,9 @@ struct MemoryBootContext {
     int                     BootMemoryEnabled;
     uintptr_t               BootMemoryStart;
     size_t                  AllocatorStorageSize[MEMORY_MASK_COUNT];
+    // Available RAM below this address is never used for boot memory or
+    // given to the page allocator (FirstAllocatableAddress of the platform).
+    paddr_t                 FirstAllocatableAddress;
     // Physical range set aside for devices; zero length when there is none.
     paddr_t                 DevicePoolBase;
     size_t                  DevicePoolLength;
@@ -184,6 +187,40 @@ __FindDevicePool(
     bootContext->DevicePoolCached = pool.Cached;
 }
 
+/**
+ * @brief Cuts the part below FirstAllocatableAddress off an Available entry.
+ *
+ * @param bootContext The boot context, which holds the address.
+ * @param entry       The Available entry.
+ * @param baseOut     Receives the first address that may be used.
+ * @param lengthOut   Receives the length from there to the end of the entry.
+ * @return true when part of the entry may be used, false when the whole entry
+ *         lies below the address.
+ */
+static bool
+__AllocatablePart(
+    _In_  const struct MemoryBootContext* bootContext,
+    _In_  const struct VBootMemoryEntry*  entry,
+    _Out_ uint64_t*                       baseOut,
+    _Out_ uint64_t*                       lengthOut)
+{
+    uint64_t skipped;
+
+    if (entry->PhysicalBase >= bootContext->FirstAllocatableAddress) {
+        *baseOut = entry->PhysicalBase;
+        *lengthOut = entry->Length;
+        return entry->Length != 0;
+    }
+
+    skipped = bootContext->FirstAllocatableAddress - entry->PhysicalBase;
+    if (skipped >= entry->Length) {
+        return false;
+    }
+    *baseOut = bootContext->FirstAllocatableAddress;
+    *lengthOut = entry->Length - skipped;
+    return true;
+}
+
 // Size each mask's free-range array for its worst possible fragmentation.
 static oserr_t
 __SizeAllocatorStorage(
@@ -292,19 +329,22 @@ __InitializeIdentityMemory(
     entries = (struct VBootMemoryEntry*)bootInformation->Memory.Entries;
     for (unsigned int i = 0; i < bootInformation->Memory.NumberOfEntries; i++) {
         struct VBootMemoryEntry* entry = &entries[i];
-        
+        uint64_t                 base;
+        uint64_t                 length;
+
+        if (entry->Type != VBootMemoryType_Available || !__AllocatablePart(bootContext, entry, &base, &length)) {
+            continue;
+        }
+
         // Boot memory must not land in the device pool, whose pages may be
         // mapped uncached and must never be used for anything else.
-        if (entry->Type == VBootMemoryType_Available &&
-            !__OverlapsDevicePool(bootContext, entry->PhysicalBase, sizeRequired)) {
-            if (entry->Length >= sizeRequired) {
-                TRACE("__InitializeIdentityMemory found area PhysicalBase=0x%llx, Length=0x%llx",
-                      entry->PhysicalBase, entry->Length);
-                bootContext->BootMemoryStart   = entry->PhysicalBase;
-                bootContext->BootMemoryAddress = entry->PhysicalBase;
-                bootContext->BootMemoryEnabled = 1;
-                return OS_EOK;
-            }
+        if (!__OverlapsDevicePool(bootContext, base, sizeRequired) && length >= sizeRequired) {
+            TRACE("__InitializeIdentityMemory found area PhysicalBase=0x%llx, Length=0x%llx",
+                  (unsigned long long)base, (unsigned long long)length);
+            bootContext->BootMemoryStart   = (uintptr_t)base;
+            bootContext->BootMemoryAddress = (uintptr_t)base;
+            bootContext->BootMemoryEnabled = 1;
+            return OS_EOK;
         }
     }
 
@@ -593,9 +633,13 @@ __FillPhysicalMemory(
     entries = (struct VBootMemoryEntry*)bootInformation->Memory.Entries;
     for (i = 0; i < bootInformation->Memory.NumberOfEntries; i++) {
         struct VBootMemoryEntry* entry = &entries[i];
-        if (entry->Type == VBootMemoryType_Available) {
-            uintptr_t baseAddress = (uintptr_t)entry->PhysicalBase;
-            size_t    length      = (size_t)entry->Length;
+        uint64_t                 allocatableBase;
+        uint64_t                 allocatableLength;
+
+        if (entry->Type == VBootMemoryType_Available &&
+            __AllocatablePart(bootContext, entry, &allocatableBase, &allocatableLength)) {
+            uintptr_t baseAddress = (uintptr_t)allocatableBase;
+            size_t    length      = (size_t)allocatableLength;
 
             // adjust values if we allocated this segment for boot memory
             if (baseAddress == bootContext->BootMemoryStart) {
@@ -702,20 +746,26 @@ __InitializeBootTLS(
 }
 
 /**
- * @brief Start handing out the device pool's pages, once the heap works.
+ * @brief Start handing out the device pool's pages, once the heap and system
+ *        space work.
  *
- * The pool's range was kept out of the page allocator earlier. Its metadata
- * comes from the heap, which only exists at the end of memory setup.
+ * The pool's range was kept out of the page allocator earlier. Its free-range
+ * metadata is mapped directly in the kernel space instead of coming from
+ * kmalloc, so pools larger than 128 MiB do not hit the slab size ceiling.
  */
 static oserr_t
 __InitializeDevicePool(
     _In_ struct MemoryBootContext*            bootContext,
     _In_ const PlatformMemoryConfiguration_t* configuration)
 {
-    size_t  pageCount = bootContext->DevicePoolLength / configuration->PageSize;
-    size_t  storageSize;
-    void*   storage;
-    oserr_t oserr;
+    size_t   pageCount = bootContext->DevicePoolLength / configuration->PageSize;
+    size_t   storageSize;
+    size_t   metadataPages;
+    size_t   mappedSize;
+    paddr_t* pages;
+    vaddr_t  storageAddress = 0;
+    oserr_t  oserr;
+    oserr_t  cleanupStatus;
 
     if (bootContext->DevicePoolLength == 0) {
         return OS_EOK;
@@ -723,12 +773,45 @@ __InitializeDevicePool(
 
     storageSize = MemoryStackCalculateSize(pageCount);
     if (storageSize == 0) {
+        ERROR("__InitializeDevicePool: cannot size metadata for %" PRIuIN " pool pages", pageCount);
         return OS_EOOM;
     }
-    
-    storage = kmalloc(storageSize);
-    if (storage == NULL) {
+
+    if (storageSize > SIZE_MAX - (configuration->PageSize - 1)) {
+        ERROR("__InitializeDevicePool: metadata size %" PRIuIN " overflows page alignment", storageSize);
         return OS_EOOM;
+    }
+
+    metadataPages = DIVUP(storageSize, configuration->PageSize);
+    mappedSize = metadataPages * configuration->PageSize;
+    if (metadataPages > SIZE_MAX / sizeof(paddr_t)) {
+        ERROR("__InitializeDevicePool: page list for %" PRIuIN " metadata pages overflows", metadataPages);
+        return OS_EOOM;
+    }
+
+    pages = kmalloc(metadataPages * sizeof(paddr_t));
+    if (pages == NULL) {
+        ERROR("__InitializeDevicePool: cannot allocate page list for %" PRIuIN " metadata pages",
+              metadataPages);
+        return OS_EOOM;
+    }
+
+    oserr = MemorySpaceMap(
+        &GetMachine()->SystemSpace,
+        &(struct MemorySpaceMapOptions) {
+            .Pages = pages,
+            .Length = mappedSize,
+            .Mask = __MASK,
+            .Flags = MAPPING_COMMIT | MAPPING_DOMAIN,
+            .PlacementFlags = MAPPING_VIRTUAL_GLOBAL
+        },
+        &storageAddress
+    );
+    kfree(pages);
+    if (oserr != OS_EOK) {
+        ERROR("__InitializeDevicePool: cannot map %" PRIuIN " bytes of pool metadata: %u",
+              mappedSize, oserr);
+        return oserr;
     }
 
     oserr = SystemMemoryInitializeDeviceRegion(
@@ -736,11 +819,15 @@ __InitializeDevicePool(
         bootContext->DevicePoolBase,
         bootContext->DevicePoolLength,
         bootContext->DevicePoolCached,
-        storage,
+        (void*)storageAddress,
         storageSize
     );
     if (oserr != OS_EOK) {
-        kfree(storage);
+        ERROR("__InitializeDevicePool: cannot register device pool: %u", oserr);
+        cleanupStatus = MemorySpaceUnmap(&GetMachine()->SystemSpace, storageAddress, mappedSize);
+        if (cleanupStatus != OS_EOK) {
+            ERROR("__InitializeDevicePool: cannot unmap pool metadata after failure: %u", cleanupStatus);
+        }
         return oserr;
     }
 
@@ -783,6 +870,7 @@ MachineMemoryInitialize(
     // Initialize the memory boot context that keeps some state for us while initializing
     // system memory.
     memset(&bootContext, 0, sizeof(struct MemoryBootContext));
+    bootContext.FirstAllocatableAddress = configuration.FirstAllocatableAddress;
 
     // Decide on the device pool first, so neither boot memory nor the page
     // allocator can take its pages.

@@ -26,8 +26,9 @@
 #include <heap.h>
 #include <string.h>
 
-#include "attachment_private.h"
-#include "private.h"
+#include "domain_layout.h"
+#include "domain_internal.h"
+#include "recovery_internal.h"
 
 // Validate the config without touching the manager. Both ID arrays must be
 // non-empty and within DMA_MANAGER_MAX_ATTACHMENTS. Address limits must nest:
@@ -35,9 +36,12 @@
 // inside the IOMMU unit limit.
 static oserr_t
 __ValidateDomain(
-    _In_ const DMAIOMMUUnit_t*              unit,
+    _In_ DMAIOMMUUnit_t*                    unit,
     _In_ const DMATranslatedDomainConfig_t* config)
 {
+    uint64_t unitAddressLimit;
+    oserr_t  status;
+
     if (unit == NULL || config == NULL || config->Host == UUID_INVALID ||
         config->RequesterGroup == 0 || config->HardwareIDs == NULL ||
         config->Devices == NULL || config->HardwareIDCount == 0 || config->DeviceCount == 0) {
@@ -53,15 +57,21 @@ __ValidateDomain(
         return OS_ENOTSUPPORTED;
     }
 
+    status = DMAIOMMUUnitGetAddressLimit(unit, &unitAddressLimit);
+    if (status != OS_EOK) {
+        ERROR("__ValidateDomain: failed to query unit %p address limit: %u", (void*)unit, status);
+        return status;
+    }
+
     if ((config->CachePolicy != SHMDeviceCacheCoherent &&
          config->CachePolicy != SHMDeviceCacheNonCoherent) ||
-        config->AddressLimit > unit->Config.AddressLimit ||
+        config->AddressLimit > unitAddressLimit ||
         config->AddressSpace.Bounds.Last > config->AddressLimit) {
         ERROR("__ValidateDomain: invalid cache policy %u or address limits "
               "(domain 0x%llx, unit 0x%llx, last 0x%llx)",
               (unsigned int)config->CachePolicy,
               (unsigned long long)config->AddressLimit,
-              (unsigned long long)unit->Config.AddressLimit,
+              (unsigned long long)unitAddressLimit,
               (unsigned long long)config->AddressSpace.Bounds.Last);
         return OS_EINVALPARAMS;
     }
@@ -542,6 +552,248 @@ DMATranslatedDomainEndCall(
     return status;
 }
 
+// Maps one doorbell page into the next free entry of domain->Doorbells. The
+// entry is counted as soon as its mapping is prepared, so a mapping whose
+// install fails is still released when the domain is destroyed. Devices only
+// write a doorbell, so the mapping allows writes only.
+static oserr_t
+__MapDoorbell(
+    _In_ DMATranslatedDomain_t* domain,
+    _In_ uint64_t               physicalPage)
+{
+    DMADoorbellMapping_t*    doorbell = &domain->Doorbells[domain->DoorbellCount];
+    const struct DMASegment* segments;
+    uint32_t                 segmentCount;
+    oserr_t                  status;
+
+    status = DMAAddressMappingPrepareRegisterPage(
+        domain->AddressSpace,
+        physicalPage,
+        domain->AddressLimit,
+        DMAFromDevice,
+        &doorbell->Mapping
+    );
+    if (status != OS_EOK) {
+        ERROR("__MapDoorbell: domain %llu: DMAAddressMappingPrepareRegisterPage of doorbell page 0x%llx failed: %u",
+              (unsigned long long)domain->ID, (unsigned long long)physicalPage, status);
+        return status;
+    }
+    doorbell->PhysicalPage = physicalPage;
+    domain->DoorbellCount++;
+
+    status = DMAAddressMappingInstall(doorbell->Mapping);
+    if (status != OS_EOK) {
+        ERROR("__MapDoorbell: domain %llu: DMAAddressMappingInstall of doorbell page 0x%llx failed: %u",
+              (unsigned long long)domain->ID, (unsigned long long)physicalPage, status);
+        return status;
+    }
+
+    // A translated mapping always has one segment that covers the page.
+    segments = DMAAddressMappingSegments(doorbell->Mapping, &segmentCount);
+    doorbell->DeviceAddress = segments[0].Address;
+
+    // One line per mapped doorbell, at the level of the domain lines.
+    // testing/virtio_boot.py reads it, so keep the format stable.
+    DEBUG("__MapDoorbell: domain %llu maps doorbell page 0x%llx at device address 0x%llx",
+          (unsigned long long)domain->ID, (unsigned long long)physicalPage,
+          (unsigned long long)doorbell->DeviceAddress);
+    return OS_EOK;
+}
+
+oserr_t
+DMATranslatedDomainMapDoorbells(
+    _In_ DMATranslatedDomain_t* domain,
+    _In_ const uint64_t*        pages,
+    _In_ uint32_t               pageCount)
+{
+    oserr_t status;
+
+    if (domain == NULL || (pages == NULL && pageCount != 0) || pageCount > domain->HardwareIDCount) {
+        ERROR("DMATranslatedDomainMapDoorbells: invalid domain %p, pages %p or count %u",
+              (void*)domain, (const void*)pages, pageCount);
+        return OS_EINVALPARAMS;
+    }
+
+    // Before Connect no hardware ID reaches the address space, so no device
+    // can write to the domain while its doorbells are added. Only the
+    // creating call uses the domain now, so no lock is needed.
+    if (domain->ConnectionState != DMAConnectionPrepared || domain->Doorbells != NULL) {
+        ERROR("DMATranslatedDomainMapDoorbells: domain %llu cannot take doorbells, connection state %u, "
+              "%u doorbells mapped",
+              (unsigned long long)domain->ID, (uint32_t)domain->ConnectionState, domain->DoorbellCount);
+        return OS_EBUSY;
+    }
+
+    if (pageCount == 0) {
+        return OS_EOK;
+    }
+
+    domain->Doorbells = kmalloc(pageCount * sizeof(DMADoorbellMapping_t));
+    if (domain->Doorbells == NULL) {
+        ERROR("DMATranslatedDomainMapDoorbells: domain %llu: allocating %u doorbell records failed",
+              (unsigned long long)domain->ID, pageCount);
+        return OS_EOOM;
+    }
+    memset(domain->Doorbells, 0, pageCount * sizeof(DMADoorbellMapping_t));
+
+    for (uint32_t i = 0; i < pageCount; i++) {
+        status = __MapDoorbell(domain, pages[i]);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Releases the doorbell mappings of a domain, the newest first. Call it only
+// once the hardware IDs are disconnected, so no device can still write to a
+// doorbell. A release that fails stops here. The entries that are left keep
+// their mappings, so the next destroy of the domain tries them again.
+static oserr_t
+__ReleaseDoorbells(
+    _In_ DMATranslatedDomain_t* domain)
+{
+    DMADoorbellMapping_t* doorbell;
+    oserr_t               status;
+
+    while (domain->DoorbellCount != 0) {
+        doorbell = &domain->Doorbells[domain->DoorbellCount - 1];
+        status = DMAAddressMappingRelease(&doorbell->Mapping);
+        if (status != OS_EOK) {
+            ERROR("__ReleaseDoorbells: domain %llu: releasing doorbell page 0x%llx at device address 0x%llx "
+                  "failed: %u",
+                  (unsigned long long)domain->ID, (unsigned long long)doorbell->PhysicalPage,
+                  (unsigned long long)doorbell->DeviceAddress, status);
+            return status;
+        }
+        domain->DoorbellCount--;
+    }
+
+    if (domain->Doorbells != NULL) {
+        kfree(domain->Doorbells);
+        domain->Doorbells = NULL;
+    }
+    return OS_EOK;
+}
+
+// Maps one range of firmware memory into the next free entry of
+// domain->FirmwareMappings, at a device address equal to its physical address.
+// The entry is counted as soon as its mapping is prepared, so a mapping whose
+// install fails is still released when the domain is destroyed.
+static oserr_t
+__MapFirmwareRange(
+    _In_ DMATranslatedDomain_t*         domain,
+    _In_ const DMAIOMMUReservedRange_t* range)
+{
+    DMAFirmwareMapping_t* firmware = &domain->FirmwareMappings[domain->FirmwareMappingCount];
+    oserr_t               status;
+
+    status = DMAAddressMappingPrepareFixed(
+        domain->AddressSpace,
+        range->First,
+        range->Last - range->First + 1,
+        DMAIOMMUPageRam,
+        &firmware->Mapping
+    );
+    if (status != OS_EOK) {
+        ERROR("__MapFirmwareRange: domain %llu: DMAAddressMappingPrepareFixed of 0x%llx to 0x%llx failed: %u",
+              (unsigned long long)domain->ID, (unsigned long long)range->First,
+              (unsigned long long)range->Last, status);
+        return status;
+    }
+    firmware->First = range->First;
+    firmware->Last = range->Last;
+    domain->FirmwareMappingCount++;
+
+    status = DMAAddressMappingInstall(firmware->Mapping);
+    if (status != OS_EOK) {
+        ERROR("__MapFirmwareRange: domain %llu: DMAAddressMappingInstall of 0x%llx to 0x%llx failed: %u",
+              (unsigned long long)domain->ID, (unsigned long long)range->First,
+              (unsigned long long)range->Last, status);
+        return status;
+    }
+
+    // One line per mapped range, at the level of the domain lines.
+    DEBUG("__MapFirmwareRange: domain %llu maps firmware memory 0x%llx to 0x%llx one to one",
+          (unsigned long long)domain->ID, (unsigned long long)range->First,
+          (unsigned long long)range->Last);
+    return OS_EOK;
+}
+
+oserr_t
+DMATranslatedDomainMapFirmwareMemory(
+    _In_ DMATranslatedDomain_t*         domain,
+    _In_ const DMAIOMMUReservedRange_t* ranges,
+    _In_ uint32_t                       rangeCount)
+{
+    oserr_t status;
+
+    if (domain == NULL || (ranges == NULL && rangeCount != 0) || rangeCount > DMA_DOMAIN_MAX_RESERVED) {
+        ERROR("DMATranslatedDomainMapFirmwareMemory: invalid domain %p, ranges %p or count %u",
+              (void*)domain, (const void*)ranges, rangeCount);
+        return OS_EINVALPARAMS;
+    }
+
+    // As for the doorbells, no hardware ID reaches the address space before
+    // Connect. Only the creating call uses the domain now, so no lock is needed.
+    if (domain->ConnectionState != DMAConnectionPrepared || domain->FirmwareMappings != NULL) {
+        ERROR("DMATranslatedDomainMapFirmwareMemory: domain %llu cannot take firmware memory, "
+              "connection state %u, %u ranges mapped",
+              (unsigned long long)domain->ID, (uint32_t)domain->ConnectionState, domain->FirmwareMappingCount);
+        return OS_EBUSY;
+    }
+
+    if (rangeCount == 0) {
+        return OS_EOK;
+    }
+
+    domain->FirmwareMappings = kmalloc(rangeCount * sizeof(DMAFirmwareMapping_t));
+    if (domain->FirmwareMappings == NULL) {
+        ERROR("DMATranslatedDomainMapFirmwareMemory: domain %llu: allocating %u mapping records failed",
+              (unsigned long long)domain->ID, rangeCount);
+        return OS_EOOM;
+    }
+    memset(domain->FirmwareMappings, 0, rangeCount * sizeof(DMAFirmwareMapping_t));
+
+    for (uint32_t i = 0; i < rangeCount; i++) {
+        status = __MapFirmwareRange(domain, &ranges[i]);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return OS_EOK;
+}
+
+// Releases the mappings of firmware memory, the newest first. The rules are
+// those of __ReleaseDoorbells: call it once the hardware IDs are disconnected.
+// A release that fails stops here, and the next destroy of the domain tries the
+// entries that are left again.
+static oserr_t
+__ReleaseFirmwareMappings(
+    _In_ DMATranslatedDomain_t* domain)
+{
+    DMAFirmwareMapping_t* firmware;
+    oserr_t               status;
+
+    while (domain->FirmwareMappingCount != 0) {
+        firmware = &domain->FirmwareMappings[domain->FirmwareMappingCount - 1];
+        status = DMAAddressMappingRelease(&firmware->Mapping);
+        if (status != OS_EOK) {
+            ERROR("__ReleaseFirmwareMappings: domain %llu: releasing firmware memory 0x%llx to 0x%llx failed: %u",
+                  (unsigned long long)domain->ID, (unsigned long long)firmware->First,
+                  (unsigned long long)firmware->Last, status);
+            return status;
+        }
+        domain->FirmwareMappingCount--;
+    }
+
+    if (domain->FirmwareMappings != NULL) {
+        kfree(domain->FirmwareMappings);
+        domain->FirmwareMappings = NULL;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 DMATranslatedDomainDestroy(
     _InOut_ DMATranslatedDomain_t** domain)
@@ -582,6 +834,24 @@ DMATranslatedDomainDestroy(
         goto propagate;
     }
 
+    // The hardware IDs are disconnected, so no device can reach firmware memory
+    // or a doorbell through the domain any more. Each of these mappings holds a
+    // reference to the address space, which the space destroy below would
+    // refuse. The firmware memory was mapped last, so it is released first.
+    status = __ReleaseFirmwareMappings(released);
+    if (status != OS_EOK) {
+        ERROR("DMATranslatedDomainDestroy: firmware memory cleanup of domain %llu failed: %u",
+              (unsigned long long)released->ID, status);
+        goto propagate;
+    }
+
+    status = __ReleaseDoorbells(released);
+    if (status != OS_EOK) {
+        ERROR("DMATranslatedDomainDestroy: doorbell cleanup of domain %llu failed: %u",
+              (unsigned long long)released->ID, status);
+        goto propagate;
+    }
+
     status = DMAAddressSpaceDestroy(&released->AddressSpace);
     if (status != OS_EOK) {
         ERROR("DMATranslatedDomainDestroy: space cleanup failed: %u", status);
@@ -614,45 +884,6 @@ propagate:
     return OS_EOK;
 }
 
-oserr_t
-DMATranslatedDomainFail(
-    _In_ DMATranslatedDomain_t* domain,
-    _In_ oserr_t                reason)
-{
-    oserr_t status;
-
-    if (domain == NULL || reason == OS_EOK) {
-        ERROR("DMATranslatedDomainFail: invalid domain %p or reason %u", (void*)domain, reason);
-        return OS_EINVALPARAMS;
-    }
-
-    // Failing the unit affects every domain on it. The failure pass finds
-    // them through the manager and stops the devices that depend on them.
-    DMAIOMMUUnitFail(domain->Unit, reason);
-    status = DMARecoveryBlockFailedUnits(domain->Manager);
-    if (status != OS_EOK) {
-        ERROR("DMATranslatedDomainFail: failure propagation failed: %u (reason %u)", status, reason);
-    }
-    return status;
-}
-
-// Returns a short name for the fault kind, used in log lines. Returns NULL for
-// a value outside enum DMAIOMMUFaultKind, which the caller rejects.
-static const char*
-__FaultKindName(
-    _In_ enum DMAIOMMUFaultKind kind)
-{
-    switch (kind) {
-        case DMAIOMMUFaultNoMapping:    return "no mapping";
-        case DMAIOMMUFaultPermission:   return "permission";
-        case DMAIOMMUFaultAddressRange: return "address range";
-        case DMAIOMMUFaultOther:        return "other";
-        case DMAIOMMUFaultNoRoute:      return "no route";
-        case DMAIOMMUFaultReportsLost:  return "reports lost";
-    }
-    return NULL;
-}
-
 // Returns true if the domain's hardware ID list contains hardwareID.
 static bool
 __HoldsHardwareID(
@@ -671,8 +902,8 @@ __HoldsHardwareID(
 // or NULL. Closing domains are skipped, as in DMARecoveryBlockFailedUnits. A
 // hardware ID is reserved by at most one domain per unit, so the first match
 // is the only one. Only the unit pointer is compared. Nothing is read through it.
-static DMATranslatedDomain_t*
-__FindFaultDomainLocked(
+DMATranslatedDomain_t*
+DMADomainFindReadyLocked(
     _In_ DMAManager_t*   manager,
     _In_ DMAIOMMUUnit_t* unit,
     _In_ uint32_t        hardwareID)
@@ -689,172 +920,4 @@ __FindFaultDomainLocked(
         }
     }
     return NULL;
-}
-
-// Hold manager->Lock. Adds one to the domain's fault count, which stops at
-// UINT64_MAX. Returns true when this fault must be logged and sent to the
-// device manager. That is the case only when the new count is a power of two
-// (1, 2, 4, 8 and so on), so a device that keeps faulting cannot fill the log
-// or the event queue. The count is in every log line, so the number of faults
-// that were only counted can still be worked out.
-static bool
-__CountFaultLocked(
-    _In_ DMATranslatedDomain_t* domain)
-{
-    uint64_t count;
-
-    if (domain->FaultCount != UINT64_MAX) {
-        domain->FaultCount++;
-    }
-
-    count = domain->FaultCount;
-    return (count & (count - 1)) == 0;
-}
-
-// Hold manager->Lock. Returns the stop round to use for a fault event of the
-// attachment. That is 0 while its recovery group is Live, and the group's
-// current round otherwise. __DeleteBinding uses the same rule for its idle
-// event, so an event that is already queued always has the same round. Takes
-// group->Lock only to read the state. Lock order is manager->Lock, then
-// group->Lock.
-static uint64_t
-__FaultStopRoundLocked(
-    _In_ DMAAttachment_t* attachment)
-{
-    DMARecoveryGroup_t* group = attachment->RecoveryGroup;
-    uint64_t            stopRound;
-
-    MutexLock(&group->Lock);
-    stopRound = group->Access.State == DMARecoveryLive ? 0 : group->Stop.Round;
-    MutexUnlock(&group->Lock);
-    return stopRound;
-}
-
-// Hold manager->Lock. Queues DMA_ATTACHMENT_DEVICE_FAULT for every attachment
-// whose Domain is the faulting domain. Attachments in other domains, and direct
-// attachments, get nothing, also when they share a recovery group with the
-// faulting device. Group state, bindings and mappings are not changed. Returns
-// the number of attachments that got the event.
-static uint32_t
-__QueueFaultEventsLocked(
-    _In_ DMAManager_t*          manager,
-    _In_ DMATranslatedDomain_t* domain)
-{
-    uint32_t queued = 0;
-
-    foreach (node, &manager->Registry.Attachments) {
-        DMAAttachment_t* attachment = node->value;
-
-        if (attachment->Domain != domain) {
-            continue;
-        }
-
-        // A queued event keeps a new binding from being published, so the
-        // binding generation cannot change while an event waits. Using the
-        // current generation therefore matches any event that is already queued.
-        DMAAttachmentQueueEventLocked(
-            manager,
-            attachment,
-            attachment->Binding.Generation,
-            __FaultStopRoundLocked(attachment),
-            DMA_ATTACHMENT_DEVICE_FAULT
-        );
-        queued++;
-    }
-    return queued;
-}
-
-// Logs a device fault that passed the report limit. The address is only
-// printed when the backend reported one.
-static void
-__LogDeviceFault(
-    _In_ DMAIOMMUUnit_t*        unit,
-    _In_ const DMAIOMMUFault_t* fault,
-    _In_ uint64_t               faultCount)
-{
-    if (fault->Flags & DMA_IOMMU_FAULT_ADDRESS) {
-        WARNING("DMAManagerReportFault: unit %p hardware ID %u %s fault at device address 0x%llx "
-                "(code 0x%x, fault %llu of this domain)",
-                (void*)unit, fault->HardwareID, __FaultKindName(fault->Kind),
-                (unsigned long long)fault->DeviceAddress, fault->Code,
-                (unsigned long long)faultCount);
-    } else {
-        WARNING("DMAManagerReportFault: unit %p hardware ID %u %s fault, no address reported "
-                "(code 0x%x, fault %llu of this domain)",
-                (void*)unit, fault->HardwareID, __FaultKindName(fault->Kind), fault->Code,
-                (unsigned long long)faultCount);
-    }
-}
-
-oserr_t
-DMAManagerReportFault(
-    _In_ DMAManager_t*          manager,
-    _In_ DMAIOMMUUnit_t*        unit,
-    _In_ const DMAIOMMUFault_t* fault)
-{
-    DMATranslatedDomain_t* domain;
-    uint32_t               queued = 0;
-    oserr_t                status = OS_EOK;
-
-    if (manager == NULL || unit == NULL || fault == NULL || __FaultKindName(fault->Kind) == NULL) {
-        ERROR("DMAManagerReportFault: invalid manager %p, unit %p or fault %p",
-              (void*)manager, (void*)unit, (void*)fault);
-        return OS_EINVALPARAMS;
-    }
-
-    // These two kinds belong to no address space, so no domain is searched.
-    // A NoRoute access had no address space to reach memory through. Lost
-    // reports were all refused by the hardware as well, and the device that
-    // flooded the unit almost always shows up in the reports that were kept.
-    if (fault->Kind == DMAIOMMUFaultNoRoute) {
-        WARNING("DMAManagerReportFault: unit %p hardware ID %u is connected to no address space "
-                "(code 0x%x)", (void*)unit, fault->HardwareID, fault->Code);
-        return OS_ENOENT;
-    }
-
-    if (fault->Kind == DMAIOMMUFaultReportsLost) {
-        ERROR("DMAManagerReportFault: unit %p dropped an unknown number of fault reports (code 0x%x)",
-              (void*)unit, fault->Code);
-        return OS_EOK;
-    }
-
-    // Reporting a device fault only counts, logs and queues events. It blocks
-    // no group, closes no binding and touches no mapping. The unit mutex is
-    // never taken, so this can run while the unit is busy with other work.
-    MutexLock(&manager->Lock);
-    if (manager->State != DMAManagerLive) {
-        status = OS_ECANCELLED;
-        goto unlock;
-    }
-
-    domain = __FindFaultDomainLocked(manager, unit, fault->HardwareID);
-    if (domain == NULL) {
-        status = OS_ENOENT;
-        goto unlock;
-    }
-
-    if (!__CountFaultLocked(domain)) {
-        goto unlock;
-    }
-
-    __LogDeviceFault(unit, fault, domain->FaultCount);
-    queued = __QueueFaultEventsLocked(manager, domain);
-
-unlock:
-    MutexUnlock(&manager->Lock);
-    if (status == OS_ENOENT) {
-        WARNING("DMAManagerReportFault: unit %p hardware ID %u is held by no ready domain of manager %u "
-                "(%s fault, code 0x%x)",
-                (void*)unit, fault->HardwareID, manager->ID, __FaultKindName(fault->Kind), fault->Code);
-    } else if (status == OS_ECANCELLED) {
-        WARNING("DMAManagerReportFault: manager %u is closed, %s fault for hardware ID %u not reported",
-                manager->ID, __FaultKindName(fault->Kind), fault->HardwareID);
-    }
-
-    if (queued != 0) {
-        // The caller's manager reference keeps the manager alive here. If
-        // waking watchers fails, the events stay queued for the next read.
-        DMAManagerNotifyEvents(manager, __func__);
-    }
-    return status;
 }

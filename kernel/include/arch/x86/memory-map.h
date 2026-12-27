@@ -15,7 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * The x86 copy of the boot memory map. ArchFirmwareClassifyMemory
- * (components/memory-map.c) looks physical ranges up in it after boot.
+ * and ArchFirmwareFindMemoryEntry (components/memory-map.c) look physical
+ * ranges up in it after boot.
  */
 
 #ifndef __X86_MEMORY_MAP_H__
@@ -53,8 +54,9 @@
  * At most X86_MEMORY_MAP_CAPACITY entries are kept, and entries with a length
  * of 0 are skipped. All entries that are not Reserved are copied first, and
  * Reserved entries after them while there is room. A Reserved entry that is
- * left out changes no answer, as a range the map does not list gets the same
- * class as a Reserved entry. It is only logged as not listed. If an entry that
+ * left out changes no class, as a range the map does not list gets the same
+ * class as a Reserved entry. It is only logged as not listed. But once any entry
+ * is left out, ArchFirmwareFindMemoryEntry answers OS_EINCOMPLETE. If an entry that
  * is not Reserved is left out, one ERROR is logged and the classifier answers
  * every range the kept entries do not cover as kernel RAM.
  *

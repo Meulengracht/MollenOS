@@ -225,3 +225,22 @@ ArchIommuResolveDeviceTree(
     routeOut->CachePolicy = policy;
     return OS_EOK;
 }
+
+oserr_t
+ArchIommuGetReservedMemory(
+    _In_  const OSDmaRequester_t*       requester,
+    _Out_ struct DMAIOMMUReservedRange* ranges,
+    _In_  uint32_t                      capacity,
+    _Out_ uint32_t*                     countOut)
+{
+    if (requester == NULL || ranges == NULL || countOut == NULL) {
+        ERROR("ArchIommuGetReservedMemory: missing requester, ranges or count output");
+        return OS_EINVALPARAMS;
+    }
+
+    // Discovery reads no property of the Device Tree that names such memory,
+    // so the kernel knows of none for a device behind a BCM2712 unit.
+    (void)capacity;
+    *countOut = 0;
+    return OS_EOK;
+}

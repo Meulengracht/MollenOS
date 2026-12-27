@@ -30,8 +30,8 @@
 #ifndef __VTD_REGISTERS_H__
 #define __VTD_REGISTERS_H__
 
-#include "../mmio.h"
 #include <os/osdefs.h>
+#include <x86/iommu/mmio.h>
 
 // The smallest register window a unit can have, one 4 KiB page. It holds
 // every register at a fixed offset below.
@@ -271,7 +271,7 @@
 
 // Host unit tests compile with VTD_TEST to send register reads, writes and
 // barriers to a register model. Production kernel builds have no runtime
-// dispatch and call the MMIO helpers of ../mmio.h.
+// dispatch and call the MMIO helpers of <x86/iommu/mmio.h>.
 #ifdef VTD_TEST
 uint32_t VTDTestRead32(uintptr_t base, unsigned int offset);
 uint64_t VTDTestRead64(uintptr_t base, unsigned int offset);

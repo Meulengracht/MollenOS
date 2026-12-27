@@ -19,7 +19,7 @@
  * doorbell register of an interrupt controller. When an IOMMU translates the
  * function's DMA, that write goes through the function's DMA domain, which
  * maps the doorbell page at a device address of its own
- * (DMATranslatedDomainMapDoorbells in memory/dma/domain.h). The function must
+ * (DMATranslatedDomainMapDoorbells in memory/dma/domain.c). The function must
  * then be programmed with that device address instead of the physical one.
  */
 
@@ -39,15 +39,15 @@
  * Call it from thread context, after DMAIOMMUStartWait has returned OS_EOK
  * once. Takes the DMA manager registry lock and the manager lock, and calls
  * nothing outside the DMA code and ArchIommuResolvePci, which never blocks. A
- * caller may hold locks of the interrupt code, as no DMA code calls into the
- * interrupt code.
+ * caller may hold locks of the interrupt code. The DMA code only calls
+ * InterruptPciMessageGetDoorbellPage there, which takes no lock.
  *
  * @param segment          PCI segment group of the function.
  * @param requesterId      PCI requester ID of the function: the bus number in
  *                         bits 15:8, the device number in bits 7:3 and the
  *                         function number in bits 2:0.
  * @param physicalPage     Physical address of the 4 KiB doorbell page, as
- *                         ArchInterruptGetPciDoorbellPage names it.
+ *                         InterruptPciMessageGetDoorbellPage names it.
  * @param deviceAddressOut Receives the device address of the page on success.
  *                         Unchanged on failure.
  * @return OS_EOK when found. OS_ENOENT when the function has no such mapping:
@@ -56,7 +56,7 @@
  *         domain does not map the page. OS_ECANCELLED if the DMA manager is
  *         closing. OS_EINVALPARAMS if deviceAddressOut is NULL.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMADoorbellGetPciDeviceAddress(
     _In_  uint32_t  segment,
     _In_  uint16_t  requesterId,

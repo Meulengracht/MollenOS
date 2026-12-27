@@ -27,16 +27,24 @@
 #include <shm/view.h>
 
 /**
+ * @brief Tracks whether rollback cleanup is still pending for a restricted mapping.
+ */
+enum MSRestrictedCleanupState {
+    MSRestrictedCleanupNone = 0,
+    MSRestrictedCleanupPending
+};
+
+/**
  * @brief Restricted mapping limits and logical offset into the backing buffer.
  * The allocation holds one independent reference to View until all its pages
  * have been unmapped. Offset is the logical backing offset of the allocation's
  * first virtual page.
  */
 struct MSRestrictedMapping {
-    uuid_t     ReferenceID;
-    SHMView_t* View;
-    size_t     Offset;
-    bool       CleanupPending;
+    uuid_t                        ReferenceID;
+    SHMView_t*                    View;
+    size_t                        Offset;
+    enum MSRestrictedCleanupState CleanupState;
 };
 
 /**
@@ -146,6 +154,9 @@ MSAllocationCreate(
 
 /**
  * @brief Free all or part of an existing allocation.
+ * The whole range must lie inside one allocation. The guard page of a stack
+ * cannot be freed by address. It is freed together with the last usable page of
+ * the stack.
  * @param context Memory-space context in which the allocation was made.
  * @param address First address to free. Must be aligned to a page boundary.
  * @param length Length to free, rounded up to the nearest page size.
@@ -158,6 +169,10 @@ MSAllocationCreate(
  * @return OS_EOK if the allocation and all associated resources were freed.
  *         OS_EINCOMPLETE if only part of the allocation was freed.
  *         OS_ELINKS if linked allocations prevented the free.
+ *         OS_ENOENT if no allocation is tracked at address.
+ *         OS_EINVALPARAMS for invalid parameters, if the range goes past the
+ *         end of the allocation, or if it includes the guard page of a stack.
+ *         A call that returns one of these last three has changed nothing.
  */
 oserr_t
 MSAllocationFree(

@@ -18,7 +18,6 @@
 #include <debug.h>
 
 #include "private.h"
-#include "../shm/private.h"
 
 vaddr_t
 MSMappingAllocate(
@@ -56,7 +55,7 @@ MSMappingAllocate(
     }
     if (options->SHMView != NULL) {
         if (address == 0) {
-            ReleaseGlobalHandle(options->SHMViewID);
+            ReleaseGlobalHandleChecked(options->SHMViewID, "MSMappingAllocate");
         } else {
             allocation = MSAllocationLookup(context, address);
             allocation->SHM.ReferenceID = options->SHMViewID;
@@ -79,7 +78,7 @@ MSMappingRollback(
     // The caller must hold UserCopyLock from mapping creation through rollback.
     // The allocation stays valid. No new allocation is needed on the error path.
     allocation = MSAllocationLookup(context, address);
-    allocation->SHM.CleanupPending = true;
+    allocation->SHM.CleanupState = MSRestrictedCleanupPending;
     return MSUnmap(memorySpace, address, length);
 }
 
@@ -95,7 +94,8 @@ __FindPendingCleanup(
     MutexLock(&context->SyncObject);
     foreach(element, &context->Allocations) {
         allocation = element->value;
-        if (allocation->SHM.ReferenceID == viewID && allocation->SHM.CleanupPending) {
+        if (allocation->SHM.ReferenceID == viewID &&
+            allocation->SHM.CleanupState == MSRestrictedCleanupPending) {
             result = allocation;
             break;
         }
@@ -143,7 +143,7 @@ MSMappingCloneOptions(
     }
 
     *options = (struct MemorySpaceMapOptions) {
-        .SHMTag = allocation->SHM.View->Buffer->ID,
+        .SHMTag = SHMViewBufferID(allocation->SHM.View),
         .SHMView = allocation->SHM.View,
         .SHMViewID = allocation->SHM.ReferenceID,
         .SHMOffset = allocation->SHM.Offset + address - pageOffset - allocation->Address,
@@ -161,4 +161,238 @@ MSMappingCloneOptions(
         options->Length,
         options->Flags
     );
+}
+
+oserr_t
+MemorySpaceCleanupSHMView(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ uuid_t         viewID)
+{
+    struct MSContext* context;
+    oserr_t           status;
+
+    if (memorySpace == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    context = __MSContextGet(memorySpace);
+    if (context == NULL) {
+        return OS_EOK;
+    }
+
+    // Keep each record valid until unmap removes it or leaves it for retry.
+    MutexLock(&context->UserCopyLock);
+    status = MSMappingCleanup(memorySpace, viewID);
+    MutexUnlock(&context->UserCopyLock);
+    return status;
+}
+
+oserr_t
+MemorySpaceMapSHMView(
+    _In_  MemorySpace_t*                memorySpace,
+    _In_  struct MemorySpaceMapOptions* options,
+    _In_  vaddr_t                       previousAddress,
+    _In_  size_t                        previousLength,
+    _Out_ vaddr_t*                      mappingOut)
+{
+    struct MSContext* context;
+    vaddr_t           address = 0;
+    oserr_t           status;
+    oserr_t           cleanupStatus;
+
+    if (memorySpace == NULL || options == NULL || options->SHMView == NULL || mappingOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    context = __MSContextGet(memorySpace);
+    if (context == NULL) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Keep UserCopyLock held across pending cleanup, creating the new mapping,
+    // and unmapping the previous mapping or rolling back on failure.
+    MutexLock(&context->UserCopyLock);
+
+    status = MSMappingCleanup(memorySpace, options->SHMViewID);
+    if (status != OS_EOK) {
+        goto exit;
+    }
+
+    status = MSMap(memorySpace, options, &address);
+    if (status != OS_EOK) {
+        goto exit;
+    }
+
+    if (previousAddress != 0 || previousLength != 0) {
+        status = MSUnmap(memorySpace, previousAddress, previousLength);
+        if (status != OS_EOK) {
+            cleanupStatus = MSMappingRollback(memorySpace, address, options->Length);
+            if (cleanupStatus != OS_EOK) {
+                ERROR("MemorySpaceMapSHMView: rollback of 0x%" PRIxPTR " failed: %u",
+                      (uintptr_t)address, cleanupStatus);
+                status = cleanupStatus;
+            }
+            goto exit;
+        }
+    }
+
+    *mappingOut = address;
+
+exit:
+    MutexUnlock(&context->UserCopyLock);
+    return status;
+}
+
+oserr_t
+MemorySpaceAcquireSHMViewMapping(
+    _In_  MemorySpace_t*           memorySpace,
+    _In_  const SHMView_t*         view,
+    _In_  vaddr_t                  address,
+    _In_  size_t                   length,
+    _Out_ MemorySpaceSHMMapping_t* mappingOut)
+{
+    struct MSContext*    context;
+    struct MSAllocation* allocation;
+    size_t               offset;
+    uuid_t               bufferID;
+    oserr_t              status;
+    bool                 allowFreedPages;
+
+    if (memorySpace == NULL || view == NULL || mappingOut == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    context = __MSContextGet(memorySpace);
+    if (context == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    bufferID = SHMViewBufferID(view);
+    if (bufferID == UUID_INVALID) {
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&context->UserCopyLock);
+    allowFreedPages = false;
+    status = MSAllocationFindSHM(
+        context,
+        address,
+        length,
+        allowFreedPages,
+        &allocation
+    );
+    if (status != OS_EOK) {
+        MutexUnlock(&context->UserCopyLock);
+        return status;
+    }
+    if (allocation == NULL) {
+        MutexUnlock(&context->UserCopyLock);
+        return OS_EINVALPARAMS;
+    }
+
+    if (SHMViewBufferID(allocation->SHM.View) != bufferID) {
+        MutexUnlock(&context->UserCopyLock);
+        return OS_EPERMISSIONS;
+    }
+
+    offset = allocation->SHM.Offset + address - allocation->Address;
+    status = SHMViewValidateMapping(view, offset, length, allocation->Flags);
+    if (status != OS_EOK) {
+        MutexUnlock(&context->UserCopyLock);
+        return status;
+    }
+
+    // Prevent unmap while allocation of physical pages may release VM locks.
+    allocation = MSAllocationAcquire(context, address);
+    MutexUnlock(&context->UserCopyLock);
+
+    if (allocation == NULL) {
+        return OS_ENOENT;
+    }
+
+    mappingOut->Allocation = allocation;
+    mappingOut->Offset = offset;
+    return OS_EOK;
+}
+
+void
+MemorySpaceReleaseSHMMapping(
+    _In_        MemorySpace_t*           memorySpace,
+    _InOut_Opt_ MemorySpaceSHMMapping_t* mapping)
+{
+    struct MSContext* context;
+    oserr_t           status;
+
+    if (memorySpace == NULL || mapping == NULL || mapping->Allocation == NULL) {
+        return;
+    }
+
+    context = __MSContextGet(memorySpace);
+    if (context == NULL) {
+        ERROR("MemorySpaceReleaseSHMMapping: missing context for memory space");
+        return;
+    }
+
+    status = MSAllocationRelease(context, mapping->Allocation);
+    if (status != OS_EOK) {
+        ERROR("MemorySpaceReleaseSHMMapping: MSAllocationRelease failed: %u", status);
+    }
+    mapping->Allocation = NULL;
+    mapping->Offset = 0;
+}
+
+oserr_t
+MemorySpaceAcquireSHMView(
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        address,
+    _In_  size_t         length,
+    _Out_ uuid_t*        viewIDOut,
+    _Out_ SHMView_t**    viewOut)
+{
+    struct MSContext*    context;
+    struct MSAllocation* allocation;
+    SHMView_t*           view = NULL;
+    uuid_t               referenceID = UUID_INVALID;
+    oserr_t              status;
+    bool                 allowFreedPages;
+
+    if (memorySpace == NULL || viewIDOut == NULL || viewOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    *viewIDOut = UUID_INVALID;
+    *viewOut = NULL;
+
+    context = __MSContextGet(memorySpace);
+    if (context == NULL) {
+        return OS_EOK;
+    }
+
+    MutexLock(&context->UserCopyLock);
+    allowFreedPages = false;
+    status = MSAllocationFindSHM(
+        context,
+        address,
+        length,
+        allowFreedPages,
+        &allocation
+    );
+    if (status != OS_EOK) {
+        MutexUnlock(&context->UserCopyLock);
+        return status;
+    }
+
+    if (allocation != NULL) {
+        referenceID = allocation->SHM.ReferenceID;
+        status = AcquireGlobalHandle(referenceID, HandleTypeSHMView, (void**)&view);
+        if (status != OS_EOK) {
+            MutexUnlock(&context->UserCopyLock);
+            return status;
+        }
+    }
+    MutexUnlock(&context->UserCopyLock);
+
+    *viewIDOut = referenceID;
+    *viewOut = view;
+    return OS_EOK;
 }

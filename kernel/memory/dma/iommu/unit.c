@@ -22,11 +22,15 @@
  * work.
  */
 
-#include <debug.h>
 #include <assert.h>
+#include <debug.h>
+#include <dma/iommu/backend.h>
+#include <dma/iommu/unit.h>
 #include <heap.h>
 #include <limits.h>
-#include "../private.h"
+#include <utils/align.h>
+
+#include "unit_internal.h"
 
 // Smallest memory block (granule) the IOMMU can map: 4 KiB.
 #define __DMA_IOMMU_MIN_GRANULE 4096ULL
@@ -142,7 +146,7 @@ DMAIOMMUUnitCreate(
     // Granularity - 1 (room for one whole granule starting at zero).
     if (config == NULL || ops == NULL ||
         config->Granularity < __DMA_IOMMU_MIN_GRANULE ||
-        (config->Granularity & (config->Granularity - 1)) != 0 ||
+        !IsPowerOfTwo64(config->Granularity) ||
         config->AddressLimit < config->Granularity - 1 ||
         config->PhysicalLimit < config->Granularity - 1 ||
         config->CompletionTimeoutNs == 0 ||
@@ -237,6 +241,20 @@ DMAIOMMUUnitCheck(
 }
 
 oserr_t
+DMAIOMMUUnitGetGranularity(
+    _In_  DMAIOMMUUnit_t* unit,
+    _Out_ uint64_t*       granularityOut)
+{
+    if (unit == NULL || granularityOut == NULL) {
+        ERROR("DMAIOMMUUnitGetGranularity: missing unit %p or output %p", (void*)unit, (void*)granularityOut);
+        return OS_EINVALPARAMS;
+    }
+
+    *granularityOut = unit->Config.Granularity;
+    return OS_EOK;
+}
+
+oserr_t
 DMAIOMMUUnitGetAddressLimit(
     _In_  DMAIOMMUUnit_t* unit,
     _Out_ uint64_t*       limitOut)
@@ -247,6 +265,20 @@ DMAIOMMUUnitGetAddressLimit(
     }
 
     *limitOut = unit->Config.AddressLimit;
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUUnitGetPhysicalLimit(
+    _In_  DMAIOMMUUnit_t* unit,
+    _Out_ uint64_t*       limitOut)
+{
+    if (unit == NULL || limitOut == NULL) {
+        ERROR("DMAIOMMUUnitGetPhysicalLimit: missing unit %p or output %p", (void*)unit, (void*)limitOut);
+        return OS_EINVALPARAMS;
+    }
+
+    *limitOut = unit->Config.PhysicalLimit;
     return OS_EOK;
 }
 
@@ -278,7 +310,7 @@ DMAIOMMUUnitDestroy(
     }
 
     released = *unit;
-    
+
     MutexLock(&released->Lock);
     if (released->Spaces != 0) {
         WARNING("DMAIOMMUUnitDestroy: unit %p still has %u address spaces",
@@ -294,5 +326,409 @@ DMAIOMMUUnitDestroy(
     MutexDestruct(&released->Lock);
     kfree(released);
     *unit = NULL;
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUUnitReserveSpaceSlot(
+    _In_ DMAIOMMUUnit_t* unit)
+{
+    oserr_t status;
+
+    if (unit == NULL) {
+        ERROR("DMAIOMMUUnitReserveSpaceSlot: missing unit");
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitReserveSpaceSlot: unit %p has failed, a new space cannot be counted: %u",
+                (void*)unit, status);
+        return status;
+    }
+
+    if (unit->Spaces == UINT_MAX) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitReserveSpaceSlot: unit %p cannot count any more address spaces", (void*)unit);
+        return OS_EOVERFLOW;
+    }
+
+    unit->Spaces++;
+    MutexUnlock(&unit->Lock);
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUUnitCreateSpace(
+    _In_    DMAIOMMUUnit_t* unit,
+    _InOut_ void**          backendSpaceOut)
+{
+    oserr_t status;
+
+    if (unit == NULL || backendSpaceOut == NULL) {
+        ERROR("DMAIOMMUUnitCreateSpace: missing unit %p or output %p", (void*)unit, (void*)backendSpaceOut);
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitCreateSpace: unit %p has failed, a new space cannot be created: %u",
+                (void*)unit, status);
+        return status;
+    }
+
+    status = unit->Ops.CreateSpace(unit->Context, backendSpaceOut);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitCreateSpace: backend CreateSpace on unit %p failed: %u", (void*)unit, status);
+        return status;
+    }
+
+    status = DMAIOMMUUnitCheck(unit);
+    MutexUnlock(&unit->Lock);
+    if (status != OS_EOK) {
+        WARNING("DMAIOMMUUnitCreateSpace: unit %p failed while creating a space: %u", (void*)unit, status);
+    }
+    return status;
+}
+
+void
+DMAIOMMUUnitDestroySpace(
+    _In_    DMAIOMMUUnit_t* unit,
+    _InOut_ void**          backendSpace)
+{
+    assert(unit != NULL);
+    assert(backendSpace != NULL);
+
+    MutexLock(&unit->Lock);
+    if (*backendSpace != NULL) {
+        unit->Ops.DestroySpace(unit->Context, *backendSpace);
+        *backendSpace = NULL;
+    }
+    assert(unit->Spaces != 0);
+    unit->Spaces--;
+    MutexUnlock(&unit->Lock);
+}
+
+oserr_t
+DMAIOMMUUnitPrepareMapping(
+    _In_    DMAIOMMUUnit_t*                unit,
+    _In_    void*                          backendSpace,
+    _In_    const DMAIOMMUMappingConfig_t* config,
+    _InOut_ void**                         backendMappingOut)
+{
+    oserr_t status;
+
+    if (unit == NULL || config == NULL || backendMappingOut == NULL) {
+        ERROR("DMAIOMMUUnitPrepareMapping: missing unit %p, config %p or output %p",
+              (void*)unit, (const void*)config, (void*)backendMappingOut);
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitPrepareMapping: unit %p has failed, a mapping cannot be prepared: %u",
+                (void*)unit, status);
+        return status;
+    }
+
+    status = unit->Ops.PrepareMapping(backendSpace, config, backendMappingOut);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitPrepareMapping: backend PrepareMapping at 0x%llx on unit %p failed: %u",
+              (unsigned long long)config->DeviceAddress, (void*)unit, status);
+        return status;
+    }
+
+    status = DMAIOMMUUnitCheck(unit);
+    MutexUnlock(&unit->Lock);
+    if (status != OS_EOK) {
+        WARNING("DMAIOMMUUnitPrepareMapping: unit %p failed while preparing a mapping: %u",
+                (void*)unit, status);
+    }
+    return status;
+}
+
+oserr_t
+DMAIOMMUUnitInstallMapping(
+    _In_  DMAIOMMUUnit_t*                unit,
+    _In_  void*                          backendSpace,
+    _In_  void*                          backendMapping,
+    _Out_ enum DMAIOMMUOperationOutcome* outcomeOut)
+{
+    oserr_t status;
+
+    if (unit == NULL || outcomeOut == NULL) {
+        ERROR("DMAIOMMUUnitInstallMapping: missing unit %p or outcome %p", (void*)unit, (void*)outcomeOut);
+        return OS_EINVALPARAMS;
+    }
+
+    *outcomeOut = DMAIOMMUOperationNotStarted;
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        // The backend was not called, so the mapping stays in its pre-install
+        // state and can be discarded without touching hardware.
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitInstallMapping: unit %p has failed, mapping not installed: %u",
+                (void*)unit, status);
+        return status;
+    }
+
+    *outcomeOut = DMAIOMMUOperationAttempted;
+    status = unit->Ops.InstallMapping(backendSpace, backendMapping, unit->Config.CompletionTimeoutNs);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitInstallMapping: backend InstallMapping on unit %p failed: %u",
+              (void*)unit, status);
+        return status;
+    }
+
+    // A unit failure is logged once, when it is reported, so a failed check
+    // below returns without a second message.
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        return status;
+    }
+
+    *outcomeOut = DMAIOMMUOperationCompleted;
+    MutexUnlock(&unit->Lock);
+    return OS_EOK;
+}
+
+oserr_t
+DMAIOMMUUnitRemoveMapping(
+    _In_  DMAIOMMUUnit_t*                unit,
+    _In_  void*                          backendSpace,
+    _In_  void*                          backendMapping,
+    _Out_ enum DMAIOMMUOperationOutcome* outcomeOut)
+{
+    oserr_t status;
+
+    if (unit == NULL || outcomeOut == NULL) {
+        ERROR("DMAIOMMUUnitRemoveMapping: missing unit %p or outcome %p", (void*)unit, (void*)outcomeOut);
+        return OS_EINVALPARAMS;
+    }
+
+    *outcomeOut = DMAIOMMUOperationNotStarted;
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitRemoveMapping: unit %p has failed, mapping not removed: %u",
+                (void*)unit, status);
+        return status;
+    }
+
+    *outcomeOut = DMAIOMMUOperationAttempted;
+    status = unit->Ops.RemoveMapping(backendSpace, backendMapping, unit->Config.CompletionTimeoutNs);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitRemoveMapping: backend RemoveMapping on unit %p failed: %u",
+              (void*)unit, status);
+        return status;
+    }
+
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitRemoveMapping: unit %p failed while removing mapping: %u",
+              (void*)unit, status);
+        return status;
+    }
+
+    *outcomeOut = DMAIOMMUOperationCompleted;
+    MutexUnlock(&unit->Lock);
+    return OS_EOK;
+}
+
+void
+DMAIOMMUUnitDestroyMapping(
+    _In_        DMAIOMMUUnit_t* unit,
+    _In_        void*           backendSpace,
+    _InOut_Opt_ void**          backendMapping)
+{
+    if (backendMapping == NULL || *backendMapping == NULL) {
+        return;
+    }
+
+    assert(unit != NULL);
+    MutexLock(&unit->Lock);
+    unit->Ops.DestroyMapping(backendSpace, *backendMapping);
+    *backendMapping = NULL;
+    MutexUnlock(&unit->Lock);
+}
+
+oserr_t
+DMAIOMMUUnitPrepareHardwareIDs(
+    _In_    DMAIOMMUUnit_t* unit,
+    _In_    void*           backendSpace,
+    _In_    const uint32_t* hardwareIDs,
+    _In_    uint32_t        hardwareIDCount,
+    _InOut_ void**          connectionOut)
+{
+    oserr_t status;
+
+    if (unit == NULL || connectionOut == NULL) {
+        ERROR("DMAIOMMUUnitPrepareHardwareIDs: missing unit %p or output %p",
+              (void*)unit, (void*)connectionOut);
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitPrepareHardwareIDs: unit %p has failed: %u", (void*)unit, status);
+        return status;
+    }
+
+    status = unit->Ops.PrepareHardwareIDs(backendSpace, hardwareIDs, hardwareIDCount, connectionOut);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitPrepareHardwareIDs: backend PrepareHardwareIDs on unit %p failed: %u",
+              (void*)unit, status);
+        return status;
+    }
+    assert(*connectionOut != NULL);
+
+    // If the unit failed right after PrepareHardwareIDs returned a record,
+    // leave *connectionOut non-NULL so the caller cleans it up with
+    // DMAIOMMUUnitDestroyHardwareIDs.
+    status = DMAIOMMUUnitCheck(unit);
+    MutexUnlock(&unit->Lock);
+    if (status != OS_EOK) {
+        WARNING("DMAIOMMUUnitPrepareHardwareIDs: unit %p failed during preparation: %u",
+                (void*)unit, status);
+    }
+    return status;
+}
+
+oserr_t
+DMAIOMMUUnitConnectHardwareIDs(
+    _In_ DMAIOMMUUnit_t* unit,
+    _In_ void*           backendSpace,
+    _In_ void*           connection)
+{
+    oserr_t status;
+
+    if (unit == NULL || connection == NULL) {
+        ERROR("DMAIOMMUUnitConnectHardwareIDs: missing unit %p or connection %p",
+              (void*)unit, connection);
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&unit->Lock);
+    status = DMAIOMMUUnitCheck(unit);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        WARNING("DMAIOMMUUnitConnectHardwareIDs: unit %p has failed: %u", (void*)unit, status);
+        return status;
+    }
+
+    status = unit->Ops.ConnectHardwareIDs(backendSpace, connection, unit->Config.CompletionTimeoutNs);
+    if (status != OS_EOK) {
+        MutexUnlock(&unit->Lock);
+        ERROR("DMAIOMMUUnitConnectHardwareIDs: backend ConnectHardwareIDs on unit %p failed: %u",
+              (void*)unit, status);
+        return status;
+    }
+
+    status = DMAIOMMUUnitCheck(unit);
+    MutexUnlock(&unit->Lock);
+    if (status != OS_EOK) {
+        WARNING("DMAIOMMUUnitConnectHardwareIDs: unit %p failed during connect: %u",
+                (void*)unit, status);
+    }
+    return status;
+}
+
+oserr_t
+DMAIOMMUUnitDestroyHardwareIDs(
+    _In_      DMAIOMMUUnit_t*                unit,
+    _In_      void*                          backendSpace,
+    _InOut_   void**                         connection,
+    _In_      enum DMAIOMMUDisconnectMode    mode,
+    _Out_Opt_ enum DMAIOMMUOperationOutcome* outcomeOut)
+{
+    enum DMAIOMMUOperationOutcome outcome = DMAIOMMUOperationNotStarted;
+    oserr_t                       status;
+
+    if (connection == NULL || *connection == NULL) {
+        if (outcomeOut != NULL) {
+            *outcomeOut = DMAIOMMUOperationCompleted;
+        }
+        return OS_EOK;
+    }
+
+    if (unit == NULL) {
+        ERROR("DMAIOMMUUnitDestroyHardwareIDs: missing unit");
+        if (outcomeOut != NULL) {
+            *outcomeOut = DMAIOMMUOperationNotStarted;
+        }
+        return OS_EINVALPARAMS;
+    }
+
+    MutexLock(&unit->Lock);
+    if (mode == DMAIOMMUDisconnectRequired) {
+        status = DMAIOMMUUnitCheck(unit);
+        if (status != OS_EOK) {
+            MutexUnlock(&unit->Lock);
+            WARNING("DMAIOMMUUnitDestroyHardwareIDs: failed unit %p preserves hardware ID state: %u",
+                    (void*)unit, status);
+            if (outcomeOut != NULL) {
+                *outcomeOut = DMAIOMMUOperationNotStarted;
+            }
+            return status;
+        }
+
+        outcome = DMAIOMMUOperationAttempted;
+        status = unit->Ops.DisconnectHardwareIDs(
+            backendSpace,
+            *connection,
+            unit->Config.CompletionTimeoutNs
+        );
+        if (status != OS_EOK) {
+            MutexUnlock(&unit->Lock);
+            ERROR("DMAIOMMUUnitDestroyHardwareIDs: backend DisconnectHardwareIDs on unit %p failed: %u",
+                  (void*)unit, status);
+            if (outcomeOut != NULL) {
+                *outcomeOut = outcome;
+            }
+            return status;
+        }
+
+        status = DMAIOMMUUnitCheck(unit);
+        if (status != OS_EOK) {
+            MutexUnlock(&unit->Lock);
+            WARNING("DMAIOMMUUnitDestroyHardwareIDs: unit %p failed during disconnect: %u",
+                    (void*)unit, status);
+            if (outcomeOut != NULL) {
+                *outcomeOut = outcome;
+            }
+            return status;
+        }
+    }
+
+    // Either preparation never touched hardware (safe even on a failed unit),
+    // or disconnect just proved every hardware ID is unreachable. Free the
+    // backend record and clear *connection under unit->Lock so a later retry
+    // cannot repeat cleanup.
+    unit->Ops.DestroyHardwareIDs(backendSpace, *connection);
+    *connection = NULL;
+    MutexUnlock(&unit->Lock);
+
+    if (outcomeOut != NULL) {
+        *outcomeOut = DMAIOMMUOperationCompleted;
+    }
     return OS_EOK;
 }

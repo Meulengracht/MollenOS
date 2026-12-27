@@ -149,8 +149,8 @@ typedef struct X86DmarUnit {
  * Base is the first byte and End the last byte of the range. Base is aligned
  * to 4 KiB, End + 1 is aligned to 4 KiB, and End is above Base. The device
  * entries are Devices[FirstDevice] to Devices[FirstDevice + DeviceCount - 1]
- * of the catalogue. Nothing maps these ranges yet (docs/iommu-patch-5a.md,
- * C3).
+ * of the catalogue. units.c decides whether such a range is mapped for its
+ * devices or keeps their unit from being started.
  */
 typedef struct X86DmarReservedMemory {
     uint16_t Segment;
@@ -281,13 +281,70 @@ X86DmarFindUnit(
     _Out_ uint32_t*                 unitIndexOut);
 
 /**
+ * @brief Lists the memory that a PCI device keeps using after boot.
+ *
+ * The device is given as for X86DmarFindUnit, and the device entries of the
+ * reserved memory entries are matched with the same rules: an endpoint entry
+ * names one device, and a bridge entry names the bridge and every device below
+ * it. Only reserved memory entries of the given segment are looked at.
+ *
+ * Each reserved memory entry that names the device gives one range, in the
+ * order of the table. The ranges of two entries may be equal or overlap.
+ *
+ * @param catalogue  A decoded catalogue.
+ * @param segment    The PCI segment of the device.
+ * @param startBus   The bus the first path step is on.
+ * @param path       The path steps. Must hold pathLength steps.
+ * @param pathLength The number of path steps. Must not be zero.
+ * @param ranges     Receives the ranges. First is the first byte and Last the
+ *                   last byte of a range, both on page borders as in
+ *                   X86DmarReservedMemory_t.
+ * @param capacity   The number of ranges that fit in ranges.
+ * @param countOut   Receives the number of ranges, 0 when no entry names the
+ *                   device. Unchanged on failure. The entries of ranges are
+ *                   not valid then.
+ * @return OS_EOK, also when there is no range. OS_ENOTSUPPORTED when more than
+ *         capacity entries name the device, which logs nothing.
+ *         OS_EINVALPARAMS for a NULL pointer, an empty path or a catalogue
+ *         that is not decoded.
+ */
+KERNELAPI oserr_t KERNELABI
+X86DmarFindReservedMemory(
+    _In_  const X86DmarCatalogue_t*     catalogue,
+    _In_  uint16_t                      segment,
+    _In_  uint8_t                       startBus,
+    _In_  const X86DmarPathStep_t*      path,
+    _In_  uint32_t                      pathLength,
+    _Out_ struct DMAIOMMUReservedRange* ranges,
+    _In_  uint32_t                      capacity,
+    _Out_ uint32_t*                     countOut);
+
+/**
+ * @brief Tells whether a reserved memory entry names a device of one unit.
+ *
+ * It does when at least one of its endpoint or bridge entries leads to that
+ * unit (X86DmarFindUnit, in the segment of the reserved memory entry).
+ *
+ * @param catalogue   A decoded catalogue.
+ * @param memoryIndex The index of the entry in catalogue->ReservedMemory.
+ * @param unitIndex   The index of the unit in catalogue->Units.
+ * @return OS_EOK when the entry names a device of the unit. OS_ENOENT when it
+ *         does not, which is a normal answer and logs nothing. OS_EINVALPARAMS
+ *         for a NULL pointer, an index that is not below its count or a
+ *         catalogue that is not decoded.
+ */
+KERNELAPI oserr_t KERNELABI
+X86DmarMatchReservedMemory(
+    _In_ const X86DmarCatalogue_t* catalogue,
+    _In_ uint32_t                  memoryIndex,
+    _In_ uint32_t                  unitIndex);
+
+/**
  * @brief Counts the reserved memory entries that name a device of one unit.
  *
- * A reserved memory entry counts for a unit when at least one of its
- * endpoint or bridge entries leads to that unit (X86DmarFindUnit, in the
- * segment of the reserved memory entry). Each reserved memory entry counts
- * once. A unit with a count above zero has devices that keep using memory
- * after boot (docs/iommu-patch-5a.md, C3).
+ * X86DmarMatchReservedMemory decides whether an entry counts. Each reserved
+ * memory entry counts once. A unit with a count above zero has devices that
+ * keep using memory after boot (docs/iommu-patch-5a.md, C3).
  *
  * @param catalogue A decoded catalogue.
  * @param unitIndex The index of the unit in catalogue->Units.

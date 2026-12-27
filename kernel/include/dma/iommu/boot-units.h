@@ -29,6 +29,24 @@
 #include <os/osdefs.h>
 #include <dma/iommu.h>
 
+// Time the worker sleeps between two fault polling rounds. A device fault is
+// only reported, so a delay up to this long changes nothing for the system.
+// The unit keeps the records in its own queue in the meantime.
+#define DMA_IOMMU_FAULT_POLL_PERIOD_NS (100LL * NSEC_PER_MSEC)
+
+// Number of fault records the worker reads from a unit with one call to
+// DMAIOMMUBootUnitsPoll. A call that fills all of them is followed by another
+// call to the same unit in the same round.
+#define DMA_IOMMU_FAULT_BATCH 16U
+
+/**
+ * @brief Callback invoked once per polling period on the iommu kernel thread.
+ *
+ * Runs with no lock held after all boot units finish starting, provided at
+ * least one unit started.
+ */
+typedef void (*DMAIOMMUFaultPollFn)(void);
+
 // State of one unit in the list. Every unit starts as Waiting when it is
 // added, and only the iommu thread moves it on.
 enum DMAIOMMUBootUnitState {
@@ -48,10 +66,16 @@ typedef struct DMAIOMMUBootUnitOps {
     // Starts the unit. Called once from the iommu thread.
     oserr_t (*Start)(void* unit);
     // Reads up to capacity fault records. Same contract as the backend poll.
-    oserr_t (*Poll)(void* unit, struct DMAIOMMUFault* faults,
+    oserr_t (*Poll)(void* unit, DMAIOMMUFault_t* faults,
                     uint32_t capacity, uint32_t* countOut);
     // The DMA layer's unit, for fault reports and failure handling.
-    struct DMAIOMMUUnit* (*GetBackend)(void* unit);
+    DMAIOMMUUnit_t* (*GetBackend)(void* unit);
+    // Turns translation off before the machine powers off or resets. May be
+    // NULL when the unit can be left running then. Called through
+    // DMAIOMMUBootUnitsStop, for a unit in any state. The other cores are
+    // halted and may hold any lock, so the call must not take a lock, sleep or
+    // allocate, and it must read from the hardware whether the unit translates.
+    oserr_t (*Stop)(void* unit);
 } DMAIOMMUBootUnitOps_t;
 
 /**
@@ -63,18 +87,35 @@ typedef struct DMAIOMMUBootUnitOps {
  * and of the fault worker name a unit by this index, so the architecture
  * should log which hardware unit got which index.
  *
- * @param ops      Calls for the unit. All three must be set.
+ * @param ops      Calls for the unit. Start, Poll and GetBackend must be set.
+ *                 Stop may be NULL.
  * @param unit     The architecture's unit. Passed unchanged to every call in ops.
  * @param indexOut Receives the index of the unit.
  * @return OS_EOK on success. OS_EINVALPARAMS if an argument or a call in ops
- *         is NULL. OS_ENOTSUPPORTED if the list already holds
+ *         other than Stop is NULL. OS_ENOTSUPPORTED if the list already holds
  *         DMA_IOMMU_MAX_UNITS units. Nothing is added on failure.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUBootUnitsAdd(
     _In_  const DMAIOMMUBootUnitOps_t* ops,
     _In_  void*                        unit,
     _Out_ uint32_t*                    indexOut);
+
+/**
+ * @brief Begins boot-time unit startup and launches the iommu worker thread.
+ *
+ * Stores pollFaults before beginning the start state and spawning the iommu
+ * thread. After all waiting units are started and DMAIOMMUStartFinish runs,
+ * the worker loops on DMA_IOMMU_FAULT_POLL_PERIOD_NS calling pollFaults if at
+ * least one unit started and pollFaults is non-NULL. Does nothing if no unit
+ * is waiting.
+ *
+ * @param pollFaults Optional periodic fault-polling callback. If NULL, the
+ *                   worker exits after starting the units.
+ */
+KERNELAPI void KERNELABI
+DMAIOMMUBootUnitsStartWorker(
+    _In_Opt_ DMAIOMMUFaultPollFn pollFaults);
 
 /**
  * @brief Reads the state of the unit at one index.
@@ -89,7 +130,7 @@ DMAIOMMUBootUnitsAdd(
  * @return OS_EOK on success. OS_EINVALPARAMS if stateOut is NULL. OS_ENOENT
  *         if no unit has this index.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUBootUnitsGetState(
     _In_  uint32_t                    index,
     _Out_ enum DMAIOMMUBootUnitState* stateOut);
@@ -106,18 +147,17 @@ DMAIOMMUBootUnitsGetState(
  * @return OS_EOK on success. OS_EINVALPARAMS if unitOut is NULL. OS_ENOENT if
  *         no unit has this index, or if the unit there has not started.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUBootUnitsGetStartedUnit(
-    _In_  uint32_t              index,
-    _Out_ struct DMAIOMMUUnit** unitOut);
+    _In_  uint32_t         index,
+    _Out_ DMAIOMMUUnit_t** unitOut);
 
 /**
  * @brief Reads the fault records of the started unit at one index.
  *
  * Polls the unit once through its Poll call. The fault worker calls this for
- * every index from 0 to DMA_IOMMU_MAX_UNITS - 1 (docs/iommu-patch-4b.md,
- * B7). Call from thread context with no lock held. The unit takes its own
- * lock.
+ * every index from 0 to DMA_IOMMU_MAX_UNITS - 1. Call from thread context with
+ * no lock held. The unit takes its own lock.
  *
  * A unit writes one record for each device access it refused, and one
  * DMAIOMMUFaultReportsLost record when it had to drop records. When the call
@@ -139,12 +179,12 @@ DMAIOMMUBootUnitsGetStartedUnit(
  *         OS_EINVALPARAMS if an output is NULL or capacity is 0. Another
  *         error from the unit's Poll call is passed on unchanged.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUBootUnitsPoll(
-    _In_  uint32_t              index,
-    _Out_ struct DMAIOMMUUnit** unitOut,
-    _Out_ struct DMAIOMMUFault* faults,
-    _In_  uint32_t              capacity,
-    _Out_ uint32_t*             countOut);
+    _In_  uint32_t         index,
+    _Out_ DMAIOMMUUnit_t** unitOut,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut);
 
 #endif //!__DMA_IOMMU_BOOT_UNITS_H__

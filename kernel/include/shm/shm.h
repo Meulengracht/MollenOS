@@ -13,39 +13,34 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Public kernel interface for creating, attaching, mapping, committing, and
+ * querying shared-memory buffers.
  */
 
 #ifndef __SHM_H__
 #define __SHM_H__
 
 #include <os/types/shm.h>
+#include <shm/buffer.h>
 
 /**
- * @brief The CPU cache policy of a buffer.
+ * @brief Creates a shared-memory buffer and maps it into the calling process.
  *
- * The policy is chosen when the buffer is created and never changes. Every CPU
- * mapping of the buffer follows it: the creator's mapping, mappings made by other
- * processes and kernel mappings.
- */
-enum SHMCpuCachePolicy {
-    // CPU mappings use the cache. Ordinary SHM uses this policy.
-    SHMCpuCacheCached,
-    // CPU mappings bypass the cache (MAPPING_NOCACHE). This is for ordinary
-    // pages shared with a device that does not see the CPU cache.
-    SHMCpuCacheUncached
-};
-
-/**
- * @brief Create a page-aligned memory region of <Capacity> bytes.
- * Only <Length> bytes are committed directly to memory.
- * @param shm           [In]  Configuration details of the new shared memory buffer.
- * @param handleOut     [Out] The global handle for the memory region.
- * @return Status of the operation
+ * Supports ordinary, trap, IPC, and asynchronous ring buffers depending on
+ * shm->Flags. If shm->Key is non-NULL, registers the buffer handle under that
+ * path before returning.
+ *
+ * @param shm    Configuration for the new shared-memory buffer.
+ * @param handle Receives the new attachment, including handle ID and mapping.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid arguments,
+ *         OS_ENOTSUPPORTED for an unknown buffer kind, OS_EOOM if allocation
+ *         fails, or a mapping or path registration error.
  */
 KERNELAPI oserr_t KERNELABI
 SHMCreate(
-    _In_ SHM_t*       shm,
-    _In_ SHMHandle_t* handle);
+    _In_  SHM_t*       shm,
+    _Out_ SHMHandle_t* handle);
 
 /**
  * @brief Create a zeroed device buffer from reserved system memory.
@@ -105,15 +100,21 @@ SHMCreateStorage(
     _Out_ SHMHandle_t*           handle);
 
 /**
- * @brief
- * @param shmID
- * @param handle
- * @return Status of the operation
+ * @brief Attaches the calling process to an existing SHM buffer or view without mapping it.
+ *
+ * Takes a process handle reference on shmID and fills handle with the capacity
+ * allowed by the buffer or restricted view. Call SHMMap to establish a virtual
+ * mapping and SHMDetach to release the attachment.
+ *
+ * @param shmID  Handle of an ordinary SHM buffer or restricted SHM view.
+ * @param handle Receives an unmapped attachment on success.
+ * @return OS_EOK on success, OS_EINVALPARAMS if handle is NULL, OS_EPERMISSIONS
+ *         for a private buffer from an unrelated memory space, or a handle error.
  */
 KERNELAPI oserr_t KERNELABI
 SHMAttach(
-    _In_ uuid_t       shmID,
-    _In_ SHMHandle_t* handle);
+    _In_  uuid_t       shmID,
+    _Out_ SHMHandle_t* handle);
 
 /**
  * @brief Release a CPU attachment. On failure, leave unfinished stages for retry.
@@ -129,41 +130,54 @@ SHMDetach(
     _InOut_ SHMHandle_t* handle);
 
 /**
- * @brief
- * @param regionHandle
- * @param memoryOut
- * @param sizeOut
- * @param accessFlags
- * @return Status of the operation
+ * @brief Maps or updates a virtual mapping for an attached SHM buffer or view.
+ *
+ * For an ordinary buffer, length is clamped to the remaining buffer size. If
+ * handle already holds a mapping at the same offset, updates that mapping in
+ * place. Otherwise maps the new range before unmapping the previous one.
+ * Restricted views are delegated to SHMViewMap.
+ *
+ * @param handle Attached SHM handle, updated with the new mapping on success.
+ * @param offset First byte relative to the buffer or view. Must be below its length.
+ * @param length Requested byte count. Must be nonzero.
+ * @param flags  SHM_ACCESS flags controlling access rights and page commit.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid arguments,
+ *         OS_EPERMISSIONS if access is denied, or a mapping or commit error.
  */
 KERNELAPI oserr_t KERNELABI
 SHMMap(
-    _In_ SHMHandle_t* handle,
-    _In_ size_t       offset,
-    _In_ size_t       length,
-    _In_ unsigned int flags);
+    _InOut_ SHMHandle_t* handle,
+    _In_    size_t       offset,
+    _In_    size_t       length,
+    _In_    unsigned int flags);
 
 /**
+ * @brief Unmaps a mapped range from the calling process and clears handle on full unmap.
  *
- * @param handle
- * @param memory
- * @param address
- * @param length
- * @return Status of the operation
+ * @param handle Attached SHM handle with an active mapping.
+ * @param address Base virtual address of the mapping to remove.
+ * @param length  Number of mapped bytes to remove.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid arguments, or an
+ *         error from MemorySpaceUnmap (such as OS_EINCOMPLETE on partial unmap).
  */
 KERNELAPI oserr_t KERNELABI
 SHMUnmap(
-    _In_ SHMHandle_t* handle,
-    _In_ vaddr_t      address,
-    _In_ size_t       length);
+    _InOut_ SHMHandle_t* handle,
+    _In_    vaddr_t      address,
+    _In_    size_t       length);
 
 /**
- * Commits a certain area of a memory region.
- * @param handle     [In]
- * @param memoryBase [In]
- * @param memory     [In]
- * @param length     [In]
- * @return Status of the operation
+ * @brief Commits backing physical pages for a mapped range in the calling process.
+ *
+ * Allocates any missing pages in the buffer and maps them into the caller's
+ * address space. Restricted views are delegated to SHMViewCommit.
+ *
+ * @param handle     Handle of the SHM buffer or view.
+ * @param memoryBase Base virtual address of the mapping.
+ * @param memory     First virtual address to commit (rounded down to a page).
+ * @param length     Number of bytes to commit, cut at the end of the buffer.
+ * @return OS_EOK on success, OS_EINVALPARAMS if the range starts outside of the
+ *         buffer or is empty, or a handle, allocation, or commit error.
  */
 KERNELAPI oserr_t KERNELABI
 SHMCommit(
@@ -173,23 +187,36 @@ SHMCommit(
     _In_ size_t length);
 
 /**
- * Retrieves a scatter gather list of physical memory blocks for the given region.
- * @param handle
- * @param sgCountOut
- * @param sgOut
- * @return Status of the operation
+ * @brief Queries the physical scatter-gather extents of an SHM buffer or view.
+ *
+ * Pass sgOut as NULL to count the number of entries needed in *sgCountOut.
+ * When sgOut is non-NULL, *sgCountOut provides the array capacity on entry and
+ * receives the number of entries written on return.
+ *
+ * @param handle     Handle of the SHM buffer or view.
+ * @param sgCountOut Entry count capacity on input (when sgOut is non-NULL) and
+ *                   entry count written or required on output.
+ * @param sgOut      Optional output array for scatter-gather entries, or NULL
+ *                   to query only the entry count.
+ * @return OS_EOK on success, OS_EINVALPARAMS for invalid arguments, or a
+ *         handle lookup error.
  */
 KERNELAPI oserr_t KERNELABI
 SHMBuildSG(
-    _In_  uuid_t   handle,
-    _Out_ int*     sgCountOut,
-    _Out_ SHMSG_t* sgOut);
+    _In_      uuid_t   handle,
+    _InOut_   int*     sgCountOut,
+    _Out_Opt_ SHMSG_t* sgOut);
 
 /**
- * Retrieves the kernel memory mapping for a given memory region handle.
- * @param handle    The handle of the memory region
- * @param bufferOut A pointer to the buffer will be set if successful.
- * @return          The status of the operation.
+ * @brief Returns the kernel virtual mapping address of an ordinary SHM buffer.
+ *
+ * Only ordinary SHM handles with a kernel mapping (such as IPC or async buffers)
+ * return a non-NULL pointer. Restricted SHM views are rejected.
+ *
+ * @param handle    Handle of an ordinary SHM buffer granted to the caller.
+ * @param bufferOut Receives the kernel mapping pointer on success.
+ * @return OS_EOK on success, OS_EINVALPARAMS if bufferOut is NULL,
+ *         OS_ENOTSUPPORTED for a restricted view, or OS_ENOENT if not found.
  */
 KERNELAPI oserr_t KERNELABI
 SHMKernelMapping(
@@ -207,7 +234,7 @@ SHMKernelMapping(
 KERNELAPI oserr_t KERNELABI
 SHMAcquireIPCBufferReference(
     _In_  uuid_t  handleID,
-    _Out_ void** bufferOut);
+    _Out_ void**  bufferOut);
 
 /**
  * @brief Validate a caller-granted SHM_ASYNC buffer and add one global reference.
@@ -236,6 +263,6 @@ SHMAcquireAsyncBufferReference(
 KERNELAPI oserr_t KERNELABI
 SHMAcquireGlobalIPCBuffer(
     _In_  uuid_t  globalHandleID,
-    _Out_ void** bufferOut);
+    _Out_ void**  bufferOut);
 
 #endif //!__SHM_H__

@@ -82,18 +82,19 @@ __CheckActiveGeneration(
 // a recovery conflicts, or OS_EOVERFLOW if the reader count has no room left.
 static oserr_t
 __CheckAccessAllowedLocked(
-    _In_ const SHMRegionUsage_t* region,
-    _In_ bool                    write)
+    _In_ const SHMRegionUsage_t*  region,
+    _In_ enum SHMRegionAccessMode mode)
 {
     if (region->Faults != 0) {
         return OS_EDEVFAULT;
     }
 
-    if (region->Writer || region->Recovering || (write && region->Readers != 0)) {
+    if (region->Exclusive != SHMRegionExclusiveNone ||
+        (mode == SHMRegionAccessWrite && region->Readers != 0)) {
         return OS_EBUSY;
     }
 
-    if (!write && region->Readers == UINT_MAX) {
+    if (mode == SHMRegionAccessRead && region->Readers == UINT_MAX) {
         return OS_EOVERFLOW;
     }
     return OS_EOK;
@@ -101,10 +102,10 @@ __CheckAccessAllowedLocked(
 
 oserr_t
 SHMRegionUsageBegin(
-    _In_    SHMRegionUsage_t*  region,
-    _InOut_ SHMRegionAccess_t* access,
-    _In_    unsigned int       generation,
-    _In_    bool               write)
+    _In_    SHMRegionUsage_t*        region,
+    _InOut_ SHMRegionAccess_t*       access,
+    _In_    unsigned int             generation,
+    _In_    enum SHMRegionAccessMode mode)
 {
     oserr_t status = __CheckNextGeneration(access, generation);
 
@@ -118,17 +119,17 @@ SHMRegionUsageBegin(
     }
 
     SpinlockAcquireIrq(&region->Lock);
-    status = __CheckAccessAllowedLocked(region, write);
+    status = __CheckAccessAllowedLocked(region, mode);
     if (status == OS_EOK) {
-        if (write) {
-            region->Writer = true;
+        if (mode == SHMRegionAccessWrite) {
+            region->Exclusive = SHMRegionExclusiveWriter;
         } else {
             region->Readers++;
         }
 
         access->Region = region;
         access->Generation = generation;
-        access->Write = write;
+        access->Mode = mode;
         access->State = SHMRegionAccessLive;
         // Order token publication before any caller reads or writes the region.
         dma_mb();
@@ -151,9 +152,9 @@ __RemoveLiveAccessLocked(
     _In_ SHMRegionUsage_t*  region,
     _In_ SHMRegionAccess_t* access)
 {
-    if (access->Write) {
-        assert(region->Writer);
-        region->Writer = false;
+    if (access->Mode == SHMRegionAccessWrite) {
+        assert(region->Exclusive == SHMRegionExclusiveWriter);
+        region->Exclusive = SHMRegionExclusiveNone;
     } else {
         assert(region->Readers != 0);
         region->Readers--;
@@ -190,7 +191,36 @@ SHMRegionUsageEnd(
     // carrying this generation fail with OS_ENOENT.
     access->State = SHMRegionAccessIdle;
     access->Region = NULL;
-    access->Write = false;
+    access->Mode = SHMRegionAccessRead;
+    SpinlockReleaseIrq(&region->Lock);
+    return OS_EOK;
+}
+
+oserr_t
+SHMRegionUsageRollback(
+    _InOut_ SHMRegionAccess_t* access,
+    _In_    unsigned int       generation)
+{
+    SHMRegionUsage_t* region;
+    oserr_t           status;
+
+    status = __CheckActiveGeneration(access, generation);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (access->State != SHMRegionAccessLive) {
+        return OS_EINVALPARAMS;
+    }
+
+    region = access->Region;
+    SpinlockAcquireIrq(&region->Lock);
+    dma_mb();
+    __RemoveLiveAccessLocked(region, access);
+    access->State = SHMRegionAccessIdle;
+    access->Region = NULL;
+    access->Mode = SHMRegionAccessRead;
+    access->Generation = generation - 1;
     SpinlockReleaseIrq(&region->Lock);
     return OS_EOK;
 }
@@ -288,7 +318,8 @@ SHMRegionUsageClearFault(
     assert(region->Faults != 0);
     // Keep at least one fault mark while stopped tokens or cache recovery are
     // still pending so new Begin calls cannot enter the region prematurely.
-    if (region->Faults == 1 && (region->Stopped != 0 || region->Recovering)) {
+    if (region->Faults == 1 &&
+        (region->Stopped != 0 || region->Exclusive == SHMRegionExclusiveRecovering)) {
         status = OS_EBUSY;
     } else {
         region->Faults--;
@@ -316,10 +347,10 @@ SHMRegionUsageBeginRecovery(
     // recovery because their hardware can no longer touch RAM.
     if (region->Faults == 0) {
         status = OS_EINVALPARAMS;
-    } else if (region->Writer || region->Readers != 0 || region->Recovering) {
+    } else if (region->Exclusive != SHMRegionExclusiveNone || region->Readers != 0) {
         status = OS_EBUSY;
     } else {
-        region->Recovering = true;
+        region->Exclusive = SHMRegionExclusiveRecovering;
     }
     SpinlockReleaseIrq(&region->Lock);
 
@@ -337,10 +368,10 @@ SHMRegionUsageEndRecovery(
     _In_ SHMRegionUsage_t* region)
 {
     SpinlockAcquireIrq(&region->Lock);
-    assert(region->Recovering && region->Faults != 0);
+    assert(region->Exclusive == SHMRegionExclusiveRecovering && region->Faults != 0);
     // Order cache invalidation/flushing before marking recovery complete.
     dma_mb();
-    region->Recovering = false;
+    region->Exclusive = SHMRegionExclusiveNone;
     SpinlockReleaseIrq(&region->Lock);
     TRACE("SHMRegionUsageEndRecovery: recovery finished on region %p", (void*)region);
 }

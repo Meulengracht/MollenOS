@@ -21,6 +21,10 @@
  * - Copying between kernel memory and userspace memory. The user range and
  *   every page in it are checked before anything is copied. The code sync that
  *   a program asks for checks its range in the same way.
+ * - The page tables decide which pages can be copied. They hold the state of
+ *   every mapped page, whichever mapping it belongs to, so a buffer can start in
+ *   one mapping and end in the next. The allocation records of the process are
+ *   not looked at.
  */
 
 #include <arch/mmu.h>
@@ -74,12 +78,10 @@ MemorySpaceIsUserRange(
 
 static oserr_t
 __ValidateUserCopyPages(
-    _In_ MemorySpace_t*       space,
-    _In_ struct MSAllocation* allocation,
-    _In_ uintptr_t            pageAddress,
-    _In_ size_t               firstPageIndex,
-    _In_ size_t               pageCount,
-    _In_ bool                 toUser)
+    _In_ MemorySpace_t* space,
+    _In_ uintptr_t      pageAddress,
+    _In_ size_t         pageCount,
+    _In_ bool           toUser)
 {
     size_t       pageSize = GetMemorySpacePageSize();
     size_t       index;
@@ -87,13 +89,6 @@ __ValidateUserCopyPages(
     oserr_t      status;
 
     for (index = 0; index < pageCount; index++) {
-        // A set bit in the allocation bitmap means the page has been freed, so
-        // it must not be copied.
-        if (allocation != NULL && bitmap_bits_set(&allocation->Pages,
-                (int)(firstPageIndex + index), 1)) {
-            return OS_EINVALPARAMS;
-        }
-
         attributes = 0;
         status = GetMemorySpaceAttributes(
                 space,
@@ -110,7 +105,8 @@ __ValidateUserCopyPages(
         }
 
         // Only committed userspace RAM can be copied. Guard pages and device
-        // memory are rejected.
+        // memory are rejected, and so is a page that is not mapped, as it has
+        // none of these attributes.
         if ((attributes & (MAPPING_USERSPACE | MAPPING_COMMIT)) != (MAPPING_USERSPACE | MAPPING_COMMIT) ||
             (attributes & (MAPPING_TRAPPAGE | MAPPING_DEVICE))) {
             return OS_EINVALPARAMS;
@@ -124,24 +120,13 @@ __ValidateUserCopyPages(
     return OS_EOK;
 }
 
-// Gives back what __BeginUserAccess took.
-static void
-__EndUserAccess(
-    _In_ struct MSContext*    context,
-    _In_ struct MSAllocation* allocation)
-{
-    if (allocation != NULL) {
-        MSAllocationRelease(context, allocation);
-    }
-    MutexUnlock(&context->UserCopyLock);
-}
-
 /**
  * @brief Locks the mappings of the current process and checks a user range.
  *
- * On success the range stays mapped, with the same permissions, until the
- * caller passes the returned values to __EndUserAccess. On failure nothing is
- * held.
+ * On success UserCopyLock of the returned context is held. The caller must keep
+ * it until the last access to the range is done, and then unlock it. The lock is
+ * the only thing that keeps the checked pages mapped with the same permissions.
+ * On failure nothing is held.
  *
  * @param space Current memory space.
  * @param address First byte of the user range.
@@ -149,28 +134,23 @@ __EndUserAccess(
  * @param toUser Whether the range will be written, which read-only pages refuse.
  * @param wait Whether to wait for the lock. Callers that must not block pass false.
  * @param contextOut Receives the locked context.
- * @param allocationOut Receives the referenced allocation, or NULL if the range
- *                      is not tracked by one.
  * @return OS_EOK, OS_EBUSY if the lock is taken and wait is false,
  *         OS_EINVALPARAMS for an invalid range, or a page lookup error.
  */
 static oserr_t
 __BeginUserAccess(
-    _In_  MemorySpace_t*        space,
-    _In_  uintptr_t             address,
-    _In_  size_t                length,
-    _In_  bool                  toUser,
-    _In_  bool                  wait,
-    _Out_ struct MSContext**    contextOut,
-    _Out_ struct MSAllocation** allocationOut)
+    _In_  MemorySpace_t*     space,
+    _In_  uintptr_t          address,
+    _In_  size_t             length,
+    _In_  bool               toUser,
+    _In_  bool               wait,
+    _Out_ struct MSContext** contextOut)
 {
-    struct MSContext*    context = __MSContextGet(space);
-    struct MSAllocation* allocation;
-    size_t               pageSize = GetMemorySpacePageSize();
-    size_t               offset = address % pageSize;
-    size_t               allocationOffset;
-    size_t               pageCount;
-    oserr_t              status = OS_EINVALPARAMS;
+    struct MSContext* context = __MSContextGet(space);
+    size_t            pageSize = GetMemorySpacePageSize();
+    size_t            offset = address % pageSize;
+    size_t            pageCount;
+    oserr_t           status;
 
     if (context == NULL || length - 1 > UINTPTR_MAX - address) {
         return OS_EINVALPARAMS;
@@ -180,58 +160,28 @@ __BeginUserAccess(
         return OS_EINVALPARAMS;
     }
 
-    // All map, unmap and protection changes in this group take this lock as
-    // well. We hold it until the last user access is done, which also covers
-    // thread pages that are not tracked by an allocation. Callers that must not
-    // block (interrupt handlers) only try the lock once.
+    // Every change of a user page table entry of this process takes this lock:
+    // map, clone, commit, unmap and protection changes. So a page that passes
+    // the check below stays as it is while we hold the lock, and no thread can
+    // free it during the copy. Callers that must not block (interrupt handlers)
+    // only try the lock once.
     if (wait) {
         MutexLock(&context->UserCopyLock);
     } else if (MutexTryLock(&context->UserCopyLock) != OS_EOK) {
         return OS_EBUSY;
     }
-    
-    allocation = MSAllocationAcquire(context, address);
-    if (allocation != NULL) {
-        if (!(allocation->Flags & MAPPING_USERSPACE) || address < allocation->Address) {
-            goto error;
-        }
-        
-        allocationOffset = address - allocation->Address;
-        if (allocationOffset >= allocation->Length) {
-            goto error;
-        }
-
-        if (length > allocation->Length - allocationOffset) {
-            goto error;
-        }
-    }
 
     // The last byte was checked above, so length - 1 + offset cannot overflow.
     // We do not round the length up, as that could go past UINTPTR_MAX.
     pageCount = (length - 1 + offset) / pageSize + 1;
-    if (pageCount > INT32_MAX) {
-        goto error;
-    }
-
-    status = __ValidateUserCopyPages(
-        space,
-        allocation,
-        address - offset,
-        allocation != NULL ? (address - offset - allocation->Address) / pageSize : 0,
-        pageCount,
-        toUser
-    );
+    status = __ValidateUserCopyPages(space, address - offset, pageCount, toUser);
     if (status != OS_EOK) {
-        goto error;
+        MutexUnlock(&context->UserCopyLock);
+        return status;
     }
 
     *contextOut = context;
-    *allocationOut = allocation;
     return OS_EOK;
-
-error:
-    __EndUserAccess(context, allocation);
-    return status;
 }
 
 static oserr_t
@@ -242,10 +192,9 @@ __CopyUser(
     _In_  bool        toUser,
     _In_  bool        wait)
 {
-    struct MSContext*    context;
-    struct MSAllocation* allocation;
-    uintptr_t            address = (uintptr_t)(toUser ? destination : source);
-    oserr_t              status;
+    struct MSContext* context;
+    uintptr_t         address = (uintptr_t)(toUser ? destination : source);
+    oserr_t           status;
 
     if (destination == NULL || source == NULL || length == 0) {
         return OS_EINVALPARAMS;
@@ -257,8 +206,7 @@ __CopyUser(
         length,
         toUser,
         wait,
-        &context,
-        &allocation
+        &context
     );
     if (status != OS_EOK) {
         return status;
@@ -272,7 +220,7 @@ __CopyUser(
     } else {
         ArchCopyFromUser(destination, source, length);
     }
-    __EndUserAccess(context, allocation);
+    MutexUnlock(&context->UserCopyLock);
     return OS_EOK;
 }
 
@@ -314,12 +262,11 @@ MemorySpaceSyncUserCode(
     _In_ const void* userBuffer,
     _In_ size_t      length)
 {
-    MemorySpace_t*       space = GetCurrentMemorySpace();
-    struct MSContext*    context;
-    struct MSAllocation* allocation;
-    bool                 toUser = false;
-    bool                 wait = true;
-    oserr_t              status;
+    MemorySpace_t*    space = GetCurrentMemorySpace();
+    struct MSContext* context;
+    bool              toUser = false;
+    bool              wait = true;
+    oserr_t           status;
 
     if (userBuffer == NULL || length == 0) {
         return OS_EINVALPARAMS;
@@ -331,14 +278,13 @@ MemorySpaceSyncUserCode(
         length,
         toUser,
         wait,
-        &context,
-        &allocation
+        &context
     );
     if (status != OS_EOK) {
         return status;
     }
 
     ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);
-    __EndUserAccess(context, allocation);
+    MutexUnlock(&context->UserCopyLock);
     return OS_EOK;
 }

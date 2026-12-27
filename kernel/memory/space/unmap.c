@@ -19,8 +19,13 @@
 #include <debug.h>
 #include <heap.h>
 #include <machine.h>
+#include <utils/range.h>
 #include "private.h"
-#include "../shm/range.h"
+
+// The most pages that __ClearPhysicalPages clears in one step. This bounds its
+// list of physical addresses to 32 KiB with 8 byte addresses. A list for a whole
+// range could be larger than the largest allocation that kmalloc supports.
+#define __CLEAR_BATCH_PAGES 4096
 
 static oserr_t
 __ClearPhysicalPages(
@@ -29,38 +34,59 @@ __ClearPhysicalPages(
     _In_ size_t         size)
 {
     paddr_t* addresses;
-    oserr_t  oserr;
-    int      pageCount;
-    int      pagesCleared = 0;
-    int      pagesFreed = 0;
+    oserr_t  oserr = OS_EOK;
+    size_t   pageSize = GetMemorySpacePageSize();
+    size_t   batchSize;
+    int      pagesLeft;
+    int      batchPages;
+    int      pagesCleared;
+    int      pagesFreed;
     TRACE("__ClearPhysicalPages(memorySpace=0x%" PRIxIN ", address=0x%" PRIxIN ", size=0x%" PRIxIN ")",
           memorySpace, address, size);
 
-    // Allocate the buffer for physical page addresses.
-    pageCount = DIVUP(size, GetMemorySpacePageSize());
-    addresses = kmalloc(sizeof(paddr_t) * pageCount);
+    pagesLeft = DIVUP(size, pageSize);
+    batchPages = pagesLeft;
+    if (batchPages > __CLEAR_BATCH_PAGES) {
+        batchPages = __CLEAR_BATCH_PAGES;
+    }
+
+    // Allocate the buffer for physical page addresses. Every batch uses it.
+    addresses = kmalloc(sizeof(paddr_t) * batchPages);
     if (!addresses) {
         oserr = OS_EOOM;
         goto exit;
     }
 
-    // Clear page table entries before freeing the physical pages.
-    oserr = ArchMmuClearVirtualPages(
-            memorySpace,
-            address,
-            pageCount,
-            &addresses[0],
-            &pagesFreed,
-            &pagesCleared
-    );
-    if (pagesCleared) {
-        // Flush stale translations on all CPUs before these pages are reused.
-        MSSync(memorySpace, address, size);
-        
-        // Free the physical pages.
-        if (pagesFreed) {
-            FreePhysicalMemory(pagesFreed, &addresses[0]);
+    // An error ends the loop. Later batches are left as they are.
+    while (pagesLeft > 0 && oserr == OS_EOK) {
+        // The last batch can be shorter than the others.
+        if (batchPages > pagesLeft) {
+            batchPages = pagesLeft;
         }
+        batchSize = (size_t)batchPages * pageSize;
+        pagesCleared = 0;
+        pagesFreed = 0;
+
+        // Clear page table entries before freeing the physical pages.
+        oserr = ArchMmuClearVirtualPages(
+                memorySpace,
+                address,
+                batchPages,
+                &addresses[0],
+                &pagesFreed,
+                &pagesCleared
+        );
+        if (pagesCleared) {
+            // Flush stale translations on all CPUs before these pages are reused.
+            MSSync(memorySpace, address, batchSize);
+
+            // Free the physical pages.
+            if (pagesFreed) {
+                FreePhysicalMemory(pagesFreed, &addresses[0]);
+            }
+        }
+        address += batchSize;
+        pagesLeft -= batchPages;
     }
     kfree(addresses);
 
@@ -160,7 +186,7 @@ MSUnmap(
         }
 
         length = DIVUP(length, pageSize) * pageSize;
-        if (!__SHMRangeContains(restricted->Address, restricted->Length, address, length)) {
+        if (!RangeContains(restricted->Address, restricted->Length, address, length)) {
             return OS_EINVALPARAMS;
         }
 
@@ -191,12 +217,9 @@ MSUnmap(
     if (allocation != NULL) {
         startAddress = allocation->Address;
         if (allocation->Flags & MAPPING_XHWSYNC) {
-            // Read this now, as the free below can delete the record. The
-            // caller's length can go past the end of the allocation.
-            codeLength = allocation->Address + allocation->Length - address;
-            if (codeLength > length) {
-                codeLength = length;
-            }
+            // Read the flag now, as the free below can delete the record. The
+            // free refuses a range that goes past the end of the allocation.
+            codeLength = length;
         }
         oserr = MSAllocationFree(
             context,
@@ -248,7 +271,7 @@ MSUnmap(
     }
 
     // On a complete free, use the allocation's start address to release
-    // the full virtual region.
+    // the full virtual region. For a stack this includes the guard page.
     if (context != NULL && DynamicMemoryPoolContains(&context->Heap, startAddress)) {
         DynamicMemoryPoolFree(&context->Heap, startAddress);
     } else if (StaticMemoryPoolContains(&GetMachine()->GlobalAccessMemory, startAddress)) {

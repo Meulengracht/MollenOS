@@ -28,6 +28,7 @@
 #include <handles/global.h>
 #include <heap.h>
 #include <string.h>
+#include <utils/range.h>
 #include "private.h"
 
 /** Bounds and usage of one region, shared by all sessions on it. */
@@ -76,7 +77,7 @@ __ValidateRegionRanges(
             return OS_EINVALPARAMS;
         }
 
-        if (!__SHMRangeContains(0, buffer->Length, ranges[i].Offset, ranges[i].Length)) {
+        if (!RangeContains(0, buffer->Length, ranges[i].Offset, ranges[i].Length)) {
             WARNING("__ValidateRegionRanges: range %u lies outside the allocation", i);
             return OS_EINVALPARAMS;
         }
@@ -114,12 +115,12 @@ __CreateRegionTable(
 
 oserr_t
 SHMRegionDescribeRange(
-    _In_  struct SHMBuffer*    buffer,
-    _In_  size_t              offset,
-    _In_  size_t              length,
-    _Out_ SHMRegionBinding_t* bindings,
-    _In_  unsigned int        capacity,
-    _Out_ unsigned int*       countOut)
+    _In_      struct SHMBuffer*   buffer,
+    _In_      size_t              offset,
+    _In_      size_t              length,
+    _Out_Opt_ SHMRegionBinding_t* bindings,
+    _In_      unsigned int        capacity,
+    _Out_     unsigned int*       countOut)
 {
     struct SHMRegionTable* table;
     unsigned int          first;
@@ -260,7 +261,7 @@ SHMRegionRegister(
     }
 
 exit:
-    ReleaseGlobalHandle(source.GlobalHandleID);
+    ReleaseGlobalHandleChecked(source.GlobalHandleID, __func__);
     return status;
 }
 
@@ -287,7 +288,7 @@ __FindRegionEntry(
     }
 
     entry = &table->Entries[region];
-    if (!__SHMRangeContains(source->Offset, source->Length, entry->Range.Offset, entry->Range.Length)) {
+    if (!RangeContains(source->Offset, source->Length, entry->Range.Offset, entry->Range.Length)) {
         return OS_EPERMISSIONS;
     }
     *entryOut = entry;
@@ -357,7 +358,7 @@ SHMRegionCpuCreate(
     return OS_EOK;
 
 error:
-    ReleaseGlobalHandle(source.GlobalHandleID);
+    ReleaseGlobalHandleChecked(source.GlobalHandleID, __func__);
     return status;
 }
 
@@ -388,7 +389,7 @@ SHMRegionCpuBegin(
         &session->Region->Usage,
         &session->Tokens[slot],
         generation,
-        access == SHMCpuAccessWrite
+        access == SHMCpuAccessWrite ? SHMRegionAccessWrite : SHMRegionAccessRead
     );
 }
 
@@ -433,7 +434,7 @@ SHMRegionCpuDestroy(
     }
 
     *session = NULL;
-    ReleaseGlobalHandle(released->ReferenceID);
+    ReleaseGlobalHandleChecked(released->ReferenceID, __func__);
     kfree(released);
     return OS_EOK;
 }

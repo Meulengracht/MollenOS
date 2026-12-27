@@ -21,52 +21,16 @@
 
 #include <assert.h>
 #include <debug.h>
-#include "attachment_private.h"
-#include "private.h"
 
-// Hold unit->Lock. Check that the unit is healthy before and after asking the
-// backend to reserve hardware IDs. If the unit fails during preparation after
-// the backend returned a record, domain->Connection stays set so the caller
-// still cleans it up with DMAConnectionDestroy.
-static oserr_t
-__ReserveHardwareIDsLocked(
-    _In_ DMATranslatedDomain_t* domain)
-{
-    DMAIOMMUUnit_t* unit = domain->Unit;
-    oserr_t         status;
-
-    status = DMAAddressSpaceCheck(domain->ConnectionSpace);
-    if (status != OS_EOK) {
-        WARNING("__ReserveHardwareIDsLocked: unit of host %u has failed: %u", domain->Host, status);
-        return status;
-    }
-
-    status = unit->Ops.PrepareHardwareIDs(
-        domain->ConnectionSpace->Translated.BackendSpace,
-        domain->HardwareIDs,
-        domain->HardwareIDCount,
-        &domain->Connection
-    );
-    if (status != OS_EOK) {
-        ERROR("__ReserveHardwareIDsLocked: hardware ID preparation for host %u failed: %u", domain->Host, status);
-        return status;
-    }
-    assert(domain->Connection != NULL);
-
-    status = DMAAddressSpaceCheck(domain->ConnectionSpace);
-    if (status != OS_EOK) {
-        WARNING("__ReserveHardwareIDsLocked: unit of host %u failed during preparation: %u", domain->Host, status);
-    }
-    return status;
-}
+#include "domain_internal.h"
+#include "recovery_internal.h"
 
 oserr_t
 DMAConnectionPrepare(
     _In_ DMATranslatedDomain_t* domain)
 {
-    struct DMAAddressSpace* space = domain->AddressSpace;
-    DMAIOMMUUnit_t*         unit = domain->Unit;
-    oserr_t                 status;
+    DMAAddressSpace_t* space = domain->AddressSpace;
+    oserr_t            status;
 
     // Take an independent reference on the address space before calling the
     // backend. The connection holds this reference until disconnect completes,
@@ -81,9 +45,12 @@ DMAConnectionPrepare(
     domain->ConnectionSpace = space;
     domain->ConnectionState = DMAConnectionPrepared;
 
-    MutexLock(&unit->Lock);
-    status = __ReserveHardwareIDsLocked(domain);
-    MutexUnlock(&unit->Lock);
+    status = DMATranslatedSpacePrepareHardwareIDs(
+        domain->ConnectionSpace,
+        domain->HardwareIDs,
+        domain->HardwareIDCount,
+        &domain->Connection
+    );
 
     if (domain->Connection == NULL) {
         DMAAddressSpaceRelease(&domain->ConnectionSpace);
@@ -145,43 +112,6 @@ __BeginConnectLocked(
     return OS_EOK;
 }
 
-// Program the hardware routes under unit->Lock, without holding manager locks
-// so manager close cannot stall on hardware waits. Any failure leaves the state
-// at Connecting so Destroy will still disconnect partially programmed routes.
-static oserr_t
-__ConnectHardwareIDs(
-    _In_ DMATranslatedDomain_t* domain)
-{
-    DMAIOMMUUnit_t* unit = domain->Unit;
-    oserr_t         status;
-
-    MutexLock(&unit->Lock);
-    status = DMAAddressSpaceCheck(domain->ConnectionSpace);
-    if (status != OS_EOK) {
-        WARNING("__ConnectHardwareIDs: unit of host %u has failed: %u", domain->Host, status);
-        goto unlock;
-    }
-
-    status = unit->Ops.ConnectHardwareIDs(
-        domain->ConnectionSpace->Translated.BackendSpace,
-        domain->Connection,
-        unit->Config.CompletionTimeoutNs
-    );
-    if (status != OS_EOK) {
-        ERROR("__ConnectHardwareIDs: host %u connection failed: %u", domain->Host, status);
-        goto unlock;
-    }
-
-    status = DMAAddressSpaceCheck(domain->ConnectionSpace);
-    if (status != OS_EOK) {
-        WARNING("__ConnectHardwareIDs: unit of host %u failed during connect: %u", domain->Host, status);
-    }
-
-unlock:
-    MutexUnlock(&unit->Lock);
-    return status;
-}
-
 // Mark the domain Connected only if the manager, domain, and unit stayed
 // healthy while the backend call ran outside manager locks. If anything closed
 // or failed in the meantime, ConnectionState stays at Connecting so Destroy
@@ -231,8 +161,8 @@ DMATranslatedDomainConnect(
     // Flow:
     // 1. Under UpdateLock and Lock, verify the domain can connect and move it
     //    to Connecting. UpdateLock blocks concurrent attachment preparation.
-    // 2. Drop both manager locks and call the backend under unit->Lock, so
-    //    closing the manager never waits on hardware timeouts.
+    // 2. Drop both manager locks and call the space helper (which takes
+    //    unit->Lock), so closing the manager never waits on hardware timeouts.
     // 3. Re-acquire the manager locks and mark the domain Connected if nothing
     //    closed or failed during step 2.
     // 4. Scan the manager's domains and block recovery groups on any failed unit,
@@ -244,8 +174,11 @@ DMATranslatedDomainConnect(
     MutexUnlock(&manager->UpdateLock);
 
     if (status == OS_EOK && started) {
-        status = __ConnectHardwareIDs(domain);
-        if (status == OS_EOK) {
+        status = DMATranslatedSpaceConnectHardwareIDs(domain->ConnectionSpace, domain->Connection);
+        if (status != OS_EOK) {
+            ERROR("DMATranslatedDomainConnect: host %u hardware ID connect failed: %u",
+                  domain->Host, status);
+        } else {
             status = __FinishConnect(domain);
         }
     }
@@ -258,77 +191,47 @@ DMATranslatedDomainConnect(
     return status;
 }
 
-// Hold unit->Lock. Disconnect hardware IDs and verify the unit stayed healthy
-// afterward. A failed unit cannot prove that cached routes or in-flight table
-// lookups have stopped, so we leave the connection intact.
-static oserr_t
-__DisconnectHardwareIDsLocked(
-    _In_ DMATranslatedDomain_t* domain)
-{
-    DMAIOMMUUnit_t* unit = domain->Unit;
-    oserr_t         status;
-
-    status = DMAAddressSpaceCheck(domain->ConnectionSpace);
-    if (status != OS_EOK) {
-        WARNING("__DisconnectHardwareIDsLocked: failed unit preserves host %u hardware ID state: %u",
-                domain->Host, status);
-        return status;
-    }
-
-    domain->ConnectionState = DMAConnectionDisconnecting;
-    status = unit->Ops.DisconnectHardwareIDs(
-        domain->ConnectionSpace->Translated.BackendSpace,
-        domain->Connection,
-        unit->Config.CompletionTimeoutNs
-    );
-    if (status != OS_EOK) {
-        ERROR("__DisconnectHardwareIDsLocked: host %u disconnect failed: %u", domain->Host, status);
-        return status;
-    }
-
-    status = DMAAddressSpaceCheck(domain->ConnectionSpace);
-    if (status != OS_EOK) {
-        WARNING("__DisconnectHardwareIDsLocked: unit of host %u failed during disconnect: %u",
-                domain->Host, status);
-    }
-    return status;
-}
-
 oserr_t
 DMAConnectionDestroy(
     _In_ DMATranslatedDomain_t* domain)
 {
-    DMAIOMMUUnit_t* unit = domain->Unit;
-    oserr_t         status;
+    enum DMAIOMMUDisconnectMode   mode;
+    enum DMAIOMMUOperationOutcome outcome = DMAIOMMUOperationNotStarted;
+    oserr_t                       status;
 
     if (domain->Connection == NULL) {
         assert(domain->ConnectionSpace == NULL);
         return OS_EOK;
     }
 
-    MutexLock(&unit->Lock);
+    // Hardware routes may already exist (Connecting, Connected, or an earlier
+    // incomplete Disconnecting). A Prepared or already Disconnected connection
+    // only needs software cleanup.
     if (domain->ConnectionState != DMAConnectionPrepared &&
         domain->ConnectionState != DMAConnectionDisconnected) {
-        // Hardware routes may already exist (Connecting, Connected, or an
-        // earlier incomplete Disconnecting). Disconnect them before freeing
-        // any tracking records.
-        status = __DisconnectHardwareIDsLocked(domain);
-        if (status != OS_EOK) {
-            MutexUnlock(&unit->Lock);
-            return status;
-        }
+        mode = DMAIOMMUDisconnectRequired;
+    } else {
+        mode = DMAIOMMUDisconnectSkip;
     }
 
-    // Either preparation never touched hardware (safe even on a failed unit),
-    // or disconnect just proved every hardware ID is unreachable. Free the
-    // backend record and clear Connection under unit->Lock so a later retry
-    // cannot repeat cleanup, then drop ConnectionSpace outside unit->Lock
-    // because releasing the last space reference acquires unit->Lock.
-    domain->ConnectionState = DMAConnectionDisconnected;
-    unit->Ops.DestroyHardwareIDs(domain->ConnectionSpace->Translated.BackendSpace, domain->Connection);
-    domain->Connection = NULL;
-    MutexUnlock(&unit->Lock);
+    status = DMATranslatedSpaceDestroyHardwareIDs(
+        domain->ConnectionSpace,
+        &domain->Connection,
+        mode,
+        &outcome
+    );
+    if (outcome == DMAIOMMUOperationCompleted) {
+        domain->ConnectionState = DMAConnectionDisconnected;
+    } else if (outcome == DMAIOMMUOperationAttempted) {
+        domain->ConnectionState = DMAConnectionDisconnecting;
+    }
+    if (status != OS_EOK) {
+        ERROR("DMAConnectionDestroy: host %u hardware ID cleanup failed: %u", domain->Host, status);
+        return status;
+    }
 
+    // Drop ConnectionSpace outside unit->Lock because releasing the last space
+    // reference acquires unit->Lock.
     DMAAddressSpaceRelease(&domain->ConnectionSpace);
     TRACE("DMAConnectionDestroy: host %u hardware IDs released", domain->Host);
     return OS_EOK;

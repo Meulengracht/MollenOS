@@ -13,6 +13,10 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Attachment event queue for a DMA manager. Queues and merges event flags
+ * under manager->Lock, snapshots events for user-space reads, clears only
+ * entries whose sequence numbers match, and signals handle-set watchers.
  */
 
 #include <assert.h>
@@ -20,7 +24,8 @@
 #include <handles/set.h>
 #include <ioset.h>
 
-#include "attachment_private.h"
+#include "manager_internal.h"
+#include "recovery_internal.h"
 
 void
 DMAManagerNotifyEvents(
@@ -54,7 +59,7 @@ DMAAttachmentQueueEventLocked(
         return;
     }
 
-    if (eventState->Queued) {
+    if (eventState->QueueState == DMAAttachmentEventQueued) {
         // Queued events must be read and cleared before changing groups or
         // starting a new stop cycle.
         assert(eventState->Value.Generation == generation);
@@ -75,7 +80,7 @@ DMAAttachmentQueueEventLocked(
             .StopEpoch = stopRound,
             .Reasons = reasons
         };
-        eventState->Queued = true;
+        eventState->QueueState = DMAAttachmentEventQueued;
         list_append(&manager->PendingEvents, &eventState->Link);
     }
 
@@ -198,7 +203,7 @@ DMAManagerFinishEvents(
             }
 
             list_remove(&manager->PendingEvents, &eventState->Link);
-            eventState->Queued = false;
+            eventState->QueueState = DMAAttachmentEventIdle;
         }
     }
 

@@ -209,3 +209,23 @@ ArchIommuResolveDeviceTree(
     TRACE("ArchIommuResolveDeviceTree: phandle 0x%x has no Device Tree IOMMU in this build", phandle);
     return OS_ENOTSUPPORTED;
 }
+
+oserr_t
+ArchIommuGetReservedMemory(
+    _In_  const OSDmaRequester_t*       requester,
+    _Out_ struct DMAIOMMUReservedRange* ranges,
+    _In_  uint32_t                      capacity,
+    _Out_ uint32_t*                     countOut)
+{
+    if (requester == NULL || ranges == NULL || countOut == NULL) {
+        ERROR("ArchIommuGetReservedMemory: missing requester, ranges or count output");
+        return OS_EINVALPARAMS;
+    }
+
+    // The IORT names such memory in RMR nodes. A unit with an RMR node for one
+    // of its stream IDs is not started (smmu/units.c), so no requester of a
+    // started unit has any. Builds without VALI_ARM64_SMMU start no unit.
+    (void)capacity;
+    *countOut = 0;
+    return OS_EOK;
+}

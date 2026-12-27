@@ -13,10 +13,14 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * System calls for registering SHM region layouts and managing CPU region
+ * access sessions.
  */
 
 #include <shm/region.h>
 #include <shm/record.h>
+#include <debug.h>
 #include <memoryspace.h>
 #include <heap.h>
 
@@ -45,6 +49,7 @@ __CleanupRegionSession(
 }
 
 static const SHMRecordOps_t g_regionSessionOps = {
+    .Kind = SHMRecordKindCpuRegionSession,
     .Release = __ReleaseRegionSession,
     .Cleanup = __CleanupRegionSession
 };
@@ -88,12 +93,13 @@ ScShmRegionSessionOpen(
     SHMRecord_t*                record;
     struct SHMRegionCpuSession* session;
     oserr_t                     status;
+    oserr_t                     cleanupStatus;
 
     status = SHMRecordCreate(&g_regionSessionOps, &record);
     if (status != OS_EOK) {
         return status;
     }
-    
+
     status = SHMRegionCpuCreate(
         shm,
         region,
@@ -104,21 +110,25 @@ ScShmRegionSessionOpen(
     if (status != OS_EOK) {
         goto error;
     }
-    
-    record->Object = session;
-    result.Handle = record->Handle;
+
+    SHMRecordAttachObject(record, session);
+    result.Handle = SHMRecordGetHandle(record);
     result.TokenCapacity = capacity;
-    
+
     status = MemorySpaceCopyToUser(userResult, &result, sizeof(result));
     if (status != OS_EOK) {
         goto error;
     }
 
-    atomic_store(&record->State, SHMRecordIdle);
+    SHMRecordPublish(record);
     return OS_EOK;
 
 error:
-    SHMRecordRelease(record);
+    cleanupStatus = SHMRecordCleanup(record);
+    if (cleanupStatus != OS_EOK) {
+        ERROR("ScShmRegionSessionOpen: SHMRecordCleanup resource %u failed: %u",
+              SHMRecordGetHandle(record), cleanupStatus);
+    }
     SHMRecordRemove(record);
     return status;
 }
@@ -138,7 +148,7 @@ ScShmRegionBeginCpu(
         return status;
     }
 
-    status = SHMRegionCpuBegin(record->Object, slot, generation, access);
+    status = SHMRegionCpuBegin(SHMRecordGetObject(record), slot, generation, access);
     SHMRecordEnd(record);
     return status;
 }
@@ -157,7 +167,7 @@ ScShmRegionEndCpu(
         return status;
     }
 
-    status = SHMRegionCpuEnd(record->Object, slot, generation);
+    status = SHMRegionCpuEnd(SHMRecordGetObject(record), slot, generation);
     SHMRecordEnd(record);
     return status;
 }

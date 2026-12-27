@@ -19,7 +19,6 @@
  * unit start to the iommu thread. That thread calls DMAIOMMUStartFinish
  * once every unit has been handled. Callers that need a started unit wait in
  * DMAIOMMUStartWait (<dma/iommu.h>).
- * See docs/iommu-patch-4b.md (B2, "The wait").
  */
 
 #ifndef __DMA_IOMMU_START_H__
@@ -39,7 +38,7 @@
  *         running yet. OS_EBUSY if unit start has already begun. Nothing
  *         changes on failure, and waiters keep returning OS_EOK at once.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUStartBegin(void);
 
 /**
@@ -53,7 +52,7 @@ DMAIOMMUStartBegin(void);
  *         from FutexWake if waking failed. Start counts as finished even then,
  *         and a waiter that was not woken sees it when its sleep ends.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUStartFinish(void);
 
 #endif //!__DMA_IOMMU_START_H__

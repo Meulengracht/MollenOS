@@ -15,16 +15,17 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Address settings of a translated DMA domain that a system call creates.
- * The kernel picks them, not the device manager (docs/iommu-patch-4b.md, B5).
+ * The kernel picks them, not the device manager.
  */
 
 #ifndef __DMA_DOMAIN_LAYOUT_H__
 #define __DMA_DOMAIN_LAYOUT_H__
 
+#include <dma/iommu/backend.h>
 #include <os/osdefs.h>
 #include <os/types/pci_window.h>
 
-#include "iova.h"
+#include "space/iova.h"
 
 // Device addresses are handed out in 4 KiB granules.
 #define DMA_DOMAIN_GRANULE 0x1000ULL
@@ -35,7 +36,9 @@
 #define DMA_DOMAIN_FIRST_ADDRESS 0x100000ULL
 
 // Most ranges a domain keeps out of use after overlapping ranges are merged.
-// A PCI root normally has two to four memory windows.
+// A PCI root normally has two to four memory windows, and an IOMMU unit adds at
+// most DMA_IOMMU_MAX_RESERVED_RANGES ranges of its own. Few devices have memory
+// that firmware keeps in use.
 #define DMA_DOMAIN_MAX_RESERVED 16U
 
 // Set in every requester group of a domain created by a system call. Device
@@ -74,25 +77,49 @@ typedef struct DMADomainLayout {
  * are merged. Port I/O windows are ignored. The same window may be passed more
  * than once, for example when two requesters sit below one root.
  *
- * @param id           Domain ID from DMAManagerAllocateDomainID. It must be
- *                     nonzero and must not have DMA_DOMAIN_REQUESTER_GROUP_BIT set.
- * @param addressLimit Lowest of the limits that apply: the one the device
- *                     manager asked for and the one of every route.
- * @param windows      Memory windows of the PCI roots, in bus addresses.
- * @param windowCount  Number of entries in windows. It can be 0.
- * @param layoutOut    Receives the settings on success. Unchanged on failure.
- * @return OS_EOK on success. OS_EINVALPARAMS for a NULL output, a NULL window
- *         list with a nonzero count, an invalid ID or an invalid window.
+ * The reserved ranges of the IOMMU unit are kept out of use as well, because
+ * the unit never translates an access there. They are cut to Bounds and merged
+ * in the same way as the windows.
+ *
+ * The firmware ranges are memory that firmware keeps in use through a device of
+ * the domain. The domain maps each of them one to one, which means that the
+ * device address equals the physical address. No buffer may get such an
+ * address, so they are cut to Bounds, merged and kept out of use too. A range
+ * that lies fully below DMA_DOMAIN_FIRST_ADDRESS needs no entry, as nothing is
+ * handed out there.
+ *
+ * @param id             Domain ID from DMAManagerAllocateDomainID. It must be
+ *                       nonzero and must not have DMA_DOMAIN_REQUESTER_GROUP_BIT set.
+ * @param addressLimit   Lowest of the limits that apply: the one the device
+ *                       manager asked for and the one of every route.
+ * @param windows        Memory windows of the PCI roots, in bus addresses.
+ * @param windowCount    Number of entries in windows. It can be 0.
+ * @param unitRanges     Reserved ranges of the IOMMU unit, as
+ *                       DMAIOMMUUnitGetReservedRanges returns them. They must
+ *                       start and end on granules, which is not checked here.
+ * @param unitRangeCount Number of entries in unitRanges. It can be 0.
+ * @param firmwareRanges Physical ranges that firmware keeps in use through the
+ *                       devices of the domain, as ArchIommuGetReservedMemory
+ *                       returns them. They must start and end on granules,
+ *                       which is not checked here.
+ * @param firmwareRangeCount Number of entries in firmwareRanges. It can be 0.
+ * @param layoutOut      Receives the settings on success. Unchanged on failure.
+ * @return OS_EOK on success. OS_EINVALPARAMS for a NULL output, a NULL list
+ *         with a nonzero count, an invalid ID or an invalid window.
  *         OS_ENOTSUPPORTED if addressLimit leaves no granule above
  *         DMA_DOMAIN_FIRST_ADDRESS, or if more than DMA_DOMAIN_MAX_RESERVED
  *         ranges remain after merging.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMADomainLayoutBuild(
     _In_  uint64_t                       id,
     _In_  uint64_t                       addressLimit,
     _In_  const struct PciAddressWindow* windows,
     _In_  uint32_t                       windowCount,
+    _In_  const DMAIOMMUReservedRange_t* unitRanges,
+    _In_  uint32_t                       unitRangeCount,
+    _In_  const DMAIOMMUReservedRange_t* firmwareRanges,
+    _In_  uint32_t                       firmwareRangeCount,
     _Out_ DMADomainLayout_t*             layoutOut);
 
 #endif //!__DMA_DOMAIN_LAYOUT_H__

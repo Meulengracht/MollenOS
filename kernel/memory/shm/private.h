@@ -13,6 +13,8 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Internal SHM buffer layout and helpers shared across kernel/memory/shm/.
  */
 
 #ifndef __SHM_PRIVATE_H__
@@ -22,14 +24,17 @@
 #include <memoryspace.h>
 #include <mutex.h>
 #include <os/types/shm.h>
+#include <shm/buffer.h>
 #include <shm/shm.h>
 #include <stdatomic.h>
-#include "range.h"
+#include <utils/range.h>
 
 struct SHMAccess;
 struct SHMRegionTable;
 
-/** Range reservations in submission order, protected by the buffer mutex. */
+/**
+ * @brief Range reservations in submission order, protected by the buffer mutex.
+ */
 struct SHMBufferAccess {
     struct SHMAccess* First;
     struct SHMAccess* Last;
@@ -63,35 +68,65 @@ struct SHMBuffer {
 };
 
 /**
- * @brief Tell whether every view of a buffer must be uncached.
+ * @brief Initializes a caller-facing SHMHandle_t descriptor.
  *
- * All views of the same memory must use the same caching mode to avoid stale
- * CPU data. Pool memory uses the pool's caching mode. Ordinary SHM uses the
- * policy chosen at creation, which is cached unless SHMCreateStorage was asked
- * for uncached storage.
+ * @param handle   Descriptor to populate.
+ * @param shmID    Handle ID of the buffer or view.
+ * @param capacity Total accessible byte capacity of the handle.
+ * @param length   Mapped byte length (0 if unmapped).
+ * @param offset   Byte offset of the current mapping relative to the handle.
+ * @param mapping  Virtual base address of the current mapping, or NULL.
  */
-static inline bool
-SHMBufferUncached(
-    _In_ const struct SHMBuffer* buffer)
-{
-    if (buffer->CpuCache == SHMCpuCacheUncached) {
-        return true;
-    }
-    return buffer->Allocation.Owner != NULL && !buffer->Allocation.Cached;
-}
+KERNELAPI void KERNELABI
+SHMConstructHandle(
+    _Out_    SHMHandle_t* handle,
+    _In_     uuid_t       shmID,
+    _In_     size_t       capacity,
+    _In_     size_t       length,
+    _In_     size_t       offset,
+    _In_Opt_ void*        mapping);
 
 /**
- * @brief Populate missing backing pages. The caller must hold a buffer reference.
+ * @brief Populates missing backing pages. The caller must hold a buffer reference.
+ *
  * New SHM_CLEAN pages are zeroed before they enter the backing array.
- * @param buffer Referenced SHM backing.
- * @param pageStart First page in the backing array.
+ *
+ * @param buffer    Referenced SHM backing.
+ * @param pageStart First page index in the backing array.
  * @param pageCount Number of pages within that array.
  * @return OS_EOK or an allocation/mapping error. Earlier allocated pages stay valid.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMEnsurePhysicalPages(
     _In_ struct SHMBuffer* buffer,
     _In_ int               pageStart,
     _In_ int               pageCount);
+
+/**
+ * @brief Initializes the ring header inside a newly mapped IPC SHM buffer.
+ *
+ * Must run after the buffer's KernelMapping is established and before the
+ * buffer handle or path is published to other processes.
+ *
+ * @param buffer IPC SHM buffer with a valid KernelMapping.
+ * @param size   Total buffer size in bytes (must exceed sizeof(streambuffer_t)).
+ */
+KERNELAPI void KERNELABI
+SHMIPCInitialize(
+    _In_ struct SHMBuffer* buffer,
+    _In_ size_t            size);
+
+/**
+ * @brief Wakes senders waiting for room in an IPC ring that is being destroyed.
+ *
+ * Only wait records can remain when the destructor runs, because a sender
+ * sleeping in the kernel holds a buffer reference. The futex is keyed by the
+ * ring's physical address, so this must run before KernelMapping is unmapped.
+ *
+ * @param buffer IPC SHM buffer with a valid KernelMapping.
+ */
+KERNELAPI void KERNELABI
+SHMIPCWakeSenders(
+    _In_ struct SHMBuffer* buffer);
 
 #endif //!__SHM_PRIVATE_H__

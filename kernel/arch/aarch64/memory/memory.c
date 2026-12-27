@@ -16,9 +16,10 @@
  *
  */
 
+#define __need_minmax
 #include <arch/mmu.h>
 #include <arch/aarch64/arch.h>
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arch/utils.h>
 #include <component/memory.h>
 #include <debug.h>
@@ -924,45 +925,34 @@ ArchMmuSwitchMemorySpace(
 }
 
 /**
- * @brief Installs page entries for a supplied list of physical addresses.
+ * @brief Writes new page entries for a range of virtual pages.
  *
- * Creates missing tables, but never allocates data pages or overwrites existing
- * mappings or reservations. Earlier pages remain installed after a later error.
- * Frames that user mode may execute get a code sync first, so that no CPU runs
- * instructions it still has cached from an earlier use of the frame.
+ * Creates missing tables, but never overwrites an existing mapping or
+ * reservation. The whole range is written under one hold of the table lock and
+ * synchronized once. Earlier entries remain installed after a later error.
  *
  * @param space Memory space to modify; upper addresses select its kernel root.
  * @param address Page-aligned first virtual address.
- * @param physical Array of at least count page-aligned physical addresses.
- * @param count Nonnegative number of pages to install.
- * @param flags Common MAPPING_* attributes for all requested pages.
- * @param updatedOut Receives the number installed, including on failure.
+ * @param physical Array of at least count page-aligned physical addresses, or
+ *                 NULL for reservations, whose entries hold address zero.
+ * @param count Nonnegative number of entries to write.
+ * @param attributes Descriptor bits from __EncodeAttributes for every entry.
+ * @param installedOut Receives the number written, including on failure.
  * @return OS_EOK for full completion, OS_EOOM for table allocation failure,
  *         or OS_EEXISTS for an occupied slot or an earlier block mapping.
  */
-oserr_t
-ArchMmuSetVirtualPages(
-    _In_  MemorySpace_t* space,
-    _In_  vaddr_t        address,
-    _In_  const paddr_t* physical,
-    _In_  int            count,
-    _In_  unsigned int   flags,
-    _Out_ int*           updatedOut)
+static oserr_t
+__InstallEntries(
+    _In_     MemorySpace_t* space,
+    _In_     vaddr_t        address,
+    _In_Opt_ const paddr_t* physical,
+    _In_     int            count,
+    _In_     uint64_t       attributes,
+    _Out_    int*           installedOut)
 {
-    uint64_t attributes = __EncodeAttributes(flags);
-    oserr_t  status = OS_EOK;
+    oserr_t status = OS_EOK;
 
-    *updatedOut = 0;
-
-    // Sync before the entries exist, as another thread of the process can
-    // execute a page as soon as it is mapped. A reservation has no frame yet.
-    // The page table lock is not needed for this, and it masks interrupts.
-    if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {
-        for (int i = 0; i < count; i++) {
-            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);
-        }
-        Arm64CodeSyncFinish();
-    }
+    *installedOut = 0;
 
     // Different CPUs may create tables or update entries in the same tree.
     // Serialize that work and mask local IRQs so a handler cannot interrupt
@@ -990,16 +980,56 @@ ArchMmuSetVirtualPages(
             break;
         }
         
-        *entry = physical[i] | attributes;
-        (*updatedOut)++;
+        *entry = (physical ? physical[i] : 0) | attributes;
+        (*installedOut)++;
         address += ARM64_PAGE_SIZE;
     }
     
     // Synchronize even a partially installed prefix before releasing the lock.
-    // updatedOut tells the caller which pages remain installed after an error.
+    // installedOut tells the caller which pages remain installed after an error.
     __SynchronizeTables();
     SpinlockReleaseIrq(&g_tableLock);
     return status;
+}
+
+/**
+ * @brief Installs page entries for a supplied list of physical addresses.
+ *
+ * Creates missing tables, but never allocates data pages or overwrites existing
+ * mappings or reservations. Earlier pages remain installed after a later error.
+ * Frames that user mode may execute get a code sync first, so that no CPU runs
+ * instructions it still has cached from an earlier use of the frame.
+ *
+ * @param space Memory space to modify; upper addresses select its kernel root.
+ * @param address Page-aligned first virtual address.
+ * @param physical Array of at least count page-aligned physical addresses.
+ * @param count Nonnegative number of pages to install.
+ * @param flags Common MAPPING_* attributes for all requested pages.
+ * @param updatedOut Receives the number installed, including on failure.
+ * @return OS_EOK for full completion, OS_EOOM for table allocation failure,
+ *         or OS_EEXISTS for an occupied slot or an earlier block mapping.
+ */
+oserr_t
+ArchMmuSetVirtualPages(
+    _In_  MemorySpace_t* space,
+    _In_  vaddr_t        address,
+    _In_  const paddr_t* physical,
+    _In_  int            count,
+    _In_  unsigned int   flags,
+    _Out_ int*           updatedOut)
+{
+    uint64_t attributes = __EncodeAttributes(flags);
+
+    // Sync before the entries exist, as another thread of the process can
+    // execute a page as soon as it is mapped. A reservation has no frame yet.
+    // The page table lock is not needed for this, and it masks interrupts.
+    if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {
+        for (int i = 0; i < count; i++) {
+            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);
+        }
+        Arm64CodeSyncFinish();
+    }
+    return __InstallEntries(space, address, physical, count, attributes, updatedOut);
 }
 
 /**
@@ -1058,6 +1088,9 @@ ArchMmuSetContiguousVirtualPages(
  *
  * Retains requested settings in invalid, software-marked entries without
  * allocating backing RAM. A later commit attaches RAM and makes them valid.
+ * The range is reserved in batches of ARM64_TABLE_ENTRIES pages. Each batch
+ * takes the table lock once and is synchronized once. Interrupts are masked
+ * while the lock is held, so one hold must not cover a range of any length.
  * Earlier reservations remain installed if a later page fails.
  *
  * @param space Memory space to modify.
@@ -1065,7 +1098,8 @@ ArchMmuSetContiguousVirtualPages(
  * @param count Nonnegative number of pages to reserve.
  * @param flags Desired MAPPING_* settings; MAPPING_COMMIT is explicitly removed.
  * @param reservedOut Receives the number reserved, including on failure.
- * @return OS_EOK on full completion, or the first error from page installation.
+ * @return OS_EOK for full completion, OS_EOOM for table allocation failure,
+ *         or OS_EEXISTS for an occupied slot or an earlier block mapping.
  */
 oserr_t
 ArchMmuReserveVirtualPages(
@@ -1075,29 +1109,31 @@ ArchMmuReserveVirtualPages(
     _In_  unsigned int flags,
     _Out_ int* reservedOut)
 {
-    oserr_t status = OS_EOK;
-    paddr_t physical = 0;
+    // Removing COMMIT keeps the entries invalid, rather than mapping physical page zero.
+    uint64_t attributes = __EncodeAttributes(flags & ~MAPPING_COMMIT);
+    oserr_t  status = OS_EOK;
 
     *reservedOut = 0;
-    for (int i = 0; i < count; i++) {
-        int updated;
+    while (*reservedOut < count) {
+        int batch = MIN(count - *reservedOut, (int)ARM64_TABLE_ENTRIES);
+        int reserved;
 
-        // Zero is only a placeholder for backing that has not been supplied.
-        // Removing COMMIT keeps this invalid, rather than mapping physical page zero.
-        status = ArchMmuSetVirtualPages(
+        // The entries get no physical addresses, as no backing has been supplied.
+        status = __InstallEntries(
             space,
             address,
-            &physical,
-            1,
-            flags & ~MAPPING_COMMIT,
-            &updated
+            NULL,
+            batch,
+            attributes,
+            &reserved
         );
+
+        // Count the pages of a failed batch too, as they remain reserved.
+        *reservedOut += reserved;
         if (status != OS_EOK) {
             break;
         }
-        
-        (*reservedOut)++;
-        address += ARM64_PAGE_SIZE;
+        address += (vaddr_t)batch * ARM64_PAGE_SIZE;
     }
     return status;
 }

@@ -35,7 +35,6 @@
 #include <string.h>
 #include <threading.h>
 #include "private.h"
-#include "../shm/private.h"
 
 #define __PMTYPE(_flags) ((_flags) & MAPPING_PHYSICAL_MASK)
 #define __VMTYPE(_flags) ((_flags) & MAPPING_VIRTUAL_MASK)
@@ -536,11 +535,8 @@ MemorySpaceCommit(
 {
     struct MSContext*    context;
     struct MSAllocation* allocation;
-    struct SHMBuffer*    buffer;
     size_t               pageSize = GetMemorySpacePageSize();
-    size_t               index;
     size_t               count;
-    size_t               i;
     oserr_t              status;
     bool                 allowFreedPages;
 
@@ -568,14 +564,15 @@ MemorySpaceCommit(
             status = OS_EINVALPARAMS;
             goto exit;
         }
-        buffer = allocation->SHM.View->Buffer;
-        index = (buffer->Offset + allocation->SHM.Offset + address - allocation->Address) / pageSize;
         count = DIVUP(size, pageSize);
-        for (i = 0; i < count; i++) {
-            if (physicalAddressValues[i] != buffer->Pages[index + i]) {
-                status = OS_EPERMISSIONS;
-                goto exit;
-            }
+        status = SHMViewValidatePhysicalPages(
+            allocation->SHM.View,
+            allocation->SHM.Offset + address - allocation->Address,
+            physicalAddressValues,
+            count
+        );
+        if (status != OS_EOK) {
+            goto exit;
         }
     }
     status = __Commit(memorySpace, address, physicalAddressValues, size, pageMask, placementFlags);

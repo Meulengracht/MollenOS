@@ -55,7 +55,7 @@ typedef struct DMAIOMMUDeadline {
  *         timeoutNs is out of range, or OS_ENOTSUPPORTED when the system
  *         timer is not running yet.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUDeadlineBegin(
     _In_  uint64_t            timeoutNs,
     _Out_ DMAIOMMUDeadline_t* deadlineOut);
@@ -66,7 +66,7 @@ DMAIOMMUDeadlineBegin(
  * @param deadline Deadline previously initialized by DMAIOMMUDeadlineBegin.
  * @return true if the elapsed time has reached or passed Budget, false otherwise.
  */
-KERNELABI bool KERNELAPI
+KERNELAPI bool KERNELABI
 DMAIOMMUDeadlineExpired(
     _In_ const DMAIOMMUDeadline_t* deadline);
 

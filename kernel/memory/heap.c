@@ -24,7 +24,7 @@
 //#define __TRACE
 
 #include <arch/utils.h>
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <assert.h>
 #include <debug.h>
 #include <ds/list.h>

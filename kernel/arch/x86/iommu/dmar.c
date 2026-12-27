@@ -31,6 +31,7 @@
 
 #include <firmware/acpi/tables.h>
 #include <debug.h>
+#include <dma/iommu/backend.h>
 #include <string.h>
 
 #include "dmar.h"
@@ -149,6 +150,35 @@ __NamesDevice(
         }
     }
     return true;
+}
+
+/**
+ * @brief Whether one of the device entries of a unit or of a reserved memory
+ * entry names the device at startBus and path.
+ *
+ * @param catalogue   The catalogue that holds the device entries.
+ * @param firstDevice The index of the first device entry.
+ * @param deviceCount The number of device entries.
+ * @param startBus    The bus of the first step of the path.
+ * @param path        The path steps.
+ * @param pathLength  The number of path steps.
+ * @return true when at least one of the entries names the device.
+ */
+static bool
+__AnyNamesDevice(
+    _In_ const X86DmarCatalogue_t* catalogue,
+    _In_ uint32_t                  firstDevice,
+    _In_ uint32_t                  deviceCount,
+    _In_ uint8_t                   startBus,
+    _In_ const X86DmarPathStep_t*  path,
+    _In_ uint32_t                  pathLength)
+{
+    for (uint32_t i = 0; i < deviceCount; i++) {
+        if (__NamesDevice(&catalogue->Devices[firstDevice + i], startBus, path, pathLength)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -709,11 +739,9 @@ X86DmarFindUnit(
             continue;
         }
 
-        for (uint32_t j = 0; j < unit->DeviceCount; j++) {
-            if (__NamesDevice(&catalogue->Devices[unit->FirstDevice + j], startBus, path, pathLength)) {
-                *unitIndexOut = i;
-                return OS_EOK;
-            }
+        if (__AnyNamesDevice(catalogue, unit->FirstDevice, unit->DeviceCount, startBus, path, pathLength)) {
+            *unitIndexOut = i;
+            return OS_EOK;
         }
     }
 
@@ -731,13 +759,98 @@ X86DmarFindUnit(
 }
 
 oserr_t
+X86DmarFindReservedMemory(
+    _In_  const X86DmarCatalogue_t*     catalogue,
+    _In_  uint16_t                      segment,
+    _In_  uint8_t                       startBus,
+    _In_  const X86DmarPathStep_t*      path,
+    _In_  uint32_t                      pathLength,
+    _Out_ struct DMAIOMMUReservedRange* ranges,
+    _In_  uint32_t                      capacity,
+    _Out_ uint32_t*                     countOut)
+{
+    uint32_t count = 0;
+
+    if (catalogue == NULL || path == NULL || pathLength == 0 || ranges == NULL || countOut == NULL ||
+        catalogue->State != X86DmarCatalogueDecoded) {
+        return OS_EINVALPARAMS;
+    }
+
+    for (uint32_t i = 0; i < catalogue->ReservedMemoryCount; i++) {
+        const X86DmarReservedMemory_t* memory = &catalogue->ReservedMemory[i];
+
+        if (memory->Segment != segment ||
+            !__AnyNamesDevice(catalogue, memory->FirstDevice, memory->DeviceCount, startBus, path, pathLength)) {
+            continue;
+        }
+
+        if (count == capacity) {
+            return OS_ENOTSUPPORTED;
+        }
+        ranges[count].First = memory->Base;
+        ranges[count].Last = memory->End;
+        count++;
+    }
+
+    *countOut = count;
+    return OS_EOK;
+}
+
+oserr_t
+X86DmarMatchReservedMemory(
+    _In_ const X86DmarCatalogue_t* catalogue,
+    _In_ uint32_t                  memoryIndex,
+    _In_ uint32_t                  unitIndex)
+{
+    const X86DmarReservedMemory_t* memory;
+    uint32_t                       foundIndex;
+    oserr_t                        status;
+
+    if (catalogue == NULL || catalogue->State != X86DmarCatalogueDecoded ||
+        memoryIndex >= catalogue->ReservedMemoryCount || unitIndex >= catalogue->UnitCount) {
+        return OS_EINVALPARAMS;
+    }
+
+    memory = &catalogue->ReservedMemory[memoryIndex];
+    for (uint32_t i = 0; i < memory->DeviceCount; i++) {
+        const X86DmarDevice_t* device = &catalogue->Devices[memory->FirstDevice + i];
+
+        if (!__IsPciDevice(device)) {
+            continue;
+        }
+
+        status = X86DmarFindUnit(
+            catalogue,
+            memory->Segment,
+            device->StartBus,
+            device->Path,
+            device->PathLength,
+            &foundIndex
+        );
+        if (status == OS_ENOENT) {
+            // No unit serves this device, so its memory needs nothing
+            // from any unit.
+            continue;
+        } else if (status != OS_EOK) {
+            ERROR("X86DmarMatchReservedMemory: finding the unit of a device of reserved memory "
+                  "entry %u failed: %u", memoryIndex, status);
+            return status;
+        }
+
+        if (foundIndex == unitIndex) {
+            return OS_EOK;
+        }
+    }
+    return OS_ENOENT;
+}
+
+oserr_t
 X86DmarCountReservedMemory(
     _In_  const X86DmarCatalogue_t* catalogue,
     _In_  uint32_t                  unitIndex,
     _Out_ uint32_t*                 countOut)
 {
     uint32_t count = 0;
-    uint32_t foundIndex;
     oserr_t  status;
 
     if (catalogue == NULL || countOut == NULL ||
@@ -746,38 +859,14 @@ X86DmarCountReservedMemory(
     }
 
     for (uint32_t i = 0; i < catalogue->ReservedMemoryCount; i++) {
-        const X86DmarReservedMemory_t* memory = &catalogue->ReservedMemory[i];
-
-        for (uint32_t j = 0; j < memory->DeviceCount; j++) {
-            const X86DmarDevice_t* device = &catalogue->Devices[memory->FirstDevice + j];
-
-            if (!__IsPciDevice(device)) {
-                continue;
-            }
-
-            status = X86DmarFindUnit(
-                catalogue,
-                memory->Segment,
-                device->StartBus,
-                device->Path,
-                device->PathLength,
-                &foundIndex
-            );
-            if (status == OS_ENOENT) {
-                // No unit serves this device, so its memory needs nothing
-                // from any unit.
-                continue;
-            } else if (status != OS_EOK) {
-                ERROR("X86DmarCountReservedMemory: finding the unit of a device of reserved memory "
-                      "entry %u failed: %u", i, status);
-                return status;
-            }
-
-            if (foundIndex == unitIndex) {
-                count++;
-                break;
-            }
+        status = X86DmarMatchReservedMemory(catalogue, i, unitIndex);
+        if (status == OS_ENOENT) {
+            continue;
+        } else if (status != OS_EOK) {
+            ERROR("X86DmarCountReservedMemory: matching reserved memory entry %u failed: %u", i, status);
+            return status;
         }
+        count++;
     }
 
     *countOut = count;

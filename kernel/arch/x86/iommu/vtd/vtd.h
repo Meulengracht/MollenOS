@@ -17,8 +17,9 @@
  * Intel VT-d unit interface (docs/iommu-patch-5b.md, D2 and D3).
  * A VT-d unit is an IOMMU: it sits between PCI devices and memory and
  * translates the addresses that devices use for DMA through page tables that
- * the kernel writes. This header has the calls that create, start, poll and
- * destroy one unit, and the call that reads what firmware left running in it.
+ * the kernel writes. This header has the calls that create, start, poll, stop
+ * and destroy one unit, and the call that reads what firmware left running in
+ * it.
  * The x86 unit list (../units.c) makes these calls, in builds with
  * VALI_X86_IOMMU.
  *
@@ -228,6 +229,49 @@ VTDUnitPoll(
     _Out_ DMAIOMMUFault_t* faults,
     _In_  uint32_t         capacity,
     _Out_ uint32_t*        countOut);
+
+/**
+ * @brief Turns translation off right before the machine powers off or resets.
+ *
+ * Firmware that runs after a reset does not expect a unit that refuses its
+ * DMA. Two 32-bit registers of the unit are used. The global status register
+ * shows which functions of the unit are on, and the global command register
+ * turns them on and off. When the status register shows that translation is
+ * off, nothing is written. Otherwise the call clears the translation bit in
+ * the command register and reads the status register until its translation bit
+ * is clear, for at most 100 ms. Linux does the same in
+ * iommu_disable_translation.
+ *
+ * Call this only from the power system call, after the other cores were
+ * halted. A halted core can have stopped in the middle of another call for
+ * this unit, which gives these rules:
+ * - No lock is taken, also not the unit mutex. The halted core may hold it
+ *   and never releases it.
+ * - The start and teardown progress and the pending command in the unit's
+ *   record are neither read nor written, as they may be half updated. The
+ *   status register alone decides what to do.
+ * - The invalidation queue is not looked at. An error there must not keep
+ *   translation on.
+ * - The wait reads the clock in a loop and does not sleep. A sleep would hand
+ *   this core to another thread in the middle of the stop.
+ * The invalidation queue, the root table address, interrupt remapping and the
+ * fault registers stay as they are. Without translation the unit does not
+ * use its tables, so the queue can stay on.
+ *
+ * Logs one line when translation was turned off, and none when it was off
+ * already. A thread of this core can still make a call for the unit
+ * afterwards. Such a call finds the queue on and works, but no device is
+ * translated any more.
+ *
+ * @param unit Unit returned by VTDUnitCreate, in any state.
+ * @return OS_EOK if translation is off, OS_EINVALPARAMS if unit is NULL,
+ *         OS_ETIMEOUT if the status register still shows translation on after
+ *         100 ms, or OS_ENOTSUPPORTED if the system timer does not run. In
+ *         the last case the command was written, but its effect is not known.
+ */
+KERNELABI oserr_t KERNELAPI
+VTDUnitStop(
+    _In_ VTDUnit_t* unit);
 
 /**
  * @brief Stops the unit, frees its table memory, and clears *unit.

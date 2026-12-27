@@ -25,24 +25,32 @@
 
 #include <os/osdefs.h>
 #include <os/types/async.h>
-#include <os/types/time.h>
 #include <os/types/grants.h>
+#include <os/types/shm.h>
+#include <os/types/time.h>
 #include <stdatomic.h>
 
 struct SHMBuffer;
 
 /**
+ * @brief Access mode for a shared-memory or device range reservation.
+ */
+enum SHMAccessMode {
+    SHMAccessModeRead = 0,
+    SHMAccessModeWrite
+};
+
+/**
  * @brief Wait settings for requesting access to a memory range.
  *
- * When Blocking is true, SHMAccessBegin waits until the range is free (matching
- * SHMWaitUntilAvailable) or Deadline expires. When Blocking is false, it returns
+ * When Mode is SHMWaitUntilAvailable, SHMAccessBegin waits until the range is
+ * free or Deadline expires. When Mode is SHMWaitNonBlocking, it returns
  * OS_EBUSY right away if someone else holds an overlapping range. If Async is
  * provided, a blocking call can return OS_EFORKED and finish waiting on a
- * kernel worker thread. Both the wait flags and Deadline are copied before
- * waiting begins.
+ * kernel worker thread. Both Mode and Deadline are copied before waiting begins.
  */
 struct SHMAccessWait {
-    bool                 Blocking;
+    enum SHMWaitMode     Mode;
     OSAsyncContext_t*    Async;
     const OSTimestamp_t* Deadline;
 };
@@ -63,11 +71,22 @@ enum SHMAccessHolder {
 };
 
 /**
+ * @brief Tracks whether a reservation can still start new accesses.
+ *
+ * Once moved to SHMAccessCancelled, the reservation never returns to
+ * SHMAccessUsable so it cannot be reused after a cancel or hardware stop.
+ */
+enum SHMAccessLifecycle {
+    SHMAccessUsable = 0,
+    SHMAccessCancelled
+};
+
+/**
  * @brief A reusable reservation for a byte range inside a shared memory buffer.
  *
  * Buffer->Mutex guards the buffer's access list along with Phase, Holder, and
- * Cancelled. Once Cancelled is set, it stays set for the lifetime of this
- * struct so it can never be reused.
+ * Lifecycle. Once Lifecycle becomes SHMAccessCancelled, it stays cancelled for
+ * the lifetime of this struct so it can never be reused.
  *
  * Idle reservations have no holder. SHMAccessBegin sets Holder to the requester
  * before checking for conflicts. SHMAccessQuarantine sets Holder to
@@ -86,22 +105,22 @@ enum SHMAccessHolder {
  * on a worker thread after returning OS_EFORKED.
  */
 typedef struct SHMAccess {
-    struct SHMAccess*    Next;
-    struct SHMAccess*    BlockedBy;
-    struct SHMBuffer*    Buffer;
-    uuid_t               ReferenceID;
-    GrantTokenScope_t    Scope;
-    size_t               Offset;
-    size_t               Length;
-    size_t               First;
-    size_t               Last;
-    bool                 Write;
-    bool                 Cancelled;
-    enum SHMAccessPhase  Phase;
-    enum SHMAccessHolder Holder;
+    struct SHMAccess*       Next;
+    struct SHMAccess*       BlockedBy;
+    struct SHMBuffer*       Buffer;
+    uuid_t                  ReferenceID;
+    GrantTokenScope_t       Scope;
+    size_t                  Offset;
+    size_t                  Length;
+    size_t                  First;
+    size_t                  Last;
+    enum SHMAccessMode      Mode;
+    enum SHMAccessLifecycle Lifecycle;
+    enum SHMAccessPhase     Phase;
+    enum SHMAccessHolder    Holder;
     // Saved copy of the deadline so a worker thread can read it after the caller returns.
-    OSTimestamp_t        Deadline;
-    atomic_int           Event;
+    OSTimestamp_t           Deadline;
+    atomic_int              Event;
 } SHMAccess_t;
 
 /**
@@ -112,7 +131,7 @@ typedef struct SHMAccess {
  * @param offset First byte relative to the buffer.
  * @param length Nonzero byte count for the fixed range.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMAccessInitialize(
     _Out_ struct SHMAccess* access,
     _In_  struct SHMBuffer* buffer,
@@ -132,7 +151,7 @@ SHMAccessInitialize(
  * @return OS_EOK, or an error if the handle is invalid, the range does not fit,
  *         or memory runs out.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMAccessCreate(
     _In_  uuid_t             shm,
     _In_  size_t             offset,
@@ -152,20 +171,21 @@ SHMAccessCreate(
  * @param offset First byte relative to this reservation's fixed range.
  * @param length Nonzero byte count. Must fit inside the fixed range.
  * @param holder SHMAccessHolderCpu or SHMAccessHolderDevice.
- * @param write  True for exclusive write access, false for shared read access.
+ * @param mode   SHMAccessModeWrite for exclusive write access, or
+ *               SHMAccessModeRead for shared read access.
  * @param wait   Wait settings, or NULL to fail immediately if busy.
  * @return OS_EOK, OS_EFORKED, OS_EBUSY if busy (non-blocking), OS_EDEVFAULT if
  *         the range is locked down after a device loss, OS_ECANCELLED if
  *         cancelled, or a wait error.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMAccessBegin(
-    _In_ struct SHMAccess*           access,
-    _In_ size_t                      offset,
-    _In_ size_t                      length,
-    _In_ enum SHMAccessHolder        holder,
-    _In_ bool                        write,
-    _In_ const struct SHMAccessWait* wait);
+    _In_     struct SHMAccess*           access,
+    _In_     size_t                      offset,
+    _In_     size_t                      length,
+    _In_     enum SHMAccessHolder        holder,
+    _In_     enum SHMAccessMode          mode,
+    _In_Opt_ const struct SHMAccessWait* wait);
 
 /**
  * @brief Checks if an active persistent mapping can start another device job.
@@ -177,7 +197,7 @@ SHMAccessBegin(
  * @return OS_EOK, OS_EBUSY if a conflicting waiter is queued, OS_EDEVFAULT if
  *         an overlapping range is locked down after a device loss, or OS_ECANCELLED.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMAccessExtend(
     _In_ struct SHMAccess* access);
 
@@ -191,9 +211,32 @@ SHMAccessExtend(
  *
  * @param access Reservation with no remaining CPU or device work running.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMAccessEnd(
     _In_ struct SHMAccess* access);
+
+/**
+ * @brief Ends an active CPU reservation after checking phase and holder.
+ *
+ * Emits dma_mb() before releasing the reservation so CPU writes are ordered
+ * before any waiting device or CPU caller proceeds.
+ *
+ * @param access Reservation that must currently be Active and held by the CPU.
+ * @return OS_EOK on success, or OS_EINVALPARAMS if not active for the CPU.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMAccessEndCpu(
+    _In_ struct SHMAccess* access);
+
+/**
+ * @brief Returns the fixed byte length of a reservation.
+ *
+ * @param access Initialized reservation.
+ * @return Length in bytes specified at initialization.
+ */
+KERNELAPI size_t KERNELABI
+SHMAccessGetLength(
+    _In_ const struct SHMAccess* access);
 
 /**
  * @brief Locks the full fixed range against new access until hardware stops.
@@ -204,7 +247,7 @@ SHMAccessEnd(
  *
  * @param access Reservation for a range the device might still touch.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMAccessQuarantine(
     _In_ struct SHMAccess* access);
 
@@ -217,7 +260,7 @@ SHMAccessQuarantine(
  *
  * @param access Initialized reservation in any phase.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMAccessCancel(
     _In_ SHMAccess_t* access);
 
@@ -231,7 +274,7 @@ SHMAccessCancel(
  * @param access Initialized reservation to check.
  * @return Current SHMAccessPhase value.
  */
-KERNELABI enum SHMAccessPhase KERNELAPI
+KERNELAPI enum SHMAccessPhase KERNELABI
 SHMAccessGetPhase(
     _In_ SHMAccess_t* access);
 
@@ -239,12 +282,13 @@ SHMAccessGetPhase(
  * @brief Clears a reservation after hardware has stopped and caches are synced.
  *
  * Call this only after all waiters have exited, cache cleanup has finished, and
- * you know for sure the device cannot touch this range anymore. Keeps Cancelled
- * set so the reservation cannot be reused. Does nothing if already idle.
+ * you know for sure the device cannot touch this range anymore. Keeps Lifecycle
+ * set to SHMAccessCancelled so the reservation cannot be reused. Does nothing
+ * if already idle.
  *
  * @param access Reservation to remove from the buffer's active list.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMAccessCompleteStop(
     _In_ SHMAccess_t* access);
 
@@ -256,7 +300,7 @@ SHMAccessCompleteStop(
  * @param access Idle reservation pointer, set to NULL on success.
  * @return OS_EOK, or OS_EBUSY if the reservation is still queued or active.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMAccessDestroy(
     _InOut_ struct SHMAccess** access);
 

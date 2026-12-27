@@ -130,7 +130,7 @@ typedef uintptr_t (*DMAIOMMUUnitBaseMapRegisters_t)(
  * @param mapRegisters   Backend call that maps the register window.
  * @return OS_EOK on success, or OS_EOOM if mapping the register window fails.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitBaseInitialize(
     _In_ DMAIOMMUUnitBase_t*            base,
     _In_ uint64_t                       registerBase,
@@ -151,7 +151,7 @@ DMAIOMMUUnitBaseInitialize(
  * @return OS_EOK on success, OS_EBUSY if another thread is starting or tearing
  *         down, OS_ECANCELLED if an earlier start failed, or start's error code.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitBaseStart(
     _In_ DMAIOMMUUnitBase_t*    base,
     _In_ DMAIOMMUUnitBaseStep_t start,
@@ -176,7 +176,7 @@ DMAIOMMUUnitBaseStart(
  *         OS_EBUSY if not started, closing, or failed at start, or the error
  *         returned by poll.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitBasePoll(
     _In_  DMAIOMMUUnitBase_t*    base,
     _In_  DMAIOMMUUnitBasePoll_t poll,
@@ -200,7 +200,7 @@ DMAIOMMUUnitBasePoll(
  * @return OS_EOK on success, OS_EBUSY if still active, OS_ECANCELLED if control
  *         memory must stay pinned, or the error from teardown or unit destruction.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitBaseDestroy(
     _In_ DMAIOMMUUnitBase_t*    base,
     _In_ DMAIOMMUUnitBaseStep_t teardown,
@@ -217,7 +217,7 @@ DMAIOMMUUnitBaseDestroy(
  * @param status Failure status to record on the generic DMA unit.
  * @return Returns status unchanged for caller convenience.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitBaseFail(
     _In_ DMAIOMMUUnitBase_t* base,
     _In_ oserr_t             status);
@@ -228,7 +228,7 @@ DMAIOMMUUnitBaseFail(
  * @param context Pointer to the unit's DMAIOMMUUnitBase_t.
  * @param status  Failure status reported by the page table builder.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAIOMMUUnitBasePageTableFail(
     _In_ void*   context,
     _In_ oserr_t status);
@@ -241,7 +241,7 @@ DMAIOMMUUnitBasePageTableFail(
  * @param base Unit state to inspect.
  * @return true if State is DMAIOMMUUnitBaseReady, false otherwise.
  */
-KERNELABI bool KERNELAPI
+KERNELAPI bool KERNELABI
 DMAIOMMUUnitBaseIsReady(
     _In_ DMAIOMMUUnitBase_t* base);
 

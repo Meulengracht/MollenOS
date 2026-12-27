@@ -14,9 +14,9 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Driver bindings for DMA attachments. Handles creating and publishing binding
- * handles for drivers, attaching shared-memory (SHM) device contexts, and
- * checking whether a recovery group is healthy when DMA operations start.
+ * Driver binding handle lifecycle for DMA attachments. Handles creating,
+ * publishing, retrying, closing, and deleting binding handles. Driver context
+ * attachment and operation admission live in binding_context.c.
  */
 
 #include <assert.h>
@@ -26,8 +26,9 @@
 #include <memoryspace.h>
 #include <string.h>
 
-#include "attachment_private.h"
-#include "../utils.h"
+#include "domain_internal.h"
+#include "manager_internal.h"
+#include "recovery_internal.h"
 
 // Updates the binding state under Access.Lock so fast DMA entry paths
 // (which check Access.Lock without taking group->Lock) see changes right away.
@@ -42,12 +43,14 @@ __SetBindingState(
 }
 
 // Marks a binding closed and blocks its recovery group if a context is attached.
-void
-DMABindingCloseLocked(
+static void
+__CloseBindingLocked(
     _In_ DMABinding_t* binding)
 {
     // Once closed, a binding stays closed. Keep the last published request ID
-    // intact so a late retry cannot reopen DMA after cleanup starts.
+    // and the principal that sent it intact, so a late retry from that
+    // principal cannot reopen DMA after cleanup starts. The rules of the
+    // history are with DMAAttachmentBindingState in manager_internal.h.
     bool hasContext;
 
     MutexLock(&binding->Group->Lock);
@@ -68,9 +71,26 @@ __CloseBinding(
     DMABinding_t* binding = resource;
 
     MutexLock(&binding->Manager->Lock);
-    DMABindingCloseLocked(binding);
+    __CloseBindingLocked(binding);
     MutexUnlock(&binding->Manager->Lock);
     DMARecoveryCancel(binding->Group);
+}
+
+// Hold manager->Lock. Returns whether a member of the domain, an attachment
+// of the registry whose Domain is this domain, has a current binding.
+static bool
+__DomainHasCurrentBindingLocked(
+    _In_ DMAManager_t*          manager,
+    _In_ DMATranslatedDomain_t* domain)
+{
+    foreach (node, &manager->Registry.Attachments) {
+        DMAAttachment_t* member = node->value;
+
+        if (member->Domain == domain && member->Binding.Current != NULL) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void
@@ -90,6 +110,15 @@ __DeleteBinding(
     if (binding->Attachment != NULL) {
         assert(binding->Attachment->Binding.Current == binding);
         binding->Attachment->Binding.Current = NULL;
+
+        // The attachment has no owner while it has no binding, so the next
+        // principal that binds becomes its owner. The request history stays.
+        // A domain has an owner while any of its members has a binding.
+        binding->Attachment->Binding.OwnerSecurityID = 0;
+        if (binding->Attachment->Domain != NULL &&
+            !__DomainHasCurrentBindingLocked(manager, binding->Attachment->Domain)) {
+            binding->Attachment->Domain->OwnerSecurityID = 0;
+        }
 
         // Only published bindings point back to an attachment. Queue the idle
         // event now that the driver's last handle reference has dropped.
@@ -121,10 +150,11 @@ __DeleteBinding(
 // only bind once every device in that domain has a published attachment and
 // the domain's hardware ID connection has completed. Every binding in a domain
 // must belong to the same process security identity (ownerSecurityID), set by
-// the first member that binds.
+// the first member that binds. The domain forgets it once no member has a
+// binding any more (__DeleteBinding).
 //
 // Returns OS_EBUSY if the domain is Closing, not Connected, or still waiting
-// for members. Returns OS_EPERMISSIONS if another process already owns the
+// for members. Returns OS_EPERMISSIONS if another process already holds the
 // domain, or the unit error from DMAAddressSpaceCheck if any domain in the
 // same recovery group sits on a failed IOMMU unit.
 static oserr_t
@@ -163,18 +193,14 @@ __CheckDomainBindingLocked(
     return OS_EOK;
 }
 
-// Call with no manager or group lock held. Scans the manager's domains and
-// blocks and cancels any recovery group tied to a failed IOMMU unit. Errors
-// are only logged so the caller still gets the result of its own binding step.
-// Blocked groups and queued events stay in place so a later call can retry.
-static void
-__BlockFailedUnitGroupsForBinding(
+void
+DMABindingBlockFailedUnits(
     _In_ DMAManager_t* manager)
 {
     oserr_t status = DMARecoveryBlockFailedUnits(manager);
 
     if (status != OS_EOK) {
-        ERROR("__BlockFailedUnitGroupsForBinding: failure propagation for manager %u failed: %u", manager->ID, status);
+        ERROR("DMABindingBlockFailedUnits: failure propagation for manager %u failed: %u", manager->ID, status);
     }
 }
 
@@ -182,7 +208,7 @@ __BlockFailedUnitGroupsForBinding(
 // whose recovery group is also Live.
 static bool
 __IsBindingLive(
-    _In_ DMAAttachment_t* attachment,
+    _In_ DMAAttachment_t*             attachment,
     _In_ DMAAttachmentBindingState_t* bindingState)
 {
     bool isBindingLive = false;
@@ -225,7 +251,7 @@ __GroupHasBindingsOrEventsLocked(
         DMAAttachment_t* member = node->value;
 
         if (member->RecoveryGroup == group &&
-            (member->Binding.Current != NULL || member->Event.Queued)) {
+            (member->Binding.Current != NULL || member->Event.QueueState == DMAAttachmentEventQueued)) {
             return true;
         }
     }
@@ -363,27 +389,33 @@ __PrepareBindingRequestLocked(
     // until the stop has finished.
     MutexLock(&attachment->RecoveryGroup->Lock);
     if (attachment->RecoveryGroup->Access.State == DMARecoveryBlocked ||
-        attachment->RecoveryGroup->Access.State == DMARecoveryStopConfirmed) {
+        attachment->RecoveryGroup->Access.State == DMARecoveryStopConfirmed ||
+        attachment->RecoveryGroup->Access.State == DMARecoveryStopCleaning) {
         MutexUnlock(&attachment->RecoveryGroup->Lock);
         return OS_ECANCELLED;
     }
     MutexUnlock(&attachment->RecoveryGroup->Lock);
 
-    // Request IDs only go up. An older ID is a late duplicate, and the same
-    // ID is a retry of the last request.
-    if (parameters->RequestId < bindingState->RequestId) {
-        return OS_ECANCELLED;
-    }
+    // Request IDs only go up for the principal that sent the saved request.
+    // An older ID is a late duplicate, and the same ID is a retry of the last
+    // request. Another principal starts its own history. It was refused above
+    // while a binding is current, and is held off below with OS_EBUSY while
+    // the idle event of the last binding is waiting.
+    if (parameters->Principal == bindingState->RequestSecurityID) {
+        if (parameters->RequestId < bindingState->RequestId) {
+            return OS_ECANCELLED;
+        }
 
-    if (parameters->RequestId == bindingState->RequestId) {
-        return __RetryBindingRequestLocked(attachment, registration);
+        if (parameters->RequestId == bindingState->RequestId) {
+            return __RetryBindingRequestLocked(attachment, registration);
+        }
     }
 
     if (attachment->Event.Sequence == UINT64_MAX) {
         return OS_EOVERFLOW;
     }
 
-    if (bindingState->Current != NULL || attachment->Event.Queued) {
+    if (bindingState->Current != NULL || attachment->Event.QueueState == DMAAttachmentEventQueued) {
         return OS_EBUSY;
     }
 
@@ -397,23 +429,9 @@ __PrepareBindingRequestLocked(
         return status;
     }
 
-    registration->CreatesBinding = true;
+    registration->Mode = DMARegistrationCreate;
     *newGenerationOut = manager->Registry.NextBindingGeneration++;
     return OS_EOK;
-}
-
-// Destroy the handle of a binding that was never published. Another thread may
-// have already closed it, which is not an error.
-static void
-__DestroyUnpublishedHandle(
-    _In_ MSContextSecurity_t* driverSecurity,
-    _In_ uuid_t               handle)
-{
-    oserr_t status = DestroyHandleInContext(driverSecurity, handle);
-
-    if (status != OS_EOK && status != OS_EINCOMPLETE && status != OS_ENOENT) {
-        ERROR("__DestroyUnpublishedHandle: DestroyHandleInContext %u failed: %u", handle, status);
-    }
 }
 
 // Requires UpdateLock and the caller's manager reference. Unlock UpdateLock
@@ -429,11 +447,11 @@ __FinishBindingRegistration(
     *registration = NULL;
 
     MutexUnlock(&prepared->Manager->UpdateLock);
-    if (cancel && prepared->CreatesBinding) {
-        __DestroyUnpublishedHandle(prepared->DriverSecurity, bindingHandle);
+    if (cancel && prepared->Mode == DMARegistrationCreate) {
+        DestroyHandleInContextChecked(prepared->DriverSecurity, bindingHandle, __func__);
     }
-    __ReleaseMemoryHandleReference(bindingHandle, __func__);
-    __ReleaseMemoryHandleReference(prepared->DriverSecurity->GlobalHandleID, __func__);
+    ReleaseGlobalHandleChecked(bindingHandle, __func__);
+    ReleaseGlobalHandleChecked(prepared->DriverSecurity->GlobalHandleID, __func__);
     kfree(prepared);
 }
 
@@ -502,7 +520,7 @@ __FreeUnpublishedBinding(
 
     DMARecoveryGroupRelease(&binding->Group);
     kfree(binding);
-    __ReleaseMemoryHandleReference(manager->ID, __func__);
+    ReleaseGlobalHandleChecked(manager->ID, __func__);
 }
 
 // Hold UpdateLock. Create the driver's handle for the binding and take the
@@ -555,7 +573,7 @@ __CreateBindingHandle(
     return OS_EOK;
 
 close_binding:
-    DMABindingCloseLocked(binding);
+    __CloseBindingLocked(binding);
     MutexUnlock(&manager->Lock);
     return status;
 }
@@ -598,7 +616,7 @@ DMAManagerPrepareBinding(
     registration = kmalloc(sizeof(DMABindingRegistration_t));
     if (registration == NULL) {
         ERROR("DMAManagerPrepareBinding: binding registration allocation for manager %u failed", manager->ID);
-        __ReleaseMemoryHandleReference(driverSecurity->GlobalHandleID, __func__);
+        ReleaseGlobalHandleChecked(driverSecurity->GlobalHandleID, __func__);
         return OS_EOOM;
     }
 
@@ -619,7 +637,7 @@ DMAManagerPrepareBinding(
 
     // A retry already holds a reference to the existing binding. Only a new
     // request creates a binding and its handle.
-    if (registration->CreatesBinding) {
+    if (registration->Mode == DMARegistrationCreate) {
         status = __CreateBinding(
             manager,
             parameters,
@@ -659,14 +677,14 @@ error:
         // The handle was created, but a later step failed. The driver might
         // already have closed and freed the binding, so clean up via the saved
         // handle ID without touching the binding pointer.
-        __DestroyUnpublishedHandle(driverSecurity, bindingHandle);
+        DestroyHandleInContextChecked(driverSecurity, bindingHandle, __func__);
     } else if (binding != NULL) {
         __FreeUnpublishedBinding(binding);
     }
 
-    __ReleaseMemoryHandleReference(driverSecurity->GlobalHandleID, __func__);
+    ReleaseGlobalHandleChecked(driverSecurity->GlobalHandleID, __func__);
     kfree(registration);
-    __BlockFailedUnitGroupsForBinding(manager);
+    DMABindingBlockFailedUnits(manager);
     return status;
 }
 
@@ -696,7 +714,7 @@ DMAManagerPublishBinding(
         goto unlock;
     }
 
-    if (prepared->CreatesBinding) {
+    if (prepared->Mode == DMARegistrationCreate) {
         assert(binding->State == DMABindingPreparing);
         bindingState = &prepared->Attachment->Binding;
         assert(bindingState->Current == NULL);
@@ -704,10 +722,12 @@ DMAManagerPublishBinding(
         binding->Attachment = prepared->Attachment;
         bindingState->Current = binding;
         bindingState->OwnerSecurityID = binding->OwnerSecurityID;
+        bindingState->RequestSecurityID = binding->OwnerSecurityID;
         bindingState->RequestId = binding->RequestId;
         bindingState->Generation = binding->Generation;
 
-        // The first binding in a domain fixes the owner security ID for the rest.
+        // The first binding in a domain fixes the owner security ID for the
+        // rest, until no member has a binding any more.
         if (prepared->Attachment->Domain != NULL) {
             prepared->Attachment->Domain->OwnerSecurityID = binding->OwnerSecurityID;
         }
@@ -721,14 +741,14 @@ unlock:
     if (status != OS_EOK) {
         WARNING("DMAManagerPublishBinding: manager %u, binding %u publication refused: %u",
                 manager->ID, binding->ID, status);
-        __BlockFailedUnitGroupsForBinding(manager);
+        DMABindingBlockFailedUnits(manager);
         return status;
     }
 
     TRACE("DMAManagerPublishBinding: binding %u (generation %llu) published on manager %u",
           binding->ID, (unsigned long long)binding->Generation, manager->ID);
     __FinishBindingRegistration(registration, false);
-    __BlockFailedUnitGroupsForBinding(manager);
+    DMABindingBlockFailedUnits(manager);
     return OS_EOK;
 }
 
@@ -742,356 +762,15 @@ DMAManagerCancelBinding(
         return;
     }
 
-    if (prepared->CreatesBinding) {
+    if (prepared->Mode == DMARegistrationCreate) {
         // Extra handle references may delay the close callback. Mark this
         // unpublished binding closed right away while keeping earlier request
         // history intact.
         MutexLock(&prepared->Manager->Lock);
-        DMABindingCloseLocked(prepared->Binding);
+        __CloseBindingLocked(prepared->Binding);
         MutexUnlock(&prepared->Manager->Lock);
         TRACE("DMAManagerCancelBinding: binding %u on manager %u cancelled before publication",
               prepared->Binding->ID, prepared->Manager->ID);
     }
     __FinishBindingRegistration(registration, true);
-}
-
-// Requires group->Lock or group->Access.Lock, and a binding reference. The
-// binding and its recovery group must be live. For a domain member, the unit must not
-// have failed. Returns OS_ECANCELLED, or the unit failure from
-// DMAIOMMUUnitCheck. Sharing this helper ensures context publish and
-// operation checks follow the exact same rules.
-oserr_t
-DMABindingCheckLiveLocked(
-    _In_ DMABinding_t* binding)
-{
-    if (binding->State != DMABindingLive || binding->Group->Access.State != DMARecoveryLive) {
-        return OS_ECANCELLED;
-    }
-
-    if (binding->Attachment->Domain != NULL) {
-        // A domain always has a referenced unit. Its failure latch is safe to
-        // read under Access.Lock and does not log or take the unit mutex.
-        return DMAIOMMUUnitCheck(binding->Attachment->Domain->Unit);
-    }
-    return OS_EOK;
-}
-
-// Requires group->Lock. Checks that the caller may open a context on the
-// binding, and if so reserves the binding for it. Only one context can be
-// attached to a binding, and the count of running operations must have room
-// for this open. From the moment the context pointer is set, a cancel pass can
-// reach the new SHM context, which is set up but has no address space yet. So
-// this open is counted as a running operation before the lock is dropped, and
-// stop cleanup waits for it while the address space is created or referenced.
-// The address limit is the lower of the attachment limit and the one the
-// caller asked for. Returns OS_EPERMISSIONS for a binding owned by another
-// caller, OS_ECANCELLED for an old generation or a stopped binding, OS_EBUSY if
-// a context is already attached, or OS_EOVERFLOW.
-static oserr_t
-__ReserveContextLocked(
-    _In_  DMABinding_t*                     binding,
-    _In_  const MSContextSecurity_t*        caller,
-    _In_  const OSDmaBoundOpenParameters_t* parameters,
-    _In_  SHMDeviceContext_t*               context,
-    _Out_ DMABindingContextConfig_t*        configurationOut)
-{
-    oserr_t status;
-
-    if (binding->OwnerSecurityID != (uint64_t)caller->GlobalHandleID) {
-        return OS_EPERMISSIONS;
-    }
-
-    if (binding->Generation != parameters->Generation) {
-        return OS_ECANCELLED;
-    }
-
-    status = DMABindingCheckLiveLocked(binding);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    if (binding->Context.Pointer != NULL) {
-        return OS_EBUSY;
-    }
-
-    configurationOut->CachePolicy = binding->Attachment->Configuration.CachePolicy;
-    configurationOut->AddressLimit = binding->Attachment->Configuration.AddressLimit;
-    if (parameters->AddressLimit < configurationOut->AddressLimit) {
-        configurationOut->AddressLimit = parameters->AddressLimit;
-    }
-
-    SpinlockAcquireIrq(&binding->Group->Access.Lock);
-    status = DMARecoveryAddOperationLocked(&binding->Group->Access);
-    if (status == OS_EOK) {
-        binding->Context.Pointer = context;
-        binding->Context.Phase = DMABindingContextPreparing;
-    }
-    SpinlockReleaseIrq(&binding->Group->Access.Lock);
-    return status;
-}
-
-// Get the address space the binding's context will use. A device in a domain
-// shares the domain's address space, so that one is referenced. Any other
-// device gets a new direct address space built from its ranges. On success the
-// caller holds one reference to configuration->AddressSpace.
-static oserr_t
-__AcquireAddressSpace(
-    _In_    DMABinding_t*              binding,
-    _InOut_ DMABindingContextConfig_t* configuration)
-{
-    oserr_t status;
-
-    if (binding->Attachment->Domain != NULL) {
-        // The domain cannot go away while its attachments exist, and this
-        // binding keeps its attachment alive. So the domain's address space is
-        // safe to reference here. All members of the domain share this one
-        // space and its IOVA allocator.
-        configuration->AddressSpace = binding->Attachment->Domain->AddressSpace;
-        status = DMAAddressSpaceAcquire(configuration->AddressSpace);
-        if (status != OS_EOK) {
-            configuration->AddressSpace = NULL;
-        }
-        return status;
-    }
-
-    return DMAAddressSpaceCreateDirect(
-        binding->Attachment->Configuration.Ranges,
-        binding->Attachment->Configuration.RangeCount,
-        &configuration->AddressSpace
-    );
-}
-
-oserr_t
-DMABindingAttachContext(
-    _In_  uuid_t                            handle,
-    _In_  const OSDmaBoundOpenParameters_t* parameters,
-    _In_  SHMDeviceContext_t*               context,
-    _Out_ DMABinding_t**                    bindingOut,
-    _Out_ DMABindingContextConfig_t*        configurationOut)
-{
-    MSContextSecurity_t*      caller = MemorySpaceGetSecurityContext();
-    DMABinding_t*             binding;
-    DMABindingContextConfig_t configuration = { 0 };
-    oserr_t                   status;
-
-    if (parameters->Generation == 0) {
-        WARNING("DMABindingAttachContext: context open on binding %u rejected, generation must be non-zero", handle);
-        return OS_EINVALPARAMS;
-    }
-
-    if (caller == NULL) {
-        WARNING("DMABindingAttachContext: context open on binding %u denied, the caller has no security context", handle);
-        return OS_EPERMISSIONS;
-    }
-
-    status = AcquireHandleReferenceInContext(
-        caller,
-        handle,
-        HandleTypeDMABinding,
-        (void**)&binding
-    );
-    if (status != OS_EOK) {
-        WARNING("DMABindingAttachContext: context open failed, binding reference %u unavailable: %u", handle, status);
-        return status;
-    }
-
-    MutexLock(&binding->Group->Lock);
-    status = __ReserveContextLocked(binding, caller, parameters, context, &configuration);
-    MutexUnlock(&binding->Group->Lock);
-    if (status != OS_EOK) {
-        if (status == OS_EOVERFLOW) {
-            ERROR("DMABindingAttachContext: binding %u cannot open a context, the operation count is exhausted",
-                  binding->ID);
-        } else {
-            WARNING("DMABindingAttachContext: context open on binding %u refused: %u", binding->ID, status);
-        }
-        __BlockFailedUnitGroupsForBinding(binding->Manager);
-        __ReleaseMemoryHandleReference(binding->ID, __func__);
-        return status;
-    }
-
-    status = __AcquireAddressSpace(binding, &configuration);
-    if (status != OS_EOK) {
-        ERROR("DMABindingAttachContext: address-space setup for binding %u failed: %u", binding->ID, status);
-        goto cancel;
-    }
-
-    // Check once more that the binding and the unit are still healthy before
-    // handing the address space to the caller.
-    status = DMABindingCheckOperation(binding);
-    if (status != OS_EOK) {
-        WARNING("DMABindingAttachContext: context open on binding %u cancelled, binding is no longer usable: %u",
-                binding->ID, status);
-        DMAAddressSpaceRelease(&configuration.AddressSpace);
-        goto cancel;
-    }
-
-    // Only fill in the outputs after setup succeeded. The context takes over
-    // the address space reference. The caller finishes the open later, by
-    // publishing the context or cancelling it.
-    *configurationOut = configuration;
-    *bindingOut = binding;
-    return OS_EOK;
-
-cancel:
-    // Detaching also removes the running operation counted above.
-    __BlockFailedUnitGroupsForBinding(binding->Manager);
-    DMABindingDetachContext(&binding, context);
-    return status;
-}
-
-oserr_t
-DMABindingPublishContext(
-    _In_ DMABinding_t* binding)
-{
-    oserr_t status;
-
-    MutexLock(&binding->Group->Lock);
-    SpinlockAcquireIrq(&binding->Group->Access.Lock);
-    assert(binding->Context.Phase == DMABindingContextPreparing);
-
-    status = DMABindingCheckLiveLocked(binding);
-    if (status == OS_EOK) {
-        binding->Context.Phase = DMABindingContextLive;
-        DMARecoveryRemoveOperationLocked(&binding->Group->Access);
-    }
-    SpinlockReleaseIrq(&binding->Group->Access.Lock);
-    MutexUnlock(&binding->Group->Lock);
-
-    if (status != OS_EOK) {
-        WARNING("DMABindingPublishContext: context publish on binding %u refused: %u", binding->ID, status);
-    }
-
-    __BlockFailedUnitGroupsForBinding(binding->Manager);
-    return status;
-}
-
-void
-DMABindingDetachContext(
-    _InOut_ DMABinding_t**      binding,
-    _In_    SHMDeviceContext_t* context)
-{
-    DMABinding_t* current = *binding;
-    bool          preparing;
-
-    if (current == NULL) {
-        return;
-    }
-
-    *binding = NULL;
-
-    MutexLock(&current->Group->Lock);
-    assert(current->Context.Pointer == context);
-    preparing = current->Context.Phase == DMABindingContextPreparing;
-
-    SpinlockAcquireIrq(&current->Group->Access.Lock);
-    current->Context.Pointer = NULL;
-    current->Context.Phase = DMABindingContextNone;
-    SpinlockReleaseIrq(&current->Group->Access.Lock);
-    MutexUnlock(&current->Group->Lock);
-
-    if (preparing) {
-        // Cancelling an open before it finishes publishing may be the last
-        // active operation in the group. Use DMABindingEndOperation so any
-        // service waiting to retry stop gets notified.
-        DMABindingEndOperation(current);
-    }
-    __ReleaseMemoryHandleReference(current->ID, __func__);
-}
-
-// Hold group->Access.Lock. Checks whether a binding can start a DMA operation.
-// A release operation frees mappings, so it is still allowed after the group
-// stops. It waits with OS_EBUSY only while the group is Blocked (stop not yet
-// confirmed) or while stop cleanup is already freeing those same mappings.
-// Returns OS_ECANCELLED if the binding, context, or manager closed, OS_EBUSY
-// when a release must wait, or the unit error from DMABindingCheckLiveLocked.
-static oserr_t
-__CheckOperationAllowedLocked(
-    _In_ DMABinding_t* binding,
-    _In_ bool          release)
-{
-    DMARecoveryGroup_t* group = binding->Group;
-    oserr_t             status = DMABindingCheckLiveLocked(binding);
-
-    if (release && group->Access.State != DMARecoveryLive) {
-        status = group->Access.State == DMARecoveryBlocked ||
-            group->Access.Cleaning ? OS_EBUSY : OS_EOK;
-    }
-
-    if (group->Access.ManagerClosed) {
-        status = OS_ECANCELLED;
-    }
-
-    if (status == OS_EOK && binding->Context.Phase != DMABindingContextLive) {
-        status = OS_ECANCELLED;
-    }
-    return status;
-}
-
-oserr_t
-DMABindingBeginOperation(
-    _In_  DMABinding_t* binding,
-    _In_  bool          release,
-    _Out_ bool*         stoppedOut)
-{
-    DMARecoveryGroup_t* group = binding->Group;
-    oserr_t             status;
-
-    // Propagate any new IOMMU unit failures before taking Access.Lock because
-    // blocking failed-unit groups takes mutexes and walks domains.
-    status = DMARecoveryCheckFailures(binding->Manager);
-    if (status != OS_EOK) {
-        ERROR("DMABindingBeginOperation: failure propagation for binding %u failed: %u", binding->ID, status);
-    }
-
-    SpinlockAcquireIrq(&group->Access.Lock);
-    status = __CheckOperationAllowedLocked(binding, release);
-
-    // Count the operation, so stop cleanup waits for it to end. For a release
-    // on a stopped group, stoppedOut tells the caller the device is already
-    // known to be stopped.
-    if (status == OS_EOK) {
-        status = DMARecoveryAddOperationLocked(&group->Access);
-    }
-    if (status == OS_EOK) {
-        *stoppedOut = release && (group->Access.State == DMARecoveryStopConfirmed ||
-                                 group->Access.State == DMARecoveryStopCleaned);
-    }
-    SpinlockReleaseIrq(&group->Access.Lock);
-
-    if (status == OS_EOVERFLOW) {
-        ERROR("DMABindingBeginOperation: binding %u cannot start an operation, the operation count is exhausted",
-              binding->ID);
-    }
-    return status;
-}
-
-oserr_t
-DMABindingCheckOperation(
-    _In_ DMABinding_t* binding)
-{
-    oserr_t status;
-
-    // Check for recent IOMMU failures before reading the fast spinlock state.
-    status = DMARecoveryCheckFailures(binding->Manager);
-    if (status != OS_EOK) {
-        ERROR("DMABindingCheckOperation: failure propagation for binding %u failed: %u", binding->ID, status);
-    }
-
-    SpinlockAcquireIrq(&binding->Group->Access.Lock);
-    status = DMABindingCheckLiveLocked(binding);
-    SpinlockReleaseIrq(&binding->Group->Access.Lock);
-    return status;
-}
-
-// Blocks the binding's recovery group and cancels all open SHM contexts in it.
-void
-DMABindingRevoke(
-    _In_ DMABinding_t* binding)
-{
-    MutexLock(&binding->Manager->Lock);
-    DMARecoveryBlockLocked(binding->Manager, binding->Group);
-    MutexUnlock(&binding->Manager->Lock);
-    DMARecoveryCancel(binding->Group);
-    __BlockFailedUnitGroupsForBinding(binding->Manager);
 }

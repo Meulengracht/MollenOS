@@ -26,7 +26,8 @@
  * created. Probe reads the capability registers. Neither writes anything.
  * Start brings up the invalidation queue and an empty root table, and turns
  * translation on. Teardown turns translation and the queue off before it frees
- * their memory.
+ * their memory. VTDUnitStop only turns translation off, right before the machine
+ * powers off or resets.
  * The caller must stop all DMA through the unit before it starts or tears it
  * down.
  */
@@ -728,6 +729,52 @@ VTDUnitGetBackend(
     _In_ VTDUnit_t* unit)
 {
     return unit == NULL ? NULL : unit->Base.Backend;
+}
+
+// Does not use __IssueCommand and __WaitStatus. They keep the pending command
+// in the unit's record and check the queue, and this call may do neither (see
+// vtd.h). The command value is built from the status register, so everything
+// else that is on stays on. The one-shot bits are cleared, because writing them
+// back would repeat their action.
+oserr_t
+VTDUnitStop(
+    _In_ VTDUnit_t* unit)
+{
+    DMAIOMMUDeadline_t deadline;
+    uint32_t           globalStatus;
+    oserr_t            status;
+
+    if (unit == NULL) {
+        ERROR("VTDUnitStop: missing unit");
+        return OS_EINVALPARAMS;
+    }
+
+    globalStatus = __VTDRead32(unit->Base.Registers, VTD_GLOBAL_STATUS);
+    if ((globalStatus & VTD_GLOBAL_TRANSLATION) == 0) {
+        return OS_EOK;
+    }
+
+    // The write comes before the clock is needed, so the unit gets the command
+    // even if the wait can't begin.
+    __VTDWrite32(
+        unit->Base.Registers,
+        VTD_GLOBAL_COMMAND,
+        globalStatus & ~(VTD_GLOBAL_ONE_SHOT | VTD_GLOBAL_TRANSLATION)
+    );
+
+    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    while ((__VTDRead32(unit->Base.Registers, VTD_GLOBAL_STATUS) & VTD_GLOBAL_TRANSLATION) != 0) {
+        if (DMAIOMMUDeadlineExpired(&deadline)) {
+            return OS_ETIMEOUT;
+        }
+    }
+
+    DEBUG("VTDUnitStop: unit at %llx no longer translates", unit->Description.RegisterBase);
+    return OS_EOK;
 }
 
 // Turns translation off, after the start's last global command has taken

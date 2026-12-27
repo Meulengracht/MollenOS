@@ -35,6 +35,10 @@ DECL_STRUCT(SHMDeviceContext);
 DECL_STRUCT(SHMDeviceMapping);
 DECL_STRUCT(SHMRecord);
 
+// Maximum translated bounce storage per device mapping, in bytes.
+// Direct bounce mappings are not subject to this limit.
+#define SHM_DEVICE_TRANSLATED_BOUNCE_LIMIT DMA_TRANSLATED_BOUNCE_LIMIT
+
 /**
  * @brief Tracks an active operation on a context or mapping record.
  *
@@ -91,7 +95,7 @@ enum SHMDeviceOperationKind {
  *         OS_EOVERFLOW if the reference count is already at its maximum.
  *         A failed call adds no reference.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextAcquire(
     _In_ SHMDeviceContext_t* context);
 
@@ -103,7 +107,7 @@ SHMDeviceContextAcquire(
  * @param context Pointer to the reference to release. If this is NULL, or points
  *                to a NULL pointer, nothing happens.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMDeviceContextRelease(
     _InOut_ SHMDeviceContext_t** context);
 
@@ -119,9 +123,24 @@ SHMDeviceContextRelease(
  * @return OS_EOK on success, or OS_EBUSY if a mapping still exists. On failure
  *         the pointer is left as it was.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextClose(
     _InOut_ SHMDeviceContext_t** context);
+
+/**
+ * @brief Parameters describing a single SHM range to map for DMA.
+ *
+ * Groups the range bounds, transfer direction, mapping mode, and optional
+ * device alignment limits into one struct shared across SHMDeviceMap and
+ * layout preparation.
+ */
+typedef struct SHMDeviceMapRequest {
+    size_t                           Offset;
+    size_t                           Length;
+    enum DMADirection                Direction;
+    enum SHMDeviceMappingKind        Kind;
+    const struct DMAMapRequirements* Requirements;
+} SHMDeviceMapRequest_t;
 
 /**
  * @brief Prepare a range of an SHM buffer so a device can use it.
@@ -152,7 +171,7 @@ SHMDeviceContextClose(
  * shares cache lines. The storage is rounded up to whole granules and zeroed
  * before the device can reach it, and the device reaches that padding too.
  * The mapping still has one segment of exactly the requested length. Such a
- * mapping holds at most 262144 bytes of storage.
+ * mapping holds at most SHM_DEVICE_TRANSLATED_BOUNCE_LIMIT bytes of storage.
  *
  * StreamingDirect, Persistent and Shared work on the original pages. On a
  * streaming mapping, call SHMDeviceSyncForDevice before each transfer and
@@ -181,15 +200,11 @@ SHMDeviceContextClose(
  *                  is done.
  * @param context Context. Hold a reference until the call returns.
  * @param shmID Buffer to use.
- * @param offset First byte of the range, counted from the start of the buffer.
- * @param length Nonzero number of bytes. The range must fit in the buffer.
- * @param direction Which way data will move for this mapping.
- * @param kind How the mapping uses buffer pages and handles CPU caches.
- * @param requirements Optional limits on each device segment. A zero field
- *                     means no limit. Nonzero values must be powers of two.
- *                     The mapped length must be a multiple of LengthAlignment,
- *                     and the kernel never pads it. Only StreamingBounce can
- *                     meet these limits by copying.
+ * @param request Range, direction, mapping kind, and optional segment limits.
+ *                A zero requirement field means no limit. Nonzero values must
+ *                be powers of two. The mapped length must be a multiple of
+ *                LengthAlignment, and the kernel never pads it. Only
+ *                StreamingBounce can meet these limits by copying.
  * @param mappingOut Address of a pointer that is NULL on entry. Receives the
  *                   mapping, which the caller must release.
  * @return OS_EOK on success. OS_EINVALPARAMS for NULL arguments, a bad range,
@@ -201,7 +216,8 @@ SHMDeviceContextClose(
  *         the alignment cannot be met, or if the storage cannot be shared.
  *         OS_EINCOMPLETE if a page in the range was never allocated.
  *         OS_EBUFFER if a translated bounce copy would need more than
- *         262144 bytes of storage. A smaller range can still be mapped.
+ *         SHM_DEVICE_TRANSLATED_BOUNCE_LIMIT bytes of storage. A smaller range
+ *         can still be mapped.
  *         OS_EOVERFLOW if the context cannot take another reference.
  *         OS_EOOM if an allocation fails.
  *         OS_ECANCELLED if the binding closes during setup.
@@ -213,17 +229,13 @@ SHMDeviceContextClose(
  *         while installing the addresses. Those are never retried with bounce
  *         pages. Failure leaves *mappingOut unchanged.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceMap(
-    _In_    SHMDeviceOperation_t*            operation,
-    _In_    SHMDeviceContext_t*              context,
-    _In_    uuid_t                           shmID,
-    _In_    size_t                           offset,
-    _In_    size_t                           length,
-    _In_    enum DMADirection                direction,
-    _In_    enum SHMDeviceMappingKind        kind,
-    _In_    const struct DMAMapRequirements* requirements,
-    _InOut_ SHMDeviceMapping_t**             mappingOut);
+    _In_    SHMDeviceOperation_t*        operation,
+    _In_    SHMDeviceContext_t*          context,
+    _In_    uuid_t                       shmID,
+    _In_    const SHMDeviceMapRequest_t* request,
+    _InOut_ SHMDeviceMapping_t**         mappingOut);
 
 /**
  * @brief Add one persistent use before submitting work to the device.
@@ -249,11 +261,11 @@ SHMDeviceMap(
  *         Errors from SHMAccessBegin and SHMAccessExtend are returned as they
  *         are.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceBeginUse(
-    _In_ SHMDeviceOperation_t*       operation,
-    _In_ SHMDeviceMapping_t*         mapping,
-    _In_ const struct SHMAccessWait* wait);
+    _In_     SHMDeviceOperation_t*       operation,
+    _In_     SHMDeviceMapping_t*         mapping,
+    _In_Opt_ const struct SHMAccessWait* wait);
 
 /**
  * @brief End one persistent use after the device work has finished.
@@ -269,7 +281,7 @@ SHMDeviceBeginUse(
  *         with no active use, or an invalid token. OS_ECANCELLED if stop
  *         cleanup already ran.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceEndUse(
     _In_ SHMDeviceOperation_t* operation,
     _In_ SHMDeviceMapping_t*   mapping);
@@ -313,7 +325,7 @@ SHMDeviceEndUse(
  *         is confirmed stopped, the same as for SHMDeviceMap. In that case the
  *         CPU view of the new buffer is still detached.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceAllocate(
     _In_    SHMDeviceOperation_t*         operation,
     _In_    SHMDeviceContext_t*           context,
@@ -358,7 +370,7 @@ SHMDeviceAllocate(
  *         without a known cache policy. Errors from SHMCreateStorage are
  *         returned as they are. Nothing stays allocated on failure.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceCreateStorage(
     _In_  SHMDeviceOperation_t* operation,
     _In_  SHMDeviceContext_t*   context,
@@ -400,13 +412,13 @@ SHMDeviceCreateStorage(
  *         cleanup is done.
  *         Errors from SHMAccessBegin are returned as they are.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceSyncForDevice(
-    _In_ SHMDeviceOperation_t*       operation,
-    _In_ SHMDeviceMapping_t*         mapping,
-    _In_ size_t                      offset,
-    _In_ size_t                      length,
-    _In_ const struct SHMAccessWait* wait);
+    _In_     SHMDeviceOperation_t*       operation,
+    _In_     SHMDeviceMapping_t*         mapping,
+    _In_     size_t                      offset,
+    _In_     size_t                      length,
+    _In_Opt_ const struct SHMAccessWait* wait);
 
 /**
  * @brief Make finished device writes visible to the CPU and end device access.
@@ -431,7 +443,7 @@ SHMDeviceSyncForDevice(
  *         streaming one, a bad range, an invalid token, or a mapping with no
  *         active transfer. OS_ECANCELLED if stop cleanup already ran.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceSyncForCpu(
     _In_ SHMDeviceOperation_t* operation,
     _In_ SHMDeviceMapping_t*   mapping,
@@ -460,7 +472,7 @@ SHMDeviceSyncForCpu(
  *         device addresses twice. The mapping can no longer be used for
  *         transfers or segment queries after that.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceUnmap(
     _In_    SHMDeviceOperation_t* operation,
     _InOut_ SHMDeviceMapping_t**  mapping);
@@ -481,7 +493,7 @@ SHMDeviceUnmap(
  *         begun, also returns NULL and sets *countOut to 0. The backing memory
  *         stays pinned until the token ends.
  */
-KERNELABI KERNELAPI const struct DMASegment*
+KERNELAPI const struct DMASegment* KERNELABI
 SHMDeviceMappingSegments(
     _In_  SHMDeviceOperation_t*     operation,
     _In_  const SHMDeviceMapping_t* mapping,
@@ -499,7 +511,7 @@ SHMDeviceMappingSegments(
  *                is freed or handed to the context's stop cleanup.
  * @return OS_EOK once the mapping is freed or handed to stop cleanup.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMDeviceAbandon(
     _InOut_ SHMDeviceMapping_t** mapping);
 
@@ -513,7 +525,7 @@ SHMDeviceAbandon(
  * @return OS_EOK if every mapping was visited. OS_EBUSY or OS_EOVERFLOW means
  *         some work is still not blocked, so call this again.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextRevoke(
     _In_ SHMDeviceContext_t* context);
 
@@ -529,7 +541,7 @@ SHMDeviceContextRevoke(
  * @param context Context whose device has stopped accessing memory.
  * @return OS_EOK, or the first reference, busy or address-release error.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextCompleteStop(
     _In_ SHMDeviceContext_t* context);
 
@@ -540,7 +552,7 @@ SHMDeviceContextCompleteStop(
  * builds the fixed address rules for direct DMA, without holding the group
  * lock. On error, *contextOut is left as it was.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextPrepareBound(
     _In_  uuid_t                            binding,
     _In_  const OSDmaBoundOpenParameters_t* parameters,
@@ -549,7 +561,7 @@ SHMDeviceContextPrepareBound(
 /**
  * @brief Finishes publishing a bound context after its handle was copied to user space.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextPublishBound(
     _In_ SHMDeviceContext_t* context);
 
@@ -559,7 +571,7 @@ SHMDeviceContextPublishBound(
  * Sets *context to NULL. The operation count taken during setup is dropped when
  * the last short-lived reference is released.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMDeviceContextCancelBound(
     _InOut_ SHMDeviceContext_t** context);
 
@@ -570,7 +582,7 @@ SHMDeviceContextCancelBound(
  * it drops the context reference. A recovery pass that holds a short-lived
  * reference releases it with SHMDeviceContextRelease.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMDeviceContextAbandon(
     _InOut_ SHMDeviceContext_t** context);
 
@@ -584,7 +596,7 @@ SHMDeviceContextAbandon(
  * returns OS_EFORKED, the kernel worker thread keeps the token and ends it when
  * it finishes.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceContextBeginOperation(
     _In_  SHMRecord_t*                record,
     _In_  SHMDeviceContext_t*         context,
@@ -596,7 +608,7 @@ SHMDeviceContextBeginOperation(
  *
  * The record and token rules are the same as for SHMDeviceContextBeginOperation.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceMappingBeginOperation(
     _In_  SHMRecord_t*                record,
     _In_  SHMDeviceMapping_t*         mapping,
@@ -606,14 +618,14 @@ SHMDeviceMappingBeginOperation(
 /**
  * @brief Checks that a bound context's binding is still live before work is committed.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceOperationCheck(
     _In_ const SHMDeviceOperation_t* operation);
 
 /**
  * @brief Clears the token and the record slot, lowers the group's operation count and drops references.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 SHMDeviceOperationEnd(
     _InOut_ SHMDeviceOperation_t** operation);
 
@@ -626,7 +638,7 @@ SHMDeviceOperationEnd(
  * this returns OS_EBUSY. It keeps the operation count and the pinned pages,
  * because there is no way to tell what state the operation left behind.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMDeviceOperationCancel(
     _In_ SHMRecord_t* record);
 

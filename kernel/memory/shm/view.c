@@ -25,9 +25,9 @@
 #include <heap.h>
 #include <shm/shm.h>
 #include <shm/view.h>
+#include <utils/range.h>
 
 #include "private.h"
-#include "../space/private.h"
 
 static oserr_t
 __ValidateExportPolicy(
@@ -52,7 +52,7 @@ __ValidateExportPolicy(
         return OS_EINVALPARAMS;
     }
 
-    if (!__SHMRangeContains(0, source->Length, options->Data.SHM.Offset, options->Data.SHM.Length)) {
+    if (!RangeContains(0, source->Length, options->Data.SHM.Offset, options->Data.SHM.Length)) {
         return OS_EINVALPARAMS;
     }
     return OS_EOK;
@@ -74,11 +74,61 @@ SHMReferenceForExport(
     
     status = __ValidateExportPolicy(options, &source);
     if (status != OS_EOK) {
-        ReleaseGlobalHandle(source.GlobalHandleID);
+        ReleaseGlobalHandleChecked(source.GlobalHandleID, __func__);
         return status;
     }
 
     *handleTypeOut = source.Type;
+    return OS_EOK;
+}
+
+uuid_t
+SHMViewBufferID(
+    _In_ const SHMView_t* view)
+{
+    if (view == NULL || view->Buffer == NULL) {
+        return UUID_INVALID;
+    }
+    return view->Buffer->ID;
+}
+
+oserr_t
+SHMViewValidatePhysicalPages(
+    _In_ const SHMView_t* view,
+    _In_ size_t           offset,
+    _In_ const uintptr_t* pages,
+    _In_ size_t           pageCount)
+{
+    const struct SHMBuffer* buffer;
+    size_t                  pageSize;
+    size_t                  index;
+    size_t                  i;
+
+    if (view == NULL || view->Buffer == NULL || pages == NULL || pageCount == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    buffer = view->Buffer;
+    pageSize = GetMemorySpacePageSize();
+    if (offset > SIZE_MAX - buffer->Offset || (buffer->Offset + offset) % pageSize != 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (pageCount > SIZE_MAX / pageSize ||
+        !RangeContains(view->Offset, view->Length, offset, pageCount * pageSize)) {
+        return OS_EPERMISSIONS;
+    }
+
+    index = (buffer->Offset + offset) / pageSize;
+    if (pageCount > (size_t)buffer->PageCount || index > (size_t)buffer->PageCount - pageCount) {
+        return OS_EPERMISSIONS;
+    }
+
+    for (i = 0; i < pageCount; i++) {
+        if (pages[i] != buffer->Pages[index + i]) {
+            return OS_EPERMISSIONS;
+        }
+    }
     return OS_EOK;
 }
 
@@ -100,7 +150,7 @@ SHMViewValidateMapping(
         return OS_EINVALPARAMS;
     }
 
-    if (!__SHMRangeContains(view->Offset, view->Length, offset, length)) {
+    if (!RangeContains(view->Offset, view->Length, offset, length)) {
         return OS_EPERMISSIONS;
     }
 
@@ -196,24 +246,24 @@ __DeleteView(
 {
     SHMView_t* view = resource;
 
-    ReleaseGlobalHandle(view->Buffer->ID);
+    ReleaseGlobalHandleChecked(view->Buffer->ID, __func__);
     kfree(view);
 }
 
 oserr_t
 SHMViewCreate(
-    _In_  const SHMReference_t* source,
-    _In_  size_t                offset,
-    _In_  size_t                length,
-    _In_  GrantTokenScope_t     scope,
-    _In_  MSContextSecurity_t*  receiver,
-    _Out_ SHMHandle_t*          handle)
+    _In_     const SHMReference_t* source,
+    _In_     size_t                offset,
+    _In_     size_t                length,
+    _In_     GrantTokenScope_t     scope,
+    _In_Opt_ MSContextSecurity_t*  receiver,
+    _Out_    SHMHandle_t*          handle)
 {
     SHMView_t*  view;
     SHMHandle_t result = { 0 };
     oserr_t     status;
 
-    if (length == 0 || !__SHMRangeContains(0, source->Length, offset, length)) {
+    if (length == 0 || !RangeContains(0, source->Length, offset, length)) {
         return OS_EINVALPARAMS;
     }
 
@@ -262,9 +312,9 @@ SHMViewCreate(
 
 oserr_t
 SHMAttachToken(
-    _In_  const GrantToken_t* token,
-    _In_  MSContextSecurity_t* receiver,
-    _Out_ SHMHandle_t*        handle)
+    _In_     const GrantToken_t*  token,
+    _In_Opt_ MSContextSecurity_t* receiver,
+    _Out_    SHMHandle_t*         handle)
 {
     GrantToken_t   tokenCopy;
     SHMReference_t source;
@@ -298,7 +348,7 @@ SHMAttachToken(
         receiver,
         handle
     );
-    ReleaseGlobalHandle(sourceID);
+    ReleaseGlobalHandleChecked(sourceID, __func__);
 
     return status;
 }
@@ -307,19 +357,7 @@ oserr_t
 SHMViewCleanup(
     _In_ uuid_t viewID)
 {
-    MemorySpace_t*    memorySpace = GetCurrentMemorySpace();
-    struct MSContext* context = __MSContextGet(memorySpace);
-    oserr_t           status;
-
-    if (context == NULL) {
-        return OS_EOK;
-    }
-
-    // Keep each record valid until unmap removes it or leaves it for retry.
-    MutexLock(&context->UserCopyLock);
-    status = MSMappingCleanup(memorySpace, viewID);
-    MutexUnlock(&context->UserCopyLock);
-    return status;
+    return MemorySpaceCleanupSHMView(GetCurrentMemorySpace(), viewID);
 }
 
 oserr_t
@@ -331,20 +369,21 @@ SHMViewMap(
     _In_    size_t       length,
     _In_    unsigned int access)
 {
-    struct SHMBuffer* buffer = view->Buffer;
-    MemorySpace_t*    memorySpace = GetCurrentMemorySpace();
-    struct MSContext* context = __MSContextGet(memorySpace);
-    size_t            pageSize = GetMemorySpacePageSize();
-    size_t            previousDisplacement = (vaddr_t)handle->Buffer % pageSize;
-    size_t            actual;
-    size_t            first;
-    size_t            span;
-    unsigned int      flags = MAPPING_USERSPACE | MAPPING_PERSISTENT | MAPPING_COMMIT;
-    vaddr_t           address;
-    oserr_t           status;
-    oserr_t           cleanupStatus;
+    struct SHMBuffer*            buffer = view->Buffer;
+    MemorySpace_t*               memorySpace = GetCurrentMemorySpace();
+    size_t                       pageSize = GetMemorySpacePageSize();
+    size_t                       previousDisplacement = (vaddr_t)handle->Buffer % pageSize;
+    vaddr_t                      previousAddress = 0;
+    size_t                       previousLength = 0;
+    size_t                       actual;
+    size_t                       first;
+    size_t                       span;
+    unsigned int                 flags = MAPPING_USERSPACE | MAPPING_PERSISTENT | MAPPING_COMMIT;
+    struct MemorySpaceMapOptions options;
+    vaddr_t                      address;
+    oserr_t                      status;
 
-    if (length == 0 || !__SHMRangeContains(0, view->Length, offset, length)) {
+    if (length == 0 || !RangeContains(0, view->Length, offset, length)) {
         return OS_EINVALPARAMS;
     }
 
@@ -376,7 +415,7 @@ SHMViewMap(
     if (SHMBufferUncached(buffer)) {
         flags |= MAPPING_NOCACHE;
     }
-    
+
     status = SHMViewValidateMapping(
         view,
         first - buffer->Offset,
@@ -387,7 +426,7 @@ SHMViewMap(
         return status;
     }
 
-    if (context == NULL) {
+    if (memorySpace == NULL || memorySpace->GroupGlobalHandleID == UUID_INVALID) {
         return OS_ENOTSUPPORTED;
     }
 
@@ -395,6 +434,8 @@ SHMViewMap(
         if (handle->Length == 0 || handle->Length > SIZE_MAX - previousDisplacement) {
             return OS_EINVALPARAMS;
         }
+        previousAddress = (vaddr_t)handle->Buffer - previousDisplacement;
+        previousLength = handle->Length + previousDisplacement;
     }
 
     if (access & SHM_ACCESS_COMMIT) {
@@ -404,61 +445,34 @@ SHMViewMap(
         }
     }
 
-    // Keep UserCopyLock held while replacing the mapping and updating handle.
-    // Rollback uses the same lock.
-    MutexLock(&context->UserCopyLock);
-    
-    status = MSMappingCleanup(memorySpace, viewID);
-    if (status != OS_EOK) {
-        goto exit;
-    }
+    options = (struct MemorySpaceMapOptions) {
+        .SHMTag = buffer->ID,
+        .SHMView = view,
+        .SHMViewID = viewID,
+        .SHMOffset = first - buffer->Offset,
+        .Pages = &buffer->Pages[first / pageSize],
+        .Length = span,
+        .Mask = __MASK,
+        .Flags = flags,
+        .PlacementFlags = MAPPING_PHYSICAL_FIXED | MAPPING_VIRTUAL_PROCESS
+    };
 
-    status = MSMap(
+    status = MemorySpaceMapSHMView(
         memorySpace,
-        &(struct MemorySpaceMapOptions) {
-            .SHMTag = buffer->ID,
-            .SHMView = view,
-            .SHMViewID = viewID,
-            .SHMOffset = first - buffer->Offset,
-            .Pages = &buffer->Pages[first / pageSize],
-            .Length = span,
-            .Mask = __MASK,
-            .Flags = flags,
-            .PlacementFlags = MAPPING_PHYSICAL_FIXED | MAPPING_VIRTUAL_PROCESS
-        },
+        &options,
+        previousAddress,
+        previousLength,
         &address
     );
     if (status != OS_EOK) {
-        goto exit;
+        return status;
     }
 
-    if (handle->Buffer != NULL) {
-        status = MSUnmap(
-            memorySpace,
-            (vaddr_t)handle->Buffer - previousDisplacement,
-            handle->Length + previousDisplacement
-        );
-        if (status != OS_EOK) {
-            cleanupStatus = MSMappingRollback(
-                memorySpace,
-                address,
-                span
-            );
-            if (cleanupStatus != OS_EOK) {
-                status = cleanupStatus;
-            }
-            goto exit;
-        }
-    }
-    
     handle->Buffer = (void*)(address + actual - first);
     handle->Offset = offset;
     handle->Length = length;
     handle->Capacity = view->Length;
-
-exit:
-    MutexUnlock(&context->UserCopyLock);
-    return status;
+    return OS_EOK;
 }
 
 oserr_t
@@ -467,70 +481,52 @@ SHMViewCommit(
     _In_ vaddr_t    address,
     _In_ size_t     length)
 {
-    struct MSContext*    context = __MSContextGet(GetCurrentMemorySpace());
-    struct MSAllocation* allocation;
-    struct SHMBuffer*    buffer = view->Buffer;
-    size_t               pageSize = GetMemorySpacePageSize();
-    size_t               pageOffset = address % pageSize;
-    size_t               offset;
-    size_t               index;
-    oserr_t              status;
-    bool                 allowFreedPages;
+    MemorySpace_t*          memorySpace = GetCurrentMemorySpace();
+    struct SHMBuffer*       buffer = view->Buffer;
+    MemorySpaceSHMMapping_t mapping;
+    size_t                  pageSize = GetMemorySpacePageSize();
+    size_t                  pageOffset = address % pageSize;
+    size_t                  index;
+    oserr_t                 status;
 
-    if (context == NULL || length == 0 || length > SIZE_MAX - pageOffset - (pageSize - 1)) {
+    if (length == 0 || length > SIZE_MAX - pageOffset - (pageSize - 1)) {
         return OS_EINVALPARAMS;
     }
 
     address -= pageOffset;
     length = DIVUP(length + pageOffset, pageSize) * pageSize;
-    
-    MutexLock(&context->UserCopyLock);
-    allowFreedPages = false;
-    status = MSAllocationFindSHM(
-        context,
+
+    status = MemorySpaceAcquireSHMViewMapping(
+        memorySpace,
+        view,
         address,
         length,
-        allowFreedPages,
-        &allocation
+        &mapping
     );
-    if (status != OS_EOK || allocation == NULL) {
-        MutexUnlock(&context->UserCopyLock);
-        return status == OS_EOK ? OS_EINVALPARAMS : status;
-    }
-
-    if (allocation->SHM.View->Buffer != buffer) {
-        MutexUnlock(&context->UserCopyLock);
-        return OS_EPERMISSIONS;
-    }
-
-    offset = allocation->SHM.Offset + address - allocation->Address;
-    status = SHMViewValidateMapping(view, offset, length, allocation->Flags);
     if (status != OS_EOK) {
-        MutexUnlock(&context->UserCopyLock);
         return status;
     }
 
-    // Prevent unmap while allocation of physical pages may release VM locks.
-    allocation = MSAllocationAcquire(context, address);
-    MutexUnlock(&context->UserCopyLock);
-    
-    index = (buffer->Offset + offset) / pageSize;
+    index = (buffer->Offset + mapping.Offset) / pageSize;
     status = SHMEnsurePhysicalPages(
         buffer,
         (int)index,
         (int)(length / pageSize)
     );
-    if (status == OS_EOK) {
-        status = MemorySpaceCommit(
-            GetCurrentMemorySpace(),
-            address,
-            &buffer->Pages[index],
-            length,
-            __MASK,
-            MAPPING_PHYSICAL_FIXED
-        );
+    if (status != OS_EOK) {
+        MemorySpaceReleaseSHMMapping(memorySpace, &mapping);
+        return status;
     }
-    MSAllocationRelease(context, allocation);
+
+    status = MemorySpaceCommit(
+        memorySpace,
+        address,
+        &buffer->Pages[index],
+        length,
+        __MASK,
+        MAPPING_PHYSICAL_FIXED
+    );
+    MemorySpaceReleaseSHMMapping(memorySpace, &mapping);
     return status;
 }
 
@@ -540,38 +536,27 @@ SHMCommitFault(
     _In_ vaddr_t base,
     _In_ vaddr_t address)
 {
-    struct MSContext*    context = __MSContextGet(GetCurrentMemorySpace());
-    struct MSAllocation* allocation;
-    SHMView_t*           view = NULL;
-    uuid_t               referenceID = UUID_INVALID;
-    size_t               pageSize = GetMemorySpacePageSize();
-    oserr_t              status;
-    bool                 allowFreedPages;
+    MemorySpace_t* memorySpace = GetCurrentMemorySpace();
+    SHMView_t*     view = NULL;
+    uuid_t         viewID = UUID_INVALID;
+    size_t         pageSize = GetMemorySpacePageSize();
+    oserr_t        status;
 
     address &= ~(pageSize - 1);
-    if (context != NULL) {
-        MutexLock(&context->UserCopyLock);
-        allowFreedPages = false;
-        status = MSAllocationFindSHM(
-            context,
-            address,
-            pageSize,
-            allowFreedPages,
-            &allocation
-        );
-        if (status == OS_EOK && allocation != NULL) {
-            referenceID = allocation->SHM.ReferenceID;
-            status = AcquireGlobalHandle(referenceID, HandleTypeSHMView, (void**)&view);
-        }
-        MutexUnlock(&context->UserCopyLock);
-        if (status != OS_EOK) {
-            return status;
-        }
+    status = MemorySpaceAcquireSHMView(
+        memorySpace,
+        address,
+        pageSize,
+        &viewID,
+        &view
+    );
+    if (status != OS_EOK) {
+        return status;
     }
 
     if (view != NULL) {
         status = SHMViewCommit(view, address, pageSize);
-        ReleaseGlobalHandle(referenceID);
+        ReleaseGlobalHandleChecked(viewID, "SHMCommitFault");
         return status;
     }
 

@@ -30,8 +30,9 @@
 #include <os/types/firmware.h>
 
 // Private to the DMA layer, see <dma/iommu/backend.h>.
-struct DMAIOMMUUnit;
-struct DMAIOMMUFault;
+DECL_STRUCT(DMAIOMMUUnit);
+DECL_STRUCT(DMAIOMMUFault);
+DECL_STRUCT(DMAIOMMUReservedRange);
 
 // The highest number of IOMMU units that the shared boot unit list holds.
 // The fault worker keeps one record for each index.
@@ -41,6 +42,9 @@ struct DMAIOMMUFault;
 // DMAIOMMUStartBegin. Every hardware wait in unit start has its own 100 ms
 // limit, so running out of this time points to a kernel fault in unit start.
 #define DMA_IOMMU_START_TIMEOUT_NS (10ULL * NSEC_PER_SEC)
+
+// Most reserved memory ranges that one requester can have.
+#define DMA_IOMMU_MAX_FIRMWARE_RANGES 8U
 
 /**
  * @brief The started IOMMU unit that translates the DMA of one requester.
@@ -53,7 +57,7 @@ struct DMAIOMMUFault;
  * CPU cache maintenance is needed around DMA.
  */
 typedef struct DMAIOMMURoute {
-    struct DMAIOMMUUnit*      Unit;
+    DMAIOMMUUnit_t*           Unit;
     uint32_t                  HardwareID;
     uint64_t                  AddressLimit;
     enum SHMDeviceCachePolicy CachePolicy;
@@ -71,7 +75,7 @@ typedef struct DMAIOMMURoute {
  * affected units unstarted, so the boot always continues. An architecture
  * without IOMMU support does nothing.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 ArchIommuDiscover(void);
 
 /**
@@ -97,7 +101,7 @@ ArchIommuDiscover(void);
  *         keep DMA coherent with the CPU caches, its path is needed but not
  *         known, or this build has no IOMMU support.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 ArchIommuResolvePci(
     _In_  const OSDmaRequester_t* requester,
     _Out_ DMAIOMMURoute_t*        routeOut);
@@ -114,10 +118,47 @@ ArchIommuResolvePci(
  *         OS_ENOENT if no IOMMU translates the node, or OS_ENOTSUPPORTED if the
  *         unit is not started or Device Tree IOMMUs are not supported.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 ArchIommuResolveDeviceTree(
     _In_  uint32_t         phandle,
     _Out_ DMAIOMMURoute_t* routeOut);
+
+/**
+ * @brief Lists the memory that firmware keeps in use through one requester.
+ *
+ * Firmware can keep using a device after boot, for example a USB controller
+ * that it drives for the keyboard. The device then reads and writes memory that
+ * firmware set aside for it, at physical addresses. Such memory must stay
+ * reachable for the device, at the same address, when its IOMMU unit
+ * translates. Domain creation asks for the ranges of every requester of a
+ * domain and maps them before it connects the domain.
+ *
+ * Never blocks. Only firmware tables that were decoded at boot are read. The
+ * ranges come from those tables, never from a caller of a system call. They
+ * may come in any order and may overlap each other.
+ *
+ * @param requester The device, as in a domain request that was checked. Both
+ *                  kinds of requester are accepted. Domain creation has
+ *                  found a started unit for it.
+ * @param ranges    Receives the ranges. First and Last are both part of a range.
+ *                  They are physical addresses, First is the first byte of a
+ *                  granule and Last is the last byte of a granule.
+ * @param capacity  Number of entries in ranges. DMA_IOMMU_MAX_FIRMWARE_RANGES
+ *                  is the most a requester can have.
+ * @param countOut  Receives the number of ranges, 0 when firmware names no
+ *                  memory for the requester. Unchanged on failure. The entries
+ *                  of ranges are not valid then.
+ * @return OS_EOK on success, also when there is no range or this build has no
+ *         IOMMU support. OS_EINVALPARAMS if requester, ranges or countOut is
+ *         NULL. OS_ENOTSUPPORTED if the requester has more than capacity
+ *         ranges.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchIommuGetReservedMemory(
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ DMAIOMMUReservedRange_t* ranges,
+    _In_  uint32_t                capacity,
+    _Out_ uint32_t*               countOut);
 
 /**
  * @brief Tells what the firmware tables say about the DMA of one ACPI
@@ -129,8 +170,7 @@ ArchIommuResolveDeviceTree(
  * mappings lead to no SMMU gets direct DMA with the address limit and the
  * coherency of its IORT node. So does one whose mappings lead only to
  * MMU-500 units that Vali does not start, when firmware left every one of
- * its stream IDs untranslated there (D20 of
- * docs/acpi-device-bus-design.md). Any other route through an SMMU gets
+ * its stream IDs untranslated there. Any other route through an SMMU gets
  * OS_ENOTSUPPORTED in Status, as translated DMA for named components is not
  * built. On x86 every device gets direct, coherent DMA without a limit. The
  * exception is a machine where firmware left an Intel VT-d unit translating
@@ -149,7 +189,7 @@ ArchIommuResolveDeviceTree(
  * @return OS_EOK when routeOut was written, OS_EINVALPARAMS when path or
  *         routeOut is NULL.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 ArchIommuResolveAcpiDevice(
     _In_  const char*           path,
     _Out_ OSFirmwareDmaRoute_t* routeOut);
@@ -169,8 +209,28 @@ ArchIommuResolveAcpiDevice(
  * no unit started, the thread exits. Failures are logged, the units involved
  * stay unstarted, and the boot always continues.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAIOMMUBootUnitsStart(void);
+
+/**
+ * @brief Turns translation off on the units in the boot unit list, right before
+ * the machine powers off or resets.
+ *
+ * Firmware that runs after a reset does not expect a unit that still refuses
+ * its DMA. Only the power system call may call this, after the other cores
+ * were halted and the log went to panic mode. A halted core may hold any lock,
+ * so this takes no lock, does not sleep and allocates nothing. From here on a
+ * device address is used as a physical address, so the devices must have been
+ * stopped before.
+ *
+ * Calls the Stop call of every unit that has one, whatever the state of the
+ * unit. A unit whose start failed keeps its partial hardware state and may
+ * translate, so the state in the list does not tell. The Stop call reads that
+ * from the hardware. A failed Stop is logged with the index of the unit and
+ * its status, and the other units are still stopped.
+ */
+KERNELAPI void KERNELABI
+DMAIOMMUBootUnitsStop(void);
 
 /**
  * @brief Waits until unit start has finished or the shared deadline has passed.
@@ -184,7 +244,7 @@ DMAIOMMUBootUnitsStart(void);
  *         OS_ETIMEOUT if start was still running when the deadline passed.
  *         An error from FutexWait if waiting failed.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUStartWait(void);
 
 #endif //!__DMA_IOMMU_H__

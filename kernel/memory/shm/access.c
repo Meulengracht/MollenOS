@@ -13,6 +13,10 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Cache-line-aware range access reservations shared between CPU sessions and
+ * DMA mappings. Serializes conflicting readers and writers in arrival order,
+ * supports async futex waits, and locks ranges during device quarantine.
  */
 
 #include <shm/access.h>
@@ -24,10 +28,11 @@
 #include <handles/global.h>
 #include <handles/handle.h>
 #include <heap.h>
+#include <os/barrier.h>
 #include <string.h>
+#include <utils/range.h>
 
 #include "private.h"
-#include "../utils.h"
 
 void
 SHMAccessInitialize(
@@ -42,6 +47,7 @@ SHMAccessInitialize(
     access->Scope = GrantTokenScopeRead | GrantTokenScopeWrite;
     access->Offset = offset;
     access->Length = length;
+    access->Lifecycle = SHMAccessUsable;
     atomic_init(&access->Event, 0);
 }
 
@@ -85,18 +91,18 @@ SHMAccessCreate(
 
     // Region-backed buffers need region-aware access tracking.
     if (buffer->Flags & SHM_REGIONS) {
-        __ReleaseMemoryHandleReference(source.GlobalHandleID, __func__);
+        ReleaseGlobalHandleChecked(source.GlobalHandleID, __func__);
         return OS_ENOTSUPPORTED;
     }
 
-    if (length == 0 || !__SHMRangeContains(0, source.Length, offset, length)) {
-        __ReleaseMemoryHandleReference(source.GlobalHandleID, __func__);
+    if (length == 0 || !RangeContains(0, source.Length, offset, length)) {
+        ReleaseGlobalHandleChecked(source.GlobalHandleID, __func__);
         return OS_EINVALPARAMS;
     }
-    
+
     access = kmalloc(sizeof(struct SHMAccess));
     if (access == NULL) {
-        __ReleaseMemoryHandleReference(source.GlobalHandleID, __func__);
+        ReleaseGlobalHandleChecked(source.GlobalHandleID, __func__);
         return OS_EOOM;
     }
 
@@ -153,7 +159,8 @@ __AccessCheck(
             return OS_EDEVFAULT;
         }
 
-        if ((earlier || other->Phase == SHMAccessActive) && (other->Write || access->Write)) {
+        if ((earlier || other->Phase == SHMAccessActive) &&
+            (other->Mode == SHMAccessModeWrite || access->Mode == SHMAccessModeWrite)) {
             // Link behind the last conflicting access so queued writers wake up
             // one after another in order, avoiding a stampede on the active writer.
             access->BlockedBy = other;
@@ -266,17 +273,17 @@ __WaitFailed(
 
 oserr_t
 SHMAccessBegin(
-    _In_ struct SHMAccess*           access,
-    _In_ size_t                      offset,
-    _In_ size_t                      length,
-    _In_ enum SHMAccessHolder        holder,
-    _In_ bool                        write,
-    _In_ const struct SHMAccessWait* wait)
+    _In_     struct SHMAccess*           access,
+    _In_     size_t                      offset,
+    _In_     size_t                      length,
+    _In_     enum SHMAccessHolder        holder,
+    _In_     enum SHMAccessMode          mode,
+    _In_Opt_ const struct SHMAccessWait* wait)
 {
     struct SHMBuffer*    buffer = access->Buffer;
     OSAsyncContext_t*    async = wait != NULL ? wait->Async : NULL;
     const OSTimestamp_t* deadline = wait != NULL ? wait->Deadline : NULL;
-    bool                 blocking = wait != NULL && wait->Blocking;
+    enum SHMWaitMode     waitMode = wait != NULL ? wait->Mode : SHMWaitNonBlocking;
     oserr_t              status;
     oserr_t              waitStatus = OS_EOK;
     int                  event = 0;
@@ -287,16 +294,17 @@ SHMAccessBegin(
 
     if (holder == SHMAccessHolderCpu) {
         if (!(access->Scope & GrantTokenScopeRead) ||
-            (write && !(access->Scope & GrantTokenScopeWrite))) {
+            (mode == SHMAccessModeWrite && !(access->Scope & GrantTokenScopeWrite))) {
             return OS_EPERMISSIONS;
         }
     }
 
     assert(holder == SHMAccessHolderCpu || holder == SHMAccessHolderDevice);
-    assert(length != 0 && __SHMRangeContains(0, access->Length, offset, length));
+    assert(mode == SHMAccessModeRead || mode == SHMAccessModeWrite);
+    assert(length != 0 && RangeContains(0, access->Length, offset, length));
 
     MutexLock(&buffer->Mutex);
-    if (access->Cancelled) {
+    if (access->Lifecycle == SHMAccessCancelled) {
         MutexUnlock(&buffer->Mutex);
         return OS_ECANCELLED;
     }
@@ -308,22 +316,22 @@ SHMAccessBegin(
     
     __AccessSetBounds(access, offset, length);
     access->Deadline = deadline != NULL ? *deadline : *OS_DEADLINE_INFINITE;
-    access->Write = write;
+    access->Mode = mode;
     access->Holder = holder;
     access->Phase = SHMAccessPending;
     __AccessAppend(access);
 
     for (;;) {
-        // Check Cancelled under the same mutex before granting access. A wake
+        // Check Lifecycle under the same mutex before granting access. A wake
         // must not grant access after cancellation, including when a background
         // thread resumes this call after FutexWait returned OS_EFORKED.
-        if (access->Cancelled) {
+        if (access->Lifecycle == SHMAccessCancelled) {
             status = OS_ECANCELLED;
             break;
         }
 
         status = __AccessCheck(access);
-        if (status != OS_EBUSY || !blocking) {
+        if (status != OS_EBUSY || waitMode != SHMWaitUntilAvailable) {
             break;
         }
 
@@ -373,7 +381,7 @@ SHMAccessExtend(
     // Cancellation and extension must be ordered by the buffer mutex even
     // when no other range is queued. The common case still skips the list walk.
     MutexLock(&access->Buffer->Mutex);
-    if (access->Cancelled) {
+    if (access->Lifecycle == SHMAccessCancelled) {
         status = OS_ECANCELLED;
         goto exit;
     }
@@ -397,7 +405,7 @@ SHMAccessExtend(
             continue;
         }
         
-        if (other->Write || access->Write) {
+        if (other->Mode == SHMAccessModeWrite || access->Mode == SHMAccessModeWrite) {
             status = OS_EBUSY;
             break;
         }
@@ -421,17 +429,36 @@ SHMAccessEnd(
     MutexUnlock(&access->Buffer->Mutex);
 }
 
+oserr_t
+SHMAccessEndCpu(
+    _In_ struct SHMAccess* access)
+{
+    if (access->Phase != SHMAccessActive || access->Holder != SHMAccessHolderCpu) {
+        return OS_EINVALPARAMS;
+    }
+    dma_mb();
+    SHMAccessEnd(access);
+    return OS_EOK;
+}
+
+size_t
+SHMAccessGetLength(
+    _In_ const struct SHMAccess* access)
+{
+    return access->Length;
+}
+
 // Hold Buffer->Mutex. Wake this reservation right away, since the access
 // blocking it could stay active indefinitely.
 static void
 __AccessCancelLocked(
     _In_ SHMAccess_t* access)
 {
-    if (access->Cancelled) {
+    if (access->Lifecycle == SHMAccessCancelled) {
         return;
     }
 
-    access->Cancelled = true;
+    access->Lifecycle = SHMAccessCancelled;
     atomic_fetch_add(&access->Event, 1);
     if (access->Phase == SHMAccessWaiting) {
         oserr_t wakeStatus = FutexWake(&access->Event, 1, 0);
@@ -497,8 +524,8 @@ SHMAccessCompleteStop(
     _In_ SHMAccess_t* access)
 {
     // By now the hardware is confirmed stopped, all background waiters have
-    // exited, and caches are synced. Keep Cancelled set so this reservation
-    // cannot be reused after removing it from the active list.
+    // exited, and caches are synced. Keep Lifecycle cancelled so this
+    // reservation cannot be reused after removing it from the active list.
     MutexLock(&access->Buffer->Mutex);
     if (access->Phase != SHMAccessIdle) {
         __AccessRemove(access);
@@ -521,8 +548,8 @@ SHMAccessDestroy(
     MutexUnlock(&released->Buffer->Mutex);
 
     *access = NULL;
-    
-    __ReleaseMemoryHandleReference(released->ReferenceID, __func__);
+
+    ReleaseGlobalHandleChecked(released->ReferenceID, __func__);
     kfree(released);
     return OS_EOK;
 }

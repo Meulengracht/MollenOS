@@ -14,23 +14,24 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * x86 IOMMU units in normal boots (units.h). Keeps the decoded DMAR table,
+ * x86 IOMMU units in normal boots (<x86/iommu/units.h>). Keeps the decoded DMAR table,
  * applies the start rules to every unit, and adds the units of the segments
  * that pass to the shared boot unit list (memory/dma/iommu/boot-units.c),
- * which starts and polls them. For each unit of the table it keeps the index
- * the list gave it, or the reason why it was not added.
+ * which starts, polls and stops them. For each unit of the table it keeps the
+ * index the list gave it, or the reason why it was not added.
  */
 
 #define __MODULE "X86IOMMU"
 
+#include <arch/mmu.h>
 #include <debug.h>
 #include <dma/iommu/backend.h>
 #include <dma/iommu/boot-units.h>
 #include <os/types/acpi_pci.h>
 #include <string.h>
+#include <x86/iommu/units.h>
 
 #include "dmar.h"
-#include "units.h"
 #include "vtd/vtd.h"
 
 // Stands for "no unit" where an index into the decoded table is expected.
@@ -40,6 +41,16 @@
 // function number in bits 2:0.
 #define __PATH_DEVICE_SHIFT  3U
 #define __PATH_FUNCTION_MASK 0x07U
+
+// A reserved memory entry of the table names memory that firmware set aside and
+// the devices that keep using it after boot. With 1, a unit with such an entry
+// may be started when the memory can be mapped for its devices. With 0, any
+// such entry keeps the unit from being started.
+#if defined(VALI_X86_IOMMU_RESERVED_MEMORY)
+#define __MAP_RESERVED_MEMORY 1
+#else
+#define __MAP_RESERVED_MEMORY 0
+#endif
 
 // What discovery decided about one unit of the decoded table.
 enum __UnitResult {
@@ -53,6 +64,10 @@ enum __UnitResult {
     __UnitReservedMemory,   // A reserved memory entry names a device behind it.
     __UnitNamespaceDevice,  // It has an entry for an ACPI namespace device.
     __UnitCreateFailed,     // VTDUnitCreate refused it.
+    __UnitReservedFailed,   // A reserved memory entry can't be checked.
+    __UnitReservedLimit,    // A reserved memory range lies above its limits.
+    __UnitReservedAddress,  // A reserved memory range holds addresses it never translates.
+    __UnitReservedRam,      // A reserved memory range holds RAM that the kernel uses.
     __UnitSegmentKeptBack,  // Another unit of its segment may not be started.
     __UnitAddFailed         // The boot unit list refused it.
 };
@@ -111,10 +126,18 @@ __GetVTDBackend(
     return VTDUnitGetBackend(unit);
 }
 
+static oserr_t
+__StopVTD(
+    _In_ void* unit)
+{
+    return VTDUnitStop(unit);
+}
+
 static const DMAIOMMUBootUnitOps_t g_vtdBootOps = {
     .Start      = __StartVTD,
     .Poll       = __PollVTD,
-    .GetBackend = __GetVTDBackend
+    .GetBackend = __GetVTDBackend,
+    .Stop       = __StopVTD
 };
 
 // Returns the rule that kept a unit from being started, for the log.
@@ -133,14 +156,188 @@ __ResultText(
         case __UnitReservedMemory:  return "a reserved memory entry names a device behind it";
         case __UnitNamespaceDevice: return "it serves an ACPI namespace device";
         case __UnitCreateFailed:    return "the VT-d backend refused it";
+        case __UnitReservedFailed:  return "a reserved memory entry can't be checked";
+        case __UnitReservedLimit:   return "it can't reach the memory of a reserved memory entry";
+        case __UnitReservedAddress: return "a reserved memory entry holds addresses that it never translates";
+        case __UnitReservedRam:     return "a reserved memory entry holds RAM that the kernel uses";
         case __UnitSegmentKeptBack: return "another unit of its segment can't be started";
         case __UnitAddFailed:       return "the boot unit list refused it";
     }
     return "unknown";
 }
 
+// Frees a unit that will not be started. It has only read registers so far, so
+// the hardware stays as firmware set it up and no register is written.
+static void
+__DestroyUnit(
+    _In_ uint32_t unitIndex)
+{
+    oserr_t status;
+
+    status = VTDUnitDestroy(&g_units[unitIndex].Unit);
+    if (status != OS_EOK) {
+        ERROR("__DestroyUnit: freeing the unit at %llx failed: %u",
+              (unsigned long long)g_catalogue.Units[unitIndex].RegisterBase, status);
+    }
+}
+
+// Checks that a created unit can map the range of a reserved memory entry at
+// device addresses equal to its physical addresses. An address above a limit
+// can't be mapped at all.
+static enum __UnitResult
+__CheckReservedLimits(
+    _In_ uint32_t                       unitIndex,
+    _In_ const X86DmarReservedMemory_t* memory)
+{
+    DMAIOMMUUnit_t* backend = VTDUnitGetBackend(g_units[unitIndex].Unit);
+    uint64_t        registerBase = g_catalogue.Units[unitIndex].RegisterBase;
+    uint64_t        addressLimit;
+    uint64_t        physicalLimit;
+    oserr_t         status;
+
+    status = DMAIOMMUUnitGetAddressLimit(backend, &addressLimit);
+    if (status != OS_EOK) {
+        ERROR("__CheckReservedLimits: reading the address limit of the unit at %llx failed: %u",
+              (unsigned long long)registerBase, status);
+        return __UnitReservedFailed;
+    }
+
+    status = DMAIOMMUUnitGetPhysicalLimit(backend, &physicalLimit);
+    if (status != OS_EOK) {
+        ERROR("__CheckReservedLimits: reading the physical limit of the unit at %llx failed: %u",
+              (unsigned long long)registerBase, status);
+        return __UnitReservedFailed;
+    }
+
+    // The decoder made sure that the end is not below the base.
+    if (memory->End > addressLimit || memory->End > physicalLimit) {
+        WARNING("__CheckReservedLimits: VT-d unit at %llx, segment %u, can't map reserved memory 0x%llx to 0x%llx: "
+                "its device address limit is 0x%llx and its physical limit 0x%llx",
+                (unsigned long long)registerBase, memory->Segment,
+                (unsigned long long)memory->Base, (unsigned long long)memory->End,
+                (unsigned long long)addressLimit, (unsigned long long)physicalLimit);
+        return __UnitReservedLimit;
+    }
+    return __UnitCreated;
+}
+
+// Checks that the range of a reserved memory entry holds no device address that
+// the unit never translates, such as the addresses it takes as interrupt
+// messages. A mapping has no effect there, so the device could not reach the
+// memory behind it.
+static enum __UnitResult
+__CheckReservedAddresses(
+    _In_ uint32_t                       unitIndex,
+    _In_ const X86DmarReservedMemory_t* memory)
+{
+    uint64_t                       registerBase = g_catalogue.Units[unitIndex].RegisterBase;
+    const DMAIOMMUReservedRange_t* ranges;
+    uint32_t                       rangeCount;
+    oserr_t                        status;
+
+    status = DMAIOMMUUnitGetReservedRanges(VTDUnitGetBackend(g_units[unitIndex].Unit), &ranges, &rangeCount);
+    if (status != OS_EOK) {
+        ERROR("__CheckReservedAddresses: reading the untranslated addresses of the unit at %llx failed: %u",
+              (unsigned long long)registerBase, status);
+        return __UnitReservedFailed;
+    }
+
+    for (uint32_t i = 0; i < rangeCount; i++) {
+        if (memory->Base <= ranges[i].Last && ranges[i].First <= memory->End) {
+            WARNING("__CheckReservedAddresses: VT-d unit at %llx, segment %u, can't map reserved memory 0x%llx to "
+                    "0x%llx: it never translates 0x%llx to 0x%llx",
+                    (unsigned long long)registerBase, memory->Segment,
+                    (unsigned long long)memory->Base, (unsigned long long)memory->End,
+                    (unsigned long long)ranges[i].First, (unsigned long long)ranges[i].Last);
+            return __UnitReservedAddress;
+        }
+    }
+    return __UnitCreated;
+}
+
+// Checks that the range of a reserved memory entry holds no RAM that the kernel
+// uses or hands out. A device that is given such RAM could change the memory of
+// any process.
+// One question covers a range that spans several entries of the memory map. The
+// x86 classifier walks all of them and answers kernel RAM when any part of the
+// range is kernel RAM, with the start of that part in EntryAddress. When the
+// kernel could not keep the whole memory map, a range that no entry lists is
+// answered as kernel RAM too, with 0 in EntryAddress. The range must have
+// passed __CheckReservedLimits, so its length can't overflow.
+static enum __UnitResult
+__CheckReservedRam(
+    _In_ uint32_t                       unitIndex,
+    _In_ const X86DmarReservedMemory_t* memory)
+{
+    uint64_t                            registerBase = g_catalogue.Units[unitIndex].RegisterBase;
+    struct FirmwareMemoryClassification classification;
+    oserr_t                             status;
+
+    status = ArchFirmwareClassifyMemory(memory->Base, (size_t)(memory->End - memory->Base + 1), &classification);
+    if (status != OS_EOK) {
+        ERROR("__CheckReservedRam: classifying reserved memory 0x%llx to 0x%llx of the unit at %llx failed: %u",
+              (unsigned long long)memory->Base, (unsigned long long)memory->End,
+              (unsigned long long)registerBase, status);
+        return __UnitReservedFailed;
+    }
+
+    if (classification.Class == FirmwareMemoryClassKernelRam) {
+        WARNING("__CheckReservedRam: VT-d unit at %llx, segment %u, can't map reserved memory 0x%llx to 0x%llx: "
+                "it holds RAM that the kernel uses, at 0x%llx, memory map type %u",
+                (unsigned long long)registerBase, memory->Segment,
+                (unsigned long long)memory->Base, (unsigned long long)memory->End,
+                (unsigned long long)classification.EntryAddress, classification.EntryType);
+        return __UnitReservedRam;
+    }
+    return __UnitCreated;
+}
+
+// Checks every reserved memory entry that names a device behind a created unit.
+// Returns __UnitCreated when all of them pass, or the first rule that failed.
+// The limits come first, because the other two checks need a range inside the
+// address space.
+static enum __UnitResult
+__CheckReservedMemory(
+    _In_ uint32_t unitIndex)
+{
+    enum __UnitResult result;
+    oserr_t           status;
+
+    for (uint32_t i = 0; i < g_catalogue.ReservedMemoryCount; i++) {
+        const X86DmarReservedMemory_t* memory = &g_catalogue.ReservedMemory[i];
+
+        status = X86DmarMatchReservedMemory(&g_catalogue, i, unitIndex);
+        if (status == OS_ENOENT) {
+            continue;
+        }
+        if (status != OS_EOK) {
+            ERROR("__CheckReservedMemory: matching reserved memory entry %u with the unit at %llx failed: %u",
+                  i, (unsigned long long)g_catalogue.Units[unitIndex].RegisterBase, status);
+            return __UnitReservedFailed;
+        }
+
+        result = __CheckReservedLimits(unitIndex, memory);
+        if (result != __UnitCreated) {
+            return result;
+        }
+
+        result = __CheckReservedAddresses(unitIndex, memory);
+        if (result != __UnitCreated) {
+            return result;
+        }
+
+        result = __CheckReservedRam(unitIndex, memory);
+        if (result != __UnitCreated) {
+            return result;
+        }
+    }
+    return __UnitCreated;
+}
+
 // Reads what the start rules need, applies them in order and creates the unit
 // when all of them hold. Returns __UnitCreated, or the first rule that failed.
+// The reserved memory entries are checked last, because the limits of a unit
+// are only known once it was created. A unit that fails there is freed again.
 // The firmware state and the namespace devices are kept in the record in any
 // case, because the DMA answers need them for a unit that is left alone.
 static enum __UnitResult
@@ -150,6 +347,7 @@ __CheckUnit(
     const X86DmarUnit_t* entry = &g_catalogue.Units[unitIndex];
     __UnitRecord_t*      record = &g_units[unitIndex];
     VTDDescription_t     description;
+    enum __UnitResult    result;
     uint32_t             reservedMemory;
     oserr_t              status;
 
@@ -186,7 +384,7 @@ __CheckUnit(
     if (record->FirmwareState != VTDFirmwareIdle) {
         return __UnitInUse;
     }
-    if (reservedMemory != 0) {
+    if (reservedMemory != 0 && !__MAP_RESERVED_MEMORY) {
         return __UnitReservedMemory;
     }
     if (record->NamespaceDevices != 0) {
@@ -198,22 +396,13 @@ __CheckUnit(
     if (status != OS_EOK) {
         return __UnitCreateFailed;
     }
-    return __UnitCreated;
-}
 
-// Frees a unit that will not be started. It has only read registers so far, so
-// the hardware stays as firmware set it up and no register is written.
-static void
-__DestroyUnit(
-    _In_ uint32_t unitIndex)
-{
-    oserr_t status;
-
-    status = VTDUnitDestroy(&g_units[unitIndex].Unit);
-    if (status != OS_EOK) {
-        ERROR("__DestroyUnit: freeing the unit at %llx failed: %u",
-              (unsigned long long)g_catalogue.Units[unitIndex].RegisterBase, status);
+    // The checks log the entry that fails.
+    result = __CheckReservedMemory(unitIndex);
+    if (result != __UnitCreated) {
+        __DestroyUnit(unitIndex);
     }
+    return result;
 }
 
 // Finds the unit that keeps a segment back, or __NO_UNIT when every unit of
@@ -317,6 +506,34 @@ __IsSegmentDecided(
     return false;
 }
 
+// Logs each reserved memory range that will be mapped for the devices behind an
+// added unit. There is none without VALI_X86_IOMMU_RESERVED_MEMORY.
+static void
+__LogReservedMemory(
+    _In_ uint32_t unitIndex)
+{
+    oserr_t status;
+
+    for (uint32_t i = 0; i < g_catalogue.ReservedMemoryCount; i++) {
+        const X86DmarReservedMemory_t* memory = &g_catalogue.ReservedMemory[i];
+
+        status = X86DmarMatchReservedMemory(&g_catalogue, i, unitIndex);
+        if (status == OS_ENOENT) {
+            continue;
+        }
+        if (status != OS_EOK) {
+            ERROR("__LogReservedMemory: matching reserved memory entry %u with the unit at %llx failed: %u",
+                  i, (unsigned long long)g_catalogue.Units[unitIndex].RegisterBase, status);
+            return;
+        }
+
+        DEBUG("__LogReservedMemory: VT-d unit at %llx, segment %u, will map reserved memory 0x%llx to 0x%llx "
+              "one to one",
+              (unsigned long long)g_catalogue.Units[unitIndex].RegisterBase, memory->Segment,
+              (unsigned long long)memory->Base, (unsigned long long)memory->End);
+    }
+}
+
 // Logs the decision about one unit. The boot unit list names a unit only by
 // its index, so the line for an added unit ties that index to its registers.
 static void
@@ -329,6 +546,7 @@ __LogUnit(
     if (record->Result == __UnitAdded) {
         DEBUG("__LogUnit: VT-d unit at %llx, segment %u, is waiting to be started as IOMMU unit %u",
               (unsigned long long)entry->RegisterBase, entry->Segment, record->BootIndex);
+        __LogReservedMemory(unitIndex);
         return;
     }
     WARNING("__LogUnit: VT-d unit at %llx, segment %u, is left as firmware set it up: %s",
@@ -471,6 +689,26 @@ X86IommuUnitsGetPciSegmentRoute(
     return OS_EOK;
 }
 
+// Turns the path bytes of a requester into the steps that the decoder takes.
+// path must hold DMA_PCI_PATH_MAX steps.
+static oserr_t
+__ReadRequesterPath(
+    _In_  const OSDmaRequester_t* requester,
+    _Out_ X86DmarPathStep_t*      path)
+{
+    if (requester->PathLength > DMA_PCI_PATH_MAX) {
+        ERROR("__ReadRequesterPath: %u:%04x has %u path steps, the limit is %u",
+              requester->Segment, requester->Id, requester->PathLength, DMA_PCI_PATH_MAX);
+        return OS_EINVALPARAMS;
+    }
+
+    for (uint32_t i = 0; i < requester->PathLength; i++) {
+        path[i].Device = requester->Path[i] >> __PATH_DEVICE_SHIFT;
+        path[i].Function = requester->Path[i] & __PATH_FUNCTION_MASK;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 X86IommuUnitsResolvePci(
     _In_  const OSDmaRequester_t* requester,
@@ -493,21 +731,17 @@ X86IommuUnitsResolvePci(
         TRACE("X86IommuUnitsResolvePci: %u:%04x has no known path", requester->Segment, requester->Id);
         return OS_ENOTSUPPORTED;
     }
-    if (requester->PathLength > DMA_PCI_PATH_MAX) {
-        ERROR("X86IommuUnitsResolvePci: %u:%04x has %u path steps, the limit is %u",
-              requester->Segment, requester->Id, requester->PathLength, DMA_PCI_PATH_MAX);
-        return OS_EINVALPARAMS;
+
+    // __ReadRequesterPath logs why it refuses a path.
+    status = __ReadRequesterPath(requester, &path[0]);
+    if (status != OS_EOK) {
+        return status;
     }
 
     // Without a decoded table no unit was started. The table holds 16-bit
     // segment numbers, so no unit has a larger one.
     if (g_catalogue.State != X86DmarCatalogueDecoded || requester->Segment > UINT16_MAX) {
         return OS_ENOENT;
-    }
-
-    for (uint32_t i = 0; i < requester->PathLength; i++) {
-        path[i].Device = requester->Path[i] >> __PATH_DEVICE_SHIFT;
-        path[i].Function = requester->Path[i] & __PATH_FUNCTION_MASK;
     }
 
     status = X86DmarFindUnit(
@@ -562,6 +796,57 @@ X86IommuUnitsResolvePci(
     routeOut->HardwareID = (uint16_t)requester->Id;
     routeOut->AddressLimit = unitLimit;
     routeOut->CachePolicy = SHMDeviceCacheCoherent;
+    return OS_EOK;
+}
+
+oserr_t
+X86IommuUnitsGetReservedMemory(
+    _In_  const OSDmaRequester_t*  requester,
+    _Out_ DMAIOMMUReservedRange_t* ranges,
+    _In_  uint32_t                 capacity,
+    _Out_ uint32_t*                countOut)
+{
+    X86DmarPathStep_t path[DMA_PCI_PATH_MAX];
+    oserr_t           status;
+
+    if (requester == NULL || ranges == NULL || countOut == NULL) {
+        ERROR("X86IommuUnitsGetReservedMemory: missing requester, ranges or count output");
+        return OS_EINVALPARAMS;
+    }
+
+    // Without the build option no started unit has reserved memory. The table
+    // names PCI functions only, by a path and a 16-bit segment number.
+    // The caller has found a started unit for the requester, and
+    // X86IommuUnitsResolvePci finds none for a function without a path. So a
+    // missing path, a missing table or a larger segment can't reach this point
+    // for a started unit. They are still answered with no range.
+    if (!__MAP_RESERVED_MEMORY || requester->Kind != DMA_REQUESTER_PCI || requester->PathLength == 0 ||
+        g_catalogue.State != X86DmarCatalogueDecoded || requester->Segment > UINT16_MAX) {
+        *countOut = 0;
+        return OS_EOK;
+    }
+
+    // __ReadRequesterPath logs why it refuses a path.
+    status = __ReadRequesterPath(requester, &path[0]);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = X86DmarFindReservedMemory(
+        &g_catalogue,
+        (uint16_t)requester->Segment,
+        requester->RootBus,
+        &path[0],
+        requester->PathLength,
+        ranges,
+        capacity,
+        countOut
+    );
+    if (status != OS_EOK) {
+        ERROR("X86IommuUnitsGetReservedMemory: finding at most %u reserved memory ranges of %u:%04x failed: %u",
+              capacity, requester->Segment, requester->Id, status);
+        return status;
+    }
     return OS_EOK;
 }
 

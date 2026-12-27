@@ -22,201 +22,10 @@
 #include <os/types/syscall.h>
 #include <os/barrier.h>
 #include <debug.h>
-#include <assert.h>
 #include <handles/handle.h>
-#include <heap.h>
 #include <memoryspace.h>
 #include <shm/access.h>
 #include <shm/record.h>
-
-static oserr_t
-__ReleaseObject(
-    _In_ SHMRecord_t* record,
-    _In_ oserr_t    (*operation)(SHMRecord_t*))
-{
-    if (record->Object == NULL) {
-        return OS_EOK;
-    }
-    return operation(record);
-}
-
-static void
-__ExitRecord(
-    _In_ void* resource)
-{
-    SHMRecord_t* record = resource;
-    oserr_t      status;
-
-    // We end up here when the last reference is dropped, or when all threads
-    // in the process group (including any background worker threads) have
-    // stopped. Mark the record closed first so SHMRecordBegin refuses new
-    // callers, then clean up the object.
-    atomic_store(&record->State, SHMRecordClosed);
-
-    if (record->Ops->CancelOperation != NULL) {
-        status = record->Ops->CancelOperation(record);
-        if (status != OS_EOK) {
-            ERROR("__ExitRecord: CancelOperation resource %u failed: %u", record->Handle, status);
-            return;
-        }
-    }
-
-    status = __ReleaseObject(record, record->Ops->Cleanup);
-    if (status != OS_EOK) {
-        ERROR("__ExitRecord: object cleanup for resource %u failed: %u", record->Handle, status);
-    }
-}
-
-static void
-__DestroyRecord(
-    _In_ void* resource)
-{
-    SHMRecord_t* record = resource;
-    oserr_t      status;
-
-    // Grant cleanup has normally cleared the object by now. If releasing it
-    // fails here, keep the record allocated so nothing frees memory that might
-    // still be in use.
-    if (record->Ops->CancelOperation != NULL) {
-        status = record->Ops->CancelOperation(record);
-        if (status != OS_EOK) {
-            ERROR("__DestroyRecord: CancelOperation resource %u failed: %u", record->Handle, status);
-            return;
-        }
-    }
-
-    status = __ReleaseObject(record, record->Ops->Cleanup);
-    if (status != OS_EOK) {
-        ERROR("__DestroyRecord: object cleanup for resource %u failed: %u", record->Handle, status);
-        return;
-    }
-    kfree(record);
-}
-
-oserr_t
-SHMRecordCreate(
-    _In_  const SHMRecordOps_t* ops,
-    _Out_ SHMRecord_t**        recordOut)
-{
-    SHMRecord_t* record;
-
-    record = kmalloc(sizeof(SHMRecord_t));
-    if (record == NULL) {
-        return OS_EOOM;
-    }
-
-    record->Ops = ops;
-    record->Object = NULL;
-    record->PendingOperation = NULL;
-    atomic_init(&record->State, SHMRecordUpdating);
-
-    record->Handle = CreateHandle(
-        HandleTypeSHMAccess,
-        __ExitRecord,
-        __DestroyRecord,
-        record
-    );
-    if (record->Handle == UUID_INVALID) {
-        kfree(record);
-        return OS_EOOM;
-    }
-
-    *recordOut = record;
-    return OS_EOK;
-}
-
-oserr_t
-SHMRecordBegin(
-    _In_  uuid_t                handle,
-    _In_  const SHMRecordOps_t* ops,
-    _Out_ SHMRecord_t**         recordOut)
-{
-    SHMRecord_t*        record;
-    enum SHMRecordState expected = SHMRecordIdle;
-    oserr_t             status;
-
-    status = AcquireHandle(handle, HandleTypeSHMAccess, (void**)&record);
-    if (status != OS_EOK) {
-        return status == OS_EUNKNOWN ? OS_EINVALPARAMS : status;
-    }
-
-    if (ops != NULL && record->Ops != ops) {
-        uuid_t releasedHandle = handle;
-        oserr_t releaseStatus = DestroyHandle(releasedHandle);
-
-        if (releaseStatus != OS_EOK && releaseStatus != OS_EINCOMPLETE) {
-            ERROR("%s: DestroyHandle %u failed: %u", __func__, releasedHandle, releaseStatus);
-        }
-        return OS_EINVALPARAMS;
-    }
-
-    if (!atomic_compare_exchange_strong(&record->State, &expected, SHMRecordUpdating)) {
-        uuid_t  releasedHandle = handle;
-        oserr_t releaseStatus = DestroyHandle(releasedHandle);
-
-        if (releaseStatus != OS_EOK && releaseStatus != OS_EINCOMPLETE) {
-            ERROR("%s: DestroyHandle %u failed: %u", __func__, releasedHandle, releaseStatus);
-        }
-        return expected == SHMRecordClosed ? OS_ENOENT : OS_EBUSY;
-    }
-
-    *recordOut = record;
-    return OS_EOK;
-}
-
-void
-SHMRecordEnd(
-    _In_ SHMRecord_t* record)
-{
-    uuid_t  handle = record->Handle;
-    uuid_t  releasedHandle;
-    oserr_t releaseStatus;
-
-    assert(record->PendingOperation == NULL);
-    atomic_store(&record->State, SHMRecordIdle);
-
-    releasedHandle = handle;
-    releaseStatus = DestroyHandle(releasedHandle);
-    if (releaseStatus != OS_EOK && releaseStatus != OS_EINCOMPLETE) {
-        ERROR("%s: DestroyHandle %u failed: %u", __func__, releasedHandle, releaseStatus);
-    }
-}
-
-oserr_t
-SHMRecordRelease(
-    _In_ SHMRecord_t* record)
-{
-    return __ReleaseObject(record, record->Ops->Release);
-}
-
-oserr_t
-SHMRecordCleanup(
-    _In_ SHMRecord_t* record)
-{
-    // Rollback after a failed setup runs on the thread that is still inside the
-    // call, so no operation of the record's own can be pending. Only shutdown
-    // may cancel a pending operation, and only after all threads of the caller
-    // have stopped.
-    assert(atomic_load(&record->State) == SHMRecordUpdating);
-    assert(record->PendingOperation == NULL);
-    return __ReleaseObject(record, record->Ops->Cleanup);
-}
-
-void
-SHMRecordRemove(
-    _In_ SHMRecord_t* record)
-{
-    uuid_t  releasedHandle;
-    oserr_t releaseStatus;
-
-    atomic_store(&record->State, SHMRecordClosed);
-
-    releasedHandle = record->Handle;
-    releaseStatus = DestroyHandle(releasedHandle);
-    if (releaseStatus != OS_EOK && releaseStatus != OS_EINCOMPLETE) {
-        ERROR("%s: DestroyHandle %u failed: %u", __func__, releasedHandle, releaseStatus);
-    }
-}
 
 static oserr_t
 __ReleaseCpu(
@@ -235,7 +44,7 @@ __CleanupCpu(
     _In_ SHMRecord_t* record)
 {
     dma_mb();
-    SHMAccessEnd(record->Object);
+    SHMAccessEnd(SHMRecordGetObject(record));
     return __ReleaseCpu(record);
 }
 
@@ -244,19 +53,12 @@ __EndCpu(
     _In_ SHMRecord_t*                         session,
     _In_ const struct SHMAccessEndParameters* parameters)
 {
-    struct SHMAccess* access = session->Object;
+    struct SHMAccess* access = SHMRecordGetObject(session);
 
     if (parameters->Kind != SHMAccessCpu || parameters->Length != 0) {
         return OS_EINVALPARAMS;
     }
-
-    if (access->Phase != SHMAccessActive || access->Holder != SHMAccessHolderCpu) {
-        return OS_EINVALPARAMS;
-    }
-    dma_mb();
-
-    SHMAccessEnd(access);
-    return OS_EOK;
+    return SHMAccessEndCpu(access);
 }
 
 static oserr_t
@@ -266,11 +68,11 @@ __BeginCpu(
     _In_ OSAsyncContext_t*                      async)
 {
     struct SHMAccessWait wait = {
-        .Blocking = parameters->Mode == SHMWaitUntilAvailable,
+        .Mode = parameters->Mode,
         .Async = async,
         .Deadline = &parameters->Deadline
     };
-    struct SHMAccess* access = session->Object;
+    struct SHMAccess* access = SHMRecordGetObject(session);
     oserr_t           status;
 
     if (parameters->Kind != SHMAccessCpu || parameters->Offset != 0 || parameters->Length != 0) {
@@ -280,9 +82,9 @@ __BeginCpu(
     status = SHMAccessBegin(
         access,
         0,
-        access->Length,
+        SHMAccessGetLength(access),
         SHMAccessHolderCpu,
-        parameters->Write,
+        parameters->Write ? SHMAccessModeWrite : SHMAccessModeRead,
         &wait
     );
     if (status == OS_EOK) {
@@ -330,11 +132,7 @@ ScShmAccessBegin(
         return status;
     }
 
-    if (record->Ops->Begin != NULL) {
-        status = record->Ops->Begin(record, &parameters, async);
-    } else {
-        status = OS_EINVALPARAMS;
-    }
+    status = SHMRecordDispatchBegin(record, &parameters, async);
 
     // If the wait moved to a background thread (OS_EFORKED), leave the record
     // pinned in Updating so that thread can finish and clean it up.
@@ -366,11 +164,7 @@ ScShmAccessEnd(
         return status;
     }
 
-    if (record->Ops->End != NULL) {
-        status = record->Ops->End(record, &parameters);
-    } else {
-        status = OS_EINVALPARAMS;
-    }
+    status = SHMRecordDispatchEnd(record, &parameters);
     if (status != OS_EOK) {
         WARNING("ScShmAccessEnd: handle %u kind %u failed: %u", handle, kind, status);
     }
@@ -379,6 +173,7 @@ ScShmAccessEnd(
 }
 
 static const SHMRecordOps_t g_cpuOps = {
+    .Kind = SHMRecordKindCpuAccess,
     .Release = __ReleaseCpu,
     .Cleanup = __CleanupCpu,
     .Begin = __BeginCpu,
@@ -394,7 +189,9 @@ ScShmAccessCreate(
 {
     SHMRecord_t*      record;
     struct SHMAccess* access = NULL;
+    uuid_t            handle;
     oserr_t           status;
+    oserr_t           cleanupStatus;
 
     status = SHMRecordCreate(&g_cpuOps, &record);
     if (status != OS_EOK) {
@@ -403,23 +200,31 @@ ScShmAccessCreate(
 
     status = SHMAccessCreate(shm, offset, length, &access);
     if (status != OS_EOK) {
-        SHMRecordRemove(record);
-        return status;
+        goto error;
     }
 
-    record->Object = access;
+    SHMRecordAttachObject(record, access);
+    handle = SHMRecordGetHandle(record);
 
     status = MemorySpaceCopyToUser(
         handleOut,
-        &record->Handle,
-        sizeof(record->Handle)
+        &handle,
+        sizeof(handle)
     );
     if (status != OS_EOK) {
-        SHMRecordRemove(record);
-        return status;
+        goto error;
     }
-    atomic_store(&record->State, SHMRecordIdle);
+    SHMRecordPublish(record);
     return OS_EOK;
+
+error:
+    cleanupStatus = SHMRecordCleanup(record);
+    if (cleanupStatus != OS_EOK) {
+        ERROR("ScShmAccessCreate: cleanup of resource %u failed: %u",
+              SHMRecordGetHandle(record), cleanupStatus);
+    }
+    SHMRecordRemove(record);
+    return status;
 }
 
 oserr_t
@@ -428,8 +233,6 @@ ScResourceRelease(
 {
     SHMRecord_t* record;
     oserr_t      status;
-    uuid_t       releasedHandle;
-    oserr_t      releaseStatus;
 
     TRACE("ScResourceRelease(handle=%u)", handle);
 
@@ -453,11 +256,7 @@ ScResourceRelease(
 
     // SHMRecordRemove dropped the initial reference. Now drop the one we got
     // from SHMRecordBegin.
-    releasedHandle = handle;
-    releaseStatus = DestroyHandle(releasedHandle);
-    if (releaseStatus != OS_EOK && releaseStatus != OS_EINCOMPLETE) {
-        ERROR("%s: DestroyHandle %u failed: %u", __func__, releasedHandle, releaseStatus);
-    }
+    DestroyHandleChecked(handle, __func__);
 
     TRACE("ScResourceRelease: handle %u released", handle);
     return OS_EOK;

@@ -13,6 +13,9 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Restricted SHM views and resolved buffer references. Enforces grant-token
+ * byte range and scope limits when mapping, committing, or exporting SHM.
  */
 
 #ifndef __SHM_VIEW_H__
@@ -58,11 +61,44 @@ typedef struct SHMReference {
  * @return OS_EOK or a handle, range or scope error. On success, release handle
  *         with ReleaseGlobalHandle when the export no longer needs it.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMReferenceForExport(
     _In_  uuid_t                     handle,
     _In_  const GrantTokenOptions_t* options,
     _Out_ HandleType_t*              handleTypeOut);
+
+/**
+ * @brief Returns the global handle ID of the SHM buffer backing a view.
+ * Lock-free and safe to call from interrupt handlers; reads only immutable
+ * fields initialized when the view and buffer were created.
+ *
+ * @param view Restricted SHM view.
+ * @return The backing buffer's global handle ID, or UUID_INVALID if view or
+ *         its backing buffer is NULL.
+ */
+KERNELAPI uuid_t KERNELABI
+SHMViewBufferID(
+    _In_ const SHMView_t* view);
+
+/**
+ * @brief Validates that supplied physical pages match the buffer's committed pages.
+ * Checks that pages[0..pageCount-1] equal the backing SHM buffer's pages
+ * starting at logical byte offset, and that the span lies within the view.
+ *
+ * @param view      Restricted SHM view whose backing buffer is checked.
+ * @param offset    Logical byte offset from the start of the buffer. Must be
+ *                  aligned to the memory space page size once buffer->Offset is added.
+ * @param pages     Array of physical page addresses to validate.
+ * @param pageCount Nonzero number of pages in pages.
+ * @return OS_EOK if every page matches, OS_EINVALPARAMS for invalid or
+ *         unaligned arguments, or OS_EPERMISSIONS if out of range or mismatched.
+ */
+KERNELAPI oserr_t KERNELABI
+SHMViewValidatePhysicalPages(
+    _In_ const SHMView_t* view,
+    _In_ size_t           offset,
+    _In_ const uintptr_t* pages,
+    _In_ size_t           pageCount);
 
 /**
  * @brief Map a range relative to a restricted handle.
@@ -76,7 +112,7 @@ SHMReferenceForExport(
  * @return OS_EOK or a range, scope, mapping or allocation error. If mapping
  *         cleanup fails, return that error and keep its allocation for retry.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMViewMap(
     _In_    uuid_t       viewID,
     _In_    SHMView_t*   view,
@@ -91,7 +127,7 @@ SHMViewMap(
  * @return OS_EOK when no cleanup remains, or the unmap error. Failed allocations
  *         stay tracked so a later map or detach can retry.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMViewCleanup(
     _In_ uuid_t viewID);
 
@@ -103,7 +139,7 @@ SHMViewCleanup(
  * @param length Requested byte count.
  * @return OS_EOK or a mapping, scope or allocation error.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMViewCommit(
     _In_ SHMView_t* view,
     _In_ vaddr_t    address,
@@ -118,7 +154,7 @@ SHMViewCommit(
  * @param address Faulting virtual address.
  * @return OS_EOK or a mapping, allocation or handle error.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMCommitFault(
     _In_ uuid_t  handle,
     _In_ vaddr_t base,
@@ -132,7 +168,7 @@ SHMCommitFault(
  * @param flags Kernel mapping attributes requested by the operation.
  * @return OS_EOK, OS_EINVALPARAMS or OS_EPERMISSIONS.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMViewValidateMapping(
     _In_ const SHMView_t* view,
     _In_ size_t           offset,
@@ -145,7 +181,7 @@ SHMViewValidateMapping(
  * @param reference Receives the independent reference on success.
  * @return OS_EOK or a handle validation error. Output is unchanged on failure.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMResolve(
     _In_  uuid_t          handle,
     _Out_ SHMReference_t* reference);
@@ -156,7 +192,7 @@ SHMResolve(
  * @param handle Verified source handle with an independent reference.
  * @param reference Receives storage, type and limits.
  */
-void
+KERNELAPI void KERNELABI
 SHMResolveVerified(
     _In_  uuid_t          handle,
     _Out_ SHMReference_t* reference);
@@ -175,11 +211,11 @@ SHMResolveVerified(
  * @param handle Receives an unmapped attachment. Unchanged on failure.
  * @return OS_EOK or a token, range, permission or allocation error.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMAttachToken(
-    _In_  const GrantToken_t* token,
-    _In_  MSContextSecurity_t* receiver,
-    _Out_ SHMHandle_t*        handle);
+    _In_     const GrantToken_t*  token,
+    _In_Opt_ MSContextSecurity_t* receiver,
+    _Out_    SHMHandle_t*         handle);
 
 /**
  * @brief Create a restricted view from an already referenced source.
@@ -193,13 +229,13 @@ SHMAttachToken(
  * @param handle Receives an unmapped attachment on success.
  * @return OS_EOK or a range, permission or allocation error.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMViewCreate(
-    _In_  const SHMReference_t* source,
-    _In_  size_t                offset,
-    _In_  size_t                length,
-    _In_  GrantTokenScope_t     scope,
-    _In_  MSContextSecurity_t*  receiver,
-    _Out_ SHMHandle_t*          handle);
+    _In_     const SHMReference_t* source,
+    _In_     size_t                offset,
+    _In_     size_t                length,
+    _In_     GrantTokenScope_t     scope,
+    _In_Opt_ MSContextSecurity_t*  receiver,
+    _Out_    SHMHandle_t*          handle);
 
-#endif
+#endif //!__SHM_VIEW_H__

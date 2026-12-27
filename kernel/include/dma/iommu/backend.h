@@ -272,7 +272,7 @@ typedef struct DMAIOMMUBackendOps {
  *         callbacks, invalid limits or an invalid list of reserved ranges,
  *         OS_EBUSY if *unitOut is not NULL, or OS_EOOM if allocation fails.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitCreate(
     _In_    const DMAIOMMUUnitConfig_t* config,
     _In_    const DMAIOMMUBackendOps_t* ops,
@@ -295,7 +295,7 @@ DMAIOMMUUnitCreate(
  * @param unit   Live unit that has not been destroyed. NULL logs a programming error.
  * @param reason Error explaining why the unit failed. OS_EOK logs a programming error.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAIOMMUUnitFail(
     _In_ DMAIOMMUUnit_t* unit,
     _In_ oserr_t         reason);
@@ -316,7 +316,7 @@ DMAIOMMUUnitFail(
  *
  * @param unit Live IOMMU unit to lock.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAIOMMUUnitLock(
     _In_ DMAIOMMUUnit_t* unit);
 
@@ -325,7 +325,7 @@ DMAIOMMUUnitLock(
  *
  * @param unit Same IOMMU unit passed to DMAIOMMUUnitLock.
  */
-KERNELABI void KERNELAPI
+KERNELAPI void KERNELABI
 DMAIOMMUUnitUnlock(
     _In_ DMAIOMMUUnit_t* unit);
 
@@ -340,7 +340,7 @@ DMAIOMMUUnitUnlock(
  *
  * @return Current global failure sequence number.
  */
-KERNELABI unsigned int KERNELAPI
+KERNELAPI unsigned int KERNELABI
 DMAIOMMUGetFailureSequence(void);
 
 /**
@@ -356,9 +356,24 @@ DMAIOMMUGetFailureSequence(void);
  * @return OS_EOK if healthy, OS_ECANCELLED if the unit failed, or
  *         OS_EINVALPARAMS if unit is NULL.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitCheck(
     _In_ DMAIOMMUUnit_t* unit);
+
+/**
+ * @brief Reads the granule size of the unit in bytes.
+ *
+ * The value is DMAIOMMUUnitConfig_t.Granularity from DMAIOMMUUnitCreate. It
+ * never changes afterwards, so no lock is taken.
+ *
+ * @param unit           IOMMU unit to inspect.
+ * @param granularityOut Receives the granule size in bytes.
+ * @return OS_EOK, or OS_EINVALPARAMS if unit or granularityOut is NULL.
+ */
+KERNELAPI oserr_t KERNELABI
+DMAIOMMUUnitGetGranularity(
+    _In_  DMAIOMMUUnit_t* unit,
+    _Out_ uint64_t*       granularityOut);
 
 /**
  * @brief Reads the highest device address (IOVA) that the unit can translate.
@@ -370,8 +385,23 @@ DMAIOMMUUnitCheck(
  * @param limitOut Receives the inclusive limit.
  * @return OS_EOK, or OS_EINVALPARAMS if unit or limitOut is NULL.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitGetAddressLimit(
+    _In_  DMAIOMMUUnit_t* unit,
+    _Out_ uint64_t*       limitOut);
+
+/**
+ * @brief Reads the highest physical address that the unit can reach.
+ *
+ * The value is DMAIOMMUUnitConfig_t.PhysicalLimit from DMAIOMMUUnitCreate. It
+ * never changes afterwards, so no lock is taken.
+ *
+ * @param unit     IOMMU unit to inspect.
+ * @param limitOut Receives the inclusive limit.
+ * @return OS_EOK, or OS_EINVALPARAMS if unit or limitOut is NULL.
+ */
+KERNELAPI oserr_t KERNELABI
+DMAIOMMUUnitGetPhysicalLimit(
     _In_  DMAIOMMUUnit_t* unit,
     _Out_ uint64_t*       limitOut);
 
@@ -387,7 +417,7 @@ DMAIOMMUUnitGetAddressLimit(
  * @param countOut  Receives the number of ranges, which can be 0.
  * @return OS_EOK, or OS_EINVALPARAMS if unit, rangesOut or countOut is NULL.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitGetReservedRanges(
     _In_  DMAIOMMUUnit_t*                 unit,
     _Out_ const DMAIOMMUReservedRange_t** rangesOut,
@@ -407,7 +437,7 @@ DMAIOMMUUnitGetReservedRanges(
  * @return OS_EOK on success, or OS_EBUSY while any address space remains
  *         (including one whose cleanup did not finish).
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUUnitDestroy(
     _InOut_ DMAIOMMUUnit_t** unit);
 

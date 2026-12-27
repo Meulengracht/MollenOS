@@ -1421,6 +1421,21 @@ oserr_t SHMViewValidateMapping(
     return OS_ENOTSUPPORTED;
 }
 
+uuid_t SHMViewBufferID(
+        _In_ const SHMView_t* view) {
+    fail();
+    return UUID_INVALID;
+}
+
+oserr_t SHMViewValidatePhysicalPages(
+        _In_ const SHMView_t* view,
+        _In_ size_t           offset,
+        _In_ const uintptr_t* pages,
+        _In_ size_t           pageCount) {
+    fail();
+    return OS_ENOTSUPPORTED;
+}
+
 oserr_t AcquireGlobalHandle(
         _In_  uuid_t       handleId,
         _In_  HandleType_t handleType,

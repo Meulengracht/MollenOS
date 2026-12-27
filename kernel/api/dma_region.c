@@ -13,6 +13,9 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * System calls for DMA device region sessions, enabling token-gated Begin and
+ * End transfers on region-backed mappings.
  */
 
 #include <shm/device_region.h>
@@ -34,6 +37,7 @@ __CleanupSession(
 }
 
 static const SHMRecordOps_t g_deviceRegionOps = {
+    .Kind = SHMRecordKindDeviceRegionSession,
     .Release = __ReleaseSession,
     .Cleanup = __CleanupSession,
     .CancelOperation = SHMDeviceRegionCancel
@@ -59,19 +63,14 @@ ScDmaRegionSessionOpen(
         return status;
     }
 
-    status = SHMRecordBegin(mapping, NULL, &parent);
+    status = SHMRecordBeginKind(mapping, SHMRecordKindDeviceMapping, &parent);
     if (status != OS_EOK) {
         return status;
     }
 
-    if (!SHMDeviceIsMappingRecord(parent)) {
-        status = OS_EINVALPARAMS;
-        goto exit;
-    }
-
     status = SHMDeviceMappingBeginOperation(
         parent,
-        parent->Object,
+        SHMRecordGetObject(parent),
         SHMDeviceOperationSubmit,
         &operation
     );
@@ -85,7 +84,7 @@ ScDmaRegionSessionOpen(
     }
 
     status = SHMDeviceRegionSessionCreate(
-        parent->Object,
+        SHMRecordGetObject(parent),
         &identity,
         capacity,
         record,
@@ -95,7 +94,7 @@ ScDmaRegionSessionOpen(
         goto error;
     }
 
-    result.Handle = record->Handle;
+    result.Handle = SHMRecordGetHandle(record);
     status = MemorySpaceCopyToUser(userResult, &result, sizeof(result));
     if (status != OS_EOK) {
         goto error;
@@ -106,13 +105,14 @@ ScDmaRegionSessionOpen(
         goto error;
     }
 
-    atomic_store(&record->State, SHMRecordIdle);
+    SHMRecordPublish(record);
     goto exit;
 
 error:
     cleanupStatus = SHMRecordCleanup(record);
     if (cleanupStatus != OS_EOK) {
-        ERROR("ScDmaRegionSessionOpen: cleanup of resource %u failed: %u", record->Handle, cleanupStatus);
+        ERROR("ScDmaRegionSessionOpen: cleanup of resource %u failed: %u",
+              SHMRecordGetHandle(record), cleanupStatus);
     }
     SHMRecordRemove(record);
 
@@ -139,12 +139,16 @@ ScDmaRegionBeginUse(
 
     status = SHMDeviceRegionBegin(
         record,
-        record->Object,
+        SHMRecordGetObject(record),
         slot,
         generation,
         direction
     );
-    SHMRecordEnd(record);
+    if (SHMRecordGetPendingOperation(record) != NULL) {
+        SHMRecordLeavePending(record);
+    } else {
+        SHMRecordEnd(record);
+    }
     return status;
 }
 
@@ -164,10 +168,14 @@ ScDmaRegionEndUse(
 
     status = SHMDeviceRegionEnd(
         record,
-        record->Object,
+        SHMRecordGetObject(record),
         slot,
         generation
     );
-    SHMRecordEnd(record);
+    if (SHMRecordGetPendingOperation(record) != NULL) {
+        SHMRecordLeavePending(record);
+    } else {
+        SHMRecordEnd(record);
+    }
     return status;
 }

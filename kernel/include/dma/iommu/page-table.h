@@ -233,7 +233,7 @@ typedef oserr_t (*DMAIOMMUPageTablePoll_t)(void* context);
  *         format or an AddressLimit the levels cannot cover, or the error of
  *         the table memory pool.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableCreate(
     _In_ DMAIOMMUPageTable_t*             table,
     _In_ const DMAIOMMUPageTableConfig_t* unit);
@@ -248,7 +248,7 @@ DMAIOMMUPageTableCreate(
  * @param table Page table to destroy.
  * @return OS_EOK on success, or the error from returning a page.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableDestroy(
     _In_ DMAIOMMUPageTable_t* table);
 
@@ -276,7 +276,7 @@ DMAIOMMUPageTableDestroy(
  *         worst case needs more pages than the pool holds or the pool runs
  *         out, or another pool error.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableMappingReserve(
     _In_ DMAIOMMUPageTable_t*           table,
     _In_ const DMAIOMMUMappingConfig_t* config,
@@ -295,7 +295,7 @@ DMAIOMMUPageTableMappingReserve(
  * @param mapping Mapping to release.
  * @return OS_EOK on success, or the error from returning a page.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableMappingRelease(
     _In_ DMAIOMMUPageTable_t*        table,
     _In_ DMAIOMMUPageTableMapping_t* mapping);
@@ -342,7 +342,7 @@ DMAIOMMUPageTableMappingHoldsPages(
  *         damaged (which marks the unit failed), or the error from returning
  *         a spare page (which also marks the unit failed).
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableWriteLeaves(
     _In_ DMAIOMMUPageTable_t*        table,
     _In_ DMAIOMMUPageTableMapping_t* mapping,
@@ -365,7 +365,7 @@ DMAIOMMUPageTableWriteLeaves(
  *         OS_EOK from poll, or OS_EUNKNOWN when the tables are damaged (which
  *         marks the unit failed).
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableClearLeaves(
     _In_ DMAIOMMUPageTable_t*        table,
     _In_ DMAIOMMUPageTableMapping_t* mapping,
@@ -395,7 +395,7 @@ DMAIOMMUPageTableClearLeaves(
  *         to a table inside the table memory pool. That damage is logged, and
  *         the unit is not marked failed.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUPageTableReadLeaf(
     _In_  const DMAIOMMUPageTable_t* table,
     _In_  uint64_t                   deviceAddress,

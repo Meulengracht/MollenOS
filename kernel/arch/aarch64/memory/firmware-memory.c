@@ -19,6 +19,8 @@
  * RegisterSystemDeviceIo. Built on every AArch64 platform, as the device I/O
  * check needs it on the Raspberry Pi too. It reads the page tables and the
  * saved memory map and nothing that is ACPI specific.
+ *
+ * ArchFirmwareFindMemoryEntry finds the entries of the saved memory map.
  */
 
 #include <arch/mmu.h>
@@ -367,4 +369,39 @@ ArchFirmwareClassifyMemory(
 
     // Not reached for any value of enum Arm64RangeContent.
     return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+ArchFirmwareFindMemoryEntry(
+    _In_  uint64_t                    base,
+    _In_  uint64_t                    last,
+    _Out_ struct FirmwareMemoryEntry* entryOut)
+{
+    struct Arm64BootMemoryRange range;
+    uint64_t                    current = base;
+    uint64_t                    end = last == UINT64_MAX ? last : last + 1;
+    oserr_t                     status;
+
+    // The lookup takes the end of the range, which must fit in 64 bits. So the
+    // very last address is not searched. No entry of a valid map holds it.
+    while (current < end) {
+        // OS_ENOENT means here that no map was saved. The caller would read it
+        // as a range without entries.
+        status = Arm64BootMemoryFirstMatch(current, end, &range);
+        if (status == OS_ENOENT) {
+            return OS_ENOTSUPPORTED;
+        }
+        if (status != OS_EOK) {
+            return status;
+        }
+
+        if (range.Listing == Arm64BootMemoryVisibilityMemoryMap) {
+            entryOut->Base = range.Start;
+            entryOut->Last = range.End - 1;
+            entryOut->Type = (unsigned int)range.Type;
+            return OS_EOK;
+        }
+        current = range.End;
+    }
+    return OS_ENOENT;
 }

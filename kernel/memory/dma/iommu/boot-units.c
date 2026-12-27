@@ -16,9 +16,9 @@
  *
  * IOMMU Boot Unit List
  * Keeps one record per IOMMU unit that discovery added, starts the units in
- * the iommu thread, and then polls the started units by index on that
- * same thread. Progress of the start is kept in the shared start state of
- * start.c. The power system call turns the units off through the list.
+ * the iommu thread, and then invokes the registered fault-polling callback
+ * on that same thread. Progress of the start is kept in the shared start
+ * state of start.c. The power system call turns the units off through the list.
  */
 
 #include <component/timer.h>
@@ -28,7 +28,6 @@
 #include <stdatomic.h>
 #include <threading.h>
 
-#include "faults.h"
 #include "start.h"
 
 // One unit in the list. Ops and Unit are written once by DMAIOMMUBootUnitsAdd
@@ -43,8 +42,9 @@ typedef struct __BootUnit {
 // The records are added on the boot core during discovery, before any other
 // thread exists. After that only the iommu thread writes their State.
 // g_bootUnitCount does not change once discovery is done, so it needs no lock.
-static __BootUnit_t g_bootUnits[DMA_IOMMU_MAX_UNITS];
-static uint32_t     g_bootUnitCount;
+static __BootUnit_t        g_bootUnits[DMA_IOMMU_MAX_UNITS];
+static uint32_t            g_bootUnitCount;
+static DMAIOMMUFaultPollFn g_faultPoll;
 
 oserr_t
 DMAIOMMUBootUnitsAdd(
@@ -117,8 +117,9 @@ __StartWaitingUnits(void)
 
 // Entry of the iommu thread. Finish is called after every unit record
 // is written, so a caller that sees the finished state in DMAIOMMUStartWait
-// also sees which units started. When at least one unit started, this thread
-// stays alive and polls the started units for faults. Otherwise it exits.
+// also sees which units started. When at least one unit started and a fault
+// callback is registered, this thread stays alive and polls the started units
+// for faults. Otherwise it exits.
 static void
 __RunWorker(
     _In_ void* argument)
@@ -139,6 +140,11 @@ __RunWorker(
         return;
     }
 
+    if (g_faultPoll == NULL) {
+        TRACE("__RunWorker: no fault callback registered, the fault worker is not needed");
+        return;
+    }
+
     DEBUG("__RunWorker: the IOMMU fault worker polls the started units");
     for (;;) {
         // SchedulerSleep takes a deadline on the monotonic clock, which a
@@ -156,28 +162,34 @@ __RunWorker(
             ERROR("__RunWorker: sleeping between two rounds failed: %u", status);
         }
 
-        DMAIOMMUProcessFaults();
+        g_faultPoll();
     }
 }
 
 void
-DMAIOMMUBootUnitsStart(void)
+DMAIOMMUBootUnitsStartWorker(
+    _In_Opt_ DMAIOMMUFaultPollFn pollFaults)
 {
     uuid_t  thread;
     oserr_t status;
     oserr_t finishStatus;
 
     if (!__AnyUnitIn(DMAIOMMUBootUnitWaiting)) {
-        TRACE("DMAIOMMUBootUnitsStart: no IOMMU unit waits to be started");
+        TRACE("DMAIOMMUBootUnitsStartWorker: no IOMMU unit waits to be started");
         return;
     }
+
+    // Store the fault callback before beginning start and creating the thread,
+    // so __RunWorker observes it once the thread starts running.
+    g_faultPoll = pollFaults;
 
     // The order matters. Begin fixes the shared deadline and marks start as
     // running before the thread exists, so the thread can never finish
     // before start has begun.
     status = DMAIOMMUStartBegin();
     if (status != OS_EOK) {
-        ERROR("DMAIOMMUBootUnitsStart: unit start could not begin, no IOMMU unit will be started: %u", status);
+        ERROR("DMAIOMMUBootUnitsStartWorker: unit start could not begin, no IOMMU unit will be started: %u",
+              status);
         return;
     }
 
@@ -192,14 +204,15 @@ DMAIOMMUBootUnitsStart(void)
         &thread
     );
     if (status != OS_EOK) {
-        ERROR("DMAIOMMUBootUnitsStart: creating the iommu thread failed, no IOMMU unit will be started: %u",
+        ERROR("DMAIOMMUBootUnitsStartWorker: creating the iommu thread failed, no IOMMU unit will be started: %u",
               status);
 
         // No thread will finish start, so finish it here. Otherwise every
         // caller of DMAIOMMUStartWait would wait for the whole deadline.
         finishStatus = DMAIOMMUStartFinish();
         if (finishStatus != OS_EOK) {
-            ERROR("DMAIOMMUBootUnitsStart: recording that unit start finished failed: %u", finishStatus);
+            ERROR("DMAIOMMUBootUnitsStartWorker: recording that unit start finished failed: %u",
+                  finishStatus);
         }
     }
 }
@@ -244,8 +257,8 @@ DMAIOMMUBootUnitsGetState(
 
 oserr_t
 DMAIOMMUBootUnitsGetStartedUnit(
-    _In_  uint32_t              index,
-    _Out_ struct DMAIOMMUUnit** unitOut)
+    _In_  uint32_t         index,
+    _Out_ DMAIOMMUUnit_t** unitOut)
 {
     const __BootUnit_t* record;
 
@@ -269,11 +282,11 @@ DMAIOMMUBootUnitsGetStartedUnit(
 
 oserr_t
 DMAIOMMUBootUnitsPoll(
-    _In_  uint32_t              index,
-    _Out_ struct DMAIOMMUUnit** unitOut,
-    _Out_ struct DMAIOMMUFault* faults,
-    _In_  uint32_t              capacity,
-    _Out_ uint32_t*             countOut)
+    _In_  uint32_t         index,
+    _Out_ DMAIOMMUUnit_t** unitOut,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
 {
     __BootUnit_t* record;
 

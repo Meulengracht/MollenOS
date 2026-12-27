@@ -127,7 +127,7 @@ typedef struct DMAIOMMUTableMappingOps {
  *         phase Prepared, OS_ETIMEOUT when the deadline passed, or the error
  *         of the deadline, of a backend call or of the page table builder.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUTableMappingInstall(
     _In_ DMAIOMMUPageTable_t*             table,
     _In_ DMAIOMMUTableMapping_t*          mapping,
@@ -162,7 +162,7 @@ DMAIOMMUTableMappingInstall(
  *         passed, or the error of the deadline, of a backend call or of the
  *         page table builder.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUTableMappingRemove(
     _In_ DMAIOMMUPageTable_t*             table,
     _In_ DMAIOMMUTableMapping_t*          mapping,
@@ -185,7 +185,7 @@ DMAIOMMUTableMappingRemove(
  *         the mapping is in another phase, or the error of
  *         DMAIOMMUPageTableMappingRelease.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAIOMMUTableMappingDestroy(
     _In_ DMAIOMMUPageTable_t*    table,
     _In_ DMAIOMMUTableMapping_t* mapping);

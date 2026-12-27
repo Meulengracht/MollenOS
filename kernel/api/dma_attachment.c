@@ -13,6 +13,9 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * System calls for managing a DMA manager, registering and removing direct
+ * device attachments, binding drivers, reading events, and running stops.
  */
 
 //#define __TRACE
@@ -348,7 +351,12 @@ ScDmaAttachmentCompleteStop(
     }
 
     status = DMAManagerCompleteStop(manager, &ticket);
-    if (status != OS_EOK) {
+    if (status == OS_EBUSY) {
+        // This is an expected answer. The service keeps the hardware stopped and
+        // tries again with the same ticket.
+        TRACE("ScDmaAttachmentCompleteStop: manager %u, group %llu, epoch %llu is still busy",
+              managerID, (unsigned long long)ticket.RecoveryGroup, (unsigned long long)ticket.Epoch);
+    } else if (status != OS_EOK) {
         ERROR("ScDmaAttachmentCompleteStop: DMAManagerCompleteStop manager %u, group %llu, epoch %llu failed: %u",
               managerID, (unsigned long long)ticket.RecoveryGroup, (unsigned long long)ticket.Epoch, status);
     }

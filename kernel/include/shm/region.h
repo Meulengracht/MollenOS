@@ -67,14 +67,14 @@ typedef struct SHMRegionBinding {
  *         non-NULL and capacity is smaller than countOut, or OS_EINVALPARAMS
  *         for an empty, overflowing, or misaligned range.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 SHMRegionDescribeRange(
-    _In_  struct SHMBuffer*    buffer,
-    _In_  size_t              offset,
-    _In_  size_t              length,
-    _Out_ SHMRegionBinding_t* bindings,
-    _In_  unsigned int        capacity,
-    _Out_ unsigned int*       countOut);
+    _In_      struct SHMBuffer*   buffer,
+    _In_      size_t              offset,
+    _In_      size_t              length,
+    _Out_Opt_ SHMRegionBinding_t* bindings,
+    _In_      unsigned int        capacity,
+    _Out_     unsigned int*       countOut);
 
 /**
  * @brief Registers the fixed region layout for a shared-memory buffer.
@@ -92,7 +92,7 @@ SHMRegionDescribeRange(
  *         a partial view or read-only handle, OS_EINVALPARAMS for bad ranges,
  *         or OS_EOOM if allocation fails.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRegionRegister(
     _In_ uuid_t                       shm,
     _In_ const struct SHMRegionRange* ranges,
@@ -113,7 +113,7 @@ SHMRegionRegister(
  *         out of range, OS_EPERMISSIONS if the handle lacks read access or does
  *         not cover the full region, OS_EINVALPARAMS for bad capacity, or OS_EOOM.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRegionCpuCreate(
     _In_  uuid_t                       shm,
     _In_  unsigned int                 region,
@@ -139,7 +139,7 @@ SHMRegionCpuCreate(
  *         generation or reader counts reached their limit, or OS_EINVALPARAMS /
  *         OS_ENOENT for a bad slot or wrong generation.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRegionCpuBegin(
     _In_ struct SHMRegionCpuSession* session,
     _In_ unsigned int                slot,
@@ -155,7 +155,7 @@ SHMRegionCpuBegin(
  * @return OS_EOK on success, or OS_EINVALPARAMS / OS_ENOENT if the slot is idle
  *         or generation does not match.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRegionCpuEnd(
     _In_ struct SHMRegionCpuSession* session,
     _In_ unsigned int                slot,
@@ -172,7 +172,7 @@ SHMRegionCpuEnd(
  * @param abandon True during process exit cleanup, false for normal close.
  * @return OS_EOK on success, or OS_EBUSY if abandon is false and any slot is still active.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 SHMRegionCpuDestroy(
     _InOut_ struct SHMRegionCpuSession** session,
     _In_    bool                         abandon);

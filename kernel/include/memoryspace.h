@@ -31,6 +31,7 @@
 
 DECL_STRUCT(PlatformMemoryMapping);
 DECL_STRUCT(HandleGrantsTable);
+DECL_STRUCT(MSAllocation);
 DECL_STRUCT(SHMView);
 
 
@@ -336,7 +337,8 @@ MemorySpaceIsUserRange(
  * @brief Copies readable userspace memory into kernel memory.
  *
  * The caller must run in the memory space of the source thread, and all user
- * pages in the range must be committed RAM. Mapping changes are blocked until
+ * pages in the range must be committed RAM. The range can cover several
+ * mappings that lie next to each other. Mapping changes are blocked until
  * the copy is done. Other threads can still write to the source while it is
  * being copied.
  *
@@ -355,7 +357,8 @@ MemorySpaceCopyFromUser(
  * @brief Copies kernel memory into writable userspace memory.
  *
  * The caller must run in the memory space of the destination thread, and all
- * user pages in the range must be committed RAM. The whole range is checked
+ * user pages in the range must be committed RAM. The range can cover several
+ * mappings that lie next to each other. The whole range is checked
  * before anything is written, and mapping changes are blocked until the copy
  * is done.
  *
@@ -475,6 +478,108 @@ MemorySpaceSignalHandler(
     _In_ MemorySpace_t* memorySpace);
 
 /**
+ * @brief Tracks a referenced restricted SHM mapping inside a memory space.
+ * Allocation is kept pinned by one allocation reference until released with
+ * MemorySpaceReleaseSHMMapping. Offset is the logical byte offset in the
+ * backing buffer corresponding to the acquired virtual address.
+ */
+typedef struct MemorySpaceSHMMapping {
+    struct MSAllocation* Allocation;
+    size_t               Offset;
+} MemorySpaceSHMMapping_t;
+
+/**
+ * @brief Retries unfinished cleanup of restricted SHM mappings for a view.
+ * Serializes against user copies using the memory space group's lock.
+ *
+ * @param memorySpace Memory space containing any pending mappings.
+ * @param viewID      Global handle ID of the restricted view to clean up.
+ * @return OS_EOK when no pending cleanup remains, OS_EINVALPARAMS for NULL
+ *         memorySpace, or the unmap error while leaving failed records tracked.
+ */
+KERNELAPI oserr_t KERNELABI
+MemorySpaceCleanupSHMView(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ uuid_t         viewID);
+
+/**
+ * @brief Maps a restricted SHM view and optionally replaces an existing mapping.
+ * Holds the group's mapping lock across pending cleanup, creating the new
+ * mapping, and unmapping the previous mapping. If unmapping the previous range
+ * fails, rolls back the new mapping under the same lock.
+ *
+ * @param memorySpace     Target memory space with a valid process context.
+ * @param options         Mapping options with SHMView and SHMViewID populated.
+ * @param previousAddress Page-aligned start of an existing mapping to replace, or 0.
+ * @param previousLength  Length of the existing mapping to replace, or 0.
+ * @param mappingOut      Receives the page-aligned virtual address on success.
+ * @return OS_EOK, OS_EINVALPARAMS, OS_ENOTSUPPORTED, or the map/unmap error.
+ */
+KERNELAPI oserr_t KERNELABI
+MemorySpaceMapSHMView(
+    _In_  MemorySpace_t*                memorySpace,
+    _In_  struct MemorySpaceMapOptions* options,
+    _In_  vaddr_t                       previousAddress,
+    _In_  size_t                        previousLength,
+    _Out_ vaddr_t*                      mappingOut);
+
+/**
+ * @brief Validates and pins a restricted SHM mapping covering a virtual range.
+ * Verifies that [address, address + length) belongs to a single live restricted
+ * allocation backed by the same buffer as view, validates view permissions for
+ * the mapping, and increments the allocation reference count before unlocking.
+ * Release with MemorySpaceReleaseSHMMapping.
+ *
+ * @param memorySpace Memory space holding the restricted allocation.
+ * @param view        Restricted view authorizing the commit or access.
+ * @param address     Page-aligned start of the virtual range.
+ * @param length      Page-aligned nonzero length of the virtual range.
+ * @param mappingOut  Receives the pinned allocation and logical backing offset.
+ * @return OS_EOK, OS_EINVALPARAMS, OS_EPERMISSIONS, OS_ENOTSUPPORTED, or OS_ENOENT.
+ */
+KERNELAPI oserr_t KERNELABI
+MemorySpaceAcquireSHMViewMapping(
+    _In_  MemorySpace_t*           memorySpace,
+    _In_  const SHMView_t*         view,
+    _In_  vaddr_t                  address,
+    _In_  size_t                   length,
+    _Out_ MemorySpaceSHMMapping_t* mappingOut);
+
+/**
+ * @brief Releases the allocation reference held by a MemorySpaceSHMMapping_t.
+ * Safe to call with a NULL or already-released mapping. Clears mapping fields.
+ *
+ * @param memorySpace Memory space from which the mapping was acquired.
+ * @param mapping     Mapping record returned by MemorySpaceAcquireSHMViewMapping.
+ */
+KERNELAPI void KERNELABI
+MemorySpaceReleaseSHMMapping(
+    _In_        MemorySpace_t*           memorySpace,
+    _InOut_Opt_ MemorySpaceSHMMapping_t* mapping);
+
+/**
+ * @brief Looks up a restricted SHM mapping and adds a global reference to its view.
+ * When no restricted SHM allocation overlaps [address, address + length) or
+ * memorySpace has no process context, succeeds with *viewOut set to NULL and
+ * *viewIDOut set to UUID_INVALID. When *viewOut is non-NULL, the caller must
+ * release *viewIDOut with ReleaseGlobalHandle.
+ *
+ * @param memorySpace Memory space to inspect.
+ * @param address     First virtual byte of the range.
+ * @param length      Nonzero number of bytes in the range.
+ * @param viewIDOut   Receives the view's global handle ID, or UUID_INVALID.
+ * @param viewOut     Receives the referenced SHM view, or NULL if not restricted.
+ * @return OS_EOK, or an allocation-range or global-handle error.
+ */
+KERNELAPI oserr_t KERNELABI
+MemorySpaceAcquireSHMView(
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        address,
+    _In_  size_t         length,
+    _Out_ uuid_t*        viewIDOut,
+    _Out_ SHMView_t**    viewOut);
+
+/**
  * @brief Adds a reference to a security group, so its security state stays
  * valid while the caller checks its grants. Release the reference again with
  * ReleaseGlobalHandle(groupID).
@@ -486,7 +591,7 @@ MemorySpaceSignalHandler(
  * @return OS_EOK, OS_EINVALPARAMS for an invalid group ID, or a lookup error if
  *         the group does not exist.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 MSContextAcquireSecurity(
     _In_  uint64_t              groupID,
     _Out_ MSContextSecurity_t** securityOut);

@@ -26,7 +26,7 @@
 #include <limits.h>
 #include <string.h>
 
-#include "attachment_private.h"
+#include "recovery_internal.h"
 
 // Adds an internal reference to keep the group struct allocated. Fails with
 // OS_ECANCELLED if the count already dropped to zero.
@@ -105,7 +105,7 @@ __PrepareGroupObjects(
         SpinlockConstruct(&group->Access.Lock);
         atomic_init(&group->Access.State, DMARecoveryLive);
         atomic_init(&group->Access.Operations, 0);
-        atomic_init(&group->Access.ManagerClosed, false);
+        atomic_init(&group->Access.ManagerState, DMARecoveryManagerOpen);
         group->Stop.Round = 1;
         group->Stop.CancellationError = OS_EOK;
         atomic_init(&group->References, 1);

@@ -16,7 +16,8 @@
  *
  * x86 copy of the boot memory map (X86MemoryMapSave), and the classification
  * of physical ranges (ArchFirmwareClassifyMemory) for ACPICA's mappings,
- * FirmwareMemoryMap and the RAM check of RegisterSystemDeviceIo. Built in
+ * FirmwareMemoryMap and the RAM check of RegisterSystemDeviceIo. It also finds
+ * the entries of the map (ArchFirmwareFindMemoryEntry). Built in
  * every x86 kernel, with and without ACPI, as the device I/O check needs it
  * in both.
  */
@@ -41,9 +42,12 @@
 enum __MemoryMapState {
     // X86MemoryMapSave has not run yet. Every range is answered as kernel RAM.
     __MemoryMapNotSaved,
-    // Every entry that is not Reserved was kept. Some Reserved entries may be
-    // missing, which changes no answer.
+    // Every entry was kept.
     __MemoryMapSaved,
+    // Every entry that is not Reserved was kept, but some Reserved entries did
+    // not fit. The class of a range is the same without them. The map can't be
+    // listed any more (ArchFirmwareFindMemoryEntry).
+    __MemoryMapReservedMissing,
     // Some entries that are not Reserved did not fit. A range that no kept
     // entry covers may be RAM, so it is answered as kernel RAM.
     __MemoryMapPartial
@@ -117,7 +121,7 @@ X86MemoryMapSave(
     }
 
     // Reserved entries fill the room that is left. One that does not fit
-    // gets the same answer as a gap in the map.
+    // gets the same class as a gap in the map.
     for (uint32_t i = 0; i < entryCount; i++) {
         if (entries[i].Length == 0 || entries[i].Type != VBootMemoryType_Reserved) {
             continue;
@@ -127,7 +131,12 @@ X86MemoryMapSave(
         }
     }
 
-    g_savedMapState = droppedRam != 0 ? __MemoryMapPartial : __MemoryMapSaved;
+    g_savedMapState = __MemoryMapSaved;
+    if (droppedRam != 0) {
+        g_savedMapState = __MemoryMapPartial;
+    } else if (droppedReserved != 0) {
+        g_savedMapState = __MemoryMapReservedMissing;
+    }
     if (droppedRam != 0) {
         ERROR("X86MemoryMapSave: %u entries that are not Reserved did not fit (map of %u entries, room for %u), "
               "ranges outside the kept entries are answered as kernel RAM",
@@ -406,5 +415,55 @@ ArchFirmwareClassifyMemory(
             __DescribeRange(&range, classificationOut);
         }
     }
+    return OS_EOK;
+}
+
+oserr_t
+ArchFirmwareFindMemoryEntry(
+    _In_  uint64_t                    base,
+    _In_  uint64_t                    last,
+    _Out_ struct FirmwareMemoryEntry* entryOut)
+{
+    const struct VBootMemoryEntry* found = NULL;
+    uint64_t                       foundBase = 0;
+    uint64_t                       foundLast = 0;
+
+    if (g_savedMapState == __MemoryMapNotSaved) {
+        return OS_ENOTSUPPORTED;
+    }
+    if (g_savedMapState != __MemoryMapSaved) {
+        return OS_EINCOMPLETE;
+    }
+
+    // The map is not sorted, so every entry is checked. No saved entry has a
+    // length of 0.
+    for (uint32_t i = 0; i < g_savedEntryCount; i++) {
+        const struct VBootMemoryEntry* entry = &g_savedEntries[i];
+        uint64_t                       entryBase = entry->PhysicalBase;
+        uint64_t                       entryLast = UINT64_MAX;
+
+        // An entry that would run past the last address ends there.
+        if (entry->Length - 1 < UINT64_MAX - entryBase) {
+            entryLast = entryBase + entry->Length - 1;
+        }
+        if (entryLast < base || entryBase > last) {
+            continue;
+        }
+
+        entryBase = entryBase < base ? base : entryBase;
+        entryLast = entryLast > last ? last : entryLast;
+        if (found == NULL || entryBase < foundBase) {
+            found = entry;
+            foundBase = entryBase;
+            foundLast = entryLast;
+        }
+    }
+
+    if (found == NULL) {
+        return OS_ENOENT;
+    }
+    entryOut->Base = foundBase;
+    entryOut->Last = foundLast;
+    entryOut->Type = (unsigned int)found->Type;
     return OS_EOK;
 }

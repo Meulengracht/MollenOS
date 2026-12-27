@@ -16,16 +16,27 @@
  *
  * DMA recovery and hardware stop handling. Blocks recovery groups when a
  * binding closes, an IOMMU unit fails, or a service asks to stop a device.
- * Drains running system calls, revokes shared-memory mappings, and cleans up
+ * Drains running system calls, revokes bound contexts, and cleans up
  * device resources once the hardware is confirmed stopped.
  */
 
 #include <assert.h>
 #include <debug.h>
 #include <limits.h>
-#include <shm/device.h>
 
-#include "attachment_private.h"
+#include "domain_internal.h"
+#include "recovery_internal.h"
+
+/**
+ * @brief Temporary reference to a bound context and its callback table.
+ *
+ * Collected while holding manager->Lock and group->Lock, then invoked and
+ * released outside all DMA locks.
+ */
+typedef struct __DMARecoveryContextRef {
+    void*                         Pointer;
+    const DMABindingContextOps_t* Ops;
+} __DMARecoveryContextRef_t;
 
 // Hold manager->Lock and group->Lock. Queues the same event for every
 // attachment in the group, using the group's current stop round (Round).
@@ -90,7 +101,7 @@ __MarkGroupBlockedLocked(
         // Record that the manager closed even if recovery is already under way.
         // A stop pass that is allowed to run can still finish, but a driver
         // cannot retry cleanup later.
-        atomic_store(&group->Access.ManagerClosed, true);
+        atomic_store(&group->Access.ManagerState, DMARecoveryManagerClosed);
     }
 
     if (group->Access.State == DMARecoveryLive) {
@@ -156,27 +167,33 @@ DMARecoveryBlockLocked(
 // zero, it is already detaching with no mappings left and must not be reused.
 static oserr_t
 __CollectContextsLocked(
-    _In_  DMARecoveryGroup_t*  group,
-    _Out_ SHMDeviceContext_t** contexts,
-    _Out_ uint32_t*            countOut)
+    _In_  DMARecoveryGroup_t*        group,
+    _Out_ __DMARecoveryContextRef_t* contexts,
+    _Out_ uint32_t*                  countOut)
 {
     oserr_t firstError = OS_EOK;
 
     *countOut = 0;
 
     foreach (node, &group->Manager->Registry.Attachments) {
-        DMAAttachment_t* attachment = node->value;
-        DMABinding_t*    binding = attachment->Binding.Current;
-        oserr_t          status;
+        DMAAttachment_t*              attachment = node->value;
+        DMABinding_t*                 binding = attachment->Binding.Current;
+        const DMABindingContextOps_t* ops;
+        oserr_t                       status;
 
         if (attachment->RecoveryGroup != group || binding == NULL || binding->Context.Pointer == NULL) {
             continue;
         }
-        status = SHMDeviceContextAcquire(binding->Context.Pointer);
+
+        ops = binding->Context.Ops;
+        assert(ops != NULL && ops->Acquire != NULL);
+        status = ops->Acquire(binding->Context.Pointer);
         if (status == OS_EOK) {
-            contexts[(*countOut)++] = binding->Context.Pointer;
+            contexts[*countOut].Pointer = binding->Context.Pointer;
+            contexts[*countOut].Ops = ops;
+            (*countOut)++;
         } else if (status != OS_ECANCELLED) {
-            ERROR("__CollectContextsLocked: SHMDeviceContextAcquire group %llu, context %p failed: %u",
+            ERROR("__CollectContextsLocked: context Acquire group %llu, context %p failed: %u",
                   (unsigned long long)group->ID, binding->Context.Pointer, status);
             if (firstError == OS_EOK) {
                 firstError = status;
@@ -190,11 +207,11 @@ void
 DMARecoveryCancel(
     _In_ DMARecoveryGroup_t* group)
 {
-    DMAManager_t*       manager = group->Manager;
-    SHMDeviceContext_t* contexts[DMA_MANAGER_MAX_ATTACHMENTS];
-    uint32_t            count;
-    oserr_t             firstError;
-    bool                notifyManager;
+    DMAManager_t*             manager = group->Manager;
+    __DMARecoveryContextRef_t contexts[DMA_MANAGER_MAX_ATTACHMENTS];
+    uint32_t                  count;
+    oserr_t                   firstError;
+    bool                      notifyManager;
 
     MutexLock(&manager->Lock);
     MutexLock(&group->Lock);
@@ -224,16 +241,16 @@ DMARecoveryCancel(
         MutexUnlock(&manager->Lock);
 
         for (uint32_t i = 0; i < count; i++) {
-            oserr_t status = SHMDeviceContextRevoke(contexts[i]);
+            oserr_t status = contexts[i].Ops->Revoke(contexts[i].Pointer);
 
             if (status != OS_EOK) {
-                ERROR("DMARecoveryCancel: SHMDeviceContextRevoke group %llu, context %p failed: %u",
-                      (unsigned long long)group->ID, contexts[i], status);
+                ERROR("DMARecoveryCancel: context Revoke group %llu, context %p failed: %u",
+                      (unsigned long long)group->ID, contexts[i].Pointer, status);
                 if (firstError == OS_EOK) {
                     firstError = status;
                 }
             }
-            SHMDeviceContextRelease(&contexts[i]);
+            contexts[i].Ops->Release(contexts[i].Pointer);
         }
 
         MutexLock(&manager->Lock);
@@ -464,16 +481,16 @@ DMARecoveryBlockFailedUnits(
 // group is Blocked, which means a stop may be waiting for the count to drop.
 static bool
 __RemoveBindingOperation(
-    _In_     DMABinding_t* binding,
-    _InOut_  bool*         counted)
+    _In_        DMABinding_t*                  binding,
+    _InOut_Opt_ enum DMABindingOperationCount* countState)
 {
     DMARecoveryGroup_t* group = binding->Group;
     bool                blocked;
 
     SpinlockAcquireIrq(&group->Access.Lock);
     DMARecoveryRemoveOperationLocked(&group->Access);
-    if (counted != NULL) {
-        *counted = false;
+    if (countState != NULL) {
+        *countState = DMABindingOperationCountIdle;
     }
     blocked = group->Access.State == DMARecoveryBlocked;
     SpinlockReleaseIrq(&group->Access.Lock);
@@ -516,10 +533,10 @@ __QueueStopWhenDrained(
     return queued;
 }
 
-static void
-__EndBindingOperation(
-    _In_    DMABinding_t* binding,
-    _InOut_ bool*         counted)
+void
+DMARecoveryEndBindingOperation(
+    _In_        DMABinding_t*                  binding,
+    _InOut_Opt_ enum DMABindingOperationCount* countState)
 {
     bool    retryCancellation;
     bool    drained;
@@ -533,7 +550,7 @@ __EndBindingOperation(
               binding->ID, status);
     }
 
-    if (!__RemoveBindingOperation(binding, counted)) {
+    if (!__RemoveBindingOperation(binding, countState)) {
         return;
     }
 
@@ -555,25 +572,13 @@ void
 DMABindingEndOperation(
     _In_ DMABinding_t* binding)
 {
-    __EndBindingOperation(binding, NULL);
-}
-
-// Ends a counted region operation and clears *counted. Repeating this call when
-// *counted is already false does nothing, which keeps error cleanup simple.
-void
-DMABindingEndRegionOperation(
-    _In_    DMABinding_t* binding,
-    _InOut_ bool*         counted)
-{
-    if (*counted) {
-        __EndBindingOperation(binding, counted);
-    }
+    DMARecoveryEndBindingOperation(binding, NULL);
 }
 
 oserr_t
 DMAManagerPrepareStop(
-    _In_  DMAManager_t*       manager,
-    _In_  uint64_t            attachmentID,
+    _In_  DMAManager_t*      manager,
+    _In_  uint64_t           attachmentID,
     _Out_ OSDmaStopTicket_t* ticketOut)
 {
     DMARecoveryGroup_t* group = NULL;
@@ -687,20 +692,20 @@ unlock:
 // the stop round named by the ticket. The checks run again here because the
 // locks were dropped while the cancel pass ran.
 //
-// Returns OS_EOK and sets *cleanupOut when the group moved to Confirmed and
-// Cleaning. Then contexts holds one reference for each context to clean up,
-// and the caller must release them. Returns OS_EOK without setting
-// *cleanupOut if the group is already cleaned. Returns OS_ECANCELLED for an
-// outdated ticket or a closed manager, OS_EBUSY while operations or a cancel
-// pass are still running, or the last cancellation error.
+// Returns OS_EOK and sets *cleanupOut when the group moved to StopCleaning.
+// Then contexts holds one reference for each context to clean up, and the
+// caller must release them. Returns OS_EOK without setting *cleanupOut if the
+// group is already cleaned. Returns OS_ECANCELLED for an outdated ticket or a
+// closed manager, OS_EBUSY while operations or a cancel pass are still running,
+// or the last cancellation error.
 static oserr_t
 __BeginStopCleanupLocked(
-    _In_  DMAManager_t*             manager,
-    _In_  DMARecoveryGroup_t*       group,
-    _In_  const OSDmaStopTicket_t*  ticket,
-    _Out_ SHMDeviceContext_t**      contexts,
-    _Out_ uint32_t*                 countOut,
-    _Out_ bool*                     cleanupOut)
+    _In_  DMAManager_t*              manager,
+    _In_  DMARecoveryGroup_t*        group,
+    _In_  const OSDmaStopTicket_t*   ticket,
+    _Out_ __DMARecoveryContextRef_t* contexts,
+    _Out_ uint32_t*                  countOut,
+    _Out_ bool*                      cleanupOut)
 {
     oserr_t status;
 
@@ -730,16 +735,15 @@ __BeginStopCleanupLocked(
 
     // A release call can enter a blocked group right while contexts are being
     // collected. Lock Access.Lock to freeze new releases, confirm Operations
-    // is still zero, and mark Cleaning before touching any mapping.
+    // is still zero, and move Access.State to StopCleaning before touching any mapping.
     SpinlockAcquireIrq(&group->Access.Lock);
     if (group->Access.Operations != 0) {
         SpinlockReleaseIrq(&group->Access.Lock);
         return OS_EBUSY;
     }
-    group->Access.State = DMARecoveryStopConfirmed;
-    group->Access.Cleaning = true;
+    group->Access.State = DMARecoveryStopCleaning;
     SpinlockReleaseIrq(&group->Access.Lock);
-    group->Stop.Phase = DMARecoveryStopCleaning;
+    group->Stop.Phase = DMARecoveryStopCleanup;
 
     *cleanupOut = true;
     return OS_EOK;
@@ -749,11 +753,11 @@ __BeginStopCleanupLocked(
 // touching the contexts' mappings.
 static void
 __ReleaseContexts(
-    _InOut_ SHMDeviceContext_t** contexts,
-    _In_    uint32_t             count)
+    _In_ __DMARecoveryContextRef_t* contexts,
+    _In_ uint32_t                   count)
 {
     for (uint32_t i = 0; i < count; i++) {
-        SHMDeviceContextRelease(&contexts[i]);
+        contexts[i].Ops->Release(contexts[i].Pointer);
     }
 }
 
@@ -762,31 +766,31 @@ __ReleaseContexts(
 // Returns the first cleanup error, or OS_EOK.
 static oserr_t
 __CleanContexts(
-    _In_    const OSDmaStopTicket_t* ticket,
-    _InOut_ SHMDeviceContext_t**     contexts,
-    _In_    uint32_t                 count)
+    _In_ const OSDmaStopTicket_t*   ticket,
+    _In_ __DMARecoveryContextRef_t* contexts,
+    _In_ uint32_t                   count)
 {
     oserr_t firstError = OS_EOK;
 
     for (uint32_t i = 0; i < count; i++) {
-        oserr_t status = SHMDeviceContextCompleteStop(contexts[i]);
+        oserr_t status = contexts[i].Ops->CompleteStop(contexts[i].Pointer);
 
         if (status != OS_EOK) {
-            ERROR("__CleanContexts: SHMDeviceContextCompleteStop group %llu, epoch %llu, context %p failed: %u",
+            ERROR("__CleanContexts: context CompleteStop group %llu, epoch %llu, context %p failed: %u",
                   (unsigned long long)ticket->RecoveryGroup, (unsigned long long)ticket->Epoch,
-                  contexts[i], status);
+                  contexts[i].Pointer, status);
             if (firstError == OS_EOK) {
                 firstError = status;
             }
         }
-        SHMDeviceContextRelease(&contexts[i]);
+        contexts[i].Ops->Release(contexts[i].Pointer);
     }
     return firstError;
 }
 
 // Record the result of a cleanup pass. On success the group becomes Cleaned. On
-// failure the group stays Confirmed, so the service can retry with the same
-// ticket, and a cleanup failed event is queued for every attachment.
+// failure the group returns to StopConfirmed, so the service can retry with the
+// same ticket, and a cleanup failed event is queued for every attachment.
 static void
 __FinishStopCleanup(
     _In_ DMAManager_t*       manager,
@@ -800,9 +804,10 @@ __FinishStopCleanup(
     group->Stop.Phase = DMARecoveryStopIdle;
 
     SpinlockAcquireIrq(&group->Access.Lock);
-    group->Access.Cleaning = false;
     if (cleanupStatus == OS_EOK) {
         group->Access.State = DMARecoveryStopCleaned;
+    } else {
+        group->Access.State = DMARecoveryStopConfirmed;
     }
     SpinlockReleaseIrq(&group->Access.Lock);
 
@@ -825,16 +830,16 @@ __FinishStopCleanup(
 
 oserr_t
 DMAManagerCompleteStop(
-    _In_ DMAManager_t*             manager,
+    _In_ DMAManager_t*            manager,
     _In_ const OSDmaStopTicket_t* ticket)
 {
-    DMARecoveryGroup_t* group = NULL;
-    SHMDeviceContext_t* contexts[DMA_MANAGER_MAX_ATTACHMENTS];
-    uint32_t            count = 0;
-    oserr_t             status;
-    oserr_t             propagationStatus;
-    bool                outdated;
-    bool                cleanup = false;
+    DMARecoveryGroup_t*       group = NULL;
+    __DMARecoveryContextRef_t contexts[DMA_MANAGER_MAX_ATTACHMENTS];
+    uint32_t                  count = 0;
+    oserr_t                   status;
+    oserr_t                   propagationStatus;
+    bool                      outdated;
+    bool                      cleanup = false;
 
     if (ticket->RecoveryGroup == 0 || ticket->RecoveryGroup == UINT64_MAX ||
         ticket->Epoch == 0 || ticket->Epoch == UINT64_MAX) {
@@ -878,9 +883,17 @@ DMAManagerCompleteStop(
     if (status != OS_EOK) {
         // Contexts collected before the failure still hold a reference.
         __ReleaseContexts(contexts, count);
-        WARNING("DMAManagerCompleteStop: stop completion for group %llu, epoch %llu not ready: %u",
-                (unsigned long long)ticket->RecoveryGroup, (unsigned long long)ticket->Epoch,
-                status);
+        if (status == OS_EBUSY) {
+            // Expected while operations or a cancel pass are still running, for
+            // example while the handles of an ended driver are cleaned up.
+            TRACE("DMAManagerCompleteStop: group %llu, epoch %llu is still busy, "
+                  "the caller tries again with the same ticket",
+                  (unsigned long long)ticket->RecoveryGroup, (unsigned long long)ticket->Epoch);
+        } else {
+            WARNING("DMAManagerCompleteStop: stop completion for group %llu, epoch %llu not ready: %u",
+                    (unsigned long long)ticket->RecoveryGroup, (unsigned long long)ticket->Epoch,
+                    status);
+        }
         goto release;
     }
 

@@ -14,8 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Address settings of a translated DMA domain that a system call creates
- * (docs/iommu-patch-4b.md, B5).
+ * Address settings of a translated DMA domain that a system call creates.
  */
 
 #include <debug.h>
@@ -104,12 +103,38 @@ __AddReserved(
     return OS_EOK;
 }
 
+// Cuts one range to Bounds and adds it to the list. A range outside Bounds is
+// left out, since no address there is handed out anyway. The range must start
+// and end on granules. Bounds does too, so the cut range still does. Returns
+// OS_ENOTSUPPORTED if the list is full.
+static oserr_t
+__AddReservedInBounds(
+    _InOut_ DMADomainLayout_t* layout,
+    _In_    DMAIOVARange_t     range)
+{
+    if (range.Last < layout->Bounds.First || range.First > layout->Bounds.Last) {
+        return OS_EOK;
+    }
+
+    if (range.First < layout->Bounds.First) {
+        range.First = layout->Bounds.First;
+    }
+    if (range.Last > layout->Bounds.Last) {
+        range.Last = layout->Bounds.Last;
+    }
+    return __AddReserved(layout, range);
+}
+
 oserr_t
 DMADomainLayoutBuild(
     _In_  uint64_t                       id,
     _In_  uint64_t                       addressLimit,
     _In_  const struct PciAddressWindow* windows,
     _In_  uint32_t                       windowCount,
+    _In_  const DMAIOMMUReservedRange_t* unitRanges,
+    _In_  uint32_t                       unitRangeCount,
+    _In_  const DMAIOMMUReservedRange_t* firmwareRanges,
+    _In_  uint32_t                       firmwareRangeCount,
     _Out_ DMADomainLayout_t*             layoutOut)
 {
     const uint64_t    mask = DMA_DOMAIN_GRANULE - 1;
@@ -117,9 +142,13 @@ DMADomainLayoutBuild(
     oserr_t           status;
 
     if (layoutOut == NULL || (windows == NULL && windowCount != 0) ||
+        (unitRanges == NULL && unitRangeCount != 0) ||
+        (firmwareRanges == NULL && firmwareRangeCount != 0) ||
         id == 0 || (id & DMA_DOMAIN_REQUESTER_GROUP_BIT) != 0) {
-        ERROR("DMADomainLayoutBuild: invalid domain ID %llu, windows %p or output %p",
-              (unsigned long long)id, (const void*)windows, (void*)layoutOut);
+        ERROR("DMADomainLayoutBuild: invalid domain ID %llu, windows %p, unit ranges %p, firmware ranges %p "
+              "or output %p",
+              (unsigned long long)id, (const void*)windows, (const void*)unitRanges,
+              (const void*)firmwareRanges, (void*)layoutOut);
         return OS_EINVALPARAMS;
     }
 
@@ -152,22 +181,38 @@ DMADomainLayoutBuild(
         // cannot wrap, since it only sets the low bits.
         range.First = window->BusBase & ~mask;
         range.Last = (window->BusBase + window->Length - 1) | mask;
-        if (range.Last < layout.Bounds.First || range.First > layout.Bounds.Last) {
-            continue;
-        }
 
-        // Bounds start and end on granules, so the cut range does too.
-        if (range.First < layout.Bounds.First) {
-            range.First = layout.Bounds.First;
-        }
-        if (range.Last > layout.Bounds.Last) {
-            range.Last = layout.Bounds.Last;
-        }
-
-        status = __AddReserved(&layout, range);
+        status = __AddReservedInBounds(&layout, range);
         if (status != OS_EOK) {
             ERROR("DMADomainLayoutBuild: domain %llu needs more than %u reserved ranges",
                   (unsigned long long)id, DMA_DOMAIN_MAX_RESERVED);
+            return status;
+        }
+    }
+
+    // The unit's own ranges need no widening. They start and end on granules of
+    // the unit, which are never smaller than DMA_DOMAIN_GRANULE.
+    for (uint32_t i = 0; i < unitRangeCount; i++) {
+        DMAIOVARange_t range = { .First = unitRanges[i].First, .Last = unitRanges[i].Last };
+
+        status = __AddReservedInBounds(&layout, range);
+        if (status != OS_EOK) {
+            ERROR("DMADomainLayoutBuild: domain %llu has no room for unit range %u, at most %u reserved ranges fit",
+                  (unsigned long long)id, i, DMA_DOMAIN_MAX_RESERVED);
+            return status;
+        }
+    }
+
+    // The domain maps the firmware ranges at their physical addresses, so no
+    // buffer may get a device address inside one. They start and end on
+    // granules of the unit as well.
+    for (uint32_t i = 0; i < firmwareRangeCount; i++) {
+        DMAIOVARange_t range = { .First = firmwareRanges[i].First, .Last = firmwareRanges[i].Last };
+
+        status = __AddReservedInBounds(&layout, range);
+        if (status != OS_EOK) {
+            ERROR("DMADomainLayoutBuild: domain %llu has no room for firmware range %u, at most %u reserved ranges fit",
+                  (unsigned long long)id, i, DMA_DOMAIN_MAX_RESERVED);
             return status;
         }
     }

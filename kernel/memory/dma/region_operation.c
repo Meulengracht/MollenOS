@@ -15,80 +15,42 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Lightweight recovery-group gating for DMA region Begin and End calls.
- * Tracks active region operations without taking the full device-context
- * setup path.
+ * Tracks active region operations through the shared binding admission gate
+ * and provides the commit spinlock around region token setup.
  */
 
 //#define __TRACE
 
-#include "attachment_private.h"
-#include <assert.h>
 #include <debug.h>
 
-// Hold group->Access.Lock. Checks if a region Begin or End call can enter now.
-// Recovery cleanup sets Cleaning while tearing down or resetting mappings, so
-// both starts and completions wait with OS_EBUSY. If the binding lost its DMA
-// context (Phase != DMABindingContextLive), neither call can proceed safely.
-// Otherwise, completing an already-running transfer stays allowed even after
-// the manager or binding stops accepting new work.
-static oserr_t
-__CheckRegionOperationAllowedLocked(
-    _In_ DMABinding_t* binding,
-    _In_ bool          complete)
-{
-    DMARecoveryGroup_t* group = binding->Group;
-
-    if (group->Access.Cleaning) {
-        return OS_EBUSY;
-    }
-    if (binding->Context.Phase != DMABindingContextLive) {
-        return OS_ECANCELLED;
-    }
-    if (complete) {
-        return OS_EOK;
-    }
-    return DMABindingCheckLiveLocked(binding);
-}
+#include "recovery_internal.h"
 
 oserr_t
 DMABindingBeginRegionOperation(
-    _In_    DMABinding_t* binding,
-    _In_    bool          complete,
-    _InOut_ bool*         counted)
+    _In_    DMABinding_t*                  binding,
+    _In_    enum DMABindingOperationMode   mode,
+    _InOut_ enum DMABindingOperationCount* countState)
 {
-    DMARecoveryGroup_t* group = binding->Group;
-    oserr_t             status;
-    oserr_t             countStatus = OS_EOK;
-
-    assert(!*counted);
-
-    // Flush any pending manager failure events before checking admission, then
-    // take group->Access.Lock to gate the call and increment the group's active
-    // operation count in one step.
-    status = DMARecoveryCheckFailures(binding->Manager);
-    if (status != OS_EOK) {
-        ERROR("DMABindingBeginRegionOperation: failure propagation for binding %u failed: %u", binding->ID, status);
+    if (mode != DMABindingOperationRegionStart && mode != DMABindingOperationRegionComplete) {
+        ERROR("DMABindingBeginRegionOperation: invalid mode %u for binding %u",
+              (unsigned int)mode, binding->ID);
+        return OS_EINVALPARAMS;
     }
-    SpinlockAcquireIrq(&group->Access.Lock);
-    status = __CheckRegionOperationAllowedLocked(binding, complete);
-    if (status == OS_EOK) {
-        countStatus = DMARecoveryAddOperationLocked(&group->Access);
-        if (countStatus == OS_EOK) {
-            *counted = true;
-        }
-        status = countStatus;
-    }
-    SpinlockReleaseIrq(&group->Access.Lock);
 
-    // Log after dropping the IRQ spinlock. Rejections are normal while a
-    // binding is stopping, so only a counter failure is logged as an error.
-    if (countStatus != OS_EOK) {
-        ERROR("DMABindingBeginRegionOperation: cannot count operation for binding %u: %u", binding->ID, countStatus);
-    } else if (status != OS_EOK) {
-        TRACE("DMABindingBeginRegionOperation: binding %u rejected region %s: %u",
-            binding->ID, complete ? "completion" : "start", status);
+    return DMABindingAdmitOperation(binding, mode, NULL, countState);
+}
+
+// Ends a counted region operation and resets *countState to Idle. Repeating
+// this call when *countState is already Idle does nothing, which keeps error
+// cleanup paths simple.
+void
+DMABindingEndRegionOperation(
+    _In_    DMABinding_t*                  binding,
+    _InOut_ enum DMABindingOperationCount* countState)
+{
+    if (*countState == DMABindingOperationCountActive) {
+        DMARecoveryEndBindingOperation(binding, countState);
     }
-    return status;
 }
 
 // Re-acquire group->Access.Lock after cache prep and verify the binding is

@@ -13,6 +13,10 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Public DMA address-space and mapping interface shared between DMA and the
+ * DMA-SHM bridge. Covers direct range validation, space reference management,
+ * immutable limit queries, and buffer mapping prepare/install/release.
  */
 
 #ifndef __DMA_ADDRESS_H__
@@ -20,19 +24,19 @@
 
 #include <os/types/dma.h>
 
-struct DMAAddressSpace;
-struct DMAAddressMapping;
+DECL_STRUCT(DMAAddressSpace);
+DECL_STRUCT(DMAAddressMapping);
 
 /**
  * @brief Validate fixed physical-to-device ranges without allocating an address space.
  *
  * @param ranges Kernel array with count entries, unchanged until this call returns.
- * @param count Number of entries, from 1 through DMA_MAX_RANGES.
+ * @param count  Number of entries, from 1 through DMA_MAX_RANGES.
  * @return OS_EOK, OS_EINVALPARAMS for NULL/empty ranges, endpoint overflow or
- * overlapping device ranges, or OS_ENOTSUPPORTED for too many entries.
- * Physical aliases are permitted. No memory is allocated and no output is changed.
+ *         overlapping device ranges, or OS_ENOTSUPPORTED for too many entries.
+ *         Physical aliases are permitted. No memory is allocated and no output is changed.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 DMAAddressRangesValidate(
     _In_ const struct SHMDeviceRange* ranges,
     _In_ uint32_t                     count);
@@ -40,9 +44,9 @@ DMAAddressRangesValidate(
 /**
  * @brief Validate and copy fixed physical-to-device address ranges.
  *
- * @param ranges Array in kernel memory. Keep its entries unchanged until this
- *               call returns.
- * @param count Number of ranges, from 1 through DMA_MAX_RANGES.
+ * @param ranges   Array in kernel memory. Keep its entries unchanged until this
+ *                 call returns.
+ * @param count    Number of ranges, from 1 through DMA_MAX_RANGES.
  * @param spaceOut Address of an initially NULL pointer. Receives the address
  *                 space with one reference, to release with DMAAddressSpaceRelease.
  * @return OS_EOK on success. OS_EINVALPARAMS for NULL arguments, empty ranges,
@@ -50,11 +54,11 @@ DMAAddressRangesValidate(
  *         OS_ENOTSUPPORTED for too many ranges. OS_EBUSY if *spaceOut is not NULL.
  *         OS_EOOM on allocation failure. Failure leaves *spaceOut unchanged.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 DMAAddressSpaceCreateDirect(
     _In_    const struct SHMDeviceRange* ranges,
     _In_    uint32_t                     count,
-    _InOut_ struct DMAAddressSpace**     spaceOut);
+    _InOut_ DMAAddressSpace_t**          spaceOut);
 
 /**
  * @brief Release one address-space reference and set the caller's pointer to NULL.
@@ -65,9 +69,9 @@ DMAAddressSpaceCreateDirect(
  * @param space Pointer to the reference to release. NULL or *space == NULL
  *              requires no work.
  */
-void
+KERNELAPI void KERNELABI
 DMAAddressSpaceRelease(
-    _InOut_ struct DMAAddressSpace** space);
+    _InOut_ DMAAddressSpace_t** space);
 
 /**
  * @brief Add a reference to a space after checking that this is still allowed.
@@ -83,9 +87,9 @@ DMAAddressSpaceRelease(
  *         because the space is being destroyed, or OS_EOVERFLOW if the count
  *         cannot go any higher.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAAddressSpaceAcquire(
-    _In_ struct DMAAddressSpace* space);
+    _In_ DMAAddressSpace_t* space);
 
 /**
  * @brief Destroy a space, but only if the creator's reference is the last one.
@@ -99,9 +103,9 @@ DMAAddressSpaceAcquire(
  * @param space Set to NULL on success. NULL or *space == NULL does nothing and succeeds.
  * @return OS_EOK, OS_EBUSY, or an error from the allocator or backend cleanup.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAAddressSpaceDestroy(
-    _InOut_ struct DMAAddressSpace** space);
+    _InOut_ DMAAddressSpace_t** space);
 
 /**
  * @brief Get the granule size of a space. Hold a reference to the space first.
@@ -110,9 +114,9 @@ DMAAddressSpaceDestroy(
  * does no translation, so it returns zero. A translated space returns the
  * granule size of its IOMMU unit. The value never changes.
  */
-KERNELABI uint64_t KERNELAPI
+KERNELAPI uint64_t KERNELABI
 DMAAddressSpaceGetGranularity(
-    _In_ const struct DMAAddressSpace* space);
+    _In_ const DMAAddressSpace_t* space);
 
 /**
  * @brief Get the highest physical address a space can map. Hold a reference to
@@ -124,9 +128,9 @@ DMAAddressSpaceGetGranularity(
  * limit, so it returns UINT64_MAX. What a direct device can reach is decided
  * by the space's address ranges instead. The value never changes.
  */
-KERNELABI uint64_t KERNELAPI
+KERNELAPI uint64_t KERNELABI
 DMAAddressSpaceGetPhysicalLimit(
-    _In_ const struct DMAAddressSpace* space);
+    _In_ const DMAAddressSpace_t* space);
 
 /**
  * @brief Check whether this space can accept new DMA work right now.
@@ -139,9 +143,34 @@ DMAAddressSpaceGetPhysicalLimit(
  * @return OS_EOK for direct or healthy translated spaces, OS_ECANCELLED for a
  *         failed translated unit, or OS_EINVALPARAMS for NULL.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAAddressSpaceCheck(
-    _In_ const struct DMAAddressSpace* space);
+    _In_ const DMAAddressSpace_t* space);
+
+/**
+ * @brief Checks whether physical extents can be mapped in a direct space without allocating a mapping.
+ *
+ * Validates space, extents, extentCount, and requirements, then walks the
+ * direct space ranges to confirm every byte is reachable within addressLimit
+ * and every merged device segment satisfies requirements. Allocates no memory
+ * and touches no hardware.
+ *
+ * @param space        Direct address space. Hold a reference until the call returns.
+ * @param extents      Physical byte ranges in buffer order.
+ * @param extentCount  Number of entries in extents, at least one.
+ * @param addressLimit Largest device address allowed, inclusive.
+ * @param requirements Optional alignment requirements for each device segment.
+ * @return OS_EOK if every extent fits and meets alignment, OS_EINVALPARAMS for
+ *         invalid inputs or extents, OS_ENOENT if a byte has no device address,
+ *         or OS_ENOTSUPPORTED for unmet alignment or a non-direct space.
+ */
+KERNELAPI oserr_t KERNELABI
+DMAAddressSpaceCheckDirectExtents(
+    _In_     const DMAAddressSpace_t*         space,
+    _In_     const SHMSG_t*                   extents,
+    _In_     int                              extentCount,
+    _In_     uint64_t                         addressLimit,
+    _In_Opt_ const struct DMAMapRequirements* requirements);
 
 /**
  * @brief Work out the device segments for a buffer, without letting the device use them yet.
@@ -159,16 +188,16 @@ DMAAddressSpaceCheck(
  * reach every byte of each granule, so the caller must check that it may expose
  * all of those bytes to the device.
  *
- * @param space Address space. Hold a reference until the call returns.
- * @param extents Kernel array describing the buffer's allocated physical bytes.
- * @param extentCount Number of entries in extents, at least one.
+ * @param space        Address space. Hold a reference until the call returns.
+ * @param extents      Kernel array describing the buffer's allocated physical bytes.
+ * @param extentCount  Number of entries in extents, at least one.
  * @param addressLimit Largest device address allowed, inclusive.
- * @param direction DMAToDevice lets the device read, DMAFromDevice lets the
- *                  device write, and DMABidirectional allows both. Direct
- *                  DMA only records this. The hardware cannot enforce it.
+ * @param direction    DMAToDevice lets the device read, DMAFromDevice lets the
+ *                     device write, and DMABidirectional allows both. Direct
+ *                     DMA only records this. The hardware cannot enforce it.
  * @param requirements Optional alignment requirements for each device segment.
- * @param mappingOut Address of an initially NULL pointer. Receives the mapping in
- *                   the Prepared state.
+ * @param mappingOut   Address of an initially NULL pointer. Receives the mapping in
+ *                     the Prepared state.
  * @return OS_EOK on success. Validation, address conversion, reference-count
  *         and allocation errors leave *mappingOut unchanged. Temporary
  *         allocations and references are released on failure. OS_ENOENT (the
@@ -176,15 +205,15 @@ DMAAddressSpaceCheck(
  *         is broken) are only traced. The caller must log them if they end the
  *         request.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAAddressMappingPrepare(
-    _In_    struct DMAAddressSpace*          space,
+    _In_    DMAAddressSpace_t*               space,
     _In_    const SHMSG_t*                   extents,
     _In_    int                              extentCount,
     _In_    uint64_t                         addressLimit,
     _In_    enum DMADirection                direction,
     _In_    const struct DMAMapRequirements* requirements,
-    _InOut_ struct DMAAddressMapping**       mappingOut);
+    _InOut_ DMAAddressMapping_t**            mappingOut);
 
 /**
  * @brief Let the device use a prepared mapping. This can be done only once.
@@ -203,9 +232,9 @@ DMAAddressMappingPrepare(
  *         released.
  *         Direct mappings allocate nothing here and cannot fail.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAAddressMappingInstall(
-    _In_ struct DMAAddressMapping* mapping);
+    _In_ DMAAddressMapping_t* mapping);
 
 /**
  * @brief Get the device segments of a Prepared or Installed mapping.
@@ -217,15 +246,15 @@ DMAAddressMappingInstall(
  * that maps a shorter request, such as SHM translated bounce storage, can
  * publish a smaller view of this span to the driver. This list is unchanged.
  *
- * @param mapping Valid mapping. Keep it alive for as long as the array is used.
+ * @param mapping  Valid mapping. Keep it alive for as long as the array is used.
  * @param countOut Receives the number of segments.
  * @return The stored array, unchanged and valid until release starts.
  *         This call allocates no memory and does not access hardware.
  */
-KERNELABI KERNELAPI const struct DMASegment*
+KERNELAPI const struct DMASegment* KERNELABI
 DMAAddressMappingSegments(
-    _In_  const struct DMAAddressMapping* mapping,
-    _Out_ uint32_t*                       countOut);
+    _In_  const DMAAddressMapping_t* mapping,
+    _Out_ uint32_t*                  countOut);
 
 /**
  * @brief Release the device segment list and its address-space reference.
@@ -244,8 +273,8 @@ DMAAddressMappingSegments(
  *         another release attempt. Direct mappings need no hardware cleanup
  *         and always return OS_EOK.
  */
-KERNELABI oserr_t KERNELAPI
+KERNELAPI oserr_t KERNELABI
 DMAAddressMappingRelease(
-    _InOut_ struct DMAAddressMapping** mapping);
+    _InOut_ DMAAddressMapping_t** mapping);
 
 #endif //!__DMA_ADDRESS_H__
