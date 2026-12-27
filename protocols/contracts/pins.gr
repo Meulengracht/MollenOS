@@ -1,0 +1,47 @@
+/**
+ * Pin Controller Contract
+ * The controller driver of a pin controller implements this contract, for
+ * example the RP1 driver for its GPIO and pad block. deviced is the only
+ * caller. It decodes pin-state nodes from the device tree and sends each pin
+ * setting to the driver, which maps pin and function names to chip registers.
+ * deviced starts sending requests after the driver calls
+ * DeviceControllerEnable with DEVICE_CONTROLLER_PINS.
+ *
+ * deviceId is the controller's device, as given to the driver by deviced.
+ * pin and function are device-tree strings such as "gpio14" and "uart0".
+ * An empty function string leaves the function selection unchanged and updates
+ * only the pad settings. Applying a pin that is already applied fails with
+ * OS_EBUSY.
+ *
+ * Every call returns an oserr_t.
+ *
+ * deviced waits for each answer with the operation lock of the controller
+ * held, and stops waiting after a short deadline. It holds no bus lock and
+ * not the dependency lock meanwhile, but the device that asked stays busy
+ * and every other operation on the same controller waits. While the driver
+ * handles one of these calls it must never call deviced (no ioctl, no DMA or
+ * interrupt request). A request for its own device, or one that needs this
+ * controller, cannot be answered until the call returns, so such a call
+ * would hang until the deadline and then fail.
+ */
+
+import "../types"
+
+namespace ctt
+
+enum pin_bias {
+    UNCHANGED = 0,
+    NONE = 1,
+    PULL_UP = 2,
+    PULL_DOWN = 3
+}
+
+service pins : message {
+    // Apply a function and bias setting to one pin, saving the register values
+    // found before the change. An empty function leaves function select alone.
+    func apply(uuid_t deviceId, string pin, string function, pin_bias bias) : (oserr_t result) = 1;
+
+    // Restore the register values saved by apply for one pin. Returns OS_ENOENT
+    // when the pin has no saved values to restore.
+    func restore(uuid_t deviceId, string pin) : (oserr_t result) = 2;
+}

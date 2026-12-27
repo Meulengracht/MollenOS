@@ -29,11 +29,13 @@ enum DisplayObjectType {
     IMAGE = 1
 }
 
-// The hardware a service drives. TEST is the host test backend.
+// The hardware a service drives. TEST is the host test backend. FIRMWARE is the
+// framebuffer that the firmware set up before the system started.
 enum DisplayBackend {
     TEST = 1,
     BCM2711 = 2,
-    BCM2712 = 3
+    BCM2712 = 3,
+    FIRMWARE = 4
 }
 
 // Pixel formats. The names give the order of the bytes of one 32-bit pixel
@@ -65,9 +67,14 @@ enum DisplayStateKind {
 }
 
 // One display device.
-// CommonVersion: The version open accepts.
-// Features: Reserved, zero in version 1. A later version adds a bit here
-//           for the wait on rendering before an image is shown.
+// CommonVersion: The highest version open accepts. Every version from 1 up
+//                to it works.
+// Features: Bit 0: the device can wait on rendering before an image is
+//           shown (attach_render_source and present_rendered, version 2).
+//           Bit 1: the device copies an image to the screen. The console
+//           session names the rows that it changes in a shown image
+//           (update_rows). Without the bit the image itself is on the screen.
+//           Other bits are zero.
 // OutputCount: Outputs have the indexes 0 to OutputCount - 1.
 // MaxImagesPerSession: Most images one session can hold, also while scanout
 //                      still uses an image the session released.
@@ -91,13 +98,18 @@ struct DisplayDeviceInfo {
 
 // One output, such as an HDMI port. Modes have the indexes 0 to
 // ModeCount - 1.
+// ListNumber: The number of the list of modes. It is never zero. The service
+//             gives a new list another number, so a mode index is only good
+//             together with the number it was read with.
 struct DisplayOutputInfo {
     DisplayOutputState State;
     uint32 ModeCount;
+    uint32 ListNumber;
 }
 
 // One mode of an output. RefreshRate is in millihertz (60 Hz is 60000).
-// Flags is zero in version 1.
+// Flags: Bit 0: the monitor prefers this mode. A list has at most one such
+//        mode. Other bits are zero.
 struct DisplayMode {
     uint32 Width;
     uint32 Height;
@@ -121,11 +133,13 @@ struct DisplayImageDescription {
     uint64        Offset;
 }
 
-// What an output should show. For OFF, Mode and Image are zero. For IMAGE,
-// Mode is an index into the modes of the output, and Image is an image of
-// the session with the width and height of that mode.
+// What an output should show. For OFF, Mode, ListNumber and Image are zero.
+// For IMAGE, Mode is an index into the modes of the output, ListNumber is the
+// ListNumber of the DisplayOutputInfo the client chose the mode from, and Image
+// is an image of the session with the width and height of that mode.
 struct DisplayState {
     DisplayStateKind Kind;
     uint32           Mode;
+    uint32           ListNumber;
     DisplayObjectRef Image;
 }

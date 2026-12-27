@@ -1,5 +1,5 @@
-set(SERVICES  "device;file;mount;net/sys/socket;power;process;served/chef/served;session;storage;syslog/sys/log;usb")
-set(CONTRACTS "clock;display;driver;filesystem;gpio;graphics;graphics_v3d;input;netadapter;serial;storage;usbhost;usbhub")
+set(SERVICES  "device;file;mount;net/sys/socket;netconfig;power;process;served/chef/served;session;storage;syslog/sys/log;usb")
+set(CONTRACTS "clock;display;driver;filesystem;firmware;gpio;graphics;graphics_v3d;i2c;input;netadapter;pins;power_domain;reset;serial;storage;usbhost;usbhub")
 set(GENERATOR_PATH "${CMAKE_SOURCE_DIR}/librt/libgracht/generator/parser.py")
 
 # The generated files depend on the generator as well. A generator change, for

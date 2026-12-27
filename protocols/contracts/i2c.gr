@@ -1,7 +1,10 @@
 /**
  * I2C Controller Contract
  * The driver of an I2C controller implements this contract, for example the
- * driver of the Qualcomm GENI serial engines (modules/serial/i2c/qcom-geni).
+ * driver of the Qualcomm GENI serial engines (modules/serial/i2c/qcom-geni)
+ * and that of the Broadcom BSC controllers (modules/serial/i2c/brcmstb). The
+ * shared I2C library (modules/serial/i2c/common) holds the part that is the
+ * same for all of them.
  * Other drivers call it directly on that driver, the way the HID driver calls
  * the USB host controller driver. deviced is not on the path of a transfer.
  * A client learns the controller's device and its driver from the bus (the
@@ -13,46 +16,96 @@
  *
  * One call is one transaction on the bus. It starts with a START condition
  * and ends with a STOP condition, and nothing else uses the bus in between.
- * It holds up to two messages, in this order:
- * - a write of writeData, when writeData is not empty,
- * - a read of readLength bytes, when readLength is not 0.
- * When both are given, the read follows the write with a repeated START, and
- * no STOP comes between them. That is the form a register read takes, for
- * example a HID over I2C device that is given a 2-byte register and then
- * read. A call with neither is refused.
+ * It holds one or more messages. Each message is a write or a read, and has
+ * at least one byte. Every message after the first follows with a repeated
+ * START, and no STOP comes between them. The first message that fails ends the
+ * transaction, and no later message is sent.
  *
- * Written bytes travel inside the call, at most WRITE_BYTES of them. Read
- * bytes travel in a shared memory buffer of the client, described by
+ * There are two calls:
+ * - transfer holds up to two messages to one address, in this order: a write
+ *   of writeData, when writeData is not empty, and a read of readLength bytes,
+ *   when readLength is not 0. That is the form a register read takes, for
+ *   example a HID over I2C device that is given a 2-byte register and then
+ *   read. A call with neither is refused.
+ * - transfer_list holds a list of 1 to MESSAGES messages. Each has its own
+ *   address, direction and length, and they run in the order of the list,
+ *   reads and writes in any order. A monitor needs it, for example: the later
+ *   blocks of its EDID take a write to address 0x30, a write to 0x50 and a
+ *   read from 0x50.
+ *
+ * Written bytes travel inside the call, at most WRITE_BYTES of them. In
+ * transfer_list, writeData holds the bytes of all write messages, one after
+ * the other in the order of the list, and is exactly as long as their sum.
+ *
+ * Read bytes travel in a shared memory buffer of the client, described by
  * readBuffer in the same way as the buffer of a USB transfer (contracts/
- * usbhost.gr). The driver needs write access to it, and it must be at least
- * readLength bytes long. readBuffer is ignored when readLength is 0. A read
- * can be up to READ_BYTES long, which covers a HID report descriptor read in
+ * usbhost.gr). The driver needs write access to it, and it must be at least as
+ * long as the bytes to read, which are at most READ_BYTES. In transfer_list the
+ * read messages fill it one after the other, with no gap. The client knows
+ * every length, so it knows where each part begins. readBuffer is ignored when
+ * there is nothing to read. READ_BYTES covers a HID report descriptor read in
  * one message. Messages of the IPC layer are at most 2048 bytes, so a read of
  * that size cannot come back inside the answer.
  *
  * The driver serves one transaction at a time per controller. A second call
- * waits until the first has finished. Each message has a time limit of its
- * own in the driver (at least 300 ms, more for long messages), and a
- * transaction that runs out of time is stopped on the bus before the answer
- * is sent. A client that stops waiting for the answer must not use readBuffer
- * again before the answer arrives.
+ * waits until the first has finished, at most 4 seconds. At most 8 calls
+ * wait for one controller at a time, and at most 4 of them from one caller,
+ * so one client can't take every place. A list counts as one call. The call
+ * that holds the bus is not one of them. The caller is the principal that the
+ * kernel puts on the message (the sending process). Calls whose messages carry
+ * no principal count as one caller.
+ *
+ * Each message has a time limit of its own in the driver: at least 300 ms, and
+ * ten times its time on the wire at the speed of the bus (4096 bytes: about
+ * 0.92 s at 400 kHz, 3.78 s at 97.5 kHz). A message that runs out of time,
+ * fails, or meets a stop of the controller is stopped on the bus before the
+ * answer is sent. The first transaction on a controller also waits for its
+ * setup. The GENI driver needs up to 2 s for that setup, and up to 2 s to stop
+ * a message (a cancel, then an abort).
+ *
+ * With all of that, the answer comes:
+ * - below 9.5 s for transfer. A client waits at least 10 s.
+ * - below 11.1 s for transfer_list. A client waits at least 12 s.
+ * Every driver keeps these limits. A client that stops waiting for the answer
+ * must not use readBuffer again before the answer arrives.
  *
  * The answer:
- * - result is OS_EOK when the transaction reached the bus. status then tells
- *   how it ended. read is the number of bytes placed in readBuffer, the full
- *   readLength only for SUCCESS. written is the length of writeData for
- *   SUCCESS, the number of bytes the controller reports it sent for
- *   DATA_NACK (the refused byte may count), and 0 otherwise.
- * - OS_EINVALPARAMS: an address outside 0x08 to 0x77, no message, a message
- *   longer than its limit, or a readBuffer that does not fit readLength.
- * - OS_ENOENT: the driver does not serve deviceId.
- * - OS_ENOTSUPPORTED: the controller can't be used. Its driver found it
- *   unusable at the first transaction and logged why once.
+ * - result is OS_EOK when the transaction ran to its end on the bus. status
+ *   then tells how it ended, which is how the last message that was sent
+ *   ended.
+ * - completed (transfer_list only) is the number of messages that ran to their
+ *   end. When status is not SUCCESS, it is the index in the list of the
+ *   message that failed. It is 0 for a call that never reached the bus.
+ * - read is the number of bytes placed in readBuffer, all of them only for
+ *   SUCCESS. written counts the length of each write that went through. For
+ *   DATA_NACK it also counts the bytes of the refused message that the
+ *   controller reports it sent (the refused byte may count).
+ * - OS_EINVALPARAMS: an address outside 0x08 to 0x77, no message, more than
+ *   MESSAGES of them, a message without bytes in a list, a direction that is
+ *   neither WRITE nor READ, more bytes than a limit, a writeData that is not as
+ *   long as the writes of the list, or a readBuffer that is too short for the
+ *   reads. Also when the controller refused a register write that starts a
+ *   command, which its driver logs once.
+ * - OS_ENOENT: the driver does not serve deviceId, or it stops it.
+ * - OS_EBUSY: 8 calls wait for the controller already, 4 calls of the same
+ *   caller wait for it already, or another transaction held it longer than
+ *   4 s. A later call may succeed.
+ * - OS_ENOTSUPPORTED: one of two things. The controller can't be used, which
+ *   its driver found at the first transaction and logged once. Or the
+ *   controller can't join the messages of this call, and nothing was sent. A
+ *   driver may refuse a message of more than 32 bytes that another message
+ *   follows. The BSC driver does, also for transfer. The same call will then
+ *   always be refused, and other calls work. Every driver takes any call in
+ *   which only the last message is longer than 32 bytes.
  * - OS_ETIMEOUT: the controller's setup at its first transaction is still
  *   waiting for the bus. A later call may succeed.
- * - OS_ECANCELLED: the driver stops the controller.
- * - OS_EDEVFAULT: the controller did not stop after an error, and the
- *   driver refuses every later transaction on it.
+ * - OS_ECANCELLED: the driver began to stop the controller before the
+ *   transaction ended. completed, written and read tell what reached the bus.
+ *   A transaction that ended before the stop is answered as usual.
+ * - OS_EDEVFAULT: the controller's setup failed, the bus refused its
+ *   interrupt, or it did not stop a command after an error. The driver
+ *   refuses every later transaction on it, and logged why once.
+ * - OS_EUNKNOWN: the driver could not read the monotonic clock.
  * - Another error: readBuffer could not be mapped or written.
  */
 
@@ -60,18 +113,26 @@ import "../types"
 
 namespace ctt
 
-// Size limits of one call, in bytes.
+// Limits of one call. The two byte limits are in bytes, and hold for all
+// messages of a list together.
 enum i2c_limit {
     WRITE_BYTES = 1024,
-    READ_BYTES = 4096
+    READ_BYTES = 4096,
+    MESSAGES = 8
 }
 
 // How a transaction that reached the bus ended.
 // SUCCESS:          every byte was written and read.
-// ADDRESS_NACK:     no device answered the address. Nothing was written.
+// ADDRESS_NACK:     no device answered the address of a message, and none of
+//                   its bytes count as written. Some controllers, such as the
+//                   BSC, have one bit for a refused address and a refused
+//                   byte. Their drivers answer ADDRESS_NACK when the bit comes
+//                   with the first bytes of a message (up to 32), so there it
+//                   can also mean that the device refused one of those.
 // DATA_NACK:        the device refused a written byte.
 // TIMEOUT:          a message did not finish within its time limit, for
-//                   example because a device held the clock line low.
+//                   example because a device held the clock line low, or the
+//                   controller did not become free for it.
 // BUS_ERROR:        a START or STOP came at a point where the protocol does
 //                   not allow one, for example from noise on the lines.
 // ARBITRATION_LOST: another controller drove the bus, or the clock line
@@ -85,8 +146,25 @@ enum i2c_status {
     ARBITRATION_LOST = 5
 }
 
+// The direction of a message, seen from the controller.
+enum i2c_direction {
+    WRITE = 0,
+    READ = 1
+}
+
+// One message of a list. length is in bytes and at least 1.
+struct i2c_message {
+    uint16        address;
+    i2c_direction direction;
+    uint32        length;
+}
+
 service i2c : message {
     // Run one transaction: write writeData, then read readLength bytes into
     // readBuffer after a repeated START. See the top of this file.
     func transfer(uuid_t deviceId, uint16 address, uint8[] writeData, uint32 readLength, shm_transfer readBuffer) : (oserr_t result, i2c_status status, uint32 written, uint32 read) = 1;
+
+    // Run one transaction with every message of a list, in order, joined by
+    // repeated STARTs. See the top of this file.
+    func transfer_list(uuid_t deviceId, i2c_message[] messages, uint8[] writeData, shm_transfer readBuffer) : (oserr_t result, i2c_status status, uint32 completed, uint32 written, uint32 read) = 2;
 }

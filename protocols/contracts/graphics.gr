@@ -3,7 +3,10 @@ import "graphics_types"
 namespace ctt
 
 /**
- * Native graphics control contract, version 1.
+ * Native graphics control contract, version 2.
+ * Version 2 adds the token of the session handle to the reply of open. The
+ * layout of that reply changed, so the service accepts version 2 only, and
+ * every client must be built with this contract.
  * The receiving transport supplies the caller identity. Session references are
  * not transferable authority: every operation checks both caller and endpoint.
  * Calls are serialized by the service executor. All outputs are zero on error.
@@ -23,6 +26,22 @@ namespace ctt
  * a job (wait_jobs, wait_completion or wait_buffer) before it reads what the
  * job wrote. Without bit 3 a client keeps the rules of export_buffer_view.
  * Waits (operations 19 and 20) come with feature bit 0.
+ * Feature bit 4 enables progress records (operation 22). It comes only with
+ * bits 2 and 5. Without it, open_progress returns ENOTSUPPORTED.
+ * Feature bit 5 enables imported buffers (operation 23). Without it,
+ * import_buffer returns ENOTSUPPORTED.
+ *
+ * Session handle: every session is tied to a handle that its client holds.
+ * open returns a single-use grant token of a resource the service made for
+ * the session. Only the caller's security group can import it
+ * (OSHandleImport). The client imports it at once and keeps the handle for
+ * as long as it uses the session. When the client closes the handle, or its
+ * process ends and the kernel closes it, the service ends the session as
+ * close does, but answers no pending wait of the client. Its buffers,
+ * mappings and imports go once its accepted jobs have ended. A client that
+ * never imports the token keeps its session until it closes it or the
+ * service stops. close revokes the token, and destroying the handle after
+ * close is the client's part. See docs/display-session-end-design.md.
  */
 service graphics : message {
     // Index zero describes this service's device; other indices return ENOENT.
@@ -31,12 +50,21 @@ service graphics : message {
     // Version must equal CommonVersion. Unknown required feature bits fail.
     // One live session per authenticated endpoint; identical opens return it.
     // A closing session returns EBUSY until cleanup succeeds.
-    func open(uuid_t DeviceId, uint32 Version, uint64 RequiredFeatures) : (oserr_t Status, GraphicsSessionRef Session) = 2;
+    // Token is the single-use token of the session handle (see the session
+    // handle above). A repeated open returns the same token: a client that
+    // lost the reply imports it then, and for a client that imported it
+    // already, a second import fails with ECANCELLED and its handle stays.
+    // When the service cannot make the handle, open returns that error and no
+    // session exists.
+    func open(uuid_t DeviceId, uint32 Version, uint64 RequiredFeatures) : (oserr_t Status, GraphicsSessionRef Session, grant_token Token) = 2;
     func query_session(GraphicsSessionRef Session) : (oserr_t Status, GraphicsSessionInfo Info) = 3;
 
     // Close blocks new context creation before releasing anything. Failed
     // backend cleanup keeps the session closing and can be retried. A completed
     // close invalidates the reference; a subsequent close returns ENOENT.
+    // A completed close revokes the token of the session handle. A token that
+    // was never imported cannot be imported after that. An imported handle
+    // stays with the client, which destroys it. Its end then names no session.
     func close(GraphicsSessionRef Session) : (oserr_t Status) = 4;
 
     // CreationId is nonzero and increases over successful creates in a session.
@@ -153,7 +181,8 @@ service graphics : message {
     //              A new wait on that reference gets the same answer.
     //   ECANCELLED when the service stops answering waits (shutdown). A new
     //              wait in a stopping service gets ECANCELLED at once.
-    // A client that disconnects gets no reply. Its waits are freed.
+    // A client that disconnects or closes its session handle gets no reply.
+    // Its waits are freed.
 
     // Status EOK means the job has ended, and Result holds its result. That can
     // be a failure, because a failed job has also ended. ETIMEOUT means the
@@ -180,4 +209,79 @@ service graphics : message {
     // other answers and the early ends are those of wait_buffer. Closing the
     // session ends a pending wait with ENOENT.
     func wait_jobs(GraphicsSessionRef Session, uint64 RequestId, uint64 Deadline) : (oserr_t Status) = 21;
+
+    // Progress records. With feature bit 4 the service makes a progress
+    // record for a session just before the session's first import_buffer,
+    // and keeps it until the session has closed. The record is one page that
+    // only the service writes. Its layout is GraphicsProgressRecord_t in
+    // ddk/graphics/progress-record.h. It holds the request ID of the newest
+    // accepted job (AcceptedThrough, stored before the submit is answered),
+    // the request ID up to which every job has ended (EndedThrough, the
+    // answer of wait_jobs: EOK exactly for a request ID at or below it), a
+    // state and a count of changes. The state becomes Closed once the
+    // session closed after all its jobs ended, and Stopped when the service
+    // stops, because pending jobs may then never end.
+    //
+    // open_progress gives the caller, in its own session, a token for the
+    // record of the session that imported ImageToken. The service finds the
+    // import by the token's export ID and compares the secret. An import
+    // counts while its buffer has storage, also after release_buffer while a
+    // job or a mapping keeps it. No such import returns ENOENT. A closing
+    // session or a stopping service returns EBUSY. The reply holds a token
+    // for the whole page, for reading only, that only the caller's security
+    // group can attach, and the generation of the importing session, which
+    // the record holds too. Every caller session gets a token of its own. A
+    // repeat by the same session returns the same token. close and
+    // disconnect of the caller's session revoke its tokens, and so does the
+    // end of the record. Mappings made before a revoke stay valid. A reader
+    // makes no CPU access calls on its view.
+    //
+    // What this protects and what not: the reader gets the record from the
+    // service and cannot write it, so no client can hand it a record of its
+    // own making. The kernel gives every grant token the same secret today,
+    // so the secret check proves nothing yet: a session that knows or
+    // guesses an export ID gets a read-only view of the request IDs of the
+    // importing session.
+    func open_progress(GraphicsSessionRef Session, grant_token ImageToken) : (oserr_t Status, grant_token Record, uint64 SessionGeneration) = 22;
+
+    // Attaches storage that another process made and shared through a grant
+    // token, such as a display image (share_image in display.gr), as a buffer
+    // of the session. The service attaches the token itself, so the token's
+    // receiver must be Any or the service's security group. The buffer then
+    // works like one from create_buffer: it can be mapped for the GPU, named
+    // by jobs, waited for and released. Size is the token length. The storage
+    // is not zeroed: it holds what the other process wrote.
+    //
+    // The token must be an SHM token for read and write whose offset and
+    // length are whole pages, and the length must be at most MaxBufferBytes.
+    // A token with another resource type, a length of zero or one that is too
+    // large, or an offset or length that is not whole pages returns
+    // EINVALPARAMS. A token without write access returns EPERMISSIONS. A token
+    // that the kernel refuses, for example a revoked one, returns the
+    // kernel's error. The imported bytes count against MaxSessionBytes like a
+    // created buffer, because a mapping of them takes GPU addresses. A full
+    // buffer table or session returns EBUSY.
+    //
+    // A token has one live import in the whole service. A second import of a
+    // token with the same export ID returns EBUSY, in the same session and in
+    // any other one, as a second create_mapping for a buffer does. The import
+    // counts until its storage is gone: after release_buffer and once no job
+    // and no mapping uses it. Then the token can be imported again.
+    //
+    // CreationId comes from the sequence of create_buffer and follows its
+    // rules. A repeat with the same ID and the same token returns the same
+    // buffer and size without attaching again, also after the token was
+    // revoked. A repeat with another token, or the ID of a created buffer,
+    // returns EPROTOCOL, and so does a create_buffer with the ID of an
+    // imported buffer.
+    //
+    // An imported buffer has no client view: export_buffer_view returns
+    // ENOTSUPPORTED, as the client maps the token it imported instead.
+    // release_buffer, close and disconnect let go of the attachment once no
+    // job and no mapping uses it. When the exporter revokes the token, the
+    // attachment stays, and the kernel keeps the pages until the service lets
+    // go of them. A session job does no CPU cache work for an imported
+    // buffer, as for every buffer it does not name, so only import storage
+    // whose CPU mappings need none, such as display images.
+    func import_buffer(GraphicsSessionRef Session, uint64 CreationId, grant_token Token) : (oserr_t Status, GraphicsObjectRef Buffer, uint64 Size) = 23;
 }

@@ -49,6 +49,11 @@ enum GraphicsViewAccess {
 // Feature bit 3 means a client may read and write through those mappings at
 // any time, without CPU access calls (see graphics.gr). It comes only with
 // bit 2.
+// Feature bit 4 means the service keeps progress records of sessions that
+// import buffers, and open_progress gives a read-only token for one. It comes
+// only with bits 2 and 5.
+// Feature bit 5 means a client can import storage that another process
+// shared through a grant token as a buffer (import_buffer).
 struct GraphicsDeviceInfo {
     uuid_t DeviceId;
     uint64 DeviceGeneration;

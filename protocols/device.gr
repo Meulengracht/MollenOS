@@ -10,8 +10,31 @@ namespace sys
 service device : message {
     func notify(uuid_t driverId, uuid_t driverHandle) : () = 1;
     
+    // Adds a device. Its ID is never given to another device while deviced runs,
+    // also not after the device was removed.
     func register(device device, uint flags) : (oserr_t result, uuid_t id) = 2;
-    func unregister(uuid_t deviceId) : (oserr_t result) = 3;
+
+    // Removes a device that the caller has registered. deviced asks the driver
+    // of the device to let it go (ctt_driver remove_device), waits at most 10
+    // seconds for the answer and then drops the device. The device is gone
+    // after every result but the ones that are marked with "kept".
+    // flags is 0 or DEVICE_UNREGISTER_FLAG_DMA_ENDED (ddk/devices/device.h):
+    // the bus of the device has ended every transfer of the device and has no
+    // mapping of its driver's memory any more.
+    // Results:
+    //   OS_EOK           the driver let the device go, or it had no driver.
+    //   OS_ENOENT        there is no such device.
+    //   OS_EPERMISSIONS  the caller did not register the device. Kept.
+    //   OS_EINVALPARAMS  unknown flags. Kept.
+    //   OS_EBUSY         the device has child devices, it is being removed
+    //                    already, or the system is shutting down. Kept.
+    //   OS_ETIMEOUT      the driver did not answer in time, and may still use
+    //                    the device. Kept, with an error line, when a request
+    //                    that runs inside deviced did not return.
+    //   OS_ENOTSUPPORTED the driver cannot let go of a device yet.
+    //   Another error    the answer of the driver. It can also be one of the
+    //                    errors above.
+    func unregister(uuid_t deviceId, uint flags) : (oserr_t result) = 3;
     func ioctl(uuid_t deviceId, uint request, uint8[] out) : (uint8[] in, oserr_t result) = 4;
     func ioctlex(uuid_t deviceId, int direction, uint command, ulong value, uint width) : (oserr_t result, ulong value) = 5;
 
@@ -23,6 +46,20 @@ service device : message {
     func get_devices_by_protocol(uint16 protocolId) : () = 7;
     
     event protocol_device : (uuid_t deviceId, uuid_t driverId, uint16 protocolId) = 8;
+
+    // Sent with connected false when clients can no longer use a device and
+    // the device has stopped its DMA. A client may then free memory that it
+    // shared with the driver of the device. deviced sends it in two cases:
+    // - The process of the driver has ended and its DMA lease was released. A
+    //   USB device gets no event then, as its USB controller may still write.
+    //   It gets the event when it is removed, which follows (driver_ended).
+    // - The device was removed with DEVICE_UNREGISTER_FLAG_DMA_ENDED. Its driver
+    //   was asked to let it go first, and may still run. A driver that had ended
+    //   before is not asked.
+    // When deviced cannot prove that DMA has ended, it sends nothing
+    // (services/deviced/README.md, "When a driver ends"). A driver that serves
+    // the device later is announced with protocol_device. deviced never sends
+    // connected true.
     event device_update : (uuid_t deviceId, bool connected) = 9;
 
     // The second step of a system shutdown, after filed has unmounted every
@@ -49,4 +86,16 @@ service device : message {
     //                   of a request that could not be sent, or OS_EUNKNOWN
     //                   when preparing the power-off failed.
     func shutdown(uint kind) : (oserr_t result) = 10;
+
+    // Sent to the process that registered the device (register), and to nobody
+    // else, when the process of the driver of the device has ended. deviced does
+    // not start the driver again. The device stays registered, without a driver.
+    // The bus behind the registering process may still hold transfers and
+    // mappings of the ended driver. The registering process ends them and then
+    // removes the device (unregister). It does not have to subscribe for this
+    // event. The event is not sent when a removal of the device has started, when
+    // the driver never got the device, when the driver registered the device
+    // itself, or during a system shutdown. It can arrive after the device was
+    // removed.
+    event driver_ended : (uuid_t deviceId) = 11;
 }

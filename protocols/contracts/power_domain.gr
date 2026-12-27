@@ -1,0 +1,34 @@
+/**
+ * Power Domain Controller Contract
+ * The controller driver of a power domain controller implements this
+ * contract, for example the driver for the power management block of the
+ * Raspberry Pi SoC. deviced is the only caller. It switches a power domain on
+ * before a device that names it is prepared, and off again after the last
+ * such device has stopped. deviced starts sending requests after the driver
+ * calls DeviceControllerEnable with DEVICE_CONTROLLER_POWER_DOMAIN.
+ *
+ * deviceId is the controller's device, as given to the driver by deviced.
+ * domain is a power domain number local to that controller, as in the cell
+ * of a device tree "power-domains" reference to the controller's node.
+ *
+ * Every call returns an oserr_t.
+ *
+ * deviced waits for each answer with the operation lock of the controller
+ * held, and stops waiting after a short deadline. It holds no bus lock and
+ * not the dependency lock meanwhile, but the device that asked stays busy
+ * and every other operation on the same controller waits. While the driver
+ * handles one of these calls it must never call deviced (no ioctl, no DMA or
+ * interrupt request). A request for its own device, or one that needs this
+ * controller, cannot be answered until the call returns, so such a call
+ * would hang until the deadline and then fail.
+ */
+
+import "../types"
+
+namespace ctt
+
+service power_domain : message {
+    // Switch the domain on (true) or off (false). Returns once the change is
+    // done.
+    func set_enabled(uuid_t deviceId, uint32 domain, bool enabled) : (oserr_t result) = 1;
+}

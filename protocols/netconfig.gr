@@ -1,0 +1,121 @@
+/**
+ * Network Configuration Service
+ * Shows how the network interfaces of the system are configured. netd serves
+ * it at /service/net, next to the socket service (net.gr). It only reads. The
+ * ifconfig tool (apps/ifconfig) prints what it returns.
+ */
+
+import "types"
+
+namespace sys
+
+// The kind of an interface.
+enum netif_kind {
+    ETHERNET = 1
+}
+
+// The carrier of the adapter. It is DOWN while no adapter is attached.
+enum netif_link {
+    DOWN = 0,
+    UP = 1
+}
+
+// The adapter behind an interface. The interface stays when the driver of its
+// adapter is replaced, and is ABSENT until the new driver is attached.
+//   UNAVAILABLE: the adapter is attached and has not started yet.
+enum netif_adapter {
+    ABSENT = 0,
+    UNAVAILABLE = 1,
+    RUNNING = 2,
+    STOPPED = 3,
+    FAILED = 4
+}
+
+// Where an interface gets its address from.
+enum netif_mode {
+    NONE = 0,
+    DHCP = 1
+}
+
+// What the DHCP client of an interface does now.
+//   IDLE:      it sends nothing. It waits for the link or for the delay before
+//              its next attempt, or the interface has no client.
+//   SEARCHING: it looks for a server and asks it for an address.
+//   BOUND:     the interface has a lease, and it is not time to renew it.
+//   RENEWING:  it asks to extend the lease that the interface has.
+//   CHECKING:  the link came back, and it asks if the lease is still right.
+// In IDLE and SEARCHING the interface can still have the lease of before, until
+// that lease ends.
+enum netif_dhcp {
+    IDLE = 0,
+    SEARCHING = 1,
+    BOUND = 2,
+    RENEWING = 3,
+    CHECKING = 4
+}
+
+// The family of an address. UNSET means that there is no address.
+enum netif_family {
+    UNSET = 0,
+    IPV4 = 4,
+    IPV6 = 6
+}
+
+// An IP address. data holds the 4 bytes of an IPv4 address or the 16 bytes of
+// an IPv6 address in network byte order. It is empty when family is UNSET.
+struct netif_address {
+    netif_family family;
+    uint8[]      data;
+}
+
+struct netif_info {
+    // Names the interface. It is never 0, and no later interface gets the same
+    // id while netd runs.
+    uint32          id;
+    // The device of the adapter in deviced, and the port on that device.
+    uuid_t          device;
+    uint32          port;
+    netif_kind      kind;
+    // The hardware address, 6 bytes for Ethernet.
+    uint8[]         mac;
+    // The size of the largest IP packet in bytes.
+    uint32          mtu;
+    // True when the interface is set up. Frames only move when it also has a
+    // running adapter with link.
+    bool            admin_up;
+    netif_adapter   adapter;
+    netif_link      link;
+    netif_mode      mode;
+    netif_dhcp      dhcp;
+    // The address of the interface, UNSET when it has none. prefix_length is 0
+    // then.
+    netif_address   address;
+    uint32          prefix_length;
+    // The router of the default route, UNSET when none is known.
+    netif_address   router;
+    // At most three DNS servers, in the order the DHCP server gave them. The
+    // list is empty when none is known.
+    netif_address[] dns_servers;
+    // Seconds until the lease ends. 0 when there is no lease, or when it ends
+    // within a second. 0xFFFFFFFF when the lease has no end.
+    uint32          lease_seconds;
+}
+
+service netconfig : message {
+    // Returns the interface with the lowest id above after. To read every
+    // interface, start with 0 and continue with the id of the last answer until
+    // the result is OS_ENOENT.
+    //
+    // The values of one answer belong together. The whole walk is not one
+    // snapshot, as an interface can appear or leave between two calls. The walk
+    // still ends, because ids only grow and are never used again.
+    //
+    // info is only filled in for OS_EOK. Results:
+    //   OS_EOK           info describes the interface.
+    //   OS_ENOENT        no interface has a higher id.
+    //   OS_ENOTSUPPORTED netd runs without its packet stack.
+    //   OS_EBUSY         too many commands wait for the packet stack.
+    //   OS_ETIMEOUT      the packet stack did not answer within 5 seconds.
+    //   Another error    netd could not ask the packet stack.
+    func get_interface(uint32 after) : (oserr_t result, netif_info info) = 1;
+}

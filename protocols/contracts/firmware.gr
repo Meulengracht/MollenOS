@@ -1,0 +1,35 @@
+/**
+ * Platform Firmware Contract
+ * The driver that talks to the platform firmware implements this contract,
+ * for example the driver for the Raspberry Pi firmware mailbox. deviced is
+ * the only caller. It forwards requests that the drivers of other devices
+ * make through the DDK, after it has checked that the device may ask.
+ * deviced starts sending requests after the driver calls
+ * DeviceControllerEnable with DEVICE_CONTROLLER_FIRMWARE.
+ *
+ * deviceId is the device of the driver that talks to the firmware (on the
+ * Raspberry Pi the mailbox), as given to the driver by deviced.
+ *
+ * Every call returns an oserr_t.
+ *
+ * deviced waits for each answer with the operation lock of the controller
+ * held, and stops waiting after a short deadline. It holds no bus lock and
+ * not the dependency lock meanwhile, but the device that asked stays busy
+ * and every other operation on the same controller waits. While the driver
+ * handles one of these calls it must never call deviced (no ioctl, no DMA or
+ * interrupt request). A request for its own device, or one that needs this
+ * controller, cannot be answered until the call returns, so such a call
+ * would hang until the deadline and then fail.
+ */
+
+import "../types"
+
+namespace ctt
+
+service firmware : message {
+    // Tell the firmware to stop driving the display, so the display driver of
+    // the operating system can program the display hardware. Returns once the
+    // firmware has answered. The call is safe to repeat. A firmware that does
+    // not know the request fails the call.
+    func stop_display(uuid_t deviceId) : (oserr_t result) = 1;
+}

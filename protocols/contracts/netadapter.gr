@@ -339,6 +339,8 @@ struct netadapter_progress {
 service netadapter : message {
     // Port zero exists on every advertised device and reveals port_count.
     // Batch limits must fit the Gracht message size, including serialization.
+    // OS_ENOENT means that the driver has no such device. netd then gives the
+    // port up, so a driver announces only a device that this call knows.
     func get_info(uuid_t device_id, uint32 port_id) : (oserr_t status, netadapter_info info) = 1;
 
     // Unsupported requested feature bits fail open. enabled_features echoes

@@ -1,0 +1,38 @@
+/**
+ * Reset Controller Contract
+ * The controller driver of a reset controller implements this contract, for
+ * example a driver for the reset lines of a block of the SoC. deviced is the
+ * only caller. It lets a device out of reset before the device is prepared,
+ * and puts it into reset again after its last user has stopped. A reset of a
+ * device (DeviceReset) is an assert followed by a deassert of its lines.
+ * deviced starts sending requests after the driver calls
+ * DeviceControllerEnable with DEVICE_CONTROLLER_RESET.
+ *
+ * deviceId is the controller's device, as given to the driver by deviced.
+ * line is a reset line number local to that reset controller, as in the cell
+ * of a device tree "resets" reference to the controller's node.
+ *
+ * Every call returns an oserr_t.
+ *
+ * deviced waits for each answer with the operation lock of the controller
+ * held, and stops waiting after a short deadline. It holds no bus lock and
+ * not the dependency lock meanwhile, but the device that asked stays busy
+ * and every other operation on the same controller waits. While the driver
+ * handles one of these calls it must never call deviced (no ioctl, no DMA or
+ * interrupt request). A request for its own device, or one that needs this
+ * controller, cannot be answered until the call returns, so such a call
+ * would hang until the deadline and then fail.
+ */
+
+import "../types"
+
+namespace ctt
+
+service reset : message {
+    // Put the line into reset, so the device on it stops. Returns once that
+    // is done.
+    func assert(uuid_t deviceId, uint32 line) : (oserr_t result) = 1;
+
+    // Let the device on the line run. Returns once that is done.
+    func deassert(uuid_t deviceId, uint32 line) : (oserr_t result) = 2;
+}

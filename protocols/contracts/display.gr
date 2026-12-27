@@ -7,7 +7,10 @@ import "display_types"
 namespace ctt
 
 /**
- * Display contract, version 1. See docs/display-driver-design.md, section 6.
+ * Display contract, version 3. See docs/display-driver-design.md, section 6,
+ * docs/display-render-wait-design.md for the wait on rendering,
+ * docs/display-session-end-design.md for the session handle, and
+ * docs/display-console-design.md for the console session.
  * The receiving transport supplies the caller identity. A session reference
  * is no authority of its own: every call checks the caller as well. Calls are
  * served one at a time. All outputs are zero on error.
@@ -17,10 +20,65 @@ namespace ctt
  * which callers may open one. A session without the flag may only call
  * get_output and get_mode. Its other calls, close aside, return EPERMISSIONS.
  *
- * Version 1 shows an image as soon as the hardware can take it. The client
- * makes sure the image is complete before it calls apply_state or present.
- * A later version adds a wait on rendering, with a bit in Features of
- * DisplayDeviceInfo and a version above 1 in open.
+ * A session opened with flag bit 1 (console) gives the outputs the picture they
+ * show while no control session decides about them, such as the system log. At
+ * most one console session exists at a time, next to the control session. It may
+ * call get_output, get_mode, create_image, release_image, apply_state,
+ * update_rows and close. Its other calls return EPERMISSIONS. It can have two
+ * images.
+ *   - apply_state of the console session stores the state of the output. The
+ *     service shows it at once when no control session decides about the output,
+ *     and otherwise when that session ended. The answer is EOK in both cases.
+ *   - A control session decides about an output from its first apply_state on,
+ *     until it ends. An output that it turned off stays off for that time, and
+ *     so does one that its apply_state could not start.
+ *   - presented tells the console session that its image is on the screen now,
+ *     each time that it comes there, and released that it is there no more.
+ *   - The console session draws into its image while it is shown, between
+ *     presented and released. What it writes is on the screen at once, or, on a
+ *     display with bit 1 of Features, after the session named the rows it
+ *     changed (update_rows).
+ *   - When the list of modes changed (output_changed), a stored state belongs to
+ *     the old list. What is on the screen stays, but the service does not show
+ *     that state again. The client applies a new one.
+ *   - When the service cannot show a stored state after its apply_state was
+ *     answered, it logs that and sends nothing. It tries again when the next
+ *     control session ends.
+ *
+ * apply_state and present show an image as soon as the hardware can take
+ * it. The client makes sure the image is complete before it calls them.
+ *
+ * Versions: a client names the version it was built for in open. The
+ * service accepts every version from 1 up to CommonVersion of
+ * DisplayDeviceInfo, which is 3. Version 1 has the calls 1 to 14 and the
+ * events 11 to 13. Version 2 adds the wait on rendering: attach_render_source
+ * (15), present_rendered (16) and the event render_source_ready (17). A
+ * session opened with version 1 gets ENOTSUPPORTED from 15 and 16, and so
+ * never gets event 17. Bit 0 of Features in DisplayDeviceInfo tells whether
+ * the device can wait on rendering at all. Without it, 15 and 16 return
+ * ENOTSUPPORTED in every session, and everything else works as in version 1.
+ * Version 3 adds the token of the session handle to the reply of open. The
+ * reply has the token in every version, so every client must be built with
+ * this contract. update_rows (18) works in a session of every version. Bit 1 of
+ * Features tells whether the device needs it.
+ *
+ * Modes: get_output gives the number of modes of an output and the number of
+ * their list (ListNumber). A client reads the modes with get_mode and sends the
+ * list number with the mode index in check_state and apply_state. When the list
+ * changed in between, the state is refused with ENOENT, and the client reads
+ * the output and its modes again. This holds for sessions of every version.
+ *
+ * Session handle: every session is tied to a handle that its client holds.
+ * open returns a single-use grant token of a resource the service made for
+ * the session. Only the caller's security group can import it
+ * (OSHandleImport). The client imports it at once and keeps the handle for
+ * as long as it uses the session. When the client closes the handle, or its
+ * process ends and the kernel closes it, the service ends the session as
+ * close does, but sends nothing to the client. A control session then turns
+ * its outputs off, and another client can take control. A client that never
+ * imports the token keeps its session until it closes it or the service
+ * stops. close revokes the token, and destroying the handle after close is
+ * the client's part.
  *
  * Events go to the session's connection only:
  *   presented: the hardware took the list that shows Image on Output, at
@@ -28,27 +86,48 @@ namespace ctt
  *              the service gave that list. It grows by one for each list of
  *              the output, from apply_state, present and blanking.
  *   released:  scanout no longer reads Image, because the hardware took a
- *              later list on every output that showed it. Only now may the
- *              client draw into it again. A presented event is no release.
- *   output_changed: a monitor was plugged in or out. Every session gets it.
+ *              later list on every output that showed it, or because the
+ *              output stopped (apply_state). Only now may the client draw into
+ *              it again. A presented event is no release. The console session is
+ *              the one exception, see above.
+ *   output_changed: a monitor was plugged in or out, or the list of modes of
+ *              Output changed while State stayed the same. Every session gets
+ *              it. A client reads the output again to get the number of its
+ *              list.
+ *   render_source_ready: the attach that attach_render_source started for
+ *              Image ended with Status. Version 2 only.
  */
 service display : message {
     // Index zero describes this service's device. Other indexes return ENOENT.
     func get_device(uint32 Index) : (oserr_t Status, DisplayDeviceInfo Info) = 1;
 
-    // Version must be CommonVersion, and Flags may only hold bit 0, otherwise
-    // ENOTSUPPORTED. A caller has one session at a time. An open with the
-    // same flags returns it again. An open with other flags returns
-    // EPROTOCOL. A control open returns EPERMISSIONS when the caller may not
-    // control the screen, and EBUSY while another session has control. A
-    // full session table returns EBUSY.
-    func open(uuid_t DeviceId, uint32 Version, uint32 Flags) : (oserr_t Status, DisplaySessionRef Session) = 2;
+    // Version must be from 1 to CommonVersion, and Flags zero, bit 0 (control)
+    // or bit 1 (console), otherwise ENOTSUPPORTED. The two bits together return
+    // ENOTSUPPORTED too. A caller has one session at a time. An open
+    // with the same version and flags returns it again. An open with another
+    // version or other flags returns EPROTOCOL. A control open returns
+    // EPERMISSIONS when the caller may not control the screen, and EBUSY
+    // while another session has control. A console open answers the same way for
+    // the console. A full session table returns EBUSY.
+    // Token is the single-use token of the session handle (see the session
+    // handle above). A repeated open returns the same token: a client that
+    // lost the reply imports it then, and for a client that imported it
+    // already, a second import fails with ECANCELLED and its handle stays.
+    // When the service cannot make the handle, open returns that error and
+    // no session exists.
+    func open(uuid_t DeviceId, uint32 Version, uint32 Flags) : (oserr_t Status, DisplaySessionRef Session, grant_token Token) = 2;
 
     // Ends the session and releases its images. An image that scanout still
     // reads keeps its storage until the hardware took a later list. When a
-    // control session ends, every output that shows one of its images is
-    // turned off. If that fails, close returns the error, and the session
-    // stays open for nothing but another close.
+    // control session ends, every output that shows one of its images shows
+    // the picture of the console session, or is turned off when there is none.
+    // If that fails, close returns the error, and the session stays open for
+    // nothing but another close.
+    // When the console session ends, its states are dropped, and an output that
+    // shows its image is turned off.
+    // close revokes the token of the session handle. A token that was never
+    // imported cannot be imported after that. An imported handle stays with
+    // the client, which destroys it. Its end then names no session.
     func close(DisplaySessionRef Session) : (oserr_t Status) = 3;
 
     // Index must be below OutputCount, otherwise ENOENT.
@@ -64,7 +143,8 @@ service display : message {
     // token.
     // An unsupported format or layout returns ENOTSUPPORTED. Another
     // description the service does not accept returns EINVALPARAMS. A full
-    // image table returns EBUSY.
+    // image table returns EBUSY, and so does a third image of the console
+    // session.
     // CreationId is not zero and grows over successful creates of a
     // session. Repeating a create returns the same image, token and size.
     // A repeat with another description returns EPROTOCOL. A repeat of a
@@ -72,23 +152,39 @@ service display : message {
     func create_image(DisplaySessionRef Session, uint64 CreationId, DisplayImageDescription Description) : (oserr_t Status, DisplayObjectRef Image, grant_token Token, uint64 Size) = 6;
 
     // The reference stops working at once. The storage stays until scanout
-    // no longer reads it. A released image gets no released event.
+    // no longer reads it. A released image gets no released event. A state of the
+    // console session that shows the image is dropped.
     func release_image(DisplaySessionRef Session, DisplayObjectRef Image) : (oserr_t Status) = 7;
 
     // Checks a state and changes nothing. Answers as apply_state would,
     // except that it never returns EBUSY for a list the hardware has not
-    // taken yet and never reaches the hardware.
+    // taken yet and never reaches the hardware. A mode index that does not
+    // exist, or a list number that is not the one of the output, returns
+    // ENOENT. A state for OFF with another value than zero in Mode,
+    // ListNumber or Image returns EINVALPARAMS.
     func check_state(DisplaySessionRef Session, uint32 Output, DisplayState State) : (oserr_t Status) = 8;
 
     // Sets the mode and image of an output, or turns it off. The answer comes
     // once the service gave the hardware the new list. A presented event
     // follows when the hardware took it. While an earlier list of the output
     // is not taken yet, EBUSY.
+    // Another mode than the one the output has stops the output and starts it
+    // again, so the screen is black for a moment. When that start fails, the
+    // answer is its error and the output is off. Every image the output showed
+    // is then released, and the released events can arrive before the answer.
+    // The client can apply a state again, with any mode of the list.
+    // For the console session, IMAGE stores the state and shows it when no
+    // control session decides about the output. An earlier list that is not taken
+    // yet does not refuse it: the service shows the state after that list. After an
+    // error the state is not stored. OFF drops the stored state. It turns the
+    // output off only when the output shows the console, and returns EBUSY while the
+    // list of the console is not taken yet.
     func apply_state(DisplaySessionRef Session, uint32 Output, DisplayState State) : (oserr_t Status) = 9;
 
     // Shows Image on Output in the mode it already has. The answer means the
     // request was taken, not that the image is on the screen. An output that
-    // is off returns EINVALPARAMS. While an earlier list of the output is not
+    // is off, or that shows the image of another session, returns EINVALPARAMS:
+    // it needs an apply_state first. While an earlier list of the output is not
     // taken yet, EBUSY.
     // RequestId is not zero and grows over successful presents of a session.
     // Repeating the last present returns EOK and shows nothing more. A repeat
@@ -99,4 +195,84 @@ service display : message {
     event presented : (uint32 Output, DisplayObjectRef Image, uint64 Sequence, uint64 Time) = 11;
     event released : (DisplayObjectRef Image) = 12;
     event output_changed : (uint32 Output, DisplayOutputState State) = 13;
+
+    // A second grant token for the whole storage of Image, for the graphics
+    // service, which imports it into the client's graphics session
+    // (import_buffer in graphics.gr) so the GPU can render into the image.
+    // The token allows reading and writing. During bring-up any process can
+    // attach it (receiver Any), as the display module cannot learn the
+    // graphics service's security group yet. Only a control session may ask,
+    // otherwise EPERMISSIONS. An image of another session or a released one
+    // returns ENOENT.
+    // An image has one shared token. A repeat returns the same token.
+    // release_image revokes it, also while scanout still reads the image, and
+    // so do close and disconnect. Attachments made before stay valid, and the
+    // kernel keeps the pages until the last of them is gone.
+    // Version 1 has this call. The wait on rendering of version 2 builds on
+    // it.
+    func share_image(DisplaySessionRef Session, DisplayObjectRef Image) : (oserr_t Status, grant_token Token) = 14;
+
+    // Version 2. Ties Image to the graphics device whose session imported
+    // the shared token of Image (share_image, then import_buffer in
+    // graphics.gr), so present_rendered can wait for the jobs of that
+    // session. The answer means that the service recorded the request. The
+    // service then gets the progress of the importing session from the
+    // graphics service itself, and sends render_source_ready with the result.
+    // Only a control session may ask, otherwise EPERMISSIONS. A session
+    // opened with version 1, or a device without bit 0 of Features, returns
+    // ENOTSUPPORTED. An image of another session or a released one returns
+    // ENOENT. An image without a shared token, or a GraphicsDeviceId of zero,
+    // returns EINVALPARAMS.
+    // A repeat for the same device while the attach runs or after it
+    // succeeded returns EOK and sends no second event. A request for another
+    // device then returns EPROTOCOL. After a failed attach, a new request
+    // starts again.
+    func attach_render_source(DisplaySessionRef Session, DisplayObjectRef Image, uuid_t GraphicsDeviceId) : (oserr_t Status) = 15;
+
+    // Version 2. Like present, and the image is shown only once every job of
+    // the importing graphics session up to RenderPoint has ended. RenderPoint
+    // is the request ID of the last job that writes the image (graphics.gr).
+    // The answer comes at once, also while the jobs still run: the service
+    // then holds the present and gives it to the hardware from its worker
+    // when the jobs ended. While a present is held, present, present_rendered
+    // and apply_state on the output return EBUSY.
+    // The service waits 2 seconds, counted from the first time its worker
+    // checks the held present. When the jobs have not ended by then, or the
+    // graphics service stopped, the image is shown all the same and the
+    // service logs one warning for the image. A job that failed has ended
+    // too.
+    // RenderPoint zero waits for nothing and needs no render source. Any
+    // other RenderPoint needs a ready render source (render_source_ready
+    // with EOK): without one ENOTSUPPORTED, while the attach runs EBUSY. A
+    // RenderPoint above the newest job the importing session accepted
+    // returns EINVALPARAMS.
+    // A session opened with version 1, or a device without bit 0 of Features,
+    // returns ENOTSUPPORTED. RequestId shares the sequence of present: a
+    // repeat with the same output, image and RenderPoint returns EOK and shows
+    // nothing more. A repeat with other values returns EPROTOCOL, and an
+    // older ID returns ENOENT. A present the service holds counts as one
+    // that was done, so a repeat returns EOK.
+    // If the hardware refuses a held present when it is given, the service
+    // logs it and drops the present. The client then gets released for the
+    // image, unless another list of an output still shows it.
+    func present_rendered(DisplaySessionRef Session, uint32 Output, DisplayObjectRef Image, uint64 RequestId, uint64 RenderPoint) : (oserr_t Status) = 16;
+
+    event render_source_ready : (DisplayObjectRef Image, oserr_t Status) = 17;
+
+    // Names the rows of Image that the console session changed while the image
+    // is shown: RowCount rows from FirstRow on, where row 0 is the top one. The
+    // service then copies these rows of the image to the screen. Only a device
+    // with bit 1 of Features needs the call. It shows a copy of the image, so
+    // rows that nobody names stay as they were on the screen. The copy that
+    // presented reports holds the whole image as it was then, so a client that
+    // draws after presented names what it drew.
+    // The call has no answer, and the sender does not wait. The client writes
+    // the rows before it sends the call. The rows are copied some time after
+    // it, so they can hold later changes too.
+    // Only the console session may send it, only for an image that an output
+    // shows, and the rows must lie inside the image. The service drops every
+    // other call. One that comes right after the image left the screen is
+    // normal, as the released event was still on its way.
+    // A device without bit 1 of Features ignores the call.
+    func update_rows(DisplaySessionRef Session, DisplayObjectRef Image, uint32 FirstRow, uint32 RowCount) : () = 18;
 }

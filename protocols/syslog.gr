@@ -17,8 +17,14 @@ service log : message {
     // The answer comes after a draw that was running when the call arrived
     // has ended, and no draw starts after the answer until uninhibit. The
     // result is OS_EOK. Messages are still kept and are shown after uninhibit.
+    // A caller without the capability console-inhibit gets OS_EPERMISSIONS and
+    // changes nothing.
+    // When a display driver puts the console image of this service on the
+    // screen, the service draws into that image, also without an uninhibit. It
+    // never draws on the framebuffer of the firmware again after that.
     func inhibit() : (oserr_t result) = 4;
     // Starts drawing again. The next draw clears the screen and draws every
-    // line, as another program may have drawn on it.
+    // line, as another program may have drawn on it. A caller without the
+    // capability console-inhibit is ignored.
     func uninhibit() : () = 5;
 }

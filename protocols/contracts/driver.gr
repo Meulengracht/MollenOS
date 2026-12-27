@@ -26,4 +26,22 @@
     //   OS_EOK   the hardware is stopped, or the driver was stopped before.
     //   OS_EBUSY the driver is stopping already.
     func stop() : (oserr_t result) = 5;
+
+    // Takes one device away from the driver. deviced calls it when the bus of
+    // the device reports that the device is gone. The driver goes on with its
+    // other devices. A removal cannot be refused: deviced drops the device
+    // whatever the answer is, and waits at most 10 seconds for it.
+    // reason is a value of enum DeviceRemoveReason (ddk/devices/device.h). It
+    // says if the hardware can still be reached, and if the bus has let go of
+    // the memory of the driver.
+    // The module runtime (librt/libcrt) answers it for every driver, with the
+    // result of the module's OnDeviceRemove.
+    // Results:
+    //   OS_EOK           the driver has released what it got for the device, and
+    //                    sends no more requests that name it.
+    //   OS_ENOENT        the driver does not know the device.
+    //   OS_ENOTSUPPORTED the driver cannot let go of a device yet and keeps it.
+    //   OS_EINVALPARAMS  the reason is unknown.
+    //   Another error    the driver kept something of the device.
+    func remove_device(uuid_t deviceId, uint reason) : (oserr_t result) = 6;
  }

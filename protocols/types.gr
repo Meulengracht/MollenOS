@@ -144,6 +144,7 @@ struct device_usb {
     uint8  hub_address;
     uint8  port_address;
     uint8  device_address;
+    uint8  configuration_index;
     uint16 configuration_length;
     uint16 device_mps;
     uint8  speed;
