@@ -15,8 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Framebuffer
- * - Draws the rows of a text grid on the boot framebuffer, using the font in
- *   font.c. Pixels are 16 or 32 bits. The Raspberry Pi 5 firmware gives a
+ * - Draws the rows of a text grid on a framebuffer, using the font in font.c.
+ *   The framebuffer is the one of the boot loader, or an image of a display
+ *   driver. Pixels are 16 or 32 bits. The Raspberry Pi 5 firmware gives a
  *   16 bit framebuffer, the other loaders give 32 bit ones.
  */
 
@@ -31,7 +32,7 @@
 #define FRAMEBUFFER_MARGIN 5
 
 /**
- * @brief The boot framebuffer and how text is laid out on it.
+ * @brief A framebuffer and how text is laid out on it.
  *
  * Pixels is the mapped framebuffer. It may be uncached, so each text row is
  * drawn into Scratch first and then copied over in one go. Scratch holds
@@ -39,7 +40,7 @@
  *
  * BytesPerPixel is 2 for 16 bit pixels and 4 for 32 bit pixels.
  * Columns and Rows are the number of text cells that fit inside the margin.
- * Red, Green, Blue and Alpha come from the boot video descriptor: Position is
+ * Red, Green, Blue and Alpha come from the video descriptor: Position is
  * the lowest bit of the component in a pixel and Mask its largest value.
  */
 typedef struct Framebuffer {
@@ -56,6 +57,15 @@ typedef struct Framebuffer {
     VideoColorComponent_t Blue;
     VideoColorComponent_t Alpha;
 } Framebuffer_t;
+
+/**
+ * @brief A range of pixel rows. First is the first row, where row 0 is the top one.
+ * Count is zero for no row, and First has no meaning then.
+ */
+typedef struct FramebufferRows {
+    uint32_t First;
+    uint32_t Count;
+} FramebufferRows_t;
 
 /**
  * @brief Tells whether text can be drawn in a boot video mode. Call it before
@@ -120,8 +130,9 @@ FramebufferClear(
  * @param framebuffer Framebuffer to draw on.
  * @param grid        Text to draw. Must have framebuffer->Columns columns and
  *                    framebuffer->Rows rows.
+ * @return The pixel rows that were written.
  */
-__EXTERN void
+__EXTERN FramebufferRows_t
 FramebufferDrawGrid(
     _In_ Framebuffer_t* framebuffer,
     _In_ TextGrid_t*    grid);

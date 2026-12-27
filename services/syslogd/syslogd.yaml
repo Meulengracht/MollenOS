@@ -1,9 +1,12 @@
 service:
   # syslog-read lets the service read the kernel log. boot-video lets it map
-  # the boot framebuffer to draw the log on.
+  # the boot framebuffer to draw the log on. display-console lets it open the
+  # console session of a display driver, which then shows the log while no
+  # program shows a picture.
   capabilities:
     - syslog-read
     - boot-video
+    - display-console
 
   # The service API path, for other instances to expect connection through.
   # These API paths are registered upon startup of the service, and allows an

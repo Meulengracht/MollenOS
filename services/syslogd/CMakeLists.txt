@@ -7,6 +7,7 @@ include_directories (
 )
 
 set (ADDITONAL_SOURCES
+    ${CMAKE_BINARY_DIR}/protocols/ctt_display_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/ctt_serial_service_client.c
     ${CMAKE_BINARY_DIR}/protocols/sys_log_service_server.c
 )
@@ -20,7 +21,9 @@ add_service_target(syslogd ""
     console/text.c
     main.c
     reader.c
+    screen.c
+    screen_session.c
     serial.c
 )
-add_dependencies(syslogd service_servers contract_clients)
+add_dependencies(syslogd service_servers service_clients contract_clients)
 deploy_file_to_initrd(syslogd "services" syslogd.yaml)

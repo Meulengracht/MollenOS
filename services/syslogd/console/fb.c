@@ -274,23 +274,30 @@ FramebufferClear(
     }
 }
 
-void
+FramebufferRows_t
 FramebufferDrawGrid(
     _In_ Framebuffer_t* framebuffer,
     _In_ TextGrid_t*    grid)
 {
-    uint32_t background = FramebufferColor(framebuffer, __FB_BACKGROUND);
+    FramebufferRows_t drawn      = { 0 };
+    uint32_t          background = FramebufferColor(framebuffer, __FB_BACKGROUND);
 
     // DirtyFirst is larger than DirtyLast when no row changed, and then the
     // loop does not run.
     for (uint32_t row = grid->DirtyFirst; row <= grid->DirtyLast && row < grid->Rows; row++) {
         const TextCell_t* cells = TextGridRow(grid, row);
+        uint32_t          top   = FRAMEBUFFER_MARGIN + row * g_fontHeight;
 
         __FillScratch(framebuffer, background);
         for (uint32_t column = 0; column < grid->Columns; column++) {
             __DrawCell(framebuffer, column, &cells[column]);
         }
-        __CopyScratch(framebuffer, FRAMEBUFFER_MARGIN + row * g_fontHeight);
+        __CopyScratch(framebuffer, top);
+        if (drawn.Count == 0) {
+            drawn.First = top;
+        }
+        drawn.Count += g_fontHeight;
     }
     TextGridClearDirty(grid);
+    return drawn;
 }

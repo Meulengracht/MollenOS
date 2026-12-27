@@ -30,20 +30,32 @@
 #define LOG_READER_BUFFER_SIZE (16 * 1024)
 
 /**
+ * @brief Whether the next read is the first one after a return to the start of the
+ * log.
+ */
+enum LogReaderPass {
+    LOG_READER_GOES_ON,
+    LOG_READER_STARTS_AGAIN
+};
+
+/**
  * @brief Where the reader is in the kernel log.
  * NextSequence is the sequence number of the next message to read. Buffer
- * holds LOG_READER_BUFFER_SIZE bytes and receives the records of one read.
+ * holds LOG_READER_BUFFER_SIZE bytes and receives the records of one read. It is a
+ * mapping of its own, see LogReaderCreate. Pass is set when the log is read again, see
+ * LogReaderShowNext.
  */
 typedef struct LogReader {
-    uint64_t NextSequence;
-    void*    Buffer;
+    uint64_t           NextSequence;
+    void*              Buffer;
+    enum LogReaderPass Pass;
 } LogReader_t;
 
 /**
  * @brief Sets up a reader that starts at the oldest message in the log.
  *
- * @return OS_EOK on success, OS_EINVALPARAMS for NULL, or OS_EOOM when the
- *         buffer could not be allocated.
+ * @return OS_EOK on success, OS_EINVALPARAMS for NULL, or the error of
+ *         MemoryAllocate (logged) when the buffer could not be allocated.
  */
 __EXTERN oserr_t
 LogReaderCreate(
@@ -76,7 +88,9 @@ LogReaderRecordIsValid(
 /**
  * @brief Reads the next messages from the kernel log and shows them on the
  * console. Messages that were dropped from the log before they could be read
- * are reported with ConsoleShowDropped. Does not draw.
+ * are reported with ConsoleShowDropped. The first read after a return to the start
+ * reports none: some of the messages that are gone by then were shown before, and
+ * nobody knows how many. Does not draw.
  *
  * @param reader      Reader to continue from.
  * @param recordCount Receives the number of messages read. Zero means there
@@ -89,6 +103,17 @@ __EXTERN oserr_t
 LogReaderShowNext(
     _In_  LogReader_t* reader,
     _Out_ uint32_t*    recordCount);
+
+/**
+ * @brief Starts the job that shows the kernel log on the console, from the oldest
+ * message on. Call it once the console has its first target. Another call does
+ * nothing, as the job goes on when the target changes.
+ *
+ * @return OS_EOK, also when the job was started before, OS_EOOM, or the error of
+ *         LogReaderCreate. The next call tries again after a failure.
+ */
+__EXTERN oserr_t
+LogReaderStart(void);
 
 /**
  * @brief Job that shows new kernel log messages until it is cancelled or a

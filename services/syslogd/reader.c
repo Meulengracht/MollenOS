@@ -18,17 +18,29 @@
  * - Reads the kernel log and passes each message to the console.
  */
 
+#include <os/memory.h>
 #include <os/syslog.h>
 #include <os/usched/job.h>
 #include <stdlib.h>
 #include <string.h>
 #include "console/console.h"
 #include "reader.h"
+#include "screen.h"
 
 // The kernel log has no way to wait for new messages, so the reader checks
 // for them at this interval, in microseconds. 25 ms keeps the screen at most
 // a frame or two behind the log, while an idle reader wakes 40 times a second.
 #define __LOG_READER_POLL_US (25 * 1000)
+
+/**
+ * @brief Whether LogReaderStart has queued the job.
+ */
+enum __ReaderState {
+    __READER_NOT_STARTED,
+    __READER_STARTED
+};
+
+static enum __ReaderState g_readerState = __READER_NOT_STARTED;
 
 /**
  * @brief Checks that a record fits inside the bytes that were read, and that
@@ -62,14 +74,29 @@ oserr_t
 LogReaderCreate(
     _In_ LogReader_t* reader)
 {
+    oserr_t status;
+
     if (reader == NULL) {
         return OS_EINVALPARAMS;
     }
 
     reader->NextSequence = 0;
-    reader->Buffer       = malloc(LOG_READER_BUFFER_SIZE);
-    if (reader->Buffer == NULL) {
-        return OS_EOOM;
+    reader->Pass         = LOG_READER_GOES_ON;
+    reader->Buffer       = NULL;
+
+    // The buffer is a mapping of its own, so it starts at a page and shares no page with
+    // other data. The kernel only writes to pages that are committed, which
+    // MEMORY_COMMIT does here.
+    status = MemoryAllocate(
+        NULL,
+        LOG_READER_BUFFER_SIZE,
+        MEMORY_COMMIT | MEMORY_READ | MEMORY_WRITE,
+        &reader->Buffer
+    );
+    if (status != OS_EOK) {
+        ERROR("LogReaderCreate: failed to allocate the read buffer: %u", status);
+        reader->Buffer = NULL;
+        return status;
     }
     return OS_EOK;
 }
@@ -78,12 +105,48 @@ void
 LogReaderDestroy(
     _In_ LogReader_t* reader)
 {
-    if (reader == NULL) {
+    oserr_t status;
+
+    if (reader == NULL || reader->Buffer == NULL) {
         return;
     }
-    
-    free(reader->Buffer);
+
+    status = MemoryFree(reader->Buffer, LOG_READER_BUFFER_SIZE);
+    if (status != OS_EOK) {
+        WARNING("LogReaderDestroy: failed to free the read buffer: %u", status);
+    }
     reader->Buffer = NULL;
+}
+
+oserr_t
+LogReaderStart(void)
+{
+    LogReader_t* reader;
+    oserr_t      status;
+
+    if (g_readerState == __READER_STARTED) {
+        return OS_EOK;
+    }
+
+    reader = malloc(sizeof(LogReader_t));
+    if (reader == NULL) {
+        return OS_EOOM;
+    }
+
+    status = LogReaderCreate(reader);
+    if (status != OS_EOK) {
+        free(reader);
+        return status;
+    }
+
+    // The job frees the reader when it ends.
+    if (usched_job_queue(LogReaderJob, reader) == UUID_INVALID) {
+        LogReaderDestroy(reader);
+        free(reader);
+        return OS_EOOM;
+    }
+    g_readerState = __READER_STARTED;
+    return OS_EOK;
 }
 
 oserr_t
@@ -104,9 +167,10 @@ LogReaderShowNext(
 
     // Move on first, so a malformed record below is not read again.
     reader->NextSequence = result.NextSequence;
-    if (result.Dropped != 0) {
+    if (result.Dropped != 0 && reader->Pass != LOG_READER_STARTS_AGAIN) {
         ConsoleShowDropped(result.Dropped);
     }
+    reader->Pass = LOG_READER_GOES_ON;
 
     while (offset < result.BytesRead) {
         const OSKernelLogRecord_t* record = (const OSKernelLogRecord_t*)((const uint8_t*)reader->Buffer + offset);
@@ -126,11 +190,28 @@ LogReaderShowNext(
     return OS_EOK;
 }
 
+// Goes back to the oldest message, for an empty text grid. A reader that has read
+// nothing yet is there already, and what it misses was never shown.
+static void
+__StartAgain(
+    _In_ LogReader_t* reader)
+{
+    if (reader->NextSequence != 0) {
+        reader->NextSequence = 0;
+        reader->Pass         = LOG_READER_STARTS_AGAIN;
+    }
+}
+
 /**
  * Flow:
- * 1. Read and show the next messages.
- * 2. Draw the rows that changed.
- * 3. With no new messages, sleep for the poll interval. Otherwise yield, so
+ * 1. Take a new target of the console into use. When its text grid is a new
+ *    one, start again at the oldest message, so the screen holds the last lines
+ *    as if it had always had that size.
+ * 2. Read and show the next messages.
+ * 3. Draw the rows that changed, and tell the screen output about them. It is
+ *    called in every pass, also when nothing was drawn, as it can have rows left
+ *    that it could not send to the display before.
+ * 4. With no new messages, sleep for the poll interval. Otherwise yield, so
  *    protocol calls on this thread still run while a large backlog is shown,
  *    and read again right away.
  */
@@ -139,11 +220,16 @@ LogReaderJob(
     _In_ void* argument,
     _In_ void* cancellationToken)
 {
-    LogReader_t* reader = argument;
-    uint32_t     recordCount;
-    oserr_t      status;
+    LogReader_t*    reader = argument;
+    ConsoleChange_t change;
+    uint32_t        recordCount;
+    oserr_t         status;
 
     while (!usched_is_cancelled(cancellationToken)) {
+        if (ConsoleUpdateTarget() == CONSOLE_TEXT_EMPTY) {
+            __StartAgain(reader);
+        }
+
         status = LogReaderShowNext(reader, &recordCount);
         if (status != OS_EOK) {
             ERROR("LogReaderJob failed to read the kernel log at message %llu: %u",
@@ -151,7 +237,8 @@ LogReaderJob(
             break;
         }
 
-        ConsoleDraw();
+        change = ConsoleDraw();
+        ScreenOutputRowsDrawn(&change);
 
         if (recordCount != 0) {
             usched_job_yield();

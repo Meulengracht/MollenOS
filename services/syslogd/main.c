@@ -15,59 +15,38 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Syslog Service
- * - Shows the kernel log on the boot framebuffer. The kernel itself only
- *   prints to serial and never draws on the screen.
+ * - Shows the kernel log on the boot framebuffer, and on an image of the display
+ *   driver once one runs. See screen.h. The kernel itself only prints to serial
+ *   and never draws on the screen.
  * - Prints the kernel log on a serial port through the port's driver, when
  *   the kernel has no serial console of its own. See serial.h.
  * - Messages are not sent to this service. Programs write them to the kernel
  *   log, and a reader job reads them from there.
- * - On systems without a 32 bit framebuffer nothing is drawn. The serial
- *   output and the protocol calls work either way.
- * - The sys_device and serial contract events below run on the gracht
- *   server loop. They only hand the event to serial.c.
+ * - On systems without a 16 or 32 bit framebuffer nothing is drawn until a
+ *   display driver runs. The serial output and the protocol calls work either
+ *   way.
+ * - The sys_device, serial and display contract events below run on the gracht
+ *   server loop. They only hand the event to serial.c or screen.c.
  */
 
 #include <ddk/service.h>
+#include <ddk/service-caller.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/syslog.h>
+#include <os/types/capabilities.h>
 #include <os/usched/job.h>
 #include <errno.h>
-#include <stdlib.h>
 
 #include "console/console.h"
 #include "reader.h"
+#include "screen.h"
 #include "serial.h"
 
+#include <ctt_display_service_client.h>
 #include <ctt_serial_service_client.h>
 #include <sys_device_service_client.h>
 #include <sys_log_service_server.h>
-
-static oserr_t
-__StartReader(void)
-{
-    LogReader_t* reader;
-    oserr_t      status;
-
-    reader = malloc(sizeof(LogReader_t));
-    if (reader == NULL) {
-        return OS_EOOM;
-    }
-
-    status = LogReaderCreate(reader);
-    if (status != OS_EOK) {
-        free(reader);
-        return status;
-    }
-
-    // The job owns the reader from here and frees it when it ends.
-    if (usched_job_queue(LogReaderJob, reader) == UUID_INVALID) {
-        LogReaderDestroy(reader);
-        free(reader);
-        return OS_EOOM;
-    }
-    return OS_EOK;
-}
 
 // Starts the job that prints the log on a serial port. It decides on its own
 // whether the kernel already prints to serial, see SerialOutputJob.
@@ -87,18 +66,39 @@ __StartSerialOutput(void)
     return OS_EOK;
 }
 
-/**
- * Flow:
- * 1. Prepare the console's lock and state, so an inhibit that comes before
- *    the framebuffer is mapped is kept, and nothing is drawn after it.
- * 2. Register the protocols, so the service answers calls even when there is
- *    nothing to draw on, and gets the events of deviced and serial ports.
- * 3. Start the serial output. It must not depend on the framebuffer, since
- *    boards without one still have a serial port.
- * 4. Map the framebuffer. When this fails, nothing is drawn.
- * 5. Start the reader, which shows the whole kernel log from the oldest
- *    message on, and then keeps up with new ones.
- */
+// Starts the job that gives the console an image of a display driver, once there
+// is one.
+static oserr_t
+__StartScreenOutput(void)
+{
+    if (usched_job_queue(ScreenOutputJob, NULL) == UUID_INVALID) {
+        return OS_EOOM;
+    }
+    return OS_EOK;
+}
+
+// Shows the log on the boot framebuffer. Without one the console gets its first
+// target from the screen output, or never.
+static void
+__StartBootConsole(void)
+{
+    oserr_t status;
+
+    status = ConsoleInitialize();
+    if (status == OS_ENOTSUPPORTED) {
+        DEBUG("syslogd: no 16 or 32 bit boot framebuffer, the log is not drawn on one");
+        return;
+    } else if (status != OS_EOK) {
+        ERROR("syslogd: failed to set up the console: %u", status);
+        return;
+    }
+
+    status = LogReaderStart();
+    if (status != OS_EOK) {
+        ERROR("syslogd: failed to start the log reader: %u", status);
+    }
+}
+
 static void
 __OnProtocolDevice(
     _In_ gracht_client_t* client,
@@ -110,6 +110,7 @@ __OnProtocolDevice(
     _CRT_UNUSED(client);
     _CRT_UNUSED(context);
     SerialOutputPortFound(deviceId, driverId, protocolId);
+    ScreenOutputDriverFound(deviceId, driverId, protocolId);
 }
 
 static void
@@ -123,6 +124,7 @@ __OnDeviceUpdate(
     _CRT_UNUSED(context);
     if (!connected) {
         SerialOutputPortRemoved(deviceId);
+        ScreenOutputDeviceRemoved(deviceId);
     }
 }
 
@@ -137,7 +139,48 @@ __OnTransmitReady(
     SerialOutputTransmitReady(deviceId);
 }
 
-// The events of the device service: serial ports that appear and leave.
+static void
+__OnPresented(
+    _In_ gracht_client_t*                   client,
+    _In_ void*                              context,
+    _In_ const uint32_t                     output,
+    _In_ const struct ctt_displayobjectref* image,
+    _In_ const uint64_t                     sequence,
+    _In_ const uint64_t                     time)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    _CRT_UNUSED(sequence);
+    _CRT_UNUSED(time);
+    ScreenOutputPresented(output, image);
+}
+
+static void
+__OnReleased(
+    _In_ gracht_client_t*                   client,
+    _In_ void*                              context,
+    _In_ const struct ctt_displayobjectref* image)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    ScreenOutputReleased(image);
+}
+
+static void
+__OnOutputChanged(
+    _In_ gracht_client_t*                  client,
+    _In_ void*                             context,
+    _In_ const uint32_t                    output,
+    _In_ const enum ctt_displayoutputstate state)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+    _CRT_UNUSED(state);
+    ScreenOutputChanged(output);
+}
+
+// The events of the device service: serial ports and displays that appear and
+// leave.
 static const struct sys_device_client_events g_deviceEvents = {
     .protocol_device = __OnProtocolDevice,
     .device_update   = __OnDeviceUpdate
@@ -149,6 +192,30 @@ static const struct ctt_serial_client_events g_serialEvents = {
     .transmit_ready = __OnTransmitReady
 };
 
+// The events of the display drivers. render_source_ready only comes to a session
+// that controls a display, so it has no handler.
+static const struct ctt_display_client_events g_displayEvents = {
+    .presented      = __OnPresented,
+    .released       = __OnReleased,
+    .output_changed = __OnOutputChanged
+};
+
+/**
+ * Flow:
+ * 1. Prepare the locks and states of the console and the screen output, so an
+ *    inhibit that comes before the framebuffer is mapped is kept, nothing is drawn
+ *    after it, and every event finds them ready.
+ * 2. Register the protocols, so the service answers calls even when there is
+ *    nothing to draw on, and gets the events of deviced, serial ports and
+ *    displays.
+ * 3. Start the serial output. It must not depend on the framebuffer, since
+ *    boards without one still have a serial port.
+ * 4. Map the boot framebuffer, and start the reader, which shows the whole kernel
+ *    log from the oldest message on, and then keeps up with new ones. Without a
+ *    boot framebuffer nothing is drawn, and the service goes on.
+ * 5. Start the screen output last. The boot framebuffer must be the first target
+ *    of the console, as an image of a display driver replaces it for good.
+ */
 void ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
@@ -157,14 +224,15 @@ void ServiceInitialize(
 
     // The console's lock must be ready before the first inhibit can arrive.
     ConsoleStartup();
+    ScreenOutputInitialize();
 
     result = gracht_server_register_protocol(startupOptions->Server, &sys_log_server_protocol);
     if (result != 0) {
         ERROR("syslogd: failed to register the syslog protocol: %i", result);
     }
 
-    // The event protocols must be registered before the serial output asks
-    // deviced for ports, or the events are dropped.
+    // The event protocols must be registered before the serial output and the
+    // screen output ask deviced for drivers, or the events are dropped.
     result = sys_device_client_register(GetGrachtClient(), &g_deviceEvents);
     if (result != 0) {
         ERROR("syslogd: failed to register the device protocol: %i", errno);
@@ -175,23 +243,21 @@ void ServiceInitialize(
         ERROR("syslogd: failed to register the serial protocol: %i", errno);
     }
 
+    result = ctt_display_client_register(GetGrachtClient(), &g_displayEvents);
+    if (result != 0) {
+        ERROR("syslogd: failed to register the display protocol: %i", errno);
+    }
+
     status = __StartSerialOutput();
     if (status != OS_EOK) {
         ERROR("syslogd: failed to start the serial output: %u", status);
     }
 
-    status = ConsoleInitialize();
-    if (status == OS_ENOTSUPPORTED) {
-        DEBUG("syslogd: no 16 or 32 bit boot framebuffer, the log is not drawn");
-        return;
-    } else if (status != OS_EOK) {
-        ERROR("syslogd: failed to set up the console: %u", status);
-        return;
-    }
+    __StartBootConsole();
 
-    status = __StartReader();
+    status = __StartScreenOutput();
     if (status != OS_EOK) {
-        ERROR("syslogd: failed to start the log reader: %u", status);
+        ERROR("syslogd: failed to start the screen output: %u", status);
     }
 }
 
@@ -210,14 +276,36 @@ void sys_log_report_progress_invocation(struct gracht_message* message, const ch
     _CRT_UNUSED(progress);
 }
 
+// Tells whether the caller may stop and start the drawing. The kernel captured the
+// capabilities of the caller with the message, so it cannot name one it does not
+// have. Only the driver of a display has a reason to, and its manifest names the
+// capability.
+static oserr_t
+__CheckInhibitCaller(
+    _In_ const struct gracht_message* message,
+    _In_ const char*                  name)
+{
+    if (!ServiceCallerHasCapabilities(
+            gracht_server_get_security_context(message),
+            CAPABILITY_CONSOLE_INHIBIT)) {
+        WARNING("syslogd: a caller without the console-inhibit capability is refused %s", name);
+        return OS_EPERMISSIONS;
+    }
+    return OS_EOK;
+}
+
 // The answer is sent only after ConsoleInhibit returned, which is after a
 // running draw ended. The caller may then use the screen.
 void sys_log_inhibit_invocation(struct gracht_message* message)
 {
-    int result;
+    oserr_t status;
+    int     result;
 
-    ConsoleInhibit();
-    result = sys_log_inhibit_response(message, OS_EOK);
+    status = __CheckInhibitCaller(message, "inhibit");
+    if (status == OS_EOK) {
+        ConsoleInhibit();
+    }
+    result = sys_log_inhibit_response(message, status);
     if (result != 0) {
         ERROR("syslogd: failed to answer an inhibit: %i", result);
     }
@@ -225,6 +313,9 @@ void sys_log_inhibit_invocation(struct gracht_message* message)
 
 void sys_log_uninhibit_invocation(struct gracht_message* message)
 {
-    _CRT_UNUSED(message);
+    // The call has no answer, so a refusal is only in the log.
+    if (__CheckInhibitCaller(message, "uninhibit") != OS_EOK) {
+        return;
+    }
     ConsoleUninhibit();
 }

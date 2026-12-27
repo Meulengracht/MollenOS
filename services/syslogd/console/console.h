@@ -15,12 +15,16 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Console
- * - Shows kernel log messages on the boot framebuffer. Messages are written
- *   to a text grid, and ConsoleDraw draws the rows that changed.
- * - Only the log reader job calls ConsoleShow* and ConsoleDraw. Inhibit and
- *   uninhibit come from protocol calls, which run as other jobs and maybe on
- *   another thread. A lock is held for each draw and for each change of the
- *   state, so an inhibit waits for a draw that is running.
+ * - Shows kernel log messages on the screen. Messages are written to a text
+ *   grid, and ConsoleDraw draws the rows that changed.
+ * - What the console draws on is its target: the boot framebuffer from
+ *   ConsoleInitialize on, or an image of a display driver (ConsoleSetTarget).
+ *   Without a target, messages are still written to the text grid.
+ * - Only the log reader job calls ConsoleUpdateTarget, ConsoleShow* and
+ *   ConsoleDraw. Inhibit and uninhibit come from protocol calls, and the target
+ *   changes with the events of a display driver. Both run as other jobs and
+ *   maybe on another thread. A lock is held for each draw and for each change of
+ *   the state or the target, so a change waits for a draw that is running.
  */
 
 #ifndef __SYSLOGD_CONSOLE_H__
@@ -28,6 +32,29 @@
 
 #include <os/osdefs.h>
 #include <os/types/syslog.h>
+#include <os/types/video.h>
+#include "fb.h"
+
+/**
+ * @brief What ConsoleUpdateTarget left in the text grid.
+ */
+enum ConsoleText {
+    // The grid still holds the text.
+    CONSOLE_TEXT_KEPT,
+    // The grid is a new and empty one. The caller must read the log again from
+    // its start.
+    CONSOLE_TEXT_EMPTY
+};
+
+/**
+ * @brief What a draw changed. Rows are the pixel rows that were written, and Pixels
+ * the target they were written to. Rows.Count is zero, and Pixels NULL, when nothing
+ * was drawn.
+ */
+typedef struct ConsoleChange {
+    const void*       Pixels;
+    FramebufferRows_t Rows;
+} ConsoleChange_t;
 
 /**
  * @brief Prepares the lock and the state of the console. Call it once at
@@ -47,6 +74,47 @@ ConsoleStartup(void);
  */
 __EXTERN oserr_t
 ConsoleInitialize(void);
+
+/**
+ * @brief Makes mapped pixels the target of the console, in place of the one it
+ * had. Every row is drawn on it, also when the console was inhibited: the
+ * pixels are on the screen now, so nothing else draws there. The boot
+ * framebuffer is never drawn on again after this call.
+ *
+ * The log reader job takes the target into use, see ConsoleUpdateTarget.
+ *
+ * @param video  Size and format of the pixels. FramebufferCheckMode must accept
+ *               it.
+ * @param pixels The mapped pixels. They must stay mapped until
+ *               ConsoleDropTarget returned for them.
+ */
+__EXTERN void
+ConsoleSetTarget(
+    _In_ const OSBootVideoDescriptor_t* video,
+    _In_ void*                          pixels);
+
+/**
+ * @brief Stops drawing on pixels for good. Returns after a draw that is running
+ * has ended, and the pixels may then be unmapped. Does nothing when the console
+ * draws on other pixels by now.
+ *
+ * @param pixels Pixels that were given to ConsoleSetTarget, or not yet.
+ */
+__EXTERN void
+ConsoleDropTarget(
+    _In_ const void* pixels);
+
+/**
+ * @brief Takes the target of the last ConsoleSetTarget into use, if there is a
+ * new one. A target with room for another number of columns or rows gets a new
+ * text grid. When there is no memory for it, the console has no target until the
+ * next ConsoleSetTarget.
+ *
+ * @return CONSOLE_TEXT_EMPTY when the text grid is a new one, otherwise
+ *         CONSOLE_TEXT_KEPT.
+ */
+__EXTERN enum ConsoleText
+ConsoleUpdateTarget(void);
 
 /**
  * @brief Writes one message to the console as a line in the format the kernel
@@ -71,17 +139,21 @@ ConsoleShowDropped(
 
 /**
  * @brief Draws the rows that changed since the last draw. Does nothing while
- * the console is inhibited. After an uninhibit it clears the screen and draws
- * every row.
+ * the console is inhibited or has no target. After an uninhibit, and on a new
+ * target, it clears the screen and draws every row.
+ *
+ * @return What was drawn. A target that needs more than the drawing gets that from
+ *         the caller, after this call has let go of the lock.
  */
-__EXTERN void
+__EXTERN ConsoleChange_t
 ConsoleDraw(void);
 
 /**
  * @brief Stops drawing, for example while another program shows something on
  * the screen. Messages are still written to the text grid. Returns after a
  * draw that is running has ended. No draw starts after that until
- * ConsoleUninhibit. The caller may block for the length of one draw.
+ * ConsoleUninhibit, or until the console gets a new target. The caller may block
+ * for the length of one draw.
  */
 __EXTERN void
 ConsoleInhibit(void);
