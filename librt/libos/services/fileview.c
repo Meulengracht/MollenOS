@@ -159,9 +159,15 @@ __TransferPrivateView(
     }
 
     // Fill through a separate local mapping so a read-only file view keeps
-    // its protection. The private backing is never included in a token.
-    status = SHMMap(&local, offset, length, write ? SHM_ACCESS_READ :
-                    SHM_ACCESS_READ | SHM_ACCESS_WRITE | SHM_ACCESS_COMMIT);
+    // its protection. The private backing is never included in a token. The commit
+    // flag attaches the pages of this range to the mapping, for a write to the file
+    // as well. Without it the first touch would attach the first pages of the view.
+    status = SHMMap(
+        &local,
+        offset,
+        length,
+        SHM_ACCESS_READ | SHM_ACCESS_COMMIT | (write ? 0 : SHM_ACCESS_WRITE)
+    );
     if (status != OS_EOK) {
         goto releaseLocal;
     }
@@ -243,6 +249,37 @@ releaseLocal:
     return status;
 }
 
+// A file view is created without memory. This gives the pages of a range their
+// memory, so that the file service can write into them. The memory is allocated by
+// mapping the range at another address of this process. The pages of the view itself
+// stay missing, so no thread can read them before they are filled.
+// The caller must destroy localOut when the range has been filled.
+static oserr_t
+__AllocateViewMemory(
+    _In_  struct __FileView* fileView,
+    _In_  size_t             offset,
+    _In_  size_t             length,
+    _Out_ OSHandle_t*        localOut)
+{
+    oserr_t status;
+
+    status = SHMAttach(fileView->SHM.ID, localOut);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = SHMMap(
+        localOut,
+        offset,
+        length,
+        SHM_ACCESS_READ | SHM_ACCESS_WRITE | SHM_ACCESS_COMMIT
+    );
+    if (status != OS_EOK) {
+        OSHandleDestroy(localOut);
+    }
+    return status;
+}
+
 static oserr_t
 __TransferView(
     _In_ struct __FileView* fileView,
@@ -251,6 +288,7 @@ __TransferView(
     _In_ bool               write)
 {
     UInteger64_t position;
+    OSHandle_t   local;
     size_t       bytes;
     oserr_t      status;
 
@@ -271,6 +309,16 @@ __TransferView(
         return __TransferPrivateView(fileView, offset, length, write);
     }
 
+    // The file service writes straight into the memory of the view, so the memory
+    // must be there before the transfer. A write to the file finds it in place, as
+    // only pages that have been touched are written.
+    if (!write) {
+        status = __AllocateViewMemory(fileView, offset, length, &local);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
     position.QuadPart = fileView->Offset + offset;
     
     status = OSTransferFileAt(
@@ -282,6 +330,9 @@ __TransferView(
         length,
         &bytes
     );
+    if (!write) {
+        OSHandleDestroy(&local);
+    }
     if (status == OS_EOK && write && bytes != length) {
         return OS_EINCOMPLETE;
     }
@@ -306,11 +357,18 @@ __FillData(
     }
 
     // Attach the populated backing pages to the original trap mapping.
-    return SHMCommit(
+    status = SHMCommit(
         &fileView->SHM,
         (vaddr_t)SHMBuffer(&fileView->SHM) + (size_t)offset,
         length
     );
+
+    // Two threads can touch a page for the first time at once. Both then come
+    // here, and the second one finds the page attached already.
+    if (status == OS_EEXISTS) {
+        return OS_EOK;
+    }
+    return status;
 }
 
 oserr_t
