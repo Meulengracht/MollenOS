@@ -101,7 +101,7 @@
 #define HID_REPORT_USAGE_R_X                0x33
 #define HID_REPORT_USAGE_R_Y                0x34
 #define HID_REPORT_USAGE_R_Z                0x35
-#define HID_REPORT_USAGE_WHEEL              0x36
+#define HID_REPORT_USAGE_WHEEL              0x38
 
 // Usage of a consumer control collection on the consumer page (0xC).
 #define HID_REPORT_USAGE_CONSUMER_CONTROL   0x1

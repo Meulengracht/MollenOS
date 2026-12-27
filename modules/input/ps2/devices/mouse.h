@@ -43,4 +43,9 @@
 #define PS2_MOUSE_4BTN                  0x10
 #define PS2_MOUSE_5BTN                  0x20
 
+// The wheel in the fourth byte of a mouse with five buttons: a signed value of
+// four bits. Its sign is the highest of them.
+#define PS2_MOUSE_WHEEL_MASK            0xF
+#define PS2_MOUSE_WHEEL_SIGN            0x8
+
 #endif //!_DRIVER_PS2_MOUSE_H_

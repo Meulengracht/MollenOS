@@ -21,12 +21,21 @@
 
 oserr_t
 OSFutex(
-        _In_ OSFutexParameters_t* parameters,
-        _In_ OSAsyncContext_t*    asyncContext)
+    _In_ OSFutexParameters_t* parameters,
+    _In_ OSAsyncContext_t*    asyncContext)
 {
     oserr_t oserr;
 
     if (FUTEX_FLAG_ACTION(parameters->Flags) == FUTEX_FLAG_WAIT) {
+        // Every wait starts with a clean context, as a caller can wait several
+        // times in one call. The result of an earlier wait would otherwise end
+        // this wait at once and leave its record behind in the kernel.
+        // A signal handler that waits uses the same context as the job it
+        // interrupted, and can wipe a result that was already delivered. The
+        // job then never wakes up. Such a handler is not supported.
+        if (asyncContext != NULL) {
+            OSAsyncContextInitialize(asyncContext);
+        }
         oserr = Syscall_FutexWait(asyncContext, parameters);
     } else {
         return Syscall_FutexWake(parameters);

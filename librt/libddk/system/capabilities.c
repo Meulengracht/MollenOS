@@ -47,6 +47,8 @@ static struct {
     { "power-control",           CAPABILITY_POWER_CONTROL },
     { "interrupt-host",          CAPABILITY_INTERRUPT_HOST },
     { "display-control",         CAPABILITY_DISPLAY_CONTROL },
+    { "display-console",         CAPABILITY_DISPLAY_CONSOLE },
+    { "console-inhibit",         CAPABILITY_CONSOLE_INHIBIT },
 };
 
 Capabilities_t

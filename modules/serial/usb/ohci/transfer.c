@@ -272,11 +272,16 @@ HCIEndpointReset(
 oserr_t
 HCIDeviceDetach(
     _In_ UsbManagerController_t* controller,
-    _In_ USBAddress_t*           address)
+    _In_ USBAddress_t*           address,
+    _In_ UsbManagerDetach_t*     detach)
 {
     _CRT_UNUSED(controller);
     _CRT_UNUSED(address);
-    return OS_EOK;
+    _CRT_UNUSED(detach);
+
+    // The transfers of the device are not ended here, so the caller must not
+    // take the detach for a proof that the controller has let go of them.
+    return OS_ENOTSUPPORTED;
 }
 
 oserr_t
@@ -928,9 +933,11 @@ HCITransferQueueIsochronous(
 oserr_t
 HCIPipeSlotLimit(
     _In_  UsbManagerController_t* controller,
+    _In_  const USBAddress_t*     address,
     _Out_ uint32_t*               slotLimitOut)
 {
     _CRT_UNUSED(controller);
+    _CRT_UNUSED(address);
     *slotLimitOut = 0;
     return OS_ENOTSUPPORTED;
 }

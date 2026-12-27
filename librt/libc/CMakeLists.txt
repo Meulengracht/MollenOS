@@ -5,7 +5,9 @@ enable_language (C)
 if (VALI_ARCH STREQUAL "i386" OR VALI_ARCH STREQUAL "amd64")
     enable_language(ASM_NASM)
     set(CMAKE_ASM_NASM_OBJECT_FORMAT ${NASM_DEFAULT_FORMAT})
-    set(KERNEL_REGISTER_FLAGS -mno-sse)
+    # libk is linked into the kernel, which must not use the x87 and vector registers.
+    # This flag forbids them to the compiler (see kernel/CMakeLists.txt).
+    set(KERNEL_REGISTER_FLAGS -mgeneral-regs-only)
 else ()
     set(CMAKE_ASM_COMPILER ${CMAKE_C_COMPILER})
     enable_language(ASM)

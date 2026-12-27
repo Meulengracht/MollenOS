@@ -42,8 +42,6 @@ extern gracht_server_t*
 __crt_get_module_server(void);
 extern int
 __crt_get_server_iod(void);
-extern void
-__crt_module_set_send_timeout(uint32_t milliseconds);
 
 static list_t            g_devices = LIST_INIT;
 static list_t            g_cleanupDevices = LIST_INIT;
@@ -119,6 +117,7 @@ VirtioNetWasClosed(
     return false;
 }
 
+DDK_IRQ_HANDLER
 irqstatus_t
 OnFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,
@@ -156,10 +155,6 @@ oserr_t
 OnLoad(void)
 {
     usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
-    
-    // Configure before registering clients: event delivery must never block
-    // queue completion processing on a full netd inbox indefinitely.
-    __crt_module_set_send_timeout(1);
     
     if (gracht_server_register_protocol(VirtioNetServer(), &ctt_driver_server_protocol) ||
         gracht_server_register_protocol(VirtioNetServer(), &ctt_netadapter_server_protocol)) {

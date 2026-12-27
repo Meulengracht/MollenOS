@@ -59,6 +59,7 @@ int bitScanForward(uint64_t bb) {
     return g_lsbTable[folded * 0x78291ACF >> 26];
 }
 
+DDK_IRQ_HANDLER
 irqstatus_t
 PS2MouseFastInterrupt(
         _In_ InterruptFunctionTable_t* InterruptTable,
@@ -126,18 +127,27 @@ static void __ParseCursorData(
         _In_ PS2Port_t*     port,
         _In_ const uint8_t* buffer)
 {
-    // Update relative x and y
+    // Update relative x and y. Each has 9 bits, with the sign in byte 0. The mouse
+    // sends a move up as positive. The event has it as negative, as for a USB
+    // mouse, so y is turned around.
     int16_t rel_x = (int16_t)(buffer[1] - ((buffer[0] << 4) & 0x100));
-    int16_t rel_y = (int16_t)(buffer[2] - ((buffer[0] << 3) & 0x100));
+    int16_t rel_y = (int16_t)(((buffer[0] << 3) & 0x100) - buffer[2]);
     int16_t rel_z = 0;
 
-    // Check extended data modes
+    // Check extended data modes. The mouse sends a turn of the wheel towards the
+    // user as positive. In the event positive is away from the user, as for a USB
+    // mouse, so the value is turned around in both modes.
     if (port->device_data.mouse.mode == 1) {
-        rel_z = (int16_t)(char)buffer[3];
+        // 8 bit signed value. The result has 16 bits, so -128 becomes 128.
+        rel_z = (int16_t)-(int8_t)buffer[3];
     }
     else if (port->device_data.mouse.mode == 2) {
-        // 4 bit signed value
-        rel_z = (int16_t)(char)(buffer[3] & 0xF);
+        // 4 bit signed value. The bits above it are the extra buttons.
+        int wheel = buffer[3] & PS2_MOUSE_WHEEL_MASK;
+        if (wheel & PS2_MOUSE_WHEEL_SIGN) {
+            wheel -= PS2_MOUSE_WHEEL_MASK + 1;
+        }
+        rel_z = (int16_t)-wheel;
     }
 
     if (rel_x || rel_y || rel_z) {

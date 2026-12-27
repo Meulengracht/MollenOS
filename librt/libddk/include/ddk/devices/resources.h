@@ -26,7 +26,7 @@
 
 _CODE_BEGIN
 
-#define DEVICE_MAX_REGISTERS 8
+#define DEVICE_MAX_REGISTERS 12
 
 /**
  * @brief Identifies the PCI device that a device sits directly below, as

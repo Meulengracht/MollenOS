@@ -537,6 +537,43 @@ streambuffer_write_packet_start(
     return bytes_allocated;
 }
 
+oserr_t
+streambuffer_wait_packet_room(
+        _In_ streambuffer_t*            stream,
+        _In_ size_t                     length,
+        _In_ streambuffer_rw_options_t* options)
+{
+    streambuffer_rw_options_t blocking_options = { 0 };
+    unsigned int              read_index;
+    unsigned int              write_index;
+
+    if (options == NULL) {
+        options = &blocking_options;
+    }
+
+    // streambuffer_write_packet_start refuses these packets for good, so there
+    // is no room to wait for. The capacity can be smaller than a packet header.
+    if ((stream->options & STREAMBUFFER_DISABLED) || STREAMBUFFER_IS_ENDED(stream)) {
+        return OS_EINVALPARAMS;
+    }
+    if (!length || stream->capacity < sizeof(sb_packethdr_t) ||
+        length > (stream->capacity - sizeof(sb_packethdr_t))) {
+        return OS_EINVALPARAMS;
+    }
+
+    // Read the read index first. If other writers and the reader move on between
+    // the two loads, the room can then only look too small, and the wait below
+    // sees that the read index changed. The other order could pair an old write
+    // index with a newer read index, and sleep on a ring that is empty.
+    read_index  = atomic_load(&stream->consumer_comitted_index);
+    write_index = atomic_load(&stream->producer_index);
+    if (bytes_writable(stream->capacity, read_index, write_index) >= length + sizeof(sb_packethdr_t)) {
+        return OS_EOK;
+    }
+    return __WaitForOtherSide(stream, &stream->producer_wait_word,
+        &stream->consumer_comitted_index, read_index, options);
+}
+
 void
 streambuffer_write_packet_data(
         _In_ void*                      buffer,

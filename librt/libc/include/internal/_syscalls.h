@@ -152,6 +152,7 @@ _CODE_END
 #define Syscall_FirmwareDmaQuery(Query, RouteOut) (oserr_t)syscall2(112, SCPARAM(Query), SCPARAM(RouteOut))
 #define Syscall_FirmwareSleepValuesSet(SleepState, SleepTypeA, SleepTypeB) (oserr_t)syscall3(113, SCPARAM(SleepState), SCPARAM(SleepTypeA), SCPARAM(SleepTypeB))
 #define Syscall_DmaCreateStorage(Context, Length, HandleOut) (oserr_t)syscall3(114, SCPARAM(Context), SCPARAM(Length), SCPARAM(HandleOut))
+#define Syscall_FirmwareMemoryQuery(Range, EntryOut) (oserr_t)syscall2(115, SCPARAM(Range), SCPARAM(EntryOut))
 // END GENERATED SYSCALL WRAPPERS
 
 #endif //!__INTERNAL_CRT_SYSCALLS__

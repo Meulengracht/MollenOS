@@ -13,6 +13,9 @@ driver:
     - brcm,bcm2712-hdmi0
 
   # Map display register blocks and install the Pixel Valve frame interrupt.
+  # console-inhibit lets the module stop the system log from drawing on the
+  # firmware's framebuffer before it takes the display.
   capabilities:
     - deviceio-access
     - interrupt-control
+    - console-inhibit

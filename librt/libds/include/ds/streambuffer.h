@@ -169,6 +169,10 @@ streambuffer_stream_out(
  * @brief Starts writing a packet. Without STREAMBUFFER_NO_BLOCK the call waits
  * for room for the whole packet, or until options->deadline passes when a
  * deadline is given. options may be null (see streambuffer_rw_options_t).
+ *
+ * Kernel code must not pass an async context. A kernel wait with one returns
+ * before there is room, and this call cannot report that. Use
+ * STREAMBUFFER_NO_BLOCK and streambuffer_wait_packet_room there.
  * @return The payload length of the packet, or 0 when it was not started: the
  *         ring is disabled or ended, the length does not fit,
  *         STREAMBUFFER_NO_BLOCK was given, or the deadline passed.
@@ -179,6 +183,30 @@ streambuffer_write_packet_start(
         _In_ size_t                     length,
         _In_ streambuffer_rw_options_t* options,
         _In_ streambuffer_packet_ctx_t* packetCtx));
+
+/**
+ * @brief Waits once until a reader makes room in a ring that has no room for a
+ * packet. Takes nothing from the ring, so another writer can use the room first.
+ * Call streambuffer_write_packet_start again after the wait, and wait again
+ * when there is still no room.
+ *
+ * @param stream  The ring to wait on.
+ * @param length  Payload length of the packet.
+ * @param options The deadline and the async context of the wait. The flags are
+ *                not used. May be null (see streambuffer_rw_options_t).
+ * @return OS_EOK when the caller must try again: there is room, the ring
+ *         changed, or the wait was woken. OS_EINVALPARAMS when the ring never
+ *         takes this packet: it is disabled or ended, or the length does not
+ *         fit. Otherwise the result of the wait, for example OS_ETIMEOUT, or
+ *         OS_EINTERRUPTED when the ring changed right before the sleep. In the
+ *         kernel a wait with an async context returns OS_EFORKED at once, and
+ *         the result of the wait arrives in that context.
+ */
+DSDECL(oserr_t,
+streambuffer_wait_packet_room(
+        _In_ streambuffer_t*            stream,
+        _In_ size_t                     length,
+        _In_ streambuffer_rw_options_t* options));
 
 DSDECL(void,
 streambuffer_write_packet_data(

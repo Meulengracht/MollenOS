@@ -141,8 +141,9 @@ Pl011ServiceNotify(
         return;
     }
 
-    // A send fails when the client has gone away. It is then removed, and
-    // the subscriber moved into its place is sent to in the same pass.
+    // A send fails when the client has gone away, or when too many messages
+    // wait for a client that does not read. It is then removed, and the
+    // subscriber moved into its place is sent to in the same pass.
     while (i < port->SubscriberCount) {
         gracht_conn_t client = port->Subscribers[i];
         const char*   event = NULL;
@@ -157,9 +158,9 @@ Pl011ServiceNotify(
             result = ctt_serial_event_transmit_ready_single(__crt_get_module_server(), client, port->DeviceId);
         }
 
-        // errno tells why, for example ENOENT when gracht no longer knows
-        // the client, or a timeout when the client did not take the message
-        // within the link's send timeout.
+        // errno tells why: for example ENOENT when gracht no longer knows
+        // the client, ECANCELED when its program has ended, or ENOBUFS when
+        // too many messages wait for it.
         if (result != 0) {
             WARNING("PL011 %u: sending %s to client %i failed (%i, errno %i), removing the subscriber",
                 port->DeviceId, event, (int)client, result, errno);

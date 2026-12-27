@@ -138,7 +138,7 @@ int ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, cons
     }
 
     // The kernel only needs the ID of the sender and takes its own references. The
-    // use is given back before the wait for room in the receiver's context.
+    // use is given back before the send, which waits for room when it has a deadline.
     osHandle = handle->OSHandle;
     stdio_handle_release(handle);
 

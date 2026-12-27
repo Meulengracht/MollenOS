@@ -30,6 +30,7 @@
 #include "../common/manager.h"
 #include "uhci.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 OnFastInterrupt(
         _In_ InterruptFunctionTable_t* InterruptTable,

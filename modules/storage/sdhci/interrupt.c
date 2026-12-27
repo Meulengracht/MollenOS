@@ -46,6 +46,7 @@
 // leaves them in Pending, and only their own take functions remove them.
 #define __WATCH_BITS (SDHCI_INT_CARD_DETECT | SDHCI_INT_RETUNING)
 
+DDK_IRQ_HANDLER
 irqstatus_t
 SDHCIFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,

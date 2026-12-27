@@ -28,7 +28,6 @@
 
 extern gracht_server_t* __crt_get_module_server(void);
 extern int __crt_get_server_iod(void);
-extern void __crt_module_set_send_timeout(uint32_t milliseconds);
 static list_t g_devices = LIST_INIT;
 static struct usched_mtx g_lock;
 
@@ -126,10 +125,6 @@ oserr_t
 EthernetServiceInitialize(void)
 {
     usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
-
-    // Event sends run with the adapter lock held. Limit each send to 1 ms so
-    // a client that stops reading cannot block hardware polling indefinitely.
-    __crt_module_set_send_timeout(1);
     if (gracht_server_register_protocol(
         EthernetServer(),
         &ctt_netadapter_server_protocol

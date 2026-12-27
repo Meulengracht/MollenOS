@@ -186,8 +186,10 @@ __DetachTransfer(
 oserr_t
 HCIDeviceDetach(
     _In_ UsbManagerController_t* controller,
-    _In_ USBAddress_t*           address)
+    _In_ USBAddress_t*           address,
+    _In_ UsbManagerDetach_t*     detach)
 {
+    _CRT_UNUSED(detach);
     if (controller == NULL || address == NULL) {
         return OS_EINVALPARAMS;
     }
@@ -203,9 +205,11 @@ HCIDeviceDetach(
     );
 
     // Cleanup must wait for the controller to halt or acknowledge the
-    // async-advance doorbell before freeing linked descriptors.
+    // async-advance doorbell before freeing linked descriptors. That can come
+    // later, and nothing here waits for it, so the caller must not take the
+    // detach for a proof that the controller has let go of the transfers.
     UsbManagerProcessTransfers(controller);
-    return OS_EOK;
+    return OS_ENOTSUPPORTED;
 }
 
 oserr_t
@@ -1065,9 +1069,11 @@ HCITransferQueueIsochronous(
 oserr_t
 HCIPipeSlotLimit(
     _In_  UsbManagerController_t* controller,
+    _In_  const USBAddress_t*     address,
     _Out_ uint32_t*               slotLimitOut)
 {
     _CRT_UNUSED(controller);
+    _CRT_UNUSED(address);
     *slotLimitOut = 0;
     return OS_ENOTSUPPORTED;
 }

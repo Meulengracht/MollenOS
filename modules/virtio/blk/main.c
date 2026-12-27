@@ -49,6 +49,7 @@ static struct usched_mtx g_lock;
 static uuid_t g_cleanupJob;
 static uuid_t g_nextDeviceId = 1;
 
+DDK_IRQ_HANDLER
 irqstatus_t
 OnFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,

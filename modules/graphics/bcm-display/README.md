@@ -27,8 +27,8 @@ Bring-up waits until all three arrive. It maps and probes only the scaler first,
 
 1. `DevicePrepare` on the three nodes, their resources, the scaler window and the scaler probe.
 2. The pixel valve and HDMI0 windows, `DMAOpen`, the choice of scanout memory, `DeviceStart` on the scaler node, and the reservation of the pixel valve interrupt line (handler and resources installed, delivery still off).
-3. `sys_log.inhibit`. A failed inhibit ends the bring-up, and the firmware keeps the display.
-4. `DeviceDisplayStopFirmware`. A failed request only logs a warning, as Linux does. From here on `syslogd` stays inhibited for the rest of the boot, also when the module stops.
+3. `sys_log.inhibit`. A failed inhibit ends the bring-up, and the firmware keeps the display. syslogd answers `OS_EPERMISSIONS` to a caller without the capability `console-inhibit`, which the manifest of this module names.
+4. `DeviceDisplayStopFirmware`. A failed request only logs a warning, as Linux does. From here on `syslogd` never draws on the framebuffer of the firmware again, also when the module stops. It draws the log on an image of this module instead, once the module has put its console image on the screen (`docs/display-console-design.md`).
 5. Delivery of the frame interrupt, the two hot plug lines of HDMI0 (see "Watching for a monitor" below), `DisableBootPipeline` and `InitScaler`.
 
 Steps 1 and 2 can fail but write no display register, so they all run before the inhibit and the firmware stop. A failure after step 4 logs one ERROR line saying that the display was taken from the firmware, the bring-up failed, and the screen stays dark.
@@ -102,7 +102,7 @@ A line that ends with `the state changed without an interrupt` is a change that 
 `storage.c` checks `DMAContextGetFlags` after opening the HVS DMA context:
 
 - On Pi 5 (`iommu4`), `DMA_CONTEXT_TRANSLATED` is set. Images come from `DMACreateStorage` and `DMAMapSHMPersistent` with a single contiguous IOVA segment and `DMAToDevice` direction. Active display list slots track `DMABeginUse` and `DMAEndUse` in fixed-address `SlotUses[2]` tokens.
-- On Pi 4 (direct DMA), `DMA_CONTEXT_TRANSLATED` is clear. Images come from `DMAAllocate` with `Contiguous = true` inside the device pool, which is 176 MiB on a Pi 4 (48 MiB when no free region holds that).
+- On Pi 4 (direct DMA), `DMA_CONTEXT_TRANSLATED` is clear. Images come from `DMAAllocate` with `Contiguous = true` inside the device pool, which is 184 MiB on a Pi 4 (48 MiB when no free region holds that).
 
 An image can have up to 32 MiB (`BCM_DISPLAY_MAX_IMAGE_BYTES`). A 3840x2160 image has 33177600 bytes. A pool of 48 MiB holds one such image and has no room for a second.
 

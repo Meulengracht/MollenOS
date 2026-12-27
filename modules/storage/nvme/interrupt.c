@@ -47,6 +47,7 @@ extern gracht_server_t* __crt_get_module_server(void);
 
 // Runs in the kernel's interrupt context. Only the resource table may be
 // used: no driver globals, no string literals, no library calls.
+DDK_IRQ_HANDLER
 irqstatus_t
 NvmeInterruptHandler(
     _In_ InterruptFunctionTable_t* interruptTable,

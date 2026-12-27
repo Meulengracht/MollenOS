@@ -29,6 +29,7 @@
 
 #include "rp1-gem.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 Rp1GemFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,

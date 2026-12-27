@@ -458,8 +458,9 @@ __UpdateTransaction(
     AhciTransaction_t*   transaction;
     size_t               bytesTransferred;
 
-    // Earlier completion callbacks can yield and allow a slot to be reused.
-    // Recheck this slot instead of trusting the interrupt's original bit mask.
+    // The completion of an earlier command can queue a new one, so a slot may be
+    // in use again. Recheck this slot instead of trusting the interrupt's
+    // original bit mask.
     if ((READ_VOLATILE(port->Registers->CI) | READ_VOLATILE(port->Registers->SACT)) & (1U << portSlot)) {
         return;
     }

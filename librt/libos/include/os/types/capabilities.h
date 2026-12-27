@@ -55,7 +55,17 @@ typedef enum Capabilities {
     // Grant the capability to open a control session on a display module,
     // which changes what the screens show. A display module checks it when
     // a client opens such a session. The kernel does not check it.
-    CAPABILITY_DISPLAY_CONTROL           = 0x00000800U
+    CAPABILITY_DISPLAY_CONTROL           = 0x00000800U,
+    // Grant the capability to open the console session of a display module,
+    // whose picture is on the screen while no control session shows one. It
+    // gives no control of the screen. A display module checks it when a
+    // client opens such a session. The kernel does not check it.
+    CAPABILITY_DISPLAY_CONSOLE           = 0x00001000U,
+    // Grant the capability to stop the system log from drawing on the screen,
+    // and to let it draw again (inhibit and uninhibit of the syslog contract).
+    // The syslog service checks it for each of the two calls. The kernel does
+    // not check it.
+    CAPABILITY_CONSOLE_INHIBIT           = 0x00002000U
 } Capabilities_t;
 
 // All defined capability bits. Unknown bits must not become latent privileges.
@@ -63,6 +73,6 @@ typedef enum Capabilities {
     CAPABILITY_RAMDISK_ACCESS | CAPABILITY_DEVICEIO_MANAGEMENT | \
     CAPABILITY_INTERRUPT_HOST | CAPABILITY_MEMORYSPACE_MANAGEMENT | \
     CAPABILITY_SYSLOG_READ | CAPABILITY_BOOT_VIDEO | CAPABILITY_POWER_CONTROL | \
-    CAPABILITY_DISPLAY_CONTROL)
+    CAPABILITY_DISPLAY_CONTROL | CAPABILITY_DISPLAY_CONSOLE | CAPABILITY_CONSOLE_INHIBIT)
 
 #endif //!__OS_TYPES_CAPABILITIES_H__

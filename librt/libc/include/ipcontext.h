@@ -28,11 +28,14 @@ ipcontext(unsigned int len, IPCAddress_t* addr));
 
 /**
  * @brief Sends one IPC message from an IPC stream to the given address.
- * @param deadline Optional TIME_MONOTONIC time at which a blocking send stops
- *                 waiting for room. NULL waits until there is room.
+ * @param deadline Optional TIME_MONOTONIC time at which the send stops waiting for
+ *                 room. NULL never waits, and a time that has already passed does
+ *                 not either. The message is then sent only if there is room for it.
  * @return 0 if the message was sent. Otherwise -1 with errno set: EBADF when
  *         iod is not open, ENOTSOCK when iod is open but is not an IPC context,
- *         or the errno of the failed send.
+ *         EBUSY when the receiver has no room and there is no deadline, ETIME when
+ *         the deadline passed before there was room, or the errno of the failed
+ *         send, such as ECANCELED when the receiver is gone.
  */
 CRTDECL(int,
 ipsend(int iod, IPCAddress_t* addr, const void* data, unsigned int len, const struct timespec* deadline));

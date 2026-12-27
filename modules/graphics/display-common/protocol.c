@@ -19,6 +19,7 @@
  *   events and handling disconnects.
  */
 
+#include <errno.h>
 #include <os/syslog.h>
 #include <string.h>
 #include "protocol_private.h"
@@ -226,8 +227,10 @@ DisplayProtocolAttach(
     if (authenticate == NULL || lock == NULL) {
         return OS_EINVALPARAMS;
     }
+
+    // An earlier detach leaves the contract registered.
     result = gracht_server_register_protocol(server, &ctt_display_server_protocol);
-    if (result != 0) {
+    if (result != 0 && errno != EEXIST) {
         ERROR("display: registering the display contract failed: %i", result);
         return OS_EUNKNOWN;
     }
@@ -245,7 +248,10 @@ DisplayProtocolDetach(
     if (g_binding.Server == NULL || g_binding.Server != server) {
         return OS_ENOENT;
     }
-    gracht_server_unregister_protocol(server, &ctt_display_server_protocol);
+
+    // The contract stays registered. Gracht logs an error for a message of a contract that
+    // it does not know, and sends the client one that the client logs too. syslogd draws
+    // lines while the system shuts down, so its update_rows arrives after this.
     memset(&g_binding, 0, sizeof(g_binding));
     return OS_EOK;
 }
@@ -286,7 +292,10 @@ __CheckRequest(
     struct DisplayCaller caller = { 0 };
     oserr_t              status;
 
-    if (g_binding.Server == NULL || g_binding.Server != message->server) {
+    if (g_binding.Server == NULL) {
+        return OS_ENOENT;
+    }
+    if (g_binding.Server != message->server) {
         return OS_EPERMISSIONS;
     }
     status = g_binding.Authenticate(message, &caller);
@@ -310,7 +319,7 @@ DisplayRequestBegin(
     oserr_t            status;
 
     if (lock == NULL) {
-        return OS_EPERMISSIONS;
+        return OS_ENOENT;
     }
 
     // The checks come after the wait for the lock. A detach that ran meanwhile

@@ -86,6 +86,7 @@ __ProcessEventRing(
     }
 }
 
+DDK_IRQ_HANDLER
 irqstatus_t
 OnFastInterrupt(
         _In_ InterruptFunctionTable_t* InterruptTable,
@@ -145,6 +146,7 @@ ProcessInterrupt:
         if (controller->State == XHCI_CONTROLLER_RUNNING) {
             controller->State = XHCI_CONTROLLER_STOPPING;
         }
+        XhciDevicesFailDetaches(controller);
         if (XhciHalt(controller) == OS_EOK) {
             controller->State = XHCI_CONTROLLER_HALTED;
             UsbManagerClearTransfers(&controller->Base);

@@ -72,8 +72,8 @@ OSSystemQuery(
  * CACHE_INSTRUCTION before it runs the code. Otherwise the CPU may run what the
  * memory held before. The whole range must be mapped memory of the calling
  * process that is in use: a page that was reserved but never touched makes the
- * call fail. The range must also lie inside one allocation. Nothing is flushed
- * when the call fails.
+ * call fail. The range can cover several mappings that lie next to each other.
+ * Nothing is flushed when the call fails.
  *
  * @param Cache Cache class to flush, such as CACHE_INSTRUCTION or CACHE_MEMORY.
  * @param Start Start address of the range to flush.

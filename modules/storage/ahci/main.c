@@ -79,8 +79,8 @@ __CleanupWorker(
                 continue;
             }
             
-            // Completion can yield during IPC. Keep the port table allocated
-            // until this pass finishes.
+            // Keep the port table allocated until this pass finishes. The answers
+            // it sends do not switch jobs, but the pass does not depend on that.
             controller->Cleaning++;
             
             for (int i = 0; i < AHCI_MAX_PORTS; i++) {
@@ -130,6 +130,7 @@ AhciControllerRemove(
     list_remove(&controllers, &controller->header);
 }
 
+DDK_IRQ_HANDLER
 irqstatus_t
 OnFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,
@@ -173,8 +174,9 @@ OnInterrupt(
         return;
     }
 
-    // Device removal and completion callbacks can send IPC. Count the entire
-    // handler so teardown cannot free its controller or ports while it yields.
+    // Device removal and completion callbacks can send IPC. A send does not
+    // switch jobs, but the entire handler is counted, so teardown can never free
+    // its controller or ports while it runs.
     controller->Cleaning++;
 
 handler_loop:

@@ -518,7 +518,11 @@ HIDDeviceRecoverStall(
     if (hidDevice->RunState != HID_DEVICE_READY) {
         return;
     }
-    if (oserr != OS_EOK) {
+    if (oserr == OS_EINPROGRESS) {
+        // The endpoint is not halted on the controller and its transfer is
+        // pending, so there is nothing left to recover. An earlier reset did it.
+        return;
+    } else if (oserr != OS_EOK) {
         ERROR("HID %u: resetting the interrupt endpoint failed: %u", hidDevice->Base->Base.Id, oserr);
         return;
     }

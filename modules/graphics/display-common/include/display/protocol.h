@@ -71,9 +71,10 @@ DisplayProtocolAttach(
     _In_ struct usched_mtx*     lock);
 
 /**
- * @brief Unregisters the contract. Call it before destroying the service, with
- * the lock of DisplayProtocolAttach held. A request that waits for the lock is
- * then refused with OS_EPERMISSIONS.
+ * @brief Ends the requests of the contract. Call it before destroying the service,
+ * with the lock of DisplayProtocolAttach held. A request that waits for the lock, or
+ * that comes later, is refused with OS_ENOENT. The contract stays registered on the
+ * server, so that such a request is no error in the log.
  * @return OS_EOK, or OS_ENOENT for a server that is not the attached one.
  */
 __EXTERN oserr_t

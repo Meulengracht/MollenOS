@@ -22,25 +22,56 @@
 bits 64
 segment .text
 
+; The size of the area that FXSAVE writes
+%define FXSAVE_SIZE     512
+
+; The space a function may use above its return address in the ms abi
+%define HOME_SPACE      32
+
+; The MXCSR value of a new thread: round to nearest, hide every SSE error
+%define MXCSR_DEFAULT   0x1F80
+
+; Offsets from the stack pointer once the general registers have been popped.
+; They must match Context_t in os/context.h
+%define CONTEXT_RFLAGS  32
+%define CONTEXT_USERRSP 40
+
 global __signalentry
 extern StdInvokeSignal
 
-; void __signalentry(context_t* context (rcx), int signal (rdx), void* argument (r8), reg_t flags (r9))
-; Fixup stack and call directly into the signal handler
+; void __signalentry(context_t* context (rcx), size_t flags (rdx), void* argument0 (r8), void* argument1 (r9))
+; The kernel starts a signal handler here, between two instructions of a thread.
+; The stack pointer is equal to rcx. The context holds the general registers and
+; the cpu flags of the interrupted code. The x87 and SSE registers are not in it.
+; They still hold the values of the interrupted code here, so they must be saved
+; before any C code runs. All of them, as the interrupted code expected no call.
+; When the handler does not return, the saved registers are left on the stack.
 __signalentry:
-    ; Prepare stack alignment
-    mov rbx, 0x28 ; rbx register is non-volatile, so we use this for calculation
-    mov rax, rsp
-    and rax, 0xF
-    jnz .skip_padding
-    add rbx, 0x08
-    
-    .skip_padding:
-    	sub rsp, rbx
-    	call StdInvokeSignal ; (context_t*, size_t, void*, void*)
-    	add rsp, rbx
-	
-    ; Restore initial state and switch the handler stack to next one stored
+    ; Keep the address of the context in a register that a function preserves
+    mov rbx, rsp
+
+    ; FXSAVE writes the x87 registers, the xmm registers and their control values
+    ; to memory. The address must be a multiple of 16
+    sub rsp, FXSAVE_SIZE
+    and rsp, -16
+    fxsave64 [rsp]
+
+    ; Start the handler with the normal control values. FNINIT sets the x87 control
+    ; word to 0x37F. The direction flag must be clear for C code
+    sub rsp, HOME_SPACE
+    fninit
+    mov dword [rsp], MXCSR_DEFAULT
+    ldmxcsr [rsp]
+    cld
+
+    ; The stack is aligned to 16 bytes here, and the arguments are still in place
+    call StdInvokeSignal ; (context_t*, size_t, void*, void*)
+
+    ; Load everything FXSAVE has stored
+    fxrstor64 [rsp + HOME_SPACE]
+    mov rsp, rbx
+
+    ; Restore the general registers from the context
     pop rdi
     pop rsi
     pop rbp
@@ -59,6 +90,11 @@ __signalentry:
     pop r14
     pop r15
     
-    ; get the user-rsp from the stack, it will be offset 5
-    mov rsp, [rsp + (5 * 8)]
+    ; Restore the cpu flags. Only instructions that leave them alone may follow
+    push qword [rsp + CONTEXT_RFLAGS]
+    popfq
+
+    ; Switch to the stack of the interrupted code. The kernel has pushed the
+    ; address of the next instruction there, so ret continues with it
+    mov rsp, [rsp + CONTEXT_USERRSP]
     ret

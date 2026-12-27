@@ -22,6 +22,8 @@
  * - The list of the console is a list like any other. It belongs to the console
  *   session and shows an image of that session, so presented and released reach
  *   that session as they reach every other one (state.c and image.c).
+ * - The rows that the console session changed in its shown image, for a backend
+ *   that copies images to the screen.
  */
 
 #include <os/syslog.h>
@@ -192,4 +194,67 @@ DisplayConsoleForgetImage(
             console->State = DisplayConsoleNone;
         }
     }
+}
+
+/**
+ * @brief Tells whether an output has the image on the screen. The list that the
+ * hardware took last is the oldest one of the output. A later list that shows the
+ * image is not on the screen yet.
+ */
+static bool
+__IsOnScreen(
+    _In_ const struct DisplayOutputSlot* output,
+    _In_ const struct DisplayImageSlot*  image)
+{
+    return output->ListCount != 0 && output->Lists[0].State == DisplayListActive &&
+           output->Lists[0].Image == image;
+}
+
+oserr_t
+DisplayImageUpdateRows(
+    _In_ struct DisplayService*          service,
+    _In_ const struct DisplayCaller*     caller,
+    _In_ const struct DisplaySessionRef* sessionRef,
+    _In_ const struct DisplayObjectRef*  imageRef,
+    _In_ uint32_t                        firstRow,
+    _In_ uint32_t                        rowCount)
+{
+    const struct DisplayBackendOps* ops = service->Backend.Ops;
+    struct DisplaySessionSlot*      session;
+    struct DisplayImageSlot*        image;
+    oserr_t                         status;
+    uint32_t                        shownOn = 0;
+    uint32_t                        i;
+
+    // The scaler of such a backend reads the image itself, so its screen has the
+    // rows already.
+    if (ops->UpdateRows == NULL) {
+        return OS_EOK;
+    }
+
+    status = DisplayFindImageSession(service, caller, sessionRef, &session);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (session->Access != DisplaySessionConsole) {
+        return OS_EPERMISSIONS;
+    }
+    status = DisplayFindImage(service, session, imageRef, &image);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The height is compared by subtraction, which cannot wrap.
+    if (rowCount == 0 || rowCount > image->Description.Height ||
+        firstRow > image->Description.Height - rowCount) {
+        return OS_EINVALPARAMS;
+    }
+
+    for (i = 0; i < service->Info.OutputCount; i++) {
+        if (__IsOnScreen(&service->Outputs[i], image)) {
+            ops->UpdateRows(service->Backend.Device, i, firstRow, rowCount);
+            shownOn++;
+        }
+    }
+    return shownOn != 0 ? OS_EOK : OS_ENOENT;
 }

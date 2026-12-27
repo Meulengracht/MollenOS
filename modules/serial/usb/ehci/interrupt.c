@@ -28,6 +28,7 @@
 #include "../common/manager.h"
 #include "ehci.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 OnFastInterrupt(
         _In_ InterruptFunctionTable_t* InterruptTable,

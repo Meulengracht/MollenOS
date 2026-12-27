@@ -79,8 +79,20 @@ void dsfree(void* pointer)
 oserr_t dswait(OSFutexParameters_t* params, OSAsyncContext_t* asyncContext)
 {
 #ifdef __LIBDS_KERNEL_BUILD
+    // A caller with an async context gets a wait record and OS_EFORKED at once.
+    // FutexWait would fork the calling thread instead. The new thread would then
+    // go on with pointers into the stack of a thread that has returned. A record
+    // has no deadline. The scheduler in userspace ends the wait when it passes.
+    if (asyncContext != NULL) {
+        return FutexWaitAsync(
+            asyncContext,
+            params->Futex0,
+            params->Expected0,
+            params->Flags & FUTEX_FLAG_PRIVATE
+        );
+    }
     return FutexWait(
-        asyncContext,
+        NULL,
         params->Futex0,
         params->Expected0,
         params->Flags,

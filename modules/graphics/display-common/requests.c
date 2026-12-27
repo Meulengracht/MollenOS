@@ -21,6 +21,7 @@
  *   answer carries zero outputs.
  * - A failed answer is logged. It undoes nothing: a repeated request finds
  *   the result again, as display.gr describes for each call.
+ * - update_rows has no answer, so a refusal is only in the log.
  */
 
 #include <os/convert/grants.h>
@@ -452,4 +453,45 @@ ctt_display_present_rendered_invocation(
         DisplayRequestEnd(&request);
     }
     __CheckAnswer("present_rendered", ctt_display_present_rendered_response(message, status));
+}
+
+/**
+ * @brief Logs a refused update_rows. The console session of syslogd draws every
+ * new log line and then sends the next update_rows. A line for each refusal would
+ * never end, so there is at most one line in the life of the module.
+ */
+static void
+__LogRefusedRows(
+    _In_ oserr_t status)
+{
+    // The image left the screen or its session ended while the call was on its
+    // way. That is the normal end of a drawing client and worth no line.
+    if (status == OS_ENOENT || status == OS_EBUSY) {
+        TRACE("display: update_rows came for an image that is not on the screen: %u", status);
+        return;
+    }
+    WARNING_ONCE(display_update_rows, "display: update_rows is refused: %u, later refusals are not logged", status);
+}
+
+void
+ctt_display_update_rows_invocation(
+    _In_ struct gracht_message*              message,
+    _In_ const struct ctt_displaysessionref* sessionRef,
+    _In_ const struct ctt_displayobjectref*  imageRef,
+    _In_ const uint32_t                      firstRow,
+    _In_ const uint32_t                      rowCount)
+{
+    struct DisplayRequest    request;
+    struct DisplaySessionRef session = __DisplaySessionFromWire(sessionRef);
+    struct DisplayObjectRef  image = __DisplayObjectFromWire(imageRef);
+    oserr_t                  status;
+
+    status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        status = DisplayImageUpdateRows(request.Service, &request.Caller, &session, &image, firstRow, rowCount);
+        DisplayRequestEnd(&request);
+    }
+    if (status != OS_EOK) {
+        __LogRefusedRows(status);
+    }
 }

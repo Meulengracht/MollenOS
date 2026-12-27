@@ -38,9 +38,9 @@ struct DisplayService;
  * @param info Identity and limits. Limits must be within DISPLAY_MAX_*,
  *             Formats must name known formats only, StrideAlignment and
  *             MaxImageBytes must not be zero, Features must be zero.
- * @param backend Backend calls with every member of Ops set. RenderSources
- *                is NULL, or has every member set. They must stay valid
- *                until DisplayServiceDestroy succeeded.
+ * @param backend Backend calls with every member of Ops set. Only UpdateRows
+ *                may be NULL. RenderSources is NULL, or has every member set.
+ *                They must stay valid until DisplayServiceDestroy succeeded.
  * @param control The checks for control sessions and the console session, with
  *                Check and CheckConsole set.
  * @param handles The session handle calls, with Create and Revoke set. Every
@@ -243,6 +243,28 @@ DisplayImagePresent(
     _In_ uint32_t                        output,
     _In_ const struct DisplayObjectRef*  image,
     _In_ uint64_t                        requestId);
+
+/**
+ * @brief Tells the backend which rows of a shown image the console session
+ * changed (update_rows in display.gr). Does nothing for a backend without
+ * UpdateRows.
+ *
+ * @param firstRow The first changed row. Row 0 is the top one.
+ * @param rowCount The number of changed rows. Not zero.
+ * @return OS_EOK, also when the backend has no UpdateRows. An error of
+ *         DisplayFindImageSession, OS_EPERMISSIONS for any session but the
+ *         console session, OS_EINVALPARAMS for rows outside the image, or
+ *         OS_ENOENT for an image that the session does not hold or that no
+ *         output shows. The backend gets nothing after an error.
+ */
+__EXTERN oserr_t
+DisplayImageUpdateRows(
+    _In_ struct DisplayService*          service,
+    _In_ const struct DisplayCaller*     caller,
+    _In_ const struct DisplaySessionRef* session,
+    _In_ const struct DisplayObjectRef*  image,
+    _In_ uint32_t                        firstRow,
+    _In_ uint32_t                        rowCount);
 
 /**
  * @brief Starts the attach of a render source for an image

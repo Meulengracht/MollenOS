@@ -37,6 +37,7 @@ extern gracht_server_t* __crt_get_module_server(void);
 
 #define IS_SWITCH(keyCode) ((keyCode) == VK_CAPSLOCK || (keyCode) == VK_SCROLL || (keyCode) == VK_NUMLOCK)
 
+DDK_IRQ_HANDLER
 irqstatus_t
 PS2KeyboardFastInterrupt(
         _In_ InterruptFunctionTable_t* interruptTable,

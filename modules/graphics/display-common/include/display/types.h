@@ -44,6 +44,12 @@
 // (struct DisplayRenderSourceOps).
 #define DISPLAY_FEATURE_RENDER_WAIT (1ULL << 0)
 
+// Bit 1 of DisplayDeviceInfo.Features: the device shows a copy of an image, and
+// the console session names the rows it changes in a shown image (update_rows).
+// display-common sets it when the backend has the call UpdateRows
+// (struct DisplayBackendOps).
+#define DISPLAY_FEATURE_UPDATE_ROWS (1ULL << 1)
+
 // How long a held present waits for rendering, in nanoseconds (Q3 of the
 // render wait design). The time counts from the first
 // DisplayServiceRenderProgress that sees the present. Vali's V3D backend needs
@@ -78,7 +84,8 @@
 enum DisplayBackendKind {
     DisplayBackendTest = 1,
     DisplayBackendBcm2711,
-    DisplayBackendBcm2712
+    DisplayBackendBcm2712,
+    DisplayBackendFirmware
 };
 
 enum DisplayObjectType {
@@ -147,7 +154,7 @@ struct DisplayObjectRef {
  * for each service the module creates in one boot.
  * Features: Zero in the info a module passes to DisplayServiceCreate.
  *           display-common sets the bits from the backend it was given
- *           (DISPLAY_FEATURE_RENDER_WAIT).
+ *           (DISPLAY_FEATURE_RENDER_WAIT and DISPLAY_FEATURE_UPDATE_ROWS).
  */
 struct DisplayDeviceInfo {
     uuid_t                  DeviceId;

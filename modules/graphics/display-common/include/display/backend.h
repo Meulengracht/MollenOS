@@ -88,6 +88,14 @@ struct DisplayScanout {
  * After a success the backend reports later through
  * DisplayServiceListTaken that the hardware took the list with this sequence.
  * Until then the hardware may still read the images of earlier lists.
+ *
+ * UpdateRows is for a backend that copies an image to the screen, and NULL for
+ * every other one. The console session changed the rows from firstRow on in the
+ * image of the list that the hardware took last on the output. The backend
+ * copies them to the screen, now or later. display-common has checked that this
+ * list shows an image of the console session, that rowCount is not zero, and
+ * that the rows lie inside the image. The call sets the bit
+ * DISPLAY_FEATURE_UPDATE_ROWS. It cannot fail, as its request has no answer.
  */
 struct DisplayBackendOps {
     oserr_t (*DescribeOutput)(
@@ -126,6 +134,11 @@ struct DisplayBackendOps {
         _In_ uint32_t                     output,
         _In_ const struct DisplayScanout* scanout,
         _In_ uint64_t                     sequence);
+    void (*UpdateRows)(
+        _In_ void*    device,
+        _In_ uint32_t output,
+        _In_ uint32_t firstRow,
+        _In_ uint32_t rowCount);
 };
 
 /**

@@ -22,11 +22,17 @@
 #include <os/syslog.h>
 #include <ds/streambuffer.h>
 #include <errno.h>
+#include <internal/_async.h>
 #include <internal/_syscalls.h>
 #include <os/handle.h>
 #include <os/ipc.h>
 #include <os/shm.h>
+#include <os/usched/job.h>
 #include <string.h>
+
+// How long a job sleeps before it sends again when the kernel has no free wait
+// record for it.
+#define __SEND_RETRY_DELAY_US 1000
 
 oserr_t
 __Create(
@@ -69,6 +75,34 @@ IPCContextCreate(
     return __Create(key, length, handleOut);
 }
 
+// Sleeps for __SEND_RETRY_DELAY_US, but not past the deadline of the send. Other
+// jobs run meanwhile. They read the results that keep the wait records in use.
+static oserr_t
+__SleepBeforeRetry(
+    _In_ const OSTimestamp_t* deadline)
+{
+    struct timespec until;
+    OSTimestamp_t   wakeUp;
+
+    if (usched_deadline_after_us(__SEND_RETRY_DELAY_US, &until) != 0) {
+        ERROR("__SleepBeforeRetry: failed to read the clock: %i", errno);
+        return OS_EUNKNOWN;
+    }
+
+    wakeUp.Seconds = until.tv_sec;
+    wakeUp.Nanoseconds = until.tv_nsec;
+    if (deadline != NULL && OSTimestampCompare(deadline, &wakeUp) < 0) {
+        until.tv_sec = (time_t)deadline->Seconds;
+        until.tv_nsec = (long)deadline->Nanoseconds;
+    }
+
+    if (usched_job_sleep(&until) != 0) {
+        ERROR("__SleepBeforeRetry: failed to sleep: %i", errno);
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
+}
+
 oserr_t
 IPCContextSend(
     _In_ OSHandle_t*       handle,
@@ -80,6 +114,7 @@ IPCContextSend(
 {
     IPCMessage_t  msg;
     IPCMessage_t* msgArray = &msg;
+    oserr_t       oserr;
 
     if (!address || !data || !length) {
         _set_errno(EINVAL);
@@ -90,7 +125,35 @@ IPCContextSend(
     msg.Address        = address;
     msg.Payload        = data;
     msg.Length         = length;
-    return Syscall_IPCSend(&msgArray, 1, deadline, asyncContext);
+
+    for (;;) {
+        oserr = Syscall_IPCSend(&msgArray, 1, deadline, asyncContext);
+        if (asyncContext == NULL || (oserr != OS_EFORKED && oserr != OS_EBUSY)) {
+            return oserr;
+        }
+
+        // Without a deadline OS_EBUSY means that the receiver has no room, and the
+        // caller asked not to wait for it.
+        if (oserr == OS_EBUSY && deadline == NULL) {
+            return oserr;
+        }
+
+        // The receiver had no room and nothing was sent. With OS_EFORKED the
+        // kernel wakes this job when the ring changes. The result of that wait
+        // only says that the send must be made again. This is also right after
+        // OS_ETIMEOUT. The kernel then sends the message if there is room by
+        // now, and otherwise fails the send because its deadline has passed.
+        // With OS_EBUSY no wait record was free, so nothing wakes this job.
+        if (oserr == OS_EFORKED) {
+            (void)__SyscallAwaitForkUntil(oserr, asyncContext, deadline);
+        } else {
+            oserr = __SleepBeforeRetry(deadline);
+            if (oserr != OS_EOK) {
+                return oserr;
+            }
+        }
+        OSAsyncContextInitialize(asyncContext);
+    }
 }
 
 oserr_t

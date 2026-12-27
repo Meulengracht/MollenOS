@@ -27,6 +27,7 @@
 
 #include "e1000e.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 E1000eFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,

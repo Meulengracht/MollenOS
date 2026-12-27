@@ -24,6 +24,7 @@
 
 #include "device.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 BcmDisplayPvFastInterrupt(
     _In_ InterruptFunctionTable_t* table,
@@ -185,6 +186,7 @@ static const char* const g_hotplugLineNames[BcmDisplayHotplugLineCount] = {
     [BcmDisplayHotplugLineRemoved] = "hpd-removed"
 };
 
+DDK_IRQ_HANDLER
 irqstatus_t
 BcmDisplayHotplugFastInterrupt(
     _In_ InterruptFunctionTable_t* table,

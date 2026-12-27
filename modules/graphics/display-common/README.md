@@ -5,8 +5,9 @@ display-common serves the display contract
 device. It holds the sessions, the outputs and their modes, the images, the
 checks of a state, and the lists given to the hardware. It has no hardware
 code. A display module links it and supplies a backend: the calls that reach
-the hardware, and the reports that come back from it. `bcm-display` is the
-first module that links it.
+the hardware, and the reports that come back from it. `bcm-display` drives the
+Raspberry Pi with it, and `fb-display` shows images on the framebuffer that the
+firmware set up.
 The design is in [the display driver design](../../../docs/display-driver-design.md),
 sections 6, 8 and 12 (mechanisms N5 and N6). The wait on rendering is in
 [the render wait design](../../../docs/display-render-wait-design.md)
@@ -34,7 +35,7 @@ libraries, and a module that links them.
 | `session.c` | Opening, finding and closing sessions, the one control session, the one console session, and the session handle of each session. |
 | `image.c` | Creating, sharing and releasing images, the checks of an image description, and the count of lists that show an image. |
 | `state.c` | Output and mode queries, `check_state`, `apply_state`, `present`, the lists of each output (held presents included), and the reports of the backend. |
-| `console.c` | The state that the console session stores for each output, and the rule of when it is on the screen. |
+| `console.c` | The state that the console session stores for each output, the rule of when it is on the screen, and `update_rows`. |
 | `render.c` | `attach_render_source`, `present_rendered`, and the reports that finish them: the module's report of an attach, and the worker's check of held presents. |
 | `protocol.c` | The binding to the server, the module lock around each request, authentication, the capability checks and the event senders. |
 | `requests.c` | The Gracht handlers. They copy the wire values and call the service with the module lock held. |
@@ -46,7 +47,8 @@ themselves, before they reach the service, and release it before they answer
 (`DisplayRequestBegin` and `DisplayRequestEnd` in `protocol.c`). The module takes it
 around its own calls. So nothing else runs in the service or in the backend while a
 request does, also while a backend call sleeps, as a mode switch does. A request that
-waited for the lock while the module detached the contract is refused.
+waited for the lock while the module detached the contract is refused, and so is every
+later one (`OS_ENOENT`). A client can send until the process of the module ends.
 
 The events are sent with the lock held, so the lists and the images do not change during
 the send. A send never waits for the client. When the client's ring is full, the runtime
@@ -81,7 +83,8 @@ keeps the event and sends it later, so the other display requests are not held u
 
 ## The backend
 
-`struct DisplayBackendOps` in `backend.h` has eight calls:
+`struct DisplayBackendOps` in `backend.h` has nine calls. All but `UpdateRows`
+are required:
 
 - `DescribeOutput` and `DescribeMode` answer from the backend's own state.
   They never touch the hardware, because `check_state` uses them. The backend
@@ -102,6 +105,10 @@ keeps the event and sends it later, so the other display requests are not held u
   another image in the mode the output has. An `Apply` with another mode than
   the output has stops the output and starts it again. When the start fails, the
   backend calls `DisplayServiceOutputStopped` and then answers with the error.
+- `UpdateRows` is for a backend that copies images to the screen. The console
+  session changed rows of the image that the output shows, and the backend copies
+  them, now or later. A backend whose scaler reads the image itself leaves the call
+  out (see "The changed rows of the console image" below).
 
 Each list has a sequence number, which grows by one for each list of an
 output. The backend reports the sequence of the list the hardware took.
@@ -141,7 +148,7 @@ capabilities the kernel reported for the sender into
 `DisplayCaller.Capabilities`. The check trusts that field, so a module that
 uses the check must also authenticate with `DisplayAuthenticateVali`. The
 manifest of the display board test (`testing/target/displaytest`) gives
-`display-control`. No manifest gives `display-console` yet.
+`display-control`. Only the manifest of syslogd gives `display-console`.
 
 ## The session handle
 
@@ -190,12 +197,12 @@ The rules:
 
 A session opened with flag bit 1 is the console session. Its picture is on the
 screen while no control session decides what the output shows. It is made for the
-system log. Nothing in the system opens it yet.
+system log, and syslogd opens it.
 
 - One console session can exist, next to the control session. The two flags
   together are refused with `OS_ENOTSUPPORTED`.
 - It may call `get_output`, `get_mode`, `create_image`, `release_image`,
-  `apply_state` and `close`. Every other call answers `OS_EPERMISSIONS`. It can
+  `apply_state`, `update_rows` and `close`. Every other call answers `OS_EPERMISSIONS`. It can
   have two images (`DISPLAY_CONSOLE_IMAGES`).
 - Its `apply_state` is checked like any other and then stored for the output: the
   mode, the number of the list of modes, and the image. The answer is `OS_EOK`
@@ -229,6 +236,28 @@ system log. Nothing in the system opens it yet.
 - A state of the console session for OFF drops the stored state. It turns the
   output off only when that shows the console. The end of the session, and the
   release of the image, drop the state too.
+
+## The changed rows of the console image
+
+The console session draws into its image while it is on the screen. That is enough
+when the scaler reads the image. A backend that shows a copy has to hear what changed.
+It supplies `UpdateRows`, and display-common then sets bit 1 of `Features`
+(`DISPLAY_FEATURE_UPDATE_ROWS`). The console session looks at the bit and names the rows
+it drew with `update_rows` (18).
+
+The call has no answer, so its sender never waits. `DisplayImageUpdateRows` checks it and
+calls `UpdateRows` for each output that has the image on the screen:
+
+- Without `UpdateRows` in the backend the call is dropped, and that is no error.
+- Only the console session may send it. The rows must lie inside the image, and there
+  must be at least one.
+- The image must be the one of the list that the hardware took last. A list that is
+  still pending does not count, as the backend copies the whole image when it shows it.
+
+A refused call is only logged. syslogd draws each line of the log and names its rows, so a
+line for every refusal would make the next refusal. A call that comes after the image left
+the screen is normal and gets no line in a normal build. All other refusals together get
+one warning in the life of the module.
 
 ## Rules display-common keeps
 
@@ -354,5 +383,6 @@ source in the test backend. `display-handles` covers the session handle with
 the fake handles of `handles.c`, which answer as the kernel's handle service
 does. `display-console` covers the console session next to a control session, and
 `display-no-console` compares a run without one with a trace that was recorded
-before the console session existed. BUILDING.md describes the runs under "Display contract and
+before the console session existed. The cases of `update_rows` are in
+`display-console`, with a test backend that has `UpdateRows`. BUILDING.md describes the runs under "Display contract and
 display-common" and "Display session handles".

@@ -268,9 +268,64 @@ static FORCEINLINE void* mosdirect_mmap(size_t Size) {
 	return mosmmap(Size);
 }
 
-/* This function supports releasing coalesed segments */
+/* Get the size of the part of a range that lies inside the mapping at its start.
+   The result is 0 if the first or the last page of that part is not mapped. */
+static FORCEINLINE size_t mosmap_part(void* Ptr, size_t Size) {
+	OSMemoryDescriptor_t first;
+	OSMemoryDescriptor_t last;
+	size_t part;
+	if (MemoryQueryAllocation(Ptr, &first) != OS_EOK || first.AllocationSize == 0)
+		return 0;
+	part = first.StartAddress + first.AllocationSize - (uintptr_t)Ptr;
+	if (part > Size)
+		part = Size;
+	if (MemoryQueryAllocation((char*)Ptr + part - malloc_getpagesize, &last) != OS_EOK)
+		return 0;
+	/* A page that is already freed has an AllocationSize of 0. */
+	if (last.StartAddress != first.StartAddress || last.AllocationSize != first.AllocationSize)
+		return 0;
+	return part;
+}
+
+/* Free whole pages that came from mosmmap. sys_alloc joins mappings that lie
+   next to each other into one segment, so the range can cover several of them.
+   It can also start or end inside a mapping. MemoryFree refuses a range that
+   goes past the end of a mapping, so each mapping needs its own call.
+
+   The whole range is checked before the first page is freed. If a part of it is
+   not mapped, the result is -1 and nothing was freed. The check looks at the
+   first and the last page of the range in each mapping. It does not find a page
+   that other code freed between them. Only malloc frees pages of these mappings,
+   and it only frees from the end of a mapping, so the last page is enough.
+
+   MemoryFree can still refuse a mapping after the check, for example while a
+   clone of it exists. If that is the first mapping, the result is -1 and the
+   caller keeps the range. If mappings in front of it are already gone, the walk
+   ends and the result is 0, so that the caller forgets the whole range. After a
+   -1 it would use the range again and touch the freed pages. The refused mapping
+   and the ones behind it are never freed then. That wastes memory, but a write
+   to a freed page crashes the program or damages other data. */
 static FORCEINLINE int mosmunmap(void* Ptr, size_t Size) {
-	return MemoryFree(Ptr, Size) == OS_EOK ? 0 : -1;
+	char* cptr = (char*)Ptr;
+	size_t offset;
+	size_t part;
+	for (offset = 0; offset < Size; offset += part) {
+		part = mosmap_part(cptr + offset, Size - offset);
+		if (part == 0)
+			return -1;
+	}
+	for (offset = 0; offset < Size; offset += part) {
+		oserr_t status;
+		part = mosmap_part(cptr + offset, Size - offset);
+		if (part == 0)
+			break;
+		/* OS_EINCOMPLETE means that other pages of the mapping are still
+		   mapped. The pages of this part are gone, as with OS_EOK. */
+		status = MemoryFree(cptr + offset, part);
+		if (status != OS_EOK && status != OS_EINCOMPLETE)
+			break;
+	}
+	return offset == 0 ? -1 : 0;
 }
 
 #define MMAP_DEFAULT(s)             mosmmap(s)

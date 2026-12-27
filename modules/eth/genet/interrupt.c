@@ -29,6 +29,7 @@
 
 #include "genet.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 GenetFastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,

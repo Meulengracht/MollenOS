@@ -28,6 +28,7 @@
 
 #include "device.h"
 
+DDK_IRQ_HANDLER
 irqstatus_t
 V3dFastInterrupt(
     _In_ InterruptFunctionTable_t* table,

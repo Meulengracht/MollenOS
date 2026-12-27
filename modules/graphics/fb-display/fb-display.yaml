@@ -1,0 +1,14 @@
+# Driver manifest for the display on the framebuffer that the firmware set up.
+driver:
+  # The device that deviced registers for the boot framebuffer
+  # (services/deviced/bus/legacy/framebuffer.c). The Raspberry Pi has none, as
+  # bcm-display drives its display.
+  vendors:
+  - 0xFFEF:
+    - 0x40
+
+  # boot-video lets the module map the boot framebuffer. console-inhibit lets it
+  # stop the system log from drawing on the framebuffer before it takes it.
+  capabilities:
+    - boot-video
+    - console-inhibit

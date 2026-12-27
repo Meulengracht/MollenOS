@@ -40,13 +40,29 @@ IPCContextCreate(
 
 /**
  * @brief Sends data through an IPC context.
+ *
+ * Without a deadline the call never waits. It fails with OS_EBUSY when the receiver
+ * has no room for the message.
+ *
+ * With a deadline the call waits for room. With an async context only the calling
+ * job waits, and other jobs of the process run. So do not hold a lock that blocks
+ * the whole thread, such as os/mutex.h or a spinlock, over a call with a deadline.
+ * The message is sent at most once.
+ *
  * @param handle IPC context handle.
  * @param address Destination IPC address.
- * @param data Message data.
+ * @param data Message data. Must stay unchanged until the call returns.
  * @param length Message length in bytes.
- * @param deadline Absolute time at which the send expires.
- * @param asyncContext Optional asynchronous operation context.
- * @return OS_EOK on success; otherwise, an error code.
+ * @param deadline Absolute time on the monotonic clock at which the send expires,
+ *                 or NULL to never wait.
+ * @param asyncContext Async context of the calling job, or NULL to block the
+ *                     calling thread. It must be initialized with
+ *                     OSAsyncContextInitialize.
+ * @return OS_EOK on success. OS_EBUSY without a deadline when the receiver has no
+ *         room, or never takes a message of this size. OS_ETIMEOUT when there was
+ *         no room before the deadline. OS_EINCOMPLETE when the receiver does not
+ *         exist, or with a deadline when it never takes a message of this size.
+ *         Otherwise another error code. The message was not sent in all these cases.
  */
 CRTDECL(oserr_t,
 IPCContextSend(

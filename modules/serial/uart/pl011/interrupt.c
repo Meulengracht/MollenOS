@@ -32,6 +32,7 @@
 
 extern gracht_server_t* __crt_get_module_server(void);
 
+DDK_IRQ_HANDLER
 irqstatus_t
 Pl011FastInterrupt(
     _In_ InterruptFunctionTable_t* interruptTable,

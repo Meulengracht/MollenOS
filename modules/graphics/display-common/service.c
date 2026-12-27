@@ -30,7 +30,7 @@ __ValidInfo(
     if (!info->DeviceId || !info->DeviceGeneration) {
         return false;
     }
-    if (info->Backend < DisplayBackendTest || info->Backend > DisplayBackendBcm2712) {
+    if (info->Backend < DisplayBackendTest || info->Backend > DisplayBackendFirmware) {
         return false;
     }
     if (!info->MaxSessions || info->MaxSessions > DISPLAY_MAX_SESSIONS) {
@@ -71,7 +71,8 @@ __ValidBackend(
         return false;
     }
 
-    // The render source calls are optional, but they come as a whole.
+    // UpdateRows is optional and has no check. The render source calls are
+    // optional too, but they come as a whole.
     if (sources == NULL) {
         return true;
     }
@@ -145,6 +146,9 @@ DisplayServiceCreate(
     service->Info = *info;
     if (backend->RenderSources != NULL) {
         service->Info.Features |= DISPLAY_FEATURE_RENDER_WAIT;
+    }
+    if (backend->Ops->UpdateRows != NULL) {
+        service->Info.Features |= DISPLAY_FEATURE_UPDATE_ROWS;
     }
     service->Backend = *backend;
     service->Control = *control;
