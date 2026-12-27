@@ -38,6 +38,10 @@ typedef struct UsbHub UsbHub_t;
 typedef struct UsbPortDevice {
     usb_device_context_t Base;
 
+    // The device descriptor as the device sent it. A later read tells whether
+    // the same device is still on the port.
+    usb_device_descriptor_t Descriptor;
+
     uint8_t              ManufactorerIndex;
     uint8_t              ProductIndex;
     uint8_t              SerialIndex;
@@ -203,7 +207,12 @@ UsbCoreDevicesCreate(
         _In_ UsbPort_t*       usbPort);
 
 /**
- * Disconnects and frees the device currently attached to a hub port.
+ * Disconnects and frees the device currently attached to a hub port. If the device
+ * is a hub, every device behind it goes first, the deepest one before the others.
+ * This changes the hub table, so a caller must look up its hub again afterwards. The
+ * device is detached from its controller first, then removed from deviced. Its
+ * USB address is freed last, and only when the old driver can no longer send
+ * requests with it. This can wait for the controller driver and for deviced.
  * @param controller Controller connected to the device
  * @param port       Port whose device should be destroyed
  * @return OS_EOK on success, otherwise an error code
@@ -212,6 +221,37 @@ __EXTERN oserr_t
 UsbCoreDevicesDestroy(
         _In_ UsbController_t* controller,
         _In_ UsbPort_t*       port);
+
+/**
+ * Disables the port of a device that usbd removed although it is still plugged in.
+ * The device keeps its USB address until its port is reset or it loses power, and the
+ * address is given out again. Below SuperSpeed every device of a bus sees the packets
+ * of the others, so the device would answer in place of the new one. When the port
+ * cannot be disabled, EnumerationRecovery keeps it, and no device is set up on this
+ * controller until it works or the device is pulled. A new device on the port is
+ * still reported, and its setup enables the port again.
+ * @param controller Controller connected to the hub
+ * @param hub        Hub containing the port
+ * @param port       Port whose device was removed
+ */
+__EXTERN void
+UsbCoreDevicesDisablePort(
+        _In_ UsbController_t* controller,
+        _In_ UsbHub_t*        hub,
+        _In_ UsbPort_t*       port);
+
+/**
+ * Tells whether the device of a port is gone although the port reads as
+ * connected. That happens when it was pulled and a device was plugged in
+ * before the port event was handled. Can send a request to the device.
+ * @param port           Port with a device that was connected before
+ * @param portDescriptor Status of the port that was read now
+ * @return true if the port holds another device or a device without an address
+ */
+__EXTERN bool
+UsbCoreDevicesIsReplaced(
+        _In_ UsbPort_t*                 port,
+        _In_ const USBPortDescriptor_t* portDescriptor);
 
 /**
  *
@@ -234,7 +274,9 @@ UsbCoreHubsRegister(
         _In_ uint16_t characteristics);
 
 /**
- * Removes a hub and destroys devices connected to its downstream ports.
+ * Destroys the devices behind a hub, the deepest first, and then removes the record
+ * of the hub. The device of the hub itself stays on its port. Does nothing for a hub
+ * that is not registered.
  * @param hubDeviceId Device ID of the hub to unregister
  */
 __EXTERN void
@@ -260,6 +302,17 @@ UsbCoreHubsGetPort(
 __EXTERN UsbHub_t*
 UsbCoreHubsGet(
         _In_ uuid_t hubDeviceId);
+
+/**
+ * Finds the port a device is on, among the ports of all hubs.
+ * @param deviceId       Device ID that deviced gave the device
+ * @param hubDeviceIdOut Receives the device ID of the hub with the port, or UUID_INVALID
+ * @return The port, or NULL when usbd knows no such device
+ */
+__EXTERN UsbPort_t*
+UsbCoreHubsFindDevice(
+        _In_  uuid_t  deviceId,
+        _Out_ uuid_t* hubDeviceIdOut);
 
 /**
  * Reserves an unused USB device address for a controller.
@@ -372,5 +425,18 @@ __EXTERN void
 UsbCorePortError(
     _In_ uuid_t  hubDeviceId,
     _In_ uint8_t portAddress);
+
+/**
+ * @brief Takes a device off the bus whose class driver has ended, in the topology
+ * worker. The driver left its transfers and pipes with the controller, and the
+ * detach ends them. The device is removed like a pulled one, although it is still
+ * plugged in. Its port counts as empty until a device is plugged in again, and is
+ * disabled when the device is slower than SuperSpeed. Does nothing for a device that
+ * is gone already.
+ * @param deviceId Device ID that deviced gave the device.
+ */
+__EXTERN void
+UsbCoreDriverEnded(
+    _In_ uuid_t deviceId);
 
 #endif //!__USBMANAGER_H__

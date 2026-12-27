@@ -25,15 +25,28 @@
 #include <gracht/link/vali.h>
 #include "manager.h"
 #include <usb/usb.h>
+#include <errno.h>
+#include <internal/_utils.h>
 #include <stdlib.h>
 
+#include <sys_device_service_client.h>
 #include <sys_usb_service_server.h>
+
+// The events of deviced, in topology.c.
+extern const struct sys_device_client_events g_usbDeviceEvents;
 
 void ServiceInitialize(
         _In_ struct ServiceStartupOptions* startupOptions)
 {
     // Initialize the USB core.
     if (UsbCoreInitialize() != OS_EOK) {
+        exit(-1);
+    }
+
+    // deviced tells usbd when the driver of a USB device has ended. The events are
+    // registered before a device is, which takes a controller first.
+    if (sys_device_client_register(GetGrachtClient(), &g_usbDeviceEvents) != 0) {
+        ERROR("USB: registering the events of the device service failed: %i", errno);
         exit(-1);
     }
 

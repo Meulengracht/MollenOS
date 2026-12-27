@@ -19,6 +19,7 @@
 #include <ddk/utils.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>
+#include <sys_device_service_client.h>
 #include <sys_usb_service_server.h>
 
 #include "manager.h"
@@ -30,6 +31,7 @@ enum __TopologyOperation {
     TOPOLOGY_UNREGISTER_HUB,
     TOPOLOGY_PORT_EVENT,
     TOPOLOGY_PORT_ERROR,
+    TOPOLOGY_DRIVER_ENDED,
     TOPOLOGY_CONTROLLER_COUNT,
     TOPOLOGY_CONTROLLER_QUERY
 };
@@ -135,6 +137,9 @@ __ExecuteCommand(
             break;
         case TOPOLOGY_PORT_ERROR:
             UsbCorePortError(command->Data.Target.DeviceId, command->Data.Target.PortAddress);
+            break;
+        case TOPOLOGY_DRIVER_ENDED:
+            UsbCoreDriverEnded(command->Data.Target.DeviceId);
             break;
         case TOPOLOGY_CONTROLLER_COUNT:
             sys_usb_get_controller_count_response(command->Message, UsbCoreControllerCount());
@@ -379,6 +384,44 @@ sys_usb_port_error_invocation(
     _CRT_UNUSED(message);
     (void)__SubmitCommand(&command);
 }
+
+// The job of one driver_ended event. It waits until the worker is done with the
+// command, as every handler in this file does.
+static void
+__DriverEndedJob(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    struct __TopologyCommand command = {
+        .Operation = TOPOLOGY_DRIVER_ENDED, .Data.Target.DeviceId = (uuid_t)(uintptr_t)argument
+    };
+    _CRT_UNUSED(cancellationToken);
+    (void)__SubmitCommand(&command);
+}
+
+// deviced sends this when the class driver of a device that usbd registered has
+// ended. It runs in the job that reads every message for usbd's client, also the
+// answers the worker waits for. So it must not wait for the worker, or both would
+// wait for good. The work goes to a job of its own.
+static void
+__OnDriverEnded(
+    _In_ gracht_client_t* client,
+    _In_ void*            context,
+    _In_ const uuid_t     deviceId)
+{
+    _CRT_UNUSED(client);
+    _CRT_UNUSED(context);
+
+    if (usched_job_queue(__DriverEndedJob, (void*)(uintptr_t)deviceId) == UUID_INVALID) {
+        ERROR("USB: the driver of device %u has ended, but the job that removes the device could not be queued",
+              deviceId);
+    }
+}
+
+// The other events of deviced are only sent to clients that subscribe.
+const struct sys_device_client_events g_usbDeviceEvents = {
+    .driver_ended = __OnDriverEnded
+};
 
 void
 sys_usb_get_controller_count_invocation(

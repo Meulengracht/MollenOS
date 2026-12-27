@@ -28,6 +28,7 @@
 #include <ddk/utils.h>
 #include <ds/hashtable.h>
 #include "manager.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
@@ -49,6 +50,12 @@ static hashtable_t g_hubs;
 // and five hubs in a row, so the deepest hub has depth 4.
 #define USB_HUB_SUPERSPEED_PORTS_MAX 15
 #define USB_HUB_DEPTH_MAX            4
+
+// How long usbd waits for the controller driver to configure a hub. The xHCI
+// driver waits one second for the command, and it gives a controller up that
+// has not completed a command after about 5 seconds
+// (XHCI_COMMAND_TIMEOUT_TICKS in xhci.h), so its answer normally comes first.
+#define USB_HUB_CONFIGURE_TIMEOUT_MS 5000
 
 void UsbCoreHubsInitialize(void)
 {
@@ -113,31 +120,41 @@ void
 UsbCoreHubsUnregister(
         _In_ uuid_t hubDeviceId)
 {
-    struct UsbHub                  hub;
+    struct UsbHub                  hub = { .DeviceId = hubDeviceId };
     UsbController_t*               controller;
     UsbHub_t*                      parent;
     UsbHub_t*                      hubCopy;
     struct UsbEnumerationRecovery* pending;
+    oserr_t                        oserr;
 
     TRACE("UsbCoreHubsUnregister(hubDeviceId=%u)", hubDeviceId);
 
-    hubCopy = hashtable_get(&g_hubs, &(struct UsbHub) {
-        .DeviceId = hubDeviceId
-    });
+    // This calls itself for a hub behind this one, on the small stack of a job. So
+    // the copy of the record is also the key of the lookups.
+    hubCopy = hashtable_get(&g_hubs, &hub);
     if (!hubCopy) {
         return;
     }
 
     memcpy(&hub, hubCopy, sizeof(struct UsbHub));
     controller = UsbCoreControllerGet(hub.ControllerDeviceId);
-    pending = controller != NULL ? &controller->EnumerationRecovery : NULL;
-    
+    if (controller == NULL) {
+        // The devices cannot be detached without their controller, so the record
+        // stays as it is.
+        ERROR("UsbCoreHubsUnregister: controller %u of hub %u is not registered",
+              hub.ControllerDeviceId, hubDeviceId);
+        return;
+    }
+    pending = &controller->EnumerationRecovery;
+
+    // A device that is a hub itself removes the devices behind it first. This
+    // changes the hub table, so only the copy of the record is used from here on.
     for (int i = 0; i < USB_MAX_PORTS; i++) {
         if (hub.Ports[i] && hub.Ports[i]->Device) {
-            if (UsbCoreHubsGet(hub.Ports[i]->Device->DeviceId) != NULL) {
-                UsbCoreHubsUnregister(hub.Ports[i]->Device->DeviceId);
+            oserr = UsbCoreDevicesDestroy(controller, hub.Ports[i]);
+            if (oserr != OS_EOK) {
+                WARNING("USB: removing the device on port %i of hub %u failed (%u)", i, hubDeviceId, oserr);
             }
-            UsbCoreDevicesDestroy(controller, hub.Ports[i]);
         }
         free(hub.Ports[i]);
     }
@@ -145,7 +162,7 @@ UsbCoreHubsUnregister(
     // Downstream ports may still be enabled after driver removal. If isolation
     // is pending, use the upstream port while the parent is still registered.
     // Recursive removal moves the pending isolation toward the root.
-    if (pending != NULL && pending->Pending && pending->HubDeviceId == hubDeviceId) {
+    if (pending->Pending && pending->HubDeviceId == hubDeviceId) {
         parent = UsbCoreHubsGet(hub.ParentHubDeviceId);
         if (parent != NULL && parent->DeviceId != hubDeviceId) {
             pending->HubDeviceId = parent->DeviceId;
@@ -154,7 +171,7 @@ UsbCoreHubsUnregister(
         }
     }
 
-    hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = hubDeviceId });
+    hashtable_remove(&g_hubs, &hub);
 }
 
 UsbPort_t* __CreatePort(
@@ -192,6 +209,46 @@ UsbCoreHubsGet(
         _In_ uuid_t hubDeviceId)
 {
     return hashtable_get(&g_hubs, &(struct UsbHub) { .DeviceId = hubDeviceId });
+}
+
+struct __DeviceSearch {
+    uuid_t     DeviceId;
+    uuid_t     HubDeviceId;
+    UsbPort_t* Port;
+};
+
+static void
+__FindDeviceOnHub(
+    _In_ int         index,
+    _In_ const void* element,
+    _In_ void*       userContext)
+{
+    const UsbHub_t*        hub = element;
+    struct __DeviceSearch* search = userContext;
+    _CRT_UNUSED(index);
+
+    for (int i = 0; i < USB_MAX_PORTS; i++) {
+        if (hub->Ports[i] && hub->Ports[i]->Device && hub->Ports[i]->Device->DeviceId == search->DeviceId) {
+            search->HubDeviceId = hub->DeviceId;
+            search->Port = hub->Ports[i];
+            return;
+        }
+    }
+}
+
+UsbPort_t*
+UsbCoreHubsFindDevice(
+        _In_  uuid_t  deviceId,
+        _Out_ uuid_t* hubDeviceIdOut)
+{
+    struct __DeviceSearch search = { .DeviceId = deviceId, .HubDeviceId = UUID_INVALID };
+
+    // A device that was never registered in deviced has no ID of its own.
+    if (deviceId != UUID_INVALID) {
+        hashtable_enumerate(&g_hubs, __FindDeviceOnHub, &search);
+    }
+    *hubDeviceIdOut = search.HubDeviceId;
+    return search.Port;
 }
 
 static void
@@ -314,6 +371,48 @@ __SetHubDepth(
     return OS_EOK;
 }
 
+/**
+ * @brief Waits for the controller driver to answer a configure_hub request.
+ *
+ * A request without an answer is given up, so the IPC client drops an answer
+ * that comes later.
+ *
+ * @param deviceId The device ID of the hub the request is for.
+ * @param context The sent request.
+ * @return OS_EOK when the answer can be read, OS_ETIMEOUT when none came within
+ *         USB_HUB_CONFIGURE_TIMEOUT_MS, or OS_EUNKNOWN when the wait failed.
+ */
+static oserr_t
+__AwaitHubConfiguration(
+    _In_ uuid_t                         deviceId,
+    _In_ struct gracht_message_context* context)
+{
+    oserr_t osStatus = OS_EUNKNOWN;
+
+    // The wait also returns 0 for a request that failed, so the state of the
+    // request is checked as well.
+    if (gracht_client_await_timeout(GetGrachtClient(), context, GRACHT_AWAIT_ASYNC,
+            USB_HUB_CONFIGURE_TIMEOUT_MS) != 0) {
+        if (errno == ETIMEDOUT) {
+            osStatus = OS_ETIMEOUT;
+            ERROR("USB: the controller driver did not answer in time (%i ms) to configure hub %u",
+                  USB_HUB_CONFIGURE_TIMEOUT_MS, deviceId);
+        } else {
+            ERROR("USB: waiting for the controller driver to configure hub %u failed: errno %i",
+                  deviceId, errno);
+        }
+    } else if (gracht_client_get_status(GetGrachtClient(), context) == GRACHT_MESSAGE_COMPLETED) {
+        return OS_EOK;
+    } else {
+        ERROR("USB: the request to configure hub %u was not answered: errno %i", deviceId, errno);
+    }
+
+    if (gracht_client_abandon(GetGrachtClient(), context) != 0) {
+        ERROR("USB: giving up the request to configure hub %u failed: errno %i", deviceId, errno);
+    }
+    return osStatus;
+}
+
 oserr_t
 UsbCoreHubsRegisterAndConfigure(
     _In_ uuid_t   parentHubDeviceId,
@@ -384,8 +483,8 @@ UsbCoreHubsRegisterAndConfigure(
         goto error;
     }
 
-    if (gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0) {
-        osStatus = OS_EUNKNOWN;
+    osStatus = __AwaitHubConfiguration(deviceId, &msg.base);
+    if (osStatus != OS_EOK) {
         goto error;
     }
 

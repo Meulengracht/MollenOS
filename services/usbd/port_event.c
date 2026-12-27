@@ -45,7 +45,8 @@ UsbCorePortEvent(
     // The hub and its controller must still be registered.
     hub = UsbCoreHubsGet(hubDeviceId);
     if (!hub) {
-        ERROR("UsbCorePortEvent hub device id was invalid");
+        // The hub was removed while its last reports waited for the worker.
+        DEBUG("UsbCorePortEvent hub %u is not registered, port %u is ignored", hubDeviceId, portAddress);
         return;
     }
 
@@ -65,6 +66,32 @@ UsbCorePortEvent(
     if (!port) {
         ERROR("UsbCorePortEvent failed to retrieve port instance");
         return;
+    }
+
+    // A device can be pulled and another one plugged in before this event is
+    // handled. The port then reads as connected both times. The old device is
+    // removed here, and the new one is set up below. An event for a port whose
+    // device is still there changes nothing: a plug can bounce, and a
+    // controller driver reports connected ports again when it starts.
+    if (portDescriptor.Connected == 1 && port->Connected == 1 && port->Device != NULL &&
+        UsbCoreDevicesIsReplaced(port, &portDescriptor)) {
+        DEBUG("[usb] [%u:%u] the device was replaced", hub->DeviceAddress, portAddress);
+        oserr = UsbCoreDevicesDestroy(controller, port);
+        if (oserr != OS_EOK) {
+            WARNING("USB: port %u event failed (%u)", portAddress, oserr);
+        }
+        port->Speed     = portDescriptor.Speed;
+        port->Enabled   = 0;
+        port->Connected = 0;
+
+        // The old device can have been a hub. Removing its record moves other
+        // records in the hub table, so the pointer is not valid any more.
+        hub = UsbCoreHubsGet(hubDeviceId);
+        if (!hub) {
+            ERROR("UsbCorePortEvent hub %u is gone after its device on port %u was removed",
+                  hubDeviceId, portAddress);
+            return;
+        }
     }
 
     // Create or remove a device only when the connection state changes.
@@ -93,6 +120,25 @@ UsbCorePortEvent(
     }
 }
 
+// Removes the device of a port and treats the port as empty from then on. A later
+// port event that finds a device there sets it up as a new one.
+static void
+__EmptyPort(
+    _In_ UsbController_t* controller,
+    _In_ UsbPort_t*       port)
+{
+    oserr_t oserr;
+
+    if (port->Device) {
+        oserr = UsbCoreDevicesDestroy(controller, port);
+        if (oserr != OS_EOK) {
+            WARNING("USB: removing the device on port %u failed (%u)", port->Address, oserr);
+        }
+    }
+    port->Enabled   = 0;
+    port->Connected = 0;
+}
+
 void
 UsbCorePortError(
     _In_ uuid_t  hubDeviceId,
@@ -101,14 +147,14 @@ UsbCorePortError(
     UsbController_t* controller;
     UsbHub_t*        hub;
     UsbPort_t*       port;
-    oserr_t          oserr;
 
     TRACE("UsbCorePortError(deviceId=%u, portAddress=%u)", hubDeviceId, portAddress);
 
     // The hub and its controller must still be registered.
     hub = UsbCoreHubsGet(hubDeviceId);
     if (!hub) {
-        ERROR("UsbCorePortError hub device id was invalid");
+        // The hub was removed while its last reports waited for the worker.
+        DEBUG("UsbCorePortError hub %u is not registered, port %u is ignored", hubDeviceId, portAddress);
         return;
     }
 
@@ -124,16 +170,67 @@ UsbCorePortError(
         return;
     }
 
-    if (port->Device) {
-        oserr = UsbCoreDevicesDestroy(controller, port);
-        if (oserr != OS_EOK) {
-            WARNING("USB: port %u error handling failed (%u)", portAddress, oserr);
-        }
+    // The hub gave the port up, so nothing is attached to it as far as the
+    // USB stack knows.
+    __EmptyPort(controller, port);
+}
+
+void
+UsbCoreDriverEnded(
+    _In_ uuid_t deviceId)
+{
+    UsbController_t* controller;
+    UsbHub_t*        hub;
+    UsbPort_t*       port;
+    uuid_t           hubDeviceId;
+    uint8_t          speed;
+
+    TRACE("UsbCoreDriverEnded(deviceId=%u)", deviceId);
+
+    // The device can have been pulled meanwhile, or it went with the hub it was
+    // behind. deviced never gives an ID out twice, so this is no other device.
+    port = UsbCoreHubsFindDevice(deviceId, &hubDeviceId);
+    if (!port) {
+        DEBUG("[usb] the driver of device %u has ended, the device is gone already", deviceId);
+        return;
     }
 
-    // The hub gave the port up, so nothing is attached to it as far as the
-    // USB stack knows. A later port event that finds a device on the port
-    // then sets it up as a new connection.
-    port->Enabled   = 0;
-    port->Connected = 0;
+    hub = UsbCoreHubsGet(hubDeviceId);
+    if (!hub) {
+        ERROR("UsbCoreDriverEnded hub %u of device %u is not registered", hubDeviceId, deviceId);
+        return;
+    }
+
+    controller = UsbCoreControllerGet(hub->ControllerDeviceId);
+    if (!controller) {
+        ERROR("UsbCoreDriverEnded controller %u of device %u is not registered",
+              hub->ControllerDeviceId, deviceId);
+        return;
+    }
+
+    DEBUG("[usb] [%u:%u] the driver of device %u has ended, the device is taken off the bus",
+          hub->DeviceAddress, port->Address, deviceId);
+
+    // deviced does not start the driver again, so the device cannot be used. The
+    // records of the hubs move while devices are removed, the port does not.
+    speed = port->Device->Base.speed;
+    __EmptyPort(controller, port);
+
+    // A SuperSpeed port stays on. Its packets go to one port only, so an address
+    // that is used twice does no harm. A SuperSpeed root port that was disabled may
+    // not report the next plug.
+    if (speed >= USBSPEED_SUPER) {
+        return;
+    }
+
+    hub = UsbCoreHubsGet(hubDeviceId);
+    if (!hub) {
+        ERROR("UsbCoreDriverEnded hub %u is gone after its device on port %u was removed",
+              hubDeviceId, port->Address);
+        return;
+    }
+
+    // This must stay in the same command as the removal. The address of the device
+    // is free now, and the next command can set up another device.
+    UsbCoreDevicesDisablePort(controller, hub, port);
 }

@@ -311,6 +311,7 @@ __GetDeviceDescriptor(
         deviceDescriptor.StringIndexSerialNumber);
 
     // Update information from the device descriptor
+    device->Descriptor = deviceDescriptor;
     oserr = __SetControlPacketSize(device, deviceDescriptor.MaxPacketSize);
     if (oserr != OS_EOK) {
         ERROR("[usb] [%u:%u] enumeration stopped at device descriptor: bMaxPacketSize0 %u is not valid at %s",
@@ -624,6 +625,40 @@ __ClearEnumerationRecovery(
     return status;
 }
 
+void
+UsbCoreDevicesDisablePort(
+    _In_ UsbController_t* controller,
+    _In_ UsbHub_t*        hub,
+    _In_ UsbPort_t*       port)
+{
+    struct UsbEnumerationRecovery* pending = &controller->EnumerationRecovery;
+    oserr_t                        oserr;
+
+    oserr = UsbHubDisablePort(hub->DriverId, hub->DeviceId, port->Address);
+    if (oserr == OS_EOK) {
+        DEBUG("[usb] [%u:%u] the port is disabled until a device is plugged in again",
+              hub->DeviceAddress, port->Address);
+        return;
+    }
+
+    // There is one record per controller. It blocks every setup already, but only
+    // the port it names is tried again.
+    if (pending->Pending) {
+        WARNING("[usb] [%u:%u] the port cannot be disabled (%u) and stays on, port %u of hub %u is waiting already",
+                hub->DeviceAddress, port->Address, oserr, pending->PortAddress, pending->HubDeviceId);
+        return;
+    }
+
+    WARNING("[usb] [%u:%u] the port cannot be disabled (%u), this is tried again before the next device is set up",
+            hub->DeviceAddress, port->Address, oserr);
+    *pending = (struct UsbEnumerationRecovery) {
+        .HubDriverId = hub->DriverId,
+        .HubDeviceId = hub->DeviceId,
+        .PortAddress = port->Address,
+        .Pending = true
+    };
+}
+
 /**
  * @brief Enumerates the device on a port that has just been connected.
  *
@@ -822,14 +857,75 @@ device_error:
     usbController->EnumerationRecovery.Pending = true;
 
     (void)__ClearEnumerationRecovery(usbController);
-    if (reservedAddress != 0 && device->Base.device_address == 0) {
+
+    // An address that SET_ADDRESS may have given to the device is freed after
+    // the detach. UsbCoreDevicesDestroy frees the one the device has.
+    if (device->Base.device_address != 0) {
+        reservedAddress = 0;
+    }
+    UsbCoreDevicesDestroy(usbController, usbPort);
+    if (reservedAddress != 0) {
         UsbCoreControllerReleaseAddress(usbController, reservedAddress);
     }
-
-    UsbCoreDevicesDestroy(usbController, usbPort);
     usbPort->Connected = 0;
     usbPort->Enabled = 0;
     return OS_EUNKNOWN;
+}
+
+/**
+ * @brief Removes a device from deviced after its detach, and frees its USB
+ * address when nothing uses it any more.
+ *
+ * Two sides can still use the address of a pulled device:
+ * - Its old driver. The controller driver finds a device by hub, port and USB
+ *   address, so a late request could reach the next device on the port. deviced
+ *   answers OS_EOK when the driver has let go.
+ * - The controller. A detach without proof can leave a periodic transfer
+ *   behind, which goes on polling the address (UHCI and OHCI). It would take the
+ *   reports of the next device with this address.
+ * So the address is freed only when both answered OS_EOK. Otherwise it stays
+ * reserved until the controller is removed.
+ *
+ * @param detachStatus Result of the detach. Only OS_EOK proves that the
+ *        controller has let go of the device and of the memory of the driver.
+ */
+static void
+__UnregisterDevice(
+    _In_ UsbController_t* controller,
+    _In_ UsbPortDevice_t* device,
+    _In_ oserr_t          detachStatus)
+{
+    unsigned int flags = 0;
+    oserr_t      oserr;
+
+    if (detachStatus == OS_EOK) {
+        flags = DEVICE_UNREGISTER_FLAG_DMA_ENDED;
+    }
+
+    oserr = DeviceUnregister(device->DeviceId, flags);
+    DEBUG("[usb] [%u:%u] device %u at address %u removed, detach status %u, deviced status %u",
+          device->Base.hub_address, device->Base.port_address, device->DeviceId,
+          device->Base.device_address, detachStatus, oserr);
+    if (oserr == OS_EOK && detachStatus == OS_EOK) {
+        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);
+        return;
+    }
+
+    // The UHCI, OHCI and EHCI drivers prove nothing for every pull, and the
+    // xHCI driver logs a detach that it gave up. So this is no warning.
+    if (oserr == OS_EOK) {
+        DEBUG("[usb] [%u:%u] the detach of device %u proved nothing, address %u stays reserved",
+              device->Base.hub_address, device->Base.port_address, device->DeviceId,
+              device->Base.device_address);
+        return;
+    }
+
+    // Some drivers cannot let go of a device yet and say so for every one.
+    if (oserr != OS_ENOTSUPPORTED) {
+        WARNING("[usb] [%u:%u] device %u was not let go by its driver (%u), address %u stays reserved",
+                device->Base.hub_address, device->Base.port_address, device->DeviceId, oserr,
+                device->Base.device_address);
+    }
 }
 
 oserr_t
@@ -838,6 +934,7 @@ UsbCoreDevicesDestroy(
     _In_ UsbPort_t*       port)
 {
     UsbPortDevice_t* device;
+    oserr_t          detachStatus;
 
     TRACE("UsbCoreDevicesDestroy()");
 
@@ -848,17 +945,25 @@ UsbCoreDevicesDestroy(
     // Get the device attached to this port.
     device = port->Device;
 
-    // Unload the class driver while its USB context is still valid.
-    if (device->DeviceId != UUID_INVALID) {
-        (void)DeviceUnregister(device->DeviceId);
+    // The devices behind a hub go before the hub, the deepest first. The
+    // controller needs the slot of a hub for the devices behind it, and nobody
+    // else would remove them.
+    if (device->DeviceId != UUID_INVALID && UsbCoreHubsGet(device->DeviceId) != NULL) {
+        UsbCoreHubsUnregister(device->DeviceId);
     }
 
-    // Remove the device state from the controller before releasing its USB
-    // address or freeing the device structure.
-    UsbDetachDevice(controller->Device->Id, &device->Base);
+    // The detach comes first. It ends the transfers of the device, so the
+    // class driver has nothing to wait for when deviced asks it to let go.
+    detachStatus = UsbDetachDevice(controller->Device->Id, &device->Base);
+    if (detachStatus != OS_EOK) {
+        TRACE("UsbCoreDevicesDestroy: the detach of device %u proves nothing: %u",
+              device->DeviceId, detachStatus);
+    }
 
-    // Release allocated address
-    if (device->Base.device_address != 0) {
+    if (device->DeviceId != UUID_INVALID) {
+        __UnregisterDevice(controller, device, detachStatus);
+    } else if (device->Base.device_address != 0) {
+        // No driver ever knew this device, so nobody else uses its address.
         UsbCoreControllerReleaseAddress(controller, device->Base.device_address);
     }
 
@@ -868,4 +973,31 @@ UsbCoreDevicesDestroy(
     free(device);
     port->Device = NULL;
     return OS_EOK;
+}
+
+bool
+UsbCoreDevicesIsReplaced(
+    _In_ UsbPort_t*                 port,
+    _In_ const USBPortDescriptor_t* portDescriptor)
+{
+    usb_device_descriptor_t descriptor;
+    enum USBTransferCode    transferStatus;
+
+    // A USB 2 port is disabled when its device is pulled, and only a reset
+    // enables it again. usbd did not reset it, so the device is another one.
+    if (!portDescriptor->Enabled) {
+        return true;
+    }
+
+    // A SuperSpeed port enables itself for a new device. That device has no
+    // address yet and does not answer at the old one. Linux makes the same
+    // check for every enabled port (hub_port_connect_change).
+    transferStatus = UsbGetDeviceDescriptor(&port->Device->Base, &descriptor);
+    if (transferStatus != USBTRANSFERCODE_SUCCESS) {
+        TRACE("[usb] [%u:%u] the device does not answer any more: %s",
+              port->Device->Base.hub_address, port->Device->Base.port_address,
+              __TransferCodeName(transferStatus));
+        return true;
+    }
+    return memcmp(&descriptor, &port->Device->Descriptor, sizeof(descriptor)) != 0;
 }
