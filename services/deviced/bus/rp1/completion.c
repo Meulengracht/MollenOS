@@ -19,11 +19,13 @@
 //#define __TRACE
 
 #include <os/barrier.h>
+#include <ddk/interrupts/interrupt.h>
 #include <ddk/utils.h>
 
 #include "runtime-private.h"
 #include <bus/rp1/registers.h>
 
+DDK_IRQ_HANDLER
 static irqstatus_t
 __Rp1CompleteInterrupt(
     _In_ InterruptFunctionTable_t* functions,

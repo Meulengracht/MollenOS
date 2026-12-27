@@ -269,6 +269,7 @@ PciHostDestroy(
         free(bus->RootDevice);
     }
     FdtTreeRelease(bus->FirmwareTree);
+    free(bus->FirmwareSetup);
     free(bus->Resources.Windows);
     free(bus);
 

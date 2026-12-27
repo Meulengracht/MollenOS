@@ -59,9 +59,10 @@
 #define PCI_HEADER_TYPE_DWORD_SHIFT           16
 
 // Bit 7 indicates a multifunction device. Bits 6-0 select the header layout.
-// Layout 1 is a PCI-to-PCI bridge.
+// Layout 1 is a PCI-to-PCI bridge. Layout 2 is a CardBus bridge.
 #define PCI_HEADER_TYPE_NORMAL                0x00U
 #define PCI_HEADER_TYPE_BRIDGE                0x01U
+#define PCI_HEADER_TYPE_CARDBUS               0x02U
 #define PCI_HEADER_TYPE_MASK                  0x7FU
 #define PCI_HEADER_TYPE_MULTIFUNCTION         0x80U
 
@@ -76,10 +77,18 @@
 #define PCI_BAR_OFFSET(index)                 (PCI_BAR0_OFFSET + (index) * PCI_BAR_REGISTER_SIZE)
 #define PCI_BAR_COUNT                         6U
 #define PCI_BRIDGE_BAR_COUNT                  2U
+// A CardBus bridge has one BAR. The registers after it hold its bus numbers and
+// windows.
+#define PCI_CARDBUS_BAR_COUNT                 1U
 // 0x28 | CardBus CIS Pointer
 // 0x2C | Subsystem Vendor ID
 // 0x2E | Subsystem ID
 // 0x30 - 0x33 | Expansion ROM Base Address
+// Bit 0 of an expansion ROM register lets the ROM answer. The ROM also needs the
+// memory decoding of its function. A bridge has the register at another offset.
+#define PCI_ROM_OFFSET                        0x30U
+#define PCI_BRIDGE_ROM_OFFSET                 0x38U
+#define PCI_ROM_ENABLE                        0x1U
 #define PCI_CAPABILITY_POINTER_OFFSET         0x34U
 #define PCI_INTERRUPT_LINE_OFFSET             0x3CU
 #define PCI_INTERRUPT_PIN_OFFSET              0x3DU
@@ -157,6 +166,11 @@
 // A base of 0xFFF0 and a limit of 0x0000 puts the base above the limit, which
 // turns the memory window off.
 #define PCI_BRIDGE_MEMORY_WINDOW_OFF          0x0000FFF0U
+// The size and the alignment of the blocks that a memory window consists of.
+#define PCI_BRIDGE_MEMORY_BLOCK_SIZE          0x100000U
+// With this value in the upper half of its base, a 64-bit window is closed
+// whatever the lower halves hold, as long as the upper half of its limit is 0.
+#define PCI_BRIDGE_PREFETCH_UPPER_OFF         0xFFFFFFFFU
 
 #define PCI_STATUS_CAPABILITIES_LIST          0x10U
 
@@ -177,6 +191,18 @@
 #define PCI_BAR_MEMORY_ADDRESS_MASK           0xFFFFFFF0U
 #define PCI_BAR_MEMORY64_ADDRESS_MASK         0xFFFFFFFFFFFFFFF0ULL
 #define PCI_BAR_BELOW_1MB_LIMIT               0xFFFFFU
+
+// The lowest I/O address that a BAR gets on an ACPI host. The ports below belong
+// to the PC and its chipset, and 0 means that a BAR has no address. Linux has the
+// same limit on x86 and on AArch64 (PCIBIOS_MIN_IO).
+#define PCI_BAR_IO_FIRST_ADDRESS              0x1000U
+
+// Old ISA cards decode only the low 10 bits of a port, and use ports with one of
+// bits 9:8 set. A BAR with both bits clear stays out of their way. The pattern
+// repeats every 1 KiB. Linux avoids the same ports (pcibios_align_resource in
+// arch/x86/pci/i386.c).
+#define PCI_ISA_PORT_BITS                     0x300U
+#define PCI_ISA_PORT_PERIOD                   0x400U
 
 // Writing all ones to a BAR register makes the next read return its size mask.
 // A read that returns all ones means the register does not answer.
@@ -344,7 +370,21 @@
 
 #define PCI_STORAGE_SUBCLASS_IDE        0x01
 
+// Bits of the programming interface of an IDE controller. A set bit means that
+// the channel uses its BARs. A clear bit means that it uses the fixed ports of
+// a PC.
+#define PCI_IDE_PRIMARY_NATIVE_MODE     0x1
+#define PCI_IDE_SECONDARY_NATIVE_MODE   0x4
+
+#define PCI_BRIDGE_SUBCLASS_HOST        0x00
 #define PCI_BRIDGE_SUBCLASS_PCI         0x04
+
+// The programming interface of a PCI-to-PCI bridge that also passes on what no
+// window covers and no other device answers (subtractive decode).
+#define PCI_BRIDGE_INTERFACE_SUBTRACTIVE 0x01
+
+// An interrupt controller, such as an I/O APIC with a BAR.
+#define PCI_PERIPHERAL_SUBCLASS_PIC     0x00
 
 // Bits in the PCI command register.
 #define PCI_COMMAND_PORTIO              0x1
@@ -357,6 +397,8 @@
 #define PCI_COMMAND_SERRENABLE          0x100
 #define PCI_COMMAND_FASTBTB             0x200
 #define PCI_COMMAND_INTDISABLE          0x400
+// A command register that reads all ones belongs to a function that does not answer.
+#define PCI_COMMAND_READ_FAILED         0xFFFF
 
 /**
  * @brief Packed type 0 configuration header with device identity, command and

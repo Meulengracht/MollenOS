@@ -25,6 +25,7 @@
  * deviced both are empty.
  */
 
+#include <ddk/interrupts/interrupt.h>
 #include <firmware/acpi/sci.h>
 #include <os/syslog.h>
 
@@ -44,6 +45,7 @@
  * its resources and the function table, and must make no other call.
  *****************************************************************************/
 
+DDK_IRQ_HANDLER
 irqstatus_t
 AcpiSciFastHandler(
     _In_ InterruptFunctionTable_t* table,

@@ -55,8 +55,6 @@
 #define PCI_IDE_SECONDARY_CONTROL_PORT  0x376
 #define PCI_IDE_COMMAND_PORT_COUNT      8
 #define PCI_IDE_CONTROL_PORT_COUNT      1
-#define PCI_IDE_PRIMARY_NATIVE_MODE     0x1
-#define PCI_IDE_SECONDARY_NATIVE_MODE   0x4
 
 static void
 __PciAddIdeChannelPorts(
@@ -206,6 +204,10 @@ __PublishPciDevice(
         // Expose BAR mappings for devices that can bind generic drivers.
         // Bridges and devices with bus handlers manage their resources separately.
         PciRegisterBars(pciDevice->Host, device, pciDevice->Resources.Bars);
+
+        // The kernel can refuse a new address. This comes before the IDE ports,
+        // which fill the entries of BARs without a resource.
+        PciRefuseUnregisteredBars(pciDevice, device->IoSpaces);
 
 #ifdef __OSCONFIG_HAS_LEGACY_PCI
         __PciAddLegacyIdePorts(pciDevice, device);

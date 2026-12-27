@@ -37,6 +37,7 @@ PciHostLoadAcpiRoot(
     struct AcpiPciQuery      query = { .Type = AcpiPciQueryWindow, .RootId = root->Id };
     union AcpiPciResult      result;
     size_t                   count = root->WindowCount;
+    size_t                   used = 0;
     oserr_t                  status;
 
     if (count > SIZE_MAX / sizeof(struct PciAddressWindow)) {
@@ -71,15 +72,29 @@ PciHostLoadAcpiRoot(
             return OS_EINVALPARAMS;
         }
         
+        // The usable windows come first, so both lists fit in one allocation
+        // without sorting.
+        if (!(result.Window.Attributes & PCI_WINDOW_LEFT_OUT)) {
+            if (used != i) {
+                ERROR("PciHostLoadAcpiRoot: root %u window %u comes after a range that was left out",
+                    root->Id, i);
+                free(windows);
+                return OS_EINVALPARAMS;
+            }
+            used++;
+        }
         windows[i] = result.Window;
     }
 
     // Only update the host once every query has succeeded. An empty _CRS window
     // list must still be respected, and means that no BARs can be mapped at all,
-    // so we never fall back to identity mapping here.
+    // so we never fall back to identity mapping here. New addresses are only
+    // given out when no range was left out (docs/pci-bar-assignment-design.md, M1).
     host->Resources.Windows = windows;
-    host->Resources.Count = root->WindowCount;
-    host->Resources.Policy = PciHostWindowsFixed;
+    host->Resources.Count = used;
+    host->Resources.LeftOut = windows != NULL ? &windows[used] : NULL;
+    host->Resources.LeftOutCount = count - used;
+    host->Resources.Policy = used == count ? PciHostWindowsKeepAndFill : PciHostWindowsFixed;
     host->AcpiRootId = root->Id;
     host->AcpiDmaStatus = root->DmaStatus;
     host->AcpiDma = root->Dma;

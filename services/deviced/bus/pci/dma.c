@@ -46,34 +46,65 @@ PciHostGetIdentityDma(
 #endif
 }
 
-// Copies the memory windows of an ACPI host into a translated description.
-// The kernel keeps them out of the device addresses of each DMA domain below
-// the host. Port I/O windows are left out, as device addresses never reach
-// them. A partial list would leave a window in use, so a root with more
-// memory windows than the description holds is refused.
+// Adds one memory range to a translated description. Port I/O is skipped, as
+// device addresses never reach it. The kernel only knows the prefetchable bit
+// and refuses a domain with any other, so the marks of deviced are removed.
+static oserr_t
+__AddRootWindow(
+    _In_    const PciHost_t*               host,
+    _In_    const struct PciAddressWindow* window,
+    _InOut_ struct PciDmaDescription*      description)
+{
+    struct PciAddressWindow* entry;
+
+    if (window->Space == PciAddressIo) {
+        return OS_EOK;
+    }
+
+    if (window->Attributes & PCI_WINDOW_RANGE_UNKNOWN) {
+        WARNING("__AddRootWindow: root %u has a memory window of unknown range, translated DMA is refused",
+                host->AcpiRootId);
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (description->RootWindowCount == DM_DMA_MAX_ROOT_WINDOWS) {
+        WARNING("__AddRootWindow: root %u has more than %u memory windows, translated DMA is refused",
+                host->AcpiRootId, DM_DMA_MAX_ROOT_WINDOWS);
+        return OS_ENOTSUPPORTED;
+    }
+
+    entry = &description->RootWindows[description->RootWindowCount++];
+    *entry = *window;
+    entry->Attributes &= PCI_WINDOW_PREFETCHABLE;
+    return OS_EOK;
+}
+
+// Copies the memory windows of an ACPI host into a translated description, and
+// the memory ranges that were left out. The kernel keeps them out of the
+// device addresses of each DMA domain below the host. The bridge passes on a
+// left out range as well, so it is as unsafe as a window. A partial list would
+// leave a range in use, so a root with more ranges than the description holds
+// is refused, and so is a root with a range that nobody could read.
 static oserr_t
 __CopyRootWindows(
     _In_    const PciHost_t*          host,
     _InOut_ struct PciDmaDescription* description)
 {
-    uint32_t count = 0;
+    oserr_t status;
 
     for (size_t i = 0; i < host->Resources.Count; i++) {
-        const struct PciAddressWindow* window = &host->Resources.Windows[i];
-
-        if (window->Space == PciAddressIo) {
-            continue;
+        status = __AddRootWindow(host, &host->Resources.Windows[i], description);
+        if (status != OS_EOK) {
+            return status;
         }
-
-        if (count == DM_DMA_MAX_ROOT_WINDOWS) {
-            WARNING("__CopyRootWindows: root %u has more than %u memory windows, translated DMA is refused",
-                    host->AcpiRootId, DM_DMA_MAX_ROOT_WINDOWS);
-            return OS_ENOTSUPPORTED;
-        }
-        description->RootWindows[count++] = *window;
     }
 
-    description->RootWindowCount = count;
+    for (size_t i = 0; i < host->Resources.LeftOutCount; i++) {
+        status = __AddRootWindow(host, &host->Resources.LeftOut[i], description);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
     return OS_EOK;
 }
 

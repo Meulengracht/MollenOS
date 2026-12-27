@@ -23,7 +23,9 @@
 
 #include <ddk/convert.h>
 #include <ddk/utils.h>
+#include <errno.h>
 #include <gracht/client.h>
+#include <gracht/server.h>
 #include <devices.h>
 
 #include <sys_device_service_server.h>
@@ -49,17 +51,40 @@ sys_device_notify_invocation(
     DmHandleNotify(message->security.principal, driverId, driverHandle);
 }
 
+// Fills in the process that registers a device. It gets driver_ended when the
+// driver of the device ends, long after its request has been answered. gracht only
+// sends an event to a client it has registered, so the client is registered here,
+// before the device exists. A driver can take the device and end before the request
+// is answered. When the client cannot be registered the device is added all the
+// same, as it works. Then nobody cleans up its bus after its driver has ended. The
+// registration is never removed. It is one small entry per process.
+static void
+__GetRegistrant(
+    _In_  struct gracht_message*     message,
+    _Out_ struct DmDeviceRegistrant* registrantOut)
+{
+    registrantOut->Principal = message->security.principal;
+    registrantOut->Client = GRACHT_CONN_INVALID;
+    if (gracht_server_register_client(message) != 0) {
+        WARNING("sys_device_register_invocation: process %llu cannot get events, it will not hear of a driver "
+                "that ends: %i", (unsigned long long)message->security.principal, errno);
+        return;
+    }
+    registrantOut->Client = message->client;
+}
+
 void
 sys_device_register_invocation(
     _In_ struct gracht_message*   message,
     _In_ const struct sys_device* sysDevice,
     _In_ const unsigned int       flags)
 {
-    Device_t* device;
-    uint64_t  principal = 0;
-    uuid_t    result = UUID_INVALID;
-    oserr_t   status;
-    int       responseStatus;
+    struct DmDeviceRegistrant  registrant;
+    struct DmDeviceRegistrant* process = NULL;
+    Device_t*                  device;
+    uuid_t                     result = UUID_INVALID;
+    oserr_t                    status;
+    int                        responseStatus;
     TRACE("sys_device_register_invocation(type=%i, flags=0x%x)", sysDevice->content_type, flags);
 
     // Platform identities must come from the bus that owns the firmware resources.
@@ -88,10 +113,11 @@ sys_device_register_invocation(
     // The registry keeps who registered the device, as only that process may
     // remove it. A device from a sender without credentials stays for good.
     if (message->security.source == GRACHT_SECURITY_KERNEL) {
-        principal = message->security.principal;
+        __GetRegistrant(message, &registrant);
+        process = &registrant;
     }
 
-    status = DmDeviceCreate(device, flags, principal, &result);
+    status = DmDeviceCreate(device, flags, process, &result);
     if (status != OS_EOK) {
         WARNING("sys_device_register_invocation: device registration failed: %u", status);
         // Registration takes ownership only on success.

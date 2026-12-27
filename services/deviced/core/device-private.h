@@ -26,6 +26,7 @@
 #include <device-bus.h>
 #include <dma-types.h>
 #include <ds/list.h>
+#include <gracht/types.h>
 #include <os/usched/mutex.h>
 
 // Forward declarations
@@ -54,6 +55,32 @@ enum DmDeviceState {
 };
 
 /**
+ * @brief The process that registers a device.
+ * Principal is the kernel's identity of the process. Only that process may remove
+ * the device. Client is its connection to deviced, which gets the driver_ended
+ * event of the device. It must be registered with the server of deviced. It is
+ * GRACHT_CONN_INVALID when the process cannot get the event.
+ */
+struct DmDeviceRegistrant {
+    uint64_t      Principal;
+    gracht_conn_t Client;
+};
+
+/**
+ * @brief Whether the clients of deviced still have to hear that a device is gone
+ * (device_update).
+ */
+enum DmClientNotice {
+    // No. The driver announced no protocol, or it still runs, or the clients
+    // were told.
+    DmClientNoticeNone = 0,
+    // The driver had announced a protocol and is cleared, but nothing proved that
+    // DMA has ended. The removal of the device sends the event with the proof of
+    // the bus.
+    DmClientNoticeDue
+};
+
+/**
  * @brief One registered device inside deviced, protected by g_dmDevicesLock.
  *
  * ActiveRequests counts in-flight operations (such as ioctls or DescribeDma)
@@ -69,7 +96,8 @@ enum DmDeviceState {
  * RegistrantPrincipal names the process that registered the device, or is 0 for
  * a device that deviced published itself. A device with a registering process
  * is in DmDeviceRemoving only while DmDeviceUnregister runs for it, or after
- * that failed.
+ * that failed. RegistrantClient is the connection of that process, which gets
+ * driver_ended. It is only used with a registering process.
  */
 typedef struct DmDevice {
     element_t                 Header;
@@ -79,9 +107,11 @@ typedef struct DmDevice {
     unsigned int              Flags;
     Device_t*                 Device;
     list_t                    Protocols; // list<struct __DmDeviceProtocol>
+    enum DmClientNotice       ClientNotice;
     DmDeviceDescriptionKind_t Kind;
     DmDeviceBus_t             Bus;
     uint64_t                  RegistrantPrincipal;
+    gracht_conn_t             RegistrantClient;
     unsigned int              ActiveRequests;
     unsigned int              DmaLeases;
 } DmDevice_t;
@@ -164,13 +194,11 @@ DmDeviceCheckDriver(
 /**
  * @brief The driver of a device when its removal started, for
  * DmDeviceUnregister. DriverId is UUID_INVALID without a driver, which is also
- * so for a device that waits for a driver that still starts. State is the
- * state the device had.
+ * so for a device that waits for a driver that still starts.
  */
 struct DmDeviceRemoval {
-    uuid_t             DriverId;
-    uint64_t           DriverPrincipal;
-    enum DmDeviceState State;
+    uuid_t   DriverId;
+    uint64_t DriverPrincipal;
 };
 
 /**
@@ -197,7 +225,7 @@ DmDeviceUnregister(
  *
  * @param deviceId Device to remove.
  * @param principal Sender identity supplied by the kernel, or 0 without one.
- * @param removalOut Receives the driver and the earlier state on success.
+ * @param removalOut Receives the driver on success.
  * @return OS_EOK, OS_ENOENT if the device is missing, OS_EPERMISSIONS if
  *         principal is 0 or did not register the device, or OS_EBUSY if the
  *         device is being removed already or has child devices.
@@ -231,7 +259,8 @@ enum DmDmaProof {
  * Must be called with no lock held, by the removal.
  *
  * Clients get device_update when the proof is DmDmaProofBus, no DMA lease is
- * left and the driver had announced a protocol.
+ * left and the driver had announced a protocol. This also holds for a driver that
+ * ended earlier, when the clients were not told then.
  *
  * @param deviceId Device in DmDeviceRemoving.
  * @param proof DmDmaProofBus or DmDmaProofNone.

@@ -196,17 +196,20 @@ typedef struct DmDeviceBus {
     void*                          Context;
 } DmDeviceBus_t;
 
+// The process that registers a device, see core/device-private.h.
+struct DmDeviceRegistrant;
+
 /**
  * @brief What the registry needs to add a device.
- * RegistrantPrincipal is the kernel's identity of the process that registers
- * the device. Only that process may remove it. It is 0 for a device that
- * deviced publishes itself, which no process can remove.
+ * Registrant is the process that registers the device, and only that process may
+ * remove it. It is NULL for a device that deviced publishes itself, which no
+ * process can remove. The registry copies it.
  */
 typedef struct DmDeviceRegistration {
-    Device_t*                  Description;
-    DmDeviceDescriptionKind_t  Kind;
-    DmDeviceBus_t              Bus;
-    uint64_t                   RegistrantPrincipal;
+    Device_t*                        Description;
+    DmDeviceDescriptionKind_t        Kind;
+    DmDeviceBus_t                    Bus;
+    const struct DmDeviceRegistrant* Registrant;
 } DmDeviceRegistration_t;
 
 #endif //!__DEVICED_DEVICE_BUS_H__

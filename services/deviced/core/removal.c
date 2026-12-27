@@ -26,7 +26,8 @@
  *    no lock held, as it may send requests to deviced meanwhile.
  * 4. The driver of the device is cleared, with the steps that run after the
  *    exit of a driver. The clients of deviced get device_update, but only when
- *    the caller says that the bus has ended the DMA of the device.
+ *    the caller says that the bus has ended the DMA of the device. When the
+ *    driver has ended before, they get it now if they were not told then.
  * 5. The device is taken out of the registry and freed.
  *
  * The driver cannot refuse. The hardware is gone, so steps 4 and 5 follow
@@ -154,15 +155,17 @@ DmDeviceUnregister(
         return status;
     }
 
-    // A driver whose process has ended is not asked. A device that waits for a
-    // driver that still starts has none yet, and is never sent to it.
+    // A driver whose process has ended is not asked. The state of the device does
+    // not tell, as the job of the exit may not have reached this device yet. A
+    // device that waits for a driver that still starts has none yet, and is never
+    // sent to it.
     reason = DeviceRemoveGoneBusNotStopped;
     proof  = DmDmaProofNone;
     if (flags & DEVICE_UNREGISTER_FLAG_DMA_ENDED) {
         reason = DeviceRemoveGone;
         proof  = DmDmaProofBus;
     }
-    if (removal.DriverId != UUID_INVALID && removal.State != DmDeviceDriverEnded) {
+    if (removal.DriverId != UUID_INVALID && !DmDriverHasEnded(removal.DriverId)) {
         driverStatus = __AskDriver(deviceId, removal.DriverId, reason);
     }
 

@@ -18,6 +18,8 @@
  * docs/acpi-device-bus-design.md):
  *   pci-roots.c    the PCI roots, their bus ranges and windows (_STA, _SEG,
  *                  _BBN, _CRS), and the answer to a PCI query.
+ *   pci-motherboard.c
+ *                  the ranges of the motherboard devices (PNP0C01, PNP0C02).
  *   pci-dma.c      _CCA and _DMA of a root, combined with what the kernel's
  *                  tables say (FirmwareDmaQuery).
  *   pci-routing.c  _PRT and the link devices of PCI interrupt routes.
@@ -59,13 +61,44 @@ AcpiPciInitializeConfig(void);
 
 /**
  * @brief Builds the list of PCI roots after the namespace has been initialized.
- * The list does not change afterwards. If any root is invalid, the whole list
- * is rejected, as the missing ranges could make the remaining roots look
- * unambiguous when they are not. Each root that is kept is logged with one
- * line.
+ * The list does not change afterwards. A fault in one root never costs another
+ * root. A root is left out, with one error line, when its bus range is missing
+ * or wrong, when _BBN disagrees with it, or when an earlier root has the same
+ * buses. A window that can't be used is left out, with one warning, and its
+ * range is reported with PCI_WINDOW_LEFT_OUT. Only a lack of memory rejects the
+ * whole list. Each root that is kept is logged with one line.
+ *
+ * Once the roots are listed, it also reads the motherboard ranges
+ * (AcpiPciReadMotherboard).
  */
 __EXTERN void
 AcpiPciScan(void);
+
+/**
+ * @brief Builds the list of address ranges that the motherboard devices use
+ * (PNP0C01 and PNP0C02, in _HID or _CID). AcpiPciScan calls it once. The list
+ * does not change afterwards.
+ *
+ * _CRS is run once for each device that is present. A device whose _CRS fails
+ * logs one warning, and the others are still read. A lack of memory rejects the
+ * whole list, but not the PCI roots.
+ */
+__EXTERN void
+AcpiPciReadMotherboard(void);
+
+/**
+ * @brief Gets one range of the list from AcpiPciReadMotherboard.
+ *
+ * @param index The range, counted from 0.
+ * @param range Receives the range. Space tells ports from memory. BusBase and
+ *              PhysicalBase both hold the address that the CPU uses.
+ * @return OS_EOK. OS_ENOENT after the last range, or when the list was not
+ *         built. The error that rejected the list.
+ */
+__EXTERN oserr_t
+AcpiPciMotherboardRange(
+    _In_  uint32_t                 index,
+    _Out_ struct PciAddressWindow* range);
 
 /**
  * @brief Reads the DMA information the firmware gave for a PCI root. Call this

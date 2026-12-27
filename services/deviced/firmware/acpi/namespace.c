@@ -725,7 +725,7 @@ __AmlThread(
 /**
  * @brief Creates the lock, the condition variable and the AML thread.
  *
- * The thread is a detached job with ACPI_JOB_STACK_BYTES of stack. Being
+ * The thread is a detached job using the default job stack. Being
  * detached, it runs on an execution unit of its own, so AML that spins or
  * waits holds up only this thread. Its kernel thread loads the port map of
  * deviced when it is first switched in, so it sees the ports of the SCI,
@@ -757,7 +757,6 @@ __StartAmlThread(void)
 
     usched_job_parameters_init(&parameters);
     usched_job_parameters_set_detached(&parameters, true);
-    parameters.stack_size = ACPI_JOB_STACK_BYTES;
 
     // The lock is held while the job is queued and its ID stored. The job
     // takes the lock first, so it can't read Job before it is set. The state
@@ -774,8 +773,7 @@ __StartAmlThread(void)
     g_aml.State = __AmlThreadRunning;
     g_aml.Job = usched_job_queue3(__AmlThread, NULL, &parameters);
     if (g_aml.Job == UUID_INVALID) {
-        ERROR("acpi: starting the AML thread with a %u KiB stack on its own execution unit failed",
-              ACPI_JOB_STACK_BYTES / 1024U);
+        ERROR("acpi: starting the AML thread on its own execution unit failed");
         g_aml.State = __AmlThreadFailed;
         status = mtx_unlock(&g_aml.Lock);
         if (status != thrd_success) {

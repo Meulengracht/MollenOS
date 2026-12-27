@@ -4,8 +4,10 @@ add_subdirectory(hosts)
 add_library(deviced-pci STATIC
     acpi-query.c
     bar-assignment.c
+    bar-placement.c
     bar-resources.c
     bars.c
+    bridge-windows.c
     config.c
     device.c
     discovery.c
@@ -14,11 +16,13 @@ add_library(deviced-pci STATIC
     discovery-ecam.c
     discovery-legacy.c
     dma.c
+    firmware-setup.c
     function-handlers.c
     host-windows.c
     host.c
     interrupts.c
     isolation.c
+    kept-out-ranges.c
     msi.c
     msix-device.c
     msix.c

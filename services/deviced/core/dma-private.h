@@ -60,7 +60,9 @@ enum DmDmaHostState {
  * its own, or the platform bus for all of its devices with a translated route.
  * New DMA work is only allowed in the Ready state. Once a stop has been
  * requested the host stays blocked until its devices are removed, even after
- * the stop has finished.
+ * the stop has finished. RetryAt is when a stop that did not finish is tried
+ * again, and RetryDelay is the delay in milliseconds that led to it. RetryDelay
+ * is zero while no attempt has failed.
  */
 typedef struct DmDmaHost {
     struct DmDmaHost*   Next;

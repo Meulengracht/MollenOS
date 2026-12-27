@@ -119,19 +119,19 @@ DmDeviceDmaInUse(
  *
  * @param device The device description to add.
  * @param flags Options that control how the device is registered.
- * @param registrantPrincipal The kernel's identity of the process that asks
- *        for the device, or 0 when deviced adds it itself. Only that process
- *        may remove the device (DmDeviceUnregister).
+ * @param registrant The process that asks for the device, or NULL when deviced
+ *        adds it itself. Only that process may remove the device
+ *        (DmDeviceUnregister), and it hears when the driver of the device ends.
  * @param idOut Receives the new ID, or UUID_INVALID on failure.
  * @return OS_EOK if the device was added, or an error code if its description
  *         is invalid or the registry could not store it.
  */
 extern oserr_t
 DmDeviceCreate(
-    _In_  Device_t*    device,
-    _In_  unsigned int flags,
-    _In_  uint64_t     registrantPrincipal,
-    _Out_ uuid_t*      idOut);
+    _In_  Device_t*                        device,
+    _In_  unsigned int                     flags,
+    _In_  const struct DmDeviceRegistrant* registrant,
+    _Out_ uuid_t*                          idOut);
 
 /**
  * @brief Registers an explicit description kind and optional request callbacks.
@@ -180,14 +180,18 @@ DmDeviceEnableDriverBinding(
  * 6. The protocols, the driver and the principal of the device are cleared,
  *    under the DMA lock and the registry lock that DmDevicesRegister takes,
  *    and the device goes back to DmDeviceNoDriver.
+ * 7. The process that registered the device gets driver_ended, unless it is the
+ *    ended driver itself. It then removes the device (DmDeviceUnregister). This
+ *    also happens when step 2 gave up.
  * The event of step 5 says that DMA has ended, so it is only sent when the
  * driver holds no lease after step 3. It is not sent for a USB device, whose
  * controller may still write until the device is removed (DmDeviceUnregister),
- * or for a device without a protocol, which no client knows. A lease that is
+ * or for a device without a protocol, which no client knows. When it is not sent
+ * for a device with a protocol, the removal of the device sends it. A lease that is
  * released after the wait of step 3 is not announced.
  * Steps 2 and 3 wait with a bound. When the bound of step 2 is reached, a
  * request of the ended driver may still run a bus callback, so the cleanup
- * stops there: the device stays DmDeviceDriverEnded with its driver, its
+ * goes on with step 7: the device stays DmDeviceDriverEnded with its driver, its
  * protocols, its DMA record and its bus state, and only its removal ends
  * that. When the bound of step 3 is reached, an error names the device and
  * the cleanup goes on. A lease on a host

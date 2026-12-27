@@ -21,6 +21,7 @@
 #ifndef __PCI_BARS_INTERFACE__
 #define __PCI_BARS_INTERFACE__
 
+#include <ddk/io.h>
 #include <os/osdefs.h>
 #include <os/types/pci_window.h>
 #include <bus/pci/registers.h>
@@ -36,7 +37,8 @@ enum PciBarState {
     PciBarUnassigned,    // A resource exists, but has no address yet (it was probed as 0).
     PciBarAssigned,      // The bus range has a valid CPU address.
     PciBarOutsideWindow, // The host could not translate the bus range.
-    PciBarUnplaced,      // PciAssignHostBars gave up on it. The BAR holds no usable address.
+    PciBarConflict,      // It has a CPU address, but overlaps something or a bridge above does not pass it on.
+    PciBarUnplaced,      // It was refused. The BAR holds no usable address, and decoding of its kind stays off.
     PciBarInvalid        // The BAR encoding or address range is invalid.
 };
 
@@ -65,11 +67,14 @@ struct PciFunctionResources {
  *
  * Call this for a device or bridge header before registering its I/O resources.
  * Probing disables memory and I/O decoding while reading the size masks, then
- * restores the BAR values and command register. All six entries in bars are
- * filled in. Unused entries are marked absent.
+ * restores the BAR values and command register. Decoding of a host bridge stays
+ * on. All six entries in bars are filled in. Unused entries are marked absent.
+ *
+ * The whole probe runs in the PCI critical section. The caller must not hold it.
  *
  * @param host PCI host that provides configuration access and address translation.
- * @param device PCI device whose BARs are being examined.
+ * @param device PCI device whose BARs are being examined. Base.Class and
+ *               Base.Subclass must be set, as they tell a host bridge.
  * @param headerType PCI header type, used to determine how many BARs to probe.
  * @param bars Output array receiving the six BAR descriptions.
  * @return None.
@@ -135,11 +140,12 @@ PciDescribeAssignedBar(
 /**
  * @brief Logs warnings for BARs that cannot be used.
  *
- * Checks all six entries. Unassigned, invalid and out-of-window BARs produce
- * warnings. Absent and assigned BARs are skipped. On a host whose windows are
- * assignable, unassigned and out-of-window BARs only produce trace messages,
- * because PciAssignHostBars places them after the scan. The descriptions and
- * device resources are left unchanged.
+ * Checks all six entries. Unassigned and invalid BARs produce warnings. Absent
+ * and assigned BARs are skipped. On a host with windows, unassigned and
+ * out-of-window BARs only produce trace messages. They are looked at again
+ * after the scan, where PciAssignHostBars places them or
+ * PciFirmwareSetupRecord warns about them. The descriptions and device
+ * resources are left unchanged.
  *
  * @param host PCI host used to identify the segment in diagnostic messages.
  * @param device PCI device used to identify the function in diagnostic messages.
@@ -200,10 +206,32 @@ PciRegisterBars(
  * without memory decoding forwards nothing, so the BARs behind it end up
  * unplaced as well.
  *
+ * A window with PCI_WINDOW_KEEP_ONLY is never used for a new address. Each BAR
+ * is written in the PCI critical section. The caller must not hold it.
+ *
+ * An ACPI host follows other rules (docs/pci-bar-assignment-design.md). The first
+ * call records what firmware set up (PciFirmwareSetupRecord in firmware-setup.h)
+ * and gives an address to each BAR that firmware left without one that works. A
+ * BAR that firmware placed is never written, and no bridge window that firmware
+ * opened is. A closed memory window is opened when such a BAR needs it
+ * (bridge-windows.h). The BARs of one bus go largest first, and PciPlacementFind
+ * (bar-placement.h) picks the address. At the end each bridge with a working BAR
+ * behind it gets the forwarding and the bus mastering that it lacks. A BAR that
+ * finds no place is refused like an unplaced one above, with one error line for
+ * each function and kind of decoding. When something else needs that decoding,
+ * the BAR stays as it is with a warning: on a bridge, on a display function that
+ * decodes memory, and on an IDE controller with a channel on the fixed ports.
+ * Nothing is placed or refused when a window of the host was left out, when it
+ * has no window, or when the ranges to keep out of are not all known. Later calls
+ * do nothing there.
+ *
  * Hosts with no firmware description keep their existing resource policy. If a
- * BAR or the command register cannot be put back or decoding cannot be turned
- * off, the whole host stops: later calls return OS_ENOTSUPPORTED without
- * touching configuration space until the host is torn down.
+ * BAR or the command register cannot be put back, the whole host stops: later
+ * calls return OS_ENOTSUPPORTED without touching configuration space until the
+ * host is torn down. Decoding that cannot be turned off stops a device tree host
+ * as well. On an ACPI host it costs that function only, as a PC has a single PCI
+ * host and some chipset functions may have fixed bits. The old command is put
+ * back, and the function stays as it was, with one error line.
  *
  * @param root The root device of the host. The device tree below it must be fully
  *             scanned and stable, and no drivers can be bound yet.
@@ -216,9 +244,26 @@ PciAssignHostBars(
     _In_ struct PciDevice* root);
 
 /**
- * @brief Tells whether PciAssignHostBars will give a BAR an address: it has a
- * size, and it is unassigned or outside the host windows. On a host whose
- * windows are assignable, such a BAR is placed before anything is published.
+ * @brief Refuses the placed BARs of a function that the kernel did not register.
+ * They are refused as in PciAssignHostBars. A BAR that firmware placed is not
+ * looked at.
+ *
+ * Call it right after PciRegisterBars. The caller must not hold the PCI critical
+ * section. A second call for the same function does nothing.
+ *
+ * @param device   The function.
+ * @param ioSpaces The resources that PciRegisterBars filled in, one for each BAR.
+ */
+__EXTERN void
+PciRefuseUnregisteredBars(
+    _In_ struct PciDevice* device,
+    _In_ const DeviceIo_t  ioSpaces[PCI_BAR_COUNT]);
+
+/**
+ * @brief Tells whether a BAR has a size, but no address inside the host
+ * windows: it is unassigned or outside of them. On a host whose windows are
+ * assignable, PciAssignHostBars gives such a BAR an address before anything is
+ * published. On an ACPI host more BARs can be without an address that works.
  *
  * @param bar The BAR description.
  * @return Nonzero when the BAR still needs an address.

@@ -26,11 +26,13 @@
 #include <os/osdefs.h>
 #include <startup.h>
 
-// Vendor and device IDs used to match drivers for fixed legacy devices.
-#define PCI_FIXED_VENDORID    0xFFEF
-#define PCI_CMOS_RTC_DEVICEID 0x0010
-#define PCI_PIT_DEVICEID      0x0020
-#define PCI_PS2_DEVICEID      0x0030
+// Vendor and device IDs used to match drivers for fixed legacy devices, and for the
+// boot framebuffer (framebuffer.c).
+#define PCI_FIXED_VENDORID       0xFFEF
+#define PCI_CMOS_RTC_DEVICEID    0x0010
+#define PCI_PIT_DEVICEID         0x0020
+#define PCI_PS2_DEVICEID         0x0030
+#define PCI_FRAMEBUFFER_DEVICEID 0x0040
 
 /**
  * @brief Register the fixed legacy devices of the machine. This is a step of

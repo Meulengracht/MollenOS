@@ -880,19 +880,48 @@ __SendDeviceGone(
     // The event is sent under the registry lock alone, as protocol_device is.
     usched_mtx_lock(&g_dmDevicesLock);
 
-    // A client only knows a device from the protocols its driver announced.
-    if (device->Protocols.head == NULL) {
+    // A client only knows a device from the protocols its driver announced. The
+    // list is empty when the driver was cleared before.
+    if (device->Protocols.head == NULL && device->ClientNotice != DmClientNoticeDue) {
         usched_mtx_unlock(&g_dmDevicesLock);
         TRACE("DmDeviceDriverLost: device %u had no protocol, so no client knows it", deviceId);
         return;
     }
 
+    device->ClientNotice = DmClientNoticeNone;
     status = sys_device_event_device_update_all(__crt_get_service_server(), deviceId, 0);
     if (status != 0) {
         WARNING("DmDeviceDriverLost: telling the clients that device %u is gone failed: %i",
                 deviceId, status);
     }
     usched_mtx_unlock(&g_dmDevicesLock);
+}
+
+// Step 7 of DmDeviceDriverLost: tells the process that registered the device that
+// its driver has ended. That process ends the transfers and mappings its bus still
+// holds for the driver, and then removes the device. Must be called with no lock
+// held.
+static void
+__SendDriverEnded(
+    _In_ uuid_t                           deviceId,
+    _In_ const struct DmDeviceRegistrant* registrant)
+{
+    int status;
+
+    if (registrant->Client == GRACHT_CONN_INVALID) {
+        WARNING("DmDeviceDriverLost: device %u: process %llu cannot be told that the driver has ended",
+                deviceId, (unsigned long long)registrant->Principal);
+        return;
+    }
+
+    status = sys_device_event_driver_ended_single(__crt_get_service_server(), registrant->Client, deviceId);
+    if (status != 0) {
+        WARNING("DmDeviceDriverLost: device %u: telling process %llu that the driver has ended failed: %i",
+                deviceId, (unsigned long long)registrant->Principal, status);
+        return;
+    }
+    NOTICE("DmDeviceDriverLost: device %u: process %llu is told that the driver has ended",
+           deviceId, (unsigned long long)registrant->Principal);
 }
 
 // Steps 2 to 6 of DmDeviceDriverLost, shared with the removal of a device
@@ -917,6 +946,7 @@ __UndoDriver(
     struct __DmDeviceProtocol*     protocol;
     oserr_t                        requestStatus;
     oserr_t                        dmaStatus;
+    bool                           dmaHasEnded;
 
     // Step 2. A request that never returns may still run a bus callback of
     // the driver, so nothing of its binding is undone. The device keeps
@@ -947,14 +977,20 @@ __UndoDriver(
 
     // Step 5. Clients may free the memory they shared with the driver once they
     // get the event, so it needs proof that DMA has ended.
-    if (__DmaHasEnded(device->Kind, dmaStatus, proof)) {
+    dmaHasEnded = __DmaHasEnded(device->Kind, dmaStatus, proof);
+    if (dmaHasEnded) {
         __SendDeviceGone(device, deviceId);
     }
 
-    // Step 6, under the locks DmDevicesRegister sets the driver under.
+    // Step 6, under the locks DmDevicesRegister sets the driver under. The
+    // protocols go with the driver, so the record keeps that clients know the
+    // device and were not told.
     list_construct(&protocols);
     usched_mtx_lock(&g_dmDmaLock);
     usched_mtx_lock(&g_dmDevicesLock);
+    if (!dmaHasEnded && device->Protocols.head != NULL) {
+        device->ClientNotice = DmClientNoticeDue;
+    }
     while (device->Protocols.head != NULL) {
         protocol = device->Protocols.head->value;
         list_remove(&device->Protocols, &protocol->Header);
@@ -990,6 +1026,7 @@ DmDeviceDriverLost(
     const DmDeviceBusOperations_t* operations;
     DmDevice_t*                    device;
     DmDeviceDescriptionKind_t      kind;
+    struct DmDeviceRegistrant      registrant;
     unsigned int                   running;
     oserr_t                        dmaStatus;
     oserr_t                        status;
@@ -1041,6 +1078,8 @@ DmDeviceDriverLost(
     }
     device->ActiveRequests++;
     kind = device->Kind;
+    registrant.Principal = device->RegistrantPrincipal;
+    registrant.Client = device->RegistrantClient;
     usched_mtx_unlock(&g_dmDevicesLock);
 
     operations = device->Bus.Operations;
@@ -1052,15 +1091,20 @@ DmDeviceDriverLost(
         ERROR("DmDeviceDriverLost: device %u still runs %u requests of its driver after %u ms, "
               "it stays bound to the ended driver until it is removed",
               deviceId, running, __DRIVER_LOST_WAIT_MS);
-        return status;
+    } else {
+        NOTICE("DmDeviceDriverLost: device %u (%s) is unbound: requests %s, DMA lease %s, bus state %s",
+               deviceId, __DescriptionKindName(kind),
+               "returned",
+               dmaStatus == OS_EOK ? "released" : (dmaStatus == OS_ENOTSUPPORTED ? "kept" : "still held"),
+               operations != NULL && operations->DriverLost != NULL ? "released" : "none");
     }
 
-    NOTICE("DmDeviceDriverLost: device %u (%s) is unbound: requests %s, DMA lease %s, bus state %s",
-           deviceId, __DescriptionKindName(kind),
-           "returned",
-           dmaStatus == OS_EOK ? "released" : (dmaStatus == OS_ENOTSUPPORTED ? "kept" : "still held"),
-           operations != NULL && operations->DriverLost != NULL ? "released" : "none");
-    return OS_EOK;
+    // Step 7. A device that deviced published has no registering process. A driver
+    // that registered its own device, as the PS/2 driver does, has ended with it.
+    if (registrant.Principal != 0 && registrant.Principal != principal) {
+        __SendDriverEnded(deviceId, &registrant);
+    }
+    return status;
 }
 
 oserr_t
@@ -1109,7 +1153,6 @@ DmDeviceBeginRemoval(
 
     removalOut->DriverId = device->DriverId;
     removalOut->DriverPrincipal = device->DriverPrincipal;
-    removalOut->State = device->State;
     device->State = DmDeviceRemoving;
     usched_mtx_unlock(&g_dmDevicesLock);
     return OS_EOK;
@@ -1125,6 +1168,7 @@ DmDeviceReleaseDriver(
     unsigned int running;
     oserr_t      dmaStatus;
     oserr_t      status;
+    bool         dmaHasEnded;
 
     // Only the removal frees a device in DmDeviceRemoving, so the entry stays
     // valid without a request count.
@@ -1143,7 +1187,13 @@ DmDeviceReleaseDriver(
     if (status == OS_EOK) {
         usched_mtx_lock(&g_dmDevicesLock);
         if (device->DriverId == UUID_INVALID) {
+            // The cleanup after the driver's exit had no proof for a USB device
+            // and told no client. The bus has given the proof now.
+            dmaHasEnded = __DmaHasEnded(device->Kind, device->DmaLeases == 0 ? OS_EOK : OS_EBUSY, proof);
             usched_mtx_unlock(&g_dmDevicesLock);
+            if (dmaHasEnded) {
+                __SendDeviceGone(device, deviceId);
+            }
             return OS_EOK;
         }
         principal = device->DriverPrincipal;
@@ -1341,7 +1391,10 @@ DmDeviceCreateWithBus(
     deviceNode->Device = description;
     deviceNode->Kind = registration->Kind;
     deviceNode->Flags = flags;
-    deviceNode->RegistrantPrincipal = registration->RegistrantPrincipal;
+    if (registration->Registrant != NULL) {
+        deviceNode->RegistrantPrincipal = registration->Registrant->Principal;
+        deviceNode->RegistrantClient = registration->Registrant->Client;
+    }
     list_construct(&deviceNode->Protocols);
 
     usched_mtx_lock(&g_dmDevicesLock);
@@ -1390,15 +1443,15 @@ DmDeviceCreateWithBus(
 
 oserr_t
 DmDeviceCreate(
-    _In_  Device_t*    device,
-    _In_  unsigned int flags,
-    _In_  uint64_t     registrantPrincipal,
-    _Out_ uuid_t*      idOut)
+    _In_  Device_t*                        device,
+    _In_  unsigned int                     flags,
+    _In_  const struct DmDeviceRegistrant* registrant,
+    _Out_ uuid_t*                          idOut)
 {
     DmDeviceRegistration_t registration = {
         .Description = device,
         .Kind = DmDeviceDescriptionGeneric,
-        .RegistrantPrincipal = registrantPrincipal
+        .Registrant = registrant
     };
     oserr_t status;
     TRACE("DmDeviceCreate(flags=0x%x)", flags);

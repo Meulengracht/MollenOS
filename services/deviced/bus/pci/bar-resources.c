@@ -103,10 +103,11 @@ PciDiagnoseBars(
     _In_ const struct PciBar bars[PCI_BAR_COUNT])
 {
     for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
-        // PciAssignHostBars places these BARs on a host whose windows are
-        // assignable, such as a BCM2712 host after its PCIe reset, and
-        // reports a BAR it can't place.
-        if (host->Resources.Policy == PciHostWindowsAssignable && PciBarNeedsAddress(&bars[i])) {
+        // A host with windows is looked at again before publication.
+        // PciAssignHostBars places these BARs, such as on a BCM2712 host after
+        // its PCIe reset, and reports one that it can't place there.
+        // PciFirmwareSetupRecord reports them on an ACPI host.
+        if (PciHostHasWindows(&host->Resources) && PciBarNeedsAddress(&bars[i])) {
             TRACE("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u needs an address (state %u)",
                 host->Identification.Segment, device->Bus, device->Slot, device->Function,
                 i, bars[i].State);
@@ -117,9 +118,6 @@ PciDiagnoseBars(
             WARNING("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u is unassigned (size 0x%llx)",
                 host->Identification.Segment, device->Bus, device->Slot, device->Function,
                 i, (unsigned long long)bars[i].Size);
-        } else if (bars[i].State == PciBarOutsideWindow) {
-            WARNING("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u is outside host windows",
-                host->Identification.Segment, device->Bus, device->Slot, device->Function, i);
         } else if (bars[i].State == PciBarInvalid) {
             WARNING("PciDiagnoseBars: PCI %u:%u:%u.%u BAR%u has an invalid encoding or extent",
                 host->Identification.Segment, device->Bus, device->Slot, device->Function, i);

@@ -97,6 +97,7 @@ deviced runs the one AML interpreter of the system. The kernel runs no AML
 | `sci-registers.c` | The fast handler of the SCI and deviced's side of those rules: the enable values ACPICA sees, its writes, and the give-back of masked events. Holds no ACPICA, so `testing/acpi/sci_test.py` checks it against every interleaving. |
 | `sci-event.c` | The event the fast handler signals and the I/O set the SCI job waits on. |
 | `pci-roots.c` | The PCI roots, their bus ranges and windows, and the answer to the PCI query. |
+| `pci-motherboard.c` | The address ranges that the motherboard devices use (`PNP0C01`, `PNP0C02`). A new PCI address must keep out of them. |
 | `pci-dma.c` | `_CCA` and `_DMA` of a root, combined with what the kernel's tables say (`FirmwareDmaQuery`). |
 | `pci-routing.c` | `_PRT` and the link devices of PCI interrupt routes. On x86 a link that firmware set up keeps its IRQ, and every other link gets the IRQ with the lowest penalty, as Linux's `pci_link.c` picks it. |
 | `pci-config.c` | PCI configuration space for AML. An access goes through the registered PCI host that covers the bus. Without such a host it registers and maps one page of the ECAM window from the MCFG as device I/O, for that access only, and on x86 it uses the legacy ports when the MCFG does not cover the bus. Refuses every access once the caller of the namespace load gave up. |
@@ -197,19 +198,69 @@ thread and ACPICA (`acpi_bus_evaluate.py`).
 | `discovery-ecam.c` | Creates an ECAM host, for ACPI and the device tree alike. |
 | `host.c`, `host-private.h` | The list of hosts, and the operations each kind of host implements. `host-private.h` is for `bus/pci` and `hosts/`. Other code asks about a host through the functions in `host.h`. |
 | `hosts/` | The kinds of host: `ecam.c`, `legacy.c` and `broadcom/` for the Raspberry Pi 4 and 5. |
-| `host-windows.c` | The address windows of a host. |
+| `host-windows.c` | The address windows of a host, and the ranges that ACPI names but that can't be used as windows. |
 | `scan.c` | Walks the buses below a host and records each function. |
 | `config.c` | Reads and writes configuration space. |
 | `registers.h` | The configuration space layout: header offsets, BAR bits, bridge window registers and the MSI-X capability and table entry. |
 | `bars.c`, `bar-resources.c`, `bar-assignment.c` | Probing of the BARs of a function, the I/O resources made from them, and addresses for BARs that have none. |
+| `bar-placement.c` | The search for such an address on an ACPI host, which keeps out of everything that firmware uses. It writes nothing. |
+| `bridge-windows.c` | Opens the memory windows of bridges that firmware left closed when a BAR behind them needs one, and turns the forwarding of bridges on. ACPI hosts only. |
+| `firmware-setup.c` | Records what firmware set up on an ACPI host, and names each BAR without an address that works. |
+| `kept-out-ranges.c` | The ranges inside the windows of a host that a new address must keep out of: memory, motherboard registers, ECAM and the fixed addresses of a PC. |
 | `device.c` | The requests for one PCI function. |
 | `publish.c` | Hands the devices of a host to the registry. |
 | `interrupts.c`, `msi.c`, `msix.c`, `msix-device.c` | Interrupt routing, MSI and MSI-X. |
-| `dma.c` | The DMA address rules of a host. |
+| `dma.c` | The DMA address rules of a host. Device addresses for translated DMA stay out of its windows and of the ranges that were left out. |
 | `isolation.c` | The checks that decide how a function behind an IOMMU gets a translated DMA domain: the bridge rule, the ACS rule, and the group of functions that must share one domain. |
 | `acpi-query.c` | Sends the PCI code's queries about roots, interrupt routes and DMA to the AML thread. |
 | `function-handlers.c` | Functions that carry a bus of their own. The RP1 is the only one. |
 | `strings.c` | The table of class names, for the log and the device records. |
+
+The ACPI roots come from `firmware/acpi/pci-roots.c`. A fault in the `_CRS` of
+a root costs as little as possible. A window with a wrong length keeps the
+BARs that firmware placed in it. A range that can't be a window is left out,
+and a root without a usable bus range is left out. The other roots are not
+touched, and each fault logs one line with the path of the root
+([docs/pci-bar-assignment-design.md](../../docs/pci-bar-assignment-design.md)).
+
+On an ACPI host, deviced keeps every address that firmware set, and gives one to
+the BARs that have none that works. After the scan, `PciFirmwareSetupRecord`
+compares every BAR with the windows of the host and of the bridges above it, and
+with everything recorded before it. A BAR that reads 0, does not fit or overlaps
+something logs one line with the reason. `PciAssignHostBars` then places these
+BARs, bus by bus and the largest first. A placed BAR logs its new and its old address.
+
+A bridge passes on what lies in one of its windows. A window that firmware opened is
+never changed. When a missing memory BAR stands behind a closed one, the window is opened
+at the lowest free place, just large enough for everything behind it that needs an
+address, and one line names its range. A prefetchable BAR tries the open window of a bridge
+first and gets the other one opened when that has no room. A closed window above one that
+firmware left open stays closed, and the BARs behind are refused. I/O windows stay closed. When all BARs are placed
+or refused, each bridge with a working BAR behind it gets the forwarding and the bus
+mastering that it lacks. The functions behind lose their own bus mastering before that,
+so that a device that firmware left running can't write to memory. Its driver turns it on
+again. When one of them keeps it, the bridge goes without bus mastering. Memory or I/O
+forwarding stays off with a warning when a BAR of the bridge itself has no address, or when
+something else answers in its window. A window that does not take its range is closed again and
+not used. The host stops only when that fails as well.
+
+A BAR that finds no place is refused: the memory or I/O decoding of its function goes
+off and stays off, with one error line. When a bridge, the screen or a disk on the
+fixed IDE ports needs that decoding, the BAR stays as it is with a warning. No driver
+gets it in either case. The same happens when the kernel refuses a new address at
+publication. When the decoding of a function can't be turned off, only that function is
+lost and not the host.
+
+Nothing is placed or refused on a host that lost a window to a fault or has none, and on
+no host when the ranges to keep out of are not all known. One line per host counts the
+BARs. All of this runs once for each host.
+
+AML runs on its own thread and may access configuration space at any time. So
+every group of accesses that changes a register runs in the PCI critical
+section (`PciCriticalSectionEnter`): sizing the BARs of a function, writing a
+BAR, changing the command register, the bus numbers or the ACS bits. The
+section must not be held while deviced waits for the AML thread, as the
+interrupt routes of the scan do.
 
 `dependency/` holds what a device needs before its driver can use it, and the
 code that switches it. Every bus uses this folder, because all of them read
@@ -269,6 +320,15 @@ sources sit in three folders by role.
 
 `bus/legacy/fixed.c` adds the PS/2 controller of a PC, which no bus reports.
 It is a startup step of its own.
+
+`bus/legacy/framebuffer.c` adds the framebuffer that the firmware set up, which
+no bus reports either. It is the last startup step, and asks the kernel once
+(`BootVideoQuery`). When there is a framebuffer it registers one device with the
+vendor `0xFFEF` and the product `0x0040`. The driver `modules/graphics/fb-display`
+binds to it and shows images of the display contract. A machine without a
+framebuffer, or one in the text mode of a PC, gets no device. Raspberry Pi builds do
+not have the step, as `modules/graphics/bcm-display` takes the display from the
+firmware there.
 
 ## Where chip register code lives
 
@@ -460,6 +520,17 @@ which:
    its interrupts are released, then its clocks, supplies and other
    dependencies.
 
+A device that another process registered can have transfers and mappings of the
+ended driver left on its bus, which deviced knows nothing about. So that process,
+and nobody else, gets the event `driver_ended`. usbd then detaches the device from its
+USB controller and removes it (`services/usbd/docs/flows.md`). The event is the last
+step of `DmDeviceDriverLost`, with no lock held. It is also sent when a request of the
+driver never returned. It is not sent for a device that is being removed, for one that
+was only queued for the driver, during a system shutdown, or when the driver registered
+the device itself, as the PS/2 driver does with its ports. gracht sends an event only to
+a client that is registered with the server, so the handler of `register` registers the
+caller and the record keeps the connection (`RegistrantClient`).
+
 The device stays registered without a driver. Nothing binds a driver to it
 again: the driver refresh runs only at startup. When a request of the ended
 driver never returns inside deviced (30 seconds), its bus callback may still
@@ -477,10 +548,14 @@ prove depends on the bus:
 | PCI function | Bus mastering is turned off and read back, with or without an IOMMU. Then the lease is released. | Sent |
 | Platform or ACPI device, such as the Ethernet block of the Raspberry Pi 4 | The bus cannot stop it. The lease is kept. | Not sent |
 | Child of the RP1, such as the Ethernet block of the Raspberry Pi 5 and the CM5 | The RP1 function cannot be stopped. The lease is kept. | Not sent |
-| USB device, such as a USB Ethernet adapter | The device has no lease. Its USB controller does the DMA and is not told that the driver ended (gap G17 in `docs/usb-ethernet-design.md`). | Not sent |
+| USB device, such as a USB Ethernet adapter | The device has no lease. Its USB controller does the DMA and goes on with it. usbd ends it and then removes the device (`driver_ended`, see below). | Sent by the removal |
 
 A device whose driver released its DMA before it ended, or never used DMA,
 holds no lease. It gets the event on every bus but USB.
+
+When nothing proves that DMA has ended, the record keeps that the clients still have to
+be told (`enum DmClientNotice`). The list of protocols goes with the driver. The later
+removal of the device sends the event with the proof of the bus.
 
 The event is sent once for each device, and only for a device whose driver had
 announced a protocol, as no client knows another one. It is sent under the
@@ -552,11 +627,13 @@ usbd does that when a USB device was pulled. deviced runs these steps
 3. It asks the driver to let the device go (`remove_device` in
    `protocols/contracts/driver.gr`) and waits at most 10 seconds. No lock is held.
    The driver learns whether the bus has stopped the DMA of the device. A device
-   without a driver skips this step.
+   without a driver skips this step, and so does one whose driver process has ended
+   (`DmDriverHasEnded`). The exit job may not have reached such a device yet.
 4. It clears the driver with steps 2 to 6 of `DmDeviceDriverLost`. The clients get
    `device_update` when the caller passed `DEVICE_UNREGISTER_FLAG_DMA_ENDED`, no DMA
    lease is left and the driver had announced a protocol. Without the flag nobody is
-   told (`enum DmDmaProof` in `core/device-private.h`).
+   told (`enum DmDmaProof` in `core/device-private.h`). When the driver ended earlier and
+   the clients were not told then, they are told now, under the same conditions.
 5. `DmDeviceDestroy` frees the record. One debug line names the driver's answer
    and the number of devices that are left.
 
@@ -595,8 +672,9 @@ functions in `discovery-private.h`. Where a bus has many files, as
 
 Startup enters each bus through one function: `PciRecoverAndRepublish` in
 `bus/pci/discovery.c`, `PlatformEnumerate` in
-`bus/platform/lifecycle/startup.c` and `LegacyEnumerate` in
-`bus/legacy/fixed.c`.
+`bus/platform/lifecycle/startup.c`, `LegacyEnumerate` in
+`bus/legacy/fixed.c` and `BootFramebufferEnumerate` in
+`bus/legacy/framebuffer.c`.
 
 ## Further reading
 

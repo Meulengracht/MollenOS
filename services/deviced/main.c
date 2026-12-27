@@ -29,6 +29,8 @@
 #include <bus/legacy/fixed.h>
 #ifdef __OSCONFIG_RPI
 #include <bus/rp1/rp1.h>
+#else
+#include <bus/legacy/framebuffer.h>
 #endif
 #ifdef __OSCONFIG_DEVICETREE_SUPPORT
 #include <bus/platform/platform.h>
@@ -84,7 +86,9 @@ struct __StartupStep {
 // roots, which the PCI step uses. The ACPI device bus comes after PCI and
 // publishes the other namespace devices. The fixed legacy devices of a PC
 // come after the bus, as fixed.c registers the PS/2 controller only when the
-// namespace lists none (D27 of docs/acpi-device-bus-design.md).
+// namespace lists none (D27 of docs/acpi-device-bus-design.md). The boot
+// framebuffer comes last. It needs none of the other devices, and nothing waits
+// for it. The Raspberry Pi has no such step (bus/legacy/framebuffer.c).
 static const struct __StartupStep g_startupSteps[] = {
 #ifdef __OSCONFIG_DEVICETREE_SUPPORT
     { "firmware initialization", FirmwareInitialize },
@@ -102,6 +106,9 @@ static const struct __StartupStep g_startupSteps[] = {
 #endif
 #ifdef __OSCONFIG_DEVICETREE_SUPPORT
     { "platform enumeration", PlatformEnumerate },
+#endif
+#ifndef __OSCONFIG_RPI
+    { "boot framebuffer", BootFramebufferEnumerate },
 #endif
 };
 
@@ -125,15 +132,6 @@ __RecoverDevices(
         __DmStartupMerge(result, &next);
     }
 }
-
-// Stack of the job that runs device startup. A job stack has no guard page,
-// so a call chain that needs more than the stack overwrites the memory below
-// it without any error. The default job stack is 16 KiB. Startup has the
-// deepest call chains in deviced, because the DMA description of a device is
-// several KiB and each of the nested calls that describe a device behind a
-// PCI host keeps its own copy. The children of RP1 on the Raspberry Pi 5 need
-// about 19 KiB.
-#define __STARTUP_STACK_BYTES (64U * 1024U)
 
 // The job that runs device startup. The first attempt runs at once. When a
 // step needs another attempt, the job sleeps and tries again, with a delay
@@ -200,10 +198,9 @@ void
 ServiceInitialize(
     _In_ struct ServiceStartupOptions* startupOptions)
 {
-    int                          status;
-    oserr_t                      oserr;
-    uuid_t                       jobId;
-    struct usched_job_parameters parameters;
+    int     status;
+    oserr_t oserr;
+    uuid_t  jobId;
 
     TRACE("ServiceInitialize()");
 
@@ -253,17 +250,10 @@ ServiceInitialize(
     }
     DmDriversInitialize();
 
-    // Enumerate the buses in a job of its own. The job that runs
-    // ServiceInitialize has the default stack, which is too small for the
-    // startup steps (see __STARTUP_STACK_BYTES).
+    // Enumerate the buses in a job of its own using the default job stack.
     TRACE("ServiceInitialize: queueing device startup");
-    usched_job_parameters_init(&parameters);
-    parameters.stack_size = __STARTUP_STACK_BYTES;
-    jobId = usched_job_queue3(__RecoverDeviceStartup, NULL, &parameters);
+    jobId = usched_job_queue(__RecoverDeviceStartup, NULL);
     if (jobId == UUID_INVALID) {
-        ERROR(
-            "ServiceInitialize: failed to queue device startup with a %u KiB stack, no bus is enumerated",
-            __STARTUP_STACK_BYTES / 1024U
-        );
+        ERROR("ServiceInitialize: failed to queue device startup, no bus is enumerated");
     }
 }

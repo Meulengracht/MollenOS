@@ -91,7 +91,7 @@ __InstallFixedBusDevice(
     device->InterruptLine        = INTERRUPT_NONE;
     device->InterruptAcpiConform = 0;
 
-    oserr = DmDeviceCreate(&device->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, 0, &id);
+    oserr = DmDeviceCreate(&device->Base, DEVICE_REGISTER_FLAG_LOADDRIVER, NULL, &id);
     if (oserr != OS_EOK) {
         ERROR("__InstallFixedBusDevice: registration of %s failed: %u", description, oserr);
         free(device->Base.Identification.Description);

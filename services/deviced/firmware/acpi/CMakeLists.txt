@@ -9,6 +9,7 @@ add_library(deviced-acpi STATIC
     osl.c
     pci-config.c
     pci-dma.c
+    pci-motherboard.c
     pci-roots.c
     pci-routing.c
     resources.c

@@ -93,18 +93,12 @@ __DescribeAddressedBar(
             &bar->CpuAddress
         );
         if (oserr != OS_EOK) {
-            // On a host whose windows are assignable, PciAssignHostBars moves
-            // such a BAR into a window, and reports it if it can't.
-            if (host->Resources.Policy == PciHostWindowsAssignable) {
-                TRACE("PciDescribeBar: segment %u space %u BAR at 0x%llx+0x%llx is outside the host "
-                    "windows and gets a new address", host->Identification.Segment, space,
-                    (unsigned long long)address, (unsigned long long)size);
-            } else {
-                WARNING("PciDescribeBar: segment %u space %u BAR at 0x%llx+0x%llx "
-                    "cannot be translated (%u)",
-                    host->Identification.Segment, space, (unsigned long long)address,
-                    (unsigned long long)size, oserr);
-            }
+            // Every host with windows is looked at again before publication.
+            // PciAssignHostBars moves such a BAR into a window when it may, and
+            // PciFirmwareSetupRecord reports it on an ACPI host.
+            TRACE("PciDescribeBar: segment %u space %u BAR at 0x%llx+0x%llx is outside the host windows (%u)",
+                host->Identification.Segment, space, (unsigned long long)address,
+                (unsigned long long)size, oserr);
             bar->CpuAddress = 0;
             bar->State = PciBarOutsideWindow;
             return;
@@ -305,6 +299,19 @@ __MarkMissingUpper(
     bar->Space = PciAddressMemory64;
 }
 
+static int
+__BarCount(
+    _In_ uint32_t headerType)
+{
+    if ((headerType & PCI_HEADER_TYPE_MASK) == PCI_HEADER_TYPE_CARDBUS) {
+        return PCI_CARDBUS_BAR_COUNT;
+    }
+    if ((headerType & PCI_HEADER_TYPE_BRIDGE) == PCI_HEADER_TYPE_BRIDGE) {
+        return PCI_BRIDGE_BAR_COUNT;
+    }
+    return PCI_BAR_COUNT;
+}
+
 void
 PciProbeBars(
     _In_  PciHost_t*         bus,
@@ -312,23 +319,30 @@ PciProbeBars(
     _In_  uint32_t           headerType,
     _Out_ struct PciBar*     bars)
 {
-    // Bridge headers have two BARs. Device headers have six.
-    int      count = (headerType & PCI_HEADER_TYPE_BRIDGE) == PCI_HEADER_TYPE_BRIDGE ?
-        PCI_BRIDGE_BAR_COUNT : PCI_BAR_COUNT;
-    uint16_t command;
+    int      count = __BarCount(headerType);
+    int      isHostBridge = device->Base.Class == PCI_CLASS_BRIDGE &&
+        device->Base.Subclass == PCI_BRIDGE_SUBCLASS_HOST;
+    uint16_t command = 0;
 
     TRACE("PciProbeBars(%u:%u:%u.%u, header=0x%x)", bus->Identification.Segment,
         device->Bus, device->Slot, device->Function, headerType);
 
     memset(bars, 0, sizeof(struct PciBar) * PCI_BAR_COUNT);
 
+    // AML on its own thread must not see a size mask, and its writes to the
+    // command register must not be lost when the old value is put back.
+    PciCriticalSectionEnter();
+
     // Size probing temporarily writes address bits. Disable decoding so those
     // transient addresses cannot redirect a real access to another resource.
-    command = PciRead16(bus, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
-    PciWrite16(bus, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET,
-        command & ~(PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+    // A host bridge keeps decoding, as turning it off can cut the CPU off from
+    // more than the BARs. Linux does the same (quirk_mmio_always_on).
+    if (!isHostBridge) {
+        command = PciRead16(bus, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
+        PciWrite16(bus, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET,
+            command & ~(PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+    }
 
-    // Probe each BAR while decoding is disabled.
     for (int i = 0; i < count; i++) {
         uint32_t space32, size32;
         uint64_t space64, size64, mask64;
@@ -380,5 +394,8 @@ PciProbeBars(
             bars[barIndex].State);
     }
 
-    PciWrite16(bus, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, command);
+    if (!isHostBridge) {
+        PciWrite16(bus, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, command);
+    }
+    PciCriticalSectionLeave();
 }

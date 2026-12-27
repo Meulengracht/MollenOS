@@ -462,10 +462,9 @@ failure:
 oserr_t
 AcpiSciPrepare(void)
 {
-    struct usched_job_parameters parameters;
-    uint32_t                     windows = 0;
-    oserr_t                      status;
-    int                          result;
+    uint32_t windows = 0;
+    oserr_t  status;
+    int      result;
 
     if (g_sci.State != __SciNotPrepared) {
         return g_sci.State == __SciReady ? OS_EOK : OS_ENOTSUPPORTED;
@@ -527,19 +526,14 @@ AcpiSciPrepare(void)
     }
 
     // The state must be Ready before the job runs: from here ACPICA's port
-    // accesses to the blocks go through the protocol. The SCI job runs
-    // ACPICA's SCI handler, so it gets the stack of the jobs that run ACPICA
-    // (ACPI_JOB_STACK_BYTES). It stays on the main unit.
+    // accesses to the blocks go through the protocol. It stays on the main unit.
     g_sci.JobState = __SciJobWaiting;
     g_sci.State = __SciReady;
-    usched_job_parameters_init(&parameters);
-    parameters.stack_size = ACPI_JOB_STACK_BYTES;
-    g_sci.Job = usched_job_queue3(__SciJob, NULL, &parameters);
+    g_sci.Job = usched_job_queue(__SciJob, NULL);
     if (g_sci.Job == UUID_INVALID) {
         // The interrupt stays: the fast handler keeps the line quiet by
         // masking, and the blocks must keep going through the protocol.
-        ERROR("acpi: SCI: starting the SCI job with a %u KiB stack failed, ACPI events stay masked",
-              ACPI_JOB_STACK_BYTES / 1024U);
+        ERROR("acpi: SCI: starting the SCI job failed, ACPI events stay masked");
         g_sci.JobState = __SciJobStopped;
         return OS_EOK;
     }

@@ -21,6 +21,7 @@
 #ifndef __DEVICED_BUS_PCI_HOST_PRIVATE_H__
 #define __DEVICED_BUS_PCI_HOST_PRIVATE_H__
 
+#include <bus/pci/firmware-setup.h>
 #include <bus/pci/host.h>
 #include <bus/pci/publish.h>
 #include <ddk/io.h>
@@ -130,9 +131,14 @@ enum PciHostWindowPolicy {
     // No firmware windows. BARs are used where firmware placed them, without
     // translation. Legacy hosts stay here. A zeroed host starts here.
     PciHostWindowsAbsent = 0,
-    // Windows from ACPI _CRS. BARs must fit them, and are never moved or
-    // assigned. An empty list means no BAR can be mapped.
+    // Windows from ACPI _CRS, of a root that lost a window to a fault. BARs must
+    // fit them, and are never moved or assigned, as a BAR in the lost window
+    // would look misplaced.
     PciHostWindowsFixed,
+    // Windows from ACPI _CRS that are complete. What firmware placed stays where
+    // it is, and only BARs without an address that works get a new one. An empty
+    // list means no BAR can be mapped.
+    PciHostWindowsKeepAndFill,
     // Windows from the device tree. BARs must fit them, and BARs without an
     // address are assigned from them.
     PciHostWindowsAssignable
@@ -141,10 +147,18 @@ enum PciHostWindowPolicy {
 /**
  * @brief Host windows copied from firmware and what they allow. DMA ranges are
  * separate because they describe RAM accessed by devices.
+ *
+ * LeftOut lists the ranges that ACPI names for the host but that can't be used
+ * as windows (PCI_WINDOW_LEFT_OUT). BARs never use them. The device addresses of
+ * translated DMA must stay out of them, and so must the new BAR addresses of the
+ * other roots. A host that has one gets no new BAR address itself. LeftOut
+ * points into the allocation of Windows and is never freed on its own.
  */
 struct PciHostResources {
     struct PciAddressWindow* Windows;
     size_t                   Count;
+    struct PciAddressWindow* LeftOut;
+    size_t                   LeftOutCount;
     enum PciHostWindowPolicy Policy;
 };
 
@@ -205,6 +219,11 @@ typedef struct PciHost {
     void*                           OpContext;
 
     struct PciHostResources    Resources;
+    // What firmware set up, on an ACPI host (PciFirmwareSetupRecord). The record
+    // is NULL in every state but PciFirmwareSetupRecorded. It points to the
+    // devices of the host and is freed with it.
+    struct PciFirmwareSetup*   FirmwareSetup;
+    enum PciFirmwareSetupState FirmwareSetupState;
     uint32_t                   AcpiRootId;
     // The result of reading the DMA rules of the root, which happens once at
     // boot. A failure is stored here instead of in the window data, so it does
@@ -254,7 +273,8 @@ PciHostIsTranslated(
 }
 
 /**
- * @brief Copies the ACPI root information and CPU windows into a host.
+ * @brief Copies the ACPI root information, the CPU windows and the ranges that
+ * were left out into a host.
  * The host must not have any windows yet. The DMA status is copied even when DMA
  * is not available, so the host can still be used for configuration access and
  * interrupts. A copied failure stays for the lifetime of the host.

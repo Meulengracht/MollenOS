@@ -92,12 +92,17 @@ __HasHostControllerBars(
     return device->Bus == firmware->BusStart && device->Slot == 0 && device->Function == 0;
 }
 
-// Tells whether PciAssignHostBars will place one of the device's BARs: the
-// host's windows are assignable, and a BAR is unassigned or outside them.
+// Tells whether PciAssignHostBars may place one of the device's BARs. With
+// assignable windows it places a BAR that is unassigned or outside them. On a
+// complete ACPI host it may move any BAR, as only the look at the whole host
+// tells which ones work.
 static int
 __HasBarsToPlace(
     _In_ PciDevice_t* device)
 {
+    if (device->Host->Resources.Policy == PciHostWindowsKeepAndFill) {
+        return 1;
+    }
     if (device->Host->Resources.Policy != PciHostWindowsAssignable) {
         return 0;
     }
@@ -284,7 +289,11 @@ __PciPrepareTranslatedFunction(
     uint16_t   settings;
     oserr_t    status;
 
+    // Each group of accesses that changes a register runs in the critical
+    // section, as AML on its own thread may change the same register.
+    PciCriticalSectionEnter();
     status = PciDeviceEnableAcs(device);
+    PciCriticalSectionLeave();
     if (status != OS_EOK) {
         TRACE("__PciPrepareTranslatedFunction: ACS stays off on %u:%u:%u.%u (%u)",
             host->Identification.Segment, device->Bus, device->Slot, device->Function, status);
@@ -294,8 +303,10 @@ __PciPrepareTranslatedFunction(
         return;
     }
 
+    PciCriticalSectionEnter();
     settings = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
     if (settings == 0xFFFF) {
+        PciCriticalSectionLeave();
         WARNING("__PciPrepareTranslatedFunction: command register of %u:%u:%u.%u could not be read",
             host->Identification.Segment, device->Bus, device->Slot, device->Function);
         return;
@@ -308,6 +319,51 @@ __PciPrepareTranslatedFunction(
         PCI_COMMAND_OFFSET,
         settings & (uint16_t)~PCI_COMMAND_BUSMASTER
     );
+    PciCriticalSectionLeave();
+}
+
+// Turns the expansion ROM of a function off, when firmware left it on. No Vali code
+// reads a ROM, and its address is not recorded, so a new BAR could be placed over
+// it. The address stays in the register. Linux does the same
+// (pcibios_allocate_dev_resources, arch/x86/pci/i386.c).
+static void
+__PciDisableRom(
+    _In_ PciDevice_t* device)
+{
+    PciHost_t* host = device->Host;
+    size_t     offset;
+    uint32_t   value;
+    uint32_t   readback;
+
+    switch (device->Header->HeaderType & PCI_HEADER_TYPE_MASK) {
+        case PCI_HEADER_TYPE_NORMAL:
+            offset = PCI_ROM_OFFSET;
+            break;
+        case PCI_HEADER_TYPE_BRIDGE:
+            offset = PCI_BRIDGE_ROM_OFFSET;
+            break;
+        default:
+            // The other header types have no such register.
+            return;
+    }
+
+    PciCriticalSectionEnter();
+    value = PciRead32(host, device->Bus, device->Slot, device->Function, offset);
+    if (value == PCI_BAR_READ_FAILED || !(value & PCI_ROM_ENABLE)) {
+        PciCriticalSectionLeave();
+        return;
+    }
+    PciWrite32(host, device->Bus, device->Slot, device->Function, offset, value & ~PCI_ROM_ENABLE);
+    readback = PciRead32(host, device->Bus, device->Slot, device->Function, offset);
+    PciCriticalSectionLeave();
+
+    if (readback & PCI_ROM_ENABLE) {
+        WARNING("__PciDisableRom: expansion ROM of %u:%u:%u.%u stays on, register 0x%x",
+            host->Identification.Segment, device->Bus, device->Slot, device->Function, readback);
+        return;
+    }
+    DEBUG("PCI %u:%u:%u.%u expansion ROM turned off, register 0x%x",
+        host->Identification.Segment, device->Bus, device->Slot, device->Function, value);
 }
 
 static oserr_t
@@ -369,8 +425,10 @@ __PciCheckFunction(
     // Disable INTx interrupts for devices outside the bridge and video classes.
     if ((device->Header->Class != PCI_CLASS_BRIDGE)
         && (device->Header->Class != PCI_CLASS_VIDEO)) {
+        PciCriticalSectionEnter();
         pciSettings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);
         PciWrite16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET, pciSettings | PCI_COMMAND_INTDISABLE);
+        PciCriticalSectionLeave();
     }
 
     // Only a host whose root reports ACPI_PCI_DMA_TRANSLATED needs ACS and an
@@ -379,11 +437,18 @@ __PciCheckFunction(
         __PciPrepareTranslatedFunction(device);
     }
 
+    // Only an ACPI host has a ROM that firmware may have left on.
+    if (device->Host->AcpiRootId != 0) {
+        __PciDisableRom(device);
+    }
+
     device->Handler = PciFunctionHandlerFind(device);
     if (device->Handler != NULL && !device->IsBridge) {
+        PciCriticalSectionEnter();
         settings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);
         settings &= ~PCI_COMMAND_BUSMASTER;
         PciWrite16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET, settings | PCI_COMMAND_INTDISABLE);
+        PciCriticalSectionLeave();
     }
 
     // Keep one probe result for every user of this function. Functions whose
@@ -394,7 +459,9 @@ __PciCheckFunction(
     resources.Bus = bus;
     resources.Slot = slot;
     resources.Function = function;
-    
+    resources.Base.Class = device->Header->Class;
+    resources.Base.Subclass = device->Header->Subclass;
+
     // The BARs on the host root port are specific to the controller and are used
     // for inbound RAM, so we skip those. BARs on any other bridge are normal BARs,
     // and must be reserved when resources are assigned.
@@ -649,6 +716,7 @@ __PciWriteBusNumbers(
     uint32_t   numbers;
     uint32_t   readback;
 
+    PciCriticalSectionEnter();
     numbers = PciRead32(
         host,
         bridge->Bus,
@@ -657,6 +725,7 @@ __PciWriteBusNumbers(
         PCI_BRIDGE_BUS_NUMBERS_OFFSET
     );
     if (numbers == 0xFFFFFFFF) {
+        PciCriticalSectionLeave();
         WARNING("__PciWriteBusNumbers: bus numbers of %u:%u:%u.%u could not be read",
             host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function);
         return 0;
@@ -683,6 +752,7 @@ __PciWriteBusNumbers(
         bridge->Function,
         PCI_BRIDGE_BUS_NUMBERS_OFFSET
     );
+    PciCriticalSectionLeave();
     if ((readback & ~PCI_BRIDGE_LATENCY_TIMER_MASK) != (numbers & ~PCI_BRIDGE_LATENCY_TIMER_MASK)) {
         WARNING("__PciWriteBusNumbers: %u:%u:%u.%u rejected bus numbers %u->%u-%u (read back 0x%x)",
             host->Identification.Segment, bridge->Bus, bridge->Slot, bridge->Function,

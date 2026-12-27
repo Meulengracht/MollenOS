@@ -19,6 +19,8 @@
  * retries cleanup that failed.
  */
 
+//#define __TRACE
+
 #include <ddk/utils.h>
 #include <internal/_syscalls.h>
 #include <internal/_tls.h>
@@ -28,6 +30,13 @@
 #include <os/usched/job.h>
 #include "device-private.h"
 #include "dma-private.h"
+
+// The delays before a stop is tried again, in milliseconds. A busy answer of the
+// kernel means that the last work of a driver is still ending, which normally
+// takes a fraction of a second. No other failure is expected to pass that soon.
+#define __STOP_RETRY_BUSY_MS    10U
+#define __STOP_RETRY_FAILURE_MS 1000U
+#define __STOP_RETRY_MAX_MS     30000U
 
 static OSHandle_t g_dmaEventQueue;
 static bool       g_dmaEventsRead;
@@ -197,20 +206,30 @@ DmDmaDrainEventsLocked(void)
     return OS_EOK;
 }
 
+// Sets when the stop of the host is tried again. minimumDelay is
+// __STOP_RETRY_BUSY_MS or __STOP_RETRY_FAILURE_MS.
 static void
 __RetryDmaStop(
     _InOut_ DmDmaHost_t* host,
-    _In_ const OSTimestamp_t* now)
+    _In_ const OSTimestamp_t* now,
+    _In_ unsigned int minimumDelay)
 {
     // A retry keeps both the original ticket and any stop that already worked.
-    // The delay doubles on each failure and is capped at 30 seconds, so a
+    // The delay doubles on each attempt and is capped at 30 seconds, so a
     // kernel cleanup that keeps failing is not retried in a tight loop.
-    host->RetryDelay = host->RetryDelay == 0 ? 1 : host->RetryDelay * 2;
-    if (host->RetryDelay > 30) {
-        host->RetryDelay = 30;
+    //
+    // The delay never gets shorter until the stop has finished. A failure after
+    // busy answers waits at least one second, and a busy answer after a failure
+    // keeps doubling the longer delay.
+    host->RetryDelay *= 2;
+    if (host->RetryDelay < minimumDelay) {
+        host->RetryDelay = minimumDelay;
+    }
+    if (host->RetryDelay > __STOP_RETRY_MAX_MS) {
+        host->RetryDelay = __STOP_RETRY_MAX_MS;
     }
     host->RetryAt = *now;
-    host->RetryAt.Seconds += host->RetryDelay;
+    OSTimestampAddNsec(&host->RetryAt, &host->RetryAt, (int64_t)host->RetryDelay * NSEC_PER_MSEC);
 }
 
 static bool
@@ -255,7 +274,7 @@ __ProcessDmaStops(
             );
             if (status != OS_EOK) {
                 WARNING("DMA recovery: host %u prepare stop failed: %u", host->Device, status);
-                __RetryDmaStop(host, now);
+                __RetryDmaStop(host, now, __STOP_RETRY_FAILURE_MS);
                 continue;
             }
 
@@ -271,7 +290,7 @@ __ProcessDmaStops(
                     host->State = DmDmaHostStopUnsupported;
                 } else {
                     WARNING("DMA recovery: host %u physical stop failed: %u", host->Device, status);
-                    __RetryDmaStop(host, now);
+                    __RetryDmaStop(host, now, __STOP_RETRY_FAILURE_MS);
                 }
                 continue;
             }
@@ -283,9 +302,25 @@ __ProcessDmaStops(
             g_dmDmaState.Manager,
             &host->Ticket
         );
+        if (status == OS_EBUSY) {
+            // The kernel is still ending the last work of the driver. That is
+            // expected right after a driver has ended, so it is only a warning
+            // once the stop has stayed busy for so long that the next attempt is
+            // a second or more away.
+            __RetryDmaStop(host, now, __STOP_RETRY_BUSY_MS);
+            if (host->RetryDelay >= __STOP_RETRY_FAILURE_MS) {
+                WARNING("DMA recovery: host %u stop is still busy, next attempt in %u ms",
+                        host->Device, host->RetryDelay);
+            } else {
+                TRACE("DMA recovery: host %u stop is busy, next attempt in %u ms",
+                      host->Device, host->RetryDelay);
+            }
+            continue;
+        }
+
         if (status != OS_EOK) {
             WARNING("DMA recovery: host %u complete stop failed: %u", host->Device, status);
-            __RetryDmaStop(host, now);
+            __RetryDmaStop(host, now, __STOP_RETRY_FAILURE_MS);
             continue;
         }
 
@@ -305,6 +340,7 @@ __DmaRecoveryJob(
     DmDmaHost_t*       host;
     OSTimestamp_t      now;
     OSTimestamp_t      deadline;
+    OSTimestamp_t      sleepUntil;
     OSTimestamp_t*     waitUntil;
     oserr_t            status;
     int                eventCount;
@@ -370,8 +406,18 @@ __DmaRecoveryJob(
             // request that turns DMA on and by device removal. Other device
             // requests do not read them, so an idle binding may wait up to
             // this second before its lease is released.
-            wakeAt.tv_sec = now.Seconds + 1;
-            wakeAt.tv_nsec = now.Nanoseconds;
+            //
+            // A stop that is due earlier ends the sleep. This cannot spin. Every
+            // pending host was just tried or is not due yet, so its RetryAt is
+            // later than the time read above. One RetryAt ends at most one
+            // sleep, and the delay to the next one doubles.
+            sleepUntil = now;
+            sleepUntil.Seconds++;
+            if (waitUntil != NULL && OSTimestampCompare(waitUntil, &sleepUntil) < 0) {
+                sleepUntil = *waitUntil;
+            }
+            wakeAt.tv_sec = sleepUntil.Seconds;
+            wakeAt.tv_nsec = sleepUntil.Nanoseconds;
             if (usched_job_sleep(&wakeAt) != 0) {
                 usched_mtx_lock(&g_dmDmaLock);
                 __DmaRecoveryFailed("event backoff", OS_EUNKNOWN);
