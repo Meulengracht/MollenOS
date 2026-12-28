@@ -33,3 +33,7 @@ add_app_target(systat "" "" systat.c)
 # shutdown asks the power service (powerd) to turn the machine off or reset it
 add_app_target(shutdown "" "" shutdown.c)
 add_dependencies(shutdown service_clients)
+
+# ifconfig asks the network service (netd) for the interfaces and prints them
+add_app_target(ifconfig "" "" ifconfig/main.c ifconfig/format.c)
+add_dependencies(ifconfig service_clients)

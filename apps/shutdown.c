@@ -68,7 +68,7 @@ __AskPowerd(
 
     // powerd answers only when it refuses. Otherwise the machine goes off or
     // resets while the tool waits here.
-    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    oserr = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, 0);
     if (oserr != OS_EOK) {
         printf("shutdown: waiting for the power service failed: %u\n", oserr);
         return oserr;
