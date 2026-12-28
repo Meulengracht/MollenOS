@@ -38,6 +38,10 @@ BITS 32
 %define PE_SECTION_DATA		0x00000040
 %define PE_SECTION_ZERO		0x00000080
 
+; PELoad copies a section in units of 4 bytes and always copies one unit more
+; than fits in the raw size. It can write this many bytes past a section.
+%define PE_COPY_EXCESS 	4
+
 ; Structures
 struc PEDosHeader
     .DosMagic			resw	1		; Must contain MZ
@@ -143,11 +147,64 @@ struc PESectionHeader
 endstruc
 
 ; ********************************
+; PEGetLoadSize
+; @brief Returns the size of the load area that PELoad needs for a PE executable.
+; The size comes from the PE header, as the image in memory is larger than the file.
+; Sections are aligned to pages in memory, and data that starts as zero is not
+; stored in the file.
+;
+; @param buffer [In] Pointer to the buffer containing the PE executable
+; @returns [eax] Size of the load area in whole pages, 0 if not a PE executable
+; ********************************
+PEGetLoadSize:
+    STACK_FRAME_BEGIN32
+
+    ; Check the DOS header magic
+    mov edx, ARG0_32
+    cmp word [edx + PEDosHeader.DosMagic], DOS_MAGIC
+    jne .NotPE
+
+    ; Check PE magic
+    add edx, dword [edx + PEDosHeader.HeaderAddr]
+    cmp dword [edx + PEMainHeader.PeMagic], PE_MAGIC
+    jne .NotPE
+
+    ; Determine the kind of PE file
+    add edx, PEMainHeader_size
+    cmp word [edx], PE_OPT_MAGIC32
+    je .PE32
+    cmp word [edx], PE_OPT_MAGIC64
+    je .PE64
+
+    .NotPE:
+        xor eax, eax
+        jmp .exit
+
+    .PE32:
+        mov eax, dword [edx + PEOptionalHeader32.ImageSize]
+        jmp .align
+
+    .PE64:
+        mov eax, dword [edx + PEOptionalHeader64.SizeOfImage]
+
+    ; Page align up. The last section can fill its last page, so the
+    ; bytes that PELoad writes past a section need room as well.
+    .align:
+        add eax, PE_COPY_EXCESS + 0xFFF
+        and eax, 0xFFFFF000
+
+    .exit:
+        STACK_FRAME_END32
+        ret
+
+; ********************************
 ; PELoad
-; @brief Loads a PE executable into memory
+; @brief Loads a PE executable into memory. Nothing is copied when the image
+; does not fit in the load area. A message is printed in that case.
 ;
 ; @param buffer [In] Pointer to the buffer containing the PE executable
 ; @param destinationAddress [In] The address to load the executable to
+; @param destinationSize [In] Size of the load area at the destination address
 ; @returns [eax] Size of the image loaded, 0 if error
 ; @returns [ecx] Lower 32 bits of entry point of the image, 0 if error
 ; @returns [edx] Upper 32 bits of entry point of the image, 0 if error
@@ -223,6 +280,9 @@ PELoad:
         mov eax, dword [PEOptHeader32 + PEOptionalHeader32.ImageBase]
         add eax, dword [PEOptHeader32 + PEOptionalHeader32.EntryPoint]
         mov LVAR2_32, eax
+
+        ; Get size of the image in memory
+        mov ebx, dword [PEOptHeader32 + PEOptionalHeader32.ImageSize]
         jmp .prepare_loop
 
     .PE64:
@@ -242,6 +302,9 @@ PELoad:
         mov	LVAR2_32, eax
         mov LVAR3_32, ecx
 
+        ; Get size of the image in memory
+        mov ebx, dword [PEOptHeader64 + PEOptionalHeader64.SizeOfImage]
+
     ; Get sections
     .prepare_loop:
         xor eax, eax
@@ -251,6 +314,38 @@ PELoad:
         xor ecx, ecx
         mov cx, word [PEHeader + PEMainHeader.NumSections]
         mov LVAR5_32, ecx
+
+        ; An image without sections has nothing to load
+        test ecx, ecx
+        jz .NotPE
+
+        ; The whole image must fit in the load area
+        cmp ebx, ARG2_32
+        ja .TooLarge
+
+    ; Check the end of every section before anything is copied. A section that
+    ; goes past the load area overwrites other memory, like the file buffer
+    ; that the sections are copied from. A carry means the end is above 4 GiB.
+    mov edi, esi
+    .check_section:
+        ; The section takes up the larger of its two sizes
+        mov eax, dword [edi + PESectionHeader.VirtualSize]
+        cmp eax, dword [edi + PESectionHeader.RawDataSize]
+        jae .check_end
+        mov eax, dword [edi + PESectionHeader.RawDataSize]
+
+        .check_end:
+            add eax, PE_COPY_EXCESS
+            jc .TooLarge
+            add eax, dword [edi + PESectionHeader.VirtualAddr]
+            jc .TooLarge
+            cmp eax, ARG2_32
+            ja .TooLarge
+
+            ; Move to next section
+            add edi, PESectionHeader_size
+            dec ecx
+            jnz .check_section
 
     ; Now we need to relocate
     .section_loop:
@@ -341,6 +436,9 @@ PELoad:
             dec	dword LVAR5_32
             jnz .section_loop
             jmp .success
+
+    .TooLarge:
+        TRACE32 szImageTooLargeMessage
 
     .NotPE:
         xor eax, eax

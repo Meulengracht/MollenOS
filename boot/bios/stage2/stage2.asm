@@ -37,7 +37,6 @@ jmp LoaderEntry16
 %include "systems/a20.inc"
 %include "systems/gdt.inc"
 %include "systems/output.inc"
-%include "systems/peloader.inc"
 
 ; FileSystem Includes
 %include "filesystems/fscommon16.inc"
@@ -112,6 +111,7 @@ Continue_Part1:
 ALIGN 32
 BITS  32
 %include "systems/common32.inc"
+%include "systems/peloader.inc"
 %include "systems/memory32.inc"
 %include "systems/cpu.inc"
 %include "systems/lz.inc"
@@ -173,10 +173,11 @@ LoaderEntry32:
     mov ebx, eax ; store it in a preserved register
 
     ; Now load the PE image
+    push MEGABYTE ; size of the load area allocated above
     push KERNEL_BASE_ADDRESS
     push eax
     call PELoad
-    add esp, 8
+    add esp, 12
     test eax, eax
     jz .Stage2Failed
 
@@ -225,9 +226,17 @@ LoaderEntry32:
     mov dword [BootHeader + VBoot.PhoenixBase], eax
     mov dword [BootHeader + VBoot.PhoenixLength], ecx
 
+    ; The image needs more memory than the file, so get the size from its header
+    push eax
+    call PEGetLoadSize
+    add esp, 4
+    test eax, eax
+    jz .Stage2Failed
+    mov esi, eax ; store it in a preserved register
+
     ; Allocate memory for us to relocate the image into
     push VBOOT_MEMORY_TYPE_FIRMWARE
-    push KILOBYTE * 512 ; ASSUMPTION: 512K is enough for the bootstrapper
+    push esi
     call MemoryAllocate
     add esp, 8
     test eax, eax
@@ -238,10 +247,11 @@ LoaderEntry32:
     mov dword [BootHeader + VBoot.PhoenixBase], eax
     
     ; Now load the PE image
+    push esi ; size of the load area
     push eax ; load address
     push ebx ; file buffer
     call PELoad
-    add esp, 8
+    add esp, 12
     test eax, eax
     jz .Stage2Failed
 
@@ -371,6 +381,7 @@ szMemoryMessage      db "000000000 [vboot] initializing memory subsystem", 0x0D,
 szLoadKernelMessage  db "000000000 [vboot] loading kernel", 0x0D, 0x0A, 0x00
 szLoadRdMessage      db "000000000 [vboot] loading ramdisk", 0x0D, 0x0A, 0x00
 szLoadPhoenixMessage db "000000000 [vboot] loading bootstrapper", 0x0D, 0x0A, 0x00
+szImageTooLargeMessage db "000000000 [vboot] image does not fit its load area", 0x0D, 0x0A, 0x00
 szFinalMessage       db "000000000 [vboot] finalizing", 0x0D, 0x0A, 0x00
 szSuccess            db " [ok]", 0x0D, 0x0A, 0x00
 szFailed             db " [err]", 0x0D, 0x0A, 0x00
