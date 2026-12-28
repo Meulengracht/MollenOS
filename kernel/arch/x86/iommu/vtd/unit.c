@@ -22,22 +22,27 @@
  * context table of the bus, whose entries name the page table and domain of
  * each device on that bus. A root table with no entries blocks every device.
  *
- * VTDReadFirmwareState tells what firmware left running, before a unit is
- * created. Probe reads the capability registers. Neither writes anything.
- * Start brings up the invalidation queue and an empty root table, and turns
- * translation on. Teardown turns translation and the queue off before it frees
- * their memory. VTDUnitStop only turns translation off, right before the machine
- * powers off or resets.
+ * VTDReadFirmwareState tells what firmware left running and what the unit can
+ * do, before a unit is created. Probe reads the capability registers. Neither
+ * writes anything. Start brings up the invalidation queue and an empty root
+ * table, and turns translation on. Teardown turns translation and the queue off
+ * before it frees their memory. VTDUnitStop only turns translation off, right
+ * before the machine powers off or resets.
+ * VTDUnitSetPassThrough names functions that firmware still uses. The start then
+ * writes an entry for each of them that lets its DMA through untranslated, so
+ * they are not blocked before their first connect
+ * (docs/iommu-passthrough-until-connect.md).
  * The caller must stop all DMA through the unit before it starts or tears it
  * down.
  */
 
 #define __MODULE "VTD"
 
-#include <arch/x86/cpu.h>
-#include <arch/x86/device.h>
+#include <x86/cpu.h>
+#include <x86/device.h>
 #include <debug.h>
 #include <heap.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "private.h"
@@ -46,6 +51,9 @@
 // bits. Below 12 bits not even one page of memory could be reached.
 #define __MIN_HOST_ADDRESS_WIDTH 12U
 #define __MAX_HOST_ADDRESS_WIDTH 64U
+
+// Characters of one function in a log line, " ff:1f.7".
+#define __FUNCTION_TEXT_LENGTH 8U
 
 // Callbacks registered with the generic DMA layer. They are defined in
 // table.c and context.c.
@@ -126,17 +134,41 @@ __CheckDescription(
     return OS_EOK;
 }
 
+// Fills the ability fields of a report from its two capability registers. When
+// both read as all ones, no unit answers, and every bit would look set.
+static void
+__DescribeAbilities(
+    _InOut_ VTDFirmwareReport_t* report)
+{
+    uint64_t capability = report->Capability;
+    uint64_t extendedCapability = report->ExtendedCapability;
+
+    if (capability == UINT64_MAX && extendedCapability == UINT64_MAX) {
+        return;
+    }
+
+    report->CapabilitiesValid = true;
+    report->HasQueue = (extendedCapability & VTD_ECAP_QUEUED) != 0;
+    report->Walks3Levels = (capability & VTD_CAP_TABLE_39BIT) != 0;
+    report->Walks4Levels = (capability & VTD_CAP_TABLE_48BIT) != 0;
+    report->NeedsBufferFlush = (capability & VTD_CAP_WRITE_BUFFER) != 0;
+    report->PassesThrough = (extendedCapability & VTD_ECAP_PASS_THROUGH) != 0;
+    report->DrainsReads = (capability & VTD_CAP_DRAIN_READ) != 0;
+    report->DrainsWrites = (capability & VTD_CAP_DRAIN_WRITE) != 0;
+}
+
 oserr_t
 VTDReadFirmwareState(
     _In_  const VTDDescription_t* description,
-    _Out_ enum VTDFirmwareState*  stateOut)
+    _Out_ VTDFirmwareReport_t*    reportOut)
 {
-    uintptr_t registers;
-    uint32_t  globalStatus;
-    uint32_t  protectedMemory;
-    oserr_t   status;
+    VTDFirmwareReport_t report = { 0 };
+    uintptr_t           registers;
+    uint32_t            globalStatus;
+    uint32_t            protectedMemory;
+    oserr_t             status;
 
-    if (description == NULL || stateOut == NULL) {
+    if (description == NULL || reportOut == NULL) {
         ERROR("VTDReadFirmwareState: missing description or output pointer");
         return OS_EINVALPARAMS;
     }
@@ -162,17 +194,27 @@ VTDReadFirmwareState(
         return OS_ENOTSUPPORTED;
     }
 
+    protectedMemory = __VTDRead32(registers, VTD_PROTECTED_MEMORY);
+    report.GlobalStatus = globalStatus;
+    report.Capability = __VTDRead64(registers, VTD_CAPABILITY);
+    report.ExtendedCapability = __VTDRead64(registers, VTD_EXTENDED_CAPABILITY);
+    report.TranslationOn = (globalStatus & VTD_GLOBAL_TRANSLATION) != 0;
+    report.QueueOn = (globalStatus & VTD_GLOBAL_QUEUE) != 0;
+    report.RemappingOn = (globalStatus & VTD_GLOBAL_REMAPPING) != 0;
+    report.ProtectedMemoryOn =
+        (protectedMemory & (VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0;
+    __DescribeAbilities(&report);
+
     // Translation comes first. With it on, the devices behind the unit depend
     // on firmware tables, whatever else is on.
-    protectedMemory = __VTDRead32(registers, VTD_PROTECTED_MEMORY);
-    if ((globalStatus & VTD_GLOBAL_TRANSLATION) != 0) {
-        *stateOut = VTDFirmwareTranslating;
-    } else if ((globalStatus & (VTD_GLOBAL_QUEUE | VTD_GLOBAL_REMAPPING)) != 0 ||
-               (protectedMemory & (VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0) {
-        *stateOut = VTDFirmwareInUse;
+    if (report.TranslationOn) {
+        report.State = VTDFirmwareTranslating;
+    } else if (report.QueueOn || report.RemappingOn || report.ProtectedMemoryOn) {
+        report.State = VTDFirmwareInUse;
     } else {
-        *stateOut = VTDFirmwareIdle;
+        report.State = VTDFirmwareIdle;
     }
+    *reportOut = report;
 
     TRACE("VTDReadFirmwareState: unit %llx, global status %x, protected memory %x",
           description->RegisterBase, globalStatus, protectedMemory);
@@ -410,6 +452,96 @@ VTDUnitCreate(
     return OS_EOK;
 }
 
+// Logs one warning that says what a unit does with a list of functions until
+// each of them is connected. count is at most VTD_MAX_PASS_THROUGH. The line then
+// fits in one log message (OSKERNELLOG_MESSAGE_MAX).
+static void
+__WarnFunctions(
+    _In_ VTDUnit_t*      unit,
+    _In_ const char*     action,
+    _In_ const uint16_t* requesterIDs,
+    _In_ uint32_t        count)
+{
+    char text[VTD_MAX_PASS_THROUGH * __FUNCTION_TEXT_LENGTH + 1U];
+
+    // A requester ID holds the bus in bits 15:8, the device in bits 7:3 and the
+    // function in bits 2:0.
+    text[0] = '\0';
+    for (uint32_t index = 0; index < count; index++) {
+        snprintf(
+            &text[index * __FUNCTION_TEXT_LENGTH],
+            __FUNCTION_TEXT_LENGTH + 1U,
+            " %02x:%02x.%x",
+            (unsigned int)requesterIDs[index] >> 8,
+            ((unsigned int)requesterIDs[index] >> 3) & 0x1FU,
+            (unsigned int)requesterIDs[index] & 0x7U
+        );
+    }
+
+    WARNING("__WarnFunctions: VT-d unit at %llx, segment %u, %s until they are connected:%s",
+            unit->Description.RegisterBase, unit->Description.Segment, action, &text[0]);
+}
+
+// Keeps the list for the start. Entered with the unit mutex held. No address
+// space can exist before the start, so the domain ID of the pass through entries
+// is still free here.
+static oserr_t
+__SetPassThroughLocked(
+    _In_ VTDUnit_t*      unit,
+    _In_ const uint16_t* requesterIDs,
+    _In_ uint32_t        count)
+{
+    VTDPassThrough_t* list = &unit->PassThrough;
+
+    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed || list->Count != 0) {
+        WARNING("__SetPassThroughLocked: the unit at %llx was started or already has a list",
+                unit->Description.RegisterBase);
+        return OS_EBUSY;
+    }
+
+    for (uint32_t index = 0; index < count; index++) {
+        for (uint32_t previous = 0; previous < index; previous++) {
+            if (requesterIDs[previous] == requesterIDs[index]) {
+                ERROR("__SetPassThroughLocked: requester %x is listed twice at %llx",
+                      (uint32_t)requesterIDs[index], unit->Description.RegisterBase);
+                return OS_EINVALPARAMS;
+            }
+        }
+    }
+
+    if ((unit->ExtendedCapability & VTD_ECAP_PASS_THROUGH) == 0) {
+        __WarnFunctions(unit, "can't pass through and refuses these functions", requesterIDs, count);
+        return OS_ENOTSUPPORTED;
+    }
+
+    for (uint32_t index = 0; index < count; index++) {
+        list->RequesterIDs[index] = requesterIDs[index];
+        list->States[index] = VTDPassThroughListed;
+    }
+    list->Count = count;
+    unit->DomainIDs[0] |= 1ULL << VTD_PASS_THROUGH_DOMAIN_ID;
+    return OS_EOK;
+}
+
+oserr_t
+VTDUnitSetPassThrough(
+    _In_ VTDUnit_t*      unit,
+    _In_ const uint16_t* requesterIDs,
+    _In_ uint32_t        count)
+{
+    oserr_t status;
+
+    if (unit == NULL || requesterIDs == NULL || count == 0 || count > VTD_MAX_PASS_THROUGH) {
+        ERROR("VTDUnitSetPassThrough: missing unit or list, or invalid count %u", count);
+        return OS_EINVALPARAMS;
+    }
+
+    DMAIOMMUUnitLock(unit->Base.Backend);
+    status = __SetPassThroughLocked(unit, requesterIDs, count);
+    DMAIOMMUUnitUnlock(unit->Base.Backend);
+    return status;
+}
+
 // Waits until the global status bit of the last global command shows the
 // value that command asked for. Checks the queue for errors on every pass,
 // so an error is not hidden behind a status bit that did change.
@@ -594,9 +726,9 @@ __EnableQueue(
     return __RunCommand(unit, VTD_GLOBAL_QUEUE, __VTDSwitchOn, deadline);
 }
 
-// Gives the unit the address of the empty root table. A unit whose walks are
-// not coherent reads the table from memory, so the zeroed page is flushed out
-// of the CPU caches first. The root table address carries translation table
+// Gives the unit the address of the root table. A unit whose walks are not
+// coherent reads the table from memory, so the page is flushed out of the CPU
+// caches first. The root table address carries translation table
 // mode 0 (legacy mode) in bits 11:10.
 static oserr_t
 __SetRootTable(
@@ -620,7 +752,8 @@ __SetRootTable(
 //    drop them.
 // 3. The root table is set before the global invalidations, so they drop
 //    whatever the unit cached from firmware tables.
-// 4. Translation goes on last, when the unit sees only the empty root table.
+// 4. Translation goes on last, when the unit sees only the root table of the
+//    kernel. It is empty apart from the pass through entries.
 // StartProgress records each step, so teardown knows what to undo.
 static oserr_t
 __StartHardware(
@@ -657,9 +790,10 @@ __StartHardware(
     return OS_EOK;
 }
 
-// Checks that firmware left the unit idle, takes the table memory, and then
-// brings the unit up within one 100 ms budget. The budget begins after the
-// allocation and covers the hardware waits only, as in the SMMU backends.
+// Checks that firmware left the unit idle, takes the table memory, writes the
+// pass through entries, and then brings the unit up within one 100 ms budget.
+// The budget begins after the last allocation and covers the hardware waits
+// only, as in the SMMU backends.
 // Entered with the unit mutex held through DMAIOMMUUnitBaseStart.
 static oserr_t
 __StartLocked(
@@ -687,6 +821,12 @@ __StartLocked(
         return status;
     }
 
+    // Logs why it fails. VTDUnitDestroy frees the tables then.
+    status = VTDPassThroughWriteEntries(unit);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     // Nothing has been written to the unit yet. If the budget cannot begin,
     // the start fails and VTDUnitDestroy frees the memory without a register
     // write.
@@ -706,6 +846,15 @@ __StartLocked(
     if (status != OS_EOK) {
         WARNING("__StartLocked: unit failed during start at %llx", unit->Description.RegisterBase);
         return status;
+    }
+
+    if (unit->PassThrough.Count != 0) {
+        __WarnFunctions(
+            unit,
+            "passes these functions through",
+            unit->PassThrough.RequesterIDs,
+            unit->PassThrough.Count
+        );
     }
 
     TRACE("__StartLocked: unit at %llx translates, %u table levels, address limit %llx",
@@ -887,8 +1036,8 @@ __FreePage(
 // Returns the context table pages, the other pages and the pool. The unit
 // must be stopped, so it no longer reads or writes them. Context tables stay
 // allocated, and linked into the root table, from the first connect on a bus
-// until here (D8). A page that was freed before a retry of this call has
-// length 0 and is skipped.
+// until here (D8). Those of the pass through list are linked from the start on.
+// A page that was freed before a retry of this call has length 0 and is skipped.
 static oserr_t
 __FreeControlMemory(
     _In_ VTDUnit_t* unit)

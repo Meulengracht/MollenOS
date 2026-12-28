@@ -1,0 +1,5 @@
+add_subdirectory(mp)
+add_subdirectory(smbios)
+if (VALI_BUILD_FEATURE_ACPI)
+    add_subdirectory(acpi)
+endif ()

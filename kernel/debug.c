@@ -18,6 +18,7 @@
 #define __MODULE "DBGI"
 //#define __TRACE
 
+#include <arch/mmu.h>
 #include <arch/thread.h>
 #include <arch/utils.h>
 #include <debug.h>
@@ -46,6 +47,49 @@ DebugBreakpoint(
     return OS_EOK;
 }
 
+// The page gets into the page table only after it was zeroed. Other threads of the process
+// can use it from that moment on, and they must neither see old contents nor lose what they
+// have written.
+static oserr_t
+__CommitZeroedPage(
+        _In_ MemorySpace_t* memorySpace,
+        _In_ uintptr_t      pageAddress,
+        _In_ unsigned int   attributes)
+{
+    uintptr_t frame;
+    oserr_t   oserr;
+
+    oserr = AllocatePhysicalMemory(0, 1, &frame);
+    if (oserr != OS_EOK) {
+        ERROR("__CommitZeroedPage: no memory for 0x%" PRIxIN ": %u", pageAddress, oserr);
+        return oserr;
+    }
+
+    oserr = ArchMmuZeroFrame(frame, attributes);
+    if (oserr != OS_EOK) {
+        ERROR("__CommitZeroedPage: ArchMmuZeroFrame 0x%" PRIxIN " failed: %u", frame, oserr);
+        FreePhysicalMemory(1, &frame);
+        return oserr;
+    }
+
+    oserr = MemorySpaceCommit(
+            memorySpace,
+            pageAddress,
+            &frame,
+            GetMemorySpacePageSize(),
+            0,
+            MAPPING_PHYSICAL_FIXED
+    );
+    if (oserr != OS_EOK) {
+        // OS_EEXISTS means that another thread was first, and its page stays
+        FreePhysicalMemory(1, &frame);
+        if (oserr != OS_EEXISTS) {
+            ERROR("__CommitZeroedPage: MemorySpaceCommit 0x%" PRIxIN " failed: %u", pageAddress, oserr);
+        }
+    }
+    return oserr;
+}
+
 static oserr_t
 __MapFaultingAddress(
         _In_ OSMemoryDescriptor_t* descriptor,
@@ -53,6 +97,7 @@ __MapFaultingAddress(
 {
     MemorySpace_t* memorySpace = GetCurrentMemorySpace();
     size_t         pageSize = GetMemorySpacePageSize();
+    uintptr_t      pageAddress = address & ~(pageSize - 1);
     oserr_t        oserr;
 
     // Otherwise, commit the page and continue without anyone noticing, and handle race-conditions
@@ -63,27 +108,18 @@ __MapFaultingAddress(
             descriptor->StartAddress,
             address
         );
+    } else if (descriptor->Attributes & MAPPING_CLEAN) {
+        oserr = __CommitZeroedPage(memorySpace, pageAddress, descriptor->Attributes);
     } else {
         uintptr_t physicalAddress;
         oserr = MemorySpaceCommit(
                 memorySpace,
-                address,
+                pageAddress,
                 &physicalAddress,
                 pageSize,
                 0,
                 0
         );
-        if (oserr == OS_EOK) {
-            // If the mapping has the attribute CLEAN, then we zero each
-            // allocated page. However if the mapping was read-only, we cannot
-            // zero the pages. And only do it in the case of OS_EOK, as that means
-            // a physical page was actually comitted.
-            bool readOnly = (descriptor->Attributes & MAPPING_READONLY) != 0;
-            bool shouldClean = (descriptor->Attributes & MAPPING_CLEAN) != 0;
-            if (!readOnly && shouldClean) {
-                memset((void*)(address & (pageSize - 1)), 0, pageSize);
-            }
-        }
     }
     if (oserr == OS_EEXISTS) {
         oserr = OS_EOK;
@@ -117,8 +153,12 @@ __HandleUserspaceFault(
             return OSPAGEFAULT_RESULT_OVERFLOW;
         }
     } else if (descriptor->Attributes & MAPPING_TRAPPAGE) {
+        // Only the handler in userspace knows what belongs in the page. It fills
+        // the page and commits it afterwards. If the page was committed here, the
+        // commit of the handler would fail, and another thread of the process
+        // could read the page before it is filled.
         TRACE("DebugPageFault trappage hit 0x%" PRIxIN, address);
-        result = OSPAGEFAULT_RESULT_TRAP;
+        return OSPAGEFAULT_RESULT_TRAP;
     }
 
     if (__MapFaultingAddress(descriptor, address) != OS_EOK) {

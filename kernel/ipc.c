@@ -41,9 +41,11 @@ enum __DeadlineState {
 
 /**
  * @brief How the messages of one send wait for room.
- * Options holds the async context and the deadline that a wait gets. Deadline is
- * the kernel copy of the deadline, and is only valid when Options.deadline is not
- * NULL. DeadlineState keeps the answer of the clock for the next messages.
+ * Options holds the async context and the deadline that a wait gets. A message
+ * only waits when there is a deadline, and never with STREAMBUFFER_NO_BLOCK in the
+ * flags. Deadline is the kernel copy of the deadline, and is only valid when
+ * Options.deadline is not NULL. DeadlineState keeps the answer of the clock for
+ * the next messages.
  */
 struct __SendWait {
     streambuffer_rw_options_t Options;
@@ -51,19 +53,23 @@ struct __SendWait {
     enum __DeadlineState      DeadlineState;
 };
 
-// Reserves room for one packet in the receiver's ring. Returns the length of the
-// packet, or 0 when there is no reservation.
+// Reserves room for one packet in the receiver's ring. Returns OS_EOK when the
+// room is reserved. With any other result nothing is reserved and nothing was
+// written.
 //
-// A send with a deadline first tries without waiting, so a ring with room costs
-// no clock read. A 0 from that try means "no room now, or refused for good". The
-// ring does not say which one it is. If the deadline has passed, the send fails
-// in both cases. A wait would also fork a caller that has an async context, and
-// the write loop would start over and fork again.
+// A try never waits, so a ring with room costs no clock read. A failed try means
+// "no room now, or refused for good". Without a deadline the send ends there with
+// OS_EBUSY, in both cases. Only a caller that names a deadline waits for room.
+// When the deadline has passed, the send ends with OS_ETIMEOUT. Otherwise it waits
+// for a change of the ring and tries again. The wait refuses a packet that the
+// ring never takes.
 //
-// If the deadline has not passed, the second try may wait. This is safe in both
-// cases. A full ring is waited for as asked. A packet that is too large, or a
-// ring that is disabled or ended, is refused again before any wait.
-static size_t
+// A thread sleeps in the wait. A caller with an async context gets a wait record,
+// and the wait returns OS_EFORKED at once. This function returns that to its
+// caller, and the job in userspace waits and then makes the whole send again.
+// With a deadline OS_EBUSY means that no record was free, so the job must try
+// again later.
+static oserr_t
 __ReservePacket(
     _In_ streambuffer_t*            stream,
     _In_ size_t                     length,
@@ -72,12 +78,19 @@ __ReservePacket(
 {
     streambuffer_rw_options_t tryOptions = { .flags = STREAMBUFFER_NO_BLOCK };
     OSTimestamp_t             now;
-    size_t                    bytesReserved;
+    oserr_t                   oserr;
 
-    if (wait->Options.deadline != NULL) {
-        bytesReserved = streambuffer_write_packet_start(stream, length, &tryOptions, packetCtx);
-        if (bytesReserved != 0) {
-            return bytesReserved;
+    for (;;) {
+        if (streambuffer_write_packet_start(stream, length, &tryOptions, packetCtx) != 0) {
+            return OS_EOK;
+        }
+
+        if (wait->Options.flags & STREAMBUFFER_NO_BLOCK) {
+            return OS_EBUFFER;
+        }
+
+        if (wait->Options.deadline == NULL) {
+            return OS_EBUSY;
         }
 
         if (wait->DeadlineState == __DEADLINE_NOT_CHECKED) {
@@ -90,10 +103,19 @@ __ReservePacket(
         }
 
         if (wait->DeadlineState == __DEADLINE_PASSED) {
-            return 0;
+            return OS_ETIMEOUT;
+        }
+
+        oserr = streambuffer_wait_packet_room(stream, length, &wait->Options);
+        if (oserr == OS_ENOTSUPPORTED) {
+            return OS_EBUSY;
+        }
+
+        // The ring changed or the wait was woken, so there can be room now.
+        if (oserr != OS_EOK && oserr != OS_EINTERRUPTED) {
+            return oserr;
         }
     }
-    return streambuffer_write_packet_start(stream, length, &wait->Options, packetCtx);
 }
 
 static oserr_t
@@ -104,7 +126,6 @@ __AllocateMessage(
     _Out_ uuid_t*                    destinationGlobalHandleIDOut)
 {
     streambuffer_t* stream;
-    size_t          bytesAvailable;
     size_t          payloadLength = message->Length;
     size_t          bytesToAllocate;
     uuid_t          destinationGlobalHandleID;
@@ -132,15 +153,15 @@ __AllocateMessage(
         return oserr;
     }
 
-    bytesAvailable = __ReservePacket(
+    oserr = __ReservePacket(
         stream,
         bytesToAllocate,
         wait,
         packetCtx
     );
-    if (!bytesAvailable) {
+    if (oserr != OS_EOK) {
         ReleaseGlobalHandle(destinationGlobalHandleID);
-        return OS_ENOENT;
+        return oserr;
     }
     
     *destinationGlobalHandleIDOut = destinationGlobalHandleID;
@@ -244,20 +265,13 @@ IpcContextSendMultiple(
     }
 
     // The deadline is an absolute time on the monotonic clock in user memory.
-    // It is read once, here, and a synchronous send gets the kernel copy.
-    // A wait that can fork (asyncContext != NULL) keeps the user pointer. The
-    // forked thread goes on with a copy of this kernel stack at another
-    // address, so a pointer to wait.Deadline would point into the stack of the
-    // thread that has returned. The caller keeps its deadline until the call
-    // completes. The copy below still checks that the deadline can be read.
+    // It is read once, here, and every wait gets the kernel copy.
     if (deadline != NULL) {
         oserr = MemorySpaceCopyFromUser(&wait.Deadline, deadline, sizeof(OSTimestamp_t));
         if (oserr != OS_EOK) {
             return oserr;
         }
-        if (asyncContext == NULL) {
-            wait.Options.deadline = &wait.Deadline;
-        }
+        wait.Options.deadline = &wait.Deadline;
     }
 
     // All IPC messages must be sent from a valid security context.
@@ -268,9 +282,20 @@ IpcContextSendMultiple(
     
     for (int i = 0; i < messageCount; i++) {
         oserr_t status = __SendMessage(messages[i], &wait, secCtx);
+        if (i == 0 && (status == OS_EFORKED || status == OS_EBUSY || status == OS_ETIMEOUT)) {
+            // Nothing was sent, so the caller can make the same send again.
+            return status;
+        }
         if (status != OS_EOK) {
             // todo store status in context and return incomplete
             return OS_EINCOMPLETE;
+        }
+
+        // A send with an async context starts again at its first message after a
+        // wait. So once a message is sent, the next ones must not wait, or the
+        // first ones would be sent twice.
+        if (asyncContext != NULL) {
+            wait.Options.flags = STREAMBUFFER_NO_BLOCK;
         }
     }
     return OS_EOK;

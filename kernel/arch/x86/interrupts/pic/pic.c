@@ -15,28 +15,36 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- *
- * MollenOS X86-32 PIC (Programmable Interrupt Controller)
- *
+ * x86 PIC (Programmable Interrupt Controller), the two 8259 chips. Used on both
+ * i386 and amd64.
  */
 
 #include <arch/io.h>
-#include <arch/x86/apic.h>
-#include <arch/x86/pic.h>
+#include <arch/x86/arch.h>
+#include <x86/pic.h>
+#include <x86/interrupt_lock.h>
+
+// The vector of the first line of each PIC. A PIC adds the number of its line to
+// it. The vector of a line must be its interrupt table index, which is
+// INTERRUPT_PHYSICAL_BASE plus the line (X86InterruptLineToTableIndex).
+#define __PIC_PRIMARY_VECTOR_BASE   INTERRUPT_PHYSICAL_BASE
+#define __PIC_SECONDARY_VECTOR_BASE (INTERRUPT_PHYSICAL_BASE + PIC_LINE_SECONDARY)
+
+// A PIC replaces the lowest three bits of its vector base with the line number.
+_Static_assert((__PIC_PRIMARY_VECTOR_BASE & 7) == 0, "The vector base of a PIC must be a multiple of 8");
+_Static_assert((__PIC_SECONDARY_VECTOR_BASE & 7) == 0, "The vector base of a PIC must be a multiple of 8");
 
 static int g_elcrInitialized = 0;
 
-/* PicGetElcr 
- * Retrieves the elcr status register(s). */
-oserr_t
-PicGetElcr(
+// Retrieves the ELCR status register(s). Caller holds X86InterruptLock when
+// reading concurrently with line updates.
+static oserr_t
+__PicGetElcr(
     _Out_ uint16_t* Elcr)
 {
-    // Variables
-    uint16_t Status     = 0;
-    size_t Storage      = 0;
+    uint16_t Status = 0;
+    size_t   Storage = 0;
 
-    // Read registers and combine values
     if (ReadDirectIo(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, &Storage) != OS_EOK) {
         return OS_EUNKNOWN;
     }
@@ -46,59 +54,53 @@ PicGetElcr(
     }
     Status |= (Storage & 0xFF);
 
-    // Update out and return
     *Elcr = Status;
     return OS_EOK;
 }
 
-/* PicInitialize
- * Initializes the legacy PIC and disables it. This is the preffered
- * behaviour at the moment as we only support APIC systems for now. */
 void
 PicInitialize(void)
 {
-    // Variables
-    uint16_t Status     = 0;
-    size_t Storage      = 0;
+    uint16_t Status = 0;
+    size_t   Storage = 0;
 
     // Initialize controller 1
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW1, 1,    PIC_ICW1_SELECT | PIC_ICW1_ICW4); // Enable
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW2, 1,    0x20); // Remap primary PIC to 0x20 - 0x28
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW3, 1,    PIC_ICW3_CASCADE); // Cascade mode
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW4, 1,    PIC_ICW4_MICROPC); // Enable i86 mode
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW1, 1,    PIC_ICW1_SELECT | PIC_ICW1_ICW4);
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW2, 1,    __PIC_PRIMARY_VECTOR_BASE);
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW3, 1,    PIC_ICW3_CASCADE);
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW4, 1,    PIC_ICW4_MICROPC);
 
     // Initialize controller 2
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW1, 1,  PIC_ICW1_SELECT | PIC_ICW1_ICW4); // Enable
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW2, 1,  0x28); // Remap Secondary PIC to 0x28 - 0x30
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW3, 1,  PIC_ICW3_SLAVE); // Slave mode
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW4, 1,  PIC_ICW4_MICROPC); // Enable i86 mode
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW1, 1,  PIC_ICW1_SELECT | PIC_ICW1_ICW4);
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW2, 1,  __PIC_SECONDARY_VECTOR_BASE);
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW3, 1,  PIC_ICW3_SLAVE);
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW4, 1,  PIC_ICW4_MICROPC);
 
-    // Mask out controllers IMR
-	WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR,   1, 0xFF); // except for cascade? (0xFB)
+    // Mask every device line. The cascade line of the first PIC stays open, as
+    // nothing else would open it when a line of the second PIC is enabled. The
+    // second PIC is fully masked, so nothing arrives through it until then. This
+    // also holds in APIC mode, where no line of the PIC is ever enabled.
+    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR,   1, 0xFF & ~(1 << PIC_LINE_CASCADE));
     WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, 0xFF);
 
-    // Setup OCW's
+    // Send initial non-specific EOIs.
     WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY,   1, 0x20);
     WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);
     
-    // Clear out any outstanding ISR's
+    // Clear any in-service interrupts left by firmware.
     ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, &Storage);
     WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x08 | 0x03);
     ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, &Storage);
     WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x08 | 0x03);
     
-    // Initialize the ELCR if present
-    // We do this by verifying irq 0, 1, 2, 8 and 13 are edge triggered
-    // If the bit is set, it's level triggered.
-    PicGetElcr(&Status);
-    if ((Status & (PIC_ELCR_MASK(0) | PIC_ELCR_MASK(1) | PIC_ELCR_MASK(2) |
-        PIC_ELCR_MASK(8) | PIC_ELCR_MASK(13))) != 0) {
-        // Not Present
-        g_elcrInitialized = 0;
-    }
-    else {
-        // Present
+    // Detect ELCR presence by verifying that IRQs 0, 1, 2, 8 and 13 are edge
+    // triggered (bit clear).
+    if (__PicGetElcr(&Status) == OS_EOK &&
+        (Status & (PIC_ELCR_MASK(0) | PIC_ELCR_MASK(1) | PIC_ELCR_MASK(2) |
+        PIC_ELCR_MASK(8) | PIC_ELCR_MASK(13))) == 0) {
         g_elcrInitialized = 1;
+    } else {
+        g_elcrInitialized = 0;
     }
 }
 
@@ -108,111 +110,94 @@ PicIsElcrPresent(void)
     return g_elcrInitialized;
 }
 
-/* PicConfigureLine
- * Configures an interrupt line by enabling it and specifying
- * an interrupt mode for the pin. The interrupt mode can only be
- * specified on ELCR systems. The read, modify and write of the ELCR and the
- * IMR run under the controller lock, as the one-shot dispatch masks a line
- * from interrupt context on any CPU. */
 void
 PicConfigureLine(
-    _In_ int        Irq,
-    _In_ int        Enable,
-    _In_ int        LevelTriggered)
+    _In_ int Irq,
+    _In_ int Enable,
+    _In_ int LevelTriggered)
 {
-    // Variables
-    uint16_t Status     = 0;
-    size_t Mask         = 0;
+    uint16_t Status = 0;
+    size_t   Mask = 0;
 
-    ApicLock();
+    // The read, modify, and write of the ELCR and IMR run under the shared
+    // controller lock, because one-shot dispatch masks lines from interrupt
+    // context on any CPU.
+    X86InterruptLock();
 
-    // Configure for either level/edge
     if (g_elcrInitialized == 1 && LevelTriggered != -1) {
-        PicGetElcr(&Status);
-        if (LevelTriggered == 1) {
-            Status |= PIC_ELCR_MASK(Irq);
-        }
-        else {
-            Status &= ~(PIC_ELCR_MASK(Irq));
-        }
-        if (Irq >= 8) {
-            WriteDirectIo(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, Status >> 8);
-        }
-        else {
-            WriteDirectIo(DeviceIoPortBased, PIC_PORT_ELCR, 1, Status & 0xff);
+        if (__PicGetElcr(&Status) == OS_EOK) {
+            if (LevelTriggered == 1) {
+                Status |= PIC_ELCR_MASK(Irq);
+            } else {
+                Status &= ~(PIC_ELCR_MASK(Irq));
+            }
+            if (Irq >= 8) {
+                WriteDirectIo(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, Status >> 8);
+            } else {
+                WriteDirectIo(DeviceIoPortBased, PIC_PORT_ELCR, 1, Status & 0xff);
+            }
         }
     }
 
-    // Determine whether or not mask/unmask
     if (Enable != -1) {
         if (Enable == 0) {
             if (Irq >= 8) {
                 ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
                 WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, Mask | (1 << (Irq - 8)));
-            }
-            else {
+            } else {
                 ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1,  Mask | (1 << Irq));
+                WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, Mask | (1 << Irq));
             }
-        }
-        else {
+        } else {
             if (Irq >= 8) {
                 ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
                 WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, Mask & ~(1 << (Irq - 8)));
-            }
-            else {
+            } else {
                 ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1,  Mask & ~(1 << Irq));
+                WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, Mask & ~(1 << Irq));
             }
         }
     }
 
-    ApicUnlock();
+    X86InterruptUnlock();
 }
 
-/* PicGetConfiguration
- * Retrieves the current configuration for the given Irq and
- * its current status. */
 void
 PicGetConfiguration(
-    _In_  int       Irq,
-    _Out_ int*      Enabled,
-    _Out_ int*      LevelTriggered)
+    _In_  int  Irq,
+    _Out_ int* Enabled,
+    _Out_ int* LevelTriggered)
 {
-    // Variables
-    uint16_t Status     = 0;
-    size_t Mask         = 0;
+    uint16_t Status = 0;
+    size_t   Mask = 0;
 
-    // Set initial
-    *Enabled            = 0;
-    *LevelTriggered     = 0;
+    *Enabled = 0;
+    *LevelTriggered = 0;
 
-    // Configure for either level/edge
-    if (g_elcrInitialized == 1) {
-        PicGetElcr(&Status);
+    X86InterruptLock();
+
+    if (g_elcrInitialized == 1 && __PicGetElcr(&Status) == OS_EOK) {
         if (Status & PIC_ELCR_MASK(Irq)) {
             *LevelTriggered = 1;
         }
     }
 
-    // Determine whether or not mask/unmask
     if (Irq >= 8) {
         ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
         Irq -= 8;
-    }
-    else {
+    } else {
         ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
     }
+
+    X86InterruptUnlock();
     *Enabled = (Mask & (1 << Irq)) == 0 ? 1 : 0;
 }
 
-/* PicSendEoi
- * Signals end of interrupt service for the appropriate pic chip */
 void
 PicSendEoi(
-    _In_ int        Irq)
+    _In_ int Irq)
 {
-	if(Irq >= 8) {
+    if (Irq >= 8) {
         WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);
     }
     WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x20);

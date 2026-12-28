@@ -18,9 +18,9 @@
  * IOREGSEL (offset 0x00) selects one 32-bit register of the I/O APIC, and
  * IOWIN (offset 0x10) reads or writes the selected register. Every CPU uses
  * the same pair, so a select and the access that follows must never be split
- * by another CPU. apicio.c takes its controller lock around them. The host
- * test testing/x86_ioapic_mask_test.py defines this header's guard and
- * replaces these functions with a model of the registers.
+ * by another CPU. apicio.c takes the controller lock (X86InterruptLock) around
+ * them. The host test testing/x86_ioapic_mask_test.py defines this header's
+ * guard and replaces these functions with a model of the registers.
  */
 
 #ifndef __VALI_X86_IOAPIC_REGISTERS_H__

@@ -31,7 +31,7 @@
 #define __VTD_REGISTERS_H__
 
 #include <os/osdefs.h>
-#include <x86/iommu/mmio.h>
+#include <x86/mmio.h>
 
 // The smallest register window a unit can have, one 4 KiB page. It holds
 // every register at a fixed offset below.
@@ -69,9 +69,12 @@
 // so every change to a table needs an invalidation.
 #define VTD_CAP_CACHING_MODE       (1ULL << 7)
 // SAGAW, bits 12:8: which table depths the unit can walk. Bit 1 of the field
-// is 39 address bits (3 levels), bit 2 is 48 address bits (4 levels).
+// is 39 address bits (3 levels), bit 2 is 48 address bits (4 levels) and bit 3 is
+// 57 address bits (5 levels). Linux names no single bits. QEMU has names for the
+// first two only.
 #define VTD_CAP_TABLE_39BIT        (0x2ULL << 8)
 #define VTD_CAP_TABLE_48BIT        (0x4ULL << 8)
+#define VTD_CAP_TABLE_57BIT        (0x8ULL << 8)
 // MGAW, bits 21:16: the widest device address the unit translates, minus one.
 #define VTD_CAP_WIDTH_SHIFT        16U
 #define VTD_CAP_WIDTH_MASK         0x3FULL
@@ -94,6 +97,10 @@
 #define VTD_ECAP_COHERENT          (1ULL << 0)
 // QI, bit 1: the unit has the invalidation queue.
 #define VTD_ECAP_QUEUED            (1ULL << 1)
+// PT, bit 6: a context entry can pass the DMA of its device through
+// untranslated (VTD_CONTEXT_PASS_THROUGH). Checked against Linux 6.12
+// (ecap_pass_through) and QEMU 9.2.0 (VTD_ECAP_PT).
+#define VTD_ECAP_PASS_THROUGH      (1ULL << 6)
 
 // Global command and global status bits. The status bit of a command is at
 // the same position as the command bit.
@@ -239,12 +246,15 @@
 // each device and function on the bus, indexed by bits 7:0 of the requester
 // ID.
 // Word 0: present (bit 0), fault processing disable (bit 1, kept 0 so faults
-// are recorded), translation type (bits 3:2, 0 means "translate through the
-// page table") and the physical address of the page table root (bits 63:12).
+// are recorded), translation type (bits 3:2) and the physical address of the
+// page table root (bits 63:12). Type 0 means "translate through the page
+// table". Type 2 is pass through: the device address is the physical address,
+// and the entry names no page table.
 // Word 1: address width (bits 2:0) and domain ID (bits 23:8). The address
 // width is the number of table levels minus 2: 1 for 3 levels (39 bits), 2
-// for 4 levels (48 bits).
+// for 4 levels (48 bits), 3 for 5 levels (57 bits).
 #define VTD_CONTEXT_PRESENT        (1ULL << 0)
+#define VTD_CONTEXT_PASS_THROUGH   (2ULL << 2)
 #define VTD_CONTEXT_WORDS          2U
 #define VTD_CONTEXT_WIDTH(levels)  ((uint64_t)(levels) - 2U)
 #define VTD_CONTEXT_DOMAIN_SHIFT   8U
@@ -271,7 +281,7 @@
 
 // Host unit tests compile with VTD_TEST to send register reads, writes and
 // barriers to a register model. Production kernel builds have no runtime
-// dispatch and call the MMIO helpers of <x86/iommu/mmio.h>.
+// dispatch and call the MMIO helpers of <x86/mmio.h>.
 #ifdef VTD_TEST
 uint32_t VTDTestRead32(uintptr_t base, unsigned int offset);
 uint64_t VTDTestRead64(uintptr_t base, unsigned int offset);
@@ -284,11 +294,11 @@ void VTDTestBarrier(void);
 #define __VTDWrite64 VTDTestWrite64
 #define __VTDBarrier VTDTestBarrier
 #else
-#define __VTDRead32 __X86IOMMURead32
-#define __VTDRead64 __X86IOMMURead64
-#define __VTDWrite32 __X86IOMMUWrite32
-#define __VTDWrite64 __X86IOMMUWrite64
-#define __VTDBarrier __X86IOMMUBarrier
+#define __VTDRead32 X86MmioRead32
+#define __VTDRead64 X86MmioRead64
+#define __VTDWrite32 X86MmioWrite32
+#define __VTDWrite64 X86MmioWrite64
+#define __VTDBarrier X86MmioBarrier
 #endif
 
 #endif //!__VTD_REGISTERS_H__

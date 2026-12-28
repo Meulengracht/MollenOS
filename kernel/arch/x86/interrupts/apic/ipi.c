@@ -1,0 +1,140 @@
+/**
+ * Copyright 2022, Philip Meulengracht
+ *
+ * This program is free software : you can redistribute it and / or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation ? , either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <assert.h>
+#include <arch/irqstate.h>
+#include <arch/utils.h>
+#include <immintrin.h>
+#include "internal.h"
+
+#define __APIC_DELIVERY_SPIN_LIMIT 1000000U
+
+static oserr_t
+__WaitForAPICIdle(void)
+{
+    // IRQ-driven clocks cannot advance here with interrupts disabled.
+    for (unsigned int tries = 0; tries < __APIC_DELIVERY_SPIN_LIMIT; tries++) {
+        if ((ApicReadLocal(APIC_ICR_LOW) & APIC_DELIVERY_BUSY) == 0) {
+            return OS_EOK;
+        }
+        _mm_pause();
+    }
+    return OS_ETIMEOUT;
+}
+
+static oserr_t
+__SendIPI(
+    _In_ UInteger64_t* ipi)
+{
+    irqstate_t irqstate;
+    oserr_t    oserr;
+
+    // Are we sending to ourselves? Handle this a bit differently, if the ICR is already
+    // busy we don't want to clear it as we already an ipi pending, just queue up interrupt
+    // TODO I don't see this handled
+    irqstate = ArchIrqStateDisable();
+    oserr    = __WaitForAPICIdle();
+    if (oserr == OS_ETIMEOUT) {
+        ArchIrqStateRestore(irqstate);
+        return oserr;
+    }
+
+    if (ApicIsX2Apic()) {
+        ApicWriteLocal64(APIC_ICR_LOW, ipi->QuadPart);
+    } else {
+        ApicWriteLocal(APIC_ICR_HIGH, ipi->u.HighPart);
+        ApicWriteLocal(APIC_ICR_LOW,  ipi->u.LowPart);
+    }
+    oserr = __WaitForAPICIdle();
+    ArchIrqStateRestore(irqstate);
+    return oserr;
+}
+
+oserr_t
+ApicSendInterrupt(
+    _In_ InterruptTarget_t  type,
+    _In_ uuid_t             specific,
+    _In_ uint32_t           vector)
+{
+    UInteger64_t ipiValue;
+    uuid_t       id  = ArchGetProcessorCoreId();
+
+    if (type == InterruptTarget_SPECIFIC && specific == id) {
+        type = InterruptTarget_SELF;
+    }
+
+    ipiValue.QuadPart = 0;
+
+    // Handle target types
+    if (type == InterruptTarget_SPECIFIC) {
+        ipiValue.u.HighPart = ApicIsX2Apic() ? specific : APIC_DESTINATION(specific);
+    } else if (type == InterruptTarget_SELF) {
+        ipiValue.u.LowPart |= (1 << 18);
+    } else if (type == InterruptTarget_ALL) {
+        ipiValue.u.LowPart |= (1 << 19);
+    } else {
+        ipiValue.u.LowPart |= (1 << 19) | (1 << 18);
+    }
+
+	// Physical Destination (Bit 11 = 0)
+	// Fixed Delivery
+	// Assert (Bit 14 = 1)
+    // Edge (Bit 15 = 0)
+    ipiValue.u.LowPart |= APIC_VECTOR(vector) | APIC_LEVEL_ASSERT | APIC_DESTINATION_PHYSICAL;
+    return __SendIPI(&ipiValue);
+}
+
+oserr_t
+ApicPerformIPI(
+    _In_ uuid_t coreId,
+    _In_ int    assert)
+{
+    UInteger64_t ipiValue;
+
+    ipiValue.u.LowPart = 0;
+    ipiValue.u.HighPart = ApicIsX2Apic() ? coreId : APIC_DESTINATION(coreId);
+
+    // Determine assert or deassert
+    if (assert) {
+        ipiValue.u.LowPart = APIC_DELIVERY_MODE(APIC_MODE_INIT) | APIC_LEVEL_ASSERT | APIC_DESTINATION_PHYSICAL;
+    } else {
+        ipiValue.u.LowPart = APIC_DELIVERY_MODE(APIC_MODE_INIT) | APIC_TRIGGER_LEVEL | APIC_DESTINATION_PHYSICAL;
+    }
+    return __SendIPI(&ipiValue);
+}
+
+oserr_t
+ApicPerformSIPI(
+    _In_ uuid_t    coreId,
+    _In_ uintptr_t address)
+{
+    UInteger64_t ipiValue;
+	uint8_t      irqVector;
+
+    if (address == 0 || address >= 0x100000 || (address % 0x1000) != 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    ipiValue.u.LowPart = APIC_DELIVERY_MODE(APIC_MODE_SIPI) | APIC_LEVEL_ASSERT | APIC_DESTINATION_PHYSICAL;
+    ipiValue.u.HighPart = ApicIsX2Apic() ? coreId : APIC_DESTINATION(coreId);
+
+    // Sanitize address given
+    irqVector = address / 0x1000;
+    ipiValue.u.LowPart |= irqVector;
+
+    return __SendIPI(&ipiValue);
+}

@@ -10,7 +10,10 @@ enable_language (C)
 if (VALI_ARCH STREQUAL "aarch64")
     set(VALI_KERNEL_REGISTER_FLAGS -mgeneral-regs-only -march=armv8-a -mno-outline-atomics -ffixed-x18 -mstrict-align)
 elseif (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386")
-    set(VALI_KERNEL_REGISTER_FLAGS -mno-sse)
+    # Nobody saves the x87 and vector registers when an interrupt or a system call
+    # enters the kernel, so kernel code must not use them. This flag forbids all of
+    # them to the compiler. testing/kernel_registers_test.py checks the built kernel.
+    set(VALI_KERNEL_REGISTER_FLAGS -mgeneral-regs-only)
 else ()
     message(FATAL_ERROR "No kernel register policy for ${VALI_ARCH}")
 endif ()
@@ -56,6 +59,14 @@ add_executable (vali-core
     ipc.c
     machine.c
 )
+
+if (VALI_ARCH STREQUAL "amd64" OR VALI_ARCH STREQUAL "i386")
+    # The page table code calls the atomic functions of the compiler runtime, as the
+    # tables are packed structures. The runtime is built for programs, and its copy of
+    # this file uses vector registers. The kernel builds its own copy with its own
+    # flags. The linker then does not take the one of the runtime.
+    target_sources(vali-core PRIVATE ../librt/compiler-rt/lib/builtins/atomic.c)
+endif ()
 
 # add all subprojects after defining the vali-core target
 # so dependencies gets properly added

@@ -33,7 +33,7 @@
 #include <dma/iommu/page-table.h>
 #include <dma/iommu/unit-base.h>
 
-#include "vtd.h"
+#include <x86/vtd.h>
 #include "registers.h"
 
 // Size of the table memory pool of one unit, 2 MiB (docs/iommu-patch-5b.md,
@@ -71,6 +71,12 @@
 // The highest requester ID. A requester ID is the 16-bit PCI bus, device and
 // function number: the bus in bits 15:8, the device and function in bits 7:0.
 #define VTD_MAX_REQUESTER_ID 0xFFFFU
+
+// The domain ID of every pass through entry of a unit. No address space gets it.
+// VTDUnitSetPassThrough marks it as used before the unit starts, when no address
+// space can exist yet, so it is always free then. Linux keeps the same ID back for
+// its pass through entries (FLPT_DEFAULT_DID).
+#define VTD_PASS_THROUGH_DOMAIN_ID 1U
 
 // The most requester IDs one connection may hold. It keeps the duplicate
 // check of VTDHardwareIDsPrepare short and its list of new context tables on
@@ -145,15 +151,40 @@ enum VTDContextTableState {
  * and has length 0 while State is Missing. Reserved has one bit for each
  * device and function number on the bus (bits 7:0 of the requester ID). A set
  * bit means a connection holds that requester ID, from VTDHardwareIDsPrepare
- * until VTDHardwareIDsDestroy. A page is allocated by VTDHardwareIDsPrepare,
- * linked into the root table by VTDHardwareIDsConnect and freed only when the
- * unit is destroyed, because the unit may have read it.
+ * until VTDHardwareIDsDestroy. A function that is passed through is not
+ * reserved, so its connection can be prepared as any other. A page is allocated
+ * by VTDHardwareIDsPrepare and linked into the root table by
+ * VTDHardwareIDsConnect. The start does both for the buses of the pass through
+ * list. A page is freed only when the unit is destroyed, because the unit may
+ * have read it.
  */
 typedef struct VTDContextTable {
     enum VTDContextTableState State;
     DMAIOMMUMemoryBlock_t     Block;
     uint64_t                  Reserved[VTD_FUNCTIONS_PER_BUS / 64U];
 } VTDContextTable_t;
+
+// Where a function of the pass through list is. It only moves forward, so a
+// function that was connected once is never passed through again.
+enum VTDPassThroughState {
+    VTDPassThroughListed,   // The unit has not started. The function has no context entry.
+    VTDPassThroughPresent,  // Its pass through entry is present. The function reaches all memory.
+    VTDPassThroughClearing, // A connect cleared the present bit. The unit may still have the entry cached.
+    VTDPassThroughEnded     // The unit dropped the entry, and the entry is empty.
+};
+
+/**
+ * @brief The functions that a unit passes through until their first connect.
+ *
+ * Firmware still uses these functions when the unit starts. The first Count
+ * entries of RequesterIDs and States are filled. Both have the same order.
+ * Count is 0 for a unit that got no list.
+ */
+typedef struct VTDPassThrough {
+    uint32_t                 Count;
+    uint16_t                 RequesterIDs[VTD_MAX_PASS_THROUGH];
+    enum VTDPassThroughState States[VTD_MAX_PASS_THROUGH];
+} VTDPassThrough_t;
 
 /**
  * @brief Software and hardware state of one VT-d unit.
@@ -196,7 +227,11 @@ typedef struct VTDContextTable {
  *   IDs, allocated at create. A set bit means an address space uses the ID.
  *   Bit 0 is set at create and never cleared, so domain ID 0 is never given
  *   out: a unit in caching mode tags the "not present" answers it caches with
- *   it (docs/iommu-patch-5b.md, D7).
+ *   it (docs/iommu-patch-5b.md, D7). A unit with a pass through list also has
+ *   the bit of VTD_PASS_THROUGH_DOMAIN_ID set for good.
+ * - PassThrough lists the functions that keep untranslated DMA from the start
+ *   of the unit until their first connect
+ *   (docs/iommu-passthrough-until-connect.md).
  * - Tables is the configuration the shared page table builder uses for every
  *   address space of the unit: the format of 3 or 4 levels, the limits, the
  *   pool, and the flush call for units whose walks are not coherent.
@@ -232,6 +267,7 @@ struct VTDUnit {
     VTDBatch_t                StartupBatch;
     VTDBatch_t                ShutdownBatch;
     uint64_t*                 DomainIDs;
+    VTDPassThrough_t          PassThrough;
     DMAIOMMUPageTableConfig_t Tables;
     VTDContextTable_t         ContextTables[VTD_BUS_COUNT];
 };
@@ -277,11 +313,14 @@ typedef struct VTDMapping {
 // either call. The steps that write entries never stop halfway, as they do
 // not wait, so they have no phase of their own.
 enum VTDConnectionPhase {
-    VTDConnectionPrepared,      // IDs reserved and context table pages allocated. Nothing written.
-    VTDConnectionInvalidateNew, // Connecting: entries written, invalidating requester Index.
-    VTDConnectionConnected,     // Every requester translates through the space.
-    VTDConnectionInvalidateOld, // Disconnecting: present bits cleared, invalidating requester Index.
-    VTDConnectionDisconnected   // Every entry is cleared and invalidated. The requesters are blocked.
+    VTDConnectionPrepared,              // IDs reserved and context table pages allocated. No entry of the space
+                                        // written.
+    VTDConnectionInvalidatePassThrough, // Connecting: present bits of pass through entries cleared, invalidating
+                                        // requester Index. No entry of the space written.
+    VTDConnectionInvalidateNew,         // Connecting: entries written, invalidating requester Index.
+    VTDConnectionConnected,             // Every requester translates through the space.
+    VTDConnectionInvalidateOld,         // Disconnecting: present bits cleared, invalidating requester Index.
+    VTDConnectionDisconnected           // Every entry is cleared and invalidated. The requesters are blocked.
 };
 
 /**
@@ -290,7 +329,7 @@ enum VTDConnectionPhase {
  * RequesterIDs holds Count IDs, copied at prepare. They stay reserved in the
  * unit's context table records until VTDHardwareIDsDestroy, also across
  * connect and disconnect calls that stopped. Index is the requester whose
- * invalidation runs in Batch during the two invalidation phases.
+ * invalidation runs in Batch during the three invalidation phases.
  */
 struct VTDConnection {
     VTDSpace_t*             Space;
@@ -435,6 +474,24 @@ VTDTableFlush(
     _In_ const void* address,
     _In_ size_t      length);
 
+/**
+ * @brief Writes the pass through entry of every function in the unit's list.
+ *
+ * Allocates and links the context table of each bus of the list. Does nothing
+ * for a unit without a list. Hold the unit mutex. Call it from the start of the
+ * unit, after the root table was allocated and before its address is written to
+ * the unit. The unit reads none of these tables until then.
+ *
+ * On failure the tables that were allocated stay with the unit, and
+ * VTDUnitDestroy frees them.
+ *
+ * @param unit VT-d unit that is being started.
+ * @return OS_EOK on success, or an error from the table memory pool.
+ */
+KERNELABI oserr_t KERNELAPI
+VTDPassThroughWriteEntries(
+    _In_ VTDUnit_t* unit);
+
 // Generic DMA IOMMU backend callbacks. Their contracts are defined in
 // dma/backend.h, and all of them enter with the unit mutex held. VTDUnitCreate
 // registers them with the shared DMA layer. The space and mapping calls are
@@ -497,7 +554,9 @@ VTDMappingDestroy(
 
 // Links new context tables into the root table and writes the context entry
 // of each requester, then invalidates each device in the context cache and
-// the domain in the IOTLB, and waits (D8).
+// the domain in the IOTLB, and waits (D8). A requester that is passed through
+// has its old entry removed first, which is an invalidation and a wait of its
+// own (docs/iommu-passthrough-until-connect.md, T4).
 KERNELABI oserr_t KERNELAPI
 VTDHardwareIDsConnect(
     _In_     void*    space,

@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * x86 IOMMU units in normal boots (<x86/iommu/units.h>). Keeps the decoded DMAR table,
+ * x86 IOMMU units in normal boots (<x86/iommu-units.h>). Keeps the decoded DMAR table,
  * applies the start rules to every unit, and adds the units of the segments
  * that pass to the shared boot unit list (memory/dma/iommu/boot-units.c),
  * which starts, polls and stops them. For each unit of the table it keeps the
@@ -29,10 +29,10 @@
 #include <dma/iommu/boot-units.h>
 #include <os/types/acpi_pci.h>
 #include <string.h>
-#include <x86/iommu/units.h>
+#include <x86/iommu-units.h>
 
 #include "dmar.h"
-#include "vtd/vtd.h"
+#include <x86/vtd.h>
 
 // Stands for "no unit" where an index into the decoded table is expected.
 #define __NO_UNIT UINT32_MAX
@@ -41,6 +41,10 @@
 // function number in bits 2:0.
 #define __PATH_DEVICE_SHIFT  3U
 #define __PATH_FUNCTION_MASK 0x07U
+
+// A requester ID holds the PCI bus number in bits 15:8 and the path byte of the
+// function on that bus in bits 7:0.
+#define __REQUESTER_BUS_SHIFT 8U
 
 // A reserved memory entry of the table names memory that firmware set aside and
 // the devices that keep using it after boot. With 1, a unit with such an entry
@@ -75,20 +79,35 @@ enum __UnitResult {
 /**
  * @brief What discovery keeps for one unit of the decoded table.
  *
- * FirmwareState is what firmware left running. It stays VTDFirmwareIdle for a
- * unit whose registers can't be read, so such a unit does not count as
- * translating. Its Result keeps it from being started. NamespaceDevices is the
- * number of its device entries that name an ACPI namespace device. Unit is the
- * created unit, or NULL. BootIndex is the index in the shared boot unit list
- * and is only valid while Result is __UnitAdded.
+ * ReadStatus is the result of reading its registers, and Firmware is what they
+ * showed: what firmware left running and what the unit can do. Firmware stays
+ * cleared for a unit whose registers can't be read. Its State is then
+ * VTDFirmwareIdle, so such a unit does not count as translating. Its Result
+ * keeps it from being started. NamespaceDevices is the number of its device
+ * entries that name an ACPI namespace device. Unit is the created unit, or
+ * NULL. BootIndex is the index in the shared boot unit list and is only valid
+ * while Result is __UnitAdded.
  */
 typedef struct __UnitRecord {
-    enum __UnitResult     Result;
-    enum VTDFirmwareState FirmwareState;
-    uint32_t              NamespaceDevices;
-    VTDUnit_t*            Unit;
-    uint32_t              BootIndex;
+    enum __UnitResult   Result;
+    oserr_t             ReadStatus;
+    VTDFirmwareReport_t Firmware;
+    uint32_t            NamespaceDevices;
+    VTDUnit_t*          Unit;
+    uint32_t            BootIndex;
 } __UnitRecord_t;
+
+/**
+ * @brief The functions behind one unit that firmware still uses.
+ *
+ * RequesterIDs holds Count requester IDs, each of them once. LeftOut is the
+ * number of device entries that named another function when the list was full.
+ */
+typedef struct __FirmwareFunctions {
+    uint16_t RequesterIDs[VTD_MAX_PASS_THROUGH];
+    uint32_t Count;
+    uint32_t LeftOut;
+} __FirmwareFunctions_t;
 
 // The decoded DMAR table, and one record for each unit in it at the same
 // index. Discovery writes both on the boot core before secondary cores and
@@ -359,8 +378,8 @@ __CheckUnit(
     };
 
     // The backend logs why the registers can't be read.
-    status = VTDReadFirmwareState(&description, &record->FirmwareState);
-    if (status != OS_EOK) {
+    record->ReadStatus = VTDReadFirmwareState(&description, &record->Firmware);
+    if (record->ReadStatus != OS_EOK) {
         return __UnitUnreadable;
     }
 
@@ -378,10 +397,10 @@ __CheckUnit(
         return __UnitEntriesFailed;
     }
 
-    if (record->FirmwareState == VTDFirmwareTranslating) {
+    if (record->Firmware.State == VTDFirmwareTranslating) {
         return __UnitTranslating;
     }
-    if (record->FirmwareState != VTDFirmwareIdle) {
+    if (record->Firmware.State != VTDFirmwareIdle) {
         return __UnitInUse;
     }
     if (reservedMemory != 0 && !__MAP_RESERVED_MEMORY) {
@@ -451,10 +470,142 @@ __KeepSegmentBack(
             (unsigned long long)g_catalogue.Units[blockingIndex].RegisterBase, __ResultText(reason));
 }
 
+// Adds a function to the list, unless an earlier entry of the table named it.
+static void
+__AddFirmwareFunction(
+    _InOut_ __FirmwareFunctions_t* functions,
+    _In_    uint16_t               requesterID)
+{
+    for (uint32_t i = 0; i < functions->Count; i++) {
+        if (functions->RequesterIDs[i] == requesterID) {
+            return;
+        }
+    }
+
+    if (functions->Count == VTD_MAX_PASS_THROUGH) {
+        functions->LeftOut++;
+        return;
+    }
+    functions->RequesterIDs[functions->Count] = requesterID;
+    functions->Count++;
+}
+
+// Lists the functions behind a unit that one reserved memory entry names. Only
+// an endpoint entry with one path step gives a requester ID: its start bus is
+// the bus of the function. A longer path leads through bridges, and the bus
+// behind a bridge is only known from PCI configuration space, which the kernel
+// does not read. A bridge entry names everything below the bridge. The functions
+// of such device entries stay blocked until they are connected, and one warning
+// names the reserved memory entry.
+static oserr_t
+__ListFirmwareFunctions(
+    _In_    uint32_t                       unitIndex,
+    _In_    const X86DmarReservedMemory_t* memory,
+    _InOut_ __FirmwareFunctions_t*         functions)
+{
+    uint64_t registerBase = g_catalogue.Units[unitIndex].RegisterBase;
+    uint32_t unlisted = 0;
+    uint32_t foundIndex;
+    oserr_t  status;
+
+    for (uint32_t i = 0; i < memory->DeviceCount; i++) {
+        const X86DmarDevice_t* device = &g_catalogue.Devices[memory->FirstDevice + i];
+
+        // The other types do not name PCI functions.
+        if (device->Type != X86DmarDeviceEndpoint && device->Type != X86DmarDeviceBridge) {
+            continue;
+        }
+
+        status = X86DmarFindUnit(
+            &g_catalogue,
+            memory->Segment,
+            device->StartBus,
+            device->Path,
+            device->PathLength,
+            &foundIndex
+        );
+        if (status == OS_ENOENT) {
+            continue;
+        }
+        if (status != OS_EOK) {
+            ERROR("__ListFirmwareFunctions: finding the unit of a device of reserved memory 0x%llx failed: %u",
+                  (unsigned long long)memory->Base, status);
+            return status;
+        }
+
+        // The devices of one entry can be behind different units.
+        if (foundIndex != unitIndex) {
+            continue;
+        }
+
+        if (device->Type != X86DmarDeviceEndpoint || device->PathLength != 1) {
+            unlisted++;
+            continue;
+        }
+        __AddFirmwareFunction(
+            functions,
+            (uint16_t)((device->StartBus << __REQUESTER_BUS_SHIFT) |
+                       (device->Path[0].Device << __PATH_DEVICE_SHIFT) | device->Path[0].Function)
+        );
+    }
+
+    if (unlisted != 0) {
+        WARNING("__ListFirmwareFunctions: VT-d unit at %llx, segment %u, blocks devices of reserved memory 0x%llx to "
+                "0x%llx until they are connected: %u of its device entries name a bridge or a device behind one",
+                (unsigned long long)registerBase, memory->Segment,
+                (unsigned long long)memory->Base, (unsigned long long)memory->End, unlisted);
+    }
+    return OS_EOK;
+}
+
+// Tells a unit which functions keep untranslated DMA until they are connected
+// (VTDUnitSetPassThrough). These are the functions that reserved memory entries
+// name, as firmware may still use them when the unit starts. Without a function
+// the unit gets no list. That is always so without
+// VALI_X86_IOMMU_RESERVED_MEMORY, as no unit with such an entry is added then.
+// After a failure the unit is started all the same, and the functions are
+// blocked until they are connected.
+static void
+__PassFirmwareFunctions(
+    _In_ uint32_t unitIndex)
+{
+    uint64_t              registerBase = g_catalogue.Units[unitIndex].RegisterBase;
+    __FirmwareFunctions_t functions = { 0 };
+    oserr_t               status;
+
+    // __ListFirmwareFunctions logs why it fails.
+    for (uint32_t i = 0; i < g_catalogue.ReservedMemoryCount; i++) {
+        status = __ListFirmwareFunctions(unitIndex, &g_catalogue.ReservedMemory[i], &functions);
+        if (status != OS_EOK) {
+            return;
+        }
+    }
+
+    if (functions.LeftOut != 0) {
+        WARNING("__PassFirmwareFunctions: VT-d unit at %llx, segment %u, passes at most %u functions through. "
+                "It blocks those of %u more device entries until they are connected",
+                (unsigned long long)registerBase, g_catalogue.Units[unitIndex].Segment,
+                VTD_MAX_PASS_THROUGH, functions.LeftOut);
+    }
+
+    if (functions.Count == 0) {
+        return;
+    }
+
+    // The backend names the functions when the unit can't pass a device through.
+    status = VTDUnitSetPassThrough(g_units[unitIndex].Unit, &functions.RequesterIDs[0], functions.Count);
+    if (status != OS_EOK && status != OS_ENOTSUPPORTED) {
+        ERROR("__PassFirmwareFunctions: passing %u functions through the unit at %llx failed: %u",
+              functions.Count, (unsigned long long)registerBase, status);
+    }
+}
+
 // Adds every unit of a segment to the boot unit list. The static check above
 // keeps the list from running out of room for x86 units. If a unit is refused
 // anyway, the units before it are in the list for good and will be started, so
 // X86IommuUnitsGetPciSegmentRoute gives such a segment no route.
+// The functions that firmware still uses are handed over first, because a unit
+// takes them only before its start, and the list can start every unit it holds.
 static void
 __AddSegment(
     _In_ uint16_t segment)
@@ -466,6 +617,7 @@ __AddSegment(
             continue;
         }
 
+        __PassFirmwareFunctions(i);
         status = DMAIOMMUBootUnitsAdd(&g_vtdBootOps, g_units[i].Unit, &g_units[i].BootIndex);
         if (status != OS_EOK) {
             ERROR("__AddSegment: adding the unit at %llx of PCI segment %u to the boot unit list failed: %u",
@@ -553,13 +705,202 @@ __LogUnit(
             (unsigned long long)entry->RegisterBase, entry->Segment, __ResultText(record->Result));
 }
 
+// Tells whether discovery logs its report. A machine whose table has no reserved
+// memory entry and whose units were all added has nothing to look into.
+static bool
+__IsReportNeeded(void)
+{
+    if (g_catalogue.ReservedMemoryCount != 0) {
+        return true;
+    }
+
+    for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {
+        if (g_units[i].Result != __UnitAdded) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns why the registers of a unit gave no report, for the log.
+static const char*
+__ReadFailureText(
+    _In_ oserr_t status)
+{
+    switch (status) {
+        case OS_ENOTSUPPORTED: return "its status register reads as all ones";
+        case OS_EOOM:          return "its registers can't be mapped";
+        default:               return "its registers can't be read";
+    }
+}
+
+// Returns the table depths a unit walks, out of the two that the kernel builds.
+static const char*
+__TableLevelsText(
+    _In_ const VTDFirmwareReport_t* report)
+{
+    if (report->Walks3Levels && report->Walks4Levels) {
+        return "3 and 4";
+    }
+    if (report->Walks3Levels) {
+        return "only 3";
+    }
+    return report->Walks4Levels ? "only 4" : "neither 3 nor 4";
+}
+
+// Returns which running device accesses a unit can wait for.
+static const char*
+__DrainText(
+    _In_ const VTDFirmwareReport_t* report)
+{
+    if (report->DrainsReads && report->DrainsWrites) {
+        return "drains reads and writes";
+    }
+    if (report->DrainsReads) {
+        return "drains only reads";
+    }
+    return report->DrainsWrites ? "drains only writes" : "drains nothing";
+}
+
+// Logs what the registers of one unit showed before the kernel touched them:
+// the raw values with what firmware left on, and what the unit can do. The
+// lines are read from a photo of the screen, so each one names the unit and is
+// kept short enough for one row.
+static void
+__ReportUnit(
+    _In_ uint32_t unitIndex)
+{
+    const X86DmarUnit_t*       entry = &g_catalogue.Units[unitIndex];
+    const __UnitRecord_t*      record = &g_units[unitIndex];
+    const VTDFirmwareReport_t* report = &record->Firmware;
+    bool                       idle = report->State == VTDFirmwareIdle;
+
+    if (record->ReadStatus != OS_EOK) {
+        WARNING("__ReportUnit: VT-d unit at %llx, segment %u, can't be described: %s (%u)",
+                (unsigned long long)entry->RegisterBase, entry->Segment,
+                __ReadFailureText(record->ReadStatus), record->ReadStatus);
+        return;
+    }
+
+    WARNING("__ReportUnit: VT-d unit at %llx, segment %u, status 0x%x, capability 0x%llx, extended 0x%llx, "
+            "left on:%s%s%s%s%s",
+            (unsigned long long)entry->RegisterBase, entry->Segment, report->GlobalStatus,
+            (unsigned long long)report->Capability, (unsigned long long)report->ExtendedCapability,
+            idle ? " nothing" : "",
+            report->TranslationOn ? " translation" : "",
+            report->QueueOn ? " queue" : "",
+            report->RemappingOn ? " interrupt-remapping" : "",
+            report->ProtectedMemoryOn ? " protected-memory" : "");
+
+    if (!report->CapabilitiesValid) {
+        WARNING("__ReportUnit: VT-d unit at %llx can't say what it supports: its capability registers read as "
+                "all ones",
+                (unsigned long long)entry->RegisterBase);
+        return;
+    }
+
+    WARNING("__ReportUnit: VT-d unit at %llx has %s queue, walks %s table levels, %s write buffer flushes, "
+            "%s pass through, %s",
+            (unsigned long long)entry->RegisterBase,
+            report->HasQueue ? "a" : "no",
+            __TableLevelsText(report),
+            report->NeedsBufferFlush ? "needs" : "needs no",
+            report->PassesThrough ? "can" : "can't",
+            __DrainText(report));
+}
+
+// Returns what a class of the memory classifier means for a device that keeps
+// using the memory, for the log.
+static const char*
+__MemoryClassText(
+    _In_ enum FirmwareMemoryClass memoryClass)
+{
+    switch (memoryClass) {
+        case FirmwareMemoryClassDevice:      return "reserved or device memory";
+        case FirmwareMemoryClassFirmwareRam: return "firmware RAM";
+        case FirmwareMemoryClassKernelRam:   return "kernel RAM";
+    }
+    return "unknown memory";
+}
+
+// Logs the range of one reserved memory entry and what the memory classifier
+// says about it. A range can hold several kinds of memory. Any part that is
+// kernel RAM then decides the class, and without one any part that is firmware
+// RAM. The line names the memory map entry of the part that decided by its type
+// (enum VBootMemoryType) and by the address where the part starts, or says that
+// no entry lists that part.
+static void
+__ReportReservedRange(
+    _In_ uint32_t                       unitIndex,
+    _In_ const X86DmarReservedMemory_t* memory)
+{
+    uint64_t                            registerBase = g_catalogue.Units[unitIndex].RegisterBase;
+    struct FirmwareMemoryClassification classification;
+    oserr_t                             status;
+
+    // The classifier needs an address after the range. The decoder accepts a
+    // range up to the last 64-bit address, and that one has none.
+    if (memory->End == UINT64_MAX) {
+        WARNING("__ReportReservedRange: VT-d unit at %llx, segment %u, reserved memory 0x%llx to 0x%llx ends with the "
+                "address space",
+                (unsigned long long)registerBase, memory->Segment,
+                (unsigned long long)memory->Base, (unsigned long long)memory->End);
+        return;
+    }
+
+    status = ArchFirmwareClassifyMemory(memory->Base, (size_t)(memory->End - memory->Base + 1), &classification);
+    if (status != OS_EOK) {
+        ERROR("__ReportReservedRange: classifying reserved memory 0x%llx to 0x%llx of the unit at %llx failed: %u",
+              (unsigned long long)memory->Base, (unsigned long long)memory->End,
+              (unsigned long long)registerBase, status);
+        return;
+    }
+
+    if (classification.Listing == FirmwareMemoryVisibilityNone) {
+        WARNING("__ReportReservedRange: VT-d unit at %llx, segment %u, reserved memory 0x%llx to 0x%llx is %s, "
+                "not in the memory map",
+                (unsigned long long)registerBase, memory->Segment,
+                (unsigned long long)memory->Base, (unsigned long long)memory->End,
+                __MemoryClassText(classification.Class));
+        return;
+    }
+    WARNING("__ReportReservedRange: VT-d unit at %llx, segment %u, reserved memory 0x%llx to 0x%llx is %s, "
+            "map type %u at 0x%llx",
+            (unsigned long long)registerBase, memory->Segment,
+            (unsigned long long)memory->Base, (unsigned long long)memory->End,
+            __MemoryClassText(classification.Class), classification.EntryType,
+            (unsigned long long)classification.EntryAddress);
+}
+
+// Reports every reserved memory entry that names a device behind one unit, in
+// builds with and without VALI_X86_IOMMU_RESERVED_MEMORY.
+static void
+__ReportReservedMemory(
+    _In_ uint32_t unitIndex)
+{
+    oserr_t status;
+
+    for (uint32_t i = 0; i < g_catalogue.ReservedMemoryCount; i++) {
+        status = X86DmarMatchReservedMemory(&g_catalogue, i, unitIndex);
+        if (status == OS_ENOENT) {
+            continue;
+        }
+        if (status != OS_EOK) {
+            ERROR("__ReportReservedMemory: matching reserved memory entry %u with the unit at %llx failed: %u",
+                  i, (unsigned long long)g_catalogue.Units[unitIndex].RegisterBase, status);
+            return;
+        }
+        __ReportReservedRange(unitIndex, &g_catalogue.ReservedMemory[i]);
+    }
+}
+
 // Finds a unit that firmware left translating and that has an entry for an
 // ACPI namespace device, or __NO_UNIT when there is none.
 static uint32_t
 __FindTranslatedNamespaceUnit(void)
 {
     for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {
-        if (g_units[i].FirmwareState == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {
+        if (g_units[i].Firmware.State == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {
             return i;
         }
     }
@@ -574,6 +915,8 @@ __FindTranslatedNamespaceUnit(void)
 // 3. Every segment is decided once, at its first unit. Only here units enter
 //    the boot unit list, as a unit can't be taken out of it again.
 // 4. The result of every unit is logged, when it can't change any more.
+// 5. The report is logged if there is something to look into. It uses the
+//    register values of step 2, so no register is read again.
 oserr_t
 X86IommuUnitsDiscover(void)
 {
@@ -611,6 +954,13 @@ X86IommuUnitsDiscover(void)
         __LogUnit(i);
     }
 
+    if (__IsReportNeeded()) {
+        for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {
+            __ReportUnit(i);
+            __ReportReservedMemory(i);
+        }
+    }
+
     namespaceIndex = __FindTranslatedNamespaceUnit();
     if (namespaceIndex != __NO_UNIT) {
         WARNING("X86IommuUnitsDiscover: no ACPI namespace device gets DMA, because firmware left the unit "
@@ -646,7 +996,7 @@ X86IommuUnitsGetPciSegmentRoute(
         }
 
         units++;
-        if (g_units[i].FirmwareState == VTDFirmwareTranslating) {
+        if (g_units[i].Firmware.State == VTDFirmwareTranslating) {
             translating = true;
         }
         if (g_units[i].Result != __UnitAdded) {

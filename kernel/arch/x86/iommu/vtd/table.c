@@ -27,7 +27,7 @@
 
 #define __MODULE "VTD"
 
-#include <arch/x86/device.h>
+#include <x86/device.h>
 #include <debug.h>
 #include <heap.h>
 #include <string.h>

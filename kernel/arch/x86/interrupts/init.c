@@ -16,26 +16,27 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- *
- * Interrupt Interface
- * - Contains the shared kernel interrupt interface
- *   that all sub-layers must conform to
- *
- * - ISA Interrupts should be routed to boot-processor without lowest-prio?
+ * The start of the interrupt controllers of x86 (ArchInterruptInitialize):
+ * - the handlers for the errors and the timer of the local APIC
+ * - the setup of the local APIC and the I/O APICs
+ * - the line controllers and the message controller
  */
 
 #define __TRACE
 
 #include <arch/x86/arch.h>
-#include <arch/x86/apic.h>
-#include <arch/x86/cpu.h>
+#include <x86/apic.h>
+#include <x86/cpu.h>
+#include <x86/interrupts.h>
 #include <interrupts/interrupts.h>
 #include <debug.h>
 
-static void
+static oserr_t
 __InstallSoftwareHandlers(void)
 {
     InterruptDescriptor_t deviceInterrupt = { { 0 } };
+    uuid_t                id;
+
     TRACE("__InstallSoftwareHandlers()");
 
     deviceInterrupt.Vectors[0] = INTERRUPT_NONE;
@@ -45,49 +46,65 @@ __InstallSoftwareHandlers(void)
     // - LVT Error handler
     deviceInterrupt.Line                  = INTERRUPT_LVTERROR;
     deviceInterrupt.ResourceTable.Handler = ApicErrorHandler;
-    InterruptRegister(
+    id = InterruptRegister(
             &deviceInterrupt,
             INTERRUPT_SOFT | INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE
     );
+    if (id == UUID_INVALID) {
+        ERROR("__InstallSoftwareHandlers: failed to register LVT error handler");
+        return OS_EUNKNOWN;
+    }
     
     // - Timer handler
-    deviceInterrupt.Line                  = INTERRUPT_LAPIC;
+    deviceInterrupt.Line                  = INTERRUPT_SCHEDULER;
     deviceInterrupt.ResourceTable.Handler = ApicTimerHandler;
-    InterruptRegister(
+    id = InterruptRegister(
             &deviceInterrupt,
             INTERRUPT_SOFT | INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE
     );
+    if (id == UUID_INVALID) {
+        ERROR("__InstallSoftwareHandlers: failed to register APIC timer handler");
+        return OS_EUNKNOWN;
+    }
+    return OS_EOK;
 }
 
 oserr_t
-PlatformInterruptInitialize(void)
+ArchInterruptInitialize(void)
 {
-    TRACE("PlatformInterruptInitialize()");
-    __InstallSoftwareHandlers();
+    oserr_t status;
 
-    // Make sure we allocate all device interrupts
-    // so system can't take control of them
-    InterruptIncreasePenalty(0);    // PIT
-    InterruptIncreasePenalty(1);    // PS/2
-    InterruptIncreasePenalty(2);    // PIT / Cascade
-    InterruptIncreasePenalty(3);    // COM 2/4
-    InterruptIncreasePenalty(4);    // COM 1/3
-    InterruptIncreasePenalty(5);    // LPT2
-    InterruptIncreasePenalty(6);    // Floppy
-    InterruptIncreasePenalty(7);    // LPT1 / Spurious
-    InterruptIncreasePenalty(8);    // CMOS
-    InterruptIncreasePenalty(12);   // PS/2
-    InterruptIncreasePenalty(13);   // FPU
-    InterruptIncreasePenalty(14);   // IDE
-    InterruptIncreasePenalty(15);   // IDE / Spurious
-    
-    // Initialize APIC?
+    TRACE("ArchInterruptInitialize()");
+    status = __InstallSoftwareHandlers();
+    if (status != OS_EOK) {
+        return status;
+    }
+
     if (CpuHasFeatures(0, CPUID_FEAT_EDX_APIC) == OS_EOK) {
-        ApicInitialize();
+        status = ApicInitialize();
+        if (status != OS_EOK) {
+            ERROR("ArchInterruptInitialize: ApicInitialize failed: %u", status);
+            return status;
+        }
     }
     else {
-        ERROR("PlatformInterruptInitialize cpu does not have a local apic. This model is too old and not supported.");
+        ERROR("ArchInterruptInitialize cpu does not have a local apic. This model is too old and not supported.");
         return OS_ENOTSUPPORTED;
+    }
+
+    // Interrupts are on already, but no line needs its controller yet. Every I/O
+    // APIC pin is masked, except a pin that firmware set up for SMIs or for the
+    // PIC, and every device line of the PIC is masked too (PicInitialize). No line
+    // can be reserved before this function returns, and an EOI finds its I/O APIC
+    // in the records of the APIC code.
+    // A controller that can't be created is logged. Its lines are refused, and
+    // the boot goes on.
+    X86InterruptCreateLineControllers();
+
+    status = X86InterruptRegisterMessageController();
+    if (status != OS_EOK) {
+        ERROR("ArchInterruptInitialize: X86InterruptRegisterMessageController failed: %u", status);
+        return status;
     }
     return OS_EOK;
 }
