@@ -104,6 +104,11 @@ struct __DynamicMemoryPoolAllocate {
     int       Calls;
 };
 
+struct __MSSync {
+    size_t Length;
+    int    Calls;
+};
+
 static struct __TestContext {
     SystemMachine_t  Machine;
     MemorySpace_t    MemorySpace;
@@ -117,6 +122,7 @@ static struct __TestContext {
     struct __MSAllocationLookup MSAllocationLookup;
     struct __StaticMemoryPoolAllocate StaticMemoryPoolAllocate;
     struct __DynamicMemoryPoolAllocate DynamicMemoryPoolAllocate;
+    struct __MSSync MSSync;
 } g_testContext;
 
 void*
@@ -523,8 +529,9 @@ void TestMemorySpaceMap_CLEAN_COMMIT(void** state)
     g_testContext.ArchMmuSetVirtualPages.ReturnValue        = OS_EOK;
 
     // Fill the allocated buffer with a pattern and check that MAPPING_CLEAN
-    // zeroes the mapped page on commit. Without MAPPING_COMMIT, the flag is
-    // stored until the memory is lazily allocated. (TODO test this)
+    // zeroes the page before it is mapped. The physical address of the page is
+    // the address of the buffer here. Without MAPPING_COMMIT, the flag is
+    // stored until the memory is lazily allocated (testing/page_fault_commit_test.c).
     data = test_malloc(GetMemorySpacePageSize()*2);
     assert_non_null(data);
     expected = test_malloc(GetMemorySpacePageSize());
@@ -534,10 +541,10 @@ void TestMemorySpaceMap_CLEAN_COMMIT(void** state)
     dataAligned = (void*)((uintptr_t)data + (GetMemorySpacePageSize() - ((uintptr_t)data & (GetMemorySpacePageSize() - 1))));
 
     // Fill the allocated buffer with a pattern and zero the comparison buffer.
-    memset(data, 0xFF, GetMemorySpacePageSize());
+    memset(dataAligned, 0xFF, GetMemorySpacePageSize());
     memset(expected, 0, GetMemorySpacePageSize());
 
-    page = 0x10000;
+    page = (paddr_t)dataAligned;
     oserr = MemorySpaceMap(
             &g_testContext.MemorySpace,
             &(struct MemorySpaceMapOptions) {
@@ -553,7 +560,7 @@ void TestMemorySpaceMap_CLEAN_COMMIT(void** state)
     assert_int_equal(oserr, OS_EOK);
     assert_int_equal(mapping, (uintptr_t)dataAligned);
 
-    // The mapped page must be zeroed.
+    // The page must be zeroed.
     assert_memory_equal(dataAligned, expected, GetMemorySpacePageSize());
 
     // Expected function calls
@@ -563,6 +570,41 @@ void TestMemorySpaceMap_CLEAN_COMMIT(void** state)
     // Free the test buffers.
     test_free(data);
     test_free(expected);
+}
+
+void TestMemorySpaceMap_CommitFails(void** state)
+{
+    oserr_t oserr;
+    vaddr_t mapping;
+    paddr_t pages[3] = { 0x10000, 0x11000, 0x12000 };
+    (void)state;
+
+    // ArchMmuSetVirtualPages fails after some of the three pages. What it has
+    // installed is removed, and all cores are told, but only if there was any.
+    for (int installed = 0; installed < 3; installed++) {
+        g_testContext.ArchMmuSetVirtualPages.ReturnValue          = OS_EINCOMPLETE;
+        g_testContext.ArchMmuSetVirtualPages.PagesUpdated         = installed;
+        g_testContext.ArchMmuSetVirtualPages.PagesUpdatedProvided = true;
+        g_testContext.MSSync.Length = 0;
+        g_testContext.MSSync.Calls  = 0;
+
+        oserr = MemorySpaceMap(
+                &g_testContext.MemorySpace,
+                &(struct MemorySpaceMapOptions) {
+                        .VirtualStart = 0x1000000,
+                        .Pages = &pages[0],
+                        .Length = GetMemorySpacePageSize() * 3,
+                        .Mask = __MASK,
+                        .Flags = MAPPING_COMMIT,
+                        .PlacementFlags = MAPPING_VIRTUAL_FIXED | MAPPING_PHYSICAL_FIXED
+                },
+                &mapping
+        );
+        assert_int_equal(oserr, OS_EINCOMPLETE);
+        assert_int_equal(mapping, 0);
+        assert_int_equal(g_testContext.MSSync.Calls, installed ? 1 : 0);
+        assert_int_equal(g_testContext.MSSync.Length, GetMemorySpacePageSize() * installed);
+    }
 }
 
 void TestMemorySpaceMap_STACK(void** state)
@@ -1095,6 +1137,7 @@ int main(void)
             cmocka_unit_test_setup(TestMemorySpaceMap_DOMAIN, SetupTest),
             cmocka_unit_test_setup(TestMemorySpaceMap_COMMIT, SetupTest),
             cmocka_unit_test_setup(TestMemorySpaceMap_CLEAN_COMMIT, SetupTest),
+            cmocka_unit_test_setup(TestMemorySpaceMap_CommitFails, SetupTest),
             cmocka_unit_test_setup(TestMemorySpaceMap_STACK, SetupTest),
             cmocka_unit_test_setup(TestMemorySpaceMap_TRAPPAGE, SetupTest),
             cmocka_unit_test_setup(TestMemorySpaceMap_PhysicalSimple, SetupTest),
@@ -1253,6 +1296,19 @@ oserr_t ArchMmuSetContiguousVirtualPages(
     return g_testContext.ArchMmuSetContiguousVirtualPages.ReturnValue;
 }
 
+oserr_t ArchMmuZeroFrame(
+        _In_ paddr_t      frame,
+        _In_ unsigned int flags)
+{
+    printf("ArchMmuZeroFrame()\n");
+    assert_true((flags & MAPPING_CLEAN) != 0);
+
+    // The page must not be mapped yet.
+    assert_int_equal(g_testContext.ArchMmuSetVirtualPages.Calls, 0);
+    memset((void*)frame, 0, GetMemorySpacePageSize());
+    return OS_EOK;
+}
+
 oserr_t ArchMmuCommitVirtualPage(
         _In_  MemorySpace_t* memorySpace,
         _In_  vaddr_t        startAddress,
@@ -1278,11 +1334,26 @@ oserr_t ArchMmuClearVirtualPages(
     printf("ArchMmuClearVirtualPages()\n");
     assert_non_null(memorySpace);
     assert_int_not_equal(startAddress, 0);
-    assert_non_null(freedAddresses);
     assert_int_not_equal(pageCount, 0);
     assert_non_null(freedAddressesCountOut);
     assert_non_null(pagesClearedOut);
+
+    // MSMap keeps the frames, so it gives no list for them.
+    assert_null(freedAddresses);
+    *freedAddressesCountOut = 0;
+    *pagesClearedOut = pageCount;
     return OS_EOK;
+}
+
+void MSSync(
+        _In_ MemorySpace_t* memorySpace,
+        _In_ uintptr_t      address,
+        _In_ size_t         size) {
+    printf("MSSync()\n");
+    assert_non_null(memorySpace);
+    assert_int_not_equal(address, 0);
+    g_testContext.MSSync.Length = size;
+    g_testContext.MSSync.Calls++;
 }
 
 oserr_t ArchMmuVirtualToPhysical(

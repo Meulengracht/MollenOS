@@ -41,13 +41,31 @@ KERNELAPI bool KERNELABI HPETIsPresent(void);
 KERNELAPI bool KERNELABI HPETIsEmulatingLegacyController(void);
 
 /**
- * @brief
+ * @brief Starts a comparator. It fires for the first time after one period of the
+ * requested frequency. The main counter stops for a moment while this is set up.
  *
- * @param[In] index
- * @param[In] frequency
- * @param[In] periodic
- * @param[In] legacyIrq
- * @return
+ * Without a legacy line, the comparator gets an MSI if it supports one, or else a
+ * line from its interrupt map. The first such start registers that interrupt, and every
+ * later one uses it again.
+ *
+ * With a legacy line, the comparator raises that line and never sends an MSI, also when
+ * it supports one. This holds for this start only. A registered interrupt stays
+ * registered for the next start without a legacy line.
+ *
+ * A comparator that already runs can be started again without a stop. Nothing of the
+ * earlier start is kept.
+ *
+ * @param[In] index     The comparator to start. Must be below the number of timers
+ *                      in the HPET.
+ * @param[In] frequency How often the comparator fires, in Hz. Must not be 0. A period
+ *                      below the minimum tick of the HPET is raised to that minimum.
+ * @param[In] periodic  Non-zero to fire again after every period. A comparator without
+ *                      support for this fires once.
+ * @param[In] legacyIrq The line that legacy routing gives the comparator, or
+ *                      INTERRUPT_NONE to use an interrupt registered for it.
+ * @return OS_EOK on success, or OS_EUNKNOWN if the interrupt could not be registered.
+ *         No HPET register is written then, and a comparator that already ran keeps
+ *         running as before.
  */
 KERNELAPI oserr_t KERNELABI
 HPETComparatorStart(
@@ -57,9 +75,13 @@ HPETComparatorStart(
     _In_ int      legacyIrq);
 
 /**
- * @brief Stops a previously started comparator.
- * @param index The comparator index to stop.
- * @return
+ * @brief Stops a comparator. One that was never started can be stopped too.
+ *
+ * An interrupt that was registered for the comparator stays registered, and the next
+ * start without a legacy line uses it again.
+ *
+ * @param[In] index The comparator to stop. Must be below the number of timers in the HPET.
+ * @return OS_EOK. Stopping a comparator does not fail today.
  */
 KERNELAPI oserr_t KERNELABI
 HPETComparatorStop(

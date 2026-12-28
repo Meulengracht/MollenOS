@@ -23,7 +23,7 @@
 
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
-#include <interrupts/interrupts.h>
+#include <os/types/interrupt.h>
 
 // An interrupt that "conforms to the bus" is the SCI when it is the FADT's
 // SCI interrupt, which is level triggered and active low. Every other one is

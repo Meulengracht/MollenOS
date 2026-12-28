@@ -26,6 +26,7 @@
 #include <arch/utils.h>
 #include <assert.h>
 #include <os/types/thread.h>
+#include <os/volatile.h>
 #include <threading.h>
 #include <string.h>
 #include <debug.h>
@@ -37,7 +38,12 @@
  * from its creator. Stack sizes of zero let ThreadCreate select the defaults.
  * HandleOut must be writable. It receives an ID without an extra reference.
  *
- * @return OS_EINVALPARAMS for a NULL entry, otherwise the ThreadCreate result.
+ * The configuration may only hold bits of THREADING_PROGRAM_FLAGS. Any other bit
+ * is refused before anything is created. It is not dropped, as the program would
+ * then get another kind of thread than it asked for.
+ *
+ * @return OS_EINVALPARAMS for a NULL entry or a configuration with a bit that a
+ *         program may not set, otherwise the ThreadCreate result.
  */
 oserr_t
 ScThreadCreate(
@@ -49,14 +55,25 @@ ScThreadCreate(
     unsigned int threadCurrentMode = ThreadCurrentMode();
     uuid_t       memorySpaceHandle = UUID_INVALID;
     const char*  name              = NULL;
+    unsigned int configuration;
+
     if (Entry == NULL) {
         return OS_EINVALPARAMS;
     }
     
     // Optional parameters can add configuration flags or select a memory space.
     if (Parameters != NULL) {
+        // Another thread of the program can change the parameters during this call.
+        // Read the configuration once, so the value that is checked is also used.
+        configuration = READ_VOLATILE(Parameters->Configuration);
+        if (configuration & ~THREADING_PROGRAM_FLAGS) {
+            ERROR("ScThreadCreate: configuration 0x%x has bits that a program may not set: 0x%x",
+                  configuration, configuration & ~THREADING_PROGRAM_FLAGS);
+            return OS_EINVALPARAMS;
+        }
+
         name               = Parameters->Name;
-        threadCurrentMode |= Parameters->Configuration;
+        threadCurrentMode |= configuration;
         memorySpaceHandle  = Parameters->MemorySpaceHandle;
     }
     

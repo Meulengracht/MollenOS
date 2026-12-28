@@ -21,7 +21,7 @@
  */
 #define __MODULE "MUTX"
 
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <assert.h>
 #include <handles/handle.h>
 #include <machine.h>
@@ -106,10 +106,10 @@ __SlowLock(
 
     // Disable interrupts and try to acquire the lock or wait for the lock
     // to unlock if it's held on another CPU - however we only wait for a brief period
-    intStatus = InterruptDisable();
+    intStatus = ArchIrqStateDisable();
     if (__TryQuickLock(mutex, &owner) == OS_EOK ||
         __TrySpinOnOwner(mutex, owner) == OS_EOK) {
-        InterruptRestoreState(intStatus);
+        ArchIrqStateRestore(intStatus);
         return OS_EOK;
     }
 
@@ -141,7 +141,7 @@ __SlowLock(
         oserr = SchedulerBlock(&mutex->BlockQueue, deadline);
         if (oserr == OS_EOK) {
             SpinlockRelease(&mutex->Lock);
-            InterruptRestoreState(intStatus);
+            ArchIrqStateRestore(intStatus);
             ArchThreadYield();
             oserr = SchedulerGetTimeoutReason();
         }
@@ -157,7 +157,7 @@ __SlowLock(
         }
 
         // try acquiring the mutex
-        intStatus = InterruptDisable();
+        intStatus = ArchIrqStateDisable();
         SpinlockAcquire(&mutex->Lock);
         if (__TryQuickLock(mutex, &owner) == OS_EOK) {
             break;
@@ -166,7 +166,7 @@ __SlowLock(
 
 exit:
     SpinlockRelease(&mutex->Lock);
-    InterruptRestoreState(intStatus);
+    ArchIrqStateRestore(intStatus);
     return OS_EOK;
 }
 
@@ -200,7 +200,7 @@ MutexDestruct(
     atomic_store(&mutex->Owner, UUID_INVALID);
 
     // Interrupts are off for the same reason as in MutexUnlock.
-    intStatus = InterruptDisable();
+    intStatus = ArchIrqStateDisable();
     SpinlockAcquire(&mutex->Lock);
     waiter = list_front(&mutex->BlockQueue);
     while (waiter) {
@@ -209,7 +209,7 @@ MutexDestruct(
         waiter = list_front(&mutex->BlockQueue);
     }
     SpinlockRelease(&mutex->Lock);
-    InterruptRestoreState(intStatus);
+    ArchIrqStateRestore(intStatus);
 }
 
 oserr_t
@@ -277,7 +277,7 @@ MutexUnlock(
     // Keep interrupts off while we hold the spinlock. A waiter in __SlowLock
     // spins on it with interrupts off. If we were preempted here, a waiter on
     // the same core would never let us run again to release it.
-    intStatus = InterruptDisable();
+    intStatus = ArchIrqStateDisable();
     SpinlockAcquire(&mutex->Lock);
     waiter = list_front(&mutex->BlockQueue);
     if (waiter) {
@@ -289,5 +289,5 @@ MutexUnlock(
         }
     }
     SpinlockRelease(&mutex->Lock);
-    InterruptRestoreState(intStatus);
+    ArchIrqStateRestore(intStatus);
 }

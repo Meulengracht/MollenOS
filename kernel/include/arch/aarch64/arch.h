@@ -51,15 +51,22 @@
 // there reaches 1020. Table indexes from INTERRUPT_MESSAGE_BASE hold the Pi 4
 // aggregate MSI controller's 32 messages. They are software numbers, not GIC
 // IDs, and are dispatched by that controller directly.
+// The INTERRUPT_CASCADE_SLOT_COUNT indexes from INTERRUPT_CASCADE_BASE are
+// the lines of cascade controllers (the Broadcom L2 interrupt controllers,
+// up to 7 of 32 lines each). They are software numbers too, each one both
+// the system line and the table index of its line. The table ends at 1280,
+// the end of its fifth leaf of 256 entries, so these slots need no extra leaf.
 // RPi builds therefore have no LPI slots (INTERRUPT_LPI_SLOT_COUNT is 0).
 // Generic builds reach up to the first INTERRUPT_LPI_SLOT_COUNT LPIs from
-// INTERRUPT_LPI_BASE. They may have a handler once the GICv3 backend has
-// turned LPIs on. No LPI is mapped to a device yet.
+// INTERRUPT_LPI_BASE. The GICv3 backend enables LPIs when an ITS is present,
+// and the ITS driver maps device message interrupts to LPI slots.
 #if defined(__OSCONFIG_RPI)
 #define INTERRUPT_EXTENDED_SPI_MAX_COUNT 0
 #define INTERRUPT_LPI_SLOT_COUNT         0
 #define INTERRUPT_MESSAGE_BASE           1024
-#define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_MESSAGE_BASE + 32)
+#define INTERRUPT_CASCADE_BASE           (INTERRUPT_MESSAGE_BASE + 32)
+#define INTERRUPT_CASCADE_SLOT_COUNT     224
+#define MAX_SUPPORTED_INTERRUPTS         (INTERRUPT_CASCADE_BASE + INTERRUPT_CASCADE_SLOT_COUNT)
 #else
 #define INTERRUPT_EXTENDED_SPI_MAX_COUNT 1024
 #define INTERRUPT_LPI_SLOT_COUNT         2048
@@ -92,7 +99,7 @@
 #define INTERRUPT_SOFTWARE_BASE 0
 #define INTERRUPT_SOFTWARE_END 16
 #define INTERRUPT_SYSCALL 0
-#define INTERRUPT_LAPIC 1
+#define INTERRUPT_SCHEDULER 1
 
 // Affinity mask for extracting the relevant bits from the MPIDR register.
 #define ARM64_MPIDR_AFFINITY_MASK 0xff00ffffffULL

@@ -45,14 +45,15 @@
 /**
  * General Capabilities and ID Register
  * Bits  0 -  7: Revision
- * Bits  8 - 12: Number of timers in the HPET controller
+ * Bits  8 - 12: Index of the last timer. Three timers read as 2, so the number
+ *               of timers is this field plus one (1 to 32).
  * Bit       13: If the main counter is 64 bit
  * Bit       15: If legacy mode is supported (RTC/PIT is emulated by this)
  * Bits 16 - 31: Vendor Id of HPET
  * Bits 32 - 63: Main counter period tick
  */
 #define HPET_REVISION(Capabilities)		((Capabilities) & 0xFF)
-#define HPET_TIMERCOUNT(Capabilities)	(((Capabilities) >> 8) & 0x1F)
+#define HPET_TIMERCOUNT(Capabilities)	((((Capabilities) >> 8) & 0x1F) + 1)
 #define HPET_64BITSUPPORT				0x2000
 #define HPET_LEGACYMODESUPPORT			0x8000
 #define HPET_VENDORID(Capabilities)		(((Capabilities) >> 16) & 0xFFFF)
@@ -90,6 +91,7 @@
 #define HPET_TIMER_CONFIG_SET_CMP_VALUE		(1 << 6)
 #define HPET_TIMER_CONFIG_32BITMODE			(1 << 8)
 #define HPET_TIMER_CONFIG_IRQ(Irq)			(((Irq) & 0x1F) << 9)
+#define HPET_TIMER_CONFIG_IRQFIELD			HPET_TIMER_CONFIG_IRQ(0x1F)
 #define HPET_TIMER_CONFIG_FSBMODE			(1 << 14)
 #define HPET_TIMER_CONFIG_FSBSUPPORT		(1 << 15)
 #define HPET_TIMER_CONFIG_IRQMAP			0xFFFFFFFF00000000
@@ -102,22 +104,50 @@
 #define HPET_TIMER_COMPARATOR(Index)		((0x108 + (0x20 * (Index))))
 #define HPET_TIMER_FSB(Index)				((0x110 + (0x20 * (Index))))
 
+// Lines 0 to 15 are the ISA lines, which are edge triggered. A comparator on a line
+// above them is level triggered.
+#define HPET_LAST_ISA_LINE 15
+
+/**
+ * How the last start of a comparator delivers its interrupt.
+ */
+enum HPETDelivery {
+    // The comparator was never started.
+    HPET_DELIVERY_NONE,
+    // On a line that the caller gave. The caller has its own handler for it, so
+    // HpInterrupt never handles an interrupt of this comparator.
+    HPET_DELIVERY_LEGACY_LINE,
+    // On the line that was registered for the comparator.
+    HPET_DELIVERY_REGISTERED_LINE,
+    // As the message (MSI) that was registered for the comparator.
+    HPET_DELIVERY_REGISTERED_MESSAGE
+};
+
+/**
+ * One comparator (timer) of the HPET.
+ *
+ * At most one interrupt is registered for a comparator: a message if it supports
+ * messages, or else a line. That interrupt is registered by the first start without a
+ * legacy line and is never released.
+ */
 typedef struct HPETComparator {
-    uuid_t Interrupt;
-    bool   Present;
-    bool   Enabled;
-    bool   SystemTimer;
-    bool   Is64Bit;
-    bool   MsiSupport;
-    bool   PeriodicSupport;
+    // The registered interrupt, or UUID_INVALID as long as there is none.
+    uuid_t            Interrupt;
+    enum HPETDelivery Delivery;
+    bool              Present;
+    bool              Enabled;
+    bool              SystemTimer;
+    bool              Is64Bit;
+    bool              MsiSupport;
+    bool              PeriodicSupport;
 
-    // Normal interrupt
-    int		Irq;
-    reg32_t	InterruptMap;
+    // The registered line, or INTERRUPT_NONE. A legacy line is not stored here.
+    int               Irq;
+    reg32_t           InterruptMap;
 
-    // Msi interrupt
-    reg32_t	MsiAddress;
-    reg32_t	MsiValue;
+    // The registered message.
+    reg32_t           MsiAddress;
+    reg32_t           MsiValue;
 } HPETComparator_t;
 
 typedef struct HPET {

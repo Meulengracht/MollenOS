@@ -53,18 +53,6 @@ ArchPlatformInitialize(
         _In_ SystemCpuCore_t* core);
 
 /**
- * @brief Sends the given interrupt vector to the core specified.
- *
- * @param coreId
- * @param interruptId
- * @return
- */
-KERNELAPI oserr_t KERNELABI
-ArchProcessorSendInterrupt(
-        _In_ uuid_t coreId,
-        _In_ uuid_t interruptId);
-
-/**
  * @brief Halts the calling core until its next interrupt.
  *
  * Call with interrupts disabled. The hook enables them itself, and an interrupt

@@ -297,7 +297,8 @@ MemorySpaceUnmap(
         return OS_EINVALPARAMS;
     }
     
-    // Serialize changes against user copies in every space in the group.
+    // Serialize the changes in every space in the group. A user copy takes no lock. It
+    // is safe as MSUnmap frees a page only after no core can reach it any more.
     context = __MSContextGet(memorySpace);
     if (context != NULL) {
         MutexLock(&context->UserCopyLock);

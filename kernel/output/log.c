@@ -27,22 +27,41 @@
  *   message starts at offset 0. Padding records have no sequence number.
  *
  * Printing:
- * - One CPU at a time prints. It holds OutputState while it prints every record
- *   from the output cursor up to Head. A CPU that adds a message while another
- *   is printing does not wait. The printing CPU prints that message as well.
+ * - One CPU at a time prints. It starts at the output cursor and prints until
+ *   it reaches Head, or until another CPU takes over. Interrupts are disabled on
+ *   the printing CPU all this time.
+ * - A CPU that adds a message while another CPU prints takes over. It waits until
+ *   the other CPU has finished its current record, and then prints the rest,
+ *   which includes its own message.
+ * - Only one CPU waits. A third CPU that adds a message returns at once, because
+ *   the waiting CPU prints that message as well.
+ * - This keeps a CPU from printing forever. The other CPUs can add messages
+ *   faster than the serial port takes them. The log then never gets empty, and a
+ *   CPU that prints until it is empty never takes an interrupt again. All its
+ *   threads stop, also the ones that sleep.
+ *
+ * The states of the printing (enum __LogOutputState), and who changes them:
+ *   IDLE        -> PRINTING     A CPU that wants to print.
+ *   PRINTING    -> IDLE         The printing CPU, when it is done.
+ *   PRINTING    -> WAITED_FOR   Another CPU, which waits from then on.
+ *   WAITED_FOR  -> HANDED_OVER  The printing CPU, after its current record. It
+ *                               prints nothing more.
+ *   HANDED_OVER -> PRINTING     The waiting CPU, which prints from then on.
+ *
  * - The ring lock is only held while copying a record in or out, never while
  *   waiting on the serial port.
  * - The kernel only prints to the serial port. It never draws on the screen.
  *   The syslog service reads the log with LogRead and draws it there.
  */
 
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arch/output.h>
 #include <arch/utils.h>
 #include <component/timer.h>
 #include <debug.h>
 #include <heap.h>
 #include <log.h>
+#include <memoryspace.h>
 #include <spinlock.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -72,8 +91,19 @@ enum __LogMode {
 };
 
 enum __LogOutputState {
+    // No CPU prints. Any CPU may start.
     __LOG_OUTPUT_IDLE,
-    __LOG_OUTPUT_PRINTING
+
+    // One CPU prints, and no other CPU waits.
+    __LOG_OUTPUT_PRINTING,
+
+    // One CPU prints, and another one waits. The printing CPU stops after its
+    // current record.
+    __LOG_OUTPUT_WAITED_FOR,
+
+    // The CPU that printed has stopped, and the waiting CPU has not noticed yet.
+    // Only the waiting CPU may leave this state.
+    __LOG_OUTPUT_HANDED_OVER
 };
 
 /**
@@ -89,6 +119,11 @@ enum __LogOutputState {
  * OutputPosition and OutputSequence point at the next record to print.
  * OutputDropped counts the messages that were dropped before they could be
  * printed, and is reported by the next print.
+ *
+ * OutputCore is the ID of the CPU that prints, or that printed last. Each CPU
+ * stores its own ID when it starts to print. The code that prints can log a
+ * message itself, and finds its own ID here. It must not wait then, as it would
+ * wait for itself.
  */
 typedef struct __KernelLog {
     Spinlock_t                     SyncObject;
@@ -102,6 +137,7 @@ typedef struct __KernelLog {
     uint64_t                       OutputSequence;
     uint64_t                       OutputDropped;
     _Atomic(enum __LogOutputState) OutputState;
+    _Atomic(uuid_t)                OutputCore;
     _Atomic(enum __LogMode)        Mode;
 } __KernelLog_t;
 
@@ -426,8 +462,9 @@ __TakeNextOutputRecord(
 }
 
 /**
- * @brief Prints records until all are printed. The caller must be the only
- * CPU printing (it holds OutputState), or the system must be in panic mode.
+ * @brief Prints records until all are printed, or until another CPU waits to
+ * take over. The caller must be the only CPU printing (it holds OutputState), or
+ * the system must be in panic mode. Panic mode always prints everything.
  */
 static void
 __PrintPendingRecords(void)
@@ -447,60 +484,116 @@ __PrintPendingRecords(void)
             break;
         }
         __PrintRecord(&record, &text[0]);
+
+        // Another CPU waits, so leave the rest to it.
+        if (atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_WAITED_FOR &&
+            atomic_load(&g_kernelLog.Mode) == __LOG_MODE_NORMAL) {
+            break;
+        }
     }
 }
 
 /**
- * @brief Tells whether records are waiting to be printed and the serial port
- * can print them.
+ * @brief Makes the calling CPU the printing CPU. When another CPU prints, waits
+ * until that one has finished its current record.
+ *
+ * Call with interrupts disabled, and keep them disabled until __EndOutput has
+ * returned. An interrupt handler of this CPU could otherwise log a message and
+ * wait for the code that it interrupted.
+ *
+ * @return OS_EOK when this CPU prints now. The caller must call __EndOutput.
+ *         OS_EBUSY when it must not print. The message of the caller is then
+ *         printed by the CPU that prints or waits, or by the panic code.
  */
-static int
-__HasPendingOutput(void)
+static oserr_t
+__BeginOutput(void)
 {
-    int pending;
+    enum __LogOutputState state = __LOG_OUTPUT_IDLE;
 
-    if (!__SerialAvailable() || __LockLog() != OS_EOK) {
-        return 0;
+    while (!atomic_compare_exchange_strong(&g_kernelLog.OutputState, &state, __LOG_OUTPUT_PRINTING)) {
+        // Another CPU waits already, and it has not started to print yet. Our
+        // message was added before we got here, so that CPU will find it.
+        if (state != __LOG_OUTPUT_PRINTING) {
+            return OS_EBUSY;
+        }
+
+        // This CPU prints, and the code that prints has logged a message. The
+        // loop in __PrintPendingRecords finds it after the current record. An
+        // old value here can only name this CPU if the other one has not started
+        // to print yet, and then that one finds our message.
+        if (atomic_load(&g_kernelLog.OutputCore) == ArchGetProcessorCoreId()) {
+            return OS_EBUSY;
+        }
+
+        if (atomic_compare_exchange_strong(&g_kernelLog.OutputState, &state, __LOG_OUTPUT_WAITED_FOR)) {
+            while (atomic_load(&g_kernelLog.OutputState) != __LOG_OUTPUT_HANDED_OVER) {
+                // In a panic the printing CPU may never finish its record.
+                if (atomic_load(&g_kernelLog.Mode) == __LOG_MODE_PANIC) {
+                    return OS_EBUSY;
+                }
+
+                // A CPU that unmaps memory waits until every other CPU has
+                // answered. We do not get its interrupt here, so look for a
+                // request ourselves, as SpinlockAcquire does.
+                MemorySpaceSyncProcessPending();
+            }
+            atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_PRINTING);
+            break;
+        }
+
+        // The other CPU stopped printing in the meantime, or a third CPU waits
+        // now. Look at the state again from the start.
+        state = __LOG_OUTPUT_IDLE;
     }
-
-    pending = g_kernelLog.OutputSequence != g_kernelLog.HeadSequence;
-    __UnlockLog();
-    return pending;
+    atomic_store(&g_kernelLog.OutputCore, ArchGetProcessorCoreId());
+    return OS_EOK;
 }
 
 /**
- * @brief Prints all waiting records, unless another CPU is printing already.
+ * @brief Ends the printing of this CPU. If another CPU waits, that one prints from
+ * now on. Call only after __BeginOutput returned OS_EOK.
+ */
+static void
+__EndOutput(void)
+{
+    enum __LogOutputState expected = __LOG_OUTPUT_PRINTING;
+
+    if (atomic_compare_exchange_strong(&g_kernelLog.OutputState, &expected, __LOG_OUTPUT_IDLE)) {
+        return;
+    }
+
+    // The state is WAITED_FOR, the only change another CPU makes to PRINTING.
+    atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_HANDED_OVER);
+}
+
+/**
+ * @brief Prints the records that are not printed yet, until all are printed or
+ * another CPU takes over.
  *
  * Flow:
- * 1. Become the printing CPU by moving OutputState from IDLE to PRINTING. If
- *    another CPU is printing, return. That CPU prints our message too, because
- *    our message was added to the buffer before we got here.
- * 2. Print with interrupts disabled, so this thread cannot be moved off the
- *    CPU while every other CPU relies on it to print.
- * 3. Set OutputState back to IDLE, then check again. A message added between
- *    the last record we printed and the store of IDLE was left to us by a CPU
- *    that saw PRINTING, so it must be printed now.
+ * 1. Disable interrupts. This thread can then not be moved off the CPU while
+ *    another CPU waits for it.
+ * 2. Become the printing CPU, which can mean to wait for one record of another
+ *    CPU. Return if a third CPU waits already.
+ * 3. Print.
+ * 4. Give the printing up, or hand it to the CPU that waits. This must come before
+ *    interrupts are enabled again.
+ *
+ * No message stays behind unprinted. A CPU adds its message to the buffer first and
+ * looks at OutputState second. It then either prints the message itself or leaves
+ * it to a CPU that has not looked for its next record yet.
  */
 static void
 __FlushOutput(void)
 {
     irqstate_t irqState;
 
-    for (;;) {
-        enum __LogOutputState expected = __LOG_OUTPUT_IDLE;
-        if (!atomic_compare_exchange_strong(&g_kernelLog.OutputState, &expected, __LOG_OUTPUT_PRINTING)) {
-            return;
-        }
-
-        irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
+    if (__BeginOutput() == OS_EOK) {
         __PrintPendingRecords();
-        InterruptRestoreState(irqState);
-
-        atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_IDLE);
-        if (!__HasPendingOutput()) {
-            return;
-        }
+        __EndOutput();
     }
+    ArchIrqStateRestore(irqState);
 }
 
 void

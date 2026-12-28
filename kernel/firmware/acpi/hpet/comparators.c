@@ -19,6 +19,7 @@
 
 #include <debug.h>
 #include <interrupts/interrupts.h>
+
 #include "private.h"
 
 extern HPET_t g_hpet;
@@ -50,39 +51,52 @@ __WriteComparatorValue(
 #endif
 }
 
+static bool
+__IsLevelLine(
+        _In_ int line)
+{
+    return line > HPET_LAST_ISA_LINE;
+}
+
+// Handles the registered interrupt of one comparator, which is the context.
+//
+// The HPET sets the status bit of a comparator only for a level triggered interrupt.
+// A message and an ISA line are edge triggered, so there the status register says
+// nothing and the interrupt is taken as one of this comparator. A level triggered
+// line can be shared, and the status bit tells who raised it.
 irqstatus_t
 HpInterrupt(
         _In_ InterruptFunctionTable_t* NotUsed,
         _In_ void*                     Context)
 {
-    reg32_t interruptStatus = 0;
+    HPETComparator_t* comparator      = Context;
+    reg32_t           statusBit       = 1U << (comparator - &g_hpet.Timers[0]);
+    reg32_t           interruptStatus = 0;
     _CRT_UNUSED(NotUsed);
-    _CRT_UNUSED(Context);
 
-    // Initiate values
-    HPET_READ_32(&g_hpet, HPET_REGISTER_INTSTATUS, interruptStatus);
-
-    // Trace
-    TRACE("Interrupt - Status 0x%" PRIxIN "", interruptStatus);
-
-    // Was the interrupt even from this controller?
-    if (!interruptStatus) {
+    // A stopped comparator raises nothing, and one that was started with a legacy
+    // line raises that line and not the registered interrupt.
+    if (!comparator->Enabled ||
+        (comparator->Delivery != HPET_DELIVERY_REGISTERED_LINE &&
+         comparator->Delivery != HPET_DELIVERY_REGISTERED_MESSAGE)) {
         return IRQSTATUS_NOT_HANDLED;
     }
 
-    // Iterate the port-map and check if the interrupt
-    // came from that timer
-    for (int i = 0; i < HPET_MAX_COMPARATORS; i++) {
-        if (interruptStatus & (1 << i) && g_hpet.Timers[i].Enabled) {
-            if (!g_hpet.Timers[i].PeriodicSupport) {
-                // Non-periodic timer fired, what now?
-                WARNING("HPET::NON-PERIODIC TIMER FIRED");
-            }
+    if (comparator->Delivery == HPET_DELIVERY_REGISTERED_LINE && __IsLevelLine(comparator->Irq)) {
+        HPET_READ_32(&g_hpet, HPET_REGISTER_INTSTATUS, interruptStatus);
+        TRACE("HpInterrupt status=0x%x", interruptStatus);
+        if (!(interruptStatus & statusBit)) {
+            return IRQSTATUS_NOT_HANDLED;
         }
+
+        // Writing a 1 clears a bit, so the bits of the other comparators stay.
+        HPET_WRITE_32(&g_hpet, HPET_REGISTER_INTSTATUS, statusBit);
     }
 
-    // Write clear interrupt register and return
-    HPET_WRITE_32(&g_hpet, HPET_REGISTER_INTSTATUS, interruptStatus);
+    if (!comparator->PeriodicSupport) {
+        // Non-periodic timer fired, what now?
+        WARNING("HPET::NON-PERIODIC TIMER FIRED");
+    }
     return IRQSTATUS_HANDLED;
 }
 
@@ -92,8 +106,8 @@ __HPETInitializeComparator(
         _In_ int     index)
 {
     HPETComparator_t* comparator    = &hpet->Timers[index];
-    size_t            configuration = 0;
-    size_t            interruptMap  = 0;
+    reg32_t           configuration = 0;
+    reg32_t           interruptMap  = 0;
 
     TRACE("__HPETInitializeComparator(%i)", index);
 
@@ -105,20 +119,22 @@ __HPETInitializeComparator(
     if (hpet->LegacySupport && (index <= 1)) {
         // 0 = Irq 0
         // 1 = Irq 8
-        interruptMap = 1 << (index * 8);
+        interruptMap = 1U << (index * 8);
     } else {
         HPET_READ_32(hpet, HPET_TIMER_CONFIG(index) + 4, interruptMap);
     }
 
     if (configuration == 0xFFFFFFFF || interruptMap == 0) {
-        WARNING("__HPETInitializeComparator configuration=0x%x, map=0x%x", LODWORD(configuration), LODWORD(interruptMap));
+        WARNING("__HPETInitializeComparator configuration=0x%x, map=0x%x", configuration, interruptMap);
         return OS_EUNKNOWN;
     }
 
     // Setup basic information
     comparator->Present      = 1;
+    comparator->Interrupt    = UUID_INVALID;
+    comparator->Delivery     = HPET_DELIVERY_NONE;
     comparator->Irq          = INTERRUPT_NONE;
-    comparator->InterruptMap = LODWORD(interruptMap);
+    comparator->InterruptMap = interruptMap;
 
     // Store some features
     if (configuration & HPET_TIMER_CONFIG_64BITMODESUPPORT) {
@@ -137,9 +153,12 @@ __HPETInitializeComparator(
     return OS_EOK;
 }
 
-static void
+// Registers the interrupt of a comparator, which must not have one yet. When that
+// fails, the comparator still has none and must not be started.
+static oserr_t
 __AllocateInterrupt(
-    _In_ HPETComparator_t* comparator)
+    _In_ HPETComparator_t* comparator,
+    _In_ int               index)
 {
     InterruptDescriptor_t hpetInterrupt;
     int                   i, j;
@@ -153,7 +172,7 @@ __AllocateInterrupt(
 
     // From the interrupt map, calculate possible int's
     for (i = 0, j = 0; i < 32; i++) {
-        if (comparator->InterruptMap & (1 << i)) {
+        if (comparator->InterruptMap & (1U << i)) {
             hpetInterrupt.Vectors[j++] = i;
             if (j == INTERRUPT_MAXVECTORS) {
                 break;
@@ -168,10 +187,14 @@ __AllocateInterrupt(
 
     // Handle MSI interrupts > normal
     if (comparator->MsiSupport) {
-        comparator->Interrupt  = InterruptRegister(
+        comparator->Interrupt = InterruptRegister(
                 &hpetInterrupt,
                 INTERRUPT_MSI | INTERRUPT_KERNEL
         );
+        if (comparator->Interrupt == UUID_INVALID) {
+            ERROR("__AllocateInterrupt: failed to register an MSI for comparator %i", index);
+            return OS_EUNKNOWN;
+        }
         comparator->MsiAddress = (reg32_t)hpetInterrupt.MsiAddress;
         comparator->MsiValue   = (reg32_t)hpetInterrupt.MsiValue;
         TRACE("__AllocateInterrupt Using msi interrupts (untested)");
@@ -181,9 +204,14 @@ __AllocateInterrupt(
                 &hpetInterrupt,
                 INTERRUPT_VECTOR | INTERRUPT_KERNEL
         );
-        comparator->Irq       = hpetInterrupt.Line;
+        if (comparator->Interrupt == UUID_INVALID) {
+            ERROR("__AllocateInterrupt: failed to register a line for comparator %i", index);
+            return OS_EUNKNOWN;
+        }
+        comparator->Irq = hpetInterrupt.Line;
         TRACE("__AllocateInterrupt Using irq interrupt %" PRIiIN "", comparator->Irq);
     }
+    return OS_EOK;
 }
 
 oserr_t
@@ -196,8 +224,11 @@ HPETComparatorStart(
     HPETComparator_t* comparator = &g_hpet.Timers[index];
     UInteger64_t      now;
     UInteger64_t      delta;
-    size_t            tempValue;
-    size_t            tempValue2;
+    enum HPETDelivery delivery;
+    int               line;
+    reg32_t           configuration = 0;
+    reg32_t           statusBit     = 1U << index;
+    oserr_t           oserr;
 
     TRACE("HPETComparatorStart(index=%i, frequency=%" PRIuIN ", periodic=%i)",
           index, frequency, periodic);
@@ -209,57 +240,72 @@ HPETComparatorStart(
     }
     TRACE("HPETComparatorStart delta=0x%x", delta.u.LowPart);
 
-    // Allocate interrupt for timer?
+    // A legacy line is used for this start only. An interrupt that an earlier start
+    // registered stays registered, and the next start without a legacy line uses it
+    // again.
     if (legacyIrq != INTERRUPT_NONE) {
-        comparator->Irq = legacyIrq;
+        delivery = HPET_DELIVERY_LEGACY_LINE;
+        line     = legacyIrq;
+    } else {
+        if (comparator->Interrupt == UUID_INVALID) {
+            oserr = __AllocateInterrupt(comparator, index);
+            if (oserr != OS_EOK) {
+                return oserr;
+            }
+        }
+        delivery = comparator->MsiSupport ? HPET_DELIVERY_REGISTERED_MESSAGE : HPET_DELIVERY_REGISTERED_LINE;
+        line     = comparator->Irq;
     }
-
-    if (comparator->Irq == INTERRUPT_NONE) {
-        __AllocateInterrupt(comparator);
-    }
-
-    // At this point all resources are ready
-    comparator->Enabled = 1;
 
     // Stop main timer and calculate the next irq
     __HPETStop();
     __HPETReadMainCounter(&now);
     now.QuadPart += delta.QuadPart;
 
-    // Process configuration
+    // An earlier start may have left any of these fields set, so clear them all. The
+    // other bits, which say what the comparator supports, are written back as read.
+    HPET_READ_32(&g_hpet, HPET_TIMER_CONFIG(index), configuration);
+    configuration &= ~(HPET_TIMER_CONFIG_POLARITY | HPET_TIMER_CONFIG_IRQENABLED | HPET_TIMER_CONFIG_PERIODIC |
+                       HPET_TIMER_CONFIG_SET_CMP_VALUE | HPET_TIMER_CONFIG_32BITMODE |
+                       HPET_TIMER_CONFIG_IRQFIELD | HPET_TIMER_CONFIG_FSBMODE);
+
     // We must initially configure as 32 bit as I read some hw doesn't handle 64 bit that well
-    HPET_READ_32(&g_hpet, HPET_TIMER_CONFIG(index), tempValue);
-    tempValue |= HPET_TIMER_CONFIG_IRQENABLED | HPET_TIMER_CONFIG_32BITMODE;
+    configuration |= HPET_TIMER_CONFIG_IRQENABLED | HPET_TIMER_CONFIG_32BITMODE;
 
     // Set some extra bits if periodic
     if (comparator->PeriodicSupport && periodic) {
         TRACE("HPETComparatorStart configuring for periodic");
-        tempValue |= HPET_TIMER_CONFIG_PERIODIC;
-        tempValue |= HPET_TIMER_CONFIG_SET_CMP_VALUE;
+        configuration |= HPET_TIMER_CONFIG_PERIODIC;
+        configuration |= HPET_TIMER_CONFIG_SET_CMP_VALUE;
     }
 
-    // Set interrupt vector
-    // MSI must be set to edge-triggered
-    if (comparator->MsiSupport) {
-        tempValue |= HPET_TIMER_CONFIG_FSBMODE;
+    // A message is always edge triggered, so the level bit stays clear for it. The low
+    // half of the route register is the value, and the high half is the address.
+    if (delivery == HPET_DELIVERY_REGISTERED_MESSAGE) {
+        configuration |= HPET_TIMER_CONFIG_FSBMODE;
         HPET_WRITE_32(&g_hpet, HPET_TIMER_FSB(index), comparator->MsiValue);
         HPET_WRITE_32(&g_hpet, HPET_TIMER_FSB(index) + 4, comparator->MsiAddress);
     } else {
-        tempValue |= HPET_TIMER_CONFIG_IRQ(comparator->Irq);
-        if (comparator->Irq > 15) {
-            tempValue |= HPET_TIMER_CONFIG_POLARITY;
+        configuration |= HPET_TIMER_CONFIG_IRQ(line);
+        if (__IsLevelLine(line)) {
+            configuration |= HPET_TIMER_CONFIG_POLARITY;
         }
     }
 
     // Update configuration and comparator
-    tempValue2 = (1 << index);
-    HPET_WRITE_32(&g_hpet, HPET_REGISTER_INTSTATUS, tempValue2);
-    TRACE("HPETComparatorStart writing config value 0x%" PRIxIN "", tempValue);
-    HPET_WRITE_32(&g_hpet, HPET_TIMER_CONFIG(index), tempValue);
+    HPET_WRITE_32(&g_hpet, HPET_REGISTER_INTSTATUS, statusBit);
+    TRACE("HPETComparatorStart writing config value 0x%x", configuration);
+    HPET_WRITE_32(&g_hpet, HPET_TIMER_CONFIG(index), configuration);
     __WriteComparatorValue(&g_hpet, HPET_TIMER_COMPARATOR(index), &now);
     if (comparator->PeriodicSupport && periodic) {
         __WriteComparatorValue(&g_hpet, HPET_TIMER_COMPARATOR(index), &delta);
     }
+
+    // Tell the handler about the new delivery while the main counter stands still. An
+    // interrupt of an earlier start is then handled by the rules of that start, and
+    // the first one of this start by the new rules.
+    comparator->Delivery = delivery;
+    comparator->Enabled  = true;
     __HPETStart();
     return OS_EOK;
 }
@@ -268,13 +314,18 @@ oserr_t
 HPETComparatorStop(
         _In_ int index)
 {
-    size_t tempValue = 0;
-    HPET_WRITE_32(&g_hpet, HPET_TIMER_CONFIG(index), tempValue);
+    reg32_t configuration = 0;
+
+    HPET_WRITE_32(&g_hpet, HPET_TIMER_CONFIG(index), configuration);
     __WriteComparatorValue(
             &g_hpet,
             HPET_TIMER_COMPARATOR(index),
             &(UInteger64_t){ .QuadPart = 0 }
     );
+
+    // The handler refuses interrupts from here on, so the comparator must be off
+    // already. A level triggered line that nobody handles is raised again and again.
+    g_hpet.Timers[index].Enabled = false;
     return OS_EOK;
 }
 

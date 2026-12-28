@@ -243,8 +243,8 @@ __PublishBounceStorage(
     dma_mb();
 }
 
-// Map every bounce unit into one kernel view in record order and zero it via
-// MAPPING_CLEAN so a device cannot read data left by an earlier user.
+// Map every bounce unit into one kernel view in record order. MAPPING_CLEAN zeroes it
+// first, so a device cannot read data left by an earlier user.
 static oserr_t
 __MapBounceView(
     _In_    const SHMDeviceBouncePlan_t* plan,

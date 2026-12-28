@@ -57,7 +57,16 @@ typedef struct SystemCpuCore {
 
     Context_t*                              InterruptRegisters;
     int                                     InterruptNesting;
+
+    // The interrupt priority that the current thread of the core runs at. The
+    // architecture may apply it when it leaves the outer interrupt. See
+    // CpuCoreSetPriority.
     uint32_t                                InterruptPriority;
+
+    // Every interrupt of the core writes these counters. They sit beside the
+    // other fields that only this core writes on that path. The counters of two
+    // cores never share a cache line, as cpu.c checks.
+    CpuInterruptWalks_t                     InterruptWalks;
 
     struct SystemCpuCore*  Link;
     PlatformCpuCoreBlock_t PlatformData;

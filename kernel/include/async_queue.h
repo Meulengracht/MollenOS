@@ -49,8 +49,8 @@
 #define ASYNC_QUEUE_MAX_CAPACITY 256
 
 /**
- * The element key that marks a futex queue entry as an AsyncWait_t. Blocked
- * threads use their scheduler object's element, whose key is 0.
+ * The element key that marks a futex queue entry as an AsyncWait_t. The entry of
+ * a blocked thread is struct __FutexWaiter (see futex.c), whose key is 0.
  */
 #define ASYNC_WAIT_ELEMENT_KEY ((void*)(uintptr_t)1)
 

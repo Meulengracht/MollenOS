@@ -574,8 +574,9 @@ SHMCreateDeviceBuffer(
         buffer->Pages[i] = buffer->Allocation.PhysicalBase + ((paddr_t)i * pageSize);
     }
 
-    // MAPPING_CLEAN zeroes the pages through this view, so a device never
-    // sees data an earlier user left behind.
+    // MAPPING_CLEAN zeroes the pages before they are mapped, so a device never
+    // sees data an earlier user left behind. With MAPPING_NOCACHE the zeroes are
+    // in RAM then, and no cache holds a line of the pages.
     if (SHMBufferUncached(buffer)) {
         flags |= MAPPING_NOCACHE;
     }
@@ -657,15 +658,15 @@ SHMCreateStorage(
     // Hand the pages over before the first uncached access. An earlier user
     // may have left dirty lines for them. Evicting such a line later would
     // write its old bytes over this buffer. Clean and invalidate writes them
-    // to RAM now and drops every line, so the uncached zeroing below is final.
+    // to RAM now and drops every line, so the zeroing below is final.
     if (cpuCache == SHMCpuCacheUncached) {
         __CleanInvalidatePages(buffer);
         flags |= MAPPING_NOCACHE;
     }
 
-    // MAPPING_CLEAN zeroes the pages through this new mapping. For uncached
-    // storage the mapping is uncached, so the zeroes go straight to RAM and
-    // no cache line is created.
+    // MAPPING_CLEAN zeroes the pages before they are mapped. For uncached
+    // storage the zeroes are in RAM and no cache holds a line of the pages when
+    // the mapping appears.
     oserr = MemorySpaceMap(
         GetCurrentMemorySpace(),
         &(struct MemorySpaceMapOptions) {

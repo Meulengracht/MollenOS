@@ -18,17 +18,21 @@
  *
  *
  * Memory Space Interface
- * - Copying between kernel memory and userspace memory. The user range and
- *   every page in it are checked before anything is copied. The code sync that
- *   a program asks for checks its range in the same way.
- * - The page tables decide which pages can be copied. They hold the state of
- *   every mapped page, whichever mapping it belongs to, so a buffer can start in
- *   one mapping and end in the next. The allocation records of the process are
- *   not looked at.
+ * - Copying between kernel memory and userspace memory. Only the addresses are
+ *   checked before a copy. The CPU checks each page during the copy. When a page
+ *   cannot be used, the page fault handler fills it or ends the copy with an
+ *   error (MemorySpaceResolveCopyFault).
+ * - A copy takes no lock. Other threads can change the mappings meanwhile. An
+ *   unmap frees a page only after no core can reach it any more.
+ * - The copy for interrupt handlers and the code sync still check every page
+ *   first, and hold the lock of the mappings until they are done.
  */
 
 #include <arch/mmu.h>
+#include <arch/utils.h>
+#include <debug.h>
 #include <machine.h>
+#include <string.h>
 #include "private.h"
 
 bool
@@ -120,6 +124,20 @@ __ValidateUserCopyPages(
     return OS_EOK;
 }
 
+// Checks the addresses of a range. A kernel thread has no process, so it has no user memory.
+// A range that goes past the last address is refused too.
+static bool
+__IsRangeOfProcess(
+    _In_ MemorySpace_t* space,
+    _In_ uintptr_t      address,
+    _In_ size_t         length)
+{
+    if (space == NULL || space->GroupGlobalHandleID == UUID_INVALID) {
+        return false;
+    }
+    return MemorySpaceIsUserRange(address, length);
+}
+
 /**
  * @brief Locks the mappings of the current process and checks a user range.
  *
@@ -146,19 +164,16 @@ __BeginUserAccess(
     _In_  bool               wait,
     _Out_ struct MSContext** contextOut)
 {
-    struct MSContext* context = __MSContextGet(space);
+    struct MSContext* context;
     size_t            pageSize = GetMemorySpacePageSize();
     size_t            offset = address % pageSize;
     size_t            pageCount;
     oserr_t           status;
 
-    if (context == NULL || length - 1 > UINTPTR_MAX - address) {
+    if (!__IsRangeOfProcess(space, address, length)) {
         return OS_EINVALPARAMS;
     }
-    
-    if (!MemorySpaceIsUserRange(address, length)) {
-        return OS_EINVALPARAMS;
-    }
+    context = __MSContextGet(space);
 
     // Every change of a user page table entry of this process takes this lock:
     // map, clone, commit, unmap and protection changes. So a page that passes
@@ -184,25 +199,68 @@ __BeginUserAccess(
     return OS_EOK;
 }
 
-static oserr_t
-__CopyUser(
-    _Out_ void*       destination,
-    _In_  const void* source,
-    _In_  size_t      length,
-    _In_  bool        toUser,
-    _In_  bool        wait)
+oserr_t
+MemorySpaceCopyFromUser(
+    _Out_ void*       kernelBuffer,
+    _In_  const void* userBuffer,
+    _In_  size_t      length)
+{
+    bool    mayFill = true;
+    oserr_t status;
+
+    if (kernelBuffer == NULL || userBuffer == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (!__IsRangeOfProcess(GetCurrentMemorySpace(), (uintptr_t)userBuffer, length)) {
+        return OS_EINVALPARAMS;
+    }
+
+    // The caller must never use the first half of a structure.
+    status = ArchCopyFromUser(kernelBuffer, userBuffer, length, mayFill);
+    if (status != OS_EOK) {
+        memset(kernelBuffer, 0, length);
+    }
+    return status;
+}
+
+oserr_t
+MemorySpaceCopyToUser(
+    _Out_ void*       userBuffer,
+    _In_  const void* kernelBuffer,
+    _In_  size_t      length)
+{
+    bool mayFill = true;
+
+    if (userBuffer == NULL || kernelBuffer == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    if (!__IsRangeOfProcess(GetCurrentMemorySpace(), (uintptr_t)userBuffer, length)) {
+        return OS_EINVALPARAMS;
+    }
+    return ArchCopyToUser(userBuffer, kernelBuffer, length, mayFill);
+}
+
+oserr_t
+MemorySpaceTryCopyToUser(
+    _Out_ void*       userBuffer,
+    _In_  const void* kernelBuffer,
+    _In_  size_t      length)
 {
     struct MSContext* context;
-    uintptr_t         address = (uintptr_t)(toUser ? destination : source);
+    bool              toUser = true;
+    bool              wait = false;
+    bool              mayFill = false;
     oserr_t           status;
 
-    if (destination == NULL || source == NULL || length == 0) {
+    if (userBuffer == NULL || kernelBuffer == NULL || length == 0) {
         return OS_EINVALPARAMS;
     }
 
     status = __BeginUserAccess(
         GetCurrentMemorySpace(),
-        address,
+        (uintptr_t)userBuffer,
         length,
         toUser,
         wait,
@@ -212,49 +270,43 @@ __CopyUser(
         return status;
     }
 
-    // Copy through the active mappings, so the RAM keeps its original cache
-    // attributes. The architecture routines only touch the checked bytes, and
-    // they never fault in pages.
-    if (toUser) {
-        ArchCopyToUser(destination, source, length);
-    } else {
-        ArchCopyFromUser(destination, source, length);
-    }
+    // Filling a page can sleep, and it takes the lock that is held here.
+    status = ArchCopyToUser(userBuffer, kernelBuffer, length, mayFill);
     MutexUnlock(&context->UserCopyLock);
-    return OS_EOK;
+    return status;
 }
 
-oserr_t
-MemorySpaceCopyFromUser(
-    _Out_ void*       kernelBuffer,
-    _In_  const void* userBuffer,
-    _In_  size_t      length)
+bool
+MemorySpaceResolveCopyFault(
+    _In_ Context_t* context,
+    _In_ uintptr_t  address,
+    _In_ bool       isWrite,
+    _In_ bool       mayFill)
 {
-    bool toUser = false;
-    bool wait = true;
-    return __CopyUser(kernelBuffer, userBuffer, length, toUser, wait);
-}
+    size_t       pageSize = GetMemorySpacePageSize();
+    unsigned int attributes = 0;
+    oserr_t      status;
 
-oserr_t
-MemorySpaceCopyToUser(
-    _Out_ void*       userBuffer,
-    _In_  const void* kernelBuffer,
-    _In_  size_t      length)
-{
-    bool toUser = true;
-    bool wait = true;
-    return __CopyUser(userBuffer, kernelBuffer, length, toUser, wait);
-}
+    // A page without a mapping has no attributes, and without a page table it is an error.
+    // The copy ends in both cases, and its caller reports that.
+    status = GetMemorySpaceAttributes(GetCurrentMemorySpace(), address, pageSize, &attributes);
+    if (status != OS_EOK || !(attributes & MAPPING_USERSPACE)) {
+        return false;
+    }
 
-oserr_t
-MemorySpaceTryCopyToUser(
-    _Out_ void*       userBuffer,
-    _In_  const void* kernelBuffer,
-    _In_  size_t      length)
-{
-    bool toUser = true;
-    bool wait = false;
-    return __CopyUser(userBuffer, kernelBuffer, length, toUser, wait);
+    if (isWrite && (attributes & MAPPING_READONLY)) {
+        return false;
+    }
+
+    // The page is there and allows the access, so this core used an old translation.
+    if (attributes & MAPPING_COMMIT) {
+        CpuInvalidateMemoryCache((void*)address, pageSize);
+        return true;
+    }
+
+    // The page is reserved. It is filled as for the program itself. This refuses a guard page,
+    // a page that only a handler of the program can fill, and a page that was freed.
+    return mayFill && DebugPageFault(context, address) == OSPAGEFAULT_RESULT_MAPPED;
 }
 
 oserr_t

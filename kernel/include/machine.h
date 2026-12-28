@@ -34,7 +34,6 @@
 #include <component/domain.h>
 #include <component/memory.h>
 #include <component/cpu.h>
-#include <component/ic.h>
 #include <component/timer.h>
 
 typedef struct SystemMachine {
@@ -52,9 +51,6 @@ typedef struct SystemMachine {
     StaticMemoryPool_t          GlobalAccessMemory;
     SystemMemoryMap_t           MemoryMap;
     list_t                      SystemDomains; // list<SystemDomain_t*>
-    SystemInterruptController_t* InterruptController;
-    int                         NumberOfOverrides;
-    SystemInterruptOverride_t*  Overrides;
     SystemTimers_t              SystemTimers;
 
     // Total information across domains

@@ -85,7 +85,7 @@ typedef struct MemoryCache {
 static irqstate_t
 __CacheLock(MemoryCache_t* cache)
 {
-    irqstate_t state = InterruptDisable();
+    irqstate_t state = ArchIrqStateDisable();
     while (MutexTryLock(&cache->SyncObject) != OS_EOK) {
         MemorySpaceSyncProcessPending();
     }
@@ -96,7 +96,7 @@ static void
 __CacheUnlock(MemoryCache_t* cache, irqstate_t state)
 {
     MutexUnlock(&cache->SyncObject);
-    InterruptRestoreState(state);
+    ArchIrqStateRestore(state);
 }
 
 // All the standard caches DO not use contigious memory
@@ -716,7 +716,7 @@ MemoryCacheAllocate(
     MemorySlab_t* Slab;
     void*         Allocated;
     int           Index;
-    irqstate_t    irqState = InterruptDisable();
+    irqstate_t    irqState = ArchIrqStateDisable();
     TRACE("MemoryCacheAllocate(%s)", Cache->Name);
 
     // Can we allocate from cpu cache? No need to use explicit macros with memory
@@ -729,7 +729,7 @@ MemoryCacheAllocate(
                 Allocated = MEMORY_ATOMIC_ELEMENT(AtomicCache, (Available - 1))[0];
                 TRACE("[heap] [%s] ATOMIC ALLOC 0x%" PRIxIN " (%u, %u, %u)", 
                     Cache->Name, Allocated, Cache->ObjectSize, Cache->ObjectPadding, Available);
-                InterruptRestoreState(irqState);
+                ArchIrqStateRestore(irqState);
                 return Allocated;
             }
         }
@@ -846,7 +846,7 @@ MemoryCacheFree(
     TRACE("MemoryCacheFree(%s, 0x%" PRIxIN ")", cache->Name, object);
 
     // Disable interrupts before manipulating the cache
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
 
     // Handle debug flags
     if (cache->Flags & HEAP_DEBUG_USE_AFTER_FREE) {
@@ -861,7 +861,7 @@ MemoryCacheFree(
         while (available < atomicCache->Limit) {
             if (atomic_compare_exchange_weak(&atomicCache->Available, &available, available + 1)) {
                 MEMORY_ATOMIC_ELEMENT(atomicCache, available)[0] = object;
-                InterruptRestoreState(irqState);
+                ArchIrqStateRestore(irqState);
                 return;
             }
         }

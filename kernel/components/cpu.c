@@ -21,7 +21,7 @@
 #define __MODULE "CCPU"
 #define __TRACE
 
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <interrupts/interrupts.h>
 #include <arch/utils.h>
 #include <assert.h>
@@ -39,6 +39,16 @@
 #include <string.h>
 
 #include "cpu_private.h"
+
+// The interrupt walk counters of two cores must not share a cache line, or every
+// interrupt on one core would slow down the other. The counters are at the same
+// offset in each record, and two records never overlap. The counters of two cores
+// are therefore at least one record apart. A cache line is 64 bytes on most of
+// our CPUs, and 128 bytes on some AArch64 ones.
+#define __LARGEST_CACHE_LINE 128U
+
+_Static_assert(sizeof(SystemCpuCore_t) >= __LARGEST_CACHE_LINE,
+               "the interrupt walk counters of two cores must be a cache line apart");
 
 // So yes, we could remove this and use the list and the TLS area. The reason we still
 // keep this is to provide a quick lookup of core structures.
@@ -114,7 +124,9 @@ CpuCoreRegister(
     assert(core != NULL);
     __ConstructCpuCore(core, coreId, initialState, external);
 
-    // Add the core to the list of cores in this cpu
+    // Add the core to the list of cores in this cpu. Cores are only added during
+    // boot, on the boot core and before any other core runs, and are never
+    // removed. Code that walks the list later therefore needs no lock.
     i = cpu->Cores;
     while (i->Link) {
         i = i->Link;
@@ -190,7 +202,7 @@ CpuCoreStart(void)
     // add this flag, overwrite and set only this flag
     WRITE_VOLATILE(cpuCore->State, CpuStateRunning);
     atomic_fetch_add(&GetMachine()->NumberOfActiveCores, 1);
-    InterruptEnable();
+    ArchIrqStateEnable();
 
     // Bootup rest of cores in this domain if we are the primary core of
     // this domain. Then our job is simple
@@ -384,15 +396,13 @@ __FinishPendingThread(
 
 void
 CpuCoreEnterInterrupt(
-    _In_ Context_t* InterruptContext,
-    _In_ int        InterruptPriority)
+    _In_ Context_t* InterruptContext)
 {
     SystemCpuCore_t* core = CpuCoreCurrent();
 
     if (!core->InterruptNesting) {
         InterruptSetActiveStatus(1);
         core->InterruptRegisters = InterruptContext;
-        core->InterruptPriority  = InterruptPriority;
     }
     core->InterruptNesting++;
 
@@ -402,7 +412,7 @@ CpuCoreEnterInterrupt(
         __FinishPendingThread(core);
     }
 #ifdef __OSCONFIG_NESTED_INTERRUPTS
-    InterruptEnable();
+    ArchIrqStateEnable();
 #endif
 }
 
@@ -427,7 +437,7 @@ CpuCoreIdleStep(void)
     // Keep interrupts off from the check until the core halts. An interrupt
     // between the two could switch to a thread that ends, and come back here
     // after the check. The core would then sleep while that thread waits.
-    (void)InterruptDisable();
+    (void)ArchIrqStateDisable();
 
     // This code runs on the idle thread's own stack, so the interrupt that
     // switched to it has left the stack of the ended thread.
@@ -449,23 +459,18 @@ CpuCoreIdleStep(void)
 
 Context_t*
 CpuCoreExitInterrupt(
-    _In_ Context_t* InterruptContext,
-    _In_ int        InterruptPriority)
+    _In_ Context_t* InterruptContext)
 {
     SystemCpuCore_t* core = CpuCoreCurrent();
 
 #ifdef __OSCONFIG_NESTED_INTERRUPTS
-    InterruptDisable();
+    ArchIrqStateDisable();
 #endif
     core->InterruptNesting--;
     if (!core->InterruptNesting) {
         InterruptContext = core->InterruptRegisters;
         core->InterruptRegisters = NULL;
-        InterruptsSetPriority(core->InterruptPriority);
         InterruptSetActiveStatus(0);
-    }
-    else {
-        InterruptsSetPriority(InterruptPriority);
     }
     return InterruptContext;
 }
@@ -545,6 +550,15 @@ CpuCoreNext(
     return cpuCore->Link;
 }
 
+CpuInterruptWalks_t*
+CpuCoreInterruptWalks(
+        _In_ SystemCpuCore_t* cpuCore)
+{
+    if (!cpuCore) {
+        return NULL;
+    }
+    return &cpuCore->InterruptWalks;
+}
 
 PlatformCpuCoreBlock_t*
 CpuCorePlatformBlock(

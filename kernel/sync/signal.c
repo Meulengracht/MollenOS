@@ -24,7 +24,7 @@
 //#define __TRACE
 
 #include <arch/thread.h>
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arch/utils.h>
 #include <assert.h>
 #include <component/cpu.h>
@@ -54,17 +54,21 @@ __ExecuteSignalOnCore(
         Context_t*       currentContext = CpuCoreInterruptContext(core);
         
         // CASE 1.1: The thread is currently executing kernel code (syscall).
-        //           In this case we must leave the system call be in queue,
-        //           and handle this in the scheduler. Before scheduling we must
-        //           check if any signals are queued, and if they are, interrupt
-        //           the thread and requeue it. <Do Nothing>
+        //           The signal must stay queued. SyscallHandle adds it when the
+        //           call returns. If the call waits before that, ThreadingAdvance
+        //           breaks the wait. <Do Nothing>
+        //           A thread that sends a signal to itself is here as well. No
+        //           interrupt is being handled then, so the core has no
+        //           interrupted context and the pointer is NULL.
         
         // CASE 1.2: The thread is currently executing user code. In this case
         //           we can simply process all the queued signals onto the current
         //           context.
-        if (!IS_KERNEL_CODE(CONTEXT_IP(currentContext))) {
+        if (currentContext != NULL && !IS_KERNEL_CODE(CONTEXT_IP(currentContext))) {
             TRACE("[signal] [execute] case 1.2");
-            SignalProcessQueued(thread, currentContext);
+            // This runs in an interrupt, so there is one try. A signal that has
+            // to wait stays queued.
+            (void)SignalProcessQueued(thread, currentContext);
         }
     }
     
@@ -102,12 +106,17 @@ __DeliverSignal(
     // The caller passes on a global reference, which is released at the end.
     // A stopped thread must not be queued again. A never-started thread will
     // process its pending signal when it first returns toward userspace.
-    irqState = InterruptDisable();
-    if (atomic_load(&thread->State) == ThreadState_RUNNING &&
+    //
+    // The signal may be gone by now. A thread that was on its way into a wait can
+    // have taken it before this runs, and be in its next system call already. That
+    // call must go on, or it would report an interruption without a handler.
+    irqState = ArchIrqStateDisable();
+    if (atomic_load(&thread->Signaling.Pending) > 0 &&
+        atomic_load(&thread->State) == ThreadState_RUNNING &&
         thread->ContextActive != NULL) {
         __ExecuteSignalOnCore(thread);
     }
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
     ReleaseGlobalHandle(thread->Handle);
 }
 
@@ -191,12 +200,12 @@ SignalSend(
     // that is switched out in between would leave the state at SENT with no
     // message in any queue, and later signals would get no callback until it
     // runs again.
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
     if (!atomic_compare_exchange_strong(
             &target->Signaling.MessageState,
             &messageState,
             ThreadSignalMessage_SENT)) {
-        InterruptRestoreState(irqState);
+        ArchIrqStateRestore(irqState);
         ReleaseGlobalHandle(threadId);
         return OS_EOK;
     }
@@ -210,7 +219,7 @@ SignalSend(
         __DeliverSignalMessage,
         target
     );
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
     return oserr;
 }
 
@@ -273,12 +282,12 @@ SignalExecuteLocalThreadTrap(
     // in the thread's own context, so it may block while ending the thread.
     ERROR("[signal] [execute_trap] thread %s cannot receive signal %i at 0x%" PRIxIN ": %u",
           ThreadName(thread), signal, CONTEXT_IP(context), status);
-    InterruptEnable();
+    ArchIrqStateEnable();
     ThreadExit(EXIT_FAILURE);
 #endif
 }
 
-void
+oserr_t
 SignalProcessQueued(
     _In_ Thread_t*  thread,
     _In_ Context_t* context)
@@ -292,7 +301,7 @@ SignalProcessQueued(
     TRACE("SignalProcessQueued(thread=0x%" PRIxIN ", context=" PRIxIN ")", thread, context);
 
     if (!thread || !context) {
-        return;
+        return OS_EOK;
     }
 
 #ifndef __OSCONFIG_DISABLE_SIGNALLING
@@ -300,7 +309,7 @@ SignalProcessQueued(
     // has been installed
     handler = MemorySpaceSignalHandler(thread->MemorySpace);
     if (!handler) {
-        return;
+        return OS_EOK;
     }
 
     for (;;) {
@@ -338,10 +347,12 @@ SignalProcessQueued(
         );
 
         // Another thread holds the mapping lock. Leave this and later signals
-        // queued. They are added the next time the thread returns to userspace.
+        // queued, as the caller may not be allowed to wait. SyscallHandle tries
+        // again. For the others the signals are added the next time the thread
+        // returns to userspace.
         if (status == OS_EBUSY) {
             TRACE("SignalProcessQueued: mappings busy, keeping signal %i queued", threadSignal.Signal);
-            break;
+            return OS_EBUSY;
         }
 
         // The stack is not writable userspace memory. The handler cannot run
@@ -368,4 +379,5 @@ SignalProcessQueued(
         atomic_fetch_sub(&thread->Signaling.Pending, 1);
     }
 #endif // !__OSCONFIG_DISABLE_SIGNALLING
+    return OS_EOK;
 }

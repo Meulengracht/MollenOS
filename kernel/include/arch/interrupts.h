@@ -33,20 +33,56 @@
  * @return Status of the initialization.
  */
 KERNELAPI oserr_t KERNELABI
-PlatformInterruptInitialize(void);
+ArchInterruptInitialize(void);
 
 /**
+ * @brief Gives the interrupt table index of one hardware line, after the firmware
+ * routing of the architecture.
  *
- * @param deviceInterrupt
- * @param flags
- * @param tableIndex
- * @return
+ * Called when a line is reserved, for a line whose controller has no Resolve
+ * operation (InterruptLineOperations). The shared code picks the line when there
+ * is a choice, so an implementation only looks at the one it gets, and reserves
+ * nothing:
+ *   AArch64  the index is the line, which is a GIC ID. It must be a PPI or an SPI
+ *            that this GIC has. Firmware moves no line.
+ *   x86      a MADT interrupt source override can move the line to another one and
+ *            gives its trigger and polarity. Without an override, an ISA IRQ from a
+ *            legacy ACPI descriptor (INTERRUPT_ACPICONFORM_ISA_IRQ) becomes edge
+ *            triggered, active high, with the exceptions of
+ *            X86InterruptApplyOverride. The index is the vector of the line.
+ * The caller still checks that a controller owns the line.
+ *
+ * @param line          The line to look at. Receives the line it is routed to.
+ * @param acpiConform   INTERRUPT_ACPICONFORM_* flags of the line. Receives the
+ *                      trigger and polarity to use for the line.
+ * @param tableIndexOut Receives the interrupt table index of the line.
+ * @return OS_EOK, or OS_EINVALPARAMS for a line without a table index. All three
+ *         are unchanged on failure.
  */
 KERNELAPI oserr_t KERNELABI
-InterruptResolve(
-    _In_    InterruptDescriptor_t* deviceInterrupt,
-    _In_    unsigned int           flags,
-    _Out_   uuid_t*                tableIndex);
+ArchInterruptTranslateLine(
+    _InOut_ int*          line,
+    _InOut_ unsigned int* acpiConform,
+    _Out_   uint32_t*     tableIndexOut);
+
+/**
+ * @brief Gives the interrupt table indexes that the kernel can hand out to
+ * software interrupts.
+ *
+ * The shared code picks a free one of them for a software interrupt that names no
+ * index. Indexes that the architecture uses for itself, such as the one of the
+ * scheduler, are not in the range:
+ *   AArch64  the software generated interrupts (SGIs) of the GIC, without the
+ *            reserved ones.
+ *   x86      the vectors after those of the lines.
+ *
+ * @param firstIndexOut Receives the first interrupt table index.
+ * @param countOut      Receives the number of indexes. They follow each other.
+ */
+KERNELAPI void KERNELABI
+ArchInterruptGetSoftwareRange(
+    _Out_ uint32_t* firstIndexOut,
+    _Out_ uint32_t* countOut);
 
 /**
  * @brief Checks whether an interrupt line can be a fixed device interrupt
@@ -60,8 +96,8 @@ InterruptResolve(
  * which numbers are shared device lines and which belong to a single CPU.
  * This can run before the interrupt controller is set up, so it cannot know
  * whether the controller has the line. The caller checks which controller
- * owns the line, and InterruptResolve still refuses lines the controller
- * does not have.
+ * owns the line, and ArchInterruptTranslateLine still refuses lines the
+ * controller does not have.
  *
  * @param line Interrupt line as given by firmware. May be negative when a
  *             caller converted a large unsigned value.
@@ -71,22 +107,38 @@ InterruptResolve(
  *         lines at all.
  */
 KERNELAPI oserr_t KERNELABI
-InterruptValidateFixedLine(
+ArchInterruptValidateFixedLine(
     _In_ int line);
 
 /**
- * @brief Turns an ACPI GSIV (Global System Interrupt Vector) with the trigger
- * and polarity of its resource descriptor into the interrupt line and the
- * ACPI conform flags the kernel uses, or refuses it.
+ * @brief Turns an ACPI GSIV (Global System Interrupt Vector) into the
+ * interrupt line the kernel uses, or refuses it.
  *
  * InterruptLineSourceResolve calls this for an identity of the GSIV kind
- * (docs/acpi-device-bus-design.md, D18). It is the only place where the
- * architecture's rules for ACPI interrupts are applied:
+ * (docs/acpi-device-bus-design.md, D18). The architecture decides which line
+ * the GSIV is, and whether the line can have the trigger and polarity of the
+ * descriptor:
  *   AArch64  the line is the GSIV, which must be a GIC SPI or extended SPI
  *            that has a slot in the interrupt table. The GIC only knows
- *            level high and rising edge, so active low is refused.
+ *            level high and rising edge, so active low is refused. A GSIV with
+ *            INTERRUPT_ACPICONFORM_ISA_IRQ is refused, as Arm has no ISA IRQs.
  *   x86      the GSIV is an ISA IRQ or a GSI. A MADT interrupt source
- *            override for it gives the line and the trigger and polarity.
+ *            override for it gives the line, its trigger and its polarity.
+ *            Without one, an ISA IRQ from a legacy descriptor gets the default
+ *            of the ISA bus, with the exceptions of X86InterruptApplyOverride.
+ *            The refusals below look at the flags of the descriptor, before any
+ *            of this. A GSIV of 16 or more with
+ *            INTERRUPT_ACPICONFORM_ISA_IRQ is refused, as ISA IRQs end at 15.
+ *            An I/O APIC takes every trigger and polarity. Without one, the PIC
+ *            only knows level low and edge high, so level high and edge low are
+ *            refused.
+ * This is a hook of its own because only a GSIV is checked for its trigger and
+ * polarity, and ArchInterruptTranslateLine must not start to refuse the line of a
+ * device tree for them, such as active low on the GIC.
+ * The returned flags are the ones that ArchInterruptTranslateLine gives for the same
+ * GSIV and flags when the line is reserved. A driver learns from them how its line
+ * will behave. They can be passed in again and then stay the same. This call reserves
+ * nothing.
  * The caller has already checked the flags, and still checks that a
  * controller owns the line.
  *
@@ -95,8 +147,8 @@ InterruptValidateFixedLine(
  *                     known bits, with INTERRUPT_ACPICONFORM_PRESENT and
  *                     INTERRUPT_ACPICONFORM_FIXED set.
  * @param lineOut      Receives the line. Unchanged on failure.
- * @param acpiFlagsOut Receives the flags to use for the line. Unchanged on
- *                     failure.
+ * @param acpiFlagsOut Receives the flags the line will have. Only the trigger and
+ *                     the polarity can differ from acpiFlags. Unchanged on failure.
  * @return OS_EOK. OS_EINVALPARAMS when the GSIV can't be a device line on
  *         this architecture. OS_ENOTSUPPORTED when the trigger and polarity
  *         can't be used on this architecture.
@@ -109,118 +161,45 @@ ArchInterruptResolveGsiv(
     _Out_ unsigned int* acpiFlagsOut);
 
 /**
- * Set up, enable, or disable a controller route without changing its handler.
- * @param resource Controller and hardware route for the interrupt.
- * @param enable Nonzero to enable delivery, or zero to disable it.
- * @return OS_EOK or an error from the controller.
+ * @brief Acknowledges an interrupt after dispatch finishes.
+ *
+ * Called for every dispatched interrupt, also when no handler handled it or the
+ * table slot is empty. The controller waits for its EOI in these cases too, so
+ * an implementation must not need a reservation in the slot. The table index,
+ * and what the architecture saved when the interrupt arrived, must be enough.
+ *
+ * @param tableIndex Interrupt table index that was dispatched.
+ */
+KERNELAPI void KERNELABI
+ArchInterruptAcknowledge(
+    _In_ uint32_t tableIndex);
+
+/**
+ * @brief Sends an inter-processor interrupt to one CPU core.
+ *
+ * Delivers a software interrupt to the core named by coreId, which may be the
+ * calling core. Shared memory stores made before the call become visible to
+ * the target core before the interrupt arrives. Returns an error status on
+ * failure instead of panicking, so callers choose how to handle delivery
+ * failure.
+ *
+ * @param coreId      Target processor core ID. On x86 this is the Local APIC
+ *                    ID. On AArch64 it is the logical CPU index.
+ * @param interruptId Interrupt handle returned by InterruptRegister, or a raw
+ *                    software interrupt vector or SGI ID such as
+ *                    INTERRUPT_SCHEDULER. Only the low 16 bits
+ *                    (LOWORD(interruptId)) select the interrupt vector or SGI.
+ *                    The upper 16 bits are ignored.
+ * @return OS_EOK when the local interrupt controller accepts the request,
+ *         OS_EINVALPARAMS when coreId or the interrupt vector or SGI is out of
+ *         range on this architecture, OS_ENOENT when the target core does not
+ *         exist or its interrupt interface is not ready, OS_ENOTSUPPORTED when
+ *         the local interrupt controller is not initialized, or OS_ETIMEOUT
+ *         when the controller stays busy.
  */
 KERNELAPI oserr_t KERNELABI
-InterruptConfigure(
-    _In_ const InterruptControllerResource_t* resource,
-    _In_ int                                  enable);
-
-/* InterruptsPriority
- * Set or get the current core task priority. Can be used to leverage hardware
- * prioritization for optimizing delivery of interrupts. */
-KERNELAPI uint32_t KERNELABI InterruptsGetPriority(void);
-KERNELAPI void     KERNELABI InterruptsSetPriority(uint32_t Priority);
-
-/* InterruptsAcknowledge
- * Acknowledge interrupt with the source (interrupt line) and the table index, which
- * is the virtual table entry. */
-KERNELAPI void KERNELABI InterruptsAcknowledge(int Source, uint32_t TableIndex);
-
-KERNELAPI irqstate_t KERNELABI InterruptDisable(void);
-KERNELAPI irqstate_t KERNELABI InterruptEnable(void);
-KERNELAPI irqstate_t KERNELABI InterruptRestoreState(irqstate_t State);
-KERNELAPI irqstate_t KERNELABI InterruptSaveState(void);
-KERNELAPI int        KERNELABI InterruptIsDisabled(void);
-
-/**
- * @brief Return the number of message-vector slots the platform can provide.
- */
-KERNELAPI uint32_t KERNELABI InterruptMessageVectorCount(void);
-
-/**
- * @brief Build the descriptor and hardware message for one message-vector slot.
- *
- * @param ordinal Zero-based slot number.
- * @param descriptor Receives the interrupt details.
- * @param message Receives the address and data for the device's message.
- * @return OS_EOK or an error if the platform cannot provide this slot.
- */
-KERNELAPI oserr_t KERNELABI InterruptMessageVector(
-    _In_ uint32_t               ordinal,
-    _In_ InterruptDescriptor_t* descriptor,
-    _In_ InterruptMessage_t*    message);
-
-/**
- * @brief Create the message controller of one PCI function, on an
- * architecture where each function has a controller of its own.
- *
- * A GICv3 ITS (Interrupt Translation Service) keeps one translation table
- * per device, so on generic AArch64 every PCI function that sends message
- * interrupts through an ITS needs its own controller. The controller is
- * registered under the PciFunction identity of the function (segment and
- * requester ID). Other architectures have no such controller and answer
- * OS_ENOTSUPPORTED.
- *
- * InterruptMessageControllerResolve calls this when no controller has the
- * identity yet. Runs in thread context with no spinlock held, as it may
- * allocate, take a mutex and wait. Two callers may ask for the same function
- * at the same time. The second one then gets OS_EEXISTS.
- *
- * @param segment     PCI segment group of the function, 0 to 0xFFFF.
- * @param requesterId Requester ID of the function: the bus number in bits
- *                    15:8, the device number in bits 7:3 and the function
- *                    number in bits 2:0.
- * @param idOut       Receives the ID of the new controller. Unchanged on
- *                    failure.
- * @return OS_EOK when the controller was created. OS_ENOTSUPPORTED when the
- *         function gets no controller of its own, and its driver must use
- *         another controller or a wired interrupt. OS_EEXISTS when a
- *         controller with this identity was created meanwhile, or when the
- *         function's messages would carry the same hardware ID as another
- *         function that already has a controller. Any other error is a
- *         failure while creating the controller.
- */
-KERNELAPI oserr_t KERNELABI
-ArchInterruptCreatePciMessageController(
-    _In_  uint32_t segment,
-    _In_  uint16_t requesterId,
-    _Out_ uuid_t*  idOut);
-
-/**
- * @brief Find the doorbell page that a PCI function writes its message
- * interrupts to, on an architecture where each function has a controller of
- * its own.
- *
- * A message interrupt is a DMA write to the doorbell register of an interrupt
- * controller. When an IOMMU translates the function's DMA, the doorbell must
- * be mapped in the function's DMA domain, and ScDmaDomainCreate asks this hook
- * which page to map. On generic AArch64 the page is the one of the GICv3 ITS
- * that ArchInterruptCreatePciMessageController picks for the function: the
- * same IORT route and the first ready unit of its group, so both hooks always
- * agree. Other architectures answer OS_ENOTSUPPORTED.
- *
- * Only reads data that is fixed once the interrupt controllers are up, and
- * takes no lock. Call it from thread context.
- *
- * @param segment         PCI segment group of the function, 0 to 0xFFFF.
- * @param requesterId     Requester ID of the function: the bus number in bits
- *                        15:8, the device number in bits 7:3 and the function
- *                        number in bits 2:0.
- * @param doorbellPageOut Receives the physical address of the 4 KiB page
- *                        that holds the doorbell register. Unchanged on
- *                        failure.
- * @return OS_EOK with the page. OS_ENOTSUPPORTED when the function's messages
- *         reach no doorbell that the kernel knows, and so need no mapping.
- */
-KERNELAPI oserr_t KERNELABI
-ArchInterruptGetPciDoorbellPage(
-    _In_  uint32_t  segment,
-    _In_  uint16_t  requesterId,
-    _Out_ uint64_t* doorbellPageOut);
-
+ArchProcessorSendInterrupt(
+    _In_ uuid_t coreId,
+    _In_ uuid_t interruptId);
 
 #endif //!__VALI_ARCH_INTERRUPT_H__

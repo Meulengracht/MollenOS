@@ -29,7 +29,13 @@ FutexInitialize(void);
 
 /* FutexWait
  * Performs an atomic check-and-wait operation on the given atomic variable. It must match
- * the expected value otherwise the wait is ignored. */
+ * the expected value otherwise the wait is ignored.
+ *
+ * A wake and a deadline can meet. The wait then returns OS_EOK if a wake took the thread
+ * off the futex queue, even if the deadline passed or a signal arrived first. That wake is
+ * spent on this thread, so the caller must act on it. OS_ETIMEOUT (the deadline passed) and
+ * OS_EINTERRUPTED (a signal, a request to end the thread, or a value that did not match)
+ * mean that no wake was spent on it. */
 KERNELAPI oserr_t KERNELABI
 FutexWait(
         _In_ OSAsyncContext_t* asyncContext,
@@ -102,8 +108,9 @@ FutexCompleteAsyncWait(
  * records queued. The asynchronous queue uses this for its Sequence field,
  * because completing a record from here could start another wake.
  *
- * @return OS_EOK if a thread was woken, OS_ENOENT if there was no waiter, or an
- *         error from the scheduler.
+ * @return OS_EOK if a waiting thread was taken off the queue, OS_ENOENT if there
+ *         was no waiter, or the first error from the scheduler. An error does not
+ *         stop the wake of the other threads.
  */
 KERNELAPI oserr_t KERNELABI
 FutexWakeThreads(
@@ -112,7 +119,9 @@ FutexWakeThreads(
     _In_ int           flags);
 
 /* FutexWake
- * Wakes up a blocked thread on the given atomic variable. */
+ * Wakes up to Count waiters on the given atomic variable, in the order they came. A thread
+ * whose deadline has passed counts as well, as long as it is still in the futex queue. Its
+ * wait returns OS_EOK. The return values are those of FutexWakeThreads. */
 KERNELAPI oserr_t KERNELABI
 FutexWake(
     _In_ _Atomic(int)* Futex,

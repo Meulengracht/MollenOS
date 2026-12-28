@@ -59,9 +59,13 @@ typedef void(*ThreadEntry_t)(void*);
 // Address-space setup uses page arrays on the kernel stack. Leave room for
 // those arrays, nested C calls and the complete AArch64 exception frame.
 #define THREADING_KERNEL_STACK_SIZE  0x8000
-#elif defined(__amd64__) || defined(__i386__)
-// In general, for amd64/i386, with ACPICA in kernel, let's provide a
-// generous 16 KB stack for kernel threads
+#elif defined(__amd64__)
+// A page fault and an interrupt run on the stack of the thread, on top of the system call.
+// The deepest paths found take 9.5 KiB, 6.1 KiB and 5.2 KiB for a system call, a page fault
+// and an interrupt (testing/x86_stack_depth_test.py), so 16 KiB is not enough.
+#define THREADING_KERNEL_STACK_SIZE  0x8000
+#elif defined(__i386__)
+// The frames of i386 are smaller, as its registers have half the size.
 #define THREADING_KERNEL_STACK_SIZE  0x4000
 #else
 // I don't know what to put here
@@ -87,6 +91,20 @@ typedef void(*ThreadEntry_t)(void*);
 #define THREADING_INHERIT               0x00000010U  // Inherit from creator
 #define THREADING_FORKED                0x00000020U  // Continue a copied kernel system call
 #define THREADING_TRANSITION_USERMODE   0x10000000U
+
+// The flags a program may pass in OSThreadParameters_t::Configuration. ScThreadCreate
+// refuses a configuration with any other bit. A new flag is for the kernel only until
+// it is added here. Today no flag is in the set:
+//   THREADING_USERMODE             The new thread gets the run mode of its caller.
+//   THREADING_KERNELENTRY          Calls the entry function in kernel mode.
+//   THREADING_IDLE                 Makes the thread an idle thread, which never ends, and
+//                                  sets up the calling core again on x86.
+//   THREADING_INHERIT              ScThreadCreate sets it when no memory space is named.
+//                                  With a named one ThreadCreate would ignore that space.
+//   THREADING_FORKED               SyscallHandle reads a completion pointer that only
+//                                  ThreadFork sets.
+//   THREADING_TRANSITION_USERMODE  Tells the scheduler that the user context is ready.
+#define THREADING_PROGRAM_FLAGS         0x00000000U
 
 /**
  * Thread pointers and references:
@@ -475,15 +493,19 @@ SignalExecuteLocalThreadTrap(
  * called from interrupt handlers.
  *
  * Signals stay queued until the memory space has a handler installed. A signal
- * also stays queued when another thread holds the mapping lock. It is added the
- * next time the thread returns to userspace. A signal whose frame cannot be
+ * also stays queued when another thread holds the mapping lock. This function never
+ * waits for that lock and tries it once. SyscallHandle calls again until the signals
+ * are added. After an interrupt they are added the next time the thread returns to
+ * userspace. A signal whose frame cannot be
  * written because the stack is not writable userspace memory is dropped and
  * logged. Each removed queue entry reduces Pending.
  *
  * @param thread Thread whose signal queue is processed. NULL does nothing.
  * @param context Saved context to update. NULL does nothing.
+ * @return OS_EBUSY if signals stay queued because of the mapping lock. OS_EOK in all
+ *         other cases, also when no handler is installed.
  */
-KERNELAPI void KERNELABI
+KERNELAPI oserr_t KERNELABI
 SignalProcessQueued(
     _In_ Thread_t*  thread,
     _In_ Context_t* context);

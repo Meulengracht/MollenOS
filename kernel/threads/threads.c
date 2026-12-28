@@ -25,7 +25,7 @@
 //#define __OSCONFIG_DEBUG_SCHEDULER
 #define __need_quantity
 
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arch/thread.h>
 #include <arch/utils.h>
 #include <assert.h>
@@ -484,11 +484,11 @@ __TerminateWithChildren(
     // timer cannot end the calling thread in between, because this is kernel code
     // and the thread is not STOPPED yet. The section is kept as a second safeguard.
     // Child processing above may block, so it needs interrupts enabled.
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
     thread->RetCode = exitCode;
     state = __RequestTermination(thread);
     MutexUnlock(&thread->SyncObject);
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
 
     // A blocked target needs to become ready, so it can leave the kernel and end.
     // If it is about to block on another core, this call may come too early.
@@ -585,13 +585,13 @@ ThreadJoin(
     // Take the reference and record it in one step. Once it is recorded, every
     // path leaves through the exit label, which releases it. ThreadingFinish
     // releases a recorded reference too, as a safeguard.
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
     oserr = AcquireGlobalHandle(threadId, HandleTypeThread, (void**)&target);
     if (oserr == OS_EOK) {
         assert(atomic_load(&current->JoinTarget) == UUID_INVALID);
         atomic_store(&current->JoinTarget, threadId);
     }
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
     if (oserr != OS_EOK) {
         return oserr;
     }
@@ -638,10 +638,10 @@ ThreadJoin(
 exit:
     // Clear the recorded target and release it in one step, so ThreadingFinish
     // can never see a reference that has already been released.
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
     threadId = atomic_exchange(&current->JoinTarget, UUID_INVALID);
     ReleaseGlobalHandle(threadId);
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
     return oserr;
 }
 
@@ -977,7 +977,9 @@ ThreadingAdvance(
         // A system call may have queued a wait before receiving a signal or an exit
         // request. Make that thread ready again so the call can return. This is
         // done at every switch, so a later wait of the same call ends early too.
-        signalsPending = atomic_load(&currentThread->Signaling.Pending);
+        // The count can be below zero for a moment. The sender raises it after it
+        // has queued the signal, and the thread may have taken the signal by then.
+        signalsPending = atomic_load(&currentThread->Signaling.Pending) > 0;
         if (signalsPending || state == ThreadState_TERMINATING) {
             SchedulerExpediteObject(currentThread->SchedulerObject);
         }
@@ -1068,7 +1070,8 @@ GetNextThread:
     if (!(nextThread->Flags & THREADING_IDLE) &&
         atomic_load(&nextThread->Signaling.Pending) != 0 &&
         !IS_KERNEL_CODE(CONTEXT_IP(nextThread->ContextActive))) {
-        SignalProcessQueued(nextThread, nextThread->ContextActive);
+        // One try, as this is an interrupt. Signals that have to wait stay queued.
+        (void)SignalProcessQueued(nextThread, nextThread->ContextActive);
     }
 
     if (pendingFinishHandle != UUID_INVALID) {

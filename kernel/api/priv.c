@@ -42,8 +42,8 @@
 #include <heap.h>
 #include <interrupts/interrupts.h>
 #include <interrupts/group.h>
-#include <interrupts/chain.h>
-#include <component/ic.h>
+#include <interrupts/bus_handler.h>
+#include <interrupts/controller.h>
 #include <machine.h>
 #include <memoryspace.h>
 
@@ -95,13 +95,18 @@ ScInterruptMessageControllerResolve(
 oserr_t
 ScInterruptLineSourceResolve(
     _In_  const InterruptLineSourceIdentity_t* userQuery,
-    _Out_ uuid_t*                              userController)
+    _Out_ uuid_t*                              userController,
+    _Out_ unsigned int*                        userAcpiConform)
 {
     InterruptLineSourceIdentity_t query;
     uuid_t                        controller;
+    uuid_t                        previousController;
+    unsigned int                  acpiConform;
+    unsigned int                  previousConform;
     oserr_t                       status;
+    oserr_t                       restoreStatus;
 
-    if (userQuery == NULL || userController == NULL) {
+    if (userQuery == NULL || userController == NULL || userAcpiConform == NULL) {
         return OS_EINVALPARAMS;
     }
 
@@ -122,14 +127,42 @@ ScInterruptLineSourceResolve(
         return status;
     }
 
-    status = InterruptLineSourceResolve(&query, &controller);
+    status = InterruptLineSourceResolve(&query, &controller, &acpiConform);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The controller and the flags are written with one copy each, and a failed call
+    // must change neither. Read the old values first, so they can be put back.
+    status = MemorySpaceCopyFromUser(&previousConform, userAcpiConform, sizeof(unsigned int));
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    status = MemorySpaceCopyFromUser(&previousController, userController, sizeof(uuid_t));
     if (status != OS_EOK) {
         return status;
     }
 
     // This query allocates no resources. If copying the result fails, the bus
-    // can retry the same query without cleanup.
-    return MemorySpaceCopyToUser(userController, &controller, sizeof(uuid_t));
+    // can retry the same query without cleanup. A copy that failed can have written
+    // its first bytes. Writing the old value puts them back and fails at the same
+    // place, so the result of that says nothing.
+    status = MemorySpaceCopyToUser(userAcpiConform, &acpiConform, sizeof(unsigned int));
+    if (status != OS_EOK) {
+        (void)MemorySpaceCopyToUser(userAcpiConform, &previousConform, sizeof(unsigned int));
+        return status;
+    }
+
+    status = MemorySpaceCopyToUser(userController, &controller, sizeof(uuid_t));
+    if (status != OS_EOK) {
+        (void)MemorySpaceCopyToUser(userController, &previousController, sizeof(uuid_t));
+        restoreStatus = MemorySpaceCopyToUser(userAcpiConform, &previousConform, sizeof(unsigned int));
+        if (restoreStatus != OS_EOK) {
+            WARNING("ScInterruptLineSourceResolve: putting the old flags back failed: %u", restoreStatus);
+        }
+    }
+    return status;
 }
 
 oserr_t
@@ -420,42 +453,6 @@ ScIoSpaceMap(
     return oserr;
 }
 
-static oserr_t
-__CopyAndVerifyGroupRequest(
-    _In_ InterruptGroupRequest_t* userRequest,
-    _In_ InterruptGroupRequest_t* kernelRequest)
-{
-    oserr_t status;
-
-    status = MemorySpaceCopyFromUser(
-        kernelRequest,
-        userRequest,
-        sizeof(InterruptGroupRequest_t)
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    if (kernelRequest->Minimum == 0 || kernelRequest->Minimum > kernelRequest->Optimal) {
-        return OS_EINVALPARAMS;
-    }
-
-    if (kernelRequest->Kind < InterruptSourceLine || kernelRequest->Kind > InterruptSourceMessage) {
-        return OS_EINVALPARAMS;
-    }
-
-    if (kernelRequest->Flags & ~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)) {
-        return OS_EINVALPARAMS;
-    }
-
-    // The caller has already selected the resource kind. The kernel must still
-    // check the source and device access before allocating interrupts.
-    if (kernelRequest->Kind != InterruptSourceMessage && kernelRequest->Line.Line < 0) {
-        return OS_ENOENT;
-    }
-    return OS_EOK;
-}
-
 oserr_t
 ScInterruptAllocate(
     _In_  InterruptGroupRequest_t* userRequest,
@@ -464,6 +461,7 @@ ScInterruptAllocate(
     InterruptGroupRequest_t request;
     InterruptGroupResult_t  result;
     oserr_t                 oserr;
+    oserr_t                 releaseStatus;
 
     if (userRequest == NULL || userResult == NULL) {
         return OS_EINVALPARAMS;
@@ -474,7 +472,13 @@ ScInterruptAllocate(
         return oserr;
     }
 
-    oserr = __CopyAndVerifyGroupRequest(userRequest, &request);
+    // Only the copy is made here. InterruptGroupCreate checks the request, as it
+    // does for kernel callers.
+    oserr = MemorySpaceCopyFromUser(
+        &request,
+        userRequest,
+        sizeof(InterruptGroupRequest_t)
+    );
     if (oserr != OS_EOK) {
         return oserr;
     }
@@ -491,16 +495,13 @@ ScInterruptAllocate(
     );
     if (oserr != OS_EOK) {
         // No resources have been bound yet, so we can release the group here.
-        InterruptGroupRelease(result.Handle);
+        releaseStatus = InterruptGroupRelease(InterruptGroupCallerProcess, result.Handle);
+        if (releaseStatus != OS_EOK) {
+            ERROR("ScInterruptAllocate: InterruptGroupRelease of group %u failed: %u",
+                  result.Handle, releaseStatus);
+        }
     }
     return oserr;
-}
-
-static oserr_t
-__CheckInterruptOwner(
-    _In_ uuid_t handle)
-{
-    return InterruptGroupCheckOwner(handle);
 }
 
 oserr_t
@@ -518,15 +519,12 @@ ScInterruptGetMessage(
         return oserr;
     }
 
-    oserr = __CheckInterruptOwner(handle);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
     if (userMessage == NULL) {
         return OS_EINVALPARAMS;
     }
 
-    oserr = InterruptGroupGetMessage(handle, index, &message);
+    // The interrupt group must belong to the caller.
+    oserr = InterruptGroupGetMessage(InterruptGroupCallerProcess, handle, index, &message);
     if (oserr != OS_EOK) {
         return oserr;
     }
@@ -550,11 +548,6 @@ ScInterruptBind(
         return oserr;
     }
 
-    // The interrupt group must belong to the caller before we bind resources.
-    oserr = __CheckInterruptOwner(handle);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
     if (userRequest == NULL) {
         return OS_EINVALPARAMS;
     }
@@ -567,7 +560,14 @@ ScInterruptBind(
     if (oserr != OS_EOK) {
         return oserr;
     }
-    return InterruptGroupBind(handle, request.Index, &request.Resources);
+
+    // The interrupt group must belong to the caller before we bind resources.
+    return InterruptGroupBind(
+        InterruptGroupCallerProcess,
+        handle,
+        request.Index,
+        &request.Resources
+    );
 }
 
 oserr_t
@@ -582,11 +582,7 @@ ScInterruptEnable(
     }
 
     // The interrupt group must belong to the caller.
-    oserr = __CheckInterruptOwner(handle);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    return InterruptGroupSetEnabled(handle, 1);
+    return InterruptGroupSetEnabled(InterruptGroupCallerProcess, handle, 1);
 }
 
 oserr_t
@@ -600,14 +596,10 @@ ScInterruptDisable(
         return oserr;
     }
 
-    // The interrupt group must belong to the caller.
-    oserr = __CheckInterruptOwner(handle);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    // Stop dispatch before unmapping resources. Keep both steps in one group
-    // update so the caller can retry the disable call if cleanup fails.
-    return InterruptGroupDisable(handle);
+    // The interrupt group must belong to the caller. Stop dispatch before
+    // unmapping resources. Keep both steps in one group update so the caller can
+    // retry the disable call if cleanup fails.
+    return InterruptGroupDisable(InterruptGroupCallerProcess, handle);
 }
 
 oserr_t
@@ -622,11 +614,7 @@ ScInterruptRelease(
     }
 
     // The interrupt group must belong to the caller before we release it.
-    oserr = __CheckInterruptOwner(handle);
-    if (oserr != OS_EOK) {
-        return oserr;
-    }
-    return InterruptGroupRelease(handle);
+    return InterruptGroupRelease(InterruptGroupCallerProcess, handle);
 }
 
 oserr_t

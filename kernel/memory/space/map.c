@@ -158,6 +158,40 @@ __FreeVirtualMemory(
     }
 }
 
+// Takes back the first pages of a mapping that could not be completed. Other cores can have
+// used them already, so they must forget the translations before the memory or the addresses
+// are used for something else. The frames are not given back here, but in MSMap.
+static void
+__RemoveInstalledPages(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ vaddr_t        address,
+    _In_ int            pageCount)
+{
+    int     pagesFreed;
+    int     pagesCleared;
+    oserr_t oserr;
+
+    if (pageCount == 0) {
+        return;
+    }
+
+    oserr = ArchMmuClearVirtualPages(
+            memorySpace,
+            address,
+            pageCount,
+            NULL,
+            &pagesFreed,
+            &pagesCleared
+    );
+    if (oserr != OS_EOK) {
+        ERROR("__RemoveInstalledPages: only %i of %i pages at 0x%" PRIxIN " were removed: %u",
+              pagesCleared, pageCount, address, oserr);
+    }
+    if (pagesCleared != 0) {
+        MSSync(memorySpace, address, (size_t)pagesCleared * GetMemorySpacePageSize());
+    }
+}
+
 static oserr_t
 __ReserveMapping(
     _In_ MemorySpace_t* memorySpace,
@@ -177,15 +211,7 @@ __ReserveMapping(
             &pagesReserved
     );
     if (oserr != OS_EOK) {
-        int freedCount, pagesClearedCount;
-        (void)ArchMmuClearVirtualPages(
-                memorySpace,
-                virtualBase,
-                pagesReserved,
-                NULL,
-                &freedCount,
-                &pagesClearedCount
-        );
+        __RemoveInstalledPages(memorySpace, virtualBase, pagesReserved);
     }
     return oserr;
 }
@@ -201,6 +227,18 @@ __CommitMapping(
     int     pagesUpdated;
     oserr_t oserr;
 
+    // Other threads can use the pages as soon as they are mapped, so they are zeroed before
+    // that. It also works for a mapping that is read-only or in another memory space.
+    if (flags & MAPPING_CLEAN) {
+        for (int i = 0; i < pageCount; i++) {
+            oserr = ArchMmuZeroFrame(pages[i], flags);
+            if (oserr != OS_EOK) {
+                ERROR("__CommitMapping: ArchMmuZeroFrame 0x%" PRIxIN " failed: %u", pages[i], oserr);
+                return oserr;
+            }
+        }
+    }
+
     oserr = ArchMmuSetVirtualPages(
             memorySpace,
             address,
@@ -210,26 +248,9 @@ __CommitMapping(
             &pagesUpdated
     );
     if (oserr != OS_EOK) {
-        int freedCount, pagesClearedCount;
-        (void)ArchMmuClearVirtualPages(
-                memorySpace,
-                address,
-                pagesUpdated,
-                NULL,
-                &freedCount,
-                &pagesClearedCount
-        );
-        return oserr;
+        __RemoveInstalledPages(memorySpace, address, pagesUpdated);
     }
-
-    if (flags & MAPPING_CLEAN) {
-        memset(
-                (void*)address,
-                0,
-                (pagesUpdated * GetMemorySpacePageSize())
-        );
-    }
-    return OS_EOK;
+    return oserr;
 }
 
 static oserr_t
@@ -252,15 +273,7 @@ __ContiguousMapping(
             &pagesUpdated
     );
     if (oserr != OS_EOK) {
-        int freedCount, pagesClearedCount;
-        (void)ArchMmuClearVirtualPages(
-                memorySpace,
-                virtualStart,
-                pagesUpdated,
-                NULL,
-                &freedCount,
-                &pagesClearedCount
-        );
+        __RemoveInstalledPages(memorySpace, virtualStart, pagesUpdated);
     }
     return oserr;
 }
@@ -434,6 +447,14 @@ getPhysicalPages:
     }
     if (oserr != OS_EOK) {
         ERROR("MemorySpaceMap: cannot commit allocated mappings");
+
+        // Give back the frames that were taken above. Every core has forgotten them by now.
+        // The list is cleared too, as it can belong to an SHM buffer, which frees all pages
+        // in its list when it is deleted.
+        if (__PMTYPE(options->PlacementFlags) != MAPPING_PHYSICAL_FIXED) {
+            FreePhysicalMemory(pageCount, &options->Pages[0]);
+            memset(&options->Pages[0], 0, (size_t)pageCount * sizeof(paddr_t));
+        }
         goto cleanup;
     }
     return oserr;

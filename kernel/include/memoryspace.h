@@ -336,16 +336,20 @@ MemorySpaceIsUserRange(
 /**
  * @brief Copies readable userspace memory into kernel memory.
  *
- * The caller must run in the memory space of the source thread, and all user
- * pages in the range must be committed RAM. The range can cover several
- * mappings that lie next to each other. Mapping changes are blocked until
- * the copy is done. Other threads can still write to the source while it is
- * being copied.
+ * The caller must run in the memory space of the source thread. Every page of the
+ * range must be one that the program itself can read. The range can cover several
+ * mappings that lie next to each other. A page that was never touched is filled
+ * first, as for the program.
+ *
+ * The function can sleep. It must not be called with a spinlock held or with
+ * interrupts off. No lock keeps the mappings as they are, so another thread can
+ * write to the source or unmap it during the copy. When the copy fails, the
+ * whole kernel buffer is zero.
  *
  * @param kernelBuffer Kernel destination with room for length bytes.
  * @param userBuffer Userspace source in the current memory space.
  * @param length Nonzero number of bytes to copy.
- * @return OS_EOK, OS_EINVALPARAMS for an invalid range, or a page lookup error.
+ * @return OS_EOK, or OS_EINVALPARAMS when the range is invalid or a page of it cannot be used.
  */
 KERNELAPI oserr_t KERNELABI
 MemorySpaceCopyFromUser(
@@ -356,16 +360,19 @@ MemorySpaceCopyFromUser(
 /**
  * @brief Copies kernel memory into writable userspace memory.
  *
- * The caller must run in the memory space of the destination thread, and all
- * user pages in the range must be committed RAM. The range can cover several
- * mappings that lie next to each other. The whole range is checked
- * before anything is written, and mapping changes are blocked until the copy
- * is done.
+ * The caller must run in the memory space of the destination thread. Every page of
+ * the range must be one that the program itself can write. The range can cover several
+ * mappings that lie next to each other. A page that was never touched is filled
+ * first, as for the program.
+ *
+ * The function can sleep. It must not be called with a spinlock held or with
+ * interrupts off. When the copy fails, the first part of the range may have been
+ * written. A caller that gave the program something must take it back then.
  *
  * @param userBuffer Userspace destination in the current memory space.
  * @param kernelBuffer Kernel source containing length bytes.
  * @param length Nonzero number of bytes to copy.
- * @return OS_EOK, OS_EINVALPARAMS for an invalid range, or a page lookup error.
+ * @return OS_EOK, or OS_EINVALPARAMS when the range is invalid or a page of it cannot be used.
  */
 KERNELAPI oserr_t KERNELABI
 MemorySpaceCopyToUser(
@@ -376,10 +383,10 @@ MemorySpaceCopyToUser(
 /**
  * @brief Copies kernel memory into writable userspace memory without blocking.
  *
- * Works like MemorySpaceCopyToUser, but only tries the mapping lock once. This
- * makes it usable from interrupt handlers, where the caller cannot wait for
- * another thread to finish changing the mappings. The caller must run in the
- * memory space of the destination thread.
+ * For callers that cannot sleep, such as interrupt handlers. It tries the lock of
+ * the mappings once and checks every page before it writes anything. All pages
+ * must have memory already, as none is filled. The caller must run in the memory
+ * space of the destination thread.
  *
  * @param userBuffer Userspace destination in the current memory space.
  * @param kernelBuffer Kernel source containing length bytes.
@@ -394,10 +401,31 @@ MemorySpaceTryCopyToUser(
     _In_  size_t      length);
 
 /**
+ * @brief Decides what happens after a page fault inside a copy routine of the architecture.
+ *
+ * The page fault handler calls this when an instruction of ArchCopyFromUser or ArchCopyToUser
+ * could not use a page of the program. The access can be repeated when the page is there by now
+ * and allows it, as another thread may have filled it or changed its rights. A reserved page is
+ * filled when that is allowed.
+ *
+ * @param context Registers of the interrupted copy.
+ * @param address The address that could not be used. Must be a userspace address.
+ * @param isWrite Whether the access was a write.
+ * @param mayFill Whether a reserved page may be filled, which can sleep.
+ * @return true when the access can be repeated, false when the copy must end.
+ */
+KERNELAPI bool KERNELABI
+MemorySpaceResolveCopyFault(
+    _In_ Context_t* context,
+    _In_ uintptr_t  address,
+    _In_ bool       isWrite,
+    _In_ bool       mayFill);
+
+/**
  * @brief Makes code that the current process wrote ready to be executed.
  *
- * The range is checked like the source of MemorySpaceCopyFromUser: it must be
- * userspace memory of the current process, and every page must be committed RAM.
+ * The range must be userspace memory of the current process, and every page must
+ * be committed RAM. The mappings of the process stay as they are during the call.
  * Nothing is done when the check fails. See ArchMmuSyncCode for what the
  * architecture does.
  *

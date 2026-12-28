@@ -28,7 +28,7 @@
 
 // Include the private structure for PerCpu data
 #include "components/cpu_private.h"
-#include <component/ic.h>
+#include <interrupts/interrupts.h>
 
 // Optional features here are included, but might not
 // actually be used
@@ -55,13 +55,12 @@
 extern void SpawnBootstrapper(void);
 
 static SystemMachine_t g_machine = {
-    { 0 }, { 0 }, { 0 },                        // Strings
-    { 0 }, SYSTEM_CPU_INIT, { 0 }, { 0 },              // BootInformation, Processor, MemorySpace, PhysicalMemory
-    { 0 }, { { 0 } }, LIST_INIT, // GAMemory, Memory Map, SystemDomains
-    NULL, 0, NULL,                                     // InterruptControllers
-    SYSTEM_TIMERS_INIT,                                     // SystemTimers
-    1, 1,
-    1, 0, 0, 0 // Total Information
+    .Processor           = SYSTEM_CPU_INIT,
+    .SystemDomains       = LIST_INIT,
+    .SystemTimers        = SYSTEM_TIMERS_INIT,
+    .NumberOfProcessors  = 1,
+    .NumberOfCores       = 1,
+    .NumberOfActiveCores = 1
 };
 static SystemCpuCore_t g_bootCore = { 0 };
 

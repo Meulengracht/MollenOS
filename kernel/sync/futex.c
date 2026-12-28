@@ -18,7 +18,7 @@
 
 //#define __TRACE
 
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arch/thread.h>
 #include <arch/utils.h>
 #include <async_queue.h>
@@ -45,9 +45,31 @@ enum __FutexWakeMode {
     __FUTEX_WAKE_THREADS_ONLY
 };
 
-// One per futex address and memory-space group. BlockQueue holds the elements
-// of blocked threads' scheduler objects (key 0) and AsyncWait_t records (key
-// ASYNC_WAIT_ELEMENT_KEY). Waiters counts both.
+// Whether a blocked thread is still in the futex queue. This decides the result
+// of its wait.
+enum __FutexWaiterState {
+    // In the queue. Only the thread itself or a waker may take it off.
+    __FUTEX_WAITER_QUEUED,
+    // A waker took it off the queue. The wake is spent on this thread.
+    __FUTEX_WAITER_WOKEN
+};
+
+// The queue entry of one blocked thread. It is on the kernel stack of that thread,
+// in __BlockOnFutex, and all cores can reach it there. It is only read and written
+// with the futex lock held. Once a waker has set WOKEN and released the lock, the
+// thread may return and the record is gone. ThreadId is only used for logging.
+struct __FutexWaiter {
+    element_t                Header;
+    SchedulerObject_t*       SchedulerObject;
+    uuid_t                   ThreadId;
+    enum __FutexWaiterState  State;
+};
+
+// One per futex address and memory-space group. BlockQueue holds the records of
+// blocked threads (struct __FutexWaiter, key 0) and AsyncWait_t records (key
+// ASYNC_WAIT_ELEMENT_KEY). Waiters counts both. BlockQueue only changes with
+// BlockQueueSyncObject held, which is called the futex lock in this file. The
+// scheduler never touches the queue.
 typedef struct FutexItem {
     element_t    Header;
     list_t       BlockQueue;
@@ -276,6 +298,81 @@ __GetFutexKey(
     return OS_EOK;
 }
 
+// Ends the wait of the calling thread, after it was made ready again by a waker,
+// its deadline or a signal. Returns OS_EOK if a waker took the thread off the futex
+// queue. That wake is spent on this thread, so it must be reported even if the
+// deadline passed as well. Otherwise the thread takes itself off the queue, and the
+// scheduler knows why the wait ended.
+static oserr_t
+__EndWait(
+    _In_ FutexItem_t*          futexItem,
+    _In_ struct __FutexWaiter* waiter)
+{
+    oserr_t status = OS_EOK;
+
+    SpinlockAcquireIrq(&futexItem->BlockQueueSyncObject);
+    if (waiter->State == __FUTEX_WAITER_QUEUED) {
+        status = SchedulerGetTimeoutReason();
+        if (list_remove(&futexItem->BlockQueue, &waiter->Header)) {
+            ERROR("__EndWait: thread %u was not in the queue of futex 0x%" PRIxIN,
+                  waiter->ThreadId, futexItem->FutexAddress);
+        }
+    }
+    SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+    return status;
+}
+
+// Blocks the calling thread on futexItem until it is woken, its deadline passes or
+// a signal arrives. Called with the futex lock held and interrupts off. Releases
+// the lock and restores irqState.
+//
+// The order is: queue the thread, release the lock, perform the wake operation of
+// FUTEX_FLAG_OP, yield, and take the thread off the queue if no waker did.
+//
+// This is a function of its own, and never inlined, because ThreadFork copies the
+// stack of FutexWait. The record must belong to the thread that blocks, so it may
+// not exist on a stack that is copied, and no address of it may be computed before
+// the copy is made.
+static __attribute__((noinline)) oserr_t
+__BlockOnFutex(
+    _In_ FutexItem_t*   futexItem,
+    _In_ int            flags,
+    _In_ _Atomic(int)*  futex2,
+    _In_ int            count,
+    _In_ int            operation,
+    _In_ OSTimestamp_t* deadline,
+    _In_ irqstate_t     irqState)
+{
+    struct __FutexWaiter waiter;
+    oserr_t              oserr;
+
+    // The scheduler gets no queue, so a timeout or a signal leaves the futex queue
+    // alone.
+    oserr = SchedulerBlock(NULL, deadline);
+    if (oserr != OS_EOK) {
+        SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+        ArchIrqStateRestore(irqState);
+        ERROR("__BlockOnFutex: failed to block on futex 0x%" PRIxIN ": %u",
+              futexItem->FutexAddress, oserr);
+        return oserr;
+    }
+
+    ELEMENT_INIT(&waiter.Header, 0, &waiter);
+    waiter.SchedulerObject = SchedulerGetCurrentObject(ArchGetProcessorCoreId());
+    waiter.ThreadId        = ThreadCurrentHandle();
+    waiter.State           = __FUTEX_WAITER_QUEUED;
+    list_append(&futexItem->BlockQueue, &waiter.Header);
+    SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
+
+    if (flags & FUTEX_FLAG_OP) {
+        FutexPerformOperation(futex2, operation);
+        FutexWake(futex2, count, flags);
+    }
+    ArchIrqStateRestore(irqState);
+    ArchThreadYield();
+    return __EndWait(futexItem, &waiter);
+}
+
 oserr_t
 FutexWait(
     _In_ OSAsyncContext_t* asyncContext,
@@ -316,13 +413,13 @@ FutexWait(
     // Disable interrupts here to gain safe passage, as we don't want to be
     // interrupted in this 'atomic' action. However, when competing with other
     // cpus here, we must take care to flush any changes and reload any changes
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
 
     futexItem = FutexGetNodeLocked(futexBucket, futexAddress, groupGlobalHandleID);
     if (!futexItem) {
         futexItem = FutexCreateNode(futexBucket, futexAddress, groupGlobalHandleID);
         if (!futexItem) {
-            InterruptRestoreState(irqState);
+            ArchIrqStateRestore(irqState);
             return OS_EOOM;
         }
     }
@@ -335,7 +432,7 @@ CheckValue:
     if (atomic_load(futex) != expectedValue) {
         SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
         (void)atomic_fetch_sub(&futexItem->Waiters, 1);
-        InterruptRestoreState(irqState);
+        ArchIrqStateRestore(irqState);
         return OS_EINTERRUPTED;
     }
 
@@ -349,11 +446,11 @@ CheckValue:
             // A failed fork has no child to complete the asynchronous wait.
             if (oserr != OS_EOK) {
                 (void)atomic_fetch_sub(&futexItem->Waiters, 1);
-                InterruptRestoreState(irqState);
+                ArchIrqStateRestore(irqState);
                 return oserr;
             }
             // Only a successful fork lets the parent await a child completion.
-            InterruptRestoreState(irqState);
+            ArchIrqStateRestore(irqState);
             return OS_EFORKED;
         }
 
@@ -364,20 +461,15 @@ CheckValue:
         goto CheckValue;
     }
 
-    oserr = SchedulerBlock(&futexItem->BlockQueue, deadline);
-    SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
-    if (oserr == OS_EOK) {
-        if (flags & FUTEX_FLAG_OP) {
-            FutexPerformOperation(futex2, operation);
-            FutexWake(futex2, count, flags);
-        }
-        InterruptRestoreState(irqState);
-        ArchThreadYield();
-        oserr = SchedulerGetTimeoutReason();
-    } else {
-        InterruptRestoreState(irqState);
-    }
-
+    oserr = __BlockOnFutex(
+        futexItem,
+        flags,
+        futex2,
+        count,
+        operation,
+        deadline,
+        irqState
+    );
     (void)atomic_fetch_sub(&futexItem->Waiters, 1);
     return oserr;
 }
@@ -523,10 +615,8 @@ __TakeWaiter(
     _In_ FutexItem_t*         futexItem,
     _In_ enum __FutexWakeMode mode)
 {
-    element_t* waiter;
+    element_t* waiter = NULL;
 
-FindWaiter:
-    waiter = NULL;
     if (mode == __FUTEX_WAKE_ALL_WAITERS) {
         waiter = list_front(&futexItem->BlockQueue);
     } else {
@@ -542,19 +632,29 @@ FindWaiter:
         return NULL;
     }
 
-    // The removal fails when the waiter left the queue after it was found
-    // above. The scheduler's timeout path removes a blocked thread holding
-    // only the list's own lock, not the futex lock. Records are only removed
-    // under the futex lock, so only a thread can disappear like this. Look
-    // again for the next waiter. Nothing can be added to the queue while the
-    // futex lock is held, so each retry sees a shorter queue and this ends.
+    // The queue only changes under the futex lock, so a waiter that was found
+    // above is still there. A failure means that the queue is damaged.
     if (list_remove(&futexItem->BlockQueue, waiter)) {
-        TRACE("__TakeWaiter: waiter 0x%" PRIxIN " left the queue, looking again", waiter);
-        goto FindWaiter;
+        ERROR("__TakeWaiter: waiter 0x%" PRIxIN " was not in the queue of futex 0x%" PRIxIN,
+              (uintptr_t)waiter, futexItem->FutexAddress);
+        return NULL;
     }
     return waiter;
 }
 
+// Wakes up to count waiters. Each one is handled in two steps:
+//
+// 1. With the futex lock held it is taken off the queue. A thread is marked WOKEN
+//    and made ready in the scheduler. The two belong together. If the lock were
+//    released in between, the thread could time out, return and block somewhere
+//    else, and this wake would end that later wait.
+// 2. Without the lock the thread is sent to its core. This can switch threads, so
+//    no spinlock may be held. The record of the thread may be gone by now, but the
+//    scheduler object is valid, as the thread cannot run before it is sent.
+//
+// A thread whose deadline passed or that got a signal is already ready, so step 2 is
+// left out. It still counts, because its wait returns OS_EOK (see __EndWait). The
+// loop ends only at count or when no waiter is left.
 static oserr_t
 __FutexWake(
     _In_ _Atomic(int)*        futex,
@@ -566,6 +666,7 @@ __FutexWake(
     FutexBucket_t* bucket;
     FutexItem_t*   futexItem;
     oserr_t        status = OS_ENOENT;
+    oserr_t        firstError = OS_EOK;
     uintptr_t      futexAddress;
     int            waiterCount;
     int            i;
@@ -584,33 +685,53 @@ __FutexWake(
     
 WakeWaiters:
     for (i = 0; i < count; i++) {
-        element_t*         waiter;
-        struct AsyncQueue* completedQueue = NULL;
+        element_t*                element;
+        struct AsyncQueue*        completedQueue = NULL;
+        SchedulerObject_t*        schedulerObject = NULL;
+        uuid_t                    threadId = UUID_INVALID;
+        enum SchedulerReadyResult readyResult = SchedulerReadyResult_NOT_BLOCKED;
+        oserr_t                   sendStatus;
 
         SpinlockAcquireIrq(&futexItem->BlockQueueSyncObject);
-        waiter = __TakeWaiter(futexItem, mode);
+        element = __TakeWaiter(futexItem, mode);
 
         // A record is completed while the futex lock is still held. This is
         // what lets the queue destructor wait for it (see async_queue.c).
-        if (waiter != NULL && waiter->key == ASYNC_WAIT_ELEMENT_KEY) {
+        if (element != NULL && element->key == ASYNC_WAIT_ELEMENT_KEY) {
             (void)atomic_fetch_sub(&futexItem->Waiters, 1);
-            completedQueue = AsyncQueueComplete(waiter->value, OS_EOK);
+            completedQueue = AsyncQueueComplete(element->value, OS_EOK);
+        } else if (element != NULL) {
+            struct __FutexWaiter* waiter = element->value;
+
+            waiter->State   = __FUTEX_WAITER_WOKEN;
+            schedulerObject = waiter->SchedulerObject;
+            threadId        = waiter->ThreadId;
+            readyResult     = SchedulerMakeReady(schedulerObject);
         }
         SpinlockReleaseIrq(&futexItem->BlockQueueSyncObject);
 
-        if (waiter == NULL) {
+        if (element == NULL) {
             break;
         }
+        status = OS_EOK;
 
         if (completedQueue != NULL) {
             AsyncQueueWakeWaiters(completedQueue);
-            status = OS_EOK;
             continue;
         }
 
-        status = SchedulerQueueObject(waiter->value);
-        if (status != OS_EOK) {
-            break;
+        if (readyResult != SchedulerReadyResult_SEND_NEEDED) {
+            continue;
+        }
+
+        // The thread can run and end from here on, also when the send fails. So the
+        // log line uses the ID that was copied under the lock.
+        sendStatus = SchedulerSendReadyObject(schedulerObject);
+        if (sendStatus != OS_EOK) {
+            ERROR("__FutexWake: failed to send thread %u to its core: %u", threadId, sendStatus);
+            if (firstError == OS_EOK) {
+                firstError = sendStatus;
+            }
         }
     }
     
@@ -619,7 +740,7 @@ WakeWaiters:
         waiterCount = 1; // Only do this once!
         goto WakeWaiters;
     }
-    return status;
+    return (firstError != OS_EOK) ? firstError : status;
 }
 
 oserr_t

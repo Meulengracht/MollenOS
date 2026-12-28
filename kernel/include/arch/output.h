@@ -63,6 +63,6 @@ SerialPortInitialize(void);
  */
 void
 SerialPutCharacter(
-        _In_ int character);
+    _In_ int character);
 
 #endif //!__VALI_OUTPUT_H__

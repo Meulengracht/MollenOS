@@ -19,6 +19,7 @@
 
 #include <arch/utils.h>
 #include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <debug.h>
 #include <interrupts/interrupts.h>
 #include <machine.h>
@@ -52,7 +53,7 @@ MemorySpaceSyncProcessPending(void)
         return;
     }
     
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
     object = atomic_exchange(&CpuCoreCurrent()->MemorySync, NULL);
     if (object) {
         // Invalidate even if a different address space is currently active.
@@ -60,7 +61,7 @@ MemorySpaceSyncProcessPending(void)
         CpuInvalidateMemoryCache((void*)object->Address, object->Length);
         atomic_fetch_sub(&object->Remaining, 1);
     }
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
 }
 
 static irqstatus_t
@@ -116,12 +117,12 @@ MSSync(
 
     // A shared kernel mapping may have been cleared through a different
     // memory-space object, in which case the MMU did not flush this CPU.
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
     CpuInvalidateMemoryCache((void*)address, size);
 
     // Skip remote synchronization when only one core is active.
     if (atomic_load(&GetMachine()->NumberOfActiveCores) <= 1) {
-        InterruptRestoreState(irqState);
+        ArchIrqStateRestore(irqState);
         return;
     }
 
@@ -159,5 +160,5 @@ MSSync(
     }
     atomic_store(&g_syncActive, 0);
     SpinlockReleaseIrq(&g_syncLock);
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
 }

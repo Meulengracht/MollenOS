@@ -5,8 +5,8 @@ enable_language (C)
 add_kernel_library (vali-core-components ""
         cpu.c
         domain.c
-        ic.c
         memory.c
         scheduler.c
         timer.c
+        txu.c
 )

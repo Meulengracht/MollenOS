@@ -69,7 +69,6 @@
 #include <string.h>
 
 #include "private.h"
-#include "../memory/shm/private.h"
 
 #define VOID_KEY(key) (void*)(uintptr_t)key
 
@@ -198,7 +197,7 @@ __ResolveHandleSource(
     switch (source->Type) {
     case HandleTypeSHMView:
         view = payload;
-        source->Resource = view->Buffer->ID;
+        source->Resource = SHMViewBufferID(view);
         break;
     case HandleTypeProviderReference:
         reference = payload;

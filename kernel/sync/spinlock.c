@@ -21,7 +21,7 @@
  * - Spinlock implementation that also disables interrupts.
  */
 
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <assert.h>
 #include <spinlock.h>
 #include <memoryspace.h>
@@ -94,7 +94,7 @@ SpinlockAcquireIrq(
 
     // Retrieve the current state before we enter into the spinlock
     // acquire loop.
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
 
     // Re-use the default implementation, but now in a irq-safe context.
     SpinlockAcquire(spinlock);
@@ -112,7 +112,7 @@ SpinlockTryAcquireIrq(
     unsigned int expected;
     assert(spinlock != NULL);
 
-    irqState = InterruptDisable();
+    irqState = ArchIrqStateDisable();
 
     // The lock is free when the next ticket to hand out is the ticket being
     // served. Take that ticket only if no one took it in the meantime. If
@@ -120,7 +120,7 @@ SpinlockTryAcquireIrq(
     current  = atomic_load(&spinlock->Current);
     expected = current;
     if (!atomic_compare_exchange_strong(&spinlock->Next, &expected, current + 1)) {
-        InterruptRestoreState(irqState);
+        ArchIrqStateRestore(irqState);
         return OS_EBUSY;
     }
 
@@ -162,5 +162,5 @@ SpinlockReleaseIrq(
     SpinlockRelease(spinlock);
 
     // Restore the original interrupt state
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
 }

@@ -29,7 +29,8 @@
 
 /**
  * Maximum number of stacks the cache keeps. When the cache is full, a freed
- * stack is unmapped as before. 64 stacks of 32 KiB (AArch64) keep 2 MiB mapped.
+ * stack is unmapped as before. 64 stacks of 32 KiB (AArch64 and AMD64) keep 2 MiB
+ * mapped.
  */
 #define KERNEL_STACK_CACHE_LIMIT 64
 

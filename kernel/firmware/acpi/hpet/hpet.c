@@ -21,9 +21,10 @@
 
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
-#include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <component/timer.h>
 #include <debug.h>
+
 #include "private.h"
 
 static void __HPETGetCount(void*, UInteger64_t*);
@@ -120,12 +121,6 @@ __ProcessCapabilities(
 
     if (hpet->LegacySupport && hpet->TimerCount < 2) {
         ERROR("__ProcessCapabilities failed to initialize HPET, legacy is available but not enough timers.");
-        return OS_EDEVFAULT;
-    }
-
-    // Sanitize the number of timers, must be above 0
-    if (hpet->TimerCount == 0) {
-        ERROR("__ProcessCapabilities there was no timers present in HPET");
         return OS_EDEVFAULT;
     }
 
@@ -232,7 +227,7 @@ HPETIsPresent(void)
 bool
 HPETIsEmulatingLegacyController(void)
 {
-    size_t hpetConfig;
+    size_t hpetConfig = 0;
 
     if (!HPETIsPresent()) {
         return false;
@@ -286,7 +281,7 @@ void
 __HPETWriteMainCounter(
         _In_ UInteger64_t* value)
 {
-    irqstate_t irqState = InterruptDisable();
+    irqstate_t irqState = ArchIrqStateDisable();
     __HPETStop();
 #if __BITS == 64
     if (g_hpet.Is64Bit) {
@@ -301,7 +296,7 @@ __HPETWriteMainCounter(
     }
 #endif
     __HPETStart();
-    InterruptRestoreState(irqState);
+    ArchIrqStateRestore(irqState);
 }
 
 static void
