@@ -31,10 +31,12 @@
 // Pool sizes in whole 2 MiB ARM64_BLOCK_SIZE blocks:
 // - Raspberry Pi 4 (BCM2711) has no IOMMU in front of the scaler, so display
 //   scanbuffers must come from physically contiguous memory in this pool:
-//   16 MiB for other drivers (including the 4 MiB V3D page table) plus five
-//   3840x2160 32-bit images (about 158.2 MiB), rounded up to 176 MiB. Five is
-//   the four images of a window, and the picture of the window before it that
-//   is still on the screen.
+//   16 MiB for other drivers (including the 4 MiB V3D page table), five
+//   3840x2160 32-bit images (about 158.2 MiB) and one 1920x1080 32-bit image
+//   (about 7.9 MiB), rounded up to 184 MiB. Five is the four images of a
+//   window, and the picture of the window before it that is still on the
+//   screen. The smaller image is the console of the system log, which is kept
+//   while a window is on the screen.
 // - A Raspberry Pi 4 without a free region of that size takes 48 MiB: the
 //   same 16 MiB plus three 1920x1080 32-bit images (about 23.7 MiB), rounded
 //   up. A window of 3840x2160 images does not fit in it.
@@ -44,7 +46,7 @@
 //   4 MiB headroom.
 // The pool is placed where every direct DMA route of the device tree reaches
 // it, which is below 1 GiB on the Pi 4.
-#define __RPI4_DEVICE_POOL_SIZE       0xB000000U
+#define __RPI4_DEVICE_POOL_SIZE       0xB800000U
 #define __RPI4_DEVICE_POOL_SMALL_SIZE 0x3000000U
 #define __RPI5_DEVICE_POOL_SIZE       0x1800000U
 

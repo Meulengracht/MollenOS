@@ -82,10 +82,13 @@ Arm64RamKernelAddress(
 #define ARM64_EC_BRK                      0x3cU
 
 // Abort FSC[5:2]=0001 identifies translation faults at any table level.
-// Data-abort WnR[6] distinguishes writes from reads.
+// FSC[5:2]=0011 identifies permission faults. Data-abort WnR[6] distinguishes writes from
+// reads. FnV[10] says that FAR_EL1 does not hold the address, which only a bus error can set.
 #define ARM64_ABORT_KIND_MASK         0x3cU
 #define ARM64_ABORT_TRANSLATION       4U
+#define ARM64_ABORT_PERMISSION        12U
 #define ARM64_ABORT_WRITE             (1U << 6)
+#define ARM64_ABORT_NO_ADDRESS        (1U << 10)
 
 // SVC ISS[15:0] is the immediate. These values form the kernel's SVC ABI.
 #define ARM64_SVC_IMMEDIATE_MASK      0xffffU
@@ -107,6 +110,7 @@ Arm64RamKernelAddress(
 // Option B backward copies. Bit 63 marks a negative remaining size in Option A.
 #define ARM64_PSTATE_NZCV             0xf0000000ULL
 #define ARM64_PSTATE_NEGATIVE         (1ULL << 31)
+#define ARM64_PSTATE_IRQ_MASKED       (1ULL << 7)
 #define ARM64_SIGN_BIT                (1ULL << 63)
 
 // AArch64 instructions occupy four bytes. Stacks and frame records are 16-byte aligned.

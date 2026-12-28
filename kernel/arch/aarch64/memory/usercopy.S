@@ -16,63 +16,87 @@
  *
  */
 
-// User memory copy routines
-// - The caller must hold UserCopyLock and must have checked every page in the
-//   range before calling these. LDTR/STTR do the accesses as unprivileged, so
-//   the user page permissions apply and PAN can be left as it is.
-// - Arguments are x0 = destination, x1 = source and x2 = length. Only
-//   caller-saved registers are used.
+// Copies between kernel memory and the memory of a program. Only the instructions in this
+// file may touch a program's page on purpose, as the page fault handler looks at the address
+// of the instruction (usercopy.c):
+// - A fault between NameBegin and NameEnd is one of a copy. When the page cannot be used, the
+//   handler continues at NameExit, which ends the copy with an error.
+// - The name says whether the handler may fill a missing page. Filling can sleep.
+//
+// - LDTR and STTR access the program's memory with the rights of the program, so its page
+//   permissions apply and PAN can be left as it is. The other loads and stores access the
+//   kernel buffer.
+// - Every access can be repeated: a fault leaves the registers as they are, and the same
+//   instruction runs again. The pointer into the program moves in an instruction of its own.
+// - Arguments are x0 = destination, x1 = source and x2 = length. Only x0 to x3 are used, so
+//   the exit has nothing to give back. The result in w0 is 0, or 1 when a page could not be
+//   used. What was copied until then stays.
 .text
-.p2align 2
-.globl ArchCopyFromUser
-ArchCopyFromUser:
-    cmp x2, #8
-    b.lo .Lfrom_bytes
 
-.Lfrom_words:
+.macro user_copy name
+.p2align 2
+.globl Arm64CopyFromUser\name
+Arm64CopyFromUser\name:
+    cmp x2, #8
+    b.hs .Lfrom_words\name
+    b .Lfrom_tail\name
+
+.globl Arm64CopyToUser\name
+Arm64CopyToUser\name:
+    cmp x2, #8
+    b.hs .Lto_words\name
+    b .Lto_tail\name
+
+.globl Arm64Copy\name\()Begin
+Arm64Copy\name\()Begin:
+.Lfrom_words\name:
     ldtr x3, [x1]
     add x1, x1, #8
     str x3, [x0], #8
     sub x2, x2, #8
     cmp x2, #8
-    b.hs .Lfrom_words
+    b.hs .Lfrom_words\name
 
-.Lfrom_bytes:
-    cbz x2, .Lfrom_done
+.Lfrom_tail\name:
+    cbz x2, .Ldone\name
 
-.Lfrom_byte:
+.Lfrom_byte\name:
     ldtrb w3, [x1]
     add x1, x1, #1
     strb w3, [x0], #1
     subs x2, x2, #1
-    b.ne .Lfrom_byte
+    b.ne .Lfrom_byte\name
+    b .Ldone\name
 
-.Lfrom_done:
-    ret
-
-.p2align 2
-.globl ArchCopyToUser
-ArchCopyToUser:
-    cmp x2, #8
-    b.lo .Lto_bytes
-
-.Lto_words:
+.Lto_words\name:
     ldr x3, [x1], #8
     sttr x3, [x0]
     add x0, x0, #8
     sub x2, x2, #8
     cmp x2, #8
-    b.hs .Lto_words
+    b.hs .Lto_words\name
 
-.Lto_bytes:
-    cbz x2, .Lto_done
+.Lto_tail\name:
+    cbz x2, .Ldone\name
 
-.Lto_byte:
+.Lto_byte\name:
     ldrb w3, [x1], #1
     sttrb w3, [x0]
     add x0, x0, #1
     subs x2, x2, #1
-    b.ne .Lto_byte
+    b.ne .Lto_byte\name
+.globl Arm64Copy\name\()End
+Arm64Copy\name\()End:
 
-.Lto_done:
+.Ldone\name:
+    mov w0, wzr
     ret
+
+.globl Arm64Copy\name\()Exit
+Arm64Copy\name\()Exit:
+    mov w0, #1
+    ret
+.endm
+
+    user_copy MayFill
+    user_copy MustNotFill

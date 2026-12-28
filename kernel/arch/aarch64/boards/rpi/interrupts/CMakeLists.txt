@@ -13,4 +13,5 @@ add_arm64_module(vali-arm64-board-rpi-interrupts LAYER 8
         vali-arm64-platform
         vali-arm64-memory
         vali-arm64-devicetree
+        vali-arm64-interrupts
 )

@@ -65,4 +65,14 @@
 // SGIR bits 23:16 select target interfaces.
 #define ARM64_GIC_SGI_TARGET_SHIFT    16U
 
+// GICV2_BARRIER waits until every earlier memory access, a distributor or CPU
+// interface write included, has completed. GICV2_BARRIER_SYNC also makes the
+// CPU fetch the following instructions again, after a change of the CPU
+// interface. The host test testing/gic/gicv2_test.c defines both before it
+// includes gicv2.c, as a host can't run these instructions.
+#ifndef GICV2_BARRIER
+#define GICV2_BARRIER()      __asm__ volatile("dsb sy" ::: "memory")
+#define GICV2_BARRIER_SYNC() __asm__ volatile("dsb sy\nisb" ::: "memory")
+#endif
+
 #endif //!__VALI_ARM64_GIC_REGISTERS_V2_H__

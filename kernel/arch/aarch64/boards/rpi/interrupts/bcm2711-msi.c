@@ -18,7 +18,7 @@
  *
  */
 
-#include <component/ic.h>
+#include <interrupts/controller.h>
 #include <os/types/deviceio.h>
 #include <os/volatile.h>
 #include <heap.h>
@@ -42,7 +42,7 @@ struct __BcmMsiController {
     uuid_t                ParentId;
     uint64_t              MessageAddress;
     _Atomic(unsigned int) State;
-    _Atomic(uint32_t)     Claimed;
+    _Atomic(uint32_t)     AllocatedMask;
 };
 
 static uint32_t
@@ -259,9 +259,9 @@ __BcmMsiAllocate(
         return status;
     }
 
-    // Claim independently of the core's dispatch slot so a competing allocation
+    // Reserve independently of the core's dispatch slot so a competing allocation
     // cannot change receiver state before the core rejects its duplicate slot.
-    if (atomic_fetch_or(&controller->Claimed, bit) & bit) {
+    if (atomic_fetch_or(&controller->AllocatedMask, bit) & bit) {
         return OS_EBUSY;
     }
 
@@ -313,7 +313,7 @@ __BcmMsiRelease(
     __BcmMsiWrite(controller, BCM_MSI_MASK_SET, bit);
     __BcmMsiWrite(controller, BCM_MSI_CLEAR, bit);
     if (!retire) {
-        atomic_fetch_and(&controller->Claimed, ~bit);
+        atomic_fetch_and(&controller->AllocatedMask, ~bit);
     }
     return OS_EOK;
 }
@@ -331,6 +331,7 @@ Arm64Bcm2711MsiInitialize(
     struct __BcmMsiController*  controller;
     InterruptDescriptor_t       parent = { 0 };
     oserr_t                     status;
+    oserr_t                     undoStatus;
     uuid_t                      id;
 
     struct InterruptMessageBackend backend = {
@@ -349,6 +350,7 @@ Arm64Bcm2711MsiInitialize(
     
     gic = DeviceTreeFindPhandle(tree, gicId);
     if (!gic) {
+        ERROR("BCM2711 MSI: refused, the GIC node %u is not in the device tree", gicId);
         return OS_EINVALPARAMS;
     }
 
@@ -360,12 +362,14 @@ Arm64Bcm2711MsiInitialize(
             continue;
         }
         if (status != OS_EOK) {
+            ERROR("BCM2711 MSI %s: refused, the node can't be read: %u", node->Name, status);
             return status;
         }
-        
+
         // BCM2711 has one host and one 32-vector receiver. Reject duplicate
         // descriptions before publishing anything or claiming dispatch slots.
         if (route.Host) {
+            ERROR("BCM2711 MSI %s: refused, the device tree has a second receiver", node->Name);
             return OS_EINVALPARAMS;
         }
         route = candidate;
@@ -377,6 +381,7 @@ Arm64Bcm2711MsiInitialize(
 
     controller = kmalloc(sizeof(*controller));
     if (!controller) {
+        ERROR("BCM2711 MSI %s: refused, out of memory", route.Host->Name);
         return OS_EOOM;
     }
 
@@ -384,6 +389,8 @@ Arm64Bcm2711MsiInitialize(
     controller->ParentId = UUID_INVALID;
     controller->Registers = Arm64MapDevice(route.RegisterBase, BCM2711_MSI_REGISTER_LENGTH);
     if (!controller->Registers) {
+        ERROR("BCM2711 MSI %s: refused, registers at 0x%llx can't be mapped",
+              route.Host->Name, route.RegisterBase);
         status = OS_EOOM;
         goto fail;
     }
@@ -400,12 +407,16 @@ Arm64Bcm2711MsiInitialize(
     
     status = InterruptReserve(&parent, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &controller->ParentId);
     if (status != OS_EOK) {
+        ERROR("BCM2711 MSI %s: refused, parent interrupt %u can't be reserved: %u",
+              route.Host->Name, route.ParentInterrupt, status);
         goto fail;
     }
-    
-    status = InterruptBind(controller->ParentId, &parent.ResourceTable);
+
+    status = InterruptBind(controller->ParentId, &parent.ResourceTable, NULL);
     if (status != OS_EOK) {
-        goto release;
+        ERROR("BCM2711 MSI %s: refused, parent interrupt %u can't be bound: %u",
+              route.Host->Name, route.ParentInterrupt, status);
+        goto unregister;
     }
 
     // Publish the host identity only after the parent handler is bound.
@@ -413,15 +424,23 @@ Arm64Bcm2711MsiInitialize(
     backend.Context = controller;
     identity.FirmwareNode = route.Host->NodeOffset;
     
-    status = CreateInterruptMessageController(&identity, &backend, &id);
+    status = InterruptMessageControllerCreate(&identity, &backend, &id);
     if (status == OS_EOK) {
         return OS_EOK;
     }
+    ERROR("BCM2711 MSI %s: refused, the message controller can't be registered: %u",
+          route.Host->Name, status);
 
-release:
+unregister:
     // The parent was never enabled, so unregister cannot invoke hardware or
     // leave a reader holding this unpublished context. MMIO maps are permanent.
-    (void)InterruptUnregister(controller->ParentId);
+    undoStatus = InterruptUnregister(controller->ParentId);
+    if (undoStatus != OS_EOK) {
+        // The reservation still points at the context, so it must stay.
+        ERROR("BCM2711 MSI %s: parent interrupt %u can't be unregistered: %u",
+              route.Host->Name, route.ParentInterrupt, undoStatus);
+        return status;
+    }
 
 fail:
     kfree(controller);

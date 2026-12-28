@@ -28,6 +28,7 @@
 #include <arm64/cpu.h>
 #include <arm64/memory.h>
 #include <arm64/timer.h>
+#include <arm64/usercopy.h>
 #include <threading.h>
 
 extern Context_t* SyscallHandle(Context_t* context);
@@ -141,6 +142,13 @@ __ResolvePageFault(
         if (!instruction && (syndrome & ARM64_ABORT_WRITE) && (attributes & MAPPING_READONLY)) {
             return OSPAGEFAULT_RESULT_FAULT;
         }
+
+        // The page is there by now and allows the access, so the instruction can run
+        // again. Another thread touched the page first, or changed its rights. Such a
+        // change leaves the entry empty for a moment.
+        if (attributes & MAPPING_COMMIT) {
+            return OSPAGEFAULT_RESULT_MAPPED;
+        }
     }
     return DebugPageFault(context, context->FaultAddress);
 }
@@ -154,8 +162,8 @@ __ReturnFromSignal(
     uintptr_t stack = context->Sp;
     oserr_t   status;
 
-    // Copy the frame while holding the userspace mapping lock. This way the
-    // stack cannot be unmapped, or have its protection changed, while we read it.
+    // Another thread can unmap the stack during the copy. The copy fails then, and
+    // nothing of the frame is used.
     status = MemorySpaceCopyFromUser(&restored, (const void*)source, sizeof(Context_t));
     if (status != OS_EOK) {
         return NULL;
@@ -189,9 +197,9 @@ __HandleSupervisorCall(
     // block, so allow timer and device interrupts while it runs. Mask them
     // again before the exception return code restores the selected context.
     if (user && immediate == ARM64_SVC_SYSCALL) {
-        InterruptEnable();
+        ArchIrqStateEnable();
         *contextOut = SyscallHandle(context);
-        InterruptDisable();
+        ArchIrqStateDisable();
         return 1;
     }
     
@@ -200,20 +208,20 @@ __HandleSupervisorCall(
     // so the scheduler can save this thread and select the context to resume.
     // Keep interrupts masked while that selection is in progress.
     if (!user && immediate == ARM64_SVC_YIELD) {
-        CpuCoreEnterInterrupt(context, 0);
+        CpuCoreEnterInterrupt(context);
         Arm64TimerAdvance(0);
-        *contextOut = CpuCoreExitInterrupt(context, 0);
+        *contextOut = CpuCoreExitInterrupt(context);
         return 1;
     }
     
     // A userspace signal handler asks to resume the state saved before the
     // signal. That frame comes from user memory and must be validated. Reading
-    // it may wait for another CPU to finish changing the process's mappings,
-    // so allow interrupts during the copy, then mask them before returning.
+    // it can sleep, as a page of the frame may have to be filled. So allow
+    // interrupts during the copy, then mask them before returning.
     if (user && immediate == ARM64_SVC_SIGNAL_RETURN) {
-        InterruptEnable();
+        ArchIrqStateEnable();
         restored = __ReturnFromSignal(context);
-        InterruptDisable();
+        ArchIrqStateDisable();
         // Resume only a successfully copied and validated frame. Otherwise,
         // leave this request unhandled so exception dispatch reports the fault.
         if (restored) {
@@ -280,6 +288,15 @@ Arm64HandleException(
         handled = __HandleSupervisorCall(context, syndrome, user, &restored);
         if (handled) {
             return restored;
+        }
+    }
+
+    // A copy between the kernel and a program ends with an error when a page of the program
+    // cannot be used. This must come first, as the code below stops the kernel for that.
+    if (exceptionClass == ARM64_EC_DATA_ABORT_KERNEL && CpuCoreCurrentThread(CpuCoreCurrent()) != NULL) {
+        handled = Arm64UserCopyHandleFault(context);
+        if (handled) {
+            return context;
         }
     }
 

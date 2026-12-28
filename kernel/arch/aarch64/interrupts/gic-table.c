@@ -21,7 +21,7 @@
 #include <debug.h>
 
 #include <arm64/gic-ids.h>
-#include "line-table.h"
+#include "gic-table.h"
 
 // Every GIC ID that may have a handler is also a valid table index.
 _Static_assert(ARM64_GIC_SPECIAL_ID_BASE <= MAX_SUPPORTED_INTERRUPTS,

@@ -198,7 +198,7 @@ __WatchdogReset(void)
 {
     uint32_t control;
 
-    InterruptDisable();
+    ArchIrqStateDisable();
     __PmWrite(__PM_WDOG, __PM_PASSWORD | __PM_WDOG_RESET_TICKS);
     control = __PmRead(__PM_RSTC);
     control &= __PM_RSTC_WRCFG_CLR;
@@ -220,7 +220,7 @@ __WatchdogHalt(void)
 {
     uint32_t status;
 
-    InterruptDisable();
+    ArchIrqStateDisable();
     status = __PmRead(__PM_RSTS);
     status |= __PM_PASSWORD | __PM_RSTS_RASPBERRYPI_HALT;
     __PmWrite(__PM_RSTS, status);

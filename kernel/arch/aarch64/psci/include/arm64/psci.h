@@ -119,7 +119,7 @@ Arm64PsciSystemPower(
 
     // Both calls take no arguments, and only return when the firmware cannot
     // do what was asked.
-    InterruptDisable();
+    ArchIrqStateDisable();
     status = Arm64PsciCall(function, 0, 0, 0);
     ERROR("Arm64PsciSystemPower: PSCI %s failed: %lld", name, (long long)status);
     if (status == ARM64_PSCI_STATUS_NOT_SUPPORTED) {

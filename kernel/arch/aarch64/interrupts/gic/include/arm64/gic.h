@@ -20,7 +20,7 @@
 #define __VALI_ARM64_GIC_H__
 
 #include <arch/aarch64/arch.h>
-#include <interrupts/interrupts.h>
+#include <interrupts/types.h>
 
 /**
  * @brief The number of interrupt IDs a GIC supports, in each of its three ranges.
@@ -52,7 +52,14 @@ struct Arm64GicInterruptCounts {
  * (IDs from 8192). A backend that does not set up extended SPIs or LPIs
  * reports zero of them. All counts must stay within what this build supports.
  *
- * Configure requires masked local IRQs and the configuration lock.
+ * Configure requires masked local IRQs, the configuration lock, and a line that
+ * is a PPI or an SPI of this GIC. Arm64GicConfigureLine is its only caller and
+ * checks the line.
+ * Mask and Unmask clear or set only the enable bit of one SPI (classic or
+ * extended) and change nothing else of its setup. They return once the
+ * distributor has taken the change. They are the line hooks of a one-shot
+ * line (docs/interrupt-oneshot-design.md, O8), run in interrupt context too,
+ * and like Configure require masked local IRQs and the configuration lock.
  * Acknowledge returns a hardware token. Decode extracts its interrupt line.
  * Complete must receive the original token, including the sending CPU for
  * GICv2 SGIs. Private registers always refer to the calling CPU.
@@ -61,6 +68,8 @@ struct Arm64GicOperations {
     oserr_t  (*Initialize)(struct Arm64GicInterruptCounts* counts);
     oserr_t  (*InitializeCore)(void);
     oserr_t  (*Configure)(const InterruptControllerResource_t* interrupt, int enable);
+    oserr_t  (*Mask)(unsigned int line);
+    oserr_t  (*Unmask)(unsigned int line);
     void     (*EnablePrivate)(unsigned int line);
     uint32_t (*Acknowledge)(void);
     uint32_t (*Decode)(uint32_t token);

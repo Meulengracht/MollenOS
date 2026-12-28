@@ -7,6 +7,7 @@ add_arm64_module(vali-arm64-memory LAYER 3
         device.c
         device-pool.c
         firmware-memory.c
+        usercopy.c
         usercopy.S
     DEPENDS
         vali-arm64-cpu

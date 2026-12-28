@@ -24,14 +24,15 @@
  * a slot for it. The GIC can only be told level high or rising edge for an
  * SPI (GICD_ICFGR, ARM IHI 0069, 12.9.9). Active low and falling edge need an
  * inverter outside the GIC, which firmware would have to describe as active
- * high, so they are refused.
+ * high, so they are refused. ISA IRQs only exist on x86, so a GSIV that is marked
+ * as one is refused too.
  */
 
 #include <arch/interrupts.h>
 #include <debug.h>
 
 #include <arm64/gic-ids.h>
-#include "line-table.h"
+#include "gic-table.h"
 
 oserr_t
 ArchInterruptResolveGsiv(
@@ -40,6 +41,12 @@ ArchInterruptResolveGsiv(
     _Out_ int*          lineOut,
     _Out_ unsigned int* acpiFlagsOut)
 {
+    if (acpiFlags & INTERRUPT_ACPICONFORM_ISA_IRQ) {
+        WARNING("ArchInterruptResolveGsiv: GSIV %u with flags 0x%x is marked as an ISA IRQ, which only x86 has",
+                gsiv, acpiFlags);
+        return OS_EINVALPARAMS;
+    }
+
     // SGIs and PPIs belong to one CPU, and IDs between the ranges or above
     // what this GIC reports have no table slot.
     if (!Arm64GicIsSpiId(gsiv) || !Arm64GicHasTableSlot(gsiv)) {
@@ -53,6 +60,7 @@ ArchInterruptResolveGsiv(
         return OS_ENOTSUPPORTED;
     }
 
+    // Nothing in the firmware replaces the flags of a descriptor on Arm.
     *lineOut = (int)gsiv;
     *acpiFlagsOut = acpiFlags;
     return OS_EOK;

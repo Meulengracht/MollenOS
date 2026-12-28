@@ -34,4 +34,18 @@
 __EXTERN oserr_t
 Arm64ItsInitialize(void);
 
+/**
+ * @brief Registers the calls that give each PCI function a message controller
+ * of its own (InterruptPciMessageOperations in interrupts/controller.h).
+ *
+ * Only in builds with ACPI, as the route from a PCI function to its ITS comes
+ * from the IORT table. Called once on the boot CPU after Arm64ItsInitialize,
+ * also when no unit is ready. The calls then answer that a function has no
+ * controller of its own.
+ *
+ * @return OS_EOK, or the error of InterruptPciMessageRegisterOperations.
+ */
+__EXTERN oserr_t
+Arm64ItsPciInitialize(void);
+
 #endif //!__VALI_ARM64_GIC_ITS_H__

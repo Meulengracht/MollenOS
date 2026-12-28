@@ -18,10 +18,8 @@
 
 #include <arch/utils.h>
 #include <arm64/devicetree.h>
-#include <arm64/gic-ids.h>
 #include <arm64/platform.h>
 #include <component/cpu.h>
-#include <component/ic.h>
 #include <debug.h>
 #include <machine.h>
 #include "device-pool.h"
@@ -93,12 +91,7 @@ ArchDeviceTreeInitialize(
         WARNING("ArchDeviceTreeInitialize: power management block unavailable: %u", status);
     }
 
-    // Register the GIC with the shared kernel controller list, using its device
-    // tree phandle as the ID and its physical distributor address as the base.
-    return CreateInterruptController(
-        description.GicPhandle,
-        0,
-        ARM64_GIC_LINE_COUNT,
-        description.Platform.Gic.Distributor
-    );
+    // g_arm64Platform already carries Gic.GicId. ArchInterruptInitialize
+    // registers the GIC line controller once the GIC driver is initialized.
+    return OS_EOK;
 }

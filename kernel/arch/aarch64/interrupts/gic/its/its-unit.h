@@ -289,7 +289,7 @@ Arm64ItsDoorbellPage(
  * @brief Create the message controller of one device on a unit.
  *
  * Creates a device record for the DeviceID and registers it with
- * CreateInterruptMessageController under the given identity. Each ordinal of
+ * InterruptMessageControllerCreate under the given identity. Each ordinal of
  * the controller is one EventID of the device. No ITS command is sent and no
  * ITT is allocated here. That happens on the device's first allocation, so a
  * device that never uses a message costs only its record.
@@ -315,7 +315,7 @@ Arm64ItsDoorbellPage(
  *         The answers of Arm64ItsCheckDeviceId for a DeviceID it refuses.
  *         OS_EEXISTS if the unit already has a record for the DeviceID, or a
  *         controller has the identity. OS_EOOM if the record could not be
- *         allocated. Any other error of CreateInterruptMessageController. On
+ *         allocated. Any other error of InterruptMessageControllerCreate. On
  *         failure nothing is left behind.
  */
 KERNELAPI oserr_t KERNELABI

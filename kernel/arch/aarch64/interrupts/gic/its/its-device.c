@@ -43,7 +43,7 @@
  * calls into this file.
  */
 
-#include <component/ic.h>
+#include <interrupts/controller.h>
 #include <debug.h>
 #include <dma/doorbell.h>
 #include <heap.h>
@@ -782,7 +782,7 @@ Arm64ItsCreateDeviceController(
     // The record goes into the unit's list only once the controller exists,
     // so a failed registration leaves nothing behind.
     backend.Context = device;
-    status = CreateInterruptMessageController(identity, &backend, idOut);
+    status = InterruptMessageControllerCreate(identity, &backend, idOut);
     if (status != OS_EOK) {
         MutexUnlock(&g_itsDeviceMutex);
         ERROR("Arm64ItsCreateDeviceController: GICv3 ITS %u: registering DeviceID %u as kind %u node %u "

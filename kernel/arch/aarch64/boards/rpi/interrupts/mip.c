@@ -18,13 +18,13 @@
  *
  */
 
-#include <arch/interrupts.h>
-#include <component/ic.h>
+#include <interrupts/controller.h>
 #include <os/types/deviceio.h>
 #include <os/volatile.h>
 #include <debug.h>
 #include <heap.h>
 
+#include <arm64/interrupts.h>
 #include <arm64/memory.h>
 #include "mip.h"
 
@@ -76,7 +76,7 @@ __MipSetEnabled(
     // Every MIP message has its own shared GIC interrupt. Enable or mask that
     // GIC input rather than changing the MIP's bank-wide setup. The GIC also
     // keeps pending delivery across a disable/enable cycle and acknowledges it.
-    return InterruptConfigure(resource, enable);
+    return Arm64GicConfigureLine(resource, enable);
 }
 
 static oserr_t
@@ -260,7 +260,7 @@ Arm64MipInitialize(
         backend.Context = controller;
         identity.FirmwareNode = controller->Route.Host->NodeOffset;
         
-        status = CreateInterruptMessageController(&identity, &backend, &id);
+        status = InterruptMessageControllerCreate(&identity, &backend, &id);
         if (status != OS_EOK) {
             goto fail;
         }

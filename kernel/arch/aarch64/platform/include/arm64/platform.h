@@ -52,6 +52,10 @@ struct Arm64GicRegion {
 // GICv3 blocks such as redistributors.
 // ItsCount and ItsControllers hold any GICv3 ITS units listed in ACPI MADT,
 // or zero and NULL on platforms without an ITS.
+// GicId holds the firmware identifier of the GIC (the MADT GIC ID on ACPI
+// platforms, or the device tree phandle on device tree platforms).
+// GicId fills the 4-byte padding after ItsCount so the offsets of ItsCount,
+// ItsControllers, and the fields after Arm64GicDescription stay unchanged.
 struct Arm64GicDescription {
     uint64_t               Distributor;
     uint64_t               CpuInterface;
@@ -61,6 +65,7 @@ struct Arm64GicDescription {
     unsigned int           RegionCount;
     struct Arm64GicRegion* Regions;
     unsigned int           ItsCount;
+    uint32_t               GicId;
     Arm64ItsDescription_t* ItsControllers;
 };
 

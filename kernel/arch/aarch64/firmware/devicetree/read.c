@@ -88,6 +88,7 @@ __ReadGic(
     }
 
     platform->Gic.Version = ARM64_GIC_VERSION_2;
+    platform->Gic.GicId = node->Phandle;
 
     // Read the GIC distributor and CPU interface registers from the device tree.
     status = DeviceTreeReadRegister(
@@ -399,6 +400,5 @@ Arm64DeviceTreeReadPlatform(
         return status;
     }
 
-    descriptionOut->GicPhandle = scan.Gic->Phandle;
     return OS_EOK;
 }

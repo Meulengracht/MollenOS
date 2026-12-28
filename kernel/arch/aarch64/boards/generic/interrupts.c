@@ -22,10 +22,12 @@
 
 oserr_t
 Arm64BoardInterruptInitialize(
+    _In_ uint32_t gicId,
     _In_ uint32_t interruptCount)
 {
     oserr_t status;
 
+    (void)gicId;
     (void)interruptCount;
 
     // Runs on the boot CPU right after the GICv3 backend has turned LPIs on,
@@ -35,5 +37,16 @@ Arm64BoardInterruptInitialize(
     if (status != OS_EOK) {
         WARNING("Arm64BoardInterruptInitialize: no GICv3 ITS can be used: %u", status);
     }
+
+#if defined(__OSCONFIG_ACPI_SUPPORT)
+    // Only user space asks for the controller or the doorbell page of a PCI
+    // function, through a system call. Neither it nor the other CPUs have
+    // started yet, and the units are up. Without the registration PCI
+    // functions get no message interrupts, which is no reason to stop the boot.
+    status = Arm64ItsPciInitialize();
+    if (status != OS_EOK) {
+        WARNING("Arm64BoardInterruptInitialize: PCI functions get no ITS controllers: %u", status);
+    }
+#endif
     return OS_EOK;
 }

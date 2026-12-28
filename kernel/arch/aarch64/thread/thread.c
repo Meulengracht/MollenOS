@@ -138,7 +138,7 @@ ArchThreadYield(void)
     // another request. Defer scheduling until that handler can finish, rather
     // than nesting a yield and replacing its interrupt bookkeeping.
     if (InterruptGetActiveStatus()) {
-        ArchProcessorSendInterrupt(ArchGetProcessorCoreId(), INTERRUPT_LAPIC);
+        ArchProcessorSendInterrupt(ArchGetProcessorCoreId(), INTERRUPT_SCHEDULER);
         return;
     }
     

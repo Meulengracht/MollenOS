@@ -14,9 +14,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The message controller of one PCI function on a generic AArch64 system
- * (ArchInterruptCreatePciMessageController, see arch/interrupts.h), and the
- * doorbell page that the function writes to (ArchInterruptGetPciDoorbellPage)
+ * The message controller of one PCI function on a generic AArch64 system, and
+ * the doorbell page that the function writes to. Arm64ItsPciInitialize
+ * registers both calls with the interrupt code (InterruptPciMessageOperations,
+ * see interrupts/controller.h).
  *
  * A PCI function raises a message interrupt by writing to the doorbell of a
  * GICv3 ITS (Interrupt Translation Service). The bus adds a DeviceID to the
@@ -27,18 +28,19 @@
  *
  * When a started SMMU translates the function's DMA, the doorbell write is
  * translated in the function's DMA domain too. The domain maps the doorbell
- * page when it is created, and asks ArchInterruptGetPciDoorbellPage which
- * page that is. Both hooks pick the unit with the same steps, so the page the
- * domain maps is always the one the controller writes to.
+ * page when it is created, and asks for it through __GetDoorbellPage. Both
+ * calls pick the unit with the same steps, so the page the domain maps is
+ * always the one the function writes to.
  */
 
 //#define __TRACE
 
-#include <arch/interrupts.h>
 #include <debug.h>
 #include <dma/doorbell.h>
 #include <dma/iommu.h>
+#include <interrupts/controller.h>
 
+#include <arm64/gic-its.h>
 #include <arm64/iort.h>
 #include "its-unit.h"
 
@@ -104,7 +106,7 @@ __FindReadyUnit(
 }
 
 // Steps 1 and 2: the ITS unit that the function's messages reach, and the
-// route with the DeviceID they carry. Both hooks of this file use it.
+// route with the DeviceID they carry. Both calls of this file use it.
 static oserr_t
 __FindPciUnit(
     _In_  uint32_t           segment,
@@ -146,6 +148,13 @@ __FindDoorbellAddress(
     _In_  const Arm64ItsUnit_t*         unit,
     _Out_ enum Arm64ItsDoorbellAddress* addressOut)
 {
+    // The PCI path of the function is not known here, so PathLength is 0.
+    const OSDmaRequester_t requester = {
+        .Kind       = DMA_REQUESTER_PCI,
+        .Segment    = segment,
+        .Id         = requesterId,
+        .PathLength = 0
+    };
     DMAIOMMURoute_t route;
     uint64_t        page = Arm64ItsDoorbellPage(unit);
     uint64_t        deviceAddress;
@@ -160,7 +169,7 @@ __FindDoorbellAddress(
 
     // OS_ENOENT: no SMMU is on the path. OS_ENOTSUPPORTED: the SMMU on the
     // path was not started, or translates nothing for this function.
-    status = ArchIommuResolvePci(segment, requesterId, &route);
+    status = ArchIommuResolvePci(&requester, &route);
     if (status == OS_ENOENT || status == OS_ENOTSUPPORTED) {
         *addressOut = Arm64ItsDoorbellPhysical;
         return OS_EOK;
@@ -189,8 +198,9 @@ __FindDoorbellAddress(
     return OS_EOK;
 }
 
-oserr_t
-ArchInterruptCreatePciMessageController(
+// CreateController of InterruptPciMessageOperations.
+static oserr_t
+__CreateController(
     _In_  uint32_t segment,
     _In_  uint16_t requesterId,
     _Out_ uuid_t*  idOut)
@@ -221,7 +231,7 @@ ArchInterruptCreatePciMessageController(
     // how a second caller for the same function gets OS_EEXISTS.
     status = Arm64ItsCreateDeviceController(unit, route.DeviceId, &identity, address, idOut);
     if (status != OS_EOK) {
-        ERROR("ArchInterruptCreatePciMessageController: %u:%04x: GICv3 ITS %u DeviceID %u: creating the "
+        ERROR("__CreateController: %u:%04x: GICv3 ITS %u DeviceID %u: creating the "
               "controller failed: %u",
               segment, requesterId, unit->Description->Identifier, route.DeviceId, status);
         return status;
@@ -233,8 +243,9 @@ ArchInterruptCreatePciMessageController(
     return OS_EOK;
 }
 
-oserr_t
-ArchInterruptGetPciDoorbellPage(
+// GetDoorbellPage of InterruptPciMessageOperations.
+static oserr_t
+__GetDoorbellPage(
     _In_  uint32_t  segment,
     _In_  uint16_t  requesterId,
     _Out_ uint64_t* doorbellPageOut)
@@ -243,7 +254,7 @@ ArchInterruptGetPciDoorbellPage(
     Arm64ItsUnit_t*   unit;
     oserr_t           status;
 
-    // The same steps as the controller hook, so the domain maps the doorbell
+    // The same steps as __CreateController, so the domain maps the doorbell
     // of the unit the controller is created on.
     status = __FindPciUnit(segment, requesterId, &route, &unit);
     if (status != OS_EOK) {
@@ -251,7 +262,19 @@ ArchInterruptGetPciDoorbellPage(
     }
 
     *doorbellPageOut = Arm64ItsDoorbellPage(unit);
-    TRACE("ArchInterruptGetPciDoorbellPage: %u:%04x writes to GICv3 ITS %u, doorbell page %llx",
+    TRACE("__GetDoorbellPage: %u:%04x writes to GICv3 ITS %u, doorbell page %llx",
           segment, requesterId, unit->Description->Identifier, *doorbellPageOut);
     return OS_EOK;
+}
+
+oserr_t
+Arm64ItsPciInitialize(void)
+{
+    const struct InterruptPciMessageOperations operations = {
+        .CreateController = __CreateController,
+        .GetDoorbellPage  = __GetDoorbellPage
+    };
+
+    // A refusal is logged there with its reason, and by the caller.
+    return InterruptPciMessageRegisterOperations(&operations);
 }

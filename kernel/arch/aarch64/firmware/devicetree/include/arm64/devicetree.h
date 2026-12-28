@@ -39,7 +39,6 @@ struct Arm64DeviceTreeCpuDescription {
 struct Arm64DeviceTreePlatformDescription {
     struct Arm64DeviceTreeCpuDescription Cpus[ARM64_CPU_COUNT];
     struct Arm64Platform                 Platform;
-    uint32_t                             GicPhandle;
     unsigned int                         Count;
     unsigned int                         BootIndex;
 };

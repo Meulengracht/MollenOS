@@ -21,7 +21,7 @@
  *   interrupt, and masks and unmasks single lines for the interrupt core.
  */
 
-#include <component/ic.h>
+#include <interrupts/controller.h>
 #include <os/types/interrupt.h>
 #include <os/volatile.h>
 #include <heap.h>
@@ -233,36 +233,37 @@ __BrcmL2Interrupt(
 static oserr_t
 __BrcmL2Resolve(
     _In_  void*   context,
-    _In_  int     line,
+    _In_  int     controllerLine,
     _Out_ uuid_t* tableIndexOut)
 {
     struct __BrcmL2Controller* controller = context;
 
-    if (line < 0 || line >= (int)BRCM_L2_LINE_COUNT) {
-        ERROR("BRCM L2 %u: line %d does not exist", controller->Phandle, line);
+    if (controllerLine < 0 || controllerLine >= (int)BRCM_L2_LINE_COUNT) {
+        ERROR("BRCM L2 %u: line %d does not exist", controller->Phandle, controllerLine);
         return OS_EINVALPARAMS;
     }
 
     // A driver's request for a line reaches the controller here first. A
     // line the controller does not have can't be masked, so it is refused
     // before it gets a slot. Enable and release only see lines that passed.
-    if (!(controller->PresentLines & (1U << line))) {
+    if (!(controller->PresentLines & (1U << controllerLine))) {
         ERROR("BRCM L2 %u: line %d is not one of the controller's lines (lines 0x%08x)",
-              controller->Phandle, line, controller->PresentLines);
+              controller->Phandle, controllerLine, controller->PresentLines);
         return OS_EINVALPARAMS;
     }
 
-    *tableIndexOut = controller->FirstSlot + (uint32_t)line;
+    *tableIndexOut = controller->FirstSlot + (uint32_t)controllerLine;
     return OS_EOK;
 }
 
 static oserr_t
 __BrcmL2SetEnabled(
-    _In_ void* context,
-    _In_ int   line,
-    _In_ int   enable)
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource,
+    _In_ int                                  enable)
 {
     struct __BrcmL2Controller* controller = context;
+    int                        line = resource->ControllerLine;
     uint32_t                   bit;
 
     if (line < 0 || line >= (int)BRCM_L2_LINE_COUNT) {
@@ -289,10 +290,11 @@ __BrcmL2SetEnabled(
 
 static oserr_t
 __BrcmL2Release(
-    _In_ void* context,
-    _In_ int   line)
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource)
 {
     struct __BrcmL2Controller* controller = context;
+    int                        line = resource->ControllerLine;
 
     // The line is masked already. A request still latched in the status is
     // kept, as Linux keeps it when a handler is freed. Nothing else is held
@@ -304,7 +306,9 @@ __BrcmL2Release(
     return OS_EOK;
 }
 
-static const struct InterruptCascadeOperations g_brcmL2Operations = {
+// CheckOneShot, Mask and Unmask stay NULL, so a line can't be a one-shot line.
+// Resolve is set, so a device tree counts the lines from 0.
+static const struct InterruptLineOperations g_brcmL2Operations = {
     .Resolve = __BrcmL2Resolve,
     .SetEnabled = __BrcmL2SetEnabled,
     .Release = __BrcmL2Release
@@ -366,8 +370,8 @@ __BrcmL2MaskAll(
 // 2. Reserve the parent as a kernel interrupt that no one else may share,
 //    with the trigger from the tree, and bind the parent handler.
 // 3. Enable the parent. Every line is masked, so nothing runs yet.
-// 4. Register the cascade controller. From then on drivers can reserve its
-//    lines, and each enable unmasks one line.
+// 4. Register the line controller. From then on drivers can reserve its lines,
+//    and each enable unmasks one line.
 static oserr_t
 __BrcmL2Start(
     _In_ const struct Arm64BrcmL2Description* description,
@@ -423,7 +427,7 @@ __BrcmL2Start(
         goto fail;
     }
 
-    status = InterruptBind(controller->ParentId, &parent.ResourceTable);
+    status = InterruptBind(controller->ParentId, &parent.ResourceTable, NULL);
     if (status != OS_EOK) {
         ERROR("BRCM L2 %s: refused, parent interrupt %u can't be bound: %u",
               description->Node->Name, description->ParentInterrupt, status);
@@ -437,7 +441,7 @@ __BrcmL2Start(
         goto unregister;
     }
 
-    status = CreateInterruptCascadeController(
+    status = InterruptControllerCreate(
         description->Phandle,
         (int)firstSlot,
         (int)BRCM_L2_LINE_COUNT,
@@ -445,7 +449,7 @@ __BrcmL2Start(
         controller
     );
     if (status != OS_EOK) {
-        ERROR("BRCM L2 %s: refused, the cascade controller can't be registered: %u",
+        ERROR("BRCM L2 %s: refused, the line controller can't be registered: %u",
               description->Node->Name, status);
         goto disable;
     }

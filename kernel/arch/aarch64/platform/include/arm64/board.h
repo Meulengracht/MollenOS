@@ -51,11 +51,14 @@ Arm64BoardEarlyInitialize(void);
  * The selected board implementation may publish additional controllers.
  * The generic implementation sets up GICv3 ITS units when present.
  *
+ * @param gicId          Firmware identifier of the GIC (MADT GIC ID or device
+ *                       tree phandle).
  * @param interruptCount Number of usable interrupt IDs exposed by the GIC.
  * @return OS_EOK or an error that prevents interrupt initialization.
  */
 __EXTERN oserr_t
 Arm64BoardInterruptInitialize(
+    _In_ uint32_t gicId,
     _In_ uint32_t interruptCount);
 
 /**

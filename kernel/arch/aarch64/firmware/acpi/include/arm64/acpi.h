@@ -42,7 +42,6 @@ struct Arm64AcpiPlatformDescription {
     struct Arm64AcpiCpuDescription* Cpus;
     unsigned int                    Count;
     unsigned int                    BootIndex;
-    uint32_t                        GicId;
 };
 
 /**

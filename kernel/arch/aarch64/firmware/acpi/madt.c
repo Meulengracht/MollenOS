@@ -104,7 +104,7 @@ __ReadDistributor(
     gic->Distributor = entry->BaseAddress;
     gic->DistributorLength = length;
 
-    description->GicId = entry->GicId;
+    gic->GicId = entry->GicId;
     return OS_EOK;
 }
 

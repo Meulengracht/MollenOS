@@ -19,9 +19,10 @@
  * Broadcom L2 interrupt controllers (Raspberry Pi 4 and 5)
  * - An L2 controller collects up to 32 device interrupt lines and raises one
  *   interrupt at its parent, the GIC. The kernel registers each one as a
- *   cascade controller (component/ic.h). A device tree names a line of it by
- *   its bit number, 0 to 31. docs/brcm-l2-interrupts-design.md describes the
- *   hardware and the choices made here.
+ *   line controller with line numbers of its own (interrupts/controller.h). A
+ *   device tree names a line of it by its bit number, 0 to 31.
+ *   docs/brcm-l2-interrupts-design.md describes the hardware and the choices
+ *   made here.
  */
 
 #ifndef __VALI_AARCH64_RPI_BRCM_L2_H__
@@ -86,7 +87,7 @@ enum Arm64BrcmL2Flow {
 struct Arm64BrcmL2Description {
     const DeviceTreeNode_t* Node;
     // Firmware identity. Device nodes name the controller by it, and it
-    // becomes the ID of the cascade controller.
+    // becomes the ID of the line controller.
     uint32_t                Phandle;
     // CPU physical address of the registers, translated through the ranges
     // of every parent bus.

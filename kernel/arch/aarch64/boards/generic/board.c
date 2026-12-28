@@ -31,10 +31,8 @@ Arm64BoardEarlyInitialize(void)
 #include <arch/acpi.h>
 #include <arch/output.h>
 #include <arm64/acpi.h>
-#include <arm64/gic-ids.h>
 #include <arm64/platform.h>
 #include <component/cpu.h>
-#include <component/ic.h>
 #include <debug.h>
 #include <log.h>
 #include <machine.h>
@@ -142,22 +140,9 @@ ArchAcpiInitialize(void)
         WARNING("ARM64 IORT discovery unavailable: %u", status);
     }
 
-    // Required tables are parsed now. Register the interrupt
-    // controller before creating CPU records so a failure here never leaves
-    // CPUs registered without an interrupt controller. CpuCoreRegister asserts
-    // internally on allocation failure and halts boot rather than returning an
-    // error.
-    status = CreateInterruptController(
-        description.GicId,
-        0,
-        ARM64_GIC_LINE_COUNT,
-        description.Platform.Gic.Distributor
-    );
-    if (status != OS_EOK) {
-        Arm64AcpiReleaseDescription(&description, 0);
-        return status;
-    }
-
+    // Required tables are parsed now. Publish g_arm64Platform (including
+    // Gic.GicId) and CPU records. ArchInterruptInitialize registers the GIC
+    // line controller once the GIC driver is initialized.
     __KeepConsole(&description.Platform);
     g_arm64Platform = description.Platform;
     __PublishCores(&description);

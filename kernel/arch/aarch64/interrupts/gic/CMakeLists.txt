@@ -4,6 +4,7 @@ add_arm64_module(vali-arm64-gic LAYER 6
     SOURCES
         gicv2.c
         gicv3.c
+        gicv3-redistributor.c
     DEPENDS
         vali-arm64-cpu
         vali-arm64-platform

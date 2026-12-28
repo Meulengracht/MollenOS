@@ -146,8 +146,8 @@ Arm64BrcmL2ReadNode(
     description.Layout = compatible->Layout;
     description.Flow = compatible->Flow;
 
-    // Device nodes find the controller by its phandle, and the cascade
-    // controller is registered with it. A node without one can't be used.
+    // Device nodes find the controller by its phandle, and the line controller
+    // is registered with it. A node without one can't be used.
     if (node->Phandle == 0) {
         WARNING("BRCM L2 %s: refused, the node has no phandle", node->Name);
         return OS_ENOTSUPPORTED;

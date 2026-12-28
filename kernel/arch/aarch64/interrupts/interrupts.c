@@ -18,6 +18,7 @@
 
 #include <arch/interrupts.h>
 #include <arch/utils.h>
+#include <interrupts/controller.h>
 #include <interrupts/interrupts.h>
 #include <component/cpu.h>
 #include <debug.h>
@@ -31,13 +32,17 @@
 #include <arm64/interrupts.h>
 #include <arm64/platform.h>
 #include <arm64/timer.h>
-#include "line-table.h"
+#include "gic-table.h"
 
 // Vali interrupt IDs use the low 16 bits.
 #define ARM64_INTERRUPT_VECTOR_MASK 0xffffU
 
 static const struct Arm64GicOperations* g_gic;
 static Spinlock_t                       g_gicLock;
+
+static oserr_t
+__CreateLineController(
+    _In_ uuid_t id);
 
 /**
  * @brief Check a device interrupt line.
@@ -86,32 +91,49 @@ Arm64InterruptsInitializeCore(void)
 }
 
 oserr_t
-PlatformInterruptInitialize(void)
+ArchInterruptInitialize(void)
 {
-    struct Arm64GicInterruptCounts counts;
-    oserr_t                        status;
+    const struct Arm64GicOperations* driver;
+    struct Arm64GicInterruptCounts   counts;
+    oserr_t                          status;
 
     if (g_arm64Platform.Gic.Version == 2) {
-        g_gic = &g_arm64GicV2;
+        driver = &g_arm64GicV2;
     } else if (g_arm64Platform.Gic.Version == 3) {
-        g_gic = &g_arm64GicV3;
+        driver = &g_arm64GicV3;
     } else {
+        ERROR("ArchInterruptInitialize: unsupported GIC version %u", g_arm64Platform.Gic.Version);
         return OS_ENOTSUPPORTED;
     }
 
     SpinlockConstruct(&g_gicLock);
-    status = g_gic->Initialize(&counts);
+    status = driver->Initialize(&counts);
     if (status != OS_EOK) {
+        ERROR("ArchInterruptInitialize: GIC v%u initialization failed: %u", g_arm64Platform.Gic.Version, status);
         return status;
     }
+
+    g_gic = driver;
 
     // Record which IDs may have a handler before this CPU is marked ready, as
     // the interrupt handler checks every interrupt it receives against it.
     status = Arm64GicTableInitialize(&counts);
     if (status != OS_EOK) {
-        ERROR("PlatformInterruptInitialize: failed to record the GIC interrupt counts: %u", status);
+        ERROR("ArchInterruptInitialize: failed to record the GIC interrupt counts: %u", status);
         return status;
     }
+
+    // Register the GIC line controller only after g_gic and the interrupt table
+    // are set up, so no line operation can dereference a NULL g_gic. This must
+    // run before Arm64BoardInterruptInitialize because board drivers (such as
+    // BCM2711 MSI and Broadcom L2) reserve parent SPIs on the GIC.
+    status = __CreateLineController(g_arm64Platform.Gic.GicId);
+    if (status != OS_EOK) {
+        ERROR("ArchInterruptInitialize: failed to create GIC line controller %u: %u",
+              g_arm64Platform.Gic.GicId, status);
+        return status;
+    }
+
     __atomic_store_n(
         &CpuCorePlatformBlock(
             CpuCoreCurrent()
@@ -119,87 +141,63 @@ PlatformInterruptInitialize(void)
         1,
         __ATOMIC_RELEASE
     );
-    return Arm64BoardInterruptInitialize(counts.InterruptCount);
+    return Arm64BoardInterruptInitialize(g_arm64Platform.Gic.GicId, counts.InterruptCount);
 }
 
 oserr_t
-InterruptResolve(
-    _In_  InterruptDescriptor_t* interrupt,
-    _In_  unsigned int           flags,
-    _Out_ uuid_t*                tableIndex)
+ArchInterruptTranslateLine(
+    _InOut_ int*          line,
+    _InOut_ unsigned int* acpiConform,
+    _Out_   uint32_t*     tableIndexOut)
 {
     oserr_t status;
 
-    if (flags & INTERRUPT_MSI) {
-        return OS_ENOTSUPPORTED;
-    }
-    
-    if (flags & INTERRUPT_SOFT) {
-        int candidates[ARM64_GIC_ALLOCATABLE_SGI_COUNT];
-
-        for (unsigned int i = 0; i < ARM64_GIC_ALLOCATABLE_SGI_COUNT; i++) {
-            candidates[i] = i + ARM64_GIC_ALLOCATABLE_SGI_BASE;
-        }
-        
-        *tableIndex = InterruptGetLeastLoaded(
-            candidates,
-            ARM64_GIC_ALLOCATABLE_SGI_COUNT
-        );
-        return *tableIndex == UUID_INVALID ? OS_EOOM : OS_EOK;
-    }
-    
-    // The table index of a device line is its GIC ID.
-    status = __ValidateDeviceLine(interrupt->Line);
+    // Firmware gives the GIC ID itself, so no line moves and its flags stay. The
+    // table index of a device line is its GIC ID.
+    (void)acpiConform;
+    status = __ValidateDeviceLine(*line);
     if (status != OS_EOK) {
         return status;
     }
-    *tableIndex = (uuid_t)interrupt->Line;
+    *tableIndexOut = (uint32_t)*line;
     return OS_EOK;
 }
 
+void
+ArchInterruptGetSoftwareRange(
+    _Out_ uint32_t* firstIndexOut,
+    _Out_ uint32_t* countOut)
+{
+    *firstIndexOut = ARM64_GIC_ALLOCATABLE_SGI_BASE;
+    *countOut = ARM64_GIC_ALLOCATABLE_SGI_COUNT;
+}
+
 oserr_t
-InterruptValidateFixedLine(
+ArchInterruptValidateFixedLine(
     _In_ int line)
 {
     // Fixed device lines are GIC shared peripheral interrupts (SPIs), classic
     // or extended. SGIs and PPIs belong to a single CPU. Whether this GIC has
-    // the line is checked by InterruptResolve.
+    // the line is checked by ArchInterruptTranslateLine.
     if (line < 0 || !Arm64GicIsSpiId((uint32_t)line)) {
         return OS_EINVALPARAMS;
     }
     return OS_EOK;
 }
 
-uint32_t
-InterruptMessageVectorCount(void)
-{
-    return 0;
-}
-
 oserr_t
-InterruptMessageVector(
-    _In_ uint32_t               ordinal,
-    _In_ InterruptDescriptor_t* descriptor,
-    _In_ InterruptMessage_t*    message)
-{
-    (void)ordinal;
-    (void)descriptor;
-    (void)message;
-    return OS_ENOTSUPPORTED;
-}
-
-oserr_t
-InterruptConfigure(
+Arm64GicConfigureLine(
     _In_ const InterruptControllerResource_t* interrupt,
     _In_ int                                  enable)
 {
     oserr_t status;
 
-    if (interrupt->Flags & INTERRUPT_SOFT) {
-        return OS_EOK;
-    }
-
-    // Only program GIC IDs that InterruptResolve could have handed out.
+    // Only program GIC IDs that ArchInterruptTranslateLine accepts. The GIC
+    // drivers turn the ID into register offsets, and an SGI or an ID that the GIC
+    // does not have would change registers of something else. Both callers
+    // have checked their IDs before: a line of the GIC when it was reserved, and
+    // the IDs of the MIP controller when mip-firmware.c read them from the device
+    // tree. So this refuses only a kernel bug, and it is the one place that does.
     status = __ValidateDeviceLine(interrupt->Line);
     if (status != OS_EOK) {
         return status;
@@ -212,6 +210,97 @@ InterruptConfigure(
     status = g_gic->Configure(interrupt, enable);
     SpinlockReleaseIrq(&g_gicLock);
     return status;
+}
+
+// SetEnabled of the GIC line controller. The GIC has one set of registers, which
+// g_gic knows, so its operations use no context.
+static oserr_t
+__GicSetEnabled(
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource,
+    _In_ int                                  enable)
+{
+    (void)context;
+    return Arm64GicConfigureLine(resource, enable);
+}
+
+static oserr_t
+__GicCheckOneShot(
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource)
+{
+    // A one-shot line must be an SPI, classic or extended. A PPI is private to
+    // one CPU, and an unmask from the acknowledge would reach the redistributor
+    // of the calling CPU, which may be another one. ArchInterruptTranslateLine
+    // has checked that this GIC has the line.
+    // The trigger is the one Configure programs: level only with
+    // INTERRUPT_ACPICONFORM_TRIGGERMODE. An edge that arrives while masked
+    // needs no hold, and no user needs it (O7).
+    (void)context;
+    if (!Arm64GicIsSpiId((uint32_t)resource->Line)) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    if (!(resource->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE)) {
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+static void
+__GicMask(
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource)
+{
+    oserr_t status;
+
+    // The same lock as Arm64GicConfigureLine, so a mask from interrupt context
+    // never runs in the middle of a trigger change on another CPU.
+    (void)context;
+    SpinlockAcquireIrq(&g_gicLock);
+    status = g_gic->Mask((unsigned int)resource->Line);
+    SpinlockReleaseIrq(&g_gicLock);
+    if (status != OS_EOK) {
+        ERROR("__GicMask: masking GIC line %d failed: %u", resource->Line, status);
+    }
+}
+
+static void
+__GicUnmask(
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource)
+{
+    oserr_t status;
+
+    (void)context;
+    SpinlockAcquireIrq(&g_gicLock);
+    status = g_gic->Unmask((unsigned int)resource->Line);
+    SpinlockReleaseIrq(&g_gicLock);
+    if (status != OS_EOK) {
+        ERROR("__GicUnmask: unmasking GIC line %d failed: %u", resource->Line, status);
+    }
+}
+
+// Resolve and Release stay NULL. ArchInterruptTranslateLine gives the table slot,
+// firmware names a line by its GIC ID, and nothing is kept for a reservation.
+static const struct InterruptLineOperations g_gicLineOperations = {
+    .SetEnabled   = __GicSetEnabled,
+    .CheckOneShot = __GicCheckOneShot,
+    .Mask         = __GicMask,
+    .Unmask       = __GicUnmask
+};
+
+static oserr_t
+__CreateLineController(
+    _In_ uuid_t id)
+{
+    return InterruptControllerCreate(
+        id,
+        0,
+        ARM64_GIC_LINE_COUNT,
+        &g_gicLineOperations,
+        NULL
+    );
 }
 
 Context_t*
@@ -247,19 +336,19 @@ Arm64HandleInterrupt(
         return context;
     }
 
-    // Save the full token on the receiving CPU so InterruptsAcknowledge can
+    // Save the full token on the receiving CPU so ArchInterruptAcknowledge can
     // return it unchanged to EOIR, including the sender bits for software
     // interrupts. IRQ nesting is disabled in this port, so another handler
     // cannot replace this CPU's token before the current one is completed.
     local->InterruptToken = token;
 
-    // The shared kernel calls the scheduler interrupt INTERRUPT_LAPIC. On ARM
+    // The shared kernel calls the scheduler interrupt INTERRUPT_SCHEDULER. On ARM
     // this is an SGI, handled here without going through the device-handler list.
     // The physical timer has its own registered handler.
-    if (line == INTERRUPT_LAPIC) {
+    if (line == INTERRUPT_SCHEDULER) {
         // Register the interrupted context before scheduling, so the scheduler
         // can save the outgoing thread and choose a different context to resume.
-        CpuCoreEnterInterrupt(context, 0);
+        CpuCoreEnterInterrupt(context);
 
         // Account time already spent running and update the next timer deadline.
         // Zero selects request-driven scheduling rather than timer preemption.
@@ -267,32 +356,29 @@ Arm64HandleInterrupt(
 
         // Complete the GIC interrupt even if scheduling selected another
         // thread. EOIR must receive the saved token before that thread resumes.
-        InterruptsAcknowledge(INTERRUPT_LAPIC, INTERRUPT_LAPIC);
+        ArchInterruptAcknowledge(INTERRUPT_SCHEDULER);
 
         // Finish interrupt bookkeeping and return the selected context, which
         // need not belong to the thread that received this scheduling request.
-        return CpuCoreExitInterrupt(context, 0);
+        return CpuCoreExitInterrupt(context);
     }
 
     // The shared dispatcher handles the remaining IDs, including the physical
     // timer. It records the context, runs the handlers and calls
-    // InterruptsAcknowledge, so we must not repeat those steps here.
-    return InterruptHandle(context, (int)line);
+    // ArchInterruptAcknowledge, so we must not repeat those steps here.
+    return InterruptHandle(context, line);
 }
 
 void
-InterruptsAcknowledge(
-    _In_ int      source,
+ArchInterruptAcknowledge(
     _In_ uint32_t tableIndex)
 {
     struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchGetProcessorCoreId()];
 
-    // source identifies the registered handler's source, or INTERRUPT_NONE if
-    // no handler handled the request. tableIndex is the software table entry.
-    // We need the saved IAR token instead, including the sending CPU for GICv2
-    // SGIs. IRQs cannot nest here, so the token is still current. Complete it
-    // even if no registered handler handled the interrupt.
-    (void)source;
+    // The table index is the GIC ID without the sender bits. The GIC needs the
+    // saved IAR token instead, which has the sending CPU for GICv2 SGIs. IRQs
+    // cannot nest here, so the token is still current. Complete it even if no
+    // registered handler handled the interrupt.
     (void)tableIndex;
 
     // Finish the handler's earlier memory and device-register writes before
@@ -311,23 +397,8 @@ InterruptsAcknowledge(
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-uint32_t
-InterruptsGetPriority(void)
-{
-    return 0;
-}
-
-void
-InterruptsSetPriority(
-    _In_ uint32_t priority)
-{
-    // Generic priorities in Vali are vector numbers, not GIC PMR values. Handler
-    // nesting remains disabled through DAIF, with a fixed GIC PMR threshold.
-    (void)priority;
-}
-
 irqstate_t
-InterruptSaveState(void)
+ArchIrqStateSave(void)
 {
     uint64_t state;
 
@@ -336,9 +407,9 @@ InterruptSaveState(void)
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
-    irqstate_t state = InterruptSaveState();
+    irqstate_t state = ArchIrqStateSave();
 
     // DAIFSet immediate bit one masks IRQs without masking other exceptions.
     __asm__ volatile("msr daifset, %0" :: "i"(ARM64_DAIF_IRQ) : "memory");
@@ -346,9 +417,9 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptEnable(void)
+ArchIrqStateEnable(void)
 {
-    irqstate_t state = InterruptSaveState();
+    irqstate_t state = ArchIrqStateSave();
 
     // DAIFClr immediate bit one unmasks IRQs only.
     __asm__ volatile("msr daifclr, %0" :: "i"(ARM64_DAIF_IRQ) : "memory");
@@ -356,19 +427,22 @@ InterruptEnable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
-    irqstate_t previous = InterruptSaveState();
-
-    __asm__ volatile("msr daif, %0" :: "r"((uint64_t)state) : "memory");
-    return previous;
+    // The saved value is the whole DAIF register, but only the IRQ bit is put
+    // back. ArchIrqStateDisable and ArchIrqStateEnable never change the masks of the
+    // other exceptions, so the current ones stay.
+    if (state & ARM64_DAIF_IRQ_MASK) {
+        return ArchIrqStateDisable();
+    }
+    return ArchIrqStateEnable();
 }
 
 int
-InterruptIsDisabled(void)
+ArchIrqStateIsDisabled(void)
 {
-    return (InterruptSaveState() & ARM64_DAIF_IRQ_MASK) != 0;
+    return (ArchIrqStateSave() & ARM64_DAIF_IRQ_MASK) != 0;
 }
 
 oserr_t

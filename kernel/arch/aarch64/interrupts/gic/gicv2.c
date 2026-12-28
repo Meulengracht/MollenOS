@@ -35,7 +35,7 @@ __WriteDistributor(
     uint32_t value)
 {
     g_distributor[offset / ARM64_GIC_REGISTER_SIZE] = value;
-    __asm__ volatile("dsb sy" ::: "memory");
+    GICV2_BARRIER();
 }
 
 static uint32_t
@@ -93,7 +93,7 @@ __InitializeCore(void)
     g_cpuInterface[ARM64_GICC_BPR / ARM64_GIC_REGISTER_SIZE] = 0;
     g_cpuInterface[ARM64_GICC_CTLR / ARM64_GIC_REGISTER_SIZE] = ARM64_GIC_ENABLE;
 
-    __asm__ volatile("dsb sy\nisb" ::: "memory");
+    GICV2_BARRIER_SYNC();
     return OS_EOK;
 }
 
@@ -205,13 +205,6 @@ __Configure(
         return OS_EOK;
     }
 
-    // IDs below the PPI range are SGIs, and IDs at or above the interrupt count
-    // have no hardware line. Reject both before we use the line to calculate
-    // register offsets.
-    if (line < ARM64_GIC_PPI_BASE || line >= g_interruptCount) {
-        return OS_EINVALPARAMS;
-    }
-
     // Disable the line before changing its trigger mode. ICENABLER has one bit
     // per interrupt (32 per word). Writing a 1 disables that line and 0 bits are
     // ignored, so no read/modify/write is needed. This does not clear a pending
@@ -257,6 +250,39 @@ __Configure(
     return OS_EOK;
 }
 
+// Clears the enable bit of one SPI. ICENABLER has one write-1 bit per line,
+// so no other line changes. GICv2 has no RWP bit. The barrier in
+// __WriteDistributor orders the write, as Linux's gic_mask_irq relies on.
+// Only SPIs are masked, as a PPI is banked per CPU.
+static oserr_t
+__Mask(
+    _In_ unsigned int line)
+{
+    if (line < ARM64_GIC_SPI_BASE || line >= g_interruptCount) {
+        return OS_EINVALPARAMS;
+    }
+    __WriteDistributor(
+        ARM64_GICD_ICENABLER + (line / ARM64_GIC_BITS_PER_REGISTER) * ARM64_GIC_REGISTER_SIZE,
+        1U << (line % ARM64_GIC_BITS_PER_REGISTER)
+    );
+    return OS_EOK;
+}
+
+// Sets the enable bit of one SPI again through ISENABLER.
+static oserr_t
+__Unmask(
+    _In_ unsigned int line)
+{
+    if (line < ARM64_GIC_SPI_BASE || line >= g_interruptCount) {
+        return OS_EINVALPARAMS;
+    }
+    __WriteDistributor(
+        ARM64_GICD_ISENABLER + (line / ARM64_GIC_BITS_PER_REGISTER) * ARM64_GIC_REGISTER_SIZE,
+        1U << (line % ARM64_GIC_BITS_PER_REGISTER)
+    );
+    return OS_EOK;
+}
+
 static void
 __EnablePrivate(
     _In_ unsigned int line)
@@ -284,7 +310,7 @@ __Complete(
     _In_ uint32_t token)
 {
     g_cpuInterface[ARM64_GICC_EOIR / ARM64_GIC_REGISTER_SIZE] = token;
-    __asm__ volatile("dsb sy" ::: "memory");
+    GICV2_BARRIER();
 }
 
 static oserr_t
@@ -301,6 +327,8 @@ const struct Arm64GicOperations g_arm64GicV2 = {
     .Initialize = __Initialize,
     .InitializeCore = __InitializeCore,
     .Configure = __Configure,
+    .Mask = __Mask,
+    .Unmask = __Unmask,
     .EnablePrivate = __EnablePrivate,
     .Acknowledge = __Acknowledge,
     .Decode = __Decode,

@@ -19,7 +19,7 @@
 #define __need_minmax
 #include <arch/mmu.h>
 #include <arch/aarch64/arch.h>
-#include <arch/irqstate.h>
+#include <arch/interrupts.h>
 #include <arch/utils.h>
 #include <component/memory.h>
 #include <debug.h>
@@ -1193,8 +1193,9 @@ __SyncReservedCode(
  * @param physical Array of at least count page-aligned backing addresses.
  * @param count Nonnegative number of pages to commit.
  * @param committedOut Receives the number committed, including on failure.
- * @return OS_EOK on full completion, or OS_ENOENT for a missing entry,
- *         an earlier block mapping, or an entry not marked as reserved.
+ * @return OS_EOK on full completion, OS_EEXISTS if the first page is committed
+ *         already, OS_EINCOMPLETE if a later one is, or OS_ENOENT for a missing
+ *         entry or an earlier block mapping.
  */
 oserr_t
 ArchMmuCommitVirtualPage(
@@ -1226,11 +1227,18 @@ ArchMmuCommitVirtualPage(
 
         // Commit consumes an existing reservation. It must not create an
         // unreserved mapping, overwrite backing, or split an earlier block.
-        if (!entry || level != ARM64_TABLE_PAGE_LEVEL || !(*entry & PAGE_RESERVED)) {
+        if (!entry || level != ARM64_TABLE_PAGE_LEVEL || !*entry) {
             status = OS_ENOENT;
             break;
         }
-        
+
+        // Another thread that touched the same page was first. The caller must be
+        // able to tell this from a page that has no reservation.
+        if (!(*entry & PAGE_RESERVED)) {
+            status = *committedOut == 0 ? OS_EEXISTS : OS_EINCOMPLETE;
+            break;
+        }
+
         // Replace the placeholder address and reservation marker, retaining
         // permissions and lifetime flags. Type 11 makes this a hardware-valid page.
         *entry = (*entry & ~(TABLE_ADDRESS | PAGE_RESERVED)) | physical[i] | TABLE_NEXT;
@@ -1240,6 +1248,46 @@ ArchMmuCommitVirtualPage(
     __SynchronizeTables();
     SpinlockReleaseIrq(&g_tableLock);
     return status;
+}
+
+/**
+ * @brief Zeroes a page of RAM through the boot identity window.
+ *
+ * The window has a mapping of all RAM, cached or uncached. The zeros of a page that will
+ * be used uncached must not stay in the cache, as a line that is written back later would
+ * destroy what was written past the cache.
+ *
+ * @param frame Page-aligned physical address of the page.
+ * @param flags MAPPING_* flags the page will be mapped with.
+ * @return OS_EOK, OS_EINVALPARAMS when the page is not RAM, or a lookup error.
+ */
+oserr_t
+ArchMmuZeroFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags)
+{
+    enum Arm64RangeContent content;
+    oserr_t                status;
+
+    status = Arm64GetRangeContent(frame, ARM64_PAGE_SIZE, &content);
+    if (status != OS_EOK) {
+        ERROR("ArchMmuZeroFrame: Arm64GetRangeContent 0x%llx failed: %u", frame, status);
+        return status;
+    }
+
+    if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {
+        ERROR("ArchMmuZeroFrame: 0x%llx is not RAM", frame);
+        return OS_EINVALPARAMS;
+    }
+
+    memset((void*)Arm64RamKernelAddress(frame), 0, ARM64_PAGE_SIZE);
+    if ((flags & MAPPING_NOCACHE) && content == Arm64RangeCachedRam) {
+        CpuDataCacheCleanInvalidate(frame, ARM64_PAGE_SIZE);
+    }
+
+    // Another CPU that sees the new page table entry must see the zeros too.
+    __asm__ volatile("dsb ishst" ::: "memory");
+    return OS_EOK;
 }
 
 /**
@@ -1375,7 +1423,8 @@ ArchMmuUpdatePageAttributes(
  * @param space Memory space to modify.
  * @param address Page-aligned first virtual address to clear.
  * @param count Nonnegative number of entries to clear.
- * @param freed Array with room for count physical addresses for the caller to reclaim.
+ * @param freed Array with room for count physical addresses for the caller to reclaim,
+ *              or NULL when the caller keeps the pages.
  * @param freedCountOut Receives the number of valid addresses written to freed.
  * @param clearedOut Receives the number cleared, including on failure.
  * @return OS_EOK on full completion, or OS_ENOENT for a missing or non-page entry.
@@ -1412,7 +1461,7 @@ ArchMmuClearVirtualPages(
 
         // Reservations have no RAM to return. Persistent backing is owned
         // elsewhere even when this particular virtual mapping is removed.
-        if ((*entry & TABLE_VALID) && !(*entry & PAGE_PERSISTENT)) {
+        if (freed != NULL && (*entry & TABLE_VALID) && !(*entry & PAGE_PERSISTENT)) {
             freed[(*freedCountOut)++] = *entry & TABLE_ADDRESS;
         }
 

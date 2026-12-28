@@ -19,8 +19,34 @@
 #ifndef __VALI_ARM64_INTERRUPTS_H__
 #define __VALI_ARM64_INTERRUPTS_H__
 
+#include <interrupts/types.h>
 #include <os/context.h>
 #include <os/osdefs.h>
+
+/**
+ * @brief Programs the trigger of a GIC line and enables it, or disables it.
+ *
+ * Two callers may use this. The line operations of the GIC use it for every
+ * line that is reserved. The MIP message controller of the Raspberry Pi 5
+ * (boards/rpi/interrupts/mip.c) uses it for its messages. Each of them arrives
+ * as a shared peripheral interrupt (SPI) of its own, and the MIP controller has
+ * to enable that SPI itself, as the message is reserved and not the SPI. Every
+ * other code reserves a line and lets the interrupt core enable it.
+ *
+ * Takes the GIC lock with interrupts disabled, and never blocks. Call it after
+ * ArchInterruptInitialize has set up the GIC.
+ *
+ * @param interrupt Routing of the line. Line is the GIC ID, and AcpiConform
+ *                  gives the trigger: level with INTERRUPT_ACPICONFORM_TRIGGERMODE,
+ *                  else edge.
+ * @param enable    Nonzero to enable delivery, or zero to disable it.
+ * @return OS_EOK, OS_EINVALPARAMS if the ID can't be a device line of this GIC,
+ *         or an error from the GIC driver.
+ */
+__EXTERN oserr_t
+Arm64GicConfigureLine(
+    _In_ const InterruptControllerResource_t* interrupt,
+    _In_ int                                  enable);
 
 /**
  * @brief Prepares the current CPU to receive interrupts from the GIC.
