@@ -60,74 +60,180 @@ __ReserveCloseRecord(
     return OS_EOK;
 }
 
-oserr_t
-EthernetOpen(
-    _InOut_ EthernetDevice_t*            device,
-    _In_    const struct gracht_message* message,
-    _In_    uint64_t                     features)
+// Stop the MAC if it was prepared, release both pools and clear the session. An
+// error leaves the remaining state in place for another attempt.
+static oserr_t
+__ReleaseSession(
+    _InOut_ EthernetDevice_t* device)
 {
-    EthernetSession_t* session = &device->Common->Session;
-    oserr_t            status;
-    size_t             i;
+    oserr_t status;
 
-    // Only features the MAC implements may be enabled. Do not accept and
-    // silently ignore features that change the client's expected behavior.
-    if (features & ~device->Common->Info.supported_features) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    if (session->Active && (session->Owner != message->client ||
-        session->Principal != message->security.principal)) {
-        return OS_EBUSY;
-    }
-
-    // A repeated open of the live session must ask for the same features. A
-    // changed request is not a retry, and the session keeps its features.
-    if (session->Active && session->Features != features) {
-        return OS_EINVALPARAMS;
-    }
-
-    if (!session->Active && g_nextSession == UINT64_MAX) {
-        return OS_EOVERFLOW;
-    }
-
-    if (!session->Active) {
-        // OPEN has no operation key. Reusing an already closed endpoint would
-        // make a delayed old OPEN indistinguishable from a new one. Require a
-        // fresh client endpoint and keep closed-session records for retries.
-        for (i = 0; i < device->Common->ClosedCount; ++i) {
-            if (device->Common->Closed[i].Owner == message->client) {
-                return OS_ENOENT;
-            }
-        }
-
-        status = __ReserveCloseRecord(device);
+    if (device->Common->QueuesPrepared) {
+        status = EthernetQueuesReset(device);
         if (status != OS_EOK) {
             return status;
         }
     }
 
-    // Register the reply endpoint before exposing a new session. A failed
+    status = EthernetPoolsDetach(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+    memset(&device->Common->Session, 0, sizeof(EthernetSession_t));
+    return OS_EOK;
+}
+
+// Attach the pools and prepare the MAC. The MAC reads the pools and the features
+// of the session while it prepares, so it comes last.
+static oserr_t
+__SetupSession(
+    _InOut_ EthernetDevice_t*                 device,
+    _In_    const struct EthernetOpenRequest* request)
+{
+    EthernetSession_t* session = &device->Common->Session;
+    oserr_t            status;
+
+    session->State = ETHERNET_OPENING;
+    session->Features = request->Features;
+    for (unsigned int i = 0; i < ETHERNET_POOLS; ++i) {
+        status = EthernetPoolAttach(device, i, request->Pools[i]);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
+    // EthernetQueuesPrepare logs its own failure. A MAC can also report a fault
+    // and go on, and such a session could never run.
+    status = EthernetQueuesPrepare(device);
+    return status == OS_EOK ? session->Fault : status;
+}
+
+// Check what the client asks for. Do not accept and silently ignore a value that
+// changes the client's expected behavior.
+static oserr_t
+__ValidateOpenRequest(
+    _In_ const EthernetDevice_t*           device,
+    _In_ const struct EthernetOpenRequest* request)
+{
+    // Only features the MAC implements may be enabled.
+    if (request->Features & ~device->Common->Info.supported_features) {
+        return OS_ENOTSUPPORTED;
+    }
+
+    // Pool layouts and queued frames use a fixed 1500-byte MTU. Only directed
+    // unicast and broadcast reception are implemented by the MAC filter.
+    if (request->Mtu != ETHERNET_MTU ||
+        request->Filter != (CTT_NETADAPTER_RX_FILTER_UNICAST | CTT_NETADAPTER_RX_FILTER_BROADCAST)) {
+        return OS_ENOTSUPPORTED;
+    }
+    return OS_EOK;
+}
+
+// Answer an open while a client has a session. The client that has it gets it
+// again when it asks for the same as before. A changed request is not a retry, and
+// the session stays as it is.
+static oserr_t
+__RepeatOpen(
+    _In_ const EthernetDevice_t*           device,
+    _In_ const struct gracht_message*      message,
+    _In_ const struct EthernetOpenRequest* request)
+{
+    const EthernetSession_t* session = &device->Common->Session;
+
+    if (session->Owner != message->client || session->Principal != message->security.principal) {
+        return OS_EBUSY;
+    }
+    if (session->Features != request->Features) {
+        return OS_EINVALPARAMS;
+    }
+    for (unsigned int i = 0; i < ETHERNET_POOLS; ++i) {
+        if (!EthernetPoolMatches(device, i, request->Pools[i])) {
+            return OS_EINVALPARAMS;
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+EthernetOpen(
+    _InOut_ EthernetDevice_t*                 device,
+    _In_    const struct gracht_message*      message,
+    _In_    const struct EthernetOpenRequest* request)
+{
+    EthernetSession_t* session = &device->Common->Session;
+    oserr_t            status;
+    oserr_t            releaseStatus;
+
+    status = __ValidateOpenRequest(device, request);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (session->State != ETHERNET_CLOSED && session->State != ETHERNET_OPENING) {
+        return __RepeatOpen(device, message, request);
+    }
+
+    if (g_nextSession == UINT64_MAX) {
+        return OS_EOVERFLOW;
+    }
+
+    // OPEN has no operation key. Reusing an already closed endpoint would
+    // make a delayed old OPEN indistinguishable from a new one. Require a
+    // fresh client endpoint and keep closed-session records for retries.
+    for (size_t i = 0; i < device->Common->ClosedCount; ++i) {
+        if (device->Common->Closed[i].Owner == message->client) {
+            return OS_ENOENT;
+        }
+    }
+
+    // An earlier open failed and could not release what it had set up. That has to
+    // go before the pools can be used again.
+    if (session->State == ETHERNET_OPENING) {
+        status = __ReleaseSession(device);
+        if (status != OS_EOK) {
+            WARNING("EthernetOpen: device %u still has the pools of a failed open (%u)",
+                device->Common->DeviceId, status);
+            return status;
+        }
+    }
+
+    status = __ReserveCloseRecord(device);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // Register the reply endpoint before setting up a session. A failed
     // registration must not consume a session ID or change the link snapshot.
     if (gracht_server_register_client(message)) {
         ERROR("EthernetOpen: device %u client registration failed", device->Common->DeviceId);
         return OS_EOOM;
     }
 
-    if (!session->Active) {
-        // Link sequence one is the initial snapshot for this session.
-        // The server handle distinguishes IDs from a previous module run.
-        device->Common->Link.sequence = 1;
-        session->Active = true;
-        session->Owner = message->client;
-        session->Principal = message->security.principal;
-        session->Identity = (struct ctt_netadapter_session) {
-            g_nextSession++,
-            EthernetGeneration()
-        };
-        session->State = ETHERNET_OPENED;
-        session->Features = features;
+    status = __SetupSession(device, request);
+    if (status != OS_EOK) {
+        // The client gets no session, so it can never close this one. No packet was
+        // accepted, so the device has no access to the pools. If the release fails,
+        // the state stays ETHERNET_OPENING, and the saved fault keeps the MAC from
+        // being polled.
+        releaseStatus = __ReleaseSession(device);
+        if (releaseStatus != OS_EOK) {
+            session->Fault = status;
+            WARNING("EthernetOpen: device %u failed to open (%u), and the release is deferred (%u)",
+                device->Common->DeviceId, status, releaseStatus);
+        }
+        return status;
     }
+
+    // Link sequence one is the initial snapshot for this session.
+    // The server handle distinguishes IDs from a previous module run.
+    device->Common->Link.sequence = 1;
+    session->Owner = message->client;
+    session->Principal = message->security.principal;
+    session->Identity = (struct ctt_netadapter_session) {
+        g_nextSession++,
+        EthernetGeneration()
+    };
+    session->State = ETHERNET_PREPARED;
     return OS_EOK;
 }
 
@@ -136,134 +242,27 @@ EthernetFeatureEnabled(
     _In_ const EthernetDevice_t* device,
     _In_ uint64_t                feature)
 {
-    return device->Common->Session.Active && (device->Common->Session.Features & feature) == feature;
-}
-
-bool
-EthernetIsIdle(
-    _In_ const EthernetDevice_t* device)
-{
-    const EthernetSession_t* session = &device->Common->Session;
-
-    // Pool changes require no outstanding packets and all completions acknowledged.
-    return (session->State == ETHERNET_OPENED || session->State == ETHERNET_STOPPED) &&
-           !session->Outstanding[0] && !session->Outstanding[1] &&
-           session->Progress.highest_completion_sequence ==
-                   session->Progress.retired_completion_sequence;
-}
-
-oserr_t
-EthernetConfigure(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint32_t          mtu,
-    _In_    uint32_t          filter)
-{
-    if (!EthernetIsIdle(device)) {
-        return OS_EBUSY;
-    }
-
-    // Pool layouts and queued frames use a fixed 1500-byte MTU. Only directed
-    // unicast and broadcast reception are implemented by the MAC filter.
-    if (mtu != ETHERNET_MTU ||
-        filter != (CTT_NETADAPTER_RX_FILTER_UNICAST | CTT_NETADAPTER_RX_FILTER_BROADCAST)) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    device->Common->Session.Configured = true;
-    return OS_EOK;
-}
-
-static bool
-__CanPrepare(
-    _In_ const EthernetDevice_t* device)
-{
-    const EthernetSession_t* session = &device->Common->Session;
-
-    if (!EthernetIsIdle(device) || !session->Configured || session->Faulted) {
-        return false;
-    }
-    return session->Progress.retired_batch_id == session->Progress.consumed_batch_id;
-}
-
-oserr_t
-EthernetPrepare(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint64_t          run)
-{
-    EthernetSession_t* session = &device->Common->Session;
-    unsigned           directions = 0;
-    oserr_t            status;
-
-    // Repeated prepare for the current run returns the existing result.
-    // A new run requires all earlier batches and completions acknowledged.
-    if (run && run == session->Run &&
-        (session->State == ETHERNET_PREPARED || session->State == ETHERNET_RUNNING)) {
-        return OS_EOK;
-    }
-
-    if (!run || session->Run == UINT64_MAX || run != session->Run + 1) {
-        return OS_ENOENT;
-    }
-
-    if (!__CanPrepare(device)) {
-        return OS_EBUSY;
-    }
-
-    for (uint32_t i = 0; i < session->PoolCount; ++i) {
-        if (session->Pools[i].Mapped) {
-            directions |= session->Pools[i].Description.direction;
-        }
-    }
-    
-    // Require one mapped pool in each direction before creating queues.
-    status = directions == (CTT_NETADAPTER_DIRECTION_RX | CTT_NETADAPTER_DIRECTION_TX)
-                 ? EthernetQueuesPrepare(device)
-                 : OS_EINVALPARAMS;
-    if (status == OS_EOK) {
-        session->Run = run;
-        session->State = ETHERNET_PREPARED;
-    } else if (device->Common->QueuesPrepared) {
-        EthernetFault(device, status);
-    }
-    return status;
-}
-
-static bool
-__CanStart(
-    _In_ const EthernetDevice_t* device,
-    _In_ uint64_t                fence)
-{
-    const EthernetSession_t* session = &device->Common->Session;
-
-    if (session->State != ETHERNET_PREPARED || session->Faulted) {
-        return false;
-    }
-
-    // The start fence must include every posted RX batch. Outstanding[1]
-    // counts RX slots against the minimum supplied by the MAC at registration.
-    return fence == session->Progress.consumed_batch_id &&
-           session->Outstanding[1] >= device->Common->Info.min_rx_slots;
+    // The features are cleared with the session, so none is enabled without one.
+    return (device->Common->Session.Features & feature) == feature;
 }
 
 oserr_t
 EthernetStart(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint64_t          run,
-    _In_    uint64_t          fence)
+    _InOut_ EthernetDevice_t* device)
 {
     EthernetSession_t* session = &device->Common->Session;
     uint64_t           before;
     oserr_t            status;
 
-    if (!run || run != session->Run) {
-        return OS_ENOENT;
-    }
-
+    // The client repeats the request when the reply is lost.
     if (session->State == ETHERNET_RUNNING) {
-        return fence == session->StartFence ? OS_EOK : OS_EINVALPARAMS;
+        return OS_EOK;
     }
 
-    if (!__CanStart(device, fence)) {
+    // Count the posted RX slots against the minimum that the MAC supplied at
+    // registration.
+    if (session->State != ETHERNET_PREPARED || session->Fault != OS_EOK ||
+        session->Outstanding[ETHERNET_RX] < device->Common->Info.min_rx_slots) {
         return OS_EBUSY;
     }
 
@@ -272,64 +271,12 @@ EthernetStart(
     before = session->Progress.highest_completion_sequence;
     status = device->Operations->Start(device);
     if (status == OS_EOK) {
-        session->StartFence = fence;
         session->State = ETHERNET_RUNNING;
     } else {
         EthernetFault(device, status);
     }
     EthernetPushCompletions(device, before);
     return status;
-}
-
-// The stop fence must match the last consumed batch. Stop accepting packets,
-// reset the queues and save the last completion sequence. The caller can retry
-// with the same fence if the response is lost.
-oserr_t
-EthernetStop(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint64_t          run,
-    _In_    uint64_t          fence)
-{
-    EthernetSession_t* session = &device->Common->Session;
-    uint64_t           before;
-    oserr_t            status;
-
-    if (!run || run != session->Run) {
-        return OS_ENOENT;
-    }
-
-    if (session->State == ETHERNET_STOPPED) {
-        return fence == session->StopFence ? OS_EOK : OS_EINVALPARAMS;
-    }
-
-    if (session->State == ETHERNET_STOPPING) {
-        if (fence != session->StopFence) {
-            return OS_EINVALPARAMS;
-        }
-    } else {
-        if ((session->State != ETHERNET_RUNNING && session->State != ETHERNET_PREPARED) ||
-            fence != session->Progress.consumed_batch_id) {
-            return OS_EBUSY;
-        }
-        session->StopFence = fence;
-        session->State = ETHERNET_STOPPING;
-    }
-
-    // Reset may complete pending packets. Save the current sequence so we can
-    // send those new completions to the client afterwards.
-    before = session->Progress.highest_completion_sequence;
-    status = EthernetQueuesReset(device);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    session->Counters.resets++;
-    session->StopBarrier = session->Progress.highest_completion_sequence;
-    session->State = ETHERNET_STOPPED;
-    session->Faulted = false;
-
-    EthernetPushCompletions(device, before);
-    return OS_EOK;
 }
 
 // Stop device access and release the session's mapped pools. Save its identity
@@ -339,29 +286,23 @@ oserr_t
 EthernetClose(
     _InOut_ EthernetDevice_t* device)
 {
-    EthernetSession_t* session = &device->Common->Session;
-    oserr_t            status;
+    EthernetSession_t*      session = &device->Common->Session;
+    EthernetClosedSession_t closed = {
+        session->Identity,
+        session->Owner,
+        session->Principal
+    };
+    oserr_t                 status;
 
     session->State = ETHERNET_STOPPING;
-    status = EthernetQueuesReset(device);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    status = EthernetPoolsDetach(device);
+    status = __ReleaseSession(device);
     if (status != OS_EOK) {
         return status;
     }
 
     // Open reserved this record before admitting the session. Closing must not
     // allocate after the hardware and pools have already been released.
-    device->Common->Closed[device->Common->ClosedCount++] =
-        (EthernetClosedSession_t) {
-        session->Identity,
-        session->Owner, session->Principal
-    };
-
-    memset(session, 0, sizeof(EthernetSession_t));
+    device->Common->Closed[device->Common->ClosedCount++] = closed;
     return OS_EOK;
 }
 
@@ -390,16 +331,20 @@ EthernetFault(
     _InOut_ EthernetDevice_t* device,
     _In_    oserr_t           status)
 {
-    if (!device->Common->Session.Active || device->Common->Session.Faulted) {
+    if (device->Common->Session.State == ETHERNET_CLOSED || device->Common->Session.Fault != OS_EOK) {
         return;
     }
 
-    device->Common->Session.Faulted = true;
+    device->Common->Session.Fault = status;
     WARNING("EthernetFault: device %u failed (%u)", device->Common->DeviceId, status);
 
-    // Block new packets even if the notification cannot reach the client.
-    // Stop or close must still confirm that DMA has finished before cleanup.
-    EthernetSendFault(device, status);
+    // Block new packets even if the notification cannot reach the client. The
+    // next drain_end repeats the saved status.
+    // Close must still confirm that DMA has finished before cleanup. A session that
+    // opens has no client yet. Its open fails with the status.
+    if (device->Common->Session.State != ETHERNET_OPENING) {
+        EthernetSendFault(device, status);
+    }
 }
 
 oserr_t
@@ -532,7 +477,7 @@ __Complete(
         }
     }
 
-    direction = slot->Pool->Description.direction;
+    direction = slot->Pool->Direction;
     if (status == OS_EOK && direction == CTT_NETADAPTER_DIRECTION_RX && checksum != NULL &&
         (session->Features & CTT_NETADAPTER_FEATURE_RX_CHECKSUM)) {
         flags = checksum->Flags & (CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED |
@@ -561,7 +506,7 @@ __Complete(
         };
 
     slot->Owned = false;
-    session->Outstanding[direction == CTT_NETADAPTER_DIRECTION_TX ? 0 : 1]--;
+    session->Outstanding[direction == CTT_NETADAPTER_DIRECTION_TX ? ETHERNET_TX : ETHERNET_RX]--;
     if (status == OS_EOK) {
         if (direction == CTT_NETADAPTER_DIRECTION_TX) {
             session->Counters.tx_packets++;
@@ -606,8 +551,7 @@ __SamePacket(
     _In_ const struct ctt_netadapter_packet* left,
     _In_ const struct ctt_netadapter_packet* right)
 {
-    if (left->id.queue_id != right->id.queue_id || left->id.pool_id != right->id.pool_id ||
-        left->id.slot_id != right->id.slot_id) {
+    if (left->id.queue_id != right->id.queue_id || left->id.slot_id != right->id.slot_id) {
         return false;
     }
     if (left->id.submission_sequence != right->id.submission_sequence ||
@@ -618,8 +562,8 @@ __SamePacket(
            left->checksum_offset == right->checksum_offset;
 }
 
-// Find the packet slot in a mapped pool with the requested direction.
-// Check the pool and slot identifiers before using them as array indices.
+// Find the packet slot in the pool of the requested direction. Check the slot
+// identifier before using it as an array index.
 static oserr_t
 __FindPacketSlot(
     _In_  EthernetSession_t*                  session,
@@ -628,18 +572,10 @@ __FindPacketSlot(
     _Out_ EthernetPool_t**                    poolOut,
     _Out_ EthernetSlot_t**                    slotOut)
 {
-    EthernetPool_t* pool;
+    EthernetPool_t* pool = &session->Pools[direction == CTT_NETADAPTER_DIRECTION_TX ? ETHERNET_TX : ETHERNET_RX];
 
-    if (!packet->id.pool_id || packet->id.pool_id > session->PoolCount) {
-        return OS_EINVALPARAMS;
-    }
-
-    pool = &session->Pools[packet->id.pool_id - 1];
-    if (!pool->Mapped || pool->Description.direction != direction) {
-        return OS_EINVALPARAMS;
-    }
-    // This adapter exposes queue 0 only. Pool IDs start at one, slot IDs at zero.
-    if (packet->id.queue_id || packet->id.slot_id >= pool->Description.slot_count) {
+    // There is one queue for each direction, queue 0. Slot IDs start at zero.
+    if (!pool->Mapped || packet->id.queue_id || packet->id.slot_id >= pool->Description.slot_count) {
         return OS_EINVALPARAMS;
     }
 
@@ -773,7 +709,7 @@ __AdmitPacket(
     if (!__PacketSizeValid(device, pool, direction, packet)) {
         return OS_EINVALPARAMS;
     }
-    if (session->Faulted) {
+    if (session->Fault != OS_EOK) {
         return OS_EDEVFAULT;
     }
 
@@ -782,9 +718,9 @@ __AdmitPacket(
         return OS_ENOTCONNECTED;
     }
 
-    index = direction == CTT_NETADAPTER_DIRECTION_TX ? 0 : 1;
-    outstanding = session->Outstanding[0] + session->Outstanding[1];
-    
+    index = direction == CTT_NETADAPTER_DIRECTION_TX ? ETHERNET_TX : ETHERNET_RX;
+    outstanding = session->Outstanding[ETHERNET_TX] + session->Outstanding[ETHERNET_RX];
+
     // Pending packets also need journal entries when they finish. Count both
     // directions so a full RX queue cannot consume space promised to TX.
     if (session->Outstanding[index] == ETHERNET_SLOTS ||
@@ -807,7 +743,7 @@ __AdmitPacket(
     status = EthernetQueuePacket(device, slot);
     if (status == OS_EINPROGRESS) {
         // Hardware may already have seen this packet. Report it as accepted
-        // and require stop recovery to produce its final completion safely.
+        // and require a close to end its use safely.
         EthernetFault(device, status);
         return OS_EOK;
     }
@@ -815,7 +751,7 @@ __AdmitPacket(
         // Other submit errors guarantee that the MAC did not queue the packet.
         slot->Owned = false;
         session->Outstanding[index]--;
-        if (status == OS_EBUSY && index == 0) {
+        if (status == OS_EBUSY && index == ETHERNET_TX) {
             session->Counters.tx_queue_full++;
         }
     }
@@ -828,7 +764,6 @@ static oserr_t
 __ValidateBatch(
     _In_  EthernetSession_t*                  session,
     _In_  EthernetBatch_t*                    batch,
-    _In_  uint64_t                            run,
     _In_  uint64_t                            batchId,
     _In_  const struct ctt_netadapter_packet* packets,
     _In_  uint32_t                            count,
@@ -838,10 +773,7 @@ __ValidateBatch(
     // reset fresh every time
     *fresh = false;
 
-    if (!run || run != session->Run || !batchId) {
-        return OS_ENOENT;
-    }
-    if (batchId <= session->Progress.retired_batch_id) {
+    if (!batchId || batchId <= session->Progress.retired_batch_id) {
         return OS_ENOENT;
     }
     if (!count || count > ETHERNET_BATCH) {
@@ -849,12 +781,9 @@ __ValidateBatch(
     }
 
     if (batchId <= session->Progress.consumed_batch_id) {
-        // Check the saved payload before current run state. A retry must still
-        // succeed after stop and must never queue the same packet again.
-        if (batch->Id != batchId || batch->Run != run) {
-            return OS_EPROTOCOL;
-        }
-        if (batch->Direction != direction || batch->Count != count) {
+        // Check the saved payload before the session state. A retry must never queue
+        // the same packet again.
+        if (batch->Id != batchId || batch->Direction != direction || batch->Count != count) {
             return OS_EPROTOCOL;
         }
 
@@ -892,7 +821,6 @@ static void
 __AdmitBatch(
     _InOut_ EthernetDevice_t*                   device,
     _InOut_ EthernetBatch_t*                    batch,
-    _In_    uint64_t                            run,
     _In_    uint64_t                            batchId,
     _In_    const struct ctt_netadapter_packet* packets,
     _In_    uint32_t                            count,
@@ -902,7 +830,6 @@ __AdmitBatch(
 
     *batch = (EthernetBatch_t) {
         .Id = batchId,
-        .Run = run,
         .Direction = direction,
         .Count = count
     };
@@ -930,7 +857,6 @@ __AdmitBatch(
 oserr_t
 EthernetAdmitBatch(
     _InOut_ EthernetDevice_t*                      device,
-    _In_    uint64_t                               run,
     _In_    uint64_t                               batchId,
     _In_    const struct ctt_netadapter_ack*        ack,
     _In_    const struct ctt_netadapter_packet*     packets,
@@ -957,7 +883,6 @@ EthernetAdmitBatch(
     status = __ValidateBatch(
         session,
         batch,
-        run,
         batchId,
         packets,
         count,
@@ -966,7 +891,7 @@ EthernetAdmitBatch(
     );
 
     if (fresh) {
-        __AdmitBatch(device, batch, run, batchId, packets, count, direction);
+        __AdmitBatch(device, batch, batchId, packets, count, direction);
     }
 
     if (status == OS_EOK) {

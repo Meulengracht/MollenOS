@@ -1,39 +1,25 @@
-# Virtio network driver architecture
+# Virtio network driver
 
-`virtio-net` implements ABI 3 of the `ctt_netadapter` contract for one Ethernet
-port per PCI device. netd supplies shared packet pools and ordered batches. The
-driver maps those slots for DMA, submits descriptor chains to Virtio RX/TX
-queues, and reports admission, completion and retirement progress back to netd.
+`virtio-net` drives modern Virtio network cards on PCI. Each card is one Ethernet
+port for netd. This directory has only the part that knows the card: PCI setup, the
+two packet queues, the Virtio header and the interrupt.
 
-These documents describe the current source, including its reset and cleanup
-behavior. They complement the [netd architecture documents](../../../../services/netd/docs/README.md).
-The connection is at the Ethernet frame interface; Internet socket integration
-in netd remains unfinished.
+The common Ethernet code in [modules/eth/common](../../../eth/common) does the rest.
+It has the `ctt_netadapter` protocol, the client session, the packet pools with
+their DMA mappings, and the saved results. The e1000e, GENET, RP1 GEM and USB CDC
+drivers use the same code. It calls this driver through the callbacks of
+`struct EthernetOperations`, with the adapter lock held.
 
 | Document | Contents |
 | --- | --- |
-| [Architecture](architecture.md) | Device setup, execution contexts, memory layout, hardware queues and limits. |
-| [Contract implementation](contract.md) | RPC-to-function mapping, session identities, pool validation, replay and completion accounting. |
-| [Flows between netd and Virtio](flows.md) | Discovery, startup, TX, RX, link changes, ACKs and completion recovery. |
-| [Recovery and lifecycle](recovery-and-lifecycle.md) | Stop/restart, close, DMA failures, removal, diagnostics and test coverage. |
+| [Architecture](architecture.md) | Files, callbacks, features, interrupt, the layout of a slot, queues and limits. |
+| [Flows](flows.md) | Start of a session, sending, receiving, notifications and link changes. |
+| [Recovery and lifecycle](recovery-and-lifecycle.md) | Creation, queue states, stop, failures, teardown and tests. |
 
-## Source map
+What both sides of the protocol have to do is described in these places:
 
-| Source | Responsibility |
-| --- | --- |
-| [main.c](../main.c) | Module protocols, device registry, module lock, fast interrupt entry and deferred event dispatch. |
-| [device.c](../device.c) | Capabilities, PCI setup, coherent MAC/link reads, private metadata allocation and device destruction. |
-| [interrupt.c](../interrupt.c) | Interrupt/event registration and teardown. |
-| [requests.c](../requests.c) | Generated adapter RPC entry points, open/run lifecycle and recovery enumeration. |
-| [session.c](../session.c) | Batch validation/replay, packet admission, completion journal, ACKs, stop and close. |
-| [pools.c](../pools.c) | SHM attachment, alias checks, per-slot DMA mappings and pool cleanup. |
-| [queue.c](../queue.c) | Queue setup/reset, descriptor construction, DMA handoff, RX filtering and polling. |
-| [virtio-net.h](../virtio-net.h) | Device/session structures, constants and internal interfaces. |
-| [Shared PCI transport](../../common/pci.c) | Modern PCI capabilities, DMA context, feature negotiation and device status. |
-| [Shared split queue](../../common/queue.c) | Descriptor allocation, available/used rings, publication and queue teardown. |
-| [netadapter.gr](../../../../protocols/contracts/netadapter.gr) | Wire contract and required retry semantics. |
-| [CMakeLists.txt](../CMakeLists.txt), [virtio-net.yaml](../virtio-net.yaml) | Build sources, generated bindings, capabilities and PCI device matching. |
-
-Keep wire guarantees separate from transport and hardware completion. An RPC
-send is not packet admission, admission is not completion, and a fault does not
-establish that DMA has stopped.
+- [netadapter.gr](../../../../protocols/contracts/netadapter.gr): the messages, and the
+  rules for retries.
+- [netadapter-private.h](../../../eth/common/netadapter-private.h): sessions, pool
+  checks, batch replay, admission and acknowledgements in the common code.
+- [Adapters in netd](../../../../services/netd/docs/adapters.md): the client side.

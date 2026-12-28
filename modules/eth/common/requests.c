@@ -23,8 +23,10 @@
 
 // Every handler serializes session changes with hardware polling. Reply failure
 // must not undo a completed operation: clients recover with the protocol's retry
-// keys or progress queries. Keep send failures at trace level since a disconnected
-// client can cause repeated timeouts while the adapter remains healthy.
+// keys or progress queries. No send waits for the client. An event without room
+// goes into a queue of the runtime, so a send only fails when the client is gone
+// or the queue cannot take more. Such failures are logged at trace level, as a
+// client that is gone makes every send fail while the adapter is healthy.
 
 void
 ctt_netadapter_get_info_invocation(
@@ -53,8 +55,21 @@ ctt_netadapter_open_invocation(
     _In_ struct gracht_message* message,
     _In_ uuid_t                 deviceId,
     _In_ uint32_t               port,
-    _In_ uint64_t               features)
+    _In_ uint64_t               features,
+    _In_ uint32_t               mtu,
+    _In_ uint32_t               filter,
+    _In_ const struct ctt_netadapter_pool* transmitPool,
+    _In_ const struct ctt_netadapter_pool* receivePool)
 {
+    struct EthernetOpenRequest    request = {
+        .Features = features,
+        .Mtu = mtu,
+        .Filter = filter,
+        .Pools = {
+            [ETHERNET_TX] = transmitPool,
+            [ETHERNET_RX] = receivePool
+        }
+    };
     struct ctt_netadapter_session identity = { 0 };
     struct ctt_netadapter_link    link = { 0 };
     uint64_t                      enabled = 0;
@@ -68,7 +83,7 @@ ctt_netadapter_open_invocation(
     } else if (!ServiceIsAuthenticatedCaller(&message->security)) {
         status = OS_EPERMISSIONS;
     } else {
-        status = EthernetOpen(device, message, features);
+        status = EthernetOpen(device, message, &request);
     }
 
     if (status == OS_EOK) {
@@ -79,91 +94,6 @@ ctt_netadapter_open_invocation(
 
     if (ctt_netadapter_open_response(message, status, &identity, enabled, &link)) {
         TRACE("ctt_netadapter_open_response: send failed");
-    }
-    EthernetUnlock();
-}
-
-void
-ctt_netadapter_register_pool_invocation(
-    _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint64_t                             key,
-    _In_ const struct ctt_netadapter_pool*    pool)
-{
-    EthernetDevice_t* device;
-    uint32_t          id = 0;
-    oserr_t           status = OS_ENOENT;
-
-    EthernetLock();
-    device = EthernetFindSession(message, identity);
-    if (device != NULL) {
-        status = EthernetPoolRegister(device, key, pool, &id);
-    }
-    if (ctt_netadapter_register_pool_response(message, status, id)) {
-        TRACE("ctt_netadapter_register_pool_response: send failed");
-    }
-    EthernetUnlock();
-}
-
-void
-ctt_netadapter_unregister_pool_invocation(
-    _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint32_t                             id)
-{
-    EthernetDevice_t* device;
-
-    EthernetLock();
-    device = EthernetFindSession(message, identity);
-    if (ctt_netadapter_unregister_pool_response(
-        message,
-        device ? EthernetPoolUnregister(device, id) : OS_ENOENT
-    )) {
-        TRACE("ctt_netadapter_unregister_pool_response: send failed");
-    }
-    EthernetUnlock();
-}
-
-void
-ctt_netadapter_configure_invocation(
-    _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint32_t                             mtu,
-    _In_ uint32_t                             filter)
-{
-    EthernetDevice_t* device;
-    oserr_t           status;
-
-    EthernetLock();
-    device = EthernetFindSession(message, identity);
-    status = device ? EthernetConfigure(device, mtu, filter) : OS_ENOENT;
-    if (ctt_netadapter_configure_response(message, status)) {
-        TRACE("ctt_netadapter_configure_response: send failed");
-    }
-    EthernetUnlock();
-}
-
-void
-ctt_netadapter_get_link_invocation(
-    _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity)
-{
-    struct ctt_netadapter_link empty = { 0 };
-    EthernetDevice_t*          device;
-    oserr_t                    status;
-
-    EthernetLock();
-    device = EthernetFindSession(message, identity);
-
-    // Re-read on query as well as IRQ: a lost config notification must not leave
-    // the client with stale carrier state indefinitely.
-    status = device ? EthernetReadConfiguration(device) : OS_ENOENT;
-    if (ctt_netadapter_get_link_response(
-        message,
-        status,
-        device ? &device->Common->Link : &empty
-    )) {
-        TRACE("ctt_netadapter_get_link_response: send failed");
     }
     EthernetUnlock();
 }
@@ -189,10 +119,9 @@ ctt_netadapter_get_counters_invocation(
 }
 
 void
-ctt_netadapter_prepare_run_invocation(
+ctt_netadapter_start_invocation(
     _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint64_t                             run)
+    _In_ const struct ctt_netadapter_session* identity)
 {
     EthernetDevice_t* device;
     oserr_t           status = OS_ENOENT;
@@ -200,56 +129,10 @@ ctt_netadapter_prepare_run_invocation(
     EthernetLock();
     device = EthernetFindSession(message, identity);
     if (device != NULL) {
-        status = EthernetPrepare(device, run);
+        status = EthernetStart(device);
     }
-    if (ctt_netadapter_prepare_run_response(message, status)) {
-        TRACE("ctt_netadapter_prepare_run_response: send failed");
-    }
-    EthernetUnlock();
-}
-
-void
-ctt_netadapter_start_run_invocation(
-    _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint64_t                             run,
-    _In_ uint64_t                             fence)
-{
-    EthernetDevice_t* device;
-    oserr_t           status = OS_ENOENT;
-
-    EthernetLock();
-    device = EthernetFindSession(message, identity);
-    if (device != NULL) {
-        status = EthernetStart(device, run, fence);
-    }
-    if (ctt_netadapter_start_run_response(message, status)) {
-        TRACE("ctt_netadapter_start_run_response: send failed");
-    }
-    EthernetUnlock();
-}
-
-void
-ctt_netadapter_stop_run_invocation(
-    _In_ struct gracht_message*               message,
-    _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint64_t                             run,
-    _In_ uint64_t                             fence)
-{
-    EthernetDevice_t* device;
-    oserr_t            status = OS_ENOENT;
-
-    EthernetLock();
-    device = EthernetFindSession(message, identity);
-    if (device != NULL) {
-        status = EthernetStop(device, run, fence);
-    }
-    if (ctt_netadapter_stop_run_response(
-        message,
-        status,
-        status == OS_EOK ? device->Common->Session.StopBarrier : 0
-    )) {
-        TRACE("ctt_netadapter_stop_run_response: send failed");
+    if (ctt_netadapter_start_response(message, status)) {
+        TRACE("ctt_netadapter_start_response: send failed");
     }
     EthernetUnlock();
 }
@@ -279,7 +162,6 @@ ctt_netadapter_close_invocation(
 void
 EthernetSubmit(
     _InOut_ EthernetDevice_t*                   device,
-    _In_    uint64_t                            run,
     _In_    uint64_t                            batchId,
     _In_    const struct ctt_netadapter_ack*    ack,
     _In_    const struct ctt_netadapter_packet* packets,
@@ -292,7 +174,6 @@ EthernetSubmit(
 
     status = EthernetAdmitBatch(
         device,
-        run,
         batchId,
         ack,
         packets,
@@ -307,7 +188,6 @@ EthernetSubmit(
         EthernetServer(),
         session->Owner,
         &session->Identity,
-        run,
         batchId,
         status,
         admissions,
@@ -322,7 +202,6 @@ void
 ctt_netadapter_post_rx_batch_invocation(
     _In_ struct gracht_message*               message,
     _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint64_t                             run,
     _In_ uint64_t                             batch,
     _In_ const struct ctt_netadapter_ack*     ack,
     _In_ const struct ctt_netadapter_packet*  packets,
@@ -335,7 +214,6 @@ ctt_netadapter_post_rx_batch_invocation(
     if (device != NULL) {
         EthernetSubmit(
             device,
-            run,
             batch,
             ack,
             packets,
@@ -352,7 +230,6 @@ void
 ctt_netadapter_submit_tx_batch_invocation(
     _In_ struct gracht_message*               message,
     _In_ const struct ctt_netadapter_session* identity,
-    _In_ uint64_t                             run,
     _In_ uint64_t                             batch,
     _In_ const struct ctt_netadapter_ack*     ack,
     _In_ const struct ctt_netadapter_packet*  packets,
@@ -365,7 +242,6 @@ ctt_netadapter_submit_tx_batch_invocation(
     if (device != NULL) {
         EthernetSubmit(
             device,
-            run,
             batch,
             ack,
             packets,
@@ -440,6 +316,8 @@ ctt_netadapter_drain_invocation(
         }
     }
 
+    // The link and the fault are read here, after the poll of the drain. The client
+    // learns both from this event if the events about them were lost.
     if (ctt_netadapter_event_drain_end_single(
         EthernetServer(),
         session->Owner,
@@ -450,6 +328,8 @@ ctt_netadapter_drain_invocation(
         after + result.Count,
         result.Count,
         result.Highest,
+        &device->Common->Link,
+        session->Fault,
         &session->Progress
     )) {
         TRACE("ctt_netadapter_event_drain_end_single: send failed");

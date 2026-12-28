@@ -17,7 +17,6 @@ include_directories(
 
 set(GENERATED_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/ctt_driver_service_server.c
-    ${CMAKE_BINARY_DIR}/protocols/ctt_netadapter_service_server.c
 )
 set_source_files_properties(${GENERATED_SOURCES} PROPERTIES GENERATED TRUE)
 
@@ -27,10 +26,7 @@ add_module_target(virtio-net ""
     device.c
     interrupt.c
     queue.c
-    pools.c
-    session.c
-    requests.c
 )
-target_link_libraries(virtio-net PRIVATE virtio-common)
+target_link_libraries(virtio-net PRIVATE virtio-common eth-common)
 add_dependencies(virtio-net contract_servers)
 deploy_file_to_initrd(virtio-net "modules" virtio-net.yaml)

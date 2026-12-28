@@ -81,7 +81,11 @@ EthernetFindSession(
         device = element->value;
         session = &device->Common->Session;
 
-        if (!session->Active || session->Owner != message->client ||
+        // Only a client whose open has succeeded has a session.
+        if (session->State == ETHERNET_CLOSED || session->State == ETHERNET_OPENING) {
+            continue;
+        }
+        if (session->Owner != message->client ||
             session->Principal != message->security.principal) {
             continue;
         }
@@ -170,16 +174,12 @@ EthernetRegister(
     device->Common->Header.key = (void*)(uintptr_t)deviceId;
     device->Common->DeviceId = deviceId;
 
-    // Contract version 3: one port (ID 0), one TX/RX queue pair and one
-    // contiguous packet range per submission. The MAC sets the room around
-    // each frame, its alignment and the checksum offloads it implements.
+    // One port with ID 0. The MAC sets the room around each frame, its alignment
+    // and the checksum offloads it implements.
     device->Common->Config = *config;
     device->Common->Info = (struct ctt_netadapter_info) {
         .port_count = 1,
-        .min_version = 3,
-        .max_version = 3,
-        .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
-        .medium = CTT_NETADAPTER_MEDIUM_WIRED,
+        .medium = config->Medium ? config->Medium : CTT_NETADAPTER_MEDIUM_WIRED,
         .min_mtu = ETHERNET_MTU,
         .max_mtu = ETHERNET_MTU,
         .current_mtu = ETHERNET_MTU,
@@ -187,17 +187,10 @@ EthernetRegister(
         .buffer_alignment = alignment,
         .required_headroom = config->Headroom,
         .required_tailroom = config->Tailroom,
-        .max_pools = ETHERNET_POOLS,
         .max_pool_bytes = ETHERNET_POOL_BYTES,
-        // At most one mapped pool per direction, even when old keys use slots.
-        .max_registered_bytes = 2 * ETHERNET_POOL_BYTES,
         .max_slots_per_pool = ETHERNET_SLOTS,
-        .max_queue_pairs = 1,
-        .max_segments = 1,
         .max_batch_size = ETHERNET_BATCH,
         .max_pending_batches = ETHERNET_WINDOW,
-        .max_outstanding_tx = ETHERNET_SLOTS,
-        .max_outstanding_rx = ETHERNET_SLOTS,
         .max_unacked_completions = ETHERNET_JOURNAL,
         .min_rx_slots = config->MinRxSlots,
         .supported_features = config->Features
@@ -287,8 +280,10 @@ EthernetReadConfiguration(
         next.sequence = device->Common->Link.sequence + 1;
         device->Common->Link = next;
 
-        if (device->Common->Session.Active) {
-            // get_link reads the saved snapshot again if this event is lost.
+        // A session that opens gets the link with its reply.
+        if (device->Common->Session.State != ETHERNET_CLOSED &&
+            device->Common->Session.State != ETHERNET_OPENING) {
+            // The next drain_end carries the saved snapshot if this event is lost.
             EthernetSendLink(device);
         }
     }
@@ -334,7 +329,7 @@ EthernetQueuesReset(
     // Stop has confirmed that hardware can no longer access packet storage.
     // Complete each pending slot once, using the journal space reserved at submit.
     device->Common->QueuesPrepared = false;
-    for (uint32_t p = 0; p < device->Common->Session.PoolCount; p++) {
+    for (uint32_t p = 0; p < ETHERNET_POOLS; p++) {
         for (uint32_t s = 0; s < device->Common->Session.Pools[p].Description.slot_count; s++) {
             EthernetComplete(
                 device,
@@ -370,7 +365,7 @@ EthernetPoll(
 {
     uint64_t before = device->Common->Session.Progress.highest_completion_sequence;
 
-    if (!device->Common->QueuesPrepared || device->Common->Session.Faulted) {
+    if (!device->Common->QueuesPrepared || device->Common->Session.Fault != OS_EOK) {
         return;
     }
 

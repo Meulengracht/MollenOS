@@ -620,11 +620,62 @@ VirtioSplitQueueDestroy(
     _In_ VirtioSplitQueue_t* queue);
 
 /**
- * @brief Builds and submits one direct descriptor chain.
+ * @brief Builds one direct descriptor chain and puts it in the available ring,
+ * without a notification.
  *
  * Buffer flags may contain only VIRTIO_SPLIT_DESC_F_WRITE. The function builds
- * NEXT links, and indirect descriptors are not supported yet. Once submitted,
+ * NEXT links, and indirect descriptors are not supported yet. Once published,
  * the chain stays in the queue until completion or reset.
+ *
+ * A device that is running can use the chain at once, but it may also wait for
+ * a notification. Call VirtioSplitQueueNotify() after the last chain of a
+ * batch, and before 65536 chains have been published. Chains may be published
+ * before DRIVER_OK is set. The device leaves them alone until then.
+ *
+ * @param queue The enabled split queue.
+ * @param buffers DMA buffers to place in the descriptor chain.
+ * @param bufferCount Number of buffers. Must be nonzero.
+ * @param context Opaque caller context returned with the completion.
+ * @param headDescriptorOut Optionally receives the descriptor-chain head.
+ * @return OS_EOK when published, OS_EBUSY if descriptors are unavailable, or
+ *         another validation/state error. The chain is not in the queue after
+ *         an error.
+ */
+oserr_t
+VirtioSplitQueuePublish(
+    _In_      VirtioSplitQueue_t*        queue,
+    _In_      const VirtioQueueBuffer_t* buffers,
+    _In_      uint16_t                   bufferCount,
+    _In_Opt_  void*                      context,
+    _Out_Opt_ uint16_t*                  headDescriptorOut);
+
+/**
+ * @brief Notifies the device once about every chain that was published since
+ * the last notification.
+ *
+ * Nothing is written when no chain is new, or when the device has said that it
+ * needs no notification. Must not be called before DRIVER_OK is set, as the
+ * Virtio specification forbids a notification then.
+ *
+ * On failure the device may already be using the chains, so they stay in the
+ * queue. The queue refuses further chains until it is reset. The same chains
+ * are not reported again by a later call.
+ *
+ * @param queue The enabled split queue.
+ * @return OS_EOK when the device knows about all chains, OS_EINVALPARAMS if
+ *         @p queue is NULL, OS_EDEVFAULT if there are new chains but the queue
+ *         was reset or has failed, or the error of the register write.
+ */
+oserr_t
+VirtioSplitQueueNotify(
+    _In_ VirtioSplitQueue_t* queue);
+
+/**
+ * @brief Publishes one direct descriptor chain and notifies the device.
+ *
+ * Does what VirtioSplitQueuePublish() and VirtioSplitQueueNotify() do, under
+ * one hold of the queue lock. The notification also covers chains that were
+ * published before without one.
  *
  * @param queue The enabled split queue.
  * @param buffers DMA buffers to place in the descriptor chain.

@@ -32,16 +32,16 @@
 // do not start on a page boundary.
 #define ETHERNET_POOL_SEGMENTS (2 * ETHERNET_POOL_BYTES / 4096)
 
-// A repeated registration must use the same buffer and layout. Check every
-// field so the key cannot refer to different packet memory on a retry.
-static bool
-__SamePool(
-    _In_ const struct ctt_netadapter_pool* left,
-    _In_ const struct ctt_netadapter_pool* right)
+bool
+EthernetPoolMatches(
+    _In_ const EthernetDevice_t*           device,
+    _In_ unsigned int                      index,
+    _In_ const struct ctt_netadapter_pool* description)
 {
-    return left->direction == right->direction &&
-           __SameSysSHMTransfer(&left->buffer, &right->buffer) &&
-           left->slot_size == right->slot_size && left->slot_count == right->slot_count;
+    const struct ctt_netadapter_pool* current = &device->Common->Session.Pools[index].Description;
+
+    return __SameSysSHMTransfer(&current->buffer, &description->buffer) &&
+           current->slot_size == description->slot_size && current->slot_count == description->slot_count;
 }
 
 // Different shared-memory handles can still refer to the same physical bytes.
@@ -79,11 +79,6 @@ __ValidateDescription(
         return OS_EPERMISSIONS;
     }
 
-    if (description->direction != CTT_NETADAPTER_DIRECTION_TX &&
-        description->direction != CTT_NETADAPTER_DIRECTION_RX) {
-        return OS_EINVALPARAMS;
-    }
-
     if (!description->slot_count || description->slot_count > ETHERNET_SLOTS) {
         return OS_EINVALPARAMS;
     }
@@ -113,7 +108,7 @@ __ValidateGeometry(
     size_t        total = 0;
 
     // Packet slots must use separate physical memory, both within this pool
-    // and across pools already in use.
+    // and across the pool of the other direction.
     if (table->Count <= 0 || table->Count > ETHERNET_POOL_SEGMENTS || table->Entries == NULL) {
         return OS_ENOTSUPPORTED;
     }
@@ -134,8 +129,8 @@ __ValidateGeometry(
         }
 
         // Check the whole buffer. Bytes outside the packet slots must also be
-        // separate from every registered pool's memory.
-        for (uint32_t p = 0; p < device->Common->Session.PoolCount; ++p) {
+        // separate from the memory of the other pool.
+        for (uint32_t p = 0; p < ETHERNET_POOLS; ++p) {
             EthernetPool_t* pool = &device->Common->Session.Pools[p];
             if (!pool->Mapped) {
                 continue;
@@ -157,7 +152,7 @@ __ValidateGeometry(
 
 // Take every slot of the pool back from the MAC's device. The card has
 // stopped, so a range that is still open is ended without keeping received
-// bytes. The slot keeps its sequence history, which outlives the pool.
+// bytes.
 static oserr_t
 __UnmapSlots(
     _InOut_ EthernetPool_t* pool)
@@ -213,7 +208,7 @@ __MapSlots(
     uint32_t                 count;
     oserr_t                  status;
 
-    direction = pool->Description.direction == CTT_NETADAPTER_DIRECTION_RX ? DMAFromDevice : DMAToDevice;
+    direction = pool->Direction == CTT_NETADAPTER_DIRECTION_RX ? DMAFromDevice : DMAToDevice;
     for (uint32_t i = 0; i < pool->Description.slot_count; ++i) {
         EthernetSlot_t* slot = &pool->Slots[i];
 
@@ -271,8 +266,8 @@ __ReleasePool(
     return OS_EOK;
 }
 
-// Prepare mappings before registering the pool. If setup and cleanup both fail,
-// keep the remaining resources in this pool slot for another cleanup attempt.
+// Set up the memory and the mappings of an empty pool. If setup and cleanup both
+// fail, the pool keeps the remaining resources for another cleanup attempt.
 static oserr_t
 __PreparePool(
     _In_    EthernetDevice_t*                 device,
@@ -283,13 +278,6 @@ __PreparePool(
     size_t        capacity;
     oserr_t       status;
     oserr_t       cleanupStatus;
-
-    // A failed registration may have left resources in this slot without
-    // increasing PoolCount. Finish releasing them before reusing the slot.
-    status = __ReleasePool(pool);
-    if (status != OS_EOK) {
-        return status;
-    }
 
     status = __FromSysSHMTransfer(&description->buffer, &transfer);
     if (status != OS_EOK) {
@@ -356,107 +344,45 @@ error:
 }
 
 oserr_t
-EthernetPoolRegister(
+EthernetPoolAttach(
     _InOut_ EthernetDevice_t*                 device,
-    _In_    uint64_t                          key,
-    _In_    const struct ctt_netadapter_pool* description,
-    _Out_   uint32_t*                         idOut)
+    _In_    unsigned int                      index,
+    _In_    const struct ctt_netadapter_pool* description)
 {
-    EthernetSession_t* session = &device->Common->Session;
-    EthernetPool_t*    pool;
-    oserr_t            status;
-
-    *idOut = 0;
-
-    // Allow registration retries only while the pool is mapped and its
-    // description is unchanged.
-    for (uint32_t i = 0; i < session->PoolCount; ++i) {
-        pool = &session->Pools[i];
-        if (pool->Registration == key) {
-            if (!pool->Mapped || !__SamePool(&pool->Description, description)) {
-                return OS_EPROTOCOL;
-            }
-            *idOut = i + 1;
-            return OS_EOK;
-        }
-    }
-
-    // The session must be idle before changing its pools. Pending packets and
-    // completions still refer to slots in the current layout.
-    if (!key || session->PoolCount == ETHERNET_POOLS || !EthernetIsIdle(device)) {
-        return OS_EBUSY;
-    }
+    EthernetSession_t*    session = &device->Common->Session;
+    EthernetPool_t*       pool = &session->Pools[index];
+    const EthernetPool_t* other = &session->Pools[index == ETHERNET_TX ? ETHERNET_RX : ETHERNET_TX];
+    oserr_t               status;
 
     status = __ValidateDescription(description);
     if (status != OS_EOK) {
         return status;
     }
 
-    // Allow one pool per direction. A shared buffer already in use cannot be
-    // registered again under another key.
-    for (uint32_t i = 0; i < session->PoolCount; ++i) {
-        pool = &session->Pools[i];
-        if (!pool->Mapped) {
-            continue;
-        }
-        if (pool->Description.direction == description->direction ||
-            pool->Description.buffer.token.export_id == description->buffer.token.export_id) {
-            return OS_EINVALPARAMS;
-        }
+    // Each direction needs a buffer of its own.
+    if (other->Mapped && other->Description.buffer.token.export_id == description->buffer.token.export_id) {
+        return OS_EINVALPARAMS;
     }
 
-    pool = &session->Pools[session->PoolCount];
+    pool->Direction = index == ETHERNET_TX ? CTT_NETADAPTER_DIRECTION_TX : CTT_NETADAPTER_DIRECTION_RX;
     status = __PreparePool(device, description, pool);
     if (status != OS_EOK) {
         return status;
     }
 
-    pool->Description = *description;
-    pool->Registration = key;
-    pool->Mapped = true;
-
     for (uint32_t i = 0; i < description->slot_count; ++i) {
         pool->Slots[i].Pool = pool;
     }
-
-    // Pool IDs start at one. Never reuse an old ID or registration key within
-    // the session, since delayed packets still carry those identifiers.
-    *idOut = ++session->PoolCount;
+    pool->Mapped = true;
     return OS_EOK;
-}
-
-oserr_t
-EthernetPoolUnregister(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint32_t          id)
-{
-    EthernetPool_t* pool;
-
-    if (!id || id > device->Common->Session.PoolCount) {
-        return OS_EINVALPARAMS;
-    }
-
-    pool = &device->Common->Session.Pools[id - 1];
-    if (!pool->Mapped) {
-        // Retry any resources left after a failed release.
-        return __ReleasePool(pool);
-    }
-
-    // Packets and their completion records must be finished before we release
-    // the memory they refer to.
-    if (!EthernetIsIdle(device)) {
-        return OS_EBUSY;
-    }
-
-    return __ReleasePool(pool);
 }
 
 oserr_t
 EthernetPoolsDetach(
     _InOut_ EthernetDevice_t* device)
 {
-    // Include failed registrations that left resources outside PoolCount.
-    // All mappings and SHM attachments must be released before clearing the session.
+    // Include a pool whose attach failed and left resources behind. All mappings
+    // and SHM attachments must be released before clearing the session.
     for (uint32_t i = 0; i < ETHERNET_POOLS; i++) {
         oserr_t status = __ReleasePool(&device->Common->Session.Pools[i]);
         if (status != OS_EOK) {
@@ -495,29 +421,20 @@ EthernetPoolMemory(
     _In_  bool                       receive,
     _Out_ struct EthernetPoolMemory* memoryOut)
 {
-    const EthernetSession_t*      session = &device->Common->Session;
-    enum ctt_netadapter_direction direction =
-        receive ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX;
+    const EthernetPool_t* pool = &device->Common->Session.Pools[receive ? ETHERNET_RX : ETHERNET_TX];
 
     *memoryOut = (struct EthernetPoolMemory) { 0 };
-
-    // Registration allows one mapped pool per direction, so the first match
-    // is the only one. Unregistered pools keep their entry and are skipped.
-    for (uint32_t i = 0; i < session->PoolCount; i++) {
-        const EthernetPool_t* pool = &session->Pools[i];
-        if (!pool->Mapped || pool->Description.direction != direction) {
-            continue;
-        }
-
-        *memoryOut = (struct EthernetPoolMemory) {
-            .Handle = pool->Memory.ID,
-            .Offset = pool->BufferOffset,
-            .SlotSize = pool->Description.slot_size,
-            .SlotCount = pool->Description.slot_count
-        };
-        return OS_EOK;
+    if (!pool->Mapped) {
+        return OS_ENOENT;
     }
-    return OS_ENOENT;
+
+    *memoryOut = (struct EthernetPoolMemory) {
+        .Handle = pool->Memory.ID,
+        .Offset = pool->BufferOffset,
+        .SlotSize = pool->Description.slot_size,
+        .SlotCount = pool->Description.slot_count
+    };
+    return OS_EOK;
 }
 
 uint32_t
@@ -531,7 +448,7 @@ bool
 EthernetPacketIsReceive(
     _In_ const EthernetSlot_t* slot)
 {
-    return slot->Pool->Description.direction == CTT_NETADAPTER_DIRECTION_RX;
+    return slot->Pool->Direction == CTT_NETADAPTER_DIRECTION_RX;
 }
 
 uint32_t

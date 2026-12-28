@@ -30,9 +30,11 @@ DECL_STRUCT(EthernetPool);
 
 // Fixed common-layer capacities, independent of MAC registration requirements.
 // ETHERNET_SLOTS, the most packet slots in one pool, is in netadapter.h.
-// Registration keys per session, including pools that have been unregistered.
-// Only one TX pool and one RX pool may be mapped at a time.
-#define ETHERNET_POOLS 4
+// Index of a direction in the tables of a session.
+#define ETHERNET_TX 0
+#define ETHERNET_RX 1
+// A session has one pool for each direction.
+#define ETHERNET_POOLS 2
 // Maximum number of packets accepted in one submit request.
 #define ETHERNET_BATCH 16
 // Number of recent submit results kept so a client can safely retry a request.
@@ -94,19 +96,19 @@ struct EthernetSlot {
 };
 
 /**
- * @brief Shared memory registered by a client as a group of packet slots.
+ * @brief Shared memory of a client that serves as the packet slots of one direction.
  */
 struct EthernetPool {
     // Attached client shared memory.
     OSHandle_t                 Memory;
     // CPU physical ranges used to reject overlapping pools, not to build descriptors.
     SHMSGTable_t               AliasGeometry;
-    // Fixed direction and layout supplied at registration.
+    // Direction of every packet in the pool.
+    enum ctt_netadapter_direction Direction;
+    // Buffer and layout that the client supplied with open.
     struct ctt_netadapter_pool Description;
     // First selected byte relative to the imported token range.
     size_t                     BufferOffset;
-    // Client key kept reserved until the session closes.
-    uint64_t                   Registration;
     // Whether Memory is mapped and ready for packet copies.
     bool                       Mapped;
     // Per-slot sequence and in-flight packet state.
@@ -119,8 +121,6 @@ struct EthernetPool {
 typedef struct EthernetBatch {
     // Client-provided identifier for this request.
     uint64_t                        Id;
-    // Device run in which this request was received.
-    uint64_t                        Run;
     // Direction shared by all packets in the request.
     enum ctt_netadapter_direction   Direction;
     // Number of packet entries saved below.
@@ -142,29 +142,44 @@ typedef struct EthernetDrain {
     struct ctt_netadapter_completion Records[ETHERNET_BATCH];
 } EthernetDrain_t;
 
+/**
+ * @brief Where the session of an adapter is. A session runs once, so an open
+ * follows every close.
+ */
 enum EthernetState {
-    // Session exists, but queues and packet pools are not ready for work.
-    ETHERNET_OPENED,
+    // No client has a session. This is zero, so cleared state is closed.
+    ETHERNET_CLOSED = 0,
+    // An open is setting up the pools and the queues. The state only outlives the
+    // open when it failed and could not release all of it. The next open or the
+    // cleanup tries that again. No client has a session here.
+    ETHERNET_OPENING,
     // Queues are ready. Receive buffers may be submitted before start.
     ETHERNET_PREPARED,
     // Device is active and may process transmit and receive packets.
     ETHERNET_RUNNING,
-    // New work is blocked while the device is being reset.
-    ETHERNET_STOPPING,
-    // Device is inactive. Acknowledged work may be prepared for another run.
-    ETHERNET_STOPPED
+    // The client asked to close. New work is refused, and the session stays until
+    // the device is stopped and the pools are released.
+    ETHERNET_STOPPING
+};
+
+/**
+ * @brief What a client asks for with open.
+ */
+struct EthernetOpenRequest {
+    // Optional features, as CTT_NETADAPTER_FEATURE bits.
+    uint64_t                          Features;
+    // Ethernet payload size in bytes.
+    uint32_t                          Mtu;
+    // Receive filter, as CTT_NETADAPTER_RX_FILTER bits.
+    uint32_t                          Filter;
+    // One pool for each direction, indexed by ETHERNET_TX and ETHERNET_RX.
+    const struct ctt_netadapter_pool* Pools[ETHERNET_POOLS];
 };
 
 /**
  * @brief Client session, packet pools, and saved request and completion results.
  */
 typedef struct EthernetSession {
-    // Whether a client has an active session.
-    bool                             Active;
-    // Whether the client selected the supported MTU and receive filter.
-    bool                             Configured;
-    // Whether new packet requests are blocked after a device error.
-    bool                             Faulted;
     // Connection that opened the session.
     gracht_conn_t                    Owner;
     // Kernel identity checked independently of the reply endpoint.
@@ -173,27 +188,20 @@ typedef struct EthernetSession {
     struct ctt_netadapter_session    Identity;
     // Current session state.
     enum EthernetState               State;
+    // First device error of the session, or OS_EOK. New packets are refused
+    // after an error. drain_end reports it until the session closes.
+    oserr_t                          Fault;
     // Optional features enabled at open, as CTT_NETADAPTER_FEATURE bits.
     uint64_t                         Features;
-    // Identifier for the current start/stop cycle.
-    uint64_t                         Run;
-    // Last accepted batch boundary recorded at start.
-    uint64_t                         StartFence;
-    // Batch boundary supplied when stopping this run.
-    uint64_t                         StopFence;
-    // Completion boundary that stop waits to report.
-    uint64_t                         StopBarrier;
     // Identifier for the current completion-drain request.
     uint64_t                         DrainId;
-    // Registration slots used, including unregistered keys.
-    uint32_t                         PoolCount;
-    // Accepted packets awaiting results. TX is index 0, RX is index 1.
+    // Accepted packets awaiting results, by direction.
     uint32_t                         Outstanding[2];
     // Accepted, completed, and acknowledged sequence positions.
     struct ctt_netadapter_progress   Progress;
     // Packet, byte, error, and queue-full totals.
     struct ctt_netadapter_counters   Counters;
-    // Registered memory and packet slots.
+    // Shared memory and packet slots, by direction.
     EthernetPool_t                   Pools[ETHERNET_POOLS];
     // Recent requests and their saved admission results.
     EthernetBatch_t                  Batches[ETHERNET_WINDOW];
@@ -246,7 +254,7 @@ EthernetGeneration(void);
  *
  * @param message Request with kernel-supplied credentials.
  * @param identity Client session token.
- * @return Adapter with the matching active session, or NULL on mismatch.
+ * @return Adapter with the matching open session, or NULL on mismatch.
  */
 __EXTERN EthernetDevice_t*
 EthernetFindSession(
@@ -267,7 +275,8 @@ EthernetWasClosed(
     _In_ const struct ctt_netadapter_session* identity);
 
 /**
- * @brief Prepare stopped MAC queues. Errors require a stop before cleanup.
+ * @brief Prepare the MAC queues of a session that opens. Errors require a stop
+ * before the pools can go.
  * @param device Adapter protected by the adapter lock.
  * @return MAC prepare status. QueuesPrepared stays set even on failure.
  */
@@ -298,7 +307,7 @@ EthernetQueueBatchEnd(
 
 /**
  * @brief Send a fault notification after the session has been marked faulted.
- * @param device Active session protected by the adapter lock.
+ * @param device Open session protected by the adapter lock.
  * @param status Failure to report. A send failure leaves session state unchanged.
  */
 __EXTERN void
@@ -307,66 +316,59 @@ EthernetSendFault(
     _In_ oserr_t           status);
 
 /**
- * @brief Send the saved link snapshot without changing its sequence.
- * @param device Active session protected by the adapter lock.
+ * @brief Send the saved link snapshot without changing its sequence. A lost event
+ * is repaired by the next drain, as drain_end carries the snapshot too.
+ * @param device Open session protected by the adapter lock.
  */
 __EXTERN void
 EthernetSendLink(
     _In_ EthernetDevice_t* device);
 
 /**
- * @brief Attach a client's shared memory as a packet pool.
+ * @brief Attach a client's shared memory as the packet pool of one direction.
  *
- * The session must be idle before adding a pool. Each key identifies one pool
- * for the whole session.
- * Registering the same key and layout again returns its existing ID. Changing
- * the layout is an error. Pool memory must not overlap another registered pool,
+ * Checks the layout, maps the memory for the CPU and maps every slot for the
+ * MAC's device. The memory must not overlap the pool of the other direction,
  * including memory attached through a different handle.
  *
- * The key and slot sequence numbers stay reserved until the session closes,
- * even after unregistering the pool. On failure, *idOut is zero. If cleanup
- * also fails, the pool stays unavailable to clients and cleanup is retried on
- * the next registration or session close.
+ * On failure the pool stays unavailable. What could not be released again stays
+ * in it, and EthernetPoolsDetach tries that again.
  *
- * @param device Device with the session receiving the pool.
- * @param key Client-chosen identifier that must remain unique in this session.
- * @param description Direction and memory layout of the packet pool.
- * @param idOut Receives the pool ID on success, or zero on failure.
- * @return OS_EOK on success, or an error if the pool cannot be registered.
+ * @param device Device with the session that opens. Its pool must be empty.
+ * @param index ETHERNET_TX or ETHERNET_RX.
+ * @param description Buffer and memory layout of the pool.
+ * @return OS_EOK on success, or an error if the pool cannot be used.
  */
 __EXTERN oserr_t
-EthernetPoolRegister(
+EthernetPoolAttach(
     _InOut_ EthernetDevice_t*                 device,
-    _In_    uint64_t                          key,
-    _In_    const struct ctt_netadapter_pool* description,
-    _Out_   uint32_t*                         idOut);
+    _In_    unsigned int                      index,
+    _In_    const struct ctt_netadapter_pool* description);
 
 /**
- * @brief Unregister a pool while the session is idle.
+ * @brief Check whether a description names the buffer and the layout of a pool
+ * that is attached. Tells a repeated open from one that asks for other pools.
  *
- * The pool's key and per-slot submission sequence history remain reserved until
- * session close, so an old packet identifier cannot later refer to new memory.
- * A cleanup failure disables the pool and keeps the remaining resources for a
- * repeated unregister or session close.
- *
- * @param device Device whose session contains the pool.
- * @param id ID returned when the pool was registered.
- * @return OS_EOK on success, or an error if the pool cannot be unregistered.
+ * @param device Device with an open session.
+ * @param index ETHERNET_TX or ETHERNET_RX.
+ * @param description Buffer and memory layout to compare.
+ * @return true if every field is the same.
  */
-__EXTERN oserr_t
-EthernetPoolUnregister(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint32_t          id);
+__EXTERN bool
+EthernetPoolMatches(
+    _In_ const EthernetDevice_t*           device,
+    _In_ unsigned int                      index,
+    _In_ const struct ctt_netadapter_pool* description);
 
 /**
- * @brief Detach all registered pools after the device has stopped using their memory.
+ * @brief Detach both pools after the device has stopped using their memory.
  *
- * Requires a successful queue reset. Releases attached SHM handles,
- * including pools left after registration and cleanup both failed.
+ * Requires a successful queue reset, unless the queues were never prepared.
+ * Releases attached SHM handles, including those of a pool whose attach failed.
  * If a release fails, the remaining resources stay available for another attempt.
  *
  * @param device Device whose session pools are being detached.
- * @return OS_EOK after all pools are released, otherwise a cleanup error.
+ * @return OS_EOK after both pools are released, otherwise a cleanup error.
  */
 __EXTERN oserr_t
 EthernetPoolsDetach(
@@ -454,7 +456,6 @@ EthernetAcknowledge(
  * matching retries return the saved admissions without resubmitting packets.
  *
  * @param device Authenticated session receiving the batch.
- * @param run Current run identifier.
  * @param batchId Ordered batch identifier.
  * @param ack Cumulative progress to validate before processing the batch.
  * @param packets Packet descriptions in this request.
@@ -467,7 +468,6 @@ EthernetAcknowledge(
 __EXTERN oserr_t
 EthernetAdmitBatch(
     _InOut_ EthernetDevice_t*                      device,
-    _In_    uint64_t                               run,
     _In_    uint64_t                               batchId,
     _In_    const struct ctt_netadapter_ack*        ack,
     _In_    const struct ctt_netadapter_packet*     packets,
@@ -479,13 +479,12 @@ EthernetAdmitBatch(
  * @brief Process a batch of packet requests or return the saved result of a retry.
  *
  * New batch IDs must arrive in order. Retrying an existing ID is allowed only
- * when the run, direction, count, and every packet description match the saved
+ * when the direction, count, and every packet description match the saved
  * request. Each accepted packet reserves space for its eventual completion
  * before it is submitted, so retries cannot submit the same memory a second
  * time or change the original result.
  *
  * @param device Device receiving the request.
- * @param run Current device-run identifier.
  * @param batchId Ordered request identifier, also used to recognize retries.
  * @param ack Client progress positions to validate before processing the batch.
  * @param packets Packet descriptions in this request.
@@ -495,7 +494,6 @@ EthernetAdmitBatch(
 __EXTERN void
 EthernetSubmit(
     _InOut_ EthernetDevice_t*                   device,
-    _In_    uint64_t                            run,
     _In_    uint64_t                            batchId,
     _In_    const struct ctt_netadapter_ack*    ack,
     _In_    const struct ctt_netadapter_packet* packets,
@@ -506,109 +504,56 @@ EthernetSubmit(
  * @brief Open a session or return the existing session for the same client.
  *
  * The caller must hold the adapter lock and authenticate the kernel principal.
- * Reserve close bookkeeping and register the reply endpoint before publishing
- * a new identity. Closed endpoints cannot open another session.
+ * Checks the request, attaches both pools and prepares the MAC queues. The
+ * session gets its identity last, so a client never sees one that is half open.
+ * A failure releases what was set up and leaves no session. What cannot be
+ * released then is released by the next open or by EthernetCleanup.
+ *
+ * A repeat by the same client returns its session if it asks for the same
+ * features and pools. Closed endpoints cannot open another session.
  *
  * @param device Adapter selected by the authenticated request.
  * @param message Request supplying the client endpoint and kernel principal.
- * @param features Requested optional features. Every bit must be supported
- *                 by the MAC, see EthernetRegistrationConfig.Features.
- * @return OS_EOK with Session.Identity and Link ready for the reply, or an error.
+ * @param request Features, MTU, filter and pools. Every feature bit must be
+ *                supported by the MAC, see EthernetRegistrationConfig.Features.
+ * @return OS_EOK with Session.Identity and Link ready for the reply,
+ *         OS_ENOTSUPPORTED for unsupported values, OS_EBUSY if another client has
+ *         the session, OS_EINVALPARAMS for a repeat that asks for something else,
+ *         or the error of the pools or of the MAC prepare.
  */
 __EXTERN oserr_t
 EthernetOpen(
-    _InOut_ EthernetDevice_t*            device,
-    _In_    const struct gracht_message* message,
-    _In_    uint64_t                     features);
+    _InOut_ EthernetDevice_t*                 device,
+    _In_    const struct gracht_message*      message,
+    _In_    const struct EthernetOpenRequest* request);
 
 /**
- * @brief Configure an idle session with the supported MTU and receive filter.
- * @param device Authenticated adapter protected by the adapter lock.
- * @param mtu Requested Ethernet payload size in bytes.
- * @param filter Requested receive filter flags.
- * @return OS_EOK, OS_EBUSY if not idle, or OS_ENOTSUPPORTED for unsupported values.
- */
-__EXTERN oserr_t
-EthernetConfigure(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint32_t          mtu,
-    _In_    uint32_t          filter);
-
-/**
- * @brief Prepare the next run after earlier work has been acknowledged.
+ * @brief Start the hardware once enough receive slots have been posted.
  *
- * Requires a configured, idle session with mapped RX and TX pools. A retry of
- * the current prepared or running run succeeds without preparing queues again.
+ * A running session accepts a repeat and starts nothing again. MAC start failure
+ * faults the session.
  *
  * @param device Authenticated adapter protected by the adapter lock.
- * @param run Next run identifier, or the current identifier for a retry.
- * @return OS_EOK on success, otherwise a state, pool or MAC prepare error.
- */
-__EXTERN oserr_t
-EthernetPrepare(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint64_t          run);
-
-/**
- * @brief Start a prepared run once enough receive slots have been posted.
- *
- * The fence must match the last consumed batch. A running run accepts a retry
- * only with its original start fence. MAC start failure faults the session.
- *
- * @param device Authenticated adapter protected by the adapter lock.
- * @param run Current run identifier.
- * @param fence Last batch boundary supplied by the client.
- * @return OS_EOK on success, otherwise a state, fence or MAC start error.
+ * @return OS_EOK on success, OS_EBUSY if the session cannot start yet or has a
+ *         fault, or the MAC start error.
  */
 __EXTERN oserr_t
 EthernetStart(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint64_t          run,
-    _In_    uint64_t          fence);
+    _InOut_ EthernetDevice_t* device);
 
 /**
- * @brief Stop a device run and prevent further packets from being accepted.
- *
- * The stop boundary is saved before reset is attempted. If reset fails, the
- * session stays closed to new work and memory still in use stays allocated.
- *
- * @param device Device to stop.
- * @param run Run identifier that must match the active run.
- * @param fence Last batch boundary supplied by the client for this run.
- * @return OS_EOK on success, or an error if stopping or reset fails.
- */
-__EXTERN oserr_t
-EthernetStop(
-    _InOut_ EthernetDevice_t* device,
-    _In_    uint64_t          run,
-    _In_    uint64_t          fence);
-
-/**
- * @brief Close the active session after the device has stopped using its memory.
+ * @brief Close the open session after the device has stopped using its memory.
  *
  * Reset must succeed before queues and pools can be released. A saved close
  * record lets the client retry the request. If reset fails, the session stays
  * closed to new requests and we keep its queues and pools because the device
  * may still be using them.
  *
- * @param device Device whose active session is being closed.
+ * @param device Device whose open session is being closed.
  * @return OS_EOK on success, otherwise a reset or cleanup error.
  */
 __EXTERN oserr_t
 EthernetClose(
     _InOut_ EthernetDevice_t* device);
-
-/**
- * @brief Check whether pools and completion state can safely be changed.
- *
- * A session is idle only when it is opened or stopped, no packets are waiting
- * for results, and every saved completion has been acknowledged.
- *
- * @param device Device to check.
- * @return true if the session is idle, otherwise false.
- */
-__EXTERN bool
-EthernetIsIdle(
-    _In_ const EthernetDevice_t* device);
 
 #endif //!__ETHERNET_NETADAPTER_PRIVATE_H__

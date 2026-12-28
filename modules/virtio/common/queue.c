@@ -689,44 +689,38 @@ VirtioSplitQueueDestroy(
     return OS_EOK;
 }
 
-oserr_t
-VirtioSplitQueueSubmit(
+static bool
+__IsUsable(
+    _In_ const VirtioSplitQueue_t* queue)
+{
+    // The device loses its queue configuration on reset. Check the generation
+    // so we reject work even if teardown has not cleared Enabled yet.
+    return queue->Enabled && !queue->Quiescing && !queue->Faulted &&
+           !queue->NotificationFailed &&
+           queue->ProgrammedGeneration == queue->Transport->ResetGeneration;
+}
+
+/**
+ * @brief Put one descriptor chain in the available ring. The caller must hold
+ * the queue lock. Nothing changes on failure.
+ */
+static oserr_t
+__PublishChain(
     _In_      VirtioSplitQueue_t*        queue,
     _In_      const VirtioQueueBuffer_t* buffers,
     _In_      uint16_t                   bufferCount,
     _In_Opt_  void*                      context,
-    _Out_Opt_ uint16_t*                  headDescriptorOut)
+    _Out_     uint16_t*                  headDescriptorOut)
 {
     uint16_t previousDescriptor = 0;
     uint16_t headDescriptor = 0;
-    uint16_t previousIndex;
     uint16_t newIndex;
-    oserr_t  oserr = OS_EOK;
 
-    if (queue == NULL || buffers == NULL || bufferCount == 0 ||
-        bufferCount > queue->QueueSize) {
-        return OS_EINVALPARAMS;
-    }
-    for (uint16_t i = 0; i < bufferCount; i++) {
-        if (buffers[i].Length == 0 ||
-            (buffers[i].Flags & ~VIRTIO_SPLIT_DESC_F_WRITE) != 0) {
-            return OS_EINVALPARAMS;
-        }
-    }
-
-    spinlock_acquire(&queue->Lock);
-
-    // The device loses its queue configuration on reset. Check the generation
-    // so we reject submissions even if teardown has not cleared Enabled yet.
-    if (!queue->Enabled || queue->Quiescing || queue->Faulted ||
-        queue->NotificationFailed ||
-        queue->ProgrammedGeneration != queue->Transport->ResetGeneration) {
-        oserr = OS_EDEVFAULT;
-        goto exit;
+    if (!__IsUsable(queue)) {
+        return OS_EDEVFAULT;
     }
     if (queue->FreeDescriptors < bufferCount) {
-        oserr = OS_EBUSY;
-        goto exit;
+        return OS_EBUSY;
     }
 
     // Build the chain from free descriptors. We set NEXT here so callers cannot
@@ -753,35 +747,157 @@ VirtioSplitQueueSubmit(
 
     queue->ChainLengths[headDescriptor] = bufferCount;
     queue->Contexts[headDescriptor] = context;
-    previousIndex = queue->AvailableIndex;
-    queue->Available->Ring[previousIndex % queue->QueueSize] = headDescriptor;
+    queue->Available->Ring[queue->AvailableIndex % queue->QueueSize] = headDescriptor;
 
     // The descriptors and available-ring entry must be visible to the device
     // before RingIndex tells it that the chain is ready.
     dma_wmb();
-    newIndex = (uint16_t)(previousIndex + 1);
+    newIndex = (uint16_t)(queue->AvailableIndex + 1);
     WriteVolatileMemory(&queue->Available->RingIndex, &newIndex, sizeof(newIndex));
     queue->AvailableIndex = newIndex;
     queue->InFlight++;
     queue->Submitted++;
+    *headDescriptorOut = headDescriptor;
+    return OS_EOK;
+}
+
+/**
+ * @brief Notify the device about the chains that were published since the last
+ * call, if there are any and the device asks for it. The caller must hold the
+ * queue lock.
+ */
+static oserr_t
+__NotifyPublished(
+    _In_ VirtioSplitQueue_t* queue)
+{
+    uint16_t previousIndex = queue->NotifiedIndex;
+    uint16_t newIndex = queue->AvailableIndex;
+    oserr_t  oserr;
+
+    if (previousIndex == newIndex) {
+        return OS_EOK;
+    }
+
+    // These chains are dealt with here, also when a step below fails. A later
+    // call must not report the same failure again.
+    queue->NotifiedIndex = newIndex;
+    if (!__IsUsable(queue)) {
+        return OS_EDEVFAULT;
+    }
+    if (!__NeedsNotification(queue, previousIndex, newIndex)) {
+        return OS_EOK;
+    }
+
+    oserr = __NotifyQueue(queue, newIndex);
+    if (oserr != OS_EOK) {
+        // The device may already be using the chains, so we must leave them
+        // queued. Block new chains until the driver resets or recovers the
+        // queue.
+        queue->NotificationFailed = 1;
+        return oserr;
+    }
+    TRACE("__NotifyPublished notified queue=%u, avail=%u", queue->QueueIndex, newIndex);
+    return OS_EOK;
+}
+
+/**
+ * @brief Check the arguments of a chain before the queue lock is taken.
+ */
+static oserr_t
+__ValidateBuffers(
+    _In_ VirtioSplitQueue_t*        queue,
+    _In_ const VirtioQueueBuffer_t* buffers,
+    _In_ uint16_t                   bufferCount)
+{
+    if (queue == NULL || buffers == NULL || bufferCount == 0 ||
+        bufferCount > queue->QueueSize) {
+        return OS_EINVALPARAMS;
+    }
+    for (uint16_t i = 0; i < bufferCount; i++) {
+        if (buffers[i].Length == 0 ||
+            (buffers[i].Flags & ~VIRTIO_SPLIT_DESC_F_WRITE) != 0) {
+            return OS_EINVALPARAMS;
+        }
+    }
+    return OS_EOK;
+}
+
+oserr_t
+VirtioSplitQueuePublish(
+    _In_      VirtioSplitQueue_t*        queue,
+    _In_      const VirtioQueueBuffer_t* buffers,
+    _In_      uint16_t                   bufferCount,
+    _In_Opt_  void*                      context,
+    _Out_Opt_ uint16_t*                  headDescriptorOut)
+{
+    uint16_t headDescriptor;
+    oserr_t  oserr;
+
+    oserr = __ValidateBuffers(queue, buffers, bufferCount);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    spinlock_acquire(&queue->Lock);
+    oserr = __PublishChain(queue, buffers, bufferCount, context, &headDescriptor);
+    if (oserr == OS_EOK) {
+        TRACE("VirtioSplitQueuePublish queue=%u, head=%u, descriptors=%u, avail=%u",
+              queue->QueueIndex, headDescriptor, bufferCount, queue->AvailableIndex);
+        if (headDescriptorOut != NULL) {
+            *headDescriptorOut = headDescriptor;
+        }
+    }
+    spinlock_release(&queue->Lock);
+    return oserr;
+}
+
+oserr_t
+VirtioSplitQueueNotify(
+    _In_ VirtioSplitQueue_t* queue)
+{
+    oserr_t oserr;
+
+    if (queue == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    spinlock_acquire(&queue->Lock);
+    oserr = __NotifyPublished(queue);
+    spinlock_release(&queue->Lock);
+    return oserr;
+}
+
+oserr_t
+VirtioSplitQueueSubmit(
+    _In_      VirtioSplitQueue_t*        queue,
+    _In_      const VirtioQueueBuffer_t* buffers,
+    _In_      uint16_t                   bufferCount,
+    _In_Opt_  void*                      context,
+    _Out_Opt_ uint16_t*                  headDescriptorOut)
+{
+    uint16_t headDescriptor;
+    oserr_t  oserr;
+
+    oserr = __ValidateBuffers(queue, buffers, bufferCount);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    spinlock_acquire(&queue->Lock);
+    oserr = __PublishChain(queue, buffers, bufferCount, context, &headDescriptor);
+    if (oserr != OS_EOK) {
+        goto exit;
+    }
     TRACE("VirtioSplitQueueSubmit queue=%u, head=%u, descriptors=%u, avail=%u",
-          queue->QueueIndex, headDescriptor, bufferCount, newIndex);
+          queue->QueueIndex, headDescriptor, bufferCount, queue->AvailableIndex);
     if (headDescriptorOut != NULL) {
         *headDescriptorOut = headDescriptor;
     }
 
-    if (__NeedsNotification(queue, previousIndex, newIndex)) {
-        oserr = __NotifyQueue(queue, newIndex);
-        if (oserr != OS_EOK) {
-            // The device may already be using this chain, so we must leave it
-            // queued. Report it as in progress and block submissions until
-            // the driver resets or recovers the queue.
-            queue->NotificationFailed = 1;
-            oserr = OS_EINPROGRESS;
-        }
-        else {
-            TRACE("VirtioSplitQueueSubmit notified queue=%u", queue->QueueIndex);
-        }
+    oserr = __NotifyPublished(queue);
+    if (oserr != OS_EOK) {
+        // The chain is in the queue, so the caller must not take it back.
+        oserr = OS_EINPROGRESS;
     }
 
 exit:

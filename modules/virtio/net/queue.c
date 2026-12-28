@@ -24,96 +24,80 @@
 #include <stddef.h>
 #include <string.h>
 
-/**
- * @brief Find the maximum descriptor count for one packet in a pool.
- *
- * A packet can start anywhere in its slot, so count all mapped segments in
- * each slot. Allow one descriptor for the private header and, for transmit
- * packets, one for short-frame padding.
- *
- * @param device Device with the registered pool.
- * @param direction Direction of the pool to inspect.
- * @return Descriptor bound for one packet, or 0 if no such pool is mapped.
- */
-static size_t
-__PacketDescriptorBound(
-    _In_ VirtioNetDevice_t*            device,
-    _In_ enum ctt_netadapter_direction direction)
-{
-    for (uint32_t p = 0; p < device->Session.PoolCount; ++p) {
-        VirtioNetPool_t* pool = &device->Session.Pools[p];
-        size_t           worst = 0;
-
-        if (!pool->Mapped || pool->Description.direction != direction) {
-            continue;
-        }
-
-        for (uint32_t s = 0; s < pool->Description.slot_count; ++s) {
-            uint32_t segments;
-
-            (void)DMAMappingSegments(pool->Slots[s].Mapping, &segments);
-            if (segments > worst) {
-                worst = segments;
-            }
-        }
-
-        // Submission rejects packets that need more than 34 data descriptors.
-        if (worst > 34) {
-            worst = 34;
-        }
-        worst++;
-        if (direction == CTT_NETADAPTER_DIRECTION_TX) {
-            worst++;
-        }
-        return worst;
-    }
-    return 0;
-}
+// QEMU and the common library allow 256 entries, so a full receive pool of the
+// client fits.
+_Static_assert(ETHERNET_SLOTS <= VIRTIO_NET_QUEUE_SIZE, "the receive queue must hold a full pool of slots");
 
 /**
- * @brief Check that the created queue has enough descriptors for this run.
+ * @brief Check that every slot of the client's receive pool fits in the queue.
  *
- * Queue creation can reduce the requested size to fit the device's limit.
- * Reject smaller queues here, since startup requires enough space for the
- * initial packets.
+ * Queue creation can reduce the requested size to fit the device's limit. The
+ * client posts all of its slots, and gives the session up when the queue
+ * refuses them. So a queue that is too small is refused here, with a clear
+ * reason.
  *
- * @param queue Queue that was just created.
- * @param required Number of descriptors the run needs at once.
+ * @param device Device whose receive queue was just created.
  * @return OS_EOK when the queue is large enough, otherwise an error.
  */
 static oserr_t
-__CheckQueueCapacity(
-    _In_ VirtioSplitQueue_t* queue,
-    _In_ size_t              required)
+__CheckReceiveCapacity(
+    _In_ VirtioNetDevice_t* device)
 {
-    VirtioQueueStats_t stats;
-    oserr_t            status;
+    uuid_t                    deviceId = device->BusDevice->Base.Id;
+    struct EthernetPoolMemory pool;
+    VirtioQueueStats_t        stats;
+    oserr_t                   status;
 
-    status = VirtioSplitQueueGetStats(queue, &stats);
+    status = EthernetPoolMemory(&device->Adapter, true, &pool);
     if (status != OS_EOK) {
+        ERROR("virtio-net %u: the session has no receive pool: %u", deviceId, status);
         return status;
     }
-    if (stats.QueueSize < required) {
+
+    status = VirtioSplitQueueGetStats(device->ReceiveQueue, &stats);
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: reading the size of the receive queue failed: %u", deviceId, status);
+        return status;
+    }
+
+    if (stats.QueueSize < pool.SlotCount) {
+        ERROR("virtio-net %u: the receive queue of the device has %u entries, too few for the %u slots of the client",
+            deviceId, stats.QueueSize, pool.SlotCount);
         return OS_ENOTSUPPORTED;
     }
     return OS_EOK;
 }
 
 /**
- * @brief Prepare the packet queues for a new device run.
+ * @brief Check that the device still offers the checksums that the session uses.
  *
- * Negotiate features and read the device configuration before creating the
- * queues. Startup sets DRIVER_OK once the rest of the run is ready.
- *
- * @param device Device whose packet queues are being prepared.
- * @return OS_EOK on success, or the first error that prevents preparation.
+ * The session selected them when it was opened. The features are negotiated
+ * again for each session, and a device may offer less then.
  */
+static bool
+__OffersSessionFeatures(
+    _In_ const VirtioNetDevice_t* device)
+{
+    const uint64_t checksums[] = {CTT_NETADAPTER_FEATURE_TX_CHECKSUM, CTT_NETADAPTER_FEATURE_RX_CHECKSUM};
+    uint64_t       offered = VirtioNetChecksumFeatures(device->Features);
+
+    for (size_t i = 0; i < sizeof(checksums) / sizeof(checksums[0]); ++i) {
+        if (EthernetFeatureEnabled(&device->Adapter, checksums[i]) && !(offered & checksums[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 oserr_t
 VirtioNetQueuesPrepare(
-    _InOut_ VirtioNetDevice_t* device)
+    _In_ EthernetDevice_t* adapter)
 {
-    oserr_t status;
+    VirtioNetDevice_t* device = adapter->Controller;
+    uuid_t             deviceId = device->BusDevice->Base.Id;
+    oserr_t            status;
 
+    // This resets the device, so nothing of an earlier session is left in it.
     status = VirtioPciNegotiateFeatures(
         &device->Transport,
         VIRTIO_NET_FEATURES_WANTED,
@@ -121,21 +105,23 @@ VirtioNetQueuesPrepare(
         &device->Features
     );
     if (status != OS_EOK) {
+        ERROR("virtio-net %u: negotiating the features for a session failed: %u", deviceId, status);
         return status;
     }
 
-    // The session may use a checksum offload that the device offered when it
-    // was set up. A device that no longer offers it cannot run this session.
-    if (device->Session.Features & ~VirtioNetChecksumFeatures(device->Features)) {
-        ERROR("VirtioNetQueuesPrepare: the device dropped a checksum feature the session uses");
+    if (!__OffersSessionFeatures(device)) {
+        ERROR("virtio-net %u: the device dropped a checksum feature the session uses", deviceId);
         return OS_ENOTSUPPORTED;
     }
 
-    status = VirtioNetReadConfiguration(device);
+    // A stopped device reports no link change, so look for one here.
+    // VirtioNetReadLink logs its own failure.
+    status = EthernetReadConfiguration(adapter);
     if (status != OS_EOK) {
         return status;
     }
 
+    // VirtioSplitQueueCreate logs its own failure.
     status = VirtioSplitQueueCreate(
         &device->Transport,
         0,
@@ -146,14 +132,7 @@ VirtioNetQueuesPrepare(
         return status;
     }
 
-    // Start waits for min_rx_slots receive packets to be queued at once.
-    status = __CheckQueueCapacity(
-        device->ReceiveQueue,
-        __PacketDescriptorBound(
-            device,
-            CTT_NETADAPTER_DIRECTION_RX
-        ) * device->Info.min_rx_slots
-    );
+    status = __CheckReceiveCapacity(device);
     if (status != OS_EOK) {
         return status;
     }
@@ -167,232 +146,243 @@ VirtioNetQueuesPrepare(
     if (status != OS_EOK) {
         return status;
     }
-
-    // Leave DRIVER_OK clear until startup has finished preparing this run.
-    return __CheckQueueCapacity(
-        device->TransmitQueue,
-        __PacketDescriptorBound(device, CTT_NETADAPTER_DIRECTION_TX)
-    );
-}
-
-static oserr_t
-__EndPacket(
-    _InOut_ VirtioNetSlot_t* slot,
-    _In_    size_t           completed)
-{
-    oserr_t status;
-
-    if (!slot->DmaActive) {
-        return OS_EOK;
-    }
-
-    // The used entry or a successful reset must confirm that the device has
-    // stopped using this slot. If cache updates or copying fail, leave DmaActive
-    // set so close can retry cleanup.
-    status = DMAEndTransfer(slot->Mapping, completed);
-    if (status == OS_EOK) {
-        slot->DmaActive = false;
-    }
-    return status;
-}
-
-/**
- * @brief Stop the device and release the queues from its current run.
- *
- * Reset must finish before we free queue memory. Pending packets are completed
- * with OS_ECANCELLED after DMA cleanup, so the client can use their slots again.
- *
- * @param device Device whose queues are being reset.
- * @return OS_EOK on success, or an error if reset or queue cleanup fails.
- */
-oserr_t
-VirtioNetQueuesReset(
-    _InOut_ VirtioNetDevice_t* device)
-{
-    VirtioQueueCompletion_t completion;
-    oserr_t                 status;
-    VirtioSplitQueue_t**    queues[] = {
-        &device->ReceiveQueue,
-        &device->TransmitQueue
-    };
-
-    status = VirtioPciReset(&device->Transport);
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    // DMA cleanup may have failed after completion or before submission.
-    // Check every slot, including those with no remaining queue entry.
-    for (uint32_t p = 0; p < device->Session.PoolCount; p++) {
-        for (uint32_t n = 0; n < device->Session.Pools[p].Description.slot_count; n++) {
-            VirtioNetSlot_t* slot = &device->Session.Pools[p].Slots[n];
-            if (!slot->Owned) {
-                continue;
-            }
-
-            status = __EndPacket(slot, 0);
-            if (status != OS_EOK) {
-                return status;
-            }
-            VirtioNetComplete(device, slot, OS_ECANCELLED, 0);
-        }
-    }
-
-    for (unsigned int i = 0; i < 2; ++i) {
-        if (*queues[i] == NULL) {
-            continue;
-        }
-
-        while ((status = VirtioSplitQueueAbort(*queues[i], &completion)) == OS_EOK) {
-            VirtioNetComplete(device, completion.Context, OS_ECANCELLED, 0);
-        }
-
-        if (status != OS_ENOENT) {
-            return status;
-        }
-
-        status = VirtioSplitQueueDestroy(*queues[i]);
-        if (status != OS_EOK) {
-            return status;
-        }
-        *queues[i] = NULL;
-    }
+    device->QueueState = VIRTIO_NET_QUEUES_PREPARED;
     return OS_EOK;
 }
 
 /**
- * @brief Ask the device to fill the checksum of a frame to send. Admission
- * checked the request against the frame and the session's features. The
- * device works out a UDP zero result by itself.
+ * @brief Tell the device once about the slots that were added to a queue since
+ * the last notification. Does nothing when none was added.
+ *
+ * A failed notification may still have reached the device, so the slots stay in
+ * the queue. The caller must fault the session, and the stop gives them back.
  */
-static void
-__WriteTransmitHeader(
+static oserr_t
+__NotifyQueue(
     _In_ VirtioNetDevice_t* device,
-    _In_ VirtioNetSlot_t*   slot)
+    _In_ bool               receive)
 {
-    VirtioNetHeader_t header = { 0 };
+    oserr_t status;
 
-    if (!(slot->Packet.flags & CTT_NETADAPTER_PACKET_FLAG_TX_CHECKSUM)) {
-        return;
+    status = VirtioSplitQueueNotify(receive ? device->ReceiveQueue : device->TransmitQueue);
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: notifying the device about the %s queue failed: %u",
+            device->BusDevice->Base.Id, receive ? "receive" : "transmit", status);
     }
+    return status;
+}
 
-    header.Flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-    header.ChecksumStart = slot->Packet.checksum_start;
-    header.ChecksumOffset = slot->Packet.checksum_offset;
-    memcpy((char*)DMABufferData(device->Metadata) + slot->MetadataOffset, &header, sizeof(header));
+oserr_t
+VirtioNetQueuesStart(
+    _In_ EthernetDevice_t* adapter)
+{
+    VirtioNetDevice_t* device = adapter->Controller;
+    oserr_t            status;
+
+    // This sets DRIVER_OK. The device uses no queue before.
+    status = VirtioPciFinishInitialization(&device->Transport);
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: starting the device failed: %u", device->BusDevice->Base.Id, status);
+        return status;
+    }
+    device->QueueState = VIRTIO_NET_QUEUES_RUNNING;
+
+    // The slots posted before the start are in the receive queue, but the device
+    // was not told. A notification is not allowed before DRIVER_OK. The common
+    // code faults the session when this fails.
+    return __NotifyQueue(device, true);
 }
 
 /**
- * @brief Submit one packet slot for receiving or sending.
+ * @brief Empty and destroy one queue of a device that has been reset.
  *
- * The device must be able to write receive slots and read transmit slots.
- * Short Ethernet frames are padded with zeroes to avoid sending old shared
- * memory contents. Completion reports the original frame length.
- *
- * @param device Device that will process the packet.
- * @param slot Packet slot to submit.
- * @return The queue submission result.
+ * The common code cancels every packet slot that is still pending, so the
+ * slots that come out of the queue need no result here.
  */
+static oserr_t
+__ReleaseQueue(
+    _In_    VirtioNetDevice_t*   device,
+    _InOut_ VirtioSplitQueue_t** queue)
+{
+    uuid_t                  deviceId = device->BusDevice->Base.Id;
+    VirtioQueueCompletion_t completion;
+    oserr_t                 status;
+
+    if (*queue == NULL) {
+        return OS_EOK;
+    }
+
+    do {
+        status = VirtioSplitQueueAbort(*queue, &completion);
+    } while (status == OS_EOK);
+
+    if (status != OS_ENOENT) {
+        ERROR("virtio-net %u: taking the packets out of a queue failed: %u", deviceId, status);
+        return status;
+    }
+
+    status = VirtioSplitQueueDestroy(*queue);
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: destroying a queue failed: %u", deviceId, status);
+        return status;
+    }
+    *queue = NULL;
+    return OS_EOK;
+}
+
+oserr_t
+VirtioNetQueuesStop(
+    _In_ EthernetDevice_t* adapter)
+{
+    VirtioNetDevice_t* device = adapter->Controller;
+    oserr_t            status;
+
+    // Creation can fail before the transport is set up, and there is nothing to
+    // stop then. A transport that is being released can no longer be reached.
+    // Both of its queues were destroyed before that began.
+    if (device->Transport.Device == NULL || device->Transport.Closing) {
+        return OS_EOK;
+    }
+
+    // The state is kept on failure, since the device may still use the slots.
+    // VirtioPciReset logs its own failure.
+    status = VirtioPciReset(&device->Transport);
+    if (status != OS_EOK) {
+        return status;
+    }
+    device->QueueState = VIRTIO_NET_QUEUES_STOPPED;
+
+    status = __ReleaseQueue(device, &device->ReceiveQueue);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return __ReleaseQueue(device, &device->TransmitQueue);
+}
+
+/**
+ * @brief Write the Virtio header in front of a frame to send, and zeros behind
+ * a frame that is shorter than the Ethernet minimum.
+ *
+ * Both lie in the client's slot and may hold bytes of an earlier packet, so
+ * every byte that the device reads is written here. The header asks for a
+ * checksum when the client did. Admission checked that request against the
+ * frame and the session's features, and that the slot has room for the header
+ * and the padding. The device works out a UDP zero result by itself.
+ *
+ * @param slot Transmit slot whose DMA transfer has not begun.
+ * @return Length of the frame with its padding.
+ */
+static uint32_t
+__PrepareTransmit(
+    _In_ EthernetSlot_t* slot)
+{
+    VirtioNetHeader_t         header = { 0 };
+    struct EthernetTxChecksum checksum;
+    uint8_t*                  frame = EthernetPacketBytes(slot);
+    uint32_t                  length = EthernetPacketLength(slot);
+
+    if (EthernetPacketTxChecksum(slot, &checksum)) {
+        header.Flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        header.ChecksumStart = checksum.Start;
+        header.ChecksumOffset = checksum.Offset;
+    }
+    memcpy(frame - sizeof(header), &header, sizeof(header));
+
+    if (length < ETHERNET_MIN_FRAME_SIZE) {
+        memset(frame + length, 0, ETHERNET_MIN_FRAME_SIZE - length);
+        length = ETHERNET_MIN_FRAME_SIZE;
+    }
+    return length;
+}
+
 oserr_t
 VirtioNetQueuePacket(
-    _In_ VirtioNetDevice_t* device,
-    _In_ VirtioNetSlot_t*   slot)
+    _In_ EthernetDevice_t* adapter,
+    _In_ EthernetSlot_t*   slot)
 {
-    VirtioNetPool_t*         pool = slot->Pool;
-    bool                     receive = pool->Description.direction == CTT_NETADAPTER_DIRECTION_RX;
-    VirtioQueueBuffer_t      buffers[36];
-    uint16_t                 count = 1;
-    uint16_t                 flags = receive ? VIRTIO_SPLIT_DESC_F_WRITE : 0;
-    size_t                   remaining = receive ? VIRTIO_NET_FRAME_SIZE : slot->Packet.length;
-    size_t                   segmentOffset = slot->Packet.data_offset;
-    uint32_t                 index = 0;
-    uint32_t                 segmentCount;
-    const struct DMASegment* segments;
-    uint64_t                 metadata;
-    oserr_t                  status;
-    
-    status = VirtioNetMetadataAddress(device, slot->MetadataOffset, &metadata);
+    VirtioNetDevice_t*  device = adapter->Controller;
+    uuid_t              deviceId = device->BusDevice->Base.Id;
+    bool                receive = EthernetPacketIsReceive(slot);
+    uint32_t            length = sizeof(VirtioNetHeader_t);
+    VirtioQueueBuffer_t buffer = { 0 };
+    oserr_t             status;
+    oserr_t             endStatus;
+
+    // The common code asks for nothing else. Without this check a frame could
+    // be handed over while the device is not started.
+    if (device->QueueState == VIRTIO_NET_QUEUES_STOPPED ||
+        (!receive && device->QueueState != VIRTIO_NET_QUEUES_RUNNING)) {
+        WARNING("virtio-net %u: refusing a %s packet in queue state %u",
+            deviceId, receive ? "receive" : "transmit", device->QueueState);
+        return OS_EBUSY;
+    }
+
+    if (receive) {
+        length += ETHERNET_FRAME_SIZE;
+    } else {
+        length += __PrepareTransmit(slot);
+    }
+
+    status = EthernetPacketBeginDma(slot, sizeof(VirtioNetHeader_t), length, &buffer.Address);
     if (status != OS_EOK) {
+        ERROR("virtio-net %u: giving a packet slot to the device failed: %u", deviceId, status);
         return status;
     }
-    
-    segments = DMAMappingSegments(slot->Mapping, &segmentCount);
-    while (index < segmentCount && segmentOffset >= segments[index].Length) {
-        segmentOffset -= segments[index++].Length;
-    }
+    buffer.Length = length;
+    buffer.Flags = receive ? VIRTIO_SPLIT_DESC_F_WRITE : 0;
 
-    memset(
-        (char*)DMABufferData(device->Metadata) + slot->MetadataOffset,
-        0,
-        VIRTIO_NET_METADATA_STRIDE
-    );
-    if (!receive) {
-        __WriteTransmitHeader(device, slot);
-    }
-    buffers[0] = (VirtioQueueBuffer_t) {
-        metadata,
-        sizeof(VirtioNetHeader_t),
-        flags
-    };
-    
-    while (remaining && index < segmentCount && count < 35) {
-        const struct DMASegment* segment = &segments[index++];
-        size_t   length = segment->Length - segmentOffset;
-        
-        if (length > remaining) {
-            length = remaining;
-        }
-
-        buffers[count++] = (VirtioQueueBuffer_t) {
-            segment->Address + segmentOffset,
-            (uint32_t)length,
-            flags
-        };
-        remaining -= length;
-        segmentOffset = 0;
-    }
-    if (remaining) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    // Pad short frames from the cleared metadata buffer. Completion still
-    // reports the caller's original frame length.
-    if (!receive && slot->Packet.length < 60) {
-        buffers[count++] = (VirtioQueueBuffer_t) {
-            metadata + sizeof(VirtioNetHeader_t),
-            60 - slot->Packet.length,
-            0
-        };
-    }
-
-    status = DMABeginTransfer(
-        slot->Mapping,
-        slot->Packet.data_offset,
-        receive ? VIRTIO_NET_FRAME_SIZE : slot->Packet.length,
-        SHMWaitNonBlocking,
-        NULL
-    );
-    if (status != OS_EOK) {
-        return status;
-    }
-
-    slot->DmaActive = true;
-    status = VirtioSplitQueueSubmit(
+    // The device is told about the packet later, together with the others of the
+    // batch or the poll.
+    status = VirtioSplitQueuePublish(
         receive ? device->ReceiveQueue : device->TransmitQueue,
-        buffers,
-        count,
+        &buffer,
+        1,
         slot,
         NULL
     );
-    if (status != OS_EOK && status != OS_EINPROGRESS) {
-        // Submission failed before any descriptor reached the device. End DMA
-        // before rejecting the packet. If that fails, keep the slot accepted
-        // so reset can finish cleanup.
-        if (__EndPacket(slot, 0) != OS_EOK) {
+    if (status != OS_EOK) {
+        // A full queue is part of normal use. Anything else is an error.
+        if (status != OS_EBUSY) {
+            ERROR("virtio-net %u: queueing a %s packet failed: %u",
+                deviceId, receive ? "receive" : "transmit", status);
+        }
+
+        // No descriptor of the packet reached the queue. End DMA before
+        // rejecting the packet. If that fails, keep the slot accepted so a stop
+        // can finish cleanup.
+        endStatus = EthernetPacketEndDma(slot, 0);
+        if (endStatus != OS_EOK) {
+            ERROR("virtio-net %u: taking back a packet slot that was not queued failed: %u", deviceId, endStatus);
             return OS_EINPROGRESS;
         }
     }
     return status;
+}
+
+void
+VirtioNetBatchEnd(
+    _In_ EthernetDevice_t* adapter)
+{
+    VirtioNetDevice_t* device = adapter->Controller;
+    oserr_t            status;
+
+    // Slots that are posted before the start wait for the notification of
+    // VirtioNetQueuesStart.
+    if (device->QueueState != VIRTIO_NET_QUEUES_RUNNING) {
+        return;
+    }
+
+    // A batch has packets of one direction. The queue of the other one has
+    // nothing new.
+    status = __NotifyQueue(device, true);
+    if (status != OS_EOK) {
+        EthernetFault(adapter, status);
+    }
+
+    status = __NotifyQueue(device, false);
+    if (status != OS_EOK) {
+        EthernetFault(adapter, status);
+    }
 }
 
 /**
@@ -410,49 +400,12 @@ __AcceptDestination(
     _In_ VirtioNetDevice_t* device,
     _In_ const uint8_t*     frame)
 {
-    // The session accepts this adapter's MAC address and broadcasts only.
-    struct ctt_netadapter_mac* mac = &device->Info.current_mac;
-    bool                       broadcast = true;
-    const uint8_t              address[] = {
-        mac->octet0, mac->octet1, mac->octet2,
-        mac->octet3, mac->octet4, mac->octet5
-    };
-    
+    bool broadcast = true;
+
     for (int i = 0; i < 6; ++i) {
         broadcast &= frame[i] == 0xff;
     }
-    return broadcast || !memcmp(frame, address, sizeof(address));
-}
-
-/**
- * @brief Tell the active session that packet processing has failed.
- *
- * Notify the client once. Stop or close must still release the session's
- * packet and queue resources.
- *
- * @param device Device with the affected session.
- * @param status Error that caused the fault.
- */
-void
-VirtioNetFault(
-    _InOut_ VirtioNetDevice_t* device,
-    _In_ oserr_t               status)
-{
-    struct ctt_netadapter_fault fault = { .status = status };
-
-    // Send only the first fault for an active session.
-    if (!device->Session.Active || device->Session.Faulted) {
-        return;
-    }
-    device->Session.Faulted = true;
-
-    // Keep the session open. Stop or close handles packet and queue cleanup.
-    ctt_netadapter_event_fault_single(
-        VirtioNetServer(),
-        device->Session.Owner,
-        &device->Session.Identity,
-        &fault
-    );
+    return broadcast || !memcmp(frame, device->Mac, sizeof(device->Mac));
 }
 
 /**
@@ -476,8 +429,8 @@ __IsValidReceiveCompletion(
     uint32_t      frameLength = length - sizeof(*header);
 
     // Reject truncated Ethernet frames and lengths beyond the receive buffer.
-    if (length < sizeof(*header) + 14 ||
-        length > sizeof(*header) + VIRTIO_NET_FRAME_SIZE) {
+    if (length < sizeof(*header) + ETHERNET_HEADER_SIZE ||
+        length > sizeof(*header) + ETHERNET_FRAME_SIZE) {
         return false;
     }
 
@@ -490,7 +443,7 @@ __IsValidReceiveCompletion(
         return false;
     }
     if ((header->Flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) &&
-        (header->ChecksumStart < 14 ||
+        (header->ChecksumStart < ETHERNET_HEADER_SIZE ||
          (uint32_t)header->ChecksumStart + header->ChecksumOffset + 2U > frameLength)) {
         return false;
     }
@@ -555,52 +508,51 @@ __FillReceiveChecksum(
 static bool
 __HandleReceiveCompletion(
     _InOut_ VirtioNetDevice_t*             device,
-    _InOut_ VirtioNetSlot_t*               slot,
+    _InOut_ EthernetSlot_t*                slot,
     _In_    const VirtioQueueCompletion_t* completion)
 {
-    VirtioNetHeader_t header;
-    oserr_t           status;
-    uint32_t          length;
+    EthernetDevice_t*         adapter = &device->Adapter;
+    struct EthernetRxChecksum checksum = { 0 };
+    VirtioNetHeader_t         header;
+    uint8_t*                  frame = EthernetPacketBytes(slot);
+    oserr_t                   status;
+    uint32_t                  length;
 
-    memcpy(
-        &header,
-        (char*)DMABufferData(device->Metadata) + slot->MetadataOffset,
-        sizeof(header)
-    );
+    // The client can write to the slot at any time. Copy the header once and
+    // use the copy, so that what was checked is also what is used.
+    memcpy(&header, frame - sizeof(header), sizeof(header));
     if (!__IsValidReceiveCompletion(device, &header, completion->Length)) {
-        VirtioNetComplete(device, slot, OS_EPROTOCOL, 0);
+        EthernetComplete(adapter, slot, OS_EPROTOCOL, 0);
         return true;
     }
 
     length = completion->Length - sizeof(header);
-    if (__AcceptDestination(device, VirtioNetPacketBytes(slot))) {
+    if (__AcceptDestination(device, frame)) {
         // A frame from the host's own stack may still need its checksum. The
         // frame is completed here, whether or not the client wants results.
         if (header.Flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
-            __FillReceiveChecksum(VirtioNetPacketBytes(slot), length, &header);
+            __FillReceiveChecksum(frame, length, &header);
         }
-        VirtioNetCompleteReceive(
-            device,
-            slot,
-            length,
-            header.Flags ? CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED : 0
-        );
+        if (header.Flags) {
+            checksum.Flags = CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_VERIFIED;
+        }
+        EthernetCompleteReceive(adapter, slot, length, &checksum);
         return true;
     }
 
-    device->Session.Counters.rx_dropped++;
-    
+    EthernetReportReceiveDrop(adapter, EthernetReceiveFiltered);
+
     // Requeue the slot for another frame without reporting this one to the client.
-    status = VirtioNetQueuePacket(device, slot);
+    status = VirtioNetQueuePacket(adapter, slot);
     if (status == OS_EOK) {
         return true;
     }
     if (status == OS_EINPROGRESS) {
-        VirtioNetFault(device, status);
+        EthernetFault(adapter, status);
         return false;
     }
 
-    VirtioNetComplete(device, slot, status, 0);
+    EthernetComplete(adapter, slot, status, 0);
     return true;
 }
 
@@ -608,8 +560,8 @@ __HandleReceiveCompletion(
  * @brief Handle completed packets from one device queue.
  *
  * Check received packets before delivery and requeue slots for unwanted
- * destinations. Process at most 64 completions per call so other device work
- * can run between batches.
+ * destinations. Process at most VIRTIO_NET_POLL_BUDGET completions per call so
+ * other device work can run between batches.
  *
  * @param device Device with the queue and packet slots.
  * @param queue Queue whose completed packets should be handled.
@@ -621,15 +573,13 @@ __PollQueue(
     _In_ VirtioSplitQueue_t*   queue,
     _In_ bool                  receive)
 {
-    unsigned int signal = 1;
+    EthernetDevice_t* adapter = &device->Adapter;
+    uuid_t            deviceId = device->BusDevice->Base.Id;
+    unsigned int      signal = 1;
 
-    if (queue == NULL) {
-        return;
-    }
-
-    for (unsigned budget = 0; budget < 64; ++budget) {
+    for (unsigned budget = 0; budget < VIRTIO_NET_POLL_BUDGET; ++budget) {
         VirtioQueueCompletion_t completion;
-        VirtioNetSlot_t*        slot;
+        EthernetSlot_t*         slot;
         oserr_t                 status;
 
         status = VirtioSplitQueuePoll(queue, &completion);
@@ -637,23 +587,29 @@ __PollQueue(
             return;
         }
         if (status != OS_EOK) {
-            VirtioNetFault(device, status);
+            ERROR("virtio-net %u: reading the results of the %s queue failed: %u",
+                deviceId, receive ? "receive" : "transmit", status);
+            EthernetFault(adapter, status);
             return;
         }
 
         slot = completion.Context;
-        
+
         // Received bytes may need copying from a staging buffer or cache updates.
         // Finish DMA for the checked length before reading the frame or reporting
-        // completion to the client.
-        status = __EndPacket(
+        // completion to the client. The device counts the Virtio header, and the
+        // transfer starts with it, so the length is passed on as it is.
+        status = EthernetPacketEndDma(
             slot,
-            receive && completion.Length >= sizeof(VirtioNetHeader_t) &&
-                completion.Length <= sizeof(VirtioNetHeader_t) + VIRTIO_NET_FRAME_SIZE
-                ? completion.Length - sizeof(VirtioNetHeader_t) : 0
+            receive && completion.Length <= sizeof(VirtioNetHeader_t) + ETHERNET_FRAME_SIZE
+                ? completion.Length : 0
         );
         if (status != OS_EOK) {
-            VirtioNetFault(device, status);
+            // The queue holds the slot no more, so it gets its result here. The
+            // common code ends the transfer before the slot is used again.
+            ERROR("virtio-net %u: taking a packet slot back from the device failed: %u", deviceId, status);
+            EthernetComplete(adapter, slot, status, 0);
+            EthernetFault(adapter, status);
             return;
         }
         if (receive) {
@@ -664,39 +620,38 @@ __PollQueue(
         }
 
         if (completion.Length != 0) {
-            VirtioNetComplete(device, slot, OS_EPROTOCOL, 0);
+            EthernetComplete(adapter, slot, OS_EPROTOCOL, 0);
             continue;
         }
-        VirtioNetComplete(device, slot, OS_EOK, slot->Packet.length);
+        EthernetComplete(adapter, slot, OS_EOK, EthernetPacketLength(slot));
     }
 
     // Schedule another pass in case more packets are ready. Other device work
     // can run between batches, including when every received frame is dropped.
     atomic_fetch_or(&device->InterruptResource.PendingStatus, VIRTIO_ISR_QUEUE_INTERRUPT);
-    (void)write(device->EventDescriptor, &signal, sizeof(signal));
+    if (write(device->EventDescriptor, &signal, sizeof(signal)) != sizeof(signal)) {
+        WARNING("virtio-net %u: signaling another pass over the queues failed", deviceId);
+    }
 }
 
-/**
- * @brief Process ready packet work for a running session.
- *
- * Requires an active, running session. Poll both queues and send one progress
- * update for the newly completed packets.
- *
- * @param device Device whose running session is being serviced.
- */
 void
 VirtioNetPoll(
-    _InOut_ VirtioNetDevice_t* device)
+    _In_ EthernetDevice_t* adapter)
 {
-    uint64_t before;
+    VirtioNetDevice_t* device = adapter->Controller;
+    oserr_t            status;
 
-    // Only an active, running session may report packet completions.
-    if (!device->Session.Active || device->Session.State != VIRTIO_NET_RUNNING) {
+    if (device->QueueState != VIRTIO_NET_QUEUES_RUNNING) {
         return;
     }
 
-    before = device->Session.Progress.highest_completion_sequence;
     __PollQueue(device, device->ReceiveQueue, true);
+
+    // The slots of dropped frames are in the queue again. Tell the device about
+    // all of them at once.
+    status = __NotifyQueue(device, true);
+    if (status != OS_EOK) {
+        EthernetFault(adapter, status);
+    }
     __PollQueue(device, device->TransmitQueue, false);
-    VirtioNetPushCompletions(device, before);
 }

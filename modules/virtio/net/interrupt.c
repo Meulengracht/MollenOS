@@ -28,9 +28,6 @@
 
 #include "virtio-net.h"
 
-extern gracht_server_t*
-__crt_get_module_server(void);
-
 oserr_t
 VirtioNetRegisterInterrupt(
     _InOut_ VirtioNetDevice_t* device)
@@ -54,11 +51,11 @@ VirtioNetRegisterInterrupt(
     }
 
     status = ioset_ctrl(
-        gracht_server_get_aio_handle(__crt_get_module_server()),
+        gracht_server_get_aio_handle(EthernetServer()),
         IOSET_ADD,
         device->EventDescriptor,
         &(struct ioset_event){
-            .data.context = device,
+            .data.iod = device->EventDescriptor,
             .events = IOSETSYN
         }
     );
@@ -144,11 +141,11 @@ VirtioNetUnregisterInterrupt(
     // A failed removal is only logged. The descriptor is closed either way.
     if (device->EventDescriptor >= 0) {
         result = ioset_ctrl(
-            gracht_server_get_aio_handle(__crt_get_module_server()),
+            gracht_server_get_aio_handle(EthernetServer()),
             IOSET_DEL,
             device->EventDescriptor,
             &(struct ioset_event) {
-                .data.context = device,
+                .data.iod = device->EventDescriptor,
                 .events = IOSETSYN
             }
         );

@@ -16,15 +16,23 @@
  *
  * Virtio network device implementation
  * 
- * Device setup, configuration reads, and link status updates.
+ * Device setup and teardown, and reads of the device configuration.
  */
 
 #include <ddk/utils.h>
 #include <stddef.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "virtio-net.h"
+
+static const struct EthernetOperations g_operations = {
+    .Prepare = VirtioNetQueuesPrepare,
+    .Start = VirtioNetQueuesStart,
+    .Stop = VirtioNetQueuesStop,
+    .Submit = VirtioNetQueuePacket,
+    .ReadLink = VirtioNetReadLink,
+    .Poll = VirtioNetPoll,
+    .BatchEnd = VirtioNetBatchEnd
+};
 
 uint64_t
 VirtioNetChecksumFeatures(
@@ -41,60 +49,22 @@ VirtioNetChecksumFeatures(
     return result;
 }
 
-static void
-__DescribeDevice(
-    _InOut_ VirtioNetDevice_t* device)
-{
-    // Describe the adapter limits reported to clients.
-    device->Info = (struct ctt_netadapter_info){
-        .port_count = 1,
-        .min_version = 3,
-        .max_version = 3,
-        .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
-        .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL,
-        .min_mtu = VIRTIO_NET_MTU,
-        .max_mtu = VIRTIO_NET_MTU,
-        .current_mtu = VIRTIO_NET_MTU,
-        .max_frame_size = VIRTIO_NET_FRAME_SIZE,
-        .buffer_alignment = 1,
-        .max_pools = VIRTIO_NET_POOLS,
-        .max_pool_bytes = VIRTIO_NET_POOL_BYTES,
-        .max_registered_bytes = 2 * VIRTIO_NET_POOL_BYTES,
-        .max_slots_per_pool = VIRTIO_NET_SLOTS,
-        .max_queue_pairs = 1,
-        .max_segments = 1,
-        .max_batch_size = VIRTIO_NET_BATCH,
-        .max_pending_batches = VIRTIO_NET_WINDOW,
-        .max_outstanding_tx = VIRTIO_NET_SLOTS,
-        .max_outstanding_rx = VIRTIO_NET_SLOTS,
-        .max_unacked_completions = VIRTIO_NET_JOURNAL,
-        .min_rx_slots = 4
-    };
-
-    // Start the link sequence at 1.
-    device->Link.sequence = 1;
-    device->Link.duplex = CTT_NETADAPTER_DUPLEX_UNKNOWN;
-}
-
 /**
- * @brief Read the MAC address and link status from the same device configuration.
- * 
+ * @brief Read the MAC address in one pass over the device configuration.
+ *
  * @param device Device whose configuration is being read.
  * @param mac Output buffer. Must have room for 6 bytes.
- * @param linkUpOut Receives 1 if the link is up, otherwise 0.
  * @return OS_EOK on success, OS_EBUSY if the configuration changed during the
  *         read, otherwise a read or MAC address error.
  */
 static oserr_t
-__ReadMacAndLinkStatus(
-    _InOut_ VirtioNetDevice_t* device,
-    _Out_ uint8_t              mac[6],
-    _Out_ int*                 linkUpOut)
+__ReadMacAddressOnce(
+    _In_  VirtioNetDevice_t* device,
+    _Out_ uint8_t            mac[6])
 {
     VirtioPciRegion_t* common = &device->Transport.Regions[VIRTIO_PCI_CAP_COMMON_CFG - 1];
     VirtioPciRegion_t* config = &device->Transport.Regions[VIRTIO_PCI_CAP_DEVICE_CFG - 1];
     uint64_t           before, after, value;
-    int                linkUp;
     oserr_t            status;
 
     // Save the generation so we can detect configuration changes during the read.
@@ -115,15 +85,6 @@ __ReadMacAndLinkStatus(
         mac[i] = (uint8_t)value;
     }
 
-    linkUp = 1;
-    if (device->Features & VIRTIO_NET_F_STATUS) {
-        status = VirtioPciRegionRead(config, 6, 2, &value);
-        if (status != OS_EOK) {
-            return status;
-        }
-        linkUp = (value & 1) != 0;
-    }
-
     status = VirtioPciRegionRead(
         common,
         offsetof(VirtioPciCommonConfiguration_t, ConfigGeneration), 
@@ -139,122 +100,124 @@ __ReadMacAndLinkStatus(
     if ((mac[0] & 1) || !(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) {
         return OS_EPROTOCOL;
     }
-    *linkUpOut = linkUp;
     return OS_EOK;
 }
 
-oserr_t
-VirtioNetReadConfiguration(
+/**
+ * @brief Read the MAC address and store it in the device.
+ *
+ * Called once, when the device is created. Clients read the address once per
+ * session, so a later change must not reach the receive filter.
+ *
+ * @param device Device whose features have been negotiated.
+ * @return OS_EOK on success, OS_EBUSY if the configuration changed during every
+ *         attempt, otherwise a read or MAC address error.
+ */
+static oserr_t
+__ReadMacAddress(
     _InOut_ VirtioNetDevice_t* device)
 {
     for (int retry = 0; retry < 8; ++retry) {
-        enum ctt_netadapter_link_status link;
-        oserr_t                         status;
-        uint8_t                         mac[6];
-        int                             linkUp;
-        
-        status = __ReadMacAndLinkStatus(device, mac, &linkUp);
-        if (status == OS_EBUSY) {
-            // The configuration changed during the read. Try again.
-            continue;
-        } else if (status != OS_EOK) {
+        oserr_t status = __ReadMacAddressOnce(device, device->Mac);
+
+        // OS_EBUSY means that the configuration changed during the read. Try
+        // again.
+        if (status != OS_EBUSY) {
             return status;
         }
-
-        // Use the MAC address from the completed configuration read.
-        device->Info.permanent_mac = (struct ctt_netadapter_mac){
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-        };
-        device->Info.current_mac = device->Info.permanent_mac;
-        
-        link = linkUp ? CTT_NETADAPTER_LINK_STATUS_UP : CTT_NETADAPTER_LINK_STATUS_DOWN;
-        if (device->Link.status != link) {
-            // Advance the sequence for this change and notify the active session.
-            if (device->Link.sequence == UINT64_MAX) {
-                // wtf??
-                return OS_EOVERFLOW;
-            }
-            
-            device->Link.sequence++;
-            device->Link.status = link;
-            if (device->Session.Active) {
-                ctt_netadapter_event_link_changed_single(
-                    VirtioNetServer(),
-                    device->Session.Owner,
-                    &device->Session.Identity,
-                    &device->Link
-                );
-            }
-        }
-        return OS_EOK;
     }
     return OS_EBUSY;
 }
 
-void
-VirtioNetBusDeviceDestroy(
-        _In_ BusDevice_t* busDevice)
+oserr_t
+VirtioNetReadLink(
+    _In_  EthernetDevice_t* adapter,
+    _Out_ struct PhyLink*   link)
 {
-    // from_sys_device allocates each identification string separately.
-    // Free the strings before freeing the bus descriptor.
-    if (busDevice == NULL) {
-        return;
+    VirtioNetDevice_t* device = adapter->Controller;
+    uint64_t           value;
+    oserr_t            status;
+
+    // A device without the status field is always connected. The field is read
+    // in one access, so the read needs no check of the configuration generation.
+    *link = (struct PhyLink) { .Carrier = 1, .FullDuplex = 1 };
+    if (!(device->Features & VIRTIO_NET_F_STATUS)) {
+        return OS_EOK;
     }
-    
-    free(busDevice->Base.Identification.Description);
-    free(busDevice->Base.Identification.Manufacturer);
-    free(busDevice->Base.Identification.Product);
-    free(busDevice->Base.Identification.Revision);
-    free(busDevice->Base.Identification.Serial);
-    free(busDevice);
+
+    status = VirtioPciRegionRead(
+        &device->Transport.Regions[VIRTIO_PCI_CAP_DEVICE_CFG - 1],
+        6,
+        sizeof(uint16_t),
+        &value
+    );
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: reading the link state failed: %u", device->BusDevice->Base.Id, status);
+        return status;
+    }
+    if (!(value & 1)) {
+        *link = (struct PhyLink) { 0 };
+    }
+    return OS_EOK;
+}
+
+/**
+ * @brief Publish the adapter to clients, with the link state it has now.
+ *
+ * The common code maps every packet slot through the DMA context of the
+ * transport. Teardown releases the slots before it closes that context.
+ */
+static oserr_t
+__PublishAdapter(
+    _InOut_ VirtioNetDevice_t* device)
+{
+    uuid_t  deviceId = device->BusDevice->Base.Id;
+    oserr_t status;
+
+    // The device writes and reads its header directly in front of each frame.
+    // It takes a frame at any address. The checksum offloads are the ones it
+    // agreed to. Without a backend that handles them, such as QEMU's user
+    // network, it offers none.
+    struct EthernetRegistrationConfig config = {
+        .MinRxSlots = VIRTIO_NET_MIN_RX_SLOTS,
+        .Headroom = sizeof(VirtioNetHeader_t),
+        .BufferAlignment = 1,
+        .Features = VirtioNetChecksumFeatures(device->Features),
+        .Medium = CTT_NETADAPTER_MEDIUM_VIRTUAL
+    };
+
+    device->Adapter.Dma = device->Transport.DmaContext;
+    status = EthernetRegister(&device->Adapter, deviceId, device->Mac, &config);
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: publishing the network adapter failed: %u", deviceId, status);
+        return status;
+    }
+
+    // The adapter starts out with its link down. The caller holds the adapter
+    // lock, so no client sees that. VirtioNetReadLink logs its own failure.
+    return EthernetReadConfiguration(&device->Adapter);
 }
 
 oserr_t
-VirtioNetMetadataAddress(
-    _In_  VirtioNetDevice_t* device,
-    _In_  size_t             offset,
-    _Out_ uint64_t*          addressOut)
-{
-    // Each cell must fit within one DMA segment. The segments are saved during
-    // device creation, so packet submission can use them without mapping again.
-    for (uint32_t index = 0; index < device->MetadataSegmentCount; index++) {
-        if (offset < device->MetadataSegments[index].Length) {
-            if (device->MetadataSegments[index].Length - offset < VIRTIO_NET_METADATA_STRIDE) {
-                return OS_ENOTSUPPORTED;
-            }
-
-            *addressOut = device->MetadataSegments[index].Address + offset;
-            return OS_EOK;
-        }
-        offset -= device->MetadataSegments[index].Length;
-    }
-    return OS_EINVALPARAMS;
-}
-
-VirtioNetDevice_t*
 VirtioNetDeviceCreate(
-        _In_ BusDevice_t* busDevice)
+    _InOut_ VirtioNetDevice_t* device,
+    _In_    BusDevice_t*       busDevice)
 {
-    VirtioNetDevice_t* device = calloc(1, sizeof(*device));
-    oserr_t            status;
-    size_t             offset;
-    uint64_t           metadataAddress;
-    
-    if (device == NULL) {
-        VirtioNetBusDeviceDestroy(busDevice);
-        return NULL;
-    }
-    
+    uuid_t  deviceId = busDevice->Base.Id;
+    oserr_t status;
+
+    // Teardown needs these after a failure of any step below.
     device->BusDevice = busDevice;
     device->EventDescriptor = -1;
-    ELEMENT_INIT(&device->Header, (void*)(uintptr_t)busDevice->Base.Id, device);
-    
-    __DescribeDevice(device);
+    device->Adapter.Operations = &g_operations;
+    device->Adapter.Controller = device;
 
     status = VirtioPciTransportInitialize(busDevice, &device->Transport);
     if (status != OS_EOK) {
-        goto error;
+        ERROR("virtio-net %u: setting up the PCI transport failed: %u", deviceId, status);
+        return status;
     }
+
     status = VirtioPciNegotiateFeatures(
         &device->Transport,
         VIRTIO_NET_FEATURES_WANTED,
@@ -262,100 +225,69 @@ VirtioNetDeviceCreate(
         &device->Features
     );
     if (status != OS_EOK) {
-        goto error;
+        ERROR("virtio-net %u: negotiating the features failed: %u", deviceId, status);
+        return status;
     }
 
-    // Offer the checksum offloads the device agreed to. Without a backend
-    // that handles them, such as QEMU's user network, the device offers none.
-    device->Info.supported_features = VirtioNetChecksumFeatures(device->Features);
-    
-    status = VirtioNetReadConfiguration(device);
+    status = __ReadMacAddress(device);
     if (status != OS_EOK) {
-        goto error;
-    }
-    
-    // Reserve one cache-line-sized cell for each pool slot. It holds the Virtio
-    // header and zero-filled TX padding for that slot, and is kept private from netd.
-    status = DMAAllocate(
-        device->Transport.DmaContext,
-        &(struct DMARequirements) {
-            .Length = VIRTIO_NET_POOLS * VIRTIO_NET_SLOTS * VIRTIO_NET_METADATA_STRIDE,
-            .Alignment = VIRTIO_NET_METADATA_STRIDE
-        },
-        &device->Metadata
-    );
-    if (status != OS_EOK) {
-        goto error;
-    }
-
-    device->MetadataSegments = DMABufferSegments(device->Metadata, &device->MetadataSegmentCount);
-
-    // The allocation may span several DMA segments. Each cell must fit within
-    // one segment, so check all cells before the device can be used.
-    for (offset = 0; offset < DMABufferSize(device->Metadata); offset += VIRTIO_NET_METADATA_STRIDE) {
-        status = VirtioNetMetadataAddress(device, offset, &metadataAddress);
-        if (status != OS_EOK) {
-            ERROR("virtio-net metadata cell at %zu crosses a DMA segment", offset);
-            goto error;
-        }
+        ERROR("virtio-net %u: reading the MAC address failed: %u", deviceId, status);
+        return status;
     }
 
     status = VirtioNetRegisterInterrupt(device);
     if (status != OS_EOK) {
-        goto error;
+        ERROR("virtio-net %u: setting up the interrupt failed: %u", deviceId, status);
+        return status;
     }
-    
-    NOTICE("virtio-net ready device=%u", busDevice->Base.Id);
-    return device;
-error:
-    ERROR("virtio-net initialization failed: %u", status);
-    status = VirtioNetDeviceDestroy(device);
+
+    // The adapter is published last, once everything it can call is in place.
+    status = __PublishAdapter(device);
     if (status != OS_EOK) {
-        VirtioNetRetainDevice(device);
+        return status;
     }
-    return NULL;
+
+    NOTICE("virtio-net ready device=%u", deviceId);
+    return OS_EOK;
 }
 
 oserr_t
 VirtioNetDeviceDestroy(
-        _In_ VirtioNetDevice_t* device)
+    _InOut_ VirtioNetDevice_t* device)
 {
+    uuid_t  deviceId = device->BusDevice->Base.Id;
     oserr_t status;
 
-    if (device == NULL) {
-        return OS_EOK;
+    // Clients must not find the adapter any more, also when a step below fails.
+    // Each step does nothing when its work is already done, so another attempt
+    // can repeat them all.
+    EthernetUnregister(&device->Adapter);
+
+    // The device must have stopped before the interrupt, the packet slots or
+    // the queue memory go away.
+    status = EthernetQueuesReset(&device->Adapter);
+    if (status != OS_EOK) {
+        ERROR("virtio-net %u: stopping the device failed: %u", deviceId, status);
+        return status;
     }
-    
-    if (device->Transport.Device != NULL && !device->Transport.Closing) {
-        status = VirtioNetQueuesReset(device);
-        if (status != OS_EOK) {
-            ERROR("virtio-net queues reset failed: %u", status);
-            return status;
-        }
-    }
-    
+
+    // VirtioNetUnregisterInterrupt logs its own failure.
     status = VirtioNetUnregisterInterrupt(device);
     if (status != OS_EOK) {
         return status;
     }
 
-    status = VirtioNetPoolsDetach(device);
+    // The packet slots are unmapped through the DMA context of the transport,
+    // so they go before it.
+    status = EthernetCleanup(&device->Adapter);
     if (status != OS_EOK) {
-        return status;
-    }
-
-    status = DMAFree(&device->Metadata);
-    if (status != OS_EOK) {
+        ERROR("virtio-net %u: releasing the adapter state failed: %u", deviceId, status);
         return status;
     }
 
     status = VirtioPciTransportDestroy(&device->Transport);
     if (status != OS_EOK) {
-        return status;
+        ERROR("virtio-net %u: releasing the PCI transport failed: %u", deviceId, status);
     }
-    
-    free(device->Closed);
-    VirtioNetBusDeviceDestroy(device->BusDevice);
-    free(device);
-    return OS_EOK;
+    return status;
 }

@@ -48,7 +48,7 @@ struct DMAContext;
 #define ETHERNET_FRAME_SIZE (ETHERNET_MTU + ETHERNET_HEADER_SIZE)
 
 /**
- * @brief MAC requirements used when publishing and starting an adapter.
+ * @brief MAC requirements used when publishing an adapter and opening a session.
  * Common packet, replay and completion capacities remain fixed framework limits.
  * The layout values are reported to the client in get_info, and the common
  * code checks every packet against them before the MAC sees it.
@@ -68,6 +68,8 @@ struct EthernetRegistrationConfig {
     // Optional features the MAC implements, as CTT_NETADAPTER_FEATURE bits.
     // Only TX_CHECKSUM and RX_CHECKSUM are accepted.
     uint64_t Features;
+    // Kind of link that get_info reports to the client. Zero reports WIRED.
+    enum ctt_netadapter_medium Medium;
 };
 
 /**
@@ -99,9 +101,13 @@ struct EthernetRxChecksum {
  * adapter lock again.
  */
 struct EthernetOperations {
-    // Prepare may leave partial state on failure. Stop must handle that state.
+    // Called while a client opens a session, after both pools were mapped and
+    // before the client gets its session. Prepare may leave partial state on
+    // failure. Stop must handle that state.
     oserr_t (*Prepare)(EthernetDevice_t* device);
     oserr_t (*Start)(EthernetDevice_t* device);
+    // Called when the session closes, after a failed Prepare and when the adapter
+    // is cleaned up. The next Prepare belongs to a new session with other pools.
     // OS_EOK confirms that hardware can no longer access packet storage and
     // the MAC has cleared all slot references.
     oserr_t (*Stop)(EthernetDevice_t* device);
@@ -125,7 +131,7 @@ struct EthernetOperations {
  * @brief MAC callbacks and context for one adapter, with private common state.
  * Initialize Operations and Controller in zeroed storage before registration.
  * Dma is the MAC's open DMA context, or NULL. With a context, the common code
- * maps every packet slot of a registered pool for the MAC's device, so the
+ * maps every packet slot of a session for the MAC's device, so the
  * card can read and write client frames directly (see EthernetPacketBeginDma).
  * Without one, the MAC copies frames through the CPU. Set Dma before
  * registration and keep it open until EthernetCleanup has succeeded.
@@ -195,7 +201,7 @@ EthernetFindDevice(
     _In_ uuid_t deviceId);
 
 /**
- * @brief Initialize adapter locking, protocol registration and bounded event sends.
+ * @brief Initialize adapter locking and register the protocol with the server.
  * Call once after the module server has been created, before publishing adapters.
  * @return OS_EOK, or OS_EUNKNOWN if protocol registration fails.
  */
@@ -276,9 +282,10 @@ EthernetPoll(
     _In_ EthernetDevice_t* device);
 
 /**
- * @brief Block new packets and report the first session fault.
+ * @brief Block new packets and report the first session fault. The client also gets
+ * the fault with every drain_end until the session closes.
  * @param device Adapter protected by the adapter lock.
- * @param status Failure to report.
+ * @param status Failure to report. Must not be OS_EOK.
  */
 __EXTERN void
 EthernetFault(
@@ -321,9 +328,8 @@ EthernetPacketPosition(
 /**
  * @brief Get the memory of the mapped pool of one direction.
  *
- * A session has at most one mapped pool per direction, and pools only change
- * while the session is idle. What this returns therefore holds from Prepare
- * until Stop has succeeded.
+ * A session has one pool per direction and keeps both until it is closed. What
+ * this returns therefore holds from Prepare until Stop has succeeded.
  *
  * @param device Registered adapter protected by the adapter lock.
  * @param receive true for the RX pool, false for the TX pool.
@@ -364,7 +370,7 @@ EthernetPacketTxChecksum(
  * @brief Check whether the session enabled an optional feature.
  * @param device Registered adapter protected by the adapter lock.
  * @param feature One CTT_NETADAPTER_FEATURE bit.
- * @return true if the active session asked for the feature at open.
+ * @return true if the session asked for the feature at open.
  */
 __EXTERN bool
 EthernetFeatureEnabled(

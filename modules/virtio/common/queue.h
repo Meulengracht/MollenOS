@@ -69,6 +69,7 @@ struct VirtioSplitQueue {
     uint16_t                    QueueSize;          // Descriptor and ring-entry count.
     uint16_t                    FreeDescriptors;   // Number of entries in FreeList.
     uint16_t                    AvailableIndex;    // Next available-ring index, wrapping at 16 bits.
+    uint16_t                    NotifiedIndex;     // AvailableIndex when a notification was last considered.
     uint16_t                    UsedIndex;          // Next used-ring index, wrapping at 16 bits.
     uint16_t                    InFlight;           // Published chains not yet completed or aborted.
     uint8_t                     NotificationWidth;  // Notify write width in bytes.

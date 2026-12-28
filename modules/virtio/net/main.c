@@ -24,12 +24,9 @@
 #include <ddk/convert.h>
 #include <ddk/utils.h>
 #include <errno.h>
-#include <gracht/link/vali.h>
 #include <io.h>
-#include <internal/_utils.h>
 #include <ioctl.h>
 #include <ioset.h>
-#include <os/usched/mutex.h>
 #include <stddef.h>
 #include <stdlib.h>
 
@@ -38,83 +35,60 @@
 
 #include "virtio-net.h"
 
-extern gracht_server_t*
-__crt_get_module_server(void);
-extern int
-__crt_get_server_iod(void);
-
-static list_t            g_devices = LIST_INIT;
-static list_t            g_cleanupDevices = LIST_INIT;
-static struct usched_mtx g_lock;
+// Every device this module drives, protected by the adapter lock. The key is the
+// device ID. A device whose setup or teardown failed stays here until the module
+// unloads. Clients can't find it, as they look in the list of the common code.
+static list_t g_devices = LIST_INIT;
 
 /**
- * @brief Helper functions
+ * @brief Free a bus descriptor made by from_sys_device, which allocates each
+ * identification string separately.
  */
-
-void VirtioNetLock(void) {
-    usched_mtx_lock(&g_lock);
-}
-
-void VirtioNetUnlock(void) {
-    usched_mtx_unlock(&g_lock);
-}
-
-gracht_server_t* VirtioNetServer(void) {
-    return __crt_get_module_server();
-}
-
-uint64_t VirtioNetGeneration(void) {
-    return GetNativeHandle(__crt_get_server_iod());
-}
-
-VirtioNetDevice_t*
-VirtioNetFindDevice(
-    _In_ uuid_t deviceId)
+static void
+__FreeBusDevice(
+    _In_ BusDevice_t* busDevice)
 {
-    return list_find_value(&g_devices, (void*)(uintptr_t)deviceId);
+    free(busDevice->Base.Identification.Description);
+    free(busDevice->Base.Identification.Manufacturer);
+    free(busDevice->Base.Identification.Product);
+    free(busDevice->Base.Identification.Revision);
+    free(busDevice->Base.Identification.Serial);
+    free(busDevice);
 }
 
-void
-VirtioNetRetainDevice(
+/**
+ * @brief Take a destroyed device off the list and free it with its bus
+ * descriptor. The caller holds the adapter lock.
+ */
+static void
+__ReleaseDevice(
     _In_ VirtioNetDevice_t* device)
 {
-    list_append(&g_cleanupDevices, &device->Header);
+    list_remove(&g_devices, &device->Header);
+    __FreeBusDevice(device->BusDevice);
+    free(device);
 }
 
-VirtioNetDevice_t*
-VirtioNetFindSession(
-    _In_ const struct gracht_message*         message,
-    _In_ const struct ctt_netadapter_session* identity)
+/**
+ * @brief Find the device that an interrupt event belongs to.
+ *
+ * The device can be gone by the time its last event is handled, so the event
+ * names the descriptor and not the device. The caller holds the adapter lock.
+ *
+ * @param descriptor Descriptor that was signaled.
+ * @return The device, or NULL if the descriptor belongs to no device.
+ */
+static VirtioNetDevice_t*
+__FindEventDevice(
+    _In_ int descriptor)
 {
     foreach (element, &g_devices) {
-        VirtioNetDevice_t*  device = element->value;
-        VirtioNetSession_t* session = &device->Session;
-        
-        if (session->Active && session->Owner == message->client &&
-            identity->id == session->Identity.id &&
-            identity->generation == session->Identity.generation) {
+        VirtioNetDevice_t* device = element->value;
+        if (device->EventDescriptor >= 0 && device->EventDescriptor == descriptor) {
             return device;
         }
     }
     return NULL;
-}
-
-bool
-VirtioNetWasClosed(
-    _In_ const struct gracht_message*         message,
-    _In_ const struct ctt_netadapter_session* identity)
-{
-    foreach (element, &g_devices) {
-        VirtioNetDevice_t* device = element->value;
-        for (size_t i = 0; i < device->ClosedCount; ++i) {
-            VirtioNetClosedSession_t* closed = &device->Closed[i];
-            if (closed->Owner == message->client && identity->id == closed->Identity.id &&
-                identity->generation == closed->Identity.generation) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 DDK_IRQ_HANDLER
@@ -154,76 +128,66 @@ OnFastInterrupt(
 oserr_t
 OnLoad(void)
 {
-    usched_mtx_init(&g_lock, USCHED_MUTEX_PLAIN);
-    
-    if (gracht_server_register_protocol(VirtioNetServer(), &ctt_driver_server_protocol) ||
-        gracht_server_register_protocol(VirtioNetServer(), &ctt_netadapter_server_protocol)) {
+    oserr_t status;
+
+    status = EthernetServiceInitialize();
+    if (status != OS_EOK) {
+        ERROR("virtio-net: setting up the common Ethernet service failed: %u", status);
+        return status;
+    }
+
+    if (gracht_server_register_protocol(EthernetServer(), &ctt_driver_server_protocol)) {
+        ERROR("virtio-net: registering the driver protocol failed");
         return OS_EUNKNOWN;
     }
     return OS_EOK;
 }
 
-static void
-__UnloadDevice(
-    _In_ element_t* element,
-    _In_ list_t*    devices)
-{
-    VirtioNetDevice_t* device = element->value;
-    oserr_t            status;
-
-    list_remove(devices, element);
-    status = VirtioNetDeviceDestroy(device);
-    if (status == OS_EOK) {
-        return;
-    }
-
-    // Unload runs at process exit, so there is no later retry and teardown will
-    // reclaim the DMA memory. Stop the device from reaching it over PCI instead.
-    status = VirtioPciTransportDisable(&device->Transport);
-    if (status != OS_EOK) {
-        ERROR("virtio-net device=%u could not be disabled: %u",
-              device->BusDevice->Base.Id, status);
-    }
-}
-
 void
 OnUnload(void)
 {
-    VirtioNetLock();
-    // Devices whose earlier cleanup failed get one more reset attempt here.
-    while (list_count(&g_cleanupDevices) > 0) {
-        __UnloadDevice(list_front(&g_cleanupDevices), &g_cleanupDevices);
-    }
-
+    EthernetLock();
     while (list_count(&g_devices) > 0) {
-        __UnloadDevice(list_front(&g_devices), &g_devices);
+        VirtioNetDevice_t* device = list_front(&g_devices)->value;
+        oserr_t            status;
+
+        // VirtioNetDeviceDestroy logs the step that failed. A device whose
+        // earlier teardown failed gets one more attempt here.
+        status = VirtioNetDeviceDestroy(device);
+        if (status == OS_EOK) {
+            __ReleaseDevice(device);
+            continue;
+        }
+
+        // Unload runs at process exit, so there is no later retry and teardown will
+        // reclaim the DMA memory. Stop the device from reaching it over PCI instead.
+        // Its structures are not freed, as an interrupt could still use them.
+        list_remove(&g_devices, &device->Header);
+        status = VirtioPciTransportDisable(&device->Transport);
+        if (status != OS_EOK) {
+            ERROR("virtio-net device=%u could not be disabled: %u",
+                  device->BusDevice->Base.Id, status);
+        }
     }
-    VirtioNetUnlock();
+    EthernetUnlock();
 }
 
-oserr_t
-OnEvent(
-    _In_ struct ioset_event* event)
+/**
+ * @brief Put the event counter of an interrupt back to zero.
+ *
+ * The counter is 0 or 1, and only a signal that raises it queues an I/O set
+ * event. A handler on another core can raise the counter just before we read it
+ * and queue its event just after. We then take its status here, and its event
+ * finds the counter at 0, so an empty counter is normal. Only this handler reads
+ * the counter, under the adapter lock, and the descriptor is non-blocking.
+ */
+static void
+__ResetEvent(
+    _In_ const VirtioNetDevice_t* device)
 {
-    VirtioNetDevice_t* device;
-    unsigned int       signal;
-    uint8_t            pending;
-    int                raised = 0;
+    unsigned int signal;
+    int          raised = 0;
 
-    if (event == NULL || !(event->events & IOSETSYN)) {
-        return OS_ENOENT;
-    }
-    
-    device = event->data.context;
-    
-    VirtioNetLock();
-
-    // Take the event counter before the pending status. The counter is 0 or
-    // 1, and only a signal that raises it queues an I/O set event. A handler
-    // on another core can raise the counter just before we read it and queue
-    // its event just after. We then take its status here, and its event finds
-    // the counter at 0, so an empty counter is normal. Only this handler reads
-    // the counter, under the module lock, and the descriptor is non-blocking.
     // A raised counter that cannot be read is a fault. libc does not set
     // errno when this read fails, so errno is cleared first.
     if (ioctl(device->EventDescriptor, FIONREAD, &raised)) {
@@ -236,45 +200,131 @@ OnEvent(
                 device->BusDevice->Base.Id, errno);
         }
     }
+}
 
-    // Always take and clear the pending status, also when the counter could
-    // not be read. The fast handler saves its status before it signals.
+/**
+ * @brief Handle a configuration interrupt: check that the device still works,
+ * and read its link again.
+ */
+static void
+__HandleConfigurationChange(
+    _In_ VirtioNetDevice_t* device)
+{
+    uint64_t state;
+    oserr_t  status;
+
+    status = VirtioPciRegionRead(
+        &device->Transport.Regions[VIRTIO_PCI_CAP_COMMON_CFG - 1],
+        offsetof(VirtioPciCommonConfiguration_t, DeviceStatus),
+        sizeof(uint8_t),
+        &state
+    );
+
+    // The device can report the same failure with every interrupt, so it is
+    // logged once. The fault stops the session.
+    if (status != OS_EOK) {
+        WARNING_ONCE(virtio_net_status, "virtio-net device=%u reading the device status failed: %u",
+            device->BusDevice->Base.Id, status);
+        EthernetFault(&device->Adapter, status);
+        return;
+    }
+    if (state & (VIRTIO_STATUS_DEVICE_NEEDS_RESET | VIRTIO_STATUS_FAILED)) {
+        WARNING_ONCE(virtio_net_failed, "virtio-net device=%u reports that it failed, status 0x%x",
+            device->BusDevice->Base.Id, (unsigned int)state);
+        EthernetFault(&device->Adapter, OS_EDEVFAULT);
+        return;
+    }
+
+    // A failed read is logged and faults the session by itself.
+    (void)EthernetReadConfiguration(&device->Adapter);
+}
+
+oserr_t
+OnEvent(
+    _In_ struct ioset_event* event)
+{
+    VirtioNetDevice_t* device;
+    uint8_t            pending;
+
+    if (event == NULL || !(event->events & IOSETSYN)) {
+        return OS_ENOENT;
+    }
+
+    // An event that belongs to no device goes on to the gracht server.
+    EthernetLock();
+    device = __FindEventDevice(event->data.iod);
+    if (device == NULL) {
+        EthernetUnlock();
+        return OS_ENOENT;
+    }
+
+    // Take the event counter before the pending status. The fast handler saves
+    // its status before it signals. The status is also taken when the counter
+    // could not be read.
+    __ResetEvent(device);
     pending = (uint8_t)atomic_exchange(&device->InterruptResource.PendingStatus, 0);
-    
-    // Handle if there are any pending interrupts
+
+    // A device whose setup or teardown failed has no published adapter. The
+    // common code then has no state to work with.
+    if (EthernetFindDevice(device->BusDevice->Base.Id) != &device->Adapter) {
+        EthernetUnlock();
+        return OS_EOK;
+    }
+
     if (pending & VIRTIO_ISR_QUEUE_INTERRUPT) {
-        VirtioNetPoll(device);
+        EthernetPoll(&device->Adapter);
     }
-    
-    // Handle if there is a configuration interrupt pending
     if (pending & VIRTIO_ISR_CONFIG_INTERRUPT) {
-        uint64_t state;
-        oserr_t  status;
-        
-        status = VirtioPciRegionRead(
-            &device->Transport.Regions[VIRTIO_PCI_CAP_COMMON_CFG - 1],
-            offsetof(VirtioPciCommonConfiguration_t, DeviceStatus),
-            sizeof(uint8_t),
-            &state
-        );
-        if (status == OS_EOK &&
-            (state & (VIRTIO_STATUS_DEVICE_NEEDS_RESET | VIRTIO_STATUS_FAILED))) {
-            status = OS_EDEVFAULT;
-        } else if (status == OS_EOK) {
-            status = VirtioNetReadConfiguration(device);
-        }
-        
-        // If reading the device status or the configuration fails, 
-        // we fault the device.
-        if (status != OS_EOK) {
-            VirtioNetFault(device, status);
-        }
+        __HandleConfigurationChange(device);
     }
-    VirtioNetUnlock();
-    
+    EthernetUnlock();
+
     // Recognized events stay consumed even on a device error; never hand the
     // interrupt descriptor to Gracht as though it were an IPC link.
     return OS_EOK;
+}
+
+/**
+ * @brief Set up a device and put it on the list.
+ *
+ * The bus descriptor belongs to the device afterwards, or is freed on failure.
+ * The caller holds the adapter lock.
+ */
+static void
+__AddDevice(
+    _In_ BusDevice_t* busDevice)
+{
+    uuid_t             deviceId = busDevice->Base.Id;
+    VirtioNetDevice_t* device;
+    oserr_t            status;
+
+    if (list_find(&g_devices, (void*)(uintptr_t)deviceId) != NULL) {
+        WARNING("virtio-net device=%u is already registered", deviceId);
+        __FreeBusDevice(busDevice);
+        return;
+    }
+
+    device = calloc(1, sizeof(*device));
+    if (device == NULL) {
+        ERROR("virtio-net device=%u could not be allocated", deviceId);
+        __FreeBusDevice(busDevice);
+        return;
+    }
+    ELEMENT_INIT(&device->Header, (void*)(uintptr_t)deviceId, device);
+    list_append(&g_devices, &device->Header);
+
+    status = VirtioNetDeviceCreate(device, busDevice);
+    if (status == OS_EOK) {
+        return;
+    }
+
+    // A failed setup leaves partial state behind, so tear it down right away. If
+    // that fails too, the device stays on the list until the module unloads.
+    ERROR("virtio-net initialization failed: %u", status);
+    status = VirtioNetDeviceDestroy(device);
+    if (status == OS_EOK) {
+        __ReleaseDevice(device);
+    }
 }
 
 void
@@ -282,8 +332,7 @@ ctt_driver_register_device_invocation(
     _In_ struct gracht_message*   message,
     _In_ const struct sys_device* description)
 {
-    VirtioNetDevice_t* device;
-    BusDevice_t*       busDevice;
+    BusDevice_t* busDevice;
     (void)message;
 
     // Validate the variable wire array before the shared converter copies it
@@ -295,28 +344,17 @@ ctt_driver_register_device_invocation(
     
     busDevice = (BusDevice_t*)from_sys_device(description);
     if (busDevice == NULL) {
+        ERROR("virtio-net: converting a bus device description failed");
         return;
     }
     if (busDevice->Base.Length != sizeof(BusDevice_t)) {
-        VirtioNetBusDeviceDestroy(busDevice);
+        __FreeBusDevice(busDevice);
         return;
     }
-    
-    VirtioNetLock();
 
-    device = VirtioNetFindDevice(busDevice->Base.Id);
-    if (device != NULL) {
-        // Device with this ID already exists, so we cleanup and return.
-        VirtioNetBusDeviceDestroy(busDevice);
-        VirtioNetUnlock();
-        return;
-    }
-    
-    device = VirtioNetDeviceCreate(busDevice);
-    if (device) {
-        list_append(&g_devices, &device->Header);
-    }
-    VirtioNetUnlock();
+    EthernetLock();
+    __AddDevice(busDevice);
+    EthernetUnlock();
 }
 
 void
@@ -324,23 +362,23 @@ ctt_driver_get_device_protocols_invocation(
     _In_ struct gracht_message* message,
     _In_ uuid_t                 deviceId)
 {
-    VirtioNetDevice_t* device;
+    int result;
 
-    VirtioNetLock();
-    device = VirtioNetFindDevice(deviceId);
-    if (device == NULL) {
-        VirtioNetUnlock();
-        return;
+    // Only a published adapter offers the netadapter protocol.
+    EthernetLock();
+    if (EthernetFindDevice(deviceId) != NULL) {
+        result = ctt_driver_event_device_protocol_single(
+            EthernetServer(),
+            message->client,
+            deviceId,
+            "netadapter",
+            SERVICE_CTT_NETADAPTER_ID
+        );
+        if (result) {
+            WARNING("virtio-net device=%u announcing the netadapter protocol failed: %i", deviceId, result);
+        }
     }
-    
-    ctt_driver_event_device_protocol_single(
-        VirtioNetServer(),
-        message->client,
-        deviceId,
-        "netadapter",
-        SERVICE_CTT_NETADAPTER_ID
-    );
-    VirtioNetUnlock();
+    EthernetUnlock();
 }
 
 void
@@ -351,11 +389,16 @@ ctt_driver_ioctl_invocation(
     const uint8_t*         data,
     uint32_t               count)
 {
+    int result;
     (void)deviceId;
     (void)request;
     (void)data;
     (void)count;
-    ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);
+
+    result = ctt_driver_ioctl_response(message, NULL, 0, OS_ENOTSUPPORTED);
+    if (result) {
+        WARNING("virtio-net: answering a driver ioctl failed: %i", result);
+    }
 }
 
 oserr_t
