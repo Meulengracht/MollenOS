@@ -102,6 +102,16 @@ AcpiBusDeviceAt(
     _In_ uint32_t index);
 
 /**
+ * @brief Tells whether the bus lets drivers bind: every device is published, its DMA
+ * route is registered and binding is enabled. The job that releases waiting devices
+ * asks before it binds one (connections.c).
+ *
+ * @return Nonzero when it does.
+ */
+__EXTERN int
+AcpiBusBindingIsEnabled(void);
+
+/**
  * @brief The nearest device above device index that is published. A device
  * whose publication failed is passed by, so its children are still published.
  *

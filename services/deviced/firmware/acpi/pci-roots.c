@@ -24,8 +24,12 @@
  *   A range that can't be used as a window is left out (PCI_WINDOW_LEFT_OUT).
  *   A root without a usable bus range is left out. The other roots stay.
  * Every fault logs one line with the path of the root.
+ *
+ * The ACPI node of a PCI function is found here too. It is the device below the
+ * node of the function's bus whose _ADR names the function.
  */
 
+#include <ddk/devices/acpi.h>
 #include <firmware/acpi/pci.h>
 #include <os/syslog.h>
 #include <stdlib.h>
@@ -63,6 +67,18 @@ struct __PciRoot {
     enum __PciBusRange  BusRange;
 };
 
+/**
+ * The ACPI node of a PCI function that a query found. An entry is never freed or
+ * changed, as deviced's PCI code keeps the pointer to Path. A later query for the
+ * same node gets the same entry.
+ */
+struct __PciNode {
+    ACPI_HANDLE       Handle;
+    char              Path[ACPI_DEVICE_MAX_PATH];
+    struct __PciNode* Next;
+};
+
+static struct __PciNode* g_pciNodes;
 static struct __PciRoot* g_pciRoots;
 static uint32_t          g_pciRootCount;
 static oserr_t           g_pciRootStatus = OS_ENOENT;
@@ -744,11 +760,32 @@ AcpiPciScan(void)
     AcpiPciReadMotherboard();
 }
 
+// Tells whether _STA lets a device be used as the node of a function: it is
+// present and enabled, or it has no _STA. A device whose _STA fails is not used.
+// Firmware may list several devices with one _ADR and hide all but one.
+static int
+__IsUsableNode(
+    _In_ ACPI_HANDLE handle)
+{
+    ACPI_STATUS status;
+    UINT64      value;
+
+    status = __Integer(handle, "_STA", &value);
+    if (status == AE_NOT_FOUND) {
+        return 1;
+    }
+    return ACPI_SUCCESS(status) && (value & 3) == 3;
+}
+
+// Finds the device below parent whose _ADR is address. When isUsable is given, a
+// device that it refuses does not count. Returns OS_ENOENT when there is none,
+// and OS_EINVALPARAMS when there are two.
 static oserr_t
-__BridgeHandle(
-    _In_  ACPI_HANDLE                  parent,
-    _In_  const struct AcpiPciAddress* address,
-    _Out_ ACPI_HANDLE*                 result)
+__FindChild(
+    _In_     ACPI_HANDLE                  parent,
+    _In_     const struct AcpiPciAddress* address,
+    _In_Opt_ int                        (*isUsable)(ACPI_HANDLE handle),
+    _Out_    ACPI_HANDLE*                 result)
 {
     ACPI_HANDLE child = NULL;
     ACPI_HANDLE match = NULL;
@@ -761,7 +798,7 @@ __BridgeHandle(
             break;
         }
         if (ACPI_FAILURE(status)) {
-            // A namespace error does not mean the bridge is missing. Returning
+            // A namespace error does not mean the device is missing. Returning
             // OS_ENOENT here would let deviced swizzle past a firmware lookup
             // that failed.
             return OS_EUNKNOWN;
@@ -775,7 +812,8 @@ __BridgeHandle(
             return OS_EUNKNOWN;
         }
 
-        if (adr == ((UINT64)address->Device << 16 | address->Function)) {
+        if (adr == ((UINT64)address->Device << 16 | address->Function) &&
+            (isUsable == NULL || isUsable(child))) {
             if (match) {
                 return OS_EINVALPARAMS;
             }
@@ -788,6 +826,62 @@ __BridgeHandle(
     }
 
     *result = match;
+    return OS_EOK;
+}
+
+// Finds the ACPI node of a function below the node of its bus, and keeps it in
+// g_pciNodes. OS_ENOENT means that the function has none.
+static oserr_t
+__FindFunctionNode(
+    _In_  ACPI_HANDLE                  bus,
+    _In_  const struct AcpiPciAddress* address,
+    _Out_ struct AcpiPciNode*          result)
+{
+    struct __PciNode* node;
+    struct __PciNode* known;
+    ACPI_HANDLE       handle;
+    ACPI_BUFFER       buffer;
+    ACPI_STATUS       acpiStatus;
+    oserr_t           status;
+
+    status = __FindChild(bus, address, __IsUsableNode, &handle);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    node = malloc(sizeof(struct __PciNode));
+    if (node == NULL) {
+        ERROR("ACPI PCI: no memory for the node of function %u.%u", address->Device, address->Function);
+        return OS_EOOM;
+    }
+
+    node->Handle = handle;
+    buffer.Length = sizeof(node->Path);
+    buffer.Pointer = &node->Path[0];
+    acpiStatus = AcpiGetName(handle, ACPI_FULL_PATHNAME, &buffer);
+    if (ACPI_FAILURE(acpiStatus)) {
+        ERROR("ACPI PCI: the path of the node of function %u.%u can't be read: %s",
+              address->Device, address->Function, AcpiFormatException(acpiStatus));
+        free(node);
+        return OS_EUNKNOWN;
+    }
+
+    // The path is compared too, as ACPICA may reuse the handle of a device whose
+    // table was unloaded.
+    for (known = g_pciNodes; known != NULL; known = known->Next) {
+        if (known->Handle == handle && !strcmp(known->Path, node->Path)) {
+            free(node);
+            node = known;
+            break;
+        }
+    }
+    if (known == NULL) {
+        node->Next = g_pciNodes;
+        g_pciNodes = node;
+    }
+
+    result->Handle = node->Handle;
+    result->Path = node->Path;
     return OS_EOK;
 }
 
@@ -828,7 +922,7 @@ AcpiPciQuery(
         return g_pciRootStatus;
     }
 
-    if (query->Type > AcpiPciQueryMotherboard || query->Reserved ||
+    if (query->Type > AcpiPciQueryNode || query->Reserved ||
         query->BridgeCount > ACPI_PCI_MAX_BRIDGES) {
         return OS_EINVALPARAMS;
     }
@@ -867,8 +961,10 @@ AcpiPciQuery(
         return OS_EOK;
     }
 
-    if (query->Address.Device > 31 || query->Address.Function > 7 ||
-        query->Pin < 1 || query->Pin > 4) {
+    if (query->Address.Device > 31 || query->Address.Function > 7) {
+        return OS_EINVALPARAMS;
+    }
+    if (query->Type == AcpiPciQueryNode ? query->Pin != 0 : query->Pin < 1 || query->Pin > 4) {
         return OS_EINVALPARAMS;
     }
 
@@ -878,10 +974,13 @@ AcpiPciQuery(
             return OS_EINVALPARAMS;
         }
 
-        status = __BridgeHandle(bus, &query->Bridges[index], &bus);
+        status = __FindChild(bus, &query->Bridges[index], NULL, &bus);
         if (status != OS_EOK) {
             return status;
         }
+    }
+    if (query->Type == AcpiPciQueryNode) {
+        return __FindFunctionNode(bus, &query->Address, &result->Node);
     }
     return AcpiPciRoute(bus, query, &result->Interrupt);
 }

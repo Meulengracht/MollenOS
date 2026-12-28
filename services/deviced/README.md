@@ -96,7 +96,7 @@ deviced runs the one AML interpreter of the system. The kernel runs no AML
 | `sci.c`, `sci.h` | The SCI of x86 (D8): the PM1 and GPE event blocks, the SCI line with its fast handler, and the SCI job, which runs ACPICA's SCI handler. `sci.h` describes the page shared with the fast handler and the rules both sides follow. |
 | `sci-registers.c` | The fast handler of the SCI and deviced's side of those rules: the enable values ACPICA sees, its writes, and the give-back of masked events. Holds no ACPICA, so `testing/acpi/sci_test.py` checks it against every interleaving. |
 | `sci-event.c` | The event the fast handler signals and the I/O set the SCI job waits on. |
-| `pci-roots.c` | The PCI roots, their bus ranges and windows, and the answer to the PCI query. |
+| `pci-roots.c` | The PCI roots, their bus ranges and windows, the ACPI node of a PCI function, and the answer to the PCI query. |
 | `pci-motherboard.c` | The address ranges that the motherboard devices use (`PNP0C01`, `PNP0C02`). A new PCI address must keep out of them. |
 | `pci-dma.c` | `_CCA` and `_DMA` of a root, combined with what the kernel's tables say (`FirmwareDmaQuery`). |
 | `pci-routing.c` | `_PRT` and the link devices of PCI interrupt routes. On x86 a link that firmware set up keeps its IRQ, and every other link gets the IRQ with the lowest penalty, as Linux's `pci_link.c` picks it. |
@@ -187,7 +187,9 @@ and the port windows of the OS layer. A region of any other space (an
 embedded controller, GPIO, a serial bus) has no handler, and AML that
 touches one fails.
 `testing/acpi/acpi_bus_test.py` runs the evaluation through the bus, the AML
-thread and ACPICA (`acpi_bus_evaluate.py`).
+thread and ACPICA (`acpi_bus_evaluate.py`). The driver of a PCI function can send
+the same request for the ACPI node of its function (see "The ACPI node of a PCI
+function" below).
 
 `bus/pci/` handles PCI.
 
@@ -212,7 +214,9 @@ thread and ACPICA (`acpi_bus_evaluate.py`).
 | `interrupts.c`, `msi.c`, `msix.c`, `msix-device.c` | Interrupt routing, MSI and MSI-X. |
 | `dma.c` | The DMA address rules of a host. Device addresses for translated DMA stay out of its windows and of the ranges that were left out. |
 | `isolation.c` | The checks that decide how a function behind an IOMMU gets a translated DMA domain: the bridge rule, the ACS rule, and the group of functions that must share one domain. |
-| `acpi-query.c` | Sends the PCI code's queries about roots, interrupt routes and DMA to the AML thread. |
+| `acpi-query.c` | Sends the PCI code's queries about roots, interrupt routes, DMA and ACPI nodes to the AML thread, and the evaluation of an object of a node. |
+| `power.c`, `power.h` | Switches a function on before its driver starts. |
+| `acpi-node.c`, `acpi-node.h` | The ACPI node of a function: finding it, and what the function's driver can do with it. |
 | `function-handlers.c` | Functions that carry a bus of their own. The RP1 is the only one. |
 | `strings.c` | The table of class names, for the log and the device records. |
 
@@ -329,6 +333,78 @@ binds to it and shows images of the display contract. A machine without a
 framebuffer, or one in the text mode of a PC, gets no device. Raspberry Pi builds do
 not have the step, as `modules/graphics/bcm-display` takes the display from the
 firmware there.
+
+## The ACPI node of a PCI function
+
+Firmware can describe a PCI function in the ACPI tables too. The device there has
+an `_ADR` with the device and function number, and it sits below the device of the
+bus that the function is on. This is the ACPI node of the function. It holds
+methods of the function and the devices behind it. An I2C controller is an example:
+its node has the bus timing, and the touchpad is a child of the node.
+
+deviced looks for the node when it publishes the function (`PciAcpiNodeFind`), and
+only when the function can get a driver. A node that `_STA` hides does not count.
+Two usable nodes for one function are a firmware fault. The function then works
+without a node, with one warning. A function without a node logs nothing.
+
+The driver of the function never names a path. deviced takes the node of the
+driver's own function for these requests:
+
+- `DeviceControllerEnable` with `DEVICE_CONTROLLER_I2C` makes the function the
+  controller for the path of its node. The devices of the ACPI device bus that wait
+  for that path are then given to their drivers, as behind a controller of that bus.
+  The rules are the same too: the function must be prepared first, and `DeviceStop`
+  is refused until the driver has disabled the controller. GPIO is refused. The
+  interrupt pins of a GPIO controller are found through the `_CRS` of its ACPI
+  device, and deviced reads no `_CRS` for the node of a PCI function.
+- `DeviceAcpiEvaluate` runs one object directly below the node. The limits are those
+  of an ACPI device: no reserved name except `_DSM`, the same sizes, and one
+  evaluation at a time for each function.
+
+When the driver ends, the controller ends with it (`__PciDriverLost`), and the node
+stays for the next driver. When the host is removed, the controllers end after the
+registry has let go of the functions, and then the nodes are freed. At a shutdown such
+a driver is stopped late, like every controller.
+
+PCI functions are published before the ACPI devices, so a PCI driver can enable a
+controller while the ACPI device bus is still starting. A device that already waits is
+not released at that moment, as its DMA route is not registered yet. The bus releases
+it once it has enabled binding (`AcpiBusBindingIsEnabled`). A device that waits for another
+controller as well gets one debug line then, `acpi: <path> still waits for gpio <controller>`.
+
+`testing/firmware/pci-acpi-node-test.sh` tests what the driver can do with the node. The
+search in the namespace is in `testing/acpi/test_pci.py`, and the start order in
+`testing/acpi/acpi_bus_test.py`. `testing/virtio_boot.py --pci-acpi-node` boots a driver
+that uses its node (BUILDING.md, "The ACPI node of a PCI function on QEMU").
+
+## Switching a PCI function on
+
+A PCI function can be handed over switched off. In the power state D3 it answers
+configuration reads and nothing else. Some PCs leave their I2C controllers like that. deviced
+brings such a function to D0, the state in which it works, before a driver is told about it
+(`PciPowerOn`). `__PublishPciDevice` asks for it before the registry knows the function, and
+only when the manifest of a driver matches. A function that no driver takes stays as it is.
+
+The order is that of Linux (`pci_power_up`):
+
+1. Read the power state. In D0 nothing more happens, and nothing is logged. A function
+   without a power management capability is left alone.
+2. Run `_PS0` of the function's ACPI node, if there is one. `_PS3` and the other power methods
+   of a device never run. A driver can't ask for any of them, as its evaluate request refuses
+   the names.
+3. Read the state again. When it is still not D0, write 0 to the power register and wait
+   10 ms.
+4. Write every BAR again from deviced's record, each with decoding off, and read it back. A
+   chip may lose its BARs on the way from D3 to D0, and a firmware method may clear them.
+
+One debug line then says what was done. A function that does not reach D0, or whose BAR does
+not take its address, is published without a driver, with an error line. When the old
+registers can't be put back after such a BAR, the whole host stops, as for a new address. The
+PCI critical section is held for each access, and never while `_PS0` runs or the 10 ms pass.
+deviced never switches a function off.
+
+`testing/firmware/pci-power-test.sh` tests the step on the host. BUILDING.md, "PCI functions
+that are switched off on QEMU", has the boots.
 
 ## Where chip register code lives
 

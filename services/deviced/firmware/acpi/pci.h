@@ -17,7 +17,8 @@
  * The PCI facts that deviced reads from the ACPI namespace (stage A3 of
  * docs/acpi-device-bus-design.md):
  *   pci-roots.c    the PCI roots, their bus ranges and windows (_STA, _SEG,
- *                  _BBN, _CRS), and the answer to a PCI query.
+ *                  _BBN, _CRS), the ACPI node of a PCI function, and the
+ *                  answer to a PCI query.
  *   pci-motherboard.c
  *                  the ranges of the motherboard devices (PNP0C01, PNP0C02).
  *   pci-dma.c      _CCA and _DMA of a root, combined with what the kernel's

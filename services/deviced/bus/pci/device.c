@@ -30,6 +30,7 @@
 #include <ddk/utils.h>
 #include <string.h>
 
+#include <bus/pci/acpi-node.h>
 #include <bus/pci/host-private.h>
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/config.h>
@@ -492,7 +493,8 @@ __PciResourcesRequest(
 // OSIOCTLREQUEST_DEVICE_SET_STAGE: every stage enables memory decoding, and
 // DeviceStart also enables the device and bus mastering. A function with a
 // memory BAR without an address refuses the first two. DeviceStop is accepted.
-// It leaves decoding off and turns bus mastering off.
+// It leaves decoding off and turns bus mastering off. A function that works as the
+// controller of its ACPI node can't be stopped.
 static oserr_t
 __PciStageRequest(
     _In_ PciDevice_t* device,
@@ -518,6 +520,14 @@ __PciStageRequest(
         return OS_EINVALPARAMS;
     }
     
+    if (stage == DeviceStop) {
+        // Logs its own refusal.
+        status = PciAcpiNodeStop(device);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+
     if (stage != DeviceStop || !PciFunctionHasUnplacedBar(device->Resources.Bars, 0)) {
         stageControl.Flags = DEVICEMANAGER_IOCTL_MMIO_ENABLE;
     }
@@ -528,7 +538,14 @@ __PciStageRequest(
     PciCriticalSectionEnter();
     status = __PciSetBusControl(device, &stageControl);
     PciCriticalSectionLeave();
-    return status;
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    if (stage != DeviceStop) {
+        PciAcpiNodePrepare(device);
+    }
+    return OS_EOK;
 }
 
 // OSIOCTLREQUEST_BUS_CONTROL: changes the command register of the device.
@@ -556,7 +573,8 @@ __PciBusControlRequest(
 
 // Sorts a request for one PCI function to its handler. Each handler checks
 // its own buffer. Requests that touch the configuration space run inside the
-// PCI critical section.
+// PCI critical section. The requests for the ACPI node of the function run without
+// it, as an evaluation waits for the AML thread.
 static oserr_t
 __PciBusControl(
     _In_ void*               context,
@@ -567,8 +585,6 @@ __PciBusControl(
 {
     PciDevice_t* device = context;
     oserr_t      status;
-
-    (void)principal;
 
     switch (request) {
         case OSIOCTLREQUEST_DEVICE_RESOURCES:
@@ -588,6 +604,13 @@ __PciBusControl(
 
         case OSIOCTLREQUEST_BUS_CONTROL:
             return __PciBusControlRequest(device, buffer, length);
+
+        case OSIOCTLREQUEST_CONTROLLER_ENABLE:
+        case OSIOCTLREQUEST_CONTROLLER_DISABLE:
+            return PciAcpiNodeController(device, principal, request, buffer, length);
+
+        case OSIOCTLREQUEST_ACPI_EVALUATE:
+            return PciAcpiNodeEvaluate(device, buffer, length);
 
         default:
             WARNING("__PciBusControl: unsupported request %u for %u:%u:%u.%u",
@@ -881,13 +904,15 @@ __PciReleaseMessageInterrupts(
 // DriverLost: the process of the function's driver has ended. The BARs and
 // the published I/O handles stay with the function for its next driver.
 // Steps:
-// 1. Turn off bus mastering and the memory and I/O decoding in the command
+// 1. End the controller of the function's ACPI node, so no device is told to use the
+//    ended driver. This runs before the PCI critical section is entered.
+// 2. Turn off bus mastering and the memory and I/O decoding in the command
 //    register, so the function can no longer write memory or send message
 //    interrupts. While MSI-X is reserved, memory decoding stays on until the
 //    table is restored, and the release then turns it off.
-// 2. Release the MSI or MSI-X reservation, so a later driver may write the
+// 3. Release the MSI or MSI-X reservation, so a later driver may write the
 //    configuration space again (__PciIoctlDevice).
-// Both run in the PCI critical section, as every configuration write does.
+// The last two run in the PCI critical section, as every configuration write does.
 // A failed step is logged, and the next one still runs.
 static void
 __PciDriverLost(
@@ -903,6 +928,8 @@ __PciDriverLost(
     oserr_t                    status;
     int                        msiReserved;
     int                        msixReserved;
+
+    PciAcpiNodeDriverLost(device);
 
     PciCriticalSectionEnter();
     msiReserved = device->Msi.Stage != PciMsiUnused;

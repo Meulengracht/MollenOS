@@ -188,9 +188,9 @@ struct DmControllerPinState {
  * controller's device, whose record points back here while this one exists.
  * Kinds holds the enabled DEVICE_CONTROLLER_* bits. State starts as
  * DmControllerWorking and only ever changes to DmControllerEnded.
- * AcpiPath is the namespace path of a device of the ACPI device bus, which
- * keys its record (DmControllerFindAcpi), and NULL for a Device Tree device.
- * The ACPI bus keeps the string for the lifetime of deviced.
+ * AcpiPath is the namespace path of a device of the ACPI device bus, or of the
+ * ACPI node of a PCI function. It keys the record (DmControllerFindAcpi), and is
+ * NULL for a Device Tree device. The string stays valid for the lifetime of deviced.
  * GpioNode, PinsNode, I2cNode, Resets.Node and PowerDomains.Node are
  * FDT_CONTROLLER_NONE while their kind is not enabled. ClockNodeCount is zero
  * then. A device of the ACPI device bus has no nodes, so they stay

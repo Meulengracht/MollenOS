@@ -14,12 +14,14 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The ACPI PCI query of the PCI code. See acpi-query.h.
+ * The ACPI requests of the PCI code. See acpi-query.h.
  */
 
 #include <bus/pci/acpi-query.h>
+#include <ddk/utils.h>
 
 #if defined(__OSCONFIG_ACPI_SUPPORT)
+#include <firmware/acpi/evaluate.h>
 #include <firmware/acpi/namespace.h>
 #endif
 
@@ -34,6 +36,55 @@ PciAcpiQuery(
     // A build without ACPI has no namespace to ask.
     (void)query;
     (void)result;
+    return OS_ENOTSUPPORTED;
+#endif
+}
+
+oserr_t
+PciAcpiEvaluate(
+    _In_    void*                             handle,
+    _In_    const char*                       path,
+    _InOut_ struct DeviceAcpiEvaluateRequest* request)
+{
+#if defined(__OSCONFIG_ACPI_SUPPORT)
+    oserr_t status;
+
+    // Logs its own refusal.
+    status = AcpiEvaluateCheckRequest(path, request);
+    if (status != OS_EOK) {
+        return status;
+    }
+    return AcpiNamespaceEvaluate(handle, path, request);
+#else
+    // A build without ACPI has no node to evaluate.
+    (void)handle;
+    (void)path;
+    (void)request;
+    return OS_ENOTSUPPORTED;
+#endif
+}
+
+oserr_t
+PciAcpiPowerOn(
+    _In_ void*       handle,
+    _In_ const char* path)
+{
+#if defined(__OSCONFIG_ACPI_SUPPORT)
+    DeviceAcpiCall_t call;
+    oserr_t          status;
+
+    // AcpiEvaluateCheckRequest is for the requests of drivers and is not asked. It
+    // refuses every power method.
+    status = DeviceAcpiCallInitialize(&call, "_PS0");
+    if (status != OS_EOK) {
+        ERROR("PciAcpiPowerOn: the request for _PS0 of %s could not be made (%u)", path, status);
+        return status;
+    }
+    return AcpiNamespaceEvaluate(handle, path, &call.Request);
+#else
+    // A build without ACPI has no node to switch on.
+    (void)handle;
+    (void)path;
     return OS_ENOTSUPPORTED;
 #endif
 }

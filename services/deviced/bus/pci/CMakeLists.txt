@@ -2,6 +2,7 @@
 add_subdirectory(hosts)
 
 add_library(deviced-pci STATIC
+    acpi-node.c
     acpi-query.c
     bar-assignment.c
     bar-placement.c
@@ -26,6 +27,7 @@ add_library(deviced-pci STATIC
     msi.c
     msix-device.c
     msix.c
+    power.c
     publish.c
     scan.c
     strings.c

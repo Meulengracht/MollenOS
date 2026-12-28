@@ -222,9 +222,17 @@
 #define PCI_CAPABILITY_CONTROL_OFFSET         2U
 
 // PCI Capability IDs
+#define PCI_CAPABILITY_ID_POWER               0x01U
 #define PCI_CAPABILITY_ID_MSI                 0x05U
 #define PCI_CAPABILITY_ID_EXPRESS             0x10U
 #define PCI_CAPABILITY_ID_MSIX                0x11U
+
+// Power management capability. The low two bits of its control and status register
+// hold the power state of the function, 0 for D0 up to 3 for D3. The register has 16
+// bits. Writing 0 selects D0 and turns wake events off. It leaves the wake status bit
+// (15) alone, as that bit is cleared by writing 1.
+#define PCI_POWER_CONTROL_OFFSET              4U
+#define PCI_POWER_STATE_MASK                  0x0003U
 
 // A capability list is at most this long: 192 bytes after the standard header,
 // with each entry at least 4 bytes. A longer walk means the list loops.

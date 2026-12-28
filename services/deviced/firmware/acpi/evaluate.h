@@ -17,7 +17,8 @@
  * Evaluation of one object of a device for the device's driver
  * (OSIOCTLREQUEST_ACPI_EVALUATE, ddk/devices/acpi-evaluate.h). The ACPI
  * device bus (bus/acpi/device.c) checks the request with
- * AcpiEvaluateCheckRequest and hands it to AcpiNamespaceEvaluate, which
+ * AcpiEvaluateCheckRequest and hands it to AcpiNamespaceEvaluate, as the PCI
+ * code does for the ACPI node of a function (bus/pci/acpi-query.c). That call
  * queues it for the AML thread (namespace.c). On the AML thread,
  * AcpiEvaluateRun (evaluate.c) finds the object, runs it and packs the
  * result. This header does not include ACPICA, so the bus cannot call it.
@@ -35,7 +36,8 @@
 /**
  * @brief The input and the result of one evaluation, as the request to the
  * AML thread holds them.
- *   Device  The ACPICA handle of the device (AcpiNode.Handle).
+ *   Device  The ACPICA handle of the device (AcpiNode.Handle or
+ *           AcpiPciNode.Handle).
  *   Path    The path of the device, which must still name Device.
  *   Call    The request of the driver: the name and the arguments on the
  *           way in, the result on the way out.

@@ -27,9 +27,12 @@
 #include <bus/pci/discovery.h>
 #include <bus/pci/interrupts.h>
 #include <bus/pci/strings.h>
+#include <bus/pci/acpi-node.h>
+#include <bus/pci/power.h>
 #include <core/dma.h>
 #include <core/io.h>
 #include <device-bus.h>
+#include <drivers.h>
 #include <firmware/bindings/pci.h>
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/bus.h>
@@ -138,6 +141,37 @@ __PciToDevSubClass(
     return ((interface & 0xFFFF) << 16 | 0);
 }
 
+// Tells whether one of the drivers of the system takes a function. The list of drivers is
+// complete here. It is made from the ramdisk in a job that runs to its end before the job
+// that starts the buses (DmDriversInitialize).
+static int
+__HasMatchingDriver(
+    _In_ const BusDevice_t* device)
+{
+    struct DriverIdentification identification = {
+        .Kind = DriverIdentityBus,
+        .VendorId = device->Base.VendorId,
+        .ProductId = device->Base.ProductId,
+        .Class = device->Base.Class,
+        .Subclass = device->Base.Subclass
+    };
+
+    return DmDriverAnyMatches(&identification);
+}
+
+// Switches a function on when a driver takes it. A function that no driver takes stays in
+// the power state it has. On an error the function must get no driver.
+static oserr_t
+__SwitchOnForDriver(
+    _In_ PciDevice_t*       pciDevice,
+    _In_ const BusDevice_t* device)
+{
+    if (!PciDeviceAllowsDriverBinding(pciDevice) || !__HasMatchingDriver(device)) {
+        return OS_EOK;
+    }
+    return PciPowerOn(pciDevice);
+}
+
 static oserr_t
 __PublishPciDevice(
     _In_ PciDevice_t* pciDevice)
@@ -151,6 +185,7 @@ __PublishPciDevice(
     };
 
     BusDevice_t* device;
+    int          allowBinding;
     oserr_t      status;
 
     TRACE("__PublishPciDevice(%u:%u:%u.%u)", pciDevice->Host->Identification.Segment,
@@ -214,14 +249,33 @@ __PublishPciDevice(
 #endif
     }
 
+    // The driver of the function may use its ACPI node as soon as it starts. The
+    // lookup waits for the AML thread, and no lock is held here.
+    PciAcpiNodeFind(pciDevice);
+
     // Keep the I/O handles in the PCI inventory if registration fails, so host
     // cleanup can retry releasing them before freeing the PCI inventory entry.
     memcpy(pciDevice->PublishedIo, device->IoSpaces, sizeof(pciDevice->PublishedIo));
+
+    // The registry does not know the function yet, so no driver can use it before it is
+    // switched on. The BARs have their final addresses, which are written again then.
+    // An error is logged there, and it costs this function its driver.
+    status = __SwitchOnForDriver(pciDevice, device);
+    allowBinding = status == OS_EOK && PciDeviceAllowsDriverBinding(pciDevice);
+    if (status != OS_EOK && pciDevice->Host->Status.State == PciHostConfigurationUnknown) {
+        ERROR("__PublishPciDevice: host %u stops, the registers of %u:%u:%u.%u could not be put back (%u)",
+            pciDevice->Host->Identification.HostId, pciDevice->Host->Identification.Segment,
+            pciDevice->Bus, pciDevice->Slot, pciDevice->Function, pciDevice->Host->Status.Error);
+        free(device->Base.Identification.Description);
+        free(device);
+        return pciDevice->Host->Status.Error;
+    }
+
     registration.Description = &device->Base;
     status = DmPublicationAdd(
         &pciDevice->Host->Publication.Group,
         &registration,
-        PciDeviceAllowsDriverBinding(pciDevice),
+        allowBinding,
         &pciDevice->DeviceId
     );
 
@@ -379,6 +433,24 @@ __PciReleasePublishedIo(
     return OS_EOK;
 }
 
+// Ends the controllers of a tree that is no longer published, and frees its ACPI
+// nodes. Stops at the first controller record that is still in use, and a retry goes
+// on from there.
+static oserr_t
+__PciRemoveAcpiNodes(
+    _In_ PciDevice_t* device)
+{
+    oserr_t status;
+
+    foreach (element, &device->Children) {
+        status = __PciRemoveAcpiNodes(element->value);
+        if (status != OS_EOK) {
+            return status;
+        }
+    }
+    return PciAcpiNodeRemove(device);
+}
+
 // Runs the PrepareHardware callback of one function. DmDmaBeginHostStart takes
 // the DMA lock and refuses a host that must stay stopped. The function is the
 // DMA host of the devices behind it.
@@ -515,6 +587,11 @@ PciUnpublishDevice(
     if (status != OS_EOK) {
         WARNING("PciUnpublishDevice: publication removal incomplete for host %u segment %u (%u)",
             device->Host->Identification.HostId, device->Host->Identification.Segment, status);
+        return status;
+    }
+
+    status = __PciRemoveAcpiNodes(device);
+    if (status != OS_EOK) {
         return status;
     }
 

@@ -38,52 +38,60 @@ __SwizzleInterruptPin(
     return (((pin - 1) + device) % 4) + 1;
 }
 
-static oserr_t
-__QueryAcpiInterrupt(
-    _In_  PciDevice_t*             device,
-    _In_  unsigned int             pin,
-    _Out_ struct AcpiPciInterrupt* result)
+oserr_t
+PciAcpiQuerySetFunction(
+    _In_    const PciDevice_t*   device,
+    _InOut_ struct AcpiPciQuery* query)
 {
-    struct AcpiPciQuery query = { .Type = AcpiPciQueryInterrupt };
-    union AcpiPciResult response;
-    PciDevice_t*        bridge;
-    unsigned int        count = 0;
-    unsigned int        index;
-    oserr_t             status;
+    const PciDevice_t* bridge;
+    unsigned int       count = 0;
+    unsigned int       index;
 
-    query.RootId = device->Host->AcpiRootId;
-    query.Address.Device = device->Slot;
-    query.Address.Function = device->Function;
-    query.Pin = pin;
+    query->RootId = device->Host->AcpiRootId;
+    query->Address.Device = device->Slot;
+    query->Address.Function = device->Function;
 
-    // The query holds the device address and, separately, the bridges on the path
-    // from the root down to it. This is how the namespace code finds the bus the
-    // device sits on. Bus numbers cannot be used for this, as they do not point to
-    // AML nodes and are not unique across segments.
     for (bridge = device->Parent; bridge != device->Host->RootDevice; bridge = bridge->Parent) {
         if (!bridge) {
-            ERROR("__QueryAcpiInterrupt: device %u:%u.%u has a broken parent chain after %u bridges",
+            ERROR("PciAcpiQuerySetFunction: device %u:%u.%u has a broken parent chain after %u bridges",
                 device->Bus, device->Slot, device->Function, count);
             return OS_EINVALPARAMS;
         }
 
         if (count == ACPI_PCI_MAX_BRIDGES) {
-            ERROR("__QueryAcpiInterrupt: device %u:%u.%u is behind more than %u bridges",
+            ERROR("PciAcpiQuerySetFunction: device %u:%u.%u is behind more than %u bridges",
                 device->Bus, device->Slot, device->Function, ACPI_PCI_MAX_BRIDGES);
             return OS_EINVALPARAMS;
         }
         count++;
     }
     
-    query.BridgeCount = count;
-    
+    query->BridgeCount = count;
+
     index = count;
     for (bridge = device->Parent; index > 0; bridge = bridge->Parent) {
         index--;
-        query.Bridges[index].Device = bridge->Slot;
-        query.Bridges[index].Function = bridge->Function;
+        query->Bridges[index].Device = bridge->Slot;
+        query->Bridges[index].Function = bridge->Function;
     }
-    
+    return OS_EOK;
+}
+
+static oserr_t
+__QueryAcpiInterrupt(
+    _In_  PciDevice_t*             device,
+    _In_  unsigned int             pin,
+    _Out_ struct AcpiPciInterrupt* result)
+{
+    struct AcpiPciQuery query = { .Type = AcpiPciQueryInterrupt, .Pin = pin };
+    union AcpiPciResult response;
+    oserr_t             status;
+
+    status = PciAcpiQuerySetFunction(device, &query);
+    if (status != OS_EOK) {
+        return status;
+    }
+
     // OS_ENOENT means the routing table has no entry for this device. That
     // is a normal answer and the caller tries the bridge above. The caller
     // logs other failures together with the root.

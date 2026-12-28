@@ -260,6 +260,27 @@ PciRefuseUnregisteredBars(
     _In_ const DeviceIo_t  ioSpaces[PCI_BAR_COUNT]);
 
 /**
+ * @brief Writes every BAR of a function again with the address in its description. Used
+ * after the function was switched on, as it may have lost its BARs (power.h).
+ *
+ * A BAR without an address is left alone, and so is one that was refused. Each BAR is
+ * written with decoding off and read back, and the command register is put back, as when
+ * PciAssignHostBars gives out a new address. The same rules hold for a BAR or a command
+ * register that does not take its value. The caller must not hold the PCI critical
+ * section.
+ *
+ * @param device  The function.
+ * @param barsOut Receives a bit for each BAR that was written, BAR0 in bit 0. Valid only
+ *                on success.
+ * @return OS_EOK when every BAR holds its address. The error of the first BAR that does
+ *         not. The BARs after it are not written then.
+ */
+__EXTERN oserr_t
+PciRestoreBars(
+    _InOut_ struct PciDevice* device,
+    _Out_   unsigned int*     barsOut);
+
+/**
  * @brief Tells whether a BAR has a size, but no address inside the host
  * windows: it is unassigned or outside of them. On a host whose windows are
  * assignable, PciAssignHostBars gives such a BAR an address before anything is

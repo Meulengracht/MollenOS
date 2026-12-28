@@ -158,7 +158,9 @@ struct AcpiBusRoute {
  * Consumer.Binding says whether the device waits (I6): for an I2C controller
  * that a connection names and no driver enabled yet, or for the route of a
  * GpioInt pin. connections.c sets and clears it. A kernel-managed device
- * never waits, and never gets a driver either. Windows holds the
+ * never waits, and never gets a driver either. WaitCount is the number of
+ * connections whose controller was missing when connections.c last looked. It
+ * starts with every connection that can wait. Windows holds the
  * WindowCount register windows of the bound driver's manifest that deviced
  * registered for it ("register-windows"), handed over after the ranges of
  * _CRS. Evaluation says whether an evaluation for the driver runs. Lock
@@ -173,6 +175,7 @@ struct AcpiBusDevice {
     struct AcpiBusDma           Dma;
     enum AcpiBusStage           Stage;
     enum AcpiBusWaitLog         WaitLog;
+    uint32_t                    WaitCount;
     enum AcpiBusRequestLog      RequestLog;
     uint32_t                    RouteCount;
     struct AcpiBusRoute*        Routes;
@@ -356,6 +359,19 @@ AcpiConnectionsController(
     _In_    enum OSIOCtlRequest   request,
     _In_    void*                 buffer,
     _In_    size_t                length);
+
+/**
+ * @brief Queues the job that releases the devices whose controllers are all there
+ * now (connections.c). Called after a controller was enabled, by this bus or by the
+ * PCI bus for the ACPI node of a function, and by bus.c once binding is enabled. The
+ * job does nothing before that. Takes no lock. A job that can't be queued is logged,
+ * and the devices then wait until the next call.
+ *
+ * @param path The path of the controller, for the log.
+ */
+__EXTERN void
+AcpiConnectionsReleaseWaiting(
+    _In_ const char* path);
 
 /**
  * @brief Finds the route of an interrupt line past the _CRS lines. Called

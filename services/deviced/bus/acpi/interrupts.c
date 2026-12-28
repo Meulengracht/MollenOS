@@ -31,8 +31,19 @@
  * manager only passes requests from the bound driver.
  *
  * The answer gives the GSIV as the line, which is the line on AArch64. On
- * x86 a MADT override can move an ISA IRQ to another pin, and the kernel
- * refuses fixed lines there until stage A4.
+ * x86 it is an ISA IRQ or a GSI, and a MADT override can move an ISA IRQ to
+ * another pin. The kernel applies the override when the line is reserved
+ * (ArchInterruptTranslateLine), so the number stays the one firmware gives.
+ *
+ * The flags of the answer are the ones that the line will have, not always the ones
+ * of the descriptor. On x86 the MADT or the default of the ISA bus can replace the
+ * trigger and the polarity. The kernel returns the final flags with the controller. A
+ * driver chooses from them how it handles the line, and the line is attached with them
+ * too. The resource lines (bus-log.c) and the lines about a refusal keep the flags of
+ * the descriptor, as they show what firmware says. A reservation logs one warning when
+ * the kernel uses another trigger or polarity (__WarnReplacedTrigger). The kernel can't
+ * log it, as the driver reserves with the final flags. A query logs nothing, as a driver
+ * can ask more than once.
  *
  * The lines past the Interrupt descriptors are the GpioInt connections, in
  * their order (stage N3 of docs/acpi-input-design.md). Such a line exists
@@ -52,13 +63,14 @@
 #include <ddk/utils.h>
 #include <os/types/interrupt_controller.h>
 
-// Asks the kernel which controller has the line of an interrupt. The kernel
-// refuses a line the architecture can't use, for example an active low line
-// on AArch64.
+// Asks the kernel which controller has the line of an interrupt, and which flags the
+// line will have. The kernel refuses a line the architecture can't use, for example an
+// active low line on AArch64.
 static oserr_t
 __ResolveController(
     _In_  const struct AcpiInterrupt* interrupt,
-    _Out_ uuid_t*                     controller)
+    _Out_ uuid_t*                     controller,
+    _Out_ unsigned int*               acpiConform)
 {
     InterruptLineSourceIdentity_t identity = {
         .Version = 2,
@@ -67,7 +79,38 @@ __ResolveController(
         .Kind = InterruptLineSourceGsiv
     };
 
-    return DeviceInterruptLineSourceResolve(&identity, controller);
+    return DeviceInterruptLineSourceResolve(&identity, controller, acpiConform);
+}
+
+// Names the trigger and polarity of a line for the log.
+static const char*
+__GetTriggerName(
+    _In_ unsigned int acpiConform)
+{
+    if (acpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE) {
+        return (acpiConform & INTERRUPT_ACPICONFORM_POLARITY) ? "level, active low" : "level, active high";
+    }
+    return (acpiConform & INTERRUPT_ACPICONFORM_POLARITY) ? "edge, active low" : "edge, active high";
+}
+
+// Logs a warning when the kernel uses another trigger or polarity for a line than
+// firmware gives. The other flags are not compared, as they do not change how the
+// line behaves.
+static void
+__WarnReplacedTrigger(
+    _In_ const struct AcpiBusDevice* device,
+    _In_ uint32_t                    index,
+    _In_ const struct AcpiInterrupt* interrupt,
+    _In_ unsigned int                acpiConform)
+{
+    const unsigned int triggerFlags = INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY;
+
+    if (((interrupt->AcpiConform ^ acpiConform) & triggerFlags) == 0) {
+        return;
+    }
+    WARNING("acpi: line %u of %s (GSIV %u) is %s in the firmware, but the kernel uses %s",
+            index, device->Node->Description.Path, interrupt->Gsiv,
+            __GetTriggerName(interrupt->AcpiConform), __GetTriggerName(acpiConform));
 }
 
 // Finds the line of an index: an Interrupt descriptor of _CRS, or a routed
@@ -134,7 +177,7 @@ AcpiInterruptQuery(
 
     // The answer is written only when every step worked, so a failed query
     // leaves the request as it was.
-    status = __ResolveController(interrupt, &result.ControllerID);
+    status = __ResolveController(interrupt, &result.ControllerID, &result.Line.AcpiConform);
     if (status != OS_EOK) {
         ERROR("acpi: line %u of %s (GSIV %u, flags 0x%x) is refused by the kernel (%u)",
               query->Index, device->Node->Description.Path, interrupt->Gsiv, interrupt->AcpiConform, status);
@@ -145,10 +188,9 @@ AcpiInterruptQuery(
     result.Kind = InterruptSourceFixedLine;
     result.Line.Line = (int)interrupt->Gsiv;
     result.Line.Pin = INTERRUPT_NONE;
-    result.Line.AcpiConform = interrupt->AcpiConform;
     *query = result;
-    TRACE("acpi: line %u of %s is GSIV %u of controller %u", result.Index, device->Node->Description.Path,
-          interrupt->Gsiv, result.ControllerID);
+    TRACE("acpi: line %u of %s is GSIV %u of controller %u, flags 0x%x", result.Index,
+          device->Node->Description.Path, interrupt->Gsiv, result.ControllerID, result.Line.AcpiConform);
     return OS_EOK;
 }
 
@@ -170,12 +212,14 @@ __InterruptLines(
 
 // Steps:
 // 1. Check that the index has a line, then the leases (DmInterruptLeaseCheck).
-// 2. Ask the kernel for the controller of the line.
+// 2. Ask the kernel for the controller of the line and the flags it will have. Warn
+//    when their trigger or polarity is not the one of the firmware.
 // 3. For a routed GpioInt pin, have the GPIO controller's driver set up the
 //    hardware between pin and line.
-// 4. Attach the line to the allocation with the flags of the descriptor and
-//    record the lease (DmInterruptLeaseAttach, which cleans up on failure).
-//    A failed attach undoes step 3.
+// 4. Attach the line to the allocation with the flags of step 2 and record the
+//    lease (DmInterruptLeaseAttach, which cleans up on failure). The driver
+//    allocated the line with the flags of its query, which are the same. The
+//    kernel compares the two. A failed attach undoes step 3.
 // The checks run before the attach, so a refused request changes nothing.
 // Step 2 sits between the two shared calls because only this bus knows how
 // to name its line, and the kernel is asked only for an allowed request.
@@ -203,11 +247,17 @@ __Reserve(
         return status;
     }
 
-    status = __ResolveController(&interrupt, &line.ControllerId);
+    status = __ResolveController(&interrupt, &line.ControllerId, &line.Flags);
     if (status != OS_EOK) {
         ERROR("acpi: line %u of %s (GSIV %u, flags 0x%x) is refused by the kernel (%u)",
               request->Index, device->Node->Description.Path, interrupt.Gsiv, interrupt.AcpiConform, status);
         return status;
+    }
+
+    // A driver can repeat the request for a line it holds, after a lost answer for
+    // example. The first request has logged the warning then.
+    if (!DmInterruptLeaseInUse(&lines->Leases[request->Index])) {
+        __WarnReplacedTrigger(device, request->Index, &interrupt, line.Flags);
     }
 
     if (route != NULL) {
@@ -218,7 +268,6 @@ __Reserve(
     }
 
     line.Line = interrupt.Gsiv;
-    line.Flags = interrupt.AcpiConform;
     status = DmInterruptLeaseAttach(lines, principal, request, &line);
     if (status != OS_EOK && route != NULL) {
         undo = AcpiConnectionsDisconnectLine(device, route);

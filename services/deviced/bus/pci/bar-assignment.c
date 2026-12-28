@@ -403,20 +403,20 @@ __HandleStuckCommand(
     return OS_EDEVFAULT;
 }
 
-// Writes a new address to a BAR and updates its description. The function does not
-// decode and does not start DMA meanwhile. The caller holds the PCI critical
-// section, and logs the new address. When the BAR does not take the address, the
-// old values are put back. Returns OS_EDEVFAULT when decoding can't be turned off
-// and only this function is lost.
+// Writes the bus address of a description to a BAR, and makes it the description of the
+// BAR. The function does not decode and does not start DMA meanwhile. The caller holds
+// the PCI critical section. When the BAR does not take the address, the old values are
+// put back and its description stays. Returns OS_EDEVFAULT when decoding can't be turned
+// off and only this function is lost.
 static oserr_t
-__ProgramBar(
-    _In_ PciDevice_t* device,
-    _In_ unsigned int index,
-    _In_ uint64_t address)
+__WriteBar(
+    _In_ PciDevice_t*         device,
+    _In_ unsigned int         index,
+    _In_ const struct PciBar* description)
 {
     PciHost_t*     host = device->Host;
     struct PciBar* bar = &device->Resources.Bars[index];
-    struct PciBar  assigned;
+    uint64_t       address = description->BusAddress;
     uint32_t       low;
     uint32_t       high = 0;
     uint32_t       value;
@@ -434,15 +434,7 @@ __ProgramBar(
             host->Identification.Segment, device->Bus, device->Slot, device->Function, index);
         return OS_EINVALPARAMS;
     }
-    
-    PciDescribeAssignedBar(host, bar->Space, bar->Attributes, address, bar->Size, &assigned);
-    if (assigned.State != PciBarAssigned) {
-        ERROR("PCI %u:%u:%u.%u BAR%u address 0x%llx cannot be used (state %u)",
-            host->Identification.Segment, device->Bus, device->Slot, device->Function, index,
-            (unsigned long long)address, assigned.State);
-        return OS_ENOTSUPPORTED;
-    }
-    
+
     command = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
     disabled = command & ~(PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO | PCI_COMMAND_BUSMASTER);
     PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, disabled);
@@ -503,8 +495,8 @@ __ProgramBar(
     }
 
     // Keep the verified address reserved even if restoring the command fails.
-    *bar = assigned;
-   
+    *bar = *description;
+
     PciWrite16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET, command);
     commandReadback = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);
     if (commandReadback != command) {
@@ -512,6 +504,66 @@ __ProgramBar(
         __SetConfigurationUnknown(device, index, "the command register could not be restored after assignment");
         return OS_EUNKNOWN;
     }
+    return OS_EOK;
+}
+
+// Writes a new address to a BAR and updates its description (__WriteBar). The caller
+// holds the PCI critical section, and logs the new address.
+static oserr_t
+__ProgramBar(
+    _In_ PciDevice_t* device,
+    _In_ unsigned int index,
+    _In_ uint64_t     address)
+{
+    const struct PciBar* bar = &device->Resources.Bars[index];
+    struct PciBar        assigned;
+
+    PciDescribeAssignedBar(device->Host, bar->Space, bar->Attributes, address, bar->Size, &assigned);
+    if (assigned.State != PciBarAssigned) {
+        ERROR("PCI %u:%u:%u.%u BAR%u address 0x%llx cannot be used (state %u)",
+            device->Host->Identification.Segment, device->Bus, device->Slot, device->Function, index,
+            (unsigned long long)address, assigned.State);
+        return OS_ENOTSUPPORTED;
+    }
+    return __WriteBar(device, index, &assigned);
+}
+
+// Tells whether the description of a BAR holds an address that the BAR had or was given.
+// An address that no driver can use counts too. Without it, the BAR of a function that
+// was reset would answer at address 0 once decoding goes on.
+static int
+__BarHasAddress(
+    _In_ const struct PciBar* bar)
+{
+    return bar->Size != 0 && (bar->State == PciBarAssigned || bar->State == PciBarConflict ||
+        bar->State == PciBarOutsideWindow);
+}
+
+oserr_t
+PciRestoreBars(
+    _InOut_ PciDevice_t*  device,
+    _Out_   unsigned int* barsOut)
+{
+    struct PciBar description;
+    unsigned int  written = 0;
+    oserr_t       status;
+
+    for (unsigned int i = 0; i < PCI_BAR_COUNT; i++) {
+        if (!__BarHasAddress(&device->Resources.Bars[i])) {
+            continue;
+        }
+
+        description = device->Resources.Bars[i];
+        PciCriticalSectionEnter();
+        // Logs its own failure.
+        status = __WriteBar(device, i, &description);
+        PciCriticalSectionLeave();
+        if (status != OS_EOK) {
+            return status;
+        }
+        written |= 1U << i;
+    }
+    *barsOut = written;
     return OS_EOK;
 }
 

@@ -180,7 +180,7 @@ PciHostGetAcpiDma(
         if (status != OS_EOK) {
             return status;
         }
-        DEBUG("PciHostGetAcpiDma: host %u root %u coherent translated DMA limit=0x%llx, %u memory windows",
+        TRACE("PciHostGetAcpiDma: host %u root %u coherent translated DMA limit=0x%llx, %u memory windows",
               host->Identification.HostId, host->AcpiRootId,
               (unsigned long long)policy->AddressLimit, result.RootWindowCount);
 
@@ -196,7 +196,7 @@ PciHostGetAcpiDma(
     // last byte instead of letting the value wrap around to zero.
     result.Map.Ranges[0].Length = policy->AddressLimit == UINT64_MAX
         ? UINT64_MAX : policy->AddressLimit + 1;
-    DEBUG("PciHostGetAcpiDma: host %u root %u coherent direct DMA limit=0x%llx",
+    TRACE("PciHostGetAcpiDma: host %u root %u coherent direct DMA limit=0x%llx",
           host->Identification.HostId, host->AcpiRootId,
           (unsigned long long)policy->AddressLimit);
     

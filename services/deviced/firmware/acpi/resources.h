@@ -68,8 +68,9 @@ struct AcpiRange {
  * descriptor and the ISA IRQ for a legacy one. AcpiConform holds the
  * INTERRUPT_ACPICONFORM_* flags the kernel takes for the line: PRESENT and
  * FIXED always, TRIGGERMODE when it is level triggered, POLARITY when it is
- * active low and SHAREABLE when it may be shared. WakeCapable is 1 when the
- * descriptor says the interrupt can wake the system. It is recorded, not used.
+ * active low, SHAREABLE when it may be shared and ISA_IRQ when it comes from a
+ * legacy descriptor. WakeCapable is 1 when the descriptor says the interrupt can
+ * wake the system. It is recorded, not used.
  */
 struct AcpiInterrupt {
     uint32_t Gsiv;

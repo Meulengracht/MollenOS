@@ -51,7 +51,8 @@ enum AcpiNodeRole {
     // walked.
     AcpiNodeSkipped,
     // Has _ADR and no _HID: a PCI root port, a USB hub or port. It belongs to
-    // its parent's bus and is kept as a companion of Owner (D14).
+    // its parent's bus and is kept as a companion of Owner (D14). The PCI bus
+    // finds the one of a function by itself (bus/pci/acpi-node.h).
     AcpiNodeCompanion,
     // Has neither _HID nor _ADR. Not published. Its children are walked.
     AcpiNodeNoIdentity,

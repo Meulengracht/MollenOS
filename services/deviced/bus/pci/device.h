@@ -32,6 +32,7 @@
 #include <ddk/io.h>
 #include <ds/list.h>
 
+struct PciAcpiNode;
 struct PciFunctionHandler;
 typedef struct DmDeviceBusOperations DmDeviceBusOperations_t;
 
@@ -67,6 +68,9 @@ typedef struct PciDevice {
     // allocates from, or UUID_INVALID when it has none. Set when the host is
     // published (PciDeviceResolveInterruptController).
     uuid_t               InterruptControllerId;
+    // The ACPI node of the function, or NULL when it has none. Set while the
+    // function is published (acpi-node.h).
+    struct PciAcpiNode*  AcpiNode;
 
     struct PciFunctionResources      Resources;
     const struct PciFunctionHandler* Handler;

@@ -22,8 +22,26 @@
 #define __DEVICED_BUS_PCI_INTERRUPTS_H__
 
 #include <os/osdefs.h>
+#include <os/types/acpi_pci.h>
 
 struct PciDevice;
+
+/**
+ * @brief Writes the place of a function into an ACPI PCI query: the root of its
+ * host, its device and function number, and the bridges on the path from the root
+ * down to it. The namespace code finds the node of the function's bus this way.
+ * Bus numbers cannot be used for this, as they do not point to AML nodes and are
+ * not unique across segments.
+ *
+ * @param device The function. Its host must have an ACPI root.
+ * @param query  The query. RootId, Address, BridgeCount and Bridges are written.
+ * @return OS_EOK, or OS_EINVALPARAMS when the parent chain is broken or has more
+ *         than ACPI_PCI_MAX_BRIDGES bridges, which is logged.
+ */
+__EXTERN oserr_t
+PciAcpiQuerySetFunction(
+    _In_    const struct PciDevice* device,
+    _InOut_ struct AcpiPciQuery*    query);
 
 /**
  * @brief Uses the device's INTx pin to resolve its interrupt line and flags.

@@ -28,12 +28,17 @@
  *                     the waiting code the Device Tree platform uses too.
  *   Controllers       A device of this bus enables itself as a GPIO or I2C
  *                     controller with DeviceControllerEnable. Its record is
- *                     keyed by its path (DmControllerControlAcpi).
+ *                     keyed by its path (DmControllerControlAcpi). A PCI
+ *                     function does the same for the path of its ACPI node, as
+ *                     an I2C controller (bus/pci/acpi-node.c).
  *   Release           After an enable, a job walks every waiting device. It
  *                     asks the GPIO controllers for the routes of the
  *                     GpioInt pins that have a controller now, logs one line
  *                     per device it changed, and binds the devices that wait
- *                     for nothing any more. The job starts without a lock,
+ *                     for nothing any more. The driver of a PCI function may
+ *                     enable its controller while this bus is still being
+ *                     published. The job does nothing then, and bus.c queues it
+ *                     again once binding is enabled. The job starts without a lock,
  *                     once the enable request of the controller's driver
  *                     has returned, so that driver can answer. It then
  *                     takes the lock of one device while it updates that
@@ -101,11 +106,13 @@
 // I10 was first decided on 2026-12-14 as Linux's rule, a level pin as a
 // level line. The owner changed it the same day to "Edge line now, read
 // until empty": a level line stays asserted until the device's driver has
-// read the device over I2C, and Vali can't keep a line masked until then
-// (Linux uses a one-shot threaded interrupt for it). So every routed pin is
-// used through its edge. A level-low pin is used as a falling-edge pin and a
-// level-high pin as a rising-edge pin. The driver of the device reads until
-// the device has no report left. The GPIO controller's driver turns a
+// read the device over I2C, and Vali had no way to keep a line masked for that
+// long (Linux uses a one-shot threaded interrupt for it). One-shot lines exist
+// since 2026-12-21 (docs/interrupt-oneshot-design.md), and the I2C HID driver uses
+// one for the level line of an Interrupt descriptor. The rule for a routed pin
+// stayed as it was: it is used through its edge. A level-low pin is used as a
+// falling-edge pin and a level-high pin as a rising-edge pin. The driver of the
+// device reads until it has no report left. The GPIO controller's driver turns a
 // falling or a dual edge into a rising edge for the GIC, as
 // qcom_pdc_gic_set_type in Linux does, so the line is always edge triggered
 // and active high. That is also what GIO0._CRS says for these lines on the
@@ -224,6 +231,37 @@ __FirstWait(
     return UINT32_MAX;
 }
 
+// The number of connections that keep the device waiting. The dependency lock must
+// be held.
+static uint32_t
+__CountWaits(
+    _In_ const struct AcpiBusDevice* device)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < device->Node->Resources.ConnectionCount; i++) {
+        count += __ConnectionWaits(device, i) != 0;
+    }
+    return count;
+}
+
+// The number of connections that can keep the device waiting: its I2C connections,
+// and its GpioInt pins without the refused ones (AcpiConnectionsRefuseSharedPins).
+static uint32_t
+__CountWaitable(
+    _In_ const struct AcpiBusDevice* device)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < device->Node->Resources.ConnectionCount; i++) {
+        count += device->Node->Resources.Connections[i].Kind == AcpiConnectionI2c;
+    }
+    for (uint32_t i = 0; i < device->RouteCount; i++) {
+        count += device->Routes[i].State == AcpiRouteNotAsked;
+    }
+    return count;
+}
+
 int
 AcpiConnectionsMustWait(
     _InOut_ struct AcpiBusDevice* device)
@@ -233,6 +271,11 @@ AcpiConnectionsMustWait(
     if (device->Node->Role != AcpiNodePublished) {
         return 0;
     }
+
+    // The driver of a PCI function may have enabled a controller before this. The first
+    // pass of the release job then sees that one is missing no more, and logs what the
+    // device still waits for.
+    device->WaitCount = __CountWaitable(device);
 
     DmDependencyLock();
     first = __FirstWait(device);
@@ -681,6 +724,58 @@ __AskRoute(
     return __RouteAnswered;
 }
 
+// Tells whether an earlier connection that keeps the device waiting names the same
+// controller for the same kind. The dependency lock must be held.
+static int
+__WaitNamedEarlier(
+    _In_ const struct AcpiBusDevice* device,
+    _In_ uint32_t                    index)
+{
+    const struct AcpiConnection* connections = device->Node->Resources.Connections;
+
+    for (uint32_t i = 0; i < index; i++) {
+        if (connections[i].Kind == connections[index].Kind && __ConnectionWaits(device, i) &&
+            strcmp(__ControllerName(&connections[i]), __ControllerName(&connections[index])) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Logs every controller that a device still waits for, after another one came:
+//   acpi: \_SB_.PCI0.I2C1.TPD0 still waits for gpio PCI0.GPI0
+//   acpi: \_SB_.MANY still waits for i2c I2C2, gpio GPI0
+// at debug level, so the screen shows it. It is the only line there that tells why the
+// driver of the device does not start. isNamed says that the route line of this pass
+// names a controller already. A single one gets no second line then. Call without the
+// dependency lock.
+static void
+__LogStillWaiting(
+    _In_ const struct AcpiBusDevice* device,
+    _In_ int                         isNamed)
+{
+    const struct AcpiResources* resources = &device->Node->Resources;
+    char                        line[__ROUTE_LINE_LENGTH];
+    uint32_t                    count = 0;
+
+    snprintf(line, sizeof(line), "acpi: %s still waits for", device->Node->Description.Path);
+    DmDependencyLock();
+    for (uint32_t i = 0; i < resources->ConnectionCount; i++) {
+        if (!__ConnectionWaits(device, i) || __WaitNamedEarlier(device, i)) {
+            continue;
+        }
+        __Append(line, sizeof(line), "%s %s %s", count != 0 ? "," : "",
+                 resources->Connections[i].Kind == AcpiConnectionI2c ? "i2c" : "gpio",
+                 __ControllerName(&resources->Connections[i]));
+        count++;
+    }
+    DmDependencyUnlock();
+
+    if (count > (isNamed ? 1U : 0U)) {
+        DEBUG("%s", line);
+    }
+}
+
 // Asks for every route of a device whose controller is enabled now, and
 // tells whether the device still waits. One line per device that changed,
 // a route that got no answer included:
@@ -689,7 +784,8 @@ __AskRoute(
 //   acpi: \_SB_.ECKB has its controllers, binding its driver
 // at debug level while it still waits, so the screen shows it. The line of
 // the release goes to the screen too when the device had a line there, and
-// to the serial port only otherwise. Call with the device's lock and without
+// to the serial port only otherwise. A device that still waits also gets the line
+// of __LogStillWaiting when one of its controllers came since the last pass. Call with the device's lock and without
 // the dependency lock, which the route requests take themselves.
 static int
 __UpdateDevice(
@@ -700,7 +796,9 @@ __UpdateDevice(
     struct AcpiBusRoute*         route;
     enum __RouteAnswer           answer;
     uint32_t                     first;
+    uint32_t                     waitCount;
     int                          changed = 0;
+    int                          controllerCame;
 
     snprintf(line, sizeof(line), "acpi: %s", device->Node->Description.Path);
     for (uint32_t i = 0; i < device->RouteCount; i++) {
@@ -728,13 +826,21 @@ __UpdateDevice(
 
     DmDependencyLock();
     first = __FirstWait(device);
+    waitCount = __CountWaits(device);
     DmDependencyUnlock();
+    controllerCame = waitCount < device->WaitCount;
+    device->WaitCount = waitCount;
     if (first != UINT32_MAX) {
         connection = &device->Node->Resources.Connections[first];
         if (changed) {
             __Append(line, sizeof(line), " waits for %s %s",
                      connection->Kind == AcpiConnectionI2c ? "i2c" : "gpio", __ControllerName(connection));
             DEBUG("%s", line);
+            device->WaitLog = AcpiBusWaitLogScreen;
+        }
+        if (controllerCame) {
+            // The device has a line on the screen now, so its release goes there too.
+            __LogStillWaiting(device, changed);
             device->WaitLog = AcpiBusWaitLogScreen;
         }
         return 1;
@@ -769,6 +875,12 @@ __ReleaseWaiting(
     _CRT_UNUSED(argument);
     _CRT_UNUSED(cancellationToken);
 
+    // No device may get a driver before the DMA routes of the bus are registered.
+    // bus.c queues this job again after that.
+    if (!AcpiBusBindingIsEnabled()) {
+        return;
+    }
+
     for (uint32_t i = 0; i < AcpiBusDeviceCount(); i++) {
         device = AcpiBusDeviceAt(i);
         if (device == NULL) {
@@ -797,6 +909,19 @@ __ReleaseWaiting(
     }
 }
 
+void
+AcpiConnectionsReleaseWaiting(
+    _In_ const char* path)
+{
+    uuid_t job;
+
+    // Without the job the waiting devices keep waiting until the next enable.
+    job = usched_job_queue(__ReleaseWaiting, NULL);
+    if (job == UUID_INVALID) {
+        ERROR("acpi: the devices waiting for %s could not be released, they keep waiting", path);
+    }
+}
+
 oserr_t
 AcpiConnectionsController(
     _InOut_ struct AcpiBusDevice* device,
@@ -805,7 +930,6 @@ AcpiConnectionsController(
     _In_    void*                 buffer,
     _In_    size_t                length)
 {
-    uuid_t  job;
     oserr_t status;
 
     // As on the platform bus, a controller's device must be prepared, and it
@@ -826,12 +950,7 @@ AcpiConnectionsController(
     }
 
     // The driver asked for this enable and waits for its answer, so the
-    // route requests go out from a job, once that answer is sent. Without
-    // the job the waiting devices keep waiting until the next enable.
-    job = usched_job_queue(__ReleaseWaiting, NULL);
-    if (job == UUID_INVALID) {
-        ERROR("acpi: the devices waiting for %s could not be released, they keep waiting",
-              device->Node->Description.Path);
-    }
+    // route requests go out from a job, once that answer is sent.
+    AcpiConnectionsReleaseWaiting(device->Node->Description.Path);
     return OS_EOK;
 }

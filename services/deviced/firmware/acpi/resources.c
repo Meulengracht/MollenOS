@@ -251,7 +251,10 @@ __AddExtendedInterrupts(
     );
 }
 
-// A legacy IRQ descriptor names ISA IRQs, which only exist on x86.
+// A legacy IRQ descriptor names ISA IRQs, which only exist on x86. The line is
+// marked with INTERRUPT_ACPICONFORM_ISA_IRQ, as the kernel does not always use the
+// trigger and polarity of such a descriptor. They are passed on as firmware gives
+// them.
 static void
 __AddLegacyInterrupts(
     _InOut_ struct __Decode*         decode,
@@ -268,7 +271,8 @@ __AddLegacyInterrupts(
         descriptor->Interrupts,
         sizeof(uint8_t),
         descriptor->InterruptCount,
-        __ConformFlags(descriptor->Triggering, descriptor->Polarity, descriptor->Shareable),
+        __ConformFlags(descriptor->Triggering, descriptor->Polarity, descriptor->Shareable) |
+            INTERRUPT_ACPICONFORM_ISA_IRQ,
         descriptor->WakeCapable
     );
 #else

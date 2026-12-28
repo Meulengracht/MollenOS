@@ -65,10 +65,12 @@ __PlatformInterruptIdentity(
         .FirmwareController = source->Controller,
         .Line = source->Number
     };
+    unsigned int acpiConform;
 
     // The kernel must resolve the device-tree phandle to the active interrupt
     // controller and check that the line is within its registered range.
-    return DeviceInterruptLineSourceResolve(&identity, controller);
+    // A Device Tree identity carries no flags, so the returned flags are not used.
+    return DeviceInterruptLineSourceResolve(&identity, controller, &acpiConform);
 }
 
 oserr_t

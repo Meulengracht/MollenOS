@@ -289,6 +289,19 @@ __EnableBinding(void)
     return OS_EOK;
 }
 
+// Tells whether a published device is held back for a controller.
+static int
+__HasWaitingDevice(void)
+{
+    for (uint32_t i = 0; i < g_acpiBus.Nodes.Count; i++) {
+        if (g_acpiBus.DeviceIds[i] != UUID_INVALID &&
+            g_acpiBus.Devices[i].Consumer.Binding == DmConsumerBindingWaiting) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // The step's answer after __EnableBinding. A failure that may pass later
 // keeps the bus in BindingPending for the next attempt.
 static void
@@ -302,6 +315,12 @@ __FinishBinding(
             g_acpiBus.State = __AcpiBusPublished;
             DEBUG("acpi: binding enabled for %u devices, kernel-managed devices are never bound",
                   __CountBindable());
+
+            // The driver of a PCI function may have enabled a controller since the
+            // waits were decided. No device was released for it yet.
+            if (__HasWaitingDevice()) {
+                AcpiConnectionsReleaseWaiting("a controller");
+            }
             break;
         case DmStartupRetry:
             g_acpiBus.State = __AcpiBusBindingPending;
@@ -420,6 +439,12 @@ AcpiBusListsId(
         }
     }
     return AcpiBusIdNotListed;
+}
+
+int
+AcpiBusBindingIsEnabled(void)
+{
+    return g_acpiBus.State == __AcpiBusPublished;
 }
 
 uint32_t

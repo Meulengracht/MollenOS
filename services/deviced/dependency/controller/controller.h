@@ -116,16 +116,17 @@ DmControllerServedBy(
 /**
  * @brief Handle OSIOCTLREQUEST_CONTROLLER_ENABLE and
  * OSIOCTLREQUEST_CONTROLLER_DISABLE for a device of the ACPI device bus
- * (stage N3 of docs/acpi-input-design.md). The record is keyed by the
- * device's namespace path, which the connections of other devices name in
- * their _CRS. Only DEVICE_CONTROLLER_GPIO and DEVICE_CONTROLLER_I2C are
- * accepted. After a successful enable, the bus releases the devices that
+ * (stage N3 of docs/acpi-input-design.md), or for a PCI function that has an ACPI
+ * node (bus/pci/acpi-node.c). The record is keyed by the device's namespace path,
+ * which the connections of other devices name in their _CRS. Only
+ * DEVICE_CONTROLLER_GPIO and DEVICE_CONTROLLER_I2C are accepted, and the PCI bus
+ * refuses the first. After a successful enable, the bus releases the devices that
  * waited for this controller. Needs the dependency lock. Sends no request to
  * a driver.
  *
  * @param consumer The device's record. Only its Controller and Name are
  *                 used. Name is the path, for the shared log lines.
- * @param path     The device's path (\_SB_.GIO0). Kept by the bus for the
+ * @param path     The device's path (\_SB_.GIO0). Must stay valid for the
  *                 lifetime of deviced.
  * @param deviceId Registry ID of the device.
  * @param principal Verified process identity, already checked as the
