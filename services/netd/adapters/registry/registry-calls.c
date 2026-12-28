@@ -16,7 +16,7 @@
  *
  *
  * The public registry calls that act on the session of one port: the TX and
- * RX packet calls, the snapshot, starting and stopping, and closing a port.
+ * RX packet calls, the snapshot, and closing a port.
  *
  * Each call checks that the registry is initialized, finds the port or the session
  * of the given instance and passes the request to the session core. All of them
@@ -175,45 +175,6 @@ NetworkAdapterRegistrySnapshot(
         status = OS_EOK;
     } else {
         TRACE("NetworkAdapterRegistrySnapshot: port not found device=%u port=%u", device, port);
-    }
-    return status;
-}
-
-oserr_t
-NetworkAdapterRegistrySetRunning(
-    _In_ uuid_t   device,
-    _In_ uint32_t port,
-    _In_ bool     start)
-{
-    struct AdapterEntry* entry;
-    oserr_t              status = OS_ENOENT;
-    TRACE("NetworkAdapterRegistrySetRunning: device=%u port=%u %s",
-          device, port, start ? "start" : "stop");
-
-    if (!NetworkAdapterRegistryIsInitialized()) {
-        return OS_ENOTSUPPORTED;
-    }
-
-    entry = NetworkAdapterRegistryFindPort(device, port);
-    if (entry != NULL && entry->Adapter == NULL) {
-        // Port is discovered, though its adapter object has not been created yet.
-        TRACE("NetworkAdapterRegistrySetRunning: adapter not yet allocated device=%u port=%u",
-              device, port);
-        status = OS_EBUSY;
-    } else if (entry != NULL) {
-        if (start) {
-            status = NetAdapterStart(entry->Adapter);
-            if (status != OS_EOK) {
-                WARNING("NetworkAdapterRegistrySetRunning: failed to start device=%u port=%u status=%i",
-                        device, port, status);
-            }
-        } else {
-            NetAdapterStop(entry->Adapter);
-            status = OS_EOK;
-        }
-        NetworkAdapterRegistryMarkPort(entry);
-    } else {
-        TRACE("NetworkAdapterRegistrySetRunning: port not found device=%u port=%u", device, port);
     }
     return status;
 }

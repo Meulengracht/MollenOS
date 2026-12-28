@@ -28,24 +28,17 @@ sequenceDiagram
     participant N as netd worker/core
     participant D as Adapter driver
     N->>D: get_info(device, port)
-    D-->>N: ABI, MTU and resource limits
-    N->>D: open(device, port, features=0)
-    D-->>N: session and initial link
+    D-->>N: MTU and resource limits
     Note over N: Allocate TX/RX pools and local records
-    N->>D: register_pool(TX, key=1)
-    D-->>N: TX pool ID
-    N->>D: register_pool(RX, key=2)
-    D-->>N: RX pool ID
-    N->>D: configure(MTU, unicast+broadcast)
-    D-->>N: status
-    N->>D: prepare_run(run=1)
-    D-->>N: status
+    N->>D: open(device, port, features, MTU, filter, TX pool, RX pool)
+    Note over D: Map both pools and prepare the queues
+    D-->>N: session, features and initial link
     loop Until RX target is posted
-        N->>D: post_rx_batch(run, batch ID, descriptors)
+        N->>D: post_rx_batch(batch ID, descriptors)
         D-->>N: batch_admitted
     end
     Note over N: Resolve every published batch and satisfy minimum RX
-    N->>D: start_run(run, admitted batch fence)
+    N->>D: start(session)
     D-->>N: status
     Note over N: State becomes RUNNING
 ```
@@ -55,8 +48,8 @@ lifecycle order. Link state is independently reported through `Link`.
 
 ## Transmit an Ethernet frame
 
-Preconditions: the selected port is running, link is up, and neither stop nor
-close has been requested. Supply a complete frame of at least 14 bytes and at
+Preconditions: the selected port is running, link is up, and no close has been
+requested. Supply a complete frame of at least 14 bytes and at
 most the configured MTU plus 14 bytes.
 
 The caller builds the frame directly in shared storage. Every call of this
@@ -66,7 +59,7 @@ has been replaced. Use the following sequence:
 1. `NetworkAdapterRegistryTxAcquire` returns writable `Data`, usable `Capacity`
    and an opaque token. Fill the frame before the submit.
 2. `NetworkAdapterRegistryTxSubmit(..., length, cookie)` checks the token,
-   length, link and run. Success queues the frame and clears the caller's token.
+   length, link and state. Success queues the frame and clears the caller's token.
    To have a TCP or UDP checksum filled in, set `Checksum` in the token before
    this call (see `NetAdapterTxChecksum_t`). The driver fills it when the
    session has the TX checksum offload. Otherwise this call fills it in
@@ -134,7 +127,7 @@ zero when the driver reported none:
 
 Do not release a packet inside `ReceivePacket`; return `false` to decline it.
 Do not let multiple users independently release copies of the same token. Held
-RX data stays readable through stop, removal and confirmed close, but prevents
+RX data stays readable through removal and confirmed close, but prevents
 final cleanup until released.
 
 Source: [rx.c](../adapters/session/rx.c), [leases.c](../adapters/session/leases.c),
@@ -146,17 +139,21 @@ The open reply supplies the initial link snapshot. Later `link_changed` events
 are routed through the port's client and checked against its session. The core
 validates the link fields and uses the increasing link sequence to avoid reporting
 old state again. `Link` notifies the installed consumer of a newer valid snapshot.
-Link-down leaves the administrative run state separate, but prevents new TX
+Link-down does not change the state of the session, but prevents new TX
 build/submit operations. It does not prove that outstanding descriptors completed
 or that their storage can be freed.
 
 The registry can match an event to a session only after it has applied the open
 reply, which it does as soon as it has read the reply. A `link_changed` that the
 driver sends before the open reply is therefore dropped. That is only logged
-at trace level. netd asks once for the link with `get_link` when the session
-reaches `RUNNING`, so it learns that change. Later it asks only after a drain that recovered from lost
-events. If a single `link_changed` is lost and no completion with it, the link
-stays wrong until the next change or the next such drain.
+at trace level. The end of every drain carries the current link as well, and netd
+applies it when its sequence is newer. The first drain follows the reply to `open`, and
+later ones come at least every 2 seconds. So a `link_changed` that was lost or dropped
+is made up for by the next drain.
+
+A fault goes the same way. The driver keeps the first fault of a session, sends one
+`fault` event, and repeats the status in the end of every drain. netd takes whichever
+comes first and closes the session once.
 
 Source: [client.c](../adapters/registry/client.c), [session.c](../adapters/session/session.c).
 

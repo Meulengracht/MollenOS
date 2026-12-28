@@ -20,7 +20,7 @@
  * A lease is the record the session keeps for one pool slot that is in use.
  * This file finds the lease of a packet, completes it when the driver reports
  * the packet done, hands the result to the consumer and gives the slot back to
- * the pool. It also cancels the TX frames that were queued but never sent.
+ * the pool.
  */
 
 #include <ddk/utils.h>
@@ -197,32 +197,4 @@ NetAdapterCompletePacket(
     }
     
     return NetAdapterReleaseCompletedLease(adapter, &lease);
-}
-
-void
-NetAdapterCancelQueued(
-    _In_ NetAdapterSession_t* adapter)
-{
-    struct AdapterQueue* tx = &adapter->Queues[NET_ADAPTER_TX];
-    oserr_t              oserr;
-
-    if (!tx->Leases) {
-        return;
-    }
-    
-    // Only cancel frames still waiting in the local queue. Frames already packed
-    // into batches (PREPARED) stay untouched until completed or session close.
-    // A frame that cannot be released keeps its slot, and the others still go.
-    for (uint32_t i = 0; i < tx->Slots; ++i) {
-        struct AdapterLease* entry = &tx->Leases[i];
-        if (entry->State != ADAPTER_LEASE_QUEUED) {
-            continue;
-        }
-
-        oserr = NetAdapterReleaseLease(adapter, entry, OS_ECANCELLED, false);
-        if (oserr != OS_EOK) {
-            WARNING("NET-ADAPTER: device %u port %u: cancelling the queued frame in TX slot %u failed: %u",
-                    adapter->Device, adapter->Port, i, oserr);
-        }
-    }
 }

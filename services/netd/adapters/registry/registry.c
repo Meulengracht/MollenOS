@@ -1212,9 +1212,10 @@ NetworkAdapterRegistryTestAttach(
 #ifdef VALI_VIRTIO_NET_TESTS
 oserr_t
 NetworkAdapterRegistryTestFindVirtual(
-    _Out_ uuid_t* deviceOut)
+    _Out_ uuid_t* deviceOut,
+    _Out_ uuid_t* driverOut)
 {
-    if (!g_initialized || deviceOut == NULL) {
+    if (!g_initialized || deviceOut == NULL || driverOut == NULL) {
         return OS_EINVALPARAMS;
     }
     oserr_t status = OS_ENOENT;
@@ -1226,6 +1227,7 @@ NetworkAdapterRegistryTestFindVirtual(
         NetAdapterSnapshot(g_adapters[i].Adapter, &snapshot);
         if (snapshot.Info.medium == CTT_NETADAPTER_MEDIUM_VIRTUAL) {
             *deviceOut = g_adapters[i].Device;
+            *driverOut = g_adapters[i].Driver;
             status = OS_EOK;
             break;
         }

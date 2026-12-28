@@ -86,10 +86,10 @@ static bool
 __AdapterCanTransmit(
     _In_ const NetAdapterSession_t* adapter)
 {
-    // Transmit is allowed only when the adapter is actively running, no stop or
-    // close has been asked for, and the physical link is up.
-    return adapter->State == NET_ADAPTER_RUNNING && adapter->Intent.Stop == ADAPTER_STOP_NONE &&
-           !adapter->Intent.CloseRequested && adapter->Link.status == CTT_NETADAPTER_LINK_STATUS_UP;
+    // Transmit is allowed only when the adapter is actively running, no close has
+    // been asked for, and the physical link is up.
+    return adapter->State == NET_ADAPTER_RUNNING && !adapter->Intent.CloseRequested &&
+           adapter->Link.status == CTT_NETADAPTER_LINK_STATUS_UP;
 }
 
 oserr_t
@@ -106,7 +106,7 @@ NetAdapterTxAcquire(
         return OS_EINVALPARAMS;
     }
 
-    // Refuse new TX slots once stopping, closing, or link-down starts.
+    // Refuse new TX slots once closing or link-down starts.
     if (!__AdapterCanTransmit(adapter)) {
         memset(packetOut, 0, sizeof(NetAdapterTxPacket_t));
         return OS_ENOTCONNECTED;
@@ -135,12 +135,10 @@ NetAdapterTxAcquire(
         return oserr;
     }
     
-    // Mark this slot as currently being written by the caller and tag it with
-    // the current traffic run (Window.Run).
+    // Mark this slot as currently being written by the caller.
     adapter->Queues[NET_ADAPTER_TX].Leases[lease.Slot] = (struct AdapterLease){
         .Lease = lease,
-        .State = ADAPTER_LEASE_TX_BUILDING,
-        .BuildRun = adapter->Window.Run
+        .State = ADAPTER_LEASE_TX_BUILDING
     };
     
     *packetOut = (NetAdapterTxPacket_t){
@@ -204,9 +202,9 @@ NetAdapterTxSubmit(
         return OS_EINVALPARAMS;
     }
 
-    // Reject packets built during an earlier run before a stop/restart. The
-    // caller must cancel those instead.
-    if (!__AdapterCanTransmit(adapter) || entry->BuildRun != adapter->Window.Run) {
+    // The session can have begun to close since the packet was acquired, or the
+    // link can have gone down. The caller must cancel the packet then.
+    if (!__AdapterCanTransmit(adapter)) {
         return OS_ENOTCONNECTED;
     }
 

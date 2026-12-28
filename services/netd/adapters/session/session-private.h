@@ -38,8 +38,8 @@
  *   reply explicitly rejects a submission.
  * - Resent batches and control requests keep their original operation IDs,
  *   even though the transport sends them in a fresh Gracht message.
- * - Stop and close requests take priority over normal traffic and must finish
- *   before pool slots are reused or the session is freed.
+ * - A close request takes priority over normal traffic and must finish before the
+ *   session is freed.
  */
 #ifndef __NETD_ADAPTER_SESSION_PRIVATE_H__
 #define __NETD_ADAPTER_SESSION_PRIVATE_H__
@@ -153,7 +153,6 @@ struct AdapterWindow {
     struct AdapterBatch Batches[NET_ADAPTER_WINDOW_MAX];
     uint32_t            Size;
     uint32_t            BatchSize;
-    uint64_t            Run;
     uint64_t            NextBatch;
     uint64_t            Admitted;
     uint64_t            Retired;
@@ -200,28 +199,19 @@ enum AdapterDrainState {
 };
 
 /**
- * @brief Why the active or last drain was started.
- */
-enum AdapterDrainReason {
-    // The poll interval passed. Nothing pointed to a lost event.
-    ADAPTER_DRAIN_POLL = 0,
-    // Completions were missing, a stop needed them, or the drain before this one
-    // was not finished in time. Other events of the driver can be lost as well.
-    ADAPTER_DRAIN_RECOVERY
-};
-
-/**
  * @brief Tracks an active completion drain request.
  *
  * A drain asks the driver to resend completion records after sequence After
  * when completions appear to be missing. The driver replies with one or more
  * completion chunks plus an end marker giving the final sequence (Through).
  * Because the end marker can arrive ahead of or behind the chunks, both are
- * tracked separately.
+ * tracked separately. The end marker also brings the link and the fault status
+ * that the driver has, so a drain repairs a lost event about them. Without
+ * missing completions a drain is sent as a periodic poll.
  *
  * Needed is a request next to the state. It is set when completions are
- * missing or a stop needs them, also while a drain is running. The next drain
- * then starts as soon as none is running.
+ * missing, also while a drain is running. The next drain then starts as soon as
+ * none is running.
  */
 struct AdapterDrain {
     uint64_t                Id;           // Request ID of the active or last drain.
@@ -231,27 +221,10 @@ struct AdapterDrain {
     uint64_t                Highest;      // Driver's newest completion sequence when the drain ended.
     uint64_t                Deadline;     // Monotonic timestamp (ms) when this drain times out and retries.
     uint64_t                NextPoll;     // Time (ms) of the next poll while the driver holds TX packets.
-    uint64_t                NextIdlePoll; // Time (ms) of the next poll while the driver only holds RX buffers.
+    uint64_t                NextIdlePoll; // Time (ms) of the next poll while it holds none.
     uint32_t                Attempts;     // Retry counter for the current drain.
     enum AdapterDrainState  State;
-    enum AdapterDrainReason Reason;       // Why the active or last drain was started.
-    bool                    Needed;       // True when missing completions or stop logic require a new drain.
-};
-
-/**
- * @brief How far the stop of the current run has come. NetAdapterStart sets
- * it back for the next run.
- */
-enum AdapterStopState {
-    // Nobody asked to stop the run.
-    ADAPTER_STOP_NONE = 0,
-    // The caller asked to stop. The scheduler sends STOP_RUN once the driver
-    // has answered every batch.
-    ADAPTER_STOP_REQUESTED,
-    // The driver answered STOP_RUN with StopBarrier. The run is stopped once
-    // every completion up to the barrier is processed, acknowledged and
-    // retired.
-    ADAPTER_STOP_REPLIED
+    bool                    Needed;       // True when missing completions require a new drain.
 };
 
 /**
@@ -259,11 +232,8 @@ enum AdapterStopState {
  * them on its next turn.
  */
 struct AdapterIntent {
-    uint64_t              StopBarrier;    // Last completion sequence the driver will emit for the stopping run.
-    enum AdapterStopState Stop;           // How far the stop of the current run has come.
-    bool                  CloseRequested; // Caller or transport asked to close the session.
-    bool                  LinkNeeded;     // Need to query the link, after the session opened or a recovery drain ended.
-    bool                  CountersNeeded; // Caller asked for fresh hardware traffic counters.
+    bool CloseRequested; // Caller or transport asked to close the session.
+    bool CountersNeeded; // Caller asked for fresh hardware traffic counters.
 };
 
 /**
@@ -278,16 +248,19 @@ struct NetAdapterSession {
     NetAdapterCallbacks_t Callbacks;
     enum NetAdapterState  State;
     oserr_t               LastError;
+    oserr_t               Fault; // Fault that the driver reported, or OS_EOK. Only the first one is taken.
 
     // Driver capabilities, session identity, link state, and cached counters.
-    // Features holds the optional features the session enabled at open.
+    // Features holds the optional features the session asks for at open. The driver
+    // enables exactly those or refuses the session.
     struct ctt_netadapter_info     Info;
     uint64_t                       Features;
     struct ctt_netadapter_session  Session;
     struct ctt_netadapter_link     Link;
     struct ctt_netadapter_counters Counters;
 
-    // Shared packet memory and slot tracking, kept until the driver confirms close.
+    // Shared packet memory and slot tracking. Created before the session is opened
+    // and kept until the driver cannot use it any more.
     NetBufferManager_t* Buffers;
 
     // Indexed by direction (NET_ADAPTER_TX or NET_ADAPTER_RX).
@@ -322,8 +295,8 @@ __NetAdapterDeadline(
 }
 
 /**
- * @brief Start both intervals of the periodic completion poll again. Called when
- * a run starts and when a drain is over. Which of the two times counts depends
+ * @brief Start both intervals of the periodic poll again. Called when
+ * the port starts and when a drain is over. Which of the two times counts depends
  * on the packets the driver holds, see __DrainPollTime in request-scheduler.c.
  *
  * @param adapter Adapter to update.
@@ -414,6 +387,22 @@ NetAdapterMatchesSession(
     _In_ const NetAdapterSession_t*           adapter,
     _In_ uuid_t                               driver,
     _In_ const struct ctt_netadapter_session* session);
+
+/**
+ * @brief Check a link report of the driver and take it if it is newer than the
+ * saved one. The Link callback runs then. The report can come from OPEN, from a
+ * link_changed event or from the end of a drain.
+ *
+ * @param adapter Adapter to update.
+ * @param link Link report from the driver.
+ * @return OS_EOK if applied or safely ignored as an older or repeated report, or
+ *         OS_EPROTOCOL if the report has invalid enums or conflicts with an
+ *         already-seen sequence number. The broken rule is logged.
+ */
+__EXTERN oserr_t
+NetAdapterUpdateLink(
+    _In_ NetAdapterSession_t*              adapter,
+    _In_ const struct ctt_netadapter_link* link);
 
 /**
  * @brief Record a fatal adapter error and begin tearing down the session.
@@ -539,28 +528,16 @@ NetAdapterCompletePacket(
 
 /**
  * @brief Size and allocate the TX and RX buffer pools, lease tables, and backup
- * RX copy slots after OPEN succeeds.
+ * RX copy slots before OPEN, which hands both pools to the driver.
  * Caps configured counts against driver limits and MemoryBudget, and keeps RX
  * below max_unacked_completions so receive buffers never starve TX completions.
  *
- * @param adapter Adapter that just finished OPEN.
+ * @param adapter Adapter that has the limits of the driver.
  * @return OS_EOK on success, OS_EPROTOCOL or OS_ENOTSUPPORTED for unusable
  *         driver limits, OS_EOVERFLOW if MemoryBudget is too small, or OS_EOOM.
  */
 __EXTERN oserr_t
 NetAdapterSetupBuffers(
-    _InOut_ NetAdapterSession_t* adapter);
-
-/**
- * @brief Cancel all TX frames still sitting in the local queue (ADAPTER_LEASE_QUEUED).
- * Reports OS_ECANCELLED via Transmitted and returns each slot to the pool.
- * Packets already packed into a batch (PREPARED) are left alone until settled
- * by a completion or session close.
- *
- * @param adapter Adapter whose queued TX frames should be cancelled.
- */
-__EXTERN void
-NetAdapterCancelQueued(
     _InOut_ NetAdapterSession_t* adapter);
 
 /**

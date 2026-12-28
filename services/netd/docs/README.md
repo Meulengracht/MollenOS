@@ -5,7 +5,7 @@ control uses the `sys_socket` service at `/service/net`. The read-only
 `sys_netconfig` service at the same path shows how each interface is
 configured, and the `ifconfig` tool prints it. Adapter control and
 packet descriptors use the `ctt_netadapter` contract; frame bytes travel through
-registered shared-memory pools.
+shared-memory pools.
 
 These documents describe the current implementation. Local sockets carry data
 between processes. The packet stack installs the adapter hooks and
@@ -92,7 +92,7 @@ stack worker calls it, so it has no lock.
 | Source | Responsibility |
 | --- | --- |
 | [registry.h](../adapters/registry/registry.h), [registry.c](../adapters/registry/registry.c) | Service API, port registry, adapter instance identities, the messages of the drivers and the visits of the ports after a pass. |
-| [registry-calls.c](../adapters/registry/registry-calls.c) | Public registry calls that act on the session of one port: send, the TX and RX packet calls, snapshot, start and stop, and close. |
+| [registry-calls.c](../adapters/registry/registry-calls.c) | Public registry calls that act on the session of one port: send, the TX and RX packet calls, snapshot and close. |
 | [registry-private.h](../adapters/registry/registry-private.h) | Registry entries and the functions the registry files share. Lists what each registry file holds. |
 | [transport.c](../adapters/registry/transport.c), [client.c](../adapters/registry/client.c) | Generated Gracht calls, reply polling and directed event handlers. |
 
@@ -184,7 +184,8 @@ protocol assembly and `ifconfig` lifecycle.
 | [ds/streambuffer.h](../../../librt/libds/include/ds/streambuffer.h) | The streambuffers that the pipes of a socket are. `streambuffer_packet_spans` gives the place of packet bytes in the ring, so the stack copies payloads between a pipe and a frame without a buffer in between. |
 | [netadapter.gr](../../../protocols/contracts/netadapter.gr) | Driver contract, wire structures and replay rules. |
 | [netconfig.gr](../../../protocols/netconfig.gr), [apps/ifconfig](../../../apps/ifconfig/main.c) | Contract of the network configuration service, and the tool that prints its answers. |
-| [Virtio network driver](../../../modules/virtio/net/docs/README.md) | Driver architecture, contract implementation and flows back to netd. |
+| [Virtio network driver](../../../modules/virtio/net/docs/README.md) | The Virtio side of the driver: queues, the header in the slot, notifications and teardown. |
+| [modules/eth/common](../../../modules/eth/common) | The driver side of the contract, shared by the Virtio, e1000e, GENET, RP1 GEM and USB CDC drivers: sessions, pools, batches and saved results. |
 | [CMakeLists.txt](../CMakeLists.txt), [test targets](../../../testing/CMakeLists.txt) | Production source list and optional regression suites. |
 
 When changing a protocol or packet lifetime, update the corresponding flow and

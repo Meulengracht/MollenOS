@@ -217,7 +217,6 @@ NetAdapterCreate(
     adapter->Control.NextSerial = 1;
     adapter->Window.NextBatch = 1;
     adapter->Tx.QueueOrder = 1;
-    adapter->Window.Run = 1;
     // Post RX buffers first so incoming traffic starts flowing before TX.
     adapter->Window.PreferRx = true;
     
@@ -284,17 +283,8 @@ NetAdapterDestroy(
     return OS_EOK;
 }
 
-/**
- * @brief Validate and cache a link status snapshot from the driver, then notify
- * the Link callback if the sequence number moved forward.
- * @param adapter Adapter to update.
- * @param link Link report from the driver.
- * @return OS_EOK if applied or safely ignored as an older report, or
- *         OS_EPROTOCOL if the report has invalid enums or conflicts with an
- *         already-seen sequence number.
- */
-static oserr_t
-__UpdateLink(
+oserr_t
+NetAdapterUpdateLink(
     _In_ NetAdapterSession_t*              adapter,
     _In_ const struct ctt_netadapter_link* link)
 {
@@ -355,11 +345,33 @@ NetAdapterLinkChanged(
         return OS_EINVALPARAMS;
     }
     
-    status = __UpdateLink(adapter, link);
+    status = NetAdapterUpdateLink(adapter, link);
     if (status != OS_EOK) {
         NetAdapterMarkFailed(adapter, status);
     }
     return status;
+}
+
+void
+NetAdapterReportFault(
+    _In_ NetAdapterSession_t*               adapter,
+    _In_ const struct ctt_netadapter_fault* fault,
+    _In_ const char*                        origin)
+{
+    if (adapter == NULL || adapter->Fault != OS_EOK) {
+        return;
+    }
+
+    // Start an orderly close and keep the status as the last error. The registry
+    // opens a new session once this one is closed (see __ReattachFailedSession in
+    // registry/registry.c).
+    ERROR("NET-ADAPTER: device %u port %u: the driver reported fault %u in operation %u, batch %llu%s, "
+          "closing the session",
+          adapter->Device, adapter->Port, fault->status, fault->operation_id,
+          (unsigned long long)fault->batch_id, origin);
+    adapter->Fault = fault->status;
+    adapter->LastError = fault->status;
+    NetAdapterClose(adapter);
 }
 
 void
@@ -373,20 +385,6 @@ NetAdapterRefreshCounters(
 }
 
 void
-NetAdapterStop(
-    _In_ NetAdapterSession_t* adapter)
-{
-    if (adapter == NULL) {
-        return;
-    }
-
-    // A stop that the driver has already answered stays as it is.
-    if (adapter->Intent.Stop == ADAPTER_STOP_NONE) {
-        adapter->Intent.Stop = ADAPTER_STOP_REQUESTED;
-    }
-}
-
-void
 NetAdapterClose(
     _In_ NetAdapterSession_t* adapter)
 {
@@ -394,33 +392,6 @@ NetAdapterClose(
         return;
     }
     adapter->Intent.CloseRequested = true;
-}
-
-oserr_t
-NetAdapterStart(
-    _In_ NetAdapterSession_t* adapter)
-{
-    if (adapter == NULL) {
-        return OS_EINVALPARAMS;
-    }
-
-    // Only a stopped adapter can begin a new traffic run.
-    if (adapter->State != NET_ADAPTER_STOPPED) {
-        return OS_EBUSY;
-    }
-
-    adapter->Intent.Stop = ADAPTER_STOP_NONE;
-
-    // Each start gets a fresh run ID so packets from an earlier run are rejected.
-    if (adapter->Window.Run == UINT64_MAX) {
-        ERROR("NET-ADAPTER: device %u port %u has used up its run ids", adapter->Device, adapter->Port);
-        NetAdapterMarkFailed(adapter, OS_EOVERFLOW);
-        return OS_EOVERFLOW;
-    }
-    adapter->Window.Run++;
-    // Enter PREPARE so the scheduler re-prepares the driver and primes RX buffers.
-    NetAdapterSetState(adapter, NET_ADAPTER_PREPARE);
-    return OS_EOK;
 }
 
 void
@@ -436,7 +407,6 @@ NetAdapterSnapshot(
     snapshotOut->State = adapter->State;
     snapshotOut->Mtu = adapter->Mtu;
     snapshotOut->LastError = adapter->LastError;
-    snapshotOut->Run = adapter->Window.Run;
     snapshotOut->AdmittedBatch = adapter->Window.Admitted;
     snapshotOut->RetiredBatch = adapter->Window.Retired;
     
@@ -501,15 +471,6 @@ __VerifyNetAdapterInfo(
         return false;
     }
 
-    // This client only implements NET_ADAPTER_PROTOCOL_VERSION.
-    if (adapter->Info.min_version > NET_ADAPTER_PROTOCOL_VERSION ||
-        adapter->Info.max_version < NET_ADAPTER_PROTOCOL_VERSION) {
-        ERROR("NET-ADAPTER: device %u port %u: the driver speaks protocol versions %u to %u, netd speaks %u",
-              adapter->Device, adapter->Port, adapter->Info.min_version, adapter->Info.max_version,
-              NET_ADAPTER_PROTOCOL_VERSION);
-        return false;
-    }
-
     // Minimum MTU must be positive and no larger than the maximum MTU.
     if (!adapter->Info.min_mtu || adapter->Info.min_mtu > adapter->Info.max_mtu) {
         ERROR("NET-ADAPTER: device %u port %u: the driver reports an MTU range of %u to %u",
@@ -532,14 +493,17 @@ __VerifyNetAdapterInfo(
 }
 
 /** 
- * @brief Validate driver capabilities from GET_INFO and pick the session's MTU,
- * batch window, and batch size before opening the session.
+ * @brief Validate driver capabilities from GET_INFO, pick the session's MTU,
+ * features, batch window, and batch size, and create the shared pools. OPEN then
+ * hands all of it to the driver.
  */
 static oserr_t
 __UpdateAdapterInfo(
     _In_ NetAdapterSession_t*     adapter,
     _In_ const NetAdapterReply_t* reply)
 {
+    oserr_t oserr;
+
     adapter->Info = reply->Info;
     
     // Treat capability values from the driver as untrusted input.
@@ -571,6 +535,14 @@ __UpdateAdapterInfo(
     
     adapter->Window.Size = MIN(adapter->Config.BatchWindow, adapter->Info.max_pending_batches);
     adapter->Window.BatchSize = MIN(adapter->Info.max_batch_size, NET_ADAPTER_BATCH_MAX);
+
+    // Ask for the optional features the driver offers and the configuration
+    // allows. Each step of the setup logs why it fails.
+    adapter->Features = adapter->Config.Features & adapter->Info.supported_features;
+    oserr = NetAdapterSetupBuffers(adapter);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
     NetAdapterSetState(adapter, NET_ADAPTER_OPEN);
     return OS_EOK;
 }
@@ -646,7 +618,7 @@ __HandleClose(
     oserr_t oserr;
 
     if (adapter->Buffers) {
-        oserr = NetBuffersClosed(adapter->Buffers, &adapter->Session);
+        oserr = NetBuffersClosed(adapter->Buffers);
         if (oserr != OS_EOK) {
             ERROR("NET-ADAPTER: device %u port %u: marking the pools closed failed: %u",
                   adapter->Device, adapter->Port, oserr);
@@ -714,7 +686,6 @@ __CreateBuffers(
     };
 
     oserr = NetBuffersCreate(
-        &adapter->Session,
         &adapter->Info,
         &config,
         &adapter->Buffers
@@ -763,14 +734,13 @@ NetAdapterSetupBuffers(
     // in max_unacked_completions for TX so receive traffic never locks out send.
     tx->Slots = MIN(adapter->Config.TxSlots, adapter->Info.max_slots_per_pool);
     rx->Slots = MIN(adapter->Config.RxSlots, adapter->Info.max_slots_per_pool);
-    adapter->Rx.Target = MIN(rx->Slots, adapter->Info.max_outstanding_rx);
     if (!adapter->Info.max_unacked_completions) {
         ERROR("NET-ADAPTER: device %u port %u: the driver allows no unacknowledged completions",
               adapter->Device, adapter->Port);
         return OS_EPROTOCOL;
     }
     
-    adapter->Rx.Target = MIN(adapter->Rx.Target, adapter->Info.max_unacked_completions - 1);
+    adapter->Rx.Target = MIN(rx->Slots, adapter->Info.max_unacked_completions - 1);
     if (!adapter->Rx.Target || adapter->Rx.Target < adapter->Info.min_rx_slots) {
         ERROR("NET-ADAPTER: device %u port %u: netd can post %u RX slots, the driver needs at least %u",
               adapter->Device, adapter->Port, adapter->Rx.Target, adapter->Info.min_rx_slots);
@@ -851,6 +821,18 @@ NetAdapterHandleRequest(
             NetAdapterQuarantine(adapter, reply->Status);
             return reply->Status;
         }
+
+        // The driver refused OPEN, so it has no session. No slot was posted, so no
+        // device can reach the pools, and their memory may go. Only the reply to
+        // the last copy of a request is read, and the driver handles the copies in
+        // order. So no other copy can still open a session.
+        if (op == SERVICE_CTT_NETADAPTER_OPEN_ID) {
+            status = NetBuffersClosed(adapter->Buffers);
+            if (status != OS_EOK) {
+                ERROR("NET-ADAPTER: device %u port %u: marking the pools of a refused OPEN closed failed: %u",
+                      adapter->Device, adapter->Port, status);
+            }
+        }
         NetAdapterMarkFailed(adapter, reply->Status);
         return reply->Status;
     }
@@ -873,80 +855,36 @@ NetAdapterHandleRequest(
             }
             adapter->Session = reply->Session;
             // A successful OPEN enables exactly the features it asked for.
-            if (reply->Value != adapter->Control.Request.Value) {
+            if (reply->Value != adapter->Features) {
                 ERROR("NET-ADAPTER: device %u port %u: OPEN enabled features 0x%llx, netd asked for 0x%llx",
                       adapter->Device, adapter->Port, (unsigned long long)reply->Value,
-                      (unsigned long long)adapter->Control.Request.Value);
+                      (unsigned long long)adapter->Features);
                 status = OS_EPROTOCOL;
                 break;
             }
-            adapter->Features = reply->Value;
 
-            // Check the initial link report before allocating shared buffers.
-            // Both steps log why they fail.
-            status = __UpdateLink(adapter, &reply->Link);
+            // NetAdapterUpdateLink logs why it refuses the initial link report.
+            status = NetAdapterUpdateLink(adapter, &reply->Link);
             if (status != OS_EOK) {
                 break;
             }
-            status = NetAdapterSetupBuffers(adapter);
+            status = NetBuffersOpened(adapter->Buffers, &adapter->Session);
             if (status != OS_EOK) {
+                ERROR("NET-ADAPTER: device %u port %u: the pools were not accepted by the new session: %u",
+                      adapter->Device, adapter->Port, status);
                 break;
             }
 
             // The registry can only match events to the session once it has
-            // stored the identity of this reply. A link change that the driver
-            // sent before that was dropped, so ask for the link once. The
-            // request goes out when the session is RUNNING.
-            adapter->Intent.LinkNeeded = true;
-            NetAdapterSetState(adapter, NET_ADAPTER_REGISTER_TX);
-            break;
-        case SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID:
-            status = NetBuffersRegistered(adapter->Buffers,
-                                          &adapter->Session,
-                                          adapter->Control.Request.Pool.direction,
-                                          reply->PoolId);
-            if (status != OS_EOK) {
-                ERROR("NET-ADAPTER: device %u port %u: pool id %u of the driver was not accepted: %u",
-                      adapter->Device, adapter->Port, reply->PoolId, status);
-                break;
-            }
-            // Register RX right after TX, then configure once both pools are set.
-            NetAdapterSetState(adapter,
-                               adapter->Control.Request.Pool.direction == CTT_NETADAPTER_DIRECTION_TX
-                                       ? NET_ADAPTER_REGISTER_RX
-                                       : NET_ADAPTER_CONFIGURE);
-            break;
-        case SERVICE_CTT_NETADAPTER_CONFIGURE_ID:
-            NetAdapterSetState(adapter, NET_ADAPTER_PREPARE);
-            break;
-        case SERVICE_CTT_NETADAPTER_PREPARE_RUN_ID:
+            // stored the identity of this reply. A link change or a fault that
+            // the driver sent before that was dropped. So the first poll is due
+            // at once, and its end brings both.
+            adapter->Drain.NextIdlePoll = now;
             NetAdapterSetState(adapter, NET_ADAPTER_PRIME);
             break;
-        case SERVICE_CTT_NETADAPTER_START_RUN_ID:
+        case SERVICE_CTT_NETADAPTER_START_ID:
             NetAdapterSetState(adapter, NET_ADAPTER_RUNNING);
             __NetAdapterRestartPolls(adapter, now);
-            break;
-        case SERVICE_CTT_NETADAPTER_STOP_RUN_ID: {
-            NetBufferStats_t stats;
-            NetBuffersGetStats(adapter->Buffers, &stats);
-            // reply->Value is the last completion sequence the driver will emit for
-            // this run. It must be at least what we already saw or processed.
-            if (reply->Value < stats.ProcessedCompletion || reply->Value < adapter->Window.Highest) {
-                ERROR("NET-ADAPTER: device %u port %u: STOP_RUN ends at completion %llu, "
-                      "but completion %llu was already reported",
-                      adapter->Device, adapter->Port, (unsigned long long)reply->Value,
-                      (unsigned long long)MAX(stats.ProcessedCompletion, adapter->Window.Highest));
-                status = OS_EPROTOCOL;
-                break;
-            }
-            adapter->Intent.StopBarrier = reply->Value;
-            adapter->Intent.Stop = ADAPTER_STOP_REPLIED;
-            adapter->Drain.Needed = stats.ProcessedCompletion < adapter->Intent.StopBarrier;
-            break;
-        }
-        case SERVICE_CTT_NETADAPTER_GET_LINK_ID:
-            status = __UpdateLink(adapter, &reply->Link);
-            adapter->Intent.LinkNeeded = false;
             break;
         case SERVICE_CTT_NETADAPTER_GET_COUNTERS_ID:
             adapter->Counters = reply->Counters;

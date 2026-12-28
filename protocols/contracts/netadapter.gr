@@ -4,14 +4,18 @@
  * Ethernet frame transport between netd and controller drivers. IP addresses,
  * routing, sockets and wireless association are outside this contract. Drivers
  * advertise the contract through the driver contract. Ports are zero-based.
- * This replaces the unused stat/queue sketch and is not wire-compatible with it.
+ *
+ * A client asks for the limits of a port (get_info), creates one buffer for each
+ * direction and opens a session with both (open). It posts receive slots, starts
+ * the port once (start) and closes the session at the end (close). A session is
+ * never stopped and started again. Whoever needs that opens a new session.
  *
  * Sessions are exclusive per port and bound to the authenticated IPC peer.
  * IDs alone do not authorize access. A session/generation pair must never be
  * reused, including after driver restart. Reject stale generations everywhere.
  * Generation checks do not establish that old DMA has stopped.
  *
- * Payloads reside in registered SHM; messages carry metadata only. Acceptance
+ * Payloads reside in the SHM of the two pools, and messages carry metadata only. Acceptance
  * transfers a slot to the driver; rejection leaves it with netd. Each accepted
  * submission has one logical terminal completion, which may be delivered again.
  * No timeout, lost reply or fault event grants permission to recycle storage.
@@ -26,7 +30,7 @@ namespace ctt
 /**
  * Frames are at most 2048 bytes INCLUDING the 11-byte Gracht header.
  * Both endpoints configure transport buffers for that envelope. max_batch_size
- * is 1..39 (the 71 + 50*N byte recovery chunk is the largest at N=39). Smaller
+ * is 1..39 (the largest message is the recovery chunk with 71 + 46*N bytes). Smaller
  * advertised batches are allowed. This bounds serialization, not total queued
  * work: max_pending_batches controls the independent in-flight batch window.
  * All IDs/cursors are nonwrapping; close before exhausting their uint64 range.
@@ -34,10 +38,6 @@ namespace ctt
 enum netadapter_limit {
     FRAME_BYTES = 2048,
     BATCH_RECORDS = 39
-}
-
-enum netadapter_framing {
-    ETHERNET = 1
 }
 
 enum netadapter_medium {
@@ -64,7 +64,7 @@ enum netadapter_duplex {
 }
 
 /**
- * Bit masks for uint64 feature fields. ABI 3 adds two checksum offloads:
+ * Bit masks for uint64 feature fields. Two of them are checksum offloads:
  *
  * TX_CHECKSUM: the driver fills one 16-bit Internet checksum (RFC 1071) in a
  * TX frame whose descriptor carries the TX_CHECKSUM packet flag. See
@@ -124,8 +124,8 @@ struct netadapter_session {
     uint64 generation;
 }
 
-// Carrier is independent of administrative start/stop. Sequence starts at one
-// and increases on every change within the session; zero speed means unknown.
+// Carrier does not depend on start. Sequence starts at one with the reply to open and
+// increases on every change within the session. Zero speed means unknown.
 struct netadapter_link {
     uint64                 sequence;
     netadapter_link_status status;
@@ -133,11 +133,14 @@ struct netadapter_link {
     uint64                 speed_bps;
 }
 
+/**
+ * What can differ from one port to another. The rest is fixed: frames are Ethernet
+ * frames, a port has one TX and one RX queue, a packet is one memory range, and a
+ * session has one pool for each direction. The driver can hold every slot of a pool
+ * at the same time.
+ */
 struct netadapter_info {
     uint32             port_count;
-    uint32             min_version;
-    uint32             max_version;
-    netadapter_framing framing;
     netadapter_medium  medium;
     netadapter_mac     permanent_mac;
     netadapter_mac     current_mac;
@@ -148,16 +151,10 @@ struct netadapter_info {
     uint32             buffer_alignment;
     uint32             required_headroom;
     uint32             required_tailroom;
-    uint32             max_pools;
     uint64             max_pool_bytes;
-    uint64             max_registered_bytes;
     uint32             max_slots_per_pool;
-    uint32             max_queue_pairs;
-    uint32             max_segments;
     uint32             max_batch_size;
     uint32             max_pending_batches;
-    uint32             max_outstanding_tx;
-    uint32             max_outstanding_rx;
     uint32             max_unacked_completions;
     uint32             min_rx_slots;
     uint64             supported_features;
@@ -173,7 +170,7 @@ struct netadapter_info {
  * Both directions need read and write access. A driver may write its own
  * header into the headroom of a TX slot, zero padding after a short TX frame,
  * and the checksum field of a TX_CHECKSUM frame. It never writes outside the
- * slot of an accepted TX packet. With max_segments one, a driver may hand
+ * slot of an accepted TX packet. A driver may hand
  * each slot to its device as one memory range. A slot must then lie within
  * one memory page, because the pages of a buffer need not be adjacent in
  * physical memory. Make slot_size divide the page size, or reject the pool.
@@ -184,13 +181,13 @@ struct netadapter_info {
  * that whenever required_headroom is a multiple of buffer_alignment.
  * A TX slot keeps room for a 60-byte frame after data_offset, for padding.
  *
- * Pools have one direction; nonzero IDs are never reused within a session.
+ * open takes the pool of each direction, and a session keeps both until it is
+ * closed. The direction of a packet therefore names its pool.
  * Drivers prepare DMA mappings or bounce buffers; clients supply no DMA address.
- * Registration transfers no slot ownership. Keep registered storage stable and
- * attached until successful unregister_pool or close.
+ * open gives the driver no slot. Keep the storage stable and attached until
+ * open was refused or close succeeded.
  */
 struct netadapter_pool {
-    netadapter_direction direction;
     shm_transfer         buffer;
     uint32               slot_size;
     uint32               slot_count;
@@ -198,13 +195,13 @@ struct netadapter_pool {
 
 struct netadapter_packet_id {
     uint32 queue_id;
-    uint32 pool_id;
     uint32 slot_id;
     uint64 submission_sequence;
 }
 
 /**
- * queue_id is zero; max_queue_pairs and max_segments are one.
+ * queue_id is zero, as there is one queue for each direction. slot_id counts within
+ * the pool of the direction, so an ID names a packet only together with the direction.
  * submission_sequence is nonzero and strictly increases per slot, including
  * rejected descriptors, except when replaying an identical batch. Remember the
  * last sequence per slot to reject stale submissions with bounded storage.
@@ -291,10 +288,9 @@ struct netadapter_counters {
     uint64 rx_errors;
     uint64 tx_queue_full;
     uint64 rx_no_buffer;
-    uint64 resets;
 }
 
-// Session-wide faults stop admission and require stop/close recovery. Zero
+// Session-wide faults stop admission and require close recovery. Zero
 // operation_id/batch_id means no particular request. Packet errors use completions.
 struct netadapter_fault {
     oserr_t status;
@@ -343,38 +339,37 @@ service netadapter : message {
     // port up, so a driver announces only a device that this call knows.
     func get_info(uuid_t device_id, uint32 port_id) : (oserr_t status, netadapter_info info) = 1;
 
-    // Unsupported requested feature bits fail open. enabled_features echoes
-    // the request on success. Success atomically installs directed event delivery and returns a link snapshot.
-    // Events may precede this reply; use the link sequence to order updates.
-    // An identical retry by the same owner returns its existing session/snapshot.
-    // Changed features are not an identical retry and must fail rather
-    // than switching a live session. Open happens with its run gate CLOSED.
-    func open(uuid_t device_id, uint32 port_id, uint64 requested_features) : (oserr_t status, netadapter_session session, uint64 enabled_features, netadapter_link link) = 2;
+    /**
+     * Opens the only session of a port with everything it needs. The driver checks the
+     * request, attaches and maps both pools and prepares its hardware. On OS_EOK
+     * receive slots can be posted. No packet is received or sent before start.
+     *
+     * Unsupported feature bits, MTUs and filters fail. enabled_features echoes the
+     * request on success. Success atomically installs directed event delivery and
+     * returns a link snapshot. Events may precede this reply. Use the link sequence
+     * to order updates.
+     *
+     * A failed open leaves no session, and the client may free both pools: no slot was
+     * posted, so no device has access to them. What the driver could not release it
+     * releases later. Without a reply the client does not know if there is a session,
+     * so it keeps the pools.
+     *
+     * An identical retry by the same owner returns its existing session/snapshot.
+     * Changed features or pools are not an identical retry and must fail rather than
+     * switching a live session. A retry after a failed open is a new attempt.
+     */
+    func open(uuid_t device_id, uint32 port_id, uint64 requested_features, uint32 mtu, uint32 rx_filter, netadapter_pool tx_pool, netadapter_pool rx_pool) : (oserr_t status, netadapter_session session, uint64 enabled_features, netadapter_link link) = 2;
 
-    // Only while stopped, before posting RX. registration_id is a nonzero request
-    // key. Identical retries return the original ID; conflicting retries fail.
-    // A retry for a retired registration fails rather than recreating its pool.
-    // Retain keys until close. max_pools limits successful registrations over the
-    // session lifetime, including retired pools, to bound this replay storage.
-    func register_pool(netadapter_session session, uint64 registration_id, netadapter_pool pool) : (oserr_t status, uint32 pool_id) = 3;
-
-    // Only while stopped without outstanding descriptors or unacked completions.
-    // Validate MTU against registered RX slot capacity. Identical retries are safe.
-    func configure(netadapter_session session, uint32 mtu, uint32 rx_filter) : (oserr_t status) = 4;
-
-    func get_link(netadapter_session session) : (oserr_t status, netadapter_link link) = 5;
     func get_counters(netadapter_session session) : (oserr_t status, netadapter_counters counters) = 6;
 
-    // Stopped only; OS_EBUSY while backend/DMA references or unacked completions
-    // refer to the pool. An already unregistered ID succeeds again.
-    func unregister_pool(netadapter_session session, uint32 pool_id) : (oserr_t status) = 7;
-
-    // Safe stop followed by release. OS_EOK is a final ownership barrier even if
+    // Stops the hardware and releases the pools. OS_EOK means that the driver never uses them again, even if
     // completion delivery failed: all slots may be reclaimed, records discarded.
     // Remember closed generations so a repeated close succeeds without touching a
     // newer session. Failed/uncertain close never authorizes freeing DMA memory.
     func close(netadapter_session session) : (oserr_t status) = 8;
 
+    // These two bring the news at once. drain_end repeats the link and the fault
+    // status, so a lost event is repaired.
     event link_changed : (netadapter_session session, netadapter_link link) = 9;
     event fault : (netadapter_session session, netadapter_fault fault) = 10;
 
@@ -385,7 +380,7 @@ service netadapter : message {
      * for a round trip between publications. Retain immutable descriptor arrays
      * and do not reuse their slots while admission is uncertain.
      *
-     * Batch IDs start at one, increase across BOTH directions and all runs, and
+     * Batch IDs start at one, increase across BOTH directions, and
      * never wrap. A first-time batch consumes exactly consumed_batch_id + 1.
      * A gap or full replay window emits OS_EBUSY, consumes no ID and admits no
      * descriptors on THAT attempt. Retry gaps in order with the original IDs;
@@ -398,13 +393,13 @@ service netadapter : message {
      * Other batch statuses carry an empty array, consume no ID and do not release
      * uncertain slots. Exhausted retry budgets require safe-close recovery.
      *
-     * Replay identity is (session, run_id, direction, batch_id, descriptors).
+     * Replay identity is (session, direction, batch_id, descriptors).
      * Identical retries re-emit cached admission, never repeat publication.
      * Changed descriptors/direction for a cached ID fail OS_EPROTOCOL.
      * ACKs are deliberately outside replay identity and may advance on a retry.
      * Validate ACKs atomically before processing a batch; invalid ACKs fail the
      * attempt. IDs <= retired_batch_id fail OS_ENOENT, never execute again.
-     * Stale run IDs fail OS_ENOENT. Apply valid ACKs even on busy/replayed attempts
+     * Apply valid ACKs even on busy/replayed attempts
      * so a full replay window cannot prevent its own retirement.
      *
      * One executor defines batch consumption order. Accepted TX preserves that
@@ -413,15 +408,12 @@ service netadapter : message {
      * admissions. Reserve scheduling/credits for RX repost and recovery under TX
      * saturation; do not gate all data work on one pending control transaction.
      */
-    // New admission only for the current PREPARED or RUNNING run. Cached replay
-    // for that run remains allowed while STOPPING/STOPPED until retirement.
-    // After stop_run, RX
-    // cannot be posted until prepare_run explicitly opens the next run's gate.
-    func post_rx_batch(netadapter_session session, uint64 run_id, uint64 batch_id, netadapter_ack ack, netadapter_packet[] packets) : () = 11;
+    // Allowed from open until close, also before start.
+    func post_rx_batch(netadapter_session session, uint64 batch_id, netadapter_ack ack, netadapter_packet[] packets) : () = 11;
 
-    // New admission for current RUNNING run only; cached replay follows post_rx_batch.
-    // Carrier rejection is a per-descriptor admission.
-    func submit_tx_batch(netadapter_session session, uint64 run_id, uint64 batch_id, netadapter_ack ack, netadapter_packet[] packets) : () = 12;
+    // A new batch is refused before start. Carrier rejection is a per-descriptor
+    // admission.
+    func submit_tx_batch(netadapter_session session, uint64 batch_id, netadapter_ack ack, netadapter_packet[] packets) : () = 12;
 
     /**
      * Idle retirement path. Always emit ack_progress, even for duplicate
@@ -452,6 +444,11 @@ service netadapter : message {
      * snapshot. Snapshot storage is at most max_batch_size copied records, so
      * concurrent journal retirement cannot invalidate queued enumeration bytes.
      *
+     * drain_end always carries the link and the fault status that the driver has
+     * when it sends the event. netd drains in a fixed interval, also while the
+     * driver holds no packets. So a lost link_changed or fault event is repaired
+     * by the next drain. A drain reads no link registers.
+     *
      * Never block the hardware/completion executor on event delivery. If delivery
      * fails, release snapshot storage after a bounded attempt; journal records
      * remain until ACK. Missing chunks/end trigger a fresh enumeration attempt.
@@ -461,47 +458,16 @@ service netadapter : message {
      */
     func drain(netadapter_session session, uint64 request_id, uint64 after_sequence, uint32 limit, netadapter_ack ack) : () = 14;
 
-    /**
-     * Run lifecycle: OPENED -> PREPARED -> RUNNING -> STOPPING -> STOPPED.
-     * prepare_run requires registered/configured pools. First run_id is one;
-     * subsequent IDs increase exactly by one and require the prior stop barrier
-     * AND all consumed batches acknowledged. Batch/completion IDs never reset.
-     * No descriptors may be posted before prepare_run. A repeat for the current
-     * run in PREPARED/RUNNING succeeds without resetting it; STOPPED cannot be
-     * reopened with the same ID. Older/future IDs fail without state changes.
-     * This explicit gate prevents delayed old RX postings from reviving DMA.
-     */
-    func prepare_run(netadapter_session session, uint64 run_id) : (oserr_t status) = 15;
-
-    // Current PREPARED run only, with min_rx_slots admitted. Netd resolves
-    // every published prepost batch first; through_batch_id must equal consumed
-    // high-water at first start. Repeat of the same (run, fence) while RUNNING
-    // succeeds without restarting hardware, even after more batches are consumed.
-    // Altered retries fail; start for a stopped/older run cannot restart it.
-    func start_run(netadapter_session session, uint64 run_id, uint64 through_batch_id) : (oserr_t status) = 16;
-
-    /**
-     * Stop fence: client freezes publications and resolves EVERY previously
-     * published batch to a consumed admission before issuing this call. If that
-     * is impossible (e.g. a non-consuming failure cannot recover), use close.
-     * through_batch_id must equal the driver's consumed high-water at first stop.
-     * Driver atomically closes this run's admission gate before quiescing DMA.
-     * No subsequent new batch can enter this run, including after a failed stop.
-     * An identical retry may continue quiescence; a changed fence is invalid.
-     *
-     * OS_EOK returns a terminal-completion barrier for every accepted descriptor.
-     * Client drains/ACKs that barrier before prepare_run for the next run. A
-     * successful repeated stop of the same run/fence returns its saved barrier,
-     * without cancelling a newer run. Only current-run replay state need be kept;
-     * once prepare_run advances, older lifecycle calls fail OS_ENOENT safely.
-     * Stop is valid in PREPARED as well as RUNNING. No failure grants ownership.
-     */
-    func stop_run(netadapter_session session, uint64 run_id, uint64 through_batch_id) : (oserr_t status, uint64 final_completion_sequence) = 17;
+    // Starts the hardware. Needs min_rx_slots accepted receive slots, so netd waits for
+    // the admission of every batch it posted before. The slots that the start could not
+    // use come back as completions. A repeat for a session that runs already succeeds
+    // and starts nothing. A start that failed faults the session.
+    func start(netadapter_session session) : (oserr_t status) = 16;
 
     // Directed admission; status/progress are meaningful even on failure.
     // The array is valid only on OS_EOK and must exactly match submitted IDs/order.
     // Failed delivery retains the cached result for an identical batch replay.
-    event batch_admitted : (netadapter_session session, uint64 run_id, uint64 batch_id, oserr_t status, netadapter_admission[] admissions, netadapter_progress progress) = 18;
+    event batch_admitted : (netadapter_session session, uint64 batch_id, oserr_t status, netadapter_admission[] admissions, netadapter_progress progress) = 18;
 
     // Unified TX/RX journal stream. request_id=0 means normal pushed work;
     // nonzero identifies a drain chunk. Nonempty array <= max_batch_size, ascending
@@ -518,7 +484,11 @@ service netadapter : message {
     // after_sequence and no chunks belong to this attempt; snapshot_highest and
     // progress remain diagnostic snapshots. Validate prefix completeness before
     // marking enumeration done; ACK only records actually processed contiguously.
-    event drain_end : (netadapter_session session, uint64 request_id, oserr_t status, uint64 after_sequence, uint64 through_sequence, uint32 count, uint64 snapshot_highest, netadapter_progress progress) = 20;
+    // link is the saved link of the session. Its sequence orders it against
+    // link_changed. fault is the status of the first fault of the session, or
+    // OS_EOK. Both are meaningful even on error, and netd takes them as it takes
+    // link_changed and fault. A state that netd knows already changes nothing.
+    event drain_end : (netadapter_session session, uint64 request_id, oserr_t status, uint64 after_sequence, uint64 through_sequence, uint32 count, uint64 snapshot_highest, netadapter_link link, oserr_t fault, netadapter_progress progress) = 20;
 
     // Standalone ACK confirmation, also used after duplicate ACKs. Echo
     // identifies requested cursors; status OS_EOK confirms they were valid, while

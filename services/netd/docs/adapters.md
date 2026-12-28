@@ -27,23 +27,22 @@ The session structures are in
 ## Identities
 
 Several counters solve different problems. They must not be substituted for one
-another or reset together when a run stops.
+another. All of them except the serials and message IDs start again with a new session.
 
 | Identity | Meaning |
 | --- | --- |
 | Session `(id, generation)` | Selects the exact driver session. Both values must be nonzero. |
-| Run ID | Selects a prepared/running interval within the session. Starts at one and increases on restart. |
-| Batch ID | Orders TX and RX publications together across all runs of the session. |
-| Packet ID | Queue, pool, slot and submission sequence identify one use of a slot. |
+| Batch ID | Orders TX and RX publications together for the whole session. |
+| Packet ID | Queue, slot and submission sequence identify one use of a slot in the pool of its direction. The first packets of both directions have the same ID, so the direction is always compared too. |
 | Local lease sequence | Rejects stale or repeated local release/submit operations after slot reuse. |
 | Completion sequence | Orders final packet results across TX and RX for the whole session. |
 | Control serial | Matches a core reply to the currently pending logical request. |
 | Gracht message ID | Routes a transport reply; each resend gets a new transport message. |
 | Drain request ID | Identifies one recovery enumeration attempt; each retry uses a new ID. |
 
-Batch replay keeps the same session, run, direction, batch ID and descriptor
-array. Piggybacked ACK cursors may advance. Registration replay keeps its
-registration key and pool description. Counters do not wrap; exhaustion must
+Batch replay keeps the same session, direction, batch ID and descriptor
+array. Piggybacked ACK cursors may advance. A repeated `open` names the same two
+pools and the same values. Counters do not wrap; exhaustion must
 fail or close safely instead of making an old message appear current.
 
 ## Session startup
@@ -52,35 +51,34 @@ fail or close safely instead of making an old message appear current.
 stateDiagram-v2
     [*] --> INFO
     INFO --> OPEN: capabilities accepted
-    OPEN --> REGISTER_TX: session and buffers ready
-    REGISTER_TX --> REGISTER_RX: TX registered
-    REGISTER_RX --> CONFIGURE: RX registered
-    CONFIGURE --> PREPARE: MTU and filter accepted
-    PREPARE --> PRIME: run prepared
+    OPEN --> PRIME: session open, driver has both pools
     PRIME --> START: RX batches resolved and minimum RX posted
     START --> RUNNING: start reply
-    RUNNING --> STOPPING: stop requested
-    STOPPING --> STOPPED: barrier processed and retirement confirmed
-    STOPPED --> PREPARE: next run
+    RUNNING --> CLOSING: close requested
+    CLOSING --> CLOSED: close reply
 ```
 
 This diagram shows the normal path. Close and error paths are described in
 [Recovery and lifecycle](recovery-and-lifecycle.md).
 
-`get_info` must include ABI 3 and usable limits. Automatic MTU selection starts
+`get_info` must report usable limits. Automatic MTU selection starts
 with `min(current_mtu, 1500)`, raises it to the driver minimum if needed, then
 validates the result. An explicit configured MTU is validated without silently
-changing it. `open` asks for the checksum offloads that both the driver offers
-(`supported_features`) and the configuration allows (`NetAdapterConfig_t.Features`,
-both by default). The reply must enable exactly those features, and returns the
-initial link snapshot. Pool setup occurs only after a valid session and link reply.
+changing it. netd creates both pools when it has accepted the limits.
 
-netd registers TX and then RX, using registration keys 1 and 2. It configures MTU
-and receive filters, prepares run 1, and posts RX batches before `start_run`.
-All published startup batches must have known admission results, and at least
-`min_rx_slots` must be outstanding. The start request carries the admitted batch
-cursor as its fence. Administrative `RUNNING` and physical link `UP` are separate;
-TX requires both.
+One `open` sets up everything: it carries both pools, the MTU, the receive filter
+and the checksum offloads. netd asks for the offloads that both the driver offers
+(`supported_features`) and the configuration allows (`NetAdapterConfig_t.Features`,
+both by default). The driver maps the pools and prepares its queues before it answers.
+The reply must enable exactly those features, and returns the session and the initial
+link. A refused `open` leaves nothing behind at the driver, so netd frees the pools.
+
+netd then posts RX batches before `start`. All of them must have known admission
+results, and at least `min_rx_slots` must be outstanding. Administrative `RUNNING` and
+physical link `UP` are separate. TX requires both.
+
+A session is started once and ends with its close. Nothing stops a session and starts
+it again. A port that must start over gets a new session.
 
 ## Shared pools and slot layout
 
@@ -94,16 +92,23 @@ The driver receives SHM handles and offsets. It prepares mappings or bounce
 buffers; a CPU pointer returned to the consumer is not a DMA address. Adjacent
 slots in the region need not be physically adjacent, so netd keeps every slot
 within one page: the slot size is rounded up to the cache line and then to a
-power of two, 2048 bytes for a 1500-byte MTU. A driver with `max_segments` one
-can then give each slot to its device as one range. Both pools are granted read
+power of two, 2048 bytes for a 1500-byte MTU. A driver can then give each slot to
+its device as one range. Both pools are granted read
 and write access, because a driver may write its own header into the headroom
 of a TX slot, padding after a short frame, or a checksum the frame asked for.
 
-Pool registration is marked in progress **before** sending the RPC. From that
-point, even a missing reply can mean the driver is using the region. The region
-stays allocated until successful unregister or confirmed session close, followed
-by release of all local packet tokens. The current session scheduler uses close
-for teardown; it does not issue `unregister_pool` during normal shutdown.
+The pools count as offered **before** `open` is sent. From that point, even a
+missing reply can mean the driver is using them (`enum __ManagerState` in
+[buffers.c](../adapters/session/buffers.c)):
+
+| State of the pools | What ends the use by the driver |
+| --- | --- |
+| Not offered yet | Nothing to end. |
+| Offered, `open` was refused | The refusal. The driver has kept nothing. |
+| Offered, no answer to `open` | Only the proof that the DMA of the device has ended. |
+| Session open | The reply to `close`, or the same proof. |
+
+After that the memory is freed as soon as all local packet tokens are released.
 
 ## Two levels of packet state
 
@@ -187,7 +192,7 @@ pending. See [request-scheduler.c](../adapters/session/request-scheduler.c) and
 | Records per batch | At most 39; also capped by driver. |
 | Gracht frame size | At most 2048 bytes, including its 11-byte header. |
 | Retry interval / send limit | 1000 ms / 3 sends including the initial attempt. |
-| Completion recovery poll interval | 100 ms while the driver holds TX packets, 2000 ms while it only holds RX buffers. |
+| Poll interval | 100 ms while the driver holds TX packets, 2000 ms otherwise. The first poll follows the reply to `open`. |
 | Longest sleep of the stack worker | 100 ms. The worker wakes earlier for a driver message, a wake-up, or the next deadline of a port or of the stack. |
 | RX pool packets held by consumers | Up to 96 requested, reduced so that a quarter of the RX slots, and at least the driver minimum and one slot, stays with the driver. |
 | RX copy slots | Up to 16 requested, capped by RX slot count; allocated at setup. |

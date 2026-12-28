@@ -60,8 +60,8 @@ so each received frame also cost 2048 cleared bytes.
 | Concern | Why the clearing is not needed |
 | --- | --- |
 | Old bytes become readable by the driver | A pool is created for one session (`NetBuffersCreate`) and is zero when it is created. A slot only ever holds frames of that session: transmit frames the driver was handed, and receive frames the driver wrote itself. The clearing hides nothing from it. |
-| Old bytes go out as padding of a short frame | The adapter contract already says that drivers initialize the padding ([netadapter.gr](../../../protocols/contracts/netadapter.gr)). GENET and the RP1 GEM clear it inside the slot (`GenetTransferSubmit`, `Rp1GemTransferSubmit`). virtio-net sends it from its own cleared buffer (`VirtioNetQueuePacket`). |
-| Old bytes in the headroom reach the device | GENET clears its 64 byte status block for every frame (`__WriteTransmitStatus`). virtio-net keeps its header in its own memory. The RP1 GEM hands the device the frame alone on transmit. |
+| Old bytes go out as padding of a short frame | The adapter contract already says that drivers initialize the padding ([netadapter.gr](../../../protocols/contracts/netadapter.gr)). GENET, the RP1 GEM and virtio-net clear it inside the slot (`GenetTransferSubmit`, `Rp1GemTransferSubmit`, `__PrepareTransmit` in [queue.c](../../../modules/virtio/net/queue.c)). |
+| Old bytes in the headroom reach the device | GENET clears its 64 byte status block for every frame (`__WriteTransmitStatus`). virtio-net writes all 12 bytes of its header into the headroom for every frame (`__PrepareTransmit`). The RP1 GEM hands the device the frame alone on transmit. |
 | Old bytes inside the frame are sent | Today `NetPacketCopyTo` writes every byte up to the submitted length. Part 2 keeps that true with a rule of the frame object: the length is the count of bytes the stack wrote. |
 | Old bytes of a received frame reach the stack | The stack only reads the length the driver reported, and that length is checked against the posted capacity (`__ValidateCompletionResult` in `buffers.c`). |
 
@@ -450,7 +450,7 @@ needs the three QEMU boots: AMD64, generic AArch64 and RPi4b. The first two
 also run the ping test (`testing/net/ping_boot.py`), which uses virtio-net.
 Its capture keeps seeing 60 byte frames for ARP and short echo replies,
 because the driver adds the padding. That run is the check that virtio-net
-pads from memory it cleared itself.
+clears the padding before it sends it.
 
 No QEMU test sends frames through GENET or the RP1 GEM today. Their padding
 code is covered by review of `GenetTransferSubmit` and `Rp1GemTransferSubmit`

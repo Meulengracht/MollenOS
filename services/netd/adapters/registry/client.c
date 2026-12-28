@@ -164,8 +164,8 @@ __FindSession(
         if (entry->Session.id == 0 && entry->Session.generation == 0) {
             // The identity is zero until the reply to OPEN is applied, which happens
             // as soon as the reply is read. A driver that reports its link before
-            // it has sent that reply gets here, which is normal. The session asks
-            // for the link once it is open.
+            // it has sent that reply gets here, which is normal. The session polls
+            // the driver once it is open, and gets the link and the fault then.
             if (entry->EarlyEvents++ == 0) {
                 TRACE("NET-ADAPTER: device %u port %u: event %u for session %llu generation %llu was dropped, "
                       "the port has no session yet",
@@ -219,7 +219,6 @@ __OnBatchAdmitted(
         gracht_client_t*                       client,
         void*                                  context,
         const struct ctt_netadapter_session*   session,
-        const uint64_t                         run,
         const uint64_t                         batch,
         const oserr_t                          status,
         const struct ctt_netadapter_admission* records,
@@ -247,7 +246,6 @@ __OnBatchAdmitted(
     event = (NetAdapterEvent_t){
         .Operation = SERVICE_CTT_NETADAPTER_EVENT_BATCH_ADMITTED_ID,
         .Session = *session,
-        .Run = run,
         .Id = batch,
         .Status = status,
         .Count = count,
@@ -310,6 +308,8 @@ __OnDrainEnd(
         const uint64_t                        through,
         const uint32_t                        count,
         const uint64_t                        highest,
+        const struct ctt_netadapter_link*     link,
+        const oserr_t                         fault,
         const struct ctt_netadapter_progress* progress)
 {
     struct AdapterEntry* entry = __FindSession(
@@ -333,6 +333,8 @@ __OnDrainEnd(
         .Through = through,
         .Count = count,
         .Highest = highest,
+        .Link = *link,
+        .Fault = fault,
         .Progress = *progress
     };
     __DeliverEvent(entry, &event);
@@ -416,14 +418,8 @@ __OnFault(
         return;
     }
 
-    // Driver reported a fatal fault on this session. Start an orderly close and
-    // keep the status as the last error. The worker opens a new session once
-    // this one is closed (see __ReattachFailedSession in registry.c).
-    ERROR("NET-ADAPTER: device %u port %u: the driver reported fault %u in operation %u, batch %llu, "
-          "closing the session",
-          entry->Device, entry->Port, fault->status, fault->operation_id, (unsigned long long)fault->batch_id);
-    entry->Adapter->LastError = fault->status;
-    NetAdapterClose(entry->Adapter);
+    // The session core logs the fault and starts to close the session.
+    NetAdapterReportFault(entry->Adapter, fault, "");
 }
 
 // The events a netadapter driver sends. Each port's client delivers them with

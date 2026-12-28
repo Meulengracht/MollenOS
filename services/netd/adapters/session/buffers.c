@@ -42,11 +42,12 @@
 #define __POOL_TX    0
 #define __POOL_RX    1
 
-enum __PoolState {
-    POOL_LOCAL,
-    POOL_REGISTERING,
-    POOL_REGISTERED,
-    POOL_RETIRED
+// Who can use the shared memory of both pools. See buffers.h for the steps.
+enum __ManagerState {
+    BUFFERS_LOCAL,
+    BUFFERS_OFFERED,
+    BUFFERS_OPEN,
+    BUFFERS_CLOSED
 };
 
 enum __SlotState {
@@ -89,10 +90,9 @@ struct __BufferPool {
 
     struct ctt_netadapter_pool Description;
 
-    struct __BufferSlot* Slots;
-    enum __PoolState     State;
+    enum ctt_netadapter_direction Direction;
 
-    uint32_t             Id;
+    struct __BufferSlot* Slots;
     uint32_t             FreeHead;
     uint32_t             FreeCount;
 
@@ -124,6 +124,8 @@ struct __BufferLayout {
  * @brief Tracks the session's pools, leases, and completion acknowledgement window.
  */
 struct NetBufferManager {
+    enum __ManagerState           State;
+    // Set once the session is open.
     struct ctt_netadapter_session Session;
     struct __BufferPool           Pools[__POOL_COUNT];
 
@@ -131,7 +133,8 @@ struct NetBufferManager {
     uint32_t                  WindowSize;
     uint32_t                  Capacity;
     uint32_t                  DataOffset;
-    uint32_t                  OutstandingLimit[__POOL_COUNT];
+    // Most RX slots the driver may hold. Leaves room for a TX completion.
+    uint32_t                  RxLimit;
     uint64_t                  Features;
 
     // Completions we have received but not acknowledged. The driver must
@@ -141,7 +144,6 @@ struct NetBufferManager {
     uint64_t Processed;
     uint64_t Acknowledged;
     uint64_t Highest;
-    bool     Closed;
 };
 
 static int
@@ -235,23 +237,7 @@ __ValidateInfo(
     _In_ const struct ctt_netadapter_info* info,
     _In_ size_t                          pageSize)
 {
-    // Check that the driver supports our protocol version, Ethernet framing,
-    // single-queue single-segment frames, and both TX and RX pools.
-    if (info->min_version > NET_ADAPTER_PROTOCOL_VERSION ||
-        info->max_version < NET_ADAPTER_PROTOCOL_VERSION) {
-        return OS_EINVALPARAMS;
-    }
-    if (info->framing != CTT_NETADAPTER_FRAMING_ETHERNET) {
-        return OS_EINVALPARAMS;
-    }
-    if (info->max_queue_pairs != 1 || info->max_segments != 1 || info->max_pools < __POOL_COUNT) {
-        return OS_EINVALPARAMS;
-    }
-
-    if (!info->max_outstanding_tx || !info->max_outstanding_rx) {
-        return OS_EINVALPARAMS;
-    }
-    if (info->max_outstanding_rx < info->min_rx_slots) {
+    if (info->max_slots_per_pool < info->min_rx_slots) {
         return OS_EINVALPARAMS;
     }
     // Completion space must hold at least min_rx_slots plus one TX completion
@@ -391,15 +377,6 @@ __CalculateBufferLayout(
             return OS_EOVERFLOW;
         }
     }
-    
-    // Check that TX + RX together stay under the driver's total registered limit.
-    if (layout->PoolBytes[0] > info->max_registered_bytes) {
-        return OS_EOVERFLOW;
-    }
-    
-    if (layout->PoolBytes[1] > info->max_registered_bytes - layout->PoolBytes[0]) {
-        return OS_EOVERFLOW;
-    }
 
     // Count the out-of-order completion window against MemoryBudget as well.
     windowBytes = (uint64_t)info->max_unacked_completions * sizeof(struct __CompletionEntry);
@@ -452,8 +429,8 @@ __InitializePool(
         return OS_EBUFFER;
     }
 
+    pool->Direction = index == __POOL_TX ? CTT_NETADAPTER_DIRECTION_TX : CTT_NETADAPTER_DIRECTION_RX;
     pool->Description = (struct ctt_netadapter_pool) {
-        .direction = index == 0 ? CTT_NETADAPTER_DIRECTION_TX : CTT_NETADAPTER_DIRECTION_RX,
         .slot_size = layout->SlotSize,
         .slot_count = count
     };
@@ -489,10 +466,9 @@ __InitializePool(
 
 oserr_t
 NetBuffersCreate(
-    _In_  const struct ctt_netadapter_session* session,
-    _In_  const struct ctt_netadapter_info*    info,
-    _In_  const NetBufferConfig_t*             config,
-    _Out_ NetBufferManager_t**                 managerOut)
+    _In_  const struct ctt_netadapter_info* info,
+    _In_  const NetBufferConfig_t*          config,
+    _Out_ NetBufferManager_t**              managerOut)
 {
     struct __BufferLayout layout;
     size_t                pageSize = MemoryPageSize();
@@ -506,11 +482,7 @@ NetBuffersCreate(
     }
     *managerOut = NULL;
 
-    if (!session || !info || !config) {
-        return OS_EINVALPARAMS;
-    }
-
-    if (!session->id || !session->generation) {
+    if (!info || !config) {
         return OS_EINVALPARAMS;
     }
 
@@ -539,20 +511,15 @@ NetBuffersCreate(
         return OS_EOOM;
     }
     
-    manager->Session = *session;
     manager->Capacity = config->FrameCapacity;
     manager->Features = config->Features;
     manager->DataOffset = layout.DataOffset;
     manager->WindowSize = info->max_unacked_completions;
-    manager->OutstandingLimit[0] = info->max_outstanding_tx;
-    manager->OutstandingLimit[1] = info->max_outstanding_rx;
-    
+
     // Leave one entry in the completion ring for TX so heavy receive traffic
     // can never block sending ARP or control frames.
-    if (manager->OutstandingLimit[1] >= info->max_unacked_completions) {
-        manager->OutstandingLimit[1] = info->max_unacked_completions - 1;
-    }
-    
+    manager->RxLimit = info->max_unacked_completions - 1;
+
     manager->Window = calloc(manager->WindowSize, sizeof(*manager->Window));
     if (!manager->Window) {
         __FreeManager(manager);
@@ -585,11 +552,15 @@ NetBuffersDestroy(
         return OS_EOK;
     }
     
+    if ((*manager)->State != BUFFERS_LOCAL && (*manager)->State != BUFFERS_CLOSED) {
+        return OS_EBUSY;
+    }
+
     for (i = 0; i < __POOL_COUNT; ++i) {
         pool = &(*manager)->Pools[i];
-        if ((pool->State != POOL_LOCAL && pool->State != POOL_RETIRED) ||
-            pool->FreeCount != pool->Description.slot_count)
+        if (pool->FreeCount != pool->Description.slot_count) {
             return OS_EBUSY;
+        }
     }
     
     __FreeManager(*manager);
@@ -598,103 +569,42 @@ NetBuffersDestroy(
 }
 
 oserr_t
-NetBuffersBeginRegistration(
-    _InOut_ NetBufferManager_t*            manager,
-    _In_    enum ctt_netadapter_direction  direction,
-    _Out_   uint64_t*                      registrationOut,
-    _Out_   struct ctt_netadapter_pool*    poolOut)
+NetBuffersOffer(
+    _InOut_ NetBufferManager_t*         manager,
+    _Out_   struct ctt_netadapter_pool* txPoolOut,
+    _Out_   struct ctt_netadapter_pool* rxPoolOut)
 {
-    int                  index = __PoolIndex(direction);
-    struct __BufferPool* pool;
-
-    if (!manager || index < 0 || !registrationOut || !poolOut) {
+    if (!manager || !txPoolOut || !rxPoolOut) {
         return OS_EINVALPARAMS;
     }
     
-    pool = &manager->Pools[index];
-    if (manager->Closed || pool->State == POOL_RETIRED) {
+    if (manager->State != BUFFERS_LOCAL && manager->State != BUFFERS_OFFERED) {
         return OS_ENOENT;
     }
     
-    // Mark registration before the RPC. If the reply is lost, the driver may
+    // Change the state before the RPC. If the reply is lost, the driver may
     // already be using the shared memory.
-    if (pool->State == POOL_LOCAL) {
-        pool->State = POOL_REGISTERING;
-    }
-    
-    *registrationOut = (uint64_t)index + 1;
-    *poolOut = pool->Description;
+    manager->State = BUFFERS_OFFERED;
+    *txPoolOut = manager->Pools[__POOL_TX].Description;
+    *rxPoolOut = manager->Pools[__POOL_RX].Description;
     return OS_EOK;
 }
 
 oserr_t
-NetBuffersRegistered(
+NetBuffersOpened(
     _InOut_ NetBufferManager_t*                  manager,
-    _In_    const struct ctt_netadapter_session* session,
-    _In_    enum ctt_netadapter_direction        direction,
-    _In_    uint32_t                             poolId)
+    _In_    const struct ctt_netadapter_session* session)
 {
-    int                  index = __PoolIndex(direction);
-    struct __BufferPool* pool;
-
-    if (!__SameSession(manager, session) || index < 0 || !poolId) {
+    if (!manager || !session || !session->id || !session->generation) {
         return OS_EINVALPARAMS;
     }
     
-    pool = &manager->Pools[index];
-    if (manager->Closed || pool->State == POOL_RETIRED) {
+    if (manager->State != BUFFERS_OFFERED) {
         return OS_ENOENT;
     }
     
-    if (pool->State == POOL_REGISTERED) {
-        return pool->Id == poolId ? OS_EOK : OS_EPROTOCOL;
-    }
-    
-    if (pool->State != POOL_REGISTERING || manager->Pools[1 - index].Id == poolId) {
-        return OS_EPROTOCOL;
-    }
-    
-    pool->Id = poolId;
-    pool->State = POOL_REGISTERED;
-    return OS_EOK;
-}
-
-oserr_t
-NetBuffersUnregistered(
-    _InOut_ NetBufferManager_t*                  manager,
-    _In_    const struct ctt_netadapter_session* session,
-    _In_    enum ctt_netadapter_direction        direction)
-{
-    int                  index = __PoolIndex(direction);
-    struct __BufferPool* pool;
-
-    if (!__SameSession(manager, session) || index < 0) {
-        return OS_EINVALPARAMS;
-    }
-    
-    pool = &manager->Pools[index];
-    if (pool->State == POOL_RETIRED) {
-        return OS_EOK;
-    }
-    
-    if (pool->State != POOL_REGISTERED) {
-        return OS_EINVALPARAMS;
-    }
-    
-    if (pool->Outstanding || manager->Acknowledged != manager->Highest) {
-        return OS_EBUSY;
-    }
-    
-    // A completion may arrive (meaning the driver is done with the buffer) before the
-    // admission reply for it. Keep the pool registered until that reply has arrived and
-    // been matched to its slot.
-    for (uint32_t i = 0; i < pool->Description.slot_count; ++i) {
-        if (pool->Slots[i].AwaitingAdmission) {
-            return OS_EBUSY;
-        }
-    }
-    
-    pool->State = POOL_RETIRED;
+    manager->Session = *session;
+    manager->State = BUFFERS_OPEN;
     return OS_EOK;
 }
 
@@ -706,7 +616,7 @@ __MakeLease(
 {
     return (NetBufferLease_t) { 
         manager->Session,
-        pool->Description.direction,
+        pool->Direction,
         slot,
         pool->Slots[slot].Sequence
     };
@@ -766,7 +676,7 @@ NetBuffersAcquire(
     }
     
     pool = &manager->Pools[index];
-    if (manager->Closed || pool->State != POOL_REGISTERED) {
+    if (manager->State != BUFFERS_OPEN) {
         return OS_ENOENT;
     }
     
@@ -870,7 +780,7 @@ __ValidateSubmissionCapacity(
     _In_ const struct __BufferPool*      pool,
     _In_ enum ctt_netadapter_direction   direction)
 {
-    if (pool->Outstanding >= manager->OutstandingLimit[__PoolIndex(direction)]) {
+    if (direction == CTT_NETADAPTER_DIRECTION_RX && pool->Outstanding >= manager->RxLimit) {
         return OS_EBUSY;
     }
     
@@ -906,7 +816,7 @@ NetBuffersPrepare(
         return OS_EINVALPARAMS;
     }
 
-    if (manager->Closed || pool->State != POOL_REGISTERED) {
+    if (manager->State != BUFFERS_OPEN) {
         return OS_ENOENT;
     }
     
@@ -924,7 +834,6 @@ NetBuffersPrepare(
     *packetOut = (struct ctt_netadapter_packet) {
         .id = {
             .queue_id = 0,
-            .pool_id = pool->Id,
             .slot_id = lease->Slot,
             .submission_sequence = lease->Sequence
         },
@@ -944,41 +853,37 @@ NetBuffersPrepare(
 static struct __BufferSlot*
 __LookupPacket(
     _In_  NetBufferManager_t*                    manager,
+    _In_  enum ctt_netadapter_direction          direction,
     _In_  const struct ctt_netadapter_packet_id* id,
     _Out_ struct __BufferPool**                  poolOut)
 {
+    int                  index = __PoolIndex(direction);
     struct __BufferPool* pool;
     struct __BufferSlot* slot;
 
-    if (id->queue_id || !id->pool_id || !id->submission_sequence) {
+    if (index < 0 || id->queue_id || !id->submission_sequence) {
         return NULL;
     }
-    
-    // Identify the pool and slot that matches the packet ID
-    for (int i = 0; i < __POOL_COUNT; ++i) {
-        pool = &manager->Pools[i];
-        if (pool->Id != id->pool_id || id->slot_id >= pool->Description.slot_count) {
-            continue;
-        }
-        
-        slot = &pool->Slots[id->slot_id];
-        if (slot->Sequence != id->submission_sequence) {
-            return NULL;
-        }
-        
-        if (!slot->Used || slot->State == SLOT_FREE) {
-            return NULL;
-        }
-        *poolOut = pool;
-        return slot;
+
+    // The direction names the pool, and the slot ID counts within it.
+    pool = &manager->Pools[index];
+    if (id->slot_id >= pool->Description.slot_count) {
+        return NULL;
     }
-    return NULL;
+
+    slot = &pool->Slots[id->slot_id];
+    if (slot->Sequence != id->submission_sequence || !slot->Used || slot->State == SLOT_FREE) {
+        return NULL;
+    }
+    *poolOut = pool;
+    return slot;
 }
 
 oserr_t
 NetBuffersValidateAdmission(
     _In_ NetBufferManager_t*                  manager,
     _In_ const struct ctt_netadapter_session* session,
+    _In_ enum ctt_netadapter_direction        direction,
     _In_ const struct ctt_netadapter_admission* admission)
 {
     struct __BufferPool* pool;
@@ -995,12 +900,12 @@ NetBuffersValidateAdmission(
     }
     
     // After shutdown starts, delayed replies must leave the slots unchanged.
-    if (manager->Closed) {
+    if (manager->State != BUFFERS_OPEN) {
         return OS_ENOENT;
     }
     
     // Match the reply to the submitted slot.
-    slot = __LookupPacket(manager, &admission->id, &pool);
+    slot = __LookupPacket(manager, direction, &admission->id, &pool);
     if (!slot) {
         return OS_EPROTOCOL;
     }
@@ -1032,6 +937,7 @@ oserr_t
 NetBuffersAdmission(
     _InOut_ NetBufferManager_t*                  manager,
     _In_    const struct ctt_netadapter_session* session,
+    _In_    enum ctt_netadapter_direction        direction,
     _In_    const struct ctt_netadapter_admission* admission,
     _Out_   NetBufferLease_t*                    leaseOut,
     _Out_   bool*                                readyOut)
@@ -1044,13 +950,13 @@ NetBuffersAdmission(
         return OS_EINVALPARAMS;
     }
     
-    validation = NetBuffersValidateAdmission(manager, session, admission);
+    validation = NetBuffersValidateAdmission(manager, session, direction, admission);
     if (validation != OS_EOK) {
         return validation;
     }
     
     // Validation must finish before we change the slot.
-    slot = __LookupPacket(manager, &admission->id, &pool);
+    slot = __LookupPacket(manager, direction, &admission->id, &pool);
     if (slot->State == SLOT_PENDING) {
         slot->State = admission->status == OS_EOK ? SLOT_DRIVER : SLOT_HELD;
         if (admission->status != OS_EOK) {
@@ -1077,11 +983,7 @@ __SameCompletion(
         return false;
     }
     
-    if (a->id.queue_id != b->id.queue_id || a->id.pool_id != b->id.pool_id) {
-        return false;
-    }
-    
-    if (a->id.slot_id != b->id.slot_id ||
+    if (a->id.queue_id != b->id.queue_id || a->id.slot_id != b->id.slot_id ||
         a->id.submission_sequence != b->id.submission_sequence) {
         return false;
     }
@@ -1197,7 +1099,7 @@ NetBuffersValidateCompletion(
     }
 
     // Late completions must leave a closed session unchanged.
-    if (manager->Closed) {
+    if (manager->State != BUFFERS_OPEN) {
         return OS_ENOENT;
     }
 
@@ -1215,13 +1117,8 @@ NetBuffersValidateCompletion(
 
     // The submission number must match too. A delayed completion must not finish
     // a newer packet that happens to use the same slot.
-    slot = __LookupPacket(manager, &completion->id, &pool);
+    slot = __LookupPacket(manager, completion->direction, &completion->id, &pool);
     if (!slot) {
-        return OS_EPROTOCOL;
-    }
-
-    // The direction must match the pool.
-    if (completion->direction != pool->Description.direction) {
         return OS_EPROTOCOL;
     }
 
@@ -1283,7 +1180,7 @@ NetBuffersComplete(
     
     // Validation found a submitted slot. Save the result there for the caller
     // to read through the returned lease.
-    slot = __LookupPacket(manager, &completion->id, &pool);
+    slot = __LookupPacket(manager, completion->direction, &completion->id, &pool);
     sequence = completion->completion_sequence;
     
     slot->Completion = *completion;
@@ -1340,7 +1237,7 @@ NetBuffersConfirmAcknowledged(
         return OS_EINVALPARAMS;
     }
     
-    if (manager->Closed) {
+    if (manager->State != BUFFERS_OPEN) {
         return OS_ENOENT;
     }
     
@@ -1362,7 +1259,6 @@ __RetirePool(
 
     // Move any active or pending slots to READY with OS_ECANCELLED so callers
     // and the worker can release them cleanly after the session closes.
-    pool->State = POOL_RETIRED;
     for (i = 0; i < pool->Description.slot_count; ++i) {
         slot = &pool->Slots[i];
         if (slot->State == SLOT_PENDING || slot->State == SLOT_DRIVER) {
@@ -1379,18 +1275,17 @@ __RetirePool(
 
 oserr_t
 NetBuffersClosed(
-    _InOut_ NetBufferManager_t*                  manager,
-    _In_    const struct ctt_netadapter_session* session)
+    _InOut_ NetBufferManager_t* manager)
 {
-    if (!__SameSession(manager, session)) {
+    if (!manager) {
         return OS_EINVALPARAMS;
     }
     
-    if (manager->Closed) {
+    if (manager->State == BUFFERS_CLOSED) {
         return OS_EOK;
     }
     
-    manager->Closed = true;
+    manager->State = BUFFERS_CLOSED;
     manager->UnackedCount = 0;
     
     // Cancel all in-flight slots and retire both pools.

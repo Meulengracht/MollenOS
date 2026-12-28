@@ -54,7 +54,7 @@
  * packed into a batch. If the consumer declines a packet, its lease returns
  * from RX_RETAINED to PREPARED so the slot can go straight back to the pool.
  *
- * When stopping or closing, QUEUED and PREPARED leases are released once the
+ * When closing, QUEUED and PREPARED leases are released once the
  * driver stops using them. TX_BUILDING and RX_RETAINED leases belong to callers,
  * who must cancel or release them explicitly.
  */
@@ -75,9 +75,6 @@ struct AdapterLease {
     uint64_t               Cookie;    // TX caller value passed back to Transmitted.
     uint64_t               Order;     // Monotonic TX queue order so reused slots still send FIFO.
     enum AdapterLeaseState State;     // Who currently holds this slot.
-    // Traffic run (Window.Run) when this TX lease was acquired. If the adapter
-    // stops and restarts, the caller can still cancel it, never submit it.
-    uint64_t               BuildRun;
     uint32_t               Length;    // Frame length in bytes for TX, or full slot capacity for RX.
     // TX checksum the driver fills in. Start is zero when there is none, or
     // when netd already filled it in because the driver has no offload.

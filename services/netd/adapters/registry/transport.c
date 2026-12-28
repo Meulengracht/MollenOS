@@ -72,41 +72,11 @@ __GetMessageResult(
                     &reply.Link
                 );
                 break;
-            case SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID:
-                result = ctt_netadapter_register_pool_result(
-                    entry->Client,
-                    &entry->Context.base,
-                    &reply.Status,
-                    &reply.PoolId
-                );
-                break;
-            case SERVICE_CTT_NETADAPTER_CONFIGURE_ID:
-                result = ctt_netadapter_configure_result(
+            case SERVICE_CTT_NETADAPTER_START_ID:
+                result = ctt_netadapter_start_result(
                     entry->Client,
                     &entry->Context.base,
                     &reply.Status
-                );
-                break;
-            case SERVICE_CTT_NETADAPTER_PREPARE_RUN_ID:
-                result = ctt_netadapter_prepare_run_result(
-                    entry->Client,
-                    &entry->Context.base,
-                    &reply.Status
-                );
-                break;
-            case SERVICE_CTT_NETADAPTER_START_RUN_ID:
-                result = ctt_netadapter_start_run_result(
-                    entry->Client,
-                    &entry->Context.base,
-                    &reply.Status
-                );
-                break;
-            case SERVICE_CTT_NETADAPTER_STOP_RUN_ID:
-                result = ctt_netadapter_stop_run_result(
-                    entry->Client,
-                    &entry->Context.base,
-                    &reply.Status,
-                    &reply.Value
                 );
                 break;
             case SERVICE_CTT_NETADAPTER_CLOSE_ID:
@@ -114,14 +84,6 @@ __GetMessageResult(
                     entry->Client,
                     &entry->Context.base,
                     &reply.Status
-                );
-                break;
-            case SERVICE_CTT_NETADAPTER_GET_LINK_ID:
-                result = ctt_netadapter_get_link_result(
-                    entry->Client,
-                    &entry->Context.base,
-                    &reply.Status,
-                    &reply.Link
                 );
                 break;
             case SERVICE_CTT_NETADAPTER_GET_COUNTERS_ID:
@@ -247,37 +209,18 @@ __HandleMessageRequest(
                                          message,
                                          request->Device,
                                          request->Port,
-                                         request->Value);
+                                         request->Value,
+                                         request->Mtu,
+                                         CTT_NETADAPTER_RX_FILTER_UNICAST |
+                                                 CTT_NETADAPTER_RX_FILTER_BROADCAST,
+                                         &request->TxPool,
+                                         &request->RxPool);
             break;
-        case SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID:
-            result = ctt_netadapter_register_pool(
-                    entry->Client, message, &request->Session, request->Value, &request->Pool);
-            break;
-        case SERVICE_CTT_NETADAPTER_CONFIGURE_ID:
-            result = ctt_netadapter_configure(entry->Client,
-                                              message,
-                                              &request->Session,
-                                              request->Mtu,
-                                              CTT_NETADAPTER_RX_FILTER_UNICAST |
-                                                      CTT_NETADAPTER_RX_FILTER_BROADCAST);
-            break;
-        case SERVICE_CTT_NETADAPTER_PREPARE_RUN_ID:
-            result = ctt_netadapter_prepare_run(
-                    entry->Client, message, &request->Session, request->Run);
-            break;
-        case SERVICE_CTT_NETADAPTER_START_RUN_ID:
-            result = ctt_netadapter_start_run(
-                    entry->Client, message, &request->Session, request->Run, request->Value);
-            break;
-        case SERVICE_CTT_NETADAPTER_STOP_RUN_ID:
-            result = ctt_netadapter_stop_run(
-                    entry->Client, message, &request->Session, request->Run, request->Value);
+        case SERVICE_CTT_NETADAPTER_START_ID:
+            result = ctt_netadapter_start(entry->Client, message, &request->Session);
             break;
         case SERVICE_CTT_NETADAPTER_CLOSE_ID:
             result = ctt_netadapter_close(entry->Client, message, &request->Session);
-            break;
-        case SERVICE_CTT_NETADAPTER_GET_LINK_ID:
-            result = ctt_netadapter_get_link(entry->Client, message, &request->Session);
             break;
         case SERVICE_CTT_NETADAPTER_GET_COUNTERS_ID:
             result = ctt_netadapter_get_counters(entry->Client, message, &request->Session);
@@ -286,7 +229,6 @@ __HandleMessageRequest(
             result = ctt_netadapter_post_rx_batch(entry->Client,
                                                   message,
                                                   &request->Session,
-                                                  request->Run,
                                                   request->Value,
                                                   &request->Ack,
                                                   request->Packets,
@@ -296,7 +238,6 @@ __HandleMessageRequest(
             result = ctt_netadapter_submit_tx_batch(entry->Client,
                                                     message,
                                                     &request->Session,
-                                                    request->Run,
                                                     request->Value,
                                                     &request->Ack,
                                                     request->Packets,
@@ -320,8 +261,8 @@ __HandleMessageRequest(
         entry->AwaitReply = result == 0;
     }
     // A request whose send failed did not reach the driver. The scheduler's retry
-    // timers send it later, as they do when a reply is lost. The batch, run, or
-    // registration ID stays the same, so the driver can spot duplicates. The
+    // timers send it later, as they do when a reply is lost. The batch ID or the
+    // pools of an OPEN stay the same, so the driver can spot duplicates. The
     // fresh Gracht message ID only routes the reply.
     __UpdateSendState(entry, request, result);
 }

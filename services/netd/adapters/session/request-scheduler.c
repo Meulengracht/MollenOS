@@ -61,7 +61,6 @@ __InitializeRequest(
     request->Port = adapter->Port;
     request->Mtu = adapter->Mtu;
     request->Session = adapter->Session;
-    request->Run = adapter->Window.Run;
     return OS_EOK;
 }
 
@@ -293,17 +292,14 @@ __DrainInProgress(
  * later one shows the gap. A lost TX completion holds a TX slot, so the poll
  * comes early while the driver holds TX packets. It also comes early while
  * completions are known to be missing, because one drain only fetches BatchSize
- * records. With only RX buffers at the driver the port is idle and the poll is
- * rare. Returns NET_ADAPTER_DEADLINE_NONE if the driver holds no packets.
+ * records. Otherwise the port is idle and the poll is rare. It also runs while
+ * the driver holds no packets, as its end repairs a lost link or fault event.
  */
 static uint64_t
 __DrainPollTime(
     _In_ const NetAdapterSession_t* adapter,
     _In_ const NetBufferStats_t*    stats)
 {
-    if (!stats->TxOutstanding && !stats->RxOutstanding) {
-        return NET_ADAPTER_DEADLINE_NONE;
-    }
     if (stats->TxOutstanding || adapter->Window.Highest > stats->ProcessedCompletion) {
         return adapter->Drain.NextPoll;
     }
@@ -317,7 +313,7 @@ __CanStartDrain(
     _In_ const NetBufferStats_t* stats)
 {
     // Start a drain right away if completions appear missing (Drain.Needed), or
-    // periodically poll while packets are in flight in case an event was lost.
+    // poll periodically in case an event was lost.
     return adapter->Drain.State == ADAPTER_DRAIN_IDLE &&
            (adapter->Drain.Needed || now >= __DrainPollTime(adapter, stats));
 }
@@ -342,7 +338,8 @@ __PrepareDrainRequest(
         __NetAdapterRestartPolls(adapter, now);
     }
 
-    if (adapter->Buffers == NULL) {
+    // Without a session there is nobody to poll.
+    if (!adapter->Session.id) {
         return OS_ENOENT;
     }
 
@@ -374,13 +371,6 @@ __PrepareDrainRequest(
         
         __UpdateSentACK(adapter, &adapter->Control.Output);
 
-        // A drain that is still open was not finished before its deadline, so
-        // sending it again is part of a recovery.
-        if (adapter->Drain.Needed || adapter->Drain.State != ADAPTER_DRAIN_IDLE) {
-            adapter->Drain.Reason = ADAPTER_DRAIN_RECOVERY;
-        } else {
-            adapter->Drain.Reason = ADAPTER_DRAIN_POLL;
-        }
         adapter->Drain.State = ADAPTER_DRAIN_SENT;
         adapter->Drain.Needed = false;
         adapter->Drain.SeenThrough = adapter->Drain.After;
@@ -416,46 +406,20 @@ __BeginRequest(
             );
             break;
         case NET_ADAPTER_OPEN:
-            // Ask for the optional features the driver offers and the
-            // configuration allows. Retries keep the same request.
+            // The features, the MTU and both pools go out together. Retries keep
+            // the same request.
             status = __BeginControlRequest(
                 adapter,
                 SERVICE_CTT_NETADAPTER_OPEN_ID,
-                adapter->Config.Features & adapter->Info.supported_features
+                adapter->Features
             );
-            break;
-        case NET_ADAPTER_REGISTER_TX:
-        case NET_ADAPTER_REGISTER_RX:
-            status = __BeginControlRequest(
-                adapter,
-                SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID,
-                0
-            );
-            
             if (status == OS_EOK) {
-                status = NetBuffersBeginRegistration(
+                status = NetBuffersOffer(
                     adapter->Buffers,
-                    adapter->State == NET_ADAPTER_REGISTER_TX
-                        ? CTT_NETADAPTER_DIRECTION_TX
-                        : CTT_NETADAPTER_DIRECTION_RX,
-                    &adapter->Control.Request.Value,
-                    &adapter->Control.Request.Pool
+                    &adapter->Control.Request.TxPool,
+                    &adapter->Control.Request.RxPool
                 );
             }
-            break;
-        case NET_ADAPTER_CONFIGURE:
-            status = __BeginControlRequest(
-                adapter,
-                SERVICE_CTT_NETADAPTER_CONFIGURE_ID,
-                0
-            );
-            break;
-        case NET_ADAPTER_PREPARE:
-            status = __BeginControlRequest(
-                adapter,
-                SERVICE_CTT_NETADAPTER_PREPARE_RUN_ID,
-                0
-            );
             break;
         case NET_ADAPTER_PRIME:
             // Post initial RX buffers before starting traffic. Once all posted
@@ -466,51 +430,16 @@ __BeginRequest(
                 NetAdapterSetState(adapter, NET_ADAPTER_START);
                 status = __BeginControlRequest(
                         adapter,
-                        SERVICE_CTT_NETADAPTER_START_RUN_ID,
-                        adapter->Window.Admitted
+                        SERVICE_CTT_NETADAPTER_START_ID,
+                        0
                 );
-            }
-            break;
-        case NET_ADAPTER_STOPPING:
-            // Wait for every sent batch to be answered before sending STOP_RUN.
-            // Afterward, wait until all completions up to StopBarrier are
-            // processed, acknowledged, and retired before moving to STOPPED.
-            if (adapter->Intent.Stop != ADAPTER_STOP_REPLIED && resolved) {
-                status = __BeginControlRequest(
-                    adapter,
-                    SERVICE_CTT_NETADAPTER_STOP_RUN_ID,
-                    adapter->Window.Admitted
-                );
-            } else if (adapter->Intent.Stop == ADAPTER_STOP_REPLIED &&
-                       stats->ProcessedCompletion >= adapter->Intent.StopBarrier &&
-                       stats->AcknowledgedCompletion >= adapter->Intent.StopBarrier &&
-                       adapter->Window.Retired == adapter->Window.Admitted) {
-                if (stats->TxOutstanding || stats->RxOutstanding) {
-                    ERROR("NET-ADAPTER: device %u port %u: the run stopped, but the driver still has %u TX and %u RX "
-                          "packets",
-                          adapter->Device, adapter->Port, stats->TxOutstanding, stats->RxOutstanding);
-                    status = OS_EPROTOCOL;
-                } else {
-                    NetAdapterSetState(adapter, NET_ADAPTER_STOPPED);
-                    adapter->Drain.State = ADAPTER_DRAIN_IDLE;
-                    adapter->Drain.Needed = false;
-                }
             }
             break;
         case NET_ADAPTER_RUNNING:
-        case NET_ADAPTER_STOPPED:
-            // Read-only link and counter queries stay allowed while stopped so
-            // consumers can read final stats before restarting or closing.
             if (adapter->Intent.CountersNeeded) {
                 status = __BeginControlRequest(
                     adapter,
                     SERVICE_CTT_NETADAPTER_GET_COUNTERS_ID,
-                    0
-                );
-            } else if (adapter->Intent.LinkNeeded) {
-                status = __BeginControlRequest(
-                    adapter,
-                    SERVICE_CTT_NETADAPTER_GET_LINK_ID,
                     0
                 );
             }
@@ -530,20 +459,13 @@ __IsAdapterDead(
            adapter->State == NET_ADAPTER_FAILED;
 }
 
-static bool
-__IsAdapterStoppable(
-    _In_ const NetAdapterSession_t* adapter)
-{
-    return adapter->State == NET_ADAPTER_RUNNING || adapter->State == NET_ADAPTER_PRIME;
-}
-
 /** 
  * @brief Pick the next request to send, ordered by priority:
  *  1. Control retries, timeouts, and close requests.
  *  2. Overdue TX/RX batches waiting for admission.
  *  3. Standalone ACKs for unconfirmed retired work.
  *  4. Completion drains when completions are missing or polls are due.
- *  5. New lifecycle steps or link/counter queries.
+ *  5. New lifecycle steps or counter queries.
  *  6. New RX and TX packet batches while running.
  */
 oserr_t
@@ -624,13 +546,6 @@ NetAdapterNextRequest(
         return NetAdapterNextRequest(adapter, now, requestOut);
     }
 
-    // Cancel locally queued TX frames before moving into STOPPING to drain
-    // frames already handed to the driver.
-    if (adapter->Intent.Stop != ADAPTER_STOP_NONE && __IsAdapterStoppable(adapter)) {
-        NetAdapterCancelQueued(adapter);
-        NetAdapterSetState(adapter, NET_ADAPTER_STOPPING);
-    }
-
     // Resend overdue unanswered batches before creating new batches so the
     // driver's admission sequence keeps moving forward.
     status = __RetryBatchRequest(adapter, now, requestOut);
@@ -704,17 +619,13 @@ NetAdapterNextRequest(
 }
 
 /**
- * @brief Tells if the scheduler can start a stop, a setup step or a query right
+ * @brief Tells if the scheduler can start a setup step or a query right
  * now. A pending control request comes first, so nothing new starts then.
  */
 static bool
 __HasStepToStart(
     _In_ const NetAdapterSession_t* adapter)
 {
-    if (adapter->Intent.Stop != ADAPTER_STOP_NONE && __IsAdapterStoppable(adapter)) {
-        return true;
-    }
-
     if (adapter->Control.Pending) {
         return false;
     }
@@ -722,16 +633,11 @@ __HasStepToStart(
     switch (adapter->State) {
         case NET_ADAPTER_INFO:
         case NET_ADAPTER_OPEN:
-        case NET_ADAPTER_REGISTER_TX:
-        case NET_ADAPTER_REGISTER_RX:
-        case NET_ADAPTER_CONFIGURE:
-        case NET_ADAPTER_PREPARE:
             return true;
         case NET_ADAPTER_RUNNING:
-        case NET_ADAPTER_STOPPED:
-            return adapter->Intent.CountersNeeded || adapter->Intent.LinkNeeded;
+            return adapter->Intent.CountersNeeded;
         default:
-            // PRIME and STOPPING go on with an event of the driver.
+            // PRIME goes on with an event of the driver.
             return false;
     }
 }
@@ -759,8 +665,8 @@ __DrainDeadline(
     _In_ const NetBufferStats_t*    stats,
     _In_ uint64_t                   now)
 {
-    // Without pools there is nothing to drain.
-    if (adapter->Buffers == NULL) {
+    // Without a session there is nobody to poll.
+    if (!adapter->Session.id) {
         return NET_ADAPTER_DEADLINE_NONE;
     }
     if (__HasDrainCompleted(adapter, stats)) {

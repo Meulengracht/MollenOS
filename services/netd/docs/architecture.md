@@ -55,7 +55,7 @@ it can read, write or reuse that storage.
 | [sys_socket](../../../protocols/net.gr) | Socket clients to netd | Create, pair, bind, listen, connect, accept, query and close sockets. |
 | [sys_netconfig](../../../protocols/netconfig.gr) | Any client to netd | Read the configuration of each network interface: state, address, router, DNS servers and lease time. It changes nothing. |
 | [sys_device](../../../protocols/device.gr) | netd to device service; events back to netd | Subscribe to device changes and discover `SERVICE_CTT_NETADAPTER_ID`. A `device_update` with connected false removes the ports of a device. |
-| [ctt_netadapter](../../../protocols/contracts/netadapter.gr) | netd to controller; replies/events back to netd | Capabilities, sessions, pool registration, run control, batch submission and completion recovery. |
+| [ctt_netadapter](../../../protocols/contracts/netadapter.gr) | netd to controller; replies/events back to netd | Capabilities, sessions with their pools, start, batch submission and completion recovery. |
 | `NetworkAdapterRegistry*` | Other code inside netd | Transmit frames, install callbacks, return packets and request lifecycle changes. |
 
 Socket payloads use shared stream buffers created by [socket.c](../sockets/socket.c).
@@ -69,7 +69,7 @@ pipe and writes received datagrams directly into the receive pipe.
 
 Adapter payloads use different SHM pools. Gracht messages contain pool handles,
 packet offsets, lengths and identifiers, not Ethernet frame bytes. Queue zero
-and one segment per packet are the ABI 3 model. Frames start at the destination
+and one segment per packet are the model of the contract. Frames start at the destination
 MAC address and exclude preamble and FCS. MTU describes payload size; netd adds
 the 14-byte Ethernet header when sizing usable frame storage. Driver headers,
 alignment padding and tailroom are outside that frame area.
@@ -125,7 +125,7 @@ longest one.
 Public functions perform local actions, such as reserving a TX
 slot, queuing a frame or setting a stop flag. The worker sends the resulting
 protocol requests. Lifecycle API success means the request was recorded; it does
-not mean a remote stop or close has completed.
+not mean a remote close has completed.
 
 A pass reads up to 16 driver messages (`NET_ADAPTER_MESSAGE_QUOTA`), one at a time,
 and the ports take turns. It reads none while the bridge has room for fewer than 40
@@ -195,7 +195,7 @@ transfer of the token to another thread.
 - TCP and IPv6 remain unimplemented in the packet stack.
 - Adapter startup asks for the checksum offloads the driver offers
   (`NetAdapterConfig_t.Features`) and configures unicast plus broadcast
-  filtering. ABI 3 defines one TX checksum per frame and RX checksum results.
+  filtering. The contract defines one TX checksum per frame and RX checksum results.
   Without the TX offload, `NetAdapterTxSubmit` fills a requested checksum in
   software.
   IP addressing, routing, transport protocols and wireless association are outside

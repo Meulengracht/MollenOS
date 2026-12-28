@@ -88,8 +88,9 @@
 // in milliseconds.
 #define NET_ADAPTER_POLL_MILLISECONDS_DEFAULT 100
 
-// Default interval between completion polls while the driver only holds RX
-// buffers, in milliseconds. That is the normal state of a port without traffic.
+// Default interval between polls while the driver holds no TX packets, in
+// milliseconds. That is the normal state of a port without traffic. The poll
+// also finds a lost link or fault event.
 #define NET_ADAPTER_IDLE_POLL_MILLISECONDS_DEFAULT 2000
 
 // Returned by NetAdapterNextDeadline when the session only waits for events.
@@ -122,13 +123,13 @@ typedef struct NetAdapterSession NetAdapterSession_t;
  * @brief Lifecycle states for a single network adapter port.
  *
  * Normal startup walks through these states in order:
- *   INFO -> OPEN -> REGISTER_TX -> REGISTER_RX -> CONFIGURE -> PREPARE -> PRIME -> START -> RUNNING
+ *   INFO -> OPEN -> PRIME -> START -> RUNNING
+ * INFO asks for the limits of the port. The shared pools are created with them.
+ * OPEN hands both to the driver and gets a session. PRIME posts RX buffers, and
+ * START lets the port send and receive.
  *
- * Stopping a run pauses traffic without tearing down shared memory:
- *   RUNNING (or PRIME) -> STOPPING -> STOPPED
- * From STOPPED, NetAdapterStart moves back to PREPARE for a new traffic run.
- *
- * Closing tears down the session cleanly:
+ * A session never stops and starts again. Whoever needs that closes it and opens
+ * another one. Closing tears down the session cleanly:
  *   CLOSING -> CLOSED
  *
  * Error states:
@@ -141,15 +142,9 @@ typedef struct NetAdapterSession NetAdapterSession_t;
 enum NetAdapterState {
     NET_ADAPTER_INFO,
     NET_ADAPTER_OPEN,
-    NET_ADAPTER_REGISTER_TX,
-    NET_ADAPTER_REGISTER_RX,
-    NET_ADAPTER_CONFIGURE,
-    NET_ADAPTER_PREPARE,
     NET_ADAPTER_PRIME,
     NET_ADAPTER_START,
     NET_ADAPTER_RUNNING,
-    NET_ADAPTER_STOPPING,
-    NET_ADAPTER_STOPPED,
     NET_ADAPTER_CLOSING,
     NET_ADAPTER_CLOSED,
     NET_ADAPTER_FAILED,
@@ -183,7 +178,7 @@ typedef struct NetAdapterConfig {
     uint32_t RetryMilliseconds;  // Wait time in milliseconds before resending an unanswered request. Must be nonzero.
     uint32_t RetryLimit;         // Total send attempts per request before giving up. Must be nonzero.
     uint32_t PollMilliseconds;   // Interval in milliseconds between completion polls while the driver holds TX packets. Must be nonzero.
-    uint32_t IdlePollMilliseconds; // Interval in milliseconds between completion polls while it only holds RX buffers. Must be nonzero.
+    uint32_t IdlePollMilliseconds; // Interval in milliseconds between polls while it holds no TX packets. Must be nonzero.
     uint32_t RxRetainedSlots;    // Max RX pool buffers the consumer may hold at once. Zero forces immediate copy or lending.
     uint32_t RxCopySlots;        // Backup RX copy buffers allocated at startup for when RxRetainedSlots is full. Zero disables copies.
     uint32_t BatchWindow;        // Max batches allowed with the driver at once (1..NET_ADAPTER_WINDOW_MAX, capped by driver limit).
@@ -194,7 +189,7 @@ typedef struct NetAdapterConfig {
  * @brief Identifies which kind of memory backs a packet handle inside netd.
  * This tag is internal to netd and is never sent to the driver.
  *   - NONE: Cleared or invalid packet.
- *   - POOL: Slot inside the shared-memory pool registered with the driver.
+ *   - POOL: Slot inside a shared-memory pool of the session.
  *   - COPY: Backup RX buffer allocated in netd's private memory.
  */
 enum NetAdapterPacketBacking {
@@ -241,7 +236,7 @@ typedef struct NetAdapterRxChecksum {
  * Packets are not reference counted. Only one piece of code may hold a packet at
  * a time. If ReceivePacket returns true, copy this struct once into your queue
  * and later pass it once to NetAdapterRxRelease. Data stays readable even if the
- * adapter stops or closes before release. Treat Private as opaque.
+ * adapter closes before release. Treat Private as opaque.
  */
 typedef struct NetAdapterRxPacket {
     const void*                Data;
@@ -286,8 +281,8 @@ typedef struct NetAdapterStatus {
 /**
  * @brief Event callbacks, invoked synchronously from inside the NetAdapter*
  * call that caused the event, on the thread of its caller. Most events come
- * from the driver messages that the stack worker reads. NetAdapterStart and
- * NetAdapterDriverEnded report too. docs/threading.md lists the callers.
+ * from the driver messages that the stack worker reads.
+ * NetAdapterDriverEnded reports too. docs/threading.md lists the callers.
  *
  * Callbacks must never block or call back into this API.
  *
@@ -354,7 +349,7 @@ typedef struct NetAdapterCallbacks {
  * request to its reply and stays unchanged on retries. The returned pointer is
  * only valid until the next call into the adapter core.
  *
- * When a TX or RX batch is resent, its batch ID (Value), Run, and packet list
+ * When a TX or RX batch is resent, its batch ID (Value) and packet list
  * stay identical so the driver recognizes it as a repeat. Ack may carry newer
  * numbers because netd can always acknowledge more completed work.
  */
@@ -367,12 +362,13 @@ typedef struct NetAdapterRequest {
     uint32_t                      Mtu;
     uint32_t                      Count;
     struct ctt_netadapter_session Session;
-    // Pool registration ID, batch ID, drain ID, or the last admitted batch ID for START_RUN/STOP_RUN.
+    // Requested features (OPEN), batch ID, or drain ID.
     uint64_t                      Value;
-    uint64_t                      Run;
     uint64_t                      After;
     struct ctt_netadapter_ack    Ack;
-    struct ctt_netadapter_pool   Pool;
+    // Both pools (OPEN).
+    struct ctt_netadapter_pool   TxPool;
+    struct ctt_netadapter_pool   RxPool;
     struct ctt_netadapter_packet Packets[NET_ADAPTER_BATCH_MAX];
 } NetAdapterRequest_t;
 
@@ -386,9 +382,8 @@ typedef struct NetAdapterReply {
     struct ctt_netadapter_session  Session;
     struct ctt_netadapter_link     Link;
     struct ctt_netadapter_counters Counters;
-    // Enabled feature mask (OPEN), last completion sequence for STOP_RUN, or highest sequence for a drain.
+    // Enabled feature mask (OPEN).
     uint64_t                       Value;
-    uint32_t                       PoolId;
 } NetAdapterReply_t;
 
 /**
@@ -406,7 +401,6 @@ typedef struct NetAdapterSnapshot {
     struct ctt_netadapter_link     Link;
     struct ctt_netadapter_counters Counters;
     NetBufferStats_t               Buffers;
-    uint64_t                       Run;               // Current start/stop run number.
     uint64_t                       AdmittedBatch;     // Highest batch ID accepted by the driver without gaps.
     uint64_t                       RetiredBatch;      // Highest batch ID the driver has finished with completely.
     uint32_t                       PendingBatches;    // Batches currently sitting in the active window.
@@ -424,18 +418,19 @@ typedef struct NetAdapterSnapshot {
  * client.c checks Count against NET_ADAPTER_BATCH_MAX and copies the entries
  * here before calling NetAdapterEvent. For batch admission events, Id is the
  * batch ID. For completion and drain-end events, Id is the drain request ID
- * (or zero for unsolicited completions).
+ * (or zero for unsolicited completions). Only a drain end has Link and Fault.
  */
 typedef struct NetAdapterEvent {
     uint8_t                          Operation;
     struct ctt_netadapter_session    Session;
-    uint64_t                         Run;
     uint64_t                         Id;
     uint64_t                         After;
     uint64_t                         Through;
     uint64_t                         Highest;
     oserr_t                          Status;
     uint32_t                         Count;
+    struct ctt_netadapter_link       Link;
+    oserr_t                          Fault;
     struct ctt_netadapter_ack        Ack;
     struct ctt_netadapter_progress   Progress;
     struct ctt_netadapter_admission  Admissions[NET_ADAPTER_BATCH_MAX];
@@ -551,9 +546,10 @@ NetAdapterDestroy(
  * control request with the same serial is pending. That blocks stale or
  * misrouted replies from touching the session state.
  *
- * If an OPEN or CLOSE reply is malformed or fails, the adapter enters
+ * If an OPEN or CLOSE reply is malformed, or CLOSE fails, the adapter enters
  * QUARANTINED. It keeps its shared memory, because the driver might have a
- * session that uses it.
+ * session that uses it. An OPEN that the driver refused left no session, so the
+ * adapter goes to FAILED and its memory can be freed.
  * 
  * @param adapter Adapter waiting for the reply.
  * @param driver Source driver UUID.
@@ -649,7 +645,7 @@ NetAdapterEvent(
  * This does not queue a transmission yet. The caller has sole access to Data
  * until NetAdapterTxSubmit or NetAdapterTxCancel is called. The adapter must be
  * running and its link must be up. Unsubmitted packets keep the pool alive across
- * stop and close, so always cancel any packet you decide not to send.
+ * a close, so always cancel any packet you decide not to send.
  * 
  * @param adapter Running adapter.
  * @param packetOut Output packet handle. Cleared on failure.
@@ -675,9 +671,8 @@ NetAdapterTxAcquire(
  * here, in software, before this call returns. Either way the frame is sent the
  * same.
  *
- * Packets acquired before a stop/restart cannot be sent in the new run. Cancel
- * them instead. Calls into this API must be serialized on the worker, though the
- * caller may fill Data on another thread while holding the packet.
+ * Calls into this API must be serialized on the worker, though the caller may fill
+ * Data on another thread while holding the packet.
  * 
  * @param adapter Adapter the packet came from.
  * @param packet Acquired TX packet handle. Cleared only on success.
@@ -685,7 +680,7 @@ NetAdapterTxAcquire(
  * @param cookie Caller value passed back to Transmitted.
  * @return OS_EOK on success, OS_EINVALPARAMS for bad inputs, length or a
  *         checksum field outside the frame, OS_ENOENT for an invalid handle,
- *         OS_ENOTCONNECTED if the run ended or the link dropped, OS_EOVERFLOW
+ *         OS_ENOTCONNECTED if the session closes or the link dropped, OS_EOVERFLOW
  *         if the TX order counter ran out, or a pool error.
  */
 __EXTERN oserr_t
@@ -697,7 +692,7 @@ NetAdapterTxSubmit(
 
 /** 
  * @brief Return an acquired TX slot that will not be sent.
- * Works even after stop, close, or link loss. Drops the frame without calling
+ * Works even after a close or link loss. Drops the frame without calling
  * Transmitted.
  * 
  * @param adapter Adapter the packet came from.
@@ -710,35 +705,6 @@ __EXTERN oserr_t
 NetAdapterTxCancel(
     _In_ NetAdapterSession_t*  adapter,
     _In_ NetAdapterTxPacket_t* packet);
-
-/** 
- * @brief Request an orderly stop of the current traffic run.
- *
- * Takes effect right away for new TX: further acquires and submits are rejected.
- * The scheduler finishes the stop in the background. It stops sending new
- * batches, waits for every batch already in flight to be answered, sends
- * STOP_RUN, and drains and acknowledges all remaining completions up to the
- * driver's stop sequence. The adapter must reach STOPPED before NetAdapterStart
- * can start a new run. Null is ignored.
- * 
- * @param adapter Adapter to stop.
- */
-__EXTERN void
-NetAdapterStop(
-    _In_ NetAdapterSession_t* adapter);
-
-/** 
- * @brief Start a new traffic run on a STOPPED adapter.
- * Schedules PREPARE_RUN, initial RX buffer priming, and START_RUN in the
- * background without blocking.
- * 
- * @param adapter Stopped adapter.
- * @return OS_EOK when scheduled, OS_EINVALPARAMS if null, OS_EBUSY if not in
- *         NET_ADAPTER_STOPPED, or OS_EOVERFLOW if the run counter ran out.
- */
-__EXTERN oserr_t
-NetAdapterStart(
-    _In_ NetAdapterSession_t* adapter);
 
 /** 
  * @brief Request an orderly close of the adapter, even during startup.
@@ -840,6 +806,23 @@ NetAdapterSetState(
 __EXTERN void
 NetAdapterSetProtocolError(
     _In_ NetAdapterSession_t* adapter);
+
+/**
+ * @brief Take a fault that the driver reported for the session, from its fault
+ * event or from the end of a drain. The first report is logged, becomes the last
+ * error and requests a close. The driver repeats its fault in every drain end,
+ * and a repeat changes nothing.
+ *
+ * @param adapter Adapter of the session that faulted.
+ * @param fault Fault report of the driver.
+ * @param origin Text behind the fault in the log line, for a report that is not
+ *               the event. Can be empty.
+ */
+__EXTERN void
+NetAdapterReportFault(
+    _In_ NetAdapterSession_t*               adapter,
+    _In_ const struct ctt_netadapter_fault* fault,
+    _In_ const char*                        origin);
 
 /** 
  * @brief Apply a link state update from the driver.

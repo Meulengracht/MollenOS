@@ -43,9 +43,6 @@ __MapAdapterState(
     switch (state) {
         case NET_ADAPTER_RUNNING:
             return NET_INTERFACE_ADAPTER_RUNNING;
-        case NET_ADAPTER_STOPPING:
-        case NET_ADAPTER_STOPPED:
-            return NET_INTERFACE_ADAPTER_STOPPED;
         case NET_ADAPTER_CLOSING:
         case NET_ADAPTER_CLOSED:
         case NET_ADAPTER_FAILED:

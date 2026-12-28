@@ -24,9 +24,15 @@
  * pool. Slots are padded to match the driver's alignment and keep neighboring
  * slots on separate CPU cache lines so hardware DMA and CPU reads do not collide.
  *
- * Never create a second manager for a session that is still open, because a new
- * manager starts pool registration IDs back at 1 and would clash with IDs the
- * driver already has. All calls, including using a lease, must run one at a time
+ * The manager is created before the session, because the driver gets both pools
+ * with OPEN. It goes through these states:
+ *   LOCAL   - Only netd knows the memory. It can be destroyed.
+ *   OFFERED - OPEN was sent, or is about to be. The driver may use the memory,
+ *             also when its reply was lost.
+ *   OPEN    - The driver has a session with these pools. Slots can be taken.
+ *   CLOSED  - The driver cannot use the memory any more.
+ *
+ * All calls, including using a lease, must run one at a time
  * on the adapter's single worker loop. This module takes no locks, sends no IPC,
  * retries no batches, and sets up no DMA mappings itself.
  *
@@ -60,11 +66,6 @@
 // Redefined here so buffers.h does not have to include session.h.
 #define NET_ADAPTER_ETHERNET_HEADER_SIZE 14
 
-// Version of the netadapter protocol this client speaks. A driver must list
-// it between its min_version and max_version. Defined here so both the pool
-// checks in buffers.c and the session checks in session.c use it.
-#define NET_ADAPTER_PROTOCOL_VERSION 3
-
 // Opaque handle. All manager state lives in netd's private heap, never in shared
 // memory, so the driver cannot corrupt bookkeeping records.
 typedef struct NetBufferManager NetBufferManager_t;
@@ -82,7 +83,7 @@ typedef struct NetBufferConfig {
     uint32_t RxSlots;
     uint32_t FrameCapacity;
     uint64_t MemoryBudget;
-    // Optional features the session enabled (CTT_NETADAPTER_FEATURE bits).
+    // Optional features the session asks for (CTT_NETADAPTER_FEATURE bits).
     // Completions may only carry checksum results with RX_CHECKSUM.
     uint64_t Features;
 } NetBufferConfig_t;
@@ -142,7 +143,6 @@ typedef struct NetBufferStats {
  * physical pages may be scattered so the driver still handles its own DMA setup.
  * On failure, *managerOut stays null and any partial allocations are freed.
  * 
- * @param session Active driver session identity.
  * @param info Driver capabilities and memory limits.
  * @param config Slot counts, frame capacity, and total memory cap.
  * @param managerOut Receives the new buffer manager on success.
@@ -152,96 +152,63 @@ typedef struct NetBufferStats {
  */
 oserr_t
 NetBuffersCreate(
-    _In_  const struct ctt_netadapter_session* session,
-    _In_  const struct ctt_netadapter_info*    info,
-    _In_  const NetBufferConfig_t*             config,
-    _Out_ NetBufferManager_t**                 managerOut);
+    _In_  const struct ctt_netadapter_info* info,
+    _In_  const NetBufferConfig_t*          config,
+    _Out_ NetBufferManager_t**              managerOut);
 
 /** 
  * @brief Destroy the buffer manager and release its shared memory.
  *
- * Allowed only when both pools are unregistered (or were never registered) and
- * every lease has been returned. Otherwise returns OS_EBUSY without changing
- * state. Request timeouts, driver faults, or stopping a run do not unregister a
- * pool, because the driver might still access the memory. Only explicit
- * unregister replies or a confirmed session close do.
+ * Allowed only while the driver was never told about the pools or after
+ * NetBuffersClosed, and once every lease has been returned. Otherwise returns
+ * OS_EBUSY without changing state. Request timeouts and driver faults do not end
+ * the use of a pool, because the driver might still access the memory.
  * 
  * @param manager Address of the manager pointer. Cleared to null on success.
  *                Passing *manager == NULL returns OS_EOK.
  * @return OS_EOK on success, OS_EINVALPARAMS if manager is null, or OS_EBUSY if
- *         pools are still registered or leases are still held.
+ *         the driver may still use the pools or leases are still held.
  */
 oserr_t
 NetBuffersDestroy(
     _InOut_ NetBufferManager_t** manager);
 
 /**
- * @brief Mark a pool as registering and return its registration request data.
+ * @brief Return the descriptions of both pools for OPEN and note that the driver
+ * gets them.
  *
- * Call this before sending register_pool over IPC. Marking the pool early ensures
- * it stays protected if the reply gets lost after the driver already mapped the
- * memory. Request IDs stay fixed per session (1 for TX, 2 for RX) so retries
- * send the exact same parameters. Retired pools cannot be registered again.
+ * Call this before sending OPEN over IPC. From then on the memory is kept, also if
+ * the reply gets lost after the driver has mapped it. A repeated call returns the
+ * same descriptions, so a repeated OPEN asks for the same pools.
  * 
- * @param manager Buffer manager containing the pool.
- * @param direction TX or RX pool to register.
- * @param registrationOut Receives the fixed registration ID for this pool.
- * @param poolOut Receives the pool geometry and shared-memory grant description.
- * @return OS_EOK on success, OS_EINVALPARAMS for bad inputs, or OS_ENOENT if
- *         the manager is closed or the pool was already retired.
+ * @param manager Buffer manager with the pools.
+ * @param txPoolOut Receives the geometry and shared-memory grant of the TX pool.
+ * @param rxPoolOut Receives the same for the RX pool.
+ * @return OS_EOK on success, OS_EINVALPARAMS for null pointers, or OS_ENOENT if
+ *         the manager is open or closed already.
  */
 oserr_t
-NetBuffersBeginRegistration(
-    _In_    NetBufferManager_t*           manager,
-    _In_    enum ctt_netadapter_direction direction,
-    _Out_   uint64_t*                     registrationOut,
-    _Out_   struct ctt_netadapter_pool*   poolOut);
+NetBuffersOffer(
+    _In_  NetBufferManager_t*         manager,
+    _Out_ struct ctt_netadapter_pool* txPoolOut,
+    _Out_ struct ctt_netadapter_pool* rxPoolOut);
 
 /**
- * @brief Record a successful register_pool reply from the driver.
- *
- * Rejects zero pool IDs, duplicate IDs already assigned to the other pool, and
- * replies for a different session. Duplicate confirmations with the same poolId
- * return OS_EOK. If registration fails or times out, the pool stays marked
- * registering until the session closes so shared memory is never freed too soon.
+ * @brief Give the pools to the session that a successful OPEN reply named.
+ * Slots can be taken afterwards, and every lease carries this identity.
  * 
- * @param manager Buffer manager containing the pool.
+ * @param manager Buffer manager whose pools were offered.
  * @param session Session ID and generation from the reply.
- * @param direction Pool direction that was registered.
- * @param poolId Driver-assigned nonzero pool ID.
- * @return OS_EOK on success, OS_EINVALPARAMS for bad inputs, OS_ENOENT if closed
- *         or retired, or OS_EPROTOCOL for conflicting state or pool IDs.
+ * @return OS_EOK on success, OS_EINVALPARAMS for null pointers or a zero identity,
+ *         or OS_ENOENT if the pools were not offered or are closed already.
  */
 oserr_t
-NetBuffersRegistered(
+NetBuffersOpened(
     _In_ NetBufferManager_t*                  manager,
-    _In_ const struct ctt_netadapter_session* session,
-    _In_ enum ctt_netadapter_direction        direction,
-    _In_ uint32_t                             poolId);
+    _In_ const struct ctt_netadapter_session* session);
 
 /**
- * @brief Mark a registered pool as retired after a successful unregister_pool
- * reply.
- *
- * Only valid once no packets remain with the driver, every completion has been
- * acknowledged and confirmed retired, and no slots are still waiting for late
- * admission replies. Local HELD or READY leases may still exist afterwards, and
- * will keep NetBuffersDestroy from freeing memory until released.
- * 
- * @param manager Buffer manager containing the pool.
- * @param session Session ID and generation from the reply.
- * @param direction Pool direction being unregistered.
- * @return OS_EOK on success, OS_EINVALPARAMS for bad state or inputs, or
- *         OS_EBUSY if packets or unacknowledged completions are still active.
- */
-oserr_t
-NetBuffersUnregistered(
-    _In_ NetBufferManager_t*                  manager,
-    _In_ const struct ctt_netadapter_session* session,
-    _In_ enum ctt_netadapter_direction        direction);
-
-/**
- * @brief Take a free slot from a registered pool in O(1) time.
+ * @brief Take a free slot from a pool of an open session in O(1) time.
  *
  * The slot memory is not cleared. It holds the bytes of the slot's last use,
  * or zeros if the slot was never used. A TX caller must write every byte of
@@ -252,8 +219,8 @@ NetBuffersUnregistered(
  * @param manager Buffer manager containing the pool.
  * @param direction TX or RX pool to allocate from.
  * @param leaseOut Receives the new lease handle on success.
- * @return OS_EOK on success, OS_EBUSY if no slots are free, OS_ENOENT if closed
- *         or unregistered, OS_EOVERFLOW if sequence would wrap, or OS_EINVALPARAMS.
+ * @return OS_EOK on success, OS_EBUSY if no slots are free, OS_ENOENT without an
+ *         open session, OS_EOVERFLOW if sequence would wrap, or OS_EINVALPARAMS.
  */
 oserr_t
 NetBuffersAcquire(
@@ -312,7 +279,7 @@ NetBuffersRelease(
  * @param length Frame bytes for TX, or FrameCapacity for RX.
  * @param packetOut Receives the wire descriptor on success.
  * @return OS_EOK on success, OS_EBUSY if driver queues or completion window are
- *         full, OS_ENOENT if closed or unregistered, or OS_EINVALPARAMS.
+ *         full, OS_ENOENT without an open session, or OS_EINVALPARAMS.
  */
 oserr_t
 NetBuffersPrepare(
@@ -335,6 +302,7 @@ NetBuffersPrepare(
  * 
  * @param manager Buffer manager containing the slot.
  * @param session Session ID and generation from the event.
+ * @param direction Direction of the batch that had the packet.
  * @param admission Admission record from the driver.
  * @param leaseOut Receives the matching lease on success.
  * @param readyOut Set to true if a completion was already waiting for this reply.
@@ -345,6 +313,7 @@ oserr_t
 NetBuffersAdmission(
     _In_  NetBufferManager_t*                    manager,
     _In_  const struct ctt_netadapter_session*   session,
+    _In_  enum ctt_netadapter_direction          direction,
     _In_  const struct ctt_netadapter_admission* admission,
     _Out_ NetBufferLease_t*                      leaseOut,
     _Out_ bool*                                  readyOut);
@@ -410,22 +379,21 @@ NetBuffersConfirmAcknowledged(
     _In_ uint64_t                             sequence);
 
 /**
- * @brief Retire both pools after a confirmed close reply for this session.
+ * @brief Retire both pools once the driver cannot use them any more: after a
+ * confirmed close reply, after a refused OPEN, or after the driver has ended.
  *
  * A confirmed close means the driver promises it has stopped touching shared
- * memory. Any slots still in PENDING or DRIVER move to READY with status
+ * memory. A refused OPEN left no session, and no slot was posted for it. Any slots still in PENDING or DRIVER move to READY with status
  * OS_ECANCELLED so callers can release them cleanly. Leases already held by
- * callers (such as kept RX packets) remain valid until released. Never call
- * this after a stop reply alone, since stopping does not release shared pools.
+ * callers (such as kept RX packets) remain valid until released. A repeated call
+ * changes nothing.
  * 
  * @param manager Buffer manager to close.
- * @param session Session ID and generation from the close reply.
- * @return OS_EOK on success, or OS_EINVALPARAMS if the session does not match.
+ * @return OS_EOK on success, or OS_EINVALPARAMS if manager is null.
  */
 oserr_t
 NetBuffersClosed(
-    _In_ NetBufferManager_t*                  manager,
-    _In_ const struct ctt_netadapter_session* session);
+    _In_ NetBufferManager_t* manager);
 
 /**
  * @brief Check an admission record without modifying any manager state.
@@ -436,6 +404,7 @@ NetBuffersClosed(
  * 
  * @param manager Buffer manager to validate against.
  * @param session Session ID and generation from the event.
+ * @param direction Direction of the batch that had the packet.
  * @param admission Admission record to check.
  * @return OS_EOK if valid, OS_EEXISTS for a matching repeat, OS_ENOENT if
  *         closed, OS_EPROTOCOL for bad data, or OS_EINVALPARAMS.
@@ -444,6 +413,7 @@ oserr_t
 NetBuffersValidateAdmission(
     _In_ NetBufferManager_t*                    manager,
     _In_ const struct ctt_netadapter_session*   session,
+    _In_ enum ctt_netadapter_direction          direction,
     _In_ const struct ctt_netadapter_admission* admission);
 
 /**

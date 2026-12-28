@@ -30,14 +30,13 @@ __PacketIdsEqual(
         const struct ctt_netadapter_packet_id* right)
 {
     return left->queue_id == right->queue_id && 
-           left->pool_id == right->pool_id &&
            left->slot_id == right->slot_id &&
            left->submission_sequence == right->submission_sequence;
 }
 
 // Logs the rule that an event of the driver broke. Every such event fails the
 // session, so each rule is logged once at most. The line carries what
-// identifies the event: its operation, its id, its run and its record count.
+// identifies the event: its operation, its id and its record count.
 // Returns OS_EPROTOCOL, so a check can reject and return in one statement.
 static oserr_t
 __RejectEvent(
@@ -45,9 +44,9 @@ __RejectEvent(
     _In_ const NetAdapterEvent_t*   event,
     _In_ const char*                rule)
 {
-    ERROR("NET-ADAPTER: device %u port %u: event %u (id %llu, run %llu, %u records) was rejected: %s",
+    ERROR("NET-ADAPTER: device %u port %u: event %u (id %llu, %u records) was rejected: %s",
           adapter->Device, adapter->Port, (uint32_t)event->Operation, (unsigned long long)event->Id,
-          (unsigned long long)event->Run, event->Count, rule);
+          event->Count, rule);
     return OS_EPROTOCOL;
 }
 
@@ -60,9 +59,9 @@ __ReportEventError(
     _In_ const char*                step,
     _In_ oserr_t                    status)
 {
-    ERROR("NET-ADAPTER: device %u port %u: event %u (id %llu, run %llu, %u records) failed while %s: %u",
+    ERROR("NET-ADAPTER: device %u port %u: event %u (id %llu, %u records) failed while %s: %u",
           adapter->Device, adapter->Port, (uint32_t)event->Operation, (unsigned long long)event->Id,
-          (unsigned long long)event->Run, event->Count, step, status);
+          event->Count, step, status);
     return status;
 }
 
@@ -174,9 +173,10 @@ __HandleAdmission(
     struct AdapterBatch* batch;
     struct AdapterBatch* next;
     uint32_t             accepted = 0;
+    enum ctt_netadapter_direction direction;
 
-    // Ignore admissions from earlier runs or batches already retired.
-    if (event->Run != adapter->Window.Run || event->Id <= adapter->Window.Retired) {
+    // Ignore admissions of batches already retired.
+    if (event->Id <= adapter->Window.Retired) {
         return OS_ENOENT;
     }
     
@@ -184,7 +184,9 @@ __HandleAdmission(
     if (!batch) {
         return __RejectEvent(adapter, event, "the batch is not one that netd waits for");
     }
-    
+    direction = batch->Request.Operation == SERVICE_CTT_NETADAPTER_POST_RX_BATCH_ID ? CTT_NETADAPTER_DIRECTION_RX
+                                                                                    : CTT_NETADAPTER_DIRECTION_TX;
+
     // Failed admission replies carry no per-packet statuses. Ignore them and
     // let the normal retry timer handle resending the batch up to RetryLimit.
     if (event->Status != OS_EOK) {
@@ -222,6 +224,7 @@ __HandleAdmission(
             oserr_t oserr = NetBuffersValidateAdmission(
                 adapter->Buffers,
                 &adapter->Session,
+                direction,
                 &event->Admissions[i]
             );
             if (oserr != OS_EOK) {
@@ -245,6 +248,7 @@ __HandleAdmission(
         status = NetBuffersAdmission(
             adapter->Buffers,
             &adapter->Session,
+            direction,
             &event->Admissions[i],
             &lease,
             &ready
@@ -350,10 +354,12 @@ __ValidateCompletion(
         return __RejectEvent(adapter, event, "a completion is outside the range of its drain");
     }
 
-    // Two completion records for the same packet within one chunk are refused.
+    // Two completion records for the same packet within one chunk are refused. A
+    // packet ID only names a packet together with its direction.
     // The pool slot is checked first, because its answer comes before this one.
     for (uint32_t j = 0; j < index; ++j) {
-        if (__PacketIdsEqual(&completion->id, &event->Completions[j].id)) {
+        if (completion->direction == event->Completions[j].direction &&
+            __PacketIdsEqual(&completion->id, &event->Completions[j].id)) {
             repeated = true;
         }
     }
@@ -448,6 +454,9 @@ stopped:
  * marker, so the scheduler finishes the drain only once local processing catches
  * up to Through.
  *
+ * The marker also carries the link and the fault status that the driver has. Both
+ * are taken like the events about them, so a drain repairs an event that was lost.
+ *
  * @param adapter Adapter handling the drain.
  * @param event Drain-end event from the driver.
  * @return OS_EOK if valid, OS_ENOENT if from an older drain, or OS_EPROTOCOL.
@@ -457,6 +466,8 @@ __HandleDrainEnd(
     _In_ NetAdapterSession_t*     adapter,
     _In_ const NetAdapterEvent_t* event)
 {
+    oserr_t oserr;
+
     if (adapter->Drain.State == ADAPTER_DRAIN_IDLE || event->Id != adapter->Drain.Id) {
         return OS_ENOENT;
     }
@@ -475,6 +486,25 @@ __HandleDrainEnd(
     
     if (event->Highest > event->Progress.highest_completion_sequence) {
         return __RejectEvent(adapter, event, "the drain end is ahead of the progress report it carries");
+    }
+
+    if (!OSERR_VALID(event->Fault)) {
+        return __RejectEvent(adapter, event, "the drain end has a fault that is not a status code");
+    }
+
+    // A failed drain carries the link and the fault too. An older link changes
+    // nothing, and a fault is only taken once. NetAdapterUpdateLink logs the rule
+    // that a link broke.
+    oserr = NetAdapterUpdateLink(adapter, &event->Link);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    if (event->Fault != OS_EOK) {
+        NetAdapterReportFault(
+            adapter,
+            &(struct ctt_netadapter_fault) { .status = event->Fault },
+            " (from a drain end)"
+        );
     }
 
     // Failed drains stay active and retry with a new drain ID once their
@@ -505,13 +535,6 @@ __HandleDrainEnd(
     adapter->Drain.Through = event->Through;
     adapter->Drain.Highest = event->Highest;
     adapter->Drain.State = ADAPTER_DRAIN_ENDED;
-
-    // What lost a completion can have lost a link change as well. A periodic
-    // poll gives no such hint, and asking for the link after each of them would
-    // make the driver read its link registers all the time.
-    if (adapter->Drain.Reason == ADAPTER_DRAIN_RECOVERY) {
-        adapter->Intent.LinkNeeded = true;
-    }
     return OS_EOK;
 }
 

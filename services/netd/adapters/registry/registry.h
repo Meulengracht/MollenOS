@@ -359,23 +359,6 @@ NetworkAdapterRegistrySnapshot(
     _Out_ NetAdapterSnapshot_t* snapshotOut);
 
 /**
- * @brief Start or stop a network adapter port.
- * Stopping runs in the background so packets already sent to the driver can
- * finish before the adapter enters NET_ADAPTER_STOPPED.
- *
- * @param device Network device UUID.
- * @param port Port index on the device.
- * @param start true to start a stopped port, false to stop an active one.
- * @return OS_EOK on success, OS_EBUSY if the port is still attaching or cannot
- *         start in its current state, or OS_ENOENT if the port is unknown.
- */
-__EXTERN oserr_t
-NetworkAdapterRegistrySetRunning(
-    _In_ uuid_t   device,
-    _In_ uint32_t port,
-    _In_ bool     start);
-
-/**
  * @brief Begin closing a port in the background.
  * Poll NetworkAdapterRegistrySnapshot to see when the state reaches
  * NET_ADAPTER_CLOSED. Shared memory is only freed once the driver confirms it
@@ -437,11 +420,13 @@ NetworkAdapterRegistryRunIpcTests(void);
 /**
  * @brief Find the first attached virtual network adapter for Virtio tests.
  * @param deviceOut Receives the matching device UUID.
+ * @param driverOut Receives the UUID of its driver.
  * @return OS_EOK if found, OS_ENOENT if none, or OS_EINVALPARAMS for null input.
  */
 __EXTERN oserr_t
 NetworkAdapterRegistryTestFindVirtual(
-    _Out_ uuid_t* deviceOut);
+    _Out_ uuid_t* deviceOut,
+    _Out_ uuid_t* driverOut);
 
 /**
  * @brief Entry point for the built-in Virtio hardware acceptance tests.

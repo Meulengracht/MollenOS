@@ -220,7 +220,7 @@ a record for a long time, and driver messages must still be read then.
 hands out one result per item, and the sender may begin its next frame there.
 
 **State.** The newest values stay in the port entry of the bridge, and an entry
-is in the list at most once. A burst such as INFO, OPEN, REGISTER_TX is then one
+is in the list at most once. A burst such as INFO, OPEN, PRIME is then one
 lifecycle item, as today.
 
 ### 3.5 Requests to the drivers
@@ -315,7 +315,7 @@ The other command types stay without a production user:
 | Function | After |
 | --- | --- |
 | `Initialize` | Stays. Takes the event set and starts no job. Called by the runtime. |
-| `Discover`, `Remove`, `SetHooks`, `Snapshot`, `SetRunning`, `Close` | Worker only |
+| `Discover`, `Remove`, `SetHooks`, `Snapshot`, `Close` | Worker only |
 | `TxAcquire`, `TxSubmit`, `TxCancel`, `RxRelease` | Worker only. They mark the port instead of waking a worker. |
 | `GetLockStats`, `WakeWorker`, and every `Lock` and `Unlock` function | Removed |
 | `HasMessage`, `RunMessage`, `EndPass`, `NextDeadline` | New, worker only |
@@ -676,7 +676,7 @@ As built on 2026-12-24:
   the ports without the lock and takes it once for each port that it visits.
   `NetworkAdapterRegistryNextDeadline` takes no lock and no argument.
 - Everything that changes a session marks the port, not only the packet calls:
-  a message, `Discover`, `Remove`, `Close`, `SetRunning` and `Snapshot` too. The mark
+  a message, `Discover`, `Remove`, `Close` and `Snapshot` too. The mark
   is cleared at the end of the visit, so a visit does not ask for another one.
 - The visit once per second is part of `__EntryDeadline`.
 - A message is read without a clock reading and is not in the hold time of the lock
@@ -933,13 +933,14 @@ As built on 2026-12-28:
   registry at all.
 - A stop used to leave the port of the joined test open, and all its runs used one
   session. The test announces the driver again for each run now.
-- The boot gate ran on 2026-12-28 on the same two trees as stage 7, with this netd. Of 34
-  boots 33 passed at the first try. `ping_boot.py --nic usb-net --usb-replug` on AMD64
-  passed its network checks, but failed on two kernel lines about a wake of `xhci.dll`
-  (`SchedulerQueueObject`, `__WakeSequence`). It passed when it was repeated. The kernel of
-  that tree is older than the change to the futex wake of 27 December. No boot stops the
-  runtime, so only the host tests have run the close of the ports. No board run has been
-  made.
+- The boot gate ran on 2026-12-28 on the same two trees as stage 7, with this netd. Of
+  34 boots 33 passed at the first try. `ping_boot.py --nic usb-net --usb-replug` on
+  AMD64 passed its network checks, but failed on two kernel lines about a wake of
+  `xhci.dll` (`SchedulerQueueObject`, `__WakeSequence`). It passed when it was repeated.
+  The kernel of that tree is older than the change to the futex wake of 27 December. The
+  fault case of the stop was put back after that, and 13 boots with the final netd
+  passed at the first try, that one twice among them. No boot stops the runtime, so only
+  the host tests have run the close of the ports. No board run has been made.
 
 ## 8. Tests
 

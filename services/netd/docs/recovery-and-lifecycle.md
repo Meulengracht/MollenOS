@@ -7,13 +7,12 @@
 [request-scheduler.c](../adapters/session/request-scheduler.c) returns at most one
 request per `NetAdapterNextRequest` call. The transport invokes it repeatedly
 within its work budget. The scheduler handles pending control deadlines, gives
-close priority, applies stop intent, retries overdue batches, sends ACK/drain
-work, advances lifecycle/query work and finally publishes new running RX/TX
-batches.
+close priority, retries overdue batches, sends ACK/drain work, advances
+lifecycle/query work and finally publishes new RX/TX batches.
 
 Only one control transaction is pending at a time. Batch submissions have their
-own window, and ACK/drain work has separate state and timers. A pending link or
-counter query therefore does not block all packet and recovery traffic.
+own window, and ACK/drain work has separate state and timers. A pending counter
+query therefore does not block all packet and recovery traffic.
 
 | Missing result | Recovery |
 | --- | --- |
@@ -31,18 +30,18 @@ An empty nonblocking inbox (`ENODATA`) is normal; it is not driver disconnection
 
 Normal completions are pushed by the driver. `drain` is the recovery path, not a
 required round trip for each packet. Progress reporting can expose a missing
-sequence. Periodic drains while packets are outstanding also recover a lost final
-event when no later event exists to expose the gap. The interval is 100 ms while
+sequence. Periodic drains (polls) also recover a lost final event when no later
+event exists to expose the gap. The interval is 100 ms while
 the driver holds TX packets, because a lost TX completion holds a TX slot. It
 counts from the first TX packet, so a frame that completes in time costs no
-drain. With only RX buffers at the driver, which is the normal state of a port
-without traffic, the interval is 2000 ms. A last RX completion that was lost can
-therefore reach the consumer up to two seconds late.
+drain. In every other case the interval is 2000 ms, also while the driver holds no
+packet at all. A last RX completion that was lost can therefore reach the consumer up
+to two seconds late. The first poll follows the reply to `open`.
 
-A drain remembers why it was started (`enum AdapterDrainReason`). If completions
-were missing, or the drain had to be sent again, other events may be lost too.
-The end of such a drain asks for the link with `get_link`. The end of a periodic
-poll does not. See [Link changes](flows.md#link-changes).
+The end of every drain also carries the link and the fault status of the session. netd
+applies both, so a lost `link_changed` or `fault` costs at most one interval. See
+[Link changes](flows.md#link-changes). A driver must answer drains when it has a fault,
+and before the session is started.
 
 1. Send `drain(session, new request_id, ProcessedCompletion, limit, ack)`.
 2. The driver sends a bounded snapshot of completion records, plus `drain_end`.
@@ -59,39 +58,13 @@ the current processed prefix. Repeated failures eventually request safe close.
 Source: [request-scheduler.c](../adapters/session/request-scheduler.c),
 [events.c](../adapters/session/events.c), [buffers.c](../adapters/session/buffers.c).
 
-## Stop and restart
-
-`NetworkAdapterRegistrySetRunning(device, port, false)` records stop intent. TX
-admission from callers stops immediately; the worker then moves eligible run
-states into `STOPPING`.
-
-1. Cancel locally queued TX with `OS_ECANCELLED`. Leave already prepared batches
-   intact because the driver may be using their slots.
-2. Stop creating new batches and resolve every published batch to a consumed
-   admission result. If this cannot be achieved, use close recovery.
-3. Send `stop_run` with the current run ID and final admitted batch cursor.
-4. A successful reply supplies the run's final completion sequence. Drain and
-   process through that barrier, obtain confirmed completion ACKs through it,
-   and wait for all admitted batches to be retired.
-5. Enter `STOPPED` only when these conditions hold and no TX/RX descriptors remain
-   outstanding with the driver.
-
-Stopped sessions keep their registered pools. Link/counter queries remain
-available. `NetworkAdapterRegistrySetRunning(..., true)` restarts only from
-`STOPPED`: increment the run ID, prepare the next run, prime RX and start again.
-Batch and completion sequences remain session-wide and do not reset.
-
-A caller can still hold an RX token or a TX packet being built during stop.
-An old TX build token cannot be submitted in the next run; cancel it explicitly.
-These local tokens do not grant the driver access to the slot.
-
 ## Close and release memory
 
-Close is stronger than stop. `NetworkAdapterRegistryClose` moves the registry
+`NetworkAdapterRegistryClose` moves the registry
 entry to `CLOSING` (see [Registry entry states](#registry-entry-states)) and
-requests a close. Once a session ID is known, the core can abandon a pending
-non-close control request and issue close without completing the normal stop
-sequence. If open is still unresolved, its outcome must first be recovered.
+requests a close. Frames from callers are refused from then on. Once a session ID is
+known, the core can abandon a pending non-close control request and issue close. If
+open is still unresolved, its outcome must first be recovered.
 
 ```mermaid
 flowchart TD
@@ -131,9 +104,9 @@ idle, for example because its bridge is faulted, keeps the worker and the open p
 
 | Condition | Result |
 | --- | --- |
-| Failure before a session exists | `FAILED`; no pool registration needs to be undone. |
+| Failure before `open` was sent, or a refused `open` | `FAILED`. The driver has none of the pools, and they are freed. |
 | Ordinary failure after a session exists | Record `LastError`, request close and move to `CLOSING`. |
-| Open retry exhausted or successful open has no usable session identity | `QUARANTINED`; the driver may have opened a session. |
+| `open` got no answer, or its answer has no usable session identity | `QUARANTINED`. The driver may have opened a session and may be using the pools. |
 | Close fails or its retries are exhausted | `QUARANTINED`; storage cannot safely be freed. |
 | Packet admission rejection | Finish that descriptor locally; do not infer rejection of unrelated packets. |
 | Duplicate completion | Ignore repeated delivery without issuing another consumer callback. |
@@ -234,8 +207,8 @@ The port takes the path of a removed device: `Removed` is reported, the log line
 device is announced again with `protocol_device`, it gets a new port.
 
 No proof that DMA has stopped is needed. `get_info` is the first request of a session.
-The pools are only created after the reply to `open`, so at this point the session has
-shared no memory with the driver.
+The pools are created after its reply and shared with `open`, so at this point the driver
+has no memory of the session.
 
 The rule only covers this answer to this request. These cases keep the delays above:
 
@@ -299,20 +272,21 @@ the remaining snapshot fields zeroed.
 
 Useful distinctions when investigating a stalled port:
 
-- `RUNNING` with link down: new TX is rejected even though run setup succeeded.
+- `RUNNING` with link down: new TX is rejected even though the start succeeded.
 - Free TX slots with no new batches: inspect outstanding/completion limits and
   unretired batch count, not just free slot count.
 - Increasing processed completions with unchanged acknowledged progress:
   retirement confirmation is missing; local ACK publication alone is insufficient.
 - `the worker leaves while the drivers of these ports have not closed`: the runtime was
   stopped, and these drivers had neither answered the close nor used up its retries.
-- `STOPPING`: check unresolved admissions, the stop barrier and retirement.
+- `OPEN` for more than a second: the driver takes long to map the pools or to prepare its
+  queues, or it does not answer. After 3 seconds the port is quarantined.
 - `CLOSED` with delayed replacement: look for RX packets or TX build tokens still
   held by a consumer.
 - `QUARANTINED`: inspect `LastError`. The port stays like this until deviced
   reports the end of its driver.
 
-The core snapshot includes pool statistics, RX copy/drop counts and batch/run
+The core snapshot includes pool statistics, RX copy/drop counts and batch
 cursors. Driver counters describe device traffic; buffer counters describe local
 resource use. They answer different questions.
 
@@ -322,7 +296,7 @@ The session core logs why a session fails. Every line starts with
 `NET-ADAPTER:` and names the device and the port. A failure gives two lines:
 
 1. The reason. For a driver event it is the rule the event broke, with the
-   operation, the id, the run and the record count of the event. For a control
+   operation, the id and the record count of the event. For a control
    request it is the request with the status the driver answered, or the number
    of attempts that went unanswered.
 2. What happens next: `failed in state S with error E, closing its session`,
@@ -341,7 +315,7 @@ logged at trace level. What the session recovers from by sending again is logged
 a warning: a batch the driver did
 not admit, a drain it failed, and a request that could not be sent. A fault
 event of the driver is logged with its status, operation and batch before the
-session closes.
+session closes. A fault that netd learned from a poll ends with `(from a drain end)`.
 
 A request cannot be sent when the ring of the driver is full or the driver has
 ended. The port logs that once, for the first request that fails: `sending request
@@ -371,12 +345,12 @@ once in five minutes. A renewal that only extends the lease logs nothing.
 
 | Tests | Scope |
 | --- | --- |
-| [net_buffers_test.c](../../../testing/net_buffers_test.c) | Pool layout, lease transitions, registration and completion accounting. |
-| [net_adapter_test.c](../../../testing/net_adapter_test.c) | Session core, scheduler, packet flows and lifecycle using mock SHM. It also checks the log lines of a rejected event and of both ways into quarantine, and every deadline of `NetAdapterNextDeadline`. Run `packet_test.py --mutation-check` after a change to the session core. |
-| [packet_test.py](../../../testing/netadapter/packet_test.py), [registry_test.py](../../../testing/netadapter/registry_test.py) | Direct packet APIs and service registry behavior, with the reattach and its delays, a driver that does not know its device, the removal of a device, the sleep of the worker and the log lines of the registry. Run `registry_test.py --mutation-check` after a change to the registry. |
+| [net_buffers_test.c](../../../testing/net_buffers_test.c) | Pool layout, lease transitions, the states of the pools and completion accounting. |
+| [net_adapter_test.c](../../../testing/net_adapter_test.c) | Session core, scheduler, packet flows and lifecycle using mock SHM. It also checks the log lines of a rejected event and of both ways into quarantine, and every deadline of `NetAdapterNextDeadline`. It covers an `open` that is refused, gets no answer or is answered while a close waits. Run `packet_test.py --mutation-check` after a change to the session core. |
+| [packet_test.py](../../../testing/netadapter/packet_test.py), [registry_test.py](../../../testing/netadapter/registry_test.py) | Direct packet APIs and service registry behavior, with the reattach and its delays, a driver that does not know its device, the removal of a device, also before `open` was answered, the sleep of the worker and the log lines of the registry. Run `registry_test.py --mutation-check` after a change to the registry. |
 | [netadapter_contract_test.py](../../../testing/netadapter_contract_test.py) | Generated protocol bindings and contract serialization checks. |
 | [fake_test.c](../../../testing/netadapter/fake_test.c) | Software driver contract behavior. |
-| [virtio_test.py](../../../testing/netadapter/virtio_test.py), [virtio_registry_test.sh](../../../testing/netadapter/virtio_registry_test.sh) | Virtio backend/session and registry checks. |
+| [virtio_test.py](../../../testing/netadapter/virtio_test.py), [virtio_registry_test.sh](../../../testing/netadapter/virtio_registry_test.sh) | The Virtio driver with the common Ethernet code and the session core of netd, and the module entry points of the driver. |
 | [ipc_test.c](../../../testing/netadapter/ipc_test.c) | Boot test against a software driver in a separate process. |
 | [virtio_ipc_test.c](../../../testing/netadapter/virtio_ipc_test.c) | Boot acceptance path through the real Virtio network driver. |
 | [net/](../../../testing/net) | Host tests of the packet layer, Ethernet decoder, bridge and stack worker. Run `python3 testing/net/core_test.py`. |

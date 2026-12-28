@@ -29,7 +29,7 @@ once, and it holds the sessions.
 | `Init` / `Destroy` | Set up a structure the caller already has. `Init` may allocate inside it, and `Destroy` frees that again. Where nothing is allocated there is no `Destroy`. | `NetCommandQueueInit`, `NetStorageInit`, `NetBridgeRxInit`, `NetGateInit` |
 | `Initialize` | Start a part that exists once per process and is never stopped | `NetworkAdapterRegistryInitialize`, `NetworkManagerInitialize` |
 | `Add` / `Remove` | Put something into a table or into the stack, and take it out | `NetInterfaceTableAdd`, `NetRouteTableAdd`, `NetCoreAddModule` |
-| `Start` / `Stop` | The runtime and its worker, and the traffic of one adapter session | `NetworkRuntimeStart`, `NetworkRuntimeStop`, `NetAdapterStart`, `NetAdapterStop` |
+| `Start` / `Stop` | The runtime and its worker | `NetworkRuntimeStart`, `NetworkRuntimeStop` |
 | `Open` / `Close` | A session with a driver, or a socket | `NetAdapterClose`, `NetInetSocketOpen`, `NetInetSocketClose` |
 
 A protocol module is added with `Add`, which creates it and adds it to the

@@ -93,13 +93,12 @@ Every place that calls a hook:
 | Hook | Called from | Runs on |
 | --- | --- | --- |
 | `State` | `__AttachPendingPort` (a new driver, a replacement, or the reattach after a failed session), and `NetAdapterSetState` while a message is read or a request is built | Stack worker |
-| `State` | `NetAdapterStart`, through `NetworkAdapterRegistrySetRunning` | Stack worker, in a command. In netd only the acceptance tests call it. |
 | `Transmitted`, `State` | `NetAdapterDriverEnded`, through `NetworkAdapterRegistryRemove`, after `Removed` of the same port | Stack worker, in the command of a device event ([main.c](../main.c)) |
 | `Link` | `NetAdapterLinkChanged` while a message is read | Stack worker |
 | `Removed` | `__RemovePort` from `NetworkAdapterRegistryRemove` | Stack worker, in the command of a device event ([main.c](../main.c)) |
 | `Removed` | `__RemovePort` from `__RemovePortsBeyond` in `__UpdatePort`, when a replacement driver has fewer ports, and from `__UpdatePort` when the driver has no such device | Stack worker |
 | `ReceivePacket` | `NetAdapterDeliverReceive` while a message is read | Stack worker |
-| `Transmitted` | `NetAdapterReleaseLease`: completions, `NetAdapterCancelQueued` on stop, and the close of a session | Stack worker |
+| `Transmitted` | `NetAdapterReleaseLease`: completions and the close of a session | Stack worker |
 | `State`, `Link`, `Removed` | Replay in `NetworkAdapterRegistrySetHooks` (`__ReplayPort`), in that order for each port | The job that installs the hooks. In production that is the service start, in `NetworkRuntimeStart`, before the worker exists. No port exists then. A suite installs its hooks in a command, on the stack worker. |
 
 `NetworkAdapterRegistryDiscover`, `Close`, `TxAcquire`, `TxSubmit`, `TxCancel`,
