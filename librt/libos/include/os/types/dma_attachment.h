@@ -89,26 +89,53 @@ typedef struct OSDmaAttachmentId {
 // address space that a set of devices shares. The device manager creates it,
 // registers its devices into it and destroys it. The kernel finds the IOMMU
 // unit and the hardware IDs for every requester by itself.
-#define DMA_REQUESTER_PCI      1U
-#define DMA_DOMAIN_MAX_MEMBERS 32U
+#define DMA_REQUESTER_PCI         1U
+#define DMA_REQUESTER_DEVICE_TREE 2U
+#define DMA_DOMAIN_MAX_MEMBERS    32U
 
 // Most memory windows one domain request can list. A PCI root normally has
 // two to four memory windows, so this leaves room for the roots of several
 // requesters.
 #define DMA_DOMAIN_MAX_WINDOWS 32U
 
+// Most steps in the path of a PCI requester. A path has one step for each
+// bridge above the function and one for the function itself, so this allows
+// seven bridges.
+#define DMA_PCI_PATH_MAX 8U
+
 /**
  * @brief One sender of DMA requests, as the bus names it.
  *
- * Kind must be DMA_REQUESTER_PCI. Segment is the PCI segment group. Id is the
- * PCI requester ID: the bus number in bits 15:8, the device number in bits
- * 7:3 and the function number in bits 2:0. Reserved must be 0.
+ * Kind must be DMA_REQUESTER_PCI or DMA_REQUESTER_DEVICE_TREE.
+ * For DMA_REQUESTER_PCI, Segment is the PCI segment group and Id is the PCI
+ * requester ID (bus in bits 15:8, device in bits 7:3, function in bits 2:0).
+ * For DMA_REQUESTER_DEVICE_TREE, Segment must be 0 and Id is the Device Tree
+ * phandle of the device node (nonzero and not UINT32_MAX). Reserved must be 0.
+ *
+ * RootBus, PathLength and Path tell where a PCI function sits in the bus
+ * tree. The kernel cannot read the bus numbers of bridges, so the device
+ * manager passes this path with every PCI requester. RootBus is the number of
+ * the bus that the path starts on, directly below the PCI root. Each of the
+ * first PathLength bytes of Path is one step down the tree: the device number
+ * in bits 7:3 and the function number in bits 2:0. Every step before the last
+ * is a bridge, and the next step is on the bus below that bridge. The last
+ * step is the function itself, so it equals the low byte of Id. PathLength
+ * must be 1 through DMA_PCI_PATH_MAX, and unused Path bytes must be 0. A
+ * function with one step is on RootBus. A function with more steps is on
+ * another bus. For DMA_REQUESTER_DEVICE_TREE all three fields must be 0.
+ *
+ * DMA_ATTACHMENT_VERSION did not change when the path was added, so the
+ * version cannot tell the two layouts apart. The kernel and the device
+ * manager must come from the same build.
  */
 typedef struct OSDmaRequester {
     uint32_t Kind;
     uint32_t Segment;
     uint32_t Id;
-    uint32_t Reserved;
+    uint8_t  RootBus;
+    uint8_t  PathLength;
+    uint8_t  Reserved[2];
+    uint8_t  Path[DMA_PCI_PATH_MAX];
 } OSDmaRequester_t;
 
 /**

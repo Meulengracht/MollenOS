@@ -52,9 +52,13 @@ enum SHMAccessKind {
  * Requests on separate cache lines can run at the same time. A failed request
  * reserves nothing, and does not end any access that was active before the call.
  *
- * SHMWaitUntilAvailable uses an absolute deadline while blocked. NULL or
- * OS_DEADLINE_INFINITE means wait forever. A zero timestamp has already expired,
- * and does not mean nonblocking. SHMWaitNonBlocking ignores the deadline.
+ * SHMWaitUntilAvailable uses an absolute deadline on the monotonic clock while
+ * blocked. NULL or OS_DEADLINE_INFINITE means wait forever. A zero timestamp has
+ * already expired, and does not mean nonblocking. SHMWaitNonBlocking ignores the
+ * deadline.
+ * Open finding (2026-12-13, not fixed): the kernel's scheduler treats a zero
+ * deadline as no deadline (__HasDeadlineSet), so a zero timestamp waits forever
+ * instead of having expired.
  *
  * Errors:
  * - OS_EBUSY on a conflict with SHMWaitNonBlocking.

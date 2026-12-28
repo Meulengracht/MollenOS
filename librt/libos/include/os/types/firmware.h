@@ -106,6 +106,42 @@ typedef struct OSFirmwareMemoryMapping {
 } OSFirmwareMemoryMapping_t;
 
 /**
+ * The physical range a FirmwareMemoryQuery call searches. Both fields are 64
+ * bits wide on every architecture, as PCI windows can lie above 4 GiB.
+ */
+typedef struct OSFirmwareMemoryRange {
+    // Physical address of the first byte.
+    uint64_t Base;
+    // Number of bytes. Must not be zero.
+    uint64_t Length;
+} OSFirmwareMemoryRange_t;
+
+/**
+ * What an entry of the firmware memory map holds.
+ */
+enum OSFirmwareMemoryEntryType {
+    // RAM that the kernel uses or hands out.
+    OSFIRMWAREMEMORYENTRY_RAM      = 1,
+    // RAM that firmware keeps: the ACPI tables and ACPI NVS.
+    OSFIRMWAREMEMORYENTRY_FIRMWARE = 2,
+    // Reserved by firmware. This can be RAM or device registers.
+    OSFIRMWAREMEMORYENTRY_RESERVED = 3
+};
+
+/**
+ * The answer of FirmwareMemoryQuery: the part of one memory map entry that
+ * lies in the range that was asked for.
+ */
+typedef struct OSFirmwareMemoryEntry {
+    uint64_t Base;
+    uint64_t Length;
+    // enum OSFirmwareMemoryEntryType
+    uint32_t Type;
+    // Always 0.
+    uint32_t Reserved;
+} OSFirmwareMemoryEntry_t;
+
+/**
  * What a FirmwareDmaQuery call asks about (docs/acpi-device-bus-design.md,
  * D11). The kernel answers from the firmware tables (IORT, VIOT, DMAR, IVRS)
  * and the state of the IOMMU units, never from AML.

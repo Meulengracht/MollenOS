@@ -29,14 +29,31 @@ enum PciAddressSpace {
     PciAddressMemory64 = 3
 };
 
+// The attribute bits of a window. PCI_WINDOW_PREFETCHABLE is the prefetchable
+// bit of a device-tree range, so it can be copied as well. The other three are
+// marks that deviced uses for the windows of an ACPI root. They use bits 28 to
+// 26, which are always 0 in a device-tree range. The kernel accepts
+// PCI_WINDOW_PREFETCHABLE only and refuses a window with any other bit set.
 #define PCI_WINDOW_PREFETCHABLE 0x40000000U
+
+// The firmware description of the window has a fault. The BARs that firmware
+// placed in it are used, but it must not be used for new addresses.
+#define PCI_WINDOW_KEEP_ONLY 0x10000000U
+
+// The entry is no window. BARs can't use it, but device addresses for DMA must
+// stay out of its range.
+#define PCI_WINDOW_LEFT_OUT 0x08000000U
+
+// Only set with PCI_WINDOW_LEFT_OUT. The range could not be read, so nobody
+// knows which addresses are in use. The entry covers every address.
+#define PCI_WINDOW_RANGE_UNKNOWN 0x04000000U
 
 /**
  * @brief Describes one address window that the host bridge forwards between
  * the CPU and the PCI bus. BusBase is the address as seen on the PCI bus, which
  * is the value we program into a BAR, and PhysicalBase is where the CPU sees
- * that same byte. Length is the size of both ranges. Attributes only carries
- * the prefetchable flag for now.
+ * that same byte. Length is the size of both ranges. Attributes holds the
+ * PCI_WINDOW_ bits above.
  *
  * The windows are only used for CPU access to device resources. DMA ranges are
  * described separately.

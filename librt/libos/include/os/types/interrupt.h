@@ -56,7 +56,7 @@ typedef enum {
  * supplied function table for external services; do not call ordinary library
  * functions, block, allocate, or issue IPC. Defer longer work by signaling the
  * registered event. The driver must clear or mask its peripheral's cause before
- * returning. Provider completion callbacks follow the same restrictions.
+ * returning. Bus handlers follow the same restrictions.
  */
 #ifndef __INTERRUPTHANDLER
 #define __INTERRUPTHANDLER
@@ -86,6 +86,9 @@ typedef struct FastInterruptMemoryResource {
  */
 typedef struct InterruptResourceTable {
     // Required non-NULL entry point; ordinary process callbacks are unsuitable.
+    // NULL is accepted only for a reservation with INTERRUPT_ONESHOT and
+    // INTERRUPT_EXCLUSIVE, an event and no I/O or memory resource. The kernel
+    // then runs its own handler, which signals the event and answers handled.
     InterruptHandler_t            Handler;
     // Native event handle, not a file descriptor; UUID_INVALID if unused.
     uuid_t                        HandleResource;
@@ -118,23 +121,39 @@ typedef struct InterruptFunctionTable {
 #define INTERRUPT_RESOURCE(Resources, Index)    Resources->MemoryResources[Index].Address
 
 /**
- * Line-routing attributes used by both ACPI and native firmware providers.
+ * Line-routing attributes for lines that ACPI or a device tree describes.
  * PRESENT marks supplied attributes; TRIGGERMODE and POLARITY select level and
  * active-low behavior. FIXED marks an exact line; it does not by itself supply
  * or validate the owning controller required by InterruptSourceFixedLine.
+ *
+ * ISA_IRQ marks a line that an ACPI device named with the older of the two
+ * interrupt descriptors, IRQ() or IRQNoFlags(). The number of such a line is an
+ * ISA IRQ (0 to 15), and these only exist on x86. TRIGGERMODE and POLARITY then
+ * hold what the descriptor says, and the kernel may use other values for the
+ * line. A line from the newer Interrupt() descriptor does not have this flag.
  */
 #define INTERRUPT_ACPICONFORM_PRESENT         0x00000001U
 #define INTERRUPT_ACPICONFORM_TRIGGERMODE     0x00000002U // If set, trigger mode means level-triggered
 #define INTERRUPT_ACPICONFORM_POLARITY        0x00000004U // If set, polarity means active-low
 #define INTERRUPT_ACPICONFORM_SHAREABLE       0x00000008U
 #define INTERRUPT_ACPICONFORM_FIXED           0x00000010U
+#define INTERRUPT_ACPICONFORM_ISA_IRQ         0x00000020U // If set, Line is an ISA IRQ of x86
 
-// Low-level reservation options. Driver/group requests accept only EXCLUSIVE;
-// the allocator derives message and kernel routing flags from the resource kind.
+// Low-level reservation options. Driver/group requests accept only EXCLUSIVE
+// and ONESHOT. The allocator derives message and kernel routing flags from the
+// resource kind.
 #define INTERRUPT_SOFT      0x00000001U  // Interrupt is not triggered by a hardware line
 #define INTERRUPT_VECTOR    0x00000002U  // Interrupt can be either values set in the Vector
 #define INTERRUPT_MSI       0x00000004U  // Interrupt uses MSI to deliver
 #define INTERRUPT_EXCLUSIVE 0x00000008U  // Interrupt line can not be shared
+// One-shot line (docs/interrupt-oneshot-design.md). The kernel masks the line
+// at the interrupt controller each time it fires, before the fast handler
+// runs. When a handler answers IRQSTATUS_HANDLED the line stays masked until
+// the driver acknowledges it (DeviceInterruptAcknowledge). Only for a level
+// line of a native line controller. A one-shot reservation that also has
+// INTERRUPT_EXCLUSIVE may bind without a fast handler, and the kernel then
+// only signals the event of the reservation.
+#define INTERRUPT_ONESHOT   0x00000010U
 
 /**
  * Hardware line and optional legacy PCI pin routing. INTERRUPT_NONE denotes an

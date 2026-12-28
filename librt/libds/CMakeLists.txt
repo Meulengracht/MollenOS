@@ -45,16 +45,6 @@ set (KERNEL_INCLUDES
         ../../kernel/arch/include
 )
 
-if (${VALI_ARCH} STREQUAL "i386")
-    list (APPEND KERNEL_INCLUDES
-        ../../kernel/arch/x86/x32
-    )
-elseif (${VALI_ARCH} STREQUAL "amd64")
-    list (APPEND KERNEL_INCLUDES
-        ../../kernel/arch/x86/x64
-    )
-endif ()
-
 add_library(libdsk ${LIBDS_SRCS} support/dsk.c)
 # The kernel must not use the floating point and vector registers. This flag forbids
 # them to the compiler (see kernel/CMakeLists.txt).

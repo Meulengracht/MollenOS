@@ -38,7 +38,8 @@ typedef struct InterruptGroupRequest {
     uuid_t                ControllerID;
     // Exact/routed line for line kinds; all fields zero for messages.
     DeviceInterruptLine_t Line;
-    // Optional INTERRUPT_EXCLUSIVE; no other driver flags are accepted.
+    // Optional INTERRUPT_EXCLUSIVE and INTERRUPT_ONESHOT. No other driver
+    // flags are accepted. INTERRUPT_ONESHOT is refused for messages.
     unsigned int          Flags;
     uint32_t              Minimum;
     uint32_t              Optimal;
@@ -51,7 +52,7 @@ typedef struct InterruptGroupRequest {
  * not an individual vector or device authorization. Count vectors use indices
  * 0 through Count - 1, and Kind matches the requested resource kind. Read
  * message contents by indexed query. Keep the handle until release succeeds;
- * failed cleanup leaves it available for retry. Stop and close any provider
+ * failed cleanup leaves it available for retry. Stop and close any bus
  * attachment before releasing the group reservation.
  */
 typedef struct InterruptGroupResult {

@@ -17,6 +17,7 @@
  */
 
 #include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arch/thread.h>
 #include <arch/utils.h>
 #include <component/cpu.h>

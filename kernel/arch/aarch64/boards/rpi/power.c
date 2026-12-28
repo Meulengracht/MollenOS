@@ -40,6 +40,7 @@
  */
 #define __MODULE "POWR"
 
+#include <arch/irqstate.h>
 #include <arch/utils.h>
 #include <os/volatile.h>
 #include <arm64/memory.h>

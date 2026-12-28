@@ -29,6 +29,7 @@
 #define __VALI_ARM64_PSCI_H__
 
 #include <arch/interrupts.h>
+#include <arch/irqstate.h>
 #include <arm64/platform.h>
 #include <debug.h>
 #include <os/osdefs.h>

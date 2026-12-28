@@ -70,8 +70,14 @@ typedef enum InterruptLineSourceKind {
 
 /**
  * Read-only lookup of a fixed firmware source against the active line
- * controller. Resolution returns a kernel controller ID without reserving or
- * enabling the line.
+ * controller. Resolution returns a kernel controller ID and the flags that the line
+ * will have, without reserving or enabling the line.
+ *
+ * AcpiConform below holds the flags that firmware gives. The returned flags are the
+ * ones that the kernel uses for the line. On x86 their trigger and polarity can be
+ * others. The device manager gives the returned flags to the driver, and both name the
+ * line with them when it is reserved. The Device Tree kind has no flags, so the kernel
+ * returns 0 for it.
  *
  * Version 1: the Device Tree kind only. FirmwareController is a nonzero GIC
  * phandle, Line is the decoded SPI INTID, including the offset where its
@@ -87,7 +93,16 @@ typedef enum InterruptLineSourceKind {
  *                                  the GSIV into its line, and refuses a line
  *                                  or a trigger and polarity it can't use.
  *                                  On AArch64 the line is the GSIV and the
- *                                  flags stay as given.
+ *                                  returned flags are the given ones. On x86 a
+ *                                  MADT interrupt source override gives the
+ *                                  trigger and polarity.
+ *                                  INTERRUPT_ACPICONFORM_ISA_IRQ says that a
+ *                                  legacy descriptor (IRQ or IRQNoFlags) named
+ *                                  the line. Line is an ISA IRQ (0 to 15) then.
+ *                                  Without an override, x86 can return edge,
+ *                                  active high for it. x86 refuses the
+ *                                  flag for a higher number, and AArch64 always
+ *                                  refuses it.
  */
 typedef struct InterruptLineSourceIdentity {
     // One or two.

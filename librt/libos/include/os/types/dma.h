@@ -23,6 +23,13 @@
 
 #define DMA_MAX_RANGES 64
 
+// Maximum size, in bytes, of bounce storage for a single translated (IOMMU)
+// DMA mapping. Compared against the mapped length rounded up to whole granules
+// before storage is allocated. Equals one sixty-fourth of the 16 MiB ARM64
+// device pool so one mapping cannot exhaust the pool. Does not apply to direct
+// bounce mappings.
+#define DMA_TRANSLATED_BOUNCE_LIMIT 262144U
+
 // Which way data moves. The kernel uses it to decide which cache operations and
 // copies are needed.
 enum DMADirection {

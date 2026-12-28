@@ -39,7 +39,7 @@ segment .text
 %define REGISTER_EIP      56
 %define REGISTER_CS       60 ; Not saved
 %define REGISTER_EFLAGS   64 ; Not saved
-%define REGISTER_USERESP  68 ; Not saved
+%define REGISTER_USERESP  68
 %define REGISTER_USERSS   72 ; Not saved
 
 ;Functions in this asm
@@ -62,9 +62,11 @@ _GetContext:
     mov dx, fs
     mov [eax + REGISTER_FS], edx
     
-    ; store eip/esp/eflags
+    ; store eip/esp/eflags. No stack switch happens here, so both stack pointers are the
+    ; one of the caller. The debugger of processd reads the user stack pointer
     lea ecx, [esp + 4]
     mov [eax + REGISTER_ESP], ecx
+    mov [eax + REGISTER_USERESP], ecx
     mov ecx, [esp]
     mov [eax + REGISTER_EIP], ecx
     pushfd
@@ -75,7 +77,6 @@ _GetContext:
     mov dword [eax + REGISTER_IRQ], 0
     mov dword [eax + REGISTER_ERR], 0
     mov dword [eax + REGISTER_CS], 0
-    mov dword [eax + REGISTER_USERESP], 0
     mov dword [eax + REGISTER_USERSS], 0
 
 	xor eax, eax

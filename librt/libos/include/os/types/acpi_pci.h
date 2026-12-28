@@ -34,7 +34,9 @@
 enum AcpiPciQueryType {
     AcpiPciQueryRoot,
     AcpiPciQueryWindow,
-    AcpiPciQueryInterrupt
+    AcpiPciQueryInterrupt,
+    AcpiPciQueryMotherboard,
+    AcpiPciQueryNode
 };
 
 // Set in AcpiPciDma.Flags when devices can address memory directly (the address
@@ -68,6 +70,9 @@ typedef struct AcpiPciDma {
  * @brief Describes one PCI root: its id, bus range, number of CPU windows and
  * DMA rules.
  *
+ * WindowCount is the number of entries that AcpiPciQueryWindow answers. It
+ * counts the usable windows and the ranges that were left out.
+ *
  * DmaStatus holds an oserr_t value. It is kept apart from the result of the
  * root query, so a root with broken DMA information can still be used for
  * configuration and interrupts. Only use Dma when DmaStatus is OS_EOK and
@@ -96,12 +101,23 @@ struct AcpiPciAddress {
  *   information for a root could not be read, the error is stored in
  *   Root.DmaStatus and the query itself still succeeds.
  * AcpiPciQueryWindow: RootId selects the root, and Index selects the window.
+ *   The usable windows come first. After them come the ranges that firmware
+ *   named but that can't be used as windows, marked with PCI_WINDOW_LEFT_OUT.
  * AcpiPciQueryInterrupt: RootId selects the root, and Bridges holds the path of
  *   bridges from the root down to the bus of the device. This is how we find the
  *   bus in the ACPI namespace. The _PRT of that bus is then searched for an
  *   entry matching Address and Pin. Pin must be 1 to 4. Only that one bus is
  *   searched, so if there is no match, it is up to the caller to swizzle the
  *   pin and query again for the parent bridge.
+ * AcpiPciQueryMotherboard: Index selects a range that the motherboard uses,
+ *   starting from 0 (the devices PNP0C01 and PNP0C02). No PCI address may be
+ *   placed there. The ranges belong to no root, so RootId must be 0. The answer
+ *   is in Window. Space tells ports from memory, and BusBase and PhysicalBase
+ *   both hold the address that the CPU uses.
+ * AcpiPciQueryNode: RootId, Bridges and Address select a function as they do for
+ *   AcpiPciQueryInterrupt, and Pin must be 0. The answer is the ACPI node of the
+ *   function, in Node: the device below the node of its bus whose _ADR names the
+ *   function and that _STA does not hide.
  */
 struct AcpiPciQuery {
     uint32_t              Type;
@@ -119,10 +135,22 @@ struct AcpiPciInterrupt {
     uint32_t Conform;
 };
 
+/**
+ * @brief The ACPI node of a PCI function. Handle is the ACPICA handle of the
+ * device, which only the AML thread may use. Path is its namespace path with
+ * padded segments, such as \_SB_.PCI0.I2C1. It stays valid as long as deviced
+ * runs.
+ */
+struct AcpiPciNode {
+    void*       Handle;
+    const char* Path;
+};
+
 union AcpiPciResult {
     struct AcpiPciRoot      Root;
     struct PciAddressWindow Window;
     struct AcpiPciInterrupt Interrupt;
+    struct AcpiPciNode      Node;
 };
 
 #endif //!__OS_TYPES_ACPI_PCI_H__
