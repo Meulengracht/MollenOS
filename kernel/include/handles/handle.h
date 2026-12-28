@@ -21,6 +21,7 @@
 #ifndef __HANDLES_HANDLE_H__
 #define __HANDLES_HANDLE_H__
 
+#include <debug.h>
 #include <os/osdefs.h>
 #include <handles/types.h>
 
@@ -60,6 +61,49 @@ CreateHandle(
 KERNELAPI oserr_t KERNELABI
 DestroyHandle(
     _In_ uuid_t handleId);
+
+/**
+ * @brief Drops a handle reference and logs unexpected failures.
+ *
+ * OS_EINCOMPLETE is expected when other references keep the handle alive.
+ *
+ * @param handle Handle to release in the current security context.
+ * @param caller Function or module label written to the error log on failure.
+ */
+static inline void
+DestroyHandleChecked(
+    _In_ uuid_t      handle,
+    _In_ const char* caller)
+{
+    oserr_t status = DestroyHandle(handle);
+
+    if (status != OS_EOK && status != OS_EINCOMPLETE) {
+        ERROR("%s: DestroyHandle %u failed: %u", caller, handle, status);
+    }
+    (void)caller;
+}
+
+/**
+ * @brief Drops a handle reference for an unpublished object and logs unexpected failures.
+ *
+ * Accepts OS_ENOENT in addition to OS_EOK and OS_EINCOMPLETE because another
+ * thread may already have closed an unpublished handle.
+ *
+ * @param handle Handle to release in the current security context.
+ * @param caller Function or module label written to the error log on failure.
+ */
+static inline void
+DestroyHandleUnpublishedChecked(
+    _In_ uuid_t      handle,
+    _In_ const char* caller)
+{
+    oserr_t status = DestroyHandle(handle);
+
+    if (status != OS_EOK && status != OS_EINCOMPLETE && status != OS_ENOENT) {
+        ERROR("%s: DestroyHandle %u failed: %u", caller, handle, status);
+    }
+    (void)caller;
+}
 
 /**
  * @brief Check the resource type and add a reference in the caller's grant table.

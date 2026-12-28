@@ -38,6 +38,37 @@
 #define MAX_SUPPORTED_INTERRUPTS        256
 
 #define X86_CPU_FLAG_INVARIANT_TSC 0x1
+#define X86_CPU_FLAG_SMEP          0x2 // The boot core has turned SMEP on (CpuSmepInitialize)
+
+/**
+ * @brief The instructions that save and load the floating point and vector registers.
+ * FXSAVE covers the x87 and SSE registers. XSAVE covers a chosen set of register
+ * groups, and AVX can be one of them.
+ */
+enum X86StateSaveMethod {
+    X86_STATE_SAVE_FXSAVE,
+    X86_STATE_SAVE_XSAVE
+};
+
+// The register groups. The values are the bits of XCR0, the control register that
+// says which groups XSAVE handles.
+#define X86_STATE_GROUP_X87 0x1
+#define X86_STATE_GROUP_SSE 0x2
+#define X86_STATE_GROUP_AVX 0x4 // The upper halves of the YMM registers
+
+/**
+ * @brief Describes how the registers of a thread are saved. The boot core writes it
+ * once in X86ExtendedStateInitialize, before any thread exists. All cores use it.
+ * Method   - The instructions used by the thread switch.
+ * Groups   - The register groups that are on, as X86_STATE_GROUP_* bits.
+ * AreaSize - The bytes that Method writes into a save area. Each thread has an area of
+ *            this size.
+ */
+typedef struct X86ExtendedState {
+    enum X86StateSaveMethod Method;
+    uint32_t                Groups;
+    uint32_t                AreaSize;
+} X86ExtendedState_t;
 
 typedef struct PlatformCpuBlock {
     uint32_t MaxLevel;
@@ -47,10 +78,15 @@ typedef struct PlatformCpuBlock {
     uint32_t Flags;
 
     uint32_t CacheLineSize;
+
+    X86ExtendedState_t ExtendedState;
 } PlatformCpuBlock_t;
 
 typedef struct PlatformCpuCoreBlock {
-    void* Tss;
+    void*     Tss;
+    // The kernel address where ArchMmuZeroFrame maps a page while it zeroes it. 0 until
+    // X86ZeroingPageCreate has run for the core.
+    uintptr_t ZeroingPage;
 } PlatformCpuCoreBlock_t;
 
 typedef struct PlatformThreadBlock {
@@ -134,19 +170,20 @@ typedef struct PlatformMemoryBlock {
 #define MEMORY_MASK_32BIT 0xFFFFFFFF         // Below 4gb for 32 bit drivers
 #define MEMORY_MASK_64BIT 0xFFFFFFFFFFFFFFFF // 64 bit
 
-// Task priorities go from (0x0 => 0x60)
-// Software interrupt vectors (0x60 => 0x90)
+// Task priorities stay below 0x60, so no vector here is held back by a thread.
+// Fixed software interrupt vectors (0x60 to 0x63). 0x64 to 0x7F are not used.
 // Syscall does not set the priority register
 #define INTERRUPT_SYSCALL       0x60
-#define INTERRUPT_LAPIC         0x61
+#define INTERRUPT_SCHEDULER     0x61
 #define INTERRUPT_LVTERROR      0x62
 #define INTERRUPT_SPURIOUS      0x63
 
-// Hardware interrupt vectors (0x80 - 0xE0)
+// Hardware interrupt vectors (0x80 to 0xDF), one for each line from line 0 up.
+// The lines of the PIC use the same ones as the pins of an I/O APIC.
 #define INTERRUPT_PHYSICAL_BASE 0x80
 #define INTERRUPT_PHYSICAL_END  0xE0
 
-// High priority software interrupts
+// Software interrupts without a fixed vector, and messages (0xE0 to 0xEF)
 #define INTERRUPT_SOFTWARE_BASE 0xE0
 #define INTERRUPT_SOFTWARE_END  0xF0
 

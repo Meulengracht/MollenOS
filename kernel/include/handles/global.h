@@ -21,6 +21,7 @@
 #ifndef __HANDLES_GLOBAL_H__
 #define __HANDLES_GLOBAL_H__
 
+#include <debug.h>
 #include <os/osdefs.h>
 #include <handles/types.h>
 
@@ -35,9 +36,9 @@
  */
 KERNELAPI uuid_t KERNELABI
 CreateGlobalHandle(
-    _In_ HandleType_t       handleType,
-    _In_ HandleDestructorFn cleanup,
-    _In_ void*              resource);
+    _In_     HandleType_t       handleType,
+    _In_Opt_ HandleDestructorFn cleanup,
+    _In_     void*              resource);
 
 /**
  * @brief Add an independent kernel reference without checking process grants.
@@ -47,21 +48,21 @@ CreateGlobalHandle(
  * CPU sessions and DMA access resources cannot have independent references.
  * @param handleId Handle to reference.
  * @param handleType Required resource type.
- * @param resourceOut Receives the resource on success; NULL is allowed.
+ * @param resourceOut Receives the resource on success. May be NULL.
  * @return OS_EOK, or a missing-handle, type, permission or overflow error.
  */
 KERNELAPI oserr_t KERNELABI
 AcquireGlobalHandle(
-    _In_  uuid_t       handleId,
-    _In_  HandleType_t handleType,
-    _Out_ void**       resourceOut);
+    _In_      uuid_t       handleId,
+    _In_      HandleType_t handleType,
+    _Out_Opt_ void**       resourceOut);
 
 /**
  * @brief Look up a kernel-managed resource without checking the current grant table.
  * Use when resolving the current security context itself, or when the kernel
  * already holds a reference to the resource. The caller must keep that reference
  * valid while using the returned pointer. No reference is added by this call.
- * Never use this to authorize a handle supplied by userspace; use the grant-checked
+ * Never use this to authorize a handle supplied by userspace. Use the grant-checked
  * lookup or acquire functions at syscall boundaries.
  * @param ID Kernel-managed handle whose lifetime is already protected.
  * @param type Required resource type.
@@ -92,7 +93,7 @@ AcquireHandleReference(
 /**
  * @brief Drop an independent kernel reference from any context, including janitor.
  * Process grant references are not modified. Final cleanup is deferred to the
- * janitor. Each successful creation or acquisition must be released once.
+ * janitor. Release each reference created or added by these calls once.
  * @param handleId Handle from CreateGlobalHandle, AcquireGlobalHandle or
  * AcquireHandleReference.
  * @return OS_EOK when destruction is queued, or OS_EINCOMPLETE while references
@@ -102,6 +103,27 @@ AcquireHandleReference(
 KERNELAPI oserr_t KERNELABI
 ReleaseGlobalHandle(
     _In_ uuid_t handleId);
+
+/**
+ * @brief Drops a global handle reference and logs unexpected failures.
+ * OS_EINCOMPLETE is expected when other references still keep the handle alive.
+ *
+ * @param handle Handle from CreateGlobalHandle, AcquireGlobalHandle or
+ *               AcquireHandleReference.
+ * @param caller Function or module label written to the error log on failure.
+ */
+static inline void
+ReleaseGlobalHandleChecked(
+    _In_ uuid_t      handle,
+    _In_ const char* caller)
+{
+    oserr_t status = ReleaseGlobalHandle(handle);
+
+    if (status != OS_EOK && status != OS_EINCOMPLETE) {
+        ERROR("%s: ReleaseGlobalHandle %u failed: %u", caller, handle, status);
+    }
+    (void)caller;
+}
 
 DECL_STRUCT(MSContextSecurity);
 
@@ -128,11 +150,11 @@ DECL_STRUCT(MSContextSecurity);
  */
 KERNELAPI uuid_t KERNELABI
 CreateHandleInContext(
-    _In_ HandleType_t         handleType,
-    _In_ HandleDestructorFn   grantCleanup,
-    _In_ HandleDestructorFn   globalCleanup,
-    _In_ void*                resource,
-    _In_ MSContextSecurity_t* securityContext);
+    _In_     HandleType_t         handleType,
+    _In_Opt_ HandleDestructorFn   grantCleanup,
+    _In_Opt_ HandleDestructorFn   globalCleanup,
+    _In_     void*                resource,
+    _In_Opt_ MSContextSecurity_t* securityContext);
 
 /**
  * @brief Drops a reference to a handle from the grant table of the given group,
@@ -149,8 +171,32 @@ CreateHandleInContext(
  */
 KERNELAPI oserr_t KERNELABI
 DestroyHandleInContext(
-    _In_ MSContextSecurity_t* securityContext,
-    _In_ uuid_t               handleId);
+    _In_Opt_ MSContextSecurity_t* securityContext,
+    _In_     uuid_t               handleId);
+
+/**
+ * @brief Drops a handle reference in a security context and logs unexpected failures.
+ *
+ * Accepts OS_EOK, OS_EINCOMPLETE, and OS_ENOENT because another thread may
+ * already have closed an unpublished handle.
+ *
+ * @param securityContext Security context holding the reference, or NULL for a kernel reference.
+ * @param handle          Handle ID to release.
+ * @param caller          Function or module label written to the error log on failure.
+ */
+static inline void
+DestroyHandleInContextChecked(
+    _In_Opt_ MSContextSecurity_t* securityContext,
+    _In_     uuid_t               handle,
+    _In_     const char*          caller)
+{
+    oserr_t status = DestroyHandleInContext(securityContext, handle);
+
+    if (status != OS_EOK && status != OS_EINCOMPLETE && status != OS_ENOENT) {
+        ERROR("%s: DestroyHandleInContext %u failed: %u", caller, handle, status);
+    }
+    (void)caller;
+}
 
 /**
  * @brief Checks that the given group has a grant for a handle, and if so adds a
@@ -167,11 +213,11 @@ DestroyHandleInContext(
  * @param resourceOut Receives the resource on success. May be NULL.
  * @return OS_EOK, or a grant, type or reference-count error.
  */
-oserr_t
+KERNELAPI oserr_t KERNELABI
 AcquireHandleReferenceInContext(
-    _In_ MSContextSecurity_t* context,
-    _In_ uuid_t handleId,
-    _In_ HandleType_t handleType,
-    _Out_ void** resourceOut);
+    _In_Opt_  MSContextSecurity_t* context,
+    _In_      uuid_t               handleId,
+    _In_      HandleType_t         handleType,
+    _Out_Opt_ void**               resourceOut);
 
 #endif //! __HANDLES_GLOBAL_H__

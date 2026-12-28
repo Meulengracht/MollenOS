@@ -58,12 +58,41 @@ typedef enum SystemCpuFunctionType {
     CpuFunctionCount
 } SystemCpuFunctionType_t;
 
+// Where the memory of a TxuMessage_t lives. This decides what the target core
+// does with the message after it has run the callback.
+typedef enum TxuMessageStorage {
+    // Taken from the fixed pool. The target core gives it back to the pool.
+    TxuMessageStoragePool,
+
+    // Part of a structure of the sender. The target core never puts it in the
+    // pool, and never touches it once the callback has started.
+    TxuMessageStorageCaller
+} TxuMessageStorage_t;
+
+// A callback request that waits in the queue of a core.
 typedef struct TxuMessage {
-    element_t     Header;
-    _Atomic(int)  Delivered;
-    TxuFunction_t Handler;
-    void*         Argument;
+    element_t           Header;
+    TxuMessageStorage_t Storage;
+    _Atomic(int)        Delivered;
+    TxuFunction_t       Handler;
+    void*               Argument;
 } TxuMessage_t;
+
+/**
+ * @brief Counts the walks of the interrupt table on one core.
+ *
+ * A walk is one run through the handlers of an interrupt. Only the core itself
+ * writes the two counters, and any core may read them. All accesses use the
+ * sequentially consistent atomics, as kernel/interrupts/core/internal.h explains.
+ */
+typedef struct CpuInterruptWalks {
+    // Walks in progress. More than one when a handler of a walk dispatches
+    // another interrupt.
+    _Atomic(unsigned int) Depth;
+
+    // How often Depth went back to zero. It may wrap.
+    _Atomic(unsigned int) Finished;
+} CpuInterruptWalks_t;
 
 typedef struct SystemCpu {
     char               Vendor[16];     // zero terminated string
@@ -143,8 +172,13 @@ StartApplicationCore(
  * the callback is done. Delivered is set before the handler runs, so waiting for
  * it does not guarantee that the callback has finished.
  *
- * The message is queued before the interrupt is sent. A delivery error leaves it
- * queued. Callbacks that release references must still do so if they run later.
+ * The message comes from a small pool of fixed size. When the pool is empty the
+ * call fails with OS_EBUFFER, and nothing has been queued. Function will not run,
+ * so the caller must release what the callback would have released.
+ *
+ * The message is queued before the interrupt is sent. Any other error is a delivery
+ * error, which leaves the message queued. Callbacks that release references must
+ * still do so if they run later.
  *
  * @param CoreId Registered destination core.
  * @param Type Interrupt and queue to use. CpuFunctionCustom executes Function.
@@ -152,7 +186,8 @@ StartApplicationCore(
  * @param Argument Value passed to Function without copying pointed-to data.
  * @param Asynchronous Nonzero to return after sending. Zero waits for the core
  *                     to take the message, with a bounded wait that logs a timeout.
- * @return The interrupt delivery status. A wait timeout does not change that status.
+ * @return OS_EBUFFER when no message was free, else the interrupt delivery status.
+ *         A wait timeout does not change that status.
  */
 KERNELAPI oserr_t KERNELABI
 TxuMessageSend(
@@ -161,6 +196,42 @@ TxuMessageSend(
         _In_ TxuFunction_t           Function,
         _In_ void*                   Argument,
         _In_ int                     Asynchronous);
+
+/**
+ * @brief Allocates the TXU message pool and registers the halt and function
+ * execution software interrupts.
+ *
+ * Call once during interrupt initialization, after the interrupt table is
+ * constructed.
+ */
+KERNELAPI void KERNELABI
+InitializeInterruptHandlers(void);
+
+/**
+ * @brief Queues a callback request in a message that the caller stores, and sends
+ * an interrupt to a registered core. Takes nothing from the message pool.
+ *
+ * Use this when many requests can be on their way at once, such as thread wakes,
+ * or when the request must not fail for lack of a message, such as signals.
+ * The message must stay allocated, and must not be sent again, until Function
+ * has started on the target core. From then on it can be sent again, even
+ * before Function returns. Returns without waiting for the target core.
+ *
+ * The message is queued before the interrupt is sent. A delivery error leaves it
+ * queued, and Function runs when the core takes its next function interrupt.
+ *
+ * @param coreId Registered destination core.
+ * @param message Message to fill in and queue. It needs no setup by the caller.
+ * @param function Callback to invoke on the destination core. Must not be NULL.
+ * @param argument Value passed to function without copying pointed-to data.
+ * @return The interrupt delivery status.
+ */
+KERNELAPI oserr_t KERNELABI
+TxuMessageSendStored(
+        _In_ uuid_t        coreId,
+        _In_ TxuMessage_t* message,
+        _In_ TxuFunction_t function,
+        _In_ void*         argument);
 
 /**
  * @brief Sends the same callback request to running cores in the current domain.
@@ -233,34 +304,52 @@ CpuCoreCurrent(void);
  * @brief Records an interrupt entry and finishes any thread awaiting stack cleanup.
  *
  * Call on a registered core with interrupts disabled, before running its handler.
- * The outer interrupt saves the register context and previous priority. A nested
- * interrupt only increases the nesting count, since it may still be using the
- * stack of the outgoing thread.
+ * The outer interrupt saves the register context. A nested interrupt only
+ * increases the nesting count, since it may still be using the stack of the
+ * outgoing thread.
  *
  * At the next outer entry, the preceding interrupt has returned on the selected
  * thread's stack. PendingFinish is cleared before ThreadingFinish is called, so
  * that thread is finished once. Nested interrupts are enabled afterwards when
  * configured. Pair every entry with CpuCoreExitInterrupt.
  *
+ * Interrupt priorities are not handled here. An architecture that has them
+ * raises and restores its priority around the shared code (see
+ * CpuCoreSetPriority).
+ *
  * @param InterruptContext Registers saved at interrupt entry.
- * @param InterruptPriority Priority to restore when this interrupt returns.
  */
 KERNELAPI void KERNELABI
 CpuCoreEnterInterrupt(
-    _In_ Context_t* InterruptContext,
-    _In_ int        InterruptPriority);
+    _In_ Context_t* InterruptContext);
 
 /**
- * @brief Records a terminating thread to finish at the next outer interrupt entry.
+ * @brief Runs one step of the idle loop: finishes an ended thread, then halts.
+ *
+ * Call in a loop from the core's idle thread, outside an interrupt. A core
+ * without a runnable thread or a sleep deadline has no timer set, so its next
+ * interrupt can be far away. A thread that ended just before (see
+ * CpuCoreDeferFinish) is therefore finished here, before the core halts.
+ * Interrupts are off from that check to the halt, so no thread can end in
+ * between. Returns with interrupts enabled after the interrupt that ended the
+ * halt has been handled.
+ */
+KERNELAPI void KERNELABI
+CpuCoreIdleStep(void);
+
+/**
+ * @brief Records a terminating thread to finish once its kernel stack is unused.
  *
  * Call from ThreadingAdvance on the current core with interrupts disabled, after
- * selecting the next thread. The outgoing thread must be TERMINATING and removed
- * from scheduling. Its kernel stack is still used by the current interrupt return,
- * so releasing the scheduler reference here could allow that stack to be freed.
+ * selecting the next thread. The outgoing thread must be TERMINATING or STOPPED,
+ * and removed from scheduling. Its kernel stack is still used by the current
+ * interrupt return, so releasing the scheduler reference here could allow that
+ * stack to be freed.
  *
  * Only one thread can wait in PendingFinish. The slot must be empty on entry.
- * CpuCoreEnterInterrupt clears it and calls ThreadingFinish once the old stack is
- * unused. This call adds no reference.
+ * The next outer CpuCoreEnterInterrupt clears it and calls ThreadingFinish. If
+ * the core goes idle first, CpuCoreIdleStep does so before it halts. The old
+ * stack is unused in both places. This call adds no reference.
  *
  * @param core The calling core.
  * @param threadHandle Outgoing thread ID. The core becomes responsible for passing
@@ -275,17 +364,16 @@ CpuCoreDeferFinish(
  * @brief Leaves an interrupt and selects the register context to restore.
  *
  * Must match an earlier CpuCoreEnterInterrupt on this core. A nested return uses
- * its supplied context and priority. The outer return uses the core's saved
- * context, which the scheduler may have changed to run another thread.
+ * its supplied context. The outer return uses the core's saved context, which
+ * the scheduler may have changed to run another thread. Returns with interrupts
+ * disabled.
  *
  * @param InterruptContext Registers saved for this interrupt.
- * @param InterruptPriority Priority saved before this interrupt.
  * @return Context for the architecture code to restore during interrupt return.
  */
 KERNELAPI Context_t* KERNELABI
 CpuCoreExitInterrupt(
-    _In_ Context_t* InterruptContext,
-    _In_ int        InterruptPriority);
+    _In_ Context_t* InterruptContext);
 
 /**
  * @brief Removes the next custom callback message from a core's queue.
@@ -365,6 +453,19 @@ CpuCoreNext(
         _In_ SystemCpuCore_t* cpuCore);
 
 /**
+ * @brief Reads the interrupt walk counters stored inside a core record.
+ *
+ * Both counters are zero from the registration of the core until its first
+ * interrupt.
+ *
+ * @param cpuCore Core to inspect, or NULL.
+ * @return Pointer to its counters, or NULL. The core record contains the storage.
+ */
+KERNELAPI CpuInterruptWalks_t* KERNELABI
+CpuCoreInterruptWalks(
+        _In_ SystemCpuCore_t* cpuCore);
+
+/**
  * @brief Reads the architecture-specific data stored inside a core record.
  *
  * @param cpuCore Core to inspect, or NULL.
@@ -375,9 +476,14 @@ CpuCorePlatformBlock(
         _In_ SystemCpuCore_t* cpuCore);
 
 /**
- * @brief Stores the priority to apply when leaving the outer interrupt.
+ * @brief Stores the interrupt priority that the core's current thread runs at.
  *
- * This updates the core record. It does not immediately change interrupt hardware.
+ * CpuCoreSetCurrentThread sets it when the scheduler selects a thread. This only
+ * updates the core record and never changes interrupt hardware. The architecture
+ * may apply the value when it leaves the outer interrupt. x86 also stores the
+ * priority of the interrupted thread here at the outer entry, and writes the
+ * value to the task priority register of the local APIC at the outer exit
+ * (X86InterruptHandle). AArch64 does not use it.
  *
  * @param cpuCore Core to update. NULL does nothing.
  * @param priority Priority value to store.
@@ -388,7 +494,7 @@ CpuCoreSetPriority(
         _In_ int              priority);
 
 /**
- * @brief Reads the priority stored for interrupt return.
+ * @brief Reads the interrupt priority stored by CpuCoreSetPriority.
  *
  * @param cpuCore Core to inspect, or NULL.
  * @return The stored priority, or zero for NULL.

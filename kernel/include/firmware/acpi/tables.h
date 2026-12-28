@@ -160,4 +160,46 @@ AcpiTableCheckRootPointer(
     _In_ const void* candidate,
     _In_ size_t      readable);
 
+/**
+ * @brief Reads the polarity bit from MADT interrupt flags.
+ *
+ * When the flags specify bus conformance, the FADT SCI interrupt uses active
+ * low and other lines use active high.
+ *
+ * @param intiFlags MADT IntiFlags field.
+ * @param source    Interrupt line number used for bus-conformance checks.
+ * @return 1 for active low, or 0 for active high.
+ */
+KERNELAPI int KERNELABI
+AcpiGetPolarityMode(
+    _In_ uint16_t intiFlags,
+    _In_ int      source);
+
+/**
+ * @brief Reads the trigger mode bit from MADT interrupt flags.
+ *
+ * When the flags specify bus conformance, the FADT SCI interrupt uses level
+ * triggering and other lines use edge triggering.
+ *
+ * @param intiFlags MADT IntiFlags field.
+ * @param source    Interrupt line number used for bus-conformance checks.
+ * @return 1 for level-triggered, or 0 for edge-triggered.
+ */
+KERNELAPI int KERNELABI
+AcpiGetTriggerMode(
+    _In_ uint16_t intiFlags,
+    _In_ int      source);
+
+/**
+ * @brief Converts MADT interrupt flags to INTERRUPT_ACPICONFORM_* flags.
+ *
+ * @param intiFlags MADT IntiFlags field.
+ * @param source    Interrupt line number used for bus-conformance checks.
+ * @return Combined polarity and trigger mode flags.
+ */
+KERNELAPI unsigned int KERNELABI
+ConvertAcpiFlagsToConformFlags(
+    _In_ uint16_t intiFlags,
+    _In_ int      source);
+
 #endif //!__VALI_ACPI_TABLES_H__

@@ -41,11 +41,14 @@ typedef struct InterruptDescriptor {
     void*                    Context;
 
     // The platform may replace Line with the line number used by the hardware.
+    // For a software interrupt (INTERRUPT_SOFT) Line is a table index, or
+    // INTERRUPT_NONE to get any free one.
     unsigned int AcpiConform;
     int          Line;
     int          Pin;
 
-    // Candidate lines for kernel devices such as HPET. INTERRUPT_NONE ends the list.
+    // Candidate lines (INTERRUPT_VECTOR) for kernel devices such as HPET. The
+    // kernel picks one and writes it to Line. INTERRUPT_NONE ends the list.
     int Vectors[INTERRUPT_MAXVECTORS];
 
     // Standalone MSI callers receive the same encoding as message groups.
@@ -53,16 +56,36 @@ typedef struct InterruptDescriptor {
     uintptr_t MsiValue;
 } InterruptDescriptor_t;
 
-// Represents the resources and routing details for one interrupt controller.
+// Routing and controller state for one reserved interrupt source.
 typedef struct InterruptControllerResource {
+    // Line or message controller responsible for this source. NULL for a
+    // software interrupt (INTERRUPT_SOFT), which only CPUs raise. It has no
+    // hardware to enable, mask or release, and it can be reserved before any
+    // controller exists.
     struct SystemInterruptController* Controller;
+    // A number that a message controller stores for its own calls. The interrupt
+    // core never reads it. The MSI block of the Raspberry Pi 4 stores the ordinal
+    // of the message, and the GICv3 ITS the EventID, which is the same number. The
+    // MIP of the Raspberry Pi 5 stores the number that the device writes. Line
+    // controllers and the message controller of x86 leave it at 0.
     uintptr_t                         Token;
+    // Index in the kernel's sparse interrupt dispatch table.
     uuid_t                            TableIndex;
+    // INTERRUPT_* reservation flags copied when the source was reserved.
     unsigned int                      Flags;
+    // Trigger, polarity, and sharing flags (INTERRUPT_ACPICONFORM_*).
     unsigned int                      AcpiConform;
+    // System interrupt line number, or INTERRUPT_NONE for pure message vectors.
+    // For a line this is the result of ArchInterruptTranslateLine, so on x86 a
+    // MADT interrupt source override has been applied to it already. For a
+    // software interrupt this is its table index.
     int                               Line;
+    // The same line counted from the first line of its controller, such as the
+    // pin of an I/O APIC. INTERRUPT_NONE for a message or a software interrupt.
+    int                               ControllerLine;
+    // PCI INTx pin offset when routed through a PCI interrupt link, or INTERRUPT_NONE.
     int                               Pin;
-    int                               Source;
+    // Target doorbell address and data value written by a message interrupt.
     InterruptMessage_t                Message;
 } InterruptControllerResource_t;
 
