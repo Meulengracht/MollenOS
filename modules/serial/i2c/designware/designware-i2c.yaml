@@ -1,0 +1,20 @@
+# Standard configuration file for drivers in the OS
+driver:
+  # Access the registers, and install the handler of the interrupt.
+  capabilities:
+    - deviceio-access
+    - interrupt-control
+
+  # Devices are matched by vendor and device ID only, so the class is zero.
+  type:
+    - class: 0
+    - subclass: 0
+
+  # The four I2C controllers of the Intel Cannon Lake PCH-H. An ID is added with the machine
+  # that tests it. Another chipset may have another source clock (timing.c).
+  vendors:
+    - 0x8086:
+      - 0xa368
+      - 0xa369
+      - 0xa36a
+      - 0xa36b
