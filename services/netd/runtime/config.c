@@ -24,7 +24,6 @@
 #include <string.h>
 
 // Records of the bridge for received buffers and for frames on their way out.
-// Both must be powers of two.
 #define __BRIDGE_RX_RECORDS 128
 #define __BRIDGE_TX_RECORDS 256
 // The adapter source reads no driver message without room for all of its frames and

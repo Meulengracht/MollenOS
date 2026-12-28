@@ -38,10 +38,12 @@
  *
  * The calls for an adapter run one at a time. In netd the stack worker makes most
  * of them, when it reads a driver message, sends or returns a packet, or visits a
- * port at the end of a pass. All of them are made with the registry lock held. On each turn, the scheduler (NetAdapterNextRequest) returns at most
- * one request to send. Control requests wait for a matching NetAdapterReply_t. Unsolicited updates from the
- * driver, such as batch admissions, acknowledgements, and packet completions,
- * arrive as NetAdapterEvent_t values.
+ * port at the end of a pass. The others come from the thread that starts the
+ * runtime, before the worker exists. On each turn, the scheduler
+ * (NetAdapterNextRequest) returns at most one request to send. Control requests
+ * wait for a matching NetAdapterReply_t. Unsolicited updates from the driver, such
+ * as batch admissions, acknowledgements, and packet completions, arrive as
+ * NetAdapterEvent_t values.
  *
  * When a request times out, the exact same request or batch is sent again with
  * its original ID. That way the driver can spot duplicates instead of running
@@ -252,9 +254,9 @@ typedef struct NetAdapterRxPacket {
  * @brief Return a packet accepted from ReceivePacket back to the adapter.
  *
  * Call this from the adapter's worker context, never from inside a receive
- * callback. To decline a packet, return false from ReceivePacket instead. Code
- * running outside the worker should call NetworkAdapterRegistryRxRelease, which
- * takes the registry lock first.
+ * callback. To decline a packet, return false from ReceivePacket instead. The
+ * stack calls NetworkAdapterRegistryRxRelease, which finds the adapter and has the
+ * buffer posted again at the end of the pass.
  *
  * @param adapter Adapter that produced the packet.
  * @param packet Accepted packet handle. Cleared on success.
@@ -284,9 +286,8 @@ typedef struct NetAdapterStatus {
 /**
  * @brief Event callbacks, invoked synchronously from inside the NetAdapter*
  * call that caused the event, on the thread of its caller. Most events come
- * from the transport poll, which runs on the stack worker, but NetAdapterStart and
- * NetAdapterDriverEnded report on the thread that calls them. The registry
- * holds its lock around every such call (see docs/threading.md).
+ * from the driver messages that the stack worker reads. NetAdapterStart and
+ * NetAdapterDriverEnded report too. docs/threading.md lists the callers.
  *
  * Callbacks must never block or call back into this API.
  *

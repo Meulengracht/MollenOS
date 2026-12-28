@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * The worker loop of the runtime: the clock, the wait for work and the
- * latency reports.
+ * The worker loop of the runtime: the clock, the wait for work, the latency
+ * reports and the close of the ports at the end.
  *
  * Each round of the loop runs one pass of the stack. The pass also reads the
  * messages of the drivers (adapters.c). After the pass the round sends the requests
@@ -26,7 +26,7 @@
  * client of each port, so a driver message ends the sleep too. The reset event
  * stays set until the worker reads it, so a wake-up sent just before the worker
  * starts to wait is not lost. Several wake-ups before one read count as one.
- * Callers wake the worker every time they add work and never skip it because the
+ * Other threads wake the worker every time they add work and never skip it because the
  * worker seems awake. That keeps the wait simple: there is no case where a
  * skipped wake-up could leave work behind. docs/threading.md lists who wakes the
  * worker.
@@ -38,11 +38,24 @@
 #include <ddk/utils.h>
 #include <io.h>
 #include <ioset.h>
+#include <stdio.h>
 #include <time.h>
 
 // A signal that fails to reach the worker is found by this bounded wait. It is
 // a recovery interval only and is never used to time protocol work.
 #define __RECOVERY_WAIT_NANOSECONDS 100000000ULL
+
+// How long the worker waits for the ports after it has asked them to close. The limit
+// lets it leave in every case. A driver that does not answer is asked three times, one
+// second apart, and its session is quarantined after three seconds
+// (NET_ADAPTER_RETRY_LIMIT_DEFAULT). One more second leaves room for a busy machine.
+// One call of NetworkRuntimeStop waits longer than this.
+#ifndef __CLOSE_TIMEOUT_NANOSECONDS
+#define __CLOSE_TIMEOUT_NANOSECONDS 4000000000ULL
+#endif
+
+// The longest text for one port in the log line of __LogOpenPorts.
+#define __PORT_TEXT_SIZE (sizeof(" 4294967295/4294967295") - 1)
 
 // The most events one wait can report: the wake event, and the client of each
 // port.
@@ -148,54 +161,32 @@ __Wait(
  * Reports.
  */
 
-// Reports wake-up failures at most once per second.
-static void
-__ReportWakeFailures(
-    _In_    NetworkRuntime_t* runtime,
-    _In_    uint64_t          now,
-    _InOut_ uint64_t*         lastReport,
-    _InOut_ uint64_t*         lastCount)
-{
-    NetBridgeStats_t stats;
-
-    if (now - *lastReport < NSEC_PER_SEC) {
-        return;
-    }
-    *lastReport = now;
-    NetBridgeGetStats(NetCoreGetBridge(runtime->Core), &stats);
-    if (stats.WakeFailures != *lastCount) {
-        WARNING("NET-RUNTIME: %llu wake-ups of the stack worker failed so far",
-                (unsigned long long)stats.WakeFailures);
-        *lastCount = stats.WakeFailures;
-    }
-}
-
 // Reports the latency of the worker when it got worse. latency.h says what
 // counts as worse, and limits the reports to one per second. The numbers belong
-// together: a long lock wait in one work item is what delays the timers and the
-// other interfaces behind it. The report is written between two passes, so the
-// time it takes is not part of any measured pass.
+// together: a long pass, or a long end of a pass, is what delays the timers and
+// the other interfaces behind it. The report is written between two passes, so the
+// time it takes is not part of any measured pass. endPassMax is the longest end of
+// a pass so far, in nanoseconds.
 static void
 __ReportLatency(
     _In_    NetworkRuntime_t*       runtime,
     _In_    uint64_t                now,
+    _In_    uint64_t                endPassMax,
     _InOut_ NetworkLatencySample_t* last)
 {
-    NetworkAdapterRegistryLockStats_t lock;
-    NetCoreStats_t                    stats;
-    NetworkLatencySample_t            current;
-    uint64_t                          budget = NET_SCHEDULER_DEFAULT_MAX_PASS_NANOSECONDS;
-    bool                              worse;
+    NetCoreStats_t         stats;
+    NetworkLatencySample_t current;
+    uint64_t               budget = NET_SCHEDULER_DEFAULT_MAX_PASS_NANOSECONDS;
+    bool                   worse;
 
     if (!NetworkLatencyCheckIsDue(last, now)) {
         return;
     }
     NetCoreGetStats(runtime->Core, &stats);
-    NetworkAdapterRegistryGetLockStats(&lock);
 
     current.Time = now;
     current.PassMax = stats.PassMaxNanoseconds;
-    current.LockWaitMax = lock.WaitMaxNanoseconds;
+    current.EndPassMax = endPassMax;
     current.TimerLateMax = stats.TimerLateMaxNanoseconds;
     current.PassOverruns = stats.PassOverruns;
     worse = NetworkLatencyIsWorse(last, &current, budget);
@@ -205,14 +196,77 @@ __ReportLatency(
     }
 
     WARNING("NET-RUNTIME: worker latency: %llu of %llu passes over %llu ns (longest %llu ns), "
-            "registry lock waited %llu of %llu times (longest %llu ns), "
-            "registry worker held it at most %llu ns, timers late at most %llu ns",
+            "longest end of a pass %llu ns, timers late at most %llu ns",
             (unsigned long long)stats.PassOverruns, (unsigned long long)stats.Passes,
             (unsigned long long)budget, (unsigned long long)stats.PassMaxNanoseconds,
-            (unsigned long long)lock.Contended, (unsigned long long)lock.Taken,
-            (unsigned long long)lock.WaitMaxNanoseconds,
-            (unsigned long long)lock.WorkerHoldMaxNanoseconds,
+            (unsigned long long)endPassMax,
             (unsigned long long)stats.TimerLateMaxNanoseconds);
+}
+
+/**
+ * The end of the worker.
+ */
+
+// Asks the session of every port to close. Nobody serves the drivers once the worker
+// has left, and a driver with an open session would wait for an answer forever.
+//
+// The hooks go first. A closing session still reports its states, and no pass has to
+// handle them for a stack that is about to be freed. The rounds that follow send the
+// requests and read the answers.
+static void
+__StartClosingPorts(void)
+{
+    uint32_t position = 0;
+    uuid_t   device;
+    uint32_t port;
+    oserr_t  oserr;
+
+    NetworkAdapterRegistrySetHooks(NULL);
+    while (NetworkAdapterRegistryNextOpenPort(&position, &device, &port)) {
+        oserr = NetworkAdapterRegistryClose(device, port);
+        if (oserr != OS_EOK) {
+            ERROR("NET-RUNTIME: closing device %u port %u failed: %u", device, port, oserr);
+        }
+    }
+}
+
+// Logs the ports that are still open when the worker leaves, all in one line.
+static void
+__LogOpenPorts(void)
+{
+    char     ports[NET_ADAPTER_LIMIT * __PORT_TEXT_SIZE + 1] = { 0 };
+    size_t   length = 0;
+    uint32_t position = 0;
+    uuid_t   device;
+    uint32_t port;
+
+    while (NetworkAdapterRegistryNextOpenPort(&position, &device, &port)) {
+        // The buffer has room for every port of the registry.
+        length += (size_t)snprintf(&ports[length], sizeof(ports) - length, " %u/%u", device, port);
+    }
+    WARNING("NET-RUNTIME: the worker leaves while the drivers of these ports have not closed (device/port):%s", ports);
+}
+
+// Tells if the worker can leave. Every port is closed or quarantined, or the time for
+// that is over. Without a clock the time would never be over, so the worker leaves
+// after the round that sent the requests.
+static bool
+__IsDoneWithPorts(
+    _In_ uint64_t now,
+    _In_ uint64_t closeDeadline)
+{
+    uint32_t position = 0;
+    uuid_t   device;
+    uint32_t port;
+
+    if (!NetworkAdapterRegistryNextOpenPort(&position, &device, &port)) {
+        return true;
+    }
+    if (now != 0 && now < closeDeadline) {
+        return false;
+    }
+    __LogOpenPorts();
+    return true;
 }
 
 /**
@@ -225,24 +279,28 @@ NetworkRuntimeWorkerMain(
     _In_ void* cancellationToken)
 {
     NetworkRuntime_t*      runtime = context;
-    uint64_t               lastReport = 0;
-    uint64_t               lastCount = 0;
+    uint64_t               endPassMax = 0;
+    uint64_t               endPass;
+    uint64_t               closeDeadline = 0;
     NetworkLatencySample_t latency = { 0 };
     bool                   busy;
+    int                    state;
     oserr_t                oserr;
     uint64_t               now;
 
     (void)cancellationToken;
     TRACE("NET-RUNTIME: stack worker starting");
     for (;;) {
-        // Only a finished shutdown changes this to OS_EOK, which ends the loop.
+        // Only a finished shutdown changes this to OS_EOK.
         oserr = OS_EBUSY;
         busy = false;
-        if (atomic_load(&runtime->State) == NETWORK_RUNTIME_STOPPING) {
+        state = atomic_load(&runtime->State);
+        if (state == NETWORK_RUNTIME_STOPPING || state == NETWORK_RUNTIME_CLOSING) {
             // Shutdown is resumable. The worker keeps calling it while it waits
-            // for results and returned buffers, and only leaves when the stack is
-            // idle. Nothing is freed because time has passed. The passes of the
-            // shutdown read the messages of the drivers as well.
+            // for results and returned buffers. Nothing is freed because time has
+            // passed. A faulted bridge can keep records forever. The worker then stays
+            // and goes on serving the drivers. The passes of the shutdown read the
+            // messages of the drivers as well, which the close of the ports needs too.
             oserr = NetCoreShutdown(runtime->Core);
         } else {
             busy = NetCoreRunPass(runtime->Core);
@@ -254,19 +312,29 @@ NetworkRuntimeWorkerMain(
         now = NetworkRuntimeReadClock(runtime);
 
         // The requests to the drivers go out after everything the pass did,
-        // including the acknowledgments that TCP sends at its end. The last round
-        // of a shutdown sends them too.
-        NetworkAdapterRegistryEndPass(now);
-        if (oserr == OS_EOK) {
+        // including the acknowledgments that TCP sends at its end. The rounds of a
+        // shutdown send them too, and the requests to close.
+        endPass = NetworkAdapterRegistryEndPass(now);
+        if (endPass > endPassMax) {
+            endPassMax = endPass;
+        }
+        if (state == NETWORK_RUNTIME_STOPPING && oserr == OS_EOK) {
+            // The stack is idle and needs the drivers no more. The next round sends the
+            // requests to close, so it comes without a wait.
+            __StartClosingPorts();
+            closeDeadline = now + __CLOSE_TIMEOUT_NANOSECONDS;
+            atomic_store(&runtime->State, NETWORK_RUNTIME_CLOSING);
+            continue;
+        }
+        if (state == NETWORK_RUNTIME_CLOSING && __IsDoneWithPorts(now, closeDeadline)) {
             break;
         }
 
-        __ReportWakeFailures(runtime, now, &lastReport, &lastCount);
-        __ReportLatency(runtime, now, &latency);
+        __ReportLatency(runtime, now, endPassMax, &latency);
         if (!busy) {
             __Wait(runtime, now, __EarlierDeadline(runtime));
         }
     }
-    atomic_store(&runtime->State, NETWORK_RUNTIME_DRAINED);
+    atomic_store(&runtime->State, NETWORK_RUNTIME_WORKER_DONE);
     TRACE("NET-RUNTIME: stack worker finished");
 }

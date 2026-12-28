@@ -94,10 +94,6 @@ struct NetCore {
     NetBridge_t*            Bridge;
     NetEthernetDispatcher_t Ethernet;
     NetScheduler_t          Scheduler;
-    // The removal revision that was last applied, per port entry of the bridge.
-    // An event can repeat the revision of a removal, and this keeps one
-    // physical removal from removing the interface twice.
-    uint64_t                RemovalSeen[NET_BRIDGE_MAX_PORTS];
     NetCoreStats_t          Stats;
 };
 
@@ -193,7 +189,7 @@ NetCoreGetIngressSource(
 
 /**
  * @brief The lifecycle source: one changed port entry of the bridge per item
- * (lifecycle.c).
+ * (lifecycle.c). It is due at once while an entry waits.
  */
 void
 NetCoreGetLifecycleSource(

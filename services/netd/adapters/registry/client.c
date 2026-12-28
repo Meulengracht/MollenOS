@@ -142,8 +142,7 @@ NetAdapterClientDestroy(
 }
 
 // Returns the entry an event of client is for. context is the entry the client
-// was created for, and operation is the id of the event. The registry lock must
-// be held.
+// was created for, and operation is the id of the event.
 static struct AdapterEntry*
 __FindSession(
     _In_ gracht_client_t*                     client,

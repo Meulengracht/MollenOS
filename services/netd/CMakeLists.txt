@@ -26,7 +26,6 @@ add_service_target(netd ""
 
     adapters/registry/registry.c
     adapters/registry/registry-calls.c
-    adapters/registry/registry-lock.c
     adapters/registry/client.c
     adapters/registry/transport.c
 
@@ -58,7 +57,6 @@ add_service_target(netd ""
     stack/base/packet/storage.c
     stack/base/types/netaddr.c
     stack/base/util/indexlist.c
-    stack/base/util/ring.c
     stack/base/util/scheduler.c
     stack/base/util/slot.c
     stack/base/util/timer.c

@@ -21,8 +21,7 @@
  * The source files of the bridge:
  *
  *   bridge.c       creating and destroying the bridge, the hook table for
- *                  the adapter registry, the fault path, pushing records to
- *                  the queues, waking the stack worker, stopping admission,
+ *                  the adapter registry, the fault path, stopping admission,
  *                  the idle check and the statistics
  *   ports.c        the port entries: the state, carrier and removal hooks
  *                  of the adapters, how the stack worker reads them, and the
@@ -38,46 +37,42 @@
  *                  that delivers results, retries a failed cancel and frees a
  *                  transmit record
  *
- * Who may touch a field is part of its definition below. Fields of the hook
- * side are only used by the hooks, fields of the stack worker only by the
- * worker functions, and the fields that both sides read are atomics with the
- * ordering described next to them. The rules of the hook side are in bridge.h.
+ * The hooks run on the stack worker, or on the thread that starts the runtime
+ * while no worker runs. The port entries and the records are therefore plain fields
+ * in plain lists. The rules of the hook side are in bridge.h.
  */
 
 #ifndef __NETD_BRIDGE_BRIDGE_PRIVATE_H__
 #define __NETD_BRIDGE_BRIDGE_PRIVATE_H__
 
 #include "bridge.h"
-#include "../../base/util/gate.h"
-#include "../../base/util/ring.h"
+#include "../../base/util/indexlist.h"
 #include "../../base/util/slot.h"
-#include "../../base/util/testhook.h"
 #include <stdatomic.h>
 
-// Where a receive record is on its way from the adapter and back. The hook
-// side sets READY when it fills a free record. Every later change is made by
-// the stack worker.
+// Where a receive record is on its way from the adapter and back. The state also
+// says which list of the bridge holds the record.
 enum NetBridgeRxState {
-    // On the free queue.
+    // In RxFree.
     NET_BRIDGE_RX_FREE = 0,
-    // Filled, and waiting in the ready queue.
+    // Filled, and waiting in RxReady.
     NET_BRIDGE_RX_READY,
-    // Handed out by NetBridgeRxNext. One import or one drop must follow, and
-    // both check for this state.
+    // Handed out by NetBridgeRxNext and in no list. One import or one drop must
+    // follow, and both check for this state.
     NET_BRIDGE_RX_TAKEN,
-    // A packet of the packet layer reads the buffer.
+    // A packet of the packet layer reads the buffer. In no list.
     NET_BRIDGE_RX_IMPORTED,
     // Waiting in RxDropped or RxDroppedRetry for its return to the adapter.
     NET_BRIDGE_RX_DROPPED,
-    // The adapter would not take it back. Kept for diagnostics, never reused.
+    // The adapter would not take it back. In no list, kept for diagnostics and
+    // never reused.
     NET_BRIDGE_RX_RETURN_FAILED
 };
 
 /**
- * @brief One received buffer that the bridge holds for an adapter. The hook
- * side fills a record before it pushes the index to the ready queue. After
- * that only the stack worker uses the record, until it is back on the free
- * queue.
+ * @brief One received buffer that the bridge holds for an adapter. The receive hook
+ * fills a free record, and the record is free again after the adapter took its
+ * buffer back.
  */
 typedef struct NetBridgeRxRecord {
     NetAdapterRxPacket_t  Token;
@@ -90,15 +85,19 @@ typedef struct NetBridgeRxRecord {
     uint64_t              RetryAt;
 } NetBridgeRxRecord_t;
 
-// Where a transmit record is, as the stack worker keeps track of it. Only the
-// stack worker reads and writes it. See NetBridgeTxRecord_t.
+// Where a transmit record is on its way to the adapter and back. A result of the
+// adapter is only taken in NET_BRIDGE_TX_SUBMITTED.
 enum NetBridgeTxState {
+    // In TxFree.
     NET_BRIDGE_TX_FREE = 0,
     // The record has an adapter slot, and its frame is being written into it
     // (NetBridgeTxBegin). A commit or an abort follows in the same work item.
     NET_BRIDGE_TX_BUILDING,
-    // The adapter took the frame. Its result comes through TxAdapterResults.
+    // The adapter took the frame, and its result has not come yet.
     NET_BRIDGE_TX_SUBMITTED,
+    // The adapter reported the result. The record waits in TxAdapterResults for the
+    // completion function, and is freed after that function has run.
+    NET_BRIDGE_TX_RESULT_READY,
     // The frame was given up, but its adapter slot could not be cancelled yet.
     // The cancel is tried again (NetBridgeTxCancelAdapterSlot). The sender was
     // already told, so nothing is reported when the cancel works.
@@ -107,78 +106,47 @@ enum NetBridgeTxState {
     NET_BRIDGE_TX_RETIRED
 };
 
-// Where a transmit is, as the hook side must see it to accept a result. It is
-// kept in the identity of the record. See NetBridgeTxRecord_t.
-enum NetBridgeTxPhase {
-    NET_BRIDGE_TX_PHASE_IDLE = 0,
-    // The frame is being written. No result can be valid yet.
-    NET_BRIDGE_TX_PHASE_BUILDING,
-    // The adapter identity is stored and Submit is about to be, or is being,
-    // called. A result may already arrive in this phase.
-    NET_BRIDGE_TX_PHASE_SUBMITTING,
-    NET_BRIDGE_TX_PHASE_SUBMITTED,
-    // Submit failed. No result may follow.
-    NET_BRIDGE_TX_PHASE_FAILED
-};
-
-// Layout of the identity of a transmit record (NetBridgeTxRecord_t.Identity).
-// Bit 0 is set by the first result of a use, bits 1 to 3 hold the phase and
-// bits 32 to 63 hold the generation of the use.
-#define NET_BRIDGE_TX_IDENTITY_HAS_RESULT  1ULL
-#define NET_BRIDGE_TX_IDENTITY_PHASE_SHIFT 1
-#define NET_BRIDGE_TX_IDENTITY_PHASE_MASK  (7ULL << NET_BRIDGE_TX_IDENTITY_PHASE_SHIFT)
-
 /**
  * @brief One frame on its way to an adapter, from NetBridgeTxBegin until its
- * result has been delivered to the completion function. Only tx.c changes the
- * state, the phase and the counters of a record. tx-results.c delivers the
- * results.
+ * result has been delivered to the completion function.
  *
- * A record has two states, because the two sides need different things:
- *   State     is where the record is for the stack worker: being written,
- *             with the adapter, waiting for a cancel. Only the stack worker
- *             reads and writes it, so it is a plain field.
- *   Identity  holds the phase, the generation of the current use and the
- *             result flag in one atomic. The hook side must check the
- *             generation and the phase and set the flag in one compare and
- *             exchange, so a late or repeated result is never taken twice.
- *             Only the stack worker changes the phase and the generation, with
- *             release ordering, and only the hook side sets the flag.
- * The phase moves BUILDING, SUBMITTING, then SUBMITTED or FAILED, and back to
- * IDLE when the record is freed. A frame that is aborted goes from BUILDING
- * straight back to IDLE.
+ * State moves from FREE to BUILDING, SUBMITTED and RESULT_READY, and back to FREE. A
+ * frame that is given up goes from BUILDING back to FREE, or to CANCEL_PENDING if
+ * its adapter slot could not be cancelled. The Transmitted hook makes the step to
+ * RESULT_READY (tx-results.c). tx.c makes all others.
+ *
+ * Submit calls no hook, so a result can only come after the commit of its frame has
+ * returned. The result can be late, repeated or for another use of the record. So
+ * the hook compares the generation and the adapter identity below, and looks at
+ * State, before it takes one.
  */
 typedef struct NetBridgeTxRecord {
-    atomic_uint_least64_t Identity;
-    // The status the adapter reported. Written by the hook side before it
-    // pushes the record to TxAdapterResults.
-    atomic_int_least32_t  AdapterStatus;
-
-    // Written by the stack worker before the adapter is asked for a slot, which
-    // is before the SUBMITTING phase is published, and read by the hook side. They are atomics, because a late repeated
-    // result of an earlier use can read them while the record is being reused.
-    atomic_uint_least32_t Device;
-    atomic_uint_least32_t Port;
-    atomic_uint_least64_t InstanceId;
-
-    // Stack worker only.
     enum NetBridgeTxState   State;
+    // Counts the uses of the record. It is part of the cookie of a frame, so the
+    // result of an earlier use does not match.
+    uint32_t                Generation;
+    // The adapter instance that the slot in Token came from.
+    uuid_t                  Device;
+    uint32_t                Port;
+    uint64_t                InstanceId;
     NetBindingRef_t         Binding;
     enum NetPacketClass     Class;
     // The sender that a data frame is counted for. Not used for a control
     // frame.
     enum NetFrameSender     Sender;
     // Where the result goes, as the caller of NetBridgeTxCommit named it. It
-    // is set by a commit that works, so only a SUBMITTED record has one.
+    // is set by the commit, before the frame goes to the adapter.
     NetBridgeTxCompletion_t Completion;
+    // The status that the adapter reported (NET_BRIDGE_TX_RESULT_READY).
+    oserr_t                 AdapterStatus;
     // The adapter slot of the frame.
     NetAdapterTxPacket_t    Token;
     // When a failed cancel is tried again (NET_BRIDGE_TX_CANCEL_PENDING).
     uint64_t                RetryAt;
 } NetBridgeTxRecord_t;
 
-// What a port entry is used for. Only the hook side reads and writes it.
-// This is not the state of the adapter, which is published in PublishedState.
+// What a port entry is used for. This is not the state of the adapter, which is in
+// PublishedState.
 enum NetBridgePortState {
     // No device and port uses the entry.
     NET_BRIDGE_PORT_FREE = 0,
@@ -192,79 +160,49 @@ enum NetBridgePortState {
 // Whether the stack worker has asked to give a port entry back for reuse.
 enum NetBridgePortReleaseState {
     NET_BRIDGE_PORT_RELEASE_NONE = 0,
-    // The worker is done with the instance of the entry. The entry is given
-    // back once the interface of its device and port is removed and no
-    // received buffer of the instance is held.
+    // The worker is done with the instance of the entry. The entry is freed once
+    // the interface of its device and port is removed and no received buffer of
+    // the entry is held.
     NET_BRIDGE_PORT_RELEASE_WAITING
 };
 
-// The release that waits on one port entry. Device, Port, InstanceId and
-// Revision are those of the terminal lifecycle event the worker processed.
-// Only the stack worker reads and writes it.
-typedef struct NetBridgePortRelease {
-    enum NetBridgePortReleaseState State;
+/**
+ * @brief What the bridge knows about one device and port. The hooks store the newest
+ * values here, and the lifecycle source of the stack reads them once per item. A
+ * burst of reports is read as one.
+ */
+typedef struct NetBridgePort {
+    enum NetBridgePortState        State;
     uuid_t                         Device;
     uint32_t                       Port;
     uint64_t                       InstanceId;
-    uint64_t                       Revision;
-} NetBridgePortRelease_t;
 
-/**
- * @brief What the hook side publishes about one device and port. Revision is
- * odd while the values are being written. A reader copies the values and uses
- * them only if the revision was even and unchanged.
- */
-typedef struct NetBridgePort {
-    // Hook side only.
-    enum NetBridgePortState State;
-    uint64_t                InstanceId;
+    // The newest values that the adapter reported.
+    enum NetAdapterState           PublishedState;
+    uint32_t                       PublishedMtu;
+    uint32_t                       PublishedTxSlots;
+    uint8_t                        PublishedMac[NET_MAC_SIZE];
+    bool                           PublishedCarrier;
+    // The device of the current instance was physically removed.
+    bool                           PublishedRemoved;
 
-    // Identity is part of each published revision, including reuse of the entry.
-    atomic_uint_least32_t   Device;
-    atomic_uint_least32_t   Port;
-
-    atomic_uint_least64_t   Revision;
-    atomic_uint_least64_t   PublishedInstance;
-    atomic_uint_least32_t   PublishedState;
-    atomic_uint_least32_t   PublishedMtu;
-    atomic_uint_least32_t   PublishedTxSlots;
-    atomic_uint_least64_t   PublishedMac;
-    atomic_uint_least32_t   PublishedCarrier;
-    atomic_bool             PublishedRemoved;
-    atomic_uint_least64_t   RemovalRevision;
-
-    // True while the port entry sits in the lifecycle queue.
-    atomic_bool             Queued;
-    // The instance whose buffer could not be returned, or zero. Set by the stack
-    // worker. Only that instance is refused, so a replacement driver on the same
-    // device and port starts with a clean state.
-    atomic_uint_least64_t   ReturnFailedInstance;
-    // Received buffers of this port entry that the bridge still holds. Counted
-    // up by the hook side and down by the stack worker. A port entry with
-    // live buffers is never reused, so a buffer can always find its port entry
+    // A physical removal waits to be applied by the stack worker. A new instance
+    // does not clear it, so the old interface is still removed first (see
+    // NetBridgeFinishRemoval).
+    bool                           RemovalWaits;
+    // The entry is in the Lifecycle list.
+    bool                           Queued;
+    // Every report clears a release that waits.
+    enum NetBridgePortReleaseState Release;
+    // The instance whose buffer could not be returned, or zero. Only that instance
+    // is refused, so a replacement driver on the same device and port starts with a
+    // clean state.
+    uint64_t                       ReturnFailedInstance;
+    // Received buffers of this port entry that the bridge still holds. A port entry
+    // with such buffers is never freed, so a buffer can always find its port entry
     // again.
-    atomic_uint_least32_t   LiveRecords;
-    // Only the exact terminal revision processed by the worker may be reused.
-    // A later state or carrier update makes the release request stale.
-    atomic_uint_least64_t   ReleaseRevision;
-
-    // Stack worker only. The release the worker asked for that still waits.
-    NetBridgePortRelease_t  Release;
+    uint32_t                       LiveRecords;
 } NetBridgePort_t;
-
-// Counters of the hook side.
-typedef struct NetBridgeHookCounters {
-    atomic_uint_least64_t RxOffered;
-    atomic_uint_least64_t RxAccepted;
-    atomic_uint_least64_t RxRefusedFull;
-    atomic_uint_least64_t RxRefusedStopped;
-    atomic_uint_least64_t RxRefusedNoPort;
-    atomic_uint_least64_t WakeFailures;
-    atomic_uint_least64_t TxHooksStale;
-    atomic_uint_least64_t TxHooksDuplicate;
-    atomic_uint_least64_t TxHooksUnexpected;
-    atomic_uint_least64_t LifecycleDropped;
-} NetBridgeHookCounters_t;
 
 // Whether the bridge takes new work. The state only moves forward: from
 // admitting to stopped or faulted, and from stopped to faulted. A fault is
@@ -283,33 +221,33 @@ enum NetBridgeState {
 struct NetBridge {
     NetBridgeConfig_t           Config;
     // The packet context and the interface table of the stack, given at
-    // creation. Stack worker only.
+    // creation.
     NetPacketContext_t*         Packets;
     NetInterfaceTable_t*        Interfaces;
-    // Holds an enum NetBridgeState. New transmits are refused in every state
-    // but NET_BRIDGE_ADMITTING. The stack worker stops the bridge, either side
-    // can fault it, and NetBridgeIsFaulted may run on another thread, so the
-    // state is an atomic.
+    // Holds an enum NetBridgeState. New transmits and received buffers are refused
+    // in every state but NET_BRIDGE_ADMITTING. NetworkRuntimeStop reads the state
+    // through NetBridgeIsFaulted from another thread, so it is an atomic.
     atomic_int                  State;
-    // Admission of received buffers (see util/gate.h). Every hook is
-    // inside the gate while it runs NetBridgeOfferRx, so the bridge can tell
-    // when none is left that could still take a record. The gate is closed
-    // when the bridge is stopped or faulted.
-    NetGate_t                   RxGate;
-    NetBridgeHookCounters_t     Hook;
     NetBridgeStats_t            Worker;
 
     NetBridgePort_t             Ports[NET_BRIDGE_MAX_PORTS];
-    NetRing_t                   Lifecycle;
+    // The port entries with a report that the stack has not read yet, by index.
+    NetIndexList_t              Lifecycle;
+    NetIndexLink_t              LifecycleLinks[NET_BRIDGE_MAX_PORTS];
 
+    // The receive records and their lists. A record is in one list at a time, or in
+    // none (see NetBridgeRxState), so the lists share the links.
     NetBridgeRxRecord_t*        Rx;
-    NetRing_t                   RxReady;
-    NetRing_t                   RxFree;
+    NetIndexLink_t*             RxLinks;
+    NetIndexList_t              RxReady;
+    // The number of records in RxReady (see NetBridgeRxHasRoom).
+    uint32_t                    RxWaiting;
+    NetIndexList_t              RxFree;
     // Dropped buffers that wait for their return to the adapter. RxDropped
     // holds those that were never tried. RxDroppedRetry holds those whose
     // return failed for a while, in the order of their retry times.
-    NetRing_t                   RxDropped;
-    NetRing_t                   RxDroppedRetry;
+    NetIndexList_t              RxDropped;
+    NetIndexList_t              RxDroppedRetry;
 
     NetBridgeTxRecord_t*        Tx;
     uint32_t*                   TxFree;
@@ -329,8 +267,10 @@ struct NetBridge {
     // committed or aborted before its work item ends.
     uint32_t                    TxOpenRecord;
     // Transmit records whose result the adapter reported and that wait for
-    // the completion function. The hook side pushes them.
-    NetRing_t                   TxAdapterResults;
+    // the completion function, in the order of the reports. No other list uses
+    // the links.
+    NetIndexList_t              TxAdapterResults;
+    NetIndexLink_t*             TxLinks;
 };
 
 // The value of NetBridge_t.TxOpenRecord while no frame is being written.
@@ -342,134 +282,19 @@ struct NetBridge {
 #define NET_BRIDGE_RETRY_AT_ONCE 0ULL
 
 /**
- * Reading and writing the identity of a transmit record (see
- * NetBridgeTxRecord_t). The stack worker writes a phase with release ordering
- * and the hook side reads it with acquire ordering, so everything written
- * before the phase is visible to the hook side.
- */
-
-static inline uint64_t
-NetBridgeTxIdentityMake(
-    _In_ uint32_t              generation,
-    _In_ enum NetBridgeTxPhase phase)
-{
-    return ((uint64_t)generation << 32) | ((uint64_t)phase << NET_BRIDGE_TX_IDENTITY_PHASE_SHIFT);
-}
-
-static inline uint32_t
-NetBridgeTxIdentityGetGeneration(
-    _In_ uint64_t identity)
-{
-    return (uint32_t)(identity >> 32);
-}
-
-static inline enum NetBridgeTxPhase
-NetBridgeTxIdentityGetPhase(
-    _In_ uint64_t identity)
-{
-    return (enum NetBridgeTxPhase)((identity & NET_BRIDGE_TX_IDENTITY_PHASE_MASK) >>
-                                   NET_BRIDGE_TX_IDENTITY_PHASE_SHIFT);
-}
-
-/**
- * @brief Changes the phase of a transmit record and keeps the result flag that
- * the hook side may set at the same time. The release ordering publishes
- * everything written before it. Stack worker only.
- *
- * @return The identity just before the change, so the caller can see whether
- *         a result had arrived.
- */
-static inline uint64_t
-NetBridgeTxSetPhase(
-    _InOut_ atomic_uint_least64_t* identity,
-    _In_    enum NetBridgeTxPhase  phase)
-{
-    uint64_t current = atomic_load_explicit(identity, memory_order_relaxed);
-    uint64_t updated;
-
-    do {
-        updated = (current & ~NET_BRIDGE_TX_IDENTITY_PHASE_MASK) |
-                  ((uint64_t)phase << NET_BRIDGE_TX_IDENTITY_PHASE_SHIFT);
-    } while (!atomic_compare_exchange_weak_explicit(identity, &current, updated,
-                                                    memory_order_release, memory_order_relaxed));
-    return current;
-}
-
-// The adapter identity of a transmit record. It is written before the
-// SUBMITTING phase is published, and both sides read it.
-static inline uuid_t
-NetBridgeTxGetDevice(
-    _In_ const NetBridgeTxRecord_t* record)
-{
-    return (uuid_t)atomic_load_explicit(&record->Device, memory_order_relaxed);
-}
-
-static inline uint32_t
-NetBridgeTxGetPort(
-    _In_ const NetBridgeTxRecord_t* record)
-{
-    return atomic_load_explicit(&record->Port, memory_order_relaxed);
-}
-
-static inline uint64_t
-NetBridgeTxGetInstance(
-    _In_ const NetBridgeTxRecord_t* record)
-{
-    return atomic_load_explicit(&record->InstanceId, memory_order_relaxed);
-}
-
-/**
  * Functions shared by the source files of the bridge. They are internal to the
  * bridge, and nothing outside bridge/ may call them.
  */
 
 /**
- * @brief Adds one to a counter.
- */
-static inline void
-NetBridgeIncrement(
-    _InOut_ atomic_uint_least64_t* counter)
-{
-    atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
-}
-
-/**
  * @brief Marks the bridge as faulted, stops admission and logs the reason.
- * The records are kept as they are, and the bridge stays faulted from then on.
- * Called by the hook side and by the stack worker (bridge.c).
+ * The records are kept as they are, and the bridge stays faulted from then on
+ * (bridge.c).
  */
 void
 NetBridgeFault(
     _In_ NetBridge_t* bridge,
     _In_ const char*  reason);
-
-/**
- * @brief Pushes a record index to one of the queues of the bridge. Every queue
- * has room for every record it can carry, so a push only fails if the state of
- * the bridge is broken. The failure is logged with the name of the queue and
- * the bridge is faulted (bridge.c). Called by the hook side and by the stack
- * worker, each on the queues it produces.
- *
- * @param recordIndex The index to push: a record, or a port entry for the
- *        lifecycle queue.
- * @param queueName   Name of the queue for the log, such as "ready".
- * @return true if the index was pushed, false if the bridge is now faulted.
- */
-bool
-NetBridgePushRecord(
-    _In_ NetBridge_t* bridge,
-    _In_ NetRing_t*   queue,
-    _In_ uint32_t     recordIndex,
-    _In_ const char*  queueName);
-
-/**
- * @brief Wakes the stack worker after work was published. A wake up that fails
- * is counted and the work stays published. Called by the hook side
- * (bridge.c).
- */
-void
-NetBridgeWakeWorker(
-    _In_ NetBridge_t* bridge);
 
 /**
  * Hooks of the adapter registry. NetBridgeGetAdapterHooks (bridge.c) puts
@@ -537,8 +362,9 @@ NetBridgeOnRemoved(
  * @brief The Transmitted hook (tx-results.c). Reports the result of a
  * transmit. The cookie must be one that this bridge gave to the adapter, and
  * the result is checked against its record, including the device, port and
- * instance. Stale and repeated results are counted and ignored. A result after
- * a failed submit faults the bridge.
+ * instance. Results that match no frame with the adapter and repeated results are
+ * counted and ignored. The state of the bridge is not looked at, so results still
+ * arrive after a stop or a fault.
  */
 void
 NetBridgeOnTransmitted(
@@ -559,7 +385,7 @@ NetBridgePortsInit(
 /**
  * @brief Checks that the port entry of a device and port takes received
  * packets of an adapter instance: the instance is the current one, it is
- * running, and none of its buffers failed to return. Hook side only (ports.c).
+ * running, and none of its buffers failed to return (ports.c).
  *
  * @param portIndexOut Receives the index of the port entry on success.
  * @return OS_EOK, OS_ENOENT if no port entry describes this instance as
@@ -576,8 +402,8 @@ NetBridgePortAdmitRx(
 
 /**
  * @brief Counts a received buffer that the bridge now holds for a port entry.
- * A port entry with such buffers is never reused, so each buffer can find its
- * port entry again. Hook side only (ports.c).
+ * A port entry with such buffers is never freed, so each buffer can find its
+ * port entry again (ports.c).
  */
 void
 NetBridgePortAddRxRecord(
@@ -586,7 +412,7 @@ NetBridgePortAddRxRecord(
 
 /**
  * @brief Counts a received buffer of a port entry that went back to the
- * adapter. Stack worker only (ports.c).
+ * adapter (ports.c).
  */
 void
 NetBridgePortRemoveRxRecord(
@@ -596,7 +422,7 @@ NetBridgePortRemoveRxRecord(
 /**
  * @brief Refuses every further received packet of an adapter instance on a
  * port entry, after a buffer of it could not be returned. A new instance on
- * the same device and port is not affected. Stack worker only (ports.c).
+ * the same device and port is not affected (ports.c).
  */
 void
 NetBridgePortRefuseInstance(
@@ -605,16 +431,24 @@ NetBridgePortRefuseInstance(
     _In_ uint64_t     instance);
 
 /**
- * @brief Puts every receive record of a new bridge on the free queue. The
- * queues must exist (rx.c).
+ * @brief Sets up the receive lists of a new bridge and puts every record in RxFree.
+ * The records and their links must exist (rx.c).
  */
 void
 NetBridgeRxInit(
     _In_ NetBridge_t* bridge);
 
 /**
- * @brief Sets up the transmit records and their free list of a new bridge
- * (tx.c).
+ * @return true if every receive record is free, so the bridge holds no received
+ *         buffer (rx.c).
+ */
+bool
+NetBridgeRxIsIdle(
+    _In_ NetBridge_t* bridge);
+
+/**
+ * @brief Sets up the transmit records, their free list and the list of results of a
+ * new bridge (tx.c).
  */
 void
 NetBridgeTxInit(
@@ -631,7 +465,7 @@ NetBridgeTxMakeCookie(
 
 /**
  * @brief Splits a cookie of NetBridgeTxMakeCookie (tx.c). The values are not
- * checked. The hook side uses this too.
+ * checked.
  */
 void
 NetBridgeTxSplitCookie(
@@ -644,8 +478,7 @@ NetBridgeTxSplitCookie(
  * its frame, and frees the record. The sender was told that the frame ended
  * before this is called, so nothing is reported. If the cancel fails, the
  * record keeps its slot and waits in the NET_BRIDGE_TX_CANCEL_PENDING state.
- * The result work source then calls this again at retryAt. Stack worker only
- * (tx.c).
+ * The result work source then calls this again at retryAt (tx.c).
  *
  * @param retryAt When a failed cancel is tried again: a time, or
  *        NET_BRIDGE_RETRY_AT_ONCE.
@@ -658,24 +491,11 @@ NetBridgeTxCancelAdapterSlot(
 
 /**
  * @brief Gives a transmit record back after its result was delivered, unless
- * its generation is used up. Stack worker only (tx.c).
+ * its generation is used up (tx.c).
  */
 void
 NetBridgeTxFree(
     _In_ NetBridge_t* bridge,
     _In_ uint32_t     recordIndex);
-
-#ifdef NET_CORE_TEST_HOOKS
-/**
- * Pause hooks of the host tests (see util/testhook.h). NetBridgeLifecycleNext
- * runs NetBridgeTestAfterDequeue after it took a port entry from the queue and
- * NetBridgeTestAfterSnapshot after it read the entry (ports.c).
- * NetBridgeOfferRx runs NetBridgeTestOfferPause after it entered the receive
- * gate and before it takes a record (rx.c).
- */
-extern void (*NetBridgeTestAfterDequeue)(void);
-extern void (*NetBridgeTestAfterSnapshot)(void);
-extern void (*NetBridgeTestOfferPause)(void);
-#endif
 
 #endif //!__NETD_BRIDGE_BRIDGE_PRIVATE_H__

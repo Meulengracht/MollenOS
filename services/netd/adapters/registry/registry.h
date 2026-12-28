@@ -18,12 +18,16 @@
  * Public netd adapter registry, hooks, and packet APIs.
  * 
  * netd keeps a table of every network adapter port it has discovered. The stack
- * worker handles all communication with the drivers and most state changes. It
- * reads their messages in NetworkAdapterRegistryRunMessage and sends requests in
- * NetworkAdapterRegistryEndPass. While it runs one of the two it is called the
- * registry worker here. The other functions take the registry lock, record what
- * the caller wants, mark the port as changed, and wake the worker. See
- * docs/threading.md for the threads that call in and for the hooks.
+ * worker handles all communication with the drivers. It reads their messages in
+ * NetworkAdapterRegistryRunMessage and sends requests in
+ * NetworkAdapterRegistryEndPass. The other functions record what the caller wants
+ * and mark the port as changed. The end of the pass does the rest.
+ *
+ * Only the stack worker may call these functions while it runs. The registry takes
+ * no lock, so a call from another thread would change a session that the worker
+ * uses. Another thread hands the worker a function that makes the call
+ * (NetworkRuntimeCallWorker). Before the worker starts, the thread that starts the
+ * runtime makes the calls. See docs/threading.md.
  *
  * Each session gets a unique, non-repeating instance ID when its driver
  * attaches. Passing that instance ID to packet calls prevents an operation
@@ -54,14 +58,14 @@
  * @brief Hooks installed by the network stack to receive adapter events. The
  * registry calls them on its consumer.
  *
- * Every hook runs with the registry lock held, so two hooks never run at the
- * same time. The thread is not fixed. Most hooks are called from the registry
- * worker, but NetworkAdapterRegistryRemove reports Removed on the thread of its
- * caller, and NetworkAdapterRegistrySetHooks replays State, Link and Removed on
- * the thread that installs the hooks. docs/threading.md lists every caller.
- * Hooks must never block or call back into NetworkAdapterRegistry* functions.
- * The registry lock is not recursive, so such a call would wait for itself
- * forever.
+ * Every hook runs inside a call of the registry, on the thread of that call. While
+ * the stack worker runs, that is the stack worker, so two hooks never run at the
+ * same time. docs/threading.md lists every caller.
+ *
+ * Hooks must never block or call back into NetworkAdapterRegistry* functions. A
+ * hook runs while its session is in the middle of a step. Such a call would change
+ * the session under that step, and nothing stops it or reports it. A hook stores
+ * what it was told, and the stack uses it after the call.
  *
  * ReceivePacket lets the consumer keep the packet after returning, until it
  * calls NetworkAdapterRegistryRxRelease. Every hook gets Context first, then
@@ -125,28 +129,25 @@ typedef struct NetworkAdapterRegistryHooks {
 
 /** 
  * @brief Initialize the global adapter registry. The runtime calls this once,
- * before the stack worker starts. Both descriptors must stay open until netd
- * exits, because the ports use them for as long as they exist.
+ * before the stack worker starts. The event set must stay open until netd exits,
+ * because the ports use it for as long as they exist.
  *
  * The Gracht client of each port is in eventSet while the port has a session.
  * Only NetworkAdapterRegistryEndPass adds and removes clients, so the set never
  * changes while the worker waits on it.
  *
  * @param eventSet I/O set descriptor that the stack worker waits on.
- * @param wake Reset event in that set. The registry signals it when a call
- *             leaves work for the worker.
  * @return OS_EOK on success, OS_EEXISTS if already initialized, or
- *         OS_EINVALPARAMS if a descriptor is not valid.
+ *         OS_EINVALPARAMS if the descriptor is not valid.
  */
 __EXTERN oserr_t
 NetworkAdapterRegistryInitialize(
-    _In_ int eventSet,
-    _In_ int wake);
+    _In_ int eventSet);
 
 /**
  * @brief Tells if a driver message waits for one of the ports. The ports take
- * turns: the search starts behind the port whose message was read last. Takes no
- * registry lock and makes no system call. Only the stack worker may call it.
+ * turns: the search starts behind the port whose message was read last. Makes no
+ * system call. Only the stack worker may call it.
  *
  * @return true if NetworkAdapterRegistryRunMessage has a message to read.
  */
@@ -173,18 +174,21 @@ NetworkAdapterRegistryRunMessage(
  * session is visited at least once per second. Hooks run inside this call. Only
  * the stack worker may call it, after each pass and never from a hook.
  *
+ * The timers of the stack wait for this call, so it measures itself. The clock is
+ * read once, at the end, and not at all if no port was visited.
+ *
  * @param now Current monotonic time in nanoseconds.
+ * @return Time from now until the last visit was done, in nanoseconds. Zero if no
+ *         port was visited or if the clock is not available.
  */
-__EXTERN void
+__EXTERN uint64_t
 NetworkAdapterRegistryEndPass(
     _In_ uint64_t now);
 
 /**
  * @brief Give the earliest time at which NetworkAdapterRegistryEndPass has work
  * without a driver message or a call. The worker must not sleep longer than that.
- * Takes no lock. Only the stack worker may call this, after
- * NetworkAdapterRegistryEndPass. A call of another thread that comes later wakes
- * the worker.
+ * Only the stack worker may call this, after NetworkAdapterRegistryEndPass.
  *
  * @return Monotonic time in nanoseconds. A time that has passed means there is
  *         work now. NET_ADAPTER_DEADLINE_NONE means that every port only waits
@@ -213,8 +217,8 @@ NetworkAdapterRegistryDiscover(
  * Any driver waiting to attach to this device is dropped right away. Each port
  * is reported as removed and its session closes at once, also a quarantined
  * one. The shared memory is freed then, or once the consumer has returned the
- * last packet it holds. Hooks run on the thread of the caller, for each port in
- * this order: Removed, Transmitted with OS_ECANCELLED for every frame without a
+ * last packet it holds. Hooks run inside this call, for each port in this
+ * order: Removed, Transmitted with OS_ECANCELLED for every frame without a
  * result, and State with CLOSED.
  * @param device UUID of the device being removed.
  */
@@ -224,11 +228,10 @@ NetworkAdapterRegistryRemove(
 
 /**
  * @brief Install or clear the consumer hooks for all adapters.
- * The struct is copied under the registry lock, so the caller can pass a stack
- * variable. Passing null clears all hooks. Any context or data used by the
- * hooks must stay valid while they remain installed. Installing replays the
- * State, Link and Removed reports of every port that has a session, see
- * NetworkAdapterRegistryHooks_t.
+ * The struct is copied, so the caller can pass a stack variable. Passing null
+ * clears all hooks. Any context or data used by the hooks must stay valid while
+ * they remain installed. Installing replays the State, Link and Removed reports of
+ * every port that has a session, see NetworkAdapterRegistryHooks_t.
  * @param hooks Hook table to install, or null to clear.
  */
 __EXTERN void
@@ -236,48 +239,13 @@ NetworkAdapterRegistrySetHooks(
     _In_Opt_ const NetworkAdapterRegistryHooks_t* hooks);
 
 /**
- * @brief How long callers waited for the registry lock, and how long the
- * registry worker held it. The consumer (the stack worker) takes the same lock
- * for every transmit acquire, submit, cancel and receive release, so the wait
- * adds to the time of whatever stack work item made the call. Times are
- * monotonic nanoseconds. A zero time means the clock is not available.
- *
- * Taken counts every time a caller other than the registry worker took the
- * lock. Contended is how many of those found the lock taken and had to wait,
- * and the two Wait fields are the total and the longest of those waits. Worker
- * sections are the stretches in which the worker held the lock to visit a port at
- * the end of a pass. A pass adds one section for each port it visits, and one
- * section is bounded by the work of one port. The worker also takes the lock for
- * each driver message it reads. These are not counted here, because they are work
- * items of the pass, whose time the stack measures.
- */
-typedef struct NetworkAdapterRegistryLockStats {
-    uint64_t Taken;
-    uint64_t Contended;
-    uint64_t WaitTotalNanoseconds;
-    uint64_t WaitMaxNanoseconds;
-    uint64_t WorkerSections;
-    uint64_t WorkerHoldTotalNanoseconds;
-    uint64_t WorkerHoldMaxNanoseconds;
-} NetworkAdapterRegistryLockStats_t;
-
-/**
- * @brief Copies the lock statistics. Counters only grow, so a caller that wants
- * the values for an interval keeps the previous copy and subtracts.
- */
-__EXTERN void
-NetworkAdapterRegistryGetLockStats(
-    _Out_ NetworkAdapterRegistryLockStats_t* statsOut);
-
-/**
  * @brief Reserve a TX slot so the caller can write a frame directly into shared
  * memory without copying it first.
  *
- * The caller can fill Data without holding any netd lock. Only the caller may
- * write to Data until the packet is passed to NetworkAdapterRegistryTxSubmit or
- * NetworkAdapterRegistryTxCancel. Because these functions take the registry
- * lock, never call them from an adapter callback. If another thread writes to
- * the packet, synchronize that handoff yourself.
+ * Only the caller may write to Data until the packet is passed to
+ * NetworkAdapterRegistryTxSubmit or NetworkAdapterRegistryTxCancel. Never call
+ * these functions from an adapter callback. If another thread writes to the
+ * packet, synchronize that handoff yourself.
  *
  * If the adapter closes while you are building the frame, the buffer memory
  * stays valid, though submitting will fail. Every acquired packet must end in
@@ -351,9 +319,9 @@ NetworkAdapterRegistryTxCancel(
  * @brief Release an RX packet that the consumer kept by returning true from
  * ReceivePacket.
  *
- * Call this from any consumer thread once it finishes reading Data, outside
- * adapter callbacks. Releasing wakes the worker so the freed receive buffer can
- * go back to the driver. A kept packet stays readable even if the adapter stops
+ * Call this once the consumer finishes reading Data, outside adapter callbacks.
+ * Releasing marks the port, and the freed receive buffer goes back to the driver
+ * at the end of the pass. A kept packet stays readable even if the adapter stops
  * or closes, though holding it delays freeing the port's memory or attaching a
  * new driver. Do not copy the packet handle or release it twice, and never read
  * Data after releasing. On success, packet is cleared.
@@ -423,6 +391,28 @@ __EXTERN oserr_t
 NetworkAdapterRegistryClose(
     _In_ uuid_t   device,
     _In_ uint32_t port);
+
+/**
+ * @brief Find the next port that is still open. A port is open while a driver waits
+ * to attach to it, while it has a session that was not asked to close, and while its
+ * session closes. The close is over when the session has ended or is quarantined.
+ * Changes nothing.
+ *
+ * The worker uses this function to close every port before it leaves. A quarantined
+ * port that was not asked to close is open too. Its driver gets no request, but port 0
+ * adds the other ports of its device again until it is asked to close.
+ *
+ * @param positionInOut Slot at which the search starts. Zero starts at the first
+ *        port. Set behind the port that was found, so the next call goes on there.
+ * @param deviceOut Receives the network device UUID. Unchanged if no port was found.
+ * @param portOut Receives the port index. Unchanged if no port was found.
+ * @return true if a port was found, false if no port behind the position is open.
+ */
+__EXTERN bool
+NetworkAdapterRegistryNextOpenPort(
+    _InOut_ uint32_t* positionInOut,
+    _Out_   uuid_t*   deviceOut,
+    _Out_   uint32_t* portOut);
 
 #ifdef VALI_NET_ADAPTER_TESTS
 /**

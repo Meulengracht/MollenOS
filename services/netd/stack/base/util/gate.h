@@ -27,8 +27,8 @@
  * enters is therefore either counted when the shutdown looks, or it sees the
  * closed bit and stays out. There is no moment in between.
  *
- * netd has two gates: the receive gate of the bridge and the submit gate of
- * the stack. docs/threading.md describes how they fit into a shutdown.
+ * netd has one gate, the submit gate of the stack. docs/threading.md describes how
+ * it fits into a shutdown.
  */
 
 #ifndef __NETD_UTIL_GATE_H__

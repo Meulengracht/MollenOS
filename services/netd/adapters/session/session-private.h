@@ -28,8 +28,8 @@
  * Everything here assumes single-threaded access per adapter. There are no
  * locks inside the adapter core, completions never fire reentrantly inside
  * another core call, and the packet path uses no extra synchronization. In
- * netd, the registry serializes calls under its lock (g_lock in
- * registry-lock.c). Host tests drive these functions directly on one thread.
+ * netd only the stack worker calls the registry, and so the core, while it runs.
+ * Host tests drive these functions directly on one thread.
  *
  * Core rules the adapter relies on:
  * - An active session talks to one driver and one session (ID + generation).

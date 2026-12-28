@@ -113,20 +113,16 @@ its pass and sends requests to them after the pass
 (`NetworkAdapterRegistryRunMessage` and `NetworkAdapterRegistryEndPass` in
 [registry.c](../adapters/registry/registry.c)). The registry has no job of its own.
 Each port has a dedicated Gracht client, and the clients are in the event set of
-that worker. The shared registry lock (`g_lock` in
-[registry-lock.c](../adapters/registry/registry-lock.c)) serializes public API calls,
-driver messages, session state changes and callbacks. The worker takes it once for
-each message and once for each port that it visits after the pass, and releases it
-before the next one. The lock is handed to waiting callers in order. A
-caller on another job, for example a device event, therefore waits for one message
-or one visit at most. A visit is limited by `NET_ADAPTER_REQUEST_BUDGET` requests,
-plus the consumer callbacks they trigger. A driver attach, which creates a Gracht client
-and the adapter, also runs inside one such section.
-`NetworkAdapterRegistryGetLockStats` reports the wait of callers (counted
-without a clock reading unless the lock was taken) and the longest visit of the
-worker.
+that worker. While that worker runs, nobody else calls the registry, so the registry
+takes no lock. A device event of deviced is a command for the worker
+(`NetworkRuntimeCallWorker` in [runtime.c](../runtime/runtime.c)). A visit of a port
+after the pass is limited by `NET_ADAPTER_REQUEST_BUDGET` requests, plus the consumer
+callbacks they trigger. A driver attach, which creates a Gracht client and the
+adapter, also runs inside one such visit. `NetworkAdapterRegistryEndPass` returns the
+time of all visits after a pass, and the latency report of the worker shows the
+longest one.
 
-Public functions perform local actions under that lock, such as reserving a TX
+Public functions perform local actions, such as reserving a TX
 slot, queuing a frame or setting a stop flag. The worker sends the resulting
 protocol requests. Lifecycle API success means the request was recorded; it does
 not mean a remote stop or close has completed.
@@ -143,9 +139,10 @@ the next deadline of a port or of the stack, and at most 100 ms. A port with mor
 requests than its budget, or a message that is left, causes an immediate next round.
 Retry deadlines use monotonic time.
 
-The core `NetAdapter*` API has no internal locks. Its callers must serialize all
-access. Host tests can drive it directly without the service or Gracht transport.
-Production callers use the synchronized `NetworkAdapterRegistry*` wrappers.
+The core `NetAdapter*` API has no internal locks, and neither has the registry in
+front of it. Its callers must serialize all access, which the stack worker does by
+being the only one. Host tests can drive the core directly without the service or
+Gracht transport. Production callers use the `NetworkAdapterRegistry*` functions.
 
 ## Consumer integration
 
@@ -169,18 +166,18 @@ the instance of a session that has ended, also while the port keeps that
 instance and waits for a replacement driver.
 
 Precondition for callbacks: return promptly and never call back into either the
-adapter core or `NetworkAdapterRegistry*`. Callbacks run synchronously with the
-registry lock held, on the stack worker or on the thread of a caller that
-removes a device, installs the hooks, starts a port or retries one (see
+adapter core or `NetworkAdapterRegistry*`. Callbacks run synchronously on the stack
+worker, while the session is in the middle of a step. Only the replay of a runtime
+that is started again runs on another thread, before the worker exists (see
 [Threads and locks](threading.md)). Enqueue accepted packets or completion
 information into a bounded consumer queue, then perform further work outside the
 callback.
 
 `ReceivePacket` can accept a packet for later processing; that packet needs
 exactly one later `NetworkAdapterRegistryRxRelease`. A frame that no consumer
-takes is dropped and counted in `RxDropped`. A direct TX packet can be filled outside the
-lock between `NetworkAdapterRegistryTxAcquire` and submit/cancel. The caller
-must synchronize any transfer of the token to another thread.
+takes is dropped and counted in `RxDropped`. A direct TX packet can be filled between
+`NetworkAdapterRegistryTxAcquire` and submit/cancel. The caller must synchronize any
+transfer of the token to another thread.
 
 ## Current implementation limits
 

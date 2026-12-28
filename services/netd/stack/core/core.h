@@ -49,14 +49,12 @@ typedef struct NetCore NetCore_t;
  * @brief Everything a stack needs. Packets, Bridge and the capacities are
  * allocated once, by NetCoreCreate. MaxInterfaces is at most Bridge.MaxPorts.
  *
- * Bridge holds the limits of the bridge and the registry it calls. The stack
- * connects the bridge to its worker, so it overwrites Bridge.Wake and
- * Bridge.WakeContext. The caller leaves those empty.
+ * Bridge holds the limits of the bridge and the registry it calls.
  *
  * Now reads the clock of the stack, with ClockContext as its context. Wake
  * wakes the thread that runs the stack, with WakeContext as its context. Any
  * thread may call it, and it may be NULL when the caller runs the passes
- * itself. The bridge calls it from its hooks too.
+ * itself. The hooks of the bridge do not call it.
  *
  * Random supplies 32-bit random values for protocol modules (ephemeral ports,
  * transaction IDs and delays), with RandomContext as its context. It is
@@ -123,10 +121,9 @@ typedef struct NetCoreStats {
     uint64_t BindingsShortOfTxSlots;
     // Latency measurements. A pass should end within MaxPassNanoseconds, plus
     // at most one item per work source. PassOverruns counts the passes that did
-    // not, which means one work item took long, for example while it waited for
-    // the adapter registry lock. TimerLate is how long after its deadline a
-    // timer was dispatched, summed over TimersDispatched timers, with the
-    // largest.
+    // not, which means one work item took long. TimerLate is how long after its
+    // deadline a timer was dispatched, summed over TimersDispatched timers, with
+    // the largest.
     uint64_t Passes;
     uint64_t PassOverruns;
     uint64_t PassMaxNanoseconds;

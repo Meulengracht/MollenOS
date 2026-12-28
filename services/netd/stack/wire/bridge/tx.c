@@ -25,9 +25,6 @@
  * No frame waits in the bridge. A sender that gets OS_EBUSY waits itself and
  * begins again later, so an adapter slot is only held while its frame is
  * written. One frame can be open at a time.
- *
- * Every function here runs on the stack worker, except NetBridgeTxSplitCookie,
- * which the hook side uses too.
  */
 
 #include "bridge-private.h"
@@ -40,18 +37,15 @@ NetBridgeTxInit(
 {
     uint32_t i;
 
-    // The free list is a stack. It is filled in reverse, so the records are
-    // handed out in rising order.
+    // The records are zero from their allocation, which is NET_BRIDGE_TX_FREE with
+    // generation zero. The free list is a stack. It is filled in reverse, so the
+    // records are handed out in rising order.
     for (i = 0; i < bridge->Config.TxRecords; i++) {
-        atomic_init(&bridge->Tx[i].Identity, NetBridgeTxIdentityMake(0, NET_BRIDGE_TX_PHASE_IDLE));
-        atomic_init(&bridge->Tx[i].Device, 0);
-        atomic_init(&bridge->Tx[i].Port, 0);
-        atomic_init(&bridge->Tx[i].InstanceId, 0);
-        atomic_init(&bridge->Tx[i].AdapterStatus, 0);
         bridge->TxFree[i] = bridge->Config.TxRecords - 1 - i;
     }
     bridge->TxFreeCount = bridge->Config.TxRecords;
     bridge->TxOpenRecord = NET_BRIDGE_TX_NO_RECORD;
+    NetIndexListInit(&bridge->TxAdapterResults);
 }
 
 uint64_t
@@ -153,8 +147,8 @@ __CheckBinding(
 // record that the next frame will take. The record is still on the free list,
 // so a refusal of the adapter costs no record and no generation. The adapter
 // identity is stored first, because every later call for the record, and the
-// check of its result, uses the stored values. Nothing reads them while the
-// record is free.
+// check of its result, uses the stored values. A late result of the last use is
+// refused while the record is free, whatever these values are.
 static oserr_t
 __AcquireAdapterSlot(
     _In_ NetBridge_t*          bridge,
@@ -164,9 +158,9 @@ __AcquireAdapterSlot(
     const NetBridgeBackend_t* backend = &bridge->Config.Backend;
     oserr_t                   oserr;
 
-    atomic_store_explicit(&record->Device, current->Config.Device, memory_order_relaxed);
-    atomic_store_explicit(&record->Port, current->Config.Port, memory_order_relaxed);
-    atomic_store_explicit(&record->InstanceId, current->Binding.InstanceId, memory_order_relaxed);
+    record->Device = current->Config.Device;
+    record->Port = current->Config.Port;
+    record->InstanceId = current->Binding.InstanceId;
     oserr = backend->TxAcquire(
         backend->Context,
         current->Config.Device,
@@ -194,23 +188,17 @@ __TakeRecord(
     NetBridgeTxRecord_t* record;
     uint32_t             interfaceSlot = binding->Interface.Slot;
     uint32_t             recordIndex;
-    uint32_t             generation;
 
     recordIndex = bridge->TxFree[--bridge->TxFreeCount];
     record = &bridge->Tx[recordIndex];
-    generation = NetBridgeTxIdentityGetGeneration(atomic_load_explicit(&record->Identity, memory_order_relaxed)) + 1;
 
     record->State = NET_BRIDGE_TX_BUILDING;
+    record->Generation++;
     record->Binding = *binding;
     record->Class = packetClass;
     record->Sender = sender;
     memset(&record->Completion, 0, sizeof(record->Completion));
     record->RetryAt = 0;
-    atomic_store_explicit(
-        &record->Identity,
-        NetBridgeTxIdentityMake(generation, NET_BRIDGE_TX_PHASE_BUILDING),
-        memory_order_release
-    );
 
     bridge->TxInUse++;
     if (packetClass == NET_PACKET_CLASS_DATA) {
@@ -231,7 +219,6 @@ NetBridgeTxFree(
 
     memset(&record->Token, 0, sizeof(record->Token));
     memset(&record->Completion, 0, sizeof(record->Completion));
-    NetBridgeTxSetPhase(&record->Identity, NET_BRIDGE_TX_PHASE_IDLE);
 
     bridge->TxInUse--;
     if (record->Class == NET_PACKET_CLASS_DATA) {
@@ -241,10 +228,10 @@ NetBridgeTxFree(
     }
 
     // A wrapped generation could make an old cookie match a new transmit.
-    // The record leaves service before that can happen. The generation is the
-    // 32 bit part of the identity, so its limit is checked here and not with
-    // the 64 bit helper of util/slot.h.
-    if (NetBridgeTxIdentityGetGeneration(atomic_load_explicit(&record->Identity, memory_order_relaxed)) == UINT32_MAX) {
+    // The record leaves service before that can happen. The cookie has 32 bits for
+    // the generation, so its limit is checked here and not with the 64 bit helper
+    // of util/slot.h.
+    if (record->Generation == UINT32_MAX) {
         record->State = NET_BRIDGE_TX_RETIRED;
         WARNING("NET-BRIDGE: transmit record %u ran out of generations and is retired", recordIndex);
         return;
@@ -265,9 +252,9 @@ NetBridgeTxCancelAdapterSlot(
 
     oserr = backend->TxCancel(
         backend->Context,
-        NetBridgeTxGetDevice(record),
-        NetBridgeTxGetPort(record),
-        NetBridgeTxGetInstance(record),
+        record->Device,
+        record->Port,
+        record->InstanceId,
         &record->Token
     );
     if (oserr == OS_EOK) {
@@ -320,7 +307,6 @@ __FindOpenFrame(
     NetBridgeTxRecord_t* record;
     uint32_t             recordIndex;
     uint32_t             generation;
-    uint64_t             identity;
 
     if (!NetFrameIsOpen(frame)) {
         return false;
@@ -332,8 +318,7 @@ __FindOpenFrame(
     }
 
     record = &bridge->Tx[recordIndex];
-    identity = atomic_load_explicit(&record->Identity, memory_order_relaxed);
-    if (record->State != NET_BRIDGE_TX_BUILDING || NetBridgeTxIdentityGetGeneration(identity) != generation) {
+    if (record->State != NET_BRIDGE_TX_BUILDING || record->Generation != generation) {
         return false;
     }
     *recordIndexOut = recordIndex;
@@ -352,7 +337,6 @@ NetBridgeTxBegin(
     NetInterface_t       current;
     uint32_t             interfaceSlot;
     uint32_t             recordIndex;
-    uint32_t             generation;
     uint32_t             limit;
     oserr_t              oserr;
 
@@ -425,8 +409,7 @@ NetBridgeTxBegin(
         limit = record->Token.Capacity;
     }
 
-    generation = NetBridgeTxIdentityGetGeneration(atomic_load_explicit(&record->Identity, memory_order_relaxed));
-    oserr = NetFrameInit(frameOut, record->Token.Data, limit, NetBridgeTxMakeCookie(generation, recordIndex));
+    oserr = NetFrameInit(frameOut, record->Token.Data, limit, NetBridgeTxMakeCookie(record->Generation, recordIndex));
     if (oserr != OS_EOK) {
         // The adapter handed out a slot without memory or without room.
         ERROR("NET-BRIDGE: the adapter slot of transmit record %u cannot hold a frame (capacity %u): %u",
@@ -438,10 +421,8 @@ NetBridgeTxBegin(
     return OS_EOK;
 }
 
-// Hands the written frame of a record to the adapter. The SUBMITTING phase is
-// published first, because the adapter identity of the record must be visible
-// before the adapter can call back, and the hook may run before Submit returns.
-// Returns the status of Submit.
+// Hands the written frame of a record to the adapter. Submit calls no hook, so the
+// result cannot come before the record is SUBMITTED. Returns the status of Submit.
 static oserr_t
 __SubmitFrame(
     _In_ NetBridge_t* bridge,
@@ -450,53 +431,22 @@ __SubmitFrame(
 {
     const NetBridgeBackend_t* backend = &bridge->Config.Backend;
     NetBridgeTxRecord_t*      record = &bridge->Tx[recordIndex];
-    uint64_t                  identity;
-    uint64_t                  cookie;
     oserr_t                   oserr;
 
-    identity = NetBridgeTxSetPhase(&record->Identity, NET_BRIDGE_TX_PHASE_SUBMITTING);
-    cookie = NetBridgeTxMakeCookie(NetBridgeTxIdentityGetGeneration(identity), recordIndex);
     oserr = backend->TxSubmit(
         backend->Context,
-        NetBridgeTxGetDevice(record),
-        NetBridgeTxGetPort(record),
-        NetBridgeTxGetInstance(record),
+        record->Device,
+        record->Port,
+        record->InstanceId,
         &record->Token,
         length,
-        cookie
+        NetBridgeTxMakeCookie(record->Generation, recordIndex)
     );
     if (oserr == OS_EOK) {
         // From here the adapter has the frame. Only its result is expected.
-        NetBridgeTxSetPhase(&record->Identity, NET_BRIDGE_TX_PHASE_SUBMITTED);
         record->State = NET_BRIDGE_TX_SUBMITTED;
     }
     return oserr;
-}
-
-// Ends the open frame after its Submit failed. The change to FAILED and the
-// result flag are one atomic step against the hook side. Either the hook sees
-// FAILED and faults the bridge, or the result flag is seen here. A result for
-// a frame whose submit failed is a broken promise of the adapter. Nobody can
-// tell whether the adapter still uses the slot, so the bridge faults and
-// keeps the record as it is. The registry stores the cookie only when Submit
-// succeeds, so this does not happen with it.
-static void
-__EndFailedSubmit(
-    _In_ NetBridge_t* bridge,
-    _In_ uint32_t     recordIndex,
-    _In_ oserr_t      submitStatus)
-{
-    NetBridgeTxRecord_t* record = &bridge->Tx[recordIndex];
-    uint64_t             identity;
-
-    identity = NetBridgeTxSetPhase(&record->Identity, NET_BRIDGE_TX_PHASE_FAILED);
-    if ((identity & NET_BRIDGE_TX_IDENTITY_HAS_RESULT) != 0) {
-        ERROR("NET-BRIDGE: transmit record %u got a result, but its submit failed: %u", recordIndex, submitStatus);
-        bridge->TxOpenRecord = NET_BRIDGE_TX_NO_RECORD;
-        NetBridgeFault(bridge, "transmit submit failed after its result arrived");
-        return;
-    }
-    __AbortOpenFrame(bridge);
 }
 
 oserr_t
@@ -531,15 +481,14 @@ NetBridgeTxCommit(
         return OS_EINVALPARAMS;
     }
 
-    // The hook side can fault the bridge at any time, also while a frame is
-    // being written.
+    // The bridge may have been stopped or faulted since the frame was begun.
     if (atomic_load(&bridge->State) != NET_BRIDGE_ADMITTING) {
         __AbortOpenFrame(bridge);
         return OS_ENOTCONNECTED;
     }
 
-    // The completion and the checksum request must be in place before Submit,
-    // since the result may arrive before Submit returns.
+    // The checksum request goes to the adapter with the token, so it must be in place
+    // before Submit.
     record->Completion = *completion;
     record->Token.Checksum = (NetAdapterTxChecksum_t) {
         .Start = checksum.Start,
@@ -549,7 +498,7 @@ NetBridgeTxCommit(
 
     oserr = __SubmitFrame(bridge, recordIndex, length);
     if (oserr != OS_EOK) {
-        __EndFailedSubmit(bridge, recordIndex, oserr);
+        __AbortOpenFrame(bridge);
         return oserr;
     }
 

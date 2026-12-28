@@ -33,10 +33,11 @@
 typedef struct NetworkLatencySample {
     // When the numbers were read, in monotonic nanoseconds.
     uint64_t Time;
-    // The longest pass, the longest wait for the adapter registry lock and the
-    // latest timer, in nanoseconds.
+    // The longest pass, the longest end of a pass and the latest timer, in
+    // nanoseconds. The end of a pass is the time the worker spends on the adapter
+    // ports after it (NetworkAdapterRegistryEndPass). It is not part of the pass.
     uint64_t PassMax;
-    uint64_t LockWaitMax;
+    uint64_t EndPassMax;
     uint64_t TimerLateMax;
     // The number of passes that ran over their budget.
     uint64_t PassOverruns;
@@ -58,7 +59,7 @@ NetworkLatencyCheckIsDue(
  * @brief Tells if the numbers got worse in a way that is worth a report. One of
  * these is enough:
  *
- *   - The longest pass, the longest lock wait or the latest timer is a new
+ *   - The longest pass, the longest end of a pass or the latest timer is a new
  *     worst case and is above the budget.
  *   - The number of overruns reached a power of two (1, 2, 4, 8, ...) since the
  *     last check. A worker that keeps running over its budget is reported ever

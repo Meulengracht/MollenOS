@@ -253,17 +253,14 @@ __CreateTables(
 }
 
 // Creates the bridge on the packet context and the interface table of the
-// stack. The bridge wakes the worker of the stack.
+// stack.
 static oserr_t
 __CreateBridge(
     _In_ NetCore_t* core)
 {
-    NetBridgeConfig_t bridgeConfig = core->Config.Bridge;
-    oserr_t           oserr;
+    oserr_t oserr;
 
-    bridgeConfig.Wake = core->Config.Wake;
-    bridgeConfig.WakeContext = core->Config.WakeContext;
-    oserr = NetBridgeCreate(&bridgeConfig, core->Packets, core->Interfaces, &core->Bridge);
+    oserr = NetBridgeCreate(&core->Config.Bridge, core->Packets, core->Interfaces, &core->Bridge);
     if (oserr != OS_EOK) {
         ERROR("NET-CORE: creating the bridge failed: %u", oserr);
         return oserr;

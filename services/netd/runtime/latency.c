@@ -60,7 +60,7 @@ NetworkLatencyIsWorse(
     _In_ uint64_t                      budget)
 {
     return __IsNewWorstCase(last->PassMax, current->PassMax, budget) ||
-           __IsNewWorstCase(last->LockWaitMax, current->LockWaitMax, budget) ||
+           __IsNewWorstCase(last->EndPassMax, current->EndPassMax, budget) ||
            __IsNewWorstCase(last->TimerLateMax, current->TimerLateMax, budget) ||
            __ReachedPowerOfTwo(last->PassOverruns, current->PassOverruns);
 }

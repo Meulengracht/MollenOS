@@ -272,28 +272,24 @@ an absent checksum. See [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html) an
 The existing [RX API](../adapters/session/rx.c) offers either a pool packet or an adapter
 copy packet through `ReceivePacket`. Both have one eventual release obligation.
 Their storage remains readable through adapter stop and close until release.
-The hook executes with the registry lock held, so it cannot invoke a
+The hook executes inside a call of the registry, so it must not invoke a
 `NetworkAdapterRegistry*` operation.
 
-Preallocate RX records and two bounded queues per bridge input: records ready
-for the stack worker, and free records returned to the hook side. A record
-holds the original token, interface instance, device/port and return state. The
-record remains reserved through parsing, shared views and deferred release.
+Preallocate RX records and keep them in two lists: records ready for the stack worker,
+and free records. A record holds the original token, interface instance, device/port and
+return state. The record remains reserved through parsing, shared views and deferred
+release.
 
-The hook side is one logical producer under the existing adapter lock.
-The stack worker is the consumer. Publication uses release/acquire ordering on
-32-bit queue indices, with capacity below half the index range and tested modular
-distance checks. Keep the counters on separate cache lines. A future adapter
-with parallel queue hooks needs one queue pair per producer or a different
-queue implementation. It cannot simply share this producer index.
+The hooks run on the stack worker, so the lists need no atomics. Until 2026-12-28 they
+were rings for one producer and one consumer. A future adapter with hooks on another
+thread needs its own way to hand its frames to the worker.
 
 The receive flow is:
 
 1. Verify that the bridge accepts the reported interface instance and obtain a
    free RX record. If none is available, return `false` without taking the token.
-2. Store the offered token once, publish the record to the ready queue and return
-   `true`. Ready-queue capacity covers all RX records, so publishing a reserved
-   record cannot fail. Notification failure does not undo publication.
+2. Store the offered token once, add the record to the ready list and return `true`.
+   Adding a record to a list cannot fail.
 3. The worker imports the bytes as external read-only storage and creates a
    sealed packet. If core descriptor or storage credits are unavailable, it
    schedules the original record for return without creating a packet.
@@ -302,7 +298,7 @@ The receive flow is:
    release the adapter-backed view.
 5. The last slice reference schedules an external return. The worker calls
    `NetworkAdapterRegistryRxRelease` outside all hook and bridge queue locks.
-6. On success, clear the record and publish it to the free queue. On failure,
+6. On success, clear the record and put it in the free list. On failure,
    preserve the token and record for retry or fault handling.
 
 A frame that `ReceivePacket` declines is dropped by the adapter, which counts
@@ -352,31 +348,24 @@ The worker performs these steps when a frame can run:
    errors follow the request's bounded retry/error policy.
 3. Copy packet slices directly into the acquired frame area with
    `NetPacketCopyTo`. Capacity excludes driver-private headroom and tailroom.
-4. Publish the TX record's immutable hook identity before calling
-   `NetworkAdapterRegistryTxSubmit`. The result record must already exist
-   because a hook can run as soon as the wrapper releases the adapter lock.
+4. Call `NetworkAdapterRegistryTxSubmit` with the cookie of the TX record. The
+   record already holds the adapter identity and the completion. The call runs no
+   hook, so the result comes after it.
 5. On submission success, stop using the adapter token and release the source
    packet. The adapter manages the frame from this point onward.
 6. On submission failure, the acquired token remains live. Call cancel and check
    its result independently. Failed cancellation keeps the token in a cleanup
    record and prevents record reuse.
 7. The `Transmitted` hook writes the terminal status into the reserved record
-   and publishes it for the worker. The worker delivers one TX result and returns
+   and adds the record to the list of results. The worker delivers one TX result and returns
    the record only after result consumption and any required cleanup.
 
-Keep submission progress and hook readiness separate. A hook may publish
-a result before the submitting thread resumes, and that thread must not overwrite
-it by setting a generic submitted state. Use an acquire/release publication flag
-or a dedicated completion queue with capacity reserved per TX record.
-
-A completion queue has room for every admitted TX record, so RX saturation cannot
-drop a TX result. Repeated or stale results are rejected without releasing a
-record twice. An unexpected hook after submission returned failure faults
-the bridge instead of guessing which side still uses the slot. So does a
-submission that fails after its result has arrived. The worker changes the
-phase to failed and reads the result flag in one atomic step, so the two
-orders cannot both be missed. The registry stores the cookie only when the
-submission succeeds, so it never does either.
+The hook takes a result only while the record is with the adapter (`SUBMITTED`), and
+the record is `RESULT_READY` from then on. Each record can be in the list of results
+once, so RX saturation cannot drop a TX result. Repeated and stale results are counted
+and release no record twice. Until 2026-12-28 the hook could run on another thread than
+the submit. The record then had an atomic identity word, and a result for a failed
+submit faulted the bridge.
 
 Queued cancellation reports one cancelled TX result. After adapter submission,
 the bridge must wait for the adapter's terminal result or a confirmed stop. A
@@ -404,7 +393,7 @@ effective configured MTU and a nonrepeating adapter-instance identity in the
 snapshot. Also provide an ordered state hook that publishes those values
 and state changes before packet hooks for the new instance. Packet hooks
 must identify that instance directly or refer to an immutable binding published
-under the same registry lock. Do not infer it from `(device, port)` alone.
+by the same hook side. Do not infer it from `(device, port)` alone.
 
 The current [snapshot](../adapters/session/session.h) includes `Info` and `Run`, but the
 selected `adapter->Mtu` is separate from `Info.current_mtu`, and run counters alone
@@ -412,7 +401,7 @@ do not identify replacement sessions. These additions affect netd's in-process
 API and tests. They need no change to `ctt_netadapter` ABI 2.
 
 Reserve lifecycle records separately from packet records. Removal disables new
-admission immediately at the hook-side port entry. Old queued packets still
+admission immediately at the port entry. Old queued packets still
 carry their old interface reference and are dropped/released safely. State
 notifications may coalesce snapshots only if instance changes and terminal
 removal cannot be hidden by a later update.
@@ -520,11 +509,10 @@ active. Cancel queued TX, finish current handlers, release all packet views and
 request adapter stop where needed. Drain accepted TX results and external returns.
 Only after those counts reach zero may the bridge detach hooks and free its pools.
 
-`NetworkAdapterRegistrySetHooks(NULL)` takes the registry lock, which excludes
-hooks already executing under that lock. It does not resolve queued records or
-device work. After detachment, join the stack worker before destroying its
-context. A failed driver stop or unresolved return leaves the bridge in a
-visible failed shutdown state with its records intact. Time passing does not
+Join the stack worker before `NetworkAdapterRegistrySetHooks(NULL)`. The hooks run on
+that worker, so none can run after the join. The call does not resolve queued
+records or device work. A failed driver stop or unresolved return leaves the bridge
+in a visible failed shutdown state with its records intact. Time passing does not
 permit a force-free.
 
 ## Testing and acceptance
@@ -541,24 +529,24 @@ external syscalls and scheduling boundaries, not the packet implementation.
 | Construction | Every allocation failure point, full slice tables, insufficient headroom, failed prepend/append/write leaving inputs unchanged, and no uninitialized bytes exposed. |
 | Parsing | Every header split position, unaligned input, zero-length reads, bounds at `UINT32_MAX`, and payload limits excluding Ethernet padding. |
 | Checksums | Independent byte-wise oracle, every split/alignment, odd-length chunks, empty updates, carry-heavy data, pseudo-headers, computed zero left unchanged and verification with the field included. |
-| RX bridge | Pool and copy tokens, full ingress queue, import failure, clone lifetime, removal while reading, notification failure and failed release preserving the token. |
-| TX bridge | Busy acquire, invalid frame size, removal during build, submission failure, cancellation failure, hook before submit returns, stale/repeated hooks and completion saturation. |
+| RX bridge | Pool and copy tokens, no free record, import failure, clone lifetime, removal while reading, one list per record and failed release preserving the token. |
+| TX bridge | Busy acquire, invalid frame size, removal during build, submission failure, cancellation failure, stale/repeated hooks, a result after the pass and completion saturation. |
 | Timers and work | Fake-time expiry, cancellation/update, equal deadlines, stale targets, repeated immediate timers, busy adapters, and guaranteed progress for every work class. |
 | Interfaces and routes | Driver replacement using the same device/port, effective MTU changes, longest prefix, tie-breaks, IPv6 scope and stale route references. |
 | Addresses and source selection | Zones, uniqueness, lifetimes that run out without a change of the table, each source rule in order, scope limits, bound sources and stale references. |
 | IP output | Joint choice of route and source, zones resolved once, neighbor and capacity waits, change of route or source while waiting, voided and final commits, charges given back once, completions that submit again, shutdown with committed requests. |
-| Shutdown | Admission stopped with queued RX, pending TX, shared views and failed returns. Destruction must refuse while any storage or hook remains live. A receive hook that has passed the admission check but not taken a record yet must keep the stack from reporting idle. |
-| Runtime and registry | The production registry, adapter core, bridge, worker and runtime in one program, with only the OS and the driver replaced: hook installation with state replay, receive return, transmit results, stop with a hook inside the bridge, stop with a transmit at the adapter, and a second start. |
+| Shutdown | Admission stopped with queued RX, pending TX, shared views and failed returns. Destruction must refuse while any storage or hook remains live. |
+| Runtime and registry | The production registry, adapter core, bridge, worker and runtime in one program, with only the OS and the driver replaced: hook installation with state replay, receive return, transmit results, stop while a hook runs, stop with a transmit at the adapter, and a second start. |
 
 Add property tests that reconstruct packet bytes from a simple contiguous model
 after each operation. Compare the model with the copy output. Fuzz operation
 sequences as well as malformed Ethernet input, checking invariants after every step. Keep release-failure records in the model so a test
 cannot pass merely because it discarded an unreachable allocation.
 
-Compile and run host tests with ASan/UBSan. Run threaded bridge publication tests
-under TSan separately, plus target compilation for i386, AMD64 and AArch64. A
-dedicated thread test must force hook-before-submit-return and sleep/wakeup
-interleavings. A fake clock alone cannot demonstrate memory-ordering correctness.
+Compile and run host tests with ASan/UBSan. Run the tests of the command queue, the
+submit gate and the Internet sockets under TSan separately, plus target compilation for
+i386, AMD64 and AArch64. A fake clock alone cannot demonstrate memory-ordering
+correctness.
 
 Implement this stage in four reviewable changes: storage and packet operations,
 cursors/checksums/Ethernet, deterministic interface/work/timer modules, then the
@@ -591,25 +579,25 @@ Names and behavior that differ from the text above:
 
 | Area | Implemented behavior |
 | --- | --- |
-| Extra files | `stack/util/ring.h` (single producer queue), `stack/core/command.h` and `stack/core/command-queue.h` (worker commands and their queue), `stack/operations/operation.h` (socket operations, removed on 2026-12-23), `stack/link/ethernet.h`, `stack/bridge/bridge.h`, and `stack/core/core.h` and `runtime.h`. |
+| Extra files | `stack/util/ring.h` (single producer queue, removed on 2026-12-28), `stack/core/command.h` and `stack/core/command-queue.h` (worker commands and their queue), `stack/operations/operation.h` (socket operations, removed on 2026-12-23), `stack/link/ethernet.h`, `stack/bridge/bridge.h`, and `stack/core/core.h` and `runtime.h`. |
 | Block selection | An append takes the smallest free block that holds the rest. If that class is empty it fills the largest free block and continues, within the slice limit. A prepend takes the smallest available block that holds the header, including larger classes when the smallest fitting class is exhausted. Both respect the packet class reserve. |
 | Adjacent slices | Slices of one storage record are not merged. Compacting is an explicit `NetPacketCopyRange`. |
 | External returns | `NetStorageNextReturn` takes the current time. The outcome is reported with `NetStorageCompleteReturn`, `NetStorageRetryReturn` or `NetStorageFailReturn`. A return that failed waits for its retry time, and `NetStorageNextReturn` takes the oldest one that is due, so a fresh return is never held back by a failed one. |
 | Adapter additions | `NetAdapterStatus_t` and a `State` callback on the adapter core, a `State` hook in `NetworkAdapterRegistryHooks_t`, `Mtu` and `InstanceId` in `NetAdapterSnapshot_t`. Installing the hooks reports the current state of every running adapter, so a late consumer knows each instance before its first packet. |
-| Lifecycle queue | The bridge keeps one published record per device and port, protected by a revision that is odd while it is being written, and queues the port entry once. Device, port, instance and state are read in one snapshot that the revision protects. A burst of state changes is coalesced. Physical removal has a separate revision that survives rediscovery, so the worker removes old configuration before attaching a new device. |
-| Transmit identity | The cookie is the record generation and record index. Generation, phase and the first-result flag are one atomic value (`Identity`), so a repeated result of an earlier use cannot be mistaken for a result of the current one. A record whose 32-bit generation is used up is retired. |
+| Lifecycle list | The bridge keeps the newest values of each device and port in its port entry, and puts the entry in a list once. A burst of state changes is coalesced. A physical removal sets a flag that survives rediscovery, so the worker removes old configuration before attaching a new device. The worker clears the flag after it has removed the interface. |
+| Transmit identity | The cookie is the record generation and record index. The record keeps the generation of its current use and the device, port and instance of the adapter, and a result must match all of them. A record whose 32-bit generation is used up is retired. |
 | Adapter identity | Every hook and every registry call on the packet path carries the instance: `ReceivePacket`, `Transmitted`, `Link`, `State`, `TxAcquire`, `TxSubmit`, `TxCancel` and `RxRelease`. The registry reports `OS_ENOENT` when the instance behind the device and port is another one. Transmit records store the instance and pass it to every adapter call, and the bridge compares it again on each hook. |
 | Worker commands | Other threads never change interface, route or timer state. `NetCoreSubmit` queues a `NetCommand_t` (admin state, route and address add and remove, interface removal, or a function that runs on the worker) in a bounded queue with many producers. The worker runs it in the command class and reports the result to the completion function. Commands name the logical interface by device and port. A nonzero instance must be the adapter attached when the command runs, otherwise the command fails with `OS_ENOENT`. |
 | Transmit admission | A frame is admitted by class. Data frames are limited per interface (`TxPerInterface`) and never take the `TxControlReserve` records, control frames only need a free record and are limited per interface by the reserve. With `TxPerInterface * (MaxPorts - 1) + TxControlReserve < TxRecords`, an interface that cannot send never keeps another interface from admitting a frame. The bridge does not require this, since a small test configuration may not need the guarantee, but the production values follow it. The runtime uses 8, 16 and 8 for 256 records. A data frame names the protocol that sends it (`enum NetFrameSender`, an argument of `NetBridgeTxBegin`). The bridge counts data frames per interface and sender, and keeps one place for each sender that has none there. One sender alone gets 6 of the 8. |
 | Control reserve | A packet has a class: data or control (`NetPacketClass`). The context sets aside `ControlPackets` descriptors and `ControlBlocks[pool]` blocks per block pool for control packets (ARP, neighbor discovery, ACKs and similar replies). Data packets can only use the rest, so their limit is `MaxPackets - ControlPackets` descriptors and `BlockCount - ControlBlocks` blocks per block pool, and the reserve is free however much data is held. Control packets can use no more than the reserve, so control traffic is bounded too. A control builder is created with `NetPacketCreateWithClass`. Every block it takes, by append or prepend, is charged to the control reserve, and the charge ends when the block returns to its pool. Clones and copies keep the class of their source, and imported receive frames are data. A refusal is `OS_EBUSY` as for any exhausted pool, and a context without a reserve refuses control packets. The reserve must be smaller than every block pool, so data packets keep some. The runtime default is 64 descriptors and 64 and 16 blocks of the 256 byte and 2 KiB block pools. `NetBridgeTxBegin` reserves transmit records the same way, so a control frame is sent from its own records. The packet class reaches the transmit bridge. Every IP packet is a data frame, except one that waited for its neighbor: it leaves as a control frame, so the data under way does not hold it back. Data and control frames have separate record limits per interface, so either class makes progress. Per-flow scheduling remains a later concern. |
 | Socket operations | Removed on 2026-12-23. Each Internet socket now has one request slot in its record, for a bind, connect or listen (see section 3 of [inet-sockets-design.md](inet-sockets-design.md)). The rest of this row records the engine as it was built. `operations/operation.[ch]`, `engine.c`, `endpoint.c` and `passes.c`. A worker command is reported when its function returns, which fits configuration but not a connect, send or receive that ends later. An operation record (`NetOpRequest_t`, typed as bind, connect, accept, send or receive) lives from `NetOpSubmit` until its completion is delivered. Its states are QUEUED (accepted), STARTING, PENDING (the Start handler returned `OS_EINPROGRESS`: dispatched, not ended) and DONE, so a dispatched operation is never mistaken for a completed one. A socket is an endpoint (`NetOpEndpointOpen`) with a client and an opaque key. The engine never reads the object behind the key. The caller keeps it alive until the `Released` hook runs, which is only after the endpoint is closed and each of its operations has ended and been delivered or dropped. This replaces holding the manager execution lock across a worker hand-off: validation of a handle does not keep the socket alive, but the endpoint does. The Start and Cancel handlers get the time of the work item that runs them. A request has an ID chosen by the client, which names it in a cancel. Send and receive are charged their length in bytes, and every request its descriptors, against limits for the whole engine, the client and the endpoint, checked at accept and given back when the operation ends. The record taken at accept is also the completion record, so ending an operation needs no new memory and cannot fail. A consumer that has no room (`Deliver` returns `OS_EBUSY`) holds back only its own endpoint, and the undelivered records still count against the operation limits. Cancel, close and client close need no queue space, since they only set flags and link records that exist into lists where each record occurs at most once. They work while every submission is refused. A queued operation ends at once with `OS_ECANCELLED`. A pending operation calls Cancel once. `OS_EOK` ends it immediately; `OS_EINPROGRESS` keeps its endpoint and charges until `NetOpComplete` confirms that access has stopped. Cancellation preserves the final transferred byte count. A delivery resume arriving during a blocked Deliver callback is latched for the next attempt. Shutdown also waits for producer wake callbacks to return. Closing an endpoint cancels all its operations and drops its completions, because nobody waits for them. All state is behind one mutex that is never held while a handler or hook runs. The engine is a protocol module that `NetOpAdd` adds to a stack. Its work runs in the module slot of the pass (`WORK_MODULE` in `stack/core/pass.c`), it takes part in the shutdown, and it wakes the worker through `WakeWorker` of the module services after other threads add work. The stack does not know it. `NetProtocolsAdd` adds it before the Internet socket layer (`stack/inet`, see [inet-sockets-design.md](inet-sockets-design.md)), which configures its hooks and handlers on the engine: each Internet socket is an endpoint, bind and connect are operations, and the Released hook is where a socket ends. The local socket domain still runs under the manager execution lock. |
 | Command admission | `NetCoreSubmit` enters a gate (a counter and a closed bit in one atomic) before it publishes, and leaves it after. Shutdown and destroy close the gate and are idle only when no submitter is inside and the queue is empty, so a command that was accepted always runs and is reported, and none is accepted after idle. |
-| Receive admission | Receive hooks enter a gate (a counter and a closed bit in one atomic), like command submission does. `NetBridgeStopAdmission` closes it, and the bridge is idle only when no hook is inside, so a hook that was between the admission check and taking a record is counted. Without it, shutdown could report idle, the worker could leave, and the hook could then queue a buffer that nobody drains. |
-| Runtime shutdown | The worker never gives up. `NetworkRuntimeStop` waits for a bounded time and can be called again. Between calls the worker, hooks and records stay in place. |
+| Receive admission | `NetBridgeOfferRx` refuses every frame once `NetBridgeStopAdmission` or a fault has changed the state of the bridge. The hook and the shutdown both run on the stack worker, so no hook can be halfway through when the bridge reports idle. A gate counted the hooks until 2026-12-28. |
+| Runtime shutdown | The worker never gives up on the stack. `NetworkRuntimeStop` waits for a bounded time and can be called again. Between calls the worker, hooks and records stay in place. Once the stack is idle the worker removes the hooks, closes the ports and leaves, for which it takes 4 seconds at most. |
 | Path selection | `NetPathSelect` chooses among routes whose interface can carry frames now, and returns the MTU. `NetPathIsCurrent` compares the route and interface generations. `NetRouteTableLookup` stays the raw prefix lookup. |
 | Protocol modules | `NetCoreAddModule` adds a module (`NetModule_t` in `stack/core/module.h`): the EtherTypes it receives, its timer and interface-event functions, and its part in the shutdown. A module is told once to quiesce, the stack is idle only when every module is, and the stack frees its modules when it is destroyed. See the [protocol module interface](protocol-module-design.md). |
 | Frames in adapter slots | No frame waits in the bridge, and the egress queues of the text above are gone. A sender begins a frame (`NetBridgeTxBegin`), which takes a transmit record and an adapter slot, writes the frame into the slot through `NetFrame_t` and commits or aborts it within the same work item. Every refusal comes back at once: `OS_EBUSY` without a record or a free adapter slot, `OS_ENOENT` for a binding that is gone, `OS_ENOTCONNECTED` for an interface that cannot send. A failed commit is reported the same way, so the completion function only sees results of the adapter. The sender waits and tries again. An interface that cannot send still holds at most its share of records, and adapter slots belong to one adapter. See the [direct transmit build design](tx-direct-build-design.md). |
-| Port entries | The bridge has one port entry per concurrent device and port. A release names the exact terminal revision processed by the worker. Reuse requires that revision to remain current, all received buffers to have returned and the logical interface to have been removed. The worker asks once, and the bridge keeps the request until these hold. A closed interface keeps its port entry so a later physical removal still reaches it. A buffer that cannot be returned keeps its port entry. |
+| Port entries | The bridge has one port entry per concurrent device and port. The worker asks for the release of an entry after it has processed a terminal state. The entry is freed when all received buffers have returned and the logical interface has been removed. The worker asks once, and the bridge keeps the request until these hold or a new report arrives. A closed interface keeps its port entry so a later physical removal still reaches it. A buffer that cannot be returned keeps its port entry. |
 | Late consumers | Installing the hooks replays the state of each running adapter and then its link, because the adapter reports a link only when it changes. |
 | Packet metadata | Layer ranges and checksum results can only be set on a sealed packet, so they can never describe bytes that later change. The origin can be set at any time. |
 | Destroy | `NetCoreDestroy` checks the bridge, the command queue and every count of the packet layer before it frees anything, so a refusal leaves the whole stack usable. |
@@ -619,7 +607,7 @@ Names and behavior that differ from the text above:
 | IP output | `output/output.[ch]`, `output-send.c` and `output-select.c`. A transport sends one packet with `NetOutputSend`: destination with zone, optional source and interface, protocol, IP attributes, a `WriteSegment` function with the length of its segment, the sender for the bridge and a completion. ICMP, UDP and TCP send this way. The call resolves the zone to an interface (RFC 4007 section 7), chooses, looks up the neighbor, writes the frame and commits it, and keeps nothing. `NetOutputSelectChoice`, which is internal to output (`output-private.h`), chooses the interface, next hop and source together (RFC 6724 section 4): routes are ranked as in `NetPathSelect`, and a route is only usable when its interface has a source for the destination, so a better route without an address never hides a worse route with one. The choice (`NetOutputChoice_t`) holds the path with its binding, the source and its lifetime change, the generations, the neighbor, the path MTU and the effective MTU. The neighbor cache, the path MTU function and the frame builder are set per address family (`NetOutputSetNeighbors`, `NetOutputSetPathMtu`, `NetOutputSetBuilder`), so ARP, neighbor discovery and the IP modules plug in without a change here. The call ends in one of four ways. The bridge has the frame (`OS_EOK`). The link address is being asked for (`OS_EINPROGRESS`): the finished frame waits in a packet block on the neighbor entry, at most 4 per entry, the oldest makes room for a fifth, and the frames leave in order when the answer arrives. There is no room (`OS_EBUSY`), and the sender tries again later. Or the packet cannot be sent, for example with `OS_ENOENT` or `OS_ENOTCONNECTED` when the binding is gone. The completion runs once in the first two cases, with the transmit result or the reason the frame was dropped, and never in the others. It must not send. A frame keeps the route and the header values it was built with, and a datagram is never sent twice. A datagram larger than the lower of the interface and path MTU fails with `OS_EMSGSIZE`, since fragmentation is not done here. An interface without an adapter (loopback) fails with `OS_ENOTSUPPORTED` until loopback delivery exists. Until 2026-12-23 output kept a request for every packet, with waits, a new choice after a change, limits per account and a work source of its own. A silent host could hold all of them. |
 | Output finalization | `NetOutputQueryChoice` uses the same path, source and PMTU selection as a send. The PMTU function receives the selected path and source, so separate paths to one destination can keep separate limits. The IP attributes of a packet carry hop limit, traffic class, flow label and fragmentation policy. After selection, the builder of the address family appends the link and IP headers to the frame, and the `WriteSegment` function of the packet appends the transport header and the payload, with the chosen source in its pseudo-header checksum. The packet names the length of that segment (`SegmentLength`), so the IP header and the MTU check do not wait for it. Connected transports must bind a source explicitly. |
 | Output cancellation | Removed on 2026-12-23. A packet that output took cannot be cancelled. Its completion runs when the frame has left or was dropped. The bridge still cancels a slot at the adapter, for a frame that is aborted or whose submit failed. |
-| Wake-up | The adapter worker signals a latched event once per hook. The sleep protocol with conditional signal suppression is not used, so it needs no interleaving proof. |
+| Wake-up | No hook signals the worker, which runs the hooks itself (since 2026-12-28). A source with a report or a result that waits is due at once. Other threads signal a latched event for each command and socket request. |
 
 ### Packet API in use
 
@@ -670,31 +658,26 @@ the rules are recorded here.
   built, so it keeps its route. It ends when its link or interface is lost. (Until
   2026-12-23 the wait was an output request, which chose again after a change.)
 
-The adapter registry still serializes packet-path calls under one lock, so more
-stack workers would not by themselves raise throughput. Multi-queue support and
+The adapter registry belongs to the one stack worker, so more stack workers would
+need a split of the registry first. Multi-queue support and
 cross-worker packet transfer should follow measured, working dual-stack behavior.
 
 The time budget of a stack pass is checked between work items, so it does not
-bound a wait inside one item. A backend call (transmit acquire, submit, cancel
-and receive release) waits for the registry lock, which the registry worker holds
-while it services a port. The worker now holds it for one port at a time and
-hands it on in order, so the wait is bounded by one port's budgeted work, not by
-a sweep of all ports. This only narrows the problem. Three measurements show how
-much is left, and the runtime logs a warning (at most once per second) when one
-gets worse than the pass budget:
+bound one item that takes long. The end of a pass, which sends the requests to the
+drivers and attaches new ones, is outside that budget. Three measurements show how
+much is lost to both, and the runtime logs a warning (at most once per second) when
+one gets worse than the pass budget:
 
-- `NetworkAdapterRegistryLockStats_t` (from
-  `NetworkAdapterRegistryGetLockStats`): the longest wait of a caller, how many
-  waits there were, and the longest hold of the worker.
+- The longest end of a pass, which `NetworkAdapterRegistryEndPass` measures.
 - `NetCoreStats_t.PassOverruns` and `PassMaxNanoseconds`: passes that ran over
   `MaxPassNanoseconds`, so one item was slow.
 - `NetCoreStats_t.TimerLateMaxNanoseconds` and `TimerLateTotalNanoseconds`: how
   late timers ran.
 
-Collect them in the in-guest integration runs with traffic on several ports and
-a pending driver attach. If the waits stay above the pass budget, the next steps
-are, in order: move driver attach out of the locked section, give each port its
-own lock for polling and consumer hooks, and then replace the transmit and
-receive-release calls with bounded hand-offs (a queue the adapter worker drains)
-so that the stack worker never waits for the registry at all.
+Until 2026-12-27 a backend call could also wait for the lock of the registry, and the
+report showed that wait. The lock is gone (stage 5 of
+[one-worker-design.md](one-worker-design.md)). Collect the numbers in the in-guest
+integration runs with traffic on several ports and a pending driver attach. If the
+end of a pass stays above the budget, the driver attach is the first part to move out
+of it.
 

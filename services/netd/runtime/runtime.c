@@ -16,7 +16,8 @@
  *
  *
  * NetworkRuntimeStart and NetworkRuntimeStop: the order in which the stack,
- * the worker and the hooks are started and stopped.
+ * the hooks and the worker are started and stopped. Also the functions through
+ * which other threads reach the running stack.
  */
 
 #include "runtime-private.h"
@@ -30,8 +31,10 @@
 #include <threads.h>
 
 // How long one call of NetworkRuntimeStop waits for the worker to finish. The worker
-// itself never gives up. It keeps draining until the adapter has given
-// everything back, so a late completion always finds its consumer.
+// itself never gives up on the stack. It keeps draining until the adapter has given
+// everything back, so a late completion always finds its consumer. Only the close of
+// the ports that follows has a limit of its own, which is shorter than this one
+// (worker.c).
 #ifndef __STOP_TIMEOUT_NANOSECONDS
 #define __STOP_TIMEOUT_NANOSECONDS 5000000000ULL
 #endif
@@ -139,10 +142,10 @@ __CreateEvents(
     return OS_EOK;
 }
 
-// Creates the events of the worker and gives them to the adapter registry. Only
-// the first start does this. From then on the registry and its ports use both
-// descriptors, so they stay open until netd exits, and a later start of the
-// runtime uses the same ones. A failure leaves nothing open.
+// Creates the events of the worker and gives the event set to the adapter
+// registry. Only the first start does this. From then on the ports of the registry
+// use the set, so both descriptors stay open until netd exits, and a later start of
+// the runtime uses the same ones. A failure leaves nothing open.
 static oserr_t
 __PrepareEvents(
     _In_ NetworkRuntime_t* runtime)
@@ -159,7 +162,7 @@ __PrepareEvents(
         return oserr;
     }
 
-    oserr = NetworkAdapterRegistryInitialize(runtime->EventSet, runtime->Wake);
+    oserr = NetworkAdapterRegistryInitialize(runtime->EventSet);
     if (oserr != OS_EOK) {
         ERROR("NET-RUNTIME: failed to initialize the adapter registry: %u", oserr);
         __CloseEvents(runtime);
@@ -187,6 +190,19 @@ __CreateStack(
     return __AddModules(runtime);
 }
 
+// Installs the hooks of the stack in the adapter registry. The bridge and the wake
+// event exist, which is all that a hook needs. An adapter that is present is
+// reported to the bridge here, on this thread, and the first pass finds the report.
+static void
+__ConnectAdapters(
+    _In_ NetworkRuntime_t* runtime)
+{
+    NetworkAdapterRegistryHooks_t hooks;
+
+    NetBridgeGetAdapterHooks(NetCoreGetBridge(runtime->Core), &hooks);
+    NetworkAdapterRegistrySetHooks(&hooks);
+}
+
 // Queues the worker as a detached job, so it gets an execution unit of its
 // own. The worker runs passes in every state but NETWORK_RUNTIME_STOPPING, so
 // it can start before the state says NETWORK_RUNTIME_RUNNING.
@@ -207,7 +223,8 @@ __StartWorker(
 }
 
 oserr_t
-NetworkRuntimeStart(void)
+NetworkRuntimeStart(
+    _In_ bool connectAdapters)
 {
     NetworkRuntime_t* runtime = &g_runtime;
     oserr_t           oserr;
@@ -229,8 +246,15 @@ NetworkRuntimeStart(void)
         goto failed;
     }
 
+    // Only the worker calls the registry once it runs, so the hooks come first.
+    if (connectAdapters) {
+        __ConnectAdapters(runtime);
+    }
+
     oserr = __StartWorker(runtime);
     if (oserr != OS_EOK) {
+        // The hooks use the stack that is freed next.
+        NetworkAdapterRegistrySetHooks(NULL);
         goto failed;
     }
 
@@ -243,58 +267,43 @@ failed:
     return oserr;
 }
 
-oserr_t
-NetworkRuntimeConnectAdapters(void)
-{
-    NetworkRuntime_t*             runtime = &g_runtime;
-    NetworkAdapterRegistryHooks_t hooks;
-
-    // Core is written before the state says RUNNING. The hook side therefore
-    // only sees a stack whose worker runs.
-    if (atomic_load(&runtime->State) != NETWORK_RUNTIME_RUNNING) {
-        ERROR("NET-RUNTIME: the adapters cannot be connected, the stack is not running");
-        return OS_ENOTSUPPORTED;
-    }
-
-    // This reports every adapter that is present, through hooks that run on
-    // this job.
-    NetBridgeGetAdapterHooks(NetCoreGetBridge(runtime->Core), &hooks);
-    NetworkAdapterRegistrySetHooks(&hooks);
-    return OS_EOK;
-}
-
 /**
  * Stopping the runtime.
  */
 
-// Asks the worker to drain and waits for it, for a bounded time. The worker
-// keeps running until the stack is idle. The hooks stay installed meanwhile,
-// so the results of work that the adapter already has can still arrive. A
-// repeated call finds a later state and does not wait again.
+// Asks the worker to stop and waits for it, for a bounded time. The worker first
+// runs until the stack is idle, with the hooks installed, so the results of work
+// that the adapter already has can still arrive. Then it removes the hooks and
+// closes the ports. A repeated call finds a later state and does not wait again.
 //
-// Returns OS_EOK once the worker no longer drains, or OS_EBUSY if the time is
-// up. The runtime then stays in its stopping state with everything in place.
+// Returns OS_EOK once the worker has left its loop, or OS_EBUSY if the time is
+// up. The worker then goes on, and a later call waits for it again.
 static oserr_t
-__WaitForDrain(
+__WaitForWorker(
     _In_ NetworkRuntime_t* runtime)
 {
     uint64_t waited = 0;
-    int      expected = NETWORK_RUNTIME_RUNNING;
+    int      state = NETWORK_RUNTIME_RUNNING;
 
     // Only a running runtime moves to STOPPING. A later state is kept.
-    (void)atomic_compare_exchange_strong(&runtime->State, &expected, NETWORK_RUNTIME_STOPPING);
+    (void)atomic_compare_exchange_strong(&runtime->State, &state, NETWORK_RUNTIME_STOPPING);
 
     // A failed wake-up is found by the bounded wait of the worker.
     (void)NetworkRuntimeWakeWorker(runtime);
-    while (atomic_load(&runtime->State) == NETWORK_RUNTIME_STOPPING) {
+    for (;;) {
+        state = atomic_load(&runtime->State);
+        if (state != NETWORK_RUNTIME_STOPPING && state != NETWORK_RUNTIME_CLOSING) {
+            break;
+        }
         if (waited >= __STOP_TIMEOUT_NANOSECONDS) {
             // A faulted bridge keeps the records it could not account for, so
-            // the stack never becomes idle and waiting longer does not help.
-            if (NetBridgeIsFaulted(NetCoreGetBridge(runtime->Core))) {
+            // the stack may never become idle and waiting longer does not help.
+            // Once the ports close, the stack is idle and the fault does not matter.
+            if (state == NETWORK_RUNTIME_STOPPING && NetBridgeIsFaulted(NetCoreGetBridge(runtime->Core))) {
                 ERROR("NET-RUNTIME: the bridge is faulted and keeps its records, the stack cannot be freed");
-            } else {
-                WARNING("NET-RUNTIME: shutdown is waiting for the adapter, the worker keeps draining");
+                return OS_EBUSY;
             }
+            WARNING("NET-RUNTIME: shutdown is waiting for the adapters, the worker goes on: state=%i", state);
             return OS_EBUSY;
         }
         thrd_sleep(&(struct timespec) { .tv_nsec = __STOP_POLL_NANOSECONDS }, NULL);
@@ -303,17 +312,16 @@ __WaitForDrain(
     return OS_EOK;
 }
 
-// Joins a worker that has drained and removes the hooks. Does nothing in any
-// other state. SetHooks takes the registry lock, which waits for a hook that
-// is running right now. The stack was idle when the worker left, so no hook
-// has anything left to publish or to wait for.
+// Joins a worker that has left its loop. Does nothing in any other state. The worker
+// has removed the hooks and closed the ports, so nothing is left to do in the
+// registry.
 static oserr_t
-__JoinAndUnhook(
+__JoinWorker(
     _In_ NetworkRuntime_t* runtime)
 {
     int exitCode;
 
-    if (atomic_load(&runtime->State) != NETWORK_RUNTIME_DRAINED) {
+    if (atomic_load(&runtime->State) != NETWORK_RUNTIME_WORKER_DONE) {
         return OS_EOK;
     }
 
@@ -322,8 +330,7 @@ __JoinAndUnhook(
         return OS_EUNKNOWN;
     }
 
-    NetworkAdapterRegistrySetHooks(NULL);
-    atomic_store(&runtime->State, NETWORK_RUNTIME_UNHOOKED);
+    atomic_store(&runtime->State, NETWORK_RUNTIME_WORKER_JOINED);
     return OS_EOK;
 }
 
@@ -361,16 +368,38 @@ NetworkRuntimeStop(void)
 
     // The steps follow the states of the runtime. Each one continues from the
     // state an earlier call left behind.
-    oserr = __WaitForDrain(runtime);
+    oserr = __WaitForWorker(runtime);
     if (oserr != OS_EOK) {
         return oserr;
     }
 
-    oserr = __JoinAndUnhook(runtime);
+    oserr = __JoinWorker(runtime);
     if (oserr != OS_EOK) {
         return oserr;
     }
     return __FreeStack(runtime);
+}
+
+/**
+ * Calls of other threads.
+ */
+
+oserr_t
+NetworkRuntimeCallWorker(
+    _In_ NetCommandFunction_t function,
+    _In_ void*                context)
+{
+    NetCommand_t command = {
+        .Type = NET_COMMAND_CALL,
+        .Function = function,
+        .FunctionContext = context
+    };
+
+    // Core is written before the state says RUNNING, as Inet is.
+    if (atomic_load(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {
+        return OS_ENOTSUPPORTED;
+    }
+    return NetCoreSubmit(g_runtime.Core, &command);
 }
 
 NetInet_t*

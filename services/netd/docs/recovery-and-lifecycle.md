@@ -119,9 +119,13 @@ from any state. Only `NetworkAdapterRegistryRemove` calls it, see
 
 `NetAdapterDestroy` returns `OS_EBUSY` while local packets still need storage.
 The registry keeps the entry, allowing release/cancel by device and port even
-after removal. Returning the last token wakes cleanup. The current code does
-not expose a whole-service adapter worker drain/join API; these are per-port
-lifecycle rules.
+after removal. Returning the last token marks the port for cleanup.
+
+When the runtime stops, the stack worker closes every port in this way once the stack is
+idle, before it leaves. It serves the ports until each session has ended or is quarantined, for 4
+seconds at most (see [Stopping](threading.md#stopping)). A port that was closed stays
+`CLOSED` in a later run until its driver is announced again. A stack that does not become
+idle, for example because its bridge is faulted, keeps the worker and the open ports.
 
 ## Failure and quarantine
 
@@ -165,7 +169,7 @@ depends on the bus:
 | PCI function (Virtio, Intel e1000e) | The event is sent. |
 | Ethernet block of the Raspberry Pi 4 (genet) | No event. deviced cannot stop DMA on the platform bus. |
 | Ethernet block of the Raspberry Pi 5 and the CM5 (rp1-gem) | No event. deviced cannot stop DMA for one child of the RP1. |
-| USB adapter (usb-cdc) | No event. The USB controller keeps the pipes of the ended driver open (gap G17 in [usb-ethernet-design.md](../../../docs/usb-ethernet-design.md)). |
+| USB adapter (usb-cdc) on xHCI | The event is sent a little later. deviced tells usbd, usbd ends the transfers of the ended driver and removes the device, and the removal sends the event ([removable-devices-design.md](../../../docs/removable-devices-design.md), stage V6). When the USB controller driver cannot prove that it let go, no event is sent. |
 
 Without the event the port stays in quarantine with its memory until netd ends.
 
@@ -245,11 +249,11 @@ The rule only covers this answer to this request. These cases keep the delays ab
 
 The `device_update` event of deviced calls `NetworkAdapterRegistryRemove`, which
 clears pending drivers and closes the session of every port of that device. The
-hooks of a port run in this order, on the job that delivers the event: `Removed`,
-`Transmitted` with `OS_ECANCELLED` for each frame without a result, and `State`
-with `CLOSED`. The worker destroys the session on its next pass. Received packets
-that the stack still holds and TX packets it is building delay that, and the
-return of the last one wakes the worker.
+hooks of a port run in this order, on the stack worker, inside the command of the
+event: `Removed`, `Transmitted` with `OS_ECANCELLED` for each frame without a result,
+and `State` with `CLOSED`. The worker destroys the session on its next pass. Received
+packets that the stack still holds and TX packets it is building delay that. The return
+of the last one marks the port, and the end of that pass visits it.
 
 If discovery reports a new driver for an existing port, the registry records it
 as `PendingDriver` and closes the old adapter. It attaches the new driver only
@@ -260,10 +264,11 @@ port count. Held local packets or quarantine can therefore delay replacement.
 The Removed hook distinguishes physical removal from a driver close. The stack
 removes the logical interface, addresses and routes on physical removal. A driver
 replacement preserves them for ports the replacement still exposes. The bridge
-keeps a removal revision across coalesced state updates so immediate rediscovery
-cannot inherit the old device's configuration. Binding reuse requires the exact
-terminal revision and the return of all received buffers. A newer state
-invalidates an earlier release request.
+keeps a flag that a removal waits. Later state updates do not clear it, so an immediate
+rediscovery cannot inherit the old device's configuration. A removal that failed is
+tried again with the next report of the port. The bridge reuses a port entry when its
+instance is gone, the interface is removed and all received buffers have returned. A
+new report ends an earlier release request.
 
 ### Registry entry states
 
@@ -281,7 +286,7 @@ with a session.
 | `CLOSED` | No session and no driver. Only the device, port and instance are kept, so a later removal can still report the port. | `WAITING_FOR_DRIVER` when a driver is announced, `FREE` on removal. |
 
 The functions that change the state are in [registry.c](../adapters/registry/registry.c):
-`NetworkAdapterRegistryClosePortLocked` and `__RemovePort` build on
+`NetworkAdapterRegistryClosePort` and `__RemovePort` build on
 `__CloseSession`, and `__FinishClose` destroys a closed session and picks the
 next state.
 
@@ -299,6 +304,8 @@ Useful distinctions when investigating a stalled port:
   unretired batch count, not just free slot count.
 - Increasing processed completions with unchanged acknowledged progress:
   retirement confirmation is missing; local ACK publication alone is insufficient.
+- `the worker leaves while the drivers of these ports have not closed`: the runtime was
+  stopped, and these drivers had neither answered the close nor used up its retries.
 - `STOPPING`: check unresolved admissions, the stop barrier and retirement.
 - `CLOSED` with delayed replacement: look for RX packets or TX build tokens still
   held by a consumer.
@@ -336,6 +343,13 @@ not admit, a drain it failed, and a request that could not be sent. A fault
 event of the driver is logged with its status, operation and batch before the
 session closes.
 
+A request cannot be sent when the ring of the driver is full or the driver has
+ended. The port logs that once, for the first request that fails: `sending request
+R failed: E, failed requests are sent again`. The next send that works gives
+`sending works again after N failed sends`, which is a debug line. A session that
+ends in between gives no second line, and the next one starts as a session whose
+sends work.
+
 The registry adds these lines, which start with `netadapter device=D port=P`:
 
 | Line | When |
@@ -372,7 +386,9 @@ The host test targets are registered in [testing/CMakeLists.txt](../../../testin
 Boot suites are opt-in: `VALI_NET_TESTS`, `VALI_NET_ADAPTER_TESTS` and
 `VALI_VIRTIO_NET_TESTS` default to off. The two adapter boot suites are mutually
 exclusive because they install the same netd hook table. The packet stack
-installs that table as well, so a build with one of the two suites does not start
-the stack (see [main.c](../main.c)). Local socket tests can
+installs that table as well, so a build with one of the two suites starts the stack
+without its hooks (see [main.c](../main.c)). The suites have the stack worker make
+their registry calls
+([registry_worker.h](../../../testing/netadapter/registry_worker.h)). Local socket tests can
 be enabled independently. These suites exercise different boundaries; a passing
 core test does not establish working DMA or end-to-end Internet sockets.

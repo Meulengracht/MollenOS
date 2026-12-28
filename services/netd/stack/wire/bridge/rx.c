@@ -20,10 +20,10 @@
  * the return of the buffer to the adapter.
  *
  * NetBridgeOfferRx is a hook and follows the rules of the hook side (see
- * bridge.h). Every other function runs on the stack worker.
+ * bridge.h).
  *
  * A buffer goes back to the adapter in one of two ways. A buffer that was
- * dropped before it became a packet waits in a dropped return queue of the
+ * dropped before it became a packet waits in a list of dropped buffers of the
  * bridge. A buffer that was imported is queued by the packet layer when the
  * last view of the packet is released (see packet/storage.h). Both are
  * returned by the return work source (see NetBridgeGetReturnSource), one
@@ -36,11 +36,31 @@
 #include "bridge-private.h"
 #include "../../base/packet/storage.h"
 
-// Host tests can stop a receive hook between entering the gate and taking a
-// record, which is the interval the shutdown has to account for.
-#ifdef NET_CORE_TEST_HOOKS
-void (*NetBridgeTestOfferPause)(void);
-#endif
+// Adds a record at the end of a receive list. The record must be in no other one, since
+// the lists share their links.
+static void
+__AppendRecord(
+    _In_ NetBridge_t*    bridge,
+    _In_ NetIndexList_t* list,
+    _In_ uint32_t        recordIndex)
+{
+    NetIndexListAppend(list, bridge->RxLinks, recordIndex);
+}
+
+// Takes the first record out of a receive list. Returns false if the list is empty.
+static bool
+__TakeFirstRecord(
+    _In_  NetBridge_t*    bridge,
+    _In_  NetIndexList_t* list,
+    _Out_ uint32_t*       recordIndexOut)
+{
+    if (list->Head == NET_SLOT_NONE) {
+        return false;
+    }
+    *recordIndexOut = list->Head;
+    NetIndexListRemove(list, bridge->RxLinks, list->Head);
+    return true;
+}
 
 void
 NetBridgeRxInit(
@@ -48,62 +68,27 @@ NetBridgeRxInit(
 {
     uint32_t i;
 
+    NetIndexListInit(&bridge->RxReady);
+    bridge->RxWaiting = 0;
+    NetIndexListInit(&bridge->RxFree);
+    NetIndexListInit(&bridge->RxDropped);
+    NetIndexListInit(&bridge->RxDroppedRetry);
     for (i = 0; i < bridge->Config.RxRecords; i++) {
-        if (!NetBridgePushRecord(bridge, &bridge->RxFree, i, "receive free")) {
-            return;
-        }
+        __AppendRecord(bridge, &bridge->RxFree, i);
     }
 }
 
-// Takes the offered buffer into a record, if the port entry and the pool allow
-// it. The caller is inside the receive gate.
-static bool
-__OfferRx(
-    _In_ NetBridge_t*                bridge,
-    _In_ uuid_t                      device,
-    _In_ uint32_t                    port,
-    _In_ uint64_t                    instance,
-    _In_ const NetAdapterRxPacket_t* packet)
+bool
+NetBridgeRxIsIdle(
+    _In_ NetBridge_t* bridge)
 {
-    NetBridgeRxRecord_t* record;
-    uint32_t             recordIndex;
-    uint32_t             portIndex;
-    oserr_t              oserr;
+    uint32_t i;
 
-    // The offer must come from the running instance that the port entry
-    // describes now.
-    oserr = NetBridgePortAdmitRx(bridge, device, port, instance, &portIndex);
-    if (oserr == OS_ENOENT) {
-        NetBridgeIncrement(&bridge->Hook.RxRefusedNoPort);
-        return false;
+    for (i = 0; i < bridge->Config.RxRecords; i++) {
+        if (bridge->Rx[i].State != NET_BRIDGE_RX_FREE) {
+            return false;
+        }
     }
-    if (oserr != OS_EOK) {
-        NetBridgeIncrement(&bridge->Hook.RxRefusedStopped);
-        return false;
-    }
-
-    // Without a free record the token is not touched, so the adapter keeps it.
-    if (!NetRingPop(&bridge->RxFree, &recordIndex)) {
-        NetBridgeIncrement(&bridge->Hook.RxRefusedFull);
-        return false;
-    }
-
-    record = &bridge->Rx[recordIndex];
-    record->Token = *packet;
-    record->Device = device;
-    record->Port = port;
-    record->InstanceId = instance;
-    record->PortIndex = portIndex;
-    NetBridgePortAddRxRecord(bridge, portIndex);
-    record->State = NET_BRIDGE_RX_READY;
-
-    // The record holds the token now. If it cannot be queued the bridge is
-    // faulted and keeps the record, so the token stays taken either way.
-    if (!NetBridgePushRecord(bridge, &bridge->RxReady, recordIndex, "receive ready")) {
-        return true;
-    }
-    NetBridgeIncrement(&bridge->Hook.RxAccepted);
-    NetBridgeWakeWorker(bridge);
     return true;
 }
 
@@ -115,31 +100,55 @@ NetBridgeOfferRx(
     _In_ uint64_t                    instance,
     _In_ const NetAdapterRxPacket_t* packet)
 {
-    NetBridge_t* bridge = context;
-    bool         accepted;
+    NetBridge_t*         bridge = context;
+    NetBridgeRxRecord_t* record;
+    uint32_t             recordIndex;
+    uint32_t             portIndex;
+    oserr_t              oserr;
 
-    NetBridgeIncrement(&bridge->Hook.RxOffered);
-
-    // The gate is closed when the bridge is stopped or faulted, and the offer
-    // is then refused (see util/gate.h).
-    if (!NetGateEnter(&bridge->RxGate)) {
-        NetBridgeIncrement(&bridge->Hook.RxRefusedStopped);
+    bridge->Worker.RxOffered++;
+    if (atomic_load(&bridge->State) != NET_BRIDGE_ADMITTING) {
+        bridge->Worker.RxRefusedStopped++;
         return false;
     }
 
-    NET_TEST_HOOK(NetBridgeTestOfferPause);
-    accepted = __OfferRx(bridge, device, port, instance, packet);
+    // The offer must come from the running instance that the port entry
+    // describes now.
+    oserr = NetBridgePortAdmitRx(bridge, device, port, instance, &portIndex);
+    if (oserr == OS_ENOENT) {
+        bridge->Worker.RxRefusedNoPort++;
+        return false;
+    }
+    if (oserr != OS_EOK) {
+        bridge->Worker.RxRefusedStopped++;
+        return false;
+    }
 
-    // Nothing of the bridge is used after this (see NetGateLeave).
-    NetGateLeave(&bridge->RxGate);
-    return accepted;
+    // Without a free record the token is not touched, so the adapter keeps it.
+    if (!__TakeFirstRecord(bridge, &bridge->RxFree, &recordIndex)) {
+        bridge->Worker.RxRefusedFull++;
+        return false;
+    }
+
+    record = &bridge->Rx[recordIndex];
+    record->Token = *packet;
+    record->Device = device;
+    record->Port = port;
+    record->InstanceId = instance;
+    record->PortIndex = portIndex;
+    record->State = NET_BRIDGE_RX_READY;
+    NetBridgePortAddRxRecord(bridge, portIndex);
+    __AppendRecord(bridge, &bridge->RxReady, recordIndex);
+    bridge->RxWaiting++;
+    bridge->Worker.RxAccepted++;
+    return true;
 }
 
 bool
 NetBridgeRxHasWork(
     _In_ NetBridge_t* bridge)
 {
-    return NetRingGetCount(&bridge->RxReady) != 0;
+    return bridge->RxReady.Head != NET_SLOT_NONE;
 }
 
 bool
@@ -147,8 +156,9 @@ NetBridgeRxHasRoom(
     _In_ NetBridge_t* bridge,
     _In_ uint32_t     count)
 {
-    // The list has one place for each receive record.
-    return bridge->Config.RxRecords - NetRingGetCount(&bridge->RxReady) >= count;
+    // The list has one place for each receive record, and each frame that waits takes
+    // one.
+    return bridge->Config.RxRecords - bridge->RxWaiting >= count;
 }
 
 oserr_t
@@ -159,9 +169,10 @@ NetBridgeRxNext(
     NetBridgeRxRecord_t* record;
     uint32_t             recordIndex;
 
-    if (!NetRingPop(&bridge->RxReady, &recordIndex)) {
+    if (!__TakeFirstRecord(bridge, &bridge->RxReady, &recordIndex)) {
         return OS_ENOENT;
     }
+    bridge->RxWaiting--;
 
     // From here the caller owes the record one import or one drop.
     record = &bridge->Rx[recordIndex];
@@ -248,10 +259,10 @@ NetBridgeRxDrop(
 
     record->State = NET_BRIDGE_RX_DROPPED;
     record->RetryAt = 0;
-    NetBridgePushRecord(bridge, &bridge->RxDropped, rx->Index, "dropped return");
+    __AppendRecord(bridge, &bridge->RxDropped, rx->Index);
 }
 
-// Puts a record whose buffer the adapter took back on the free queue.
+// Puts a record whose buffer the adapter took back in the free list.
 static void
 __FreeRxRecord(
     _In_ NetBridge_t* bridge,
@@ -260,7 +271,7 @@ __FreeRxRecord(
     NetBridgePortRemoveRxRecord(bridge, bridge->Rx[recordIndex].PortIndex);
     memset(&bridge->Rx[recordIndex], 0, sizeof(NetBridgeRxRecord_t));
     bridge->Worker.RxReturned++;
-    NetBridgePushRecord(bridge, &bridge->RxFree, recordIndex, "receive free");
+    __AppendRecord(bridge, &bridge->RxFree, recordIndex);
 }
 
 // Errors that the registry documents as temporary. Anything else, and OS_ENOENT
@@ -292,19 +303,17 @@ __FailRxReturn(
 }
 
 // The retry time of the oldest dropped buffer whose return failed, or
-// NET_TIME_NONE if there is none. The retry queue is in the order of the retry
+// NET_TIME_NONE if there is none. The retry list is in the order of the retry
 // times, because every retry waits the same delay from a clock that does not
 // go back. Reading it changes nothing.
 static uint64_t
 __DroppedRetryTime(
     _In_ NetBridge_t* bridge)
 {
-    uint32_t recordIndex;
-
-    if (!NetRingPeek(&bridge->RxDroppedRetry, &recordIndex)) {
+    if (bridge->RxDroppedRetry.Head == NET_SLOT_NONE) {
         return NET_TIME_NONE;
     }
-    return bridge->Rx[recordIndex].RetryAt;
+    return bridge->Rx[bridge->RxDroppedRetry.Head].RetryAt;
 }
 
 // Tells if a return to the adapter can run at time now, either a dropped
@@ -317,7 +326,7 @@ __ReturnHasWork(
     NetBridge_t* bridge = context;
     uint64_t     deadline;
 
-    if (NetRingGetCount(&bridge->RxDropped) != 0 || __DroppedRetryTime(bridge) <= now) {
+    if (bridge->RxDropped.Head != NET_SLOT_NONE || __DroppedRetryTime(bridge) <= now) {
         return true;
     }
     return NetStorageGetReturnDeadline(bridge->Packets, &deadline) == OS_EOK && deadline <= now;
@@ -333,7 +342,7 @@ __ReturnNextDeadline(
     uint64_t     deadline;
     uint64_t     storageDeadline;
 
-    if (NetRingGetCount(&bridge->RxDropped) != 0) {
+    if (bridge->RxDropped.Head != NET_SLOT_NONE) {
         return 0;
     }
 
@@ -352,14 +361,14 @@ __DroppedReturnTake(
     _In_  uint64_t     now,
     _Out_ uint32_t*    recordIndexOut)
 {
-    if (NetRingPop(&bridge->RxDropped, recordIndexOut)) {
+    if (__TakeFirstRecord(bridge, &bridge->RxDropped, recordIndexOut)) {
         return true;
     }
 
     if (__DroppedRetryTime(bridge) > now) {
         return false;
     }
-    return NetRingPop(&bridge->RxDroppedRetry, recordIndexOut);
+    return __TakeFirstRecord(bridge, &bridge->RxDroppedRetry, recordIndexOut);
 }
 
 // Gives the buffer of a record back to the adapter instance it came from.
@@ -399,7 +408,7 @@ __ReturnDropped(
     if (__IsTemporary(oserr)) {
         bridge->Rx[recordIndex].RetryAt = now + bridge->Config.RetryNanoseconds;
         bridge->Worker.RxReturnRetries++;
-        NetBridgePushRecord(bridge, &bridge->RxDroppedRetry, recordIndex, "dropped return retry");
+        __AppendRecord(bridge, &bridge->RxDroppedRetry, recordIndex);
         return;
     }
     __FailRxReturn(bridge, recordIndex, oserr);

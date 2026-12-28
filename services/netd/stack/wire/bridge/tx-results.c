@@ -20,7 +20,7 @@
  * to the completion function, after which the transmit record is freed.
  *
  * NetBridgeOnTransmitted is a hook and follows the rules of the hook side (see
- * bridge.h). Every other function runs on the stack worker.
+ * bridge.h).
  */
 
 #include "bridge-private.h"
@@ -39,62 +39,49 @@ NetBridgeOnTransmitted(
     NetBridgeTxRecord_t* record;
     uint32_t             recordIndex;
     uint32_t             generation;
-    uint64_t             identity;
 
     // A cookie of this bridge never has generation zero, and its index names a
     // record. Anything else cannot be a result of a transmit in progress.
     NetBridgeTxSplitCookie(cookie, &generation, &recordIndex);
     if (!NetSlotIsInRange(recordIndex, generation, bridge->Config.TxRecords)) {
-        NetBridgeIncrement(&bridge->Hook.TxHooksStale);
+        bridge->Worker.TxHooksStale++;
         return;
     }
 
     record = &bridge->Tx[recordIndex];
 
-    // The identity is checked and taken in one step. A result is only valid
-    // for the use that issued the cookie, once the frame is on its way to the
-    // adapter. The acquire load makes the device and port, written before that
-    // phase was published, visible.
-    identity = atomic_load_explicit(&record->Identity, memory_order_acquire);
-    for (;;) {
-        enum NetBridgeTxPhase phase = NetBridgeTxIdentityGetPhase(identity);
-
-        if (NetBridgeTxIdentityGetGeneration(identity) != generation ||
-            (phase != NET_BRIDGE_TX_PHASE_SUBMITTING && phase != NET_BRIDGE_TX_PHASE_SUBMITTED &&
-             phase != NET_BRIDGE_TX_PHASE_FAILED) ||
-            NetBridgeTxGetDevice(record) != device || NetBridgeTxGetPort(record) != port ||
-            NetBridgeTxGetInstance(record) != instance) {
-            NetBridgeIncrement(&bridge->Hook.TxHooksStale);
-            return;
-        }
-
-        if (phase == NET_BRIDGE_TX_PHASE_FAILED) {
-            // Submit said it failed, but the adapter reports a result. We cannot
-            // tell which side still uses the slot, so nothing is guessed.
-            NetBridgeIncrement(&bridge->Hook.TxHooksUnexpected);
-            NetBridgeFault(bridge, "transmit result after a failed submit");
-            return;
-        }
-
-        if ((identity & NET_BRIDGE_TX_IDENTITY_HAS_RESULT) != 0) {
-            NetBridgeIncrement(&bridge->Hook.TxHooksDuplicate);
-            return;
-        }
-
-        // Take the result. If the stack worker changed the phase in the
-        // meantime, the identity is read again and everything is checked again.
-        if (atomic_compare_exchange_weak_explicit(&record->Identity, &identity,
-                                                  identity | NET_BRIDGE_TX_IDENTITY_HAS_RESULT,
-                                                  memory_order_acq_rel, memory_order_acquire)) {
-            break;
-        }
-    }
-
-    atomic_store_explicit(&record->AdapterStatus, (int_least32_t)status, memory_order_relaxed);
-    if (!NetBridgePushRecord(bridge, &bridge->TxAdapterResults, recordIndex, "adapter result")) {
+    // The result must belong to the use of the record that issued the cookie, and
+    // come from the adapter instance that got the frame.
+    if (record->Generation != generation ||
+        record->Device != device || record->Port != port || record->InstanceId != instance) {
+        bridge->Worker.TxHooksStale++;
         return;
     }
-    NetBridgeWakeWorker(bridge);
+
+    // The first result waits for its delivery. A second one changes nothing.
+    if (record->State == NET_BRIDGE_TX_RESULT_READY) {
+        bridge->Worker.TxHooksDuplicate++;
+        return;
+    }
+
+    // In every other state the adapter does not have the frame: it is still being
+    // written, it was given up, or its result was delivered.
+    if (record->State != NET_BRIDGE_TX_SUBMITTED) {
+        bridge->Worker.TxHooksStale++;
+        return;
+    }
+
+    record->AdapterStatus = status;
+    record->State = NET_BRIDGE_TX_RESULT_READY;
+    NetIndexListAppend(&bridge->TxAdapterResults, bridge->TxLinks, recordIndex);
+}
+
+// Tells if a result waits for its delivery.
+static bool
+__HasResult(
+    _In_ NetBridge_t* bridge)
+{
+    return bridge->TxAdapterResults.Head != NET_SLOT_NONE;
 }
 
 // Finds a record whose failed cancel is due for another try.
@@ -129,11 +116,12 @@ __TxResultHasWork(
     NetBridge_t* bridge = context;
     uint32_t     recordIndex;
 
-    return NetRingGetCount(&bridge->TxAdapterResults) != 0 ||
-           __CancelPendingDue(bridge, now, &recordIndex);
+    return __HasResult(bridge) || __CancelPendingDue(bridge, now, &recordIndex);
 }
 
-// The earliest retry time of a failed cancel.
+// A result that waits is due at once, and a failed cancel at its retry time. The
+// hook can report a result after the pass, when the worker visits the ports. The
+// worker asks for the deadlines after that, so it does not sleep on the result.
 static uint64_t
 __TxResultNextDeadline(
     _In_ void* context)
@@ -141,6 +129,10 @@ __TxResultNextDeadline(
     NetBridge_t* bridge = context;
     uint64_t     deadline = NET_TIME_NONE;
     uint32_t     i;
+
+    if (__HasResult(bridge)) {
+        return 0;
+    }
 
     if (bridge->TxCancelPending == 0) {
         return deadline;
@@ -165,7 +157,6 @@ __TxResultRunOne(
     NetBridge_t*         bridge = context;
     NetBridgeTxRecord_t* record;
     uint32_t             recordIndex;
-    oserr_t              status;
 
     // A cancel that failed earlier is tried again first. The sender of that
     // frame was told when the frame was given up, so a cancel that works only
@@ -175,21 +166,17 @@ __TxResultRunOne(
         return;
     }
 
-    if (!NetRingPop(&bridge->TxAdapterResults, &recordIndex)) {
+    if (!__HasResult(bridge)) {
         return;
     }
+    recordIndex = bridge->TxAdapterResults.Head;
+    NetIndexListRemove(&bridge->TxAdapterResults, bridge->TxLinks, recordIndex);
 
+    // The record keeps its state until the completion function has returned. That
+    // function can begin a frame, which must get another record.
     record = &bridge->Tx[recordIndex];
-    if (record->State != NET_BRIDGE_TX_SUBMITTED) {
-        ERROR("NET-BRIDGE: transmit record %u has an adapter result in state %u",
-              recordIndex, (uint32_t)record->State);
-        NetBridgeFault(bridge, "transmit result for a record that was not submitted");
-        return;
-    }
-    status = (oserr_t)atomic_load_explicit(&record->AdapterStatus, memory_order_relaxed);
-
     bridge->Worker.TxResults++;
-    record->Completion.Function(record->Completion.Context, record->Completion.Cookie, status);
+    record->Completion.Function(record->Completion.Context, record->Completion.Cookie, record->AdapterStatus);
     NetBridgeTxFree(bridge, recordIndex);
 }
 

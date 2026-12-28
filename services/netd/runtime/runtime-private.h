@@ -50,8 +50,8 @@
 /**
  * @brief Where the runtime is between NetworkRuntimeStart and the end of
  * NetworkRuntimeStop. The states are passed in this order. The worker reads
- * the state to learn that it must shut down, and it is the one that sets
- * NETWORK_RUNTIME_DRAINED.
+ * the state to learn that it must shut down. It is the one that sets
+ * NETWORK_RUNTIME_CLOSING and NETWORK_RUNTIME_WORKER_DONE.
  */
 enum NetworkRuntimeState {
     NETWORK_RUNTIME_STOPPED = 0,
@@ -59,11 +59,13 @@ enum NetworkRuntimeState {
     // NetworkRuntimeStop asked the worker to shut down, and the worker is
     // draining.
     NETWORK_RUNTIME_STOPPING,
-    // The worker finished a clean shutdown and left its loop.
-    NETWORK_RUNTIME_DRAINED,
-    // The worker is joined and the hooks are removed. Only the stack is left
-    // to free.
-    NETWORK_RUNTIME_UNHOOKED
+    // The stack is idle. The worker has removed the hooks and closes the ports of
+    // the adapter registry.
+    NETWORK_RUNTIME_CLOSING,
+    // The worker has left its loop.
+    NETWORK_RUNTIME_WORKER_DONE,
+    // The worker is joined. Only the stack is left to free.
+    NETWORK_RUNTIME_WORKER_JOINED
 };
 
 /**
@@ -94,8 +96,9 @@ typedef struct NetworkRuntime {
  * @brief The worker loop. Each round runs a pass, which also reads the messages of
  * the drivers, and then sends the requests to the drivers. When the state says
  * NETWORK_RUNTIME_STOPPING, the round runs the shutdown of the stack in place of
- * the pass, until the stack is idle. The loop then sets NETWORK_RUNTIME_DRAINED and
- * ends (worker.c).
+ * the pass, until the stack is idle. The loop then removes the hooks, closes the
+ * ports and goes on until they are closed or their time is over. It sets
+ * NETWORK_RUNTIME_WORKER_DONE when it ends (worker.c).
  *
  * @param context The runtime.
  * @param cancellationToken Not used.

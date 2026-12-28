@@ -355,7 +355,7 @@ __ReleasePort(
     oserr_t oserr;
 
     // OS_EBUSY means the bridge waits. OS_ENOENT means the port entry has a
-    // newer revision, which is applied as its own event.
+    // newer report, which is applied as its own event.
     oserr = NetBridgeReleasePort(core->Bridge, event);
     if (oserr != OS_EOK && oserr != OS_EBUSY && oserr != OS_ENOENT) {
         ERROR("NET-CORE: releasing port entry %u of device %u port %u failed: %u",
@@ -487,17 +487,6 @@ __ApplyState(
     __ApplyInUse(core, event, existing);
 }
 
-// Tells if an event carries a physical removal that was not applied yet.
-// RemovalSeen keeps a removal from being applied again by a later event that
-// repeats its revision.
-static bool
-__IsRemovalPending(
-    _In_ NetCore_t*                       core,
-    _In_ const NetBridgeLifecycleEvent_t* event)
-{
-    return event->RemovalRevision != 0 && core->RemovalSeen[event->PortIndex] != event->RemovalRevision;
-}
-
 // Brings the interface table in line with the latest state of one port entry
 // of the bridge. It adds, attaches, detaches or removes the logical interface
 // as the event requires. Failures are logged, and the next event of the port
@@ -538,20 +527,21 @@ __ApplyLifecycle(
 
     // Without a removal to apply, the state of the event belongs to the
     // interface as it is now.
-    if (!__IsRemovalPending(core, event)) {
+    if (!event->RemovalWaits) {
         __ApplyState(core, event, entry);
         return;
     }
 
     // The removal takes the interface away, if there is one. The state of the
-    // event is then applied to a device and port without an interface.
+    // event is then applied to a device and port without an interface. If it fails,
+    // the removal still waits and the next event of the port entry tries again.
     if (entry != NULL) {
         oserr = __ApplyRemoval(core, event, entry);
         if (oserr != OS_EOK) {
             return;
         }
     }
-    core->RemovalSeen[event->PortIndex] = event->RemovalRevision;
+    NetBridgeFinishRemoval(core->Bridge, event);
     __ApplyState(core, event, NULL);
 }
 
@@ -563,6 +553,17 @@ __LifecycleHasWork(
 {
     NetCore_t* core = context;
     return NetBridgeLifecycleHasWork(core->Bridge);
+}
+
+// A changed port entry can be applied at once, which is time zero. The end of a pass
+// visits the adapter ports and can change one after the pass has looked for work. The
+// worker sees that here and does not sleep.
+static uint64_t
+__LifecycleNextDeadline(
+    _In_ void* context)
+{
+    NetCore_t* core = context;
+    return NetBridgeLifecycleHasWork(core->Bridge) ? 0 : NET_TIME_NONE;
 }
 
 // Reads the newest state of one changed port entry and applies it.
@@ -589,6 +590,7 @@ NetCoreGetLifecycleSource(
     *sourceOut = (NetSchedulerSource_t) {
         .Context = core,
         .HasWork = __LifecycleHasWork,
-        .RunOne = __LifecycleRunOne
+        .RunOne = __LifecycleRunOne,
+        .NextDeadline = __LifecycleNextDeadline
     };
 }

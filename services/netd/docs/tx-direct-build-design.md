@@ -9,7 +9,7 @@ IPv4 and ARP write their frames straight into the adapter slot.
 `NetBridgeTxEnqueue` and `NetEthernetBuildFrame` are removed. The text below
 is the design as it was written before the work, with the points where the
 code went another way corrected. "Today" in it means the code before this
-change.
+change, and that code is gone.
 
 2026-12-23: two things changed since. `NetBridgeTxBegin` takes the protocol that
 sends, and the bridge keeps its data places per protocol. The requests of the
@@ -31,26 +31,27 @@ plugs into the output engine through the `Finalize` and `Build` functions, and
 those two functions are what this design changes. A transport written against
 today's contract would have to be written a second time.
 
-## What one frame costs today
+## What one frame cost before the change
 
-The path of one IPv4 datagram, as the code runs it now:
+The path of one IPv4 datagram, as the code ran it before this change. Nothing in
+this table exists any more except `NetBuffersAcquire`, which no longer clears:
 
 | Step | Where | Work |
 | --- | --- | --- |
-| Segment | `Finalize` of the request | A new packet descriptor and a header block for the transport header. ICMP has no `Finalize`. UDP and TCP will. |
-| Frame | `NetEthernetBuildFrame` ([ethernet.c](../stack/wire/link/ethernet.c)) | A second descriptor and a 256 byte block. 34 header bytes are copied into it, the payload is added as slice references, padding is copied for a short frame, and the packet is sealed. |
-| Admission | `NetBridgeTxEnqueue` ([tx.c](../stack/wire/bridge/tx.c)) | A transmit record. The frame waits in the egress list of its interface. |
-| Slot | `NetBuffersAcquire` ([buffers.c](../adapters/session/buffers.c)) | The whole slot is cleared under the registry lock. |
-| Copy | `__EgressSubmit` ([egress.c](../stack/wire/bridge/egress.c)) | `NetPacketCopyTo` walks the slices and copies the frame into the slot. The frame packet is released. |
+| Segment | `Finalize` of the request | A new packet descriptor and a header block for the transport header. ICMP had no `Finalize`. |
+| Frame | `NetEthernetBuildFrame` in `ethernet.c` | A second descriptor and a 256 byte block. 34 header bytes were copied into it, the payload was added as slice references, padding was copied for a short frame, and the packet was sealed. |
+| Admission | `NetBridgeTxEnqueue` in `tx.c` of the bridge | A transmit record. The frame waited in the egress list of its interface. |
+| Slot | `NetBuffersAcquire` ([buffers.c](../adapters/session/buffers.c)) | The whole slot was cleared under the registry lock. |
+| Copy | `__EgressSubmit` in `egress.c` of the bridge, a deleted file | `NetPacketCopyTo` walked the slices and copied the frame into the slot. The frame packet was released. |
 
 The slot size is the headroom, the frame capacity and the tailroom, rounded up
 to a cache line and then to a power of two. With an MTU of 1500 that is 2048
 bytes for GENET, the RP1 GEM and virtio-net. A TCP ACK of 54 bytes therefore
-clears 2048 bytes to send 54. A full frame clears 2048 bytes and copies 1514.
+cleared 2048 bytes to send 54. A full frame cleared 2048 bytes and copied 1514.
 
-The receive side pays the same price. Every slot that is posted to the driver
+The receive side paid the same price. Every slot that is posted to the driver
 goes through `NetBuffersAcquire` ([batches.c](../adapters/session/batches.c)),
-so each received frame also costs 2048 cleared bytes.
+so each received frame also cost 2048 cleared bytes.
 
 ## Part 1: stop clearing slots
 
@@ -167,8 +168,9 @@ state are gone, and a completion function only ever sees a result of the
 adapter.
 
 A transmit record has these states. `NET_BRIDGE_TX_QUEUED` and
-`NET_BRIDGE_TX_DONE` are removed and `NET_BRIDGE_TX_BUILDING` is new. The
-phase in `Identity` has `BUILDING` in place of `QUEUED`.
+`NET_BRIDGE_TX_DONE` are removed and `NET_BRIDGE_TX_BUILDING` is new.
+`NET_BRIDGE_TX_RESULT_READY` came on 2026-12-28 with stage 7 of
+[one-worker-design.md](one-worker-design.md).
 
 ```mermaid
 stateDiagram-v2
@@ -177,7 +179,8 @@ stateDiagram-v2
     BUILDING --> FREE: abort, or a failed commit
     BUILDING --> CANCEL_PENDING: the adapter refused the cancel
     CANCEL_PENDING --> FREE: a later cancel worked
-    SUBMITTED --> FREE: result of the adapter delivered
+    SUBMITTED --> RESULT_READY: the Transmitted hook
+    RESULT_READY --> FREE: result of the adapter delivered
 ```
 
 `CANCEL_PENDING` keeps the record and its adapter slot reserved and retries the
@@ -205,7 +208,7 @@ given up, by an abort or by a commit that failed.
 
 #### What went away
 
-- [egress.c](../stack/wire/bridge/egress.c): the egress lists, the egress work
+- `egress.c` of the bridge: the egress lists, the egress work
   source, `EgressBusyUntil`, `NetBridgeEgressSlotFreed` and
   `NetBridgeCancelQueued`. No frame waits in the bridge any more.
 - The frame reference in the transmit record, `__CheckSealedFrame` and
@@ -367,22 +370,24 @@ this is also the step that connects the offload to the stack.
 
 - Abort and a failed commit both end in `TxCancel`. A cancel that fails keeps
   the record in `CANCEL_PENDING`, which already blocks reuse of the record.
-- The adapter can stop between begin and commit, since the registry runs on
-  another thread. `TxSubmit` then fails with `OS_ENOTCONNECTED` or
-  `OS_ENOENT`, and the commit returns that status.
+- A submit can still be refused after the begin worked. `TxSubmit` then fails with
+  `OS_ENOTCONNECTED` or `OS_ENOENT`, and the commit returns that status. When this
+  was written the adapter could stop between the two, because the registry ran on
+  another thread. Since 2026-12-26 both run in one work item of the stack worker, and
+  nothing can come between them.
 - `NetBridgeStopAdmission` makes `NetBridgeTxBegin` return
   `OS_ENOTCONNECTED`. There are no queued frames left to cancel. The bridge is
   idle when no transmit record is in use.
-- The rules for a result that does not match its record, and for a result
-  after a failed submit, stay as they are in [tx.c](../stack/wire/bridge/tx.c).
+- A result that does not match its record, or whose frame is not with the adapter, is
+  counted and ignored ([tx-results.c](../stack/wire/bridge/tx-results.c)).
 
 ### Threads and locks
 
 Nothing changes in who runs what. Begin, the appends and commit run on the
-stack worker. Results still arrive through the `Transmitted` hook. A frame
-takes the registry lock twice, once in `TxAcquire` and once in `TxSubmit`, as
-it does today. The hold in `TxAcquire` gets shorter, because the 2048 byte
-clear ran inside it.
+stack worker. Results still arrive through the `Transmitted` hook. A frame takes no
+lock. Until 2026-12-27 it took the registry lock twice, once in `TxAcquire` and once in
+`TxSubmit`, and this change made the first hold shorter, because the 2048 byte clear
+ran inside it.
 
 ## Cost after the change
 
@@ -432,7 +437,7 @@ Host tests, all under `testing/`:
 | --- | --- |
 | `net_buffers_test.c`, `net_adapter_test.c` | The shared memory mock (`net_shm_mock.c`) fills a new pool with `0xA5` after creation in these tests, and a slot is used several times. A test fails if a frame handed to the fake driver holds a pattern byte inside its length. |
 | `net/frame_test.c` (new, in place) | Every test starts with a buffer full of a pattern byte. Append up to and across the limit, a refused call leaves the frame and the buffer unchanged, a source inside the buffer is refused, a packet range arrives in order for every slice cut, and a checksum request whose field is not written yet is refused. |
-| `net/bridge_test.c`, `net/bridge_thread_test.c` | The egress order tests are replaced by admission tests for begin. New cases: abort frees the record and the slot, a failed commit reports once and never calls the completion, a failed cancel reaches `CANCEL_PENDING` and recovers, a second begin aborts the open frame and counts it, begin after `NetBridgeStopAdmission`. |
+| `net/bridge_test.c`, `net/bridge_thread_test.c` (deleted on 2026-12-28) | The egress order tests are replaced by admission tests for begin. New cases: abort frees the record and the slot, a failed commit reports once and never calls the completion, a failed cancel reaches `CANCEL_PENDING` and recovers, a second begin aborts the open frame and counts it, begin after `NetBridgeStopAdmission`. |
 | `net/ethernet_test.c` | The builder tests become header tests. The padding cases are removed. |
 | `net/ipv4_test.c`, `net/output_test.c`, `net/operation_output_test.c` (removed on 2026-12-23) | Frames have their real length (an ARP frame is 42 bytes, where the test expects 60 today). New cases: a `WriteSegment` that writes another count than `SegmentLength`, a datagram over the MTU is refused before any payload byte is copied, `OS_ENOENT` from begin makes the request choose again. |
 | `net/stack_adapter_test.c`, `net/stack_lifecycle_test.c`, `net/stack_shutdown_test.c` | Follow the new bridge functions. Shutdown with a full adapter no longer has queued frames to cancel. |

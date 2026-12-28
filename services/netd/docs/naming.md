@@ -18,8 +18,7 @@ avoid are listed under "Documentation rules" in [AGENTS.md](../../../AGENTS.md).
 `NetAdapter*` is the session core of one adapter port. There is one session
 for each port, and its object is `NetAdapterSession_t`.
 `NetworkAdapterRegistry*` is the registry in front of the sessions. It exists
-once, and it holds the sessions and the lock. A registry function whose name
-ends in `Locked` must be called with the registry lock already held.
+once, and it holds the sessions.
 
 ## Making and ending things
 
@@ -27,7 +26,7 @@ ends in `Locked` must be called with the registry lock already held.
 | --- | --- | --- |
 | `Create` / `Destroy` | Allocate an object, hand out a pointer to it, and free it again | `NetCoreCreate`, `NetBridgeCreate`, `NetOutputCreate`, `NetAdapterCreate` |
 | `Create` / `Release` | Make an object that can have several references. `Create` hands out the first reference, and `Release` gives one reference back. | `NetPacketCreate`, `NetPacketRelease` |
-| `Init` / `Destroy` | Set up a structure the caller already has. `Init` may allocate inside it, and `Destroy` frees that again. Where nothing is allocated there is no `Destroy`. | `NetRingInit`, `NetCommandQueueInit`, `NetStorageInit`, `NetBridgeRxInit`, `NetGateInit` |
+| `Init` / `Destroy` | Set up a structure the caller already has. `Init` may allocate inside it, and `Destroy` frees that again. Where nothing is allocated there is no `Destroy`. | `NetCommandQueueInit`, `NetStorageInit`, `NetBridgeRxInit`, `NetGateInit` |
 | `Initialize` | Start a part that exists once per process and is never stopped | `NetworkAdapterRegistryInitialize`, `NetworkManagerInitialize` |
 | `Add` / `Remove` | Put something into a table or into the stack, and take it out | `NetInterfaceTableAdd`, `NetRouteTableAdd`, `NetCoreAddModule` |
 | `Start` / `Stop` | The runtime and its worker, and the traffic of one adapter session | `NetworkRuntimeStart`, `NetworkRuntimeStop`, `NetAdapterStart`, `NetAdapterStop` |
@@ -48,7 +47,8 @@ modules when it is destroyed, so they have no `Remove`.
 
 They nest. `NetworkRuntimeStop` makes the worker call `NetCoreShutdown`, and
 that calls `NetBridgeStopAdmission`, `NetOutputQuiesce` and the `Quiesce` of
-every module.
+every module. After that the worker closes every port of the registry with
+`NetworkAdapterRegistryClose`.
 `NetworkManagerSocketShutdown` is the shutdown of one socket and belongs to the
 socket API.
 

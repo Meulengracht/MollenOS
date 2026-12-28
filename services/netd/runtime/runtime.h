@@ -19,9 +19,12 @@
  * supplies the monotonic clock and decides when the worker sleeps.
  *
  * The stack worker of the runtime also talks to the drivers of the adapter
- * registry, so nothing talks to the drivers before NetworkRuntimeStart. The
- * registry has only one set of hooks. A build with an adapter acceptance suite
- * starts the runtime and leaves NetworkRuntimeConnectAdapters out (see main.c).
+ * registry, so nothing talks to the drivers before NetworkRuntimeStart. While the
+ * worker runs, only the worker calls the registry. Another thread hands it a
+ * function with NetworkRuntimeCallWorker.
+ *
+ * The registry has only one set of hooks. A build with an adapter acceptance suite
+ * needs them for the suite, so it starts the stack without adapters (see main.c).
  */
 
 #ifndef __NETD_RUNTIME_RUNTIME_H__
@@ -30,6 +33,7 @@
 #include <os/osdefs.h>
 #include "../ifconfig/ifconfig.h"
 #include "../stack/api/inet/inet.h"
+#include "../stack/core/command.h"
 
 /**
  * @brief One interface and its configuration, as they were at Time.
@@ -45,39 +49,66 @@ typedef struct NetworkInterfaceInfo {
 /**
  * @brief Creates the stack and starts the stack worker on its own execution
  * unit. The first call also initializes the adapter registry, whose drivers the
- * worker talks to. The stack learns of no adapter until
- * NetworkRuntimeConnectAdapters is called.
+ * worker talks to.
  *
+ * The hooks of the stack are installed in the registry before the worker starts.
+ * An adapter that is present by then, which only happens in a later start, is
+ * reported to the stack during this call.
+ *
+ * @param connectAdapters true to install the hooks of the stack. With false the
+ *        worker still talks to the drivers, but the stack gets no interface, and
+ *        the hooks are free for an acceptance suite.
  * @return OS_EOK, OS_EEXISTS if already running, or the error of the part that
- *         failed. No stack and no worker stay behind on failure. A registry that
- *         was initialized stays, and a later call uses it.
+ *         failed. No stack, no hooks and no worker stay behind on failure. A
+ *         registry that was initialized stays, and a later call uses it.
  */
 __EXTERN oserr_t
-NetworkRuntimeStart(void);
+NetworkRuntimeStart(
+    _In_ bool connectAdapters);
 
 /**
- * @brief Installs the hooks of the stack in the adapter registry. Every adapter
- * that is present is reported to the stack during this call. Call it after each
- * NetworkRuntimeStart that succeeded.
+ * @brief Has the stack worker run a function. Every call of the adapter registry
+ * from another thread goes this way. The call does not wait for the function. Any
+ * thread may call it until NetworkRuntimeStop is called.
  *
- * @return OS_EOK, or OS_ENOTSUPPORTED while the runtime is not running.
+ * The functions run one at a time, in the order in which they were handed over,
+ * between other work of a pass. The requests to the drivers that a function leaves
+ * behind are sent at the end of that pass. A function must not block, and it frees
+ * its context itself if that was allocated. Its return value is only traced.
+ *
+ * @param function Function to run. It gets the stack and context.
+ * @param context Passed unchanged. The function runs later, so this must not point
+ *        to the stack of a caller that goes on.
+ * @return OS_EOK if the function will run. It then runs in every case, also when
+ *         the stack shuts down. On any other result it never runs, and the caller
+ *         keeps context: OS_ENOTSUPPORTED while the runtime is not running,
+ *         OS_EBUSY for a full command queue, OS_ENOTCONNECTED for a stack that is
+ *         shutting down, or OS_EINVALPARAMS for a missing function. The caller
+ *         logs a refusal, as it knows what is lost.
  */
 __EXTERN oserr_t
-NetworkRuntimeConnectAdapters(void);
+NetworkRuntimeCallWorker(
+    _In_ NetCommandFunction_t function,
+    _In_ void*                context);
 
 /**
  * @brief Shuts the runtime down. Admission stops, queued transmits are
  * cancelled, and the worker runs until every receive buffer is back with its
- * adapter and every accepted transmit has its result. Then the hooks are
- * removed and the stack is freed. docs/threading.md describes the steps.
- * Nobody talks to the drivers after that, until the runtime is started again.
+ * adapter and every accepted transmit has its result. Then the worker removes the
+ * hooks, closes the session of every port and leaves, and the stack is freed.
+ * docs/threading.md describes the steps. Nobody talks to the drivers after that,
+ * until the runtime is started again. A port that was closed stays closed until its
+ * driver is announced again.
  *
  * This call waits for the worker for a bounded time. If the worker is not done
  * by then, everything stays in place and the call returns OS_EBUSY. The same
  * happens if the stack cannot be freed after the worker has left, with the
- * hooks already removed. A later call continues where this one stopped. A record is never freed because time
- * has passed. A faulted bridge never becomes idle, so every call then returns
- * OS_EBUSY and logs the fault, until netd restarts.
+ * hooks already removed and the ports closed. A later call continues where this one
+ * stopped. A record is never freed because time has passed.
+ *
+ * A faulted bridge can keep records forever. Every call then returns OS_EBUSY and
+ * logs the fault, while the worker goes on serving the drivers with the ports open.
+ * If the missing results still come, a later call finishes the stop.
  *
  * @return OS_EOK, OS_ENOENT if not running, OS_EBUSY as described above, or
  *         OS_EUNKNOWN if waiting for the worker failed.

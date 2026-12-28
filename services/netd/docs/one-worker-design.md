@@ -2,11 +2,15 @@
 
 [Documentation index](README.md)
 
-Status: approved. The owner approved N1 to N14 of section 5 and answered section
-6 on 2026-12-23. Stage 1 (2026-12-23) and stage 2 (2026-12-24) are built, see "As
-built" under [stage 1](#stage-1-one-wait) and
-[stage 2](#stage-2-work-source-and-end-of-pass). Sections 2 to 4 describe the tree
-before them.
+Status: implemented. The owner approved N1 to N14 of section 5 and answered section
+6 on 2026-12-23. Stage 1 (2026-12-23), stage 2 (2026-12-24), stage 4 (2026-12-26),
+stage 5 (2026-12-27) and stages 6, 7 and 8 (2026-12-28) are built, see "As built" under
+[stage 1](#stage-1-one-wait), [stage 2](#stage-2-work-source-and-end-of-pass),
+[stage 4](#stage-4-every-call-on-the-worker), [stage 5](#stage-5-the-lock-goes),
+[stage 6](#stage-6-receive-and-port-entries), [stage 7](#stage-7-transmit) and
+[stage 8](#stage-8-clean-up). Of [stage 3](#stage-3-a-send-never-waits), N7 is built and N6
+was dropped. Section 2 and the words "today" and "after" in sections 3 and 4 are from
+before the work. [threading.md](threading.md) describes the code as it is.
 
 netd has two detached jobs on its data path. The registry worker talks to the
 drivers, and the stack worker runs the packet stack. This document makes them
@@ -401,14 +405,14 @@ worker needs as well.
 the output engine, UDP, TCP and DHCP run without a registry. It costs one
 indirect call per operation.
 
-[backend.c](../runtime/backend.c) is renamed to `adapters.c`. It keeps the four
+`backend.c` of the runtime is renamed to [adapters.c](../runtime/adapters.c). It keeps the four
 functions and also fills in the adapter work source, because the runtime may
 include both sides.
 
 ### 3.11 Stop
 
-Only host tests call `NetworkRuntimeStop`. The owner has not decided if the
-ordered shutdown stays (Q4). The loop works with either answer.
+Only host tests call `NetworkRuntimeStop`. The ordered shutdown stays (Q4), and the
+first of the two cases below is built.
 
 **If it stays.** The steps are those of today, on one thread:
 
@@ -508,7 +512,7 @@ New or changed. Each needs a yes:
 | N3 | A field `Adapters` in `NetCoreConfig_t` that carries this source into the core. |
 | N4 | A step at the end of each pass that sends the requests of all ports that changed or are due, and visits every port once per second. It replaces the wake of the registry worker. |
 | N5 | The receive gate: no driver message is read while fewer than 39 places are free in the list of waiting frames. Built with 40, see [stage 2](#stage-2-work-source-and-end-of-pass). |
-| N6 | A request that could not be sent is kept in the port (`Unsent`) and tried again after 10 ms or at the next message of the driver. |
+| N6 | A request that could not be sent is kept in the port (`Unsent`) and tried again after 10 ms or at the next message of the driver. **Not built** (decided 2026-12-26, see stage 3). |
 | N7 | A send that never waits. Built on 2026-12-23: the kernel does not wait without a deadline, and the port link has the mode `GRACHT_LINK_VALI_SEND_NO_WAIT` (Q1). |
 | N8 | `NetworkRuntimeCallWorker`, and device discovery and removal as worker commands. |
 | N9 | `NetworkRuntimeConnectAdapters` as its own step, so a build with an acceptance suite runs the worker without the hooks of the bridge. |
@@ -562,6 +566,7 @@ builds would test code that production does not run.
 Nothing in production uses it. Recommendation: decide it before stage 8. Until
 then the stages keep it working, because the host tests use it to check for
 leaks.
+Answered on 2026-12-28: it stays, with N14.
 
 **Q5. Do the unused command types stay?**
 [configuration-design.md](configuration-design.md) keeps them on purpose,
@@ -573,6 +578,19 @@ Up to stage 4 the old split can be put back with little work. After stage 5 it
 cannot. Recommendation: yes, run stage 2 on a Pi 4 or a CM5 with a load in each
 direction, and compare with the tree of today. No runner in the tree measures
 throughput, so this needs a small test tool or the user's own.
+Answered on 2026-12-27 with a run on a CM5
+([throughput_peer.py](../../../testing/net/throughput_peer.py)). The two images only
+differ in netd: the one with two workers, and stage 2. The numbers are medians in
+packets per second:
+
+| Load | Two workers | Stage 2 |
+| --- | --- | --- |
+| Receive, 64 bytes | 12,993 | 105,124 |
+| Receive, 1472 bytes | 19,206 | 79,225 |
+| Send, 64 bytes | 12,204 | 31,011 |
+
+A caller waited for the registry lock in 4,312,823 of 4,526,283 takes with two
+workers, and in 0 of 21,518,234 with stage 2. There was no run on a Pi 4.
 
 **Q7. Should the port entry of the bridge merge with the entry of the
 registry?**
@@ -680,6 +698,26 @@ As built on 2026-12-24:
   is answered, and N7 is built (2026-12-23): the kernel and the link part are in
   the tree, and the port link already has the no-wait mode. What is left for
   this stage is N6, the request that could not be sent.
+- **Decided on 2026-12-26: N6 is not built.** The session already repeats a
+  request after 1000 ms, three times, so a kept request in the port would be a
+  second record of the same request. A send can only fail for a full ring, and
+  a busy port puts 2724 bytes into the 16 KiB ring of its driver (16 records,
+  a window of 4). In a host probe one or two busy ports never filled it. Three
+  ports of one driver process filled it after the driver stood still for 2
+  seconds. Every failed send in the recorded boot logs went to a driver that
+  had ended, where a kept request repairs nothing. What stays as it is: after a
+  failed send the same request goes out 1000 ms later, a newer batch can pass
+  it, and the driver refuses that batch. Only the log changes: one warning when
+  the sends of a port start to fail, and one line when they work again. If the
+  behaviour is wanted later, it belongs in the request scheduler of the
+  session, which already holds the request, its deadline and its attempts.
+- As built on 2026-12-26: the entry of a port has a send state, `WORKING` or
+  `FAILING`, and a count of failed sends (`__UpdateSendState` in `transport.c`). The
+  warning names the request that failed first. The line for sends that work again is a
+  debug line, like the other good news of a port. A new session starts in `WORKING`,
+  and a session that ends while its sends fail gets no second line. A ring that is
+  nearly full can still take a small request between two batches, which gives a pair
+  of lines each time. In the probe eight ports logged 10 warnings for 90 failed sends.
 - Files with way a: `kernel/ipc.c`, the Gracht link for Vali (`shared.c`,
   `client.c`, `vali.h`), `client.c` and `transport.c` of the registry.
 - Host tests: `ipc_boundary_test.py` and `ipc_send_length_test.py`, both with
@@ -701,6 +739,36 @@ As built on 2026-12-24:
 - Boots: the acceptance images matter most here.
 - Can be deleted: the wake calls in `registry-calls.c`.
 
+As built on 2026-12-26:
+
+- `NetworkRuntimeCallWorker(function, context)` submits a `NET_COMMAND_CALL`. It is a
+  use of the command queue of the stack, which the interface query already used
+  ([interfaces.c](../runtime/interfaces.c)). Section 3.7 calls this the first
+  production use, which was no longer true.
+- A device event costs one allocation of 8 bytes, one cell of the queue (232 bytes,
+  allocated once) and one wake event. Nothing is added per packet.
+- `NetworkRuntimeConnectAdapters` is a step inside `NetworkRuntimeStart` now. The
+  hooks have to go in after the stack exists and before the worker starts, and both
+  happen in there. The argument `connectAdapters` leaves the step out in a build with
+  a suite (N9). A start that fails after it removes the hooks before it frees the
+  stack.
+- The first start finds no port, so nothing is replayed. A later start, which only the
+  host tests make, replays the ports on the starting thread. The first pass takes the
+  reports.
+- The hooks of a removal run inside the command, on the worker.
+- The test header is `testing/netadapter/registry_worker.h`. A wrapper
+  `NetTestRegistryX` stands for `NetworkAdapterRegistryX`. A call waits for 10
+  seconds at most. Its record is on the heap, so a worker that comes too late never
+  writes to the stack of a caller that gave up.
+- `hardware_test.c` needed no change. It calls none of the wrappers, and the linker
+  drops them.
+- The wake calls of `registry-calls.c` are gone. `Discover`, `Remove` and `TestAttach`
+  in `registry.c` still wake the worker, which costs an empty round for each device
+  event. They go in stage 5 with `NetworkAdapterRegistryWakeWorker` and the wake
+  argument of `NetworkAdapterRegistryInitialize`.
+- A joined host test checks at the registry lock that every public call comes from the
+  worker while it runs.
+
 ### Stage 5: the lock goes
 
 - R2. `registry-lock.c` is deleted, and its clock function moves to
@@ -710,6 +778,41 @@ As built on 2026-12-24:
 - Host tests: `registry_test.c` and `stack_adapter_test.c` lose their mutex.
   They check that every registry call comes from the thread of the worker. A
   mutation that adds a call from another thread must be caught.
+
+As built on 2026-12-27:
+
+- `registry-lock.c`, the lock statistics and `NetworkAdapterRegistryGetLockStats` are
+  gone. The clock function is a static function of `registry.c`. The `Locked` ending
+  went too. The discovery of one port is `__DiscoverPort` in `registry.c`, and the
+  removal is all in `NetworkAdapterRegistryRemove`.
+- The mask of changed ports is a plain number. Nothing in the registry is atomic.
+- `NetworkAdapterRegistryWakeWorker`, `g_wake` and the wake argument of
+  `NetworkAdapterRegistryInitialize` are gone. A device event is a command, and its
+  submit wakes the worker. The end of the same pass visits the marked port.
+- `NetworkAdapterRegistryEndPass` returns the time from its start to the end of the
+  last visit. It reads the clock once, where each visit read it before, and not at all
+  without a visit. The worker keeps the longest time for the latency report. That time
+  can also cause a report, as the wait for the lock could.
+- netd does not check the rule "only the worker calls the registry" at run time. The
+  joined host test does, in `stack_adapter_test.c`. Its runner makes a wrapper for
+  every function of `registry.h`. The wrapper looks at the thread and refuses a call
+  from inside a hook. With `--tsan --mutation-check` the wrapper does not look at the
+  thread, and ThreadSanitizer must report a data race for a device event that is
+  handled on the server loop.
+- The test itself no longer steps the driver model on its own thread. It hands the
+  step to the worker, which runs it inside its wait.
+- `TestStopWaitsForHookInsideBridge` had no case left. The worker runs the hook and the
+  shutdown, so a stop cannot begin its work while a hook is inside the bridge.
+  `TestStopReturnsAFrameThatJustArrived` holds the hook until the stop was asked for,
+  and checks that the buffer of the frame goes back first. The receive gate stays
+  until stage 6, and `stack_shutdown_test.c` covers it, now with a mutation.
+- The boot gate passed on 2026-12-28 on the tree of 26 December with this netd, on a
+  busy host. The driver-end boot with virtio failed there on one error line of the
+  kernel (`ScDmaAttachmentCompleteStop`, a busy DMA stop). It passed with the newer
+  versions of three kernel and deviced files, which log that case as normal. On QEMU
+  the longest end of a pass was 5 to 354 ms. Under the same load the old netd held the
+  lock for just as long (79 to 152 ms, against 31 to 206 ms for the end of a pass, in
+  three boots each). No board run has shown the new number yet.
 
 ### Stage 6: receive and port entries
 
@@ -722,6 +825,41 @@ As built on 2026-12-24:
   removal.
 - Can be deleted: `lifecycle_thread_test.c`, most of `bridge_thread_test.c`.
 
+As built on 2026-12-28:
+
+- The event of a port entry (`NetBridgeLifecycleEvent_t`) has the flag `RemovalWaits` in
+  place of the two revisions. The stack clears it with `NetBridgeFinishRemoval` after it
+  has removed the interface.
+- Without a revision, `NetBridgeReleasePort` compares the event with the port entry: the
+  instance and the state must be the same, and the entry must not be in the lifecycle
+  list. A release that waits is one state in the entry (`Release`). It needs no copy of
+  the event, since every report clears it.
+- `PublishedInstance` went, as it always had the value of `InstanceId`.
+- The receive offer and the port report wake nobody (R7). A pass sees their work by
+  itself, but a visit of a port can report a state after the pass, when the worker has
+  already decided to sleep. The lifecycle source therefore has a deadline: it is due at
+  once while its list holds an entry. The wait asks for the deadlines after the visits.
+  Without this, the attach of a driver was only seen after the recovery wait of 100 ms.
+  The result source needs the same in stage 7, when the wake of the `Transmitted` hook
+  goes.
+- `NetBridgeWakeWorker`, `Wake` and `WakeFailures` stay for that hook. Its counters and
+  `WakeFailures` are still atomics. All others are plain, and `NetBridgeGetStats` is only
+  called on the worker.
+- An index list has no count, so `NetBridgeRxHasRoom` walked the waiting frames in this
+  stage. Since stage 7 (2026-12-28) the plain counter `RxWaiting` holds their number.
+- The bridge is idle when every receive record is free. The states of the records say so.
+- The receive records still have to be a power of two, although no ring needs it now.
+- `bridge_thread_test.c` only has the transmit side left. The mutation "a stop ignores a
+  receive hook that is inside the bridge" went with the gate, since the worker runs the
+  hook and the stop. "A stopped bridge takes received frames" took its place.
+- `stack_adapter_test.c` checks at every sleep of the worker that no report and no frame
+  waits.
+- The boot gate ran on 2026-12-28 on the tree of 26 December with this netd, and passed
+  but for one boot. `driver_end_boot.py --nic usb-net` fails on that tree, with the netd
+  of stage 5 in the same way, because its deviced and usbd do not know the event
+  `driver_ended` yet. It passed with this netd on a tree that has them. The longest end of
+  a pass was 3 to 167 ms on QEMU. No board run has been made.
+
 ### Stage 7: transmit
 
 - N12 and R5, in `tx.c`, `tx-results.c` and both headers of the bridge.
@@ -731,11 +869,77 @@ As built on 2026-12-24:
 - Boots: also the board run for genet and rp1-gem.
 - Can be deleted: the rest of `bridge_thread_test.c`.
 
+As built on 2026-12-28:
+
+- A transmit record is a plain structure with `Generation` and one state. The hook takes
+  a result only in the state `SUBMITTED` and sets `RESULT_READY`. The record stays in
+  that state until its completion function has returned, so a frame that the completion
+  begins gets another record.
+- No path of `NetworkAdapterRegistryTxSubmit` calls back into the stack. It looks up the
+  session and the slot, fills the checksum if the driver cannot, and marks the slot as
+  queued. So a failed submit just gives the slot back.
+- A result for a record that is not with the adapter is stale. It does not fault the
+  bridge. A second result before the first was delivered is counted in
+  `TxHooksDuplicate`. `TxHooksUnexpected` went with the fault that it counted.
+- A stop of a port and `NetAdapterDriverEnded` report cancelled frames after the pass.
+  The result source is due at once while its list holds a result, as the lifecycle source
+  is. In the registry of today a state report always comes with these results and keeps
+  the worker awake too, so the joined test holds that report back to see the rule.
+- `RxWaiting` is new in `NetBridge_t`. An offer raises it, `NetBridgeRxNext` lowers it,
+  and `NetBridgeRxHasRoom` reads it.
+- With the wake went the empty round that every transmit result cost, and
+  `NetBridgeConfig_t` has no `Wake` any more. `NetCoreConfig_t.Wake` stays for commands
+  and sockets.
+- The bridge does no atomic step for a frame but two loads of its state. Before, a
+  frame took four compare and exchange steps, seven atomic stores and a wake.
+- The transmit records still have to be a power of two, although no ring needs it now.
+- `bridge_thread_test.c` is gone. `core_test.py` has 20 mutations for the results.
+- The boot gate passed on 2026-12-28, 34 boots with no second try: 33 on the tree of 26
+  December with this netd, and `driver_end_boot.py --nic usb-net` on the tree that has the
+  event `driver_ended`. The longest end of a pass was 3 to 74 ms on QEMU. No board run
+  has been made, so genet and rp1-gem have not sent a frame with this netd.
+
 ### Stage 8: clean up
 
 - `ring.c`, `ring.h` and `ring_test.c` go. The documents that describe the two
   workers are brought in line, `threading.md` first.
 - The answer to Q4 is built: N14, or the removal of the shutdown.
+
+As built on 2026-12-28:
+
+- `ring.c`, `ring.h` and `ring_test.c` are gone. Nothing outside netd used them.
+- The numbers of receive and transmit records can be any numbers now. The bridge still
+  refuses a configuration without records. A test runs a bridge with 6 and 12.
+- The close of the ports (N14) has no loop of its own. The runtime has one more state,
+  `CLOSING`, and the worker goes on with its rounds in it. The passes of
+  `NetCoreShutdown` read the answers, the end of the pass sends the requests, and the
+  wait is the same one.
+- The registry has one new function that changes nothing,
+  `NetworkAdapterRegistryNextOpenPort`. The worker uses it to find the ports to close, to
+  see if it is done, and to name the ports in its warning.
+- Two kinds of ports without an open session are closed as well. A driver that waits to
+  attach would get a session at the end of the next pass. A quarantined port 0 would add
+  the other ports of its device again after they were closed. Neither driver gets a
+  request.
+- The close has a limit of 4 seconds of its own. The 5 seconds of `NetworkRuntimeStop`
+  are counted by the calling thread and include the time until the stack is idle, so they
+  cannot make the worker leave.
+- The case of a faulted bridge is unchanged from before this stage. While the bridge holds
+  records, the worker stays, `NetworkRuntimeStop` returns `OS_EBUSY` and logs the fault,
+  and the ports stay open. They need no close, because the worker still serves them. A
+  late result can still make the stack idle, and the next stop then finishes. A faulted
+  bridge that holds nothing takes the normal path.
+- The worker clears the hooks, so the thread that stops the runtime makes no call of the
+  registry at all.
+- A stop used to leave the port of the joined test open, and all its runs used one
+  session. The test announces the driver again for each run now.
+- The boot gate ran on 2026-12-28 on the same two trees as stage 7, with this netd. Of 34
+  boots 33 passed at the first try. `ping_boot.py --nic usb-net --usb-replug` on AMD64
+  passed its network checks, but failed on two kernel lines about a wake of `xhci.dll`
+  (`SchedulerQueueObject`, `__WakeSequence`). It passed when it was repeated. The kernel of
+  that tree is older than the change to the futex wake of 27 December. No boot stops the
+  runtime, so only the host tests have run the close of the ports. No board run has been
+  made.
 
 ## 8. Tests
 

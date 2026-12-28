@@ -16,7 +16,7 @@
  *
  *
  * Private records and functions of the adapter registry: the registry entry
- * of one port, the registry lock, and the functions the registry files share.
+ * of one port and the functions the registry files share.
  * Only the registry files below include this header. It is not a public API,
  * and the session core uses session-private.h instead.
  *
@@ -27,8 +27,6 @@
  *                     discovery and removal of devices, the upkeep of ports,
  *                     the messages of the drivers, the end of a pass, the next
  *                     deadline and NetworkAdapterRegistryInitialize
- *   registry-lock.c   the registry lock, the clock that times it, and its
- *                     statistics (NetworkAdapterRegistryGetLockStats)
  *   registry-calls.c  the public calls that act on the session of one port:
  *                     the TX and RX packet calls, snapshot, start, stop
  *                     and close
@@ -37,17 +35,9 @@
  *   transport.c       the transport of one port: reading one message of the
  *                     driver and sending the next requests
  *
- * The registry worker is the stack worker while it runs
- * NetworkAdapterRegistryRunMessage or NetworkAdapterRegistryEndPass. The
- * registry has no thread of its own.
- *
- * The registry keeps the table of ports under one lock (g_lock in
- * registry-lock.c). Transport and adapter callbacks already run with that
- * lock held, so they must never try to take it again. Device discovery and
- * removal arrive through the public NetworkAdapterRegistryDiscover and
- * NetworkAdapterRegistryRemove functions, which take the lock themselves.
- * Functions below whose name ends in Locked must be called with the lock
- * held.
+ * The registry has no thread of its own and takes no lock. Everything below runs
+ * on the stack worker, which these files call the worker. The only other caller is
+ * the thread that starts the runtime, before the worker exists (see registry.h).
  *
  * Each port creates its own Gracht IPC client. Knowing which client received
  * a message tells us which local port session it belongs to, while verifying
@@ -128,6 +118,19 @@ enum AdapterEntryState {
 };
 
 /**
+ * @brief Tells if the driver of a port takes the requests that are sent to it. Only
+ * used for the log, see __UpdateSendState in transport.c.
+ */
+enum AdapterSendState {
+    // The last send worked, or the session has sent nothing yet. This is zero, so
+    // every new session starts here.
+    ADAPTER_SEND_WORKING = 0,
+    // The last send failed, and the log has a line about it. The ring of the driver
+    // is full, or the driver has ended.
+    ADAPTER_SEND_FAILING
+};
+
+/**
  * @brief One slot in the global port registry managed by registry.c.
  */
 struct AdapterEntry {
@@ -147,6 +150,10 @@ struct AdapterEntry {
     // IDs that must not wrap while replies may still arrive, so normal traffic
     // closes the session shortly before UINT32_MAX to leave room for shutdown.
     uint32_t                      SentFrames;
+
+    // If sends to the driver work, and how many have failed since they last did.
+    enum AdapterSendState         SendState;
+    uint32_t                      FailedSends;
 
     gracht_client_t*              Client;
     struct vali_link_message      Context;
@@ -193,46 +200,16 @@ struct AdapterEntry {
     uint64_t                        LoggedLinkSpeed;
 };
 
-/** 
- * @brief Register a discovered port in the registry.
- * Must be called with the registry lock held. If the port already has a
- * different driver attached, that session is closed first. Registering the same
- * device, driver, and port twice does not create a duplicate session.
- *
- * @param device Network device UUID.
- * @param driver Network driver UUID.
- * @param port Port index on the device.
- */
-__EXTERN void
-NetworkAdapterRegistryDiscoverLocked(
-    _In_ uuid_t   device,
-    _In_ uuid_t   driver,
-    _In_ uint32_t port);
-
-/** 
- * @brief Mark every port belonging to a device as removed.
- * Must be called with the registry lock held. Each port that has an instance
- * is reported once through the Removed hook, also when the removal of the
- * same device arrives again. Entries stay in the registry until their driver
- * closes the session and callers return all held packet handles.
- *
- * @param device Network device UUID.
- */
-__EXTERN void
-NetworkAdapterRegistryRemoveLocked(
-    _In_ uuid_t device);
-
 /**
  * @brief Finds the entry of a port that has a driver. These are the ports
  * that the public calls without an instance can see.
- * Must be called with the registry lock held.
  *
  * @param device Network device UUID.
  * @param port Port index on the device.
  * @return Matching registry entry, or null if the port has no driver.
  */
 __EXTERN struct AdapterEntry*
-NetworkAdapterRegistryFindPortLocked(
+NetworkAdapterRegistryFindPort(
     _In_ uuid_t   device,
     _In_ uint32_t port);
 
@@ -240,7 +217,6 @@ NetworkAdapterRegistryFindPortLocked(
  * @brief Finds the entry of a port whose session has the given instance.
  * Requests meant for an old session therefore never reach a replacement driver
  * on the same device and port.
- * Must be called with the registry lock held.
  *
  * Only an entry with a session is found, so the caller can use its Adapter. A
  * port that waits for a replacement driver still keeps the instance of the
@@ -254,7 +230,7 @@ NetworkAdapterRegistryFindPortLocked(
  * @return Matching registry entry, or null if no session has that instance.
  */
 __EXTERN struct AdapterEntry*
-NetworkAdapterRegistryFindSessionLocked(
+NetworkAdapterRegistryFindSession(
     _In_ uuid_t   device,
     _In_ uint32_t port,
     _In_ uint64_t instance);
@@ -265,12 +241,11 @@ NetworkAdapterRegistryFindSessionLocked(
  * instance of the session, so the consumer can still identify what it
  * configured for the port. No hook is called. A port that was removed before
  * stays removed.
- * Must be called with the registry lock held.
  *
  * @param entry Registry entry of the port to close.
  */
 __EXTERN void
-NetworkAdapterRegistryClosePortLocked(
+NetworkAdapterRegistryClosePort(
     _In_ struct AdapterEntry* entry);
 
 /**
@@ -283,98 +258,16 @@ __EXTERN bool
 NetworkAdapterRegistryIsInitialized(void);
 
 /**
- * @brief Write to the reset-event descriptor so ioset_wait wakes up right away
- * when a caller queues new work from another thread. Does nothing before the
- * registry is initialized.
- */
-__EXTERN void
-NetworkAdapterRegistryWakeWorker(void);
-
-/**
  * @brief Mark a port as changed. The worker visits it at the end of the pass that
  * runs, or of the next one. Every change that can give a session or an entry
  * something to do needs this, because the worker does not look at the other
- * ports. Must be called with the registry lock held. A caller that is not the
- * worker wakes it afterwards.
+ * ports.
  *
  * @param entry Registry entry of the port.
  */
 __EXTERN void
-NetworkAdapterRegistryMarkPortLocked(
+NetworkAdapterRegistryMarkPort(
     _In_ const struct AdapterEntry* entry);
-
-/**
- * @brief Initialize the registry lock. NetworkAdapterRegistryInitialize calls
- * it once, before any other function takes the lock.
- */
-__EXTERN void
-NetworkAdapterRegistryLockInitialize(void);
-
-/**
- * @brief Take the registry lock for a caller that is not the registry worker,
- * and count it in g_lockStats. The clock is read only when another job holds
- * the lock, to time the wait. A caller that gets the lock at once reads no
- * clock. Give the lock back with NetworkAdapterRegistryUnlock.
- */
-__EXTERN void
-NetworkAdapterRegistryLock(void);
-
-/**
- * @brief Give back the lock that NetworkAdapterRegistryLock took. The hold
- * time of a caller is not counted.
- */
-__EXTERN void
-NetworkAdapterRegistryUnlock(void);
-
-/**
- * @brief Take the registry lock for the registry worker to read one driver
- * message. No clock is read and nothing is counted, because the message is a work
- * item of a pass, and the pass is measured. Give the lock back with
- * NetworkAdapterRegistryUnlock.
- *
- * @return true if the lock was free, or false if the worker had to wait for it.
- */
-__EXTERN bool
-NetworkAdapterRegistryLockScan(void);
-
-/**
- * @brief Take the registry lock for the registry worker to visit one port at the
- * end of a pass.
- * Returns the time the lock was taken, which the worker passes to
- * NetworkAdapterRegistryUnlockWorker.
- *
- * Reading the clock is a system call. If the lock is free, the last clock
- * reading of the worker is used as the start, so the few steps since then count
- * as part of the section. The clock is read only after a wait for the lock,
- * because the wait must not count, or if there is no earlier reading.
- *
- * @param lastReading Last time the worker read, in nanoseconds, or zero. Must be
- *                    zero if the worker waited for the lock since then.
- * @return Monotonic time in nanoseconds when the lock was taken.
- */
-__EXTERN uint64_t
-NetworkAdapterRegistryLockWorker(
-    _In_ uint64_t lastReading);
-
-/**
- * @brief Give back the lock that NetworkAdapterRegistryLockWorker took, and
- * add the time it was held to the worker section counters in g_lockStats.
- *
- * @param acquiredAt Time returned by NetworkAdapterRegistryLockWorker.
- * @return Monotonic time in nanoseconds at the end of the section. The worker
- *         passes it to its next NetworkAdapterRegistryLockWorker call.
- */
-__EXTERN uint64_t
-NetworkAdapterRegistryUnlockWorker(
-    _In_ uint64_t acquiredAt);
-
-/**
- * @brief Read the monotonic clock in nanoseconds. Returns zero when the clock
- * is not available. The lock functions use it to time waits and hold times,
- * and the registry worker uses it for its retry timers.
- */
-__EXTERN uint64_t
-NetworkAdapterRegistryMonotonicNanoseconds(void);
 
 /** 
  * @brief Create a dedicated Gracht client for one port and add it to the I/O set.
@@ -406,7 +299,7 @@ NetAdapterClientDestroy(
 
 /**
  * @brief Tells if a message of the driver waits in the client of a port. The
- * worker calls this without the registry lock, for a port with a session.
+ * worker calls this for a port with a session.
  *
  * @param entry Registry entry of the port.
  * @return true if there is a message, or false if there is none or the client
@@ -420,7 +313,6 @@ NetAdapterTransportHasMessage(
  * @brief Read one message of the driver and hand it to the session: an event, or
  * the reply to the pending control request. Sends nothing. Never waits for a
  * message.
- * Must be called with the registry lock held.
  *
  * @param entry Registry entry of the port. It must have a session.
  * @param now Current monotonic time in milliseconds.
@@ -433,7 +325,6 @@ NetAdapterTransportReadMessage(
 /**
  * @brief Send the requests that the session has now, at most
  * NET_ADAPTER_REQUEST_BUDGET.
- * Must be called with the registry lock held.
  *
  * @param entry Registry entry of the port. It must have a session.
  * @param now Current monotonic time in milliseconds.

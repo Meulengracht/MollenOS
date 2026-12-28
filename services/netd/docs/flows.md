@@ -5,14 +5,16 @@
 ## Service startup and adapter discovery
 
 1. `ServiceInitialize` registers the socket server and device-service client
-   protocols, then initializes the socket manager and adapter registry.
+   protocols, then initializes the socket manager and the runtime. The runtime
+   initializes the adapter registry, creates the stack, installs its hooks in the
+   registry and starts the worker.
 2. netd waits up to 1000 ms for the device service. Initialization failure or a
    missing device service terminates startup.
 3. It subscribes to device events before requesting all devices advertising
    `SERVICE_CTT_NETADAPTER_ID`.
-4. A matching protocol event calls
+4. A matching protocol event is handed to the worker, which calls
    `NetworkAdapterRegistryDiscover(device, driver)`. The registry records port
-   zero and wakes the worker. Duplicate discovery for the same active driver
+   zero and marks it for the end of the pass. Duplicate discovery for the same active driver
    does not create another session.
 5. The worker creates a dedicated client and a core adapter with default limits.
    Local attachment failure leaves the pending driver recorded for a later retry.
@@ -62,7 +64,7 @@ sequence names the adapter instance, and fails with `OS_ENOENT` if the instance
 has been replaced. Use the following sequence:
 
 1. `NetworkAdapterRegistryTxAcquire` returns writable `Data`, usable `Capacity`
-   and an opaque token. Fill the frame outside the registry lock.
+   and an opaque token. Fill the frame before the submit.
 2. `NetworkAdapterRegistryTxSubmit(..., length, cookie)` checks the token,
    length, link and run. Success queues the frame and clears the caller's token.
    To have a TCP or UDP checksum filled in, set `Checksum` in the token before
@@ -127,7 +129,7 @@ zero when the driver reported none:
    to the driver.
 4. After processing an accepted token outside the callback, call
    `NetworkAdapterRegistryRxRelease`. It validates the token, clears it on
-   success and wakes the worker. A pool slot becomes available for reposting; a
+   success and marks the port. A pool slot becomes available for reposting; a
    copy slot becomes available for another copy.
 
 Do not release a packet inside `ReceivePacket`; return `false` to decline it.

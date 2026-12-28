@@ -18,16 +18,14 @@
  * The public registry calls that act on the session of one port: the TX and
  * RX packet calls, the snapshot, starting and stopping, and closing a port.
  *
- * Each call checks that the registry is initialized, takes the registry lock,
- * finds the port or the session of the given instance, passes the request to
- * the session core and gives the lock back. All of them except
- * NetworkAdapterRegistryTxAcquire also mark the port as changed and wake the
- * stack worker, which does the rest at the end of its pass. A call that comes from
- * a pass needs only the mark. The acceptance suites call from a thread of their
- * own, so the worker is woken every time. Callers must not hold the
- * registry lock, because it is not recursive. That is why hooks and adapter
- * callbacks, which already run with the lock held, must never call these
- * functions.
+ * Each call checks that the registry is initialized, finds the port or the session
+ * of the given instance and passes the request to the session core. All of them
+ * except NetworkAdapterRegistryTxAcquire also mark the port as changed. Only the
+ * stack worker makes these calls, inside a pass, and it does the rest at the end of
+ * that pass. So the mark is enough and nobody has to be woken. Another thread hands
+ * the worker a function that makes the call (NetworkRuntimeCallWorker). Hooks and
+ * adapter callbacks run while a session is in the middle of a step, so they must
+ * never call these functions.
  */
 
 //#define __TRACE
@@ -57,24 +55,22 @@ NetworkAdapterRegistryTxAcquire(
         return OS_ENOTSUPPORTED;
     }
 
-    // No worker wake needed here because acquiring a slot queues nothing for the driver yet.
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindSessionLocked(device, port, instance);
+    // The port is not marked, because acquiring a slot queues nothing for the driver yet.
+    entry = NetworkAdapterRegistryFindSession(device, port, instance);
     if (entry) {
         status = NetAdapterTxAcquire(entry->Adapter, packetOut);
     }
-    NetworkAdapterRegistryUnlock();
     return status;
 }
 
 oserr_t
 NetworkAdapterRegistryTxSubmit(
-    _In_ uuid_t                device,
-    _In_ uint32_t              port,
-    _In_ uint64_t              instance,
-    _In_ NetAdapterTxPacket_t* packet,
-    _In_ uint32_t              length,
-    _In_ uint64_t              cookie)
+    _In_ uuid_t                   device,
+    _In_ uint32_t                 port,
+    _In_ uint64_t                 instance,
+    _InOut_ NetAdapterTxPacket_t* packet,
+    _In_ uint32_t                 length,
+    _In_ uint64_t                 cookie)
 {
     struct AdapterEntry* entry;
     oserr_t              status = OS_ENOENT;
@@ -83,23 +79,20 @@ NetworkAdapterRegistryTxSubmit(
         return OS_ENOTSUPPORTED;
     }
 
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindSessionLocked(device, port, instance);
+    entry = NetworkAdapterRegistryFindSession(device, port, instance);
     if (entry) {
         status = NetAdapterTxSubmit(entry->Adapter, packet, length, cookie);
-        NetworkAdapterRegistryMarkPortLocked(entry);
+        NetworkAdapterRegistryMarkPort(entry);
     }
-    NetworkAdapterRegistryUnlock();
-    NetworkAdapterRegistryWakeWorker();
     return status;
 }
 
 oserr_t
 NetworkAdapterRegistryTxCancel(
-    _In_ uuid_t                device,
-    _In_ uint32_t              port,
-    _In_ uint64_t              instance,
-    _In_ NetAdapterTxPacket_t* packet)
+    _In_ uuid_t                   device,
+    _In_ uint32_t                 port,
+    _In_ uint64_t                 instance,
+    _InOut_ NetAdapterTxPacket_t* packet)
 {
     struct AdapterEntry* entry;
     oserr_t              status = OS_ENOENT;
@@ -107,26 +100,23 @@ NetworkAdapterRegistryTxCancel(
     if (!NetworkAdapterRegistryIsInitialized()) {
         return OS_ENOTSUPPORTED;
     }
-    
-    NetworkAdapterRegistryLock();
+
     // Removed ports stay in g_adapters until every held packet returns, so
     // cancel still finds the adapter after device removal.
-    entry = NetworkAdapterRegistryFindSessionLocked(device, port, instance);
+    entry = NetworkAdapterRegistryFindSession(device, port, instance);
     if (entry) {
         status = NetAdapterTxCancel(entry->Adapter, packet);
-        NetworkAdapterRegistryMarkPortLocked(entry);
+        NetworkAdapterRegistryMarkPort(entry);
     }
-    NetworkAdapterRegistryUnlock();
-    NetworkAdapterRegistryWakeWorker();
     return status;
 }
 
 oserr_t
 NetworkAdapterRegistryRxRelease(
-    _In_ uuid_t                device,
-    _In_ uint32_t              port,
-    _In_ uint64_t              instance,
-    _In_ NetAdapterRxPacket_t* packet)
+    _In_ uuid_t                   device,
+    _In_ uint32_t                 port,
+    _In_ uint64_t                 instance,
+    _InOut_ NetAdapterRxPacket_t* packet)
 {
     struct AdapterEntry* entry;
     oserr_t              status = OS_ENOENT;
@@ -136,19 +126,16 @@ NetworkAdapterRegistryRxRelease(
     }
 
     // Kept RX packets hold the removed entry open until the final release.
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindSessionLocked(device, port, instance);
+    entry = NetworkAdapterRegistryFindSession(device, port, instance);
     if (entry) {
         status = NetAdapterRxRelease(
             entry->Adapter,
             packet
         );
-        NetworkAdapterRegistryMarkPortLocked(entry);
+        NetworkAdapterRegistryMarkPort(entry);
     }
-    NetworkAdapterRegistryUnlock();
 
     // The freed RX slot is posted back to the driver at the end of the pass.
-    NetworkAdapterRegistryWakeWorker();
     return status;
 }
 
@@ -170,14 +157,13 @@ NetworkAdapterRegistrySnapshot(
         return OS_ENOTSUPPORTED;
     }
 
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindPortLocked(device, port);
+    entry = NetworkAdapterRegistryFindPort(device, port);
     if (entry) {
         if (entry->Adapter) {
             NetAdapterSnapshot(entry->Adapter, snapshotOut);
             snapshotOut->InstanceId = entry->InstanceId;
             NetAdapterRefreshCounters(entry->Adapter);
-            NetworkAdapterRegistryMarkPortLocked(entry);
+            NetworkAdapterRegistryMarkPort(entry);
         } else {
             // Port is discovered but still waiting to attach. Report an empty
             // snapshot in NET_ADAPTER_INFO so callers get clean zeroes.
@@ -190,9 +176,6 @@ NetworkAdapterRegistrySnapshot(
     } else {
         TRACE("NetworkAdapterRegistrySnapshot: port not found device=%u port=%u", device, port);
     }
-    NetworkAdapterRegistryUnlock();
-
-    NetworkAdapterRegistryWakeWorker();
     return status;
 }
 
@@ -211,8 +194,7 @@ NetworkAdapterRegistrySetRunning(
         return OS_ENOTSUPPORTED;
     }
 
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindPortLocked(device, port);
+    entry = NetworkAdapterRegistryFindPort(device, port);
     if (entry != NULL && entry->Adapter == NULL) {
         // Port is discovered, though its adapter object has not been created yet.
         TRACE("NetworkAdapterRegistrySetRunning: adapter not yet allocated device=%u port=%u",
@@ -229,13 +211,10 @@ NetworkAdapterRegistrySetRunning(
             NetAdapterStop(entry->Adapter);
             status = OS_EOK;
         }
-        NetworkAdapterRegistryMarkPortLocked(entry);
+        NetworkAdapterRegistryMarkPort(entry);
     } else {
         TRACE("NetworkAdapterRegistrySetRunning: port not found device=%u port=%u", device, port);
     }
-    NetworkAdapterRegistryUnlock();
-    
-    NetworkAdapterRegistryWakeWorker();
     return status;
 }
 
@@ -252,17 +231,12 @@ NetworkAdapterRegistryClose(
         return OS_ENOTSUPPORTED;
     }
     
-    NetworkAdapterRegistryLock();
-    entry = NetworkAdapterRegistryFindPortLocked(device, port);
+    entry = NetworkAdapterRegistryFindPort(device, port);
     if (entry) {
-        NetworkAdapterRegistryClosePortLocked(entry);
+        NetworkAdapterRegistryClosePort(entry);
         status = OS_EOK;
     } else {
         TRACE("NetworkAdapterRegistryClose: port not found device=%u port=%u", device, port);
     }
-    NetworkAdapterRegistryUnlock();
-    
-    // Notify the worker of the state change.
-    NetworkAdapterRegistryWakeWorker();
     return status;
 }

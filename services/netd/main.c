@@ -21,14 +21,15 @@
  *
  * The entry points of the service. ServiceInitialize starts the socket
  * manager and the runtime of the packet stack, in that order. The runtime
- * brings up the adapter registry. ServiceInitialize then connects the stack to
- * the adapters, gives the Internet socket layer to the socket manager,
- * subscribes to the device service and asks it for the network adapters that
- * exist. The sys_device events below add and remove adapters.
+ * brings up the adapter registry and connects the stack to it. ServiceInitialize
+ * then gives the Internet socket layer to the socket manager, subscribes to the
+ * device service and asks it for the network adapters that exist. The sys_device
+ * events below add and remove adapters.
  *
  * ServiceInitialize runs once on a job of the service framework. The
- * sys_device events run on the Gracht server loop, so a device removal calls
- * the Removed, Transmitted and State hooks of the adapters on that job.
+ * sys_device events run on the Gracht server loop. The adapter registry belongs
+ * to the stack worker, so each event is handed to the worker as a function with a
+ * small record. The server loop never waits for the worker.
  */
 
 //#define __TRACE
@@ -75,20 +76,19 @@ __DiscoverAdapters(void)
 static oserr_t
 __StartPacketStack(void)
 {
+    bool    connectAdapters = true;
     oserr_t oserr;
-
-    oserr = NetworkRuntimeStart();
-    if (oserr != OS_EOK) {
-        ERROR("[netd] failed to start the network runtime: %u", oserr);
-        return oserr;
-    }
 
 #if defined(VALI_NET_ADAPTER_TESTS) || defined(VALI_VIRTIO_NET_TESTS)
     WARNING("[netd] the packet stack has no adapters, an adapter acceptance suite uses the adapter hooks");
-    return OS_EOK;
-#else
-    return NetworkRuntimeConnectAdapters();
+    connectAdapters = false;
 #endif
+
+    oserr = NetworkRuntimeStart(connectAdapters);
+    if (oserr != OS_EOK) {
+        ERROR("[netd] failed to start the network runtime: %u", oserr);
+    }
+    return oserr;
 }
 
 // Gives the Internet socket layer of the running stack to the socket manager.
@@ -102,6 +102,74 @@ __ConnectInternetSockets(void)
         return OS_ENOTSUPPORTED;
     }
     return NetworkManagerSetInet(inet);
+}
+
+/**
+ * @brief What a device event tells the stack worker. The function that runs on the
+ * worker frees it. Driver is only used by a discovery.
+ */
+struct __DeviceEvent {
+    uuid_t Device;
+    uuid_t Driver;
+};
+
+// Adds a network adapter to the registry. Runs on the stack worker.
+static oserr_t
+__DiscoverDevice(
+    _In_ struct NetCore* core,
+    _In_ void*           context)
+{
+    struct __DeviceEvent* event = context;
+
+    _CRT_UNUSED(core);
+    NetworkAdapterRegistryDiscover(event->Device, event->Driver);
+    free(event);
+    return OS_EOK;
+}
+
+// Removes a network adapter from the registry. Runs on the stack worker, and so do
+// the Removed, Transmitted and State hooks that it calls.
+static oserr_t
+__RemoveDevice(
+    _In_ struct NetCore* core,
+    _In_ void*           context)
+{
+    struct __DeviceEvent* event = context;
+
+    _CRT_UNUSED(core);
+    NetworkAdapterRegistryRemove(event->Device);
+    free(event);
+    return OS_EOK;
+}
+
+// Hands a device event to the stack worker. One thread hands over all of them and
+// the worker keeps their order, so a removal never passes the discovery before it.
+// An event that cannot be handed over is lost. That takes a worker that has not run
+// for a long time, or a netd without memory.
+static void
+__HandOverDeviceEvent(
+    _In_ NetCommandFunction_t function,
+    _In_ const char*          name,
+    _In_ uuid_t               deviceId,
+    _In_ uuid_t               driverId)
+{
+    struct __DeviceEvent* event;
+    oserr_t               oserr;
+
+    event = malloc(sizeof(struct __DeviceEvent));
+    if (event == NULL) {
+        ERROR("[netd] out of memory, the %s of device %u (driver %u) is lost", name, deviceId, driverId);
+        return;
+    }
+    event->Device = deviceId;
+    event->Driver = driverId;
+
+    oserr = NetworkRuntimeCallWorker(function, event);
+    if (oserr != OS_EOK) {
+        ERROR("[netd] the stack worker refused the %s of device %u (driver %u), it is lost: %u",
+              name, deviceId, driverId, oserr);
+        free(event);
+    }
 }
 
 static void
@@ -119,7 +187,7 @@ __OnProtocolDevice(
     if (protocolId != SERVICE_CTT_NETADAPTER_ID) {
         return;
     }
-    NetworkAdapterRegistryDiscover(deviceId, driverId);
+    __HandOverDeviceEvent(__DiscoverDevice, "discovery", deviceId, driverId);
 }
 
 static void
@@ -139,7 +207,7 @@ __OnDeviceUpdate(
     if (connected) {
         return;
     }
-    NetworkAdapterRegistryRemove(deviceId);
+    __HandOverDeviceEvent(__RemoveDevice, "removal", deviceId, UUID_INVALID);
 }
 
 // The events of the device service: network adapters that appear and leave.

@@ -86,15 +86,14 @@ about Gracht, so host tests can drive it directly.
 
 ### adapters/registry
 
-The registry holds the sessions of all ports behind one lock and talks to the
-drivers.
+The registry holds the sessions of all ports and talks to the drivers. Only the
+stack worker calls it, so it has no lock.
 
 | Source | Responsibility |
 | --- | --- |
-| [registry.h](../adapters/registry/registry.h), [registry.c](../adapters/registry/registry.c) | Synchronized service API, port registry, adapter instance identities, and the service of the ports that the stack worker calls. |
+| [registry.h](../adapters/registry/registry.h), [registry.c](../adapters/registry/registry.c) | Service API, port registry, adapter instance identities, the messages of the drivers and the visits of the ports after a pass. |
 | [registry-calls.c](../adapters/registry/registry-calls.c) | Public registry calls that act on the session of one port: send, the TX and RX packet calls, snapshot, start and stop, and close. |
-| [registry-lock.c](../adapters/registry/registry-lock.c) | The registry lock, its clock and its statistics. |
-| [registry-private.h](../adapters/registry/registry-private.h) | Registry entries, the registry lock and the functions the registry files share. Lists what each registry file holds. |
+| [registry-private.h](../adapters/registry/registry-private.h) | Registry entries and the functions the registry files share. Lists what each registry file holds. |
 | [transport.c](../adapters/registry/transport.c), [client.c](../adapters/registry/client.c) | Generated Gracht calls, reply polling and directed event handlers. |
 
 ### sockets
@@ -117,7 +116,7 @@ relative to `stack/`.
 | [base/types/netaddr.h](../stack/base/types/netaddr.h) | IPv4 and IPv6 address values with their comparison, validity, scope and zone rules. |
 | [base/types/ifref.h](../stack/base/types/ifref.h), [base/types/linkdefs.h](../stack/base/types/linkdefs.h) | Interface and binding reference values with their comparison, plus link framing, hardware address size and Ethernet header size. |
 | [base/types/ipdefs.h](../stack/base/types/ipdefs.h) | Header sizes of IPv4 and IPv6. |
-| [base/util/nettime.h](../stack/base/util/nettime.h), [base/util/random.h](../stack/base/util/random.h), [base/util/ring.h](../stack/base/util/ring.h), [base/util/timer.h](../stack/base/util/timer.h), [base/util/scheduler.h](../stack/base/util/scheduler.h) | Time values, random callback type, single producer queue, timer queue and bounded work scheduler. |
+| [base/util/nettime.h](../stack/base/util/nettime.h), [base/util/random.h](../stack/base/util/random.h), [base/util/timer.h](../stack/base/util/timer.h), [base/util/scheduler.h](../stack/base/util/scheduler.h) | Time values, random callback type, timer queue and bounded work scheduler. |
 | [base/util/slot.h](../stack/base/util/slot.h), [base/util/indexlist.h](../stack/base/util/indexlist.h) | Shared helpers for tables of records: slot and generation references, slot tables, free lists and record index lists. |
 | [base/util/cacheline.h](../stack/base/util/cacheline.h) | Cache line size. |
 | [base/util/gate.h](../stack/base/util/gate.h) | Shutdown gate that waits for threads still inside an object. |
@@ -134,7 +133,7 @@ relative to `stack/`.
 | [routing/output/neighbor.h](../stack/routing/output/neighbor.h), [routing/output/neighbor.c](../stack/routing/output/neighbor.c) | Neighbor cache filled by ARP: entry states, next-hop resolution, the frames that wait for an answer, retries, expiry, eviction and flushing. |
 | [wire/link/ethernet.h](../stack/wire/link/ethernet.h), [wire/link/ethernet.c](../stack/wire/link/ethernet.c) | Ethernet II decoding, EtherType dispatch and Ethernet header writing. The driver pads short frames. |
 | [wire/bridge/bridge.h](../stack/wire/bridge/bridge.h), [wire/bridge/bridge.c](../stack/wire/bridge/bridge.c) | Bridge to the adapter hooks: creation, registry hook table, shutdown and counters. |
-| [wire/bridge/ports.c](../stack/wire/bridge/ports.c), [wire/bridge/rx.c](../stack/wire/bridge/rx.c), [wire/bridge/tx.c](../stack/wire/bridge/tx.c), [wire/bridge/tx-results.c](../stack/wire/bridge/tx-results.c) | Adapter port table, receive buffer queue and return, transmit slots and completion results. [wire/bridge/bridge-private.h](../stack/wire/bridge/bridge-private.h) holds shared bridge records. |
+| [wire/bridge/ports.c](../stack/wire/bridge/ports.c), [wire/bridge/rx.c](../stack/wire/bridge/rx.c), [wire/bridge/tx.c](../stack/wire/bridge/tx.c), [wire/bridge/tx-results.c](../stack/wire/bridge/tx-results.c) | Adapter port table, receive buffer lists and return, transmit slots and completion results. [wire/bridge/bridge-private.h](../stack/wire/bridge/bridge-private.h) holds shared bridge records. |
 | [core/module.h](../stack/core/module.h) | Protocol module interface: what the stack offers (`NetModuleServices_t`) and what a module offers (`NetModule_t`). |
 | [core/core.h](../stack/core/core.h), [core/core.c](../stack/core/core.c) | Stack object: creation, shutdown, command submission, module services and bridge access. |
 | [core/pass.c](../stack/core/pass.c), [core/ingress.c](../stack/core/ingress.c), [core/lifecycle.c](../stack/core/lifecycle.c), [core/command-handlers.c](../stack/core/command-handlers.c), [core/modules.c](../stack/core/modules.c) | Bounded worker passes, receive path, interface lifecycle updates (including adding 255.255.255.255/32 per Ethernet interface), worker commands and module dispatch. [core/core-private.h](../stack/core/core-private.h) holds shared state. |
@@ -172,7 +171,7 @@ protocol assembly and `ifconfig` lifecycle.
 | --- | --- |
 | [protocols.h](../runtime/protocols.h), [protocols.c](../runtime/protocols.c) | Protocol module list (`NetProtocolsAdd`) and fixed protocol limits. |
 | [random.h](../runtime/random.h), [random.c](../runtime/random.c) | Placeholder PRNG seeded from monotonic and wall time until Vali has a kernel entropy source. |
-| [runtime.h](../runtime/runtime.h), [runtime.c](../runtime/runtime.c) | Starts and stops the stack, `ifconfig` and the worker job, initializes the adapter registry, and installs and removes the adapter hooks. Frees `ifconfig` only after `NetCoreDestroy` succeeds. |
+| [runtime.h](../runtime/runtime.h), [runtime.c](../runtime/runtime.c) | Starts and stops the stack, `ifconfig` and the worker job, initializes the adapter registry, and installs and removes the adapter hooks. Has the worker run functions for other threads (`NetworkRuntimeCallWorker`). Frees `ifconfig` only after `NetCoreDestroy` succeeds. |
 | [interfaces.c](../runtime/interfaces.c) | The interface query of other jobs: hands it to the stack worker, waits at most 5 seconds and returns the answer. |
 | [latency.h](../runtime/latency.h), [latency.c](../runtime/latency.c) | The rule that decides when the worker reports its latency. Apart from the worker loop, so host tests can build it. |
 | [worker.c](../runtime/worker.c), [config.c](../runtime/config.c), [adapters.c](../runtime/adapters.c), [runtime-private.h](../runtime/runtime-private.h) | Worker loop, the work source for driver messages, clock, wait handling, stack limits and adapter registry backend. |

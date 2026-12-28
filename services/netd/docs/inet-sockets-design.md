@@ -324,7 +324,7 @@ libds itself, so a change of the pipe format fails the test.
 | | Send | Receive |
 | --- | --- | --- |
 | Copies of the payload | Sent at once: 2, client to pipe and pipe to adapter slot, 1 in netd. Waiting: 3, the extra one from the pipe into a packet block. | 2: adapter buffer to pipe, pipe to client. 1 in netd. |
-| Locks | None new. The registry lock of `TxAcquire` and `TxSubmit` exists already. | None |
+| Locks | None | None |
 | Allocation | None. A waiting datagram takes a block from the fixed packet pools. | None |
 | Wakeups | Monitor once per burst. Worker once per burst. A blocked client writer once per sleep. | A sleeping reader once per sleep. |
 | System calls | Client `IOSETOUT` post (existing client code). One worker wake write per burst. A futex wake only for a sleeping writer. | At most one futex wake per reader sleep, and one `IOSETIN` post per socket per pass. |

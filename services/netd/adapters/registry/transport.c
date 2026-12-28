@@ -171,6 +171,34 @@ __GetMessageResult(
     }
 }
 
+// Log when the sends of a port start to fail and when they work again. A driver that
+// reads nothing for a while makes every send fail, so a line for each would fill the
+// log. A session that ends while its sends fail gets no second line. The entry is
+// written anew then, and the next session starts with sends that work.
+static void
+__UpdateSendState(
+    _In_ struct AdapterEntry*       entry,
+    _In_ const NetAdapterRequest_t* request,
+    _In_ int                        status)
+{
+    if (status != 0) {
+        entry->FailedSends++;
+        if (entry->SendState == ADAPTER_SEND_WORKING) {
+            WARNING("NET-ADAPTER: device %u port %u: sending request %u failed: %i, failed requests are sent again",
+                    entry->Device, entry->Port, (uint32_t)request->Operation, status);
+            entry->SendState = ADAPTER_SEND_FAILING;
+        }
+        return;
+    }
+
+    if (entry->SendState == ADAPTER_SEND_FAILING) {
+        DEBUG("NET-ADAPTER: device %u port %u: sending works again after %u failed sends",
+              entry->Device, entry->Port, entry->FailedSends);
+        entry->SendState = ADAPTER_SEND_WORKING;
+        entry->FailedSends = 0;
+    }
+}
+
 // Send one scheduled request over Gracht. Control requests save entry->Context
 // so __GetMessageResult can later read the reply.
 static void
@@ -295,10 +323,7 @@ __HandleMessageRequest(
     // timers send it later, as they do when a reply is lost. The batch, run, or
     // registration ID stays the same, so the driver can spot duplicates. The
     // fresh Gracht message ID only routes the reply.
-    if (result != 0) {
-        WARNING("NET-ADAPTER: device %u port %u: sending request %u failed: %i, it is sent again",
-                entry->Device, entry->Port, (uint32_t)request->Operation, result);
-    }
+    __UpdateSendState(entry, request, result);
 }
 
 bool

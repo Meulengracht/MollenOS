@@ -288,11 +288,12 @@ __SendNow(
     // The frame ends in the commit, whatever the result is.
     oserr = config->CommitPacket(config->FrameContext, &frame, &packet->Completion);
     if (oserr != OS_EOK) {
-        // Another thread serves the ports, so a port can stop or lose its link
-        // while the frame is written. The commit then returns OS_ENOTCONNECTED,
-        // which is normal and not logged. A bridge that faulted returns it too,
-        // but has logged the fault itself. OS_ENOENT is logged: a port is never
-        // removed while a frame is open, so it means that the frame was lost.
+        // OS_ENOTCONNECTED means that the port or the bridge stopped while the
+        // frame was written. In netd that does not happen: everything that stops
+        // one of them runs on this thread, before or after a send. A bridge that
+        // stopped for a fault has logged it, so nothing is logged here. OS_ENOENT
+        // is logged: a port is never removed while a frame is open, so it means
+        // that the frame was lost.
         if (oserr != OS_ENOTCONNECTED) {
             WARNING("NET-OUTPUT: the bridge refused a frame for interface slot %u: %u",
                     input->Choice->Path.Interface.Slot, oserr);
