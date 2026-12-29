@@ -23,6 +23,8 @@
 #include <component/cpu.h>
 #include <debug.h>
 #include <machine.h>
+#include <arch/types.h>
+#include <arm64/layout.h>
 #include <arm64/cpu.h>
 #include <arm64/gic.h>
 #include <arm64/gic-ids.h>
@@ -264,7 +266,7 @@ GicV3InitializeCore(void);
  */
 unsigned int
 GicV3StartLpis(
-    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ ArchCpuCoreBlock_t* core,
     _In_ uint32_t                distributorType);
 
 #endif //!__VALI_ARM64_GICV3_INTERNAL_H__

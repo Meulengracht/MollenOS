@@ -29,7 +29,6 @@
  */
 
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <debug.h>
 #include <machine.h>
 #include <string.h>
@@ -300,7 +299,7 @@ MemorySpaceResolveCopyFault(
 
     // The page is there and allows the access, so this core used an old translation.
     if (attributes & MAPPING_COMMIT) {
-        CpuInvalidateMemoryCache((void*)address, pageSize);
+        ArchMmuInvalidateTlb((void*)address, pageSize);
         return true;
     }
 

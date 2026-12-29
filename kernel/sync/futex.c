@@ -18,9 +18,9 @@
 
 //#define __TRACE
 
+#include <arch/cpu.h>
 #include <arch/irqstate.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <async_queue.h>
 #include <component/cpu.h>
 #include <ds/list.h>
@@ -358,7 +358,7 @@ __BlockOnFutex(
     }
 
     ELEMENT_INIT(&waiter.Header, 0, &waiter);
-    waiter.SchedulerObject = SchedulerGetCurrentObject(ArchGetProcessorCoreId());
+    waiter.SchedulerObject = SchedulerGetCurrentObject(ArchProcessorCoreId());
     waiter.ThreadId        = ThreadCurrentHandle();
     waiter.State           = __FUTEX_WAITER_QUEUED;
     list_append(&futexItem->BlockQueue, &waiter.Header);
@@ -395,7 +395,7 @@ FutexWait(
           deadline != NULL ? deadline->Seconds : 0,
           deadline != NULL ? deadline->Nanoseconds : 0);
     
-    if (!SchedulerGetCurrentObject(ArchGetProcessorCoreId())) {
+    if (!SchedulerGetCurrentObject(ArchProcessorCoreId())) {
         // This is called by the ACPICA implemention indirectly through the Semaphore
         // implementation, which occurs during boot up of cores before a scheduler is running.
         // In this case we want the semaphore to act like a spinlock, which it will if we just

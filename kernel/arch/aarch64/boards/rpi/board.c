@@ -16,7 +16,9 @@
  *
  */
 
-#include <arch/utils.h>
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/firmware.h>
 #include <arm64/devicetree.h>
 #include <arm64/platform.h>
 #include <component/cpu.h>
@@ -32,7 +34,7 @@ __PublishCores(
 {
     unsigned int            coreId = 1;
     unsigned int            index;
-    PlatformCpuCoreBlock_t* core;
+    ArchCpuCoreBlock_t* core;
 
     // Keep the already constructed primary at zero. Full affinity values
     // remain in the platform blocks for PSCI/spin-table use.
@@ -57,7 +59,7 @@ ArchDeviceTreeInitialize(
     _In_ const DeviceTree_t* tree)
 {
     struct Arm64DeviceTreePlatformDescription description = {0};
-    PlatformCpuCoreBlock_t*                   bootCore;
+    ArchCpuCoreBlock_t*                   bootCore;
     oserr_t                                   status;
 
     bootCore = CpuCorePlatformBlock(GetMachine()->Processor.Cores);
@@ -75,7 +77,7 @@ ArchDeviceTreeInitialize(
     // Publishing secondary descriptions does not start those CPUs yet.
     g_arm64Platform = description.Platform;
     __PublishCores(&description);
-    SetMachineUmaMode();
+    ArchPlatformSetUmaMode();
 
     RpiInitializeConsole(&description.Platform);
 

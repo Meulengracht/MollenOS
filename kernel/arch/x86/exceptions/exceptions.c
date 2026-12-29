@@ -17,8 +17,8 @@
 
 //#define __TRACE
 
+#include <arch/mmu.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <x86/memory.h>
 #include <x86/usercopy.h>
 #include <assert.h>
@@ -281,7 +281,7 @@ __HandlePageFault(
                 }
             } else {
                 // Invalidate the address and return
-                CpuInvalidateMemoryCache((void*)address, GetMemorySpacePageSize());
+                ArchMmuInvalidateTlb((void*)address, GetMemorySpacePageSize());
                 return true;
             }
         } else if (context->ErrorCode & PAGE_FAULT_FETCH) {
@@ -292,12 +292,12 @@ __HandlePageFault(
             if (!(attributes & MAPPING_EXECUTABLE) || (isKernelFetch && (attributes & MAPPING_USERSPACE))) {
                 return __RefuseFetch(context, thread, address, attributes);
             }
-            CpuInvalidateMemoryCache((void*)address, GetMemorySpacePageSize());
+            ArchMmuInvalidateTlb((void*)address, GetMemorySpacePageSize());
             return true;
         } else if (context->ErrorCode & PAGE_FAULT_USER) {
             // A program may read each of its pages, so only an old copy of the entry can
             // refuse this. The CPU does that once at most.
-            CpuInvalidateMemoryCache((void*)address, GetMemorySpacePageSize());
+            ArchMmuInvalidateTlb((void*)address, GetMemorySpacePageSize());
             return true;
         } else {
             // Read access violation, but this kernel does not map pages without

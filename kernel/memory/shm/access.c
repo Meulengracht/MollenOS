@@ -21,7 +21,7 @@
 
 #include <shm/access.h>
 #include <shm/view.h>
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <assert.h>
 #include <debug.h>
 #include <futex.h>
@@ -57,7 +57,7 @@ __AccessSetBounds(
     _In_    size_t            offset,
     _In_    size_t            length)
 {
-    size_t line = CpuDataCacheLineSize();
+    size_t line = ArchDataCacheLineSize();
     size_t start = access->Buffer->Offset + access->Offset + offset;
 
     // Round access bounds to cache lines, including CPU-only attachments.

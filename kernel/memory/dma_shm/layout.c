@@ -26,7 +26,7 @@
 
 //#define __TRACE
 
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <assert.h>
 #include <debug.h>
 #include <heap.h>
@@ -97,7 +97,7 @@ __SharesCacheLines(
 
     // Pages start on cache line boundaries, so only the position inside the
     // buffer's pages decides the alignment.
-    line = CpuDataCacheLineSize();
+    line = ArchDataCacheLineSize();
     start = SHMBufferGetOffset(buffer) + offset;
     return start % line != 0 || length % line != 0;
 }

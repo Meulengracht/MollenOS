@@ -24,7 +24,6 @@
 #define __MODULE "sc_mem"
 //#define __TRACE
 
-#include <arch/utils.h>
 #include <os/memory_space.h>
 #include <os/types/shm.h>
 #include <os/types/syscall.h>

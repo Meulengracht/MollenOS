@@ -33,7 +33,6 @@
 #include <os/types/interrupt.h>
 #include <string.h>
 
-#include <arch/utils.h>
 #include <capabilities.h>
 #include <debug.h>
 #include <deviceio.h>

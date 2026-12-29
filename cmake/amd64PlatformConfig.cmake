@@ -7,6 +7,8 @@ endif ()
 # Platform build features
 set (VALI_BUILD_FEATURE_ACPI ON)
 set (VALI_BUILD_FEATURE_PS2 ON)
+set (VALI_BUILD_FEATURE_DEVICETREE OFF)
+set (VALI_BUILD_FEATURE_RPI OFF)
 
 set (ARCH_FLAGS "--target=amd64-uml-vali")
 set (WARNINGS_FLAGS "-Wno-address-of-packed-member -Wno-self-assign -Wno-unused-function")

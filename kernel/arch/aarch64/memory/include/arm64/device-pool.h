@@ -29,7 +29,7 @@
  *
  * Call once on the boot CPU right after Arm64ValidateBootMemory succeeds.
  * Early boot needs the pool range before turning on the MMU so it never gets
- * mapped with CPU caching. Later, MmuGetDevicePool and Arm64SelectedDevicePool
+ * mapped with CPU caching. Later, ArchMmuGetDevicePool and Arm64SelectedDevicePool
  * both read this saved result.
  *
  * A pool the boot loader marked in the memory map (VBootMemoryType_DevicePool)
@@ -37,7 +37,7 @@
  * pool is placed by Arm64BoardFindDevicePool (board.h).
  *
  * Logging is not available yet when this runs. If selection fails, this saves
- * the error and failure reason so MmuGetDevicePool can print them once logging
+ * the error and failure reason so ArchMmuGetDevicePool can print them once logging
  * is up.
  *
  * @param boot Validated boot information holding the memory map and DTB range.

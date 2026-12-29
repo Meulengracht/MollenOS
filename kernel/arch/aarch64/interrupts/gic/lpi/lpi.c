@@ -21,7 +21,8 @@
  * as the pool always lies below the identity limit (device-pool.c).
  */
 
-#include <arch/utils.h>
+#include <arch/cache.h>
+#include <arm64/layout.h>
 #include <component/memory.h>
 #include <debug.h>
 #include <machine.h>
@@ -179,8 +180,8 @@ Arm64GicLpiCreateTables(
     // table is also thrown out of the cache. Otherwise a cached line of zeros
     // could later be written back over pending bits that the GIC has set.
     if (g_propertyMemory.Cached) {
-        CpuDataCacheClean(g_propertyMemory.PhysicalBase, LPI_PROPERTY_TABLE_SIZE);
-        CpuDataCacheCleanInvalidate(g_pendingMemory.PhysicalBase, g_pendingMemory.Length);
+        ArchDataCacheClean(g_propertyMemory.PhysicalBase, LPI_PROPERTY_TABLE_SIZE);
+        ArchDataCacheCleanInvalidate(g_pendingMemory.PhysicalBase, g_pendingMemory.Length);
     }
 
     memset(g_lpiTaken, 0, sizeof(g_lpiTaken));
@@ -342,7 +343,7 @@ Arm64GicLpiSetEnabled(
     // tells it the table is non-cacheable), so write the byte back to RAM.
     // The clean waits until the write has reached RAM.
     if (g_propertyMemory.Cached) {
-        CpuDataCacheClean(g_propertyMemory.PhysicalBase + bit, 1);
+        ArchDataCacheClean(g_propertyMemory.PhysicalBase + bit, 1);
     }
     SpinlockReleaseIrq(&g_lpiLock);
     return OS_EOK;

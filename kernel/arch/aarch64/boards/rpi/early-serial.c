@@ -16,7 +16,7 @@
  *
  */
 
-#include <arch/output.h>
+#include <arch/console.h>
 #include <arm64/board.h>
 #include <arm64/platform.h>
 #include <arm64/serial-console.h>
@@ -57,7 +57,7 @@ RpiInitializeConsole(
     // this call does nothing. If that failed, try again here and print the
     // lines stored since boot right away, so they are out before anything
     // later can hang.
-    status = SerialPortInitialize();
+    status = ArchConsoleSerialInitialize();
     if (status == OS_EOK) {
         LogFlush();
     } else if (status != OS_ENOENT) {
@@ -69,7 +69,7 @@ RpiInitializeConsole(
     }
 #else
     (void)platform;
-    status = SerialPortInitialize();
+    status = ArchConsoleSerialInitialize();
     if (status != OS_EOK && status != OS_ENOENT) {
         TRACE("RpiInitializeConsole: serial console unavailable: %u", status);
     }

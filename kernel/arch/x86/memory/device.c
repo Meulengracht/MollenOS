@@ -24,8 +24,9 @@
 
 #define __MODULE "X86DEV"
 
+#include <arch/cache.h>
+#include <arch/firmware.h>
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <x86/device.h>
 #include <x86/memory.h>
 #include <debug.h>
@@ -80,7 +81,7 @@ static void
 __LogRefusedMemory(
     _In_ uint64_t                                   physical,
     _In_ uint64_t                                   length,
-    _In_ const struct FirmwareMemoryClassification* classification)
+    _In_ const FirmwareMemoryClassification_t* classification)
 {
     if (classification->Listing == FirmwareMemoryVisibilityMemoryMap) {
         ERROR("X86MapDevice: refused 0x%llx (0x%llx bytes), the range is %s, "
@@ -101,7 +102,7 @@ X86MapDevice(
     _In_ uint64_t physical,
     _In_ uint64_t length)
 {
-    struct FirmwareMemoryClassification classification = { 0 };
+    FirmwareMemoryClassification_t classification = { 0 };
     uint64_t                            offset = physical & (PAGE_SIZE - 1);
     uint64_t                            base = physical - offset;
     uint64_t                            mappedLength;
@@ -180,7 +181,7 @@ X86CacheFlushRange(
     _In_ size_t      length)
 {
     uintptr_t start = (uintptr_t)address;
-    size_t    lineSize = CpuDataCacheLineSize();
+    size_t    lineSize = ArchDataCacheLineSize();
     uintptr_t lastByte;
     uintptr_t firstLine;
     uintptr_t lastLine;

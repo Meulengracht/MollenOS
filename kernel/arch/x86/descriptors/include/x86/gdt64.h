@@ -22,9 +22,11 @@
 #ifndef _GDT_H_
 #define _GDT_H_
 
+#include <arch/types.h>
+#include <x86/layout.h>
 #include <os/osdefs.h>
 
-DECL_STRUCT(PlatformCpuCoreBlock);
+DECL_STRUCT(ArchCpuCoreBlock);
 
 /**
  * Customization of TSS and GDT entry limits we allow for 16 gdt descriptors and tss descriptors
@@ -154,7 +156,7 @@ GdtInstall(void);
  */
 KERNELAPI oserr_t KERNELABI
 TssInitialize(
-        _In_ PlatformCpuCoreBlock_t* coreBlock);
+        _In_ ArchCpuCoreBlock_t* coreBlock);
 
 /**
  * @brief Updates the kernel/interrupt stack for the current cpu tss entry,
@@ -165,7 +167,7 @@ TssInitialize(
  */
 KERNELAPI void KERNELABI
 TssUpdateThreadStack(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uintptr_t               stackAddress);
 
 /**
@@ -177,7 +179,7 @@ TssUpdateThreadStack(
  */
 KERNELAPI void KERNELABI
 TssUpdateIo(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint8_t*                ioMap);
 
 /**
@@ -191,7 +193,7 @@ TssUpdateIo(
  */
 KERNELAPI bool KERNELABI
 TssIoNeedsUpdate(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ const uint8_t*          ioMap);
 
 /**
@@ -203,7 +205,7 @@ TssIoNeedsUpdate(
  */
 KERNELAPI void KERNELABI
 TssEnableIo(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint16_t                port);
 
 /**
@@ -215,7 +217,7 @@ TssEnableIo(
  */
 KERNELAPI void KERNELABI
 TssDisableIo(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint16_t                port);
 
 #endif //!_GDT_H_

@@ -16,10 +16,11 @@
  *
  */
 
-#include <arch/interrupts.h>
+#include <arch/types.h>
+#include <arch/cpu.h>
+#include <arm64/layout.h>
 #include <interrupts/interrupts.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <debug.h>
 #include <heap.h>
 #include <machine.h>
@@ -45,7 +46,7 @@ oserr_t
 ArchThreadInitialize(
     _In_ Thread_t* thread)
 {
-    PlatformThreadBlock_t* block = ThreadPlatformBlock(thread);
+    ArchThreadBlock_t* block = ThreadPlatformBlock(thread);
 
     // Every thread needs its own saved register state because the CPU's SIMD
     // and floating-point registers are reused whenever another thread runs.
@@ -78,6 +79,15 @@ ArchThreadDestroy(
     return OS_EOK;
 }
 
+void
+ArchThreadSetUserTls(
+    _In_ Thread_t* thread,
+    _In_ uintptr_t tlsAddress)
+{
+    ThreadPlatformBlock(thread)->UserTls = tlsAddress;
+    memset((void*)tlsAddress, 0, GetMemorySpacePageSize());
+}
+
 /**
  * @brief Saves the outgoing thread's SIMD and floating-point registers.
  *
@@ -108,7 +118,7 @@ ArchThreadEnter(
     _In_ SystemCpuCore_t* core,
     _In_ Thread_t*        thread)
 {
-    PlatformThreadBlock_t* block = ThreadPlatformBlock(thread);
+    ArchThreadBlock_t* block = ThreadPlatformBlock(thread);
     (void)core;
 
     // Install the incoming thread's mappings before it can resume and access
@@ -138,7 +148,7 @@ ArchThreadYield(void)
     // another request. Defer scheduling until that handler can finish, rather
     // than nesting a yield and replacing its interrupt bookkeeping.
     if (InterruptGetActiveStatus()) {
-        ArchProcessorSendInterrupt(ArchGetProcessorCoreId(), INTERRUPT_SCHEDULER);
+        ArchProcessorSendInterrupt(ArchProcessorCoreId(), INTERRUPT_SCHEDULER);
         return;
     }
     
@@ -323,8 +333,8 @@ ArchThreadContextReset(
     // names the user stack below this base context so user calls cannot
     // immediately overwrite the context storage at the top of that stack.
     if (contextType != THREADING_CONTEXT_LEVEL0) {
-        Thread_t*              thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
-        PlatformThreadBlock_t* block = ThreadPlatformBlock(thread);
+        Thread_t*              thread = ThreadCurrentForCore(ArchProcessorCoreId());
+        ArchThreadBlock_t* block = ThreadPlatformBlock(thread);
 
         context->Sp = (uintptr_t)ThreadContext(thread, THREADING_CONTEXT_LEVEL0) + sizeof(*context);
         context->UserSp = (uintptr_t)context;

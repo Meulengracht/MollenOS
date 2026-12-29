@@ -23,6 +23,7 @@
 #define __MODULE "INIF"
 //#define __TRACE
 
+#include <arch/types.h>
 #include <arch/thread.h>
 #include <assert.h>
 #include <component/cpu.h>

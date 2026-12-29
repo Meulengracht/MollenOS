@@ -33,6 +33,7 @@
  */
 #define __MODULE "XSTA"
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <x86/cpu.h>
 #include <debug.h>

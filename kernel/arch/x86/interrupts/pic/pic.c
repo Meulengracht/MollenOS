@@ -19,6 +19,7 @@
  * i386 and amd64.
  */
 
+#include <x86/layout.h>
 #include <arch/io.h>
 #include <arch/x86/arch.h>
 #include <x86/pic.h>
@@ -45,11 +46,11 @@ __PicGetElcr(
     uint16_t Status = 0;
     size_t   Storage = 0;
 
-    if (ReadDirectIo(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, &Storage) != OS_EOK) {
+    if (ArchIoRead(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, &Storage) != OS_EOK) {
         return OS_EUNKNOWN;
     }
     Status = (Storage & 0xFF) << 8;
-    if (ReadDirectIo(DeviceIoPortBased, PIC_PORT_ELCR, 1, &Storage) != OS_EOK) {
+    if (ArchIoRead(DeviceIoPortBased, PIC_PORT_ELCR, 1, &Storage) != OS_EOK) {
         return OS_EUNKNOWN;
     }
     Status |= (Storage & 0xFF);
@@ -65,33 +66,33 @@ PicInitialize(void)
     size_t   Storage = 0;
 
     // Initialize controller 1
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW1, 1,    PIC_ICW1_SELECT | PIC_ICW1_ICW4);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW2, 1,    __PIC_PRIMARY_VECTOR_BASE);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW3, 1,    PIC_ICW3_CASCADE);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW4, 1,    PIC_ICW4_MICROPC);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW1, 1,    PIC_ICW1_SELECT | PIC_ICW1_ICW4);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW2, 1,    __PIC_PRIMARY_VECTOR_BASE);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW3, 1,    PIC_ICW3_CASCADE);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_ICW4, 1,    PIC_ICW4_MICROPC);
 
     // Initialize controller 2
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW1, 1,  PIC_ICW1_SELECT | PIC_ICW1_ICW4);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW2, 1,  __PIC_SECONDARY_VECTOR_BASE);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW3, 1,  PIC_ICW3_SLAVE);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW4, 1,  PIC_ICW4_MICROPC);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW1, 1,  PIC_ICW1_SELECT | PIC_ICW1_ICW4);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW2, 1,  __PIC_SECONDARY_VECTOR_BASE);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW3, 1,  PIC_ICW3_SLAVE);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_ICW4, 1,  PIC_ICW4_MICROPC);
 
     // Mask every device line. The cascade line of the first PIC stays open, as
     // nothing else would open it when a line of the second PIC is enabled. The
     // second PIC is fully masked, so nothing arrives through it until then. This
     // also holds in APIC mode, where no line of the PIC is ever enabled.
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR,   1, 0xFF & ~(1 << PIC_LINE_CASCADE));
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, 0xFF);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR,   1, 0xFF & ~(1 << PIC_LINE_CASCADE));
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, 0xFF);
 
     // Send initial non-specific EOIs.
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY,   1, 0x20);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY,   1, 0x20);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);
     
     // Clear any in-service interrupts left by firmware.
-    ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, &Storage);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x08 | 0x03);
-    ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, &Storage);
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x08 | 0x03);
+    ArchIoRead(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, &Storage);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x08 | 0x03);
+    ArchIoRead(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, &Storage);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x08 | 0x03);
     
     // Detect ELCR presence by verifying that IRQs 0, 1, 2, 8 and 13 are edge
     // triggered (bit clear).
@@ -132,9 +133,9 @@ PicConfigureLine(
                 Status &= ~(PIC_ELCR_MASK(Irq));
             }
             if (Irq >= 8) {
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, Status >> 8);
+                ArchIoWrite(DeviceIoPortBased, PIC_PORT_ELCR + 1, 1, Status >> 8);
             } else {
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_ELCR, 1, Status & 0xff);
+                ArchIoWrite(DeviceIoPortBased, PIC_PORT_ELCR, 1, Status & 0xff);
             }
         }
     }
@@ -142,19 +143,19 @@ PicConfigureLine(
     if (Enable != -1) {
         if (Enable == 0) {
             if (Irq >= 8) {
-                ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, Mask | (1 << (Irq - 8)));
+                ArchIoRead(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
+                ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, Mask | (1 << (Irq - 8)));
             } else {
-                ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, Mask | (1 << Irq));
+                ArchIoRead(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
+                ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, Mask | (1 << Irq));
             }
         } else {
             if (Irq >= 8) {
-                ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, Mask & ~(1 << (Irq - 8)));
+                ArchIoRead(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
+                ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, Mask & ~(1 << (Irq - 8)));
             } else {
-                ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
-                WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, Mask & ~(1 << Irq));
+                ArchIoRead(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
+                ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, Mask & ~(1 << Irq));
             }
         }
     }
@@ -183,10 +184,10 @@ PicGetConfiguration(
     }
 
     if (Irq >= 8) {
-        ReadDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
+        ArchIoRead(DeviceIoPortBased, PIC_PORT_SECONDARY + PIC_REGISTER_IMR, 1, &Mask);
         Irq -= 8;
     } else {
-        ReadDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
+        ArchIoRead(DeviceIoPortBased, PIC_PORT_PRIMARY + PIC_REGISTER_IMR, 1, &Mask);
     }
 
     X86InterruptUnlock();
@@ -198,7 +199,7 @@ PicSendEoi(
     _In_ int Irq)
 {
     if (Irq >= 8) {
-        WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);
+        ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);
     }
-    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x20);
+    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x20);
 }

@@ -186,7 +186,7 @@ InterruptGroupRelease(
  * The kernel runs device handlers and bus handlers from kernel mappings of the
  * process's pages (MemorySpaceCloneMapping). Those mappings must be gone before
  * the page frames are freed, so MemorySpaceDelete calls this for the root
- * memory space of a process, before MmuDestroyVirtualSpace. The steps, in order:
+ * memory space of a process, before ArchMmuDestroyVirtualSpace. The steps, in order:
  * 1. Every user group the process created is released: disabled, running
  *    handlers waited for, kernel mappings removed and bus handler references
  *    dropped. Message slots that late device writes can still reach stay

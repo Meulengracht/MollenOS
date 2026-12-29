@@ -26,7 +26,7 @@
 // Saved on the boot CPU before the MMU turns on, then handed off to generic
 // memory setup once early boot finishes. Length stays zero when no pool was
 // found. If selection fails before logging is ready, g_poolReason and
-// g_poolNode hold the details until MmuGetDevicePool runs (g_poolNode points
+// g_poolNode hold the details until ArchMmuGetDevicePool runs (g_poolNode points
 // straight into the DTB in firmware RAM).
 static PlatformDevicePool_t          g_pool;
 static oserr_t                       g_poolStatus = OS_ENOTSUPPORTED;
@@ -95,7 +95,7 @@ Arm64SelectedDevicePool(void)
 }
 
 oserr_t
-MmuGetDevicePool(
+ArchMmuGetDevicePool(
     _Out_ PlatformDevicePool_t* poolOut)
 {
     // Selection already happened before the MMU enabled. Logging is up now,
@@ -105,7 +105,7 @@ MmuGetDevicePool(
     }
 
     if (g_poolStatus != OS_EOK) {
-        ERROR("MmuGetDevicePool: device pool unavailable (%u), device allocations will fail: %s %s",
+        ERROR("ArchMmuGetDevicePool: device pool unavailable (%u), device allocations will fail: %s %s",
               g_poolStatus, g_poolReason, g_poolNode);
         return g_poolStatus;
     }
@@ -113,11 +113,11 @@ MmuGetDevicePool(
     // Say once where the pool went. A pool above 4 GiB is a warning, as
     // devices limited to 32-bit addresses cannot reach it without an IOMMU.
     if (g_poolPlacement == Arm64DevicePoolLowestRam) {
-        WARNING("MmuGetDevicePool: device pool at 0x%llx placed %s, devices limited to 32-bit "
+        WARNING("ArchMmuGetDevicePool: device pool at 0x%llx placed %s, devices limited to 32-bit "
                 "addresses cannot use it without translation",
                 (unsigned long long)g_pool.Base, __PlacementText(g_poolPlacement));
     } else {
-        DEBUG("MmuGetDevicePool: device pool at 0x%llx placed %s",
+        DEBUG("ArchMmuGetDevicePool: device pool at 0x%llx placed %s",
               (unsigned long long)g_pool.Base, __PlacementText(g_poolPlacement));
     }
 

@@ -23,6 +23,7 @@
 //#define __TRACE
 
 #include <debug.h>
+#include <arch/iommu.h>
 #include <dma/iommu.h>
 #include <heap.h>
 #include <interrupts/controller.h>

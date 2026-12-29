@@ -20,7 +20,6 @@
 #ifndef __VALI_INTERRUPTS_GROUP_INTERNAL_H__
 #define __VALI_INTERRUPTS_GROUP_INTERNAL_H__
 
-#include <arch/platform.h>
 #include <debug.h>
 #include <interrupts/group.h>
 #include <interrupts/interrupts.h>

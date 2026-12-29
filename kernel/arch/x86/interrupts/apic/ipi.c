@@ -16,8 +16,8 @@
  */
 
 #include <assert.h>
+#include <arch/cpu.h>
 #include <arch/irqstate.h>
-#include <arch/utils.h>
 #include <immintrin.h>
 #include "internal.h"
 
@@ -71,7 +71,7 @@ ApicSendInterrupt(
     _In_ uint32_t           vector)
 {
     UInteger64_t ipiValue;
-    uuid_t       id  = ArchGetProcessorCoreId();
+    uuid_t       id  = ArchProcessorCoreId();
 
     if (type == InterruptTarget_SPECIFIC && specific == id) {
         type = InterruptTarget_SELF;

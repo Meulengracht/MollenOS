@@ -19,6 +19,8 @@
  * - Task State Segment 
  */
 
+#include <x86/layout.h>
+#include <arch/io.h>
 #include <arch/x86/arch.h>
 #include <x86/memory.h>
 #include <x86/gdt.h>
@@ -91,7 +93,7 @@ GdtInitialize(void)
 
 oserr_t
 TssInitialize(
-        _In_ PlatformCpuCoreBlock_t* coreBlock)
+        _In_ ArchCpuCoreBlock_t* coreBlock)
 {
     MemorySpace_t*   memorySpace;
     TssDescriptor_t* tssDescriptor;
@@ -146,7 +148,7 @@ TssInitialize(
 
 void
 TssUpdateThreadStack(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uintptr_t               stackAddress)
 {
     TssDescriptor_t* tssDescriptor;
@@ -160,7 +162,7 @@ TssUpdateThreadStack(
 
 void
 TssUpdateIo(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint8_t*                ioMap)
 {
     TssDescriptor_t* tssDescriptor;
@@ -174,7 +176,7 @@ TssUpdateIo(
 
 bool
 TssIoNeedsUpdate(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ const uint8_t*          ioMap)
 {
     TssDescriptor_t* tssDescriptor;
@@ -194,7 +196,7 @@ TssIoNeedsUpdate(
 
 void
 TssEnableIo(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint16_t                port)
 {
     TssDescriptor_t* tssDescriptor;
@@ -211,7 +213,7 @@ TssEnableIo(
 
 void
 TssDisableIo(
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint16_t                port)
 {
     TssDescriptor_t* tssDescriptor;
@@ -234,7 +236,7 @@ TssDisableIo(
 // core next switches a thread in. The header of interrupts/tss.c says why
 // that is accepted.
 oserr_t
-SetDirectIoAccess(
+ArchIoSetAccess(
     _In_ uuid_t         coreId,
     _In_ MemorySpace_t* memorySpace,
     _In_ uint16_t       port,

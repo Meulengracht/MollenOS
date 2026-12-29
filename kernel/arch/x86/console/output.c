@@ -23,7 +23,7 @@
 
 #include <machine.h>
 #include <console.h>
-#include <arch/output.h>
+#include <arch/console.h>
 #include <arch/io.h>
 #include <x86/vbe.h>
 
@@ -57,13 +57,13 @@ OutputInitialize(void)
 }
 
 BootTerminal_t*
-VideoGetTerminal(void)
+ArchConsoleGetTerminal(void)
 {
     return &g_bootTerminal;
 }
 
 void
-SerialPutCharacter(
+ArchConsoleSerialPutChar(
         _In_ int character)
 {
     size_t lineStatus      = 0x0;
@@ -74,13 +74,13 @@ SerialPutCharacter(
     }
 
     while (!(lineStatus & 0x20)) {
-        ReadDirectIo(DeviceIoPortBased, 0x3F8 + 5, 1, &lineStatus);
+        ArchIoRead(DeviceIoPortBased, 0x3F8 + 5, 1, &lineStatus);
     }
-    WriteDirectIo(DeviceIoPortBased, 0x3F8, 1, characterBuffer);
+    ArchIoWrite(DeviceIoPortBased, 0x3F8, 1, characterBuffer);
 }
 
 oserr_t
-SerialPortInitialize(void)
+ArchConsoleSerialInitialize(void)
 {
     // Initalize the UART port (1)
 #ifdef __OSCONFIG_DEBUGMODE

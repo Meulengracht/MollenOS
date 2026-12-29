@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "brcm-l2.h"
+#include <arm64/layout.h>
 #include <arm64/memory.h>
 
 // Marks a register that a layout does not have.

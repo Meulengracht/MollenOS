@@ -35,7 +35,7 @@ extern void     outw(uint16_t port, uint16_t data);
 extern void     outl(uint16_t port, uint32_t data);
 
 oserr_t
-ReadDirectIo(
+ArchIoRead(
     _In_  DeviceIoType_t Type,
     _In_  uintptr_t      Address,
     _In_  size_t         Width,
@@ -74,7 +74,7 @@ ReadDirectIo(
 }
 
 oserr_t
-WriteDirectIo(
+ArchIoWrite(
     _In_ DeviceIoType_t Type,
     _In_ uintptr_t      Address,
     _In_ size_t         Width,

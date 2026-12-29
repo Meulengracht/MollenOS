@@ -18,7 +18,7 @@
  * streaming, persistent, and region mappings.
  */
 
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <assert.h>
 #include <os/barrier.h>
 
@@ -103,9 +103,9 @@ SHMDeviceCachePrepareForDevice(
         mapping->Context->CachePolicy == SHMDeviceCacheNonCoherent) {
         __CacheRange(mapping, &cacheOffset, &cacheLength);
         if (mapping->Direction == DMAToDevice) {
-            SHMDeviceCacheMaintainExtents(mapping, 0, cacheOffset, cacheLength, CpuDataCacheClean);
+            SHMDeviceCacheMaintainExtents(mapping, 0, cacheOffset, cacheLength, ArchDataCacheClean);
         } else {
-            SHMDeviceCacheMaintainExtents(mapping, 0, cacheOffset, cacheLength, CpuDataCacheCleanInvalidate);
+            SHMDeviceCacheMaintainExtents(mapping, 0, cacheOffset, cacheLength, ArchDataCacheCleanInvalidate);
         }
         return;
     }
@@ -132,7 +132,7 @@ SHMDeviceCompleteForCpu(
         mapping->Context->CachePolicy == SHMDeviceCacheNonCoherent &&
         __SHMDeviceMappingWrites(mapping)) {
         __CacheRange(mapping, &cacheOffset, &cacheLength);
-        SHMDeviceCacheMaintainExtents(mapping, 0, cacheOffset, cacheLength, CpuDataCacheInvalidate);
+        SHMDeviceCacheMaintainExtents(mapping, 0, cacheOffset, cacheLength, ArchDataCacheInvalidate);
         return;
     }
 

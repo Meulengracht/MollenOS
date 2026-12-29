@@ -16,8 +16,12 @@
  *
  */
 
+#include <arch/platform.h>
+#include <arch/cpu.h>
+#include <arch/cache.h>
+#include <arch/mmu.h>
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
-#include <arch/utils.h>
 #include <arm64/cpu.h>
 #include <machine.h>
 #include <os/osdefs.h>
@@ -75,7 +79,7 @@ __CombineCacheTypes(
  * @brief Adds the cache properties of the current CPU to the system value.
  *
  * Runs before the CPU joins the kernel. The boot CPU waits in
- * StartApplicationCore until each CPU has joined, and starts the first user
+ * ArchProcessorStartCore until each CPU has joined, and starts the first user
  * process after that. A CPU that has not joined by then turns itself off. So
  * the value holds every CPU that can run user code before any user code runs.
  */
@@ -162,7 +166,7 @@ Arm64InitializeLocal(
 }
 
 unsigned int
-Arm64GetCpuFeatures(void)
+ArchProcessorGetFeatures(void)
 {
     unsigned int         features = OSSYSTEMCPUFEATURE_NEON | OSSYSTEMCPUFEATURE_MOPS;
     size_t               coreCount = GetMachine()->NumberOfCores;
@@ -198,7 +202,7 @@ Arm64GetCpuFeatures(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     struct Arm64CpuLocal* local;
     __asm__ volatile("mrs %0, tpidr_el1" : "=r"(local));
@@ -206,7 +210,7 @@ ArchGetProcessorCoreId(void)
 }
 
 void
-SetMachineUmaMode(void)
+ArchPlatformSetUmaMode(void)
 {
     GetMachine()->NumberOfCores = GetMachine()->Processor.NumberOfCores;
     GetMachine()->NumberOfActiveCores = 1;
@@ -307,7 +311,7 @@ Arm64CodeSyncFinish(void)
 }
 
 void
-CpuInvalidateMemoryCache(
+ArchMmuInvalidateTlb(
     _In_ void*  start,
     _In_ size_t length)
 {
@@ -320,7 +324,7 @@ CpuInvalidateMemoryCache(
 }
 
 size_t
-CpuDataCacheLineSize(void)
+ArchDataCacheLineSize(void)
 {
     uint64_t ctr;
 
@@ -363,7 +367,7 @@ __MaintainDataCache(
         return;
     }
 
-    line = CpuDataCacheLineSize();
+    line = ArchDataCacheLineSize();
     for (address = physical & ~(line - 1); address < end; address += line) {
         virtual = Arm64RamKernelAddress(address);
         switch (operation) {
@@ -385,7 +389,7 @@ __MaintainDataCache(
 }
 
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -393,7 +397,7 @@ CpuDataCacheClean(
 }
 
 void
-CpuDataCacheInvalidate(
+ArchDataCacheInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -401,7 +405,7 @@ CpuDataCacheInvalidate(
 }
 
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

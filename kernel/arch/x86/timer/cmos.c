@@ -102,14 +102,14 @@ CmosRead(
     uint8_t temp;
     
     // Keep NMI if disabled
-    ReadDirectIo(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1, &cmosValue);
+    ArchIoRead(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1, &cmosValue);
     cmosValue &= CMOS_NMI_BIT;
     temp       = cmosValue & 0xFF;
 
     // Select cmosRegister (but do not change NMI)
-    WriteDirectIo(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1, 
+    ArchIoWrite(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1, 
         (temp | (cmosRegister & CMOS_ALLBITS_NONMI)));
-    ReadDirectIo(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_DATA, 1, &cmosValue);
+    ArchIoRead(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_DATA, 1, &cmosValue);
     temp = cmosValue & 0xFF;
     return temp;
 }
@@ -123,14 +123,14 @@ CmosWrite(
     uint8_t temp;
 
     // Keep NMI if disabled
-    ReadDirectIo(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1, &cmosValue);
+    ArchIoRead(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1, &cmosValue);
     cmosValue &= CMOS_NMI_BIT;
     temp       = cmosValue & 0xFF;
 
     // Select cmosRegister (but do not change NMI)
-    WriteDirectIo(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1,
+    ArchIoWrite(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_SELECT, 1,
         (temp | (cmosRegister & CMOS_ALLBITS_NONMI)));
-    WriteDirectIo(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_DATA, 1, data);
+    ArchIoWrite(DeviceIoPortBased, CMOS_IO_BASE + CMOS_IO_DATA, 1, data);
 }
 
 static void

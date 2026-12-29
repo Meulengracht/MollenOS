@@ -21,6 +21,7 @@
 #define __MODULE "context"
 //#define __TRACE
 
+#include <arch/thread.h>
 #include <assert.h>
 #include <x86/cpu.h>
 #include <x86/memory.h>

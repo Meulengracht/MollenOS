@@ -21,7 +21,7 @@
 #define __VALI_INTERRUPTS_CORE_INTERNAL_H__
 
 #include <arch/interrupts.h>
-#include <arch/platform.h>
+#include <arch/types.h>
 #include <ds/sparse_array.h>
 #include <interrupts/interrupts.h>
 #include <interrupts_core/core.h>

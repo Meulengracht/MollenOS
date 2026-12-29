@@ -23,9 +23,9 @@
 #define __MODULE "signal"
 //#define __TRACE
 
+#include <arch/cpu.h>
 #include <arch/thread.h>
 #include <arch/irqstate.h>
-#include <arch/utils.h>
 #include <assert.h>
 #include <component/cpu.h>
 #include <debug.h>
@@ -49,7 +49,7 @@ __ExecuteSignalOnCore(
     // CASE 1: thread is currently running, Modify the current context and push
     //         the new signal handlers. The current context can be retrieved from
     //         the current core structure
-    if (ThreadCurrentForCore(ArchGetProcessorCoreId()) == thread) {
+    if (ThreadCurrentForCore(ArchProcessorCoreId()) == thread) {
         SystemCpuCore_t* core           = CpuCoreCurrent();
         Context_t*       currentContext = CpuCoreInterruptContext(core);
         
@@ -182,7 +182,7 @@ SignalSend(
     atomic_fetch_add(&target->Signaling.Pending, 1);
 
     targetCore = SchedulerObjectGetAffinity(target->SchedulerObject);
-    if (targetCore == ArchGetProcessorCoreId()) {
+    if (targetCore == ArchProcessorCoreId()) {
         // No message is used here, so MessageState must stay as it is. The
         // message may be in the queue of this core. If the state said IDLE, the
         // next sender would queue it a second time and damage that queue.
@@ -231,7 +231,7 @@ SignalExecuteLocalThreadTrap(
     _In_ void*        argument0,
     _In_ void*        argument1)
 {
-    Thread_t*    thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t*    thread = ThreadCurrentForCore(ArchProcessorCoreId());
     unsigned int argument = ((unsigned int)(signal & 0xFF) << 24 | SIGNAL_FLAG_SEPERATE_STACK | SIGNAL_FLAG_HARDWARE_TRAP | flags);
     oserr_t      status;
 

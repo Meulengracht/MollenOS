@@ -20,8 +20,10 @@
 #define __MODULE "SCIF"
 //#define __TRACE
 
-#include <arch/output.h>
-#include <arch/utils.h>
+#include <arch/console.h>
+#include <arch/cache.h>
+#include <arch/cpu.h>
+#include <arch/mmu.h>
 #include <capabilities.h>
 #include <heap.h>
 #include <log.h>
@@ -167,7 +169,7 @@ ScSystemQuery(
         } break;
         case OSSYSTEMQUERY_CPUINFO: {
             OSSystemCPUInfo_t* info = buffer;
-            size_t             line = CpuDataCacheLineSize();
+            size_t             line = ArchDataCacheLineSize();
             
             if (bufferSize < sizeof(OSSystemCPUInfo_t)) {
                 return OS_EINVALPARAMS;
@@ -177,11 +179,7 @@ ScSystemQuery(
             info->NumberOfActiveCores = atomic_load(&GetMachine()->NumberOfActiveCores);
             info->DataCacheLineSizeBytes = line != 0 ? line : 1;
 
-#if defined(__aarch64__)
-            info->Features = Arm64GetCpuFeatures();
-#else
-            info->Features = 0;
-#endif
+            info->Features = ArchProcessorGetFeatures();
 
             *bytesQueriedOut = sizeof(OSSystemCPUInfo_t);
             return OS_EOK;
@@ -224,7 +222,7 @@ ScFlushHardwareCache(
         }
         return status;
     } else if (Cache == CACHE_MEMORY) {
-        CpuInvalidateMemoryCache(Start, Length);
+        ArchMmuInvalidateTlb(Start, Length);
         return OS_EOK;
     }
     return OS_EUNKNOWN;
@@ -246,9 +244,9 @@ ScMapBootFramebuffer(
     _Out_ void** bufferOut)
 {
     MemorySpace_t* memorySpace     = GetCurrentMemorySpace();
-    uintptr_t      addressPhysical = VideoGetTerminal()->FrameBufferAddressPhysical;
+    uintptr_t      addressPhysical = ArchConsoleGetTerminal()->FrameBufferAddressPhysical;
     uintptr_t      fbVirtual       = 0;
-    size_t         fbSize          = VideoGetTerminal()->Info.BytesPerScanline * VideoGetTerminal()->Info.Height;
+    size_t         fbSize          = ArchConsoleGetTerminal()->Info.BytesPerScanline * ArchConsoleGetTerminal()->Info.Height;
     oserr_t        oserr;
 
     if (bufferOut == NULL) {
@@ -260,7 +258,7 @@ ScMapBootFramebuffer(
         return oserr;
     }
 
-    if (!VideoGetTerminal()->FrameBufferAddressPhysical) {
+    if (!ArchConsoleGetTerminal()->FrameBufferAddressPhysical) {
         return OS_ENOTSUPPORTED;
     }
 

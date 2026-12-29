@@ -16,7 +16,9 @@
  *
  */
 
-#include <arch/utils.h>
+#include <arch/types.h>
+#include <arch/cpu.h>
+#include <arm64/layout.h>
 #include <component/cpu.h>
 #include <debug.h>
 #include <arm64/abi.h>
@@ -159,7 +161,7 @@ static _Noreturn void
 __TurnOffSecondary(
     _In_ unsigned int id)
 {
-    PlatformCpuCoreBlock_t* block = CpuCorePlatformBlock(GetProcessorCore(id));
+    ArchCpuCoreBlock_t* block = CpuCorePlatformBlock(GetProcessorCore(id));
     int64_t                 status;
 
     if (block != NULL && block->EnableMethod == ARM64_CPU_ENABLE_PSCI) {
@@ -185,7 +187,7 @@ __TurnOffSecondary(
 static void
 __PrepareSecondaryState(
     _In_ unsigned int            id,
-    _In_ PlatformCpuCoreBlock_t* block)
+    _In_ ArchCpuCoreBlock_t* block)
 {
     struct Arm64SecondaryState* state = &g_arm64SecondaryState[id];
 
@@ -203,7 +205,7 @@ __PrepareSecondaryState(
     __asm__ volatile("mrs %0, mair_el1" : "=r"(state->Mair));
     
     // Ready lets assembly ignore unused zero-initialized array slots. It is
-    // not the completion flag checked by StartApplicationCore. The target must
+    // not the completion flag checked by ArchProcessorStartCore. The target must
     // not be started until the tables and descriptor have been written out.
     state->Id = id;
     state->GicVersion = g_arm64Platform.Gic.Version;
@@ -229,7 +231,7 @@ __PrepareSecondaryState(
 static int
 __ReleaseSecondary(
     _In_ unsigned int            id,
-    _In_ PlatformCpuCoreBlock_t* block)
+    _In_ ArchCpuCoreBlock_t* block)
 {
     volatile uint64_t* release;
     int64_t            status;
@@ -248,7 +250,7 @@ __ReleaseSecondary(
         __asm__ volatile("sev" ::: "memory");
     } else if (block->EnableMethod == ARM64_CPU_ENABLE_PSCI) {
         // PSCI firmware chooses the hardware startup sequence. Its zero status
-        // only accepts the request. StartApplicationCore checks kernel progress.
+        // only accepts the request. ArchProcessorStartCore checks kernel progress.
         // CPU_ON takes the target affinity, the physical entry point and a
         // context value. The context is the kernel CPU ID. Assembly matches by
         // affinity, so it does not depend on the context.
@@ -282,11 +284,11 @@ __ReleaseSecondary(
  *             counter frequency must be ready.
  */
 void
-StartApplicationCore(
+ArchProcessorStartCore(
     _In_ SystemCpuCore_t* core)
 {
     unsigned int            id = CpuCoreId(core);
-    PlatformCpuCoreBlock_t* block = CpuCorePlatformBlock(core);
+    ArchCpuCoreBlock_t* block = CpuCorePlatformBlock(core);
     struct Arm64CpuLocal*   local = &g_arm64CpuLocals[id];
     uint64_t                deadline;
     int                     released;

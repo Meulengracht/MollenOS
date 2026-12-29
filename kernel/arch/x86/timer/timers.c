@@ -22,6 +22,7 @@
 
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
+#include <arch/platform.h>
 #include <x86/apic.h>
 #include <x86/cpu.h>
 #include "cmos.h"
@@ -67,7 +68,7 @@ TimersDiscover(void)
 }
 
 oserr_t
-PlatformTimersInitialize(void)
+ArchPlatformInitializeTimers(void)
 {
     UInteger64_t frequency;
     oserr_t      oserr;
@@ -83,7 +84,7 @@ PlatformTimersInitialize(void)
     SystemTimerRefreshTimers();
     SystemTimerGetClockFrequency(&frequency);
     if (frequency.QuadPart == 0) {
-        ERROR("PlatformTimersInitialize no calibration clock available");
+        ERROR("ArchPlatformInitializeTimers no calibration clock available");
         return OS_ENOTSUPPORTED;
     }
 

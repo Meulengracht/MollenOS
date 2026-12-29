@@ -28,7 +28,7 @@
  *
  * Arm64BoardFindDevicePool chooses the pool before logging is up, so it only
  * saves the two sizes. This prints them. It prints nothing when the preferred
- * size was used, or when no size fits. MmuGetDevicePool logs that last case.
+ * size was used, or when no size fits. ArchMmuGetDevicePool logs that last case.
  * Must be called once, after memory setup.
  */
 __EXTERN void

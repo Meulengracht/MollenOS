@@ -14,14 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- *
  * Threading Support Interface
- * - Contains the shared kernel threading interface
- *   that all sub-layers / architectures must conform to
+ * - Shared kernel threading and register-context hooks implemented by each
+ *   architecture.
  */
 
-#ifndef __ARCH_THREAD_H__
-#define __ARCH_THREAD_H__
+#ifndef __VALI_ARCH_THREAD_H__
+#define __VALI_ARCH_THREAD_H__
 
 #include <os/osdefs.h>
 #include <os/context.h>
@@ -30,65 +29,81 @@ DECL_STRUCT(Thread);
 DECL_STRUCT(SystemCpuCore);
 
 /**
- * @brief Called whenever a new thread is allocated for the platform to initialize.
+ * @brief Initializes architecture-specific state for a newly allocated thread.
  *
- * @param thread
- * @return
+ * @param thread Thread to initialize.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchThreadInitialize(
     _In_ Thread_t* thread);
 
 /**
- * @brief Destroys any resources allocated that the platform needed for the thread.
+ * @brief Destroys architecture-specific resources allocated for a thread.
  *
- * @param thread
- * @return
+ * @param thread Thread to clean up.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchThreadDestroy(
     _In_ Thread_t* thread);
 
 /**
- * @brief Yields the current thread control to the scheduler
+ * @brief Records the user-space TLS page address for a thread before entering
+ * user mode.
+ *
+ * Architectures that store the user TLS pointer in a register (AArch64) save
+ * tlsAddress in ArchThreadBlock_t and clear the page. Other architectures do
+ * nothing.
+ *
+ * @param thread     Thread entering user mode.
+ * @param tlsAddress Mapped virtual address of the thread's TLS page.
+ */
+KERNELAPI void KERNELABI
+ArchThreadSetUserTls(
+    _In_ Thread_t* thread,
+    _In_ uintptr_t tlsAddress);
+
+/**
+ * @brief Yields the current thread to the scheduler.
  */
 KERNELAPI void KERNELABI
 ArchThreadYield(void);
 
 /**
- * @brief Saves the current state for the thread passed as parameter.
+ * @brief Saves architecture state when switching away from a thread.
  *
- * @param thread
+ * @param thread Outgoing thread.
  */
 KERNELAPI void KERNELABI
 ArchThreadLeave(
     _In_ Thread_t* thread);
 
 /**
- * @brief Restores the thread state to allow the thread to run next.
+ * @brief Restores architecture state when switching to a thread.
  *
- * @param[In] cpuCore
- * @param[In] thread
+ * @param cpuCore Calling CPU core.
+ * @param thread  Incoming thread.
  */
 KERNELAPI void KERNELABI
 ArchThreadEnter(
-        _In_ SystemCpuCore_t* cpuCore,
-        _In_ Thread_t*        thread);
+    _In_ SystemCpuCore_t* cpuCore,
+    _In_ Thread_t*        thread);
 
 /**
- * @brief Initialize the idle context from the existing stack.
- * @return
+ * @brief Initializes the idle context from the current boot stack.
+ *
+ * @return Pointer to the initialized idle context.
  */
 KERNELAPI Context_t* KERNELABI
 ArchThreadContextIdle(void);
 
 /**
- * @brief Creates a new context for a thread, a type and the flags for which
- * the thread is been created under is passed.
+ * @brief Allocates and creates a thread execution context.
  *
- * @param contextType
- * @param contextSize
- * @return
+ * @param contextType THREADING_CONTEXT_* identifier.
+ * @param contextSize Stack size in bytes for the context.
+ * @return Created context pointer, or NULL on failure.
  */
 KERNELAPI Context_t* KERNELABI
 ArchThreadContextCreate(
@@ -96,30 +111,31 @@ ArchThreadContextCreate(
     _In_ size_t contextSize);
 
 /**
- * @brief
- * @param baseContext
- * @param returnContext
- * @param contextType
- * @param contextSize
- * @param baseContextOut
- * @param contextOut
- * @return
+ * @brief Duplicates a context pair for a forked thread.
+ *
+ * @param baseContext    Base context to fork.
+ * @param returnContext  Context holding return registers.
+ * @param contextType    THREADING_CONTEXT_* identifier.
+ * @param contextSize    Stack size in bytes.
+ * @param baseContextOut Receives the new base context.
+ * @param contextOut     Receives the new active context.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchThreadContextFork(
-        _In_  Context_t*  baseContext,
-        _In_  Context_t*  returnContext,
-        _In_  int         contextType,
-        _In_  size_t      contextSize,
-        _Out_ Context_t** baseContextOut,
-        _Out_ Context_t** contextOut);
+    _In_  Context_t*  baseContext,
+    _In_  Context_t*  returnContext,
+    _In_  int         contextType,
+    _In_  size_t      contextSize,
+    _Out_ Context_t** baseContextOut,
+    _Out_ Context_t** contextOut);
 
 /**
- * @brief Destroys the context for the thread and releases resources.
+ * @brief Destroys a thread context and frees its resources.
  *
- * @param context
- * @param contextType
- * @param contextSize
+ * @param context     Context to destroy.
+ * @param contextType THREADING_CONTEXT_* identifier.
+ * @param contextSize Stack size in bytes.
  */
 KERNELAPI void KERNELABI
 ArchThreadContextDestroy(
@@ -128,12 +144,12 @@ ArchThreadContextDestroy(
     _In_ size_t     contextSize);
 
 /**
- * @brief Resets an already existing context to new with the given parameters.
+ * @brief Resets an existing context to start at address with argument.
  *
- * @param context
- * @param contextType
- * @param address
- * @param argument
+ * @param context     Context to reset.
+ * @param contextType THREADING_CONTEXT_* identifier.
+ * @param address     Entry point address.
+ * @param argument    First argument passed to entry.
  */
 KERNELAPI void KERNELABI
 ArchThreadContextReset(
@@ -143,24 +159,20 @@ ArchThreadContextReset(
     _In_ uintptr_t  argument);
 
 /**
- * @brief Adds an interceptor function that runs when the thread next returns
- * to userspace. A copy of the current context is written to the user stack (or
- * to temporaryStack), and the interceptor receives its address.
+ * @brief Redirects a saved userspace context to an interceptor on return.
  *
- * The stacks come from userspace, so the frame is written with
- * MemorySpaceTryCopyToUser. The memory space of the thread that owns the context
- * must be the active one. The call never blocks, so it can be used from
- * interrupt handlers. On failure nothing in the context is changed.
+ * Copies the current context to the user stack (or temporaryStack) using
+ * MemorySpaceTryCopyToUser. The owning thread's memory space must be active.
+ * Never blocks. Leaves context unchanged on failure.
  *
- * @param context Saved userspace context to redirect.
- * @param temporaryStack Top of the stack to place the frame on, or zero for the
- *                       thread's current user stack.
- * @param address Entry address of the interceptor.
- * @param argument0 First extra argument for the interceptor.
- * @param argument1 Second extra argument for the interceptor.
- * @param argument2 Third extra argument for the interceptor.
- * @return OS_EOK, OS_EBUSY if another thread holds the mapping lock (try again
- *         later), or OS_EINVALPARAMS if the stack cannot hold the frame.
+ * @param context        Saved userspace context to redirect.
+ * @param temporaryStack Top of alternate stack, or 0 for the current user stack.
+ * @param address        Entry address of the interceptor.
+ * @param argument0      First extra argument.
+ * @param argument1      Second extra argument.
+ * @param argument2      Third extra argument.
+ * @return OS_EOK, OS_EBUSY if the mapping lock is held, or OS_EINVALPARAMS if
+ *         the stack cannot hold the frame.
  */
 KERNELAPI oserr_t KERNELABI
 ArchThreadContextPushInterceptor(
@@ -172,13 +184,13 @@ ArchThreadContextPushInterceptor(
     _In_ uintptr_t  argument2);
 
 /**
- * @brief Dumps the contents of the given thread context for debugging.
+ * @brief Logs the contents of a thread context for debugging.
  *
- * @param context
- * @return
+ * @param context Context to dump.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchThreadContextDump(
-        _In_ Context_t *context);
+    _In_ Context_t* context);
 
-#endif //!__ARCH_THREAD_H__
+#endif //!__VALI_ARCH_THREAD_H__

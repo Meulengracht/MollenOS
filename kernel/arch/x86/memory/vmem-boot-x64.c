@@ -27,6 +27,7 @@
 #define __need_static_assert
 #define __need_quantity
 #define __need_minmax
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <assert.h>
 #include <x86/cpu.h>

@@ -25,8 +25,9 @@
 #define __TRACE
 
 #include <assert.h>
+#include <arch/cpu.h>
+#include <x86/layout.h>
 #include <arch/irqstate.h>
-#include <arch/utils.h>
 #include <component/cpu.h>
 #include <component/timer.h>
 #include <debug.h>
@@ -44,7 +45,7 @@ extern const char __GlbTramplineCode[];
 static uintptr_t  g_jumpSpace = 0;
 
 // Keeps a core out that must not run any thread. It never reports itself as running, and
-// StartApplicationCore then logs that it did not come up. The loop is for a non-maskable
+// ArchProcessorStartCore then logs that it did not come up. The loop is for a non-maskable
 // interrupt, which ends a halt.
 static void
 __HaltCore(void)
@@ -75,7 +76,7 @@ SmpApplicationCoreEntry(void)
     // of a thread. The error is logged here because the log needs the core id.
     if (oserr != OS_EOK) {
         ERROR("SmpApplicationCoreEntry: core %" PRIuIN " lacks some of the register groups 0x%x of the boot "
-              "core and is halted", ArchGetProcessorCoreId(),
+              "core and is halted", ArchProcessorCoreId(),
               GetMachine()->Processor.PlatformData.ExtendedState.Groups);
         __HaltCore();
     }
@@ -258,7 +259,7 @@ __InitializeApplicationJumpSpace(void)
 }
 
 void
-StartApplicationCore(
+ArchProcessorStartCore(
     _In_ SystemCpuCore_t* core)
 {
     OSTimestamp_t deadline;

@@ -23,6 +23,7 @@
 
 #define __MODULE "X86IOMMU"
 
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <debug.h>
 #include <dma/iommu/backend.h>
@@ -289,7 +290,7 @@ __CheckReservedRam(
     _In_ const X86DmarReservedMemory_t* memory)
 {
     uint64_t                            registerBase = g_catalogue.Units[unitIndex].RegisterBase;
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
     oserr_t                             status;
 
     status = ArchFirmwareClassifyMemory(memory->Base, (size_t)(memory->End - memory->Base + 1), &classification);
@@ -835,7 +836,7 @@ __ReportReservedRange(
     _In_ const X86DmarReservedMemory_t* memory)
 {
     uint64_t                            registerBase = g_catalogue.Units[unitIndex].RegisterBase;
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
     oserr_t                             status;
 
     // The classifier needs an address after the range. The decoder accepts a

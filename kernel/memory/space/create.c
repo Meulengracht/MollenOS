@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <arch/types.h>
 #include <arch/mmu.h>
 #include <debug.h>
 #include <handles/global.h>
@@ -47,7 +48,7 @@ CreateMemorySpace(
         // Kernel copies need separate page tables and thread-local storage (TLS).
         // A secondary core has no current thread yet, so create a separate handle
         // without depending on a parent thread.
-        oserr = MmuCloneVirtualSpace(NULL, memorySpace, 0);
+        oserr = ArchMmuCloneVirtualSpace(NULL, memorySpace, 0);
         if (oserr != OS_EOK) {
             goto error;
         }
@@ -84,7 +85,7 @@ CreateMemorySpace(
                     goto error;
                 }
                 memorySpace->GroupGlobalHandleID = parent->GroupGlobalHandleID;
-                memcpy(&memorySpace->PlatformData, &parent->PlatformData, sizeof(PlatformMemoryBlock_t));
+                memcpy(&memorySpace->PlatformData, &parent->PlatformData, sizeof(ArchMemoryBlock_t));
             } else {
                 parent = NULL;
             }
@@ -99,7 +100,7 @@ CreateMemorySpace(
             }
         }
 
-        oserr = MmuCloneVirtualSpace(parent, memorySpace, (flags & MEMORY_SPACE_INHERIT) ? 1 : 0);
+        oserr = ArchMmuCloneVirtualSpace(parent, memorySpace, (flags & MEMORY_SPACE_INHERIT) ? 1 : 0);
         if (oserr != OS_EOK) {
             goto error;
         }

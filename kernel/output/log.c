@@ -54,9 +54,9 @@
  *   The syslog service reads the log with LogRead and draws it there.
  */
 
+#include <arch/cpu.h>
+#include <arch/console.h>
 #include <arch/irqstate.h>
-#include <arch/output.h>
-#include <arch/utils.h>
 #include <component/timer.h>
 #include <debug.h>
 #include <heap.h>
@@ -324,7 +324,7 @@ __UnlockLog(void)
 static int
 __SerialAvailable(void)
 {
-    return (VideoGetTerminal()->AvailableOutputs & VIDEO_UART) != 0;
+    return (ArchConsoleGetTerminal()->AvailableOutputs & VIDEO_UART) != 0;
 }
 
 static const char*
@@ -346,7 +346,7 @@ __WriteToSerial(
     }
 
     for (int i = 0; line[i]; i++) {
-        SerialPutCharacter(line[i]);
+        ArchConsoleSerialPutChar(line[i]);
     }
 }
 
@@ -521,7 +521,7 @@ __BeginOutput(void)
         // loop in __PrintPendingRecords finds it after the current record. An
         // old value here can only name this CPU if the other one has not started
         // to print yet, and then that one finds our message.
-        if (atomic_load(&g_kernelLog.OutputCore) == ArchGetProcessorCoreId()) {
+        if (atomic_load(&g_kernelLog.OutputCore) == ArchProcessorCoreId()) {
             return OS_EBUSY;
         }
 
@@ -545,7 +545,7 @@ __BeginOutput(void)
         // now. Look at the state again from the start.
         state = __LOG_OUTPUT_IDLE;
     }
-    atomic_store(&g_kernelLog.OutputCore, ArchGetProcessorCoreId());
+    atomic_store(&g_kernelLog.OutputCore, ArchProcessorCoreId());
     return OS_EOK;
 }
 
@@ -605,7 +605,7 @@ LogInitialize(void)
     atomic_store(&g_kernelLog.Mode, __LOG_MODE_NORMAL);
 
 #ifdef __OSCONFIG_HAS_UART
-    oserr_t status = SerialPortInitialize();
+    oserr_t status = ArchConsoleSerialInitialize();
     if (status != OS_EOK) {
         WARNING("LogInitialize failed to initialize serial output: %u", status);
     }
@@ -709,7 +709,7 @@ LogAppendMessage(
     SystemTimerGetTimestamp(&timestamp);
     record.Length    = (uint16_t)written;
     record.Level     = (uint8_t)level;
-    record.CoreID    = (uint32_t)ArchGetProcessorCoreId();
+    record.CoreID    = (uint32_t)ArchProcessorCoreId();
     record.ThreadID  = (uint32_t)ThreadCurrentHandle();
     record.Timestamp = (uint64_t)timestamp;
 

@@ -26,6 +26,7 @@
 #include <debug.h>
 
 #include "bcm2711-msi.h"
+#include <arm64/layout.h>
 #include <arm64/memory.h>
 
 enum __BcmMsiState {

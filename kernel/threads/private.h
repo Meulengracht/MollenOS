@@ -23,9 +23,9 @@
 #ifndef __VALI_THREADING_PRIVATE_H__
 #define __VALI_THREADING_PRIVATE_H__
 
+#include <arch/types.h>
 #include <os/osdefs.h>
 #include <os/types/async.h>
-#include <arch/platform.h>
 #include <component/cpu.h>
 
 // Forward some structures we need
@@ -140,7 +140,7 @@ typedef struct Thread {
     size_t                  UserStackSize;
 
     Context_t*              Contexts[THREADING_NUMCONTEXTS];
-    PlatformThreadBlock_t   PlatformData;
+    ArchThreadBlock_t   PlatformData;
 
     // Completion data supplied to ThreadFork. The copied system call writes its
     // result here and wakes the userspace waiter before calling ThreadExit.

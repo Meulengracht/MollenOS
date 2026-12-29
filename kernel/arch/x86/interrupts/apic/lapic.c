@@ -23,6 +23,7 @@
 
 #define __need_minmax
 #include <assert.h>
+#include <x86/layout.h>
 #include <arch/io.h>
 #include <arch/x86/arch.h>
 #include <x86/cpu.h>

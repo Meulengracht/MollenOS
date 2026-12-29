@@ -16,7 +16,8 @@
  *
  */
 
-#include <arch/acpi.h>
+#include <arch/firmware.h>
+#include <os/types/acpi_pci.h>
 #include <arm64/iort.h>
 #include <debug.h>
 #include <firmware/acpi/tables.h>

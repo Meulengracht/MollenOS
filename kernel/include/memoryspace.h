@@ -23,7 +23,7 @@
 #ifndef __MEMORY_SPACE_INTERFACE__
 #define __MEMORY_SPACE_INTERFACE__
 
-#include <arch/platform.h>
+#include <arch/types.h>
 #include <os/types/capabilities.h>
 #include <os/types/memory.h>
 #include <utils/dynamic_memory_pool.h>
@@ -102,7 +102,7 @@ typedef struct MemorySpace {
     uuid_t                ParentHandle;
     unsigned int          Flags;
     DynamicMemoryPool_t   ThreadMemory;
-    PlatformMemoryBlock_t PlatformData;
+    ArchMemoryBlock_t     PlatformData;
 } MemorySpace_t;
 
 /**

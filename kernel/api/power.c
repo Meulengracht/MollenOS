@@ -23,7 +23,8 @@
 
 #define __MODULE "SCIF"
 
-#include <arch/utils.h>
+#include <arch/platform.h>
+#include <arch/cpu.h>
 #include <capabilities.h>
 #include <component/cpu.h>
 #include <debug.h>
@@ -62,7 +63,7 @@ ScSystemPower(
         return oserr;
     }
 
-    thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    thread = ThreadCurrentForCore(ArchProcessorCoreId());
     DEBUG("ScSystemPower: %s asked by thread %s (%u) of memory space %u", __KindName(kind),
           ThreadName(thread), ThreadHandle(thread), GetCurrentMemorySpaceHandle());
 
@@ -86,7 +87,7 @@ ScSystemPower(
     // call goes on.
     DMAIOMMUBootUnitsStop();
 
-    oserr = ArchSystemPower(kind);
+    oserr = ArchPlatformPower(kind);
     ERROR("ScSystemPower: the platform could not do the %s: %u, halting", __KindName(kind), oserr);
     for (;;) {
         ArchProcessorHalt();

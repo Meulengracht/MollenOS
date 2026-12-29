@@ -16,7 +16,8 @@
  *
  */
 
-#include <arch/utils.h>
+#include <arch/platform.h>
+#include <arch/cpu.h>
 #include <arm64/cpu.h>
 #include <arm64/platform.h>
 #include <arm64/timer.h>
@@ -83,7 +84,7 @@ void
 Arm64TimerAdvance(
     _In_ int preemptive)
 {
-    struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchGetProcessorCoreId()];
+    struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchProcessorCoreId()];
 
     uint64_t frequency = GetMachine()->Processor.PlatformData.CounterFrequency;
     uint64_t now = __ReadCounter();
@@ -132,12 +133,12 @@ Arm64TimerInitializeCore(void)
     uint64_t frequency = GetMachine()->Processor.PlatformData.CounterFrequency;
     uint64_t deadline = now + frequency / ARM64_TIMER_INITIAL_HZ;
 
-    g_arm64CpuLocals[ArchGetProcessorCoreId()].LastTimerTick = now;
+    g_arm64CpuLocals[ArchProcessorCoreId()].LastTimerTick = now;
     __ArmTimer(deadline);
 }
 
 oserr_t
-PlatformTimersInitialize(void)
+ArchPlatformInitializeTimers(void)
 {
     InterruptDescriptor_t interrupt = { 0 };
     oserr_t               status;

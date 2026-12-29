@@ -21,7 +21,7 @@
 //#define __TRACE
 
 #include "private.h"
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <debug.h>
 #include <heap.h>
 #include <limits.h>
@@ -237,7 +237,7 @@ __PublishBounceStorage(
 {
     if (bounce->CpuCache == SHMCpuCacheCached && context->CachePolicy == SHMDeviceCacheNonCoherent) {
         for (size_t i = 0; i < bounce->UnitCount; i++) {
-            CpuDataCacheCleanInvalidate(bounce->Units[i].PhysicalBase, bounce->Units[i].Length);
+            ArchDataCacheCleanInvalidate(bounce->Units[i].PhysicalBase, bounce->Units[i].Length);
         }
     }
     dma_mb();

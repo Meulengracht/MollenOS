@@ -18,6 +18,8 @@
  * and boot-CPU LPI table programming.
  */
 
+#include <arch/types.h>
+#include <arm64/layout.h>
 #include "gicv3-internal.h"
 
 // Extended PPIs in the SGI frame. ID 1056 is bit 32 of each one-bit array,
@@ -48,7 +50,7 @@ __AffinityValue(
 static oserr_t
 __MatchRedistributor(
     _In_  uint64_t                physical,
-    _In_  PlatformCpuCoreBlock_t* expected,
+    _In_  ArchCpuCoreBlock_t* expected,
     _Out_ uint64_t*               step,
     _Out_ int*                    last)
 {
@@ -87,7 +89,7 @@ __MatchRedistributor(
     }
 
     for (unsigned int i = 0; i < (unsigned int)GetMachine()->Processor.NumberOfCores; i++) {
-        PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(GetProcessorCore(i));
+        ArchCpuCoreBlock_t* core = CpuCorePlatformBlock(GetProcessorCore(i));
 
         if (__AffinityValue(core->Affinity) != (uint32_t)(type >> 32)) {
             continue;
@@ -147,7 +149,7 @@ GicV3DiscoverRedistributors(void)
     }
 
     for (unsigned int i = 0; i < (unsigned int)GetMachine()->Processor.NumberOfCores; i++) {
-        PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(GetProcessorCore(i));
+        ArchCpuCoreBlock_t* core = CpuCorePlatformBlock(GetProcessorCore(i));
 
         // A GICC entry gives the base of one CPU's redistributor and nothing
         // about its size. There is no walk, so only the two frames the kernel
@@ -199,7 +201,7 @@ __ReadExtendedPpiRange(
 oserr_t
 GicV3InitializeCore(void)
 {
-    PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
+    ArchCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
     uintptr_t               rd = core->Gic.Redistributor;
     uintptr_t               sgi = rd + GIC_FRAME_SIZE;
     struct __GicLineRange   extendedPpis;
@@ -491,7 +493,7 @@ __DiscardLpiTables(void)
 // their redistributors keep LPIs off.
 unsigned int
 GicV3StartLpis(
-    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ ArchCpuCoreBlock_t* core,
     _In_ uint32_t                distributorType)
 {
     struct Arm64GicLpiTables tables;
@@ -548,7 +550,7 @@ GicV3StartLpis(
 // off there.
 unsigned int
 GicV3StartLpis(
-    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ ArchCpuCoreBlock_t* core,
     _In_ uint32_t                distributorType)
 {
     (void)core;

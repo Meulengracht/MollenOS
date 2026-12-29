@@ -22,8 +22,8 @@
 #define __MODULE "SCIF"
 //#define __TRACE
 
+#include <arch/cpu.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <assert.h>
 #include <os/types/thread.h>
 #include <os/volatile.h>
@@ -180,13 +180,13 @@ ScThreadYield(void)
 uuid_t
 ScThreadCookie(void)
 {
-    return ThreadCookie(ThreadCurrentForCore(ArchGetProcessorCoreId()));
+    return ThreadCookie(ThreadCurrentForCore(ArchProcessorCoreId()));
 }
 
 oserr_t
 ScThreadSetCurrentName(const char* ThreadName)
 {
-    Thread_t* thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* thread = ThreadCurrentForCore(ArchProcessorCoreId());
     return ThreadSetName(thread, ThreadName);
 }
 
@@ -195,7 +195,7 @@ ScThreadSetCurrentName(const char* ThreadName)
 oserr_t
 ScThreadGetCurrentName(char* ThreadNameBuffer, size_t MaxLength)
 {
-    const char* threadName = ThreadName(ThreadCurrentForCore(ArchGetProcessorCoreId()));
+    const char* threadName = ThreadName(ThreadCurrentForCore(ArchProcessorCoreId()));
     if (!threadName || !ThreadNameBuffer) {
         return OS_EUNKNOWN;
     }

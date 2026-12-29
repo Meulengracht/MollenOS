@@ -17,6 +17,7 @@
  * ARM64 GIC interrupt IDs in the interrupt table
  */
 
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
 #include <debug.h>
 

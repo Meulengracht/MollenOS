@@ -18,9 +18,9 @@
 #define __MODULE "DBGI"
 //#define __TRACE
 
+#include <arch/cpu.h>
 #include <arch/mmu.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <debug.h>
 #include <memoryspace.h>
 #include <machine.h>
@@ -209,7 +209,7 @@ DebugPanic(
     ERROR("DebugPanic(Scope %" PRIiIN ")", FatalityScope);
 
     // Disable all other cores in system if the fault is kernel scope
-    coreID = ArchGetProcessorCoreId();
+    coreID = ArchProcessorCoreId();
     if (FatalityScope == FATAL_SCOPE_KERNEL) {
         (void)ProcessorHaltOthers();
     }

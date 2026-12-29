@@ -23,7 +23,7 @@
 #define __MODULE "ACPI"
 #define __TRACE
 
-#include <arch/acpi.h>
+#include <arch/firmware.h>
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
 #include <debug.h>

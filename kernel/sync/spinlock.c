@@ -22,18 +22,10 @@
  */
 
 #include <arch/irqstate.h>
+#include <arch/types.h>
 #include <assert.h>
 #include <spinlock.h>
 #include <memoryspace.h>
-
-// For the X86 platform we need the _mm_pause intrinsinc to generate
-// a pause in-between each cycle. This is recommended by the AMD manuals.
-#if defined(__i386__) || defined(__x86_64__)
-#include <immintrin.h>
-#define SPINLOCK_PAUSE() _mm_pause()
-#elif defined(__aarch64__)
-#define SPINLOCK_PAUSE() __asm__ volatile("yield" ::: "memory")
-#endif
 
 void
 SpinlockConstruct(
@@ -78,7 +70,7 @@ SpinlockAcquire(
         // Intel's recommendation for optimizations on spinlocks is actually
         // to use an exponential backoff strategy.
         for (int i = 0; i < backOff; i++) {
-            SPINLOCK_PAUSE();
+            ArchProcessorPause();
         }
         backOff = backOff < 64 ? backOff << 1 : 64;
     }

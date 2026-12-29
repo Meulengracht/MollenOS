@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Raspberry Pi power-off and reset (ArchSystemPower).
+ * Raspberry Pi power-off and reset (ArchPlatformPower).
  *
  * Which way is used:
  * 1. PSCI, when the device tree describes it. The Raspberry Pi 5 tree has an
@@ -40,8 +40,8 @@
  */
 #define __MODULE "POWR"
 
+#include <arch/platform.h>
 #include <arch/irqstate.h>
-#include <arch/utils.h>
 #include <os/volatile.h>
 #include <arm64/memory.h>
 #include <arm64/psci.h>
@@ -209,7 +209,7 @@ __WatchdogReset(void)
     for (uint32_t i = 0; i < __PM_RESET_WAIT_READS; i++) {
         (void)__PmRead(__PM_RSTC);
     }
-    ERROR("ArchSystemPower: the watchdog did not reset the machine");
+    ERROR("ArchPlatformPower: the watchdog did not reset the machine");
     return OS_ETIMEOUT;
 }
 
@@ -225,13 +225,13 @@ __WatchdogHalt(void)
     status = __PmRead(__PM_RSTS);
     status |= __PM_PASSWORD | __PM_RSTS_RASPBERRYPI_HALT;
     __PmWrite(__PM_RSTS, status);
-    DEBUG("ArchSystemPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "
+    DEBUG("ArchPlatformPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "
           "and the board stays off until its power is cycled", status);
     return __WatchdogReset();
 }
 
 oserr_t
-ArchSystemPower(
+ArchPlatformPower(
     _In_ enum OSSystemPowerKind kind)
 {
     oserr_t oserr;
@@ -245,7 +245,7 @@ ArchSystemPower(
         if (kind == OSSYSTEMPOWER_OFF || g_pmRegisters == 0) {
             return oserr;
         }
-        WARNING("ArchSystemPower: the PSCI reset returned (%u), trying the watchdog", oserr);
+        WARNING("ArchPlatformPower: the PSCI reset returned (%u), trying the watchdog", oserr);
         return __WatchdogReset();
     }
 
@@ -253,13 +253,13 @@ ArchSystemPower(
         if (g_pmRegisters != 0 && g_pmUse == __PmResetAndHalt) {
             return __WatchdogHalt();
         }
-        ERROR("ArchSystemPower: the Raspberry Pi cannot turn itself off without PSCI, "
+        ERROR("ArchPlatformPower: the Raspberry Pi cannot turn itself off without PSCI, "
               "the cores halt and the power can be cut now");
         return OS_ENOTSUPPORTED;
     }
 
     if (g_pmRegisters == 0) {
-        ERROR("ArchSystemPower: no power management block and no PSCI, the reset is not supported");
+        ERROR("ArchPlatformPower: no power management block and no PSCI, the reset is not supported");
         return OS_ENOTSUPPORTED;
     }
     return __WatchdogReset();

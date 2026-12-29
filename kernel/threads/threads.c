@@ -25,9 +25,10 @@
 //#define __OSCONFIG_DEBUG_SCHEDULER
 #define __need_quantity
 
+#include <arch/types.h>
+#include <arch/cpu.h>
 #include <arch/irqstate.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <assert.h>
 #include <component/cpu.h>
 #include <component/timer.h>
@@ -185,7 +186,7 @@ ThreadFork(
     thread->State = ThreadState_INITIALIZING;
 
     // Get current stack pointer, get top of stack, clone it.
-    parent = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    parent = ThreadCurrentForCore(ArchProcessorCoreId());
     thread->KernelStackSize = parent->KernelStackSize;
     
     oserr = ArchThreadContextFork(
@@ -294,7 +295,7 @@ ThreadCreate(
           "kernelMaxStackSize=%" PRIuIN ", userMaxStackSize=%" PRIuIN ")",
           name, entry, arguments, flags, memorySpaceHandle, kernelMaxStackSize, userMaxStackSize);
 
-    coreId = ArchGetProcessorCoreId();
+    coreId = ArchProcessorCoreId();
     parent = ThreadCurrentForCore(coreId);
 
     thread = (Thread_t*)kmalloc(sizeof(Thread_t));
@@ -405,7 +406,7 @@ oserr_t
 ThreadDetach(
     _In_ uuid_t threadId)
 {
-    Thread_t* current = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* current = ThreadCurrentForCore(ArchProcessorCoreId());
     Thread_t* target;
     Thread_t* parent;
     uuid_t    parentId;
@@ -491,8 +492,10 @@ __TerminateWithChildren(
     ArchIrqStateRestore(irqState);
 
     // A blocked target needs to become ready, so it can leave the kernel and end.
-    // If it is about to block on another core, this call may come too early.
-    // ThreadingAdvance then breaks the wait when that core switches.
+    // If it is about to block on another core, this call waits until that core has
+    // switched it out and then breaks the wait. If it has not called SchedulerBlock
+    // yet, this call does nothing. ThreadingAdvance then breaks the wait when that
+    // core switches.
     // An INITIALIZING child still needs its creator to queue it after setup.
     if (state == ThreadState_RUNNING && thread->Handle != ThreadCurrentHandle()) {
         SchedulerExpediteObject(thread->SchedulerObject);
@@ -505,7 +508,7 @@ ThreadTerminate(
     _In_ uuid_t threadId,
     _In_ int    exitCode)
 {
-    Thread_t* current = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* current = ThreadCurrentForCore(ArchProcessorCoreId());
     Thread_t* thread;
     oserr_t   oserr;
 
@@ -535,7 +538,7 @@ _Noreturn void
 ThreadExit(
     _In_ int exitCode)
 {
-    Thread_t* current = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* current = ThreadCurrentForCore(ArchProcessorCoreId());
 
     // The running thread already has the scheduler reference. Taking another
     // one would leak, as the scheduler can finish this thread before we return.
@@ -558,7 +561,7 @@ ThreadExit(
 void
 ThreadExitIfRequested(void)
 {
-    Thread_t* current = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* current = ThreadCurrentForCore(ArchProcessorCoreId());
 
     // The request stored RetCode before it set TERMINATING, and ThreadExit leaves
     // that code alone for a thread that is already marked.
@@ -572,7 +575,7 @@ ThreadJoin(
     _In_  uuid_t threadId,
     _Out_ int*   exitCode)
 {
-    Thread_t*  current = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t*  current = ThreadCurrentForCore(ArchProcessorCoreId());
     Thread_t*  target;
     irqstate_t irqState;
     oserr_t    oserr;
@@ -650,7 +653,7 @@ __EnterUsermode(
     _In_ ThreadEntry_t threadEntry,
     _In_ void*         argument)
 {
-    Thread_t* thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* thread = ThreadCurrentForCore(ArchProcessorCoreId());
     vaddr_t   tlsAddress;
     paddr_t   tlsPhysicalAddress;
     oserr_t   osStatus;
@@ -672,12 +675,7 @@ __EnterUsermode(
         FATAL(FATAL_SCOPE_THREAD, "__EnterUsermode failed to map TLS page");
     }
 
-#if defined(__aarch64__)
-    // Setup the TLS area and address for aarch64 here, before we enter
-    // userspace for the new thread.
-    ThreadPlatformBlock(thread)->UserTls = tlsAddress;
-    memset((void*)tlsAddress, 0, GetMemorySpacePageSize());
-#endif
+    ArchThreadSetUserTls(thread, tlsAddress);
 
     // Create the userspace stack(s) now that we will need it
     thread->Contexts[THREADING_CONTEXT_LEVEL1] = ArchThreadContextCreate(
@@ -765,10 +763,10 @@ ThreadIsCurrentIdle(
 unsigned int
 ThreadCurrentMode(void)
 {
-    if (ThreadCurrentForCore(ArchGetProcessorCoreId()) == NULL) {
+    if (ThreadCurrentForCore(ArchProcessorCoreId()) == NULL) {
         return THREADING_KERNELMODE;
     }
-    return ThreadCurrentForCore(ArchGetProcessorCoreId())->Flags & THREADING_MODEMASK;
+    return ThreadCurrentForCore(ArchProcessorCoreId())->Flags & THREADING_MODEMASK;
 }
 
 uuid_t
@@ -900,7 +898,7 @@ ThreadSchedulerHandle(
     return Thread->SchedulerObject;
 }
 
-PlatformThreadBlock_t*
+ArchThreadBlock_t*
 ThreadPlatformBlock(
     _In_ Thread_t* thread)
 {
@@ -1086,7 +1084,7 @@ GetNextThread:
 _Noreturn static void
 __ThreadStart(void)
 {
-    uuid_t    coreId = ArchGetProcessorCoreId();
+    uuid_t    coreId = ArchProcessorCoreId();
     Thread_t* thread = ThreadCurrentForCore(coreId);
 
     TRACE("__ThreadStart(void)");

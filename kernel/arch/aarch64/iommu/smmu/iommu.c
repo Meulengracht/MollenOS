@@ -36,6 +36,7 @@
 
 #if defined(VALI_ARM64_SMMU)
 #include <firmware/acpi/path.h>
+#include <arch/iommu.h>
 #include <arm64/iort.h>
 #include "units.h"
 #endif

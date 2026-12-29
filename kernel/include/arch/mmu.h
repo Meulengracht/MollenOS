@@ -14,13 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- *
  * MMU Interface
- * - Contains a glue layer to access hardware functionality
- *   that all sub-layers / architectures must conform to
+ * - Virtual address space setup, page table manipulation, TLB invalidation,
+ *   instruction-cache synchronization, and user-memory copying.
  */
-#ifndef __SYSTEM_MMU_INTEFACE_H__
-#define __SYSTEM_MMU_INTEFACE_H__
+
+#ifndef __VALI_ARCH_MMU_H__
+#define __VALI_ARCH_MMU_H__
 
 #include <os/osdefs.h>
 #include <component/memory.h>
@@ -28,11 +28,18 @@
 
 DECL_STRUCT(MemorySpace);
 
+/**
+ * @brief Memory layout parameters reported by the architecture during boot.
+ */
 typedef struct PlatformMemoryConfiguration {
     SystemMemoryMap_t MemoryMap;
     size_t            PageSize;
     int               MemoryMaskCount;
     size_t            MemoryMasks[MEMORY_MASK_COUNT];
+    // Lowest physical address that boot memory and the page allocator may use.
+    // RAM below it stays with firmware. Must be a multiple of PageSize, or 0
+    // when the architecture keeps no RAM back.
+    paddr_t           FirstAllocatableAddress;
 } PlatformMemoryConfiguration_t;
 
 /**
@@ -40,7 +47,7 @@ typedef struct PlatformMemoryConfiguration {
  *
  * Some devices cannot reach all system RAM or lack hardware cache syncing
  * with the CPU. The architecture selects one contiguous pool before normal
- * allocators run and sets up matching CPU cache rules (Cached) first.
+ * allocators run and applies matching CPU cache rules (Cached) first.
  */
 typedef struct PlatformDevicePool {
     paddr_t Base;
@@ -48,6 +55,9 @@ typedef struct PlatformDevicePool {
     bool    Cached;
 } PlatformDevicePool_t;
 
+/**
+ * @brief Describes one physical-to-virtual boot mapping.
+ */
 typedef struct PlatformMemoryMapping {
     paddr_t PhysicalBase;
     vaddr_t VirtualBase;
@@ -55,365 +65,318 @@ typedef struct PlatformMemoryMapping {
 } PlatformMemoryMapping_t;
 
 /**
- * What a physical range holds, as ArchFirmwareClassifyMemory tells it.
- */
-enum FirmwareMemoryClass {
-    // Device registers, or a range that no memory map entry lists.
-    FirmwareMemoryClassDevice,
-    // RAM that firmware keeps for itself and may share with AML: ACPI tables,
-    // ACPI NVS, and Reserved memory map entries that allow caching.
-    FirmwareMemoryClassFirmwareRam,
-    // RAM the kernel uses or hands out: free RAM, the device pool, and RAM
-    // that holds the kernel and the data the loader left for it.
-    FirmwareMemoryClassKernelRam
-};
-
-/**
- * Tells whether a memory map entry decided the class of a range.
- */
-enum FirmwareMemoryVisibility {
-    // No entry lists the range, or the architecture keeps no memory map.
-    FirmwareMemoryVisibilityNone,
-    // EntryAddress, EntryType and EntryAttributes describe the entry.
-    FirmwareMemoryVisibilityMemoryMap
-};
-
-/**
- * The answer of ArchFirmwareClassifyMemory for one physical range.
+ * @brief Reports the kernel virtual memory layout and page size.
  *
- * Class and MappingFlags are the answer itself. The entry fields name the
- * memory map entry that decided it, so a caller that refuses the range can
- * log the entry. When the hook refuses the range, it still fills the entry
- * fields with the piece of the range that caused the refusal.
- */
-struct FirmwareMemoryClassification {
-    enum FirmwareMemoryClass      Class;
-    // The cache and device flags a mapping of the range must use: 0 (cached
-    // Normal memory), MAPPING_NOCACHE (uncached Normal memory) or
-    // MAPPING_DEVICE | MAPPING_NOCACHE (Device memory).
-    unsigned int                  MappingFlags;
-    enum FirmwareMemoryVisibility Listing;
-    // Physical start of the piece of the range the entry holds.
-    uint64_t                      EntryAddress;
-    // enum VBootMemoryType of the entry.
-    unsigned int                  EntryType;
-    // The VBOOT_MEMORY_* attribute bits of the entry.
-    uint64_t                      EntryAttributes;
-};
-
-/**
- * @brief Tells what a physical range holds and how it must be mapped.
- *
- * Callers:
- * - ACPICA's kernel OS layer (osvalikmem.c) takes MappingFlags for every
- *   range it maps and ignores Class.
- * - FirmwareMemoryMap maps a range for the caller with MappingFlags, and
- *   refuses FirmwareMemoryClassKernelRam.
- * - RegisterSystemDeviceIo refuses a memory range that is not
- *   FirmwareMemoryClassDevice.
- *
- * Each architecture decides which ranges it accepts. On some architectures,
- * two mappings of the same memory with different cache settings can return
- * stale data. There MappingFlags must match the cache settings that the
- * kernel and firmware already use for that memory, and a range whose
- * settings can't be told is refused. A range that holds two kinds of memory
- * that can't share one mapping (RAM and device registers) is refused. A
- * range of RAM that is partly FirmwareMemoryClassKernelRam is answered as
- * FirmwareMemoryClassKernelRam.
- *
- * Memory initialization must have completed. The range must not be empty,
- * must be page aligned, and the caller must already have checked it for
- * overflow.
- *
- * @param physical          The physical address of the first page.
- * @param length            The number of bytes, a multiple of the page size.
- * @param classificationOut Receives the answer. On refusal only Listing and
- *                          the entry fields are set.
- * @return OS_EOK, or an error if the range can't be mapped safely. A refusal
- *         that comes from the memory map logs one warning.
- */
-KERNELAPI oserr_t KERNELABI
-ArchFirmwareClassifyMemory(
-    _In_  uint64_t                             physical,
-    _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut);
-
-/**
- * @brief Retrieves the virtual memory layout for the kernel that will be consulted when
- * initiating memory regions for the kernel region, userspace region and TLS region.
- *
- * @param memoryMap   [In]  A pointer to the memory map storage
- * @param pageSizeOut [Out] A pointer to storage for the page-size in bytes for the platform.
+ * @param configuration Output structure populated with map ranges and page size.
  */
 KERNELAPI void KERNELABI
-MmuGetMemoryConfiguration(
-        _In_ PlatformMemoryConfiguration_t* configuration);
+ArchMmuGetConfiguration(
+    _Out_ PlatformMemoryConfiguration_t* configuration);
 
 /**
- * @brief Return the physical device memory pool chosen for this boot.
+ * @brief Returns the physical device memory pool chosen for this boot.
  *
- * Call this only after kernel logging is ready. Early boot code may pick the
- * pool before logging exists, so this function logs any failure reason once
- * and callers should avoid logging the same error again. Output stays
- * unchanged on error.
+ * Call only after kernel logging is ready. Early boot code may select the pool
+ * before logging exists, so this function logs any failure reason once. Output
+ * is unchanged on failure.
  *
- * @param poolOut Receives the selected pool base, size, and cache setting.
- * @return OS_EOK on success, OS_ENOENT if no RAM fits, or the boot selection error.
+ * @param poolOut Receives the pool base, size, and cache setting.
+ * @return OS_EOK on success, OS_ENOENT if no RAM fits, or the selection error.
  */
 KERNELAPI oserr_t KERNELABI
-MmuGetDevicePool(
+ArchMmuGetDevicePool(
     _Out_ PlatformDevicePool_t* poolOut);
 
 /**
- * @brief Loads the kernel addressing space. It is expected that this function loads the virtual
- * addressing space and prepares mappings for the memory mappings of the Firmware type. When this
- * function returns the new (and final) virtual addressing space must be in effect. It is not expected
- * the memory map be accessible after the swap (it does not need to be mapped in).
+ * @brief Loads and activates the kernel address space.
  *
- * @param memorySpace        [In] A pointer to the kernel memory space structure.
- * @param bootInformation    [In] A pointer to the boot parameters (including memory mappings).
- * @param kernelMappings     [In]
- * @return                     Status of the initialization.
+ * Prepares firmware memory mappings and switches to the final kernel virtual
+ * address space before returning.
+ *
+ * @param memorySpace     Kernel memory space structure.
+ * @param bootInformation Boot parameters including memory mappings.
+ * @param kernelMappings  Array of boot mappings terminated by a zero entry.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
-MmuLoadKernel(
-        _In_ MemorySpace_t*           memorySpace,
-        _In_ struct VBoot*            bootInformation,
-        _In_ PlatformMemoryMapping_t* kernelMappings);
+ArchMmuLoadKernel(
+    _In_ MemorySpace_t*           memorySpace,
+    _In_ struct VBoot*            bootInformation,
+    _In_ PlatformMemoryMapping_t* kernelMappings);
 
 /**
- * @brief Clones the mappings of the parent into child to prepare it for execution. This does
- * only clone kernel mappings if inherit is set to 0. If inherit is set to 1 the userspace mappings
- * are cloned as well. Any thread-specific regions must not be cloned.
+ * @brief Clones mappings from parent into child.
  *
- * @param parent  [In] The memoryspace to clone from
- * @param child   [In] The memoryspace to clone to
- * @param inherit [In] Whether userspace mappings should be inheritted.
- * @return             Status of the cloning.
+ * Clones only kernel mappings when inherit is 0, and userspace mappings too
+ * when inherit is non-zero. Thread-specific regions are never cloned.
+ *
+ * @param parent  Source memory space.
+ * @param child   Destination memory space.
+ * @param inherit Non-zero to copy userspace mappings as well.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
-MmuCloneVirtualSpace(
-        _In_ MemorySpace_t* parent,
-        _In_ MemorySpace_t* child,
-        _In_ int            inherit);
+ArchMmuCloneVirtualSpace(
+    _In_ MemorySpace_t* parent,
+    _In_ MemorySpace_t* child,
+    _In_ int            inherit);
 
 /**
- * @brief
+ * @brief Destroys page-table resources for a memory space.
  *
- * @return
+ * @param memorySpace Memory space to tear down.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
-MmuDestroyVirtualSpace(
-        _In_ MemorySpace_t* memorySpace);
+ArchMmuDestroyVirtualSpace(
+    _In_ MemorySpace_t* memorySpace);
 
 /**
- * @brief Switches the current memory space out with the given memory space. This
- * will cause a total TLB flush.
+ * @brief Switches the calling CPU to the given memory space.
  *
- * @param MemorySpace [In]
+ * @param memorySpace Memory space to activate.
  */
 KERNELAPI void KERNELABI
 ArchMmuSwitchMemorySpace(
-        _In_ MemorySpace_t* memorySpace);
+    _In_ MemorySpace_t* memorySpace);
 
 /**
- * @brief Retrieves memory attributes for the number of virtual address provided. The array
- * of attribute values provided must be large enough to hold the number of pages requested.
+ * @brief Reads page attributes for a contiguous virtual range.
  *
- * @param MemorySpace     [In]
- * @param VirtualAddress  [In]
- * @param PageCount       [In]
- * @param AttributeValues [In]
- * @param PagesRetrieved  [Out]
- * 
- * @return Status of the page attribute lookup.
+ * @param memorySpace        Memory space to query.
+ * @param startAddress       Starting virtual address.
+ * @param pageCount          Number of pages to inspect.
+ * @param attributeValuesOut Array of at least pageCount elements.
+ * @param pagesRetrievedOut  Receives the number of attributes populated.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuGetPageAttributes(
-        _In_  MemorySpace_t*,
-        _In_  vaddr_t,
-        _In_  int,
-        _In_  unsigned int*,
-        _Out_ int*);
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        startAddress,
+    _In_  int            pageCount,
+    _Out_ unsigned int*  attributeValuesOut,
+    _Out_ int*           pagesRetrievedOut);
 
 /**
- * @brief Changes memory attributes for the number of virtual address provided. The
- * attributes will be set the same for all pages requested.
+ * @brief Updates page attributes for a contiguous virtual range.
  *
- * @param MemorySpace    [In]
- * @param VirtualAddress [In]
- * @param PageCount      [In]
- * @param Attributes     [In]  Replaces the attributes here with the previous attributes 
- * @param PagesUpdated   [Out]
- * 
- * @return OS_EOK if operation was fully completed, otherwise OsIncomplete
+ * @param memorySpace     Memory space to update.
+ * @param startAddress    Starting virtual address.
+ * @param pageCount       Number of pages to update.
+ * @param attributes      On input, attributes to apply. On output, previous attributes.
+ * @param pagesUpdatedOut Receives the number of updated pages.
+ * @return OS_EOK if all pages were updated, or OS_EINCOMPLETE otherwise.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuUpdatePageAttributes(
-        _In_  MemorySpace_t*,
-        _In_  vaddr_t,
-        _In_  int,
-        _In_  unsigned int*,
-        _Out_ int*);
+    _In_    MemorySpace_t* memorySpace,
+    _In_    vaddr_t        startAddress,
+    _In_    int            pageCount,
+    _InOut_ unsigned int*  attributes,
+    _Out_   int*           pagesUpdatedOut);
 
 /**
- * @brief Update the underlying mapping for a single page at the virtual address given.
+ * @brief Commits backing physical pages for reserved virtual pages.
  *
- * @param MemorySpace           [In]
- * @param VirtualAddress        [In]
- * @param PhysicalAddressValues [In]
- * @param PageCount             [In]
- * @param PagesComitted         [Out]
- * 
- * @return Status of the address mapping update.
+ * @param memorySpace       Memory space to update.
+ * @param startAddress      Starting virtual address.
+ * @param physicalAddresses Physical addresses for each page.
+ * @param pageCount         Number of pages to commit.
+ * @param pagesCommittedOut Receives the number of committed pages.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuCommitVirtualPage(
-        _In_  MemorySpace_t* memorySpace,
-        _In_  vaddr_t        startAddress,
-        _In_  const paddr_t* physicalAddresses,
-        _In_  int            pageCount,
-        _Out_ int*           pagesComittedOut);
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        startAddress,
+    _In_  const paddr_t* physicalAddresses,
+    _In_  int            pageCount,
+    _Out_ int*           pagesCommittedOut);
 
 /**
- * @brief Creates @PageCount number of virtual memory mappings that correspond to the
- * physical address given.
+ * @brief Maps a contiguous physical range into a virtual range.
  *
- * @param MemorySpace          [In]
- * @param VirtualAddress       [In]
- * @param PhysicalStartAddress [In]
- * @param PageCount            [In]
- * @param Flags                [In]
- * @param PagesUpdated         [Out]
- * 
- * @return Status of the address mapping creation.
+ * @param memorySpace          Memory space to update.
+ * @param startAddress         Starting virtual address.
+ * @param physicalStartAddress Starting physical address.
+ * @param pageCount            Number of pages to map.
+ * @param attributes           MAPPING_* attribute flags.
+ * @param pagesUpdatedOut      Receives the number of mapped pages.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuSetContiguousVirtualPages(
-        _In_  MemorySpace_t*,
-        _In_  vaddr_t,
-        _In_  paddr_t,
-        _In_  int,
-        _In_  unsigned int,
-        _Out_ int*);
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        startAddress,
+    _In_  paddr_t        physicalStartAddress,
+    _In_  int            pageCount,
+    _In_  unsigned int   attributes,
+    _Out_ int*           pagesUpdatedOut);
 
 /**
- * @brief Reserves @PageCount number of virtual memory mappings.
+ * @brief Reserves virtual page table entries without committing physical RAM.
  *
- * @param MemorySpace          [In]
- * @param VirtualAddress       [In]
- * @param PageCount            [In]
- * @param Flags                [In]
- * @param PagesReserved        [Out]
- * 
- * @return Status of the address mapping reservation.
+ * @param memorySpace      Memory space to update.
+ * @param startAddress     Starting virtual address.
+ * @param pageCount        Number of pages to reserve.
+ * @param attributes       MAPPING_* attribute flags.
+ * @param pagesReservedOut Receives the number of reserved pages.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuReserveVirtualPages(
-        _In_  MemorySpace_t*,
-        _In_  vaddr_t,
-        _In_  int,
-        _In_  unsigned int,
-        _Out_ int*);
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        startAddress,
+    _In_  int            pageCount,
+    _In_  unsigned int   attributes,
+    _Out_ int*           pagesReservedOut);
 
 /**
- * @brief Creates @PageCount number of virtual memory mappings that correspond to the
- * array of physical mappings given. The array provided must be large enough to
- * fit the requested number of mappings.
+ * @brief Maps an array of physical pages into a contiguous virtual range.
  *
- * @param MemorySpace           [In]
- * @param VirtualAddress        [In]
- * @param PhysicalAddressValues [In]
- * @param PageCount             [In]
- * @param Flags                 [In]
- * @param PagesUpdated          [Out]
- * 
- * @return Status of the address mapping creation.
+ * @param memorySpace           Memory space to update.
+ * @param startAddress          Starting virtual address.
+ * @param physicalAddressValues Physical addresses (pageCount entries).
+ * @param pageCount             Number of pages to map.
+ * @param attributes            MAPPING_* attribute flags.
+ * @param pagesUpdatedOut       Receives the number of mapped pages.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuSetVirtualPages(
-        _In_  MemorySpace_t*           memorySpace,
-        _In_  vaddr_t         startAddress,
-        _In_  const paddr_t* physicalAddressValues,
-        _In_  int                      pageCount,
-        _In_  unsigned int             attributes,
-        _Out_ int*                     pagesUpdatedOut);
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        startAddress,
+    _In_  const paddr_t* physicalAddressValues,
+    _In_  int            pageCount,
+    _In_  unsigned int   attributes,
+    _Out_ int*           pagesUpdatedOut);
 
 /**
- * @brief Removes <pageCount> number of virtual memory mappings, the physical pages that are available for freeing
- * will be returned in <freedAddresses> array.
+ * @brief Fills one physical page of RAM with zeros before publication.
  *
- * @param memorySpace            [In]  The memory space to perform the unmapping in.
- * @param startAddress           [In]  The start address from where to unmap from.
- * @param pageCount              [In]  The number of pages that should be unmapped.
- * @param freedAddresses         [In]  An array of size <pageCount> that will hold all freed physical addresses.
- *                                     This array can contain less elements than the value returned in <pagesClearedOut>
- *                                     if some of the physical pages were marked as non-freeable.
- * @param freedAddressesCountOut [Out] The number of valid entries in <freedAddresses>.
- * @param pagesClearedOut        [Out] The number of pages that was unmapped
- * 
- * @return Status of the address mapping removal.
+ * With MAPPING_NOCACHE set, zeros are flushed to RAM and no cache holds lines
+ * for the page when this returns. Does not sleep. The caller must be the only
+ * user of the page.
+ *
+ * @param frame Page-aligned physical address of a RAM page.
+ * @param flags MAPPING_* flags (only MAPPING_NOCACHE is inspected).
+ * @return OS_EOK when zeroed, or an error if nothing was written.
+ */
+KERNELAPI oserr_t KERNELABI
+ArchMmuZeroFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags);
+
+/**
+ * @brief Unmaps virtual pages and optionally returns freeable physical frames.
+ *
+ * @param memorySpace            Memory space to update.
+ * @param startAddress           Starting virtual address.
+ * @param pageCount              Number of pages to unmap.
+ * @param freedAddresses         Optional array receiving freeable physical frames.
+ *                               Pass NULL if frames are not needed (count is 0).
+ * @param freedAddressesCountOut Receives the number of entries written to freedAddresses.
+ * @param pagesClearedOut        Receives the number of unmapped pages.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuClearVirtualPages(
-        _In_  MemorySpace_t*     memorySpace,
-        _In_  vaddr_t   startAddress,
-        _In_  int                pageCount,
-        _In_  paddr_t* freedAddresses,
-        _Out_ int*               freedAddressesCountOut,
-        _Out_ int*               pagesClearedOut);
+    _In_     MemorySpace_t* memorySpace,
+    _In_     vaddr_t        startAddress,
+    _In_     int            pageCount,
+    _In_Opt_ paddr_t*       freedAddresses,
+    _Out_    int*           freedAddressesCountOut,
+    _Out_    int*           pagesClearedOut);
 
 /**
- * @brief Converts a range of virtual addresses to physical addresses. The number of
- * pages requested converted must be able to fit in to the PhysicalAddress array.
- * Offset of the first page will be preserved in the translation.
+ * @brief Translates a range of virtual addresses to physical addresses.
  *
- * @param MemorySpace           [In]
- * @param VirtualAddress        [In]
- * @param PageCount             [In]
- * @param PhysicalAddressValues [In]
- * @param PagesRetrieved        [Out]
- * 
- * @return Status of the address space translation.
+ * Preserves the page offset of the first address in the first output entry.
+ *
+ * @param memorySpace           Memory space to inspect.
+ * @param startAddress          Starting virtual address.
+ * @param pageCount             Number of pages to translate.
+ * @param physicalAddressValues Output array of at least pageCount elements.
+ * @param pagesRetrievedOut     Receives the number of translated entries.
+ * @return OS_EOK on success, or an error code.
  */
 KERNELAPI oserr_t KERNELABI
 ArchMmuVirtualToPhysical(
-        _In_  MemorySpace_t*,
-        _In_  vaddr_t,
-        _In_  int,
-        _In_  paddr_t*,
-        _Out_ int*);
+    _In_  MemorySpace_t* memorySpace,
+    _In_  vaddr_t        startAddress,
+    _In_  int            pageCount,
+    _Out_ paddr_t*       physicalAddressValues,
+    _Out_ int*           pagesRetrievedOut);
+
+/**
+ * @brief Invalidates TLB entries for a virtual range, or the entire TLB when
+ * start is NULL.
+ *
+ * Used for translation shootdowns, including mappings that are already absent.
+ * Implementations must not dereference or data-cache-maintain the range.
+ *
+ * @param start  Starting virtual address, or NULL to flush the whole TLB.
+ * @param length Number of bytes to invalidate when start is non-NULL.
+ */
+KERNELAPI void KERNELABI
+ArchMmuInvalidateTlb(
+    _In_Opt_ void*  start,
+    _In_Opt_ size_t length);
+
+/**
+ * @brief Makes written memory behind a mapped range ready for execution.
+ *
+ * Cleans data caches and invalidates instruction caches where hardware does not
+ * keep them coherent. Unmapped pages are skipped. The caller must prevent
+ * concurrent mapping changes (for userspace, hold UserCopyLock).
+ *
+ * @param memorySpace Memory space containing the mapping (need not be active).
+ * @param address     First byte of the range (need not be page aligned).
+ * @param length      Number of bytes (0 is a no-op).
+ */
+KERNELAPI void KERNELABI
+ArchMmuSyncCode(
+    _In_ MemorySpace_t* memorySpace,
+    _In_ vaddr_t        address,
+    _In_ size_t         length);
 
 /**
  * @brief Copies user memory from the active memory space into kernel memory.
  *
- * The caller must hold UserCopyLock and must have checked that the whole range
- * is committed and readable user RAM. Faults are not handled here.
+ * The caller must validate that the full range lies in userspace. Bytes copied
+ * before a failure remain in destination, so the caller must clear it on error.
  *
- * @param destination Kernel buffer to copy into.
- * @param source      User address to copy from. Must already be checked.
+ * @param destination Kernel destination buffer.
+ * @param source      Validated user source address.
  * @param length      Number of bytes to copy.
+ * @param mayFill     True if reserved pages may be demand-filled (may sleep).
+ *                    Must be false with interrupts off or UserCopyLock held.
+ * @return OS_EOK, or OS_EINVALPARAMS if a page could not be used.
  */
-KERNELAPI void KERNELABI
+KERNELAPI oserr_t KERNELABI
 ArchCopyFromUser(
     _Out_ void*       destination,
     _In_  const void* source,
-    _In_  size_t      length);
+    _In_  size_t      length,
+    _In_  bool        mayFill);
 
 /**
  * @brief Copies kernel memory into user memory in the active memory space.
  *
- * The caller must hold UserCopyLock and must have checked that the whole range
- * is committed and writable user RAM. Faults are not handled here.
+ * Follows the same rules as ArchCopyFromUser in the reverse direction.
  *
- * @param destination User address to copy into. Must already be checked.
- * @param source      Kernel buffer to copy from.
+ * @param destination Validated user destination address.
+ * @param source      Kernel source buffer.
  * @param length      Number of bytes to copy.
+ * @param mayFill     True if reserved pages may be demand-filled.
+ * @return OS_EOK, or OS_EINVALPARAMS if a page could not be used.
  */
-KERNELAPI void KERNELABI
+KERNELAPI oserr_t KERNELABI
 ArchCopyToUser(
     _Out_ void*       destination,
     _In_  const void* source,
-    _In_  size_t      length);
+    _In_  size_t      length,
+    _In_  bool        mayFill);
 
-#endif //!__SYSTEM_MMU_INTEFACE_H__
+#endif //!__VALI_ARCH_MMU_H__

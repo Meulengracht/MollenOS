@@ -19,6 +19,7 @@
 #ifndef __VALI_ARM64_CPU_H__
 #define __VALI_ARM64_CPU_H__
 
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
 #include <arm64/abi.h>
 #include <os/osdefs.h>

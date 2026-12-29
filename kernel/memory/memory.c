@@ -165,7 +165,7 @@ __OverlapsDevicePool(
  *        page allocators.
  *
  * On ARM64, the early boot mapper already picked this range and mapped it
- * uncached, so generic memory setup asks MmuGetDevicePool instead of picking
+ * uncached, so generic memory setup asks ArchMmuGetDevicePool instead of picking
  * a different region on its own.
  */
 static void
@@ -175,8 +175,8 @@ __FindDevicePool(
     PlatformDevicePool_t pool;
     oserr_t              status;
 
-    // MmuGetDevicePool logs the failure reason itself.
-    status = MmuGetDevicePool(&pool);
+    // ArchMmuGetDevicePool logs the failure reason itself.
+    status = ArchMmuGetDevicePool(&pool);
     if (status != OS_EOK) {
         bootContext->DevicePoolLength = 0;
         return;
@@ -860,7 +860,7 @@ MachineMemoryInitialize(
     }
 
     // Get fixed virtual memory layout and platform page size
-    MmuGetMemoryConfiguration(&configuration);
+    ArchMmuGetConfiguration(&configuration);
 
     // Some configuration values we store in the machine structure for later use
     memcpy(&machine->MemoryMap, &configuration.MemoryMap, sizeof(SystemMemoryMap_t));

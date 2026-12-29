@@ -74,7 +74,7 @@ struct Arm64GicOperations {
     uint32_t (*Acknowledge)(void);
     uint32_t (*Decode)(uint32_t token);
     void     (*Complete)(uint32_t token);
-    oserr_t  (*Send)(PlatformCpuCoreBlock_t* core, unsigned int line);
+    oserr_t  (*Send)(ArchCpuCoreBlock_t* core, unsigned int line);
 };
 
 extern const struct Arm64GicOperations g_arm64GicV2;

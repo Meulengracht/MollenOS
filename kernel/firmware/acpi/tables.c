@@ -41,7 +41,7 @@
 #define __MODULE "ACPI"
 
 #include <firmware/acpi/tables.h>
-#include <arch/acpi.h>
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <debug.h>
 #include <heap.h>
@@ -153,7 +153,7 @@ AcpiTableMapPhysical(
     size_t                              offset = (size_t)(physical % pageSize);
     size_t                              mappedLength;
     uint64_t                            pageStart;
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
     vaddr_t                             address;
     oserr_t                             status;
 

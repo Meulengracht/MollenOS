@@ -16,6 +16,7 @@
  *
  */
 
+#include <arm64/layout.h>
 #include <arm64/cpu.h>
 #include <arm64/devicetree.h>
 #include <arm64/gic-ids.h>

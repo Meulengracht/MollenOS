@@ -79,15 +79,79 @@ KERNELAPI void KERNELABI
 SchedulerDestroyObject(
     _In_ SchedulerObject_t* object);
 
+/**
+ * What SchedulerMakeReady did, and whether the caller must also call
+ * SchedulerSendReadyObject.
+ */
+enum SchedulerReadyResult {
+    // The object was blocked or new and is now ready. It cannot run before the
+    // caller has called SchedulerSendReadyObject.
+    SchedulerReadyResult_SEND_NEEDED,
+    // The object was about to block and had not been switched out yet. The block
+    // is cancelled and the thread runs on. There is nothing more to do.
+    SchedulerReadyResult_BLOCK_CANCELLED,
+    // The object was not blocked, for example because its timeout or a signal
+    // made it ready first. Nothing was changed and there is nothing more to do.
+    SchedulerReadyResult_NOT_BLOCKED
+};
+
+/**
+ * @brief Makes a blocked or new object ready, without sending it to its core.
+ *
+ * This is the first half of SchedulerQueueObject. It only changes the state of the
+ * object. It takes no lock, sends nothing and never switches threads, so it can be
+ * called with a spinlock held. Of all callers, timeouts and signals that try to end
+ * the same wait, only one gets to change the state.
+ *
+ * @param[In] object The scheduler object. Must stay allocated during the call.
+ * @return SchedulerReadyResult_SEND_NEEDED if the caller must call
+ *         SchedulerSendReadyObject once. For the other results the object may not
+ *         be used again on behalf of this call, as its thread may run and end.
+ */
+KERNELAPI enum SchedulerReadyResult KERNELABI
+SchedulerMakeReady(
+    _In_ SchedulerObject_t* object);
+
+/**
+ * @brief Sends an object to its core, where it is queued for execution.
+ *
+ * This is the second half of SchedulerQueueObject. Call it exactly once after
+ * SchedulerMakeReady has returned SchedulerReadyResult_SEND_NEEDED, and without any
+ * spinlock held, as it can switch threads when the core is idle. The object stays
+ * valid until this call, because its thread cannot run before it. It may not be used
+ * after the call, also not when the call fails.
+ *
+ * @param[In] object The scheduler object to send.
+ * @return OS_EOK, or an error if the core of the object could not be interrupted.
+ *         The object is then still in the message queue of that core and is handled
+ *         with the next message.
+ */
+KERNELAPI oserr_t KERNELABI
+SchedulerSendReadyObject(
+    _In_ SchedulerObject_t* object);
+
 /* SchedulerQueueObject
- * Queues up a new object for execution, at the next available timeslot. */
+ * Queues up a new object for execution, at the next available timeslot. This makes
+ * the object ready and sends it to its core in one call. An object that was not
+ * blocked is an error here, which is logged and returned as OS_EINVALPARAMS. */
 KERNELAPI oserr_t KERNELABI
 SchedulerQueueObject(
     _In_ SchedulerObject_t* object);
 
-/* SchedulerExpediteObject
- * If the given object is currently blocked, it will be unblocked and requeued
- * immediately. This function is core-safe and can be called across cores. */
+/**
+ * @brief Breaks the current wait of an object, if it has one.
+ *
+ * A blocked object is taken off its wait queue, gets the timeout reason
+ * OS_EINTERRUPTED and is sent to its core. An object that does not wait is left alone.
+ *
+ * The object can also be on its way into a block, between SchedulerBlock and the
+ * switch to another thread. On the core of the object, this call then cancels the
+ * block. On any other core it waits in a busy loop until the core of the object has
+ * switched, and then breaks the block. A caller on another core must therefore hold no
+ * spinlock that the thread could need before its switch, or both cores hang.
+ *
+ * @param[In] object The scheduler object. Must stay allocated during the call.
+ */
 KERNELAPI void KERNELABI
 SchedulerExpediteObject(
     _In_ SchedulerObject_t* object);
@@ -107,7 +171,13 @@ SchedulerSleep(
 /**
  * @brief Blocks the current scheduler object, and adds it to the given blocking queue.
  *
+ * The object is blocked when the thread yields after this call. A timeout or
+ * SchedulerExpediteObject removes the object from the queue again.
+ *
  * @param[In] blockQueue The block queue the current scheduler object should be queued at.
+ *                       NULL if the caller keeps its own list of waiters, as the futex
+ *                       does. The scheduler then touches no list, and the caller must
+ *                       take the thread off its list when the thread runs again.
  * @param[In] deadline   The deadline for which to wake up the thread, an absolute time
  *                       on the monotonic clock (SystemTimerGetMonotonicTime). NULL or
  *                       a zero time means no deadline.

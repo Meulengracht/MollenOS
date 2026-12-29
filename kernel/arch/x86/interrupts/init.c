@@ -24,6 +24,8 @@
 
 #define __TRACE
 
+#include <x86/layout.h>
+#include <arch/interrupts.h>
 #include <arch/x86/arch.h>
 #include <x86/apic.h>
 #include <x86/cpu.h>

@@ -78,12 +78,12 @@ __ConfigurePIT(
         _In_ uint16_t divisor)
 {
     // We use counter 0, select counter 0 and configure it
-    WriteDirectIo(DeviceIoPortBased, PIT_IO_BASE + PIT_REGISTER_COMMAND, 1,
+    ArchIoWrite(DeviceIoPortBased, PIT_IO_BASE + PIT_REGISTER_COMMAND, 1,
                   PIT_COMMAND_MODE3 | PIT_COMMAND_FULL | PIT_COMMAND_COUNTER_0);
 
     // Write divisor to the PIT chip
-    WriteDirectIo(DeviceIoPortBased, PIT_IO_BASE + PIT_REGISTER_COUNTER0, 1, divisor & 0xFF);
-    WriteDirectIo(DeviceIoPortBased, PIT_IO_BASE + PIT_REGISTER_COUNTER0, 1, (divisor >> 8) & 0xFF);
+    ArchIoWrite(DeviceIoPortBased, PIT_IO_BASE + PIT_REGISTER_COUNTER0, 1, divisor & 0xFF);
+    ArchIoWrite(DeviceIoPortBased, PIT_IO_BASE + PIT_REGISTER_COUNTER0, 1, (divisor >> 8) & 0xFF);
 }
 
 static uint16_t
@@ -92,19 +92,19 @@ __ReadCurrentTick(void)
     uint8_t low, high;
 
     // Select the first channel
-    WriteDirectIo(
+    ArchIoWrite(
             DeviceIoPortBased,
             PIT_IO_BASE + PIT_REGISTER_COMMAND, 1,
             PIT_COMMAND_COUNTER_0
     );
 
     // Read the current count
-    ReadDirectIo(
+    ArchIoRead(
             DeviceIoPortBased,
             PIT_IO_BASE + PIT_REGISTER_COUNTER0, 1,
             (size_t*)&low
     );
-    ReadDirectIo(
+    ArchIoRead(
             DeviceIoPortBased,
             PIT_IO_BASE + PIT_REGISTER_COUNTER0, 1,
             (size_t*)&high

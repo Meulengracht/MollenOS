@@ -4,6 +4,7 @@ add_x86_module(vali-x86-acpi LAYER 7
         acpi.c
         acpi-pci.c
     DEPENDS
+        vali-x86-cpu
         vali-x86-apic
         vali-x86-interrupts
         vali-x86-interrupt-lock

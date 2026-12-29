@@ -21,9 +21,11 @@
 #define __MODULE "CCPU"
 #define __TRACE
 
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/cpu.h>
 #include <arch/irqstate.h>
 #include <interrupts/interrupts.h>
-#include <arch/utils.h>
 #include <assert.h>
 #include <component/domain.h>
 #include <component/cpu.h>
@@ -65,7 +67,7 @@ GetProcessorCore(
 SystemCpuCore_t*
 CpuCoreCurrent(void)
 {
-    return g_coreTable[ArchGetProcessorCoreId()];
+    return g_coreTable[ArchProcessorCoreId()];
 }
 
 static void
@@ -161,12 +163,12 @@ CpuCoreStart(void)
     uuid_t           securityGroup;
 #endif
 
-    TRACE("CpuCoreStart(core=%u)", ArchGetProcessorCoreId());
+    TRACE("CpuCoreStart(core=%u)", ArchProcessorCoreId());
 
     // Retrieve the current core structure
     cpuCore = CpuCoreCurrent();
     if (!cpuCore) {
-        ERROR("CpuCoreStart coreId=%u do not match one of the registered cores", ArchGetProcessorCoreId());
+        ERROR("CpuCoreStart coreId=%u do not match one of the registered cores", ArchProcessorCoreId());
         ArchProcessorHalt();
     }
 
@@ -176,7 +178,7 @@ CpuCoreStart(void)
     osStatus = CreateMemorySpace(MEMORY_SPACE_INHERIT, &memorySpace, &securityGroup);
     if (osStatus != OS_EOK) {
         // failed to boot this core!
-        ERROR("CpuCoreStart failed to create idle memoryspace for coreId=%u", ArchGetProcessorCoreId());
+        ERROR("CpuCoreStart failed to create idle memoryspace for coreId=%u", ArchProcessorCoreId());
         ArchProcessorHalt();
     }
     MemorySpaceSwitch(MEMORYSPACE_GET(memorySpace));
@@ -210,7 +212,7 @@ CpuCoreStart(void)
     if (domain != NULL && cpuCore == domain->CoreGroup.Cores) {
         i = domain->CoreGroup.Cores->Link;
         while (i) {
-            StartApplicationCore(i);
+            ArchProcessorStartCore(i);
             i = i->Link;
         }
     }
@@ -262,7 +264,7 @@ __HaltCoresOf(
 int
 ProcessorHaltOthers(void)
 {
-    uuid_t coreId = ArchGetProcessorCoreId();
+    uuid_t coreId = ArchProcessorCoreId();
     int    sent = 0;
 
     if (list_count(&GetMachine()->SystemDomains) == 0) {
@@ -302,7 +304,7 @@ static int
 __RunningOthers(
     _In_ int log)
 {
-    uuid_t coreId = ArchGetProcessorCoreId();
+    uuid_t coreId = ArchProcessorCoreId();
     int    running = 0;
 
     if (list_count(&GetMachine()->SystemDomains) == 0) {
@@ -560,7 +562,7 @@ CpuCoreInterruptWalks(
     return &cpuCore->InterruptWalks;
 }
 
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
         _In_ SystemCpuCore_t* cpuCore)
 {

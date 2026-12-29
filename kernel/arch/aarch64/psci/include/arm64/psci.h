@@ -16,7 +16,7 @@
  *
  * Power-off and reset through PSCI SYSTEM_OFF and SYSTEM_RESET. The
  * firmware tells which call method (SMC or HVC) to use in the ACPI FADT or
- * the device tree. Generic AArch64 builds use it for ArchSystemPower
+ * the device tree. Generic AArch64 builds use it for ArchPlatformPower
  * (boards/generic/power.c), and Raspberry Pi builds when the device tree describes
  * PSCI (boards/rpi/power.c), as the Raspberry Pi 5 tree does.
  *
@@ -28,7 +28,6 @@
 #ifndef __VALI_ARM64_PSCI_H__
 #define __VALI_ARM64_PSCI_H__
 
-#include <arch/interrupts.h>
 #include <arch/irqstate.h>
 #include <arm64/platform.h>
 #include <debug.h>

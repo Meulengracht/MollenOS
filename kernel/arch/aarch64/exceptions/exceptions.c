@@ -16,10 +16,10 @@
  *
  */
 
-#include <arch/interrupts.h>
+#include <arch/cpu.h>
+#include <arm64/layout.h>
 #include <arch/irqstate.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <component/cpu.h>
 #include <debug.h>
 #include <memoryspace.h>

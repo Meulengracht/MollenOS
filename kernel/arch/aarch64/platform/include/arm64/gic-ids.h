@@ -19,6 +19,7 @@
 #ifndef __VALI_ARM64_GIC_IDS_H__
 #define __VALI_ARM64_GIC_IDS_H__
 
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
 #include <os/osdefs.h>
 

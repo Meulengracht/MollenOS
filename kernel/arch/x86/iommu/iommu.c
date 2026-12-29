@@ -33,6 +33,7 @@
 #include <string.h>
 
 #if defined(VALI_X86_IOMMU)
+#include <arch/iommu.h>
 #include <x86/iommu-units.h>
 #endif
 

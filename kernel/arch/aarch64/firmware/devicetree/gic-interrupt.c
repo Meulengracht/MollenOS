@@ -17,6 +17,7 @@
  * ARM GIC Device Tree Interrupts
  */
 
+#include <arm64/layout.h>
 #include <arm64/gic-ids.h>
 #include <arm64/gic-interrupt.h>
 

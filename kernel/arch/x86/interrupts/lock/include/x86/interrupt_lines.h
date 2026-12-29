@@ -21,6 +21,7 @@
 #ifndef __VALI_X86_INTERRUPT_LINES_H__
 #define __VALI_X86_INTERRUPT_LINES_H__
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <os/osdefs.h>
 #include <os/types/interrupt.h>

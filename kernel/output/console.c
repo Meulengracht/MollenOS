@@ -21,7 +21,7 @@
  *   does.
  */
 
-#include <arch/output.h>
+#include <arch/console.h>
 #include <console.h>
 #include <string.h>
 
@@ -29,11 +29,11 @@ oserr_t
 VideoQuery(
 	_Out_ OSBootVideoDescriptor_t* videoDescriptor)
 {
-	if (videoDescriptor == NULL || VideoGetTerminal() == NULL) {
+	if (videoDescriptor == NULL || ArchConsoleGetTerminal() == NULL) {
 		return OS_ENOTSUPPORTED;
 	}
 
-	memcpy(videoDescriptor, &VideoGetTerminal()->Info, sizeof(OSBootVideoDescriptor_t));
+	memcpy(videoDescriptor, &ArchConsoleGetTerminal()->Info, sizeof(OSBootVideoDescriptor_t));
 	return OS_EOK;
 }
 

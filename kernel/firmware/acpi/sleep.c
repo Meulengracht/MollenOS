@@ -252,7 +252,7 @@ __WritePort(
         return status;
     }
 
-    status = WriteDirectIo(DeviceIoPortBased, (uintptr_t)port, width / 8, (size_t)value);
+    status = ArchIoWrite(DeviceIoPortBased, (uintptr_t)port, width / 8, (size_t)value);
     if (status != OS_EOK) {
         ERROR("ACPI register: writing port 0x%llx (%u bits) failed: %u", (unsigned long long)port, width, status);
     }
@@ -273,7 +273,7 @@ __ReadPort(
         return status;
     }
 
-    status = ReadDirectIo(DeviceIoPortBased, (uintptr_t)port, width / 8, &value);
+    status = ArchIoRead(DeviceIoPortBased, (uintptr_t)port, width / 8, &value);
     if (status != OS_EOK) {
         ERROR("ACPI register: reading port 0x%llx (%u bits) failed: %u", (unsigned long long)port, width, status);
         return status;

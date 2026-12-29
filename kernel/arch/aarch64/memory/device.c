@@ -23,6 +23,7 @@
  * this file against a fake page map.
  */
 
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
 #include <machine.h>
 #include <arch/mmu.h>

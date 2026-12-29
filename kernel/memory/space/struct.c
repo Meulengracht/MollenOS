@@ -73,7 +73,7 @@ MemorySpaceDelete(
     }
 
     DynamicMemoryPoolDestroy(&memorySpace->ThreadMemory);
-    MmuDestroyVirtualSpace(memorySpace);
+    ArchMmuDestroyVirtualSpace(memorySpace);
 
     if (memorySpace->GroupGlobalHandleID != UUID_INVALID) {
         ReleaseGlobalHandle(memorySpace->GroupGlobalHandleID);

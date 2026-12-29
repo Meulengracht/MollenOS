@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
+ * Local CPU Interrupt State Interface
+ * - Leaf header for enabling, disabling, saving, and restoring local IRQ state.
  */
 
 #ifndef __VALI_ARCH_IRQSTATE_H__
@@ -24,41 +26,37 @@
 #include <os/osdefs.h>
 
 /**
- * @brief Enables interrupts on the calling CPU. Does nothing if they are enabled
- * already.
+ * @brief Enables interrupts on the calling CPU. No-op if already enabled.
  *
- * @return The state from before the call, to pass to ArchIrqStateRestore.
+ * @return Previous interrupt state to pass to ArchIrqStateRestore.
  */
 KERNELAPI irqstate_t KERNELABI
 ArchIrqStateEnable(void);
 
 /**
- * @brief Disables interrupts on the calling CPU. Does nothing if they are disabled
- * already.
+ * @brief Disables interrupts on the calling CPU. No-op if already disabled.
  *
- * @return The state from before the call, to pass to ArchIrqStateRestore.
+ * @return Previous interrupt state to pass to ArchIrqStateRestore.
  */
 KERNELAPI irqstate_t KERNELABI
 ArchIrqStateDisable(void);
 
 /**
- * @brief Enables or disables interrupts on the calling CPU, as they were when
- * State was saved.
+ * @brief Restores interrupts on the calling CPU to a previously saved state.
  *
- * @param State Value previously returned by ArchIrqStateDisable, ArchIrqStateEnable,
- *              or ArchIrqStateSave.
- * @return The state from before the call. It can be passed to
- *         ArchIrqStateRestore as well.
+ * @param state Value returned by ArchIrqStateDisable, ArchIrqStateEnable, or
+ *              ArchIrqStateSave.
+ * @return Previous interrupt state before restoring.
  */
 KERNELAPI irqstate_t KERNELABI
 ArchIrqStateRestore(
-    _In_ irqstate_t State);
+    _In_ irqstate_t state);
 
 /**
- * @brief Saves the current interrupt state of the calling CPU without changing it.
+ * @brief Saves the calling CPU's interrupt state without modifying it.
  *
- * @return The current state, to pass to ArchIrqStateRestore. It does not tell
- *         the caller whether interrupts are enabled. ArchIrqStateIsDisabled does.
+ * @return Current interrupt state to pass to ArchIrqStateRestore. Use
+ *         ArchIrqStateIsDisabled to test whether interrupts are masked.
  */
 KERNELAPI irqstate_t KERNELABI
 ArchIrqStateSave(void);
@@ -66,7 +64,7 @@ ArchIrqStateSave(void);
 /**
  * @brief Checks whether interrupts are currently disabled on the calling CPU.
  *
- * @return 1 if interrupts are disabled, or 0 if enabled.
+ * @return 1 if disabled, or 0 if enabled.
  */
 KERNELAPI int KERNELABI
 ArchIrqStateIsDisabled(void);

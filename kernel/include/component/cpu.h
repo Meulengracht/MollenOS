@@ -32,7 +32,7 @@
 #ifndef __COMPONENT_CPU__
 #define __COMPONENT_CPU__
 
-#include <arch/platform.h>
+#include <arch/types.h>
 #include <ds/queue.h>
 #include <memoryspace.h>
 #include <threading.h>
@@ -100,7 +100,7 @@ typedef struct SystemCpu {
     int                NumberOfCores;  // always minimum 1
     SystemCpuCore_t*   Cores;
     struct SystemCpu*  Link;
-    PlatformCpuBlock_t PlatformData;
+    ArchCpuBlock_t     PlatformData;
 } SystemCpu_t;
 
 #define SYSTEM_CPU_INIT { { 0 }, { 0 }, 0, NULL, NULL }
@@ -154,15 +154,6 @@ CpuCoreRegister(
  */
 KERNELAPI void KERNELABI
 CpuCoreStart(void);
-
-/**
- * @brief Asks the architecture code to start a registered secondary core.
- *
- * @param core Core record with the platform startup data already filled in.
- */
-KERNELAPI void KERNELABI
-StartApplicationCore(
-    _In_ SystemCpuCore_t* core);
 
 /**
  * @brief Queues a callback request and sends an interrupt to a registered core.
@@ -471,7 +462,7 @@ CpuCoreInterruptWalks(
  * @param cpuCore Core to inspect, or NULL.
  * @return Pointer to its platform data, or NULL. The core record contains the storage.
  */
-KERNELAPI PlatformCpuCoreBlock_t* KERNELABI
+KERNELAPI ArchCpuCoreBlock_t* KERNELABI
 CpuCorePlatformBlock(
         _In_ SystemCpuCore_t* cpuCore);
 

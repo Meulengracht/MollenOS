@@ -22,7 +22,7 @@
  * the lock is free, and it can never fill up.
  */
 
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <debug.h>
 #include <string.h>
 
@@ -172,7 +172,7 @@ __WriteCommands(
     for (i = 0; i < count; i++) {
         memcpy(slots + offset, &commands[i], ITS_COMMAND_SIZE);
         if (queue->Cached) {
-            CpuDataCacheClean(queue->PhysicalBase + offset, ITS_COMMAND_SIZE);
+            ArchDataCacheClean(queue->PhysicalBase + offset, ITS_COMMAND_SIZE);
         }
         offset = (offset + ITS_COMMAND_SIZE) % ARM64_ITS_COMMAND_QUEUE_SIZE;
     }

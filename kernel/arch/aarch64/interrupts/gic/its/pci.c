@@ -40,6 +40,7 @@
 #include <dma/iommu.h>
 #include <interrupts/controller.h>
 
+#include <arch/iommu.h>
 #include <arm64/gic-its.h>
 #include <arm64/iort.h>
 #include "its-unit.h"

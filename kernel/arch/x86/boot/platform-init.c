@@ -20,6 +20,8 @@
  */
 #define __MODULE "CCPU"
 
+#include <arch/platform.h>
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <component/cpu.h>
 #include <debug.h>

@@ -25,6 +25,7 @@
 #ifndef __THREADING_H__
 #define __THREADING_H__
 
+#include <arch/types.h>
 #include <os/osdefs.h>
 #include <os/context.h>
 #include <os/types/async.h>
@@ -40,7 +41,7 @@ DECL_STRUCT(MemorySpace);
 DECL_STRUCT(SystemCpuCore);
 DECL_STRUCT(SchedulerObject);
 DECL_STRUCT(Thread);
-DECL_STRUCT(PlatformThreadBlock);
+DECL_STRUCT(ArchThreadBlock);
 
 #ifndef __THREADING_ENTRY
 #define __THREADING_ENTRY
@@ -55,22 +56,7 @@ typedef void(*ThreadEntry_t)(void*);
 #define THREADING_CONFIGDATA_COUNT   4
 #define THREADING_MAX_QUEUED_SIGNALS 32
 
-#if defined(__aarch64__)
-// Address-space setup uses page arrays on the kernel stack. Leave room for
-// those arrays, nested C calls and the complete AArch64 exception frame.
-#define THREADING_KERNEL_STACK_SIZE  0x8000
-#elif defined(__amd64__)
-// A page fault and an interrupt run on the stack of the thread, on top of the system call.
-// The deepest paths found take 9.5 KiB, 6.1 KiB and 5.2 KiB for a system call, a page fault
-// and an interrupt (testing/x86_stack_depth_test.py), so 16 KiB is not enough.
-#define THREADING_KERNEL_STACK_SIZE  0x8000
-#elif defined(__i386__)
-// The frames of i386 are smaller, as its registers have half the size.
-#define THREADING_KERNEL_STACK_SIZE  0x4000
-#else
-// I don't know what to put here
-#define THREADING_KERNEL_STACK_SIZE  0x1000
-#endif
+#define THREADING_KERNEL_STACK_SIZE ARCH_KERNEL_STACK_SIZE
 
 /* Flags Bit Definitions 
  * The first two bits denode the thread
@@ -397,7 +383,7 @@ ThreadSchedulerHandle(
  * @param thread Thread to inspect, or NULL.
  * @return Pointer to the platform data, or NULL. Valid while the thread record exists.
  */
-KERNELAPI PlatformThreadBlock_t* KERNELABI
+KERNELAPI ArchThreadBlock_t* KERNELABI
 ThreadPlatformBlock(
         _In_ Thread_t* thread);
 

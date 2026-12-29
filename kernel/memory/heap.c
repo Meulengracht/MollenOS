@@ -23,7 +23,7 @@
 #define __MODULE "HEAP"
 //#define __TRACE
 
-#include <arch/utils.h>
+#include <arch/cpu.h>
 #include <arch/irqstate.h>
 #include <assert.h>
 #include <debug.h>
@@ -722,7 +722,7 @@ MemoryCacheAllocate(
     // Can we allocate from cpu cache? No need to use explicit macros with memory
     // barriers here as there is no risc of other cpus changing the atomic caches
     if (Cache->AtomicCaches != 0) {
-        MemoryAtomicCache_t* AtomicCache = MEMORY_ATOMIC_CACHE(Cache, ArchGetProcessorCoreId());
+        MemoryAtomicCache_t* AtomicCache = MEMORY_ATOMIC_CACHE(Cache, ArchProcessorCoreId());
         int Available = atomic_load(&AtomicCache->Available);
         while (Available) {
             if (atomic_compare_exchange_weak(&AtomicCache->Available, &Available, Available - 1)) {
@@ -856,7 +856,7 @@ MemoryCacheFree(
     // Can we push to cpu cache?
     if (cache->AtomicCaches != 0) {
         TRACE("[heap] [%s] ATOMIC FREE 0x%" PRIxIN, cache->Name, object);
-        MemoryAtomicCache_t* atomicCache = MEMORY_ATOMIC_CACHE(cache, ArchGetProcessorCoreId());
+        MemoryAtomicCache_t* atomicCache = MEMORY_ATOMIC_CACHE(cache, ArchProcessorCoreId());
         int                  available = atomic_load(&atomicCache->Available);
         while (available < atomicCache->Limit) {
             if (atomic_compare_exchange_weak(&atomicCache->Available, &available, available + 1)) {

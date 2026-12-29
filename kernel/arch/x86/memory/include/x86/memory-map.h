@@ -36,7 +36,7 @@
 // real mode interrupt vector table and the BIOS data area (0x400 to 0x4FF),
 // which older AML reads. The kernel never puts boot memory there and never
 // gives the page to the page allocator (FirstAllocatableAddress in
-// MmuGetMemoryConfiguration), and ArchFirmwareClassifyMemory answers firmware
+// ArchMmuGetConfiguration), and ArchFirmwareClassifyMemory answers firmware
 // RAM for it, so deviced can map it for AML. On a UEFI machine the page may
 // be plain RAM. It is kept back all the same.
 #define X86_FIRMWARE_PAGE_END   0x1000ULL

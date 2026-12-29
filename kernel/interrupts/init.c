@@ -17,8 +17,8 @@
  * System interrupt initialization entry point.
  */
 
+#include <arch/cpu.h>
 #include <arch/interrupts.h>
-#include <arch/utils.h>
 #include <component/cpu.h>
 #include <debug.h>
 #include <interrupts/interrupts.h>

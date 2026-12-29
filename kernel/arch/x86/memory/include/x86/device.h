@@ -69,7 +69,7 @@ X86MapDevice(
  * before the flush, and every flush is done before the call returns. Every
  * line the range touches is flushed, also a first and a last line that the
  * range only partly covers. The line size is the one cpu.c reads from CPUID
- * leaf 1 (CpuDataCacheLineSize).
+ * leaf 1 (ArchDataCacheLineSize).
  *
  * The CPU must have `clflush` and `mfence`. Check
  * CpuHasFeatures(0, CPUID_FEAT_EDX_CLF | CPUID_FEAT_EDX_SSE2) == OS_EOK once

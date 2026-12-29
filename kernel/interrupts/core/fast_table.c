@@ -46,7 +46,7 @@ __FunctionReadIoSpace(
     size_t Value = 0;
 
     if (IoSpace->Type == DeviceIoPortBased) {
-        ReadDirectIo(IoSpace->Type, IoSpace->Access.Port.Base + Offset, Length, &Value);
+        ArchIoRead(IoSpace->Type, IoSpace->Access.Port.Base + Offset, Length, &Value);
     } else if (IoSpace->Type == DeviceIoMemoryBased) {
         // Interrupt resources contain a kernel mapping of the BAR. Preserve
         // the requested access width for registers with read side effects.
@@ -73,7 +73,7 @@ __FunctionWriteIoSpace(
     _In_ size_t      Length)
 {
     if (IoSpace->Type == DeviceIoPortBased) {
-        return WriteDirectIo(IoSpace->Type, IoSpace->Access.Port.Base + Offset, Length, Value);
+        return ArchIoWrite(IoSpace->Type, IoSpace->Access.Port.Base + Offset, Length, Value);
     } else if (IoSpace->Type == DeviceIoMemoryBased) {
         if ((Length != 1 && Length != 2 && Length != 4 && Length != 8) ||
             Length > sizeof(Value) || IoSpace->Access.Memory.VirtualBase == 0 ||

@@ -26,6 +26,7 @@
 //#define __TRACE
 #define __need_static_assert
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <x86/memory.h>
 #include <assert.h>
@@ -323,7 +324,7 @@ MmVirtualClone(
     uintptr_t             physicalAddress;
     uintptr_t             masterAddress;
     oserr_t               osStatus;
-    TRACE("MmuCloneVirtualSpace(inherit=%" PRIiIN ")", inherit);
+    TRACE("ArchMmuCloneVirtualSpace(inherit=%" PRIiIN ")", inherit);
 
     // lookup and sanitize regions
     int kernelPml4Entry  = PAGE_LEVEL_4_INDEX(MEMORY_LOCATION_KERNEL);
@@ -430,7 +431,7 @@ MmVirtualDestroyPageDirectoryTable(
 }
 
 oserr_t
-MmuDestroyVirtualSpace(
+ArchMmuDestroyVirtualSpace(
         _In_ MemorySpace_t* memorySpace)
 {
     PageMasterTable_t* current = (PageMasterTable_t*)memorySpace->PlatformData.Cr3VirtualAddress;

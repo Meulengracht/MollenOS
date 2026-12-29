@@ -20,7 +20,7 @@
 #define __TRACE
 
 #define __need_minmax
-#include <arch/utils.h>
+#include <arch/cpu.h>
 #include <component/timer.h>
 #include <debug.h>
 #include <machine.h>
@@ -44,7 +44,7 @@ ScSystemClockTick(
 
         case OSClockSource_THREAD:
             SystemTimerGetClockTick(tickOut);
-            Thread_t* Thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+            Thread_t* Thread = ThreadCurrentForCore(ArchProcessorCoreId());
             if (Thread != NULL) {
                 tickOut->QuadPart -= ThreadStartTime(Thread)->QuadPart;
             }

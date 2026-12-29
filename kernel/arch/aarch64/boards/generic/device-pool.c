@@ -39,7 +39,7 @@ _Static_assert(
 // 2. Below 4 GiB, where 32-bit devices still reach it.
 // 3. The free RAM entry with the lowest address that fits (__FitLowestEntry),
 //    when RAM starts above 4 GiB. Devices limited to 32-bit addresses then
-//    cannot use the pool without an IOMMU, and MmuGetDevicePool says so.
+//    cannot use the pool without an IOMMU, and ArchMmuGetDevicePool says so.
 // Steps 1 and 2 are the entries of g_acpiPoolSteps. Each takes the highest
 // fit below its limit, which leaves lower RAM to devices with narrow address
 // limits. Step 3 has no limit. Arm64ValidateBootMemory runs before the pool

@@ -26,7 +26,7 @@
 
 #include <os/osdefs.h>
 #include <os/types/video.h>
-#include <arch/output.h>
+#include <arch/console.h>
 #include <vboot/vboot.h>
 
 /**

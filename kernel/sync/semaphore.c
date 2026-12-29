@@ -30,7 +30,6 @@
 #define __STRICT_ASSERT(x) 
 #endif
 
-#include <arch/utils.h>
 #include <assert.h>
 #include <debug.h>
 #include <futex.h>

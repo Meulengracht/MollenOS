@@ -25,7 +25,7 @@
  * @brief Starts the Raspberry Pi polled serial console once platform UART fields
  * are published.
  *
- * On VALI_RPI5_EARLY_SERIAL builds, retries SerialPortInitialize if early init
+ * On VALI_RPI5_EARLY_SERIAL builds, retries ArchConsoleSerialInitialize if early init
  * could not map it, flushes buffered log lines on success, and warns if the
  * build-time UART address could not be mapped.
  *

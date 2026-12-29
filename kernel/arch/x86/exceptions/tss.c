@@ -19,7 +19,7 @@
  * A user mode thread may use an I/O port when its bit in the I/O permission
  * map of the core's TSS is 0. Each memory space keeps the map of its process
  * (PlatformData.TssIoMap), and ArchThreadEnter copies that map into the TSS
- * when a thread is switched in. SetDirectIoAccess changes the map of the
+ * when a thread is switched in. ArchIoSetAccess changes the map of the
  * memory space and the TSS of the calling core only. Another thread of the
  * same process that keeps running on a different core keeps the old copy in
  * its TSS until it is switched out and in again. A port access there raises
@@ -59,7 +59,7 @@
  * core cannot change between the comparison and the copy.
  *
  * Another core may change a byte of ioMap while this compares or copies it
- * (SetDirectIoAccess sets or clears one bit at a time). Each byte copied is
+ * (ArchIoSetAccess sets or clears one bit at a time). Each byte copied is
  * then either the old or the new value, and the outcome is one of these:
  * - The change lands before the copy reads its byte. The TSS gets the new
  *   value.
@@ -79,7 +79,7 @@
 bool
 TssUpdateOnFault(
         _In_ Context_t*              context,
-        _In_ PlatformCpuCoreBlock_t* coreBlock,
+        _In_ ArchCpuCoreBlock_t* coreBlock,
         _In_ uint8_t*                ioMap)
 {
     // A fault in kernel mode never comes from a user port access.

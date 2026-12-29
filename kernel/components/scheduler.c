@@ -27,8 +27,8 @@
 
 #define __need_minmax
 #include <assert.h>
+#include <arch/cpu.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <component/cpu.h>
 #include <component/domain.h>
 #include <component/timer.h>
@@ -358,7 +358,7 @@ SchedulerCreateObject(
     if (flags & THREADING_IDLE) {
         object->Queue     = SCHEDULER_LEVEL_LOW;
         object->TimeSlice = SCHEDULER_TIMESLICE_INITIAL + (SCHEDULER_LEVEL_LOW * SCHEDULER_TIMESLICE_STEP);
-        object->CoreId    = ArchGetProcessorCoreId();
+        object->CoreId    = ArchProcessorCoreId();
         WRITE_VOLATILE(object->Flags, SCHEDULER_FLAG_BOUND);
         // This only happens on the running core, no need for barriers.
     } else {
@@ -462,7 +462,7 @@ SchedulerSleep(
         return OS_EINVALPARAMS;
     }
 
-    object = SchedulerGetCurrentObject(ArchGetProcessorCoreId());
+    object = SchedulerGetCurrentObject(ArchProcessorCoreId());
     if (object == NULL) { // This can be called before scheduler is available
         SystemTimerStall(deadline);
         return OS_EOK;
@@ -494,7 +494,7 @@ SchedulerBlock(
 {
     SchedulerObject_t* object;
 
-    object = SchedulerGetCurrentObject(ArchGetProcessorCoreId());
+    object = SchedulerGetCurrentObject(ArchProcessorCoreId());
     assert(object != NULL);
 
     TRACE("SchedulerBlock(ns=%" PRIuIN ")", ns);
@@ -507,9 +507,49 @@ SchedulerBlock(
     // state at this point
     (void)ExecuteEvent(object, EVENT_BLOCK);
     
-    // For now the lists include a lock, which perform memory barriers
-    list_append(blockQueue, &object->Header);
+    // Without a queue the caller tracks the waiting thread itself. For now the
+    // lists include a lock, which perform memory barriers
+    if (blockQueue != NULL) {
+        list_append(blockQueue, &object->Header);
+    }
     return OS_EOK;
+}
+
+// Breaks the block of an object that belongs to another core. Returns STATE_QUEUEING
+// if this call broke it, or STATE_INVALID if there was no block to break.
+//
+// A block that is still under way (STATE_BLOCKING) must not be cancelled from here.
+// Its thread would run on at once, while the caller has yet to take it off the wait
+// queue and store the reason. Both could then hit the next wait of the thread. So
+// wait until its core has switched it out. A STATE_BLOCKED thread cannot run before
+// the caller sends it to its core.
+//
+// The wait is short. The thread is on its way from SchedulerBlock to its yield, and
+// an interrupt that switches threads on its core completes the block too. It cannot
+// deadlock, because the thread needs nothing from the caller to get there.
+// __TerminateWithChildren, the caller on another core, holds at most the mutexes of
+// threads (SyncObject) and has interrupts enabled.
+static int
+__BreakBlockOnOtherCore(
+    _In_ SchedulerObject_t* object)
+{
+    int state;
+
+    do {
+        state = atomic_load(&object->State);
+        while (state == STATE_BLOCKING) {
+            state = atomic_load(&object->State);
+        }
+
+        // The thread is new, ready or running, so there is no block to break.
+        if (state != STATE_BLOCKED) {
+            return STATE_INVALID;
+        }
+
+        // When this fails, another core or the timeout was faster. The thread can
+        // even be on its way into its next block, so look at the state again.
+    } while (!atomic_compare_exchange_strong(&object->State, &state, STATE_QUEUEING));
+    return STATE_QUEUEING;
 }
 
 void
@@ -519,7 +559,14 @@ SchedulerExpediteObject(
     int resultState;
     TRACE("SchedulerExpediteObject()");
 
-    resultState = ExecuteEvent(object, EVENT_QUEUE);
+    // On its own core the thread does not run during this call, so a block that is
+    // still under way can be cancelled directly. CoreId never changes.
+    if (object->CoreId == ArchProcessorCoreId()) {
+        resultState = ExecuteEvent(object, EVENT_QUEUE);
+    } else {
+        resultState = __BreakBlockOnOtherCore(object);
+    }
+
     if (resultState != STATE_INVALID) {
         if (object->WaitQueueHandle != NULL) {
             (void)list_remove(object->WaitQueueHandle, &object->Header);
@@ -538,30 +585,61 @@ SchedulerExpediteObject(
     }
 }
 
-oserr_t
-SchedulerQueueObject(
+enum SchedulerReadyResult
+SchedulerMakeReady(
     _In_ SchedulerObject_t* object)
 {
-    oserr_t osStatus = OS_EOK;
-    int        resultState;
-    
-    TRACE("SchedulerQueueObject()");
-    
+    int resultState;
+
+    TRACE("SchedulerMakeReady()");
+
     assert(object != NULL);
 
     resultState = ExecuteEvent(object, EVENT_QUEUE);
     if (resultState == STATE_INVALID) {
+        return SchedulerReadyResult_NOT_BLOCKED;
+    }
+
+    // Either the resulting state is RUNNING which means we cancelled the block,
+    // the rest is then up to the scheduler, or we update the state to QUEUEING,
+    // which means a queue operation must follow.
+    if (resultState == STATE_QUEUEING) {
+        return SchedulerReadyResult_SEND_NEEDED;
+    }
+    return SchedulerReadyResult_BLOCK_CANCELLED;
+}
+
+oserr_t
+SchedulerSendReadyObject(
+    _In_ SchedulerObject_t* object)
+{
+    TRACE("SchedulerSendReadyObject()");
+
+    assert(object != NULL);
+
+    return __QueueObjectImmediately(object);
+}
+
+oserr_t
+SchedulerQueueObject(
+    _In_ SchedulerObject_t* object)
+{
+    enum SchedulerReadyResult result;
+
+    TRACE("SchedulerQueueObject()");
+
+    assert(object != NULL);
+
+    result = SchedulerMakeReady(object);
+    if (result == SchedulerReadyResult_NOT_BLOCKED) {
         WARNING("SchedulerQueueObject object %s was in invalid state", GetNameOfObject(object));
         return OS_EINVALPARAMS;
     }
-    
-    // Either the resulting state is RUNNING which means we cancelled the block,
-    // the rest is then up to the scheduler, or we update the state to QUEUEING,
-    // which means we must initiate a queue operation.
-    if (resultState == STATE_QUEUEING) {
-        osStatus = __QueueObjectImmediately(object);
+
+    if (result == SchedulerReadyResult_SEND_NEEDED) {
+        return SchedulerSendReadyObject(object);
     }
-    return osStatus;
+    return OS_EOK;
 }
 
 int
@@ -585,7 +663,7 @@ SchedulerObjectGetAffinity(
 oserr_t
 SchedulerGetTimeoutReason(void)
 {
-    SchedulerObject_t* object = SchedulerGetCurrentObject(ArchGetProcessorCoreId());
+    SchedulerObject_t* object = SchedulerGetCurrentObject(ArchProcessorCoreId());
     assert(object != NULL);
     
     return object->TimeoutReason;
@@ -593,14 +671,14 @@ SchedulerGetTimeoutReason(void)
 
 void SchedulerDisable(void)
 {
-    Scheduler_t* scheduler = SchedulerGetFromCore(ArchGetProcessorCoreId());
+    Scheduler_t* scheduler = SchedulerGetFromCore(ArchProcessorCoreId());
 
     scheduler->Enabled = 0;
 }
 
 void SchedulerEnable(void)
 {
-    uuid_t       coreId    = ArchGetProcessorCoreId();
+    uuid_t       coreId    = ArchProcessorCoreId();
     Scheduler_t* scheduler = SchedulerGetFromCore(coreId);
     if (scheduler->Enabled) {
         return;

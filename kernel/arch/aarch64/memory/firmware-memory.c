@@ -23,6 +23,7 @@
  * ArchFirmwareFindMemoryEntry finds the entries of the saved memory map.
  */
 
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <debug.h>
 #include <memoryspace.h>
@@ -144,7 +145,7 @@ __WarnRefused(
 static void
 __DescribeRange(
     _In_  const struct Arm64BootMemoryRange*   range,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     if (range->Listing == Arm64BootMemoryVisibilityNone) {
         classificationOut->Listing         = FirmwareMemoryVisibilityNone;
@@ -195,7 +196,7 @@ static oserr_t
 __ClassifyFromMemoryMap(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     struct Arm64BootMemoryRange range;
     enum __RangeKind            kind = __RangeRefused;
@@ -285,7 +286,7 @@ static void
 __ClassifyRam(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     struct Arm64BootMemoryRange range;
     uint64_t                    end = physical + length;
@@ -333,7 +334,7 @@ oserr_t
 ArchFirmwareClassifyMemory(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     enum Arm64RangeContent content;
     oserr_t                status;
@@ -375,7 +376,7 @@ oserr_t
 ArchFirmwareFindMemoryEntry(
     _In_  uint64_t                    base,
     _In_  uint64_t                    last,
-    _Out_ struct FirmwareMemoryEntry* entryOut)
+    _Out_ FirmwareMemoryEntry_t* entryOut)
 {
     struct Arm64BootMemoryRange range;
     uint64_t                    current = base;

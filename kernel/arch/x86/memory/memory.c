@@ -23,10 +23,9 @@
 #define __MODULE "MEM0"
 //#define __TRACE
 
+#include <x86/layout.h>
 #include <arch/irqstate.h>
 #include <arch/mmu.h>
-#include <arch/output.h>
-#include <arch/utils.h>
 #include <arch/x86/arch.h>
 #include <assert.h>
 #include <debug.h>
@@ -75,7 +74,7 @@ static bool                 g_devicePoolSelected;
 #endif
 
 void
-MmuGetMemoryConfiguration(
+ArchMmuGetConfiguration(
         _In_ PlatformMemoryConfiguration_t* configuration)
 {
     configuration->PageSize = PAGE_SIZE;
@@ -112,7 +111,7 @@ MmuGetMemoryConfiguration(
 }
 
 oserr_t
-MmuGetDevicePool(
+ArchMmuGetDevicePool(
     _Out_ PlatformDevicePool_t* poolOut)
 {
     if (poolOut == NULL) {
@@ -137,7 +136,7 @@ MmuGetDevicePool(
     }
 
     if (g_devicePoolStatus != OS_EOK) {
-        ERROR("MmuGetDevicePool: device pool unavailable (%u), device allocations will fail: "
+        ERROR("ArchMmuGetDevicePool: device pool unavailable (%u), device allocations will fail: "
               "no free RAM below 4 GiB fits the pool", g_devicePoolStatus);
         return g_devicePoolStatus;
     }
@@ -684,7 +683,7 @@ oserr_t
 X86ZeroingPageCreate(
     _In_ SystemCpuCore_t* core)
 {
-    PlatformCpuCoreBlock_t* block = CpuCorePlatformBlock(core);
+    ArchCpuCoreBlock_t* block = CpuCorePlatformBlock(core);
 
     if (block->ZeroingPage != 0) {
         return OS_EOK;
@@ -772,7 +771,7 @@ __InitializePlatformMemoryData(
 }
 
 oserr_t
-MmuCloneVirtualSpace(
+ArchMmuCloneVirtualSpace(
         _In_ MemorySpace_t* parent,
         _In_ MemorySpace_t* child,
         _In_ int            inherit)
@@ -785,7 +784,7 @@ MmuCloneVirtualSpace(
     if (osStatus != OS_EOK) {
         return osStatus;
     }
-    TRACE("MmuCloneVirtualSpace cr3=0x%llx (virt=0x%llx)", physicalAddress, virtualAddress);
+    TRACE("ArchMmuCloneVirtualSpace cr3=0x%llx (virt=0x%llx)", physicalAddress, virtualAddress);
 
     // Update the configuration data for the memory space
     child->PlatformData.Cr3PhysicalAddress = physicalAddress;
@@ -805,7 +804,7 @@ MmuCloneVirtualSpace(
             &virtualAddress
     );
     if (osStatus != OS_EOK) {
-        MmuDestroyVirtualSpace(child);
+        ArchMmuDestroyVirtualSpace(child);
         return osStatus;
     }
 
@@ -813,7 +812,7 @@ MmuCloneVirtualSpace(
     if (!parent) {
         osStatus = __InitializePlatformMemoryData(child);
         if (osStatus != OS_EOK) {
-            MmuDestroyVirtualSpace(child);
+            ArchMmuDestroyVirtualSpace(child);
             return osStatus;
         }
     }
@@ -1105,12 +1104,12 @@ __InitializeTLS(
 }
 
 oserr_t
-MmuLoadKernel(
+ArchMmuLoadKernel(
         _In_ MemorySpace_t*           memorySpace,
         _In_ struct VBoot*            bootInformation,
         _In_ PlatformMemoryMapping_t* kernelMappings)
 {
-    TRACE("MmuLoadKernel()");
+    TRACE("ArchMmuLoadKernel()");
 
     uintptr_t stackVirtual = 0;
     uintptr_t stackPhysical;
@@ -1133,7 +1132,7 @@ MmuLoadKernel(
     // classifier (memory-map.c) reads the copy.
     osStatus = X86MemoryMapSave(bootInformation);
     if (osStatus != OS_EOK) {
-        ERROR("MmuLoadKernel: saving the memory map failed: %u", osStatus);
+        ERROR("ArchMmuLoadKernel: saving the memory map failed: %u", osStatus);
         return osStatus;
     }
 
@@ -1153,7 +1152,7 @@ MmuLoadKernel(
 
     // Ensure that the stack mapping was found
     if (stackVirtual == 0) {
-        ERROR("MmuLoadKernel: Stack mapping not found");
+        ERROR("ArchMmuLoadKernel: Stack mapping not found");
         return OS_ENOENT;
     }
 
@@ -1170,7 +1169,7 @@ MmuLoadKernel(
     }
 
     // initialize paging and swap the stack address to virtual one, so we don't crap out.
-    TRACE("MmuLoadKernel: g_kernelcr3=0x%" PRIxIN ", stackPhysical=0x%" PRIxIN ", stackVirtual=0x%" PRIxIN,
+    TRACE("ArchMmuLoadKernel: g_kernelcr3=0x%" PRIxIN ", stackPhysical=0x%" PRIxIN ", stackVirtual=0x%" PRIxIN,
           g_kernelcr3, stackPhysical, stackVirtual);
     memory_paging_init(g_kernelcr3, stackPhysical, stackVirtual);
 
@@ -1195,7 +1194,7 @@ ArchMmuSyncCode(
 }
 
 void
-CpuInvalidateMemoryCache(
+ArchMmuInvalidateTlb(
     _In_Opt_ void*  Start,
     _In_Opt_ size_t Length)
 {

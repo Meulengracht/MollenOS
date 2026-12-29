@@ -18,7 +18,7 @@
  * Finds the VT-d units that the ACPI DMAR table describes, decides which of
  * them may be started, and adds those to the shared boot unit list
  * (dma/iommu/boot-units.h), which starts them. Answers the route questions of
- * dma/iommu.h and arch/acpi.h from the decoded table and the unit states in
+ * arch/iommu.h and arch/firmware.h from the decoded table and the unit states in
  * that list.
  *
  * Built for AMD64 only. The hooks in components/iommu.c and

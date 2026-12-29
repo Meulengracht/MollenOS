@@ -16,6 +16,7 @@
  */
 
 #include <testbase.h>
+#include <arch/cache.h>
 #include <machine.h>
 #include <os/types/memory.h>
 #include "private.h"
@@ -870,7 +871,7 @@ SystemMemoryReleaseAllocation(
 // Only uncached storage (SHMCreateStorage) does cache work, and these tests
 // create none. testing/uncached_allocation_test.c covers it.
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

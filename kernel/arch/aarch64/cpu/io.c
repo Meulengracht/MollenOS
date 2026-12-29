@@ -22,7 +22,7 @@
 #include <arch/io.h>
 
 oserr_t
-ReadDirectIo(
+ArchIoRead(
     _In_  DeviceIoType_t type,
     _In_  uintptr_t      address,
     _In_  size_t         width,
@@ -36,7 +36,7 @@ ReadDirectIo(
 }
 
 oserr_t
-WriteDirectIo(
+ArchIoWrite(
     _In_ DeviceIoType_t type,
     _In_ uintptr_t      address,
     _In_ size_t         width,
@@ -50,7 +50,7 @@ WriteDirectIo(
 }
 
 oserr_t
-SetDirectIoAccess(
+ArchIoSetAccess(
     _In_ uuid_t         coreId,
     _In_ MemorySpace_t* space,
     _In_ uint16_t       port,

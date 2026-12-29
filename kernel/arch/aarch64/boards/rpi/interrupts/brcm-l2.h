@@ -28,6 +28,7 @@
 #ifndef __VALI_AARCH64_RPI_BRCM_L2_H__
 #define __VALI_AARCH64_RPI_BRCM_L2_H__
 
+#include <arm64/layout.h>
 #include <firmware/dt/devicetree.h>
 
 // Most lines one controller can have. Each line has one bit in every

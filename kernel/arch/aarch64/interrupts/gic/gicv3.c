@@ -23,6 +23,8 @@
  * never mapped as Normal memory as well.
  */
 
+#include <arch/types.h>
+#include <arm64/layout.h>
 #include "gicv3-internal.h"
 
 // The classic arrays start at ID 0. The redistributor SGI frame uses the
@@ -595,7 +597,7 @@ __Complete(
 
 static oserr_t
 __Send(
-    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ ArchCpuCoreBlock_t* core,
     _In_ unsigned int            line)
 {
     uint64_t affinity = core->Affinity;

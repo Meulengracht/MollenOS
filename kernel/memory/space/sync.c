@@ -17,8 +17,8 @@
 
 //#define __TRACE
 
-#include <arch/utils.h>
-#include <arch/interrupts.h>
+#include <arch/cpu.h>
+#include <arch/mmu.h>
 #include <arch/irqstate.h>
 #include <debug.h>
 #include <interrupts/interrupts.h>
@@ -58,7 +58,7 @@ MemorySpaceSyncProcessPending(void)
     if (object) {
         // Invalidate even if a different address space is currently active.
         // This needs no handle lookup, allocation, queue lock or scheduling.
-        CpuInvalidateMemoryCache((void*)object->Address, object->Length);
+        ArchMmuInvalidateTlb((void*)object->Address, object->Length);
         atomic_fetch_sub(&object->Remaining, 1);
     }
     ArchIrqStateRestore(irqState);
@@ -118,7 +118,7 @@ MSSync(
     // A shared kernel mapping may have been cleared through a different
     // memory-space object, in which case the MMU did not flush this CPU.
     irqState = ArchIrqStateDisable();
-    CpuInvalidateMemoryCache((void*)address, size);
+    ArchMmuInvalidateTlb((void*)address, size);
 
     // Skip remote synchronization when only one core is active.
     if (atomic_load(&GetMachine()->NumberOfActiveCores) <= 1) {

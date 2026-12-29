@@ -14,12 +14,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The DMA answer for the PCI root of one segment on x86 (arch/acpi.h). With
+ * The DMA answer for the PCI root of one segment on x86 (arch/firmware.h). With
  * VALI_X86_IOMMU it depends on the Intel VT-d units of the segment
  * (iommu/units.c). Without it every root uses direct DMA.
  */
 
-#include <arch/acpi.h>
+#include <arch/firmware.h>
+#include <os/types/acpi_pci.h>
 #include <firmware/acpi/acpi.h>
 #include <interrupts/interrupts.h>
 #include <string.h>

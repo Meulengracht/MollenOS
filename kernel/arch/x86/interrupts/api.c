@@ -26,8 +26,9 @@
 
 //#define __TRACE
 
+#include <arch/cpu.h>
+#include <x86/layout.h>
 #include <arch/interrupts.h>
-#include <arch/utils.h>
 #include <arch/x86/arch.h>
 #include <component/cpu.h>
 #include <machine.h>
@@ -158,7 +159,7 @@ ArchProcessorSendInterrupt(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     if (ApicIsInitialized() == OS_EOK) {
         return ApicGetLocalId();

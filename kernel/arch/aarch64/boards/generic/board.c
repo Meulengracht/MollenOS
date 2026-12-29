@@ -18,6 +18,10 @@
 
 #define __MODULE "ACPI-ARM64"
 
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/console.h>
+#include <arch/firmware.h>
 #include <arm64/board.h>
 
 void
@@ -28,8 +32,6 @@ Arm64BoardEarlyInitialize(void)
 
 #if defined(__OSCONFIG_ACPI_SUPPORT)
 
-#include <arch/acpi.h>
-#include <arch/output.h>
 #include <arm64/acpi.h>
 #include <arm64/platform.h>
 #include <component/cpu.h>
@@ -53,7 +55,7 @@ __InitializeConsole(void)
     g_arm64Platform.UartKind = console.UartKind;
     g_arm64Platform.UartLength = console.UartLength;
 
-    status = SerialPortInitialize();
+    status = ArchConsoleSerialInitialize();
     if (status != OS_EOK) {
         g_arm64Platform.Uart = 0;
         g_arm64Platform.UartLength = 0;
@@ -86,7 +88,7 @@ static void
 __PublishCores(
     _In_ const struct Arm64AcpiPlatformDescription* description)
 {
-    PlatformCpuCoreBlock_t* core;
+    ArchCpuCoreBlock_t* core;
     unsigned int            logicalId = 1;
 
     // Logical core 0 is the CPU running this boot code, with per-CPU storage
@@ -113,7 +115,7 @@ __PublishCores(
     // Assume all CPUs have equal access time to all RAM for now. We do not
     // parse the SRAT table (which maps which memory sits closest to which CPU),
     // and we do not support adding or removing CPUs at runtime.
-    SetMachineUmaMode();
+    ArchPlatformSetUmaMode();
 }
 
 oserr_t

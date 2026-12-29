@@ -22,7 +22,8 @@
  * (device-pool.c).
  */
 
-#include <arch/utils.h>
+#include <arch/types.h>
+#include <arch/cache.h>
 #include <component/cpu.h>
 #include <component/memory.h>
 #include <debug.h>
@@ -94,7 +95,7 @@ static void
 __ReadTarget(
     _Out_ struct __ItsTarget* target)
 {
-    PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
+    ArchCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
     uint64_t                type;
 
     type = __ItsRead64(core->Gic.Redistributor, GITS_TARGET_GICR_TYPER);
@@ -266,7 +267,7 @@ Arm64ItsAllocateTable(
 
     memset((void*)Arm64RamKernelAddress(memory->PhysicalBase), 0, memory->Length);
     if (memory->Cached) {
-        CpuDataCacheCleanInvalidate(memory->PhysicalBase, memory->Length);
+        ArchDataCacheCleanInvalidate(memory->PhysicalBase, memory->Length);
     }
     return OS_EOK;
 }
@@ -827,7 +828,7 @@ __LinkLevel2Page(
 
     level1[index] = page.PhysicalBase | GITS_LEVEL1_VALID;
     if (table->Memory.Cached) {
-        CpuDataCacheClean(table->Memory.PhysicalBase + index * GITS_LEVEL1_ENTRY_SIZE, GITS_LEVEL1_ENTRY_SIZE);
+        ArchDataCacheClean(table->Memory.PhysicalBase + index * GITS_LEVEL1_ENTRY_SIZE, GITS_LEVEL1_ENTRY_SIZE);
     }
     return OS_EOK;
 }

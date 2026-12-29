@@ -23,6 +23,7 @@
 #define __TRACE
 
 #include <component/timer.h>
+#include <x86/layout.h>
 #include <x86/cpu.h>
 #include "tsc.h"
 #include <debug.h>

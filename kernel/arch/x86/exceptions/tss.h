@@ -40,7 +40,7 @@
 bool
 TssUpdateOnFault(
     _In_ Context_t*              context,
-    _In_ PlatformCpuCoreBlock_t* coreBlock,
+    _In_ ArchCpuCoreBlock_t* coreBlock,
     _In_ uint8_t*                ioMap);
 
 #endif //!__VALI_X86_EXCEPTIONS_TSS_H__

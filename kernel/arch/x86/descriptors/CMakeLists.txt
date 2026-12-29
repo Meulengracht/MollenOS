@@ -6,5 +6,6 @@ add_x86_module(vali-x86-descriptors LAYER 4
         idt-${VALI_X86_WIDTH}.c
         descriptors-${VALI_X86_WIDTH}.s
     DEPENDS
+        vali-x86-cpu
         vali-x86-memory
 )

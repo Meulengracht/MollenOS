@@ -24,6 +24,7 @@
 //#define __TRACE
 #define __need_static_assert
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <x86/memory.h>
 #include <assert.h>
@@ -234,7 +235,7 @@ MmVirtualClone(
 }
 
 oserr_t
-MmuDestroyVirtualSpace(
+ArchMmuDestroyVirtualSpace(
         _In_ MemorySpace_t* memorySpace)
 {
     PageDirectory_t* pageDirectory = (PageDirectory_t*)memorySpace->PlatformData.Cr3VirtualAddress;

@@ -30,6 +30,7 @@
 #ifndef __VALI_CPU_PRIVATE_H__
 #define __VALI_CPU_PRIVATE_H__
 
+#include <arch/types.h>
 #include <component/cpu.h>
 #include "../threads/private.h"
 
@@ -69,7 +70,7 @@ typedef struct SystemCpuCore {
     CpuInterruptWalks_t                     InterruptWalks;
 
     struct SystemCpuCore*  Link;
-    PlatformCpuCoreBlock_t PlatformData;
+    ArchCpuCoreBlock_t PlatformData;
 } SystemCpuCore_t;
 
 #endif //__VALI_CPU_PRIVATE_H__

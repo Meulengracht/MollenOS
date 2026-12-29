@@ -124,7 +124,6 @@ LINK_DIRECTORIES(${CMAKE_BINARY_DIR}/lib/valicc)
 # Runtime libraries
 add_subdirectory (libcrt)
 add_subdirectory (libds)
-add_subdirectory (libddk)
 add_subdirectory (libos)
 
 merge_libraries (librt libcrt ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/valicc/${VALI_COMPILER_RT_TARGET})
@@ -142,7 +141,6 @@ endif ()
 
 set (GRACHT_C_LINK_VALI ON CACHE BOOL "Enable vali ipc link")
 add_subdirectory (libgracht)
-add_subdirectory (libusb)
 
 # Math Standard Library for Vali
 add_subdirectory (libm)
@@ -151,7 +149,10 @@ add_subdirectory (libm)
 add_subdirectory (libc)
 
 # Libraries that depend on the c lib
-add_subdirectory(libyaml)
+add_subdirectory (libyaml)
+add_subdirectory (libddk/system)
+add_subdirectory (libusb)
+add_subdirectory (libddk)
 
 # build zstd in the static flavor for now. To build the shared one
 # we need to fix a few issues in our cmake platform setup

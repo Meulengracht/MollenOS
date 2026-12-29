@@ -19,6 +19,7 @@
 
 //#define __TRACE
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <debug.h>
 #include <interrupts/controller.h>

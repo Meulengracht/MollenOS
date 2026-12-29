@@ -22,7 +22,7 @@
 
 #include "private.h"
 #include "regions.h"
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <assert.h>
 #include <os/barrier.h>
 #include <debug.h>
@@ -182,12 +182,12 @@ static void (*__SelectCacheOperation(
         return NULL;
     }
     if (finish) {
-        return CpuDataCacheInvalidate;
+        return ArchDataCacheInvalidate;
     }
     if (direction == DMAToDevice) {
-        return CpuDataCacheClean;
+        return ArchDataCacheClean;
     }
-    return CpuDataCacheCleanInvalidate;
+    return ArchDataCacheCleanInvalidate;
 }
 
 void

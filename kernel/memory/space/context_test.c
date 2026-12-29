@@ -362,7 +362,7 @@ __TestGroupGlobalHandleIDFailure(
 
 // A page-table clone failure must undo both references added for an inherited
 // space. The failing clone handles its own page-table cleanup, so these tests
-// expect no call to MmuDestroyVirtualSpace for that partial space.
+// expect no call to ArchMmuDestroyVirtualSpace for that partial space.
 static void
 __TestCloneFailure(
     _In_ void** state)
@@ -813,7 +813,7 @@ GetMemorySpacePageSize(void)
 }
 
 oserr_t
-MmuCloneVirtualSpace(
+ArchMmuCloneVirtualSpace(
     _In_ MemorySpace_t* parent,
     _In_ MemorySpace_t* child,
     _In_ int            inherit)
@@ -825,7 +825,7 @@ MmuCloneVirtualSpace(
 }
 
 oserr_t
-MmuDestroyVirtualSpace(
+ArchMmuDestroyVirtualSpace(
     _In_ MemorySpace_t* memorySpace)
 {
     (void)memorySpace;

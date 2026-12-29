@@ -87,21 +87,6 @@ KERNELAPI SystemMachine_t* KERNELABI
 GetMachine(void);
 
 /**
- * SetMachineUmaMode (@arch)
- * Sets the current machine into UMA mode which means there are no domains. This must
- * be implemented by the architecture to allow a arch-specific setup of the UMA topology.
- */
-KERNELAPI void KERNELABI
-SetMachineUmaMode(void);
-
-/**
- * PlatformTimersInitialize (@arch)
- * Register and start all neccessary system timers for the operating system to run.
- */
-KERNELAPI oserr_t KERNELABI
-PlatformTimersInitialize(void);
-
-/**
  * @brief Initializes the entire system memory range, selecting ranges that should
  * be reserved and those that are free for system use.
  *

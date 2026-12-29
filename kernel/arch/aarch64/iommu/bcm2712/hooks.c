@@ -19,6 +19,7 @@
  * and resolves Device Tree consumer phandles to started units.
  */
 
+#include <arch/iommu.h>
 #include <debug.h>
 #include <dma/iommu.h>
 #include <dma/iommu/boot-units.h>

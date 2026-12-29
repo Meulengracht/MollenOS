@@ -23,7 +23,7 @@
 #include <shm/region.h>
 #include <shm/region_usage.h>
 #include <shm/view.h>
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <debug.h>
 #include <handles/global.h>
 #include <heap.h>
@@ -64,7 +64,7 @@ __ValidateRegionRanges(
     _In_ const struct SHMRegionRange* ranges,
     _In_ unsigned int                 count)
 {
-    size_t line = CpuDataCacheLineSize();
+    size_t line = ArchDataCacheLineSize();
     size_t end = 0;
 
     if (line == 0) {

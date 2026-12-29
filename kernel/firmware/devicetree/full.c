@@ -17,7 +17,7 @@
  * Built from docs/specifications/devicetree-specification-v0.4.pdf
  */
 
-#include <arch/utils.h>
+#include <arch/firmware.h>
 #include <firmware/dt/devicetree.h>
 
 static DeviceTree_t* g_deviceTree;

@@ -20,8 +20,8 @@
  *   of a system domain.
  */
 
+#include <arch/cpu.h>
 #include <component/domain.h>
-#include <arch/utils.h>
 #include <machine.h>
 
 #include "cpu_private.h"
@@ -58,7 +58,7 @@ BootDomainCores(
     SystemDomain_t* ExcludeDomain = Context;
     SystemDomain_t* Domain        = Element->value;
     if (Domain != ExcludeDomain) {
-        StartApplicationCore(Domain->CoreGroup.Cores);
+        ArchProcessorStartCore(Domain->CoreGroup.Cores);
     }
     return 0;
 }
@@ -82,7 +82,7 @@ CpuEnableMultiProcessorMode(void)
     }
     
     while (Iter) {
-        StartApplicationCore(Iter);
+        ArchProcessorStartCore(Iter);
         Iter = Iter->Link;
     }
 }

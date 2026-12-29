@@ -16,8 +16,10 @@
  *
  */
 
+#include <arch/platform.h>
+#include <arch/console.h>
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
-#include <arch/utils.h>
 #include <arm64/board.h>
 #include <arm64/cpu.h>
 #include <arm64/platform.h>
@@ -33,7 +35,7 @@ ArchPlatformInitialize(
     _In_ SystemCpu_t*     cpu,
     _In_ SystemCpuCore_t* core)
 {
-    PlatformCpuCoreBlock_t* coreBlock;
+    ArchCpuCoreBlock_t* coreBlock;
     uint64_t                affinity;
 
     // MPIDR supplies the core's firmware affinity, MIDR its model/revision,
@@ -66,7 +68,7 @@ ArchPlatformInitialize(
     // Describe the loader's boot framebuffer, if there is one, so the syslog
     // service can draw the kernel log on it. The kernel itself never draws.
     // Native RPi boot passes no framebuffer, so nothing changes there.
-    if (VideoSetBootFramebuffer(&GetMachine()->BootInformation.Video, VideoGetTerminal()) != OS_EOK) {
+    if (VideoSetBootFramebuffer(&GetMachine()->BootInformation.Video, ArchConsoleGetTerminal()) != OS_EOK) {
         TRACE("ArchPlatformInitialize: no boot framebuffer");
     }
 

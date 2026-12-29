@@ -89,8 +89,8 @@ MmBootPrepareKernel(void);
  */
 KERNELAPI PageTable_t* KERNELABI
 MmBootGetPageTable(
-        _In_ PAGE_MASTER_LEVEL* masterTable,
-        _In_ vaddr_t            address);
+    _In_ PAGE_MASTER_LEVEL* masterTable,
+    _In_ vaddr_t            address);
 
 /**
  * @brief
@@ -103,10 +103,10 @@ MmBootGetPageTable(
  */
 KERNELAPI PAGE_MASTER_LEVEL* KERNELABI
 MmVirtualGetMasterTable(
-        _In_ MemorySpace_t*      memorySpace,
-        _In_ vaddr_t             address,
-        _In_ PAGE_MASTER_LEVEL** parentDirectory,
-        _In_ int*                isCurrentOut);
+    _In_ MemorySpace_t*      memorySpace,
+    _In_ vaddr_t             address,
+    _In_ PAGE_MASTER_LEVEL** parentDirectory,
+    _In_ int*                isCurrentOut);
 
 /**
  * @brief
@@ -121,12 +121,12 @@ MmVirtualGetMasterTable(
  */
 KERNELAPI PageTable_t* KERNELABI
 MmVirtualGetTable(
-        _In_  PAGE_MASTER_LEVEL* parentPageDirectory,
-        _In_  PAGE_MASTER_LEVEL* pageDirectory,
-        _In_  vaddr_t            address,
-        _In_  int                isCurrent,
-        _In_  int                createIfMissing,
-        _Out_ int*               update);
+    _In_  PAGE_MASTER_LEVEL* parentPageDirectory,
+    _In_  PAGE_MASTER_LEVEL* pageDirectory,
+    _In_  vaddr_t            address,
+    _In_  int                isCurrent,
+    _In_  int                createIfMissing,
+    _Out_ int*               update);
 
 /**
  * @brief
@@ -139,15 +139,15 @@ MmVirtualGetTable(
  */
 KERNELAPI oserr_t KERNELABI
 MmVirtualClone(
-        _In_ MemorySpace_t* source,
-        _In_ int            inherit,
-        _Out_ paddr_t*      cr3Out,
-        _Out_ vaddr_t*      pdirOut);
+    _In_ MemorySpace_t* source,
+    _In_ int            inherit,
+    _Out_ paddr_t*      cr3Out,
+    _Out_ vaddr_t*      pdirOut);
 
 /**
  * @brief Sets aside the kernel address where ArchMmuZeroFrame of a core maps a page.
  *
- * The boot core gets it in MmuLoadKernel, and every other core before it is started, so
+ * The boot core gets it in ArchMmuLoadKernel, and every other core before it is started, so
  * that no page fault can come first. Does nothing when the core has its address already.
  * It is never given back.
  *
@@ -156,6 +156,6 @@ MmVirtualClone(
  */
 KERNELAPI oserr_t KERNELABI
 X86ZeroingPageCreate(
-        _In_ SystemCpuCore_t* core);
+    _In_ SystemCpuCore_t* core);
 
 #endif // !_X86_MEMORY_H_

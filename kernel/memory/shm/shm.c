@@ -19,7 +19,7 @@
 
 //#define __TRACE
 
-#include <arch/utils.h>
+#include <arch/cache.h>
 #include <debug.h>
 #include <ds/streambuffer.h>
 #include <handles/handle.h>
@@ -62,7 +62,7 @@ __CleanInvalidatePages(
             runLength += pageSize;
             i++;
         }
-        CpuDataCacheCleanInvalidate(runStart, runLength);
+        ArchDataCacheCleanInvalidate(runStart, runLength);
     }
 }
 

@@ -17,10 +17,10 @@
  */
 
 #define __need_minmax
+#include <arch/cache.h>
+#include <arm64/layout.h>
 #include <arch/mmu.h>
 #include <arch/aarch64/arch.h>
-#include <arch/interrupts.h>
-#include <arch/utils.h>
 #include <component/memory.h>
 #include <debug.h>
 #include <machine.h>
@@ -62,7 +62,7 @@ _Static_assert((ARM64_BOOT_IDENTITY_LIMIT & (ARM64_BLOCK_SIZE - 1)) == 0,
 _Static_assert(ARM64_BOOT_IDENTITY_LIMIT <= (TABLE_ADDRESS | (ARM64_PAGE_SIZE - 1)) + 1,
     "The boot identity limit must fit the address bits of TABLE_ADDRESS");
 
-// MmuCloneVirtualSpace splits a TTBR0 root at ARM64_USER_ROOT_SLOT and
+// ArchMmuCloneVirtualSpace splits a TTBR0 root at ARM64_USER_ROOT_SLOT and
 // creates one process branch there, for both user code and heap. So the user
 // code base must start a root slot, code and heap must share that slot, and
 // the thread-local range must lie in the last slot, above it.
@@ -716,9 +716,9 @@ __DropStaleBootLines(
     count = Arm64BootCacheRanges(boot, ranges);
     for (unsigned int i = 0; i < count; i++) {
         if (ranges[i].Operation == Arm64BootCacheInvalidate) {
-            CpuDataCacheInvalidate(ranges[i].Base, ranges[i].Length);
+            ArchDataCacheInvalidate(ranges[i].Base, ranges[i].Length);
         } else {
-            CpuDataCacheCleanInvalidate(ranges[i].Base, ranges[i].Length);
+            ArchDataCacheCleanInvalidate(ranges[i].Base, ranges[i].Length);
         }
     }
 }
@@ -793,7 +793,7 @@ Arm64BootMemoryInitialize(
 
     // Pick the device pool before building the boot identity map so the pool
     // pages start out uncached. If no pool fits, normal RAM still maps as
-    // usual and MmuGetDevicePool logs the failure once logging is up.
+    // usual and ArchMmuGetDevicePool logs the failure once logging is up.
     poolStatus = Arm64PrepareDevicePool(boot);
     
     status = __MapBootMemory(boot);
@@ -816,7 +816,7 @@ Arm64BootMemoryInitialize(
     if (poolStatus == OS_EOK) {
         pool = Arm64SelectedDevicePool();
         if (pool.Length != 0) {
-            CpuDataCacheCleanInvalidate((uintptr_t)pool.Base, pool.Length);
+            ArchDataCacheCleanInvalidate((uintptr_t)pool.Base, pool.Length);
         }
     }
 
@@ -833,7 +833,7 @@ Arm64BootMemoryInitialize(
  * @param configuration Receives the complete platform memory configuration.
  */
 void
-MmuGetMemoryConfiguration(
+ArchMmuGetConfiguration(
     _Out_ PlatformMemoryConfiguration_t* configuration)
 {
     memset(configuration, 0, sizeof(*configuration));
@@ -868,7 +868,7 @@ MmuGetMemoryConfiguration(
  * @return OS_EOK on success, or an error from installing a listed mapping.
  */
 oserr_t
-MmuLoadKernel(
+ArchMmuLoadKernel(
     _InOut_ MemorySpace_t*           space,
     _In_    struct VBoot*            boot,
     _In_    PlatformMemoryMapping_t* mappings)
@@ -1282,7 +1282,7 @@ ArchMmuZeroFrame(
 
     memset((void*)Arm64RamKernelAddress(frame), 0, ARM64_PAGE_SIZE);
     if ((flags & MAPPING_NOCACHE) && content == Arm64RangeCachedRam) {
-        CpuDataCacheCleanInvalidate(frame, ARM64_PAGE_SIZE);
+        ArchDataCacheCleanInvalidate(frame, ARM64_PAGE_SIZE);
     }
 
     // Another CPU that sees the new page table entry must see the zeros too.
@@ -1642,7 +1642,7 @@ __DestroyTable(
  * @return OS_EOK on success, or OS_EOOM if a required table cannot be allocated.
  */
 oserr_t
-MmuCloneVirtualSpace(
+ArchMmuCloneVirtualSpace(
     _In_ MemorySpace_t* parent,
     _In_ MemorySpace_t* child,
     _In_ int            inherit)
@@ -1708,7 +1708,7 @@ MmuCloneVirtualSpace(
  * @return OS_EOK after releasing the owned tree.
  */
 oserr_t
-MmuDestroyVirtualSpace(
+ArchMmuDestroyVirtualSpace(
     _In_ MemorySpace_t* space)
 {
     // Destroy only the private lower root. KernelTablePhysical names the shared

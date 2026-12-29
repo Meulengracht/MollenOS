@@ -20,8 +20,7 @@
 #define __MODULE "irqs"
 //#define __TRACE
 
-#include <arch/interrupts.h>
-#include <arch/utils.h>
+#include <arch/cpu.h>
 #include <assert.h>
 #include <component/cpu.h>
 #include <component/timer.h>

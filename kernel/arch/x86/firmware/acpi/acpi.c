@@ -23,7 +23,7 @@
 #define __MODULE "ACPI-X86"
 #define __TRACE
 
-#include <arch/acpi.h>
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <x86/apic.h>
 #include <x86/interrupts.h>

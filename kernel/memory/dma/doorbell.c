@@ -22,6 +22,7 @@
 //#define __TRACE
 
 #include <debug.h>
+#include <arch/iommu.h>
 #include <dma/attachment.h>
 #include <dma/doorbell.h>
 #include <dma/iommu.h>

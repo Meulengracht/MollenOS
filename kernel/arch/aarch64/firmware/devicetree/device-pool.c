@@ -518,7 +518,7 @@ __ReadNodeRoute(
     return OS_EOK;
 }
 
-// Saves the node name and generic reason for MmuGetDevicePool to log later.
+// Saves the node name and generic reason for ArchMmuGetDevicePool to log later.
 // The root node's name is empty in FDT, so display it as "/".
 static oserr_t
 __FailNode(

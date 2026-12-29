@@ -16,7 +16,7 @@
  *
  */
 
-#include <arch/output.h>
+#include <arch/console.h>
 
 #include <arm64/memory.h>
 #include <arm64/platform.h>
@@ -55,7 +55,7 @@ __SelectUart(
 }
 
 oserr_t
-SerialPortInitialize(void)
+ArchConsoleSerialInitialize(void)
 {
     const struct Arm64UartOperations* operations;
     oserr_t                           status;
@@ -96,7 +96,7 @@ SerialPortInitialize(void)
 }
 
 void
-SerialPutCharacter(
+ArchConsoleSerialPutChar(
     _In_ int character)
 {
     // The kernel log holds its lock while it writes to us. So a transmit
@@ -108,7 +108,7 @@ SerialPutCharacter(
 
     // Serial terminals need a carriage return to start the next line at column zero.
     if (character == '\n') {
-        SerialPutCharacter('\r');
+        ArchConsoleSerialPutChar('\r');
         if (g_consoleState != ConsoleReady) {
             return;
         }
@@ -120,7 +120,7 @@ SerialPutCharacter(
 }
 
 BootTerminal_t*
-VideoGetTerminal(void)
+ArchConsoleGetTerminal(void)
 {
     return &g_terminal;
 }

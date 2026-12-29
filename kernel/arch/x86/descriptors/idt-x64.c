@@ -20,6 +20,7 @@
  * - Interrupt Descriptor Table
  */
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <x86/gdt.h>
 #include <x86/idt.h>

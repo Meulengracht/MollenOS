@@ -16,8 +16,11 @@
  *
  */
 
+#include <arch/types.h>
+#include <arch/cpu.h>
+#include <arm64/layout.h>
 #include <arch/interrupts.h>
-#include <arch/utils.h>
+#include <arch/irqstate.h>
 #include <interrupts/controller.h>
 #include <interrupts/interrupts.h>
 #include <component/cpu.h>
@@ -77,7 +80,7 @@ __ValidateDeviceLine(
 oserr_t
 Arm64InterruptsInitializeCore(void)
 {
-    PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
+    ArchCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
     oserr_t                 status = g_gic->InitializeCore();
 
     // Enable the timer PPI for this core before timer setup starts, and only
@@ -307,7 +310,7 @@ Context_t*
 Arm64HandleInterrupt(
     _In_ Context_t* context)
 {
-    struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchGetProcessorCoreId()];
+    struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchProcessorCoreId()];
     uint32_t              token;
     uint32_t              line;
 
@@ -373,7 +376,7 @@ void
 ArchInterruptAcknowledge(
     _In_ uint32_t tableIndex)
 {
-    struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchGetProcessorCoreId()];
+    struct Arm64CpuLocal* local = &g_arm64CpuLocals[ArchProcessorCoreId()];
 
     // The table index is the GIC ID without the sender bits. The GIC needs the
     // saved IAR token instead, which has the sending CPU for GICv2 SGIs. IRQs

@@ -14,16 +14,16 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Generic AArch64 power-off and reset (ArchSystemPower) through PSCI
+ * Generic AArch64 power-off and reset (ArchPlatformPower) through PSCI
  * SYSTEM_OFF and SYSTEM_RESET, see <arm64/psci.h>.
  */
 #define __MODULE "POWR"
 
-#include <arch/utils.h>
+#include <arch/platform.h>
 #include <arm64/psci.h>
 
 oserr_t
-ArchSystemPower(
+ArchPlatformPower(
     _In_ enum OSSystemPowerKind kind)
 {
     return Arm64PsciSystemPower(kind);

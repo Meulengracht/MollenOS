@@ -27,7 +27,6 @@
 //#define __TRACE
 
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <debug.h>
 #include <heap.h>
 #include <machine.h>

@@ -21,8 +21,11 @@
  */
 #define __MODULE "CCPU"
 
+#include <arch/platform.h>
+#include <arch/cpu.h>
+#include <arch/cache.h>
+#include <x86/layout.h>
 #include <arch/irqstate.h>
-#include <arch/utils.h>
 #include <arch/x86/arch.h>
 #include <debug.h>
 #include <machine.h>
@@ -64,14 +67,20 @@ extern void CpuEnableWriteProtect(void);
 extern void _rdmsr(size_t reg, uint64_t* value);
 extern void _wrmsr(size_t reg, uint64_t* value);
 
+unsigned int
+ArchProcessorGetFeatures(void)
+{
+    return 0;
+}
+
 void
-SetMachineUmaMode(void)
+ArchPlatformSetUmaMode(void)
 {
     // Determine the state of the pc. 
     // Are MP tables present?
     // Do we need to use the PIC instead of the APIC?
     
-    WARNING("SetMachineUmaMode::end for now");
+    WARNING("ArchPlatformSetUmaMode::end for now");
     for(;;);
 }
 
@@ -186,13 +195,13 @@ CpuSmepEnable(void)
     (void)__ClearUnusedProtections();
 
     if (isOnBootCore && !isOn) {
-        ERROR("CpuSmepEnable: core %" PRIuIN " has no SMEP, but the boot core has it", ArchGetProcessorCoreId());
+        ERROR("CpuSmepEnable: core %" PRIuIN " has no SMEP, but the boot core has it", ArchProcessorCoreId());
         return OS_ENOTSUPPORTED;
     }
 
     if (isOn && !isOnBootCore) {
         WARNING("CpuSmepEnable: core %" PRIuIN " has SMEP on, but the boot core does not have it",
-                ArchGetProcessorCoreId());
+                ArchProcessorCoreId());
     }
     return OS_EOK;
 }
@@ -261,13 +270,13 @@ ArchProcessorHalt(void)
 // PCI devices on x86 see the CPU caches, so their contexts are coherent and
 // the cache operations below have nothing to do.
 size_t
-CpuDataCacheLineSize(void)
+ArchDataCacheLineSize(void)
 {
     return GetMachine()->Processor.PlatformData.CacheLineSize;
 }
 
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -276,7 +285,7 @@ CpuDataCacheClean(
 }
 
 void
-CpuDataCacheInvalidate(
+ArchDataCacheInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -285,7 +294,7 @@ CpuDataCacheInvalidate(
 }
 
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

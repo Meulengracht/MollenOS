@@ -16,43 +16,67 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- *
- * MollenOS Io Interface
- * - Contains a glue layer to access hardware-io functionality
- *   that all sub-layers / architectures must conform to
+ * Direct I/O Interface
+ * - Architecture glue for raw port/MMIO access and per-space port permissions.
  */
-#ifndef __SYSTEM_IO_INTEFACE_H__
-#define __SYSTEM_IO_INTEFACE_H__
+
+#ifndef __VALI_ARCH_IO_H__
+#define __VALI_ARCH_IO_H__
 
 #include <os/osdefs.h>
 #include <memoryspace.h>
 #include <deviceio.h>
 
-/* ReadDirectIo 
- * Reads a value from the given raw io source. Accepted values in width are 1, 2, 4 or 8. */
+/**
+ * @brief Reads a value from a raw hardware I/O source.
+ *
+ * Accepted widths are 1, 2, 4, or 8 bytes.
+ *
+ * @param type     I/O access type (port or MMIO).
+ * @param address  Port number or mapped virtual address.
+ * @param width    Transfer width in bytes.
+ * @param valueOut Receives the read value.
+ * @return OS_EOK on success, or an error code for invalid type or width.
+ */
 KERNELAPI oserr_t KERNELABI
-ReadDirectIo(
-    _In_  DeviceIoType_t Type,
-    _In_  uintptr_t      Address,
-    _In_  size_t         Width,
-    _Out_ size_t*        Value);
+ArchIoRead(
+    _In_  DeviceIoType_t type,
+    _In_  uintptr_t      address,
+    _In_  size_t         width,
+    _Out_ size_t*        valueOut);
 
-/* WriteDirectIo 
- * Writes a value to the given raw io source. Accepted values in width are 1, 2, 4 or 8. */
+/**
+ * @brief Writes a value to a raw hardware I/O source.
+ *
+ * Accepted widths are 1, 2, 4, or 8 bytes.
+ *
+ * @param type    I/O access type (port or MMIO).
+ * @param address Port number or mapped virtual address.
+ * @param width   Transfer width in bytes.
+ * @param value   Value to write.
+ * @return OS_EOK on success, or an error code for invalid type or width.
+ */
 KERNELAPI oserr_t KERNELABI
-WriteDirectIo(
-    _In_ DeviceIoType_t Type,
-    _In_ uintptr_t      Address,
-    _In_ size_t         Width,
-    _In_ size_t         Value);
+ArchIoWrite(
+    _In_ DeviceIoType_t type,
+    _In_ uintptr_t      address,
+    _In_ size_t         width,
+    _In_ size_t         value);
 
-/* SetDirectIoAccess
- * Set's the io status of the given memory space. */
+/**
+ * @brief Enables or disables direct I/O port access for a memory space.
+ *
+ * @param coreId      Target processor core ID.
+ * @param memorySpace Memory space whose permission bitmap is updated.
+ * @param port        Port number.
+ * @param enable      Non-zero to allow access, 0 to revoke access.
+ * @return OS_EOK on success, or OS_ENOTSUPPORTED if the architecture has no I/O ports.
+ */
 KERNELAPI oserr_t KERNELABI
-SetDirectIoAccess(
-        _In_ uuid_t         coreId,
-        _In_ MemorySpace_t* memorySpace,
-        _In_ uint16_t       port,
-        _In_ int            enable);
+ArchIoSetAccess(
+    _In_ uuid_t         coreId,
+    _In_ MemorySpace_t* memorySpace,
+    _In_ uint16_t       port,
+    _In_ int            enable);
 
-#endif //!__SYSTEM_IO_INTEFACE_H__
+#endif //!__VALI_ARCH_IO_H__

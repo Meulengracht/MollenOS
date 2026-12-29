@@ -25,6 +25,7 @@
 //#define __TRACE
 
 #include <assert.h>
+#include <arch/types.h>
 #include <component/cpu.h>
 #include <debug.h>
 #include <heap.h>

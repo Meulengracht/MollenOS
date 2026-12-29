@@ -25,6 +25,7 @@
 
 #include <debug.h>
 #include <interrupts_controller/controller.h>
+#include <arch/types.h>
 #include <interrupts/resources.h>
 #include <memoryspace.h>
 #include "internal.h"

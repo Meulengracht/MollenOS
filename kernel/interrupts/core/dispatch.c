@@ -24,6 +24,7 @@
 //#define __TRACE
 
 #include <assert.h>
+#include <arch/types.h>
 #include <component/cpu.h>
 #include <debug.h>
 #include <interrupts_bus_handler/bus_handler.h>

@@ -16,6 +16,7 @@
  *
  */
 
+#include <arm64/layout.h>
 #include <component/cpu.h>
 #include <heap.h>
 #include <machine.h>

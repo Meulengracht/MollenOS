@@ -24,8 +24,9 @@
 //#define __TRACE
 
 #include <component/cpu.h>
+#include <arch/cpu.h>
+#include <x86/layout.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <arch/x86/arch.h>
 #include <x86/apic.h>
 #include <x86/cpu.h>
@@ -72,7 +73,7 @@ oserr_t
 ArchThreadInitialize(
     _In_ Thread_t* thread)
 {
-    PlatformThreadBlock_t* threadData = ThreadPlatformBlock(thread);
+    ArchThreadBlock_t* threadData = ThreadPlatformBlock(thread);
     oserr_t                oserr;
 
     if (!threadData) {
@@ -81,7 +82,7 @@ ArchThreadInitialize(
 
     // Are we creating the idle thread? Then perform some additional setup for the core
     if (ThreadFlags(thread) & THREADING_IDLE) {
-        SystemCpuCore_t* currentCore = GetProcessorCore(ArchGetProcessorCoreId());
+        SystemCpuCore_t* currentCore = GetProcessorCore(ArchProcessorCoreId());
         oserr = TssInitialize(CpuCorePlatformBlock(currentCore));
         if (oserr != OS_EOK) {
             return oserr;
@@ -103,7 +104,7 @@ oserr_t
 ArchThreadDestroy(
     _In_ Thread_t* thread)
 {
-    PlatformThreadBlock_t* threadData = ThreadPlatformBlock(thread);
+    ArchThreadBlock_t* threadData = ThreadPlatformBlock(thread);
     if (!threadData) {
         return OS_EINVALPARAMS;
     }
@@ -115,13 +116,22 @@ ArchThreadDestroy(
 }
 
 void
+ArchThreadSetUserTls(
+    _In_ Thread_t* thread,
+    _In_ uintptr_t tlsAddress)
+{
+    (void)thread;
+    (void)tlsAddress;
+}
+
+void
 ArchThreadYield(void)
 {
     // Never yield in interrupt handlers, could cause wierd stuff to happen
     // instead keep track of how nested we are, flag for yield and do it on the way
     // out of last nesting to ensure we've run all interrupt handlers
     if (InterruptGetActiveStatus()) {
-        if (ThreadIsCurrentIdle(ArchGetProcessorCoreId())) {
+        if (ThreadIsCurrentIdle(ArchProcessorCoreId())) {
             oserr_t osStatus = ApicSendInterrupt(InterruptTarget_SELF, UUID_INVALID, INTERRUPT_SCHEDULER);
             if (osStatus != OS_EOK) {
                 FATAL(FATAL_SCOPE_KERNEL, "Failed to deliver IPI signal");
@@ -137,7 +147,7 @@ void
 ArchThreadLeave(
     _In_ Thread_t* thread)
 {
-    PlatformThreadBlock_t*    threadData = ThreadPlatformBlock(thread);
+    ArchThreadBlock_t*    threadData = ThreadPlatformBlock(thread);
     const X86ExtendedState_t* state      = __GetExtendedState();
     assert(threadData != NULL);
 
@@ -158,8 +168,8 @@ ArchThreadEnter(
         _In_ SystemCpuCore_t* cpuCore,
         _In_ Thread_t*        thread)
 {
-    PlatformCpuCoreBlock_t*   coreBlock   = CpuCorePlatformBlock(cpuCore);
-    PlatformThreadBlock_t*    threadData  = ThreadPlatformBlock(thread);
+    ArchCpuCoreBlock_t*   coreBlock   = CpuCorePlatformBlock(cpuCore);
+    ArchThreadBlock_t*    threadData  = ThreadPlatformBlock(thread);
     MemorySpace_t*            memorySpace = ThreadMemorySpace(thread);
     const X86ExtendedState_t* state       = __GetExtendedState();
 

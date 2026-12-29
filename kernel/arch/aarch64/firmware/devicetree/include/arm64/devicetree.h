@@ -19,6 +19,7 @@
 #ifndef __VALI_ARM64_DEVICETREE_H__
 #define __VALI_ARM64_DEVICETREE_H__
 
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
 #include <arm64/device-pool-fdt.h>
 #include <arm64/gic-interrupt.h>

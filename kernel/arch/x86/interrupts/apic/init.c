@@ -22,8 +22,9 @@
 #define __TRACE
 
 #include <component/cpu.h>
+#include <arch/cpu.h>
+#include <x86/layout.h>
 #include <arch/irqstate.h>
-#include <arch/utils.h>
 #include <arch/io.h>
 #include <arch/x86/arch.h>
 #include <x86/cpu.h>
@@ -138,7 +139,7 @@ __GetSystemLvtByAcpi(
     // for this core, processorId keeps the value for all processors, so only the
     // entries for all processors match.
     madt = (const ACPI_TABLE_MADT*)header;
-    apicId = ArchGetProcessorCoreId();
+    apicId = ArchProcessorCoreId();
     oserr = __GetAcpiProcessorId(madt, apicId, &processorId);
     if (oserr != OS_EOK) {
         TRACE("__GetSystemLvtByAcpi: no Local APIC entry for core %u: %u", apicId, oserr);
@@ -202,7 +203,7 @@ __InitializeLvt(
     }
 
     // Disable the lvt entry for all other than the boot processor
-    if (ArchGetProcessorCoreId() != CpuCoreId(GetMachine()->Processor.Cores)) {
+    if (ArchProcessorCoreId() != CpuCoreId(GetMachine()->Processor.Cores)) {
         temp |= APIC_MASKED;
     }
     ApicWriteLocal(APIC_LINT0_REGISTER + (lvt * 0x10), temp);
@@ -565,8 +566,8 @@ ApicInitialize(void)
     // Step 1. Disable IMCR if present (to-do)
     // But the bit that tells us if IMCR is present
     // is located in the MP tables
-    WriteDirectIo(DeviceIoPortBased, 0x22, 1, 0x70);
-    WriteDirectIo(DeviceIoPortBased, 0x23, 1, 0x1);
+    ArchIoWrite(DeviceIoPortBased, 0x22, 1, 0x70);
+    ArchIoWrite(DeviceIoPortBased, 0x23, 1, 0x1);
 
     // Step 2. Get the LAPIC base 
     // So we look up the MADT table if it exists (if it doesn't
@@ -677,7 +678,7 @@ ApicInitializeForApplicationCore(void)
     }
 
     // Perform inital preperations for the APIC
-    __PrepareApic(ArchGetProcessorCoreId());
+    __PrepareApic(ArchProcessorCoreId());
     __EnableApic();
 
     // Set up the LVT channels

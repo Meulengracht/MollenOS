@@ -15,8 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <arch/cpu.h>
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <assert.h>
 #include <debug.h>
 #include <machine.h>
@@ -37,7 +37,7 @@ MemorySpaceInitialize(
     memorySpace->GroupGlobalHandleID = UUID_INVALID;
 
     // Load the kernel memory mappings.
-    return MmuLoadKernel(memorySpace, bootInformation, kernelMappings);
+    return ArchMmuLoadKernel(memorySpace, bootInformation, kernelMappings);
 }
 
 static oserr_t
@@ -338,7 +338,7 @@ MemorySpaceSwitch(
 MemorySpace_t*
 GetCurrentMemorySpace(void)
 {
-    Thread_t* currentThread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* currentThread = ThreadCurrentForCore(ArchProcessorCoreId());
 
     // Use the kernel address space when this core has no current thread.
     if (currentThread == NULL) {
@@ -352,7 +352,7 @@ GetCurrentMemorySpace(void)
 uuid_t
 GetCurrentMemorySpaceHandle(void)
 {
-    Thread_t* currentThread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t* currentThread = ThreadCurrentForCore(ArchProcessorCoreId());
     if (currentThread == NULL) {
         return UUID_INVALID;
     } else {

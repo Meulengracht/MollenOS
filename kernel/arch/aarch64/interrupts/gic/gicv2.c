@@ -18,6 +18,7 @@
 
 #include <component/cpu.h>
 #include <debug.h>
+#include <arch/types.h>
 #include <arm64/cpu.h>
 #include <arm64/gic.h>
 #include <arm64/gic-ids.h>
@@ -64,7 +65,7 @@ __GetInterruptGroup(void)
 static oserr_t
 __InitializeCore(void)
 {
-    PlatformCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
+    ArchCpuCoreBlock_t* core = CpuCorePlatformBlock(CpuCoreCurrent());
     unsigned int            offset;
 
     // Read the target bit of this CPU interface from ITARGETSR0. The MPIDR
@@ -315,7 +316,7 @@ __Complete(
 
 static oserr_t
 __Send(
-    _In_ PlatformCpuCoreBlock_t* core,
+    _In_ ArchCpuCoreBlock_t* core,
     _In_ unsigned int            line)
 {
     __WriteDistributor(ARM64_GICD_SGIR,

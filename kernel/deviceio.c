@@ -17,7 +17,8 @@
 #define __MODULE        "DVIO"
 //#define __TRACE
 
-#include <arch/utils.h>
+#include <arch/cpu.h>
+#include <arch/firmware.h>
 #include <arch/io.h>
 #include <arch/mmu.h>
 #include <assert.h>
@@ -77,7 +78,7 @@ __RangesOverlap(
 static const char*
 __RegisteringThreadName(void)
 {
-    const char* name = ThreadName(ThreadCurrentForCore(ArchGetProcessorCoreId()));
+    const char* name = ThreadName(ThreadCurrentForCore(ArchProcessorCoreId()));
 
     return name != NULL ? name : "kernel";
 }
@@ -198,9 +199,9 @@ __WarnRefusedMemory(
     _In_ uintptr_t                                  physical,
     _In_ size_t                                     length,
     _In_ oserr_t                                    status,
-    _In_ const struct FirmwareMemoryClassification* classification)
+    _In_ const FirmwareMemoryClassification_t* classification)
 {
-    Thread_t*   thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t*   thread = ThreadCurrentForCore(ArchProcessorCoreId());
     const char* answer = status == OS_EOK ? __ClassName(classification->Class) : "refused";
 
     if (classification->Listing == FirmwareMemoryVisibilityMemoryMap) {
@@ -236,7 +237,7 @@ static oserr_t
 __CheckDeviceMemory(
     _In_ const DeviceIo_t* ioSpace)
 {
-    struct FirmwareMemoryClassification classification = { 0 };
+    FirmwareMemoryClassification_t classification = { 0 };
     uintptr_t                           physical = ioSpace->Access.Memory.PhysicalBase;
     size_t                              length = ioSpace->Access.Memory.Length;
     size_t                              pageSize = GetMemorySpacePageSize();
@@ -366,7 +367,7 @@ AcquireSystemDeviceIo(
 {
     DeviceIOEntry_t* ioEntry;
     MemorySpace_t*   memorySpace = GetCurrentMemorySpace();
-    uuid_t           coreId = ArchGetProcessorCoreId();
+    uuid_t           coreId = ArchProcessorCoreId();
 
     if (devIO == NULL) {
         return OS_EINVALPARAMS;
@@ -416,7 +417,7 @@ AcquireSystemDeviceIo(
 
         case DeviceIoPortBased: {
             for (size_t i = 0; i < ioEntry->Io.Access.Port.Length; i++) {
-                SetDirectIoAccess(coreId, memorySpace, ((uint16_t)(ioEntry->Io.Access.Port.Base + i)), 1);
+                ArchIoSetAccess(coreId, memorySpace, ((uint16_t)(ioEntry->Io.Access.Port.Base + i)), 1);
             }
             return OS_EOK;
         } break;
@@ -435,7 +436,7 @@ ReleaseSystemDeviceIo(
 {
     DeviceIOEntry_t* ioEntry;
     MemorySpace_t*   memorySpace = GetCurrentMemorySpace();
-    uuid_t           coreId = ArchGetProcessorCoreId();
+    uuid_t           coreId = ArchProcessorCoreId();
     
     assert(devIO != NULL);
     TRACE("ReleaseSystemDeviceIo(Id %" PRIuIN ")", devIO->Id);
@@ -471,7 +472,7 @@ ReleaseSystemDeviceIo(
 
         case DeviceIoPortBased: {
             for (size_t i = 0; i < ioEntry->Io.Access.Port.Length; i++) {
-                SetDirectIoAccess(coreId, memorySpace, ((uint16_t)(ioEntry->Io.Access.Port.Base + i)), 0);
+                ArchIoSetAccess(coreId, memorySpace, ((uint16_t)(ioEntry->Io.Access.Port.Base + i)), 0);
             }
         } break;
 

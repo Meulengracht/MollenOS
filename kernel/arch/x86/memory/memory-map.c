@@ -24,6 +24,7 @@
 
 #define __MODULE "MEMMAP"
 
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <x86/memory-map.h>
 #include <debug.h>
@@ -355,7 +356,7 @@ __ClassRank(
 static void
 __DescribeRange(
     _In_Opt_ const struct __MemoryRange*          range,
-    _Out_    struct FirmwareMemoryClassification* classificationOut)
+    _Out_    FirmwareMemoryClassification_t* classificationOut)
 {
     if (range == NULL || range->Entry == NULL) {
         classificationOut->Listing         = FirmwareMemoryVisibilityNone;
@@ -392,7 +393,7 @@ oserr_t
 ArchFirmwareClassifyMemory(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     struct __MemoryRange     range;
     enum FirmwareMemoryClass rangeClass;
@@ -422,7 +423,7 @@ oserr_t
 ArchFirmwareFindMemoryEntry(
     _In_  uint64_t                    base,
     _In_  uint64_t                    last,
-    _Out_ struct FirmwareMemoryEntry* entryOut)
+    _Out_ FirmwareMemoryEntry_t* entryOut)
 {
     const struct VBootMemoryEntry* found = NULL;
     uint64_t                       foundBase = 0;

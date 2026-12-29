@@ -20,10 +20,11 @@
 #define __TRACE
 
 #include <assert.h>
-#include <arch/io.h>
 #include <arch/platform.h>
+#include <arch/types.h>
+#include <arch/cpu.h>
+#include <arch/iommu.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <machine.h>
 
 // Include the private structure for PerCpu data
@@ -48,7 +49,7 @@
 #include <userevent.h>
 
 #if defined(__OSCONFIG_RPI5_EARLY_SERIAL)
-#include <arch/output.h>
+#include <arch/console.h>
 #include <log.h>
 #endif
 
@@ -146,10 +147,10 @@ InitializeMachine(
     // it. Set the port up as soon as device memory can be mapped, and print
     // the lines stored so far. Then an error in device tree parsing or
     // platform discovery below reaches the port before the halt.
-    // ArchDeviceTreeInitialize calls SerialPortInitialize again later. That
+    // ArchDeviceTreeInitialize calls ArchConsoleSerialInitialize again later. That
     // does nothing once the port is mapped, and tries again if it is not.
     // The console is a debug aid, so a failure here does not stop the boot.
-    oserr = SerialPortInitialize();
+    oserr = ArchConsoleSerialInitialize();
     if (oserr == OS_EOK) {
         LogFlush();
     } else {
@@ -173,7 +174,7 @@ InitializeMachine(
 #else
         // Preserve the existing x86 UMA fallback. Its processor and legacy
         // interrupt/timer paths can continue without ACPI topology information.
-        SetMachineUmaMode();
+        ArchPlatformSetUmaMode();
 #endif
     }
 #elif __OSCONFIG_DEVICETREE_SUPPORT
@@ -189,7 +190,7 @@ InitializeMachine(
         ArchProcessorHalt();
     }
 #else
-    SetMachineUmaMode();
+    ArchPlatformSetUmaMode();
 #endif
 
     // Create the rest of the OS systems
@@ -227,7 +228,7 @@ InitializeMachine(
         HPETInitialize();
     }
 #endif
-    oserr = PlatformTimersInitialize();
+    oserr = ArchPlatformInitializeTimers();
     if (oserr != OS_EOK) {
         ERROR("Failed to initialize timers for system.");
         ArchProcessorHalt();
