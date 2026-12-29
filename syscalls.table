@@ -36,7 +36,7 @@
 18     InterruptBind                        ScInterruptBind                        oserr_t   Handle, Request
 19     InterruptEnable                      ScInterruptEnable                      oserr_t   Handle
 20     InterruptDisable                     ScInterruptDisable                     oserr_t   Handle
-21     InterruptLineSourceResolve           ScInterruptLineSourceResolve           oserr_t   Query, Controller
+21     InterruptLineSourceResolve           ScInterruptLineSourceResolve           oserr_t   Query, Controller, AcpiConform
 22     InterruptRelease                     ScInterruptRelease                     oserr_t   Handle
 23     InterruptGetMessage                  ScInterruptGetMessage                  oserr_t   Handle, Index, Message
 24     InterruptBusHandlerCreate            ScInterruptBusHandlerCreate            oserr_t   HandleOut
@@ -162,3 +162,6 @@
 
 # Ordinary storage for a bound DMA context, with the CPU cache policy of its device (docs/dma-design.md).
 114    DmaCreateStorage                     ScDmaCreateStorage                     oserr_t   Context, Length, HandleOut
+
+# The firmware memory map, for deviced's choice of PCI addresses (docs/pci-bar-assignment-design.md, M5).
+115    FirmwareMemoryQuery                  ScFirmwareMemoryQuery                  oserr_t   Range, EntryOut

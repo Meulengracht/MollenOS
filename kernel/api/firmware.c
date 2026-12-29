@@ -14,11 +14,16 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * The firmware memory system calls (FirmwareMemoryMap, FirmwareMemoryUnmap).
+ * The firmware memory system calls (FirmwareMemoryMap, FirmwareMemoryUnmap,
+ * FirmwareMemoryQuery).
  * deviced runs ACPICA, which reads the ACPI tables from physical memory and
  * lets AML read and write physical memory through SystemMemory operation
  * regions. These calls map such memory into the caller
  * (docs/acpi-device-bus-design.md, D5).
+ *
+ * FirmwareMemoryQuery lists the memory map that the loader got from firmware,
+ * one entry for each call. deviced keeps new PCI addresses out of these entries
+ * (docs/pci-bar-assignment-design.md, M5).
  *
  * FirmwareDmaQuery answers what the firmware tables say about the DMA of a
  * PCI root or of an ACPI namespace device (D11). deviced combines it with the
@@ -37,8 +42,10 @@
 #define __MODULE "SCIF"
 //#define __TRACE
 
+#include <arch/cpu.h>
+#include <arch/firmware.h>
+#include <arch/iommu.h>
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <capabilities.h>
 #include <debug.h>
 #include <limits.h>
@@ -47,9 +54,9 @@
 #include <threading.h>
 #include <firmware/acpi/path.h>
 #include <dma/iommu.h>
+#include <vboot/vboot.h>
 #ifdef __OSCONFIG_ACPI_SUPPORT
 #include <firmware/acpi/sleep.h>
-#include <arch/acpi.h>
 #endif
 
 static const char*
@@ -101,9 +108,9 @@ __WarnRefused(
     _In_ uint64_t                                   physical,
     _In_ size_t                                     length,
     _In_ oserr_t                                    status,
-    _In_ const struct FirmwareMemoryClassification* classification)
+    _In_ const FirmwareMemoryClassification_t* classification)
 {
-    Thread_t*   thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    Thread_t*   thread = ThreadCurrentForCore(ArchProcessorCoreId());
     const char* answer = status == OS_EOK ? __ClassName(classification->Class) : "refused";
 
     if (classification->Listing == FirmwareMemoryVisibilityMemoryMap) {
@@ -176,7 +183,7 @@ __MapFirmwareMemory(
     _In_  size_t                     length,
     _Out_ OSFirmwareMemoryMapping_t* mappingOut)
 {
-    struct FirmwareMemoryClassification classification = { 0 };
+    FirmwareMemoryClassification_t classification = { 0 };
     size_t                              pageSize = GetMemorySpacePageSize();
     size_t                              offset;
     size_t                              mappedLength;
@@ -344,6 +351,72 @@ ScFirmwareMemoryUnmap(
               (unsigned long long)userAddress, (unsigned long long)length, status);
     }
     return status;
+}
+
+/**
+ * @brief Gives the type the caller sees for a memory map entry. A type the
+ * kernel does not know is reported as RAM, which nobody may place registers
+ * over.
+ */
+static enum OSFirmwareMemoryEntryType
+__EntryTypeFromBootType(
+    _In_ unsigned int bootType)
+{
+    switch (bootType) {
+        case VBootMemoryType_Reserved:
+            return OSFIRMWAREMEMORYENTRY_RESERVED;
+        case VBootMemoryType_ACPI:
+        case VBootMemoryType_NVS:
+            return OSFIRMWAREMEMORYENTRY_FIRMWARE;
+        default:
+            return OSFIRMWAREMEMORYENTRY_RAM;
+    }
+}
+
+oserr_t
+ScFirmwareMemoryQuery(
+    _In_  const OSFirmwareMemoryRange_t* userRange,
+    _Out_ OSFirmwareMemoryEntry_t*       userEntry)
+{
+    OSFirmwareMemoryRange_t    range;
+    OSFirmwareMemoryEntry_t    result = { 0 };
+    FirmwareMemoryEntry_t entry;
+    oserr_t                    status;
+
+    if (userRange == NULL || userEntry == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    // CapabilityVerify logs the missing capability.
+    status = CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The range is copied once, so the range that is checked is the range that
+    // is searched, even if the caller changes it meanwhile.
+    status = MemorySpaceCopyFromUser(&range, userRange, sizeof(OSFirmwareMemoryRange_t));
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The range may end at the last 64-bit address, but not pass it.
+    if (range.Length == 0 || range.Length - 1 > UINT64_MAX - range.Base) {
+        return OS_EINVALPARAMS;
+    }
+
+    // A range without entries is a normal answer and is not logged. The kernel
+    // logged at boot when it could not keep the whole map.
+    status = ArchFirmwareFindMemoryEntry(range.Base, range.Base + range.Length - 1, &entry);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    // The entry is cut to the range, so its length fits like that of the range.
+    result.Base = entry.Base;
+    result.Length = entry.Last - entry.Base + 1;
+    result.Type = (uint32_t)__EntryTypeFromBootType(entry.Type);
+    return MemorySpaceCopyToUser(userEntry, &result, sizeof(OSFirmwareMemoryEntry_t));
 }
 
 /**

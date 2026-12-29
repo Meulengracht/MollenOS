@@ -58,7 +58,7 @@ _CODE_END
 #define Syscall_InterruptBind(Handle, Request) (oserr_t)syscall2(18, SCPARAM(Handle), SCPARAM(Request))
 #define Syscall_InterruptEnable(Handle) (oserr_t)syscall1(19, SCPARAM(Handle))
 #define Syscall_InterruptDisable(Handle) (oserr_t)syscall1(20, SCPARAM(Handle))
-#define Syscall_InterruptLineSourceResolve(Query, Controller) (oserr_t)syscall2(21, SCPARAM(Query), SCPARAM(Controller))
+#define Syscall_InterruptLineSourceResolve(Query, Controller, AcpiConform) (oserr_t)syscall3(21, SCPARAM(Query), SCPARAM(Controller), SCPARAM(AcpiConform))
 #define Syscall_InterruptRelease(Handle) (oserr_t)syscall1(22, SCPARAM(Handle))
 #define Syscall_InterruptGetMessage(Handle, Index, Message) (oserr_t)syscall3(23, SCPARAM(Handle), SCPARAM(Index), SCPARAM(Message))
 #define Syscall_InterruptBusHandlerCreate(HandleOut) (oserr_t)syscall1(24, SCPARAM(HandleOut))
