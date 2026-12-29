@@ -23,7 +23,7 @@
 #include <debug.h>
 #include <interrupts/group.h>
 #include <interrupts/interrupts.h>
-#include <interrupts_bus_handler/bus_handler.h>
+#include <interrupts/bus_handler.h>
 #include <interrupts/controller.h>
 #include <interrupts/core.h>
 #include <interrupts/resources.h>
