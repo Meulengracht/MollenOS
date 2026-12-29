@@ -62,9 +62,8 @@ macro (add_libk_target)
 
         # link against other static libraries.
         # LibDSk we must link against for data-structures
-        # LibDDK we must link against for various definitions
         # GrachtStatic is to be removed from the libc project in due time
-        target_link_libraries(${ARGV0} PRIVATE libdsk libddk gracht_static)
+        target_link_libraries(${ARGV0} PRIVATE libdsk gracht_static)
 
         # add it to the list of libk targets
         set (LIBK_TARGETS ${LIBK_TARGETS} ${ARGV0} PARENT_SCOPE)
@@ -81,12 +80,13 @@ macro (add_libc_target)
         list (POP_FRONT LIB_SRCS) # target
 
         add_library(${ARGV0} OBJECT ${LIB_SRCS})
+        add_dependencies(${ARGV0} service_clients)
 
         # add various implementation flags that mark implementation aspect for the shared
         # build.
         target_compile_definitions(${ARGV0} PRIVATE ${MATH_FLAGS} -D__OSLIB_C_IMPLEMENTATION -D_MB_CAPABLE)
         target_include_directories(${ARGV0} PRIVATE include)
-        target_link_libraries(${ARGV0} PRIVATE libos libm libds libddk gracht_static)
+        target_link_libraries(${ARGV0} PRIVATE libos libm libds gracht_static)
 
         # add it to the list of libc static and shared targets
         set (LIBC_STATIC_OBJS ${LIBC_STATIC_OBJS} $<TARGET_OBJECTS:${ARGV0}> PARENT_SCOPE)
@@ -125,7 +125,7 @@ target_compile_options(libk PRIVATE $<$<COMPILE_LANGUAGE:C>:${KERNEL_REGISTER_FL
 target_compile_definitions(libk PRIVATE ${MATH_FLAGS} -D__OSLIB_C_IMPLEMENTATION -DLIBC_KERNEL -D__LIBDS_KERNEL__)
 target_include_directories(libk PUBLIC include)
 target_include_directories(libk PRIVATE ../libos/include)
-target_link_libraries(libk PRIVATE libdsk libddk gracht_static)
+target_link_libraries(libk PRIVATE libdsk gracht_static)
 target_link_libraries(libk PUBLIC ${LIBK_TARGETS})
 
 # The static build of libc exists *SOLELY* for the purpose of phoenix. Phoenix is the bootstrap
@@ -137,14 +137,14 @@ target_link_libraries(libk PUBLIC ${LIBK_TARGETS})
 add_library(libc STATIC ${ASM_SOURCES} ${LIBC_STATIC_OBJS})
 target_compile_definitions(libc PRIVATE ${MATH_FLAGS} -D__OSLIB_C_IMPLEMENTATION)
 target_include_directories(libc PUBLIC include)
-target_link_libraries(libc PUBLIC libos libm libds libddk gracht_static)
+target_link_libraries(libc PUBLIC libos libm libds gracht_static)
 
 add_library(c SHARED ${ASM_SOURCES} ${LIBC_SHARED_OBJS} main.c)
 target_compile_definitions(c PRIVATE ${MATH_FLAGS} -D__OSLIB_C_IMPLEMENTATION)
 target_include_directories(c PUBLIC include)
 set_property(TARGET c APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/libc.def")
 target_link_options(c PRIVATE "LINKER:-def:${CMAKE_CURRENT_SOURCE_DIR}/libc.def")
-target_link_libraries(c PRIVATE libos gracht_static libds libddk libm librt)
+target_link_libraries(c PRIVATE libos gracht_static libds libm librt)
 
 # create an interface library for libc so targets can get the include files
 # without actually including either the static or shared library copy

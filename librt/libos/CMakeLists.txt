@@ -33,6 +33,7 @@ add_library(libos STATIC
     unwind.c
     volatile.c
 )
+add_dependencies(libos service_clients contract_clients)
 target_include_directories(libos PUBLIC
         include
 )

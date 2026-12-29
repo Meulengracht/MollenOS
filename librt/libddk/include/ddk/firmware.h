@@ -105,6 +105,28 @@ FirmwareMemoryUnmap(
     _In_ size_t length));
 
 /**
+ * @brief Finds the entry of the firmware memory map with the lowest address in
+ * a physical range.
+ *
+ * Only the part of the entry that lies in the range is reported. To list every
+ * entry of a range, call this again with a range that starts right after the
+ * answer. The caller needs CAPABILITY_FIRMWARE_ACCESS.
+ *
+ * @param range    The physical range to search. It may end at the last 64-bit
+ *                 address.
+ * @param entryOut Receives the entry. Untouched on failure.
+ * @return OS_EOK when an entry was found. OS_ENOENT when no entry lies in the
+ *         range. OS_EINVALPARAMS for a missing pointer or an empty or wrapping
+ *         range. OS_EPERMISSIONS for a missing capability. OS_EINCOMPLETE when
+ *         the kernel had no room for the whole map, so that nobody can tell
+ *         what lies in the range. OS_ENOTSUPPORTED when it has no map.
+ */
+DDKDECL(oserr_t,
+FirmwareMemoryQuery(
+    _In_  const OSFirmwareMemoryRange_t* range,
+    _Out_ OSFirmwareMemoryEntry_t*       entryOut));
+
+/**
  * @brief Asks what the firmware tables say about the DMA of a PCI root or of
  * one ACPI namespace device (docs/acpi-device-bus-design.md, D11).
  *

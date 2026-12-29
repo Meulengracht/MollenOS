@@ -137,4 +137,39 @@ __FromUSBTransfer(
     return OS_EOK;
 }
 
+static inline enum USBTransferCode
+to_usbcode(
+    _In_ enum ctt_usb_transfer_status status)
+{
+    switch (status) {
+        case CTT_USB_TRANSFER_STATUS_SUCCESS:            return USBTRANSFERCODE_SUCCESS;
+        case CTT_USB_TRANSFER_STATUS_CANCELLED:          return USBTRANSFERCODE_CANCELLED;
+        case CTT_USB_TRANSFER_STATUS_NOBANDWIDTH:        return USBTRANSFERCODE_NOBANDWIDTH;
+        case CTT_USB_TRANSFER_STATUS_STALL:              return USBTRANSFERCODE_STALL;
+        case CTT_USB_TRANSFER_STATUS_NORESPONSE:         return USBTRANSFERCODE_NORESPONSE;
+        case CTT_USB_TRANSFER_STATUS_DATATOGGLEMISMATCH: return USBTRANSFERCODE_DATATOGGLEMISMATCH;
+        case CTT_USB_TRANSFER_STATUS_BUFFERERROR:        return USBTRANSFERCODE_BUFFERERROR;
+        case CTT_USB_TRANSFER_STATUS_NAK:                return USBTRANSFERCODE_NAK;
+        case CTT_USB_TRANSFER_STATUS_BABBLE:             return USBTRANSFERCODE_BABBLE;
+        default:                                         return USBTRANSFERCODE_INVALID;
+    }
+}
+
+static inline enum ctt_usb_transfer_status
+from_usbcode(
+    _In_ enum USBTransferCode code)
+{
+    switch (code) {
+        case USBTRANSFERCODE_SUCCESS:            return CTT_USB_TRANSFER_STATUS_SUCCESS;
+        case USBTRANSFERCODE_CANCELLED:          return CTT_USB_TRANSFER_STATUS_CANCELLED;
+        case USBTRANSFERCODE_NOBANDWIDTH:        return CTT_USB_TRANSFER_STATUS_NOBANDWIDTH;
+        case USBTRANSFERCODE_STALL:              return CTT_USB_TRANSFER_STATUS_STALL;
+        case USBTRANSFERCODE_NORESPONSE:         return CTT_USB_TRANSFER_STATUS_NORESPONSE;
+        case USBTRANSFERCODE_DATATOGGLEMISMATCH: return CTT_USB_TRANSFER_STATUS_DATATOGGLEMISMATCH;
+        case USBTRANSFERCODE_BUFFERERROR:        return CTT_USB_TRANSFER_STATUS_BUFFERERROR;
+        case USBTRANSFERCODE_BABBLE:             return CTT_USB_TRANSFER_STATUS_BABBLE;
+        default:                                 return CTT_USB_TRANSFER_STATUS_NAK;
+    }
+}
+
 #endif

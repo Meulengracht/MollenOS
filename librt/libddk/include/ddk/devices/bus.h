@@ -69,9 +69,13 @@ typedef struct BusDevice {
 } BusDevice_t;
 
 /**
- * @brief Allows manipulation of a given device to either disable or enable, or configure the device.
+ * @brief Reads or writes a bus configuration register through the device manager.
  *
- * @param direction [In] 0 (Read), 1 (Write)
+ * @param deviceId  Target device handle.
+ * @param direction DEVICEMANAGER_IOCTL_EXT_READ or DEVICEMANAGER_IOCTL_EXT_WRITE.
+ * @param offset    Byte offset of the register within configuration space.
+ * @param value     Input value for writes. Receives the read value on success.
+ * @param width     Access width in bytes.
  */
 DDKDECL(oserr_t,
 DeviceIoctlEx(

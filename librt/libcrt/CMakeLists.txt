@@ -52,7 +52,7 @@ target_include_directories(
 )
 
 # code in modules-dev uses the contracts
-add_dependencies(libcrt libddk contract_servers)
+add_dependencies(libcrt service_clients contract_servers)
 
 install(TARGETS libcrt
     ARCHIVE DESTINATION lib

@@ -16,9 +16,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Conversions between the device, filesystem and USB types of the DDK and the
+ * Conversions between the device and filesystem types of the DDK and the
  * structures of the gracht protocols. The conversions of the file and storage
- * types of libos are in os/convert/file.h.
+ * types of libos are in os/convert/file.h, and USB transfer conversions are in
+ * usb/convert.h.
  */
 
 #ifndef __DDK_CONVERT_H__
@@ -45,7 +46,6 @@
 #include <sys_file_service.h>
 #include <sys_process_service.h>
 #include <ctt_filesystem_service.h>
-#include <ctt_usbhost_service.h>
 
 static void from_sys_disk_descriptor_ddk(struct sys_disk_descriptor* in, StorageDescriptor_t* out)
 {
@@ -183,6 +183,7 @@ static void to_sys_device_usb(UsbDevice_t* in, struct sys_device_usb* out)
     out->hub_address          = in->DeviceContext.hub_address;
     out->port_address         = in->DeviceContext.port_address;
     out->device_address       = in->DeviceContext.device_address;
+    out->configuration_index  = in->DeviceContext.configuration_index;
     out->configuration_length = in->DeviceContext.configuration_length;
     out->device_mps           = in->DeviceContext.device_mps;
     out->speed                = in->DeviceContext.speed;
@@ -509,6 +510,7 @@ static void from_sys_device_usb(const struct sys_device_usb* in, UsbDevice_t* ou
     out->DeviceContext.hub_address = in->hub_address;
     out->DeviceContext.port_address = in->port_address;
     out->DeviceContext.device_address = in->device_address;
+    out->DeviceContext.configuration_index = in->configuration_index;
     out->DeviceContext.configuration_length = in->configuration_length;
     out->DeviceContext.device_mps = in->device_mps;
     out->DeviceContext.speed = in->speed;
@@ -718,36 +720,6 @@ static void to_fsstat(const struct VFSStatFS* in, struct ctt_fsstat* out)
     out->max_filename_length = in->MaxFilenameLength;
     out->segments_free = in->SegmentsFree;
     out->segments_total = in->SegmentsTotal;
-}
-
-static enum USBTransferCode to_usbcode(enum ctt_usb_transfer_status status) {
-    switch (status) {
-        case CTT_USB_TRANSFER_STATUS_SUCCESS: return USBTRANSFERCODE_SUCCESS;
-        case CTT_USB_TRANSFER_STATUS_CANCELLED: return USBTRANSFERCODE_CANCELLED;
-        case CTT_USB_TRANSFER_STATUS_NOBANDWIDTH: return USBTRANSFERCODE_NOBANDWIDTH;
-        case CTT_USB_TRANSFER_STATUS_STALL: return USBTRANSFERCODE_STALL;
-        case CTT_USB_TRANSFER_STATUS_NORESPONSE: return USBTRANSFERCODE_NORESPONSE;
-        case CTT_USB_TRANSFER_STATUS_DATATOGGLEMISMATCH: return USBTRANSFERCODE_DATATOGGLEMISMATCH;
-        case CTT_USB_TRANSFER_STATUS_BUFFERERROR: return USBTRANSFERCODE_BUFFERERROR;
-        case CTT_USB_TRANSFER_STATUS_NAK: return USBTRANSFERCODE_NAK;
-        case CTT_USB_TRANSFER_STATUS_BABBLE: return USBTRANSFERCODE_BABBLE;
-        default: return USBTRANSFERCODE_INVALID;
-    }
-}
-
-
-static enum ctt_usb_transfer_status from_usbcode(enum USBTransferCode code) {
-    switch (code) {
-        case USBTRANSFERCODE_SUCCESS: return CTT_USB_TRANSFER_STATUS_SUCCESS;
-        case USBTRANSFERCODE_CANCELLED: return CTT_USB_TRANSFER_STATUS_CANCELLED;
-        case USBTRANSFERCODE_NOBANDWIDTH: return CTT_USB_TRANSFER_STATUS_NOBANDWIDTH;
-        case USBTRANSFERCODE_STALL: return CTT_USB_TRANSFER_STATUS_STALL;
-        case USBTRANSFERCODE_NORESPONSE: return CTT_USB_TRANSFER_STATUS_NORESPONSE;
-        case USBTRANSFERCODE_DATATOGGLEMISMATCH: return CTT_USB_TRANSFER_STATUS_DATATOGGLEMISMATCH;
-        case USBTRANSFERCODE_BUFFERERROR: return CTT_USB_TRANSFER_STATUS_BUFFERERROR;
-        case USBTRANSFERCODE_BABBLE: return CTT_USB_TRANSFER_STATUS_BABBLE;
-        default: return CTT_USB_TRANSFER_STATUS_NAK;
-    }
 }
 
 #endif //!__DDK_CONVERT_H__

@@ -15,11 +15,12 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * The wait for the answer to a request sent with the program's IPC client
- * (GetGrachtClient), with a deadline. The gracht client itself only waits
- * without a limit (gracht_client_await). deviced uses this for its requests
- * to GPIO and clock controller drivers and for the stop requests of a system
- * shutdown, and powerd for the steps of a shutdown.
+ * Waits for the answer to a request sent with the program's IPC client
+ * (GetGrachtClient), up to a deadline. It checks the request state and sleeps
+ * with usched_job_sleep between checks so other jobs keep running and the
+ * program's event loop receives the answer. deviced uses this for requests to
+ * GPIO and clock controller drivers and for stop requests during system
+ * shutdown, and powerd uses it for shutdown steps.
  *
  * The answer must arrive through the program's own event loop, which runs on
  * another job. A service or module started by the runtime in librt/libcrt

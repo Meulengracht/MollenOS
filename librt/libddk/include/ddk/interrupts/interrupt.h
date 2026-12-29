@@ -32,6 +32,27 @@ DECL_STRUCT(BusDevice);
 DECL_STRUCT(Device);
 
 /**
+ * Marks the definition of a fast interrupt handler. The handler runs in the kernel's
+ * interrupt path, where nobody saves the floating point and vector registers. With
+ * the mark the compiler uses general registers only, also to copy a structure.
+ *
+ * A function that the handler calls needs the mark as well, also a static inline one.
+ * Without it the compiler does not inline the function but makes a real call, and the
+ * kernel maps only the page of the handler. testing/kernel_registers_test.py checks
+ * the mark and the built handlers.
+ */
+// The attribute must fit the CPU that the compiler builds for. The x86 names come first,
+// because some host tests build AArch64 code on x86 with __aarch64__ defined by hand.
+#if defined(__i386__) || defined(__x86_64__)
+#define DDK_IRQ_HANDLER __attribute__((target("general-regs-only")))
+#elif defined(__aarch64__)
+// Clang accepts "general-regs-only" here without a warning and ignores it.
+#define DDK_IRQ_HANDLER __attribute__((target("nofp")))
+#else
+#error "No fast interrupt handler attribute for this architecture"
+#endif
+
+/**
  * @brief Interrupt allocation and handler configuration for a driver.
  * Initialize before use. Set Flags and SourceIndex before allocation.
  * DeviceId, IsPci and legacy Line routing are initialized from the device.
@@ -47,7 +68,8 @@ typedef struct DeviceInterrupt {
     uuid_t                       DeviceId;
     // Legacy/manual routing. The bus supplies platform source routing.
     DeviceInterruptLine_t        Line;
-    // Pre-allocation input: zero for shared lines or INTERRUPT_EXCLUSIVE.
+    // Pre-allocation input: zero for shared lines, INTERRUPT_EXCLUSIVE and
+    // INTERRUPT_ONESHOT (see DeviceInterruptAcknowledge).
     unsigned int                 Flags;
     // Set from BusTypePci during initialization. Leave unchanged.
     unsigned int                 IsPci;
@@ -75,7 +97,8 @@ typedef struct DeviceInterrupt {
  *
  * Initialization clears the object without allocating resources. Flags defaults
  * to shared delivery. Set INTERRUPT_EXCLUSIVE before allocation if the line
- * must not be shared. If State is still set, complete Destroy first.
+ * must not be shared, and INTERRUPT_ONESHOT for a one-shot line (see
+ * DeviceInterruptAcknowledge). If State is still set, complete Destroy first.
  *
  * @param interrupt Non-NULL storage for a new interrupt object.
  * @param device Published Device_t/BusDevice_t, or NULL for manual line routing.
@@ -188,7 +211,8 @@ DeviceInterruptSetAffinity(
 /**
  * @brief Sets a vector's fast handler while the allocation is disabled.
  * The handler is mapped and checked by the kernel during Enable, after all
- * resources have been described. Enable fails if a handler is missing.
+ * resources have been described. Enable fails if a handler is missing,
+ * except on a one-shot exclusive object (see DeviceInterruptAcknowledge).
  * Follow InterruptHandler_t's code and resource restrictions. The handler must
  * not access driver globals or call library functions.
  *
@@ -280,6 +304,38 @@ DeviceInterruptAddMemoryResource(
 DDKDECL(oserr_t,
 DeviceInterruptEnable(
     _InOut_ DeviceInterrupt_t* interrupt));
+
+/**
+ * @brief Acknowledges a one-shot line, so the kernel unmasks it again.
+ *
+ * For an object allocated with INTERRUPT_ONESHOT, the kernel masks the line
+ * at the interrupt controller each time it fires, before the fast handler
+ * runs. When the handler answers IRQSTATUS_HANDLED, the line stays masked
+ * until this call. The driver's thread silences the device first, over any
+ * bus and for as long as it needs, then calls this. A cause that is still
+ * there fires the line again at once.
+ *
+ * An object with both INTERRUPT_ONESHOT and INTERRUPT_EXCLUSIVE may leave the
+ * fast handler unset. The kernel then signals the vector's event and holds the
+ * line. Such a vector must have an event and no I/O or memory resource.
+ * INTERRUPT_ONESHOT is only accepted for a level line of a native interrupt
+ * controller. Messages, edge lines and cascade lines are refused at
+ * allocation. A PCI driver must ask for INTx only.
+ *
+ * Serialize this with the other calls on the object, as for every call here.
+ * This is not DeviceInterruptEnable, which binds and asks the bus driver once.
+ * This call makes one system call and nothing else.
+ *
+ * @param interrupt Enabled one-shot object.
+ * @return OS_EOK, also when nothing was held (a disable or release ended the
+ *         hold first). OS_EBUSY when delivery is not enabled. Do not retry
+ *         that in a loop, as another thread may be stopping the object.
+ *         OS_EPERMISSIONS when the bus attachment is closed, which disabled
+ *         the line. OS_EINVALPARAMS for a missing object or allocation.
+ */
+DDKDECL(oserr_t,
+DeviceInterruptAcknowledge(
+    _In_ DeviceInterrupt_t* interrupt));
 
 /**
  * @brief Stops handler delivery and waits for running handlers to finish.

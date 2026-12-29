@@ -50,7 +50,8 @@
 #define USB_DETACH_TIMEOUT_MS       20000
 
 // After a control request runs out of time, the cancel request and the late
-// answer of the cancelled transfer each get this long.
+// answer of the cancelled transfer each get this long. The dequeue of a periodic
+// transfer is the same request and gets the same time.
 #define USB_CANCEL_TIMEOUT_MS       2000
 
 /**
@@ -471,7 +472,9 @@ UsbTransferResetPeriodic(
         return OS_EUNKNOWN;
     }
 
-    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    // The controller driver starts the transfer again and answers at once. A late answer
+    // is dropped, as for the dequeue below.
+    status = __AwaitAnswerOrForget(&msg.base, USB_CONTROL_TIMEOUT_MS);
     if (status != OS_EOK) {
         return status;
     }
@@ -498,7 +501,10 @@ UsbTransferDequeuePeriodic(
         return OS_EUNKNOWN;
     }
 
-    status = __GrachtAwaitCompleted(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
+    // The controller driver only starts the cancel and answers at once. The dequeue
+    // request holds nothing of this program, so it is forgotten when the answer does
+    // not come in time.
+    status = __AwaitAnswerOrForget(&msg.base, USB_CANCEL_TIMEOUT_MS);
     if (status != OS_EOK) {
         return status;
     }

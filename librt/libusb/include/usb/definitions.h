@@ -29,7 +29,15 @@
 /* Usb Controller Definitions
  * Shared constants and magics here that are usefull to all
  * parts of an usb-implementation and usb-user. */
-#define USB_MAX_PORTS                   16
+
+/* USB_MAX_PORTS is the most ports of one hub, also of the root hub that stands for
+ * a whole controller. Linux allows a hub 31 ports (USB_MAXCHILDREN), and a controller
+ * 31 USB 2 and 15 SuperSpeed root ports (USB_SS_MAXPORTS), 46 together. An Intel
+ * chipset of 2018 has 26. The ports of an external hub count from 1, so its last
+ * port is one less than this value. usbd sends USBControllerDevice_t, which has
+ * an entry for each port, in one message of at most 2048 bytes
+ * (GRACHT_DEFAULT_MESSAGE_SIZE). services/usbd/topology.c checks that at build time. */
+#define USB_MAX_PORTS                   48
 #define USB_MAX_VERSIONS                4
 #define USB_MAX_INTERFACES              8
 #define USB_MAX_ENDPOINTS               16

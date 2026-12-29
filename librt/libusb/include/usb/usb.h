@@ -25,11 +25,10 @@
 #include <ddk/ddkdefs.h>
 #include <ddk/bufferpool.h>
 #include <ddk/devices/bus.h>
+#include <ddk/devices/usb.h>
 #include <ddk/service.h>
 #include <ds/mstring.h>
 #include <usb/definitions.h>
-
-DECL_STRUCT(UsbDevice);
 
 // USB constants and flags.
 #define USB_DEVICE_CLASS     0x0000CABB
@@ -138,29 +137,6 @@ typedef struct usb_descriptor_walk {
     size_t         offset;
 } usb_descriptor_walk_t;
 
-/**
- * @brief How a driver reaches a USB device: its controller, its hub and its
- * address.
- *
- * configuration_index is the position of the configuration that usbd
- * selected, counted from 0 in the order the device lists its configurations.
- * It is not bConfigurationValue. configuration_length is the wTotalLength of
- * that configuration, or 0 while it has not been read.
- */
-typedef struct usb_device_context {
-	uuid_t   controller_device_id;
-	uuid_t   controller_driver_id;
-	uuid_t   hub_device_id;
-	uuid_t   hub_driver_id;
-    uint8_t  hub_address;
-    uint8_t  port_address;
-    uint8_t  device_address;
-    uint8_t  configuration_index;
-    uint16_t configuration_length;
-    uint16_t device_mps;
-    uint8_t  speed;
-} usb_device_context_t;
-
 typedef struct USBTransfer {
     USBAddress_t              Address;
     enum USBTransferType      Type;
@@ -260,11 +236,14 @@ UsbTransferQueuePeriodic(
         _Out_ uuid_t*               transferIdOut);
 
 /**
- * @brief Reset an interrupt or isochronous transfer after clearing its stall.
+ * @brief Reset an interrupt or isochronous transfer after clearing its stall. The
+ * controller driver must answer within USB_CONTROL_TIMEOUT_MS, and a later answer is
+ * dropped.
  *
- * @param deviceContext
- * @param transferId
- * @return
+ * @param deviceContext The device the transfer was queued for.
+ * @param transferId The ID from UsbTransferQueuePeriodic.
+ * @return The answer of the controller driver, or OS_ETIMEOUT when none came in time. The
+ *         transfer may run again all the same then.
  */
 extern oserr_t
 UsbTransferResetPeriodic(
@@ -273,10 +252,13 @@ UsbTransferResetPeriodic(
 
 /**
  * Dequeues an existing periodic transfer from the given controller. The transfer
- * and the controller must be valid. Returns TransferFinished on success.
- * @param deviceContext
- * @param transferId
- * @return
+ * and the controller must be valid. The controller driver must answer within 2
+ * seconds, and a later answer is dropped.
+ * @param deviceContext The device the transfer was queued for.
+ * @param transferId The ID from UsbTransferQueuePeriodic.
+ * @return OS_EOK when the controller driver took the request. After any error, also
+ *         OS_ETIMEOUT, the controller may still use the transfer buffer, so it must
+ *         not be freed.
  */
 extern oserr_t
 UsbTransferDequeuePeriodic(
@@ -674,10 +656,18 @@ UsbControllerUnregister(
 /**
  * @brief Register a hub and wait until its controller-side configuration completes.
  *
+ * The wait ends after 30 seconds. The caller must not call UsbHubUnregister when
+ * this function fails. If the USB service got the request and no answer could be
+ * read, the service may still register the hub, so this function has already sent
+ * the unregister request itself. In every other failure there is no hub to
+ * unregister.
+ *
  * @param usbDevice Enumerated USB hub device.
  * @param portCount Number of downstream ports.
  * @param characteristics Hub descriptor characteristics.
- * @return OS_EOK when port operations may begin, otherwise a registration error.
+ * @return OS_EOK when port operations may begin. OS_ETIMEOUT when the USB service
+ *         did not answer in time, OS_EUNKNOWN when the request could not be sent
+ *         or its answer could not be read, otherwise the error of the USB service.
  */
 DDKDECL(oserr_t,
 UsbHubRegister(

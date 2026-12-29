@@ -68,18 +68,28 @@ DeviceInterruptMessageControllerResolve(
  * @brief Verify a firmware line source against the active kernel controller.
  * Requires INTERRUPT_HOST. The returned ID selects the controller. Device
  * access is checked separately, and this call leaves the source unchanged.
- * Only ARM GIC SPIs are currently supported. If the architecture is unsupported
- * or the controller and line do not match, the call fails without choosing
- * another route.
+ * If the architecture can't use the line, or the controller and line do not
+ * match, the call fails without choosing another route.
  *
- * @param query DT controller phandle and fixed interrupt number.
- * @param idOut Kernel controller ID, unchanged on failure.
+ * The kernel does not always use the trigger and polarity of an ACPI descriptor. On
+ * x86 the MADT or the default of the ISA bus can replace them. The returned flags are
+ * the ones that the line will have. Give them to the driver and attach the line with
+ * them, so that the driver handles the trigger that the line really has.
+ *
+ * @param query          Firmware identity of the line: a Device Tree controller
+ *                       phandle and line, or an ACPI GSIV and the flags of its
+ *                       descriptor.
+ * @param idOut          Kernel controller ID, unchanged on failure.
+ * @param acpiConformOut INTERRUPT_ACPICONFORM_* flags that the line will have. 0 for
+ *                       a Device Tree line, as its identity carries no flags. Required,
+ *                       and unchanged on failure.
  * @return OS_EOK, OS_ENOTSUPPORTED or a permission/validation error.
  */
 DDKDECL(oserr_t,
 DeviceInterruptLineSourceResolve(
     _In_  const InterruptLineSourceIdentity_t* query,
-    _Out_ uuid_t*                              idOut));
+    _Out_ uuid_t*                              idOut,
+    _Out_ unsigned int*                        acpiConformOut));
 
 
 /**

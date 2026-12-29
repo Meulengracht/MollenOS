@@ -31,6 +31,27 @@
 
 #define DEVICE_REGISTER_FLAG_LOADDRIVER 0x00000001
 
+// The bus of the device has ended every transfer of the device, and has no
+// mapping of the memory of its driver any more.
+#define DEVICE_UNREGISTER_FLAG_DMA_ENDED 0x00000001
+
+/**
+ * @brief Why a driver must let a device go (ctt_driver remove_device). The
+ * reason tells the driver what it may still do.
+ */
+enum DeviceRemoveReason {
+    // The hardware cannot be reached, and its bus has ended every transfer and
+    // mapping it had for the device. The driver sends nothing to the device and
+    // frees everything.
+    DeviceRemoveGone = 0,
+    // The hardware cannot be reached, but its bus could not prove that it let
+    // go. The driver keeps every buffer the bus may still write.
+    DeviceRemoveGoneBusNotStopped,
+    // The hardware is present and the driver must stop it. deviced does not
+    // send this reason yet.
+    DeviceRemoveLeaving
+};
+
 typedef struct DeviceIdentification {
     char* Description;
     char* Manufacturer;
@@ -72,11 +93,25 @@ DeviceRegister(
     _In_ Device_t*    device,
     _In_ unsigned int flags));
 
-/* DeviceUnregister
- * Allows removal of a device in the device-manager, and automatically 
- * unloads drivers for the removed device */
+/**
+ * @brief Removes a device that this process has registered. The device manager
+ * asks the driver of the device to let it go, and drops the device. The driver
+ * keeps running and serves its other devices.
+ *
+ * The call waits at most 20 seconds. The driver has 10 of them to answer.
+ *
+ * @param deviceId ID that DeviceRegister returned.
+ * @param flags 0, or DEVICE_UNREGISTER_FLAG_DMA_ENDED.
+ * @return OS_EOK when the driver let the device go, or when it had no driver.
+ *         OS_ETIMEOUT when the driver or the device manager did not answer in
+ *         time, and OS_EPROTOCOL when the request failed. Otherwise the answer
+ *         of the device manager (sys_device unregister in
+ *         protocols/device.gr). After any other result than OS_EOK the driver
+ *         may still use the device.
+ */
 DDKDECL(oserr_t,
 DeviceUnregister(
-        _In_ uuid_t deviceId));
+    _In_ uuid_t       deviceId,
+    _In_ unsigned int flags));
 
 #endif //!__DDK_DEVICE_H__

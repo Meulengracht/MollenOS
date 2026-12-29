@@ -27,7 +27,29 @@
 
 #include <ddk/ddkdefs.h>
 #include <ddk/devices/device.h>
-#include <usb/usb.h>
+
+/**
+ * @brief How a driver reaches a USB device: its controller, its hub and its
+ * address.
+ *
+ * configuration_index is the position of the configuration that usbd
+ * selected, counted from 0 in the order the device lists its configurations.
+ * It is not bConfigurationValue. configuration_length is the wTotalLength of
+ * that configuration, or 0 while it has not been read.
+ */
+typedef struct usb_device_context {
+	uuid_t   controller_device_id;
+	uuid_t   controller_driver_id;
+	uuid_t   hub_device_id;
+	uuid_t   hub_driver_id;
+    uint8_t  hub_address;
+    uint8_t  port_address;
+    uint8_t  device_address;
+    uint8_t  configuration_index;
+    uint16_t configuration_length;
+    uint16_t device_mps;
+    uint8_t  speed;
+} usb_device_context_t;
 
 typedef struct UsbDevice {
     Device_t             Base;
