@@ -26,7 +26,7 @@
 #include <ddk/devices/resources.h>
 #include <stdbool.h>
 
-#include "../common/firmware.h"
+#include <ddk/eth/firmware.h>
 
 // Device tree compatible string of the one integration this driver supports.
 #define GENET_COMPATIBLE_BCM2711 "brcm,bcm2711-genet-v5"

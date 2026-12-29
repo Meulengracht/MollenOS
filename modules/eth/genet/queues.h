@@ -24,8 +24,8 @@
 #ifndef __GENET_QUEUES_H__
 #define __GENET_QUEUES_H__
 
-#include "../common/mac.h"
-#include "../common/netadapter.h"
+#include <ddk/eth/mac.h>
+#include <ddk/eth/netadapter.h>
 
 DECL_STRUCT(GenetController);
 

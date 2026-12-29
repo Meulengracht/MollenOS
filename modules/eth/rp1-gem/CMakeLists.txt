@@ -19,6 +19,6 @@ add_module_target(rp1-gem "" ${GENERATED_SOURCES}
     transfer.c
 )
 add_dependencies(rp1-gem contract_servers service_clients)
-target_link_libraries(rp1-gem PRIVATE eth-common)
+target_link_libraries(rp1-gem PRIVATE ddk-eth)
 
 deploy_file_to_initrd(rp1-gem "modules" rp1-gem.yaml)

@@ -16,7 +16,7 @@ macro (add_service_target)
                 COMPILE_FLAGS "-Wno-address-of-packed-member ${ARGV1}"
         )
         target_link_options(${ARGV0} PRIVATE "LINKER:-entry:__CrtServiceEntry")
-        target_link_libraries (${ARGV0} PRIVATE gracht libusb libds libddk libos-api c librt)
+        target_link_libraries (${ARGV0} PRIVATE gracht libusb libds ddk-system libos-api c librt)
         deploy_service_to_initrd(${ARGV0})
     else ()
         message (FATAL_ERROR "Not enough parameters for add_service_target")

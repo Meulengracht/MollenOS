@@ -30,8 +30,8 @@
 #ifndef __RP1_GEM_QUEUES_H__
 #define __RP1_GEM_QUEUES_H__
 
-#include "../common/mac.h"
-#include "../common/netadapter.h"
+#include <ddk/eth/mac.h>
+#include <ddk/eth/netadapter.h>
 #include "registers.h"
 
 DECL_STRUCT(Rp1GemController);

@@ -41,7 +41,7 @@
 #ifndef __GRAPHICS_V3D_BACKEND_H__
 #define __GRAPHICS_V3D_BACKEND_H__
 
-#include <graphics/backend.h>
+#include <ddk/graphics/backend.h>
 #include <graphics/v3d_hardware.h>
 #include <graphics/v3d_registers.h>
 #include <ddk/dma.h>

@@ -25,7 +25,7 @@
 #include <os/osdefs.h>
 #include <stdint.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 DECL_STRUCT(E1000eController);
 

@@ -29,7 +29,7 @@
 #define __SDHCI_BUS_H__
 
 #include <os/osdefs.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "board.h"
 #include "types.h"
 

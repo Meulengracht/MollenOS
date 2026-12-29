@@ -13,4 +13,4 @@ add_library(processd-pelib
 )
 target_include_directories(processd-pelib PRIVATE ../include)
 target_compile_options(processd-pelib PRIVATE -nostdlib -Wno-address-of-packed-member)
-target_link_libraries(processd-pelib PUBLIC libc)
+target_link_libraries(processd-pelib PUBLIC libc ddk-system)

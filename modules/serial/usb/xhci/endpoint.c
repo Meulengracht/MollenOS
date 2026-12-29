@@ -6,24 +6,20 @@
 #include <string.h>
 #include "xhci.h"
 
+// Whether the endpoint belongs to the device. Without a device it only
+// matches an endpoint that was created for a new device on that port, when
+// the device record could not be created afterwards.
 static bool
-__AddressEqual(
-    _In_ USBAddress_t* left,
-    _In_ USBAddress_t* right)
+__IsEndpointOf(
+    _In_ const XhciEndpoint_t* endpoint,
+    _In_ const XhciDevice_t*   device,
+    _In_ const USBAddress_t*   address)
 {
-    return left->HubAddress == right->HubAddress &&
-            left->PortAddress == right->PortAddress &&
-            left->EndpointAddress == right->EndpointAddress;
-}
-
-// Whether the endpoint belongs to a device whose detach was given up. The
-// lookups by address skip such an endpoint: its device keeps it until the
-// controller is torn down, while a new device may use the same address.
-static bool
-__EndpointDetachFailed(
-    _In_ XhciEndpoint_t* endpoint)
-{
-    return endpoint->Device != NULL && endpoint->Device->State == XHCI_DEVICE_DETACH_FAILED;
+    if (device != NULL || endpoint->Device != NULL) {
+        return endpoint->Device == device;
+    }
+    return endpoint->Address.HubAddress == address->HubAddress &&
+           endpoint->Address.PortAddress == address->PortAddress;
 }
 
 static uint8_t
@@ -43,20 +39,23 @@ XhciEndpointGet(
     _In_ XhciController_t* controller,
     _In_ USBAddress_t*     address)
 {
+    XhciDevice_t*   device = XhciDeviceGet(controller, address);
     XhciEndpoint_t* first = NULL;
-    USBAddress_t    number = *address;
+    uint8_t         number = address->EndpointAddress & 0x0F;
     uint8_t         inIndex;
+
+    if (device == NULL) {
+        return NULL;
+    }
 
     // A reset request may carry the direction bit (0x80, USB_ENDPOINT_ADDRESS_IN)
     // of the endpoint address. Then only the endpoint of that direction
     // matches: IN n has Device Context Index 2n + 1, OUT n has 2n.
-    number.EndpointAddress = address->EndpointAddress & 0x0F;
     if (address->EndpointAddress & 0x80) {
-        inIndex = (uint8_t)(number.EndpointAddress * 2 + 1);
+        inIndex = (uint8_t)(number * 2 + 1);
         foreach(node, &controller->XhciEndpoints) {
             XhciEndpoint_t* endpoint = node->value;
-            if (__AddressEqual(&endpoint->Address, &number) && endpoint->DeviceContextIndex == inIndex &&
-                !__EndpointDetachFailed(endpoint)) {
+            if (endpoint->Device == device && endpoint->DeviceContextIndex == inIndex) {
                 return endpoint;
             }
         }
@@ -68,7 +67,7 @@ XhciEndpointGet(
     // match is taken first.
     foreach(node, &controller->XhciEndpoints) {
         XhciEndpoint_t* endpoint = node->value;
-        if (!__AddressEqual(&endpoint->Address, &number) || __EndpointDetachFailed(endpoint)) {
+        if (endpoint->Device != device || endpoint->Address.EndpointAddress != number) {
             continue;
         }
 
@@ -88,14 +87,16 @@ XhciEndpointGetForTransfer(
     _In_ XhciController_t*     controller,
     _In_ UsbManagerTransfer_t* transfer)
 {
-    uint8_t dci = __EndpointToDeviceContextIndex(transfer);
+    XhciDevice_t* device = XhciDeviceGet(controller, &transfer->Address);
+    uint8_t       dci = __EndpointToDeviceContextIndex(transfer);
 
     // The Device Context Index carries the direction, so OUT 0x01 and IN 0x81
-    // of one device get endpoints of their own (DCI 2 and 3).
+    // of one device get endpoints of their own (DCI 2 and 3). The address
+    // stored in an endpoint is no key for its device: endpoint 0 is used at
+    // address 0 first and at the device's own address later.
     foreach(node, &controller->XhciEndpoints) {
         XhciEndpoint_t* endpoint = node->value;
-        if (__AddressEqual(&endpoint->Address, &transfer->Address) && endpoint->DeviceContextIndex == dci &&
-            !__EndpointDetachFailed(endpoint)) {
+        if (endpoint->DeviceContextIndex == dci && __IsEndpointOf(endpoint, device, &transfer->Address)) {
             return endpoint;
         }
     }

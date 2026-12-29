@@ -12,7 +12,10 @@ add_library(graphics-v3d-hardware STATIC
     variant.c
 )
 target_include_directories(graphics-v3d-hardware PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(graphics-v3d-hardware PUBLIC graphics-v3d graphics-shm)
+target_link_libraries(graphics-v3d-hardware PUBLIC graphics-v3d ddk-graphics-shm)
 if(VALI_BUILD)
-    target_link_libraries(graphics-v3d-hardware PUBLIC libddk)
+    target_link_libraries(graphics-v3d-hardware PUBLIC ddk-system)
+    target_include_directories(graphics-v3d-hardware PRIVATE
+        ${CMAKE_SOURCE_DIR}/librt/libc/include
+    )
 endif()

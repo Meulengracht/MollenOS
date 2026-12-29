@@ -19,4 +19,9 @@ target_include_directories(bcm-display-hardware PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
-target_link_libraries(bcm-display-hardware PUBLIC display-common edid)
+target_link_libraries(bcm-display-hardware PUBLIC ddk-display ddk-edid)
+if (VALI_BUILD)
+    target_include_directories(bcm-display-hardware PRIVATE
+        ${CMAKE_SOURCE_DIR}/librt/libc/include
+    )
+endif ()

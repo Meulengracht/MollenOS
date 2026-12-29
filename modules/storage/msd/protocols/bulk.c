@@ -46,6 +46,8 @@ struct __RecoveryFailure {
     unsigned int Code;
 };
 
+// Sends the bulk-only reset request. OS_ECANCELLED means that the device is gone: a
+// detach cancels the request, or the disk is being removed.
 static oserr_t
 __ResetBulk(
         _In_  MSDDevice_t*              device,
@@ -57,6 +59,9 @@ __ResetBulk(
     // Reset is 
     // 0x21 | 0xFF | wIndex - Interface
     while (code == USBTRANSFERCODE_NAK && tries < __BULK_RESET_TRIES) {
+        if (MsdDeviceIsGone(device)) {
+            return OS_ECANCELLED;
+        }
         code = UsbExecutePacket(
                 &device->Device->DeviceContext,
                 USBPACKET_DIRECTION_CLASS | USBPACKET_DIRECTION_INTERFACE,
@@ -70,6 +75,9 @@ __ResetBulk(
     }
 
     TRACE("__ResetBulk: done after %i iterations", tries);
+    if (code == USBTRANSFERCODE_CANCELLED || MsdDeviceIsGone(device)) {
+        return OS_ECANCELLED;
+    }
     if (code != USBTRANSFERCODE_SUCCESS) {
         failureOut->Request = "the bulk-only reset request";
         failureOut->Code = code;
@@ -80,7 +88,8 @@ __ResetBulk(
 
 // Clears the halt of a bulk endpoint on the device (CLEAR_FEATURE), which
 // also sets the device's data toggle back to DATA0, then resets the
-// controller's side of the endpoint the same way.
+// controller's side of the endpoint the same way. OS_ECANCELLED means that the device
+// is gone. The controller driver does not know the device (OS_ENOENT) after a detach.
 static oserr_t
 __ClearAndResetEndpoint(
         _In_  MSDDevice_t*               device,
@@ -91,12 +100,19 @@ __ClearAndResetEndpoint(
     enum USBTransferCode status;
     oserr_t              oserr;
 
+    if (MsdDeviceIsGone(device)) {
+        return OS_ECANCELLED;
+    }
+
     status = UsbClearFeature(
             &device->Device->DeviceContext,
             USBPACKET_DIRECTION_ENDPOINT,
             USB_ENDPOINT_ADDRESS(endpoint->Address),
             USB_FEATURE_HALT
     );
+    if (status == USBTRANSFERCODE_CANCELLED || MsdDeviceIsGone(device)) {
+        return OS_ECANCELLED;
+    }
     if (status != USBTRANSFERCODE_SUCCESS) {
         failureOut->Request = in ? "CLEAR_FEATURE(ENDPOINT_HALT) on bulk-in" :
                                    "CLEAR_FEATURE(ENDPOINT_HALT) on bulk-out";
@@ -110,6 +126,9 @@ __ClearAndResetEndpoint(
         &device->Device->DeviceContext,
         (uint8_t)(endpoint->Address & (USB_ENDPOINT_ADDRESS_IN | 0x0F))
     );
+    if (oserr == OS_ENOENT || MsdDeviceIsGone(device)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
         failureOut->Request = in ? "the controller's reset of bulk-in" : "the controller's reset of bulk-out";
         failureOut->Code = oserr;
@@ -120,6 +139,8 @@ __ClearAndResetEndpoint(
 // Runs the parts of the bulk-only reset recovery that resetType selects.
 // Nothing is logged here: on failure, failureOut names the request that
 // failed, and the caller logs it with the stage that needed the recovery.
+// OS_ECANCELLED means that the device is gone. failureOut is not set then, and the
+// caller logs nothing.
 static oserr_t
 __ResetRecovery(
         _In_  MSDDevice_t*              device,
@@ -155,6 +176,7 @@ __ResetRecovery(
 // names the device, the command, the stage ("command stage", "data stage" or
 // "status stage") and the result of the transfer, and the request of the
 // reset recovery that failed afterwards, if any (recoveryFailure may be NULL).
+// Nothing is logged for OS_ECANCELLED or for a disk that is gone.
 static void
 __LogStageFailure(
     _In_ MSDDevice_t*                    device,
@@ -167,6 +189,11 @@ __LogStageFailure(
             MSDCommandName(device->CommandBlock->CommandBytes[0]) : "command";
     char        result[256];
 
+    if (oserr == OS_ECANCELLED || MsdDeviceIsGone(device)) {
+        TRACE("MSD device %u: %s %s ended, the device is gone", device->Descriptor.DeviceID, command, stage);
+        return;
+    }
+
     MSDTransferDescribe(device, oserr, transferCode, &result[0], sizeof(result));
     if (recoveryFailure != NULL) {
         ERROR("MSD device %u: %s %s: %s, then %s failed (code %u)",
@@ -175,6 +202,28 @@ __LogStageFailure(
     } else {
         ERROR("MSD device %u: %s %s: %s", device->Descriptor.DeviceID, command, stage, &result[0]);
     }
+}
+
+// Runs the full reset recovery for a stage that failed, and logs the one error line of
+// the stage. Returns oserr, the result of the stage. When the device turns out to be
+// gone, OS_ECANCELLED is returned and nothing is logged.
+static oserr_t
+__RecoverStage(
+    _In_ MSDDevice_t*         device,
+    _In_ const char*          stage,
+    _In_ oserr_t              oserr,
+    _In_ enum USBTransferCode transferCode)
+{
+    struct __RecoveryFailure failure;
+    oserr_t                  recovery;
+
+    TRACE("__RecoverStage: performing a recovery-reset on the device");
+    recovery = __ResetRecovery(device, BULK_RESET_ALL, &failure);
+    if (recovery == OS_ECANCELLED) {
+        return OS_ECANCELLED;
+    }
+    __LogStageFailure(device, stage, oserr, transferCode, recovery != OS_EOK ? &failure : NULL);
+    return oserr;
 }
 
 static void
@@ -434,7 +483,8 @@ __ConstructSCSICommand(
 
 // Checks the bulk endpoints, resets the bulk-only interface and resets the
 // controller's side of both bulk endpoints, so both sides start the data
-// toggles at DATA0. Each failure is logged once.
+// toggles at DATA0. Each failure is logged once. A disk that leaves is not touched
+// again, and OS_ECANCELLED is returned without a log line.
 static oserr_t
 __Initialize(
         _In_ MSDDevice_t* device)
@@ -449,6 +499,9 @@ __Initialize(
     }
 
     oserr = __ResetBulk(device, &failure);
+    if (oserr == OS_ECANCELLED || MsdDeviceIsLeaving(device)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
         ERROR("MSD device %u: %s failed (transfer code %u)", device->Device->Base.Id, failure.Request, failure.Code);
         return oserr;
@@ -459,6 +512,9 @@ __Initialize(
         &device->Device->DeviceContext,
         (uint8_t)(device->In->Address & (USB_ENDPOINT_ADDRESS_IN | 0x0F))
     );
+    if (oserr == OS_ENOENT || MsdDeviceIsLeaving(device)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
         ERROR("MSD device %u: the controller's reset of bulk-in failed: %u", device->Device->Base.Id, oserr);
         return oserr;
@@ -468,6 +524,9 @@ __Initialize(
         &device->Device->DeviceContext,
         (uint8_t)(device->Out->Address & (USB_ENDPOINT_ADDRESS_IN | 0x0F))
     );
+    if (oserr == OS_ENOENT || MsdDeviceIsLeaving(device)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
         ERROR("MSD device %u: the controller's reset of bulk-out failed: %u", device->Device->Base.Id, oserr);
     }
@@ -545,12 +604,10 @@ __SendCommand(
         _In_  size_t                dataLength,
         _Out_ enum USBTransferCode* transferCodeOut)
 {
-    struct __RecoveryFailure  failure;
-    struct __RecoveryFailure* recoveryFailure = NULL;
-    enum USBTransferCode      transferCode;
-    USBTransfer_t             CommandStage;
-    size_t                    bytesTransferred;
-    oserr_t                   oserr;
+    enum USBTransferCode transferCode;
+    USBTransfer_t        CommandStage;
+    size_t               bytesTransferred;
+    oserr_t              oserr;
 
     TRACE("__SendCommand(Command %u, Start %u, Length %u)",
           scsiCommand, LODWORD(sectorStart), dataLength);
@@ -586,12 +643,10 @@ __SendCommand(
         // A device that stalls the command block needs the full reset
         // recovery before it takes another command.
         if (oserr == OS_EOK && transferCode == USBTRANSFERCODE_STALL) {
-            TRACE("__SendCommand: performing a recovery-reset on the device");
-            if (__ResetRecovery(device, BULK_RESET_ALL, &failure) != OS_EOK) {
-                recoveryFailure = &failure;
-            }
+            oserr = __RecoverStage(device, "command stage", oserr, transferCode);
+        } else {
+            __LogStageFailure(device, "command stage", oserr, transferCode, NULL);
         }
-        __LogStageFailure(device, "command stage", oserr, transferCode, recoveryFailure);
 
         // The controller did not give the command block back after the
         // cancel and may still read it. It is kept out of the pool for good,
@@ -613,11 +668,10 @@ __ReadData(
         _Out_ enum USBTransferCode* transferCodeOut,
         _Out_ size_t*               bytesRead)
 {
-    struct __RecoveryFailure  failure;
-    struct __RecoveryFailure* recoveryFailure = NULL;
-    enum USBTransferCode      transferCode;
-    USBTransfer_t             dataStage;
-    oserr_t                   oserr;
+    struct __RecoveryFailure failure;
+    enum USBTransferCode     transferCode;
+    USBTransfer_t            dataStage;
+    oserr_t                  oserr;
     TRACE("__ReadData(length=%u)", dataLength);
 
     UsbTransferInitialize(
@@ -646,17 +700,16 @@ __ReadData(
     if (oserr == OS_EOK && transferCode == USBTRANSFERCODE_STALL) {
         TRACE("__ReadData: data stage stalled, clearing bulk-in");
         oserr = __ResetRecovery(device, BULK_RESET_IN, &failure);
-        if (oserr != OS_EOK) {
+        if (oserr != OS_EOK && oserr != OS_ECANCELLED) {
             __LogStageFailure(device, "data stage", OS_EOK, transferCode, &failure);
         }
-    } else if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
-        // Fatal error. A transfer that ran out of time ends the start, and
-        // the device is not used again, so no recovery is tried for it.
-        if (oserr != OS_ETIMEOUT && oserr != OS_EINPROGRESS &&
-            __ResetRecovery(device, BULK_RESET_ALL, &failure) != OS_EOK) {
-            recoveryFailure = &failure;
-        }
-        __LogStageFailure(device, "data stage", oserr, transferCode, recoveryFailure);
+    } else if (oserr == OS_ETIMEOUT || oserr == OS_EINPROGRESS) {
+        // A transfer that ran out of time ends the command. During the start the device
+        // is not used again. After it, __EndCommand does the recovery.
+        __LogStageFailure(device, "data stage", oserr, transferCode, NULL);
+    } else if (oserr != OS_ECANCELLED && (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS)) {
+        // Fatal error
+        oserr = __RecoverStage(device, "data stage", oserr, transferCode);
     }
     *transferCodeOut = transferCode;
     return oserr;
@@ -671,11 +724,10 @@ __WriteData(
         _Out_ enum USBTransferCode* transferCodeOut,
         _Out_ size_t*               bytesWrittenOut)
 {
-    struct __RecoveryFailure  failure;
-    struct __RecoveryFailure* recoveryFailure = NULL;
-    enum USBTransferCode      transferCode;
-    USBTransfer_t             DataStage;
-    oserr_t                   oserr;
+    struct __RecoveryFailure failure;
+    enum USBTransferCode     transferCode;
+    USBTransfer_t            DataStage;
+    oserr_t                  oserr;
     TRACE("__WriteData(length=%u)", dataLength);
 
     // Perform the data-stage
@@ -709,14 +761,11 @@ __WriteData(
     if (transferCode == USBTRANSFERCODE_STALL) {
         TRACE("__WriteData: data stage stalled, clearing bulk-out");
         oserr = __ResetRecovery(device, BULK_RESET_OUT, &failure);
-        if (oserr != OS_EOK) {
+        if (oserr != OS_EOK && oserr != OS_ECANCELLED) {
             __LogStageFailure(device, "data stage", OS_EOK, transferCode, &failure);
         }
     } else if (transferCode != USBTRANSFERCODE_SUCCESS) {
-        if (__ResetRecovery(device, BULK_RESET_ALL, &failure) != OS_EOK) {
-            recoveryFailure = &failure;
-        }
-        __LogStageFailure(device, "data stage", oserr, transferCode, recoveryFailure);
+        oserr = __RecoverStage(device, "data stage", oserr, transferCode);
     }
     *transferCodeOut = transferCode;
     return oserr;
@@ -758,11 +807,10 @@ __GetStatus(
         _In_  MSDDevice_t*          device,
         _Out_ enum USBTransferCode* transferCodeOut)
 {
-    struct __RecoveryFailure  failure;
-    struct __RecoveryFailure* recoveryFailure = NULL;
-    enum USBTransferCode      transferCode;
-    size_t                    bytesTransferred = 0;
-    oserr_t                   oserr;
+    struct __RecoveryFailure failure;
+    enum USBTransferCode     transferCode;
+    size_t                   bytesTransferred = 0;
+    oserr_t                  oserr;
     TRACE("__GetStatus()");
 
     oserr = __ReceiveStatus(device, &transferCode, &bytesTransferred);
@@ -774,7 +822,9 @@ __GetStatus(
     if (oserr == OS_EOK && transferCode == USBTRANSFERCODE_STALL) {
         oserr = __ResetRecovery(device, BULK_RESET_IN, &failure);
         if (oserr != OS_EOK) {
-            __LogStageFailure(device, "status stage", OS_EOK, transferCode, &failure);
+            if (oserr != OS_ECANCELLED) {
+                __LogStageFailure(device, "status stage", OS_EOK, transferCode, &failure);
+            }
             *transferCodeOut = transferCode;
             return oserr;
         }
@@ -785,11 +835,11 @@ __GetStatus(
     if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
         // A device that stalls the status block twice needs the full reset
         // recovery before it takes another command.
-        if (oserr == OS_EOK && transferCode == USBTRANSFERCODE_STALL &&
-            __ResetRecovery(device, BULK_RESET_ALL, &failure) != OS_EOK) {
-            recoveryFailure = &failure;
+        if (oserr == OS_EOK && transferCode == USBTRANSFERCODE_STALL) {
+            oserr = __RecoverStage(device, "status stage", oserr, transferCode);
+        } else {
+            __LogStageFailure(device, "status stage", oserr, transferCode, NULL);
         }
-        __LogStageFailure(device, "status stage", oserr, transferCode, recoveryFailure);
 
         // The controller did not give the status block back after the
         // cancel and may still write it. It is kept out of the pool for good,
@@ -808,10 +858,27 @@ __GetStatus(
     return oserr;
 }
 
+static oserr_t
+__Recover(
+        _In_  MSDDevice_t* device,
+        _Out_ const char** failedRequestOut)
+{
+    struct __RecoveryFailure failure;
+    oserr_t                  oserr;
+
+    oserr = __ResetRecovery(device, BULK_RESET_ALL, &failure);
+    if (oserr != OS_EOK && oserr != OS_ECANCELLED) {
+        TRACE("__Recover: %s failed (code %u)", failure.Request, failure.Code);
+        *failedRequestOut = failure.Request;
+    }
+    return oserr;
+}
+
 MSDOperations_t BulkOperations = {
         __Initialize,
         __SendCommand,
         __ReadData,
         __WriteData,
-        __GetStatus
+        __GetStatus,
+        __Recover
 };

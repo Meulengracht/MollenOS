@@ -1,6 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "private.h"
-#include <graphics/protocol_v3d.h>
+#include <ddk/graphics/protocol_v3d.h>
 #include <graphics/v3d_protocol.h>
 #include <string.h>
 

@@ -24,6 +24,16 @@
 
 #include "manager.h"
 
+// The bytes of a sys_usb_get_controller answer besides the controller record: the
+// message header, and the length that gracht writes before an array of bytes.
+#define __CONTROLLER_ANSWER_OVERHEAD (GRACHT_MESSAGE_HEADER_SIZE + sizeof(uint32_t))
+
+// The process that asks receives at most GRACHT_DEFAULT_MESSAGE_SIZE bytes, as
+// libc creates its client with the default size (librt/libc/os/init.c). The send
+// buffers of usbd are 512 bytes larger, so the receiver sets the limit.
+_Static_assert(sizeof(USBControllerDevice_t) <= GRACHT_DEFAULT_MESSAGE_SIZE - __CONTROLLER_ANSWER_OVERHEAD,
+    "USBControllerDevice_t must fit in one message, USB_MAX_PORTS is too large");
+
 enum __TopologyOperation {
     TOPOLOGY_REGISTER_CONTROLLER,
     TOPOLOGY_UNREGISTER_CONTROLLER,

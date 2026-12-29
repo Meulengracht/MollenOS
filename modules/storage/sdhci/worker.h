@@ -43,7 +43,7 @@
 #include <os/osdefs.h>
 #include <os/usched/cond.h>
 #include <os/usched/mutex.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "types.h"
 
 // Wake time that means "only when woken": no request deadline and no work.

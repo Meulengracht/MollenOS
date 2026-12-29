@@ -124,9 +124,32 @@ PS2SendCommand(
 {
     // Wait for flag to clear, then write data
     if (WaitForPs2StatusFlagsClear(PS2_STATUS_INPUT_FULL) != OS_EOK) {
-        ERROR(" > input buffer full flags never cleared");
+        ERROR("PS2: controller command 0x%x is sent although the last byte was not taken", Command);
     }
     DeviceIoWrite(Ps2Controller->Command, PS2_REGISTER_COMMAND, Command, 1);
+}
+
+oserr_t
+PS2WriteConfiguration(
+    _In_ uint8_t configuration)
+{
+    PS2SendCommand(PS2_SET_CONFIGURATION);
+    if (PS2WriteData(configuration) != OS_EOK) {
+        return OS_EUNKNOWN;
+    }
+    Ps2Controller->Configuration = configuration;
+    return OS_EOK;
+}
+
+oserr_t
+PS2EnablePortInterrupt(
+    _In_ int portIndex)
+{
+    uint8_t interrupt = portIndex == 0 ? PS2_CONFIG_PORT1_IRQ : PS2_CONFIG_PORT2_IRQ;
+
+    // The configuration is not read here. Its answer would come through the same
+    // buffer as the keys, and the handler of the other port could take it.
+    return PS2WriteConfiguration(Ps2Controller->Configuration | interrupt);
 }
 
 oserr_t
@@ -146,21 +169,31 @@ PS2SetScanning(
     return OS_EOK;
 }
 
-oserr_t
-PS2SelfTest(void)
+// Runs the self test of the controller. Only a controller that does not answer
+// is given up. A wrong answer is logged and the setup goes on, as the keyboard may
+// work anyway. Linux does the same on x86 (i8042_controller_selftest).
+static oserr_t
+__RunSelfTest(void)
 {
-    uint8_t Temp = 0;
-    int     i    = 0;
+    uint8_t response = 0;
+    int     i;
 
     // Iterate through 5 tries
-    for (; i < 5; i++) {
+    for (i = 0; i < 5; i++) {
         PS2SendCommand(PS2_SELFTEST);
-        Temp = PS2ReadData(0);
-        if (Temp == PS2_SELFTEST_OK) {
-            break;
+        response = PS2ReadData(0);
+        if (response == PS2_SELFTEST_OK) {
+            return OS_EOK;
         }
     }
-    return (i == 5) ? OS_EUNKNOWN : OS_EOK;
+
+    if (response == PS2_FAILED_COMMAND) {
+        ERROR("PS2: the controller does not answer its self test (0x%x)", PS2_SELFTEST);
+        return OS_ETIMEOUT;
+    }
+    WARNING("PS2: the controller self test (0x%x) got 0x%x instead of 0x%x, going on",
+        PS2_SELFTEST, response, PS2_SELFTEST_OK);
+    return OS_EOK;
 }
 
 // Sets up the interrupt of a port for the line of its ACPI device: source 0
@@ -250,21 +283,29 @@ __InitializeController(void)
     // Get Controller Configuration
     PS2SendCommand(PS2_GET_CONFIGURATION);
     temp = PS2ReadData(0);
+    if (temp == PS2_FAILED_COMMAND) {
+        WARNING("PS2: reading the configuration (0x%x) got 0x%x", PS2_GET_CONFIGURATION, temp);
+    }
 
     // Discover port status - initially both ports should be enabled
     // we will detect this later on
     Ps2Controller->Ports[0].State = PortStateEnabled;
     Ps2Controller->Ports[1].State = PortStateEnabled;
 
-    // Clear all irqs and translations
+    // Clear all irqs and translations. The interrupt of a port is turned on once
+    // its handler has the line (PS2PortRegisterInterrupt).
     temp &= ~(PS2_CONFIG_PORT1_IRQ | PS2_CONFIG_PORT2_IRQ | PS2_CONFIG_TRANSLATION);
 
     // Write back the configuration
-    PS2SendCommand(PS2_SET_CONFIGURATION);
-    oserr = PS2WriteData(temp);
+    oserr = PS2WriteConfiguration(temp);
+    if (oserr != OS_EOK) {
+        ERROR("PS2: the controller does not take its configuration 0x%x, giving up", temp);
+        return OS_EUNKNOWN;
+    }
 
     // Perform Self Test
-    if (oserr != OS_EOK || PS2SelfTest() != OS_EOK) {
+    oserr = __RunSelfTest();
+    if (oserr != OS_EOK) {
         ERROR(" > failed to initialize ps2 controller, giving up");
         return OS_EUNKNOWN;
     }
@@ -274,7 +315,10 @@ __InitializeController(void)
         Ps2Controller->Ports[i].Index   = i;
         oserr = PS2PortInitialize(&Ps2Controller->Ports[i]);
         if (oserr != OS_EOK) {
-            WARNING(" > port %i is in disabled state", i);
+            // A port without a device has logged that already.
+            if (oserr != OS_ENOENT) {
+                WARNING(" > port %i is in disabled state", i);
+            }
             Ps2Controller->Ports[i].State = PortStateDisabled;
         }
     }
@@ -498,7 +542,7 @@ __RegisterDevice(
     if (Ps2Controller->Source == PS2ControllerNotFound) {
         oserr = PS2Initialize(device);
         if (oserr != OS_EOK) {
-            ERROR(" > failed to initalize ps2 driver");
+            ERROR(" > failed to initialize ps2 driver: %u", oserr);
         }
         return;
     }
@@ -519,17 +563,17 @@ __RegisterDevice(
     if (port->Signature == 0xAB41 || port->Signature == 0xABC1) { // MF2 Keyboard Translation
         oserr = PS2KeyboardInitialize(Ps2Controller, port->Index, 1);
         if (oserr != OS_EOK) {
-            ERROR(" > failed to initalize ps2-keyboard");
+            ERROR(" > failed to initialize ps2-keyboard on port %i: %u", port->Index, oserr);
         }
     } else if (port->Signature == 0xAB83) { // MF2 Keyboard
         oserr = PS2KeyboardInitialize(Ps2Controller, port->Index, 0);
         if (oserr != OS_EOK) {
-            ERROR(" > failed to initalize ps2-keyboard");
+            ERROR(" > failed to initialize ps2-keyboard on port %i: %u", port->Index, oserr);
         }
     } else if (port->Signature != 0xFFFFFFFF) {
         oserr = PS2MouseInitialize(Ps2Controller, port->Index);
         if (oserr != OS_EOK) {
-            ERROR(" > failed to initalize ps2-mouse");
+            ERROR(" > failed to initialize ps2-mouse on port %i: %u", port->Index, oserr);
         }
     } else {
         WARNING("OnRegister unknown ps2 device");

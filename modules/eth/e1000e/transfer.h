@@ -23,7 +23,7 @@
 #ifndef __E1000E_TRANSFER_H__
 #define __E1000E_TRANSFER_H__
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 // Shortest frame that the card can pad to the minimum size by itself (Linux
 // names the same limit in e1000_xmit_frame).

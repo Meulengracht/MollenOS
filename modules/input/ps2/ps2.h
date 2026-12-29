@@ -194,7 +194,8 @@ typedef enum PS2ControllerSource {
  * until unload. DataSpace and CommandSpace are copies of its two I/O spaces,
  * which Data and Command point to once they are acquired. AuxDevice is the
  * ACPI mouse device, UUID_INVALID until it arrives. It may arrive before or
- * after the keyboard device.
+ * after the keyboard device. Configuration is the last configuration byte that
+ * the controller took (PS2WriteConfiguration).
  */
 typedef struct PS2Controller {
     PS2ControllerSource_t Source;
@@ -204,14 +205,21 @@ typedef struct PS2Controller {
     DeviceIo_t            CommandSpace;
     DeviceIo_t*           Command;
     DeviceIo_t*           Data;
+    uint8_t               Configuration;
     PS2Port_t             Ports[PS2_MAXPORTS];
 } PS2Controller_t;
 
-/* PS2PortInitialize
- * Initializes the given port and tries to identify the device on the port.
+/**
+ * @brief Initializes the given port and tries to identify the device on the port.
  * The port's interrupt is set up for the legacy ISA line. The caller
  * registers the device it found (PS2RegisterDevice) once the line of the
- * port is known. */
+ * port is known.
+ *
+ * @param port The port, with its Index set.
+ * @return OS_EOK when a device was found, and its State is PortStateConnected.
+ *         OS_ENOENT when the port is empty or does not exist, which is normal for
+ *         the second port. OS_EUNKNOWN when the port could not be set up.
+ */
 __EXTERN oserr_t
 PS2PortInitialize(
     _In_ PS2Port_t* port);
@@ -270,6 +278,27 @@ PS2WriteData(
 __EXTERN void
 PS2SendCommand(
     _In_ uint8_t Command);
+
+/**
+ * @brief Writes the configuration byte of the controller and remembers it.
+ *
+ * @param configuration PS2_CONFIG_ flags.
+ * @return OS_EOK, or OS_EUNKNOWN when the controller does not take the byte.
+ */
+__EXTERN oserr_t
+PS2WriteConfiguration(
+    _In_ uint8_t configuration);
+
+/**
+ * @brief Has the controller raise the interrupt of a port for each byte of its
+ * device. Call this once the handler of the port is installed.
+ *
+ * @param portIndex 0 or 1.
+ * @return OS_EOK, or OS_EUNKNOWN when the controller does not take its configuration.
+ */
+__EXTERN oserr_t
+PS2EnablePortInterrupt(
+    _In_ int portIndex);
 
 /* PS2MouseInitialize 
  * Initializes an instance of an ps2-mouse on the given PS2-Controller port */

@@ -20,6 +20,7 @@
 //#define __TRACE
 
 #include <assert.h>
+#include <arch/cpu.h>
 #include <os/types/capabilities.h>
 #include <os/types/interrupt_controller.h>
 #include <os/types/interrupt_group.h>
@@ -39,7 +40,6 @@
 #include <os/types/power.h>
 
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <debug.h>
 #include <handles/set.h>
 #include <ipc_context.h>
@@ -90,6 +90,7 @@ extern oserr_t ScFirmwareTableRead(const OSFirmwareTableKey_t* key, void* buffer
 extern oserr_t ScFirmwareTableMap(const OSFirmwareTableKey_t* key, const void** mappingOut, size_t* lengthOut);
 extern oserr_t ScFirmwareMemoryMap(const OSFirmwareMemoryRequest_t* request, OSFirmwareMemoryMapping_t* mappingOut);
 extern oserr_t ScFirmwareMemoryUnmap(void* address, size_t length);
+extern oserr_t ScFirmwareMemoryQuery(const OSFirmwareMemoryRange_t* range, OSFirmwareMemoryEntry_t* entryOut);
 extern oserr_t ScFirmwareDmaQuery(const OSFirmwareDmaQuery_t* query, OSFirmwareDmaRoute_t* routeOut);
 extern oserr_t ScFirmwareSleepValuesSet(uint32_t sleepState, uint8_t sleepTypeA, uint8_t sleepTypeB);
 
@@ -113,7 +114,7 @@ extern oserr_t ScInterruptBusStatus(uuid_t, uuid_t, uuid_t);
 extern oserr_t ScInterruptBusClose(uuid_t, uuid_t, uuid_t);
 
 extern oserr_t ScInterruptGetMessage(uuid_t, uint32_t, DeviceInterruptMessage_t*);
-extern oserr_t ScInterruptLineSourceResolve(const InterruptLineSourceIdentity_t*, uuid_t*);
+extern oserr_t ScInterruptLineSourceResolve(const InterruptLineSourceIdentity_t*, uuid_t*, unsigned int*);
 extern oserr_t ScInterruptMessageControllerResolve(const InterruptMessageControllerIdentity_t*, uuid_t*);
 extern oserr_t ScGetProcessBaseAddress(uintptr_t* baseAddress);
 
@@ -219,7 +220,7 @@ extern oserr_t ScAsyncQueueCancel(uuid_t, OSAsyncContext_t*);
 extern oserr_t ScSystemPower(enum OSSystemPowerKind);
 
 // BEGIN GENERATED SYSCALL COUNT - tools/generate_syscalls.py
-#define SYSTEM_CALL_COUNT 115
+#define SYSTEM_CALL_COUNT 116
 // END GENERATED SYSCALL COUNT
 
 typedef size_t(*SystemCallHandlerFn)(void*,void*,void*,void*,void*);
@@ -348,6 +349,7 @@ static struct SystemCallDescriptor {
     DefineSyscall(112, ScFirmwareDmaQuery),
     DefineSyscall(113, ScFirmwareSleepValuesSet),
     DefineSyscall(114, ScDmaCreateStorage),
+    DefineSyscall(115, ScFirmwareMemoryQuery),
 // END GENERATED SYSCALL TABLE
 };
 
@@ -384,7 +386,7 @@ SyscallHandle(
     // the main thread and then die peacefully. We also intentionally do not retrieve
     // the current thread before this point as we may be a different thread at exit
     // than we were on entry.
-    thread = ThreadCurrentForCore(ArchGetProcessorCoreId());
+    thread = ThreadCurrentForCore(ArchProcessorCoreId());
     if (ThreadFlags(thread) & THREADING_FORKED) {
         asyncContext = ThreadSyscallContext(thread);
         notificationHandle = asyncContext->NotificationHandle;
@@ -404,7 +406,14 @@ SyscallHandle(
     CONTEXT_SC_RET0(context) = returnValue;
 
     // Before returning to userspace code, queue up any signals that might
-    // have been queued up for us.
-    SignalProcessQueued(thread, context);
+    // have been queued up for us. A program can expect that its handler has run
+    // when an interrupted call returns, so a signal must not stay behind because
+    // another thread holds the mapping lock. Let other threads run and try again.
+    // The thread holds nothing of the kernel here, so it may also end in between.
+    // A wait for the lock would be no better, as a pending signal breaks every wait.
+    while (SignalProcessQueued(thread, context) == OS_EBUSY) {
+        ArchThreadYield();
+        ThreadExitIfRequested();
+    }
     return context;
 }

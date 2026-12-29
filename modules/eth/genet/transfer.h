@@ -23,7 +23,7 @@
 #ifndef __GENET_TRANSFER_H__
 #define __GENET_TRANSFER_H__
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 // A transmit that makes no progress for this long, while the link is up, faults the session.
 #define GENET_TX_STALL_TIMEOUT_MS 5000U

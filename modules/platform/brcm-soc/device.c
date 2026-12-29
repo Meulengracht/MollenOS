@@ -43,7 +43,7 @@
  * Compute Module 5 run failed that way.
  */
 
-#include <controller-module.h>
+#include <ddk/platform/controller-module.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>

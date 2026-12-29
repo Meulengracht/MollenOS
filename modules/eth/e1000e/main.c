@@ -31,7 +31,7 @@
 #include <os/usched/job.h>
 #include <stdlib.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "e1000e.h"
 
 // Time between teardown attempts while the module unloads. Unloading must not

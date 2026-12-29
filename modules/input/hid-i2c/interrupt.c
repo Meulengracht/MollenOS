@@ -60,7 +60,9 @@ I2CHidFastInterrupt(
 
     // The handler can't tell whether the device raised the line, as that
     // needs an I2C read. The driver refuses a line that the bus shares, so
-    // no other handler waits behind this answer.
+    // no other handler waits behind this answer. A level line stays masked
+    // after it until the worker has read the device. That also holds after a
+    // failed signal, as an unmasked line would fire without end.
     return IRQSTATUS_HANDLED;
 }
 
@@ -160,6 +162,7 @@ I2CHidInterruptSetup(
 
     atomic_init(&interrupt->Shared.Interrupts, 0);
     atomic_init(&interrupt->Shared.Failures, 0);
+    interrupt->Hold = I2C_HID_HOLD_NONE;
     interrupt->SignalFailures = 0;
     interrupt->EventLog = I2C_HID_EVENT_NOT_LOGGED;
 
@@ -174,6 +177,12 @@ I2CHidInterruptSetup(
         ERROR("HID %u: %s: setting up interrupt line %u failed: selecting it failed (%u)",
               device, name, index, status);
         return status;
+    }
+
+    // The kernel takes only level lines as one-shot lines. The line must not
+    // be shared, as it stays masked for as long as a read of the device takes.
+    if (interrupt->Trigger == I2C_HID_LINE_LEVEL) {
+        interrupt->Source.Flags = INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE;
     }
 
     // The bus reserves the line with the trigger it chose. For a routed
@@ -221,6 +230,13 @@ I2CHidInterruptSetup(
     }
     interrupt->State = I2C_HID_INTERRUPT_ENABLED;
     return OS_EOK;
+}
+
+oserr_t
+I2CHidInterruptDone(
+    _In_ I2CHidInterrupt_t* interrupt)
+{
+    return DeviceInterruptAcknowledge(&interrupt->Source);
 }
 
 oserr_t
@@ -301,6 +317,7 @@ I2CHidInterruptTake(
 {
     unsigned int signal;
     unsigned int failures;
+    uint32_t     interrupts;
     int          raised = 0;
 
     // The counter is 0 or 1. A handler on another core can raise it just
@@ -334,5 +351,10 @@ I2CHidInterruptTake(
         }
         interrupt->SignalFailures += failures;
     }
-    return atomic_exchange(&interrupt->Shared.Interrupts, 0);
+
+    interrupts = atomic_exchange(&interrupt->Shared.Interrupts, 0);
+    if (interrupts != 0 && interrupt->Trigger == I2C_HID_LINE_LEVEL && interrupt->Hold == I2C_HID_HOLD_NONE) {
+        interrupt->Hold = I2C_HID_HOLD_ACTIVE;
+    }
+    return interrupts;
 }

@@ -19,6 +19,6 @@ add_module_target(designware-i2c "" ${GENERATED_SOURCES}
 )
 add_dependencies(designware-i2c contract_servers service_clients)
 target_include_directories(designware-i2c PRIVATE ${CMAKE_BINARY_DIR}/protocols)
-target_link_libraries(designware-i2c PRIVATE i2c-common)
+target_link_libraries(designware-i2c PRIVATE ddk-i2c)
 
 deploy_file_to_initrd(designware-i2c "modules" designware-i2c.yaml)

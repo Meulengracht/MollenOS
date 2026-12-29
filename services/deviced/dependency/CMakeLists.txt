@@ -35,7 +35,7 @@ target_link_libraries(deviced-dependency PRIVATE
     deviced-core
     deviced-firmware
     gracht
-    libddk
+    ddk-system
     libds
     libos-api
     c

@@ -17,7 +17,7 @@ target_link_libraries(deviced-acpi-bus PRIVATE
     deviced-core
     deviced-dependency
     deviced-acpi
-    libddk
+    ddk-system
     libos-api
     c
 )

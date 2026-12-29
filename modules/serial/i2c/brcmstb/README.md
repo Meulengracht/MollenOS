@@ -23,8 +23,14 @@ which deviced accepts for a device of a device tree since stage 1c part A of
 the design (mechanism H11). The boot log then has a line `works as a
 controller` for each DDC node, with its I2C node.
 
-No client uses the controllers yet, so no register of them is touched, and no
-board has run the driver.
+The Raspberry Pi 4 and the Compute Module 5 loaded the driver on 2026-12-23,
+and both logged the line for each of their two DDC nodes. Nothing asked for a
+transfer in those runs, so the driver touched no register.
+
+The display module is the first client (stage 1d of the design). At its start
+it reads the EDID of the monitor through `ddc0`, one transfer of two or three
+messages for each block (`modules/graphics/bcm-display/module/edid_read.c`).
+No board has run a transfer yet. `ddc1` has no client.
 
 ## Files
 

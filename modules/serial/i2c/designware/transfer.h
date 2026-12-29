@@ -22,7 +22,7 @@
 #ifndef __DESIGNWARE_I2C_TRANSFER_H__
 #define __DESIGNWARE_I2C_TRANSFER_H__
 
-#include <i2c-controller.h>
+#include <ddk/i2c/i2c-controller.h>
 #include <os/osdefs.h>
 
 /**

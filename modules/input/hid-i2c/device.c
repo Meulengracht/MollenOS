@@ -20,12 +20,11 @@
  * 1. Ask the bus for the connections (I4), and have deviced evaluate the
  *    device's HID over I2C _DSM for the HID descriptor register: the
  *    register, the I2C connection with the controller's driver, and the
- *    interrupt line: a GpioInt pin with a route, else an Interrupt
- *    descriptor. A device
- *    without a line is refused (I14), and so are a level line (I10, see
- *    interrupt.h), a line the bus shares, and an address the contract does
- *    not take. Nothing is asked of the device or the bus before these checks
- *    pass, so a refused device holds nothing.
+ *    interrupt line: an Interrupt descriptor, else a GpioInt pin with a
+ *    route. A device without a line is refused (I14), and so are a line the
+ *    bus shares and an address the contract does not take. Nothing is asked
+ *    of the device or the bus before these checks pass, so a refused device
+ *    holds nothing.
  * 2. DevicePrepare, then the read buffer.
  * 3. Read and check the HID descriptor. This is the first transfer, so it
  *    is also where a missing device shows (a NACK on the address).
@@ -48,10 +47,14 @@
  * answers of the I2C calls, so it never waits for a transfer, and no
  * transfer is made while the module lock is held.
  *
- * The worker reads until the device answers "no report". A round that ends
- * any other way leaves the device's pin asserted without a new edge, so the
- * worker starts more rounds itself, I2C_HID_RETRY_ROUNDS at most, then logs
- * that the device's input has stopped.
+ * On an edge line the worker reads until the device answers "no report". A
+ * round that ends any other way leaves the device's pin asserted without a new
+ * edge, so the worker starts more rounds itself, I2C_HID_RETRY_ROUNDS at most,
+ * then logs that the device's input has stopped.
+ *
+ * On a level line the kernel masks the line at each interrupt. The worker reads
+ * one report and then has the line unmasked (I2CHidDeviceFinishInterrupt). Only
+ * the job that makes the transfers does that, never the event loop.
  *
  * Stop: only the job that marks the teardown as running tears the device
  * down, so two stops never free it twice. The worker leaves after the read
@@ -265,9 +268,10 @@ __ReadDescriptorRegister(
 //    then the HID descriptor register from the _DSM.
 // 2. Each connection in _CRS order. The first I2C connection is the device's
 //    bus, later ones are left alone. The first GpioInt pin with a route is
-//    its interrupt.
-// 3. Without a routed pin, the first Interrupt descriptor is the
-//    interrupt. Without either, the device is refused (I14).
+//    noted.
+// 3. The first Interrupt descriptor is the interrupt, and without one the
+//    noted pin. That is the order of Linux (i2c_acpi_get_irq). Without either,
+//    the device is refused (I14).
 static oserr_t
 __ReadConnections(
     _InOut_ I2CHidDevice_t* device)
@@ -324,10 +328,10 @@ __ReadConnections(
         return OS_ENOTSUPPORTED;
     }
 
-    if (routedIndex != DEVICE_CONNECTION_NO_INTERRUPT) {
-        device->InterruptIndex = routedIndex;
-    } else if (interrupts != 0) {
+    if (interrupts != 0) {
         device->InterruptIndex = 0;
+    } else if (routedIndex != DEVICE_CONNECTION_NO_INTERRUPT) {
+        device->InterruptIndex = routedIndex;
     } else if (unroutedPins != 0) {
         ERROR("HID %u: %s: its GpioInt pin has no interrupt line (the GPIO controller's driver gave it none), "
               "the driver does not poll (I14), the device is not used", device->DeviceId, device->Name);
@@ -340,10 +344,10 @@ __ReadConnections(
     return OS_EOK;
 }
 
-// The driver reads reports after an edge of the line and can't mask a level
-// line from the interrupt, see interrupt.h. Its fast handler can't tell
-// whether the device raised the line, so it can't share the line either.
-// Both are refused before the line is reserved, so it never fires.
+// Takes the trigger of the line, which decides how the device is read
+// (interrupt.h). The fast handler can't tell whether the device raised the
+// line, so a shared line is refused, before it is reserved. It then never
+// fires for this driver.
 static oserr_t
 __CheckLine(
     _In_ I2CHidDevice_t* device)
@@ -358,18 +362,17 @@ __CheckLine(
         return status;
     }
 
-    if (line.Trigger == I2C_HID_LINE_LEVEL) {
-        ERROR("HID %u: %s: interrupt line %u (GSIV %u) is level triggered, the driver needs an edge line "
-              "as it can't mask a level line until it has read the device (I10), the device is not used",
-              device->DeviceId, device->Name, device->InterruptIndex, line.Gsiv);
-        return OS_ENOTSUPPORTED;
-    }
-
     if (line.Sharing == I2C_HID_LINE_SHAREABLE) {
         ERROR("HID %u: %s: interrupt line %u (GSIV %u) is shared, the driver can't tell its device's interrupts "
               "from another's without an I2C read, the device is not used", device->DeviceId, device->Name,
               device->InterruptIndex, line.Gsiv);
         return OS_ENOTSUPPORTED;
+    }
+
+    device->Interrupt.Trigger = line.Trigger;
+    if (line.Trigger == I2C_HID_LINE_LEVEL) {
+        DEBUG("HID %u: %s: interrupt line %u (GSIV %u) is level triggered, the driver reads one report per interrupt",
+              device->DeviceId, device->Name, device->InterruptIndex, line.Gsiv);
     }
     return OS_EOK;
 }
@@ -534,30 +537,37 @@ __LogInputStop(
 
     switch (end) {
         case I2C_HID_READ_LIMIT:
-            reason = "the device still gave reports after 64 reads in each of the last 10 rounds";
+            reason = "the device still gave reports after 64 reads in each of the last 10 rounds, "
+                     "the driver reads again at the device's next interrupt";
             break;
         case I2C_HID_READ_FAILED:
-            reason = "3 reads in a row failed on the bus in each of the last 10 rounds";
+            reason = device->Interrupt.Trigger == I2C_HID_LINE_LEVEL ?
+                "the last 10 reads failed on the bus, the driver reads again at the device's next interrupt" :
+                "3 reads in a row failed on the bus in each of the last 10 rounds, "
+                "the driver reads again at the device's next interrupt";
             break;
         default:
             reason = "an earlier transfer was never answered, so no read can be made any more";
             break;
     }
-    ERROR("HID %u: %s: its input has stopped: %s, the driver reads again at the device's next interrupt "
-          "(later stops are only counted)", device->DeviceId, device->Name, reason);
+    ERROR("HID %u: %s: its input has stopped: %s (later stops are only counted)", device->DeviceId,
+          device->Name, reason);
     device->Faults.InputStopLog = I2C_HID_FAULT_LOGGED;
 }
 
 // Decides what follows a round. g_lock must be held.
 // Steps:
-// 1. "No report": the pin is released, the next report gives an edge. The
-//    input flows, and the worker waits for an interrupt.
+// 1. "No report": the pin is released, the next report gives an interrupt. The
+//    input flows, and the worker waits for an interrupt. A report on a level
+//    line is the same, as the line fires again for the next one.
 // 2. A stop: nothing follows.
 // 3. A lost buffer: no read can ever be made again. The input has stopped.
 // 4. The read limit or failed reads: the device may still hold its pin
 //    asserted, and no edge will come for it. Another round follows after
 //    I2C_HID_RETRY_PAUSE_US, up to I2C_HID_RETRY_ROUNDS rounds in a row.
 //    After that the input has stopped, and only an interrupt starts a round.
+//    A failed read on a level line is counted the same way, but the worker
+//    waits for an interrupt each time, as the line fires again.
 static enum __WorkerWait
 __AfterRound(
     _InOut_ I2CHidDevice_t*    device,
@@ -567,6 +577,7 @@ __AfterRound(
 {
     switch (end) {
         case I2C_HID_READ_EMPTY:
+        case I2C_HID_READ_ONE:
             *rounds = 0;
             device->Input = I2C_HID_INPUT_FLOWING;
             return __WAIT_INTERRUPT;
@@ -582,6 +593,9 @@ __AfterRound(
 
     (*rounds)++;
     if (*rounds < I2C_HID_RETRY_ROUNDS) {
+        if (device->Interrupt.Trigger == I2C_HID_LINE_LEVEL) {
+            return __WAIT_INTERRUPT;
+        }
         if (usched_deadline_after_us(I2C_HID_RETRY_PAUSE_US, retryAt) == 0) {
             return __WAIT_RETRY;
         }
@@ -598,9 +612,10 @@ __AfterRound(
 }
 
 // The worker of a running device: after each interrupt it reads reports
-// until the device has none (I2CHidReadReports), with more rounds when a
-// round ends early (__AfterRound). Pending is taken before the reads, so an
-// interrupt during the reads gives one more round.
+// (I2CHidReadReports), with more rounds when a round on an edge line ends early
+// (__AfterRound). Pending is taken before the reads, so an interrupt during the
+// reads gives one more round. A level line is unmasked after the round, and its
+// next interrupt may come before I2CHidDeviceFinishInterrupt returns.
 static void
 __Worker(
     _In_ void* argument,
@@ -620,6 +635,9 @@ __Worker(
         end = I2CHidReadReports(device, I2C_HID_REPORTS_DELIVER);
         usched_mtx_lock(&g_lock);
         wait = __AfterRound(device, end, &rounds, &retryAt);
+        usched_mtx_unlock(&g_lock);
+        I2CHidDeviceFinishInterrupt(device, end);
+        usched_mtx_lock(&g_lock);
     }
     device->Worker = I2C_HID_WORKER_DONE;
     usched_cnd_notify_all(&g_changed);
@@ -641,7 +659,11 @@ __RunDevice(
     }
     device->RunState = I2C_HID_RUNNING;
     device->Worker = I2C_HID_WORKER_RUNNING;
-    device->Pending++;
+    // The edge of a report may have come too early, so the worker reads once
+    // right away. A level line fires as long as the device has a report.
+    if (device->Interrupt.Trigger == I2C_HID_LINE_EDGE) {
+        device->Pending++;
+    }
     usched_mtx_unlock(&g_lock);
 
     HIDStateDescribe(&device->State, &description[0], sizeof(description));
@@ -1027,11 +1049,49 @@ I2CHidDeviceWaitInterrupt(
     return status;
 }
 
-void
+int
 I2CHidDeviceClearInterrupts(
     _In_ I2CHidDevice_t* device)
 {
+    int cleared;
+
     usched_mtx_lock(&g_lock);
+    cleared = device->Pending != 0;
     device->Pending = 0;
     usched_mtx_unlock(&g_lock);
+    return cleared;
+}
+
+void
+I2CHidDeviceFinishInterrupt(
+    _In_ I2CHidDevice_t*    device,
+    _In_ enum I2CHidReadEnd end)
+{
+    oserr_t status;
+
+    // An edge line is never held. The hold is ended here before the kernel is
+    // told, as the event loop may take the next interrupt before that call
+    // returns.
+    usched_mtx_lock(&g_lock);
+    if (device->Interrupt.Hold != I2C_HID_HOLD_ACTIVE || end == I2C_HID_READ_BUFFER_LOST ||
+        (device->RunState != I2C_HID_STARTING && device->RunState != I2C_HID_RUNNING)) {
+        usched_mtx_unlock(&g_lock);
+        return;
+    }
+    device->Interrupt.Hold = I2C_HID_HOLD_NONE;
+    usched_mtx_unlock(&g_lock);
+
+    if (end == I2C_HID_READ_FAILED && usched_job_sleep_us(I2C_HID_RETRY_PAUSE_US) != 0) {
+        TRACE("HID %u: the pause after a failed read failed (%i)", device->DeviceId, errno);
+    }
+
+    status = I2CHidInterruptDone(&device->Interrupt);
+    if (status != OS_EOK) {
+        usched_mtx_lock(&g_lock);
+        device->Interrupt.Hold = I2C_HID_HOLD_FAILED;
+        device->Input = I2C_HID_INPUT_STOPPED;
+        usched_mtx_unlock(&g_lock);
+        ERROR("HID %u: %s: interrupt line %u could not be unmasked (%u), its input has stopped",
+              device->DeviceId, device->Name, device->InterruptIndex, status);
+    }
 }

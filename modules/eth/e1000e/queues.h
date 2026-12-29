@@ -27,8 +27,8 @@
 #ifndef __E1000E_QUEUES_H__
 #define __E1000E_QUEUES_H__
 
-#include "../common/mac.h"
-#include "../common/netadapter.h"
+#include <ddk/eth/mac.h>
+#include <ddk/eth/netadapter.h>
 #include "registers.h"
 
 DECL_STRUCT(E1000eController);

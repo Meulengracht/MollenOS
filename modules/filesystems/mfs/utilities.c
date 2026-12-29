@@ -24,7 +24,7 @@
 //#define __TRACE
 
 #include <ddk/utils.h>
-#include <fs/common.h>
+#include <ddk/fs/common.h>
 #include <os/types/file.h>
 #include <os/shm.h>
 #include "mfs.h"

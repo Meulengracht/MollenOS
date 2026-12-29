@@ -170,13 +170,43 @@ MSDTransferQueue(
     _Out_ enum USBTransferCode* transferCodeOut,
     _Out_ size_t*               bytesTransferredOut)
 {
-    return UsbTransferQueue(
+    oserr_t oserr;
+
+    *transferCodeOut = USBTRANSFERCODE_CANCELLED;
+    *bytesTransferredOut = 0;
+    if (MsdDeviceIsGone(device)) {
+        return OS_ECANCELLED;
+    }
+
+    device->LastTimeoutMs = device->TransferTimeoutMs +
+        (uint32_t)(transfer->Length / MSD_TRANSFER_BYTES_PER_SECOND) * 1000U;
+    oserr = UsbTransferQueue(
         &device->Device->DeviceContext,
         transfer,
-        device->TransferTimeoutMs,
+        device->LastTimeoutMs,
         transferCodeOut,
         bytesTransferredOut
     );
+    if (oserr == OS_ETIMEOUT) {
+        device->Transport = MSD_TRANSPORT_TIMED_OUT;
+    } else if (oserr == OS_EINPROGRESS) {
+        device->Transport = MSD_TRANSPORT_STUCK;
+    }
+
+    // The controller driver ends the transfers of a pulled device before this driver
+    // is asked to remove it, so the result can be the first sign of the pull. A
+    // detach cancels the transfer, and the controller does not know the device
+    // (OS_ENOENT) afterwards. OS_EINPROGRESS is passed on, as the caller must keep
+    // the buffer then.
+    if (oserr == OS_ENOENT || (oserr == OS_EOK && *transferCodeOut == USBTRANSFERCODE_CANCELLED)) {
+        TRACE("MSDTransferQueue: device %u is gone (%u)", device->Descriptor.DeviceID, oserr);
+        return OS_ECANCELLED;
+    }
+    if (oserr != OS_EINPROGRESS && MsdDeviceIsGone(device) &&
+        (oserr != OS_EOK || *transferCodeOut != USBTRANSFERCODE_SUCCESS)) {
+        return OS_ECANCELLED;
+    }
+    return oserr;
 }
 
 // Short names of the transfer codes, in the order of enum USBTransferCode.
@@ -202,7 +232,7 @@ MSDTransferDescribe(
         _Out_ char*                buffer,
         _In_  size_t               size)
 {
-    unsigned int seconds = device->TransferTimeoutMs / 1000;
+    unsigned int seconds = device->LastTimeoutMs / 1000;
 
     if (oserr == OS_ETIMEOUT) {
         snprintf(buffer, size, "no answer from the controller within %u seconds, the transfer was cancelled",
@@ -354,7 +384,7 @@ __GetStatusAfterStall(
 // device failed in a valid status block (__CommandFailedInStatus). That is
 // a normal answer of the device, and nothing is logged for it. The caller
 // decides what it means, and must send REQUEST SENSE next to read the
-// reason.
+// reason. OS_ECANCELLED means that the device is gone, and is not logged either.
 static oserr_t
 __ExecuteCommand(
         _In_ MSDDevice_t*           device,
@@ -597,9 +627,9 @@ __ReadFailureSense(
 // Nothing is logged for a try that is followed by another try.
 //
 // Returns OS_EOK when the command passed, OS_ENOENT when the drive has no
-// medium, OS_ETIMEOUT when the command did not pass in __START_TRIES tries,
-// and another error for any other failure. Every result except OS_EOK and
-// OS_ENOENT has been logged once.
+// medium, OS_ECANCELLED when the device is gone or the disk leaves, OS_ETIMEOUT
+// when the command did not pass in __START_TRIES tries, and another error for
+// any other failure. Every result except the first three has been logged once.
 static oserr_t
 __SendStartCommand(
         _In_ MSDDevice_t* device,
@@ -616,6 +646,10 @@ __SendStartCommand(
     int                  tries;
 
     for (tries = 0; tries < __START_TRIES; tries++) {
+        if (MsdDeviceIsLeaving(device)) {
+            return OS_ECANCELLED;
+        }
+
         oserr = __ExecuteCommand(
                 device,
                 STORAGE_OPERATION_READ,
@@ -693,6 +727,10 @@ __WaitReadyUfi(
     int         tries;
 
     for (tries = 0; tries < __UFI_READY_TRIES; tries++) {
+        if (MsdDeviceIsLeaving(device)) {
+            return OS_ECANCELLED;
+        }
+
         oserr = __ReadSense(device, &sense);
         if (oserr != OS_EOK) {
             return oserr;
@@ -872,10 +910,10 @@ MSDDeviceStart(
 
     // Every bulk transfer of the start gets a time limit, so a transfer that
     // the controller never finishes ends the start with one error line. The
-    // limit is removed again for the reads and writes that follow.
+    // reads and writes that follow get a longer one.
     device->TransferTimeoutMs = MSD_START_TRANSFER_TIMEOUT_MS;
     oserr = __StartUnit(device, vendor, product);
-    device->TransferTimeoutMs = 0;
+    device->TransferTimeoutMs = MSD_TRANSFER_TIMEOUT_MS;
 
     if (oserr == OS_ENOENT) {
         DEBUG("MSD device %u: no medium, the drive is not used (a medium inserted later is not detected)",
@@ -910,8 +948,9 @@ __SelectScsiTransferCommand(
 
 // Logs one line for a read or write that the device failed in its status
 // block, with the sense key, code and qualifier. __ReadFailureSense logs its
-// own failure, so nothing more is logged then.
-static void
+// own failure, so nothing more is logged then. Returns OS_ECANCELLED when the
+// device is gone, otherwise OS_EDEVFAULT.
+static oserr_t
 __LogFailedTransfer(
         _In_ MSDDevice_t* device,
         _In_ uint8_t      scsiCommand)
@@ -923,14 +962,54 @@ __LogFailedTransfer(
 
     oserr = __ReadFailureSense(device, scsiCommand, &senseKey, &senseCode, &senseQualifier);
     if (oserr != OS_EOK) {
-        return;
+        return oserr == OS_ECANCELLED ? OS_ECANCELLED : OS_EDEVFAULT;
     }
 
     ERROR("MSD device %u: %s failed: %s (sense key 0x%x, code 0x%x/0x%x)",
           device->Descriptor.DeviceID, MSDCommandName(scsiCommand), g_senseKeys[senseKey],
           senseKey, senseCode, senseQualifier);
+    return OS_EDEVFAULT;
 }
 
+// Takes the bytes that the status block reports as not moved (the data residue)
+// from the sectors of a command that passed. The residue is in bytes, as a device
+// does not have to transfer whole sectors. A command that moved nothing, or whose
+// residue is larger than its data, is a fault of the device. It must not look like a
+// good transfer of 0 sectors, as the caller may only check the status.
+static oserr_t
+__SectorsMoved(
+        _In_    MSDDevice_t* device,
+        _In_    uint8_t      scsiCommand,
+        _InOut_ size_t*      sectors)
+{
+    size_t length = *sectors * device->Descriptor.SectorSize;
+    size_t residue;
+
+    // Only the bulk-only transport has a status block.
+    if (device->Protocol != ProtocolBulk) {
+        return OS_EOK;
+    }
+
+    residue = device->StatusBlock->DataResidue;
+    if (residue >= length) {
+        ERROR("MSD device %u: %s passed, but %" PRIuIN " of its %" PRIuIN " bytes were not moved",
+              device->Descriptor.DeviceID, MSDCommandName(scsiCommand), residue, length);
+        *sectors = 0;
+        return OS_EDEVFAULT;
+    }
+
+    *sectors -= DIVUP(residue, device->Descriptor.SectorSize);
+    if (*sectors == 0) {
+        ERROR("MSD device %u: %s passed, but moved no whole sector", device->Descriptor.DeviceID,
+              MSDCommandName(scsiCommand));
+        return OS_EDEVFAULT;
+    }
+    return OS_EOK;
+}
+
+// Reads or writes sectors with one command. sectorsTransferred receives how many
+// were moved. That can be less than asked for, but never 0 with OS_EOK. A transfer
+// that failed is always an error. OS_ENOENT means that the device is gone.
 static oserr_t
 __TransferSectors(
         _In_  MSDDevice_t* device,
@@ -983,28 +1062,95 @@ __TransferSectors(
             sectorsToBeTransferred * device->Descriptor.SectorSize,
             &transferCode
     );
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
+    *sectorsTransferred = 0;
+    if (oserr == OS_EOK && transferCode != USBTRANSFERCODE_SUCCESS) {
         // __ExecuteCommand has logged every failure except a command that
         // the device failed in its status block. The sense data tells why,
         // and reading it is logged once.
-        if (oserr == OS_EOK && __CommandFailedInStatus(device)) {
-            __LogFailedTransfer(device, command);
-        }
-        if (sectorsTransferred) {
-            *sectorsTransferred = 0;
-        }
-        return oserr;
-    } else if (sectorsTransferred) {
-        *sectorsTransferred = sectorsToBeTransferred;
-        if (device->StatusBlock->DataResidue) {
-            // Data residue is in bytes not transferred as it does not seem
-            // required that we transfer in sectors
-            size_t SectorsLeft = DIVUP(device->StatusBlock->DataResidue, 
-                device->Descriptor.SectorSize);
-            *sectorsTransferred -= SectorsLeft;
+        oserr = OS_EDEVFAULT;
+        if (__CommandFailedInStatus(device)) {
+            oserr = __LogFailedTransfer(device, command);
         }
     }
-    return OS_EOK;
+    if (oserr != OS_EOK) {
+        return oserr == OS_ECANCELLED ? OS_ENOENT : oserr;
+    }
+
+    oserr = __SectorsMoved(device, command, &sectorsToBeTransferred);
+    *sectorsTransferred = sectorsToBeTransferred;
+    return oserr;
+}
+
+// Waits until the disk takes a command. The disk can leave or be given up while another
+// command runs, and then no command may start. On success __EndCommand must follow.
+static oserr_t
+__BeginCommand(
+        _In_ MSDDevice_t* device)
+{
+    oserr_t oserr = OS_EOK;
+
+    usched_mtx_lock(&device->CommandLock);
+    if (MsdDeviceIsLeaving(device)) {
+        oserr = OS_ENOENT;
+    } else if (device->State == MSD_DEVICE_FAILED) {
+        oserr = OS_EDEVFAULT;
+    }
+    if (oserr != OS_EOK) {
+        usched_mtx_unlock(&device->CommandLock);
+    }
+    return oserr;
+}
+
+// Brings the disk back after a command with a transfer that ran into its time limit. The
+// disk is in the middle of that command, so it would read the next command block as
+// something else. The bulk-only reset recovery ends the command on both sides. A disk that
+// cannot be recovered is given up, with one error line: its next command would only wait for
+// the time limit again. That is also done when the controller did not confirm the cancel. A
+// command block or status block is out of use then, and the controller may still write into
+// the buffer of filed, so filed must stop using it soon. Returns what filed gets.
+static oserr_t
+__RecoverFromTimeout(
+        _In_ MSDDevice_t* device)
+{
+    const char* reason = "the controller did not confirm the cancel";
+    oserr_t     oserr;
+
+    if (MsdDeviceIsGone(device)) {
+        return OS_ENOENT;
+    }
+
+    if (device->Transport == MSD_TRANSPORT_TIMED_OUT) {
+        reason = "its transport has no recovery";
+        if (device->Operations->Recover != NULL) {
+            oserr = device->Operations->Recover(device, &reason);
+            if (oserr == OS_ECANCELLED) {
+                return OS_ENOENT;
+            }
+            if (oserr == OS_EOK) {
+                return OS_EDEVFAULT;
+            }
+        }
+    }
+
+    ERROR("MSD device %u: a transfer got no answer, and the disk is given up (%s)",
+          device->Descriptor.DeviceID, reason);
+    MsdDeviceGiveUp(device);
+    return OS_EDEVFAULT;
+}
+
+// Ends a command that __BeginCommand started. status is its result, and the result for
+// filed is returned.
+static oserr_t
+__EndCommand(
+        _In_ MSDDevice_t* device,
+        _In_ oserr_t      status)
+{
+    if (device->Transport != MSD_TRANSPORT_WORKS) {
+        status = __RecoverFromTimeout(device);
+        device->Transport = MSD_TRANSPORT_WORKS;
+    }
+    usched_mtx_unlock(&device->CommandLock);
+    return status;
 }
 
 void
@@ -1019,7 +1165,7 @@ ctt_storage_transfer_invocation(
 {
     OSHandle_t   attachment = { 0 };
     size_t       offset;
-    MSDDevice_t* device = MsdDeviceGet(deviceId);
+    MSDDevice_t* device;
     oserr_t      status;
     UInteger64_t sector;
     size_t       sectorsTransferred = 0;
@@ -1032,8 +1178,12 @@ ctt_storage_transfer_invocation(
         ctt_storage_transfer_response(message, OS_EINVALPARAMS, 0);
         return;
     }
-    if (device == NULL) {
-        ctt_storage_transfer_response(message, OS_ENOENT, 0);
+
+    // From here to MsdDeviceEndUse a removal waits for this request. The use is given
+    // back before the answer is sent, as other jobs can run during the send.
+    status = MsdDeviceBeginUse(deviceId, &device);
+    if (status != OS_EOK) {
+        ctt_storage_transfer_response(message, status, 0);
         return;
     }
 
@@ -1046,22 +1196,28 @@ ctt_storage_transfer_invocation(
         &offset
     );
     if (status != OS_EOK) {
+        MsdDeviceEndUse(device);
         ctt_storage_transfer_response(message, status, 0);
         return;
     }
 
-    // Protocol directions (0/1) differ from internal storage operations (1/2).
-    status = __TransferSectors(
-        device,
-        direction == SYS_TRANSFER_DIRECTION_READ ?
-            STORAGE_OPERATION_READ : STORAGE_OPERATION_WRITE,
-        sector.QuadPart,
-        attachment.ID,
-        offset,
-        sectorCount,
-        &sectorsTransferred
-    );
+    status = __BeginCommand(device);
+    if (status == OS_EOK) {
+        // Protocol directions (0/1) differ from internal storage operations (1/2).
+        status = __TransferSectors(
+            device,
+            direction == SYS_TRANSFER_DIRECTION_READ ?
+                STORAGE_OPERATION_READ : STORAGE_OPERATION_WRITE,
+            sector.QuadPart,
+            attachment.ID,
+            offset,
+            sectorCount,
+            &sectorsTransferred
+        );
+        status = __EndCommand(device, status);
+    }
     OSHandleDestroy(&attachment);
+    MsdDeviceEndUse(device);
     ctt_storage_transfer_response(message, status, sectorsTransferred);
 }
 
@@ -1070,6 +1226,7 @@ ctt_storage_transfer_invocation(
 // is common for USB sticks. It offers no way to flush its cache, so the
 // flush is treated as done and the disk is marked so later flushes skip the
 // command. This is logged once per disk. Every other failure fails the flush.
+// OS_ENOENT means that the device is gone, and is not logged.
 static oserr_t
 __SynchronizeCache(
         _In_ MSDDevice_t* device)
@@ -1096,6 +1253,9 @@ __SynchronizeCache(
             0,
             &transferCode
     );
+    if (oserr == OS_ECANCELLED) {
+        return OS_ENOENT;
+    }
     if (oserr != OS_EOK) {
         ERROR("__SynchronizeCache: failed to send the command: %u", oserr);
         return oserr;
@@ -1110,6 +1270,9 @@ __SynchronizeCache(
     }
 
     oserr = __ReadSense(device, &sense);
+    if (oserr == OS_ECANCELLED) {
+        return OS_ENOENT;
+    }
     if (oserr != OS_EOK) {
         ERROR("__SynchronizeCache: failed to read why the command failed: %u", oserr);
         return OS_EDEVFAULT;
@@ -1140,21 +1303,27 @@ ctt_storage_flush_invocation(
     _In_ struct gracht_message* message,
     _In_ const uuid_t           deviceId)
 {
-    MSDDevice_t* device = MsdDeviceGet(deviceId);
+    MSDDevice_t* device;
     oserr_t      status;
 
-    if (device == NULL) {
-        ctt_storage_flush_response(message, OS_ENOENT);
+    status = MsdDeviceBeginUse(deviceId, &device);
+    if (status != OS_EOK) {
+        ctt_storage_flush_response(message, status);
         return;
     }
 
     // The UFI command set of the CB and CBI transports (floppy drives) has
     // no SYNCHRONIZE CACHE, so there is no command to send.
-    if (device->Protocol != ProtocolBulk || device->SyncCache == MsdSyncCacheRejected) {
-        ctt_storage_flush_response(message, OS_EOK);
-        return;
+    status = __BeginCommand(device);
+    if (status == OS_EOK) {
+        if (device->Protocol == ProtocolBulk && device->SyncCache != MsdSyncCacheRejected) {
+            // The disk answers only after its cache is written.
+            device->TransferTimeoutMs = MSD_FLUSH_TRANSFER_TIMEOUT_MS;
+            status = __SynchronizeCache(device);
+            device->TransferTimeoutMs = MSD_TRANSFER_TIMEOUT_MS;
+        }
+        status = __EndCommand(device, status);
     }
-
-    status = __SynchronizeCache(device);
+    MsdDeviceEndUse(device);
     ctt_storage_flush_response(message, status);
 }

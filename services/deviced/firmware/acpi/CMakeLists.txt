@@ -23,7 +23,7 @@ add_library(deviced-acpi STATIC
 target_link_libraries(deviced-acpi PRIVATE
     deviced-headers
     libacpi-user
-    libddk
+    ddk-system
     libos-api
     c
 )

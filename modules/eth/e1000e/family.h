@@ -31,7 +31,7 @@
 #include <os/osdefs.h>
 #include <stdint.h>
 
-#include "../common/phy.h"
+#include <ddk/eth/phy.h>
 
 DECL_STRUCT(E1000eController);
 

@@ -226,12 +226,18 @@ I2CHidReset(
     _InOut_ I2CHidDevice_t*      device,
     _Out_   enum I2CHidResetEnd* end)
 {
-    I2CHidBusResult_t result;
-    struct timespec   deadline;
-    oserr_t           status;
+    I2CHidBusResult_t  result;
+    enum I2CHidReadEnd readEnd;
+    struct timespec    deadline;
+    oserr_t            status;
 
-    // Only an interrupt after the RESET counts as its answer.
-    I2CHidDeviceClearInterrupts(device);
+    // Only an interrupt after the RESET counts as its answer. A level line that
+    // fired already is masked, and would not fire for the answer. So the
+    // device gets the read of that interrupt first, as in Linux.
+    if (I2CHidDeviceClearInterrupts(device) && device->Interrupt.Trigger == I2C_HID_LINE_LEVEL) {
+        readEnd = I2CHidReadReports(device, I2C_HID_REPORTS_DROP);
+        I2CHidDeviceFinishInterrupt(device, readEnd);
+    }
     status = __SendCommand(device, 0, I2C_HID_OPCODE_RESET, &result);
     if (status != OS_EOK) {
         I2CHidLogStepFailure(device, "RESET", &result);
@@ -260,7 +266,9 @@ I2CHidReset(
             return status;
         }
 
-        switch (I2CHidReadReports(device, I2C_HID_REPORTS_DROP)) {
+        readEnd = I2CHidReadReports(device, I2C_HID_REPORTS_DROP);
+        I2CHidDeviceFinishInterrupt(device, readEnd);
+        switch (readEnd) {
             case I2C_HID_READ_EMPTY:
                 *end = I2C_HID_RESET_ACKNOWLEDGED;
                 return OS_EOK;
@@ -270,6 +278,7 @@ I2CHidReset(
             case I2C_HID_READ_BUFFER_LOST:
                 *end = I2C_HID_RESET_BUFFER_LOST;
                 return OS_EOK;
+            case I2C_HID_READ_ONE:
             case I2C_HID_READ_LIMIT:
             case I2C_HID_READ_FAILED:
                 break;
@@ -277,12 +286,21 @@ I2CHidReset(
     }
 
     // Linux warns after the same 1000 ms and goes on ("device did not ack
-    // reset within 1000 ms"). The reports are read once more: a device whose
-    // pin was asserted before the interrupt was turned on gave no edge, and
-    // this read empties it, so its next report gives one. Such a device
-    // always costs the whole wait.
+    // reset within 1000 ms").
     WARNING("HID %u: %s: no interrupt with the reset report within %u ms, going on without it",
             device->DeviceId, device->Name, I2C_HID_RESET_LIMIT_MS);
+
+    // A level line fires for every report the device still has, so nothing is
+    // read without an interrupt.
+    if (device->Interrupt.Trigger == I2C_HID_LINE_LEVEL) {
+        *end = I2C_HID_RESET_TIMED_OUT;
+        return OS_EOK;
+    }
+
+    // On an edge line the reports are read once more: a device whose pin was
+    // asserted before the interrupt was turned on gave no edge, and this read
+    // empties it, so its next report gives one. Such a device always costs the
+    // whole wait.
     switch (I2CHidReadReports(device, I2C_HID_REPORTS_DROP)) {
         case I2C_HID_READ_STOPPED:
             *end = I2C_HID_RESET_STOPPED;
@@ -403,13 +421,16 @@ I2CHidReadReports(
 {
     I2CHidBusResult_t result;
     const uint8_t*    data;
+    int               isLevel = device->Interrupt.Trigger == I2C_HID_LINE_LEVEL;
+    uint32_t          readLimit = isLevel ? 1U : I2C_HID_READS_PER_INTERRUPT;
+    uint32_t          failedLimit = isLevel ? 1U : I2C_HID_FAILED_READS_IN_A_ROW;
     uint32_t          readLength = device->Descriptor.MaxInputLength;
     uint32_t          failedInARow = 0;
     uint32_t          length;
     uint32_t          reads;
     oserr_t           status;
 
-    for (reads = 0; reads < I2C_HID_READS_PER_INTERRUPT; reads++) {
+    for (reads = 0; reads < readLimit; reads++) {
         if (I2CHidDeviceIsStopping(device)) {
             return I2C_HID_READ_STOPPED;
         }
@@ -423,7 +444,7 @@ I2CHidReadReports(
                 return I2C_HID_READ_BUFFER_LOST;
             }
             failedInARow++;
-            if (failedInARow >= I2C_HID_FAILED_READS_IN_A_ROW) {
+            if (failedInARow >= failedLimit) {
                 __CountRoundEnd(device, I2C_HID_READ_FAILED, use);
                 return I2C_HID_READ_FAILED;
             }
@@ -432,7 +453,7 @@ I2CHidReadReports(
         failedInARow = 0;
 
         // Length 0 is the device's "no report": its pin is no longer
-        // asserted, and its next report gives a new edge.
+        // asserted, and its next report gives a new interrupt.
         data = I2CHidBusData(&device->Bus);
         length = __Read16(data);
         if (length == 0) {
@@ -458,6 +479,9 @@ I2CHidReadReports(
         }
     }
 
+    if (isLevel) {
+        return I2C_HID_READ_ONE;
+    }
     __CountRoundEnd(device, I2C_HID_READ_LIMIT, use);
     return I2C_HID_READ_LIMIT;
 }

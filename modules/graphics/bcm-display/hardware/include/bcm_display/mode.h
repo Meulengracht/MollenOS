@@ -21,7 +21,7 @@
 #ifndef __BCM_DISPLAY_MODE_H__
 #define __BCM_DISPLAY_MODE_H__
 
-#include <display/types.h>
+#include <ddk/display/types.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

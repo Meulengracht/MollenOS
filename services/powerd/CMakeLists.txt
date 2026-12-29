@@ -1,5 +1,6 @@
 set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/sys_power_service_server.c
+    ${CMAKE_BINARY_DIR}/protocols/sys_file_service_client.c
 )
 set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
 

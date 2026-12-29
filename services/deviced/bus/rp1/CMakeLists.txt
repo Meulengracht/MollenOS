@@ -19,7 +19,7 @@ target_link_libraries(deviced-rp1 PRIVATE
     deviced-pci
     deviced-firmware
     vali-fdt-headers
-    libddk
+    ddk-system
     libds
     libos-api
     c

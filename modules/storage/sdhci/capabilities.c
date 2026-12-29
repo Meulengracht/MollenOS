@@ -577,7 +577,7 @@ __LogSdUhs(
 // A host that asks for timed re-tuning (mode 1 with a timer) and tunes at
 // some timing gets one NOTICE line, because the engine does not run that
 // timer. Such a host is tuned again only after a request failed with a CRC
-// error (the card layer's rule, see SDResultHasCrcError in ../sd/host.h). A
+// error (the card layer's rule, see SDResultHasCrcError in ddk/sd/host.h). A
 // host before version 3.00 has no field to log.
 static void
 __LogRetuning(

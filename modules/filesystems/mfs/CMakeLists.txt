@@ -11,5 +11,5 @@ add_module_target(mfs ""
         records.c
         utilities.c
 )
-target_link_libraries(mfs PRIVATE fs-common)
+target_link_libraries(mfs PRIVATE ddk-fs)
 deploy_file_to_initrd(mfs "modules" mfs.yaml)

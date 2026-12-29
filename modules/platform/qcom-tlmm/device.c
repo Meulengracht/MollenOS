@@ -83,7 +83,7 @@
  * ListLock or ServeLock, which are never held together.
  */
 
-#include <controller-module.h>
+#include <ddk/platform/controller-module.h>
 #include <ddk/devices/acpi.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>

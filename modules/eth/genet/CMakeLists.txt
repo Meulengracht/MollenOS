@@ -21,7 +21,7 @@ add_module_target(genet "" ${GENERATED_SOURCES}
     wrapper.c
 )
 add_dependencies(genet contract_servers service_clients)
-target_link_libraries(genet PRIVATE eth-common)
+target_link_libraries(genet PRIVATE ddk-eth)
 
 # Interrupt thresholds. The defaults follow Linux, see thresholds.h for what
 # each value does. A value the hardware cannot use stops the build.

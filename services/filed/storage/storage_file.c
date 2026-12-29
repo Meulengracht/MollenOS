@@ -27,7 +27,7 @@
 // 512-byte sectors, the unit the partition tables and filesystem images
 // mounted from a file are made with by default. The filesystem modules read a
 // file-backed partition with the same size (see __StatFile in
-// modules/filesystems/common/storage.c), so the two must match. An image made
+// librt/libddk/fs/storage.c), so the two must match. An image made
 // for 4096-byte sectors cannot be mounted from a file.
 #define FILE_STORAGE_SECTOR_SIZE 512
 

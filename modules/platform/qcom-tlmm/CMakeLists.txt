@@ -32,5 +32,5 @@ add_module_target(qcom-tlmm ""
     route.c
 )
 add_dependencies(qcom-tlmm contract_servers)
-target_link_libraries(qcom-tlmm PRIVATE platform-common)
+target_link_libraries(qcom-tlmm PRIVATE ddk-platform)
 deploy_file_to_initrd(qcom-tlmm "modules" qcom-tlmm.yaml)

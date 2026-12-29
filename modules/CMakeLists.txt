@@ -10,7 +10,7 @@ macro (add_module_target)
                 COMPILE_FLAGS "-Wno-address-of-packed-member ${ARGV1}"
         )
         target_link_options(${ARGV0} PRIVATE "LINKER:-entry:__CrtModuleEntry")
-        target_link_libraries (${ARGV0} PRIVATE gracht libds libddk c librt)
+        target_link_libraries (${ARGV0} PRIVATE gracht libds ddk-system c librt)
         deploy_module_to_initrd (${ARGV0})
     else ()
         message (FATAL_ERROR "Not enough parameters for add_module_target")

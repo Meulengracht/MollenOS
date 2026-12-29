@@ -24,8 +24,10 @@
 
 #include <ddk/utils.h>
 #include <ds/mstring.h>
+#include <os/usched/usched.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "usb-cdc.h"
 
@@ -39,6 +41,11 @@
 // Results in a row that may fail on one pipe before the session is told that
 // the adapter is broken. A good transfer starts the count again.
 #define USBCDC_FAILURE_LIMIT 8U
+
+// How long the fault of a pulled adapter waits for the removal of the device. A
+// removal comes within 20 ms on QEMU. A detach that needs longer than this delays
+// the removal, and the client then gets the fault first, which does no harm.
+#define USBCDC_GONE_FAULT_DELAY_US (5000U * USEC_PER_MSEC)
 
 // SET_ETHERNET_PACKET_FILTER and the frames this driver asks for: those to
 // the adapter's own address and broadcasts (Linux: USB_CDC_PACKET_TYPE_DIRECTED
@@ -106,10 +113,21 @@ __WakeWorker(void)
     UsbCdcEventsUnlock();
 }
 
+// Tells the session that the adapter is gone, so the client stops and closes it,
+// which closes the pipes.
+static void
+__SendGoneFault(
+    _In_ UsbCdcAdapter_t* adapter)
+{
+    WARNING("USB CDC %u: the adapter was pulled or its controller stopped, it is out of use", __Id(adapter));
+    adapter->GoneFault = USBCDC_GONE_FAULT_SENT;
+    EthernetFault(&adapter->Ethernet, OS_ENOENT);
+}
+
 /**
  * @brief Takes a pulled adapter out of use. Nothing is submitted after this.
- * The session is told with a fault, so the client stops and closes it, which
- * closes the pipes. The link goes down with the next pass of the worker.
+ * The link goes down with the next pass of the worker. The fault for the session
+ * becomes due later, see UsbCdcGoneFault.
  */
 static void
 __SetGone(
@@ -119,11 +137,37 @@ __SetGone(
         return;
     }
 
-    WARNING("USB CDC %u: the adapter was pulled or its controller stopped, it is out of use", __Id(adapter));
+    DEBUG("USB CDC %u: the USB controller driver no longer has the adapter", __Id(adapter));
     adapter->State      = USBCDC_GONE;
     adapter->LinkReport = USBCDC_LINK_REPORT_DUE;
-    EthernetFault(&adapter->Ethernet, OS_ENOENT);
+    if (usched_deadline_after_us(USBCDC_GONE_FAULT_DELAY_US, &adapter->GoneFaultTime) == 0) {
+        adapter->GoneFault = USBCDC_GONE_FAULT_DUE;
+    } else {
+        // Without the clock the delay cannot be measured.
+        __SendGoneFault(adapter);
+    }
     __WakeWorker();
+}
+
+// Sends the fault of a pulled adapter once its time has come. The clock is only
+// read while the fault is due.
+static void
+__CheckGoneFault(
+    _In_ UsbCdcAdapter_t* adapter)
+{
+    struct timespec now;
+
+    if (adapter->GoneFault != USBCDC_GONE_FAULT_DUE) {
+        return;
+    }
+
+    // Without the clock the fault is sent at once.
+    if (timespec_get(&now, TIME_MONOTONIC) == TIME_MONOTONIC &&
+        (now.tv_sec < adapter->GoneFaultTime.tv_sec ||
+         (now.tv_sec == adapter->GoneFaultTime.tv_sec && now.tv_nsec < adapter->GoneFaultTime.tv_nsec))) {
+        return;
+    }
+    __SendGoneFault(adapter);
 }
 
 // Moves receive slots from the waiting list into the batch while the pipe
@@ -253,7 +297,8 @@ __HandleResults(
  * are then submitted again. Transmit slots go back to the client with an
  * error, as their frames may or may not have left.
  *
- * A step that fails stops the session with a fault.
+ * A step that fails stops the session with a fault. OS_ENOENT means that the
+ * controller driver no longer has the device, so the adapter was pulled.
  */
 static void
 __RecoverPipe(
@@ -270,6 +315,10 @@ __RecoverPipe(
     }
 
     status = UsbCdcPipeFlush(pipe);
+    if (status == OS_ENOENT) {
+        __SetGone(adapter);
+        return;
+    }
     if (status != OS_EOK) {
         ERROR("USB CDC %u: taking the transfers of the bulk %s endpoint back after an error failed: %u",
               __Id(adapter), isReceive ? "IN" : "OUT", status);
@@ -293,6 +342,10 @@ __RecoverPipe(
     }
 
     status = UsbEndpointReset(__Context(adapter), pipe->Endpoint.Address);
+    if (status == OS_ENOENT) {
+        __SetGone(adapter);
+        return;
+    }
     if (status != OS_EOK) {
         ERROR("USB CDC %u: resetting the bulk %s endpoint failed: %u",
               __Id(adapter), isReceive ? "IN" : "OUT", status);
@@ -347,7 +400,10 @@ __OpenPipe(
     }
 
     status = UsbCdcPipeOpen(pipe, __Context(adapter), &memory, inFlightMax);
-    if (status == OS_ENOTSUPPORTED) {
+    if (status == OS_ENOENT) {
+        // The controller driver refuses a pipe for a device it no longer has.
+        __SetGone(adapter);
+    } else if (status == OS_ENOTSUPPORTED) {
         ERROR("USB CDC %u: the USB controller of this adapter has no pipes, which only xHCI controllers have. "
               "The adapter cannot run there", __Id(adapter));
     } else if (status != OS_EOK) {
@@ -595,8 +651,12 @@ __Poll(
         return;
     }
 
+    // A recovery can find out that the adapter was pulled.
     __RecoverPipe(adapter, &adapter->Transmit);
     __RecoverPipe(adapter, &adapter->Receive);
+    if (adapter->State != USBCDC_RUNNING) {
+        return;
+    }
 
     // Receive slots that came back without a frame, or that waited for
     // room, go out again in one message.
@@ -756,11 +816,52 @@ UsbCdcAdapterStart(
     return UsbCdcNotifyStart(&adapter->Notify, __Context(adapter), &adapter->Description.Interrupt);
 }
 
-oserr_t
-UsbCdcAdapterDestroy(
-    _In_ UsbCdcAdapter_t* adapter)
+// Lets go of one pipe of a pulled adapter. A completed detach proves that the
+// controller driver has unmapped it, also when the flush fails or when the pipe
+// was opened without an answer. Without that proof nothing is asked: a flush
+// could wait for slots that never come back, and the controller driver keeps its
+// own view of the packet memory in any case.
+static void
+__AbandonPipe(
+    _In_ UsbCdcAdapter_t*        adapter,
+    _In_ UsbCdcPipe_t*           pipe,
+    _In_ enum DeviceRemoveReason reason)
 {
     oserr_t status;
+
+    if (reason == DeviceRemoveGone && pipe->State == USBCDC_PIPE_OPEN) {
+        status = UsbCdcPipeClose(pipe);
+        if (status != OS_EOK) {
+            WARNING("USB CDC %u: the pipe of the bulk %s endpoint of the pulled adapter could not be ended (%u), "
+                    "the USB controller driver keeps its record",
+                    __Id(adapter), pipe == &adapter->Receive ? "IN" : "OUT", status);
+        }
+    }
+    UsbCdcPipeForget(pipe);
+}
+
+oserr_t
+UsbCdcAdapterDestroy(
+    _In_ UsbCdcAdapter_t*        adapter,
+    _In_ enum DeviceRemoveReason reason)
+{
+    oserr_t status;
+
+    // A pulled adapter lets go of everything on the USB side first. The stop
+    // that EthernetCleanup asks for finds both pipes closed then. The device
+    // manager tells the client of the removal, but only when the bus has proven
+    // that it let go. Otherwise the client needs the fault.
+    if (reason != DeviceRemoveLeaving) {
+        adapter->State = USBCDC_GONE;
+        if (reason == DeviceRemoveGone) {
+            adapter->GoneFault = USBCDC_GONE_FAULT_NOT_DUE;
+        } else if (adapter->GoneFault != USBCDC_GONE_FAULT_SENT) {
+            __SendGoneFault(adapter);
+        }
+        __AbandonPipe(adapter, &adapter->Receive, reason);
+        __AbandonPipe(adapter, &adapter->Transmit, reason);
+        UsbCdcNotifyStop(&adapter->Notify, __Context(adapter), reason);
+    }
 
     // Stops a prepared or running adapter first, which closes the pipes.
     // Until that has worked the client's pools stay attached.
@@ -769,7 +870,7 @@ UsbCdcAdapterDestroy(
         return status;
     }
 
-    UsbCdcNotifyStop(&adapter->Notify, __Context(adapter));
+    UsbCdcNotifyStop(&adapter->Notify, __Context(adapter), reason);
     return OS_EOK;
 }
 
@@ -818,6 +919,7 @@ UsbCdcAdapterProcess(
         UsbCdcNotifyRecover(&adapter->Notify, __Context(adapter), &adapter->Description.Interrupt);
     }
     __ReportLink(adapter);
+    __CheckGoneFault(adapter);
 }
 
 bool

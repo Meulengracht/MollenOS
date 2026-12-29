@@ -25,7 +25,7 @@
 
 #include <ctt_usbhost_service.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 /**
  * @brief What a finished bulk IN transfer holds.

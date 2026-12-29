@@ -86,7 +86,7 @@
  * registration and teardown.
  */
 
-#include <controller-module.h>
+#include <ddk/platform/controller-module.h>
 #include <ddk/devices/controller.h>
 #include <ddk/utils.h>
 

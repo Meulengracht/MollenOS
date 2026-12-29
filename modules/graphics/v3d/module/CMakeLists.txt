@@ -19,6 +19,6 @@ add_module_target(v3d "" ${GENERATED_SOURCES}
     session_handle.c
 )
 add_dependencies(v3d contract_servers service_clients)
-target_link_libraries(v3d PRIVATE graphics-v3d-hardware session-handle)
+target_link_libraries(v3d PRIVATE graphics-v3d-hardware ddk-session-handle)
 
 deploy_file_to_initrd(v3d "modules" v3d.yaml)

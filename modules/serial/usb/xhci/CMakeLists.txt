@@ -11,5 +11,5 @@ add_module_target(xhci ""
     ring.c
     transfer.c
 )
-target_link_libraries(xhci PRIVATE usb-common)
+target_link_libraries(xhci PRIVATE ddk-usb-hci)
 deploy_file_to_initrd(xhci "modules" xhci.yaml)

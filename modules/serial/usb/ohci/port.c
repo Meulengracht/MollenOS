@@ -18,7 +18,7 @@
 //#define __TRACE
 
 #include <ddk/utils.h>
-#include "../common/hci.h"
+#include <ddk/usb-hci/hci.h>
 #include "ohci.h"
 #include <threads.h>
 

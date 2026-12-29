@@ -36,9 +36,11 @@
 #define __USB_CDC_H__
 
 #include <ddk/devices/usb.h>
+#include <usb/usb.h>
 #include <ds/list.h>
+#include <time.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "descriptors.h"
 #include "ecm.h"
 #include "events.h"
@@ -65,7 +67,7 @@ enum UsbCdcState {
 
 /**
  * @brief Which setting of the data interface the device has. The setting
- * with the endpoints is selected once, before the first run, and kept, so
+ * with the endpoints is selected once, before the first session, and kept, so
  * the data toggles of the device and of the controller stay in step.
  */
 enum UsbCdcDataInterface {
@@ -79,6 +81,21 @@ enum UsbCdcDataInterface {
 enum UsbCdcLinkReport {
     USBCDC_LINK_REPORT_DUE,
     USBCDC_LINK_REPORT_DONE
+};
+
+/**
+ * @brief Whether the client has been told with a fault that the device is gone.
+ *
+ * A pull is normally followed by the removal of the device within milliseconds
+ * (OnDeviceRemove), and the client then hears of it from the device manager. So
+ * the fault waits. It is still needed when no removal comes, as after a failure
+ * of the USB controller, which looks the same to this driver.
+ */
+enum UsbCdcGoneFault {
+    USBCDC_GONE_FAULT_NOT_DUE,
+    // The worker sends the fault at UsbCdcAdapter_t.GoneFaultTime.
+    USBCDC_GONE_FAULT_DUE,
+    USBCDC_GONE_FAULT_SENT
 };
 
 typedef struct UsbCdcAdapter {
@@ -99,6 +116,9 @@ typedef struct UsbCdcAdapter {
     enum UsbCdcLinkReport       LinkReport;
     // UsbCdcNotify_t.Changes at the last report to the client.
     uint32_t                    LinkChangesReported;
+    enum UsbCdcGoneFault        GoneFault;
+    // Monotonic time. Only valid while GoneFault is USBCDC_GONE_FAULT_DUE.
+    struct timespec             GoneFaultTime;
 } UsbCdcAdapter_t;
 
 /**
@@ -134,18 +154,36 @@ UsbCdcAdapterStart(
  * the adapter itself and its device description. The caller holds the
  * adapter lock, and takes the adapter out of the list and frees both
  * afterwards.
- * @return OS_EOK. Otherwise the error of the stop, with the adapter still in
- *         use: the host controller driver may still have the packet memory
- *         of the client mapped. The call can be made again.
+ *
+ * What is done depends on the reason:
+ * DeviceRemoveGone:              the detach of the device has ended its
+ *                                transfers and unmapped its pipes. Each open
+ *                                pipe is flushed once, which frees its record
+ *                                in the host controller driver. The client gets
+ *                                no fault, as the device manager tells it.
+ * DeviceRemoveGoneBusNotStopped: no request is made. The client gets a fault,
+ *                                as the device manager does not tell it. The
+ *                                buffer of the link reports is never freed, as
+ *                                the controller may still write it. The host
+ *                                controller driver has its own view of the
+ *                                packet memory, which this driver cannot end.
+ * DeviceRemoveLeaving:           the pipes are flushed and closed, and the
+ *                                link reports are taken back.
+ *
+ * @return OS_EOK. Otherwise the error of the stop or of the release of the
+ *         packet memory, with the adapter still in use. The call can be made
+ *         again.
  */
 __EXTERN oserr_t
 UsbCdcAdapterDestroy(
-    _In_ UsbCdcAdapter_t* adapter);
+    _In_ UsbCdcAdapter_t*        adapter,
+    _In_ enum DeviceRemoveReason reason);
 
 /**
  * @brief One pass of the worker: handles the results of the pipes, restarts
- * a stalled interrupt endpoint and tells the client a changed link. The
- * caller holds the adapter lock.
+ * a stalled interrupt endpoint, tells the client a changed link, and sends the
+ * fault of a pulled adapter that nobody has removed in time. The caller holds
+ * the adapter lock.
  */
 __EXTERN void
 UsbCdcAdapterProcess(

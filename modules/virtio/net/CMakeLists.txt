@@ -27,6 +27,6 @@ add_module_target(virtio-net ""
     interrupt.c
     queue.c
 )
-target_link_libraries(virtio-net PRIVATE virtio-common eth-common)
+target_link_libraries(virtio-net PRIVATE ddk-virtio ddk-eth)
 add_dependencies(virtio-net contract_servers)
 deploy_file_to_initrd(virtio-net "modules" virtio-net.yaml)

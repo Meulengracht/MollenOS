@@ -35,8 +35,8 @@
 
 #include <ddk/time.h>
 
-#include "../common/mac.h"
-#include "../common/netadapter.h"
+#include <ddk/eth/mac.h>
+#include <ddk/eth/netadapter.h>
 #include "diagnostics.h"
 #include "interrupt.h"
 #include "link.h"

@@ -96,6 +96,8 @@ static oserr_t
 __Initialize(
         _In_ MSDDevice_t* device)
 {
+    oserr_t oserr;
+
     // Sanitize found endpoints
     if (device->In == NULL || device->Out == NULL) {
         ERROR("Either in or out endpoint not available on device");
@@ -109,13 +111,20 @@ __Initialize(
     }
 
     // Reset data toggles for bulk-endpoints
-    if (UsbEndpointReset(&device->Device->DeviceContext,
-        USB_ENDPOINT_ADDRESS(device->In->Address)) != OS_EOK) {
+    oserr = UsbEndpointReset(&device->Device->DeviceContext, USB_ENDPOINT_ADDRESS(device->In->Address));
+    if (oserr == OS_ENOENT || MsdDeviceIsLeaving(device)) {
+        return OS_ECANCELLED;
+    }
+    if (oserr != OS_EOK) {
         ERROR("Failed to reset endpoint (in)");
         return OS_EUNKNOWN;
     }
-    if (UsbEndpointReset(&device->Device->DeviceContext,
-        USB_ENDPOINT_ADDRESS(device->Out->Address)) != OS_EOK) {
+
+    oserr = UsbEndpointReset(&device->Device->DeviceContext, USB_ENDPOINT_ADDRESS(device->Out->Address));
+    if (oserr == OS_ENOENT || MsdDeviceIsLeaving(device)) {
+        return OS_ECANCELLED;
+    }
+    if (oserr != OS_EOK) {
         ERROR("Failed to reset endpoint (out)");
         return OS_EUNKNOWN;
     }
@@ -132,6 +141,11 @@ __SendCommand(
 {
     MsdCommandBlockUFI_t ufiCommandBlock;
     enum USBTransferCode transferCode;
+
+    if (MsdDeviceIsGone(device)) {
+        *transferCodeOut = USBTRANSFERCODE_CANCELLED;
+        return OS_ECANCELLED;
+    }
 
     TRACE("__SendCommand(Command %u, Start %u, Length %u)",
           scsiCommand, LODWORD(sectorStart), dataLength);
@@ -155,11 +169,19 @@ __SendCommand(
             &ufiCommandBlock
     );
 
+    // A detach cancels the request
+    *transferCodeOut = transferCode;
+    if (transferCode == USBTRANSFERCODE_CANCELLED || MsdDeviceIsGone(device)) {
+        return OS_ECANCELLED;
+    }
+
     // Sanitize for any transport errors
+    if (transferCode == USBTRANSFERCODE_TIMEOUT) {
+        device->Transport = MSD_TRANSPORT_TIMED_OUT;
+    }
     if (transferCode != USBTRANSFERCODE_SUCCESS) {
         ERROR("Failed to send the CBW command, transfer-code %u", transferCode);
     }
-    *transferCodeOut = transferCode;
     return OS_EOK;
 }
 
@@ -188,14 +210,13 @@ __ReadData(
         dataLength
     );
 
-    oserr = UsbTransferQueue(
-        &device->Device->DeviceContext,
+    oserr = MSDTransferQueue(
+        device,
         &DataStage,
-        0,
         &transferCode,
         bytesReadOut
     );
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
+    if (oserr != OS_ECANCELLED && (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS)) {
         ERROR("Data-stage failed with status %u/%u, cleaning up bulk-in", oserr, transferCode);
         // @todo handle
     }
@@ -229,14 +250,13 @@ __WriteData(
         dataLength
     );
 
-    oserr = UsbTransferQueue(
-        &device->Device->DeviceContext,
+    oserr = MSDTransferQueue(
+        device,
         &dataStage,
-        0,
         &transferCode,
         bytesWrittenOut
     );
-    if (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS) {
+    if (oserr != OS_ECANCELLED && (oserr != OS_EOK || transferCode != USBTRANSFERCODE_SUCCESS)) {
         ERROR("Data-stage failed with status %u/%u, cleaning up bulk-out", oserr, transferCode);
         // @todo handle
     }
@@ -260,5 +280,6 @@ MSDOperations_t UfiOperations = {
         __SendCommand,
         __ReadData,
         __WriteData,
-        __GetStatus
+        __GetStatus,
+        NULL
 };

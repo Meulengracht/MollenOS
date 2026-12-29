@@ -61,11 +61,12 @@ HCIConfigureHub(
         return OS_EBUSY;
     }
 
-    // A device whose detach was given up may still carry the address that
-    // usbd gave to this hub.
+    // A device whose detach was given up, or whose slot is off while its memory
+    // is still being freed, may carry the address that usbd gave to this hub.
     foreach(node, &controller->Devices) {
         XhciDevice_t* device = node->value;
-        if (device->UsbAddress == hubAddress && device->State != XHCI_DEVICE_DETACH_FAILED) {
+        if (device->UsbAddress == hubAddress && device->State != XHCI_DEVICE_RELEASE_PENDING &&
+            device->State != XHCI_DEVICE_DETACH_FAILED) {
             hub = device;
             break;
         }

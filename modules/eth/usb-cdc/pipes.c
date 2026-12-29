@@ -175,6 +175,18 @@ UsbCdcPipeFlush(
     return OS_EOK;
 }
 
+void
+UsbCdcPipeForget(
+    _In_ UsbCdcPipe_t* pipe)
+{
+    UsbCdcEventsLock();
+    __ForgetResults(pipe);
+    pipe->State = USBCDC_PIPE_CLOSED;
+    pipe->Pipe  = (UsbPipe_t) { 0 };
+    UsbCdcEventsUnlock();
+    __ResetSlots(pipe);
+}
+
 oserr_t
 UsbCdcPipeClose(
     _In_ UsbCdcPipe_t* pipe)
@@ -203,12 +215,7 @@ UsbCdcPipeClose(
         }
     }
 
-    UsbCdcEventsLock();
-    __ForgetResults(pipe);
-    pipe->State = USBCDC_PIPE_CLOSED;
-    pipe->Pipe  = (UsbPipe_t) { 0 };
-    UsbCdcEventsUnlock();
-    __ResetSlots(pipe);
+    UsbCdcPipeForget(pipe);
     return OS_EOK;
 }
 

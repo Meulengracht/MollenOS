@@ -23,7 +23,7 @@
 #ifndef __RP1_GEM_TRANSFER_H__
 #define __RP1_GEM_TRANSFER_H__
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 // A transmit that makes no progress for this long, while the link is up,
 // faults the session. Same as GENET.

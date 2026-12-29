@@ -1,8 +1,9 @@
 /**
  * I2C Controller Contract
  * The driver of an I2C controller implements this contract, for example the
- * driver of the Qualcomm GENI serial engines (modules/serial/i2c/qcom-geni)
- * and that of the Broadcom BSC controllers (modules/serial/i2c/brcmstb). The
+ * driver of the Qualcomm GENI serial engines (modules/serial/i2c/qcom-geni),
+ * that of the Broadcom BSC controllers (modules/serial/i2c/brcmstb) and that
+ * of the DesignWare core in Intel chipsets (modules/serial/i2c/designware). The
  * shared I2C library (modules/serial/i2c/common) holds the part that is the
  * same for all of them.
  * Other drivers call it directly on that driver, the way the HID driver calls
@@ -76,8 +77,12 @@
  * - completed (transfer_list only) is the number of messages that ran to their
  *   end. When status is not SUCCESS, it is the index in the list of the
  *   message that failed. It is 0 for a call that never reached the bus.
+ *   Some controllers take several messages at once and don't tell which one
+ *   failed, such as the DesignWare core. Their drivers count only the messages
+ *   that surely ended. The one that failed is then this one or a later one.
  * - read is the number of bytes placed in readBuffer, all of them only for
- *   SUCCESS. written counts the length of each write that went through. For
+ *   SUCCESS. written counts the length of each write that went through, or
+ *   surely went through where completed is counted that way. For
  *   DATA_NACK it also counts the bytes of the refused message that the
  *   controller reports it sent (the refused byte may count).
  * - OS_EINVALPARAMS: an address outside 0x08 to 0x77, no message, more than
@@ -94,9 +99,12 @@
  *   its driver found at the first transaction and logged once. Or the
  *   controller can't join the messages of this call, and nothing was sent. A
  *   driver may refuse a message of more than 32 bytes that another message
- *   follows. The BSC driver does, also for transfer. The same call will then
- *   always be refused, and other calls work. Every driver takes any call in
- *   which only the last message is longer than 32 bytes.
+ *   follows. The BSC driver does, also for transfer. A driver may also refuse
+ *   a list whose messages do not all have the same address. The DesignWare
+ *   driver does, as its controller can only change the address between two
+ *   transactions. The same call will then always be refused, and other calls
+ *   work. Every driver takes any call in which all messages have the same
+ *   address and only the last one is longer than 32 bytes.
  * - OS_ETIMEOUT: the controller's setup at its first transaction is still
  *   waiting for the bus. A later call may succeed.
  * - OS_ECANCELLED: the driver began to stop the controller before the

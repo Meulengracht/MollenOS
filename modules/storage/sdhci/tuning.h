@@ -27,11 +27,11 @@
  *   SD card, SDR104, SDR50, DDR50  CMD19, 64 bytes on four lines
  *
  * The card layer picks the command and the block size (SDDataTuning in
- * ../sd/host.h). request.c checks them against the kind of device in the
+ * ddk/sd/host.h). request.c checks them against the kind of device in the
  * bus settings. Linux's sdhci_send_tuning makes the same choice: 128 bytes
  * only for CMD21 on eight lines, 64 bytes otherwise.
  *
- * request.c runs one tuning request (SDDataTuning in ../sd/host.h) as one
+ * request.c runs one tuning request (SDDataTuning in ddk/sd/host.h) as one
  * run of the procedure, and calls these steps:
  *
  *   SDHCITuningBegin   Before the first tuning command: end the re-tuning
@@ -69,7 +69,7 @@
  * then runs SDHCITuningProcessRetune right after the request processing.
  * It takes the bit in the first step after the interrupt, also while a
  * request runs, ends the watch and queues SDHostEventRetuneWanted
- * (../sd/host.h). A running request goes on unchanged, and the card layer
+ * (ddk/sd/host.h). A running request goes on unchanged, and the card layer
  * sends a new tuning request before its next data request. So the host
  * sends the event at most once for each tuning that succeeded. A host in
  * mode 1 asks with a timer instead (the timer count of the capability

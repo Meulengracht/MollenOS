@@ -8,5 +8,5 @@ add_module_target(uhci ""
     queue.c
     transfer.c
 )
-target_link_libraries(uhci PRIVATE usb-common)
+target_link_libraries(uhci PRIVATE ddk-usb-hci)
 deploy_file_to_initrd(uhci "modules" uhci.yaml)

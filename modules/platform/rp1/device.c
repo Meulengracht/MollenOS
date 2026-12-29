@@ -34,7 +34,7 @@
  * DMA.
  */
 
-#include <controller-module.h>
+#include <ddk/platform/controller-module.h>
 #include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>

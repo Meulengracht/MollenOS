@@ -27,7 +27,7 @@
 #include <ddk/utils.h>
 #include <string.h>
 #include <stdlib.h>
-#include "../common/manager.h"
+#include <ddk/usb-hci/manager.h>
 #include "uhci.h"
 
 DDK_IRQ_HANDLER

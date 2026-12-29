@@ -48,26 +48,30 @@ SendPS2PortCommand(
     return PS2ReadData(0);
 }
 
-oserr_t
-PS2InterfaceTest(
-    _In_ int Index)
+// Runs the controller's test of the clock and data lines of a port. Response
+// receives the answer, PS2_FAILED_COMMAND when nothing came.
+static oserr_t
+__TestInterface(
+    _In_  int      portIndex,
+    _Out_ uint8_t* response)
 {
-    uint8_t Response;
-    PS2SendCommand(Index == 0 ? PS2_INTERFACETEST_PORT1 : PS2_INTERFACETEST_PORT2);
-
-    Response = PS2ReadData(0);
-    return (Response == PS2_INTERFACETEST_OK) ? OS_EOK : OS_EUNKNOWN;
+    PS2SendCommand(portIndex == 0 ? PS2_INTERFACETEST_PORT1 : PS2_INTERFACETEST_PORT2);
+    *response = PS2ReadData(0);
+    return (*response == PS2_INTERFACETEST_OK) ? OS_EOK : OS_EUNKNOWN;
 }
 
-oserr_t
-PS2ResetPort(
-    _In_ int Index)
+// Resets the device on a port. Response receives its first answer,
+// PS2_FAILED_COMMAND when nothing came.
+static oserr_t
+__ResetPort(
+    _In_  int      portIndex,
+    _Out_ uint8_t* response)
 {
-    uint8_t Response = SendPS2PortCommand(Index, PS2_RESET_PORT);
+    *response = SendPS2PortCommand(portIndex, PS2_RESET_PORT);
 
     // Check the response byte
     // Two results are ok, AA and FA
-    if (Response == PS2_SELFTEST || Response == PS2_ACK) {
+    if (*response == PS2_SELFTEST || *response == PS2_ACK) {
         (void)PS2ReadData(0); // We can recieve up to 3 bytes
         (void)PS2ReadData(0); // so don't ignore anything, but ignore errors
         return OS_EOK;
@@ -75,22 +79,41 @@ PS2ResetPort(
     return OS_EUNKNOWN;
 }
 
-unsigned int
-PS2IdentifyPort(
+// Logs a setup step that a port did not answer as expected. The second port has
+// no device on many machines, so its line is at debug level. In the line, 0xff
+// also stands for no answer at all (PS2ReadData).
+static void
+__LogPortStep(
+    _In_ int         portIndex,
+    _In_ const char* step,
+    _In_ uint8_t     command,
+    _In_ uint8_t     response)
+{
+    if (portIndex != 0) {
+        DEBUG("PS2: port %i: %s (0x%x) got 0x%x", portIndex, step, command, response);
+        return;
+    }
+    WARNING("PS2: port %i: %s (0x%x) got 0x%x", portIndex, step, command, response);
+}
+
+// Asks the device on a port for its ID. Returns 0xFFFFFFFF when none answers.
+static unsigned int
+__IdentifyPort(
     _In_ int portIndex)
 {
     uint8_t responseExtra;
     uint8_t response;
 
+    // A device that keeps scanning may still give its ID, so a failure here is
+    // only logged. Linux does the same (atkbd_deactivate in atkbd.c).
     response = SendPS2PortCommand(portIndex, PS2_DISABLE_SCANNING);
     if (response != PS2_ACK) {
-        ERROR(" > failed to disable scanning for port %i, response 0x%x", portIndex, response);
-        return 0xFFFFFFFF;
+        __LogPortStep(portIndex, "disable scanning", PS2_DISABLE_SCANNING, response);
     }
 
     response = SendPS2PortCommand(portIndex, PS2_IDENTIFY_PORT);
     if (response != PS2_ACK) {
-        ERROR(" > failed to identify port %i, response 0x%x", portIndex, response);
+        __LogPortStep(portIndex, "identify", PS2_IDENTIFY_PORT, response);
         return 0xFFFFFFFF;
     }
 
@@ -186,8 +209,8 @@ PS2PortWaitForState(
         }
     }
     if (Timeout == 0) {
-        WARNING("PS2-Command state timeout (%i != %i), command %u", 
-            *ActiveState, State, Command->Command);
+        WARNING("PS2: port %i: command 0x%x timed out in state %i, %u answer bytes came",
+            Port->Index, Command->Command, *ActiveState, Command->SyncObject);
         return OS_EUNKNOWN;
     }
     return OS_EOK;
@@ -214,9 +237,23 @@ PS2PortExecuteCommand(
 
     osStatus = PS2PortWrite(port, commandValue);
     if (osStatus != OS_EOK) {
+        WARNING("PS2: port %i: command 0x%x was not sent, the controller takes no byte (%u)",
+            port->Index, commandValue, osStatus);
         return osStatus;
     }
     return PS2PortWaitForState(port, command, PS2Free);
+}
+
+// Logs a command that the device did not acknowledge. The command still ends as
+// done, so the setup of the device goes on with its next step.
+static void
+__LogRefusedCommand(
+    _In_ const PS2Port_t* port)
+{
+    const PS2Command_t* command = &port->ActiveCommand;
+
+    WARNING("PS2: port %i: command 0x%x got 0x%x after %i retries",
+        port->Index, command->Command, command->Buffer[0], command->RetryCount);
 }
 
 /* PS2PortFinishCommand 
@@ -239,6 +276,7 @@ PS2PortFinishCommand(
                     PS2PortWrite(port, command->Command);
                     return OS_EUNKNOWN;
                 }
+                __LogRefusedCommand(port);
                 command->Command = PS2_FAILED_COMMAND;
                 command->State   = PS2Free;
                 // Go to next command
@@ -252,6 +290,7 @@ PS2PortFinishCommand(
                 // Go to next command
             }
             else {
+                __LogRefusedCommand(port);
                 command->Command = PS2_FAILED_COMMAND;
                 command->State   = PS2Free;
                 // Go to next command
@@ -275,12 +314,13 @@ PS2PortFinishCommand(
 }
 
 /* PS2PortInitialize
- * Initializes the given port and tries to identify the device on the port */
+ * Initializes the given port and tries to identify the device on the port. See ps2.h. */
 oserr_t
 PS2PortInitialize(
     _In_ PS2Port_t* port)
 {
     uint8_t tempValue;
+    uint8_t response;
     int     opt = 1;
 
     TRACE("[PS2PortInitialize] %i", port->Index);
@@ -302,11 +342,12 @@ PS2PortInitialize(
                &(struct ioset_event){ .data.context = port, .events = IOSETSYN });
     ioctl(port->event_descriptor, FIONBIO, &opt);
 
-    // Start out by doing an interface
-    // test on the given port
-    if (PS2InterfaceTest(port->Index) != OS_EOK) {
-        ERROR(" > ps2-port %i failed interface test", port->Index);
-        return OS_EUNKNOWN;
+    // Test the interface of the port. Controllers report errors for ports that
+    // work, so a failure is only logged. Linux runs no such test on the first port,
+    // and on the second one only when its loop test failed (i8042_check_aux).
+    if (__TestInterface(port->Index, &response) != OS_EOK) {
+        __LogPortStep(port->Index, "interface test",
+            port->Index == 0 ? PS2_INTERFACETEST_PORT1 : PS2_INTERFACETEST_PORT2, response);
     }
 
     // Select the correct port
@@ -316,38 +357,59 @@ PS2PortInitialize(
     PS2SendCommand(PS2_GET_CONFIGURATION);
     tempValue = PS2ReadData(0);
 
-    // Check if the port is enabled - otherwise return error
+    // Check if the port is enabled. A controller without a second port keeps the
+    // disabled bit of that port set.
     if (tempValue & (1 << (4 + port->Index))) {
+        if (port->Index != 0) {
+            DEBUG("PS2: the controller has no second port (configuration 0x%x)", tempValue);
+            return OS_ENOENT;
+        }
+        ERROR("PS2: port %i stays disabled (configuration 0x%x)", port->Index, tempValue);
         return OS_EUNKNOWN;
     }
-    tempValue |= (1 << port->Index); // Enable IRQ
 
-    // Write back the configuration
-    PS2SendCommand(PS2_SET_CONFIGURATION);
-    if (PS2WriteData(tempValue) != OS_EOK) {
+    // Keep the interrupts of both ports off. No port has a handler yet, and the
+    // setup polls. Each answer would raise a line that may still belong to the
+    // firmware. On a machine where the firmware handles it with an SMI, the CPU
+    // is then busy in the firmware when the first real interrupt comes. The self
+    // test may have turned them on again, so they are cleared here too. Linux also
+    // polls with both off (i8042_controller_init, i8042_check_aux).
+    tempValue &= ~(PS2_CONFIG_PORT1_IRQ | PS2_CONFIG_PORT2_IRQ);
+    if (PS2WriteConfiguration(tempValue) != OS_EOK) {
         ERROR(" > ps2-port %i failed to update configuration", port->Index);
         return OS_EUNKNOWN;
     }
 
-    // Reset the port
-    if (PS2ResetPort(port->Index) != OS_EOK) {
-        ERROR(" > ps2-port %i failed port reset", port->Index);
-        return OS_EUNKNOWN;
+    // Reset the device. An empty second port does not answer, which ends its setup.
+    // The keyboard may still answer the next command. Linux does not reset it
+    // at all unless it is asked to (atkbd_probe).
+    if (__ResetPort(port->Index, &response) != OS_EOK) {
+        __LogPortStep(port->Index, "reset", PS2_RESET_PORT, response);
+        if (port->Index != 0) {
+            DEBUG("PS2: port %i has no device", port->Index);
+            return OS_ENOENT;
+        }
     }
-    port->Signature = PS2IdentifyPort(port->Index);
-    TRACE(" > ps2-port %i device signature 0x%x", port->Index, port->Signature);
-    
-    // If the signature is ok - device present. main.c registers it once the
-    // line of the port's interrupt is known.
-    if (port->Signature != 0xFFFFFFFF) {
-        port->State = PortStateConnected;
+
+    port->Signature = __IdentifyPort(port->Index);
+    if (port->Signature == 0xFFFFFFFF) {
+        DEBUG("PS2: port %i has no device", port->Index);
+        return OS_ENOENT;
     }
+
+    // A device is present. main.c registers it once the line of the port's
+    // interrupt is known.
+    DEBUG("PS2: port %i has a device with signature 0x%x", port->Index, port->Signature);
+    port->State = PortStateConnected;
     return OS_EOK;
 }
 
 /**
  * @brief Prepares identical resources for keyboard and mouse fast handlers.
  * Reserve only when a device is present, so an unused port does not keep a line.
+ * The controller raises the line from the last step on. Linux uses the same order
+ * (i8042_setup_kbd). A byte that is in the buffer by then raises the line at once,
+ * and the handler takes it.
  */
 oserr_t
 PS2PortRegisterInterrupt(
@@ -355,35 +417,63 @@ PS2PortRegisterInterrupt(
     _In_ DeviceIo_t*        data,
     _In_ InterruptHandler_t handler)
 {
-    uint32_t count;
-    oserr_t status;
+    const char* step;
+    uint32_t    count;
+    oserr_t     status;
+    oserr_t     cleanupStatus;
 
+    // OS_EBUSY means that the line is reserved already, or that the kernel keeps
+    // it for the firmware.
     status = DeviceInterruptAllocate(&port->Interrupt, 1, 1, &count);
     if (status != OS_EOK) {
+        ERROR("PS2: port %i: reserving the interrupt failed: %u%s", port->Index, status,
+            status == OS_EBUSY ? " (the line is taken)" : "");
         return status;
     }
+
+    step = "setting the event";
     status = DeviceInterruptSetDescriptor(&port->Interrupt, 0, port->event_descriptor);
     if (status != OS_EOK) {
         goto cleanup;
     }
+
+    step = "adding the port memory";
     status = DeviceInterruptAddMemoryResource(&port->Interrupt, 0, (uintptr_t)port, sizeof(*port), 0);
     if (status != OS_EOK) {
         goto cleanup;
     }
+
+    step = "adding the data port";
     status = DeviceInterruptAddIoResource(&port->Interrupt, 0, data);
     if (status != OS_EOK) {
         goto cleanup;
     }
+
+    step = "setting the handler";
     status = DeviceInterruptSetHandler(&port->Interrupt, 0, handler);
     if (status != OS_EOK) {
         goto cleanup;
     }
+
+    step = "enabling";
     status = DeviceInterruptEnable(&port->Interrupt);
+    if (status != OS_EOK) {
+        goto cleanup;
+    }
+
+    step = "turning it on at the controller";
+    status = PS2EnablePortInterrupt(port->Index);
     if (status == OS_EOK) {
         return OS_EOK;
     }
+
 cleanup:
-    // Destroy retains ownership on failure, so later cleanup can retry safely.
-    DeviceInterruptDestroy(&port->Interrupt);
+    ERROR("PS2: port %i: %s failed for the interrupt: %u", port->Index, step, status);
+
+    // The interrupt keeps its state when this fails, so later cleanup can retry safely.
+    cleanupStatus = DeviceInterruptDestroy(&port->Interrupt);
+    if (cleanupStatus != OS_EOK) {
+        ERROR("PS2: port %i: releasing the interrupt failed: %u", port->Index, cleanupStatus);
+    }
     return status;
 }

@@ -47,7 +47,7 @@
  *   is full, the runtime keeps the message. The code does not depend on this
  *   and keeps no state across a send: the request handlers answer after their
  *   last use of the core, and the late reply of a wait is sent after its
- *   place is free (modules/graphics/common/wait_replies.c). The worker sends
+ *   place is free (librt/libddk/graphics/wait_replies.c). The worker sends
  *   those late replies with g_lock held.
  * - The worker waits inside the library in one place, the power cycle, while
  *   deviced answers. Request jobs run then, and the library allows that
@@ -84,7 +84,7 @@
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>
 #include <os/usched/usched.h>
-#include <session_handle/service.h>
+#include <ddk/session-handle/service.h>
 #include <stdlib.h>
 
 #include "device.h"

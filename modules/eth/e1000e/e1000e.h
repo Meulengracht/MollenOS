@@ -46,7 +46,7 @@
 #include <ddk/devices/bus.h>
 #include <ds/list.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "diagnostics.h"
 #include "family.h"
 #include "interrupt.h"

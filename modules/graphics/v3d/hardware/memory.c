@@ -27,7 +27,7 @@
  * allocates.
  */
 #include "private.h"
-#include <graphics/shm_storage.h>
+#include <ddk/graphics/shm_storage.h>
 #include <os/syslog.h>
 #include <stdlib.h>
 

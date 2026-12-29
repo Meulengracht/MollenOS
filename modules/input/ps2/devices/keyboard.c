@@ -338,8 +338,14 @@ PS2KeyboardInitialize(
                 port->device_data.keyboard.scancode_set);
     }
 
+    // The handler stays bound when the keyboard does not take this command, as it
+    // may send keys anyway. Linux keeps it as well (atkbd_connect does not look
+    // at the result of atkbd_activate).
     port->State = PortStateActive;
-    return PS2PortExecuteCommand(port, PS2_ENABLE_SCANNING, NULL);
+    if (PS2PortExecuteCommand(port, PS2_ENABLE_SCANNING, NULL) != OS_EOK) {
+        WARNING("PS2KeyboardInitialize: failed to enable scanning");
+    }
+    return OS_EOK;
 }
 
 oserr_t

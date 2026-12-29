@@ -23,7 +23,9 @@
 #ifndef __USB_HUB_H__
 #define __USB_HUB_H__
 
+#include <ddk/devices/device.h>
 #include <ddk/devices/usb.h>
+#include <usb/usb.h>
 #include <ds/list.h>
 #include <os/osdefs.h>
 
@@ -260,9 +262,52 @@ typedef struct HubEvents {
     bool                Stalled;
 } HubEvents_t;
 
+/**
+ * @brief Where a hub is in its life in this driver. main.c changes it.
+ * HUB_DEVICE_STARTING:    the job that got the hub sets it up. Its status
+ *     reports are not read yet.
+ * HUB_DEVICE_REGISTERING: the setup waits until usbd has registered the hub.
+ *     The hub holds nothing but memory of this driver then, so a removal does
+ *     not wait for that answer.
+ * HUB_DEVICE_READY:       the hub is set up. Its ports are served.
+ * HUB_DEVICE_LEAVING:     the hub is torn down, or will be by the job that
+ *     still sets it up. It gets no more requests.
+ */
+enum HubDeviceState {
+    HUB_DEVICE_STARTING,
+    HUB_DEVICE_REGISTERING,
+    HUB_DEVICE_READY,
+    HUB_DEVICE_LEAVING
+};
+
+/**
+ * @brief Whether usbd has a record of the hub that this driver must take back.
+ * HUB_NOT_REGISTERED: nothing was registered. After a failed UsbHubRegister there is
+ *     nothing to take back either, as that call cleans up after itself.
+ * HUB_REGISTERED:     UsbHubRegister has succeeded.
+ */
+enum HubRegistration {
+    HUB_NOT_REGISTERED,
+    HUB_REGISTERED
+};
+
+/**
+ * @brief One USB hub that the driver serves.
+ *
+ * RunState, RemoveReason and PortCalls belong to main.c. RemoveReason is valid when
+ * a removal has set HUB_DEVICE_LEAVING during the setup. PortCalls is the number of
+ * port calls of usbd that run now. The hub is not freed before it is 0. Subscription is the
+ * controller driver whose events the hub needs, or UUID_INVALID while the hub is
+ * not counted as a user of them (HubSubscribe).
+ */
 typedef struct HubDevice {
-    UsbDevice_t*  Base;
-    element_t     Header;
+    UsbDevice_t*            Base;
+    element_t               Header;
+    enum HubDeviceState     RunState;
+    enum DeviceRemoveReason RemoveReason;
+    unsigned int            PortCalls;
+    enum HubRegistration    Registration;
+    uuid_t                  Subscription;
     // Set when the hub is created and never changed.
     enum HubKind  Kind;
     // One bit per port: a failed link setup has been logged for it.
@@ -282,13 +327,70 @@ typedef struct HubDevice {
 } HubDevice_t;
 
 /**
+ * @brief Whether the hub is being removed. Every step that has waited looks here
+ * before it goes on, as a hub that leaves gets no more requests and logs nothing.
+ */
+static inline bool
+HubIsLeaving(
+    _In_ const HubDevice_t* hubDevice)
+{
+    return hubDevice->RunState == HUB_DEVICE_LEAVING;
+}
+
+/**
+ * @brief Creates the record of a hub in the state HUB_DEVICE_STARTING. Sends no
+ * request.
  *
- * @param usbDevice
- * @return
+ * @param usbDevice Description of the device. The hub frees it, also when this
+ *                  fails.
+ * @return The hub, or NULL without memory.
  */
 __EXTERN HubDevice_t*
 HubDeviceCreate(
-    _In_ UsbDevice_t *usbDevice);
+    _In_ UsbDevice_t* usbDevice);
+
+/**
+ * @brief Reads the descriptors of the hub and resets its status endpoint. Holds
+ * nothing but memory of the driver afterwards.
+ *
+ * @return OS_EOK, OS_ECANCELLED when a removal came in meanwhile, or the error of
+ *         the step that failed.
+ */
+__EXTERN oserr_t
+HubDeviceSetup(
+    _In_ HubDevice_t* hubDevice);
+
+/**
+ * @brief Allocates the status buffer and starts the status transfer. The hub must
+ * be registered with usbd and subscribed to the controller driver.
+ *
+ * @return OS_EOK, OS_ECANCELLED when a removal came in meanwhile, or the error of
+ *         the step that failed.
+ */
+__EXTERN oserr_t
+HubDeviceStartTransfer(
+    _In_ HubDevice_t* hubDevice);
+
+/**
+ * @brief Counts the hub as a user of the events of its controller driver, and
+ * subscribes to them for the first one. The caller holds the lock of the hub list,
+ * so that the requests of two hubs are sent in the order they are counted.
+ *
+ * @return OS_EOK, OS_EOOM when the driver serves too many controller drivers, or
+ *         OS_EUNKNOWN when the request could not be sent.
+ */
+__EXTERN oserr_t
+HubSubscribe(
+    _In_ HubDevice_t* hubDevice);
+
+/**
+ * @brief Takes back the count of HubSubscribe, and ends the subscription with the
+ * last hub. Does nothing for a hub that is not counted. The caller holds the lock
+ * of the hub list.
+ */
+__EXTERN void
+HubUnsubscribe(
+    _In_ HubDevice_t* hubDevice);
 
 /**
  * @brief Power and discover ports after publishing the hub's local lookup entry.
@@ -300,12 +402,31 @@ HubEnumeratePorts(
     _In_ HubDevice_t* hubDevice);
 
 /**
+ * @brief Waits for the event job of a hub and ends its status transfer.
  *
- * @param hubDevice
+ * The reason says what may still be done:
+ * - DeviceRemoveGone: the controller has ended the transfer. No request is sent,
+ *   and the buffer is freed.
+ * - DeviceRemoveGoneBusNotStopped: no request is sent. The buffer is kept in the
+ *   pool, as the controller may still write into it.
+ * - DeviceRemoveLeaving: the transfer is ended, and usbd is told if it has
+ *   registered the hub. If the controller does not confirm the end, the buffer is
+ *   kept.
+ *
+ * @param hubDevice Hub to stop, also one whose setup failed.
+ * @param reason Why the hub goes.
+ */
+__EXTERN void
+HubDeviceStop(
+    _In_ HubDevice_t*            hubDevice,
+    _In_ enum DeviceRemoveReason reason);
+
+/**
+ * @brief Frees the memory of a hub that is stopped, or that was never started.
  */
 __EXTERN void
 HubDeviceDestroy(
-    _In_ HubDevice_t *hubDevice);
+    _In_ HubDevice_t* hubDevice);
 
 /**
  *
@@ -443,16 +564,19 @@ HubInterrupt(
 
 /**
  * @brief Copy a periodic status report and schedule its blocking port work.
+ *
+ * Only a transfer that succeeded has written a report. A stall is recovered. Any
+ * other result is ignored, for example the cancel that a pulled hub gets.
  * 
  * @param hubDevice Published hub owning the periodic buffer.
- * @param stalled Whether the interrupt endpoint needs stall recovery.
+ * @param transferStatus Result of the transfer.
  * @param dataIndex Completed packet's offset in the periodic buffer.
  */
 __EXTERN void
 HubEventsQueue(
-    _In_ HubDevice_t* hubDevice,
-    _In_ bool         stalled,
-    _In_ size_t       dataIndex);
+    _In_ HubDevice_t*         hubDevice,
+    _In_ enum USBTransferCode transferStatus,
+    _In_ size_t               dataIndex);
 
 /**
  * @brief Schedule initial enumeration after publishing the hub locally.
@@ -465,6 +589,8 @@ HubEventsStart(
 
 /**
  * @brief Stop accepting status events and join port work before freeing the hub.
+ *
+ * The job ends after the request or the sleep it is in, when the hub leaves.
  * 
  * @param hubDevice Hub being removed from the local device lookup.
  */

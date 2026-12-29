@@ -35,7 +35,7 @@
 #include <gracht/server.h>
 #include <os/shm.h>
 #include <stdatomic.h>
-#include <virtio/virtio.h>
+#include <ddk/virtio/virtio.h>
 
 /** Device configuration exposes the maximum size of one data segment. */
 #define VIRTIO_BLK_F_SIZE_MAX (1ULL << 1)

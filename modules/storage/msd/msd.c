@@ -54,7 +54,9 @@ static const char* g_deviceProtocolNames[ProtocolCount] = {
 // device registration job, which holds no driver lock, and filed answers
 // before it sends its stat query back to this driver. The wait is limited to
 // __REGISTER_TIMEOUT_MS. A failure is only logged, with one error line.
-static void
+// A request that was sent and got no readable answer counts as registered, as filed
+// may list the disk all the same. The removal then unregisters it.
+static enum MsdRegistration
 __RegisterStorage(
         _In_ uuid_t       protocolServerId,
         _In_ uuid_t       deviceId,
@@ -67,7 +69,7 @@ __RegisterStorage(
     status = sys_storage_register(GetGrachtClient(), &msg.base, protocolServerId, deviceId, flags);
     if (status != 0) {
         ERROR("[msd] failed to send register for device %u: %i", deviceId, status);
-        return;
+        return MSD_NOT_REGISTERED;
     }
 
     // The register request holds nothing of this driver, so a request that
@@ -85,24 +87,25 @@ __RegisterStorage(
         } else {
             ERROR("[msd] no register result for device %u (errno %i)", deviceId, error);
         }
-        return;
+        return MSD_REGISTERED;
     }
 
     status = sys_storage_register_result(GetGrachtClient(), &msg.base, &result);
     if (status != 0) {
         ERROR("[msd] failed to read register result for device %u: %i", deviceId, status);
-        return;
+        return MSD_REGISTERED;
     }
 
     if (result != OS_EOK) {
         ERROR("[msd] filed rejected device %u: %u", deviceId, result);
+        return MSD_NOT_REGISTERED;
     }
+    return MSD_REGISTERED;
 }
 
-// Unregisters the disk without waiting for the result. MSDDeviceDestroy also
-// runs from OnUnload at process exit, while the device list is locked, and
-// the IPC response may never be read there. The request is abandoned so the client does
-// not keep the response around.
+// Unregisters the disk without waiting for the result. The answer would prove little, as
+// filed unmounts the disk only after it has answered. At process exit it may never be
+// read. The request is abandoned so the client does not keep the response around.
 static void
 __UnregisterStorage(
         _In_ uuid_t                             deviceId,
@@ -196,7 +199,7 @@ __GetDeviceProtocol(
 
 // Reads the configuration descriptor and copies the endpoints of the first
 // supported mass storage interface. A failed read is logged once and ends
-// the device creation.
+// the device setup. A read that ends with a pull is not logged.
 static oserr_t
 __GetDeviceConfiguration(
         _In_ MSDDevice_t* device)
@@ -206,6 +209,9 @@ __GetDeviceConfiguration(
     int                        i, j;
     
     status = UsbGetActiveConfigDescriptor(&device->Device->DeviceContext, &configuration);
+    if (status == USBTRANSFERCODE_CANCELLED || (status != USBTRANSFERCODE_SUCCESS && MsdDeviceIsLeaving(device))) {
+        return OS_ECANCELLED;
+    }
     if (status != USBTRANSFERCODE_SUCCESS) {
         ERROR("MSD device %u: failed to read the configuration descriptor (transfer code %u)",
               device->Device->Base.Id, status);
@@ -239,15 +245,155 @@ __GetDeviceConfiguration(
     return OS_EOK;
 }
 
-// Frees the reusable buffers, the endpoint copies, the USB device
-// description and the device itself. It does not tell filed, so the caller
-// unregisters the disk first if it was registered.
+// Frees the device description that from_sys_device made, with its texts.
 static void
-__FreeDevice(
+__FreeDescription(
+        _In_ UsbDevice_t* usbDevice)
+{
+    free(usbDevice->Base.Identification.Description);
+    free(usbDevice->Base.Identification.Manufacturer);
+    free(usbDevice->Base.Identification.Product);
+    free(usbDevice->Base.Identification.Revision);
+    free(usbDevice->Base.Identification.Serial);
+    free(usbDevice);
+}
+
+MSDDevice_t*
+MSDDeviceCreate(
+        _In_ UsbDevice_t* usbDevice)
+{
+    MSDDevice_t* msdDevice;
+
+    // Debug
+    TRACE("MSDDeviceCreate(DeviceId %u)", usbDevice->Base.Id);
+
+    // Allocate new resources
+    msdDevice = (MSDDevice_t*)malloc(sizeof(MSDDevice_t));
+    if (!msdDevice) {
+        ERROR("MSDDeviceCreate: failed to allocate device %u", usbDevice->Base.Id);
+        __FreeDescription(usbDevice);
+        return NULL;
+    }
+    memset(msdDevice, 0, sizeof(MSDDevice_t));
+
+    ELEMENT_INIT(&msdDevice->Header, (uintptr_t)usbDevice->Base.Id, msdDevice);
+    msdDevice->Device       = usbDevice;
+    msdDevice->State        = MSD_DEVICE_STARTING;
+    msdDevice->Registration = MSD_NOT_REGISTERED;
+    msdDevice->Transport    = MSD_TRANSPORT_WORKS;
+    usched_mtx_init(&msdDevice->CommandLock, USCHED_MUTEX_PLAIN);
+
+    if (usbDevice->Base.Identification.Serial) {
+        strncpy(
+                &msdDevice->Descriptor.Serial[0],
+                usbDevice->Base.Identification.Serial,
+                sizeof(msdDevice->Descriptor.Serial)
+        );
+    }
+    if (usbDevice->Base.Identification.Product) {
+        strncpy(
+                &msdDevice->Descriptor.Model[0],
+                usbDevice->Base.Identification.Product,
+                sizeof(msdDevice->Descriptor.Model)
+        );
+    }
+    return msdDevice;
+}
+
+oserr_t
+MSDDeviceSetup(
         _In_ MSDDevice_t* msdDevice)
 {
     oserr_t oserr;
 
+    oserr = __GetDeviceConfiguration(msdDevice);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+    if (MsdDeviceIsLeaving(msdDevice)) {
+        return OS_ECANCELLED;
+    }
+
+    // Debug
+    TRACE("MSD Device of Type %s and Protocol %s",
+          g_deviceTypeNames[msdDevice->Type],
+          g_deviceProtocolNames[msdDevice->Protocol]);
+
+    // Initialize the protocol selected from the USB interface. It logs its
+    // own failure.
+    oserr = MSDDeviceInitialize(msdDevice);
+    if (oserr != OS_EOK) {
+        return oserr;
+    }
+
+    // Allocate reusable buffers
+    oserr = BufferPoolAllocate(UsbRetrievePool(), sizeof(MsdCommandBlock_t),
+        (void**)&msdDevice->CommandBlock);
+    if (oserr != OS_EOK) {
+        ERROR("MSD device %u: failed to allocate the command block", msdDevice->Device->Base.Id);
+        return oserr;
+    }
+    oserr = BufferPoolAllocate(UsbRetrievePool(), sizeof(MsdCommandStatus_t),
+        (void**)&msdDevice->StatusBlock);
+    if (oserr != OS_EOK) {
+        ERROR("MSD device %u: failed to allocate the status block", msdDevice->Device->Base.Id);
+        return oserr;
+    }
+
+    // MSDDeviceStart logs its own failures, and a drive without a medium
+    // only at debug level. Nothing more is logged here, so a device that does
+    // not start prints at most one warning or error line.
+    return MSDDeviceStart(msdDevice);
+}
+
+enum MsdRegistration
+MSDDeviceRegisterStorage(
+        _In_ MSDDevice_t* msdDevice)
+{
+    uuid_t deviceId = msdDevice->Device->Base.Id;
+
+    // Wait for the disk service to finish loading
+    if (OSServiceWaitForFile(1000) != OS_EOK) {
+        ERROR("MSDDeviceRegisterStorage file service did not start, device %u is not registered", deviceId);
+        // TODO: what do
+        return MSD_NOT_REGISTERED;
+    }
+
+    // A disk that was pulled during that wait is not registered any more.
+    if (MsdDeviceIsLeaving(msdDevice)) {
+        return MSD_NOT_REGISTERED;
+    }
+
+    return __RegisterStorage(
+            GetNativeHandle(__crt_get_server_iod()),
+            deviceId,
+            SYS_STORAGE_FLAGS_REMOVABLE
+    );
+}
+
+void
+MSDDeviceUnregisterStorage(
+        _In_ MSDDevice_t*            msdDevice,
+        _In_ enum DeviceRemoveReason reason)
+{
+    // filed must not flush to a disk that is gone. When only the driver stops, the
+    // device may still be attached.
+    __UnregisterStorage(
+            msdDevice->Device->Base.Id,
+            reason == DeviceRemoveLeaving ?
+                SYS_STORAGE_UNREGISTER_REASON_DRIVER_STOPPING :
+                SYS_STORAGE_UNREGISTER_REASON_DISK_GONE
+    );
+}
+
+void
+MSDDeviceDestroy(
+        _In_ MSDDevice_t* msdDevice)
+{
+    oserr_t oserr;
+
+    // A block that the controller did not give back is NULL here. It stays in the
+    // pool until the driver is unloaded and UsbCleanup releases the whole pool.
     if (msdDevice->CommandBlock != NULL) {
         oserr = BufferPoolFree(UsbRetrievePool(), (void*)msdDevice->CommandBlock);
         if (oserr != OS_EOK) {
@@ -268,119 +414,6 @@ __FreeDevice(
     free(msdDevice->Out);
     free(msdDevice->Interrupt);
 
-    free(msdDevice->Device);
+    __FreeDescription(msdDevice->Device);
     free(msdDevice);
-}
-
-MSDDevice_t*
-MSDDeviceCreate(
-        _In_ UsbDevice_t* usbDevice)
-{
-    MSDDevice_t* msdDevice;
-
-    // Debug
-    TRACE("MSDDeviceCreate(DeviceId %u)", usbDevice->Base.Id);
-
-    // Allocate new resources
-    msdDevice = (MSDDevice_t*)malloc(sizeof(MSDDevice_t));
-    if (!msdDevice) {
-        ERROR("MSDDeviceCreate: failed to allocate device %u", usbDevice->Base.Id);
-        free(usbDevice);
-        return NULL;
-    }
-    memset(msdDevice, 0, sizeof(MSDDevice_t));
-
-    ELEMENT_INIT(&msdDevice->Header, (uintptr_t)usbDevice->Base.Id, msdDevice);
-    msdDevice->Device = usbDevice;
-
-    if (usbDevice->Base.Identification.Serial) {
-        strncpy(
-                &msdDevice->Descriptor.Serial[0],
-                usbDevice->Base.Identification.Serial,
-                sizeof(msdDevice->Descriptor.Serial)
-        );
-    }
-    if (usbDevice->Base.Identification.Product) {
-        strncpy(
-                &msdDevice->Descriptor.Model[0],
-                usbDevice->Base.Identification.Product,
-                sizeof(msdDevice->Descriptor.Model)
-        );
-    }
-
-    if (__GetDeviceConfiguration(msdDevice) != OS_EOK) {
-        goto Error;
-    }
-    
-    // Debug
-    TRACE("MSD Device of Type %s and Protocol %s",
-          g_deviceTypeNames[msdDevice->Type],
-          g_deviceProtocolNames[msdDevice->Protocol]);
-
-    // Initialize the protocol selected from the USB interface. It logs its
-    // own failure.
-    if (MSDDeviceInitialize(msdDevice) != OS_EOK) {
-        goto Error;
-    }
-
-    // Allocate reusable buffers
-    if (BufferPoolAllocate(UsbRetrievePool(), sizeof(MsdCommandBlock_t), 
-        (void**)&msdDevice->CommandBlock) != OS_EOK) {
-        ERROR("MSD device %u: failed to allocate the command block", usbDevice->Base.Id);
-        goto Error;
-    }
-    if (BufferPoolAllocate(UsbRetrievePool(), sizeof(MsdCommandStatus_t), 
-        (void**)&msdDevice->StatusBlock) != OS_EOK) {
-        ERROR("MSD device %u: failed to allocate the status block", usbDevice->Base.Id);
-        goto Error;
-    }
-
-    // MSDDeviceStart logs its own failures, and a drive without a medium
-    // only at debug level. Nothing more is logged here, so a device that does
-    // not start prints at most one warning or error line.
-    if (MSDDeviceStart(msdDevice) != OS_EOK) {
-        goto Error;
-    }
-    return msdDevice;
-
-Error:
-    // The device did not start, so it is not used again. It was never
-    // registered with filed, so it is only freed.
-    __FreeDevice(msdDevice);
-    return NULL;
-}
-
-void
-MSDDeviceRegisterStorage(
-        _In_ MSDDevice_t* msdDevice)
-{
-    uuid_t deviceId = msdDevice->Device->Base.Id;
-
-    // Wait for the disk service to finish loading
-    if (OSServiceWaitForFile(1000) != OS_EOK) {
-        ERROR("MSDDeviceRegisterStorage file service did not start, device %u is not registered", deviceId);
-        // TODO: what do
-        return;
-    }
-
-    __RegisterStorage(
-            GetNativeHandle(__crt_get_server_iod()),
-            deviceId,
-            SYS_STORAGE_FLAGS_REMOVABLE
-    );
-}
-
-oserr_t
-MSDDeviceDestroy(
-        _In_ MSDDevice_t*                       msdDevice,
-        _In_ enum sys_storage_unregister_reason reason)
-{
-    // Notify diskmanager
-    __UnregisterStorage(msdDevice->Device->Base.Id, reason);
-
-    // Flush existing requests?
-    // @todo
-
-    __FreeDevice(msdDevice);
-    return OS_EOK;
 }

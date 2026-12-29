@@ -35,5 +35,5 @@ add_module_target(rp1 ""
     steps.c
 )
 add_dependencies(rp1 contract_servers)
-target_link_libraries(rp1 PRIVATE platform-common)
+target_link_libraries(rp1 PRIVATE ddk-platform)
 deploy_file_to_initrd(rp1 "modules" rp1.yaml)

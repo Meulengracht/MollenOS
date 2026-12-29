@@ -27,7 +27,7 @@
  *    platform.c. "brcm,bcm2711-emmc2" gets the BCM2711 variant and
  *    "brcm,bcm2712-sdhci" the BCM2712 variant. Anything else is refused.
  * 2. Read the host's firmware node (DeviceFirmwareNodeRead) and decode the
- *    SD configuration from it (SDFirmwareDecode in ../sd/firmware.h). Then
+ *    SD configuration from it (SDFirmwareDecode in ddk/sd/firmware.h). Then
  *    find the register ranges in "reg" and "reg-names" (see below), and use
  *    SDHCI_PLATFORM_DEFAULT_BUS_WIDTH data lines when the node has no
  *    "bus-width". This reads firmware data only, so it works before
@@ -127,7 +127,7 @@
 
 #include <ddk/devices/device.h>
 #include <os/osdefs.h>
-#include "../sd/firmware.h"
+#include <ddk/sd/firmware.h>
 #include "board.h"
 #include "types.h"
 #include "variant.h"

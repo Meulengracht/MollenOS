@@ -47,8 +47,8 @@ static void __DumpCurrentState(
 
     TRACE("AHCI.Port[%i].CommandAndStatus 0x%x", port->Id,
             port->Registers->CommandAndStatus);
-    TRACE("AHCI.Port[%i].InterruptEnable 0x%x", port->Id,
-            port->Registers->InterruptEnable);
+    TRACE("AHCI.Port[%i].ArchIrqStateEnable 0x%x", port->Id,
+            port->Registers->ArchIrqStateEnable);
     TRACE("AHCI.Port[%i].InterruptStatus 0x%x", port->Id,
             port->Registers->InterruptStatus);
     TRACE("AHCI.Port[%i].CommandIssue 0x%x", port->Id,

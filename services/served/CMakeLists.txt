@@ -5,6 +5,7 @@ add_subdirectory(utils)
 
 set (ADDITONAL_SOURCES
     ${CMAKE_BINARY_DIR}/protocols/chef_served_service_server.c
+    ${CMAKE_BINARY_DIR}/protocols/sys_file_service_client.c
 )
 set_source_files_properties ( ${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE )
 
@@ -19,5 +20,5 @@ target_include_directories(served PRIVATE
         ${CMAKE_CURRENT_BINARY_DIR}
         include
 )
-add_dependencies(served service_servers)
+add_dependencies(served service_servers service_clients)
 deploy_file_to_initrd(served "services" served.yaml)

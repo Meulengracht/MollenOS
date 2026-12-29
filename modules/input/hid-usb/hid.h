@@ -23,9 +23,10 @@
 
 #include <ddk/devices/device.h>
 #include <ddk/devices/usb.h>
+#include <usb/usb.h>
 #include <ds/list.h>
 #include <os/osdefs.h>
-#include "../hid-common/hid.h"
+#include <ddk/hid/hid.h>
 
 /* HID Class Definitions 
  * Contains generic magic constants and definitions */

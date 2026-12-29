@@ -28,6 +28,7 @@
 #include <ddk/utils.h>
 #include <internal/_utils.h>
 #include <os/memory.h>
+#include <os/services/lookup.h>
 #include "manager.h"
 
 #include <ctt_storage_service_server.h>

@@ -4,7 +4,6 @@ if (NOT DEFINED VALI_BUILD)
     project(ValiPlatformModules)
 endif ()
 
-add_subdirectory(common)
 add_subdirectory(brcm-soc)
 add_subdirectory(qcom-tlmm)
 add_subdirectory(rp1)

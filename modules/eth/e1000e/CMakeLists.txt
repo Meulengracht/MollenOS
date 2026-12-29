@@ -22,7 +22,7 @@ add_module_target(e1000e "" ${GENERATED_SOURCES}
     transfer.c
 )
 add_dependencies(e1000e contract_servers service_clients)
-target_link_libraries(e1000e PRIVATE eth-common)
+target_link_libraries(e1000e PRIVATE ddk-eth)
 
 # The kinds of interrupt the driver asks for. "any" is MSI, then INTx. The other
 # values are for test images on QEMU, where MSI always works: "intx" asks for

@@ -53,7 +53,7 @@
 // the card's operating conditions register (OCR): bit 20 covers 3.2 to 3.3 V
 // and bit 21 covers 3.3 to 3.4 V. That is what the host provides when it
 // selects 3.3 V in the power control register. The card layer passes the
-// window on to ACMD41 and CMD1, see SD_OCR_VOLTAGE_MASK in ../sd/sd_commands.h,
+// window on to ACMD41 and CMD1, see SD_OCR_VOLTAGE_MASK in ddk/sd/sd_commands.h,
 // which defines only the whole range of these bits.
 #define SDHCI_OCR_330                ((1U << 20) | (1U << 21))
 

@@ -36,14 +36,14 @@
 #include <ddk/graphics/progress-record.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
-#include <display/protocol.h>
-#include <edid/edid.h>
+#include <ddk/display/protocol.h>
+#include <ddk/edid/edid.h>
 #include <os/osdefs.h>
 #include <os/types/grants.h>
 #include <os/types/handle.h>
 #include <os/usched/cond.h>
 #include <os/usched/mutex.h>
-#include <session_handle/service.h>
+#include <ddk/session-handle/service.h>
 #include <stdatomic.h>
 
 #include "record_futex.h"

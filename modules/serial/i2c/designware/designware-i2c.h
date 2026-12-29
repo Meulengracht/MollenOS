@@ -37,7 +37,7 @@
 
 #include <ddk/devices/bus.h>
 #include <ds/list.h>
-#include <i2c-controller.h>
+#include <ddk/i2c/i2c-controller.h>
 #include <os/osdefs.h>
 #include <os/usched/cond.h>
 

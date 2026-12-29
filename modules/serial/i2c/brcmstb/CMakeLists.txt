@@ -16,7 +16,7 @@ add_module_target(brcmstb-i2c "" ${GENERATED_SOURCES}
 )
 add_dependencies(brcmstb-i2c contract_servers)
 target_include_directories(brcmstb-i2c PRIVATE ${CMAKE_BINARY_DIR}/protocols)
-target_link_libraries(brcmstb-i2c PRIVATE i2c-common platform-common)
+target_link_libraries(brcmstb-i2c PRIVATE ddk-i2c ddk-platform)
 
 # The manifest goes into every ramdisk, as that of the GENI driver does. It
 # only matches the two DDC controllers of the Raspberry Pi 4 and 5.

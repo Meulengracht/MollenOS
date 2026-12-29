@@ -25,7 +25,7 @@
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/utils.h>
 #include <stdlib.h>
-#include "../common/manager.h"
+#include <ddk/usb-hci/manager.h>
 #include "ehci.h"
 
 DDK_IRQ_HANDLER

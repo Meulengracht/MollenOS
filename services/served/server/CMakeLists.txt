@@ -12,5 +12,5 @@ set_target_properties(served-server
         COMPILE_FLAGS "-Wno-address-of-packed-member"
 )
 target_include_directories(served-server PRIVATE ../include)
-target_link_libraries(served-server PRIVATE gracht libusb libds libddk c librt)
+target_link_libraries(served-server PRIVATE gracht libusb libds ddk-system c librt)
 target_link_libraries(served-server PUBLIC cjson chef)

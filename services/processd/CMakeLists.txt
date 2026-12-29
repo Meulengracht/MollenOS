@@ -48,7 +48,7 @@ set_target_properties(phoenix
             OUTPUT_NAME "phoenix"
             SUFFIX ".mos"
 )
-target_link_libraries(phoenix processd-debugger processd-pelib processd-services libds libddk librt gracht_static libm)
+target_link_libraries(phoenix processd-debugger processd-pelib processd-services libds ddk-system librt gracht_static libm)
 add_dependencies(phoenix service_servers)
 
 # setup kernel for boot folder

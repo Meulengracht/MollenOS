@@ -463,14 +463,15 @@ HCITransferBatchEnd(
 oserr_t
 HCIPipeSlotLimit(
     _In_  UsbManagerController_t* controller,
+    _In_  const USBAddress_t*     address,
     _Out_ uint32_t*               slotLimitOut)
 {
-    _CRT_UNUSED(controller);
+    const XhciDevice_t* device = XhciDeviceGet((XhciController_t*)controller, address);
 
     // A slot of a pipe lies within one memory page and takes one TRB. One
     // entry of the ring is its link TRB.
     *slotLimitOut = XHCI_RING_TRB_COUNT - 1;
-    return OS_EOK;
+    return device == NULL || XhciDeviceIsDetaching(device) ? OS_ENOENT : OS_EOK;
 }
 
 oserr_t
@@ -766,6 +767,28 @@ HCITransferFinalize(
     return OS_EOK;
 }
 
+// Whether the controller takes a transfer for its address. usbd's
+// enumeration of a port starts with a control request to endpoint 0 at
+// address 0, and only such a request may create a device record. Any other
+// request needs a device that is there and not detaching. So a late request
+// of an old driver never makes a record that is in the way of a new device.
+// A port has one device in use, so none is created beside it. That happens
+// when the answer to SET_ADDRESS was lost and usbd repeats the request.
+static bool
+__IsForKnownDevice(
+    _In_ XhciController_t*     controller,
+    _In_ UsbManagerTransfer_t* transfer)
+{
+    const XhciDevice_t* device = XhciDeviceGet(controller, &transfer->Address);
+
+    if (device != NULL) {
+        return !XhciDeviceIsDetaching(device);
+    }
+    return transfer->Type == USBTRANSFER_TYPE_CONTROL && transfer->Address.DeviceAddress == 0 &&
+           (transfer->Address.EndpointAddress & 0x0F) == 0 &&
+           XhciDeviceGetOnPort(controller, &transfer->Address) == NULL;
+}
+
 oserr_t
 HCITransferQueue(
     _In_ UsbManagerTransfer_t* transfer)
@@ -781,6 +804,10 @@ HCITransferQueue(
     }
     if (controller->State != XHCI_CONTROLLER_RUNNING) {
         return OS_EBUSY;
+    }
+
+    if (!__IsForKnownDevice(controller, transfer)) {
+        return OS_ENOENT;
     }
 
     endpoint = XhciEndpointGetOrCreate(controller, transfer);
@@ -865,7 +892,7 @@ HCITransferQueue(
         }
 
         if (XhciTransferIsSetAddress(transfer, &address)) {
-            oserr = XhciDeviceSetAddress(controller, device, transfer, address);
+            oserr = XhciDeviceSetAddress(controller, device, transfer);
             if (oserr == OS_EINCOMPLETE) {
                 transfer->State = USBTRANSFER_STATE_QUEUED;
                 return OS_EOK;

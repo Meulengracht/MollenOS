@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  * 
  * Virtio network driver: the PCI device, its two packet queues and its
- * interrupt. The common Ethernet code (modules/eth/common) has the netadapter
+ * interrupt. The common Ethernet code (librt/libddk/eth) has the netadapter
  * protocol, the client session and the packet pools. It calls this driver
  * through the callbacks in struct EthernetOperations.
  *
@@ -35,9 +35,9 @@
 #include <ddk/interrupts/interrupt.h>
 #include <ds/list.h>
 #include <stdatomic.h>
-#include <virtio/virtio.h>
+#include <ddk/virtio/virtio.h>
 
-#include "../../eth/common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 // Device feature bit: the device fills a checksum the driver asks for in a
 // transmit header (VIRTIO_NET_HDR_F_NEEDS_CSUM).

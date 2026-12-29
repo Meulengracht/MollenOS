@@ -21,9 +21,9 @@
 #include <os/osdefs.h>
 #include <limits.h>
 
-#include "../common/manager.h"
-#include "../common/scheduler/scheduler.h"
-#include "../common/hci.h"
+#include <ddk/usb-hci/manager.h>
+#include <ddk/usb-hci/scheduler/scheduler.h>
+#include <ddk/usb-hci/hci.h>
 
 // forward declarations
 typedef struct EHCIController EhciController_t;

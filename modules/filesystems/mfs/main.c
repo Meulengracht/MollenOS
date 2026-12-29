@@ -25,7 +25,7 @@
 #define __need_minmax
 
 #include <ddk/utils.h>
-#include <fs/common.h>
+#include <ddk/fs/common.h>
 #include <os/types/file.h>
 #include <os/handle.h>
 #include <os/shm.h>

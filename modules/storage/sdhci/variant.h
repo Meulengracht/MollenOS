@@ -26,7 +26,7 @@
 #define __SDHCI_VARIANT_H__
 
 #include <os/osdefs.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "types.h"
 
 // Bits for SDHCIVariant_t.Flags.

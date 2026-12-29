@@ -21,7 +21,7 @@
 #include <string.h>
 #include <usb/usb.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "descriptors.h"
 
 // Sizes of the descriptors read here, up to the last field this driver uses.

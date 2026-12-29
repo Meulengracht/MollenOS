@@ -20,7 +20,7 @@ target_link_libraries(deviced-pci-hosts PRIVATE
     deviced-headers
     deviced-firmware
     vali-fdt-headers
-    libddk
+    ddk-system
     libds
     libos-api
     c

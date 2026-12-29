@@ -27,7 +27,7 @@
 #include <threads.h>
 #include <stdlib.h>
 
-#include "../common/manager.h"
+#include <ddk/usb-hci/manager.h>
 #include "ohci.h"
 
 DDK_IRQ_HANDLER

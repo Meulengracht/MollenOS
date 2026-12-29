@@ -14,6 +14,6 @@ add_module_target(usb-cdc "" ${GENERATED_SOURCES}
     pipes.c
 )
 add_dependencies(usb-cdc contract_servers service_clients)
-target_link_libraries(usb-cdc PRIVATE eth-common libusb)
+target_link_libraries(usb-cdc PRIVATE ddk-eth libusb)
 
 deploy_file_to_initrd(usb-cdc "modules" usb-cdc.yaml)

@@ -10,7 +10,7 @@ set (MODULE_HEADERS
 )
 
 # The report descriptor parser and the report handler are in the HID common
-# library (../hid-common). This module is the USB transport.
+# library (librt/libddk/hid). This module is the USB transport.
 add_module_target(hid ""
         ${MODULE_HEADERS}
         ${ADDITONAL_SOURCES}
@@ -19,5 +19,5 @@ add_module_target(hid ""
         main.c
 )
 add_dependencies(hid contract_servers)
-target_link_libraries(hid PRIVATE libusb hid-common)
+target_link_libraries(hid PRIVATE libusb ddk-hid)
 deploy_file_to_initrd(hid "modules" hid.yaml)

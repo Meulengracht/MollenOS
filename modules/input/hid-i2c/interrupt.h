@@ -17,21 +17,26 @@
  * I2C HID interrupt: the fast handler, the check of the line's trigger, and
  * the setup and teardown of the line.
  *
- * Why the line must be an edge line (I10 of docs/acpi-input-design.md): the
- * device holds its pin asserted until every report has been read, and only
- * an I2C read can make it let go. A fast handler can't do an I2C read, and
- * Vali has no way to keep a line masked from the interrupt until the driver
- * has read (Linux uses IRQF_ONESHOT for that). A level line would fire again
- * after every acknowledge until the read is done, which can keep a CPU busy
- * for good. So the bus gives the line of an active-low pin as a rising-edge
- * line (the PDC turns the falling edge of the pin into it), and the driver
- * refuses a level line with one log line.
+ * The device holds its pin asserted until every report has been read, and only
+ * an I2C read can make it let go. A fast handler can't do an I2C read. So the
+ * fast handler touches no device. It counts the interrupt and signals an event
+ * descriptor, and the worker reads the device (I10 of docs/acpi-input-design.md).
+ * What the worker does depends on the trigger of the line:
  *
- * With an edge line the fast handler touches no device. It counts the
- * interrupt and signals an event descriptor. The worker then reads reports
- * until the device answers "no report" (protocol.c). An edge that comes
- * while the worker still reads is latched by the interrupt controller, the
- * handler runs and the worker reads once more afterwards.
+ *   Edge line   The line fires once when the pin gets asserted. The worker
+ *               reads reports until the device answers "no report" (protocol.c),
+ *               as no new edge comes before that. An edge that comes while the
+ *               worker still reads is latched by the interrupt controller, the
+ *               handler runs and the worker reads once more afterwards.
+ *   Level line  The line fires as long as the pin is asserted. It is reserved as
+ *               a one-shot line (docs/interrupt-oneshot-design.md): the kernel
+ *               masks it at each interrupt and keeps it masked. The worker reads
+ *               one report and then tells the kernel that it is done
+ *               (I2CHidInterruptDone), which unmasks the line. A device with
+ *               another report fires the line again.
+ *
+ * The bus gives the line of a GpioInt pin as an edge line. An Interrupt
+ * descriptor can have either trigger.
  */
 
 #ifndef __I2C_HID_INTERRUPT_H__
@@ -77,26 +82,43 @@ enum I2CHidEventLog {
 };
 
 /**
- * @brief The interrupt line of one device. SignalFailures counts the failed
- * signals of the fast handler that the module has taken. EventLog tells
- * whether a failure of the handler or of the descriptor was logged.
- */
-typedef struct I2CHidInterrupt {
-    DeviceInterrupt_t         Source;
-    I2CHidInterruptShared_t   Shared;
-    int                       EventDescriptor;
-    enum I2CHidInterruptState State;
-    uint32_t                  SignalFailures;
-    enum I2CHidEventLog       EventLog;
-} I2CHidInterrupt_t;
-
-/**
  * @brief The trigger of a device's line, as the bus describes it.
  */
 enum I2CHidLineTrigger {
     I2C_HID_LINE_EDGE,
     I2C_HID_LINE_LEVEL
 };
+
+/**
+ * @brief Whether the kernel keeps a level line masked for the driver.
+ * I2C_HID_HOLD_NONE: the next interrupt can come. An edge line is always here.
+ * I2C_HID_HOLD_ACTIVE: an interrupt was taken, and the line stays masked until
+ * the driver has read the device and says that it is done.
+ * I2C_HID_HOLD_FAILED: saying so failed. No interrupt comes any more.
+ */
+enum I2CHidLineHold {
+    I2C_HID_HOLD_NONE,
+    I2C_HID_HOLD_ACTIVE,
+    I2C_HID_HOLD_FAILED
+};
+
+/**
+ * @brief The interrupt line of one device. Trigger must be set before
+ * I2CHidInterruptSetup. Hold is protected by the module lock (device.c).
+ * SignalFailures counts the failed signals of the fast handler that the module
+ * has taken. EventLog tells whether a failure of the handler or of the
+ * descriptor was logged.
+ */
+typedef struct I2CHidInterrupt {
+    DeviceInterrupt_t         Source;
+    I2CHidInterruptShared_t   Shared;
+    int                       EventDescriptor;
+    enum I2CHidInterruptState State;
+    enum I2CHidLineTrigger    Trigger;
+    enum I2CHidLineHold       Hold;
+    uint32_t                  SignalFailures;
+    enum I2CHidEventLog       EventLog;
+} I2CHidInterrupt_t;
 
 /**
  * @brief Whether the bus lets other devices share the line.
@@ -121,7 +143,8 @@ typedef struct I2CHidLine {
  * and signals the event descriptor. It reads and writes no register.
  * @param interruptTable Kernel functions, of which only EventSignal is used.
  * @param context The resource table registered for this handler.
- * @return IRQSTATUS_HANDLED. The handler can't ask the device whether it
+ * @return IRQSTATUS_HANDLED, which keeps a level line masked until
+ *         I2CHidInterruptDone. The handler can't ask the device whether it
  *         raised the line, so the driver only takes a line the bus does not
  *         share (I2CHidInterruptQueryLine).
  */
@@ -147,8 +170,10 @@ I2CHidInterruptQueryLine(
 /**
  * @brief Open the event descriptor, reserve the line with the bus, install
  * the fast handler and turn delivery on. The bus has the GPIO controller's
- * driver connect the pin when the line is reserved.
- * @param interrupt Zeroed or torn-down interrupt state.
+ * driver connect the pin when the line is reserved. A level line is reserved
+ * as a one-shot line that nobody else can share. It may fire, and be held,
+ * before this call returns.
+ * @param interrupt Zeroed or torn-down interrupt state, with Trigger set.
  * @param device    Device the interrupt belongs to.
  * @param name      Name of the device in the log line of a failure.
  * @param index     The bus's index of the line.
@@ -163,9 +188,22 @@ I2CHidInterruptSetup(
     _In_    uint32_t           index);
 
 /**
+ * @brief Tell the kernel that the interrupt of a level line is handled, so it
+ * unmasks the line. The caller must be the job that makes the device's
+ * transfers. That job is done before the interrupt is destroyed, so the two
+ * calls never overlap.
+ * @param interrupt Interrupt state after a good I2CHidInterruptSetup.
+ * @return OS_EOK, or the error of the DDK. The line then stays masked.
+ */
+__EXTERN oserr_t
+I2CHidInterruptDone(
+    _In_ I2CHidInterrupt_t* interrupt);
+
+/**
  * @brief Destroy the interrupt. Waits for a running handler, and the bus has
- * the pin disconnected. The event descriptor stays open and in the I/O set,
- * as the event loop may still read it: I2CHidInterruptDetach removes it.
+ * the pin disconnected. The kernel also ends the hold of a level line. The
+ * event descriptor stays open and in the I/O set, as the event loop may still
+ * read it: I2CHidInterruptDetach removes it.
  * Does nothing when no reservation was made.
  * @return OS_EOK, or the destroy error. The state is kept on failure, and the
  *         shared memory must then stay valid.
@@ -209,7 +247,8 @@ I2CHidInterruptIsEvent(
  * @brief Reset the event counter, then take the interrupts the fast handler
  * counted. Resetting first means a handler that runs after this point
  * signals again, so its interrupt always gets a wake-up. Failures counted by
- * the handler are logged here.
+ * the handler are logged here. An interrupt of a level line sets Hold to
+ * I2C_HID_HOLD_ACTIVE. The caller must hold the module lock.
  * @return The number of interrupts since the last call.
  */
 __EXTERN uint32_t

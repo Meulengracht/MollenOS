@@ -23,12 +23,17 @@
  * around every call into an adapter. The events lock is the only lock the
  * event handlers take (see events.h). The list of adapters is changed with
  * both locks held, so either one is enough to walk it.
+ *
+ * Every job that makes a request for an adapter holds the adapter lock until it
+ * is done with the adapter, also while it waits for the answer. So a removal
+ * that has the lock knows that no other job uses the adapter.
  */
 
 #include <ctt_driver_service_server.h>
 #include <ctt_netadapter_service.h>
 #include <ctt_usbhost_service_client.h>
 #include <ddk/convert.h>
+#include <usb/convert.h>
 #include <ddk/utils.h>
 #include <internal/_utils.h>
 #include <os/usched/cond.h>
@@ -260,7 +265,7 @@ __DestroyAdapters(void)
     while (element != NULL) {
         // The element is freed with its adapter.
         next = element->next;
-        status = UsbCdcAdapterDestroy(element->value);
+        status = UsbCdcAdapterDestroy(element->value, DeviceRemoveLeaving);
         if (status == OS_EOK) {
             __ReleaseAdapter(element->value);
         }
@@ -305,6 +310,9 @@ OnUnload(void)
     if (left != 0) {
         ERROR("USB CDC unload: %i adapters could not be stopped, the USB controller driver keeps "
               "their packet memory mapped", left);
+        // A removal that waits for the adapter lock can still free a buffer of
+        // these adapters, so the pool of the buffers must stay.
+        return;
     }
     UsbCleanup();
 }
@@ -316,6 +324,40 @@ OnEvent(
     // The driver has no interrupt. Every event belongs to the gracht server.
     (void)event;
     return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+OnDeviceRemove(
+    _In_ uuid_t                  deviceId,
+    _In_ enum DeviceRemoveReason reason)
+{
+    UsbCdcAdapter_t* adapter;
+    oserr_t          status;
+
+    // The setup of the device, the worker and the calls of the client hold this
+    // lock over all of their waits. deviced sends the device before its removal,
+    // and jobs get the lock in the order they asked for it. So a setup that
+    // still runs ends first. It leaves the adapter in the list, or none when it
+    // failed.
+    EthernetLock();
+    adapter = list_find_value(&g_adapters, (void*)(uintptr_t)deviceId);
+    if (adapter == NULL) {
+        EthernetUnlock();
+        return OS_ENOENT;
+    }
+
+    status = UsbCdcAdapterDestroy(adapter, reason);
+    if (status != OS_EOK) {
+        ERROR("USB CDC %u: letting the device go failed: %u", deviceId, status);
+        EthernetUnlock();
+        return status;
+    }
+
+    // From here on no job of the driver can find the adapter.
+    __ReleaseAdapter(adapter);
+    EthernetUnlock();
+    DEBUG("USB CDC %u: the device is gone, the driver let it go", deviceId);
+    return OS_EOK;
 }
 
 void
@@ -359,7 +401,7 @@ ctt_driver_register_device_invocation(
     status = UsbCdcAdapterStart(adapter);
     if (status != OS_EOK) {
         ERROR("USB CDC %u: starting the link reports failed (%u), the adapter is not used", device->Base.Id, status);
-        status = UsbCdcAdapterDestroy(adapter);
+        status = UsbCdcAdapterDestroy(adapter, DeviceRemoveLeaving);
         if (status == OS_EOK) {
             __ReleaseAdapter(adapter);
         } else {

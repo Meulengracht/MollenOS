@@ -42,35 +42,62 @@ memdup(void* mem, size_t size)
     return dup;
 }
 
-static void __SubscribeToController(uuid_t driverId)
+oserr_t
+HubSubscribe(
+    _In_ HubDevice_t* hubDevice)
 {
+    uuid_t                   driverId = hubDevice->Base->DeviceContext.controller_driver_id;
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(driverId);
-    int    foundIndex = -1;
+    int                      foundIndex = -1;
 
     for (int i = 0; i < 16; i++) {
         if (g_Subscriptions[i].driverId == driverId) {
-            return;
+            g_Subscriptions[i].references++;
+            hubDevice->Subscription = driverId;
+            return OS_EOK;
         }
         if (foundIndex == -1 && !g_Subscriptions[i].driverId) {
             foundIndex = i;
         }
     }
 
-    ctt_usbhost_subscribe(GetGrachtClient(), &msg.base);
+    if (foundIndex == -1) {
+        ERROR("USB hub %u: the driver serves too many USB controller drivers", hubDevice->Base->Base.Id);
+        return OS_EOOM;
+    }
+
+    if (ctt_usbhost_subscribe(GetGrachtClient(), &msg.base) != 0) {
+        ERROR("USB hub %u: the subscription to the events of USB controller driver %u could not be sent",
+              hubDevice->Base->Base.Id, driverId);
+        return OS_EUNKNOWN;
+    }
     g_Subscriptions[foundIndex].driverId   = driverId;
     g_Subscriptions[foundIndex].references = 1;
+    hubDevice->Subscription = driverId;
+    return OS_EOK;
 }
 
-static void __UnsubscribeToController(uuid_t driverId)
+void
+HubUnsubscribe(
+    _In_ HubDevice_t* hubDevice)
 {
+    uuid_t                   driverId = hubDevice->Subscription;
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(driverId);
+
+    if (driverId == UUID_INVALID) {
+        return;
+    }
+    hubDevice->Subscription = UUID_INVALID;
 
     for (int i = 0; i < 16; i++) {
         if (g_Subscriptions[i].driverId == driverId) {
             g_Subscriptions[i].references--;
             if (!g_Subscriptions[i].references) {
                 g_Subscriptions[i].driverId = 0;
-                ctt_usbhost_unsubscribe(GetGrachtClient(), &msg.base);
+                if (ctt_usbhost_unsubscribe(GetGrachtClient(), &msg.base) != 0) {
+                    WARNING("USB hub %u: the end of the subscription to USB controller driver %u could not be sent",
+                            hubDevice->Base->Base.Id, driverId);
+                }
             }
             return;
         }
@@ -204,20 +231,37 @@ static oserr_t __GetHubDescriptor(
     return OS_EOK;
 }
 
-static HubDevice_t* __CreateHubDevice(
+// Frees a device description. from_sys_device copies every string of it.
+static void
+__FreeDescription(
+    _In_ UsbDevice_t* usbDevice)
+{
+    free(usbDevice->Base.Identification.Description);
+    free(usbDevice->Base.Identification.Manufacturer);
+    free(usbDevice->Base.Identification.Product);
+    free(usbDevice->Base.Identification.Revision);
+    free(usbDevice->Base.Identification.Serial);
+    free(usbDevice);
+}
+
+HubDevice_t*
+HubDeviceCreate(
     _In_ UsbDevice_t* usbDevice)
 {
     HubDevice_t* hubDevice;
-    TRACE("__CreateHubDevice(usbDevice=0x%" PRIxIN ")", usbDevice);
+    TRACE("HubDeviceCreate(usbDevice=0x%" PRIxIN ")", usbDevice);
 
     hubDevice = (HubDevice_t*) malloc(sizeof(HubDevice_t));
     if (!hubDevice) {
-        ERROR("__CreateHubDevice hubDevice is null");
+        ERROR("HubDeviceCreate no memory for hub %u", usbDevice->Base.Id);
+        __FreeDescription(usbDevice);
         return NULL;
     }
 
     memset(hubDevice, 0, sizeof(HubDevice_t));
     ELEMENT_INIT(&hubDevice->Header, (uintptr_t)usbDevice->Base.Id, hubDevice);
+    hubDevice->RunState = HUB_DEVICE_STARTING;
+    hubDevice->Subscription = UUID_INVALID;
     hubDevice->TransferId = UUID_INVALID;
     hubDevice->Events.Job = UUID_INVALID;
     hubDevice->Base = usbDevice;
@@ -238,6 +282,9 @@ HubEnumeratePorts(
     // A shared power supply does not replace each port's logical power request.
     for (unsigned int i = 1; i <= hubDevice->PortCount; i++) {
         osStatus = HubPowerOnPort(hubDevice, i);
+        if (HubIsLeaving(hubDevice)) {
+            return;
+        }
         if (osStatus != OS_EOK) {
             ERROR("__EnumeratePorts failed to power on port %u", i);
         }
@@ -245,11 +292,17 @@ HubEnumeratePorts(
 
     // Wait for the specified power on delay
     thrd_sleep(&(struct timespec) { .tv_nsec = hubDevice->PowerOnDelay * NSEC_PER_MSEC }, NULL);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
 
     // Now we iterate through each port again, get the connection status and
     // then send a notification to the usb service that its ready for enumeration
     for (unsigned int i = 1; i <= hubDevice->PortCount; i++) {
         osStatus = HubGetPortStatus(hubDevice, i, &portStatus);
+        if (HubIsLeaving(hubDevice)) {
+            return;
+        }
         if (osStatus != OS_EOK) {
             ERROR("__EnumeratePorts failed to get status for port %u", i);
             continue;
@@ -260,66 +313,74 @@ HubEnumeratePorts(
         if (portStatus.Status & HUB_PORT_STATUS_CONNECTED) {
             if (portStatus.Change & HUB_PORT_CHANGE_CONNECTED) {
                 HubPortClearChange(hubDevice, i, HUB_FEATURE_C_PORT_CONNECTION);
+                if (HubIsLeaving(hubDevice)) {
+                    return;
+                }
             }
             UsbEventPort(hubDevice->Base->Base.Id, i);
+            if (HubIsLeaving(hubDevice)) {
+                return;
+            }
         }
     }
 }
 
-HubDevice_t*
-HubDeviceCreate(
-    _In_ UsbDevice_t* usbDevice)
+oserr_t
+HubDeviceSetup(
+    _In_ HubDevice_t* hubDevice)
 {
-    HubDevice_t*         hubDevice;
-    uint8_t              interruptEpAddress;
-    enum USBTransferCode transferStatus;
-    oserr_t              oserr;
-
-    TRACE("HubDeviceCreate(usbDevice=0x%" PRIxIN ")", usbDevice);
-
-    hubDevice = __CreateHubDevice(usbDevice);
-    if (!hubDevice) {
-        return NULL;
-    }
+    oserr_t oserr;
+    TRACE("HubDeviceSetup(hubDevice=0x%" PRIxIN ")", hubDevice);
 
     oserr = __GetDeviceConfiguration(hubDevice);
+    if (HubIsLeaving(hubDevice)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
-        goto error_exit;
+        ERROR("HubDeviceSetup failed to read the configuration of hub %u: %u", hubDevice->Base->Base.Id, oserr);
+        return oserr;
     }
 
     oserr = __GetHubDescriptor(hubDevice);
+    if (HubIsLeaving(hubDevice)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
-        goto error_exit;
+        ERROR("HubDeviceSetup failed to read the descriptor of hub %u: %u", hubDevice->Base->Base.Id, oserr);
+        return oserr;
     }
 
     // Make sure we at-least found an interrupt endpoint
     if (!hubDevice->Interrupt) {
-        ERROR("HubDeviceCreate HUB endpoint (in, interrupt) did not exist");
-        goto error_exit;
+        ERROR("HubDeviceSetup HUB endpoint (in, interrupt) did not exist");
+        return OS_ENOENT;
     }
 
     // Reset interrupt ep
-    interruptEpAddress = USB_ENDPOINT_ADDRESS(hubDevice->Interrupt->Address);
-    if (UsbEndpointReset(&hubDevice->Base->DeviceContext, interruptEpAddress) != OS_EOK) {
-        ERROR("HubDeviceCreate failed to reset endpoint (interrupt)");
-        goto error_exit;
+    oserr = UsbEndpointReset(&hubDevice->Base->DeviceContext,
+                             USB_ENDPOINT_ADDRESS(hubDevice->Interrupt->Address));
+    if (HubIsLeaving(hubDevice)) {
+        return OS_ECANCELLED;
     }
+    if (oserr != OS_EOK) {
+        ERROR("HubDeviceSetup failed to reset endpoint (interrupt)");
+        return oserr;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+HubDeviceStartTransfer(
+    _In_ HubDevice_t* hubDevice)
+{
+    oserr_t oserr;
 
     // Allocate a ringbuffer for use
-    if (BufferPoolAllocate(UsbRetrievePool(), 0x100, (void**)&hubDevice->Buffer) != OS_EOK) {
-        ERROR("HubDeviceCreate failed to allocate reusable buffer (interrupt-buffer)");
-        goto error_exit;
-    }
-
-    // Subscripe to the usb controller for events
-    __SubscribeToController(usbDevice->DeviceContext.controller_driver_id);
-
-    // Register us with the usb stack before enumerating ports
-    oserr = UsbHubRegister(hubDevice->Base, (int)hubDevice->PortCount,
-                           hubDevice->HubCharacteristics);
+    oserr = BufferPoolAllocate(UsbRetrievePool(), 0x100, (void**)&hubDevice->Buffer);
     if (oserr != OS_EOK) {
-        ERROR("HubDeviceCreate failed to register hub with usb stack");
-        goto error_exit;
+        ERROR("HubDeviceStartTransfer failed to allocate reusable buffer (interrupt-buffer)");
+        hubDevice->Buffer = NULL;
+        return oserr;
     }
 
     // Install interrupt pipe
@@ -336,43 +397,86 @@ HubDeviceCreate(
     );
 
     oserr = UsbTransferQueuePeriodic(&hubDevice->Base->DeviceContext, &hubDevice->Transfer, &hubDevice->TransferId);
+    if (HubIsLeaving(hubDevice)) {
+        return OS_ECANCELLED;
+    }
     if (oserr != OS_EOK) {
-        ERROR("HubDeviceCreate failed to install interrupt transfer: %u", oserr);
-        goto error_exit;
+        ERROR("HubDeviceStartTransfer failed to install interrupt transfer: %u", oserr);
+        return oserr;
     }
 
     DEBUG("USB hub %u: usb %04x:%04x %s hub with %u ports",
-          usbDevice->Base.Id, usbDevice->Base.VendorId, usbDevice->Base.ProductId,
+          hubDevice->Base->Base.Id, hubDevice->Base->Base.VendorId, hubDevice->Base->Base.ProductId,
           hubDevice->Kind == HUB_KIND_SUPERSPEED ? "SuperSpeed" : "USB 2", hubDevice->PortCount);
-    return hubDevice;
+    return OS_EOK;
+}
 
-error_exit:
-    if (hubDevice != NULL) {
-        HubDeviceDestroy(hubDevice);
+// Ends the status transfer on the controller. Returns whether the buffer of the
+// transfer may be freed.
+static bool
+__EndTransfer(
+    _In_ HubDevice_t*            hubDevice,
+    _In_ enum DeviceRemoveReason reason)
+{
+    oserr_t oserr;
+
+    // The transfer was never started, so the controller does not know the
+    // buffer.
+    if (hubDevice->TransferId == UUID_INVALID) {
+        return true;
     }
-    return NULL;
+
+    switch (reason) {
+        case DeviceRemoveGone:
+            return true;
+        case DeviceRemoveGoneBusNotStopped:
+            DEBUG("USB hub %u: the status buffer is kept, as the USB controller may still write it",
+                  hubDevice->Base->Base.Id);
+            return false;
+        case DeviceRemoveLeaving:
+            break;
+    }
+
+    oserr = UsbTransferDequeuePeriodic(&hubDevice->Base->DeviceContext, hubDevice->TransferId);
+    if (oserr != OS_EOK) {
+        WARNING("USB hub %u: ending the status transfer failed (%u), its buffer is not freed",
+                hubDevice->Base->Base.Id, oserr);
+        return false;
+    }
+    return true;
+}
+
+void
+HubDeviceStop(
+    _In_ HubDevice_t*            hubDevice,
+    _In_ enum DeviceRemoveReason reason)
+{
+    HubEventsStop(hubDevice);
+
+    // A buffer that is kept stays allocated in the pool until the driver is
+    // unloaded and UsbCleanup releases the whole pool.
+    if (hubDevice->Buffer != NULL) {
+        if (__EndTransfer(hubDevice, reason)) {
+            BufferPoolFree(UsbRetrievePool(), hubDevice->Buffer);
+        }
+        hubDevice->Buffer = NULL;
+    }
+
+    // usbd has forgotten a pulled hub before the driver hears of it. In any
+    // other case usbd removes the devices behind the hub now. A failure is logged
+    // by the call.
+    if (reason == DeviceRemoveLeaving && hubDevice->Registration == HUB_REGISTERED) {
+        UsbHubUnregister(hubDevice->Base->Base.Id);
+        hubDevice->Registration = HUB_NOT_REGISTERED;
+    }
 }
 
 void
 HubDeviceDestroy(
     _In_ HubDevice_t* hubDevice)
 {
-    HubEventsStop(hubDevice);
-
-    // Destroy the interrupt channel
-    if (hubDevice->TransferId != UUID_INVALID) {
-        UsbTransferDequeuePeriodic(&hubDevice->Base->DeviceContext, hubDevice->TransferId);
-    }
-
-    // unregister all ports
-    UsbHubUnregister(hubDevice->Base->Base.Id);
-
-    __UnsubscribeToController(hubDevice->Base->DeviceContext.controller_driver_id);
-
-    if (hubDevice->Buffer != NULL) {
-        BufferPoolFree(UsbRetrievePool(), hubDevice->Buffer);
-    }
-    free(hubDevice->Base);
+    free(hubDevice->Interrupt);
+    __FreeDescription(hubDevice->Base);
     free(hubDevice);
 }
 
@@ -381,36 +485,81 @@ static void __HandleConnectionChange(
     _In_ uint8_t      portIndex)
 {
     HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_CONNECTION);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     UsbEventPort(hubDevice->Base->Base.Id, portIndex);
 }
 
+// How long a hub or a port cools down after an over-current, before it gets
+// power again. Linux waits the same times (hub_event and port_event).
+#define __HUB_COOL_DOWN_MS  500
+#define __PORT_COOL_DOWN_MS 100
+
+/**
+ * @brief Handles the over-current change of the hub itself.
+ *
+ * The change is cleared once, on every hub. Only a hub that reports
+ * over-current for all of its ports together (global mode) needs more. Its
+ * ports have lost their power, so the USB stack is told that the devices are
+ * gone, and the ports are powered on and scanned again after a pause. A hub
+ * in any other mode reports each port on its own (__HandlePortOverCurrentEvent).
+ *
+ * The handler does not wait for the over-current to end. The hub reports
+ * another change when it does.
+ */
 static void __HandleHubOverCurrentEvent(
     _In_ HubDevice_t* hubDevice)
 {
-    // unregister all devices
-    for (uint8_t i = 1; i <= hubDevice->PortCount; i++) {
-        UsbPortError(hubDevice->Base->Base.Id, i);
-    }
+    HubStatus_t hubStatus;
+    oserr_t     osStatus;
 
-    // we have to wait for the overcurrent status bit to clear
-    while (1) {
-        HubStatus_t hubStatus;
-        oserr_t  osStatus = HubGetStatus(hubDevice, &hubStatus);
-        if (osStatus != OS_EOK) {
-            ERROR("__HandleHubOverCurrentEvent failed to get hub status");
-            return;
-        }
-
-        if (!(hubStatus.Status & HUB_STATUS_OVERCURRENT_ACTIVE)) {
-            osStatus = HubClearChange(hubDevice, HUB_CHANGE_OVERCURRENT);
-            if (osStatus != OS_EOK) {
-                ERROR("__HandleHubOverCurrentEvent failed to clear overcurrent change");
+    if (__IsHubOverCurrentGlobal(hubDevice)) {
+        for (unsigned int i = 1; i <= hubDevice->PortCount; i++) {
+            osStatus = UsbPortError(hubDevice->Base->Base.Id, (uint8_t)i);
+            if (HubIsLeaving(hubDevice)) {
+                return;
             }
-            break;
+            if (osStatus != OS_EOK) {
+                ERROR("USB hub %u: reporting port %u to the USB stack after an over-current failed: %u",
+                      hubDevice->Base->Base.Id, i, osStatus);
+            }
         }
     }
 
+    osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_OVER_CURRENT);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
+    if (osStatus != OS_EOK) {
+        ERROR("USB hub %u: clearing the over-current change of the hub failed: %u",
+              hubDevice->Base->Base.Id, osStatus);
+    }
+    if (!__IsHubOverCurrentGlobal(hubDevice)) {
+        return;
+    }
+
+    thrd_sleep(&(struct timespec) { .tv_nsec = __HUB_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     HubEnumeratePorts(hubDevice);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
+
+    osStatus = HubGetStatus(hubDevice, &hubStatus);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
+    if (osStatus != OS_EOK) {
+        ERROR("USB hub %u: reading the hub status after an over-current failed: %u",
+              hubDevice->Base->Base.Id, osStatus);
+        return;
+    }
+    if (hubStatus.Status & HUB_STATUS_OVERCURRENT_ACTIVE) {
+        ERROR("USB hub %u: the over-current of the hub has not ended", hubDevice->Base->Base.Id);
+    }
 }
 
 static void __EnumerateSinglePort(
@@ -419,6 +568,9 @@ static void __EnumerateSinglePort(
 {
     PortStatus_t portStatus;
     oserr_t   osStatus = HubPowerOnPort(hubDevice, portIndex);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     if (osStatus != OS_EOK) {
         ERROR("__EnumerateSinglePort failed to power on port %u", portIndex);
         return;
@@ -426,8 +578,14 @@ static void __EnumerateSinglePort(
 
     // Wait for the specified power on delay
     thrd_sleep(&(struct timespec) { .tv_nsec = hubDevice->PowerOnDelay * NSEC_PER_MSEC }, NULL);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
 
     osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     if (osStatus != OS_EOK) {
         ERROR("__EnumerateSinglePort failed to get status for port %u", portIndex);
         return;
@@ -438,35 +596,79 @@ static void __EnumerateSinglePort(
     if (portStatus.Status & HUB_PORT_STATUS_CONNECTED) {
         if (portStatus.Change & HUB_PORT_CHANGE_CONNECTED) {
             HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_CONNECTION);
+            if (HubIsLeaving(hubDevice)) {
+                return;
+            }
         }
         UsbEventPort(hubDevice->Base->Base.Id, portIndex);
     }
 }
 
+/**
+ * @brief Handles the over-current change of a port.
+ *
+ * The change is cleared once, on every hub. The clear is done here, and
+ * HubPortChangesToClear leaves the change out. A hub in global mode handles
+ * all of its ports together (__HandleHubOverCurrentEvent). On any other hub
+ * the port has lost its power, so the USB stack is told that the device is
+ * gone, and the port is powered on and scanned again after a pause.
+ *
+ * The handler does not wait for the over-current to end. The hub reports
+ * another change when it does.
+ */
 static void __HandlePortOverCurrentEvent(
     _In_ HubDevice_t* hubDevice,
     _In_ uint8_t      portIndex)
 {
-    UsbPortError(hubDevice->Base->Base.Id, portIndex);
+    struct HubPortState portState;
+    PortStatus_t        portStatus;
+    oserr_t             osStatus;
 
-    // we have to wait for the overcurrent status bit to clear
-    while (1) {
-        PortStatus_t portStatus;
-        oserr_t   osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);
-        if (osStatus != OS_EOK) {
-            ERROR("__HandlePortOverCurrentEvent failed to get hub status");
+    if (!__IsHubOverCurrentGlobal(hubDevice)) {
+        osStatus = UsbPortError(hubDevice->Base->Base.Id, portIndex);
+        if (HubIsLeaving(hubDevice)) {
             return;
         }
-
-        if (!(portStatus.Status & HUB_STATUS_OVERCURRENT_ACTIVE)) {
-            osStatus = HubPortClearChange(hubDevice, portIndex, HUB_PORT_CHANGE_OVERCURRENT);
-            if (osStatus != OS_EOK) {
-                ERROR("__HandlePortOverCurrentEvent failed to clear overcurrent change");
-            }
-            break;
+        if (osStatus != OS_EOK) {
+            ERROR("USB hub %u: reporting the over-current of port %u to the USB stack failed: %u",
+                  hubDevice->Base->Base.Id, portIndex, osStatus);
         }
     }
+
+    osStatus = HubPortClearChange(hubDevice, portIndex, HUB_FEATURE_C_PORT_OVER_CURRENT);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
+    if (osStatus != OS_EOK) {
+        ERROR("USB hub %u: clearing the over-current change of port %u failed: %u",
+              hubDevice->Base->Base.Id, portIndex, osStatus);
+    }
+    if (__IsHubOverCurrentGlobal(hubDevice)) {
+        return;
+    }
+
+    thrd_sleep(&(struct timespec) { .tv_nsec = __PORT_COOL_DOWN_MS * NSEC_PER_MSEC }, NULL);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     __EnumerateSinglePort(hubDevice, portIndex);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
+
+    osStatus = HubGetPortStatus(hubDevice, portIndex, &portStatus);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
+    if (osStatus != OS_EOK) {
+        ERROR("USB hub %u: reading the status of port %u after an over-current failed: %u",
+              hubDevice->Base->Base.Id, portIndex, osStatus);
+        return;
+    }
+    HubPortStateDecode(hubDevice->Kind, portStatus.Status, &portState);
+    if (portState.OverCurrent) {
+        ERROR("USB hub %u: the over-current of port %u has not ended", hubDevice->Base->Base.Id, portIndex);
+    }
 }
 
 // Clears the change bits of a port that need no handling of their own. A
@@ -484,6 +686,9 @@ __ClearPortChanges(
 
     for (unsigned int i = 0; i < count; i++) {
         oserr = HubPortClearChange(hubDevice, portIndex, features[i]);
+        if (HubIsLeaving(hubDevice)) {
+            return;
+        }
         if (oserr != OS_EOK) {
             ERROR("USB hub %u: clearing change feature %u of port %u failed: %u",
                   hubDevice->Base->Base.Id, features[i], portIndex, oserr);
@@ -526,6 +731,9 @@ __RecoverLink(
     WARNING("USB hub %u: the link of port %u failed, its device is removed and the port gets a warm reset",
             hubDevice->Base->Base.Id, portIndex);
     oserr = UsbPortError(hubDevice->Base->Base.Id, portIndex);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     if (oserr != OS_EOK) {
         ERROR("USB hub %u: reporting the failed port %u to the USB stack failed: %u",
               hubDevice->Base->Base.Id, portIndex, oserr);
@@ -533,6 +741,9 @@ __RecoverLink(
 
     // HubResetPort picks the warm reset by the state of the link.
     oserr = HubResetPort(hubDevice, portIndex);
+    if (HubIsLeaving(hubDevice)) {
+        return;
+    }
     if (oserr == OS_ENOENT) {
         // The port is empty now. A new device shows as a connection change.
         return;
@@ -562,16 +773,29 @@ HubInterrupt(
     if (changeMap[0] & 0x1) {
         HubStatus_t hubStatus;
         oserr_t  osStatus = HubGetStatus(hubDevice, &hubStatus);
+        if (HubIsLeaving(hubDevice)) {
+            return;
+        }
         if (osStatus != OS_EOK) {
             ERROR("HubInterrupt failed to get hub status");
         }
         else {
             if (hubStatus.Change & HUB_CHANGE_LOCAL_POWER) {
-                // change to local power source
+                // The hub gained or lost its own power supply. The driver does
+                // not use that, but the hub reports the change until it is cleared.
+                osStatus = HubClearChange(hubDevice, HUB_FEATURE_C_HUB_LOCAL_POWER);
+                if (HubIsLeaving(hubDevice)) {
+                    return;
+                }
+                if (osStatus != OS_EOK) {
+                    ERROR("USB hub %u: clearing the local power change failed: %u",
+                          hubDevice->Base->Base.Id, osStatus);
+                }
             }
             if (hubStatus.Change & HUB_CHANGE_OVERCURRENT) {
-                if (__IsHubOverCurrentGlobal(hubDevice)) {
-                    __HandleHubOverCurrentEvent(hubDevice);
+                __HandleHubOverCurrentEvent(hubDevice);
+                if (HubIsLeaving(hubDevice)) {
+                    return;
                 }
             }
         }
@@ -582,6 +806,9 @@ HubInterrupt(
     for (uint8_t i = 1; i <= hubDevice->PortCount; i++) {
         if (changeMap[i / 8] & (1 << (i % 8))) {
             oserr_t osStatus = HubGetPortStatus(hubDevice, i, &portStatus);
+            if (HubIsLeaving(hubDevice)) {
+                return;
+            }
             if (osStatus != OS_EOK) {
                 ERROR("HubInterrupt failed to get port %u status", i);
                 continue;
@@ -589,16 +816,23 @@ HubInterrupt(
 
             if (portStatus.Change & HUB_PORT_CHANGE_CONNECTED) {
                 __HandleConnectionChange(hubDevice, i);
+                if (HubIsLeaving(hubDevice)) {
+                    return;
+                }
             }
             if (portStatus.Change & HUB_PORT_CHANGE_OVERCURRENT) {
-                if (!__IsHubOverCurrentGlobal(hubDevice)) {
-                    __HandlePortOverCurrentEvent(hubDevice, i);
+                __HandlePortOverCurrentEvent(hubDevice, i);
+                if (HubIsLeaving(hubDevice)) {
+                    return;
                 }
             }
 
             // The other changes only have to be cleared. Which bits a hub
             // has depends on its kind.
             __ClearPortChanges(hubDevice, i, portStatus.Change);
+            if (HubIsLeaving(hubDevice)) {
+                return;
+            }
             if (hubDevice->Kind != HUB_KIND_SUPERSPEED) {
                 continue;
             }
@@ -609,6 +843,9 @@ HubInterrupt(
             HubPortStateDecode(hubDevice->Kind, portStatus.Status, &portState);
             if (HubPortNeedsWarmReset(hubDevice->Kind, &portState)) {
                 __RecoverLink(hubDevice, i);
+                if (HubIsLeaving(hubDevice)) {
+                    return;
+                }
             }
         }
     }

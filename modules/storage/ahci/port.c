@@ -73,7 +73,7 @@ AhciPortStop(
 
     // ST must clear before FRE. CR and FR acknowledge that the controller has
     // stopped fetching commands and writing received FIS memory respectively.
-    WRITE_VOLATILE(port->Registers->InterruptEnable, 0);
+    WRITE_VOLATILE(port->Registers->ArchIrqStateEnable, 0);
     status = READ_VOLATILE(port->Registers->CommandAndStatus);
     WRITE_VOLATILE(port->Registers->CommandAndStatus, status & ~AHCI_PORT_ST);
     
@@ -158,7 +158,7 @@ AhciPortInitiateSetup(
     TRACE("AhciPortInitiateSetup CommandAndStatus=0x%x", status);
 
     // Make sure the port has stopped
-    WRITE_VOLATILE(port->Registers->InterruptEnable, 0);
+    WRITE_VOLATILE(port->Registers->ArchIrqStateEnable, 0);
     if (status & (AHCI_PORT_ST | AHCI_PORT_FRE | AHCI_PORT_CR | AHCI_PORT_FR)) {
         WRITE_VOLATILE(port->Registers->CommandAndStatus, status & ~AHCI_PORT_ST);
     }
@@ -382,7 +382,7 @@ AhciPortStart(
             AHCI_PORT_IE_TFEE | // Task File Error
             AHCI_PORT_IE_CPDE;  // Cold Presence Detect
     TRACE("AhciPortStart IE=0x%x", status);
-    WRITE_VOLATILE(port->Registers->InterruptEnable, status);
+    WRITE_VOLATILE(port->Registers->ArchIrqStateEnable, status);
 
     // Make sure AHCI_PORT_CR and AHCI_PORT_FR is not set
     WaitForConditionWithFault(hung, (

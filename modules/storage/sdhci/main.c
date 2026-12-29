@@ -115,8 +115,8 @@
 #include <os/usched/usched.h>
 #include <stdlib.h>
 
-#include "../sd/disks.h"
-#include "../sd/teardown.h"
+#include <ddk/sd/disks.h>
+#include <ddk/sd/teardown.h>
 #include "controller.h"
 #include "interrupt.h"
 #include "pci.h"

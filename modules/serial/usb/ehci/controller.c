@@ -27,7 +27,7 @@
 #include <ddk/utils.h>
 #include <os/barrier.h>
 #include <os/device.h>
-#include "../common/hci.h"
+#include <ddk/usb-hci/hci.h>
 #include "ehci.h"
 #include <threads.h>
 #include <stdlib.h>

@@ -18,7 +18,7 @@ add_library(deviced-core STATIC
 target_link_libraries(deviced-core PRIVATE
     deviced-headers
     gracht
-    libddk
+    ddk-system
     libds
     libos-api
     c

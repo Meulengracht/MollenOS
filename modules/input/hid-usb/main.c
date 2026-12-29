@@ -25,6 +25,7 @@
 #include <ddk/utils.h>
 #include <errno.h>
 #include <ddk/convert.h>
+#include <usb/convert.h>
 #include <ds/list.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>

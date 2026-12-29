@@ -23,12 +23,12 @@ set_source_files_properties (${ADDITONAL_SOURCES} PROPERTIES GENERATED TRUE)
 
 # The module holds the generic SDHCI engine, the controller variants
 # (standard, BCM2711 and BCM2712) and the board hooks of PCI hosts and of
-# device tree hosts such as the Raspberry Pi 4. The SD card layer (../sd) is built
-# once as the sd-common library and linked in below. It holds the decoder of
-# the slot's firmware description, SD card and MMC device setup, sector I/O,
-# the storage adapter that publishes a ready card as a disk, and the slot that
-# owns the card's life from detection to removal. sd-common also holds the
-# generated ctt_storage server, so it is not listed here.
+# device tree hosts such as the Raspberry Pi 4. The SD card layer is built
+# once as the ddk-sd library (librt/libddk/sd) and linked in below. It holds
+# the decoder of the slot's firmware description, SD card and MMC device setup,
+# sector I/O, the storage adapter that publishes a ready card as a disk, and
+# the slot that manages the card's life from detection to removal. ddk-sd also
+# holds the generated ctt_storage server, so it is not listed here.
 add_module_target(sdhci ""
     ${ADDITONAL_SOURCES}
 
@@ -51,6 +51,6 @@ add_module_target(sdhci ""
     variants/bcm2712.c
     variants/standard.c
 )
-target_link_libraries(sdhci PRIVATE sd-common)
+target_link_libraries(sdhci PRIVATE ddk-sd)
 add_dependencies(sdhci contract_servers)
 deploy_file_to_initrd(sdhci "modules" sdhci.yaml)

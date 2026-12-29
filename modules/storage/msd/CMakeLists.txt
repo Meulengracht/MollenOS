@@ -17,5 +17,5 @@ add_dependencies(msd contract_servers)
 target_include_directories(msd PRIVATE
         ../sata
 )
-target_link_libraries(msd PRIVATE libusb)
+target_link_libraries(msd PRIVATE libusb ddk-storage)
 deploy_file_to_initrd(msd "modules" msd.yaml)

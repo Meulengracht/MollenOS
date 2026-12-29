@@ -23,7 +23,7 @@
 #ifndef __E1000E_MDIO_H__
 #define __E1000E_MDIO_H__
 
-#include "../common/mdio.h"
+#include <ddk/eth/mdio.h>
 
 DECL_STRUCT(E1000eController);
 

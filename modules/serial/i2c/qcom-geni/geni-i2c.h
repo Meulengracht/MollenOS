@@ -51,7 +51,7 @@
 #include <os/osdefs.h>
 #include <os/usched/cond.h>
 
-#include <i2c-controller.h>
+#include <ddk/i2c/i2c-controller.h>
 
 #include "engine.h"
 #include "interrupt.h"

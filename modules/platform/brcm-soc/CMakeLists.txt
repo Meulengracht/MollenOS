@@ -38,5 +38,5 @@ add_module_target(brcm-soc ""
     pm.c
 )
 add_dependencies(brcm-soc contract_servers)
-target_link_libraries(brcm-soc PRIVATE platform-common)
+target_link_libraries(brcm-soc PRIVATE ddk-platform)
 deploy_file_to_initrd(brcm-soc "modules" brcm-soc.yaml)

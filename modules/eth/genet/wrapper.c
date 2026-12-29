@@ -25,7 +25,7 @@
 
 #include "registers.h"
 #include "wrapper.h"
-#include "../common/diagnostics.h"
+#include <ddk/eth/diagnostics.h>
 
 bool
 GenetWrapperMatchesDevice(

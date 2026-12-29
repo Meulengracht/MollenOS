@@ -4,8 +4,7 @@ if (NOT DEFINED VALI_BUILD)
     project(ValiStorageModules)
 endif ()
 
-# build storage modules
-add_subdirectory(hid-common)
+# build input modules
 add_subdirectory(hid-usb)
 add_subdirectory(hid-i2c)
 

@@ -4,7 +4,6 @@ if (NOT DEFINED VALI_BUILD)
     project(vali-modules-eth)
 endif ()
 
-add_subdirectory(common)
 add_subdirectory(e1000e)
 add_subdirectory(genet)
 add_subdirectory(rp1-gem)

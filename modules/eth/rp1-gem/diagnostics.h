@@ -25,7 +25,7 @@
 #include <os/osdefs.h>
 #include <stdint.h>
 
-#include "../common/diagnostics.h"
+#include <ddk/eth/diagnostics.h>
 
 DECL_STRUCT(Rp1GemController);
 

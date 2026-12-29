@@ -130,18 +130,21 @@ __SpeedId(
     }
 }
 
-// Both lookups skip a device whose detach was given up. Its record stays
-// until the controller is torn down, while usbd may give its port and its
-// USB address to a new device.
-static XhciDevice_t*
-__DeviceGet(
-    _In_ XhciController_t* controller,
-    _In_ USBAddress_t*     address)
+// The lookups skip a device whose slot is off and one whose detach was given
+// up. The record of the first stays until its memory is freed, the record of
+// the second until the controller is torn down. usbd may give the port and the
+// USB address to a new device before that.
+XhciDevice_t*
+XhciDeviceGet(
+    _In_ XhciController_t*   controller,
+    _In_ const USBAddress_t* address)
 {
     foreach(node, &controller->Devices) {
         XhciDevice_t* device = node->value;
         if (device->HubAddress == address->HubAddress &&
             device->PortAddress == address->PortAddress &&
+            device->UsbAddress == address->DeviceAddress &&
+            device->State != XHCI_DEVICE_RELEASE_PENDING &&
             device->State != XHCI_DEVICE_DETACH_FAILED) {
             return device;
         }
@@ -149,6 +152,54 @@ __DeviceGet(
     return NULL;
 }
 
+bool
+XhciDeviceIsDetaching(
+    _In_ const XhciDevice_t* device)
+{
+    return device->State == XHCI_DEVICE_DETACHING || device->State == XHCI_DEVICE_RELEASE_PENDING;
+}
+
+XhciDevice_t*
+XhciDeviceGetOnPort(
+    _In_ XhciController_t*   controller,
+    _In_ const USBAddress_t* address)
+{
+    foreach(node, &controller->Devices) {
+        XhciDevice_t* device = node->value;
+        if (device->HubAddress == address->HubAddress &&
+            device->PortAddress == address->PortAddress &&
+            device->State != XHCI_DEVICE_DETACH_FAILED && !XhciDeviceIsDetaching(device)) {
+            return device;
+        }
+    }
+    return NULL;
+}
+
+// Reports the end of a detach to the request that waits for it, once.
+static void
+__EndDetach(
+    _In_ XhciDevice_t* device,
+    _In_ oserr_t       status)
+{
+    UsbManagerDetach_t* detach = device->Detach;
+
+    device->Detach = NULL;
+    UsbManagerDetachEnded(detach, status);
+}
+
+void
+XhciDevicesFailDetaches(
+    _In_ XhciController_t* controller)
+{
+    foreach(node, &controller->Devices) {
+        __EndDetach(node->value, OS_EDEVFAULT);
+    }
+}
+
+// Finds the device that has a USB address now. A device whose slot is off
+// (XHCI_DEVICE_RELEASE_PENDING) is skipped as well. usbd frees the address when
+// the detach has answered, and may give it to a new device while the memory of
+// the old record still waits to be freed.
 static XhciDevice_t*
 __DeviceGetByUsbAddress(
     _In_ XhciController_t* controller,
@@ -156,7 +207,8 @@ __DeviceGetByUsbAddress(
 {
     foreach(node, &controller->Devices) {
         XhciDevice_t* device = node->value;
-        if (device->UsbAddress == address && device->State != XHCI_DEVICE_DETACH_FAILED) {
+        if (device->UsbAddress == address && device->State != XHCI_DEVICE_RELEASE_PENDING &&
+            device->State != XHCI_DEVICE_DETACH_FAILED) {
             return device;
         }
     }
@@ -446,6 +498,11 @@ __DetachComplete(
         }
     }
 
+    // The slot is off and no transfer is on the hardware any more. Freeing the
+    // rings and contexts of the driver can take more tries, and the client's
+    // memory does not depend on it.
+    __EndDetach(device, OS_EOK);
+
     if (XhciEndpointDestroyDevice(controller, device) != OS_EOK) {
         controller->RecoveryPending = true;
         return;
@@ -514,6 +571,7 @@ __DetachGiveUp(
           "The slot and its memory stay reserved until the controller stops",
           device->SlotId, (unsigned int)device->DisableSlotFailures, code);
     device->State = XHCI_DEVICE_DETACH_FAILED;
+    __EndDetach(device, OS_EDEVFAULT);
 
     foreach(node, &controller->XhciEndpoints) {
         endpoint = node->value;
@@ -796,9 +854,8 @@ XhciEndpointReset(
     if (endpoint->Device == NULL) {
         return OS_EINVALPARAMS;
     }
-    if (endpoint->Device->State == XHCI_DEVICE_DETACHING ||
-        endpoint->Device->State == XHCI_DEVICE_RELEASE_PENDING) {
-        return OS_EBUSY;
+    if (XhciDeviceIsDetaching(endpoint->Device)) {
+        return OS_ENOENT;
     }
     if (endpoint->State == XHCI_ENDPOINT_RESET_PENDING ||
         endpoint->State == XHCI_ENDPOINT_STOP_PENDING ||
@@ -826,12 +883,15 @@ XhciEndpointReset(
         return OS_EUNKNOWN;
     }
 
-    // A reset under a pending transfer would lose its place on the ring.
-    // Linux refuses it the same way.
+    // OS_EINPROGRESS tells the client that the endpoint runs and has transfers
+    // queued, so there is nothing to recover. A reset now would lose their
+    // place on the ring. Linux refuses it the same way.
     if (endpoint->Pending.head != NULL) {
         __ReportResetRefused(endpoint, "transfers are pending on it", 0);
-        return OS_EBUSY;
+        return OS_EINPROGRESS;
     }
+    // OS_EBUSY tells the client to try again. The reset can be done once the
+    // other command has completed.
     if (__InputContextBusy(controller, endpoint->Device)) {
         __ReportResetRefused(endpoint, "another command of the device uses its input context", 0);
         return OS_EBUSY;
@@ -894,8 +954,9 @@ HCIEndpointReset(
     XhciEndpoint_t*   endpoint = XhciEndpointGet(controller, address);
 
     if (endpoint == NULL) {
-        /* No endpoint state has been allocated yet, nothing to reset. */
-        return OS_EOK;
+        // Without the device there is nothing the client could go on with. A
+        // device whose endpoint was not used yet has nothing to reset.
+        return XhciDeviceGet(controller, address) == NULL ? OS_ENOENT : OS_EOK;
     }
     return XhciEndpointReset(controller, endpoint);
 }
@@ -1180,7 +1241,7 @@ XhciDeviceEnsure(
     _In_  XhciEndpoint_t*       endpoint,
     _Out_ XhciDevice_t**        deviceOut)
 {
-    XhciDevice_t* device = __DeviceGet(controller, &transfer->Address);
+    XhciDevice_t* device = XhciDeviceGet(controller, &transfer->Address);
     XhciTrb_t     trb = { 0 };
     oserr_t       oserr;
     unsigned int  routePort;
@@ -1192,8 +1253,8 @@ XhciDeviceEnsure(
         
         *deviceOut = device;
         
-        if (device->State == XHCI_DEVICE_DETACHING || device->State == XHCI_DEVICE_RELEASE_PENDING) {
-            return OS_EBUSY;
+        if (XhciDeviceIsDetaching(device)) {
+            return OS_ENOENT;
         }
         
         if (device->State == XHCI_DEVICE_FAILED) {
@@ -1313,8 +1374,7 @@ oserr_t
 XhciDeviceSetAddress(
     _In_ XhciController_t*     controller,
     _In_ XhciDevice_t*         device,
-    _In_ UsbManagerTransfer_t* transfer,
-    _In_ uint8_t               address)
+    _In_ UsbManagerTransfer_t* transfer)
 {
     oserr_t oserr;
 
@@ -1325,8 +1385,10 @@ XhciDeviceSetAddress(
         return OS_EINVALPARAMS;
     }
 
+    // The device is known by its new address when the command has completed.
+    // Until then usbd still names it with address 0, also when it repeats the
+    // request.
     device->AddressTransfer = transfer;
-    device->UsbAddress = address;
     device->State = XHCI_DEVICE_ADDRESS_PENDING;
     __BuildAddressContext(controller, device, transfer);
     oserr = __SubmitAddressDevice(controller, device, false);
@@ -1362,19 +1424,33 @@ __AnswerSetupTransfer(
 oserr_t
 HCIDeviceDetach(
     _In_ UsbManagerController_t* controllerBase,
-    _In_ USBAddress_t*           address)
+    _In_ USBAddress_t*           address,
+    _In_ UsbManagerDetach_t*     detach)
 {
     XhciController_t* controller = (XhciController_t*)controllerBase;
-    XhciDevice_t* device = __DeviceGet(controller, address);
+    XhciDevice_t* device = XhciDeviceGet(controller, address);
     USBPortDescriptor_t port = { 0 };
     bool portUsable;
 
+    // usbd detaches with address 0 when the enumeration failed before it had
+    // an answer to SET_ADDRESS. The controller may have addressed the device
+    // all the same, and then the device on the port is meant.
+    if (device == NULL && address->DeviceAddress == 0) {
+        device = XhciDeviceGetOnPort(controller, address);
+    }
     if (device == NULL) {
         return OS_ENOENT;
     }
-    if (device->State == XHCI_DEVICE_DETACHING || device->State == XHCI_DEVICE_RELEASE_PENDING) {
+    if (XhciDeviceIsDetaching(device)) {
         controller->RecoveryPending = true;
-        return OS_EOK;
+        return OS_EBUSY;
+    }
+
+    // A controller that has failed or is being stopped runs no command, so
+    // the slot cannot be disabled and nothing would end the detach. The
+    // device stays until the controller is torn down.
+    if (controller->State != XHCI_CONTROLLER_RUNNING) {
+        return OS_EDEVFAULT;
     }
 
     // The setup transfers are answered now. The completion of their command
@@ -1382,6 +1458,7 @@ HCIDeviceDetach(
     // transfer left waiting would also be woken, refused for the detaching
     // device and freed by the manager while the device still pointed at it.
     device->State = XHCI_DEVICE_DETACHING;
+    device->Detach = detach;
     __AnswerSetupTransfer(controller, &device->InitTransfer);
     __AnswerSetupTransfer(controller, &device->AddressTransfer);
 
@@ -1490,6 +1567,7 @@ __CommandApply(
     _In_ uint8_t           slotId)
 {
     XhciDevice_t* device = command->Device;
+    uint8_t       address;
 
     if (command->Type == XHCI_COMMAND_CONFIGURE_HUB) {
         XhciHubConfigurationComplete(controller, device, code);
@@ -1593,6 +1671,9 @@ __CommandApply(
             device->InitTransfer = NULL;
         } else if (device->State == XHCI_DEVICE_ADDRESS_PENDING) {
             device->State = XHCI_DEVICE_ADDRESSED;
+            if (XhciTransferIsSetAddress(device->AddressTransfer, &address)) {
+                device->UsbAddress = address;
+            }
             XhciTransferCompleteSoftware(controller, device->AddressTransfer);
             device->AddressTransfer = NULL;
         }
@@ -1830,6 +1911,7 @@ __ControllerFailed(
         }
     }
     controller->CommandWatchIndex = XHCI_COMMAND_WATCH_NONE;
+    XhciDevicesFailDetaches(controller);
 
     foreach(node, &controller->XhciEndpoints) {
         XhciEndpoint_t* endpoint = node->value;
@@ -1989,6 +2071,15 @@ __DestroyDevice(
     }
 
     list_remove(&controller->Devices, &device->Header);
+
+    // usbd detaches the devices behind a hub before the hub. One whose detach was
+    // given up keeps its record, and must not point at the freed one.
+    foreach(node, &controller->Devices) {
+        XhciDevice_t* child = node->value;
+        if (child->Parent == device) {
+            child->Parent = NULL;
+        }
+    }
     free(device);
     return OS_EOK;
 }

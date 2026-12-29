@@ -130,7 +130,8 @@ HubPowerOnPort(
  * @param warm Whether to run a warm reset.
  * @param state Receives the state of the port after the reset.
  * @return OS_EOK when the reset finished, whatever state it left. OS_ETIMEOUT
- *         when the port stayed in reset, OS_EDEVFAULT when a request failed.
+ *         when the port stayed in reset, OS_EDEVFAULT when a request failed,
+ *         OS_ECANCELLED when the hub is being removed.
  */
 static oserr_t
 __RunReset(
@@ -145,6 +146,10 @@ __RunReset(
     unsigned int         featureCount;
     oserr_t              oserr;
 
+    if (HubIsLeaving(hubDevice)) {
+        return OS_ECANCELLED;
+    }
+
     transferStatus = UsbSetFeature(&hubDevice->Base->DeviceContext,
                                    USBPACKET_DIRECTION_CLASS | USBPACKET_DIRECTION_OTHER,
                                    portIndex,
@@ -154,6 +159,10 @@ __RunReset(
     }
 
     for (int attempt = 0; attempt < __RESET_POLLS; attempt++) {
+        if (HubIsLeaving(hubDevice)) {
+            return OS_ECANCELLED;
+        }
+
         oserr = HubGetPortStatus(hubDevice, portIndex, &portStatus);
         if (oserr != OS_EOK) {
             return OS_EDEVFAULT;
@@ -163,6 +172,9 @@ __RunReset(
         if (!state->Resetting) {
             featureCount = HubPortChangesToClear(hubDevice->Kind, portStatus.Change, &features[0]);
             for (unsigned int i = 0; i < featureCount; i++) {
+                if (HubIsLeaving(hubDevice)) {
+                    return OS_ECANCELLED;
+                }
                 oserr = HubPortClearChange(hubDevice, portIndex, features[i]);
                 if (oserr != OS_EOK) {
                     return oserr;
@@ -217,6 +229,9 @@ HubResetPort(
     }
     if (oserr == OS_EDEVFAULT) {
         return oserr;
+    }
+    if (HubIsLeaving(hubDevice)) {
+        return OS_ECANCELLED;
     }
 
     // An empty port stays empty. Anything else that a hot reset of a

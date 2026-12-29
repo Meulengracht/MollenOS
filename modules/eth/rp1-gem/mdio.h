@@ -25,7 +25,7 @@
 
 #include <ddk/io.h>
 
-#include "../common/mdio.h"
+#include <ddk/eth/mdio.h>
 
 // Highest MDC clock rate the PHY accepts, from the IEEE 802.3 MDIO rules.
 #define RP1_GEM_MDC_MAX_RATE_HZ 2500000U

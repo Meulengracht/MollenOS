@@ -37,5 +37,6 @@ add_module_target(nvme ""
     request.c
     worker.c
 )
+target_link_libraries(nvme PRIVATE ddk-storage)
 add_dependencies(nvme contract_servers)
 deploy_file_to_initrd(nvme "modules" nvme.yaml)

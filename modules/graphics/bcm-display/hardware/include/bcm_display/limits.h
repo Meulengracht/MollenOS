@@ -22,7 +22,7 @@
 #define __BCM_DISPLAY_LIMITS_H__
 
 #include <bcm_display/hardware.h>
-#include <edid/edid.h>
+#include <ddk/edid/edid.h>
 
 /**
  * Why a mode is not offered. A mode can have more than one reason, and the

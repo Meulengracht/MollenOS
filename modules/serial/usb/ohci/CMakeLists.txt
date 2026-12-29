@@ -8,5 +8,5 @@ add_module_target(ohci ""
     queue.c
     transfer.c
 )
-target_link_libraries(ohci PRIVATE usb-common)
+target_link_libraries(ohci PRIVATE ddk-usb-hci)
 deploy_file_to_initrd(ohci "modules" ohci.yaml)

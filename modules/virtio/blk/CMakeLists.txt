@@ -30,6 +30,6 @@ add_module_target(virtio-blk ""
     main.c
     request.c
 )
-target_link_libraries(virtio-blk PRIVATE virtio-common)
+target_link_libraries(virtio-blk PRIVATE ddk-virtio ddk-storage)
 add_dependencies(virtio-blk contract_servers)
 deploy_file_to_initrd(virtio-blk "modules" virtio-blk.yaml)

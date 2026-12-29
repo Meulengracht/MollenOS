@@ -45,7 +45,7 @@ target_link_libraries(deviced-firmware PRIVATE
     deviced-headers
     vali-fdt
     vali-fdt-dma
-    libddk
+    ddk-system
     libos-api
     c
 )

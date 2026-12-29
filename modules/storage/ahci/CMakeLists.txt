@@ -34,5 +34,6 @@ add_module_target(ahci ""
     port.c
     transactions.c
 )
+target_link_libraries(ahci PRIVATE ddk-storage)
 add_dependencies(ahci contract_servers)
 deploy_file_to_initrd(ahci "modules" ahci.yaml)

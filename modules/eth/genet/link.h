@@ -22,7 +22,7 @@
 #ifndef __GENET_LINK_H__
 #define __GENET_LINK_H__
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 
 DECL_STRUCT(GenetController);
 

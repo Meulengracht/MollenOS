@@ -26,7 +26,7 @@
 #define __SDHCI_REQUEST_H__
 
 #include <os/osdefs.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "diagnostics.h"
 #include "tuning.h"
 #include "types.h"

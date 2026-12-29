@@ -20,7 +20,7 @@
 #define __need_quantity
 #include <ddk/utils.h>
 #include <ddk/service.h>
-#include <fs/common.h>
+#include <ddk/fs/common.h>
 #include <gracht/link/vali.h>
 #include <internal/_gracht.h>
 #include <internal/_utils.h>

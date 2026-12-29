@@ -33,7 +33,7 @@
 #include <ctt_usbhost_service.h>
 #include <usb/usb.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "descriptors.h"
 
 // Most slots of one pipe that are with the controller driver at a time. The
@@ -61,7 +61,7 @@ enum UsbCdcPipeState {
     USBCDC_PIPE_OPEN,
     // The request to open the pipe got no answer. The controller driver may
     // have mapped the pool, and without the ID of the pipe it cannot be
-    // closed. The pool must be treated as in use for good.
+    // closed. The pool must be treated as in use until the device is removed.
     USBCDC_PIPE_UNKNOWN
 };
 
@@ -148,8 +148,9 @@ typedef struct UsbCdcPipe {
  * @param memory Where the pool lies, from EthernetPoolMemory.
  * @param inFlightMax Most slots this driver gives the controller at a time.
  * @return OS_EOK, OS_ENOTSUPPORTED when the controller driver has no pipes,
- *         or another error. After OS_ETIMEOUT the pipe is in
- *         USBCDC_PIPE_UNKNOWN. After any other error it is closed.
+ *         OS_ENOENT when it no longer has the device, or another error.
+ *         After OS_ETIMEOUT the pipe is in USBCDC_PIPE_UNKNOWN. After any
+ *         other error it is closed.
  */
 __EXTERN oserr_t
 UsbCdcPipeOpen(
@@ -172,6 +173,15 @@ UsbCdcPipeOpen(
  */
 __EXTERN oserr_t
 UsbCdcPipeClose(
+    _In_ UsbCdcPipe_t* pipe);
+
+/**
+ * @brief Closes the pipe on the side of this driver alone. Every slot is idle
+ * afterwards. No request is made, so this says nothing about what the
+ * controller driver has mapped. Only for a device that was pulled.
+ */
+__EXTERN void
+UsbCdcPipeForget(
     _In_ UsbCdcPipe_t* pipe);
 
 /**

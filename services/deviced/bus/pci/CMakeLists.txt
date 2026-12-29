@@ -38,7 +38,7 @@ target_link_libraries(deviced-pci PRIVATE
     deviced-core
     deviced-firmware
     deviced-pci-hosts
-    libddk
+    ddk-system
     libds
     libos-api
     c

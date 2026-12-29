@@ -42,9 +42,9 @@
 
 #include <ddk/devices/resources.h>
 
-#include "../common/diagnostics.h"
-#include "../common/firmware.h"
-#include "../common/netadapter.h"
+#include <ddk/eth/diagnostics.h>
+#include <ddk/eth/firmware.h>
+#include <ddk/eth/netadapter.h>
 #include "axi.h"
 #include "diagnostics.h"
 #include "interrupt.h"

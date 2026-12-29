@@ -48,7 +48,7 @@
  *
  * The parts of the engine, each with its own header:
  * - controller.c: the order of setup and teardown, and the host operations
- *   that the card layer calls (SDHostOperations_t in ../sd/host.h).
+ *   that the card layer calls (SDHostOperations_t in ddk/sd/host.h).
  * - access.c: register access through the variant hooks.
  * - capabilities.c: what the host can do and the limits for the card layer.
  * - bus.c: card clock, power, the signaling voltage and its switch to
@@ -104,7 +104,7 @@
 #include <ddk/devices/device.h>
 #include <ddk/io.h>
 #include <os/osdefs.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "board.h"
 #include "bus.h"
 #include "dma.h"

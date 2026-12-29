@@ -26,7 +26,7 @@
  * work together and the threading rule for their hooks.
  *
  * The word "slot" in this driver means the physical card slot, or the card
- * layer's SDSlot_t (../sd/slot.h), never this table.
+ * layer's SDSlot_t (ddk/sd/slot.h), never this table.
  */
 
 #ifndef __SDHCI_BOARD_H__
@@ -36,7 +36,7 @@
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
 #include <os/osdefs.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "types.h"
 #include "variant.h"
 
@@ -232,7 +232,7 @@ typedef struct SDHCIBoard {
      *
      * Only used on a board with SDHCI_BOARD_SIGNAL_SWITCH. The engine calls
      * it once for each voltage switch of an SD card (SetBus in
-     * ../sd/host.h), with the card clock stopped and before it sets the
+     * ddk/sd/host.h), with the card clock stopped and before it sets the
      * 1.8 V bit of host control 2. The hook waits until the supply is
      * stable before it returns. The two hooks work as a pair. This one
      * moves the lines to 1.8 V once, and SelectSignalVoltage brings them

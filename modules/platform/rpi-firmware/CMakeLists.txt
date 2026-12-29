@@ -40,5 +40,5 @@ add_module_target(rpi-firmware ""
     property.c
 )
 add_dependencies(rpi-firmware contract_servers)
-target_link_libraries(rpi-firmware PRIVATE platform-common)
+target_link_libraries(rpi-firmware PRIVATE ddk-platform)
 deploy_file_to_initrd(rpi-firmware "modules" rpi-firmware.yaml)

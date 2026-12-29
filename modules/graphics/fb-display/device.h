@@ -30,12 +30,12 @@
 #ifndef __FB_DISPLAY_DEVICE_H__
 #define __FB_DISPLAY_DEVICE_H__
 
-#include <display/protocol.h>
-#include <display/service.h>
+#include <ddk/display/protocol.h>
+#include <ddk/display/service.h>
 #include <os/types/handle.h>
 #include <os/types/video.h>
 #include <os/usched/mutex.h>
-#include <session_handle/service.h>
+#include <ddk/session-handle/service.h>
 
 // The rate of the one mode. No firmware tells the real rate, and nothing reports a
 // vertical blank, so the worker shows lists at this rate by the clock.

@@ -187,10 +187,42 @@ UsbCdcNotifyStart(
     return OS_EOK;
 }
 
+// Ends the transfer with the given ID. Returns whether its buffer may be freed.
+static bool
+__EndTransfer(
+    _In_ usb_device_context_t*   deviceContext,
+    _In_ uuid_t                  transferId,
+    _In_ enum DeviceRemoveReason reason)
+{
+    oserr_t status;
+
+    switch (reason) {
+        case DeviceRemoveGone:
+            return true;
+        case DeviceRemoveGoneBusNotStopped:
+            DEBUG("USB CDC: the buffer of the link reports is kept, as the USB controller may still write it");
+            return false;
+        case DeviceRemoveLeaving:
+            break;
+    }
+
+    status = UsbTransferDequeuePeriodic(deviceContext, transferId);
+    if (status != OS_EOK) {
+        // The controller may still write into the buffer, so it stays
+        // allocated. That loses a few bytes and keeps other users of the pool
+        // safe.
+        WARNING("USB CDC: taking the transfer for the link reports back failed (%u), "
+                "its buffer is not freed", status);
+        return false;
+    }
+    return true;
+}
+
 void
 UsbCdcNotifyStop(
-    _In_ UsbCdcNotify_t*       notify,
-    _In_ usb_device_context_t* deviceContext)
+    _In_ UsbCdcNotify_t*         notify,
+    _In_ usb_device_context_t*   deviceContext,
+    _In_ enum DeviceRemoveReason reason)
 {
     uuid_t  transferId = UUID_INVALID;
     oserr_t status;
@@ -205,17 +237,9 @@ UsbCdcNotifyStop(
     }
     UsbCdcEventsUnlock();
 
-    if (transferId != UUID_INVALID) {
-        status = UsbTransferDequeuePeriodic(deviceContext, transferId);
-        if (status != OS_EOK) {
-            // The controller may still write into the buffer, so it stays
-            // allocated. That loses a few bytes and keeps other users of
-            // the pool safe.
-            WARNING("USB CDC: taking the transfer for the link reports back failed (%u), "
-                    "its buffer is not freed", status);
-            notify->Buffer = NULL;
-            return;
-        }
+    if (transferId != UUID_INVALID && !__EndTransfer(deviceContext, transferId, reason)) {
+        notify->Buffer = NULL;
+        return;
     }
 
     if (notify->Buffer != NULL) {

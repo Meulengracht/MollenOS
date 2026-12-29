@@ -9,5 +9,5 @@ add_module_target(ehci ""
     queue.c
     transfer.c
 )
-target_link_libraries(ehci PRIVATE usb-common)
+target_link_libraries(ehci PRIVATE ddk-usb-hci)
 deploy_file_to_initrd(ehci "modules" ehci.yaml)

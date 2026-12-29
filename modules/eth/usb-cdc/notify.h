@@ -21,8 +21,7 @@
  * The driver keeps one periodic transfer queued on the endpoint. Each packet
  * arrives as a transfer_status event on the event loop job, which stores the
  * link state under the events lock and wakes the worker when it changed.
- * UsbCdcNotifyRead returns the stored state and makes no request, as the
- * shared Ethernet code asks for the link on every get_link request.
+ * UsbCdcNotifyRead returns the stored state and makes no request.
  *
  * An adapter without the endpoint counts as connected.
  */
@@ -30,9 +29,10 @@
 #ifndef __USB_CDC_NOTIFY_H__
 #define __USB_CDC_NOTIFY_H__
 
+#include <ddk/devices/device.h>
 #include <usb/usb.h>
 
-#include "../common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "descriptors.h"
 
 // bmRequestType of every notification: from the device, class, interface.
@@ -129,13 +129,22 @@ UsbCdcNotifyStart(
     _In_ const struct UsbCdcEndpoint* endpoint);
 
 /**
- * @brief Takes the periodic transfer back and frees its buffer. The caller
- * holds the adapter lock. Safe for state that was never started.
+ * @brief Ends the link reports. The caller holds the adapter lock. Safe for
+ * state that was never started or is stopped already.
+ *
+ * What happens to the transfer and its buffer depends on the reason:
+ * DeviceRemoveGone:              the controller has ended the transfer. Nothing
+ *                                is sent, and the buffer is freed.
+ * DeviceRemoveGoneBusNotStopped: nothing is sent, and the buffer is never freed,
+ *                                as the controller may still write it.
+ * DeviceRemoveLeaving:           the transfer is taken back from the
+ *                                controller, then the buffer is freed.
  */
 __EXTERN void
 UsbCdcNotifyStop(
-    _In_ UsbCdcNotify_t*       notify,
-    _In_ usb_device_context_t* deviceContext);
+    _In_ UsbCdcNotify_t*         notify,
+    _In_ usb_device_context_t*   deviceContext,
+    _In_ enum DeviceRemoveReason reason);
 
 /**
  * @brief Restarts the endpoint after a stall: clears the halt on the device,

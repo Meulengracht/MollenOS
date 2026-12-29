@@ -46,12 +46,12 @@
 #include <ddk/devices/platform.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/io.h>
-#include <graphics/protocol.h>
+#include <ddk/graphics/protocol.h>
 #include <graphics/v3d_protocol.h>
 #include <graphics/v3d_backend.h>
 #include <os/osdefs.h>
 #include <os/usched/mutex.h>
-#include <session_handle/service.h>
+#include <ddk/session-handle/service.h>
 #include <stdatomic.h>
 
 // Position of each register block among the device resources. deviced lists

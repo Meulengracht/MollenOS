@@ -96,7 +96,7 @@
 #define __SDHCI_EVENT_H__
 
 #include <os/osdefs.h>
-#include "../sd/host.h"
+#include <ddk/sd/host.h>
 #include "types.h"
 
 // Number of host events that can wait for delivery. The worker delivers one

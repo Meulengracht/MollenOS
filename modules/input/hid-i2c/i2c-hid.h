@@ -29,13 +29,15 @@
  * HID descriptor at a register that firmware names (the _DSM, which the
  * driver has deviced evaluate). Registers are 16 bits wide and sent low byte first. While the
  * device has an input report it holds its interrupt pin asserted. The host
- * then reads the report without writing a register first.
+ * then reads the report without writing a register first. How many reports are
+ * read per interrupt depends on the trigger of the line (interrupt.h).
  *
  * Locking: one module lock protects the device list and the state fields of
- * every device (RunState, Worker, Pending). No transfer is made while it is
- * held, as the answer of a transfer comes through the module's event loop,
- * which takes the lock for interrupt events. A device's transfers are made
- * by one job at a time: the start job, then the worker, then the stop job.
+ * every device (RunState, Worker, Pending, Interrupt.Hold). No transfer is
+ * made while it is held, as the answer of a transfer comes through the
+ * module's event loop, which takes the lock for interrupt events. A device's
+ * transfers are made by one job at a time: the start job, then the worker,
+ * then the stop job.
  */
 
 #ifndef __I2C_HID_H__
@@ -48,7 +50,7 @@
 #include <os/convert/grants.h>
 #include <time.h>
 
-#include "../hid-common/hid.h"
+#include <ddk/hid/hid.h>
 #include "interrupt.h"
 
 // The HID descriptor: always 30 bytes, version 1.00 (bcdVersion 0x0100).
@@ -73,18 +75,18 @@
 // gives no edge for the answer, and costs the whole second (protocol.c).
 #define I2C_HID_RESET_LIMIT_MS 1000U
 
-// The most input reports read in one round. The driver reads until the
-// device answers "no report" (length 0). A keyboard sends one report per
-// change of its keys, and a read of a report takes about a millisecond at
+// The most input reports read in one round on an edge line. The driver reads
+// until the device answers "no report" (length 0). A keyboard sends one report
+// per change of its keys, and a read of a report takes about a millisecond at
 // 400 kHz, so a queue of a few reports is already long. A touchpad that
 // sends 200 reports a second would have to go unread for a third of a
 // second to queue 64. Only a device that keeps answering with reports (or
 // with garbage) reaches the limit.
 #define I2C_HID_READS_PER_INTERRUPT 64U
 
-// Failed reads in a row that end a round. One failure can be noise on the
-// bus. Three in a row mean the device or the controller is not answering
-// right now.
+// Failed reads in a row that end a round on an edge line. One failure can be
+// noise on the bus. Three in a row mean the device or the controller is not
+// answering right now.
 #define I2C_HID_FAILED_READS_IN_A_ROW 3U
 
 // A round that ends without "no report" leaves the device's pin asserted,
@@ -98,6 +100,11 @@
 // device's input has stopped: one error line, and only a new interrupt
 // starts a round again. This only runs while the device is known to hold its
 // pin asserted or a round failed on the bus, so it is not polling (I14).
+// A round on a level line is one read. After a failed one the driver waits
+// I2C_HID_RETRY_PAUSE_US before it has the line unmasked, as the line then fires
+// again at once and the next read may fail as fast. I2C_HID_RETRY_ROUNDS failed
+// reads in a row give the same error line, but the line is still unmasked, so
+// the input flows again as soon as the bus works.
 #define I2C_HID_RETRY_PAUSE_US 10000U
 #define I2C_HID_RETRY_ROUNDS   10U
 
@@ -256,9 +263,11 @@ enum I2CHidTeardownState {
 
 /**
  * @brief Whether the device's input still flows. I2C_HID_INPUT_STOPPED: the
- * last I2C_HID_RETRY_ROUNDS rounds in a row ended without "no report". The
- * device's pin may stay asserted, and only a new interrupt starts a round.
- * A round that ends with "no report" makes it flow again.
+ * last I2C_HID_RETRY_ROUNDS rounds in a row ended without "no report" (edge
+ * line) or with a failed read (level line), the read buffer is lost, or a level
+ * line could not be unmasked. The device's pin may stay asserted, and only a new
+ * interrupt starts a round. A round that ends with "no report", or with a report
+ * on a level line, makes it flow again.
  */
 enum I2CHidInputState {
     I2C_HID_INPUT_FLOWING,
@@ -289,7 +298,7 @@ enum I2CHidFaultLog {
  * BadReports: reports whose length field does not fit the read.
  * FailedReads: reads that did not finish on the bus.
  * LimitHits: rounds that ended at I2C_HID_READS_PER_INTERRUPT reads.
- * FailedRounds: rounds that ended at I2C_HID_FAILED_READS_IN_A_ROW.
+ * FailedRounds: rounds that ended with failed reads (I2C_HID_READ_FAILED).
  * InputStops: times the input stopped after I2C_HID_RETRY_ROUNDS rounds.
  * TeardownLog: whether a failed teardown was logged.
  */
@@ -322,9 +331,13 @@ enum I2CHidReportUse {
 enum I2CHidReadEnd {
     // The device answered "no report" (length 0).
     I2C_HID_READ_EMPTY,
-    // I2C_HID_READS_PER_INTERRUPT reads without a "no report".
+    // Level line: the one read of the round gave a report, or one with a bad
+    // length that was dropped.
+    I2C_HID_READ_ONE,
+    // Edge line: I2C_HID_READS_PER_INTERRUPT reads without a "no report".
     I2C_HID_READ_LIMIT,
-    // I2C_HID_FAILED_READS_IN_A_ROW reads failed in a row.
+    // Edge line: I2C_HID_FAILED_READS_IN_A_ROW reads failed in a row. Level line:
+    // the one read failed.
     I2C_HID_READ_FAILED,
     // The read buffer is lost: no read can be made any more.
     I2C_HID_READ_BUFFER_LOST,
@@ -480,10 +493,27 @@ I2CHidDeviceWaitInterrupt(
  * @brief Forget the interrupts counted so far. The start job calls it right
  * before it sends RESET, so only an interrupt after the RESET counts as its
  * answer.
+ * @return 1 when there was one, 0 otherwise. A level line is then still masked
+ *         (I2CHidDeviceFinishInterrupt).
  */
-__EXTERN void
+__EXTERN int
 I2CHidDeviceClearInterrupts(
     _In_ I2CHidDevice_t* device);
+
+/**
+ * @brief End the interrupt of a level line after its read, so the kernel
+ * unmasks the line. Does nothing for an edge line. After a failed read this
+ * waits I2C_HID_RETRY_PAUSE_US first. The line stays masked when the read buffer
+ * is lost, as the device can't be read any more and the line would fire without
+ * end, and when the device stops, as its teardown destroys the interrupt.
+ * A failure is logged and stops the input for good.
+ * @param device The device. The caller is the job that made the read.
+ * @param end    How the read ended.
+ */
+__EXTERN void
+I2CHidDeviceFinishInterrupt(
+    _In_ I2CHidDevice_t*    device,
+    _In_ enum I2CHidReadEnd end);
 
 /******************************************************************************
  * protocol.c
@@ -545,10 +575,12 @@ I2CHidSetPower(
 /**
  * @brief Send RESET and wait for its answer: an interrupt and a length-0
  * report, within I2C_HID_RESET_LIMIT_MS. A device that does not answer in
- * time gets one warning, and the start goes on. Either way the
- * reports are read until "no report", which also empties a device whose
- * line was asserted before the driver turned the interrupt on. Such a device
- * gave no edge for the answer, so it costs the whole I2C_HID_RESET_LIMIT_MS.
+ * time gets one warning, and the start goes on. On an edge line the reports
+ * are read until "no report" either way, which also empties a device whose line
+ * was asserted before the driver turned the interrupt on. Such a device gave no
+ * edge for the answer, so it costs the whole I2C_HID_RESET_LIMIT_MS.
+ * On a level line each interrupt gets one read, also one that came before the
+ * RESET.
  * @param device The device, with its interrupt turned on.
  * @param end    Receives how the wait ended.
  * @return OS_EOK, the error of the RESET command, or the error of the wait,
@@ -573,8 +605,9 @@ I2CHidReadReportDescriptor(
     _Out_   const uint8_t** bytes);
 
 /**
- * @brief Read input reports until the device answers "no report", at most
- * I2C_HID_READS_PER_INTERRUPT of them.
+ * @brief Read input reports. On an edge line until the device answers "no
+ * report", at most I2C_HID_READS_PER_INTERRUPT of them. On a level line one, and
+ * the caller then calls I2CHidDeviceFinishInterrupt.
  * @param device The device. Only one job reads at a time.
  * @param use    What to do with the reports.
  * @return How the round ended.

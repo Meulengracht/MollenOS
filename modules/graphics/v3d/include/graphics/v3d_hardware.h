@@ -2,7 +2,7 @@
 #ifndef __GRAPHICS_V3D_HARDWARE_H__
 #define __GRAPHICS_V3D_HARDWARE_H__
 
-#include <graphics/job.h>
+#include <ddk/graphics/job.h>
 
 /**
  * Identity registers of a V3D GPU, as the GPU reports them. The library passes

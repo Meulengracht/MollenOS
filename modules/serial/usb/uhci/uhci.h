@@ -27,8 +27,8 @@
 
 #include <os/osdefs.h>
 
-#include "../common/manager.h"
-#include "../common/hci.h"
+#include <ddk/usb-hci/manager.h>
+#include <ddk/usb-hci/hci.h>
 
 /* Controller setup constants. */
 #define UHCI_MAX_PORTS                  7

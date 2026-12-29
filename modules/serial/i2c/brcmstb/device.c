@@ -19,7 +19,7 @@
  * docs/display-modes-hotplug-design.md).
  *
  * This file is the block table and its setup hooks for the shared controller
- * host of the platform drivers (modules/platform/common/controller-host.h),
+ * host of the platform drivers (librt/libddk/platform/include/ddk/platform/controller-host.h),
  * which supplies the module entry points, the device list, the setup and
  * teardown order and one lock for each device.
  *
@@ -33,13 +33,13 @@
  * (contracts/i2c.gr) and lets one transfer at a time through to a controller.
  */
 
-#include <controller-module.h>
+#include <ddk/platform/controller-module.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/utils.h>
 #include <errno.h>
-#include <i2c-controller.h>
+#include <ddk/i2c/i2c-controller.h>
 #include <os/usched/usched.h>
 
 #include "device.h"

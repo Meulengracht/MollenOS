@@ -70,7 +70,7 @@ PACKED_TYPESTRUCT(AHCIPortRegisters, {
     reg32_t                FISBaseAdressUpper;
     
     reg32_t                InterruptStatus;
-    reg32_t                InterruptEnable;
+    reg32_t                ArchIrqStateEnable;
     reg32_t                CommandAndStatus;
     reg32_t                Reserved;
     reg32_t                TaskFileData;
@@ -266,7 +266,7 @@ PACKED_TYPESTRUCT(AHCIFis, {
 #define AHCI_PORT_ICC_SLUMBER               0x6
 #define AHCI_PORT_ICC_DEVSLEEP              0x8
 
-/* Port x Interrupt Enable (InterruptEnable)
+/* Port x Interrupt Enable (ArchIrqStateEnable)
  * - Port Registers */
 #define AHCI_PORT_IE_DHRE                   0x1             // Device to Host Register FIS Interrupt Enable
 #define AHCI_PORT_IE_PSE                    0x2             // PIO Setup FIS Interrupt Enable

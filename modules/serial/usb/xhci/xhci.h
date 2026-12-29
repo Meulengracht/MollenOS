@@ -25,8 +25,8 @@
 #include <os/types/handle.h>
 #include <os/types/shm.h>
 
-#include "../common/hci.h"
-#include "../common/manager.h"
+#include <ddk/usb-hci/hci.h>
+#include <ddk/usb-hci/manager.h>
 #include "dwc3.h"
 
 /**
@@ -484,15 +484,8 @@ enum XhciDeviceState {
     XHCI_DEVICE_ADDRESS_PENDING,
     XHCI_DEVICE_ADDRESSED,
     XHCI_DEVICE_DETACHING,
-    // Disable Slot succeeded. Retry releasing the remaining software resources.
     XHCI_DEVICE_RELEASE_PENDING,
     XHCI_DEVICE_FAILED,
-    /* Disable Slot failed XHCI_DISABLE_SLOT_ATTEMPTS times and the detach was
-     * given up. The controller may still use the slot, so the slot stays
-     * reserved in the controller's Slots table, and the contexts and rings
-     * stay allocated until the controller is torn down or given up. Lookups
-     * by address skip the device, so a new device on the same port gets a
-     * record of its own. */
     XHCI_DEVICE_DETACH_FAILED
 };
 
@@ -532,6 +525,10 @@ typedef struct XhciDevice {
 
     // The Disable Slot commands of the detach that have failed so far.
     uint8_t               DisableSlotFailures;
+
+    // The request that waits for the end of the detach. NULL before a detach,
+    // when nobody waits, and once the end was reported.
+    UsbManagerDetach_t*   Detach;
 
     XhciEndpoint_t*       DefaultEndpoint;
     // Device Context Index zero is the slot context, never an endpoint.
@@ -743,10 +740,57 @@ extern void    XhciRingReset(_In_ XhciRing_t* ring);
 extern oserr_t XhciRingEnqueue(_In_ XhciRing_t* ring, _In_ const XhciTrb_t* trb, _Out_ uint16_t* trbIndexOut);
 extern void    XhciRingRelease(_In_ XhciRing_t* ring, _In_ uint16_t trbCount);
 
+/**
+ * @brief Finds the device at an address, matched by hub address, port and USB
+ * address. A device has USB address 0 until its Address Device command has
+ * completed. A device whose slot is off or whose detach was given up is not
+ * found. Its record stays until its memory is freed or the controller is torn
+ * down, while usbd may give its port and its USB address to a new device.
+ *
+ * @param controller Controller to look on.
+ * @param address    Hub, port and device address. The endpoint is not used.
+ * @return The device, or NULL. It can be detaching, which State tells.
+ */
+extern XhciDevice_t*
+XhciDeviceGet(
+    _In_ XhciController_t*   controller,
+    _In_ const USBAddress_t* address);
+
+/**
+ * @brief Finds the device that is in use on a port, whatever its USB address.
+ * A device that is detaching or whose detach was given up is not found.
+ *
+ * @param controller Controller to look on.
+ * @param address    Hub and port address. The rest is not used.
+ * @return The device, or NULL.
+ */
+extern XhciDevice_t*
+XhciDeviceGetOnPort(
+    _In_ XhciController_t*   controller,
+    _In_ const USBAddress_t* address);
+
+/**
+ * @brief Whether the controller takes no more transfers for a device, as it
+ * is being detached or its slot is disabled already.
+ */
+extern bool
+XhciDeviceIsDetaching(
+    _In_ const XhciDevice_t* device);
+
+/**
+ * @brief Reports an error for every detach that still waits, because the
+ * controller has failed and runs no more commands.
+ *
+ * @param controller Controller that has failed.
+ */
+extern void
+XhciDevicesFailDetaches(
+    _In_ XhciController_t* controller);
+
 extern XhciEndpoint_t* XhciEndpointGet(_In_ XhciController_t* controller, _In_ USBAddress_t* address);
 
 /**
- * @brief Finds the endpoint of a transfer, matched by hub, port, endpoint
+ * @brief Finds the endpoint of a transfer, matched by its device, endpoint
  * number and direction (the Device Context Index).
  * @return The endpoint, or NULL when none has been created for it yet.
  */
@@ -783,7 +827,7 @@ XhciTransferSubmit(
 extern bool    XhciTransferHandleEvent(_In_ XhciController_t* controller, _In_ XhciTrb_t* eventTrb);
 
 extern oserr_t XhciDeviceEnsure(_In_ XhciController_t* controller, _In_ UsbManagerTransfer_t* transfer, _In_ XhciEndpoint_t* endpoint, _Out_ XhciDevice_t** deviceOut);
-extern oserr_t XhciDeviceSetAddress(_In_ XhciController_t* controller, _In_ XhciDevice_t* device, _In_ UsbManagerTransfer_t* transfer, _In_ uint8_t address);
+extern oserr_t XhciDeviceSetAddress(_In_ XhciController_t* controller, _In_ XhciDevice_t* device, _In_ UsbManagerTransfer_t* transfer);
 extern oserr_t XhciDeviceConfigureEndpoint(_In_ XhciController_t* controller, _In_ XhciDevice_t* device, _In_ XhciEndpoint_t* endpoint, _In_ UsbManagerTransfer_t* transfer);
 extern oserr_t XhciDeviceDestroyAll(_In_ XhciController_t* controller);
 /**

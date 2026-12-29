@@ -24,7 +24,7 @@
 
 #include <ddk/io.h>
 
-#include "../common/mdio.h"
+#include <ddk/eth/mdio.h>
 
 /**
  * @brief Context of the GENET MDIO operations.

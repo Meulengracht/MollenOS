@@ -21,7 +21,7 @@
  *
  * The requests of the display contract run as jobs of their own, one for each
  * request. Each takes g_lock before it reaches display-common
- * (DisplayRequestBegin in modules/graphics/display-common/protocol.c).
+ * (DisplayRequestBegin in librt/libddk/display/protocol.c).
  *
  * The worker runs BcmDisplayServiceStep when it is woken (frame interrupt,
  * a new list, a held present, the render wait job) and every

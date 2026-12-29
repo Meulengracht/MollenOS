@@ -25,9 +25,9 @@
 
 #include <os/shm.h>
 
-#include "../common/manager.h"
-#include "../common/scheduler/scheduler.h"
-#include "../common/hci.h"
+#include <ddk/usb-hci/manager.h>
+#include <ddk/usb-hci/scheduler/scheduler.h>
+#include <ddk/usb-hci/hci.h>
 
 // Controller limits.
 #define OHCI_MAXPORTS                   15
