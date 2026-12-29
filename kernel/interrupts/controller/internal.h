@@ -22,7 +22,7 @@
 
 #include <component/cpu.h>
 #include <interrupts/controller.h>
-#include <interrupts_controller/controller.h>
+#include <interrupts/controller.h>
 #include <spinlock.h>
 
 extern Spinlock_t                   g_controllerLock;

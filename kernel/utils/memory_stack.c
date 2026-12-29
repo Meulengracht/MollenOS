@@ -336,16 +336,16 @@ MemoryStackPop(
     return remaining == 0 ? OS_EOK : OS_EINCOMPLETE;
 }
 
-oserr_t
-MemoryStackPopContiguous(
-    _In_  MemoryStack_t* stack,
-    _In_  size_t         length,
-    _In_  size_t         alignment,
-    _In_  size_t         boundary,
-    _Out_ uintptr_t*     addressOut)
+static oserr_t
+__ValidateContiguousRequest(
+    _In_  const MemoryStack_t* stack,
+    _In_  size_t               length,
+    _In_  size_t               alignment,
+    _In_  size_t               boundary,
+    _In_  const uintptr_t*     addressOut,
+    _Out_ size_t*              countOut,
+    _Out_ size_t*              alignmentOut)
 {
-    size_t count;
-
     if (stack == NULL || addressOut == NULL || length == 0) {
         return OS_EINVALPARAMS;
     }
@@ -358,10 +358,26 @@ MemoryStackPopContiguous(
     if (length > SIZE_MAX - (stack->block_size - 1)) {
         return OS_EINVALPARAMS;
     }
-    
-    count = DIVUP(length, stack->block_size);
-    if (alignment < stack->block_size) {
-        alignment = stack->block_size;
+
+    *countOut = DIVUP(length, stack->block_size);
+    *alignmentOut = alignment < stack->block_size ? stack->block_size : alignment;
+    return OS_EOK;
+}
+
+oserr_t
+MemoryStackPopContiguous(
+    _In_  MemoryStack_t* stack,
+    _In_  size_t         length,
+    _In_  size_t         alignment,
+    _In_  size_t         boundary,
+    _Out_ uintptr_t*     addressOut)
+{
+    size_t  count;
+    oserr_t status;
+
+    status = __ValidateContiguousRequest(stack, length, alignment, boundary, addressOut, &count, &alignment);
+    if (status != OS_EOK) {
+        return status;
     }
 
     for (int i = 0; i < stack->index; i++) {
@@ -369,7 +385,6 @@ MemoryStackPopContiguous(
         uintptr_t               candidate = item->Base;
         size_t                  offset;
         size_t                  delta;
-        oserr_t                 status;
 
         // Calculate the alignment adjustment for the candidate address, we will
         // need to account for the alignment when allocating the blocks.
@@ -409,6 +424,64 @@ MemoryStackPopContiguous(
 
         // Try to take the range of blocks starting at the candidate address,
         // otherwise continue searching for a suitable range.
+        status = __TakeRange(stack, i, candidate, count);
+        if (status == OS_EOK) {
+            *addressOut = candidate;
+            return OS_EOK;
+        }
+    }
+    return OS_EOOM;
+}
+
+oserr_t
+MemoryStackPopContiguousHigh(
+    _In_  MemoryStack_t* stack,
+    _In_  size_t         length,
+    _In_  size_t         alignment,
+    _In_  size_t         boundary,
+    _Out_ uintptr_t*     addressOut)
+{
+    size_t  count;
+    oserr_t status;
+
+    status = __ValidateContiguousRequest(stack, length, alignment, boundary, addressOut, &count, &alignment);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    for (int i = stack->index - 1; i >= 0; i--) {
+        struct MemoryStackItem* item = &stack->items[i];
+        uintptr_t               candidate;
+
+        if (item->BlockCount < count) {
+            continue;
+        }
+
+        // Start from the highest block inside this free range that leaves room
+        // for count blocks, then step down to meet alignment and boundary.
+        candidate = item->Base + (item->BlockCount - count) * stack->block_size;
+        candidate &= ~(uintptr_t)(alignment - 1);
+        if (candidate < item->Base) {
+            continue;
+        }
+
+        if (boundary != 0) {
+            size_t offset = candidate & (boundary - 1);
+
+            if (offset > boundary - length) {
+                uintptr_t bucket = candidate & ~(uintptr_t)(boundary - 1);
+
+                // Both constraints are powers of two, and crossing is only
+                // possible when boundary is larger than alignment. The bucket
+                // start is therefore already aligned, and stepping down inside
+                // it gives the highest aligned start that stays within it.
+                candidate = bucket + ((boundary - length) & ~(uintptr_t)(alignment - 1));
+                if (candidate < item->Base) {
+                    continue;
+                }
+            }
+        }
+
         status = __TakeRange(stack, i, candidate, count);
         if (status == OS_EOK) {
             *addressOut = candidate;

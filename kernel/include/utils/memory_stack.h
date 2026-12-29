@@ -155,6 +155,34 @@ MemoryStackPopContiguous(
     _Out_ uintptr_t*     addressOut);
 
 /**
+ * @brief Remove the highest consecutive run that meets the requested address rules.
+ *
+ * Same rules and error handling as MemoryStackPopContiguous, except it searches
+ * from the highest free range downward and returns the highest fitting start
+ * address. Use this to keep large contiguous runs away from small allocations
+ * taken from the low end of the same stack.
+ *
+ * @param stack Set-up stack.
+ * @param length Number of bytes requested. Must be greater than zero. The stack
+ *               reserves enough whole blocks to cover this length.
+ * @param alignment Required address alignment, or zero for the block size.
+ *                  Nonzero values must be powers of two.
+ * @param boundary Optional power-of-two address boundary, or zero for none.
+ *                 The requested length must fit without crossing a boundary.
+ * @param addressOut Receives the starting address of the run. Address zero is valid.
+ * @return OS_EOK, OS_EINVALPARAMS for invalid or impossible requests, or OS_EOOM
+ *         if no suitable run or enough storage is available. On failure, the
+ *         output and free ranges are unchanged.
+ */
+KERNELAPI oserr_t KERNELABI
+MemoryStackPopContiguousHigh(
+    _In_  MemoryStack_t* stack,
+    _In_  size_t         length,
+    _In_  size_t         alignment,
+    _In_  size_t         boundary,
+    _Out_ uintptr_t*     addressOut);
+
+/**
  * @brief Count the blocks that are currently free.
  * 
  * @param stack Set-up stack. The total count must fit in size_t, and the caller
