@@ -24,7 +24,7 @@
 #include <arch/types.h>
 #include <ds/sparse_array.h>
 #include <interrupts/interrupts.h>
-#include <interrupts_core/core.h>
+#include <interrupts/core.h>
 #include <spinlock.h>
 #include <stdatomic.h>
 

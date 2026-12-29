@@ -22,7 +22,7 @@
 #include <component/cpu.h>
 #include <debug.h>
 #include <interrupts/interrupts.h>
-#include <interrupts_core/core.h>
+#include <interrupts/core.h>
 
 oserr_t
 SystemInterruptsInitialize(void)

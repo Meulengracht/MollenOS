@@ -22,7 +22,7 @@
 #include <arch/io.h>
 #include <debug.h>
 #include <interrupts/interrupts.h>
-#include <interrupts_core/core.h>
+#include <interrupts/core.h>
 #include <os/types/interrupt.h>
 #include <os/volatile.h>
 #include <stdarg.h>
