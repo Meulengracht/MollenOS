@@ -495,3 +495,50 @@ ctt_display_update_rows_invocation(
         __LogRefusedRows(status);
     }
 }
+
+void
+ctt_display_set_cursor_invocation(
+    _In_ struct gracht_message*               message,
+    _In_ const struct ctt_displaysessionref*  sessionRef,
+    _In_ const uint32_t                       output,
+    _In_ const struct ctt_displaycursorstate* wireCursor)
+{
+    struct DisplayRequest     request;
+    struct DisplaySessionRef  session = __DisplaySessionFromWire(sessionRef);
+    struct DisplayCursorState cursor = {
+        .Kind = (enum DisplayCursorKind)wireCursor->Kind,
+        .Image = __DisplayObjectFromWire(&wireCursor->Image),
+        .X = wireCursor->X,
+        .Y = wireCursor->Y,
+        .HotX = wireCursor->HotX,
+        .HotY = wireCursor->HotY
+    };
+    oserr_t                   status;
+
+    status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        status = DisplayCursorSet(request.Service, &request.Caller, &session, output, &cursor);
+        DisplayRequestEnd(&request);
+    }
+    __CheckAnswer("set_cursor", ctt_display_set_cursor_response(message, status));
+}
+
+void
+ctt_display_move_cursor_invocation(
+    _In_ struct gracht_message*              message,
+    _In_ const struct ctt_displaysessionref* sessionRef,
+    _In_ const uint32_t                      output,
+    _In_ const int32_t                       x,
+    _In_ const int32_t                       y)
+{
+    struct DisplayRequest    request;
+    struct DisplaySessionRef session = __DisplaySessionFromWire(sessionRef);
+    oserr_t                  status;
+
+    status = DisplayRequestBegin(message, &request);
+    if (status == OS_EOK) {
+        status = DisplayCursorMove(request.Service, &request.Caller, &session, output, x, y);
+        DisplayRequestEnd(&request);
+    }
+    __CheckAnswer("move_cursor", ctt_display_move_cursor_response(message, status));
+}

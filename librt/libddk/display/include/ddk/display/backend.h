@@ -47,6 +47,22 @@ struct DisplayScanout {
 };
 
 /**
+ * What the hardware cursor plane shows on one output.
+ * Storage: The backend's storage object of the cursor image.
+ * Description: Checked description of the 64x64 ARGB8888 linear image.
+ * X, Y: Position on the output in pixels.
+ * HotX, HotY: Cursor hotspot offset in pixels, below 64.
+ */
+struct DisplayCursor {
+    void*                                 Storage;
+    const struct DisplayImageDescription* Description;
+    int32_t                               X;
+    int32_t                               Y;
+    uint32_t                              HotX;
+    uint32_t                              HotY;
+};
+
+/**
  * Backend calls. They run with the module lock held, as display-common does
  * (display/protocol.h). They may sleep, but they must not take that lock, must
  * not wait for another request of the display contract, and must not call back
@@ -96,6 +112,11 @@ struct DisplayScanout {
  * list shows an image of the console session, that rowCount is not zero, and
  * that the rows lie inside the image. The call sets the bit
  * DISPLAY_FEATURE_UPDATE_ROWS. It cannot fail, as its request has no answer.
+ *
+ * SetCursor and MoveCursor are optional and must be both NULL or both set. When
+ * set, display-common sets DISPLAY_FEATURE_CURSOR. SetCursor shows cursor on
+ * output, or hides the cursor when cursor is NULL. MoveCursor moves the active
+ * cursor on output to (x, y).
  */
 struct DisplayBackendOps {
     oserr_t (*DescribeOutput)(
@@ -139,6 +160,15 @@ struct DisplayBackendOps {
         _In_ uint32_t output,
         _In_ uint32_t firstRow,
         _In_ uint32_t rowCount);
+    oserr_t (*SetCursor)(
+        _In_ void*                       device,
+        _In_ uint32_t                    output,
+        _In_ const struct DisplayCursor* cursor);
+    oserr_t (*MoveCursor)(
+        _In_ void*    device,
+        _In_ uint32_t output,
+        _In_ int32_t  x,
+        _In_ int32_t  y);
 };
 
 /**

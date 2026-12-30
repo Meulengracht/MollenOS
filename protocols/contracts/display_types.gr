@@ -30,12 +30,14 @@ enum DisplayObjectType {
 }
 
 // The hardware a service drives. TEST is the host test backend. FIRMWARE is the
-// framebuffer that the firmware set up before the system started.
+// framebuffer that the firmware set up before the system started. VIRTIO_GPU is
+// a VirtIO-GPU PCI device.
 enum DisplayBackend {
     TEST = 1,
     BCM2711 = 2,
     BCM2712 = 3,
-    FIRMWARE = 4
+    FIRMWARE = 4,
+    VIRTIO_GPU = 5
 }
 
 // Pixel formats. The names give the order of the bytes of one 32-bit pixel
@@ -69,11 +71,20 @@ enum DisplayStateKind {
 // One display device.
 // CommonVersion: The highest version open accepts. Every version from 1 up
 //                to it works.
+// What a hardware cursor plane shows. OFF hides the cursor. IMAGE shows an
+// ARGB8888 image of the session on the cursor plane.
+enum DisplayCursorKind {
+    OFF = 1,
+    IMAGE = 2
+}
+
 // Features: Bit 0: the device can wait on rendering before an image is
 //           shown (attach_render_source and present_rendered, version 2).
 //           Bit 1: the device copies an image to the screen. The console
 //           session names the rows that it changes in a shown image
 //           (update_rows). Without the bit the image itself is on the screen.
+//           Bit 2: the device has a hardware cursor plane (set_cursor and
+//           move_cursor).
 //           Other bits are zero.
 // OutputCount: Outputs have the indexes 0 to OutputCount - 1.
 // MaxImagesPerSession: Most images one session can hold, also while scanout
@@ -142,4 +153,17 @@ struct DisplayState {
     uint32           Mode;
     uint32           ListNumber;
     DisplayObjectRef Image;
+}
+
+// What the hardware cursor plane of an output should show. For OFF, Image, X,
+// Y, HotX and HotY must be zero. For IMAGE, Image is a held image of the
+// session with format ARGB8888, layout LINEAR, width 64, height 64, stride 256
+// and offset 0. HotX and HotY must be below 64.
+struct DisplayCursorState {
+    DisplayCursorKind Kind;
+    DisplayObjectRef  Image;
+    int32             X;
+    int32             Y;
+    uint32            HotX;
+    uint32            HotY;
 }

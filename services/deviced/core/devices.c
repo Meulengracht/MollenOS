@@ -1238,6 +1238,27 @@ DmDeviceIsBindable(
     return bindable;
 }
 
+int
+DmDeviceHasBusDisplayDriver(void)
+{
+    element_t* element;
+    int        found = 0;
+
+    // PCI_CLASS_VIDEO (0x03) is packed into bits 16 to 31 of Device->Class.
+    usched_mtx_lock(&g_dmDevicesLock);
+    _foreach(element, &g_devices) {
+        DmDevice_t* device = element->value;
+        if (device->Kind == DmDeviceDescriptionBus &&
+            device->State == DmDeviceDriverRequested &&
+            ((device->Device->Class >> 16) & 0xFFFFU) == 0x03U) {
+            found = 1;
+            break;
+        }
+    }
+    usched_mtx_unlock(&g_dmDevicesLock);
+    return found;
+}
+
 oserr_t
 DmDeviceEnableDriverBinding(
     _In_ uuid_t deviceId)

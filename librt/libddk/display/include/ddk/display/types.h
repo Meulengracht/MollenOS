@@ -50,6 +50,16 @@
 // (struct DisplayBackendOps).
 #define DISPLAY_FEATURE_UPDATE_ROWS (1ULL << 1)
 
+// Bit 2 of DisplayDeviceInfo.Features: the device has a hardware cursor plane
+// (set_cursor and move_cursor). display-common sets it when the backend has
+// SetCursor and MoveCursor (struct DisplayBackendOps).
+#define DISPLAY_FEATURE_CURSOR (1ULL << 2)
+
+// Dimensions and byte stride of the hardware cursor image.
+#define DISPLAY_CURSOR_WIDTH  64U
+#define DISPLAY_CURSOR_HEIGHT 64U
+#define DISPLAY_CURSOR_STRIDE (DISPLAY_CURSOR_WIDTH * DISPLAY_BYTES_PER_PIXEL)
+
 // How long a held present waits for rendering, in nanoseconds (Q3 of the
 // render wait design). The time counts from the first
 // DisplayServiceRenderProgress that sees the present. Vali's V3D backend needs
@@ -85,7 +95,8 @@ enum DisplayBackendKind {
     DisplayBackendTest = 1,
     DisplayBackendBcm2711,
     DisplayBackendBcm2712,
-    DisplayBackendFirmware
+    DisplayBackendFirmware,
+    DisplayBackendVirtioGpu
 };
 
 enum DisplayObjectType {
@@ -117,6 +128,11 @@ enum DisplayOutputState {
 enum DisplayStateKind {
     DisplayStateOff = 1,
     DisplayStateImage
+};
+
+enum DisplayCursorKind {
+    DisplayCursorOff = 1,
+    DisplayCursorImage
 };
 
 /**
@@ -215,6 +231,21 @@ struct DisplayState {
     uint32_t                Mode;
     uint32_t                ListNumber;
     struct DisplayObjectRef Image;
+};
+
+/**
+ * What the hardware cursor plane of an output should show. For DisplayCursorOff,
+ * Image, X, Y, HotX and HotY must be zero. For DisplayCursorImage, Image must
+ * be a 64x64 linear ARGB8888 image with stride 256 and offset 0, and HotX/HotY
+ * must be below 64.
+ */
+struct DisplayCursorState {
+    enum DisplayCursorKind  Kind;
+    struct DisplayObjectRef Image;
+    int32_t                 X;
+    int32_t                 Y;
+    uint32_t                HotX;
+    uint32_t                HotY;
 };
 
 /**

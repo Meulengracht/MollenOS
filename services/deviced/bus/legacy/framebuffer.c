@@ -126,6 +126,12 @@ BootFramebufferEnumerate(
         return;
     }
 
+    // A bus display driver (such as virtio-gpu) replaces the GOP framebuffer.
+    if (DmDeviceHasBusDisplayDriver()) {
+        NOTICE("BootFramebufferEnumerate: a bus display driver is present, skipping the boot framebuffer");
+        return;
+    }
+
     oserr = __InstallFramebuffer();
     if (oserr != OS_EOK) {
         WARNING("BootFramebufferEnumerate: the system starts without a display on the boot framebuffer (%u)", oserr);

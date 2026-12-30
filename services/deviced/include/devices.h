@@ -227,6 +227,18 @@ DmDeviceIsBindable(
     _In_ uuid_t deviceId);
 
 /**
+ * @brief Checks whether any registered bus device of the video class has a
+ * driver lookup running or matched.
+ *
+ * Used by BootFramebufferEnumerate to avoid starting fb-display alongside a
+ * native bus display driver such as virtio-gpu.
+ *
+ * @return Nonzero if a bus video device is bound or requested; otherwise zero.
+ */
+extern int
+DmDeviceHasBusDisplayDriver(void);
+
+/**
  * @brief Removes a device and frees its description and identification strings.
  * Stop programs using the device before calling this function, and remove its
  * child devices first. This function does not stop those programs or unload a driver.

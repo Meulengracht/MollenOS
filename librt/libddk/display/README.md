@@ -6,8 +6,8 @@ device. It holds the sessions, the outputs and their modes, the images, the
 checks of a state, and the lists given to the hardware. It has no hardware
 code. A display module links it and supplies a backend: the calls that reach
 the hardware, and the reports that come back from it. `bcm-display` drives the
-Raspberry Pi with it, and `fb-display` shows images on the framebuffer that the
-firmware set up.
+Raspberry Pi with it, `fb-display` shows images on the framebuffer that the
+firmware set up, and `virtio-gpu` drives a VirtIO-GPU PCI device.
 The design is in [the display driver design](../../../docs/display-driver-design.md),
 sections 6, 8 and 12 (mechanisms N5 and N6). The wait on rendering is in
 [the render wait design](../../../docs/display-render-wait-design.md)
@@ -83,8 +83,8 @@ keeps the event and sends it later, so the other display requests are not held u
 
 ## The backend
 
-`struct DisplayBackendOps` in `backend.h` has nine calls. All but `UpdateRows`
-are required:
+`struct DisplayBackendOps` in `backend.h` has eleven calls. `UpdateRows` and
+the `SetCursor`/`MoveCursor` pair are optional. The other eight are required:
 
 - `DescribeOutput` and `DescribeMode` answer from the backend's own state.
   They never touch the hardware, because `check_state` uses them. The backend
@@ -109,6 +109,13 @@ are required:
   session changed rows of the image that the output shows, and the backend copies
   them, now or later. A backend whose scaler reads the image itself leaves the call
   out (see "The changed rows of the console image" below).
+- `SetCursor` and `MoveCursor` are optional and must be both NULL or both set.
+  When set, display-common sets bit 2 of `Features` (`DISPLAY_FEATURE_CURSOR`).
+  `SetCursor` shows a 64x64 linear `ARGB8888` image (stride 256, offset 0,
+  hotspot below 64) on an output, or hides it when `cursor` is NULL.
+  `MoveCursor` moves the active cursor of the session on that output. While a
+  cursor is visible, its image keeps one use count so `release_image` does not
+  free the storage until the cursor is replaced, hidden, or the session ends.
 
 Each list has a sequence number, which grows by one for each list of an
 output. The backend reports the sequence of the list the hardware took.

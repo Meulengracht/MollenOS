@@ -30,7 +30,7 @@ __ValidInfo(
     if (!info->DeviceId || !info->DeviceGeneration) {
         return false;
     }
-    if (info->Backend < DisplayBackendTest || info->Backend > DisplayBackendFirmware) {
+    if (info->Backend < DisplayBackendTest || info->Backend > DisplayBackendVirtioGpu) {
         return false;
     }
     if (!info->MaxSessions || info->MaxSessions > DISPLAY_MAX_SESSIONS) {
@@ -68,6 +68,11 @@ __ValidBackend(
         ops->CreateImage == NULL || ops->DestroyImage == NULL ||
         ops->ShareImage == NULL || ops->UnshareImage == NULL ||
         ops->Apply == NULL || ops->Present == NULL) {
+        return false;
+    }
+
+    // SetCursor and MoveCursor are optional, but must be supplied together.
+    if ((ops->SetCursor == NULL) != (ops->MoveCursor == NULL)) {
         return false;
     }
 
@@ -149,6 +154,9 @@ DisplayServiceCreate(
     }
     if (backend->Ops->UpdateRows != NULL) {
         service->Info.Features |= DISPLAY_FEATURE_UPDATE_ROWS;
+    }
+    if (backend->Ops->SetCursor != NULL) {
+        service->Info.Features |= DISPLAY_FEATURE_CURSOR;
     }
     service->Backend = *backend;
     service->Control = *control;

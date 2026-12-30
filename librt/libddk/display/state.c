@@ -601,6 +601,7 @@ DisplayImagePresent(
     if (status != OS_EOK) {
         return status;
     }
+    // The request may be repeated while it waits.
     return DisplayPresentGive(service, output, &list, imageRef, requestId, 0);
 }
 
@@ -652,6 +653,186 @@ __TurnOffSessionOutput(
 }
 
 oserr_t
+DisplayClearSessionCursors(
+    _In_ struct DisplayService*     service,
+    _In_ struct DisplaySessionSlot* session)
+{
+    struct DisplayOutputSlot*  slot;
+    struct DisplayImageSlot*   oldImage;
+    oserr_t                    status;
+    uint32_t                   i;
+
+    if (service->Backend.Ops->SetCursor == NULL) {
+        return OS_EOK;
+    }
+    for (i = 0; i < service->Info.OutputCount; i++) {
+        slot = &service->Outputs[i];
+        if (slot->CursorState != DisplayCursorActive || slot->CursorSession != session) {
+            continue;
+        }
+        status = service->Backend.Ops->SetCursor(service->Backend.Device, i, NULL);
+        if (status != OS_EOK) {
+            ERROR("display: hiding cursor of session %u on output %u failed: %u",
+                  (uint32_t)(session - service->Sessions) + 1, i, status);
+            return status;
+        }
+        oldImage = slot->CursorImage;
+        slot->CursorState = DisplayCursorNone;
+        slot->CursorSession = NULL;
+        slot->CursorImage = NULL;
+        if (oldImage != NULL) {
+            DisplayImageUseEnd(service, session, oldImage);
+        }
+    }
+    return OS_EOK;
+}
+
+static oserr_t
+__CheckCursorImage(
+    _In_ const struct DisplayImageSlot* image,
+    _In_ uint32_t                       hotX,
+    _In_ uint32_t                       hotY)
+{
+    const struct DisplayImageDescription* description = &image->Description;
+
+    if (description->Format != DisplayFormatArgb8888 ||
+        description->Layout != DisplayLayoutLinear ||
+        description->Width != DISPLAY_CURSOR_WIDTH ||
+        description->Height != DISPLAY_CURSOR_HEIGHT ||
+        description->Stride != DISPLAY_CURSOR_STRIDE ||
+        description->Offset != 0) {
+        return OS_EINVALPARAMS;
+    }
+    if (hotX >= DISPLAY_CURSOR_WIDTH || hotY >= DISPLAY_CURSOR_HEIGHT) {
+        return OS_EINVALPARAMS;
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DisplayCursorSet(
+    _In_ struct DisplayService*            service,
+    _In_ const struct DisplayCaller*       caller,
+    _In_ const struct DisplaySessionRef*   sessionRef,
+    _In_ uint32_t                          output,
+    _In_ const struct DisplayCursorState*  cursor)
+{
+    struct DisplaySessionSlot* session;
+    struct DisplayOutputSlot*  slot;
+    struct DisplayImageSlot*   newImage = NULL;
+    struct DisplayImageSlot*   oldImage;
+    struct DisplaySessionSlot* oldSession;
+    struct DisplayCursor       backendCursor;
+    oserr_t                    status;
+
+    if (service->Backend.Ops->SetCursor == NULL) {
+        return OS_ENOTSUPPORTED;
+    }
+    status = DisplayFindControlSession(service, caller, sessionRef, &session);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (output >= service->Info.OutputCount) {
+        return OS_ENOENT;
+    }
+    slot = &service->Outputs[output];
+
+    if (cursor->Kind == DisplayCursorOff) {
+        if (!__ReferenceIsZero(&cursor->Image) ||
+            cursor->X != 0 || cursor->Y != 0 ||
+            cursor->HotX != 0 || cursor->HotY != 0) {
+            return OS_EINVALPARAMS;
+        }
+        status = service->Backend.Ops->SetCursor(service->Backend.Device, output, NULL);
+        if (status != OS_EOK) {
+            ERROR("display: hiding cursor on output %u failed: %u", output, status);
+            return status;
+        }
+        oldSession = slot->CursorSession;
+        oldImage = slot->CursorImage;
+        slot->CursorState = DisplayCursorNone;
+        slot->CursorSession = NULL;
+        slot->CursorImage = NULL;
+        if (oldImage != NULL) {
+            DisplayImageUseEnd(service, oldSession, oldImage);
+        }
+        return OS_EOK;
+    }
+
+    if (cursor->Kind != DisplayCursorImage) {
+        return OS_EINVALPARAMS;
+    }
+    status = DisplayFindImage(service, session, &cursor->Image, &newImage);
+    if (status != OS_EOK) {
+        return status;
+    }
+    status = __CheckCursorImage(newImage, cursor->HotX, cursor->HotY);
+    if (status != OS_EOK) {
+        return status;
+    }
+
+    backendCursor.Storage = newImage->Storage.Storage;
+    backendCursor.Description = &newImage->Description;
+    backendCursor.X = cursor->X;
+    backendCursor.Y = cursor->Y;
+    backendCursor.HotX = cursor->HotX;
+    backendCursor.HotY = cursor->HotY;
+    status = service->Backend.Ops->SetCursor(service->Backend.Device, output, &backendCursor);
+    if (status != OS_EOK) {
+        ERROR("display: setting cursor on output %u failed: %u", output, status);
+        return status;
+    }
+
+    // Begin the new use before ending the old use so replacing a cursor with
+    // the same image never drops its use count to zero.
+    DisplayImageUseBegin(newImage);
+    oldSession = slot->CursorSession;
+    oldImage = slot->CursorImage;
+    slot->CursorState = DisplayCursorActive;
+    slot->CursorSession = session;
+    slot->CursorImage = newImage;
+    if (oldImage != NULL) {
+        DisplayImageUseEnd(service, oldSession, oldImage);
+    }
+    return OS_EOK;
+}
+
+oserr_t
+DisplayCursorMove(
+    _In_ struct DisplayService*          service,
+    _In_ const struct DisplayCaller*     caller,
+    _In_ const struct DisplaySessionRef* sessionRef,
+    _In_ uint32_t                        output,
+    _In_ int32_t                         x,
+    _In_ int32_t                         y)
+{
+    struct DisplaySessionSlot* session;
+    struct DisplayOutputSlot*  slot;
+    oserr_t                    status;
+
+    if (service->Backend.Ops->MoveCursor == NULL) {
+        return OS_ENOTSUPPORTED;
+    }
+    status = DisplayFindControlSession(service, caller, sessionRef, &session);
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (output >= service->Info.OutputCount) {
+        return OS_ENOENT;
+    }
+    slot = &service->Outputs[output];
+    if (slot->CursorState != DisplayCursorActive || slot->CursorSession != session) {
+        return OS_EINVALPARAMS;
+    }
+    status = service->Backend.Ops->MoveCursor(service->Backend.Device, output, x, y);
+    if (status != OS_EOK) {
+        ERROR("display: moving cursor on output %u failed: %u", output, status);
+        return status;
+    }
+    return OS_EOK;
+}
+
+oserr_t
 DisplayTurnOffSessionOutputs(
     _In_ struct DisplayService*     service,
     _In_ struct DisplaySessionSlot* session)
@@ -668,6 +849,11 @@ DisplayTurnOffSessionOutputs(
         if (held != NULL && held->Session == session) {
             DisplayDropHeldList(service, i);
         }
+    }
+
+    status = DisplayClearSessionCursors(service, session);
+    if (status != OS_EOK) {
+        return status;
     }
 
     for (i = 0; i < service->Info.OutputCount; i++) {

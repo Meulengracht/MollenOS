@@ -60,7 +60,9 @@ namespace ctt
  * Version 3 adds the token of the session handle to the reply of open. The
  * reply has the token in every version, so every client must be built with
  * this contract. update_rows (18) works in a session of every version. Bit 1 of
- * Features tells whether the device needs it.
+ * Features tells whether the device needs it. set_cursor (19) and move_cursor
+ * (20) work in a control session of every version when bit 2 of Features is
+ * set.
  *
  * Modes: get_output gives the number of modes of an output and the number of
  * their list (ListNumber). A client reads the modes with get_mode and sends the
@@ -275,4 +277,25 @@ service display : message {
     // normal, as the released event was still on its way.
     // A device without bit 1 of Features ignores the call.
     func update_rows(DisplaySessionRef Session, DisplayObjectRef Image, uint32 FirstRow, uint32 RowCount) : () = 18;
+
+    // Sets the image, position and hotspot of the hardware cursor plane on
+    // Output, or hides it. Only a control session may ask, otherwise
+    // EPERMISSIONS. A device without bit 2 of Features returns ENOTSUPPORTED.
+    // Output must be below OutputCount, otherwise ENOENT.
+    // For OFF, Image, X, Y, HotX and HotY must be zero, otherwise
+    // EINVALPARAMS. For IMAGE, Image must be a held image of the session with
+    // format ARGB8888, layout LINEAR, width 64, height 64, stride 256 and
+    // offset 0, and HotX and HotY must be below 64.
+    // While the cursor is visible on Output, the cursor plane holds a use of
+    // Image so release_image does not free its storage until the cursor is
+    // replaced or hidden. Closing or disconnecting the session hides every
+    // cursor it showed.
+    func set_cursor(DisplaySessionRef Session, uint32 Output, DisplayCursorState Cursor) : (oserr_t Status) = 19;
+
+    // Moves the hardware cursor plane on Output to (X, Y), keeping its image
+    // and hotspot. Only a control session may ask, otherwise EPERMISSIONS. A
+    // device without bit 2 of Features returns ENOTSUPPORTED. Output must be
+    // below OutputCount, otherwise ENOENT. The output must already show a
+    // cursor of the session, otherwise EINVALPARAMS.
+    func move_cursor(DisplaySessionRef Session, uint32 Output, int32 X, int32 Y) : (oserr_t Status) = 20;
 }

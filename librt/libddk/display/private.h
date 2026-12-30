@@ -269,6 +269,14 @@ struct DisplayConsole {
 };
 
 /**
+ * Whether an output currently shows a hardware cursor image.
+ */
+enum DisplayCursorSlotState {
+    DisplayCursorNone = 0,
+    DisplayCursorActive
+};
+
+/**
  * The lists of one output, oldest first. ListCount is zero until the service
  * gave the output its first list, and again after the output stopped. The output
  * is off then.
@@ -278,13 +286,18 @@ struct DisplayConsole {
  *               got, off included, or that left the output without a list, until
  *               it ends. The console is not shown meanwhile.
  * Console: The console state of the output.
+ * CursorState, CursorSession, CursorImage: The active hardware cursor plane on
+ *              this output and the image it keeps alive until hidden or replaced.
  */
 struct DisplayOutputSlot {
-    struct DisplayList         Lists[DISPLAY_OUTPUT_LISTS];
-    uint32_t                   ListCount;
-    uint64_t                   LastSequence;
-    struct DisplaySessionSlot* ControlledBy;
-    struct DisplayConsole      Console;
+    struct DisplayList          Lists[DISPLAY_OUTPUT_LISTS];
+    uint32_t                    ListCount;
+    uint64_t                    LastSequence;
+    struct DisplaySessionSlot*  ControlledBy;
+    struct DisplayConsole       Console;
+    enum DisplayCursorSlotState CursorState;
+    struct DisplaySessionSlot*  CursorSession;
+    struct DisplayImageSlot*    CursorImage;
 };
 
 /**
@@ -569,6 +582,17 @@ DisplayConsoleForgetImage(
  */
 oserr_t
 DisplayTurnOffSessionOutputs(
+    _In_ struct DisplayService*     service,
+    _In_ struct DisplaySessionSlot* session);
+
+/**
+ * @brief Hides every hardware cursor that a session currently shows and
+ * releases its image use.
+ * @return OS_EOK or the first backend error. Cursors hidden before an error
+ *         stay hidden.
+ */
+oserr_t
+DisplayClearSessionCursors(
     _In_ struct DisplayService*     service,
     _In_ struct DisplaySessionSlot* session);
 

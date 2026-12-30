@@ -38,9 +38,10 @@ struct DisplayService;
  * @param info Identity and limits. Limits must be within DISPLAY_MAX_*,
  *             Formats must name known formats only, StrideAlignment and
  *             MaxImageBytes must not be zero, Features must be zero.
- * @param backend Backend calls with every member of Ops set. Only UpdateRows
- *                may be NULL. RenderSources is NULL, or has every member set.
- *                They must stay valid until DisplayServiceDestroy succeeded.
+ * @param backend Backend calls with every member of Ops set. Only UpdateRows,
+ *                and the SetCursor/MoveCursor pair, may be NULL. RenderSources
+ *                is NULL, or has every member set. They must stay valid until
+ *                DisplayServiceDestroy succeeded.
  * @param control The checks for control sessions and the console session, with
  *                Check and CheckConsole set.
  * @param handles The session handle calls, with Create and Revoke set. Every
@@ -243,6 +244,35 @@ DisplayImagePresent(
     _In_ uint32_t                        output,
     _In_ const struct DisplayObjectRef*  image,
     _In_ uint64_t                        requestId);
+
+/**
+ * @brief Shows, replaces or hides the hardware cursor plane of an output
+ * (set_cursor in display.gr).
+ * @return OS_EOK, OS_ENOTSUPPORTED without DISPLAY_FEATURE_CURSOR, a session or
+ *         validation error, or the backend error.
+ */
+__EXTERN oserr_t
+DisplayCursorSet(
+    _In_ struct DisplayService*          service,
+    _In_ const struct DisplayCaller*     caller,
+    _In_ const struct DisplaySessionRef* session,
+    _In_ uint32_t                        output,
+    _In_ const struct DisplayCursorState* cursor);
+
+/**
+ * @brief Moves the active hardware cursor plane of an output (move_cursor in
+ * display.gr).
+ * @return OS_EOK, OS_ENOTSUPPORTED without DISPLAY_FEATURE_CURSOR, a session or
+ *         validation error, or the backend error.
+ */
+__EXTERN oserr_t
+DisplayCursorMove(
+    _In_ struct DisplayService*          service,
+    _In_ const struct DisplayCaller*     caller,
+    _In_ const struct DisplaySessionRef* session,
+    _In_ uint32_t                        output,
+    _In_ int32_t                         x,
+    _In_ int32_t                         y);
 
 /**
  * @brief Tells the backend which rows of a shown image the console session
